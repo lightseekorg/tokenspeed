@@ -3050,8 +3050,17 @@ def _check_sampled_drafting_on_cuda(layout: str):
                 max_draft_tokens_per_req=width,
                 vocab_size=vocab,
                 device="cuda",
+                # Allocates the sampler's vocabulary-shard scratch.
+                tp_group=(0, 1),
+                enable_tp_sync=False,
             )
         )
+        shard_scratch = [
+            executor.sampling_backend._vocab_shard_staged.fill_(1),
+            executor.sampling_backend._vocab_shard_landing.fill_(2),
+            executor.sampling_backend._vocab_shard_ids.fill_(3),
+            executor.sampling_backend._vocab_shard_values.fill_(4),
+        ]
 
     drafter_cls = DFlash2 if sparse or point else DFlash
     drafter = drafter_cls.__new__(drafter_cls)
@@ -3159,6 +3168,7 @@ def _check_sampled_drafting_on_cuda(layout: str):
         )
         # Persistent contents, not just addresses: a recorded row must come back.
         states.draft_probs[3, 1, :] = torch.arange(vocab, device="cuda") / vocab
+    retained.extend(shard_scratch)
     snapshots = [(t, t.data_ptr(), t.cpu()) for t in retained]
     for _ in range(3):
         torch.cuda.synchronize()

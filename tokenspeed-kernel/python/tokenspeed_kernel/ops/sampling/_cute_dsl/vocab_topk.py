@@ -275,6 +275,7 @@ def _pack_vocab_topk(
         "k_min": {9},
         "k_max": {2048},
         "halo_out": {False},
+        "skip_nan": {False},
         "softcap": {False},
         "softcap_form": {None},
         "values_out": {False},
@@ -295,6 +296,7 @@ def cute_dsl_gvr_vocab_shard_topk(
     vocab_mask: torch.Tensor | None,
     values_out: torch.Tensor | None,
     halo_out: torch.Tensor | None,
+    skip_nan: bool = False,
 ) -> None:
     """Write each row's ``k`` best scaled scores and global IDs using GVR.
 
@@ -312,6 +314,7 @@ def cute_dsl_gvr_vocab_shard_topk(
         vocab_mask: Must be None (masked selection stays on Triton).
         values_out: Must be None (full-logit outputs stay on Triton).
         halo_out: Must be None.
+        skip_nan: Must be False (NaN-skipping selection stays on Triton).
     """
     from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk import (
         gvr_topk_decode_self_sampling_host as host,

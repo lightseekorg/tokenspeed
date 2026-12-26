@@ -2586,7 +2586,7 @@ class ModelExecutor:
                 sampling_info,
                 vocab_mask=self.drafter.pack_grammar_vocab_mask(
                     sampling_info.vocab_mask,
-                    num_tokens=logits_output.next_token_logits.shape[0],
+                    num_tokens=logits_output.num_rows,
                 ),
             )
 

@@ -20,18 +20,21 @@
 
 from contextlib import contextmanager, nullcontext
 from test.ci_system.ci_register import register_cuda_ci
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import pytest
 import torch
 
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.drafter.base import BaseDrafter
+from tokenspeed.runtime.execution.drafter.deepseek_v41_dspark import DeepseekV41DSpark
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.model_executor import ModelExecutor
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates
 from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
+from tokenspeed.runtime.layers.sampled_vocab_shard import SampledVocabShard
+from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
@@ -348,6 +351,70 @@ def test_graph_commit_uses_stopped_lengths_and_joins_before_publication():
     assert states.stopped.tolist() == [True, True, False]
     assert states.future_input_map.tolist() == [[1] * 4, [2] * 4, [-1] * 4]
     assert states.spec_candidates_ready.tolist() == [True, True, False]
+
+
+@pytest.mark.parametrize("form", ["logits", "vocab_shard", "token_ids"])
+def test_packed_grammar_masks_follow_the_sampled_rows(form):
+    """The executor packs grammar rows for as many rows as the target head
+    returned, also when it left them vocab-sharded or as argmax ids."""
+    executor = _draft_executor([])
+    rows = 5
+    logits = torch.zeros((rows, 32))
+    outputs = {
+        "logits": LogitsProcessorOutput(next_token_logits=logits),
+        "vocab_shard": LogitsProcessorOutput(
+            next_token_logits=None,
+            vocab_shard=SampledVocabShard(
+                logits=logits[:, :16],
+                columns=16,
+                vocab_start=16,
+                logit_scale=None,
+                softcap=None,
+                softcap_form=None,
+                tp_size=2,
+                tp_group=(0, 1),
+                gather_full=lambda _: pytest.fail("gathered whole rows"),
+            ),
+        ),
+        "token_ids": LogitsProcessorOutput(
+            next_token_logits=None,
+            next_token_ids=torch.zeros(rows, dtype=torch.int64),
+        ),
+    }
+    executor._run_target_forward = lambda *_args: outputs[form]
+    # Request 0 verifies two of its four rows and request 1 three; the packed
+    # row map has room for the full window.
+    executor.drafter._verify_rows = torch.tensor([0, 1, 4, 5, 6, 0, 0, 0])
+    executor.drafter.pack_grammar_vocab_mask = MethodType(
+        DeepseekV41DSpark.pack_grammar_vocab_mask, executor.drafter
+    )
+    executor._decode_candidates = lambda _ctx: None
+
+    class _Sampled(Exception):
+        pass
+
+    def sample(logits_output, sampling_info, ctx, candidates):
+        assert logits_output is outputs[form]
+        raise _Sampled(sampling_info.vocab_mask)
+
+    executor._run_sampling = sample
+    vocab_mask = torch.arange(8, dtype=torch.int32)[:, None]
+    ctx = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=2,
+        num_extends=0,
+        output_layout=ForwardOutputLayout(0, 0, 2, 4),
+        input_num_tokens=rows,
+        forward_mode=ForwardMode.DECODE,
+        decode_query_indptr=torch.tensor([0, 2, 5]),
+    )
+    info = SamplingBatchInfo(
+        req_pool_indices=torch.arange(2), vocab_mask=vocab_mask, device="cpu"
+    )
+    with pytest.raises(_Sampled) as sampled:
+        executor._forward_step(bs=2, ctx=ctx, sampling_info=info)
+    assert sampled.value.args[0].view(-1).tolist() == [0, 1, 4, 5, 6]
 
 
 def test_non_spec_decode_routes_through_verify():

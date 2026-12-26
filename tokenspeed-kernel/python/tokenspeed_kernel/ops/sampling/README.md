@@ -308,6 +308,12 @@ other architectures use the portable Triton implementation. GVR's underlying
 prefill engine also has SM90 plans, but its vocabulary adapter has not been
 validated on Hopper and is registered for SM 10.0, 10.3 and 10.7.
 
+By default a NaN ranks above every number, as in `torch.topk`. With
+`skip_nan`, `vocab_shard_topk` and `vocab_topk_merge` select as `argmax`
+documents: NaNs left after the mask are no candidates, -0.0 ties with +0.0,
+and a slot without a candidate gets value NaN and id -1. Only the Triton
+kernels have this mode.
+
 Candidate buffers and selection sizes derive from `k`. Each tile selects a
 power-of-two candidate count, at least four for GVR's output alignment and
 no larger than the padded tile width; the final kernel writes exactly `k`

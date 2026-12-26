@@ -91,3 +91,14 @@ class LogitsProcessorOutput:
     # Pending (NanGuard, ForwardContext) tuple when decode NaN auditing is
     # deferred into a fused verify-sampling kernel.
     _deferred_nan_audit: tuple[Any, Any] | None = None
+
+    @property
+    def num_rows(self) -> int:
+        """Sampled rows, whichever of the logits, their vocabulary shard or
+        the argmax ids the processor returned."""
+        if self.next_token_logits is not None:
+            return self.next_token_logits.shape[0]
+        if self.vocab_shard is not None:
+            return self.vocab_shard.logits.shape[0]
+        assert self.next_token_ids is not None
+        return self.next_token_ids.shape[0]

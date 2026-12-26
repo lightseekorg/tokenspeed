@@ -427,6 +427,7 @@ def vocab_shard_topk(
     vocab_mask: _torch.Tensor | None,
     values_out: _torch.Tensor | None,
     halo_out: _torch.Tensor | None,
+    skip_nan: bool = False,
 ) -> None:
     """One vocab shard's ``k`` best logits and their global ids, packed for
     the all-gather ``vocab_topk_merge`` reads.
@@ -461,6 +462,10 @@ def vocab_shard_topk(
             logits of the shard's first ``H`` columns (the halo of
             :func:`vocab_shard_logprob_layout`), or None. Given with
             ``values_out``.
+        skip_nan: Select as :func:`argmax` documents: NaNs (after the mask) are no
+            candidates and -0.0 ties with +0.0. A slot without a candidate
+            gets value NaN and id -1. By default a NaN ranks largest, as in
+            ``torch.topk``.
     """
     signature = format_signature(logits=dense_tensor_format(logits.dtype))
     traits = {
@@ -471,6 +476,7 @@ def vocab_shard_topk(
         "vocab_mask": vocab_mask is not None,
         "values_out": values_out is not None,
         "halo_out": halo_out is not None,
+        "skip_nan": skip_nan,
     }
     kernel = select_kernel("sampling", "vocab_shard_topk", signature, traits=traits)
     kernel(
@@ -484,6 +490,7 @@ def vocab_shard_topk(
         vocab_mask=vocab_mask,
         values_out=values_out,
         halo_out=halo_out,
+        skip_nan=skip_nan,
     )
 
 
@@ -493,6 +500,7 @@ def vocab_topk_merge(
     softcap: float | None,
     ids_out: _torch.Tensor,
     values_out: _torch.Tensor,
+    skip_nan: bool = False,
 ) -> None:
     """Every rank's ``vocab_shard_topk`` pairs to each row's sorted ``k`` best.
 
@@ -505,13 +513,16 @@ def vocab_topk_merge(
         ids_out: Contiguous ``[M, k]`` int64 or int32 global ids, descending
             value order, lowest rank-major slot first among equal values.
         values_out: Contiguous ``[M, k]`` fp32 values, in the same order.
+        skip_nan: The pairs come from a ``skip_nan`` selection: those whose
+            value is NaN are no candidates, and a slot without a candidate
+            gets value NaN and id -1.
     """
     kernel = select_kernel(
         "sampling",
         "vocab_topk_merge",
         format_signature(pairs=dense_tensor_format(pairs.dtype)),
     )
-    kernel(pairs, k, softcap, ids_out, values_out)
+    kernel(pairs, k, softcap, ids_out, values_out, skip_nan=skip_nan)
 
 
 def vocab_shard_draft_stats_width(shard_columns: int) -> int:

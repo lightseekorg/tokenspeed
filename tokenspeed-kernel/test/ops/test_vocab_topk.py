@@ -142,6 +142,56 @@ def test_shard_topk_keeps_the_best_values_lowest_column_first(
     assert torch.equal(out, expected)
 
 
+@pytest.mark.parametrize("k", [16, 10, 1])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_skip_nan_keeps_the_best_numbers(dtype, k, device: str) -> None:
+    """Two ranks' shards and their merge drop NaNs; a slot no number fills
+    has id -1, and -inf and signed zeros stay candidates."""
+    rows, ranks = 6, 2
+    logits = _logits(rows, 3, device, 2, ranks * _SHARD, dtype)
+    logits[0, ::2] = float("nan")
+    logits[1, : _SHARD + 100] = float("nan")
+    logits[2] = float("nan")
+    logits[2, 5::4000] = float("-inf")
+    logits[3] = float("nan")
+    logits[4] = -logits[4].abs() - 1
+    logits[4, 7::3000] = -0.0
+    logits[4, 9::3000] = 0.0
+    pairs = torch.empty((ranks, rows, 2 * k), device=device)
+    expected_pairs = torch.empty_like(pairs)
+    for select, out in (
+        (vocab_shard_topk, pairs),
+        (torch_vocab_shard_topk, expected_pairs),
+    ):
+        for rank in range(ranks):
+            select(
+                logits[:, rank * _SHARD : (rank + 1) * _SHARD],
+                k,
+                None,
+                rank * _SHARD,
+                out[rank],
+                softcap=None,
+                softcap_form=None,
+                vocab_mask=None,
+                values_out=None,
+                halo_out=None,
+                skip_nan=True,
+            )
+    torch.testing.assert_close(pairs, expected_pairs, rtol=0, atol=0, equal_nan=True)
+    ids = torch.empty((rows, k), dtype=torch.int32, device=device)
+    values = torch.empty((rows, k), device=device)
+    expected_ids = torch.empty_like(ids)
+    expected_values = torch.empty_like(values)
+    vocab_topk_merge(pairs, k, None, ids, values, skip_nan=True)
+    torch_vocab_topk_merge(
+        expected_pairs, k, None, expected_ids, expected_values, skip_nan=True
+    )
+    assert torch.equal(ids, expected_ids)
+    torch.testing.assert_close(values, expected_values, rtol=0, atol=0, equal_nan=True)
+    assert ids[3].tolist() == [-1] * k
+    assert ids[2, 0] == 5 and ids[4, 0] == 7
+
+
 @pytest.mark.parametrize("k", [128, 64])
 @pytest.mark.parametrize("levels", [None, 2])
 def test_shard_topk_splits_a_shard_wider_than_one_program(
