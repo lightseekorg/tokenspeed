@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""MXFP4 decode GEMM for 1-3 rows on RDNA4.
+"""MXFP4 decode GEMM for 1-3 rows on RDNA3 and RDNA4.
 
 The activations are quantized to MXFP4 once, with E2M1 expanded exactly to
 integers (2x); the GEMM expands the weights the same way, reduces with packed
@@ -277,7 +277,7 @@ def launch_gluon_mm_mxfp4_decode_gfx120x(
     *,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """``mxfp4(x) @ weight.T`` for 1-3 BF16 rows on RDNA4.
+    """``mxfp4(x) @ weight.T`` for 1-3 BF16 rows on RDNA3 and RDNA4.
 
     One kernel quantizes ``x`` as ``mxfp4_quantize`` does, straight into
     E2M1 expanded to int8 (``[lo | hi]`` words), then the GEMM reads them.
@@ -286,7 +286,8 @@ def launch_gluon_mm_mxfp4_decode_gfx120x(
         x: BF16 activations ``[M, K]``, ``1 <= M <= 3``, unit inner stride,
             ``K`` a multiple of 32.
         weight: Packed E2M1 weight ``[N, K/2]`` uint8.
-        weight_scale: UE8M0 weight scales ``[N, K/32]`` uint8.
+        weight_scale: UE8M0 weight scales ``[N, K/32]`` uint8, unit inner
+            stride.
         out: Optional ``[M, N]`` BF16 destination.
 
     Returns:
@@ -294,8 +295,10 @@ def launch_gluon_mm_mxfp4_decode_gfx120x(
     """
     m, k = x.shape
     n = weight.shape[0]
-    if not 1 <= m <= 3 or k != weight.shape[1] * 2 or k % 32 or x.stride(-1) != 1:
-        raise ValueError("MXFP4 decode requires 1-3 unit-stride rows and matching K")
+    if not 1 <= m <= 3 or k != weight.shape[1] * 2 or k % 32:
+        raise ValueError("MXFP4 decode requires 1-3 rows and matching K")
+    if x.stride(-1) != 1 or weight_scale.stride(-1) != 1:
+        raise ValueError("MXFP4 decode requires unit inner strides")
     if weight.dtype != torch.uint8 or weight_scale.dtype != torch.uint8:
         raise TypeError("MXFP4 decode expects packed uint8 weights and E8M0 scales")
     words = torch.empty((m, k // 4), dtype=torch.int32, device=x.device)

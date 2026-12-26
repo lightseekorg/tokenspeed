@@ -64,8 +64,25 @@ def test_gfx1201_detection(detect_amd, arch):
     assert not platform.is_cdna5_plus
 
 
-def test_gfx1201_uses_portable_capabilities(detect_amd):
-    platform = detect_amd("gfx1201")
+@pytest.mark.parametrize("arch", ["gfx1100", "gfx1100:sramecc-:xnack-"])
+def test_gfx1100_detection(detect_amd, arch):
+    platform = detect_amd(arch)
+    assert platform.is_amd
+    assert platform.arch_version == ArchVersion(11, 0)
+    assert platform.generation_name == "RDNA3"
+    assert platform.sm_features == frozenset()
+    assert platform.max_shared_memory_per_sm == 64 * 1024
+    assert not platform.is_rdna4
+    assert not platform.is_cdna4
+    assert not platform.is_cdna5
+    assert not platform.is_cdna4_plus
+    assert not platform.is_cdna5_plus
+
+
+@pytest.mark.parametrize("arch", ["gfx1100", "gfx1201"])
+def test_rdna_uses_portable_capabilities(detect_amd, arch):
+    platform = detect_amd(arch)
+    assert platform.is_rdna
     assert CapabilityRequirement(vendors=frozenset({"amd"})).satisfied_by(platform)
     for feature in (
         "tensor_core:f16",
@@ -95,9 +112,32 @@ def test_cdna_detection_is_preserved(detect_amd, arch, version, generation, cdna
     assert platform.generation_name == generation
     assert platform.is_cdna4_plus
     assert platform.is_cdna5_plus == cdna5
+    assert not platform.is_rdna
     assert platform.sm_features == frozenset(
         {"tensor_core:f16", "tensor_core:f8", "tensor_core:f4", "memory:async_copy"}
     )
+
+
+@pytest.mark.parametrize(
+    "arch,own_version,other_version",
+    [
+        ("gfx1100", ArchVersion(11, 0), ArchVersion(12, 0)),
+        ("gfx1201", ArchVersion(12, 0), ArchVersion(11, 0)),
+    ],
+)
+def test_rdna_generation_kernels_stay_separate(
+    detect_amd, arch, own_version, other_version
+):
+    # Kernels pinned to one RDNA generation, such as the gfx120x Gluon GEMMs,
+    # must not be selected on the other one.
+    platform = detect_amd(arch)
+    amd = frozenset({"amd"})
+    assert CapabilityRequirement(
+        vendors=amd, min_arch_version=own_version, max_arch_version=own_version
+    ).satisfied_by(platform)
+    assert not CapabilityRequirement(
+        vendors=amd, min_arch_version=other_version, max_arch_version=other_version
+    ).satisfied_by(platform)
 
 
 def test_unknown_amd_architecture_is_rejected(detect_amd):

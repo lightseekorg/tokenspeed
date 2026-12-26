@@ -71,7 +71,7 @@ tokenspeed-kernel-amd/
             │   │   ├── mla/
             │   │   └── kda/
             │   └── moe/
-            └── gfx120x/       # Portable RDNA4 implementations
+            └── gfx120x/       # Portable RDNA4 implementations (GEMMs also serve RDNA3)
 ```
 
 Public entry points are architecture-specific. Import the implementation that

@@ -219,15 +219,15 @@ def triton_mha_decode_with_kvcache(
     )
 
 
-# The extend kernel is slow for single-token rows on RDNA4, so the decode
-# kernel also takes the decode rows of a mixed prefill/decode batch there.
+# The extend kernel is slow for single-token rows on RDNA3 and RDNA4, so the
+# decode kernel also takes the decode rows of a mixed prefill/decode batch there.
 @register_kernel(
     "attention",
     "mha_decode_with_kvcache",
     name="triton_mha_decode_with_kvcache_gfx120x",
     features={"mixed_batch_rows"},
     capability=CapabilityRequirement(
-        min_arch_version=ArchVersion(12, 0),
+        min_arch_version=ArchVersion(11, 0),
         max_arch_version=ArchVersion(12, 0),
         vendors=frozenset({"amd"}),
     ),
