@@ -206,23 +206,15 @@ def load_cv(ptr, offsets, mask=None, other=None):
 
 
 @gluon.jit
-def _uniform64(x):
+def uniform64(x):
     """Wave-uniform int64 ``x`` in SGPRs: a buffer load based on it needs
-    no waterfall loop (a reduction's result is not known uniform)."""
-    lo = gl.inline_asm(
-        "v_readfirstlane_b32 $0, $1",
-        ("=s", "v"),
-        [x.to(gl.int32)],
-        gl.int32,
-        is_pure=True,
-    )
-    hi = gl.inline_asm(
-        "v_readfirstlane_b32 $0, $1",
-        ("=s", "v"),
-        [(x >> 32).to(gl.int32)],
-        gl.int32,
-        is_pure=True,
-    )
+    no waterfall loop (a reduction's result is not known uniform).
+
+    The backend's readfirstlane (an inline-asm ``v_readfirstlane_b32``
+    can read its source VGPR before the VALU writes it on gfx950).
+    """
+    lo = _extern.wave_uniform_i32(x.to(gl.int32))
+    hi = _extern.wave_uniform_i32((x >> 32).to(gl.int32))
     return (hi.to(gl.int64) << 32) | (lo.to(gl.int64) & 0xFFFFFFFF)
 
 
@@ -404,7 +396,7 @@ def _tile_load(ops, rows, mfma, kl, ksl, CACHE: gl.constexpr):
         # A page's exponents follow its values: the span ends at the last
         # live key's exponents.
         hi = gl.max(gl.where(valid, scale_at + SCALES, 0), axis=0)
-        lo = _uniform64(gl.minimum(gl.min(gl.where(valid, key_at, hi), axis=0), hi))
+        lo = uniform64(gl.minimum(gl.min(gl.where(valid, key_at, hi), axis=0), hi))
         lo = gl.multiple_of(lo, 64)
         if hi - lo <= 2**31 - 1:
             # Keys are 64 bytes apart (pages too), exponents 4: vector loads.
@@ -432,10 +424,10 @@ def _fresh_load(ops, rows, mfma, kl, ksl):
     dims = gl.arange(0, PACKED, layout=gl.SliceLayout(0, kl))[None, :]
     sl: gl.constexpr = gl.SliceLayout(1, ksl)
     far = gl.max(gl.where(valid, key_at, 0), axis=0)
-    lo1 = gl.multiple_of(_uniform64(gl.min(gl.where(valid, key_at, far), axis=0)), 64)
+    lo1 = gl.multiple_of(uniform64(gl.min(gl.where(valid, key_at, far), axis=0)), 64)
     in1 = valid & (key_at >= lo1) & (key_at < lo1 + PAGE * (PACKED + SCALES))
     in2 = valid & ~in1
-    lo2 = gl.multiple_of(_uniform64(gl.min(gl.where(in2, key_at, far), axis=0)), 64)
+    lo2 = gl.multiple_of(uniform64(gl.min(gl.where(in2, key_at, far), axis=0)), 64)
     s1 = gl.convert_layout(in1, sl)[:, None]
     s2 = gl.convert_layout(in2, sl)[:, None]
     # Keys are 64 bytes apart (pages too), exponents 4: vector loads.

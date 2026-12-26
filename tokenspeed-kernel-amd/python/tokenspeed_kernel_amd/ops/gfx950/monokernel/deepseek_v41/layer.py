@@ -1234,6 +1234,8 @@ def _ffn_part(
     HC_EPS_C: gl.constexpr,
     CORE_DIMS: gl.constexpr,
     ENGRAM_EPS: gl.constexpr,
+    select_ops,
+    SELECT_DIMS: gl.constexpr,
 ):
     """The FFN launch's stages of a launch (``gluon_deepseek_v41_layer_gfx950``
     gives the arguments)."""
@@ -1253,8 +1255,17 @@ def _ffn_part(
             *_args(core_ops, OPS[13]), CORE_DIMS[0], CORE_DIMS[1], CORE_DIMS[2]
         )
         task, rounds = schedule.stage_rounds(PLAN, "att")
-        for i in range(rounds):
-            core.att_stage(mb, task + i * G, cops, "att")
+        if schedule.has_stage(PLAN, "cwr") and schedule.has_stage(PLAN, "imr"):
+            # A KV source's launch: its selection's logical rows tell the
+            # core which rows the compressor may have written.
+            sel = index.SelectOps(
+                *_args(select_ops, OPS[2]), SELECT_DIMS[0], SELECT_DIMS[1]
+            )
+            for i in range(rounds):
+                core.att_stage(mb, task + i * G, cops, "att", sel.rows_out, sel.RATIO)
+        else:
+            for i in range(rounds):
+                core.att_stage(mb, task + i * G, cops, "att")
         gl.amd.hint.sched_barrier()
         task, rounds = schedule.stage_rounds(PLAN, "atc")
         for i in range(rounds):
@@ -1624,6 +1635,8 @@ def gluon_deepseek_v41_layer_gfx950(
             _HC_EPS,
             CORE_DIMS,
             ENGRAM_EPS,
+            select_ops,
+            SELECT_DIMS,
         )
     elif _has_front(PLAN):
         # The front's mailbox has no peers (an index source's imr loads
@@ -1683,6 +1696,8 @@ def gluon_deepseek_v41_layer_gfx950(
             _HC_EPS,
             CORE_DIMS,
             ENGRAM_EPS,
+            select_ops,
+            SELECT_DIMS,
         )
     trace.flush(table, trace_buf)
 

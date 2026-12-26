@@ -193,6 +193,59 @@ def _tile_slots(
 
 
 @gluon.jit
+def _lane_slots(
+    slots, slot_row, tile_idx, length, width, capacity, CACHE: gl.constexpr = ""
+):
+    """A tile's slots for :func:`_page_span`.
+
+    The tile's (clamped slot, valid) as :func:`_tile_slots` returns them,
+    in the lane layout (every wave holds them whole); rows loaded through
+    the caches (int64 offsets) leave them unread.
+    """
+    lanes: gl.constexpr = mailbox.lane_layout(gl.num_warps())
+    return _tile_slots(
+        slots, slot_row, tile_idx, length, width, capacity, TILE, lanes, CACHE
+    )
+
+
+@gluon.jit
+def _page_span(lane_slot, lane_valid, page_stride):
+    """Return the int64 byte bases of a tile's lowest and highest pages.
+
+    From the tile's slots in a layout every wave holds whole (its
+    reductions stay in the wave); both wave uniform. A buffer load reaches
+    2 GiB past its base, and a cache field spans the whole arena (a page
+    can sit past it).
+    """
+    lane_base = (lane_slot // 64).to(tl.int64) * page_stride
+    hi = gl.max(gl.where(lane_valid, lane_base, 0), axis=0)
+    lo = gl.min(gl.where(lane_valid, lane_base, hi), axis=0)
+    return (
+        gl.multiple_of(index.uniform64(lo), 16),
+        gl.multiple_of(index.uniform64(hi), 16),
+    )
+
+
+@gluon.jit
+def _swa_round(cache, lo, page_base, row, near, chunks, lanes, CACHE: gl.constexpr):
+    """Load the SWA rows of ``near`` (within 2 GiB past base ``lo``; others 0)."""
+    at = gl.multiple_of((page_base - lo).to(gl.int32), 16)
+    value_offsets = (
+        (at + row * 512)[:, None, None]
+        + (chunks * 16)[None, :, None]
+        + lanes[None, None, :]
+    )
+    scale_offsets = (at + 64 * 512 + row * 16)[:, None] + (chunks // 2)[None, :]
+    values = gl.amd.cdna4.buffer_load(
+        cache + lo, value_offsets, mask=near[:, None, None], other=0, cache=CACHE
+    )
+    scales = gl.amd.cdna4.buffer_load(
+        cache + lo, scale_offsets, mask=near[:, None], other=0, cache=CACHE
+    )
+    return values, scales
+
+
+@gluon.jit
 def _load_swa_rows(
     cache,
     slot,
@@ -200,6 +253,8 @@ def _load_swa_rows(
     page_stride,
     RAW_LAYOUT: gl.constexpr,
     CACHE: gl.constexpr = "",
+    lane_slot=None,
+    lane_valid=None,
 ):
     """Load SWA rows: E4M3 bytes [TILE_K, 32, 16] and E8M0 scales [TILE_K, 32].
 
@@ -207,31 +262,39 @@ def _load_swa_rows(
     covers dims ``16c..16c+15``, whose E8M0 scale is byte ``c // 2``. Invalid
     rows (clamped to slot 0) load zero values. With ``CACHE`` (``.cv``: rows
     written in the same launch) they are vector buffer loads past the caches
-    (a ``.cv`` pointer load is volatile, one element at a time).
+    (a ``.cv`` pointer load is volatile, one element at a time) from a page's
+    base, the tile's lowest then (a tile's 64 positions span at most two
+    pages) its highest (:func:`_page_span`; ``lane_slot`` and ``lane_valid``:
+    the tile's slots in the lane layout).
     """
     scale_layout: gl.constexpr = gl.SliceLayout(2, RAW_LAYOUT)
     page_base = (slot // 64).to(tl.int64) * page_stride
     row = slot % 64
     chunks = gl.arange(0, 32, layout=gl.SliceLayout(0, scale_layout))
     lanes = gl.arange(0, 16, layout=gl.SliceLayout(0, gl.SliceLayout(1, RAW_LAYOUT)))
-    value_offsets = (
-        (page_base + row * 512)[:, None, None]
-        + (chunks * 16)[None, :, None]
-        + lanes[None, None, :]
-    )
-    scale_offsets = (page_base + 64 * 512 + row * 16)[:, None] + (chunks // 2)[None, :]
     if CACHE == "":
+        value_offsets = (
+            (page_base + row * 512)[:, None, None]
+            + (chunks * 16)[None, :, None]
+            + lanes[None, None, :]
+        )
+        scale_offsets = (page_base + 64 * 512 + row * 16)[:, None] + (chunks // 2)[
+            None, :
+        ]
         values = gl.load(cache + value_offsets, mask=valid[:, None, None], other=0)
         return values, gl.load(cache + scale_offsets)
-    values = gl.amd.cdna4.buffer_load(
-        cache,
-        value_offsets.to(gl.int32),
-        mask=valid[:, None, None],
-        cache=CACHE,
+    lo, hi = _page_span(lane_slot, lane_valid, page_stride)
+    near = page_base - lo <= 2**30
+    values, scales = _swa_round(
+        cache, lo, page_base, row, valid & near, chunks, lanes, CACHE
     )
-    return values, gl.amd.cdna4.buffer_load(
-        cache, scale_offsets.to(gl.int32), cache=CACHE
-    )
+    if hi - lo > 2**30:
+        far, far_scales = _swa_round(
+            cache, hi, page_base, row, valid & ~near, chunks, lanes, CACHE
+        )
+        values = values | far
+        scales = scales | far_scales
+    return values, scales
 
 
 @gluon.jit
@@ -252,14 +315,24 @@ def _load_global_rows(
     page_stride,
     RAW_LAYOUT: gl.constexpr,
     CACHE: gl.constexpr = "",
+    lane_slot=None,
+    lane_valid=None,
+    fresh=None,
+    lane_fresh=None,
 ):
     """Load global rows: E2M1 words [TILE_K, 16, 2, 2], E4M3 scales [TILE_K, 16, 2].
 
     A lane owns 16 contiguous packed bytes (32 dims) of a row: chunk ``c``,
     scale group ``g`` of 16 dims (scale byte ``2c + g``), and word ``w``.
     Invalid rows (clamped to slot 0) get zero words and zero scales. With
-    ``CACHE`` (``.cv``: rows written in the same launch) they are vector
-    buffer loads past the caches.
+    ``CACHE`` (``.cv``: rows written in the same launch) and ``fresh`` (the
+    rows the launch wrote, among a request's newest 64: at most two pages;
+    ``lane_fresh`` in the lane layout) the other rows load as without, and
+    the fresh ones past the caches, vector buffer loads from their lowest
+    page base then (only if far) their highest (:func:`_page_span`). With
+    ``CACHE`` alone every row loads past the caches: from the tile's lowest
+    page base when its pages span less than 2 GiB, else with volatile
+    global loads, element by element.
     """
     scale_layout: gl.constexpr = gl.SliceLayout(3, RAW_LAYOUT)
     chunk_layout: gl.constexpr = gl.SliceLayout(0, scale_layout)
@@ -285,16 +358,62 @@ def _load_global_rows(
     if CACHE == "":
         values = gl.load(cache.to(gl.pointer_type(gl.int32)) + word_offsets)
         scales = gl.load(cache + scale_offsets).to(gl.int32)
+    elif fresh is not None:
+        values = gl.load(cache.to(gl.pointer_type(gl.int32)) + word_offsets)
+        scales = gl.load(cache + scale_offsets).to(gl.int32)
+        lo, hi = _page_span(lane_slot, lane_fresh, page_stride)
+        if gl.max(lane_fresh.to(gl.int32), axis=0) > 0:
+            near = page_base - lo <= 2**30
+            new, new_scales = _global_round(
+                cache, lo, page_base, row, fresh & near, scale_idx, words, CACHE
+            )
+            if hi - lo > 2**30:
+                far, far_scales = _global_round(
+                    cache, hi, page_base, row, fresh & ~near, scale_idx, words, CACHE
+                )
+                new = new | far
+                new_scales = new_scales | far_scales
+            values = gl.where(fresh[:, None, None, None], new, values)
+            scales = gl.where(fresh[:, None, None], new_scales, scales)
     else:
-        values = gl.amd.cdna4.buffer_load(
-            cache.to(gl.pointer_type(gl.int32)), word_offsets.to(gl.int32), cache=CACHE
-        )
-        scales = gl.amd.cdna4.buffer_load(
-            cache, scale_offsets.to(gl.int32), cache=CACHE
-        ).to(gl.int32)
+        lo, hi = _page_span(lane_slot, lane_valid, page_stride)
+        if hi - lo <= 2**31 - 2**16:
+            values, scales = _global_round(
+                cache, lo, page_base, row, valid, scale_idx, words, CACHE
+            )
+        else:
+            values = gl.load(
+                cache.to(gl.pointer_type(gl.int32)) + word_offsets, volatile=True
+            )
+            scales = gl.load(cache + scale_offsets, volatile=True).to(gl.int32)
     return values & keep[:, None, None, None], (scales & keep[:, None, None]).to(
         gl.uint8
     )
+
+
+@gluon.jit
+def _global_round(
+    cache, lo, page_base, row, near, scale_idx, words, CACHE: gl.constexpr
+):
+    """Load the global rows of ``near`` (within 2 GiB past base ``lo``; others 0)."""
+    at = gl.multiple_of((page_base - lo).to(gl.int32), 16)
+    word_offsets = (
+        ((at + row * 256) // 4)[:, None, None, None]
+        + (scale_idx * 2)[None, :, :, None]
+        + words[None, None, None, :]
+    )
+    scale_offsets = (at + 64 * 256 + row * 32)[:, None, None] + scale_idx[None, :, :]
+    values = gl.amd.cdna4.buffer_load(
+        (cache + lo).to(gl.pointer_type(gl.int32)),
+        word_offsets,
+        mask=near[:, None, None, None],
+        other=0,
+        cache=CACHE,
+    )
+    scales = gl.amd.cdna4.buffer_load(
+        cache + lo, scale_offsets, mask=near[:, None, None], other=0, cache=CACHE
+    ).to(gl.int32)
+    return values, scales
 
 
 @gluon.jit
@@ -378,8 +497,11 @@ def _swa_tile(
         TILE,
         SCORE,
     )
+    lane_slot, lane_valid = _lane_slots(
+        ops.swa_slots, slot_row, tile, length, ops.SWA_W, ops.swa_capacity
+    )
     values, scales = _load_swa_rows(
-        ops.swa, slot, valid, ops.swa_page_stride, RAW, CACHE
+        ops.swa, slot, valid, ops.swa_page_stride, RAW, CACHE, lane_slot, lane_valid
     )
     kv_shared.store(_dequant_swa_rows(values, scales))
     return score_valid
@@ -414,10 +536,43 @@ def _swa_raw(
         TILE,
         SCORE,
     )
+    lane_slot, lane_valid = _lane_slots(
+        ops.swa_slots, slot_row, tile, length, ops.SWA_W, ops.swa_capacity
+    )
     values, scales = _load_swa_rows(
-        ops.swa, slot, valid, ops.swa_page_stride, RAW, CACHE
+        ops.swa, slot, valid, ops.swa_page_stride, RAW, CACHE, lane_slot, lane_valid
     )
     return values, scales, score_valid
+
+
+@gluon.jit
+def _fresh_rows(
+    ops,
+    rows,
+    row,
+    slot_row,
+    tile,
+    length,
+    valid,
+    lane_valid,
+    ROWS_LAYOUT: gl.constexpr,
+    SLOTS: gl.constexpr,
+    RATIO: gl.constexpr,
+):
+    """Which of a tile's top-k rows a KV source's launch may have written.
+
+    Its compressor writes rows among a request's newest 64 (``rows``: the
+    selection's logical rows; ``RATIO``: raw tokens a row): returns them in
+    the rows' layout and in the lane layout.
+    """
+    newest = (gl.load(ops.positions + row).to(tl.int64) + 1) // RATIO - 64
+    logical, _ = _tile_slots(
+        rows, slot_row, tile, length, ops.GLB_W, 2**31 - 1, TILE, ROWS_LAYOUT, SLOTS
+    )
+    lane_logical, _ = _lane_slots(
+        rows, slot_row, tile, length, ops.GLB_W, 2**31 - 1, SLOTS
+    )
+    return valid & (logical >= newest), lane_valid & (lane_logical >= newest)
 
 
 @gluon.jit
@@ -429,6 +584,8 @@ def _glb_raw(
     SCORE: gl.constexpr,
     SLOTS: gl.constexpr,
     ROWS: gl.constexpr,
+    rows=None,
+    RATIO: gl.constexpr = 0,
 ):
     """:func:`_glb_tile`'s loads: the tile's rows as loaded and the keys'
     validity in the score layout (nothing in LDS yet)."""
@@ -460,9 +617,39 @@ def _glb_raw(
         SCORE,
         SLOTS,
     )
-    values, scales = _load_global_rows(
-        ops.glb, slot, valid, ops.glb_page_stride, RAW, ROWS
+    lane_slot, lane_valid = _lane_slots(
+        ops.glb_slots, slot_row, tile, length, ops.GLB_W, ops.glb_capacity, SLOTS
     )
+    if RATIO > 0:
+        fresh, lane_fresh = _fresh_rows(
+            ops,
+            rows,
+            row,
+            slot_row,
+            tile,
+            length,
+            valid,
+            lane_valid,
+            rows_layout,
+            SLOTS,
+            RATIO,
+        )
+        values, scales = _load_global_rows(
+            ops.glb,
+            slot,
+            valid,
+            ops.glb_page_stride,
+            RAW,
+            ROWS,
+            lane_slot,
+            lane_valid,
+            fresh,
+            lane_fresh,
+        )
+    else:
+        values, scales = _load_global_rows(
+            ops.glb, slot, valid, ops.glb_page_stride, RAW, ROWS, lane_slot, lane_valid
+        )
     return values, scales, score_valid
 
 
@@ -534,7 +721,7 @@ def _att_two(
 
 
 @gluon.jit
-def _att_pair_stage(mb, task, ops, STAGE: gl.constexpr):
+def _att_pair_stage(mb, task, ops, STAGE: gl.constexpr, rows, RATIO: gl.constexpr):
     """Task ``task`` of att, two key tiles a task (:func:`paired`): tiles
     ``2 (task % N)`` and the next of row ``task // N`` (``N`` tasks a row),
     both tiles' rows issued at once."""
@@ -605,10 +792,10 @@ def _att_pair_stage(mb, task, ops, STAGE: gl.constexpr):
         if EARLY_KV:
             # The rows load while the query's poll waits for wqb.
             ga, gsa, goka = _glb_raw(
-                ops, row, t0 - ST, glb_raw, score_rows, SLOTS, ROWS
+                ops, row, t0 - ST, glb_raw, score_rows, SLOTS, ROWS, rows, RATIO
             )
             gb, gsb, gokb = _glb_raw(
-                ops, row, t0 + 1 - ST, glb_raw, score_rows, SLOTS, ROWS
+                ops, row, t0 + 1 - ST, glb_raw, score_rows, SLOTS, ROWS, rows, RATIO
             )
             if FRONT:
                 qs = _query_pairs(mb, row, HEADS, q_dot)
@@ -620,10 +807,10 @@ def _att_pair_stage(mb, task, ops, STAGE: gl.constexpr):
             else:
                 qs = _query(ops, row, HEADS, q_dot, Q_CACHE)
             ga, gsa, goka = _glb_raw(
-                ops, row, t0 - ST, glb_raw, score_rows, SLOTS, ROWS
+                ops, row, t0 - ST, glb_raw, score_rows, SLOTS, ROWS, rows, RATIO
             )
             gb, gsb, gokb = _glb_raw(
-                ops, row, t0 + 1 - ST, glb_raw, score_rows, SLOTS, ROWS
+                ops, row, t0 + 1 - ST, glb_raw, score_rows, SLOTS, ROWS, rows, RATIO
             )
         mb.stamp(STAGE, trace.READY)
         _att_two(mb, ops, row, slot, kv_shared, qs, ga, gsa, goka, gb, gsb, gokb, False)
@@ -641,6 +828,8 @@ def _glb_tile(
     SCORE: gl.constexpr,
     SLOTS: gl.constexpr,
     ROWS: gl.constexpr,
+    rows=None,
+    RATIO: gl.constexpr = 0,
 ):
     """Load a tile of a row's top-k global rows into LDS.
 
@@ -648,7 +837,8 @@ def _glb_tile(
     ``kv_shared``; returns the keys' validity in the score layout.
     ``SLOTS`` is the selection's cache modifier (``.cv``: the launch's own
     selection), ``ROWS`` the global rows' (``.cv``: the launch also
-    compresses rows into the cache).
+    compresses rows into the cache), ``rows`` and ``RATIO`` a KV source's
+    selection's logical rows and raw tokens a row (:func:`_fresh_rows`).
     """
     length = gl.load(ops.glb_lens + row, cache_modifier=SLOTS)
     length = gl.minimum(gl.maximum(length, 0), ops.GLB_W)
@@ -678,9 +868,39 @@ def _glb_tile(
         SCORE,
         SLOTS,
     )
-    values, scales = _load_global_rows(
-        ops.glb, slot, valid, ops.glb_page_stride, RAW, ROWS
+    lane_slot, lane_valid = _lane_slots(
+        ops.glb_slots, slot_row, tile, length, ops.GLB_W, ops.glb_capacity, SLOTS
     )
+    if RATIO > 0:
+        fresh, lane_fresh = _fresh_rows(
+            ops,
+            rows,
+            row,
+            slot_row,
+            tile,
+            length,
+            valid,
+            lane_valid,
+            rows_layout,
+            SLOTS,
+            RATIO,
+        )
+        values, scales = _load_global_rows(
+            ops.glb,
+            slot,
+            valid,
+            ops.glb_page_stride,
+            RAW,
+            ROWS,
+            lane_slot,
+            lane_valid,
+            fresh,
+            lane_fresh,
+        )
+    else:
+        values, scales = _load_global_rows(
+            ops.glb, slot, valid, ops.glb_page_stride, RAW, ROWS, lane_slot, lane_valid
+        )
     kv_shared.store(_dequant_global_rows(values, scales))
     return score_valid
 
@@ -732,19 +952,23 @@ def _query_pairs(mb, row, HEADS: gl.constexpr, q_dot: gl.constexpr):
 
 
 @gluon.jit
-def att_stage(mb, task, ops, STAGE: gl.constexpr):
-    """Task ``task`` of att: a key tile a task, or two (:func:`paired`)."""
+def att_stage(mb, task, ops, STAGE: gl.constexpr, rows=None, RATIO: gl.constexpr = 0):
+    """Task ``task`` of att: a key tile a task, or two (:func:`paired`).
+
+    In a KV source's launch ``rows`` and ``RATIO`` are its selection's
+    logical rows and raw tokens a row (:func:`_fresh_rows`).
+    """
     TILES: gl.constexpr = (ops.SWA_W + TILE - 1) // TILE + (
         ops.GLB_W + TILE - 1
     ) // TILE
     if schedule.stage_tasks(mb.plan, "att") // schedule.rows(mb.plan) < TILES:
-        _att_pair_stage(mb, task, ops, STAGE)
+        _att_pair_stage(mb, task, ops, STAGE, rows, RATIO)
     else:
-        _att_one_stage(mb, task, ops, STAGE)
+        _att_one_stage(mb, task, ops, STAGE, rows, RATIO)
 
 
 @gluon.jit
-def _att_one_stage(mb, task, ops, STAGE: gl.constexpr):
+def _att_one_stage(mb, task, ops, STAGE: gl.constexpr, rows, RATIO: gl.constexpr):
     """Task ``task`` of att: tile ``task % tiles`` of row ``task // tiles``."""
     mb.stamp(STAGE, trace.START)
     NW: gl.constexpr = gl.num_warps()
@@ -802,7 +1026,16 @@ def _att_one_stage(mb, task, ops, STAGE: gl.constexpr):
             mb.poll_flags("imf", mb.row_offset(row + gl.arange(0, 1, lanes)))
             gl.barrier()
         valid = _glb_tile(
-            ops, row, tile - ST, kv_shared, glb_raw, score_rows, SLOTS, ROWS
+            ops,
+            row,
+            tile - ST,
+            kv_shared,
+            glb_raw,
+            score_rows,
+            SLOTS,
+            ROWS,
+            rows,
+            RATIO,
         )
     if FRONT:
         qs = _query_pairs(mb, row, HEADS, q_dot)
