@@ -199,7 +199,9 @@ plans and Python types come from the same build.
 A Python launcher that gives up before registration can call
 `PendingFrontend.cancel()` even if another thread is inside `wait()`.
 Join that thread to let the handshake release its sockets. Cancellation leaves
-an already connected frontend intact.
+an already connected frontend intact. `WireDriver` releases its listener if
+the launcher cannot start and cleans up registration before stopping a failed
+launcher, even when the caller keeps the startup exception.
 
 `TS_HOST_LOG` sets the Rust log
 filter (`info` by default; `ts_control=debug` logs admissions and cache-op

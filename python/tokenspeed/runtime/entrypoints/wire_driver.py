@@ -41,7 +41,7 @@ import time
 import uuid
 
 import msgspec
-from tokenspeed_engine import FrontendListener
+from tokenspeed_engine import Frontend, FrontendListener, PendingFrontend
 
 from tokenspeed.runtime.engine import zmq_wire
 from tokenspeed.runtime.engine.io_struct import (
@@ -174,6 +174,13 @@ class WireDriver:
         Raises:
             RuntimeError: the engine exited, or did not register in time.
         """
+        # What the engine was started with, for callers that borrow it.
+        self.server_args = list(server_args)
+        self.num_engines = num_engines
+        self.routing = routing
+        self.startup_timeout_s = startup_timeout_s
+        self._encoder = MsgpackEncoder()
+
         listener = FrontendListener.bind(
             handshake_address="tcp://127.0.0.1:0",
             input_address="tcp://127.0.0.1:0",
@@ -184,33 +191,42 @@ class WireDriver:
             handshake_timeout_s=startup_timeout_s,
             send_timeout_s=_SEND_TIMEOUT_S,
         )
-        handshake_port = listener.handshake_address.rsplit(":", 1)[1]
-        # What the engine was started with, for callers that borrow it.
-        self.server_args = list(server_args)
-        self.num_engines = num_engines
-        self.routing = routing
-        self.startup_timeout_s = startup_timeout_s
-        self._encoder = MsgpackEncoder()
-        has_port = any(a == "--port" or a.startswith("--port=") for a in server_args)
-        port_args = [] if has_port else ["--port", str(get_free_port())]
-        self.process = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "tokenspeed.runtime.entrypoints.engine",
-                *server_args,
-                *port_args,
-                "--data-parallel-address",
-                "127.0.0.1",
-                "--data-parallel-rpc-port",
-                handshake_port,
-                "--zmq-engine-index",
-                "0",
-            ],
-            env={**os.environ, **(env or {})},
-            # Its own process group, so a shutdown reaches every rank.
-            start_new_session=True,
-        )
+        try:
+            handshake_port = listener.handshake_address.rsplit(":", 1)[1]
+            has_port = any(
+                a == "--port" or a.startswith("--port=") for a in server_args
+            )
+            port_args = [] if has_port else ["--port", str(get_free_port())]
+            self.process = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "tokenspeed.runtime.entrypoints.engine",
+                    *server_args,
+                    *port_args,
+                    "--data-parallel-address",
+                    "127.0.0.1",
+                    "--data-parallel-rpc-port",
+                    handshake_port,
+                    "--zmq-engine-index",
+                    "0",
+                ],
+                env={**os.environ, **(env or {})},
+                # Its own process group, so a shutdown reaches every rank.
+                start_new_session=True,
+            )
+        except BaseException:
+            # A retained traceback must not keep the bound sockets alive.
+            del listener
+            raise
+
+        try:
+            self.frontend = self._wait_for_frontend(listener.accept())
+        except BaseException:
+            self._stop_process()
+            raise
+
+    def _wait_for_frontend(self, pending: PendingFrontend) -> Frontend:
         accepted: dict = {}
 
         def accept() -> None:
@@ -219,9 +235,9 @@ class WireDriver:
             except Exception as error:  # noqa: BLE001 - re-raised below
                 accepted["error"] = error
 
-        waiter = threading.Thread(target=accept, daemon=True)
+        waiter = None
         try:
-            pending = listener.accept()
+            waiter = threading.Thread(target=accept, daemon=True)
             waiter.start()
             while waiter.is_alive():
                 if self.process.poll() is not None:
@@ -234,21 +250,22 @@ class WireDriver:
                 raise RuntimeError(
                     f"the engine did not register: {accepted['error']}"
                 ) from accepted["error"]
+            return accepted["frontend"]
         except BaseException:
-            self._stop_process()
-            if waiter.is_alive():
-                # A launcher can exit minutes before the handshake timeout.
-                # Older native wheels only support the timeout.
-                try:
-                    cancel = pending.cancel
-                except AttributeError:
-                    pass
-                else:
-                    cancel()
+            # Cancel even if Thread.start failed. Registration can also finish
+            # while we report a launcher exit, leaving a connected frontend.
+            try:
+                pending.cancel()
+            except AttributeError:
+                # Older native wheels only support the handshake timeout.
+                pass
+            else:
+                if waiter is not None and waiter.is_alive():
                     waiter.join()
-                    accepted.clear()
+            finally:
+                accepted.clear()
+                del pending
             raise
-        self.frontend = accepted["frontend"]
 
     def engines(self) -> list[dict]:
         """The engines as they registered: index, ``max_model_len``, DP rank
