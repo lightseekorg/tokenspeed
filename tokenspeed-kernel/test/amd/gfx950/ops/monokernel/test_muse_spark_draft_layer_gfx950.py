@@ -188,7 +188,6 @@ def _worker(me: int, init_method: str, prefix: int, present) -> None:
                     layer=layer,
                     trace_buf=None,
                     compile_only=False,
-                    chained=False,
                 )
             torch.cuda.synchronize()
             _check(
@@ -431,7 +430,6 @@ def _two_requests_worker(
                     layer=layer,
                     trace_buf=None,
                     compile_only=False,
-                    chained=False,
                 )
                 torch.cuda.synchronize()
                 dist.barrier()
@@ -534,7 +532,6 @@ def test_one_binary_serves_every_layer_step_and_length():
             layer=layer,
             trace_buf=None,
             compile_only=True,
-            chained=False,
         )
 
     compile_launch(2, 31, 3000)

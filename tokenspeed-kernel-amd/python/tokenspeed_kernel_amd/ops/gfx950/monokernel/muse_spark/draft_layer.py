@@ -632,7 +632,7 @@ def launch_gluon_muse_spark_draft_layer_gfx950(
     layer: int,
     trace_buf,
     compile_only: bool,
-    chained: bool,
+    chained: bool = False,
 ) -> None:
     """One step of a packed draft layer for the blocks of one or two
     requests (8 rows each, request by request), on every rank of the TP8
@@ -642,7 +642,8 @@ def launch_gluon_muse_spark_draft_layer_gfx950(
         chained: True only for all ``DRAFT_LAYERS`` in order, sharing one step,
             scratch, peer group and width. Only layer 0 reads x. Later
             layers consume the partials published by the preceding launch,
-            so the caller must not transform them between layers.
+            so the caller must not transform them between layers. False (the
+            default): the layer runs on its own and reads x.
         weights: From :func:`pack_draft_layer`.
         x: BF16 ``[rows, 8192]``: this rank's partial of the layer input
             (the previous layer's MLP partial, or the embedding's).

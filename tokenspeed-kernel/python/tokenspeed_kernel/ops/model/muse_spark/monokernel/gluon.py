@@ -285,7 +285,7 @@ if _muse_spark_draft_layer is not None:
         peer_bases: torch.Tensor,
         layer_index: int,
         compile_only: bool,
-        chained: bool,
+        chained: bool = False,
         **operands: torch.Tensor,
     ) -> None:
         _muse_spark_draft_layer.launch_gluon_muse_spark_draft_layer_gfx950(
