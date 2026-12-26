@@ -779,17 +779,22 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         """Precompile decode kernels only live requests invoke."""
         from tokenspeed_kernel.ops.attention.mla._triton.page_table import (
             update_windowed_page_table,
+            update_windowed_page_tables,
         )
 
         # Graph capture uses dense placeholder tables; compile the windowed
         # updater on tiny scratch tensors so the first live step never JITs.
-        scratch_win = torch.zeros((1, 1), dtype=torch.int32, device=self.device)
-        scratch_first = torch.zeros((1,), dtype=torch.int32, device=self.device)
-        scratch_out = torch.zeros((1, 1), dtype=torch.int32, device=self.device)
-        scratch_spans = torch.zeros((1, 2), dtype=torch.int32, device=self.device)
-        update_windowed_page_table(
-            scratch_win, scratch_first, scratch_out, scratch_spans, 1
-        )
+        scratch = [
+            (
+                torch.zeros((1, 1), dtype=torch.int32, device=self.device),
+                torch.zeros((1,), dtype=torch.int32, device=self.device),
+                torch.zeros((1, 1), dtype=torch.int32, device=self.device),
+                torch.zeros((1, 2), dtype=torch.int32, device=self.device),
+            )
+            for _ in range(2)
+        ]
+        update_windowed_page_table(*scratch[0], 1)
+        update_windowed_page_tables(scratch, 1)
         super().warmup_decode_kernels()
 
     def _decode_view(self, bs: int, num_tokens: int | None = None) -> V41Metadata:
@@ -917,10 +922,12 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         from tokenspeed_kernel.ops.attention.mla._triton.page_table import (
             copy_page_tables,
             update_windowed_page_table,
+            update_windowed_page_tables,
         )
 
         # The groups' tables in one launch (four a launch).
         copies = []
+        windowed = []
         for gid, dest in meta.block_tables.items():
             if gid in compact_windows:
                 cw = compact_windows[gid]
@@ -937,12 +944,13 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     self._block_table_dirty_cols[gid] = 0
                     self._block_table_dirty_rows[gid] = 0
                     self._windowed_dirty_spans[gid].zero_()
-                update_windowed_page_table(
-                    cw.windows,
-                    cw.first_cols,
-                    dest,
-                    self._windowed_dirty_spans[gid][:bs],
-                    actual_bs,
+                windowed.append(
+                    (
+                        cw.windows,
+                        cw.first_cols,
+                        dest,
+                        self._windowed_dirty_spans[gid][:bs],
+                    )
                 )
                 self._windowed_dirty[gid] = True
                 continue
@@ -989,6 +997,8 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             else:
                 self._block_table_dirty_cols[gid] = copy_cols
                 self._block_table_dirty_rows[gid] = max(prev_rows, actual_bs)
+        if windowed:
+            update_windowed_page_tables(windowed, actual_bs)
         for start in range(0, len(copies), 4):
             copy_page_tables(copies[start : start + 4], actual_bs)
         meta.num_extends = num_extends

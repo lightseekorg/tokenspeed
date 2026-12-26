@@ -348,23 +348,13 @@ def copy_page_table(source: torch.Tensor, out: torch.Tensor, live_rows: int) -> 
         )
 
 
-@triton.jit(
-    do_not_specialize=[
-        "live_rows",
-        "window_width",
-        "window_stride",
-        "first_cols_stride",
-        "out_cols",
-        "out_stride",
-        "prev_spans_stride",
-    ],
-    do_not_specialize_on_alignment=["Windows", "FirstCols", "Out", "PrevSpans"],
-)
-def _update_windowed_page_table_kernel(
+@triton.jit
+def _update_windowed_part(
     Windows,
     FirstCols,
     Out,
     PrevSpans,
+    row,
     live_rows,
     window_width,
     window_stride,
@@ -374,7 +364,6 @@ def _update_windowed_page_table_kernel(
     prev_spans_stride,
     block_size: tl.constexpr,
 ):
-    row = tl.program_id(0)
     row_i64 = row.to(tl.int64)
     out = Out + row_i64 * out_stride
     span_ptr = PrevSpans + row_i64 * prev_spans_stride
@@ -423,6 +412,98 @@ def _update_windowed_page_table_kernel(
     tl.store(span_ptr + 1, new_end)
 
 
+@triton.jit(
+    do_not_specialize=[
+        "live_rows",
+        "window_width",
+        "window_stride",
+        "first_cols_stride",
+        "out_cols",
+        "out_stride",
+        "prev_spans_stride",
+    ],
+    do_not_specialize_on_alignment=["Windows", "FirstCols", "Out", "PrevSpans"],
+)
+def _update_windowed_page_table_kernel(
+    Windows,
+    FirstCols,
+    Out,
+    PrevSpans,
+    live_rows,
+    window_width,
+    window_stride,
+    first_cols_stride,
+    out_cols,
+    out_stride,
+    prev_spans_stride,
+    block_size: tl.constexpr,
+):
+    _update_windowed_part(
+        Windows,
+        FirstCols,
+        Out,
+        PrevSpans,
+        tl.program_id(0),
+        live_rows,
+        window_width,
+        window_stride,
+        first_cols_stride,
+        out_cols,
+        out_stride,
+        prev_spans_stride,
+        block_size,
+    )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "live_rows",
+        "ww0", "ws0", "fs0", "or0", "oc0", "os0", "ps0",
+        "ww1", "ws1", "fs1", "or1", "oc1", "os1", "ps1",
+    ],  # fmt: skip
+    do_not_specialize_on_alignment=["W0", "F0", "O0", "P0", "W1", "F1", "O1", "P1"],
+)
+def _update_windowed_page_tables_kernel(W0, F0, O0, P0, ww0, ws0, fs0, or0, oc0, os0, ps0, W1, F1, O1, P1, ww1, ws1, fs1, or1, oc1, os1, ps1, live_rows, block_size: tl.constexpr,):  # fmt: skip
+    row = tl.program_id(0)
+    if tl.program_id(1) == 0:
+        if row < or0:
+            _update_windowed_part(W0, F0, O0, P0, row, live_rows, ww0, ws0, fs0, oc0, os0, ps0, block_size)  # fmt: skip
+    elif row < or1:
+        _update_windowed_part(W1, F1, O1, P1, row, live_rows, ww1, ws1, fs1, oc1, os1, ps1, block_size)  # fmt: skip
+
+
+def _check_windowed_page_table(
+    windows: torch.Tensor,
+    first_cols: torch.Tensor,
+    out: torch.Tensor,
+    prev_spans: torch.Tensor,
+    live_rows: int,
+) -> None:
+    if (
+        windows.dtype != torch.int32
+        or first_cols.dtype != torch.int32
+        or out.dtype != torch.int32
+        or prev_spans.dtype != torch.int32
+    ):
+        raise ValueError("windowed page table tensors must be int32")
+    if (
+        windows.ndim != 2
+        or first_cols.ndim != 1
+        or out.ndim != 2
+        or prev_spans.ndim != 2
+    ):
+        raise ValueError("windowed page table requires 2-D tables and 1-D starts")
+    if windows.stride(1) != 1 or out.stride(1) != 1 or prev_spans.stride(1) != 1:
+        raise ValueError("windowed page table columns must be contiguous")
+    if prev_spans.shape != (out.shape[0], 2):
+        raise ValueError("prev_spans must have shape [out.shape[0], 2]")
+    if (
+        not 0 <= live_rows <= min(windows.shape[0], first_cols.shape[0], out.shape[0])
+        or windows.shape[1] > out.shape[1]
+    ):
+        raise ValueError("windowed page table update exceeds capacity")
+
+
 def update_windowed_page_table(
     windows: torch.Tensor,
     first_cols: torch.Tensor,
@@ -449,29 +530,7 @@ def update_windowed_page_table(
         live_rows: Number of active rows to populate; rows ``[live_rows, rows)``
             are cleared to zero.
     """
-    if (
-        windows.dtype != torch.int32
-        or first_cols.dtype != torch.int32
-        or out.dtype != torch.int32
-        or prev_spans.dtype != torch.int32
-    ):
-        raise ValueError("windowed page table tensors must be int32")
-    if (
-        windows.ndim != 2
-        or first_cols.ndim != 1
-        or out.ndim != 2
-        or prev_spans.ndim != 2
-    ):
-        raise ValueError("windowed page table requires 2-D tables and 1-D starts")
-    if windows.stride(1) != 1 or out.stride(1) != 1 or prev_spans.stride(1) != 1:
-        raise ValueError("windowed page table columns must be contiguous")
-    if prev_spans.shape != (out.shape[0], 2):
-        raise ValueError("prev_spans must have shape [out.shape[0], 2]")
-    if (
-        not 0 <= live_rows <= min(windows.shape[0], first_cols.shape[0], out.shape[0])
-        or windows.shape[1] > out.shape[1]
-    ):
-        raise ValueError("windowed page table update exceeds capacity")
+    _check_windowed_page_table(windows, first_cols, out, prev_spans, live_rows)
     if not out.shape[0]:
         return
     if not out.shape[1]:
@@ -530,4 +589,41 @@ def update_windowed_page_table(
         out.stride(0),
         prev_spans.stride(0),
         block_size=_WINDOWED_BLOCK,
+    )
+
+
+def update_windowed_page_tables(
+    updates: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
+    live_rows: int,
+) -> None:
+    on_gpu = [
+        out.is_cuda
+        and out.shape[0] > 0
+        and out.shape[1] > 0
+        and all(t.device == out.device for t in (windows, first_cols, prev_spans))
+        for windows, first_cols, out, prev_spans in updates
+    ]
+    if len(updates) != 2 or not all(on_gpu):
+        for update in updates:
+            update_windowed_page_table(*update, live_rows)
+        return
+    args = []
+    for windows, first_cols, out, prev_spans in updates:
+        _check_windowed_page_table(windows, first_cols, out, prev_spans, live_rows)
+        args += [
+            windows if windows.numel() else out,
+            first_cols if first_cols.numel() else prev_spans.reshape(-1),
+            out,
+            prev_spans,
+            windows.shape[1],
+            windows.stride(0),
+            first_cols.stride(0),
+            out.shape[0],
+            out.shape[1],
+            out.stride(0),
+            prev_spans.stride(0),
+        ]
+    rows = max(update[2].shape[0] for update in updates)
+    _update_windowed_page_tables_kernel[(rows, 2)](
+        *args, live_rows, block_size=_WINDOWED_BLOCK
     )
