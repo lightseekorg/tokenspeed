@@ -2128,14 +2128,16 @@ room: a decode rank sends `["DecodeWaiting", cache, room...]` for its
 connected rooms whose manifest has not gone out (an announced room only once
 noticed), and a prefill rank sends `["PrefillProgress", rank, room...]` for
 its rooms whose remote decode has not gone out, leaving out a deferring
-rank's rooms past the pages-held mark. A prefill rank restarts a tracked
+rank's rooms past the pages-held mark, and for its rooms whose transfer
+submitted a batch of writes since the previous report (a batch goes out once
+the previous one returned). A prefill rank restarts a tracked
 room's bootstrap clock, or an unclaimed room's clock, at each report, and
 answers a room it already failed with `Failed`; a decode rank restarts the
 wait for the notice and the wait for the KV at each report from one of the
 room's own prefill ranks. Because the reports come from the loops, a loop
-that stops (a hung forward, a dead process) stops them, and the wait fails a
-timeout later. The decode's wait for its own admission and the transfer
-itself stay bounded from their start.
+that stops (a hung forward, a dead process) stops them, as does a write
+that does not return, and the wait fails a timeout later. The decode's wait
+for its own admission stays bounded from its start.
 A peer keeps state only
 for the rooms of requests the loop tracks (a sleep waits for those alone),
 with one exception on the prefill side: a room the decode node pre-allocated

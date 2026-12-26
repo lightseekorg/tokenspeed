@@ -207,17 +207,17 @@ toward to the server waiting on them:
   those requests. A request the prefill server already failed is reported
   failed back at once.
 - A prefill rank reports the requests that are still queued or computing
-  there and whose transfer has not started. Each report restarts the Decode
-  server's wait for the notice under `deferred`, and its wait for the KV after
-  it published the destination under `early`.
+  there, and the requests whose KV transfer submitted another batch of writes
+  since its previous report. Each report restarts the Decode server's wait for
+  the notice under `deferred`, and its wait for the KV once it published the
+  destination.
 
-A long prefill queue, a long prompt, or a full Decode server therefore adds
-latency rather than a failure, while a server whose loop stopped, or that lost
-the request, fails it one timeout after its last report. The following waits
-remain bounded from their start: the Decode server's wait for its own
-admission (from registration under `early`, from the notice under
-`deferred`), and the KV transfer itself, which starts when the prefill rank
-stops reporting the request.
+A long prefill queue, a long prompt, a slow transfer, or a full Decode server
+therefore adds latency rather than a failure, while a server whose loop
+stopped, that lost the request, or whose transfer write does not return fails
+it one timeout after its last report. Only the Decode server's wait for its
+own admission remains bounded from its start: from registration under
+`early`, from the notice under `deferred`.
 
 ### Deferred allocation limits
 
