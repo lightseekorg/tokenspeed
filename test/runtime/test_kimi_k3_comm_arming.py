@@ -1401,6 +1401,7 @@ def test_owned_rows_gather_on_alternating_parities(monkeypatch):
 @pytest.mark.parametrize("rows", [511, 512])
 def test_mix_for_moe_keeps_owned_rows_in_the_decode_junction(monkeypatch, rows):
     """At owned-row widths the attention junction scatters the residual's columns; below, the row junction is asked."""
+    from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm
 
     monkeypatch.setattr(
@@ -1415,6 +1416,7 @@ def test_mix_for_moe_keeps_owned_rows_in_the_decode_junction(monkeypatch, rows):
         lambda: SimpleNamespace(is_cdna4=False),
     )
     comm = object.__new__(K3AttnComm)
+    comm.mapping = Mapping(rank=0, world_size=8, attn_tp_size=8, moe_tp_size=8)
     partial = torch.empty((rows, 7168), dtype=torch.bfloat16)
     prefix, blocks = object(), object()
     weights = (object(), object(), object())
@@ -1453,6 +1455,44 @@ def test_mix_for_moe_keeps_owned_rows_in_the_decode_junction(monkeypatch, rows):
         assert mixed is None
         owned_mix.assert_not_called()
         row_mix.assert_called_once()
+
+
+def test_mix_for_moe_scatters_columns_only_for_the_tp_moe(monkeypatch):
+    """The attention-DP tail adds its own rows, so its MoE input mix leaves no column blocks."""
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm
+
+    monkeypatch.setattr(
+        K3AttnComm, "attnres_junction", SimpleNamespace(ranks=4, max_rows=1024)
+    )
+    owned_mix = Mock(return_value="owned")
+    monkeypatch.setattr(K3AttnComm, "mix_owned_rows", owned_mix)
+    monkeypatch.setattr(
+        "tokenspeed.runtime.models.kimi_k3_comm.current_platform",
+        lambda: SimpleNamespace(is_cdna4=False),
+    )
+    comm = object.__new__(K3AttnComm)
+    comm.mapping = Mapping(
+        rank=0, world_size=8, attn_tp_size=4, attn_dp_size=2, moe_ep_size=8
+    )
+    weights = (object(), object(), object())
+    mixed = comm.mix_for_moe(
+        torch.empty((256, 7168), dtype=torch.bfloat16),
+        object(),
+        object(),
+        weights[0],
+        weights[1],
+        eps=1e-6,
+        out_norm_weight=weights[2],
+        out_norm_eps=1e-6,
+        num_valid_blocks=3,
+        residual_is_sharded=True,
+        published=None,
+        window_round=None,
+        defer_gather=False,
+    )
+    assert mixed == "owned"
+    assert owned_mix.call_args.kwargs["scatter_columns"] is False
 
 
 @pytest.mark.parametrize(
