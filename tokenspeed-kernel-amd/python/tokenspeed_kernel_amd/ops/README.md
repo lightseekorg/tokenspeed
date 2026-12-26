@@ -146,11 +146,14 @@ Qwen3.8-Flash-Next decode batches.
   inner stride is one. Quantization scales and block sizes are not supported.
 - The prefill kernel takes any `M` and `N`; `K` must be a multiple of 128 and
   at least 256.
-- Automatic selection uses the prefill kernel for the Kimi K3 projection shapes
-  and the Qwen4-35B-A3B TP1 GDN in_proj, attention QKV and attention o_proj
-  in `_PREFILL_SHAPES` when its workgroups, one 256x256 output block per CU,
-  keep most CUs busy. Long reductions past two rounds of workgroups also
-  need nearly every CU busy (o_proj: 6145-8192 and 12545-16384 rows).
+- Automatic selection uses the prefill kernel when its workgroups, one
+  256x256 output block per CU, keep most CU time busy over all rounds: 70%
+  for the Kimi K3 projection shapes in `_K3_PREFILL_SHAPES` (MI355X: at least
+  even with hipBLASLt above it, up to 1.28x, at any reduction length), and
+  77% for the Qwen4-35B-A3B TP1 GDN in_proj, attention QKV and attention
+  o_proj in `_QWEN4_PREFILL_SHAPES`, whose long reductions past two rounds
+  also need nearly every CU busy (MI350X; o_proj: 6145-8192 and 12545-16384
+  rows).
 - On MI350X the prefill kernel issues MFMAs in 96-97% of its loop's cycles
   (in-kernel timestamps), so its 1.0-1.1 PFLOP/s is not a schedule limit: the
   shader clock under this load is 1.2-1.45 GHz (power management), and per

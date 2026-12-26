@@ -50,20 +50,22 @@ LARGEM_MIN_K = 4 * LARGEM_BLOCK_K
 
 _SUPPORTED_DTYPES = {torch.float16, torch.bfloat16}
 
-# Kimi K3 TP8 per-rank BF16 projections, as (N, K), where cold-cache rocprofv3
-# sweeps on MI355X find this kernel ahead of hipBLASLt when its workgroups keep
-# enough CUs busy.
-_PREFILL_SHAPES = frozenset(
+# Kimi K3 TP8 per-rank BF16 projections, as (N, K). On MI355X (cold weights:
+# event timing over rotated copies past the MALL, 2560-16384 rows) this kernel
+# is at least even with hipBLASLt, and up to 1.28x faster, wherever its
+# workgroups keep _K3_PREFILL_MIN_CU_UTILIZATION of the CU time busy over all
+# rounds, however long the reduction; below that hipBLASLt's smaller blocks
+# win by up to 1.6x.
+_K3_PREFILL_SHAPES = frozenset(
     {
         (6288, 7168),  # KDA fused q/k/v/gate/f_a/beta
         (2112, 7168),  # MLA q_a + kv_a
         (1536, 7168),  # MLA output gate; shared expert gate/up
         (3648, 7168),  # MLA q_a + kv_a + output gate
-        # K3.1 MLA packed input projection (q_a | kv_a | gate | indexer wk |
-        # weights_proj): 1.14x hipBLASLt at 4096 and 8192 rows (cold weights).
+        # K3.1 MLA packed input projection: q_a | kv_a | gate | indexer wk |
+        # weights_proj.
         (3808, 7168),
-        # Its gate and indexer rows alone, after a precomputed q_a/kv_a: 1.13x
-        # hipBLASLt at 8192 rows; the separate gate and indexer GEMMs took 1.3x.
+        # Its gate and indexer rows alone, after a precomputed q_a/kv_a.
         (1696, 7168),
         (3072, 512),  # MLA kv_b
         (7168, 1536),  # attention output
@@ -72,15 +74,21 @@ _PREFILL_SHAPES = frozenset(
         (7168, 4224),  # dense MLP down
         (3584, 7168),  # latent down
         (7168, 3584),  # latent up
-        # Qwen4-35B-A3B TP1 GDN in_proj and attention q|gate|k|v: 1-11%
-        # faster than hipBLASLt at every token count from 512 to 16384 where
-        # the CU rule below takes this kernel (cold-cache graph replay on
-        # MI350X). Its PLE key/value projection (10240 x 2048) lost 6% at
-        # 3072 tokens and stays off the list.
+    }
+)
+_K3_PREFILL_MIN_CU_UTILIZATION = 0.70
+# Qwen4-35B-A3B TP1 BF16 projections, as (N, K), measured on MI350X.
+_QWEN4_PREFILL_SHAPES = frozenset(
+    {
+        # GDN in_proj and attention q|gate|k|v: 1-11% faster than hipBLASLt
+        # at every token count from 512 to 16384 where the CU rule below takes
+        # this kernel (cold-cache graph replay on MI350X). Its PLE key/value
+        # projection (10240 x 2048) lost 6% at 3072 tokens and stays off the
+        # list.
         (12352, 2048),
         (9216, 2048),
-        # Qwen4 attention o_proj (2048 x 4096): rows where the CU rule takes
-        # this kernel, 6145-8192 and 12545-16384 (audit harness: cold weights,
+        # Attention o_proj (2048 x 4096): rows where the CU rule takes this
+        # kernel, 6145-8192 and 12545-16384 (audit harness: cold weights,
         # graph replay, two placements, every 256th row): 0.90-0.93x
         # hipBLASLt at 6145-6656 and 12545-13056, 0.87x at 16384, 1.00-1.01x
         # at 7424-8192 and 14592-16128, 1.02-1.04x at 6912-7168 and
@@ -93,12 +101,12 @@ _PREFILL_SHAPES = frozenset(
 # costs as much as a full one. This is the minimum fraction of CU time doing
 # work over all rounds; hipBLASLt picks among many block shapes and wins when
 # this kernel leaves more CUs idle.
-_PREFILL_MIN_CU_UTILIZATION = 0.77
-# Long reductions past two rounds favor hipBLASLt's larger blocks unless
-# nearly every CU stays busy.
-_PREFILL_LONG_K = 3584
-_PREFILL_LONG_K_MAX_ROUNDS = 2
-_PREFILL_LONG_K_MIN_CU_UTILIZATION = 0.92
+_QWEN4_PREFILL_MIN_CU_UTILIZATION = 0.77
+# On MI350X long reductions past two rounds favored hipBLASLt's larger blocks
+# unless nearly every CU stayed busy.
+_QWEN4_PREFILL_LONG_K = 3584
+_QWEN4_PREFILL_LONG_K_MAX_ROUNDS = 2
+_QWEN4_PREFILL_LONG_K_MIN_CU_UTILIZATION = 0.92
 
 
 def _dense16_mm_launch_metadata(grid, kernel, args):
@@ -824,7 +832,7 @@ def _supports_largem_shape(M: int, N: int, K: int) -> bool:
 
 
 def supports_gluon_mm_a16w16_prefill_gfx950(M: int, N: int, K: int) -> bool:
-    """Whether the prefill GEMM beats hipBLASLt for this K3 projection.
+    """Whether the prefill GEMM beats hipBLASLt for this K3 or Qwen4 projection.
 
     Args:
         M: Token count.
@@ -833,20 +841,24 @@ def supports_gluon_mm_a16w16_prefill_gfx950(M: int, N: int, K: int) -> bool:
 
     Returns:
         True for a measured K3 ``(N, K)`` whose workgroups keep the CUs at
-        least ``_PREFILL_MIN_CU_UTILIZATION`` busy, and for ``K`` of at least
-        ``_PREFILL_LONG_K``, run in at most ``_PREFILL_LONG_K_MAX_ROUNDS``
-        rounds or keep the CUs ``_PREFILL_LONG_K_MIN_CU_UTILIZATION`` busy.
+        least ``_K3_PREFILL_MIN_CU_UTILIZATION`` busy; for a measured Qwen4
+        ``(N, K)`` whose workgroups keep them ``_QWEN4_PREFILL_MIN_CU_UTILIZATION``
+        busy and, for ``K`` of at least ``_QWEN4_PREFILL_LONG_K``, run in at
+        most ``_QWEN4_PREFILL_LONG_K_MAX_ROUNDS`` rounds or keep them
+        ``_QWEN4_PREFILL_LONG_K_MIN_CU_UTILIZATION`` busy.
     """
-    if M < 1 or (N, K) not in _PREFILL_SHAPES:
+    if M < 1:
         return False
     workgroups = triton.cdiv(M, LARGEM_BLOCK_M) * triton.cdiv(N, LARGEM_BLOCK_N)
-    rounds = triton.cdiv(workgroups, LARGEM_NUM_CUS)
-    if workgroups < _PREFILL_MIN_CU_UTILIZATION * rounds * LARGEM_NUM_CUS:
+    busy = workgroups / (triton.cdiv(workgroups, LARGEM_NUM_CUS) * LARGEM_NUM_CUS)
+    if (N, K) in _K3_PREFILL_SHAPES:
+        return busy >= _K3_PREFILL_MIN_CU_UTILIZATION
+    if (N, K) not in _QWEN4_PREFILL_SHAPES or busy < _QWEN4_PREFILL_MIN_CU_UTILIZATION:
         return False
     return (
-        K < _PREFILL_LONG_K
-        or rounds <= _PREFILL_LONG_K_MAX_ROUNDS
-        or workgroups >= _PREFILL_LONG_K_MIN_CU_UTILIZATION * rounds * LARGEM_NUM_CUS
+        K < _QWEN4_PREFILL_LONG_K
+        or triton.cdiv(workgroups, LARGEM_NUM_CUS) <= _QWEN4_PREFILL_LONG_K_MAX_ROUNDS
+        or busy >= _QWEN4_PREFILL_LONG_K_MIN_CU_UTILIZATION
     )
 
 

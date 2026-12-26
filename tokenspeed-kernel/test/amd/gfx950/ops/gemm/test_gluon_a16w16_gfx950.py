@@ -364,17 +364,21 @@ def test_prefill_routes_k3_shapes_with_busy_cus() -> None:
     assert supports_gluon_mm_a16w16_prefill_gfx950(4000, 6288, 7168)
     assert not supports_gluon_mm_a16w16_prefill_gfx950(3072, 6288, 7168)
     assert not supports_gluon_mm_a16w16_prefill_gfx950(1024, 6288, 7168)
-    # Past two rounds the long qkvfab reduction needs nearly every CU busy:
-    # 8192 tokens busy 78% over four rounds, 12288 tokens 94% over five. The
-    # short attention output reduction keeps the base rule.
-    assert not supports_gluon_mm_a16w16_prefill_gfx950(8192, 6288, 7168)
+    # K3 shapes need 70% of the CU time busy however many rounds the long
+    # reductions take: 8192 tokens busy 78% over four rounds, 7168 tokens 91%
+    # over three, 3584 tokens 68% over two.
+    assert supports_gluon_mm_a16w16_prefill_gfx950(8192, 6288, 7168)
+    assert supports_gluon_mm_a16w16_prefill_gfx950(7168, 6288, 7168)
+    assert not supports_gluon_mm_a16w16_prefill_gfx950(3584, 6288, 7168)
     assert supports_gluon_mm_a16w16_prefill_gfx950(12288, 6288, 7168)
     assert supports_gluon_mm_a16w16_prefill_gfx950(8192, 7168, 1536)
+    # The attention output at 3328 tokens: 364 workgroups, 71% over two rounds.
+    assert supports_gluon_mm_a16w16_prefill_gfx950(3328, 7168, 1536)
     # K3.1 MLA: the packed input projection spans 15 workgroups across N and
     # its gate-and-indexer rows 7, so 8192 tokens busy 94% and 88% of the CUs.
     assert supports_gluon_mm_a16w16_prefill_gfx950(8192, 3808, 7168)
     assert supports_gluon_mm_a16w16_prefill_gfx950(4096, 3808, 7168)
-    assert not supports_gluon_mm_a16w16_prefill_gfx950(3072, 3808, 7168)
+    assert not supports_gluon_mm_a16w16_prefill_gfx950(2816, 3808, 7168)
     assert supports_gluon_mm_a16w16_prefill_gfx950(8192, 1696, 7168)
     assert not supports_gluon_mm_a16w16_prefill_gfx950(4096, 1696, 7168)
     # Unmeasured or losing shapes keep hipBLASLt at any token count.
