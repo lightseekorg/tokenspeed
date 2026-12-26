@@ -51,7 +51,10 @@ def test_host_zero_orders_write_clear_and_read_on_side_stream_without_recompile(
     host = torch.empty(4096, dtype=torch.uint8, pin_memory=True)
     source = torch.full((4096,), 173, dtype=torch.uint8, device="cuda")
     seen = torch.empty_like(source)
+    # Warm both Uint128 (aligned) and Uint8 (unaligned) variants before patching compile.
+    zero_byte_ranges(host, [(0, 16)], device=source.device)
     zero_byte_ranges(host, [(0, 1)], device=source.device)
+    torch.cuda.synchronize()
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with patch.object(cute, "compile", wraps=cute.compile) as compile_call:
@@ -98,3 +101,40 @@ def test_host_metadata_is_not_captured_as_temporary_cpu_storage():
         # Do not embed a temporary pinned CPU table in a replayable graph.
         with pytest.raises(RuntimeError, match="outside CUDA graph capture"):
             zero_byte_ranges(host, [(7, 3)], device="cuda")
+
+
+@pytest.mark.parametrize("extra_ranges", [0, 60])
+def test_host_zero_vec16_aligned_preserves_neighbors(extra_ranges):
+    base = torch.full((1_048_576,), 173, dtype=torch.uint8, pin_memory=True)
+    assert base.data_ptr() % 16 == 0
+    ranges = [(0, 16), (64, 27648), (32768, 73728), (131072, 262144)]
+    ranges.extend((524288 + i * 32, 16) for i in range(extra_ranges))
+    expected = base.clone()
+    for offset, size in ranges:
+        expected[offset : offset + size] = 0
+    zero_byte_ranges(base, ranges, device="cuda")
+    torch.cuda.synchronize()
+    assert torch.equal(base, expected)
+
+
+def test_host_zero_large_wave_bounds_cta_tiles():
+    from tokenspeed_kernel.ops.kvcache import cute_dsl as cute_dsl_module
+
+    # 2048 large 64 KiB ranges -> tiles should be max(1, cdiv(1024, 2048)) == 1, not 32.
+    base = torch.full((64 * 1024,), 0x5A, dtype=torch.uint8, pin_memory=True)
+    ranges = [(0, 64 * 1024)] * 2048
+    captured_tiles: list[int] = []
+    captured_keys: list[tuple] = []
+    orig_launch = cute_dsl_module._launch
+
+    def _spy_launch(key, factory, args, device):
+        captured_keys.append(key)
+        captured_tiles.append(int(args[3]))
+        return orig_launch(key, factory, args, device)
+
+    with patch.object(cute_dsl_module, "_launch", side_effect=_spy_launch):
+        zero_byte_ranges(base, ranges, device="cuda")
+    torch.cuda.synchronize()
+    assert captured_keys == [("zero_host_byte_ranges", 16)]
+    assert captured_tiles == [1]
+    assert base.eq(0).all()

@@ -115,6 +115,50 @@ def zero_byte_ranges(
         zero_device_byte_ranges(backing, ranges)
 
 
+def copy_byte_ranges(
+    backing: torch.Tensor,
+    ranges: list[tuple[int, int, int]],
+    *,
+    device: str | torch.device,
+) -> None:
+    """Copy wave-safe byte ranges within one contiguous uint8 allocation.
+
+    Args:
+        backing: Contiguous uint8 allocation; CUDA execution requires pinned
+            memory when the allocation is on the host.
+        ranges: ``(src_offset, dst_offset, size)`` triples relative to the
+            tensor's ``data_ptr``. Destinations must be mutually disjoint and
+            disjoint from all sources in the wave.
+        device: Execution device. GPU work follows its current stream; callers
+            retain host allocations until that work completes. CPU execution
+            copies CPU allocations synchronously.
+    """
+    if not ranges:
+        return
+    from tokenspeed_kernel.ops.kvcache.cute_dsl import (
+        _validate_copy_byte_ranges,
+        cute_dsl_copy_host_byte_ranges,
+    )
+
+    _validate_copy_byte_ranges(backing, ranges)
+
+    execution_device = torch.device(device)
+    if execution_device.type == "cpu":
+        if backing.device.type != "cpu":
+            raise ValueError("CPU copying requires host storage")
+        for src_offset, dst_offset, size in ranges:
+            backing[dst_offset : dst_offset + size].copy_(
+                backing[src_offset : src_offset + size]
+            )
+    elif backing.device.type == "cpu":
+        cute_dsl_copy_host_byte_ranges(backing, ranges, device=execution_device)
+    else:
+        for src_offset, dst_offset, size in ranges:
+            backing[dst_offset : dst_offset + size].copy_(
+                backing[src_offset : src_offset + size]
+            )
+
+
 def zero_page_groups(backing, groups):
     """Clear validated pages across monolithic arena groups, on the current stream.
 
