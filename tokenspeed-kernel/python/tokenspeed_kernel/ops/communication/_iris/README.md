@@ -245,6 +245,10 @@ window. Prefill, the QKVG all-to-all rows, INT8 payloads, draft taps, the
 column-split intermediate exchange and each forward's last gather keep their
 exit waits.
 
+The MoE input gather copies a 2048-byte packet tile with two 64-lane
+subgroups at 16 bytes per lane on TP4 and for TP8 MXFP4. TP8 BF16 retains
+four subgroups. Both launches use the same packet layout and peer waits.
+
 Batches below the reduce-scatter range complete their routes column-owned in
 one launch, with its own mailboxes and per-(token, owner) stages: rank q sums
 the partials of columns [512q, 512q + 512) of every route and publishes them

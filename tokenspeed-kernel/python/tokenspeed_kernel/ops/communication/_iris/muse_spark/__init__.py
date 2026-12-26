@@ -1799,6 +1799,12 @@ class MuseIrisState:
         )
         return result, output_ids, output_weights
 
+    @staticmethod
+    def _moe_input_gather_num_warps(world_size: int, *, quantized: bool) -> int:
+        # At 16 bytes per lane, two subgroups cover the 2048-byte tile.
+        # Four repeat the peer loads but still help some TP8 BF16 batches.
+        return 2 if world_size == 4 or (world_size == 8 and quantized) else 4
+
     def _launch_moe_input_gather(
         self,
         packet: torch.Tensor,
@@ -1823,14 +1829,17 @@ class MuseIrisState:
             self.all_reduce.peers.addresses[: self.world_size],
             rows,
         )
+        num_warps = self._moe_input_gather_num_warps(
+            self.world_size, quantized=quantized
+        )
         options = dict(
             RANK=self.all_reduce.rank_in_group,
             QUANTIZED=quantized,
             EXIT_BARRIER=exit_wait,
             FLAG_ROWS=_MUSE_ROW_GATHER_PROGRAMS,
             BLOCK=2048,
-            NUM_WARPS=4,
-            num_warps=4,
+            NUM_WARPS=num_warps,
+            num_warps=num_warps,
             WAIT_VMEM=self._arch.wait_vmem,
         )
         if compile_only:
