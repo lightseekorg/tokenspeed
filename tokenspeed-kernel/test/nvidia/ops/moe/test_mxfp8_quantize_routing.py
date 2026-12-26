@@ -184,10 +184,12 @@ def test_quantize_matches_flashinfer_byte_for_byte(rows, hidden, strided):
         (300, 16, 896, 0, 896, 16),
         (512, 16, 896, 0, 896, 32),
         (512, 16, 896, 0, 896, 8),
-        # Past one histogram pass: two and four passes of 8192 routes.
+        # Two passes in one launch, then the count launch: whole slices, a part slice, a local half.
         (1024, 16, 896, 0, 896, 32),
         (2048, 16, 896, 0, 896, 64),
+        (1100, 16, 896, 0, 896, 32),
         (2048, 16, 896, 448, 448, 32),
+        (1500, 16, 896, 448, 448, 64),
         # A route tile that is not a power of two, in one pass and in two.
         (512, 16, 896, 0, 896, 192),
         (1024, 16, 896, 0, 896, 192),
@@ -286,7 +288,9 @@ def test_routing_compiles_once_per_route_bucket(first, rest, repeated):
         )
 
     plan(first)
-    with assert_no_triton_compile(mxfp8_routing._mxfp8_quantize_routing_kernel):
+    with assert_no_triton_compile(
+        mxfp8_routing._mxfp8_quantize_routing_kernel, mxfp8_routing._route_count_kernel
+    ):
         for rows in rest:
             plan(rows)
 
