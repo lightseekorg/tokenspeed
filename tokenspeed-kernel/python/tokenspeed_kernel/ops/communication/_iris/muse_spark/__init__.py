@@ -3390,6 +3390,14 @@ def prepare_muse_communication(
             f"Muse producer capacity of {capacity} BF16 elements exceeds the "
             f"{2**31 - 1} bytes 32-bit buffer offsets address"
         )
+    # Route reduce-scatter uses the same 32-bit byte offsets into a
+    # separate BF16 buffer, with all routes for one token in each row.
+    route_elements = owned_route_max_rows * _MUSE_TOPK * _MUSE_ROUTE_WIDTH
+    if route_elements * torch.bfloat16.itemsize > 2**31 - 1:
+        raise ValueError(
+            f"Muse route capacity of {owned_route_max_rows} rows exceeds the "
+            f"{2**31 - 1} bytes 32-bit buffer offsets address"
+        )
     size = MuseIrisState.heap_bytes(
         capacity,
         world_size=group.size(),

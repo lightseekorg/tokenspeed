@@ -22,10 +22,36 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+from tokenspeed_kernel.platform import current_platform
 from transformers.configuration_utils import PretrainedConfig
+
+from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.utils.server_args import ServerArgs
 
 FULL_ATTENTION = "full_attention"
 SLIDING_ATTENTION = "sliding_attention"
+
+MUSE_OWNED_ROWS_MAX_TOKENS = 8192
+# At 24576 rows the largest BF16 route buffer fits in signed 32-bit byte offsets.
+MUSE_OWNED_ROWS_LIMIT_TOKENS = 24576
+
+
+def muse_owned_rows_limit(chunk_size: int | None, numerics: str) -> int:
+    """Return the owned-row limit for prefill and the KV cache identity.
+
+    Owned rows change the order of attention and expert sums. Bitwise
+    execution keeps the original limit even with larger prefill chunks.
+    """
+    if numerics in BITWISE_ENVELOPES or chunk_size is None:
+        return MUSE_OWNED_ROWS_MAX_TOKENS
+    return min(
+        max(chunk_size, MUSE_OWNED_ROWS_MAX_TOKENS), MUSE_OWNED_ROWS_LIMIT_TOKENS
+    )
 
 
 class MuseSparkConfig(PretrainedConfig):
@@ -158,6 +184,72 @@ class MuseSparkConfig(PretrainedConfig):
         kwargs["architectures"] = ["MuseSparkForConditionalGeneration"]
         kwargs["tie_word_embeddings"] = False
         super().__init__(**kwargs)
+
+    def supports_iris_owned_rows(self, mapping: Mapping) -> bool:
+        """Static layout constraints shared by dispatch and cache identity."""
+        return (
+            current_platform().is_cdna4
+            and mapping.pp_size == 1
+            and mapping.attn.tp_size == mapping.moe.tp_ep_size
+            and mapping.attn.tp_size in (4, 8)
+            and (mapping.moe.tp_size == 1 or mapping.moe.ep_size == 1)
+            and self.hidden_size == 8192
+            and self.moe_hidden_size == 4096
+            and self.num_local_experts == 256
+            and self.num_experts_per_tok == 8
+        )
+
+    def supports_down_columns(
+        self, mapping: Mapping, *, expert_kind: str | None, fp8_activation: bool
+    ) -> bool:
+        """Whether this expert layout supports a column-split down projection."""
+        return (
+            current_platform().is_cdna4
+            and expert_kind == "mxfp4"
+            and not fp8_activation
+            and mapping.moe.tp_size == 8
+            and mapping.moe.ep_size == 1
+            and self.moe_hidden_size == 4096
+            and self.moe_intermediate_size == 4096
+            and self.num_local_experts == 256
+            and self.num_experts_per_tok == 8
+        )
+
+    def kv_producer_options(
+        self, args: ServerArgs, *, quantization: str | None
+    ) -> dict[str, int | str]:
+        """Return the owned-row choices that affect rounding of cached KV.
+
+        Keep the default deployment ID when the limit stays at 8192.
+        Larger limits include both collective settings, even at their defaults.
+        """
+        mapping = args.mapping
+        assert mapping is not None
+        limit = muse_owned_rows_limit(args.chunked_prefill_size, args.numerics)
+        # Expert parallelism does not need the TP route staging buffer.
+        large_owned_rows = (
+            limit > MUSE_OWNED_ROWS_MAX_TOKENS
+            and self.supports_iris_owned_rows(mapping)
+            and mapping.nnodes == 1
+            and not args.force_deterministic_rsag
+            and not args.batch_invariant_collectives
+            and (
+                mapping.moe.tp_size == 1
+                or self.supports_down_columns(
+                    mapping,
+                    expert_kind=quantization,
+                    fp8_activation=args.moe_mxfp4_fp8_activation,
+                )
+            )
+        )
+        options: dict[str, int | str] = {}
+        if large_owned_rows:
+            options["muse_owned_rows_limit"] = limit
+        if large_owned_rows or args.owned_attention_output != "reduce-scatter":
+            options["owned_attention_output"] = args.owned_attention_output
+        if large_owned_rows or args.prefill_collective_payload != "bf16":
+            options["prefill_collective_payload"] = args.prefill_collective_payload
+        return options
 
     def uses_rope(self, layer_id: int) -> bool:
         """Return whether zero-based decoder layer ``layer_id`` applies interleaved RoPE."""

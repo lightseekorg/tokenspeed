@@ -832,6 +832,7 @@ def _muse_tp_owned_forward_worker(
     from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
     from tokenspeed.runtime.models.muse_spark import MuseSparkMoE
+    from tokenspeed.runtime.utils.env import global_server_args_dict
 
     torch.set_grad_enabled(False)
     torch.set_default_dtype(torch.bfloat16)
@@ -931,8 +932,32 @@ def _muse_tp_owned_forward_worker(
         moe.experts.w2_weight.normal_(0, 0.02)
     moe.experts.process_weights_after_loading(moe.experts)
     moe.gate.process_weights_after_loading(moe.gate)
-    _, state = _prepare_muse_backend(world_size, None, moe, expert_tp_size=world_size)
-    for rows in (192, 193, 1029):
+    capacity = 24576 if down_columns else 8192
+    global_server_args_dict["chunked_prefill_size"] = capacity
+    _, state = _prepare_muse_backend(
+        world_size, None, moe, expert_tp_size=world_size, max_num_tokens=capacity
+    )
+    sizes = (192, 193, 1029)
+    if down_columns:
+        # Exercise the wider sort and a partial last shard beyond 8192 rows.
+        sizes += (capacity - 1,)
+
+        # BF16 layers share this state but reduce raw routes. Put a distinct
+        # sum on each owner's last live row and check the final padding row.
+        rows = capacity - 1
+        local_rows = (rows + world_size - 1) // world_size
+        routes = state.acquire_owned_route_input(rows)
+        routes.zero_()
+        for owner in range(world_size):
+            last = min(rows, (owner + 1) * local_rows) - 1
+            routes.view(rows, 8, 4096)[last].fill_(owner + rank + 1)
+        reduced = state.reduce_scatter_owned_routes(routes, None, rows, exit_wait=True)
+        expected = torch.zeros_like(reduced)
+        valid = min(local_rows, rows - rank * local_rows)
+        expected[valid - 1].fill_(sum(rank + peer + 1 for peer in range(world_size)))
+        torch.testing.assert_close(reduced, expected, atol=0, rtol=0)
+
+    for rows in sizes:
         local_rows = (rows + world_size - 1) // world_size
         first = rank * local_rows
         valid = min(local_rows, rows - first)
@@ -953,44 +978,40 @@ def _muse_tp_owned_forward_worker(
             )
             expected_rows = expected_rows.clone()
             expected = expected_rows[first : first + valid]
+
+            def run_owned(*, exit_wait: bool):
+                result, _ = moe(
+                    local,
+                    local.float(),
+                    rows,
+                    rows,
+                    rows,
+                    project=True,
+                    payload="bf16",
+                    exit_wait=exit_wait,
+                )
+                return result
+
+            if rows > 8192:
+                # Large prefills wait at exit and exchange sorted intermediates.
+                flags = state.intermediate_gather_flags.clone()
+                actual = run_owned(exit_wait=True)
+                assert not torch.equal(flags, state.intermediate_gather_flags)
+                torch.testing.assert_close(
+                    actual[:valid], expected, atol=2**-7, rtol=2**-7
+                )
+                assert not actual[valid:].count_nonzero()
+                break
+
             # Owned decode layers skip the exit waits: the MoE-input gather's
             # and the route reduce-scatter's (or, with down_columns, the MoE
             # input gather's ahead of the waiting column-split exchange).
             assert state.can_skip_owned_exit_waits(rows)
-            exit_free, _ = moe(
-                local,
-                local.float(),
-                rows,
-                rows,
-                rows,
-                project=True,
-                payload="bf16",
-                exit_wait=False,
-            )
-            exit_free = exit_free.clone()
+            exit_free = run_owned(exit_wait=False).clone()
             # The waiting run's first collective also closes whatever source
             # the exit-free run left open.
-            actual, _ = moe(
-                local,
-                local.float(),
-                rows,
-                rows,
-                rows,
-                project=True,
-                payload="bf16",
-                exit_wait=True,
-            )
-            actual = actual.clone()
-            repeat, _ = moe(
-                local,
-                local.float(),
-                rows,
-                rows,
-                rows,
-                project=True,
-                payload="bf16",
-                exit_wait=True,
-            )
+            actual = run_owned(exit_wait=True).clone()
+            repeat = run_owned(exit_wait=True)
             if torch.equal(repeat.view(torch.int16), actual.view(torch.int16)):
                 # Only waits differ, so a run that repeats its bits keeps them.
                 assert torch.equal(
@@ -1131,19 +1152,20 @@ def _muse_owned_far_rows_worker(rank, world_size, device):
     assert producer.numel() == cap * 8192
     assert scratch.numel() == (cap * 8192 + world_size - 1) // world_size
     assert state.can_use_owned_rows(cap) and not state.can_use_owned_rows(cap + 1)
-    with pytest.raises(ValueError, match="32-bit buffer offsets"):
-        prepare_muse_communication(
-            group=dist.group.WORLD,
-            rank_in_group=rank,
-            staged_max_numel=0,
-            producer_direct_max_numel=2**30,
-            enable_lamport=False,
-            owned_route_max_rows=0,
-            intermediate_gather_max_rows=0,
-            all_reduce=None,
-            int8_payloads=False,
-            device=device,
-        )
+    for elements, route_rows in ((2**30, 0), (cap * 8192, 32768)):
+        with pytest.raises(ValueError, match="32-bit buffer offsets"):
+            prepare_muse_communication(
+                group=dist.group.WORLD,
+                rank_in_group=rank,
+                staged_max_numel=0,
+                producer_direct_max_numel=elements,
+                enable_lamport=False,
+                owned_route_max_rows=route_rows,
+                intermediate_gather_max_rows=0,
+                all_reduce=None,
+                int8_payloads=False,
+                device=device,
+            )
     # One-hot rows make the owned QKVG projection exact.
     columns = []
     for index, (name, width) in enumerate(
