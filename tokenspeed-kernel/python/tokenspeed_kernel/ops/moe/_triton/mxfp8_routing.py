@@ -262,15 +262,8 @@ def _route_plan_block(
         tl.store(permuted_to_token + total_ctas * TILE, -1)
 
 
-@triton.jit(
-    do_not_specialize=[
-        "x_stride",
-        "rows",
-        "quant_programs",
-        "plan_programs",
-        "num_slices",
-    ]
-)
+# The row stride keeps its alignment specialization, so the BF16 row loads vectorize.
+@triton.jit(do_not_specialize=["rows", "quant_programs", "plan_programs", "num_slices"])
 def _mxfp8_quantize_routing_kernel(
     x,
     x_stride,

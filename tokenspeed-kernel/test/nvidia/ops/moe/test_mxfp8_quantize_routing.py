@@ -27,6 +27,8 @@ uses both must return what it returns when FlashInfer routes the same routes.
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import pytest
 import torch
 
@@ -293,6 +295,42 @@ def test_routing_compiles_once_per_route_bucket(first, rest, repeated):
     ):
         for rows in rest:
             plan(rows)
+
+
+def test_row_stride_compiles_once_per_alignment_class():
+    """The row stride specializes on its 16-element alignment alone.
+
+    Contiguous rows, as the warm-up quantizes, take the class every 16-aligned
+    stride does; an unaligned stride adds one compile, which its other rows and
+    strides reuse.
+    """
+    kernel = mxfp8_routing._mxfp8_quantize_routing_kernel
+
+    def quantize(rows, pad):
+        wide = _activations(rows, 3584 + pad, seed=rows + pad)
+        ids, weights = _routes(rows, 16, 896, seed=rows)
+        triton_mxfp8_quantize_routing(
+            wide[:, :3584],
+            ids,
+            num_experts=896,
+            local_expert_offset=0,
+            num_local_experts=896,
+            routing=_slot(rows, 16, 896, 8, weights),
+            enable_pdl=False,
+        )
+
+    assert_warmup_covers(
+        [kernel],
+        lambda: quantize(65, 0),
+        lambda case: quantize(*case),
+        [(100, 0), (128, 32), (77, 64)],
+    )
+    with patch.object(kernel, "_do_compile", wraps=kernel._do_compile) as compiles:
+        quantize(65, 8)
+    assert compiles.call_count == 1
+    with assert_no_triton_compile(kernel):
+        for rows, pad in ((66, 24), (128, 8), (90, 40)):
+            quantize(rows, pad)
 
 
 class _Experts(torch.nn.Module):
