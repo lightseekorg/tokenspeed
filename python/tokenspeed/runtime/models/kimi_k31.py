@@ -574,11 +574,18 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
                 [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
                 dim=-1,
             )
-            gate = kimi3_mla_gate_projection(
-                hidden_states,
-                self.fused_qkv_a_proj_with_mqa.weight,
-                self._qkv_a_width,
-            )
+            if self.qkv_gate_indexer_weight is None:
+                gate = kimi3_mla_gate_projection(
+                    hidden_states,
+                    self.fused_qkv_a_proj_with_mqa.weight,
+                    self._qkv_a_width,
+                )
+            else:
+                # The packed weight's indexer key and head-weight rows follow
+                # the gate rows: one GEMM over the attention input projects both.
+                gate, index_key_weights = kimi3_mla_gate_projection(
+                    hidden_states, self.qkv_gate_indexer_weight, self._qkv_a_width
+                ).split([self._gate_width, self._indexer_output_size], dim=-1)
         elif (
             self.qkv_gate_indexer_weight is not None
             and block_scale is None

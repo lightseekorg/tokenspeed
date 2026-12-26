@@ -59,6 +59,12 @@ _PREFILL_SHAPES = frozenset(
         (2112, 7168),  # MLA q_a + kv_a
         (1536, 7168),  # MLA output gate; shared expert gate/up
         (3648, 7168),  # MLA q_a + kv_a + output gate
+        # K3.1 MLA packed input projection (q_a | kv_a | gate | indexer wk |
+        # weights_proj): 1.14x hipBLASLt at 4096 and 8192 rows (cold weights).
+        (3808, 7168),
+        # Its gate and indexer rows alone, after a precomputed q_a/kv_a: 1.13x
+        # hipBLASLt at 8192 rows; the separate gate and indexer GEMMs took 1.3x.
+        (1696, 7168),
         (3072, 512),  # MLA kv_b
         (7168, 1536),  # attention output
         (7168, 768),  # shared expert down

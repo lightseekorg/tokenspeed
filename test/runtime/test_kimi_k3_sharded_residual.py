@@ -773,6 +773,7 @@ def test_mla_forward_takes_precomputed_qkv_a_and_projects_only_the_gate():
         qk_rope_head_dim=2,
         _qkv_a_width=14,
         fused_qkv_a_proj_with_mqa=SimpleNamespace(weight=weight),
+        qkv_gate_indexer_weight=None,
         fused_qk_layernorm=mock.Mock(),
         absorbed_weights_k_major=True,
         o_proj=SimpleNamespace(supports_fp8_group128_input=False),
@@ -820,6 +821,57 @@ def test_mla_forward_takes_precomputed_qkv_a_and_projects_only_the_gate():
             projection_out=None,
             precomputed_qkv_a=precomputed,
         )
+
+
+def test_mla_forward_projects_the_gate_and_index_keys_in_one_gemm():
+    from tokenspeed.runtime.models import kimi_k31
+
+    tokens, hidden_size = 4, 16
+    hidden = torch.randn(tokens, hidden_size)
+    # [q_a | kv_a+rope | gate | indexer wk | weights_proj] rows.
+    packed = torch.randn(14 + 6 + 3, hidden_size)
+    precomputed = torch.randn(tokens, 14)
+    attention = SimpleNamespace(
+        q_lora_rank=8,
+        kv_lora_rank=4,
+        qk_rope_head_dim=2,
+        _qkv_a_width=14,
+        _gate_width=6,
+        _indexer_output_size=3,
+        fused_qkv_a_proj_with_mqa=SimpleNamespace(weight=packed[:20]),
+        qkv_gate_indexer_weight=packed,
+        fused_qk_layernorm=mock.Mock(),
+        absorbed_weights_k_major=True,
+        o_proj=SimpleNamespace(supports_fp8_group128_input=False),
+        q_b_wq_b_weight=None,
+        _takes_decode_front=mock.Mock(return_value=False),
+        _sparse_attention=mock.Mock(return_value=torch.randn(tokens, 6)),
+        _gate_project_output=mock.Mock(return_value=torch.randn(tokens, hidden_size)),
+        _project_qkv_gate_a=mock.Mock(side_effect=AssertionError("projected twice")),
+    )
+    attention._attend = functools.partial(
+        kimi_k31.KimiK31SparseMLAAttention._attend, attention
+    )
+    comm = SimpleNamespace(pre_attn_comm=lambda value, ctx: value)
+    projected = hidden @ packed[14:].T
+    with mock.patch.object(
+        kimi_k31, "kimi3_mla_gate_projection", return_value=projected
+    ) as project:
+        kimi_k31.KimiK31SparseMLAAttention.forward(
+            attention,
+            torch.empty(0),
+            hidden,
+            SimpleNamespace(num_extends=1),
+            comm,
+            projection_out=None,
+            precomputed_qkv_a=precomputed,
+        )
+    assert project.call_args.args == (hidden, packed, 14)
+    args = attention._sparse_attention.call_args.args
+    # The value projection gates with the first columns; the indexer reads the rest.
+    torch.testing.assert_close(args[6], projected[:, :6])
+    torch.testing.assert_close(args[9], projected[:, 6:])
+    assert args[9].data_ptr() == projected[:, 6:].data_ptr()
 
 
 def test_kda_layer_takes_the_precomputed_projection():
