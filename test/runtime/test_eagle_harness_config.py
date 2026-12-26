@@ -21,6 +21,7 @@
 """EAGLE-Harness server arguments: the trees and chains it serves and the
 settings it refuses."""
 
+import json
 import os
 import subprocess
 import sys
@@ -44,9 +45,10 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
     _routes_experts,
     chain_table_width,
     chain_width_table,
-    check_cost_tp_size,
+    check_cost_config,
     decode_graph_floors,
     first_rank_value,
+    uses_sampled_trees,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.cost import max_batch_size
 from tokenspeed.runtime.utils.server_args import ServerArgs
@@ -172,10 +174,30 @@ class TestEagleHarnessConfig:
                     self._resolve_tree(
                         "EAGLE4", topk, steps, nodes, **harness, max_num_seqs=seqs + 1
                     )
-        # Cost measurement (exec mode 2) draws no noise.
+        # Exec mode 2 samples as serving does, except under greedy.
         measure = {**harness, "speculative_exec_mode": 2}
-        sa = self._resolve_tree("EAGLE4", 8, 13, 64, **measure, max_num_seqs=256)
+        with pytest.raises(
+            ValueError, match=r"got 256 \* 8 \(exec mode 2 measures more under"
+        ):
+            self._resolve_tree("EAGLE4", 8, 13, 64, **measure, max_num_seqs=256)
+        sa = self._resolve_tree("EAGLE4", 4, 12, 16, **measure, max_num_seqs=256)
         assert sa.max_num_seqs == 256
+        sa = self._resolve_tree(
+            "EAGLE4", 8, 13, 64, **measure, max_num_seqs=256, sampling_backend="greedy"
+        )
+        assert sa.max_num_seqs == 256
+
+    def test_measurement_uses_sampled_trees_as_serving(self):
+        harness = {"speculative_data_path": "/cost/data", "max_num_seqs": 32}
+        assert uses_sampled_trees(
+            self._resolve_tree("EAGLE4", 4, 12, 16, **harness, speculative_exec_mode=0)
+        )
+        for backend, sampled in (("triton", True), ("greedy", False)):
+            sa = self._resolve_tree(
+                "EAGLE4", 4, 12, 16, **harness, speculative_exec_mode=2,
+                sampling_backend=backend,
+            )  # fmt: skip
+            assert uses_sampled_trees(sa) is sampled
 
     def test_eagle_harness_chain_width_table(self, subtests):
         chain = {
@@ -301,19 +323,25 @@ def test_every_rank_takes_the_first_ranks_read(tmp_path):
     )
 
 
-def test_cost_data_tp_size(tmp_path):
-    """The server refuses cost data measure_run stamped with another TP size,
-    and serves unstamped (older) data."""
-    check_cost_tp_size(str(tmp_path), 2)  # no config at all
+def test_cost_data_setup(tmp_path):
+    """The server refuses cost data measure_run recorded with another setup,
+    and serves keys it did not record (older data)."""
+    serving = {"tp_size": 2, "topk": 4, "num_draft_tokens": 16}
+    check_cost_config(str(tmp_path), serving)  # no config at all
     config = tmp_path / "config"
     config.mkdir()
-    stamp = config / "measure_config.json"
-    stamp.write_text('{"batch_size": 32}')
-    check_cost_tp_size(str(tmp_path), 2)
-    stamp.write_text('{"batch_size": 32, "tp_size": 2}')
-    check_cost_tp_size(str(tmp_path), 2)
-    with pytest.raises(ValueError, match="measured at TP 2, but this server runs TP 1"):
-        check_cost_tp_size(str(tmp_path), 1)
+    record = config / "measure_config.json"
+    record.write_text('{"batch_size": 32}')
+    check_cost_config(str(tmp_path), serving)
+    record.write_text('{"batch_size": 32, "tp_size": 2}')
+    check_cost_config(str(tmp_path), serving)
+    refused = "with --tp-size 2, not 1: re-run measure_run with --tp-size 1"
+    with pytest.raises(ValueError, match=refused):
+        check_cost_config(str(tmp_path), {**serving, "tp_size": 1})
+    record.write_text(json.dumps({"batch_size": 32, **serving, "num_steps": 12}))
+    check_cost_config(str(tmp_path), serving)
+    with pytest.raises(ValueError, match="--num-draft-tokens 16, not 32"):
+        check_cost_config(str(tmp_path), {**serving, "num_draft_tokens": 32})
 
 
 def test_server_args_and_cost_import_without_a_device():

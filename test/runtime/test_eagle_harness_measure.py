@@ -26,12 +26,14 @@ from __future__ import annotations
 import json
 import os
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
+from tokenspeed_kernel.selection import NoKernelFoundError
 
 from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
     MeasureRecord,
@@ -42,6 +44,11 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
     process_query,
     robust_mean,
     save_records,
+)
+from tokenspeed.runtime.execution.drafter.eagle_harness.verify_graphs import (
+    read_full_window,
+    verify_graph_width,
+    write_full_window,
 )
 
 register_cuda_ci(est_time=2, suite="runtime-1gpu")
@@ -199,7 +206,7 @@ def test_measurement_counts_rounds_from_the_last_prefill_and_ends_with_eos(
         round_(m, 3, False)
         assert m.finished and m.commit_token.item() == 7
     assert ranks[0].complete() and not ranks[1].complete() and not ranks[1].records
-    test_dir = ranks[0].write_model_records()
+    test_dir = ranks[0].write_model_records(True)
     counts = {
         category: sum(
             len(load_records(os.path.join(test_dir, category, name)))
@@ -208,6 +215,8 @@ def test_measurement_counts_rounds_from_the_last_prefill_and_ends_with_eos(
         for category in ("model_slm", "model_llm")
     }
     assert counts == {"model_slm": MEASURED_ROUNDS, "model_llm": MEASURED_ROUNDS}
+    # With the engine's full-window record.
+    assert read_full_window(test_dir) is True
 
 
 @pytest.mark.parametrize(
@@ -270,6 +279,275 @@ def test_attention_samples_cover_the_context_grid(
         # From one step to the stop by a sixteenth of a step, once per width.
         assert len(records) == 2 * len(range(64, 1025, 4))
         assert all(r.time_intervals > 0 and r.measure_count == 2 for r in records)
+
+
+def test_a_full_window_batch_measures_full_window_verifies() -> None:
+    widths = [1, 4, 8, 16, 32]
+    graphed = [verify_graph_width(w, 32, full_only=False) for w in widths]
+    assert graphed == [8, 8, 8, 16, 32]
+    # The engine verified the batch at the full window: so does every timing.
+    full = [verify_graph_width(w, 32, full_only=True) for w in widths]
+    assert full == [32] * len(widths)
+
+
+def test_measure_batch_times_each_verify_graph_per_its_full_window_record(
+    tmp_path, monkeypatch
+) -> None:
+    from tokenspeed.runtime.execution.drafter.eagle_harness import measure_run
+
+    class Timed(Exception):
+        pass
+
+    timed = []
+
+    def attention_samples(*, rows, widths, category, **_):
+        if category == "cache_slm":
+            raise Timed
+        timed.append((rows, widths))
+        return []
+
+    class Engine:
+        def __init__(self, full_window: bool | None) -> None:
+            self.full_window = full_window
+
+        def generate(self, requests) -> None:
+            if self.full_window is not None:
+                write_full_window(str(tmp_path / "test" / "bs_16"), self.full_window)
+
+    monkeypatch.setattr(measure_run, "attention_samples", attention_samples)
+    args = SimpleNamespace(
+        run_dir=str(tmp_path), compute_intensity="high_intensity", tp_size=1,
+        topk=4, num_steps=12, num_draft_tokens=16, fast=True, context_step=1024,
+        context_stop=4096, attention_backend="mha", kv_cache_dtype="auto",
+    )  # fmt: skip
+    model = SimpleNamespace(
+        num_attention_heads=8, num_key_value_heads=2, head_dim=128, num_hidden_layers=2
+    )
+    cost_dir = str(tmp_path / "cost" / "bs_16")
+    setup = {"tp_size": 1, "topk": 4}
+    with pytest.raises(RuntimeError, match="no full-window record"):
+        measure_run.measure_batch(
+            args, Engine(None), [1, 2, 3], 16, model, model, setup
+        )
+    assert read_full_window(cost_dir) is None
+    with open(tmp_path / "config" / "measure_config.json") as f:
+        assert json.load(f) == {"batch_size": 16, "tp_size": 1, "topk": 4}
+    # Verify widths 1, 4, 8 and 16 at bs 16 (high intensity), window 16.
+    for full_window, graphs in (
+        (True, [(16, [1, 4, 8, 16])]),
+        (False, [(8, [1, 4, 8]), (16, [16])]),
+    ):
+        timed.clear()
+        with pytest.raises(Timed):
+            measure_run.measure_batch(
+                args, Engine(full_window), [1, 2, 3], 16, model, model, setup
+            )
+        # No cost for a batch whose timing failed: serving loads none, and a
+        # retry may measure another setup.
+        assert not (tmp_path / "cost").exists()
+        assert timed == graphs
+    # A measured batch keeps the engine's record with its cost.
+    monkeypatch.setattr(measure_run, "attention_samples", lambda **_: [])
+    for name, value in (
+        ("save_records", None),
+        ("process_cache", 0.0),
+        ("process_query", 0.0),
+        ("process_model", None),
+    ):
+        monkeypatch.setattr(measure_run, name, lambda *_, v=value, **__: v)
+    assert measure_run.measure_batch(
+        args, Engine(False), [1, 2, 3], 16, model, model, setup
+    )
+    assert read_full_window(cost_dir) is False
+
+
+def _measure_run_engines(
+    monkeypatch, *argvs: list[str], measure_batch=lambda *_: True
+) -> list[list[str]]:
+    import transformers
+
+    from tokenspeed.runtime.configs import model_config
+    from tokenspeed.runtime.entrypoints import wire_driver
+    from tokenspeed.runtime.execution.drafter.eagle_harness import measure_run
+    from tokenspeed.runtime.utils import hf_transformers_utils
+
+    engines = []
+
+    class Engine:
+        def __init__(self, args, **_) -> None:
+            engines.append(args)
+
+        def shutdown(self) -> None:
+            pass
+
+    def tokenizer(*_, **__):
+        return lambda text, add_special_tokens: {"input_ids": [1, 2, 3]}
+
+    monkeypatch.setattr(wire_driver, "WireDriver", Engine)
+    monkeypatch.setattr(hf_transformers_utils, "get_config", lambda *_, **__: None)
+    monkeypatch.setattr(model_config, "get_hf_text_config", lambda config: config)
+    monkeypatch.setattr(
+        transformers.AutoConfig, "from_pretrained", lambda *_, **__: None
+    )
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", tokenizer)
+    monkeypatch.setattr(measure_run, "measure_batch", measure_batch)
+    for argv in argvs:
+        measure_run.main(argv)
+    return engines
+
+
+def test_measure_run_engine_samples_as_serving(monkeypatch) -> None:
+    from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
+        uses_sampled_trees,
+    )
+    from tokenspeed.runtime.utils.server_args import prepare_server_args
+
+    argv = [
+        "--model", "test/model", "--draft-model", "test/draft", "--run-dir", "/run",
+        "--tp-size", "1", "--attention-backend", "mha", "--kv-cache-dtype", "auto",
+        "--compute-intensity", "high_intensity", "--topk", "4", "--num-steps", "12",
+        "--num-draft-tokens", "16", "--max-bs", "32", "--mamba-ssm-dtype", "float32",
+    ]  # fmt: skip
+    engines = _measure_run_engines(
+        monkeypatch, argv, argv + ["--sampling-backend", "greedy"]
+    )
+    for engine, backend in zip(engines, ("triton", "greedy"), strict=True):
+        server_args = prepare_server_args(engine)
+        assert server_args.sampling_backend == backend
+        assert server_args.gpu_memory_utilization == 0.80
+        assert server_args.speculative_exec_mode == 2
+        assert uses_sampled_trees(server_args) is (backend != "greedy")
+
+
+def test_measure_run_refuses_sampled_rows_past_the_limit_up_front(
+    monkeypatch,
+) -> None:
+    from tokenspeed.runtime.execution.drafter.eagle_harness import measure_run
+
+    # AMD CDNA's tree cap, so the row limit binds on every platform.
+    monkeypatch.setattr(measure_run, "max_batch_size", lambda intensity: 256)
+    argv = [
+        "--model", "test/model", "--draft-model", "test/draft", "--run-dir", "/run",
+        "--tp-size", "1", "--attention-backend", "mha", "--kv-cache-dtype", "auto",
+        "--compute-intensity", "high_intensity", "--topk", "8", "--num-steps", "13",
+        "--num-draft-tokens", "64", "--mamba-ssm-dtype", "float32",
+    ]  # fmt: skip
+    assert measure_run.eagle_harness_sampled_max_rows() == 1024
+    for backend in ("triton", "flashinfer"):
+        with pytest.raises(
+            SystemExit,
+            match=r"got 256 \* 8: lower --max-bs or measure argmax rounds with "
+            "--sampling-backend greedy",
+        ):
+            measure_run.main(argv + ["--max-bs", "256", "--sampling-backend", backend])
+    greedy = argv + ["--max-bs", "256", "--sampling-backend", "greedy"]
+    engines = _measure_run_engines(monkeypatch, argv + ["--max-bs", "128"], greedy)
+    assert len(engines) == 2
+
+    # A platform without the sampled-tree kernels, which has no sampled-row
+    # limit to resolve either, measures argmax rounds only.
+    def no_kernel() -> int:
+        raise NoKernelFoundError("eagle_harness_sample_children")
+
+    monkeypatch.setattr(
+        measure_run, "eagle_harness_sampled_trees_available", lambda: False
+    )
+    monkeypatch.setattr(measure_run, "eagle_harness_sampled_max_rows", no_kernel)
+    with pytest.raises(SystemExit, match="--sampling-backend greedy"):
+        measure_run.main(argv + ["--max-bs", "8"])
+    assert len(_measure_run_engines(monkeypatch, greedy)) == 1
+
+
+def test_measure_run_refuses_tree_steps_no_server_takes() -> None:
+    from tokenspeed.runtime.execution.drafter.eagle_harness import measure_run
+
+    # Exec mode 2 runs 33-64 steps, but no server decides such rounds, and a
+    # tree serves only cost data of its own step count.
+    argv = [
+        "--model", "target", "--draft-model", "draft", "--run-dir", "run",
+        "--tp-size", "1", "--attention-backend", "mha", "--kv-cache-dtype", "auto",
+        "--compute-intensity", "high_intensity", "--topk", "2", "--num-steps", "33",
+        "--num-draft-tokens", "64", "--max-bs", "8", "--mamba-ssm-dtype", "float32",
+    ]  # fmt: skip
+    with pytest.raises(
+        SystemExit, match="--num-steps 33: servers decide tree rounds for at most 32"
+    ):
+        measure_run.main(argv)
+
+
+def test_measure_run_refuses_a_batch_range_without_cost_batch_sizes() -> None:
+    from tokenspeed.runtime.execution.drafter.eagle_harness import measure_run
+
+    argv = [
+        "--model", "target", "--draft-model", "draft", "--run-dir", "run",
+        "--tp-size", "1", "--attention-backend", "mha", "--kv-cache-dtype", "auto",
+        "--compute-intensity", "high_intensity", "--topk", "4", "--num-steps", "12",
+        "--num-draft-tokens", "16", "--start-bs", "9", "--max-bs", "11",
+        "--mamba-ssm-dtype", "float32",
+    ]  # fmt: skip
+    with pytest.raises(
+        SystemExit,
+        match="--start-bs 9 to --max-bs 11 holds none of the measured batch "
+        "sizes 1, 2, 3,",
+    ):
+        measure_run.main(argv)
+
+
+def test_measure_run_measures_one_setup_per_run_directory(
+    tmp_path, monkeypatch
+) -> None:
+    from tokenspeed.runtime.execution.drafter.eagle_harness import measure_run
+
+    argv = [
+        "--model", "target", "--draft-model", "draft", "--run-dir", str(tmp_path),
+        "--tp-size", "1", "--attention-backend", "mha", "--kv-cache-dtype", "auto",
+        "--compute-intensity", "high_intensity", "--topk", "4", "--num-steps", "12",
+        "--num-draft-tokens", "16", "--start-bs", "8", "--max-bs", "8",
+        "--mamba-ssm-dtype", "float32", "--sampling-backend", "greedy",
+    ]  # fmt: skip
+    setups = []
+
+    def measure_batch(*args) -> bool:
+        setups.append(args[-1])
+        return True
+
+    _measure_run_engines(monkeypatch, argv, measure_batch=measure_batch)
+    assert setups[0]["tp_size"] == 1 and setups[0]["num_draft_tokens"] == 16
+    assert setups[0]["max_cudagraph_capture_size"] is None
+    os.makedirs(tmp_path / "cost" / "bs_8")
+    os.makedirs(tmp_path / "config")
+    record = tmp_path / "config" / "measure_config.json"
+    record.write_text(json.dumps({"batch_size": 8, **setups[0]}))
+    measure_run.main(argv)  # the same setup measures on
+    assert len(setups) == 2
+    for flags, keys in (
+        (["--topk", "2"], "topk"),
+        (["--max-cudagraph-capture-size", "256"], "max_cudagraph_capture_size"),
+        (["--tp-size", "2", "--kv-cache-dtype", "fp8_e4m3"], "tp_size, kv_cache"),
+    ):
+        with pytest.raises(SystemExit, match=rf"another \(or an unrecorded\) {keys}"):
+            measure_run.main(argv + flags)
+    # An older measure_run recorded the TP size only.
+    record.write_text('{"batch_size": 8, "tp_size": 1}')
+    older = r"unrecorded\) model, draft_model, platform, attention_backend"
+    with pytest.raises(SystemExit, match=older):
+        measure_run.main(argv)
+    assert len(setups) == 2
+
+
+def test_measure_run_engine_runs_at_the_given_capture_size(monkeypatch) -> None:
+    argv = [
+        "--model", "target", "--draft-model", "draft", "--run-dir", "run",
+        "--tp-size", "1", "--attention-backend", "mha", "--kv-cache-dtype", "auto",
+        "--compute-intensity", "high_intensity", "--topk", "4", "--num-steps", "12",
+        "--num-draft-tokens", "16", "--start-bs", "8", "--max-bs", "8",
+        "--mamba-ssm-dtype", "float32",
+    ]  # fmt: skip
+    engines = _measure_run_engines(
+        monkeypatch, argv, argv + ["--max-cudagraph-capture-size", "256"]
+    )
+    assert "--max-cudagraph-capture-size" not in engines[0]
+    assert engines[1][-2:] == ["--max-cudagraph-capture-size", "256"]
 
 
 if __name__ == "__main__":

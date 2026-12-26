@@ -88,6 +88,9 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.drafter import (  # noqa
 from tokenspeed.runtime.execution.drafter.eagle_harness.round_stats import (  # noqa: E402
     RoundStats,
 )
+from tokenspeed.runtime.execution.drafter.eagle_harness.verify_graphs import (  # noqa: E402
+    verify_graph_widths,
+)
 from tokenspeed.runtime.execution.forward_batch_info import (  # noqa: E402
     CaptureHiddenMode,
     ForwardMode,
@@ -1035,6 +1038,8 @@ def test_narrow_verify_widths_double_from_8_below_the_window(
     ):
         monkeypatch.setattr(drafter, "spec_num_tokens", window)
         assert drafter.decode_graph_query_capacities(1) == capacities
+        # The ladder measure_run and offline_w time and score.
+        assert verify_graph_widths(window, full_only=False) == capacities
 
 
 class _SelectVerifyLaunches:
@@ -1527,6 +1532,44 @@ def test_a_padded_batch_captures_the_depths_its_rounds_reach(tmp_path) -> None:
     with pytest.raises(RuntimeError, match="did not capture"):
         replayed.finish_round(1)
     torch.cuda.synchronize()
+
+
+@torch.inference_mode()
+def test_cost_data_serves_the_draft_shape_it_was_measured_at(tmp_path) -> None:
+    """The setup ``measure_run`` records at the cost root binds the server: a
+    chain of any budget up to 16 serves from the 15-step, 16-token chain data;
+    a tree only at the recorded step and draft-token counts."""
+
+    def record(root: str, **setup: int | str) -> None:
+        os.makedirs(os.path.join(root, "config"), exist_ok=True)
+        with open(os.path.join(root, "config", "measure_config.json"), "w") as f:
+            json.dump({"batch_size": MAX_BS, "tp_size": 1, **setup}, f)
+
+    chain = str(tmp_path / "chain")
+    _write_cost_data(chain, chain=True)
+    record(
+        chain, compute_intensity="chain_intensity", topk=1,
+        num_steps=CHAIN_STEPS, num_draft_tokens=CHAIN_NODES,
+    )  # fmt: skip
+    short = _Shape(1, 7, 8, "chain_intensity", (), ())
+    rounds = _rounds(chain, late=None, forward_cycles=0, shape=short)
+    assert rounds.drafter.policy.verify_num_limit == 8
+
+    tree = str(tmp_path / "tree")
+    _write_cost_data(tree)
+    setup = dict(
+        compute_intensity=_TREE.intensity, topk=K, num_steps=STEPS,
+        num_draft_tokens=NODES,
+    )  # fmt: skip
+    record(tree, **setup)
+    _rounds(tree, late=None, forward_cycles=0, shape=_TREE)
+    for flag, key, value in (
+        ("--num-steps", "num_steps", STEPS + 1),
+        ("--num-draft-tokens", "num_draft_tokens", NODES // 2),
+    ):
+        record(tree, **(setup | {key: value}))
+        with pytest.raises(ValueError, match=f"measured with {flag} {value}, not"):
+            _rounds(tree, late=None, forward_cycles=0, shape=_TREE)
 
 
 @torch.inference_mode()

@@ -74,7 +74,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
     EagleHarnessConfig,
     chain_table_width,
     check_chain_cost_domain,
-    check_cost_tp_size,
+    check_cost_config,
     first_rank_value,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.cost import load_cost_data
@@ -467,9 +467,16 @@ class EagleHarness(Eagle4):
                 device=self.device,
             )
         cost_dir = f"{harness.data_path}/cost"
+        serving = {
+            "tp_size": mapping.attn.tp_size,
+            "compute_intensity": harness.compute_intensity,
+            "topk": topk,
+        }
+        if harness.compute_intensity != "chain_intensity":
+            # Chains of any budget up to 16 serve from the 15-step, 16-token data.
+            serving |= {"num_steps": depth, "num_draft_tokens": verify_num}
         first_rank_value(
-            lambda: check_cost_tp_size(harness.data_path, mapping.attn.tp_size),
-            file_group,
+            lambda: check_cost_config(harness.data_path, serving), file_group
         )
         cost_data = first_rank_value(lambda: load_cost_data(cost_dir), file_group)
         if harness.compute_intensity == "chain_intensity":
@@ -761,7 +768,13 @@ class EagleHarness(Eagle4):
             bs, policy.draft_width, policy.verify_width_now, average_cache_len
         )
         if measurement.complete():
-            test_dir = measurement.write_model_records()
+            # Whether the batch's verifies forwarded the full window at every
+            # width (eagerly, or on a decode graph of that width alone).
+            full_window = (
+                pending.graph_bs is None
+                or len(self.decode_graph_query_capacities(pending.graph_bs)) == 1
+            )
+            test_dir = measurement.write_model_records(full_window)
             logger.info(f"EAGLE-Harness cost measurement: wrote {test_dir}")
 
     @override
