@@ -102,6 +102,7 @@ __all__ = [
     "index_query_rope_quant",
     "dense_prefill",
     "selected_attention",
+    "supports_e4m3_prefill_workspace",
     "selected_attention_fp8",
     "h16_decode",
     "can_use_h16_decode",
@@ -305,7 +306,10 @@ def cache_gather(
     ``slots`` is an arbitrary-shaped int32/int64 tensor of physical row slots;
     invalid slots return zero without reading cache. ``cache_format`` selects
     the module layout. ``out`` is contiguous BF16/FP32 [*slots.shape, D], or
-    None to allocate BF16. Returns that destination, never the full history.
+    None to allocate BF16. An E4M3 (``torch.float8_e4m3fn``) ``out`` receives
+    the values rounded to nearest even and saturated at +-448 (unit scale),
+    the FP8 prefill workspace's rows. Returns that destination, never the
+    full history.
     """
     return _kernel("cache_gather", cache)(cache, slots, cache_format, out)
 
@@ -640,7 +644,8 @@ def dense_prefill(
 
     Args:
         q: BF16 queries shaped ``[tokens, heads, 512]``.
-        kv: BF16 selected K/V workspace with rows of width 512.
+        kv: BF16 selected K/V workspace with rows of width 512, or E4M3 at
+            unit scale where a kernel takes it (``supports_e4m3_prefill_workspace``).
         indices: Selected workspace row indices shaped ``[tokens, width]``.
             Negative entries are ignored. Nonnegative entries in each active
             prefix must be smaller than the number of rows in ``kv``.
@@ -743,6 +748,28 @@ def dense_prefill(
             out=out,
             **({"lse": lse} if lse is not None else {}),
         )
+
+
+def supports_e4m3_prefill_workspace(num_q_heads: int) -> bool:
+    """Whether this platform runs prefill attention over an E4M3 workspace.
+
+    Args:
+        num_q_heads: Query heads of one prefill call, after any padding.
+
+    Returns:
+        True when a registered ``dsv41_dense_prefill`` kernel takes BF16 q with
+        ``num_q_heads`` heads over an E4M3 workspace at unit scale.
+    """
+    try:
+        select_kernel(
+            "attention",
+            "dsv41_dense_prefill",
+            dense_format_signature(("q", "kv"), (torch.bfloat16, torch.float8_e4m3fn)),
+            traits={"head_dim": 512, "num_q_heads": num_q_heads},
+        )
+    except NoKernelFoundError:
+        return False
+    return True
 
 
 def can_use_h16_decode(q: torch.Tensor, groups: int, selection_width: int) -> bool:
@@ -892,7 +919,8 @@ def selected_attention(
         schedule: Fresh caller-owned native decode schedule, or None for prefill.
             Eager refresh replaces it; graph capture records its initialization
             and replay rebuilds metadata from the live lengths.
-        prefill_kv: Optional BF16 [rows,1,512] forward-owned compact workspace.
+        prefill_kv: Optional BF16 [rows,1,512] forward-owned compact workspace,
+            or E4M3 at unit scale (``supports_e4m3_prefill_workspace``).
         prefill_indices: Optional int32 [T,width] indices into prefill_kv.
             With a workspace, paged slots/lengths are None. The backend gathers
             all required old prefix rows before publishing this layer's writes.
@@ -1120,7 +1148,8 @@ def selected_prefill_attention_rope(
         softmax_scale: Attention softmax scale factor.
         out: Optional BF16 [T, H, 512] output buffer to fill, or None.
         query_chunk_size: Query rows per attention chunk.
-        prefill_kv: BF16 [rows, 1, 512] workspace of the selected rows.
+        prefill_kv: BF16 [rows, 1, 512] workspace of the selected rows, or
+            E4M3 at unit scale (``supports_e4m3_prefill_workspace``).
         prefill_indices: Int32 [T, selected_width] rows into prefill_kv.
         positions: Integer [T] token positions into the tables; -1 pads.
         query_cos_sin: Optional FP32 [positions, 64] table that rotates q's

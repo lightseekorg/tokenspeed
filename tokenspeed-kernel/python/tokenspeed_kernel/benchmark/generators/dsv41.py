@@ -48,6 +48,9 @@ from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 __all__ = [
+    "parse_prefill_requests",
+    "prefill_batch_layout",
+    "prepare_dsv41_cache_gather",
     "prepare_dsv41_index_topk",
     "prepare_dsv41_selected_attention",
     "prepare_dsv41_dense_prefill",
@@ -366,6 +369,259 @@ def prefill_swa_indices(
     )
 
 
+_KV_DTYPES = {"bf16": torch.bfloat16, "fp8": torch.float8_e4m3fn}
+
+
+def parse_prefill_requests(value: object) -> list[tuple[int, int]]:
+    """Read a served prefill batch from a case parameter.
+
+    Args:
+        value: ``"PREFIX:TOKENS,PREFIX:TOKENS,..."``, one pair a request: the
+            tokens cached before its chunk and the chunk's tokens. A string,
+            so a suite keeps the whole batch in one case.
+
+    Returns:
+        The ``(prefix, tokens)`` pairs, in order.
+
+    Raises:
+        BenchmarkCaseError: A pair that is not two integers, a negative
+            prefix or an empty chunk.
+    """
+    if not isinstance(value, str) or not value:
+        raise _invalid("DSV4.1 requests must be a 'PREFIX:TOKENS,...' string")
+    pairs = []
+    for item in value.split(","):
+        try:
+            prefix, tokens = (int(x) for x in item.split(":"))
+        except ValueError:
+            raise _invalid(f"DSV4.1 requests: {item!r} is not PREFIX:TOKENS")
+        if prefix < 0 or tokens <= 0:
+            raise _invalid("DSV4.1 requests need PREFIX >= 0 and TOKENS > 0")
+        pairs.append((prefix, tokens))
+    return pairs
+
+
+_PREFILL_SELECTIONS = frozenset({"spread", "shared"})
+
+
+def prefill_batch_layout(
+    requests: list[tuple[int, int]],
+    swa_window: int,
+    index_topk: int,
+    ratio: int,
+    device: torch.device | str = "cpu",
+    selection: str = "spread",
+) -> dict[str, Any]:
+    """The backend's batched prefill workspace for ``requests``.
+
+    Rows are [every request's compressed history | every request's SWA keys
+    (retained prefix, then its chunk)], as ``V41PrefillBatch``; each query
+    selects its window (-1 before position 0) then up to ``index_topk``
+    history rows spread over its visible history (-1 padded), shifted to its
+    request's rows.
+
+    Args:
+        requests: ``(prefix, tokens)`` pairs, as ``parse_prefill_requests``
+            returns them.
+        swa_window: Window rows a query reads.
+        index_topk: History rows a query selects at most.
+        ratio: The layer's compression ratio, 1 or 2; 0 for a window-only
+            layer, which has no history rows.
+        device: Device of the returned tensors.
+        selection: How much the selections overlap. ``spread`` spreads each
+            query's rows over its own visible history, so neighbouring
+            queries share few rows once the history outgrows the width (no
+            reuse: every query reads new rows); ``shared`` gives every query
+            of a request the rows spread over the history visible to its
+            chunk's first query (causal for the whole chunk), the full reuse
+            of a chunk whose queries select alike.
+
+    Returns:
+        ``indices``: int32 ``[tokens, width]`` workspace rows, -1 for none,
+        where width is ``swa_window`` plus ``index_topk`` on a compressed
+        layer; ``positions``: int64 ``[tokens]``; ``history_rows`` and
+        ``swa_rows``: each request's row counts; ``workspace_history_rows``:
+        the first window row; ``workspace_rows``: the total.
+    """
+    if selection not in _PREFILL_SELECTIONS:
+        raise ValueError(f"selection must be one of {sorted(_PREFILL_SELECTIONS)}")
+    histories = [(p + t) // ratio if ratio else 0 for p, t in requests]
+    begins = [max(0, p - (swa_window - 1)) for p, _ in requests]
+    swa = [p - b + t for (p, t), b in zip(requests, begins, strict=True)]
+    history_rows = sum(histories)
+    parts, all_positions = [], []
+    history_base, swa_base = 0, history_rows
+    for (prefix, tokens), begin, hist, swa_rows in zip(
+        requests, begins, histories, swa, strict=True
+    ):
+        positions = torch.arange(
+            prefix, prefix + tokens, dtype=torch.int64, device=device
+        )
+        window = prefill_swa_indices(positions, begin, swa_window)
+        window = torch.where(window >= 0, window + swa_base, -1)
+        if ratio:
+            visible = (positions + 1) // ratio
+            if selection == "shared":
+                visible = visible[:1].expand_as(visible)
+            selected, _ = spread_rows(visible, index_topk)
+            selected = torch.where(selected >= 0, selected + history_base, -1)
+            window = torch.cat((window, selected), dim=-1)
+        parts.append(window.to(torch.int32))
+        all_positions.append(positions)
+        history_base += hist
+        swa_base += swa_rows
+    return {
+        "indices": torch.cat(parts).contiguous(),
+        "positions": torch.cat(all_positions),
+        "history_rows": histories,
+        "swa_rows": swa,
+        "workspace_history_rows": history_rows,
+        "workspace_rows": history_rows + sum(swa),
+    }
+
+
+def _prefill_requests_case(
+    request: BenchmarkRequest,
+    platform: PlatformInfo,
+    config: _DSV41Config,
+    ratio: int,
+    kv_dtype: str,
+) -> PreparedBenchmark:
+    """``prepare_dsv41_dense_prefill`` for a served batch of ``requests``."""
+    requests = parse_prefill_requests(request.parameters["requests"])
+    width = config.swa_window + (config.index_topk if ratio else 0)
+    spec, _ = _select(
+        request,
+        platform,
+        "dsv41_dense_prefill",
+        {"q": torch.bfloat16, "kv": _KV_DTYPES[kv_dtype]},
+        {
+            "num_q_heads": config.local_heads,
+            "head_dim": _HEAD_DIM,
+            "selected_width": width,
+            "cache_layout": "dense_workspace",
+            "metadata_dtypes": frozenset({torch.int32}),
+            "sinks": True,
+        },
+    )
+    selection = _implemented_value(
+        "selection", request.parameters.get("selection", "spread"), _PREFILL_SELECTIONS
+    )
+    layout = prefill_batch_layout(
+        requests, config.swa_window, config.index_topk, ratio, "cuda", selection
+    )
+    generator = _generator(request.seed)
+    tokens = layout["indices"].shape[0]
+    rows = layout["workspace_rows"]
+    first_swa = layout["workspace_history_rows"]
+    q = _randn((tokens, config.local_heads, _HEAD_DIM), generator=generator)
+    kv = _randn((rows, 1, _HEAD_DIM), generator=generator)
+    attn_sink = _randn((config.local_heads,), generator=generator, dtype=torch.float32)
+    indices = layout["indices"]
+    lens = torch.full((tokens,), width, dtype=torch.int32, device="cuda")
+    out = torch.empty_like(q)
+    cast = None
+    if kv_dtype == "fp8":
+        # The backend writes each layer's SWA keys in BF16 and casts them into
+        # the E4M3 workspace before the attention: timed with the call.
+        swa_bf16 = kv[first_swa:].clone()
+        kv = kv.to(torch.float8_e4m3fn)
+
+        def cast() -> None:
+            kv[first_swa:].copy_(swa_bf16.clamp(-448.0, 448.0))
+
+    from tokenspeed_kernel.ops.attention.dsv41 import dense_prefill
+
+    def invoke() -> object:
+        if cast is not None:
+            cast()
+        return dense_prefill(
+            q=q,
+            kv=kv,
+            indices=indices,
+            lens=lens,
+            attn_sink=attn_sink,
+            softmax_scale=config.softmax_scale,
+            out=out,
+            lse=None,
+            override=spec.name,
+            solution=None,
+        )
+
+    return PreparedBenchmark(
+        registration=spec,
+        invocation=PreparedInvocation(invoke=invoke),
+        parameters={
+            **_common_parameters(config),
+            "requests": request.parameters["requests"],
+            "tokens": tokens,
+            "compress_ratio": ratio,
+            "selected_width": width,
+            "kv_dtype": kv_dtype,
+            "selection": selection,
+            "workspace_rows": rows,
+        },
+        validation=None,
+    )
+
+
+def prepare_dsv41_cache_gather(
+    request: BenchmarkRequest,
+    platform: PlatformInfo,
+) -> PreparedBenchmark:
+    """Prepare the prefill workspace's history gather of a served batch.
+
+    ``requests`` (as ``prepare_dsv41_dense_prefill``) and ``compress_ratio``
+    (1 or 2) give each request's compressed history, ``(prefix + tokens) //
+    ratio`` rows; ``cache_gather`` dequantizes them from a packed global cache
+    whose 64-row pages are shuffled (``seed``) into the workspace's history
+    rows, BF16 or (``out_dtype: fp8``) E4M3 as the FP8 prefill does.
+
+    Args:
+        request: The case: ``requests``, ``compress_ratio`` and ``out_dtype``
+            (``bf16`` or ``fp8``).
+        platform: Platform to select the gather kernel for.
+
+    Returns:
+        The selected registration and a call that gathers every history row
+        of the batch.
+    """
+    config = _resolve_config(request)
+    parameters = request.parameters
+    ratio = _implemented_value("compress_ratio", parameters["compress_ratio"], {1, 2})
+    out_dtype = _implemented_value(
+        "out_dtype", parameters.get("out_dtype", "bf16"), _KV_DTYPES
+    )
+    requests = parse_prefill_requests(parameters["requests"])
+    spec, _ = _select(request, platform, "dsv41_cache_gather", {"x": torch.uint8}, {})
+    rows = sum((p + t) // ratio for p, t in requests)
+    generator = _generator(request.seed)
+    cache = _filled_cache("global", rows, generator=generator)
+    pages = cache.shape[0]
+    order = torch.randperm(pages, device="cuda", generator=generator)
+    logical = torch.arange(rows, dtype=torch.int64, device="cuda")
+    slots = order[logical // _PAGE_ROWS] * _PAGE_ROWS + logical % _PAGE_ROWS
+    out = torch.empty((rows, _HEAD_DIM), dtype=_KV_DTYPES[out_dtype], device="cuda")
+
+    from tokenspeed_kernel.ops.attention import dsv41
+
+    def invoke() -> object:
+        return dsv41.cache_gather(cache, slots, "global", out)
+
+    return PreparedBenchmark(
+        registration=spec,
+        invocation=PreparedInvocation(invoke=invoke),
+        parameters={
+            **_common_parameters(config),
+            "requests": parameters["requests"],
+            "compress_ratio": ratio,
+            "out_dtype": out_dtype,
+            "history_rows": rows,
+        },
+        validation=None,
+    )
+
+
 def prepare_dsv41_dense_prefill(
     request: BenchmarkRequest,
     platform: PlatformInfo,
@@ -377,10 +633,26 @@ def prepare_dsv41_dense_prefill(
     chunk and, for compressed layers, the whole compressed history; indices
     concatenate the 128-row window with up to ``index_topk`` selected history
     rows, as the backend builds them.
+
+    ``requests`` (``"PREFIX:TOKENS,..."``) instead times a served batch of
+    several requests in the backend's workspace order
+    (``prefill_batch_layout``). ``kv_dtype: fp8`` (with ``requests``) times the
+    E4M3 workspace: the call also casts the SWA keys into it, as the backend
+    does each layer.
     """
 
     config = _resolve_config(request)
     parameters = request.parameters
+    kv_dtype = _implemented_value(
+        "kv_dtype", parameters.get("kv_dtype", "bf16"), _KV_DTYPES
+    )
+    if "requests" in parameters:
+        ratio = _implemented_value(
+            "compress_ratio", parameters["compress_ratio"], _IMPLEMENTED_COMPRESS_RATIOS
+        )
+        return _prefill_requests_case(request, platform, config, ratio, kv_dtype)
+    if kv_dtype != "bf16":
+        raise _invalid("DSV4.1 kv_dtype fp8 needs requests")
     prefix_tokens = _nonnegative(parameters, "prefix_tokens")
     tokens = _positive(parameters, "tokens")
     ratio = _implemented_value(

@@ -188,6 +188,7 @@ def _load_builtin_generators() -> None:
         prepare_kpool_prefill_write,
     )
     from tokenspeed_kernel.benchmark.generators.dsv41 import (
+        prepare_dsv41_cache_gather,
         prepare_dsv41_dense_prefill,
         prepare_dsv41_index_topk,
         prepare_dsv41_selected_attention,
@@ -340,6 +341,9 @@ def _load_builtin_generators() -> None:
     )
     _BENCHMARK_GENERATORS.setdefault(
         ("attention", "dsv41_dense_prefill"), prepare_dsv41_dense_prefill
+    )
+    _BENCHMARK_GENERATORS.setdefault(
+        ("attention", "dsv41_cache_gather"), prepare_dsv41_cache_gather
     )
     _BENCHMARK_GENERATORS.setdefault(
         ("attention", "mla_normalize_project_query"),

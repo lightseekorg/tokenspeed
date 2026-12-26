@@ -296,6 +296,7 @@ def _gather_kernel(
     SCALE_BYTES: tl.constexpr,
     FORMAT: tl.constexpr,
     GATHER: tl.constexpr,
+    FP8_OUT: tl.constexpr,
 ):
     # A batch's gathered history can pass 2**31 / D output rows (the prefill
     # workspace near a 1M-token context), so the row offset is 64-bit.
@@ -389,7 +390,26 @@ def _gather_kernel(
                 value,
                 word.to(tl.bfloat16, bitcast=True).to(tl.float32),
             )
-    tl.store(O + row * OS0 + d * OS1, tl.where(valid, value, 0.0))
+    value = tl.where(valid, value, 0.0)
+    if FP8_OUT:
+        # E4M3 workspace rows (unit scale): round to nearest even, saturating
+        # at +-448 as E4M3FN has no infinity.
+        value = tl.clamp(value, -448.0, 448.0).to(tl.float8e4nv)
+    tl.store(O + row * OS0 + d * OS1, value)
+
+
+@triton.jit
+def _e4m3_codes(word, scale, valid, shift: tl.constexpr):
+    # The four E2M1 values from bit `shift` of each word, times their scale, as
+    # E4M3 bytes in one word: rounded to nearest even, saturating at +-448 as
+    # E4M3FN has no infinity.
+    codes = tl.zeros_like(word)
+    for i in tl.static_range(4):
+        value = _e2m1_decode((word >> (shift + 4 * i)) & 15) * scale
+        value = tl.where(valid[:, None], value, 0.0)
+        byte = tl.clamp(value, -448.0, 448.0).to(tl.float8e4nv)
+        codes |= byte.to(tl.uint8, bitcast=True).to(tl.uint32) << (8 * i)
+    return codes
 
 
 @triton.jit(
@@ -408,12 +428,13 @@ def _gather_fp4_u32_kernel(
     words_per_group: tl.constexpr,
     is_global: tl.constexpr,
     native_global: tl.constexpr,
+    fp8_out: tl.constexpr,
     row_tile: tl.constexpr,
 ):
     # Vectorized 2D gather for 4-byte-aligned page-planar FP4 caches ("global"
-    # and "index") into contiguous BF16 outputs. Casting pointers to uint32
-    # keeps 64-row pages strided across LCM pools on the fast path while
-    # coalescing loads/stores into 128-bit transactions.
+    # and "index") into contiguous BF16 outputs, or E4M3 ones (fp8_out).
+    # Casting pointers to uint32 keeps 64-row pages strided across LCM pools
+    # on the fast path while coalescing loads/stores into 128-bit transactions.
     c_u32 = c_ptr.to(tl.pointer_type(tl.uint32))
     o_u32 = o_ptr.to(tl.pointer_type(tl.uint32))
     zero64 = tl.zeros((), dtype=tl.int64)
@@ -464,6 +485,14 @@ def _gather_fp4_u32_kernel(
             2.0**-127,
             (s_byte.to(tl.int32) << 23).to(tl.float32, bitcast=True),
         )
+    if fp8_out:
+        # A word's eight values fill two output words.
+        lo = _e4m3_codes(word, scale, valid, 0)
+        hi = _e4m3_codes(word, scale, valid, 16)
+        q = tl.reshape(tl.join(lo, hi), (row_tile, words * 2))
+        b = tl.arange(0, words * 2)[None, :]
+        tl.store(o_u32 + rows[:, None] * (words * 2) + b, q, mask=rmask[:, None])
+        return
     v0 = tl.where(valid[:, None], _e2m1_decode(word & 15) * scale, 0.0).to(tl.bfloat16)
     v1 = tl.where(valid[:, None], _e2m1_decode((word >> 4) & 15) * scale, 0.0).to(
         tl.bfloat16
@@ -663,10 +692,15 @@ def _pack(rows, cache, slots, cache_format):
 
 
 def _can_use_vectorized_gather(cache, slots, cache_format, out):
+    # E4M3 rows (the FP8 prefill workspace's histories) come from the global
+    # cache only.
+    dtypes = (torch.bfloat16,)
+    if cache_format == "global":
+        dtypes += (torch.float8_e4m3fn,)
     if (
         cache.device.type != "cuda"
         or slots is None
-        or out.dtype != torch.bfloat16
+        or out.dtype not in dtypes
         or cache.shape[1] != 64
         or cache_format not in ("global", "index", "swa")
     ):
@@ -686,8 +720,8 @@ def _gather(cache, slots, cache_format, out):
     _same_device(cache, (slots, out))
     shape = (*slots.shape, dim) if slots is not None else (cache.shape[0], dim)
     dtype = torch.bfloat16 if out is None else out.dtype
-    if dtype not in (torch.bfloat16, torch.float32):
-        raise ValueError("dequantized output must be BF16 or FP32")
+    if dtype not in (torch.bfloat16, torch.float32, torch.float8_e4m3fn):
+        raise ValueError("dequantized output must be BF16, FP32 or E4M3")
     out = _output(out, shape, dtype, cache.device)
     if slots is not None:
         _integers(slots, slots.shape, "slots")
@@ -696,7 +730,11 @@ def _gather(cache, slots, cache_format, out):
     if rows:
         capacity = cache.shape[0] * cache.shape[1]
         if _can_use_vectorized_gather(cache, slots, cache_format, out):
-            native_global = cache_format == "global" and current_platform().is_blackwell
+            native_global = (
+                cache_format == "global"
+                and dtype == torch.bfloat16
+                and current_platform().is_blackwell
+            )
             row_tile = 4 if native_global else 8
             grid = (triton.cdiv(rows, row_tile),)
             cp_u32 = cache.stride(0) // 4
@@ -727,6 +765,7 @@ def _gather(cache, slots, cache_format, out):
                     words_per_group=words_per_group,
                     is_global=is_global,
                     native_global=native_global,
+                    fp8_out=dtype == torch.float8_e4m3fn,
                     row_tile=row_tile,
                     num_warps=2,
                 )
@@ -747,6 +786,7 @@ def _gather(cache, slots, cache_format, out):
                 SCALE_BYTES=_scale_bytes(cache_format),
                 FORMAT=cache_format,
                 GATHER=slots is not None,
+                FP8_OUT=dtype == torch.float8_e4m3fn,
                 num_warps=4,
             )
     return out
@@ -8687,6 +8727,7 @@ def _snapshot_swa_prefix(
             SCALE_BYTES,
             FORMAT,
             True,
+            False,
         )
         row += tl.num_programs(0)
 
