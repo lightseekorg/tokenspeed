@@ -566,6 +566,12 @@ def test_gfx950_timed_bank_kernels_keep_the_bits(monkeypatch, routing):
             mm.gluon_mxfp8_moe_routes_prefill_mm_gfx950,
         )
     }
+    for rows, kernel in (
+        (256, mm.gluon_mxfp8_moe_routes_decode_mm_gfx950),
+        (257, mm.gluon_block_scaled_moe_routes_mm_gfx950),
+    ):
+        w13, w2, _ = select(rows, ("mxfp8", "mxfp8"), True, True)
+        assert (w13.kernel, w2.kernel) == (kernel, kernel), rows
 
 
 @gfx950
