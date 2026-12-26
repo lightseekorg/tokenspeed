@@ -826,7 +826,7 @@ def prepare_moe_apply(
     caller to normalize and reduce, and ``prequantized_input`` true hands the
     kernel MXFP4 rows the producer already normalized and quantized, as Muse
     Spark does. ``defer_topk_reduce`` true returns the weighted route rows for
-    the caller to sum, as GLM-5.4 does for its fused all-reduce. Omitting them
+    a caller that sums them in its all-reduce. Omitting them
     benchmarks a finalized apply of BF16 input.
     """
 
