@@ -121,6 +121,31 @@ public:
     struct RecoveryMetadata {
         BoundaryTree::Hold boundary;
         CheckpointTree::MetadataHold checkpoint;
+
+        RecoveryMetadata() = default;
+        RecoveryMetadata(BoundaryTree::Hold boundary, CheckpointTree::MetadataHold checkpoint) noexcept
+            : boundary{std::move(boundary)}, checkpoint{std::move(checkpoint)} {}
+        RecoveryMetadata(const RecoveryMetadata&) = delete;
+        RecoveryMetadata& operator=(const RecoveryMetadata&) = delete;
+        RecoveryMetadata(RecoveryMetadata&&) noexcept = default;
+        RecoveryMetadata& operator=(RecoveryMetadata&& other) noexcept {
+            if (this != &other) {
+                Reset();
+                boundary = std::move(other.boundary);
+                checkpoint = std::move(other.checkpoint);
+            }
+            return *this;
+        }
+        ~RecoveryMetadata() { Reset(); }
+
+        explicit operator bool() const noexcept { return static_cast<bool>(boundary) || static_cast<bool>(checkpoint); }
+
+        void Reset() noexcept {
+            // Release the checkpoint hold before the boundary hold so
+            // GdsRankWorker processes kCheckpointRemove before kBoundaryErase.
+            checkpoint.Reset();
+            boundary.reset();
+        }
     };
     RecoveryMetadata TrackRecoveryMetadata(const PromptPrefix& prompt, std::int32_t boundary_tokens);
     GdsEvictionStats GdsStats() const { return evictor_.GdsStats(); }

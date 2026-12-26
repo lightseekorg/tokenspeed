@@ -22,6 +22,7 @@
 // prefix replay, decode caching, streaming L2 sink, Host hits, and bounded replay.
 
 #include "cache_scenarios_test_fixture.h"
+#include "scheduler_invariants_oracle.h"
 
 #include <map>
 #include <set>
@@ -289,6 +290,57 @@ TEST_F(L3LeaseLifetimeSuite, ClearPreparationDetachesAnAttachedQueryUntilItsReal
     Retire(query.op_id, query.keys.size());
     EXPECT_FALSE(scheduler_->StorageCurrentPending());
     EXPECT_FALSE(scheduler_->StoragePending());
+}
+
+class L3HybridGdsClearSuite : public L3LeaseLifetimeSuite {
+protected:
+    SchedulerConfig MakeConfig() override {
+        SchedulerConfig cfg = L3LeaseLifetimeSuite::MakeConfig();
+        cfg.cache_groups = {
+            CacheGroupConfig{.group_id = "kv",
+                             .block_granularity = 2,
+                             .total_pages = cfg.device_allocator.total_pages,
+                             .attn_kind = AttnKind::kFull,
+                             .transfer_policy = CacheTransferPolicy::FullSuffix},
+            CacheGroupConfig{.group_id = "state",
+                             .block_granularity = 0,
+                             .total_pages = cfg.device_allocator.total_pages,
+                             .attn_kind = AttnKind::kState,
+                             .transfer_policy = CacheTransferPolicy::LatestSnapshot},
+        };
+        cfg.prefix_cache_evict_policy = "gds";
+        cfg.prefix_cache_gds_prefill_cost = std::array<double, 2>{1.0, 0.0};
+        SetTestSnapshotPool(cfg);
+        return WithHostPackingFromDevice(cfg);
+    }
+};
+
+TEST_F(L3HybridGdsClearSuite, ClearCacheRetainingStorageWithPendingPrefetchingGetUnderGdsHybrid) {
+    Submit(MakeRequestSpec("r", /*num_pages=*/8));
+    Tick(1, /*allow_forward=*/false);
+    const auto query = std::get<StorageQueryOperation>(OnlyStorageOp(PlanOnce()));
+    Retire(query.op_id, query.keys.size());
+    const auto get = std::get<StorageGetOperation>(OnlyStorageOp(PlanOnce()));
+    const auto& coordinator = SchedulerTestAccess::Coordinator(*scheduler_);
+    ASSERT_GT(coordinator.Store().Boundaries().Size(), 0u);
+    ASSERT_EQ(coordinator.Store().Checkpoints().Size(), 1u);
+
+    ASSERT_TRUE(scheduler_->CanClearCacheRetainingStorage());
+    ASSERT_TRUE(scheduler_->ClearCacheRetainingStorage());
+    EXPECT_TRUE(SchedulerInvariantViolations(*scheduler_).empty());
+    EXPECT_EQ(coordinator.Store().Boundaries().Size(), 0u);
+    EXPECT_EQ(coordinator.Store().Checkpoints().Size(), 0u);
+    {
+        const auto snap = coordinator.Store().GdsRanker()->SyncAndSnapshot();
+        ASSERT_NE(snap, nullptr);
+        EXPECT_EQ(snap->total_boundary_nodes, 0u);
+        EXPECT_EQ(snap->total_checkpoints, 0u);
+    }
+
+    Retire(get.op_id, get.keys.size());
+    EXPECT_FALSE(scheduler_->StoragePending());
+    EXPECT_TRUE(SchedulerInvariantViolations(*scheduler_).empty());
+    EXPECT_TRUE(ClearedCacheViolations(*scheduler_).empty());
 }
 
 class L3BackupClearSuite : public L3LeaseLifetimeSuite {
