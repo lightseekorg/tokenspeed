@@ -3,10 +3,9 @@
 from lib.gemm.rocm.intrinsics import (
     BufferResource,
     _native_call,
-    amdgcn_ballot,
     amdgcn_s_waitcnt,
 )
-from lib.tal.tensor_ops import atomic_add, first, load_words, wave_id
+from lib.tal.tensor_ops import atomic_add, load_words
 from tokenspeed_kernel._triton import gl as l
 from tokenspeed_kernel._triton import gluon as g
 
@@ -88,70 +87,69 @@ def tensor_grid_sync(
 ):
     """Join all resident CTAs using a reusable counter with a toggled epoch bit.
 
-    Wave zero publishes one arrival per CTA after releasing earlier writes.
+    One lane publishes the CTA arrival after the block releases earlier writes.
     kSystemScope selects agent or system ordering; kAcquirePayload requests
     matching acquire ordering before the CTA resumes. All CTAs must call the
     same counter slot and remain resident until the barrier completes.
     """
     l.barrier()
-    if wave_id() == 0:
-        lane = l.arange(0, 64, layout=l.BlockedLayout([1], [64], [l.num_warps()], [0]))
-        count_offset = Workspace.GridSyncBarrierOffset() + kGridSyncIndex * 4
-        first_sm = (sm_idx.to(l.uint32) - 1) >> 31
-        delta = 1 + first_sm * (0x80000000 - kNumSMs)
+    lane = l.arange(
+        0, 64 * l.num_warps(), layout=l.BlockedLayout([1], [64], [l.num_warps()], [0])
+    )
+    count_offset = Workspace.GridSyncBarrierOffset() + kGridSyncIndex * 4
+    first_sm = (sm_idx == 0).to(l.uint32)
+    delta = 1 + first_sm * (0x80000000 - kNumSMs)
+    if kSystemScope:
+        system_fence_release()
+    else:
+        agent_fence_release()
+    arrival = atomic_add(
+        workspace.local_,
+        count_offset,
+        0,
+        delta,
+        (
+            BufferResource.kAtomicScopeSystem
+            if kSystemScope
+            else BufferResource.kAtomicScopeAgent
+        ),
+        lane == 0,
+    ).to(l.uint32)
+    old = l.max(l.where(lane == 0, arrival, 0), 0)
+    pending = l.full((), True, l.int1)
+    while pending:
+        observed = BufferResource.LoadU32(
+            workspace.local_,
+            count_offset,
+            0,
+            BufferResource.kSC0Bit | BufferResource.kSC1Bit,
+        )
+        pending = ((observed ^ old) & 0x80000000) == 0
+        if pending:
+            _native_call("s.sleep.1", "void", (), (), False)
+    if kAcquirePayload:
         if kSystemScope:
-            system_fence_release()
+            system_fence_acquire()
         else:
-            agent_fence_release()
-        old = first(
-            atomic_add(
-                workspace.local_,
-                count_offset,
-                0,
-                delta,
-                (
-                    BufferResource.kAtomicScopeSystem
-                    if kSystemScope
-                    else BufferResource.kAtomicScopeAgent
-                ),
-                lane == 0,
-            )
-        ).to(l.uint32)
-        pending = l.full((), True, l.int1)
-        while pending:
-            observed = BufferResource.LoadU32(
-                workspace.local_,
-                count_offset,
-                0,
-                BufferResource.kSC0Bit | BufferResource.kSC1Bit,
-            )
-            pending = ((observed ^ old) & 0x80000000) == 0
-            if pending:
-                _native_call("s.sleep.1", "void", (), (), False)
-        if kAcquirePayload:
-            if kSystemScope:
-                system_fence_acquire()
-            else:
-                agent_fence_acquire()
-        else:
-            compiler_memory_barrier()
+            agent_fence_acquire()
+    else:
+        compiler_memory_barrier()
     l.barrier()
 
 
 @g.jit
 def wait_tensor_signal(signals, offset, expected, mask, epoch: l.constexpr):
-    """Poll active lanes in wave zero until their signal in ``signals`` (a
+    """Poll active lanes in the block until their signal in ``signals`` (a
     buffer resource, such as the workspace's control records) reaches the target.
 
     With epoch enabled, use signed modular subtraction to accept later epochs;
     otherwise require equality. This polls coherent signals but does not acquire
     payload writes: the caller must issue the appropriate acquire fence.
     """
-    # The caller assigns this polling tensor to wave zero. Its reduction must
-    # stay within that wave, since the other waves can have independent work.
-    l.static_assert(offset.numel <= 64)
+    # A single block-wide decision controls every trip around the loop.
+    l.static_assert(offset.numel == 64 * l.num_warps())
     pending = mask
-    while first(amdgcn_ballot(pending)) != 0:
+    while l.max(pending.to(l.int32), 0) != 0:
         compiler_memory_barrier()
         observed = load_words(
             signals,
@@ -162,7 +160,10 @@ def wait_tensor_signal(signals, offset, expected, mask, epoch: l.constexpr):
             pending,
         )
         if epoch:
-            reached = (observed - expected).to(l.int32) >= 0
+            # Narrow the difference explicitly for the signed modulo-2^32
+            # comparison, even when a peer is behind or the epoch wraps.
+            delta = observed.to(l.int64) - expected.to(l.int64)
+            reached = delta.to(l.int32) >= 0
         else:
             reached = observed == expected
         pending = pending & ~reached

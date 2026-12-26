@@ -47,6 +47,35 @@ above and slower at batch 16 and below (0.62-0.85x). With prompts of 32K tokens
 or more it prefills slightly faster than TP4 once every GPU has a prompt, and at
 0.3x with a single prompt.
 
+## Stage 1 dispatch progress
+
+The first CTA to arrive on each rank builds the dispatch plan. An aligned
+64-bit counter in the existing control area holds the 32-bit arrival count
+and the previous 32-bit epoch. The last CTA to enter resets the count and
+advances the epoch for the next launch. The grid can change size between
+ordered calls.
+
+Before opening the local epoch gate, the planner resets both sets of work
+heads in the rank's private area. The first set schedules compute tiles.
+The first counter of the second set assigns payload copies to resident CTAs,
+including the planner. Each producer slot serves one destination. A CTA can
+process several slots before it starts compute, so progress does not depend
+on a particular CTA getting scheduled.
+
+Dispatch and Combine keep scalar control flow uniform across each CTA.
+The planner uses the previous expert count returned by each increment
+as the slot for that route. This records the route index while counting.
+It keeps the running totals for up to eight sources in registers until
+the block-wide prefix sum gives each expert its padded pool base.
+It publishes counts with a separate mask for each destination. Producers
+copy either a single row or a tile of rows, with inactive rows masked in
+the last tile. All waves therefore reach the barriers introduced by
+debug overflow checks.
+
+Peer ranks still need to make progress. Keep launches that share a workspace
+ordered. Independent concurrent launches need separate workspaces. Combine
+still requires its grid to be resident for synchronization.
+
 ## Workspace addressing
 
 The symmetric heap holds every rank's control record, every rank's receive slot
@@ -54,18 +83,17 @@ The symmetric heap holds every rank's control record, every rank's receive slot
 buffer resource spans it, so it has no 4 GiB limit. A rank slot's base is a
 64-bit address computed in scalar registers
 (`MegaMoEWorkspace.RankSlotResource`), and the receive areas that grow past
-4 GiB first take a buffer resource per row: the dispatch builds one for each L1
-token row it writes, stage one for each tile of rows it reads, stage two for
-each route-output row it writes, and the combine for each token's route rows.
-Lanes keep 32-bit offsets inside the row. The receive counters, arrival masks,
-token metadata and route weights take one resource per destination slot, the
+4 GiB use a resource for a limited range of rows. Dispatch addresses a tile
+of L1 token rows, stage one reads a tile of rows, stage two writes each
+route-output row, and Combine reads each token's route rows. Lanes keep
+32-bit offsets inside the range. The receive counters, arrival masks, token
+metadata and route weights take one resource per destination slot, the
 control records one at the heap base, and the private area one at its base.
-Every resource's destination is wave-uniform: the dispatch copies one row per
-wave (or per CTA), its producers serve one destination each, and the stage-two
-write-back reads each row's source rank with `readfirstlane`. Only the
-dispatch's receive-count publication, whose lanes hold experts of up to several
-destination ranks, is split: it stores once per destination rank among a wave's
-64 experts.
+
+Each dispatch producer slot serves one destination. When publishing
+receive counts, the CTA selects each destination in turn and masks experts
+assigned to other ranks. Stage-two write-back reads each row's source rank
+with `readfirstlane`.
 
 Each area addressed through one resource must stay below 2^32 bytes, and the
 solution id carries the capacity as an 11-bit count of 32-row blocks (at most
@@ -97,18 +125,19 @@ backend. It doesn't export `Moe2StageConfig` or `fmoe_matmul_2stage_*`.
 ## Tensor execution
 
 Dispatch, scheduling, both matrix stages, and combine use distributed Gluon
-values with explicit masks for memory side effects. Wave-local polling does
-not require other waves to participate in a reduction. Matrix tiles use
+values with explicit masks for memory side effects. The peer signal waits
+reduce their pending masks across the CTA. Stage one computes each payload
+mask address before polling so debug arithmetic checks execute outside
+the wait loop. Matrix tiles use
 `amd.cdna4.mfma_scaled` with explicit operand and scale layouts. The per-wave
 register contract and K accumulation order are preserved. The implementation
 uses no separate thread compiler or scalar stage ABI.
 
-Prefix sums, subgroup gathers, quantization maxima, and packed scale-byte
-transposes use Gluon tensor operations. Their group axes fit within a wave,
-so they do not introduce shared-memory communication or cross-wave barriers.
-Ballot and read-first-lane remain explicit in polling and scheduling; instruction
-scheduling, memory completion, and low-precision conversion retain their native
-contracts.
+The planner scans the entire block of expert counts. Scheduler prefix sums,
+subgroup gathers, quantization maxima, and packed scale-byte transposes work
+within a wave. Ballot and read-first-lane remain explicit in scheduling.
+Instruction scheduling, memory completion, and low-precision conversion
+retain their native contracts.
 
 Partial scale loads suppress inactive lanes at the instruction: an out-of-range
 buffer address alone still writes zeros to LDS and can overwrite valid scales.
