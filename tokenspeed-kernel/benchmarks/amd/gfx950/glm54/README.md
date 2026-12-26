@@ -30,6 +30,11 @@ the index scorers read whole. Every request of a case has the same history.
 With the split cache a rank scores its share of the history, and attends its
 share of the selected keys for the heads of all ranks (`kvp_size`).
 
+The experts return their weighted route rows (`defer_topk_reduce`): the next
+all-reduce sums them. `quantized.json` holds two launches that also quantize
+their result for the projection after them: the norms of the query and key/value
+latents, and the shared expert's SwiGLU.
+
 `projection.json` holds the BF16 products: the LM head's TP8 shard, the router,
 the index key and head weights, and the value projection. Each case uses the
 registry mode that serves its shape in the model. The model calls `mm` for all
@@ -43,11 +48,26 @@ The LM head has cases at 4 and 16 rows only. The vendor library serves it from
 8 rows up, and at 8, 40 and 96 rows its time differs between two runs of the
 same code by more than a useful budget.
 
+## Prefill
+
+One request extends a cached history. Both recipes launch these shapes.
+
+| Case | New tokens | Cached tokens | Index scorer | Attention |
+|---|---|---|---|---|
+| `small-turn` | 1,792 | 90,112 | 224 rows | 1,792 rows, 8 heads |
+| `full-chunk` | 8,192 | 128,000 | 1,024 rows | 1,024 rows, 64 heads |
+
+The ranks split the scorer's rows. From 4,096 rows they also split the rows of
+the attention, and each serves the heads of all ranks. The experts and the
+projections take all new rows. The rows of an attention case select overlapping
+keys, as neighboring tokens do.
+
 ## Not covered
 
-- Prefill.
+- The second pass's attention over its window of recent tokens in prefill.
 - What needs more than one GPU: the exchanges between ranks, the kernels that
-  merge partials or normalize inside them, whole layers and the server.
+  merge partials or normalize inside them (with the residual and the quantizer
+  for the next projection), whole layers and the server.
 - Kernels with a small share of a step, such as the MTP draft's experts, the
   blend between two passes and the activation quantizers.
 

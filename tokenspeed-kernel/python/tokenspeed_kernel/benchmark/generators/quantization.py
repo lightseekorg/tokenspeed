@@ -33,9 +33,13 @@ from tokenspeed_kernel.benchmark.harness import (
 from tokenspeed_kernel.platform import PlatformInfo
 from tokenspeed_kernel.registry import KernelRegistry, load_builtin_kernels
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
-from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+from tokenspeed_kernel.signature import (
+    dense_format_signature,
+    dense_tensor_format,
+    format_signature,
+)
 
-__all__ = ["prepare_fp8_with_scale"]
+__all__ = ["prepare_fp8_with_scale", "prepare_silu_and_mul_fp8_group32"]
 
 
 _DTYPES = {"bfloat16": torch.bfloat16, "float16": torch.float16}
@@ -146,5 +150,64 @@ def prepare_fp8_with_scale(
             "dtype": dtype_name,
             "enable_pdl": False,
         },
+        validation=None,
+    )
+
+
+def prepare_silu_and_mul_fp8_group32(
+    request: BenchmarkRequest,
+    platform: PlatformInfo,
+) -> PreparedBenchmark:
+    """Prepare SwiGLU of ``[M, 2 * K]`` BF16 gate/up rows with FP8 output.
+
+    A shared expert's activation writes the ``[M, K]`` E4M3 codes and the
+    UE8M0 scale per 32 columns that its down projection reads.
+    """
+
+    parameters = request.parameters
+    unknown = sorted(set(parameters) - {"M", "K"})
+    if unknown:
+        raise _invalid(f"Unknown SwiGLU quantization parameters: {', '.join(unknown)}")
+    if request.solution is not None or request.registration is not None:
+        raise _invalid("SwiGLU quantization cases use normal selection")
+    M = _positive(parameters, "M")
+    K = _positive(parameters, "K")
+    if K % 32:
+        raise _invalid("SwiGLU quantization K must be a multiple of 32")
+
+    from tokenspeed_kernel.ops.quantization import silu_and_mul_quantize_fp8_group32
+
+    load_builtin_kernels()
+    try:
+        selected = select_kernel(
+            "quantization",
+            "silu_and_mul_fp8_group32_ue8m0",
+            dense_format_signature(("x",), (torch.bfloat16,)),
+            platform=platform,
+            traits={},
+            override=None,
+            solution=None,
+        )
+    except NoKernelFoundError as error:
+        raise BenchmarkCaseError(BenchmarkStatus.NOT_APPLICABLE, str(error)) from error
+    spec = KernelRegistry.get().get_by_name(selected.name)
+    if spec is None:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.REGISTRATION_MISSING,
+            f"Selected registration {selected.name!r} is not available",
+        )
+
+    generator = torch.Generator(device="cuda").manual_seed(request.seed)
+    x = torch.randn(
+        (M, 2 * K), device="cuda", dtype=torch.bfloat16, generator=generator
+    )
+
+    def invoke() -> object:
+        return silu_and_mul_quantize_fp8_group32(x, None)
+
+    return PreparedBenchmark(
+        registration=spec,
+        invocation=PreparedInvocation(invoke=invoke),
+        parameters={"M": M, "K": K, "dtype": "bfloat16", "swiglu_limit": None},
         validation=None,
     )
