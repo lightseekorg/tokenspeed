@@ -162,9 +162,7 @@ def _kernel_support_error(ranks: int, hidden_size: int, max_rows: int) -> str | 
         return "the AttnRes junction requires SM10x"
     from flashinfer.comm.mnnvl import is_multicast_supported
 
-    if symm_mem.get_backend(device) is None or not is_multicast_supported(
-        device.index
-    ):
+    if symm_mem.get_backend(device) is None or not is_multicast_supported(device.index):
         return "NVLink multicast symmetric memory is unavailable"
     return None
 
