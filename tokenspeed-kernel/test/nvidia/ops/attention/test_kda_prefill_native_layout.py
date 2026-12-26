@@ -31,6 +31,7 @@ from tokenspeed_kernel.ops.attention.kda import (
     refresh_kda_prefill_plan,
 )
 from tokenspeed_kernel.thirdparty.flashinfer.kda_plan import _kda_prefill_plan
+from torch.utils._python_dispatch import TorchDispatchMode
 from utils import assert_no_cute_compile, assert_no_triton_compile
 
 HEADS, DIM = 12, 128
@@ -131,9 +132,16 @@ def test_prefill_preserves_state_layout(native_cuda, layout):
     torch.testing.assert_close(final, expected.final_state, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("lengths", [[16], [100], [768], [868], [33, 67]])
+@pytest.mark.parametrize(
+    ("heads", "lengths"),
+    [
+        (heads, lengths)
+        for heads in (12, 96)
+        for lengths in ([16], [100], [768], [868], [33, 67])
+    ]
+    + [pytest.param(12, [33] * 9, id="engine"), pytest.param(12, [2048], id="segment")],
+)
 @pytest.mark.parametrize("fresh", [False, True])
-@pytest.mark.parametrize("heads", [12, 96])
 def test_strided_prefill_matches_dense(native_cuda, lengths, fresh, heads):
     inputs, state, bounds, cpu = _inputs("cuda", lengths, heads=heads)
     if fresh:
@@ -141,7 +149,17 @@ def test_strided_prefill_matches_dense(native_cuda, lengths, fresh, heads):
     state_before = state.clone()
     expected = _dense_scan(inputs, state, bounds, cpu)
     qkv = torch.stack(inputs[:3], dim=2).unbind(2)
-    actual = _actual((*qkv, *inputs[3:]), state, bounds, cpu, "v_major")
+    beta = inputs[4]
+    assert not beta.is_contiguous()
+
+    class RejectBetaClone(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args, kwargs):
+            if func is torch.ops.aten.clone.default:
+                assert args[0].data_ptr() != beta.data_ptr()
+            return func(*args, **kwargs)
+
+    with RejectBetaClone():
+        actual = _actual((*qkv, *inputs[3:]), state, bounds, cpu, "v_major")
     assert torch.equal(actual.out, expected.out)
     assert torch.equal(actual.final_state, expected.final_state)
     assert torch.equal(state, state_before)

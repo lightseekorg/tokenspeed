@@ -175,7 +175,7 @@ def _workspace_fakes(heads):
 
 
 @lru_cache(maxsize=None)
-def _compile_prep(device: int, gate_dtype: torch.dtype, lower_bound: float):
+def _compile_prep(device: int, gate_dtype: torch.dtype):
     import cutlass
     import cutlass.cute as cute
     from flashinfer.kda_kernels import kda_chunked_bt16 as kda
@@ -202,11 +202,11 @@ def _compile_prep(device: int, gate_dtype: torch.dtype, lower_bound: float):
             fake(
                 cutlass.Float32, (heads, kda.DK), stride_order=(1, 0), assumed_align=16
             ),
-            fake(
+            cute.runtime.make_fake_tensor(
                 cutlass.BFloat16,
-                (1, tokens, heads),
-                stride_order=(2, 1, 0),
-                assumed_align=16,
+                shape=(1, tokens, heads),
+                stride=(cute.sym_int64(), cute.sym_int64(), 1),
+                assumed_align=2,
             ),
             fake(
                 cutlass.Int64, (cute.sym_int64(),), stride_order=(0,), assumed_align=8
@@ -221,7 +221,7 @@ def _compile_prep(device: int, gate_dtype: torch.dtype, lower_bound: float):
             0,
             0,
             True,
-            lower_bound * kda.LOG2_E,
+            kda.DEFAULT_GATE_LOWER_BOUND * kda.LOG2_E,
             kda.THREADS_PER_CTA,
             gate_type,
             options="--enable-tvm-ffi",
@@ -582,13 +582,13 @@ def cutedsl_kda_segment_prefill(
             num_warps=8,
         )
     num_ctas, chunks_per_cta = kda._k1_grid(chunks, heads)
-    _compile_prep(device.index, g_raw.dtype, lower_bound)(
+    _compile_prep(device.index, g_raw.dtype)(
         q,
         k,
         g_raw.contiguous(),
         A_log.contiguous(),
         dt_bias.reshape(heads, 128).contiguous(),
-        beta_logits.contiguous(),
+        beta_logits,
         cu_seqlens,
         plan.cu_chunks,
         *factors,
@@ -597,6 +597,7 @@ def cutedsl_kda_segment_prefill(
         chunks_per_cta,
         0,
         heads,
+        lower_bound * kda.LOG2_E,
     )
     current.wait_stream(side)
     # Identity-state scans write their outputs past the token extent.

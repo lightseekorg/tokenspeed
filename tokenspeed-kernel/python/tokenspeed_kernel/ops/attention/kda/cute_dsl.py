@@ -200,9 +200,10 @@ def cutedsl_kda_chunk_prefill(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Scan BF16 Q/K/V views with FlashInfer's CuTe kernels.
 
-    Inputs use [B, T, H, 128]; gate is BF16/FP32 and beta contains raw
-    logits. State uses FP32 [sequences, H, V, K]. Packed inputs have B=1
-    and device sequence boundaries; fixed batches flatten without copying.
+    Inputs use [B, T, H, 128]; gate is BF16/FP32 and raw BF16 beta logits
+    may be token-strided with dense heads. State uses FP32 [sequences, H, V, K].
+    Packed inputs have B=1 and device sequence boundaries; fixed batches
+    flatten without copying.
     The CPU boundary mirror is retained for the shared facade contract;
     this backend plans from device boundaries without a D2H. ``plan`` is a
     ``build_kda_prefill_plan`` shared by the batch's layers, ``plan_layer``
@@ -226,7 +227,11 @@ def cutedsl_kda_chunk_prefill(
         q, k, v, g_raw = (
             t.view(1, batch * tokens, heads, dim) for t in (q, k, v, g_raw)
         )
-        beta = beta.reshape(1, batch * tokens, heads)
+        beta = beta.view(1, batch * tokens, heads)
+    if (heads > 1 and beta.stride(-1) != 1) or (
+        beta.size(1) > 1 and beta.stride(1) < heads
+    ):
+        raise ValueError("CuTe KDA beta requires dense heads and non-overlapping rows")
     sequences = cu_seqlens.numel() - 1
     if initial_state is None:
         initial_state = torch.zeros(
