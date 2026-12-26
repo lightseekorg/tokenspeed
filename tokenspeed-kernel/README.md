@@ -351,6 +351,22 @@ GEMM, checks `compile_monitor.is_serving()` where it is dispatched: startup
 tuning and graph capture use it, and eager calls while serving take a GEMM
 that never compiles.
 
+### Launch overhead of eager Triton kernels
+
+`kernel[grid](...)` re-binds every argument and re-derives its
+specialization on each launch. On ROCm each tensor argument also takes a
+Python callback for the buffer-op 2 GB range check, so a launch costs about
+13 us of host time, of which HIP's own launch is about 3.5 us. An eager
+prefill forward issues thousands of launches. A kernel launched eagerly on a
+hot path takes `@cached_launch` above its jit decorator
+(`tokenspeed_kernel._triton` and `tokenspeed_kernel_amd.launch_cache`). It
+remembers the compiled kernel that Triton's `run` returned under a key that
+determines Triton's specialization: each tensor's dtype, alignment and
+storage range, Triton's native specialization of every other argument, the
+constexprs, launch options, device and compile knobs. A repeat launch then
+skips the binder (about 6.5 us). On other platforms the decorator returns
+the kernel unchanged.
+
 ## Nightly installation
 
 CUDA 13 nightly wheels are published daily from `main` for Linux x86_64 and
