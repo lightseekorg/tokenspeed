@@ -601,7 +601,7 @@ TEST(GdsAsyncRankerTest, PostDropHostCleanupPreservesLiveLowerTierDescendantHost
     PublishChain(cache, chain_p);
     PublishChain(cache, chain_c);
     // Put full C (pages 0..3 + C State) on Host, and evict C off Device so C lives ONLY on Host
-    // (making liveLowerSubtreeCkpts(P) == 1, exclusively from descendant C!).
+    // (making P's lower-tier reachability come exclusively from descendant C!).
     CopyChainToHost(cache, host, chain_c);
     auto& store = CacheCoordinatorTestAccess::Store(cache);
     {
@@ -1679,7 +1679,7 @@ TEST(GdsAsyncRankerTest, DiskGdsNeverTreatsHostDependentDiskKvAsOrphan) {
     }
 
     // Request 1 Disk KV block when Disk is full: GDS must NOT treat chain_a's Disk KV as an orphan
-    // (because Host State still depends on it -> AnyTierCheckpointsInSubtree() == 1) and must evict
+    // (because Host State still depends on it -> HasAnyCkptInSubtree() == true) and must evict
     // Disk leaf chain_b instead!
     auto disk_pins = DrainEmptyBlocks(disk);
     const std::array<std::uint32_t, 1> groups{0};
@@ -4535,6 +4535,100 @@ TEST(GdsAsyncRankerTest, BranchingTreePartialClearPreservesSharedDeviceAncestorU
         const bool evicted_p1 = std::ranges::any_of(plan->gds->tiered->device_removals,
                                                     [&](const auto& m) { return m.location == *p1_loc; });
         EXPECT_TRUE(evicted_p1) << "shared fork p1 must be evicted once both child branches clear";
+    }
+}
+
+TEST(GdsAsyncRankerTest, BranchingTreeOffDeviceGapAndPartialClearRespectOrReachability) {
+    const auto specs = HybridSpecs();
+    BlockPool device{32, {1, 1}};
+    BlockPool host{32, {1, 1}};
+    auto cache = MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false,
+                                 /*write_back_evictions=*/true, 0);
+    cache.ConfigureEviction(PrefixCacheEvictionConfig::Gds({1.0, 0.0}));
+    auto& store = CacheCoordinatorTestAccess::Store(cache);
+
+    // Shared prefix p0 -> p1 (checkpoint at p0), branching into:
+    //   Branch A: p0 -> p1 -> a0 -> a1 (checkpoint at a1, older)
+    //   Branch B: p0 -> p1 -> b0 -> b1 (checkpoint at b1, newer)
+    const auto branch_a = TestChain::Make(5000, 4);
+    TestChain branch_b = branch_a.Prefix(2);
+    for (int i = 0; i < 2 * kPage; ++i) branch_b.tokens.push_back(9000 + i);
+    ContentHash prior{branch_b.hashes.back()};
+    for (int p = 2; p < 4; ++p) {
+        prior = HashPrefixPage(std::span{branch_b.tokens}.subspan(static_cast<std::size_t>(p) * kPage, kPage), prior);
+        branch_b.hashes.push_back(prior.ToString());
+    }
+    const auto root_ckpt = branch_a.Prefix(1);
+
+    PublishChain(cache, root_ckpt);
+    PublishChain(cache, branch_a);
+    PublishChain(cache, branch_b);
+    CopyChainToHost(cache, host, root_ckpt);
+    CopyChainToHost(cache, host, branch_a);
+    CopyChainToHost(cache, host, branch_b);
+
+    // Evict shared fork p1 from Device to create an off-Device gap between p0 (on Device)
+    // and both Device-bearing branches A and B.
+    const auto p1_loc =
+        store.LocationOf(device, 0, CacheKey{.group_id = 0, .content_hash = ContentHash{branch_a.hashes[1]}});
+    ASSERT_TRUE(p1_loc.has_value());
+    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 0, *p1_loc));
+
+    const auto pins = DrainEmptyBlocks(device);
+
+    store.Checkpoints().CommitWatermark(10.0);
+    store.Checkpoints().RecordUse(branch_b.Hash());
+    store.Checkpoints().CommitWatermark(20.0);
+    store.Checkpoints().RecordUse(root_ckpt.Hash());
+    ASSERT_TRUE(cache.Evictor().GdsRanker()->SyncAndSnapshot());
+
+    const auto* p0 = store.Boundaries().Find(ContentHash{branch_a.hashes[0]});
+    const auto* p1 = store.Boundaries().Find(ContentHash{branch_a.hashes[1]});
+    ASSERT_NE(p0, nullptr);
+    ASSERT_NE(p1, nullptr);
+    EXPECT_FALSE(p1->OnDevice());
+    EXPECT_EQ(p1->ChildrenWithDevCkpt(), 2);
+    EXPECT_TRUE(p1->HasDevCkptInSubtree());
+    EXPECT_EQ(p0->ChildrenWithDevCkpt(), 1);
+    EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(cache).empty());
+
+    // Case 1: Pin a0 so branch A cannot clear completely. Even after clearing branch B across
+    // the off-Device gap at p1, p0 must NOT be promoted/evicted as a Device leaf!
+    {
+        const CacheKey a0_key{.group_id = 0, .content_hash = ContentHash{branch_a.hashes[2]}};
+        const CacheBlockRef pin_a0 = store.Groups()[0].Index().Find(device, a0_key);
+        ASSERT_TRUE(pin_a0);
+
+        std::pmr::monotonic_buffer_resource arena;
+        AdmissionCandidateConstraints constraints{&arena};
+        auto demands = EmptyBlockDemands(store);
+        demands[0].any_bucket_blocks = 5;
+        auto plan = PlanTieredDeviceEviction(store, cache.Evictor().GdsRanker(), constraints, demands, &arena);
+        ASSERT_TRUE(plan.has_value());
+        ASSERT_TRUE(plan->gds && plan->gds->tiered);
+        const auto p0_kv = store.LocationOf(device, 0, CacheKey{.group_id = 0, .content_hash = p0->hash});
+        ASSERT_TRUE(p0_kv.has_value());
+        for (const auto& m : plan->gds->tiered->device_removals) {
+            EXPECT_NE(m.location, *p0_kv) << "p0 KV must not be evicted while branch A has pinned a0 under gap p1";
+        }
+    }
+
+    // Case 2: Unpinned — clearing both branch A and branch B propagates through the off-Device
+    // gap at p1 to make p0 a Device leaf in the same plan and evict p0's KV!
+    {
+        std::pmr::monotonic_buffer_resource arena;
+        AdmissionCandidateConstraints constraints{&arena};
+        auto demands = EmptyBlockDemands(store);
+        // a1(State+KV)+a0(KV)=3 + b1(State+KV)+b0(KV)=3 + p0(State+KV)=2 -> 8 blocks total.
+        demands[0].any_bucket_blocks = 8;
+        auto plan = PlanTieredDeviceEviction(store, cache.Evictor().GdsRanker(), constraints, demands, &arena);
+        ASSERT_TRUE(plan.has_value());
+        ASSERT_TRUE(plan->gds && plan->gds->tiered);
+        const auto p0_kv = store.LocationOf(device, 0, CacheKey{.group_id = 0, .content_hash = p0->hash});
+        ASSERT_TRUE(p0_kv.has_value());
+        const bool evicted_p0_kv = std::ranges::any_of(plan->gds->tiered->device_removals,
+                                                       [&](const auto& m) { return m.location == *p0_kv; });
+        EXPECT_TRUE(evicted_p0_kv) << "p0 must become a Device leaf once both branches clear across gap p1";
     }
 }
 

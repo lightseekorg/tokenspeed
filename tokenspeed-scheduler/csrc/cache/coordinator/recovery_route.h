@@ -310,7 +310,7 @@ inline bool CanRemoveDeviceCopyOnBoundaryTree(const CacheStore& store, const Cac
             }
         }
         for (const BoundaryTree::Node* child = n->first_child; child != nullptr; child = child->next_sibling) {
-            if (child->AnyTierCheckpointsInSubtree() > 0) stack.push_back(child);
+            if (child->HasCheckpointBoundaryInSubtree()) stack.push_back(child);
         }
     }
     return true;
