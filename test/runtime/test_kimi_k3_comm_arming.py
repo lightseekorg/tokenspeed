@@ -1046,14 +1046,75 @@ def test_the_moe_takes_the_junction_on_eight_ranks_of_the_attention_group(
 
 
 @pytest.mark.parametrize("ranks", [4, 8])
-def test_owned_rows_need_an_eight_rank_junction(monkeypatch, ranks):
-    """Only an eight-rank junction leaves each rank its own rows; a four-rank one mixes every row."""
+def test_owned_rows_start_at_the_same_rows_per_rank(monkeypatch, ranks):
+    """Owned-row junctions serve from 64 rows a rank: 512 rows over eight ranks, 256 over four."""
     from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm
 
     monkeypatch.setattr(
         K3AttnComm, "attnres_junction", SimpleNamespace(ranks=ranks, max_rows=2048)
     )
-    assert K3AttnComm.owns_rows(1024) is (ranks == 8)
+    assert not K3AttnComm.owns_rows(64 * ranks - 1)
+    assert K3AttnComm.owns_rows(64 * ranks)
+    assert K3AttnComm.owns_rows(2048) and not K3AttnComm.owns_rows(2049)
+
+
+@pytest.mark.parametrize("case", ["prefix", "block_write", "eps", "sources", "narrow"])
+def test_summed_rows_keep_this_rank_rows_of_the_residual(monkeypatch, case):
+    """The attention-DP tail's rows update in place, or land in the next layer's snapshot slot."""
+    from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm
+
+    calls = []
+
+    def mix_owned_sum(*args):
+        calls.append(args)
+        return "hidden"
+
+    junction = SimpleNamespace(ranks=4, max_rows=1024, MAX_SOURCES=12, mix_owned_sum=mix_owned_sum)
+    monkeypatch.setattr(K3AttnComm, "attnres_junction", junction)
+    rows, first, count = 1024, 512, 256
+    prefix = torch.empty((count, 7168), dtype=torch.bfloat16)
+    blocks = torch.empty((12, rows, 7168), dtype=torch.bfloat16)
+    mixed = K3AttnComm.mix_summed_rows(
+        prefix,
+        torch.empty_like(prefix),
+        torch.empty_like(prefix),
+        255 if case == "narrow" else rows,
+        first,
+        blocks,
+        12 if case == "sources" else 3,
+        (Mock(), Mock(), Mock()),
+        eps=1e-6,
+        out_norm_eps=1e-5 if case == "eps" else 1e-6,
+        block_write_idx=4 if case == "block_write" else -1,
+    )
+    if case in ("eps", "sources", "narrow"):
+        assert mixed is None and calls == []
+        return
+    residual, hidden = mixed
+    assert hidden == "hidden"
+    if case == "block_write":
+        assert residual.data_ptr() == blocks[4, first].data_ptr()
+        assert residual.shape == (count, 7168)
+    else:
+        assert residual is prefix
+    # The MoE parity, and the residual rows as the kernel's output.
+    assert calls[0][3] == 1 and calls[0][4] is residual
+
+
+@pytest.mark.parametrize(
+    "layout, takes",
+    [
+        (dict(world_size=8, attn_tp_size=4, attn_dp_size=2, moe_ep_size=8), True),
+        (dict(world_size=8, attn_tp_size=8, moe_tp_size=8), False),
+        (dict(world_size=8, attn_tp_size=1, attn_dp_size=8, moe_ep_size=8), False),
+    ],
+)
+def test_the_attention_dp_tail_takes_owned_rows_with_attention_tp(layout, takes):
+    """Under attention DP with EP each attention-TP rank's routed slice is its owned rows."""
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.models.kimi_k3_comm import attention_dp_moe_takes_owned_rows
+
+    assert attention_dp_moe_takes_owned_rows(Mapping(rank=0, **layout)) is takes
 
 
 @pytest.mark.parametrize("ranks", [4, 8])

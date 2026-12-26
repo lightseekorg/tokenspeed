@@ -244,33 +244,27 @@ class AttnResJunction:
         recv_rows = -(-max_rows // self.ranks)
         width = hidden_size // self.RANKS
         bf16 = dict(dtype=torch.bfloat16, device=device)
-        # The owned-row buffers below exist only where mix_owned and gather_owned run: on 8 ranks.
-        owned = self.ranks == self.RANKS
+        # mix_owned's column blocks split H over 8 ranks, so only there are they allocated.
+        columns = self.ranks == self.RANKS
         # One allocation holds the receive slots and mix_owned's Lamport rows of this rank's residual column block.
         recv_numel = 2 * self.ranks * recv_rows * hidden_size
-        column_numel = max_rows * width if owned else 0
+        column_numel = max_rows * width if columns else 0
         mailboxes = symm_mem.empty((recv_numel + column_numel,), **bf16)
         self.recv = mailboxes[:recv_numel].view(2, self.ranks, recv_rows, hidden_size)
         self.column_rows: torch.Tensor | None = (
-            mailboxes[recv_numel:].view(max_rows, width) if owned else None
+            mailboxes[recv_numel:].view(max_rows, width) if columns else None
         )
         # Parities 0 and 1 hold the junctions' rows, 2 and 3 gather_owned's.
-        self.gather = symm_mem.empty((4 if owned else 2, max_rows, hidden_size), **bf16)
+        self.gather = symm_mem.empty((4, max_rows, hidden_size), **bf16)
         # mix_owned's Lamport rows of the owned sums, and where the column block lands.
-        self.reduced: torch.Tensor | None = (
-            torch.empty((2, recv_rows, hidden_size), **bf16) if owned else None
-        )
+        self.reduced = torch.empty((2, recv_rows, hidden_size), **bf16)
         self.columns: torch.Tensor | None = (
-            torch.empty((max_rows, width), **bf16) if owned else None
+            torch.empty((max_rows, width), **bf16) if columns else None
         )
         # mix_owned's output rows, which every call overwrites: callers stream-order each output's readers before the next call.
-        self.mixed: torch.Tensor | None = (
-            torch.empty((max_rows, hidden_size), **bf16) if owned else None
-        )
+        self.mixed = torch.empty((max_rows, hidden_size), **bf16)
         # A share of residual rows for mix_owned's callers to keep.
-        self.residual: torch.Tensor | None = (
-            torch.empty((recv_rows, hidden_size), **bf16) if owned else None
-        )
+        self.residual = torch.empty((recv_rows, hidden_size), **bf16)
         recv_handle = symm_mem.rendezvous(mailboxes, group)
         gather_handle = symm_mem.rendezvous(self.gather, group)
         if not gather_handle.multicast_ptr:
@@ -293,7 +287,7 @@ class AttnResJunction:
                 dtype=torch.int64,
                 device=device,
             )
-            if owned
+            if columns
             else None
         )
         gather_bytes = self.gather[0].numel() * self.gather.element_size()
@@ -302,8 +296,7 @@ class AttnResJunction:
             for p in range(self.gather.shape[0])
         ]
         for buffer in (mailboxes, self.gather, self.reduced):
-            if buffer is not None:
-                buffer.view(torch.int32).fill_(-0x7FFF8000)  # -0.0 in both halves
+            buffer.view(torch.int32).fill_(-0x7FFF8000)  # -0.0 in both halves
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
 

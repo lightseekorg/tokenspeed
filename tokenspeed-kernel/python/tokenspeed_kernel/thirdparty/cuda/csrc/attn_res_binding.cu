@@ -501,9 +501,9 @@ void attn_res_junction_owned(TensorView partial, TensorView recv, TensorView rec
                              TensorView layer_residual, bool has_delta, TensorView block_residual,
                              TensorView res_weight, TensorView rms_weight,
                              TensorView out_norm_weight, TensorView output, int64_t num_blocks,
-                             double rms_eps, TensorView reduced, TensorView column_peers,
-                             TensorView column_rows, Optional<TensorView> columns,
-                             bool enable_pdl) {
+                             double rms_eps, TensorView reduced,
+                             Optional<TensorView> column_peers, Optional<TensorView> column_rows,
+                             Optional<TensorView> columns, bool enable_pdl) {
   cudaSetDevice(partial.device().device_id);
   const int64_t T = partial.size(0);
   const int N = static_cast<int>(num_blocks) + 1;
@@ -542,20 +542,26 @@ void attn_res_junction_owned(TensorView partial, TensorView recv, TensorView rec
   TVM_FFI_ICHECK_EQ(encode_dlpack_dtype(reduced.dtype()), bfloat16_code)
       << "attn_res_junction_owned: reduced must be bf16";
   CHECK_CONTIGUOUS(reduced);
-  TVM_FFI_ICHECK_EQ(column_peers.numel(), ranks) << "attn_res_junction_owned: column_peers must hold every rank";
-  TVM_FFI_ICHECK(column_rows.ndim() == 2 && column_rows.size(0) >= T && column_rows.size(1) == 7168 / 8)
-      << "attn_res_junction_owned: column_rows must hold T rows of a column block";
   const long long* peers = nullptr;
   bf16_t* collected = nullptr;
+  bf16_t* lamport_columns = nullptr;
   if (columns.has_value()) {
     TVM_FFI_ICHECK_EQ(ranks, 8) << "attn_res_junction_owned: the column blocks split H over 8 ranks";
+    TVM_FFI_ICHECK(column_peers.has_value() && column_rows.has_value())
+        << "attn_res_junction_owned: columns need column_peers and column_rows";
+    TensorView peer_table = column_peers.value();
+    TensorView rows_in = column_rows.value();
+    TVM_FFI_ICHECK_EQ(peer_table.numel(), ranks) << "attn_res_junction_owned: column_peers must hold every rank";
+    TVM_FFI_ICHECK(rows_in.ndim() == 2 && rows_in.size(0) >= T && rows_in.size(1) == 7168 / 8)
+        << "attn_res_junction_owned: column_rows must hold T rows of a column block";
+    lamport_columns = reinterpret_cast<bf16_t*>(rows_in.data_ptr());
     TensorView out = columns.value();
     TVM_FFI_ICHECK(out.ndim() == 2 && out.size(0) >= T && out.size(1) == 7168 / 8)
         << "attn_res_junction_owned: columns must hold T rows of a column block";
     TVM_FFI_ICHECK_EQ(encode_dlpack_dtype(out.dtype()), bfloat16_code)
         << "attn_res_junction_owned: columns must be bf16";
     CHECK_CONTIGUOUS(out);
-    peers = reinterpret_cast<const long long*>(column_peers.data_ptr());
+    peers = reinterpret_cast<const long long*>(peer_table.data_ptr());
     collected = reinterpret_cast<bf16_t*>(out.data_ptr());
   }
   const JunctionArgs args{
@@ -579,7 +585,7 @@ void attn_res_junction_owned(TensorView partial, TensorView recv, TensorView rec
   const int dev = partial.device().device_id;
   const cudaError_t status =
       run_attn_res_junction_owned(args, static_cast<int>(ranks), reinterpret_cast<bf16_t*>(reduced.data_ptr()), peers,
-                                  reinterpret_cast<bf16_t*>(column_rows.data_ptr()), collected, N,
+                                  lamport_columns, collected, N,
                                   has_delta, dev, get_stream(partial.device()), enable_pdl);
   TVM_FFI_ICHECK(status == cudaSuccess)
       << "attn_res_junction_owned: launch failed: " << cudaGetErrorString(status);

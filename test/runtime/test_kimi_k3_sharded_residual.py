@@ -34,8 +34,11 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
+from tokenspeed_kernel.thirdparty.cuda.attn_res import owned_row_share  # noqa: E402
+
 from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode  # noqa: E402
+from tokenspeed.runtime.execution.query_shard import scatter_count  # noqa: E402
 from tokenspeed.runtime.models import kimi_k3, kimi_k3_comm  # noqa: E402
 
 _ROWS = 16
@@ -442,15 +445,15 @@ def test_prefix_taps_gather_the_residual_and_keep_the_stream():
 
 def test_uneven_rows_split_by_ceiling_and_gather_through_the_row_junction():
     rows = 2047
-    spans = [kimi_k3._ShardedResidualStream.owned_span(rows, r, 8) for r in range(8)]
+    spans = [kimi_k3_comm.K3AttnComm.owned_span(rows, r) for r in range(8)]
     assert spans[0] == (0, 256) and spans[7] == (1792, 255)
     assert [first for first, _ in spans] == [256 * r for r in range(8)]
-    assert kimi_k3._ShardedResidualStream.owned_span(9, 6, 8) == (9, 0)
+    assert kimi_k3_comm.K3AttnComm.owned_span(9, 6) == (9, 0)
     # The row junction's kernel splits the same way.
     for total in (9, rows, 8113):
-        assert [
-            kimi_k3._ShardedResidualStream.owned_span(total, r, 8) for r in range(8)
-        ] == [kimi_k3_comm.AttnResRowJunction.owned_rows(total, r) for r in range(8)]
+        assert [kimi_k3_comm.K3AttnComm.owned_span(total, r) for r in range(8)] == [
+            kimi_k3_comm.AttnResRowJunction.owned_rows(total, r) for r in range(8)
+        ]
     stream = kimi_k3._ShardedResidualStream("group", 7, 8, rows)
     assert (stream.first_row, stream.owned_rows) == (1792, 255)
 
@@ -477,6 +480,25 @@ def test_uneven_rows_split_by_ceiling_and_gather_through_the_row_junction():
     torch.testing.assert_close(gathered[1][0], full[1792:])
 
 
+@pytest.mark.parametrize("ranks", (4, 8))
+def test_owned_junction_widths_split_as_the_owned_row_junction(monkeypatch, ranks):
+    """At its widths the stream keeps the owned-row junction's split, the first ranks one row up."""
+    rows = 1023 if ranks == 8 else 1021
+    monkeypatch.setattr(
+        kimi_k3_comm.K3AttnComm,
+        "attnres_junction",
+        SimpleNamespace(
+            ranks=ranks,
+            max_rows=1024,
+            owned_rows=lambda total, rank: owned_row_share(total, ranks, rank),
+        ),
+    )
+    spans = [kimi_k3._ShardedResidualStream("group", r, ranks, rows) for r in range(ranks)]
+    counts = scatter_count(rows, ranks)
+    assert [s.owned_rows for s in spans] == counts
+    assert [s.first_row for s in spans] == [sum(counts[:r]) for r in range(ranks)]
+
+
 @pytest.mark.parametrize("capturing", (False, True))
 def test_stream_keeps_owned_junction_widths_in_captured_decode(capturing):
     attn = SimpleNamespace(dp_size=1, tp_size=8, tp_rank=4, tp_group=("tp",))
@@ -501,7 +523,11 @@ def test_stream_keeps_owned_junction_widths_in_captured_decode(capturing):
             mock.patch.object(
                 kimi_k3_comm.K3AttnComm,
                 "attnres_junction",
-                SimpleNamespace(ranks=8, max_rows=1024),
+                SimpleNamespace(
+                    ranks=8,
+                    max_rows=1024,
+                    owned_rows=lambda rows, rank: owned_row_share(rows, 8, rank),
+                ),
             ),
             mock.patch.object(kimi_k3, "get_is_capture_mode", return_value=capturing),
         ):

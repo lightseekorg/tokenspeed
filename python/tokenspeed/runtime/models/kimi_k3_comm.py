@@ -157,12 +157,28 @@ def moe_takes_owned_rows(mapping: Mapping) -> bool:
     )
 
 
+def attention_dp_moe_takes_owned_rows(mapping: Mapping) -> bool:
+    """Whether the attention-DP MoE tail accepts a residual of only this rank's rows.
+
+    Under attention DP with expert parallelism every attention-TP rank routes
+    its own ``scatter_count`` share of the replica's rows; the owned-row
+    AttnRes junction splits the rows alike.
+    """
+    return (
+        mapping.attn.dp_size > 1
+        and mapping.attn.tp_size > 1
+        and mapping.moe.tp_ep_size > 1
+        and mapping.pp_size == 1
+    )
+
+
 def moe_shares_attnres_junction(mapping: Mapping) -> bool:
     """Whether the MoE output all-reduce and the owned-row junctions take the AttnRes junction.
 
     They take its other parity on eight ranks of the attention group.
     Elsewhere, as for a MoE on another group (EP under attention DP), the
-    attention reduces keep the mailboxes to themselves; the MoE's collectives
+    MoE's own reduce leaves the mailboxes to the attention reduces (and to
+    ``mix_summed_rows``, which takes the other parity); the MoE's collectives
     over a group spanning theirs (dispatch, combine, the token RS / AG)
     separate their consecutive uses.
     """
@@ -490,11 +506,21 @@ class K3AttnComm:
     def owns_rows(cls, rows: int) -> bool:
         """Whether the AttnRes junctions of ``rows`` rows can leave each rank its own residual rows (NVIDIA)."""
         junction = cls.attnres_junction
-        return (
-            junction is not None
-            and junction.ranks == AttnResJunction.RANKS
-            and _OWNED_JUNCTION_MIN_TOKENS <= rows <= junction.max_rows
-        )
+        if junction is None:
+            return False
+        # The threshold counts the rows each rank owns: 512 over eight ranks.
+        min_rows = _OWNED_JUNCTION_MIN_TOKENS * junction.ranks // AttnResJunction.RANKS
+        return min_rows <= rows <= junction.max_rows
+
+    @classmethod
+    def owned_span(cls, rows: int, rank: int) -> tuple[int, int]:
+        """The first row and the count of the rows ``rank`` keeps of ``rows`` while the residual stays row-sharded.
+
+        The owned-row junction's split where ``owns_rows``, else the row junction's.
+        """
+        if cls.owns_rows(rows):
+            return cls.attnres_junction.owned_rows(rows, rank)
+        return AttnResRowJunction.owned_rows(rows, rank)
 
     @classmethod
     def keeps_rows_sharded(cls, rows: int) -> bool:
@@ -682,6 +708,70 @@ class K3AttnComm:
             *weights,
             eps,
             scatter_columns,
+        )
+        return residual, hidden
+
+    @classmethod
+    def mix_summed_rows(
+        cls,
+        prefix: torch.Tensor,
+        projected: torch.Tensor,
+        shared: torch.Tensor,
+        rows: int,
+        first_row: int,
+        block_residual: torch.Tensor,
+        num_valid_blocks: int,
+        weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        *,
+        eps: float,
+        out_norm_eps: float,
+        block_write_idx: int,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """``mix_owned_rows`` of rows this rank already holds summed: no reduce stage.
+
+        Args:
+            prefix, projected, shared: BF16 ``[count, H]``, this rank's
+                ``owned_rows`` of ``rows``; the residual rows are their sum
+                (``add3``'s order).
+            rows: Rows of the whole tensor.
+            first_row: The first of this rank's rows.
+            block_residual: Block-major ``[blocks, rows, H]`` snapshots; the
+                owned rows of the mixed ones are read.
+            num_valid_blocks: Number of leading snapshots to mix.
+            weights: Score, score-normalization and output-normalization weights.
+            eps: Epsilon of the score RMS normalization.
+            out_norm_eps: Epsilon of the output RMS normalization.
+            block_write_idx: Snapshot that keeps the residual rows, or -1 to
+                update ``prefix`` in place.
+
+        Returns:
+            ``(residual rows, hidden)``, the hidden rows all of the normed mix
+            (the junction's ``mixed``, which the next call overwrites), or
+            None where the junction does not serve.
+        """
+        junction = cls.attnres_junction
+        if (
+            not cls.owns_rows(rows)
+            or eps != out_norm_eps
+            or num_valid_blocks + 1 > junction.MAX_SOURCES
+        ):
+            return None
+        residual = (
+            prefix
+            if block_write_idx < 0
+            else block_residual[block_write_idx, first_row : first_row + prefix.shape[0]]
+        )
+        hidden = junction.mix_owned_sum(
+            prefix,
+            projected,
+            shared,
+            _MOE_JUNCTION,
+            residual,
+            rows,
+            block_residual,
+            num_valid_blocks,
+            *weights,
+            eps,
         )
         return residual, hidden
 
@@ -1013,7 +1103,7 @@ class K3AttnComm:
                     out_norm_eps=out_norm_eps,
                     block_write_idx=-1,
                     residual_is_sharded=residual_is_sharded,
-                    scatter_columns=True,
+                    scatter_columns=moe_takes_owned_rows(self.mapping),
                 )
             return self.mix_rows(
                 partial,
