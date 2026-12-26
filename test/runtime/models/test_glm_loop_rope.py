@@ -19,12 +19,7 @@
 # SOFTWARE.
 
 from test.ci_system.ci_register import register_cuda_ci
-from test.runtime.models.glm_loop_fixtures import (  # noqa: F401 (fixtures)
-    CpuComm,
-    _text_config,
-    draft,
-    target,
-)
+from test.runtime.models.glm_loop_fixtures import CpuComm, _text_config
 from types import SimpleNamespace
 
 import pytest
@@ -214,8 +209,9 @@ def test_gathered_rows_refuse_a_plain_slice():
     rope, _ = _two_ropes("cpu")
     rows = glm_loop.GlmLoopRopeRows.gather(torch.zeros(3, 4).long(), rope, rope)
     assert rows[..., 1:3].rows.tolist() == [0, 1]
-    with pytest.raises(TypeError, match="index the rows as"):
-        rows[1:3]
+    for tokens in (slice(1, 3), (), (..., slice(1, 3), 0)):
+        with pytest.raises(TypeError, match="index the rows as"):
+            rows[tokens]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="captures a graph")
