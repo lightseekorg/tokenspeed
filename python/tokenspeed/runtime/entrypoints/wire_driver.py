@@ -185,7 +185,6 @@ class WireDriver:
             send_timeout_s=_SEND_TIMEOUT_S,
         )
         handshake_port = listener.handshake_address.rsplit(":", 1)[1]
-        pending = listener.accept()
         # What the engine was started with, for callers that borrow it.
         self.server_args = list(server_args)
         self.num_engines = num_engines
@@ -221,8 +220,9 @@ class WireDriver:
                 accepted["error"] = error
 
         waiter = threading.Thread(target=accept, daemon=True)
-        waiter.start()
         try:
+            pending = listener.accept()
+            waiter.start()
             while waiter.is_alive():
                 if self.process.poll() is not None:
                     raise RuntimeError(
@@ -236,6 +236,17 @@ class WireDriver:
                 ) from accepted["error"]
         except BaseException:
             self._stop_process()
+            if waiter.is_alive():
+                # A launcher can exit minutes before the handshake timeout.
+                # Older native wheels only support the timeout.
+                try:
+                    cancel = pending.cancel
+                except AttributeError:
+                    pass
+                else:
+                    cancel()
+                    waiter.join()
+                    accepted.clear()
             raise
         self.frontend = accepted["frontend"]
 

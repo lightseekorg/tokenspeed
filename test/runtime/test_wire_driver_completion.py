@@ -22,6 +22,7 @@
 
 import asyncio
 import sys
+import threading
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -284,3 +285,27 @@ def test_driver_keeps_an_explicit_port(monkeypatch, port):
     assert [a for a in command if a.startswith("--port")] == port[:1]
     assert command[3 : 3 + len(server_args)] == server_args
     assert driver.server_args == server_args
+
+
+def test_launcher_exit_reaps_pending_registration(tmp_path):
+    from tokenspeed_engine import PendingFrontend
+
+    # Wheels released before handshake cancellation only have a timeout.
+    try:
+        _ = PendingFrontend.cancel
+    except AttributeError:
+        pytest.skip("requires the matching native frontend")
+
+    # Fail the launcher in the interpreter, while the real listener waits.
+    (tmp_path / "sitecustomize.py").write_text("import os\nos._exit(73)\n")
+    initial = set(threading.enumerate())
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="rc=73"):
+            WireDriver(
+                [],
+                num_engines=1,
+                routing="round_robin",
+                startup_timeout_s=60,
+                env={"PYTHONPATH": str(tmp_path)},
+            )
+        assert not set(threading.enumerate()) - initial

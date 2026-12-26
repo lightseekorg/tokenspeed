@@ -196,6 +196,11 @@ provides the same Python API as `tokenspeed_scheduler`. TokenSpeed imports this
 module, so no separate `tokenspeed-scheduler` installation is needed. A rank's
 plans and Python types come from the same build.
 
+A Python launcher that gives up before registration can call
+`PendingFrontend.cancel()` even if another thread is inside `wait()`.
+Join that thread to let the handshake release its sockets. Cancellation leaves
+an already connected frontend intact.
+
 `TS_HOST_LOG` sets the Rust log
 filter (`info` by default; `ts_control=debug` logs admissions and cache-op
 acknowledgments). `TS_HOST_LOG_USE_LOCAL_TZ` switches the Rust log
