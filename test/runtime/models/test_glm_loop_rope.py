@@ -209,7 +209,13 @@ def test_gathered_rows_refuse_a_plain_slice():
     rope, _ = _two_ropes("cpu")
     rows = glm_loop.GlmLoopRopeRows.gather(torch.zeros(3, 4).long(), rope, rope)
     assert rows[..., 1:3].rows.tolist() == [0, 1]
-    for tokens in (slice(1, 3), (), (..., slice(1, 3), 0)):
+    for tokens in (
+        slice(1, 3),
+        (),
+        (..., slice(1, 3), 0),
+        (..., 1),
+        (..., slice(0, 4, 2)),
+    ):
         with pytest.raises(TypeError, match="index the rows as"):
             rows[tokens]
 
