@@ -494,6 +494,19 @@ def _check_decision(depth: int, tree_depth: int, work_deltas: torch.Tensor, n: i
         raise ValueError(f"eagle_harness: work deltas must be contiguous [{n}]")
 
 
+def _has_verify_cap(state: torch.Tensor) -> bool:
+    """Whether the int32 policy ``state`` holds the verify cap word: a
+    ``NUM_STATE``-word state does; a ``NUM_STATE - 1``-word one (laid out
+    before the cap) runs uncapped, its word past the end never read."""
+    if state.numel() not in (_policy.NUM_STATE - 1, _policy.NUM_STATE):
+        raise ValueError(
+            f"eagle_harness: policy state must hold {_policy.NUM_STATE} int32 "
+            f"scalars ({_policy.NUM_STATE - 1} without the verify cap), not "
+            f"{state.numel()}"
+        )
+    return state.numel() == _policy.NUM_STATE
+
+
 def _f64_bits(value: float) -> int:
     """A double as the int64 of its bits (Triton would pass a float as fp32)."""
     return struct.unpack("<q", struct.pack("<d", value))[0]
@@ -533,10 +546,12 @@ def triton_eagle_harness_policy_begin_round(
     ``sampled`` (bool ``[1]``).
 
     Increments ``seq`` (int64 ``[1]``), clears the round's scalars of
-    ``state`` (int32) and the ``[4, depth + 1]`` int32 ``slots`` (width,
-    cumu_start, work_size, go per depth), writes depth 0's slots, takes
-    depth 0's decision and writes depth 1's, publishing ``go_host[1]``
-    (pinned int64 ``[depth + 1]``, ``(seq << 1) | go``). A chain round whose
+    ``state`` (int32 ``[22]``; a ``[21]`` state, laid out before the verify
+    cap word, runs uncapped as do the other policy ops on it) and the ``[4,
+    depth + 1]`` int32 ``slots`` (width, cumu_start, work_size, go per
+    depth), writes depth 0's slots, takes depth 0's decision and writes
+    depth 1's, publishing ``go_host[1]`` (pinned int64 ``[depth + 1]``,
+    ``(seq << 1) | go``). A chain round whose
     ``batch_table`` row holds a width table width ``W`` instead writes
     every depth's slots (depths 1..W-2 draft) and go flags up to
     ``go_host[max(W - 1, 2)]``, and verifies ``min(W, verify_num)`` nodes.
@@ -589,8 +604,14 @@ def triton_eagle_harness_policy_begin_round(
         CHAIN=chain,
         DEPTH_PAD=triton.next_power_of_2(tree_depth + 1),
         COPY_PAD=triton.next_power_of_2(copy),
+        HAS_VERIFY_CAP=_has_verify_cap(state),
         **_EXACT,
     )
+
+
+# The tree-round ops bound a round's verify width by the state's verify cap
+# (eagle_harness_policy_verify_cap_supported).
+triton_eagle_harness_policy_begin_round.verify_cap = True
 
 
 @register_kernel(
@@ -650,8 +671,12 @@ def triton_eagle_harness_policy_decide_tree(
         NODE_TOP_K=node_top_k,
         TREE_DEPTH=tree_depth,
         CHAIN=False,
+        HAS_VERIFY_CAP=_has_verify_cap(state),
         **_EXACT,
     )
+
+
+triton_eagle_harness_policy_decide_tree.verify_cap = True
 
 
 @register_kernel(
@@ -704,6 +729,7 @@ def triton_eagle_harness_policy_decide_chain(
         NODE_TOP_K=1,
         TREE_DEPTH=tree_depth,
         CHAIN=True,
+        HAS_VERIFY_CAP=_has_verify_cap(state),
         **_EXACT,
     )
 
@@ -832,8 +858,12 @@ def triton_eagle_harness_policy_select_verify(
         seq if publish else state,
         verify_host if publish else state,
         PUBLISH=publish,
+        HAS_VERIFY_CAP=_has_verify_cap(state),
         **_EXACT,
     )
+
+
+triton_eagle_harness_policy_select_verify.verify_cap = True
 
 
 @functools.cache
