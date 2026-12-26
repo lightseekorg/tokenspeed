@@ -2785,3 +2785,28 @@ then summed completed decode request visits divided by one rank's dispatch delta
 is the mean global cuts per target-model round. Do not sum the replicated
 round denominator or use this formula across independent EP groups. The batch
 interval must end drained, since dispatch and completion are different fences.
+
+## Prefill work snapshot
+
+A native client can request a read-only snapshot with `GetInternalStateReq`
+and the single string `rid="prefill_work_v1"`. The version marker selects this
+query without changing the existing MessagePack schema. Ordinary queries,
+older engines and non-prefill roles return an empty dictionary.
+
+For prefill, the reply's `internal_state` contains `prefill_work_version=1`,
+`dp_rank`, `remaining` (tokens), `waiting` (native ID to prompt length) and
+`covered` (other native IDs tracked by the prefill engine). The rank is the
+engine transport index. Keep native IDs internal to the worker.
+
+The control thread samples registered requests and outstanding forward batches
+together. Before the first dispatch, the router's cache estimate applies.
+After dispatch, count the latest scheduled end to the prompt end plus every
+uncommitted extend row. Replayed tokens execute again and contribute work.
+Completion removes the row after the device fence. Aborting discards the
+unscheduled tail while preserving outstanding device work. A completed prompt
+waiting for KV transfer contributes zero. Sampling requires no metrics and adds
+no per-forward publication when unused.
+
+The snapshot reply is sent when sampled, including while the loop services
+inputs during a forward completion wait. It preserves the order of ready
+control replies without waiting for the forward to finish.

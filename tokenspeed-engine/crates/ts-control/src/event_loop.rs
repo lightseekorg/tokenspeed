@@ -4365,6 +4365,23 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                         },
                     ));
             }
+            Effect::PrefillWork => {
+                let internal_state = self
+                    .outputs
+                    .prefill_work(self.in_flight.iter().map(|flight| &flight.batch));
+                self.controls.reply(ControlOutput::GetInternalState(
+                    ts_wire::control::GetInternalStateReqOutput {
+                        rid: None,
+                        http_worker_ipc: None,
+                        internal_state,
+                    },
+                ));
+                // Answer while a forward is outstanding, preserving the order
+                // of ready replies that share this control connection.
+                for reply in self.controls.take_replies() {
+                    self.frontend.reply(reply);
+                }
+            }
             Effect::AdmissionSnapshot => {
                 // Version 1 rounds demand up to 1024-token buckets. Bump the
                 // contract version if the curve's bucketing semantics change;
@@ -4438,14 +4455,14 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     }
 
     fn receive_during_forward(&mut self) -> RoundInputs {
-        // Leave new messages in the frontend once a control is queued, so
-        // they cannot overtake it.
+        // A prefill work query can sample outstanding forwards. Defer every
+        // other control and the messages behind it to preserve their order.
         let mut messages = Vec::new();
         if self.next_round_inputs.is_empty() {
             messages = self.frontend.receive(None);
             if let Some(index) = messages
                 .iter()
-                .position(|message| matches!(message, EngineRequest::Control(_)))
+                .position(|message| matches!(message, EngineRequest::Control(request) if !control::is_prefill_work_query(request)))
             {
                 self.next_round_inputs = messages.split_off(index);
             }

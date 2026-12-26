@@ -552,6 +552,14 @@ impl Frontend for EngineTransport {
     }
 
     fn reply(&mut self, mut output: ControlOutput) {
+        if let ControlOutput::GetInternalState(snapshot) = &mut output {
+            if !snapshot.internal_state.0.is_empty() {
+                snapshot
+                    .internal_state
+                    .0
+                    .push(("dp_rank".into(), i64::from(self.engine_index).into()));
+            }
+        }
         if let ControlOutput::GetAdmission(snapshot) = &mut output {
             snapshot.dp_rank = i64::from(self.engine_index);
         }
