@@ -3873,43 +3873,6 @@ def _deinterleave_gate_up(tensor: torch.Tensor) -> torch.Tensor:
     )
 
 
-def _pad_mxfp4_pair(
-    weight: torch.Tensor,
-    scale: torch.Tensor,
-    *,
-    rows: int,
-    columns: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    padded_weight = weight.new_zeros((weight.shape[0], rows, columns // 2))
-    padded_scale = scale.new_zeros((scale.shape[0], rows, columns // 32))
-    padded_weight[:, : weight.shape[1], : weight.shape[2]].copy_(weight)
-    padded_scale[:, : scale.shape[1], : scale.shape[2]].copy_(scale)
-    return padded_weight, padded_scale
-
-
-def _pad_gate_up_pair(
-    weight: torch.Tensor,
-    scale: torch.Tensor,
-    profile: _Profile,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    experts = weight.shape[0]
-    logical_intermediate = weight.shape[1] // 2
-    compute_model_dim = (profile.model_dim + 511) // 512 * 512
-    padded_weight = weight.new_zeros(
-        (experts, 2, profile.inter_dim, compute_model_dim // 2)
-    )
-    padded_scale = scale.new_zeros(
-        (experts, 2, profile.inter_dim, compute_model_dim // 32)
-    )
-    weight = weight.reshape(experts, 2, logical_intermediate, weight.shape[2])
-    scale = scale.reshape(experts, 2, logical_intermediate, scale.shape[2])
-    padded_weight[:, :, :logical_intermediate, : weight.shape[3]].copy_(weight)
-    padded_scale[:, :, :logical_intermediate, : scale.shape[3]].copy_(scale)
-    return padded_weight.reshape(
-        experts, 2 * profile.inter_dim, -1
-    ), padded_scale.reshape(experts, 2 * profile.inter_dim, -1)
-
-
 def _profile_for(
     num_experts: int, top_k: int, hidden_size: int, intermediate_size: int
 ) -> _Profile | None:
@@ -4132,30 +4095,21 @@ def gluon_petit_mxfp4_megamoe_weights(plan: dict, w: torch.nn.Module) -> None:
     if profile.has_bias:
         w13 = _deinterleave_gate_up(w13)
         s13 = _deinterleave_gate_up(s13)
-    w13, s13 = _pad_gate_up_pair(w13, s13, profile)
     compute_model_dim = (profile.model_dim + 511) // 512 * 512
-    w2, s2 = _pad_mxfp4_pair(
+    w13, s13 = petit_kernel.repack_padded_native_mxfp4(
+        w13, s13, rows=profile.inter_dim, columns=compute_model_dim, parts=2
+    )
+    w2, s2 = petit_kernel.repack_padded_native_mxfp4(
         w.w2_weight.detach().contiguous(),
         w.w2_weight_scale.detach().contiguous(),
         rows=compute_model_dim,
         columns=profile.inter_dim,
-    )
-    layout = petit_kernel.MoeKernelLayout.native_mxfp4
-    w13, s13 = petit_kernel.repack_moe_kernel_layout(
-        w13,
-        s13,
-        layout=layout,
-        petit_format=True,
-    )
-    w2, s2 = petit_kernel.repack_moe_kernel_layout(
-        w2,
-        s2,
-        layout=layout,
-        petit_format=True,
+        parts=1,
     )
 
     b13 = b2 = None
     if profile.has_bias:
+        layout = petit_kernel.MoeKernelLayout.native_mxfp4
         b13 = _deinterleave_gate_up(w.w13_weight_bias.detach().contiguous())
         logical_intermediate = b13.shape[1] // 2
         padded_b13 = b13.new_zeros((b13.shape[0], 2, profile.inter_dim))

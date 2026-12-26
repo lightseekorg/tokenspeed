@@ -8,6 +8,7 @@ from petit_kernel import ops
 from petit_kernel.moe_mxfp4 import (
     MoeKernelLayout,
     repack_moe_kernel_layout,
+    repack_padded_native_mxfp4,
 )
 
 

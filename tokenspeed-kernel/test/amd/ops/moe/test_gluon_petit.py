@@ -86,9 +86,12 @@ def test_petit_plan_selects_gluon_registration(profile, mi350_platform) -> None:
 
 
 def test_petit_cannot_replace_explicit_deepep(mi350_platform) -> None:
-    with mock.patch(
-        "tokenspeed_kernel.selection.current_platform", return_value=mi350_platform
-    ), pytest.raises(NoKernelFoundError):
+    with (
+        mock.patch(
+            "tokenspeed_kernel.selection.current_platform", return_value=mi350_platform
+        ),
+        pytest.raises(NoKernelFoundError),
+    ):
         moe_plan(
             "mxfp4",
             input_dtype=torch.bfloat16,
@@ -449,69 +452,53 @@ def test_validate_layer_preserves_kimi_k3_activation_contract(overrides, error):
         assert _validate_layer(layer) == _KIMI_K3_PROFILE
 
 
-def _register_parameter(
-    module: torch.nn.Module,
-    name: str,
-    shape: tuple[int, ...],
+@pytest.mark.parametrize(
+    "model_dim,intermediate,offset",
+    [(512, 512, 0), (512, 288, 0), (320, 288, 0), (320, 288, 1)],
+)
+def test_weight_preprocessor_repacks_and_releases_source_parameters(
+    model_dim: int, intermediate: int, offset: int
 ) -> None:
-    module.register_parameter(
-        name,
-        torch.nn.Parameter(torch.ones(shape, dtype=torch.uint8), requires_grad=False),
-    )
-
-
-def test_weight_preprocessor_repacks_and_releases_source_parameters() -> None:
-    module = torch.nn.Module()
-    _register_parameter(module, "w13_weight", (2, 64, 32))
-    _register_parameter(module, "w13_weight_scale", (2, 64, 2))
-    _register_parameter(module, "w2_weight", (2, 64, 16))
-    _register_parameter(module, "w2_weight_scale", (2, 64, 1))
-    module.w13_weight_bias = None
-    module.w2_weight_bias = None
-    module._moe_backend_state = None
     profile = _Profile(
         name="test",
-        num_experts=2,
+        num_experts=16,
         top_k=1,
-        model_dim=64,
-        logical_intermediate=32,
-        inter_dim=32,
+        model_dim=model_dim,
+        logical_intermediate=intermediate,
+        inter_dim=512,
         has_bias=False,
-        activation="silu",
+        activation="silu_clamped",
     )
-    layouts = []
+    module = torch.nn.Module()
+    generator = torch.Generator().manual_seed(42)
+    petit = _import_petit_kernel()
 
-    def repack(
-        data: torch.Tensor,
-        scales: torch.Tensor | None,
-        *,
-        layout: object,
-        petit_format: bool,
-    ):
-        assert petit_format
-        layouts.append(layout)
-        if scales is None:
-            return data
-        return data, scales
+    def projection(name: str, parts: int, n: int, k: int):
+        # Pad in checkpoint order first, keeping gate and up separate.
+        padded = []
+        for suffix, divisor in (("", 2), ("_scale", 32)):
+            count = 2 * parts * n * (k // divisor)
+            data = torch.randint(
+                256, (count + offset,), generator=generator, dtype=torch.uint8
+            )
+            rows = data[offset:].view(2, parts, n, k // divisor)
+            module.register_parameter(
+                name + suffix,
+                torch.nn.Parameter(rows.flatten(1, 2), requires_grad=False),
+            )
+            full = torch.nn.functional.pad(rows, (0, (512 - k) // divisor, 0, 512 - n))
+            padded.append(full.flatten(1, 2))
+        return petit.repack_moe_kernel_layout(
+            *padded, layout=petit.MoeKernelLayout.native_mxfp4
+        )
 
-    workspace = mock.Mock()
-    native_layout = object()
-    petit_kernel = SimpleNamespace(
-        MEGA_MOE_SORTED_TOKEN_BLOCK=32,
-        MoeKernelLayout=SimpleNamespace(native_mxfp4=native_layout),
-        repack_moe_kernel_layout=repack,
-    )
+    expected13 = projection("w13_weight", 2, intermediate, model_dim)
+    expected2 = projection("w2_weight", 1, model_dim, intermediate)
     with (
         mock.patch(
-            "tokenspeed_kernel.ops.moe.gluon._validate_layer",
-            return_value=profile,
+            "tokenspeed_kernel.ops.moe.gluon._validate_layer", return_value=profile
         ),
-        mock.patch("tokenspeed_kernel.ops.moe.gluon._build_workspace", workspace),
-        mock.patch(
-            "tokenspeed_kernel.ops.moe.gluon._import_petit_kernel",
-            return_value=petit_kernel,
-        ),
-        mock.patch("tokenspeed_kernel.ops.moe.gluon.torch.cuda.empty_cache"),
+        mock.patch("tokenspeed_kernel.ops.moe.gluon._build_workspace") as workspace,
     ):
         gluon_petit_mxfp4_megamoe_weights(
             plan={"persistent_max_num_tokens_per_gpu": 1000}, w=module
@@ -521,18 +508,14 @@ def test_weight_preprocessor_repacks_and_releases_source_parameters() -> None:
     assert state.profile == profile
     # The capacity rounds up to Petit's 32-row sorted-token block.
     assert workspace.call_args.args[1:] == (profile, 1024)
-    assert state.w13_weight.shape == (2, 64, 256)
-    assert state.w13_scale.shape == (2, 64, 16)
-    assert state.w2_weight.shape == (2, 512, 16)
-    assert state.w2_scale.shape == (2, 512, 1)
-    assert layouts == [native_layout, native_layout]
-    for name in (
-        "w13_weight",
-        "w13_weight_scale",
-        "w2_weight",
-        "w2_weight_scale",
+    for actual, expected in zip(
+        (state.w13_weight, state.w13_scale, state.w2_weight, state.w2_scale),
+        (*expected13, *expected2),
+        strict=True,
     ):
-        assert getattr(module, name) is None
+        assert actual.is_contiguous()
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert not list(module.parameters())
 
 
 def test_apply_keeps_zero_token_rank_in_collective() -> None:
