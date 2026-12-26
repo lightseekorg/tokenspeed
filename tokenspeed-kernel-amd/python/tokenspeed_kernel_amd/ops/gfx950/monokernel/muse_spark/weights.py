@@ -225,10 +225,13 @@ def pack_layer(
             f"experts: expected {EXPERTS} experts, got {w13.shape[0]} and {w2.shape[0]}"
         )
     # ex2 reads the w2 scales as 4-byte words of the swizzled layout
-    # (swizzle_cdna4_mxfp4_scale): its byte axis is contiguous, and every
-    # expert and column block starts on a word.
-    if w2s.stride(1) != 1 or any(
-        n % 4 for n in (w2s.data_ptr(), w2s.stride(0), w2s.stride(2))
+    # (swizzle_cdna4_mxfp4_scale): bytes, contiguous along dimension 1, and
+    # every expert and column block starts on a word.
+    if (
+        w2s.ndim != 3
+        or w2s.element_size() != 1
+        or w2s.stride(1) != 1
+        or any(n % 4 for n in (w2s.data_ptr(), w2s.stride(0), w2s.stride(2)))
     ):
         errors.append("experts: w2 scales are not word-aligned swizzled scales")
     # The expert stages read these with buffer loads, whose byte offset (the

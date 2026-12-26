@@ -3136,17 +3136,24 @@ def test_launches_with_absent_ranks_reach_every_peer_segment(
                 )
 
 
-def test_the_packer_names_every_tensor_of_another_layout():
+@pytest.mark.parametrize("scales", ["past_a_word", "two_dims", "wider_elements"])
+def test_the_packer_names_every_tensor_of_another_layout(scales: str):
     """The regular path may hold the fused projection of every rank (rank
     major) and stores the router transposed; the packer reports each such
-    tensor instead of tiling the wrong rows."""
+    tensor instead of tiling the wrong rows. It also reports w2 scales that
+    ex2's word loads cannot read: a byte past a word, or not three
+    dimensions of bytes."""
     f32, bf16 = torch.float32, torch.bfloat16
     row = torch.empty(HIDDEN, dtype=f32)
     pooled = torch.empty(POOLED, dtype=f32)
     small = torch.empty(256, 1)
-    # The w2 scales a byte past a word, which their word loads cannot read.
-    s2 = torch.empty(256 * 128 * 512 + 1, dtype=torch.uint8)[1:]
-    s2 = s2.view(256, 128, 512).mT
+    s2 = {
+        "past_a_word": torch.empty(256 * 128 * 512 + 1, dtype=torch.uint8)[1:]
+        .view(256, 128, 512)
+        .mT,
+        "two_dims": torch.empty(256, 512, dtype=torch.uint8),
+        "wider_elements": torch.empty(256, 128, 512, dtype=torch.int32).mT,
+    }[scales]
     with pytest.raises(ValueError) as error:
         pack_layer(
             rank=0,
