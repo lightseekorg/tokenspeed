@@ -311,6 +311,62 @@ def triton_hyperconnection_mix(
     return _launch_mix_epilogue(gate, normalized, hc_count, hidden_size), inject
 
 
+if current_platform().is_amd:
+    from tokenspeed_kernel_amd.ops.gfx120x.hyperconnection import (
+        launch_triton_hyperconnection_mix_gfx120x,
+    )
+
+    @register_kernel(
+        "residual",
+        "hyperconnection_mix",
+        name="triton_hyperconnection_mix_gfx120x",
+        solution="triton",
+        capability=CapabilityRequirement(
+            vendors=frozenset({"amd"}),
+            min_arch_version=ArchVersion(12, 0),
+            max_arch_version=ArchVersion(12, 0),
+        ),
+        signatures=format_signatures(
+            ("normalized", "projection_weight", "up_weight"), "dense", {torch.bfloat16}
+        ),
+        traits={
+            # Measured at Qwen4-35B-A3B's shape only.
+            "hc_count": frozenset({4}),
+            "hidden_size": frozenset({2048}),
+            "lowrank": frozenset({256}),
+            "contiguous": frozenset({True}),
+            "deterministic": frozenset({False, True}),
+            "weights_independent": frozenset({False, True}),
+        },
+        priority=Priority.SPECIALIZED,
+    )
+    def triton_hyperconnection_mix_gfx120x(
+        normalized: torch.Tensor,
+        projection_weight: torch.Tensor,
+        up_weight: torch.Tensor,
+        hc_count: int,
+        hidden_size: int,
+        lowrank: int,
+        projection_rows: int,
+        projection_scale: float,
+        weights_independent: bool,
+        packed_up_weight: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Mix with the RDNA4 split-K down and gated up projections."""
+        # Only PDL producers use weights_independent.
+        del weights_independent, packed_up_weight
+        return launch_triton_hyperconnection_mix_gfx120x(
+            normalized,
+            projection_weight,
+            up_weight,
+            hc_count,
+            hidden_size,
+            lowrank,
+            projection_rows,
+            projection_scale,
+        )
+
+
 @register_kernel(
     "residual",
     "hyperconnection_combine",

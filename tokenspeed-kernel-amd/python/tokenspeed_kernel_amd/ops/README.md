@@ -5430,6 +5430,39 @@ epilogue overlaps the others' loads; each XCD owns a contiguous range of
 hidden tiles and reads its weight slice once. Row offsets step the base
 pointers in 64-bit once per tile.
 
+### RDNA4 Qwen4 hyper-connection mix
+
+`triton_hyperconnection_mix_gfx120x` serves `gated_residual_mix` for
+Qwen4-35B-A3B (HC4, H2048, R256) on gfx1201 at every row count.
+
+#### Contract
+
+- Contiguous BF16 `normalized [rows, 4 * H]`, fused down/inject weight
+  `[R (+ 4), 4 * H]` and up weight `[4 * H, R]`; padding rows of the fused
+  weight are never read. Returns the BF16 mixed `[rows, H]` and the inject
+  logits `[rows, 4]` (or `None`).
+- Both projections accumulate in FP32 and round to BF16 where the
+  GEMM-plus-epilogue path does, so only the summation order differs. The split
+  sums are added in order: results are deterministic, and a row does not depend
+  on the rest of the batch.
+- The row count is a runtime argument: no row count recompiles a kernel. No
+  workspace outlives the call.
+
+#### Algorithm
+
+Up to about 64 rows the cost is reading the two 4 MB weights, which are cold
+at every call. The down projection has only 260 columns, too few tiles to read
+its weight at full rate, so each tile is split into four K slices whose FP32
+sums a second launch adds before the BF16 rounding, the scale, the SiLU and
+the inject logits. The up projection computes 32 hidden columns of every
+branch per program and stores the mean of the gated branches, so the
+`[rows, 4 * H]` gate never reaches memory.
+
+All launches use 32-row tiles at every row count. Against the
+GEMM-plus-epilogue path on cold weights a call takes about 24 us instead of 65
+to 70 us up to 64 rows, 46 instead of 88 us at 256 and 260 instead of 333 us
+at 2048.
+
 ### gfx1250 mHC mixes projection
 
 `gluon_mhc_mixes_gfx1250` computes the hc=4 prenorm mixing coefficients for
