@@ -51,7 +51,8 @@ use ts_control::{
         push::{PagePusher, PushItem},
         read::Arena,
         registered::{Member, Replica},
-        Peer, PeerListener, PeerSettings, PeerTransfers, Registration, RegistrationGeometry,
+        Peer, PeerListener, PeerSettings, PeerTransfers, PreparedRegistration, Registration,
+        RegistrationGeometry,
     },
 };
 use ts_pd::{BootstrapInfo, LandedItems, PdError, PdEvent, TransferPeer};
@@ -319,7 +320,7 @@ impl Registration for TestRegistration {
         Ok(())
     }
 
-    fn prepare(&mut self, _: RegistrationGeometry) -> Result<Arc<Replica>, String> {
+    fn prepare(&mut self, _: RegistrationGeometry) -> Result<PreparedRegistration, String> {
         self.probe.mark("register");
         if let Some(wait) = self.wait_for.take() {
             wait.recv_timeout(Duration::from_secs(5))
@@ -328,9 +329,14 @@ impl Registration for TestRegistration {
         if self.fail {
             return Err("induced peer registration failure".into());
         }
-        self.layouts
+        let layout = self
+            .layouts
             .pop_front()
-            .ok_or_else(|| "test has no further restored layout".into())
+            .ok_or_else(|| "test has no further restored layout".into())?;
+        Ok(PreparedRegistration {
+            layout,
+            reused_engine: false,
+        })
     }
 }
 
@@ -2918,12 +2924,13 @@ fn in_place_remapping_holder_and_reader_reuse_session_and_fence_new_incarnation(
             self.inner.release()
         }
 
-        fn prepare(&mut self, geometry: RegistrationGeometry) -> Result<Arc<Replica>, String> {
-            self.inner.prepare(geometry)
-        }
-
-        fn reuses_engine(&self) -> bool {
-            true
+        fn prepare(
+            &mut self,
+            geometry: RegistrationGeometry,
+        ) -> Result<PreparedRegistration, String> {
+            let mut prepared = self.inner.prepare(geometry)?;
+            prepared.reused_engine = true;
+            Ok(prepared)
         }
     }
 
@@ -3035,7 +3042,13 @@ fn in_place_remapping_holder_and_reader_reuse_session_and_fence_new_incarnation(
         0,
         1,
         test_layout(5 * STRIDE, "adxl-reader"),
-        Some([test_layout(5 * STRIDE, "adxl-reader")].into()),
+        Some(
+            [
+                test_layout(5 * STRIDE, "adxl-reader"),
+                test_layout(6 * STRIDE, "adxl-reader"),
+            ]
+            .into(),
+        ),
         Arc::new(InPlaceReader {
             arena: arena.clone(),
             reads: native,
@@ -3139,6 +3152,11 @@ fn in_place_remapping_holder_and_reader_reuse_session_and_fence_new_incarnation(
     let (landed, reports) = try_read(&holder_endpoint, "read-r3");
     assert_eq!(landed, prefix.len() as u64);
     check_bytes(reports, "adxl-holder", 33);
+
+    // Remap the reader once more without reading. This makes the next fence
+    // depend on preserving session_owners across reader-only remaps.
+    cycle(&reader, reader_replies.get());
+    reader_replies.set(reader_replies.get() + 3);
 
     // Round 4 (holder restarts with incarnation=2 reusing "adxl-holder"):
     // because reader retained session_owners across its own engine reuse,

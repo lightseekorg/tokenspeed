@@ -252,23 +252,18 @@ impl Peer {
     pub(crate) fn prepare_registration(
         &mut self,
         geometry: RegistrationGeometry,
-    ) -> Result<Arc<registered::Replica>, String> {
+    ) -> Result<PreparedRegistration, String> {
         self.registration
             .as_mut()
             .expect("memory peer")
             .prepare(geometry)
     }
 
-    pub(crate) fn install_registration(&mut self, layout: Arc<registered::Replica>) {
-        if !self
-            .registration
-            .as_ref()
-            .expect("memory peer")
-            .reuses_engine()
-        {
+    pub(crate) fn install_registration(&mut self, prepared: PreparedRegistration) {
+        if !prepared.reused_engine {
             self.reads.lock().reset_sessions();
         }
-        self.control.lock().install_layout(layout);
+        self.control.lock().install_layout(prepared.layout);
         self.unregister_started = false;
     }
 

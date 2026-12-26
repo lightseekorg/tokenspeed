@@ -98,6 +98,15 @@ pub struct RegistrationGeometry {
     pub semantic: [u8; 32],
 }
 
+/// The layout prepared for a resumed peer cache and whether its native
+/// transfer engine stayed alive across the memory remap.
+pub struct PreparedRegistration {
+    /// The restored peer layout.
+    pub layout: Arc<registered::Replica>,
+    /// Whether the existing native engine and session were reused.
+    pub reused_engine: bool,
+}
+
 /// Owns the native transport of a peer that follows KV memory transitions.
 pub trait Registration: Send {
     /// Retire the old registrations while their memory is still mapped.
@@ -106,11 +115,7 @@ pub trait Registration: Send {
     fn prepare(
         &mut self,
         geometry: RegistrationGeometry,
-    ) -> Result<Arc<registered::Replica>, String>;
-    /// Whether the last prepared layout kept its native engine instance.
-    fn reuses_engine(&self) -> bool {
-        false
-    }
+    ) -> Result<PreparedRegistration, String>;
 }
 
 type PublishedLayout = Arc<Mutex<Option<(v1::Generation, Arc<registered::Replica>)>>>;
