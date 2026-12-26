@@ -39,7 +39,10 @@ from tokenspeed_kernel.ops.attention.mla.cute_dsl import (
     DcpValueTail,
     create_dcp_value_tail,
 )
-from tokenspeed_kernel.ops.attention.mla.gluon import create_gluon_dcp_value_tail
+from tokenspeed_kernel.ops.attention.mla.gluon import (
+    create_dcp_partials_merge,
+    create_gluon_dcp_value_tail,
+)
 from tokenspeed_kernel.ops.communication.iris import fp8_group_quantize_into
 from tokenspeed_kernel.platform import current_platform
 
@@ -63,6 +66,7 @@ from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaver
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.attention.mla.gluon import GluonDcpPartialsMerge
     from tokenspeed_kernel_amd.ops.gfx950.attention.mla.dcp_value import (
         GluonDcpValueTail,
     )
@@ -78,6 +82,10 @@ DECODE_FLOAT_EXCHANGE_CAP_BYTES = 8 << 20
 # Each KVP group's fused decode value tail, when prepared: it projects every
 # source first, through the group's weight (ValueProjection.group_weight).
 _VALUE_TAILS: dict[tuple[int, ...], DcpValueTail | GluonDcpValueTail] = {}
+# Each KVP group's one-launch exchange and merge of head-sharded partials, when
+# prepared, for a model whose values project after the merge. A collective
+# object like the tails, so not in the kernel registry either.
+_PARTIALS_MERGES: dict[tuple[int, ...], GluonDcpPartialsMerge] = {}
 
 
 @dataclass(frozen=True)
@@ -144,6 +152,41 @@ def project_values(latent: torch.Tensor, projection: ValueProjection) -> torch.T
     return out
 
 
+def partials_merge_shape(
+    attentions, kv_cache_dtype: torch.dtype
+) -> tuple[int, int] | None:
+    """:func:`prepare_decode_exchange`'s ``merge_shape`` for a KVP group.
+
+    Args:
+        attentions: The DSA attentions (``GlmDsaSparseAttentionMixin``) that
+            decode over the group, with their weights loaded.
+        kv_cache_dtype: The KV cache's dtype. Over an FP8 cache the attention
+            core writes the exchange's records itself, so nothing is merged.
+
+    Returns:
+        ``(local heads, latent width)`` of the attentions whose partials merge
+        before they project, or None if there are none or their shapes differ.
+        Values of the value tail's width go to that tail instead.
+    """
+    if kv_cache_dtype != torch.bfloat16:
+        return None
+    shapes = set()
+    for attention in attentions:
+        weight = attention.owned_decode_value_weight()
+        if weight is None or weight.shape[2] != DcpValueTail.value_dim:
+            shapes.add((attention.num_local_heads, attention.kv_lora_rank))
+    return shapes.pop() if len(shapes) == 1 else None
+
+
+def _runtime_states_region():
+    """The memory saver's region for tensors that live as long as the runtime."""
+    saver = TorchMemorySaverAdapter.create(
+        enable=global_server_args_dict["enable_memory_saver"],
+        device=global_server_args_dict["device"],
+    )
+    return saver.named_region("runtime_states")
+
+
 def reserve_decode_exchange(group: tuple[int, ...], *, pull_bytes: int) -> None:
     """Reserve the KVP group's exchange of lent decode inputs
     (:func:`prepare_decode_exchange`'s ``pull_bytes``) before the backend's
@@ -156,6 +199,7 @@ def prepare_decode_exchange(
     timeout_s: float,
     *,
     value_heads: int | None,
+    merge_shape: tuple[int, int] | None,
     decode_rows: int,
     float_words: bool,
     pull_bytes: int,
@@ -189,6 +233,10 @@ def prepare_decode_exchange(
         timeout_s: The process group's timeout; in-kernel waits end before it.
         value_heads: Local query heads of an MLA model whose decode projects
             512-wide latents to 128-wide values, or None.
+        merge_shape: Local query heads and latent width of a model whose
+            decode partials merge before they project
+            (:func:`combine_attention_partials`), or None. The merge takes one
+            launch where the platform has a kernel for it.
         decode_rows: Most rows of one decode forward.
         float_words: Whether a decode gathers float words; without, no float
             workspace is allocated.
@@ -205,11 +253,7 @@ def prepare_decode_exchange(
         # Not through the kernel registry: a tail is a collective object built
         # once per group with its own workspace, and each platform has one.
         if current_platform().is_cdna4:
-            saver = TorchMemorySaverAdapter.create(
-                enable=global_server_args_dict["enable_memory_saver"],
-                device=global_server_args_dict["device"],
-            )
-            with saver.named_region("runtime_states"):
+            with _runtime_states_region():
                 tail = create_gluon_dcp_value_tail(
                     process_group_manager.get_process_group("gloo", group),
                     torch.device("cuda", torch.cuda.current_device()),
@@ -228,6 +272,24 @@ def prepare_decode_exchange(
             )
         if tail is not None:
             _VALUE_TAILS[group] = tail
+    if merge_shape is not None and group not in _PARTIALS_MERGES:
+        heads, latent = merge_shape
+        with _runtime_states_region():
+            merge = create_dcp_partials_merge(
+                process_group_manager.get_process_group("gloo", group),
+                torch.device("cuda", torch.cuda.current_device()),
+                heads=heads,
+                latent=latent,
+                rows=decode_rows,
+                timeout_ns=timeout_ns,
+            )
+        if merge is not None:
+            _PARTIALS_MERGES[group] = merge
+            if torch.distributed.get_rank() == group[0]:
+                logger.info(
+                    f"KVP group {group} merges partials of {heads} heads and up to "
+                    f"{decode_rows} rows in one launch"
+                )
     float_cap = DECODE_FLOAT_EXCHANGE_CAP_BYTES if float_words else 0
     prepared = prepare_small_exchange(
         group, DECODE_EXCHANGE_CAP_BYTES, float_cap, score_pull_bytes, timeout_ns
@@ -282,11 +344,7 @@ def gather_group_value_weight(
     """
     local = weight.transpose(1, 2).contiguous()
     if out is None:
-        saver = TorchMemorySaverAdapter.create(
-            enable=global_server_args_dict["enable_memory_saver"],
-            device=global_server_args_dict["device"],
-        )
-        with saver.named_region("runtime_states"):
+        with _runtime_states_region():
             out = torch.empty(
                 (len(group) * local.shape[0], *local.shape[1:]),
                 dtype=local.dtype,
@@ -587,6 +645,14 @@ def combine_attention_partials(
     ):
         # The prepared value tail's mailboxes exchange and merge in one launch.
         return tail.merge(local_output, local_lse)
+    merge = _PARTIALS_MERGES.get(group)
+    if (
+        not keep_all_heads
+        and sink is None
+        and merge is not None
+        and merge.serves(local_output, local_lse, local_partial)
+    ):
+        return merge.merge(local_output, local_lse, local_partial)
     if (
         not keep_all_heads
         and local_output.is_cuda

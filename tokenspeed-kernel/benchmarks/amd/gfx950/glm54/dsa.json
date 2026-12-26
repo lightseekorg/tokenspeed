@@ -1,0 +1,274 @@
+{
+  "schema_version": 1,
+  "common_parameters": {
+    "model_profile": "glm54_tp8",
+    "dtype": "bfloat16",
+    "kv_cache_dtype": "bfloat16",
+    "index_heads": 32,
+    "index_head_dim": 128,
+    "index_k_format": "fp8_scaled",
+    "index_weights_dtype": "float32",
+    "flashinfer_tie_order": true,
+    "local_attention_heads": 8,
+    "kv_lora_rank": 512,
+    "qk_nope_head_dim": 192,
+    "qk_rope_head_dim": 64,
+    "v_head_dim": 256,
+    "pool_size": 1,
+    "index_page_stride_bytes": 8448,
+    "kv_page_size": 64,
+    "topk_tokens": 2048,
+    "max_context": 1048576,
+    "max_logits_bytes": 536870912
+  },
+  "cases": [
+    {
+      "id": "glm54.attention.dsa_decode_topk/c1-decode",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "attention",
+        "mode": "dsa_decode_topk",
+        "parameters": {
+          "batch": 1,
+          "q_len_per_req": 4,
+          "sequence_length": 332032
+        },
+        "cold_cache": true,
+        "seed": 5412
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.5
+      }
+    },
+    {
+      "id": "glm54.attention.dsa_decode_topk/c1-decode-long",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "attention",
+        "mode": "dsa_decode_topk",
+        "parameters": {
+          "batch": 1,
+          "q_len_per_req": 4,
+          "sequence_length": 480960
+        },
+        "cold_cache": true,
+        "seed": 5413
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.5
+      }
+    },
+    {
+      "id": "glm54.attention.dsa_decode_projected_value/c1-decode",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "attention",
+        "mode": "dsa_decode_projected_value",
+        "parameters": {
+          "batch": 1,
+          "q_len_per_req": 4,
+          "sequence_length": 332032,
+          "gated": false
+        },
+        "cold_cache": true,
+        "seed": 5414
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.attention.dsa_decode_topk/c4-decode",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "attention",
+        "mode": "dsa_decode_topk",
+        "parameters": {
+          "batch": 2,
+          "q_len_per_req": 4,
+          "sequence_length": 206592
+        },
+        "cold_cache": true,
+        "seed": 5415
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.5
+      }
+    },
+    {
+      "id": "glm54.attention.dsa_decode_topk/c4-decode-long",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "attention",
+        "mode": "dsa_decode_topk",
+        "parameters": {
+          "batch": 2,
+          "q_len_per_req": 4,
+          "sequence_length": 526464
+        },
+        "cold_cache": true,
+        "seed": 5416
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.5
+      }
+    },
+    {
+      "id": "glm54.attention.dsa_decode_projected_value/c4-decode",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "attention",
+        "mode": "dsa_decode_projected_value",
+        "parameters": {
+          "batch": 2,
+          "q_len_per_req": 4,
+          "sequence_length": 206592,
+          "gated": false
+        },
+        "cold_cache": true,
+        "seed": 5417
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.attention.dsa_index_candidates/c16-decode",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "attention",
+        "mode": "dsa_index_candidates",
+        "parameters": {
+          "batch": 10,
+          "q_len_per_req": 4,
+          "kvp_size": 8,
+          "sequence_length": 172864
+        },
+        "cold_cache": true,
+        "seed": 5418
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.5
+      }
+    },
+    {
+      "id": "glm54.attention.dsa_index_candidates/c16-decode-long",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "attention",
+        "mode": "dsa_index_candidates",
+        "parameters": {
+          "batch": 10,
+          "q_len_per_req": 4,
+          "kvp_size": 8,
+          "sequence_length": 221184
+        },
+        "cold_cache": true,
+        "seed": 5419
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.5
+      }
+    },
+    {
+      "id": "glm54.attention.dsa_decode/c16-decode",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "attention",
+        "mode": "dsa_decode",
+        "parameters": {
+          "batch": 10,
+          "q_len_per_req": 4,
+          "kvp_size": 8,
+          "sequence_length": 172864
+        },
+        "cold_cache": true,
+        "seed": 5420
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.attention.dsa_index_candidates/c32-decode",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "attention",
+        "mode": "dsa_index_candidates",
+        "parameters": {
+          "batch": 24,
+          "q_len_per_req": 4,
+          "kvp_size": 8,
+          "sequence_length": 154944
+        },
+        "cold_cache": true,
+        "seed": 5421
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.5
+      }
+    },
+    {
+      "id": "glm54.attention.dsa_index_candidates/c32-decode-long",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "attention",
+        "mode": "dsa_index_candidates",
+        "parameters": {
+          "batch": 24,
+          "q_len_per_req": 4,
+          "kvp_size": 8,
+          "sequence_length": 195968
+        },
+        "cold_cache": true,
+        "seed": 5422
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.5
+      }
+    },
+    {
+      "id": "glm54.attention.dsa_decode/c32-decode",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "attention",
+        "mode": "dsa_decode",
+        "parameters": {
+          "batch": 24,
+          "q_len_per_req": 4,
+          "kvp_size": 8,
+          "sequence_length": 154944
+        },
+        "cold_cache": true,
+        "seed": 5423
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    }
+  ]
+}

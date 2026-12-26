@@ -2132,7 +2132,7 @@ class GlmDsaSparseAttentionMixin:
         if valid_rows is not None and valid_rows < num_attn_tokens:
             if written_index_query is not None:
                 raise RuntimeError("a written index query cannot be narrowed")
-            if positions.dim() != 1:
+            if not isinstance(positions, torch.Tensor) or positions.dim() != 1:
                 raise RuntimeError("padded DSA replay expects 1-D positions")
             if comm_manager.needs_pre_attn_all_gather():
                 raise RuntimeError(
