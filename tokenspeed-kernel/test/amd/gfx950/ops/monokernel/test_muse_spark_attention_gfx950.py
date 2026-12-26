@@ -85,11 +85,12 @@ def attention_kernel(
         )
     if attention.has_paired_splits(PLAN, SPLITS):
         # Two splits an attn task: one task a CTA, in one round.
-        task, active = schedule.stage_task(PLAN, "attn")
+        task, half, active = attention.attn_wide_task(PLAN, gl.load(seq_len))
         if active:
             attention.attn_stage(
                 mb,
                 task,
+                half,
                 seq_len,
                 table,
                 table_stride,
@@ -110,6 +111,7 @@ def attention_kernel(
             attention.attn_stage(
                 mb,
                 attn_task + i * G,
+                0,
                 seq_len,
                 table,
                 table_stride,
@@ -297,6 +299,11 @@ _PAIRED_CASES = [
     (33000, torch.bfloat16),
     (50000, torch.bfloat16),
     (230000, torch.float8_e4m3fn),
+    # WIDE_KEYS - 1 cached keys, then WIDE_KEYS: a split's keys turn from a key
+    # group's into its own run of keys.
+    (int(attention.WIDE_KEYS), torch.float8_e4m3fn),
+    (int(attention.WIDE_KEYS) + 1, torch.float8_e4m3fn),
+    (int(attention.WIDE_KEYS) + 1, torch.bfloat16),
 ]
 
 
@@ -336,7 +343,12 @@ def test_two_splits_an_attn_task_of_one_request_match_the_regular_path_math(
 
 
 @pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.float8_e4m3fn])
-@pytest.mark.parametrize("length", [9000, 33000])
+@pytest.mark.parametrize(
+    # The second request is 37 keys longer (_case): below WIDE_KEYS, on both
+    # sides of it, and past it.
+    "length",
+    [9000, 33000, int(attention.WIDE_KEYS) - 10, 200000],
+)
 def test_two_splits_an_attn_task_give_each_request_the_z_of_its_own_launch(
     length, kv_dtype
 ):

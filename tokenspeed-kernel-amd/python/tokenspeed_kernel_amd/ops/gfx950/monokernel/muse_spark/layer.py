@@ -232,7 +232,9 @@ HANDED_ON_HEAD_BASE = 128
 # request) run after their gate task from CTA 64: off one request's attn
 # tasks' CTAs and off the code tasks' CTAs 0 .. 63. The code tasks keep
 # CTAs 0 .. 63 also when the launch reads a handed-on projection: there
-# HANDED_ON_FULL_CODE's CTAs run attn tasks.
+# HANDED_ON_FULL_CODE's CTAs run attn tasks. One request's attn_wide tasks run
+# on CTAs 0 .. 127 after the gate and head tasks, from attention.WIDE_KEYS
+# cached keys.
 PAIRED_HEAD_BASE = 64
 
 
@@ -472,7 +474,7 @@ def layer_plan(
         # would start only at a head task's end. Up to 2 rows they stay
         # before.
         front = {**front, "head": front["attn"] + int(attention.KV_HEADS) * splits}
-    head, attn, merge = attention.stages(
+    head, *attn, merge = attention.stages(
         front,
         splits,
         rows,
@@ -489,7 +491,7 @@ def layer_plan(
         + qkvg.stages(
             _bases(rows, nq, "qkvg", "gate", wide_only=wide_only), own_qkvg, gate_halves
         )
-        + ((attn, head, merge) if head_last else (head, attn, merge))
+        + ((*attn, head, merge) if head_last else (head, *attn, merge))
         + attn_tail.stages(_bases(rows, nq, "oproj", "tail", wide_only=wide_only), rows)
         + moe_route.stages(
             _bases(rows, nq, "router", "topk", wide_only=wide_only), rows
@@ -703,6 +705,8 @@ def gluon_muse_spark_layer_gfx950(
         task, active = schedule.stage_task(PLAN, "qkvg")
         if active:
             qkvg.qkvg_stage(mb, task, w_qkvg, a_in, HIDDEN, "qkvg")
+    # Loaded early, so that it is there when the head and gate tasks end.
+    length = gl.load(seq_len)
     # With gate split over every CTA (_gate_halves) gate shares the head's
     # CTAs. Without its own qkvg the head is ready at once and every
     # attention task waits on it: it runs before gate. Otherwise (its own
@@ -730,11 +734,12 @@ def gluon_muse_spark_layer_gfx950(
             )
     if attention.has_paired_splits(PLAN, SPLITS):
         # Two splits an attn task (_paired_splits): one task a CTA, in one round.
-        task, active = schedule.stage_task(PLAN, "attn")
+        task, half, active = attention.attn_wide_task(PLAN, length)
         if active:
             attention.attn_stage(
                 mb,
                 task,
+                half,
                 seq_len,
                 page_table,
                 table_stride,
@@ -756,6 +761,7 @@ def gluon_muse_spark_layer_gfx950(
             attention.attn_stage(
                 mb,
                 attn_task + i * G,
+                0,
                 seq_len,
                 page_table,
                 table_stride,
