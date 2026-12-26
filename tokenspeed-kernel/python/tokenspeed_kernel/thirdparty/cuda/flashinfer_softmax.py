@@ -33,7 +33,6 @@ from tokenspeed_kernel.workspace import persistent_workspace_region
 _WORKSPACE_BYTES = 1 * 1024 * 1024
 
 
-@functools.cache
 def _load_module():
     return load_prebuilt_library("flashinfer_softmax")
 

@@ -29,7 +29,6 @@ from tokenspeed_kernel.platform import pdl_enabled
 from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
 
-@functools.cache
 def _load_attn_res_module():
     return load_prebuilt_library("attn_res")
 

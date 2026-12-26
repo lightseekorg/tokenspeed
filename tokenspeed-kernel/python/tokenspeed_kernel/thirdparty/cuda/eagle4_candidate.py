@@ -23,15 +23,12 @@
 bit. ``tokenspeed_kernel.ops.sampling.eagle4_candidate_supports`` says which
 heads they cover, and a launch outside it raises."""
 
-import functools
-
 import torch
 from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
 __all__ = ["eagle4_candidate_tail", "eagle4_shard_topk"]
 
 
-@functools.cache
 def _module():
     return load_prebuilt_library("eagle4_candidate")
 

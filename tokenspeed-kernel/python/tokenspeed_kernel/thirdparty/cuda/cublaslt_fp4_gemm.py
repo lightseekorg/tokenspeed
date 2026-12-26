@@ -32,7 +32,6 @@ from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 _WORKSPACE_BYTES = 33554432
 
 
-@functools.cache
 def _load_cublaslt_fp4_gemm_module():
     """Load the pre-compiled cublaslt_fp4_gemm shared library via TVM FFI."""
     return load_prebuilt_library("cublaslt_fp4_gemm")

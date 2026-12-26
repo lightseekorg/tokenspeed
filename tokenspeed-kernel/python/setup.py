@@ -67,6 +67,7 @@ import shutil
 import site
 import subprocess
 import sys
+import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
@@ -878,6 +879,9 @@ class CudaKernelBuilder:
             return False
 
     def run(self):
+        self.build_to(CUDA_OBJS_DIR)
+
+    def build_to(self, output: Path):
         self._prepare_cuda_toolchain_env()
         max_jobs = int(os.environ.get("MAX_JOBS", min(os.cpu_count() or 1, 16)))
         total_sources = sum(len(entry[1]) for entry in self.kernel_groups)
@@ -890,6 +894,8 @@ class CudaKernelBuilder:
             "-std=c++17",
             "-O3",
             "-DNDEBUG",
+            # Emit type schemas from the same typed exports as the launchers.
+            "-DTVM_FFI_DLL_EXPORT_INCLUDE_METADATA=1",
             "-use_fast_math",
             "--expt-relaxed-constexpr",
             "--compiler-options=-fPIC",
@@ -903,14 +909,14 @@ class CudaKernelBuilder:
         build_identity = self._build_identity(nvcc_flags, include_dirs, ldflags)
 
         # Ensure output directory exists
-        CUDA_OBJS_DIR.mkdir(parents=True, exist_ok=True)
+        output.mkdir(parents=True, exist_ok=True)
 
         stale_groups = []
         skipped_groups = 0
         for entry in self.kernel_groups:
             name, sources, extra_ldflags = entry[0], entry[1], entry[2]
             extra_cflags = entry[3] if len(entry) > 3 else []
-            out_dir = CUDA_OBJS_DIR / name
+            out_dir = output / name
             out_dir.mkdir(parents=True, exist_ok=True)
             so_path = out_dir / f"{name}.so"
             identity_path = out_dir / "build-identity.json"
@@ -1037,6 +1043,42 @@ class BuildKernels(build_ext):
         CudaKernelBuilder(KERNEL_GROUPS, verbose=verbose).run()
 
 
+class BuildReload(Command):
+    description = "Publish selected CUDA groups for ts reload-forward"
+    user_options = [("groups=", None, "Comma-separated CUDA kernel group names")]
+
+    def initialize_options(self):
+        self.groups = None
+
+    def finalize_options(self):
+        requested = {name.strip() for name in (self.groups or "").split(",")}
+        unknown = requested - {entry[0] for entry in KERNEL_GROUPS}
+        if unknown:
+            raise ValueError(
+                f"Expected --groups with known CUDA groups, got {sorted(unknown)}"
+            )
+        self.groups = [entry for entry in KERNEL_GROUPS if entry[0] in requested]
+
+    def run(self):
+        if _selected_backend() != "cuda":
+            raise RuntimeError("build_reload requires the CUDA backend")
+        root = Path(os.environ.get("TOKENSPEED_RELOAD_DIR", ""))
+        if not root.is_absolute() or not root.is_dir():
+            raise ValueError(
+                "Set TOKENSPEED_RELOAD_DIR to an existing absolute directory"
+            )
+        if root.resolve().is_relative_to(CUDA_OBJS_DIR.resolve()):
+            raise ValueError("Publish outside the installed CUDA library directory")
+        _ensure_cuda_compiler()
+        # Build from scratch (including header edits). A failed compile or
+        # link leaves every published library and the installed package intact.
+        with tempfile.TemporaryDirectory(dir=root) as directory:
+            staging = Path(directory)
+            CudaKernelBuilder(self.groups, verbose=bool(self.verbose)).build_to(staging)
+            for name, *_ in self.groups:
+                (staging / name / f"{name}.so").replace(root / f"{name}.so")
+
+
 class BuildNative(Command):
     description = "Build CUDA kernels"
     user_options = []
@@ -1159,6 +1201,7 @@ setup(
     },
     cmdclass={
         "build_native": BuildNative,
+        "build_reload": BuildReload,
         "build_ext": BuildKernels,
         "build_py": BuildPyWithBuild,
         "editable_wheel": EditableWheelWithBuild,

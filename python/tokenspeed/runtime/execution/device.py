@@ -1777,8 +1777,13 @@ class DeviceHandle:
                 _warmup_expert_placements(executor), executor.execution_stream
             ),
         ):
+            from tokenspeed_kernel.native_reload import release_inactive_native_builds
+
             return self._forward_reloader.reload(
-                req.modules, warm=warm, recapture=recapture
+                req.modules,
+                warm=warm,
+                recapture=recapture,
+                retire_native=release_inactive_native_builds,
             )
 
     def commit_weight_update(self, success: bool) -> None:

@@ -876,6 +876,10 @@ those collections, and any automatic one during a decode capture, walk only
 what the captures created; an enforce-eager boot runs none of this.
 `--enable-cudagraph-gc` keeps the heap unfrozen.
 
+Forward reload unfreezes the heap before releasing old graphs. The final
+capture can keep the heap frozen through the transition back to serving.
+A veto on any rank unfreezes it before rollback releases the failed capture.
+
 ### Issuing-thread profiling
 
 Profiling must include the forward thread that issues device work. Batch and

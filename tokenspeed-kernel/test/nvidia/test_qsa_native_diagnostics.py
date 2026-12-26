@@ -32,15 +32,22 @@ import torch
 
 @pytest.fixture
 def native_loader(tmp_path, monkeypatch):
-    # An independent module keeps synthetic failures out of the serving caches.
-    path = (
-        Path(__file__).resolve().parents[2]
-        / "python/tokenspeed_kernel/thirdparty/cuda/dsv4_attention.py"
+    # Isolate the real loader and its cache without importing GPU packages.
+    root = Path(__file__).resolve().parents[2] / "python/tokenspeed_kernel"
+
+    def isolated(name, path):
+        spec = importlib.util.spec_from_file_location(name, root / path)
+        module = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, name, module)
+        spec.loader.exec_module(module)
+        return module
+
+    isolated("tokenspeed_kernel.native_reload", "native_reload.py")
+    prebuilt = isolated(
+        "tokenspeed_kernel.thirdparty.cuda._prebuilt", "thirdparty/cuda/_prebuilt.py"
     )
-    spec = importlib.util.spec_from_file_location("_test_native_topk", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    monkeypatch.setattr(module, "_objs_dir", lambda: tmp_path)
+    monkeypatch.setattr(prebuilt, "__file__", str(tmp_path / "_prebuilt.py"))
+    module = isolated("_test_native_topk", "thirdparty/cuda/dsv4_attention.py")
     return module
 
 
@@ -55,8 +62,8 @@ def native_loader(tmp_path, monkeypatch):
     ],
 )
 def test_native_availability(native_loader, tmp_path, monkeypatch, case, reason):
-    artifact = tmp_path / "dsv4_attention/dsv4_attention.so"
-    artifact.parent.mkdir()
+    artifact = tmp_path / "objs/dsv4_attention/dsv4_attention.so"
+    artifact.parent.mkdir(parents=True)
     if case != "missing_file":
         artifact.touch()
     ffi = ModuleType("tvm_ffi")

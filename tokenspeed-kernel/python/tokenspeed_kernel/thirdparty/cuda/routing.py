@@ -20,7 +20,6 @@
 
 """Routing ops: routing_flash (softmax + topk with correction bias)."""
 
-import functools
 import logging
 
 import torch
@@ -33,7 +32,6 @@ from tokenspeed_kernel.thirdparty.cuda._prebuilt import (
 logger = logging.getLogger(__name__)
 
 
-@functools.cache
 def _load_routing_module():
     return load_prebuilt_library("routing")
 
