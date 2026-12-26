@@ -63,11 +63,13 @@ from dataclasses import dataclass
 from multiprocessing import Pipe
 from multiprocessing.connection import Connection
 from multiprocessing.reduction import ForkingPickler
+from types import SimpleNamespace
 from typing import Any
 
 import msgspec
 import torch
 import torch.distributed as dist
+from tokenspeed_engine._host import CompletionStamp, synchronize_forward_result
 from tokenspeed_engine.scheduler import (
     AttnKind,
     CacheGroupConfig,
@@ -679,6 +681,7 @@ class HostConfig:
             when the backend normalizes every positive finite top_k.
         max_model_len: The longest request, prompt and output.
         max_req_input_len: The longest prompt.
+        query_shard_size: Number of ranks sharing a prefill query.
         logprob_servability: Which logprobs the engine returns; its
             ingress refuses the others.
         stream_interval: The server's streaming interval.
@@ -792,6 +795,7 @@ class HostConfig:
     top_k_exclusive_max: int | None
     max_model_len: int
     max_req_input_len: int
+    query_shard_size: int
     logprob_servability: LogprobServability
     stream_interval: int
     spec_num_tokens: int | None
@@ -926,8 +930,10 @@ class HostDataPlane:
         *,
         defer_recurrent_state: bool,
         replica_memory_transitions: bool,
+        liveness_groups: tuple[tuple[int, ...], ...],
     ) -> None:
         self._device = handle
+        self._liveness_groups = liveness_groups
         self._defer_recurrent_state = defer_recurrent_state
         self._record_cache_observations = record_cache_observations
         self._draft_layer_offset = draft_layer_offset
@@ -1080,20 +1086,22 @@ class HostDataPlane:
     def execute(
         self,
         plan,
-        dp: tuple[list[int], list[int], list[int], list[int], bool] | None,
+        dp: tuple[list[int], list[int], list[int], list[int], bool, bool] | None,
         ngram: tuple[list[list[int]], list[int]] | None,
         grammar_advance: list[bool] | None,
         logprobs: tuple[tuple[list[int], list[int], list[int], int] | None, int] | None,
         history: tuple[list[int], list[int], list[list[int]]] | None,
         retirement_id: int | None = None,
+        probe_only: bool = False,
     ) -> _Dispatched | None:
         """Run one round's plan; the forward to complete later, if one ran.
 
         Args:
             plan: The round's plan.
-            dp: With attention DP, every rank's batch: tokens, requests and
-                prefill rows each, ranks scoring prompts, and whether this rank
-                runs an idle forward in place of its batch. None without attention DP.
+            dp: Per-rank tokens, requests and prefill rows, prompt scoring ranks,
+                whether this rank runs an idle forward, and whether all ranks
+                are idle for liveness.
+                A single D rank also receives this metadata when probing.
             ngram: Engram's input windows and positions for the batch, None
                 for a model without Engram.
             grammar_advance: With a grammar row in the batch, whether each
@@ -1107,17 +1115,27 @@ class HostDataPlane:
                 slots, prefix lengths and tokens); None when no row needs
                 one.
             retirement_id: The host's fence for snapshots and scheduler aborts.
+            probe_only: Exclude an all-probe round from expert load samples.
         """
         dp_metadata = None
         idle_forward = False
         if dp is not None:
-            num_tokens, batch_sizes, num_extends, prompt_ranks, idle_forward = dp
+            (
+                num_tokens,
+                batch_sizes,
+                num_extends,
+                prompt_ranks,
+                idle_forward,
+                liveness_probe,
+            ) = dp
             dp_metadata = DpForwardMetadata.from_ranks(
                 global_num_tokens=num_tokens,
                 global_batch_size=batch_sizes,
                 global_num_extends=num_extends,
                 prompt_logprob_ranks=frozenset(prompt_ranks),
                 need_idle_forward=idle_forward,
+                liveness_probe=liveness_probe,
+                liveness_groups=self._liveness_groups if liveness_probe else (),
             )
         forward_ops = plan.forward
         planned = None
@@ -1212,7 +1230,9 @@ class HostDataPlane:
                 request.replay_slot = slot
         # The engine's own startup requests let the kernels they reach
         # prepare their compile variants, as model-only warmup does.
-        with kernel_warmup(enabled=self._starting):
+        with kernel_warmup(enabled=self._starting), (
+            self._device.exclude_probe_routes() if probe_only else nullcontext()
+        ):
             results = self._device.execute(
                 plan,
                 planned,
@@ -1234,6 +1254,12 @@ class HostDataPlane:
             ),
         )
 
+    def complete_idle_forward(self) -> CompletionStamp:
+        """Stamp the dispatched idle round on the host's forward thread."""
+        return synchronize_forward_result(
+            SimpleNamespace(sync=self._device.synchronize_idle_forward)
+        )
+
     def complete(self, dispatched: _Dispatched) -> tuple:
         """Wait for a forward's host copies to land (the completion thread
         ``tokenspeed::complete``: the event wait releases the interpreter lock),
@@ -1244,20 +1270,24 @@ class HostDataPlane:
         the grammar matchers, each row's index of the token that ended its
         grammar; and, when the forward computed any, its planned prompt rows'
         logprobs, their top-k alternatives and the prefill rows' sampled-token
-        alternatives (values and ids each), None for those it did not. Numeric
-        logprob buffers retain CPU storage while Rust copies them into owned
+        alternatives (values and ids each), None for those it did not. The native
+        completion stamp preserves the sync time across postprocessing.
+        Numeric logprob buffers retain CPU storage while Rust copies them into owned
         vectors; no per-element Python list is built."""
         results = dispatched.results
-        results.sync()
+        stamp = synchronize_forward_result(results)
         compiles = compile_stats() if self._report_compiles else None
-        return completed_result(
-            results,
-            serving_compiles=(
-                (compiles.serving_compiles, compiles.serving_seconds)
-                if compiles is not None
-                else None
+        return (
+            stamp,
+            completed_result(
+                results,
+                serving_compiles=(
+                    (compiles.serving_compiles, compiles.serving_seconds)
+                    if compiles is not None
+                    else None
+                ),
+                grammar_terminated_at=resolve_grammar_completion(results),
             ),
-            grammar_terminated_at=resolve_grammar_completion(results),
         )
 
     def note_committed(self, dispatched: _Dispatched) -> None:
@@ -1297,7 +1327,8 @@ class HostDataPlane:
     def release(self, rids: list[str], retirement_id: int | None = None) -> None:
         """Forget requests that ended. Their grammar matchers and
         shared-memory features go behind every forward launched before this,
-        the ones that may read them."""
+        the ones that may read them. An explicit retirement fence also proves
+        completion of pending drafting when there are no recurrent slots."""
         requests = [(rid, self._requests.pop(rid)) for rid in rids]
         retirement_slots = []
         if retirement_id is not None:
@@ -1306,7 +1337,7 @@ class HostDataPlane:
                 for _, request in requests
                 if request.replay_slot is not None
             ]
-        if retirement_slots or any(
+        if retirement_id is not None or any(
             request.grammar is not None
             or (
                 request.multimodal_inputs is not None
@@ -1349,20 +1380,25 @@ class HostDataPlane:
         self._device.run_remote_prefill_landing(spec_candidates, cache_slot)
 
     def idle_forward(
-        self, dp: tuple[list[int], list[int], list[int], list[int]]
+        self,
+        dp: tuple[list[int], list[int], list[int], list[int], bool],
+        probe_only: bool = False,
     ) -> None:
         """A frozen round's idle forward: every rank's tokens, requests and
         prefill rows, plus the ranks scoring prompts."""
-        num_tokens, batch_sizes, num_extends, prompt_ranks = dp
-        self._device.run_idle_forward(
-            DpForwardMetadata.from_ranks(
-                global_num_tokens=num_tokens,
-                global_batch_size=batch_sizes,
-                global_num_extends=num_extends,
-                prompt_logprob_ranks=frozenset(prompt_ranks),
-                need_idle_forward=True,
+        num_tokens, batch_sizes, num_extends, prompt_ranks, liveness_probe = dp
+        with self._device.exclude_probe_routes() if probe_only else nullcontext():
+            self._device.run_idle_forward(
+                DpForwardMetadata.from_ranks(
+                    global_num_tokens=num_tokens,
+                    global_batch_size=batch_sizes,
+                    global_num_extends=num_extends,
+                    prompt_logprob_ranks=frozenset(prompt_ranks),
+                    need_idle_forward=True,
+                    liveness_probe=liveness_probe,
+                    liveness_groups=self._liveness_groups if liveness_probe else (),
+                )
             )
-        )
 
     def check_weight_update(self, payload: bytes) -> tuple[bool, str]:
         """Check a weight load's local prerequisites (a msgpack control
@@ -2093,6 +2129,7 @@ class HostBootstrap:
                 ).top_k_exclusive_max,
                 max_model_len=max_model_len,
                 max_req_input_len=max_req_input_len,
+                query_shard_size=mapping.attn.qcp_size,
                 logprob_servability=LogprobServability.of(
                     server_args,
                     supports_prompt_logprobs=specs.supports_prompt_logprobs,
@@ -2291,6 +2328,9 @@ class HostBootstrap:
                     epd_receive.publisher if epd_receive is not None else None
                 ),
                 replica_memory_transitions=replica_memory_transitions,
+                liveness_groups=pg_manager.liveness_groups(
+                    self.config.dp_ranks or self.config.replica_ranks
+                ),
                 starting=server_args.enable_startup_requests,
                 record_cache_observations=device.specs.cache_observation_capacity > 0,
                 defer_recurrent_state=device.specs.replay_retirement_enabled,

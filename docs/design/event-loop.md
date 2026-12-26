@@ -2323,6 +2323,195 @@ cache group. A hybrid backend forwards the same snapshot to its children;
 slot-only children still receive their slot indices. After the transfer succeeds,
 the backend receives that slot's readiness hook before its first decode.
 
+## Serving health
+
+The scheduling thread snapshots the highest assigned admission ID and
+the optional private probe row when it plans a batch. IDs increase on
+registration. A later request reusing the same routing key therefore
+falls outside the batch's cutoff. The normal output commit loop checks
+each row against that cutoff, cancellation and numerical errors before
+releasing its state. It reports one business progress bit and, if present,
+the successful probe's admission ID. This keeps the health evidence per
+batch constant in size.
+
+The serving epoch is sampled before device execution. The round publishes
+business progress after drain processing and before its final heartbeat,
+using the time of device synchronization.
+
+Each DP owns its serving state, control heartbeat and business evidence. The
+gateway requires every expected DP to pass. Starting, maintenance and Fatal
+states take precedence. TOKENSPEED_HEALTH_TIMEOUT_MS sets one timeout for
+business evidence, busy progress, the control heartbeat and the entire idle
+check. The default is 10000 milliseconds.
+
+Ranks stay in Starting until frontend registration and startup work finish
+on the members sharing the first serving round. The replica and attention-DP
+groups rendezvous before starting their heartbeat clocks.
+
+The first locally runnable business request starts the busy budget. A
+result awaiting completion still counts as work after removal from the
+in-flight queue. Only valid business completions, including middle prefill
+chunks, renew the budget. New arrivals, internal probes, cancelled or
+already-finished rows, numerically invalid results and DP padding cannot
+renew the budget.
+Waiting solely for remote PD transfers, external encoder embeddings or
+asynchronous grammar compilation leaves a replica eligible for an idle check.
+Scheduler capacity pressure on a real local admission counts as busy.
+The frontend and the P progress check share one
+scheduler snapshot. Each replica owns at most one private row. Its waiting
+state and pending tokens come from the scheduler's request index. A completed
+business prompt holding its row for transfer and a queued probe together
+leave the timer idle. A real request queued for local compute starts it.
+
+With no unresolved fault, fresh business evidence answers a check without
+extra compute. An idle replica with stale or missing evidence uses its
+role's probe.
+
+- **Plain and P** submit real internal requests. Plain runs ordinary prefill
+  and decode to produce at least two tokens. P runs chunked prefill with
+  prefix reuse disabled and enough new query rows for every query shard.
+  Both validate the forward results, including numerical errors reported
+  by nan_guard. A successful compute probe after an observed fault can
+  supply recovery evidence. Only business admissions renew business time.
+- **D** checks device liveness unless a confirmed progress fault is unresolved.
+  The owner relays a liveness intent and its epoch to every TP/PP member.
+  This intent owns no request ID, output entry, scheduler row, decode permit
+  or KV pages. A confirmed stall makes the check return false immediately.
+  A later valid business commit with a completion time after the fault, or
+  a process restart, permits subsequent liveness checks.
+
+In the attention-DP round, ranks gather their token counts, pending
+liveness flags and ability to participate. If every rank has zero tokens
+and can participate, one pending intent makes every rank run an idle
+forward. A paused decode rank with resident memory can pad a peer's check.
+It remains unavailable and earns no local evidence. Starting, stopping,
+Fatal and non-resident ranks cannot participate in probe-only rounds.
+
+Without an attention-DP round, the replica supplies zero counts
+for every global rank so TP and MoE consumers can index their own rows.
+With graph padding enabled, every rank replays the smallest captured
+default decode bucket using reserved slots and dummy pages. Disabling
+padding or lacking that graph selects eager execution. Graph replay runs
+the collectives captured in the graph. Only the all-idle eager path adds
+a one-element device all-reduce after the zero-row target and draft
+forwards, since a model can skip collectives on empty input. Participants
+reduce once per shared accelerator group wholly inside the round, in
+global rank-tuple order. An independently scheduled DP can probe only
+groups within its own replica.
+
+When another DP has business tokens, the idle rank uses that batch's
+collective sequence and shape. A replica with its own batch runs the
+business forward.
+
+After dispatch, each member with a pending local intent writes a device
+scalar on the idle forward's execution stream, records an event there and
+waits for that event on the forward thread. This also proves device progress on
+a mixed DP round where the empty model path launches no local kernels.
+The native helper takes a process-local monotonic completion stamp as soon
+as synchronization succeeds. The replica relay requires completion
+from every TP/PP member and rejects any member failure. Each owner retires
+its own intent. D liveness never renews business time. Device and
+collective errors follow the normal Fatal path.
+
+An idle D timeout fails the original check and blocks the busy and fresh
+business shortcuts. The owner can retry when idle after retirement. Only
+a successful new probe or a valid business completion after the timeout
+removes this restriction. Arrivals, queue drain and maintenance preserve it.
+A confirmed business or heartbeat stall blocks idle retries until a later
+valid business completion or restart. An open business interval fails
+checks at its deadline. Commit settles the interval against the original
+completion timestamp, while drain and maintenance settle it against wall
+time. Polling during delayed publication cannot create a lasting stall.
+
+For business and Plain/P compute forwards, the native helper synchronizes
+the result before Python formats it or Rust extracts its buffers.
+CompletedForward carries the original completion time through the commit
+queue and scheduling lock. A missing or invalid stamp fails the operation.
+Pipeline peers use their own local completion times. Same-generation
+business, recovery and busy-progress times only move forward.
+
+Rejected and no-op management requests preserve the serving generation and
+busy deadline. Admitted memory transitions and weight loads enter
+maintenance. A cache clear keeps that state while it yields. Attention-DP
+peers remain in maintenance until every rank's memory is resident.
+
+Creating or destroying a trainer's weight-update group and handling
+profile requests can synchronously block the scheduling thread while
+the replica remains in Serving. On the next heartbeat, the engine checks
+the previous heartbeat's age before updating it. A long wait can therefore
+record a heartbeat fault even without a health query. On D, that fault
+blocks idle probes until a later valid business forward or a restart.
+
+The frontend I/O runtime handles check_health and typed CheckHealth
+asynchronously, so a blocked scheduling loop cannot block the deadline or
+business input reception. All callers wait on the same result with the
+first caller's deadline. Disconnecting a caller leaves the shared check
+intact. Each waiter enforces that deadline, and the owner checks it again
+when observing progress or retiring a probe. A timeout returns failure
+while claimed work keeps its slot through retirement. The replica relay carries probe proposals and cancellations.
+Only the owner reads its monotonic deadline. For P and combined engines,
+the owner checks for runnable work after admitting that round's inputs.
+If business wins, the check stays pending under its original deadline.
+Otherwise the owner claims the same check ID and serving generation.
+Before admitting a probe, the replica checks its routing key against
+registered and scheduled requests, pending client aborts, and device
+releases still due at the round tail. If any rank reports a collision,
+all ranks try the next key under the same check ID and deadline.
+The probe reserves its key until every member retires it. A client
+abort for the same key cannot cancel the probe. If the abort arrives
+before the business request, it waits under the usual expiry policy.
+Registration or refusal consumes all matching aborts, including duplicates.
+After refusing a colliding request, the probe ignores late cancellations
+for that key until retirement. Clients should use a fresh ID for each
+submission, including retries.
+
+Every member participates in the normal DP/TP/PP planning sequence.
+Before an unstarted probe is planned,
+all replica members reach a readiness barrier and the owner authorizes
+that round against its original deadline. If a peer rejects compute
+admission, the owner records the failure when it receives the vote,
+using its own clock.
+
+Only the frontend owner applies a local stop request or closed frontend
+before the replica relay. Followers enter stopping and maintenance from
+the relayed stop, or the subsequent world agreement, so probe admission
+and readiness collectives remain consistent across replica members.
+
+Only a current-generation pending check is shared by new callers. A
+terminal or older-generation claimed check keeps ownership until retirement,
+but cannot mask independent healthy business evidence or a valid current
+busy budget. Without that independent evidence, callers remain unavailable
+until the held work retires; they cannot start a replacement early. Original
+callers retain their check's terminal result.
+
+For Plain and P, every replica member must confirm normal request release,
+absence from output and scheduler state, no dispatched rows and completion
+of the FIFO release fence. The private routing key stays reserved until
+retirement. An overlapping forward can still return rows after their
+probe has ended. Those rows must retire but cannot change the result.
+A failed live compute row records the fault at device completion.
+This includes a final P chunk that fails to cover every query shard.
+Retirement still fails the original check and its joiners, but cannot
+overwrite a newer business recovery. A failure first discovered at retirement
+uses the retirement time. D requires all-member synchronization and carries
+no request release or retirement fence. When publishing success, the owner rechecks
+the original deadline, epoch, lifecycle and current progress under the
+health state lock. An intervening unresolved fault also rejects a D
+liveness result. Late completion cannot change an expired caller's result.
+
+Pause, memory release, reload and weight loads invalidate evidence
+before potentially blocking work. Restoration starts a new serving
+generation and preserves any unresolved fault. During maintenance, D
+counts numerical results from the draining serving generation and from
+work dispatched during the drain. A valid drain row breaks the streak
+without publishing success or recovery. A completed pause isolates both
+generations. Cancelling a pending pause leaves local work running, so its
+original busy budget and in-flight numerical results survive the cancellation.
+A valid row can advance that budget but only a new serving batch can restore
+health. The first new serving commit or an empty local queue closes this
+exception because results commit in FIFO order. The timeout and gateway
+contract are described in the [serving health configuration](../configuration/observability.md#serving-health).
+
 ## Startup process ownership
 
 The launcher owns each spawned rank while sending its launch arguments. The
@@ -2473,6 +2662,7 @@ when decoding reports from older engines. New engines report zero when idle.
 Each prefill replica's frontend owner estimates remaining work in dispatched
 forwards separately from waiting tokens. It learns from completed forwards
 that started with an empty queue, using input length and context length.
+Batches containing internal health probes are excluded from calibration.
 The transport samples `estimated_running_prefill_tokens` and
 `estimated_prefill_token_rate` when encoding an existing report. The gateway
 can then account for progress between reports. Both fields are zero when

@@ -32,6 +32,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "cache/coordinator/cache_coordinator.h"
@@ -131,6 +132,7 @@ public:
     static constexpr std::int64_t kNoProgressAbortPlans{4096};
 
     void SubmitRequests(const std::vector<RequestSpec>& request_specs);
+    void SubmitLocalPrefillProbe(const RequestSpec& spec);
     // Install before submission. The scheduler keeps the sink alive through
     // destruction of every request and in-flight slot owner.
     void SetCacheEventSink(std::shared_ptr<CacheEventSink> sink);
@@ -319,6 +321,8 @@ public:
     std::size_t WaitingSize() const;
     // Waiting prompts less their last observed cache hit, plus unscheduled local prefill tokens.
     std::int64_t PendingPrefillTokens() const;
+    // This request's contribution to WaitingSize and PendingPrefillTokens.
+    std::pair<bool, std::int64_t> RequestLoad(const std::string& id) const;
     std::size_t DecodingSize() const;
     std::size_t PrefillSize() const;
     // Requests in the running batch: local prefill forwards, prompts whose
@@ -542,6 +546,8 @@ private:
                                                              Request* request, std::int32_t remaining,
                                                              std::int32_t reserve_num_tokens_in_next_schedule_event,
                                                              std::int64_t kv_token_limit, std::int32_t yield_tokens);
+    void submitRequests(const std::vector<RequestSpec>& request_specs, bool local_prefill);
+
     std::optional<fsm::ScheduleDecodeEvent> scheduleDecode(ExecutionPlan& plan, AdmissionFeedback& feedback,
                                                            Request* request);
 

@@ -2455,7 +2455,7 @@ void Scheduler::buildPrefillWorkerPlan(AdmissionFeedback& feedback, PlanBuild& b
     // against its own forwards, and the peer's decode writes none of them;
     // its fence is the PD ACK.
     for (Request* request : candidates) {
-        if (request->Is<fsm::PrefillDone>()) {
+        if (request->Is<fsm::PrefillDone>() && !request->IsLocalPrefillProbe()) {
             if (auto event = scheduleDecode(build.plan, feedback, request)) {
                 build.scheduled.insert(request);
                 DecodeOperation operation = applyEventAndBuildOperation(request, std::move(*event));

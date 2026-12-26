@@ -40,8 +40,8 @@ use ts_control::{
     control::ControlConfig,
     eplb::SlotMoves,
     event_loop::{
-        DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load, LoopConfig,
-        LoopError, Ranks, SpeculativeLanding, Subsystems,
+        CompletedForward, DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load,
+        LoopConfig, LoopError, Ranks, SpeculativeLanding, Subsystems,
     },
     ingress::{Admission, IngressLimits, LogprobServability},
     output::{ForwardResult, OutputProcessor, RequestLogConfig, Role, StreamedOutput},
@@ -515,8 +515,11 @@ impl DataPlane for HookedDevice {
             .as_ref()
             .is_none_or(|flag| flag.load(Ordering::Acquire)))
     }
-    fn complete(&mut self, p: ForwardResult) -> Result<ForwardResult, DataPlaneError> {
-        Ok(p)
+    fn complete(&mut self, p: ForwardResult) -> Result<CompletedForward, DataPlaneError> {
+        Ok(CompletedForward {
+            result: p,
+            completed_at: Instant::now(),
+        })
     }
     fn poll_cache_events(&mut self) -> Result<Vec<CacheEvent>, DataPlaneError> {
         let mut ready = std::mem::take(&mut self.acks);
@@ -555,6 +558,10 @@ impl DataPlane for HookedDevice {
     ) -> Result<(), DataPlaneError> {
         Ok(())
     }
+    fn complete_idle_forward(&mut self) -> Result<std::time::Instant, DataPlaneError> {
+        Ok(std::time::Instant::now())
+    }
+
     fn idle_forward(&mut self, _: &DpRound) -> Result<(), DataPlaneError> {
         Ok(())
     }

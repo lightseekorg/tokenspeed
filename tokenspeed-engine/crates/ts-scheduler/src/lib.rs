@@ -630,6 +630,11 @@ mod ffi {
         cache_epoch: u64,
     }
 
+    struct RequestLoad {
+        waiting: bool,
+        pending_prefill_tokens: i64,
+    }
+
     /// Request and page counts.
     #[derive(Debug, Clone, PartialEq)]
     struct SchedulerSizes {
@@ -1012,6 +1017,10 @@ mod ffi {
         ) -> Result<()>;
 
         fn submit_requests(scheduler: Pin<&mut Scheduler>, specs: &[RequestSpec]) -> Result<()>;
+        fn submit_local_prefill_probe(
+            scheduler: Pin<&mut Scheduler>,
+            spec: &RequestSpec,
+        ) -> Result<()>;
         fn next_execution_plan(
             scheduler: Pin<&mut Scheduler>,
             allow_prefill: bool,
@@ -1079,6 +1088,7 @@ mod ffi {
             input_ids: &[i32],
             max_prefix_tokens: i32,
         ) -> Result<SharedPrefixPublication>;
+        fn request_load(scheduler: &Scheduler, request_id: &str) -> RequestLoad;
         fn sizes(scheduler: &Scheduler) -> SchedulerSizes;
         fn host_pinned_entries(scheduler: &Scheduler) -> i32;
         fn active_lcm_blocks(scheduler: &Scheduler) -> i32;
@@ -1364,6 +1374,12 @@ impl Scheduler {
         ffi::submit_requests(self.pinned(), specs)
     }
 
+    /// Submit a local probe on the P worker through its dedicated preparation entry.
+    /// Ordinary request specs cannot select this origin.
+    pub fn submit_local_prefill_probe(&mut self, spec: &RequestSpec) -> Result<(), cxx::Exception> {
+        ffi::submit_local_prefill_probe(self.pinned(), spec)
+    }
+
     /// Plan the next round. `allow_prefill` gates the fused role's prefill
     /// work; `apply_prefill_watermark` checks pressure before new admissions
     /// when delay is enabled. Resident chunks ignore pressure, and PD roles
@@ -1570,6 +1586,12 @@ impl Scheduler {
     pub fn sizes(&self) -> SchedulerSizes {
         let _span = profile::span("Scheduler::sizes");
         ffi::sizes(self.get())
+    }
+
+    /// Waiting and pending tokens included in the scheduler counts for this ID.
+    pub fn request_load(&self, request_id: &str) -> (bool, i64) {
+        let load = ffi::request_load(self.get(), request_id);
+        (load.waiting, load.pending_prefill_tokens)
     }
 
     /// Pinned Host entries across all cache groups, summed in O(1) per group

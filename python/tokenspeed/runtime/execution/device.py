@@ -544,6 +544,7 @@ class DeviceHandle:
         self._rebuild_peer_geometry = rebuild_peer_geometry
         # Private by convention AND by absence: nothing below returns it.
         self._executor = executor
+        self._expert_recording = True
         self._signal_emitter: HostSignalEmitter | None = None
         # State commit fences (``ExecutionPlan.state_commit_fence``): each
         # one's ACK waits on an event behind its plan's folds and device copies.
@@ -649,18 +650,23 @@ class DeviceHandle:
         return emitter
 
     def retire_replay(self, retirement_id: int, slots: Sequence[int]) -> None:
-        """Materialize old slots after settling drafting, ahead of their reuse."""
-        event = None
+        """Fence settled device work, materializing old slots before their reuse.
+
+        An explicit retirement also proves completion when no recurrent slot
+        needs materialization, so every retirement records an execution event.
+        """
+        executor = self._executor
         staged_slots = None
         if slots:
-            executor = self._executor
             # Keep the pinned upload alive until the execution stream uses it.
             staged_slots = torch.tensor(slots, dtype=torch.int64, pin_memory=True)
-            with executor.device_module.stream(executor.execution_stream):
+        with executor.device_module.stream(executor.execution_stream):
+            if staged_slots is not None:
                 device_slots = staged_slots.to(executor.device, non_blocking=True)
                 executor.attn_backend.materialize_recurrent_state(device_slots)
-                event = executor.device_module.Event()
-                event.record(executor.execution_stream)
+            event = executor.device_module.Event()
+            event.record(executor.execution_stream)
+        if slots:
             executor.default_stream.wait_event(event)
         if self._signal_emitter is not None:
             completed = self._signal_emitter.completed_replay_retirement()
@@ -670,8 +676,8 @@ class DeviceHandle:
                 self._replay_retirements.popleft()
             self._signal_emitter.emit_replay_retirement(
                 retirement_id,
-                stream=self._executor.execution_stream if slots else None,
-                immediate=not bool(slots),
+                # Empty retirements also fence queued draft work.
+                stream=executor.execution_stream,
             )
         self._replay_retirements.append((event, retirement_id, staged_slots))
 
@@ -798,7 +804,7 @@ class DeviceHandle:
             or pages
             or folds
             or fence is not None
-            or retirement_slots
+            or retirement_id is not None
             or remote_prefill is not None
         ):
             # The round's tasks besides its forward run behind a pending
@@ -1019,7 +1025,7 @@ class DeviceHandle:
         """Return the latest completed host fence without waiting for CUDA."""
         while self._replay_retirements:
             event, retirement_id, _staged_slots = self._replay_retirements[0]
-            if event is not None and not event.query():
+            if not event.query():
                 break
             self._replay_retirements.popleft()
             self._completed_replay_retirement = retirement_id
@@ -1083,6 +1089,17 @@ class DeviceHandle:
         self.settle()
         self._fence_l2_before_forward()
         self._executor.execute_idle_forward(dp_metadata)
+
+    def synchronize_idle_forward(self) -> None:
+        """Prove device progress after this replica's dispatched idle forward."""
+        executor = self._executor
+        stream = executor.execution_stream
+        with executor.device_module.stream(stream):
+            # Even an idle peer of a busy DP may have no local kernels.
+            torch.empty((), dtype=torch.int32, device=executor.device).fill_(1)
+            completed = executor.device_module.Event()
+            completed.record(stream)
+        completed.synchronize()
 
     def _prepare_remote_prefill_slots(self, remote_prefill) -> None:
         """Prepare a remote-prefill stream's slots, ahead of the round's
@@ -1513,6 +1530,28 @@ class DeviceHandle:
             with allow_host_sync("expert load snapshot"):
                 return placement.snapshot_load()
 
+    @contextlib.contextmanager
+    def exclude_probe_routes(self):
+        """Mask synthetic routes on the launch stream without resetting the window."""
+        executor = self._executor
+        gates = [
+            p.load_rows.recording_enabled
+            for p in _warmup_expert_placements(executor)
+            if p.load_rows.recording_enabled is not None
+        ]
+        if not self._expert_recording or not gates:
+            yield
+            return
+        try:
+            with executor.device_module.stream(executor.execution_stream):
+                for gate in gates:
+                    gate.fill_(False)
+            yield
+        finally:
+            with executor.device_module.stream(executor.execution_stream):
+                for gate in gates:
+                    gate.fill_(True)
+
     def set_expert_recording(self, enabled: bool) -> None:
         """Toggle expert-load recording at the edges of a short window."""
         self.settle()
@@ -1524,6 +1563,7 @@ class DeviceHandle:
                     if enabled:
                         placement.reset_load()
                     placement.load_rows.recording_enabled.fill_(enabled)
+        self._expert_recording = enabled
 
     def apply_expert_placement(
         self,

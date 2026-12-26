@@ -239,6 +239,8 @@ class ForwardContext:
 
     # Dummy prefill histories warm up kernels needed by later graph replays.
     is_prefill_graph_dummy: bool = False
+    # All ranks are idle and participating in a decode liveness probe.
+    liveness_probe: bool = False
 
     def apply_dp_metadata(
         self, metadata: DpForwardMetadata | None, *, required: bool
@@ -257,6 +259,7 @@ class ForwardContext:
         self.prompt_logprob_ranks = metadata.prompt_logprob_ranks
         self.all_decode_or_idle = metadata.all_decode_or_idle
         self.all_extend = metadata.all_extend
+        self.liveness_probe = metadata.liveness_probe
 
 
 @contextmanager

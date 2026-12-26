@@ -40,7 +40,7 @@ namespace tokenspeed {
 
 void Scheduler::handleEvent(const pd::BootstrappedEvent& event) {
     Request* request = findRequest(event.request_id);
-    if (request != nullptr && request->IsAnyOf<fsm::Bootstrapping, fsm::Prefetching>()) {
+    if (request != nullptr && request->AwaitsBootstrap()) {
         request->Apply(fsm::BootstrappedEvent{});
     }
 }
@@ -456,7 +456,7 @@ void Scheduler::handleEvent(const forward::ExtendResult& event) {
         // pd::DestinationReadyEvent arrived.
         const bool await_destination =
             config_.decode_allocation_policy == SchedulerConfig::DecodeAllocationPolicy::kDeferred &&
-            !request->DestinationReady();
+            !request->IsLocalPrefillProbe() && !request->DestinationReady();
         request->Apply(fsm::ExtendResultEvent{event.tokens, await_destination});
         if (!event.spec_candidate_ids.empty()) {
             request->StoreSpecCandidates(event.spec_candidate_ids);

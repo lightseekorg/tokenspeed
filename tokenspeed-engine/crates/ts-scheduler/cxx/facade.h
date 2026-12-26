@@ -42,6 +42,7 @@ struct ForwardBatchView;
 struct TransferBatchView;
 struct SchedulerAbortView;
 struct SchedulerSizes;
+struct RequestLoad;
 struct AdmissionSnapshot;
 struct PrefillGateProbe;
 struct SharedPrefixPublication;
@@ -78,6 +79,7 @@ std::uint32_t cache_event_protocol_version();
 void install_cache_event_observer(tokenspeed::Scheduler& scheduler, rust::Box<CacheEventObserver> observer);
 
 void submit_requests(tokenspeed::Scheduler& scheduler, rust::Slice<const RequestSpec> specs);
+void submit_local_prefill_probe(tokenspeed::Scheduler& scheduler, const RequestSpec& spec);
 std::unique_ptr<tokenspeed::ExecutionPlan> next_execution_plan(tokenspeed::Scheduler& scheduler,
                                                                bool allow_prefill, bool apply_prefill_watermark);
 rust::Vec<SharedL2OpView> take_early_shared_l2_writes(tokenspeed::Scheduler& scheduler);
@@ -106,6 +108,7 @@ bool shared_prefix_storage_enabled(const tokenspeed::Scheduler& scheduler);
 SharedPrefixPublication shared_prefix_publication(const tokenspeed::Scheduler& scheduler,
                                                   rust::Slice<const std::int32_t> input_ids,
                                                   std::int32_t max_prefix_tokens);
+RequestLoad request_load(const tokenspeed::Scheduler& scheduler, rust::Str request_id);
 SchedulerSizes sizes(const tokenspeed::Scheduler& scheduler);
 std::int32_t host_pinned_entries(const tokenspeed::Scheduler& scheduler);
 std::int32_t active_lcm_blocks(const tokenspeed::Scheduler& scheduler);

@@ -426,14 +426,25 @@ impl Grammars {
     /// The cache, with its workers started.
     pub fn new(config: GrammarConfig) -> Result<Self, String> {
         let info = TokenizerInfo::from_json(&config.tokenizer_info).map_err(|e| e.to_string())?;
-        let compiler = Arc::new(Compiler::new(&info, COMPILE_THREADS).map_err(|e| e.to_string())?);
+        let compiler = Compiler::new(&info, COMPILE_THREADS).map_err(|e| e.to_string())?;
+        let any_whitespace = config.any_whitespace;
+        let framing = config.json_framing.clone();
+        Self::with_compiler(config, move |key| {
+            compile(&compiler, key, any_whitespace, framing.as_ref())
+        })
+    }
+
+    /// Start the cache workers with a shared, statically dispatched compiler.
+    pub fn with_compiler(
+        config: GrammarConfig,
+        compile: impl Fn(&GrammarKey) -> Result<CompiledGrammar, String> + Send + Sync + 'static,
+    ) -> Result<Self, String> {
+        let compiler = Arc::new(compile);
         let shared = Arc::new(Mutex::new(Shared::default()));
         let (jobs, queue) = mpsc::channel::<GrammarKey>();
         let queue = Arc::new(Mutex::new(queue));
         for worker in 0..COMPILE_WORKERS {
             let (compiler, shared, queue) = (compiler.clone(), shared.clone(), queue.clone());
-            let any_whitespace = config.any_whitespace;
-            let json_framing = config.json_framing.clone();
             thread::Builder::new()
                 .name(format!("ts-grammar-{worker}"))
                 .spawn(move || loop {
@@ -448,7 +459,7 @@ impl Grammars {
                     {
                         *started_at = Some(Instant::now());
                     }
-                    let compiled = compile(&compiler, &key, any_whitespace, json_framing.as_ref());
+                    let compiled = compiler(&key);
                     let mut state = shared.lock().expect("grammar cache lock");
                     // A timeout may have replaced the entry meanwhile; a
                     // finished compile still wins, as `record_timeout`

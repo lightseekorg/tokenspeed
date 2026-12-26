@@ -92,6 +92,156 @@ To send observations to another monitoring system, install and select a
 [metric output plugin](../guides/metrics-plugins.md). Selecting only external outputs
 does not start a Prometheus endpoint.
 
+## Serving health
+
+Use this check for online inference readiness. Each data-parallel (DP)
+replica reports its own progress. The health result alone does not stop
+inference or remove a worker from rotation. The gateway or orchestrator
+decides how to route traffic.
+
+The native control call check_health takes no arguments and returns
+ControlReplySlim.success. Typed CheckHealthReqInput returns
+CheckHealthReqOutput.success, preserving rid and http_worker_ipc. The
+transport handles these asynchronously on its independent I/O runtime.
+
+The serving heartbeat starts after the participating owners finish registration.
+The frontend handshake retains its own timeout. Waiting peers do not start
+another handshake deadline while the owner registers. Once all ranks are
+ready, each votes to enter serving or cancel startup. A cancellation keeps
+the entire group out of serving. After a rank votes to enter, it honors the
+group decision even if SIGTERM or SIGINT arrives. Serving ranks finish
+their current round together before stopping.
+
+The CPU collective timeout, when configured, covers the final vote from
+the first send through the decision. By default, startup writes have a
+five-second limit and voting has no deadline until shutdown.
+If shutdown arrives after a yes vote,
+the rank waits at most five more seconds for agreement, subject to any
+earlier deadline. An unresolved vote fails startup and invalidates the
+mesh. Only an explicit cancellation permits a clean exit before serving.
+
+A serving DP needs a recent control heartbeat. Once business work becomes
+locally runnable, the DP has one timeout interval to complete a valid forward.
+Rejected and duplicate requests neither start this timer nor delay an idle
+check. Each valid business completion starts the next interval. New arrivals
+and health queries leave the deadline in place. Timing uses the native timestamp taken
+immediately after result synchronization. Work waiting solely for remote
+PD transfers, external encoder embeddings or asynchronous grammar compilation
+leaves the DP eligible for an idle check. On P, an internal probe queued behind
+completed prompts waiting for transfer does not start the business timer.
+
+With no unresolved fault, fresh business success answers a check without
+extra compute. When business evidence is stale or missing and the replica
+has no local business work, concurrent callers share one check. The role
+determines what the check runs and how the replica recovers after a fault.
+
+| Role | Idle check | Recovery after a fault while serving |
+| --- | --- | --- |
+| Plain (combined) | An ordinary generation request runs prefill and decode. | A successful business forward or a successful compute probe after the fault. |
+| P (prefill) | A local request runs chunked prefill across every query shard. It needs no PD transfer. | Same as Plain. |
+| D (decode) | All replica members run a zero-request idle forward, participate in the model's collectives and synchronize their execution streams. | After an idle timeout, retry when idle or wait for a new business completion. A confirmed business or heartbeat stall requires a later successful business forward or a restart. |
+
+D can run this check even when remote prefills hold every request row. In
+an all-idle round with graph padding enabled, every rank replays the
+smallest captured default decode graph on dummy rows and pages. Disabling
+padding or lacking that graph selects eager execution. Graph replay checks
+the collectives captured in the graph. Only an all-idle eager check adds
+a scalar reduction on each shared device group within the round. When
+another attention-DP rank has work, D follows that batch's collectives.
+In each case, the probing member writes a device scalar on the execution
+stream before synchronization. This checks the device even when a zero-row
+forward submits no kernels. A successful retry clears only the idle timeout.
+It never advances business time.
+
+### Numerical errors
+
+To detect NaN logits, start each engine worker with --enable-nan-detection.
+This option is off by default. Without it, a completed forward can pass the
+health check even if its logits contain NaNs. The health endpoint needs no
+extra arguments. D's idle check cannot validate logits with either setting.
+
+On D, three business batches reporting numerical errors without a valid
+business row in between mark that DP unhealthy. A valid row in the same
+batch breaks the streak. An invalid draft ends its request. Its padding
+row contributes neither failure nor success, even if it raises the NaN flag.
+
+Pause and resume alone preserve the count. During a wait pause, draining
+batches still count toward the threshold and a valid row breaks a partial
+streak. Once confirmed, a numerical fault requires a later valid business
+forward while serving or a restart. Draining work cannot restore health.
+If resume cancels a wait pause before it finishes, pending local work keeps
+its original timeout budget. Late batches still count toward the numerical
+streak but cannot restore health or supply fresh serving evidence.
+
+### Idle timeouts and recovery
+
+If an idle D probe times out, the next arrival alone cannot make the DP
+healthy. While local work is pending, checks keep failing until a valid
+forward completes after the timeout. If the DP becomes idle again, it can
+run a new probe once the old one retires. Waiting solely for remote KV
+does not consume the local forward budget. A confirmed stall takes
+precedence over this retry path, even after the queue drains.
+
+Queue drain and a heartbeat alone cannot resolve a progress fault. Probe
+success answers only the pending check and never refreshes business time.
+A retry that finishes while local work is pending cannot clear an idle
+timeout. The original deadline applies even when the timer fires late or
+maintenance intervenes. A timed-out check keeps its terminal result. Later callers may use fresh
+business evidence while previously claimed work retires. Startup and
+maintenance suspend serving health, and a Fatal device or collective error
+requires a process restart.
+
+TOKENSPEED_HEALTH_TIMEOUT_MS is the single setting for business success
+freshness, busy no-progress age, control heartbeat age and the total shared
+probe budget. It defaults to 10000 milliseconds and accepts integers from
+1 through 45000. Invalid values fail before model bootstrap. To set a
+20-second timeout, run this command before launch.
+
+```bash
+export TOKENSPEED_HEALTH_TIMEOUT_MS=20000
+```
+
+At the configured limit, busy work without valid forward progress is
+unhealthy. The first idle caller's deadline covers the entire check,
+including all-member completion. For Plain and P it also covers scheduler
+admission and request release. Choose the timeout for the longest normal
+prefill chunk and scheduler delay.
+
+### Limits during training and profiling
+
+A slow operation can block the scheduling loop even when the model is
+healthy. Examples include joining or leaving a trainer's weight-update
+group during reinforcement learning (RL) and exporting a profiler trace.
+These operations do not put the engine into maintenance automatically.
+If the heartbeat expires, the engine can record a fault even when no
+client polls health.
+
+On an idle decode replica, resuming the loop alone cannot clear that
+fault. If a controller waits for a healthy response before sending any
+more work, the replica can remain out of rotation indefinitely. After
+such an operation, allow a controlled business forward to demonstrate
+recovery or restart the replica.
+
+### SMG gateway requirements
+
+The HTTP endpoint depends on the gateway. Verify that the deployed
+tokenspeed-smg build maps GET /health_generate to the engine's
+check_health call on the TokenSpeed ZMQ route. A successful /health
+response establishes gateway liveness alone.
+
+The gateway must query every expected DP replica on every worker.
+It must return HTTP 200 only when the expected set is nonempty and
+every replica reports success. An empty set, a failed check, a missing
+reply or a timeout must yield HTTP 503.
+
+Allow enough time for the engine probe budget plus transport overhead.
+Keep checking workers after removing them from rotation. A confirmed
+decode stall still requires a later valid business forward or a restart
+before the worker can pass again.
+
+See [the event-loop contract](../design/event-loop.md#serving-health) for
+admission ownership, distributed scope and cleanup.
+
 ## Memory resume diagnostics
 
 The host reads `TOKENSPEED_MEMORY_RESUME_DUMP_TIMEOUT_SECS` once at startup.
@@ -190,6 +340,9 @@ as well as `Restoring` and `Finishing` requests. On PD nodes,
 separately.
 
 Two per-request histograms export prefill execution duration with `--enable-metrics`:
+
+Both histograms include only business requests. Startup and internal health
+probes do not contribute samples.
 
 | Metric | Labels | Meaning |
 | --- | --- | --- |

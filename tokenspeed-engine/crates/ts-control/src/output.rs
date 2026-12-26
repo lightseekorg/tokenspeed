@@ -96,7 +96,8 @@ pub struct ForwardResult {
     /// Selected tokens' cumulative probability mass in the same layout;
     /// `None` when the diagnostic is disabled.
     pub output_token_cumulative_probs: Option<Vec<f64>>,
-    /// Per-row NaN-guard flags; `None` with the guard off.
+    /// Bit 0 reports numerical failure. Decode bit 1 marks invalid draft
+    /// padding and can be present even with the NaN guard disabled.
     pub nan_flags: Option<Vec<i32>>,
     /// Per row, whether the device ended the request ([`REQUEST_ENDED`]) or
     /// not (0): what a cache that defers decode state
@@ -374,6 +375,12 @@ pub struct StreamedOutput {
 /// What committing a forward produced.
 #[derive(Debug, Default)]
 pub struct Committed {
+    /// One successful business row is sufficient for this DP. A probe
+    /// has its own admission and never contributes to that bit.
+    pub(crate) business_success: bool,
+    /// A live business row reported numerical failure, independent of client aborts.
+    pub(crate) business_nan: bool,
+    pub(crate) probe_success: Option<u64>,
     /// Feedback for the scheduler, in order.
     pub events: Vec<ForwardEvent>,
     /// Outputs for the frontend.
@@ -382,6 +389,15 @@ pub struct Committed {
     pub released: Vec<String>,
     /// What it counted, for the metrics.
     pub stats: CommitStats,
+}
+
+impl Committed {
+    fn progress(&mut self, state: &RequestState) {
+        if state.origin.is_probe() {
+            self.probe_success = Some(state.admission);
+        }
+        self.business_success |= state.origin.is_business();
+    }
 }
 
 /// What a commit counted, for the metrics (`EngineMetrics`).
@@ -781,6 +797,7 @@ impl OutputProcessor {
                     timings.mark_scheduled(now);
                 }
                 if track_prefill
+                    && state.origin.is_business()
                     && !state.prefill_finished()
                     && matches!(state.prefill_execution, PrefillExecutionTiming::Pending)
                 {
@@ -807,6 +824,9 @@ impl OutputProcessor {
         state: &RequestState,
         outputs: &mut [StreamedOutput],
     ) {
+        if !state.origin.is_business() {
+            return;
+        }
         self.complete_response(rid, state, outputs);
         if self.metrics_enabled {
             if let Some(usage) = &state.peer_usage {
@@ -886,6 +906,9 @@ impl OutputProcessor {
         state: &RequestState,
         outputs: &mut [StreamedOutput],
     ) {
+        if !state.origin.is_business() {
+            return;
+        }
         self.collect_stream_end(state, wall_seconds());
         // Keep the existing backend completion boundary even with logging disabled.
         let finished = EventStamp::now();
@@ -992,6 +1015,9 @@ impl OutputProcessor {
     /// Trace one released request: the span the request's own timestamps
     /// assemble, handed to the export thread when the sample keeps it.
     fn trace_end(&self, rid: &str, state: &RequestState) {
+        if !state.origin.is_business() {
+            return;
+        }
         let Some(trace) = &self.trace else {
             return;
         };
@@ -1037,14 +1063,16 @@ impl OutputProcessor {
     /// is asked after it did: a retraction re-queues
     /// a request without re-stamping it.
     pub fn take_submitted_at(&mut self, rid: &str) -> Option<Instant> {
-        self.states.get_mut(rid)?.submitted_at.take()
+        let state = self.states.get_mut(rid)?;
+        let at = state.submitted_at.take();
+        state.origin.is_business().then_some(at).flatten()
     }
 
     /// Observe KV-ready waiting once, only for a request that starts decode.
     pub fn take_decode_ready_at(&mut self, rid: &str) -> Option<Instant> {
         let state = self.states.get_mut(rid)?;
         let at = state.decode_ready_at.take();
-        if state.to_abort || state.finished() {
+        if !state.origin.is_business() || state.to_abort || state.finished() {
             return None;
         }
         at
@@ -1088,6 +1116,13 @@ impl OutputProcessor {
     /// Requests admitted and not ended.
     pub fn num_running(&self) -> usize {
         self.states.len()
+    }
+
+    pub(crate) fn unfinished_business_prompts(&self) -> usize {
+        self.states
+            .values()
+            .filter(|state| state.origin.is_business() && !state.prefill_finished())
+            .count()
     }
 
     /// Usage attribution for a running peer-hinted request.
@@ -1144,7 +1179,7 @@ impl OutputProcessor {
     }
 
     /// Register a request whose identity was assigned before data-plane admission.
-    /// An abort that arrived before it applies now.
+    /// Only a business request consumes a matching early client abort.
     pub fn register(
         &mut self,
         rid: String,
@@ -1153,18 +1188,19 @@ impl OutputProcessor {
     ) {
         assert_ne!(state.admission, 0, "assign an identity before registration");
         state.request_timing.accepted = Some(EventStamp::now());
-        if let Some(index) = self.pending_aborts.iter().position(|(id, _)| *id == rid) {
-            self.pending_aborts.remove(index);
+        if !state.origin.is_business() {
+            state.pd_timings = None;
+        } else if self.take_pending_abort(&rid) {
             state.abort("AbortReq from client", false, None);
         }
         if self.role == Role::Decode {
             // The prompt was computed on the prefill node.
             state.computed_length = state.prompt_len;
         }
-        if self.needs_request_timings() {
+        if state.origin.is_business() && self.needs_request_timings() {
             state.timings = Some(RequestTimings::default());
         }
-        if self.request_log.is_reporting_rank {
+        if state.origin.is_business() && self.request_log.is_reporting_rank {
             tracing::info!(
                 rid,
                 role = ?self.role,
@@ -1450,6 +1486,11 @@ impl OutputProcessor {
             state.abort(message, notify_client, None);
             return;
         }
+        self.defer_client_abort(rid);
+    }
+
+    /// Remember an early Abort without touching any registered state for this key.
+    pub(crate) fn defer_client_abort(&mut self, rid: &str) {
         self.sweep_pending_aborts();
         self.pending_aborts
             .push_back((rid.to_owned(), Instant::now()));
@@ -1457,6 +1498,14 @@ impl OutputProcessor {
 
     pub(crate) fn has_pending_abort(&self, rid: &str) -> bool {
         self.pending_aborts.iter().any(|(id, _)| id == rid)
+    }
+
+    /// Repeated cancellations before one Add all belong to that submission.
+    /// Consume them together on registration or refusal, leaving other IDs in order.
+    fn take_pending_abort(&mut self, rid: &str) -> bool {
+        let before = self.pending_aborts.len();
+        self.pending_aborts.retain(|(id, _)| id != rid);
+        self.pending_aborts.len() != before
     }
 
     /// Drop aborts that waited too long for their request.
@@ -1476,8 +1525,8 @@ impl OutputProcessor {
         rid: &str,
         mut state: RequestState,
     ) -> Vec<StreamedOutput> {
-        if let Some(index) = self.pending_aborts.iter().position(|(id, _)| id == rid) {
-            self.pending_aborts.remove(index);
+        if state.origin.is_business() {
+            self.take_pending_abort(rid);
         }
         state.finished_output = false;
         let mut outputs: Vec<_> = Self::stream_state(
@@ -1573,7 +1622,9 @@ impl OutputProcessor {
                     err_type: AbortCode::CapacityAbort,
                     status_code: None,
                 });
-                committed.stats.capacity_aborts += 1;
+                if state.origin.is_business() {
+                    committed.stats.capacity_aborts += 1;
+                }
                 committed.outputs.extend(Self::stream_state(
                     abort.request_id.as_str(),
                     &mut state,
@@ -1750,6 +1801,19 @@ impl OutputProcessor {
         input_logprobs: Option<&InputLogprobPlan>,
         result: &ForwardResult,
     ) -> Result<Committed, CommitError> {
+        self.commit_at(batch, input_logprobs, result, self.last_admission_id())
+    }
+
+    // Admission numbers only increase and every registration completes
+    // before another plan can run. A replacement for any dispatched RID
+    // therefore has a number strictly above this batch's high-water mark.
+    pub(crate) fn commit_at(
+        &mut self,
+        batch: &ForwardBatchView,
+        input_logprobs: Option<&InputLogprobPlan>,
+        result: &ForwardResult,
+        admitted_through: u64,
+    ) -> Result<Committed, CommitError> {
         let _span = profile::span("OutputProcessor::commit");
         let rows = batch.request_ids.len();
         let check = |column, found| {
@@ -1891,6 +1955,14 @@ impl OutputProcessor {
                 ));
                 continue;
             };
+            let live = state.admission <= admitted_through
+                && batch.input_lengths[i] > 0
+                && !state.to_abort
+                && !state.finished();
+            let valid_row = live && !nan_flag && !state.numerical_error_detected;
+            // Padding can also set the NaN bit. It supplies no business evidence.
+            committed.business_nan |=
+                live && state.origin.is_business() && nan_flag && !invalid_draft;
             if i < batch.num_extends {
                 tracing::debug!(
                     rid,
@@ -1909,6 +1981,9 @@ impl OutputProcessor {
             if mid_chunk {
                 // The chunk's KV landed: report it so the scheduler stops
                 // counting the forward against the pages.
+                if valid_row {
+                    committed.progress(state);
+                }
                 if nan_flag {
                     state.numerical_error_detected = true;
                 }
@@ -1937,7 +2012,7 @@ impl OutputProcessor {
                             .filter(|_| self.metrics_enabled),
                     );
                 }
-                if self.metrics_enabled {
+                if self.metrics_enabled && state.origin.is_business() {
                     if let PrefillExecutionTiming::Started(started_at) = std::mem::replace(
                         &mut state.prefill_execution,
                         PrefillExecutionTiming::Recorded,
@@ -1955,7 +2030,11 @@ impl OutputProcessor {
                 }
             }
             // The scheduler needs the padding step, but it verified no draft.
-            if is_decode && self.spec_num_tokens.is_some() && !invalid_draft {
+            if is_decode
+                && self.spec_num_tokens.is_some()
+                && !invalid_draft
+                && state.origin.is_business()
+            {
                 committed.stats.spec_decode_slots += 1;
                 committed.stats.spec_accepted_tokens += output_length as i64 - 1;
                 state.spec_verify_ct += 1;
@@ -1966,7 +2045,9 @@ impl OutputProcessor {
                 let message = if invalid_draft {
                     "Request terminated: invalid or missing draft proposal during verification."
                 } else {
-                    committed.stats.nan_aborts += 1;
+                    if state.origin.is_business() {
+                        committed.stats.nan_aborts += 1;
+                    }
                     NUMERICAL_ERROR
                 };
                 state.finished_reason = Some(FinishReason::Abort {
@@ -2123,7 +2204,9 @@ impl OutputProcessor {
                     } else {
                         0.0
                     });
-                    if self.request_log.is_reporting_rank && !self.request_log.include_finish_stats
+                    if self.request_log.is_reporting_rank
+                        && !self.request_log.include_finish_stats
+                        && state.origin.is_business()
                     {
                         tracing::info!("{}", request_stats::accept_length_line(rid, state));
                     }
@@ -2138,13 +2221,14 @@ impl OutputProcessor {
                     .request_timing
                     .kv_ready(EventStamp::now(), state.output_ids.len());
             }
-            if is_decode && self.metrics_enabled {
+            if is_decode && self.metrics_enabled && state.origin.is_business() {
                 self.generated_tokens += (state.output_ids.len() - before) as u64;
             }
             // The role's first output token. On a decode role this is the
             // first local decode commit, after any wait for a decode permit;
             // a remote prefill's bootstrap token alone does not stamp it.
-            if (self.metrics_enabled || state.timings.is_some())
+            if state.origin.is_business()
+                && (self.metrics_enabled || state.timings.is_some())
                 && state.first_token_time == 0.0
                 && !state.output_ids.is_empty()
             {
@@ -2184,10 +2268,25 @@ impl OutputProcessor {
             // The scheduler gets every kept token: the device consumed the
             // whole round even when a condition only this side checks ended
             // the request earlier.
+            let valid_commit = valid_row
+                && !model_ids.is_empty()
+                && model_ids.len() == output_length
+                && !matches!(state.finished_reason, Some(FinishReason::Abort { .. }));
+            if valid_commit {
+                committed.progress(state);
+            }
             let mut extend = extend_result(rid, model_ids);
             extend.spec_candidate_ids = spec_candidate_ids;
             committed.events.push(extend);
 
+            if self.role == Role::Prefill && state.origin.is_probe() {
+                committed.events.push(finish(
+                    rid,
+                    !nan_detected && !invalid_full_vocab && !state.to_abort,
+                ));
+                self.release(rid, &mut committed);
+                continue;
+            }
             if self.role == Role::Prefill && !nan_detected && !invalid_full_vocab {
                 // A numerically corrupted prompt's KV must never transfer:
                 // it falls through to emit its terminal abort (unless the
@@ -2256,7 +2355,7 @@ impl OutputProcessor {
         metrics_enabled: bool,
         tpot_observation: Option<TpotObservation<'_>>,
     ) -> Option<StreamedOutput> {
-        if !state.output_due(stream_interval) {
+        if !state.origin.is_business() || !state.output_due(stream_interval) {
             return None;
         }
         // The normal path stamps `first_token_time` at the first local decode
@@ -2658,6 +2757,182 @@ mod tests {
             true,
             None,
         )
+    }
+
+    #[test]
+    fn successful_rows_include_middle_chunks_but_exclude_bad_or_cancelled_rows() {
+        let mut p = processor(None);
+        for rid in ["good", "nan", "cancelled", "historical_nan"] {
+            register(&mut p, rid, 9, 2, &[]);
+        }
+        p.mark_abort("cancelled", false);
+        p.states
+            .get_mut("historical_nan")
+            .unwrap()
+            .numerical_error_detected = true;
+        let mut forward = result(&[7, 8, 9, 10], &[1, 1, 1, 1]);
+        forward.nan_flags = Some(vec![0, 1, 0, 0]);
+        let committed = p
+            .commit(
+                &batch(
+                    &[
+                        ("good", 3, 0, 9),
+                        ("nan", 3, 0, 9),
+                        ("cancelled", 3, 0, 9),
+                        ("historical_nan", 3, 0, 9),
+                    ],
+                    4,
+                ),
+                None,
+                &forward,
+            )
+            .unwrap();
+        assert!(committed.business_success);
+        assert_eq!(committed.probe_success, None);
+        // No progress when only the cancelled, NaN or previously failed rows remain.
+        let invalid = batch(
+            &[
+                ("nan", 3, 3, 9),
+                ("cancelled", 3, 3, 9),
+                ("historical_nan", 3, 3, 9),
+            ],
+            3,
+        );
+        assert!(
+            !p.commit(&invalid, None, &result(&[], &[0, 0, 0]))
+                .unwrap()
+                .business_success
+        );
+        assert!(committed.outputs.is_empty());
+    }
+
+    #[test]
+    fn engine_provenance_suppresses_internal_outputs_and_request_metrics() {
+        use crate::request::RequestOrigin;
+        let mut p = processor(None);
+        for (rid, origin) in [
+            ("__ts_local_health_client", RequestOrigin::Business),
+            (
+                "ordinary-looking-probe",
+                RequestOrigin::Probe {
+                    id: 9,
+                    epoch: 1_u64,
+                },
+            ),
+            ("ordinary-looking-startup", RequestOrigin::Startup),
+        ] {
+            let mut state = RequestState::new(vec![0; 3], 1, BTreeSet::new(), true, None, false);
+            state.origin = origin;
+            state.created_time = wall_seconds() - 1.0;
+            register_state(&mut p, rid.to_owned(), state);
+        }
+        p.mark_scheduled(&[
+            "__ts_local_health_client".to_owned(),
+            "ordinary-looking-probe".to_owned(),
+            "ordinary-looking-startup".to_owned(),
+        ]);
+        let committed = p
+            .commit(
+                &batch(
+                    &[
+                        ("__ts_local_health_client", 3, 0, 3),
+                        ("ordinary-looking-probe", 3, 0, 3),
+                        ("ordinary-looking-startup", 3, 0, 3),
+                    ],
+                    3,
+                ),
+                None,
+                &result(&[7, 8, 9], &[1, 1, 1]),
+            )
+            .unwrap();
+        assert_eq!(committed.outputs.len(), 1);
+        assert_eq!(committed.outputs[0].rid, "__ts_local_health_client");
+        assert_eq!(committed.released.len(), 3);
+        assert_eq!(p.take_request_tokens(), (3, 0));
+        let metrics = p.take_request_metrics();
+        assert_eq!(metrics.completion_tokens, 1);
+        assert_eq!(metrics.completion_token_samples, [1]);
+        assert_eq!(metrics.request_seconds.len(), 1);
+        assert_eq!(metrics.prefill_execution_samples.len(), 1);
+        assert_eq!(metrics.prefill_execution_samples[0].1, 3);
+    }
+
+    #[test]
+    fn pd_phase_metrics_include_business_but_exclude_internal_origins() {
+        use crate::request::RequestOrigin;
+
+        let mut p = OutputProcessor::new(
+            None,
+            1,
+            None,
+            Role::Prefill,
+            false,
+            NO_REQUEST_LOG,
+            true,
+            None,
+        );
+        let rids = ["business", "probe", "startup"].map(str::to_owned);
+        for (rid, origin) in rids.iter().zip([
+            RequestOrigin::Business,
+            RequestOrigin::Probe { id: 9, epoch: 1 },
+            RequestOrigin::Startup,
+        ]) {
+            let mut state = RequestState::new(vec![0; 3], 1, BTreeSet::new(), true, None, false);
+            state.origin = origin;
+            state.pd_timings = request_stats::PdTimings::new(Role::Prefill, Instant::now());
+            register_state(&mut p, rid.clone(), state);
+            p.mark_submitted(rid, Instant::now());
+            p.bootstrapped(rid);
+        }
+        p.mark_planned(&rids, false);
+        p.mark_scheduled(&rids);
+        p.commit(
+            &batch(
+                &[
+                    ("business", 3, 0, 3),
+                    ("probe", 3, 0, 3),
+                    ("startup", 3, 0, 3),
+                ],
+                3,
+            ),
+            None,
+            &result(&[7, 8, 9], &[1, 1, 1]),
+        )
+        .unwrap();
+        for rid in ["business", "startup"] {
+            p.finish_prefill(rid);
+        }
+        assert_eq!(
+            p.take_request_metrics()
+                .pd_phase_seconds
+                .into_iter()
+                .map(|(phase, _)| phase)
+                .collect::<Vec<_>>(),
+            [
+                PdPhase::BootstrapWait,
+                PdPhase::PrefillScheduleWait,
+                PdPhase::PrefillDispatchWait,
+                PdPhase::Prefill,
+                PdPhase::PrefillKvTransferTail,
+            ]
+        );
+    }
+
+    #[test]
+    fn an_already_finished_or_empty_row_is_not_forward_success() {
+        let mut p = processor(None);
+        register(&mut p, "finished", 3, 2, &[]);
+        register(&mut p, "empty", 3, 2, &[]);
+        p.states.get_mut("finished").unwrap().finished_reason = Some(FinishReason::Length(2));
+        let committed = p
+            .commit(
+                &batch(&[("finished", 1, 0, 3), ("empty", 0, 0, 3)], 2),
+                None,
+                &result(&[7, 8], &[1, 1]),
+            )
+            .unwrap();
+        assert!(!committed.business_success);
+        assert_eq!(committed.probe_success, None);
     }
 
     fn register_state(p: &mut OutputProcessor, rid: String, mut state: RequestState) {
@@ -5059,6 +5334,74 @@ mod tests {
     }
 
     #[test]
+    fn business_commit_reports_only_valid_live_admissions() {
+        for matches_good_admission in [true, false] {
+            let mut p = processor(None);
+            register(&mut p, "nan", 4, 4, &[]);
+            register(&mut p, "cancelled", 4, 4, &[]);
+            p.mark_abort("cancelled", false);
+            // Only the good row can prove progress. Exercise the exact
+            // cutoff as well as a replacement admitted just after it.
+            let before = p.last_admission_id();
+            register(&mut p, "good", 4, 4, &[]);
+            let through = if matches_good_admission {
+                p.last_admission_id()
+            } else {
+                before
+            };
+            let first = batch(&[("good", 2, 0, 4), ("nan", 2, 0, 4)], 2);
+            let mut samples = result(&[], &[0, 0]);
+            samples.nan_flags = Some(vec![0, 1]);
+            let committed = p.commit_at(&first, None, &samples, through).unwrap();
+            assert_eq!(committed.business_success, matches_good_admission);
+            assert!(committed.business_nan);
+
+            let last = batch(
+                &[
+                    ("nan", 2, 2, 4),
+                    ("cancelled", 4, 0, 4),
+                    ("good", 2, 2, 4),
+                    ("retired", 4, 0, 4),
+                ],
+                4,
+            );
+            let committed = p
+                .commit_at(&last, None, &result(&[1, 2, 3, 4], &[1; 4]), through)
+                .unwrap();
+            assert_eq!(committed.business_success, matches_good_admission);
+        }
+    }
+
+    #[test]
+    fn a_cancelled_or_reused_row_cannot_supply_a_numerical_failure() {
+        let mut p = processor(None);
+        register(&mut p, "cancelled", 4, 4, &[]);
+        p.mark_abort("cancelled", false);
+        let cutoff = p.last_admission_id();
+        register(&mut p, "replacement", 4, 4, &[]);
+        let batch = batch(&[("cancelled", 4, 0, 4), ("replacement", 4, 0, 4)], 2);
+        let mut samples = result(&[1, 2], &[1, 1]);
+        samples.nan_flags = Some(vec![1, 1]);
+        let committed = p.commit_at(&batch, None, &samples, cutoff).unwrap();
+        assert!(!committed.business_nan);
+        assert!(!committed.business_success);
+    }
+
+    #[test]
+    fn a_reused_request_id_cannot_validate_an_old_forward() {
+        let mut p = processor(None);
+        register(&mut p, "reused", 4, 1, &[]);
+        let batch = batch(&[("reused", 4, 0, 4)], 1);
+        let previous = p.last_admission_id();
+        let samples = result(&[7], &[1]);
+        let first = p.commit_at(&batch, None, &samples, previous).unwrap();
+        assert!(first.business_success);
+        register(&mut p, "reused", 4, 1, &[]);
+        let late = p.commit_at(&batch, None, &samples, previous).unwrap();
+        assert!(!late.business_success);
+    }
+
+    #[test]
     fn the_budget_finishes_with_length() {
         let mut p = processor(None);
         register(&mut p, "r", 2, 1, &[]);
@@ -5225,11 +5568,47 @@ mod tests {
     }
 
     #[test]
+    fn private_registration_preserves_pending_client_abort() {
+        use crate::request::RequestOrigin;
+        let mut p = processor(None);
+        p.mark_abort("early", false);
+        let mut state = RequestState::new(vec![0; 2], 1, BTreeSet::new(), true, None, false);
+        state.origin = RequestOrigin::Probe { id: 1, epoch: 1 };
+        register_state(&mut p, "early".to_owned(), state);
+        assert!(!p.state("early").unwrap().to_abort);
+        assert!(p.has_pending_abort("early"));
+        p.fail_unscheduled("early", "probe rejected", None);
+        register(&mut p, "early", 2, 10, &[]);
+        assert!(p.state("early").unwrap().to_abort);
+        assert!(!p.has_pending_abort("early"));
+    }
+
+    #[test]
     fn an_abort_before_registration_applies_on_register() {
         let mut p = processor(None);
         p.mark_abort("early", false);
+        p.mark_abort("other", false);
+        p.mark_abort("early", false);
         register(&mut p, "early", 2, 10, &[]);
         assert!(p.state("early").unwrap().to_abort);
+        assert!(!p.has_pending_abort("early"));
+        assert!(p.has_pending_abort("other"));
+    }
+
+    #[test]
+    fn draft_health_classifies_only_verified_decode_rows() {
+        for flag in [0, 1, 2, 3] {
+            let mut p = processor(Some(3));
+            register(&mut p, "r", 2, 10, &[]);
+            p.commit(&batch(&[("r", 2, 0, 2)], 1), None, &result(&[3], &[1]))
+                .unwrap();
+            let mut step = result(&[4, 0, 0], &[1]);
+            step.nan_flags = Some(vec![flag]);
+            let c = p.commit(&batch(&[("r", 3, 0, 2)], 0), None, &step).unwrap();
+            assert_eq!(c.business_success, flag == 0, "flag {flag}");
+            assert_eq!(c.business_nan, flag == 1, "flag {flag}");
+            assert_eq!(c.stats.nan_aborts, i64::from(flag == 1), "flag {flag}");
+        }
     }
 
     #[test]
@@ -5247,6 +5626,8 @@ mod tests {
             let c = p
                 .commit(&batch(&[("bad", 3, 0, 2), ("ok", 3, 0, 2)], 0), None, &step)
                 .unwrap();
+            assert!(c.business_success);
+            assert!(!c.business_nan);
             assert_eq!(c.released, ["bad"]);
             assert_eq!(c.outputs[0].finish_reason, Some("abort"));
             assert!(c.outputs[0].output_ids.is_empty());

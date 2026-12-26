@@ -1556,11 +1556,26 @@ class ForwardStepRunner:
         max_num_tokens = max(ctx.global_num_tokens)
         return (max_num_tokens + self.max_tokens_per_req - 1) // self.max_tokens_per_req
 
+    def _idle_liveness_bucket(self) -> int | None:
+        # Idle ranks may have used different samplers on their last business batch.
+        if self.disable_padding:
+            return None
+        return min(
+            (
+                bs
+                for graph_variant, bs in self.graphs
+                if bs > 0 and graph_variant == CUDA_GRAPH_VARIANT_DEFAULT
+            ),
+            default=None,
+        )
+
     def _can_use_graph(self, bs: int, ctx: ForwardContext) -> bool:
         if self.disable:
             return False
         if not ctx.forward_mode.is_decode():
             return False
+        if ctx.liveness_probe:
+            return self._idle_liveness_bucket() is not None
         if self.dp_size > 1:
             if not ctx.all_decode_or_idle:
                 return False
@@ -1594,6 +1609,10 @@ class ForwardStepRunner:
         return self._padded_bs(bs, ctx)
 
     def _padded_bs(self, bs: int, ctx: ForwardContext) -> int:
+        if ctx.liveness_probe:
+            bucket = self._idle_liveness_bucket()
+            assert bucket is not None
+            return bucket
         graph_bs = None if self.dp_local_graph else self._global_graph_bs(ctx)
         target_bs = graph_bs if graph_bs is not None else bs
         index = bisect.bisect_left(self.capture_bs, target_bs)
@@ -1835,7 +1854,11 @@ class ForwardStepRunner:
             # the per-request generators with the capture-stub generator.
             self.deepep_adapter.replay()
 
-            graph_key = self._cuda_graph_key(padded_bs, verify_layout=verify_layout)
+            graph_key = (
+                (CUDA_GRAPH_VARIANT_DEFAULT, padded_bs)
+                if ctx.liveness_probe
+                else self._cuda_graph_key(padded_bs, verify_layout=verify_layout)
+            )
             captured = self.graphs[graph_key]
             graph = captured.graph
             report_key = (*graph_key, self._decode_query_tokens)

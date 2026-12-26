@@ -33,10 +33,12 @@
 //! reply comes back: the loop sees only its own operations. The loop answers
 //! each kind of operation in the order it received them, so the transport
 //! keeps, per kind, who asked for each one in that order.
+//! Health checks join an independently timed forward check on the I/O runtime.
+//! Waiting for a probe never blocks reception of ordinary business input.
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::mpsc,
+    sync::{mpsc, Arc},
     time::{Duration, Instant},
 };
 
@@ -46,7 +48,7 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
 };
 use ts_wire::{
-    control::ControlReplySlim,
+    control::{CheckHealthReqOutput, ControlReplySlim},
     decode_frames, encode_frames,
     frames::{
         EncodeInputsReleased, REQ_TYPE_CONTROL, REQ_TYPE_ENCODE, REQ_TYPE_ENCODE_TRACKED,
@@ -65,6 +67,7 @@ use crate::{
     calls::{self, FLUSH_RETRY_INTERVAL},
     encode::Intake,
     event_loop::{Frontend, Load},
+    health::{ForwardCheck, Health},
     output::StreamedOutput,
 };
 
@@ -196,10 +199,115 @@ impl Outgoing {
 
 type OutgoingSender = tokio::sync::mpsc::UnboundedSender<Outgoing>;
 
-/// Push every message from the returned channel on `output`, as engine
-/// `engine_index`'s.
-fn spawn_output(runtime: &Runtime, mut output: PushSocket, engine_index: u16) -> OutgoingSender {
-    let (outputs, mut output_rx) = tokio::sync::mpsc::unbounded_channel::<Outgoing>();
+// A reserved slot covers both a waiter and its eventual reply. Keep room
+// for immediate refusals while the shared probe is still pending.
+const HEALTH_CAPACITY: usize = 256;
+type HealthSender = tokio::sync::mpsc::Sender<Outgoing>;
+
+async fn intercept_health(
+    request: EngineRequest,
+    health: &Option<Arc<Health>>,
+    outputs: &HealthSender,
+    engine_index: u16,
+) -> Option<EngineRequest> {
+    let invalid = match &request {
+        EngineRequest::Call(call) if call.method == "check_health" => !call.args.is_empty(),
+        EngineRequest::Control(req) if matches!(**req, ControlRequest::CheckHealth(_)) => false,
+        _ => return Some(request),
+    };
+    let respond = move |success| {
+        let reply = match request {
+            EngineRequest::Call(call) => EngineOutput::ControlReply(ControlReplySlim {
+                call_id: call.call_id,
+                success,
+                message: invalid.then(|| "check_health takes no arguments".to_owned()),
+                engine_index: i64::from(engine_index),
+            }),
+            EngineRequest::Control(req) => {
+                let ControlRequest::CheckHealth(req) = *req else {
+                    unreachable!()
+                };
+                EngineOutput::Control(Box::new(ControlOutput::CheckHealth(CheckHealthReqOutput {
+                    rid: req.rid,
+                    http_worker_ipc: req.http_worker_ipc,
+                    success,
+                })))
+            }
+            _ => unreachable!(),
+        };
+        Outgoing::Frames(reply.to_frames())
+    };
+    // Only socket backpressure can exhaust the last slots. Never block the
+    // input task waiting for a device, or drop a reply needed by a control caller.
+    let slot = outputs.clone().reserve_owned().await.ok()?;
+    if let Some(health) = health.as_ref().filter(|_| !invalid) {
+        match health.start_check(outputs.capacity() >= HEALTH_CAPACITY / 2) {
+            ForwardCheck::Ready(success) => {
+                slot.send(respond(success));
+            }
+            pending => {
+                let health = health.clone();
+                tokio::spawn(async move {
+                    slot.send(respond(health.finish_check(pending).await));
+                });
+            }
+        }
+    } else {
+        slot.send(respond(false));
+    }
+    None
+}
+
+struct OutputQueue {
+    business: tokio::sync::mpsc::UnboundedReceiver<Outgoing>,
+    health: tokio::sync::mpsc::Receiver<Outgoing>,
+    last_health: bool,
+}
+
+impl OutputQueue {
+    fn new() -> (OutgoingSender, HealthSender, Self) {
+        let (outputs, business) = tokio::sync::mpsc::unbounded_channel();
+        let (checks, health) = tokio::sync::mpsc::channel(HEALTH_CAPACITY);
+        (
+            outputs,
+            checks,
+            Self {
+                business,
+                health,
+                last_health: false,
+            },
+        )
+    }
+
+    async fn recv(&mut self) -> Option<Outgoing> {
+        // Alternate backlogged lanes. Neither sustained decode nor a burst
+        // of check replies can monopolize the one physical socket.
+        if self.last_health {
+            if let Ok(item) = self.business.try_recv() {
+                self.last_health = false;
+                return Some(item);
+            }
+        }
+        tokio::select! {
+            biased;
+            Some(item) = self.health.recv() => {
+                self.last_health = true;
+                Some(item)
+            }
+            item = self.business.recv() => {
+                self.last_health = false;
+                item
+            }
+        }
+    }
+}
+
+fn spawn_output(
+    runtime: &Runtime,
+    mut output: PushSocket,
+    engine_index: u16,
+) -> (OutgoingSender, HealthSender) {
+    let (outputs, checks, mut output_rx) = OutputQueue::new();
     runtime.spawn(async move {
         while let Some(outgoing) = output_rx.recv().await {
             let frames = outgoing.into_frames(engine_index);
@@ -209,7 +317,7 @@ fn spawn_output(runtime: &Runtime, mut output: PushSocket, engine_index: u16) ->
             }
         }
     });
-    outputs
+    (outputs, checks)
 }
 
 /// Tell the frontend this engine is gone, so it fails what waits on it, and
@@ -268,6 +376,34 @@ impl EngineTransport {
         ready: EngineCoreReadyResponse,
         init_timeout: Duration,
     ) -> Result<Self, TransportError> {
+        Self::connect_inner(handshake_address, engine_index, ready, init_timeout, None)
+    }
+
+    /// Connect and register as in [`Self::connect`], sharing forward-health
+    /// evidence and bounded probe ownership with the control loop.
+    pub fn connect_with_health(
+        handshake_address: &str,
+        engine_index: u16,
+        ready: EngineCoreReadyResponse,
+        init_timeout: Duration,
+        health: Arc<Health>,
+    ) -> Result<Self, TransportError> {
+        Self::connect_inner(
+            handshake_address,
+            engine_index,
+            ready,
+            init_timeout,
+            Some(health),
+        )
+    }
+
+    fn connect_inner(
+        handshake_address: &str,
+        engine_index: u16,
+        ready: EngineCoreReadyResponse,
+        init_timeout: Duration,
+        health: Option<Arc<Health>>,
+    ) -> Result<Self, TransportError> {
         let runtime = runtime("ts-transport")?;
         let (mut input, output, _) = runtime.block_on(dial(
             handshake_address,
@@ -278,6 +414,7 @@ impl EngineTransport {
         ))?;
 
         let (request_tx, requests) = mpsc::channel();
+        let (outputs, health_outputs) = spawn_output(&runtime, output, engine_index);
         runtime.spawn(async move {
             loop {
                 let frames = match input.recv().await {
@@ -289,6 +426,9 @@ impl EngineTransport {
                 };
                 match EngineRequest::from_frames(&frames) {
                     Ok(request) => {
+                        let Some(request) = intercept_health(request, &health, &health_outputs, engine_index).await else {
+                            continue;
+                        };
                         if request_tx.send(request).is_err() {
                             return;
                         }
@@ -299,7 +439,6 @@ impl EngineTransport {
                 }
             }
         });
-        let outputs = spawn_output(&runtime, output, engine_index);
         Ok(Self {
             engine_index,
             requests,
@@ -651,7 +790,7 @@ impl EncodeIntake {
             init_timeout,
             capacity,
         ))?;
-        let outputs = spawn_output(&runtime, output, engine_index);
+        let (outputs, _) = spawn_output(&runtime, output, engine_index);
         let (incoming, messages) = mpsc::channel();
         let capacity = std::sync::Arc::new(Semaphore::new(INTAKE_UNITS));
         let replies = outputs.clone();
@@ -818,6 +957,98 @@ mod tests {
             method: method.to_owned(),
             args,
         }))
+    }
+
+    #[tokio::test]
+    async fn reliability_health_flood_does_not_bury_business_output() {
+        let (outputs, checks, mut rx) = OutputQueue::new();
+        let now = Instant::now();
+        let health = Arc::new(Health::new(Duration::from_secs(5), now));
+        health.mark_serving(now);
+        health.observe_work(now, true);
+        let producer = tokio::spawn(async move {
+            let health = Some(health);
+            for id in 0..4096 {
+                assert!(
+                    intercept_health(call(id, "check_health", vec![]), &health, &checks, 2)
+                        .await
+                        .is_none()
+                );
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while rx.health.capacity() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("flood never reached output backpressure");
+        outputs
+            .send(Outgoing::Batch(vec![], Load::default()))
+            .unwrap();
+        let mut ids = Vec::new();
+        let mut business = false;
+        while ids.len() < 4096 || !business {
+            let next = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(next, Outgoing::Batch(..)) {
+                assert!(ids.len() <= 1, "{} replies ahead of business", ids.len());
+                business = true;
+            } else {
+                let EngineOutput::ControlReply(reply) =
+                    EngineOutput::from_frames(&next.into_frames(2)).unwrap()
+                else {
+                    panic!("missing control reply")
+                };
+                assert!(reply.success, "fresh progress must survive backpressure");
+                ids.push(reply.call_id);
+            }
+        }
+        producer.await.unwrap();
+        ids.sort_unstable();
+        assert_eq!(ids, (0..4096).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn reliability_stalled_probe_leaves_room_for_business_and_explicit_refusals() {
+        let (_outputs, checks, mut rx) = OutputQueue::new();
+        let now = Instant::now();
+        let health = Arc::new(Health::new(Duration::from_secs(30), now));
+        health.mark_serving(now);
+        let state = Some(health.clone());
+        for id in 0..=128 {
+            intercept_health(call(id, "check_health", vec![]), &state, &checks, 2).await;
+        }
+        assert!(
+            intercept_health(call(199, "flush_cache", vec![]), &state, &checks, 2)
+                .await
+                .is_some()
+        );
+        let refused = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            EngineOutput::from_frames(&refused.into_frames(2)).unwrap(),
+            reply(128, false, None)
+        );
+        let intent = health.claim_probe().expect("one shared check");
+        health.note_probe_compute_finished(intent);
+        health.retire_probe(intent, true);
+        for _ in 0..128 {
+            let answer = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let EngineOutput::ControlReply(reply) =
+                EngineOutput::from_frames(&answer.into_frames(2)).unwrap()
+            else {
+                panic!("expected a control reply")
+            };
+            assert!(reply.success);
+        }
     }
 
     fn flushed(success: bool) -> ControlOutput {

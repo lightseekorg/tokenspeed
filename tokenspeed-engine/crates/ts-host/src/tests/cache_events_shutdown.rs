@@ -128,6 +128,7 @@ class CpuConfig:
     top_k_exclusive_max: int = 128
     max_model_len: int = 256
     max_req_input_len: int = 128
+    query_shard_size: int = 1
     multimodal: bool = False
     stream_interval: int = 1
     spec_num_tokens: object = None
@@ -195,7 +196,9 @@ class CpuDevice:
             time.sleep(0.02)
         return rows
     def complete(self, rows):
-        return ([3] * rows, [1] * rows, None, None, None, None, None, None, None, None, None)
+        stamp = synchronize_forward_result(self)
+        return (stamp, ([3] * rows, [1] * rows, None, None, None, None, None, None, None, None, None))
+    def sync(self): pass
     def note_committed(self, result): pass
     def release(self, rids): pass
     def replay_retirement_enabled(self): return False
@@ -251,6 +254,7 @@ fn shutdown_child(test: &str, retain_owner: bool) -> Vec<Value> {
         // parent test process as though it were the production launcher.
         let _ = crate::LAUNCHER_FAILURE.set(crate::LauncherFailure {
             notification: Default::default(),
+            health: Default::default(),
             logged: Default::default(),
             parent: None,
         });
@@ -272,6 +276,12 @@ fn shutdown_child(test: &str, retain_owner: bool) -> Vec<Value> {
                 .set_item("tokenspeed.runtime.engine.rust_host", &module)
                 .unwrap();
             module.add("handshake_address", address).unwrap();
+            module
+                .add_function(
+                    wrap_pyfunction!(crate::data_plane::synchronize_forward_result, &module)
+                        .unwrap(),
+                )
+                .unwrap();
             module.add("retain_owner", retain_owner).unwrap();
             let ready = ts_wire::encode_frames(&EngineCoreReadyResponse::default());
             assert_eq!(ready.len(), 1);
