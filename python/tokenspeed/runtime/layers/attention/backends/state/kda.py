@@ -36,6 +36,7 @@ from tokenspeed_kernel.ops.attention.kda import (
     KdaOutputNorm,
     KdaPrefillCapacity,
     KdaPrefillConv,
+    KdaPrefillGateProjection,
     KdaPrefillPlan,
     KdaQkvRing,
     KdaRetainedHistory,
@@ -46,6 +47,7 @@ from tokenspeed_kernel.ops.attention.kda import (
     kda_materialize_retained_state,
     kda_paged_prefill,
     kda_paged_prefill_fuses_conv,
+    kda_paged_prefill_projects_gate,
     kda_paged_prefill_stores_state_checkpoints,
     kda_paged_prefill_supports_capacity,
     kda_prefill_takes_plan,
@@ -270,6 +272,11 @@ class KdaAttnBackend(CapacityPrefillBackend):
             )
         # A kernel planning from capacity alone can be captured inline.
         self._prefill_supports_capacity = kda_paged_prefill_supports_capacity(
+            self.dtype, solution=self._prefill_solution()
+        )
+        # A kernel projecting the gate itself reads the low-rank activations
+        # instead of a materialized [T, heads * key_dim] gate.
+        self._prefill_projects_gate = kda_paged_prefill_projects_gate(
             self.dtype, solution=self._prefill_solution()
         )
         logger.info(
@@ -1264,15 +1271,24 @@ class KdaAttnBackend(CapacityPrefillBackend):
         head_k_dim = query.shape[3]
         num_value_heads = value.shape[2]
 
-        g_kda = self._kda_gate(g_raw, f_a_out, f_b_weight).view(
-            1, seq_len, num_value_heads, head_k_dim
-        )
-
         beta_kda = beta_raw.view(1, seq_len, num_value_heads)
-
-        query, key, value, g_kda, beta_kda = _slice_kda_prefill_inputs(
-            num_real_tokens, query, key, value, g_kda, beta_kda
-        )
+        gate_projection = None
+        if g_raw is None and f_a_out is not None and self._prefill_projects_gate:
+            # The scan projects the gate from the low-rank rows itself.
+            gate_projection = KdaPrefillGateProjection(
+                f_a_out[:num_real_tokens], f_b_weight
+            )
+            g_kda = None
+            query, key, value, beta_kda = (
+                tensor[:, :num_real_tokens] for tensor in (query, key, value, beta_kda)
+            )
+        else:
+            g_kda = self._kda_gate(g_raw, f_a_out, f_b_weight).view(
+                1, seq_len, num_value_heads, head_k_dim
+            )
+            query, key, value, g_kda, beta_kda = _slice_kda_prefill_inputs(
+                num_real_tokens, query, key, value, g_kda, beta_kda
+            )
 
         if cu_seqlens_cpu is None:
             raise RuntimeError(
@@ -1284,6 +1300,10 @@ class KdaAttnBackend(CapacityPrefillBackend):
         if query_start_loc.dtype != torch.int64:
             raise RuntimeError("KDA prefill requires metadata-built int64 boundaries")
         if state_checkpoints is not None and not self._scan_stores_checkpoints:
+            if g_kda is None:
+                g_kda = self._kda_gate(None, f_a_out, f_b_weight)[
+                    :num_real_tokens
+                ].view(1, num_real_tokens, num_value_heads, head_k_dim)
             state_checkpoints.states.index_copy_(
                 0,
                 self.forward_metadata.scan_checkpoint_rows,
@@ -1321,6 +1341,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
             state_checkpoints=(
                 state_checkpoints if self._scan_stores_checkpoints else None
             ),
+            gate_projection=gate_projection,
         )
 
         out = kda_result.out.squeeze(0)

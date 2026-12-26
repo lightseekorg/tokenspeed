@@ -96,6 +96,22 @@ class PrefillConv(NamedTuple):
     has_history: torch.Tensor
 
 
+class PrefillGateProjection(NamedTuple):
+    """The low-rank decay-gate projection the prepare kernel applies itself.
+
+    The raw gate is ``f_a f_b^T``, rounded to the activation dtype, as a
+    separate projection would produce it.
+
+    Attributes:
+        f_a: ``[T, R]`` low-rank gate activations; rows may be strided (such
+            as columns of a wider projection output), columns contiguous.
+        f_b: ``[H * K, R]`` contiguous up-projection weight.
+    """
+
+    f_a: torch.Tensor
+    f_b: torch.Tensor
+
+
 class PrefillCapacity(NamedTuple):
     """Planning bounds of a launch whose live bounds are read on device.
 
@@ -371,6 +387,9 @@ def gluon_kda_paged_prefill_prepare_gfx950(
     conv_state_stride0,
     conv_state_stride1,
     conv_state_stride2,
+    f_a,
+    f_b,
+    f_a_stride,
     SCALE: gl.constexpr,
     H: gl.constexpr,
     D: gl.constexpr,
@@ -381,6 +400,9 @@ def gluon_kda_paged_prefill_prepare_gfx950(
     LOWER_BOUND: gl.constexpr,
     CONV: gl.constexpr,
     CONV_WIDTH: gl.constexpr,
+    PROJECT_GATE: gl.constexpr,
+    R: gl.constexpr,
+    F_A_ALIGNED: gl.constexpr,
 ):
     """Everything the walk reads for one (chunk, head), in one program.
 
@@ -422,6 +444,11 @@ def gluon_kda_paged_prefill_prepare_gfx950(
     )
     a_op: gl.constexpr = gl.DotOperandLayout(0, mma, k_width=8)
     b_op: gl.constexpr = gl.DotOperandLayout(1, mma, k_width=8)
+    gate_mma: gl.constexpr = gl.amd.AMDMFMALayout(
+        version=4, instr_shape=[16, 16, 32], transposed=True, warps_per_cta=[1, NW]
+    )
+    gate_a: gl.constexpr = gl.DotOperandLayout(0, gate_mma, k_width=8)
+    gate_b: gl.constexpr = gl.DotOperandLayout(1, gate_mma, k_width=8)
     # [NB, D] per-band rows, with the bands in each thread.
     band_layout: gl.constexpr = gl.BlockedLayout([NB, 1], [1, 64], [1, NW], [1, 0])
 
@@ -431,6 +458,39 @@ def gluon_kda_paged_prefill_prepare_gfx950(
     row = _band_index(NB, 0, mf) * BC + _band_index(BC, 1, mf)
     tile_offsets = row * (H * D) + _band_index(D, 2, mf)
     tile_mask = row < rows_left
+    if PROJECT_GATE:
+        # Start the gate projection's loads before the convolution. The f_a
+        # rows every warp reads wait in LDS when 16-byte copies can fetch them.
+        if F_A_ALIGNED:
+            rank_copy: gl.constexpr = _walk_copy_layout(BT, R, NW)
+            rank_row = gl.arange(0, BT, layout=gl.SliceLayout(1, rank_copy))[:, None]
+            low_rank_rows = gl.allocate_shared_memory(
+                q.dtype.element_ty, [BT, R], _walk_ring_layout(BT, R, 8)
+            )
+            cdna4.async_copy.buffer_load_to_shared(
+                low_rank_rows,
+                f_a + (begin + token0).to(gl.int64) * f_a_stride,
+                rank_row * f_a_stride
+                + gl.arange(0, R, layout=gl.SliceLayout(0, rank_copy))[None, :],
+                mask=rank_row < rows_left,
+                other=0.0,
+            )
+            cdna4.async_copy.commit_group()
+        else:
+            rank_row = gl.arange(0, BT, layout=gl.SliceLayout(1, gate_a))[:, None]
+            low_rank = cdna4.buffer_load(
+                f_a + (begin + token0).to(gl.int64) * f_a_stride,
+                rank_row * f_a_stride
+                + gl.arange(0, R, layout=gl.SliceLayout(0, gate_a))[None, :],
+                mask=rank_row < rows_left,
+                other=0.0,
+            )
+        up = gl.load(
+            f_b
+            + head * (D * R)
+            + gl.arange(0, D, layout=gl.SliceLayout(0, gate_b))[None, :] * R
+            + gl.arange(0, R, layout=gl.SliceLayout(1, gate_b))[:, None]
+        )
     if CONV:
         conv_block = gl.load(conv_blocks + sequence).to(gl.int64)
         history = gl.load(conv_history + sequence).to(gl.int1) & (conv_block >= 0)
@@ -501,12 +561,24 @@ def gluon_kda_paged_prefill_prepare_gfx950(
         )
     g_row = _band_index(NB, 0, bf) * BC + _band_index(BC, 1, bf)
     g_mask = g_row < rows_left
-    gate = cdna4.buffer_load(
-        raw_g + tile_base,
-        g_row * (H * D) + _band_index(D, 2, bf),
-        mask=g_mask,
-        other=0.0,
-    ).to(gl.float32)
+    if PROJECT_GATE:
+        # raw g = f_a f_b^T for this head's channels, rounded to the
+        # activation dtype as the separate projection rounds it. Each warp
+        # projects all BT rows onto its D / NW channels, so it reads only its
+        # own rows of f_b.
+        if F_A_ALIGNED:
+            cdna4.async_copy.wait_group(0)
+            low_rank = low_rank_rows.load(gate_a)
+        gate = cdna4.mfma(low_rank, up, gl.zeros([BT, D], gl.float32, gate_mma))
+        gate = gl.reshape(gate.to(q.dtype.element_ty), [NB, BC, D])
+        gate = gl.convert_layout(gate, bf).to(gl.float32)
+    else:
+        gate = cdna4.buffer_load(
+            raw_g + tile_base,
+            g_row * (H * D) + _band_index(D, 2, bf),
+            mask=g_mask,
+            other=0.0,
+        ).to(gl.float32)
     bias = gl.load(
         dt_bias
         + head * D
@@ -1464,7 +1536,7 @@ def launch_gluon_kda_paged_prefill_gfx950(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
-    g_raw: torch.Tensor,
+    g_raw: torch.Tensor | None,
     beta_logits: torch.Tensor,
     A_log: torch.Tensor,
     dt_bias: torch.Tensor,
@@ -1477,6 +1549,7 @@ def launch_gluon_kda_paged_prefill_gfx950(
     checkpoints: PrefillCheckpoints | None,
     warm_variants: bool = False,
     conv: PrefillConv | None = None,
+    gate_projection: PrefillGateProjection | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run chunk-parallel KDA prefill on packed GFX950 inputs.
 
@@ -1484,7 +1557,8 @@ def launch_gluon_kda_paged_prefill_gfx950(
         q: Packed queries with shape ``[1,T,H,K]``.
         k: Packed keys with shape ``[1,T,H,K]``.
         v: Packed values with shape ``[1,T,H,V]``.
-        g_raw: Raw per-key-channel gates with shape ``[1,T,H,K]``.
+        g_raw: Raw per-key-channel gates with shape ``[1,T,H,K]``, or None
+            with ``gate_projection``.
         beta_logits: Raw delta coefficients with shape ``[1,T,H]``; rows may
             be strided.
         A_log: Per-head log decay with shape ``[H]``.
@@ -1507,16 +1581,22 @@ def launch_gluon_kda_paged_prefill_gfx950(
             channels ``0``, ``H*K`` and ``2*H*K``. The windows are updated as
             the rows convolution updates them; its outputs are the same up to
             rounding, since the taps here accumulate unrounded in FP32.
+        gate_projection: The low-rank projection whose output is the raw
+            gate, which the prepare kernel then forms itself; exactly one of
+            ``g_raw`` and ``gate_projection`` is given.
 
     Returns:
         The packed output ``[1,T,H,V]`` and final state ``[N,H,V,K]``.
     """
-    tensors = (q, k, v, g_raw, beta_logits, A_log, dt_bias, initial_state)
+    if (g_raw is None) == (gate_projection is None):
+        raise ValueError("pass exactly one of g_raw and gate_projection")
+    gate_inputs = (g_raw,) if gate_projection is None else tuple(gate_projection)
+    tensors = (q, k, v, *gate_inputs, beta_logits, A_log, dt_bias, initial_state)
     if not all(tensor.is_cuda for tensor in tensors):
         raise ValueError("gfx950 Gluon KDA prefill requires GPU tensors")
     if q.ndim != 4 or q.shape[0] != 1:
         raise ValueError("gfx950 Gluon KDA prefill requires packed [1,T,H,K] inputs")
-    if q.shape != k.shape or q.shape != g_raw.shape:
+    if q.shape != k.shape or (g_raw is not None and q.shape != g_raw.shape):
         raise ValueError("q, k, and raw_g must have identical shapes")
     if v.ndim != 4 or v.shape[:3] != q.shape[:3]:
         raise ValueError("v must match q through the head dimension")
@@ -1543,7 +1623,33 @@ def launch_gluon_kda_paged_prefill_gfx950(
             *conv.weight.stride(),
             *conv.states.stride(),
         )
-    g_raw = g_raw[0].contiguous()
+    if gate_projection is None:
+        g_raw = g_raw[0].contiguous()
+        gate_args = (g_raw, g_raw, 0)
+        gate_rank = 1
+        f_a_aligned = False
+    else:
+        f_a, f_b = gate_projection
+        gate_rank = f_a.shape[-1]
+        if (
+            f_a.ndim != 2
+            or f_a.shape[0] != q.shape[0]
+            or f_a.stride(1) != 1
+            or f_b.shape != (heads * key_dim, gate_rank)
+            or not f_b.is_contiguous()
+            or f_a.dtype != q.dtype
+            or f_b.dtype != q.dtype
+            or gate_rank not in (64, 128)
+        ):
+            raise ValueError(
+                "gate projection needs [T, R] f_a rows with unit column stride "
+                "and a contiguous [H*K, R] f_b in the inputs' dtype, R 64 or 128"
+            )
+        g_raw = f_a
+        gate_args = (f_a, f_b, f_a.stride(0))
+        # Rows the compiler can prove 16-byte aligned (a stride specialized as
+        # a multiple of 16 elements) copy straight into LDS.
+        f_a_aligned = f_a.stride(0) % 16 == 0 and f_a.data_ptr() % 16 == 0
     beta_logits = beta_logits[0]
     if beta_logits.stride(-1) != 1:
         beta_logits = beta_logits.contiguous()
@@ -1612,6 +1718,7 @@ def launch_gluon_kda_paged_prefill_gfx950(
         num_sequences,
         beta_logits.stride(0),
         *conv_args,
+        *gate_args,
         key_dim**-0.5,
         H=heads,
         D=key_dim,
@@ -1622,7 +1729,12 @@ def launch_gluon_kda_paged_prefill_gfx950(
         LOWER_BOUND=0.0 if lower_bound is None else lower_bound,
         CONV=conv is not None,
         CONV_WIDTH=1 if conv is None else conv.weight.shape[1],
+        PROJECT_GATE=gate_projection is not None,
+        R=gate_rank,
+        F_A_ALIGNED=f_a_aligned,
         num_warps=_PREPARE_WARPS,
+        # Two programs share a CU: one hides the other's dependency stalls.
+        waves_per_eu=2,
         # Hoisting the conv's loads, max-ilp would need over 256 VGPRs.
         # Without the conv, max-ilp also exceeds them, halving occupancy;
         # iterative-ilp stays within them.
@@ -1910,5 +2022,6 @@ __all__ = [
     "PrefillCapacity",
     "PrefillCheckpoints",
     "PrefillConv",
+    "PrefillGateProjection",
     "launch_gluon_kda_paged_prefill_gfx950",
 ]
