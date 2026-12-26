@@ -794,11 +794,13 @@ class RuntimeStates:
             window,
             slots,
             self.future_input_map,
-            self.spec_candidates_ready if proposed else None,
+            self.spec_candidates_ready if proposed and window.is_cuda else None,
             self.draft_sample_ids if proposed and self.point_proposals else None,
             self.vocab_size,
             bound_draws=not self.point_proposals,
         )
+        if proposed and not window.is_cuda:
+            self.mark_spec_candidates_drafted(slots)
 
     def mark_spec_candidates_drafted(self, req_pool_indices: torch.Tensor) -> None:
         """The drafter wrote these slots' next-step rows: their candidates are real.

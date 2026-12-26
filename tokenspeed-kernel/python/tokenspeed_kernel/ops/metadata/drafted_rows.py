@@ -91,8 +91,6 @@ def commit_drafted_rows(
         raise ValueError("drafted rows must be [n, width] for a [slots, width] map")
     if slots.shape != ids.shape[:1] or rows.dtype != torch.int32:
         raise ValueError("drafted rows need one slot a row and an int32 map")
-    if ids.stride(1) != 1 or rows.stride(1) != 1:
-        raise ValueError("drafted rows need unit column strides")
     if ready is not None and ready.dtype != torch.bool:
         raise ValueError("drafted rows need a bool ready")
     if samples is not None and (
@@ -112,6 +110,8 @@ def commit_drafted_rows(
         if ready is not None:
             ready.index_fill_(0, slots, True)
         return
+    if ids.stride(1) != 1 or rows.stride(1) != 1:
+        raise ValueError("drafted rows need unit column strides")
     if ids.shape[0]:
         _commit_drafted_rows_kernel[(ids.shape[0],)](
             ids,
