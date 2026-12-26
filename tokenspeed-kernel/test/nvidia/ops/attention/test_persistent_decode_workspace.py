@@ -43,6 +43,8 @@ def _decode(batch, *, enable_pdl):
     state = torch.zeros(batch, 32, 128, 128, device="cuda", dtype=torch.float32)
     indices = torch.arange(batch, device="cuda", dtype=torch.int32)
     out, _ = gated_delta_rule_decode_pretranspose(
+        # Auto dispatch may skip FlashInfer's cached pretranspose indices.
+        backend="flashinfer",
         enable_pdl=enable_pdl,
         q=q,
         k=k,

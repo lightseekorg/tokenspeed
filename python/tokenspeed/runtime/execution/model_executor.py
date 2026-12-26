@@ -703,6 +703,24 @@ class ModelExecutorConfig:
         )
 
 
+def _create_decode_inputs(
+    saver: TorchMemorySaverAdapter,
+    buffers: InputBuffers,
+    *,
+    model_is_mrope: bool,
+    draft_uses_mrope: bool,
+) -> tuple[torch.Tensor, MultimodalRuntime]:
+    with saver.named_region("executor_inputs"):
+        sentinel = torch.tensor(-1, device=buffers.device, dtype=torch.int64)
+        runtime = MultimodalRuntime(
+            model_is_mrope=model_is_mrope,
+            input_buffers=buffers,
+            device=buffers.device,
+            draft_uses_mrope=draft_uses_mrope,
+        )
+    return sentinel, runtime
+
+
 class ModelExecutor:
     """
     Orchestrates model forward execution.
@@ -1024,17 +1042,12 @@ class ModelExecutor:
         # per-round batch lines have their own counter on the control plane.
         self.log_step = 0
         self._prev_decode_bs: int = 0
-        with self.memory_saver_adapter.named_region("executor_inputs"):
-            self._sentinel_neg1 = torch.tensor(
-                -1, device=self.device, dtype=torch.int64
-            )
-            self.mm_runtime = MultimodalRuntime(
-                model_is_mrope=config.model_is_mrope,
-                input_buffers=self.input_buffers,
-                device=self.device,
-                draft_uses_mrope=self.drafter is not None
-                and self.drafter.draft_uses_mrope,
-            )
+        self._sentinel_neg1, self.mm_runtime = _create_decode_inputs(
+            self.memory_saver_adapter,
+            self.input_buffers,
+            model_is_mrope=config.model_is_mrope,
+            draft_uses_mrope=self.drafter is not None and self.drafter.draft_uses_mrope,
+        )
 
         logger.info("ModelExecutor initialized")
 
