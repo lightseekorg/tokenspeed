@@ -160,6 +160,16 @@ Qwen3.8-Flash-Next decode batches.
   tile the prologue and the store add 16% to the loop, and partial rounds
   of workgroups the rest. hipBLASLt sits at the same place (0.97-1.03x at
   4096-16384 rows of in_proj, QKV, PLE KV and MTP fc).
+- `launch_gluon_mm_a16w16_prefill_wait_rows_gfx950` runs the prefill tile
+  over activation rows that land while it runs (a gather's rows, for
+  instance). The rows split into equal source ranges, each tiled by 256 rows
+  from its first row; a tile is read only once its int32 ready counter
+  reaches the call's target (wrapping counts). Persistent programs, a
+  multiple of eight that the caller sizes to leave the producer CUs (each
+  program holds a whole CU), take tile `c` of every source before tile
+  `c + 1`, `GROUP_SIZE_M` row tiles at a time over all column tiles, each
+  round's consecutive work on one XCD. Every tile reduces K as the full
+  GEMM's does, so the bits match it.
 - The decode kernel takes contiguous inputs with `2 <= M <= 512` and writes BF16
   or FP32 (the MoE router). It runs only `(N, K)` and M buckets
   (`4, 8, 16, 32, 64, 128, 256, 512`) with a config: a measured one in
