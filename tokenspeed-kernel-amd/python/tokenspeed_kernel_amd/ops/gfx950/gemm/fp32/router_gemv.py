@@ -192,18 +192,16 @@ def _tile_layout(block_m: int, block_n: int, waves: int):
 
 
 @gluon.constexpr_function
-def _x_load_layout(waves: int, k_chunk: int):
+def _x_load_layout(waves: int, lanes_k: int):
     # [wave, row, K]: lanes run along K, four values (16 bytes) per lane.
-    lanes_k = min(64, k_chunk // 4)
     return gl.BlockedLayout(
         [1, 1, 4], [1, 64 // lanes_k, lanes_k], [waves, 1, 1], [2, 1, 0]
     )
 
 
 @gluon.constexpr_function
-def _w_load_layout(waves: int, k_chunk: int):
+def _w_load_layout(waves: int, lanes_k: int):
     # [wave, K, output]: lanes run along K, four values (16 bytes) per lane.
-    lanes_k = min(64, k_chunk // 4)
     return gl.BlockedLayout(
         [1, 4, 1], [1, lanes_k, 64 // lanes_k], [waves, 1, 1], [1, 2, 0]
     )
@@ -260,10 +258,16 @@ def gluon_fp32_router_gemv_splitk_gfx950(
     dot_x: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=mfma, k_width=4)
     dot_w: gl.constexpr = gl.DotOperandLayout(operand_index=1, parent=mfma, k_width=4)
 
-    # Loads run along K so a wave reads whole contiguous rows; the MFMA
-    # operand layouts would scatter them over many short reads.
-    x_layout: gl.constexpr = _x_load_layout(WAVES, K_CHUNK)
-    w_layout: gl.constexpr = _w_load_layout(WAVES, K_CHUNK)
+    # Load along K because the MFMA operand layouts scatter rows into short
+    # reads. With 16 lanes per row, one wave reads four rows of 64 FP32 values.
+    # On MI355X this beat 64 lanes per row with cold 8192 x 256 weights at
+    # 9, 17, 32, 40 and 64 rows standalone and 8 to 64 rows in steps of 8
+    # alongside the 512-column projection.
+    LANES_K: gl.constexpr = (
+        16 if N == 256 and K == 8192 and K_CHUNK == 256 else min(64, K_CHUNK // 4)
+    )
+    x_layout: gl.constexpr = _x_load_layout(WAVES, LANES_K)
+    w_layout: gl.constexpr = _w_load_layout(WAVES, LANES_K)
     # The scalar offset (soffset) of the x loads below starts them at this
     # tile's first row, so their per-lane offsets stay within a tile.
     x_rows = buffer.make_buffer_descriptor(x_ptr, M * K * 4)
@@ -289,9 +293,9 @@ def gluon_fp32_router_gemv_splitk_gfx950(
         + (split * WAVES + ww[:, None, None]) * K_WAVE
         + wk[None, :, None]
     )
-    # Issue every load before any MFMA, chunk by chunk, so the first MFMAs
-    # wait only for the first chunk; loads return in issue order. Each weight
-    # element is read once per call, so its loads are non-temporal (NT).
+    # Issue loads in chunk order so the first MFMAs need only wait for
+    # the first chunk. Stream the weights because each program reads its
+    # slice once. Only other row tiles can reuse it. Column tiles share x.
     x0 = buffer.load(x_rows, x_offs, soffset=m0 * K)
     w0 = buffer.load(w_rows, w_offs, cache_policy=_STREAM)
     if CHUNKS > 1:
