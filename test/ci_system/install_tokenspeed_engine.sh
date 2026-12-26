@@ -27,12 +27,12 @@ set -euo pipefail
 
 WORKSPACE=${WORKSPACE:-$(pwd)}
 PYTHON=${PYTHON:-python3}
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # The workspace's minimum Rust (`rust-version` in tokenspeed-engine/Cargo.toml).
 if ! command -v cargo > /dev/null 2>&1; then
     if [ ! -x "${HOME}/.cargo/bin/cargo" ]; then
-        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
-            sh -s -- -y --profile minimal --default-toolchain stable
+        bash "${SCRIPT_DIR}/install_rustup.sh" --default-toolchain stable
     fi
     # Select the minimal toolchain so rustup won't fetch rustfmt and clippy for
     # the wheel. Also do this when reusing an earlier install, because the wheel
@@ -43,7 +43,6 @@ if ! command -v cargo > /dev/null 2>&1; then
 fi
 cargo --version
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/package_cache.sh"
 configure_package_cache
 "${PYTHON}" "${SCRIPT_DIR}/engine_cache.py" --workspace "${WORKSPACE}"
