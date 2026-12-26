@@ -32,6 +32,7 @@ import torch
 # do not install.
 pytest.importorskip("tokenspeed_kernel_amd")
 
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (  # noqa: E402
     draft_context,
     draft_head,
@@ -207,16 +208,32 @@ def test_draft_layer_reports_its_rows_and_the_weight_bytes_it_reads(rows, last):
         "PLAN": plan.key,
         "x": _meta(rows, 8192),
         "in_gain": _meta(1024, dtype=torch.float32),
-        "a_coef": _meta(2048, 8192),
+        "a_coef": _meta(256, 8192),
         "qkv_w": _meta(1280, 8192),
         "o_w": _meta(8192, 1024),
         "post_gain": _meta(1024, dtype=torch.float32),
-        "m_coef": _meta(2048, 8192),
+        "m_coef": _meta(256, 8192),
         "gu_w": _meta(7168, 8192),
         "down_w": _meta(8192, 3584),
     }
     metadata = fn.launch_metadata((plan.grid,), _kernel(fn), args)
     assert metadata == {
         "name": f"gluon_muse_spark_draft_layer_gfx950 (rows={rows})",
-        "bytes": ((2048 + 1280 + 2048 + 7168) * 8192 + 8192 * (1024 + 3584)) * BF16,
+        "bytes": ((256 + 1280 + 256 + 7168) * 8192 + 8192 * (1024 + 3584)) * BF16,
     }
+
+
+@pytest.mark.parametrize("last", [False, True])
+@pytest.mark.parametrize("rows", [8, 16])
+@pytest.mark.parametrize("projection,reduction", [("acoef", "isum1"), ("coef", "sum1")])
+def test_draft_layer_coefficient_ctas_are_free_of_sum(
+    rows, last, projection, reduction
+):
+    """Each projection can wait for the norm without blocking its producer."""
+    plan = draft_layer.layer_plan(rows, last)
+    hosts = [
+        {(plan.stage(name).base + i) % plan.grid for i in range(plan.stage(name).tasks)}
+        for name in (projection, reduction)
+    ]
+    assert hosts[0].isdisjoint(hosts[1])
+    assert not schedule.share_ctas(plan.key, projection, reduction)

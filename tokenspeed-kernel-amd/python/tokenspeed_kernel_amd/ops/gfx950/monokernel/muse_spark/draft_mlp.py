@@ -44,16 +44,18 @@ norm, as in ``attn_tail``:
     1e-5) w)`` over all 8192 columns, put as BF16 into every rank's ``hin``
     (the MLP input, which the projections read whole).
 
-* coef, 256 tasks: the MLP convolution's coefficients ``h W_kp^T`` (2048 =
-  side x tap x 512 groups; the projection is replicated, 32 MiB): 128 groups
-  of 16 output rows x 2 K parts of 4096, 128 KiB of weight a task, FP32
-  partials into ``cpart``. The convolutions add a coefficient's two partials
-  and round to BF16 themselves (:func:`coefficient`): no reduce stage.
+* coef, 32 tasks: the rank's eighth of the MLP convolution's coefficients
+  ``h W_kp^T`` (2048 = side x tap x 512 groups; the ranks share the
+  projection's 32 MiB): 16 groups of 16 output rows x 2 K parts of 4096,
+  128 KiB of weight a task, FP32 partials into every rank's ``cpart``. The
+  convolutions add a coefficient's two partials and round to BF16 themselves
+  (:func:`coefficients`): no reduce stage.
 * conv0, 64 tasks of 128 channels: the convolution before the MLP,
   ``(base0 + delta0) h[t] + (base1 + delta1) h[t - 1]`` within each block of
   8 rows, rounded once to BF16, into ``hc``.
 * gu, 896 tasks in rounds: gate/up (3584 + 3584 rows a rank, 112 MiB) in 56
-  groups of 128 rows x 16 K parts of 512, FP32 partials into ``gpart``.
+  groups of 128 rows x 16 K parts of 512. Each task writes FP32 words
+  into ``gpart`` and raises its own ``gflag`` for all token rows.
 * act, 112 tasks of 32 dimensions: the K parts' sums rounded to BF16, then
   ``silu(g) u`` rounded to BF16, into ``act``.
 * down, 448 tasks in rounds: down (8192 x 3584, 56 MiB) in 64 groups of 128
@@ -72,6 +74,7 @@ from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import bf16, mx, schedule, trace
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import puts
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.dims import (
     DRAFT_BLOCK,
     HIDDEN,
@@ -104,6 +107,8 @@ COEFS = gl.constexpr(4 * GROUPS)  # side x tap x group of the MLP convolution
 COEF_KS = gl.constexpr(4096)  # K values of a coef task
 COEF_KPARTS = gl.constexpr(HIDDEN // COEF_KS)  # 2
 COEF_ROWS = gl.constexpr(16)  # output rows of a coef task
+OWNED_COEFS = gl.constexpr(COEFS // WORLD)  # coefficients a rank computes
+COEF_TASKS = gl.constexpr(COEF_KPARTS * OWNED_COEFS // COEF_ROWS)  # 32
 BLOCK = DRAFT_BLOCK  # the convolution's span
 CONV_COLS = gl.constexpr(128)
 CONV_TASKS = gl.constexpr(HIDDEN // CONV_COLS)  # 64
@@ -112,12 +117,12 @@ ACT_TASKS = gl.constexpr(INTER // ACT_COLS)  # 112
 FIN_TASKS = gl.constexpr(256)
 FIN_COLS = gl.constexpr(HIDDEN // FIN_TASKS)  # 32
 
-PEERS = ("red", "ss", "hin")
+PEERS = ("red", "ss", "hin", "cpart")
 
 
 def regions() -> tuple[tuple[str, int], ...]:
     """The MLP half's regions as (name, int64 pairs): red, ss, hin, cpart, hc,
-    gpart, act, dpart."""
+    gpart, gflag, act, dpart."""
     world, owned, tasks = int(WORLD), int(OWNED), int(SUM_TASKS)
     return (
         ("red", world * owned // 2),  # BF16 pairs [source rank][owned column]
@@ -125,7 +130,8 @@ def regions() -> tuple[tuple[str, int], ...]:
         ("hin", int(HIDDEN) // 2),  # BF16 pairs of the whole MLP input
         ("cpart", int(COEF_KPARTS) * int(COEFS)),  # FP32 [K part][coefficient]
         ("hc", int(HIDDEN) // 2),  # BF16 pairs of the convolved MLP input
-        ("gpart", int(GU_KPARTS) * int(GU)),  # FP32 [K part][gate, up row]
+        ("gpart", int(GU_KPARTS) * int(GU) // 2),  # FP32 words
+        ("gflag", int(GU_KPARTS) * int(GU) // int(GU_ROWS)),
         ("act", int(INTER) // 2),  # BF16 pairs of silu(g) u
         ("dpart", int(DOWN_KPARTS) * int(HIDDEN)),  # FP32 [K part][column]
     )
@@ -142,7 +148,7 @@ def stages(bases: dict[str, int], rows: int) -> tuple[Stage, ...]:
         Stage("norm", tasks, tail, reads=("ss",), writes=("hin",)),
         Stage(
             "coef",
-            int(COEF_KPARTS) * int(COEFS) // int(COEF_ROWS),
+            int(COEF_TASKS),
             coef,
             reads=("hin",),
             writes=("cpart",),
@@ -153,9 +159,9 @@ def stages(bases: dict[str, int], rows: int) -> tuple[Stage, ...]:
             int(GU_KPARTS) * int(GU) // int(GU_ROWS),
             gu,
             reads=("hc",),
-            writes=("gpart",),
+            writes=("gpart", "gflag"),
         ),
-        Stage("act", int(ACT_TASKS), act, reads=("gpart",), writes=("act",)),
+        Stage("act", int(ACT_TASKS), act, reads=("gpart", "gflag"), writes=("act",)),
         Stage(
             "down",
             int(DOWN_KPARTS) * int(HIDDEN) // int(DOWN_ROWS),
@@ -433,7 +439,8 @@ def proj_compute(
 ):
     """Task ``task`` of a projection from its weight tiles (:func:`proj_issue`)
     and input rows (:func:`proj_poll`): every row's FP32 partial into
-    ``DST [K part][N]``."""
+    ``DST [K part][N]``, as tagged pairs. ``gpart`` holds plain words
+    instead, with one ``gflag`` a task for all rows."""
     R: gl.constexpr = schedule.rows(mb.plan)
     KP: gl.constexpr = K // KS
     kpart = task % KP
@@ -445,8 +452,15 @@ def proj_compute(
     out = gl.convert_layout(out, bl)
     r = gl.arange(0, RP, gl.SliceLayout(1, bl))[:, None]
     n = gl.arange(0, NR, gl.SliceLayout(0, bl))[None, :]
-    at = mb.row_offset(r) + kpart * N + group * NR + n
-    mb.put(DST, at, out.to(gl.int32, bitcast=True), mask=(r < R) & (n >= 0))
+    if DST == "gpart":
+        # One flag covers this task's NR columns of this K part in every
+        # row. Later rounds on the same CTA have distinct task numbers.
+        at = 2 * mb.row_offset(r) + kpart * N + group * NR + n
+        mb.store_words(DST, at, out, mask=(r < R) & (n >= 0))
+        mb.raise_flag("gflag", task)
+    else:
+        at = mb.row_offset(r) + kpart * N + group * NR + n
+        mb.put(DST, at, out.to(gl.int32, bitcast=True), mask=(r < R) & (n >= 0))
     mb.stamp(STAGE, trace.END)
 
 
@@ -470,6 +484,54 @@ def proj_task(
     proj_compute(mb, task, tiles, x_smem, DST, N, K, NR, KS, STAGE)
 
 
+@gluon.jit
+def coef_issue(task, w):
+    """Issue the weight loads of coefficient task ``task`` (as
+    :func:`proj_issue`).
+
+    Args:
+        w: BF16 ``[OWNED_COEFS, 8192]`` in ``weights.bf16_tiles`` order: rows
+            ``OWNED_COEFS RANK ..`` of the projection.
+    """
+    return proj_issue(task, w, HIDDEN, COEF_ROWS, COEF_KS)
+
+
+@gluon.jit
+def coef_task(
+    mb,
+    task,
+    tiles,
+    SRC: gl.constexpr,
+    DST: gl.constexpr,
+    RANK: gl.constexpr,
+    STAGE: gl.constexpr,
+):
+    """A coefficient task: as :func:`proj_task`, for the rank's
+    ``OWNED_COEFS`` rows of a coefficient projection, its partials put into
+    every rank's ``DST [K part][COEFS]``. ``tiles``: from
+    :func:`coef_issue`."""
+    R: gl.constexpr = schedule.rows(mb.plan)
+    x_smem = proj_poll(mb, task, SRC, HIDDEN, COEF_KS, STAGE)
+    out = bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R)  # FP32 [RP, COEF_ROWS]
+    gl.static_assert(out.shape[0] == R)  # 8 or 16 rows: no padding row to put
+    mb.stamp(STAGE, trace.COMPUTED)
+    # [row, rank, coefficient] with one element a lane: every pair goes out
+    # once, 2 ranks a lane at 8 rows.
+    RP: gl.constexpr = out.shape[0]
+    nw: gl.constexpr = gl.num_warps()
+    ll: gl.constexpr = gl.BlockedLayout([1, 1, 1], [1, 4, 16], [nw, 1, 1], [2, 1, 0])
+    word = gl.convert_layout(out.to(gl.int32, bitcast=True), gl.SliceLayout(1, ll))
+    r = gl.arange(0, RP, gl.SliceLayout(1, gl.SliceLayout(2, ll)))[:, None, None]
+    p = gl.arange(0, WORLD, gl.SliceLayout(0, gl.SliceLayout(2, ll)))[None, :, None]
+    n = gl.arange(0, COEF_ROWS, gl.SliceLayout(0, gl.SliceLayout(1, ll)))[None, None, :]
+    first = RANK * OWNED_COEFS + (task // COEF_KPARTS) * COEF_ROWS
+    at = mb.row_offset(r) + (task % COEF_KPARTS) * COEFS + first + n + 0 * p
+    puts.put_ptrs(
+        mb, puts.peer_ptrs(mb, DST, p + 0 * at, at), word[:, None, :] + 0 * at
+    )
+    mb.stamp(STAGE, trace.END)
+
+
 @gluon.constexpr_function
 def kq_layout(KP, Q, num_warps):
     """A ``[rows, KP, Q]`` layout: lanes across the ``Q`` values first, then
@@ -483,16 +545,17 @@ def kq_layout(KP, Q, num_warps):
 
 
 @gluon.jit
-def coefficient(mb, row, index, CPART: gl.constexpr):
-    """BF16-rounded convolution coefficient ``index`` (side x tap x group) of
-    row ``row``: the sum of coef's two K parts, rounded as the regular path's
-    GEMV output is. Polls ``CPART``."""
-    lo, hi = mb.poll_many(
-        (CPART, CPART),
-        (mb.row_offset(row) + index, mb.row_offset(row) + COEFS + index),
+def coefficients(mb, row, index, CPART: gl.constexpr):
+    """Read the two taps of a convolution group in one poll. Each tap
+    sums its two K parts before rounding to BF16, as in the regular GEMV."""
+    a = mb.row_offset(row) + index
+    b = a + GROUPS
+    a0, a1, b0, b1 = mb.poll_many(
+        (CPART, CPART, CPART, CPART), (a, a + COEFS, b, b + COEFS)
     )
-    total = lo.to(gl.float32, bitcast=True) + hi.to(gl.float32, bitcast=True)
-    return total.to(gl.bfloat16).to(gl.float32)
+    t0 = a0.to(gl.float32, bitcast=True) + a1.to(gl.float32, bitcast=True)
+    t1 = b0.to(gl.float32, bitcast=True) + b1.to(gl.float32, bitcast=True)
+    return t0.to(gl.bfloat16).to(gl.float32), t1.to(gl.bfloat16).to(gl.float32)
 
 
 @gluon.jit
@@ -524,12 +587,12 @@ def conv0_stage(
     rc = gl.minimum(r, R - 1)
     rp = gl.maximum(rc - 1, 0)
     g = c // GROUP_SIZE  # both halves share a group
-    h_w, hp_w = mb.poll_many(
-        (HIN, HIN), (mb.row_offset(rc) + c // 2, mb.row_offset(rp) + c // 2)
-    )
+    # Each task holds all rows for its channels. Reuse the previous
+    # row for tap 1, masked below at each request's first row.
+    h_w = mb.poll(HIN, mb.row_offset(rc) + c // 2)
+    hp_w = gl.gather(h_w, rp + 0 * c, axis=0)
     # Side 0's coefficients: tap 0 at g, tap 1 at GROUPS + g.
-    d0 = coefficient(mb, rc, g, CPART)
-    d1 = coefficient(mb, rc, GROUPS + g, CPART)
+    d0, d1 = coefficients(mb, rc, g, CPART)
     mb.stamp(STAGE, trace.READY)
     live = (rc % BLOCK) >= 1  # tap 1 stays within the row's block
     h_lo = mx.bf16_half(h_w, 0)
@@ -560,10 +623,18 @@ def act_stage(mb, task, STAGE: gl.constexpr):
     q = gl.arange(0, ACT_COLS // 2, gl.SliceLayout(0, gl.SliceLayout(1, ll)))[
         None, None, :
     ]
-    at = mb.row_offset(gl.minimum(r, R - 1)) + k * GU + task * ACT_COLS + 2 * q
-    g_lo, g_hi, u_lo, u_hi = mb.poll_many(
-        ("gpart", "gpart", "gpart", "gpart"), (at, at + 1, at + INTER, at + INTER + 1)
-    )
+    # Each 32-column tile is inside one gate group and the matching up
+    # group. Wait for every K part of both groups before reading any row.
+    gl.static_assert(GU_ROWS % ACT_COLS == 0)
+    idx = gl.arange(0, 2 * GU_KPARTS, gl.BlockedLayout([1], [64], [nw], [0]))
+    at_group = task * ACT_COLS // GU_ROWS + (idx // GU_KPARTS) * (INTER // GU_ROWS)
+    mb.poll_flags("gflag", at_group * GU_KPARTS + idx % GU_KPARTS)
+    gl.barrier()
+    at = 2 * mb.row_offset(gl.minimum(r, R - 1)) + k * GU + task * ACT_COLS + 2 * q
+    g_lo = mb.load_words("gpart", at)
+    g_hi = mb.load_words("gpart", at + 1)
+    u_lo = mb.load_words("gpart", at + INTER)
+    u_hi = mb.load_words("gpart", at + INTER + 1)
     mb.stamp(STAGE, trace.READY)
     # The regular path's GEMV rounds gate and up to BF16 before silu * mul.
     lo_g = (
@@ -637,8 +708,7 @@ def _fin_values(
     rc2 = gl.minimum(r2, R - 1)
     g2 = c2 // GROUP_SIZE
     # Side 1's coefficients: tap 0 at 2 GROUPS + g, tap 1 at 3 GROUPS + g.
-    t0 = coefficient(mb, rc2, 2 * GROUPS + g2, CPART)
-    t1 = coefficient(mb, rc2, 3 * GROUPS + g2, CPART)
+    t0, t1 = coefficients(mb, rc2, 2 * GROUPS + g2, CPART)
     cur_w, prev_w = mb.poll_many(
         (SRC, SRC), (mb.row_offset(rc) + col, mb.row_offset(rp) + col)
     )
