@@ -1067,6 +1067,89 @@ def test_retained_gfx950_split_verify(case):
     )
 
 
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 closed-form verify")
+def test_retained_gfx950_chunk_verify_selection():
+    assert DECODE._kda_chunk_verify(24, 6, False, 16, -5.0, True)
+    assert not DECODE._kda_chunk_verify(23, 6, False, 16, -5.0, True)
+    assert not DECODE._kda_chunk_verify(24, 6, False, 16, None, True)
+    assert not DECODE._kda_chunk_verify(24, 8, False, 16, -7.0, True)
+    assert not DECODE._kda_chunk_verify(24, 6, True, 16, -5.0, True)
+    assert not DECODE._kda_chunk_verify(24, 6, False, 16, -5.0, False)
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 closed-form verify")
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            dict(capacity=16, width=6, initial_length=4, accepted_rounds=(3, 6)),
+            id="six_tokens",
+        ),
+        pytest.param(
+            dict(
+                capacity=16,
+                width=8,
+                initial_length=2,
+                accepted_rounds=(8,),
+                lengths=[8, 3, 1],
+                cross_page=True,
+                null_row=True,
+                output_norm=True,
+            ),
+            id="null_row_norm",
+        ),
+        pytest.param(
+            dict(
+                capacity=32,
+                width=6,
+                initial_length=26,
+                accepted_rounds=(3, 2),
+                lengths=[6, 6],
+            ),
+            id="every_record",
+        ),
+        pytest.param(
+            dict(
+                capacity=8,
+                width=4,
+                initial_length=2,
+                accepted_rounds=(2, 4),
+                state_dtype=torch.bfloat16,
+                output_norm=True,
+            ),
+            id="bf16_state",
+        ),
+        pytest.param(
+            dict(
+                capacity=16,
+                width=6,
+                initial_length=2,
+                accepted_rounds=(1, 1),
+                graph=True,
+            ),
+            id="graph",
+        ),
+    ],
+)
+def test_retained_gfx950_chunk_verify(case, monkeypatch):
+    """The closed-form window matches the sequential reference to FP32
+    rounding, with and without the fused output norm."""
+    monkeypatch.setattr(DECODE, "_CHUNK_VERIFY_MIN_BATCH", 1)
+    lengths = case.get("lengths", [case["width"]])
+    assert DECODE._kda_chunk_verify(
+        len(lengths), case["width"], False, case["capacity"], -5.0, True
+    )
+    _case(
+        **{
+            "cross_page": False,
+            "strided": True,
+            "projected": True,
+            "lower_bound": -5.0,
+            **case,
+        }
+    )
+
+
 def _split_verify_inputs(batch, width, start, heads=2, capacity=16, pages=None):
     """Kimi-style verify operands: strided projection columns, a record arena
     with ``start`` accepted records per slot and V-major FP32 pages."""
@@ -1195,12 +1278,17 @@ def test_retained_gfx950_split_verify_reads_past_int32_offsets():
 
 
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 split verify")
-def test_retained_gfx950_split_verify_records_past_int32_offsets():
+@pytest.mark.parametrize("chunked", [False, True], ids=["split", "chunk"])
+def test_retained_gfx950_split_verify_records_past_int32_offsets(chunked, monkeypatch):
     """The last replayed record and the window's records lie beyond 2^31
     float elements in a record arena with a large position stride."""
     width, capacity = 4, 36
     start = capacity - width
-    assert DECODE._kda_split_verify(1, width, False, capacity, True)
+    if chunked:
+        monkeypatch.setattr(DECODE, "_CHUNK_VERIFY_MIN_BATCH", 1)
+        assert DECODE._kda_chunk_verify(1, width, False, capacity, -5.0, True)
+    else:
+        assert DECODE._kda_split_verify(1, width, False, capacity, True)
     inputs = _split_verify_inputs(1, width, start, heads=1, capacity=capacity)
     names = ("correction", "retained_key", "retained_decay")
     near = [inputs[name] for name in names]

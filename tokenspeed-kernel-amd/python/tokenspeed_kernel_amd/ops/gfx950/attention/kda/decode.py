@@ -1301,6 +1301,11 @@ def _split_verify_launch_metadata(grid, kernel, args):
 
 
 @gluon.jit
+def _kda_multiply(a, b):
+    return a * b
+
+
+@gluon.jit
 def _kda_conv_weight_taps(
     conv_weights,
     first_channel,
@@ -1432,6 +1437,7 @@ def kda_retained_verify_split_program(
     TOKEN_WIDTH: gl.constexpr,
     VALUE_SPLITS: gl.constexpr,
     HEAD_LANES: gl.constexpr,
+    CHUNKED: gl.constexpr,
     MIXED_ROW_STRIDE,
     QKV_RING_SLOT_STRIDE,
     CONV_WEIGHT_ROW_STRIDE: gl.constexpr,
@@ -1496,8 +1502,17 @@ def kda_retained_verify_split_program(
     # sixteen lanes per row, also for the norms).
     KEYS_PER_LANE: gl.constexpr = 4 if HEAD_LANES else 8
     ROW_LANES: gl.constexpr = 8 if HEAD_LANES else 16
-    state_layout: gl.constexpr = gl.BlockedLayout(
-        [1, KEYS_PER_LANE], [64 // ROW_LANES, ROW_LANES], [WARPS, 1], [1, 0]
+    # CHUNKED holds the rows as the A operand of FP32 MFMAs instead: one
+    # 16-row tile per wave, four consecutive keys per lane.
+    window_mfma: gl.constexpr = gl.amd.AMDMFMALayout(
+        version=4, instr_shape=[16, 16, 4], transposed=True, warps_per_cta=[WARPS, 1]
+    )
+    state_layout: gl.constexpr = (
+        gl.DotOperandLayout(0, window_mfma, k_width=4)
+        if CHUNKED
+        else gl.BlockedLayout(
+            [1, KEYS_PER_LANE], [64 // ROW_LANES, ROW_LANES], [WARPS, 1], [1, 0]
+        )
     )
     NORM_KEYS_PER_LANE: gl.constexpr = 2 if HEAD_LANES else 8
     NORM_LANES: gl.constexpr = 64 if HEAD_LANES else 16
@@ -1832,71 +1847,196 @@ def kda_retained_verify_split_program(
     decay_smem = gl.allocate_shared_memory(gl.float32, [TOKEN_WIDTH, D], flat1)
     decay_smem.reinterpret(gl.float32, [TOKEN_WIDTH, D], flat2).store(decay_tile)
 
-    # Each record's rows load RECORD_PREFETCH records ahead of its update,
-    # outside the branches, so the reads overlap the updates. The explicit FMA rounds
-    # as the other verify kernels' record loops do.
-    pending = ()
-    for position in gl.static_range(RECORD_PREFETCH):
-        if position < RECORDS:
-            pending += (
-                (
-                    record_u.index(position).load(value_layout),
-                    record_k.index(position).load(key_layout),
-                    record_d.index(position).load(key_layout),
-                ),
-            )
-    for position in gl.static_range(RECORDS):
-        record = pending[0]
-        pending = pending[1:]
-        if position + RECORD_PREFETCH < RECORDS:
-            pending += (
-                (
-                    record_u.index(position + RECORD_PREFETCH).load(value_layout),
-                    record_k.index(position + RECORD_PREFETCH).load(key_layout),
-                    record_d.index(position + RECORD_PREFETCH).load(key_layout),
-                ),
-            )
-        if position < start:
+    if CHUNKED:
+        # Only the accepted records: each lane of the MFMA operand holds 32
+        # keys, so reading every staged position would cost more than the
+        # replay. start is at most RECORDS; LDS rows take 32-bit indices.
+        for position in range(start.to(gl.int32)):
             running = gl.fma(
-                record[0][:, None], record[1][None, :], running * record[2][None, :]
+                record_u.index(position).load(value_layout)[:, None],
+                record_k.index(position).load(key_layout)[None, :],
+                running * record_d.index(position).load(key_layout)[None, :],
             )
+    else:
+        # Each record's rows load RECORD_PREFETCH records ahead of its update,
+        # outside the branches, so the reads overlap the updates. The explicit FMA rounds
+        # as the other verify kernels' record loops do.
+        pending = ()
+        for position in gl.static_range(RECORD_PREFETCH):
+            if position < RECORDS:
+                pending += (
+                    (
+                        record_u.index(position).load(value_layout),
+                        record_k.index(position).load(key_layout),
+                        record_d.index(position).load(key_layout),
+                    ),
+                )
+        for position in gl.static_range(RECORDS):
+            record = pending[0]
+            pending = pending[1:]
+            if position + RECORD_PREFETCH < RECORDS:
+                pending += (
+                    (
+                        record_u.index(position + RECORD_PREFETCH).load(value_layout),
+                        record_k.index(position + RECORD_PREFETCH).load(key_layout),
+                        record_d.index(position + RECORD_PREFETCH).load(key_layout),
+                    ),
+                )
+            if position < start:
+                running = gl.fma(
+                    record[0][:, None], record[1][None, :], running * record[2][None, :]
+                )
 
     # The decays are in LDS once every wave has stored its rows.
     gl.barrier()
-    outputs = ()
-    deltas = ()
-    for token_offset in gl.static_range(TOKENS_PER_SEQUENCE):
-        q_value = qk_smem.index(token_offset).load(key_layout)
-        k_value = qk_smem.index(TOKEN_WIDTH + token_offset).load(key_layout)
-        decay = decay_smem.index(token_offset).load(key_layout)
-        value = v_smem.index(token_offset).load(value_layout)
-        running *= decay[None, :]
-        running, token_out, delta = _kda_recurrent_step(
-            running,
-            k_value,
-            q_value,
-            value,
-            betas[token_offset],
-            gl.sum(k_value * q_value, axis=0),
+    if CHUNKED:
+        # The window in closed form. With Gamma_t the product of the window's
+        # decays through token t, the rows before token t's update are
+        # A_t = S0 * Gamma_t + sum_{s<t} delta_s (k_s * Gamma_t / Gamma_s)^T,
+        # so S0 @ [k_t * Gamma_t | q_t * Gamma_t] (one FP32 MFMA) and the
+        # token pairs' M[t, s] = (k_t * Gamma_t) . (k_s / Gamma_s) and
+        # N[t, s] = (q_t * Gamma_t) . (k_s / Gamma_s) give every prediction,
+        # correction and output; N[t, t] = q_t . k_t.
+        gamma_layout: gl.constexpr = gl.BlockedLayout(
+            [TOKEN_WIDTH, 1], [1, 64], [1, WARPS], [0, 1]
         )
-        outputs += (token_out,)
-        deltas += (delta,)
+        gamma = gl.associative_scan(
+            decay_smem.reinterpret(gl.float32, [TOKEN_WIDTH, D], flat2).load(
+                gamma_layout
+            ),
+            0,
+            _kda_multiply,
+        )
+        qk_rows_smem = qk_smem.reinterpret(gl.float32, [2 * TOKEN_WIDTH, D], flat2)
+        window_k = qk_rows_smem.slice(TOKEN_WIDTH, TOKEN_WIDTH, dim=0).load(
+            gamma_layout
+        )
+        window_q = qk_rows_smem.slice(0, TOKEN_WIDTH, dim=0).load(gamma_layout)
+        window_x = gl.allocate_shared_memory(gl.float32, [16, D], flat2)
+        window_x.slice(0, TOKEN_WIDTH, dim=0).store(window_k * gamma)
+        window_x.slice(TOKEN_WIDTH, TOKEN_WIDTH, dim=0).store(window_q * gamma)
+        if 2 * TOKEN_WIDTH < 16:
+            window_x.slice(2 * TOKEN_WIDTH, 16 - 2 * TOKEN_WIDTH, dim=0).store(
+                gl.zeros([16 - 2 * TOKEN_WIDTH, D], gl.float32, gamma_layout)
+            )
+        unscaled_k = gl.allocate_shared_memory(gl.float32, [TOKEN_WIDTH, D], flat1)
+        unscaled_k.reinterpret(gl.float32, [TOKEN_WIDTH, D], flat2).store(
+            window_k / gamma
+        )
+        gl.barrier()
+        window = cdna4.mfma(
+            running,
+            window_x.permute([1, 0]).load(gl.DotOperandLayout(1, window_mfma, 4)),
+            gl.zeros([ROWS, 16], gl.float32, window_mfma),
+        )
+        pair_layout: gl.constexpr = gl.BlockedLayout(
+            [1, 4], [2, 32], [WARPS, 1], [1, 0]
+        )
+        scaled = window_x.load(pair_layout)
+        pair_columns = gl.arange(0, TOKEN_WIDTH, layout=gl.SliceLayout(0, pair_layout))
+        pairs = gl.zeros([16, TOKEN_WIDTH], gl.float32, pair_layout)
+        for source in gl.static_range(TOKEN_WIDTH):
+            pair = gl.sum(
+                scaled
+                * unscaled_k.index(source).load(gl.SliceLayout(0, pair_layout))[
+                    None, :
+                ],
+                axis=1,
+            )
+            pairs = gl.where(pair_columns[None, :] == source, pair[:, None], pairs)
+        window_smem = gl.allocate_shared_memory(gl.float32, [ROWS, 16], flat2)
+        window_smem.store(window)
+        pair_smem = gl.allocate_shared_memory(gl.float32, [16, TOKEN_WIDTH], flat1)
+        pair_smem.reinterpret(gl.float32, [16, TOKEN_WIDTH], flat2).store(pairs)
+        gl.barrier()
 
-    # Stores, after every load has been consumed.
-    for token_offset in gl.static_range(TOKENS_PER_SEQUENCE):
+        # Forward substitution per value row, every token in the lane.
+        solve_layout: gl.constexpr = gl.BlockedLayout(
+            [1, TOKEN_WIDTH], [64, 1], [WARPS, 1], [1, 0]
+        )
+        solve_tokens = gl.arange(0, TOKEN_WIDTH, layout=gl.SliceLayout(0, solve_layout))
+        solve_rows = split_idx * ROWS + gl.arange(
+            0, ROWS, layout=gl.SliceLayout(1, solve_layout)
+        )
+        predicted = window_smem.slice(0, TOKEN_WIDTH, dim=1).load(solve_layout)
+        prior = window_smem.slice(TOKEN_WIDTH, TOKEN_WIDTH, dim=1).load(solve_layout)
+        values = (
+            v_smem.reinterpret(gl.float32, [TOKEN_WIDTH, ROWS], flat2)
+            .permute([1, 0])
+            .load(solve_layout)
+        )
+        deltas = gl.zeros([ROWS, TOKEN_WIDTH], gl.float32, solve_layout)
+        outputs = gl.zeros([ROWS, TOKEN_WIDTH], gl.float32, solve_layout)
+        for token_offset in gl.static_range(TOKENS_PER_SEQUENCE):
+            column = solve_tokens[None, :] == token_offset
+            earlier = pair_smem.index(token_offset).load(
+                gl.SliceLayout(0, solve_layout)
+            )
+            delta = betas[token_offset] * (
+                gl.sum(gl.where(column, values - predicted, 0.0), axis=1)
+                - gl.sum(deltas * earlier[None, :], axis=1)
+            )
+            deltas = gl.where(column, delta[:, None], deltas)
+            query_pairs = pair_smem.index(TOKEN_WIDTH + token_offset).load(
+                gl.SliceLayout(0, solve_layout)
+            )
+            token_out = gl.sum(gl.where(column, prior, 0.0), axis=1) + gl.sum(
+                deltas
+                * gl.where(solve_tokens <= token_offset, query_pairs, 0.0)[None, :],
+                axis=1,
+            )
+            outputs = gl.where(column, token_out[:, None], outputs)
+        window_live = (solve_tokens[None, :] < token_count) & live
         gl.store(
             u_records
-            + (start + token_offset) * u_pos_stride
-            + value_channels.to(gl.int64) * u_channel_stride,
-            deltas[token_offset],
-            mask=live & (token_offset < token_count),
+            + (start + solve_tokens)[None, :] * u_pos_stride
+            + solve_rows.to(gl.int64)[:, None] * u_channel_stride,
+            deltas,
+            mask=window_live,
         )
         if norm_gate is None:
             gl.store(
-                output_rows + token_offset * (H * D) + value_channels,
-                gl.where(live, outputs[token_offset], 0.0).to(output.dtype.element_ty),
-                mask=token_offset < tokens_stored,
+                output_rows + solve_tokens[None, :] * (H * D) + solve_rows[:, None],
+                gl.where(live, outputs, 0.0).to(output.dtype.element_ty),
+                mask=solve_tokens[None, :] < tokens_stored,
             )
+    else:
+        outputs = ()
+        deltas = ()
+        for token_offset in gl.static_range(TOKENS_PER_SEQUENCE):
+            q_value = qk_smem.index(token_offset).load(key_layout)
+            k_value = qk_smem.index(TOKEN_WIDTH + token_offset).load(key_layout)
+            decay = decay_smem.index(token_offset).load(key_layout)
+            value = v_smem.index(token_offset).load(value_layout)
+            running *= decay[None, :]
+            running, token_out, delta = _kda_recurrent_step(
+                running,
+                k_value,
+                q_value,
+                value,
+                betas[token_offset],
+                gl.sum(k_value * q_value, axis=0),
+            )
+            outputs += (token_out,)
+            deltas += (delta,)
+
+        # Stores, after every load has been consumed.
+        for token_offset in gl.static_range(TOKENS_PER_SEQUENCE):
+            gl.store(
+                u_records
+                + (start + token_offset) * u_pos_stride
+                + value_channels.to(gl.int64) * u_channel_stride,
+                deltas[token_offset],
+                mask=live & (token_offset < token_count),
+            )
+            if norm_gate is None:
+                gl.store(
+                    output_rows + token_offset * (H * D) + value_channels,
+                    gl.where(live, outputs[token_offset], 0.0).to(
+                        output.dtype.element_ty
+                    ),
+                    mask=token_offset < tokens_stored,
+                )
     # Split 0 keeps the window's normalized K, decay and raw Q / K inputs;
     # every split keeps its value rows' raw inputs.
     record_live = (qk_token < token_count) & (split_idx == 0) & live
@@ -1930,10 +2070,15 @@ def kda_retained_verify_split_program(
     )
     if norm_gate is not None:
         outputs_smem = gl.allocate_shared_memory(gl.float32, [TOKEN_WIDTH, D], flat1)
-        for token_offset in gl.static_range(TOKENS_PER_SEQUENCE):
-            outputs_smem.index(token_offset).store(
-                outputs[token_offset].to(output.dtype.element_ty).to(gl.float32)
-            )
+        if CHUNKED:
+            outputs_smem.reinterpret(gl.float32, [TOKEN_WIDTH, D], flat2).permute(
+                [1, 0]
+            ).store(outputs.to(output.dtype.element_ty).to(gl.float32))
+        else:
+            for token_offset in gl.static_range(TOKENS_PER_SEQUENCE):
+                outputs_smem.index(token_offset).store(
+                    outputs[token_offset].to(output.dtype.element_ty).to(gl.float32)
+                )
         gl.barrier()
         core = outputs_smem.reinterpret(gl.float32, [TOKEN_WIDTH, D], flat2).load(
             rows_layout
@@ -2007,6 +2152,7 @@ def gluon_kda_retained_verify_split_gfx950(
     TOKEN_WIDTH: gl.constexpr,
     VALUE_SPLITS: gl.constexpr,
     HEAD_LANES: gl.constexpr,
+    CHUNKED: gl.constexpr,
     MIXED_ROW_STRIDE,
     QKV_RING_SLOT_STRIDE,
     CONV_WEIGHT_ROW_STRIDE: gl.constexpr,
@@ -2076,6 +2222,7 @@ def gluon_kda_retained_verify_split_gfx950(
         TOKEN_WIDTH,
         VALUE_SPLITS,
         HEAD_LANES,
+        CHUNKED,
         MIXED_ROW_STRIDE,
         QKV_RING_SLOT_STRIDE,
         CONV_WEIGHT_ROW_STRIDE,
@@ -2161,10 +2308,39 @@ def _kda_split_value_splits(heads: int, batch: int, cus: int) -> int:
     return min(_SPLIT_VERIFY_MAX_SPLITS, 1 << (fitting.bit_length() - 1))
 
 
+# From 24 requests, windows of four to eight tokens with a projected, bounded
+# gate run the split kernel's closed form on whole heads (CHUNKED): FP32
+# MFMAs replace the token loop, which no longer pays for itself below that.
+# The closed form divides keys by the window's decay products, so it needs
+# every product above exp(-48).
+_CHUNK_VERIFY_MIN_BATCH = 24
+_CHUNK_VERIFY_MAX_LOG_DECAY = 48.0
+
+
+def _kda_chunk_verify(
+    batch: int,
+    tokens: int,
+    raw_g_given: bool,
+    capacity: int,
+    lower_bound: float | None,
+    ring_matches_projection: bool,
+) -> bool:
+    # The split kernel reads the taps as _kda_split_verify describes.
+    return (
+        batch >= _CHUNK_VERIFY_MIN_BATCH
+        and _HEAD_VERIFY_MIN_TOKENS <= tokens <= _HEAD_VERIFY_MAX_TOKENS
+        and not raw_g_given
+        and lower_bound is not None
+        and tokens * abs(lower_bound) <= _CHUNK_VERIFY_MAX_LOG_DECAY
+        and capacity - tokens <= _SPLIT_VERIFY_MAX_RECORDS
+        and ring_matches_projection
+    )
+
+
 @dataclasses.dataclass(frozen=True)
 class _VerifyPlan:
-    """How the retained verify runs one batch: the kernel ("head", "split"
-    or "panel"), the gate projection, and the launch shape."""
+    """How the retained verify runs one batch: the kernel ("chunk", "head",
+    "split" or "panel"), the gate projection, and the launch shape."""
 
     kernel: str
     # A separate GEMM projects the gate before the panel kernel.
@@ -2182,11 +2358,22 @@ def _verify_plan(
     heads: int,
     capacity: int,
     cus: int,
+    lower_bound: float | None,
     ring_matches_projection: bool,
 ) -> _VerifyPlan:
     """The verify plan of ``batch`` requests over ``rows`` query rows on
     ``cus`` CUs; ``ring_matches_projection`` says whether the QKV ring holds
     the projection's dtype."""
+    if _kda_chunk_verify(
+        batch, tokens, raw_g_given, capacity, lower_bound, ring_matches_projection
+    ):
+        return _VerifyPlan(
+            kernel="chunk",
+            gate_gemm=False,
+            value_splits=1,
+            warps=4,
+            staged_records=triton.next_power_of_2(max(1, capacity - tokens)),
+        )
     if _kda_head_verify(batch, tokens, raw_g_given):
         return _VerifyPlan(
             kernel="head",
@@ -2257,14 +2444,14 @@ def _issue_verify(
     if plan.kernel == "head":
         kernel = gluon_kda_retained_verify_head_gfx950
         grid = (ops.num_heads, batch)
-    elif plan.kernel == "split":
+    elif plan.kernel in ("split", "chunk"):
         kernel = gluon_kda_retained_verify_split_gfx950
         grid = (ops.num_heads * plan.value_splits, batch)
     else:
         kernel = gluon_kda_fused_paged_verify_nostore_vmajor_gfx950
         grid = (ops.num_heads * plan.value_splits, batch)
     launch = functools.partial(compile_ahead, kernel) if compile_only else kernel[grid]
-    if plan.kernel == "split":
+    if plan.kernel in ("split", "chunk"):
         launch(
             ops.mixed_qkv,
             ops.qkv_ring,
@@ -2311,9 +2498,11 @@ def _issue_verify(
             TOKENS_PER_SEQUENCE=ops.draft_token_num,
             TOKEN_WIDTH=triton.next_power_of_2(ops.draft_token_num),
             VALUE_SPLITS=plan.value_splits,
-            # The panel kernel's lane order: below four requests the split
-            # kernel replaces it bit for bit.
-            HEAD_LANES=False,
+            # Below four requests the split kernel replaces the panel kernel
+            # bit for bit; the closed form keeps the per-head kernel's
+            # convolution, norms, records and ring rows bit for bit.
+            HEAD_LANES=plan.kernel == "chunk",
+            CHUNKED=plan.kernel == "chunk",
             MIXED_ROW_STRIDE=ops.mixed_qkv.stride(0),
             QKV_RING_SLOT_STRIDE=ops.qkv_ring.stride(0),
             CONV_WEIGHT_ROW_STRIDE=ops.conv_weights.stride(0),
@@ -2512,6 +2701,7 @@ def _warm_verify_plans(
             ops.num_heads,
             capacity,
             cus,
+            ops.lower_bound,
             ops.qkv_ring.dtype == ops.mixed_qkv.dtype,
         )
         fuses_norm = kda_retained_verify_fuses_output_norm_gfx950(
@@ -2630,6 +2820,7 @@ def _launch_kda_verify_gfx950(
         num_heads,
         correction.shape[2],
         _num_cus(mixed_qkv.device.index),
+        lower_bound,
         qkv_ring.dtype == mixed_qkv.dtype,
     )
     if warm_variants:
