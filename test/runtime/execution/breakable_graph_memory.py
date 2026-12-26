@@ -221,12 +221,18 @@ def prefill_storage(saver):
     from tokenspeed.runtime.execution.breakable_cuda_graph import active_forward
     from tokenspeed.runtime.execution.input_buffer import InputBuffers
     from tokenspeed.runtime.execution.memory_delta import NULL_MEMORY_DELTA_OBSERVER
+    from tokenspeed.runtime.execution.model_executor import _create_decode_inputs
     from tokenspeed.runtime.execution.prefill_graph import PrefillGraph
     from tokenspeed.runtime.utils.env import envs
 
     config = prefill_config()
     with saver.named_region("executor_inputs"):
         buffers = InputBuffers(2, 32, 2, device="cuda")
+    sentinel, runtime = _create_decode_inputs(
+        saver, buffers, model_is_mrope=True, draft_uses_mrope=False
+    )
+    deltas = runtime._mrope_decode_deltas_buf
+    assert deltas is not None
     with saver.region(tag="weights", enable_cpu_backup=True):
         model = ToyModel()
     graph = PrefillGraph(
@@ -257,7 +263,7 @@ def prefill_storage(saver):
         contexts = {
             bucket: graph.make_dummy_batch(bucket, 1) for bucket, _ in graph._captures
         }
-        persistent = [graph._input_embeds_buf, *graph._outputs]
+        persistent = [graph._input_embeds_buf, *graph._outputs, sentinel, deltas]
         for ctx in contexts.values():
             persistent.extend([ctx.gather_ids, ctx.query_shard.local_index_of_row])
         addresses = [tensor.data_ptr() for tensor in persistent]
@@ -280,6 +286,7 @@ def prefill_storage(saver):
 
         for cycle in range(3):
             check(cycle)
+            deltas.fill_(cycle + 1)
             gc.collect()
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
@@ -297,6 +304,8 @@ def prefill_storage(saver):
                 saver.resume(tag="weights")
                 saver.resume(tag="cuda_graph")
             assert addresses == [tensor.data_ptr() for tensor in persistent]
+            assert sentinel.item() == -1
+            assert torch.all(deltas == cycle + 1)
             check(cycle)
     print(
         "PASS PrefillGraph: query shards, lazy outputs, recapture, three sleep/wake cycles"

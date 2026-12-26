@@ -34,11 +34,12 @@ from tokenspeed.runtime.configs.glm53_flash_config import Glm53FlashTextConfig
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution import forward_step
 from tokenspeed.runtime.layers.activation import SiluAndMul
+from tokenspeed.runtime.layers.dense.fp8 import GroupFp8Rows
 from tokenspeed.runtime.layers.mlp import GatedMLP
 from tokenspeed.runtime.layers.moe.block import MoEBlock, MoEBlockFusion
 from tokenspeed.runtime.layers.moe.expert import MoELayer
 from tokenspeed.runtime.layers.moe.topk import TopK
-from tokenspeed.runtime.layers.quantization.fp8 import Fp8Config
+from tokenspeed.runtime.layers.quantization.fp8 import Fp8Config, Mxfp8Config
 from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
 from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
 from tokenspeed.runtime.models import deepseek_v3
@@ -259,6 +260,16 @@ def test_empty_input(fusions) -> None:
 
 
 @torch.no_grad()
+def test_refuses_quantized_rows_without_a_shared_expert() -> None:
+    block = _sigmoid_routed_block(())
+    x = _input(4)
+    rows = GroupFp8Rows.empty(4, _HIDDEN, x.device)
+    for forward in (block.forward, block.forward_deferred_combine):
+        with pytest.raises(ValueError, match="need the separate shared expert"):
+            forward(x, 4, 4, shared_input_fp8=rows)
+
+
+@torch.no_grad()
 def test_fused_finalize_matches_separate_kernels() -> None:
     block = _block((MoEBlockFusion.FINALIZE_ADD_SHARED,), None)
     if not block.experts.supports_deferred_cuda_finalize:
@@ -389,9 +400,9 @@ def _load_random_weights(block: MoEBlock) -> None:
             process(module)
 
 
-def _glm_moe(tp_size: int) -> DeepseekV3MoE:
-    """GLM-5.3's MoE on rank 0 of a ``tp_size`` group, built and post-load
-    processed as the server builds it (amd/GLM-5.3-Quark-MXFP4-AttnFP8)."""
+def _glm_moe(tp_size: int, quant_config) -> DeepseekV3MoE:
+    """GLM-5's MoE on rank 0 of a ``tp_size`` group, built and post-load
+    processed as the server builds it."""
     config = PretrainedConfig(
         hidden_size=6144,
         hidden_act="silu",
@@ -410,7 +421,7 @@ def _glm_moe(tp_size: int) -> DeepseekV3MoE:
         block = DeepseekV3MoE(
             config,
             _tp_mapping(tp_size),
-            _quark_mxfp4_config(),
+            quant_config,
             layer_index=3,
             prefix="model.layers.3.mlp",
             float32_router_logits=False,
@@ -431,7 +442,8 @@ def test_glm_mtp_batches_take_the_a4w4_block(tp_size: int) -> None:
     prepares the experts' routing ahead of them. At TP4 (512 intermediate
     values a rank) the deferred-finalize EP kernel also serves the layer, and
     once took it for every batch size."""
-    block = _glm_moe(tp_size)
+    # amd/GLM-5.3-Quark-MXFP4-AttnFP8
+    block = _glm_moe(tp_size, _quark_mxfp4_config())
     assert (
         block.experts.plan["apply_kernel_name"] == "gluon_mxfp4_a4w4_moe_apply_gfx950"
     )
@@ -449,6 +461,33 @@ def test_glm_mtp_batches_take_the_a4w4_block(tp_size: int) -> None:
         )
         fused = block.fused_router_topk_output(x, prepared)
         assert (fused is not None) == fused_router, tokens
+
+
+@pytest.mark.skipif(
+    not current_platform().is_cdna4, reason="the MXFP8 routes are gfx950-only"
+)
+@torch.no_grad()
+def test_mxfp8_decode_batches_leave_their_combine_to_the_all_reduce() -> None:
+    """The MXFP8 experts leave weighted slot rows and the separate shared
+    expert its own rows; their finalize is the block's output, bit for bit."""
+    quant = Mxfp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[1, 32])
+    block = _glm_moe(8, quant)
+    assert block.shared_experts is not None
+    assert not block.defers_combine(0) and not block.defers_combine(129)
+    generator = torch.Generator(device="cuda").manual_seed(1)
+    for tokens in (1, 4, 16, 63, 64, 128):
+        assert block.defers_combine(tokens)
+        x = torch.randn(
+            tokens, 6144, device="cuda", dtype=torch.bfloat16, generator=generator
+        )
+        expected = block(x, tokens, tokens)
+        output = block.forward_deferred_combine(x, tokens, tokens)
+        assert output.route_outputs.shape == (tokens * 8, 6144)
+        assert (output.route_weights == 1).all()
+        shared = block.shared_experts(x)
+        assert output.shared_outputs.view(torch.int16).equal(shared.view(torch.int16))
+        finalized = output.finalize()
+        assert finalized.view(torch.int16).equal(expected.view(torch.int16)), tokens
 
 
 def _glm_flash_moe(tp_size: int) -> Glm53FlashMoE:

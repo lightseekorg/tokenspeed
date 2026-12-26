@@ -33,6 +33,7 @@ from torch import nn
 from tokenspeed.runtime.distributed.comm_manager import CommManager
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import ForwardContext
+from tokenspeed.runtime.layers.dense.fp8 import GroupFp8Rows
 from tokenspeed.runtime.layers.layernorm import RMSNorm
 from tokenspeed.runtime.layers.quantization import QuantizationConfig as Q
 
@@ -186,19 +187,25 @@ class BaseDecoderLayer(nn.Module, Generic[_C]):
         ctx: ForwardContext,
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
+        input_fp8: GroupFp8Rows | None = None,
     ) -> torch.Tensor:
+        """``input_fp8``: ``hidden_states`` as the norm before the MLP
+        quantized them for its (shared expert's) gate/up projection, or None.
+        Only for a layer whose ``pre_mlp_comm`` keeps the rows."""
 
         hidden_states = self.comm_manager.pre_mlp_comm(hidden_states, ctx)
 
         if self.is_moe_layer:
 
+            fp8 = {} if input_fp8 is None else {"shared_input_fp8": input_fp8}
             hidden_states = self.mlp(
-                hidden_states, num_global_tokens, max_num_tokens_per_gpu
+                hidden_states, num_global_tokens, max_num_tokens_per_gpu, **fp8
             )
 
         else:
 
-            hidden_states = self.mlp(hidden_states)
+            fp8 = {} if input_fp8 is None else {"x_fp8": input_fp8}
+            hidden_states = self.mlp(hidden_states, **fp8)
 
         hidden_states, residual = self.comm_manager.post_mlp_fused(
             hidden_states, residual, ctx

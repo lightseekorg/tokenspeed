@@ -1013,6 +1013,7 @@ class CommManager:
                 self.mapping.attn.tp_group,
                 hidden_states,
                 residual,
+                group_size=128,
             )
         hidden_states, residual = norm(hidden_states, residual)
         return hidden_states, residual, None
@@ -1046,6 +1047,27 @@ class CommManager:
             hidden_states, residual = self.post_attn_comm(hidden_states, residual, ctx)
             hidden_states, residual = self.post_attn_layernorm(hidden_states, residual)
         return hidden_states, residual
+
+    def post_attn_reduce_norm_group32_fp8(
+        self, hidden_states: torch.Tensor, residual: torch.Tensor, ctx: ForwardContext
+    ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
+        """``post_attn_reduce_norm`` for an MLP whose gate/up projection takes
+        rows its producer quantized (``takes_group32_fp8_rows``): also returns
+        the normalized rows as E4M3 codes and UE8M0 per-32-column scales. The
+        pair is None, for the projection to quantize the BF16 rows, unless the
+        fused all-reduce + norm runs."""
+        rows = hidden_states.shape[0]
+        if not self.should_fuse(rows, ctx=ctx) or self.should_use_prefill_two_shot(
+            rows, ctx
+        ):
+            return (*self.post_attn_reduce_norm(hidden_states, residual, ctx), None)
+        return self.post_attn_layernorm.forward_with_allreduce_fusion_group_fp8(
+            self.mapping.attn.tp_rank,
+            self.mapping.attn.tp_group,
+            hidden_states,
+            self.gather_residual(residual, ctx),
+            group_size=32,
+        )
 
     def post_mlp_fused(
         self, hidden_states: torch.Tensor, residual: torch.Tensor, ctx: ForwardContext

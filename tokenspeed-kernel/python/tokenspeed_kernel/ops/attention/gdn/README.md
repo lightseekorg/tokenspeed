@@ -1,5 +1,13 @@
 # GDN kernels
 
+## Decode workspace
+
+FlashInfer caches two index arrays for each batch size and device in its
+pretransposed decode path. The audited host adapter allocates these arrays
+in the registered persistent workspace region, including batch sizes seen
+after warmup. Only these cached arrays need to survive release and resume.
+The output and other temporary tensors retain their usual allocator.
+
 ## Indexed prefill state
 
 `gdn_chunk_prefill` accepts `GdnPrefillStatePages` when the selected scan

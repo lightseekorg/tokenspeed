@@ -205,7 +205,8 @@ def test_group_fp8_input_norm_completes_the_producers_pending_all_reduce(
     norm = StubNorm()
     fused_rows: list[int] = []
 
-    def fused_group_fp8(rank, group, hidden, residual):
+    def fused_group_fp8(rank, group, hidden, residual, *, group_size):
+        assert group_size == 128
         fused_rows.append(hidden.shape[0])
         return hidden, residual, None
 
@@ -226,3 +227,35 @@ def test_group_fp8_input_norm_completes_the_producers_pending_all_reduce(
     )
     manager.input_reduce_norm_group_fp8(hidden, residual, ctx=None)
     assert fused_rows == [3] and norm.calls == []
+
+
+@pytest.mark.parametrize("fuse,two_shot", [(True, False), (True, True), (False, False)])
+def test_group_fp8_post_attention_norm_quantizes_only_in_the_fused_launch(
+    monkeypatch, fuse, two_shot
+):
+    norm = StubNorm()
+    manager = _manager("fused", monkeypatch, norm)
+    sizes = []
+
+    def fused_norm(rank, group, hidden, residual, *, group_size):
+        sizes.append(group_size)
+        return hidden, residual, ("codes", "scales")
+
+    norm.forward_with_allreduce_fusion_group_fp8 = fused_norm
+    monkeypatch.setattr(manager, "should_fuse", lambda rows, ctx: fuse)
+    monkeypatch.setattr(
+        manager, "should_use_prefill_two_shot", lambda rows, ctx: two_shot
+    )
+    monkeypatch.setattr(manager, "gather_residual", lambda residual, ctx: residual)
+    monkeypatch.setattr(
+        manager,
+        "post_attn_reduce_norm",
+        lambda hidden, residual, ctx: (hidden + 1, residual),
+    )
+    hidden, residual = _inputs()
+    out, _, fp8 = manager.post_attn_reduce_norm_group32_fp8(hidden, residual, None)
+    if fuse and not two_shot:
+        assert sizes == [32] and fp8 == ("codes", "scales")
+    else:
+        assert not sizes and fp8 is None
+        assert torch.equal(out, hidden + 1)

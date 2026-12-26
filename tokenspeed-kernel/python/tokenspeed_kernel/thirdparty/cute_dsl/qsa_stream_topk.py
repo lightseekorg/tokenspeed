@@ -28,7 +28,9 @@ from typing import Literal
 import torch
 from cutlass import cute
 from cutlass.cute.runtime import from_dlpack
+from tokenspeed_kernel._cute_trace_cache import TraceCompiler
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.thirdparty.cute_dsl import _qsa_stream_topk
 from tokenspeed_kernel.thirdparty.cute_dsl._qsa_stream_topk import (
     prefill,
     prefill_dense,
@@ -44,6 +46,7 @@ _HEAD_DIM = 128
 _TOPK = 512
 _PAGE_SIZE = 64
 _MAX_CAPACITY = 2048 * _PAGE_SIZE
+_compile_kernel = TraceCompiler(_qsa_stream_topk.__name__)
 _COMPILED = {}
 _WARMED = set()
 
@@ -248,7 +251,7 @@ def _compile(
                 enable_pdl,
                 config.linear_bins,
             )
-        score = cute.compile(
+        score = _compile_kernel(
             score_op,
             _meta(query, 2),
             _meta(keys, 2),
@@ -261,7 +264,7 @@ def _compile(
             stream,
             options=options,
         )
-        merge = cute.compile(
+        merge = _compile_kernel(
             merge_op,
             *(_meta(t, 1) for t in scratch),
             _meta(complete_blocks, 0),
@@ -297,7 +300,7 @@ def _compile(
                 fp8=config.key_dtype is torch.float8_e4m3fn,
             )
         target = selected
-    score = cute.compile(
+    score = _compile_kernel(
         op,
         _meta(query, 2),
         _meta(keys, 2),
@@ -313,7 +316,7 @@ def _compile(
         options=options,
     )
     if config.algorithm == "split":
-        merge = cute.compile(
+        merge = _compile_kernel(
             selector.PackedMerge(config.splits, _TOPK, enable_pdl),
             _meta(target, 1),
             _meta(complete_blocks, 0),

@@ -31,7 +31,7 @@ from tokenspeed_kernel_amd._extern import (
     sleep_one,
 )
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
-from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail.peer_memory import PeerBuffer
+from tokenspeed_kernel_amd.ops.gfx950._peer_memory import PeerBuffer
 
 cdna4 = gl.amd.cdna4
 

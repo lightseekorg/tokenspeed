@@ -492,10 +492,11 @@ def allreduce_residual_rmsnorm(
     serves the call (the caller then runs the unfused path).
 
     ``fp8_out`` (contiguous ``torch.float8_e4m3fn [tokens, hidden]``) and
-    ``fp8_scales_out`` (contiguous FP32 ``[tokens, hidden // 128]``), given
-    together and supported on AMD only, also receive the BF16 ``norm_out``
-    quantized per 128-column group, bitwise as the standalone token-group
-    quantizer's reciprocal form writes it (``iris.fp8_group_quantize_into``):
+    ``fp8_scales_out`` (contiguous FP32 ``[tokens, hidden // 128]`` or UE8M0
+    uint8 ``[tokens, hidden // 32]``), given together and supported on AMD
+    only, also receive the BF16 ``norm_out`` quantized per column group,
+    bitwise as the standalone token-group quantizer writes it
+    (``iris.fp8_group_quantize_into``):
     the activation of a following FP8 block-scale GEMM. The row-owned Iris
     kernel (gfx950, TP4/TP8) writes them in its own launch; the other Iris
     routes and the symmetric-memory Triton fallback run that quantizer on
