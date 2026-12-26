@@ -223,9 +223,10 @@ The attention output returns to the token owners either as per-rank partial
 projections reduce-scattered by row, or, with `all_to_all_heads_to_owners`, as
 each rank's heads of the owner's rows, which the owner projects through the
 whole output weight.
-With expert TP8 (EP1), batches whose routes outgrow the Lamport two-shot
-all-reduce (44 rows) and stay below the owned-row cutoff reduce-scatter each
-token's raw routes onto its owner through the owned-row route staging,
+With expert TP8 (EP1), canonical routes use the owned-row route staging
+once they exceed the Lamport two-shot window (from 44 rows). Column owners
+complete up to 64 rows with the full TP8 heap. Larger batches below the
+owned-row cutoff reduce-scatter each token's raw routes onto its owner,
 normalize them there, and gather the 8x smaller sums through the Lamport
 one-shot mailbox. With Muse's output-column-split down copy, owned-row batches
 instead gather the sorted MXFP4 intermediate slices, and ranks add their FP32
@@ -245,11 +246,14 @@ window. Prefill, the QKVG all-to-all rows, INT8 payloads, draft taps, the
 column-split intermediate exchange and each forward's last gather keep their
 exit waits.
 
-Batches below the reduce-scatter range complete their routes column-owned in
-one launch, with its own mailboxes and per-(token, owner) stages: rank q sums
+The column-owned path completes routes in one launch with its own mailboxes
+and per-(token, owner) stages. Rank q sums
 the partials of columns [512q, 512q + 512) of every route and publishes them
 with their partial sums of squares, then every rank normalizes, weights,
-and sums all columns.
+and sums all columns. The final BF16 sum preserves the sign of zero through
+the two-shot window (up to 43 rows). Only a full two-shot heap serves larger
+batches on this path. For rows 44 through 64, it converts negative zero to
+positive zero to match the token-owner gather.
 
 The owned-row prefill collectives (the QKVG all-to-all and the attention and
 expert reduce-scatters) take an explicit payload encoding. `bf16` pulls the

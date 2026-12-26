@@ -2035,8 +2035,8 @@ class MuseSparkMoE(nn.Module):
             ):
                 # Rank q completes columns [512q, 512q + 512) of every route
                 # and publishes them; every rank then normalizes and sums all
-                # columns: one launch instead of the route all-reduce and two
-                # norm passes.
+                # columns. Prefer this single launch even where token owners
+                # could also reduce and gather the staged routes.
                 return iris.reduce_column_routed_rmsnorm_sum(
                     routes.reshape(num_tokens * self.topk, width),
                     route_weights,
