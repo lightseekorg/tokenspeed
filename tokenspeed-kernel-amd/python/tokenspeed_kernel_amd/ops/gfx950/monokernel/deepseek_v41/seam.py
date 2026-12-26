@@ -452,13 +452,14 @@ def _pairs_layout(num_warps, rp=64):
 
 
 @gluon.jit
-def _words_to_cols(words):
-    """BF16 pair words ``[RP, 16]`` as FP32 ``[RP, 32]`` in column order."""
+def _words_to_cols(words, LAYOUT_ROWS: gl.constexpr = 64):
+    """BF16 pair words ``[RP, 16]`` as FP32 ``[RP, 32]`` in column order (in
+    the layout of ``LAYOUT_ROWS`` rows)."""
     lo = (words << 16).to(gl.float32, bitcast=True)
     hi = (words & -65536).to(gl.float32, bitcast=True)
     RP: gl.constexpr = words.shape[0]
     cols = gl.reshape(gl.join(lo, hi), [RP, 32])
-    return gl.convert_layout(cols, _cols_layout(gl.num_warps(), RP))
+    return gl.convert_layout(cols, _cols_layout(gl.num_warps(), LAYOUT_ROWS))
 
 
 @gluon.jit
@@ -814,15 +815,15 @@ def seam_stage(
             at = (2 * mb.row_offset(wr) + p * (H // 2))[:, None] + (task * 16 + wc)[
                 None, :
             ]
-            got = _words_to_cols(mb.load_words(PART, at))
+            got = _words_to_cols(mb.load_words(PART, at), RP)
         else:
-            got = _words_to_cols(parts[p])
+            got = _words_to_cols(parts[p], RP)
         if JOIN and not shared_local(R, schedule.token_parallel(mb.plan)):
             # The rank's routed and shared partials added and rounded.
             if R > PAIR_ROWS:
-                shared_got = _words_to_cols(mb.load_words("spart", at))
+                shared_got = _words_to_cols(mb.load_words("spart", at), RP)
             else:
-                shared_got = _words_to_cols(sparts[p])
+                shared_got = _words_to_cols(sparts[p], RP)
             got = (got + shared_got).to(gl.bfloat16).to(gl.float32)
         # Rank order 0, 1, .. from +0.0, as the regular path's fold.
         total += got
