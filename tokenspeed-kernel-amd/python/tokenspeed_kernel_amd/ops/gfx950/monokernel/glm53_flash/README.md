@@ -79,13 +79,23 @@ layers): the tail adds 19 us to a launch at 6 rows and 31 us at 12.
 ## Exchanges
 
 Up to 2 rows the partials travel as tagged pairs put into every rank. Past
-them a producer stores words into its own copy of the peer region, in chunks
-of 8 rows task-major (`seam.chunk_word`, so a consumer reads 512 contiguous
-bytes a chunk and rank), and raises a flag in every rank's copy; the
-consumers poll their flags and pull the words with `.cg` loads (as the Iris
-all-reduce reads a peer's payload). Waits that span stages poll with one
-wave (`pre_poll`, `poll_waves`): every wave of many CTAs polling floods the
-memory the producers' stores and the peers' flags land in.
+them the attention partials (aput to seam) go as words into the producer's
+own copy of the peer region, in chunks of 8 rows task-major
+(`seam.chunk_word`, so a consumer reads 512 contiguous bytes a chunk and
+rank), under a flag in every rank's copy; the consumers poll their flags and
+pull the words with `.cg` loads (as the Iris all-reduce reads a peer's
+payload). The MoE partials (cmb to join) go as zero-sentinel words into
+every rank's `mpz`, a fixed peer region (`seam.fixed`, `seam.mpz_word`; the
+rules are "Zero-sentinel words" in [`../README.md`](../README.md)): a
+combine task stores them and moves on, and a join task polls its words in
+its own copy, one word a lane, and zeroes them once the CTA has them (each
+word has one join task). The combine may store into a rank's one copy
+because it waited, through the seam's flags, for every rank's part of the
+launch; the aput, the launch's first stage, waited for nothing yet, so the
+attention partials keep their flags. On MI350X this cuts the cmb-to-join hop
+from about 5 to 3.5 us at 6 rows. Waits that span stages poll with one wave
+(`pre_poll`, `poll_waves`): every wave of many CTAs polling floods the memory
+the producers' stores and the peers' flags land in.
 
 ## Numerics
 

@@ -112,7 +112,7 @@ if platform.is_amd:
         A16W8_MAX_M as _A16W8_MAX_M,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (
-        MAX_M as _GEMV_A16W16_MAX_M,
+        TALL_MAX_M as _GEMV_A16W16_MAX_M,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (
         launch_gluon_gated_norm_gemv_a16w16_gfx950 as _gated_norm_gemv_a16w16_impl,
@@ -990,7 +990,7 @@ if platform.is_amd:
     def gluon_gemv_a16w16_gfx950(
         x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor | None = None
     ) -> torch.Tensor:
-        """``x @ weight.T`` for decode batches (M <= 16), one program per CU.
+        """``x @ weight.T`` for decode batches (M <= 64), one program per CU.
 
         Selection takes it only for the shapes and row buckets where it
         measured faster than the default; a direct call serves any supported
@@ -1250,11 +1250,13 @@ if platform.is_amd:
         signatures=_DENSE16_SIGNATURES,
         priority=Priority.SPECIALIZED,
         traits={
-            # Absorbed MLA q/v projections, K-major w_kc / w_vc; others use torch.bmm.
-            "batch": frozenset({12}),
+            # Absorbed MLA q/v projections, K-major w_kc / w_vc; others use
+            # torch.bmm: 12 heads of 128-wide q_nope (Kimi K3) and 16 heads
+            # of 256-wide q_nope (GLM-5.3-Flash TP4) against a 512 latent.
+            "batch": frozenset({12, 16}),
             "m": frozenset(range(1, 65)),
             "n": frozenset({128, 512}),
-            "k": frozenset({128, 512}),
+            "k": frozenset({128, 256, 512}),
             "a_inner_stride_one": frozenset({True}),
             "b_n_stride_one": frozenset({False}),
             "out_dtype": frozenset({torch.bfloat16}),
@@ -2778,11 +2780,11 @@ def warm_gluon_mm_a16w16_pipelined(x: torch.Tensor, weight: torch.Tensor) -> Non
 def warm_gluon_gemv_a16w16(x: torch.Tensor, weight: torch.Tensor) -> None:
     """Compile the gfx950 GEMV's binaries during startup kernel warmup.
 
-    The GEMV takes a weight's measured row buckets (1, 2-4, 5-16 rows), each
-    with its own tile, and short extends and mixed batches reach buckets the
-    startup's forwards and captured graphs do not, so warming every row count
-    its selection filter admits on any GEMM that meets the weight keeps
-    compilation out of graph capture and serving. Like
+    The GEMV takes a weight's measured row buckets (1, 2-4, 5-16, 17-32 and
+    33-64 rows), each with its own tile, and short extends and mixed batches
+    reach buckets the startup's forwards and captured graphs do not, so
+    warming every row count its selection filter admits on any GEMM that
+    meets the weight keeps compilation out of graph capture and serving. Like
     :func:`warm_gluon_mm_a16w16_skinny`, ``mm`` calls this on its plain BF16
     path only, and it does nothing outside
     :func:`~tokenspeed_kernel.ops.tuning.kernel_warmup`, while the current

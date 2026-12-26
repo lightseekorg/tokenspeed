@@ -173,21 +173,21 @@ def _partial(rows, launch, rank, device, same):
 
 def _moe_partial(scratch, plan, parity, row, source):
     """Rank ``source``'s MoE partial of row ``row`` in this rank's copy
-    ``parity`` of ``mpart``: up to ``PAIR_ROWS`` rows every rank's tagged
-    pairs, past them this rank's own words (the others pull them), in chunks
-    of ``CHUNK_ROWS`` rows, task-major (``seam.chunk_word``)."""
+    ``parity`` of ``mpart``, where every rank puts its tagged pairs up to
+    ``PAIR_ROWS`` rows. (Past them the joins zero the partials' zero-sentinel
+    words once they read them, and ``res''`` checks the fold.)"""
+    assert plan.rows <= seam.PAIR_ROWS
     base = plan.offset("mpart") + parity * plan.peer_copy("mpart")
-    if plan.rows <= seam.PAIR_ROWS:
-        offset = base + row * plan.row_pairs
-        pairs = scratch[offset + source * H // 2 : offset + (source + 1) * H // 2]
-        words = (pairs & 0xFFFFFFFF).to(torch.int32)
-    else:
-        chunk = int(seam.CHUNK_ROWS)
-        offset = base + row // chunk * chunk * plan.row_pairs
-        tasks = H // int(seam.COLUMNS)
-        block = scratch.view(torch.int32)[2 * offset : 2 * offset + tasks * chunk * 16]
-        words = block.view(tasks, chunk, 16)[:, row % chunk].reshape(-1)
+    offset = base + row * plan.row_pairs
+    pairs = scratch[offset + source * H // 2 : offset + (source + 1) * H // 2]
+    words = (pairs & 0xFFFFFFFF).to(torch.int32)
     return words.contiguous().view(torch.bfloat16)
+
+
+def _mpz_words(scratch, plan):
+    """This rank's copy of ``mpz``, the MoE partials' zero-sentinel words."""
+    pairs = dict(seam.fixed(H))["mpz"]
+    return scratch[plan.offset("mpz") : plan.offset("mpz") + pairs]
 
 
 def _read_routes(outs, scratch, plan, rows):
@@ -365,7 +365,7 @@ def _check(rank, k, rows, tail, common, parts, outs, scratch, plan, experts):
             prepared=None,
         )
         moe.append(want)
-        if rows <= seam.PAIR_ROWS or r == rank:
+        if rows <= seam.PAIR_ROWS:
             got = torch.stack(
                 [_moe_partial(scratch, plan, k % 2, row, r) for row in range(rows)]
             )
@@ -466,6 +466,11 @@ def _worker(rank, port, rows, tail, same):
             torch.cuda.synchronize()
             # The CTA that drew the last ticket reset the counter.
             assert int(queue.item()) == 0, f"launch {k} left the ticket counter set"
+            # The joins zeroed every MoE partial word they read: the next
+            # launch's combine stores into a zeroed copy.
+            assert (
+                int(torch.count_nonzero(_mpz_words(scratch, plan))) == 0
+            ), f"launch {k} left MoE partial words in mpz"
             _read_routes(outs, scratch, plan, rows)
             parts = torch.stack(
                 [_partial(rows, k, r, device, same) for r in range(WORLD)]
@@ -589,6 +594,17 @@ def test_glm53_flash_ffn_plans():
         for rows, t in ((6, 6), (12, 6), (12, 4))
     }
     assert len(pairs) == 1
+    # The MoE partials' zero-sentinel words sit at one offset in every plan.
+    assert (
+        len(
+            {
+                layer.ffn_plan(FLASH_TP4, rows, tail, None).offset("mpz")
+                for rows in range(1, layer.MAX_ROWS + 1)
+                for tail in (False, True)
+            }
+        )
+        == 1
+    )
     big = layer.ffn_plan(FLASH_TP4, layer.MAX_ROWS, True, None)
     # The kernel's mailbox byte offsets are 32-bit: the largest plan fits.
     assert big.scratch_pairs * 8 < 1 << 31
