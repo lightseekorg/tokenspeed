@@ -83,6 +83,7 @@ def attention_kernel(
         attention.head_stage(
             mb, task, seq_len, slot, k_cache, v_cache, cos_sin, proj, ROPE, True, "head"
         )
+    pair = attention.paired_lengths(PLAN, seq_len, SPLITS)
     if attention.has_paired_splits(PLAN, SPLITS):
         # Two splits an attn task: one task a CTA, in one round.
         task, half, active = attention.attn_wide_task(PLAN, gl.load(seq_len))
@@ -92,6 +93,7 @@ def attention_kernel(
                 task,
                 half,
                 seq_len,
+                pair,
                 table,
                 table_stride,
                 k_cache,
@@ -113,6 +115,7 @@ def attention_kernel(
                 attn_task + i * G,
                 0,
                 seq_len,
+                pair,
                 table,
                 table_stride,
                 k_cache,
@@ -344,19 +347,47 @@ def test_two_splits_an_attn_task_of_one_request_match_the_regular_path_math(
 
 @pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 @pytest.mark.parametrize(
-    # The second request is 37 keys longer (_case): below WIDE_KEYS, on both
-    # sides of it, and past it.
-    "length",
-    [9000, 33000, int(attention.WIDE_KEYS) - 10, 200000],
+    "lengths",
+    [
+        # Both request orders on the serial path, with zero, one and
+        # two requests above the wide threshold.
+        (62001, 109001),
+        (109001, 62001),
+        (128001, 195001),
+        (195001, 128001),
+        (210001, 187001),
+        (187001, 210001),
+        (9000, 9037),
+        (33000, 33037),
+        (int(attention.WIDE_KEYS) - 10, int(attention.WIDE_KEYS) + 27),
+        (200000, 200037),
+        # _case includes the first new token. Cross the wide threshold
+        # with a short peer and the sharing margin with either peer first.
+        (8001, int(attention.WIDE_KEYS)),
+        (8001, int(attention.WIDE_KEYS) + 1),
+        (int(attention.WIDE_KEYS) + 1, 8001),
+        (120001, 280960),
+        (120001, 280961),
+        (280960, 120001),
+        (280961, 120001),
+        # Both requests wide. The shorter one's first round takes half.
+        (260001, 300960),
+        (260001, 300961),
+        (300961, 260001),
+        (8000, 400000),
+        (400000, 8000),
+        (200000, 400000),
+        (400000, 200000),
+    ],
 )
 def test_two_splits_an_attn_task_give_each_request_the_z_of_its_own_launch(
-    length, kv_dtype
+    lengths, kv_dtype
 ):
     """Two requests of 8 chained tokens in one launch with two splits an
     attn task publish, bit for bit, the z of each request's launch of its
     own (FULL_SPLITS splits, two a task): a request's tasks, keys and sums do
     not depend on the other request."""
-    case = _case(length, 0, 8, 2, kv_dtype, 0, 0)
+    case = _case(lengths[0], 0, 8, 2, kv_dtype, 0, 0, second_length=lengths[1])
     cs_dev = _placed_at(case.cs, 0)
     plan = _plan(FULL_SPLITS, 16, 8, 2, paired=True)
     scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device="cuda")
@@ -429,14 +460,27 @@ def test_sliding_attention_reaches_rope_rows_past_2_31_elements(kv_dtype):
     )
 
 
-def _case(length, window, rows, requests, kv_dtype, page_base, position_base):
+def _case(
+    length,
+    window,
+    rows,
+    requests,
+    kv_dtype,
+    page_base,
+    position_base,
+    *,
+    second_length: int | None = None,
+):
     """The inputs of a launch of ``requests`` requests of ``rows`` tokens (see
     :func:`_check_attention`)."""
     assert position_base % PAGE == 0
     assert position_base == 0 or (window and length >= window)
     g = torch.Generator().manual_seed(length + window)
-    # The second request is longer and has pages of its own.
+    # Requests have disjoint pages.
     lengths = [position_base + length + 37 * b for b in range(requests)]
+    if second_length is not None:
+        assert requests == 2
+        lengths[1] = position_base + second_length
     ends = [n + rows - 1 for n in lengths]
     skip = position_base // PAGE
     used = [(e + PAGE - 1) // PAGE - skip for e in ends]

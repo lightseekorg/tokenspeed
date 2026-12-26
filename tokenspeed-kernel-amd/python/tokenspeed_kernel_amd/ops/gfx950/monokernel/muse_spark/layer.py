@@ -705,7 +705,8 @@ def gluon_muse_spark_layer_gfx950(
         task, active = schedule.stage_task(PLAN, "qkvg")
         if active:
             qkvg.qkvg_stage(mb, task, w_qkvg, a_in, HIDDEN, "qkvg")
-    # Loaded early, so that it is there when the head and gate tasks end.
+    # Loaded early, so that they are there when the head and gate tasks end.
+    pair = attention.paired_lengths(PLAN, seq_len, SPLITS)
     length = gl.load(seq_len)
     # With gate split over every CTA (_gate_halves) gate shares the head's
     # CTAs. Without its own qkvg the head is ready at once and every
@@ -733,7 +734,8 @@ def gluon_muse_spark_layer_gfx950(
                 mb, task, seq_len, slot, k_cache, v_cache, cos_sin, proj_in, ROPE, OWN
             )
     if attention.has_paired_splits(PLAN, SPLITS):
-        # Two splits an attn task (_paired_splits): one task a CTA, in one round.
+        # Two splits an attn task (_paired_splits): one task a CTA, in one
+        # round. attn_stage divides the splits of two requests by length.
         task, half, active = attention.attn_wide_task(PLAN, length)
         if active:
             attention.attn_stage(
@@ -741,6 +743,7 @@ def gluon_muse_spark_layer_gfx950(
                 task,
                 half,
                 seq_len,
+                pair,
                 page_table,
                 table_stride,
                 k_cache,
@@ -763,6 +766,7 @@ def gluon_muse_spark_layer_gfx950(
                 attn_task + i * G,
                 0,
                 seq_len,
+                pair,
                 page_table,
                 table_stride,
                 k_cache,

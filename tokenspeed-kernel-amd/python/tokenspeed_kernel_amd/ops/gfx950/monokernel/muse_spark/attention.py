@@ -62,8 +62,8 @@ token at position ``L0 + t``, where ``L0`` is the request's own.
   again, each in two key groups that the task combines. One request runs one
   a CTA: the attn tasks take the even splits and the attn_wide tasks, on the
   CTAs without an attn task, the odd ones. Two requests have no free CTA, so
-  their tasks run two splits each, one after the other. A task
-  publishes FP32 ``acc / l`` and
+  their tasks run two splits each, one after the other
+  (:func:`attn_stage`). A task publishes FP32 ``acc / l`` and
   the LSE of the 8 q heads of its KV head of each row (an empty split
   publishes ``-inf``) as plain
   words, then one flag (``Mailbox.store_words`` / ``raise_flag``): at 8 rows
@@ -125,6 +125,11 @@ LONG_KEYS = gl.constexpr(32768)
 # that gate and head hold at the launch's start would end their splits last.
 # At least LONG_KEYS: only the long path has the wide splits.
 WIDE_KEYS = gl.constexpr(163840)
+# Two requests share splits (attn_stage) only if this many cached keys are
+# left between the longer one's half and the shorter one's first round. The
+# margin covers the later start of the CTAs that run gate and head, and the
+# second round's load of the other request's q.
+SHARE_MARGIN = gl.constexpr(20480)
 GRID = 256  # the launch's CTAs
 WINDOW = 2048  # a sliding layer attends the last 2048 positions, its own included
 # A sliding layer's attention splits: one a task. A full layer has at least
@@ -1120,10 +1125,142 @@ def attn_wide_task(plan: gl.constexpr, length):
 
 
 @gluon.jit
+def paired_lengths(plan: gl.constexpr, seq_len, SPLITS: gl.constexpr):
+    """The cached lengths of a launch's two requests when their attn tasks
+    take two splits each (:func:`has_paired_splits`), else ``()``."""
+    C: gl.constexpr = schedule.chain(plan)
+    if has_paired_splits(plan, SPLITS) and schedule.rows(plan) == 2 * C:
+        return gl.load(seq_len) - 1, gl.load(seq_len + C) - 1
+    else:
+        return ()
+
+
+@gluon.jit
 def attn_stage(
     mb,
     task,
     half,
+    seq_len,
+    pair,
+    table,
+    table_stride,
+    k_cache,
+    v_cache,
+    cos_sin,
+    proj,
+    ROPE: gl.constexpr,
+    OWN: gl.constexpr,
+    SPLITS: gl.constexpr,
+    LAYER_WINDOW: gl.constexpr,
+    STAGE: gl.constexpr,
+):
+    """Run attn task ``task``: :func:`_attn_round` for each split it takes.
+
+    One request's task takes one round. With two requests of two splits a task
+    (:func:`has_paired_splits`) the two lengths decide which CTA runs which
+    splits, in one of two ways:
+
+    * Each task runs both its splits. The low task IDs take the shorter
+      request: their CTAs run gate and head tasks first, so they start later.
+    * The requests share: the low task IDs take the longer request. A task
+      runs its own even split, then the odd split of the other request if
+      that one is wide (``WIDE_KEYS`` cached keys). A request that is not
+      wide has both splits in its first round. This way is taken when the
+      longer request is wide and half its keys exceed the shorter one's first
+      round by ``SHARE_MARGIN``.
+
+    Only the CTA of a split changes. Its keys, its output words and the order
+    of its sums are those of the request's own launch.
+
+    Args:
+        half: 1 for an ``attn_wide`` task, else 0 (:func:`attn_wide_task`).
+        pair: The two cached lengths, or ``()`` (:func:`paired_lengths`).
+
+    :func:`_attn_round` describes the other arguments.
+    """
+    C: gl.constexpr = schedule.chain(mb.plan)
+    mb.stamp(STAGE, trace.START)
+    if has_paired_splits(mb.plan, SPLITS) and schedule.rows(mb.plan) == 2 * C:
+        tasks: gl.constexpr = KV_HEADS * (SPLITS // 2)
+        gl.static_assert((tasks & (tasks - 1)) == 0, "one bit is the request")
+        n0, n1 = pair
+        shorter = gl.minimum(n0, n1)
+        longer = gl.maximum(n0, n1)
+        # Sharing saves at most half the longer request less the shorter
+        # one's first round.
+        first = gl.where(shorter >= WIDE_KEYS, shorter // 2, shorter)
+        enough = (longer >= WIDE_KEYS) & (longer // 2 - first >= SHARE_MARGIN)
+        shared = wave_uniform_i32(enough.to(gl.int32))
+        if shared != 0:
+            # XOR with ``tasks`` swaps the requests of a task ID.
+            task = task ^ gl.where(n0 < n1, tasks, 0)
+            peer = gl.where(task < tasks, n1, n0)
+            more = (peer >= WIDE_KEYS).to(gl.int32)
+            for turn in range(1 + wave_uniform_i32(more)):
+                _attn_round(
+                    mb,
+                    task ^ (turn * tasks),
+                    turn,
+                    False,
+                    seq_len,
+                    table,
+                    table_stride,
+                    k_cache,
+                    v_cache,
+                    cos_sin,
+                    proj,
+                    ROPE,
+                    OWN,
+                    SPLITS,
+                    LAYER_WINDOW,
+                    STAGE,
+                )
+        else:
+            _attn_round(
+                mb,
+                task ^ gl.where(n0 > n1, tasks, 0),
+                half,
+                True,
+                seq_len,
+                table,
+                table_stride,
+                k_cache,
+                v_cache,
+                cos_sin,
+                proj,
+                ROPE,
+                OWN,
+                SPLITS,
+                LAYER_WINDOW,
+                STAGE,
+            )
+    else:
+        _attn_round(
+            mb,
+            task,
+            half,
+            False,
+            seq_len,
+            table,
+            table_stride,
+            k_cache,
+            v_cache,
+            cos_sin,
+            proj,
+            ROPE,
+            OWN,
+            SPLITS,
+            LAYER_WINDOW,
+            STAGE,
+        )
+
+
+@gluon.jit
+def _attn_round(
+    mb,
+    task,
+    half,
+    SERIAL: gl.constexpr,
     seq_len,
     table,
     table_stride,
@@ -1150,13 +1287,13 @@ def attn_stage(
 
     From ``WIDE_KEYS`` cached keys a request with two splits a task instead
     has ``SPLITS`` contiguous splits of ``ceil(n / SPLITS)`` keys, each in
-    two key groups that :func:`_group_combine` makes one. Of its splits
-    ``2 s`` and ``2 s + 1`` a task takes split ``2 s + half`` in a plan with
-    the ``attn_wide`` stage, else both, one after the other: the same bits.
+    two key groups that :func:`_group_combine` makes one. The round then takes
+    split ``2 s + half``, and with ``SERIAL`` also split ``2 s + 1`` after it.
 
     Args:
-        half: Which split of its two a task takes from ``WIDE_KEYS`` cached
-            keys (:func:`attn_wide_task`); 0 without two splits a task.
+        half: Which of its two splits the round takes from ``WIDE_KEYS`` cached
+            keys. Not used below, and 0 without two splits a task.
+        SERIAL: Take both splits of a wide request, with ``half`` 0.
         seq_len: int32 ``[rows]``, as head_stage takes it (the request's
             first row's is read).
         table: int32 page tables of the requests, one row each (``PAGE``
@@ -1174,7 +1311,6 @@ def attn_stage(
     # publishing splits 2 s and 2 s + 1.
     PAIRED: gl.constexpr = has_paired_splits(mb.plan, SPLITS)
     NT: gl.constexpr = SPLITS // 2 if PAIRED else SPLITS
-    mb.stamp(STAGE, trace.START)
     req = task // (KV_HEADS * NT)
     g = task % (KV_HEADS * NT) // NT
     s = task % NT
@@ -1189,6 +1325,8 @@ def attn_stage(
     p_layout: gl.constexpr = gl.DotOperandLayout(0, pv_mma, 4)
     v_layout: gl.constexpr = gl.DotOperandLayout(1, pv_mma, 4)
 
+    # Loaded here, not passed in: a task's second round is for the other
+    # request, and two lengths would stay in registers over the first.
     L0 = gl.load(seq_len + base) - 1
     # The cached keys of the splits: from row 0's first key, before L0.
     if LAYER_WINDOW == 0:
@@ -1215,7 +1353,7 @@ def attn_stage(
             per = gl.where(wide, (L0 + SPLITS - 1) // SPLITS, per)
         if PAGES:
             per = gl.where(long, (per + PAGE - 1) // PAGE * PAGE, per)
-    # The task's run of ``per`` keys: a wide split, else the task's number.
+    # The round's run of ``per`` keys: a wide split, else the task's number.
     run = s
     if PAIRED:
         run = gl.where(wide, 2 * s + half, s)
@@ -1309,7 +1447,13 @@ def attn_stage(
                 mb.row_offset(base + k_tok)[:, :, None] + v_at,
             ),
         )
-    mb.stamp(STAGE, trace.READY)
+    # A task's trace covers both rounds: the first READY and the last END.
+    if PAIRED and schedule.rows(mb.plan) == 2 * C:
+        if not trace.disabled(mb.trace):
+            if half == 0:
+                mb.stamp(STAGE, trace.READY)
+    else:
+        mb.stamp(STAGE, trace.READY)
     q_lo, q_hi = _pair_values(got_q, eq, 2)
     inv_q = gl.rsqrt(gl.sum(q_lo * q_lo + q_hi * q_hi, axis=1) / HEAD + EPS)[:, None]
     q_lo = q_lo * inv_q * Q_GAIN
@@ -1513,10 +1657,9 @@ def attn_stage(
     mb.stamp(STAGE, trace.COMPUTED)
     if PAIRED:
         if wide:
-            if not schedule.has_stage(mb.plan, "attn_wide"):
-                # Two requests: every CTA has an attn task, which also takes
-                # split 2 s + 1. Its first copies run while split 2 s is
-                # published.
+            if SERIAL:
+                # Split 2 s + 1 follows. Its first copies run while split 2 s
+                # is published.
                 lo = hi
                 hi = wave_uniform_i32(gl.minimum(lo + per, L0))
                 pa, pb, pages = _first_chunks(
@@ -1543,7 +1686,7 @@ def attn_stage(
                 SPLITS,
                 STAGE,
             )
-            if not schedule.has_stage(mb.plan, "attn_wide"):
+            if SERIAL:
                 m_w, l_w, acc_w = _group_loop(
                     q,
                     q8,
