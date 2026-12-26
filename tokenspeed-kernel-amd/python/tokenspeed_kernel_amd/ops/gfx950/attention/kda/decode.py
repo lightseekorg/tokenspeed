@@ -1387,7 +1387,7 @@ def _kda_tap_rows(
 
 
 @gluon.jit
-def kda_retained_verify_split_program(
+def _kda_retained_verify_window(
     head_program_idx,
     sequence_idx,
     # Not const: tap rows select it or the ring per row.
@@ -2092,6 +2092,155 @@ def kda_retained_verify_split_program(
         )
 
 
+@gluon.jit
+def kda_retained_verify_split_program(
+    head_program_idx,
+    sequence_idx,
+    # Not const: tap rows select it or the ring per row.
+    mixed_qkv,
+    qkv_ring,
+    conv_weights: tl.const,
+    qkv_ring_heads: tl.const,
+    f_a_out: tl.const,
+    f_b_weight: tl.const,
+    beta_logits: tl.const,
+    state_pool: tl.const,
+    read_indices: tl.const,
+    output,
+    correction,
+    query_start_loc,
+    retained_key,
+    retained_decay,
+    retained_length,
+    live_indices,
+    record_slots,
+    u_channel_stride,
+    k_channel_stride,
+    d_page_stride,
+    d_head_stride,
+    d_pos_stride,
+    d_channel_stride,
+    length_stride,
+    live_stride,
+    slot_stride,
+    u_slot_stride,
+    u_head_stride,
+    u_pos_stride,
+    kg_slot_stride,
+    kg_head_stride,
+    kg_pos_stride,
+    read_stride,
+    query_stride,
+    slot_count,
+    max_row,
+    a_log: tl.const,
+    dt_bias: tl.const,
+    norm_gate: tl.const,
+    norm_weight: tl.const,
+    H: gl.constexpr,
+    D: gl.constexpr,
+    TOKENS_PER_SEQUENCE: gl.constexpr,
+    TOKEN_WIDTH: gl.constexpr,
+    VALUE_SPLITS: gl.constexpr,
+    HEAD_LANES: gl.constexpr,
+    MIXED_ROW_STRIDE,
+    QKV_RING_SLOT_STRIDE,
+    CONV_WEIGHT_ROW_STRIDE: gl.constexpr,
+    CONV_WEIGHT_COL_STRIDE: gl.constexpr,
+    QKV_RING_HEAD_STRIDE,
+    QKV_RING_ROW_STRIDE: gl.constexpr,
+    F_A_ROW_STRIDE,
+    BETA_ROW_STRIDE,
+    CAPACITY: gl.constexpr,
+    STAGED_RECORDS: gl.constexpr,
+    STATE_POOL_PAGE_STRIDE,
+    NUM_POOL_SLOTS,
+    HAS_LOWER_BOUND: gl.constexpr,
+    LOWER_BOUND,
+    NORM_GATE_ROW_STRIDE,
+    NORM_EPS,
+    WARPS: gl.constexpr,
+):
+    """Verify request ``sequence_idx``'s candidates for the D / VALUE_SPLITS
+    value rows ``head_program_idx`` names (head head_program_idx //
+    VALUE_SPLITS, split head_program_idx % VALUE_SPLITS) with the token loop,
+    using every wave of the calling workgroup, which must have WARPS waves.
+
+    The standalone kernel runs one item per program; a persistent caller may
+    run several in turn on a fixed set of workgroups (each item starts with a
+    barrier before it reuses the LDS buffers). ``qkv_ring`` must hold
+    ``mixed_qkv``'s dtype, which the window body asserts.
+    """
+    _kda_retained_verify_window(
+        head_program_idx,
+        sequence_idx,
+        mixed_qkv,
+        qkv_ring,
+        conv_weights,
+        qkv_ring_heads,
+        f_a_out,
+        f_b_weight,
+        beta_logits,
+        state_pool,
+        read_indices,
+        output,
+        correction,
+        query_start_loc,
+        retained_key,
+        retained_decay,
+        retained_length,
+        live_indices,
+        record_slots,
+        u_channel_stride,
+        k_channel_stride,
+        d_page_stride,
+        d_head_stride,
+        d_pos_stride,
+        d_channel_stride,
+        length_stride,
+        live_stride,
+        slot_stride,
+        u_slot_stride,
+        u_head_stride,
+        u_pos_stride,
+        kg_slot_stride,
+        kg_head_stride,
+        kg_pos_stride,
+        read_stride,
+        query_stride,
+        slot_count,
+        max_row,
+        a_log,
+        dt_bias,
+        norm_gate,
+        norm_weight,
+        H,
+        D,
+        TOKENS_PER_SEQUENCE,
+        TOKEN_WIDTH,
+        VALUE_SPLITS,
+        HEAD_LANES,
+        False,
+        MIXED_ROW_STRIDE,
+        QKV_RING_SLOT_STRIDE,
+        CONV_WEIGHT_ROW_STRIDE,
+        CONV_WEIGHT_COL_STRIDE,
+        QKV_RING_HEAD_STRIDE,
+        QKV_RING_ROW_STRIDE,
+        F_A_ROW_STRIDE,
+        BETA_ROW_STRIDE,
+        CAPACITY,
+        STAGED_RECORDS,
+        STATE_POOL_PAGE_STRIDE,
+        NUM_POOL_SLOTS,
+        HAS_LOWER_BOUND,
+        LOWER_BOUND,
+        NORM_GATE_ROW_STRIDE,
+        NORM_EPS,
+        WARPS,
+    )
+
+
 @gluon.jit(
     launch_metadata=_split_verify_launch_metadata,
     # Strides keep their divisibility specialization so the record and state
@@ -2173,7 +2322,7 @@ def gluon_kda_retained_verify_split_gfx950(
 ):
     """Verify request ``program_id(1)``'s candidates for the value split
     ``program_id(0)`` of a request head (``kda_retained_verify_split_program``)."""
-    kda_retained_verify_split_program(
+    _kda_retained_verify_window(
         gl.program_id(0),
         gl.program_id(1),
         mixed_qkv,
