@@ -601,7 +601,7 @@ def test_only_the_recorded_independent_chain_owns_the_state_commit(monkeypatch, 
             return binding
 
     def forward(*, bs, ctx, sampling_info):
-        # The warmups and capture reuse the same context. Snapshot each value.
+        # The warmup and capture reuse the same context. Snapshot each value.
         forwards.append((forward_step.get_is_capture_mode(), ctx.graph_state_commit))
         return ()
 
@@ -639,8 +639,8 @@ def test_only_the_recorded_independent_chain_owns_the_state_commit(monkeypatch, 
     recorded = runner._capture_one(plan, observer=nullcontext())
 
     expected = binding if mode == "chain" else None
-    assert prepared == ([(plan.bs, 4)] if mode == "chain" else [])
-    assert forwards == [(False, None)] * 4 + [(True, expected)]
+    assert prepared == ([(plan.bs, 1)] if mode == "chain" else [])
+    assert forwards == [(False, None), (True, expected)]
     assert recorded.state_commit is expected
 
 

@@ -968,7 +968,7 @@ class ForwardStepRunner:
 
         Restores the query extent a round starts from first. Packed
         verification narrows ``ctx.input_num_tokens`` for the rest of the
-        forward that selected it, while the warmups and the capture share one
+        forward that selected it, while the warmup and the capture share one
         context. The grammar fill slices this round's verify candidates by
         that extent, so a narrowed context would record an empty copy and
         every replay would fill its masks from stale draft tokens.
@@ -1143,21 +1143,18 @@ class ForwardStepRunner:
         global _is_cuda_graph_phase
         _is_cuda_graph_phase = True
 
-        # Warm the same primary stream used by capture. Capture-only auxiliary
-        # branches use this graph phase to warm their own streams serially.
+        # Warm this exact shape and variant once on the capture stream.
+        # Auxiliary branches use the graph phase to warm their own streams.
         with self.device_module.stream(self.stream):
-            for _ in range(4):
-                self.device_module.synchronize()
-                self._capture_barrier()
-                self._prepare_sampling_capture(bs=bs, variant=sampler_variant)
-                # Keep warmup seq_lens >= q_len_per_req so no query row gets an
-                # empty causal span; a stale seq_len of 1 overflows to non-finite KV.
-                self.input_buffers.seq_lens_buf[:bs].fill_(self.max_tokens_per_req)
-                self._init_capture_metadata(
-                    bs, query_tokens=query_tokens, variant=variant
-                )
-                run_once()
-            # Order the reset below after the last warmup's stateful kernels.
+            self.device_module.synchronize()
+            self._capture_barrier()
+            self._prepare_sampling_capture(bs=bs, variant=sampler_variant)
+            # Keep warmup seq_lens >= q_len_per_req so no query row gets an
+            # empty causal span; a stale seq_len of 1 overflows to non-finite KV.
+            self.input_buffers.seq_lens_buf[:bs].fill_(self.max_tokens_per_req)
+            self._init_capture_metadata(bs, query_tokens=query_tokens, variant=variant)
+            run_once()
+            # Finish stateful kernels before resetting the sampler.
             self.device_module.synchronize()
 
         # Clear any per-pool state that warm-up dirtied at pool row 0,
@@ -1168,22 +1165,22 @@ class ForwardStepRunner:
         self.device_module.synchronize()
         self._capture_barrier()
 
-        # Warmups can switch a backend back to eager metadata objects. Restore
+        # Warmup can switch a backend back to eager metadata objects. Restore
         # the graph-backed metadata immediately before capture so replay-time
         # metadata refreshes update the same tensors recorded by the graph.
         self._init_capture_metadata(bs, query_tokens=query_tokens, variant=variant)
 
         # Fill sampler buffers OUTSIDE the capture so RNG ops aren't recorded.
         self._prepare_sampling_capture(bs=bs, variant=sampler_variant)
-        # Warmup forwards can mutate aliased metadata buffers, so refresh
+        # The warmup can mutate aliased metadata buffers, so refresh
         # them again immediately before graph capture records the final views.
         self._init_capture_metadata(bs, query_tokens=query_tokens, variant=variant)
 
         if self._graph_debug and self.device == "npu":
             self._snapshot_graph_metadata(plan.graph_key)
 
-        # Only the recorded forward owns publication. Eager warmups above
-        # use dummy rows and never establish a replay contract.
+        # Only the recorded forward owns publication. The eager warmup
+        # uses dummy rows and never establishes a replay contract.
         if (
             self.drafter is not None
             and self.drafter.supports_concurrent_state_commit
