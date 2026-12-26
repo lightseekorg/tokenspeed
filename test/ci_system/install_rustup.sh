@@ -30,7 +30,7 @@ trap 'rm -f "${installer}"' EXIT
 max_attempts=5
 delay=5
 for ((attempt = 1; attempt <= max_attempts; attempt++)); do
-    if curl --proto '=https' --tlsv1.2 -sSf --connect-timeout 30 \
+    if curl --proto '=https' --tlsv1.2 -sSf --connect-timeout 30 --max-time 60 \
         --output "${installer}" https://sh.rustup.rs &&
         sh "${installer}" -y --profile minimal "$@"; then
         exit 0
