@@ -226,7 +226,7 @@ def test_top_p_retains_distant_ties_across_probability_scales(enable_pdl: bool) 
 def test_top_p_small_batch_adjacent_cutoffs(enable_pdl: bool) -> None:
     # Only the last radix digit separates the two 1/8-scale values.
     # Move the budget one FP32 step across an exact cumulative mass.
-    probs = torch.zeros((3, 163840), device="cuda")
+    probs = torch.zeros((4, 163840), device="cuda")
     ids = [0, 8192, 131072, 163839]
     probs[:2, ids] = torch.tensor(
         [0.5, 0.25 - 2**-20, 0.125 + 2**-20, 0.125], device="cuda"
@@ -238,8 +238,16 @@ def test_top_p_small_batch_adjacent_cutoffs(enable_pdl: bool) -> None:
     lane[0] = 0.5
     lane[1] = 0.5 - 2**-18
     lane[2:258] = 2**-26
-    ks = torch.full((3,), _TOP_K_DISABLED, dtype=torch.int32, device="cuda")
-    ps = torch.tensor([0.875, 0.875 + 2**-24, 1 - 2**-24], device="cuda")
+    # Three live words for the same warp: pair words 0 and 3, then visit 31.
+    # Interleaving the pair would add six small values before the first peak.
+    # Word 3 rounds away after the peaks, but word 31 adds its mass in one go.
+    words = probs[3, ::512].view(-1, 8)
+    words[0, 6] = 0.5
+    words[0, 7] = 0.5 - 2**-22
+    words[3] = 2**-26
+    words[31, 0] = 2**-23
+    ks = torch.full((4,), _TOP_K_DISABLED, dtype=torch.int32, device="cuda")
+    ps = torch.tensor([0.875, 0.875 + 2**-24, 1 - 2**-24, 1 - 2**-24], device="cuda")
     got = fused_topk_topp_renorm(
         probs, ks, ps, enable_pdl=enable_pdl, in_place_skip=False
     )
@@ -250,6 +258,7 @@ def test_top_p_small_batch_adjacent_cutoffs(enable_pdl: bool) -> None:
         got[:2], expected / expected.sum(-1, keepdim=True), rtol=2e-6, atol=0
     )
     torch.testing.assert_close(got[2], probs[2] * (1 + 2**-18), rtol=0, atol=0)
+    torch.testing.assert_close(got[3], probs[3] * (1 + 2**-23), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("enable_pdl", [False, True])
