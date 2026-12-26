@@ -327,6 +327,7 @@ class PlatformInfo:
         if self.is_amd:
             names = {
                 (9, 5): "CDNA4",  # MI350
+                (11, 0): "RDNA3",
                 (12, 0): "RDNA4",
                 (12, 5): "CDNA5",
             }
@@ -685,6 +686,7 @@ def _detect_rocm_platform() -> PlatformInfo:
     # Map supported AMD architectures.
     arch_map = {
         "gfx950": ArchVersion(9, 5),  # MI350
+        "gfx1100": ArchVersion(11, 0),  # RDNA3
         "gfx1201": ArchVersion(12, 0),  # RDNA4
         "gfx1250": ArchVersion(12, 5),
     }
@@ -719,8 +721,9 @@ def _detect_rocm_platform() -> PlatformInfo:
 
 def _get_rocm_sm_features(arch: str) -> frozenset[str]:
     """Determine ROCm SM features from architecture."""
-    # gfx1201 uses portable kernels. Do not advertise CDNA matrix/async-copy
-    # capabilities until the corresponding implementations support RDNA4.
+    # gfx1100 and gfx1201 use portable kernels. Do not advertise CDNA
+    # matrix/async-copy capabilities until the corresponding implementations
+    # support RDNA3/RDNA4.
     features: set[str] = set()
 
     if arch in ("gfx950", "gfx1250"):

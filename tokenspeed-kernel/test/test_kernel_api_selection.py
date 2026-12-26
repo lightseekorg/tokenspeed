@@ -3871,8 +3871,11 @@ def test_gluon_mxfp4_swiglu_args_default_missing_values_to_standard_swiglu() -> 
 
 def test_gluon_dsa_prefill_topk_rejects_unsupported_page_size() -> None:
     registry = KernelRegistry.get()
-    if registry.get_by_name("gluon_dsa_prefill_topk_fp8_gfx950") is None:
-        pytest.skip("Gluon DSA top-k is AMD-only")
+    kernel = registry.get_by_name("gluon_dsa_prefill_topk_fp8_gfx950")
+    # Other AMD GPUs register the kernel, but its capability already rejects
+    # it before the page-size trait is checked.
+    if kernel is None or not kernel.capability.satisfied_by(Platform.get()):
+        pytest.skip("Gluon DSA top-k requires gfx950")
 
     with pytest.raises(kernel_NoKernelFoundError, match="traits"):
         _attention_dsa_prefill_topk(page_size=32, solution="gluon")
