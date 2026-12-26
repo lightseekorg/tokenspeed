@@ -4103,6 +4103,15 @@ input into E4M3 groups and use public scaled matrix multiplication. Both paths
 perform gate/up projection, clamped activation, and down projection. The matrix
 path reuses existing route sorting and shared activation quantization.
 
+The packed-large gate/up projection loads neighboring activation and weight
+scales together. It copies activation tiles directly into two alternating LDS
+buffers and overlaps each copy with weight loads and matrix instructions.
+In temporal cache mode, the gate/up projection prefetches the next gate
+weight and delays its up weight until after the current tile's compute.
+The existing tile transition waits for the copy before reading the next buffer.
+The temporal K4096/I512 producer matches its copy-lane placement to a
+16-byte LDS swizzle so the MFMA activation reads spread across the banks.
+
 ### gfx950 block-FP8 expert dequantization
 
 `gluon_fp8_block_dequantize` expands E4M3 experts `[E, N, K]` with one FP32
