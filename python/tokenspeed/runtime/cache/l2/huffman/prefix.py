@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -184,7 +184,13 @@ class HuffmanPrefix:
             )
 
     def write_back(
-        self, rows: TransferRows, lane: HostTransferLane, stream, *, prerequisite_stream
+        self,
+        rows: TransferRows,
+        lane: HostTransferLane,
+        stream,
+        *,
+        prerequisite_stream,
+        finish_event_factory: Callable[[Callable[[], Any]], Any] | None = None,
     ) -> PrefixWrite:
         """Submit a granted write. A launch failure must not produce a store ACK."""
         batch = _group_rows(rows, len(self._layout.groups))
@@ -200,7 +206,11 @@ class HuffmanPrefix:
                         batch, np.asarray(ticket.ids, dtype=np.int32)
                     )
                     self._pool.write_back(pairs, ids)
-                finish = device_module.Event()
+                finish = (
+                    device_module.Event()
+                    if finish_event_factory is None
+                    else finish_event_factory(device_module.Event)
+                )
                 finish.record(stream)
             return PrefixWrite(finish, partial(self._report_spills, blocks, ticket))
         except BaseException:
