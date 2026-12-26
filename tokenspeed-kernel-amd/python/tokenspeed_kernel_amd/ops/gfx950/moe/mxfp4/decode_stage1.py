@@ -427,6 +427,7 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
     BLOCK_K: gl.constexpr,
     BLOCK_M: gl.constexpr,
     PREFETCH_TILES: gl.constexpr,
+    CACHE_REPEATED: gl.constexpr,
     EXPERT_START: gl.constexpr,
     NUM_EXPERTS: gl.constexpr,
     MAX_ROWS: gl.constexpr,
@@ -442,8 +443,13 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
     routes per group) and ``plan_descriptors`` (start, count, expert per
     group). With ``PREGROUPED``, ``gluon_mxfp4_moe_route_groups_gfx950``
     already wrote that grouping, route map and group count, and every program
-    reads its jobs' groups as stage 2 does.
+    reads its jobs' groups as stage 2 does. ``CACHE_REPEATED`` requires
+    ``PREGROUPED`` so neighboring descriptors identify groups that can
+    cache the same gate and up weights.
     """
+    gl.static_assert(
+        not CACHE_REPEATED or PREGROUPED, "CACHE_REPEATED requires PREGROUPED"
+    )
     gl.static_assert(HIDDEN % BLOCK_K == 0, "route tiles require complete K tiles")
     gl.static_assert(
         BLOCK_N % 64 == 0 and (2 * INTERMEDIATE) % BLOCK_N == 0,
@@ -514,7 +520,7 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
         ncols = n * BLOCK_N + bn
         nscols = n * BLOCK_N + bsn
         acc = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, mfma)
-        acc = _direct_mxfp4_k_loop(
+        loop_args = (
             acc,
             ak,
             bk,
@@ -532,20 +538,54 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
             ncols,
             nscols,
             soff,
-            1,
-            XS0,
-            XS1,
-            SS0,
-            SS1,
-            TWO_I,
-            D,
-            TWO_I,
-            K_PACKED,
-            KP,
-            KS,
-            PREFETCH_TILES,
-            True,
         )
+        # Pregrouped descriptors are in expert order. Adjacent groups
+        # for the same expert read the same gate/up tiles, so let those
+        # loads stay in cache. A full group can still be the only group.
+        if CACHE_REPEATED:
+            previous = gl.load(plan_descriptors + gl.maximum(0, group - 1) * 3 + 2)
+            following = gl.load(
+                plan_descriptors + gl.minimum(groups - 1, group + 1) * 3 + 2
+            )
+            reuse = ((group > 0) & (previous == expert)) | (
+                (group + 1 < groups) & (following == expert)
+            )
+        else:
+            reuse = False
+        if reuse:
+            acc = _direct_mxfp4_k_loop(
+                *loop_args,
+                1,
+                XS0,
+                XS1,
+                SS0,
+                SS1,
+                TWO_I,
+                D,
+                TWO_I,
+                K_PACKED,
+                KP,
+                KS,
+                PREFETCH_TILES,
+                False,
+            )
+        else:
+            acc = _direct_mxfp4_k_loop(
+                *loop_args,
+                1,
+                XS0,
+                XS1,
+                SS0,
+                SS1,
+                TWO_I,
+                D,
+                TWO_I,
+                K_PACKED,
+                KP,
+                KS,
+                PREFETCH_TILES,
+                True,
+            )
         tile = _direct_swiglu_reduce(acc, 1.0, 0.0, 0.0, BLOCK_N // 2)
         packed, scale = _mxfp4_quantize_tile(tile)
         pr = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, packed.type.layout))

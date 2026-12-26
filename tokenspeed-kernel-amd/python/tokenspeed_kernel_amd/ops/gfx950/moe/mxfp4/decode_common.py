@@ -267,10 +267,8 @@ def _direct_mxfp4_load_weight_tile(
         offsets=b_off.to(gl.int32),
         mask=(n_cols < N_DIM) & (k_pack_b < K_PACKED),
         other=0,
-        # A route tile reads each weight tile about once a decode step, so it
-        # streams past the caches and leaves them to the activation rows every
-        # N tile re-reads. The direct decode reads an expert's weights once a
-        # route and keeps them cached for its other routes.
+        # Stream weights with little reuse to leave cache space for the
+        # activation rows every N tile reads.
         cache=".cs" if STREAM_WEIGHTS else None,
     )
     b_scale = gl.amd.cdna4.buffer_load(
