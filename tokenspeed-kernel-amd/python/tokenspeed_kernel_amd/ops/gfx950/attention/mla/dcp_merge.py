@@ -35,6 +35,7 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, release_wait_vmem
 from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, triton
+from tokenspeed_kernel_amd.ops.gfx950._peer_memory import PeerBuffer
 from tokenspeed_kernel_amd.ops.gfx950.attention.mla.dcp_value import (
     LATENT,
     WORLD,
@@ -44,7 +45,6 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.mla.dcp_value import (
     _thread_ids,
     _wait_words,
 )
-from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail.peer_memory import PeerBuffer
 
 cdna4 = gl.amd.cdna4
 
