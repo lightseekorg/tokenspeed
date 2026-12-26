@@ -285,16 +285,15 @@ def _load_swa_rows(
         return values, gl.load(cache + scale_offsets)
     lo, hi = _page_span(lane_slot, lane_valid, page_stride)
     near = page_base - lo <= 2**30
+    # Both page rounds issue unconditionally (a near tile's second masked
+    # off): a round past a branch on the first's data waited for it.
     values, scales = _swa_round(
         cache, lo, page_base, row, valid & near, chunks, lanes, CACHE
     )
-    if hi - lo > 2**30:
-        far, far_scales = _swa_round(
-            cache, hi, page_base, row, valid & ~near, chunks, lanes, CACHE
-        )
-        values = values | far
-        scales = scales | far_scales
-    return values, scales
+    far, far_scales = _swa_round(
+        cache, hi, page_base, row, valid & ~near, chunks, lanes, CACHE
+    )
+    return values | far, scales | far_scales
 
 
 @gluon.jit
