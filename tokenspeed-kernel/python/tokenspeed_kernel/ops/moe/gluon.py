@@ -2210,6 +2210,7 @@ if platform.is_amd:
             _extract_gluon_raw_w,
         )
         from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.tuning import (
+            _LOCAL_ROUTE_MAP_ROWS,
             _ROUTE_TILE_CONFIGS,
         )
         from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.scale_layout import (
@@ -2278,6 +2279,11 @@ if platform.is_amd:
             for min_rows, max_rows, _ in _ROUTE_TILE_CONFIGS.get(route_tile_shape, ())
             for rows in (min_rows, max_rows)
         }
+        if route_tile_shape in _LOCAL_ROUTE_MAP_ROWS:
+            # Cover alignment of both rows and rows * 8 (the route count)
+            # when the separate map resumes.
+            first = _LOCAL_ROUTE_MAP_ROWS[route_tile_shape].stop
+            route_tile_rows.update((first | 1, (first + 15) // 16 * 16))
         representatives = sorted(
             route_tile_rows
             | {

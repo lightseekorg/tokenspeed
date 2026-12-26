@@ -25,7 +25,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.quantization import dequantize_mxfp4
-from utils import assert_no_triton_compile, is_cdna4
+from utils import assert_no_triton_compile, is_cdna4, recorded_triton_launches
 
 if not is_cdna4():
     pytest.skip(
@@ -69,13 +69,16 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.moe_sorting import (  # noqa: E4
     gluon_mxfp4_moe_sort_histogram_prefix_gfx950,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage1 import (  # noqa: E402
+    gluon_mxfp4_moe_stage1_e2m1_wide_gfx950,
     gluon_mxfp4_moe_stage1_kernel,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage2 import (  # noqa: E402
     gluon_mxfp4_moe_stage2_1x2_kernel,
+    gluon_mxfp4_moe_stage2_e2m1_wide_gfx950,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.routing import (  # noqa: E402
     _local_route_map_kernel,
+    gluon_local_route_map,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.scale import (  # noqa: E402
     _gather_package_cdna4_scale_kernel,
@@ -1131,6 +1134,37 @@ def test_id_grouped_route_tiles_match_direct_under_replay(rows: int) -> None:
     check(mapping)
 
 
+def test_scatter_writes_original_route_slots() -> None:
+    # Straddle both ownership boundaries in a full and a partial scatter tile.
+    ids = torch.tensor(
+        [63, 64, 127, 128, 65, 126, 255, 0], device="cuda", dtype=torch.int32
+    ).repeat(33, 1)
+    weights = torch.full(ids.shape, 0.125, device="cuda")
+    mapping = torch.full((ids.numel(),), -2, device="cuda", dtype=torch.int32)
+
+    def sort(route_rank):
+        gluon_moe_sorting(
+            ids,
+            weights,
+            num_experts=64,
+            model_dim=4096,
+            out_dtype=torch.bfloat16,
+            block_size=64,
+            use_minimum_route_chunks=False,
+            runtime_rows=False,
+            deterministic_order=False,
+            single_chunk=True,
+            expert_start=64,
+            route_rank=route_rank,
+            local_route_map=mapping,
+        )
+
+    sort(None)
+    assert torch.equal(mapping, gluon_local_route_map(ids, 64, 64))
+    with pytest.raises(ValueError, match="route_rank and local_route_map"):
+        sort(torch.empty_like(mapping))
+
+
 @pytest.mark.parametrize("ep_size", [1, 4, 8])
 def test_package_muse_changed_graph_inputs(ep_size) -> None:
 
@@ -1198,6 +1232,8 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
         _moe_sorting_stage2_kernel,
         _moe_sorting_stage3_kernel,
         _moe_sorting_stage4_kernel,
+        gluon_mxfp4_moe_stage1_e2m1_wide_gfx950,
+        gluon_mxfp4_moe_stage2_e2m1_wide_gfx950,
         gluon_mxfp4_moe_stage1_kernel,
         gluon_mxfp4_moe_stage2_1x2_kernel,
         _gather_package_cdna4_scale_kernel,
@@ -1226,6 +1262,9 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
     if ep_size == 1:
         # Exercise every density-selected row tile with an unwarmed token tail.
         row_counts = (*row_counts[:-2], 263, 1031, 2055, 4103, *row_counts[-2:])
+    if ep_size == 4:
+        # Cover partial and full scatter tiles and the return to multiple chunks.
+        row_counts = (*row_counts[:-2], 258, 287, 288, 289, 291, *row_counts[-2:])
     for rows in row_counts:
         if rows == 53:
             warmup(128)
@@ -1289,11 +1328,14 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
             )
 
         def run_actual(output):
+            # Exercise both forms of the same prequantized input at the boundary.
+            separate = ep_size == 4 and rows == 288 and output is not None
             return moe_apply(
                 plan,
-                (packed, scales),
+                hidden if separate else (packed, scales),
                 module,
                 None,
+                x_quantized=(packed, scales) if separate else None,
                 topk_weights=weights,
                 topk_ids=ids,
                 do_finalize=False,
@@ -1303,8 +1345,21 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
 
         run_reference()
         with assert_no_triton_compile(*kernels):
-            allocated, _, allocated_map = run_actual(None)
-            supplied, _, supplied_map = run_actual(destination)
+            with recorded_triton_launches() as launches:
+                allocated, _, allocated_map = run_actual(None)
+                supplied, _, supplied_map = run_actual(destination)
+            if ep_size == 4 and 257 <= rows <= 291:
+                fused = rows <= 288
+                for kernel, expected in (
+                    (gluon_mxfp4_moe_sort_histogram_prefix_gfx950, fused),
+                    (_moe_sorting_stage1_kernel, not fused),
+                    (_moe_sorting_stage2_kernel, not fused),
+                    (_moe_sorting_stage3_kernel, not fused),
+                    (_moe_sorting_stage4_kernel, True),
+                    (_local_route_map_kernel, not fused),
+                ):
+                    count = launches.count(kernel.fn.__name__)
+                    assert count == (2 if expected else 0), launches
             torch.testing.assert_close(supplied, allocated, atol=0, rtol=0)
             torch.testing.assert_close(supplied_map, allocated_map, atol=0, rtol=0)
             graph = torch.cuda.CUDAGraph()
@@ -1313,8 +1368,8 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
                 actual, _, actual_map = run_actual(destination)
         assert actual.data_ptr() == destination.data_ptr()
         for phase in range(3):
-            new_hidden = _exact_mxfp4_activation(rows, 4096, generator)
-            new_packed, new_scales = _quantize_mxfp4_activation(new_hidden)
+            hidden.copy_(_exact_mxfp4_activation(rows, 4096, generator))
+            new_packed, new_scales = _quantize_mxfp4_activation(hidden)
             packed.copy_(new_packed)
             scales.copy_(new_scales)
             if phase == 0 and rows == 191 and ep_size > 1:

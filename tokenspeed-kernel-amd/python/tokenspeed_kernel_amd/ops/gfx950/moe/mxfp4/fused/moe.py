@@ -84,6 +84,7 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.routing import (
     gluon_route_supported,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.tuning import (
+    _LOCAL_ROUTE_MAP_ROWS,
     _ROUTE_TILE_MAX_M,
     _RouteTileConfig,
     _select_direct_stage1_prefetch_tiles,
@@ -2147,7 +2148,7 @@ def _package_fused_scale_routes(activation_format: str, routes: int) -> bool:
 
 
 def _package_single_chunk_sort(routes: int) -> bool:
-    """Whether a sorted-scale call sorts its routes as one chunk.
+    """Whether the staged sort runs as one chunk.
 
     The one-program histogram stays faster than the chunked sort through
     3072 routes.
@@ -2363,9 +2364,8 @@ def _maybe_gluon_package_mxfp4_prefill(
             "package prefill activation_format must be e2m1 or e4m3, "
             f"got {activation_format}"
         )
-    if (
-        x_quantized is not None or isinstance(hidden_states, tuple)
-    ) and activation_format != "e2m1":
+    prequantized = x_quantized is not None or isinstance(hidden_states, tuple)
+    if prequantized and activation_format != "e2m1":
         raise ValueError("prequantized package input must use the E2M1 format")
     operands = _package_prefill_operands(
         w13_weight, w2_weight, w13_mx_scale, w2_mx_scale
@@ -2499,6 +2499,19 @@ def _maybe_gluon_package_mxfp4_prefill(
         out_addend is not None and out is not None and do_finalize and not force_reduce
     )
     zero_out = fuse_scale and do_finalize and not force_reduce and not accumulate
+    # Scatter already knows which input slots this rank owns.
+    local_route_map = None
+    shape = (hidden_dim, inter_dim, n_experts, global_num_experts, top_k)
+    if (
+        not do_finalize
+        and config.wide_tiles
+        and b_layout == B_LAYOUT_GDOT128.value
+        and prequantized
+        and n_tokens in _LOCAL_ROUTE_MAP_ROWS.get(shape, ())
+    ):
+        local_route_map = torch.empty(
+            n_tokens * top_k, device=device, dtype=torch.int32
+        )
     destination = out
     routes, q_inter, stage2_scale, out = _package_prefill_gate_up(
         hidden_states,
@@ -2519,6 +2532,7 @@ def _maybe_gluon_package_mxfp4_prefill(
         intermediate_scale=None,
         output_k=_package_stage2_k(package_w2_scale),
         deterministic_order=False,
+        local_route_map=local_route_map,
         out=out,
         fuse_scale=fuse_scale,
         zero_out=zero_out,
@@ -2548,12 +2562,13 @@ def _maybe_gluon_package_mxfp4_prefill(
     if out_addend is not None and not accumulate:
         out.add_(out_addend(None))
     if not do_finalize:
-        from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.routing import (
-            gluon_local_route_map,
-        )
+        if local_route_map is None:
+            from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.routing import (
+                gluon_local_route_map,
+            )
 
-        expanded_idx = gluon_local_route_map(topk_ids, expert_start, n_experts)
-        return stage2_out, None, expanded_idx
+            local_route_map = gluon_local_route_map(topk_ids, expert_start, n_experts)
+        return stage2_out, None, local_route_map
     return out
 
 
@@ -2607,6 +2622,7 @@ def _package_prefill_gate_up(
     intermediate_scale: torch.Tensor | None,
     output_k: int,
     deterministic_order: bool,
+    local_route_map: torch.Tensor | None,
     out: torch.Tensor | None,
     fuse_scale: bool,
     zero_out: bool,
@@ -2617,7 +2633,8 @@ def _package_prefill_gate_up(
     ``fuse_scale`` (``_package_fuses_activation_scale``) one launch quantizes
     the tokens into sorted-route scales, and the sort runs as one chunk where
     ``_package_single_chunk_sort`` selects it; with ``zero_out`` that launch
-    also zeroes ``out``.
+    also zeroes ``out``. For prequantized inputs, ``local_route_map``
+    asks the scatter to record each owned route's original input slot.
     """
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.moe_sorting import (
         gluon_moe_sorting,
@@ -2656,8 +2673,10 @@ def _package_prefill_gate_up(
             deterministic_order=deterministic_order,
             expert_start=expert_start,
             out=out,
-            single_chunk=fuse_scale and _package_single_chunk_sort(n_tokens * top_k),
+            single_chunk=(fuse_scale or local_route_map is not None)
+            and _package_single_chunk_sort(n_tokens * top_k),
             route_rank=route_rank,
+            local_route_map=local_route_map,
         )
     )
 
@@ -2992,6 +3011,7 @@ def gluon_mxfp4_sorted_gate_up_gfx950(
         intermediate_scale=intermediate_scale,
         output_k=inter_dim,
         deterministic_order=True,
+        local_route_map=None,
         out=None,
         fuse_scale=False,
         zero_out=False,

@@ -57,6 +57,12 @@ different intermediate slices produce row-aligned outputs whose bytes and scale
 panels concatenate along K into the full intermediate; a down weight split by
 output columns then yields complete route values without a cross-rank sum.
 
+At 257–288 rows, the deferred EP4 path for prequantized E2M1 input
+(4096 hidden and intermediate columns, 64 of 256 experts per rank, top-8)
+uses one histogram and prefix scan before scattering the routes. The
+scatter also writes each local route's original slot and −1 for nonlocal
+routes. The two wide GEMMs keep their existing tiles and reduction order.
+
 For the staged package's second GEMM, TP uses direct BF16 atomic accumulation
 through 2048 tokens with E2M1 activations (64 with E4M3), and scratch-plus-FP32
 reduction at larger sizes. E2M1 atomics use adjacent column pairs per lane and

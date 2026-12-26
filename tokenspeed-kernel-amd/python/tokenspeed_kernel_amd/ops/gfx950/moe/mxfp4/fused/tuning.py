@@ -176,6 +176,14 @@ _GROUPED_MOE_CONFIGS = {
     for local_experts in (32, 64)
 }
 
+# On the deferred EP4 wide GDOT128 path, one histogram with nine 256-route
+# scatter programs saved 4.04 us per layer (2.19%) through the owner reduction
+# on MI355X. This covers up to 36 eight-token verify blocks. At 289 rows a
+# tenth scatter program competes for the same atomic counters. Keep that
+# unmeasured schedule and other GEMM layouts on their existing sort.
+# Key: hidden, intermediate, local/global experts, top-k.
+_LOCAL_ROUTE_MAP_ROWS = {(4096, 4096, 64, 256, 8): range(257, 289)}
+
 # SiTU package prefill, same key and entries; rows outside every range keep the
 # density-based fallback.
 _GROUPED_SITU_MOE_CONFIGS = {
