@@ -330,7 +330,8 @@ class DFlash2MonokernelState(MonokernelState):
             before it).
         rank: This process's rank in the TP8 group, which every piece is
             packed for.
-        compiled: Which binaries every rank compiled, by ``(last, rows)``:
+        chained: All five packed layers exchange partials directly in order.
+        compiled: Binaries compiled on each rank by ``(last, rows, chained)``:
             the last layer's (True) and the others' (False), at each row
             count.
         block_pending: Whether the layers' launches ran a block whose head
@@ -370,7 +371,12 @@ class DFlash2MonokernelState(MonokernelState):
         self.device_group: dist.ProcessGroup | None = None
         self.cpu_group: dist.ProcessGroup | None = None
         self.rank = rank
-        self.compiled: set[tuple[bool, int]] = set()
+        # Constructed after every layer has packed. One decision applies to
+        # the whole forward, which passes partials unchanged between layers.
+        self.chained = len(self.layers) == KERNEL_SHAPE["num_hidden_layers"] and all(
+            layer.layer_id == i for i, layer in enumerate(self.layers)
+        )
+        self.compiled: set[tuple[bool, int, bool]] = set()
         self.block_pending = False
         self.context_compiled: set[int] = set()
         # The current block's positions as int32 (start_step resets it).
@@ -669,15 +675,17 @@ class DFlash2MonokernelLayer(MonokernelLayer):
             step=state.step[:1],
             peer_bases=state.bases,
             layer_index=self.layer_id,
+            chained=state.chained,
         )
-        if (last, rows) not in state.compiled:
+        key = (last, rows, state.chained)
+        if key not in state.compiled:
             # A launch traps when its peers' values do not come within about
             # a minute, and a first launch compiles for longer on some ranks
             # than on others: every rank compiles, then the ranks meet. The
             # layers before the last share one binary.
             muse_spark_draft_layer_decode(self.fused, compile_only=True, **operands)
             dist.barrier(group=state.cpu_group)
-            state.compiled.add((last, rows))
+            state.compiled.add(key)
         muse_spark_draft_layer_decode(self.fused, compile_only=False, **operands)
         if last:
             state.lm_head_input = out

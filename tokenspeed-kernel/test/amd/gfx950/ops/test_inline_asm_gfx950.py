@@ -775,7 +775,7 @@ def _layer(rows, chain, full, tap=False, trace=False, parity=False):
     )  # fmt: skip
 
 
-def _draft_layer(rows, last):
+def _draft_layer(rows, last, chained):
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import draft_layer
 
     shapes = {
@@ -802,6 +802,7 @@ def _draft_layer(rows, last):
         k_cache=cache, v_cache=cache.clone(), cos_sin=_zeros(1 << 16, 128, dtype=_F32),
         scratch=_zeros(plan.scratch_pairs, dtype=_I64), step=_zeros(1, dtype=_I32),
         peer_bases=_zeros(8, dtype=_I64), layer=4 if last else 1, trace_buf=None,
+        chained=chained,
     )  # fmt: skip
 
 
@@ -885,10 +886,14 @@ VARIANTS = {
     "muse_layer-rows8-sliding-trace": lambda: _layer(8, 8, False, trace=True),
     "muse_layer-rows8-sliding-parity": lambda: _layer(8, 8, False, parity=True),
     # The DFlash2 draft: its layers, head (7 steps a request) and context write.
-    "muse_draft_layer-rows8": lambda: _draft_layer(8, False),
-    "muse_draft_layer-rows16": lambda: _draft_layer(16, False),
-    "muse_draft_layer-rows8-last": lambda: _draft_layer(8, True),
-    "muse_draft_layer-rows16-last": lambda: _draft_layer(16, True),
+    "muse_draft_layer-rows8": lambda: _draft_layer(8, False, False),
+    "muse_draft_layer-rows16": lambda: _draft_layer(16, False, False),
+    "muse_draft_layer-rows8-last": lambda: _draft_layer(8, True, False),
+    "muse_draft_layer-rows16-last": lambda: _draft_layer(16, True, False),
+    "muse_draft_layer-chained-rows8": lambda: _draft_layer(8, False, True),
+    "muse_draft_layer-chained-rows16": lambda: _draft_layer(16, False, True),
+    "muse_draft_layer-chained-rows8-last": lambda: _draft_layer(8, True, True),
+    "muse_draft_layer-chained-rows16-last": lambda: _draft_layer(16, True, True),
     "muse_draft_head-rows7": lambda: _draft_head(1),
     "muse_draft_head-rows14": lambda: _draft_head(2),
     "muse_draft_context-rows8": lambda: _draft_context(8),
