@@ -38,6 +38,20 @@ def test_torch_projection_matches_einsum_bitwise_in_token_major_rows(groups, tok
     weight = torch.nn.Parameter(
         torch.randn(groups, 384, 2048, device="cuda", dtype=torch.bfloat16)
     )
+    _check_projection(x, weight)
+
+
+@pytest.mark.parametrize("tokens", [2, 298])
+def test_grouped_projection_interleaved_output(tokens):
+    # V4.1 Flash can hit these shapes in decode and in a partial prefix replay.
+    groups, n, k = 8, 1024, 4096
+    torch.manual_seed(42)
+    x = torch.randn(tokens, groups, k, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(groups, n, k, device="cuda", dtype=torch.bfloat16)
+    _check_projection(x, weight)
+
+
+def _check_projection(x, weight):
     expected = torch.einsum("tgd,grd->tgr", x, weight)
 
     result = grouped_bf16_projection(x, weight, None, "torch")
