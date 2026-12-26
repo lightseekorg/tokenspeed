@@ -378,7 +378,7 @@ def test_owned_rows_inject_the_decode_junction_columns(monkeypatch):
     monkeypatch.setattr(
         mod.K3AttnComm,
         "attnres_junction",
-        SimpleNamespace(rank=2, columns=columns, max_rows=1024),
+        SimpleNamespace(rank=2, ranks=8, columns=columns, max_rows=1024),
     )
     # Below the owned-row widths no junction left columns.
     assert not comm.row_columns_ready(511)
@@ -400,7 +400,7 @@ def test_up_proj_inject_ar_keeps_owned_rows_in_the_decode_junction(
         shard_slice=(4, 2), weight=torch.full((2, 3), 2, dtype=torch.bfloat16)
     )
     monkeypatch.setattr(
-        mod.K3AttnComm, "attnres_junction", SimpleNamespace(max_rows=2048)
+        mod.K3AttnComm, "attnres_junction", SimpleNamespace(ranks=8, max_rows=2048)
     )
     monkeypatch.setattr(mod.K3MoeTailComm, "_multimem_group_name", "moe_tp8")
     latent = torch.ones(m, 3, dtype=torch.bfloat16)

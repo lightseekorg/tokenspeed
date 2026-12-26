@@ -187,8 +187,9 @@ class AttnResJunction:
 
         Eight ranks take the plain BT all-reduce's probe, whose bits the
         junction keeps; four ranks, where that all-reduce has no presets, take
-        what the kernel itself needs. Probes this rank only: callers vote on it
-        across the group before constructing.
+        what the kernel itself needs, and the group's multicast reach from the
+        fabric map gathered at distributed initialization. Callers vote on the
+        answer across the group before constructing.
         """
         import torch.distributed._symmetric_memory as symm_mem
         from tokenspeed_kernel.thirdparty.flashinfer.plain_all_reduce import (
@@ -202,6 +203,8 @@ class AttnResJunction:
             )
         if ranks != 4:
             return f"the AttnRes junction reduces over 4 or 8 ranks, not {ranks}"
+        if type(max_rows) is not int or max_rows <= 0:
+            return "AttnRes junction capacity must be positive"
         if hidden_size != 7168:
             return "the AttnRes junction is built for H7168"
         if not torch.cuda.is_available():
@@ -210,11 +213,15 @@ class AttnResJunction:
         if torch.cuda.get_device_capability(device)[0] != 10:
             return "the AttnRes junction requires SM10x"
         from flashinfer.comm.mnnvl import is_multicast_supported
+        from tokenspeed_kernel.ops.communication.fabric import multicast_reachable
 
         if symm_mem.get_backend(device) is None or not is_multicast_supported(
             device.index
         ):
             return "NVLink multicast symmetric memory is unavailable"
+        # Every rank's own multicast check can pass on a group split across hosts with no shared fabric.
+        if not multicast_reachable(group):
+            return "NVLink multicast does not reach every rank of the group"
         return None
 
     def __init__(self, group: dist.ProcessGroup, max_rows: int, hidden_size: int):
@@ -237,20 +244,33 @@ class AttnResJunction:
         recv_rows = -(-max_rows // self.ranks)
         width = hidden_size // self.RANKS
         bf16 = dict(dtype=torch.bfloat16, device=device)
+        # The owned-row buffers below exist only where mix_owned and gather_owned run: on 8 ranks.
+        owned = self.ranks == self.RANKS
         # One allocation holds the receive slots and mix_owned's Lamport rows of this rank's residual column block.
         recv_numel = 2 * self.ranks * recv_rows * hidden_size
-        mailboxes = symm_mem.empty((recv_numel + max_rows * width,), **bf16)
+        column_numel = max_rows * width if owned else 0
+        mailboxes = symm_mem.empty((recv_numel + column_numel,), **bf16)
         self.recv = mailboxes[:recv_numel].view(2, self.ranks, recv_rows, hidden_size)
-        self.column_rows = mailboxes[recv_numel:].view(max_rows, width)
+        self.column_rows: torch.Tensor | None = (
+            mailboxes[recv_numel:].view(max_rows, width) if owned else None
+        )
         # Parities 0 and 1 hold the junctions' rows, 2 and 3 gather_owned's.
-        self.gather = symm_mem.empty((4, max_rows, hidden_size), **bf16)
+        self.gather = symm_mem.empty((4 if owned else 2, max_rows, hidden_size), **bf16)
         # mix_owned's Lamport rows of the owned sums, and where the column block lands.
-        self.reduced = torch.empty((2, recv_rows, hidden_size), **bf16)
-        self.columns = torch.empty((max_rows, width), **bf16)
+        self.reduced: torch.Tensor | None = (
+            torch.empty((2, recv_rows, hidden_size), **bf16) if owned else None
+        )
+        self.columns: torch.Tensor | None = (
+            torch.empty((max_rows, width), **bf16) if owned else None
+        )
         # mix_owned's output rows, which every call overwrites: callers stream-order each output's readers before the next call.
-        self.mixed = torch.empty((max_rows, hidden_size), **bf16)
+        self.mixed: torch.Tensor | None = (
+            torch.empty((max_rows, hidden_size), **bf16) if owned else None
+        )
         # A share of residual rows for mix_owned's callers to keep.
-        self.residual = torch.empty((recv_rows, hidden_size), **bf16)
+        self.residual: torch.Tensor | None = (
+            torch.empty((recv_rows, hidden_size), **bf16) if owned else None
+        )
         recv_handle = symm_mem.rendezvous(mailboxes, group)
         gather_handle = symm_mem.rendezvous(self.gather, group)
         if not gather_handle.multicast_ptr:
@@ -264,20 +284,26 @@ class AttnResJunction:
             dtype=torch.int64,
             device=device,
         )
-        self.column_peers = torch.tensor(
-            [
-                int(b) + recv_numel * mailboxes.element_size()
-                for b in recv_handle.buffer_ptrs
-            ],
-            dtype=torch.int64,
-            device=device,
+        self.column_peers: torch.Tensor | None = (
+            torch.tensor(
+                [
+                    int(b) + recv_numel * mailboxes.element_size()
+                    for b in recv_handle.buffer_ptrs
+                ],
+                dtype=torch.int64,
+                device=device,
+            )
+            if owned
+            else None
         )
         gather_bytes = self.gather[0].numel() * self.gather.element_size()
         self.gather_multicast = [
-            int(gather_handle.multicast_ptr) + p * gather_bytes for p in range(4)
+            int(gather_handle.multicast_ptr) + p * gather_bytes
+            for p in range(self.gather.shape[0])
         ]
         for buffer in (mailboxes, self.gather, self.reduced):
-            buffer.view(torch.int32).fill_(-0x7FFF8000)  # -0.0 in both halves
+            if buffer is not None:
+                buffer.view(torch.int32).fill_(-0x7FFF8000)  # -0.0 in both halves
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
 

@@ -1009,12 +1009,19 @@ def test_the_attnres_junction_arms_on_attention_groups_of_four_or_eight_ranks(
     monkeypatch.setitem(global_server_args_dict, "force_deterministic_rsag", False)
     monkeypatch.setitem(global_server_args_dict, "batch_invariant_collectives", False)
     comm = object.__new__(kimi_k3_comm.K3AttnComm)
-    for moe_group in (tuple(range(ranks)), tuple(range(8))):
-        comm.mapping = SimpleNamespace(
-            attn=SimpleNamespace(tp_group=tuple(range(ranks))),
-            moe=SimpleNamespace(tp_ep_group=moe_group),
-        )
-        assert comm._attnres_junction_eligible() is eligible
+    attention = tuple(range(ranks))
+    for moe_group in (attention, tuple(range(8))):
+        for dense_group in (attention, tuple(range(8))):
+            comm.mapping = SimpleNamespace(
+                attn=SimpleNamespace(tp_group=attention),
+                moe=SimpleNamespace(tp_ep_group=moe_group),
+                dense=SimpleNamespace(tp_group=dense_group),
+            )
+            assert comm._attnres_junction_eligible() is eligible
+    # A dense MLP off the attention group runs no collective between two layers' junctions.
+    comm.mapping.dense = SimpleNamespace(tp_group=(0,))
+    assert not comm._attnres_junction_eligible()
+    comm.mapping.dense = SimpleNamespace(tp_group=tuple(range(8)))
     monkeypatch.setitem(global_server_args_dict, "batch_invariant_collectives", True)
     assert not comm._attnres_junction_eligible()
 
@@ -1036,6 +1043,17 @@ def test_the_moe_takes_the_junction_on_eight_ranks_of_the_attention_group(
     from tokenspeed.runtime.models.kimi_k3_comm import moe_shares_attnres_junction
 
     assert moe_shares_attnres_junction(Mapping(rank=0, **layout)) is shares
+
+
+@pytest.mark.parametrize("ranks", [4, 8])
+def test_owned_rows_need_an_eight_rank_junction(monkeypatch, ranks):
+    """Only an eight-rank junction leaves each rank its own rows; a four-rank one mixes every row."""
+    from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm
+
+    monkeypatch.setattr(
+        K3AttnComm, "attnres_junction", SimpleNamespace(ranks=ranks, max_rows=2048)
+    )
+    assert K3AttnComm.owns_rows(1024) is (ranks == 8)
 
 
 @pytest.mark.parametrize("ranks", [4, 8])
@@ -1276,9 +1294,13 @@ def test_the_owned_row_junctions_serve_decode_widths(monkeypatch, rows, owned):
     """From the measured threshold through the mailbox junction's rows; the row junction past them."""
     from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm
 
-    monkeypatch.setattr(K3AttnComm, "attnres_junction", SimpleNamespace(max_rows=2048))
+    monkeypatch.setattr(
+        K3AttnComm, "attnres_junction", SimpleNamespace(ranks=8, max_rows=2048)
+    )
     assert K3AttnComm.owns_rows(rows) is owned
-    monkeypatch.setattr(K3AttnComm, "attnres_junction", SimpleNamespace(max_rows=768))
+    monkeypatch.setattr(
+        K3AttnComm, "attnres_junction", SimpleNamespace(ranks=8, max_rows=768)
+    )
     assert K3AttnComm.owns_rows(rows) is (owned and rows <= 768)
     monkeypatch.setattr(K3AttnComm, "attnres_junction", None)
     assert not K3AttnComm.owns_rows(rows)
@@ -1297,7 +1319,7 @@ def test_owned_rows_gather_on_alternating_parities(monkeypatch):
     monkeypatch.setattr(
         K3AttnComm,
         "attnres_junction",
-        SimpleNamespace(max_rows=1024, gather_owned=gather),
+        SimpleNamespace(ranks=8, max_rows=1024, gather_owned=gather),
     )
     monkeypatch.setattr(K3AttnComm, "owned_gather_parity", 0)
     owned = torch.empty((64, 7168), dtype=torch.bfloat16)
@@ -1318,7 +1340,9 @@ def test_mix_for_moe_keeps_owned_rows_in_the_decode_junction(monkeypatch, rows):
     """At owned-row widths the attention junction scatters the residual's columns; below, the row junction is asked."""
     from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm
 
-    monkeypatch.setattr(K3AttnComm, "attnres_junction", SimpleNamespace(max_rows=1024))
+    monkeypatch.setattr(
+        K3AttnComm, "attnres_junction", SimpleNamespace(ranks=8, max_rows=1024)
+    )
     owned_mix = Mock(return_value="owned")
     row_mix = Mock(return_value=None)
     monkeypatch.setattr(K3AttnComm, "mix_owned_rows", owned_mix)
