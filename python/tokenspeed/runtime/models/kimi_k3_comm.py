@@ -492,6 +492,7 @@ class K3AttnComm:
         junction = cls.attnres_junction
         return (
             junction is not None
+            and junction.ranks == AttnResJunction.RANKS
             and _OWNED_JUNCTION_MIN_TOKENS <= rows <= junction.max_rows
         )
 
@@ -733,10 +734,14 @@ class K3AttnComm:
         deterministic = global_server_args_dict.get(
             "force_deterministic_rsag", False
         ) or global_server_args_dict.get("batch_invariant_collectives", False)
+        attention = set(self.mapping.attn.tp_group)
+        # Same-parity junctions need a group collective between them; a dense MLP off the attention group runs none.
+        dense_spans = attention <= set(self.mapping.dense.tp_group)
         return (
             current_platform().is_nvidia
             and not deterministic
-            and len(self.mapping.attn.tp_group) in (4, 8)
+            and len(attention) in (4, 8)
+            and dense_spans
         )
 
     @classmethod

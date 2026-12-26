@@ -46,6 +46,7 @@ from tokenspeed_kernel.ops.communication.allreduce_fusion import (
     all_reduce,
     create_all_reduce_workspace,
 )
+from tokenspeed_kernel.ops.communication.fabric import gather_fabric_map
 from tokenspeed_kernel.ops.residual import attn_res_fwd
 from tokenspeed_kernel.thirdparty.cuda.attn_res import (
     AttnResJunction,
@@ -91,6 +92,8 @@ def group():
     owns = not dist.is_initialized()
     if owns:
         dist.init_process_group("nccl", device_id=device, timeout=timedelta(minutes=20))
+    # The four-rank probe reads the fabric map a server gathers at distributed initialization.
+    gather_fabric_map()
     error = AttnResJunction.support_error(dist.group.WORLD, H, CAPACITY)
     supported = torch.tensor([int(error is None)], dtype=torch.int32, device=device)
     dist.all_reduce(supported, op=dist.ReduceOp.MIN)
