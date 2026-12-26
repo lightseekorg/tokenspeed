@@ -53,8 +53,8 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
     the same stream and workspace on every rank, including ranks with no tokens.
     """
 
-    def __init__(self, Config, kExternalInputs):
-        self._key = (Config.cache_key, kExternalInputs)
+    def __init__(self, Config, kExternalInputs, *, pair_scales=False):
+        self._key = (Config.cache_key, kExternalInputs, pair_scales)
         self.Config = Config
         for field in (
             "Input",
@@ -69,7 +69,7 @@ class MegaMoETwoStageCommComputeKernel(DeviceTemplate):
             setattr(self, field, getattr(Config, field))
         self.Stage2Epilogue = MegaMoETwoStage2Epilogue(self.Stage2Tiles)
         self.ActivationQuantizer = MxFp4ActivationQuantizer(Config)
-        self.Stage2Input = MxFp4Stage2Input(Config)
+        self.Stage2Input = MxFp4Stage2Input(Config, pair_scales=pair_scales)
         self.Workspace, self.Scheduler = MegaMoEWorkspace(
             Config
         ), MegaMoETwoStageScheduler(Config)
