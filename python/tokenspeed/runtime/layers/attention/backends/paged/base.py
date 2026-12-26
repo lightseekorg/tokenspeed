@@ -212,18 +212,34 @@ class PagedAttentionBackend(CachePoolBinding, ABC):
         """The verify cascade when a tree is bound and this forward verifies
         (``q_len > 1``), else None; ``seq_lens`` include the window.
 
-        A narrower verify of one request (``q_len`` below the window,
-        ``EagleHarness.decode_graph_query_capacities``) forwards the window's
+        A narrower verify (``q_len`` below the window,
+        ``EagleHarness.decode_graph_query_capacities``) forwards each request's
         first ``q_len`` nodes, which see no later node; the window keys past
-        them, never written this round, are masked out.
+        them, never written this round, are masked out. Several requests' rows
+        lead the mask words request-major (EAGLE-Harness's narrow verify).
+
+        Raises:
+            ValueError: a verify this leaf does not declare exact: several
+                requests' narrower rows (``packed_tree_verify_supported``),
+                or a one-row verify, each request's root alone
+                (``root_verify_decode_supported``; a leaf that declares it
+                decodes the root over ``_tree_root_seq_lens``).
         """
-        if self.tree_verify is None or q_len <= 1:
+        if self.tree_verify is None:
+            return None
+        name = type(self).__name__
+        if q_len == 1 and bs > 0 and not self.root_verify_decode_supported():
+            raise ValueError(
+                f"{name} has no exact one-row tree verify (the root alone): "
+                "root_verify_decode_supported() is False"
+            )
+        if q_len <= 1:
             return None
         nodes = self.tree_verify.num_nodes
-        if q_len != nodes and bs != 1:
+        if q_len != nodes and bs != 1 and not self.packed_tree_verify_supported():
             raise ValueError(
-                f"a {q_len}-row verify of a {nodes}-node window takes one request, "
-                f"not {bs}"
+                f"a {q_len}-row verify of a {nodes}-node window takes one "
+                f"request, not {bs}: {name}.packed_tree_verify_supported() is False"
             )
         return TreeCascadeRows(
             page_table=page_table,
@@ -233,6 +249,17 @@ class PagedAttentionBackend(CachePoolBinding, ABC):
             rows=q_len,
             window=nodes,
         )
+
+    def _tree_root_seq_lens(self, bs: int, q_len: int) -> torch.Tensor | None:
+        """A one-row verify's key lengths when a tree is bound: each request
+        verifies its root alone (an EAGLE-Harness W=0 round), which sees the
+        committed prefix and itself, not the window keys past it (never
+        written that round); else None. ``seq_lens`` include the window.
+        ``_tree_verify_rows`` refuses the verify where the leaf does not
+        declare it (``root_verify_decode_supported``)."""
+        if self.tree_verify is None or q_len != 1:
+            return None
+        return self.tree_prefix_lens_buf[:bs] + 1
 
     # ------------------------------------------------------------------
     # Static shape / lifecycle

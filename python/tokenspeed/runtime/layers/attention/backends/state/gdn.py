@@ -302,6 +302,23 @@ class GdnAttnBackend(CapacityPrefillBackend):
             and not self._defer_recurrent_state
         )
 
+    def packed_tree_verify_supported(self) -> bool:
+        """The shared base reads each request's leading nodes request-major
+        (``_tree_parents``, ``_verify_ancestors``, ``_verify_node_states``)
+        and commits the payload at their width (``set_verify_query_width``);
+        tested on GDN only (the Mamba2 kernels need NVIDIA). A ReplaySSM
+        workspace holds node states for its window's verify alone, so a width
+        that needs them where the window verifies chunked (below the chunked
+        minimum: none of EAGLE-Harness's 8 nodes and up) is refused
+        (``_verify_node_states``)."""
+        return True
+
+    def root_verify_decode_supported(self) -> bool:
+        """A one-row verify runs the shared base's plain decode step
+        (``_decodes_root_verify``), and its commit is a no-op; tested on GDN
+        only (the Mamba2 kernels need NVIDIA)."""
+        return True
+
     def _admits_capacity_prefill(self) -> bool:
         return self._prefill_capturable
 
