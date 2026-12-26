@@ -145,6 +145,7 @@ class InputBuffers:
             self.seq_lens_buf = torch.ones((max_bs,), dtype=torch.int32)
             self.force_single_token_verify_buf = torch.zeros(max_bs, dtype=torch.bool)
             self.invalid_drafts_buf = torch.zeros(max_bs, dtype=torch.bool)
+            self.reserved_slot = torch.zeros((), dtype=torch.int64)
             self.extend_prefix_lens_buf = torch.zeros(max_bs, dtype=torch.int32)
             self.extend_seq_lens_buf = torch.zeros(max_bs, dtype=torch.int32)
             # Each extend row's whole prompt: the sampling epilogue stops a
@@ -1148,7 +1149,9 @@ class InputBuffers:
 
     def verify_slots(self, slots: torch.Tensor) -> torch.Tensor:
         """Read the reserved slot for failed rows without changing request ownership."""
-        return torch.where(self.invalid_drafts_buf[: slots.numel()], 0, slots)
+        return torch.where(
+            self.invalid_drafts_buf[: slots.numel()], self.reserved_slot, slots
+        )
 
     def fill_dummy_decode_buffers(self, batch_size: int, total_tokens: int):
         """Prepare padded decode graph inputs for a rank with no real tokens."""

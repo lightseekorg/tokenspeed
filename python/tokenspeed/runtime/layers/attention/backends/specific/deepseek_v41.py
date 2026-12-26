@@ -595,7 +595,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._prepared_swa_writes: dict[
             tuple, tuple[torch.Tensor, torch.Tensor, torch.Tensor]
         ] = {}
-        self._index_geometry: dict[tuple, V41IndexGeometry] = {}
+        self._index_geometry: dict[tuple, V41IndexGeometry | torch.Tensor] = {}
         self._in_model_forward = False
         # Batched prefill attention packs requests' owner histories and SWA
         # keys into this persistent workspace; requests beyond it start
@@ -5127,6 +5127,15 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 and positions is decode.positions
                 and requests is decode.request_indices
             )
+            ordered_requests = None
+            if ordered and cacheable and requests.is_cuda:
+                requests_key = ("requests_i32", id(requests), start, stop)
+                ordered_requests = self._index_geometry.get(requests_key)
+                if ordered_requests is None:
+                    ordered_requests = requests[start:stop].to(torch.int32)
+                    self._index_geometry[requests_key] = ordered_requests
+            elif ordered and cacheable:
+                ordered_requests = requests[start:stop].contiguous()
             geometry = V41IndexGeometry(
                 positions,
                 requests,
@@ -5137,7 +5146,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     dsv41.new_index_metadata(
                         tile_table,
                         visible,
-                        (requests[start:stop].contiguous() if ordered else None),
+                        ordered_requests,
                         history_rows=history_rows,
                     )
                     if cacheable
