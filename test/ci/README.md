@@ -233,6 +233,12 @@ Typical use: adjust one runner instance without disturbing the same task's
 dispatch order on other GPU families. Priority only affects jobs within the
 same workflow stage. It does not change dependencies between stages.
 
+`accept_rate_threshold` (eval only) is a number in (0, 1]: the task fails when
+the mean speculative accept rate in the server, worker, and eval logs is
+lower, or when the logs have none. A draft model that loads wrong keeps the
+score, because the target model verifies every token, so `score_threshold`
+cannot catch it.
+
 `retries` (eval/perf only) is a non-negative integer: the pipeline restarts the
 managed server and reruns later stages that many extra times after a crash or
 score miss. Use it for infrastructure flakes (CUDA launch failure, NVLink
@@ -1054,15 +1060,19 @@ This is a manual launcher, not a GitHub Actions runner. Override its defaults
 with `TS_CI_ARTIFACT_ROOT`, `TS_CI_CACHE_DIR`, or
 `TS_CI_CONTAINER_IMAGE`.
 
-Slurm containers keep compiled kernels in the shared cache, one directory per
-node (`nodes/<node name>`), so a task reuses what earlier tasks compiled on the
-same node. `FLASHINFER_WORKSPACE_BASE` points there for FlashInfer's C++ and
-CuTe-DSL JIT artifacts (FlashInfer appends `.cache/flashinfer`; `XDG_CACHE_HOME`
-alone does not redirect it), and `TRITON_CACHE_DIR` points to `triton` inside
-it; otherwise Triton caches under the container's discarded home directory.
-Nodes must not share these directories: the cache is on NFS, and when two nodes
-compile the same kernel at once, one rewrites the files the other is reading,
-which fails with `Stale file handle` or a bus error.
+Slurm containers keep compiled kernels in the shared cache, because the
+libraries' default folders are discarded with the container.
+
+- DeepGEMM (`DG_JIT_CACHE_DIR`) and CuTe DSL (`CUTE_DSL_CACHE_DIR`) use one
+  directory for all nodes, `deep_gemm` and `cute_dsl`. Both write an entry to a
+  temporary directory and publish it with an atomic rename, so nodes can compile
+  the same kernel at once.
+- Triton (`TRITON_CACHE_DIR`) and FlashInfer (`FLASHINFER_WORKSPACE_BASE`, to
+  which it appends `.cache/flashinfer`; `XDG_CACHE_HOME` alone does not redirect
+  it) use one directory per node, `nodes/<node name>`. Nodes must not share
+  these: when two nodes compile the same kernel at once, one rewrites the files
+  the other is reading, which on NFS fails with `Stale file handle` or a bus
+  error.
 
 The default Slurm image pins Torch 2.14.0 and FlashInfer 0.7.8 by image digest.
 CUDA job setup installs FlashInfer 0.7.8 and cuDNN Frontend 1.34.0 from

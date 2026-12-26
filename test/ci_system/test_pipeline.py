@@ -2811,6 +2811,7 @@ def _run_timed_eval_task(
     eval_command=None,
     external_server=False,
     role_log=None,
+    task_fields=None,
 ):
     """Run an eval task through a real server process and a real command."""
     (tmp_path / "fake_server.py").write_text(FAKE_SERVER)
@@ -2848,6 +2849,7 @@ def _run_timed_eval_task(
             "ready": {"url": f"http://127.0.0.1:{port}/readiness", "interval": 1},
         },
         "eval": {"command": test_command},
+        **(task_fields or {}),
     }
     captured_env = {}
 
@@ -2968,10 +2970,75 @@ def test_eval_accept_rate_reads_server_log_cut_inside_a_character(tmp_path):
     server_log.write_bytes(b"INFO accept_rate: 0.75\n" + "INFO caf\u00e9".encode()[:-1])
 
     summary = pipeline.summarize_eval_accept_rate(
-        {"type": "eval"}, [], ["server", "eval"], server_log
+        {"type": "eval"}, [], ["server", "eval"], server_log, tmp_path
     )
 
     assert summary == {"accept_rate": 0.75, "samples": 1}
+
+
+def test_eval_accept_rate_reads_announced_worker_logs_once(tmp_path):
+    artifacts = tmp_path / ".ci-artifacts"
+    (artifacts / "pd").mkdir(parents=True)
+    (artifacts / "pd" / "decode.log").write_text("INFO accept_rate: 0.75\n")
+    server_log = artifacts / "server.log"
+    server_log.write_text("[pd] decode log=.ci-artifacts/pd/decode.log\n" * 2)
+
+    summary = pipeline.summarize_eval_accept_rate(
+        {"type": "eval"}, [], ["server", "eval"], server_log, artifacts
+    )
+
+    assert summary == {"accept_rate": 0.75, "samples": 1}
+
+
+@pytest.mark.parametrize(
+    ("log_line", "error"),
+    [
+        ("accept_rate: 0.70", None),
+        ("accept_rate: 0.23 accept_rate: 0.57", None),
+        ("accept_rate: 0.02", "accept rate 0.02 is below threshold 0.4"),
+        ("no speculation", "no accept rate was found"),
+    ],
+)
+def test_eval_fails_when_the_accept_rate_is_too_low(
+    monkeypatch, tmp_path, log_line, error
+):
+    return_code, result, _ = _run_timed_eval_task(
+        monkeypatch,
+        tmp_path,
+        server_mode="serve",
+        eval_command=f"echo '{log_line}'",
+        task_fields={"accept_rate_threshold": 0.4},
+    )
+
+    assert return_code == (0 if error is None else 1)
+    assert result["ok"] is (error is None)
+    if error is not None:
+        assert error in result["error"]
+
+
+def _eval_task_with_accept_rate_threshold(threshold):
+    import yaml as _yaml
+
+    task = _yaml.safe_load(_default_body("eval-a", ["slurm-gb200-4gpu"]))
+    task["type"] = "eval"
+    task["workflow_stage"] = "model-test"
+    task["accept_rate_threshold"] = threshold
+    return task
+
+
+@pytest.mark.parametrize("threshold", ["0.4", True, 0, 1.5])
+def test_accept_rate_threshold_must_be_a_rate(threshold):
+    task = _eval_task_with_accept_rate_threshold(threshold)
+
+    with pytest.raises(ValueError, match=r"must be a number in \(0, 1\]"):
+        pipeline.validate_task(task, Path("eval-a.yaml"))
+
+
+@pytest.mark.parametrize("threshold", [0.4, 1])
+def test_accept_rate_threshold_accepts_a_rate(threshold):
+    task = _eval_task_with_accept_rate_threshold(threshold)
+
+    pipeline.validate_task(task, Path("eval-a.yaml"))
 
 
 def test_disaggregated_server_reads_announced_role_logs(monkeypatch, tmp_path):

@@ -1473,7 +1473,7 @@ def test_gb300_slurm_per_commit_workflow_is_isolated_and_automatic():
     assert "TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS" not in plan_env
 
 
-def test_gb300_slurm_per_commit_matrix_excludes_nightly_tp8_tasks(monkeypatch):
+def test_gb300_slurm_per_commit_matrix_excludes_nightly_and_manual_tasks(monkeypatch):
     monkeypatch.delenv("TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS", raising=False)
 
     matrix = build_matrix(
@@ -1486,18 +1486,6 @@ def test_gb300_slurm_per_commit_matrix_excludes_nightly_tp8_tasks(monkeypatch):
     )
 
     assert matrix["include"] == [
-        {
-            "name": "eval-deepseek-v4.1-flash-pd-1p1d-dspark-gsm8k-gb300-slurm",
-            "type": "eval",
-            "config": (
-                "test/ci/eval/"
-                "deepseek-v4.1-flash-pd-1p1d-dspark-evalscope-gsm8k-gb300-slurm.yaml"
-            ),
-            "runner": "slurm-gb300-4gpu",
-            "priority": "normal",
-            "optional": False,
-            "workflow_stage": "model-test",
-        },
         {
             "name": "eval-kimi-k3-nvfp4-dp16-four-node-aime26-gb300-slurm",
             "type": "eval",

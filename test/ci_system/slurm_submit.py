@@ -475,9 +475,9 @@ def render_script(
     ]
     if task.declared_runner is not None:
         pipeline.append(f"--runner-override={task.runner}")
-    # Compile caches are per node. Nodes share the cache mount over NFS, so a
-    # kernel that two nodes compile at once is rewritten under the other
-    # node's reader, which fails with ESTALE or a bus error on a mapped file.
+    # Triton and FlashInfer caches are per node. Nodes share the cache mount
+    # over NFS, so a kernel that two nodes compile at once is rewritten under the
+    # other node's reader, which fails with ESTALE or a bus error on a mapped file.
     bootstrap = (
         'node_cache="/home/runner/.cache/nodes/'
         '${SLURMD_NODENAME:?Slurm sets SLURMD_NODENAME on every node}"; '
@@ -486,6 +486,10 @@ def render_script(
         'export FLASHINFER_WORKSPACE_BASE="$node_cache"; '
         # Triton otherwise caches in the discarded container home.
         'export TRITON_CACHE_DIR="$node_cache/triton"; '
+        # DeepGEMM and CuTe DSL publish each entry with an atomic rename, so all
+        # nodes share one directory and compile a kernel once.
+        "export DG_JIT_CACHE_DIR=/home/runner/.cache/deep_gemm; "
+        "export CUTE_DSL_CACHE_DIR=/home/runner/.cache/cute_dsl; "
         'export LD_LIBRARY_PATH="/opt/tokenspeed-cuda-runtime'
         '${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"; '
         'if ! python3 -c "import yaml" >/dev/null 2>&1; then '

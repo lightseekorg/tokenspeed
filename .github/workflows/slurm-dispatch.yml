@@ -39,6 +39,7 @@ on:
         type: choice
         options:
           - "off"
+          - test/ci/eval/deepseek-v4.1-flash-dspark-evalscope-gsm8k-gb200-slurm.yaml
           - test/ci/eval/deepseek-v4.1-flash-dspark-evalscope-gsm8k.yaml
           - test/ci/eval/deepseek-v4.1-flash-pd-1p1d-dspark-evalscope-gsm8k-gb300-slurm.yaml
           - test/ci/eval/ergo-bf16-dspark-tp16-four-node-evalscope-gsm8k-slurm.yaml
@@ -74,6 +75,7 @@ on:
           - test/ci/eval/qwen3.8-flash-next-fp8-evalscope-gsm8k.yaml
           - test/ci/eval/qwen3.8-flash-next-nvfp4-deferred-gdn-evalscope-gsm8k.yaml
           - test/ci/eval/qwen3.8-flash-next-nvfp4-evalscope-aime26.yaml
+          - test/ci/eval/qwen4-35b-a3b-nvfp4-mtp-evalscope-gsm8k-gb200-slurm.yaml
           - test/ci/perf/qwen3.5-397b-a17b-nvfp4-evalscope-agentic-b200-8gpu.yaml
           - test/ci/perf/qwen3.5-397b-a17b-nvfp4-evalscope-agentic.yaml
           - test/ci/perf/qwen3.5-397b-a17b-nvfp4-evalscope-longctx.yaml

@@ -27,6 +27,7 @@ import csv
 import glob
 import io
 import json
+import math
 import os
 import re
 import shlex
@@ -58,6 +59,7 @@ from ci_system.runtime_suite import (
 from ci_system.serving_startup import (
     STARTUP_TIMING_ENV,
     TaskTimer,
+    referenced_artifact_logs,
 )
 
 try:
@@ -303,6 +305,15 @@ def validate_task(data: Dict[str, Any], path: Path) -> None:
             raise ValueError(
                 f"{path}: {where} sets {DATA_PLANE_SYNC_DEBUG_ENV}; CI serves "
                 "with it set to error and a task cannot change it"
+            )
+    if "accept_rate_threshold" in data:
+        threshold = data["accept_rate_threshold"]
+        if data["type"] != "eval":
+            raise ValueError(f"{path}: accept_rate_threshold needs an eval task")
+        if type(threshold) not in (int, float) or not 0 < threshold <= 1:
+            raise ValueError(
+                f"{path}: accept_rate_threshold must be a number in (0, 1]; "
+                f"got {threshold!r}"
             )
     if "priority" in data:
         priority = data["priority"]
@@ -1388,6 +1399,7 @@ def summarize_eval_accept_rate(
     command_results: List[Dict[str, Any]],
     stages_run: List[str],
     server_log_path: Path | None,
+    artifacts_dir: Path,
 ) -> Dict[str, Any] | None:
     if task["type"] != "eval" or "eval" not in stages_run:
         return None
@@ -1400,9 +1412,15 @@ def summarize_eval_accept_rate(
     if server_log_path is not None and server_log_path.exists():
         # An external server's log is still being appended on another node, so
         # a read can end inside a multibyte character.
-        accept_rates.extend(
-            extract_accept_rates(server_log_path.read_text(errors="replace"))
-        )
+        server_log = server_log_path.read_text(errors="replace")
+        accept_rates.extend(extract_accept_rates(server_log))
+        # A disaggregated server logs each worker to a file it names here.
+        for worker_log in referenced_artifact_logs(
+            server_log, artifacts_dir, {server_log_path.resolve()}
+        ):
+            accept_rates.extend(
+                extract_accept_rates(worker_log.read_text(errors="replace"))
+            )
 
     if not accept_rates:
         print("[eval-accept-rate] no accept_rate found in eval logs", flush=True)
@@ -1417,6 +1435,31 @@ def summarize_eval_accept_rate(
         "accept_rate": average,
         "samples": len(accept_rates),
     }
+
+
+def check_eval_accept_rate_threshold(
+    task: Dict[str, Any],
+    accept_rate: Dict[str, Any] | None,
+    stages_run: List[str],
+) -> None:
+    """Fail an eval whose mean speculative accept rate is below its threshold.
+
+    A draft model that loads wrong leaves the score unchanged, because the
+    target model verifies every token, so only the accept rate shows it.
+    """
+    threshold = task.get("accept_rate_threshold")
+    if threshold is None or "eval" not in stages_run:
+        return
+    if accept_rate is None:
+        raise ValueError(
+            "accept_rate_threshold is configured but no accept rate was found"
+        )
+    rate = accept_rate["accept_rate"]
+    # The mean of rates such as 0.23 and 0.57 rounds to just below 0.4.
+    if rate < threshold and not math.isclose(rate, threshold):
+        raise RuntimeError(
+            f"eval accept rate {rate:g} is below threshold {threshold:g}"
+        )
 
 
 def parse_eval_score_threshold(threshold: Any) -> tuple[float, float | None]:
@@ -2279,7 +2322,11 @@ def execute_task(
                     )
 
         eval_accept_rate = summarize_eval_accept_rate(
-            task, command_results, stages_run, server_log_path
+            task,
+            command_results,
+            stages_run,
+            server_log_path,
+            repo_root / ".ci-artifacts",
         )
         eval_score_check = check_eval_score_threshold(
             task, command_results, stages_run, declared_runner
@@ -2289,6 +2336,7 @@ def execute_task(
                 f"eval score {eval_score_check['score']:g} does not satisfy "
                 f"threshold {eval_score_check['threshold']}"
             )
+        check_eval_accept_rate_threshold(task, eval_accept_rate, stages_run)
 
     try:
         if enable_perf_diagnostics:

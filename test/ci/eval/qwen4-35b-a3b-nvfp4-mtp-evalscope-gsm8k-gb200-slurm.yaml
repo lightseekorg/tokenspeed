@@ -1,0 +1,61 @@
+api_version: ci.tokenspeed.io/v1
+name: eval-qwen4-35b-a3b-nvfp4-mtp-gsm8k-gb200-slurm
+type: eval
+workflow_stage: model-test
+triggers:
+  - per-commit
+  - manual
+# The model modules this task serves; pull requests changing only other models skip it.
+model_sources:
+  - python/tokenspeed/runtime/models/qwen3_5.py
+  - python/tokenspeed/runtime/models/qwen3_5_moe.py
+  - python/tokenspeed/runtime/models/qwen3_vision.py
+  - python/tokenspeed/runtime/models/qwen4_exp.py
+  - python/tokenspeed/runtime/models/qwen4_exp_monokernel.py
+runner:
+  labels:
+    - slurm-gb200-1gpu
+env:
+  CI: "true"
+install:
+  - bash test/ci_system/install_deps.sh
+server:
+  command: >-
+    ts serve
+    --model nvidia/Qwen4-35B-A3B-NVFP4
+    --revision 00b1f612ea8c24739c2fc38d010d92ce54349e22
+    --trust-remote-code
+    --tensor-parallel-size 1
+    --moe-backend flashinfer_trtllm
+    --kv-cache-dtype nvfp4
+    --speculative-algorithm MTP
+    --max-model-len 16384
+    --max-num-seqs 16
+    --max-cudagraph-capture-size 16
+    --host 127.0.0.1
+    --port 8000
+  ready:
+    url: http://127.0.0.1:8000/readiness
+    timeout: 1800
+    interval: 10
+eval:
+  install:
+    - python3 -m uv venv --seed --clear /tmp/evalscope-perf && python3 -m uv pip install --python /tmp/evalscope-perf/bin/python 'evalscope[perf]==1.11.1'
+  # The checkpoint's own sampling defaults, on the first 200 questions.
+  command: >-
+    HF_HOME=${RUNNER_TEMP:-/tmp}/hf-eval-cache
+    /tmp/evalscope-perf/bin/evalscope eval
+    --model nvidia/Qwen4-35B-A3B-NVFP4
+    --api-url http://127.0.0.1:8000/v1
+    --api-key EMPTY_TOKEN
+    --datasets gsm8k
+    --dataset-hub huggingface
+    --dataset-args '{"gsm8k":{"dataset_id":"openai/gsm8k"}}'
+    --eval-batch-size 16
+    --limit 200
+    --generation-config '{"do_sample":true,"temperature":1.0,"top_p":0.95,"top_k":20,"seed":42,"max_tokens":8192}'
+report:
+  github_step_summary: true
+score_threshold: 0.90
+# A draft that loads wrong keeps the score but loses its acceptance.
+accept_rate_threshold: 0.4
