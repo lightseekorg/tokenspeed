@@ -99,14 +99,20 @@ def recorded(monkeypatch):
     return builds, selects
 
 
+# Decode rows every test layer reserves its top-k selections for, as startup
+# does for the scheduler's batch bound times the decode input tokens.
+_RESERVED_DECODE_ROWS = 288
+
+
 def _layer():
     layer = object.__new__(glm5.GlmDsaSparseAttentionMixin)
+    layer.index_topk = _TOPK
     layer.indexer_logits_dtype = torch.float32
     layer.attn_mqa = SimpleNamespace(layer_id=3)
     layer.indexer = SimpleNamespace(weights_softmax_scale=0.25)
     layer._decode_topk_indices_buffer = None
     layer._decode_topk_lens_buffer = None
-    layer._retired_decode_workspaces = []
+    layer.reserve_decode_topk_workspace(_RESERVED_DECODE_ROWS, torch.device("cpu"))
     return layer
 
 
@@ -146,7 +152,6 @@ def _decode_layer(layer, ctx, page_table, seq_lens, q_len, *, output=None):
         page_table=page_table,
         q_len_per_req=q_len,
         decode_start=0,
-        num_tokens=rows,
         num_decode_tokens=rows,
         topk=_TOPK,
     )
@@ -434,7 +439,6 @@ def test_mixed_round_decode_tiles_fit_the_extend_logits_budget(
         page_table=page_table,
         q_len_per_req=q_len,
         decode_start=extend_rows,
-        num_tokens=rows,
         num_decode_tokens=decode_rows,
         topk=_TOPK,
     )
@@ -449,6 +453,70 @@ def test_mixed_round_decode_tiles_fit_the_extend_logits_budget(
     tile_logits_bytes = tile_rows * _C48_TABLE_PAGES * page_size * 4
     assert tile_logits_bytes <= _LOGITS_BUDGET_MB << 20
     assert tile_rows % q_len == 0
+
+
+def _mixed_round(layer, extend_rows, requests, q_len):
+    """One mixed round's decode top-k: ``extend_rows`` extend rows, then
+    ``requests`` decode requests of ``q_len`` rows."""
+    seq_lens = torch.full((requests,), 1000, dtype=torch.int32)
+    page_table = torch.zeros((requests, 20), dtype=torch.int32)
+    ctx = _ctx(seq_lens, q_len)
+    ctx.num_extends = 1 if extend_rows else 0
+    rows = extend_rows + requests * q_len
+    output = glm5.GlmDsaIndexerOutput(
+        query=torch.zeros(rows, 4, 128, dtype=torch.bfloat16),
+        key=torch.empty(0),
+        weights=torch.zeros(rows, 4),
+    )
+    return layer._compute_decode_topk_indices_portable(
+        indexer_output=output,
+        ctx=ctx,
+        seq_lens=seq_lens,
+        page_table=page_table,
+        q_len_per_req=q_len,
+        decode_start=extend_rows,
+        num_decode_tokens=requests * q_len,
+        topk=_TOPK,
+    )
+
+
+def test_every_round_selects_into_the_reserved_decode_rows(host_decode_planning):
+    """The decode top-k's selections cover a round's decode rows only, in the
+    rows reserved at startup: a mixed round's chunk of extend rows takes
+    none, so no round allocates or grows them, and forward rows address them
+    past the extend rows."""
+    layer = _layer()
+    reserved = layer._decode_topk_indices_buffer
+    q_len = 6
+    for extend_rows, requests in ((0, 48), (8192, 2), (40, 47), (8192, 47)):
+        record = _mixed_round(layer, extend_rows, requests, q_len)
+        rows = requests * q_len
+        assert record.row_start == extend_rows
+        assert record.topk_indices.shape == (rows, _TOPK)
+        assert record.topk_indices.data_ptr() == reserved.data_ptr()
+        assert layer._decode_topk_indices_buffer is reserved
+        indices, lens = glm5.GlmDsaSparseAttentionMixin._slice_decode_topk(
+            record, extend_rows + q_len, extend_rows + rows
+        )
+        assert indices.data_ptr() == reserved[q_len].data_ptr()
+        assert lens.shape == (rows - q_len,)
+        if extend_rows:
+            with pytest.raises(RuntimeError, match="outside the decode top-k"):
+                glm5.GlmDsaSparseAttentionMixin._slice_decode_topk(
+                    record, extend_rows - 1, extend_rows + rows
+                )
+    # More decode rows than the scheduler admits is a broken contract.
+    with pytest.raises(RuntimeError, match="exceeds the 288 rows reserved"):
+        _mixed_round(layer, 64, 49, q_len)
+
+
+def test_a_layer_without_an_indexer_reserves_nothing():
+    layer = _layer()
+    layer.indexer = None
+    layer._decode_topk_indices_buffer = None
+    layer._decode_topk_lens_buffer = None
+    assert layer.reserve_decode_topk_workspace(64, torch.device("cpu")) == 0
+    assert layer._decode_topk_indices_buffer is None
 
 
 def _replicated_decode_plan(monkeypatch, ctx, score, *, invariant, fmt):
@@ -573,6 +641,7 @@ def test_an_owned_decode_topk_refuses_readers_of_another_placement():
     record = glm5.GlmDsaDecodeTopK(
         topk_indices=torch.arange(8, dtype=torch.int32).view(4, 2),
         topk_lens=torch.arange(4, dtype=torch.int32),
+        row_start=0,
         owned_placement=_PLACEMENT,
     )
     for other in (None, replace(_PLACEMENT, rank=1)):

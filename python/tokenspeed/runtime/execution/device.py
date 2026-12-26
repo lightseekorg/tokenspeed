@@ -2438,6 +2438,28 @@ def build_device_side(
                 prepare_logits_exchanges(
                     runner.model, max_tokens=max_batch_size * decode_input_tokens
                 )
+        # The DSA layers' decode top-k selections, as many rows as a forward
+        # decodes at most; reserved before cache planning, so no forward grows them.
+        reserved_topk: set[int] = set()
+        for runner in (target, draft):
+            if runner is None:
+                continue
+            # A layer a draft shares with its target is reserved once.
+            sparse_layers = [
+                module
+                for module in runner.model.modules()
+                if isinstance(module, GlmDsaSparseAttentionMixin)
+                and id(module) not in reserved_topk
+            ]
+            if not sparse_layers:
+                continue
+            with runner.memory_saver_adapter.named_region("runtime_states"):
+                for module in sparse_layers:
+                    reserved_topk.add(id(module))
+                    module.reserve_decode_topk_workspace(
+                        max_batch_size * decode_input_tokens,
+                        torch.device(server_args.device, gpu_id),
+                    )
         if (
             draft is not None
             and drafter_impl is not None

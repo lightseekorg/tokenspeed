@@ -305,6 +305,10 @@ class GlmDsaPrefillTopK(DsaPrefillTopK):
 class GlmDsaDecodeTopK:
     topk_indices: torch.Tensor
     topk_lens: torch.Tensor
+    # The forward row that ``topk_indices`` row 0 selects for: a mixed
+    # round's extend rows precede its decode rows and have no decode
+    # selection, so the selection starts at the first decode row.
+    row_start: int
     # DCP index metadata and its source, reused by the forward's later indexer layers.
     dcp_index: Any = None
     dcp_source: Any = None
@@ -529,8 +533,8 @@ class GlmDsaSparseAttentionMixin:
     ``indexer`` (its forward returns :class:`GlmDsaIndexerOutput`, and it has
     ``weights_softmax_scale``), ``index_topk``, ``skip_indexer_topk``,
     ``is_nextn``, the decode top-k workspaces
-    ``_decode_topk_indices_buffer`` / ``_decode_topk_lens_buffer`` /
-    ``_retired_decode_workspaces``, ``prefill_topk_tp_split``, and
+    ``_decode_topk_indices_buffer`` / ``_decode_topk_lens_buffer`` (None
+    until :meth:`reserve_decode_topk_workspace`), ``prefill_topk_tp_split``, and
     ``decode_topk_fork``: a :class:`StreamFork` whose open scope runs a
     decode round's top-k beside the query absorption, or, for an owned
     top-k, the absorption beside the indexer and the top-k
@@ -721,64 +725,55 @@ class GlmDsaSparseAttentionMixin:
             score_dtype=self.indexer_logits_dtype,
         )
 
-    def prepare_decode_topk_workspaces(
-        self, max_rows: int, device: torch.device
-    ) -> None:
-        """Allocate the decode top-k workspaces for ``max_rows`` rows before any
-        forward. Grown inside a forward, they could land in a freed transient
-        segment (such as an indexer's logits) and keep all of it reserved."""
-        self._get_decode_topk_workspace(max_rows, self.index_topk, device, None)
-        self._get_decode_topk_lens_workspace(max_rows, device, fill=False)
+    def decode_topk_columns(self) -> int:
+        """Entries of one decode row's top-k selection."""
+        return self.index_topk
 
-    def _get_decode_topk_workspace(
-        self,
-        rows: int,
-        cols: int,
-        device: torch.device,
-        fill_value: int | None = -1,
-    ) -> torch.Tensor:
-        buffer = self._decode_topk_indices_buffer
-        if (
-            buffer is None
-            or buffer.device != device
-            or buffer.shape[0] < rows
-            or buffer.shape[1] != cols
-        ):
-            # A captured CUDA graph may still reference the old buffer; keep
-            # it alive so a regrow never frees memory a graph replays into.
-            if buffer is not None:
-                self._retire_decode_workspace(buffer)
-            buffer = torch.empty(
-                (rows, cols),
-                dtype=torch.int32,
-                device=device,
-            )
-            self._decode_topk_indices_buffer = buffer
-        workspace = buffer[:rows]
-        if fill_value is not None:
-            workspace.fill_(fill_value)
-        return workspace
+    def reserve_decode_topk_workspace(self, max_rows: int, device: torch.device) -> int:
+        """Allocate the decode top-k's selection and counts for up to
+        ``max_rows`` decode rows, the most any forward carries (the scheduler's
+        batch bound times the decode input tokens of a request).
 
-    def _get_decode_topk_lens_workspace(
-        self,
-        rows: int,
-        device: torch.device,
-        fill: bool = True,
-    ) -> torch.Tensor:
-        buffer = self._decode_topk_lens_buffer
-        if buffer is None or buffer.device != device or buffer.numel() < rows:
-            if buffer is not None:
-                self._retire_decode_workspace(buffer)
-            buffer = torch.empty(
-                (rows,),
-                dtype=torch.int32,
-                device=device,
+        Every forward's decode top-k fills a prefix of these rows, eager or
+        captured, so captured graphs replay into them and no forward
+        allocates. The caller allocates them in a persistent region before
+        cache planning. A layer without an indexer selects nothing and
+        reserves nothing.
+
+        Returns:
+            The bytes allocated.
+        """
+        if self.indexer is None:
+            return 0
+        if max_rows <= 0:
+            raise ValueError(f"the decode top-k needs positive rows, got {max_rows}")
+        if self._decode_topk_indices_buffer is not None:
+            raise RuntimeError("the decode top-k workspace is already reserved")
+        self._decode_topk_indices_buffer = torch.empty(
+            (max_rows, self.decode_topk_columns()), dtype=torch.int32, device=device
+        )
+        self._decode_topk_lens_buffer = torch.empty(
+            (max_rows,), dtype=torch.int32, device=device
+        )
+        return (
+            self._decode_topk_indices_buffer.nbytes
+            + self._decode_topk_lens_buffer.nbytes
+        )
+
+    def _decode_topk_workspace(self, rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """The reserved selection and counts of ``rows`` decode rows."""
+        indices = self._decode_topk_indices_buffer
+        lens = self._decode_topk_lens_buffer
+        if indices is None or lens is None:
+            raise RuntimeError(
+                "reserve_decode_topk_workspace did not run before the decode top-k"
             )
-            self._decode_topk_lens_buffer = buffer
-        workspace = buffer[:rows]
-        if fill:
-            workspace.fill_(0)
-        return workspace
+        if rows > indices.shape[0]:
+            raise RuntimeError(
+                f"a decode top-k of {rows} rows exceeds the {indices.shape[0]} "
+                "rows reserved at startup"
+            )
+        return indices[:rows], lens[:rows]
 
     @staticmethod
     def _resolve_decode_q_len(
@@ -871,9 +866,9 @@ class GlmDsaSparseAttentionMixin:
         *,
         owned_placement: Any = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Rows ``[start, end)`` of the decode top-k. An owned top-k holds one
-        placement's local slots: only a reader of that ``owned_placement``
-        may take it."""
+        """Forward rows ``[start, end)`` of the decode top-k. An owned top-k
+        holds one placement's local slots: only a reader of that
+        ``owned_placement`` may take it."""
         if (
             decode_topk.owned_placement is not None
             and decode_topk.owned_placement != owned_placement
@@ -881,10 +876,14 @@ class GlmDsaSparseAttentionMixin:
             raise RuntimeError(
                 "the decode top-k holds local cache slots of another placement"
             )
-        return decode_topk.topk_indices[start:end], decode_topk.topk_lens[start:end]
-
-    def _retire_decode_workspace(self, buffer: torch.Tensor) -> None:
-        self._retired_decode_workspaces.append(buffer)
+        first, last = start - decode_topk.row_start, end - decode_topk.row_start
+        if first < 0 or last > decode_topk.topk_indices.shape[0]:
+            raise RuntimeError(
+                f"rows [{start}, {end}) are outside the decode top-k's rows "
+                f"[{decode_topk.row_start}, "
+                f"{decode_topk.row_start + decode_topk.topk_indices.shape[0]})"
+            )
+        return decode_topk.topk_indices[first:last], decode_topk.topk_lens[first:last]
 
     @staticmethod
     def _check_decode_q_len_per_req(q_len_per_req: int) -> None:
@@ -947,7 +946,6 @@ class GlmDsaSparseAttentionMixin:
             page_table=page_table,
             q_len_per_req=decode_window.q_len_per_req,
             decode_start=decode_window.start,
-            num_tokens=num_tokens,
             num_decode_tokens=decode_window.num_tokens,
             topk=topk,
             query_rider=query_rider,
@@ -963,7 +961,6 @@ class GlmDsaSparseAttentionMixin:
         page_table: torch.Tensor,
         q_len_per_req: int,
         decode_start: int,
-        num_tokens: int,
         num_decode_tokens: int,
         topk: int,
         query_rider: torch.Tensor | None = None,
@@ -992,21 +989,14 @@ class GlmDsaSparseAttentionMixin:
                     "the KV-parallel FP8 decode top-k quantizes its own index queries"
                 )
 
-        # The top-k kernels overwrite the whole workspace when they cover all
-        # rows; the sentinel pre-fills are only needed for mixed prefill,
-        # where leading rows stay unwritten but readable.
-        writes_full_workspace = decode_start == 0 and num_decode_tokens == num_tokens
-        topk_indices = self._get_decode_topk_workspace(
-            num_tokens,
-            topk,
-            q.device,
-            fill_value=None if writes_full_workspace else -1,
-        )
-        topk_slice = topk_indices[decode_start:decode_end]
-        topk_lens = self._get_decode_topk_lens_workspace(
-            num_tokens, q.device, fill=not writes_full_workspace
-        )
-        topk_lens_slice = topk_lens[decode_start:decode_end]
+        if topk != self.decode_topk_columns():
+            raise ValueError(
+                f"the decode top-k selects {self.decode_topk_columns()} "
+                f"entries a row, not {topk}"
+            )
+        # The selections cover the decode rows only, which every top-k
+        # kernel below writes whole.
+        topk_slice, topk_lens_slice = self._decode_topk_workspace(num_decode_tokens)
 
         metadata = ctx.attn_backend.forward_decode_metadata
         # _dsa_seq_lens_2d is per-token ([bs * q_len_per_req, 1]); skip the extend
@@ -1134,8 +1124,9 @@ class GlmDsaSparseAttentionMixin:
                 lens_out=topk_lens_slice,
             )
         return GlmDsaDecodeTopK(
-            topk_indices=topk_indices,
-            topk_lens=topk_lens,
+            topk_indices=topk_slice,
+            topk_lens=topk_lens_slice,
+            row_start=decode_start,
             dcp_index=dcp_index,
             dcp_source=None if dcp_index is None else metadata,
             dcp_q_len=q_len_per_req,
@@ -2989,7 +2980,6 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
         )
         self._decode_topk_indices_buffer: torch.Tensor | None = None
         self._decode_topk_lens_buffer: torch.Tensor | None = None
-        self._retired_decode_workspaces: list[torch.Tensor] = []
         self.decode_topk_fork = StreamFork(None)
 
     def input_takes_group_fp8_rows(self, rows: int) -> bool:
