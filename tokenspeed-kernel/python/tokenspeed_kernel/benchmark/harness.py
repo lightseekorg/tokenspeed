@@ -206,6 +206,11 @@ def _load_builtin_generators() -> None:
         prepare_mxfp4_linear,
         prepare_prepared_fp32_router_gemv,
     )
+    from tokenspeed_kernel.benchmark.generators.glm_loop import (
+        prepare_glm_loop_attn_front,
+        prepare_glm_loop_moe_ffn,
+        prepare_glm_loop_repeat_attn,
+    )
     from tokenspeed_kernel.benchmark.generators.kda import (
         prepare_kda_fused_paged_verify,
         prepare_kda_paged_prefill,
@@ -252,6 +257,12 @@ def _load_builtin_generators() -> None:
         prepare_post_norm_residual_pre_norm,
     )
 
+    for mode, prepare in (
+        ("glm_loop_attn_front", prepare_glm_loop_attn_front),
+        ("glm_loop_moe_ffn", prepare_glm_loop_moe_ffn),
+        ("glm_loop_repeat_attn", prepare_glm_loop_repeat_attn),
+    ):
+        _BENCHMARK_GENERATORS.setdefault(("monokernel", mode), prepare)
     _BENCHMARK_GENERATORS.setdefault(
         ("attention", "kda_paged_prefill"), prepare_kda_paged_prefill
     )

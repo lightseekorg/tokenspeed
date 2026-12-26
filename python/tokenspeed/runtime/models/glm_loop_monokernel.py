@@ -330,11 +330,7 @@ class GlmLoopMonokernelAttention(GlmLoopAttention):
         block_scale=None,
         hidden_fp8=None,
     ):
-        if not (
-            ctx.forward_mode.is_decode()
-            and hidden_states.shape[0]
-            in self.front_launches[self.front_kind(ctx.attn_backend.sparse_topk)]
-        ):
+        if not self.front_serves(hidden_states.shape[0], ctx):
             return super().forward(
                 positions, hidden_states, ctx, comm_manager, block_scale, hidden_fp8
             )
@@ -346,6 +342,21 @@ class GlmLoopMonokernelAttention(GlmLoopAttention):
         if ctx.draft_narrowing is not None:
             output = output.index_select(0, ctx.gather_ids)
         return self.o_proj(output)[0]
+
+    def front_serves(self, rows: int, ctx) -> bool:
+        return (
+            ctx.forward_mode.is_decode()
+            and rows
+            in self.front_launches[self.front_kind(ctx.attn_backend.sparse_topk)]
+        )
+
+    def layer_positions(self, positions, ctx):
+        # A front rotates by the T/H/W positions; it reads no gathered table.
+        # One answer holds for every visit: both kinds of target front and the
+        # repeat visits serve the same row counts, and the draft has one layer.
+        if self.front_serves(positions.shape[-1], ctx):
+            return positions
+        return super().layer_positions(positions, ctx)
 
     def front_kind(self, shared: SparseTopKShare) -> str:
         """The front launch of a decode step.

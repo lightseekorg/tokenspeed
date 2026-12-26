@@ -34,7 +34,9 @@ from torch.nn.parameter import Parameter, UninitializedParameter
 
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.distributed.comm_ops import (
+    acquire_all_reduce_outputs,
     all_reduce,
+    can_acquire_all_reduce_outputs,
     token_all_gather_rows,
     token_reduce_scatter,
 )
@@ -552,16 +554,31 @@ class VocabParallelEmbedding(torch.nn.Module):
             return token_reduce_scatter(
                 self._partial_lookup(ids), self.tp_group, counts
             )
-        output_parallel = self._partial_lookup(input_)
         if self.tp_size > 1 and reduce_results:
-            return all_reduce(output_parallel, self.tp_group)
-        return output_parallel
+            shape = (*input_.shape, self.embedding_dim)
+            if self._fused_shard_gather(input_) and can_acquire_all_reduce_outputs(
+                (shape,), self.weight, self.tp_group
+            ):
+                # The gather writes the partial into the reduction's producer
+                # memory, which the reduction reads in place: no staging copy.
+                (partial,) = acquire_all_reduce_outputs(
+                    (shape,), self.weight, self.tp_group
+                )
+                self._partial_lookup(input_, out=partial)
+                return all_reduce((partial,), self.tp_group)[0]
+            return all_reduce(self._partial_lookup(input_), self.tp_group)
+        return self._partial_lookup(input_)
 
-    def _partial_lookup(self, input_: torch.Tensor) -> torch.Tensor:
+    def _partial_lookup(
+        self, input_: torch.Tensor, out: torch.Tensor | None = None
+    ) -> torch.Tensor:
         """This rank's vocab shard's contribution to every row of ``input_``:
         the embedding of ids inside the shard, zero rows for the others. The
         sum over the TP group is the full embedding; a single rank's shard is
-        the whole table."""
+        the whole table. ``out`` (the fused gather's destination) is for the
+        fused gather only."""
+        if out is not None and not self._fused_shard_gather(input_):
+            raise ValueError("only the fused shard gather writes into out")
         if self._fused_shard_gather(input_):
             # One gather resolves the shard mask, the local index and the
             # zeroing of other ranks' rows.
@@ -579,6 +596,7 @@ class VocabParallelEmbedding(torch.nn.Module):
                     self.shard_indices.added_vocab_start_index,
                     self.shard_indices.added_vocab_end_index,
                 ),
+                out=out,
             )
         if self.tp_size == 1:
             # No shard mask here: clamp the out-of-range ids CUDA-graph capture warmup can feed.

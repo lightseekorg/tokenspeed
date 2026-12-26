@@ -59,8 +59,10 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel_amd._extern import (
     extern_compile_options,
+    realtime_clock,
     release_wait_vmem,
     sleep_one,
+    stop_on_fault,
 )
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail.peer_memory import PeerBuffer
@@ -114,6 +116,15 @@ def _thread_ids(NUM_WARPS: gl.constexpr):
 
 
 @gluon.jit
+def _peer_base(peers, rank):
+    """The buffer address of a rank known only at run time."""
+    base = peers[0]
+    for r in gl.static_range(1, len(peers)):
+        base = gl.where(rank == r, peers[r], base)
+    return base.to(gl.uint64)
+
+
+@gluon.jit
 def _read_seq(ctl):
     return gl.load(ctl + _SEQ_WORD, volatile=True) + 1
 
@@ -133,9 +144,15 @@ def _put_word(desc, index, value, NUM_WARPS: gl.constexpr):
 
 
 @gluon.jit
-def _wait_words(desc, first, count, seq, NUM_WARPS: gl.constexpr):
+def _wait_words(desc, first, count, seq, timeout_ticks, NUM_WARPS: gl.constexpr):
     """Spin until words ``first .. first + count`` of ``desc`` reach ``seq``
-    (newer values across int32 wraparound count as reached)."""
+    (newer values across int32 wraparound count as reached).
+
+    A wait that takes ``timeout_ticks`` of the 100 MHz clock stops the launch
+    with an illegal memory access, which the next runtime call raises; None
+    waits without a limit. Only every 64th poll reads the clock, and the 64th
+    starts it.
+    """
     tid = _thread_ids(NUM_WARPS)
     for base in range(0, count, 64 * NUM_WARPS):
         live = base + tid < count
@@ -143,12 +160,51 @@ def _wait_words(desc, first, count, seq, NUM_WARPS: gl.constexpr):
             desc, first + base + tid, mask=live, sem="relaxed", scope="sys"
         )
         pending = gl.max(gl.where(live & ((seen - seq) < 0), 1, 0), axis=0)
+        polls, start = 0, gl.full((), 0, gl.int64)
         while pending != 0:
             sleep_one()
             seen = cdna4.buffer.atomic_load(
                 desc, first + base + tid, mask=live, sem="relaxed", scope="sys"
             )
             pending = gl.max(gl.where(live & ((seen - seq) < 0), 1, 0), axis=0)
+            if timeout_ticks is not None:
+                polls += 1
+                if polls % 64 == 0:
+                    now = realtime_clock()
+                    start = gl.where(start == 0, now, start)
+                    if now - start > timeout_ticks:
+                        stop_on_fault()
+
+
+@gluon.jit
+def _source_weights(lses, MIN_NORMAL: gl.constexpr):
+    """Each source's softmax weight, as ``combine_dcp_attention_partials``
+    computes it; ``lses`` hold -inf for an empty source, and one NaN makes
+    every weight NaN."""
+    SOURCES: gl.constexpr = len(lses)
+    gl.static_assert((SOURCES == 8) | (SOURCES == 9))
+    maximum = lses[0]
+    has_nan = lses[0] != lses[0]
+    for source in gl.static_range(1, SOURCES):
+        maximum = gl.maximum(maximum, lses[source])
+        has_nan = has_nan | (lses[source] != lses[source])
+    safe_max = gl.where(maximum == -float("inf"), 0.0, maximum)
+    scaled = ()
+    for source in gl.static_range(SOURCES):
+        scaled += (gl.exp(lses[source] - safe_max),)
+    # Paired as the records combine sums its sources: each round adds the upper
+    # half onto the lower, so a ninth source meets the first.
+    first = scaled[0]
+    if SOURCES == 9:
+        first = first + scaled[8]
+    total = ((first + scaled[4]) + (scaled[2] + scaled[6])) + (
+        (scaled[1] + scaled[5]) + (scaled[3] + scaled[7])
+    )
+    denominator = gl.maximum(total, MIN_NORMAL)
+    weights = ()
+    for source in gl.static_range(SOURCES):
+        weights += (gl.where(has_nan, float("nan"), scaled[source] / denominator),)
+    return weights
 
 
 @gluon.jit
@@ -304,10 +360,7 @@ def gluon_mla_dcp_value_gfx950(
         xa = _x_tile(x_desc, x_rows, x_columns, x_row_stride, 0, rows)
         xb = _x_tile(x_desc, x_rows, x_columns, x_row_stride, 1, rows)
 
-        peer = peers[0]
-        for r in gl.static_range(1, WORLD_SIZE):
-            peer = gl.where(owner == r, peers[r], peer)
-        peer = peer.to(gl.uint64)
+        peer = _peer_base(peers, owner)
         slot_base = peer + _CTL_BYTES + slot * SLOT_BYTES
         v_desc = cdna4.buffer.make_buffer_descriptor(
             gl.multiple_of(slot_base.to(gl.pointer_type(gl.bfloat16)), 16), DATA_BYTES
@@ -422,7 +475,7 @@ def gluon_mla_dcp_value_gfx950(
                 mask=live[:, None],
                 other=0.0,
             ).to(gl.float32)
-        _wait_words(own_ctl_desc, 0, UNITS, seq, NUM_WARPS)
+        _wait_words(own_ctl_desc, 0, UNITS, seq, None, NUM_WARPS)
 
         slot_base = own + _CTL_BYTES + slot * SLOT_BYTES
         v_desc = cdna4.buffer.make_buffer_descriptor(
@@ -449,30 +502,11 @@ def gluon_mla_dcp_value_gfx950(
                     v_desc, v_offsets, mask=live[:, None], scope="sys"
                 ).to(gl.float32),
             )
-        maximum = lses[0]
-        has_nan = lses[0] != lses[0]
-        for source in gl.static_range(1, WORLD_SIZE):
-            maximum = gl.maximum(maximum, lses[source])
-            has_nan = has_nan | (lses[source] != lses[source])
-        safe_max = gl.where(maximum == -float("inf"), 0.0, maximum)
-        scaled = ()
-        for source in gl.static_range(WORLD_SIZE):
-            scaled += (gl.exp(lses[source] - safe_max),)
-        if WORLD_SIZE == 8:
-            # Paired as the records combine sums its eight sources.
-            total = ((scaled[0] + scaled[4]) + (scaled[2] + scaled[6])) + (
-                (scaled[1] + scaled[5]) + (scaled[3] + scaled[7])
-            )
-        else:
-            total = scaled[0]
-            for source in gl.static_range(1, WORLD_SIZE):
-                total = total + scaled[source]
-        denominator = gl.maximum(total, MIN_NORMAL)
+        weights = _source_weights(lses, MIN_NORMAL)
         acc = gl.zeros([_TILE, _V], gl.float32, layout)
         for source in gl.static_range(WORLD_SIZE):
-            weight = gl.where(has_nan, float("nan"), scaled[source] / denominator)
             empty = (lses[source] == -float("inf"))[:, None]
-            acc = acc + gl.where(empty, 0.0, values[source]) * weight[:, None]
+            acc = acc + gl.where(empty, 0.0, values[source]) * weights[source][:, None]
         result = acc.to(gl.bfloat16)
         if GATED:
             result = (result.to(gl.float32) * (1.0 / (1.0 + gl.exp(-gate)))).to(
@@ -480,7 +514,7 @@ def gluon_mla_dcp_value_gfx950(
             )
         gl.store(out_ptr + out_offsets, result, mask=live[:, None])
     else:
-        _wait_words(own_ctl_desc, _START_WORD, last, seq, NUM_WARPS)
+        _wait_words(own_ctl_desc, _START_WORD, last, seq, None, NUM_WARPS)
         _put_word(own_ctl_desc, _SEQ_WORD, seq, NUM_WARPS)
 
 

@@ -131,3 +131,13 @@ only for changed owners. Decode rows retain their committed lengths. Each
 upload owns its pinned source until the asynchronous copy completes.
 Engram reads the raw IDs for lookbacks and hashes. The same operation writes
 the bounded IDs used by the embedding to separate storage.
+
+## Eagle chain draft step
+
+`advance_draft_chain_step` ends one Eagle chain draft step in one launch: it
+writes the step's ids (mapped through `hot_token_ids` when the draft has its
+own vocabulary) into the verify window's column and, before another step,
+moves every request's draft position and draft sequence length one token on.
+CUDA and ROCm run one Triton kernel over the requests; the column, the batch
+and whether a step follows are runtime arguments. Other devices run the copy
+and the two adds it replaces.
