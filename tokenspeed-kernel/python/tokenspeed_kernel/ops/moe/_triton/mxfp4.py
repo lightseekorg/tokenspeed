@@ -253,7 +253,10 @@ def _quantize_mxfp4_routine(values, valid_mask):
     exponents = (bits >> 23) & 0xFF
     original_mantissas = bits & 0x7FFFFF
     is_subnormal = exponents < 127
-    exponent_shift = 127 - (exponents + 1)
+    # A value far below the scale shifts out entirely. Bound the shift: a
+    # 32-bit shift by 32 or more is undefined, and AMD GPUs keep its low five
+    # bits, which can give such a value code 0.5 or 1 instead of 0.
+    exponent_shift = tl.minimum(127 - (exponents + 1), 31)
     subnormal_mantissas = 0x400000 | (original_mantissas >> 1)
     mantissas = tl.where(
         is_subnormal,
