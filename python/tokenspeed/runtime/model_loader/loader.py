@@ -279,6 +279,30 @@ def _load_kv_cache_scales(model: nn.Module, scales: dict[str, torch.Tensor]) -> 
     model.load_kv_cache_scales(scales)
 
 
+def _barrier_checkpoint_load_group(
+    load_group: tuple[int, ...] | None,
+    mapping: Mapping,
+) -> None:
+    """Align participating ranks on Gloo after checkpoint reads complete.
+
+    Device process groups initialize lazily on their first collective or
+    communicator lookup and can have a much shorter connect timeout than cold
+    checkpoint read skew across ranks or nodes. Waiting on the CPU/Gloo group
+    keeps fast ranks from timing out in post-load hooks or communication setup.
+    """
+    if not torch.distributed.is_initialized():
+        return
+    ranks = tuple(mapping.world_group if load_group is None else load_group)
+    if len(ranks) <= 1:
+        return
+    from tokenspeed.runtime.distributed.process_group_manager import (
+        process_group_manager,
+    )
+
+    gloo_group = process_group_manager.get_process_group("gloo", ranks)
+    torch.distributed.barrier(group=gloo_group)
+
+
 @dataclasses.dataclass(frozen=True)
 class LoadedCheckpointSource:
     """One resolved checkpoint and its explicitly selected shards, if any."""
@@ -712,6 +736,19 @@ class DefaultModelLoader(BaseModelLoader):
                         self.load_config,
                     )
 
+            synced = False
+
+            def sync_loaded_ranks() -> None:
+                nonlocal synced
+                if synced:
+                    return
+                with startup_phase("weights.sync"):
+                    _barrier_checkpoint_load_group(
+                        self.load_config.checkpoint_load_group,
+                        model_config.mapping,
+                    )
+                synced = True
+
             with startup_phase("weights.read_copy"):
                 kv_cache_scales: dict[str, torch.Tensor] = {}
                 checkpoint_shapes: dict[str, tuple[int, ...]] = {}
@@ -726,6 +763,8 @@ class DefaultModelLoader(BaseModelLoader):
                     ):
                         checkpoint_shapes.update(prepared.read_shapes())
                         yield from prepared.weights
+                    # Align ranks before model.load_weights() runs post_load_weights().
+                    sync_loaded_ranks()
 
                 model.load_weights(
                     split_kv_cache_scales(startup_weights(), kv_cache_scales)
@@ -733,6 +772,7 @@ class DefaultModelLoader(BaseModelLoader):
                 self.checkpoint_shapes = checkpoint_shapes
                 if kv_cache_scales:
                     _load_kv_cache_scales(model, kv_cache_scales)
+                sync_loaded_ranks()
 
             with startup_phase("weights.postprocess"):
                 run_post_load_hooks(model, target_device)
@@ -1064,6 +1104,12 @@ class ShardedStateLoader(BaseModelLoader):
                         state_dict.pop(key)
             if state_dict:
                 raise ValueError(f"Missing keys {tuple(state_dict)} in loaded state!")
+
+        with startup_phase("weights.sync"):
+            _barrier_checkpoint_load_group(
+                self.load_config.checkpoint_load_group,
+                model_config.mapping,
+            )
 
         post_quant_warmup = getattr(model, "post_quant_warmup", None)
         if callable(post_quant_warmup):
