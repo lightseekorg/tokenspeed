@@ -174,7 +174,7 @@ class _DsaAttention(nn.Module):
     (``decode_front_caches``). (The regular module needs a KV pool and an
     attention backend this test does not set up.)"""
 
-    def __init__(self, tokens: int, generator, caches) -> None:
+    def __init__(self, generator, caches) -> None:
         super().__init__()
         H, q_lora, kv_lora, heads, nope = 4096, 1536, 512, 16, 256
         cuda = {"device": "cuda", "generator": generator}
@@ -204,7 +204,6 @@ class _DsaAttention(nn.Module):
             "ape": torch.zeros(4, 128, device="cuda"),
             "w_kc": bf(heads, kv_lora, nope),
             "constants": {
-                "tokens": tokens,
                 "page": 64,
                 "index_rows": 16,
                 "norm_eps": 1e-6,
@@ -214,8 +213,10 @@ class _DsaAttention(nn.Module):
         self.caches = caches
 
     def monokernel_front_tensors(self, tokens: int) -> dict:
-        assert tokens == self.front["constants"]["tokens"]
-        return self.front
+        return {
+            **self.front,
+            "constants": {**self.front["constants"], "tokens": tokens},
+        }
 
     def decode_front_caches(self, ctx, rows: int):
         del ctx
@@ -296,6 +297,7 @@ def _check_release(rank: int, device: torch.device, release_cycles: int) -> None
     from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
     from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
     from tokenspeed.runtime.models.glm53_flash_monokernel import (
+        MAX_ROWS,
         Glm53FlashMonokernel,
         served_rows,
     )
@@ -314,7 +316,6 @@ def _check_release(rank: int, device: torch.device, release_cycles: int) -> None
     assert [not config.is_kda_layer(i) for i in range(8)] == [
         i in dsa_layers for i in range(8)
     ]
-    global_server_args_dict["speculative_num_draft_tokens"] = 6
     global_server_args_dict["enable_memory_saver"] = True
     saver = TorchMemorySaverAdapter.create(enable=True, device=str(device))
     quant = Mxfp4Config.from_config(_QUARK_DYNAMIC_MXFP4)
@@ -357,7 +358,7 @@ def _check_release(rank: int, device: torch.device, release_cycles: int) -> None
 
     with saver.region(tag="weights", enable_cpu_backup=True):
         # The DSA fronts' weights in their own dtypes (FP32 scales and norms).
-        fronts = {i: _DsaAttention(6, replicated, caches) for i in dsa_layers}
+        fronts = {i: _DsaAttention(replicated, caches) for i in dsa_layers}
         with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
             layers = [
                 _Layer(config, mapping, quant, i, replicated, fronts.get(i))
@@ -493,6 +494,14 @@ def _check_release(rank: int, device: torch.device, release_cycles: int) -> None
         assert [t.data_ptr() for t in retained] == addresses
         check()
     torch.cuda.synchronize(device)
+
+    # Plain decode packs the same layers for one-token requests: steps of up
+    # to MAX_ROWS of them launch, but for one row the DSA front refuses (the
+    # regular indexer query runs another GEMV tile there), so a one-request
+    # step keeps the regular path.
+    plain = Glm53FlashMonokernel(model, mapping, 1)
+    plain.pack()
+    assert plain.rows == tuple(range(2, MAX_ROWS + 1))
 
 
 def _worker(rank: int, rendezvous: str, release_cycles: int) -> None:

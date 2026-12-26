@@ -20,7 +20,8 @@
 
 """``--decode-monokernel`` at launch: a model without decode monokernels fails
 startup instead of serving without them, and a model with them reads the
-switch from its config. CPU only."""
+switch from its config; GLM-5.3-Flash's launches also learn from it how many
+tokens a request each decode step carries. CPU only."""
 
 from __future__ import annotations
 
@@ -156,3 +157,54 @@ def test_the_switch_reaches_the_muse_spark_config(tmp_path, switch) -> None:
     (tmp_path / "config.json").write_text(json.dumps(config))
     args = server_args(tmp_path, decode_monokernel=switch)
     assert model_config(args).hf_text_config.decode_monokernel is switch
+
+
+def _glm53_flash_checkpoint(path):
+    """The ``config.json`` of a GLM-5.3-Flash checkpoint (the released
+    geometry; ModelConfig reads no weights)."""
+    config = {
+        "architectures": ["Glm53FlashForConditionalGeneration"],
+        "model_type": "glm53_flash",
+        "torch_dtype": "bfloat16",
+        "text_config": {"model_type": "glm53_flash_text"},
+        "vision_config": {"model_type": "glm53_flash_vision"},
+    }
+    (path / "config.json").write_text(json.dumps(config))
+    return path
+
+
+def test_glm53_flash_plain_decode_launches_one_token_requests(tmp_path) -> None:
+    """Without speculative decoding a GLM-5.3-Flash decode step carries one
+    token a request, though ``--speculative-num-draft-tokens`` still holds a
+    count: ModelConfig hands the launches 1, so a step of up to MAX_ROWS
+    requests launches with every row its own request."""
+    from tokenspeed.runtime.models.glm53_flash_monokernel import (
+        MAX_ROWS,
+        served_rows,
+    )
+
+    args = server_args(_glm53_flash_checkpoint(tmp_path), decode_monokernel=True)
+    assert args.speculative_algorithm is None
+    assert args.speculative_num_draft_tokens > 1
+    tokens = model_config(args).hf_text_config.decode_tokens_per_request
+    assert tokens == 1
+    assert served_rows(tokens) == tuple(range(1, MAX_ROWS + 1))
+
+
+def test_glm53_flash_verify_launches_take_the_draft_tokens(tmp_path) -> None:
+    """With MTP a decode step is each request's verify of its draft tokens:
+    the launches serve steps of whole verifies."""
+    from tokenspeed.runtime.models.glm53_flash_monokernel import served_rows
+
+    args = server_args(
+        _glm53_flash_checkpoint(tmp_path),
+        decode_monokernel=True,
+        speculative_algorithm="MTP",
+        draft_model_path_use_base=True,
+        speculative_num_steps=5,
+        speculative_num_draft_tokens=6,
+        speculative_eagle_topk=1,
+    )
+    tokens = model_config(args).hf_text_config.decode_tokens_per_request
+    assert tokens == 6
+    assert served_rows(tokens) == (6, 12)

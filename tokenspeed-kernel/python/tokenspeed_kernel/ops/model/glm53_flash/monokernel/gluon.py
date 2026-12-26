@@ -317,16 +317,24 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
     )
     def gluon_glm53_flash_ffn_prepare_gfx950(
         tensors: dict[str, Any], max_rows: int, world: int
-    ) -> tuple[_Weights, int]:
-        """The packed weights and the mailbox pairs of the widest launch
-        (every plan lays the mailbox out alike)."""
+    ) -> tuple[_Weights, int, dict[int, str]]:
+        """The packed weights, the mailbox pairs of the widest launch (every
+        plan lays the mailbox out alike) and why the plans of fewer rows
+        refuse some row counts, by row count."""
         weights = _pack(tensors, world)
+        tail = weights.tail is not None
         # A dense layer's tiles follow the rows: every row count has them.
         if weights.dense is not None:
             for rows in range(1, max_rows):
                 _dense_dims(weights, rows)
-        plan = _plan(weights, max_rows, weights.tail is not None)
-        return weights, plan.scratch_pairs
+        plan = _plan(weights, max_rows, tail)
+        refusals = {}
+        for rows in range(1, max_rows):
+            try:
+                _plan(weights, rows, tail)
+            except ValueError as error:
+                refusals[rows] = str(error)
+        return weights, plan.scratch_pairs, refusals
 
     @register_kernel(
         "monokernel",

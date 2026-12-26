@@ -130,7 +130,6 @@ from tokenspeed.runtime.models.glm53_flash_monokernel import (
     Glm53FlashFfnMonokernelLayer,
     Glm53FlashMonokernel,
     monokernel_layer_ids,
-    tokens_per_request,
 )
 from tokenspeed.runtime.multimodal.embedder import (
     EncoderSpec,
@@ -2307,7 +2306,7 @@ class Glm53FlashForConditionalGeneration(nn.Module):
             return
         if self.monokernel is None:
             self.monokernel = Glm53FlashMonokernel(
-                model, self.mapping, tokens_per_request()
+                model, self.mapping, model.config.decode_tokens_per_request
             )
         self.monokernel.pack()
 

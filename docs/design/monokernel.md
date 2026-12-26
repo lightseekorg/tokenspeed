@@ -85,7 +85,13 @@ regular collectives between them (the embedding's and the logits') keep
 the ranks within one launch. The zero-sentinel words have one copy and
 need no parity. Its launches serve steps of up to 12 rows:
 past them the regular kernels' expert scheduling streams the weights
-faster.
+faster. A step's rows are whole requests of one token in plain decode or of
+a verify's draft tokens under speculation (the text config's
+`decode_tokens_per_request`, which `ModelConfig` sets from the speculative
+algorithm: without one, `--speculative-num-draft-tokens` still holds a
+default count). A row count a packed launch refuses (`refusals`: a DSA front
+on one row) keeps the regular path, since a step launches every layer or
+none.
 
 A model whose regular layers already hand over a complete boundary that is
 not a hidden state, such as a residual state of pending terms, may launch a

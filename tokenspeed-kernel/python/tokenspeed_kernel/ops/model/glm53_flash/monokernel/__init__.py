@@ -71,6 +71,10 @@ class Glm53FlashFfnLayer:
             attention front (its launches with a tail run it).
         dense: Whether the layer is a dense layer (its launches run its
             dense MLP), not a MoE layer.
+        refusals: Why its launches refuse some row counts below
+            ``max_rows``, by row count: the regular path runs another tile
+            there, which the launch does not reproduce (a DSA front's
+            indexer query on one row). Empty when every count launches.
     """
 
     decode: Any
@@ -82,6 +86,7 @@ class Glm53FlashFfnLayer:
     tail: bool
     dsa: bool
     dense: bool
+    refusals: dict[int, str]
 
 
 @dataclass(frozen=True)
@@ -234,7 +239,9 @@ def prepare_glm53_flash_ffn(
             is not the one the kernel supports.
     """
     prepare = _select("glm53_flash_ffn_prepare", max_rows)
-    weights, scratch_pairs = prepare(tensors=tensors, max_rows=max_rows, world=world)
+    weights, scratch_pairs, refusals = prepare(
+        tensors=tensors, max_rows=max_rows, world=world
+    )
     return Glm53FlashFfnLayer(
         decode=_select("glm53_flash_ffn_decode", max_rows),
         compile=_select("glm53_flash_ffn_compile", max_rows),
@@ -245,6 +252,7 @@ def prepare_glm53_flash_ffn(
         tail="tail" in tensors,
         dsa="dsa" in tensors,
         dense="dense" in tensors,
+        refusals=refusals,
     )
 
 

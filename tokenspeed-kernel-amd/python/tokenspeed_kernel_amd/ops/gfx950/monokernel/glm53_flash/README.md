@@ -146,7 +146,10 @@ bit for bit on the same inputs; its latent norms sum in another order
 arithmetic in another order (within a BF16 step and an E4M3 step), and the
 projections the regular path runs on hipBLASLt (the indexer key, weights and
 gate, the absorbed query) are the decode GEMV's tile (within a BF16 step of
-hipBLASLt, the query within an E4M3 step).
+hipBLASLt, the query within an E4M3 step). On one row the regular indexer
+query runs the GEMV's FMA tile, which `diq` does not reproduce: a DSA tail
+refuses one row (`dsa.check`), and a one-request plain-decode step keeps the
+regular path.
 
 ## Tests
 
@@ -162,8 +165,8 @@ a tail, and with a DSA tail at 6 and 12)
 (`test_glm53_flash_dense_ffn_launch`). The DSA tail against the FP8 decode
 GEMM,
 `rmsnorm_fused_parallel`, the decode GEMV and Hadamard, torch's matmuls and
-LayerNorm and the KPool append at one and two MTP-5 requests and three MTP-3
-requests, on an index plane viewed as serving views it, with the caches'
+LayerNorm and the KPool append at one and two MTP-5 requests, three MTP-3
+requests and two and twelve plain-decode requests, on an index plane viewed as serving views it, with the caches'
 geometry changing between the two launches (no compile)
 (`test_glm53_flash_ffn_dsa_tail`).
 `test/runtime/distributed/test_glm53_flash_monokernel_memory.py` runs a
