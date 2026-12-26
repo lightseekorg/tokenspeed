@@ -199,7 +199,12 @@ class ErgoRoutedExperts(nn.Module):
         shard = loaded.narrow(shard_dim, width * self.mapping.tp_rank, width)
         default_weight_loader(param, shard)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, reduce: bool = True) -> torch.Tensor:
+        """Return the routed output in ``x.dtype``.
+
+        With ``reduce`` false under pure EP, return this rank's BF16 partial
+        for the caller to reduce together with other partials.
+        """
         logits = mm(x, self.gate_kernel, out_dtype=torch.float32)
         scores = logits.sigmoid()
         ids = (scores + self.router_bias).topk(self.top_k, sorted=False).indices
@@ -232,5 +237,9 @@ class ErgoRoutedExperts(nn.Module):
             self.eps,
         )
         if self.mapping.has_ep and not self.mapping.has_tp:
-            output = all_reduce(output, self.mapping.tp_ep_group)
+            # Like an expert-parallel fused MoE, reduce the rounded partials:
+            # half the bytes of the FP32 sum.
+            output = output.to(x.dtype)
+            if reduce:
+                output = all_reduce(output, self.mapping.tp_ep_group)
         return output.to(x.dtype)

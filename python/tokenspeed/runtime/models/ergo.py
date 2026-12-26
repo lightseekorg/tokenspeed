@@ -29,6 +29,11 @@ from tokenspeed_kernel.ops.gemm import mm
 from torch import nn
 
 from tokenspeed.runtime.configs.ergo_config import ErgoConfig
+from tokenspeed.runtime.distributed.comm_ops import (
+    acquire_all_reduce_outputs,
+    all_reduce,
+    can_acquire_all_reduce_outputs,
+)
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.layers.linear import (
@@ -204,12 +209,17 @@ class ErgoMLP(nn.Module):
 
     Attributes:
         up: Projects into this rank's intermediate channels.
-        down: Projects the squared activations back to the hidden width and
-            reduces the TP partials.
+        down: Projects the squared activations back to the hidden width and,
+            with ``reduce_results``, reduces the TP partials.
     """
 
     def __init__(
-        self, hidden_size: int, intermediate_size: int, mapping: Mapping, prefix: str
+        self,
+        hidden_size: int,
+        intermediate_size: int,
+        mapping: Mapping,
+        prefix: str,
+        reduce_results: bool = True,
     ):
         super().__init__()
         tp = mapping.dense
@@ -222,7 +232,7 @@ class ErgoMLP(nn.Module):
         self.down = RowParallelLinear(
             intermediate_size,
             hidden_size,
-            reduce_results=True,
+            reduce_results=reduce_results,
             prefix=add_prefix("down", prefix),
             **parallel,
         )
@@ -245,18 +255,40 @@ class ErgoMoE(nn.Module):
         self, config: ErgoConfig, mapping: Mapping, prefix: str, *, mxfp4: bool
     ):
         super().__init__()
+        moe = mapping.moe
+        self.reduce_group = moe.tp_ep_group
+        # Under pure EP over the dense TP group, both outputs reduce over the
+        # same ranks, so one collective can carry the two partials.
+        self.merge_reduce = (
+            moe.has_ep
+            and not moe.has_tp
+            and tuple(mapping.dense.tp_group) == tuple(moe.tp_ep_group)
+        )
         self.shared = ErgoMLP(
             config.hidden_size,
             config.shared_intermediate_size,
             mapping,
             add_prefix("shared", prefix),
+            reduce_results=not self.merge_reduce,
         )
         self.shared_norm = ErgoRMSNorm(config.hidden_size, config.rms_norm_eps)
         self.routed = ErgoRoutedExperts(config, mapping, mxfp4=mxfp4)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        shared = self.shared_norm(self.shared(x)).to(x.dtype)
-        return self.routed(x) + shared
+        shared = self.shared(x)
+        if not self.merge_reduce:
+            routed = self.routed(x)
+        else:
+            routed = self.routed(x, reduce=False)
+            group, shapes = self.reduce_group, (tuple(shared.shape),) * 2
+            if can_acquire_all_reduce_outputs(shapes, shared, group):
+                outputs = acquire_all_reduce_outputs(shapes, shared, group)
+                outputs[0].copy_(shared)
+                outputs[1].copy_(routed)
+                shared, routed = all_reduce(outputs, group)
+            else:
+                shared, routed = all_reduce(shared, group), all_reduce(routed, group)
+        return routed + self.shared_norm(shared).to(x.dtype)
 
 
 class ErgoDecoderLayer(nn.Module):
