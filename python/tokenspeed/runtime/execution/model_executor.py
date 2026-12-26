@@ -2577,8 +2577,10 @@ class ModelExecutor:
             # cache ownership and all healthy rows on their original slots.
             sampling_info = replace(
                 sampling_info,
-                req_pool_indices=self.input_buffers.verify_slots(
-                    sampling_info.req_pool_indices
+                req_pool_indices=(
+                    self.input_buffers.verify_slots(sampling_info.req_pool_indices)
+                    if getattr(self.sampling_backend, "verify_reads_slots", True)
+                    else sampling_info.req_pool_indices
                 ),
                 point_proposal_ids=(
                     self.runtime_states.draft_sample_ids
