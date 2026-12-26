@@ -403,10 +403,13 @@ def test_owned_selection_reads_positions_past_int32_offsets():
 
 
 def test_owned_selection_launches_one_specialization_across_batch_rows():
-    def select(rows):
+    def select(rows, first=0):
         table, virtual_blocks, positions, scores = _owned_candidates(
             2, rows, 1, 2048, seed=rows
         )
+        # A mixed batch's decode rows follow its `first` prefill rows.
+        out = torch.empty((first + rows, 2048), device="cuda", dtype=torch.int32)
+        lens_out = torch.empty(first + rows, device="cuda", dtype=torch.int32)
         dsa_select_owned_candidates(
             scores,
             positions[1].contiguous(),
@@ -416,12 +419,16 @@ def test_owned_selection_launches_one_specialization_across_batch_rows():
             topk=2048,
             page_size=_PAGE,
             solution="gluon",
+            out=out[first:],
+            lens_out=lens_out[first:],
         )
 
     select(1)
     with assert_no_triton_compile(_select_owned_from_gathered_kernel):
         for rows in (3, 8, 37, 64):
             select(rows)
+        for first in (1, 2, 3):
+            select(8, first)
 
 
 def test_owned_selection_refuses_gathered_scores_it_cannot_take():
