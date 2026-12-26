@@ -502,8 +502,14 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
         ]
     else:
         if rows:
-            before_bmm = expected_events.index("experts")
-            expected_events[before_bmm:before_bmm] = ["branch", "shared", "branch_done"]
+            # The shared branch opens after the routed front, before routed communication.
+            before_send = 1 if nvfp4 else 0
+            expected_events[before_send:before_send] = [
+                "branch_after_main",
+                "branch",
+                "shared",
+                "branch_done",
+            ]
         expected_events = ["fork", *expected_events, "join"]
     if rows:
         expected_events.append("up")
