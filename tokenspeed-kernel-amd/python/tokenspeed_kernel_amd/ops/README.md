@@ -5575,7 +5575,7 @@ banks keep the kernel above.
   stays in registers for six output tiles. Gate/up has only four output tiles
   an expert, so each XCD takes a run of consecutive tiles and the row blocks
   of one expert read its weights from one L2.
-- `gluon_mxfp8_moe_routes_decode_mm_gfx950` (down from 32 to 128 tokens,
+- `gluon_mxfp8_moe_routes_decode_mm_gfx950` (down from 32 to 256 tokens,
   gate/up from 64) keeps the BF16 activations of 16 routes in LDS for a strip
   of output tiles: twelve for the down projection, four for gate/up. Weights
   stream through three LDS slots, one in use, one ready and one refilling.
