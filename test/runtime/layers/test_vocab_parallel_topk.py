@@ -200,15 +200,16 @@ def test_shard_logits_matmuls_an_unquantized_head() -> None:
     )
 
 
-@_needs_gpu
-def test_an_fp8_head_copy_projects_through_its_dequantized_rows() -> None:
-    """A draft's weight-only FP8 copy of the head replaces the head's GEMM."""
+_FP8_SUPPORTED = "tokenspeed.runtime.layers.vocab_parallel_topk.mv_fp8_weight_supported"
+
+
+def _fp8_selector(seed: int, rows: int):
     from tokenspeed.runtime.layers.dense.fp8_weight_only import (
         quantize_fp8_weight_rows,
     )
 
-    torch.manual_seed(14)
-    rows, hidden, shard = 7, 256, 300
+    torch.manual_seed(seed)
+    hidden, shard = 256, 300
     weight = torch.randn(shard, hidden, device="cuda", dtype=torch.bfloat16)
     q, scale = quantize_fp8_weight_rows(weight)
     selector = _selector(
@@ -216,13 +217,55 @@ def test_an_fp8_head_copy_projects_through_its_dequantized_rows() -> None:
     )
     selector.fp8_weight = (q, scale)
     hidden_states = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16)
+    return selector, weight, q, scale, hidden_states
+
+
+@_needs_gpu
+def test_an_fp8_head_copy_projects_through_its_dequantized_rows() -> None:
+    """A draft's weight-only FP8 copy of the head replaces the head's GEMM on
+    the rows a dedicated FP8 GEMV serves: this platform's, or a stand-in for
+    it where there is none, so the check runs on every platform."""
+    from contextlib import nullcontext
+
+    from tokenspeed_kernel.ops.gemm import mv_fp8_weight_supported
+
+    selector, _, q, scale, hidden_states = _fp8_selector(14, rows=7)
     dequantized = q.double() * scale.double()[:, None]
+    served = (
+        nullcontext()
+        if mv_fp8_weight_supported(hidden_states, q)
+        else mock.patch(_FP8_SUPPORTED, return_value=True)
+    )
+    with served:
+        logits = selector._shard_logits(hidden_states)
     torch.testing.assert_close(
-        selector._shard_logits(hidden_states),
+        logits,
         (hidden_states.double() @ dequantized.T).bfloat16(),
         rtol=2**-7,
         atol=1e-3,
     )
+
+
+@_needs_gpu
+@pytest.mark.parametrize(
+    "rows,supported",
+    [(40, None), (7, False)],
+    ids=["past_one_launch", "no_shape_tuned_kernel"],
+)
+def test_rows_no_shape_tuned_fp8_gemv_serves_keep_the_16bit_head(
+    rows: int, supported: bool | None
+) -> None:
+    """Rows past one FP8 GEMV launch, and rows no dedicated FP8 GEMV serves (a
+    platform without one), project through the 16-bit head even with the copy
+    held. The copy's scales are zeroed, so projecting through it would fail."""
+    selector, weight, _, scale, hidden_states = _fp8_selector(16, rows=rows)
+    scale.zero_()
+    if supported is None:
+        logits = selector._shard_logits(hidden_states)
+    else:
+        with mock.patch(_FP8_SUPPORTED, return_value=supported):
+            logits = selector._shard_logits(hidden_states)
+    torch.testing.assert_close(logits, hidden_states @ weight.T)
 
 
 def _bf16_head(vocab: int, hidden: int, seed: int):
