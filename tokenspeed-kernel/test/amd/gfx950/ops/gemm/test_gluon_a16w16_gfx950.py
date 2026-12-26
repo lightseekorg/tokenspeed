@@ -569,6 +569,9 @@ _K31_VERIFY_BUCKETS = [
     ((1536, 128), (36, 100, 192)),
     ((2112, 7168), (60, 100, 188)),
     ((1536, 1536), (44, 100)),
+    # The MLA input projection [q_a | kv_a | gate | wk | weights_proj].
+    ((3808, 7168), (5, 16, 24, 40, 60, 72, 100, 140, 180)),
+    ((6288, 7168), (40, 70, 96)),
 ]
 
 # The K3.1 DSpark drafters' TP8 buckets: the preview drafter's q_a with kv_a
@@ -579,10 +582,12 @@ _K31_DSPARK_BUCKETS = [
     ((2112, 7168), (7, 14, 28)),
     ((7168, 1792), (6, 7, 16, 28)),
     ((2880, 7168), (14, 32, 56)),
-    ((896, 35840), (6, 7, 16, 28)),
-    ((1024, 7168), (6, 16, 28, 48)),
-    ((1280, 7168), (6, 16, 28, 48)),
-    ((3584, 7168), (6, 8)),
+    ((896, 35840), (6, 7, 16, 28, 42, 270)),
+    ((1024, 7168), (6, 16, 28, 48, 216, 288)),
+    ((1280, 7168), (6, 16, 28, 48, 264)),
+    ((3584, 7168), (6, 8, 42, 60)),
+    ((7168, 1792), (42,)),
+    ((7168, 768), (42,)),
 ]
 
 # Qwen3.8-Flash-Next TP1 GDN out_proj and attention o_proj: verify rows of
@@ -635,9 +640,16 @@ def test_decode_gemm_k31_buckets(n: int, k: int, rows: tuple[int, ...]) -> None:
         pytest.param(6288, 7168, (128, 128, 64, 2, 4, 4, 4, 8, 32), id="split-tail32"),
         pytest.param(3648, 7168, (128, 64, 64, 1, 4, 5, 2, 8, 16), id="split-tail16"),
         pytest.param(7168, 1536, (128, 64, 64, 1, 4, 4, 1, 1, 64), id="tail64"),
+        # The three-buffer pipeline: 288 rows in one tile, K split in two.
+        pytest.param(
+            6288, 7168, (256, 64, 64, 2, 2, 3, 2, 1, 32), id="three-buf-tail32"
+        ),
+        pytest.param(
+            7168, 1536, (128, 64, 64, 2, 2, 3, 1, 8, 32), id="three-buf-tail32-k1536"
+        ),
     ],
 )
-@pytest.mark.parametrize("m", [100, 129, 144, 160, 161, 300])
+@pytest.mark.parametrize("m", [100, 129, 144, 160, 161, 288, 300])
 def test_decode_gemm_row_tail_matches_reference(n, k, config, m) -> None:
     torch.manual_seed(0)
     b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) * 0.25

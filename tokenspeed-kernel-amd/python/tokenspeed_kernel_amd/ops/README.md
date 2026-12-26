@@ -163,7 +163,7 @@ Qwen3.8-Flash-Next decode batches.
   `_DECODE_CONFIGS`, or, for the buckets `_DERIVED_DECODE_BUCKETS` lists, one
   `_derived_decode_config` computes from the bucket, the weight shape and the
   CU count. A measured shape may also list finer bounds inside a bucket
-  (`48, 144, 160, 192, 288, 384`), each serving the rows from the bucket below
+  (`48, 96, 144, 160, 192, 288, 384`), each serving the rows from the bucket below
   up to it, so a few rows past a power of two do not take the next bucket's
   tiles. Each measured entry beat `torch.mm` (hipBLASLt) by at least 4%, at
   the row counts its model sends, in cold-cache sweeps at Kimi K3 TP8, Muse
@@ -239,7 +239,8 @@ refilled buffer; longer ranges run those buffers as a ring that keeps all but
 one K tile in flight. A row tail (`TAIL_M`, the ninth config element) gives each
 program a second accumulator of `TAIL_M` rows that reuses every weight tile
 the main one reads, so a row count such as 144 or 288 streams the weight once;
-it runs only in the ring. Each split writes an FP32 partial through to memory,
+it runs in the ring or the three-buffer pipeline (where its rows load in the
+main rows' copy group). Each split writes an FP32 partial through to memory,
 each 16x16 MFMA block stored as 1 KiB in lane order so every store and uncached
 reload covers whole cache lines, waits for its stores, and bumps a per-tile
 counter with a relaxed atomic; the last split to arrive sums all partials in
