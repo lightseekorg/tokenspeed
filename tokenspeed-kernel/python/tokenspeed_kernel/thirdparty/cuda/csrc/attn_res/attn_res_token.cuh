@@ -40,10 +40,10 @@ cudaError_t run_attn_res_fwd_token(const bf16_t* block_residual, bf16_t* layer_r
                                    float rms_eps, int cluster, int dev,
                                    cudaStream_t stream, bool enable_pdl);
 
-// One junction launch: ``partial`` [T, H] summed over 8 ranks through mailboxes, then mixed with the norm.
+// One junction launch: ``partial`` [T, H] summed over 4 or 8 ranks through mailboxes, then mixed with the norm.
 struct JunctionArgs {
   const bf16_t* partial;
-  bf16_t* recv;                 // this rank's receive slots [8, recv_rows, H]
+  bf16_t* recv;                 // this rank's receive slots [ranks, recv_rows, H]
   const long long* recv_peers;  // every rank's ``recv`` address, by rank
   bf16_t* gather;               // this rank's reduced rows [>= T, H]
   long long gather_multicast;   // multicast address of every rank's ``gather``
@@ -62,8 +62,8 @@ struct JunctionArgs {
 };
 
 // Launches on the current device ``dev``; the sum is a delta for ``layer_residual`` with ``has_delta``.
-cudaError_t run_attn_res_junction(const JunctionArgs& args, int N, bool has_delta, int dev,
-                                  cudaStream_t stream, bool enable_pdl);
+cudaError_t run_attn_res_junction(const JunctionArgs& args, int ranks, int N, bool has_delta,
+                                  int dev, cudaStream_t stream, bool enable_pdl);
 
 // ``run_attn_res_junction`` with row owners of ceil(T / 8) rows each; non-null ``columns`` collect this rank's residual block.
 cudaError_t run_attn_res_junction_owned(const JunctionArgs& args, bf16_t* reduced,

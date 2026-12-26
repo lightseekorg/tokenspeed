@@ -569,3 +569,54 @@ def test_up_proj_inject_ar_mixes_the_next_input_in_the_decode_junction(
     # A block-write layer's snapshot is the junction's residual, not a copy of it.
     assert (output.data_ptr() == blocks[3].data_ptr()) == (block_write_idx == 3)
     assert torch.equal(blocks[3], expected) == (block_write_idx == 3)
+
+
+def test_up_proj_inject_ar_leaves_an_attention_only_junction_to_the_attention(
+    monkeypatch,
+):
+    """A MoE off the attention group, as under attention DP, all-reduces over its own group."""
+    from tokenspeed.runtime.models.kimi_k3 import (
+        _AttentionBankPremix,
+        _AttnResMixSpec,
+    )
+
+    m = 128
+    monkeypatch.setattr(
+        mod.K3AttnComm,
+        "attnres_junction",
+        SimpleNamespace(min_rows=74, max_rows=512, hidden_size=16),
+    )
+    reduced = torch.full((m, 16), 3, dtype=torch.bfloat16)
+    reduce = Mock(return_value=reduced)
+    monkeypatch.setattr(mod, "all_reduce", reduce)
+    comm = _shared_output_comm()
+    comm.mapping = Mapping(
+        rank=0, world_size=8, attn_tp_size=4, attn_dp_size=2, moe_ep_size=8
+    )
+    comm.up_proj = SimpleNamespace(
+        shard_slice=(4, 2), weight=torch.full((2, 3), 2, dtype=torch.bfloat16)
+    )
+    weights = tuple(torch.full((16,), float(i)) for i in range(3))
+    bank = _AttentionBankPremix(
+        _AttnResMixSpec(
+            block_residual=torch.zeros(4, m, 16, dtype=torch.bfloat16),
+            res_weight=weights[0],
+            rms_weight=weights[1],
+            eps=1e-5,
+            out_norm_weight=weights[2],
+            out_norm_eps=1e-5,
+            num_valid_blocks=3,
+            block_write_idx=-1,
+            next_weight=None,
+            gather_next_projection=False,
+        )
+    )
+    output = comm.up_proj_inject_ar(
+        torch.ones(m, 3, dtype=torch.bfloat16),
+        torch.ones(m, 16, dtype=torch.bfloat16),
+        None,
+        attention_mix=bank,
+        next_mix=None,
+    )
+    assert output is reduced and bank.out is None
+    assert reduce.call_args.args[1] == comm.mapping.moe.tp_ep_group

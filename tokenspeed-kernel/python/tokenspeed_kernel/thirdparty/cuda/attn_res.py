@@ -146,26 +146,66 @@ def attn_res_fwd_plan(
 
 
 class AttnResJunction:
-    """Lamport mailboxes for one launch of a TP8 all-reduce and the AttnRes mix after it.
+    """Lamport mailboxes for one launch of a TP4 or TP8 all-reduce and the AttnRes mix after it.
 
-    The all-reduce is FlashInfer BT's (row ``t``'s owner is rank ``t % 8``; it sums
-    the ranks in order 0..7 in FP32 and rounds once) and the mix is the token
-    kernel's, so both keep their bits. Each of two parities holds receive slots
-    ``[8, ceil(max_rows / 8), H]`` and reduced rows ``[max_rows, H]``; a junction
-    and the next one on its parity must be separated by another collective of
-    the group. :meth:`mix_owned` keeps each rank's residual rows instead, and
-    :meth:`gather_owned` collects such rows on two parities of their own. Built
-    collectively before graph capture; calls are sequential.
+    The all-reduce is FlashInfer BT's (over ``R`` ranks, row ``t``'s owner is rank
+    ``t % R``; it sums the ranks in order 0..R-1 in FP32 and rounds once) and the
+    mix is the token kernel's, so both keep their bits. Each of two parities holds
+    receive slots ``[R, ceil(max_rows / R), H]`` and reduced rows ``[max_rows, H]``;
+    a junction and the next one on its parity must be separated by another
+    collective of the group. :meth:`mix_owned` keeps each rank's residual rows
+    instead, and :meth:`gather_owned` collects such rows on two parities of their
+    own; both need 8 ranks. Built collectively before graph capture; calls are
+    sequential.
 
     Args:
-        group: The 8-rank process group; every rank constructs with equal arguments.
+        group: The 4- or 8-rank process group; every rank constructs with equal arguments.
         max_rows: Most rows a junction reduces.
         hidden_size: Row width; the kernel is built for 7168.
     """
 
+    # The owned-row variants' rank count; the junction itself reduces over 4 or 8.
     RANKS = 8
     # Source counts (snapshots plus the residual) attn_res_junction is instantiated for.
     MAX_SOURCES = 12
+
+    @classmethod
+    def support_error(
+        cls, group: dist.ProcessGroup, hidden_size: int, max_rows: int
+    ) -> str | None:
+        """Return why this rank cannot build a junction over ``group``, or None.
+
+        Eight ranks take the plain BT all-reduce's probe, whose bits the
+        junction keeps; four ranks, where that all-reduce has no presets, take
+        what the kernel itself needs. Probes this rank only: callers vote on it
+        across the group before constructing.
+        """
+        import torch.distributed._symmetric_memory as symm_mem
+        from tokenspeed_kernel.thirdparty.flashinfer.plain_all_reduce import (
+            plain_all_reduce_support_error,
+        )
+
+        ranks = group.size()
+        if ranks == cls.RANKS:
+            return plain_all_reduce_support_error(
+                group, hidden_size, max_rows, torch.bfloat16
+            )
+        if ranks != 4:
+            return f"the AttnRes junction reduces over 4 or 8 ranks, not {ranks}"
+        if hidden_size != 7168:
+            return "the AttnRes junction is built for H7168"
+        if not torch.cuda.is_available():
+            return "CUDA is unavailable"
+        device = torch.device("cuda", torch.cuda.current_device())
+        if torch.cuda.get_device_capability(device)[0] != 10:
+            return "the AttnRes junction requires SM10x"
+        from flashinfer.comm.mnnvl import is_multicast_supported
+
+        if symm_mem.get_backend(device) is None or not is_multicast_supported(
+            device.index
+        ):
+            return "NVLink multicast symmetric memory is unavailable"
+        return None
 
     def __init__(self, group: dist.ProcessGroup, max_rows: int, hidden_size: int):
         import torch.distributed._symmetric_memory as symm_mem
@@ -177,15 +217,20 @@ class AttnResJunction:
         self.max_rows = max_rows
         self.hidden_size = hidden_size
         self.rank = group.rank()
+        self.ranks = group.size()
+        if self.ranks not in (4, 8):
+            raise ValueError(
+                f"the AttnRes junction reduces over 4 or 8 ranks, not {self.ranks}"
+            )
         # From the plain BT all-reduce's threshold on, so the sums keep its bits.
         self.min_rows = -(-PLAIN_ALL_REDUCE_MIN_BYTES // (2 * hidden_size))
-        recv_rows = -(-max_rows // self.RANKS)
+        recv_rows = -(-max_rows // self.ranks)
         width = hidden_size // self.RANKS
         bf16 = dict(dtype=torch.bfloat16, device=device)
         # One allocation holds the receive slots and mix_owned's Lamport rows of this rank's residual column block.
-        recv_numel = 2 * self.RANKS * recv_rows * hidden_size
+        recv_numel = 2 * self.ranks * recv_rows * hidden_size
         mailboxes = symm_mem.empty((recv_numel + max_rows * width,), **bf16)
-        self.recv = mailboxes[:recv_numel].view(2, self.RANKS, recv_rows, hidden_size)
+        self.recv = mailboxes[:recv_numel].view(2, self.ranks, recv_rows, hidden_size)
         self.column_rows = mailboxes[recv_numel:].view(max_rows, width)
         # Parities 0 and 1 hold the junctions' rows, 2 and 3 gather_owned's.
         self.gather = symm_mem.empty((4, max_rows, hidden_size), **bf16)
@@ -299,6 +344,10 @@ class AttnResJunction:
         )
         return output
 
+    def _require_owned_ranks(self) -> None:
+        if self.ranks != self.RANKS:
+            raise ValueError("the owned-row junctions reduce over 8 ranks")
+
     @classmethod
     def owned_rows(cls, rows: int, rank: int) -> tuple[int, int]:
         """The first row and the count of the consecutive rows ``rank`` owns in :meth:`mix_owned`."""
@@ -332,6 +381,7 @@ class AttnResJunction:
             returns, but with ``-0.0`` as ``+0.0``: a view of ``mixed`` that
             the next call overwrites.
         """
+        self._require_owned_ranks()
         output = self.mixed[: partial.shape[0]]
         _load_attn_res_module().attn_res_junction_owned(
             partial,
@@ -370,6 +420,7 @@ class AttnResJunction:
         Returns:
             BF16 ``[rows, H]``, with ``-0.0`` as ``+0.0``.
         """
+        self._require_owned_ranks()
         output = owned.new_empty(rows, owned.shape[1])
         _load_attn_res_module().attn_res_owned_gather(
             owned.contiguous(),

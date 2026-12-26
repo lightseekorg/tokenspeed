@@ -157,6 +157,20 @@ def moe_takes_owned_rows(mapping: Mapping) -> bool:
     )
 
 
+def moe_shares_attnres_junction(mapping: Mapping) -> bool:
+    """Whether the MoE output all-reduce and the owned-row junctions take the AttnRes junction.
+
+    They take its other parity on eight ranks of the attention group.
+    Elsewhere, as for a MoE on another group (EP under attention DP), the
+    attention reduces keep the mailboxes to themselves; the MoE's collectives
+    over a group spanning theirs (dispatch, combine, the token RS / AG)
+    separate their consecutive uses.
+    """
+    # The MoE output all-reduce uses the attention group's mailboxes too.
+    same_group = mapping.attn.tp_group == mapping.moe.tp_ep_group
+    return same_group and len(mapping.attn.tp_group) == AttnResJunction.RANKS
+
+
 def _share_windows(
     tensor: torch.Tensor, rows: int, begin: int, end: int
 ) -> list[torch.Tensor]:
@@ -673,8 +687,8 @@ class K3AttnComm:
     def prepare_attnres_junction(self, max_rows: int) -> bool:
         """Reserve the mailboxes that fuse each decode all-reduce with its AttnRes mix.
 
-        Collective over the attention group, before graph capture. The junction
-        replaces FlashInfer's BT all-reduce, so it takes the same support probe.
+        Collective over the attention group, before graph capture. Every rank
+        takes the junction's support probe and the group votes on it.
 
         Args:
             max_rows: Most rows a junction reduces.
@@ -682,10 +696,6 @@ class K3AttnComm:
         Returns:
             Whether the mailboxes serve this group.
         """
-        from tokenspeed_kernel.thirdparty.flashinfer.plain_all_reduce import (
-            plain_all_reduce_support_error,
-        )
-
         if not self._attnres_junction_eligible():
             return False
         if self.attnres_junction is not None:
@@ -693,9 +703,7 @@ class K3AttnComm:
                 raise RuntimeError("Cannot grow prepared AttnRes junction mailboxes")
             return True
         group = _get_process_group(self.mapping.attn.tp_group)
-        error = plain_all_reduce_support_error(
-            group, self.hidden_size, max_rows, torch.bfloat16
-        )
+        error = AttnResJunction.support_error(group, self.hidden_size, max_rows)
         supported = torch.tensor(
             [int(error is None)],
             dtype=torch.int32,
@@ -714,7 +722,10 @@ class K3AttnComm:
             K3AttnComm.attnres_junction = AttnResJunction(
                 group, max_rows, self.hidden_size
             )
-        logger.info(f"K3 AttnRes junctions prepared through M={max_rows}")
+        logger.info(
+            f"K3 AttnRes junctions prepared over {len(self.mapping.attn.tp_group)} "
+            f"ranks through M={max_rows}"
+        )
         return True
 
     def _attnres_junction_eligible(self) -> bool:
@@ -722,9 +733,11 @@ class K3AttnComm:
         deterministic = global_server_args_dict.get(
             "force_deterministic_rsag", False
         ) or global_server_args_dict.get("batch_invariant_collectives", False)
-        # The MoE output all-reduce uses the attention group's mailboxes too.
-        same_group = self.mapping.attn.tp_group == self.mapping.moe.tp_ep_group
-        return current_platform().is_nvidia and not deterministic and same_group
+        return (
+            current_platform().is_nvidia
+            and not deterministic
+            and len(self.mapping.attn.tp_group) in (4, 8)
+        )
 
     @classmethod
     def junction_mix(
@@ -1566,7 +1579,11 @@ class K3MoeTailComm:
             self.inject_residual(shared_partial, prefix_sum)
         start, width = self.up_proj.shard_slice
         target = shared_partial[:, start : start + width]
-        if next_mix is not None and K3AttnComm.owns_rows(num_tokens):
+        if (
+            next_mix is not None
+            and moe_shares_attnres_junction(self.mapping)
+            and K3AttnComm.owns_rows(num_tokens)
+        ):
             target.addmm_(routed_latent, self.up_proj.weight.t())
             mixed = K3AttnComm.mix_owned_rows(
                 shared_partial,
@@ -1640,7 +1657,7 @@ class K3MoeTailComm:
         spec = None if attention_mix is None else attention_mix.mix
         mixed = (
             None
-            if spec is None
+            if spec is None or not moe_shares_attnres_junction(self.mapping)
             else K3AttnComm.junction_mix(
                 shared_partial,
                 _MOE_JUNCTION,

@@ -995,6 +995,49 @@ def test_the_attnres_junction_refuses_a_prefix_before_a_block_write_layer(monkey
     assert junction.calls == []
 
 
+@pytest.mark.parametrize("ranks, eligible", [(2, False), (4, True), (8, True)])
+def test_the_attnres_junction_arms_on_attention_groups_of_four_or_eight_ranks(
+    monkeypatch, ranks, eligible
+):
+    """The attention reduces take the junction on 4 or 8 ranks, whatever group the MoE reduces over."""
+    from tokenspeed.runtime.models import kimi_k3_comm
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    monkeypatch.setattr(
+        kimi_k3_comm, "current_platform", lambda: SimpleNamespace(is_nvidia=True)
+    )
+    monkeypatch.setitem(global_server_args_dict, "force_deterministic_rsag", False)
+    monkeypatch.setitem(global_server_args_dict, "batch_invariant_collectives", False)
+    comm = object.__new__(kimi_k3_comm.K3AttnComm)
+    for moe_group in (tuple(range(ranks)), tuple(range(8))):
+        comm.mapping = SimpleNamespace(
+            attn=SimpleNamespace(tp_group=tuple(range(ranks))),
+            moe=SimpleNamespace(tp_ep_group=moe_group),
+        )
+        assert comm._attnres_junction_eligible() is eligible
+    monkeypatch.setitem(global_server_args_dict, "batch_invariant_collectives", True)
+    assert not comm._attnres_junction_eligible()
+
+
+@pytest.mark.parametrize(
+    "layout, shares",
+    [
+        (dict(world_size=8, attn_tp_size=8, moe_tp_size=8), True),
+        (dict(world_size=8, attn_tp_size=4, attn_dp_size=2, moe_ep_size=8), False),
+        (dict(world_size=4, attn_tp_size=4, moe_tp_size=4), False),
+        (dict(world_size=16, attn_tp_size=8, attn_dp_size=2, moe_ep_size=16), False),
+    ],
+)
+def test_the_moe_takes_the_junction_on_eight_ranks_of_the_attention_group(
+    layout, shares
+):
+    """The MoE parity and the owned rows serve only a MoE on the junction's eight ranks."""
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.models.kimi_k3_comm import moe_shares_attnres_junction
+
+    assert moe_shares_attnres_junction(Mapping(rank=0, **layout)) is shares
+
+
 def _recording_row_junction(rank):
     """An AttnResRowJunction with the real ``serves`` and split that records its launches."""
     from tokenspeed_kernel.thirdparty.cuda.attn_res import AttnResRowJunction
