@@ -26,6 +26,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import warnings
 from collections.abc import Callable
@@ -35,6 +36,10 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 AFFINITY_SWITCH = "TOKENSPEED_NUMA_AWARE_WORKER_AFFINITY"
+# Off by default: gives each rank's forward thread a physical core of its own.
+FORWARD_CORE_SWITCH = "TOKENSPEED_EXCLUSIVE_FORWARD_CORE"
+
+_CPU_ROOT = Path("/sys/devices/system/cpu")
 
 
 def affinity_enabled(name: str) -> bool:
@@ -48,6 +53,70 @@ def affinity_enabled(name: str) -> bool:
             stacklevel=2,
         )
     return True
+
+
+def physical_cores(cpus: set[int]) -> list[tuple[int, ...]]:
+    """Group ``cpus`` by physical core, in the order of each core's first CPU."""
+    cores = set()
+    for cpu in cpus:
+        siblings = _CPU_ROOT / f"cpu{cpu}" / "topology" / "thread_siblings_list"
+        cores.add(tuple(sorted(parse_cpu_list(siblings.read_text()) & cpus)))
+    return sorted(cores)
+
+
+def claim_forward_core(worker_index: int) -> tuple[int, ...] | None:
+    """Give the calling thread a physical core no other thread of this process uses.
+
+    A rank's forward thread issues every kernel of an eager forward, so its
+    speed bounds a host-bound prefill and, through the collectives, every
+    other rank; a busy SMT sibling slows a Python thread about 1.7x. With
+    ``TOKENSPEED_EXCLUSIVE_FORWARD_CORE`` on, the calling thread takes core
+    ``worker_index`` (modulo the count) of its allowed CPUs (the rank's CPU
+    slice), and every other thread of the process drops that core from its
+    mask, so the threads they start later stay off it too.
+
+    Args:
+        worker_index: The worker's local device index; workers that share one
+            CPU mask take different cores.
+
+    Returns:
+        The CPUs of the claimed core, or None when the switch is off or the
+        calling thread may run on fewer than two physical cores.
+    """
+    raw = os.getenv(FORWARD_CORE_SWITCH, "false").lower()
+    if raw not in ("true", "1", "yes", "y"):
+        if raw not in ("false", "0", "no", "n"):
+            warnings.warn(
+                f'Invalid value for {FORWARD_CORE_SWITCH}: "{raw}" is not a valid '
+                'boolean value, using default "False"',
+                stacklevel=2,
+            )
+        return None
+    cores = physical_cores(os.sched_getaffinity(0))
+    if len(cores) < 2:
+        logger.warning(
+            f"The forward thread may run on {len(cores)} physical core(s); "
+            "it shares them with the worker's other threads"
+        )
+        return None
+    core = set(cores[worker_index % len(cores)])
+    me = threading.get_native_id()
+    for task in os.listdir("/proc/self/task"):
+        thread = int(task)
+        if thread == me:
+            continue
+        try:
+            mask = os.sched_getaffinity(thread)
+            # A thread pinned inside the core keeps its own placement.
+            if mask - core and mask & core:
+                os.sched_setaffinity(thread, mask - core)
+        except ProcessLookupError:
+            continue  # The thread exited meanwhile.
+    os.sched_setaffinity(0, core)
+    logger.info(
+        f"Forward thread of worker {worker_index} runs alone on CPUs {sorted(core)}"
+    )
+    return tuple(sorted(core))
 
 
 def parse_cpu_list(text: str) -> set[int]:

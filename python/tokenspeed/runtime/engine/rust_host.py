@@ -987,6 +987,7 @@ class HostDataPlane:
         operation."""
         threading.current_thread().name = "tokenspeed::forward"
         self._device.bind_device_thread()
+        self._device.claim_forward_core()
 
     def enter_completion_thread(self) -> AbstractContextManager:
         """Called once by the host's completion thread, before waiting on any

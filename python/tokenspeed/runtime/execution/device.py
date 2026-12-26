@@ -590,6 +590,16 @@ class DeviceHandle:
         if device.type in ("cuda", "npu"):
             torch.get_device_module(device.type).set_device(device.index)
 
+    def claim_forward_core(self) -> None:
+        """Give the calling forward thread a physical core of its own when
+        ``TOKENSPEED_EXCLUSIVE_FORWARD_CORE`` is on (see
+        ``tokenspeed_kernel.worker_affinity.claim_forward_core``)."""
+        # CPU affinity is a launch policy, so it uses the platform API directly.
+        from tokenspeed_kernel.worker_affinity import claim_forward_core
+
+        index = self._forward_device.index
+        claim_forward_core(0 if index is None else index)
+
     def settle(self) -> None:
         """Finish a draft round the last forward left pending
         (``complete_pending_drafting``). Every forward-thread task but a

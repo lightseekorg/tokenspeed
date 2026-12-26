@@ -36,12 +36,12 @@ from tokenspeed_kernel.worker_affinity import (
     affinity_enabled,
     affinity_for_spawn,
     parse_cpu_list,
+    physical_cores,
     run_device_probe,
 )
 
 logger = logging.getLogger(__name__)
 
-_CPU_ROOT = Path("/sys/devices/system/cpu")
 _NODE_ROOT = Path("/sys/devices/system/node")
 _PCI_ROOT = Path("/sys/bus/pci/devices")
 
@@ -71,15 +71,6 @@ def _read_local_cpus(device_ids: tuple[int, ...]) -> list[list[int]]:
     return local_cpus
 
 
-def _physical_cores(cpus: set[int]) -> list[tuple[int, ...]]:
-    """Group ``cpus`` by physical core, in the order of each core's first CPU."""
-    cores = set()
-    for cpu in cpus:
-        siblings = _CPU_ROOT / f"cpu{cpu}" / "topology" / "thread_siblings_list"
-        cores.add(tuple(sorted(parse_cpu_list(siblings.read_text()) & cpus)))
-    return sorted(cores)
-
-
 def _slice_cpus(
     local_cpus: dict[int, set[int]], allowed: set[int]
 ) -> dict[int, tuple[int, ...]]:
@@ -99,7 +90,7 @@ def _slice_cpus(
         return {}
     slices = {}
     for cpus, devices in groups.items():
-        cores = _physical_cores(set(cpus))
+        cores = physical_cores(set(cpus))
         count = len(cores) // len(devices)
         if not count:
             return {}

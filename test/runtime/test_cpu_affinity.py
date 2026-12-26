@@ -29,6 +29,7 @@ import pytest
 from tokenspeed_kernel import _amd_worker_affinity as amd_affinity
 from tokenspeed_kernel import _nvidia_worker_affinity as nvidia_affinity
 from tokenspeed_kernel import platform as kernel_platform
+from tokenspeed_kernel import worker_affinity
 
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.utils import common
@@ -157,7 +158,7 @@ def amd_launcher(tmp_path, monkeypatch, nvidia_cpus):
         topology.mkdir(parents=True)
         siblings = f"{cpu % 8},{cpu % 8 + 8}\n"
         (topology / "thread_siblings_list").write_text(siblings)
-    monkeypatch.setattr(amd_affinity, "_CPU_ROOT", tmp_path)
+    monkeypatch.setattr(worker_affinity, "_CPU_ROOT", tmp_path)
     nodes = [[*range(0, 4), *range(8, 12)], [*range(4, 8), *range(12, 16)]]
     monkeypatch.setattr(
         amd_affinity,
@@ -211,7 +212,7 @@ def test_rocm_fair_share_accepts_exactly_half(monkeypatch, amd_launcher):
     near = [[*range(16), *range(32, 48)]] * 5
     monkeypatch.setattr(amd_affinity, "run_device_probe", lambda *_, **__: near)
     monkeypatch.setattr(
-        amd_affinity, "_physical_cores", lambda cpus: [(cpu,) for cpu in sorted(cpus)]
+        amd_affinity, "physical_cores", lambda cpus: [(cpu,) for cpu in sorted(cpus)]
     )
     expected = [{*range(cpu, cpu + 3)} for cpu in range(0, 15, 3)]
     assert _amd_worker_masks(amd_launcher, 5) == expected
