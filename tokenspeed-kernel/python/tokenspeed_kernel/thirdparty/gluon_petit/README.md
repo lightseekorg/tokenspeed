@@ -47,6 +47,25 @@ above and slower at batch 16 and below (0.62-0.85x). With prompts of 32K tokens
 or more it prefills slightly faster than TP4 once every GPU has a prompt, and at
 0.3x with a single prompt.
 
+## Stage 1 dispatch progress
+
+The first CTA to arrive on each rank builds the dispatch plan. An aligned
+64-bit counter in the existing control area holds the 32-bit arrival count
+and the previous 32-bit epoch. The last CTA to enter resets the count and
+advances the epoch for the next launch. The grid can change size between
+ordered calls.
+
+Before opening the local epoch gate, the planner resets both sets of work
+heads in the rank's private area. The first set schedules compute tiles.
+The first counter of the second set assigns payload copies to resident CTAs,
+including the planner. Each producer slot serves one destination. A CTA can
+process several slots before it starts compute, so progress does not depend
+on a particular CTA getting scheduled.
+
+Peer ranks still need to make progress. Keep launches that share a workspace
+ordered. Independent concurrent launches need separate workspaces. Combine
+still requires its grid to be resident for synchronization.
+
 ## Workspace addressing
 
 The symmetric heap holds every rank's control record, every rank's receive slot
@@ -61,7 +80,7 @@ Lanes keep 32-bit offsets inside the row. The receive counters, arrival masks,
 token metadata and route weights take one resource per destination slot, the
 control records one at the heap base, and the private area one at its base.
 Every resource's destination is wave-uniform: the dispatch copies one row per
-wave (or per CTA), its producers serve one destination each, and the stage-two
+wave (or per CTA), each producer slot serves one destination, and the stage-two
 write-back reads each row's source rank with `readfirstlane`. Only the
 dispatch's receive-count publication, whose lanes hold experts of up to several
 destination ranks, is split: it stores once per destination rank among a wave's

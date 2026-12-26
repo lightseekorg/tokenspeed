@@ -162,7 +162,10 @@ def wait_tensor_signal(signals, offset, expected, mask, epoch: l.constexpr):
             pending,
         )
         if epoch:
-            reached = (observed - expected).to(l.int32) >= 0
+            # Narrow the difference explicitly for the signed modulo-2^32
+            # comparison, even when a peer is behind or the epoch wraps.
+            delta = observed.to(l.int64) - expected.to(l.int64)
+            reached = delta.to(l.int32) >= 0
         else:
             reached = observed == expected
         pending = pending & ~reached
