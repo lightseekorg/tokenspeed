@@ -101,14 +101,16 @@ splits compute the rows, o_proj senders push straight into the
 reduce-scatter slots, and other workgroups reduce, all-gather and finish the
 attention boundary. The tail uses its own region, with each workgroup's epoch
 as the stage.
-Muse's TP4 attention boundary past the one-shot push's rows, up to the
-two-shot's last row (whole rows a rank), takes the same route without the
-attention part: one launch whose sender programs run the two-shot's tile steps
-unchanged and whose last programs, one per row, wait for their reduced row in
-the all-gather slots and apply the boundary. It is bitwise equivalent to the
-two-shot followed by the Triton boundary, and uses its own region and
-per-sender / per-row stage words, so the plain two-shot's counters stay
-untouched.
+
+Past the one-shot window, Muse can fuse the attention output all-reduce
+with the residual update and normalization when each rank owns whole rows
+and there is no post-norm weight. TP4 uses the full two-shot capacity.
+TP8 uses up to 80 rows. Four sender workgroups per shard row push and
+reduce the tiles in the plain two-shot's FP32 order (pairwise at TP4,
+rank order at TP8). One finisher per output row reads the BF16 sum from
+the all-gather slots and applies the boundary, avoiding a separate write
+and read of the reduced tensor. The fused kernel has its own mailboxes
+and per-sender and per-row stage counters.
 
 Kimi K3 decode layers past the 32-row fused AttnRes path reduce the attention
 output and mix AttnRes in one launch (`iris_k3attn_bank_twoshot`): the

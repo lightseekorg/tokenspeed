@@ -510,7 +510,7 @@ def iris_fused_lamport_allreduce_muse_attntail(
 
 
 # ---------------------------------------------------------------------------
-# TP4 Lamport two-shot all-reduce + boundary, past the one-shot boundary's rows
+# TP4/TP8 Lamport two-shot all-reduce + boundary, past the one-shot boundary
 # ---------------------------------------------------------------------------
 
 # BF16 elements a lane moves in a two-shot tile (64 lanes x 2 = 128 elements).
@@ -536,8 +536,8 @@ def _iris_muse_twoshot_send_tiles(
 
     Sender s covers shard-local elements [s * 128 * NUM_WARPS, ...) of every
     shard, one 128-element tile a subgroup, and runs the two-shot tile's
-    steps unchanged (at TP4 the FP32 sum (r0 + r1) + (r2 + r3), one BF16
-    rounding). It also stores the reduced tile in this rank's own all-gather
+    steps unchanged. The FP32 sum is pairwise at TP4 and in rank order at TP8,
+    with one BF16 rounding. It also stores the result in this rank's all-gather
     slot, which this rank's finishers poll like a peer's. It stores no output,
     never waits for the all-gather, and restores only the reduce-scatter
     markers it consumed.
@@ -749,7 +749,7 @@ def iris_fused_lamport_twoshot_muse_attntail(
     NUM_WARPS: gl.constexpr,
     PEER_SIGNAL_STORE_CACHE: gl.constexpr,
 ):
-    """TP4 two-shot all-reduce of BF16 rows, then the layer boundary.
+    """TP4/TP8 two-shot all-reduce of BF16 rows, then the layer boundary.
 
     The input is [rows, WIDTH].
 
@@ -758,11 +758,11 @@ def iris_fused_lamport_twoshot_muse_attntail(
     _post_norm_residual_pre_norm_kernel without a post-norm weight. With
     rows % WORLD_SIZE == 0 each shard of the two-shot is whole rows.
 
-    Grid (2 * rows,): senders [0, rows) run _iris_muse_twoshot_send_tiles;
-    finishers [rows, 2 * rows), one per row, run
-    _iris_muse_twoshot_finish_row. Senders never wait on finishers, and
-    workgroups dispatch in order, so every sender is dispatched before any
-    finisher spins.
+    The grid starts with four senders per shard row, each covering 2,048
+    elements of every shard. That gives rows senders at TP4 and rows // 2 at
+    TP8. One finisher per output row follows the senders. Senders never
+    wait on finishers, and workgroups dispatch in order, so every sender is
+    dispatched before any finisher spins.
 
     Args:
         input_ptr: [rows, WIDTH] BF16, this rank's partial attention output
@@ -782,7 +782,7 @@ def iris_fused_lamport_twoshot_muse_attntail(
             pre-normalized residual (router input).
         pre_bf16_ptr: [rows, WIDTH] BF16, written in place with the same
             values rounded to BF16 (expert input).
-        sender_epochs: [WORLD_SIZE * MAX_LOCAL_ROWS] int32 launch counters,
+        sender_epochs: [4 * MAX_LOCAL_ROWS] int32 launch counters,
             one per sender.
         finisher_epochs: [WORLD_SIZE, MAX_LOCAL_ROWS] int32 launch counters,
             one per (owner, slot_row). Each counter advances once in every
@@ -794,10 +794,8 @@ def iris_fused_lamport_twoshot_muse_attntail(
         rows: rows in this launch, a runtime value with rows % WORLD_SIZE
             == 0 and rows <= WORLD_SIZE * MAX_LOCAL_ROWS.
         RANK: this rank in [0, WORLD_SIZE).
-        WORLD_SIZE: ranks in the group; must be 4.
-        WIDTH: row width in elements; must equal
-            ELEMENTS_PER_THREAD * 64 * NUM_WARPS and
-            WORLD_SIZE * 128 * NUM_WARPS.
+        WORLD_SIZE: 4 or 8 ranks.
+        WIDTH: row width, four sender spans of 128 * NUM_WARPS elements.
         MAX_SHARD_ELEMENTS: elements a source slot holds, equal to
             MAX_LOCAL_ROWS * WIDTH.
         MAX_LOCAL_ROWS: rows a shard holds at most.
@@ -809,16 +807,15 @@ def iris_fused_lamport_twoshot_muse_attntail(
         PEER_SIGNAL_STORE_CACHE: cache modifier of the stores into peers'
             mailboxes.
     """
-    gl.static_assert(WORLD_SIZE == 4)
+    gl.static_assert(WORLD_SIZE == 4 or WORLD_SIZE == 8)
     gl.static_assert(WIDTH == ELEMENTS_PER_THREAD * 64 * NUM_WARPS)
-    # rows senders cover every shard: a shard of rows / WORLD_SIZE rows is
-    # rows sender spans of _TWOSHOT_VECTOR * 64 * NUM_WARPS elements.
-    gl.static_assert(WIDTH == WORLD_SIZE * _TWOSHOT_VECTOR * 64 * NUM_WARPS)
+    gl.static_assert(WIDTH == 4 * _TWOSHOT_VECTOR * 64 * NUM_WARPS)
+    senders = rows if WORLD_SIZE == 4 else rows // 2
     gl.static_assert(MAX_SHARD_ELEMENTS == MAX_LOCAL_ROWS * WIDTH)
     # Region offsets are int32.
     gl.static_assert(3 * 2 * WORLD_SIZE * MAX_SHARD_ELEMENTS < 2**31)
     program = gl.program_id(0)
-    if program < rows:
+    if program < senders:
         _iris_muse_twoshot_send_tiles(
             input_ptr,
             region_sym_ptr,
@@ -844,7 +841,7 @@ def iris_fused_lamport_twoshot_muse_attntail(
             pre_fp32_ptr,
             pre_bf16_ptr,
             finisher_epochs,
-            program - rows,
+            program - senders,
             rows,
             WORLD_SIZE,
             WIDTH,
