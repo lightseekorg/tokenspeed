@@ -335,7 +335,7 @@ order. A row that picks one expert several times, as the argmax top-k does for
 a row of NaN logits, takes one permuted row per pick, as in FlashInfer's
 routing. A biased-sigmoid top-k given `num_token_non_padded` (a device row
 count) gives the rows past it ids -1 and weights 0, so a padded decode graph's
-filler rows take no permuted row. Up to 8,192 routes (512 rows at top-16) are
+filler rows take no permuted row. Up to 32,768 routes (2,048 rows at top-16) are
 planned this way, while
 autotuning, larger batches, and calls FlashInfer serves with no routing tile
 keep FlashInfer's routing. FlashInfer's own slot allocator stops at top-8 and
@@ -345,7 +345,9 @@ program's stores are visible, since they read the tile metadata before their
 own wait. On SM107, a Kimi K3 TP8
 expert call (896 experts, top-16, 3,584-wide latent) takes 4.2 us less at
 128 rows and 5.3 us less at 512 rows under graph replay: one 3.0 or 4.9 us
-launch replaces 8.0 or 9.6 us of quantize and routing kernels.
+launch replaces 8.0 or 9.6 us of quantize and routing kernels. At 1,024 and
+2,048 rows, two and four histogram passes, it takes 8.0 and 17.3 us against
+13.7 and 20.6 us.
 
 The SiTU kernel also takes its MXFP8 input prequantized: E4M3 rows of the
 padded width and their linear E8M0 scale bytes, from the plan's
@@ -648,8 +650,8 @@ tile (128 hidden rows of one route tile) holds two 256-wide K stages, the
 second half empty, so per-tile costs dominate: the FC2 streams its weights at
 62-73% of HBM bandwidth, where the FC1 (K = 3,584) reaches 92-97%.
 
-**When.** With a precomputed routing slot (up to 8,192 routes: decode batches,
-and prefill or extend chunks of up to 512 tokens at top-16) and deferred
+**When.** With a precomputed routing slot (up to 32,768 routes: decode batches,
+and prefill or extend chunks of up to 2,048 tokens at top-16) and deferred
 finalize, `flashinfer_trtllm_mxfp4_situ_moe_apply` runs the tuned tactic's
 trtllm-gen FC1 alone (`thirdparty/flashinfer/trtllm_mxfp4_situ_fc1.cu`) and the
 FC2 through the `("moe", "mxfp4_down")` op, if the platform has a kernel whose
@@ -661,9 +663,10 @@ rows, R8c4 input scales, an FC2 config that keeps K in one CTA, and hidden and
 intermediate sizes that are multiples of 128. It walks (route tile, 128-row
 hidden tile) units in persistent CTAs through one TMA ring of 128-wide K
 stages, so each unit's weights stream while the previous units finish. The
-startup warm-up compiles every variant a layer can select (each route tile and
-MMA K that some trtllm-gen FC2 config of the device maps to) by launching it on
-zero route tiles, so the serving path uses the precompiled kernels.
+startup warm-up compiles every variant a layer can select (each route tile of
+up to 32 rows and MMA K that some trtllm-gen FC2 config of the device maps to)
+by launching it on zero route tiles, so the serving path uses the precompiled
+kernels.
 
 **Numerics.** It reads the trtllm-gen layouts as they are (shuffled W2,
 R128c4 weight scales, R8c4 FC1 scales, the routing slot's tile tables) and
@@ -672,7 +675,8 @@ where the config does, as on SM107; K32 on byte-container E2M1 otherwise), in
 K order into FP32 with one BF16 rounding, so its rows equal the trtllm-gen
 FC2's bit for bit.
 
-**Fallback.** Split-K FC2 configs, larger route tiles (R128c4 scales), layers
+**Fallback.** 64-row route tiles, where the down kernel takes 19-20% longer
+than the fused FC2 at 512 to 2,048 rows, split-K FC2 configs, larger route tiles (R128c4 scales), layers
 with biases or a clamp limit, untuned shapes and calls without a routing slot
 keep the fused FlashInfer call. Where a registered down kernel fits the layer
 but the tuned tactic still keeps the fused FC2 (no tactic, another route tile,

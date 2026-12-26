@@ -25,10 +25,10 @@ tactic's trtllm-gen FC1 alone and ``cute_dsl_mxfp4_down`` for FC2. Its rows
 must equal the trtllm-gen FC2's bit for bit (K-ordered MMAs of the native
 config's K into FP32, one BF16 rounding): per route tile against every
 unsplit FC2 config launched alone, and through the whole routed call against
-the fused one. The gate must keep the fused call for split-K FC2 configs and
-unaligned geometry; the test checks that fallback explicitly when tuning
-selects it. Row counts must not recompile the kernel, and the tactic lookup
-must agree with FlashInfer's own.
+the fused one. The gate must keep the fused call for split-K FC2 configs,
+64-row route tiles and unaligned geometry; the test checks that fallback
+explicitly when tuning selects it. Row counts must not recompile the kernel,
+and the tactic lookup must agree with FlashInfer's own.
 """
 
 from __future__ import annotations
@@ -45,6 +45,7 @@ NUM_EXPERTS = 32
 TOP_K = 8
 HIDDEN = 512
 ISPP = 384  # Kimi-K3 TP8's down-projection K: three 128-wide K tiles
+K3_EXPERTS, K3_HIDDEN, K3_TOP_K = 896, 3584, 16
 
 requires_down = pytest.mark.skipif(
     not kernel_supported("cute_dsl_mxfp4_down")
@@ -183,7 +184,8 @@ def _verify_route_launches(w, routes, num_experts: int, device: int) -> bool:
         configs = _tuned_configs(w, *route, num_experts)
         fc2 = fc2_config(configs.tile_n, configs.fc2_config, device)
         names = _launched(lambda: _apply(w, *route))
-        if fc2.input_scale_layout != "8x4" or fc2.k_slices != 1:
+        # 64-row route tiles keep the faster fused FC2.
+        if fc2.input_scale_layout != "8x4" or fc2.k_slices != 1 or configs.tile_n > 32:
             fc2_name = gemm_config_name(configs.fc2_config, device)
             assert not any("Mxfp4DownKernel" in name for name in names), names
             assert any(fc2_name in name for name in names), (fc2_name, names)
@@ -193,7 +195,10 @@ def _verify_route_launches(w, routes, num_experts: int, device: int) -> bool:
     return down_ran
 
 
-def _tune_unsplit_8x4(w, monkeypatch, *, num_experts: int, device: int) -> None:
+def _restrict_to_unsplit_8x4(
+    monkeypatch, device: int, tiles: frozenset[int] | None
+) -> None:
+    """Limit FlashInfer's tuning to unsplit 8x4 FC2 tactics, of ``tiles`` if given."""
     from flashinfer.autotuner import AutoTuner
     from tokenspeed_kernel.thirdparty.flashinfer import trtllm_moe
     from tokenspeed_kernel.thirdparty.flashinfer.trtllm_mxfp4_situ_fc1 import (
@@ -215,6 +220,7 @@ def _tune_unsplit_8x4(w, monkeypatch, *, num_experts: int, device: int) -> None:
                 ).input_scale_layout
                 == "8x4"
                 and cfg.k_slices == 1
+                and (tiles is None or int(candidate.tactic[0]) in tiles)
             )
         }
         selected = [t for t in tactics if (int(t[0]), int(t[1])) in allowed]
@@ -223,6 +229,10 @@ def _tune_unsplit_8x4(w, monkeypatch, *, num_experts: int, device: int) -> None:
 
     monkeypatch.setattr(runner_type, "get_valid_tactics", unsplit_valid_tactics)
     monkeypatch.setattr(AutoTuner, "_instance", AutoTuner())
+
+
+def _tune_unsplit_8x4(w, monkeypatch, *, num_experts: int, device: int) -> None:
+    _restrict_to_unsplit_8x4(monkeypatch, device, None)
     _tune(w, monkeypatch, num_experts=num_experts)
 
 
@@ -288,44 +298,77 @@ def test_down_runs_kimi_k3_decode_rows(monkeypatch) -> None:
     fused FC2 instead, which only this test notices.
     """
     from tokenspeed_kernel.ops import tuning
-    from tokenspeed_kernel.ops.moe.flashinfer import (
-        flashinfer_trtllm_mxfp4_situ_moe_weights,
-    )
 
-    experts, hidden, top_k = 896, 3584, 16
-    raw = make_mxfp4_moe_weights(
-        experts,
-        hidden,
-        ISPP,
-        torch.Generator().manual_seed(20261212),
-        device="cpu",
-        scale_range=(118, 123),
-    )
-    w = _MoEWeights(raw, experts, 0)
-    w.top_k, w.hidden_size = top_k, hidden
-    w = w.cuda()
-    flashinfer_trtllm_mxfp4_situ_moe_weights({}, w)
-
-    def routes(rows: int):
-        generator = torch.Generator().manual_seed(rows)
-        x = (torch.randn(rows, hidden, generator=generator) * 4.0).bfloat16()
-        ids = torch.rand(rows, experts, generator=generator).topk(top_k).indices
-        weights = torch.rand(rows, top_k, generator=generator) + 0.1
-        weights = (weights / weights.sum(-1, keepdim=True)).bfloat16()
-        return x.cuda(), ids.int().cuda(), weights.cuda()
-
+    w = _k3_experts()
     monkeypatch.setattr(tuning, "_autotune_max_num_tokens", 512)
     with (
         torch.no_grad(),
         tuning.autotune(tune_mode=True, tuning_buckets=None, round_up=None),
     ):
-        _apply(w, *routes(512))
+        _apply(w, *_k3_routes(512))
     # Its decode graph widths at an 8-token verify window, from 72 rows up.
     for rows in (72, 128, 192, 256, 384, 512):
         with torch.no_grad():
-            route = routes(rows)
+            route = _k3_routes(rows)
             names = _launched(lambda: _apply(w, *route))
         assert any("Mxfp4DownKernel" in name for name in names), (rows, names)
+
+
+def _k3_experts() -> torch.nn.Module:
+    """Prepared MXFP4 SiTU experts of Kimi-K3 TP8's shapes."""
+    from tokenspeed_kernel.ops.moe.flashinfer import (
+        flashinfer_trtllm_mxfp4_situ_moe_weights,
+    )
+
+    raw = make_mxfp4_moe_weights(
+        K3_EXPERTS,
+        K3_HIDDEN,
+        ISPP,
+        torch.Generator().manual_seed(20261212),
+        device="cpu",
+        scale_range=(118, 123),
+    )
+    w = _MoEWeights(raw, K3_EXPERTS, 0)
+    w.top_k, w.hidden_size = K3_TOP_K, K3_HIDDEN
+    w = w.cuda()
+    flashinfer_trtllm_mxfp4_situ_moe_weights({}, w)
+    return w
+
+
+def _k3_routes(rows: int):
+    generator = torch.Generator().manual_seed(rows)
+    x = (torch.randn(rows, K3_HIDDEN, generator=generator) * 4.0).bfloat16()
+    ids = torch.rand(rows, K3_EXPERTS, generator=generator).topk(K3_TOP_K).indices
+    weights = torch.rand(rows, K3_TOP_K, generator=generator) + 0.1
+    weights = (weights / weights.sum(-1, keepdim=True)).bfloat16()
+    return x.cuda(), ids.int().cuda(), weights.cuda()
+
+
+@requires_down
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="Kimi-K3's SM107 decode route tiles",
+)
+def test_down_keeps_fused_fc2_on_64_row_route_tiles(monkeypatch) -> None:
+    """Kimi-K3 TP8's 2048 decode rows on a 64-row route tile keep the fused
+    trtllm-gen FC2, though the down kernel reproduces its FC2 config: the fused
+    FC2 is faster there."""
+    from tokenspeed_kernel.ops import tuning
+
+    w = _k3_experts()
+    route = _k3_routes(2048)
+    _restrict_to_unsplit_8x4(monkeypatch, torch.cuda.current_device(), frozenset({64}))
+    monkeypatch.setattr(tuning, "_autotune_max_num_tokens", 2048)
+    with (
+        torch.no_grad(),
+        tuning.autotune(tune_mode=True, tuning_buckets=(2048,), round_up=None),
+    ):
+        _apply(w, *route)
+    with torch.no_grad():
+        names = _launched(lambda: _apply(w, *route))
+    assert any(n.startswith("bmm_MxE4m3_") and "_t128x64x" in n for n in names), names
+    assert any(n.startswith("bmm_Bf16_") and "_t128x64x" in n for n in names), names
+    assert not any("Mxfp4DownKernel" in name for name in names), names
 
 
 def _route_tables(*, tile: int, num_tiles: int, num_experts: int, seed: int):
@@ -504,6 +547,9 @@ def test_startup_warmup_compiles_every_selectable_down_variant() -> None:
         _apply(w, *_routes(16, 3, num_experts=NUM_EXPERTS))
     variants = {}
     for tile_n in (8, 16, 32, 64):
+        # 64-row route tiles keep the fused FC2; none of their variants is selectable.
+        if not moe_flashinfer._mxfp4_down_outruns_fused(tile_n):
+            continue
         candidates = moe_flashinfer._mxfp4_down_candidates(w, HIDDEN, tile_n, situ)
         for config in fc2_tile_configs(tile_n, device):
             kernel = moe_flashinfer._mxfp4_down_kernel(
@@ -511,7 +557,7 @@ def test_startup_warmup_compiles_every_selectable_down_variant() -> None:
             )
             if kernel is not None:
                 variants[(tile_n, kernel.mma_k)] = kernel
-    assert {tile_n for tile_n, _ in variants} == {8, 16, 32, 64}, variants
+    assert {tile_n for tile_n, _ in variants} == {8, 16, 32}, variants
     num_tiles = 5
     with assert_no_cute_compile():
         for (tile_n, mma_k), kernel in variants.items():
