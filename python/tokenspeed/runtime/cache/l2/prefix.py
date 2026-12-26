@@ -141,12 +141,27 @@ class RawPrefix:
         host = self._storage.host_buffer
         device = buffers[0].device
         num_blocks, _ = workspace.load_block_transfers(rows, geometry=geometry)
-        mode = workspace.prepare_backend(buffers, host, backend=self._backend)
-        if mode.uses_device_tables:
+        batch_kernel_checker = getattr(geometry, "batch_uses_kernel_transfer", None)
+        dma_only_hybrid = (
+            self._backend == "hybrid"
+            and batch_kernel_checker is not None
+            and not bool(batch_kernel_checker(rows, backend="hybrid"))
+        )
+        effective_backend = "dma" if dma_only_hybrid else self._backend
+        mode = workspace.prepare_backend(buffers, host, backend=effective_backend)
+        hybrid_dma_checker = getattr(geometry, "hybrid_dma_groups", None)
+        has_hybrid_dma = (
+            effective_backend == "hybrid"
+            and hybrid_dma_checker is not None
+            and bool(hybrid_dma_checker())
+        )
+        use_layer_ready = bool(mode.layer_ready) and not has_hybrid_dma
+        used_kernel = effective_backend != "dma" and bool(mode.uses_device_tables)
+        if mode.uses_device_tables and (use_layer_ready or used_kernel):
             workspace.commit_block_transfers(num_blocks, device, non_blocking=True)
         flags = (
             workspace.prepare_layer_ready(len(geometry.layer_slices), device)
-            if mode.layer_ready
+            if use_layer_ready
             else None
         )
 
@@ -161,7 +176,7 @@ class RawPrefix:
                 num_blocks=num_blocks,
                 geometry_offset=offset,
                 num_geometry_rows=count,
-                backend=self._backend,
+                backend=effective_backend,
                 grid_cap=None,
                 layer_ready_flags=flags,
             )
@@ -176,4 +191,4 @@ class RawPrefix:
                     copy(offset, count)
                     event.record(stream)
 
-        return PrefixLoad(mode.backend, mode.uses_device_tables, flags, submit)
+        return PrefixLoad(mode.backend, used_kernel, flags, submit)

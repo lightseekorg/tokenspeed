@@ -803,6 +803,15 @@ class ServerArgs:
     # None preserves unlimited debug injection; a supplied cap is positive.
     # Capacity-triggered retractions do not consume this per-admission budget.
     debug_force_retraction_max_per_request: int | None = None
+    # Proactive soft-watermark retraction: when > 0 on fused or decode roles
+    # with retraction snapshots enabled, triggers a deferred-free async
+    # retraction whenever Device reclaimable parents drop to or below this
+    # headroom. 0 disables proactive soft-watermark retraction.
+    async_retract_device_headroom_parents: int = 0
+    # Pages a primary_tier=Host request must reach before graduating from
+    # shared tier-0 partial parents to dedicated tier-1 Request-Affinity
+    # parents in unified HostPool.
+    host_affinity_threshold_pages: int = 32
 
     # Multi-node distributed serving. ``None`` means "not given by the user",
     # which is what lets the launcher environment fill them in.
@@ -2368,6 +2377,18 @@ class ServerArgs:
         to no pool here with a log, as the KVStore's are off on the encode
         role.
         """
+        if (
+            type(self.host_affinity_threshold_pages) is not int
+            or not 1 <= self.host_affinity_threshold_pages <= 2**31 - 1
+        ):
+            raise ValueError(
+                "--host-affinity-threshold-pages must be an integer in [1, INT32_MAX]"
+            )
+        headroom = self.async_retract_device_headroom_parents
+        if type(headroom) is not int or not 0 <= headroom <= 2**31 - 1:
+            raise ValueError(
+                "--async-retract-device-headroom-parents must be an integer in [0, INT32_MAX]"
+            )
         forced_cap = self.debug_force_retraction_max_per_request
         if forced_cap is not None:
             if type(forced_cap) is not int or not 1 <= forced_cap <= 2**31 - 1:
@@ -2392,36 +2413,31 @@ class ServerArgs:
                 "--retraction-snapshot-max-requests must be non-negative"
             )
         if self.kv_offload_config is not None:
-            if host_gb > 0 or ratio not in (None, 0) or max_requests > 0:
+            if host_gb > 0 or (ratio is not None and ratio > 0):
                 raise ValueError(
-                    "KV offloading aborts requests under decode memory pressure; "
-                    "retraction snapshot pools are unsupported. Remove the "
-                    "--retraction-snapshot-host-gb, --retraction-snapshot-ratio "
-                    "and --retraction-snapshot-max-requests overrides "
-                    "(a ratio of 0 is allowed)."
+                    "With --kv-offload-config, retraction snapshots share the "
+                    "unified Host pool sized by kv_offload_config.host_gb; "
+                    "remove --retraction-snapshot-host-gb and positive "
+                    "--retraction-snapshot-ratio (a ratio of 0 disables retraction)."
                 )
-            if self.debug_force_retraction_interval != 0:
-                raise ValueError(
-                    "KV offloading has no recovery images; "
-                    "--debug-force-retraction-interval is unsupported."
-                )
-            # Reuse the scheduler's no-pool capacity abort path. Host history
-            # and fixed hot partitions follow the ordinary request ownership.
-            self.retraction_snapshot_host_gb = 0.0
-            self.retraction_snapshot_ratio = 0.0
-            self.retraction_snapshot_max_requests = 0
-            return
         if self.shared_l2_config is not None and self.retracting_role:
             # A retraction image's Host part would go to the pool's proxy
             # tier, which holds no bytes.
             forced = self.debug_force_retraction_interval != 0
-            if host_gb > 0 or ratio not in (None, 0) or max_requests > 0 or forced:
+            if (
+                host_gb > 0
+                or ratio not in (None, 0)
+                or max_requests > 0
+                or forced
+                or headroom > 0
+            ):
                 raise ValueError(
                     "a rank with --shared-l2-config does not retract; remove the "
                     "--retraction-snapshot-host-gb, --retraction-snapshot-ratio, "
-                    "--retraction-snapshot-max-requests and "
-                    "--debug-force-retraction-interval overrides (a ratio of 0 is "
-                    "allowed)."
+                    "--retraction-snapshot-max-requests, "
+                    "--debug-force-retraction-interval and "
+                    "--async-retract-device-headroom-parents overrides (a ratio of "
+                    "0 is allowed)."
                 )
             self.retraction_snapshot_host_gb = 0.0
             self.retraction_snapshot_ratio = 0.0
@@ -2429,17 +2445,29 @@ class ServerArgs:
             return
         if not self.retracting_role:
             forced = self.debug_force_retraction_interval != 0
-            if host_gb > 0 or ratio is not None or max_requests > 0 or forced:
+            if (
+                host_gb > 0
+                or ratio is not None
+                or max_requests > 0
+                or forced
+                or headroom > 0
+            ):
                 logger.info(
                     f"{self.disaggregation_mode!s} instance never retracts; ignoring "
                     "the retraction snapshot pool arguments"
                     + (" and --debug-force-retraction-interval" if forced else "")
+                    + (
+                        " and --async-retract-device-headroom-parents"
+                        if headroom > 0
+                        else ""
+                    )
                 )
             self.retraction_snapshot_host_gb = 0.0
             self.retraction_snapshot_ratio = 0.0
             self.retraction_snapshot_max_requests = 0
-            # The scheduler refuses the knob on a pool-less engine.
+            # The scheduler refuses these knobs on a pool-less engine.
             self.debug_force_retraction_interval = 0
+            self.async_retract_device_headroom_parents = 0
             return
         if self.retraction_snapshot_pool_disabled:
             if max_requests > 0:
@@ -2451,6 +2479,11 @@ class ServerArgs:
                 raise ValueError(
                     "--debug-force-retraction-interval forces retractions, which the "
                     "pool --retraction-snapshot-ratio 0 disabled"
+                )
+            if headroom > 0:
+                raise ValueError(
+                    "--async-retract-device-headroom-parents requires retraction "
+                    "snapshots, which --retraction-snapshot-ratio 0 disabled"
                 )
             return
         if max_requests == 0:
@@ -2492,14 +2525,16 @@ class ServerArgs:
                 options = json.loads(options)
             except json.JSONDecodeError as exc:
                 raise ValueError("--kv-offload-config must be valid JSON") from exc
-        required = {"layers", "hot_tokens", "host_gb", "overlap"}
-        optional = {"independent_host_groups"}
+        required = {"layers", "hot_tokens", "overlap"}
+        optional = {"host_gb", "independent_host_groups"}
         if (
             not isinstance(options, dict)
             or not required <= options.keys() <= required | optional
         ):
             raise ValueError(
-                f"--kv-offload-config requires {sorted(required)}; optional: {sorted(optional)}"
+                f"--kv-offload-config requires {sorted(required | {'host_gb'})}; "
+                "optional: ['independent_host_groups'] "
+                "(or omit host_gb when --kvstore-size > 0)"
             )
         if type(options.get("independent_host_groups", False)) is not bool:
             raise ValueError("independent_host_groups must be a bool")
@@ -2514,7 +2549,21 @@ class ServerArgs:
         hot = options["hot_tokens"]
         if type(hot) is not int or hot <= 0 or hot & (hot - 1):
             raise ValueError("offload hot_tokens must be a positive power of two")
-        host = options["host_gb"]
+        has_host_gb = "host_gb" in options
+        if has_host_gb and self.kvstore_size > 0:
+            raise ValueError(
+                "Conflicting Host DRAM budgets: --kvstore-size and "
+                "--kv-offload-config.host_gb cannot both be specified; "
+                "configure a single unified Host budget."
+            )
+        if not has_host_gb:
+            if self.kvstore_size <= 0:
+                raise ValueError(
+                    "--kv-offload-config requires 'host_gb' (or a positive --kvstore-size)"
+                )
+            host = float(self.kvstore_size) * 1e9 / float(1 << 30)
+        else:
+            host = options["host_gb"]
         if (
             type(host) not in (int, float)
             or not math.isfinite(host)
@@ -2524,7 +2573,37 @@ class ServerArgs:
             raise ValueError("offload host_gb must be a finite positive GiB budget")
         if type(options["overlap"]) is not bool:
             raise ValueError("offload overlap must be an explicit bool")
-        self.kv_offload_config = dict(options, layers=list(layers))
+        if self.enable_memory_saver and self.kvstore_storage_backend is not None:
+            raise ValueError(
+                "--enable-memory-saver with --kv-offload-config cannot be combined "
+                "with --kvstore-storage-backend: L3 RDMA memory registrations pin "
+                "Host pages without sleep/wake deregistration"
+            )
+        if options.get("independent_host_groups", False):
+            self._validate_unified_host_pool_exclusivity()
+        self.kv_offload_config = dict(options, layers=list(layers), host_gb=host)
+
+    def _validate_unified_host_pool_exclusivity(self) -> None:
+        unsupported = [
+            flag
+            for flag, active in (
+                ("--shared-l2-config", self.shared_l2_config is not None),
+                ("--peer-prefix-port", self.peer_prefix_port is not None),
+                (
+                    "--kvstore-storage-backend",
+                    self.kvstore_storage_backend is not None
+                    or self.kvstore_storage_backend_extra_config is not None,
+                ),
+                ("--disk-tier-paths", self.disk_tier_paths is not None),
+            )
+            if active
+        ]
+        if unsupported:
+            raise ValueError(
+                "Unified HostPool (--kv-offload-config with "
+                "independent_host_groups=True) is not supported with "
+                f"{', '.join(unsupported)}"
+            )
 
     def resolve_speculative_decoding(self):
         if self.speculative_algorithm == "DUMMY":
@@ -3493,6 +3572,10 @@ class ServerArgs:
             )
         self.validate_peer_prefix_options()
         self.validate_disk_tier_options()
+        if isinstance(self.kv_offload_config, dict) and self.kv_offload_config.get(
+            "independent_host_groups", False
+        ):
+            self._validate_unified_host_pool_exclusivity()
         if self.kvstore_storage_backend is not None and self.pipeline_parallel_size > 1:
             raise ValueError(
                 "Asynchronous L3 currently requires --pipeline-parallel-size 1"
@@ -5001,7 +5084,7 @@ class ServerArgs:
         parser.add_argument(
             "--kvstore-io-backend",
             type=str,
-            choices=["direct", "kernel"],
+            choices=["direct", "kernel", "hybrid"],
             default=ServerArgs.kvstore_io_backend,
             help="The IO backend for KVStore transfer between CPU and GPU.",
         )
@@ -5269,6 +5352,25 @@ class ServerArgs:
             "value must be positive and requires a nonzero "
             "--debug-force-retraction-interval. Failed attempts and waits do not "
             "consume it; ordinary capacity retractions are unaffected.",
+        )
+        parser.add_argument(
+            "--async-retract-device-headroom-parents",
+            type=int,
+            default=ServerArgs.async_retract_device_headroom_parents,
+            help="Proactive soft-watermark retraction headroom in Device LCM "
+            "parents. When > 0 on fused or decode roles with retraction "
+            "snapshots enabled, triggers a deferred-free async retraction "
+            "whenever reclaimable Device parents drop to or below this "
+            "threshold. 0 (the default) disables proactive retraction.",
+        )
+        parser.add_argument(
+            "--host-affinity-threshold-pages",
+            type=int,
+            default=ServerArgs.host_affinity_threshold_pages,
+            help="Pages a primary_tier=Host request must reach before "
+            "graduating from shared tier-0 partial parents to dedicated "
+            "tier-1 Request-Affinity parents in unified HostPool (must be >= 1; "
+            "default: 32).",
         )
         # Mamba Cache
         parser.add_argument(

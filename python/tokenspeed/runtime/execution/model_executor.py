@@ -1686,22 +1686,67 @@ class ModelExecutor:
             page_counts = _cache_arena_attr(pool, "cache_group_page_counts", None)
             if not page_counts:
                 continue
+            unified_storage = getattr(arena, "unified_host_storage", None)
+            host_primary_ids = (
+                frozenset(unified_storage.host_primary_group_ids)
+                if unified_storage is not None
+                else frozenset()
+            )
             # Local page 0 is every group's null page and never holds a live
-            # block: copy page 1 onto it, then zero it again.
+            # block: copy page 1 onto it, then zero it again. Host-primary
+            # groups live in unified_host_storage and are warmed on Parent 0.
             copy_pairs = {
                 spec.group_id: np.array([[1, 0]], dtype=np.int32)
                 for spec in arena.cache_group_specs
-                if page_counts.get(spec.group_id, 0) >= 2
+                if spec.group_id not in host_primary_ids
+                and page_counts.get(spec.group_id, 0) >= 2
             }
             if copy_pairs:
                 arena.copy_blocks(copy_pairs)
             zero_pages = {
                 spec.group_id: np.array([0], dtype=np.int32)
                 for spec in arena.cache_group_specs
-                if page_counts.get(spec.group_id, 0) >= 1
+                if spec.group_id not in host_primary_ids
+                and page_counts.get(spec.group_id, 0) >= 1
             }
             if zero_pages:
                 arena.zero_blocks(zero_pages)
+            if (
+                unified_storage is not None
+                and unified_storage.has_null_parent
+                and unified_storage._full_buffer.is_pinned()
+            ):
+                from tokenspeed.runtime.layers.attention.kv_cache.arena import (
+                    can_use_cute_host_byte_ops,
+                )
+
+                if can_use_cute_host_byte_ops(self.device):
+                    from tokenspeed_kernel.ops.kvcache import (
+                        copy_byte_ranges,
+                        zero_byte_ranges,
+                    )
+
+                    full_buf = unified_storage._full_buffer
+                    parent_bytes = unified_storage.host_lcm_block_bytes
+                    if parent_bytes >= 32 and full_buf.data_ptr() % 16 == 0:
+                        copy_byte_ranges(full_buf, [(0, 16, 16)], device=self.device)
+                    elif parent_bytes >= 2:
+                        copy_byte_ranges(full_buf, [(0, 1, 1)], device=self.device)
+                    if parent_bytes >= 2 and (
+                        unified_storage.host_buffer.data_ptr() % 16 != 0
+                        or any(
+                            b % 16 != 0 for b in unified_storage.host_cache_block_bytes
+                        )
+                    ):
+                        copy_byte_ranges(full_buf, [(0, 1, 1)], device=self.device)
+                    if parent_bytes > 0:
+                        zero_byte_ranges(
+                            full_buf, [(0, parent_bytes)], device=self.device
+                        )
+                        if unified_storage.host_buffer.data_ptr() % 16 != 0 or any(
+                            b % 16 != 0 for b in unified_storage.host_cache_block_bytes
+                        ):
+                            zero_byte_ranges(full_buf, [(0, 1)], device=self.device)
 
         ib = self.input_buffers
         device = torch.device(self.device)

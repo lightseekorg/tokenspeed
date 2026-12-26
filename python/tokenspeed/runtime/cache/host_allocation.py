@@ -26,16 +26,24 @@ import ctypes
 import ctypes.util
 import errno
 import logging
+import math
 import mmap
 import os
 import stat
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from functools import cache
 from time import sleep
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import torch
 
 HOST_BUFFER_ALIGNMENT_BYTES = 4096
+DEFAULT_HOST_REGISTER_CHUNK_BYTES = 128 << 20
+_MAX_SCHEDULER_BLOCK_ID = (1 << 31) - 1
 logger = logging.getLogger(__name__)
 
 _KV_MEMORY_HINT = "lower host_gb in --kv-offload-config (remember host_gb is per rank)"
@@ -502,7 +510,9 @@ def allocate_host_buffer(
         )
         if sleep_buffers is not None:
             sleep_buffers.track(backing)
-        return torch.frombuffer(backing, dtype=torch.uint8, count=nbytes)
+        tensor = torch.frombuffer(backing, dtype=torch.uint8, count=nbytes)
+        tensor._registered_backing = backing
+        return tensor
     if sleep_buffers is not None:
         raise ValueError("Host cache sleep requires registered buffers")
     padding = HOST_BUFFER_ALIGNMENT_BYTES - 1 if align else 0
@@ -740,19 +750,23 @@ def restore_registered_host_buffers(
     """Re-fault a rank's released Host regions under one lock, then re-pin."""
     if not items:
         return set()
-    specs = []
+    specs: list[tuple[str, _RegisteredHostBuffer, bool]] = []
     for region_id, backing in items:
         if backing._state == "failed":
             raise RuntimeError(
                 f"registered Host buffer {region_id!r} cannot be restored after a failure"
             )
-        if backing._restore_spec is None:
+        if backing._restore_spans_spec is not None:
+            needs_region_prefault = backing._restore_spans_spec[3]
+        elif backing._restore_spec is not None:
+            needs_region_prefault = backing._restore_spec[5]
+        else:
             raise RuntimeError(
                 f"registered Host buffer {region_id!r} cannot be restored"
             )
-        specs.append((region_id, backing, backing._restore_spec))
+        specs.append((region_id, backing, needs_region_prefault))
 
-    needs_prefault = any(spec[5] for _, _, spec in specs)
+    needs_prefault = any(prefault for _, _, prefault in specs)
     lock = host_prefault_lock(numa_node) if needs_prefault else nullcontext()
     prefaulted: list[_RegisteredHostBuffer] = []
     restored: list[tuple[str, _RegisteredHostBuffer]] = []
@@ -762,12 +776,12 @@ def restore_registered_host_buffers(
                 if needs_prefault:
                     total_bytes = sum(len(backing) for _, backing, _ in specs)
                     check_host_memory_available(total_bytes, numa_node=numa_node)
-                for _region_id, backing, spec in specs:
-                    if spec[5]:
+                for _region_id, backing, prefault in specs:
+                    if prefault:
                         address = ctypes.addressof(ctypes.c_char.from_buffer(backing))
                         prefaulted.append(backing)
                         _prefault_mapping(address, len(backing), numa_node=numa_node)
-            for region_id, backing, _spec in specs:
+            for region_id, backing, _prefault in specs:
                 if backing.restore(prefaulted=True):
                     restored.append((region_id, backing))
         except BaseException:
@@ -929,6 +943,447 @@ def _bind_to_node(numa: ctypes.CDLL, numa_node: int) -> None:
         raise OSError(ctypes.get_errno(), f"binding to NUMA node {numa_node} failed")
 
 
+@dataclass(frozen=True, slots=True)
+class RegistrationSpan:
+    """One contiguous OS-page-aligned registration region inside an mmap.
+
+    Each span is registered independently in chunks aligned to
+    ``alignment_bytes``, guaranteeing that span boundaries (such as Multi-Plane
+    ``HostArena`` plane boundaries) always fall on exact CUDA registration
+    boundaries and that no block or parent ever spans two registrations.
+    """
+
+    offset_bytes: int
+    size_bytes: int
+    chunk_bytes: int
+    alignment_bytes: int
+    min_chunk_bytes: int
+
+
+def plane_registration_spans(
+    plane_sizes: Sequence[tuple[int, int]],
+    *,
+    target_chunk_bytes: int = DEFAULT_HOST_REGISTER_CHUNK_BYTES,
+) -> tuple[RegistrationSpan, ...]:
+    """Compute CUDA registration spans for contiguous Host planes.
+
+    Args:
+        plane_sizes: ``(plane_bytes_per_lcm_block, plane_total_bytes)`` per
+            plane, in ascending arena offset order.
+        target_chunk_bytes: Desired maximum ``cudaHostRegister`` chunk size in
+            bytes. Each span rounds down to a multiple of
+            ``lcm(plane_bytes_per_lcm_block, OS_PAGE)`` (at least one unit).
+
+    Returns:
+        Contiguous :class:`RegistrationSpan` tuples partitioning the mapped
+        buffer. When every plane's total size is a positive multiple of
+        ``lcm(plane_bytes_per_lcm_block, OS_PAGE)``, each plane gets its own
+        span so every plane boundary lands on an exact registration boundary.
+        Otherwise (e.g., sub-page synthetic unit-test planes), returns a single
+        span covering the page-rounded total buffer aligned to the LCM of all
+        plane parent sizes and ``OS_PAGE``.
+    """
+    if not plane_sizes:
+        raise ValueError("plane_sizes must be non-empty")
+    if target_chunk_bytes <= 0:
+        raise ValueError("target_chunk_bytes must be positive")
+    page = mmap.PAGESIZE
+    for unit_bytes, total_bytes in plane_sizes:
+        if unit_bytes <= 0 or total_bytes <= 0:
+            raise ValueError("plane unit and total sizes must be positive")
+    per_plane_aligned = all(
+        total_bytes % math.lcm(unit_bytes, page) == 0
+        for unit_bytes, total_bytes in plane_sizes
+    )
+    if per_plane_aligned:
+        spans: list[RegistrationSpan] = []
+        offset = 0
+        for unit_bytes, total_bytes in plane_sizes:
+            alignment = math.lcm(unit_bytes, page)
+            chunk = max(1, target_chunk_bytes // alignment) * alignment
+            spans.append(
+                RegistrationSpan(
+                    offset_bytes=offset,
+                    size_bytes=total_bytes,
+                    chunk_bytes=chunk,
+                    alignment_bytes=alignment,
+                    min_chunk_bytes=alignment,
+                )
+            )
+            offset += total_bytes
+        return tuple(spans)
+    total_mapped = registered_host_bytes(sum(total for _, total in plane_sizes))
+    alignment = page
+    for unit_bytes, _ in plane_sizes:
+        alignment = math.lcm(alignment, unit_bytes)
+    chunk = max(1, target_chunk_bytes // alignment) * alignment
+    return (
+        RegistrationSpan(
+            offset_bytes=0,
+            size_bytes=total_mapped,
+            chunk_bytes=chunk,
+            alignment_bytes=alignment,
+            min_chunk_bytes=alignment,
+        ),
+    )
+
+
+def ranks_on_numa_node(numa_node: int | None, nprocs_per_node: int, cpu_group) -> int:
+    """Count local ranks sharing this NUMA node."""
+    if cpu_group is None or nprocs_per_node == 1:
+        return nprocs_per_node
+    import torch
+
+    # Even ranks without a NUMA binding must join the collective. World
+    # ranks are contiguous by host and NUMA IDs repeat on different hosts.
+    local = torch.tensor(
+        [numa_node if numa_node is not None else -1], dtype=torch.int64
+    )
+    nodes = torch.empty(torch.distributed.get_world_size(cpu_group), dtype=torch.int64)
+    torch.distributed.all_gather_into_tensor(nodes, local, group=cpu_group)
+    rank = torch.distributed.get_rank(cpu_group)
+    start = rank - rank % nprocs_per_node
+    return int((nodes[start : start + nprocs_per_node] == local).sum().item())
+
+
+def resolve_host_numa_node(device: str | torch.device) -> int | None:
+    """Return the host NUMA node local to ``device``, or None on CPU/unknown."""
+    import torch
+
+    target = torch.device(device)
+    if target.type != "cuda" or not torch.cuda.is_available():
+        return None
+    from tokenspeed_kernel import host_memory
+
+    device_index = (
+        target.index if target.index is not None else torch.cuda.current_device()
+    )
+    return host_memory.host_numa_node(device_index)
+
+
+@dataclass(frozen=True, slots=True)
+class HostDramBudget:
+    """Resolved per-rank Host DRAM budget and cluster-agreed parent capacity."""
+
+    numa_node: int | None
+    rank_available_bytes: int
+    budget_bytes: int
+    limiting_scope: str
+    num_host_lcm_blocks: int
+    allocated_bytes: int
+
+
+class HostDramAllocator:
+    """Unified NUMA-aware Host DRAM budget resolver and pinned buffer allocator.
+
+    Unifies local NUMA node availability, hard cgroup limits, per-rank sharing,
+    Gloo ``all_reduce(MIN)`` capacity agreement, and single-mmap chunked
+    ``MPOL_BIND + cudaHostRegister`` allocation behind one allocator shared by
+    ``HostCacheStorage`` and Host cache consumers.
+    """
+
+    def __init__(
+        self,
+        *,
+        device: str | torch.device,
+        numa_node: int | None,
+        nprocs_per_node: int = 1,
+        ranks_per_numa_node: int | None = None,
+        register_chunk_bytes: int = DEFAULT_HOST_REGISTER_CHUNK_BYTES,
+        register_serialize: bool = True,
+    ) -> None:
+        if nprocs_per_node <= 0:
+            raise ValueError("nprocs_per_node must be positive")
+        if ranks_per_numa_node is not None and ranks_per_numa_node <= 0:
+            raise ValueError("ranks_per_numa_node must be positive")
+        if register_chunk_bytes < 0:
+            raise ValueError("register_chunk_bytes must be nonnegative")
+        if register_serialize and not register_chunk_bytes:
+            raise ValueError(
+                "register_serialize requires a positive register_chunk_bytes"
+            )
+        self.device: str = str(device)
+        self.numa_node: int | None = numa_node
+        self.nprocs_per_node: int = int(nprocs_per_node)
+        self.ranks_per_numa_node: int = (
+            int(ranks_per_numa_node)
+            if ranks_per_numa_node is not None
+            else int(nprocs_per_node)
+        )
+        self.register_chunk_bytes: int = int(register_chunk_bytes)
+        self.register_serialize: bool = bool(register_serialize)
+
+    def available_rank_bytes(
+        self,
+        *,
+        headroom_bytes: int,
+        reserved_bytes: int = 0,
+    ) -> tuple[int, str]:
+        """Return ``(available_bytes, limiting_scope)`` for this rank.
+
+        Checks the GPU-local NUMA node's reclaimable memory (divided by
+        ``ranks_per_numa_node``) and the tightest hard cgroup limit (divided by
+        ``nprocs_per_node``), takes the tighter bound, and subtracts
+        ``headroom_bytes + reserved_bytes``.
+        """
+        if headroom_bytes < 0:
+            raise ValueError("headroom_bytes must be nonnegative")
+        if reserved_bytes < 0:
+            raise ValueError("reserved_bytes must be nonnegative")
+
+        candidates: list[tuple[int, str]] = []
+        if self.numa_node is not None:
+            numa_info = _numa_node_memory_bytes(self.numa_node)
+            if numa_info is not None:
+                numa_total, numa_avail = numa_info
+                numa_room = max(0, numa_avail - _prefault_reserve_bytes(numa_total))
+                candidates.append(
+                    (
+                        numa_room // self.ranks_per_numa_node,
+                        f"NUMA node {self.numa_node}",
+                    )
+                )
+        if not candidates:
+            import psutil
+
+            vm = psutil.virtual_memory()
+            host_room = max(
+                0, int(vm.available) - _prefault_reserve_bytes(int(vm.total))
+            )
+            candidates.append((host_room // self.nprocs_per_node, "host (psutil)"))
+        cgroup_info = _cgroup_hard_memory_bytes()
+        if cgroup_info is not None:
+            cgroup_limit, cgroup_avail, cgroup_scope = cgroup_info
+            cgroup_room = max(0, cgroup_avail - _prefault_reserve_bytes(cgroup_limit))
+            candidates.append((cgroup_room // self.nprocs_per_node, cgroup_scope))
+
+        tightest_share, scope = min(candidates, key=lambda item: item[0])
+        available = max(0, tightest_share - headroom_bytes - reserved_bytes)
+        return available, scope
+
+    def resolve_num_lcm_blocks(
+        self,
+        *,
+        lcm_block_bytes: int,
+        explicit_budget_bytes: int | None,
+        headroom_bytes: int,
+        reserved_bytes: int = 0,
+        reserve_null_parent: bool = True,
+        max_packing: int = 1,
+        max_lcm_blocks: int | None = None,
+        world_cpu_group=None,
+    ) -> HostDramBudget:
+        """Resolve cluster-agreed ``num_host_lcm_blocks`` under NUMA & cgroup limits.
+
+        When ``world_cpu_group`` is provided, executes Gloo ``all_reduce(MIN)``
+        so every rank reads its available Host memory before any rank starts
+        prefaulting/pinning and every mirrored scheduler sees the exact same
+        parent count. If ``explicit_budget_bytes`` exceeds any rank's available
+        memory, every rank fails fast together with :class:`MemoryError`.
+        """
+        if lcm_block_bytes <= 0:
+            raise ValueError("lcm_block_bytes must be positive")
+        if max_packing <= 0:
+            raise ValueError("max_packing must be positive")
+        if max_lcm_blocks is not None and max_lcm_blocks <= 0:
+            raise ValueError("max_lcm_blocks must be positive")
+        if explicit_budget_bytes is not None and explicit_budget_bytes <= 0:
+            raise ValueError("explicit_budget_bytes must be positive")
+
+        rank_available, scope = self.available_rank_bytes(
+            headroom_bytes=headroom_bytes,
+            reserved_bytes=reserved_bytes,
+        )
+        local_over_budget = (
+            explicit_budget_bytes is not None and explicit_budget_bytes > rank_available
+        )
+        if explicit_budget_bytes is not None:
+            effective_budget = int(explicit_budget_bytes)
+            limiting_scope = "explicit"
+        else:
+            effective_budget = rank_available
+            limiting_scope = scope
+
+        null_parents = 1 if reserve_null_parent else 0
+        if local_over_budget:
+            local_parents = -1
+        else:
+            upper = effective_budget // lcm_block_bytes - null_parents
+            # Keep scheduler total_pages = num_lcm_blocks * max_packing + 1
+            # strictly within signed int32_t (<= 2**31 - 1).
+            upper = min(upper, ((1 << 31) - 2) // max_packing)
+            if max_lcm_blocks is not None:
+                upper = min(upper, int(max_lcm_blocks))
+            while (
+                upper > 0
+                and registered_host_bytes((upper + null_parents) * lcm_block_bytes)
+                > effective_budget
+            ):
+                upper -= 1
+            local_parents = max(0, upper)
+
+        agreed_parents = local_parents
+        if world_cpu_group is not None:
+            import torch
+            import torch.distributed as dist
+
+            tensor = torch.tensor(local_parents, dtype=torch.int64)
+            dist.all_reduce(tensor, op=dist.ReduceOp.MIN, group=world_cpu_group)
+            agreed_parents = int(tensor.item())
+
+        if agreed_parents < 0:
+            assert explicit_budget_bytes is not None
+            if local_over_budget:
+                raise MemoryError(
+                    f"{scope} has {rank_available / (1 << 30):.2f} GiB available "
+                    f"for this rank (after {headroom_bytes / (1 << 30):.2f} GiB "
+                    f"headroom and {reserved_bytes / (1 << 30):.2f} GiB reserved), "
+                    f"which cannot satisfy explicit Host budget "
+                    f"{explicit_budget_bytes / (1 << 30):.2f} GiB"
+                )
+            raise MemoryError(
+                "Another rank lacks sufficient Host DRAM for the explicit "
+                f"{explicit_budget_bytes / (1 << 30):.2f} GiB Host budget "
+                f"(this rank has {rank_available / (1 << 30):.2f} GiB from {scope})"
+            )
+
+        if agreed_parents < 1:
+            raise MemoryError(
+                f"Host DRAM budget ({effective_budget / (1 << 30):.2f} GiB from "
+                f"{limiting_scope}) cannot fit even 1 Host LCM parent "
+                f"({lcm_block_bytes} bytes/parent, reserve_null_parent={reserve_null_parent})"
+            )
+
+        allocated_bytes = registered_host_bytes(
+            (agreed_parents + null_parents) * lcm_block_bytes
+        )
+        return HostDramBudget(
+            numa_node=self.numa_node,
+            rank_available_bytes=rank_available,
+            budget_bytes=effective_budget,
+            limiting_scope=limiting_scope,
+            num_host_lcm_blocks=agreed_parents,
+            allocated_bytes=allocated_bytes,
+        )
+
+    def allocate_contiguous(
+        self,
+        nbytes: int,
+        *,
+        plane_sizes: Sequence[tuple[int, int]] | None = None,
+        prefault: bool = True,
+        sleep_buffers: HostCacheSleep | None = None,
+    ) -> tuple[torch.Tensor, _RegisteredHostBuffer | None]:
+        """Allocate one contiguous pinned ``uint8`` Host buffer.
+
+        On NVIDIA CUDA with ``register_chunk_bytes > 0``, allocates a single
+        anonymous ``mmap`` bound via ``MPOL_BIND`` to ``self.numa_node``,
+        prefaults under :func:`host_prefault_lock`, and registers plane-aligned
+        chunks via ``cudaHostRegister``. Returns ``(tensor, backing)`` where
+        ``backing`` exposes :meth:`_RegisteredHostBuffer.release` and
+        :meth:`_RegisteredHostBuffer.restore` for VA-invariant sleep/wake.
+        """
+        import torch
+
+        if nbytes <= 0:
+            raise ValueError("Host buffer size must be positive")
+        if plane_sizes is not None:
+            expected_total = sum(total for _, total in plane_sizes)
+            if expected_total != nbytes:
+                raise ValueError(
+                    f"plane_sizes total {expected_total} != requested nbytes {nbytes}"
+                )
+        target = torch.device(self.device)
+        use_registered = (
+            self.register_chunk_bytes > 0
+            and target.type == "cuda"
+            and torch.version.cuda is not None
+        )
+        if use_registered:
+            mapped_bytes = registered_host_bytes(nbytes)
+            if plane_sizes is not None:
+                spans = plane_registration_spans(
+                    plane_sizes, target_chunk_bytes=self.register_chunk_bytes
+                )
+            else:
+                page = mmap.PAGESIZE
+                chunk = max(1, self.register_chunk_bytes // page) * page
+                spans = (
+                    RegistrationSpan(
+                        offset_bytes=0,
+                        size_bytes=mapped_bytes,
+                        chunk_bytes=chunk,
+                        alignment_bytes=page,
+                        min_chunk_bytes=page,
+                    ),
+                )
+            do_prefault = (
+                prefault or self.numa_node is not None or sleep_buffers is not None
+            )
+            lock = host_prefault_lock(self.numa_node) if do_prefault else nullcontext()
+            with pages_on_node(self.numa_node), torch.cuda.device(target):
+                with lock:
+                    if do_prefault:
+                        check_host_memory_available(
+                            mapped_bytes, numa_node=self.numa_node
+                        )
+                    backing = _RegisteredHostBuffer(mapped_bytes)
+                    if do_prefault:
+                        try:
+                            address = ctypes.addressof(
+                                ctypes.c_char.from_buffer(backing)
+                            )
+                            _prefault_mapping(
+                                address, len(backing), numa_node=self.numa_node
+                            )
+                        except BaseException:
+                            backing.close()
+                            raise
+                try:
+                    backing.register_spans(
+                        spans,
+                        serialize=self.register_serialize,
+                        numa_node=self.numa_node,
+                    )
+                except BaseException:
+                    if not backing._registered:
+                        backing.close()
+                    raise
+                backing._restore_spans_spec = (
+                    spans,
+                    self.register_serialize,
+                    self.numa_node,
+                    do_prefault,
+                )
+            tensor = torch.frombuffer(backing, dtype=torch.uint8, count=nbytes)
+            if tensor.data_ptr() == 0 or not tensor.is_pinned():
+                backing.discard()
+                raise RuntimeError(
+                    f"Failed to register {nbytes} pinned CPU bytes for Host buffer"
+                )
+            if sleep_buffers is not None:
+                sleep_buffers.track(backing)
+            return tensor, backing
+
+        if sleep_buffers is not None:
+            raise ValueError("Host cache sleep requires registered buffers")
+        if target.type == "cpu":
+            return torch.zeros(nbytes, dtype=torch.uint8, device="cpu"), None
+        with pages_on_node(self.numa_node):
+            tensor = torch.zeros(
+                nbytes, dtype=torch.uint8, device="cpu", pin_memory=True
+            )
+            if pinned_pages_movable():
+                collapse_to_huge_pages(
+                    tensor, purpose=f"{nbytes / 1e9:.2f} GB pinned Host buffer"
+                )
+        if tensor.data_ptr() == 0 or not tensor.is_pinned():
+            raise RuntimeError(
+                f"Failed to allocate {nbytes} pinned CPU bytes for Host buffer"
+            )
+        return tensor, None
+
+
 def registered_host_bytes(nbytes: int) -> int:
     """Actual pinned bytes of a dedicated, page-aligned registered mapping."""
     return ((nbytes + mmap.PAGESIZE - 1) // mmap.PAGESIZE) * mmap.PAGESIZE
@@ -1034,15 +1489,65 @@ class _RegisteredHostBuffer(mmap.mmap):
         import torch
 
         self._registered: list[int] = []
+        self._registered_sizes: list[int] = []
         self._torch = torch
         self._runtime = torch.cuda.cudart()
         self._device = torch.cuda.current_device()
         self._state = "unregistered"
         self._restore_spec: tuple[int, bool, int, int, int | None, bool] | None = None
+        self._restore_spans_spec: (
+            tuple[tuple[RegistrationSpan, ...], bool, int | None, bool] | None
+        ) = None
 
     @property
     def _released(self) -> bool:
         return self._state == "released"
+
+    @property
+    def registration_chunks(self) -> tuple[tuple[int, int], ...]:
+        """Return ``(address, size_bytes)`` for every active registered chunk."""
+        return tuple(zip(self._registered, self._registered_sizes, strict=True))
+
+    def _register_range(
+        self,
+        *,
+        base_pointer: int,
+        range_offset: int,
+        range_end: int,
+        chunk_bytes: int,
+        numa_node: int | None = None,
+        chunk_alignment_bytes: int,
+        min_chunk_bytes: int,
+    ) -> int:
+        offset = range_offset
+        cur_chunk = chunk_bytes
+        while offset < range_end:
+            size = min(cur_chunk, range_end - offset)
+            result = self._register_chunk(base_pointer + offset, size)
+            status = int(result)
+            if not status:
+                self._registered.append(base_pointer + offset)
+                self._registered_sizes.append(size)
+                offset += size
+                continue
+            _clear_cuda_last_error(self._runtime)
+            memory = (
+                _numa_node_memory_bytes(numa_node) if numa_node is not None else None
+            )
+            error = (
+                f"cudaHostRegister failed on device {self._device}: "
+                f"offset={offset}, bytes={size}, total={len(self)}, "
+                f"status={status} ({result}), numa_node={numa_node}, "
+                f"numa_available_bytes={memory[1] if memory is not None else 'unknown'}"
+            )
+            if status not in _RETRYABLE_HOST_REGISTER_ERRORS or size <= min_chunk_bytes:
+                raise RuntimeError(error)
+            cur_chunk = max(
+                min_chunk_bytes,
+                size // (2 * chunk_alignment_bytes) * chunk_alignment_bytes,
+            )
+            logger.warning(f"{error}; retrying with {cur_chunk} byte chunks")
+        return cur_chunk
 
     def register(
         self,
@@ -1064,37 +1569,15 @@ class _RegisteredHostBuffer(mmap.mmap):
         pointer = ctypes.addressof(ctypes.c_char.from_buffer(self))
         with _host_register_lock() if serialize else nullcontext():
             try:
-                offset = 0
-                while offset < len(self):
-                    size = min(chunk_bytes, len(self) - offset)
-                    result = self._register_chunk(pointer + offset, size)
-                    status = int(result)
-                    if not status:
-                        self._registered.append(pointer + offset)
-                        offset += size
-                        continue
-                    _clear_cuda_last_error(self._runtime)
-                    memory = (
-                        _numa_node_memory_bytes(numa_node)
-                        if numa_node is not None
-                        else None
-                    )
-                    error = (
-                        f"cudaHostRegister failed on device {self._device}: "
-                        f"offset={offset}, bytes={size}, total={len(self)}, "
-                        f"status={status} ({result}), numa_node={numa_node}, "
-                        f"numa_available_bytes={memory[1] if memory is not None else 'unknown'}"
-                    )
-                    if (
-                        status not in _RETRYABLE_HOST_REGISTER_ERRORS
-                        or size <= min_chunk_bytes
-                    ):
-                        raise RuntimeError(error)
-                    chunk_bytes = max(
-                        min_chunk_bytes,
-                        size // (2 * chunk_alignment_bytes) * chunk_alignment_bytes,
-                    )
-                    logger.warning(f"{error}; retrying with {chunk_bytes} byte chunks")
+                final_chunk = self._register_range(
+                    base_pointer=pointer,
+                    range_offset=0,
+                    range_end=len(self),
+                    chunk_bytes=chunk_bytes,
+                    numa_node=numa_node,
+                    chunk_alignment_bytes=chunk_alignment_bytes,
+                    min_chunk_bytes=min_chunk_bytes,
+                )
             except BaseException:
                 try:
                     self._unregister()
@@ -1109,7 +1592,91 @@ class _RegisteredHostBuffer(mmap.mmap):
         self._state = "pinned"
         logger.info(
             f"Registered Host buffer: bytes={len(self)}, "
-            f"chunk_bytes={chunk_bytes}, chunks={len(self._registered)}, "
+            f"chunk_bytes={final_chunk}, chunks={len(self._registered)}, "
+            f"serialize={serialize}"
+        )
+
+    def register_spans(
+        self,
+        spans: Sequence[RegistrationSpan],
+        *,
+        serialize: bool,
+        numa_node: int | None = None,
+    ) -> None:
+        """Register contiguous plane-aligned spans inside this mapping."""
+        if self._state == "failed":
+            raise RuntimeError(
+                "cannot register Host buffer after an earlier registration failure"
+            )
+        if self._registered:
+            raise RuntimeError("Host buffer already has active CUDA registrations")
+        if not spans:
+            raise ValueError("spans must be non-empty")
+        page = mmap.PAGESIZE
+        cursor = 0
+        for span in spans:
+            if span.offset_bytes != cursor:
+                raise ValueError(
+                    f"registration spans must be contiguous: expected offset "
+                    f"{cursor}, got {span.offset_bytes}"
+                )
+            if (
+                span.offset_bytes % page
+                or span.size_bytes <= 0
+                or span.size_bytes % page
+            ):
+                raise ValueError(
+                    "registration spans must be positive and OS-page aligned"
+                )
+            if (
+                span.alignment_bytes <= 0
+                or span.alignment_bytes % page
+                or span.chunk_bytes <= 0
+                or span.chunk_bytes % span.alignment_bytes
+            ):
+                raise ValueError(
+                    "Host registration chunks must respect OS-page and DMA alignment"
+                )
+            if (
+                not span.alignment_bytes <= span.min_chunk_bytes <= span.chunk_bytes
+                or span.min_chunk_bytes % span.alignment_bytes
+            ):
+                raise ValueError(
+                    "Minimum Host registration chunk must be aligned and fit the initial chunk"
+                )
+            cursor += span.size_bytes
+        if cursor != len(self):
+            raise ValueError(
+                f"registration spans cover {cursor} bytes, expected {len(self)}"
+            )
+        pointer = ctypes.addressof(ctypes.c_char.from_buffer(self))
+        with _host_register_lock() if serialize else nullcontext():
+            try:
+                for span in spans:
+                    self._register_range(
+                        base_pointer=pointer,
+                        range_offset=span.offset_bytes,
+                        range_end=span.offset_bytes + span.size_bytes,
+                        chunk_bytes=span.chunk_bytes,
+                        numa_node=numa_node,
+                        chunk_alignment_bytes=span.alignment_bytes,
+                        min_chunk_bytes=span.min_chunk_bytes,
+                    )
+            except BaseException:
+                try:
+                    self._unregister()
+                except Exception:
+                    self._state = "failed"
+                    logger.exception(
+                        "Could not release partially registered Host mapping"
+                    )
+                if self._registered:
+                    self._state = "failed"
+                raise
+        self._state = "pinned"
+        logger.info(
+            f"Registered Host buffer across {len(spans)} span(s): "
+            f"bytes={len(self)}, chunks={len(self._registered)}, "
             f"serialize={serialize}"
         )
 
@@ -1139,6 +1706,7 @@ class _RegisteredHostBuffer(mmap.mmap):
                         f"cudaHostUnregister failed: status={int(result)} ({result})"
                     )
                 self._registered.pop()
+                self._registered_sizes.pop()
 
     def release(self, *, synchronized: bool = False) -> bool:
         """Unpin and return physical Host pages while keeping the VA mapping."""
@@ -1164,16 +1732,20 @@ class _RegisteredHostBuffer(mmap.mmap):
             raise RuntimeError(
                 "registered Host buffer cannot be restored after a failure"
             )
-        if self._restore_spec is None:
+        if self._restore_spec is None and self._restore_spans_spec is None:
             raise RuntimeError("registered Host buffer cannot be restored")
-        (
-            chunk_bytes,
-            serialize,
-            chunk_alignment_bytes,
-            min_chunk_bytes,
-            numa_node,
-            prefault,
-        ) = self._restore_spec
+        if self._restore_spans_spec is not None:
+            spans, serialize, numa_node, prefault = self._restore_spans_spec
+        else:
+            assert self._restore_spec is not None
+            (
+                chunk_bytes,
+                serialize,
+                chunk_alignment_bytes,
+                min_chunk_bytes,
+                numa_node,
+                prefault,
+            ) = self._restore_spec
         do_prefault = prefault and not prefaulted
         lock = host_prefault_lock(numa_node) if do_prefault else nullcontext()
         address = ctypes.addressof(ctypes.c_char.from_buffer(self))
@@ -1184,13 +1756,18 @@ class _RegisteredHostBuffer(mmap.mmap):
                         check_host_memory_available(len(self), numa_node=numa_node)
                         _prefault_mapping(address, len(self), numa_node=numa_node)
                 with self._torch.cuda.device(self._device):
-                    self.register(
-                        chunk_bytes,
-                        serialize=serialize,
-                        numa_node=numa_node,
-                        chunk_alignment_bytes=chunk_alignment_bytes,
-                        min_chunk_bytes=min_chunk_bytes,
-                    )
+                    if self._restore_spans_spec is not None:
+                        self.register_spans(
+                            spans, serialize=serialize, numa_node=numa_node
+                        )
+                    else:
+                        self.register(
+                            chunk_bytes,
+                            serialize=serialize,
+                            numa_node=numa_node,
+                            chunk_alignment_bytes=chunk_alignment_bytes,
+                            min_chunk_bytes=min_chunk_bytes,
+                        )
             except BaseException:
                 # Never issue MADV_DONTNEED while CUDA/IOMMU pins remain active;
                 # doing so would detach CPU PTEs from still-pinned DMA frames.
@@ -1204,6 +1781,7 @@ class _RegisteredHostBuffer(mmap.mmap):
         self._unregister(synchronized=synchronized)
         self._state = "released"
         self._restore_spec = None
+        self._restore_spans_spec = None
         if not self._registered:
             self.madvise(mmap.MADV_DONTNEED)
 

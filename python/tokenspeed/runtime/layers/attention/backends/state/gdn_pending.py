@@ -58,6 +58,9 @@ class GdnPendingState:
     # Retirement folds the records into the recurrent page before export.
     token_derived_slot_state: tuple[str, ...] = ()
     constant_slot_state: tuple[str, ...] = ()
+    # export_slot_state / import_slot_state run torch._assert_async on GPU.
+    import_uses_kernel: bool = True
+    export_uses_kernel: bool = True
 
     def __init__(
         self,

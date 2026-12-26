@@ -331,8 +331,9 @@ def build_transfer_geometry(
         layout: The executor's ``CacheTransferLayout`` (target and draft
             fields combined, groups in scheduler order).
         host_storage: The ``HostCacheStorage`` the geometry packs into.
-        io_backend: ``"direct"`` (DMA ranges) or ``"kernel"`` (mapped-Host
-            Triton copies, Device-bound rows).
+        io_backend: ``"direct"`` (DMA ranges), ``"kernel"`` (mapped-Host
+            Triton copies, Device-bound rows), or ``"hybrid"`` (large-slab DMA
+            + small-field Triton/Staged-DMA, Device-bound rows).
 
     Returns:
         The validated geometry.
@@ -385,19 +386,27 @@ def build_transfer_geometry(
             f"cache transfer fields have no consumer {sorted(missing_fields)}"
         )
 
-    geometry = build_host_transfer_geometry(
-        rows=tuple(rows),
-        layer_slices=tuple(layer_slices),
-        group_packing=tuple(
+    geometry_kwargs: dict[str, Any] = {
+        "rows": tuple(rows),
+        "layer_slices": tuple(layer_slices),
+        "group_packing": tuple(
             group.cache_blocks_per_lcm_block for group in layout.groups
         ),
-        host_group_packing=host_storage.group_packing,
-        host_lcm_block_bytes=host_storage.host_lcm_block_bytes,
-        num_host_lcm_blocks=host_storage.num_host_lcm_blocks,
-        num_device_lcm_blocks=layout.num_lcm_blocks,
-        num_device_buffers=len(layout.buffers),
-    )
-    if io_backend == "kernel":
+        "host_group_packing": host_storage.group_packing,
+        "host_lcm_block_bytes": host_storage.host_lcm_block_bytes,
+        "num_host_lcm_blocks": host_storage.num_host_lcm_blocks,
+        "num_device_lcm_blocks": layout.num_lcm_blocks,
+        "num_device_buffers": len(layout.buffers),
+    }
+    host_chunk_boundaries = tuple(getattr(host_storage, "host_chunk_boundaries", ()))
+    if host_chunk_boundaries:
+        geometry_kwargs["host_chunk_boundaries"] = host_chunk_boundaries
+    elif getattr(host_storage, "_registered_backing", None) is None:
+        host_chunk_bytes = int(getattr(host_storage, "register_chunk_bytes", 0) or 0)
+        if host_chunk_bytes > 0:
+            geometry_kwargs["host_chunk_bytes"] = host_chunk_bytes
+    geometry = build_host_transfer_geometry(**geometry_kwargs)
+    if io_backend in ("kernel", "hybrid"):
         geometry = geometry.bind(device, non_blocking=False)
     return geometry
 
@@ -459,7 +468,12 @@ class HostTransferLane:
             mode = self.workspace.prepare_backend(
                 device_buffers, host_buffer, backend=backend
             )
-            if mode.uses_device_tables:
+            needs_device_tables = mode.uses_device_tables and (
+                backend != "hybrid"
+                or not hasattr(geometry, "batch_uses_kernel_transfer")
+                or geometry.batch_uses_kernel_transfer(transfers, backend=backend)
+            )
+            if needs_device_tables:
                 if self.metadata_done is None:
                     self.metadata_done = device_module.Event()
                 try:
