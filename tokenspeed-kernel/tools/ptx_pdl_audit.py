@@ -215,9 +215,10 @@ _SEMICOLON_DIRECTIVES = frozenset(
         ".visible",
         ".common",
         ".weak",
-        ".section",
     }
 )
+_LINKAGE_DIRECTIVES = frozenset({".visible", ".weak", ".extern", ".common"})
+_HEADER_MARKER = re.compile(r"(?:\.entry|\.func)\b|\{")
 # Opcodes that do not write to predicate registers in operand 0.
 _NON_PRED_WRITE_PREFIXES = (
     "bra",
@@ -373,7 +374,10 @@ def parse_ptx(source: str) -> tuple[list[Instruction], dict[str, int]]:
                     directive = segment.split(None, 1)[0].split(";", 1)[0]
                     semi = segment.find(";")
                     if semi < 0:
-                        if directive in _SEMICOLON_DIRECTIVES:
+                        if directive in _SEMICOLON_DIRECTIVES and not (
+                            directive in _LINKAGE_DIRECTIVES
+                            and _HEADER_MARKER.search(segment)
+                        ):
                             skipping_directive = True
                         segment = ""
                     else:

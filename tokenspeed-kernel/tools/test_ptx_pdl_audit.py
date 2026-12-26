@@ -390,6 +390,40 @@ class PtxPdlAuditTest(unittest.TestCase):
         self.assertEqual(result.status, AuditStatus.WARNING)
         self.assertEqual([item.line for item in result.violations], [10])
 
+    def test_parse_ptx_does_not_swallow_after_headers_or_section(self) -> None:
+        module_source = (FIXTURES / "pdl_predicated_exit_and_ret_uni.ptx").read_text()
+        instructions, _ = parse_ptx(module_source)
+        self.assertIn(20, [inst.line for inst in instructions])
+        self.assertTrue(
+            any(
+                inst.line == 20 and inst.opcode == "griddepcontrol.wait"
+                for inst in instructions
+            )
+        )
+
+        weak_and_section = """
+        .section .debug_info {
+            nop;
+        }
+        .weak .func helper() {
+            griddepcontrol.wait;
+            ret.uni;
+        }
+        .extern .global .u32
+            ext_sym;
+        griddepcontrol.launch_dependents;
+        """
+        parsed, _ = parse_ptx(weak_and_section)
+        self.assertEqual(
+            [inst.opcode for inst in parsed],
+            [
+                "nop",
+                "griddepcontrol.wait",
+                "ret.uni",
+                "griddepcontrol.launch_dependents",
+            ],
+        )
+
     def test_unpredicated_brx_idx_does_not_fall_through_to_warning(self) -> None:
         source = """
         .visible .entry brx_no_fallthrough() {
