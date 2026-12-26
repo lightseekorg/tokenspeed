@@ -22,8 +22,8 @@ from __future__ import annotations
 
 import pytest
 import torch
-from tokenspeed_kernel.ops.ple import ple_ngram_ids
-from tokenspeed_kernel.ops.ple.triton import _ngram_ids_kernel
+from tokenspeed_kernel.ops.ple import ple_device_gather, ple_ngram_ids
+from tokenspeed_kernel.ops.ple.triton import _ngram_ids_kernel, _ple_host_gather_kernel
 from utils import assert_no_triton_compile
 
 
@@ -75,3 +75,24 @@ def test_ngram_reuses_kernel_for_variable_token_counts():
                     + (3 if index_mode == "ragged" else 0),
                     1,
                 )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+def test_device_gather_reuses_kernel_at_large_table_offsets():
+    dim = 160
+    rows = 2**31 // dim + 2
+    if torch.cuda.mem_get_info()[0] < rows * dim + 2**30:
+        pytest.skip("large FP8 table test needs 3 GiB of free device memory")
+    table = torch.empty((rows, dim), dtype=torch.float8_e4m3fn, device="cuda")
+    table[-1].copy_(torch.full((dim,), 3.5, device="cuda"))
+
+    def check(tokens):
+        ids = torch.full((tokens, 1), rows - 1, device="cuda")
+        out = torch.empty((tokens, dim), dtype=torch.bfloat16, device="cuda")
+        ple_device_gather(table, ids, out, 0.5, shard_range=None)
+        torch.testing.assert_close(out, torch.full_like(out, 1.75), atol=0, rtol=0)
+
+    check(1)
+    with assert_no_triton_compile(_ple_host_gather_kernel):
+        check(16)
+        check(513)

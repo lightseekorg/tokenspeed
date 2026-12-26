@@ -49,10 +49,13 @@ from tokenspeed_kernel.ops.ple.triton import (
     _ple_page_scatter_kernel,
 )
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
+from tokenspeed_kernel.selection import select_kernel
+from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 from tokenspeed_kernel.warmup import kernel_launcher
 
 __all__ = [
     "ple_conv_sequences",
+    "ple_device_gather",
     "ple_gate_norm",
     "ple_host_gather",
     "ple_ngram_ids",
@@ -60,6 +63,58 @@ __all__ = [
     "ple_page_gather_pair",
     "ple_page_scatter",
 ]
+
+
+_DEVICE_GATHER_SIGNATURE = format_signature(
+    table=dense_tensor_format(torch.float8_e4m3fn)
+)
+
+
+def ple_device_gather(
+    table: torch.Tensor,
+    ids: torch.Tensor,
+    out: torch.Tensor,
+    scale: float,
+    *,
+    shard_range: tuple[int, int] | None,
+) -> torch.Tensor:
+    """Gather and dequantize contiguous device FP8 n-gram rows.
+
+    Args:
+        table: E4M3FN rows shaped ``[capacity, head_dim]``.
+        ids: Contiguous integer row IDs in lookup order.
+        out: Contiguous destination with ``ids.numel() * head_dim`` elements.
+        scale: Whole-table factor applied in FP32 before casting to the output dtype.
+        shard_range: Global ``[start, end)`` of local rows. Other IDs produce
+            zeros. For a complete table, pass ``None`` to clamp IDs to capacity.
+
+    Returns:
+        The supplied ``out`` tensor.
+    """
+    if (
+        not table.is_cuda
+        or table.ndim != 2
+        or table.dtype != torch.float8_e4m3fn
+        or not table.is_contiguous()
+        or min(table.shape) == 0
+    ):
+        raise ValueError("Expected a contiguous device FP8 table")
+    if (
+        ids.device != table.device
+        or ids.dtype not in (torch.int32, torch.int64)
+        or not ids.is_contiguous()
+        or out.device != table.device
+        or out.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or not out.is_contiguous()
+        or out.numel() != ids.numel() * table.shape[1]
+    ):
+        raise ValueError("Expected contiguous device IDs and a matching output")
+    if shard_range is not None:
+        start, end = shard_range
+        if start < 0 or not 0 <= end - start <= table.shape[0]:
+            raise ValueError("Invalid PLE vocabulary shard range")
+    kernel = select_kernel("ple", "device_gather", _DEVICE_GATHER_SIGNATURE)
+    return kernel(table, ids, out, scale, shard_range)
 
 
 def ple_host_gather(

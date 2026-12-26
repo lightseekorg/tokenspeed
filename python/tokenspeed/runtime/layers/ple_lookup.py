@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
-from tokenspeed_kernel.ops.ple import ple_host_gather
+from tokenspeed_kernel.ops.ple import ple_device_gather, ple_host_gather
 from torch import nn
 
 from tokenspeed.runtime.layers.ple_shared_table import PLESharedTable
@@ -360,7 +360,7 @@ class PLELookup(nn.Module):
         return values
 
     def allocate_lookup_buffer(self, tokens: int, device: torch.device) -> torch.Tensor:
-        """Destination for a host gather, shaped like a flattened lookup."""
+        """Destination for a fused gather, shaped like a flattened lookup."""
 
         return torch.empty(
             (tokens, self.embedding_dim),
@@ -431,7 +431,35 @@ class PLELookup(nn.Module):
 
     def gather_device(self, ids: torch.Tensor) -> torch.Tensor:
         """Read this rank's device table without reducing other ranks yet."""
-        embeddings = self.ngram_embedding(ids, reduce_results=False)
+        from tokenspeed.runtime.layers.vocab_parallel_embedding import (
+            UnquantizedEmbeddingMethod,
+        )
+
+        table = self.ngram_embedding
+        if (
+            self.embed_store_dtype == torch.float8_e4m3fn
+            and type(table.quant_method) is UnquantizedEmbeddingMethod
+            and table.weight.dtype == self.embed_store_dtype
+            and table.num_added_embeddings == 0
+            and ids.is_cuda
+            and ids.is_contiguous()
+            and table.weight.is_contiguous()
+            and ids.ndim == 2
+            and ids.shape[1] == self.ngram_heads
+        ):
+            shard = table.shard_indices
+            return ple_device_gather(
+                table.weight,
+                ids,
+                self.allocate_lookup_buffer(ids.shape[0], ids.device),
+                self._checkpoint_weight_scale,
+                shard_range=(
+                    (shard.org_vocab_start_index, shard.org_vocab_end_index)
+                    if table.tp_size > 1
+                    else None
+                ),
+            )
+        embeddings = table(ids, reduce_results=False)
         if self.embed_store_dtype is not None:
             embeddings = (embeddings.float() * self._checkpoint_weight_scale).to(
                 self.embed_output_dtype
