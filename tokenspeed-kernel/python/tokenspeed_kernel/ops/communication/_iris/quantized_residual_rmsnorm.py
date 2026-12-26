@@ -264,10 +264,11 @@ class QuantizedResidualRMSNorm:
             residual_out: Contiguous BF16 ``[rows, width]`` destination of
                 the new residual; a new tensor when None.
             fp8_out: Contiguous FP8 E4M3 ``[rows, width]`` destination of the
-                BF16 normalized rows quantized per 128-column group, as
+                BF16 normalized rows quantized per column group, as
                 ``LamportResidualRMSNorm.run`` writes it; None for no FP8
                 output. Given exactly when ``fp8_scales_out`` is.
-            fp8_scales_out: Contiguous FP32 ``[rows, width // 128]`` scales.
+            fp8_scales_out: Contiguous scales: FP32 ``[rows, width // 128]``
+                or UE8M0 uint8 ``[rows, width // 32]``.
 
         Returns:
             ``(norm_out, residual_out)``.
@@ -826,8 +827,9 @@ def _quantized_finish_rows(
     """Phase 3 of a slot, once every owner's reduced row has landed: for
     each owner's row ``slot``, decode it, round it to BF16, add the residual
     in FP32 and store ``residual_out``, then ``norm_out`` (and with
-    ``FP8_OUT`` its per-128-column E4M3 codes and FP32 scales)."""
+    ``FP8_OUT`` its E4M3 codes and FP32 or UE8M0 scales)."""
     CHUNKS: gl.constexpr = WIDTH // CHUNK
+    FP8_GROUP: gl.constexpr = 32 if fp8_scales_ptr.dtype.element_ty == gl.uint8 else 128
     _quantized_wait(
         gather_flags,
         ranks * MAX_LOCAL_ROWS + slot,
@@ -888,8 +890,8 @@ def _quantized_finish_rows(
                         columns < CHUNK,
                         fp8_out_ptr + base + chunk * CHUNK,
                         fp8_scales_ptr
-                        + row.to(gl.int64) * (WIDTH // 128)
-                        + chunk * (CHUNK // 128),
+                        + row.to(gl.int64) * (WIDTH // FP8_GROUP)
+                        + chunk * (CHUNK // FP8_GROUP),
                         0,
                         CHUNK,
                         CHUNK,

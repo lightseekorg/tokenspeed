@@ -438,6 +438,7 @@ def _prepare_gluon_mxfp8_moe(plan: dict, w: torch.nn.Module) -> None:
         "ispp_alignment": frozenset({32}),
         "internal_activation_dtype": frozenset({"input"}),
         "supports_bias": frozenset({False}),
+        "supports_defer_topk_reduce": frozenset({True}),
     },
     priority=Priority.SPECIALIZED,
     weight_preprocessor=_prepare_gluon_mxfp8_moe,
@@ -454,6 +455,7 @@ def gluon_mxfp8_precomputed_moe_apply(
     *,
     do_finalize: bool,
     enable_pdl: bool,
+    defer_topk_reduce: bool = False,
 ) -> torch.Tensor:
     """MXFP8 experts (E4M3 weights, UE8M0 [1, 32] scales) on the planned
     block-scaled routes (gfx950: ``gluon_block_scaled_moe_routes_gfx950``).
@@ -463,6 +465,11 @@ def gluon_mxfp8_precomputed_moe_apply(
     and sum each token's routes in FP32 slot order. The result is this
     rank's partial: its EP expert range times its MoE TP intermediate shard.
     The caller reduces it over the MoE TP-EP group.
+
+    ``defer_topk_reduce`` returns the ``[tokens * top_k, hidden]`` BF16 route
+    rows in token order instead, their weights already applied and the rows of
+    masked slots (id -1) and of other ranks' experts zero. The result above is
+    their unweighted FP32 slot sum, rounded once.
     """
     if not do_finalize or enable_pdl:
         raise ValueError(
@@ -470,7 +477,7 @@ def gluon_mxfp8_precomputed_moe_apply(
         )
     from tokenspeed_kernel.ops.moe.block_scaled import block_scaled_moe_routes
 
-    return block_scaled_moe_routes(
+    routes = block_scaled_moe_routes(
         plan["block_scaled_routes"],
         x.contiguous(),
         w.w13_weight,
@@ -487,10 +494,13 @@ def gluon_mxfp8_precomputed_moe_apply(
         expert_start=w.ep_rank * w.num_local_experts,
         gate_cap=0.0,
         up_cap=0.0,
-        zero_remote_routes=False,
-        fold_slots=True,
+        # The fold skips the rows that no local expert writes. A caller's sum
+        # reads them.
+        zero_remote_routes=defer_topk_reduce,
+        fold_slots=not defer_topk_reduce,
         fold_into=None,
-    ).squeeze(1)
+    )
+    return routes.flatten(0, 1) if defer_topk_reduce else routes.squeeze(1)
 
 
 # ===-----------------------------------------------------------------------===#

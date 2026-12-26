@@ -556,13 +556,24 @@ class GlmLoopDecoderLayer(GlmMoeDsaDecoderLayer):
         return mlp
 
     def forward_mlp(
-        self, hidden_states, residual, ctx, num_global_tokens, max_num_tokens_per_gpu
+        self,
+        hidden_states,
+        residual,
+        ctx,
+        num_global_tokens,
+        max_num_tokens_per_gpu,
+        input_fp8=None,
     ) -> torch.Tensor:
         if self.is_moe_layer and self.mlp.use_mega_moe:
             # MegaMoE takes this rank's rows and returns complete results.
             return self.mlp(hidden_states, num_global_tokens, max_num_tokens_per_gpu)
         return super().forward_mlp(
-            hidden_states, residual, ctx, num_global_tokens, max_num_tokens_per_gpu
+            hidden_states,
+            residual,
+            ctx,
+            num_global_tokens,
+            max_num_tokens_per_gpu,
+            input_fp8,
         )
 
     def forward_normed(self, positions, hidden_states, ctx, residual):
@@ -574,13 +585,7 @@ class GlmLoopDecoderLayer(GlmMoeDsaDecoderLayer):
             ctx=ctx,
             comm_manager=comm,
         )
-        hidden_states, residual = comm.post_attn_reduce_norm(
-            hidden_states, residual, ctx
-        )
-        hidden_states = self.forward_mlp(
-            hidden_states, residual, ctx, *comm.get_num_tokens(ctx)
-        )
-        return hidden_states, residual
+        return self.norm_and_mlp(hidden_states, residual, ctx)
 
     def forward_repeat(
         self,
@@ -597,21 +602,19 @@ class GlmLoopDecoderLayer(GlmMoeDsaDecoderLayer):
         """Run repeat visit ``repeat``. ``normed``: the loop boundary already
         normalized the rows."""
         comm = self.comm_manager
-        if not ctx.forward_mode.is_idle():
-            if not normed:
-                hidden_states, residual = comm.input_reduce_norm(
-                    hidden_states, residual, ctx=ctx
-                )
-            hidden_states = self.self_attn.forward_repeat(
-                positions, hidden_states, ctx, comm, repeat, *selection, window
+        if ctx.forward_mode.is_idle():
+            hidden_states = self.forward_mlp(
+                hidden_states, residual, ctx, *comm.get_num_tokens(ctx)
             )
-            hidden_states, residual = comm.post_attn_reduce_norm(
-                hidden_states, residual, ctx
+            return hidden_states, residual
+        if not normed:
+            hidden_states, residual = comm.input_reduce_norm(
+                hidden_states, residual, ctx=ctx
             )
-        hidden_states = self.forward_mlp(
-            hidden_states, residual, ctx, *comm.get_num_tokens(ctx)
+        hidden_states = self.self_attn.forward_repeat(
+            positions, hidden_states, ctx, comm, repeat, *selection, window
         )
-        return hidden_states, residual
+        return self.norm_and_mlp(hidden_states, residual, ctx)
 
 
 class GlmLoopModel(GlmMoeDsaModel):
