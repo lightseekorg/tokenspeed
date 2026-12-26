@@ -85,8 +85,8 @@ def test_monokernel_cases_launch_their_kernel(mode, parameters) -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 def test_glm54_prefill_topk_selects_within_each_history() -> None:
-    if not current_platform().is_amd:
-        pytest.skip("requires an AMD GPU")
+    if not current_platform().is_cdna4:
+        pytest.skip("FlashInfer's tie order requires a gfx950 GPU")
     parameters = next(
         case.definition["parameters"]
         for case in load_suite(_SUITE).cases
