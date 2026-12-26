@@ -877,6 +877,8 @@ def _walk_issue(
     Rows past the sequence load as zero, so the walk needs no row masks.
     Masks are per row (and, past V, per value column), so each lane's
     16-byte vector is uniformly in or out, as direct-to-LDS copies require.
+    Masked lanes read zeros past the buffer bounds: without an ``other``
+    the copies need no branch and no separate zero stores.
     """
     rows_left = length - token0
     key_copy: gl.constexpr = _walk_copy_layout(BT, K, NW)
@@ -886,14 +888,14 @@ def _walk_issue(
     key_mask = rows[:, None] < rows_left
     key_base = (begin * H + head) * K
     cdna4.async_copy.buffer_load_to_shared(
-        w_ring.index(slot), w + key_base, key_offsets, mask=key_mask, other=0.0
+        w_ring.index(slot), w + key_base, key_offsets, mask=key_mask
     )
     cdna4.async_copy.buffer_load_to_shared(
-        kg_ring.index(slot), kg + key_base, key_offsets, mask=key_mask, other=0.0
+        kg_ring.index(slot), kg + key_base, key_offsets, mask=key_mask
     )
     if WRITE_OUTPUT:
         cdna4.async_copy.buffer_load_to_shared(
-            q_ring.index(slot), qg + key_base, key_offsets, mask=key_mask, other=0.0
+            q_ring.index(slot), qg + key_base, key_offsets, mask=key_mask
         )
         a_copy: gl.constexpr = _walk_copy_layout(BT, BT, NW)
         a_rows = gl.arange(0, BT, layout=gl.SliceLayout(1, a_copy))
@@ -903,7 +905,6 @@ def _walk_issue(
             aqk + (begin * H + head) * BT,
             (token0 + a_rows[:, None]) * (H * BT) + a_cols[None, :],
             mask=a_rows[:, None] < rows_left,
-            other=0.0,
         )
     u_copy: gl.constexpr = _walk_copy_layout(BT, BV, NW)
     u_rows = gl.arange(0, BT, layout=gl.SliceLayout(1, u_copy))
@@ -918,7 +919,6 @@ def _walk_issue(
         u + (begin * H + head) * V,
         (token0 + u_rows[:, None]) * (H * V) + value0 + u_cols[None, :],
         mask=u_mask,
-        other=0.0,
     )
     # One wave's copy fills 256 contiguous floats: the decay row and the
     # 128 after it, which stay inside the table.
@@ -1819,9 +1819,11 @@ def _scan_groups(
     cus = _num_cus(torch.cuda.current_device())
     groups = min(cus // planes, chunks_per_sequence // 4, 32)
     # Short sequences whose unsplit walk already fills the GPU skip the split.
+    # A walk step waits on its chunk's loads (~2.7 us), so from 16 chunks four
+    # groups' summary, chain and walk beat one long walk.
     unsplit_fills = num_sequences * heads * (value_dim // 32) >= 3 * cus // 4
     if (
-        chunks_per_sequence < 24
+        chunks_per_sequence < 16
         or groups < 4
         or (unsplit_fills and chunks_per_sequence < 48)
     ):
