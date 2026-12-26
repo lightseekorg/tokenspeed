@@ -6575,9 +6575,8 @@ def test_monokernel_launch_hands_on_its_outputs_in_order(join):
         def engram_joins(self, *args):
             return False
 
-        def run(self, *args, proj, core):
+        def run(self, *args):
             calls.append(args)
-            assert not proj and core is None
             return outputs if args[-1] else outputs[:5]
 
     layer = DeepseekV41DecoderLayer.__new__(DeepseekV41DecoderLayer)

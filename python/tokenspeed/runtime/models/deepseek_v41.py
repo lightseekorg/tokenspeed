@@ -7132,9 +7132,9 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
     def post_load_weights(self) -> None:
         head = getattr(self, "lm_head", None)
         if (
-            self.fp8_head
+            isinstance(head, ParallelLMHead)
+            and self.fp8_head
             and current_platform().is_amd
-            and isinstance(head, ParallelLMHead)
             and head.weight.dtype == torch.bfloat16
         ):
             # The logits stream the head shard every step: an E4M3 copy with a
