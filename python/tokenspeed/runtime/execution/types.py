@@ -384,6 +384,7 @@ class ModelExecutionResult:
     # REQUEST_ENDED once the device ended it (tokenspeed_kernel.ops.metadata.
     # stop_conditions); None from a forward that reports none.
     output_request_ends: torch.Tensor | None = None
+    output_token_bound: int | None = None
     # Optional verify-input snapshot used by speculative diagnostics. Layout is
     # [batch, verify_width]: anchor followed by draft candidate token ids.
     spec_candidate_tokens: torch.Tensor | None = None
@@ -421,4 +422,6 @@ class ModelExecutionResult:
         if self.copy_event is None:
             raise RuntimeError("copy_event is required before synchronizing results.")
         self.copy_event.synchronize()
+        if self.output_token_bound is not None:
+            self.output_tokens.clamp_(0, self.output_token_bound - 1)
         self._synced = True

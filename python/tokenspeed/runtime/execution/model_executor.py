@@ -3778,19 +3778,9 @@ class ModelExecutor:
                 # pre-pack path). An out-of-range token id -- e.g. a stale/corrupt
                 # value surfaced by the intermittent spec-decode decode-state race
                 # -- would otherwise reach the frontend's detokenizer as a
-                # token outside the vocabulary.
-                # It must run on-GPU *before* the non_blocking D2H: clamping the
-                # CPU result afterwards would race the in-flight copy. In-place
-                # (clamp_) so output_tokens keeps aliasing _output_pack_buf and
-                # the get_packed_output_d2h data_ptr fast-path still fires -- and
-                # in-place on the forward's inference tensors is only legal inside
-                # inference mode, so re-enter it (maybe_inference_mode mirrors the
-                # forward and reduces to no_grad when inference mode is disabled,
-                # where output_tokens isn't an inference tensor anyway).
-                vocab_size = self.runtime_states.vocab_size
-                with maybe_inference_mode():
-                    output_tokens.clamp_(0, vocab_size - 1)
-
+                # token outside the vocabulary. No device work reads the
+                # outputs past this point, so the host clamps its copy once it
+                # lands (ModelExecutionResult.sync): no launch on the device.
                 packed = self.sampling_backend.get_packed_output_d2h(
                     output_tokens, output_lengths
                 )
@@ -3899,6 +3889,7 @@ class ModelExecutor:
             bootstrap_draft_probs=bootstrap_draft_probs,
             output_nan_flags=output_nan_flags,
             output_request_ends=output_request_ends,
+            output_token_bound=self.runtime_states.vocab_size,
             spec_candidate_tokens=spec_candidate_tokens,
             input_token_logprobs=forward_logprobs.input_token_logprobs,
             # The plan rides along whether or not this rank scored the rows: a
