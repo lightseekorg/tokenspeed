@@ -442,10 +442,14 @@ class HostTransferLane:
         Returns the number of block rows staged. CPU writes are not ordered by
         stream FIFO, so the previous metadata upload is retired before its
         pinned source is refilled, not at submit. Address-table allocation and
-        the metadata H2D are enqueued on ``stream`` itself: the payload kernel
-        reads those tables from that stream, and a copy issued on the caller's
-        stream would sit behind the wait recorded before this call with
-        nothing ordering it first.
+        the metadata H2D are enqueued on ``stream`` itself: either the payload
+        kernel runs directly on ``stream``, or on the NPU staged path the
+        staging buffer's private ring streams wait on a start event recorded on
+        ``stream`` and ``transfer_cache_blocks`` fences ``stream`` behind the
+        ring tail before returning. Either way, Device table reuse stays
+        ordered behind the previous payload on ``stream``, whereas a copy on
+        the caller's stream would sit behind the wait recorded before this
+        call with nothing ordering it first.
         """
         if self.metadata_done is not None and not self.metadata_done.query():
             self.metadata_done.synchronize()
@@ -469,7 +473,8 @@ class HostTransferLane:
                 finally:
                     # Also protect a partially submitted upload if staging
                     # fails. This event excludes the payload transfer; Device
-                    # table reuse remains ordered by the stream's FIFO.
+                    # table reuse stays ordered on ``stream`` (directly via
+                    # stream FIFO, or behind the NPU staging ring tail fence).
                     self.metadata_done.record(stream)
         return num_blocks
 
@@ -505,7 +510,10 @@ class HostTransferLane:
             device_buffers: The layout's Device buffers.
             host_buffer: The compact pinned Host buffer.
             geometry: The executor's static geometry.
-            stream: The transfer stream the copy runs on.
+            stream: The transfer stream the copy is ordered on (executing
+                directly on ``stream``, or bracketing the NPU staging buffer's
+                private ring streams with a start event and tail fence before
+                the completion event is recorded on ``stream``).
             prerequisite_stream: The stream whose completed work the copy must
                 observe -- for a D2H the one the forwards wrote the source
                 pages on, for an H2D the one that zeroed the destination

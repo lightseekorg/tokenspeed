@@ -329,9 +329,13 @@ def executor_factory(monkeypatch):
             self._completions = CompletionQueue()
             self._ack_lock = threading.Lock()
             self._ready_load_acks = []
+            self._write_staging = None
+            self._load_staging = None
+            self._write_poisoned = False
             self._load_poisoned = False
             self._l2_uses_kernel_transfers = False
             self._snapshot_uses_kernel_transfers = False
+            self._unretired_write_event = None
             self._unretired_load_event = None
             self.load_stream = Stream()
             self.write_stream = Stream()

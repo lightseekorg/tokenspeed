@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, NamedTuple, Protocol
 import torch
 from tokenspeed_kernel.ops.kvcache.host_transfer import (
     BlockTransferBatch,
+    staged_layer_chunks,
     transfer_cache_blocks,
 )
 
@@ -166,14 +167,27 @@ class RawPrefix:
                 layer_ready_flags=flags,
             )
 
+        chunks = (
+            staged_layer_chunks(geometry.layer_slices)
+            if mode.backend == "staged_dma"
+            else tuple(
+                (i, i + 1, offset, count)
+                for i, (offset, count) in enumerate(geometry.layer_slices)
+            )
+        )
+
         def submit(events):
             if flags is not None:
                 copy(0, geometry.num_field_rows)
-            else:
-                for event, (offset, count) in zip(
-                    events, geometry.layer_slices, strict=True
-                ):
-                    copy(offset, count)
+                return
+            if len(events) != len(geometry.layer_slices):
+                raise ValueError(
+                    f"expected {len(geometry.layer_slices)} layer events, "
+                    f"got {len(events)}"
+                )
+            for start, end, offset, count in chunks:
+                copy(offset, count)
+                for event in events[start:end]:
                     event.record(stream)
 
         return PrefixLoad(mode.backend, mode.uses_device_tables, flags, submit)

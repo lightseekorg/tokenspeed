@@ -455,3 +455,166 @@ def test_npu_raw_acl_paths_reject_pageable_host_buffer():
             ((0, payload, 0, payload),),
             stream=stream,
         )
+
+
+@requires_npu
+def test_npu_progressive_staged_chunks_and_ring_wrap_round_trip():
+    """Verify progressive staged_dma H2D and StagingBuffer stream-ring wrap on NPU."""
+    num_layers = 18
+    num_pool_blocks = 12
+    g0_field = 4096
+    g1_field = 8192
+    # Group 0 owns even layers (9 x 4 KB = 36 KB/block, packing=2 -> 72 KB LCM);
+    # Group 1 owns odd layers (9 x 8 KB = 72 KB/block, packing=1 -> 72 KB LCM).
+    host_lcm_bytes = 9 * g1_field
+    g0_block_bytes = 9 * g0_field
+    assert host_lcm_bytes == 2 * g0_block_bytes
+
+    buffers = []
+    rows = []
+    layer_slices = []
+    g0_off = 0
+    g1_off = 0
+    for layer in range(num_layers):
+        slice_start = len(rows)
+        if layer % 2 == 0:
+            buf = torch.randint(
+                0,
+                251,
+                ((num_pool_blocks + 1) * g0_field,),
+                dtype=torch.uint8,
+                device="npu",
+            )
+            buffers.append(buf)
+            rows.append((0, layer, 0, g0_field, g0_block_bytes, g0_off, 2, g0_field))
+            g0_off += g0_field
+        else:
+            buf = torch.randint(
+                0,
+                251,
+                ((num_pool_blocks + 1) * g1_field,),
+                dtype=torch.uint8,
+                device="npu",
+            )
+            buffers.append(buf)
+            rows.append((1, layer, 0, g1_field, host_lcm_bytes, g1_off, 1, g1_field))
+            g1_off += g1_field
+        layer_slices.append((slice_start, len(rows) - slice_start))
+
+    expected = [buf.clone() for buf in buffers]
+    device = buffers[0].device
+    geometry = host_transfer.build_host_transfer_geometry(
+        rows=tuple(rows),
+        layer_slices=tuple(layer_slices),
+        group_packing=(2, 1),
+        host_group_packing=(2, 1),
+        host_lcm_block_bytes=host_lcm_bytes,
+        num_host_lcm_blocks=16,
+        num_device_lcm_blocks=num_pool_blocks,
+        num_device_buffers=len(buffers),
+    ).bind(device, non_blocking=False)
+
+    host = torch.zeros(16 * host_lcm_bytes, dtype=torch.uint8).pin_memory()
+    # Small 64 KB staging buffer + 4-stream ring forces multi-chunk ring wrap.
+    staging_buf = host_transfer.StagingBuffer.with_stream_ring(
+        default_bytes=64 * 1024, ring_size=4
+    )
+    # 18 layers: fixed two-stage partition [0..2) + [2..18).
+    chunks = host_transfer.staged_layer_chunks(geometry.layer_slices)
+    assert chunks == (
+        (0, 2, 0, 2),
+        (2, 18, 2, 16),
+    )
+    workspace = host_transfer.HostTransferWorkspace()
+    workspace.bind_staging_buffer(staging_buf)
+
+    transfers = (
+        (0, 1, 1),
+        (0, 3, 2),
+        (0, 5, 3),
+        (0, 7, 4),
+        (0, 9, 5),
+        (0, 10, 6),
+        (1, 2, 10),
+        (1, 4, 11),
+        (1, 6, 12),
+        (1, 8, 13),
+    )
+    transfer_stream = torch.npu.Stream()
+    consumer_stream = torch.npu.Stream()
+
+    # D2H full geometry across the NPU stream ring.
+    num_blocks, _ = workspace.load_block_transfers(transfers, geometry=geometry)
+    with torch.npu.stream(transfer_stream):
+        mode = workspace.prepare_backend(buffers, host, backend="auto")
+        assert mode.backend == "staged_dma"
+        workspace.commit_block_transfers(num_blocks, device, non_blocking=True)
+        host_transfer.transfer_cache_blocks(
+            "d2h",
+            buffers,
+            host,
+            geometry,
+            workspace,
+            transfer_stream,
+            num_blocks=num_blocks,
+            geometry_offset=0,
+            num_geometry_rows=geometry.num_field_rows,
+            backend="auto",
+            grid_cap=None,
+            layer_ready_flags=None,
+        )
+    transfer_stream.synchronize()
+    assert len(staging_buf._ring_streams) == 4
+
+    # Poison device buffers, then run progressive staged_dma H2D with per-layer events.
+    for buf in buffers:
+        buf.fill_(0x5A)
+    torch.npu.synchronize()
+
+    layer_events = [torch.npu.Event() for _ in range(num_layers)]
+    num_blocks, _ = workspace.load_block_transfers(transfers, geometry=geometry)
+    with torch.npu.stream(transfer_stream):
+        workspace.commit_block_transfers(num_blocks, device, non_blocking=True)
+        for start, end, offset, count in chunks:
+            host_transfer.transfer_cache_blocks(
+                "h2d",
+                buffers,
+                host,
+                geometry,
+                workspace,
+                transfer_stream,
+                num_blocks=num_blocks,
+                geometry_offset=offset,
+                num_geometry_rows=count,
+                backend="auto",
+                grid_cap=None,
+                layer_ready_flags=None,
+            )
+            for layer_idx in range(start, end):
+                layer_events[layer_idx].record(transfer_stream)
+
+    # Consume each layer on an independent stream ordered only by its layer event.
+    snapshots = []
+    with torch.npu.stream(consumer_stream):
+        for layer_idx in range(num_layers):
+            consumer_stream.wait_event(layer_events[layer_idx])
+            snapshots.append(buffers[layer_idx].clone())
+    consumer_stream.synchronize()
+
+    g0_blocks = {1, 3, 5, 7, 9, 10}
+    g1_blocks = {2, 4, 6, 8}
+    for layer_idx in range(num_layers):
+        stride = g0_field if layer_idx % 2 == 0 else g1_field
+        copied = g0_blocks if layer_idx % 2 == 0 else g1_blocks
+        snap = snapshots[layer_idx].cpu()
+        ref = expected[layer_idx].cpu()
+        for blk in range(num_pool_blocks + 1):
+            sl = slice(blk * stride, (blk + 1) * stride)
+            if blk in copied:
+                assert torch.equal(
+                    snap[sl], ref[sl]
+                ), f"mismatch at layer={layer_idx} block={blk}"
+            else:
+                assert torch.all(
+                    snap[sl] == 0x5A
+                ), f"untouched block clobbered at layer={layer_idx} block={blk}"
