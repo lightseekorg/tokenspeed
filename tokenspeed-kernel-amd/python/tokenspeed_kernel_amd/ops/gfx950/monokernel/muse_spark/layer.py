@@ -863,7 +863,7 @@ def gluon_muse_spark_layer_gfx950(
         if active:
             moe_experts.exr_stage(mb, task, union, "exr")
     loads2 = moe_experts.ex2_issue(
-        mb, task2, active2, e2, w2, w2s, s2_we, s2_se, s2_lin, s2_nb, "ex2"
+        mb, task2, active2, e2, w2, w2s, s2_we, s2_se, s2_nb, "ex2"
     )
     if active2:
         moe_experts.ex2_finish(
@@ -876,7 +876,6 @@ def gluon_muse_spark_layer_gfx950(
             w2s,
             s2_we,
             s2_se,
-            s2_lin,
             s2_nb,
             RANK,
             "ex2",

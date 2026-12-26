@@ -32,7 +32,7 @@ columns ``1024 r ..`` of the residual.
   exchange of partial sums of squares per route), and the weighted sum of
   the 8 routes (the tree ((0 + 1) + (4 + 5)) + ((2 + 3) + (6 + 7)), not
   the regular path's pick order), rounded to BF16, put into every rank's
-  ``cmb``.
+  ``cmbz`` at 8 or 16 rows, otherwise ``cmb``.
 * unpool, 64 tasks of 16 owned hidden columns (128 at 8 or 16 rows: each
   column block's rows in two groups, so a task reads half the combined rows
   for the same 128 KiB of weights): the post-expert projection (BF16
@@ -116,7 +116,7 @@ routes, whose topk waited for every rank's router logits (``lg``,
 and so its comb tasks, ended. The host writes the absent ranks' words
 before each launch that reads ``rz``, as for ``ffz``.
 
-``cmbz`` (comb2's words for unpool at 8 rows, zs_cmb) is a fixed peer
+``cmbz`` (comb2's words for unpool at 8 or 16 rows, zs_cmb) is a fixed peer
 region of the same kind, ``FFZ_ROWS`` rows of ``CMBZ_ROW_WORDS`` words,
 read by the row's unpool tasks of the rank: each puts its sums of the row
 into ``ffzs`` only after its loads of the row's words, and an out task
@@ -186,7 +186,7 @@ FIXED_PEERS = ("ffz", "ffzs")
 # moe_experts.RZ_ROWS rows (see the module docstring): rz,
 # moe_experts.RZ_ROW_WORDS words a row.
 RZ_PEERS = ("rz",)
-# And the fixed peer region that comb2 hands to unpool at 8 rows (zs_cmb):
+# And the fixed peer region that comb2 hands to unpool at 8 or 16 rows (zs_cmb):
 # cmbz, a word a BF16 pair of the combined row.
 CMBZ_ROW_WORDS = gl.constexpr(int(POOLED) // 2)
 CMBZ_PEERS = ("cmbz",)
@@ -195,8 +195,8 @@ CMBZ_PEERS = ("cmbz",)
 @gluon.constexpr_function
 def zs_cmb(rows) -> bool:
     """Whether comb2 -> unpool uses zero-sentinel words in fixed peer region
-    ``cmbz`` instead of tagged pairs in ``cmb``: at 8 rows only."""
-    return int(rows) == 8
+    ``cmbz`` instead of tagged pairs in ``cmb``: at 8 or 16 rows."""
+    return int(rows) in (8, 16)
 
 
 def fixed() -> tuple[tuple[str, int], ...]:
@@ -322,7 +322,7 @@ def comb_layout():
 def routes_in_threads(rows: int) -> bool:
     """Whether comb2 of ``rows`` token rows sums each column's routes in one
     thread (:func:`comb_stages`)."""
-    return 1 < int(rows) <= 8
+    return 1 < int(rows) <= 8 or int(rows) == 16
 
 
 @gluon.jit
@@ -383,15 +383,16 @@ def comb_stages(mb, task, pen_gain, RANK: gl.constexpr):
     # The row's sums in this rank's ffzs, this task's share: zeroed before
     # the poll, so the stores land during the wait.
     _rearm_sums(launch_mb, row, task)
-    # At 8 rows comb1 puts ss3 with one store a wave, where _put_all
-    # issues 8 a wave, one a rank. [route, 64] in L2 holds one element a
-    # thread: waves 2m and 2m + 1 hold routes 2m and 2m + 1, columns 0 ..
-    # 31 and 32 .. 63. Column c puts to rank c // 8, so each wave puts its
-    # two routes to 4 ranks, and the 8 lanes of a route and rank put the
-    # same pair. The pointers (a select of the rank a lane) are computed
-    # before the poll: computed after the barrier, they came between the
-    # barrier and the store.
-    ONE_STORE: gl.constexpr = schedule.rows(mb.plan) == 8
+    # At 8 and 16 rows comb1 puts ss3 with one store per wave. _put_all
+    # issues eight, one per rank.
+    # [route, 64] in L2 holds one element per thread. Waves 2m and 2m + 1
+    # hold routes 2m and 2m + 1, columns 0 .. 31 and 32 .. 63. Column c
+    # puts to rank c // 8, so each wave sends its two routes to four ranks.
+    # The eight lanes for a route and rank put the same pair.
+    # Compute the pointers before the poll so that rank selection
+    # stays off the path between the barrier and the store.
+    ROWS: gl.constexpr = schedule.rows(mb.plan)
+    ONE_STORE: gl.constexpr = ROWS == 8 or ROWS == 16
     if ONE_STORE:
         route = gl.arange(0, TOP_K, gl.SliceLayout(1, L2))[:, None]
         col = gl.arange(0, 64, gl.SliceLayout(0, L2))[None, :]
@@ -440,9 +441,9 @@ def comb_stages(mb, task, pen_gain, RANK: gl.constexpr):
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [nw], [0])
     # In L2 each of the two weighted route sums after the poll goes through
     # LDS, with barriers (the routes sit on a lane bit and two wave bits).
-    # From 2 to 8 rows the columns' routes move to one thread each before
-    # the poll instead, while the other comb tasks' sums arrive, and the sums
-    # after it stay in registers, in the same order and rounding.
+    # At 2 to 8 and at 16 rows, move each column's routes to one thread before
+    # the poll, while the other comb tasks' sums arrive. The weighted sums
+    # then stay in registers with the same order and rounding.
     IN_THREADS: gl.constexpr = routes_in_threads(schedule.rows(mb.plan))
     if IN_THREADS:
         RT: gl.constexpr = gl.BlockedLayout([1, TOP_K], [64, 1], [nw, 1], [1, 0])

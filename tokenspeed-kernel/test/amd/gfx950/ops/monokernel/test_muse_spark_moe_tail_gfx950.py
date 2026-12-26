@@ -170,21 +170,27 @@ def _inputs(launch: int, rows: int, present):
 # + (p6 + p7)) of products p_k = rnd(route_k * scale_k) that no add fuses.
 # The BF16 combined row hides most FP32 roundings of random routes; the routes
 # of these cases show the order and the rounding in the row itself.
-_CRAFTED = ("tree", (0, 1), (2, 3), (4, 5), (6, 7))
+_CRAFTED = (
+    (0, 4, 2),
+    (2, 6, 0),
+    (0, 1, 4),
+    (2, 3, 6),
+    (0, 1, None),
+    (2, 3, None),
+    (4, 5, None),
+    (6, 7, None),
+)
 
 
 def _crafted_inputs(launch: int, rows: int):
-    """As :func:`_inputs`, but row ``r``'s route partials (on rank 0; the other
-    ranks put zero) and weights are those of case ``_CRAFTED[(launch * rows +
-    r) % 5]``, also returned for each row:
+    """As :func:`_inputs`, with opposite routes a and b on rank 0 and equal
+    weights. Other ranks put zero. Each row takes a case (a, b, tiny).
 
-    * "tree": route 4 = -route 0 and w4 = w0, so p4 = -p0; route 2 so small
-      that |p2| is below half an ULP of p0; the other routes zero. The tree
-      adds p0 and p4 first and gives exactly p2; ``(p0 + p2) + p4`` would
-      give 0.
-    * a first-level pair ``(a, b)``: route b = -route a and wb = wa, the other
-      routes zero. The unfused products cancel exactly; a product fused into
-      the add would leave p_a's rounding error.
+    With a tiny third product, the tree must cancel a and b before adding
+    that product. Adding it to either large product first loses it. Check
+    both halves of the tree and both levels within a half.
+    With just a first-level pair, the unfused products cancel exactly.
+    Fusing a product into the add would leave its rounding error.
 
     Equal routes up to the sign have equal sums of squares, so equal weights
     give equal scales."""
@@ -196,40 +202,40 @@ def _crafted_inputs(launch: int, rows: int):
     for r in range(rows):
         case = _CRAFTED[(launch * rows + r) % len(_CRAFTED)]
         cases.append(case)
-        a, b = (0, 4) if case == "tree" else case
+        a, b, tiny = case
         # 1 <= |v| < 2: products with the scale are rarely exact.
         sign = torch.randint(0, 2, (POOLED,), generator=g) * 2 - 1
         v = (1 + torch.rand(POOLED, generator=g)) * sign
         parts[r, 0, a] = v.to(torch.bfloat16)
         parts[r, 0, b] = -parts[r, 0, a]
-        wa = 0.5 if case == "tree" else 0.1 + float(torch.rand(1, generator=g))
+        wa = 0.5 if tiny is not None else 0.1 + float(torch.rand(1, generator=g))
         w[r, a] = w[r, b] = wa
-        if case == "tree":
-            # p2 = 2^-44 pen inv2 w2, about 1e-10 (inv2 = rsqrt(1e-8 + its
-            # tiny mean square)): under half an ULP of p0 (|p0| > 0.1).
-            parts[r, 0, 2] = 2**-44
-            w[r, 2] = 0.25
+        if tiny is not None:
+            # After normalization the product is about 1e-10, below half
+            # an ULP of either large product (magnitude above 0.1).
+            parts[r, 0, tiny] = 2**-44
+            w[r, tiny] = 0.25
     return parts, w, hp, pen, w_post, post, alpha, beta, ing, cases
 
 
 def _check_crafted(cmb, case, parts, w, pen):
-    """The combined row ``cmb`` of crafted ``case`` (:func:`_crafted_inputs`):
-    all zero for a pair; p2, none zero, for the tree (within the rsqrt's and
-    the BF16 rounding's error of its FP64 value)."""
+    """Expect exact cancellation or just the tiny route's product."""
     got = cmb.double()
-    if case != "tree":
+    _, _, tiny = case
+    if tiny is None:
         assert not got.any(), (case, int(got.count_nonzero()))
         return
-    lo2 = parts[0, 2].double() * pen.double()  # the rank sum is rank 0's
-    p2 = lo2 * torch.rsqrt(lo2.pow(2).mean() + 1e-8) * float(w[2])
-    assert torch.all(got != 0), int((got == 0).sum())
-    err = (got - p2).abs() / p2.abs()
-    assert torch.all(err <= 2**-7), float(err.max())
+    value = parts[0, tiny].double() * pen.double()
+    product = value * torch.rsqrt(value.pow(2).mean() + 1e-8) * float(w[tiny])
+    assert torch.all(got != 0), (case, int((got == 0).sum()))
+    err = (got - product).abs() / product.abs()
+    assert torch.all(err <= 2**-7), (case, float(err.max()))
 
 
 def _reference(parts, w, pen):
     """The combined row of one row's route partials in FP64, and a bound on
-    the kernel's BF16 row's difference from it."""
+    the kernel's BF16 row's difference from it, and the partial sums of
+    squares in rank, task, route order."""
     r = torch.zeros(TOP_K, POOLED)
     for s in range(WORLD):
         r = r + parts[s].float()
@@ -243,7 +249,8 @@ def _reference(parts, w, pen):
     terms = terms * w[:, None].double()
     exact = terms.sum(0)
     sums = 2**-16 * terms.abs().sum(0)
-    return exact, sums + 2**-8 * (exact.abs() + sums)
+    partials = p64.view(TOP_K, -1, int(moe_tail.COMB_COLS)).square().sum(-1)
+    return exact, sums + 2**-8 * (exact.abs() + sums), partials.T.contiguous()
 
 
 # Independent per-element errors move a norm's mean square by a sum of
@@ -351,9 +358,9 @@ def _leave_old_sums(scratch, plan) -> None:
 def _check_fixed_regions(scratch, plan) -> None:
     """After a launch: its out tasks zeroed every ``ffz`` word of its rows (p
     and ``alpha h'``, each word's one reader) and every ``cmbz`` word (comb2's
-    at 8 rows), and its comb tasks every ``rz`` word (the host's route
-    partials from 2 to 8 rows); at other widths no one writes cmbz or rz, the
-    stand-ins included. Its rows of ``ffzs`` hold every rank's sums, which
+    at 8 or 16 rows with all ranks). The comb tasks zeroed every ``rz`` word
+    (the host's route partials from 2 to 8 rows). Unused words stay zero.
+    Its rows of ``ffzs`` hold every rank's sums, which
     stay until the next launch's comb1; the rows past the launch's are
     untouched (zero)."""
     for region, _ in plan.fixed:
@@ -385,7 +392,7 @@ def _worker(
     ranks' puts (exactly zero) the host writes before each launch. With
     ``crafted`` the rows take the crafted routes of :func:`_crafted_inputs`
     instead, in as many launches as cover every case, and only their combined
-    rows are checked. At 8 rows the combined rows come from a launch of
+    rows are checked. At 8 or 16 rows the combined rows come from a launch of
     their own, without the out tasks, which zero them (``cmbz``). Every
     launch starts on an earlier launch's sums (:func:`_leave_old_sums`), and
     its comb tasks start late."""
@@ -505,7 +512,21 @@ def _worker(
             _check_fixed_regions(scratch, plan)
             for row in range(rows):
                 if not crafted:
-                    cmb_exact, cmb_bound = _reference(parts[row], w[row], pen)
+                    cmb_exact, cmb_bound, partials = _reference(parts[row], w[row], pen)
+                    if present is None:
+                        # Check every peer's tagged sum before route weighting
+                        # and BF16 rounding can hide a missing or swapped store.
+                        words = payloads(
+                            scratch,
+                            plan,
+                            "ss3",
+                            partials.numel(),
+                            tag,
+                            row=row,
+                            copy=step & 1,
+                        )
+                        got = words.view(torch.float32).cpu().double().view_as(partials)
+                        torch.testing.assert_close(got, partials, rtol=2**-20, atol=0)
                 if zs:
                     cmb = ~stored[row]  # mailbox.zs_dec
                 else:
@@ -555,9 +576,7 @@ def _spawn(rows: int, source_rows: int, out, present, crafted: bool) -> None:
 
 @pytest.mark.parametrize("rows", [2, 8, 16])
 def test_comb_sums_the_routes_in_its_tree_of_unfused_products(rows: int, tmp_path):
-    """The combined rows of crafted routes (:func:`_crafted_inputs`): p0 and
-    p4 cancel before route 2's tiny product joins them, and the opposite
-    routes of each first-level pair cancel exactly."""
+    """Opposite routes cancel exactly before a tiny product joins them."""
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
     _spawn(rows, rows, tmp_path, None, True)

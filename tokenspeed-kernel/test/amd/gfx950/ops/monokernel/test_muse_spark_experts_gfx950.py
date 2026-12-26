@@ -150,7 +150,7 @@ def experts_kernel(
         if active:
             moe_experts.exr_stage(mb, task, union, "exr")
     loads2 = moe_experts.ex2_issue(
-        mb, task2, active2, e2, w2, w2s, s2_we, s2_se, s2_lin, s2_nb, "ex2"
+        mb, task2, active2, e2, w2, w2s, s2_we, s2_se, s2_nb, "ex2"
     )
     if active2:
         moe_experts.ex2_finish(
@@ -163,7 +163,6 @@ def experts_kernel(
             w2s,
             s2_we,
             s2_se,
-            s2_lin,
             s2_nb,
             RANK,
             "ex2",
@@ -523,9 +522,25 @@ def _spawn(worker, nprocs: int, *args) -> None:
         (6, False, None, None, None),
         (8, False, None, None, None),
         (8, False, None, None, 8),
+        # At 9 experts each row misses just one. At 32 each expert
+        # serves only two rows. Check that ex2 publishes only their
+        # own picks when other rows read row 0's first intermediate.
+        (8, False, None, None, 9),
+        (8, False, None, None, 32),
+        # At 33 through 40 experts some lanes gather just two slots.
+        # At 41 below every lane uses the larger gather.
+        (8, False, None, None, 33),
         (8, False, None, None, 35),
         (8, False, None, None, 38),
+        # The last lone lane at 39 has one slot and one unused poll.
+        (8, False, None, None, 39),
+        (8, False, None, None, 40),
+        # At 57 experts only lane 0 needs its eighth slot. At 63
+        # every lane except lane 7 does. Exercise both ends of the
+        # per-wave poll mask against the regular path.
         (8, False, None, None, 56),
+        (8, False, None, None, 57),
+        (8, False, None, None, 63),
         (8, False, None, None, 64),
         # From 33 to 44 slots (5 to 8 rows) the lanes of lone slots take
         # those first (moe_experts._lane_slot); 35 and 38 above, and 33 at 5
@@ -534,6 +549,11 @@ def _spawn(worker, nprocs: int, *args) -> None:
         (5, False, None, None, 33),
         (8, False, None, None, 41),
         (8, False, None, None, 44),
+        # At 45 all lanes return to round robin.
+        (8, False, None, None, 45),
+        # Past 64 slots with a row count that is not a power of two: the
+        # second ex2 batch with rows that pick nothing.
+        (9, False, None, None, 69),
         (16, False, None, None, None),
         # Past 8 rows, by the lanes' slot counts: 1 each (the next tile's
         # experts are -1 from the first), 1 or 2, 7 each (2 tiles on both
@@ -547,9 +567,14 @@ def _spawn(worker, nprocs: int, *args) -> None:
         (16, False, None, None, 8),
         (16, False, None, None, 13),
         (16, False, None, None, 56),
+        # A partial final lane below 64 and both sides of the tail handoff
+        # exercise the 16-row table with different sets of owner picks.
+        (16, False, None, None, 63),
         (16, False, None, None, 64),
         (16, False, None, None, 65),
         (16, False, None, None, 72),
+        (16, False, None, None, 76),
+        (16, False, None, None, 77),
         (16, False, None, None, 100),
         (16, False, None, None, 128),
     ],

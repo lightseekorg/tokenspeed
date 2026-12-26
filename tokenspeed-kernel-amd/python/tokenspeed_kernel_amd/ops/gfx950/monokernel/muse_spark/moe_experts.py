@@ -71,15 +71,18 @@ each row's 8 picks as for one row.
   bound by the memory-side bandwidth, and each of a lane's 32 ex2 tasks
   would requantize the same rows. Past KSPLIT_ROWS rows exr's stage-wide
   wait (the last ex1 CTA's partials, then exr's own round) is gone: an ex2
-  task waits only for the ex1 tasks of its lane's slots.
+  task waits only for the ex1 tasks of its lane's slots, and at 8 rows also
+  for those of row 0's first pick (:func:`_ex2_poll_indices_8`).
 * ex2, 256 tasks: lane ``l``, 128 of the 4096 output columns over the rank's
   512 intermediate values (32 KiB a slot). A task polls the MXFP4
   intermediates of its lane's first 8 slots at once (every row of each)
   into LDS, its first 4 slots' weights issued before that poll, then runs
   those slots with each slot's weights 4 slots ahead and no poll between
   them. Past one row the gather also keeps each slot's row picks in LDS, so
-  a slot reads them in one load rather than a reduction a row. The BF16
-  partials go to the rank that owns those columns, which sums the 8 ranks'
+  a slot reads them in one load rather than a reduction a row. At 8 rows
+  each wave takes one real row of the 16-row MFMA result and drops its
+  padding row before forming the store. The BF16 partials go to the rank
+  that owns those columns, which sums the 8 ranks'
   partials: from 2 to :data:`RZ_ROWS` rows as zero-sentinel words in ``rz``
   (:data:`RZ_ROW_WORDS`), half the bytes, and otherwise as tagged pairs in
   ``rr``.
@@ -1244,7 +1247,13 @@ def ex1_poll_routes(mb, task, task2, active, STAGE: gl.constexpr):
     NP: gl.constexpr = RP * TOP_K
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [nw], [0])
     pk = gl.arange(0, NP, lanes)
-    tl: gl.constexpr = _table_layout(RP, nw)
+    # At 16 rows, use all eight waves to load the 128 by 16 table once.
+    # Each thread reads four adjacent words. lane_slots gathers from LDS.
+    tl: gl.constexpr = (
+        gl.BlockedLayout([1, 4], [16, 4], [nw, 1], [1, 0])
+        if R == 16 and not schedule.has_stage(mb.plan, "exr")
+        else _table_layout(RP, nw)
+    )
     tp = gl.arange(0, NP, gl.SliceLayout(1, tl))[:, None]
     tr = gl.arange(0, RP, gl.SliceLayout(0, tl))[None, :]
     i = gl.arange(0, 2, lanes)
@@ -1850,31 +1859,36 @@ def cta_slots(PLAN: gl.constexpr, union):
 
 
 @gluon.jit
+def _ex2_poll_indices_8(r, picks):
+    """Ex1 (exr with a K split) publishes all picks locally in h1. Poll
+    row 0, pick 0 when the row did not pick this expert. MFMA
+    rows are independent, and the store still uses the original pick of
+    -1 and discards the result. A slot past the last skips its product."""
+    return gl.where(picks >= 0, r, 0), gl.maximum(picks, 0)
+
+
+@gluon.jit
 def _two_slot_prep(PLAN: gl.constexpr, union):
     """For this CTA's ex2 lane, if it has at most two slots
     (:func:`_two_slots`): what :func:`_ex2_gather_lane` would compute for
     those two before its poll, in LDS, here while ex1 waits for its A
-    operand. Returns ``(picks, routed, offsets)``: ``picks`` ``int32 [2,
-    16]``, the picks it keeps (``KEEP_PICKS``); ``routed`` ``int32 [2, 8]``,
-    the same picks without the slot mask (a row is routed where >= 0);
-    ``offsets`` ``int32 [2, 8]``, the pair offset in ``h1`` of the row that
-    each MFMA row polls (:meth:`Mailbox.row_offset` plus the pick's words).
+    operand. Returns the picks and the pair offsets in ``h1``, both
+    ``int32 [2, 8]``. A pick of -1 suppresses the store. The poll still
+    reads a published pair (:func:`_ex2_poll_indices_8`).
     Other lanes store nothing. Ends in a barrier."""
     R: gl.constexpr = schedule.rows(PLAN)
     RP: gl.constexpr = triton.next_power_of_2(R)
     nw: gl.constexpr = gl.num_warps()
-    gl.static_assert(2 * RP == M_DUP, "the picks past the rows are one block")
+    gl.static_assert(R == 8, "two-slot lanes run at 8 rows")
     H1W: gl.constexpr = h1_words(False)  # no K split at these rows
     task, active = schedule.stage_task(PLAN, "ex2")
     lane = task // NB2
     ids, owner, slot, count, table = union
     plain: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
-    picks_smem = gl.allocate_shared_memory(gl.int32, [2, M_DUP], plain)
-    routed_smem = gl.allocate_shared_memory(gl.int32, [2, RP], plain)
+    picks_smem = gl.allocate_shared_memory(gl.int32, [2, RP], plain)
     off_smem = gl.allocate_shared_memory(gl.int32, [2, RP], plain)
     if active & _two_slots(lane, count):
-        # _ex2_gather_lane's reduction (up to 8 rows), mask and first routed
-        # row, for the lane's slots 0 and 1.
+        # The same reduction over picks as in _ex2_gather_lane.
         l3: gl.constexpr = gl.BlockedLayout(
             [1, 1, RP], [1, 64, 1], [nw, 1, 1], [2, 1, 0]
         )
@@ -1887,21 +1901,13 @@ def _two_slot_prep(PLAN: gl.constexpr, union):
         mine = gl.convert_layout(slot, pl)[None, :, None]
         t3 = gl.convert_layout(table, gl.SliceLayout(0, l3))[None, :, :]
         picks = gl.max(gl.where((own > 0) & (mine == want), t3, -1), axis=1)
-        ks = gl.arange(0, 2, gl.SliceLayout(1, tl))[:, None]
-        valid = _lane_slot(lane, ks, count, False) < count
-        picks_smem.slice(0, RP, dim=1).store(gl.where(valid, picks, -1))
-        fill: gl.constexpr = gl.BlockedLayout([1, 1], [1, 64], [nw, 1], [1, 0])
-        picks_smem.slice(RP, RP, dim=1).store(gl.full([2, RP], -1, gl.int32, fill))
+        # A slot past the last polls a real slot but skips its product.
+        picks_smem.store(picks)
         r = gl.arange(0, RP, gl.SliceLayout(0, tl))[None, :]
-        routed = picks >= 0
-        first = gl.min(gl.where(routed, r, RP), axis=1)[:, None]
-        first_pick = gl.max(gl.where(r == first, picks, -1), axis=1)[:, None]
-        row = gl.where(routed, r, first)
-        pick = gl.where(routed, picks, first_pick)
-        routed_smem.store(picks)
-        off_smem.store(gl.minimum(row, R - 1) * schedule.row_pairs(PLAN) + pick * H1W)
+        row, pick = _ex2_poll_indices_8(r, picks)
+        off_smem.store(row * schedule.row_pairs(PLAN) + pick * H1W)
     gl.barrier()
-    return picks_smem, routed_smem, off_smem
+    return picks_smem, off_smem
 
 
 @gluon.jit
@@ -2788,7 +2794,6 @@ def ex2_issue(
     w2s,
     stride_we,
     stride_se,
-    stride_slin,
     stride_snb,
     STAGE: gl.constexpr,
 ):
@@ -2803,30 +2808,76 @@ def ex2_issue(
     """
     if active:
         mb.stamp(STAGE, trace.START)
-    return _ex2_loads(
-        task, active, expert, w2, w2s, stride_we, stride_se, stride_slin, stride_snb
-    )
+    return _ex2_loads(task, active, expert, w2, w2s, stride_we, stride_se, stride_snb)
 
 
 @gluon.jit
-def _ex2_loads(
-    task, active, expert, w2, w2s, stride_we, stride_se, stride_slin, stride_snb
-):
-    """:func:`ex2_issue`'s loads, without the trace point."""
-    return _load_b(
-        w2,
-        w2s,
-        expert,
-        stride_we,
-        stride_se,
-        stride_slin,
-        stride_snb,
-        (task % NB2) * BLOCK_N,
-        0,
-        INTER // 128,
-        POOLED,
-        active,
+def _ex2_loads(task, active, expert, w2, w2s, stride_we, stride_se, stride_snb):
+    """:func:`ex2_issue`'s loads, without the trace point: the B tiles of the
+    slot's four K tiles of w2, columns ``128 n ..`` for CTA block ``n``. Each
+    tile is ``(weights, scale words)``; :func:`_ex2_unpack_scales` takes the
+    tile's scale bytes from the words.
+
+    The weights are at :func:`_gluon_dot_preshuffled_w_offset`'s addresses:
+    256 K of 128 columns are 16384 bytes, the next 256 K are ``NB2`` such
+    blocks on. The task's columns are one aligned block, so only the column
+    inside it enters the shuffle.
+
+    In :func:`_cdna4_swizzled_mxfp4_scale_offset`'s layout the aligned word
+    of scale column ``k`` holds columns ``n`` and ``n + 16`` (bytes 0 and 1)
+    and the same two of ``k + 4``, the next K tile (bytes 2 and 3):
+    one word load serves two K tiles (``pack_layer`` checks the
+    alignment)."""
+    gl.static_assert(INTER == 512 and BLOCK_N == 128, "two pairs of K tiles a block")
+    layouts: gl.constexpr = _direct_mxfp4_mfma_layouts(
+        M_DUP, BLOCK_N, 4, gl.num_warps()
     )
+    dot_b: gl.constexpr = layouts[2]
+    b_scale: gl.constexpr = layouts[4]
+    bk = gl.arange(0, 64, gl.SliceLayout(1, dot_b))[:, None]
+    bn = gl.arange(0, BLOCK_N, gl.SliceLayout(0, dot_b))[None, :]
+    sn = gl.arange(0, BLOCK_N, gl.SliceLayout(1, b_scale))[:, None]
+    sk = gl.arange(0, 4, gl.SliceLayout(0, b_scale))[None, :]
+    on = active & (expert >= 0)
+    expert = gl.maximum(expert, 0).to(gl.int64)
+    blk = task % NB2
+    w_off = expert * stride_we + blk * 16384
+    # bk % 16 last: the compiler then sees 16 contiguous bytes a lane.
+    w_off += (bn // 16) * 2048 + (bk // 16) * 256 + (bn % 16) * 16 + bk % 16
+    s_off = expert * stride_se + (blk * (BLOCK_N // 32) + sn // 32) * stride_snb
+    s_word = (s_off >> 2) + sn % 16 + sk * 16
+    tiles = ()
+    for i in gl.static_range(INTER // 128):
+        b = gl.amd.cdna4.buffer_load(
+            w2,
+            (w_off + (i // 2) * (NB2 * 16384) + (i % 2) * 1024).to(gl.int32),
+            mask=(bk >= 0) & on,
+            cache=".cg",  # as _load_b
+        )
+        if i % 2 == 0:
+            words = gl.amd.cdna4.buffer_load(
+                w2s.to(gl.pointer_type(gl.uint32), bitcast=True),
+                (s_word + (i // 2) * 64).to(gl.int32),
+                mask=(sk >= 0) & on,
+            )
+        tiles += ((b, words),)
+    return tiles
+
+
+@gluon.jit
+def _ex2_unpack_scales(loads):
+    """The B tiles of :func:`_ex2_loads` with each K tile's scale bytes in
+    place of the words: byte ``n // 16 % 2`` of a word is column ``n``'s, two
+    bytes further on the same column's of the next K tile. Called at the
+    product, not at the load: a shift there would wait for the scales."""
+    b_scale: gl.constexpr = loads[0][1].type.layout
+    sn = gl.arange(0, BLOCK_N, gl.SliceLayout(1, b_scale))[:, None]
+    byte = sn // 16 % 2
+    tiles = ()
+    for i in gl.static_range(len(loads)):
+        scales = (loads[i][1] >> (8 * byte + 16 * (i % 2))).to(gl.uint8)
+        tiles += ((loads[i][0], scales),)
+    return tiles
 
 
 @gluon.jit
@@ -2948,16 +2999,18 @@ def _ex2_gather_lane(
     """The polls of ex2 lane ``lane``'s first ``S`` slots in one round trip:
     each slot's MXFP4 intermediates in ``h1`` (from the lane's ex1 tasks past
     KSPLIT_ROWS rows, :func:`_ex1_epilogue`, else from exr) of every row that
-    picked its expert, MFMA row ``r`` row ``r`` (the other rows zero), into
+    picked its expert, MFMA row ``r`` for row ``r``, into
     LDS. Returns the LDS (values ``[S 16, 256]`` and scales ``[S 16, 16]``
     bytes) for :func:`_ex2_compute`, a slot's 16 rows a slice.
 
     The picks of all ``S`` slots come from one reduction over the slot table
     (``union``), or past 8 rows from the CTA's table (``slot_picks``: the
     picks of :func:`lane_slots`, the same picks; up to 8 rows a placeholder).
-    A slot past the lane's last, and a row that did not pick the slot's
-    expert, poll words that are published (slot ``lane``, the slot's first
-    routed row). Past 8 rows the scale polls' offsets and the routed flags
+    A slot past the lane's last polls slot ``lane``, except with whole K
+    at 8 rows, where its wave skips the poll. At 8 rows a row
+    without a pick polls row 0's pick 0 (:func:`_ex2_poll_indices_8`).
+    At other widths it polls the slot's first routed row and masks the
+    result to zero. Past 8 rows the scale polls' offsets and routed flags
     reach the scale layout as one signed value (up to 8 rows three
     conversions are faster). With ``KEEP_PICKS`` (past one row) it also
     returns those picks in LDS, ``int32 [S, 16]``: row ``k`` is the lane's
@@ -3023,11 +3076,14 @@ def _ex2_gather_lane(
                     gl.full([S, RP << k], -1, gl.int32, fill)
                 )
     r = gl.arange(0, RP, gl.SliceLayout(0, tl))[None, :]
-    routed = picks >= 0
-    first = gl.min(gl.where(routed, r, RP), axis=1)[:, None]
-    first_pick = gl.max(gl.where(r == first, picks, -1), axis=1)[:, None]
-    row = gl.where(routed, r, first)
-    pick = gl.where(routed, picks, first_pick)
+    if R == 8:
+        row, pick = _ex2_poll_indices_8(r, picks)
+    else:
+        routed = picks >= 0
+        first = gl.min(gl.where(routed, r, RP), axis=1)[:, None]
+        first_pick = gl.max(gl.where(r == first, picks, -1), axis=1)[:, None]
+        row = gl.where(routed, r, first)
+        pick = gl.where(routed, picks, first_pick)
     wl: gl.constexpr = gl.BlockedLayout([1, 1, 1], [1, 1, 64], [nw, 1, 1], [2, 1, 0])
     sl: gl.constexpr = gl.BlockedLayout(
         [1, 1, SW // 4], [1, 16, 4], [nw, 1, 1], [2, 1, 0]
@@ -3062,19 +3118,29 @@ def _ex2_gather_lane(
     else:
         row_s = gl.convert_layout(row, gl.SliceLayout(2, sl))[:, :, None]
         pick_s = gl.convert_layout(pick, gl.SliceLayout(2, sl))[:, :, None]
-        got, sc = mb.poll_many(
-            ("h1", "h1"),
-            (
-                mb.row_offset(row_w) + pick_w * H1W + v[None, None, :],
-                mb.row_offset(row_s) + pick_s * H1W + INTER // 8 + b[None, None, :],
-            ),
+        indices = (
+            mb.row_offset(row_w) + pick_w * H1W + v[None, None, :],
+            mb.row_offset(row_s) + pick_s * H1W + INTER // 8 + b[None, None, :],
         )
-        got = gl.where(
-            gl.convert_layout(routed, gl.SliceLayout(2, wl))[:, :, None], got, 0
-        )
-        sc = gl.where(
-            gl.convert_layout(routed, gl.SliceLayout(2, sl))[:, :, None], sc, 0
-        )
+        if R == 8 and not SPLIT:
+            # Both layouts assign slot k to wave k. ex2_finish skips the
+            # product of an absent slot, so no row reads that wave's LDS
+            # slice. Use the same slot assignment, including the XQ move.
+            gl.static_assert(S == nw and K0 == 0)
+            thread = gl.arange(0, 64 * nw, mailbox.lane_layout(nw))
+            slot_id = _ex2_slot(lane, thread // 64, count, LONE_DEAL, XQ_GIVES)
+            got, sc = mb.poll_many_waves(
+                ("h1", "h1"), indices, (slot_id < count).to(gl.int32)
+            )
+        else:
+            got, sc = mb.poll_many(("h1", "h1"), indices)
+        if R != 8:
+            got = gl.where(
+                gl.convert_layout(routed, gl.SliceLayout(2, wl))[:, :, None], got, 0
+            )
+            sc = gl.where(
+                gl.convert_layout(routed, gl.SliceLayout(2, sl))[:, :, None], sc, 0
+            )
     # The scale bytes packed 4 a word as the MFMA reads them: word w holds
     # items 4 w .. 4 w + 3, lowest byte first. With the K split a polled word
     # holds a block's two bytes; past it an item's one, paired first.
@@ -3128,10 +3194,8 @@ def _ex2_gather_lane(
 @gluon.jit
 def _ex2_gather_two(mb, prep):
     """:func:`_ex2_gather_lane` of a lane with at most two slots
-    (:func:`_two_slots`), from the h1 offsets and routed flags that
-    :func:`_two_slot_prep` (``prep``) put in LDS: the same words polled for
-    each (slot, row), masked the same way, and stored as the same LDS bytes.
-    The flags and offsets load from LDS straight into the poll's layouts.
+    (:func:`_two_slots`), from the h1 offsets that :func:`_two_slot_prep`
+    (``prep``) put in LDS. The offsets load straight into the poll's layouts.
     Those put the 8 warps on [slot, row] (2 x 4), so a thread polls 2 rows of
     one slot (8 in the S-slot gather)."""
     R: gl.constexpr = schedule.rows(mb.plan)
@@ -3141,7 +3205,7 @@ def _ex2_gather_two(mb, prep):
     gl.static_assert(2 * RP == M_DUP, "the rows past the launch's are one block")
     S: gl.constexpr = 2
     SW: gl.constexpr = h1_words(False) - INTER // 8  # an item's scale words a row
-    _, routed_smem, off_smem = prep
+    _, off_smem = prep
     wl: gl.constexpr = gl.BlockedLayout(
         [1, 1, 1], [1, 1, 64], [2, nw // 2, 1], [2, 1, 0]
     )
@@ -3152,14 +3216,10 @@ def _ex2_gather_two(mb, prep):
     b = gl.arange(0, SW, gl.SliceLayout(0, gl.SliceLayout(1, sl)))
     off_w = off_smem.load(gl.SliceLayout(2, wl))[:, :, None]
     off_s = off_smem.load(gl.SliceLayout(2, sl))[:, :, None]
-    routed_w = routed_smem.load(gl.SliceLayout(2, wl))[:, :, None] >= 0
-    routed_s = routed_smem.load(gl.SliceLayout(2, sl))[:, :, None] >= 0
     got, sc = mb.poll_many(
         ("h1", "h1"),
         (off_w + v[None, None, :], off_s + INTER // 8 + b[None, None, :]),
     )
-    got = gl.where(routed_w, got, 0)
-    sc = gl.where(routed_s, sc, 0)
     # _ex2_gather_lane's scale pack (an item's byte a word, paired first) and
     # LDS layout (its comments give the reasons): the MFMA must read the same
     # bytes from both gathers.
@@ -3204,9 +3264,10 @@ def _ex2_rz(mb, task):
 @gluon.jit
 def _ex2_compute_picked(mb, task, loads, a, picks_smem, RANK: gl.constexpr, rz):
     """:func:`_ex2_compute` past one row, with the slot's row picks from LDS
-    (``picks_smem`` ``[1, 16]``, kept by :func:`_ex2_gather_lane`): MFMA row ``r`` is
-    row ``r``, as there. At 8 rows ``rz`` is the CTA's base of rz on the
-    owner rank, from :func:`_ex2_rz`."""
+    (``picks_smem``, one slot of :func:`_ex2_gather_lane` or the two-slot
+    gather). MFMA row ``r`` is row ``r``. At 8 rows ``rz`` is the CTA's
+    base of rz on the owner rank, from :func:`_ex2_rz`."""
+    loads = _ex2_unpack_scales(loads)
     blk = task % NB2
     p_smem, s_smem = a
     R: gl.constexpr = schedule.rows(mb.plan)
@@ -3220,9 +3281,9 @@ def _ex2_compute_picked(mb, task, loads, a, picks_smem, RANK: gl.constexpr, rz):
         cl: gl.constexpr = gl.BlockedLayout(
             [1, 1], [1, 64], [gl.num_warps(), 1], [1, 0]
         )
-        mm = gl.arange(0, M_DUP, gl.SliceLayout(1, cl))[:, None]
+        mm = gl.arange(0, R, gl.SliceLayout(1, cl))[:, None]
         p = gl.arange(0, BLOCK_N // 2, gl.SliceLayout(0, cl))[None, :]
-        pick_of = picks_smem.permute([1, 0]).load(cl)
+        pick_of = picks_smem.slice(0, R, dim=1).permute([1, 0]).load(cl)
         col = (blk * BLOCK_N) % OWNED_OUT
         at = ((RANK * TOP_K + pick_of) * OWNED_OUT + col) // 2 + p
         index = mm * RZ_ROW_WORDS + at
@@ -3238,7 +3299,13 @@ def _ex2_compute_picked(mb, task, loads, a, picks_smem, RANK: gl.constexpr, rz):
         gl.amd.hint.sched_barrier()
         out = gl.reshape(acc.to(gl.bfloat16), [M_DUP, BLOCK_N // 2, 2])
         word = gl.convert_layout(mx.pack_bf16_pairs(out), cl)
-        mb.store_zs_words(rz, index, word)
+        # Each wave holds row w and its padding row w + 8. Only w has a pick.
+        pair = gl.permute(gl.reshape(word, [2, R, BLOCK_N // 2]), [1, 2, 0])
+        halves: gl.constexpr = gl.BlockedLayout(
+            [1, 1, 2], [1, 64, 1], [gl.num_warps(), 1, 1], [2, 1, 0]
+        )
+        useful, _ = gl.split(gl.convert_layout(pair, halves))
+        mb.store_zs_words(rz, index, gl.convert_layout(useful, cl))
     else:
         owner = (blk * BLOCK_N) // OWNED_OUT
         acc = _mma_rows(p_smem, s_smem, loads)
@@ -3314,6 +3381,7 @@ def _ex2_compute(mb, task, loads, gathered, RANK: gl.constexpr):
     """One ex2 slot after :func:`_ex2_gather_lane` (one row): the MXFP4 intermediate times
     the slot's w2 ``loads``, the BF16 partials put to the owner rank."""
     R: gl.constexpr = schedule.rows(mb.plan)
+    loads = _ex2_unpack_scales(loads)
     blk = task % NB2
     a, picks, order = gathered
     p_smem, s_smem = a
@@ -3355,7 +3423,6 @@ def _ex2_tail_batch(
     w2s,
     stride_we,
     stride_se,
-    stride_slin,
     stride_snb,
     S: gl.constexpr,
     A: gl.constexpr,
@@ -3375,7 +3442,6 @@ def _ex2_tail_batch(
                 w2s,
                 stride_we,
                 stride_se,
-                stride_slin,
                 stride_snb,
             ),
         )
@@ -3392,7 +3458,6 @@ def _ex2_tail_batch(
                     w2s,
                     stride_we,
                     stride_se,
-                    stride_slin,
                     stride_snb,
                 ),
             )
@@ -3417,7 +3482,6 @@ def ex2_finish(
     w2s,
     stride_we,
     stride_se,
-    stride_slin,
     stride_snb,
     RANK: gl.constexpr,
     STAGE: gl.constexpr,
@@ -3477,7 +3541,6 @@ def ex2_finish(
                 w2s,
                 stride_we,
                 stride_se,
-                stride_slin,
                 stride_snb,
             ),
         )
@@ -3511,7 +3574,6 @@ def ex2_finish(
                     w2s,
                     stride_we,
                     stride_se,
-                    stride_slin,
                     stride_snb,
                 ),
             )
@@ -3526,7 +3588,7 @@ def ex2_finish(
             p_smem, s_smem = _ex2_gather_lane(mb, union, table[1], lane, S, False, 0)
         rz = _ex2_rz(mb, task)
         mb.stamp(STAGE, trace.READY)
-        # MFMA row r is row r (rows that did not pick the slot's expert are zero).
+        # Only rows that picked this expert publish their MFMA result.
         rows = ()
         for r in gl.static_range(R):
             rows += (r,)
@@ -3549,7 +3611,6 @@ def ex2_finish(
                         w2s,
                         stride_we,
                         stride_se,
-                        stride_slin,
                         stride_snb,
                     ),
                 )
@@ -3603,7 +3664,6 @@ def ex2_finish(
                     w2s,
                     stride_we,
                     stride_se,
-                    stride_slin,
                     stride_snb,
                     S,
                     A,

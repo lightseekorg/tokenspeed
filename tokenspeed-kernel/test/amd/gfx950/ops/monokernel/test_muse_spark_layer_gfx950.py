@@ -1707,11 +1707,10 @@ def test_graph_replays_match_eager_launches():
 # (rows, chain) of the launches of _widths_worker, back to back on one
 # scratch, the kinds of layer alternating: two requests' 16 rows, one's 8, one
 # decode row. The fixed regions (layer.FIXED) do not move with the rows, so
-# each launch finds ffz, ffzs and rz as the one before left them: every ffz
-# and rz word zero (each out or comb task zeroes the words it read), and the
-# sums of the last launch's rows still set in ffzs, until this launch's
-# comb1 zeroes them.
-_WIDTHS = ((16, 8), (8, 8), (16, 8), (1, 1), (16, 8))
+# each launch finds ffz, rz and cmbz zeroed by its predecessor. Consecutive
+# 16-row launches reuse both halves of cmbz before and after a width change.
+# The sums stay in ffzs until this launch's comb1 zeroes them.
+_WIDTHS = ((16, 8), (16, 8), (8, 8), (16, 8), (1, 1), (16, 8), (16, 8))
 # Launches of 2 to 8 rows (rz partials) that ex2 pads to a power of two, each
 # padding row then a row of a later launch of up to 8 rows; then 16 rows.
 _PAD_WIDTHS = ((3, 3), (6, 3), (5, 5), (8, 8), (6, 6), (8, 8), (7, 7), (8, 8), (16, 8))
@@ -1874,8 +1873,8 @@ def _widths_worker(
             assert torch.equal(got[i][1], want[i][1]), f"{name}: next input"
             for c in range(2):
                 assert torch.equal(chained_caches[i][c], alone_caches[i][c]), name
-        # The out tasks zeroed every ffz word they read (and, at 8 rows, every
-        # cmbz word), and the comb tasks of the launches of 2 to 8 rows every
+        # Out zeroed every ffz word it read and, at 8 and 16 rows, every
+        # cmbz word. The comb tasks of the launches of 2 to 8 rows zeroed every
         # rz word (no launch leaves a word of these sets, not even for the MFMA
         # rows that pad its rows to a power of two); the last launch's 16 rows
         # of ffzs hold the sums.
@@ -2188,7 +2187,7 @@ def test_every_layer_plan_places_the_fixed_regions_past_every_plans_rows(
     # Of rz: every source rank's BF16 pairs of the rank's 512 pooled columns
     # for each of the 8 routes; past ffzs, so no other fixed region moves.
     assert 2 * dict(layer.FIXED)["rz"] == layer.MAX_ROWS * WORLD * 8 * 512 // 2
-    # cmbz (8 rows' zero-sentinel cmb) comes past rz.
+    # cmbz (zero-sentinel cmb at 8 and 16 rows) comes past rz.
     assert [name for name, _ in layer.FIXED][-4:] == ["ffz", "ffzs", "rz", "cmbz"]
 
 
@@ -2438,7 +2437,7 @@ def test_peer_regions_split_into_rank_ordered_blocks_without_gaps(
 def test_out_tasks_read_the_sums_after_p_words_of_fixed_peer_regions(full: bool):
     """An out task reads its row's sums in ffzs after one spin on its ffz
     words, and only a p word there shows that the sums are this launch's:
-    an unpool task puts p after its poll of cmb (cmbz at 8 rows), which
+    an unpool task puts p after its poll of cmb (cmbz at 8 or 16 rows), which
     comes after the row's comb1 tasks zeroed the sums (moe_tail). tail2 puts
     alpha h' before comb1, so alpha h' proves nothing. So every lane of every
     out task's spin must hold a p word of the row whose sums it reads, in
@@ -2473,11 +2472,12 @@ def test_out_tasks_read_the_sums_after_p_words_of_fixed_peer_regions(full: bool)
             clears = {x: plan.stage(x).clears for x in names if plan.stage(x).clears}
             assert clears.pop("merge", ("part_zs",)) == ("part_zs",)
             comb2 = {"comb2": ("rz",)} if moe_experts.zs_partials(rows) else {}
-            cleared = ("ffz", "cmbz") if rows == 8 else ("ffz",)
+            # Out clears comb2's words after unpool has published all of the
+            # row's sums.
+            use_cmbz = rows in (8, 16)
+            cleared = ("ffz", "cmbz") if use_cmbz else ("ffz",)
             assert clears == comb2 | {"out": cleared}
-            # At 8 rows comb2 hands the sums to unpool in zero-sentinel words
-            # of the fixed peer region cmbz (moe_tail.zs_cmb).
-            cmb = "cmbz" if rows == 8 else "cmb"
+            cmb = "cmbz" if use_cmbz else "cmb"
             assert plan.stage("comb2").writes == (cmb,)
             assert cmb in plan.stage("unpool").reads
             writers = {
@@ -3136,14 +3136,24 @@ def test_launches_with_absent_ranks_reach_every_peer_segment(
                 )
 
 
-def test_the_packer_names_every_tensor_of_another_layout():
+@pytest.mark.parametrize("scales", ["past_a_word", "two_dims", "wider_elements"])
+def test_the_packer_names_every_tensor_of_another_layout(scales: str):
     """The regular path may hold the fused projection of every rank (rank
     major) and stores the router transposed; the packer reports each such
-    tensor instead of tiling the wrong rows."""
+    tensor instead of tiling the wrong rows. It also reports w2 scales that
+    ex2's word loads cannot read: a byte past a word, or not three
+    dimensions of bytes."""
     f32, bf16 = torch.float32, torch.bfloat16
     row = torch.empty(HIDDEN, dtype=f32)
     pooled = torch.empty(POOLED, dtype=f32)
-    experts = (torch.empty(256, 1),) * 4
+    small = torch.empty(256, 1)
+    s2 = {
+        "past_a_word": torch.empty(256 * 128 * 512 + 1, dtype=torch.uint8)[1:]
+        .view(256, 128, 512)
+        .mT,
+        "two_dims": torch.empty(256, 512, dtype=torch.uint8),
+        "wider_elements": torch.empty(256, 128, 512, dtype=torch.int32).mT,
+    }[scales]
     with pytest.raises(ValueError) as error:
         pack_layer(
             rank=0,
@@ -3156,7 +3166,7 @@ def test_the_packer_names_every_tensor_of_another_layout():
             router=torch.empty(256, HIDDEN, dtype=f32),
             router_bias=torch.empty(256, dtype=f32),
             pool=torch.empty(POOLED, HIDDEN, dtype=bf16),
-            experts=experts,
+            experts=(small, small, small, s2),
             pre_exp_gain=pooled,
             pen_gain=pooled,
             post=torch.empty(HIDDEN, POOLED, dtype=bf16),
@@ -3168,7 +3178,8 @@ def test_the_packer_names_every_tensor_of_another_layout():
     assert str(error.value) == (
         f"qkvg: expected torch.bfloat16 ({QKVG}, {HIDDEN}), got torch.bfloat16 "
         f"({WORLD * QKVG}, {HIDDEN}); router: expected torch.float32 ({HIDDEN}, "
-        f"256), got torch.float32 (256, {HIDDEN})"
+        f"256), got torch.float32 (256, {HIDDEN}); experts: w2 scales are not "
+        "word-aligned swizzled scales"
     )
 
 
@@ -3180,6 +3191,7 @@ def test_the_packer_refuses_experts_past_a_buffer_loads_offset():
     row = torch.empty(HIDDEN, dtype=f32)
     pooled = torch.empty(POOLED, dtype=f32)
     small = torch.empty(256, 1, dtype=u8, device="meta")
+    s2 = torch.empty(256, 128, 512, dtype=u8, device="meta").mT
     # 256 experts of 2^23 bytes end exactly at 2^31; one more byte is past it.
     at_bound = torch.empty(256, 1 << 23, dtype=u8, device="meta")
     past = torch.empty(256, (1 << 23) + 1, dtype=u8, device="meta")
@@ -3199,7 +3211,7 @@ def test_the_packer_refuses_experts_past_a_buffer_loads_offset():
                 router=torch.empty(256, HIDDEN, dtype=f32),
                 router_bias=torch.empty(256, dtype=f32),
                 pool=torch.empty(POOLED, HIDDEN, dtype=bf16, device="meta"),
-                experts=(w13, small, small, small),
+                experts=(w13, small, small, s2),
                 pre_exp_gain=pooled,
                 pen_gain=pooled,
                 post=torch.empty(HIDDEN, POOLED, dtype=bf16, device="meta"),
@@ -3213,7 +3225,7 @@ def test_the_packer_refuses_experts_past_a_buffer_loads_offset():
         return ""
 
     assert "w13 spans past 2^31 bytes" in refusal(past)
-    assert "w13" not in refusal(at_bound)
+    assert "experts" not in refusal(at_bound)
 
 
 def test_the_launcher_refuses_a_stuck_buffer_without_a_record_per_wave():
