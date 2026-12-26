@@ -1169,6 +1169,75 @@ def test_k_major_value_projection_row_count_does_not_recompile() -> None:
             run(rows)
 
 
+def test_value_projection_warmup_compiles_every_row_bucket() -> None:
+    """A startup prefill's gated value projection compiles every row bucket.
+
+    The startup forward projects more rows than any grouped decode config
+    (torch.bmm takes them), yet a short chunk or a mixed batch's extend rows
+    take the grouped decode GEMM at any row count while serving. Those rows
+    are sliced after other rows of the K3.1 buffers: attended latents
+    ``[T, 12, 512]``, the gate a column slice of the 3808-wide packed
+    projection, and the output rows. An odd row offset keeps every pointer
+    16-byte aligned, so the warmed binaries serve them."""
+    from tokenspeed_kernel.ops.attention.mla import mla_project_value
+
+    torch.manual_seed(0)
+    heads, latent, value, offset = 12, 512, 128, 3
+    total = offset + 128
+    attn = torch.randn((total, heads, latent), device="cuda", dtype=torch.bfloat16)
+    w_vc = (
+        torch.randn((heads, value, latent), device="cuda", dtype=torch.bfloat16) * 0.05
+    ).transpose(1, 2)
+    packed = torch.randn((total, 3808), device="cuda", dtype=torch.bfloat16)
+    gate = packed[:, 2112 : 2112 + heads * value]
+    out = torch.empty((total, heads * value), device="cuda", dtype=torch.bfloat16)
+
+    def project(start, rows):
+        rows_out = out[start : start + rows]
+        mla_project_value(
+            attn[start : start + rows],
+            w_vc,
+            gate=gate[start : start + rows],
+            out=rows_out,
+        )
+        return rows_out
+
+    def warm():
+        with kernel_warmup(enabled=True):
+            project(0, 100)
+
+    def run(rows):
+        got = project(offset, rows)
+        expected = torch.einsum(
+            "mhk,hkn->mhn", attn[offset : offset + rows].float(), w_vc.float()
+        ).flatten(1)
+        expected = expected.to(torch.bfloat16).float() * torch.sigmoid(
+            gate[offset : offset + rows].float()
+        )
+        torch.testing.assert_close(got.float(), expected, atol=1e-3, rtol=2**-6)
+
+    assert_warmup_covers(
+        (gluon_mm_a16w16_medium_gfx950,), warm, run, (1, 7, 16, 17, 31, 33, 64)
+    )
+
+
+def test_absorbed_query_bmm_warmup_compiles_every_row_bucket() -> None:
+    """A warm-up absorption at one row count compiles every bucket's binary."""
+    torch.manual_seed(0)
+    q_nope, w_kc_t, query = _absorbed_query_operands(64)
+
+    def absorb(rows):
+        bmm(q_nope[:, :rows], w_kc_t, out=query[:rows, :, :512].transpose(0, 1))
+
+    def warm():
+        with kernel_warmup(enabled=True):
+            absorb(2)
+
+    assert_warmup_covers(
+        (gluon_mm_a16w16_medium_gfx950,), warm, absorb, (1, 5, 16, 17, 33, 64)
+    )
+
+
 def test_grouped_decode_gemm_splitk_writes_strided_out() -> None:
     torch.manual_seed(0)
     m, g, n, k = 8, 2, 1024, 4096

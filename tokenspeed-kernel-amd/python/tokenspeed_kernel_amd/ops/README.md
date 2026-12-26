@@ -184,6 +184,15 @@ Qwen3.8-Flash-Next decode batches.
   GEMM's measured config has no split-K
   (`supports_gluon_mm_a16w16_column_shard_gfx950`), each column therefore
   equals the replicated GEMM's bitwise.
+- `launch_gluon_grouped_mm_a16w16_decode_gfx950` runs the decode kernel over
+  `G` independent `[N, K]` weights in one launch (MLA absorption and value
+  projection, DeepSeek V4.1 `wo_a`), with an optional sigmoid gate or
+  group-32 E4M3 output in the epilogue, for the `(G, N, K)` and M buckets of
+  `_GROUPED_DECODE_CONFIGS`. `compile_gluon_grouped_mm_a16w16_decode_gfx950`
+  compiles every bucket's binary for one operand layout without launching;
+  the registered grouped `bmm` and MLA value projection call it during
+  startup warmup, so a row count the startup forward did not run (a short
+  prefill chunk, a mixed batch's extend rows) compiles nothing while serving.
 - Other shapes retain the default PyTorch path. The small- and medium-M
   kernels remain available for direct use, but the package does not register
   them for automatic selection.
