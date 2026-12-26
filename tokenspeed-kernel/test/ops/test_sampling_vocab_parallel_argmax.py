@@ -110,3 +110,39 @@ def test_nan_rows_follow_the_argmax_of_the_gathered_row() -> None:
     actual = _sharded_argmax(logits, num_shards=2)
 
     torch.testing.assert_close(actual.long(), argmax(logits).long(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize(
+    "rows,shard_width",
+    [(1, 20480), (8, 20480), (48, 20480), (3, 131072), (300, 8192), (4, 1000)],
+)
+def test_selected_keys_match_the_argmax_and_packing(dtype, rows, shard_width) -> None:
+    """The family op's keys (one Gluon launch on gfx950) equal the argmax
+    followed by the packing, bit for bit, including ties, signed zeros and
+    NaN rows."""
+    from tokenspeed_kernel.ops.sampling import (
+        vocab_parallel_argmax_keys as selected_keys,
+    )
+
+    torch.manual_seed(rows)
+    logits = torch.randn(rows, shard_width, device="cuda").to(dtype)
+    logits[0, 7] = logits[0, shard_width - 2] = 50.0
+    if rows > 1:
+        logits[1].fill_(-1.0)
+        logits[1, 3] = -0.0
+        logits[1, shard_width - 1] = 0.0
+    if rows > 2:
+        logits[2].fill_(torch.nan)
+    offset = 5 * shard_width
+    expected = torch.empty(rows, dtype=torch.int64, device="cuda")
+    vocab_parallel_argmax_keys(logits, vocab_offset=offset, out=expected)
+    actual = torch.full_like(expected, 3)
+    selected_keys(logits, vocab_offset=offset, out=actual)
+    assert torch.equal(actual, expected)
+    # Strided rows take the same keys.
+    wide = torch.empty(rows, shard_width + 64, device="cuda", dtype=dtype)
+    wide[:, :shard_width] = logits
+    actual.fill_(3)
+    selected_keys(wide[:, :shard_width], vocab_offset=offset, out=actual)
+    assert torch.equal(actual, expected)

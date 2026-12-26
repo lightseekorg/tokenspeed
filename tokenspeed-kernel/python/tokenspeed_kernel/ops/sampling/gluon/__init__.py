@@ -34,6 +34,12 @@ try:
     from tokenspeed_kernel_amd.ops.gfx950.sampling.argmax import (
         launch_gluon_argmax_gfx950 as _argmax_gfx950_impl,
     )
+    from tokenspeed_kernel_amd.ops.gfx950.sampling.argmax import (
+        launch_gluon_vocab_parallel_argmax_keys_gfx950 as _vocab_parallel_argmax_keys_gfx950_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.sampling.argmax import (
+        supports_gluon_argmax_gfx950 as _supports_argmax_gfx950,
+    )
     from tokenspeed_kernel_amd.ops.gfx950.sampling.eagle4_candidate import (
         launch_gluon_eagle4_candidate_tail_gfx950 as _eagle4_candidate_tail_gfx950_impl,
     )
@@ -49,6 +55,8 @@ except ImportError as exc:
     _IMPORT_ERROR_MESSAGE = str(exc)
     _argmax_gfx950_impl = None
     _argmax_gfx1250_impl = None
+    _vocab_parallel_argmax_keys_gfx950_impl = None
+    _supports_argmax_gfx950 = None
     _eagle4_candidate_tail_gfx950_impl = None
     _eagle4_shard_topk_gfx950_impl = None
 else:
@@ -155,6 +163,38 @@ if _IMPORT_ERROR_MESSAGE is None:
             topk_tokens,
         )
 
+    @register_kernel(
+        "sampling",
+        "vocab_parallel_argmax_keys",
+        name="gluon_vocab_parallel_argmax_keys_gfx950",
+        solution="gluon",
+        capability=_GFX950,
+        signatures=format_signatures(
+            "logits", "dense", {torch.float16, torch.bfloat16, torch.float32}
+        ),
+        priority=Priority.SPECIALIZED,
+    )
+    def gluon_vocab_parallel_argmax_keys_gfx950(
+        logits: torch.Tensor, *, vocab_offset: int, out: torch.Tensor
+    ) -> torch.Tensor:
+        """The Gluon argmax storing each row's key, in one launch; shards the
+        Gluon argmax does not take (fewer than 4096 columns) run the argmax
+        and the key packing."""
+        if not _supports_argmax_gfx950(logits):
+            from tokenspeed_kernel.ops.sampling.triton.vocab_parallel_argmax import (
+                vocab_parallel_argmax_keys,
+            )
+
+            return vocab_parallel_argmax_keys(
+                logits, vocab_offset=vocab_offset, out=out
+            )
+        return _vocab_parallel_argmax_keys_gfx950_impl(
+            logits,
+            vocab_offset=vocab_offset,
+            out=out,
+            warm_variants=is_warming_up(),
+        )
+
 else:
 
     def gluon_argmax_gfx950(
@@ -197,10 +237,19 @@ else:
             f"{_IMPORT_ERROR_MESSAGE}"
         )
 
+    def gluon_vocab_parallel_argmax_keys_gfx950(
+        logits: torch.Tensor, *, vocab_offset: int, out: torch.Tensor
+    ) -> torch.Tensor:
+        raise ImportError(
+            "gluon_vocab_parallel_argmax_keys_gfx950 requires tokenspeed-kernel-amd: "
+            f"{_IMPORT_ERROR_MESSAGE}"
+        )
+
 
 __all__ = [
     "gluon_argmax_gfx950",
     "gluon_argmax_gfx1250",
     "gluon_eagle4_candidate_tail_gfx950",
     "gluon_eagle4_shard_topk_gfx950",
+    "gluon_vocab_parallel_argmax_keys_gfx950",
 ]

@@ -36,6 +36,7 @@ from tokenspeed_kernel.ops.communication.triton import (
 )
 from tokenspeed_kernel.ops.gemm import mm as kernel_mm
 from tokenspeed_kernel.ops.sampling import argmax as sampling_argmax
+from tokenspeed_kernel.ops.sampling import vocab_parallel_argmax_keys
 from tokenspeed_kernel.ops.sampling.cute_dsl import (
     DistArgmaxState,
     distributed_argmax,
@@ -49,7 +50,6 @@ from tokenspeed_kernel.ops.sampling.cute_dsl import (
 )
 from tokenspeed_kernel.ops.sampling.triton.vocab_parallel_argmax import (
     argmax_key_index,
-    vocab_parallel_argmax_keys,
 )
 from tokenspeed_kernel.platform import current_platform
 from torch import nn

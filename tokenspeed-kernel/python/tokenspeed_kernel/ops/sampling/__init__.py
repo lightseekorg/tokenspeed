@@ -66,6 +66,7 @@ __all__ = [
     "SELECTED_LOGPROBS_BLOCK",
     "apply_vocab_mask",
     "argmax",
+    "vocab_parallel_argmax_keys",
     "dspark_markov_sample_workspace",
     "dspark_markov_softmax",
     "dspark_probs_scatter_and_sample",
@@ -266,6 +267,40 @@ def argmax(
 # The CUDA shard top-k's widest launch: 8-CTA clusters of 1024 threads x 32
 # elements.
 _EAGLE4_MAX_SHARD_VOCAB = 8 * 1024 * 32
+
+
+def vocab_parallel_argmax_keys(
+    logits: _torch.Tensor, *, vocab_offset: int, out: _torch.Tensor
+) -> _torch.Tensor:
+    """Pack each row's argmax over a vocabulary shard into an all-reduce-MAX-able key.
+
+    The int64 MAX of every shard's keys orders like ``(value, -global
+    index)``: the largest value, ties toward the lowest index. Rows that are
+    NaN on the shard key below every value.
+
+    Args:
+        logits: This rank's ``[M, V_shard]`` logits shard; rows may be strided,
+            columns contiguous.
+        vocab_offset: Global vocabulary index of the shard's first column.
+        out: ``[M]`` int64 destination for the keys.
+
+    Returns:
+        ``out``. Reduce it with MAX across the vocabulary-parallel group, then
+        decode with ``argmax_key_index``.
+    """
+    if logits.dim() != 2 or logits.stride(1) != 1:
+        raise ValueError("logits must be a 2D tensor with unit column stride")
+    if out.shape != (logits.shape[0],) or out.dtype != _torch.int64:
+        raise ValueError("out must be an int64 tensor with one key per row")
+    if vocab_offset < 0 or vocab_offset + logits.shape[1] > 0xFFFFFFFF:
+        raise ValueError("global vocabulary indices must fit in 32 bits")
+    if logits.shape[0] == 0:
+        return out
+    return select_kernel(
+        "sampling",
+        "vocab_parallel_argmax_keys",
+        format_signature(logits=dense_tensor_format(logits.dtype)),
+    )(logits, vocab_offset=vocab_offset, out=out)
 
 
 def eagle4_candidate_supports(
@@ -917,5 +952,6 @@ import tokenspeed_kernel.ops.sampling.triton.packed_chain  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.synthetic  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.verify_coins  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.vocab_logprobs  # noqa: E402,F401
+import tokenspeed_kernel.ops.sampling.triton.vocab_parallel_argmax  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.vocab_shard_draft  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.vocab_topk  # noqa: E402,F401

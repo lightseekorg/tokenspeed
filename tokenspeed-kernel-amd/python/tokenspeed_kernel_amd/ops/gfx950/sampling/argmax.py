@@ -30,6 +30,8 @@ from tokenspeed_kernel_amd._triton import gl, gluon, triton
 
 __all__ = [
     "launch_gluon_argmax_gfx950",
+    "launch_gluon_vocab_parallel_argmax_keys_gfx950",
+    "supports_gluon_argmax_gfx950",
 ]
 
 cdna4 = gl.amd.cdna4
@@ -51,6 +53,26 @@ def _argmax_combine(value1, index1, value2, index2):
 @gluon.jit
 def _normalize_argmax_sentinel(value, index):
     return gl.where((index == _INT32_MAX) | (value != value), -1, index)
+
+
+@gluon.jit
+def _store_argmax(out, row, out_stride, best_val, best_idx, vocab_offset, KEYS):
+    """Store a row's index, or with ``KEYS`` its vocab-parallel argmax key:
+    the ordered bits of its value above ``0xFFFFFFFF - (index +
+    vocab_offset)``, so int64 MAX over shards picks the largest value and the
+    lowest global index (``vocab_parallel_argmax_keys``); ``INT64_MIN`` for a
+    row without a non-NaN value."""
+    best_idx = _normalize_argmax_sentinel(best_val, best_idx)
+    if KEYS:
+        bits = best_val.to(gl.int32, bitcast=True)
+        bits = gl.where(best_val == 0.0, 0, bits)
+        ordered = gl.where(bits < 0, bits ^ 0x7FFFFFFF, bits).to(gl.int64)
+        index = best_idx.to(gl.int64) + vocab_offset
+        key = (ordered << 32) | (0xFFFFFFFF - index)
+        key = gl.where(best_idx < 0, -0x7FFFFFFFFFFFFFFF - 1, key)
+        gl.store(out + row * out_stride, key)
+    else:
+        gl.store(out + row * out_stride, best_idx.to(out.dtype.element_ty))
 
 
 @gluon.constexpr_function
@@ -95,7 +117,7 @@ def _argmax_fixed_block_size_tile(
     return gl.reduce((vals, indices), axis=0, combine_fn=_argmax_combine)
 
 
-@gluon.jit
+@gluon.jit(do_not_specialize=("vocab_offset",))
 def gluon_argmax_gfx950(
     logits,
     out,
@@ -104,6 +126,8 @@ def gluon_argmax_gfx950(
     N: gl.constexpr,
     BLOCK: gl.constexpr,
     LOAD_ELEMS: gl.constexpr,
+    vocab_offset,
+    KEYS: gl.constexpr,
 ):
     row = gl.program_id(0)
     row_logits = _argmax_row_logits(logits, row, stride_m)
@@ -116,11 +140,10 @@ def gluon_argmax_gfx950(
         )
         best_val, best_idx = _argmax_combine(best_val, best_idx, tile_val, tile_idx)
 
-    best_idx = _normalize_argmax_sentinel(best_val, best_idx)
-    gl.store(out + row * out_stride, best_idx.to(out.dtype.element_ty))
+    _store_argmax(out, row, out_stride, best_val, best_idx, vocab_offset, KEYS)
 
 
-@gluon.jit
+@gluon.jit(do_not_specialize=("vocab_offset",))
 def gluon_argmax_split_fixed_block_gfx950(
     logits,
     partial_values,
@@ -134,6 +157,8 @@ def gluon_argmax_split_fixed_block_gfx950(
     BLOCK: gl.constexpr,
     REDUCE_BLOCK: gl.constexpr,
     LOAD_ELEMS: gl.constexpr,
+    vocab_offset,
+    KEYS: gl.constexpr,
 ):
     row = gl.program_id(0)
     split = gl.program_id(1)
@@ -161,8 +186,7 @@ def gluon_argmax_split_fixed_block_gfx950(
         best_val, best_idx = gl.reduce(
             (vals, indices), axis=0, combine_fn=_argmax_combine
         )
-        best_idx = _normalize_argmax_sentinel(best_val, best_idx)
-        gl.store(out + row * out_stride, best_idx.to(out.dtype.element_ty))
+        _store_argmax(out, row, out_stride, best_val, best_idx, vocab_offset, KEYS)
         gl.store(counters + row, 0)
 
 
@@ -193,7 +217,7 @@ def _argmax_fixed_split_count_tile(
     return gl.reduce((vals, indices), axis=0, combine_fn=_argmax_combine)
 
 
-@gluon.jit
+@gluon.jit(do_not_specialize=("vocab_offset",))
 def gluon_argmax_split_fixed_count_gfx950(
     logits,
     partial_values,
@@ -208,6 +232,8 @@ def gluon_argmax_split_fixed_count_gfx950(
     NUM_SPLITS: gl.constexpr,
     REDUCE_BLOCK: gl.constexpr,
     LOAD_ELEMS: gl.constexpr,
+    vocab_offset,
+    KEYS: gl.constexpr,
 ):
     row = gl.program_id(0)
     split = gl.program_id(1)
@@ -232,8 +258,7 @@ def gluon_argmax_split_fixed_count_gfx950(
         best_val, best_idx = gl.reduce(
             (vals, indices), axis=0, combine_fn=_argmax_combine
         )
-        best_idx = _normalize_argmax_sentinel(best_val, best_idx)
-        gl.store(out + row * out_stride, best_idx.to(out.dtype.element_ty))
+        _store_argmax(out, row, out_stride, best_val, best_idx, vocab_offset, KEYS)
         gl.store(counters + row, 0)
 
 
@@ -260,6 +285,12 @@ def _argmax_torch_fallback(
         out.copy_(result)
         return out
     return result
+
+
+def supports_gluon_argmax_gfx950(logits: torch.Tensor) -> bool:
+    """Whether the Gluon kernels take ``logits`` (FP16/BF16/FP32 ``[M, N]``
+    on the GPU, unit column stride, ``N >= 4096``)."""
+    return _supports_gluon(logits)
 
 
 def _supports_gluon(logits: torch.Tensor) -> bool:
@@ -396,6 +427,7 @@ def _argmax_launch(
     out: torch.Tensor,
     rows: int,
     scratch: tuple[torch.Tensor, ...],
+    vocab_offset: int | None,
 ) -> _ArgmaxLaunch:
     """Return the kernel, grid and launch arguments of ``rows`` rows.
 
@@ -404,8 +436,9 @@ def _argmax_launch(
             the kernel and its compile-time values. A launch needs
             ``M >= rows``. A compile-only warmup reads no row, so its
             ``rows`` may exceed ``M``.
-        out: INT32 or INT64 destination of the row indices. Its dtype and
-            stride are compile-time values of the kernel.
+        out: INT32 or INT64 destination of the row indices, or with
+            ``vocab_offset`` INT64 of the rows' keys. Its dtype and stride are
+            compile-time values of the kernel.
         rows: Row count of the launch. It selects the kernel and its tile.
         scratch: Empty when ``_split_count(rows, N)`` is None, which is the
             one-program-per-row kernel. Otherwise the split kernels' three
@@ -413,6 +446,8 @@ def _argmax_launch(
             INT32 partial indices ``[rows, splits]`` and the zero-filled
             INT32 per-row counter ``[rows]``. The kernels count the finished
             programs of a row in it and restore the zeros.
+        vocab_offset: None for indices; otherwise the global index of
+            column 0, and the launch writes vocab-parallel argmax keys.
 
     Returns:
         The Gluon kernel, its launch grid, its tensor arguments and its
@@ -426,6 +461,8 @@ def _argmax_launch(
         out_stride=out.stride(0),
         N=N,
         LOAD_ELEMS=load_elems,
+        vocab_offset=0 if vocab_offset is None else vocab_offset,
+        KEYS=vocab_offset is not None,
         num_warps=config.num_warps,
     )
     if config.fixed_split_count is not None:
@@ -494,7 +531,7 @@ def _warm_argmax_variants(logits: torch.Tensor, out_stride: int) -> None:
                 out = torch.empty_strided(
                     (rows,), (stride,), dtype=dtype, device=logits.device
                 )
-                launch = _argmax_launch(logits, out, rows, scratch)
+                launch = _argmax_launch(logits, out, rows, scratch, None)
                 launch.kernel.warmup(
                     *launch.args, **launch.kwargs, grid=(1,)
                 )._init_handles()
@@ -539,6 +576,74 @@ def launch_gluon_argmax_gfx950(
         _warm_argmax_variants(logits, out.stride(0))
     splits = _split_count(M, N)
     scratch = () if splits is None else _get_atomic_scratch(M, splits, logits.device)
-    launch = _argmax_launch(logits, out, M, scratch)
+    launch = _argmax_launch(logits, out, M, scratch, None)
+    launch.kernel[launch.grid](*launch.args, **launch.kwargs)
+    return out
+
+
+def _warm_vocab_parallel_argmax_keys_variants(
+    logits: torch.Tensor, vocab_offset: int
+) -> None:
+    """Compile the key launch of every row tier for ``logits``, as
+    :func:`_warm_argmax_variants` does for the indices (contiguous INT64 keys)."""
+    for rows in _SELECT_TIER_ROWS:
+        splits = _split_count(rows, logits.shape[1])
+        scratch = (
+            ()
+            if splits is None
+            else (
+                torch.empty((rows, splits), dtype=torch.float32, device=logits.device),
+                torch.empty((rows, splits), dtype=torch.int32, device=logits.device),
+                torch.empty((rows,), dtype=torch.int32, device=logits.device),
+            )
+        )
+        out = torch.empty((rows,), dtype=torch.int64, device=logits.device)
+        launch = _argmax_launch(logits, out, rows, scratch, vocab_offset)
+        launch.kernel.warmup(*launch.args, **launch.kwargs, grid=(1,))._init_handles()
+
+
+def launch_gluon_vocab_parallel_argmax_keys_gfx950(
+    logits: torch.Tensor,
+    *,
+    vocab_offset: int,
+    out: torch.Tensor,
+    warm_variants: bool,
+) -> torch.Tensor:
+    """Each row's vocab-parallel argmax key of a vocabulary shard, in one launch.
+
+    The argmax of :func:`launch_gluon_argmax_gfx950` packed as
+    ``vocab_parallel_argmax_keys`` packs it: int64 MAX over every shard's
+    keys picks the largest value, then the lowest global index.
+
+    Args:
+        logits: Logits ``[M, N]`` of the shard: FP16, BF16 or FP32 rows with
+            unit column stride and ``N >= 4096``.
+        vocab_offset: Global index of column 0.
+        out: Contiguous INT64 destination ``[M]``.
+        warm_variants: Also compile, without launching, the launch of every
+            other row tier.
+
+    Returns:
+        ``out``.
+    """
+    if not _supports_gluon(logits):
+        raise ValueError(
+            "argmax keys take FP16/BF16/FP32 [M, N >= 4096] logits with unit "
+            "column stride"
+        )
+    if out.shape != (logits.shape[0],) or out.dtype != torch.int64:
+        raise ValueError("argmax keys must be int64 [M]")
+    M, N = logits.shape
+    if not 0 <= vocab_offset <= 0xFFFFFFFF - N:
+        raise ValueError("global vocabulary indices must fit in 32 bits")
+    if out.stride(0) != 1:
+        raise ValueError("argmax keys must be contiguous")
+    if M == 0:
+        return out
+    if warm_variants:
+        _warm_vocab_parallel_argmax_keys_variants(logits, vocab_offset)
+    splits = _split_count(M, N)
+    scratch = () if splits is None else _get_atomic_scratch(M, splits, logits.device)
+    launch = _argmax_launch(logits, out, M, scratch, vocab_offset)
     launch.kernel[launch.grid](*launch.args, **launch.kwargs)
     return out

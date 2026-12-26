@@ -4025,6 +4025,15 @@ with per-lane candidate updates and reducing across lanes once per row. The
 kernel masks TDM's zero padding before comparison. Tile sizes account for
 element size and batch size to limit shared-memory usage.
 
+On gfx950 `tokenspeed_kernel.ops.sampling.vocab_parallel_argmax_keys` selects
+`gluon_vocab_parallel_argmax_keys_gfx950`: the same kernels, whose final store
+packs each row's result into the vocab-parallel argmax key (the ordered bits of
+the value above `0xFFFFFFFF` minus the global index; `INT64_MIN` for a row
+without a non-NaN value) instead of a separate packing launch. The keys equal
+the portable argmax plus packing bit for bit; shards narrower than 4096 columns
+take that portable pair. The global offset is a runtime argument, and warmup
+compiles every row tier of the key launch.
+
 ### EAGLE-4 candidate head
 
 `tokenspeed_kernel.ops.sampling.eagle4_shard_topk` and

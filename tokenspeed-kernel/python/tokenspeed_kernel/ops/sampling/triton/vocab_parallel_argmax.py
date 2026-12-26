@@ -35,6 +35,8 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.sampling import argmax
+from tokenspeed_kernel.registry import Priority, register_kernel
+from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 _LOW_WORD = 0xFFFFFFFF
 
@@ -172,6 +174,24 @@ def vocab_parallel_argmax_keys(
         logits, logits.stride(0), local_index, out, vocab_offset
     )
     return out
+
+
+@register_kernel(
+    "sampling",
+    "vocab_parallel_argmax_keys",
+    name="triton_vocab_parallel_argmax_keys",
+    solution="triton",
+    priority=Priority.PORTABLE,
+    signatures=frozenset(
+        format_signature(logits=dense_tensor_format(dtype))
+        for dtype in (torch.float16, torch.bfloat16, torch.float32)
+    ),
+)
+def triton_vocab_parallel_argmax_keys(
+    logits: torch.Tensor, *, vocab_offset: int, out: torch.Tensor
+) -> torch.Tensor:
+    """The shard's argmax, then one launch packing its keys."""
+    return vocab_parallel_argmax_keys(logits, vocab_offset=vocab_offset, out=out)
 
 
 def argmax_key_index(keys: torch.Tensor, *, out: torch.Tensor) -> torch.Tensor:
