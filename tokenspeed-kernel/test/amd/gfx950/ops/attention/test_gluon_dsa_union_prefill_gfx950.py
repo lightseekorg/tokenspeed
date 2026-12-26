@@ -321,6 +321,21 @@ def test_union_prefill_does_not_recompile_across_token_counts() -> None:
             _launch(q[:tokens], kv, sel[:tokens], lens[:tokens])
 
 
+def test_union_build_does_not_recompile_across_length_offsets() -> None:
+    _, _, sel, lens = _case(16, 16, 2048, seed=13)
+    expected, expected_lens = union_prefill.build_union_selection(sel, lens, rows=2)
+    with assert_no_triton_compile(union_prefill.gluon_dsa_prefill_union_build_gfx950):
+        for first in (1, 2, 3):
+            shifted = torch.zeros(first + 16, device="cuda", dtype=torch.int32)[first:]
+            shifted.copy_(lens)
+            entries, union_lens = union_prefill.build_union_selection(
+                sel, shifted, rows=2
+            )
+            assert torch.equal(union_lens, expected_lens)
+            for group, length in enumerate(expected_lens.tolist()):
+                assert torch.equal(entries[group, :length], expected[group, :length])
+
+
 def test_registry_serves_selection_order_only() -> None:
     traits = {
         "q_len": 1,

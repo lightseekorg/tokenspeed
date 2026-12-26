@@ -43,8 +43,12 @@ def virtual_block_to_local(block, DEGREE: tl.constexpr, RANK: tl.constexpr):
     return tl.where(owned, local, 0), owned
 
 
-# The slot count follows the batch; unspecialized so every count shares one binary.
-@triton.jit(do_not_specialize=["count"])
+# The slot count and the source slice's offset follow the batch; unspecialized
+# so every batch shares one binary.
+@triton.jit(
+    do_not_specialize=["count"],
+    do_not_specialize_on_alignment=["source"],
+)
 def _translate_virtual_slots(
     source,
     destination,
