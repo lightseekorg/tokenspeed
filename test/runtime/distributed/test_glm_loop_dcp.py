@@ -49,6 +49,7 @@ from ci_system.ci_register import register_cuda_ci
 register_cuda_ci(est_time=120, suite="runtime-2gpu", exclusive_group="process-groups")
 
 _HIDDEN, _WINDOW, _TOPK, _WIDTH, _CONTEXT = 256, 128, 512, 4, 2048
+_BLOCK = 64  # cache slots of a block; no request owns block 0
 _PROMPTS = (40, 100, 700, 1200)
 # BF16 partials merged over the group against one BF16 pass over the history.
 _FRACTION = 1e-2
@@ -315,6 +316,8 @@ def _rounds():
 @torch.no_grad()
 def _run(stack) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
     """Both visits' live output rows in every round."""
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.layers.attention.dcp.placement import resolve_cache_slots
     from tokenspeed.runtime.models.glm_loop import _loop_window
 
     attention, comm, router, pool = stack
@@ -330,26 +333,54 @@ def _run(stack) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
             generator=generator,
         )
         positions = positions.repeat(3, 1)
-        first = attention(positions, first_input, ctx, comm).clone()
-        topk = router.sparse_topk
-        window = _loop_window(
-            ctx, len(first_input), topk.prefill, attention.loop_attn[0], _WINDOW
-        )
-        repeat = attention.forward_repeat(
-            positions, repeat_input, ctx, comm, 0, topk.prefill, topk.decode, window
-        )
-        outputs[name] = first[:live], repeat[:live].clone()
+        runs = []
+        # The model hands its layers RoPE rows gathered once for all visits. A
+        # visit that gathers its own rows returns and writes the same bits.
+        for rows in (positions, attention.layer_positions(positions, ctx)):
+            first = attention(rows, first_input, ctx, comm).clone()
+            topk = router.sparse_topk
+            window = _loop_window(
+                ctx, len(first_input), topk.prefill, attention.loop_attn[0], _WINDOW
+            )
+            repeat = attention.forward_repeat(
+                rows, repeat_input, ctx, comm, 0, topk.prefill, topk.decode, window
+            )
+            caches = (
+                pool.get_key_buffer(0),
+                pool.get_index_k_buffer(0),
+                pool.get_key_buffer(attention.loop_attn[0].layer_id),
+            )
+            # Padding rows all write slot 0, in no fixed order: leave block 0 out.
+            written = [cache.view(torch.uint8)[_BLOCK:].clone() for cache in caches]
+            runs.append((first[:live], repeat[:live].clone(), *written))
+        modes = [ForwardMode.EXTEND] * bool(extends)
+        modes += [ForwardMode.DECODE] * bool(decodes)
+        compared = 0
+        for layer in (attention.attn_mqa, attention.loop_attn[0]):
+            slots = torch.cat([router.write_locations(layer, m) for m in modes])
+            slots, owned = resolve_cache_slots(
+                slots[:live], router.cache_placement(layer)
+            )
+            slots = slots if owned is None else slots[owned]
+            assert (slots >= _BLOCK).all()
+            compared += len(slots)
+        assert compared
+        assert all(torch.equal(*pair) for pair in zip(*runs, strict=True)), name
+        outputs[name] = runs[-1][:2]
     return outputs
 
 
-def _check_value_weight(attention) -> None:
-    """The group's value tail asks for weights of its own width only, so GLM's
-    256-wide ones are not gathered."""
+def _check_prepared_exchange(stack, expected) -> None:
+    """Prepared as the engine prepares it, the group's value tail asks for
+    weights of its own width only, so GLM's 256-wide ones are not gathered, and
+    the one-launch merge serves both visits' decode partials with the bits of
+    the record exchange."""
     from tokenspeed.runtime.distributed.process_group_manager import (
         process_group_manager,
     )
     from tokenspeed.runtime.layers.attention.dcp import comm
 
+    attention = stack[0]
     group = tuple(range(dist.get_world_size()))
     process_group_manager.register_process_group(
         "gloo", group, dist.new_group(backend="gloo")
@@ -358,6 +389,7 @@ def _check_value_weight(attention) -> None:
         group,
         600,
         value_heads=attention.num_local_heads,
+        merge_shape=comm.partials_merge_shape([attention], torch.bfloat16),
         decode_rows=8 * _WIDTH,
         float_words=False,
         pull_bytes=0,
@@ -368,15 +400,27 @@ def _check_value_weight(attention) -> None:
     assert not comm.takes_group_value_weight(group, weight)
     assert comm.takes_group_value_weight(group, weight[:, :, :128])
 
+    merge = comm._PARTIALS_MERGES[group]
+    outputs = _run(stack)
+    for name, visits in expected.items():
+        for visit, (got, want) in enumerate(zip(outputs[name], visits)):
+            assert torch.equal(got, want), (name, visit)
+    torch.cuda.synchronize()
+    calls = int(merge.peers.bytes[: 4 * len(group)].view(torch.int32)[dist.get_rank()])
+    # Three rounds decode, at both visits, with and without rows gathered once;
+    # the prefills gather their history.
+    assert calls == 3 * 2 * 2, calls
+
 
 def _case(rank: int, directory: str) -> None:
     from tokenspeed_kernel.platform import current_platform
 
     world_size = dist.get_world_size()
-    stack = _stack(directory, rank, world_size, world_size)
-    sharded = _run(stack)
+    sharded = _run(_stack(directory, rank, world_size, world_size))
     if world_size == 8 and current_platform().is_cdna4:
-        _check_value_weight(stack[0])
+        _check_prepared_exchange(
+            _stack(directory, rank, world_size, world_size), sharded
+        )
     whole = _run(_stack(directory, rank, world_size, 1))
     for name, visits in whole.items():
         for visit, (got, expected) in enumerate(zip(sharded[name], visits)):

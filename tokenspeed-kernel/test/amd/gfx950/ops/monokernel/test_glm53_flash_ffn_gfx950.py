@@ -21,9 +21,10 @@
 """The GLM-5.3-Flash FFN launch across four ranks against the regular path's
 gfx950 kernels: the Iris all-reduce's fold and mHC post, the decode mHC
 pre-mapping, the fused router and sigmoid-bias top 8, the A4W4 MoE with the
-fused MXFP4 shared expert, the MoE all-reduce's fold and post, and a tail
-launch's next attention input; also that every row of a launch equals a
-one-row launch of it, bit for bit, and that launches after the first compile
+fused MXFP4 shared expert (a dense layer's: the block-FP8 GEMMs and the
+clamped SwiGLU), the FFN all-reduce's fold and post, and a tail launch's
+next attention input; also that every row of a launch equals a one-row
+launch of it, bit for bit, and that launches after the first compile
 nothing."""
 
 from __future__ import annotations
@@ -40,6 +41,7 @@ from utils import assert_no_triton_compile, is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
+from tokenspeed_kernel.ops.activation import silu_and_mul  # noqa: E402
 from tokenspeed_kernel.ops.attention.kpool import kpool_decode_append  # noqa: E402
 from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
     IrisGroup,
@@ -48,8 +50,13 @@ from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
 from tokenspeed_kernel.ops.communication.triton import (  # noqa: E402
     rank_ordered_fold,
 )
+from tokenspeed_kernel.ops.gemm import mm, mm_activation_scale_layout  # noqa: E402
 from tokenspeed_kernel.ops.layernorm.triton import (  # noqa: E402
     rmsnorm_fused_parallel,
+)
+from tokenspeed_kernel.ops.quantization import (  # noqa: E402
+    quantize_fp8,
+    silu_and_mul_quantize_fp8_group128,
 )
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (  # noqa: E402
     launch_gluon_gemv_a16w16_gfx950,
@@ -76,6 +83,7 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.router_sigmoid_topk import (  # noqa: 
     launch_gluon_router_sigmoid_bias_topk_gfx950,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm53_flash import (  # noqa: E402
+    dense,
     dsa,
     layer,
     seam,
@@ -94,6 +102,11 @@ EXPERTS = 288
 H = FLASH_TP4.hidden
 I = FLASH_TP4.inter
 EPS = (1e-5, 1e-6, 1e-5, 1e-5, 1e-6)
+# A dense layer's MLP a rank holds (intermediate 12288 at TP4), and the rows
+# from which the regular path's producers quantize its projections' inputs
+# (the runtime's takes_group_fp8_rows).
+DENSE_I = 12288 // WORLD
+FP8_ROWS = tuple(range(8, dense.MAX_ROWS + 1))
 
 
 class _Bank(torch.nn.Module):
@@ -171,8 +184,9 @@ def _partial(rows, launch, rank, device, same):
     return part.to(device)
 
 
-def _moe_partial(scratch, plan, parity, row, source):
-    """Rank ``source``'s MoE partial of row ``row`` in this rank's copy
+def _ffn_partial(scratch, plan, parity, row, source):
+    """Rank ``source``'s FFN partial (a MoE layer's or a dense layer's) of
+    row ``row`` in this rank's copy
     ``parity`` of ``mpart``, where every rank puts its tagged pairs up to
     ``PAIR_ROWS`` rows. (Past them the joins zero the partials' zero-sentinel
     words once they read them, and ``res''`` checks the fold.)"""
@@ -185,9 +199,16 @@ def _moe_partial(scratch, plan, parity, row, source):
 
 
 def _mpz_words(scratch, plan):
-    """This rank's copy of ``mpz``, the MoE partials' zero-sentinel words."""
+    """This rank's copy of ``mpz``, the FFN partials' zero-sentinel words."""
     pairs = dict(seam.fixed(H))["mpz"]
     return scratch[plan.offset("mpz") : plan.offset("mpz") + pairs]
+
+
+def _assert_mpz_clean(scratch, plan, what):
+    """The joins zeroed every FFN partial word they read: the next launch's
+    combine or ddn stores into a zeroed copy."""
+    left = int(torch.count_nonzero(_mpz_words(scratch, plan)))
+    assert left == 0, f"{what} left {left} FFN partial words in mpz"
 
 
 def _read_routes(outs, scratch, plan, rows):
@@ -217,9 +238,11 @@ def _launch(
     shared,
     tail,
     dsa_args=None,
+    dense_w=None,
 ):
     """One launch; returns its outputs and workspaces. ``dsa_args``: a DSA
-    tail's ``(dsa_ops, dsa_scalars)``."""
+    tail's ``(dsa_ops, dsa_scalars)``; ``dense_w``: a dense layer's MLP
+    weights (``routed`` and ``shared`` None)."""
     device = part.device
     res, post, comb, fn, scale, base, norm = common[:7]
     fn2, scale2, base2, norm2, gate_w, bias = common[7:]
@@ -244,6 +267,16 @@ def _launch(
         x8s=torch.zeros(rows, H // 128, **f32),
     )
     o = outs
+    if dense_w is not None:
+        # The entry's codes and the SwiGLU rows.
+        o["xq"] = torch.zeros(rows, H, dtype=torch.float8_e4m3fn, device=device)
+        o["xs"] = torch.zeros(rows, H // 128, **f32)
+        o["act"] = torch.zeros(rows, DENSE_I, dtype=torch.bfloat16, device=device)
+        expert_ops = (part,) * 12
+        dense_ops = (*dense_w, o["act"])
+    else:
+        expert_ops = (*routed, *shared, o["iq"], o["is_"], o["route"], queue)
+        dense_ops = (part,) * 5
     layer.launch_gluon_glm53_flash_ffn_gfx950(
         plan,
         scratch=scratch,
@@ -266,7 +299,8 @@ def _launch(
             o["xs"],
         ),
         router_ops=(gate_w, bias),
-        expert_ops=(*routed, *shared, o["iq"], o["is_"], o["route"], queue),
+        expert_ops=expert_ops,
+        dense_ops=dense_ops,
         join_ops=(o["res_out"], fn2),
         tail_ops=(
             o["res_out"],
@@ -367,7 +401,7 @@ def _check(rank, k, rows, tail, common, parts, outs, scratch, plan, experts):
         moe.append(want)
         if rows <= seam.PAIR_ROWS:
             got = torch.stack(
-                [_moe_partial(scratch, plan, k % 2, row, r) for row in range(rows)]
+                [_ffn_partial(scratch, plan, k % 2, row, r) for row in range(rows)]
             )
             _assert_equal(got, want, f"launch {k}: rank {r}'s MoE partial")
     m = rank_ordered_fold(torch.stack(moe), torch.empty_like(x))
@@ -422,8 +456,8 @@ def _worker(rank, port, rows, tail, same):
         experts = [_experts(r, device) for r in range(WORLD)]
         ctx = get_or_create_context(heap_size=1 << 30)
         group = IrisGroup(ctx, dist.group.WORLD, rank, device)
-        plan = layer.ffn_plan(FLASH_TP4, rows, tail, None)
-        one = layer.ffn_plan(FLASH_TP4, 1, tail, None)
+        plan = layer.ffn_plan(FLASH_TP4, rows, tail, None, None)
+        one = layer.ffn_plan(FLASH_TP4, 1, tail, None, None)
         scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
         # The expert tasks' ticket counter: every launch leaves it at 0.
         queue = torch.zeros(1, dtype=torch.int32, device=device)
@@ -466,11 +500,7 @@ def _worker(rank, port, rows, tail, same):
             torch.cuda.synchronize()
             # The CTA that drew the last ticket reset the counter.
             assert int(queue.item()) == 0, f"launch {k} left the ticket counter set"
-            # The joins zeroed every MoE partial word they read: the next
-            # launch's combine stores into a zeroed copy.
-            assert (
-                int(torch.count_nonzero(_mpz_words(scratch, plan))) == 0
-            ), f"launch {k} left MoE partial words in mpz"
+            _assert_mpz_clean(scratch, plan, f"launch {k}")
             _read_routes(outs, scratch, plan, rows)
             parts = torch.stack(
                 [_partial(rows, k, r, device, same) for r in range(WORLD)]
@@ -501,6 +531,7 @@ def _worker(rank, port, rows, tail, same):
             )
             launches += 1
             torch.cuda.synchronize()
+            _assert_mpz_clean(scratch, plan, f"launch {launches - 1}")
             _read_routes(full, scratch, plan, rows)
             for row in (0, rows - 1):
                 sub = (
@@ -526,6 +557,7 @@ def _worker(rank, port, rows, tail, same):
                 )
                 launches += 1
                 torch.cuda.synchronize()
+                _assert_mpz_clean(scratch, one, f"launch {launches - 1}")
                 _read_routes(single, scratch, one, 1)
                 keys = [
                     "res_mid",
@@ -583,44 +615,84 @@ def test_glm53_flash_ffn_plans():
     the plans, with or without a DSA tail, lay the mailbox out alike, so
     consecutive launches of any row counts share the peer regions'
     copies."""
-    pairs = {
-        layer.ffn_plan(FLASH_TP4, rows, tail, None).row_pairs
-        for rows in range(1, layer.MAX_ROWS + 1)
-        for tail in (False, True)
-    } | {
-        layer.ffn_plan(
-            FLASH_TP4, rows, True, dsa.DsaDims(**{**DSA.__dict__, "tokens": t})
-        ).row_pairs
-        for rows, t in (
-            (6, 6),
-            (12, 6),
-            (12, 4),
-            *((r, 1) for r in range(2, dsa.MAX_ROWS + 1)),
-        )
-    }
+    pairs = (
+        {
+            layer.ffn_plan(FLASH_TP4, rows, tail, None, None).row_pairs
+            for rows in range(1, layer.MAX_ROWS + 1)
+            for tail in (False, True)
+        }
+        | {
+            layer.ffn_plan(
+                FLASH_TP4,
+                rows,
+                True,
+                dsa.DsaDims(**{**DSA.__dict__, "tokens": t}),
+                None,
+            ).row_pairs
+            for rows, t in (
+                (6, 6),
+                (12, 6),
+                (12, 4),
+                *((r, 1) for r in range(2, dsa.MAX_ROWS + 1)),
+            )
+        }
+        | {
+            _dense_plan(rows, tail, None).row_pairs
+            for rows in range(1, dense.MAX_ROWS + 1)
+            for tail in (False, True)
+        }
+        | {_dense_plan(rows, True, DSA).row_pairs for rows in (6, 12)}
+    )
     assert len(pairs) == 1
-    # A DSA tail of one row (one plain-decode request) does not reproduce the
-    # regular indexer query, whose GEMV runs another tile on one row.
-    with pytest.raises(ValueError, match="decode GEMV runs the indexer query"):
-        layer.ffn_plan(FLASH_TP4, 1, True, dsa.DsaDims(**{**DSA.__dict__, "tokens": 1}))
-    # The MoE partials' zero-sentinel words sit at one offset in every plan.
+    # The FFN partials' zero-sentinel words sit at one offset in every plan,
+    # a MoE layer's or a dense layer's, with or without a (DSA) tail.
     assert (
         len(
             {
-                layer.ffn_plan(FLASH_TP4, rows, tail, None).offset("mpz")
+                layer.ffn_plan(FLASH_TP4, rows, tail, None, None).offset("mpz")
                 for rows in range(1, layer.MAX_ROWS + 1)
                 for tail in (False, True)
+            }
+            | {
+                _dense_plan(rows, tail, None).offset("mpz")
+                for rows in range(1, dense.MAX_ROWS + 1)
+                for tail in (False, True)
+            }
+            | {_dense_plan(rows, True, DSA).offset("mpz") for rows in (6, 12)}
+            | {
+                layer.ffn_plan(FLASH_TP4, rows, True, DSA, None).offset("mpz")
+                for rows in (6, 12)
             }
         )
         == 1
     )
-    big = layer.ffn_plan(FLASH_TP4, layer.MAX_ROWS, True, None)
+    # A DSA tail of one row (one plain-decode request) does not reproduce the
+    # regular indexer query, whose GEMV runs another tile on one row.
+    with pytest.raises(ValueError, match="decode GEMV runs the indexer query"):
+        layer.ffn_plan(
+            FLASH_TP4, 1, True, dsa.DsaDims(**{**DSA.__dict__, "tokens": 1}), None
+        )
+    big = layer.ffn_plan(FLASH_TP4, layer.MAX_ROWS, True, None, None)
     # The kernel's mailbox byte offsets are 32-bit: the largest plan fits.
     assert big.scratch_pairs * 8 < 1 << 31
     for region in seam.PEERS:
         assert big.is_peer(region)
     with pytest.raises(ValueError):
-        layer.ffn_plan(FLASH_TP4, layer.MAX_ROWS + 1, True, None)
+        layer.ffn_plan(FLASH_TP4, layer.MAX_ROWS + 1, True, None, None)
+    # A dense plan runs its MLP between the entry and the join.
+    plan = _dense_plan(6, True, DSA)
+    assert [s.name for s in plan.stages] == [
+        "aput",
+        "seam",
+        "ent",
+        "dup",
+        "ddn",
+        "join",
+        "ent2",
+        *dsa.STAGES,
+    ]
+    with pytest.raises(ValueError):
+        dense.dense_dims(H, DENSE_I, dense.MAX_ROWS + 1, FP8_ROWS)
 
 
 # A DSA tail: the next layer's DSA attention front at the TP4 rank shapes.
@@ -794,7 +866,7 @@ def _dsa_worker(rank, port, rows, tokens):
         ctx = get_or_create_context(heap_size=1 << 30)
         group = IrisGroup(ctx, dist.group.WORLD, rank, device)
         dd = dsa.DsaDims(**{**DSA.__dict__, "tokens": tokens})
-        plan = layer.ffn_plan(FLASH_TP4, rows, True, dd)
+        plan = layer.ffn_plan(FLASH_TP4, rows, True, dd, None)
         scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
         queue = torch.zeros(1, dtype=torch.int32, device=device)
         group.finish_prepare()
@@ -874,6 +946,7 @@ def _dsa_worker(rank, port, rows, tokens):
             else:
                 outs = run()
             torch.cuda.synchronize()
+            _assert_mpz_clean(scratch, plan, f"launch {k}")
             want = _dsa_reference(outs["x2"], outs["x8"], outs["x8s"], weights, EPS[4])
             _assert_equal(work["qkv"], want["qkv"], f"launch {k}: DSA qkv")
             # The norms' sums of squares add in another order.
@@ -927,3 +1000,303 @@ def test_glm53_flash_ffn_dsa_tail(rows, tokens):
         sock.bind(("", 0))
         port = sock.getsockname()[1]
     mp.spawn(_dsa_worker, args=(port, rows, tokens), nprocs=WORLD, join=True)
+
+
+def _dense_plan(rows, tail, dd):
+    """A dense layer's plan at ``rows`` rows (``dd``: a DSA tail's dims)."""
+    return layer.ffn_plan(
+        FLASH_TP4,
+        rows,
+        tail,
+        dd,
+        dense.dense_dims(H, DENSE_I, rows, FP8_ROWS),
+    )
+
+
+def _dense_weights(rank, device):
+    """Rank ``rank``'s dense MLP shard: ``gate_up_proj`` (gate rows, then
+    up rows) and ``down_proj``, E4M3 with FP32 128x128 block scales. The
+    gate/up scales put a few outputs past the SwiGLU limit."""
+    g = torch.Generator().manual_seed(700 + rank)
+    w13, s13 = _fp8_block_weight(2 * DENSE_I, H, g)
+    w2, s2 = _fp8_block_weight(H, DENSE_I, g)
+    return tuple(t.to(device) for t in (w13, 8 * s13, w2, s2))
+
+
+def _regular_linear(x, fp8, w, s):
+    """A block-FP8 linear as the regular path's ``Fp8LinearMethod`` runs it:
+    on the producer's codes ``fp8`` when given; else on the BF16 rows ``x``,
+    which the GEMM quantizes itself where it prefers to (``online``), else
+    the token-group quantizer first."""
+    kw = dict(B_scales=s, out_dtype=torch.bfloat16, block_size=[128, 128])
+    if fp8 is None:
+        if mm_activation_scale_layout(x, w, **kw) == "online":
+            return mm(x, w, quant="mxfp8", **kw)
+        fp8 = quantize_fp8(
+            x, granularity="token_group", group_size=128, scale_encoding="float32"
+        )
+    return mm(fp8[0], w, A_scales=fp8[1], quant="mxfp8", **kw)
+
+
+def _dense_reference(x, fp8, rows, weights):
+    """The regular dense MLP on the entry's rows ``x``: the gate/up GEMM, the
+    clamped SwiGLU and the down GEMM, from 8 rows on the producers' codes:
+    ``fp8`` (the pre-mapping's form, which the caller checks) and the fused
+    SwiGLU quantizer's. Returns the gate/up rows, the SwiGLU rows and this
+    rank's partial."""
+    w13, s13, w2, s2 = weights
+    producer = rows in FP8_ROWS
+    gate_up = _regular_linear(x, fp8 if producer else None, w13, s13)
+    act = silu_and_mul(gate_up, limit=10.0)
+    if producer:
+        out = _regular_linear(
+            None, silu_and_mul_quantize_fp8_group128(gate_up, 10.0), w2, s2
+        )
+    else:
+        out = _regular_linear(act, None, w2, s2)
+    return gate_up, act, out
+
+
+def _dense_worker(rank, port, rows, tail, with_dsa):
+    torch.cuda.set_device(rank)
+    dist.init_process_group(
+        "gloo",
+        init_method=f"tcp://localhost:{port}",
+        rank=rank,
+        world_size=WORLD,
+        timeout=timedelta(seconds=900),
+    )
+    try:
+        device = torch.device(f"cuda:{rank}")
+        mlps = [_dense_weights(r, device) for r in range(WORLD)]
+        ctx = get_or_create_context(heap_size=1 << 30)
+        group = IrisGroup(ctx, dist.group.WORLD, rank, device)
+        dd = dsa.DsaDims(**{**DSA.__dict__, "tokens": rows}) if with_dsa else None
+        plan = _dense_plan(rows, tail, dd)
+        one = _dense_plan(1, tail, None)
+        scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
+        queue = torch.zeros(1, dtype=torch.int32, device=device)
+        group.finish_prepare()
+        weights, weights2 = _dsa_weights(device)
+        bf16 = dict(dtype=torch.bfloat16, device=device)
+        launches = 0
+        for k in range(2):
+            common = _common(rows, k, device, False)
+            part = _partial(rows, k, rank, device, False)
+            dsa_args = None
+            if with_dsa:
+                f8 = dict(dtype=torch.float8_e4m3fn, device=device)
+                f32 = dict(dtype=torch.float32, device=device)
+                cache = torch.zeros(DSA_PAGES, DSA.page, 1, DSA.kv_lora, **f8)
+                g = torch.Generator().manual_seed(90 + k)
+                locs = torch.randperm(DSA_PAGES * DSA.page, generator=g)[:rows].to(
+                    device
+                )
+                work = dict(
+                    qkv=torch.zeros(rows, DSA.qkv_width, **bf16),
+                    qn=torch.zeros(rows, DSA.q_lora, **bf16),
+                    qn_codes=torch.zeros(rows, DSA.q_lora, **f8),
+                    qn_scales=torch.zeros(rows, DSA.q_lora // 128, **f32),
+                    q=torch.zeros(rows, DSA.q_width, **bf16),
+                    ss=torch.zeros(rows, DSA.qkv_width // 32, **f32),
+                    iqr=torch.zeros(rows, DSA.index_heads * DSA.index_dim, **bf16),
+                    ikg=torch.zeros(rows, dd.ik_width, **bf16),
+                    iq=torch.zeros(rows, dd.index_heads, dd.index_dim, **bf16),
+                    qf8=torch.zeros(rows, dd.heads, dd.kv_lora, **f8),
+                )
+                st = _kpool_state(1, rows, dd, device, 60 + k, 0)
+                names = ("qkv", "qn", "qn_codes", "qn_scales", "q", "ss", "iqr")
+                dsa_args = (
+                    weights
+                    + tuple(work[n] for n in names)
+                    + (cache, locs)
+                    + weights2
+                    + (work["ikg"], work["iq"], work["qf8"])
+                    + tuple(st.values()),
+                    dsa.cache_scalars(
+                        cache, st["tail_k"], st["table"], st["index_k"], st["index_s"]
+                    ),
+                )
+            dist.barrier()
+            run = lambda: _launch(  # noqa: E731
+                plan,
+                scratch,
+                queue,
+                group,
+                rank,
+                launches,
+                rows,
+                common,
+                part,
+                None,
+                None,
+                tail,
+                dsa_args,
+                mlps[rank],
+            )
+            if k == 1:
+                # A launch with new inputs compiles nothing.
+                with assert_no_triton_compile(layer.gluon_glm53_flash_ffn_gfx950):
+                    outs = run()
+            else:
+                outs = run()
+            launches += 1
+            torch.cuda.synchronize()
+            _assert_mpz_clean(scratch, plan, f"dense launch {k}")
+            parts = torch.stack(
+                [_partial(rows, k, r, device, False) for r in range(WORLD)]
+            )
+            _check_dense(rank, k, rows, tail, common, parts, outs, scratch, plan, mlps)
+            if with_dsa:
+                # The front's projections of the tail's codes, bit for bit.
+                want = _dsa_reference(
+                    outs["x2"], outs["x8"], outs["x8s"], weights, EPS[4]
+                )
+                _assert_equal(work["qkv"], want["qkv"], f"launch {k}: DSA qkv")
+                _assert_equal(
+                    work["q"],
+                    _fp8_mm(
+                        work["qn_codes"], work["qn_scales"], weights[4], weights[5]
+                    ),
+                    f"launch {k}: DSA q",
+                )
+            dist.barrier()
+        # Every row's seam and entry equal a one-row launch's, bit for bit
+        # (the MLP's tiles follow the rows, as the regular GEMM's do).
+        if rows > 1 and not with_dsa:
+            common = _common(rows, 0, device, False)
+            part = _partial(rows, 0, rank, device, False)
+            dist.barrier()
+            full = _launch(
+                plan,
+                scratch,
+                queue,
+                group,
+                rank,
+                launches,
+                rows,
+                common,
+                part,
+                None,
+                None,
+                tail,
+                None,
+                mlps[rank],
+            )
+            launches += 1
+            torch.cuda.synchronize()
+            _assert_mpz_clean(scratch, plan, f"dense launch {launches - 1}")
+            for row in (0, rows - 1):
+                sub = (
+                    tuple(
+                        t[row : row + 1].contiguous() if t.shape[0] == rows else t
+                        for t in common[:3]
+                    )
+                    + common[3:]
+                )
+                dist.barrier()
+                single = _launch(
+                    one,
+                    scratch,
+                    queue,
+                    group,
+                    rank,
+                    launches,
+                    1,
+                    sub,
+                    part[row : row + 1].contiguous(),
+                    None,
+                    None,
+                    tail,
+                    None,
+                    mlps[rank],
+                )
+                launches += 1
+                torch.cuda.synchronize()
+                _assert_mpz_clean(scratch, one, f"dense launch {launches - 1}")
+                for key in ("res_mid", "post", "comb", "x", "xs"):
+                    _assert_equal(
+                        single[key][0], full[key][row], f"row {row} of {rows}: {key}"
+                    )
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+def _check_dense(rank, k, rows, tail, common, parts, outs, scratch, plan, mlps):
+    """A dense layer's launch against the regular kernels: the seam and the
+    entry as a MoE layer's, the entry's codes, the SwiGLU rows and every
+    rank's partial bit for bit on the launch's input, the fold and the
+    post, and the tail."""
+    res, post, comb, fn, scale, base, norm = common[:7]
+    fn2, scale2, base2, norm2 = common[7:11]
+    o = outs
+    folded = rank_ordered_fold(parts, torch.empty_like(parts[0]))
+    want_mid = launch_gluon_mhc_post_gfx950(folded, res, post.unsqueeze(-1), comb)
+    _assert_equal(o["res_mid"], want_mid, f"launch {k}: res'")
+    want_x, want_post, want_comb, codes, scales = launch_gluon_mhc_pre_decode_gfx950(
+        want_mid, fn, scale, base, EPS[0], EPS[1], 20, norm, EPS[2], True
+    )
+    torch.testing.assert_close(o["post"], want_post.view(rows, 4), rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(o["comb"], want_comb, rtol=1e-4, atol=1e-5)
+    _assert_ulps(o["x"], want_x, 2, f"launch {k}: MLP input")
+    # The input's codes: the FP8 pre-mapping's wherever the group's input is
+    # the regular input (the norm's order moves a rare value one step).
+    same = (o["x"] == want_x).view(rows, H // 128, 128).all(-1)
+    assert same.float().mean() > 0.9, f"launch {k}: {same.float().mean()}"
+    _assert_equal(o["xs"][same], scales[same], f"launch {k}: input scales")
+    _assert_equal(
+        o["xq"].view(torch.uint8).view(rows, H // 128, 128)[same],
+        codes.view(torch.uint8).view(rows, H // 128, 128)[same],
+        f"launch {k}: input codes",
+    )
+    x = o["x"]
+    partials = []
+    for r in range(WORLD):
+        gate_up, act, want = _dense_reference(x, (o["xq"], o["xs"]), rows, mlps[r])
+        if r == rank:
+            _assert_equal(o["act"], act, f"launch {k}: SwiGLU rows")
+            assert gate_up.abs().max() > 10, "the gate/up rows stay below the limit"
+        partials.append(want)
+        if rows <= seam.PAIR_ROWS:
+            got = torch.stack(
+                [_ffn_partial(scratch, plan, k % 2, row, r) for row in range(rows)]
+            )
+            _assert_equal(got, want, f"launch {k}: rank {r}'s MLP partial")
+    m = rank_ordered_fold(torch.stack(partials), torch.empty_like(x))
+    want_out = launch_gluon_mhc_post_gfx950(
+        m, o["res_mid"], o["post"].unsqueeze(-1), o["comb"]
+    )
+    _assert_equal(o["res_out"], want_out, f"launch {k}: res''")
+    if tail:
+        want_x2, want_post2, want_comb2 = launch_gluon_mhc_pre_decode_gfx950(
+            o["res_out"], fn2, scale2, base2, EPS[0], EPS[1], 20, norm2, EPS[3], False
+        )
+        torch.testing.assert_close(
+            o["post2"], want_post2.view(rows, 4), rtol=1e-5, atol=1e-6
+        )
+        torch.testing.assert_close(o["comb2"], want_comb2, rtol=1e-4, atol=1e-5)
+        _assert_ulps(o["x2"], want_x2, 2, f"launch {k}: next attention input")
+
+
+# (rows, tail, DSA tail): the served rows of MTP-5 steps (6, 12), one row,
+# the GEMMs' other tiles (4, 8), and layer 2's launch with layer 3's front.
+DENSE_CASES = [
+    (1, False, False),
+    (4, True, False),
+    (6, True, False),
+    (8, True, False),
+    (12, True, False),
+    (6, True, True),
+    (12, True, True),
+]
+
+
+@pytest.mark.parametrize("rows,tail,with_dsa", DENSE_CASES)
+def test_glm53_flash_dense_ffn_launch(rows, tail, with_dsa):
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"needs {WORLD} GPUs")
+    with socket.socket() as sock:
+        sock.bind(("", 0))
+        port = sock.getsockname()[1]
+    mp.spawn(_dense_worker, args=(port, rows, tail, with_dsa), nprocs=WORLD, join=True)

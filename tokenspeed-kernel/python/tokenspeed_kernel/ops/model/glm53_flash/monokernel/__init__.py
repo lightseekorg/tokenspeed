@@ -20,12 +20,12 @@
 
 """GLM-5.3-Flash decode monokernel (``docs/design/monokernel.md``).
 
-The FFN launch runs a MoE layer's FFN half as one persistent launch a
+The FFN launch runs a layer's FFN half as one persistent launch a
 tensor-parallel rank: the attention output's all-reduce, the attention
-sublayer's mHC post, the FFN sublayer's mixes and norm, the router, the
-shared and routed MXFP4 experts, the MoE output's all-reduce and the FFN
-sublayer's mHC post; with a tail also the next layer's attention mixes and
-input. Before a DSA layer the tail also runs that layer's attention front
+sublayer's mHC post, the FFN sublayer's mixes and norm, a MoE layer's router
+and shared and routed MXFP4 experts (a dense layer's block-FP8 MLP), the FFN
+output's all-reduce and the FFN sublayer's mHC post; with a tail also the
+next layer's attention mixes and input. Before a DSA layer the tail also runs that layer's attention front
 (the projections, norms and indexer, the MLA cache and KPool writes) to the
 sparse core's query and the indexer's query. The runtime packs a layer once
 after loading (:func:`prepare_glm53_flash_ffn`) and runs it each decode step
@@ -55,7 +55,7 @@ __all__ = [
 
 @dataclass(frozen=True)
 class Glm53FlashFfnLayer:
-    """A MoE layer's FFN half packed for its monokernel.
+    """A layer's FFN half packed for its monokernel.
 
     Attributes:
         decode: The selected launch kernel.
@@ -69,6 +69,8 @@ class Glm53FlashFfnLayer:
             boundary (its launches may end with it).
         dsa: Whether the layer was packed with the next layer's DSA
             attention front (its launches with a tail run it).
+        dense: Whether the layer is a dense layer (its launches run its
+            dense MLP), not a MoE layer.
         refusals: Why its launches refuse some row counts below
             ``max_rows``, by row count: the regular path runs another tile
             there, which the launch does not reproduce (a DSA front's
@@ -83,6 +85,7 @@ class Glm53FlashFfnLayer:
     max_rows: int
     tail: bool
     dsa: bool
+    dense: bool
     refusals: dict[int, str]
 
 
@@ -175,7 +178,8 @@ def _select(mode: str, max_rows: int):
 def prepare_glm53_flash_ffn(
     max_rows: int, tensors: dict[str, Any], world: int
 ) -> Glm53FlashFfnLayer:
-    """Pack a GLM-5.3-Flash MoE layer's FFN half for its monokernel.
+    """Pack a GLM-5.3-Flash layer's FFN half for its monokernel: a MoE
+    layer's, or with ``dense`` a dense layer's.
 
     Args:
         max_rows: The most token rows a decode step will launch it with.
@@ -185,17 +189,27 @@ def prepare_glm53_flash_ffn(
               mixing projection (FP32 ``[24, 4 H]``), scales ``[3]`` and
               biases ``[24]``;
             * ``norm``: the FFN norm's BF16 weight ``[H]``;
-            * ``gate``: the router's BF16 weight ``[E, H]``; ``bias``: its
-              FP32 ``e_score_correction_bias`` ``[E]``;
-            * ``experts``: the routed experts' MoE layer, with the gfx950
+            * a MoE layer's ``gate``: the router's BF16 weight ``[E, H]``;
+              ``bias``: its FP32 ``e_score_correction_bias`` ``[E]``;
+              ``experts``: the routed experts' MoE layer, with the gfx950
               A4W4 MXFP4 N16 banks and the shared expert it runs (read in
               place);
+            * a dense layer's ``dense``: its MLP, as the regular path's
+              block-FP8 projections hold it (read in place): ``w13`` and
+              ``s13`` (``gate_up_proj``'s E4M3 weight ``[2 I, H]``, the
+              gate rows then the up rows, and its FP32 128x128 block
+              scales), ``w2`` and ``s2`` (``down_proj``'s ``[H, I]``);
+              ``expert_inter``: the MoE layers' expert width a rank holds
+              (every launch shares their mailbox layout); ``fp8_rows``: the
+              row counts at which the regular path's producers quantize the
+              projections' inputs (``takes_group_fp8_rows``; the regular
+              GEMM's tile, which the launch reproduces, depends on it);
             * ``constants``: the model constants the kernel bakes in, checked
               against them, and the epsilons it takes: ``rms_eps`` (the mHC
               mixes' RMS), ``hc_eps``, ``norm_eps`` (the FFN norm's),
-              ``sinkhorn_iters``, ``routed_scale``, ``swiglu_limit``,
-              ``top_k``, ``n_group``, ``topk_group``, ``norm_topk_prob``,
-              ``scoring_func``;
+              ``sinkhorn_iters``, ``swiglu_limit``, and a MoE layer's
+              ``routed_scale``, ``top_k``, ``n_group``, ``topk_group``,
+              ``norm_topk_prob``, ``scoring_func``;
             * ``tail`` (optional): the next layer's attention boundary, for
               launches that end with it: its mHC ``hc_fn``, ``hc_scale``,
               ``hc_base``, its attention norm's BF16 weight ``norm`` and
@@ -237,6 +251,7 @@ def prepare_glm53_flash_ffn(
         max_rows=max_rows,
         tail="tail" in tensors,
         dsa="dsa" in tensors,
+        dense="dense" in tensors,
         refusals=refusals,
     )
 
@@ -245,8 +260,8 @@ def glm53_flash_ffn_outputs(
     layer: Glm53FlashFfnLayer, device: torch.device
 ) -> Glm53FlashFfnOutputs:
     """Allocate one launch's outputs and workspaces for ``layer.max_rows``
-    rows (any packed layer of the model: they share the shapes; a layer
-    packed with a DSA front also allocates the front's)."""
+    rows (any packed layer of the model, MoE or dense: they share the
+    shapes; a layer packed with a DSA front also allocates the front's)."""
     return layer.allocate(weights=layer.weights, rows=layer.max_rows, device=device)
 
 
@@ -293,6 +308,9 @@ def glm53_flash_ffn_decode(
         rank: This rank in the group.
         dsa: With a tail of a layer packed with a DSA front, the caches the
             front writes (into ``outputs.dsa``); None otherwise.
+
+    A launch of a dense layer runs its dense MLP in place of the router and
+    the experts; the outputs are the same.
     """
     if tail and not layer.tail:
         raise ValueError("a launch with a tail needs a layer packed with one")

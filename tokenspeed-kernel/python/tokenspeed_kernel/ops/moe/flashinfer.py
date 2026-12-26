@@ -2839,7 +2839,7 @@ if platform.is_nvidia:
         variants = {}
         for tile_n in sorted(tiles):
             candidates = _mxfp4_down_candidates(w, hidden, tile_n, activation_type)
-            if not candidates:
+            if not candidates or not _mxfp4_down_outruns_fused(tile_n):
                 continue
             for config in fc2_tile_configs(tile_n, device.index):
                 kernel = _mxfp4_down_kernel(
@@ -2876,6 +2876,21 @@ if platform.is_nvidia:
             )
         return len(variants)
 
+    def _mxfp4_down_outruns_fused(tile_n: int) -> bool:
+        """Whether a registered FC2 beats the fused trtllm-gen FC2 at this route tile.
+
+        Measured at decode widths: 16 to 19% faster with route tiles of up to
+        32 rows, 19 to 20% slower with 64-row tiles, which the fused FC2 keeps.
+        The startup warm-up compiles only the variants this admits.
+
+        Args:
+            tile_n: Rows per route tile of the routing slot.
+
+        Returns:
+            Whether the split FC1 + registered FC2 should serve the call.
+        """
+        return tile_n <= 32
+
     def _mxfp4_situ_down(
         w: torch.nn.Module,
         x: torch.Tensor,
@@ -2902,7 +2917,7 @@ if platform.is_nvidia:
         """
         hidden = x.shape[1]
         candidates = _mxfp4_down_candidates(w, hidden, tile_n, activation_type)
-        if not candidates:
+        if not candidates or not _mxfp4_down_outruns_fused(tile_n):
             return None
         num_experts, local_experts, _ = _local_expert_range(w)
         configs = trtllm_fp4_block_scale_moe_gemm_configs(

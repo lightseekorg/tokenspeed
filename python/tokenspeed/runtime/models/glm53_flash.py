@@ -1870,8 +1870,8 @@ class Glm53FlashDecoderLayer(nn.Module):
 class Glm53FlashMonokernelDecoderLayer(
     Glm53FlashFfnMonokernelLayer, Glm53FlashDecoderLayer
 ):
-    """A MoE layer whose served decode steps run the FFN half as one
-    monokernel launch (``--decode-monokernel``)."""
+    """A layer whose served decode steps run the FFN half as one monokernel
+    launch (``--decode-monokernel``)."""
 
 
 class Glm53FlashModel(nn.Module):
@@ -1896,7 +1896,7 @@ class Glm53FlashModel(nn.Module):
             prefix=add_prefix("embed_tokens", prefix),
         )
         self.alt_stream = torch.cuda.Stream() if torch.cuda.is_available() else None
-        # With --decode-monokernel the MoE layers take the monokernel class.
+        # With --decode-monokernel the layers take the monokernel class.
         launched = (
             set(monokernel_layer_ids(config)) if config.decode_monokernel else set()
         )
@@ -2298,7 +2298,7 @@ class Glm53FlashForConditionalGeneration(nn.Module):
             self.language_model.post_load_weights()
 
     def post_quant_warmup(self) -> None:
-        """Pack the MoE layers' FFN launches (``--decode-monokernel``) once
+        """Pack the layers' FFN launches (``--decode-monokernel``) once
         the loaded state is final: the routed launch then holds the shared
         expert it runs."""
         model = None if self.language_model is None else self.language_model.model

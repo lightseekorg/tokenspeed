@@ -44,6 +44,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import (
         n16_mxfp4_shape,
     )
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm53_flash import dense as _dense
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm53_flash import dims as _dims
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm53_flash import dsa as _dsa
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm53_flash import layer as _layer
@@ -55,11 +56,15 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
     )
     _SIGNATURES = format_signatures("h", "dense", {torch.bfloat16})
     _TRAITS = {"rows": frozenset(range(1, _layer.MAX_ROWS + 1))}
-    # The model constants the kernel bakes in.
-    _CONSTANTS = {
+    # The model constants the kernel bakes in: a dense layer's, then a MoE
+    # layer's too.
+    _DENSE_CONSTANTS = {
         "sinkhorn_iters": 20,
-        "routed_scale": _dims.ROUTED_SCALE,
         "swiglu_limit": _dims.SWIGLU_LIMIT,
+    }
+    _CONSTANTS = {
+        **_DENSE_CONSTANTS,
+        "routed_scale": _dims.ROUTED_SCALE,
         "top_k": _dims.TOP_K,
         # One expert group: the plain top 8 of the biased sigmoid scores.
         "n_group": 1,
@@ -77,9 +82,18 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         dims: Any
         hc: tuple  # FP32 fn [24, 4 H], scale [3], base [24]
         norm: torch.Tensor  # BF16 [H]
-        router: tuple  # BF16 gate [E, H], FP32 bias [E]
-        routed: tuple  # the N16 banks (w13, s13, w2, s2)
-        shared: tuple  # the shared expert's MFMA-tile weights and N16 scales
+        # A MoE layer's router (BF16 gate [E, H], FP32 bias [E]), N16 banks
+        # (w13, s13, w2, s2) and shared expert (MFMA-tile weights, N16
+        # scales); None for a dense layer's.
+        router: tuple | None
+        routed: tuple | None
+        shared: tuple | None
+        # A dense layer's E4M3 gate_up and down weights with their FP32
+        # block scales (w13, s13, w2, s2), None for a MoE layer's; and the
+        # row counts at which the regular path's producers quantize their
+        # inputs (the regular GEMM's tile depends on it).
+        dense: tuple | None
+        fp8_rows: tuple[int, ...]
         # The mHC RMS, mHC and FFN norm epsilons, and the next layer's
         # attention norm's (the FFN norm's without a tail).
         eps: tuple[float, float, float, float]
@@ -148,23 +162,39 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             _require(tensor.is_contiguous(), "a DSA front weight is not contiguous")
         return dd, weights, float(c["norm_eps"])
 
-    def _pack(tensors: dict[str, Any], world: int) -> _Weights:
-        t = tensors
-        constants = t["constants"]
-        for name, value in _CONSTANTS.items():
-            _require(constants[name] == value, f"model constant {name}")
-        fn, scale, base, norm = t["hc_fn"], t["hc_scale"], t["hc_base"], t["norm"]
-        H = norm.shape[0]
+    def _pack_dense(dense: dict[str, Any], H: int, world: int) -> tuple:
+        """A dense layer's MLP: ``(Dims, (w13, s13, w2, s2), fp8_rows)``."""
+        w13, s13, w2, s2 = (dense[k] for k in ("w13", "s13", "w2", "s2"))
+        inter = w2.shape[1]
+        f8, f32 = torch.float8_e4m3fn, torch.float32
         _require(
-            fn.dtype == torch.float32
-            and fn.shape == (_dims.MIXES, _dims.HC * H)
-            and scale.dtype == torch.float32
-            and scale.shape == (3,)
-            and base.dtype == torch.float32
-            and base.shape == (_dims.MIXES,)
-            and norm.dtype == torch.bfloat16,
-            "FFN mixes or norm",
+            w13.dtype == f8
+            and w13.shape == (2 * inter, H)
+            and s13.dtype == f32
+            and s13.shape == (2 * inter // 128, H // 128)
+            and w2.dtype == f8
+            and w2.shape == (H, inter)
+            and s2.dtype == f32
+            and s2.shape == (H // 128, inter // 128)
+            and inter % 128 == 0,
+            "dense MLP weights (E4M3 with FP32 128x128 block scales)",
         )
+        for tensor in (w13, s13, w2, s2):
+            _require(tensor.is_contiguous(), "a dense MLP weight is not contiguous")
+        # The launch's codes, scales and SwiGLU rows reuse a MoE launch's
+        # route rows (_dense_workspace).
+        _require(
+            H + H // 32 + 2 * inter <= 2 * _dims.PICKS * H,
+            f"dense MLP width {inter}",
+        )
+        try:
+            dims = _dims.Dims(hidden=H, inter=int(dense["expert_inter"]), world=world)
+        except ValueError:
+            _require(False, f"dimensions (H {H}, TP {world})")
+        return dims, (w13, s13, w2, s2), tuple(sorted(dense["fp8_rows"]))
+
+    def _pack_moe(t: dict[str, Any], H: int, world: int) -> tuple:
+        """A MoE layer's FFN: ``(Dims, router, routed, shared)``."""
         gate, bias = t["gate"], t["bias"]
         _require(
             gate.dtype == torch.bfloat16
@@ -197,7 +227,35 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             dims = _dims.Dims(hidden=H, inter=inter, world=world)
         except ValueError:
             _require(False, f"dimensions (H {H}, inter {inter}, TP {world})")
-        for tensor in (fn, scale, base, norm, gate, bias, *shared):
+        for tensor in (gate, bias, *shared):
+            _require(tensor.is_contiguous(), "a weight is not contiguous")
+        return dims, (gate, bias), routed, shared
+
+    def _pack(tensors: dict[str, Any], world: int) -> _Weights:
+        t = tensors
+        constants = t["constants"]
+        dense = t.get("dense")
+        for name, value in (_DENSE_CONSTANTS if dense else _CONSTANTS).items():
+            _require(constants[name] == value, f"model constant {name}")
+        fn, scale, base, norm = t["hc_fn"], t["hc_scale"], t["hc_base"], t["norm"]
+        H = norm.shape[0]
+        _require(
+            fn.dtype == torch.float32
+            and fn.shape == (_dims.MIXES, _dims.HC * H)
+            and scale.dtype == torch.float32
+            and scale.shape == (3,)
+            and base.dtype == torch.float32
+            and base.shape == (_dims.MIXES,)
+            and norm.dtype == torch.bfloat16,
+            "FFN mixes or norm",
+        )
+        if dense is not None:
+            dims, dense, fp8_rows = _pack_dense(dense, H, world)
+            router = routed = shared = None
+        else:
+            dims, router, routed, shared = _pack_moe(t, H, world)
+            fp8_rows = ()
+        for tensor in (fn, scale, base, norm):
             _require(tensor.is_contiguous(), "a weight is not contiguous")
         tail = t.get("tail")
         tail_eps = constants["norm_eps"]
@@ -219,9 +277,11 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             dims=dims,
             hc=(fn, scale, base),
             norm=norm,
-            router=(gate, bias),
+            router=router,
             routed=routed,
             shared=shared,
+            dense=dense,
+            fp8_rows=fp8_rows,
             eps=(
                 float(constants["rms_eps"]),
                 float(constants["hc_eps"]),
@@ -232,11 +292,18 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             dsa=dsa,
         )
 
+    def _dense_dims(weights: _Weights, rows: int):
+        """A dense layer's MLP tiles at ``rows`` rows (the regular GEMMs')."""
+        return _dense.dense_dims(
+            weights.dims.hidden, weights.dense[2].shape[1], rows, weights.fp8_rows
+        )
+
     def _plan(weights: _Weights, rows: int, tail: bool):
         """The launch's plan: with a tail of a layer packed with a DSA front,
-        the front's too."""
+        the front's too; a dense layer's runs its dense MLP."""
         dd = weights.dsa[0] if tail and weights.dsa is not None else None
-        return _layer.ffn_plan(weights.dims, rows, tail, dd)
+        nd = _dense_dims(weights, rows) if weights.dense is not None else None
+        return _layer.ffn_plan(weights.dims, rows, tail, dd, nd)
 
     @register_kernel(
         "monokernel",
@@ -256,6 +323,10 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         refuse some row counts, by row count."""
         weights = _pack(tensors, world)
         tail = weights.tail is not None
+        # A dense layer's tiles follow the rows: every row count has them.
+        if weights.dense is not None:
+            for rows in range(1, max_rows):
+                _dense_dims(weights, rows)
         plan = _plan(weights, max_rows, tail)
         refusals = {}
         for rows in range(1, max_rows):
@@ -299,7 +370,9 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             torch.zeros(rows, H // 32, **u8),  # and scales
             torch.zeros(picks, inter // 2, **u8),  # the experts' intermediates
             torch.zeros(picks, inter // 32, **u8),  # and their scales
-            torch.zeros(picks, H, **bf16),  # the route rows
+            # The route rows; a dense layer's launch keeps its input codes
+            # and SwiGLU rows there (_dense_workspace).
+            torch.zeros(picks, H, **bf16),
             # The expert tasks' ticket counter: 0 between launches.
             torch.zeros(1, dtype=torch.int32, device=device),
             torch.zeros(rows, _dims.HC, **f32),  # the next attention pre mix
@@ -334,6 +407,21 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             workspace=workspace,
             dsa=front,
         )
+
+    def _dense_workspace(
+        route: torch.Tensor, rows: int, H: int, inter: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """A dense layer's launch's E4M3 input codes ``[rows, H]``, their
+        FP32 scales ``[rows, H / 128]`` and its BF16 SwiGLU rows ``[rows,
+        inter]``, in the route rows' memory (``_pack_dense`` checks the
+        fit), each 16-byte aligned."""
+        raw = route.view(torch.uint8).view(-1)
+        codes = raw[: rows * H].view(torch.float8_e4m3fn).view(rows, H)
+        at = rows * H
+        scales = raw[at : at + rows * H // 32].view(torch.float32).view(rows, -1)
+        at += rows * H // 32
+        act = raw[at : at + 2 * rows * inter].view(torch.bfloat16).view(rows, inter)
+        return codes, scales, act
 
     def _eps(weights: _Weights) -> tuple[float, ...]:
         """The launch's epsilons; a launch without a DSA tail reads no latent
@@ -445,7 +533,10 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         comb: torch.Tensor,
         outputs: Glm53FlashFfnOutputs,
     ) -> tuple[tuple, ...]:
-        """The launch's operand bundles over the leading ``rows`` rows."""
+        """The launch's operand bundles over the leading ``rows`` rows: a
+        MoE layer's launch reads the router's and the experts' (the dense
+        MLP's are placeholders), a dense layer's the dense MLP's (the
+        router's and the experts' are placeholders)."""
         o = outputs
         res_mid, pre, ffn_post, ffn_comb, x, xq, xs, iq, is_, route, queue, pre2 = (
             o.workspace
@@ -453,6 +544,26 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
         picks = rows * _dims.PICKS
         fn, scale, base = weights.hc
         seam_ops = (attn_part.view(torch.int32), residual, post, comb, fn, res_mid)
+        if weights.dense is not None:
+            H = weights.dims.hidden
+            inter = weights.dense[2].shape[1]
+            codes, scales, act = _dense_workspace(route, rows, H, inter)
+            entry_q = (codes, scales)
+            router_ops = (x,) * 2
+            expert_ops = (x,) * 12
+            dense_ops = (*weights.dense, act)
+        else:
+            entry_q = (xq, xs)
+            router_ops = weights.router
+            expert_ops = (
+                *weights.routed,
+                *weights.shared,
+                iq[:picks],
+                is_[:picks],
+                route[:picks],
+                queue,
+            )
+            dense_ops = (x,) * 5
         entry_ops = (
             res_mid,
             scale,
@@ -462,16 +573,7 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             ffn_post,
             ffn_comb,
             x,
-            xq,
-            xs,
-        )
-        expert_ops = (
-            *weights.routed,
-            *weights.shared,
-            iq[:picks],
-            is_[:picks],
-            route[:picks],
-            queue,
+            *entry_q,
         )
         tail = (
             weights.tail
@@ -491,7 +593,15 @@ if importlib.util.find_spec("tokenspeed_kernel_amd") is not None:
             o.codes,
             o.scales,
         )
-        return seam_ops, entry_ops, weights.router, expert_ops, join_ops, tail_ops
+        return (
+            seam_ops,
+            entry_ops,
+            router_ops,
+            expert_ops,
+            dense_ops,
+            join_ops,
+            tail_ops,
+        )
 
     @register_kernel(
         "monokernel",

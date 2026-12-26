@@ -262,8 +262,8 @@ def test_moe_apply_generator_precomputes_local_ep_routes(
     )
     monkeypatch.setattr(
         moe_generator,
-        "_ones",
-        lambda shape: torch.ones(shape, dtype=torch.float32),
+        "_unit_scales",
+        lambda shape, _block_shape: torch.ones(shape, dtype=torch.float32),
     )
 
     def fake_plan(*_args, **kwargs):

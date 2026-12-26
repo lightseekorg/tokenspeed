@@ -25,14 +25,15 @@ The launches' mailbox lives on the Iris heap (the communication lifecycle: a
 ``weights`` release keeps it mapped). The step counter and both output sets
 (a DSA front's outputs among them) live in the memory saver's CPU-backed
 ``runtime_states`` region, and the packed weights are the layers' own (the
-``weights`` region). Three MoE layers on four gfx950 ranks -- a launch that
-ends with the next (KDA) layer's attention input, one that also runs the
-next (DSA) layer's attention front into that layer's caches, and the last
-launch -- run eagerly and from a CUDA graph through the registered launch op;
-after each of repeated drain + ``weights`` release cycles, ordinary Torch
-allocator segments hold only the communication preparation's bytes, and after
-resume the launches reproduce their first outputs bit for bit at the same
-addresses."""
+``weights`` region). The checkpoints' first eight layers on four gfx950 ranks
+-- three dense layers and five MoE layers, so every kind of launch: dense
+and MoE launches ending with the next (KDA) layer's attention input, a dense
+and a MoE launch that also run the next (DSA) layer's attention front into
+that layer's caches, and the last launch -- run eagerly and from a CUDA
+graph through the registered launch op; after each of repeated drain +
+``weights`` release cycles, ordinary Torch allocator segments hold only the
+communication preparation's bytes, and after resume the launches reproduce
+their first outputs bit for bit at the same addresses."""
 
 import os
 import sys
@@ -96,11 +97,12 @@ def _pools(tensors) -> set[tuple[int, int]]:
     return pools
 
 
-class _MoELayer(nn.Module):
-    """The parts of a GLM-5.3-Flash MoE decoder layer that its launch packs:
-    the MoE block, both norms and both sublayers' mHC mixes. (The attention
-    modules need KV caches and attention backends this test does not set up,
-    and the launch reads none of them.)"""
+class _Layer(nn.Module):
+    """The parts of a GLM-5.3-Flash decoder layer that its launch packs: the
+    MoE block (a dense layer's block-FP8 MLP), both norms and both
+    sublayers' mHC mixes. (The attention modules need KV caches and
+    attention backends this test does not set up, and the launch reads none
+    of them.)"""
 
     def __init__(
         self,
@@ -112,20 +114,41 @@ class _MoELayer(nn.Module):
         self_attn: nn.Module | None = None,
     ):
         from tokenspeed.runtime.layers.layernorm import RMSNorm
+        from tokenspeed.runtime.layers.mlp import GatedMLP, gated_activation
+        from tokenspeed.runtime.layers.quantization.fp8 import Fp8Config
         from tokenspeed.runtime.models.glm53_flash import Glm53FlashMoE
 
         super().__init__()
         H = config.hidden_size
         self.is_kda_layer = config.is_kda_layer(layer_id)
+        self.is_moe_layer = config.mlp_layer_types[layer_id] == "sparse"
         # A DSA layer's attention, as the previous launch's front reads it.
         self.self_attn = self_attn
-        self.mlp = Glm53FlashMoE(
-            config=config,
-            mapping=mapping,
-            quant_config=quant,
-            layer_index=layer_id,
-            prefix=f"model.layers.{layer_id}.mlp",
-        )
+        if self.is_moe_layer:
+            self.mlp = Glm53FlashMoE(
+                config=config,
+                mapping=mapping,
+                quant_config=quant,
+                layer_index=layer_id,
+                prefix=f"model.layers.{layer_id}.mlp",
+            )
+        else:
+            # The checkpoints' dense MLPs: block-FP8 overrides of the MXFP4
+            # export.
+            self.mlp = GatedMLP.tensor_parallel(
+                hidden_size=H,
+                intermediate_size=config.intermediate_size,
+                activation=gated_activation(config.hidden_act, config.swiglu_limit),
+                tp_rank=mapping.dense.tp_rank,
+                tp_size=mapping.dense.tp_size,
+                tp_group=mapping.dense.tp_group,
+                reduce_results=False,
+                fusions=(),
+                quant_config=Fp8Config(
+                    is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128]
+                ),
+                prefix=f"model.layers.{layer_id}.mlp",
+            )
         self.input_layernorm = RMSNorm(H, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(H, eps=config.rms_norm_eps)
 
@@ -201,14 +224,29 @@ class _DsaAttention(nn.Module):
 
 
 class _Model(nn.Module):
-    """The model the seam packs: the config, the layers (three dense ones
-    the launches skip, then two MoE layers) and the seam's field."""
+    """The model the seam packs: the config, the layers and the seam's
+    field."""
 
     def __init__(self, config, layers: list[nn.Module]):
         super().__init__()
         self.config = config
         self.layers = nn.ModuleList(layers)
         self.monokernel = None
+
+
+def _load_dense(mlp, generator) -> None:
+    """Random E4M3 codes and FP32 block scales of this rank's dense MLP
+    shards, then the loader's post-load hooks."""
+    from tokenspeed.runtime.model_loader.loader import run_post_load_hooks
+
+    for proj in (mlp.gate_up_proj, mlp.down_proj):
+        codes = torch.randn(proj.weight.shape, device="cuda", generator=generator)
+        proj.weight.data.copy_((codes * 64).clamp(-448, 448).to(torch.float8_e4m3fn))
+        scales = proj.weight_scale_inv
+        scales.data.copy_(
+            torch.rand(scales.shape, device="cuda", generator=generator) / 4096
+        )
+    run_post_load_hooks(mlp, torch.device("cuda"))
 
 
 def _load(block, generator, replicated) -> None:
@@ -269,12 +307,15 @@ def _check_release(rank: int, device: torch.device, release_cycles: int) -> None
     )
 
     mapping = global_server_args_dict["mapping"]
-    # Three MoE layers (5, 6 and the DSA layer 7) after five dense ones; 5
-    # MTP draft tokens: launches of 6 and 12 rows.
+    # Three dense layers, then five MoE layers; layers 3 and 7 are DSA
+    # layers, the others KDA. 5 MTP draft tokens: launches of 6 and 12 rows.
     config = Glm53FlashTextConfig(
-        num_hidden_layers=8, mlp_layer_types=["dense"] * 5 + ["sparse"] * 3
+        num_hidden_layers=8, mlp_layer_types=["dense"] * 3 + ["sparse"] * 5
     )
-    assert config.is_kda_layer(6) and not config.is_kda_layer(7)
+    dsa_layers = (3, 7)
+    assert [not config.is_kda_layer(i) for i in range(8)] == [
+        i in dsa_layers for i in range(8)
+    ]
     global_server_args_dict["enable_memory_saver"] = True
     saver = TorchMemorySaverAdapter.create(enable=True, device=str(device))
     quant = Mxfp4Config.from_config(_QUARK_DYNAMIC_MXFP4)
@@ -282,8 +323,8 @@ def _check_release(rank: int, device: torch.device, release_cycles: int) -> None
     # router) agree on every rank, so the ranks route alike.
     shards = torch.Generator(device="cuda").manual_seed(100 + rank)
     replicated = torch.Generator(device="cuda").manual_seed(99)
-    # Layer 7's caches, as the KV pool holds them (its own region): an MLA
-    # cache of 64-token pages, the KPool tail rings, page table and index
+    # The DSA layers' caches (one set both write), as the KV pool holds
+    # them (its own region): an MLA cache of 64-token pages, the KPool tail rings, page table and index
     # plane, and a decode step's lengths, slots and write locations.
     requests = max(served_rows(6)) // 6
     with saver.region(tag="kv_cache", enable_cpu_backup=False):
@@ -316,15 +357,19 @@ def _check_release(rank: int, device: torch.device, release_cycles: int) -> None
         )
 
     with saver.region(tag="weights", enable_cpu_backup=True):
-        dsa = _DsaAttention(replicated, caches)
+        # The DSA fronts' weights in their own dtypes (FP32 scales and norms).
+        fronts = {i: _DsaAttention(replicated, caches) for i in dsa_layers}
         with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
-            moe = [
-                _MoELayer(config, mapping, quant, i, replicated, attn)
-                for i, attn in ((5, None), (6, None), (7, dsa))
+            layers = [
+                _Layer(config, mapping, quant, i, replicated, fronts.get(i))
+                for i in range(config.num_hidden_layers)
             ]
-        for layer in moe:
-            _load(layer.mlp, shards, replicated)
-    model = _Model(config, [nn.Identity()] * 5 + moe)
+        for layer in layers:
+            if layer.is_moe_layer:
+                _load(layer.mlp, shards, replicated)
+            else:
+                _load_dense(layer.mlp, shards)
+    model = _Model(config, layers)
     monokernel = Glm53FlashMonokernel(model, mapping, 6)
     monokernel.pack()
     monokernel.prepare_communication(device)
@@ -360,40 +405,38 @@ def _check_release(rank: int, device: torch.device, release_cycles: int) -> None
         comb = torch.softmax(
             torch.randn(rows, 4, 4, device="cuda", generator=inputs), -1
         )
-        parts = torch.randn(3, rows, H, device="cuda", generator=inputs)
+        parts = torch.randn(len(layers), rows, H, device="cuda", generator=inputs)
         parts = (parts * (rank + 1) / 4).bfloat16()
 
     def step(rows: int) -> tuple[torch.Tensor, ...]:
-        """A decode step's three launches: layer 5's ends with layer 6's
-        attention input; layer 6's with layer 7's and its attention front
-        (into layer 7's caches); each next launch takes them."""
+        """A decode step's launches: each but the last ends with the next
+        layer's attention input, before a DSA layer with its attention front
+        too (into the DSA caches); each next launch takes them. Returns
+        copies of every launch's outputs and the cache rows the step
+        writes (the outputs alternate between two buffers)."""
         monokernel.start_step()
-        streams = monokernel.run(
-            5, parts[0, :rows], residual[:rows], post[:rows], comb[:rows], None
-        )
-        x, post2, comb2, fp8, front = monokernel.take_attention_input(rows, None)
-        assert fp8 is None and front is None
-        streams2 = monokernel.run(6, parts[1, :rows], streams, post2, comb2, None)
-        x3, post3, comb3, _, front = monokernel.take_attention_input(rows, None)
-        assert front is not None
-        out = monokernel.run(7, parts[2, :rows], streams2, post3, comb3, None)
+        streams, post_, comb_ = residual[:rows], post[:rows], comb[:rows]
+        outputs = []
+        for i in range(len(layers)):
+            streams = monokernel.run(i, parts[i, :rows], streams, post_, comb_, None)
+            outputs.append(streams.clone())
+            if i + 1 == len(layers):
+                break
+            x, post_, comb_, fp8, front = monokernel.take_attention_input(rows, None)
+            assert fp8 is None and (front is not None) == (i + 1 in dsa_layers)
+            outputs += [x.clone(), post_.clone(), comb_.clone()]
+            if front is not None:
+                outputs += [
+                    t.clone() for t in (front.query, front.index_query, front.index_kwg)
+                ]
         monokernel.finish_step()
+        # The cache rows the step writes (its requests' rows only).
         return (
-            streams,
-            x,
-            post2,
-            comb2,
-            streams2,
-            x3,
-            front.query,
-            front.index_query,
-            front.index_kwg,
-            # The cache rows the step writes (its requests' rows only).
+            *outputs,
             kv_cache.view(-1, 512)[locs[:rows]],
             tail_k[slots[: rows // 6]],
             index_k[table[: rows // 6].flatten()],
             index_s[table[: rows // 6].flatten()],
-            out,
         )
 
     def snapshot(outputs: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...]:
@@ -402,7 +445,7 @@ def _check_release(rank: int, device: torch.device, release_cycles: int) -> None
     expected = {r: snapshot(step(r)) for r in monokernel.rows}
     # Every rank ends a step with the same streams (both all-reduces end
     # equal), which a stale or partial mailbox would break.
-    mine = expected[rows][-1].to(device)
+    mine = expected[rows][-5].to(device)
     gathered = [torch.empty_like(mine) for _ in range(WORLD)]
     dist.all_gather(gathered, mine)
     assert all(torch.equal(g, mine) for g in gathered)
@@ -426,13 +469,16 @@ def _check_release(rank: int, device: torch.device, release_cycles: int) -> None
             assert torch.equal(got, want)
 
     check()
-    experts = [layer.mlp.experts for layer in moe]
+    experts = [layer.mlp.experts for layer in layers if layer.is_moe_layer]
+    dense = [layer.mlp for layer in layers if not layer.is_moe_layer]
     retained = (
         monokernel.scratch,
         monokernel.state.step,
         *(t for o in monokernel.outputs for t in (o.residual, o.post, o.x, o.codes)),
         *(e.w13_weight for e in experts),
         *(e._moe_backend_state.w2 for e in experts),
+        *(mlp.gate_up_proj.weight for mlp in dense),
+        *(mlp.down_proj.weight_scale_inv for mlp in dense),
         residual,
     )
     addresses = [t.data_ptr() for t in retained]

@@ -21,23 +21,24 @@
 """The decode monokernel seam of a GLM-5.3-Flash target
 (``docs/design/monokernel.md``).
 
-With ``--decode-monokernel``, every MoE layer (3-44) of a decode step of at
-most ``MAX_ROWS`` token rows runs its FFN half as one persistent launch a TP
-rank (``tokenspeed_kernel.ops.model.glm53_flash.monokernel``): the attention
-output's all-reduce, the attention post, the FFN mixes and norm, the router,
-the routed and shared MXFP4 experts, the MoE all-reduce and the FFN post.
-The attention sublayer keeps the regular code and hands the launch its
-unreduced ``o_proj`` output. A launch before another MoE layer also computes
-that layer's attention mixes and input (its tail), so the next layer skips
-its mHC pre-mapping; before a DSA layer the tail also runs that layer's
-attention front (projections, norms, indexer query and key, the MLA cache
-and KPool writes), and the layer runs only its top-k selection, sparse core
-and ``o_proj``. The dense layers 0-2 keep the regular code: layer 3's
-attention starts from the regular pre-mapping, and the last layer's launch
-returns the streams that the model's final norm reads. Larger steps, where
-the regular kernels' expert scheduling wins, keep the regular path; so does
-every forward that is not a decode step. Whether a forward launches depends
-only on the forward, so every rank decides the same.
+With ``--decode-monokernel``, every layer of a decode step of at most
+``MAX_ROWS`` token rows runs its FFN half as one persistent launch a TP rank
+(``tokenspeed_kernel.ops.model.glm53_flash.monokernel``): the attention
+output's all-reduce, the attention post, the FFN mixes and norm, a MoE
+layer's (3-44) router and routed and shared MXFP4 experts or a dense layer's
+(0-2) block-FP8 MLP, the FFN all-reduce and the FFN post. The attention
+sublayer keeps the regular code and hands the launch its unreduced
+``o_proj`` output. A launch before another layer also computes that layer's
+attention mixes and input (its tail), so the next layer skips its mHC
+pre-mapping; before a DSA layer the tail also runs that layer's attention
+front (projections, norms, indexer query and key, the MLA cache and KPool
+writes), and the layer runs only its top-k selection, sparse core and
+``o_proj``. Layer 0's attention starts from the regular pre-mapping, and the
+last layer's launch returns the streams that the model's final norm reads.
+Larger steps, where the regular kernels' expert scheduling wins, keep the
+regular path; so does every forward that is not a decode step. Whether a
+forward launches depends only on the forward, so every rank decides the
+same.
 """
 
 from __future__ import annotations
@@ -62,7 +63,9 @@ from tokenspeed.runtime.distributed.process_group_manager import (
     process_group_manager as pg_manager,
 )
 from tokenspeed.runtime.execution.context import ForwardContext
+from tokenspeed.runtime.layers.activation import SiluAndMul
 from tokenspeed.runtime.layers.dense.fp8 import GroupFp8Rows, takes_group_fp8_rows
+from tokenspeed.runtime.layers.mlp import GatedMLPFusion
 from tokenspeed.runtime.models.monokernel import (
     MonokernelLayer,
     MonokernelState,
@@ -106,12 +109,12 @@ def takes_monokernel(rows: int, ctx: ForwardContext, served: tuple[int, ...]) ->
 
 
 def monokernel_layer_ids(config) -> tuple[int, ...]:
-    """The layers that run as launches: the MoE layers. The dense layers
-    before them keep the regular code."""
+    """The layers that run as launches: every layer, the dense layers and
+    the MoE layers after them."""
     return tuple(
         i
         for i in range(config.num_hidden_layers)
-        if config.mlp_layer_types[i] == "sparse"
+        if config.mlp_layer_types[i] in ("dense", "sparse")
     )
 
 
@@ -120,10 +123,11 @@ class Glm53FlashMonokernel:
     they share.
 
     Args:
-        model: The ``Glm53FlashModel``, its MoE layers built from the
-            monokernel layer class.
-        mapping: The parallel mapping: attention TP and MoE TP must be one
-            group, with MoE EP 1, no attention DP and one pipeline stage.
+        model: The ``Glm53FlashModel``, its layers built from the monokernel
+            layer class.
+        mapping: The parallel mapping: attention TP, MoE TP and dense TP
+            must be one group, with MoE EP 1, no attention DP and one
+            pipeline stage.
         tokens_per_request: A decode step's tokens a request: the text
             config's ``decode_tokens_per_request`` (a speculative verify's
             draft tokens, or 1).
@@ -135,11 +139,12 @@ class Glm53FlashMonokernel:
             and mapping.moe.ep_size == 1
             and not mapping.attn.has_dp
             and mapping.attn.tp_group == mapping.moe.tp_ep_group
+            and mapping.attn.tp_group == mapping.dense.tp_group
             and mapping.pp_size == 1
         ):
             raise RuntimeError(
-                "--decode-monokernel needs attention TP and MoE TP as one group "
-                "with MoE EP 1, no attention DP and one pipeline stage"
+                "--decode-monokernel needs attention TP, MoE TP and dense TP as "
+                "one group with MoE EP 1, no attention DP and one pipeline stage"
             )
         self.model = model
         self.mapping = mapping
@@ -177,49 +182,95 @@ class Glm53FlashMonokernel:
         # it.
         self.pending: tuple | None = None
 
+    def _ffn_tensors(self, layer) -> dict:
+        """A layer's FFN half as ``prepare_glm53_flash_ffn`` takes it: a MoE
+        layer's router and experts, or a dense layer's MLP.
+
+        Raises:
+            ValueError: The layer's FFN does not run in a launch.
+        """
+        config = self.model.config
+        constants = {
+            "rms_eps": config.rms_norm_eps,
+            "hc_eps": config.hc_eps,
+            "norm_eps": layer.post_attention_layernorm.variance_epsilon,
+            "sinkhorn_iters": config.hc_sinkhorn_iters,
+            "swiglu_limit": config.swiglu_limit,
+        }
+        tensors = {
+            "hc_fn": layer.hc_ffn_fn,
+            "hc_scale": layer.hc_ffn_scale,
+            "hc_base": layer.hc_ffn_base,
+            "norm": layer.post_attention_layernorm.weight,
+            "constants": constants,
+        }
+        mlp = layer.mlp
+        if not layer.is_moe_layer:
+            return {**tensors, "dense": self._dense_tensors(mlp)}
+        if not mlp.shared_expert_fused:
+            raise ValueError("the shared expert does not run in the routed launch")
+        constants.update(
+            routed_scale=config.routed_scaling_factor,
+            top_k=config.num_experts_per_tok,
+            n_group=config.n_group,
+            topk_group=config.topk_group,
+            norm_topk_prob=config.norm_topk_prob,
+            scoring_func=config.scoring_func,
+        )
+        return {
+            **tensors,
+            "gate": mlp.gate.weight,
+            "bias": mlp.gate.e_score_correction_bias,
+            "experts": mlp.experts,
+        }
+
+    def _dense_tensors(self, mlp) -> dict:
+        """A dense layer's MLP (``prepare_glm53_flash_ffn``'s ``dense``): its
+        block-FP8 projections, read in place, and the row counts at which
+        the regular path's producers quantize their inputs.
+
+        Raises:
+            ValueError: The MLP runs another activation or fusion, or its
+                projections take their producers' rows at different counts.
+        """
+        config = self.model.config
+        gate_up, down = mlp.gate_up_proj, mlp.down_proj
+        if (
+            mlp.fusion != GatedMLPFusion.NONE
+            or not isinstance(mlp.act_fn, SiluAndMul)
+            or mlp.act_fn.swiglu_limit != config.swiglu_limit
+        ):
+            raise ValueError("the dense MLP is not the unfused clamped SwiGLU")
+        rows = range(1, MAX_ROWS + 1)
+        fp8_rows = tuple(r for r in rows if takes_group_fp8_rows(gate_up, r))
+        if fp8_rows != tuple(r for r in rows if takes_group_fp8_rows(down, r)):
+            raise ValueError("the dense MLP's projections quantize their inputs apart")
+        return {
+            "w13": gate_up.weight,
+            "s13": gate_up.weight_scale_inv,
+            "w2": down.weight,
+            "s2": down.weight_scale_inv,
+            "expert_inter": config.moe_intermediate_size // self.world,
+            "fp8_rows": fp8_rows,
+        }
+
     def pack(self) -> None:
-        """Pack every MoE layer from the loaded weights and keep the row
-        counts every layer's launch serves: a step launches every MoE layer
-        or none, so a row count one launch refuses keeps the regular path.
+        """Pack every layer from the loaded weights and keep the row counts
+        every layer's launch serves: a step launches every layer or none, so
+        a row count one launch refuses keeps the regular path.
 
         Raises:
             ValueError: A layer cannot be packed; the error names every such
                 layer with its reasons.
             RuntimeError: The launches refuse every whole-request row count.
         """
-        config = self.model.config
         layers = self.model.layers
         request_rows = served_rows(self.tokens_per_request)
         unserved: dict[int, list[str]] = {}
         self.layers = {}
         for position, i in enumerate(self.layer_ids):
-            layer = layers[i]
-            if not layer.mlp.shared_expert_fused:
-                unserved[i] = ["the shared expert does not run in the routed launch"]
-                continue
-            tensors = {
-                "hc_fn": layer.hc_ffn_fn,
-                "hc_scale": layer.hc_ffn_scale,
-                "hc_base": layer.hc_ffn_base,
-                "norm": layer.post_attention_layernorm.weight,
-                "gate": layer.mlp.gate.weight,
-                "bias": layer.mlp.gate.e_score_correction_bias,
-                "experts": layer.mlp.experts,
-                "constants": {
-                    "rms_eps": config.rms_norm_eps,
-                    "hc_eps": config.hc_eps,
-                    "norm_eps": layer.post_attention_layernorm.variance_epsilon,
-                    "sinkhorn_iters": config.hc_sinkhorn_iters,
-                    "routed_scale": config.routed_scaling_factor,
-                    "swiglu_limit": config.swiglu_limit,
-                    "top_k": config.num_experts_per_tok,
-                    "n_group": config.n_group,
-                    "topk_group": config.topk_group,
-                    "norm_topk_prob": config.norm_topk_prob,
-                    "scoring_func": config.scoring_func,
-                },
-            }
             try:
+                tensors = self._ffn_tensors(layers[i])
                 if position + 1 < len(self.layer_ids):
                     # The next layer is a launch too: this launch ends with
                     # its attention boundary, and before a DSA layer with its
@@ -297,13 +348,15 @@ class Glm53FlashMonokernel:
                 glm53_flash_ffn_outputs(front or first, device) for _ in range(2)
             )
         # A launch waits on its peers and a cold compile can outlast the
-        # poll bound: every rank compiles every binary, then the ranks meet.
-        last = self.layers[self.layer_ids[-1]]
+        # poll bound: every rank compiles every binary (one layer of each
+        # kind: dense or MoE, with or without a tail and a DSA front), then
+        # the ranks meet.
+        kinds = {}
+        for packed in self.layers.values():
+            kinds.setdefault((packed.dense, packed.tail, packed.dsa), packed)
         for rows in self.rows:
-            glm53_flash_ffn_compile(first, rows, device, self.rank, first.tail)
-            glm53_flash_ffn_compile(last, rows, device, self.rank, last.tail)
-            if front is not None:
-                glm53_flash_ffn_compile(front, rows, device, self.rank, True)
+            for packed in kinds.values():
+                glm53_flash_ffn_compile(packed, rows, device, self.rank, packed.tail)
         dist.barrier(
             group=pg_manager.get_process_group("gloo", self.mapping.attn.tp_group)
         )
@@ -313,7 +366,7 @@ class Glm53FlashMonokernel:
             layer.monokernel_state = self.state
         self.model.monokernel = self
         logger.info(
-            f"Decode monokernel: GLM-5.3-Flash MoE layers {self.layer_ids[0]}-"
+            f"Decode monokernel: GLM-5.3-Flash layers {self.layer_ids[0]}-"
             f"{self.layer_ids[-1]}, steps of {', '.join(map(str, self.rows))} rows "
             f"of {self.tokens_per_request}-token requests"
         )
@@ -349,8 +402,8 @@ class Glm53FlashMonokernel:
         the calling layer: ``(x, post [rows, 4], comb, fp8 rows, front)``,
         the fp8 rows when ``fp8_consumer`` takes them
         (``takes_group_fp8_rows``), the DSA layer's attention front when the
-        tail ran it; None when the layer starts from its streams (the first
-        MoE layer)."""
+        tail ran it; None when the layer starts from its streams (layer
+        0)."""
         if self.pending is None:
             return None
         x, post, comb, codes, scales, front = self.pending
@@ -397,9 +450,12 @@ class Glm53FlashMonokernel:
             scratch=self.state.scratch,
             step=self.state.step,
             layer_index=layer_id,
-            # The peer copies alternate launch by launch. A served step
-            # launches every MoE layer (an even count), so the alternation
-            # spans steps.
+            # The peer copies alternate launch by launch within a step. A
+            # served step launches every layer (45, an odd count): the
+            # step's last launch and the next step's first take the same
+            # copy, and the regular collectives between them (the
+            # embedding's and the logits' among them) keep the ranks within
+            # one launch (docs/design/monokernel.md).
             parity=self.launches % 2,
             bases=self.bases,
             rank=self.rank,
@@ -429,9 +485,9 @@ class Glm53FlashMonokernel:
 
 
 class Glm53FlashFfnMonokernelLayer(MonokernelLayer):
-    """A GLM-5.3-Flash MoE decoder layer whose served decode steps run the
-    regular attention sublayer, then the FFN half as one launch. Put it
-    before ``Glm53FlashDecoderLayer`` in the bases."""
+    """A GLM-5.3-Flash decoder layer (dense or MoE) whose served decode steps
+    run the regular attention sublayer, then the FFN half as one launch. Put
+    it before ``Glm53FlashDecoderLayer`` in the bases."""
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
