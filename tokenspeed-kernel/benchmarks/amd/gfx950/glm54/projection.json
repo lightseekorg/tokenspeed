@@ -1,0 +1,230 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "glm54.gemm.mv/c1-decode-lm_head",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "gemm",
+        "mode": "mv",
+        "parameters": {
+          "M": 4,
+          "N": 19360,
+          "K": 6144,
+          "dtype": "bfloat16"
+        },
+        "cold_cache": true,
+        "seed": 5460
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.gemm.mm/c4-full-decode-lm_head",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 16,
+          "N": 19360,
+          "K": 6144,
+          "quant": "none",
+          "dtype": "bfloat16"
+        },
+        "cold_cache": true,
+        "seed": 5462
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.gemm.mm/c16-decode-router",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 40,
+          "N": 256,
+          "K": 6144,
+          "quant": "none",
+          "out_dtype": "float32",
+          "dtype": "bfloat16"
+        },
+        "cold_cache": true,
+        "seed": 5465
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.gemm.bmm/c16-decode-value",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "gemm",
+        "mode": "bmm",
+        "parameters": {
+          "batch": 8,
+          "M": 40,
+          "N": 256,
+          "K": 512,
+          "dtype": "bfloat16",
+          "b_n_stride_one": false,
+          "token_major": true
+        },
+        "cold_cache": true,
+        "seed": 5466
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.gemm.mm/c32-decode-router",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 96,
+          "N": 256,
+          "K": 6144,
+          "quant": "none",
+          "out_dtype": "float32",
+          "dtype": "bfloat16"
+        },
+        "cold_cache": true,
+        "seed": 5467
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.gemm.bmm/c32-decode-value",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "gemm",
+        "mode": "bmm",
+        "parameters": {
+          "batch": 8,
+          "M": 96,
+          "N": 256,
+          "K": 512,
+          "dtype": "bfloat16",
+          "b_n_stride_one": false,
+          "token_major": true
+        },
+        "cold_cache": true,
+        "seed": 5468
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.gemm.mv/c16-decode-index_key",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "gemm",
+        "mode": "mv",
+        "parameters": {
+          "M": 40,
+          "N": 160,
+          "K": 6144,
+          "dtype": "bfloat16"
+        },
+        "cold_cache": true,
+        "seed": 5469
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.gemm.mm/c16-decode-index_weights",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 40,
+          "N": 32,
+          "K": 6144,
+          "quant": "none",
+          "out_dtype": "float32",
+          "dtype": "bfloat16"
+        },
+        "cold_cache": true,
+        "seed": 5470
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.gemm.mv/c32-decode-index_key",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "gemm",
+        "mode": "mv",
+        "parameters": {
+          "M": 96,
+          "N": 160,
+          "K": 6144,
+          "dtype": "bfloat16"
+        },
+        "cold_cache": true,
+        "seed": 5471
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.gemm.mm/c32-decode-index_weights",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 96,
+          "N": 32,
+          "K": 6144,
+          "quant": "none",
+          "out_dtype": "float32",
+          "dtype": "bfloat16"
+        },
+        "cold_cache": true,
+        "seed": 5472
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    }
+  ]
+}

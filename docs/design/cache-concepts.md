@@ -1009,7 +1009,13 @@ Cache recipes size per-slot records, pre-convolution rings (`T + 3` rows of
 `retained_slot_state` to `RequestSlotLayout(max_bs).capacity` rows via
 `kda_execution_slot_bytes`, independent of `max_resident_requests`. Routing and
 `prepared_round_state` are budgeted by verify batch size; prefill-only engines
-allocate no decode records. On Kimi-K3 TP8 (`T = 4`, `C = 16`, 69 layers,
+allocate no decode records. Every decode round runs the retained verify and
+commit, ordinary decode with a window of one, so a decode role allocates this
+workspace when its pool binds (the recipe's `uses_paged_state_verify`), in the
+restorable attention-state region, and no commit or startup warmup depends on
+an earlier forward having allocated it. GLM-5.3-Flash's planned workspace also
+holds its request-local KPool tails, which the cache pool allocates itself
+(`pool_workspace_bytes`). On Kimi-K3 TP8 (`T = 4`, `C = 16`, 69 layers,
 4,608 BF16 channels): 4.245 MiB ring + 19.41 MiB FP32 records + 8 B state =
 23.65 MiB/slot. Adding LCM pages grows dense checkpoint capacity without
 growing the record budget.

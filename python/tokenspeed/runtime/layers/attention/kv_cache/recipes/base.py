@@ -95,8 +95,10 @@ class CacheRecipe(ABC):
     # Set as a class attribute by every subclass; OrdinaryRecipe takes it per
     # instance because its four families differ by nothing else.
     family: CacheModelFamily
-    # Families whose linear backend verifies speculative rounds from paged
-    # state set this; their ``workspace_bytes`` is that backend's staging.
+    # Families whose linear backend verifies decode rounds from paged state
+    # set this; their ``workspace_bytes``, less the pool's own share
+    # (``pool_workspace_bytes``), is that backend's staging, which the
+    # registry allocates when the pool binds.
     uses_paged_state_verify: ClassVar[bool] = False
 
     @property
@@ -321,6 +323,7 @@ class CacheRecipe(ABC):
                 else workspace_bytes + resident_storage.device_budget_bytes
             ),
             fixed_workspace_bytes=workspace_bytes,
+            pool_workspace_bytes=self.pool_workspace_bytes(),
             local_parent_limit=local_limit,
             agreed_parent_limit=capacity,
             uses_paged_state_verify=self.uses_paged_state_verify,
@@ -761,6 +764,11 @@ class CacheRecipe(ABC):
 
     def workspace_bytes(self) -> int:
         """Cache-adjacent fixed allocation this family also needs."""
+        return 0
+
+    def pool_workspace_bytes(self) -> int:
+        """The share of :meth:`workspace_bytes` the cache pool allocates
+        itself; the attention backends allocate the rest."""
         return 0
 
     @cached_property

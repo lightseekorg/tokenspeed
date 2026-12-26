@@ -1,0 +1,255 @@
+{
+  "schema_version": 1,
+  "common_parameters": {
+    "quant": "mxfp8",
+    "block_size": [
+      [
+        1,
+        32
+      ]
+    ],
+    "out_dtype": "bfloat16"
+  },
+  "cases": [
+    {
+      "id": "glm54.gemm.mm/c1-decode-o_proj",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 4,
+          "N": 6144,
+          "K": 2048
+        },
+        "cold_cache": true,
+        "seed": 5434
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.gemm.mm/c4-decode-o_proj",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 8,
+          "N": 6144,
+          "K": 2048
+        },
+        "cold_cache": true,
+        "seed": 5435
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.gemm.mm/c16-decode-qkv_a",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 40,
+          "N": 2624,
+          "K": 6144
+        },
+        "cold_cache": true,
+        "seed": 5436
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.gemm.mm/c16-decode-q_b",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 40,
+          "N": 2048,
+          "K": 2048
+        },
+        "cold_cache": true,
+        "seed": 5437
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.gemm.mm/c16-decode-o_proj",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 40,
+          "N": 6144,
+          "K": 2048
+        },
+        "cold_cache": true,
+        "seed": 5438
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.gemm.mm/c16-decode-shared_up",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 40,
+          "N": 512,
+          "K": 6144
+        },
+        "cold_cache": true,
+        "seed": 5439
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.gemm.mm/c16-decode-shared_down",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 40,
+          "N": 6144,
+          "K": 256
+        },
+        "cold_cache": true,
+        "seed": 5440
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.gemm.mm/c32-decode-qkv_a",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 96,
+          "N": 2624,
+          "K": 6144
+        },
+        "cold_cache": true,
+        "seed": 5441
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.gemm.mm/c32-decode-q_b",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 96,
+          "N": 2048,
+          "K": 2048
+        },
+        "cold_cache": true,
+        "seed": 5442
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.gemm.mm/c32-decode-o_proj",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 96,
+          "N": 6144,
+          "K": 2048
+        },
+        "cold_cache": true,
+        "seed": 5443
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.gemm.mm/c32-decode-shared_up",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 96,
+          "N": 512,
+          "K": 6144
+        },
+        "cold_cache": true,
+        "seed": 5444
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.gemm.mm/c32-decode-shared_down",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 96,
+          "N": 6144,
+          "K": 256
+        },
+        "cold_cache": true,
+        "seed": 5445
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    }
+  ]
+}
