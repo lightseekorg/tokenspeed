@@ -295,6 +295,12 @@ private:
         kDropped = 3,       // Logically dropped across all tiers
     };
 
+    struct SubtreeCkptDelta {
+        std::int32_t any{0};
+        std::int32_t lower{0};
+        std::int32_t host{0};
+    };
+
     struct CkptStateUndoEntry {
         const BoundaryTree::Node* node{nullptr};
         PlanCkptState prev{PlanCkptState::kLive};
@@ -479,6 +485,7 @@ private:
     }
 
     PlanCkptState ckptState(const BoundaryTree::Node& node) const noexcept {
+        if (ckpt_plan_state_.empty()) return PlanCkptState::kLive;
         const auto it = ckpt_plan_state_.find(&node);
         return it == ckpt_plan_state_.end() ? PlanCkptState::kLive : it->second;
     }
@@ -505,39 +512,24 @@ private:
     }
 
     bool isLiveDevNode(const BoundaryTree::Node& node) const noexcept {
-        return node.IsDeviceCheckpointNode() && !dev_cleared_nodes_.contains(&node);
+        return node.IsDeviceCheckpointNode() && (dev_cleared_nodes_.empty() || !dev_cleared_nodes_.contains(&node));
     }
 
     auto anyShadow() const noexcept {
-        return subtree_or::MakeShadowView(
-            &any_cleared_children_delta_, [this](const BoundaryTree::Node& n) { return hasLiveCheckpointAt(n); },
-            [](const BoundaryTree::Node& n) { return n.ChildrenWithAnyCkpt(); });
-    }
-    auto anyShadowMut() noexcept {
-        return subtree_or::MakeShadowOverlay(
-            any_cleared_children_delta_, [this](const BoundaryTree::Node& n) { return hasLiveCheckpointAt(n); },
+        return subtree_or::MakePackedShadowView<&SubtreeCkptDelta::any>(
+            &ckpt_cleared_children_delta_, [this](const BoundaryTree::Node& n) { return hasLiveCheckpointAt(n); },
             [](const BoundaryTree::Node& n) { return n.ChildrenWithAnyCkpt(); });
     }
 
     auto lowerShadow() const noexcept {
-        return subtree_or::MakeShadowView(
-            &lower_cleared_children_delta_, [this](const BoundaryTree::Node& n) { return hasLiveLowerCheckpointAt(n); },
-            [](const BoundaryTree::Node& n) { return n.ChildrenWithLowerCkpt(); });
-    }
-    auto lowerShadowMut() noexcept {
-        return subtree_or::MakeShadowOverlay(
-            lower_cleared_children_delta_, [this](const BoundaryTree::Node& n) { return hasLiveLowerCheckpointAt(n); },
+        return subtree_or::MakePackedShadowView<&SubtreeCkptDelta::lower>(
+            &ckpt_cleared_children_delta_, [this](const BoundaryTree::Node& n) { return hasLiveLowerCheckpointAt(n); },
             [](const BoundaryTree::Node& n) { return n.ChildrenWithLowerCkpt(); });
     }
 
     auto hostShadow() const noexcept {
-        return subtree_or::MakeShadowView(
-            &host_cleared_children_delta_, [this](const BoundaryTree::Node& n) { return hasLiveHostCheckpointAt(n); },
-            [](const BoundaryTree::Node& n) { return n.ChildrenWithHostCkpt(); });
-    }
-    auto hostShadowMut() noexcept {
-        return subtree_or::MakeShadowOverlay(
-            host_cleared_children_delta_, [this](const BoundaryTree::Node& n) { return hasLiveHostCheckpointAt(n); },
+        return subtree_or::MakePackedShadowView<&SubtreeCkptDelta::host>(
+            &ckpt_cleared_children_delta_, [this](const BoundaryTree::Node& n) { return hasLiveHostCheckpointAt(n); },
             [](const BoundaryTree::Node& n) { return n.ChildrenWithHostCkpt(); });
     }
 
@@ -586,18 +578,27 @@ private:
         return !subtree_or::HasOtherActiveChild(devShadow(), &parent, &prev_child);
     }
 
+    // Fused lockstep upward OR propagation for (any, lower, host) using one packed hash-map
+    // lookup per ancestor hop. Supports both monotonic forward clearing and reversible rollback.
     void propagateCkptShadowFlip(const BoundaryTree::Node& node, bool old_any, bool old_lower, bool old_host) {
-        if (hasLiveAnyInSubtree(node) != old_any) {
-            auto s = anyShadowMut();
-            subtree_or::PropagateFlip(s, &node, old_any);
-        }
-        if (hasLiveLowerInSubtree(node) != old_lower) {
-            auto s = lowerShadowMut();
-            subtree_or::PropagateFlip(s, &node, old_lower);
-        }
-        if (hasLiveHostInSubtree(node) != old_host) {
-            auto s = hostShadowMut();
-            subtree_or::PropagateFlip(s, &node, old_host);
+        std::int32_t d_any = (hasLiveAnyInSubtree(node) ? 1 : 0) - (old_any ? 1 : 0);
+        std::int32_t d_lower = (hasLiveLowerInSubtree(node) ? 1 : 0) - (old_lower ? 1 : 0);
+        std::int32_t d_host = (hasLiveHostInSubtree(node) ? 1 : 0) - (old_host ? 1 : 0);
+        for (const BoundaryTree::Node* anc = node.parent; anc != nullptr && (d_any | d_lower | d_host) != 0;
+             anc = anc->parent) {
+            auto& entry = ckpt_cleared_children_delta_[anc];
+            if (d_any != 0) {
+                d_any = subtree_or::ApplyShadowStep(anc->ChildrenWithAnyCkpt(), entry.any, d_any,
+                                                    [&]() { return hasLiveCheckpointAt(*anc); });
+            }
+            if (d_lower != 0) {
+                d_lower = subtree_or::ApplyShadowStep(anc->ChildrenWithLowerCkpt(), entry.lower, d_lower,
+                                                      [&]() { return hasLiveLowerCheckpointAt(*anc); });
+            }
+            if (d_host != 0) {
+                d_host = subtree_or::ApplyShadowStep(anc->ChildrenWithHostCkpt(), entry.host, d_host,
+                                                     [&]() { return hasLiveHostCheckpointAt(*anc); });
+            }
         }
     }
 
@@ -713,8 +714,6 @@ private:
             dev_removed_locs_.reserve(4096);
             dev_removals_.reserve(4096);
             dev_removed_count_by_node_.reserve(1024);
-            dev_cleared_nodes_.reserve(1024);
-            dev_cleared_children_delta_.reserve(1024);
         }
         if (!dev_removed_locs_.insert(loc).second) return false;
         dev_plan_.Remove(group, loc);
@@ -2083,9 +2082,7 @@ private:
     std::unordered_set<ContentHash> dropped_ckpts_;
     std::unordered_set<ContentHash> dev_released_ckpts_;
     std::unordered_map<const BoundaryTree::Node*, PlanCkptState> ckpt_plan_state_;
-    std::unordered_map<const BoundaryTree::Node*, std::int32_t> any_cleared_children_delta_;
-    std::unordered_map<const BoundaryTree::Node*, std::int32_t> lower_cleared_children_delta_;
-    std::unordered_map<const BoundaryTree::Node*, std::int32_t> host_cleared_children_delta_;
+    std::unordered_map<const BoundaryTree::Node*, SubtreeCkptDelta> ckpt_cleared_children_delta_;
     std::vector<CkptStateUndoEntry> ckpt_state_undo_log_;
     std::unordered_map<const BoundaryTree::Node*, std::int32_t> dev_removed_count_by_node_;
     std::unordered_set<const BoundaryTree::Node*> dev_cleared_nodes_;

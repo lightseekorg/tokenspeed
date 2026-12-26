@@ -164,7 +164,7 @@ public:
     bool Self(const Node* node) const noexcept { return self_fn_(*node); }
     std::int32_t ChildCount(const Node* node) const noexcept {
         const std::int32_t base = base_count_fn_(*node);
-        if (cleared_delta_ == nullptr) return base;
+        if (cleared_delta_ == nullptr || cleared_delta_->empty()) return base;
         const auto it = cleared_delta_->find(node);
         const std::int32_t cleared = (it == cleared_delta_->end()) ? 0 : it->second;
         return std::max<std::int32_t>(0, base - cleared);
@@ -192,6 +192,7 @@ public:
     bool Self(const Node* node) const noexcept { return self_fn_(*node); }
     std::int32_t ChildCount(const Node* node) const noexcept {
         const std::int32_t base = base_count_fn_(*node);
+        if (cleared_delta_.empty()) return base;
         const auto it = cleared_delta_.find(node);
         const std::int32_t cleared = (it == cleared_delta_.end()) ? 0 : it->second;
         return std::max<std::int32_t>(0, base - cleared);
@@ -210,6 +211,54 @@ private:
     SelfFn self_fn_;
     BaseCountFn base_count_fn_;
 };
+
+// Updates one field of a packed cleared-children shadow delta entry and returns the
+// next upward delta (+1, -1, or 0), evaluating `self_fn` lazily only on 0 <-> 1 crossings.
+template <typename SelfFn>
+constexpr std::int32_t ApplyShadowStep(std::int32_t base, std::int32_t& cleared, std::int32_t delta,
+                                       SelfFn&& self_fn) noexcept {
+    if (delta == 0) return 0;
+    const std::int32_t old_count = std::max<std::int32_t>(0, base - cleared);
+    cleared -= delta;
+    const std::int32_t new_count = std::max<std::int32_t>(0, base - cleared);
+    if (old_count > 0 && new_count > 0) return 0;
+    const bool self = self_fn();
+    const bool old_has = self || old_count > 0;
+    const bool new_has = self || new_count > 0;
+    return (new_has ? 1 : 0) - (old_has ? 1 : 0);
+}
+
+// Read-only trait over an immutable pointer tree plus a packed cleared-children delta struct map.
+template <typename Node, typename Entry, std::int32_t Entry::*Field, typename SelfFn, typename BaseCountFn>
+class PackedShadowViewTrait {
+public:
+    using DeltaMap = std::unordered_map<const Node*, Entry>;
+
+    PackedShadowViewTrait(const DeltaMap* cleared_delta, SelfFn self_fn, BaseCountFn base_count_fn) noexcept
+        : cleared_delta_{cleared_delta}, self_fn_{std::move(self_fn)}, base_count_fn_{std::move(base_count_fn)} {}
+
+    const Node* Parent(const Node* node) const noexcept { return node->parent; }
+    bool Valid(const Node* node) const noexcept { return node != nullptr; }
+    bool Self(const Node* node) const noexcept { return self_fn_(*node); }
+    std::int32_t ChildCount(const Node* node) const noexcept {
+        const std::int32_t base = base_count_fn_(*node);
+        if (cleared_delta_ == nullptr || cleared_delta_->empty()) return base;
+        const auto it = cleared_delta_->find(node);
+        const std::int32_t cleared = (it == cleared_delta_->end()) ? 0 : (it->second.*Field);
+        return std::max<std::int32_t>(0, base - cleared);
+    }
+
+private:
+    const DeltaMap* cleared_delta_;
+    SelfFn self_fn_;
+    BaseCountFn base_count_fn_;
+};
+
+template <auto Field, typename Node, typename Entry, typename SelfFn, typename BaseCountFn>
+PackedShadowViewTrait<Node, Entry, Field, SelfFn, BaseCountFn> MakePackedShadowView(
+    const std::unordered_map<const Node*, Entry>* delta, SelfFn&& self_fn, BaseCountFn&& base_count_fn) noexcept {
+    return {delta, std::forward<SelfFn>(self_fn), std::forward<BaseCountFn>(base_count_fn)};
+}
 
 template <typename Node, typename SelfFn, typename BaseCountFn>
 ShadowViewTrait<Node, SelfFn, BaseCountFn> MakeShadowView(const std::unordered_map<const Node*, std::int32_t>* delta,
