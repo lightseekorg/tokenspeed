@@ -217,7 +217,7 @@ python3 test/ci_system/kernel_benchmark_ci.py \
   --base-ref <target-commit> \
   --candidate-ref <candidate-commit> \
   --output-dir /tmp/tokenspeed-kernel-benchmark \
-  --measurement-rounds 3
+  --measurement-rounds 5
 ```
 
 `--measurement-rounds` is the total number of rounds for cases that the first

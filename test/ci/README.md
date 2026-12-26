@@ -677,7 +677,7 @@ uses isolated compilation caches. The automated task explicitly disables
 profiling so regression measurements match production execution as closely as
 possible. Direct manual worker runs on AMD retain Proton as their default.
 A benchmark fails only when it exceeds both its merge-base relative and absolute
-regression limits in each of three measurement rounds. Only cases that the
+regression limits in each of five measurement rounds. Only cases that the
 first round finds outside their budgets are re-measured, so a passing run costs
 no extra time. Rounds that do not all exceed the budgets, and successful
 added, changed, or missing cases, remain informational. Correctness, execution, environment, and
