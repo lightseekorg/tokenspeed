@@ -150,12 +150,14 @@ TEST(CacheOperationTest, SnapshotStoreMayCarryNoPageRowsButNeverADuplicate) {
                                  .request_id = "s",
                                  .request_pool_index = 3,
                                  .snapshot_slot = 2,
-                                 .transfers = {CacheTransfer{0, 5, 7}, CacheTransfer{1, 5, 7}}};
+                                 .transfers = {CacheTransfer{0, 5, 7}, CacheTransfer{1, 5, 7}},
+                                 .source_pinned = true};
     SnapshotStoreBatch batch({blob_only, pages});
     ASSERT_EQ(batch.op_ids, std::vector<std::uint32_t>({3, 4}));
     EXPECT_EQ(batch.request_ids, std::vector<std::string>({"r", "s"}));
     EXPECT_EQ(batch.request_pool_indices, std::vector<std::int32_t>({2, 3}));
     EXPECT_EQ(batch.snapshot_slots, std::vector<std::int32_t>({1, 2}));
+    EXPECT_EQ(batch.source_pinned, std::vector<bool>({false, true}));
     EXPECT_TRUE(batch.src_pages[0].empty());
     EXPECT_EQ(batch.group_ids[1], std::vector<std::uint32_t>({0, 1}));
     EXPECT_EQ(batch.src_pages[1], std::vector<std::int32_t>({5, 5}));
@@ -994,9 +996,9 @@ TEST(CacheOperationTest, RetractionReleaseEstimateExcludesBlocksOwnedByAnotherRe
                                 CacheBoundaryKind::kChunk);
 
     CacheBlockRef other_request_ref = tables[0].Blocks()[1];
-    EXPECT_EQ(coordinator.EstimateReleasableCapacity(tables).shared_lcm_blocks, 1);
+    EXPECT_EQ(coordinator.EstimateReleasableCapacity(tables).device_lcm_blocks, 1);
     other_request_ref.reset();
-    EXPECT_EQ(coordinator.EstimateReleasableCapacity(tables).shared_lcm_blocks, 2);
+    EXPECT_EQ(coordinator.EstimateReleasableCapacity(tables).device_lcm_blocks, 2);
 }
 
 TEST(CacheOperationTest, DecodeRejectsRequestWhoseMaximumExtentCannotFitDevice) {

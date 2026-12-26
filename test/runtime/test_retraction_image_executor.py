@@ -34,7 +34,6 @@ from __future__ import annotations
 
 import os
 import sys
-import time
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
@@ -267,7 +266,14 @@ def _build(
         slot_state = _SlotState()
     write_stream = Mock(name="write_stream")
     load_stream = Mock(name="load_stream")
-    lane_names = ("ordered", "pinned", "snapshot", "restore_l2", "restore_pool")
+    lane_names = (
+        "ordered",
+        "pinned",
+        "snapshot",
+        "pinned_snapshot",
+        "restore_l2",
+        "restore_pool",
+    )
     if l2_tier:
         lane_names += ("load",)
     lanes = {name: Mock(name=f"{name}_lane") for name in lane_names}

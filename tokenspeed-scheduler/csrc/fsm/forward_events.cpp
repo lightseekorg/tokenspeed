@@ -203,8 +203,15 @@ Retracted SnapshotRetractEvent::retract(State&& state, ResumeShape shape) {
     _assert(coordinator_ != nullptr, "SnapshotRetractEvent requires a cache coordinator");
     _assert(state.resources.results_in_flight == 0, "a retraction victim must be quiescent");
     ForwardResources& resources = state.resources;
-    // The pages are released -- and may be granted away in this very round --
-    // because the store reads them ahead of any reuse (stream-ordered).
+    const std::int32_t previous_slot = resources.req_pool_index.slot_;
+    const std::uint64_t previous_slot_generation = resources.req_pool_index.generation();
+    if (out_pinned_slot_ != nullptr) {
+        *out_pinned_slot_ = std::move(resources.req_pool_index);
+    }
+    // The pages are released from the request's tables. For stream-ordered
+    // retractions they may be granted away in this very round; for pinned
+    // async retractions TierTransferManager keeps the Device source refs alive
+    // until their store ACKs.
     FreeBlockTables(*coordinator_, resources.block_tables);
     const std::int32_t computed_tokens = std::visit(
         [&](const auto& resume) -> std::int32_t {
@@ -216,8 +223,8 @@ Retracted SnapshotRetractEvent::retract(State&& state, ResumeShape shape) {
         },
         shape);
     return Retracted{
-        .previous_slot = resources.req_pool_index.slot_,
-        .previous_slot_generation = resources.req_pool_index.generation(),
+        .previous_slot = previous_slot,
+        .previous_slot_generation = previous_slot_generation,
         .committed_tokens = resources.token_container->Size(),
         .computed_tokens = computed_tokens,
         .token_container = resources.token_container,

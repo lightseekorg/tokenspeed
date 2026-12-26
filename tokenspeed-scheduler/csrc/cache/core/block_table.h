@@ -73,6 +73,12 @@ public:
     std::int32_t NumBlocks() const { return static_cast<std::int32_t>(blocks_.size()); }
     std::int32_t AvailableTokens() const { return available_tokens_; }
     std::int32_t ReclaimedPrefixBlocks() const { return reclaimed_prefix_blocks_; }
+    BlockPool::AffinityHint PreferredParent() const noexcept { return preferred_parent_; }
+    void SetPreferredParent(BlockPool::AffinityHint hint) noexcept { preferred_parent_ = hint; }
+    std::int32_t PreferredParentId() const noexcept { return preferred_parent_.parent_id; }
+    void SetPreferredParentId(std::int32_t parent_id) noexcept {
+        preferred_parent_ = parent_id == 0 ? BlockPool::AffinityHint{} : BlockPool::AffinityHint{parent_id, 0};
+    }
 
     // From now on this table's slots count their parents in `active_parents`.
     // The coordinator binds every table it admits or restores into before
@@ -188,6 +194,7 @@ private:
         blocks_.clear();
         page_ids_.clear();
         parents_.clear();
+        preferred_parent_ = {};
     }
     void refresh(std::uint32_t group_id, std::size_t first, std::size_t count) {
         for (std::size_t slot = first; slot < first + count; ++slot) {
@@ -212,6 +219,9 @@ private:
     // null hole at every slid-out slot, so reclaim cannot infer this frontier
     // from the first null slot.
     std::int32_t reclaimed_prefix_blocks_{0};
+    // Preferred parent hint (ID + binding generation) for Request-Affinity
+    // allocation on packed Host groups ({0, 0} = none).
+    BlockPool::AffinityHint preferred_parent_{};
     // Where the slots count their parents; null until a coordinator binds it.
     ActiveParents* active_parents_{nullptr};
 };

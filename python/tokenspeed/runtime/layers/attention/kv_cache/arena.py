@@ -24,14 +24,20 @@ from __future__ import annotations
 
 import math
 import mmap
+import weakref
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from typing import Any
 
 import numpy as np
 import torch
 from tokenspeed_kernel import host_memory
-from tokenspeed_kernel.ops.kvcache import zero_byte_ranges, zero_page_groups
+from tokenspeed_kernel.ops.kvcache import (
+    copy_byte_ranges,
+    zero_byte_ranges,
+    zero_page_groups,
+)
 from tokenspeed_kernel.ops.kvcache.triton import copy_page_fields
 
 from tokenspeed.runtime.cache.host_allocation import (
@@ -46,9 +52,13 @@ from tokenspeed.runtime.cache.host_allocation import (
 from tokenspeed.runtime.layers.attention.kv_cache.offload import SparseKVOffload
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
     CacheRuntimeContract,
+    virtual_block_count,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
+    CacheFieldLayout,
+    CacheGroupLayout,
     CacheMemoryPlan,
+    CachePlaneLayout,
     is_flat_kv_plane,
     is_mxfp8_scale_field,
     uses_atom_pages,
@@ -65,6 +75,43 @@ from tokenspeed.runtime.utils.host_sync import allow_host_sync
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 logger = get_colorful_logger(__name__)
+
+_HOST_RDMA_MAX_CHUNK_BYTES = 4 << 30
+
+
+def can_use_cute_host_byte_ops(device: str | torch.device) -> bool:
+    """Return whether CuTeDSL GPU-driven host byte range kernels are supported."""
+    if torch.device(device).type != "cuda" or torch.version.hip is not None:
+        return False
+    try:
+        from tokenspeed_kernel.platform import current_platform
+
+        return bool(current_platform().is_hopper_plus)
+    except Exception:
+        return False
+
+
+def _host_rdma_registration_chunks(
+    base_address: int,
+    total_bytes: int,
+    parent_bytes: int,
+    *,
+    max_chunk_bytes: int = _HOST_RDMA_MAX_CHUNK_BYTES,
+) -> tuple[tuple[int, int], ...]:
+    """Split a contiguous Host buffer into parent- and OS-page-aligned RDMA MRs."""
+    if total_bytes <= 0:
+        return ()
+    unit = math.lcm(max(1, parent_bytes), mmap.PAGESIZE)
+    chunk_bytes = max(1, max_chunk_bytes // unit) * unit
+    if total_bytes <= chunk_bytes:
+        return ((base_address, total_bytes),)
+    chunks: list[tuple[int, int]] = []
+    offset = 0
+    while offset < total_bytes:
+        size = min(chunk_bytes, total_bytes - offset)
+        chunks.append((base_address + offset, size))
+        offset += size
+    return tuple(chunks)
 
 
 def _copy_waves(
@@ -168,6 +215,14 @@ class CacheArena:
         backup_device_kv: bool | None = None,
         storage_plan: CacheStoragePlan | None = None,
         device_pool: torch.cuda.MemPool | None = None,
+        unified_host_storage=None,
+        use_unified_host_storage: bool = False,
+        host_block_alignment: int = 1,
+        host_register_chunk_bytes: int = 0,
+        host_register_serialize: bool = False,
+        host_headroom_bytes: int | None = None,
+        nprocs_per_node: int = 1,
+        world_cpu_group=None,
     ):
         if not cache_group_specs:
             raise ValueError(
@@ -210,6 +265,10 @@ class CacheArena:
         self.regions: dict[str, torch.Tensor] = {}
         self._registered_host_regions: dict[str, _RegisteredHostBuffer] = {}
         self._device_pool = device_pool
+        self.unified_host_storage = None
+        self._owns_unified_host_storage = False
+        self._unified_host_group_ids: frozenset[str] = frozenset()
+        self._host_cache_executor_ref: weakref.ReferenceType[Any] | None = None
         # Device history regions and SparseKVOffload's GPU hot/metadata buffers
         # live in the memory saver's kv_cache pool; pinned Host regions (sparse
         # offload history) are allocated outside the CUDA VMM pool and, when
@@ -304,9 +363,16 @@ class CacheArena:
             # PCIe gathers do not traverse QPI/UPI links.
             host_node = host_memory.host_numa_node(device_index)
         self._host_numa_node = host_node
+        use_unified = unified_host_storage is not None or (
+            use_unified_host_storage
+            and self.offload_config is not None
+            and bool(self.offload_config.independent_group_ids)
+        )
+        if unified_host_storage is not None and self.offload_config is None:
+            raise ValueError("unified_host_storage requires an active offload_config")
         allocated_regions: dict[str, torch.Tensor] = {}
         try:
-            if host_regions and register_host:
+            if not use_unified and host_regions and register_host:
                 specs = []
                 for region in host_regions:
                     chunk, alignment = _host_registration_chunks(
@@ -334,7 +400,7 @@ class CacheArena:
                     allocated_regions[region.region_id] = torch.frombuffer(
                         backing, dtype=torch.uint8, count=region.size_bytes
                     )
-            elif host_regions:
+            elif not use_unified and host_regions:
                 pow2_host_bytes = sum(
                     1 << (region.size_bytes - 1).bit_length() for region in host_regions
                 )
@@ -374,19 +440,79 @@ class CacheArena:
                             device=device,
                             pin_memory=False,
                         )
-            self.regions = {
-                region.region_id: allocated_regions[region.region_id]
-                for region in self.storage_plan.regions
-            }
-            self._field_bindings = {b.field_id: b for b in self.storage_plan.fields}
-            self._fields: dict[str, torch.Tensor] = {
-                field.field_id: self._bind(field) for field in plan.fields
-            }
-            if self.offload_config is not None:
+            if use_unified:
+                if unified_host_storage is not None:
+                    self.unified_host_storage = unified_host_storage
+                    self._owns_unified_host_storage = False
+                else:
+                    self.unified_host_storage = self._allocate_unified_host_storage(
+                        allocated_regions=allocated_regions,
+                        cache_group_specs=cache_group_specs,
+                        host_node=host_node,
+                        register_host=register_host,
+                        block_alignment=host_block_alignment,
+                        register_chunk_bytes=host_register_chunk_bytes,
+                        register_serialize=host_register_serialize,
+                        host_headroom_bytes=host_headroom_bytes,
+                        nprocs_per_node=nprocs_per_node,
+                        world_cpu_group=world_cpu_group,
+                    )
+                    self._owns_unified_host_storage = True
+                self.regions = {
+                    region.region_id: allocated_regions[region.region_id]
+                    for region in device_regions
+                }
+                self._field_bindings = {b.field_id: b for b in self.storage_plan.fields}
+                selected_offload = frozenset(self.offload_config.field_ids)
+                self._fields: dict[str, torch.Tensor] = {}
+                for field in plan.fields:
+                    if field.field_id in selected_offload:
+                        spec = self._cache_group_specs_by_id[field.group_id]
+                        self._fields[field.field_id] = (
+                            self.unified_host_storage.bind_field_pages_view(
+                                field.group_id,
+                                field.field_id,
+                                page_tokens=spec.rows_per_page,
+                                row_shape=field.shape[1:],
+                                dtype=field.dtype,
+                            )
+                        )
+                    else:
+                        self._fields[field.field_id] = self._bind(field)
                 self.offload = SparseKVOffload(
-                    self, self.offload_config, workspaces=self.storage_plan.workspaces
+                    self,
+                    self.offload_config,
+                    workspaces=self.storage_plan.workspaces,
+                    host_storage=self.unified_host_storage,
                 )
+            else:
+                self.regions = {
+                    region.region_id: allocated_regions[region.region_id]
+                    for region in self.storage_plan.regions
+                }
+                self._field_bindings = {b.field_id: b for b in self.storage_plan.fields}
+                self._fields = {
+                    field.field_id: self._bind(field) for field in plan.fields
+                }
+                if self.offload_config is not None:
+                    self.offload = SparseKVOffload(
+                        self,
+                        self.offload_config,
+                        workspaces=self.storage_plan.workspaces,
+                    )
         except BaseException:
+            if (
+                self._owns_unified_host_storage
+                and self.unified_host_storage is not None
+            ):
+                try:
+                    self.unified_host_storage.discard()
+                except Exception:
+                    logger.exception(
+                        "Could not discard unified HostCacheStorage after arena init failure"
+                    )
+                self.unified_host_storage = None
+                self._owns_unified_host_storage = False
             for backing in reversed(list(self._registered_host_regions.values())):
                 try:
                     backing.discard()
@@ -411,24 +537,81 @@ class CacheArena:
         # copying them in, and the recipe packs the plan from the same
         # (spec, fields) pairs these specs come from, so both name one group
         # set by construction.
+        group_page_counts = {
+            spec.group_id: plan_groups[spec.group_id].page_count
+            for spec in cache_group_specs
+        }
+        group_packing = {
+            spec.group_id: plan_groups[spec.group_id].cache_blocks_per_lcm_block
+            for spec in cache_group_specs
+        }
+        if self.unified_host_storage is not None:
+            self._unified_host_group_ids = frozenset(
+                self.unified_host_storage.host_primary_group_ids
+            )
+            unified_packing = dict(
+                zip(
+                    self.unified_host_storage.group_ids,
+                    self.unified_host_storage.group_packing,
+                    strict=True,
+                )
+            )
+            for gid in self.unified_host_storage.host_primary_group_ids:
+                if gid in unified_packing:
+                    group_packing[gid] = unified_packing[gid]
+                    group_page_counts[gid] = (
+                        self.unified_host_storage.num_host_lcm_blocks
+                        * unified_packing[gid]
+                        + 1
+                    )
+                    if gid in self._zero_field_tables:
+                        _, fields_tensor, max_field_bytes = self._zero_field_tables[gid]
+                        self._zero_field_tables[gid] = (
+                            group_page_counts[gid],
+                            fields_tensor,
+                            max_field_bytes,
+                        )
+        resolved_token_capacity = (
+            token_capacity
+            if token_capacity is not None
+            else (max(group_page_counts.values()) - 1) * plan.prefix_granularity
+        )
+        if self.unified_host_storage is not None:
+            max_virtual_child_pages = max(
+                virtual_block_count(group_page_counts[spec.group_id], spec.shard_count)
+                - 1
+                for spec in cache_group_specs
+            )
+            resolved_token_capacity = min(
+                resolved_token_capacity,
+                max_virtual_child_pages * plan.prefix_granularity,
+            )
+            for gid in self._unified_host_group_ids:
+                spec = self._cache_group_specs_by_id.get(gid)
+                if (
+                    spec is not None
+                    and gid in unified_packing
+                    and spec.attn_kind == "full_history"
+                ):
+                    host_group_token_capacity = (
+                        self.unified_host_storage.num_host_lcm_blocks
+                        * unified_packing[gid]
+                        * spec.shard_count
+                        * spec.block_granularity
+                    )
+                    resolved_token_capacity = min(
+                        resolved_token_capacity, host_group_token_capacity
+                    )
         self.runtime_contract = CacheRuntimeContract(
             # The identity axis comes from the plan, never read back out of
             # view state. Per-group CacheBlock spans live in the group specs
             # as block_granularity.
             prefix_granularity=plan.prefix_granularity,
             num_lcm_blocks=plan.num_lcm_blocks,
-            token_capacity=(
-                token_capacity if token_capacity is not None else self.size
-            ),
+            token_capacity=resolved_token_capacity,
             group_specs=tuple(cache_group_specs),
-            group_page_counts={
-                spec.group_id: plan_groups[spec.group_id].page_count
-                for spec in cache_group_specs
-            },
-            group_packing={
-                spec.group_id: plan_groups[spec.group_id].cache_blocks_per_lcm_block
-                for spec in cache_group_specs
-            },
+            group_page_counts=group_page_counts,
+            group_packing=group_packing,
             independent_group_ids=frozenset(
                 group.group_id for group in plan.groups if group.independent
             ),
@@ -476,10 +659,12 @@ class CacheArena:
     @property
     def size(self) -> int:
         """Token slots addressed by the largest physical page pool."""
-        return (
-            max(group.page_count - 1 for group in self.plan.groups)
-            * self.prefix_granularity
+        counts = (
+            self.runtime_contract.group_page_counts.values()
+            if hasattr(self, "runtime_contract")
+            else (group.page_count for group in self.plan.groups)
         )
+        return (max(counts) - 1) * self.prefix_granularity
 
     def _bind(self, field) -> torch.Tensor:
         """Stride one planned field's view over the arena bytes.
@@ -591,8 +776,150 @@ class CacheArena:
             raise ValueError("this cache uses physical regions, not a device slab")
         return self.regions["arena"]
 
-    def registration_regions(self) -> tuple[tuple[int, int], ...]:
+    def device_registration_regions(self) -> tuple[tuple[int, int], ...]:
+        """Return ``(address, size_bytes)`` pairs for arena-owned region buffers."""
         return tuple((b.data_ptr(), b.nbytes) for b in self.regions.values())
+
+    def registration_regions(self) -> tuple[tuple[int, int], ...]:
+        """Return all RDMA-registrable ``(address, size_bytes)`` regions.
+
+        Device regions always come first so ``registration_regions()[0][0]``
+        remains the GPU arena base address. When a unified AoS
+        ``HostCacheStorage`` backs host-primary groups, append its full buffer
+        (Parent 0 null anchor plus live Parents 1..M) so PD RDMA MRs cover
+        every host-primary landing address and sleep/wake deregisters them
+        automatically.
+        """
+        regions = self.device_registration_regions()
+        storage = getattr(self, "unified_host_storage", None)
+        if storage is not None:
+            full = storage._full_buffer
+            host_chunks = _host_rdma_registration_chunks(
+                full.data_ptr(),
+                full.nbytes,
+                storage.host_lcm_block_bytes,
+            )
+            regions = (*regions, *host_chunks)
+        return regions
+
+    def pd_memory_plan(
+        self, logical_plan: CacheMemoryPlan | None = None
+    ) -> CacheMemoryPlan:
+        """Return the ``CacheMemoryPlan`` that PD transfers should address.
+
+        When unified AoS ``HostCacheStorage`` backs host-primary groups, their
+        pages live in ``unified_host_storage`` with AoS stride
+        ``host_cache_block_bytes[g]`` and capacity
+        ``num_host_lcm_blocks * packing + 1`` instead of independent per-field
+        planes. Rewriting each host-primary group onto one shared
+        non-independent plane satisfies all ``ts-pd`` ``Contract::new``
+        invariants and maps ``field_address(fid) + k * page_stride_bytes``
+        directly to ``host_buffer + host_field_offset(g, k, f)``.
+        """
+        base_plan = logical_plan if logical_plan is not None else self.plan
+        storage = getattr(self, "unified_host_storage", None)
+        if storage is None or not storage.host_primary_group_ids:
+            return base_plan
+
+        primary_gids = {
+            gid
+            for gid in storage.host_primary_group_ids
+            if gid in storage._group_index_by_id
+        }
+        rewritten_gids = {
+            group.group_id
+            for group in base_plan.groups
+            if group.group_id in primary_gids
+        }
+        if not rewritten_gids:
+            return base_plan
+
+        new_groups: list[CacheGroupLayout] = []
+        for group in base_plan.groups:
+            if group.group_id in rewritten_gids:
+                g_idx = storage._group_index_by_id[group.group_id]
+                packing = storage.group_packing[g_idx]
+                new_groups.append(
+                    CacheGroupLayout(
+                        group_id=group.group_id,
+                        cache_blocks_per_lcm_block=packing,
+                        page_count=storage.num_host_lcm_blocks * packing + 1,
+                        independent=False,
+                    )
+                )
+            else:
+                new_groups.append(group)
+
+        replaced_plane_ids: set[str] = set()
+        retained_plane_ids: set[str] = set()
+        new_fields: list[CacheFieldLayout] = []
+        for field in base_plan.fields:
+            if field.group_id in rewritten_gids:
+                g_idx = storage._group_index_by_id[field.group_id]
+                unified_plane_id = f"unified_host.{field.group_id}"
+                if field.field_id not in storage._field_meta:
+                    raise ValueError(
+                        f"primary_tier=Host field {field.field_id!r} "
+                        f"(group {field.group_id!r}) is missing from "
+                        "unified_host_storage"
+                    )
+                _, f_idx, _ = storage._field_meta[field.field_id]
+                field_offset = storage.host_field_offsets[g_idx][f_idx]
+                page_stride = storage.host_cache_block_bytes[g_idx]
+                replaced_plane_ids.add(field.plane_id)
+                new_fields.append(
+                    CacheFieldLayout(
+                        group_id=field.group_id,
+                        field_id=field.field_id,
+                        plane_id=unified_plane_id,
+                        shape=field.shape,
+                        dtype=field.dtype,
+                        field_offset_bytes=field_offset,
+                        page_stride_bytes=page_stride,
+                    )
+                )
+            else:
+                retained_plane_ids.add(field.plane_id)
+                new_fields.append(field)
+
+        dropped_plane_ids = replaced_plane_ids - retained_plane_ids
+        new_planes: list[CachePlaneLayout] = [
+            plane
+            for plane in base_plan.planes
+            if plane.plane_id not in dropped_plane_ids
+        ]
+        existing_plane_ids = {plane.plane_id for plane in new_planes}
+        for group in base_plan.groups:
+            if group.group_id in rewritten_gids:
+                plane_id = f"unified_host.{group.group_id}"
+                if plane_id in existing_plane_ids:
+                    raise ValueError(
+                        f"unified host plane id {plane_id!r} collides with existing plane"
+                    )
+                existing_plane_ids.add(plane_id)
+                new_planes.append(
+                    CachePlaneLayout(
+                        plane_id=plane_id,
+                        bytes_per_lcm_block=storage.host_lcm_block_bytes,
+                        arena_offset_bytes=0,
+                        independent_size_bytes=0,
+                    )
+                )
+        for field in new_fields:
+            if field.plane_id not in existing_plane_ids:
+                raise AssertionError(
+                    f"field {field.field_id!r} references missing plane {field.plane_id!r}"
+                )
+
+        return CacheMemoryPlan(
+            prefix_granularity=base_plan.prefix_granularity,
+            lcm_block_bytes=base_plan.lcm_block_bytes,
+            num_lcm_blocks=base_plan.num_lcm_blocks,
+            groups=tuple(new_groups),
+            planes=tuple(new_planes),
+            fields=tuple(new_fields),
+            resident_block_bytes=base_plan.resident_block_bytes,
+        )
 
     @property
     def allocated_device_bytes(self) -> int:
@@ -601,14 +928,128 @@ class CacheArena:
             for r in self.storage_plan.regions
             if r.placement == "device"
         )
-        return history + (
-            0
-            if self.offload is None
-            else sum(state.device_nbytes for state in self.offload.fields.values())
+        return history + (0 if self.offload is None else self.offload.device_nbytes)
+
+    def _allocate_unified_host_storage(
+        self,
+        *,
+        allocated_regions: dict[str, torch.Tensor],
+        cache_group_specs: tuple[CacheGroupSpec, ...],
+        host_node: int | None,
+        register_host: bool,
+        block_alignment: int,
+        register_chunk_bytes: int,
+        register_serialize: bool,
+        host_headroom_bytes: int | None,
+        nprocs_per_node: int,
+        world_cpu_group,
+    ):
+        """Allocate ONE unified AoS HostCacheStorage shared with HostCacheExecutor."""
+        from tokenspeed.runtime.cache.host_allocation import (
+            HostDramAllocator,
+            ranks_on_numa_node,
+        )
+        from tokenspeed.runtime.cache.host_storage import (
+            HostCacheStorage,
+            compute_host_group_packing,
+            compute_host_lcm_block_bytes,
+        )
+        from tokenspeed.runtime.cache.transfer.layout import (
+            layout_from_storage_regions,
+        )
+
+        assert self.offload_config is not None
+        host_primary_ids = tuple(self.offload_config.independent_group_ids)
+        # Group fields by layer order for transfer layout construction.
+        consumers = tuple((field.field_id,) for field in self.plan.fields)
+        layout = layout_from_storage_regions(
+            self.plan,
+            self.storage_plan,
+            allocated_regions,
+            consumers=consumers,
+            group_ids=tuple(spec.group_id for spec in cache_group_specs),
+        )
+        host_lcm_block_bytes = compute_host_lcm_block_bytes(
+            layout,
+            group_specs=cache_group_specs,
+            block_alignment=block_alignment,
+            host_primary_group_ids=host_primary_ids,
+        )
+        budget = self.offload_config.host_budget_bytes
+        chunk_bytes = register_chunk_bytes
+        if register_host and chunk_bytes <= 0:
+            unit = math.lcm(host_lcm_block_bytes, mmap.PAGESIZE)
+            chunk_bytes = max(1, (128 << 20) // unit) * unit
+        effective_chunk = chunk_bytes if register_host else 0
+        ranks_per_numa = ranks_on_numa_node(host_node, nprocs_per_node, world_cpu_group)
+        allocator = HostDramAllocator(
+            device=self.device,
+            numa_node=host_node,
+            nprocs_per_node=nprocs_per_node,
+            ranks_per_numa_node=ranks_per_numa,
+            register_chunk_bytes=effective_chunk,
+            register_serialize=bool(register_serialize and effective_chunk > 0),
+        )
+        physical_packing = compute_host_group_packing(
+            layout,
+            group_specs=cache_group_specs,
+            block_alignment=block_alignment,
+            host_primary_group_ids=host_primary_ids,
+        )
+        max_packing = max(
+            (
+                packing * int(getattr(spec, "shard_count", 1))
+                for spec, packing in zip(
+                    cache_group_specs, physical_packing, strict=True
+                )
+            ),
+            default=1,
+        )
+        if (
+            world_cpu_group is not None
+            or host_headroom_bytes is not None
+            or register_host
+        ):
+            resolved = allocator.resolve_num_lcm_blocks(
+                lcm_block_bytes=host_lcm_block_bytes,
+                explicit_budget_bytes=budget,
+                headroom_bytes=(
+                    host_headroom_bytes if host_headroom_bytes is not None else 0
+                ),
+                reserve_null_parent=True,
+                max_packing=max_packing,
+                world_cpu_group=world_cpu_group,
+            )
+            num_host_lcm_blocks = resolved.num_host_lcm_blocks
+        else:
+            num_host_lcm_blocks = min(
+                budget // host_lcm_block_bytes - 1,
+                ((1 << 31) - 2) // max_packing,
+            )
+            if num_host_lcm_blocks < 1:
+                raise ValueError(
+                    f"unified Host budget ({budget} bytes) cannot hold the "
+                    f"null parent plus one {host_lcm_block_bytes}-byte Host LCM block"
+                )
+        return HostCacheStorage(
+            layout,
+            group_specs=cache_group_specs,
+            num_host_lcm_blocks=num_host_lcm_blocks,
+            block_alignment=block_alignment,
+            align_host_buffer=True,
+            register_chunk_bytes=effective_chunk,
+            register_serialize=bool(register_serialize and effective_chunk > 0),
+            numa_node=host_node,
+            allocator=allocator if register_host else None,
+            host_primary_group_ids=host_primary_ids,
+            reserve_null_parent=True,
         )
 
     @property
     def allocated_host_bytes(self) -> int:
+        storage = getattr(self, "unified_host_storage", None)
+        if storage is not None:
+            return storage.total_allocation_bytes
         return sum(
             self.regions[r.region_id].nbytes
             for r in self.storage_plan.regions
@@ -671,6 +1112,176 @@ class CacheArena:
             host[start : start + ids.size] = ids.reshape(-1)
         return staging.to(self.buffer.device, non_blocking=True), spans
 
+    def bind_host_cache_executor(self, host_cache_executor) -> None:
+        """Bind companion HostCacheExecutor via weakref for cross-stream Host sync."""
+        if host_cache_executor is None:
+            self._host_cache_executor_ref = None
+        else:
+            self._host_cache_executor_ref = weakref.ref(host_cache_executor)
+
+    def _bound_host_cache_executor(self):
+        ref = getattr(self, "_host_cache_executor_ref", None)
+        return None if ref is None else ref()
+
+    def _companion_host_streams(self) -> list[Any]:
+        """Return active offload and bound L2 streams touching unified Host storage."""
+        streams: list[Any] = []
+        if self.offload is not None:
+            for stream_name in ("write_stream", "prefetch_stream"):
+                stream = getattr(self.offload, stream_name, None)
+                if stream is not None:
+                    streams.append(stream)
+        l2 = self._bound_host_cache_executor()
+        if l2 is not None:
+            for stream_name in ("write_stream", "load_stream"):
+                stream = getattr(l2, stream_name, None)
+                if stream is not None:
+                    streams.append(stream)
+        return streams
+
+    @contextmanager
+    def _order_cute_unified_host_op(self):
+        """Bidirectionally order a CuTe GPU Host byte op across offload & L2 streams."""
+        companion_streams = self._companion_host_streams()
+        if not companion_streams or torch.device(self.device).type != "cuda":
+            yield
+            return
+        cur_stream = torch.cuda.current_stream(self.device)
+        for stream in companion_streams:
+            if stream is not cur_stream:
+                cur_stream.wait_stream(stream)
+        yield
+        for stream in companion_streams:
+            if stream is not cur_stream:
+                stream.wait_stream(cur_stream)
+
+    def _drain_for_cpu_host_ops(self, reason: str) -> None:
+        """Drain GPU writers/readers before mutating pinned Host storage from the CPU."""
+        if torch.device(self.device).type == "cpu":
+            return
+        with allow_host_sync(reason):
+            if torch.device(self.device).type == "cuda":
+                torch.cuda.current_stream(self.device).synchronize()
+            elif hasattr(torch, "npu") and torch.device(self.device).type == "npu":
+                torch.npu.current_stream(self.device).synchronize()
+            self.synchronize()
+            l2 = self._bound_host_cache_executor()
+            if l2 is not None:
+                for stream_name in ("write_stream", "load_stream"):
+                    stream = getattr(l2, stream_name, None)
+                    if stream is not None:
+                        stream.synchronize()
+
+    def _zero_unified_host_blocks(
+        self, storage, host_primary_blocks: Mapping[str, np.ndarray]
+    ) -> None:
+        """Zero Host-primary blocks inside ``unified_host_storage``."""
+        live_blocks: dict[str, np.ndarray] = {}
+        null_ranges: list[tuple[int, int]] = []
+        for group_id, ids in host_primary_blocks.items():
+            flat = ids.reshape(-1)
+            null_mask = flat == 0
+            if null_mask.any():
+                if not storage.has_null_parent:
+                    raise IndexError(
+                        f"local block ID 0 requires a null parent for group {group_id!r}"
+                    )
+                g_idx = storage._group_index_by_id[group_id]
+                block_bytes = storage.host_cache_block_bytes[g_idx]
+                null_ranges.append(
+                    (storage.host_lcm_block_bytes - block_bytes, block_bytes)
+                )
+            live = flat[~null_mask]
+            if live.size > 0:
+                live_blocks[group_id] = live
+
+        use_cute = (
+            can_use_cute_host_byte_ops(self.device) and storage.host_buffer.is_pinned()
+        )
+        if use_cute:
+            live_ranges = storage.block_byte_ranges(live_blocks) if live_blocks else []
+            if live_ranges or null_ranges:
+                with self._order_cute_unified_host_op():
+                    if live_ranges:
+                        zero_byte_ranges(
+                            storage.host_buffer, live_ranges, device=self.device
+                        )
+                    if null_ranges:
+                        zero_byte_ranges(
+                            storage._full_buffer, null_ranges, device=self.device
+                        )
+            return
+
+        if live_blocks or null_ranges:
+            self._drain_for_cpu_host_ops(
+                "drain GPU writers before zeroing host-primary KV blocks on CPU"
+            )
+            if live_blocks:
+                storage.zero_blocks(live_blocks)
+            for offset, size in null_ranges:
+                storage._full_buffer[offset : offset + size].zero_()
+
+    def _copy_unified_host_blocks(
+        self, storage, host_primary_pairs: Mapping[str, np.ndarray]
+    ) -> None:
+        """Copy Host-primary block pairs inside ``unified_host_storage``."""
+        has_null = any((pairs == 0).any() for pairs in host_primary_pairs.values())
+        use_cute = (
+            can_use_cute_host_byte_ops(self.device) and storage.host_buffer.is_pinned()
+        )
+        if not has_null:
+            if use_cute:
+                waves, has_cycle = storage.copy_byte_range_waves(host_primary_pairs)
+                if not has_cycle:
+                    if waves:
+                        with self._order_cute_unified_host_op():
+                            for wave in waves:
+                                copy_byte_ranges(
+                                    storage.host_buffer, wave, device=self.device
+                                )
+                    return
+            self._drain_for_cpu_host_ops(
+                "drain GPU writers before copying host-primary KV blocks on CPU"
+            )
+            storage.copy_blocks(host_primary_pairs)
+            return
+
+        if not storage.has_null_parent:
+            raise IndexError(
+                "local block ID 0 requires a null parent in unified_host_storage"
+            )
+        # Null block 0 lives at the end of Parent 0 inside _full_buffer; copy
+        # any batch involving block 0 cleanly via _full_buffer offsets.
+        self._drain_for_cpu_host_ops(
+            "drain GPU writers before copying host-primary blocks involving null block 0"
+        )
+        full_buf = storage._full_buffer
+        parent_bytes = storage.host_lcm_block_bytes
+        staged: list[tuple[int, int, torch.Tensor]] = []
+        for group_id, pairs in host_primary_pairs.items():
+            g_idx = storage._group_index_by_id[group_id]
+            block_bytes = storage.host_cache_block_bytes[g_idx]
+            for src_id, dst_id in pairs.tolist():
+                src_off = (
+                    parent_bytes - block_bytes
+                    if src_id == 0
+                    else parent_bytes + storage.host_block_offset(g_idx, int(src_id))
+                )
+                dst_off = (
+                    parent_bytes - block_bytes
+                    if dst_id == 0
+                    else parent_bytes + storage.host_block_offset(g_idx, int(dst_id))
+                )
+                staged.append(
+                    (
+                        dst_off,
+                        block_bytes,
+                        full_buf[src_off : src_off + block_bytes].clone(),
+                    )
+                )
+        for dst_off, size, payload in staged:
+            full_buf[dst_off : dst_off + size].copy_(payload)
+
     def zero_blocks(self, block_ids_by_group: Mapping[str, np.ndarray]) -> None:
         """Clear local physical blocks after validating every group's IDs.
 
@@ -688,24 +1299,52 @@ class CacheArena:
             IndexError: A block ID is outside its group's physical range.
             TypeError: A group's IDs are not a 1-D integer array.
         """
+        storage = getattr(self, "unified_host_storage", None)
+        host_primary_ids = (
+            frozenset(storage.host_primary_group_ids)
+            if storage is not None
+            else frozenset()
+        )
         groups: list[str] = []
         arrays: list[np.ndarray] = []
+        host_primary_blocks: dict[str, np.ndarray] = {}
         for group_id, ids in block_ids_by_group.items():
             if self._validate_block_ids(group_id, ids, expected_ndim=1):
-                groups.append(group_id)
-                arrays.append(ids)
+                if group_id in host_primary_ids:
+                    host_primary_blocks[group_id] = ids
+                else:
+                    groups.append(group_id)
+                    arrays.append(ids)
+        if host_primary_blocks:
+            self._zero_unified_host_blocks(storage, host_primary_blocks)
         if not arrays:
             return
         if not self.storage_plan.monolithic:
             # Mixed regions use physical bindings; Host clears run on the
-            # execution stream through the CuTeDSL kernel boundary.
+            # execution stream through the CuTeDSL kernel boundary on Hopper+
+            # CUDA, falling back to synchronized CPU clears otherwise.
             segments = [
                 segment
                 for group_id, ids in zip(groups, arrays, strict=True)
                 for segment in self.block_byte_segments(group_id, ids.tolist())
             ]
+            drained_for_cpu = False
+            use_cute_host = can_use_cute_host_byte_ops(self.device)
             for region_id, ranges in self.storage_plan.split_ranges(segments).items():
-                zero_byte_ranges(self.regions[region_id], ranges, device=self.device)
+                if not ranges:
+                    continue
+                region = self.regions[region_id]
+                if region.device.type == "cpu" and (
+                    not use_cute_host or not region.is_pinned()
+                ):
+                    if not drained_for_cpu:
+                        self._drain_for_cpu_host_ops(
+                            "drain GPU writers before zeroing host-backed KV blocks"
+                        )
+                        drained_for_cpu = True
+                    zero_byte_ranges(region, ranges, device="cpu")
+                else:
+                    zero_byte_ranges(region, ranges, device=self.device)
             return
         # One packed descriptor clears every group in one launch on the clearing
         # stream. The field pointers belong to this arena for its lifetime.
@@ -762,9 +1401,27 @@ class CacheArena:
             validated[group_id] = pairs
         if not validated:
             return
+        storage = getattr(self, "unified_host_storage", None)
+        host_primary_ids = (
+            frozenset(storage.host_primary_group_ids)
+            if storage is not None
+            else frozenset()
+        )
+        host_primary_pairs = {
+            gid: pairs for gid, pairs in validated.items() if gid in host_primary_ids
+        }
+        arena_pairs = {
+            gid: pairs
+            for gid, pairs in validated.items()
+            if gid not in host_primary_ids
+        }
+        if host_primary_pairs:
+            self._copy_unified_host_blocks(storage, host_primary_pairs)
+        if not arena_pairs:
+            return
         waves = _copy_waves(
-            validated,
-            {group: self.plan.page_field_layout(group)[1] for group in validated},
+            arena_pairs,
+            {group: self.plan.page_field_layout(group)[1] for group in arena_pairs},
         )
         groups: list[str] = []
         arrays: list[np.ndarray] = []
@@ -856,7 +1513,14 @@ class CacheArena:
         no prefetch or writeback still reads or writes them.
         """
         if self.offload is not None:
-            self.offload.synchronize()
+            sync_fn = getattr(self.offload, "synchronize", None)
+            if sync_fn is not None:
+                sync_fn()
+            else:
+                for stream_name in ("write_stream", "prefetch_stream"):
+                    stream = getattr(self.offload, stream_name, None)
+                    if stream is not None:
+                        stream.synchronize()
 
     def prepare_release(self) -> None:
         """Quiesce offload copy streams and drop transient per-step GPU refs."""
@@ -871,6 +1535,17 @@ class CacheArena:
         stay reserved; :meth:`restore_host_storage` (called before wake or by
         :meth:`clear`) repopulates zeroed NUMA-local pages and re-pins them.
         """
+        storage = getattr(self, "unified_host_storage", None)
+        if storage is not None:
+            if not synchronized:
+                with allow_host_sync(
+                    "drain GPU writers before releasing registered Host KV pages"
+                ):
+                    self.synchronize()
+                    if torch.device(self.device).type == "cuda":
+                        torch.cuda.synchronize(self.device)
+            storage.release_physical_pages(synchronized=True)
+            return
         if not self._registered_host_regions:
             return
         if not synchronized:
@@ -885,6 +1560,10 @@ class CacheArena:
 
     def restore_host_storage(self) -> set[str]:
         """Re-fault zeroed NUMA-local pages and re-pin released Host regions."""
+        storage = getattr(self, "unified_host_storage", None)
+        if storage is not None:
+            restored = storage.restore_physical_pages()
+            return {"unified_host_storage"} if restored else set()
         released = [
             (region_id, backing)
             for region_id, backing in self._registered_host_regions.items()
@@ -905,6 +1584,11 @@ class CacheArena:
         """
         if self.offload is not None:
             self.offload.release_probe_storage()
+        if (
+            getattr(self, "_owns_unified_host_storage", False)
+            and getattr(self, "unified_host_storage", None) is not None
+        ):
+            self.unified_host_storage.discard(synchronized=True)
         for region_id, buffer in self.regions.items():
             registered = self._registered_host_regions.get(region_id)
             if registered is not None:
@@ -933,8 +1617,11 @@ class CacheArena:
         place, and the sparse offload's hot-pool tags and replacement state
         are reset with them.
         """
+        storage = getattr(self, "unified_host_storage", None)
         restored_host = self.restore_host_storage() | set(freshly_restored_host_regions)
-        has_unrestored_host = any(
+        has_unrestored_host = (
+            storage is not None and "unified_host_storage" not in restored_host
+        ) or any(
             buffer.device.type == "cpu" and region_id not in restored_host
             for region_id, buffer in self.regions.items()
         )
@@ -945,11 +1632,20 @@ class CacheArena:
                 "drain offload and GPU streams before clearing host-backed KV buffers"
             ):
                 if self.offload is not None:
-                    self.offload.synchronize()
-                if has_unrestored_host and torch.device(self.device).type == "cuda":
-                    torch.cuda.current_stream(self.device).synchronize()
+                    self.synchronize()
+                if has_unrestored_host:
+                    l2 = self._bound_host_cache_executor()
+                    if l2 is not None:
+                        for stream_name in ("write_stream", "load_stream"):
+                            stream = getattr(l2, stream_name, None)
+                            if stream is not None:
+                                stream.synchronize()
+                    if torch.device(self.device).type == "cuda":
+                        torch.cuda.current_stream(self.device).synchronize()
         if self.offload is not None:
             self.offload.clear()
+        if storage is not None and "unified_host_storage" not in restored_host:
+            storage.clear()
         for region_id, buffer in self.regions.items():
             if buffer.device.type == "cpu":
                 if region_id not in restored_host:

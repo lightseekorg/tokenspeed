@@ -247,6 +247,8 @@ class DeepseekV41DSpark(BaseDrafter):
     supports_block_vocab_projection = True
     shares_target_embed_head = True
     supports_speculative_sampling = True
+    # export_slot_state may materialize an inf-filled tensor via torch.full_like on GPU.
+    export_uses_kernel: bool = True
 
     def __init__(
         self,

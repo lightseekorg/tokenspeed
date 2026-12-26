@@ -445,10 +445,10 @@ class CachePool(ABC):
         return self._build_cache_transfer_layout(field_ids, consumers)
 
     def _build_cache_transfer_layout(self, field_ids, consumers):
-        from tokenspeed.runtime.cache.transfer.layout import layout_from_lcm_plan
-
-        if isinstance(self.arena, CacheArena) and self.arena.offload is not None:
-            raise ValueError("KV offloading does not support L2 or snapshot transfers")
+        from tokenspeed.runtime.cache.transfer.layout import (
+            layout_from_lcm_plan,
+            layout_from_storage_regions,
+        )
 
         local_group_ids = {
             field.group_id
@@ -460,6 +460,18 @@ class CachePool(ABC):
             for spec in self.arena.cache_group_specs
             if spec.group_id in local_group_ids
         )
+        if (
+            isinstance(self.arena, CacheArena)
+            and not self.arena.storage_plan.monolithic
+        ):
+            return layout_from_storage_regions(
+                self.arena.plan,
+                self.arena.storage_plan,
+                self.arena.regions,
+                consumers=consumers,
+                group_ids=scheduler_group_ids or None,
+                field_ids=field_ids,
+            )
         return layout_from_lcm_plan(
             self.arena.plan,
             self.arena.buffer,

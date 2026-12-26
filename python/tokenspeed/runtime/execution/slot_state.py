@@ -203,6 +203,31 @@ def unpack_slot_rows(rows: Sequence[torch.Tensor], image: torch.Tensor, stream) 
             row.copy_(view, non_blocking=True)
 
 
+def _exporter_uses_kernel(
+    exporter: SlotStateExporter, *, attr: str, nbytes: int
+) -> bool:
+    """Whether ``exporter`` may launch a GPU kernel during import or export.
+
+    Exporters that launch device kernels (such as ``torch._assert_async`` or
+    ``torch.full_like``) set ``import_uses_kernel`` / ``export_uses_kernel``.
+    Otherwise, row-based exporters using ``pack_slot_rows`` /
+    ``unpack_slot_rows`` execute pure Copy Engine ``cudaMemcpyAsync`` iff every
+    non-CPU slot row is contiguous; non-contiguous GPU rows trigger PyTorch's
+    ``direct_copy_kernel_cuda`` and must be fenced before cooperative kernels.
+    Opaque exporters without ``slot_state_rows`` fail closed to ``True``.
+    """
+    explicit = getattr(exporter, attr, None)
+    if explicit is not None:
+        return bool(explicit)
+    if nbytes == 0:
+        return False
+    rows_fn = getattr(exporter, "slot_state_rows", None)
+    if not callable(rows_fn):
+        return True
+    rows = rows_fn(0)
+    return any(row.device.type != "cpu" and not row.is_contiguous() for row in rows)
+
+
 class SlotStateLayout:
     """The fixed byte layout of one slot's image: one segment per exporter.
 
@@ -212,7 +237,7 @@ class SlotStateLayout:
     hand each exporter its segment -- no size queries on the forward thread.
     """
 
-    __slots__ = ("nbytes", "segments")
+    __slots__ = ("nbytes", "segments", "uses_kernel_import", "uses_kernel_export")
 
     def __init__(self, exporters: Sequence[SlotStateExporter]) -> None:
         """
@@ -222,6 +247,8 @@ class SlotStateLayout:
         """
         segments: list[tuple[SlotStateExporter, int, int]] = []
         offset = 0
+        uses_kernel_import = False
+        uses_kernel_export = False
         for exporter in exporters:
             size = int(exporter.slot_state_bytes())
             if size % SLOT_STATE_ALIGNMENT:
@@ -230,11 +257,21 @@ class SlotStateLayout:
                     f"is not padded to {SLOT_STATE_ALIGNMENT}"
                 )
             segments.append((exporter, offset, offset + size))
+            uses_kernel_import = uses_kernel_import or _exporter_uses_kernel(
+                exporter, attr="import_uses_kernel", nbytes=size
+            )
+            uses_kernel_export = uses_kernel_export or _exporter_uses_kernel(
+                exporter, attr="export_uses_kernel", nbytes=size
+            )
             offset += size
         #: ``(exporter, begin, end)`` byte ranges, in blob order.
         self.segments = tuple(segments)
         #: The blob width: the snapshot arena's row size.
         self.nbytes = offset
+        #: Whether any segment's import may launch a GPU kernel on the stream.
+        self.uses_kernel_import = uses_kernel_import
+        #: Whether any segment's export may launch a GPU kernel on the stream.
+        self.uses_kernel_export = uses_kernel_export
 
     def _check(self, image: torch.Tensor) -> None:
         if image.numel() < self.nbytes:

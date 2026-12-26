@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import os
 import warnings
+from bisect import bisect_right
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
@@ -52,6 +53,16 @@ from tokenspeed_kernel.platform import current_platform
 DEFAULT_NPU_STAGING_BYTES = int(
     os.environ.get("TOKENSPEED_NPU_HOST_STAGING_BYTES", str(32 * 1024 * 1024))
 )
+
+# Per-group field-size threshold for hybrid transport: cache groups whose
+# largest field payload is >= 256 KiB (e.g. KDA recurrent state, large slabs)
+# route to Copy Engine DMA (0 SM contention); smaller-field groups (e.g. DSA
+# index-K, TLS metadata, draft SWA) route to mapped-Host Triton or Staged-DMA.
+HYBRID_DMA_FIELD_BYTES_THRESHOLD = 256 * 1024
+
+_CUDA_RUNTIME_MODULE = None
+_CUDA_RUNTIME_IMPORT_TRIED = False
+_CUDA_BATCH_MEMCPY_SUPPORTED: bool | None = None
 
 
 class StagingBuffer:
@@ -112,22 +123,22 @@ class HostTransferMode:
             Triton D2D gather/scatter + batched SDMA, or ``"dma"`` for direct
             DMA range copies.
         layer_ready: Whether H2D publishes per-layer ready flags. Currently
-            supported only by NVIDIA mapped-Host Triton transfers; other
-            backends use completion events instead.
+            supported only by pure NVIDIA mapped-Host Triton transfers; hybrid,
+            staged-DMA, and DMA backends use per-layer completion events.
     """
 
-    backend: Literal["triton", "staged_dma", "dma"]
+    backend: Literal["triton", "staged_dma", "dma", "hybrid"]
     layer_ready: bool
 
     def __post_init__(self) -> None:
-        if self.backend != "triton" and self.layer_ready:
+        if self.backend not in ("triton", "hybrid") and self.layer_ready:
             raise ValueError(
                 f"{self.backend} does not currently support layer_ready=True"
             )
 
     @property
     def uses_device_tables(self) -> bool:
-        return self.backend in ("triton", "staged_dma")
+        return self.backend in ("triton", "staged_dma", "hybrid")
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -322,6 +333,12 @@ class HostTransferGeometry:
     num_device_lcm_blocks: int
     row_work: tuple[tuple[int, int], ...]
     device_layer_slices: torch.Tensor | None
+    group_max_field_bytes: tuple[int, ...] = ()
+    group_mean_field_bytes: tuple[int, ...] = ()
+    hybrid_kernel_row_prefix: tuple[int, ...] = ()
+    hybrid_kernel_device_rows: torch.Tensor | None = None
+    host_chunk_bytes: int = 0
+    host_chunk_boundaries: tuple[int, ...] = ()
     _staged_slice_cache: dict[tuple[int, int], tuple[_StagedGroupSlice, ...]] = field(
         default_factory=dict,
         repr=False,
@@ -442,6 +459,47 @@ class HostTransferGeometry:
     def max_host_block_id(self, group_index: int) -> int:
         return self.num_host_lcm_blocks * self.host_group_packing[group_index]
 
+    def hybrid_dma_groups(
+        self, threshold_bytes: int = HYBRID_DMA_FIELD_BYTES_THRESHOLD
+    ) -> frozenset[int]:
+        """Cache groups routed to Copy Engine DMA under ``backend='hybrid'``."""
+        return frozenset(
+            group_index
+            for group_index, max_bytes in enumerate(self.group_max_field_bytes)
+            if max_bytes >= threshold_bytes
+        )
+
+    def has_hybrid_split(
+        self, threshold_bytes: int = HYBRID_DMA_FIELD_BYTES_THRESHOLD
+    ) -> bool:
+        """Whether geometry mixes large-slab DMA groups and small-field groups."""
+        has_large = any(
+            max_bytes >= threshold_bytes for max_bytes in self.group_max_field_bytes
+        )
+        has_small = any(
+            0 < max_bytes < threshold_bytes for max_bytes in self.group_max_field_bytes
+        )
+        return has_large and has_small
+
+    def batch_uses_kernel_transfer(
+        self,
+        transfers: BlockTransferBatch | Sequence[tuple[int, int, int]],
+        *,
+        backend: str,
+    ) -> bool:
+        """Whether transferring ``transfers`` launches any SM kernel under ``backend``."""
+        if not transfers or backend == "dma":
+            return False
+        if backend != "hybrid":
+            return True
+        dma_groups = self.hybrid_dma_groups()
+        if isinstance(transfers, BlockTransferBatch):
+            return any(
+                count > 0 and group_index not in dma_groups
+                for group_index, count in enumerate(transfers.group_counts)
+            )
+        return any(int(row[0]) not in dma_groups for row in transfers)
+
     def bind(
         self,
         device: torch.device,
@@ -461,10 +519,37 @@ class HostTransferGeometry:
             layer_slice_host.shape, dtype=torch.int64, device=device
         )
         device_layer_slices.copy_(layer_slice_host, non_blocking=non_blocking)
+        dma_groups = self.hybrid_dma_groups()
+        if not dma_groups:
+            hybrid_kernel_device_rows = device_rows
+        else:
+            kernel_row_indices = [
+                idx
+                for idx, (group_index, _) in enumerate(self.row_work)
+                if group_index not in dma_groups
+            ]
+            if kernel_row_indices:
+                idx_tensor = torch.tensor(
+                    kernel_row_indices, dtype=torch.int64, device="cpu"
+                )
+                selected = self.host_rows.index_select(0, idx_tensor)
+                if (
+                    non_blocking
+                    and device.type != "cpu"
+                    and _has_pinned_host_allocator()
+                ):
+                    pinned = _pinned_host_int64(tuple(selected.shape))
+                    pinned.copy_(selected)
+                    selected = pinned
+                hybrid_kernel_device_rows = torch.empty_like(selected, device=device)
+                hybrid_kernel_device_rows.copy_(selected, non_blocking=non_blocking)
+            else:
+                hybrid_kernel_device_rows = device_rows[:0]
         return replace(
             self,
             device_rows=device_rows,
             device_layer_slices=device_layer_slices,
+            hybrid_kernel_device_rows=hybrid_kernel_device_rows,
         )
 
 
@@ -551,6 +636,8 @@ def build_host_transfer_geometry(
     num_host_lcm_blocks: int,
     num_device_lcm_blocks: int,
     num_device_buffers: int,
+    host_chunk_bytes: int = 0,
+    host_chunk_boundaries: Sequence[int] = (),
 ) -> HostTransferGeometry:
     """Validate and build Host-side geometry shared by transfer operations.
 
@@ -621,6 +708,32 @@ def build_host_transfer_geometry(
     host_rows = _pinned_host_int64((len(rows), _GEOMETRY_ROW_WIDTH))
     host_rows.copy_(torch.tensor(rows, dtype=torch.int64, device="cpu"))
 
+    num_groups = len(group_packing)
+    group_max = [0] * num_groups
+    group_sum = [0] * num_groups
+    group_cnt = [0] * num_groups
+    for row in rows:
+        g_idx = int(row[0])
+        payload = int(row[7])
+        if payload > group_max[g_idx]:
+            group_max[g_idx] = payload
+        group_sum[g_idx] += payload
+        group_cnt[g_idx] += 1
+    group_mean = tuple(
+        (group_sum[g] // group_cnt[g]) if group_cnt[g] else 0 for g in range(num_groups)
+    )
+    dma_groups = frozenset(
+        g
+        for g, max_b in enumerate(group_max)
+        if max_b >= HYBRID_DMA_FIELD_BYTES_THRESHOLD
+    )
+    hybrid_kernel_prefix = [0]
+    running_kernel_rows = 0
+    for row in rows:
+        if int(row[0]) not in dma_groups:
+            running_kernel_rows += 1
+        hybrid_kernel_prefix.append(running_kernel_rows)
+
     return HostTransferGeometry(
         host_rows=host_rows,
         device_rows=None,
@@ -638,6 +751,14 @@ def build_host_transfer_geometry(
                 // HOST_CACHE_TRANSFER_CHUNK_BYTES,
             )
             for row in rows
+        ),
+        group_max_field_bytes=tuple(group_max),
+        group_mean_field_bytes=group_mean,
+        hybrid_kernel_row_prefix=tuple(hybrid_kernel_prefix),
+        hybrid_kernel_device_rows=None,
+        host_chunk_bytes=int(host_chunk_bytes),
+        host_chunk_boundaries=tuple(
+            sorted({int(b) for b in host_chunk_boundaries if int(b) > 0})
         ),
     )
 
@@ -683,20 +804,21 @@ class HostTransferWorkspace:
         device_buffers: Sequence[torch.Tensor],
         host_buffer: torch.Tensor,
         *,
-        backend: Literal["auto", "triton", "dma"],
+        backend: Literal["auto", "triton", "dma", "hybrid"],
     ) -> HostTransferMode:
         """Resolve capability before submitting payload or publishing waits.
 
         Args:
             device_buffers: Cache buffers on one device.
             host_buffer: Pinned Host allocation to map.
-            backend: Requested transport; only auto may fall back to DMA.
+            backend: Requested transport; ``auto`` and ``hybrid`` may fall back
+                to DMA when mapped Host access is unavailable.
 
         Returns:
             Buffer-scoped transport and layer completion capability. Call on
             the transfer stream so newly allocated address tables are ordered.
         """
-        if backend not in ("auto", "triton", "dma"):
+        if backend not in ("auto", "triton", "dma", "hybrid"):
             raise ValueError(f"unknown cache transfer backend {backend!r}")
         device = device_buffers[0].device
         if backend == "dma":
@@ -704,23 +826,36 @@ class HostTransferWorkspace:
         if device.type == "npu":
             if backend == "triton":
                 raise RuntimeError("mapped Host Triton transfer is unavailable on NPU")
+            mode_backend: Literal["staged_dma", "hybrid"] = (
+                "hybrid" if backend == "hybrid" else "staged_dma"
+            )
             key = (
                 device,
                 tuple(buffer.data_ptr() for buffer in device_buffers),
                 host_buffer.data_ptr(),
-                "staged_dma",
+                mode_backend,
             )
             if key != self._backend_key:
                 self._backend_key = key
                 self._mode = None
             if self._mode is None:
                 self._address_table = self.bind_device_addresses(device_buffers)
-                self._mode = HostTransferMode("staged_dma", layer_ready=False)
+                self._mode = HostTransferMode(mode_backend, layer_ready=False)
             return self._mode
+        is_hybrid = backend == "hybrid"
         key = (
-            device,
-            tuple(buffer.data_ptr() for buffer in device_buffers),
-            host_buffer.data_ptr(),
+            (
+                device,
+                tuple(buffer.data_ptr() for buffer in device_buffers),
+                host_buffer.data_ptr(),
+                "hybrid",
+            )
+            if is_hybrid
+            else (
+                device,
+                tuple(buffer.data_ptr() for buffer in device_buffers),
+                host_buffer.data_ptr(),
+            )
         )
         if key != self._backend_key:
             self._backend_key = key
@@ -739,8 +874,12 @@ class HostTransferWorkspace:
                 )
             else:
                 self._mode = HostTransferMode(
-                    "triton",
-                    layer_ready=device.type == "cuda" and layer_ready_ptx_supported(),
+                    "hybrid" if is_hybrid else "triton",
+                    layer_ready=(
+                        not is_hybrid
+                        and device.type == "cuda"
+                        and layer_ready_ptx_supported()
+                    ),
                 )
         if backend == "triton" and not self._mode.uses_device_tables:
             raise _MappedHostUnavailable("mapped Host access is not available")
@@ -1156,6 +1295,7 @@ def _make_block_ranges(
     num_blocks: int,
     geometry_offset: int,
     num_geometry_rows: int,
+    group_filter: frozenset[int] | set[int] | None = None,
 ) -> tuple[tuple[int, int, int, int], ...]:
     geometry_rows = geometry.host_rows[
         geometry_offset : geometry_offset + num_geometry_rows
@@ -1175,6 +1315,8 @@ def _make_block_ranges(
             packing,
             payload_bytes,
         ) = (int(value) for value in row)
+        if group_filter is not None and group_index not in group_filter:
+            continue
         if group_index not in group_block_rows:
             group_start = int(group_offsets[group_index].item())
             group_end = int(group_offsets[group_index + 1].item())
@@ -1227,7 +1369,7 @@ def transfer_cache_blocks(
     num_blocks: int,
     geometry_offset: int,
     num_geometry_rows: int,
-    backend: Literal["auto", "triton", "dma"],
+    backend: Literal["auto", "triton", "dma", "hybrid"],
     grid_cap: int | None,
     layer_ready_flags: torch.Tensor | None,
 ) -> None:
@@ -1243,7 +1385,8 @@ def transfer_cache_blocks(
         num_blocks: Number of valid dynamic block-pair rows.
         geometry_offset: First static field row for this layer.
         num_geometry_rows: Number of static field rows for this layer.
-        backend: Prefer mapped-Host Triton or lazily expand ranges for DMA.
+        backend: Prefer mapped-Host Triton, direct DMA, or per-group ``hybrid``
+            (large slabs >= 256 KiB via DMA, small fields via Triton/Staged-DMA).
         grid_cap: Max Triton CTAs, or None to use the configured grid cap.
         layer_ready_flags: Optional per-layer Device flags. On NVIDIA, Triton
             copies every layer slice in one grid and release-stores each flag.
@@ -1256,7 +1399,7 @@ def transfer_cache_blocks(
 
     if direction not in ("d2h", "h2d"):
         raise ValueError(f"unknown cache transfer direction {direction!r}")
-    if backend not in ("auto", "triton", "dma"):
+    if backend not in ("auto", "triton", "dma", "hybrid"):
         raise ValueError(f"unknown cache transfer backend {backend!r}")
     if geometry_offset < 0 or num_geometry_rows < 0:
         raise ValueError("geometry slice values must be non-negative")
@@ -1287,21 +1430,41 @@ def transfer_cache_blocks(
         with device_module.stream(stream) if stream is not None else nullcontext():
             layer_ready_flags.fill_(1)
 
-    def transfer_dma() -> None:
-        ranges = _make_block_ranges(
-            geometry,
-            workspace,
+    def transfer_dma(group_filter: frozenset[int] | set[int] | None = None) -> None:
+        range_kwargs = dict(
             num_blocks=num_blocks,
             geometry_offset=geometry_offset,
             num_geometry_rows=num_geometry_rows,
         )
-        _transfer_cache_ranges(
-            direction,
-            device_buffers,
-            host_buffer,
-            ranges,
-            stream,
-        )
+        if group_filter is not None:
+            range_kwargs["group_filter"] = group_filter
+        ranges = _make_block_ranges(geometry, workspace, **range_kwargs)
+        if geometry.host_chunk_boundaries:
+            _transfer_cache_ranges(
+                direction,
+                device_buffers,
+                host_buffer,
+                ranges,
+                stream,
+                host_chunk_boundaries=geometry.host_chunk_boundaries,
+            )
+        elif geometry.host_chunk_bytes > 0:
+            _transfer_cache_ranges(
+                direction,
+                device_buffers,
+                host_buffer,
+                ranges,
+                stream,
+                host_chunk_bytes=geometry.host_chunk_bytes,
+            )
+        else:
+            _transfer_cache_ranges(
+                direction,
+                device_buffers,
+                host_buffer,
+                ranges,
+                stream,
+            )
         _publish_dma_flags()
 
     if backend == "dma":
@@ -1312,6 +1475,106 @@ def transfer_cache_blocks(
             raise ValueError("flagged Triton transfers require NVIDIA PTX")
         transfer_dma()
         return
+
+    # Per-group hybrid routing when layer-ready PTX signaling is not active:
+    # large-slab groups (>= 256 KiB) go to Copy Engine DMA (0 SM contention)
+    # while small-field groups stay on mapped-Host Triton or NPU Staged-DMA.
+    if backend == "hybrid" and layer_ready_flags is None:
+        dma_groups = geometry.hybrid_dma_groups()
+        if dma_groups:
+            group_offsets_list = workspace.block_group_offsets_host().tolist()
+            active_dma_groups: set[int] = set()
+            active_kernel_groups: set[int] = set()
+            kernel_work_items = 0
+            for group_index, num_chunks in geometry.row_work[
+                geometry_offset : geometry_offset + num_geometry_rows
+            ]:
+                group_blocks = int(
+                    group_offsets_list[group_index + 1]
+                    - group_offsets_list[group_index]
+                )
+                if group_blocks <= 0:
+                    continue
+                if group_index in dma_groups:
+                    active_dma_groups.add(group_index)
+                else:
+                    active_kernel_groups.add(group_index)
+                    kernel_work_items = max(
+                        kernel_work_items, group_blocks * num_chunks
+                    )
+            if not active_dma_groups and not active_kernel_groups:
+                workspace.host_block_rows(num_blocks)
+                return
+            if active_kernel_groups:
+                device_module = torch.get_device_module(device_buffers[0].device)
+                with (
+                    device_module.stream(stream)
+                    if stream is not None
+                    else nullcontext()
+                ):
+                    mode = workspace.prepare_backend(
+                        device_buffers, host_buffer, backend=backend
+                    )
+                    if mode.backend == "dma":
+                        transfer_dma(
+                            group_filter=active_kernel_groups | active_dma_groups
+                        )
+                        return
+                    if geometry.device_rows is None:
+                        raise ValueError(
+                            "geometry must be bound before a Triton block transfer"
+                        )
+                    block_rows, group_offsets = workspace.committed_block_tables(
+                        num_blocks
+                    )
+                    if device_buffers[0].device.type == "npu":
+                        _transfer_staged_dma(
+                            direction,
+                            device_buffers,
+                            host_buffer,
+                            geometry,
+                            workspace,
+                            block_rows,
+                            stream,
+                            num_blocks=num_blocks,
+                            geometry_offset=geometry_offset,
+                            num_geometry_rows=num_geometry_rows,
+                            grid_cap=grid_cap,
+                            group_filter=active_kernel_groups,
+                        )
+                    else:
+                        kernel_rows_table = geometry.hybrid_kernel_device_rows
+                        if kernel_rows_table is None:
+                            raise ValueError(
+                                "geometry must be bound before a hybrid Triton block transfer"
+                            )
+                        k_offset = geometry.hybrid_kernel_row_prefix[geometry_offset]
+                        k_count = (
+                            geometry.hybrid_kernel_row_prefix[
+                                geometry_offset + num_geometry_rows
+                            ]
+                            - k_offset
+                        )
+                        if k_count > 0:
+                            _transfer_cache_blocks_triton(
+                                workspace._address_table,
+                                kernel_rows_table,
+                                block_rows,
+                                group_offsets,
+                                0 if direction == "d2h" else 1,
+                                geometry_offset=k_offset,
+                                num_geometry_rows=k_count,
+                                host_lcm_block_bytes=geometry.host_lcm_block_bytes,
+                                work_items=kernel_work_items,
+                                num_device_buffers=len(device_buffers),
+                                grid_cap=grid_cap,
+                                layer_ready_flags=None,
+                                layer_slices=None,
+                                layer_cta_counts=None,
+                            )
+            if active_dma_groups:
+                transfer_dma(group_filter=active_dma_groups)
+            return
 
     # An empty layer must not map buffers or touch the accelerator runtime.
     work_items = _block_work_items(
@@ -1333,7 +1596,9 @@ def transfer_cache_blocks(
         if geometry.device_rows is None:
             raise ValueError("geometry must be bound before a Triton block transfer")
         block_rows, group_offsets = workspace.committed_block_tables(num_blocks)
-        if mode.backend == "staged_dma":
+        if mode.backend == "staged_dma" or (
+            mode.backend == "hybrid" and device_buffers[0].device.type == "npu"
+        ):
             _transfer_staged_dma(
                 direction,
                 device_buffers,
@@ -1456,6 +1721,7 @@ def _transfer_staged_dma(
     geometry_offset: int,
     num_geometry_rows: int,
     grid_cap: int | None,
+    group_filter: frozenset[int] | set[int] | None = None,
 ) -> None:
     """Gather/scatter scattered Device fields via HBM staging and batched SDMA.
 
@@ -1482,7 +1748,8 @@ def _transfer_staged_dma(
     active_slices = [
         group_slice
         for group_slice in group_slices
-        if int(group_offsets[group_slice.group_index + 1])
+        if (group_filter is None or group_slice.group_index in group_filter)
+        and int(group_offsets[group_slice.group_index + 1])
         > int(group_offsets[group_slice.group_index])
     ]
     if not active_slices:
@@ -1644,6 +1911,258 @@ def _validate_ranges(
             raise IndexError("cache transfer range lies outside Host buffer")
 
 
+def _coalesce_dma_ranges(
+    ranges: Sequence[tuple[int, int, int, int]],
+    *,
+    host_chunk_bytes: int = 0,
+    host_chunk_boundaries: Sequence[int] = (),
+) -> tuple[tuple[int, int, int, int], ...]:
+    """Merge ranges that are adjacent on both Device and Host in one buffer.
+
+    Never merges ranges across a chunked Host registration boundary
+    (``cudaMemcpyAsync`` rejects spans crossing separate ``cudaHostRegister``
+    allocations). Explicit ``host_chunk_boundaries`` (sorted ``host_buffer``-
+    relative interior offsets) take precedence over uniform ``host_chunk_bytes``.
+    """
+    if len(ranges) <= 1:
+        return tuple(ranges)
+    boundaries = (
+        tuple(sorted(int(b) for b in host_chunk_boundaries if int(b) > 0))
+        if host_chunk_boundaries
+        else ()
+    )
+    ordered = sorted(ranges, key=lambda item: (item[0], item[1], item[2]))
+    merged: list[tuple[int, int, int, int]] = []
+    cur_buf, cur_dev, cur_host, cur_size = ordered[0]
+    for buf_idx, dev_off, host_off, num_bytes in ordered[1:]:
+        if boundaries:
+            same_host_chunk = bisect_right(boundaries, cur_host) == bisect_right(
+                boundaries, host_off + num_bytes - 1
+            )
+        elif host_chunk_bytes > 0:
+            same_host_chunk = (cur_host // host_chunk_bytes) == (
+                (host_off + num_bytes - 1) // host_chunk_bytes
+            )
+        else:
+            same_host_chunk = True
+        if (
+            buf_idx == cur_buf
+            and cur_dev + cur_size == dev_off
+            and cur_host + cur_size == host_off
+            and same_host_chunk
+        ):
+            cur_size += num_bytes
+        else:
+            merged.append((cur_buf, cur_dev, cur_host, cur_size))
+            cur_buf, cur_dev, cur_host, cur_size = (
+                buf_idx,
+                dev_off,
+                host_off,
+                num_bytes,
+            )
+    merged.append((cur_buf, cur_dev, cur_host, cur_size))
+    return tuple(merged)
+
+
+def _clear_cuda_last_error(cudart) -> None:
+    """Clear the thread-local CUDA runtime error after a handled failure."""
+    if hasattr(cudart, "cudaGetLastError"):
+        cudart.cudaGetLastError()
+
+
+def _matching_raw_ranges(
+    coalesced_range: tuple[int, int, int, int],
+    raw_ranges: Sequence[tuple[int, int, int, int]],
+) -> tuple[tuple[int, int, int, int], ...]:
+    """Return raw ranges partitioning ``coalesced_range`` in ascending offset order."""
+    c_buf, c_dev, c_host, c_size = coalesced_range
+    c_dev_end = c_dev + c_size
+    c_host_end = c_host + c_size
+    sub = [
+        (r_buf, r_dev, r_host, r_size)
+        for r_buf, r_dev, r_host, r_size in raw_ranges
+        if r_buf == c_buf
+        and c_dev <= r_dev
+        and r_dev + r_size <= c_dev_end
+        and c_host <= r_host
+        and r_host + r_size <= c_host_end
+        and (r_dev - c_dev) == (r_host - c_host)
+    ]
+    sub.sort(key=lambda item: (item[1], item[2]))
+    return tuple(sub)
+
+
+def _get_cuda_runtime():
+    global _CUDA_RUNTIME_MODULE, _CUDA_RUNTIME_IMPORT_TRIED
+    if not _CUDA_RUNTIME_IMPORT_TRIED:
+        _CUDA_RUNTIME_IMPORT_TRIED = True
+        try:
+            import cuda.bindings.runtime as cudart
+
+            _CUDA_RUNTIME_MODULE = cudart
+        except ImportError:
+            _CUDA_RUNTIME_MODULE = None
+    return _CUDA_RUNTIME_MODULE
+
+
+def _transfer_cuda_dma(
+    direction: Literal["d2h", "h2d"],
+    device_buffers: Sequence[torch.Tensor],
+    host_buffer: torch.Tensor,
+    ranges: Sequence[tuple[int, int, int, int]],
+    *,
+    stream=None,
+    allow_invalid_value_fallback: bool = False,
+    raw_ranges: Sequence[tuple[int, int, int, int]] | None = None,
+) -> bool:
+    """Issue direct CUDA runtime DMA via ``cudaMemcpyBatchAsync`` or ``cudaMemcpyAsync``.
+
+    Returns True when the transfer was dispatched through ``cuda.bindings.runtime``,
+    or False if the caller should fall back to uncoalesced ranges or
+    ``Tensor.copy_(non_blocking=True)``.
+    """
+    global _CUDA_BATCH_MEMCPY_SUPPORTED
+    cudart = _get_cuda_runtime()
+    if cudart is None:
+        return False
+
+    device = device_buffers[0].device
+    device_bases = tuple(int(buffer.data_ptr()) for buffer in device_buffers)
+    host_base = int(host_buffer.data_ptr())
+    with torch.cuda.device(device):
+        active_stream = (
+            stream if stream is not None else torch.cuda.current_stream(device)
+        )
+        stream_ptr = int(active_stream.cuda_stream)
+        cuda_success = cudart.cudaError_t.cudaSuccess
+
+        # CUDA 12.8+ batch DMA: one driver call for the whole range set on a
+        # non-null stream. Falls back transparently when the host driver is
+        # older (cudaErrorCallRequiresNewerDriver / cudaErrorNotSupported) and
+        # handles both CUDA 12.8/12.9 2-tuple (err, fail_idx) and CUDA 13.0+
+        # 1-tuple (err,) returns.
+        if (
+            _CUDA_BATCH_MEMCPY_SUPPORTED is not False
+            and len(ranges) > 1
+            and stream_ptr != 0
+            and hasattr(cudart, "cudaMemcpyBatchAsync")
+            and hasattr(cudart, "cudaMemcpyAttributes")
+        ):
+            if direction == "d2h":
+                dsts = [host_base + host_off for _, _, host_off, _ in ranges]
+                srcs = [
+                    device_bases[buf_idx] + dev_off for buf_idx, dev_off, _, _ in ranges
+                ]
+            else:
+                dsts = [
+                    device_bases[buf_idx] + dev_off for buf_idx, dev_off, _, _ in ranges
+                ]
+                srcs = [host_base + host_off for _, _, host_off, _ in ranges]
+            sizes = [num_bytes for _, _, _, num_bytes in ranges]
+            attr = cudart.cudaMemcpyAttributes()
+            if hasattr(attr, "srcAccessOrder") and hasattr(
+                cudart, "cudaMemcpySrcAccessOrder"
+            ):
+                attr.srcAccessOrder = (
+                    cudart.cudaMemcpySrcAccessOrder.cudaMemcpySrcAccessOrderStream
+                )
+            if hasattr(attr, "flags") and hasattr(cudart, "cudaMemcpyFlags"):
+                attr.flags = (
+                    cudart.cudaMemcpyFlags.cudaMemcpyFlagPreferOverlapWithCompute
+                )
+            try:
+                res = cudart.cudaMemcpyBatchAsync(
+                    dsts,
+                    srcs,
+                    sizes,
+                    len(sizes),
+                    [attr],
+                    [0],
+                    1,
+                    stream_ptr,
+                )
+            except TypeError:
+                _CUDA_BATCH_MEMCPY_SUPPORTED = False
+            else:
+                if isinstance(res, tuple):
+                    err = res[0]
+                    fail_idx = res[1] if len(res) > 1 else None
+                else:
+                    err = res
+                    fail_idx = None
+                if err == cuda_success:
+                    _CUDA_BATCH_MEMCPY_SUPPORTED = True
+                    return True
+                unsupported_errs = tuple(
+                    code
+                    for name in (
+                        "cudaErrorNotSupported",
+                        "cudaErrorCallRequiresNewerDriver",
+                    )
+                    if (code := getattr(cudart.cudaError_t, name, None)) is not None
+                )
+                if err in unsupported_errs:
+                    _clear_cuda_last_error(cudart)
+                    _CUDA_BATCH_MEMCPY_SUPPORTED = False
+                elif (
+                    allow_invalid_value_fallback
+                    and err == cudart.cudaError_t.cudaErrorInvalidValue
+                ):
+                    _clear_cuda_last_error(cudart)
+                    return False
+                else:
+                    fail_suffix = (
+                        f" (fail_idx={fail_idx})" if fail_idx is not None else ""
+                    )
+                    raise RuntimeError(
+                        f"cudaMemcpyBatchAsync failed: {err}{fail_suffix}"
+                    )
+
+        kind = (
+            cudart.cudaMemcpyKind.cudaMemcpyDeviceToHost
+            if direction == "d2h"
+            else cudart.cudaMemcpyKind.cudaMemcpyHostToDevice
+        )
+        for cur_range in ranges:
+            buf_idx, dev_off, host_off, num_bytes = cur_range
+            dev_ptr = device_bases[buf_idx] + dev_off
+            host_ptr = host_base + host_off
+            dst_ptr, src_ptr = (
+                (host_ptr, dev_ptr) if direction == "d2h" else (dev_ptr, host_ptr)
+            )
+            res = cudart.cudaMemcpyAsync(dst_ptr, src_ptr, num_bytes, kind, stream_ptr)
+            err = res[0] if isinstance(res, tuple) else res
+            if err != cuda_success:
+                if (
+                    allow_invalid_value_fallback
+                    and err == cudart.cudaError_t.cudaErrorInvalidValue
+                ):
+                    _clear_cuda_last_error(cudart)
+                    if raw_ranges is None:
+                        return False
+                    sub_ranges = _matching_raw_ranges(cur_range, raw_ranges)
+                    if (
+                        len(sub_ranges) <= 1
+                        or sum(item[3] for item in sub_ranges) != num_bytes
+                    ):
+                        raise RuntimeError(f"cudaMemcpyAsync failed: {err}")
+                    for sb, sd, sh, ssz in sub_ranges:
+                        s_dev = device_bases[sb] + sd
+                        s_host = host_base + sh
+                        s_dst, s_src = (
+                            (s_host, s_dev) if direction == "d2h" else (s_dev, s_host)
+                        )
+                        sub_res = cudart.cudaMemcpyAsync(
+                            s_dst, s_src, ssz, kind, stream_ptr
+                        )
+                        sub_err = sub_res[0] if isinstance(sub_res, tuple) else sub_res
+                        if sub_err != cuda_success:
+                            raise RuntimeError(f"cudaMemcpyAsync failed: {sub_err}")
+                    continue
+                raise RuntimeError(f"cudaMemcpyAsync failed: {err}")
+    return True
+
+
 def _transfer_dma(
     direction: Literal["d2h", "h2d"],
     device_buffers: Sequence[torch.Tensor],
@@ -1651,7 +2170,20 @@ def _transfer_dma(
     ranges: Sequence[tuple[int, int, int, int]],
     *,
     stream=None,
+    host_chunk_bytes: int = 0,
+    host_chunk_boundaries: Sequence[int] = (),
 ) -> None:
+    raw_ranges = tuple(ranges)
+    if host_chunk_boundaries:
+        coalesced = _coalesce_dma_ranges(
+            raw_ranges, host_chunk_boundaries=host_chunk_boundaries
+        )
+    elif host_chunk_bytes > 0:
+        coalesced = _coalesce_dma_ranges(raw_ranges, host_chunk_bytes=host_chunk_bytes)
+    else:
+        coalesced = _coalesce_dma_ranges(raw_ranges)
+    if not coalesced:
+        return
     if device_buffers and device_buffers[0].device.type == "npu":
         if not host_buffer.is_pinned():
             raise ValueError("host_buffer must be pinned CPU memory for NPU ACL memcpy")
@@ -1662,18 +2194,18 @@ def _transfer_dma(
         device_bases = tuple(int(buffer.data_ptr()) for buffer in device_buffers)
         host_base = int(host_buffer.data_ptr())
         if direction == "d2h":
-            dst_addrs = [host_base + host_offset for _, _, host_offset, _ in ranges]
+            dst_addrs = [host_base + host_offset for _, _, host_offset, _ in coalesced]
             src_addrs = [
                 device_bases[buf_idx] + dev_offset
-                for buf_idx, dev_offset, _, _ in ranges
+                for buf_idx, dev_offset, _, _ in coalesced
             ]
         else:
             dst_addrs = [
                 device_bases[buf_idx] + dev_offset
-                for buf_idx, dev_offset, _, _ in ranges
+                for buf_idx, dev_offset, _, _ in coalesced
             ]
-            src_addrs = [host_base + host_offset for _, _, host_offset, _ in ranges]
-        sizes = [num_bytes for _, _, _, num_bytes in ranges]
+            src_addrs = [host_base + host_offset for _, _, host_offset, _ in coalesced]
+        sizes = [num_bytes for _, _, _, num_bytes in coalesced]
         device_id, stream_ptr = _ascend_stream_and_device(
             device_buffers[0].device, stream
         )
@@ -1687,10 +2219,40 @@ def _transfer_dma(
         )
         return
 
+    if (
+        device_buffers
+        and device_buffers[0].device.type == "cuda"
+        and torch.version.hip is None
+    ):
+        did_coalesce = len(coalesced) < len(raw_ranges)
+        if _transfer_cuda_dma(
+            direction,
+            device_buffers,
+            host_buffer,
+            coalesced,
+            stream=stream,
+            allow_invalid_value_fallback=did_coalesce,
+            raw_ranges=raw_ranges if did_coalesce else None,
+        ):
+            return
+        if (
+            did_coalesce
+            and _get_cuda_runtime() is not None
+            and _transfer_cuda_dma(
+                direction,
+                device_buffers,
+                host_buffer,
+                raw_ranges,
+                stream=stream,
+                allow_invalid_value_fallback=False,
+            )
+        ):
+            return
+
     byte_buffers = tuple(
         buffer.view(torch.uint8).reshape(-1) for buffer in device_buffers
     )
-    for device_buffer_index, device_offset, host_offset, num_bytes in ranges:
+    for device_buffer_index, device_offset, host_offset, num_bytes in coalesced:
         device_slice = byte_buffers[device_buffer_index][
             device_offset : device_offset + num_bytes
         ]
@@ -1709,6 +2271,9 @@ def _transfer_cache_ranges(
     host_buffer: torch.Tensor,
     ranges: Sequence[tuple[int, int, int, int]],
     stream,
+    *,
+    host_chunk_bytes: int = 0,
+    host_chunk_boundaries: Sequence[int] = (),
 ) -> None:
     """Copy byte ranges with asynchronous DMA.
 
@@ -1731,7 +2296,15 @@ def _transfer_cache_ranges(
         return
     device_module = torch.get_device_module(device_buffers[0].device)
     with device_module.stream(stream):
-        _transfer_dma(direction, device_buffers, host_buffer, ranges, stream=stream)
+        _transfer_dma(
+            direction,
+            device_buffers,
+            host_buffer,
+            ranges,
+            stream=stream,
+            host_chunk_bytes=host_chunk_bytes,
+            host_chunk_boundaries=host_chunk_boundaries,
+        )
 
 
 def wait_layer_ready(flags: torch.Tensor, layer_index: int) -> None:

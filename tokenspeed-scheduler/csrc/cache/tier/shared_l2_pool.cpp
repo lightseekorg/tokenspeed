@@ -51,7 +51,7 @@ std::vector<std::int32_t> CheckedHostPacking(std::span<const CacheGroupSpec> spe
 std::vector<CacheGroupSpec> SharedPoolDeviceSpecs(std::span<const CacheGroupSpec> specs) {
     std::vector<CacheGroupSpec> out(specs.begin(), specs.end());
     for (CacheGroupSpec& spec : out) {
-        spec.l1_mapped_host_blocks = 0;
+        spec.primary_tier = CacheTier::kDevice;
     }
     return out;
 }

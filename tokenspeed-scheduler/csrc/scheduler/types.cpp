@@ -93,8 +93,8 @@ void SchedulerConfig::Validate() const {
             throw std::invalid_argument("Scheduler: invalid Host tail group or packing");
         // Remote writers and joint GDS placements do not carry tail reservations.
         if (host_write_policy != HostWritePolicy::kWriteBack || HasDiskCache() || peer_config || shared_l2_config ||
-            eviction.policy == PrefixCacheEvictionConfig::Policy::kGds || cache_groups[tails.group].shard_count != 1 ||
-            cache_groups[tails.group].attn_kind != AttnKind::kFull)
+            eviction.policy == PrefixCacheEvictionConfig::Policy::kGds || HasHostPrimaryGroups() ||
+            cache_groups[tails.group].shard_count != 1 || cache_groups[tails.group].attn_kind != AttnKind::kFull)
             throw std::invalid_argument("Scheduler: Host tails require local unsharded full KV with LRU write-back");
         if (HasSnapshotPool() && snapshot_group_packing.empty())
             throw std::invalid_argument("Scheduler: Host tails require explicit raw snapshot packing");
@@ -102,14 +102,13 @@ void SchedulerConfig::Validate() const {
     if (evict_host_tail_checkpoints_first && host_write_policy != HostWritePolicy::kWriteBack) {
         throw std::invalid_argument("--kvstore-evict-tail-checkpoints-first requires write_back");
     }
-    const bool has_l1_mapped_host_pool =
-        std::ranges::any_of(cache_groups, [](const CacheGroupConfig& group) { return group.l1_mapped_host_pool; });
+    const bool has_host_primary = HasHostPrimaryGroups();
     if (eviction.policy == PrefixCacheEvictionConfig::Policy::kGds || evict_host_tail_checkpoints_first) {
-        if (has_l1_mapped_host_pool) {
+        if (has_host_primary) {
             throw std::invalid_argument(
                 evict_host_tail_checkpoints_first
-                    ? "Scheduler: l1_mapped_host_pool is not supported with --kvstore-evict-tail-checkpoints-first"
-                    : "Scheduler: l1_mapped_host_pool is not supported with GDS eviction");
+                    ? "Scheduler: primary_tier=Host is not supported with --kvstore-evict-tail-checkpoints-first"
+                    : "Scheduler: primary_tier=Host is not supported with GDS eviction");
         }
         const std::string policy = evict_host_tail_checkpoints_first ? "--kvstore-evict-tail-checkpoints-first" : "gds";
         if (disable_prefix_cache) throw std::invalid_argument("Scheduler: " + policy + " requires prefix caching");
@@ -119,11 +118,35 @@ void SchedulerConfig::Validate() const {
             throw std::invalid_argument("Scheduler: " + policy + " requires a cacheable State group");
         }
     }
-    if (has_l1_mapped_host_pool && HasHostCache()) {
-        throw std::invalid_argument("Scheduler: l1_mapped_host_pool is not supported with Host L2 cache");
+    if (has_host_primary && peer_config.has_value()) {
+        throw std::invalid_argument("Scheduler: primary_tier=Host is not supported with peer prefix sharing");
     }
-    if (has_l1_mapped_host_pool && peer_config.has_value()) {
-        throw std::invalid_argument("Scheduler: l1_mapped_host_pool is not supported with peer prefix sharing");
+    if (has_host_primary && shared_l2_config.has_value()) {
+        throw std::invalid_argument("Scheduler: primary_tier=Host is not supported with shared L2");
+    }
+    if (has_host_primary && (enable_l3_storage || storage_config.has_value())) {
+        throw std::invalid_argument("Scheduler: primary_tier=Host is not supported with L3 storage");
+    }
+    if (has_host_primary && (HasDiskCache() || disk_config.has_value())) {
+        throw std::invalid_argument("Scheduler: primary_tier=Host is not supported with disk cache");
+    }
+    if (has_host_primary && host_allocator.total_pages <= 1) {
+        throw std::invalid_argument("Scheduler: primary_tier=Host cache groups require host_allocator.total_pages > 1");
+    }
+    if (retraction_parent_reserve < 0) {
+        throw std::invalid_argument("Scheduler: retraction_parent_reserve must be >= 0");
+    }
+    if (host_affinity_threshold_pages < 1) {
+        throw std::invalid_argument("Scheduler: host_affinity_threshold_pages must be >= 1");
+    }
+    if (retraction_parent_reserve > 0) {
+        if (!HasHostPool()) {
+            throw std::invalid_argument("Scheduler: retraction_parent_reserve requires a Host pool");
+        }
+        if (retraction_parent_reserve >= host_allocator.NumUsableBlocks()) {
+            throw std::invalid_argument(
+                "Scheduler: retraction_parent_reserve must leave at least one usable Host parent");
+        }
     }
     ValidateCapacityInputs();
     if (prefill_scheduling_policy) {
@@ -386,7 +409,7 @@ void SchedulerConfig::Validate() const {
         }
         // A retraction image's L2 leg would write into the proxy, which holds
         // no bytes.
-        if (HasSnapshotPool()) {
+        if (HasRetractionSnapshots()) {
             throw std::invalid_argument(
                 "Scheduler: shared L2 ranks never retract and take no snapshot pool (--retraction-snapshot-host-gb "
                 "must be 0)");
@@ -432,13 +455,13 @@ void SchedulerConfig::Validate() const {
         throw std::invalid_argument(
             "Scheduler: max_retracted_requests (--retraction-snapshot-max-requests) must be >= 0");
     }
-    if (HasSnapshotPool() != (max_retracted_requests > 0)) {
+    if (HasRetractionSnapshots() != (max_retracted_requests > 0)) {
         throw std::invalid_argument(
             "Scheduler: a snapshot pool above the null page (num_snapshot_pages > 1, from "
             "--retraction-snapshot-host-gb) requires max_retracted_requests > 0 "
             "(--retraction-snapshot-max-requests), and max_retracted_requests > 0 requires a snapshot pool");
     }
-    if (role == Role::kP && HasSnapshotPool()) {
+    if (role == Role::kP && HasRetractionSnapshots()) {
         throw std::invalid_argument(
             "Scheduler: the P role never retracts and takes no snapshot pool (--retraction-snapshot-host-gb "
             "must be 0 on the prefill role)");
@@ -451,7 +474,7 @@ void SchedulerConfig::Validate() const {
             "Scheduler: debug_force_retraction_interval (--debug-force-retraction-interval) must be in "
             "[-INT32_MAX, INT32_MAX]");
     }
-    if (debug_force_retraction_interval != 0 && !HasSnapshotPool()) {
+    if (debug_force_retraction_interval != 0 && !HasRetractionSnapshots()) {
         throw std::invalid_argument(
             "Scheduler: debug_force_retraction_interval (--debug-force-retraction-interval) requires a snapshot "
             "pool (--retraction-snapshot-host-gb > 0): without one nothing can be retracted");
@@ -461,6 +484,19 @@ void SchedulerConfig::Validate() const {
         throw std::invalid_argument(
             "Scheduler: debug_force_retraction_max_per_request (--debug-force-retraction-max-per-request) "
             "must be positive and requires a nonzero --debug-force-retraction-interval");
+    }
+    if (async_retract_device_headroom_parents < 0) {
+        throw std::invalid_argument("Scheduler: async_retract_device_headroom_parents must be >= 0");
+    }
+    if (async_retract_device_headroom_parents > 0) {
+        if (!HasRetractionSnapshots()) {
+            throw std::invalid_argument(
+                "Scheduler: async_retract_device_headroom_parents requires retraction snapshots to be enabled");
+        }
+        if (async_retract_device_headroom_parents >= device_allocator.NumUsableBlocks()) {
+            throw std::invalid_argument(
+                "Scheduler: async_retract_device_headroom_parents must be less than usable Device LCM blocks");
+        }
     }
     if (prefill_decode_interval < 0) {
         throw std::invalid_argument("Scheduler: prefill_decode_interval (--prefill-decode-interval) must be >= 0");
@@ -523,12 +559,12 @@ void SchedulerConfig::Validate() const {
             }
         }
     };
-    if (HasHostCache() || HasSnapshotPool()) {
+    if (HasHostPool() || HasSnapshotPool()) {
         validate_packing(host_group_packing,
                          std::max(host_allocator.NumUsableBlocks(), disk_allocator.NumUsableBlocks()));
         if (HasSnapshotPool()) validate_packing(SnapshotGroupPacking(), snapshot_allocator.NumUsableBlocks());
     } else if (!host_group_packing.empty()) {
-        throw std::invalid_argument("Scheduler: Host packing requires an L2 or snapshot pool");
+        throw std::invalid_argument("Scheduler: Host packing requires a Host or snapshot pool");
     }
 }
 

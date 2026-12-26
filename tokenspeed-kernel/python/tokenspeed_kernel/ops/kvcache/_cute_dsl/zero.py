@@ -21,10 +21,24 @@
 """Stream-ordered byte clearing for mapped pinned-host cache allocations."""
 
 import cuda.bindings.driver as cuda
-from cutlass import Int32, Int64, Uint8, cute
+from cutlass import Int32, Int64, Uint8, Uint64, Uint128, const_expr, cute
+
+_MAX_I64 = 9223372036854775807
 
 
 class ZeroHostByteRanges:
+    """Zero mapped-host ranges on a CUDA stream using Int64 indexing.
+
+    ``word_bytes`` selects either 16-byte ``Uint128`` vectorized stores or
+    1-byte ``Uint8`` fallback stores. Callers scale ``(offset, size)`` rows by
+    ``word_bytes`` before uploading ``ranges``.
+    """
+
+    def __init__(self, word_bytes: int = 1):
+        if word_bytes not in (1, 16):
+            raise ValueError(f"word_bytes must be 1 or 16, got {word_bytes}")
+        self.word_bytes = word_bytes
+
     @cute.jit
     def __call__(
         self,
@@ -34,7 +48,8 @@ class ZeroHostByteRanges:
         tiles: Int32,
         stream: cuda.CUstream,
     ):
-        payload = cute.make_tensor(backing, cute.make_layout(9223372036854775807))
+        max_elems = _MAX_I64 // self.word_bytes
+        payload = cute.make_tensor(backing, cute.make_layout(max_elems))
         table = cute.make_tensor(ranges, cute.make_layout((count, 2), stride=(2, 1)))
         self.zero_host_byte_ranges(payload, table).launch(
             grid=(count, tiles, 1), block=(256, 1, 1), stream=stream
@@ -47,8 +62,15 @@ class ZeroHostByteRanges:
         offset, size = table[row, 0], table[row, 1]
         # The bounded rectangle gives large ranges enough CTAs without launching
         # a full cache-sized grid for every small null/block range.
-        byte = Int64(tile) * 256 + tid
+        elem = Int64(tile) * 256 + tid
         stride = Int64(cute.arch.grid_dim()[1]) * 256
-        while byte < size:
-            payload[offset + byte] = Uint8(0)
-            byte += stride
+        if const_expr(self.word_bytes == 16):
+            zero = Uint128(Uint64(0))
+            while elem < size:
+                payload[offset + elem] = zero
+                elem += stride
+        else:
+            zero = Uint8(0)
+            while elem < size:
+                payload[offset + elem] = zero
+                elem += stride

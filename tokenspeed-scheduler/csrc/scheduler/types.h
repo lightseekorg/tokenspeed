@@ -101,29 +101,61 @@ struct SchedulerConfig {
 
     std::vector<CacheGroupConfig> cache_groups{};
     std::optional<HostTailConfig> host_tails;
-    // Virtual children per compact Host parent for L2 and Disk.
-    // Required when either Host pool exists; no capacity is reserved by group.
+    // Virtual children per compact Host parent for L2, host-primary groups,
+    // Disk, and unified snapshots. Required when any Host pool exists; no
+    // capacity is reserved by group.
     std::vector<std::int32_t> host_group_packing{};
     // An empty override means the snapshot pool shares the compact layout.
     // Encoded prefix blocks and raw snapshot blocks can have different sizes.
     std::vector<std::int32_t> snapshot_group_packing{};
+    // Empty HostPool parents reserved strictly for Retraction snapshots (never
+    // consumed by normal admissions or L2 write-backs). 0 disables reservation.
+    std::int32_t retraction_parent_reserve{0};
+    // Proactive soft-watermark retraction: when > 0 on fused or D roles with
+    // retraction snapshots enabled, triggers a deferred-free async retraction
+    // (`source_pinned = true`) whenever Device reclaimable parents (empty +
+    // fully evictable) drop to or below this headroom. 0 disables it.
+    std::int32_t async_retract_device_headroom_parents{0};
+    // Pages a primary_tier=Host request must reach before graduating from
+    // tier-0 shared partial parents to dedicated tier-1 Request-Affinity
+    // parents in HostPool.
+    std::int32_t host_affinity_threshold_pages{32};
 
     const std::vector<std::int32_t>& SnapshotGroupPacking() const {
         return snapshot_group_packing.empty() ? host_group_packing : snapshot_group_packing;
     }
 
+    bool HasHostPrimaryGroups() const {
+        return std::ranges::any_of(
+            cache_groups, [](const CacheGroupConfig& group) { return group.primary_tier == CacheTier::kHost; });
+    }
     bool HasHostCache() const { return !disable_l2_cache && host_allocator.total_pages > 1; }
+    bool HasHostPool() const { return HasHostCache() || (HasHostPrimaryGroups() && host_allocator.total_pages > 1); }
     bool HasDiskCache() const { return disk_allocator.total_pages > 1; }
     bool HasSnapshotPool() const { return snapshot_allocator.total_pages > 1; }
-    // The Host pool's blocks in its densest group: its usable parents times
-    // the largest host_group_packing. The bound on the Host credits of L3
-    // and the Disk tier, which count blocks in any group:
+    // Unified HostPool backs private retraction snapshots (no separate static
+    // snapshot_pool_ needed) when snapshot_allocator is at the null page and
+    // max_retracted_requests > 0, with either Host-primary groups or a local
+    // Host L2 cache (excluding shared_l2_config and host_tails).
+    bool UsesUnifiedHostSnapshotPool() const {
+        if (snapshot_allocator.NumUsableBlocks() != 0 || max_retracted_requests <= 0 || shared_l2_config.has_value() ||
+            host_tails.has_value()) {
+            return false;
+        }
+        return (HasHostPrimaryGroups() && HasHostPool()) || HasHostCache();
+    }
+    bool HasRetractionSnapshots() const { return HasSnapshotPool() || UsesUnifiedHostSnapshotPool(); }
+    // The Host pool's blocks in its densest group: its usable non-reserved
+    // parents times the largest host_group_packing. The bound on the Host
+    // credits of L3 and the Disk tier, which count blocks in any group:
     // a hybrid model's read holds every KV page under the State checkpoint it
     // reaches.
     std::int64_t HostBlockCapacity() const {
         const std::int64_t densest_packing =
             host_group_packing.empty() ? 1 : *std::ranges::max_element(host_group_packing);
-        return std::int64_t{host_allocator.NumUsableBlocks()} * densest_packing;
+        const std::int64_t usable_parents =
+            std::max<std::int64_t>(0, std::int64_t{host_allocator.NumUsableBlocks()} - retraction_parent_reserve);
+        return usable_parents * densest_packing;
     }
 
     // What feeds Host L2 from ordinary Device prefix entries; required with a

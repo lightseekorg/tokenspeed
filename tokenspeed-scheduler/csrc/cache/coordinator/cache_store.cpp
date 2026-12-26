@@ -37,6 +37,8 @@ namespace {
 
 BoundaryTree::Config boundaryTreeConfig(const std::vector<CacheGroup>& groups, std::int32_t prefix_granularity,
                                         bool write_back_evictions, bool has_host_tier, bool has_disk_tier) {
+    const bool has_host_primary_groups = std::ranges::any_of(
+        groups, [](const CacheGroup& group) { return group.Spec().primary_tier == CacheTier::kHost; });
     BoundaryTree::Config config{
         .prefix_granularity = prefix_granularity,
         .closed_blocks_per_page = 0,
@@ -44,14 +46,16 @@ BoundaryTree::Config boundaryTreeConfig(const std::vector<CacheGroup>& groups, s
         .has_prefix_closed_groups = false,
         .has_host_tier = has_host_tier,
         .has_disk_tier = has_disk_tier,
-        .queue_dead_candidates = write_back_evictions,
+        .queue_dead_candidates = write_back_evictions || has_host_primary_groups,
     };
     for (const CacheGroup& group : groups) {
         config.num_state_groups += group.Spec().attn_kind == AttnKind::kState ? 1 : 0;
         if (group.Matcher().IsPrefixClosed()) {
             _assert(group.Spec().block_granularity > 0, "a prefix-closed group spans tokens");
             config.has_prefix_closed_groups = true;
-            config.closed_blocks_per_page += prefix_granularity / group.Spec().block_granularity;
+            if (group.Spec().primary_tier != CacheTier::kHost) {
+                config.closed_blocks_per_page += prefix_granularity / group.Spec().block_granularity;
+            }
         }
     }
     return config;
@@ -92,6 +96,9 @@ CacheStore::GroupMetadata CacheStore::buildGroupMetadata(std::span<const CacheGr
             _assert(spec.attn_kind == AttnKind::kSlidingWindow, "a replayable group must be a sliding window");
             metadata.replay_window_tokens = std::max(metadata.replay_window_tokens, spec.sliding_window);
         }
+        if (spec.primary_tier == CacheTier::kHost) {
+            metadata.has_host_primary_groups = true;
+        }
         if (group.Matcher().IsPrefixClosed()) {
             metadata.routing_history_groups.push_back(i);
             metadata.match_order.push_back(i);
@@ -105,9 +112,11 @@ CacheStore::GroupMetadata CacheStore::buildGroupMetadata(std::span<const CacheGr
 
 CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granularity, BlockPool& pool,
                        BlockPool* host_pool, BlockPool* disk_pool, BlockPool* snapshot_pool, bool write_back_evictions,
-                       std::int32_t checkpoint_retention_leaf_distance, bool use_pinned_entry_bound)
+                       std::int32_t checkpoint_retention_leaf_distance, bool use_pinned_entry_bound,
+                       bool host_l2_enabled)
     : write_back_evictions_{write_back_evictions},
       use_pinned_entry_bound_{use_pinned_entry_bound},
+      host_l2_enabled_{host_l2_enabled && host_pool != nullptr},
       pool_{pool},
       host_pool_{host_pool},
       disk_pool_{disk_pool},
@@ -125,15 +134,23 @@ CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granu
     // Host writes back to Disk, and Disk feeds only Host.
     _assert(disk_pool_ == nullptr || (host_pool_ != nullptr && write_back_evictions),
             "a Disk tier needs a Host tier under the write-back policy");
+    _assert(!metadata_.has_host_primary_groups || host_pool_ != nullptr,
+            "primary_tier=Host cache groups require a Host pool");
+    if (host_pool_ != nullptr) {
+        host_active_parents_.emplace(*host_pool_);
+    }
     // Bound the cost of maintaining a boundary's small, ordered member list.
     constexpr std::int32_t kMaxRankedBlocksPerPage = 32;
     if (write_back_evictions && metadata_.num_state_groups == 0 &&
         std::ranges::all_of(groups_, [](const CacheGroup& group) {
-            return group.Spec().replayable || (group.Matcher().IsPrefixClosed() && !group.Spec().sink_tokens);
+            return group.Spec().replayable || group.Spec().primary_tier == CacheTier::kHost ||
+                   (group.Matcher().IsPrefixClosed() && !group.Spec().sink_tokens);
         })) {
         std::int64_t blocks = 0;
         for (const CacheGroup& group : groups_) {
-            if (!group.Spec().replayable) blocks += BlocksPerBoundary(group.Id());
+            if (!group.Spec().replayable && group.Spec().primary_tier != CacheTier::kHost) {
+                blocks += BlocksPerBoundary(group.Id());
+            }
         }
         if (blocks > 0 && blocks <= kMaxRankedBlocksPerPage) {
             boundary_tree_.EnableDeviceSegmentRanking();
@@ -141,15 +158,10 @@ CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granu
     }
     for (CacheGroup& group : groups_) {
         const CacheGroupSpec& spec = group.Spec();
-        if (spec.l1_mapped_host_blocks) {
-            _assert(spec.attn_kind == AttnKind::kFull && spec.shard_count == 1,
-                    "L1 mapped host pools require an unsharded Full group");
-            _assert(host_pool_ == nullptr && disk_pool_ == nullptr && !write_back_evictions_,
-                    "L1 mapped host pools are not supported with Host/Disk L2 tiers or write-back evictions");
-            pool_.RegisterL1MappedHostGroup(group.Id(), spec.l1_mapped_host_blocks);
-        } else {
-            pool_.RegisterGroup(group.Id(), spec.cache_blocks_per_lcm_block, spec.shard_count);
-        }
+        const bool host_primary = spec.primary_tier == CacheTier::kHost;
+        // Register every group on DevicePool (host-primary groups never acquire
+        // Device parents, so their Device bucket arrays stay empty and well-formed).
+        pool_.RegisterGroup(group.Id(), pool_.Packing(group.Id()), spec.shard_count);
         if (host_pool_ != nullptr) {
             host_pool_->RegisterGroup(group.Id(), host_pool_->Packing(group.Id()), spec.shard_count);
         }
@@ -158,10 +170,10 @@ CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granu
             disk_pool_->RegisterGroup(group.Id(), disk_pool_->Packing(group.Id()), spec.shard_count);
         }
         // Packing belongs to the pool; cyclic owner count stays the same across tiers.
-        if (snapshot_pool_ != nullptr) {
+        if (snapshot_pool_ != nullptr && snapshot_pool_ != host_pool_) {
             snapshot_pool_->RegisterGroup(group.Id(), snapshot_pool_->Packing(group.Id()), spec.shard_count);
         }
-        if (group.Matcher().IsPrefixClosed() && host_pool_ != nullptr) {
+        if (!host_primary && group.Matcher().IsPrefixClosed() && host_pool_ != nullptr) {
             group.Index().TrackCommonEntries(pool_, *host_pool_);
         }
         if (host_pool_ != nullptr && disk_pool_ != nullptr) {
@@ -173,7 +185,7 @@ CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granu
         // cached groups on Device and Host; State groups stay on the
         // checkpoint-aging traversal, and replayable groups publish nothing.
         if (spec.attn_kind != AttnKind::kState && !spec.replayable) {
-            if (!spec.l1_mapped_host_blocks) {
+            if (!host_primary) {
                 group.Index().TrackParentEntries(pool_);
             }
             if (host_pool_ != nullptr) {
@@ -181,7 +193,6 @@ CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granu
             }
         }
     }
-    active_parents_.SyncL1MappedHostGroups();
 }
 
 std::int32_t CacheStore::BlocksPerBoundary(std::int32_t i) const {
@@ -474,9 +485,9 @@ std::int32_t CacheStore::NumBoundaryKeys(std::int32_t tail_tokens) const {
     std::int32_t total = 0;
     for (std::size_t i = 0; i < groups_.size(); ++i) {
         const auto group = static_cast<std::int32_t>(i);
-        // A replayable group has no key here, so it never keeps a boundary
-        // partial.
-        if (GroupIsReplayable(group)) {
+        // Replayable groups publish no entries, and Host-primary groups never
+        // live on the Device tier, so neither keeps a Device boundary partial.
+        if (GroupIsReplayable(group) || IsHostPrimary(i)) {
             continue;
         }
         total += tail_tokens > 0 ? TailBlocksFor(group, tail_tokens) - FirstTailBlockNeeded(group, tail_tokens)
@@ -496,6 +507,9 @@ CacheStore::BoundaryResidency CacheStore::DeviceBoundaryResidency(const CacheKey
         return BoundaryResidency::kNone;
     }
     const std::int32_t total = NumBoundaryKeys(tail_tokens);
+    if (total == 0) {
+        return BoundaryResidency::kNone;
+    }
     _assert(cached <= total, "a boundary's Device entries lie among its keys");
     return cached == total ? BoundaryResidency::kComplete : BoundaryResidency::kPartial;
 }

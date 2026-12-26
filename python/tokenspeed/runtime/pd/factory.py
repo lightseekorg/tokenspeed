@@ -84,17 +84,19 @@ def get_kv_args(
     # One big model, one arena: a draft's continuation-layer planes live in
     # the target pool's merged plan, so exactly one typed slab registration is
     # published for both target and draft caches.
+    arena = token_to_kv_pool.arena
+    pd_plan = arena.pd_memory_plan() if hasattr(arena, "pd_memory_plan") else arena.plan
     transfer_schema = build_cache_transfer_schema(
-        token_to_kv_pool.arena.plan,
+        pd_plan,
         model_config=model_config,
         draft_model_config=draft_model_config,
     )
     producer_schedule = build_cache_fields_by_producer_step(
-        token_to_kv_pool.arena.plan,
+        pd_plan,
         producer_fields_by_step=producer_fields_by_step,
     )
     layout, base_addr = build_arena_cache_transfer_contract(
-        token_to_kv_pool.arena,
+        arena,
         transfer_schema=transfer_schema,
     )
     # Chunk-pipeline: the arena holds only this stage's layers (narrowed
@@ -104,11 +106,16 @@ def get_kv_args(
     # against the complete field set.
     wire_layout = None
     if logical_plan is not None:
+        pd_logical_plan = (
+            arena.pd_memory_plan(logical_plan)
+            if hasattr(arena, "pd_memory_plan")
+            else logical_plan
+        )
         wire_layout = CacheTransferContract(
-            plan=logical_plan,
-            group_specs=token_to_kv_pool.arena.cache_group_specs,
+            plan=pd_logical_plan,
+            group_specs=arena.cache_group_specs,
             transfer_schema=build_cache_transfer_schema(
-                logical_plan,
+                pd_logical_plan,
                 model_config=model_config,
                 draft_model_config=draft_model_config,
             ),
@@ -116,7 +123,7 @@ def get_kv_args(
     return KVArgs(
         engine_rank=engine_rank,
         kv_data_ptr=base_addr,
-        registration_regions=token_to_kv_pool.arena.registration_regions(),
+        registration_regions=arena.registration_regions(),
         ib_device=ib_device,
         gpu_id=gpu_id,
         cache_layout=layout,

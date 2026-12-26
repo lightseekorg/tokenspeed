@@ -65,7 +65,9 @@ std::int32_t HostCleanReserveTargetParents(const CacheStore& store, const BlockP
     const std::int32_t reserve_blocks =
         config.clean_reserve_host_blocks > 0 ? config.clean_reserve_host_blocks : config.max_write_host_blocks;
     const std::int32_t by_reserve = CeilDiv(reserve_blocks, max_packing);
-    return std::min(host_pool.NumLcmBlocks(), by_reserve);
+    const std::int32_t usable_parents =
+        std::max<std::int32_t>(0, host_pool.NumLcmBlocks() - host_pool.RetractionParentReserve());
+    return std::min(usable_parents, by_reserve);
 }
 
 bool MetadataIsCleanable(const PrefixCacheIndex::CachedBlockMetadata& metadata) {
@@ -354,9 +356,12 @@ void DiskTransferManager::StartCleaning() {
     CacheStore& store = coordinator_.Store();
     const auto max_ops = static_cast<std::size_t>(config_.max_operations);
     std::size_t max_write_ops = std::max<std::size_t>(1, max_ops / 4);
-    if (config_.clean_reserve_host_blocks > 0 && numOperations(DiskOpKind::kRead) == 0 && store.HostPool() != nullptr &&
-        static_cast<std::int64_t>(store.HostPool()->NumEmptyLcmBlocks()) * 10 < store.HostPool()->NumLcmBlocks()) {
-        max_write_ops = std::max<std::size_t>(1, max_ops / 2);
+    if (config_.clean_reserve_host_blocks > 0 && numOperations(DiskOpKind::kRead) == 0 && store.HostPool() != nullptr) {
+        const std::int64_t usable_parents =
+            std::max<std::int64_t>(0, store.HostPool()->NumLcmBlocks() - store.HostPool()->RetractionParentReserve());
+        if (static_cast<std::int64_t>(store.HostPool()->NumEffectiveEmptyLcmBlocks()) * 10 < usable_parents) {
+            max_write_ops = std::max<std::size_t>(1, max_ops / 2);
+        }
     }
     const std::size_t read_reserve = max_ops > 1 ? 1 : 0;
     if (operations_.size() + read_reserve >= max_ops || numOperations(DiskOpKind::kWrite) >= max_write_ops) {

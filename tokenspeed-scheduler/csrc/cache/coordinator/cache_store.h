@@ -91,10 +91,13 @@ public:
 
     // Registers every group with each pool. groups[i] must have id i.
     // write_back_evictions configures the boundary tree to queue dead-node
-    // candidates for the write-back policy.
+    // candidates for the write-back policy. host_l2_enabled indicates whether
+    // Device-primary groups spill/load-back through HostPool (false when
+    // HostPool exists solely to serve primary_tier == kHost groups).
     CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granularity, BlockPool& pool, BlockPool* host_pool,
                BlockPool* disk_pool, BlockPool* snapshot_pool, bool write_back_evictions,
-               std::int32_t checkpoint_retention_leaf_distance, bool use_pinned_entry_bound);
+               std::int32_t checkpoint_retention_leaf_distance, bool use_pinned_entry_bound,
+               bool host_l2_enabled = true);
     CacheStore(const CacheStore&) = delete;
     ~CacheStore() { ClearGroups(); }
     CacheStore& operator=(const CacheStore&) = delete;
@@ -132,22 +135,42 @@ public:
     const std::vector<std::size_t>& MatchOrder() const { return metadata_.match_order; }
     BlockPool& DevicePool() { return pool_; }
     const BlockPool& DevicePool() const { return pool_; }
-    // Null without a Host tier.
+    // Null without a Host pool.
     BlockPool* HostPool() { return host_pool_; }
     const BlockPool* HostPool() const { return host_pool_; }
+    // True when Device-primary groups use HostPool as an L2 prefix cache tier.
+    bool HasHostL2Tier() const noexcept { return host_pool_ != nullptr && host_l2_enabled_; }
+    CacheTier PrimaryTier(std::size_t group_index) const noexcept { return groups_[group_index].Spec().primary_tier; }
+    bool IsHostPrimary(std::size_t group_index) const noexcept { return PrimaryTier(group_index) == CacheTier::kHost; }
+    bool HasHostPrimaryGroups() const noexcept { return metadata_.has_host_primary_groups; }
+    BlockPool& PrimaryPool(std::size_t group_index) noexcept {
+        return IsHostPrimary(group_index) ? *host_pool_ : pool_;
+    }
+    const BlockPool& PrimaryPool(std::size_t group_index) const noexcept {
+        return IsHostPrimary(group_index) ? *host_pool_ : pool_;
+    }
     // The local SSD tier below Host (docs/rfcs/0006-disk-tier.md), packed
     // like the Host. Null without one.
     BlockPool* DiskPool() { return disk_pool_; }
     const BlockPool* DiskPool() const { return disk_pool_; }
     // Request-private retraction images: never prefix-indexed, never
-    // evicted. Null without one.
+    // evicted. Null without one. May alias HostPool() in unified Host mode.
     BlockPool* SnapshotPool() { return snapshot_pool_; }
     const BlockPool* SnapshotPool() const { return snapshot_pool_; }
+    bool UsesUnifiedHostSnapshotPool() const noexcept {
+        return snapshot_pool_ != nullptr && snapshot_pool_ == host_pool_;
+    }
     // The Device parents request tables hold. Admit and Restore bind every
-    // table they fill to it; the store never moves, so the pointer holds as
-    // long as every bound table is destroyed before the store.
+    // Device-primary table they fill to it.
     ActiveParents& ActiveParentGauge() { return active_parents_; }
     const ActiveParents& ActiveParentGauge() const { return active_parents_; }
+    ActiveParents* HostActiveParentGauge() noexcept { return host_active_parents_ ? &*host_active_parents_ : nullptr; }
+    const ActiveParents* HostActiveParentGauge() const noexcept {
+        return host_active_parents_ ? &*host_active_parents_ : nullptr;
+    }
+    ActiveParents& ActiveParentGaugeForGroup(std::size_t group_index) noexcept {
+        return IsHostPrimary(group_index) ? *host_active_parents_ : active_parents_;
+    }
     // State checkpoint ancestry for retention ranking; the boundary tree
     // hands it every change of a checkpoint's residency.
     CheckpointTree& Checkpoints() { return checkpoints_; }
@@ -262,7 +285,11 @@ public:
     // without another BoundaryTree lookup.
     bool DeviceBoundaryComplete(const BoundaryTree::Node& node) const {
         const std::int32_t cached = node.Entries(BoundaryTree::kDevice);
-        return cached > 0 && cached == NumBoundaryKeys(node.tail_tokens);
+        if (cached == 0) {
+            return false;
+        }
+        const std::int32_t total = NumBoundaryKeys(node.tail_tokens);
+        return total > 0 && cached == total;
     }
     // The pool of a tier.
     template <CacheTier Tier>
@@ -365,6 +392,7 @@ private:
         std::int32_t checkpoint_granularity{1};
         std::int32_t replay_window_tokens{0};
         std::int32_t num_state_groups{0};
+        bool has_host_primary_groups{false};
     };
     static GroupMetadata buildGroupMetadata(std::span<const CacheGroup> groups, std::int32_t prefix_granularity);
 
@@ -399,11 +427,11 @@ private:
     void ConfigureEviction(PrefixCacheEvictionConfig config) {
         _assert(checkpoints_.Size() == 0, "configure eviction before publishing checkpoints");
         config.Validate();
-        if (config.policy == PrefixCacheEvictionConfig::Policy::kGds && pool_.HasL1MappedHostGroups())
-            throw std::invalid_argument("GDS eviction is not supported with L1 mapped host pools");
-        if (config.evict_host_tail_checkpoints_first && pool_.HasL1MappedHostGroups())
+        if (config.policy == PrefixCacheEvictionConfig::Policy::kGds && HasHostPrimaryGroups())
+            throw std::invalid_argument("GDS eviction is not supported with primary_tier=Host groups");
+        if (config.evict_host_tail_checkpoints_first && HasHostPrimaryGroups())
             throw std::invalid_argument(
-                "--kvstore-evict-tail-checkpoints-first is not supported with L1 mapped host pools");
+                "--kvstore-evict-tail-checkpoints-first is not supported with primary_tier=Host groups");
         if (config.policy == PrefixCacheEvictionConfig::Policy::kGds &&
             (disk_pool_ ? config.disk_block_costs.size() != groups_.size() : !config.disk_block_costs.empty()))
             throw std::invalid_argument("GDS with Disk requires one explicit read cost per cache group");
@@ -418,6 +446,7 @@ private:
     std::unordered_map<CacheKey, std::size_t, CacheKeyHash> reserved_host_keys_;
     bool write_back_evictions_;
     const bool use_pinned_entry_bound_;
+    bool host_l2_enabled_;
     PrefixCacheEvictionConfig eviction_config_{PrefixCacheEvictionConfig::Lru()};
     BlockPool& pool_;
     BlockPool* const host_pool_;
@@ -431,6 +460,7 @@ private:
     std::vector<CacheGroup> groups_;
     const GroupMetadata metadata_;
     ActiveParents active_parents_;
+    std::optional<ActiveParents> host_active_parents_;
     CacheMutationSink mutation_sink_;
     std::int32_t disk_cleaning_min_tokens_{0};
     std::uint64_t qualifying_host_inserts_{0};

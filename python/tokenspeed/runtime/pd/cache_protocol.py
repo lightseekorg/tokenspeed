@@ -151,13 +151,14 @@ def build_arena_cache_transfer_contract(
     """Build the PD wire envelope from the cache arena it transfers."""
     if not arena.supports_disaggregation:
         raise RuntimeError("cache arena has no transfer policy in its runtime contract")
+    pd_plan = arena.pd_memory_plan() if hasattr(arena, "pd_memory_plan") else arena.plan
     return (
         CacheTransferContract(
-            plan=arena.plan,
+            plan=pd_plan,
             group_specs=tuple(arena.cache_group_specs),
             transfer_schema=transfer_schema,
             field_addresses={
-                f.field_id: arena.field_address(f.field_id) for f in arena.plan.fields
+                f.field_id: arena.field_address(f.field_id) for f in pd_plan.fields
             },
         ),
         arena.registration_regions()[0][0],

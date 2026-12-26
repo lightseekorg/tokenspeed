@@ -104,6 +104,16 @@ public:
     // instead. Both ends share a residue class under page-cyclic sharding, so
     // the rank that owns one end owns the other.
     std::map<std::string, std::vector<std::pair<std::int32_t, std::int32_t>>> pages_to_copy;
+    // Host -> Host whole-block copies for primary_tier == kHost groups, per
+    // cache group id, as (source, destination) scheduler virtual block ids
+    // (CoW published partial tails and safe-point HostCompact parent
+    // relocations). Executed by CPU memcpy on HostCacheStorage at the forward
+    // safepoint after fencing offload copy streams and before page zeroing.
+    std::map<std::string, std::vector<std::pair<std::int32_t, std::int32_t>>> host_pages_to_copy;
+    // Active request_pool_index slots whose Host-primary blocks were relocated
+    // by HostCompact in this plan; the runtime resets their SparseKVOffload
+    // hot-cache tags (seeded[req_slot] = 0) before the next decode step.
+    std::vector<std::int32_t> host_compacted_request_slots;
     // The live State blocks of this plan's retraction victims that the
     // runtime must fold, per deferred-decode-state group id
     // (CacheGroupConfig::deferred_decode_state), as StateFold rows. The
@@ -153,10 +163,46 @@ public:
     // imaged.
     std::vector<SchedulerAbort> aborts;
 
-    bool operator==(const ExecutionPlan&) const = default;
+    void TrackHostCopyDestination(const std::string& group_id, std::int32_t dst_page, std::uint64_t generation) {
+        if (generation > 0) {
+            host_copy_dst_generations_[group_id][dst_page] = generation;
+        }
+    }
+
+    void UntrackHostCopyDestination(const std::string& group_id, std::int32_t dst_page) {
+        if (const auto it = host_copy_dst_generations_.find(group_id); it != host_copy_dst_generations_.end()) {
+            it->second.erase(dst_page);
+        }
+    }
+
+    std::optional<std::uint64_t> TrackedHostCopyGeneration(const std::string& group_id, std::int32_t dst_page) const {
+        const auto group_it = host_copy_dst_generations_.find(group_id);
+        if (group_it == host_copy_dst_generations_.end()) {
+            return std::nullopt;
+        }
+        const auto page_it = group_it->second.find(dst_page);
+        if (page_it == group_it->second.end()) {
+            return std::nullopt;
+        }
+        return page_it->second;
+    }
+
+    bool operator==(const ExecutionPlan& other) const {
+        return pages_to_zero == other.pages_to_zero && pages_to_copy == other.pages_to_copy &&
+               host_pages_to_copy == other.host_pages_to_copy &&
+               host_compacted_request_slots == other.host_compacted_request_slots && state_folds == other.state_folds &&
+               state_commit_fence == other.state_commit_fence && remote_decode == other.remote_decode &&
+               remote_prefill == other.remote_prefill && peer_fetches == other.peer_fetches &&
+               peer_local_choices == other.peer_local_choices && aborts == other.aborts &&
+               operations_ == other.operations_;
+    }
 
 private:
     std::vector<Operation> operations_;
+    // Internal per-(group_id, dst_page) BlockPool allocation generation captured
+    // when a Host copy destination is recorded in this plan; detects same-round
+    // deduplication/eviction/release even if the slot is immediately reused.
+    std::map<std::string, std::map<std::int32_t, std::uint64_t>> host_copy_dst_generations_;
 };
 
 }  // namespace tokenspeed

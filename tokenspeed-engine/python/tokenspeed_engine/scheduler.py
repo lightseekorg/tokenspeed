@@ -45,6 +45,7 @@ from tokenspeed_engine._host import scheduler as _ext
 AbortReason = _ext.AbortReason
 AttnKind = _ext.AttnKind
 CacheGroupConfig = _ext.CacheGroupConfig
+CacheTier = _ext.CacheTier
 CacheTransferPolicy = _ext.CacheTransferPolicy
 CapacityModel = _ext.CapacityModel
 ExecutionEvent = _ext.ExecutionEvent
@@ -110,6 +111,7 @@ __all__ = [
     "RequestSpec",
     "AttnKind",
     "CacheGroupConfig",
+    "CacheTier",
     "CacheTransferPolicy",
     "CapacityModel",
     # Execution plan & operations

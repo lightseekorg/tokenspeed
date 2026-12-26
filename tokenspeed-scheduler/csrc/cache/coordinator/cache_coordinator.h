@@ -102,7 +102,7 @@ public:
                      bool enable_l3_storage, BlockPool* host_pool, BlockPool* disk_pool, BlockPool* snapshot_pool,
                      bool stream_device_cache_to_host, bool write_back_evictions,
                      std::int64_t checkpoint_retention_requests, std::int32_t checkpoint_retention_leaf_distance,
-                     bool use_pinned_entry_bound);
+                     bool use_pinned_entry_bound, bool host_l2_enabled = true);
     // Index entries and recorded write-backs point at the store's boundary
     // tree and at the evictor, so the coordinator stays where it was built,
     // and its destructor drops them before those members go.
@@ -331,6 +331,40 @@ public:
     // The victim policy asks this before choosing a victim.
     bool SnapshotPoolHolds(std::span<const BlockTable> tables, std::int32_t num_tokens,
                            std::span<const std::vector<ImageSlot>> host_served_slots) const;
+    // Joint fit check when unified HostPool backs both Host L2 boundaries and
+    // private snapshot blocks (no mutation).
+    bool UnifiedHostImageFits(std::span<const std::uint32_t> l2_group_ids, std::span<const std::int32_t> l2_buckets,
+                              std::span<const BlockTable> tables, std::int32_t num_tokens,
+                              std::span<const std::vector<ImageSlot>> host_served_slots) const;
+    // Atomic joint acquisition for unified HostPool retraction: plans L2
+    // boundaries and private snapshot tail together, evicts cold HostPool
+    // victims once, and acquires both L2 blocks and private snapshot blocks
+    // from that single prepared pool state (preventing L2 acquisition from
+    // stealing a parent needed by the private tail).
+    struct UnifiedImageTaken {
+        std::vector<CacheBlockRef> l2_blocks;
+        ImageTaken image;
+    };
+    std::optional<UnifiedImageTaken> TakeUnifiedHostImage(
+        std::span<const BlockTable> tables, std::int32_t num_tokens,
+        std::span<const std::vector<ImageSlot>> already_host_cached_slots, std::span<const std::uint32_t> l2_group_ids,
+        std::span<const std::int32_t> l2_buckets, std::span<const ImageSlot> l2_slots);
+
+    // Safe-point AoS HostCompact fallback: relocates pinned blocks of
+    // primary_tier == kHost packed groups from sparse parents into denser
+    // parents so whole empty parents return to HostPool's free FIFO.
+    struct HostCompactionTarget {
+        std::int32_t request_pool_index{-1};
+        std::span<BlockTable> tables;
+        std::span<std::vector<CacheBlockRef>> copy_in_blocks;
+    };
+    struct HostCompactionResult {
+        std::int32_t parents_freed{0};
+        std::vector<std::vector<std::pair<std::int32_t, std::int32_t>>> host_pages_to_copy;
+        std::vector<std::int32_t> compacted_request_slots;
+    };
+    HostCompactionResult CompactHostParents(std::span<const HostCompactionTarget> quiescent_targets,
+                                            std::int32_t parents_needed);
     // Slots covering [0, num_tokens) of a table and the capacity left inside
     // the last of them.
     struct DataSpan {
@@ -388,16 +422,17 @@ public:
     // policy).
     bool WritesBackEvictions() const { return write_back_evictions_; }
     bool HasSnapshotPool() const { return store_.SnapshotPool() != nullptr; }
+    bool UsesUnifiedHostSnapshotPool() const { return store_.UsesUnifiedHostSnapshotPool(); }
     std::int32_t NumFreeSnapshotLcmBlocks() const {
         return store_.SnapshotPool() == nullptr ? 0 : store_.SnapshotPool()->NumEmptyLcmBlocks();
     }
     // Which physical pools lacked capacity on the most recent failed Admit /
     // AdmitWith / Restore attempt (both false after a successful admission).
     struct AdmissionShortfall {
-        bool shared{false};
-        bool l1_mapped_host{false};
+        bool device{false};
+        bool host{false};
 
-        bool L1MappedHostOnly() const noexcept { return l1_mapped_host && !shared; }
+        bool HostOnly() const noexcept { return host && !device; }
     };
     AdmissionShortfall LastAdmissionShortfall() const noexcept { return last_admission_shortfall_; }
     void RestoreLastAdmissionShortfall(AdmissionShortfall shortfall) noexcept { last_admission_shortfall_ = shortfall; }
@@ -406,39 +441,62 @@ public:
     // to the scheduler: all packing/geometry arithmetic stays behind these
     // methods.
     //
-    // Blocks that become reclaimable after dropping the exact request-owned
-    // refs in tables:
-    //   * shared_lcm_blocks: shared Device LCM parent blocks that become
+    // Parent blocks that become reclaimable after dropping the exact
+    // request-owned refs in tables:
+    //   * device_lcm_blocks: DevicePool LCM parent blocks that become
     //     empty or cache-only;
-    //   * l1_mapped_host_blocks: blocks across L1 mapped host groups that
-    //     become free or cache-only.
+    //   * host_lcm_blocks: HostPool LCM parent blocks held by primary_tier=Host
+    //     groups that become empty or cache-only.
     // Used only to rank Retraction victims.
     struct ReleasableCapacity {
-        std::int32_t shared_lcm_blocks{0};
-        std::int32_t l1_mapped_host_blocks{0};
+        std::int32_t device_lcm_blocks{0};
+        std::int32_t host_lcm_blocks{0};
     };
     ReleasableCapacity EstimateReleasableCapacity(std::span<const BlockTable> tables) const;
+    // Does releasing this image free a retained Host-primary block or leave it
+    // cache-only?
+    bool ReleasesHostBlock(const RetractionImage& image) const;
     // Empty parents plus parents whose every child is an unpinned cache entry.
     // Scans the pool and every group's index: a diagnostic, not a per-step
     // gauge. Per-step accounting composes NumEmptyLcmBlocks and
     // NumActiveLcmBlocks instead.
     std::int32_t NumAvailableLcmBlocks() const;
+    // Exact Device LCM parents reclaimable without retracting any live request
+    // (empty parents plus bound parents whose every occupied slot is an
+    // unpinned prefix-cache entry).
+    std::int32_t DeviceReclaimableParents() const { return NumAvailableLcmBlocks(); }
+    // Exact equivalent of `DeviceReclaimableParents() > threshold`, using O(1)
+    // empty/active bounds and early exit as soon as `threshold + 1` reclaimable
+    // parents are found (or remaining parents cannot exceed `threshold`).
+    bool HasDeviceReclaimableParentsAbove(std::int64_t threshold) const;
     std::int32_t NumEmptyLcmBlocks() const { return store_.DevicePool().NumEmptyLcmBlocks(); }
     std::int32_t TotalLcmBlocks() const { return store_.DevicePool().NumLcmBlocks(); }
+    std::int32_t NumAvailableHostLcmBlocks() const;
+    std::int32_t NumEmptyHostLcmBlocks() const {
+        return store_.HostPool() == nullptr ? 0 : store_.HostPool()->NumEmptyLcmBlocks();
+    }
+    std::int32_t NumEffectiveEmptyHostLcmBlocks() const {
+        return store_.HostPool() == nullptr ? 0 : store_.HostPool()->NumEffectiveEmptyLcmBlocks();
+    }
+    std::int32_t TotalHostLcmBlocks() const {
+        return store_.HostPool() == nullptr ? 0 : store_.HostPool()->NumLcmBlocks();
+    }
     // Distinct LCM blocks the request tables hold, counted by the tables'
     // own ParentRefs as they change, so reading it walks nothing.
     std::int32_t NumActiveLcmBlocks() const noexcept { return store_.ActiveParentGauge().Count(); }
-    // Distinct blocks held by live request tables in one L1 mapped host group,
-    // counted by the tables' own ParentRefs in O(1).
-    std::int32_t ActiveL1MappedHostBlocks(std::uint32_t group_id) const {
-        return store_.ActiveParentGauge().L1MappedHostCount(group_id);
+    // Distinct HostPool LCM parents held by live Host-primary tables or
+    // retracted/restoring images retaining Host-primary pages, counted in O(1).
+    std::int32_t NumActiveHostLcmBlocks() const noexcept {
+        return store_.HostActiveParentGauge() == nullptr ? 0 : store_.HostActiveParentGauge()->Count();
     }
     // The same count taken by walking the given per-request table sets:
     // the reference debug builds check NumActiveLcmBlocks against, and the
     // count for a subset of the requests.
     std::int32_t CountActiveLcmBlocks(std::span<const std::span<const BlockTable>> request_tables) const;
-    std::int32_t CountActiveL1MappedHostBlocks(std::uint32_t group_id,
-                                               std::span<const std::span<const BlockTable>> request_tables) const;
+#ifndef NDEBUG
+    std::int32_t CountActiveHostLcmBlocks(std::span<const std::span<const BlockTable>> request_tables,
+                                          std::span<const RetractionImage* const> images = {}) const;
+#endif
     // Free pages (group page units) this group could still place, counting its
     // partially filled parents and every empty parent.
     std::int32_t GroupAvailablePages(std::int32_t group_index) const;
@@ -671,9 +729,13 @@ private:
         std::vector<DataSpan> spans;
         std::vector<std::vector<std::int32_t>> private_slots;
         std::vector<std::vector<std::int32_t>> private_buckets;
+        // Planned cold HostPool victims when SnapshotPool aliases HostPool.
+        std::vector<std::pair<std::uint32_t, CacheBlockLocation>> host_victims;
     };
-    std::optional<SnapshotPoolPlan> planSnapshotPool(std::span<const BlockTable> tables, std::int32_t num_tokens,
-                                                     std::span<const std::vector<ImageSlot>> host_served_slots) const;
+    std::optional<SnapshotPoolPlan> planSnapshotPool(
+        std::span<const BlockTable> tables, std::int32_t num_tokens,
+        std::span<const std::vector<ImageSlot>> host_served_slots,
+        std::span<const BlockPlacementDemand> extra_host_demands = {}) const;
     // What every AdmitWith shares around its plan: checking
     // the request (and binding its tables to the active-parent gauge), the
     // demands it plans with when a replayable group regenerates its window
@@ -783,10 +845,9 @@ private:
         std::int64_t shared_scale{0};
         double fraction{0.0};
         Backoff shared;
-        Backoff mapped;
     };
     std::optional<EvictionWatermark> eviction_watermark_;
-    void reclaimPoolCapacity(bool mapped);
+    void reclaimDevicePoolCapacity();
 };
 
 // The prefix-match policy of one spec: full attention is prefix-closed with
@@ -801,7 +862,8 @@ CacheCoordinator MakeCoordinator(std::span<const CacheGroupSpec> specs, std::int
                                  BlockPool& pool, bool enable_l3_storage, BlockPool* host_pool, BlockPool* disk_pool,
                                  BlockPool* snapshot_pool, bool stream_device_cache_to_host, bool write_back_evictions,
                                  std::int64_t checkpoint_retention_requests,
-                                 std::int32_t checkpoint_retention_leaf_distance, bool use_pinned_entry_bound);
+                                 std::int32_t checkpoint_retention_leaf_distance, bool use_pinned_entry_bound,
+                                 bool host_l2_enabled = true);
 
 // Standalone coordinators use the pinned-entry bound for ranked Device segments.
 inline CacheCoordinator MakeCoordinator(std::span<const CacheGroupSpec> specs, std::int32_t prefix_granularity,
@@ -812,6 +874,7 @@ inline CacheCoordinator MakeCoordinator(std::span<const CacheGroupSpec> specs, s
                                         std::int32_t checkpoint_retention_leaf_distance = 0) {
     return MakeCoordinator(specs, prefix_granularity, pool, enable_l3_storage, host_pool, disk_pool, snapshot_pool,
                            stream_device_cache_to_host, write_back_evictions, checkpoint_retention_requests,
-                           checkpoint_retention_leaf_distance, /*use_pinned_entry_bound=*/true);
+                           checkpoint_retention_leaf_distance, /*use_pinned_entry_bound=*/true,
+                           /*host_l2_enabled=*/true);
 }
 }  // namespace tokenspeed

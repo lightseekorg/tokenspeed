@@ -479,6 +479,34 @@ TEST_F(ReplayablePrefillBoundaryTestSuite, PrefillReplayableWindowAllocatesSuffi
     EXPECT_EQ(scheduler_->AvailableLcmBlocks(), idle);
 }
 
+TEST_F(ReplayablePrefillBoundaryTestSuite, MixedDecodeKeepsItsBudgetWhenNoRequestSlotIsFree) {
+    config_.enable_mixed_prefill_decode = true;
+    config_.max_batch_size = 1;
+    config_.max_resident_requests = 1;
+    config_.max_scheduled_tokens = 6;  // A two-token replay and one prefix page would consume the whole round.
+    scheduler_ = std::make_unique<Scheduler>(config_);
+
+    Submit(MakeRequestSpec("resident", 1));
+    ASSERT_NE(FindForwardBatch(PlanOnce()), nullptr);
+    SendForwardDone("resident", {42});
+    ASSERT_EQ(scheduler_->FreeRequestSlots(), 0);
+
+    Submit(MakeRequestSpec("waiting", 1, 100));
+    const auto decode = PlanOnce();
+    const auto* decode_batch = FindForwardBatch(decode);
+    ASSERT_NE(decode_batch, nullptr);
+    ASSERT_EQ(decode_batch->request_ids, std::vector<std::string>{"resident"});
+    ASSERT_EQ(decode_batch->NumExtends(), 0u);
+    SendForwardDone("resident", {43});
+    SendFinish("resident");
+
+    const auto prefill = PlanOnce();
+    const auto* prefill_batch = FindForwardBatch(prefill);
+    ASSERT_NE(prefill_batch, nullptr);
+    EXPECT_EQ(prefill_batch->request_ids, std::vector<std::string>{"waiting"});
+    EXPECT_EQ(prefill_batch->NumExtends(), 1u);
+}
+
 TEST_F(ReplayablePrefillBoundaryTestSuite, MultiChunkPreservesBoundaryAndSkipsDeadPrepayBesideAnotherHolder) {
     SchedulerConfig chunked = MakeConfig();
     chunked.max_scheduled_tokens = 6;

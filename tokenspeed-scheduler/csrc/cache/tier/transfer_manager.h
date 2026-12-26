@@ -51,8 +51,9 @@ enum class HostStoreCause : std::uint8_t { kPublication, kFinish, kRetraction, k
 // Why a retraction image cannot be held: no snapshot pool at all (the null
 // page alone is configured, so nothing is ever imaged), no blob slot free, a
 // pool too small for the image even with every published page on the Host,
-// or a Host L2 too small to take the published pages the pool cannot.
-enum class ImageShortfall : std::uint8_t { kNoPool, kBlobSlot, kSnapshotPool, kHostL2 };
+// a Host L2 too small to take the published pages the pool cannot, or Host
+// DRAM itself pinned full (a retraction cannot free Host capacity).
+enum class ImageShortfall : std::uint8_t { kNoPool, kBlobSlot, kSnapshotPool, kHostL2, kHostPool };
 
 // Owns the mechanics and asynchronous lifetime of transfers between Device and
 // Host cache tiers. Scheduling policy and request state transitions stay in
@@ -177,11 +178,19 @@ public:
     // blob_slot is the slot-state blob's arena slot the tail leg exports into;
     // the store shares it with the Retracted state so an abort before the ACK
     // cannot hand the slot to a new victim while the export still writes it.
+    // When `pin_sources` is true, both the L2 write-back leg and the tail
+    // snapshot-store leg keep their Device source blocks alive until their
+    // respective ACKs (and the caller transfers the victim's ReqPoolIndex via
+    // AttachPinnedSlotToSnapshotStore), enabling asynchronous off-stream D2H.
     std::optional<RetractionStores> StartRetractionStores(const std::string& request_id,
                                                           std::int32_t request_pool_index,
                                                           std::shared_ptr<SnapshotSlotIndex> blob_slot,
                                                           std::span<const BlockTable> tables, std::int32_t num_tokens,
-                                                          RetractionImageSplit split);
+                                                          RetractionImageSplit split, bool pin_sources = false);
+    // Transfers ownership of a proactively retracted victim's ReqPoolIndex
+    // into an in-flight source-pinned snapshot store so no other request can
+    // reuse that slot while SlotStateExporter reads its GPU slot-state tensors.
+    void AttachPinnedSlotToSnapshotStore(std::uint32_t op_id, ReqPoolIndex slot);
     // One restore op for both legs: load_pairs are the Host L2 rows (keyed),
     // snapshot_pairs the snapshot-pool rows. Both ends of every pair, the blob
     // slot (shared) and the request-pool row the blob is imported into
@@ -317,12 +326,17 @@ private:
     };
 
     // A tail store pins its snapshot-pool destinations and the blob slot it
-    // exports into until the ACK (the image pins them too, for longer); a
+    // exports into until the ACK (the image pins them too, for longer); when
+    // `source_pinned` is true, it also keeps the victim's Device source blocks
+    // and request-pool slot alive until CompleteSnapshotStore(op_id). A
     // restore pins both ends of every row, the blob slot it imports from and
     // the request-pool row it imports into.
     struct InFlightSnapshotStore {
+        bool source_pinned{false};
+        std::vector<CacheBlockRef> sources;
         std::vector<CacheBlockRef> destinations;
         std::shared_ptr<SnapshotSlotIndex> blob_slot;
+        ReqPoolIndex pinned_req_pool_index;
         // The op's lifetime, as InFlightWriteBack::in_flight.
         std::shared_ptr<const StoreInFlight> in_flight{std::make_shared<StoreInFlight>()};
     };

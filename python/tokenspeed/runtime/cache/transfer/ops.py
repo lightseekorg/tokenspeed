@@ -165,6 +165,10 @@ class SnapshotOp:
         transfers: Device block to snapshot-pool block, for every block Host
             L2 does not take; empty when every page went to L2 and the image
             is the slot state alone.
+        source_pinned: When True, the scheduler deferred releasing the victim's
+            Device source pages and request-pool slot until ``SnapshotDoneEvent``
+            lands, so this store rides ``write_stream`` asynchronously without
+            fencing the round's ``fence_stream``.
     """
 
     op_id: int
@@ -173,6 +177,7 @@ class SnapshotOp:
     request_pool_index: int
     snapshot_slot: int
     transfers: tuple[CacheTransfer, ...]
+    source_pinned: bool = False
 
 
 @dataclass(frozen=True, slots=True)

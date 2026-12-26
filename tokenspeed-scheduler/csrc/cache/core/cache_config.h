@@ -26,6 +26,11 @@
 
 namespace tokenspeed {
 
+// The tiers a prefix cache entry lives on: Device L1, Host L2 and the local
+// SSD (docs/rfcs/0006-disk-tier.md), which feeds only Host.
+enum class CacheTier { kDevice, kHost, kDisk };
+inline constexpr std::size_t kNumCacheTiers = 3;
+
 // The one classification of a cache group, declared by the Python recipe and
 // read by every scheduler decision that depends on what a group's blocks hold:
 //
@@ -99,9 +104,10 @@ struct CacheGroupConfig {
     // the device; a decoded endpoint a retraction publishes is withheld from
     // peers until the runtime acknowledges it (cache::StateCommitDone).
     bool deferred_decode_state{false};
-    // Its live blocks live in an L1 mapped host pool with their own capacity
-    // and use no shared LCM parents.
-    bool l1_mapped_host_pool{false};
+    // Where this group's live blocks reside and are prefix-indexed. kDevice
+    // uses DevicePool (with optional Host L2 spill); kHost places live blocks
+    // directly in the unified HostPool with zero Device parent consumption.
+    CacheTier primary_tier{CacheTier::kDevice};
 
     void Validate() const;
     // Validate() without the total_pages check: every field the capacity

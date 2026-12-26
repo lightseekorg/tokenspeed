@@ -26,6 +26,7 @@ import pytest
 from tokenspeed_scheduler import (
     AttnKind,
     CacheGroupConfig,
+    CacheTier,
     ExecutionEvent,
     ForwardEvent,
     RequestSpec,
@@ -427,33 +428,70 @@ def test_first_chunk_prepays_prompt_headroom_only_in_full_history_groups():
     assert scheduler.prefilling_size() == 1
 
 
-def test_l1_mapped_host_pool_config_binding():
+def test_primary_tier_host_config_binding():
     host_group = CacheGroupConfig(
         group_id="full_attention",
         block_granularity=64,
         total_pages=17,
         attn_kind=AttnKind.Full,
+        primary_tier=CacheTier.Host,
+    )
+    assert host_group.primary_tier == CacheTier.Host
+    assert host_group.l1_mapped_host_pool is True
+
+    # Legacy l1_mapped_host_pool kwarg and rw property map to primary_tier.
+    legacy_host_group = CacheGroupConfig(
+        group_id="legacy_host",
+        block_granularity=64,
+        total_pages=17,
+        attn_kind=AttnKind.Full,
         l1_mapped_host_pool=True,
     )
-    assert host_group.l1_mapped_host_pool is True
+    assert legacy_host_group.primary_tier == CacheTier.Host
+    assert legacy_host_group.l1_mapped_host_pool is True
+    legacy_host_group.l1_mapped_host_pool = False
+    assert legacy_host_group.primary_tier == CacheTier.Device
+    with pytest.raises(ValueError, match="conflicts with legacy l1_mapped_host_pool"):
+        CacheGroupConfig(
+            group_id="bad_conflict",
+            block_granularity=64,
+            total_pages=17,
+            attn_kind=AttnKind.Full,
+            primary_tier=CacheTier.Host,
+            l1_mapped_host_pool=False,
+        )
+
     gpu_group = CacheGroupConfig(
         group_id="dsa_index_k",
         block_granularity=64,
         total_pages=65,
         attn_kind=AttnKind.Full,
     )
+    assert gpu_group.primary_tier == CacheTier.Device
     assert gpu_group.l1_mapped_host_pool is False
 
+    # Host-primary without L2 cache (HostPool backs primary_tier=Host only).
     cfg = _base_config(num_device_pages=65)
+    cfg.num_host_pages = 17
+    cfg.host_group_packing = [1, 1]
     cfg.cache_groups = [host_group, gpu_group]
     scheduler = Scheduler(cfg)
     assert scheduler.cache_group_available_pages("full_attention") == 16
     assert scheduler.cache_group_available_pages("dsa_index_k") == 64
 
+    # Unified HostPool: primary_tier=Host + Host L2 cache coexist cleanly.
+    unified_cfg = _base_config(num_device_pages=65)
+    unified_cfg.disable_l2_cache = False
+    unified_cfg.host_write_policy = SchedulerConfig.HostWritePolicy.WriteBack
+    unified_cfg.num_host_pages = 33
+    unified_cfg.host_group_packing = [1, 1]
+    unified_cfg.cache_groups = [host_group, gpu_group]
+    unified_scheduler = Scheduler(unified_cfg)
+    assert unified_scheduler.cache_group_available_pages("full_attention") == 32
+    assert unified_scheduler.cache_group_available_pages("dsa_index_k") == 64
+
+    # primary_tier=Host without a Host pool is rejected.
     bad_cfg = _base_config(num_device_pages=65)
-    bad_cfg.disable_l2_cache = False
-    bad_cfg.num_host_pages = 33
-    bad_cfg.host_group_packing = [1, 1]
     bad_cfg.cache_groups = [host_group, gpu_group]
-    with pytest.raises(ValueError, match="l1_mapped_host_pool"):
+    with pytest.raises(ValueError, match="primary_tier=Host"):
         Scheduler(bad_cfg)
