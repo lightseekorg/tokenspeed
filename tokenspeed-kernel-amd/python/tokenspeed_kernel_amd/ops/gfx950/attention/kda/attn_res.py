@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, tl
+from tokenspeed_kernel_amd.launch_cache import cached_launch
 
 cdna4 = gl.amd.cdna4
 _BLOCK_H = gl.constexpr(8192)
@@ -322,6 +323,7 @@ def _attn_res_launch_metadata(grid, kernel, args):
     return {"name": kernel.name, "bytes": grid[0] * args["H"] * tensors_per_element * 2}
 
 
+@cached_launch
 @gluon.jit(launch_metadata=_attn_res_launch_metadata)
 def gluon_attn_res_fwd_gfx950(
     layer_residual,

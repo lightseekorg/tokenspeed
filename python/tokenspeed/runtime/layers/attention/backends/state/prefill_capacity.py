@@ -44,7 +44,7 @@ from tokenspeed.runtime.layers.attention.backends.state.mamba import (
     MambaForwardMetadata,
 )
 from tokenspeed.runtime.utils.tensor import upload_packed
-from tokenspeed.runtime.utils.triton import tl, triton
+from tokenspeed.runtime.utils.triton import cached_launch, tl, triton
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.layers.attention.configs.base import (
@@ -167,6 +167,7 @@ def _zero_rows_span(ptr, rows, row_stride, num_cols, first, live, ROWS, BLOCK):
 # its address alignment follows the request count, so it stays out of the
 # compile key. Row strides and column counts are model widths, fixed per
 # scrubbed input.
+@cached_launch
 @triton.jit(
     do_not_specialize=["rows0", "rows1", "rows2"],
     do_not_specialize_on_alignment=["live_ptr"],

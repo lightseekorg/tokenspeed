@@ -21,6 +21,7 @@
 """Gluon helpers for request-owned KDA records and their accepted counts."""
 
 from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.launch_cache import cached_launch
 
 # The retained commit descriptor ABI (KDA_RETAINED_COMMIT_DESCRIPTOR_COLUMNS):
 # one UINT64 row per layer, these columns.
@@ -309,6 +310,7 @@ def retained_materialize_conv(
         gl.store(ptr + 2 * tap_stride, x2, mask=mask)
 
 
+@cached_launch
 @gluon.jit(
     launch_metadata=kda_records_launch_metadata,
     do_not_specialize=[

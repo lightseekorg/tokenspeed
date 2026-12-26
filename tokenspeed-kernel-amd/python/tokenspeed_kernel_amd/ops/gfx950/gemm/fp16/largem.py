@@ -32,6 +32,7 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wait_vmem
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
+from tokenspeed_kernel_amd.launch_cache import cached_launch
 
 cdna4 = gl.amd.cdna4
 async_copy = gl.amd.cdna4.async_copy
@@ -463,6 +464,7 @@ def largem_mfma_lds_tile(
 
 # M and GRID_MN follow the token count and only feed row masks and the tile
 # order, so every batch shape shares one binary.
+@cached_launch
 @gluon.jit(
     launch_metadata=_dense16_mm_launch_metadata,
     do_not_specialize=("M", "GRID_MN"),

@@ -24,7 +24,7 @@ from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel._optional import has_optional_package
-from tokenspeed_kernel._triton import _IS_NPU, libdevice, tl, triton
+from tokenspeed_kernel._triton import _IS_NPU, cached_launch, libdevice, tl, triton
 from tokenspeed_kernel.ops.attention.dsv41._inputs import PreparedIndexQuery
 from tokenspeed_kernel.ops.attention.dsv41._triton.ascend import (
     _ascend_e4m3_to_fp32,
@@ -4054,6 +4054,7 @@ def _pack_index_query_row(X, V, S, X0, X1, X2, row, HEADS: tl.constexpr):
     tl.store(S + row + tl.arange(0, 1), _ue8m0_word(exponent))
 
 
+@cached_launch
 @triton.jit(
     do_not_specialize=["X0", "X1", "X2", "weights_stride"],
     do_not_specialize_on_alignment=["weights_ptr", "weights_out_ptr"],
@@ -4196,6 +4197,7 @@ def _absorb_query_tile(
     tl.store(O + m[:, None] * O0 + h * O1 + n[None, :], q, mask=rows)
 
 
+@cached_launch
 @triton.jit(
     do_not_specialize=["X0", "X1", "X2", "weights_stride", "num_tokens"],
     do_not_specialize_on_alignment=["weights_ptr", "weights_out_ptr"],
