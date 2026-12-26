@@ -47,6 +47,7 @@ the test doesn't invoke any flashinfer kernels.
 import dataclasses
 import os
 import sys
+from unittest.mock import patch
 
 import pytest
 
@@ -58,6 +59,7 @@ register_cuda_ci(est_time=30, suite="runtime-1gpu")
 import torch  # noqa: E402
 from torch.profiler import ProfilerActivity, profile  # noqa: E402
 
+import tokenspeed.runtime.sampling.backends.triton as triton_backend_module  # noqa: E402
 from tokenspeed.runtime.execution.forward_step import (  # noqa: E402
     ForwardStepRunner,
 )
@@ -351,6 +353,52 @@ class TestTritonRouteSelection:
             sampling_params_list=[_sp("a", top_k=-1, top_p=0.9)],
         )
         assert (self.backend._sample_route) == (_SAMPLE_ROUTE_GUMBEL_TOP_P)
+
+    def test_top_p_only_sample_draws_from_the_exact_nucleus(self):
+        bs = 2
+        self.backend.prepare_step(
+            admission_ids=[1, 2],
+            request_pool_indices=[1, 2],
+            sampling_params_list=[
+                _sp("a", top_k=-1, top_p=0.9),
+                _sp("b", top_k=-1, top_p=0.2),
+            ],
+        )
+        logits = torch.randn((bs, VOCAB), dtype=torch.float32, device="cuda")
+        sampling_info = SamplingBatchInfo(
+            req_pool_indices=torch.tensor([1, 2], dtype=torch.int32, device="cuda"),
+            valid_cache_lengths=torch.zeros(
+                (POOL + 1,), dtype=torch.int32, device="cuda"
+            ),
+            vocab_size=VOCAB,
+            device="cuda",
+        )
+        drawn = torch.arange(bs, dtype=torch.int32, device="cuda")
+        with (
+            patch.object(
+                triton_backend_module,
+                "gumbel_sample_from_pools_in_nucleus",
+                return_value=drawn,
+            ) as top_p_sampler,
+            patch.object(
+                triton_backend_module,
+                "gumbel_sample_from_pools_generic",
+                side_effect=AssertionError("generic sampler should not be used"),
+            ),
+        ):
+            sampled, _ = self.backend.sample(
+                LogitsProcessorOutput(next_token_logits=logits), sampling_info
+            )
+
+        top_p_sampler.assert_called_once()
+        args, kwargs = top_p_sampler.call_args
+        # Scratch and output rows, and the nucleus of every row.
+        assert (args[5].shape[0]) == (bs)
+        assert (args[7].shape[0]) == (bs)
+        threshold, limit = args[8]
+        assert (threshold.shape[0], limit.shape[0]) == (bs, bs)
+        assert (kwargs["num_tokens_per_req"]) == (1)
+        assert torch.equal(sampled, drawn)
 
     def test_mixed_step_selects_generic_triton_gumbel(self):
         self.backend.prepare_step(
