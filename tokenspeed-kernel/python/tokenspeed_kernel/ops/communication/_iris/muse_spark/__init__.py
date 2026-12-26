@@ -24,6 +24,7 @@
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel._triton import triton
+from tokenspeed_kernel.ops.attention.mha import OwnerHeads
 from tokenspeed_kernel.ops.communication._iris import (
     HEAP_HEADROOM_BYTES,
     MIN_HEAP_BYTES,
@@ -53,6 +54,7 @@ from tokenspeed_kernel.ops.communication._iris.muse_spark.all_to_all import (
     iris_a2a_heads_to_owners,
     iris_a2a_transpose_qkvg,
     iris_fused_a2a_transpose_qkvg_norm_rope,
+    iris_join_owner_heads,
 )
 from tokenspeed_kernel.ops.communication._iris.muse_spark.attntail import (
     iris_fused_lamport_allreduce_muse_attntail,
@@ -83,8 +85,9 @@ from tokenspeed_kernel.ops.communication._iris.reduce_scatter import (
     iris_pull_reduce_scatter,
 )
 from tokenspeed_kernel.ops.communication.iris import IrisAllReduce
+from tokenspeed_kernel.ops.layernorm import weightless_rmsnorm_gated_sigmoid
 from tokenspeed_kernel.ops.moe import gather_moe_routes
-from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.platform import current_platform, pdl_enabled
 
 if current_platform().is_cdna4:
     from tokenspeed_kernel_amd._extern import extern_compile_options
@@ -858,6 +861,65 @@ class MuseIrisState:
         )
         return output
 
+    def can_return_owner_heads(self, rows: int) -> bool:
+        """Whether equal shards of QKVG and all heads fit in the producer."""
+        return (
+            self.world_size == 4
+            and rows % self.world_size == 0
+            and self.can_use_owned_rows(rows)
+            and rows // self.world_size * (18432 + _MUSE_BOUNDARY_WIDTH)
+            <= self.all_reduce.producer_direct_max_numel
+        )
+
+    def acquire_owner_heads(self, rows: int) -> OwnerHeads:
+        """Borrow a return destination after the QKVG transpose's exit wait.
+
+        On TP4 the QKVG projection and returned heads fit side by side in
+        the producer. Keep the projection's gate columns live until gating,
+        and consume the result before reusing the producer. The next
+        transpose must wait for every owner before the next peer store.
+        """
+        assert self.can_return_owner_heads(rows)
+        local_rows = rows // self.world_size
+        data = self.all_reduce.producer.data
+        start = local_rows * 18432
+        end = start + local_rows * _MUSE_BOUNDARY_WIDTH
+        assert end <= self.all_reduce.producer_direct_max_numel <= data.numel()
+        assert data.is_contiguous() and data.dtype == torch.bfloat16
+        heads = data[start:end].view(local_rows, _MUSE_BOUNDARY_WIDTH)
+        self._check_local_write(heads)
+        # Resolve from this invocation's live heap. Only the addresses,
+        # never the peer directory or a captured graph, travel to attention.
+        rank = self.all_reduce.rank_in_group
+        heaps = self.all_reduce.peers.addresses[: self.world_size]
+        column = rank * (_MUSE_BOUNDARY_WIDTH // self.world_size)
+        offset = heads.data_ptr() - heaps[rank] + column * heads.element_size()
+        addresses = tuple(base + offset for base in heaps)
+        assert len(set(addresses)) == self.world_size
+        assert all(p > 2**32 and p % 32 == 0 for p in addresses)
+        return OwnerHeads(addresses, heads, self._wait_owner_heads)
+
+    def _wait_owner_heads(self) -> None:
+        """Join the peer writes with the same two epochs as the return exchange."""
+        self._join_owner_heads(compile_only=False)
+        self._record_peer_reads(self.all_reduce.producer.data, True)
+
+    def _join_owner_heads(self, *, compile_only: bool) -> None:
+        args = (
+            self.row_gather_flags,
+            self.all_reduce.peers.addresses[: self.world_size],
+        )
+        options = dict(
+            RANK=self.all_reduce.rank_in_group,
+            NUM_WARPS=4,
+            WAIT_VMEM=self._arch.wait_vmem,
+            num_warps=4,
+        )
+        if compile_only:
+            iris_join_owner_heads.warmup(*args, grid=(1,), **options)
+        else:
+            iris_join_owner_heads[(_MUSE_ROW_GATHER_PROGRAMS,)](*args, **options)
+
     def prepare_owned_gate(self) -> None:
         """Allocate the token owners' gate buffer once, for every row count
         the owned-row layout serves.
@@ -868,11 +930,31 @@ class MuseIrisState:
         """
         if self.owned_gate is not None:
             return
+        # Startup's largest forward can exceed the owned-row capacity.
+        if self.world_size == 4:
+            self._join_owner_heads(compile_only=True)
         max_rows = self.all_reduce.producer_direct_max_numel // _MUSE_BOUNDARY_WIDTH
         self.owned_gate = torch.empty(
             (triton.cdiv(max_rows, self.world_size), _MUSE_BOUNDARY_WIDTH),
             dtype=torch.bfloat16,
             device=self.all_reduce.device,
+        )
+
+    def warmup_owner_head_gate(self, eps: float) -> None:
+        """Warm the gate on one local row of the initialized producer.
+
+        Triton specializes both inputs on whether their storage fits in
+        2 GiB. Other reservations can take the shared heap past that limit
+        even when the ordinary exchange and copied gate fit.
+        """
+        rows = _MUSE_OWNED_MIN_ROWS
+        if not self.can_return_owner_heads(rows):
+            return
+        projection = self.acquire_owned_qkvg_output(rows).view(-1, 4608)
+        heads = self.acquire_owner_heads(rows).output.view(-1, 2048)
+        out = self.acquire_owned_gate(rows).view(-1, 2048)
+        weightless_rmsnorm_gated_sigmoid(
+            heads[:1], projection[:1, 2560:], 32, 64, eps, pdl_enabled(), out=out[:1]
         )
 
     def acquire_owned_gate(self, rows: int) -> torch.Tensor:

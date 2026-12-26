@@ -1265,15 +1265,25 @@ class MuseSparkAttention(nn.Module):
         gathered = owned_global_rows is not None and self.owned_projections is not None
         heads_to_owners = heads_to_owners_rows is not None
         owner_gate = None
+        defer_gate = False
         if owned_global_rows is not None and not gathered:
             projected = self.qkv_proj.project_owned_rows(normalized, owned_global_rows)
             iris = self.iris_state
             assert iris is not None
             if heads_to_owners:
-                # The owner gates its own rows after the heads come back, so
-                # the exchange moves Q/K/V only (10240 of the 18432 columns).
-                # Copied now: the exchange frees the projection's buffer.
-                owner_gate = iris.owned_gate_columns(projected, owned_global_rows)
+                # The direct return keeps the gate live beside the heads.
+                # Uneven shards need the exchange to zero their padding.
+                defer_gate = (
+                    owned_global_rows == heads_to_owners_rows
+                    and iris.can_return_owner_heads(owned_global_rows)
+                    and ctx.forward_mode.is_extend()
+                    and ctx.token_to_kv_pool.dtype == torch.float8_e4m3fn
+                    and _collective_payload(ctx.forward_mode) == "bf16"
+                    and not get_is_capture_mode()
+                    and not torch.cuda.is_current_stream_capturing()
+                )
+                if not defer_gate:
+                    owner_gate = iris.owned_gate_columns(projected, owned_global_rows)
         if (
             owned_global_rows is not None
             and not gathered
@@ -1321,10 +1331,24 @@ class MuseSparkAttention(nn.Module):
                     q, k, v = qkv_gate.split(
                         (self.q_size, self.kv_size, self.kv_size), dim=-1
                     )
+                    if defer_gate:
+                        # The transpose retires all ranks' previous reads.
+                        target = iris.acquire_owner_heads(owned_global_rows)
+                        heads = self.attn(q, k, v, positions, ctx, owner_heads=target)
+                        if heads is target.output:
+                            gate = projected.view(-1, 4608)[:, 2560:]
+                            return self._project_returned_heads(
+                                heads, gate, iris.acquire_owned_gate(owned_global_rows)
+                            )
+                        # This schedule returned local heads. Save the gate
+                        # before the ordinary exchange reuses the projection.
+                        owner_gate = iris.owned_gate_columns(
+                            projected, owned_global_rows
+                        )
+                    else:
+                        heads = self.attn(q, k, v, positions, ctx)
                     return self._project_owned_heads(
-                        self.attn(q, k, v, positions, ctx),
-                        owner_gate,
-                        owned_global_rows,
+                        heads, owner_gate, owned_global_rows
                     )
             elif normalized.shape[0] == 0:
                 return normalized.new_empty((0, self.hidden_size)), None, 1
@@ -1419,6 +1443,12 @@ class MuseSparkAttention(nn.Module):
         )
         if gate is None:
             return self.owned_output_proj(gathered)[0], None, 1
+        return self._project_returned_heads(gathered, gate, gate)
+
+    def _project_returned_heads(
+        self, gathered: torch.Tensor, gate: torch.Tensor, out: torch.Tensor
+    ) -> tuple[torch.Tensor, None, int]:
+        """Gate joined heads with the copied gate or a view of the projection."""
         # One row per rank's heads: the same per-head tiles, so the same bits,
         # as gating on the head ranks (BF16 payload; under int8-block16 the
         # gate here was never encoded). The gated rows overwrite the gate's
@@ -1431,7 +1461,7 @@ class MuseSparkAttention(nn.Module):
             self.head_dim,
             self.rms_norm_eps,
             pdl_enabled(),
-            out=gate.view(-1, local_width),
+            out=out.view(-1, local_width),
         )
         return self.owned_output_proj(gated.view_as(gathered))[0], None, 1
 
@@ -4125,6 +4155,8 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
         if heads_to_owners:
             # Before the KV cache is sized: the owners' gate rows reuse it.
             state.prepare_owned_gate()
+            if global_server_args_dict["prefill_collective_payload"] == "bf16":
+                state.warmup_owner_head_gate(self.config.rms_norm_eps)
             gate = state.owned_gate
             logger.info(
                 f"Muse owners' gate buffer for --owned-attention-output "
