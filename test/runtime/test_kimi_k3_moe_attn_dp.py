@@ -455,7 +455,9 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
     ctx = SimpleNamespace(
         collective_global_num_tokens=list(counts), global_num_tokens=[99, 99]
     )
-    result = KimiLinearMoE._forward_attn_dp(layer, hidden, prefix, ctx)
+    result = KimiLinearMoE._forward_attn_dp(
+        layer, hidden, prefix, ctx, prefix_is_sharded=False, next_mix=None
+    )
 
     expected_latent = latent[rank, :rows] * 3
     if with_norm:
@@ -651,7 +653,9 @@ def test_attn_dp_dispatches_the_experts_quantized_input(
     ctx = SimpleNamespace(
         collective_global_num_tokens=list(counts), global_num_tokens=[99, 99]
     )
-    result = KimiLinearMoE._forward_attn_dp(layer, hidden, prefix, ctx)
+    result = KimiLinearMoE._forward_attn_dp(
+        layer, hidden, prefix, ctx, prefix_is_sharded=False, next_mix=None
+    )
 
     expected_latent = latent[rank, :rows] * 3
     torch.testing.assert_close(
@@ -676,7 +680,9 @@ def test_attn_dp_all_idle_skips_collectives(monkeypatch) -> None:
         )
     )
     ctx = SimpleNamespace(collective_global_num_tokens=None, global_num_tokens=[0, 0])
-    result = KimiLinearMoE._forward_attn_dp(layer, hidden, hidden, ctx)
+    result = KimiLinearMoE._forward_attn_dp(
+        layer, hidden, hidden, ctx, prefix_is_sharded=False, next_mix=None
+    )
     assert result is hidden
     forbidden.assert_not_called()
 
@@ -862,7 +868,14 @@ def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
         )
 
         with kernel_warmup(enabled=mode in {"tune", "extend_tune"}):
-            result = KimiLinearMoE._forward_attn_dp(layer, hidden, hidden + 10, ctx)
+            result = KimiLinearMoE._forward_attn_dp(
+                layer,
+                hidden,
+                hidden + 10,
+                ctx,
+                prefix_is_sharded=False,
+                next_mix=None,
+            )
 
         # Only graphs whose branches overlap split the projection from add3;
         # warmup tunes it for them, and an extend needs one row to do so.
@@ -931,7 +944,9 @@ def test_attn_dp_forward_bypasses_tp_tail() -> None:
         prefix_is_sharded=False,
     )
     assert result is hidden
-    dp_forward.assert_called_once_with(hidden, hidden, ctx)
+    dp_forward.assert_called_once_with(
+        hidden, hidden, ctx, prefix_is_sharded=False, next_mix=None
+    )
 
 
 @pytest.mark.parametrize(
@@ -954,7 +969,12 @@ def test_attn_dp_rejects_invalid_token_metadata_before_collectives(
     ctx = SimpleNamespace(collective_global_num_tokens=counts, global_num_tokens=None)
     with pytest.raises(ValueError, match="matching collective token counts"):
         KimiLinearMoE._forward_attn_dp(
-            layer, torch.ones(1, 4), torch.ones(1, prefix_width), ctx
+            layer,
+            torch.ones(1, 4),
+            torch.ones(1, prefix_width),
+            ctx,
+            prefix_is_sharded=False,
+            next_mix=None,
         )
     forbidden.assert_not_called()
 
@@ -1050,7 +1070,9 @@ def test_attn_dp_fused_moe_keeps_inputs_local_and_owns_combine(
     ctx = SimpleNamespace(
         collective_global_num_tokens=[rows, 3], global_num_tokens=None
     )
-    result = KimiLinearMoE._forward_attn_dp(layer, hidden, prefix, ctx)
+    result = KimiLinearMoE._forward_attn_dp(
+        layer, hidden, prefix, ctx, prefix_is_sharded=False, next_mix=None
+    )
     if shared_tp:
         assert events == [
             "gather",

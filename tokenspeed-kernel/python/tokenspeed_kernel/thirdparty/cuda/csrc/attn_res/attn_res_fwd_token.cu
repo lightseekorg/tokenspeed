@@ -1606,7 +1606,7 @@ __device__ __forceinline__ void multicast_row(long long row_multicast, const int
 }
 
 // The mailbox junction with row owners: only the owner of a consecutive share mixes its rows, and every rank collects them.
-template <int N, bool HAS_DELTA>
+template <int R, int N, bool HAS_DELTA>
 __global__ void __launch_bounds__(JUNCTION_THREADS) attn_res_junction_owned_kernel(
     const bf16_t* __restrict__ partial, bf16_t* recv, const long long* __restrict__ recv_peers,
     bf16_t* gather, long long gather_multicast, int rank, int T, int recv_rows,
@@ -1617,6 +1617,7 @@ __global__ void __launch_bounds__(JUNCTION_THREADS) attn_res_junction_owned_kern
     const long long* __restrict__ column_peers, bf16_t* column_rows, bf16_t* __restrict__ columns) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1100
   static_assert(N >= 1 && N <= 12);
+  static_assert(R == 4 || R == 8);
   constexpr int THREADS = JUNCTION_THREADS;
   constexpr int NUM_GROUPS = (N + GROUP - 1) / GROUP;
   __shared__ Exchange exchange;
@@ -1634,10 +1635,10 @@ __global__ void __launch_bounds__(JUNCTION_THREADS) attn_res_junction_owned_kern
   for (int si = 0; si < SLICES; si++) {
     column[si] = slice_column(si, group, thread_in_group);
   }
-  // Rank r owns the consecutive rows [r * share, ...), its residual rows at layer_res.
-  const int share = (T + JUNCTION_RANKS - 1) / JUNCTION_RANKS;
-  const int first_row = rank * share < T ? rank * share : T;
-  const int owned = T - first_row < share ? T - first_row : share;
+  // Rank r owns its row_share of the rows, its residual rows at layer_res.
+  const RowShare mine = row_share(T, R, rank);
+  const int first_row = mine.first;
+  const int owned = mine.count;
 
   float q[PAIRS * 2];
   {
@@ -1704,9 +1705,10 @@ __global__ void __launch_bounds__(JUNCTION_THREADS) attn_res_junction_owned_kern
       if (i < fragments) {
         const int token = i / ROW_FRAGMENTS;
         const int fragment = i - token * ROW_FRAGMENTS;
-        const int owner = token / share;
+        const int owner = row_share_owner(token, T, R);
         const long long offset =
-            static_cast<long long>(rank * recv_rows + token - owner * share) * H + fragment * 8;
+            static_cast<long long>(rank * recv_rows + token - row_share(T, R, owner).first) * H +
+            fragment * 8;
         store_peer(recv_peers[owner] + offset * 2, clear_negative_zero(value[k]));
       }
     }
@@ -1717,19 +1719,19 @@ __global__ void __launch_bounds__(JUNCTION_THREADS) attn_res_junction_owned_kern
     const int local = i / ROW_FRAGMENTS;
     const int fragment = i - local * ROW_FRAGMENTS;
     bf16_t* mailbox = recv + static_cast<long long>(local) * H + fragment * 8;
-    uint4 value[JUNCTION_RANKS];
+    uint4 value[R];
     bool pending = true;
     while (pending) {
       pending = false;
 #pragma unroll
-      for (int r = 0; r < JUNCTION_RANKS; r++) {
+      for (int r = 0; r < R; r++) {
         value[r] = load_volatile(mailbox + r * slot_stride);
         pending |= has_negative_zero(value[r]);
       }
     }
     float sum[8] = {};
 #pragma unroll
-    for (int r = 0; r < JUNCTION_RANKS; r++) {
+    for (int r = 0; r < R; r++) {
       const uint32_t* words = reinterpret_cast<const uint32_t*>(&value[r]);
 #pragma unroll
       for (int j = 0; j < 4; j++) {
@@ -1747,7 +1749,7 @@ __global__ void __launch_bounds__(JUNCTION_THREADS) attn_res_junction_owned_kern
     }
     *reinterpret_cast<uint4*>(reduced + static_cast<long long>(local) * H + fragment * 8) = total;
 #pragma unroll
-    for (int r = 0; r < JUNCTION_RANKS; r++) {
+    for (int r = 0; r < R; r++) {
       *reinterpret_cast<uint4*>(mailbox + r * slot_stride) =
           make_uint4(LAMPORT_EMPTY, LAMPORT_EMPTY, LAMPORT_EMPTY, LAMPORT_EMPTY);
     }
@@ -1801,6 +1803,7 @@ __global__ void __launch_bounds__(JUNCTION_THREADS) attn_res_junction_owned_kern
 }
 
 // Every rank's consecutive owned rows of a T-row tensor, multicast by their owner and collected by every rank.
+template <int R>
 __global__ void __launch_bounds__(JUNCTION_THREADS) owned_rows_gather_kernel(
     const bf16_t* __restrict__ owned_rows, bf16_t* gather, long long gather_multicast, int rank,
     int T, bf16_t* __restrict__ output) {
@@ -1815,9 +1818,9 @@ __global__ void __launch_bounds__(JUNCTION_THREADS) owned_rows_gather_kernel(
   for (int si = 0; si < SLICES; si++) {
     column[si] = slice_column(si, group, thread_in_group);
   }
-  const int share = (T + JUNCTION_RANKS - 1) / JUNCTION_RANKS;
-  const int first_row = rank * share < T ? rank * share : T;
-  const int owned = T - first_row < share ? T - first_row : share;
+  const RowShare mine = row_share(T, R, rank);
+  const int first_row = mine.first;
+  const int owned = mine.count;
   cudaGridDependencySynchronize();
   cudaTriggerProgrammaticLaunchCompletion();
   for (int local = blockIdx.x; local < owned; local += gridDim.x) {
@@ -1832,11 +1835,119 @@ __global__ void __launch_bounds__(JUNCTION_THREADS) owned_rows_gather_kernel(
 #endif
 }
 
-template <int N, bool HAS_DELTA>
+// The owner's residual rows prefix + projected + shared (FP32 left to right, rounded once, as add3), mixed and multicast; every rank collects every mixed row.
+template <int R, int N>
+__global__ void __launch_bounds__(JUNCTION_THREADS) attn_res_owned_mix_kernel(
+    const bf16_t* prefix, const bf16_t* __restrict__ projected,
+    const bf16_t* __restrict__ shared, bf16_t* gather, long long gather_multicast, int rank, int T,
+    const bf16_t* __restrict__ block_res, bf16_t* layer_res, const bf16_t* __restrict__ res_w,
+    const bf16_t* __restrict__ rms_w, bf16_t* __restrict__ output, int block_stride_m,
+    int block_stride_r, float rms_eps, const bf16_t* __restrict__ output_norm_weight,
+    float output_norm_eps) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1100
+  static_assert(N >= 1 && N <= 12);
+  static_assert(R == 4 || R == 8);
+  constexpr int THREADS = JUNCTION_THREADS;
+  constexpr int NUM_GROUPS = (N + GROUP - 1) / GROUP;
+  // The residual is the sum this kernel forms, so only the snapshots are staged.
+  constexpr int STAGED = N - 1;
+  __shared__ Exchange exchange;
+  extern __shared__ __align__(16) char staged[];
+  auto slot = [&](int n) { return Slot<THREADS>{staged + n * Slot<THREADS>::BYTES}; };
+
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int comp_wid = tid >> 5;
+  const int group = comp_wid >= 4 ? 1 : 0;
+  const int thread_in_group = tid & (THREADS_PER_GROUP - 1);
+  const bool even_lane = (lane & 1) == 0;
+  int column[SLICES];
+#pragma unroll
+  for (int si = 0; si < SLICES; si++) {
+    column[si] = slice_column(si, group, thread_in_group);
+  }
+  const RowShare mine = row_share(T, R, rank);
+
+  float q[PAIRS * 2];
+  {
+    const Row rms = load_row(rms_w, column);
+    const Row res = load_row(res_w, column);
+#pragma unroll
+    for (int p = 0; p < PAIRS; p++) {
+      float2 product = float2_mul_ftz(widen(rms.pair[p]), widen(res.pair[p]));
+      q[2 * p] = product.x;
+      q[2 * p + 1] = product.y;
+    }
+  }
+  const Row out_weight = load_row(output_norm_weight, column);
+  float eps_cache;
+  asm volatile("mov.b32 %0, %1;" : "=f"(eps_cache) : "f"(rms_eps));
+
+  auto arm = [&]() {
+    if (tid == 0) {
+#pragma unroll
+      for (int g = 0; g < NUM_GROUPS; g++) {
+        const int last = N - g * GROUP < GROUP ? N : (g + 1) * GROUP;
+        const int rows = (last < STAGED ? last : STAGED) - g * GROUP;
+        mbarrier_arm(&exchange.loaded[g], rows * Slot<THREADS>::BYTES);
+      }
+      asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    }
+    __syncthreads();
+  };
+  auto stage = [&](int local) {
+    if (tid < 32) {
+      const long long token = mine.first + local;
+      for (int copy = lane; copy < 4 * STAGED; copy += 32) {
+        const int n = copy >> 2;
+        const int piece = copy & 3;
+        const bf16_t* row = block_res + token * block_stride_m + static_cast<long long>(n) * block_stride_r;
+        slot(n).stage(row, piece, slice_column(piece, 0, 0), &exchange.loaded[n / GROUP]);
+      }
+    }
+  };
+
+  arm();
+  cudaGridDependencySynchronize();
+  // Dependents launch only once every CTA here triggered, so all of this grid is resident first.
+  cudaTriggerProgrammaticLaunchCompletion();
+  if (static_cast<int>(blockIdx.x) < mine.count) stage(blockIdx.x);
+
+  for (int local = blockIdx.x; local < mine.count; local += gridDim.x) {
+    if (local != static_cast<int>(blockIdx.x)) {
+      __syncthreads();
+      arm();
+      stage(local);
+    }
+    const long long offset = static_cast<long long>(local) * H;
+    const Row a = load_row(prefix + offset, column);
+    const Row b = load_row(projected + offset, column);
+    const Row c = load_row(shared + offset, column);
+    Row residual;
+#pragma unroll
+    for (int p = 0; p < PAIRS; p++) {
+      const float2 x = widen(a.pair[p]);
+      const float2 y = widen(b.pair[p]);
+      const float2 z = widen(c.pair[p]);
+      residual.pair[p] = __floats2bfloat162_rn(add_rn(add_rn(x.x, y.x), z.x), add_rn(add_rn(x.y, y.y), z.y));
+    }
+    const Row result = mix_staged_row<N, false>(exchange, staged, residual, layer_res + offset, column,
+                                                q, out_weight, eps_cache, output_norm_eps);
+    const long long row = mine.first + local;
+    multicast_row(gather_multicast + row * H * 2, column, result, even_lane);
+  }
+  for (int token = blockIdx.x; token < T; token += gridDim.x) {
+    const Row mixed = poll_row(gather + static_cast<long long>(token) * H, column);
+    store_row(output + static_cast<long long>(token) * H, column, mixed);
+  }
+#endif
+}
+
+template <int R, int N, bool HAS_DELTA>
 struct OwnedJunction {
   static constexpr int SMEM_BYTES = N * Slot<JUNCTION_THREADS>::BYTES;
 
-  static auto kernel() { return attn_res_junction_owned_kernel<N, HAS_DELTA>; }
+  static auto kernel() { return attn_res_junction_owned_kernel<R, N, HAS_DELTA>; }
 
   // CTAs device ``dev`` keeps resident at once, cached per device.
   static cudaError_t resident_ctas(int dev, int* ctas) {
@@ -1897,6 +2008,93 @@ struct OwnedJunction {
                               columns);
   }
 };
+
+template <int N, bool HAS_DELTA>
+using OwnedJunction4 = OwnedJunction<4, N, HAS_DELTA>;
+template <int N, bool HAS_DELTA>
+using OwnedJunction8 = OwnedJunction<8, N, HAS_DELTA>;
+
+template <int R, int N>
+struct OwnedMix {
+  static constexpr int SMEM_BYTES = N * Slot<JUNCTION_THREADS>::BYTES;
+
+  static auto kernel() { return attn_res_owned_mix_kernel<R, N>; }
+
+  // CTAs device ``dev`` keeps resident at once, cached per device.
+  static cudaError_t resident_ctas(int dev, int* ctas) {
+    static int cached[64] = {};
+    if (dev >= 0 && dev < 64 && cached[dev] > 0) {
+      *ctas = cached[dev];
+      return cudaSuccess;
+    }
+    DeviceScope scope(dev);
+    cudaError_t status = scope.status();
+    if (status == cudaSuccess) {
+      status = cudaFuncSetAttribute(kernel(), cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    SMEM_BYTES);
+    }
+    int blocks = 0;
+    int num_sm = 0;
+    if (status == cudaSuccess) {
+      status = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel(), JUNCTION_THREADS,
+                                                             SMEM_BYTES);
+    }
+    if (status == cudaSuccess) {
+      status = cudaDeviceGetAttribute(&num_sm, cudaDevAttrMultiProcessorCount, dev);
+    }
+    if (status != cudaSuccess) {
+      return status;
+    }
+    *ctas = blocks * num_sm;
+    if (dev >= 0 && dev < 64) {
+      cached[dev] = *ctas;
+    }
+    return cudaSuccess;
+  }
+
+  // Launches on the current device ``dev``: one CTA per row collected, at most a resident grid.
+  static cudaError_t launch(const OwnedMixArgs& a, int dev, cudaStream_t stream, bool enable_pdl) {
+    int ctas = 0;
+    cudaError_t status = resident_ctas(dev, &ctas);
+    if (status != cudaSuccess) {
+      return status;
+    }
+    cudaLaunchConfig_t config{};
+    config.gridDim = dim3(a.T < ctas ? a.T : ctas, 1, 1);
+    config.blockDim = dim3(JUNCTION_THREADS, 1, 1);
+    config.dynamicSmemBytes = SMEM_BYTES;
+    config.stream = stream;
+    cudaLaunchAttribute attrs[1];
+    attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attrs[0].val.programmaticStreamSerializationAllowed = 1;
+    config.attrs = attrs;
+    config.numAttrs = enable_pdl ? 1 : 0;
+    return cudaLaunchKernelEx(&config, kernel(), a.prefix, a.projected, a.shared, a.gather,
+                              a.gather_multicast, a.rank, a.T, a.block_residual,
+                              a.layer_residual, a.res_weight, a.rms_weight, a.output,
+                              a.block_stride_m, a.block_stride_r, a.rms_eps,
+                              a.output_norm_weight, a.rms_eps);
+  }
+};
+
+// Calls ``fn(std::integral_constant<int, N>{})`` for the runtime source count.
+template <typename Fn>
+static void with_sources(int N, Fn&& fn) {
+  switch (N) {
+    case 1: fn(std::integral_constant<int, 1>{}); break;
+    case 2: fn(std::integral_constant<int, 2>{}); break;
+    case 3: fn(std::integral_constant<int, 3>{}); break;
+    case 4: fn(std::integral_constant<int, 4>{}); break;
+    case 5: fn(std::integral_constant<int, 5>{}); break;
+    case 6: fn(std::integral_constant<int, 6>{}); break;
+    case 7: fn(std::integral_constant<int, 7>{}); break;
+    case 8: fn(std::integral_constant<int, 8>{}); break;
+    case 9: fn(std::integral_constant<int, 9>{}); break;
+    case 10: fn(std::integral_constant<int, 10>{}); break;
+    case 11: fn(std::integral_constant<int, 11>{}); break;
+    case 12: fn(std::integral_constant<int, 12>{}); break;
+  }
+}
 
 template <int N, bool HAS_DELTA>
 struct RowsJunction {
@@ -1981,23 +2179,45 @@ cudaError_t run_attn_res_junction(const JunctionArgs& args, int ranks, int N, bo
   return status;
 }
 
-cudaError_t run_attn_res_junction_owned(const JunctionArgs& args, bf16_t* reduced,
+cudaError_t run_attn_res_junction_owned(const JunctionArgs& args, int ranks, bf16_t* reduced,
                                         const long long* column_peers, bf16_t* column_rows,
                                         bf16_t* columns, int N, bool has_delta, int dev,
                                         cudaStream_t stream, bool enable_pdl) {
   cudaError_t status = cudaErrorInvalidValue;
-  attn_res_token::with_junction<attn_res_token::OwnedJunction>(N, has_delta, [&](auto variant) {
+  auto launch = [&](auto variant) {
     status = decltype(variant)::launch(args, reduced, column_peers, column_rows, columns, dev,
                                        stream, enable_pdl);
+  };
+  if (ranks == 4) {
+    attn_res_token::with_junction<attn_res_token::OwnedJunction4>(N, has_delta, launch);
+  } else if (ranks == 8) {
+    attn_res_token::with_junction<attn_res_token::OwnedJunction8>(N, has_delta, launch);
+  }
+  return status;
+}
+
+cudaError_t run_attn_res_owned_mix(const OwnedMixArgs& args, int ranks, int N, int dev,
+                                   cudaStream_t stream, bool enable_pdl) {
+  cudaError_t status = cudaErrorInvalidValue;
+  attn_res_token::with_sources(N, [&](auto nsrc) {
+    constexpr int n = decltype(nsrc)::value;
+    if (ranks == 4) {
+      status = attn_res_token::OwnedMix<4, n>::launch(args, dev, stream, enable_pdl);
+    } else if (ranks == 8) {
+      status = attn_res_token::OwnedMix<8, n>::launch(args, dev, stream, enable_pdl);
+    }
   });
   return status;
 }
 
 cudaError_t run_owned_rows_gather(const bf16_t* owned, bf16_t* gather, long long gather_multicast,
-                                  int rank, int T, bf16_t* output, int dev, cudaStream_t stream,
-                                  bool enable_pdl) {
+                                  int rank, int ranks, int T, bf16_t* output, int dev,
+                                  cudaStream_t stream, bool enable_pdl) {
+  if (ranks != 4 && ranks != 8) {
+    return cudaErrorInvalidValue;
+  }
   int ctas = 0;
-  const cudaError_t status = attn_res_token::OwnedJunction<1, true>::resident_ctas(dev, &ctas);
+  const cudaError_t status = attn_res_token::OwnedJunction<8, 1, true>::resident_ctas(dev, &ctas);
   if (status != cudaSuccess) {
     return status;
   }
@@ -2010,8 +2230,10 @@ cudaError_t run_owned_rows_gather(const bf16_t* owned, bf16_t* gather, long long
   attrs[0].val.programmaticStreamSerializationAllowed = 1;
   config.attrs = attrs;
   config.numAttrs = enable_pdl ? 1 : 0;
-  return cudaLaunchKernelEx(&config, attn_res_token::owned_rows_gather_kernel, owned, gather,
-                            gather_multicast, rank, T, output);
+  return cudaLaunchKernelEx(&config,
+                            ranks == 4 ? attn_res_token::owned_rows_gather_kernel<4>
+                                       : attn_res_token::owned_rows_gather_kernel<8>,
+                            owned, gather, gather_multicast, rank, T, output);
 }
 
 cudaError_t run_attn_res_rows_junction(const RowsJunctionArgs& args, int N, bool has_delta,

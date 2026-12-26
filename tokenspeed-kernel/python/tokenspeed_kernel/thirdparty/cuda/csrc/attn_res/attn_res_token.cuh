@@ -40,6 +40,26 @@ cudaError_t run_attn_res_fwd_token(const bf16_t* block_residual, bf16_t* layer_r
                                    float rms_eps, int cluster, int dev,
                                    cudaStream_t stream, bool enable_pdl);
 
+// Rank ``rank``'s consecutive rows of T over R ranks, the first T % R ranks one more (the runtime's scatter_count split).
+struct RowShare {
+  int first;
+  int count;
+};
+
+__host__ __device__ inline RowShare row_share(int T, int R, int rank) {
+  const int base = T / R;
+  const int extra = T % R;
+  return {rank * base + (rank < extra ? rank : extra), base + (rank < extra ? 1 : 0)};
+}
+
+// The rank whose row_share holds row ``token`` of T.
+__host__ __device__ inline int row_share_owner(int token, int T, int R) {
+  const int base = T / R;
+  const int extra = T % R;
+  const int cut = extra * (base + 1);
+  return token < cut ? token / (base + 1) : extra + (token - cut) / base;
+}
+
 // One junction launch: ``partial`` [T, H] summed over 4 or 8 ranks through mailboxes, then mixed with the norm.
 struct JunctionArgs {
   const bf16_t* partial;
@@ -65,16 +85,40 @@ struct JunctionArgs {
 cudaError_t run_attn_res_junction(const JunctionArgs& args, int ranks, int N, bool has_delta,
                                   int dev, cudaStream_t stream, bool enable_pdl);
 
-// ``run_attn_res_junction`` with row owners of ceil(T / 8) rows each; non-null ``columns`` collect this rank's residual block.
-cudaError_t run_attn_res_junction_owned(const JunctionArgs& args, bf16_t* reduced,
+// ``run_attn_res_junction`` with the row_share owners; non-null ``columns`` (8 ranks) collect this rank's residual block.
+cudaError_t run_attn_res_junction_owned(const JunctionArgs& args, int ranks, bf16_t* reduced,
                                         const long long* column_peers, bf16_t* column_rows,
                                         bf16_t* columns, int N, bool has_delta, int dev,
                                         cudaStream_t stream, bool enable_pdl);
 
+// One owned mix launch: rank ``rank`` forms, mixes and multicasts its row_share of T rows; every rank collects them.
+struct OwnedMixArgs {
+  const bf16_t* prefix;          // this rank's rows [count, H] of the three addends
+  const bf16_t* projected;
+  const bf16_t* shared;
+  bf16_t* gather;                // this rank's Lamport rows [>= T, H]
+  long long gather_multicast;    // multicast address of every rank's ``gather``
+  int rank;
+  int T;
+  const bf16_t* block_residual;  // snapshot 0's row 0, or null without snapshots
+  bf16_t* layer_residual;        // this rank's residual rows [count, H]; may be ``prefix``
+  const bf16_t* res_weight;
+  const bf16_t* rms_weight;
+  const bf16_t* output_norm_weight;
+  bf16_t* output;                // every mixed row [T, H]
+  int block_stride_m;
+  int block_stride_r;
+  float rms_eps;
+};
+
+// Launches on the current device ``dev`` over 4 or 8 ranks.
+cudaError_t run_attn_res_owned_mix(const OwnedMixArgs& args, int ranks, int N, int dev,
+                                   cudaStream_t stream, bool enable_pdl);
+
 // Every rank's owned rows of a T-row tensor into ``output`` on every rank, through ``gather``'s Lamport rows.
 cudaError_t run_owned_rows_gather(const bf16_t* owned, bf16_t* gather, long long gather_multicast,
-                                  int rank, int T, bf16_t* output, int dev, cudaStream_t stream,
-                                  bool enable_pdl);
+                                  int rank, int ranks, int T, bf16_t* output, int dev,
+                                  cudaStream_t stream, bool enable_pdl);
 
 // One row-owned junction launch: rank ``rank`` sums, mixes and multicasts rows [first_row, first_row + rows).
 struct RowsJunctionArgs {
