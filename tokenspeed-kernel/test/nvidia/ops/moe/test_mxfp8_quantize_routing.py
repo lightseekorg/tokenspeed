@@ -184,6 +184,13 @@ def test_quantize_matches_flashinfer_byte_for_byte(rows, hidden, strided):
         (300, 16, 896, 0, 896, 16),
         (512, 16, 896, 0, 896, 32),
         (512, 16, 896, 0, 896, 8),
+        # Past one histogram pass: two and four passes of 8192 routes.
+        (1024, 16, 896, 0, 896, 32),
+        (2048, 16, 896, 0, 896, 64),
+        (2048, 16, 896, 448, 448, 32),
+        # A route tile that is not a power of two, in one pass and in two.
+        (512, 16, 896, 0, 896, 192),
+        (1024, 16, 896, 0, 896, 192),
         (64, 8, 256, 64, 64, 16),
         (33, 6, 128, 0, 128, 8),
     ],
@@ -215,6 +222,8 @@ def test_routing_slot_matches_reference_plan(
         (504, 896, 0, 896, 16),
         (512, 896, 0, 896, 32),
         (512, 896, 0, 896, 8),
+        (1024, 896, 0, 896, 32),
+        (1024, 896, 0, 896, 192),
         (448, 256, 64, 64, 8),
     ],
 )
@@ -252,7 +261,11 @@ def _assert_slot_matches(slot, ref):
 
 @pytest.mark.parametrize(
     ("first", "rest", "repeated"),
-    [(65, (66, 77, 100, 127, 128), False), (257, (300, 448, 504, 512), True)],
+    [
+        (65, (66, 77, 100, 127, 128), False),
+        (257, (300, 448, 504, 512), True),
+        (1025, (1100, 1500, 2048), False),
+    ],
 )
 def test_routing_compiles_once_per_route_bucket(first, rest, repeated):
     """Rows only size the grid inside a power-of-two bucket of routes."""
@@ -353,7 +366,14 @@ def _k3_routes(w, rows, repeated, seed):
     return _routes(rows, w.top_k, w.num_experts, seed)
 
 
-_APPLY_ROUTES = [(128, False), (512, False), (448, True), (512, True)]
+_APPLY_ROUTES = [
+    (128, False),
+    (512, False),
+    (448, True),
+    (512, True),
+    (1024, False),
+    (2048, False),
+]
 
 
 @pytest.mark.parametrize(("rows", "repeated"), _APPLY_ROUTES)
@@ -444,7 +464,7 @@ def test_pdl_expert_gemm_reads_the_planned_slot_after_its_stores(
         _assert_same_experts(actual, expected, do_finalize, rows * w.top_k)
 
 
-@pytest.mark.parametrize("rows", [1, 128, 512])
+@pytest.mark.parametrize("rows", [1, 128, 512, 1024, 2048])
 def test_quantized_pair_only_has_its_routes_planned(rows):
     x = _activations(rows, 256, seed=rows + 5)
     ref_fp8, ref_scale = mxfp8_quantize(x, False, alignment=256)
@@ -488,9 +508,17 @@ def _record_expert_inputs(monkeypatch):
     return seen
 
 
-# Planned routes up to MAX_ROUTES (rows * 16 <= 8192), FlashInfer's routing past them.
+# Planned routes up to MAX_ROUTES (rows * 16 <= 32768), FlashInfer's routing past them.
 @pytest.mark.parametrize(
-    ("rows", "repeated"), [(7, False), (128, False), (448, True), (1024, False)]
+    ("rows", "repeated"),
+    [
+        (7, False),
+        (128, False),
+        (448, True),
+        (1024, False),
+        (2048, False),
+        (4096, False),
+    ],
 )
 @pytest.mark.parametrize("do_finalize", [True, False])
 def test_situ_experts_read_the_same_bytes_from_a_dispatched_pair(
