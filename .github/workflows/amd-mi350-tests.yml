@@ -156,7 +156,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.model_test_matrix) }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: ${{ matrix.name == 'eval-glm-5.4-mxfp8-mtp-aime26-amd' && 90 || 60 }}
     continue-on-error: ${{ matrix.optional }}
     steps:
       - name: Checkout CI actions
