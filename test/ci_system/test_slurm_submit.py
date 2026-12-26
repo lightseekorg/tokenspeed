@@ -24,6 +24,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
 
@@ -42,6 +43,7 @@ from slurm_submit import (
     pr_worktree,
     print_progress,
     print_target,
+    pytest_failures,
     queued_states,
     render_script,
     result_detail,
@@ -1338,6 +1340,110 @@ def test_failed_pack_reports_test_error_when_exit_code_never_arrives(
     output = capsys.readouterr().out
     assert f"ut-0: FAILED (exit 1:0). {failure}" in output
     assert f"ut-1: FAILED (exit unknown). {no_step}" in output
+
+
+def test_failed_task_annotation_names_the_test_pytest_reports(
+    monkeypatch, tmp_path, capsys
+):
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    # The failing test logs an error and runs pytest on a file that fails too,
+    # so its captured output holds both before pytest's own summary.
+    (tmp_path / "inner.py").write_text("def test_inner():\n    assert not True\n")
+    (tmp_path / "outer.py").write_text(textwrap.dedent("""
+            import logging
+            import subprocess
+            import sys
+
+
+            def test_outer():
+                logging.getLogger("cache").error("expected cleanup error")
+                command = [sys.executable, "-m", "pytest", "inner.py"]
+                subprocess.run(command, check=False)
+                raise ValueError("real cause")
+            """))
+    runs = tmp_path / "runs"
+    submissions = make_pack(runs, 1)
+    directory = submissions[0].log.parent
+    (directory / "result.json").write_text('{"ok": false}')
+    (directory / "exit-code").write_text("1")
+    completed = subprocess.run(
+        [sys.executable, "-m", "pytest", "outer.py"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 1, completed.stdout + completed.stderr
+    assert re.search(r"^ERROR +cache:outer.py", completed.stdout, re.MULTILINE)
+    assert re.search(r"^FAILED inner.py::test_inner", completed.stdout, re.MULTILINE)
+    submissions[0].log.write_text(completed.stdout)
+
+    states = {"123": {"state": "FAILED", "elapsed": "1s", "exit_code": "1:0"}}
+    assert not write_report(submissions, states, runs, tmp_path / "report")
+    failure = "FAILED outer.py::test_outer - ValueError: real cause"
+    assert f"ut-0: FAILED (exit 1:0). {failure}" in capsys.readouterr().out
+
+
+SUMMARY = "=========== short test summary info ==========="
+NESTED = [SUMMARY, "FAILED ../tmp/test_f.py::test_it - assert not True"]
+
+
+def suite_block(name, output, outcome=None):
+    """The lines `run_unittest_files` prints for one finished test file."""
+    return [
+        f"Output (0/1): {name}",
+        *output,
+        "End (0/1):",
+        f"filename={name!r}, elapsed=1, estimated_time=1",
+        *([f"✗ {outcome}"] if outcome else []),
+    ]
+
+
+def test_passing_suite_file_does_not_replace_a_failed_one():
+    failure = "FAILED test/a.py::test_a - ValueError: real cause"
+    failed = suite_block(
+        "test/a.py", [SUMMARY, failure], "FAILED: test/a.py returned exit code 1"
+    )
+    # The passing file runs the suite runner itself, on a file that fails.
+    nested = suite_block(
+        "/tmp/test_f.py", NESTED, "FAILED: /tmp/test_f.py returned exit code 1"
+    )
+    passed = suite_block("test/runner.py", nested)
+    assert pytest_failures(failed + passed) == [failure]
+    assert pytest_failures(passed + failed) == [failure]
+
+
+def test_every_failed_suite_file_is_reported():
+    lines = []
+    failures = []
+    for name in ("test/a.py", "test/b.py"):
+        failures.append(f"FAILED {name}::test_it - ValueError: {name}")
+        lines += suite_block(
+            name,
+            [*NESTED, SUMMARY, failures[-1]],
+            f"FAILED: {name} returned exit code 1",
+        )
+    assert pytest_failures(lines) == failures
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "TIMEOUT: test/a.py after 60 seconds",
+        "FAILED: test/a.py returned exit code -11",
+    ],
+)
+def test_killed_suite_file_is_not_blamed_on_a_nested_test(outcome):
+    lines = suite_block("test/a.py", NESTED, outcome)
+    assert pytest_failures(lines) == [f"✗ {outcome}"]
+
+
+def test_later_summary_keeps_failures_of_earlier_pytest_commands():
+    first = "FAILED test/a.py::test_a - ValueError: a"
+    second = "FAILED test/b.py::test_b - ValueError: b"
+    skipped = [SUMMARY, "SKIPPED [1] test/c.py:3: needs a GPU"]
+    assert pytest_failures([SUMMARY, first, *skipped]) == [first]
+    assert pytest_failures([SUMMARY, first, SUMMARY, second]) == [second, first]
 
 
 def test_interrupted_pack_reports_without_waiting(monkeypatch, tmp_path):

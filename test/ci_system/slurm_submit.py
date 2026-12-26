@@ -63,6 +63,13 @@ PR_RE = re.compile(
 REPOSITORY_RE = re.compile(r"^(?P<owner>[A-Za-z0-9._-]+)/(?P<repo>[A-Za-z0-9._-]+)$")
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+PYTEST_SUMMARY_RE = re.compile(r"=+ short test summary info =+")
+# pytest puts one space before the test name. Captured log records pad the level
+# ("ERROR    module:file.py:12 message") and do not say which test failed.
+PYTEST_FAILURE_RE = re.compile(r"(?:FAILED|ERROR) \S")
+# `run_unittest_files` in ci_utils.py prints this line before a file's output.
+SUITE_OUTPUT_RE = re.compile(r"Output \(\d+/\d+\): (.+)")
+MAX_REPORTED_FAILURES = 10
 TERMINAL_STATES = frozenset(
     {
         "BOOT_FAIL",
@@ -1249,22 +1256,71 @@ def table_cell(value: object, limit: int = 120) -> str:
     return line.replace("\\", "\\\\").replace("|", "\\|")
 
 
+def pytest_failures(lines: Iterable[str]) -> list[str]:
+    """Return the failed-test lines of a task log, the most relevant first.
+
+    A test may run pytest, or the suite runner, itself and print failures that
+    are not the task's. Such output comes before the summary of the pytest run
+    it belongs to, so the last summary of a run names the tests that failed.
+
+    `run_unittest_files` prints each test file's output as one block and then
+    whether the file failed. Only failed files count, each with its own last
+    summary. Outside those blocks a later summary goes first, and earlier ones
+    stay, because they may come from separate pytest commands.
+    """
+    failures: list[str] = []
+    position = 0  # where the current summary's next failure goes
+    block: str | None = None  # the test file whose output is being read
+    finished: str | None = None  # the last test file whose output ended
+    block_failures: list[str] = []
+    for line in lines:
+        if block is None and (output := SUITE_OUTPUT_RE.fullmatch(line)):
+            block = output.group(1)
+            block_failures = []
+        elif block is not None and line.startswith(f"filename={block!r}, "):
+            finished, block = block, None
+        elif block is None and line.startswith(
+            (
+                f"✗ FAILED: {finished} returned exit code ",
+                f"✗ TIMEOUT: {finished} after ",
+            )
+        ):
+            # A killed or crashed file never printed its own summary.
+            killed = "✗ TIMEOUT" in line or "returned exit code -" in line
+            failures.extend([line] if killed or not block_failures else block_failures)
+        elif PYTEST_SUMMARY_RE.fullmatch(line):
+            if block is None:
+                position = 0
+            else:
+                block_failures = []
+        elif PYTEST_FAILURE_RE.match(line):
+            if block is not None:
+                if len(block_failures) < MAX_REPORTED_FAILURES:
+                    block_failures.append(line)
+            elif position < MAX_REPORTED_FAILURES:
+                failures.insert(position, line)
+                position += 1
+    return failures[:MAX_REPORTED_FAILURES]
+
+
 def failure_excerpt(log: Path) -> tuple[str, bool]:
     """Return a bounded log excerpt and whether it names an explicit error."""
     if not log.exists():
         return "No task log was produced.", False
+
+    def cleaned(stream: Iterable[str]) -> Iterable[str]:
+        return (clean_report_text(raw).rstrip()[:1000] for raw in stream)
+
+    with log.open(encoding="utf-8", errors="replace") as stream:
+        failures = pytest_failures(cleaned(stream))
     # Keep memory and output bounded even when compilation logs are large.
     tail: deque[str] = deque(maxlen=40)
-    failures: list[str] = []
     errors: list[str] = []
-    with log.open(errors="replace") as stream:
-        for raw in stream:
-            line = clean_report_text(raw).rstrip()[:1000]
+    with log.open(encoding="utf-8", errors="replace") as stream:
+        for line in cleaned(stream):
             if line:
                 tail.append(line)
-            if line.startswith(("FAILED ", "ERROR ")) and len(failures) < 10:
-                failures.append(line)
-            elif (line.startswith("error: ") or re.match(r"^E\s{3,}", line)) and len(
+            if (line.startswith("error: ") or re.match(r"^E\s{3,}", line)) and len(
                 errors
             ) < 20:
                 errors.append(line)
