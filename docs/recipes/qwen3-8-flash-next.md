@@ -170,7 +170,8 @@ object:
   store it in the model's compute dtype.
 - `ple_offload_embedding`: keep the PLE table in pinned host memory (`true`)
   or GPU memory (`false`). When omitted, offloading is on for NVIDIA CUDA and
-  off on other platforms.
+  off on other platforms. Set it to `true` on a GPU that cannot hold the
+  table.
 - `index_share_for_mtp_iteration: true`: reuse the QSA top-k selection across
   MTP steps. Checkpoints that set
   `text_config.index_share_for_mtp_iteration=true` don't need it.

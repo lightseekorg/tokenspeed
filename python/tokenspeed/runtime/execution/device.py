@@ -2608,6 +2608,7 @@ def build_device_side(
     def build_components(
         *,
         graph_reserve_bytes: int,
+        prefill_graphs: bool,
         probe_batch_rows: int | None,
         profiled_cache_bytes: int | None,
         reuse_target_backend: AttentionBackend | None,
@@ -2624,6 +2625,7 @@ def build_device_side(
             decode_input_tokens=decode_input_tokens,
             overlap_schedule_depth=overlap_schedule_depth,
             graph_reserve_bytes=graph_reserve_bytes,
+            prefill_graphs=prefill_graphs,
             post_profile_bytes=post_profile_bytes,
             probe_batch_rows=probe_batch_rows,
             profiled_cache_bytes=profiled_cache_bytes,
@@ -2644,6 +2646,7 @@ def build_device_side(
     narrowing = narrowing_prefill_model(target.model)
     attention = build_components(
         graph_reserve_bytes=0,
+        prefill_graphs=False,
         probe_batch_rows=(
             probe_arena_floor(
                 server_args,
