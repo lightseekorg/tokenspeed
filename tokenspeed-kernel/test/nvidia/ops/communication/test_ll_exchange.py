@@ -87,6 +87,12 @@ def _check_score_query_gather(state, generator):
         cute_dsl_ll_all_gather_with_query(state, scores, query, got, by_token)
         assert torch.equal(got, expected)
         assert torch.equal(by_token, heads.transpose(0, 1))
+        # A row range of a larger gather: the rows land in place, nothing else changes.
+        wider = scores.new_zeros((state.ranks, rows + 5, 512))
+        rows_in = wider[:, 2 : 2 + rows]
+        cute_dsl_ll_all_gather_with_query(state, scores, query, rows_in, by_token)
+        assert torch.equal(rows_in, expected)
+        assert not wider[:, :2].any() and not wider[:, 2 + rows :].any()
 
 
 def _exchange_matches_nccl(rank, size, rendezvous):

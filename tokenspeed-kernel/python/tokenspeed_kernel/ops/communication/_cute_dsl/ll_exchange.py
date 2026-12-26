@@ -312,11 +312,11 @@ class LLExchange:
         self.with_query = with_query
 
     @cute.jit
-    def __call__(self, src: Int64, out: Int64, peers: cute.Tensor, ctrl: Int64, units: Int32, cap: Int32, rank: Int32, grid: Int32, multicast: Int64, timeout: Int64, query_in: Int64, query_out: Int64, score_units: Int32, row_units: Int32, stream: cuda.CUstream):  # fmt: skip
+    def __call__(self, src: Int64, out: Int64, peers: cute.Tensor, ctrl: Int64, units: Int32, cap: Int32, rank: Int32, grid: Int32, multicast: Int64, timeout: Int64, query_in: Int64, query_out: Int64, score_units: Int32, row_units: Int32, score_stride: Int32, stream: cuda.CUstream):  # fmt: skip
         # Scalar launch arguments keep the TVM-FFI call free of Python marshalling.
         query = None
         if cutlass.const_expr(self.with_query):
-            query = (query_in, query_out, score_units, row_units)
+            query = (query_in, query_out, score_units, row_units, score_stride)
         self.kernel(
             src, out, peers, ctrl, units, cap, rank, grid, multicast, timeout, query
         ).launch(  # fmt: skip
@@ -366,9 +366,9 @@ class LLExchange:
             if cutlass.const_expr(self.floats):
                 dest = out + i * UNIT
                 if cutlass.const_expr(query is not None):
-                    _, query_out, score_units, row_units = query
+                    _, query_out, score_units, row_units, score_stride = query
                     if j < score_units:
-                        dest = out + (s * score_units + j) * UNIT
+                        dest = out + (s * Int64(score_stride) + j) * UNIT
                     else:
                         # Each sender fills its head slice in [token, rank, bytes].
                         offset = j - score_units
@@ -389,7 +389,7 @@ class LLExchange:
     def source(self, src: Int64, unit: Int64, query):
         address = src + unit * UNIT
         if cutlass.const_expr(query is not None):
-            query_in, _, score_units, _ = query
+            query_in, _, score_units, _, _ = query
             if unit >= score_units:
                 address = query_in + (unit - score_units) * UNIT
         return address
@@ -416,7 +416,8 @@ def _compiled(
     with torch.cuda.device(device_index):
         peers = make_fake_compact_tensor(cutlass.Int64, (ranks,), assumed_align=8)
         args = (Int64(0), Int64(0), peers, Int64(0), Int32(1), Int32(1), Int32(0))
-        args += (Int32(1), Int64(0), Int64(1), Int64(0), Int64(0), Int32(1), Int32(1))
+        args += (Int32(1), Int64(0), Int64(1), Int64(0), Int64(0))
+        args += (Int32(1), Int32(1), Int32(1))
         stream = make_fake_stream(use_tvm_ffi_env_stream=False)
         return cute.compile(
             LLExchange(ranks, gather, multicast, floats, enable_pdl, with_query),
@@ -572,7 +573,7 @@ class LLExchangeState:
         ``floats`` (gathers only) sends float words as themselves.
         """
         payload = src.numel() * src.element_size() // (1 if gather else self.ranks)
-        query_args = (0, 0, 1, 1)
+        query_args = (0, 0, 1, 1, 1)
         if query is not None:
             query_in, query_out = query
             query_args = (
@@ -580,6 +581,7 @@ class LLExchangeState:
                 query_out.data_ptr(),
                 payload // UNIT,
                 query_in.shape[1] // UNIT,
+                out.stride(0) * out.element_size() // UNIT,
             )
             payload += query_in.nbytes
         units = payload // UNIT

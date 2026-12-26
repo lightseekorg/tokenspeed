@@ -332,9 +332,10 @@ and query heads in the same push. It receives scores in rank order and
 query heads in token order, so attention can use them directly. Both
 variants share the float workspace, prepared only for DSA.
 `AutoBackend.prepare_score_gather` splits a larger score gather and its query
-rider into two such calls of whole rows up to 1.75 times the float capacity and
+rider into two such calls of whole rows, each landing its rows of the gathered
+scores in place, up to 1.75 times the float capacity and
 keeps NCCL past that: on 8 ranks of 212-SM GPUs over two nodes with an 8 MiB
-capacity, 8.75 MiB per rank took 116 us against NCCL's 167 us (-30%), and two
+capacity, 8.75 MiB per rank took 104 us against NCCL's 167 us (-38%), and two
 calls lose from about 15 MiB. Past that bound, where the scores alone fit one call,
 `score_gather_takes_rider` tells the caller to gather the rider on its own beside
 the scoring (the owned DSA decode does it on its query-absorption stream). The

@@ -1193,15 +1193,13 @@ class AutoBackend(CommBackend):
                 return scores, heads.transpose(0, 1)
             for start in range(0, rows, chunk):
                 stop = min(rows, start + chunk)
-                landed = local.new_empty((len(group), stop - start, width))
                 cute_dsl_ll_all_gather_with_query(
                     state,
                     local[start:stop],
                     aligned[start:stop],
-                    landed,
+                    scores[:, start:stop],
                     heads[start:stop],
                 )
-                scores[:, start:stop].copy_(landed)
             return scores, heads.transpose(0, 1)
 
         return local, gather
