@@ -43,6 +43,7 @@ from tokenspeed.runtime.layers.attention.backends.state.mamba import (
     MambaAttnBackend,
     MambaForwardMetadata,
 )
+from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
 from tokenspeed.runtime.utils.tensor import upload_packed
 from tokenspeed.runtime.utils.triton import tl, triton
 
@@ -120,6 +121,9 @@ class CapacityPrefillMetadata(MambaForwardMetadata):
     """
 
     capacity: PrefillCapacity
+    # Live tokens of the forward this metadata was last prepared for (the
+    # host mirror of the last convolution boundary).
+    live_tokens: int
 
     @property
     def prefill_token_extent(self) -> int:
@@ -131,11 +135,17 @@ class CapacityPrefillMetadata(MambaForwardMetadata):
         The live total changes between replays of one captured shape, so the
         bound is read from the device boundaries (the last convolution
         boundary, which the refresh pads with the live total), never from a
-        Python int the capture would freeze.
+        Python int the capture would freeze. A forward that fills its bucket
+        has no such rows: unless a capture records the launches for later
+        replays, they would write nothing and are skipped.
         """
+        live_total = self.query_start_loc[-1:]
+        if self.live_tokens == self.capacity.token_capacity and (
+            not is_current_stream_capturing(live_total.device)
+        ):
+            return
         _zero_rows_from(
-            [tensor for tensor in tensors if tensor is not None],
-            self.query_start_loc[-1:],
+            [tensor for tensor in tensors if tensor is not None], live_total
         )
 
 
@@ -266,6 +276,7 @@ def _capacity_metadata(source, bucket, checkpoints):
             for field in fields(MambaForwardMetadata)
         },
         capacity=capacity,
+        live_tokens=int(source.cu_extend_seq_lens_cpu[-1]),
     )
     # Bound total packed work plus one partial block per request. Stable maps
     # are shared across layers and refreshed before replay on its consumer stream.
@@ -469,6 +480,7 @@ def _refresh_capacity_metadata(target, source, *, allow_empty_slots: bool):
     # Convolution gives unused request slots no work: repeated boundaries.
     target.query_start_loc[: actual_bs + 1].copy_(source.query_start_loc)
     target.query_start_loc[actual_bs + 1 :].fill_(live_total)
+    target.live_tokens = live_total
     # Scans that require positive lengths consume one masked padding row
     # per unused slot. Indexed GDN skips the unused slots altogether.
     for name in (
