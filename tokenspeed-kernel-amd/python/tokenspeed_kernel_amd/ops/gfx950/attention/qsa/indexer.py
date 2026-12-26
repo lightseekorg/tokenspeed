@@ -1861,9 +1861,9 @@ def gluon_qsa_block_topk_stream_gfx950(
                 cdna4.buffer_store(
                     refined.to(gl.uint16), ptr, start + cols, mask=start + cols < size
                 )
-            # Orders the refined prefixes stored through ptr before their
-            # reloads through desc below; each lane reloads only its own.
-            gl.barrier()
+            # No barrier: each lane reloads through desc only the prefixes
+            # it stored through ptr, and one wave's vector memory accesses
+            # to an address take effect in issue order.
             cut, left, _, _ = _prefix_threshold(suffix_hist, None, desc, size, TOPK, W)
         written = gl.to_tensor(0)
         equal = gl.to_tensor(0)
