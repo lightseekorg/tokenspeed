@@ -270,7 +270,9 @@ class AttnResJunction:
             mailboxes[recv_numel:].view(max_rows, width) if columns else None
         )
         # Parities 0 and 1 hold the junctions' rows, 2 and 3 gather_owned's.
-        self.gather = symm_mem.empty((4 if keeps_rows else 2, max_rows, hidden_size), **bf16)
+        self.gather = symm_mem.empty(
+            (4 if keeps_rows else 2, max_rows, hidden_size), **bf16
+        )
         # mix_owned's Lamport rows of the owned sums, and where the column block lands.
         self.reduced: torch.Tensor | None = (
             torch.empty((2, recv_rows, hidden_size), **bf16) if keeps_rows else None

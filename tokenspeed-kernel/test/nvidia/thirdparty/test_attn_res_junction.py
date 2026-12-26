@@ -524,14 +524,21 @@ def test_captured_decode_buckets_switch_between_the_junctions(wide_junction):
 def test_a_junction_that_keeps_no_rows_allocates_no_owned_row_buffers(group, group_sum):
     """A layout whose MoE takes every row reserves only the receive slots and two gather parities."""
     replicated = AttnResJunction(group, CAPACITY, H, keeps_rows=False)
-    owned = (replicated.reduced, replicated.mixed, replicated.residual, replicated.columns)
+    owned = (
+        replicated.reduced,
+        replicated.mixed,
+        replicated.residual,
+        replicated.columns,
+    )
     assert all(t is None for t in owned) and replicated.gather.shape[0] == 2
     rows, sources = THRESHOLD_ROWS, 5
     blocks, prefix, weights, partial = _inputs(rows, sources, 100)
     residual, mixed = _reference(group_sum, partial, prefix, blocks, weights, True)
     for parity in (0, 1):
         layer = prefix.clone()
-        out = replicated(partial, parity, layer, True, blocks, sources - 1, *weights, EPS)
+        out = replicated(
+            partial, parity, layer, True, blocks, sources - 1, *weights, EPS
+        )
         torch.cuda.synchronize()
         _agree(_same_bits(layer, residual), f"residual on parity {parity}")
         _agree(_same_bits(out, mixed), f"mix on parity {parity}")
