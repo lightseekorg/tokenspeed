@@ -468,8 +468,8 @@ def gluon_mxfp8_precomputed_moe_apply(
 
     ``defer_topk_reduce`` returns the ``[tokens * top_k, hidden]`` BF16 route
     rows in token order instead, their weights already applied and the rows of
-    other ranks' experts zero. The result above is their unweighted FP32 slot
-    sum, rounded once.
+    masked slots (id -1) and of other ranks' experts zero. The result above is
+    their unweighted FP32 slot sum, rounded once.
     """
     if not do_finalize or enable_pdl:
         raise ValueError(
@@ -494,8 +494,9 @@ def gluon_mxfp8_precomputed_moe_apply(
         expert_start=w.ep_rank * w.num_local_experts,
         gate_cap=0.0,
         up_cap=0.0,
-        # The fold skips the rows of remote routes itself.
-        zero_remote_routes=defer_topk_reduce and w.num_local_experts < w.num_experts,
+        # The fold skips the rows that no local expert writes. A caller's sum
+        # reads them.
+        zero_remote_routes=defer_topk_reduce,
         fold_slots=not defer_topk_reduce,
         fold_into=None,
     )

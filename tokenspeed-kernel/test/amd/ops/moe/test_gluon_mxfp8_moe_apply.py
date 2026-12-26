@@ -488,6 +488,29 @@ def test_gfx950_deferred_slot_rows_fold_to_the_partial(local, ep_rank, ispp):
         assert total.view(torch.int16).equal(partial.view(torch.int16)), tokens
 
 
+@gfx950
+@pytest.mark.parametrize(
+    "local,ep_rank,ispp", [(256, 0, 256), (32, 5, 2048)], ids=["tp8", "ep8"]
+)
+def test_gfx950_deferred_slot_rows_zero_the_masked_slots(local, ep_rank, ispp):
+    """No expert writes a masked slot's row, on a rank with every expert too."""
+    generator = torch.Generator(device="cuda").manual_seed(18)
+    _, rank, plan = _gpu_rank(256, local, 6144, ispp, ep_rank, generator)
+    for tokens in (1, 5, 64, 128):
+        x = torch.randn((tokens, 6144), generator=generator, device="cuda").bfloat16()
+        weights, ids = _routing(tokens, 256, 8, "cuda", generator)
+        ids[::2, 3] = -1
+        ids[-1] = -1
+        partial = _apply(plan, rank, x, weights, ids)
+        # The allocator hands these NaN blocks to the output.
+        stale = [x.new_full((tokens * 8, 6144), torch.nan) for _ in range(4)]
+        del stale
+        rows = _apply(plan, rank, x, weights, ids, defer_topk_reduce=True)
+        assert not rows[ids.flatten() < 0].any(), tokens
+        total = _slot_sum(rows, tokens, 8)
+        assert total.view(torch.int16).equal(partial.view(torch.int16)), tokens
+
+
 def _served_matmuls(rows, mm, matmul_type):
     """The GEMMs of ``_block_scaled_route_matmuls`` for a bank that has not
     been timed."""

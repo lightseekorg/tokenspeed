@@ -102,8 +102,9 @@ interleaves each expert's gate and up rows with their scale rows. It selects
 `gluon_block_scaled_moe_routes_gfx950` on gfx950 and the `torch` oracle on
 CPU. The apply takes precomputed top-k and returns the folded `[tokens,
 hidden]` partial of the rank's EP expert range and MoE TP intermediate shard.
-With `defer_topk_reduce` it returns the weighted route rows in token order, and
-the caller computes their FP32 slot sum. The caller reduces the partial over the
+With `defer_topk_reduce` it returns the weighted route rows in token order, zero
+for masked slots and for other ranks' experts, and the caller computes their
+FP32 slot sum. The caller reduces the partial over the
 MoE TP-EP group. The hidden width and each
 intermediate shard width must be multiples of 32. On gfx950, use
 `--moe-backend auto` or `--moe-backend gluon` for this apply kernel.
