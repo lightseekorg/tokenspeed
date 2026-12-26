@@ -34,6 +34,8 @@ import inspect
 import json
 import logging
 import math
+import sys
+from pathlib import Path
 
 import tokenspeed_kernel.compile_monitor as compile_monitor
 import tokenspeed_kernel.cute_compile_cache as cute_compile_cache
@@ -218,16 +220,65 @@ def _stream_topk() -> list[torch.Tensor]:
     return [selected]
 
 
+def _sample_probs() -> list[torch.Tensor]:
+    from tokenspeed_kernel.ops.sampling._cute_dsl.packed_verify import (
+        cute_dsl_sample_probs,
+    )
+
+    torch.manual_seed(83)
+    probs = torch.rand(5, 1024, device="cuda").softmax(dim=1)
+    seeds = torch.arange(5, device="cuda", dtype=torch.int64)
+    positions = seeds + 7
+    output = torch.empty(5, device="cuda", dtype=torch.int32)
+    cute_dsl_sample_probs(probs, seeds, positions, output, 0)
+    return [output]
+
+
+def _trace(args: argparse.Namespace) -> list[torch.Tensor]:
+    from cutlass.cute.runtime import from_dlpack, make_fake_stream
+    from tokenspeed_kernel._cute_trace_cache import TraceCompiler
+
+    sys.path.insert(0, str(Path(args.kernel_file).parent.parent))
+    import trace_pkg
+    from trace_pkg import trace_kernel
+
+    x = torch.zeros(32, device="cuda", dtype=torch.int32)
+    env = args.stream == "env"
+    compile_kernel = TraceCompiler(trace_pkg.__name__)
+    fn = compile_kernel(
+        trace_kernel.Add(args.bias),
+        from_dlpack(x),
+        args.width,
+        make_fake_stream(use_tvm_ffi_env_stream=env),
+        options="--enable-tvm-ffi",
+    )
+    if env:
+        fn(x)
+    else:
+        fn(x, torch.cuda.current_stream())
+    return [x]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "case",
-        choices=("add", "add_dropped", "add_tvm_ffi", "gated_residual", "stream_topk"),
+        choices=(
+            "trace",
+            "add",
+            "add_dropped",
+            "add_tvm_ffi",
+            "gated_residual",
+            "stream_topk",
+            "sample_probs",
+        ),
     )
     parser.add_argument("output")
     parser.add_argument("--kernel-file")
     parser.add_argument("--options")
     parser.add_argument("--stream", choices=("explicit", "env"))
+    parser.add_argument("--bias", type=int)
+    parser.add_argument("--width", type=int)
     parser.add_argument("--capability")
     parser.add_argument("--compiles", type=int, default=1)
     parser.add_argument("--pretend", choices=_CHANGES)
@@ -243,12 +294,16 @@ def main() -> None:
     if args.pretend is not None:
         _pretend_after_install(args.pretend)
     compile_monitor.install_compile_monitor("warn")
-    if args.case == "add":
+    if args.case == "trace":
+        outputs = _trace(args)
+    elif args.case == "add":
         outputs = _add(args.kernel_file, args.options, args.compiles)
     elif args.case == "add_dropped":
         outputs = _add_dropped(args.kernel_file)
     elif args.case == "add_tvm_ffi":
         outputs = _add_tvm_ffi(args.kernel_file, args.stream)
+    elif args.case == "sample_probs":
+        outputs = _sample_probs()
     elif args.case == "gated_residual":
         outputs = _gated_residual()
     else:
@@ -267,6 +322,7 @@ def main() -> None:
                 "installed": installed,
                 "keyed": None if stats is None else stats.keyed,
                 "hits": None if stats is None else stats.hits,
+                "trace_hits": None if stats is None else stats.trace_hits,
                 "kernels": kernels,
                 **_REPORT,
             }
