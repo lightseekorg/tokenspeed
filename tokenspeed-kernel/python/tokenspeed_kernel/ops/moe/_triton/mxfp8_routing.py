@@ -27,11 +27,14 @@ from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.moe._triton.block_scaled import _trigger_after_stores
 from tokenspeed_kernel.platform import current_platform
 
-# Routes one launch plans: every plan program counts all of them, at int32 offsets,
-# so its cost grows with routes times programs; larger calls keep FlashInfer's routing.
+# Routes one launch plans, at int32 offsets; larger calls keep FlashInfer's routing.
 MAX_ROUTES = 32768
 # Routes a plan program counts per histogram pass.
 _ROUTE_PASS = 8192
+# Past two passes, a count launch histograms the routes once for every plan program.
+_COUNT_LAUNCH_ROUTES = 2 * _ROUTE_PASS
+# Routes per program of the count launch.
+_ROUTE_SLICE = 2048
 _BLOCK_ROWS = 8
 # Quantized columns per program, whole 32-element scale groups.
 _BLOCK_COLS = 512
@@ -90,11 +93,39 @@ def _mxfp8_quantize_block(
     )
 
 
+@triton.jit(do_not_specialize=["routes"])
+def _route_count_kernel(
+    topk_ids,
+    routes,
+    slice_counts,
+    LOCAL_OFFSET: tl.constexpr,
+    NUM_LOCAL: tl.constexpr,
+    BLOCK_LOCAL: tl.constexpr,
+    SLICE: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
+):
+    """Count slice ``program_id`` of the routes per local expert into its row of ``slice_counts``."""
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
+    pid = tl.program_id(0)
+    route = pid * SLICE + tl.arange(0, SLICE)
+    expert = tl.load(topk_ids + route, mask=route < routes, other=-1) - LOCAL_OFFSET
+    local = (route < routes) & (expert >= 0) & (expert < NUM_LOCAL)
+    tl.store(
+        slice_counts + pid * BLOCK_LOCAL + tl.arange(0, BLOCK_LOCAL),
+        tl.histogram(expert, BLOCK_LOCAL, mask=local),
+    )
+    if ENABLE_PDL:
+        _trigger_after_stores()
+
+
 @triton.jit
 def _route_plan_block(
     topk_ids,
     rows,
     block,
+    slice_counts,
+    num_slices,
     total_padded,
     expanded_to_permuted,
     permuted_to_token,
@@ -111,34 +142,56 @@ def _route_plan_block(
     BLOCK_TILE: tl.constexpr,
     BLOCK_TOKENS: tl.constexpr,
     BLOCK_ROUTES: tl.constexpr,
+    COUNTED: tl.constexpr,
+    SLICE: tl.constexpr,
     OWN_ROUTES: tl.constexpr,
     EXPERTS_PER_PROGRAM: tl.constexpr,
     MAX_EXPERT_CTAS: tl.constexpr,
 ):
     """Write plan program ``block``'s share of the trtllm-gen routing slot.
 
-    Every program counts all routes per local expert, so each derives the
-    tile-padded expert offsets without waiting for another. Program ``block``
-    places the routes of its ``BLOCK_TOKENS`` tokens, each after the earlier
-    routes of its expert, and writes the counts, padding rows and CTA maps of
-    its ``EXPERTS_PER_PROGRAM`` experts.
+    Every program finds the routes per local expert, so each derives the
+    tile-padded expert offsets without waiting for another: it counts all
+    routes itself or, when ``COUNTED``, sums the count launch's
+    ``slice_counts`` and counts only its own slice's routes before its tokens.
+    Program ``block`` places the routes of its ``BLOCK_TOKENS`` tokens, each
+    after the earlier routes of its expert, and writes the counts, padding
+    rows and CTA maps of its ``EXPERTS_PER_PROGRAM`` experts.
     """
     routes = rows * TOP_K
     first_route = block * (BLOCK_TOKENS * TOP_K)
-    # Each pass counts its routes before this program's tokens and those after.
-    halves = tl.zeros([2 * BLOCK_LOCAL], dtype=tl.int32)
-    for start in range(0, routes, BLOCK_ROUTES):
-        route = start + tl.arange(0, BLOCK_ROUTES)
-        expert = tl.load(topk_ids + route, mask=route < routes, other=-1) - LOCAL_OFFSET
-        local = (route < routes) & (expert >= 0) & (expert < NUM_LOCAL)
-        halves += tl.histogram(
-            expert + tl.where(route < first_route, 0, BLOCK_LOCAL),
-            2 * BLOCK_LOCAL,
-            mask=local,
+    if COUNTED:
+        own_slice = first_route // SLICE
+        lanes = tl.arange(0, BLOCK_LOCAL)
+        count = tl.zeros([BLOCK_LOCAL], dtype=tl.int32)
+        earlier = tl.zeros([BLOCK_LOCAL], dtype=tl.int32)
+        for index in range(0, num_slices):
+            counts = tl.load(slice_counts + index * BLOCK_LOCAL + lanes)
+            count += counts
+            earlier += tl.where(index < own_slice, counts, 0)
+        route = own_slice * SLICE + tl.arange(0, SLICE)
+        before = (route < first_route) & (route < routes)
+        expert = tl.load(topk_ids + route, mask=before, other=-1) - LOCAL_OFFSET
+        earlier += tl.histogram(
+            expert, BLOCK_LOCAL, mask=before & (expert >= 0) & (expert < NUM_LOCAL)
         )
-    halves = tl.reshape(halves, [2, BLOCK_LOCAL])
-    earlier = tl.sum(tl.where(tl.arange(0, 2)[:, None] == 0, halves, 0), axis=0)
-    count = tl.sum(halves, axis=0)
+    else:
+        # Each pass counts its routes before this program's tokens and those after.
+        halves = tl.zeros([2 * BLOCK_LOCAL], dtype=tl.int32)
+        for start in range(0, routes, BLOCK_ROUTES):
+            route = start + tl.arange(0, BLOCK_ROUTES)
+            expert = (
+                tl.load(topk_ids + route, mask=route < routes, other=-1) - LOCAL_OFFSET
+            )
+            local = (route < routes) & (expert >= 0) & (expert < NUM_LOCAL)
+            halves += tl.histogram(
+                expert + tl.where(route < first_route, 0, BLOCK_LOCAL),
+                2 * BLOCK_LOCAL,
+                mask=local,
+            )
+        halves = tl.reshape(halves, [2, BLOCK_LOCAL])
+        earlier = tl.sum(tl.where(tl.arange(0, 2)[:, None] == 0, halves, 0), axis=0)
+        count = tl.sum(halves, axis=0)
     ctas = (count + TILE - 1) // TILE
     first_cta = tl.cumsum(ctas, 0) - ctas
 
@@ -209,7 +262,8 @@ def _route_plan_block(
         tl.store(permuted_to_token + total_ctas * TILE, -1)
 
 
-@triton.jit(do_not_specialize=["x_stride", "rows", "quant_programs"])
+# The row stride keeps its alignment specialization, so the BF16 row loads vectorize.
+@triton.jit(do_not_specialize=["rows", "plan_programs", "num_slices"])
 def _mxfp8_quantize_routing_kernel(
     x,
     x_stride,
@@ -217,7 +271,9 @@ def _mxfp8_quantize_routing_kernel(
     x_scale,
     topk_ids,
     rows,
-    quant_programs,
+    plan_programs,
+    slice_counts,
+    num_slices,
     total_padded,
     expanded_to_permuted,
     permuted_to_token,
@@ -237,6 +293,8 @@ def _mxfp8_quantize_routing_kernel(
     BLOCK_TILE: tl.constexpr,
     BLOCK_TOKENS: tl.constexpr,
     BLOCK_ROUTES: tl.constexpr,
+    COUNTED: tl.constexpr,
+    SLICE: tl.constexpr,
     OWN_ROUTES: tl.constexpr,
     EXPERTS_PER_PROGRAM: tl.constexpr,
     MAX_EXPERT_CTAS: tl.constexpr,
@@ -245,15 +303,26 @@ def _mxfp8_quantize_routing_kernel(
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
     pid = tl.program_id(0)
-    if pid < quant_programs:
+    # Plan programs come first, so they run beside the quantize instead of after it.
+    if pid >= plan_programs:
         _mxfp8_quantize_block(
-            x, x_stride, x_fp8, x_scale, rows, pid, HIDDEN, BLOCK_ROWS, BLOCK_COLS
+            x,
+            x_stride,
+            x_fp8,
+            x_scale,
+            rows,
+            pid - plan_programs,
+            HIDDEN,
+            BLOCK_ROWS,
+            BLOCK_COLS,
         )
     else:
         _route_plan_block(
             topk_ids,
             rows,
-            pid - quant_programs,
+            pid,
+            slice_counts,
+            num_slices,
             total_padded,
             expanded_to_permuted,
             permuted_to_token,
@@ -270,6 +339,8 @@ def _mxfp8_quantize_routing_kernel(
             BLOCK_TILE,
             BLOCK_TOKENS,
             BLOCK_ROUTES,
+            COUNTED,
+            SLICE,
             OWN_ROUTES,
             EXPERTS_PER_PROGRAM,
             MAX_EXPERT_CTAS,
@@ -290,6 +361,9 @@ def triton_mxfp8_quantize_routing(
     enable_pdl: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize ``x`` to MXFP8 and fill one trtllm-gen routing slot, in one launch.
+
+    Past ``_COUNT_LAUNCH_ROUTES`` routes, a count launch first histograms
+    each ``_ROUTE_SLICE`` of them once, which the plan programs then sum.
 
     The quantization is flashinfer ``mxfp8_quantize``'s with linear scales;
     the slot holds what flashinfer's routing of the same precomputed routes
@@ -374,6 +448,28 @@ def triton_mxfp8_quantize_routing(
         triton.cdiv(rows, block_tokens), triton.cdiv(num_experts, _EXPERTS_PER_PROGRAM)
     )
     use_pdl = enable_pdl and current_platform().is_nvidia
+    launch = {"launch_pdl": True} if use_pdl else {}
+    block_local = triton.next_power_of_2(num_local_experts)
+    counted = route_bucket > _COUNT_LAUNCH_ROUTES
+    num_slices = triton.cdiv(rows * top_k, _ROUTE_SLICE)
+    slice_counts = None
+    if counted:
+        slice_counts = torch.empty(
+            (num_slices, block_local), dtype=torch.int32, device=topk_ids.device
+        )
+        _route_count_kernel[(num_slices,)](
+            topk_ids,
+            rows * top_k,
+            slice_counts,
+            LOCAL_OFFSET=local_expert_offset,
+            NUM_LOCAL=num_local_experts,
+            BLOCK_LOCAL=block_local,
+            SLICE=_ROUTE_SLICE,
+            ENABLE_PDL=use_pdl,
+            num_warps=4,
+            num_stages=1,
+            **launch,
+        )
     _mxfp8_quantize_routing_kernel[(quant_programs + plan_programs,)](
         source,
         source.stride(0),
@@ -381,7 +477,9 @@ def triton_mxfp8_quantize_routing(
         x_scale,
         topk_ids,
         rows,
-        quant_programs,
+        plan_programs,
+        slice_counts,
+        num_slices,
         routing.total_num_padded_tokens,
         routing.expanded_idx_to_permuted_idx,
         routing.permuted_idx_to_token_idx,
@@ -396,12 +494,14 @@ def triton_mxfp8_quantize_routing(
         NUM_EXPERTS=num_experts,
         LOCAL_OFFSET=local_expert_offset,
         NUM_LOCAL=num_local_experts,
-        BLOCK_LOCAL=triton.next_power_of_2(num_local_experts),
+        BLOCK_LOCAL=block_local,
         TILE=tile,
         # Route tiles need not be powers of two (FlashInfer tunes 192-row ones).
         BLOCK_TILE=triton.next_power_of_2(tile),
         BLOCK_TOKENS=block_tokens,
         BLOCK_ROUTES=min(route_bucket, _ROUTE_PASS),
+        COUNTED=counted,
+        SLICE=_ROUTE_SLICE,
         OWN_ROUTES=triton.next_power_of_2(block_tokens * top_k),
         EXPERTS_PER_PROGRAM=_EXPERTS_PER_PROGRAM,
         # CTAs per expert at one route per row; the kernel loops for experts a row repeats.
@@ -411,6 +511,6 @@ def triton_mxfp8_quantize_routing(
         ENABLE_PDL=use_pdl,
         num_warps=8,
         num_stages=1,
-        **({"launch_pdl": True} if use_pdl else {}),
+        **launch,
     )
     return x_fp8, x_scale
