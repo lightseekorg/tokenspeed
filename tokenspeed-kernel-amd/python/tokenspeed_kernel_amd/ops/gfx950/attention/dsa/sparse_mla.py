@@ -60,6 +60,8 @@ _ONEBLOCK_DECODE_LONG_MANUAL_CONFIG = (8192, 4)
 _ONEBLOCK_DECODE_SHORT_MANUAL_MAX_COLS = 65536
 # Logits crowd a few exponent prefixes, so pass one spreads each bucket over 4 counters.
 _ONEBLOCK_DECODE_HIST_COPIES = 4
+# Prefill keeps the copies in every pass (see _dsa_oneblock_manual_radix_topk_kernel).
+_ONEBLOCK_PREFILL_HIST_COPIES = 4
 # 24-bit threshold buckets this small rank in LDS during emit, skipping a third pass.
 _ONEBLOCK_DECODE_TIE_CAP = 64
 _ONEBLOCK_PREFILL_RADIX_BLOCK_N = 4096
@@ -3487,6 +3489,71 @@ def _histogram_slots(
     return slots
 
 
+# Keys tied at a prefill row's threshold past which its last emit pass takes
+# per-wave output reservations instead of per-key ones.
+_HEAVY_TIE_KEYS = gl.constexpr(4096)
+
+
+@gluon.jit
+def _wave_sums(x):
+    """Per-wave sums ``[W]`` of ``x`` (``[BLOCK_N]`` in ``_vector_layout`` with
+    one repeat, so wave ``w`` holds a contiguous ``BLOCK_N / W`` run)."""
+    W: gl.constexpr = gl.num_warps()
+    return gl.sum(gl.reshape(x, [W, x.shape[0] // W]), axis=1)
+
+
+@gluon.jit
+def _count_zero_score_keys(
+    shared_histogram,
+    keys,
+    match,
+    shift: gl.constexpr,
+    radix_bits: gl.constexpr,
+    HIST_COPIES: gl.constexpr,
+):
+    """Add the matching keys of exactly-zero scores to their buckets with one
+    LDS atomic per wave and key; returns the matching keys left to scatter.
+
+    A relu indexer scores exactly 0 for every key whose head dot products
+    are all non-positive, and a row can hold tens of thousands of them: top-k
+    keys 0x7FFFFFFF (+0.0) and 0x80000000 (-0.0), each in one bucket of every
+    pass, where one atomic per key serializes. Each key is passed as its bit
+    31 and low 31 bits (0x80000000 is past constexpr int32 arithmetic)."""
+    _count_key(
+        shared_histogram, keys, match, 0, 0x7FFFFFFF, shift, radix_bits, HIST_COPIES
+    )
+    _count_key(shared_histogram, keys, match, 1, 0, shift, radix_bits, HIST_COPIES)
+    signed = keys.to(gl.int32, bitcast=True)
+    return match & (signed != 0x7FFFFFFF) & (signed != -0x80000000)
+
+
+@gluon.jit
+def _count_key(
+    shared_histogram,
+    keys,
+    match,
+    key_bit31: gl.constexpr,
+    key_low: gl.constexpr,
+    shift: gl.constexpr,
+    radix_bits: gl.constexpr,
+    HIST_COPIES: gl.constexpr,
+):
+    """Add the matching keys equal to ``key_bit31 << 31 | key_low`` to
+    their bucket with one LDS atomic per wave."""
+    signed_key: gl.constexpr = key_low - key_bit31 * (1 << 31)
+    counts = _wave_sums(
+        (match & (keys.to(gl.int32, bitcast=True) == signed_key)).to(gl.int32)
+    )
+    bucket: gl.constexpr = (key_low >> shift) | (key_bit31 << (31 - shift))
+    slot: gl.constexpr = (bucket & ((1 << radix_bits) - 1)) * HIST_COPIES
+    shared_histogram.atomic_scatter_add(
+        counts,
+        gl.full(counts.shape, slot, gl.int32, layout=counts.type.layout),
+        axis=0,
+        mask=counts > 0,
+    )
+
+
 @gluon.jit
 def _accumulate_oneblock_histogram_tile(
     candidate_logits,
@@ -3502,6 +3569,7 @@ def _accumulate_oneblock_histogram_tile(
     FIRST_PASS: gl.constexpr,
     IS_TAIL: gl.constexpr,
     HIST_COPIES: gl.constexpr = 1,
+    ZERO_KEYS: gl.constexpr = False,
 ):
     _, values, valid = _load_oneblock_tile(
         candidate_logits,
@@ -3517,6 +3585,10 @@ def _accumulate_oneblock_histogram_tile(
         prefix_match = valid
     else:
         prefix_match = valid & ((keys >> (shift + radix_bits)) == prefix)
+    if ZERO_KEYS:
+        prefix_match = _count_zero_score_keys(
+            shared_histogram, keys, prefix_match, shift, radix_bits, HIST_COPIES
+        )
     buckets = (keys >> shift) & ((1 << radix_bits) - 1)
     shared_histogram.atomic_scatter_add(
         gl.full([BLOCK_N], 1, gl.int32, layout=value_layout),
@@ -3540,6 +3612,7 @@ def _accumulate_oneblock_histogram_tile_pair(
     BLOCK_N: gl.constexpr,
     FIRST_PASS: gl.constexpr,
     HIST_COPIES: gl.constexpr = 1,
+    ZERO_KEYS: gl.constexpr = False,
 ):
     _, first_values, first_valid = _load_oneblock_tile(
         candidate_logits,
@@ -3568,6 +3641,13 @@ def _accumulate_oneblock_histogram_tile_pair(
         prefix_shift = shift + radix_bits
         first_match = first_valid & ((first_keys >> prefix_shift) == prefix)
         second_match = second_valid & ((second_keys >> prefix_shift) == prefix)
+    if ZERO_KEYS:
+        first_match = _count_zero_score_keys(
+            shared_histogram, first_keys, first_match, shift, radix_bits, HIST_COPIES
+        )
+        second_match = _count_zero_score_keys(
+            shared_histogram, second_keys, second_match, shift, radix_bits, HIST_COPIES
+        )
     bucket_mask: gl.constexpr = (1 << radix_bits) - 1
     first_buckets = _histogram_slots(
         (first_keys >> shift) & bucket_mask, value_layout, BLOCK_N, HIST_COPIES
@@ -3590,6 +3670,46 @@ def _accumulate_oneblock_histogram_tile_pair(
 
 
 @gluon.jit
+def _wave_reservations(greater_mask, equal_mask, shared_output_counters):
+    """Output places of a tile's keys above (counter 0) and at (counter 1) the
+    threshold prefix: one atomic per wave and counter, ranks within a wave
+    by a scan in position order. A row can hold far more keys tied at the
+    threshold (exactly-zero scores) than places, and one atomic per key
+    serializes on the counter."""
+    W: gl.constexpr = gl.num_warps()
+    BLOCK_N: gl.constexpr = greater_mask.shape[0]
+    PER_WAVE: gl.constexpr = BLOCK_N // W
+    # Both counts of a wave pack into one int32 (a wave holds at most 2**15 keys).
+    gl.static_assert(PER_WAVE < (1 << 15))
+    flags = gl.reshape(
+        greater_mask.to(gl.int32) | (equal_mask.to(gl.int32) << 16), [W, PER_WAVE]
+    )
+    below = gl.cumsum(flags, axis=1) - flags
+    totals = gl.sum(flags, axis=1)
+    greater_base = shared_output_counters.atomic_scatter_add(
+        totals & 0xFFFF,
+        gl.zeros_like(totals),
+        axis=0,
+        mask=(totals & 0xFFFF) > 0,
+    )
+    equal_base = shared_output_counters.atomic_scatter_add(
+        totals >> 16,
+        gl.full(totals.shape, 1, gl.int32, layout=totals.type.layout),
+        axis=0,
+        mask=(totals >> 16) > 0,
+    )
+    layout: gl.constexpr = greater_mask.type.layout
+    greater_position = gl.convert_layout(
+        gl.reshape(gl.expand_dims(greater_base, 1) + (below & 0xFFFF), [BLOCK_N]),
+        layout,
+    )
+    equal_rank = gl.convert_layout(
+        gl.reshape(gl.expand_dims(equal_base, 1) + (below >> 16), [BLOCK_N]), layout
+    )
+    return greater_position, equal_rank
+
+
+@gluon.jit
 def _emit_oneblock_topk_tile(
     candidate_logits,
     tile_start,
@@ -3607,6 +3727,7 @@ def _emit_oneblock_topk_tile(
     BLOCK_N: gl.constexpr,
     PREFIX_SHIFT: gl.constexpr,
     IS_TAIL: gl.constexpr,
+    WAVE_RESERVATIONS: gl.constexpr = False,
 ):
     offsets, values, valid = _load_oneblock_tile(
         candidate_logits,
@@ -3621,16 +3742,21 @@ def _emit_oneblock_topk_tile(
     compared_keys = keys if PREFIX_SHIFT == 0 else keys >> PREFIX_SHIFT
     greater_mask = valid & (compared_keys < prefix)
     equal_mask = valid & (compared_keys == prefix)
-    reservation_mask = greater_mask | equal_mask
-    reservation_counter = gl.where(greater_mask, 0, 1).to(gl.int32)
-    reservation = shared_output_counters.atomic_scatter_add(
-        gl.full([BLOCK_N], 1, gl.int32, layout=value_layout),
-        reservation_counter,
-        axis=0,
-        mask=reservation_mask,
-    )
-    greater_position = reservation
-    equal_rank = reservation
+    if WAVE_RESERVATIONS:
+        greater_position, equal_rank = _wave_reservations(
+            greater_mask, equal_mask, shared_output_counters
+        )
+    else:
+        reservation_mask = greater_mask | equal_mask
+        reservation_counter = gl.where(greater_mask, 0, 1).to(gl.int32)
+        reservation = shared_output_counters.atomic_scatter_add(
+            gl.full([BLOCK_N], 1, gl.int32, layout=value_layout),
+            reservation_counter,
+            axis=0,
+            mask=reservation_mask,
+        )
+        greater_position = reservation
+        equal_rank = reservation
     equal_position = count_greater + equal_rank
     greater_write = greater_mask
     equal_write = equal_mask & (equal_rank < remaining)
@@ -3646,6 +3772,67 @@ def _emit_oneblock_topk_tile(
         logical_offsets,
         mask=equal_write,
     )
+
+
+@gluon.jit
+def _emit_oneblock_topk_row(
+    candidate_logits,
+    candidate_len,
+    vector_end,
+    candidate_start,
+    prefix,
+    count_greater,
+    remaining,
+    shared_output_counters,
+    out,
+    row,
+    out_stride: gl.constexpr,
+    value_layout: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    WAVE_RESERVATIONS: gl.constexpr,
+):
+    """The emit pass of a row whose 32-bit threshold key is ``prefix``."""
+    full_end = candidate_len & -BLOCK_N
+    for tile_start in range(0, full_end, BLOCK_N):
+        _emit_oneblock_topk_tile(
+            candidate_logits,
+            tile_start,
+            candidate_len,
+            vector_end,
+            candidate_start,
+            prefix,
+            count_greater,
+            remaining,
+            shared_output_counters,
+            out,
+            row,
+            out_stride,
+            value_layout,
+            BLOCK_N,
+            0,
+            False,
+            WAVE_RESERVATIONS,
+        )
+    if full_end < candidate_len:
+        _emit_oneblock_topk_tile(
+            candidate_logits,
+            full_end,
+            candidate_len,
+            vector_end,
+            candidate_start,
+            prefix,
+            count_greater,
+            remaining,
+            shared_output_counters,
+            out,
+            row,
+            out_stride,
+            value_layout,
+            BLOCK_N,
+            0,
+            True,
+            WAVE_RESERVATIONS,
+        )
 
 
 @gluon.jit
@@ -4068,10 +4255,16 @@ def _dsa_oneblock_manual_radix_topk_kernel(
             radix_bits = RADIX2_BITS
             shift = 0
 
-        # Later passes see one bucket's spread-out digits; only pass one needs copies.
-        pass_copies = HIST_COPIES if pass_index == 0 else 1
+        # Decode's later passes see one bucket's spread-out digits, so only
+        # its pass one needs copies. A prefill row can hold tens of thousands
+        # of equal keys (exactly-zero relu scores), whose digits crowd one
+        # bucket in every pass.
+        pass_copies = HIST_COPIES if pass_index == 0 or not IS_DECODE else 1
         if pass_index != 0:
-            shared_histogram.slice(0, MAX_BUCKETS).store(histogram_zeros)
+            if pass_copies == 1:
+                shared_histogram.slice(0, MAX_BUCKETS).store(histogram_zeros)
+            else:
+                shared_histogram.store(slot_zeros)
 
         full_end = candidate_len & -BLOCK_N
         if USE_COMPACT_FINAL and pass_index == 2:
@@ -4441,11 +4634,15 @@ def _dsa_oneblock_manual_radix_topk_kernel(
                     )
             return
 
-    full_end = candidate_len & -BLOCK_N
-    for tile_start in range(0, full_end, BLOCK_N):
-        _emit_oneblock_topk_tile(
+    # More keys equal to the threshold than places: their per-key output
+    # reservations would serialize on one LDS counter (see _wave_reservations).
+    heavy_ties = False
+    if not IS_DECODE:
+        tied = gl.sum(gl.where(bucket_offsets == selected_bucket, counts, 0), axis=0)
+        heavy_ties = tied > _HEAVY_TIE_KEYS
+    if heavy_ties:
+        _emit_oneblock_topk_row(
             candidate_logits,
-            tile_start,
             candidate_len,
             vector_end,
             candidate_start,
@@ -4458,27 +4655,24 @@ def _dsa_oneblock_manual_radix_topk_kernel(
             out_stride,
             value_layout,
             BLOCK_N,
-            0,
-            False,
-        )
-    if full_end < candidate_len:
-        _emit_oneblock_topk_tile(
-            candidate_logits,
-            full_end,
-            candidate_len,
-            vector_end,
-            candidate_start,
-            prefix,
-            count_greater,
-            tie_places,
-            shared_output_counters,
-            out,
-            row,
-            out_stride,
-            value_layout,
-            BLOCK_N,
-            0,
             True,
+        )
+    else:
+        _emit_oneblock_topk_row(
+            candidate_logits,
+            candidate_len,
+            vector_end,
+            candidate_start,
+            prefix,
+            count_greater,
+            tie_places,
+            shared_output_counters,
+            out,
+            row,
+            out_stride,
+            value_layout,
+            BLOCK_N,
+            False,
         )
 
     if IS_DECODE and not EMIT_POSITIONS:
@@ -4889,6 +5083,7 @@ def _dsa_sampled_topk_kernel(
                 BLOCK_N,
                 pass_index == 0,
                 False,
+                ZERO_KEYS=True,
             )
         if full_end < candidate_len:
             _accumulate_oneblock_histogram_tile(
@@ -4904,6 +5099,7 @@ def _dsa_sampled_topk_kernel(
                 BLOCK_N,
                 pass_index == 0,
                 True,
+                ZERO_KEYS=True,
             )
         counts = histogram.load(histogram_layout)
         bucket, before = _select_radix_bucket(counts, buckets, remaining)
@@ -4932,6 +5128,7 @@ def _dsa_sampled_topk_kernel(
             BLOCK_N,
             0,
             False,
+            WAVE_RESERVATIONS=True,
         )
     if full_end < candidate_len:
         _emit_oneblock_topk_tile(
@@ -4951,6 +5148,7 @@ def _dsa_sampled_topk_kernel(
             BLOCK_N,
             0,
             True,
+            WAVE_RESERVATIONS=True,
         )
     if FLASHINFER_TIES:
         if tied > remaining:
@@ -5648,9 +5846,13 @@ def _dsa_oneblock_topk_indices(
         USE_COMPACT_FINAL=plan.use_compact_final,
         ALIGNED_ROWS=aligned_rows,
         HIST_COPIES=(
-            _ONEBLOCK_DECODE_HIST_COPIES
-            if is_decode and not plan.use_compact_final
-            else 1
+            1
+            if plan.use_compact_final
+            else (
+                _ONEBLOCK_DECODE_HIST_COPIES
+                if is_decode
+                else _ONEBLOCK_PREFILL_HIST_COPIES
+            )
         ),
         TIE_CAP=(
             _ONEBLOCK_DECODE_TIE_CAP if is_decode and not plan.use_compact_final else 0

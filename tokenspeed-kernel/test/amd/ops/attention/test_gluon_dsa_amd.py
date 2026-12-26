@@ -1036,6 +1036,50 @@ def test_dsa_prefill_sampled_topk_falls_back_when_the_sample_misjudges_the_row(
     _check_prefill_topk_selection(logits, row_starts, row_ends, out, lens_out, topk)
 
 
+@pytest.mark.skipif(not is_cdna4(), reason="the prefill radix top-k plans are gfx950's")
+@pytest.mark.parametrize("cols", (40960, 98304), ids=("one_block", "sampled"))
+@pytest.mark.parametrize("positive", (0, 300, 1900, 2600))
+def test_dsa_prefill_topk_selects_among_exactly_zero_scores(
+    cols: int, positive: int
+) -> None:
+    # A relu indexer scores exactly 0 wherever every head's dot product is
+    # non-positive: rows of mostly +0.0 (some -0.0, a few negative) with
+    # fewer or a few more positive scores than topk. The places past a row's
+    # positive keys go to zeros, any of them; the per-wave counts and
+    # reservations of such rows must keep the selection exact.
+    topk = 2048
+    rows = 6
+    gen = _generator("cuda", cols + positive)
+    logits = torch.zeros((rows, cols), device="cuda")
+    logits[1::2] = -0.0
+    columns = torch.argsort(
+        torch.rand((rows, cols), device="cuda", generator=gen), dim=1
+    )
+    values = torch.rand((rows, positive), device="cuda", generator=gen) + 0.5
+    logits.scatter_(1, columns[:, :positive], values)
+    negative = columns[:, positive : positive + 500]
+    logits.scatter_(
+        1, negative, -torch.rand(negative.shape, device="cuda", generator=gen)
+    )
+    logits[2::3, cols // 2 :: 3] = -0.0
+    row_starts = torch.tensor([0, 7, 0, 100, 3, 0], device="cuda", dtype=torch.int32)
+    row_ends = torch.full((rows,), cols, device="cuda", dtype=torch.int32) - row_starts
+    out = torch.empty((rows, topk), device="cuda", dtype=torch.int32)
+    lens_out = torch.empty((rows,), device="cuda", dtype=torch.int32)
+
+    dsa_topk_backend._dsa_topk_indices(
+        logits,
+        row_starts,
+        row_ends,
+        topk=topk,
+        out=out,
+        lens_out=lens_out,
+        emit_positions=True,
+    )
+
+    _check_prefill_topk_selection(logits, row_starts, row_ends, out, lens_out, topk)
+
+
 @pytest.mark.skipif(not is_cdna4(), reason="the sampled prefill top-k is gfx950's")
 def test_dsa_prefill_topk_warmup_covers_the_sampled_kernel() -> None:
     # Startup warms from one narrow batch; wide batches with fewer and more
