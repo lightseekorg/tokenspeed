@@ -2349,7 +2349,7 @@ _IRIS_MOE_ROW_SHARD_MIN_TOKENS = 40
 _IRIS_WORD_MAX_ROWS = 1024
 # Through this many rows a replicated residual takes the Lamport reduce and gather
 # tail; the Iris K3 fused decode row limit.
-_IRIS_MOE_GATHER_TAIL_MAX_TOKENS = 192
+_IRIS_MOE_GATHER_TAIL_MAX_TOKENS = 288
 # Below this, row-sharded router/latent projection idles CUs and loses (8x MI350X).
 _IRIS_MOE_ROW_INPUT_MIN_TOKENS = 4096
 

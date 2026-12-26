@@ -91,8 +91,9 @@ _OWNED_JUNCTION_MIN_TOKENS = 512
 
 _IRIS_MAX_TOKENS = 16384
 _IRIS_ATTN_PRODUCER_DIRECT_MIN_TOKENS = 16
-# Stays above the Iris K3 fused decode rows: a sharded prefix turns off the
-# replicated mix and gather tail.
+# Sits inside the Iris K3 fused decode window (288 rows): from here, row counts
+# that are a multiple of 8 take a sharded prefix, which turns off the replicated
+# mix and gather tail. The sharded tail is as fast at 200 rows and faster at 240.
 _IRIS_ATTN_SHARDED_PREFIX_MIN_TOKENS = 200
 
 # Widest reduce this instance is built for; it becomes the collective's max_m.
