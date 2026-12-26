@@ -155,6 +155,28 @@ def owned_row_share(rows: int, ranks: int, rank: int) -> tuple[int, int]:
     return rank * base + min(rank, extra), base + int(rank < extra)
 
 
+def _kernel_support_error(ranks: int, hidden_size: int, max_rows: int) -> str | None:
+    """Why this rank cannot run the four-rank junction kernel, or None."""
+    import torch.distributed._symmetric_memory as symm_mem
+
+    if ranks != 4:
+        return f"the AttnRes junction reduces over 4 or 8 ranks, not {ranks}"
+    if type(max_rows) is not int or max_rows <= 0:
+        return "AttnRes junction capacity must be positive"
+    if hidden_size != 7168:
+        return "the AttnRes junction is built for H7168"
+    if not torch.cuda.is_available():
+        return "CUDA is unavailable"
+    device = torch.device("cuda", torch.cuda.current_device())
+    if torch.cuda.get_device_capability(device)[0] != 10:
+        return "the AttnRes junction requires SM10x"
+    from flashinfer.comm.mnnvl import is_multicast_supported
+
+    if symm_mem.get_backend(device) is None or not is_multicast_supported(device.index):
+        return "NVLink multicast symmetric memory is unavailable"
+    return None
+
+
 class AttnResJunction:
     """Lamport mailboxes for one launch of a TP4 or TP8 all-reduce and the AttnRes mix after it.
 
@@ -187,42 +209,26 @@ class AttnResJunction:
 
         Eight ranks take the plain BT all-reduce's probe, whose bits the
         junction keeps; four ranks, where that all-reduce has no presets, take
-        what the kernel itself needs, and the group's multicast reach from the
-        fabric map gathered at distributed initialization. Callers vote on the
-        answer across the group before constructing.
+        what the kernel itself needs. Both then take the group's multicast
+        reach from the fabric map gathered at distributed initialization.
+        Callers vote on the answer across the group before constructing.
         """
-        import torch.distributed._symmetric_memory as symm_mem
+        from tokenspeed_kernel.ops.communication.fabric import multicast_reachable
         from tokenspeed_kernel.thirdparty.flashinfer.plain_all_reduce import (
             plain_all_reduce_support_error,
         )
 
         ranks = group.size()
         if ranks == cls.RANKS:
-            return plain_all_reduce_support_error(
+            error = plain_all_reduce_support_error(
                 group, hidden_size, max_rows, torch.bfloat16
             )
-        if ranks != 4:
-            return f"the AttnRes junction reduces over 4 or 8 ranks, not {ranks}"
-        if type(max_rows) is not int or max_rows <= 0:
-            return "AttnRes junction capacity must be positive"
-        if hidden_size != 7168:
-            return "the AttnRes junction is built for H7168"
-        if not torch.cuda.is_available():
-            return "CUDA is unavailable"
-        device = torch.device("cuda", torch.cuda.current_device())
-        if torch.cuda.get_device_capability(device)[0] != 10:
-            return "the AttnRes junction requires SM10x"
-        from flashinfer.comm.mnnvl import is_multicast_supported
-        from tokenspeed_kernel.ops.communication.fabric import multicast_reachable
-
-        if symm_mem.get_backend(device) is None or not is_multicast_supported(
-            device.index
-        ):
-            return "NVLink multicast symmetric memory is unavailable"
+        else:
+            error = _kernel_support_error(ranks, hidden_size, max_rows)
         # Every rank's own multicast check can pass on a group split across hosts with no shared fabric.
-        if not multicast_reachable(group):
+        if error is None and not multicast_reachable(group):
             return "NVLink multicast does not reach every rank of the group"
-        return None
+        return error
 
     def __init__(self, group: dist.ProcessGroup, max_rows: int, hidden_size: int):
         import torch.distributed._symmetric_memory as symm_mem

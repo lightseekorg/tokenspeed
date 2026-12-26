@@ -1046,6 +1046,27 @@ def test_the_moe_takes_the_junction_on_eight_ranks_of_the_attention_group(
 
 
 @pytest.mark.parametrize("ranks", [4, 8])
+def test_the_junction_probe_refuses_a_group_multicast_does_not_reach(
+    monkeypatch, ranks
+):
+    """Every rank's own probe can pass on a group split across hosts with no shared fabric."""
+    from tokenspeed_kernel.ops.communication import fabric
+    from tokenspeed_kernel.thirdparty.cuda import attn_res
+    from tokenspeed_kernel.thirdparty.flashinfer import plain_all_reduce
+
+    # Each rank's local probes pass; only the group's reach decides.
+    monkeypatch.setattr(
+        plain_all_reduce, "plain_all_reduce_support_error", lambda *args: None
+    )
+    monkeypatch.setattr(attn_res, "_kernel_support_error", lambda *args: None)
+    group = SimpleNamespace(size=lambda: ranks)
+    for reachable in (True, False):
+        monkeypatch.setattr(fabric, "multicast_reachable", lambda _: reachable)
+        error = attn_res.AttnResJunction.support_error(group, 7168, 1024)
+        assert (error is None) is reachable
+
+
+@pytest.mark.parametrize("ranks", [4, 8])
 def test_owned_rows_start_at_the_same_rows_per_rank(monkeypatch, ranks):
     """Owned-row junctions serve from 64 rows a rank: 512 rows over eight ranks, 256 over four."""
     from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm
