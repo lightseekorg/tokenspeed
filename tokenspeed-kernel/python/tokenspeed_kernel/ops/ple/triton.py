@@ -44,8 +44,12 @@ kernels stay CUDA-graph friendly.
 
 from __future__ import annotations
 
+import torch
 from tokenspeed_kernel._triton import tl, triton
-from tokenspeed_kernel.warmup import register_triton_warmup
+from tokenspeed_kernel.platform import CapabilityRequirement
+from tokenspeed_kernel.registry import Priority, register_kernel
+from tokenspeed_kernel.signature import format_signatures
+from tokenspeed_kernel.warmup import kernel_launcher, register_triton_warmup
 
 
 @triton.jit(
@@ -277,27 +281,39 @@ def _ple_host_gather_rows(
     SORTED: tl.constexpr,
     SHARD_ROWS: tl.constexpr = 0,
 ):
-    """Gather a tile of n-gram rows straight out of pinned host memory.
+    """Gather a tile of n-gram rows from device or mapped host storage.
 
-    ``table_address`` is the host allocation's base address, not a device
-    tensor: under unified addressing a page-locked host pointer is a valid
-    device address, so the load below is a PCIe/C2C read issued by the GPU
-    itself. Rows outside this rank's shard emit zeros, matching the masked
-    lookup that :class:`VocabParallelEmbedding` performs before its all-reduce.
+    ``table_address`` is the table's base address as an integer, or with
+    ``SHARD_ROWS`` a pointer to one such address per shard. It is either a
+    device tensor's address or a page-locked host allocation's: under
+    unified addressing a page-locked host pointer is a valid device
+    address, so the load below is then a PCIe/C2C read issued by the GPU
+    itself.
 
-    The dequant scale mirrors how the table was quantized, independent of
-    offloading. An offline FP8 checkpoint publishes one whole-table factor, so
-    ``ROW_SCALE`` is false and the scalar ``scale_value`` is used. A
-    compute-dtype checkpoint is quantized online, one row at a time, so
-    ``ROW_SCALE`` is true and each row's factor is read from ``scale_ptr`` at
-    its local id (folded row-0 for shard-masked rows is harmless: the output
-    is zeroed anyway). Either factor commutes with the all-reduce, so applying
-    it here -- before the reduce -- stays correct under tensor parallelism.
+    A complete FP8 device table (``vocab_start is None``) clamps IDs to its
+    padded bounds, including during graph warmup. Shards and host tables
+    emit zeros for rows outside their logical range, matching the masked
+    lookup that :class:`VocabParallelEmbedding` performs before its
+    all-reduce.
+
+    The dequant scale mirrors how the table was quantized. An offline FP8
+    checkpoint publishes one whole-table factor, so ``ROW_SCALE`` is false
+    and the scalar ``scale_value`` is used. A table quantized online, one
+    row at a time, has ``ROW_SCALE`` true and each row's factor is read
+    from ``scale_ptr`` at its local id. A masked row reads the factor of
+    local row 0, which is harmless because its output is zero. Either
+    factor commutes with the all-reduce, so scaling here, before the
+    caller combines shard contributions, stays correct under tensor
+    parallelism.
     """
 
     global_id = tl.load(ids_ptr + row, mask=row < rows, other=0).to(tl.int64)
-    in_range = (row < rows) & (global_id >= vocab_start) & (global_id < vocab_end)
-    local_id = tl.where(in_range, global_id - vocab_start, 0)
+    if vocab_start is None:
+        in_range = row < rows
+        local_id = tl.minimum(tl.maximum(global_id, 0), vocab_end - 1)
+    else:
+        in_range = (row < rows) & (global_id >= vocab_start) & (global_id < vocab_end)
+        local_id = tl.where(in_range, global_id - vocab_start, 0)
     if SHARD_ROWS:
         owner = local_id // SHARD_ROWS
         local_id = local_id % SHARD_ROWS
@@ -354,7 +370,7 @@ def _ple_host_gather_kernel(
     BLOCK_R: tl.constexpr,
     SHARD_ROWS: tl.constexpr = 0,
 ):
-    """Gather ``rows`` n-gram ids straight out of pinned host memory.
+    """Gather ``rows`` n-gram IDs from device or mapped host storage.
 
     Each program gathers one ``BLOCK_R``-row tile into ``out_ptr`` through
     :func:`_ple_host_gather_rows`, whose docstring covers the unified
@@ -381,6 +397,70 @@ def _ple_host_gather_kernel(
         False,
         SHARD_ROWS,
     )
+
+
+# (BLOCK_R, num_warps) row tiles of _ple_host_gather_kernel, one warp per row.
+# Short decode gathers launch one single-warp program per row; from
+# _GATHER_TILE_MIN_ROWS rows on, four-row tiles cut the program count of
+# prefill gathers.
+_GATHER_ROW_TILE = (1, 1)
+_GATHER_PREFILL_TILE = (4, 4)
+_GATHER_TILE_MIN_ROWS = 256
+
+
+def _gather_tile(rows: int) -> tuple[int, int]:
+    """Return the ``(BLOCK_R, num_warps)`` tile for a ``rows``-row gather.
+
+    The choice depends only on the host-known row count, so launchers can
+    make it inside CUDA-graph capture, and warmup prepares both tiles.
+    """
+    if rows >= _GATHER_TILE_MIN_ROWS:
+        return _GATHER_PREFILL_TILE
+    return _GATHER_ROW_TILE
+
+
+register_triton_warmup(
+    _ple_host_gather_kernel,
+    variants=tuple(
+        {"BLOCK_R": (block_rows,), "num_warps": (num_warps,)}
+        for block_rows, num_warps in (_GATHER_ROW_TILE, _GATHER_PREFILL_TILE)
+    ),
+)
+
+
+@register_kernel(
+    "ple",
+    "device_gather",
+    name="triton_ple_device_gather",
+    solution="triton",
+    signatures=format_signatures("table", "dense", {torch.float8_e4m3fn}),
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    priority=Priority.PORTABLE,
+)
+def triton_ple_device_gather(table, ids, out, scale, shard_range):
+    rows = ids.numel()
+    if rows:
+        start, end = (None, table.shape[0]) if shard_range is None else shard_range
+        head_dim = table.shape[1]
+        block_rows, num_warps = _gather_tile(rows)
+        kernel_launcher(_ple_host_gather_kernel, (triton.cdiv(rows, block_rows),))(
+            table,
+            ids,
+            scale,
+            out,
+            out,
+            head_dim,
+            start,
+            end,
+            rows,
+            IS_FP8=True,
+            HAS_SCALE=True,
+            ROW_SCALE=False,
+            BLOCK_D=triton.next_power_of_2(head_dim),
+            BLOCK_R=block_rows,
+            num_warps=num_warps,
+        )
+    return out
 
 
 @triton.jit(do_not_specialize=["rows", "grid"])

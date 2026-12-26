@@ -509,3 +509,82 @@ def test_device_table_scale_dequantizes_the_device_lookup():
     weight = lookup.ngram_embedding.weight.data
     expected = (weight[ids].float() * lookup.device_table_scale).bfloat16()
     assert torch.equal(lookup.gather_device(ids), expected.flatten(-2))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+@pytest.mark.parametrize("tp_size", [1, 2])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_device_fp8_lookup_replays_padded_and_sharded_ids(tp_size, dtype):
+    lookup = ple_lookup.PLELookup(
+        _mapping_class()(rank=tp_size - 1, world_size=tp_size),
+        vocab_size=101,
+        ngram_heads=2,
+        head_dim=7,
+        storage_dtype=torch.float8_e4m3fn,
+        output_dtype=dtype,
+        offload=False,
+        table_layout="global_sharded",
+        enable_hot_cache=False,
+        prefix="",
+    ).cuda()
+    weight = lookup.ngram_embedding.weight
+    # Give vocabulary padding distinct values so masking and clamping differ.
+    weight.copy_(torch.linspace(-31.0, 23.0, weight.numel()).view_as(weight))
+    scale = 0.1234567
+    lookup.load_scale(torch.tensor(scale))
+    ids = torch.tensor([[-1, 0], [63, 64], [100, 101], [127, 128]], device="cuda")
+
+    def check(actual):
+        raw = lookup.ngram_embedding(ids, reduce_results=False)
+        expected = (raw.float() * scale).to(dtype).flatten(-2)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+    assert lookup.gather_device(ids[:0]).shape == (0, 14)
+    check(lookup.gather_device(ids))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = lookup.gather_device(ids)
+    ids.add_(1)
+    graph.replay()
+    check(actual)
+
+
+def _fp8_lookup(mapping):
+    return ple_lookup.PLELookup(
+        mapping,
+        vocab_size=8,
+        ngram_heads=2,
+        head_dim=4,
+        storage_dtype=torch.float8_e4m3fn,
+        output_dtype=torch.bfloat16,
+        offload=False,
+        table_layout="global_sharded",
+        enable_hot_cache=False,
+        prefix="",
+    )
+
+
+def test_fp8_table_off_the_gpu_uses_the_module_lookup():
+    lookup = _fp8_lookup(_mapping_class()(rank=0, world_size=1))
+    table = torch.linspace(-3.0, 5.0, 32).reshape(8, 4).bfloat16()
+    lookup.load_shard(table, 0, 1, prescanned=False)
+    ids = torch.tensor([[1, 6], [7, 0]])
+    weight = lookup.ngram_embedding.weight.data
+    expected = (weight[ids].float() * lookup.device_table_scale).bfloat16()
+    torch.testing.assert_close(
+        lookup.gather_device(ids), expected.flatten(-2), atol=0, rtol=0
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+@pytest.mark.parametrize("layout", ["noncontiguous", "extra-head", "flat"])
+def test_device_fp8_lookup_rejects_ids_that_start_would_reject(layout):
+    # start() never passes these IDs; the fused lookup must fail on them
+    # rather than fall back to the module lookup.
+    lookup = _fp8_lookup(_mapping_class()(rank=0, world_size=1)).cuda()
+    shape = {"noncontiguous": (3, 4), "extra-head": (3, 3), "flat": (6,)}[layout]
+    ids = torch.zeros(shape, dtype=torch.int64, device="cuda")
+    if layout == "noncontiguous":
+        ids = ids[:, ::2]
+    with pytest.raises(ValueError):
+        lookup.gather_device(ids)

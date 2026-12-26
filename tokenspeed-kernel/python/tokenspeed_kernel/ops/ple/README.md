@@ -1,7 +1,13 @@
 # PLE kernels
 
-These kernels implement the host embedding cache and fused convolution state
-updates.
+These kernels implement embedding lookups and fused convolution state updates.
+
+## Device embedding lookup
+
+For a contiguous FP8 E4M3FN table, one kernel gathers rows, multiplies by
+the table scale in FP32 and rounds to the lookup dtype. A complete table
+clamps IDs to its padded bounds. A shard writes zeros for IDs outside its
+logical range. The caller still combines shard contributions.
 
 ## Host embedding cache
 
