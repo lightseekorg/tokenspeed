@@ -145,6 +145,16 @@ def attn_res_fwd_plan(
     )
 
 
+def owned_row_share(rows: int, ranks: int, rank: int) -> tuple[int, int]:
+    """The first row and the count of the consecutive rows ``rank`` owns of ``rows`` over ``ranks``.
+
+    The runtime's ``scatter_count`` split: the first ``rows % ranks`` ranks
+    own one row more.
+    """
+    base, extra = divmod(rows, ranks)
+    return rank * base + min(rank, extra), base + int(rank < extra)
+
+
 class AttnResJunction:
     """Lamport mailboxes for one launch of a TP4 or TP8 all-reduce and the AttnRes mix after it.
 
@@ -164,7 +174,7 @@ class AttnResJunction:
         hidden_size: Row width; the kernel is built for 7168.
     """
 
-    # The owned-row variants' rank count; the junction itself reduces over 4 or 8.
+    # The column blocks' rank count: mix_owned's scatter splits H over 8 ranks.
     RANKS = 8
     # Source counts (snapshots plus the residual) attn_res_junction is instantiated for.
     MAX_SOURCES = 12
@@ -344,16 +354,9 @@ class AttnResJunction:
         )
         return output
 
-    def _require_owned_ranks(self) -> None:
-        if self.ranks != self.RANKS:
-            raise ValueError("the owned-row junctions reduce over 8 ranks")
-
-    @classmethod
-    def owned_rows(cls, rows: int, rank: int) -> tuple[int, int]:
+    def owned_rows(self, rows: int, rank: int) -> tuple[int, int]:
         """The first row and the count of the consecutive rows ``rank`` owns in :meth:`mix_owned`."""
-        share = -(-rows // cls.RANKS)
-        first = min(rank * share, rows)
-        return first, min(share, rows - first)
+        return owned_row_share(rows, self.ranks, rank)
 
     def mix_owned(
         self,
@@ -381,7 +384,8 @@ class AttnResJunction:
             returns, but with ``-0.0`` as ``+0.0``: a view of ``mixed`` that
             the next call overwrites.
         """
-        self._require_owned_ranks()
+        if scatter_columns and self.ranks != self.RANKS:
+            raise ValueError("the column blocks split H over 8 ranks")
         output = self.mixed[: partial.shape[0]]
         _load_attn_res_module().attn_res_junction_owned(
             partial,
@@ -420,15 +424,76 @@ class AttnResJunction:
         Returns:
             BF16 ``[rows, H]``, with ``-0.0`` as ``+0.0``.
         """
-        self._require_owned_ranks()
         output = owned.new_empty(rows, owned.shape[1])
         _load_attn_res_module().attn_res_owned_gather(
             owned.contiguous(),
             self.gather[2 + parity],
             self.gather_multicast[2 + parity],
             self.rank,
+            self.ranks,
             int(rows),
             output,
+            pdl_enabled(),
+        )
+        return output
+
+    def mix_owned_sum(
+        self,
+        prefix: torch.Tensor,
+        projected: torch.Tensor,
+        shared: torch.Tensor,
+        parity: int,
+        layer_residual: torch.Tensor,
+        rows: int,
+        block_residual: torch.Tensor,
+        num_blocks: int,
+        res_weight: torch.Tensor,
+        rms_weight: torch.Tensor,
+        out_norm_weight: torch.Tensor,
+        rms_eps: float,
+    ) -> torch.Tensor:
+        """:meth:`mix_owned` of rows this rank already holds summed: no reduce stage.
+
+        This rank's residual rows are ``prefix + projected + shared`` (FP32
+        left to right, rounded once, as ``add3``), mixed as
+        :func:`attn_res_fwd_packed` mixes them without a delta, and every
+        rank collects every mixed row.
+
+        Args:
+            prefix, projected, shared: BF16 ``[count, H]``, this rank's
+                :meth:`owned_rows` of ``rows``.
+            parity: 0 or 1, the mailbox parity :meth:`mix_owned` alternates with.
+            layer_residual: BF16 ``[count, H]`` that receives the residual
+                rows; it may be ``prefix``.
+            rows: Rows of the whole tensor, at most ``max_rows``.
+            block_residual: Block-major ``[blocks, rows, H]`` snapshots, read
+                at this rank's rows.
+            num_blocks: Number of leading snapshots to mix.
+            res_weight, rms_weight, out_norm_weight: The mix's weights.
+            rms_eps: Epsilon of both RMS normalizations.
+
+        Returns:
+            BF16 ``[rows, H]`` normed mix of every row, with ``-0.0`` as
+            ``+0.0``: a view of ``mixed`` that the next call overwrites.
+        """
+        output = self.mixed[:rows]
+        _load_attn_res_module().attn_res_owned_mix(
+            prefix,
+            projected,
+            shared,
+            self.gather[parity],
+            self.gather_multicast[parity],
+            self.rank,
+            self.ranks,
+            int(rows),
+            layer_residual,
+            block_residual,
+            res_weight,
+            rms_weight,
+            out_norm_weight,
+            output,
+            int(num_blocks),
+            float(rms_eps),
             pdl_enabled(),
         )
         return output

@@ -1038,6 +1038,36 @@ def test_the_moe_takes_the_junction_on_eight_ranks_of_the_attention_group(
     assert moe_shares_attnres_junction(Mapping(rank=0, **layout)) is shares
 
 
+@pytest.mark.parametrize("ranks", [4, 8])
+@pytest.mark.parametrize("padded", [True, False])
+def test_the_junction_owns_the_rows_scatter_count_gives_each_rank(ranks, padded):
+    """Owned-row junctions and the attention-DP MoE split a forward's rows alike, at every decode bucket."""
+    from tokenspeed_kernel.thirdparty.cuda.attn_res import owned_row_share
+
+    from tokenspeed.runtime.execution.forward_step import (
+        DecodeLadderArgs,
+        get_batch_sizes_to_capture,
+    )
+    from tokenspeed.runtime.execution.query_shard import scatter_count
+
+    ladder = get_batch_sizes_to_capture(
+        DecodeLadderArgs(
+            cudagraph_capture_sizes=None,
+            max_num_seqs=512,
+            data_parallel_size=2,
+            disable_cuda_graph_padding=not padded,
+            max_cudagraph_capture_size=512,
+        )
+    )
+    widths = (1, 4, 8)
+    # Odd counts no bucket pads to, as an eager forward takes them.
+    for rows in sorted({b * w for b in ladder for w in widths} | {37, 1021}):
+        first = 0
+        for rank, count in enumerate(scatter_count(rows, ranks)):
+            assert owned_row_share(rows, ranks, rank) == (first, count), (rows, rank)
+            first += count
+
+
 def _recording_row_junction(rank):
     """An AttnResRowJunction with the real ``serves`` and split that records its launches."""
     from tokenspeed_kernel.thirdparty.cuda.attn_res import AttnResRowJunction
@@ -1170,7 +1200,7 @@ def _recording_owned_junction(rank):
 
     class RecordingOwnedJunction(AttnResJunction):
         def __init__(self):
-            self.hidden_size, self.max_rows, self.rank = 7168, 1024, rank
+            self.hidden_size, self.max_rows, self.rank, self.ranks = 7168, 1024, rank, 8
             self.min_rows = -(-PLAIN_ALL_REDUCE_MIN_BYTES // (2 * 7168))
             self.residual = torch.empty((128, 7168), dtype=torch.bfloat16)
             self.calls = []
