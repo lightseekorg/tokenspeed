@@ -195,7 +195,7 @@ def pack_layer(
         post: BF16 post-expert projection ``[8192, 4096]``.
 
     Raises:
-        ValueError: A tensor has an unexpected shape or dtype.
+        ValueError: A tensor has an unexpected shape, dtype or layout.
     """
     if not 0 <= rank < WORLD:
         raise ValueError(f"rank {rank} is not in a group of {WORLD}")
@@ -224,6 +224,13 @@ def pack_layer(
         errors.append(
             f"experts: expected {EXPERTS} experts, got {w13.shape[0]} and {w2.shape[0]}"
         )
+    # ex2 reads the w2 scales as 4-byte words of the swizzled layout
+    # (swizzle_cdna4_mxfp4_scale): its byte axis is contiguous, and every
+    # expert and column block starts on a word.
+    if w2s.stride(1) != 1 or any(
+        n % 4 for n in (w2s.data_ptr(), w2s.stride(0), w2s.stride(2))
+    ):
+        errors.append("experts: w2 scales are not word-aligned swizzled scales")
     # The expert stages read these with buffer loads, whose byte offset (the
     # expert's offset plus the in-expert one) is 32-bit: every byte of each
     # tensor must lie below 2^31.

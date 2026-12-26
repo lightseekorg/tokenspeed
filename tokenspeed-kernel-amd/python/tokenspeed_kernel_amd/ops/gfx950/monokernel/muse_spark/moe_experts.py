@@ -2794,7 +2794,6 @@ def ex2_issue(
     w2s,
     stride_we,
     stride_se,
-    stride_slin,
     stride_snb,
     STAGE: gl.constexpr,
 ):
@@ -2809,30 +2808,76 @@ def ex2_issue(
     """
     if active:
         mb.stamp(STAGE, trace.START)
-    return _ex2_loads(
-        task, active, expert, w2, w2s, stride_we, stride_se, stride_slin, stride_snb
-    )
+    return _ex2_loads(task, active, expert, w2, w2s, stride_we, stride_se, stride_snb)
 
 
 @gluon.jit
-def _ex2_loads(
-    task, active, expert, w2, w2s, stride_we, stride_se, stride_slin, stride_snb
-):
-    """:func:`ex2_issue`'s loads, without the trace point."""
-    return _load_b(
-        w2,
-        w2s,
-        expert,
-        stride_we,
-        stride_se,
-        stride_slin,
-        stride_snb,
-        (task % NB2) * BLOCK_N,
-        0,
-        INTER // 128,
-        POOLED,
-        active,
+def _ex2_loads(task, active, expert, w2, w2s, stride_we, stride_se, stride_snb):
+    """:func:`ex2_issue`'s loads, without the trace point: the B tiles of the
+    slot's four K tiles of w2, columns ``128 n ..`` for CTA block ``n``. Each
+    tile is ``(weights, scale words)``; :func:`_ex2_unpack_scales` takes the
+    tile's scale bytes from the words.
+
+    The weights are at :func:`_gluon_dot_preshuffled_w_offset`'s addresses:
+    256 K of 128 columns are 16384 bytes, the next 256 K are ``NB2`` such
+    blocks on. The task's columns are one aligned block, so only the column
+    inside it enters the shuffle.
+
+    In :func:`_cdna4_swizzled_mxfp4_scale_offset`'s layout the aligned word
+    of scale column ``k`` holds columns ``n`` and ``n + 16`` (bytes 0 and 1)
+    and the same two of ``k + 4``, the next K tile (bytes 2 and 3):
+    one word load serves two K tiles (``pack_layer`` checks the
+    alignment)."""
+    gl.static_assert(INTER == 512 and BLOCK_N == 128, "two pairs of K tiles a block")
+    layouts: gl.constexpr = _direct_mxfp4_mfma_layouts(
+        M_DUP, BLOCK_N, 4, gl.num_warps()
     )
+    dot_b: gl.constexpr = layouts[2]
+    b_scale: gl.constexpr = layouts[4]
+    bk = gl.arange(0, 64, gl.SliceLayout(1, dot_b))[:, None]
+    bn = gl.arange(0, BLOCK_N, gl.SliceLayout(0, dot_b))[None, :]
+    sn = gl.arange(0, BLOCK_N, gl.SliceLayout(1, b_scale))[:, None]
+    sk = gl.arange(0, 4, gl.SliceLayout(0, b_scale))[None, :]
+    on = active & (expert >= 0)
+    expert = gl.maximum(expert, 0).to(gl.int64)
+    blk = task % NB2
+    w_off = expert * stride_we + blk * 16384
+    # bk % 16 last: the compiler then sees 16 contiguous bytes a lane.
+    w_off += (bn // 16) * 2048 + (bk // 16) * 256 + (bn % 16) * 16 + bk % 16
+    s_off = expert * stride_se + (blk * (BLOCK_N // 32) + sn // 32) * stride_snb
+    s_word = (s_off >> 2) + sn % 16 + sk * 16
+    tiles = ()
+    for i in gl.static_range(INTER // 128):
+        b = gl.amd.cdna4.buffer_load(
+            w2,
+            (w_off + (i // 2) * (NB2 * 16384) + (i % 2) * 1024).to(gl.int32),
+            mask=(bk >= 0) & on,
+            cache=".cg",  # as _load_b
+        )
+        if i % 2 == 0:
+            words = gl.amd.cdna4.buffer_load(
+                w2s.to(gl.pointer_type(gl.uint32), bitcast=True),
+                (s_word + (i // 2) * 64).to(gl.int32),
+                mask=(sk >= 0) & on,
+            )
+        tiles += ((b, words),)
+    return tiles
+
+
+@gluon.jit
+def _ex2_unpack_scales(loads):
+    """The B tiles of :func:`_ex2_loads` with each K tile's scale bytes in
+    place of the words: byte ``n // 16 % 2`` of a word is column ``n``'s, two
+    bytes further on the same column's of the next K tile. Called at the
+    product, not at the load: a shift there would wait for the scales."""
+    b_scale: gl.constexpr = loads[0][1].type.layout
+    sn = gl.arange(0, BLOCK_N, gl.SliceLayout(1, b_scale))[:, None]
+    byte = sn // 16 % 2
+    tiles = ()
+    for i in gl.static_range(len(loads)):
+        scales = (loads[i][1] >> (8 * byte + 16 * (i % 2))).to(gl.uint8)
+        tiles += ((loads[i][0], scales),)
+    return tiles
 
 
 @gluon.jit
@@ -3222,6 +3267,7 @@ def _ex2_compute_picked(mb, task, loads, a, picks_smem, RANK: gl.constexpr, rz):
     (``picks_smem``, one slot of :func:`_ex2_gather_lane` or the two-slot
     gather). MFMA row ``r`` is row ``r``. At 8 rows ``rz`` is the CTA's
     base of rz on the owner rank, from :func:`_ex2_rz`."""
+    loads = _ex2_unpack_scales(loads)
     blk = task % NB2
     p_smem, s_smem = a
     R: gl.constexpr = schedule.rows(mb.plan)
@@ -3335,6 +3381,7 @@ def _ex2_compute(mb, task, loads, gathered, RANK: gl.constexpr):
     """One ex2 slot after :func:`_ex2_gather_lane` (one row): the MXFP4 intermediate times
     the slot's w2 ``loads``, the BF16 partials put to the owner rank."""
     R: gl.constexpr = schedule.rows(mb.plan)
+    loads = _ex2_unpack_scales(loads)
     blk = task % NB2
     a, picks, order = gathered
     p_smem, s_smem = a
@@ -3376,7 +3423,6 @@ def _ex2_tail_batch(
     w2s,
     stride_we,
     stride_se,
-    stride_slin,
     stride_snb,
     S: gl.constexpr,
     A: gl.constexpr,
@@ -3396,7 +3442,6 @@ def _ex2_tail_batch(
                 w2s,
                 stride_we,
                 stride_se,
-                stride_slin,
                 stride_snb,
             ),
         )
@@ -3413,7 +3458,6 @@ def _ex2_tail_batch(
                     w2s,
                     stride_we,
                     stride_se,
-                    stride_slin,
                     stride_snb,
                 ),
             )
@@ -3438,7 +3482,6 @@ def ex2_finish(
     w2s,
     stride_we,
     stride_se,
-    stride_slin,
     stride_snb,
     RANK: gl.constexpr,
     STAGE: gl.constexpr,
@@ -3498,7 +3541,6 @@ def ex2_finish(
                 w2s,
                 stride_we,
                 stride_se,
-                stride_slin,
                 stride_snb,
             ),
         )
@@ -3532,7 +3574,6 @@ def ex2_finish(
                     w2s,
                     stride_we,
                     stride_se,
-                    stride_slin,
                     stride_snb,
                 ),
             )
@@ -3570,7 +3611,6 @@ def ex2_finish(
                         w2s,
                         stride_we,
                         stride_se,
-                        stride_slin,
                         stride_snb,
                     ),
                 )
@@ -3624,7 +3664,6 @@ def ex2_finish(
                     w2s,
                     stride_we,
                     stride_se,
-                    stride_slin,
                     stride_snb,
                     S,
                     A,

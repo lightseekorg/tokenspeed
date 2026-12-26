@@ -3143,7 +3143,10 @@ def test_the_packer_names_every_tensor_of_another_layout():
     f32, bf16 = torch.float32, torch.bfloat16
     row = torch.empty(HIDDEN, dtype=f32)
     pooled = torch.empty(POOLED, dtype=f32)
-    experts = (torch.empty(256, 1),) * 4
+    small = torch.empty(256, 1)
+    # The w2 scales a byte past a word, which their word loads cannot read.
+    s2 = torch.empty(256 * 128 * 512 + 1, dtype=torch.uint8)[1:]
+    s2 = s2.view(256, 128, 512).mT
     with pytest.raises(ValueError) as error:
         pack_layer(
             rank=0,
@@ -3156,7 +3159,7 @@ def test_the_packer_names_every_tensor_of_another_layout():
             router=torch.empty(256, HIDDEN, dtype=f32),
             router_bias=torch.empty(256, dtype=f32),
             pool=torch.empty(POOLED, HIDDEN, dtype=bf16),
-            experts=experts,
+            experts=(small, small, small, s2),
             pre_exp_gain=pooled,
             pen_gain=pooled,
             post=torch.empty(HIDDEN, POOLED, dtype=bf16),
@@ -3168,7 +3171,8 @@ def test_the_packer_names_every_tensor_of_another_layout():
     assert str(error.value) == (
         f"qkvg: expected torch.bfloat16 ({QKVG}, {HIDDEN}), got torch.bfloat16 "
         f"({WORLD * QKVG}, {HIDDEN}); router: expected torch.float32 ({HIDDEN}, "
-        f"256), got torch.float32 (256, {HIDDEN})"
+        f"256), got torch.float32 (256, {HIDDEN}); experts: w2 scales are not "
+        "word-aligned swizzled scales"
     )
 
 
@@ -3180,6 +3184,7 @@ def test_the_packer_refuses_experts_past_a_buffer_loads_offset():
     row = torch.empty(HIDDEN, dtype=f32)
     pooled = torch.empty(POOLED, dtype=f32)
     small = torch.empty(256, 1, dtype=u8, device="meta")
+    s2 = torch.empty(256, 128, 512, dtype=u8, device="meta").mT
     # 256 experts of 2^23 bytes end exactly at 2^31; one more byte is past it.
     at_bound = torch.empty(256, 1 << 23, dtype=u8, device="meta")
     past = torch.empty(256, (1 << 23) + 1, dtype=u8, device="meta")
@@ -3199,7 +3204,7 @@ def test_the_packer_refuses_experts_past_a_buffer_loads_offset():
                 router=torch.empty(256, HIDDEN, dtype=f32),
                 router_bias=torch.empty(256, dtype=f32),
                 pool=torch.empty(POOLED, HIDDEN, dtype=bf16, device="meta"),
-                experts=(w13, small, small, small),
+                experts=(w13, small, small, s2),
                 pre_exp_gain=pooled,
                 pen_gain=pooled,
                 post=torch.empty(HIDDEN, POOLED, dtype=bf16, device="meta"),
@@ -3213,7 +3218,7 @@ def test_the_packer_refuses_experts_past_a_buffer_loads_offset():
         return ""
 
     assert "w13 spans past 2^31 bytes" in refusal(past)
-    assert "w13" not in refusal(at_bound)
+    assert "experts" not in refusal(at_bound)
 
 
 def test_the_launcher_refuses_a_stuck_buffer_without_a_record_per_wave():

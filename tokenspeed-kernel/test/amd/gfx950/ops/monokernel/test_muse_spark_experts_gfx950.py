@@ -150,7 +150,7 @@ def experts_kernel(
         if active:
             moe_experts.exr_stage(mb, task, union, "exr")
     loads2 = moe_experts.ex2_issue(
-        mb, task2, active2, e2, w2, w2s, s2_we, s2_se, s2_lin, s2_nb, "ex2"
+        mb, task2, active2, e2, w2, w2s, s2_we, s2_se, s2_nb, "ex2"
     )
     if active2:
         moe_experts.ex2_finish(
@@ -163,7 +163,6 @@ def experts_kernel(
             w2s,
             s2_we,
             s2_se,
-            s2_lin,
             s2_nb,
             RANK,
             "ex2",
@@ -552,6 +551,9 @@ def _spawn(worker, nprocs: int, *args) -> None:
         (8, False, None, None, 44),
         # At 45 all lanes return to round robin.
         (8, False, None, None, 45),
+        # Past 64 slots with a row count that is not a power of two: the
+        # second ex2 batch with rows that pick nothing.
+        (9, False, None, None, 69),
         (16, False, None, None, None),
         # Past 8 rows, by the lanes' slot counts: 1 each (the next tile's
         # experts are -1 from the first), 1 or 2, 7 each (2 tiles on both
