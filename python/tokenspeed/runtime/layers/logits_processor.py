@@ -1529,6 +1529,7 @@ class LogitsProcessor(nn.Module):
             fp8 = getattr(lm_head, "fp8_weight", None)
             if (
                 fp8 is not None
+                and cast_hidden.is_cuda
                 and fp8.shape[0] == lm_head.weight.shape[0]
                 and cast_hidden.shape[0] <= MV_FP8_WEIGHT_MAX_M
             ):
