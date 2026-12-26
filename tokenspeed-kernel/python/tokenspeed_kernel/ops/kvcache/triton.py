@@ -53,6 +53,7 @@ from tokenspeed_kernel.platform import (
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
+from tokenspeed_kernel.warmup import kernel_launcher, register_triton_warmup
 
 if TYPE_CHECKING:
     import numpy as np
@@ -270,10 +271,13 @@ def _signal_layer_ready(count_ptr, flag_ptr, nprogs):
     _arrive_and_signal_layer(count_ptr, flag_ptr, nprogs - 1)
 
 
-# A transfer's geometry rows and their offset follow the cache group it copies,
-# so they change between transfers: specializing on them (value 1, a multiple
-# of 16) would compile again mid-serve.
-@triton.jit(do_not_specialize=["num_geometry_rows", "geometry_offset"])
+# A transfer's geometry rows, offset, and layer count follow the cache group it
+# copies, and layer-ready pointers may slice a ring buffer at non-16-byte
+# boundaries: specializing on them would compile again mid-serve.
+@triton.jit(
+    do_not_specialize=["num_geometry_rows", "geometry_offset", "num_layers"],
+    do_not_specialize_on_alignment=["layer_ready_flags_ptr", "layer_cta_counts_ptr"],
+)
 def _transfer_cache_blocks_kernel(
     buffer_addresses_ptr,
     geometry_ptr,
@@ -345,9 +349,12 @@ def _ld_acquire_i32(ptr):
     )
 
 
-# Layer index changes across every consumer layer; specializing on it
-# compiles one spin kernel per layer during serving.
-@triton.jit(do_not_specialize=["layer_index"])
+# layer_index varies over every layer (0, 1, 2, ...) and flag_ptr may slice a
+# ring buffer at any 4-byte offset; unspecialize both so one binary serves all.
+@triton.jit(
+    do_not_specialize=["layer_index"],
+    do_not_specialize_on_alignment=["flag_ptr"],
+)
 def _wait_layer_ready_kernel(flag_ptr, layer_index):
     pending = _ld_acquire_i32(flag_ptr + layer_index)
     while pending == 0:
@@ -1981,6 +1988,18 @@ _MLA_KV_PER_LOC_BUCKETS = (
 )
 _MLA_KV_BLOCK = 256
 
+register_triton_warmup(
+    _set_mla_kv_buffer_per_loc_kernel,
+    variants=tuple(
+        {
+            "BLOCK_LOC": (block_loc,),
+            "num_warps": (num_warps,),
+            "num_stages": (num_stages,),
+        }
+        for _, (block_loc, num_warps, num_stages) in _MLA_KV_PER_LOC_BUCKETS
+    ),
+)
+
 
 def _launch_set_mla_kv_buffer(
     kv_buffer: torch.Tensor,
@@ -2034,7 +2053,7 @@ def _launch_set_mla_kv_buffer(
         # Load the binary too, so the first write does not.
         kernel.warmup(*args, **kwargs, **options, grid=grid)._init_handles()
         return
-    kernel[grid](*args, **kwargs, **options)
+    kernel_launcher(kernel, grid)(*args, **kwargs, **options)
 
 
 def set_mla_kv_buffer_triton(
