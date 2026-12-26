@@ -557,6 +557,7 @@ def _check_row_junction_survives_release() -> None:
 
     The rank runs with the memory-saver hooks.
     """
+    from tokenspeed_kernel.ops.communication.fabric import gather_fabric_map
     from tokenspeed_kernel.ops.communication.multimem import multimem_prealloc
 
     from tokenspeed.runtime.distributed.mapping import Mapping
@@ -569,6 +570,8 @@ def _check_row_junction_survives_release() -> None:
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(device)
     dist.init_process_group("nccl", device_id=device, timeout=timedelta(minutes=20))
+    # The junction's probe reads the fabric map a server gathers at distributed initialization.
+    gather_fabric_map()
     world = dist.group.WORLD
     global_server_args_dict.update(enable_memory_saver=True, device="cuda")
     saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
