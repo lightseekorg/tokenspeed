@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""The AttnRes junction against the BT all-reduce and attn_res_fwd, bit for bit, at TP8 H7168.
+"""The AttnRes junction against the BT all-reduce and attn_res_fwd, bit for bit, at TP4 and TP8 H7168.
 
 One launch must leave the residual and the mixed input exactly as the plain BT
 all-reduce followed by ``attn_res_fwd_packed`` does: with and without a delta,
@@ -28,7 +28,10 @@ the parities. Before a block-write layer the sum lands in its snapshot slot, as
 the BT all-reduce and the snapshot copy leave it. The owned-row variant must
 leave each rank its rows of the same residual, the same mix but for the sign of
 zero, and its column block of the residual, and its gather every rank's rows;
-captured graphs of both variants at decode widths replay in any order. Run with 8 ranks, for example ``torchrun --nproc-per-node=8`` or
+captured graphs of both variants at decode widths replay in any order. On 4
+ranks, where the plain BT all-reduce has no presets, its rank-order fold stands
+in for it. Run with 4 or 8 ranks (the owned-row variants need 8), for example
+``torchrun --nproc-per-node=8`` or
 one srun task per GPU with WORLD_SIZE, RANK, LOCAL_RANK, MASTER_ADDR and
 MASTER_PORT set.
 """
@@ -41,9 +44,9 @@ import torch
 import torch.distributed as dist
 from tokenspeed_kernel.ops.communication.allreduce_fusion import (
     all_reduce,
-    all_reduce_supported,
     create_all_reduce_workspace,
 )
+from tokenspeed_kernel.ops.communication.fabric import gather_fabric_map
 from tokenspeed_kernel.ops.residual import attn_res_fwd
 from tokenspeed_kernel.thirdparty.cuda.attn_res import (
     AttnResJunction,
@@ -73,8 +76,12 @@ OWNED_ROWS = sorted({1, 7, 9, THRESHOLD_ROWS, SMS + 1, 2 * SMS + 1, CAPACITY})
 # Decode buckets on both sides of the owned-row threshold.
 BUCKETS = (448, 512, 1024, 2048)
 
+WORLD = int(os.environ.get("WORLD_SIZE", "1"))
 pytestmark = pytest.mark.skipif(
-    int(os.environ.get("WORLD_SIZE", "1")) != 8, reason="requires eight ranks"
+    WORLD not in (4, 8), reason="requires four or eight ranks"
+)
+needs_eight = pytest.mark.skipif(
+    WORLD != 8, reason="the owned-row junctions reduce over 8 ranks"
 )
 
 
@@ -85,23 +92,13 @@ def group():
     owns = not dist.is_initialized()
     if owns:
         dist.init_process_group("nccl", device_id=device, timeout=timedelta(minutes=20))
-    supported = torch.tensor(
-        [
-            int(
-                all_reduce_supported(
-                    group=dist.group.WORLD,
-                    hidden_size=H,
-                    max_num_tokens=CAPACITY,
-                    dtype=torch.bfloat16,
-                )
-            )
-        ],
-        dtype=torch.int32,
-        device=device,
-    )
+    # The four-rank probe reads the fabric map a server gathers at distributed initialization.
+    gather_fabric_map()
+    error = AttnResJunction.support_error(dist.group.WORLD, H, CAPACITY)
+    supported = torch.tensor([int(error is None)], dtype=torch.int32, device=device)
     dist.all_reduce(supported, op=dist.ReduceOp.MIN)
     if not supported.item():
-        pytest.skip("the plain BT all-reduce is unavailable on some rank")
+        pytest.skip(f"the AttnRes junction is unavailable on some rank: {error}")
     yield dist.group.WORLD
     torch.cuda.synchronize()
     if owns:
@@ -109,10 +106,14 @@ def group():
 
 
 @pytest.fixture(scope="module")
-def workspace(group):
-    return create_all_reduce_workspace(
+def group_sum(group):
+    """The all-reduce whose bits the junction keeps: BT's on 8 ranks, its rank-order fold on 4."""
+    if WORLD != 8:
+        return _ordered_sum
+    workspace = create_all_reduce_workspace(
         group=group, hidden_size=H, max_num_tokens=CAPACITY
     )
+    return lambda partial: all_reduce(partial, workspace, torch.empty_like(partial))
 
 
 @pytest.fixture(scope="module")
@@ -146,8 +147,18 @@ def _inputs(rows, sources, seed):
     return blocks, prefix, tuple(weights), partial
 
 
-def _reference(workspace, partial, prefix, blocks, weights, has_delta):
-    reduced = all_reduce(partial, workspace, torch.empty_like(partial))
+def _ordered_sum(partial):
+    """BT's sum: rank 0's partial plus the others in rank order in FP32, rounded once, -0.0 as +0.0."""
+    gathered = partial.new_empty((WORLD, *partial.shape))
+    dist.all_gather_into_tensor(gathered, partial)
+    total = gathered[0].float()
+    for rank_partial in gathered[1:]:
+        total = total + rank_partial.float()
+    return _positive_zero(total.to(torch.bfloat16))
+
+
+def _reference(group_sum, partial, prefix, blocks, weights, has_delta):
+    reduced = group_sum(partial)
     residual = prefix.clone() if has_delta else reduced
     mixed = attn_res_fwd_packed(
         residual[:, None],
@@ -187,14 +198,24 @@ def _block(t):
     return t[:, dist.get_rank() * width : (dist.get_rank() + 1) * width]
 
 
+@pytest.mark.skipif(
+    WORLD != 8, reason="the plain BT all-reduce has presets for 8 ranks"
+)
+@pytest.mark.parametrize("rows", ROWS)
+def test_bt_sums_in_rank_order(group_sum, rows):
+    """The four-rank reference is BT's own sum."""
+    _, _, _, partial = _inputs(rows, 1, 50 * rows)
+    _agree(_same_bits(group_sum(partial), _ordered_sum(partial)), f"sum at {rows} rows")
+
+
 @pytest.mark.parametrize("rows", ROWS)
 @pytest.mark.parametrize("sources", [1, 2, 5, 9, 12])
 @pytest.mark.parametrize("has_delta", [True, False])
 def test_junction_keeps_the_bits_of_bt_and_attn_res(
-    workspace, junction, rows, sources, has_delta
+    group_sum, junction, rows, sources, has_delta
 ):
     blocks, prefix, weights, partial = _inputs(rows, sources, 10 * rows + sources)
-    residual, mixed = _reference(workspace, partial, prefix, blocks, weights, has_delta)
+    residual, mixed = _reference(group_sum, partial, prefix, blocks, weights, has_delta)
     for parity in (0, 1):
         layer = prefix.clone() if has_delta else torch.empty_like(prefix)
         out = junction(
@@ -209,11 +230,11 @@ def test_junction_keeps_the_bits_of_bt_and_attn_res(
 @pytest.mark.parametrize(
     "rows, sources", [(THRESHOLD_ROWS, 2), (128, 9), (CAPACITY, 9)]
 )
-def test_captured_junctions_replay(workspace, junction, rows, sources):
+def test_captured_junctions_replay(group_sum, junction, rows, sources):
     blocks, prefix, weights, partial = _inputs(rows, sources, rows + sources)
     deltas = (True, False, True, False)
     expected = [
-        _reference(workspace, partial, prefix, blocks, weights, d) for d in deltas
+        _reference(group_sum, partial, prefix, blocks, weights, d) for d in deltas
     ]
     layers = [torch.empty_like(prefix) for _ in deltas]
     outs = []
@@ -238,14 +259,67 @@ def test_captured_junctions_replay(workspace, junction, rows, sources):
 
 
 @pytest.mark.parametrize("rows", [THRESHOLD_ROWS, 2 * SMS + 1, CAPACITY])
+def test_one_parity_junctions_replay_between_other_collectives(
+    group_sum, junction, rows
+):
+    """Where the MoE reduces over another group, every junction takes parity 0: the group's
+    other collectives between them (here all-reduces) must keep each replay's bits."""
+    sources = 5
+    steps = [_inputs(rows, sources, 70 * rows + k) for k in range(4)]
+    between = [
+        torch.empty((rows, H), dtype=torch.bfloat16, device="cuda") for _ in steps
+    ]
+    between_out = []
+    layers = [torch.empty_like(prefix) for _, prefix, _, _ in steps]
+    outs = []
+    stream = torch.cuda.Stream()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
+        for k, (blocks, _, weights, partial) in enumerate(steps):
+            outs.append(
+                junction(
+                    partial, 0, layers[k], True, blocks, sources - 1, *weights, EPS
+                )
+            )
+            between_out.append(group_sum(between[k]))
+    for replay in range(3):
+        gen = torch.Generator(device="cuda").manual_seed(
+            1000 * replay + dist.get_rank()
+        )
+        for k, (_, prefix, _, partial) in enumerate(steps):
+            partial.copy_(
+                (torch.randn(partial.shape, generator=gen, device="cuda") * 0.3).to(
+                    torch.bfloat16
+                )
+            )
+            between[k].copy_(
+                torch.randn(between[k].shape, generator=gen, device="cuda").to(
+                    torch.bfloat16
+                )
+            )
+            layers[k].copy_(prefix)
+        graph.replay()
+        torch.cuda.synchronize()
+        for k, (blocks, prefix, weights, partial) in enumerate(steps):
+            residual, mixed = _reference(
+                group_sum, partial, prefix, blocks, weights, True
+            )
+            summed = group_sum(between[k])
+            what = f"replay {replay}, junction {k} at {rows} rows"
+            _agree(_same_bits(layers[k], residual), f"residual of {what}")
+            _agree(_same_bits(outs[k], mixed), f"mix of {what}")
+            _agree(_same_bits(between_out[k], summed), f"all-reduce after {what}")
+
+
+@pytest.mark.parametrize("rows", [THRESHOLD_ROWS, 2 * SMS + 1, CAPACITY])
 @pytest.mark.parametrize("sources", [1, 2, 9, 12])
-def test_junction_writes_the_block_snapshot(workspace, junction, rows, sources):
+def test_junction_writes_the_block_snapshot(group_sum, junction, rows, sources):
     blocks, _, weights, partial = _inputs(rows, sources, 20 * rows + sources)
     valid = sources - 1
     # The write slot and the slot past it hold values the junction must neither read nor keep.
     unused = torch.randn((2, rows, H), device=blocks.device).to(torch.bfloat16)
     storage = torch.cat((blocks, unused))
-    reduced = all_reduce(partial, workspace, torch.empty_like(partial))
+    reduced = group_sum(partial)
     # The separate path: BT, the mix, then the snapshot copy.
     mixed = attn_res_fwd_packed(
         reduced[:, None],
@@ -291,6 +365,7 @@ def test_junction_writes_the_block_snapshot(workspace, junction, rows, sources):
         _agree(_same_bits(out, mixed), f"mix at {what}")
 
 
+@needs_eight
 @pytest.mark.parametrize("rows", OWNED_ROWS)
 @pytest.mark.parametrize("sources", [1, 2, 9, 12])
 @pytest.mark.parametrize("has_delta", [True, False])
@@ -322,6 +397,7 @@ def test_owned_junction_keeps_the_token_junction_bits(
         )
 
 
+@needs_eight
 @pytest.mark.parametrize("rows", [THRESHOLD_ROWS, 2 * SMS + 1, CAPACITY])
 @pytest.mark.parametrize("sources", [1, 9])
 def test_owned_junction_writes_the_block_snapshot_rows(junction, rows, sources):
@@ -353,6 +429,7 @@ def test_owned_junction_writes_the_block_snapshot_rows(junction, rows, sources):
     _agree(_same_bits(out, _positive_zero(mixed)), f"mix at {rows} rows")
 
 
+@needs_eight
 @pytest.mark.parametrize("rows", [1, 9, 2 * SMS + 1, max(BUCKETS)])
 def test_owned_gather_collects_every_rank_rows(wide_junction, rows):
     full = torch.randn(
@@ -368,6 +445,7 @@ def test_owned_gather_collects_every_rank_rows(wide_junction, rows):
         )
 
 
+@needs_eight
 def test_captured_decode_buckets_switch_between_the_junctions(wide_junction):
     """Graphs of the token junction below the owned-row threshold and of the owned-row one above it
     replay in any order on the same mailboxes, as decode buckets switch."""
@@ -431,3 +509,13 @@ def test_captured_decode_buckets_switch_between_the_junctions(wide_junction):
         torch.cuda.synchronize()
         for k, (got, want) in enumerate(checks[rows]):
             _agree(_same_bits(got, want), f"output {k} of the {rows}-row bucket")
+
+
+@pytest.mark.skipif(WORLD == 8, reason="eight ranks serve the owned-row junctions")
+def test_owned_rows_need_eight_ranks(junction):
+    rows = THRESHOLD_ROWS
+    blocks, prefix, weights, partial = _inputs(rows, 2, 60)
+    with pytest.raises(ValueError, match="8 ranks"):
+        junction.mix_owned(partial, 0, prefix, True, blocks, 1, *weights, EPS, False)
+    with pytest.raises(ValueError, match="8 ranks"):
+        junction.gather_owned(prefix, rows, 0)

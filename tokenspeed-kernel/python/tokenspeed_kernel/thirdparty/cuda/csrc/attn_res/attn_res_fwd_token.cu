@@ -1050,7 +1050,7 @@ __device__ __forceinline__ Row mix_staged_row(Exchange& exchange, char* staged, 
 }
 
 // BT's owner-reduce all-reduce, then the CLUSTER = 1 token kernel's mix per row; the grid must be resident.
-template <int N, bool HAS_DELTA>
+template <int R, int N, bool HAS_DELTA>
 __global__ void __launch_bounds__(JUNCTION_THREADS) attn_res_junction_kernel(
     const bf16_t* __restrict__ partial, bf16_t* recv, const long long* __restrict__ recv_peers,
     bf16_t* gather, long long gather_multicast, int rank, int T, int recv_rows,
@@ -1060,6 +1060,7 @@ __global__ void __launch_bounds__(JUNCTION_THREADS) attn_res_junction_kernel(
     const bf16_t* __restrict__ output_norm_weight, float output_norm_eps) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1100
   static_assert(N >= 1 && N <= 12);
+  static_assert(R == 4 || R == 8);
   constexpr int THREADS = JUNCTION_THREADS;
   constexpr int NUM_GROUPS = (N + GROUP - 1) / GROUP;
   __shared__ Exchange exchange;
@@ -1144,31 +1145,31 @@ __global__ void __launch_bounds__(JUNCTION_THREADS) attn_res_junction_kernel(
         const int token = i / ROW_FRAGMENTS;
         const int fragment = i - token * ROW_FRAGMENTS;
         const long long offset =
-            static_cast<long long>(rank * recv_rows + token / JUNCTION_RANKS) * H + fragment * 8;
-        store_peer(recv_peers[token % JUNCTION_RANKS] + offset * 2, clear_negative_zero(value[k]));
+            static_cast<long long>(rank * recv_rows + token / R) * H + fragment * 8;
+        store_peer(recv_peers[token % R] + offset * 2, clear_negative_zero(value[k]));
       }
     }
   }
   // Reduce every owned fragment and multicast the BF16 sum into every rank's gather row.
-  const int owned = (T - rank + JUNCTION_RANKS - 1) / JUNCTION_RANKS * ROW_FRAGMENTS;
+  const int owned = (T - rank + R - 1) / R * ROW_FRAGMENTS;
   const long long slot_stride = static_cast<long long>(recv_rows) * H;
   for (int i = thread; i < owned; i += threads) {
     const int local_token = i / ROW_FRAGMENTS;
     const int fragment = i - local_token * ROW_FRAGMENTS;
     bf16_t* mailbox = recv + static_cast<long long>(local_token) * H + fragment * 8;
-    uint4 value[JUNCTION_RANKS];
+    uint4 value[R];
     bool pending = true;
     while (pending) {
       pending = false;
 #pragma unroll
-      for (int r = 0; r < JUNCTION_RANKS; r++) {
+      for (int r = 0; r < R; r++) {
         value[r] = load_volatile(mailbox + r * slot_stride);
         pending |= has_negative_zero(value[r]);
       }
     }
     float sum[8] = {};
 #pragma unroll
-    for (int r = 0; r < JUNCTION_RANKS; r++) {
+    for (int r = 0; r < R; r++) {
       const uint32_t* words = reinterpret_cast<const uint32_t*>(&value[r]);
 #pragma unroll
       for (int j = 0; j < 4; j++) {
@@ -1184,10 +1185,10 @@ __global__ void __launch_bounds__(JUNCTION_THREADS) attn_res_junction_kernel(
       const __nv_bfloat162 pair = __floats2bfloat162_rn(sum[2 * j], sum[2 * j + 1]);
       words[j] = clear_negative_zero(*reinterpret_cast<const uint32_t*>(&pair));
     }
-    const long long token = static_cast<long long>(local_token) * JUNCTION_RANKS + rank;
+    const long long token = static_cast<long long>(local_token) * R + rank;
     store_multicast(gather_multicast + (token * H + fragment * 8) * 2, reduced);
 #pragma unroll
-    for (int r = 0; r < JUNCTION_RANKS; r++) {
+    for (int r = 0; r < R; r++) {
       *reinterpret_cast<uint4*>(mailbox + r * slot_stride) =
           make_uint4(LAMPORT_EMPTY, LAMPORT_EMPTY, LAMPORT_EMPTY, LAMPORT_EMPTY);
     }
@@ -1208,11 +1209,11 @@ __global__ void __launch_bounds__(JUNCTION_THREADS) attn_res_junction_kernel(
 #endif
 }
 
-template <int N, bool HAS_DELTA>
+template <int R, int N, bool HAS_DELTA>
 struct Junction {
   static constexpr int SMEM_BYTES = N * Slot<JUNCTION_THREADS>::BYTES;
 
-  static auto kernel() { return attn_res_junction_kernel<N, HAS_DELTA>; }
+  static auto kernel() { return attn_res_junction_kernel<R, N, HAS_DELTA>; }
 
   // CTAs device ``dev`` keeps resident at once, cached per device.
   static cudaError_t resident_ctas(int dev, int* ctas) {
@@ -1270,6 +1271,11 @@ struct Junction {
                               a.output_norm_weight, a.rms_eps);
   }
 };
+
+template <int N, bool HAS_DELTA>
+using Junction4 = Junction<4, N, HAS_DELTA>;
+template <int N, bool HAS_DELTA>
+using Junction8 = Junction<8, N, HAS_DELTA>;
 
 // Calls ``fn(Launcher<...>{})`` for the runtime options.
 template <template <int, bool> class Launcher, typename Fn>
@@ -1963,12 +1969,15 @@ cudaError_t run_attn_res_fwd_token(const bf16_t* block_residual, bf16_t* layer_r
   return status;
 }
 
-cudaError_t run_attn_res_junction(const JunctionArgs& args, int N, bool has_delta, int dev,
-                                  cudaStream_t stream, bool enable_pdl) {
+cudaError_t run_attn_res_junction(const JunctionArgs& args, int ranks, int N, bool has_delta,
+                                  int dev, cudaStream_t stream, bool enable_pdl) {
   cudaError_t status = cudaErrorInvalidValue;
-  attn_res_token::with_junction<attn_res_token::Junction>(N, has_delta, [&](auto variant) {
-    status = decltype(variant)::launch(args, dev, stream, enable_pdl);
-  });
+  auto launch = [&](auto variant) { status = decltype(variant)::launch(args, dev, stream, enable_pdl); };
+  if (ranks == 4) {
+    attn_res_token::with_junction<attn_res_token::Junction4>(N, has_delta, launch);
+  } else if (ranks == 8) {
+    attn_res_token::with_junction<attn_res_token::Junction8>(N, has_delta, launch);
+  }
   return status;
 }
 
