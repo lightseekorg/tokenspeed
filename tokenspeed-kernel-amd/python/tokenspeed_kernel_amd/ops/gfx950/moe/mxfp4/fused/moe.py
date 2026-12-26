@@ -91,6 +91,7 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.tuning import (
     _select_grouped_moe_config,
     _select_route_tile_config,
     _select_route_tile_stage2_single_round_jobs,
+    _select_sorted_moe_config,
     _stage1_wide_tile,
     _stage2_wide_tile,
 )
@@ -2736,8 +2737,10 @@ def _package_prefill_gate_up(
         a1_scale=stage1_scale,
         block_m=sort_block_m,
         num_warps=config.stage1_num_warps,
+        # A strided destination needs the general stores. Every TP rank
+        # must still sort into the same blocks before gathering its slices.
         wide_tile=_stage1_wide_tile(
-            config.wide_tiles,
+            config.wide_tiles and intermediate.stride(1) == 1,
             sort_block_m,
             hidden_dim,
             int(package_w13.shape[1]) // 2,
@@ -2959,19 +2962,13 @@ def gluon_mxfp4_sorted_gate_up_gfx950(
             f"{inter_dim // MXFP4_BLOCK}] scales; got {tuple(intermediate.shape)} "
             f"and {tuple(intermediate_scale.shape)}"
         )
-    config = _select_grouped_moe_config(
+    config = _select_sorted_moe_config(
         rows,
         hidden_dim=hidden_dim,
         inter_dim=inter_dim,
-        stage2_k=inter_dim,
-        num_local_experts=experts,
         num_experts=experts,
         top_k=top_k,
-        activation_format="e2m1",
-        do_finalize=False,
-        precomputed_routes=True,
         swiglu_args=(swiglu_alpha, swiglu_limit, swiglu_beta),
-        situ_linear_beta=None,
     )
     routes, _, _, _ = _package_prefill_gate_up(
         x_quantized,
