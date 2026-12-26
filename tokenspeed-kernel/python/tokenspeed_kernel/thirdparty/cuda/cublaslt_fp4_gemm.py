@@ -23,8 +23,6 @@
 Loads the pre-compiled ``cublaslt_fp4_gemm.so`` via TVM FFI.
 """
 
-import functools
-
 import torch
 from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 from tokenspeed_kernel.workspace import persistent_workspace_region
@@ -32,19 +30,27 @@ from tokenspeed_kernel.workspace import persistent_workspace_region
 # TensorRT-LLM's CUBLAS_WORKSPACE_SIZE.
 _WORKSPACE_BYTES = 33554432
 
+# Kept across forward reloads so captured graphs keep valid workspace and beta addresses.
+_device_buffer_cache: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = (
+    globals().setdefault("_device_buffer_cache", {})
+)
+
 
 def _load_cublaslt_fp4_gemm_module():
     """Load the pre-compiled cublaslt_fp4_gemm shared library via TVM FFI."""
     return load_prebuilt_library("cublaslt_fp4_gemm")
 
 
-@functools.cache
 def _device_buffers(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
     """The per-device cuBLASLt workspace and the zero beta it reads on device."""
-    with persistent_workspace_region():
-        workspace = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
-        beta = torch.zeros(1, dtype=torch.float32, device=device)
-    return workspace, beta
+    buffers = _device_buffer_cache.get(device)
+    if buffers is None:
+        with persistent_workspace_region():
+            workspace = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
+            beta = torch.zeros(1, dtype=torch.float32, device=device)
+        buffers = (workspace, beta)
+        _device_buffer_cache[device] = buffers
+    return buffers
 
 
 def _as_bytes(tensor: torch.Tensor) -> torch.Tensor:

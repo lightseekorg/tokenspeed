@@ -23,11 +23,13 @@
 from __future__ import annotations
 
 import gc
+import os
 import sys
 import time
 import traceback
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import psutil
 import torch.distributed as dist
@@ -43,7 +45,6 @@ from tokenspeed_kernel.hot_reload import (
     dependent_modules,
     reload_modules,
 )
-from tokenspeed_kernel.native_reload import NativeReload
 
 from tokenspeed.runtime.engine.gc_hooks import (
     freeze_startup_heap,
@@ -51,6 +52,9 @@ from tokenspeed.runtime.engine.gc_hooks import (
 )
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.common import maybe_inference_mode
+
+if TYPE_CHECKING:
+    from tokenspeed_kernel.native_reload import NativeReload
 
 logger = get_colorful_logger(__name__)
 
@@ -72,6 +76,32 @@ def _reloadable(name: str) -> bool:
         name == package or name.startswith(f"{package}.")
         for package in RELOADABLE_PACKAGES
     )
+
+
+_NATIVE_RELOAD_ENV_VARS = (
+    "TOKENSPEED_RELOAD_DIR",
+    "TOKENSPEED_RELOAD_FUSED_TOPK_TOPP",
+    "TOKENSPEED_RELOAD_MHC_BIG_FUSE",
+)
+
+
+def _read_native_reload() -> NativeReload | None:
+    """Snapshot configured native builds, tolerating older kernel packages for Python-only reloads."""
+    try:
+        from tokenspeed_kernel.native_reload import NativeReload
+    except ModuleNotFoundError as exc:
+        if exc.name != "tokenspeed_kernel.native_reload":
+            raise
+        if any(key in os.environ for key in _NATIVE_RELOAD_ENV_VARS):
+            from tokenspeed_kernel.platform import current_platform
+
+            if current_platform().is_nvidia:
+                raise RuntimeError(
+                    "native forward reload requires a newer tokenspeed-kernel "
+                    "package with tokenspeed_kernel.native_reload"
+                ) from exc
+        return None
+    return NativeReload.read()
 
 
 @dataclass(frozen=True)
@@ -227,7 +257,7 @@ class ForwardReloader:
             self._tracker.read(names),
             reloadable,
             restart_required,
-            native=NativeReload.read() if modules is None else None,
+            native=_read_native_reload() if modules is None else None,
         )
 
     def _restore(

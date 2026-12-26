@@ -35,11 +35,23 @@ import pytest
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel.native_reload import NativeReload, release_inactive_native_builds
+from tokenspeed_kernel.platform import current_platform
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=120, suite="runtime-2gpu", exclusive_group="process-groups")
+register_cuda_ci(
+    est_time=120,
+    suite="runtime-2gpu",
+    exclusive_group="process-groups",
+    disabled_on_runners=["amd-*"],
+    disabled_on_runners_reason="native CUDA library reload is NVIDIA-only",
+)
+
+pytestmark = pytest.mark.skipif(
+    not current_platform().is_nvidia,
+    reason="native CUDA library reload is NVIDIA-only",
+)
 
 _ENV = "TOKENSPEED_RELOAD_FUSED_TOPK_TOPP"
 _MHC_ENV = "TOKENSPEED_RELOAD_MHC_BIG_FUSE"
@@ -104,6 +116,31 @@ def test_reject_non_elf_or_truncated_header(tmp_path, monkeypatch, invalid):
     plan = NativeReload.read()
     with pytest.raises(ValueError, match="ELF64.*mhc_big_fuse"):
         plan.install()
+
+
+def test_missing_native_reload_module_allows_python_only_and_refuses_native(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setitem(sys.modules, "tokenspeed_kernel.native_reload", None)
+    monkeypatch.delitem(
+        sys.modules, "tokenspeed.runtime.execution.forward_reload", raising=False
+    )
+    from tokenspeed.runtime.execution.forward_reload import (
+        ForwardReloader,
+        _read_native_reload,
+    )
+
+    assert _read_native_reload() is None
+
+    reloader = ForwardReloader(group=None, planner_rank=0, is_planner=True)
+    plan = reloader._safe_plan(None)
+    assert plan.refusal is None
+    assert plan.native is None
+
+    monkeypatch.setenv(_DIRECTORY, str(tmp_path))
+    refused = reloader._safe_plan(None)
+    assert refused.refusal is not None
+    assert "tokenspeed-kernel" in refused.refusal
 
 
 _SAMPLER = "fused_topk_topp"

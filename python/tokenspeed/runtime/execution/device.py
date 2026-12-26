@@ -1770,6 +1770,11 @@ class DeviceHandle:
             executor.forget_served_inputs()
             recapture_graphs(executor, server_args)
 
+        def retire_native() -> None:
+            from tokenspeed_kernel.native_reload import release_inactive_native_builds
+
+            release_inactive_native_builds()
+
         with (
             allow_host_sync("a forward reload warms kernels and captures graphs"),
             self._suspend_layerwise_publication(),
@@ -1777,13 +1782,11 @@ class DeviceHandle:
                 _warmup_expert_placements(executor), executor.execution_stream
             ),
         ):
-            from tokenspeed_kernel.native_reload import release_inactive_native_builds
-
             return self._forward_reloader.reload(
                 req.modules,
                 warm=warm,
                 recapture=recapture,
-                retire_native=release_inactive_native_builds,
+                retire_native=retire_native,
             )
 
     def commit_weight_update(self, success: bool) -> None:

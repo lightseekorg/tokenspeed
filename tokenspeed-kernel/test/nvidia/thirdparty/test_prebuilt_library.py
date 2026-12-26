@@ -89,8 +89,11 @@ def _compile(path: Path, value: int, second: str, *, metadata: bool):
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or not shutil.which("c++"),
-    reason="native retirement synchronizes CUDA and the test builds real TVM libraries",
+    not torch.cuda.is_available()
+    or not current_platform().is_nvidia
+    or not shutil.which("c++")
+    or not shutil.which("nm"),
+    reason="native CUDA reload requires an NVIDIA GPU, a C++ compiler, and nm",
 )
 def test_new_groups_need_no_reload_registration(tmp_path, monkeypatch):
     # Redirect only the installation root. Both calls and metadata use real DSOs.
@@ -152,3 +155,41 @@ def test_new_groups_need_no_reload_registration(tmp_path, monkeypatch):
         undo()
         release_inactive_native_builds()
     assert results() == (1, 11)
+
+
+def test_hot_reload_preserves_device_workspace_buffers():
+    from tokenspeed_kernel.hot_reload import SourceTracker, reload_modules
+    from tokenspeed_kernel.thirdparty.cuda import (
+        cublaslt_fp4_gemm,
+        flashinfer_softmax,
+    )
+
+    device = torch.device("cpu")
+    try:
+        cublas_before = cublaslt_fp4_gemm._device_buffers(device)
+        softmax_before = flashinfer_softmax._get_workspace(device)
+
+        names = [
+            _prebuilt.__name__,
+            cublaslt_fp4_gemm.__name__,
+            flashinfer_softmax.__name__,
+        ]
+        tracker = SourceTracker(("tokenspeed_kernel",), loaded_at=0.0)
+        report = reload_modules(tracker.read(names))
+        try:
+            cublas_after = cublaslt_fp4_gemm._device_buffers(device)
+            softmax_after = flashinfer_softmax._get_workspace(device)
+            assert cublas_after[0] is cublas_before[0]
+            assert cublas_after[1] is cublas_before[1]
+            assert softmax_after is softmax_before
+        finally:
+            report.revert()
+
+        cublas_reverted = cublaslt_fp4_gemm._device_buffers(device)
+        softmax_reverted = flashinfer_softmax._get_workspace(device)
+        assert cublas_reverted[0] is cublas_before[0]
+        assert cublas_reverted[1] is cublas_before[1]
+        assert softmax_reverted is softmax_before
+    finally:
+        cublaslt_fp4_gemm._device_buffer_cache.pop(device, None)
+        flashinfer_softmax._workspaces.pop(device, None)
