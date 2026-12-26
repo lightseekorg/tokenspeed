@@ -444,6 +444,8 @@ def test_post_load_hooks_keep_offloaded_table_in_host_memory():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
 def test_host_lookup_stream_handoff(monkeypatch):
+    from tokenspeed_kernel.platform import current_platform
+
     monkeypatch.setenv("TOKENSPEED_PLE_HOST_CACHE_SLOTS", "512")
     tokens, heads, dim, vocab = 4, 16, 160, 256
     lookup = ple_lookup.PLELookup(
@@ -464,6 +466,13 @@ def test_host_lookup_stream_handoff(monkeypatch):
     ids = torch.arange(tokens * heads, device="cuda").reshape(tokens, heads)
     layout = lookup.make_layout(None, tokens)
     consumer = torch.cuda.Stream()
+    gather_host, gather_streams = lookup.gather_host, []
+
+    def recorded_gather(*args):
+        gather_streams.append(torch.cuda.current_stream())
+        return gather_host(*args)
+
+    monkeypatch.setattr(lookup, "gather_host", recorded_gather)
 
     def run():
         pending = lookup.start(ids, layout)
@@ -475,11 +484,18 @@ def test_host_lookup_stream_handoff(monkeypatch):
     run()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
+        capture_stream = torch.cuda.current_stream()
         result = run()
     ids.add_(7)
     graph.replay()
     expected = table[ids.cpu()].reshape(tokens, -1)
     torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+    # The gather forks, except in a graph captured on RDNA4.
+    eager, captured = gather_streams
+    assert eager == lookup._gather_stream
+    assert captured == (
+        capture_stream if current_platform().is_rdna4 else lookup._gather_stream
+    )
 
 
 def test_device_table_scale_dequantizes_the_device_lookup():
