@@ -3,26 +3,16 @@
 from __future__ import annotations
 
 import functools
-from pathlib import Path
 
 import torch
+from tokenspeed_kernel.thirdparty.cuda._prebuilt import (
+    load_prebuilt_library,
+    prebuilt_library_path,
+)
 
 
-def _objs_dir() -> Path:
-    return Path(__file__).resolve().parent / "objs"
-
-
-@functools.cache
 def _load_dsv4_attention_module():
-    so_path = _objs_dir() / "dsv4_attention" / "dsv4_attention.so"
-    if not so_path.exists():
-        raise RuntimeError(
-            f"tokenspeed_kernel DeepSeek V4 attention library not found at {so_path}. "
-            "Run `pip install -e tokenspeed-kernel/python/` to build."
-        )
-    import tvm_ffi
-
-    return tvm_ffi.load_module(str(so_path))
+    return load_prebuilt_library("dsv4_attention")
 
 
 @functools.cache
@@ -33,7 +23,7 @@ def persistent_topk_unavailable_reason() -> str | None:
     raw loader errors can contain private deployment paths.
     """
     try:
-        if not (_objs_dir() / "dsv4_attention" / "dsv4_attention.so").is_file():
+        if not prebuilt_library_path("dsv4_attention").is_file():
             return "missing native library dsv4_attention.so"
         module = _load_dsv4_attention_module()
         if not hasattr(module, "dsv4_persistent_topk"):

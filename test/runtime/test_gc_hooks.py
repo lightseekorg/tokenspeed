@@ -47,6 +47,7 @@ from tokenspeed.runtime.engine import gc_hooks  # noqa: E402
 from tokenspeed.runtime.engine.gc_hooks import (  # noqa: E402
     GcHooks,
     freeze_startup_heap,
+    keep_capture_heap_frozen,
 )
 
 
@@ -146,6 +147,34 @@ def test_without_the_hooks_cycles_stay_until_a_manual_collection(
     # ...and a manual full collection still does.
     assert gc.collect() >= 8
     assert len(live) == 0
+
+
+def test_recapture_keeps_survivors_frozen_but_collects_new_cycles(serving_collector):
+    from tokenspeed.runtime.engine.gc_hooks import freeze_gc
+
+    gc.unfreeze()
+    survivor = _Cycle()
+    with keep_capture_heap_frozen():
+        with freeze_gc(enable_cudagraph_gc=False):
+            temporary = _Cycle()
+            garbage = weakref.ref(temporary)
+            del temporary
+    assert garbage() is None
+    reference = weakref.ref(survivor)
+    del survivor
+    freeze_startup_heap()
+    assert reference() is not None
+    # Rollback releases the candidate graphs, including frozen cycles.
+    gc.unfreeze()
+    gc.collect()
+    assert reference() is None
+
+    # Startup and probe captures must restore the normal collector.
+    normal = _Cycle()
+    current = weakref.ref(normal)
+    with freeze_gc(enable_cudagraph_gc=False):
+        del normal
+    assert current() is None
 
 
 if __name__ == "__main__":

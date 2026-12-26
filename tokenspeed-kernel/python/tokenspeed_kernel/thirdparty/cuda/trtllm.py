@@ -26,7 +26,6 @@ Usage:
     # Then use comm.trtllm_allreduce_fusion(...), comm.AllReduceFusionPattern, etc.
 """
 
-import functools
 import logging
 import os
 from ctypes import c_void_p, cast
@@ -61,12 +60,10 @@ MAX_COMM_SIZE = 2147483647 & ~((1 << 21) - 1)  # MAX_INT32 rounded down to 2MB
 # ---------------------------------------------------------------------------
 
 
-@functools.cache
 def _load_trtllm_comm_module():
     return load_prebuilt_library("trtllm_comm")
 
 
-@functools.cache
 def _load_trtllm_mhc_module():
     return load_prebuilt_library("trtllm_mhc")
 

@@ -20,7 +20,6 @@
 
 """Activation ops: SiLU+Mul fused with FP8 / NVFP4 block quantize."""
 
-import functools
 from typing import Optional, Tuple
 
 import torch
@@ -32,7 +31,6 @@ def _round_up(x: int, m: int) -> int:
     return (x + m - 1) // m * m
 
 
-@functools.cache
 def _load_silu_fuse_block_quant_module():
     return load_prebuilt_library("silu_fuse_block_quant")
 
@@ -76,7 +74,6 @@ def silu_and_mul_fuse_block_quant(
     return out, scale_out
 
 
-@functools.cache
 def _load_silu_fuse_nvfp4_quant_module():
     return load_prebuilt_library("silu_fuse_nvfp4_quant")
 

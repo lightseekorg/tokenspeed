@@ -2,11 +2,12 @@
 
 <a id="reloading-the-forward-pass-development"></a>
 
-Use forward reload to iterate on a model's Python forward code or its Triton,
-Gluon, and CuTe DSL kernels without restarting the server after every edit. The
-running server re-executes the edited modules in place, warms their kernels, and
-recaptures its CUDA graphs. It retains the loaded weights, KV cache pools,
-communicators, and autotuned tactics.
+Use forward reload to iterate on Python forward code, Triton, Gluon, CuTe DSL
+and [prebuilt CUDA kernels](#reload-native-cuda-groups) without restarting
+the server after every edit. The running server re-executes edited modules in
+place, switches selected libraries, warms kernels and recaptures CUDA graphs.
+It retains the loaded weights, KV cache pools, communicators and autotuned
+tactics.
 
 The `--allow-reload-forward` flag only permits the operation. Trigger each
 reload with `ts reload-forward` or the `reload_forward` control call.
@@ -110,6 +111,60 @@ Repeat the baseline workload and check that the output or profile reflects your
 edit. If your changed module appears in a restart or stale diagnostic, address
 that diagnostic before comparing performance.
 
+## Reload native CUDA groups
+
+On NVIDIA Linux workers, the planner can distribute trusted CUDA C++ builds
+with the Python sources. Set `TOKENSPEED_RELOAD_DIR` to a private absolute
+directory before serving. Start with a matching installation on each worker
+and leave its `objs/` files intact. The build command uses the same CUDA
+toolchain and architecture settings as the kernel package.
+
+```bash
+# From the checkout root, in the serving build environment
+export TOKENSPEED_RELOAD_DIR="$(mktemp -d)"
+ts serve MODEL --host 127.0.0.1 --port 8000 --allow-reload-forward &
+# Once ready, edit the CUDA sources, then run
+(cd tokenspeed-kernel/python &&
+  TOKENSPEED_KERNEL_BACKEND=cuda python setup.py build_reload --groups fused_topk_topp,flashinfer_softmax) &&
+  ts reload-forward --url http://127.0.0.1:8000
+```
+
+The command rebuilds the named groups in a temporary directory. After all
+links succeed it replaces each `<group>.so` atomically. Finish publishing
+before reloading to avoid mixing revisions. An unfiltered reload scans only
+the directory's top level and broadcasts changed builds by SHA-256. Check
+the digests in the reply and verify that your request uses the edited path.
+Removing a file leaves its version active. Republish an earlier build to
+restore it. `--modules` skips native discovery.
+
+Each rank uses GNU `nm` on first reload to enumerate installed exports and
+checks the candidate's TVM FFI argument and return types against them.
+A rejected group aborts the entire update. Warmup, graph recapture and
+rollback cover both Python and native changes. Loading executes native
+code before type checks. Keep tensor semantics, workspace layouts, handles
+and dependencies compatible. A crash or GPU hang cannot be rolled back.
+
+### Adding a prebuilt group
+
+Register the group in `KERNEL_GROUPS`, use `TVM_FFI_DLL_EXPORT_TYPED_FUNC`
+and call `load_prebuilt_library("group_name").function(...)` from the
+CUDA wrapper at launch time. The loader in
+`tokenspeed_kernel.thirdparty.cuda._prebuilt` owns the module cache.
+Retaining a function across forwards bypasses version changes. Install the
+new group once before starting the server. Ordinary groups require no
+separate reload registration or hand-written signatures.
+
+Review native state lifetimes before enabling a group. The following groups
+require a restart because the forward reload cannot safely replace their
+communication state, preloaded kernels, transfers or thread-local handles:
+`trtllm_comm`, `trtllm_mhc`, `attn_res`, `kvcacheio`, `dsv3_gemm` and
+`cublaslt_fp4_gemm`.
+
+Older installations without embedded schemas support only `fused_topk_topp`
+and `mhc_big_fuse`. Their individual absolute file settings
+`TOKENSPEED_RELOAD_FUSED_TOPK_TOPP` and `TOKENSPEED_RELOAD_MHC_BIG_FUSE`
+are also accepted. Configure each group through a single source.
+
 ## Optional: Call the reload endpoint directly
 
 Call the gateway's fan-out route to run the same operation without the CLI's
@@ -203,8 +258,8 @@ module in `modules` forces its re-execution.
 Kernels written in Triton, Gluon, and CuTe DSL reload. Restart the server for
 the following changes:
 
-- CUDA C++ kernels in the prebuilt `thirdparty/cuda` libraries, and vendor
-  libraries such as FlashInfer, TRT-LLM, and DeepGEMM.
+- CUDA C++ kernels outside the supported prebuilt groups above and
+  vendor libraries such as FlashInfer, TRT-LLM, and DeepGEMM.
 - A module's `__init__` method, parameters, buffers, or weight layout. The
   server loaded and processed the weights once at startup.
 - A different attention or MoE backend, which determines the KV cache or weight
