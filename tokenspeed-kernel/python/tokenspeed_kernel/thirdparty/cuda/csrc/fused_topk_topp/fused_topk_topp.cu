@@ -486,8 +486,8 @@ __launch_bounds__(BLOCK_SIZE) __global__ void applyKernel(
 
 // Keep the original 128-thread FP32 reduction tree and per-thread order.
 // A zero bit proves a whole warp of vectors is below the final threshold.
-// Budget up to 64 registers/thread for the eight independent float4 loads.
-__launch_bounds__(128, 8) __global__ void normalizeTopP(
+// Allow sixteen independent float4 loads per thread.
+__launch_bounds__(128, 4) __global__ void normalizeTopP(
     const float* __restrict__ probs, const int* ks, const float* ps,
     air_top_p::Counter<float>* __restrict__ topp_counters, int vocab_size, bool inPlaceSkip) {
     cudaGridDependencySynchronize();
@@ -520,24 +520,34 @@ __launch_bounds__(128, 8) __global__ void normalizeTopP(
     const auto* vec = reinterpret_cast<const float4*>(row + head);
     const int words = n / vectors;
     const int lane = threadIdx.x & 31;
-    // Prefetch 32 words per warp. Its eight successive loads correspond
-    // to every fourth bit of a word. Do not consult a mask for uncut
-    // or unaligned rows, or for the incomplete word at the end.
+    // Each lane checks one bitmap word for the warp. The warp owns
+    // every fourth group in that word. Uncut or unaligned rows read all words.
     const unsigned warpBits = 0x11111111u << (threadIdx.x / 32);
     for (int outer = 0; outer < words; outer += 32) {
         const int word = outer + lane;
         const unsigned mask =
             head == 0 && p < 1.f && word < words ? counter.activeGroups[word] : ~0u;
-        for (int w = outer; w < min(outer + 32, words); ++w) {
-            const unsigned bits = __shfl_sync(0xffffffff, mask, w % 32);
-            if (!(bits & warpBits)) continue;
-            float4 values[steps];
+        unsigned live = __ballot_sync(0xffffffff, word < words && (mask & warpBits));
+        while (live) {
+            // Pair the loads, not the sums: interleaving additions changes FP32 rounding.
+            const int firstWord = outer + __ffs(live) - 1;
+            live &= live - 1;
+            const bool paired = live != 0;
+            const int secondWord = outer + __ffs(live) - 1;
+            live &= live - 1;
+            float4 first[steps], second[steps];
 #pragma unroll
             for (int j = 0; j < steps; ++j) {
-                values[j] = vec[w * vectors + j * BLOCK_SIZE + threadIdx.x];
+                const int offset = j * BLOCK_SIZE + threadIdx.x;
+                first[j] = vec[firstWord * vectors + offset];
+                if (paired) second[j] = vec[secondWord * vectors + offset];
             }
 #pragma unroll
-            for (int j = 0; j < steps; ++j) add4(values[j]);
+            for (int j = 0; j < steps; ++j) add4(first[j]);
+            if (paired) {
+#pragma unroll
+                for (int j = 0; j < steps; ++j) add4(second[j]);
+            }
         }
     }
     for (int i = words * vectors + threadIdx.x; i < n; i += BLOCK_SIZE) add4(vec[i]);
