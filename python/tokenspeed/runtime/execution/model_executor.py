@@ -2129,6 +2129,10 @@ class ModelExecutor:
         """
         rows = accept_lengths.shape[0]
         scaled_length = self._simulated_accept_length
+        if scaled_length is None and getattr(
+            self.sampling_backend, "force_applied", False
+        ):
+            return accept_lengths
         if scaled_length is None or rows == 0:
             return self._apply_force_single_token_verify(
                 accept_lengths, row_offset, rows
@@ -2581,6 +2585,7 @@ class ModelExecutor:
                     if self.runtime_states.point_proposals
                     else None
                 ),
+                force_single_token=self.input_buffers.force_single_token_verify_buf,
             )
 
         if self.capturable_grammar is not None:

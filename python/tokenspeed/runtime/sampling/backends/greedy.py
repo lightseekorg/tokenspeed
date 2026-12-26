@@ -375,6 +375,7 @@ class GreedySamplingBackend(SamplingBackend):
             raise ValueError("packed greedy verification requires plain chain sampling")
         bs = candidates.shape[0]
         num_tokens_per_req = candidates.shape[1]
+        self.force_applied = False
         if tree is None:
             # Both laws are point masses. Once the producer and its selected
             # mass have been validated by the executor, RS accepts exactly
@@ -448,6 +449,10 @@ class GreedySamplingBackend(SamplingBackend):
             if candidates.is_cuda and _verify_chain_greedy_cuda is error_fn:
                 # The verify, the forced acceptance and the bonus in one launch
                 # (the same work as the real verify).
+                force = sampling_info.force_single_token
+                if force is not None:
+                    row_offset = sampling_info.batch_row_offset
+                    force = force[row_offset : row_offset + bs]
                 verify_chain_greedy_finish(
                     predict,
                     accept_index,
@@ -455,7 +460,9 @@ class GreedySamplingBackend(SamplingBackend):
                     candidates.to(torch.int32),
                     target_predict,
                     synthetic,
+                    force,
                 )
+                self.force_applied = force is not None
             else:
                 _verify_chain_greedy(
                     predicts=predict,

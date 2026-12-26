@@ -283,11 +283,13 @@ def _verify_chain_greedy_finish_kernel(
     candidates_ptr,
     targets_ptr,
     lengths_ptr,
+    force_ptr,
     candidates_stride,
     targets_stride,
     WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
     SYNTHETIC: tl.constexpr,
+    FORCE: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     col = tl.arange(0, BLOCK)
@@ -318,6 +320,8 @@ def _verify_chain_greedy_finish_kernel(
         index.to(accept_index_ptr.dtype.element_ty),
         live,
     )
+    if FORCE:
+        accepted = tl.where(tl.load(force_ptr + row) != 0, 1, accepted)
     tl.store(accept_length_ptr + row, accepted.to(accept_length_ptr.dtype.element_ty))
 
 
@@ -328,6 +332,7 @@ def verify_chain_greedy_finish(
     candidates: torch.Tensor,
     target_predict: torch.Tensor,
     synthetic_lengths: torch.Tensor | None = None,
+    force_single: torch.Tensor | None = None,
 ) -> None:
     """A greedy chain's verify outputs with the bonus counted, in one launch.
 
@@ -345,6 +350,7 @@ def verify_chain_greedy_finish(
         target_predict: int32 or int64 ``[bs, N]``, unit column stride.
         synthetic_lengths: Optional ``[bs]`` forced lengths (past ``N`` count
             as ``N``).
+        force_single: Optional bool ``[bs]``: rows whose accept length is 1.
     """
     _check_chain_inputs(
         predicts, accept_index, accept_length, candidates, target_predict
@@ -368,11 +374,13 @@ def verify_chain_greedy_finish(
         candidates,
         targets,
         synthetic_lengths,
+        force_single,
         candidates.stride(0),
         targets.stride(0),
         WIDTH=width,
         BLOCK=triton.next_power_of_2(width),
         SYNTHETIC=synthetic_lengths is not None,
+        FORCE=force_single is not None,
         num_warps=1,
     )
 

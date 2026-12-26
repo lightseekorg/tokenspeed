@@ -223,6 +223,7 @@ class SamplingBackend(ABC):
     # Backends that can consume zero-copy 3-D untransposed decode logits
     # ``[rows, tp_size, vocab_shard]`` directly from all-to-all exchange.
     supports_untransposed_logits: bool = False
+    force_applied: bool = False
 
     # Subclasses that hold per-pool-idx state (scalars like temperature /
     # top_k, plus large rows like _counts / _logit_bias) flip this to True
