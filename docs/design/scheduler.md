@@ -413,8 +413,10 @@ capacity model (§1.4) states the same split.
 ### 1.1 Head-of-line: an incomplete prefill holds the queue
 
 Local prefill scheduling is selected once when Scheduler is constructed.
-The PrefillPolicy factory selects fifo or short-prefill-first through
-`--prefill-scheduling-policy`. The `--enable-short-prefill-first` flag is
+The PrefillPolicy factory selects FIFO or shortest-first ordering through
+`--prefill-scheduling-policy`. The early variant uses the same shortest-first
+ordering for regular batches and changes the interval rules (§3.3).
+The `--enable-short-prefill-first` flag is
 temporarily retained for backward compatibility; use
 `--prefill-scheduling-policy short-prefill-first` for new configurations and
 migrate existing uses to it. Omitting both selectors preserves the existing
@@ -2098,8 +2100,9 @@ reserve is needed — scheduling order is the capacity priority.
 is off): a round that schedules a local prefill chunk owes the running decodes
 `N` decode rounds. Until they have run, decodes are scheduled first, and a
 round that scheduled any skips the prefill phases. Every chunk starts a new
-interval, but no prompt is held back more than `N` rounds in total. Each
-`Submitted` or `Prefilling` request that a round does not schedule counts the
+interval. Without the additional policies below, no prompt is held back more
+than `N` rounds in total. Each `Submitted` or `Prefilling` request that a
+round does not schedule counts the
 rounds in which the interval skipped the prefill phases while it waited
 (`Request::PrefillDeferredRounds`). The count is never reset: a victim
 retracted in such a round counts the round, and the count survives the
@@ -2140,8 +2143,8 @@ throughout. With `K`, an overdue prompt suspends the interval only until `K`
 prefill rounds have run back to back; the round that reaches `K` owes the
 decodes the whole interval again, and no overdue prompt suspends that one.
 In exchange the held-back count restarts whenever a round runs one of the
-prompt's chunks, so the `N`-round bound applies to each chunk rather than to
-the prompt in total: a prompt in `c` chunks waits up to about `c` intervals.
+prompt's chunks. Without early batches, the `N`-round bound applies to each
+chunk. A prompt in `c` chunks waits up to about `c` intervals.
 A run counts only rounds that hold a decode back: a round with nothing ready
 to decode ends the run (prefill while nothing decodes stalls nothing and is
 not limited), and in mixed mode so does every round that decodes beside its
@@ -2175,6 +2178,37 @@ below `T` runs its prefill beside the decodes, which ends the run, so `K`
 never forces a round there. While few
 requests decode, this trades their token latency for first-token latency; at
 or above `T`, and with `T` unset, every plan is unchanged.
+
+**Early short prefills** (`short-prefill-first-early`, opt-in). A non-mixed
+fused engine can use one early batch between regular prefill batches. This
+policy requires shortest-first ordering with aging disabled, a decode threshold
+of at least one, a consecutive cap of one, an interval of at least 49, and no
+minimum interval or chunk yielding.
+
+While the threshold holds and the interval still owes decodes, at least one
+decode must already have run and no incomplete prompt may be waiting. The
+scheduler considers submitted requests held back through at least 48 decode
+rounds. It opens an early batch only when two whole prompts fit the available
+slots and the smaller of 8,192 tokens and the current forward budget, including
+prefix replay. To limit work on decode rounds, the scheduler probes at most
+32 waiting prompts per attempt. On deeper queues it rotates through waiting
+prompts and rechecks the previous shortest by request ID within the same
+budget. Finishing decodes and rounds with the prefill gate closed do not move
+the cursor or drop the saved prompt.
+It ranks the probed prompts by remaining input, breaking ties in submission
+order. Normal admission rechecks each prefix and page allocation. If a later
+admission fails, already admitted prompts still run. If none fits, decode
+continues. An optional attempt cannot trigger retraction.
+
+After an early batch, one of every 16 decode rounds already served counts
+toward the next interval. For a 96-round interval interrupted after 48
+decodes, the next regular prefill therefore waits 93 decodes while the
+threshold holds. The next regular prefill restores the full interval and
+enables one more early batch. Only plan counters determine timing across
+ranks. The tradeoff is that a long prompt may have to wait through the
+additional batch and the restarted interval. For example, a long prompt
+held for 95 rounds before an early batch can wait 91 more rounds, or 186
+in total. The interval is not a per-chunk wait limit under this policy.
 
 **Retraction:** the shared victim rule (§2): incomplete prefills first, then
 decode work. The Host cache decides the image's split, not whether there is

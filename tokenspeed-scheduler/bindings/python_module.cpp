@@ -223,7 +223,8 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .value("Disabled", tokenspeed::ShortPrefillAging::kDisabled);
     nb::enum_<tokenspeed::PrefillSchedulingPolicyKind>(scheduler_config, "PrefillSchedulingPolicy")
         .value("Fifo", tokenspeed::PrefillSchedulingPolicyKind::kFifo)
-        .value("ShortPrefillFirst", tokenspeed::PrefillSchedulingPolicyKind::kShortPrefillFirst);
+        .value("ShortPrefillFirst", tokenspeed::PrefillSchedulingPolicyKind::kShortPrefillFirst)
+        .value("ShortPrefillFirstEarly", tokenspeed::PrefillSchedulingPolicyKind::kShortPrefillFirstEarly);
 
     nb::enum_<tokenspeed::SchedulerConfig::HostWritePolicy>(scheduler_config, "HostWritePolicy")
         .value("Unspecified", tokenspeed::SchedulerConfig::HostWritePolicy::kUnspecified)

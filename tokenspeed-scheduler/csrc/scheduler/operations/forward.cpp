@@ -2558,7 +2558,8 @@ void Scheduler::buildDecodeWorkerPlan(AdmissionFeedback& feedback, PlanBuild& bu
 // run back to back; the round that reaches K owes the decodes the whole
 // interval again, which no overdue prompt can suspend. In exchange the
 // held-back count restarts whenever a prompt's chunk runs, so the N-round
-// bound applies to each chunk, not to the prompt in total.
+// bound normally applies per chunk. An early batch can restart the
+// interval before it expires, extending the wait for other prompts.
 // With prefill_interval_min_decoding T (which requires K), N and M (held or
 // not) are owed only while at least T requests are ready to decode before
 // the round. With fewer, K still bounds the run: once K prefill rounds in a
@@ -2571,8 +2572,9 @@ void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, st
     maybeForceRetraction(build, candidates, write_back_operations);
 
     const bool new_prompts_sealed = scheduleReadmission(feedback, build, candidates);
+    const bool threshold_met = intervalDecodingThresholdMet(candidates);
     const bool interval_owes_decodes =
-        intervalDecodingThresholdMet(candidates)
+        threshold_met
             ? (prefill_min_rounds_left_ > 0 || (prefill_deferral_rounds_left_ > 0 &&
                                                 !(prefillSuspensionAllowed() && prefillDeferralExhausted(candidates))))
             : prefillRunCappedBelowThreshold();
@@ -2589,6 +2591,22 @@ void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, st
         decodes_waiting = std::ranges::any_of(
             candidates, [](const Request* request) { return request->IsAnyOf<fsm::PrefillDone, fsm::Decoding>(); });
     }
+    bool early_prefill = false;
+    if (config_.prefill_scheduling_policy == PrefillSchedulingPolicyKind::kShortPrefillFirstEarly && threshold_met &&
+        interval_owes_decodes && !last_prefill_was_early_ && !new_prompts_sealed && build.options.allow_prefill &&
+        prefill_deferral_rounds_left_ < config_.prefill_decode_interval) {
+        // Optional work must never make a waiting prompt a retraction blocker.
+        AdmissionFeedback optional_feedback;
+        PrefillContext context{*this,      optional_feedback,  build,
+                               candidates, new_prompts_sealed, config_.decode_input_tokens};
+        const auto budget_before = build.token_budget;
+        early_prefill = early_prefill_search_.TrySchedule(context);
+        if (early_prefill) {
+            spdlog::info("[Scheduler] early prefill: {} requests, {} input tokens, {} decodes served",
+                         build.prefilled.size(), budget_before - build.token_budget,
+                         config_.prefill_decode_interval - prefill_deferral_rounds_left_);
+        }
+    }
     if (config_.enable_mixed_prefill_decode) {
         // The decode batch's prefill reserve exists to protect a prefill that
         // may ride beside it; with the delay gate closed no prefill can, so
@@ -2599,12 +2617,12 @@ void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, st
             });
         build.pending_prefill_reserve = has_local_prefill ? MinPrefillChunkTokens(coordinator_) : 0;
         scheduleDecodeBatch(feedback, build, candidates);
-    } else if (interval_owes_decodes) {
+    } else if (interval_owes_decodes && !early_prefill) {
         scheduleDecodeBatch(feedback, build, candidates);
     }
 
     const bool prefill_phases_skipped = interval_owes_decodes && build.pushed_decode;
-    if (build.options.allow_prefill && !prefill_phases_skipped) {
+    if (build.options.allow_prefill && !prefill_phases_skipped && !early_prefill) {
         // Resident chunks are held back with the fresh prompts: a chunk that
         // keeps extending every round would keep the whole attention-DP group
         // out of its decode path for exactly as long, which is what batching
@@ -2642,7 +2660,12 @@ void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, st
         }
     }
     if (build.pushed_prefill) {
-        prefill_deferral_rounds_left_ = config_.prefill_decode_interval;
+        // Credit one of every 16 decodes already served so an early group
+        // does not restart the entire wait for a queued long prompt.
+        const auto interval = config_.prefill_decode_interval;
+        const auto credit = early_prefill ? (interval - prefill_deferral_rounds_left_) / 16 : 0;
+        prefill_deferral_rounds_left_ = interval - credit;
+        last_prefill_was_early_ = early_prefill;
         prefill_min_rounds_left_ = config_.prefill_decode_min_interval;
     } else if (build.pushed_decode) {
         prefill_deferral_rounds_left_ = std::max(prefill_deferral_rounds_left_ - 1, 0);

@@ -307,14 +307,89 @@ private:
 
 }  // namespace
 
+bool EarlyPrefillSearch::TrySchedule(PrefillSchedulingContext& context) {
+    constexpr std::size_t kMaxProbes = 32;
+    constexpr std::int32_t kMaxEarlyTokens = 8192;
+    const auto budget = context.Budget();
+    if (budget.stopped || budget.request_slots < 2 || budget.batch_slots < 2 || budget.tokens < 2) return false;
+
+    const auto candidates = context.Candidates();
+    // Keep the cursor independent of running decodes. A resident chunk
+    // always keeps its place, even if two submitted prompts are ready.
+    // A closed prefill gate rejects every prompt alike, so it returns here,
+    // before the cursor or the saved shortest prompt changes.
+    std::vector<std::size_t> waiting;
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+        const auto* request = candidates[i];
+        if (request->Is<fsm::Prefilling>()) return false;
+        if (request->Is<fsm::Submitted>() && request->PrefillDeferredRounds() >= SchedulerConfig::kEarlyPrefillRounds &&
+            context.Eligible(*request) && context.PrefillAllowed(*request)) {
+            waiting.push_back(i);
+        }
+    }
+    if (waiting.size() < 2) return false;
+
+    // Rotate through deep queues. If the previous shortest is outside this
+    // window, spend one probe on it so prompts in different windows can pair.
+    const bool rotate = waiting.size() > kMaxProbes;
+    if (rotate) {
+        next_ %= waiting.size();
+        std::rotate(waiting.begin(), waiting.begin() + next_, waiting.end());
+        auto advance = kMaxProbes;
+        if (previous_best_id_) {
+            const auto tail = std::span{waiting}.subspan(kMaxProbes);
+            const auto saved = std::ranges::find(tail, *previous_best_id_,
+                                                 [&](std::size_t i) -> const auto& { return candidates[i]->Id(); });
+            if (saved != tail.end()) {
+                --advance;
+                waiting[advance] = *saved;
+            }
+        }
+        next_ = (next_ + advance) % waiting.size();
+        waiting.resize(kMaxProbes);
+        std::ranges::sort(waiting);
+    }
+
+    const auto limit = std::min(budget.tokens, kMaxEarlyTokens);
+    std::vector<WholePrompt> prompts;
+    for (const auto i : waiting) {
+        auto* request = candidates[i];
+        const auto tokens = context.WholePromptTokens(*request, nullptr);
+        if (tokens && *tokens <= limit) {
+            prompts.push_back(
+                {i, request, *tokens, CeilDiv(request->PrefillSize(), context.Config().prefix_granularity)});
+        }
+    }
+    std::ranges::stable_sort(prompts, {}, &WholePrompt::tokens);
+    previous_best_id_.reset();
+    if (rotate && !prompts.empty()) previous_best_id_ = prompts.front().request->Id();
+    if (prompts.size() < 2 || prompts[1].tokens > limit - prompts[0].tokens) return false;
+
+    if (context.Config().max_kv_page_num > 0 && std::int64_t{prompts[0].pages} + prompts[1].pages > budget.kv_pages)
+        return false;
+
+    // The first admission can change the next prefix match. Recheck the
+    // remaining quota on every admission and never start a partial chunk.
+    auto left = limit;
+    for (const auto& prompt : prompts) {
+        if (prompt.tokens > left || context.Budget().request_slots == 0) break;
+        const auto result =
+            context.Admit({{prompt.index, prompt.request}, left, 0, PrefillCompletion::kRequireComplete});
+        if (result.status != PrefillAdmissionStatus::kScheduled) break;
+        left -= result.input_tokens;
+    }
+    return left < limit;
+}
+
 std::unique_ptr<PrefillPolicy> MakePrefillPolicy(PrefillSchedulingPolicyKind kind, ShortPrefillAging aging) {
     switch (kind) {
         case PrefillSchedulingPolicyKind::kFifo:
             return std::make_unique<FifoPrefillPolicy>();
         case PrefillSchedulingPolicyKind::kShortPrefillFirst:
+        case PrefillSchedulingPolicyKind::kShortPrefillFirstEarly:
             return std::make_unique<ShortPrefillFirstPolicy>(aging);
     }
-    throw std::invalid_argument("Scheduler: prefill_scheduling_policy must be fifo or short-prefill-first");
+    throw std::invalid_argument("Scheduler: unknown prefill_scheduling_policy");
 }
 
 }  // namespace tokenspeed

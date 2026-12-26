@@ -2145,8 +2145,9 @@ protected:
     // "-" for no forward. `chunking` names prompts whose chunk this round
     // leaves incomplete (an intermediate chunk produces no token). Retraction
     // images and restores the plan starts land with it.
-    std::string Round(const std::set<std::string>& chunking = {}) {
-        const ExecutionPlan plan = PlanOnce();
+    std::string Round(const std::set<std::string>& chunking = {}) { return Land(PlanOnce(), chunking); }
+
+    std::string Land(const ExecutionPlan& plan, const std::set<std::string>& chunking = {}) {
         AckImageStores(plan);
         AckRestores(plan);
         const ForwardBatch* batch = FindForwardBatch(plan);
@@ -2161,6 +2162,208 @@ protected:
         return ran;
     }
 };
+
+class EarlyPrefillSuite : public PrefillDecodeIntervalSuite {
+protected:
+    SchedulerConfig MakeConfig() override {
+        auto cfg = PrefillDecodeIntervalSuite::MakeConfig();
+        cfg.prefill_scheduling_policy = PrefillSchedulingPolicyKind::kShortPrefillFirstEarly;
+        cfg.short_prefill_aging = ShortPrefillAging::kDisabled;
+        cfg.prefill_decode_interval = 96;
+        cfg.max_consecutive_prefill_rounds = 1;
+        cfg.prefill_interval_min_decoding = 1;
+        cfg.max_scheduled_tokens = 12288;
+        cfg.device_allocator.total_pages = 16384;
+        cfg.cache_groups.front().total_pages = cfg.device_allocator.total_pages;
+        SetTestSnapshotPool(cfg);
+        return cfg;
+    }
+
+    void StartDecode() {
+        Submit(MakeRequestSpec("a", 1));
+        ASSERT_EQ(Round(), "P:a");
+    }
+
+    void Decode(std::int32_t rounds, const std::string& ids) {
+        for (std::int32_t i = 0; i < rounds; ++i) {
+            SCOPED_TRACE(i);
+            ASSERT_EQ(Round(), "D:" + ids);
+        }
+    }
+
+    // Plans with the prefill watermark applied: above 90 percent active
+    // pages the gate is closed for every submitted prompt.
+    std::string WatermarkRound() {
+        return Land(scheduler_->NextExecutionPlan(
+            Scheduler::PlanOptions{.allow_prefill = true, .apply_prefill_watermark = true}));
+    }
+};
+
+TEST_F(EarlyPrefillSuite, BothPromptsMustWaitAndTheYoungerNeighborStaysQueued) {
+    StartDecode();
+    Submit(MakeRequestSpec("b", 4, 10000));
+    Decode(1, "a");
+    Submit(MakeRequestSpec("c", 2, 20000));
+    Decode(47, "a");
+    Submit(MakeRequestSpec("d", 1, 30000));
+    Decode(1, "a");
+    EXPECT_EQ(Round(), "P:cb");
+    EXPECT_EQ(Round(), "D:abc");
+}
+
+TEST_F(EarlyPrefillSuite, OneExceptionThenRegularIntervalAndStableTies) {
+    StartDecode();
+    Submit({MakeRequestSpec("b", 2, 10000), MakeRequestSpec("c", 2, 20000)});
+    Decode(48, "a");
+    ASSERT_EQ(Round(), "P:bc");
+    Submit({MakeRequestSpec("d", 2, 30000), MakeRequestSpec("e", 2, 40000)});
+    // Three of the previous 48 decodes count toward the next interval.
+    Decode(93, "abc");
+    ASSERT_EQ(Round(), "P:de");
+    Submit({MakeRequestSpec("f", 2, 50000), MakeRequestSpec("g", 2, 60000)});
+    Decode(48, "abcde");
+    EXPECT_EQ(Round(), "P:fg");
+}
+
+TEST_F(EarlyPrefillSuite, ShortPromptsInSeparateProbeWindowsSurviveDecoderCompletion) {
+    Submit({MakeRequestSpec("a", 1), MakeRequestSpec("x", 1, 500)});
+    ASSERT_EQ(Round(), "P:ax");
+    Submit(MakeRequestSpec("b", 2048, 10000));
+    for (int i = 0; i < 96; ++i) {
+        if (i == 63) Submit(MakeRequestSpec("c", 2048, 20000));
+        // These prompts exceed the remaining budget by two tokens.
+        Submit(MakeRequestSpec("long" + std::to_string(i), 2049, 30000 + i * 5000));
+    }
+    // The first two bounded searches cannot reach c. The third rechecks b.
+    Decode(49, "ax");
+    SendFinish("a");
+    Decode(1, "x");
+    EXPECT_EQ(Round(), "P:bc");
+    EXPECT_EQ(Round(), "D:xbc");
+}
+
+class EarlyPrefillWatermarkSuite : public EarlyPrefillSuite {
+protected:
+    SchedulerConfig MakeConfig() override {
+        auto cfg = EarlyPrefillSuite::MakeConfig();
+        cfg.device_allocator.total_pages = 6400;
+        cfg.cache_groups.front().total_pages = cfg.device_allocator.total_pages;
+        SetTestSnapshotPool(cfg);
+        return cfg;
+    }
+};
+
+TEST_F(EarlyPrefillWatermarkSuite, ClosedGateKeepsTheSearchPosition) {
+    // The decoder holds more than 90 percent of the pages.
+    Submit(MakeRequestSpec("a", 5800));
+    ASSERT_EQ(Round(), "P:a");
+    Submit(MakeRequestSpec("b", 2, 10000));
+    for (int i = 0; i < 96; ++i) {
+        if (i == 32) Submit(MakeRequestSpec("c", 2, 20000));
+        // These prompts exceed the early budget on their own.
+        Submit(MakeRequestSpec("long" + std::to_string(i), 4097, 30000 + i * 5000));
+    }
+    // The first bounded search finds only b. The closed gate must not move
+    // the search past c's window or drop b, so the next open search pairs.
+    Decode(49, "a");
+    ASSERT_EQ(WatermarkRound(), "D:a");
+    EXPECT_EQ(Round(), "P:bc");
+    EXPECT_EQ(Round(), "D:abc");
+}
+
+TEST_F(EarlyPrefillSuite, LateEarlyBatchCanDelayALongPromptBeyondOneInterval) {
+    StartDecode();
+    Submit(MakeRequestSpec("b", 4097, 10000));
+    Decode(47, "a");
+    Submit({MakeRequestSpec("c", 2, 20000), MakeRequestSpec("d", 2, 30000)});
+    Decode(48, "a");
+    ASSERT_EQ(Round(), "P:cd");
+    // The pair runs after 95 decodes. Five count toward the next 96.
+    Decode(91, "acd");
+    EXPECT_EQ(Round(), "P:b");
+}
+
+TEST_F(EarlyPrefillSuite, WholePromptsMayExactlyFillTheEarlyBudget) {
+    StartDecode();
+    Submit({MakeRequestSpec("b", 2048, 10000), MakeRequestSpec("c", 2048, 20000), MakeRequestSpec("d", 2049, 30000)});
+    Decode(48, "a");
+    EXPECT_EQ(Round(), "P:bc");
+    EXPECT_EQ(Round(), "D:abc");
+}
+
+TEST_F(EarlyPrefillSuite, OneFittingPromptDoesNotOpenTheInterval) {
+    StartDecode();
+    Submit({MakeRequestSpec("b", 1, 10000), MakeRequestSpec("c", 4096, 20000)});
+    Decode(96, "a");
+    EXPECT_EQ(Round(), "P:bc");
+}
+
+TEST_F(EarlyPrefillSuite, PageBudgetMustFitBothPromptsBeforeOpening) {
+    auto cfg = MakeConfig();
+    cfg.max_kv_page_num = 3;
+    scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(cfg));
+    StartDecode();
+    Submit({MakeRequestSpec("b", 2, 10000), MakeRequestSpec("c", 2, 20000)});
+    Decode(48, "a");
+    EXPECT_EQ(Round(), "D:a");
+}
+
+TEST_F(EarlyPrefillSuite, FailedSecondAllocationPreservesFirstPromptAndDecoder) {
+    auto cfg = MakeConfig();
+    cfg.device_allocator.total_pages = 1024;
+    cfg.cache_groups.front().total_pages = cfg.device_allocator.total_pages;
+    SetTestSnapshotPool(cfg);
+    scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(cfg));
+    StartDecode();
+    // Either prompt fits on its own, but the pool cannot hold both.
+    Submit({MakeRequestSpec("b", 512, 10000), MakeRequestSpec("c", 640, 20000)});
+    Decode(48, "a");
+    ASSERT_EQ(Round(), "P:b");
+    Decode(4, "ab");
+    SendFinish("b");
+    Decode(89, "a");
+    EXPECT_EQ(Round(), "P:c");
+}
+
+TEST_F(EarlyPrefillSuite, ReusedPrefixDoesNotConsumeTheEarlyInputBudget) {
+    Submit(MakeRequestSpec("h", 4200, 10000));
+    ASSERT_EQ(Round(), "P:h");
+    SendFinish("h");
+    StartDecode();
+    Submit({MakeRequestSpec("b", 4201, 10000), MakeRequestSpec("c", 2, 30000)});
+    Decode(48, "a");
+    EXPECT_EQ(Round(), "P:bc");
+}
+
+TEST_F(EarlyPrefillSuite, NoEarlyRoundWithOnlyOneFreeSlot) {
+    auto cfg = MakeConfig();
+    cfg.max_resident_requests = cfg.max_batch_size = 2;
+    scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(cfg));
+    StartDecode();
+    Submit({MakeRequestSpec("b", 2, 10000), MakeRequestSpec("c", 2, 20000)});
+    Decode(96, "a");
+    EXPECT_EQ(Round(), "P:b");
+}
+
+TEST_F(EarlyPrefillSuite, ResidentChunkKeepsItsPlace) {
+    StartDecode();
+    Submit(MakeRequestSpec("b", 6145, 10000));
+    Decode(96, "a");
+    ASSERT_EQ(Round({"b"}), "P:b");
+    Submit({MakeRequestSpec("c", 2, 30000), MakeRequestSpec("d", 2, 40000)});
+    Decode(96, "a");
+    EXPECT_EQ(Round(), "P:bcd");
+}
+
+TEST_F(EarlyPrefillSuite, OrdinaryShortFirstHasNoException) {
+    auto cfg = MakeConfig();
+    cfg.prefill_scheduling_policy = PrefillSchedulingPolicyKind::kShortPrefillFirst;
+    scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(cfg));
+    StartDecode();
+    Submit({MakeRequestSpec("b", 2, 10000), MakeRequestSpec("c", 2, 20000)});
+    Decode(96, "a");
+    EXPECT_EQ(Round(), "P:bc");
+}
 
 TEST_F(PrefillDecodeIntervalSuite, ANewPromptWaitsForTheIntervalsDecodeRounds) {
     Submit(MakeRequestSpec("a", 2));

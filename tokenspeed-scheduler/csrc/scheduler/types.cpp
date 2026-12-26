@@ -135,8 +135,20 @@ void SchedulerConfig::Validate() const {
             case PrefillSchedulingPolicyKind::kFifo:
             case PrefillSchedulingPolicyKind::kShortPrefillFirst:
                 break;
+            case PrefillSchedulingPolicyKind::kShortPrefillFirstEarly:
+                if (role != Role::kFused || enable_mixed_prefill_decode ||
+                    short_prefill_aging != ShortPrefillAging::kDisabled || max_consecutive_prefill_rounds != 1 ||
+                    prefill_decode_interval <= kEarlyPrefillRounds || prefill_decode_min_interval != 0 ||
+                    prefill_interval_min_decoding < 1 || prefill_chunk_yield_tokens != 0) {
+                    throw std::invalid_argument(
+                        "Scheduler: short-prefill-first-early requires a non-mixed fused engine, "
+                        "--short-prefill-aging none, --max-consecutive-prefill-rounds 1, --prefill-decode-interval >= "
+                        "49, "
+                        "--prefill-decode-min-interval 0, --prefill-interval-min-decoding >= 1 and no chunk yielding");
+                }
+                break;
             default:
-                throw std::invalid_argument("Scheduler: prefill_scheduling_policy must be fifo or short-prefill-first");
+                throw std::invalid_argument("Scheduler: unknown prefill_scheduling_policy");
         }
     }
     if (max_kv_page_num < 0) {
@@ -205,7 +217,8 @@ void SchedulerConfig::Validate() const {
             "Scheduler: demote_superseded_state_checkpoints requires state_checkpoint_in_forward");
     }
     if (short_prefill_aging != ShortPrefillAging::kBypass && !enable_short_prefill_first &&
-        prefill_scheduling_policy != PrefillSchedulingPolicyKind::kShortPrefillFirst) {
+        prefill_scheduling_policy != PrefillSchedulingPolicyKind::kShortPrefillFirst &&
+        prefill_scheduling_policy != PrefillSchedulingPolicyKind::kShortPrefillFirstEarly) {
         throw std::invalid_argument(
             "Scheduler: non-default --short-prefill-aging requires short-prefill-first scheduling");
     }

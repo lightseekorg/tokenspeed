@@ -25,6 +25,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 
 namespace tokenspeed {
 
@@ -93,6 +94,19 @@ public:
     virtual std::int32_t EstimateRemaining(Request& request) = 0;
     virtual std::optional<std::int32_t> WholePromptTokens(Request& request, Request* resident_holder) = 0;
     virtual PrefillAdmission Admit(const PrefillAllocation& allocation) = 0;
+};
+
+// Search a bounded part of the waiting queue on each held decode round.
+class EarlyPrefillSearch {
+public:
+    // Returns true only if at least one complete prompt was scheduled.
+    bool TrySchedule(PrefillSchedulingContext& context);
+
+private:
+    // Cursor in the waiting queue. Recheck the saved request by ID because
+    // completions and cancellations can change candidate positions.
+    std::size_t next_{0};
+    std::optional<std::string> previous_best_id_;
 };
 
 class PrefillPolicy {
