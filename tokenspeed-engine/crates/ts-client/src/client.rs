@@ -1117,6 +1117,7 @@ impl EngineClient {
     /// flight. A concurrent terminal result takes precedence if it arrives
     /// before local detachment. A failed or interrupted send leaves any still
     /// active stream attached for retry. Use a fresh id for each submission.
+    /// Success confirms neither scheduler cancellation nor transfer retirement.
     pub async fn abort(&self, rid: &str) -> Result<bool> {
         let Some(tx) = self.shared.send_abort(rid).await? else {
             return Ok(false);

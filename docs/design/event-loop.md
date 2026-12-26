@@ -1012,7 +1012,7 @@ scheduler's state advances, and why:
   finished requests must release through `DataPlane::release` with a replay
   retirement fence) before `plan_and_dispatch` plans new device work or
   unlocks the scheduler.
-* **Tail of the round** — forward results and PD transfer events, funneled
+* **Tail of the round** — forward results, PD transfer events and aborts, funneled
   through the round's single `events` list, through `advance`; all events
   must advance before the *next* round plans. While a forward runs,
   `service_inputs_and_feedback` uses the same calls to apply peer
@@ -1024,6 +1024,29 @@ scheduler's state advances, and why:
   Each member holds the source pages until the protocol allows close.
   `advance_peer` advances the reader clock and applies reader feedback in
   the agreed order.
+
+An abort only marks the request's output state when it arrives. On the fused
+and decode roles, the cancellation waits for a commit in two cases: a
+dispatched forward computes the prompt's end or decodes the request, or the
+scheduler will still decode it (`Scheduler::AbortAwaitsDecode`). That commit
+ends the request. A publishable result ends it with `Finish`, which publishes
+its final cache state and stores the generated pages to the Host tiers. A
+numerically corrupted result, or a deferred decode state the device did not
+end with `REQUEST_ENDED`, ends it with `Abort`, which publishes nothing. On
+the prefill role the commit leaves completion to the transfer, so the abort
+waits for a dispatched forward's commit, then ends the request. After the
+round's commits and transfer events, `OutputProcessor::end_aborted` ends every
+other aborted request the scheduler holds, with an `Abort` event and its
+release in the same tail. A waiting request, one between prompt chunks, or one
+whose retraction image or restore still waits for its ACK, therefore needs no
+further forward. Requests end in admission order, so mirrored schedulers free
+resources alike. Requests not yet submitted stay with the grammar, embedding
+or withheld-admission owner that reaps them. An abort received while a forward
+runs waits for that round's tail: nothing can be planned into the freed
+resources earlier.
+
+The release does not retire cache or PD transfers: their tickets keep the
+copy pins, pages and restore row until the replica-agreed ACK or stop.
 
 Anything that produces scheduler events (a new transfer backend, a new async
 op kind) either returns events into one of these points or adds a new

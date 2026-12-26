@@ -523,6 +523,25 @@ pub enum Role {
     Decode,
 }
 
+/// Whether `row` computes part of a prompt without reaching its end.
+fn is_mid_chunk(batch: &ForwardBatchView, row: usize) -> bool {
+    row < batch.num_extends
+        && batch.extend_prefix_lens[row] + batch.input_lengths[row] < batch.prefill_lengths[row]
+}
+
+/// Whether an aborted `rid` must wait for `batch` to commit. On the fused and
+/// decode roles that commit ends it: a publishable result's finish publishes
+/// the request's final cache state and stores the generated pages to the Host,
+/// which an abort event would not. On the prefill role the abort event follows
+/// the commit.
+pub(crate) fn abort_awaits_commit(batch: &ForwardBatchView, rid: &str) -> bool {
+    batch
+        .request_ids
+        .iter()
+        .enumerate()
+        .any(|(row, id)| id == rid && !is_mid_chunk(batch, row))
+}
+
 fn finish(rid: &str, publishable: bool) -> ForwardEvent {
     // Abort rather than Finish keeps the request's pages out of the prefix
     // caches: numerically corrupted KV, or a deferred decode state the device
@@ -594,6 +613,9 @@ pub struct OutputProcessor {
     states: HashMap<String, RequestState>,
     /// Aborts for requests not registered yet, oldest first.
     pending_aborts: VecDeque<(String, Instant)>,
+    /// Registered requests marked aborted and not known to have ended, by
+    /// admission identity and id.
+    aborting: Vec<(u64, String)>,
     /// Verify width with speculation.
     spec_num_tokens: Option<usize>,
     /// The server's streaming interval.
@@ -659,6 +681,7 @@ impl OutputProcessor {
         Self {
             states: HashMap::new(),
             pending_aborts: VecDeque::new(),
+            aborting: Vec::new(),
             spec_num_tokens,
             stream_interval,
             physical_context_len,
@@ -1157,6 +1180,9 @@ impl OutputProcessor {
             self.pending_aborts.remove(index);
             state.abort("AbortReq from client", false, None);
         }
+        if state.to_abort {
+            self.aborting.push((state.admission, rid.clone()));
+        }
         if self.role == Role::Decode {
             // The prompt was computed on the prefill node.
             state.computed_length = state.prompt_len;
@@ -1415,22 +1441,26 @@ impl OutputProcessor {
         if !state.to_abort && !state.finished_output {
             state.abort(message, true, status_code);
         }
+        self.end_failed(rid, state, &mut committed);
+        committed
+    }
+
+    /// End a request taken out of `states` whose result no commit delivers.
+    /// Only a client's own abort stays silent.
+    fn end_failed(&mut self, rid: &str, mut state: RequestState, committed: &mut Committed) {
         if state.abort_notify_client {
-            committed.outputs = Self::stream_state(
+            committed.outputs.extend(Self::stream_state(
                 rid,
                 &mut state,
                 self.stream_interval,
                 self.spec_num_tokens,
                 self.metrics_enabled,
                 Self::tpot_observation(self.metrics_enabled, self.role, &mut self.tpot_samples),
-            )
-            .into_iter()
-            .collect();
+            ));
         }
         self.complete_request(rid, &state, &mut committed.outputs);
         self.trace_end(rid, &state);
         committed.released.push(rid.to_owned());
-        committed
     }
 
     /// Abort a request now, or when it registers if it has not yet.
@@ -1442,6 +1472,9 @@ impl OutputProcessor {
             "abort requested"
         );
         if let Some(state) = self.states.get_mut(rid) {
+            if !state.to_abort {
+                self.aborting.push((state.admission, rid.to_owned()));
+            }
             let message = if notify_client {
                 "Aborted by pause"
             } else {
@@ -1453,6 +1486,34 @@ impl OutputProcessor {
         self.sweep_pending_aborts();
         self.pending_aborts
             .push_back((rid.to_owned(), Instant::now()));
+    }
+
+    /// End the aborted requests `endable` names: the scheduler holds them and
+    /// no commit will end them. The others stay queued for the commit, the
+    /// transfer or the admission owner that ends them.
+    pub(crate) fn end_aborted(&mut self, endable: impl Fn(&str) -> bool) -> Committed {
+        let mut committed = Committed::default();
+        let states = &self.states;
+        self.aborting.retain(|(admission, rid)| {
+            states
+                .get(rid)
+                .is_some_and(|state| state.admission == *admission)
+        });
+        let (mut ended, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.aborting)
+            .into_iter()
+            .partition(|(_, rid)| endable(rid));
+        self.aborting = waiting;
+        // A pause marks requests in hash order, which differs between ranks;
+        // mirrored schedulers must free their resources in one order.
+        ended.sort_unstable();
+        for (_, rid) in ended {
+            committed
+                .events
+                .push(event(ForwardEventKind::Abort, &rid, Vec::new(), 0));
+            let state = self.states.remove(&rid).expect("retained above");
+            self.end_failed(&rid, state, &mut committed);
+        }
+        committed
     }
 
     pub(crate) fn has_pending_abort(&self, rid: &str) -> bool {
@@ -1873,8 +1934,7 @@ impl OutputProcessor {
             };
             // A chunk that does not complete the prompt owes no token; the
             // sampled one is garbage.
-            let mid_chunk = !is_decode
-                && batch.extend_prefix_lens[i] + batch.input_lengths[i] < batch.prefill_lengths[i];
+            let mid_chunk = is_mid_chunk(batch, i);
             let flags = result.nan_flags.as_ref().map_or(0, |flags| flags[i]);
             let nan_flag = flags != 0;
             // Bit 1 is set by the executor before verification. The device
@@ -5203,6 +5263,31 @@ mod tests {
         assert_eq!(c.events[1].kind, ForwardEventKind::Finish);
         assert!(c.outputs.is_empty(), "the client tore down already");
         assert_eq!(c.released, ["r"]);
+    }
+
+    #[test]
+    fn aborted_requests_no_forward_ends_leave_in_admission_order() {
+        let mut p = processor(None);
+        for rid in ["b", "a", "busy"] {
+            register(&mut p, rid, 2, 10, &[]);
+        }
+        // A pause marks them in any order.
+        for rid in ["busy", "a", "b"] {
+            p.mark_abort(rid, true);
+        }
+        let c = p.end_aborted(|rid| rid != "busy");
+        assert_eq!(c.released, ["b", "a"]);
+        assert_eq!(
+            kinds(&c),
+            ["b", "a"].map(|rid| (rid.into(), ForwardEventKind::Abort, vec![]))
+        );
+        let finished: Vec<_> = c
+            .outputs
+            .iter()
+            .map(|o| (&*o.rid, o.finish_reason))
+            .collect();
+        assert_eq!(finished, [("b", Some("abort")), ("a", Some("abort"))]);
+        assert_eq!(p.end_aborted(|_| true).released, ["busy"]);
     }
 
     #[test]

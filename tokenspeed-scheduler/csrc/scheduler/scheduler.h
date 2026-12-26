@@ -375,6 +375,11 @@ public:
     // Only fused, page-less requests can finish without the normal forward/PD
     // completion fence. This is a read-only check for the head event channel.
     bool CanAbortBeforeAdmission(const std::string& id) const;
+    // A request the fused or decode role will still decode. The Finish at
+    // that decode's commit publishes the pages it computed; an Abort would
+    // free them unpublished. This is a read-only check for the tail event
+    // channel.
+    bool AbortAwaitsDecode(const std::string& id) const;
     // Maximum logical request extent that one request can reserve in an
     // otherwise reclaimable device pool. The runtime must enforce this limit
     // before submitting requests.

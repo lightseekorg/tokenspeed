@@ -87,8 +87,8 @@ use crate::{
     kv_events::KvEventPublisher,
     l3::{L3Error, Tier},
     output::{
-        CommitStats, Committed, ForwardResult, HistoryRows, HistorySeeds, InputLogprobPlan,
-        LogprobPlan, NgramWindows, OutputProcessor, StreamedOutput,
+        abort_awaits_commit, CommitStats, Committed, ForwardResult, HistoryRows, HistorySeeds,
+        InputLogprobPlan, LogprobPlan, NgramWindows, OutputProcessor, StreamedOutput,
     },
     peer::{Peer, PeerError},
     prefill_work::{Estimator, Features, Projection},
@@ -1472,6 +1472,23 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 self.commit_down_to(0, &mut events, &mut outputs, &mut released)?;
             }
         }
+        // After the round's commits and transfers, which end the aborted
+        // requests they carry. A request that will still decode ends at that
+        // commit as well. The rest (waiting, between prompt chunks, retracted
+        // or restoring) may never see another forward.
+        let (scheduler, in_flight) = (&self.scheduler, &self.in_flight);
+        absorb(
+            self.outputs.end_aborted(|rid| {
+                scheduler.request_token_size(rid) >= 0
+                    && !scheduler.abort_awaits_decode(rid)
+                    && !in_flight
+                        .iter()
+                        .any(|forward| abort_awaits_commit(&forward.batch, rid))
+            }),
+            &mut events,
+            &mut outputs,
+            &mut released,
+        );
         busy |= self.advance_tail_feedback(&mut events, &mut released)?;
         busy |= self.publish_progress(&mut outputs);
         // A deferred pause or release resolves once the scheduler drained.
