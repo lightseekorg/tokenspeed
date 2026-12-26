@@ -32,7 +32,8 @@ the installed cutlass-dsl version, the GPU architecture, the compile options
 and, with ``--enable-tvm-ffi``, the TVM-FFI argument spec. cutlass-dsl attaches
 the TVM-FFI entry only after compiling, so the traced module does not see it:
 an explicit stream and the TVM-FFI environment stream trace the same IR but
-need different entries. Tracing still runs; a hit skips lowering and ptxas.
+need different entries. A hit skips lowering and ptxas. Selected kernels also
+cache the original IR before this lookup (see _cute_trace_cache).
 
 CuTe DSL's own switches apply: ``CUTE_DSL_DISABLE_FILE_CACHING`` or
 ``CUTE_DSL_NO_CACHE`` turn it off (for the experimental DSL too), and keeping
@@ -68,10 +69,13 @@ import inspect
 import logging
 import os
 import re
+import sys
 import tempfile
 import threading
 from dataclasses import dataclass
 from typing import Any
+
+from tokenspeed_kernel import _cute_trace_cache as trace_cache
 
 __all__ = [
     "CuteCompileCacheStats",
@@ -86,9 +90,8 @@ logger = logging.getLogger(__name__)
 # Bump when the key's composition changes, so old entries are never matched.
 _KEY_SCHEMA = "tokenspeed-cute-compile-cache-v1"
 
-# The nvidia-cutlass-dsl releases the cache was verified against, inclusive:
-# 4.8.0 by its tests; 4.8.1 ships the same compile_and_cache, module hash,
-# compile backend and file cache. Outside the range the cache stays off.
+# Binary caching accepts patch releases in this inclusive range. Restoring
+# trace state depends on the exact DSL release (see _verified_trace).
 _TESTED_CUTLASS_DSL = ((4, 8, 0), (4, 8, 1))
 
 # The BaseDSL.compile_and_cache parameters the cache reads or sets.
@@ -117,10 +120,12 @@ class CuteCompileCacheStats:
     Attributes:
         keyed: ``cute.compile`` calls the cache computed a key for.
         hits: Keyed calls whose entry was already in the on-disk cache.
+        trace_hits: Calls that restored the original IR without tracing.
     """
 
     keyed: int
     hits: int
+    trace_hits: int = 0
 
 
 def cute_compile_cache_key(
@@ -165,14 +170,73 @@ class _Cache:
     """State of the installed cache wrapping the cutlass-dsl compile entry."""
 
     def __init__(
-        self, previous_compile_and_cache: Any, cutlass_dsl_version: str
+        self,
+        previous_compile_and_cache: Any,
+        previous_trace: Any,
+        cutlass_dsl_version: str,
     ) -> None:
         self.previous = previous_compile_and_cache
         self.signature = inspect.signature(previous_compile_and_cache)
         self.lock = threading.Lock()
         self.keyed = 0
         self.hits = 0
+        self.trace_hits = 0
+        self.previous_trace = previous_trace
+        self.trace_signature = (
+            inspect.signature(previous_trace) if previous_trace is not None else None
+        )
         self.cutlass_dsl_version = cutlass_dsl_version
+
+    def generate_original_ir(self, dsl: Any, *args: Any, **kwargs: Any) -> Any:
+        request = trace_cache.current_request.get()
+        if request is None or _switch_on("TOKENSPEED_DISABLE_CUTE_TRACE_CACHE"):
+            return self.previous_trace(dsl, *args, **kwargs)
+
+        assert self.trace_signature is not None
+        bound = self.trace_signature.bind(dsl, *args, **kwargs)
+        bound.apply_defaults()
+        call = bound.arguments
+        key = self._trace_key(dsl, call, request)
+        if key is None:
+            return self.previous_trace(dsl, *args, **kwargs)
+
+        module = trace_cache.load(dsl, key, call["ir"], call["function_name"])
+        if module is not None:
+            with self.lock:
+                self.trace_hits += 1
+            # Leave the module hash unset. The binary cache must still hash
+            # the restored IR and check the actual arguments and environment.
+            return module, None, None
+        result = self.previous_trace(dsl, *args, **kwargs)
+        if request.compiler.unchanged():
+            trace_cache.save(dsl, key, result)
+        return result
+
+    def _trace_key(
+        self, dsl: Any, call: dict[str, Any], request: trace_cache.TraceRequest
+    ) -> bytes | None:
+        if not _applies(dsl, call):
+            return None
+        specialization = trace_cache.specialization(dsl, call, request)
+        if specialization is None:
+            return None
+        abi = _tvm_ffi_spec(
+            dsl, call["function_name"], call["sig"], call["args"], call["kwonlyargs"]
+        )
+        if abi is None:
+            return None
+        inputs = (
+            "tokenspeed-cute-trace-v4",
+            sys.version,
+            self.cutlass_dsl_version,
+            dsl.get_version().hexdigest(),
+            dsl.envar.cache_key_str(),
+            _gpu_arch(dsl),
+            dsl.compile_options.to_str(),
+            specialization,
+            abi,
+        )
+        return hashlib.sha256(repr(inputs).encode()).digest()
 
     def compile_and_cache(self, dsl: Any, *args: Any, **kwargs: Any) -> Any:
         keyed = self._key(dsl, args, kwargs)
@@ -213,7 +277,13 @@ class _Cache:
             )
         if not _applies(dsl, call):
             return None
-        tvm_ffi_spec = _tvm_ffi_spec(dsl, call)
+        tvm_ffi_spec = _tvm_ffi_spec(
+            dsl,
+            call["function_name"],
+            call["sig"],
+            call["full_args"],
+            call["full_kwargs"],
+        )
         if tvm_ffi_spec is None:
             # Left uncached, as cute.compile asked: its key could never repeat.
             logger.debug(
@@ -246,7 +316,7 @@ def _applies(dsl: Any, call: dict[str, Any]) -> bool:
     if (
         not call["no_cache"]
         or (func is not None and func.__module__.startswith("cutlass."))
-        or call["module_hash"] is not None
+        or call.get("module_hash") is not None
         or envar.no_cache
         or envar.disable_file_caching
         or _switch_on("CUTE_DSL_NO_CACHE")
@@ -292,15 +362,46 @@ def install_cute_compile_cache() -> bool:
             "every kernel afresh"
         )
         return False
-    cache = _Cache(previous, version)
+    previous_trace = _verified_trace(BaseDSL, version)
+    cache = _Cache(previous, previous_trace, version)
 
     @functools.wraps(previous)
     def compile_and_cache(dsl: Any, *args: Any, **kwargs: Any) -> Any:
         return cache.compile_and_cache(dsl, *args, **kwargs)
 
+    if previous_trace is not None:
+
+        @functools.wraps(previous_trace)
+        def generate_original_ir(dsl: Any, *args: Any, **kwargs: Any) -> Any:
+            return cache.generate_original_ir(dsl, *args, **kwargs)
+
+        BaseDSL.generate_original_ir = generate_original_ir
+
     BaseDSL.compile_and_cache = compile_and_cache
     _cache = cache
     return True
+
+
+def _verified_trace(base_dsl: type, version: str) -> Any:
+    # An extra input to tracing could affect the IR without entering the key.
+    trace = getattr(base_dsl, "generate_original_ir", None)
+    if version not in ("4.8.0", "4.8.1") or not callable(trace):
+        return None
+    expected = {
+        "self",
+        "ir",
+        "func",
+        "funcBody",
+        "function_name",
+        "func_types",
+        "gpu_module_attrs",
+        "args",
+        "kwonlyargs",
+        "sig",
+        "location",
+        "no_cache",
+    }
+    return trace if inspect.signature(trace).parameters.keys() == expected else None
 
 
 def _unsupported(base_dsl: type, compile_and_cache: Any, version: str) -> str | None:
@@ -346,6 +447,8 @@ def uninstall_cute_compile_cache() -> None:
     from cutlass.base_dsl.dsl import BaseDSL
 
     BaseDSL.compile_and_cache = _cache.previous
+    if _cache.previous_trace is not None:
+        BaseDSL.generate_original_ir = _cache.previous_trace
     _cache = None
     if _default_cache_dir_set:
         os.environ.pop("CUTE_DSL_CACHE_DIR", None)
@@ -357,7 +460,9 @@ def cute_compile_cache_stats() -> CuteCompileCacheStats | None:
     if _cache is None:
         return None
     with _cache.lock:
-        return CuteCompileCacheStats(keyed=_cache.keyed, hits=_cache.hits)
+        return CuteCompileCacheStats(
+            keyed=_cache.keyed, hits=_cache.hits, trace_hits=_cache.trace_hits
+        )
 
 
 def _switch_on(name: str) -> bool:
@@ -409,7 +514,9 @@ def _forget_in_memory(dsl: Any, key: str) -> None:
     dsl.jit_cache.delete(key)
 
 
-def _tvm_ffi_spec(dsl: Any, call: dict[str, Any]) -> str | None:
+def _tvm_ffi_spec(
+    dsl: Any, function_name: str, sig: inspect.Signature, args: tuple, kwargs: dict
+) -> str | None:
     """The TVM-FFI argument spec cutlass-dsl attaches after compiling, as text.
 
     Empty without ``--enable-tvm-ffi``; None when a spec value can only be
@@ -417,11 +524,13 @@ def _tvm_ffi_spec(dsl: Any, call: dict[str, Any]) -> str | None:
     """
     if not dsl.compile_options.enable_tvm_ffi:
         return ""
-    # CutlassBaseDSL.compile_and_cache sets the converter before it reaches
-    # BaseDSL.compile_and_cache, and builds the attached entry from its params.
-    params, _, _ = dsl._tvm_ffi_args_spec_converter(
-        call["function_name"], call["sig"], call["full_args"], call["full_kwargs"]
-    )
+    # The DSL normally attaches the converter after tracing. Both cache
+    # lookups need the same ABI, including the stream convention.
+    if dsl._tvm_ffi_args_spec_converter is None:
+        from cutlass.cute._tvm_ffi_args_spec_converter import attach_args_spec_converter
+
+        attach_args_spec_converter(dsl)
+    params, _, _ = dsl._tvm_ffi_args_spec_converter(function_name, sig, args, kwargs)
     try:
         return _describe(params)
     except _ProcessSpecificError:
