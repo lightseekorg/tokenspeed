@@ -29,6 +29,7 @@ import uuid
 
 import torch
 import torch.distributed as dist
+
 from tokenspeed_kernel.op_profile import (
     OpProfile,
     current_op_metadata,
@@ -54,6 +55,16 @@ def profile_all_reduce(implementation: str):
         "all_reduce",
         implementation=implementation,
         profile=OpProfile("nccl_all_reduce_sum.v1"),
+    )
+
+
+def profile_all_to_all(implementation: str):
+    """Account for an all-to-all once, including any nested backend fallback."""
+    return profile_function(
+        "communication",
+        "all_to_all",
+        implementation=implementation,
+        profile=OpProfile("nccl_all_to_all.v1"),
     )
 
 
@@ -328,6 +339,19 @@ def record_communication_route(
             comm_addressing="nvlink_peer_unicast_lamport",
             comm_normalization="tokenspeed_lamport_a2a_remote_payload",
             comm_payload_model="tokenspeed_lamport_a2a_remote_payload",
+        )
+    elif (backend, workspace, algorithm, protocol, topo) == (
+        "nccl",
+        "nccl",
+        "all_to_all",
+        "sendrecv",
+        "single_node_nvswitch",
+    ):
+        metadata.update(
+            comm_transport="nvlink",
+            comm_addressing="nvlink_peer_unicast_sendrecv",
+            comm_normalization="nccl_all_to_all_remote_payload",
+            comm_payload_model="nccl_all_to_all_remote_payload",
         )
     elif (
         (backend, workspace, protocol) == ("trtllm", "mnnvl", "mnnvl")

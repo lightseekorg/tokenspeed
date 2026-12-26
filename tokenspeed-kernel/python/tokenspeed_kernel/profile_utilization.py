@@ -111,6 +111,7 @@ _ROUTE = ("transport", "topology", "backend", "algorithm", "protocol")
 _ONE_SHOT = "trtllm_mnnvl_oneshot_remote_payload"
 _TWO_SHOT = "trtllm_mnnvl_twoshot_remote_payload"
 _LAMPORT_A2A = "tokenspeed_lamport_a2a_remote_payload"
+_NCCL_A2A = "nccl_all_to_all_remote_payload"
 _NVLINK_VERSIONS = (None, "1.0", "2.0", "2.2", "3.0", "3.1", "4.0", "5.0", "6.0")
 _PLACEHOLDER_TEXT = frozenset(
     ("", "unknown", "unavailable", "n/a", "auto", "not_recorded", "*")
@@ -513,7 +514,7 @@ class HardwareProfile:
                 cap.get("scope") != "per_rank"
                 or cap.get("direction") != "one_direction"
                 or cap.get("normalization")
-                not in {"nccl_tests_bus_bytes", _ONE_SHOT, _LAMPORT_A2A}
+                not in {"nccl_tests_bus_bytes", _ONE_SHOT, _LAMPORT_A2A, _NCCL_A2A}
                 or self.device["partition"] != "full_device"
             ):
                 raise ValueError(
@@ -531,6 +532,19 @@ class HardwareProfile:
             ):
                 raise ValueError(
                     "Lamport all-to-all directional payload model requires a single-node NVLink tokenspeed lamport route"
+                )
+            if cap["normalization"] == _NCCL_A2A and (
+                (
+                    cap["backend"],
+                    cap["algorithm"],
+                    cap["protocol"],
+                    cap["transport"],
+                    cap.get("placement"),
+                )
+                != ("nccl", "all_to_all", "sendrecv", "nvlink", "single_node")
+            ):
+                raise ValueError(
+                    "NCCL all-to-all directional payload model requires a single-node NVLink nccl sendrecv route"
                 )
             if cap["normalization"] == _ONE_SHOT and (
                 (
@@ -1657,30 +1671,50 @@ def _communication_utilization(
             "only NCCL-equivalent reference efficiency is available; selected route has no reviewed directional payload model"
         )
 
-    if capacity["normalization"] == _LAMPORT_A2A:
+    if capacity["normalization"] in (_LAMPORT_A2A, _NCCL_A2A):
+        is_nccl = capacity["normalization"] == _NCCL_A2A
+        expected_addr = (
+            "nvlink_peer_unicast_sendrecv"
+            if is_nccl
+            else "nvlink_peer_unicast_lamport"
+        )
+        expected_ws = "nccl" if is_nccl else "symm_mem"
         if (
-            obs.get("comm_payload_model") != _LAMPORT_A2A
-            or obs.get("comm_addressing") != "nvlink_peer_unicast_lamport"
-            or obs.get("comm_workspace") != "symm_mem"
+            obs.get("comm_payload_model") != capacity["normalization"]
+            or obs.get("comm_addressing") != expected_addr
+            or obs.get("comm_workspace") != expected_ws
             or metrics["communication_collectives"] != ["all_to_all"]
         ):
             return unavailable(
-                "selected Lamport all-to-all directional payload contract is incomplete or differs from collective cost"
+                "selected all-to-all directional payload contract is incomplete or differs from collective cost"
             )
         remote_bytes = metrics["bus_bytes"]
         remote_rate = metrics["busbw_bytes_per_second"]
         if not _positive(remote_bytes) or not _positive(remote_rate):
-            return unavailable("Lamport all-to-all payload traffic unavailable")
-        result["communication_payload_model"] = {
-            "id": _LAMPORT_A2A,
-            "tx_definition": "(P-1)/P * S remote useful payload bytes sent to peer ranks via NVLink P2P",
-            "rx_definition": "(P-1)/P * S remote useful payload bytes received from peer ranks via NVLink P2P",
-            "unmodeled": [
-                "64-bit Lamport packet framing (32-bit epoch per 32-bit payload, 2x physical wire bytes)",
-                "epoch polling and protocol control traffic",
-            ],
-            "source": "tokenspeed_lamport_a2a",
-        }
+            return unavailable("all-to-all payload traffic unavailable")
+        result["communication_payload_model"] = (
+            {
+                "id": _NCCL_A2A,
+                "tx_definition": "(P-1)/P * S remote useful payload bytes sent to peer ranks via NCCL NVLink SendRecv",
+                "rx_definition": "(P-1)/P * S remote useful payload bytes received from peer ranks via NCCL NVLink SendRecv",
+                "unmodeled": [
+                    "cross-rank arrival skew / barrier wait",
+                    "NCCL channel control headers",
+                ],
+                "source": "nccl_all_to_all",
+            }
+            if is_nccl
+            else {
+                "id": _LAMPORT_A2A,
+                "tx_definition": "(P-1)/P * S remote useful payload bytes sent to peer ranks via NVLink P2P",
+                "rx_definition": "(P-1)/P * S remote useful payload bytes received from peer ranks via NVLink P2P",
+                "unmodeled": [
+                    "64-bit Lamport packet framing (32-bit epoch per 32-bit payload, 2x physical wire bytes)",
+                    "epoch polling and protocol control traffic",
+                ],
+                "source": "tokenspeed_lamport_a2a",
+            }
+        )
         _directional_metrics(
             result,
             capacity,

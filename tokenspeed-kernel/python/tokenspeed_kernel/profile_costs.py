@@ -46,7 +46,7 @@ _FP8_SCALE_DTYPES = frozenset(
     ("torch.float32", "torch.uint8", "torch.int32", "torch.float8_e8m0fnu")
 )
 _LAUNCH_KEYS = tuple(
-    "name grid block registers_per_thread static_shared_memory dynamic_shared_memory cluster".split()
+    ["name", "grid", "block", "registers_per_thread", "static_shared_memory", "dynamic_shared_memory", "cluster"]
 )
 _HBM_ONCE_DENSE = (
     "HBM estimate assumes one operand read and one final output write; cache reuse, reloads, intermediate buffers and workspace excluded",
@@ -78,7 +78,7 @@ _AR_NORM_BASE = (
     "FP32 RMSNorm arithmetic uses the FP32 SIMT reference peak; residual rounding may differ",
 )
 _POS_EXPERT_KEYS = (
-    "hidden_dim num_experts local_experts tp_size ep_size dcp_size".split()
+    ["hidden_dim", "num_experts", "local_experts", "tp_size", "ep_size", "dcp_size"]
 )
 
 _ASSUMPTIONS: dict[str, tuple[str, ...]] = {
@@ -877,7 +877,7 @@ def _mla_cache_copy(op: OpRecord, *, scatter: bool):
 
 
 _FLASH_MLA_SPARSE = tuple(
-    "indices attn_sink extra_k_cache extra_indices_in_kvcache topk_length extra_topk_length".split()
+    ["indices", "attn_sink", "extra_k_cache", "extra_indices_in_kvcache", "topk_length", "extra_topk_length"]
 )
 
 
@@ -1664,7 +1664,7 @@ def register_compute_costs(registry: CostRegistry, *, hbm_policy: str) -> None:
     small = partial(_small_op, hbm_policy=hbm_policy)
     for (
         name
-    ) in "silu_mul vocab_shard_embedding distributed_argmax integer_mask_ids integer_special_mask mask_word sampling_support sampling_broadcast".split():
+    ) in ["silu_mul", "vocab_shard_embedding", "distributed_argmax", "integer_mask_ids", "integer_special_mask", "mask_word", "sampling_support", "sampling_broadcast"]:
         registry.register(f"{name}.v1", small)
     for name, rule in (
         ("mla_decode.v2", mla_decode_cost),
@@ -1813,6 +1813,37 @@ def _nccl_all_reduce(op: OpRecord, *, hbm_policy: str) -> OpCost:
     )._from_bytes(total, hbm_policy)
 
 
+def _nccl_all_to_all(op: OpRecord, *, hbm_policy: str) -> OpCost:
+    del hbm_policy
+    ranks, group = _collective_group(op)
+    inp = op.inputs.get("input")
+    out = op.inputs.get("output") or op.outputs.get("return")
+    if inp is None and out is None:
+        _fail("Missing AllToAll input/output tensor")
+    in_bytes = inp.logical_bytes if inp is not None else 0
+    out_bytes = out.logical_bytes if out is not None else in_bytes
+    ws = len(ranks)
+    payload_bytes = max(in_bytes, out_bytes)
+    comm = CollectiveTraffic(
+        "all_to_all",
+        payload_bytes if ws > 1 else 0,
+        ws,
+        group,
+    )
+    return _cost(
+        "unavailable",
+        0,
+        in_bytes,
+        out_bytes,
+        "nccl_all_to_all.v1",
+        notes=(),
+        extra=(
+            f"NCCL all-to-all across {ws} ranks; evaluated by CommAlgBW/CommBusBW/Est.CommBWUtil (not HBM MBU)",
+        ),
+        comm=comm,
+    )
+
+
 @dataclass(frozen=True)
 class AllReduceRMSNormCost:
     hbm_policy: str
@@ -1888,6 +1919,7 @@ def register_collective_costs(registry: CostRegistry, *, hbm_policy: str) -> Non
     for name, rule in (
         ("nccl_all_reduce_sum.v1", _nccl_all_reduce),
         ("nccl_all_gather.v1", _nccl_all_gather),
+        ("nccl_all_to_all.v1", _nccl_all_to_all),
         (
             "rsag_reduce_scatter.v1",
             partial(_rsag_collective, mode="reduce_scatter_sum"),
@@ -2046,18 +2078,18 @@ def mla_decode_cost_v2(op):
 
 def _mla_decode_cost(op, *, explicit_mapping):
     a = op.scalar_args
-    geom = "logical_batch query_width attention_tp_size dcp_size".split()
+    geom = ["logical_batch", "query_width", "attention_tp_size", "dcp_size"]
     mapping: list[str] = []
     if explicit_mapping:
         geom = [f"mla_{k}" for k in geom]
-        mapping = "mla_cache_policy mla_layout mla_row_request_ids mla_row_query_positions".split()
+        mapping = ["mla_cache_policy", "mla_layout", "mla_row_request_ids", "mla_row_query_positions"]
     meta = (
         *geom,
         *mapping,
-        *"kv_lora_rank qk_rope_head_dim window_left noncausal_block_size return_lse".split(),
+        *["kv_lora_rank", "qk_rope_head_dim", "window_left", "noncausal_block_size", "return_lse"],
     )
     q, cache, table, seq = _require_contract(
-        op, meta, "q kv_cache page_table cache_seqlens".split()
+        op, meta, ["q", "kv_cache", "page_table", "cache_seqlens"]
     )
     batch, width, tp, dcp = (a[k] for k in geom)
     if not explicit_mapping and not _positive_ints(batch, width, tp, dcp):
@@ -2179,19 +2211,19 @@ def _scale_bytes(op, experts, hidden, allocated, unique):
 def grouped_experts_cost_v2(op):
     fields = (
         *_EXPERT_FIELDS,
-        *"dcp_size do_finalize shared_projection allocated_intermediate logical_tokens".split(),
+        *["dcp_size", "do_finalize", "shared_projection", "allocated_intermediate", "logical_tokens"],
     )
     a = op.scalar_args
     kernel_routing = a.get("route_policy") == "kernel_routing" and (
         "routes" not in op.inputs or "weights" not in op.inputs
     )
     if kernel_routing:
-        x, w13, w2 = _require_contract(op, fields, "hidden_states w13 w2".split())
+        x, w13, w2 = _require_contract(op, fields, ["hidden_states", "w13", "w2"])
         ids = op.inputs.get("routes")
         weights = op.inputs.get("weights")
     else:
         x, ids, weights, w13, w2 = _require_contract(
-            op, fields, "hidden_states routes weights w13 w2".split()
+            op, fields, ["hidden_states", "routes", "weights", "w13", "w2"]
         )
     routes = op.tensor_values.get("routes")
     route_summary = op.tensor_values.get("local_route_summary")

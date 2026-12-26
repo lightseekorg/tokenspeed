@@ -1975,7 +1975,7 @@ def test_h200_sxm_hardware_profile_validates_peaks_and_nvlink():
         }
     )
     assert validated.selection["status"] == "explicit_selection_checked"
-    assert len(profile.communication_capacities) == 5
+    assert len(profile.communication_capacities) == 6
     assert all(
         c["bytes_per_second"] == 450_000_000_000 and c["active_link_count"] == 18
         for c in profile.communication_capacities
@@ -2272,16 +2272,21 @@ def test_pr2588_review_regressions():
     )
     assert eval_cost(qkv).logical_read_bytes == 2 * 64 * 2 + 4
 
-    # 5. H200 RSAG & Lamport A2A inherit NVLink 4.0 board evidence
+    # 5. H200 RSAG, Lamport A2A & NCCL A2A inherit NVLink 4.0 board evidence
     h200 = HardwareProfile.from_file(_PROFILES_DIR / "nvidia-h200-sxm-141gb.yaml")
     rsag = [c for c in h200.communication_capacities if c["algorithm"] == "rsag"]
-    a2a = [c for c in h200.communication_capacities if c["algorithm"] == "all_to_all"]
+    a2a = {
+        c["protocol"]: c
+        for c in h200.communication_capacities
+        if c["algorithm"] == "all_to_all"
+    }
     assert (
         len(rsag) == 1
         and rsag[0]["nvlink_board"]["pci_device_id"] == 0x233510DE
         and rsag[0]["link_generation"] == "4.0"
-        and len(a2a) == 1
-        and a2a[0]["normalization"] == "tokenspeed_lamport_a2a_remote_payload"
+        and set(a2a) == {"lamport", "sendrecv"}
+        and a2a["lamport"]["normalization"] == "tokenspeed_lamport_a2a_remote_payload"
+        and a2a["sendrecv"]["normalization"] == "nccl_all_to_all_remote_payload"
     )
 
     # 6. Registry deferred profile re-registration & snapshot/restore
@@ -3452,9 +3457,8 @@ def test_review_blocker_and_major_regressions(monkeypatch):
     assert cap._observer_depth == 0
 
     nodes.aborted, nodes.fail_first = False, True
-    with pytest.raises(RuntimeError, match="snapshot boom"):
-        with cap.observer_scope():
-            pass
+    with pytest.raises(RuntimeError, match="snapshot boom"), cap.observer_scope():
+        pass
     assert cap._observer_depth == 0
 
     # 3. MAJOR-5: fused gemm+swiglu kernel classifies as gemm, not activation.
@@ -3469,3 +3473,26 @@ def test_review_blocker_and_major_regressions(monkeypatch):
     collector.emit({"event": "window_started"})
     assert collector.flush_ready()["selected_steps"] == 1
     assert len(collector.drain_records()) == 1 and collector.drain_records() == []
+
+
+def test_nccl_all_to_all_cost_and_directional_utilization():
+    costs = default_cost_registry(hbm_policy="logical_io_once")
+    op = record(
+        {
+            "input": description((16384, 512)),
+            "output": description((16384, 512)),
+        },
+        None,
+        {"ranks": tuple(range(8)), "group_name": "ep"},
+        {},
+        "nccl_all_to_all.v1",
+        outputs={},
+    )
+    cost = costs.get("nccl_all_to_all.v1")(op)
+    assert cost.estimated_hbm_bytes is None
+    assert cost.communication is not None
+    assert cost.communication.collective == "all_to_all"
+    assert cost.communication.world_size == 8
+    assert cost.communication.total_bytes == 16384 * 512 * 2
+    assert cost.communication.bus_bytes == pytest.approx(16384 * 512 * 2 * 7 / 8)
+

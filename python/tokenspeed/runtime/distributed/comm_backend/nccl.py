@@ -37,6 +37,7 @@ from tokenspeed_kernel.op_profile import (
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.profile_communication import (
     profile_all_reduce,
+    profile_all_to_all,
     record_communication_route,
 )
 
@@ -269,6 +270,7 @@ class NcclBackend(CommBackend):
             output, input, group=res["device_group"], async_op=True
         )
 
+    @profile_all_to_all("nccl_all_to_all")
     def all_to_all_single(
         self,
         output: torch.Tensor,
@@ -278,6 +280,15 @@ class NcclBackend(CommBackend):
         input_split_sizes: list[int] | None = None,
     ) -> None:
         res = self._get_or_create_resources(group)
+        if current_op_metadata() is not None:
+            record_communication_route(
+                ranks=tuple(group),
+                group_name=self._group_name,
+                backend="nccl",
+                workspace="nccl",
+                algorithm="all_to_all",
+                protocol="sendrecv",
+            )
         ws = res["world_size"]
         if ws == 1:
             output.copy_(input)

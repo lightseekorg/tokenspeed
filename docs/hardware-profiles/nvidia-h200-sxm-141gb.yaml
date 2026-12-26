@@ -52,6 +52,9 @@ communication_capacities:
   - {<<: *ipc, id: nvlink4-eighteen-link-tokenspeed-lamport-a2a, backend: tokenspeed, algorithm: all_to_all, protocol: lamport,
      normalization: tokenspeed_lamport_a2a_remote_payload,
      normalization_reason: "Symmetric intra-node NVLink all-to-all: each rank sends and receives (P-1)/P * S remote useful payload bytes over the full op span."}
+  - {<<: *ipc, id: nvlink4-eighteen-link-nccl-all-to-all, backend: nccl, algorithm: all_to_all, protocol: sendrecv,
+     normalization: nccl_all_to_all_remote_payload,
+     normalization_reason: "Symmetric intra-node NVLink NCCL all-to-all: each rank sends and receives (P-1)/P * S remote useful payload bytes over the full op span."}
   - {<<: *ipc, id: nvlink4-eighteen-link-trtllm-mnnvl-oneshot, protocol: mnnvl,
      normalization: trtllm_mnnvl_oneshot_remote_payload,
      normalization_source_id: nvidia-cuda-multicast, addressing_source_id: nvidia-cuda-multicast,
