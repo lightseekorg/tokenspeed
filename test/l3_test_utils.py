@@ -73,7 +73,10 @@ def start_l3_executor(
     return L3Executor(
         L3Settings(
             runtime=StorageRuntimeConfig.from_extra_config(
-                None, host_blocks=num_lcm_blocks, prefix_granularity=1
+                None,
+                host_blocks=num_lcm_blocks,
+                prefix_granularity=1,
+                state_checkpoints=False,
             ),
             deployment_id=deployment_id,
             has_draft=False,
