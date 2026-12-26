@@ -172,6 +172,11 @@ def attention_dp_moe_takes_owned_rows(mapping: Mapping) -> bool:
     )
 
 
+def residual_rows_stay_owned(mapping: Mapping) -> bool:
+    """Whether a MoE layer takes a residual of only this rank's rows, so the decode residual can stay row-sharded."""
+    return moe_takes_owned_rows(mapping) or attention_dp_moe_takes_owned_rows(mapping)
+
+
 def moe_shares_attnres_junction(mapping: Mapping) -> bool:
     """Whether the MoE output all-reduce and the owned-row junctions take the AttnRes junction.
 
@@ -541,9 +546,13 @@ class K3AttnComm:
         )
 
     @classmethod
-    def residual_columns(cls, rows: int) -> tuple[int, torch.Tensor] | None:
+    def residual_columns(
+        cls, rows: int, mapping: Mapping
+    ) -> tuple[int, torch.Tensor] | None:
         """The block index and the residual column blocks ``mix_for_moe`` of ``rows`` rows left this rank, or None."""
-        junction = cls.attnres_junction if cls.owns_rows(rows) else cls.row_junction
+        # The owned-row junction scatters columns only for the TP MoE that injects them (mix_for_moe's scatter_columns).
+        owned = cls.owns_rows(rows) and moe_takes_owned_rows(mapping)
+        junction = cls.attnres_junction if owned else cls.row_junction
         return None if junction is None else (junction.rank, junction.columns)
 
     @classmethod
@@ -813,7 +822,10 @@ class K3AttnComm:
         # Its tables and Lamport rows survive a memory release; the symmetric buffers keep the communication lifecycle.
         with saver.named_region("runtime_states"):
             K3AttnComm.attnres_junction = AttnResJunction(
-                group, max_rows, self.hidden_size
+                group,
+                max_rows,
+                self.hidden_size,
+                keeps_rows=residual_rows_stay_owned(self.mapping),
             )
         logger.info(
             f"K3 AttnRes junctions prepared over {len(self.mapping.attn.tp_group)} "
@@ -1590,7 +1602,7 @@ class K3MoeTailComm:
 
     def row_columns_ready(self, num_tokens: int) -> bool:
         """Whether a row-sharded residual's columns wait in a junction (NVIDIA)."""
-        return K3AttnComm.residual_columns(num_tokens) is not None
+        return K3AttnComm.residual_columns(num_tokens, self.mapping) is not None
 
     def inject_row_residual(self, shared_partial: torch.Tensor) -> None:
         """Add the residual columns the attention's junction left this rank, in the shared branch.
@@ -1602,7 +1614,7 @@ class K3MoeTailComm:
         """
         num_tokens = shared_partial.shape[0]
         start, width = self.up_proj.shard_slice
-        block, columns = K3AttnComm.residual_columns(num_tokens)
+        block, columns = K3AttnComm.residual_columns(num_tokens, self.mapping)
         if (start, width) != (block * width, columns.shape[1]):
             raise ValueError(
                 "The junction scatters other columns than this rank's block"

@@ -222,6 +222,7 @@ from tokenspeed.runtime.models.kimi_k3_comm import (
     attention_dp_moe_takes_owned_rows,
     moe_takes_owned_rows,
     project_attention_partial,
+    residual_rows_stay_owned,
 )
 from tokenspeed.runtime.models.kimi_k3_projection import (
     KimiKDAColumnProj,
@@ -4233,10 +4234,7 @@ class KimiLinearMoE(nn.Module):
         filler, route to none. None routes every row.
         """
         if prefix_is_sharded and (
-            not (
-                moe_takes_owned_rows(self.mapping)
-                or attention_dp_moe_takes_owned_rows(self.mapping)
-            )
+            not residual_rows_stay_owned(self.mapping)
             or self.native_latent_moe is not None
             or prefix_sum.shape[1] != hidden_states.shape[1]
             or prefix_sum.shape[0]
@@ -4947,13 +4945,7 @@ class KimiLinearDecoderLayer(nn.Module):
         mixes_for_moe = (
             (
                 (projection_out is not None and moe_takes_owned_rows(self.mapping))
-                or (
-                    owned_stream
-                    and (
-                        moe_takes_owned_rows(self.mapping)
-                        or attention_dp_moe_takes_owned_rows(self.mapping)
-                    )
-                )
+                or (owned_stream and residual_rows_stay_owned(self.mapping))
             )
             and self.is_moe_layer
             and isinstance(self.block_sparse_moe, KimiLinearMoE)

@@ -1079,6 +1079,54 @@ def test_owned_rows_start_at_the_same_rows_per_rank(monkeypatch, ranks):
     assert K3AttnComm.owns_rows(2048) and not K3AttnComm.owns_rows(2049)
 
 
+@pytest.mark.parametrize(
+    "layout, keeps_rows",
+    [
+        (dict(world_size=4, attn_tp_size=4, moe_tp_size=4), False),
+        (dict(world_size=8, attn_tp_size=4, attn_dp_size=2, moe_ep_size=8), True),
+        (dict(world_size=8, attn_tp_size=8, moe_tp_size=8), True),
+    ],
+)
+def test_the_junction_reserves_owned_rows_only_where_the_moe_takes_them(
+    monkeypatch, layout, keeps_rows
+):
+    """A TP4 group whose MoE reduces every row builds the junction without the owned-row buffers."""
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.models import kimi_k3_comm
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    built = []
+
+    class RecordingJunction:
+        @staticmethod
+        def support_error(group, hidden_size, max_rows):
+            return None
+
+        def __init__(self, group, max_rows, hidden_size, *, keeps_rows):
+            built.append(keeps_rows)
+
+    monkeypatch.setattr(kimi_k3_comm, "AttnResJunction", RecordingJunction)
+    monkeypatch.setattr(kimi_k3_comm.K3AttnComm, "attnres_junction", None)
+    monkeypatch.setattr(kimi_k3_comm, "_get_process_group", lambda ranks: object())
+    # The probe's vote is a collective; one process stands for the group.
+    monkeypatch.setattr(kimi_k3_comm.dist, "all_reduce", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        kimi_k3_comm, "current_platform", lambda: SimpleNamespace(is_nvidia=True)
+    )
+    for name, value in (
+        ("force_deterministic_rsag", False),
+        ("batch_invariant_collectives", False),
+        ("enable_memory_saver", False),
+        ("device", "cuda"),
+    ):
+        monkeypatch.setitem(global_server_args_dict, name, value)
+    comm = object.__new__(kimi_k3_comm.K3AttnComm)
+    comm.mapping = Mapping(rank=0, **layout)
+    comm.hidden_size = 7168
+    assert comm.prepare_attnres_junction(1024)
+    assert built == [keeps_rows]
+
+
 @pytest.mark.parametrize("case", ["prefix", "block_write", "eps", "sources", "narrow"])
 def test_summed_rows_keep_this_rank_rows_of_the_residual(monkeypatch, case):
     """The attention-DP tail's rows update in place, or land in the next layer's snapshot slot."""

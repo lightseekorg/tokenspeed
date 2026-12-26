@@ -185,15 +185,17 @@ class AttnResJunction:
     mix is the token kernel's, so both keep their bits. Each of two parities holds
     receive slots ``[R, ceil(max_rows / R), H]`` and reduced rows ``[max_rows, H]``;
     a junction and the next one on its parity must be separated by another
-    collective of the group. :meth:`mix_owned` keeps each rank's residual rows
-    instead, and :meth:`gather_owned` collects such rows on two parities of their
-    own; both need 8 ranks. Built collectively before graph capture; calls are
-    sequential.
+    collective of the group. :meth:`mix_owned` and :meth:`mix_owned_sum` keep
+    each rank's residual rows instead, and :meth:`gather_owned` collects such
+    rows on two parities of their own; their buffers exist only with
+    ``keeps_rows``, and :meth:`mix_owned`'s column blocks only on 8 ranks. Built
+    collectively before graph capture; calls are sequential.
 
     Args:
         group: The 4- or 8-rank process group; every rank constructs with equal arguments.
         max_rows: Most rows a junction reduces.
         hidden_size: Row width; the kernel is built for 7168.
+        keeps_rows: Whether the owned-row entry points run on this group.
     """
 
     # The column blocks' rank count: mix_owned's scatter splits H over 8 ranks.
@@ -230,7 +232,14 @@ class AttnResJunction:
             return "NVLink multicast does not reach every rank of the group"
         return error
 
-    def __init__(self, group: dist.ProcessGroup, max_rows: int, hidden_size: int):
+    def __init__(
+        self,
+        group: dist.ProcessGroup,
+        max_rows: int,
+        hidden_size: int,
+        *,
+        keeps_rows: bool,
+    ):
         import torch.distributed._symmetric_memory as symm_mem
         from tokenspeed_kernel.thirdparty.flashinfer.plain_all_reduce import (
             PLAIN_ALL_REDUCE_MIN_BYTES,
@@ -251,7 +260,7 @@ class AttnResJunction:
         width = hidden_size // self.RANKS
         bf16 = dict(dtype=torch.bfloat16, device=device)
         # mix_owned's column blocks split H over 8 ranks, so only there are they allocated.
-        columns = self.ranks == self.RANKS
+        columns = keeps_rows and self.ranks == self.RANKS
         # One allocation holds the receive slots and mix_owned's Lamport rows of this rank's residual column block.
         recv_numel = 2 * self.ranks * recv_rows * hidden_size
         column_numel = max_rows * width if columns else 0
@@ -261,16 +270,22 @@ class AttnResJunction:
             mailboxes[recv_numel:].view(max_rows, width) if columns else None
         )
         # Parities 0 and 1 hold the junctions' rows, 2 and 3 gather_owned's.
-        self.gather = symm_mem.empty((4, max_rows, hidden_size), **bf16)
+        self.gather = symm_mem.empty((4 if keeps_rows else 2, max_rows, hidden_size), **bf16)
         # mix_owned's Lamport rows of the owned sums, and where the column block lands.
-        self.reduced = torch.empty((2, recv_rows, hidden_size), **bf16)
+        self.reduced: torch.Tensor | None = (
+            torch.empty((2, recv_rows, hidden_size), **bf16) if keeps_rows else None
+        )
         self.columns: torch.Tensor | None = (
             torch.empty((max_rows, width), **bf16) if columns else None
         )
         # mix_owned's output rows, which every call overwrites: callers stream-order each output's readers before the next call.
-        self.mixed = torch.empty((max_rows, hidden_size), **bf16)
+        self.mixed: torch.Tensor | None = (
+            torch.empty((max_rows, hidden_size), **bf16) if keeps_rows else None
+        )
         # A share of residual rows for mix_owned's callers to keep.
-        self.residual = torch.empty((recv_rows, hidden_size), **bf16)
+        self.residual: torch.Tensor | None = (
+            torch.empty((recv_rows, hidden_size), **bf16) if keeps_rows else None
+        )
         recv_handle = symm_mem.rendezvous(mailboxes, group)
         gather_handle = symm_mem.rendezvous(self.gather, group)
         if not gather_handle.multicast_ptr:
@@ -302,7 +317,8 @@ class AttnResJunction:
             for p in range(self.gather.shape[0])
         ]
         for buffer in (mailboxes, self.gather, self.reduced):
-            buffer.view(torch.int32).fill_(-0x7FFF8000)  # -0.0 in both halves
+            if buffer is not None:
+                buffer.view(torch.int32).fill_(-0x7FFF8000)  # -0.0 in both halves
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
 
@@ -379,6 +395,10 @@ class AttnResJunction:
         )
         return output
 
+    def _require_owned_rows(self) -> None:
+        if self.mixed is None:
+            raise ValueError("this junction was built without keeps_rows")
+
     def owned_rows(self, rows: int, rank: int) -> tuple[int, int]:
         """The first row and the count of the consecutive rows ``rank`` owns in :meth:`mix_owned`."""
         return owned_row_share(rows, self.ranks, rank)
@@ -409,6 +429,7 @@ class AttnResJunction:
             returns, but with ``-0.0`` as ``+0.0``: a view of ``mixed`` that
             the next call overwrites.
         """
+        self._require_owned_rows()
         if scatter_columns and self.ranks != self.RANKS:
             raise ValueError("the column blocks split H over 8 ranks")
         output = self.mixed[: partial.shape[0]]
@@ -449,6 +470,7 @@ class AttnResJunction:
         Returns:
             BF16 ``[rows, H]``, with ``-0.0`` as ``+0.0``.
         """
+        self._require_owned_rows()
         output = owned.new_empty(rows, owned.shape[1])
         _load_attn_res_module().attn_res_owned_gather(
             owned.contiguous(),
@@ -501,6 +523,7 @@ class AttnResJunction:
             BF16 ``[rows, H]`` normed mix of every row, with ``-0.0`` as
             ``+0.0``: a view of ``mixed`` that the next call overwrites.
         """
+        self._require_owned_rows()
         output = self.mixed[:rows]
         _load_attn_res_module().attn_res_owned_mix(
             prefix,
