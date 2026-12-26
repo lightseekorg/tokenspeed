@@ -964,6 +964,23 @@ def try_combine_records(
     )
 
 
+def score_gather_takes_rider(
+    rows: int,
+    score_row_bytes: int,
+    rider_row_bytes: int,
+    group: Group,
+    backend: CommBackend | None = None,
+) -> bool:
+    """Whether :func:`prepare_score_gather` should carry a rider of
+    ``rider_row_bytes`` per row, as ``CommBackend.score_gather_takes_rider``.
+    Host values only."""
+    if backend is None:
+        backend = get_global_backend()
+    return backend.score_gather_takes_rider(
+        rows, score_row_bytes, rider_row_bytes, group
+    )
+
+
 def supports_gather_owned_topk(
     rows: int,
     topk: int,

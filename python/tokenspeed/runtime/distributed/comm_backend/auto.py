@@ -152,6 +152,19 @@ def _one_hop_score_rows(rows: int, row_bytes: int, float_cap_bytes: int) -> int:
     return chunk
 
 
+def _one_hop_joint_rows(
+    rows: int, row_score_bytes: int, rider_bytes: int, float_cap_bytes: int
+) -> int:
+    """Rows per one-hop call of a score gather with a rider, or 0 for NCCL."""
+    if rider_bytes % 16 or rows * row_score_bytes % 16:
+        return 0
+    chunk = _one_hop_score_rows(rows, row_score_bytes + rider_bytes, float_cap_bytes)
+    # Chunked calls start scores at a row boundary, which must be 16-byte aligned.
+    if chunk < rows and row_score_bytes % 16:
+        return 0
+    return chunk
+
+
 class AutoBackend(CommBackend):
     """Composite backend that selects the best strategy per call."""
 
@@ -1007,6 +1020,17 @@ class AutoBackend(CommBackend):
             )
         return None
 
+    def score_gather_takes_rider(
+        self, rows: int, score_row_bytes: int, rider_row_bytes: int, group: Group
+    ) -> bool:
+        state = self._small_exchanges.get(group)
+        if state is None or _one_hop_joint_rows(
+            rows, score_row_bytes, rider_row_bytes, state.float_cap_bytes
+        ):
+            return True
+        # Past the joint bound: the scores alone in one call, the rider beside them.
+        return not state.serves(rows * score_row_bytes, floats=True)
+
     def supports_gather_owned_topk(
         self, rows: int, topk: int, group: Group, rider_bytes: int
     ) -> bool:
@@ -1144,19 +1168,14 @@ class AutoBackend(CommBackend):
     ) -> tuple[torch.Tensor, ScoreGather]:
         state = self._small_exchanges.get(group)
         rows, width = shape
-        row_score_bytes = width * dtype.itemsize
-        if (
-            state is None
-            or query is None
-            or query.shape[1] % 16
-            or rows * row_score_bytes % 16
-        ):
-            return super().prepare_score_gather(shape, dtype, like, group, query)
-        chunk = _one_hop_score_rows(
-            rows, row_score_bytes + query.shape[1], state.float_cap_bytes
+        chunk = (
+            0
+            if state is None or query is None
+            else _one_hop_joint_rows(
+                rows, width * dtype.itemsize, query.shape[1], state.float_cap_bytes
+            )
         )
-        # Chunked calls start scores at a row boundary, which must be 16-byte aligned.
-        if chunk == 0 or (chunk < rows and row_score_bytes % 16):
+        if chunk == 0:
             return super().prepare_score_gather(shape, dtype, like, group, query)
 
         from tokenspeed_kernel.ops.communication.cute_dsl import (
@@ -1174,15 +1193,13 @@ class AutoBackend(CommBackend):
                 return scores, heads.transpose(0, 1)
             for start in range(0, rows, chunk):
                 stop = min(rows, start + chunk)
-                landed = local.new_empty((len(group), stop - start, width))
                 cute_dsl_ll_all_gather_with_query(
                     state,
                     local[start:stop],
                     aligned[start:stop],
-                    landed,
+                    scores[:, start:stop],
                     heads[start:stop],
                 )
-                scores[:, start:stop].copy_(landed)
             return scores, heads.transpose(0, 1)
 
         return local, gather

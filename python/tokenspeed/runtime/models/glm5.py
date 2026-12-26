@@ -94,6 +94,7 @@ from tokenspeed.runtime.layers.attention.dcp.indexer import (
     DCPIndexMetadata,
     build_dcp_index_metadata,
     owned_dsa_topk_fits,
+    owned_dsa_topk_takes_rider,
     owned_topm_score_bytes,
     select_dsa_topk,
     select_owned_dsa_topk,
@@ -2272,6 +2273,27 @@ class GlmDsaSparseAttentionMixin:
                     query_rider = backend.dcp_decode_query_rider(
                         self.attn_mqa, decode_query
                     )
+                    if (
+                        query_rider is not None
+                        and self.decode_topk_fork.aux_stream is not None
+                        and not owned_dsa_topk_takes_rider(
+                            query_rider.shape[0],
+                            topk=self.index_topk,
+                            group=placement.group,
+                            score_dtype=self.indexer_logits_dtype,
+                            rider_bytes=query_rider.shape[1],
+                        )
+                    ):
+                        # Joined before attention, so before the layer's junction.
+                        gathered_query = query_rider.new_empty(
+                            (len(placement.group), *query_rider.shape)
+                        )
+                        all_gather_single(
+                            gathered_query.view(-1),
+                            query_rider.view(-1),
+                            placement.group,
+                        )
+                        query_rider = None
         if should_compute_indexer:
             if index_key_weights is None:
                 hidden_states = comm_manager.pre_attn_comm(hidden_states, ctx)

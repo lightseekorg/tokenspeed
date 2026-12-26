@@ -616,6 +616,15 @@ class CommBackend(ABC):
         """
         return None
 
+    def score_gather_takes_rider(
+        self, rows: int, score_row_bytes: int, rider_row_bytes: int, group: Group
+    ) -> bool:
+        """Whether :meth:`prepare_score_gather` of ``rows`` rows of
+        ``score_row_bytes`` scores should carry a rider of ``rider_row_bytes``
+        per row, rather than the rider gathered on its own (``all_gather_single``)
+        beside the scoring. Host values only, alike on every rank of ``group``."""
+        return True
+
     def supports_gather_owned_topk(
         self, rows: int, topk: int, group: Group, rider_bytes: int
     ) -> bool:
