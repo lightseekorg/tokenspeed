@@ -3480,6 +3480,345 @@ def test_shared_draft_scratch_survives_sleep_with_zero_ordinary_bytes(runtime_ki
         )
 
 
+def _check_draft_tree_state_on_cuda():
+    """Check the executor's draft-tree state across repeated weights releases.
+
+    ``ModelExecutor._init_tree_spec`` arms the real target router (its window
+    address table over a real KV pool) and an EAGLE-Harness drafter built as
+    in test_eagle_harness_round (a weightless draft model) whose draft layer
+    slides, so its lanes allocate per-row page tables on a lane forward. Every
+    buffer keeps its address and contents, the rounds drafted after each
+    release write the trees of a twin that is never released, and a lane
+    forward captured before the releases, which reads the per-row table,
+    replays to its output before them.
+    """
+    import random
+    import shutil
+    import tempfile
+    from test.runtime.cache_pool_test_utils import (
+        make_arena,
+        make_mha_memory_plan,
+        make_pool,
+    )
+    from test.runtime.test_eagle_harness_round import (
+        MAX_BS,
+        NODES,
+        POOL,
+        STEPS,
+        VOCAB,
+        K,
+        _DraftRunner,
+        _Rounds,
+        _write_cost_data,
+    )
+
+    from tokenspeed_kernel.ops.attention.mha import mha_decode_with_kvcache
+
+    from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
+        EagleHarnessConfig,
+    )
+    from tokenspeed.runtime.execution.drafter.eagle_harness.drafter import (
+        EagleHarness,
+    )
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+    from tokenspeed.runtime.execution.model_executor import ModelExecutor
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+    from tokenspeed.runtime.layers.attention.backends.paged.mha import MHAAttnBackend
+    from tokenspeed.runtime.layers.attention.backends.paged.router import (
+        CacheGroupRouter,
+    )
+    from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
+    from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
+    from tokenspeed.runtime.layers.attention.kv_cache.mha import MHATokenToKVPool
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+    from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
+
+    page, kv_heads, head_dim = 64, 2, 64
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    root = tempfile.mkdtemp()
+    _write_cost_data(root)
+
+    def build():
+        routers = {}
+        for is_draft in (False, True):
+            spec = MHAConfig(
+                backend_name="mha",
+                num_attention_heads=8,
+                num_kv_heads=kv_heads,
+                head_dim=head_dim,
+                attn_tp_size=1,
+            )
+            leaf = MHAAttnBackend(
+                AttnConfig(
+                    device="cuda",
+                    dtype=torch.bfloat16,
+                    kv_cache_dtype=torch.bfloat16,
+                    kv_cache_quant_method="none",
+                    kernel_page_size=page,
+                    context_len=4096,
+                    max_bs=MAX_BS,
+                    max_resident_requests=POOL,
+                    speculative_num_draft_tokens=NODES,
+                    is_draft=is_draft,
+                    components=(spec,),
+                ),
+                spec,
+                kernel_page_size=page,
+            )
+            plan = make_mha_memory_plan(
+                size=8 * page,
+                prefix_granularity=page,
+                layer_num=1,
+                kv_heads=kv_heads,
+                head_dim=head_dim,
+                dtype=torch.bfloat16,
+            )
+            _, kv_pool = make_pool(
+                MHATokenToKVPool,
+                plan,
+                arena=make_arena(plan, "cuda", enable_memory_saver=True),
+                dtype=torch.bfloat16,
+                head_num=kv_heads,
+                head_dim=head_dim,
+                layer_num=1,
+                rank=0,
+            )
+            router = CacheGroupRouter(
+                lambda gid, grain, leaf=leaf: leaf,
+                is_draft=is_draft,
+                spec_num_tokens=NODES,
+                device="cuda",
+                consumed_group_ids=None,
+            )
+            # As the executor binds the pools and captures, in the attention
+            # state region.
+            with saver.named_region("attention_state"):
+                router.set_cache_pool(kv_pool)
+                router.init_cuda_graph_state(MAX_BS)
+            routers[is_draft] = router
+
+        executor = ModelExecutor.__new__(ModelExecutor)
+        executor.memory_saver_adapter = saver
+        executor.device = "cuda"
+        executor.config = SimpleNamespace(
+            spec_topk=K, spec_num_steps=STEPS, spec_num_tokens=NODES
+        )
+        executor.attn_backend = routers[False]
+        executor.draft_attn_backend = routers[True]
+        with saver.named_region("runtime_states"):
+            runner = _DraftRunner(forward_cycles=0)
+            # One sliding-window draft layer: each lane row decodes over its own
+            # table row.
+            runner.model.config.num_hidden_layers = 1
+            runner.model.config.layer_types = ["sliding_attention"]
+            executor.runtime_states = RuntimeStates(
+                req_pool_size=POOL,
+                input_vocab_size=VOCAB,
+                vocab_size=VOCAB,
+                output_length=NODES,
+                device="cuda",
+            )
+            buffers = InputBuffers(
+                max_bs=MAX_BS,
+                max_num_tokens=MAX_BS * NODES,
+                state_write_padding_pool_index=POOL,
+                device="cuda",
+            )
+            executor.sampling_backend = GreedySamplingBackend(
+                SamplingBackendConfig(
+                    synthetic_acceptance_length=None,
+                    sampling_stream="batch",
+                    logprob_order="torch",
+                    enable_packed_verify=False,
+                    max_bs=MAX_BS,
+                    max_req_pool_size=POOL,
+                    max_draft_tokens_per_req=NODES,
+                    vocab_size=VOCAB,
+                    device="cuda",
+                )
+            )
+            drafter = EagleHarness(
+                spec_num_tokens=NODES,
+                spec_num_steps=STEPS,
+                draft_model_runner=runner,
+                runtime_states=executor.runtime_states,
+                input_buffers=buffers,
+                attn_backend=executor.draft_attn_backend,
+                token_to_kv_pool=None,
+                vocab_size=VOCAB,
+                harness=EagleHarnessConfig(
+                    exec_mode=0,
+                    data_path=root,
+                    compute_intensity="high_intensity",
+                    is_moe_target=False,
+                    sampled_trees=False,
+                    seed=0,
+                    eos_token_id=None,
+                    chain_width_table=(),
+                    max_requests=MAX_BS,
+                    decode_graph_floors=(),
+                ),
+            )
+            drafter.bind_memory_saver_adapter(saver)
+        executor.drafter = drafter
+        executor.input_buffers = buffers
+
+        executor._init_tree_spec(MAX_BS)
+        return executor, _Rounds(drafter, buffers, executor.runtime_states, NODES)
+
+    def draft_rounds(rounds, rng):
+        trees = []
+        for bs in (1, 4, MAX_BS):
+            slots = rounds.draft(bs, rng)
+            rounds.finish_round(bs)
+            rounds.drafter.complete_round()
+            trees.append(rounds.verify_tree(slots).cpu())
+        return trees
+
+    def assert_trees(rounds, rng, reference):
+        for trees, expected in zip(draft_rounds(rounds, rng), reference, strict=True):
+            assert torch.equal(trees, expected)
+
+    def cuda_tensors(value):
+        if isinstance(value, torch.Tensor):
+            return [value] if value.is_cuda else []
+        if isinstance(value, dict):
+            value = list(value.values())
+        if isinstance(value, (list, tuple)):
+            return [tensor for item in value for tensor in cuda_tensors(item)]
+        return []
+
+    # A twin that is never released drafts the reference trees of the rounds.
+    _, twin = build()
+    rng = random.Random(0)
+    references = [draft_rounds(twin, rng) for _ in range(4)]
+
+    executor, rounds = build()
+    drafter = rounds.drafter
+    lanes = drafter.tree_lanes
+    assert lanes.slides
+    (draft_leaf,) = executor.draft_attn_backend.leaves.values()
+    assert draft_leaf.tree_draft is lanes
+
+    # A sliding-window lane forward of the draft layer, captured once: the
+    # leaf's lane cascade fills the per-row table, then each lane row decodes
+    # its prefix over that table and its frontier, as the trtllm leaf's lanes
+    # do (the MHA leaf decodes over the request table).
+    pool = executor.draft_attn_backend.cache_pool
+    layer = SimpleNamespace(
+        layer_id=0,
+        tp_q_head_num=8,
+        tp_k_head_num=kv_heads,
+        tp_v_head_num=kv_heads,
+        qk_head_dim=head_dim,
+        v_head_dim=head_dim,
+        scaling=head_dim**-0.5,
+        logit_cap=0.0,
+        sliding_window_size=63,
+        fp8_kv_scales=None,
+    )
+    gen = torch.Generator().manual_seed(0)
+    k_cache, v_cache = draft_leaf._get_kv_cache(layer, pool)
+    for cache in (k_cache, v_cache):
+        cache.copy_(torch.randn(cache.shape, generator=gen).to(cache.dtype))
+    # Prefixes past and inside the window, each followed by its lane window.
+    committed = [150, 40]
+    bs, lane_rows = len(committed), len(committed) * K
+    pages = [(c + lanes.num_slots + page - 1) // page for c in committed]
+    assert sum(pages) < k_cache.shape[0]
+    table = torch.zeros(bs, draft_leaf.max_num_pages, dtype=torch.int32)
+    table[0, : pages[0]], table[1, : pages[1]] = (
+        torch.randperm(sum(pages), generator=gen) + 1
+    ).split(pages)
+    bits = torch.randint(
+        0, 1 << lanes.num_slots, (lane_rows * lanes.mask_words,), generator=gen
+    )
+    with saver.named_region("runtime_states"):
+        q = torch.randn(lane_rows, 8, head_dim, generator=gen).bfloat16().cuda()
+        frontier = torch.tensor(committed, dtype=torch.int32).cuda()
+        table, bits = table.cuda(), bits.cuda()
+
+    def publish():
+        # The rounds rewrite the lanes' inputs between replays.
+        draft_leaf.refresh_decode_metadata(bs, bs, frontier, table)
+        lanes.set_frontier(bs, frontier)
+        lanes.lane_mask[: lane_rows * lanes.mask_words].copy_(bits)
+
+    def lane_forward():
+        with lanes.lane_forward():
+            out = draft_leaf.forward_decode(q, None, None, layer, None, pool, bs)
+        tree = lanes.cascade_rows(draft_leaf, bs)
+        prefix = mha_decode_with_kvcache(
+            q=q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            page_table=tree.row_page_table,
+            cache_seqlens=tree.row_prefix_lens,
+            max_seqlen_k=draft_leaf.max_context_len,
+            max_seqlen_q=1,
+            window_left=layer.sliding_window_size,
+            softmax_scale=layer.scaling,
+            solution="triton",
+            block_draft=False,
+            batch_invariant=False,
+        )
+        return out, prefix
+
+    def replay():
+        publish()
+        graph.replay()
+        return [out.cpu() for out in graph_outputs]
+
+    publish()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        # Allocates the per-row table and compiles outside the capture.
+        lane_forward()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with saver.cuda_graph(graph, pool=None, stream=stream, tag="cuda_graph"):
+        graph_outputs = lane_forward()
+    lane_reference = replay()
+
+    rng = random.Random(0)
+    assert_trees(rounds, rng, references[0])
+    # Tree spec, draft-tree maps, the target's window table, the drafter's
+    # trees, lanes (their per-row tables), node pool, round buffers and policy
+    # state (verify_num), once allocated lazily.
+    owners = [
+        executor.tree_spec,
+        executor.runtime_states,
+        executor.attn_backend,
+        drafter,
+        lanes,
+        drafter.policy,
+        drafter._chain,
+    ]
+    retained = cuda_tensors(
+        [list(vars(owner).values()) for owner in owners if owner is not None]
+    )
+    for reference in references[1:]:
+        _check_weights_release_and_resume(
+            saver, [(t, t.data_ptr(), t.cpu()) for t in retained]
+        )
+        # The graph replays without recapture, as before any release.
+        for out, expected in zip(replay(), lane_reference, strict=True):
+            assert torch.equal(out, expected)
+        assert_trees(rounds, rng, reference)
+    shutil.rmtree(root)
+    # The subprocess owns these pools (see _check_retained_gdn_on_cuda).
+    os._exit(0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
+def test_draft_tree_state_survives_sleep_with_zero_ordinary_bytes():
+    _run_with_cuda_memory_saver(_check_draft_tree_state_on_cuda)
+
+
 def _bind_sampled_dspark_drafter(
     saver, make_sampler, *, sampling_stream: str, prefill_only: bool
 ):

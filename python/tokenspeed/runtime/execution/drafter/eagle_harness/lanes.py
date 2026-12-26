@@ -24,6 +24,9 @@ trees, through the ``TreeDraftInputs`` hooks
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
+
 import torch
 from typing_extensions import override
 
@@ -59,11 +62,14 @@ class Eagle4TreeLanes(TreeDraftInputs):
         device: torch.device,
         *,
         slides: bool,
+        allocation_region: Callable[[], AbstractContextManager] = nullcontext,
     ) -> None:
         super().__init__(topk, num_steps, max_bs, device)
         self.max_bs = max_bs
         # Only a sliding-window draft layer reads the per-row tables and frontiers.
         self.slides = slides
+        # Where the per-row tables, allocated on a lane forward, persist.
+        self.allocation_region = allocation_region
         self.mask_words = (self.num_slots + 63) // 64
         self.lane_mask = torch.zeros(
             (max_bs * topk * self.mask_words,), dtype=torch.int64, device=device
@@ -94,7 +100,8 @@ class Eagle4TreeLanes(TreeDraftInputs):
             pages = leaf.page_table_buf.shape[1]
             row_tables = self._row_tables.get(leaf)
             if row_tables is None or row_tables.shape[1] != pages:
-                row_tables = table.new_zeros((self.max_bs * k, pages))
+                with self.allocation_region():
+                    row_tables = table.new_zeros((self.max_bs * k, pages))
                 self._row_tables[leaf] = row_tables
             row_table = row_tables[: bs * k]
             # The lane attention kernels read dense page-table rows.
