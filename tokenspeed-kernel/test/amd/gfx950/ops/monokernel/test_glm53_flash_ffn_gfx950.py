@@ -587,8 +587,10 @@ def _worker(rank, port, rows, tail, same):
         dist.destroy_process_group()
 
 
-# (rows, tail, same): with same every row is row 0, so its experts take more
-# picks than one unit holds.
+# (rows, tail, same): with same every row is row 0, so every row routes the
+# same 8 experts: at 12 rows each fills 12 places of one unit, at 24 and 48
+# rows its picks take two and three units (past 32 rows the rows' second
+# row-mask word).
 CASES = [
     (1, False, False),
     (6, True, False),
@@ -596,7 +598,9 @@ CASES = [
     (24, False, False),
     (30, True, False),
     (48, True, False),
+    (12, True, True),
     (24, True, True),
+    (48, False, True),
 ]
 
 

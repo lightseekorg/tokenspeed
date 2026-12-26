@@ -155,7 +155,10 @@ polls, but it never blocks on a later stage. Consecutive stages may instead
 hand out their tasks as tickets in plan order from a counter (a CTA draws the
 next ticket when it finishes a task): a task then waits only on tickets drawn
 before it, which CTAs run without waiting on it. The counter is 0 between
-launches; the CTA that draws the last ticket resets it.
+launches; the CTA that draws the last ticket resets it. A ticket's work must
+not depend on the CTA that draws it: every CTA derives it from the same
+published inputs with the same arithmetic (GLM-5.3-Flash's experts group the
+routes into units this way, each CTA building the same table).
 
 **Tags make scratch reuse safe.** A mailbox pair is `(payload, tag)`, and the
 tag encodes the step and the layer. The kernel stores and loads each pair as
