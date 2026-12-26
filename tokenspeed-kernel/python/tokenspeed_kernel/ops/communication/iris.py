@@ -877,7 +877,36 @@ def prepare_iris_lamport_word_max(
     return state
 
 
-def prepare_iris_broadcast(all_reduce: IrisAllReduce, max_words: int) -> "IrisBroadcast":
+# The largest call, in bytes, that the Lamport broadcast sends in one round:
+# every 64-word tile of the call has its own mailbox tile (IrisBroadcast takes
+# at most 128), so its programs publish in parallel, each after one peer
+# round trip. A larger call, or one past the mailboxes a group prepared,
+# streams through them in rounds and each round waits a peer round trip:
+# 624 words through 3 prepared tiles took 28.7 us against RCCL's 18 us on
+# MI355X TP8, while one-round calls of 104-136 words took 15.1-15.5 us
+# against 17.2-17.3 us.
+IRIS_BROADCAST_MAX_BYTES = 128 * 64 * 4
+
+
+def iris_broadcast_supported(world_size: int, nbytes: int) -> bool:
+    """Whether the Lamport broadcast from group rank zero serves calls of up
+    to ``nbytes`` on ``world_size`` ranks in one round
+    (``IRIS_BROADCAST_MAX_BYTES``); RCCL's broadcast serves the rest."""
+    return (
+        _platform.is_cdna4
+        and world_size in (4, 8)
+        and 0 < nbytes <= IRIS_BROADCAST_MAX_BYTES
+    )
+
+
+def iris_broadcast_capacity_bytes(state: "IrisBroadcast") -> int:
+    """Bytes a prepared broadcast sends in one round: one word tile a mailbox."""
+    return state.tiles * state.WORDS_PER_TILE * 4
+
+
+def prepare_iris_broadcast(
+    all_reduce: IrisAllReduce, max_words: int
+) -> "IrisBroadcast":
     """Allocate a group-rank-zero broadcast's mailboxes on a prepared group's heap.
 
     Collective: every rank of the group calls it in the same order, before

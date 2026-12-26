@@ -326,21 +326,26 @@ class IrisBackend(CommBackend):
         """Prepare ``group``'s rank-zero broadcast of int32 words, unless one is
         installed already; its mailboxes come from the group's shared heap.
 
-        Collective, before graph capture. Returns whether calls of up to
-        ``cap_bytes`` take it.
+        Collective, before graph capture. Only calls that fit one round of
+        the mailboxes take it (``iris_broadcast_supported``); larger ones keep
+        RCCL. Returns whether calls of up to ``cap_bytes`` take one round of
+        the group's broadcast.
         """
-        if len(group) not in (4, 8) or cap_bytes <= 0:
-            return False
-        if group not in self._broadcasts:
-            from tokenspeed_kernel.ops.communication.iris import prepare_iris_broadcast
+        from tokenspeed_kernel.ops.communication.iris import (
+            iris_broadcast_capacity_bytes,
+            iris_broadcast_supported,
+            prepare_iris_broadcast,
+        )
 
-            self.install_broadcast(
-                group,
-                prepare_iris_broadcast(
-                    self._get_or_create(group, torch.bfloat16), -(-cap_bytes // 4)
-                ),
+        if not iris_broadcast_supported(len(group), cap_bytes):
+            return False
+        state = self._broadcasts.get(group)
+        if state is None:
+            state = prepare_iris_broadcast(
+                self._get_or_create(group, torch.bfloat16), -(-cap_bytes // 4)
             )
-        return True
+            self.install_broadcast(group, state)
+        return iris_broadcast_capacity_bytes(state) >= cap_bytes
 
     def try_word_max(self, words: torch.Tensor, group: Group) -> bool:
         state = self._word_maxes.get(group)
