@@ -182,6 +182,7 @@ def _prepare_value_tail(attention, heads: int):
         group,
         _GROUP_TIMEOUT_S,
         value_heads=heads,
+        merge_shape=None,
         decode_rows=64,
         float_words=True,
         pull_bytes=0,
@@ -189,11 +190,9 @@ def _prepare_value_tail(attention, heads: int):
     )
     weight = attention.owned_decode_value_weight()
     assert comm.takes_group_value_weight(group, weight)
-    # GLM's values are 256 wide: the tail would refuse the gathered weight.
+    # The tail refuses values twice as wide as its own.
     assert not comm.takes_group_value_weight(group, torch.cat((weight, weight), 2))
-    attention.group_value_weight = comm.gather_group_value_weight(
-        attention.owned_decode_value_weight(), group, None
-    )
+    attention.group_value_weight = comm.gather_group_value_weight(weight, group, None)
     attention.group_value_streams = comm.streams_group_value_projection(group)
     assert attention.group_value_streams
     return (

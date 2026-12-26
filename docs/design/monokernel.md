@@ -68,17 +68,24 @@ the attention core and the output projections first. Its compressor and
 indexer, when it has them, run between the launches with the regular code,
 and the attention backend hands the core the regular path's window slots
 and top-k selection. Every layer follows the same
-all-or-none rule for its parts. GLM-5.3-Flash launches the FFN half of each
-MoE layer (3-44) the same way, and a launch before another MoE layer also
-computes that layer's attention mixes and input; before a DSA layer it also
-runs that layer's attention front (the projections, norms and indexer
-projections, the absorbed query, and the layer's MLA cache and KPool
-writes), and the DSA layer runs its top-k selection, sparse core and
-`o_proj` with the regular code between the launches, as DeepSeek V4.1's
-indexer runs between its. Its three dense layers keep the regular code, so
-the first launch starts from layer 2's output and the regular attention
-pre-mapping. Its launches serve steps of up to 12 rows: past them the
-regular kernels' expert scheduling streams the weights faster.
+all-or-none rule for its parts. GLM-5.3-Flash launches the FFN half of
+each layer the same way, its three dense layers (0-2) as well as its MoE
+layers (3-44): one plan whose dense MLP stages take the router's and the
+experts' place, with the same seams and mailbox layout; past two rows both
+hand the join their partials as zero-sentinel words (below). A launch before
+another layer also computes that layer's attention mixes and input; before
+a DSA layer it also runs that layer's attention front (the projections,
+norms and indexer projections, the absorbed query, and the layer's MLA
+cache and KPool writes), and the DSA layer runs its top-k selection, sparse
+core and `o_proj` with the regular code between the launches, as DeepSeek
+V4.1's indexer runs between its. Layer 0's attention starts from the
+regular attention pre-mapping. A step launches 45 times, an odd count, so
+its last launch and the next step's first take the same peer copy: the
+regular collectives between them (the embedding's and the logits') keep
+the ranks within one launch. The zero-sentinel words have one copy and
+need no parity. Its launches serve steps of up to 12 rows:
+past them the regular kernels' expert scheduling streams the weights
+faster.
 
 A model whose regular layers already hand over a complete boundary that is
 not a hidden state, such as a residual state of pending terms, may launch a

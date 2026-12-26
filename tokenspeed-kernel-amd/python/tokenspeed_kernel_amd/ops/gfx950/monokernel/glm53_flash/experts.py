@@ -132,7 +132,7 @@ def stages(
             rows * cmb_blocks(hidden),
             cmb,
             reads=("rt", "dflag"),
-            writes=("mpart", "mflag"),
+            writes=("mpart",) if rows <= int(seam.PAIR_ROWS) else ("mpz",),
         ),
     )
 
@@ -644,8 +644,7 @@ def cmb_stage(mb, task, ops, H: gl.constexpr, RANK: gl.constexpr, STAGE: gl.cons
     """Task ``task`` of cmb: row ``task // NB``'s block ``task % NB`` of
     ``DOWN_N`` columns (the A4W4 combine's arithmetic): this rank's MoE
     partial: up to ``PAIR_ROWS`` rows as tagged pairs into every rank's
-    ``mpart``, past them as words into this rank's copy under a flag in
-    every rank's ``mflag``."""
+    ``mpart``, past them as zero-sentinel words into every rank's ``mpz``."""
     mb.stamp(STAGE, trace.START)
     NB: gl.constexpr = H // DOWN_N
     R: gl.constexpr = schedule.rows(mb.plan)
@@ -695,9 +694,12 @@ def cmb_stage(mb, task, ops, H: gl.constexpr, RANK: gl.constexpr, STAGE: gl.cons
         for p in gl.static_range(W):
             mb.put_peer("mpart", p, at, word)
     else:
-        # Into this rank's copy (join task ``nb * 8 + wj // 16``'s chunk
-        # words), its flag into every rank's: the joins pull the words.
-        at = seam.chunk_word(mb, r, nb * (DOWN_N // seam.COLUMNS) + wj // 16, wj % 16)
-        mb.store_words_peer("mpart", RANK, at, word)
-        mb.raise_flag_peers("mflag", mb.row_offset(r) + RANK * NB + nb)
+        # Every rank's one copy of mpz may take this launch's words: the
+        # task waited (through the seam's apart, its routes and down flags)
+        # for every rank's part of this launch, which starts after that
+        # rank's join zeroed the last launch's (README "Zero-sentinel words",
+        # rule 4).
+        at = seam.mpz_word(RANK, r, nb * (DOWN_N // 2) + wj, H)
+        for p in gl.static_range(W):
+            mb.store_zs_peer("mpz", p, at, word)
     mb.stamp(STAGE, trace.END)

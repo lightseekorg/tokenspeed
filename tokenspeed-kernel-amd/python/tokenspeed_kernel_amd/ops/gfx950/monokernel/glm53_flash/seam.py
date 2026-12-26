@@ -20,7 +20,7 @@
 
 """The hyper-connection seams of a GLM-5.3-Flash FFN launch: the attention
 output's all-reduce and the attention sublayer's post at the launch's start,
-the MoE output's all-reduce and the FFN sublayer's post at its end.
+the FFN output's all-reduce and the FFN sublayer's post at its end.
 
 GLM-5.3-Flash's mHC is not shifted: a sublayer's pre mix comes from the same
 streams it collapses (``mhc_pre``), so the collapse waits for the row's 24
@@ -37,21 +37,29 @@ rounded once to BF16: the Iris all-reduce's fold):
   once those stores land the task's partial sums of the 24 mixes
   ``fn . flat(res')`` and of ``res'^2`` (``sp``).
 * join, ``H / 32`` tasks on the seam tasks' CTAs: the ranks' MoE partials
-  folded in rank order, ``res'' = bf16(post' M + sum_i comb'[i, o] res'[i])``
-  with the FFN mixes (``fmx``), the launch's output streams; with a tail,
-  once they land, the partial sums of the next layer's attention mixes and
-  ``res''^2`` (``sp2``).
+  (a dense layer's: their dense MLP partials) folded in rank order,
+  ``res'' = bf16(post' M + sum_i comb'[i, o] res'[i])`` with the FFN mixes
+  (``fmx``), the launch's output streams; with a tail, once they land, the
+  partial sums of the next layer's attention mixes and ``res''^2``
+  (``sp2``).
 
 Up to ``PAIR_ROWS`` rows a rank's partials travel as tagged pairs that the
 producer puts into every rank's copy (no flag, no wait). Past them the
-producer writes its partial as words into its own copy, waits for those local
-stores, and puts a flag into every rank's copy; a consumer polls its local
-flags and then loads each rank's words remotely. (Words written into the
-peers' copies would make the producer wait for the peers' acknowledgements,
-tens of microseconds while the peers stream weights; remote polls of the
-producers' own flags are slower still.) The mixes' projections add in
-another order than the regular kernels (FP32 products summed a 32-column task
-at a time, then over tasks), within FP32 rounding.
+attention partials go as words into the producer's own copy, which it waits
+for before it puts a flag into every rank's copy; a consumer polls its local
+flags and then loads each rank's words remotely. (A flag after words written
+into the peers' copies would make the producer wait for the peers'
+acknowledgements, tens of microseconds while the peers stream weights;
+remote polls of the producers' own flags are slower still.) The FFN partials
+(a MoE layer's combine's, a dense layer's ddn's) past ``PAIR_ROWS`` rows go
+as zero-sentinel words into every rank's ``mpz`` (``README.md`` of the
+monokernel package, "Zero-sentinel words"): the producer stores them and
+moves on, with no wait and no flag, and a join task polls its words in its
+own copy and zeroes them, their one reader. The attention partials cannot:
+the launch's first stage would store into a rank's one copy before it
+waited for anything of that rank's launch (rule 4). The mixes' projections add in another order than the regular kernels
+(FP32 products summed a 32-column task at a time, then over tasks), within
+FP32 rounding.
 """
 
 from __future__ import annotations
@@ -91,6 +99,10 @@ PAIR_ROWS = gl.constexpr(2)
 CHUNK_ROWS = gl.constexpr(8)
 # Output columns of a combine task.
 MOE_N = gl.constexpr(256)
+# Rows of the FFN partials' zero-sentinel words (``mpz``): a launch's rows at
+# most (``layer.MAX_ROWS``). The fixed region sits at one offset for every
+# row count, so it holds the widest launch's rows.
+MPZ_ROWS = gl.constexpr(48)
 
 
 def tasks(hidden: int) -> int:
@@ -109,16 +121,23 @@ def regions(hidden: int) -> tuple[tuple[str, int], ...]:
         ("apart", int(MAX_WORLD) * hidden // 2),
         ("aflag", int(MAX_WORLD) * t),  # row 0: rank r's task t at r * t + t
         ("sp", t * int(SP)),  # [task][SP] FP32 partial sums a row
-        # The MoE partials, laid out as apart
+        # [source rank][H / 2] the FFN partials' (MoE or dense) tagged pairs
+        # a row (up to PAIR_ROWS rows; past them mpz)
         ("mpart", int(MAX_WORLD) * hidden // 2),
-        # [source rank][H / MOE_N] a flag a combine task a row
-        ("mflag", int(MAX_WORLD) * (hidden // int(MOE_N))),
         ("sp2", t * int(SP)),  # the join's partial sums
     )
 
 
-PEERS = ("apart", "aflag", "mpart", "mflag")
-FLAGS = ("aflag", "mflag")
+def fixed(hidden: int) -> tuple[tuple[str, int], ...]:
+    """The fixed regions (``Plan.fixed``): ``mpz``, the FFN partials (a MoE
+    layer's or a dense layer's) past ``PAIR_ROWS`` rows as zero-sentinel
+    words, ``[source rank][MPZ_ROWS][H / 2]`` (:func:`mpz_word`), one copy a
+    rank."""
+    return (("mpz", int(MAX_WORLD) * int(MPZ_ROWS) * hidden // 4),)
+
+
+PEERS = ("apart", "aflag", "mpart", "mpz")
+FLAGS = ("aflag",)
 
 
 def stages(bases: dict[str, int], rows: int, hidden: int) -> tuple[Stage, ...]:
@@ -133,15 +152,20 @@ def stages(bases: dict[str, int], rows: int, hidden: int) -> tuple[Stage, ...]:
 def join_stages(
     bases: dict[str, int], rows: int, hidden: int, tail: bool
 ) -> tuple[Stage, ...]:
-    """The join; with ``tail`` it also writes the next mixes' partials."""
+    """The join (a MoE layer's and a dense layer's alike); with ``tail`` it
+    also writes the next mixes' partials. Past ``PAIR_ROWS`` rows it reads
+    the FFN partials' zero-sentinel words and zeroes them (each word has one
+    join task)."""
     (join,) = placement(bases, ("join",))
+    zs = rows > int(PAIR_ROWS)
     return (
         Stage(
             "join",
             tasks(hidden),
             join,
-            reads=("mpart", "mflag", "fmx"),
+            reads=("mpz" if zs else "mpart", "fmx"),
             writes=("sp2",) if tail else (),
+            clears=("mpz",) if zs else (),
         ),
     )
 
@@ -232,6 +256,13 @@ def chunk_word(mb, r, task, c):
 
 
 @gluon.jit
+def mpz_word(source, r, c, H: gl.constexpr):
+    """Word index of word ``c`` of row ``r``'s FFN partial from rank
+    ``source`` in ``mpz`` (:func:`fixed`)."""
+    return (source * MPZ_ROWS + r) * (H // 2) + c
+
+
+@gluon.jit
 def spin_waves(lanes, n):
     """Spin flags of the waves holding lanes ``0 .. n - 1`` (``lanes`` in
     ``mailbox.lane_layout``): one wave spins on a CTA's flags, not eight."""
@@ -249,46 +280,85 @@ def load_rank_words(mb, region: gl.constexpr, rank, index):
 
 
 @gluon.jit
-def _rank_parts(mb, task, PART: gl.constexpr, FLAG: gl.constexpr, wr, H: gl.constexpr):
-    """Every rank's words ``16 task ..`` of every row of ``PART``: up to
-    ``PAIR_ROWS`` rows the tagged pairs the ranks put here; past them, after
-    the ranks' flags of ``FLAG`` here (a seam task's: ``rank * tasks +
-    task``; a join task's: ``rank * (H / MOE_N) + block`` of every row), the
-    words in the ranks' own copies. A tuple ``[RP, 16]`` a rank."""
-    R: gl.constexpr = schedule.rows(mb.plan)
-    RP: gl.constexpr = triton.next_power_of_2(R)
+def _pair_parts(mb, task, PART: gl.constexpr, wr, H: gl.constexpr):
+    """Every rank's tagged pairs ``16 task ..`` of every row (up to
+    ``PAIR_ROWS`` rows) that the ranks put into this rank's ``PART``. A tuple
+    ``[RP, 16]`` a rank."""
     W: gl.constexpr = schedule.world(mb.plan)
-    T: gl.constexpr = H // COLUMNS
     wl: gl.constexpr = _words_layout(gl.num_warps())
     wc = gl.arange(0, 16, gl.SliceLayout(0, wl))
+    indices = ()
+    for p in gl.static_range(W):
+        indices += (
+            (mb.row_offset(wr) + p * (H // 2))[:, None] + (task * 16 + wc)[None, :],
+        )
+    return mb.poll_many((PART,) * W, indices)
+
+
+@gluon.jit
+def _attention_parts(mb, task, wr, H: gl.constexpr):
+    """Every rank's attention partial words ``16 task ..`` of every row: up
+    to ``PAIR_ROWS`` rows the tagged pairs the ranks put here; past them,
+    after the ranks' flags ``rank * tasks + task`` here, the words in the
+    ranks' own copies. A tuple ``[RP, 16]`` a rank."""
+    R: gl.constexpr = schedule.rows(mb.plan)
+    W: gl.constexpr = schedule.world(mb.plan)
+    T: gl.constexpr = H // COLUMNS
     parts = ()
     if R <= PAIR_ROWS:
-        indices = ()
-        for p in gl.static_range(W):
-            indices += (
-                (mb.row_offset(wr) + p * (H // 2))[:, None] + (task * 16 + wc)[None, :],
-            )
-        parts = mb.poll_many((PART,) * W, indices)
+        parts = _pair_parts(mb, task, "apart", wr, H)
     else:
         # Only the waves holding distinct flags spin (system-scope polls of
         # every wave of 128 CTAs flood the memory the peers' flags land in),
         # then the CTA meets them at a barrier.
         lanes = gl.arange(0, 64 * gl.num_warps(), mailbox.lane_layout(gl.num_warps()))
-        if FLAG == "aflag":
-            f = gl.minimum(lanes, W - 1)
-            mb.poll_waves(FLAG, f * T + task, spin_waves(lanes, 1))
-        else:
-            fr = gl.minimum(lanes // MAX_WORLD, R - 1)
-            fs = gl.minimum(lanes % MAX_WORLD, W - 1)
-            mb.poll_waves(
-                FLAG,
-                mb.row_offset(fr) + fs * (H // MOE_N) + task // (MOE_N // COLUMNS),
-                spin_waves(lanes, MAX_WORLD * R),
-            )
+        f = gl.minimum(lanes, W - 1)
+        mb.poll_waves("aflag", f * T + task, spin_waves(lanes, 1))
         gl.barrier()
+        wl: gl.constexpr = _words_layout(gl.num_warps())
+        wc = gl.arange(0, 16, gl.SliceLayout(0, wl))
         at = chunk_word(mb, wr[:, None], task, wc[None, :])
         for p in gl.static_range(W):
-            parts += (load_rank_words(mb, PART, p, at),)
+            parts += (load_rank_words(mb, "apart", p, at),)
+    return parts
+
+
+@gluon.jit
+def _ffn_parts(mb, task, wr, H: gl.constexpr):
+    """Every rank's FFN partial words ``16 task ..`` of every row: up to
+    ``PAIR_ROWS`` rows the tagged pairs the ranks put into ``mpart``; past
+    them the zero-sentinel words the ranks stored into this rank's ``mpz``,
+    which the task then zeroes for the next launch (it is their one reader).
+    A tuple ``[RP, 16]`` a rank."""
+    R: gl.constexpr = schedule.rows(mb.plan)
+    RP: gl.constexpr = triton.next_power_of_2(R)
+    W: gl.constexpr = schedule.world(mb.plan)
+    NW: gl.constexpr = gl.num_warps()
+    parts = ()
+    if R <= PAIR_ROWS:
+        parts = _pair_parts(mb, task, "mpart", wr, H)
+    else:
+        # One poll of every rank's words, [rank, row] by lane (no wave polls
+        # another's words while there are as many as lanes); padding rows
+        # poll the last row's.
+        pl: gl.constexpr = gl.BlockedLayout([1, 1], [4, 16], [NW, 1], [1, 0])
+        k = gl.arange(0, W * RP, gl.SliceLayout(1, pl))
+        c = gl.arange(0, 16, gl.SliceLayout(0, pl))
+        at = (
+            mpz_word(k // RP, gl.minimum(k % RP, R - 1), task * 16, H)[:, None]
+            + c[None, :]
+        )
+        (got,) = mb.poll_mixed(("mpz",), (at,))
+        sl: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+        smem = gl.allocate_shared_memory(gl.int32, [W * RP, 16], sl)
+        smem.store(got)
+        # Every wave has its words (a padding row's are another lane's too)
+        # before any is zeroed.
+        gl.barrier()
+        mb.rearm_zs("mpz", at)
+        wl: gl.constexpr = _words_layout(NW)
+        for p in gl.static_range(W):
+            parts += (smem.slice(p * RP, RP, 0).load(wl),)
     return parts
 
 
@@ -346,7 +416,7 @@ def seam_stage(mb, task, ops, H: gl.constexpr, STAGE: gl.constexpr):
     wl: gl.constexpr = _words_layout(gl.num_warps())
     wr = gl.arange(0, RP, gl.SliceLayout(1, wl))
     wc = gl.arange(0, 16, gl.SliceLayout(0, wl))
-    parts = _rank_parts(mb, task, "apart", "aflag", wr, H)
+    parts = _attention_parts(mb, task, wr, H)
     mb.stamp(STAGE, trace.READY)
     total = gl.zeros([RP, COLUMNS], gl.float32, cl)
     for p in gl.static_range(W):
@@ -392,12 +462,19 @@ def _mixes(mb, rc, FMX: gl.constexpr):
 
 @gluon.jit
 def join_stage(
-    mb, task, ops, jops, H: gl.constexpr, STAGE: gl.constexpr, TAIL: gl.constexpr
+    mb,
+    task,
+    ops,
+    jops,
+    H: gl.constexpr,
+    STAGE: gl.constexpr,
+    TAIL: gl.constexpr,
 ):
     """Task ``task`` of join: columns ``32 task ..`` of every row: the
-    ranks' MoE partials folded, the FFN sublayer's post on res' (``ops``'
-    ``res_mid``) into ``jops.res_out``; with ``TAIL`` the partial sums of
-    the next layer's attention mixes, once those streams land."""
+    ranks' FFN partials (a MoE layer's or a dense layer's) folded, the FFN
+    sublayer's post on res' (``ops``' ``res_mid``) into ``jops.res_out``;
+    with ``TAIL`` the partial sums of the next layer's attention mixes, once
+    those streams land."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     RP: gl.constexpr = triton.next_power_of_2(R)
@@ -414,7 +491,7 @@ def join_stage(
     wl: gl.constexpr = _words_layout(gl.num_warps())
     wr = gl.arange(0, RP, gl.SliceLayout(1, wl))
     wc = gl.arange(0, 16, gl.SliceLayout(0, wl))
-    parts = _rank_parts(mb, task, "mpart", "mflag", wr, H)
+    parts = _ffn_parts(mb, task, wr, H)
     mb.stamp(STAGE, trace.READY)
     total = gl.zeros([RP, COLUMNS], gl.float32, cl)
     for p in gl.static_range(W):

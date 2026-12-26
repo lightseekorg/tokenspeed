@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""The per-rank dimensions of a GLM-5.3-Flash MoE layer that its FFN launch
+"""The per-rank dimensions of a GLM-5.3-Flash layer that its FFN launch
 serves.
 
 A plan carries its :class:`Dims` (``Plan.dims``) and the stages read them at
@@ -46,21 +46,27 @@ SWIGLU_LIMIT = 10.0
 
 @dataclass(frozen=True)
 class Dims:
-    """One rank's dimensions of a GLM-5.3-Flash MoE layer (attention TP = MoE
-    TP = ``world``, MoE EP 1).
+    """One rank's dimensions of a GLM-5.3-Flash layer (attention TP = MoE TP
+    = dense TP = ``world``, MoE EP 1).
 
     Args:
         hidden: Model width; every rank holds whole rows of the streams.
-        inter: Intermediate width of an expert (routed and shared) a rank holds.
+        inter: Intermediate width of an expert (routed and shared) a rank
+            holds. A dense layer's launch carries it too: it sizes the
+            mailbox layout that every launch shares.
         world: Ranks of the tensor-parallel group.
         dsa: None, or the next layer's DSA attention front that the
             launch's tail runs (``dsa.DsaDims``).
+        dense: None for a MoE layer's launch, or the dense MLP that a dense
+            layer's launch runs in place of the router and the experts
+            (``dense.DenseDims``).
     """
 
     hidden: int
     inter: int
     world: int
     dsa: Any = None
+    dense: Any = None
 
     def __post_init__(self) -> None:
         if self.hidden % 512 or self.inter % 128 or self.world not in (2, 4):

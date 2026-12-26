@@ -152,7 +152,12 @@ def open_engram_group_store(store: str, timeout: timedelta) -> torch.distributed
 
 
 def join_engram_group(
-    store: str, size: int, host: bool, timeout: timedelta
+    store: str,
+    size: int,
+    host: bool,
+    timeout: timedelta,
+    *,
+    namespace: str | None = None,
 ) -> tuple[torch.distributed.Store, int]:
     """Open the group's store and take this member's rank.
 
@@ -167,6 +172,9 @@ def join_engram_group(
         size: Total GPU processes in the group.
         host: Whether the shards live in host NUMA memory rather than HBM.
         timeout: Passed to ``open_engram_group_store``.
+        namespace: Optional key prefix isolating disjoint subgroups that share
+            one store (for example, per-node groups inside a multi-node engine).
+            ``None`` uses the store's root namespace.
 
     Returns:
         The open store and this member's rank in [0, size).
@@ -180,6 +188,8 @@ def join_engram_group(
             launch.
     """
     group_store = open_engram_group_store(store, timeout)
+    if namespace is not None:
+        group_store = torch.distributed.PrefixStore(namespace, group_store)
     spec = json.dumps([size, host]).encode()
     registered = group_store.compare_set("spec", b"", spec)
     if registered != spec:

@@ -1384,6 +1384,29 @@ def test_engram_group_server_args_take_tcp_stores_and_runai_streamer():
         ServerArgs(**group, engram_group_store="tcp://10.0.0.1:29600", load_format="pt")
 
 
+def test_engram_group_server_args_allow_world_size_divisors():
+    """CUDA engines accept group sizes dividing world_size or >= world_size."""
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    base = dict(
+        model="x",
+        nnodes=4,
+        node_rank=0,
+        world_size=16,
+        nprocs_per_node=4,
+        attn_tp_size=1,
+        data_parallel_size=16,
+        engram_group_store="tcp://10.0.0.1:29600",
+    )
+    for size in (2, 4, 8, 16, 32):
+        args = ServerArgs(**base, engram_group_size=size)
+        assert args.engram_group_size == size
+
+    for bad_size in (3, 6, 12):
+        with pytest.raises(ValueError, match="divide the engine world size"):
+            ServerArgs(**base, engram_group_size=bad_size)
+
+
 def test_resolve_engram_host_alloc_follows_the_cli(monkeypatch):
     from tokenspeed.runtime.utils.env import global_server_args_dict
 

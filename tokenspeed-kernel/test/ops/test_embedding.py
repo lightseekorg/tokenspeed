@@ -655,6 +655,26 @@ def test_vocab_shard_embedding_masks_other_shards(
         vocab_shard_embedding(
             weight, ids[:, ::2], (org_start, org_end), padding, (added_start, added_end)
         )
+    # Into a given destination (a collective's producer memory): every row
+    # written, the other shards' rows zeroed over stale contents.
+    dest = torch.full_like(expected, 7.0)
+    got = vocab_shard_embedding(
+        weight, ids, (org_start, org_end), padding, (added_start, added_end), out=dest
+    )
+    assert got is dest
+    torch.testing.assert_close(dest, expected, rtol=0, atol=0)
+    with pytest.raises(ValueError):
+        vocab_shard_embedding(
+            weight,
+            ids,
+            (org_start, org_end),
+            padding,
+            (added_start, added_end),
+            # The right shape, not contiguous.
+            out=torch.empty(1, 96, ids.shape[1], device=device, dtype=dtype).transpose(
+                1, 2
+            ),
+        )
 
 
 def test_only_the_cuda_rope_stores_kv_in_its_launch(device: str) -> None:
