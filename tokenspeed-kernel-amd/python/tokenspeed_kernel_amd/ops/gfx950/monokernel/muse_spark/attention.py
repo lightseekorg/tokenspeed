@@ -1136,6 +1136,20 @@ def paired_lengths(plan: gl.constexpr, seq_len, SPLITS: gl.constexpr):
 
 
 @gluon.jit
+def _stamp(mb, half, STAGE: gl.constexpr, point: gl.constexpr):
+    """Trace ``point`` of an attn task under ``STAGE``. In a plan with the stage
+    ``attn_wide``, a task with ``half`` 1 is of that stage."""
+    if not trace.disabled(mb.trace):
+        if schedule.has_stage(mb.plan, "attn_wide"):
+            if half == 0:
+                mb.stamp(STAGE, point)
+            else:
+                mb.stamp("attn_wide", point)
+        else:
+            mb.stamp(STAGE, point)
+
+
+@gluon.jit
 def attn_stage(
     mb,
     task,
@@ -1179,7 +1193,7 @@ def attn_stage(
     :func:`_attn_round` describes the other arguments.
     """
     C: gl.constexpr = schedule.chain(mb.plan)
-    mb.stamp(STAGE, trace.START)
+    _stamp(mb, half, STAGE, trace.START)
     if has_paired_splits(mb.plan, SPLITS) and schedule.rows(mb.plan) == 2 * C:
         tasks: gl.constexpr = KV_HEADS * (SPLITS // 2)
         gl.static_assert((tasks & (tasks - 1)) == 0, "one bit is the request")
@@ -1447,13 +1461,14 @@ def _attn_round(
                 mb.row_offset(base + k_tok)[:, :, None] + v_at,
             ),
         )
-    # A task's trace covers both rounds: the first READY and the last END.
+    # With two requests a task's trace covers both its rounds: the first READY,
+    # the last COMPUTED and the last END.
     if PAIRED and schedule.rows(mb.plan) == 2 * C:
         if not trace.disabled(mb.trace):
             if half == 0:
                 mb.stamp(STAGE, trace.READY)
     else:
-        mb.stamp(STAGE, trace.READY)
+        _stamp(mb, half, STAGE, trace.READY)
     q_lo, q_hi = _pair_values(got_q, eq, 2)
     inv_q = gl.rsqrt(gl.sum(q_lo * q_lo + q_hi * q_hi, axis=1) / HEAD + EPS)[:, None]
     q_lo = q_lo * inv_q * Q_GAIN
@@ -1654,7 +1669,7 @@ def _attn_round(
             p_layout,
             QK_SCALE,
         )
-    mb.stamp(STAGE, trace.COMPUTED)
+    _stamp(mb, half, STAGE, trace.COMPUTED)
     if PAIRED:
         if wide:
             if SERIAL:
@@ -1712,6 +1727,8 @@ def _attn_round(
                     m_w, l_w, acc_w = _group_own_step(
                         q, cur_k, cur_v, m_w, l_w, acc_w, C
                     )
+                # Replaces the stamp after split 2 s.
+                _stamp(mb, half, STAGE, trace.COMPUTED)
                 _publish_split(
                     mb,
                     *_group_combine(m_w, l_w, acc_w, m, l, acc),
@@ -1726,7 +1743,7 @@ def _attn_round(
             _group_publish(mb, m_w, l_w, acc_w, base, g, s, C, SPLITS)
     else:
         _publish_split(mb, m, l, acc, base, g, s, C, SPLITS, STAGE)
-    mb.stamp(STAGE, trace.END)
+    _stamp(mb, half, STAGE, trace.END)
 
 
 @gluon.constexpr_function
