@@ -265,6 +265,8 @@ class GlmLoopRopeRows:
 
     def __getitem__(self, tokens: tuple) -> "GlmLoopRopeRows":
         """The rows of ``tokens``, ``[..., start:stop]`` as for the positions."""
+        if not isinstance(tokens, tuple) or tokens[0] is not Ellipsis:
+            raise TypeError(f"index the rows as [..., start:stop], not with {tokens}")
         _, tokens = tokens
         table = self.table[tokens]
         return replace(

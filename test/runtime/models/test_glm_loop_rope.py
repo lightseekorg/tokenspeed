@@ -187,6 +187,7 @@ def test_a_forward_gathers_each_rope_once(rope_model):
             assert (rotary.style, rotary.mrope) == (own.style, None)
             # Kernels compile again for a pointer of another alignment.
             assert rotary.positions.data_ptr() % 16 == 0
+            assert rotary.cos_sin_cache.data_ptr() % 16 == 0
 
 
 @torch.no_grad()
@@ -207,6 +208,14 @@ def test_gathered_rows_refuse_another_rope():
     assert rows.index_table is rows.table
     with pytest.raises(ValueError, match="no table for this rotary embedding"):
         index_rope.as_rotary(rows)
+
+
+def test_gathered_rows_refuse_a_plain_slice():
+    rope, _ = _two_ropes("cpu")
+    rows = glm_loop.GlmLoopRopeRows.gather(torch.zeros(3, 4).long(), rope, rope)
+    assert rows[..., 1:3].rows.tolist() == [0, 1]
+    with pytest.raises(TypeError, match="index the rows as"):
+        rows[1:3]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="captures a graph")
