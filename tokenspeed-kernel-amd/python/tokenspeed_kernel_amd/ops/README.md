@@ -3824,7 +3824,10 @@ k, the chunk's cumulative decay, Aqk, and W and U through the FP32 inverse of
 off-diagonal blocks from band-shifted products, with beta folded into its
 columns. It writes W, U, Qg, Kg, Aqk and exp2 of each chunk's last decay.
 With the convolution fused, each program first convolves its chunk's rows in
-registers, two channels and a band of rows per thread. With the gate
+registers, two channels and a band of rows per thread; it issues the loads of
+all three of q, k and v before convolving any, so they are in flight together.
+Qg and Kg leave as eight adjacent channels per lane (a lane exchange from the
+FP32 MFMA layout), half the store instructions of four. With the gate
 projection fused, each warp projects all 64 rows onto its quarter of the
 head's channels: the `f_a` rows, which every warp reads, are copied into LDS
 at program start (straight from global memory when their stride is not a

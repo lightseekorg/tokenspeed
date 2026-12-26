@@ -200,8 +200,15 @@ def _reciprocal(x):
     )
 
 
+@gluon.constexpr_function
+def _conv_rows_layout(NB, BC):
+    """A thread holds a band's BC rows of two adjacent channels, so each input
+    row is loaded once and every tap's shifted row is already a register."""
+    return gl.BlockedLayout([1, BC, 2], [1, 1, 64], [NB, 1, 1], [2, 1, 0])
+
+
 @gluon.jit
-def _conv_tile(
+def _conv_load(
     x,
     window,
     weight,
@@ -216,20 +223,17 @@ def _conv_tile(
     BC: gl.constexpr,
     D: gl.constexpr,
     WIDTH: gl.constexpr,
-    layout: gl.constexpr,
 ):
-    """The chunk's [NB, BC, D] rows of ``x`` after the causal conv and SiLU.
+    """Issue the loads of one conv tile: its taps and its input rows.
 
     ``x`` points at the chunk's first token in these channels, and the
     ``WIDTH - 1`` tokens before it, if any, are in the same sequence. Inputs
     before the sequence come from its ``window`` (zeros without ``history``).
-    The taps accumulate in FP32 and SiLU divides approximately; the output is
-    rounded once to the dtype of ``x``. Needs one warp per band.
+    Returns the taps (FP32, one per tap) and the ``BC + WIDTH - 1`` input
+    rows of each band, for ``_conv_finish``; loading every tile before
+    finishing any keeps all their loads in flight at once.
     """
-    LOG2E: gl.constexpr = 1.4426950408889634
-    # A thread holds a band's BC rows of two adjacent channels, so each input
-    # row is loaded once and every tap's shifted row is already a register.
-    rows: gl.constexpr = gl.BlockedLayout([1, BC, 2], [1, 1, 64], [NB, 1, 1], [2, 1, 0])
+    rows: gl.constexpr = _conv_rows_layout(NB, BC)
     row_layout: gl.constexpr = gl.SliceLayout(1, rows)
     band = gl.arange(0, NB, layout=gl.SliceLayout(1, row_layout))[:, None]
     col = gl.arange(0, D, layout=gl.SliceLayout(0, row_layout))[None, :]
@@ -268,16 +272,38 @@ def _conv_tile(
             )
             value = gl.where(before, old, value)
         inputs = inputs + (value,)
+    return tap, inputs
 
+
+@gluon.jit
+def _conv_finish(
+    tap,
+    inputs,
+    dtype: gl.constexpr,
+    NB: gl.constexpr,
+    BC: gl.constexpr,
+    D: gl.constexpr,
+    WIDTH: gl.constexpr,
+    layout: gl.constexpr,
+):
+    """The chunk's [NB, BC, D] rows after the causal conv and SiLU, from
+    ``_conv_load``'s taps and inputs.
+
+    The taps accumulate in FP32 and SiLU divides approximately; the output is
+    rounded once to ``dtype``. Needs one warp per band.
+    """
+    LOG2E: gl.constexpr = 1.4426950408889634
+    rows: gl.constexpr = _conv_rows_layout(NB, BC)
+    row_layout: gl.constexpr = gl.SliceLayout(1, rows)
     row = gl.arange(0, BC, layout=gl.SliceLayout(0, gl.SliceLayout(2, rows)))
     row = row[None, :, None]
-    out = gl.zeros([NB, BC, D], x.dtype.element_ty, rows)
+    out = gl.zeros([NB, BC, D], dtype, rows)
     for i in gl.static_range(BC):
         acc = gl.zeros([NB, D], gl.float32, row_layout)
         for j in gl.static_range(WIDTH):
             acc = gl.fma(inputs[i + j].to(gl.float32), tap[j], acc)
         silu = acc * _reciprocal(1.0 + gl.exp2(-LOG2E * acc))
-        out = gl.where(row == i, silu.to(x.dtype.element_ty)[:, None, :], out)
+        out = gl.where(row == i, silu.to(dtype)[:, None, :], out)
     return gl.convert_layout(out, layout)
 
 
@@ -498,56 +524,36 @@ def gluon_kda_paged_prefill_prepare_gfx950(
         window_strides = (conv_state_stride1, conv_state_stride2)
         weight_strides = (conv_weight_stride0, conv_weight_stride1)
         conv_x = q + (begin + token0).to(gl.int64) * qkv_stride + head * D
-        q_tile = _conv_tile(
-            conv_x,
-            window,
-            conv_weight,
-            head * D,
-            rows_left,
-            token0,
-            history,
-            qkv_stride,
-            weight_strides,
-            window_strides,
-            NB,
-            BC,
-            D,
-            CONV_WIDTH,
-            mf,
+        # Every tile's loads go out before the first tile is convolved.
+        tiles = ()
+        for part in gl.static_range(3):
+            tiles = tiles + (
+                _conv_load(
+                    conv_x + part * (H * D),
+                    window,
+                    conv_weight,
+                    (part * H + head) * D,
+                    rows_left,
+                    token0,
+                    history,
+                    qkv_stride,
+                    weight_strides,
+                    window_strides,
+                    NB,
+                    BC,
+                    D,
+                    CONV_WIDTH,
+                ),
+            )
+        dtype: gl.constexpr = q.dtype.element_ty
+        q_tile = _conv_finish(
+            tiles[0][0], tiles[0][1], dtype, NB, BC, D, CONV_WIDTH, mf
         )
-        k_tile = _conv_tile(
-            conv_x + H * D,
-            window,
-            conv_weight,
-            (H + head) * D,
-            rows_left,
-            token0,
-            history,
-            qkv_stride,
-            weight_strides,
-            window_strides,
-            NB,
-            BC,
-            D,
-            CONV_WIDTH,
-            mf,
+        k_tile = _conv_finish(
+            tiles[1][0], tiles[1][1], dtype, NB, BC, D, CONV_WIDTH, mf
         )
-        v_tile = _conv_tile(
-            conv_x + 2 * H * D,
-            window,
-            conv_weight,
-            (2 * H + head) * D,
-            rows_left,
-            token0,
-            history,
-            qkv_stride,
-            weight_strides,
-            window_strides,
-            NB,
-            BC,
-            D,
-            CONV_WIDTH,
-            mf,
+        v_tile = _conv_finish(
+            tiles[2][0], tiles[2][1], dtype, NB, BC, D, CONV_WIDTH, mf
         )
     else:
         q_tile = cdna4.buffer_load(
@@ -646,21 +652,26 @@ def gluon_kda_paged_prefill_prepare_gfx950(
     q_f = q_tile.to(gl.float32)
     q_f = q_f * gl.rsqrt(gl.sum(q_f * q_f, axis=2) + 1e-6)[:, :, None]
     q_rows = q_f * rise * SCALE
+    # Qg and Kg go out as 8 adjacent channels a lane: the lane exchange that
+    # gathers them (as for q_lhs) costs less than twice the stores.
+    wide_row = _band_index(NB, 0, a3) * BC + _band_index(BC, 1, a3)
+    wide_offsets = wide_row * (H * D) + _band_index(D, 2, a3)
+    wide_mask = wide_row < rows_left
     cdna4.buffer_store(
-        (q_rows * to_pivot).to(qg.dtype.element_ty),
+        gl.convert_layout((q_rows * to_pivot).to(qg.dtype.element_ty), a3),
         qg + tile_base,
-        tile_offsets,
-        mask=tile_mask,
+        wide_offsets,
+        mask=wide_mask,
     )
     q_lhs = gl.convert_layout(q_rows.to(gl.bfloat16), a3)
     k_f = k_tile.to(gl.float32)
     k_f = k_f * gl.rsqrt(gl.sum(k_f * k_f, axis=2) + 1e-6)[:, :, None]
     k_cols = k_f * fall
     cdna4.buffer_store(
-        (k_cols * to_last).to(kg.dtype.element_ty),
+        gl.convert_layout((k_cols * to_last).to(kg.dtype.element_ty), a3),
         kg + tile_base,
-        tile_offsets,
-        mask=tile_mask,
+        wide_offsets,
+        mask=wide_mask,
     )
     lifted = gl.allocate_shared_memory(gl.bfloat16, [BT, D], rhs_layout)
     lifted.store(gl.reshape(k_cols.to(gl.bfloat16), [BT, D]))
