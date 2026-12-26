@@ -154,15 +154,6 @@ void Scheduler::settleFinishedRequests() {
     }
 }
 
-void Scheduler::holdWriteBack(WriteBackOperation store) {
-    _assert(store.source_pinned, "only a pinned Host store may wait for a later plan");
-    if (!held_since_plan_) {
-        held_since_plan_ = plan_calls_;
-    }
-    held_blocks_ += store.transfers.size();
-    held_write_backs_.push_back(std::move(store));
-}
-
 void Scheduler::publishCompletedPages(Request& request) {
     ProfileSpan profile_span{"Scheduler::publishCompletedPages"};
     // All of this request's forwards have landed. Advance its progress in
@@ -238,10 +229,10 @@ void Scheduler::publishCompletedPages(Request& request) {
 void Scheduler::startL2WritesAtFinish(CacheCoordinator::PinnedStoreSources pinned_sources) {
     if (!shared_l2_proxy_) {
         // The request releases its pages next. The Host write-back holds them
-        // until the copy ACK, so it may wait for a later plan (holdWriteBack).
+        // until the copy ACK, so it may wait for a later plan (HeldWriteBacks).
         if (auto store =
                 tier_transfers_.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kFinish)) {
-            holdWriteBack(std::move(*store));
+            held_write_backs_.Hold(std::move(*store), plan_calls_);
         }
         return;
     }
