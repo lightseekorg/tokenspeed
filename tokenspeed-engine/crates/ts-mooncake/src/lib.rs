@@ -253,6 +253,7 @@ pub struct Engine {
     session_id: String,
     registered: Mutex<Vec<Registration>>,
     quarantined: std::sync::atomic::AtomicBool,
+    in_place_session_remap: bool,
 }
 
 struct Registration {
@@ -280,6 +281,7 @@ impl Engine {
     ) -> Result<Self, Error> {
         let host = c_string(hostname, "hostname")?;
         let metadata = c_string("P2PHANDSHAKE", "metadata server")?;
+        let in_place_session_remap = protocol == "ascend_direct";
         let protocol = c_string(protocol, "protocol")?;
         let devices = c_string(device_filter, "device filter")?;
         // SAFETY: the strings outlive the call.
@@ -317,12 +319,24 @@ impl Engine {
             session_id,
             registered: Mutex::new(Vec::new()),
             quarantined: std::sync::atomic::AtomicBool::new(false),
+            in_place_session_remap,
         })
     }
 
     /// The id peers address this engine's memory by.
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    /// Whether this engine keeps native session mappings valid across an
+    /// in-place KV remap.
+    pub fn supports_in_place_session_remap(&self) -> bool {
+        self.in_place_session_remap
+    }
+
+    /// Whether native teardown has been fenced after an uncertain operation.
+    pub fn is_quarantined(&self) -> bool {
+        self.quarantined.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Register `length` bytes at `addr` (device or host memory) as a

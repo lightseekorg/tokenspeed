@@ -453,20 +453,29 @@ keeps the affected peers closed until they register a new layout.
 
 Every rank in the memory domain must unregister Peer memory before any rank
 unmaps KV. After a flushed weight load commits, each rank restores and
-synchronizes its arena before registering the active layout with a fresh
-Mooncake session. If the transport returns a retired address, the rank retries
-with a bounded number of attempts. Discovery continues on the original logical
-endpoint. In the remappable namespace each new lookup discovers the holder
-generation within its original answer deadline. A queued positive offer stays
-bound to its original generation. A cold prefix or an unavailable holder falls
-back to local prefill.
+synchronizes its arena before registering the active layout. Transports that
+support in-place session remapping, currently Ascend Direct, unregister the old
+regions and register the restored regions on the same Mooncake session. Other
+transports create a fresh session. If a fresh-session transport returns a
+retired address, the rank retries with a bounded number of attempts. Discovery
+continues on the original logical endpoint. In the remappable namespace each
+new lookup discovers the holder generation within its original answer deadline.
+A queued positive offer stays bound to its original generation. A cold prefix or
+an unavailable holder falls back to local prefill.
 
 Readers must obtain a grant under the current generation before submitting a
 READ. Mooncake can retain remote descriptors keyed by transport address. A
 reader that has submitted work to an address fences off a different holder
-generation at that address for the lifetime of its native engine. The request
-computes the prefix locally. A fresh holder address or a subsequent reader KV
-remap allows a new READ.
+generation at that address for the lifetime of its native engine. With an
+in-place-remappable transport, a later epoch from the same holder name and
+incarnation is accepted on the retained session, while a different name,
+incarnation, or a regressed epoch remains fenced. The reader's own remap keeps
+its session fence, so a restarted holder that reuses the same transport address
+falls back to local prefill until the reader process restarts. A fresh holder
+address still allows a new READ. Other transports retain the fresh-session
+behavior described above. During a mixed-version upgrade, a reader using the
+previous implementation still fences the holder after its first remap, so
+upgrade the readers before relying on in-place holder remaps.
 
 Every rank installs its prepared layout before Peer admission reopens.
 Dispatch stays paused across partial and complete memory resume calls until
