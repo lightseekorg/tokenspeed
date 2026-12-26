@@ -94,11 +94,14 @@ def _dsa_store_output(
     partial_out,
     partial_lse,
     lse,
+    sinks,
     RETURN_LSE: tl.constexpr,
+    HAS_SINKS: tl.constexpr,
     acc,
     m_i,
     l_i,
     rows,
+    heads,
     head_mask,
     split,
     kv_lora_rank: tl.constexpr,
@@ -108,19 +111,20 @@ def _dsa_store_output(
     # Rows without any valid key are zero.
     result = tl.where(l_i[:, None] > 0.0, acc / l_i[:, None], 0.0)
     if NUM_SPLITS == 1:
+        lse_nat = tl.where(
+            l_i > 0.0, (m_i + tl.log2(l_i)) * 0.6931471805599453, -float("inf")
+        )
+        if HAS_SINKS:
+            sink_val = tl.load(sinks + heads, mask=head_mask, other=0.0).to(tl.float32)
+            gate = tl.where(l_i > 0.0, tl.sigmoid(lse_nat - sink_val), 0.0)
+            result = result * gate[:, None]
         tl.store(
             out + rows[:, None] * kv_lora_rank + dims[None, :],
             result.to(out.dtype.element_ty),
             mask=head_mask[:, None],
         )
         if RETURN_LSE:
-            tl.store(
-                lse + rows,
-                tl.where(
-                    l_i > 0.0, (m_i + tl.log2(l_i)) * 0.6931471805599453, -float("inf")
-                ),
-                mask=head_mask,
-            )
+            tl.store(lse + rows, lse_nat, mask=head_mask)
     else:
         split_rows = rows * NUM_SPLITS + split
         tl.store(
@@ -147,7 +151,9 @@ def _dsa_packed_kv_kernel(
     partial_out,
     partial_lse,
     lse,
+    sinks,
     RETURN_LSE: tl.constexpr,
+    HAS_SINKS: tl.constexpr,
     num_heads: tl.constexpr,
     head_dim: tl.constexpr,
     kv_lora_rank: tl.constexpr,
@@ -235,16 +241,21 @@ def _dsa_packed_kv_kernel(
         partial_out,
         partial_lse,
         lse,
+        sinks,
         RETURN_LSE,
+        HAS_SINKS,
         acc,
         m_i,
         l_i,
         rows,
+        heads,
         head_mask,
         split,
         kv_lora_rank,
         NUM_SPLITS,
     )
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit
@@ -345,7 +356,9 @@ def _dsa_dense_kv_kernel(
     partial_out,
     partial_lse,
     lse,
+    sinks,
     RETURN_LSE: tl.constexpr,
+    HAS_SINKS: tl.constexpr,
     num_heads: tl.constexpr,
     head_dim: tl.constexpr,
     kv_lora_rank: tl.constexpr,
@@ -397,16 +410,21 @@ def _dsa_dense_kv_kernel(
         partial_out,
         partial_lse,
         lse,
+        sinks,
         RETURN_LSE,
+        HAS_SINKS,
         acc,
         m_i,
         l_i,
         rows,
+        heads,
         head_mask,
         split,
         kv_lora_rank,
         NUM_SPLITS,
     )
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit(do_not_specialize=["num_tokens"])
@@ -491,7 +509,10 @@ def _dsa_merge_splits_kernel(
     partial_lse,
     out,
     output_lse,
+    sinks,
     RETURN_LSE: tl.constexpr,
+    HAS_SINKS: tl.constexpr,
+    num_heads: tl.constexpr,
     kv_lora_rank: tl.constexpr,
     NUM_SPLITS: tl.constexpr,
     BLOCK_D: tl.constexpr,
@@ -510,21 +531,27 @@ def _dsa_merge_splits_kernel(
     total = tl.sum(weights, axis=0)
     partial = tl.load(partial_out + split_rows[:, None] * kv_lora_rank + dims[None, :])
     merged = tl.sum(partial * weights[:, None], axis=0)
+    out_val = tl.where(total > 0.0, merged / total, 0.0)
+    lse_nat = tl.where(
+        total > 0.0,
+        (max_lse + tl.log2(total)) * 0.6931471805599453,
+        -float("inf"),
+    )
+    if HAS_SINKS:
+        head = row % num_heads
+        sink_val = tl.load(sinks + head).to(tl.float32)
+        gate = tl.where(total > 0.0, tl.sigmoid(lse_nat - sink_val), 0.0)
+        out_val = out_val * gate
     tl.store(
         out + row * kv_lora_rank + dims,
-        tl.where(total > 0.0, merged / total, 0.0).to(out.dtype.element_ty),
+        out_val.to(out.dtype.element_ty),
     )
 
     if RETURN_LSE:
         if tl.program_id(1) == 0:
-            tl.store(
-                output_lse + row,
-                tl.where(
-                    total > 0.0,
-                    (max_lse + tl.log2(total)) * 0.6931471805599453,
-                    -float("inf"),
-                ),
-            )
+            tl.store(output_lse + row, lse_nat)
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 def _num_kv_splits(num_programs: int, topk: int) -> int:
@@ -550,7 +577,8 @@ def _launch_dsa_kernel(
     kv_lora_rank: int,
     qk_rope_head_dim: int,
     return_lse: bool,
-    enable_pdl: bool,
+    enable_pdl: bool = False,
+    sinks: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     tokens, num_heads, head_dim = q.shape
     topk = topk_indices.shape[1]
@@ -564,6 +592,14 @@ def _launch_dsa_kernel(
         if return_lse
         else None
     )
+    has_sinks = sinks is not None
+    if sinks is not None:
+        if sinks.ndim != 1 or sinks.shape[0] != num_heads or sinks.device != q.device:
+            raise ValueError(
+                f"sinks must be 1D of length {num_heads} on {q.device}, "
+                f"got shape={tuple(sinks.shape)} on {sinks.device}"
+            )
+    sinks_arg = sinks.contiguous() if sinks is not None else out
     head_blocks = triton.cdiv(num_heads, _BLOCK_H)
     num_splits = _num_kv_splits(tokens * head_blocks, topk)
     # Split programs write FP32 partial outputs and their base-2 log-sum-exp
@@ -588,8 +624,10 @@ def _launch_dsa_kernel(
         out,
         partial_out,
         partial_lse,
-        lse,
+        lse if lse is not None else out,
+        sinks_arg,
         return_lse,
+        has_sinks,
         num_heads,
         head_dim,
         kv_lora_rank,
@@ -613,8 +651,11 @@ def _launch_dsa_kernel(
             partial_out,
             partial_lse,
             out,
-            lse,
+            lse if lse is not None else out,
+            sinks_arg,
             return_lse,
+            has_sinks,
+            num_heads,
             kv_lora_rank,
             num_splits,
             BLOCK_D=block_d,
@@ -635,7 +676,8 @@ def _run_packed_kv(
     kv_lora_rank: int,
     qk_rope_head_dim: int,
     return_lse: bool,
-    enable_pdl: bool,
+    enable_pdl: bool = False,
+    sinks: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     return _launch_dsa_kernel(
         _dsa_packed_kv_kernel,
@@ -653,6 +695,7 @@ def _run_packed_kv(
         qk_rope_head_dim=qk_rope_head_dim,
         return_lse=return_lse,
         enable_pdl=enable_pdl,
+        sinks=sinks,
     )
 
 
@@ -686,7 +729,8 @@ def _run_dense_kv(
     kv_lora_rank: int,
     qk_rope_head_dim: int,
     return_lse: bool,
-    enable_pdl: bool,
+    enable_pdl: bool = False,
+    sinks: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     kv_cache, kv_layout_args = _dense_kv_layout(kv_cache)
     return _launch_dsa_kernel(
@@ -701,6 +745,7 @@ def _run_dense_kv(
         qk_rope_head_dim=qk_rope_head_dim,
         return_lse=return_lse,
         enable_pdl=enable_pdl,
+        sinks=sinks,
     )
 
 
@@ -821,7 +866,8 @@ def _run_dsa(
     k_scale: float,
     out: torch.Tensor | None,
     return_lse: bool,
-    enable_pdl: bool,
+    enable_pdl: bool = False,
+    sinks: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     q = _flatten_query(q).contiguous()
     topk_slots = topk_slots.contiguous()
@@ -845,6 +891,7 @@ def _run_dsa(
             qk_rope_head_dim=qk_rope_head_dim,
             return_lse=return_lse,
             enable_pdl=enable_pdl,
+            sinks=sinks,
         )
     else:
         result, lse = _run_dense_kv(
@@ -857,6 +904,7 @@ def _run_dsa(
             qk_rope_head_dim=qk_rope_head_dim,
             return_lse=return_lse,
             enable_pdl=enable_pdl,
+            sinks=sinks,
         )
 
     if out is not None:
