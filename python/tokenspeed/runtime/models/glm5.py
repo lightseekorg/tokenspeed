@@ -153,6 +153,14 @@ _PREFILL_TOPK_ROW_ALIGN = 16
 _KVP_PREFILL_ROW_OWNER_MIN_ROWS = 1024
 
 
+def _indexer_extend_max_logits_bytes() -> int:
+    """Bytes one indexer logits tile of an extend or mixed forward may take
+    (``--deepseek-v4-indexer-prefill-max-logits-mb``)."""
+    return (
+        max(1, int(global_server_args_dict[_INDEXER_PREFILL_MAX_LOGITS_MB_ARG])) << 20
+    )
+
+
 def _int32_to_device(
     tensors: tuple[torch.Tensor, ...], device: torch.device
 ) -> tuple[torch.Tensor, ...]:
@@ -1015,6 +1023,15 @@ class GlmDsaSparseAttentionMixin:
         if placement is not None:
             page_size = ctx.token_to_kv_pool.index_k_page_size
             capturing = is_current_stream_capturing(q.device)
+            # A tile's FP32 logits span the whole page table, the physical
+            # context length wide (4 MiB a row at a 1M context). A decode
+            # round scores every row in one tile, which its graph's memory
+            # pool holds. A mixed round runs eagerly beside its extend rows,
+            # outside any graph pool, so its decode rows tile by the same
+            # logits budget as the extend rows' top-k.
+            max_logits_bytes = (
+                _indexer_extend_max_logits_bytes() if ctx.num_extends > 0 else None
+            )
             dcp_index = self._reusable_dcp_index(
                 ctx,
                 metadata,
@@ -1023,6 +1040,7 @@ class GlmDsaSparseAttentionMixin:
                 q_len_per_req=q_len_per_req,
                 rows=q.shape[0],
                 capturing=capturing,
+                max_logits_bytes=max_logits_bytes,
             )
             if dcp_index is None:
                 requests = torch.empty(q.shape[0], device=q.device, dtype=torch.int32)
@@ -1046,6 +1064,7 @@ class GlmDsaSparseAttentionMixin:
                     query_group_size=q_len_per_req,
                     index_k_format=ctx.token_to_kv_pool.index_k_format,
                     logits_dtype=self.indexer_logits_dtype,
+                    max_logits_bytes=max_logits_bytes,
                 )
             if (
                 self.owned_decode_topk
@@ -1087,7 +1106,7 @@ class GlmDsaSparseAttentionMixin:
                     softmax_scale=softmax_scale,
                     initial_tokens=0,
                     local_tokens=0,
-                    max_logits_bytes=None,
+                    max_logits_bytes=max_logits_bytes,
                     q_scales=q_scales,
                 )
                 local_topk_to_global_slots(
@@ -1135,18 +1154,19 @@ class GlmDsaSparseAttentionMixin:
         q_len_per_req: int,
         rows: int,
         capturing: bool,
+        max_logits_bytes: int | None,
     ) -> Any:
         """The DCP index metadata of this forward's previous indexer layer.
 
         The shared top-k is cleared whenever a forward's metadata is built,
         so its decode record is this forward's. Its metadata is reused when
-        it was built from the same decode metadata, page table and rows, in
-        the same capture state: an eager step followed by a capture on the
-        same metadata (as a graph runner's warm-up does when the share is not
-        cleared in between) must not bake the eager build into the graph,
-        whose replays refresh lengths in place. A draft backend carries the
-        share across draft steps whose lengths advance in place, so it always
-        rebuilds.
+        it was built from the same decode metadata, page table, rows and
+        logits budget, in the same capture state: an eager step followed by a
+        capture on the same metadata (as a graph runner's warm-up does when
+        the share is not cleared in between) must not bake the eager build
+        into the graph, whose replays refresh lengths in place. A draft
+        backend carries the share across draft steps whose lengths advance in
+        place, so it always rebuilds.
         """
         if getattr(ctx.attn_backend, "is_draft", False):
             return None
@@ -1159,6 +1179,7 @@ class GlmDsaSparseAttentionMixin:
             or prev.dcp_q_len != q_len_per_req
             or index.placement != placement
             or index.query_requests.shape[0] != rows
+            or index.max_logits_bytes != max_logits_bytes
             or index.page_table.data_ptr() != page_table.data_ptr()
             or index.page_table.shape != page_table.shape
             or index.page_table.stride() != page_table.stride()
@@ -1583,8 +1604,7 @@ class GlmDsaSparseAttentionMixin:
         if index_k_cache is None:
             raise RuntimeError("GLM DSA top-k requires an index-K cache.")
 
-        max_logits_mb = int(global_server_args_dict[_INDEXER_PREFILL_MAX_LOGITS_MB_ARG])
-        max_logits_bytes = max(1, max_logits_mb) * 1024 * 1024
+        max_logits_bytes = _indexer_extend_max_logits_bytes()
         slot_page_size = ctx.token_to_kv_pool.index_k_page_size
         if self.enable_prefill_throwaway:
             warmup_dsa_prefill_topk(

@@ -3215,6 +3215,11 @@ drafter's seq_lens hooks) and FlashMLA runs one kernel row per query against
 its local length. Known cost: a width-`w` FlashMLA verify under KVP issues
 `bs * w` single-query rows and reads each request's owned pages `w` times
 instead of once. GPU DSA selects causal Top-K before mapping cache slots.
+Its KVP decode scores a tile of rows into FP32 logits as wide as the page
+table, the physical context length: a decode round scores every row in one
+tile, which its graph's memory pool holds, while a mixed round runs eagerly
+and tiles its decode rows by the extend rows' logits budget
+(`--deepseek-v4-indexer-prefill-max-logits-mb`).
 Non-causal DSA block drafts remain unsupported (`AttnConfig` rejects
 `draft_block_decode` under GPU DSA KVP).
 
