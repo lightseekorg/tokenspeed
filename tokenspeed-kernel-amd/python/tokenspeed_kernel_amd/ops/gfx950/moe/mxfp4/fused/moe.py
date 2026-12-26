@@ -1369,6 +1369,16 @@ def gluon_mxfp_fused_moe(
 _STAGE1_GROUPING_MAX_ROWS = 128
 
 
+def _can_load_scale_pairs(scale: torch.Tensor) -> bool:
+    """Check word alignment of the swizzled expert and column panels."""
+    return (
+        scale.stride(1) == 1
+        and scale.stride(2) % 4 == 0
+        and scale.stride(0) % 4 == 0
+        and scale.data_ptr() % 4 == 0
+    )
+
+
 def _launch_mxfp4_route_tiles(
     q_hidden: torch.Tensor,
     q_hidden_scale: torch.Tensor,
@@ -1501,6 +1511,7 @@ def _launch_mxfp4_route_tiles(
         NUM_EXPERTS=num_local_experts,
         MAX_ROWS=max_rows,
         PREGROUPED=pregrouped,
+        PAIR_SCALES=config.stage1.pair_scales and _can_load_scale_pairs(w13_scale),
         num_warps=config.stage1.num_warps,
     )
     gluon_mxfp4_moe_stage2_route_tiles_gfx950[
@@ -1529,6 +1540,7 @@ def _launch_mxfp4_route_tiles(
         PREFETCH_TILES=config.stage2.prefetch_tiles,
         PERSISTENT_PROGRAMS=stage2_programs,
         SINGLE_ROUND_JOBS=stage2_single_round_jobs,
+        PAIR_SCALES=config.stage2.pair_scales and _can_load_scale_pairs(w2_scale),
         num_warps=config.stage2.num_warps,
     )
     return out, None, expanded_idx
