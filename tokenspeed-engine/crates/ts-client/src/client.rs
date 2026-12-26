@@ -143,6 +143,9 @@ pub struct OutputChunk {
     /// Packed full-vocabulary rows aligned with output_ids.
     /// A tokenless synthetic abort chunk has no rows.
     pub output_full_vocab_topk: Vec<u8>,
+    /// The logprobs of the request's own token ids per prompt position,
+    /// beside the prompt logprobs.
+    pub input_token_ids_logprobs: Option<Vec<Option<Vec<f64>>>>,
 }
 
 impl OutputChunk {
@@ -207,6 +210,8 @@ impl OutputChunk {
                     &mut batch.output_top_logprobs_idx,
                     i,
                 ),
+                input_token_ids_logprobs: Some(take(&mut batch.input_token_ids_logprobs_val, i))
+                    .filter(|rows| !rows.is_empty()),
             };
             (rid, chunk)
         }))
@@ -235,6 +240,7 @@ impl From<&RequestOutput<'_>> for OutputChunk {
             input_top_logprobs: owned(row.input_top_logprobs),
             output_top_logprobs: owned(row.output_top_logprobs),
             output_full_vocab_topk: row.output_full_vocab_topk.to_vec(),
+            input_token_ids_logprobs: row.input_token_ids_logprobs.map(<[_]>::to_vec),
         }
     }
 }
@@ -324,6 +330,7 @@ impl Pending {
             output_top_logprobs: None,
             request_timing: None,
             output_full_vocab_topk: Vec::new(),
+            input_token_ids_logprobs: None,
         }
     }
 }

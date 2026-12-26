@@ -1254,6 +1254,11 @@ fn consuming_output_rows_preserves_request_timing_and_legacy_missing_values() {
     assert_eq!(consumed, borrowed);
     assert_eq!(consumed[1].1.request_timing, Some(timing));
     assert_eq!(consumed[0].1.request_timing, None);
+    assert_eq!(
+        consumed[0].1.input_token_ids_logprobs,
+        Some(vec![None, Some(vec![-1.0, -7.5]), None])
+    );
+    assert_eq!(consumed[1].1.input_token_ids_logprobs, None);
 }
 
 #[tokio::test]

@@ -35,6 +35,7 @@ from __future__ import annotations
 from test.runtime.rank_workers_test_utils import file_rendezvous
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
@@ -155,6 +156,20 @@ def _forward(
     )
     assert torch.equal(reference.input_token_logprobs, out.input_token_logprobs)
     assert torch.equal(reference.next_token_logits, out.next_token_logits)
+    # The plan's token ids are staged in plan order on every rank, so their
+    # values are the unsharded forward's as well.
+    if plan.token_ids:
+        id_rows = torch.repeat_interleave(
+            torch.arange(plan.num_rows), torch.tensor(plan.token_id_counts)
+        )
+        ids = np.frombuffer(plan.token_ids, dtype="<i4").astype(np.int64)
+        torch.testing.assert_close(
+            out.input_token_ids_logprobs_val,
+            torch.log_softmax(logits[plan_rows], dim=-1)[id_rows, ids],
+        )
+        assert torch.equal(
+            reference.input_token_ids_logprobs_val, out.input_token_ids_logprobs_val
+        )
 
 
 def _run(rank: int, rendezvous: str, logprob_order: str) -> None:
@@ -211,13 +226,22 @@ def _run(rank: int, rendezvous: str, logprob_order: str) -> None:
     shifted = torch.randint(0, vocab, (sum(lengths),), generator=generator).to(
         torch.int32
     )
+    # Under torch's order four of the eight planned rows also name token ids
+    # (the ingress refuses them under the blockwise orders).
+    token_ids = [[5, 1], [], [vocab - 1], [], [], [3, 3, 0], [], [9]]
+    if logprob_order != "torch":
+        token_ids = []
     _forward(
         rank=rank,
         processor=processor,
         weight=weight,
         lengths=lengths,
         plan=InputLogprobPlan(
-            row_starts=(1, 5, 10), counts=(4, 2, 2), position_starts=(1, 0, 0)
+            row_starts=(1, 5, 10),
+            counts=(4, 2, 2),
+            position_starts=(1, 0, 0),
+            token_id_counts=tuple(len(ids) for ids in token_ids),
+            token_ids=np.array(sum(token_ids, []), dtype="<i4").tobytes(),
         ),
         hidden=hidden,
         shifted_ids=shifted,

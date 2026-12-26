@@ -202,6 +202,7 @@ class NanGuard:
         slots: torch.Tensor,
         num_extends: int,
         vocab_size: int,
+        value_rows: torch.Tensor | None = None,
     ) -> None:
         """Flag extend requests whose prompt-logprob targets fall outside [0, vocab).
 
@@ -209,36 +210,51 @@ class NanGuard:
         ingress already refused prompts that could carry one, so a hit here is
         corruption and terminates the request like a NaN. The caller clamps the
         ids afterwards so the gather cannot fault; the clamped column is never
-        returned as a value, the request is aborted.
+        returned as a value, the request is aborted. The requests' own token
+        ids (``token_ids_logprob_rows``), which the ingress checked the same
+        way, are audited here too.
         """
         self._or_per_extend_slot(
-            (targets < 0) | (targets >= vocab_size), slots, num_extends
+            (targets < 0) | (targets >= vocab_size), slots, num_extends, value_rows
         )
 
     def audit_input_logprobs(
-        self, logprobs: torch.Tensor, slots: torch.Tensor, num_extends: int
+        self,
+        logprobs: torch.Tensor,
+        slots: torch.Tensor,
+        num_extends: int,
+        value_rows: torch.Tensor | None = None,
     ) -> None:
         """Flag extend requests with a NaN/Inf prompt logprob, then sanitize in place.
 
-        The sampled rows are audited on their logits (``audit_logits``); the
-        prompt rows are audited on the gathered logprobs, which is the value
-        that would otherwise ship. A finite log-softmax row never yields Inf,
-        so either sign flags like a NaN.
+        Sampled rows are audited on their logits (``audit_logits``). For prompt
+        rows, audit the gathered logprobs of both the actual next tokens and
+        the requested token ids. ``slots`` names the extend request of each
+        result row; ``value_rows`` names the result row of each value when
+        a row has several (the requested token ids).
         """
-        self._or_per_extend_slot(~torch.isfinite(logprobs), slots, num_extends)
+        self._or_per_extend_slot(
+            ~torch.isfinite(logprobs), slots, num_extends, value_rows
+        )
         torch.nan_to_num_(
             logprobs, nan=_NEG_SANITIZED, posinf=_POS_SANITIZED, neginf=_NEG_SANITIZED
         )
 
     def _or_per_extend_slot(
-        self, rows: torch.Tensor, slots: torch.Tensor, num_extends: int
+        self,
+        rows: torch.Tensor,
+        slots: torch.Tensor,
+        num_extends: int,
+        value_rows: torch.Tensor | None = None,
     ) -> None:
         """OR a per-row bool vector into the flags of the extend slots it names.
 
         Extend slots are the leading ``num_extends`` request rows of the batch.
         """
+        if value_rows is not None:
+            slots = slots[value_rows]
         hits = torch.zeros(num_extends, dtype=torch.int32, device=self.flags.device)
-        hits.index_put_((slots,), rows.to(torch.int32), accumulate=True)
+        hits.index_add_(0, slots, rows.to(torch.int32))
         self.flags[:num_extends] |= (hits > 0).to(torch.int32)
 
     @property
@@ -298,11 +314,13 @@ class _DisabledNanGuard(NanGuard):
         pass
 
     def audit_input_logprob_targets(
-        self, targets, slots, num_extends, vocab_size
+        self, targets, slots, num_extends, vocab_size, value_rows=None
     ) -> None:
         pass
 
-    def audit_input_logprobs(self, logprobs, slots, num_extends) -> None:
+    def audit_input_logprobs(
+        self, logprobs, slots, num_extends, value_rows=None
+    ) -> None:
         pass
 
     @property

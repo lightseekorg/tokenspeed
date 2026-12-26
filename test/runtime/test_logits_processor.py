@@ -1445,7 +1445,8 @@ def test_input_logprobs_match_the_output_logprob_arithmetic(chunk_tokens):
 
 def test_input_logprobs_are_gathered_from_prefill_rows_of_a_mixed_batch():
     """Decode rows sit behind the prefill rows; the plan only names prefill
-    positions, so the decode rows are never pushed through the gather."""
+    positions, so the decode rows are never pushed through the gather. The
+    token ids the plan names are read from the prefill rows too."""
     device = _logprob_device()
     torch.manual_seed(1)
     vocab = 8
@@ -1464,12 +1465,21 @@ def test_input_logprobs_are_gathered_from_prefill_rows_of_a_mixed_batch():
         return original(hidden_states, *args, **kwargs)
 
     processor._get_logits = spy
+    # Row 0 names one id, row 1 none, and row 2, in the second chunk, one
+    # id twice around another.
+    id_rows = torch.tensor([0, 2, 2, 2], device=device)
+    ids = torch.tensor([0, 3, 7, 3], device=device)
     metadata = LogitsMetadata(
         forward_mode=ForwardMode.MIXED,
         query_shard=None,
         gather_ids=torch.tensor([3, 4, 5], dtype=torch.int32, device=device),
-        input_logprob_rows=_input_logprob_rows(
-            [0, 1, 2], [1, 2, 3], num_input_rows=6, chunk_tokens=2, device=device
+        input_logprob_rows=replace(
+            _input_logprob_rows(
+                [0, 1, 2], [1, 2, 3], num_input_rows=6, chunk_tokens=2, device=device
+            ),
+            token_id_rows=id_rows,
+            token_ids=ids,
+            token_id_offsets=(0, 1, 1, 4),
         ),
     )
 
@@ -1483,10 +1493,12 @@ def test_input_logprobs_are_gathered_from_prefill_rows_of_a_mixed_batch():
     # Two prompt chunks (2 + 1 rows) then the three sampled rows.
     assert seen == [2, 1, 3]
     logits = hidden @ weight.T
-    expected = torch.log_softmax(logits[:3].float(), dim=-1)[
+    logprobs = torch.log_softmax(logits[:3].float(), dim=-1)
+    expected = logprobs[
         torch.arange(3, device=device), torch.tensor([1, 2, 3], device=device)
     ]
     torch.testing.assert_close(out.input_token_logprobs, expected, rtol=0, atol=0)
+    assert torch.equal(out.input_token_ids_logprobs_val, logprobs[id_rows, ids])
     torch.testing.assert_close(out.next_token_logits, logits[[3, 4, 5]])
 
 

@@ -39,6 +39,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 import msgspec
+import numpy as np
 import pytest
 import torch
 
@@ -1393,6 +1394,8 @@ class _CpuExecutor:
             return torch.tensor(values), torch.tensor(ids)
 
         input_top = alternatives(positions, plan.top_k) if plan and plan.top_k else None
+        # Each token id the plan names scores -id/100.
+        token_ids = np.frombuffer(plan.token_ids, dtype="<i4") if plan else []
         output_top = (
             alternatives(list(range(100, 100 + rows)), sampled_top_k)
             if sampled_top_k
@@ -1410,6 +1413,11 @@ class _CpuExecutor:
             input_logprob_plan=plan,
             input_top_logprobs_val=input_top[0] if input_top else None,
             input_top_logprobs_idx=input_top[1] if input_top else None,
+            input_token_ids_logprobs=(
+                torch.tensor([-int(i) / 100 for i in token_ids])
+                if len(token_ids)
+                else None
+            ),
             output_top_logprobs_val=output_top[0] if output_top else None,
             output_top_logprobs_idx=output_top[1] if output_top else None,
         )
@@ -1629,8 +1637,14 @@ def test_the_data_plane_hands_the_logprob_plan_to_the_forward(cumulative_probs):
     plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
     plane.admit([("r1", 1, msgspec.msgpack.encode(_resolved("r1")), [], 11, None)])
 
+    token_ids = np.array([7, 300, 7], dtype="<i4").tobytes()
     pending = plane.execute(
-        _plan_with_one_request("r1"), None, None, None, (([0], [2], [0], 2), 1), None
+        _plan_with_one_request("r1"),
+        None,
+        None,
+        None,
+        (([0], [2], [0], 2, [1, 2], token_ids), 1),
+        None,
     )
 
     *_, logprobs, returned_cumulative_probs, request_ends, draft_bootstrap = (
@@ -1643,11 +1657,17 @@ def test_the_data_plane_hands_the_logprob_plan_to_the_forward(cumulative_probs):
         assert returned_cumulative_probs.tolist() == pytest.approx(cumulative_probs)
     ((plan, sampled_top_k),) = executor.logprob_plans
     assert plan == InputLogprobPlan(
-        row_starts=(0,), counts=(2,), position_starts=(0,), top_k=2
+        row_starts=(0,),
+        counts=(2,),
+        position_starts=(0,),
+        top_k=2,
+        token_id_counts=(1, 2),
+        token_ids=token_ids,
     )
     assert sampled_top_k == 1
-    input_logprobs, input_top, output_top, full_vocab_topk = logprobs
+    input_logprobs, input_top, output_top, full_vocab_topk, input_token_ids = logprobs
     assert full_vocab_topk is None
+    assert input_token_ids.tolist() == pytest.approx([-0.07, -3.0, -0.07])
     assert input_logprobs.tolist() == pytest.approx([0.0, -0.1])
     assert input_top[1].tolist() == [[0, 1], [1, 2]]
     assert tuple(column.tolist() for column in output_top) == ([[-10.0]], [[100]])

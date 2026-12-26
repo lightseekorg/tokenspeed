@@ -86,6 +86,9 @@ class LogitsProcessorOutput:
     # values and int64 ids, most likely first.  shape: [#rows, k]
     input_top_logprobs_val: torch.Tensor | None = None
     input_top_logprobs_idx: torch.Tensor | None = None
+    # With the plan's token ids: their logprobs, fp32, flat in row then id
+    # order.  shape: [#ids]
+    input_token_ids_logprobs_val: torch.Tensor | None = None
 
     ## Part 4: Internal per-step handoff state.
     # Pending (NanGuard, ForwardContext) tuple when decode NaN auditing is

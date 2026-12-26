@@ -137,6 +137,10 @@ pub struct InputLogprobs {
     /// The top-k alternatives at each position (`None` for the first), when
     /// the request asked for them.
     pub top: Option<PromptTopLogprobs>,
+    /// The logprobs of the request's own token ids at each position, in
+    /// each list's order (`None` for the first position and for an empty
+    /// list), when the request asked for them.
+    pub token_ids: Option<Vec<Option<Vec<f64>>>>,
 }
 
 /// What a request returns beyond each sampled token's logprob.
@@ -322,6 +326,13 @@ pub struct RequestState {
     pub input_logprob_rows: Option<Vec<Option<f64>>>,
     /// Their top-k alternatives, when requested.
     pub input_top_logprob_rows: Option<Vec<Option<Alternatives>>>,
+    /// The token ids it asks prompt logprobs for (`token_ids_logprob_rows`):
+    /// one list per position of `[logprob_start_len, prompt_len - 1)`; an
+    /// empty list skips its position.
+    pub token_ids_logprob_rows: Option<Vec<Vec<i32>>>,
+    /// Their logprobs as the chunks deliver them; `None` where none arrived
+    /// yet or the list is empty.
+    pub input_token_ids_logprob_rows: Option<Vec<Option<Vec<f64>>>>,
     /// The completed prompt logprobs, until the first output takes them.
     pub input_logprobs: Option<InputLogprobs>,
     /// They were sent.
@@ -451,6 +462,8 @@ impl RequestState {
             full_vocab_topk_vocab_size: 0,
             input_logprob_rows: None,
             input_top_logprob_rows: None,
+            token_ids_logprob_rows: None,
+            input_token_ids_logprob_rows: None,
             input_logprobs: None,
             input_logprobs_sent: false,
             cached_tokens: 0,
@@ -503,6 +516,10 @@ impl RequestState {
                 self.input_top_logprob_rows = Some(vec![None; scored]);
             }
         }
+        // Also for a start at the last position, whose reply is one `None`.
+        if self.token_ids_logprob_rows.is_some() {
+            self.input_token_ids_logprob_rows = Some(vec![None; scored]);
+        }
         if self.return_logprob && self.top_logprobs_num > 0 {
             self.output_top_logprobs = Some((Vec::new(), Vec::new()));
         }
@@ -520,14 +537,16 @@ impl RequestState {
         self.input_logprobs.is_some() || self.input_logprobs_sent
     }
 
-    /// Store one chunk's prompt logprobs for positions `[start, start + n)`
-    /// and their top-k alternatives (most likely first), cut to the
-    /// request's own count.
+    /// Store one chunk's prompt logprobs for positions `[start, start + n)`,
+    /// their top-k alternatives (most likely first), cut to the request's
+    /// own count, and the logprobs of the request's own token ids (each
+    /// position's count, then the values flat in position order).
     pub fn record_input_logprobs(
         &mut self,
         start: i64,
         logprobs: &[f64],
         top: Option<TopLogprobRows<'_>>,
+        token_ids: Option<(&[i64], &[f64])>,
     ) -> Result<(), String> {
         let rows = self
             .input_logprob_rows
@@ -558,6 +577,16 @@ impl RequestState {
                     row_values[..k.min(row_values.len())].to_vec(),
                     row_ids[..k.min(row_ids.len())].to_vec(),
                 ));
+            }
+        }
+        if let Some(id_rows) = self.input_token_ids_logprob_rows.as_mut() {
+            let (counts, values) = token_ids.ok_or(
+                "prompt logprobs recorded without the token id logprobs the request asked for",
+            )?;
+            let mut values = values.iter().copied();
+            for (row, &count) in id_rows[offset..].iter_mut().zip(counts) {
+                // A skipped position stays `None`; a re-prefill overwrites.
+                *row = (count > 0).then(|| values.by_ref().take(count as usize).collect());
             }
         }
         Ok(())
@@ -612,7 +641,38 @@ impl RequestState {
         } else {
             None
         };
-        self.input_logprobs = Some(InputLogprobs { values, ids, top });
+        let token_ids = match (
+            self.token_ids_logprob_rows.take(),
+            self.input_token_ids_logprob_rows.take(),
+        ) {
+            (None, None) => None,
+            (Some(asked), Some(rows)) => {
+                // Lengths first: `zip` alone would hide a short side.
+                let complete = asked.len() == rows.len()
+                    && rows.len() == values.len() - 1
+                    && asked
+                        .iter()
+                        .zip(&rows)
+                        .all(|(ids, row)| row.as_ref().map_or(0, Vec::len) == ids.len());
+                if !complete {
+                    return Err(format!(
+                        "prompt token id logprobs incomplete for {} positions",
+                        values.len() - 1
+                    ));
+                }
+                // The first position has none, like its value.
+                Some(std::iter::once(None).chain(rows).collect())
+            }
+            // One half without the other is a planning bug, never a reply
+            // without the token id logprobs.
+            _ => return Err("prompt token id logprobs lost their request state".to_owned()),
+        };
+        self.input_logprobs = Some(InputLogprobs {
+            values,
+            ids,
+            top,
+            token_ids,
+        });
         Ok(())
     }
 

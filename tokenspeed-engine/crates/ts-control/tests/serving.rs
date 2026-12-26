@@ -304,6 +304,12 @@ fn fake_prompt_logprob(p: i64) -> f64 {
     -(p as f64 + 1.0) / 10.0
 }
 
+/// The logprob the fake device reports for token `id` at prompt position
+/// `p`: the row's own for its next token (`p + 2`), lower for any other.
+fn fake_token_id_logprob(p: i64, id: i32) -> f64 {
+    fake_prompt_logprob(p) - f64::from((id - (p as i32 + 2)).abs())
+}
+
 fn fake_alternatives(logprob: f64, id: i32, k: usize) -> (Vec<f64>, Vec<i32>) {
     (0..k)
         .map(|r| {
@@ -317,12 +323,15 @@ fn fake_alternatives(logprob: f64, id: i32, k: usize) -> (Vec<f64>, Vec<i32>) {
 }
 
 /// What the device computes for a forward's logprob plan: the planned prompt
-/// rows (the prompt is `1..=n`, so the token after position `p` is `p + 2`)
-/// and the prefill rows' sampled-token alternatives.
+/// rows (the prompt is `1..=n`, so the token after position `p` is `p + 2`),
+/// the token ids the plan names for them, and the prefill rows'
+/// sampled-token alternatives.
 fn fake_logprobs(plan: &LogprobPlan, result: &mut ForwardResult) {
     if let Some(input) = &plan.input {
         let mut values = Vec::new();
         let mut tops = (Vec::new(), Vec::new());
+        let (mut id_counts, mut ids) = (input.token_id_counts.iter(), input.token_ids.iter());
+        let mut id_values = Vec::new();
         for (&count, &start) in input.counts.iter().zip(&input.position_starts) {
             for p in start..start + count {
                 values.push(fake_prompt_logprob(p));
@@ -330,11 +339,20 @@ fn fake_logprobs(plan: &LogprobPlan, result: &mut ForwardResult) {
                     fake_alternatives(fake_prompt_logprob(p), p as i32 + 2, input.top_k);
                 tops.0.push(top_values);
                 tops.1.push(top_ids);
+                let named = id_counts.next().copied().unwrap_or(0) as usize;
+                id_values.extend(
+                    ids.by_ref()
+                        .take(named)
+                        .map(|&id| fake_token_id_logprob(p, id)),
+                );
             }
         }
         result.input_token_logprobs = Some(values);
         if input.top_k > 0 {
             result.input_top_logprobs = Some(tops);
+        }
+        if !id_values.is_empty() {
+            result.input_token_ids_logprobs = Some(id_values);
         }
     }
     if plan.sampled_top_k > 0 {
@@ -4833,11 +4851,19 @@ async fn prompt_logprobs_and_alternatives_reach_the_frontend() {
             return_logprob: true,
             ..request("sampled", 5, budget(3))
         };
-        let results = run_all(
-            &engine.client,
-            vec![scored("scored", 2), sampled, scored("again", 0)],
-        )
-        .await;
+        // One more also asks for its own token ids at every 97th scored
+        // position: the position's next token and one other.
+        let lists: Vec<Vec<i32>> = (100..prompt_len as i32 - 1)
+            .map(|p| match (p - 100) % 97 {
+                0 => vec![p + 2, 5],
+                _ => Vec::new(),
+            })
+            .collect();
+        let again = TokenizedGenerateReqInput {
+            token_ids_logprob_rows: Some(lists.clone()),
+            ..scored("again", 0)
+        };
+        let results = run_all(&engine.client, vec![scored("scored", 2), sampled, again]).await;
 
         let chunks = &results[0];
         let with_prompt: Vec<_> = chunks
@@ -4900,6 +4926,23 @@ async fn prompt_logprobs_and_alternatives_reach_the_frontend() {
             cached <= 100,
             "{layout:?} depth {depth}: {cached} cached tokens"
         );
+        // Its token ids come back per position, in each list's order, with
+        // the prompt logprobs; a request without lists gets none.
+        let token_ids = again
+            .iter()
+            .find_map(|chunk| chunk.input_token_ids_logprobs.clone())
+            .unwrap();
+        let named = |(p, ids): (i64, &Vec<i32>)| {
+            (!ids.is_empty()).then(|| ids.iter().map(|&id| fake_token_id_logprob(p, id)).collect())
+        };
+        let expected_ids: Vec<Option<Vec<f64>>> = std::iter::once(None)
+            .chain((100..).zip(&lists).map(named))
+            .collect();
+        assert_eq!(token_ids, expected_ids, "{layout:?} depth {depth}");
+        assert_eq!(token_ids[1].as_ref().unwrap()[0], expected[1].unwrap());
+        assert!(results[0]
+            .iter()
+            .all(|chunk| chunk.input_token_ids_logprobs.is_none()));
         drop(engine);
     }
 }

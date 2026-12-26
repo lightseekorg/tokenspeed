@@ -600,6 +600,7 @@ fn chunk_dict<'py>(py: Python<'py>, chunk: OutputChunk) -> PyResult<Bound<'py, P
     dict.set_item("accept_draft_tokens", chunk.accept_draft_tokens)?;
     dict.set_item("input_token_logprobs", chunk.input_token_logprobs)?;
     dict.set_item("input_top_logprobs", chunk.input_top_logprobs)?;
+    dict.set_item("input_token_ids_logprobs", chunk.input_token_ids_logprobs)?;
     dict.set_item("output_top_logprobs", chunk.output_top_logprobs)?;
     Ok(dict)
 }

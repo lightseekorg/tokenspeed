@@ -113,6 +113,11 @@ wire_struct! {
         pub estimated_running_prefill_tokens: Option<f64> = None,
         /// Tokens per second for aging that estimate after this sample.
         pub estimated_prefill_token_rate: Option<f64> = None,
+        /// The logprobs of each request's `token_ids_logprob_rows` at each
+        /// prompt position, in the request's id order (`None` for the first
+        /// position and for an empty list); shipped with the prompt
+        /// logprobs.
+        pub input_token_ids_logprobs_val: Vec<Vec<Option<Vec<f64>>>> = Vec::new(),
     }
 }
 
@@ -175,6 +180,9 @@ pub struct RequestOutput<'a> {
     pub request_timing: Option<&'a RequestTiming>,
     /// Packed rows for this chunk, empty unless requested.
     pub output_full_vocab_topk: &'a [u8],
+    /// The logprobs of the request's own token ids per prompt position, in
+    /// the frame that ships the prompt logprobs.
+    pub input_token_ids_logprobs: Option<&'a [Option<Vec<f64>>]>,
 }
 
 impl BatchTokenIDOutSlim {
@@ -233,6 +241,10 @@ impl BatchTokenIDOutSlim {
             ("reasoning_tokens", self.reasoning_tokens.len()),
             ("request_timing", self.request_timing.len()),
             ("output_full_vocab_topk", self.output_full_vocab_topk.len()),
+            (
+                "input_token_ids_logprobs_val",
+                self.input_token_ids_logprobs_val.len(),
+            ),
         ];
         if let Some((name, found)) = optional
             .iter()
@@ -299,6 +311,11 @@ impl BatchTokenIDOutSlim {
                 &self.output_top_logprobs_idx,
                 i,
             ),
+            input_token_ids_logprobs: self
+                .input_token_ids_logprobs_val
+                .get(i)
+                .map(Vec::as_slice)
+                .filter(|rows| !rows.is_empty()),
         }))
     }
 }

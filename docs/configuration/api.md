@@ -92,9 +92,10 @@ prefix cache for positions `>= s`, so the engine recomputes those positions
 and always has logits for them. Positions before `s` reuse the cache as
 usual. Mixed prefill/decode batches (`--enable-mixed-batch`) are supported
 where the selected parallelism configuration permits them.
-A NaN or infinite prompt logprob terminates the request with a
-`NumericalError` exactly like NaN logits on a sampled token
-(`--enable-nan-detection`). The response never carries a non-finite value.
+With `--enable-nan-detection`, a NaN or infinite prompt logprob terminates
+the request with a `NumericalError` exactly like NaN logits on a sampled
+token. The same check applies to the logprobs of requested token ids, so
+the response never carries a non-finite value.
 
 The ingress returns an HTTP `400 Bad Request` status code for any request
 with `logprob_start_len >= 0` that asks for at least one prompt logprob when
@@ -145,7 +146,35 @@ sampled in its prefill (`max_new_tokens` 0 or 1, as an `echo` scoring request
 sends) and with `--logprob-order torch`. The ingress returns an HTTP
 `400 Bad Request` status code for requests with longer generation, pipeline
 parallelism, or disaggregated prefill and decode.
-`token_ids_logprob` is not supported yet.
+`token_ids_logprob` (one list for every position) is not supported yet; the
+per-position lists below are.
+
+### Logprobs of requested token ids
+
+`token_ids_logprob_rows` asks for the prompt logprobs of the request's own
+token ids, one list per scored prompt position. With `logprob_start_len=s`
+it holds `len(input_ids) - s - 1` lists, and list `k` is scored at the
+position that predicts `input_ids[s + k + 1]`. A list holds any token ids in
+any order, repeats included; an empty list skips its position. The values
+return in `input_token_ids_logprobs_val`, in the frame that carries the
+prompt logprobs: `null` for the first position and for an empty list,
+otherwise one value per requested id in the list's order. Only values
+return; the ids are the request's own.
+
+The values are read from the fp32 log-softmax tensor the position's prompt
+logprob is read from. So the value at the position's actual next token is
+its `input_token_logprobs_val` entry bit for bit, and a list that names
+every token id returns that position's whole distribution.
+
+One request may name at most 4,194,304 token ids in all, repeats counted;
+split a larger set across requests. The ingress returns an HTTP
+`400 Bad Request` status code for a request over that limit, with
+`logprob_start_len` left at `-1`, with a number of lists other than
+`len(input_ids) - logprob_start_len - 1`, with an id outside the vocabulary,
+or without `return_logprob`. The lists are computed where the top
+candidates are, so they need `--logprob-order torch` and are refused under
+pipeline parallelism and with disaggregated prefill and decode. They work
+with attention data parallelism: each rank scores its own requests.
 
 ### Scheduler compatibility
 
