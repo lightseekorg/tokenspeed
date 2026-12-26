@@ -22,8 +22,9 @@
 knows of each round (its live batch size, and the table's width where the
 table decides it), never a device value.
 
-``TOKENSPEED_EAGLE_HARNESS_ROUND_STATS=N`` (0, off, by default) makes rank 0
-log the counts every ``N`` rounds."""
+``TOKENSPEED_EAGLE_HARNESS_ROUND_STATS=N`` (0, off, by default; 200 under
+``TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS``) makes rank 0 log the counts every
+``N`` rounds."""
 
 from __future__ import annotations
 
@@ -35,8 +36,8 @@ class RoundStats:
     1, 2, 4, ..., 512), by verify width where the width table decides the
     round (``w<W>``), else ``rule`` (the confidence rule; its width stays on
     the device); rounds drafted after a prefill forward also count under
-    ``prefill``; and one request's verify forwards by the round's
-    ``verify_num`` and the verify width it ran at (``record_verify``). Every
+    ``prefill``; and the verify forwards that read their round's ``verify_num``,
+    by it and the verify width they ran at (``record_verify``). Every
     ``interval`` rounds ``record`` returns a log line, so a window's counts
     are the difference of the lines at its ends.
 

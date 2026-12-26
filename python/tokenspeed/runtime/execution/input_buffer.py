@@ -48,6 +48,8 @@ from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from tokenspeed.runtime.execution.runtime_states import RuntimeStates
 
 
@@ -71,6 +73,8 @@ class InputBuffers:
         reads_state_checkpoints: bool = False,
     ):
         self.device = device
+        # Set by the executor: mean_context_len is tracked only when read.
+        self.reads_mean_context_len = False
         # Whether the scheduler may give extend rows in-forward State
         # checkpoints (--enable-state-checkpoint-in-forward), so the batch
         # carries extend_state_checkpoint_lens (a scheduler build without the
@@ -82,6 +86,13 @@ class InputBuffers:
         self.all_extends_mid_chunk = False
         # The last staged batch's request pool rows, on the host.
         self.req_pool_indices_host: tuple[int, ...] = ()
+        self.mean_context_len = 0
+        self._decode_context = 0
+        # In-flight copies (event, summed seq lens, rows, tokens) by staging parity.
+        self._context_copies: list[
+            tuple[torch.cuda.Event, torch.Tensor, int, int] | None
+        ] = [None, None]
+        self._stagings = 0
         self.ngram_previous_tokens_buf: torch.Tensor | None = None
         self.ngram_token_mask_buf: torch.Tensor | None = None
         self.ngram_seed_buf: torch.Tensor | None = None
@@ -484,6 +495,41 @@ class InputBuffers:
         )
         return decode_ids
 
+    def _mean_context_len(
+        self,
+        prefix_lens: Sequence[int],
+        input_lengths: Sequence[int],
+        batch_size: int,
+        num_extends: int,
+    ) -> int:
+        """Mean cached length on the host. Decode rows use the decode batch
+        staged two forwards before: that forward has committed (in-flight depth
+        is at most 1), so its copy has landed and every rank reads the same."""
+        if not self.reads_mean_context_len:
+            return 0
+        parity = self._stagings % 2
+        self._stagings += 1
+        landed = self._context_copies[parity]
+        if landed is not None:
+            self._context_copies[parity] = None
+            event, total, rows, tokens = landed
+            event.synchronize()  # Landed: returns at once.
+            self._decode_context = (int(total) - tokens) // rows
+        if batch_size == 0:
+            return 0
+        extends = sum(prefix_lens[:num_extends]) + sum(input_lengths[:num_extends])
+        decodes = (batch_size - num_extends) * self._decode_context
+        return (extends + decodes) // batch_size
+
+    def _copy_decode_context(self, batch_size: int, total_tokens: int) -> None:
+        total = torch.empty((), dtype=torch.int64, pin_memory=True)
+        total.copy_(self.seq_lens_buf[:batch_size].sum(), non_blocking=True)
+        event = torch.cuda.Event()
+        event.record()
+        # _mean_context_len already counted this staging.
+        parity = (self._stagings - 1) % 2
+        self._context_copies[parity] = (event, total, batch_size, total_tokens)
+
     def stage_input_buffers(
         self,
         forward_op,
@@ -561,6 +607,9 @@ class InputBuffers:
                 extend_prefix_lens[i] + input_lengths[i] < prefill_lengths[i]
                 for i in range(num_extends)
             )
+        )
+        self.mean_context_len = self._mean_context_len(
+            extend_prefix_lens, input_lengths, batch_size, num_extends
         )
 
         if num_extends > 0:
@@ -643,6 +692,8 @@ class InputBuffers:
                 valid_cache_lengths=runtime_states.valid_cache_lengths,
                 uniform_input_length=total_tokens // batch_size,
             )
+            if self.reads_mean_context_len:
+                self._copy_decode_context(batch_size, total_tokens)
             # Decode path's seq_lens / positions are done.
             valid_cache_lengths = None
         else:

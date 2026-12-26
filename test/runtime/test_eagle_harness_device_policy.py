@@ -61,6 +61,10 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
 from tokenspeed.runtime.execution.drafter.eagle_harness.device_policy import (
     DevicePolicy,
 )
+from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (
+    WTable,
+    parse_w_table,
+)
 
 register_cuda_ci(
     est_time=30,
@@ -173,6 +177,7 @@ def _policy(
     exec_mode: int = 0,
     config: str = "/nonexistent",
     table: ChainWidthTable = (),
+    w_table: WTable | None = None,
 ) -> DevicePolicy:
     return DevicePolicy(
         cost_data,
@@ -186,6 +191,7 @@ def _policy(
         file_group=None,
         chain_width_table=table,
         device=_DEVICE,
+        w_table=w_table,
     )
 
 
@@ -393,6 +399,8 @@ class _DeviceDrafter:
         self.policy = policy
         k, verify_num = policy.node_top_k, policy.verify_num_limit
         self.bs = 0
+        # The round's mean cached length (the drafter's host estimate).
+        self.context_len = 0
         self.live_rows = torch.zeros((1,), dtype=torch.int32, device=_DEVICE)
         # Column 0 of a [rows, 2] buffer: a strided frontier, padded as the drafter's.
         rows = torch.zeros((_FRONTIER_ROWS, 2), dtype=torch.int64, device=_DEVICE)
@@ -412,6 +420,7 @@ class _DeviceDrafter:
 
     def load(self, r: _Round) -> None:
         self.bs = r.bs
+        self.context_len = r.frontier_sum // max(r.bs, 1)
         self.live_rows.fill_(r.bs)
         cuts = sorted(self._split.randint(0, r.frontier_sum) for _ in range(r.bs - 1))
         lengths = [b - a for a, b in zip([0] + cuts, cuts + [r.frontier_sum])]
@@ -441,7 +450,7 @@ class _DeviceDrafter:
 
     def step(self) -> None:
         """A whole round."""
-        self.policy.next_round(self.bs)
+        self.policy.next_round(self.bs, context_len=self.context_len)
         if self.graph is None:
             self._launch()
         else:
@@ -579,6 +588,192 @@ def test_triton_policy_kernels_do_not_recompile_across_rounds(tmp_path) -> None:
             load(bs, i + 1)
             device.step()
     assert [c.call_count for c in compiles] == [0, 0, 0]
+
+
+@pytest.mark.skipif(
+    not current_platform().is_amd,
+    reason="the verify cap bounds the verify floor in the Triton policy build (AMD)",
+)
+def test_verify_cap_bounds_the_verify_floor(tmp_path) -> None:
+    s = _HIGH
+    _write_cost_dir(
+        str(tmp_path), (1, 2, 4), _TARGET_WIDTHS, _DRAFT_WIDTHS, bs_slope=0.2, cliff=0.0
+    )
+    table = parse_w_table('{"step": 1024, "caps": {"2": [4]}}')
+    policy = _policy(
+        load_cost_data(str(tmp_path / "cost")),
+        topk=s.topk,
+        depth=s.depth,
+        verify=s.verify,
+        w_table=table,
+    )
+    assert policy.verify_cap[:5] == [s.verify, s.verify, 4, 4, 4]
+    # A table constant per batch size needs no per-interval entries.
+    assert policy.w_table_buckets == 0
+    device = _DeviceDrafter(policy, 8)
+    rounds = iter(_rounds(8, 8, s.topk, s.depth, s.verify, s.max_count))
+
+    def step(bs: int) -> _Outcome:
+        cache_len, deltas, _, scores = next(rounds)
+        top = torch.tensor([scores] * bs)
+        device.load(_Round(bs, cache_len * bs, False, torch.tensor(deltas), top))
+        device.step()
+        outcome = device.outcome()
+        _assert_round(policy, outcome)
+        return outcome
+
+    # Batch size 1 is uncapped: the full-width history.
+    assert step(1).past_verify_num == s.verify
+    for bs in (2, 4, 3):
+        outcome = step(bs)
+        assert outcome.past_verify_num == 4 and outcome.verify_num <= 4
+        assert max(outcome.work_sizes) <= 4
+    assert step(1).past_verify_num == s.verify
+
+
+def test_device_chained_rounds_refuse_a_w_table(tmp_path) -> None:
+    s = _HIGH
+    _write_cost_dir(
+        str(tmp_path), (1, 2, 4), _TARGET_WIDTHS, _DRAFT_WIDTHS, bs_slope=0.2, cliff=0.0
+    )
+    cost_data = load_cost_data(str(tmp_path / "cost"))
+    table = parse_w_table('{"step": 1024, "caps": {"2": [4]}}')
+    with (
+        patch.object(
+            device_policy, "eagle_harness_device_chain_available", lambda: True
+        ),
+        pytest.raises(ValueError, match="no verify width table"),
+    ):
+        _policy(cost_data, topk=s.topk, depth=s.depth, verify=s.verify, w_table=table)
+
+
+def _round_cap(
+    policy: DevicePolicy,
+    bs: int,
+    context_len: int | None,
+    cap_batch_size: int | None = None,
+) -> int:
+    policy.next_round(bs, cap_batch_size, context_len)
+    cap = int(policy._state[device_policy._VERIFY_CAP].item())
+    return cap or policy.verify_num_limit
+
+
+@pytest.mark.skipif(
+    not current_platform().is_amd,
+    reason="only a published verify_num (the Triton policy build, AMD) is capped",
+)
+def test_w_table_caps_per_context_bucket(tmp_path) -> None:
+    s = _HIGH
+    _write_cost_dir(
+        str(tmp_path), (1, 2, 4), _TARGET_WIDTHS, _DRAFT_WIDTHS, bs_slope=0.2, cliff=0.0
+    )
+    table = parse_w_table('{"step": 1024, "caps": {"2": [4, 8], "4": [8]}}')
+    policy = _policy(
+        load_cost_data(str(tmp_path / "cost")),
+        topk=s.topk,
+        depth=s.depth,
+        verify=s.verify,
+        w_table=table,
+    )
+    assert policy.verify_cap[:5] == [s.verify, s.verify, 8, 8, 8]
+    assert policy.w_table_buckets == 2
+    entries = policy._w_caps
+    assert entries[1] == [s.verify] * 2
+    assert entries[2] == entries[3] == [4, 8]
+    assert entries[4] == [8] * 2
+    assert policy._hist[:4, 0].tolist() == [s.verify, 8, 8, 8]
+
+    device = _DeviceDrafter(policy, 8)
+    num_rounds = 6 + device_policy._PAST_VERIFY_ROUNDS + 1
+    rounds = iter(_rounds(8, num_rounds, s.topk, s.depth, s.verify, s.max_count))
+
+    def step(bs: int, cache_len: int) -> _Outcome:
+        _, deltas, _, scores = next(rounds)
+        top = torch.tensor([scores] * bs)
+        device.load(_Round(bs, cache_len * bs, False, torch.tensor(deltas), top))
+        device.step()
+        outcome = device.outcome()
+        _assert_round(policy, outcome)
+        # The batch's history books the capped width.
+        assert int(policy._hist[bs - 1, -1]) == outcome.verify_num
+        return outcome
+
+    for _ in range(3):
+        assert step(2, 256).verify_num <= 4  # bucket 0
+        assert step(2, 1536).verify_num <= 8  # bucket 1
+    # With bucket 0's widths alone in the history, the floor (tier small's 16) is
+    # capped at 4.
+    for _ in range(device_policy._PAST_VERIFY_ROUNDS + 1):
+        outcome = step(2, 256)
+    assert outcome.past_verify_num == 4 and max(outcome.work_sizes) <= 4
+
+    # Host-only rounds last: they would put the go mirror out of step.
+    def capped(
+        bs: int, context_len: int | None, cap_batch_size: int | None = None
+    ) -> int:
+        return _round_cap(policy, bs, context_len, cap_batch_size)
+
+    assert capped(2, 512) == 4
+    assert capped(2, 1023) == 4
+    assert capped(2, 1024) == 8
+    assert capped(2, 9000) == 8  # past the table: its last bucket
+    assert capped(4, 0) == 8
+    assert capped(1, 0) == s.verify  # an uncapped batch size
+    for bs, length in ((2, 100), (2, 1500), (3, 700), (4, 3000)):
+        assert capped(bs, length) == table.cap(bs, length, s.verify)
+    # One request joining a batch takes the joined batch's entry.
+    assert capped(1, 0, 2) == 4
+    assert capped(1, 1536, 2) == 8
+    assert capped(1, 9000, 2) == 8  # past the table: its last bucket
+    assert capped(1, 0, 1000) == 8  # past the policy's batches: its largest
+    assert capped(2, None) == 4  # no context given: the first bucket
+    assert capped(1, 0) == s.verify
+
+
+@pytest.mark.skipif(
+    not current_platform().is_amd,
+    reason="only a published verify_num (the Triton policy build, AMD) is capped",
+)
+def test_w_table_buckets_need_not_match_the_cost_intervals(tmp_path) -> None:
+    s = _HIGH
+    _write_cost_dir(
+        str(tmp_path), (1, 2, 4), _TARGET_WIDTHS, _DRAFT_WIDTHS, bs_slope=0.2, cliff=0.0
+    )
+    table = parse_w_table('{"step": 256, "caps": {"2": [4, 8]}}')
+    policy = _policy(
+        load_cost_data(str(tmp_path / "cost")),
+        topk=s.topk,
+        depth=s.depth,
+        verify=s.verify,
+        w_table=table,
+    )
+    assert _round_cap(policy, 2, 128) == 4
+    assert _round_cap(policy, 2, 255) == 4
+    assert _round_cap(policy, 2, 256) == 8
+    assert _round_cap(policy, 2, 900) == 8
+
+
+@pytest.mark.skipif(
+    not current_platform().is_amd,
+    reason="only a published verify_num (the Triton policy build, AMD) is capped",
+)
+def test_w_table_caps_a_context_of_an_otherwise_uncapped_batch_size(tmp_path) -> None:
+    s = _HIGH
+    _write_cost_dir(
+        str(tmp_path), (1, 2, 4), _TARGET_WIDTHS, _DRAFT_WIDTHS, bs_slope=0.2, cliff=0.0
+    )
+    caps = f'{{"step": 1024, "caps": {{"2": [4, {s.verify}]}}}}'
+    policy = _policy(
+        load_cost_data(str(tmp_path / "cost")),
+        topk=s.topk,
+        depth=s.depth,
+        verify=s.verify,
+        w_table=parse_w_table(caps),
+    )
+    assert policy.verify_cap[:5] == [s.verify] * 5
+    assert policy.w_table_buckets == 2
+    assert _round_cap(policy, 2, 0) == 4
+    assert _round_cap(policy, 2, 1024) == s.verify
 
 
 @pytest.mark.parametrize("sampled", [False, True])

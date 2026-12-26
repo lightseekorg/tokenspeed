@@ -322,6 +322,46 @@ def test_mid_chunk_predicate_excludes_mixed_batches(buffers):
     assert ib.fresh_execution_slots().tolist() == [op.execution_slots[0]]
 
 
+def test_mean_context_len_reads_the_cached_lengths(buffers):
+    ib, runtime = buffers
+    if ib.device == "cpu":
+        pytest.skip("decode rows' lengths come over a device copy")
+    scheduler = _scheduler(token_budget=32, mixed=False)
+    _submit(scheduler, "a", list(range(10)))
+    _submit(scheduler, "b", list(range(100, 108)))
+    prefill = scheduler.next_execution_plan().forward[0]
+    assert prefill.num_extends() == 2
+    decode = scheduler.next_execution_plan().forward[0]
+    assert decode.num_extends() == 0
+    slots = torch.tensor(decode.request_pool_indices, device="cuda")
+
+    def stage(op, cached=None):
+        if cached is not None:
+            runtime.valid_cache_lengths[slots] = torch.tensor(
+                cached, dtype=runtime.valid_cache_lengths.dtype, device="cuda"
+            )
+            # A verify of two rows per request.
+            ib.fill_input_buffers(op, runtime, 2 * len(op.request_ids))
+        else:
+            _fill(ib, runtime, op)
+        return ib.mean_context_len
+
+    # No drafter reads it: no estimate, and no copy for a later read.
+    assert [stage(prefill), stage(decode, (30, 50))] == [0, 0]
+    ib.reads_mean_context_len = True
+    means = [
+        stage(decode, (40, 60)),
+        stage(decode, (41, 61)),
+        stage(prefill),
+        stage(decode, (42, 62)),
+        stage(decode, (43, 63)),
+        stage(decode, (44, 64)),
+    ]
+    # A decode reads the decode staged two before (less its 2 rows each), or
+    # after a prefill the last one read; the prefill counts its tokens.
+    assert means == [0, 0, (10 + 8) // 2, (41 + 61) // 2, (41 + 61) // 2, 52]
+
+
 def test_tokens_and_extend_facts_land_intact(buffers):
     ib, runtime = buffers
     scheduler = _scheduler(token_budget=32, mixed=False)

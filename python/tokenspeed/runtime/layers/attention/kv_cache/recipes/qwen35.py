@@ -36,6 +36,8 @@ from tokenspeed.runtime.layers.attention.configs.base import (
 )
 from tokenspeed.runtime.layers.attention.configs.linear_attn import (
     LinearAttnConfig,
+    packed_tree_verify,
+    tree_node_state_nodes,
 )
 from tokenspeed.runtime.layers.attention.configs.mha import MHACacheFormat
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.base import CacheRecipe
@@ -109,6 +111,12 @@ class QwenGDNRecipe(CacheRecipe):
         )
         linear_attn.replay_ssm = self.replay_ssm
         linear_attn.draft_tree = self.draft_tree
+        # It sizes the node-state workspace alone, which Mamba2 has none of.
+        linear_attn.packed_tree_verify = (
+            self.draft_tree
+            and linear_attn.tree_node_state_workspace
+            and packed_tree_verify(self.server_args)
+        )
         if linear_attn.history_capacity is not None:
             self._retained_replay_bytes = self._retained_workspace_bytes(
                 linear_attn.history_capacity
@@ -545,18 +553,15 @@ class QwenGDNRecipe(CacheRecipe):
         """A ReplaySSM tree verify's node states: one layer's worth per draft
         position, shared by every layer (``MambaAttnBackend._tree_node_states``)."""
         linear_attn = self.attn_config.component(LinearAttnConfig)
-        from tokenspeed_kernel.ops.attention.gdn import (
-            gdn_tree_verify_needs_node_states,
+        if not self.draft_tree or not linear_attn.tree_node_state_workspace:
+            return 0
+        nodes = tree_node_state_nodes(
+            int(self.server_args.speculative_num_draft_tokens),
+            linear_attn.packed_tree_verify and self.attn_config.max_bs > 1,
+            state_dtype=self._ssm_dtype(),
+            q_dtype=self.attn_config.dtype,
         )
-
-        nodes = int(self.server_args.speculative_num_draft_tokens)
-        if (
-            not self.draft_tree
-            or not linear_attn.tree_node_state_workspace
-            or not gdn_tree_verify_needs_node_states(
-                nodes, state_dtype=self._ssm_dtype(), q_dtype=self.attn_config.dtype
-            )
-        ):
+        if not nodes:
             return 0
         _, _, ssm_shape, ssm_dtype = self._state_shapes
         rows = self.attn_config.max_bs * nodes

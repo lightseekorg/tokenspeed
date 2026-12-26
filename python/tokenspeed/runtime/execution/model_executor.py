@@ -963,7 +963,9 @@ class ModelExecutor:
 
         self.tree_spec: TreeSpec | None = None
         if config.spec_draft_tree:
-            self._init_tree_spec(max_bs)
+            # Tree state and the drafter's policy persist across memory saver releases.
+            with self.memory_saver_adapter.named_region("runtime_states"):
+                self._init_tree_spec(max_bs)
 
         self.grammar_runtime = create_grammar_runtime(
             grammar_backend=config.grammar_backend,
@@ -1094,6 +1096,7 @@ class ModelExecutor:
             )
         )
         self.drafter.bind_tree(self.tree_spec)
+        self.input_buffers.reads_mean_context_len = self.drafter.reads_mean_context_len
 
     def _compact_accepted_tree(
         self, bs: int, logits_output: LogitsProcessorOutput
@@ -2011,7 +2014,9 @@ class ModelExecutor:
                 positions = self.input_buffers.mrope_positions_buf[:, rows]
             else:
                 positions = self.input_buffers.positions_buf[rows]
-        elif ctx.query_shard is not None:
+        else:
+            # An eager forward's override spans the packed rows, as the buffers
+            # do: a narrower verify forwards its leading rows.
             positions = positions[..., rows]
         input_ids = self.input_buffers.input_ids_buf[rows]
         model_kwargs = self._model_input_kwargs(ctx.input_num_tokens, ctx.bs, rows)

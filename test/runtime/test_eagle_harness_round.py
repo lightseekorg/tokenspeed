@@ -39,7 +39,7 @@ import random
 import sys
 from collections.abc import Callable
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -50,6 +50,7 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 from tokenspeed_kernel.ops.sampling.eagle_harness import (  # noqa: E402
     eagle_harness_device_chain_available,
 )
+from tokenspeed_kernel.ops.tuning import is_warming_up  # noqa: E402
 from tokenspeed_kernel.platform import current_platform  # noqa: E402
 from transformers import LlamaConfig  # noqa: E402
 
@@ -69,6 +70,10 @@ from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
 from tokenspeed.runtime.engine.scheduler_utils import make_config  # noqa: E402
 from tokenspeed.runtime.execution.context import ForwardContext  # noqa: E402
 from tokenspeed.runtime.execution.drafter.eagle import EagleDraftInput  # noqa: E402
+from tokenspeed.runtime.execution.drafter.eagle_harness.accept_stats import (  # noqa: E402
+    AcceptStats,
+    booked_batch_sizes,
+)
 from tokenspeed.runtime.execution.drafter.eagle_harness.config import (  # noqa: E402
     ChainWidthEntry,
     ChainWidthTable,
@@ -88,11 +93,21 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.drafter import (  # noqa
 from tokenspeed.runtime.execution.drafter.eagle_harness.round_stats import (  # noqa: E402
     RoundStats,
 )
+from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (  # noqa: E402
+    VerifyCaps,
+    parse_w_table,
+)
+from tokenspeed.runtime.execution.drafter.eagle_harness.verify_graphs import (  # noqa: E402
+    verify_graph_widths,
+)
 from tokenspeed.runtime.execution.forward_batch_info import (  # noqa: E402
     CaptureHiddenMode,
     ForwardMode,
 )
-from tokenspeed.runtime.execution.forward_step import ForwardStepRunner  # noqa: E402
+from tokenspeed.runtime.execution.forward_step import (  # noqa: E402
+    ForwardStepRunner,
+    freeze_gc,
+)
 from tokenspeed.runtime.execution.input_buffer import InputBuffers  # noqa: E402
 from tokenspeed.runtime.execution.model_executor import (  # noqa: E402
     ModelExecutor,
@@ -334,8 +349,10 @@ class _Rounds:
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         pool = torch.cuda.graph_pool_handle()
-        for graph_bs in sorted(ladder, reverse=True):
-            drafter.capture_round_graphs(graph_bs, stream=stream, pool=pool)
+        # As the executor: an earlier test's objects freed mid-capture abort it.
+        with freeze_gc(enable_cudagraph_gc=False):
+            for graph_bs in sorted(ladder, reverse=True):
+                drafter.capture_round_graphs(graph_bs, stream=stream, pool=pool)
         torch.cuda.current_stream().wait_stream(stream)
         self.ladder = tuple(sorted(ladder))
 
@@ -445,6 +462,8 @@ def _rounds(
         chain_width_table=shape.table,
         max_requests=MAX_BS,
         decode_graph_floors=shape.graph_floors,
+        target=(),
+        dp_sampling=False,
     )
     drafter = EagleHarness(
         spec_num_tokens=nodes,
@@ -477,6 +496,7 @@ def _rounds(
             file_group=None,
             chain_width_table=harness.chain_width_table,
             device=drafter.device,
+            w_table=drafter._verify_caps.w_table,
             late=late,
         )
     return _Rounds(drafter, buffers, states, nodes)
@@ -737,8 +757,8 @@ def test_one_request_verifies_at_the_narrowest_width_holding_its_tree(
     """One request's next forward verifies at the narrowest of 8, 16 and the
     full window holding the round's ``verify_num`` nodes, which its finalize
     (late here) mirrors to the host; the window rows past that width hold no
-    node. Batches verify the full window. With round stats on, the drafter
-    logs the verify widths per ``verify_num``."""
+    node. A batch verifies every request at that width. With round stats on,
+    the drafter logs the verify widths per ``verify_num``."""
     # Trees of 6, 12 or 32 nodes; the steeper the bs=1 verify cost, the
     # smaller the trees.
     _write_cost_data(
@@ -753,7 +773,7 @@ def test_one_request_verifies_at_the_narrowest_width_holding_its_tree(
         rounds.capture((MAX_BS,))
     drafter = rounds.drafter
     assert drafter.decode_graph_query_capacities(1) == (8, 16, NODES)
-    assert drafter.decode_graph_query_capacities(2) == (2 * NODES,)
+    assert drafter.decode_graph_query_capacities(2) == (8, 16, 32, 2 * NODES)
     rng = random.Random(3)
     widths = {}
     for _ in range(num_rounds):
@@ -781,10 +801,61 @@ def test_one_request_verifies_at_the_narrowest_width_holding_its_tree(
         "; verify " + " ".join(f"{n}@w{w} {c}" for (n, w), c in sorted(widths.items()))
     )
     drafter.complete_round()
-    width = drafter.prepare_decode_graph_token_layout(
-        rounds.decode_ctx(2), actual_bs=2, padded_bs=2
+    # The round's one request replays the two-request graph.
+    rows = drafter.prepare_decode_graph_token_layout(
+        rounds.decode_ctx(2), actual_bs=1, padded_bs=2
     )
-    assert width == 2 * NODES
+    verify_num = int(drafter.policy.verify_num.item())
+    assert rows == 2 * next(w for w in (4, 8, 16, NODES) if w >= verify_num)
+    # Expert load: only the live request's rows count.
+    mask = torch.zeros((rows,), dtype=torch.bool, device="cuda")
+    drafter.mark_packed_verify_rows(mask, bs=1)
+    assert mask[: rows // 2].all() and not mask[rows // 2 :].any()
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_prefill_rounds_join_the_batchs_running_mean_context(tmp_path) -> None:
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
+    )
+    with envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(
+        '{"step": 1024, "caps": {"4": [16, 8]}}'
+    ):
+        rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+    drafter, buffers = rounds.drafter, rounds.buffers
+    assert drafter.reads_mean_context_len
+    rng = random.Random(13)
+    slots = rng.sample(range(POOL), 6)
+
+    def prefill(slot: int, ctx_len: int) -> None:
+        rounds.draft(1, rng, [slot])
+        buffers.mean_context_len = ctx_len
+        drafter.prepare_round_sampling([SamplingParams(temperature=0.0)])
+        drafter.finish_round(replace(rounds.decode_ctx(1), num_extends=1), None)
+        drafter.complete_round()
+
+    rounds.draft(2, rng, slots[:2])
+    buffers.mean_context_len = 1500
+    rounds.finish_round(2)
+    drafter.complete_round()
+    assert drafter._decode_ctx == 1500
+    # Three requests at (1500 * 2 + 100) // 3.
+    prefill(slots[2], 100)
+    assert drafter._decode_ctx == 1033
+    # Four at a mean of 799 (1150 against the decode round's alone).
+    prefill(slots[3], 100)
+    assert drafter._decode_ctx == 799
+    # A mixed round leaves its own batch's mean.
+    rounds.draft(3, rng, slots[3:])
+    buffers.mean_context_len = 3000
+    drafter.prepare_round_sampling([SamplingParams(temperature=0.0)] * 3)
+    drafter.finish_round(replace(rounds.decode_ctx(3), num_extends=1), None)
+    drafter.complete_round()
+    assert drafter._decode_ctx == 3000
+    # Four again at (3000 * 3 + 100) // 4.
+    prefill(slots[0], 100)
+    assert drafter._decode_ctx == 2275
 
 
 @needs_host_chain
@@ -875,6 +946,13 @@ def _verify_width(rounds: _Rounds, slot: int) -> int:
     return rounds.drafter.prepare_decode_graph_token_layout(
         rounds.decode_ctx(1), actual_bs=1, padded_bs=1
     )
+
+
+def _eager_verify_width(rounds: _Rounds, slot: int) -> int:
+    rounds.buffers.req_pool_indices_host = (slot,)
+    drafter = rounds.drafter
+    with drafter.target_forward_context(rounds.decode_ctx(1)):
+        return drafter._graph_query_tokens
 
 
 def _executor(rounds: _Rounds) -> SimpleNamespace:
@@ -980,6 +1058,211 @@ def test_the_last_round_slot_still_narrows(tmp_path) -> None:
     assert _verify_width(rounds, 1) < NODES
 
 
+@needs_host_chain
+@torch.inference_mode()
+@pytest.mark.parametrize("nodes", [NODES, 8])
+def test_a_batch_a_prefill_joined_verifies_at_both_rounds_widths(
+    tmp_path, nodes
+) -> None:
+    _write_cost_data(
+        str(tmp_path),
+        verify_slope=0.06,
+        tree_verify_widths=(0, 5, 11, 31) if nodes == NODES else (0, 3, 7),
+    )
+    shape = replace(_TREE, nodes=nodes)
+    rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=shape)
+    drafter = rounds.drafter
+    rng = random.Random(3)
+    verify_nums = []
+    for slot, num_extends in ((0, 0), (1, 1)):
+        rounds.draft(1, rng, slots=[slot])
+        ctx = replace(rounds.decode_ctx(1), num_extends=num_extends)
+        drafter.prepare_round_sampling([SamplingParams(temperature=0.0)])
+        drafter.finish_round(ctx, rounds.graph_bs(1))
+        drafter.complete_round()
+        verify_nums.append(int(drafter.policy.verify_num.item()))
+    assert drafter._carried_verify_num == verify_nums[0]
+    capacities = drafter.decode_graph_query_capacities(2)
+    assert len(capacities) > 1
+    rounds.buffers.req_pool_indices_host = (0, 1)
+    rows = drafter.prepare_decode_graph_token_layout(
+        rounds.decode_ctx(2), actual_bs=2, padded_bs=2
+    )
+    assert rows == next(c for c in capacities if c >= 2 * max(verify_nums))
+    # A decode round drafts every request's tree: the prefill's slot drops.
+    rounds.draft(1, rng, slots=[0])
+    rounds.finish_round(1)
+    drafter.complete_round()
+    rounds.buffers.req_pool_indices_host = (0, 1)
+    rows = drafter.prepare_decode_graph_token_layout(
+        rounds.decode_ctx(2), actual_bs=2, padded_bs=2
+    )
+    assert rows == capacities[-1]
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_a_prefill_joining_after_a_recapture_waits_for_no_old_round(
+    tmp_path,
+) -> None:
+    rounds = _drafted_two_slots(tmp_path)
+    drafter = rounds.drafter
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    drafter.capture_round_graphs(
+        MAX_BS, stream=stream, pool=torch.cuda.graph_pool_handle()
+    )
+    torch.cuda.current_stream().wait_stream(stream)
+    rounds.draft(1, random.Random(4), slots=[2])
+    drafter.prepare_round_sampling([SamplingParams(temperature=0.0)])
+    drafter.finish_round(replace(rounds.decode_ctx(1), num_extends=1), None)
+    drafter.complete_round()
+    verify_num = int(drafter.policy.verify_num.item())
+    capacities = drafter.decode_graph_query_capacities(1)
+    assert _verify_width(rounds, 2) == next(c for c in capacities if c >= verify_num)
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_a_capped_batch_verifies_at_most_its_cap(tmp_path) -> None:
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
+    )
+    with envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(
+        '{"step": 1024, "caps": {"2": [4]}}'
+    ):
+        rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+        drafter = rounds.drafter
+        rng = random.Random(5)
+        uncapped = set()
+        for bs in (1, 2, 1, 2, 2, 1, 2, 2):
+            slots = rounds.draft(bs, rng)
+            rounds.finish_round(bs)
+            drafter.complete_round()
+            rows = drafter.prepare_decode_graph_token_layout(
+                rounds.decode_ctx(bs), actual_bs=bs, padded_bs=bs
+            )
+            verify_num = int(drafter.policy.verify_num.item())
+            if bs == 1:
+                uncapped.add(verify_num)
+                continue
+            assert verify_num <= 4
+            assert rows == 2 * 4
+            parents = rounds.verify_tree(slots)[:bs, NODES:]
+            assert (parents[:, 4:] == -1).all()
+            # The batch's verify history stays within the cap.
+            assert int(drafter.policy._hist[1].max()) <= 4
+        assert max(uncapped) > 4
+
+
+def _prefill_round(rounds: _Rounds, rng: random.Random, slots: list[int]) -> None:
+    bs = len(slots)
+    rounds.draft(bs, rng, slots=slots)
+    rounds.drafter.prepare_round_sampling([SamplingParams(temperature=0.0)] * bs)
+    rounds.drafter.finish_round(
+        replace(rounds.decode_ctx(bs), num_extends=bs), rounds.graph_bs(bs)
+    )
+    rounds.drafter.complete_round()
+
+
+@needs_host_chain
+@torch.inference_mode()
+@pytest.mark.parametrize("graphs", [False, True])
+def test_a_prefill_joining_a_capped_batch_drafts_at_its_cap(tmp_path, graphs) -> None:
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
+    )
+    with envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(
+        '{"step": 1024, "caps": {"2": [4]}}'
+    ):
+        rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+    if graphs:
+        rounds.capture((1, 2, 4, MAX_BS))
+    drafter = rounds.drafter
+    rng = random.Random(5)
+    uncapped = []
+    for _ in range(4):
+        batch = rounds.draft(2, rng, slots=[0, 1])
+        rounds.finish_round(2)
+        drafter.complete_round()
+        # One request joins two: a batch of three, capped at 4.
+        _prefill_round(rounds, rng, [2])
+        assert int(drafter.policy.verify_num.item()) <= 4
+        parents = rounds.verify_tree([2])[0, NODES:]
+        assert (parents[4:] == -1).all()
+        rounds.buffers.req_pool_indices_host = (*batch, 2)
+        rows = drafter.prepare_decode_graph_token_layout(
+            rounds.decode_ctx(3), actual_bs=3, padded_bs=3
+        )
+        assert rows == 3 * 4
+        # One request alone is uncapped again.
+        rounds.draft(1, rng, slots=[2])
+        rounds.finish_round(1)
+        drafter.complete_round()
+        uncapped.append(int(drafter.policy.verify_num.item()))
+    assert max(uncapped) > 4
+
+
+@needs_host_chain
+@torch.inference_mode()
+@pytest.mark.skipif(
+    not current_platform().is_amd,
+    reason="only a published verify_num (the Triton policy build, AMD) is capped",
+)
+def test_a_prefill_joining_a_long_batch_takes_its_context_cap(tmp_path) -> None:
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
+    )
+    with envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(
+        '{"step": 2048, "caps": {"2": [8, 4]}}'
+    ):
+        rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+    drafter, buffers = rounds.drafter, rounds.buffers
+    assert drafter.reads_mean_context_len
+    rng = random.Random(7)
+    for _ in range(3):
+        rounds.draft(2, rng, slots=[0, 1])
+        buffers.mean_context_len = 4000
+        rounds.finish_round(2)
+        drafter.complete_round()
+        # One request at 100 joins: three at (4000 * 2 + 100) // 3, bucket 1.
+        buffers.mean_context_len = 100
+        _prefill_round(rounds, rng, [2])
+        assert drafter._decode_ctx == 2700
+        state = drafter.policy._state
+        assert int(state[device_policy_module._VERIFY_CAP].item()) == 4
+        assert int(drafter.policy.verify_num.item()) <= 4
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_consecutive_prefills_take_the_cap_of_the_batch_they_all_join(
+    tmp_path,
+) -> None:
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
+    )
+    with envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(
+        '{"step": 1024, "caps": {"4": [4]}}'
+    ):
+        rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+    drafter = rounds.drafter
+    rng = random.Random(5)
+    for _ in range(4):
+        rounds.draft(2, rng, slots=[0, 1])
+        rounds.finish_round(2)
+        drafter.complete_round()
+        cap = drafter.policy._state[device_policy_module._VERIFY_CAP]
+        # Three requests read no row: uncapped (0).
+        _prefill_round(rounds, rng, [2])
+        assert int(cap.item()) == 0
+        _prefill_round(rounds, rng, [3])
+        assert int(cap.item()) == 4
+        assert int(drafter.policy.verify_num.item()) <= 4
+        parents = rounds.verify_tree([3])[0, NODES:]
+        assert (parents[4:] == -1).all()
+
+
 @torch.inference_mode()
 def test_device_chained_platforms_verify_the_full_window(tmp_path, monkeypatch) -> None:
     """With device-side graph launch one request also verifies the full
@@ -989,6 +1272,8 @@ def test_device_chained_platforms_verify_the_full_window(tmp_path, monkeypatch) 
         str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
     )
     drafter = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE).drafter
+    # Drop bind_tree's cached probe so the patched one is read.
+    del drafter._device_chain_available
     monkeypatch.setattr(
         drafter_module, "eagle_harness_device_chain_available", lambda: True
     )
@@ -1011,6 +1296,7 @@ def test_device_chain_probe_runs_once(tmp_path, monkeypatch) -> None:
         probes.append(None)
         return False
 
+    del drafter._device_chain_available  # bind_tree's probe
     monkeypatch.setattr(drafter_module, "eagle_harness_device_chain_available", probe)
     for _ in range(3):
         assert drafter.decode_graph_query_capacities(1) == (8, 16, NODES)
@@ -1117,16 +1403,24 @@ def test_device_chained_policies_publish_no_verify_num(tmp_path, monkeypatch) ->
 
 @torch.inference_mode()
 def test_a_narrower_verify_marks_its_rows_live_for_expert_load(tmp_path) -> None:
-    """With expert load recording, a narrower verify's MoE rows all count,
-    as the full window's do for one request; batches verify the full window
-    and never mark packed rows."""
     _write_cost_data(str(tmp_path))
     drafter = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE).drafter
-    mask = torch.zeros((NODES,), dtype=torch.bool, device="cuda")
+    mask = torch.zeros((4 * NODES,), dtype=torch.bool, device="cuda")
+    with pytest.raises(ValueError, match="do not hold"):
+        # No round laid out its verify width yet.
+        drafter.mark_packed_verify_rows(mask[:8], bs=1)
+    drafter._verify_query_width = 8
     drafter.mark_packed_verify_rows(mask[:8], bs=1)
     assert mask[:8].all() and not mask[8:].any()
-    with pytest.raises(ValueError, match="full window"):
-        drafter.mark_packed_verify_rows(mask[:16], bs=2)
+    # Three live requests in a four-request graph.
+    mask.fill_(True)
+    drafter.mark_packed_verify_rows(mask[:32], bs=3)
+    assert mask[:24].all() and not mask[24:32].any() and mask[32:].all()
+    drafter._verify_query_width = 16
+    drafter.mark_packed_verify_rows(mask[:64], bs=4)
+    assert mask[:64].all()
+    with pytest.raises(ValueError, match="do not hold"):
+        drafter.mark_packed_verify_rows(mask[:32], bs=3)
 
 
 def _target_logits_processor(
@@ -1174,10 +1468,10 @@ def _target_logits_processor(
         (1, False, True, (NODES,)),
     ],
 )
-def test_one_request_verifies_the_full_window_where_widths_cannot_narrow(
+def test_requests_verify_the_full_window_where_widths_cannot_narrow(
     tmp_path, attn_dp_size, vocab_sharded, dp_sampling, capacities
 ) -> None:
-    """One request keeps the full window under attention data parallelism
+    """Requests keep the full window under attention data parallelism
     (each rank would pick its width from its own round's ``verify_num``,
     while the globally padded graphs' collectives need one width on every
     rank) and for a target whose decode logits come as a vocabulary shard
@@ -1194,8 +1488,74 @@ def test_one_request_verifies_the_full_window_where_widths_cannot_narrow(
         vocab_sharded=vocab_sharded, dp_sampling=dp_sampling
     )
     drafter.wire_target(target)
+    # The drafter reads --dp-sampling from its config, before the executor sets it.
+    drafter.harness = replace(drafter.harness, dp_sampling=dp_sampling)
     assert drafter.decode_graph_query_capacities(1) == capacities
-    assert drafter.decode_graph_query_capacities(2) == (2 * NODES,)
+    # A batch narrows (width 4 too) or keeps the full window, as one request.
+    narrows = len(capacities) > 1
+    assert drafter.decode_graph_query_capacities(2) == tuple(
+        2 * c for c in ((4,) if narrows else ()) + capacities
+    )
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("source", ["run_dir", "env", "none", "env_device_chained"])
+def test_full_window_rounds_take_no_verify_width_table_but_an_explicit_one(
+    tmp_path, monkeypatch, caplog, source
+) -> None:
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
+    )
+    drafter = _rounds(str(tmp_path), late=None, forward_cycles=0, shape=_TREE).drafter
+    drafter.draft_model_runner.mapping = Mapping(rank=0, world_size=2, attn_dp_size=2)
+    explicit = source.startswith("env")
+    # Device chaining only where the case asks, in the drafter and the policy.
+    chained = source == "env_device_chained"
+    drafter._device_chain_available = chained
+    monkeypatch.setattr(
+        device_policy_module, "eagle_harness_device_chain_available", lambda: chained
+    )
+    assert drafter._verify_full_only()
+    spec = '{"step": 1024, "caps": {"2": [4]}}'
+    table = parse_w_table(spec)
+    if not explicit:
+        caps = VerifyCaps(table if source == "run_dir" else None, source)
+        monkeypatch.setattr(drafter_module, "resolve_verify_caps", lambda *key: caps)
+    with (
+        envs.TOKENSPEED_EAGLE_HARNESS_W_TABLE.override(spec)
+        if explicit
+        else nullcontext()
+    ), caplog.at_level(logging.INFO):
+        caplog.clear()
+        policy = drafter._make_policy(NODES, _TREE.k, _TREE.steps)
+    if source == "env":
+        assert drafter._verify_caps == VerifyCaps(table, "env")
+        assert "TOKENSPEED_EAGLE_HARNESS_W_TABLE caps the trees" in caplog.text
+    else:
+        assert drafter._verify_caps == VerifyCaps(None, "env" if explicit else source)
+        assert policy.verify_cap == [NODES] * (policy.max_bs + 1)
+        assert "caps the trees" not in caplog.text
+    if source == "env_device_chained":
+        assert "no verify width table (env)" in caplog.text
+    assert "no verify width table for this target" not in caplog.text
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_eager_batches_take_the_verify_width_cap(tmp_path, monkeypatch) -> None:
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
+    )
+    drafter = _rounds(str(tmp_path), late=None, forward_cycles=0, shape=_TREE).drafter
+    assert not drafter._verify_full_only()
+    table = parse_w_table('{"step": 1024, "caps": {"2": [4]}}')
+    caps = VerifyCaps(table, "run_dir")
+    monkeypatch.setattr(drafter_module, "resolve_verify_caps", lambda *key: caps)
+    # Graphs serve batches 1 to 4 (padded to 2 and 4); 5 and up run eagerly.
+    drafter.harness = replace(drafter.harness, decode_graph_floors=((2, 0), (4, 2)))
+    policy = drafter._make_policy(NODES, _TREE.k, _TREE.steps)
+    assert policy.verify_cap[1] == NODES
+    assert set(policy.verify_cap[2:]) == {4}
 
 
 @torch.inference_mode()
@@ -1211,6 +1571,7 @@ def test_a_narrower_verify_pads_its_outputs_to_the_window() -> None:
             next_token_logits=logits, next_token_ids=ids, hidden_states=hidden
         ),
         NODES,
+        num_requests=1,
     )
     for row, full in (
         (logits, padded.next_token_logits),
@@ -1226,6 +1587,7 @@ def test_a_narrower_verify_pads_its_outputs_to_the_window() -> None:
                 full_vocab_topk=torch.zeros((8, 4), device="cuda"),
             ),
             NODES,
+            num_requests=1,
         )
 
 
@@ -1263,17 +1625,18 @@ class _Target:
     by ``target_forward_outputs``) to fixed buffers the test reads after a
     replay. Logs the rows each captured width forwards."""
 
-    def __init__(self, rounds: _Rounds) -> None:
+    def __init__(self, rounds: _Rounds, bs: int = 1) -> None:
         generator = torch.Generator().manual_seed(0)
         self.drafter, self.buffers = rounds.drafter, rounds.buffers
         self.embed = torch.randn((VOCAB, HIDDEN), generator=generator).cuda()
         self.table = torch.randn((VOCAB, 128), generator=generator).cuda()
-        self.logits = torch.zeros((NODES, 128), device="cuda")
-        self.hidden = torch.zeros((NODES, HIDDEN), device="cuda")
+        self.logits = torch.zeros((bs * NODES, 128), device="cuda")
+        self.hidden = torch.zeros((bs * NODES, HIDDEN), device="cuda")
         self.forwarded: dict[int | None, int] = {}
 
     def __call__(self, *, bs: int, ctx: ForwardContext, sampling_info) -> tuple:
         with self.drafter.target_forward_context(ctx):
+            self.drafter.prepare_target_forward(ctx)
             rows = ctx.input_num_tokens
             self.forwarded[self.drafter._graph_query_tokens] = rows
             ids = self.buffers.input_ids_buf[:rows].long()
@@ -1282,8 +1645,9 @@ class _Target:
                 hidden_states=torch.tanh(self.embed[ids]),
             )
         output = self.drafter.target_forward_outputs(ctx, output)
-        self.logits.copy_(output.next_token_logits)
-        self.hidden.copy_(output.hidden_states)
+        window = output.next_token_logits.shape[0]
+        self.logits[:window].copy_(output.next_token_logits)
+        self.hidden[:window].copy_(output.hidden_states)
         tokens = output.next_token_logits.argmax(dim=-1).to(torch.int32)
         return (
             tokens,
@@ -1294,8 +1658,8 @@ class _Target:
         )
 
 
-def _runner(rounds: _Rounds, target: _Target) -> ForwardStepRunner:
-    """A real forward step runner of one-request decode graphs over
+def _runner(rounds: _Rounds, target: _Target, capture_bs: int = 1) -> ForwardStepRunner:
+    """A real forward step runner of ``capture_bs``-request decode graphs over
     ``rounds``' drafter, its target forward ``target``."""
     config = ModelExecutorConfig(
         max_req_pool_size=POOL,
@@ -1311,10 +1675,10 @@ def _runner(rounds: _Rounds, target: _Target) -> ForwardStepRunner:
         device="cuda",
         gpu_id=torch.cuda.current_device(),
         global_rank=0,
-        cudagraph_capture_sizes=[1],
+        cudagraph_capture_sizes=[capture_bs],
         disable_cuda_graph_padding=False,
         spec_topk=1,
-        max_cudagraph_capture_size=1,
+        max_cudagraph_capture_size=capture_bs,
         model_is_mrope=False,
         autotune_cache_key=None,
         prefill_only=False,
@@ -1347,6 +1711,36 @@ def _runner(rounds: _Rounds, target: _Target) -> ForwardStepRunner:
         config=config,
         drafter=rounds.drafter,
     )
+
+
+@torch.inference_mode()
+def test_a_narrower_verify_of_a_batch_pads_each_requests_rows() -> None:
+    bs, width = 3, 8
+    logits = torch.randn((bs * width, VOCAB), device="cuda")
+    ids = torch.arange(bs * width, device="cuda")
+    hidden = torch.randn((bs * width, HIDDEN), device="cuda", dtype=torch.bfloat16)
+    padded = pad_verify_rows(
+        LogitsProcessorOutput(
+            next_token_logits=logits, next_token_ids=ids, hidden_states=hidden
+        ),
+        bs * NODES,
+        num_requests=bs,
+    )
+    for row, full in (
+        (logits, padded.next_token_logits),
+        (ids, padded.next_token_ids),
+        (hidden, padded.hidden_states),
+    ):
+        assert full.shape == (bs * NODES, *row.shape[1:]) and full.dtype == row.dtype
+        full = full.view(bs, NODES, *row.shape[1:])
+        assert torch.equal(full[:, :width], row.view(bs, width, *row.shape[1:]))
+        assert not full[:, width:].any()
+    with pytest.raises(ValueError, match="do not split"):
+        pad_verify_rows(
+            LogitsProcessorOutput(next_token_logits=logits),
+            bs * NODES + 1,
+            num_requests=bs,
+        )
 
 
 @needs_host_chain
@@ -1420,6 +1814,294 @@ def test_a_narrow_decode_graph_forwards_the_full_graphs_rows_of_the_tree(
         assert torch.equal(tokens[:width], full_tokens[:width])
         assert not logits[width:].any() and not hidden[width:].any()
     assert widths == widths_taken
+
+
+def _decode(runner: ForwardStepRunner, rounds: _Rounds, bs: int) -> torch.Tensor:
+    empty = torch.zeros(0, dtype=torch.int32)
+    return runner(
+        bs,
+        rounds.decode_ctx(bs),
+        None,
+        extend_with_prefix=False,
+        extend_prefix_lens=empty,
+        extend_prefix_lens_cpu=empty,
+        extend_seq_lens=empty,
+        extend_seq_lens_cpu=empty,
+        extend_replay_lens_cpu=empty,
+        extend_prompt_lens_cpu=empty,
+        block_tables_cpu={},
+        settle=rounds.drafter.complete_round,
+        block_tables={},
+    )[0].clone()
+
+
+def _forward_full_window(target: _Target, rounds: _Rounds, bs: int) -> torch.Tensor:
+    drafter = rounds.drafter
+    drafter.set_decode_graph_query_extent(bs * NODES)
+    try:
+        return target(bs=bs, ctx=rounds.decode_ctx(bs), sampling_info=None)[0]
+    finally:
+        drafter.set_decode_graph_query_extent(None)
+
+
+def _assert_leading_rows(
+    target: _Target,
+    tokens: torch.Tensor,
+    full_forward: Callable[[], torch.Tensor],
+    bs: int,
+    width: int,
+) -> None:
+    logits = target.logits.clone().unflatten(0, (-1, NODES))
+    hidden = target.hidden.clone().unflatten(0, (-1, NODES))
+    full_tokens = full_forward().view(-1, NODES)
+    full_logits = target.logits.unflatten(0, (-1, NODES))
+    full_hidden = target.hidden.unflatten(0, (-1, NODES))
+    assert torch.equal(logits[:bs, :width], full_logits[:bs, :width])
+    assert torch.equal(hidden[:bs, :width], full_hidden[:bs, :width])
+    assert torch.equal(tokens.view(bs, NODES)[:, :width], full_tokens[:bs, :width])
+    assert not logits[:, width:].any() and not hidden[:, width:].any()
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_a_padded_batchs_narrow_decode_graph_forwards_each_requests_leading_rows(
+    tmp_path, monkeypatch
+) -> None:
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
+    )
+    rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+    drafter = rounds.drafter
+    bs, graph_bs = 3, 4
+    target = _Target(rounds, graph_bs)
+    runner = _runner(rounds, target, capture_bs=graph_bs)
+    monkeypatch.setattr(runner, "_capture_barrier", lambda: None)
+    monkeypatch.setattr(forward_step_module, "global_graph_memory_pool", None)
+    for plan in runner._cuda_graph_capture_plans(graph_bs):
+        runner.graphs[plan.graph_key] = runner._capture_one(
+            plan, observer=nullcontext()
+        )
+    graph_widths = verify_graph_widths(graph_bs, NODES, full_only=False)
+    assert set(runner.graphs) == {("default", graph_bs)} | {
+        (f"default:query{graph_bs * w}", graph_bs) for w in graph_widths[:-1]
+    }
+    rounds.ladder = (graph_bs,)
+    full = runner.graphs[("default", graph_bs)]
+
+    def replay_full() -> torch.Tensor:
+        full.graph.replay()
+        return full.outputs[0]
+
+    rng = random.Random(5)
+    widths = set()
+    for _ in range(12):
+        rounds.draft(bs, rng)
+        rounds.finish_round(bs)
+        rounds.buffers.input_ids_buf[: graph_bs * NODES] = torch.tensor(
+            [rng.randrange(VOCAB) for _ in range(graph_bs * NODES)],
+            dtype=torch.int32,
+        )
+        tokens = _decode(runner, rounds, bs)
+        assert runner.last_graph_bs == graph_bs
+        width = runner._decode_query_tokens // graph_bs
+        verify_num = int(drafter.policy.verify_num.item())
+        assert width == next(w for w in graph_widths if w >= verify_num)
+        widths.add(width)
+        _assert_leading_rows(target, tokens, replay_full, bs, width)
+    assert min(widths) < NODES
+
+
+@needs_host_chain
+@torch.inference_mode()
+@pytest.mark.parametrize("bs", [1, 4])
+def test_an_eager_decode_verifies_at_the_width_a_graph_would(tmp_path, bs) -> None:
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
+    )
+    rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+    drafter = rounds.drafter
+    target = _Target(rounds, bs)
+    runner = _runner(rounds, target)
+    # No decode graph serves the batch.
+    runner.max_capture_bs = 0
+    graph_widths = verify_graph_widths(bs, NODES, full_only=False)
+
+    def forward_full() -> torch.Tensor:
+        return _forward_full_window(target, rounds, bs)
+
+    rng = random.Random(5)
+    widths = set()
+    for _ in range(12):
+        rounds.draft(bs, rng)
+        rounds.finish_round(bs)
+        rounds.buffers.input_ids_buf[: bs * NODES] = torch.tensor(
+            [rng.randrange(VOCAB) for _ in range(bs * NODES)], dtype=torch.int32
+        )
+        target.forwarded.clear()
+        tokens = _decode(runner, rounds, bs)
+        verify_num = int(drafter.policy.verify_num.item())
+        width = next(w for w in graph_widths if w >= verify_num)
+        assert target.forwarded == {bs * width: bs * width}
+        # Held for the round's draft step, until the next forward.
+        assert drafter._graph_query_tokens == bs * width
+        widths.add(width)
+        _assert_leading_rows(target, tokens, forward_full, bs, width)
+        assert target.forwarded[bs * NODES] == bs * NODES
+    assert widths == {8, 16}
+
+
+@needs_host_chain
+@torch.inference_mode()
+@pytest.mark.parametrize(
+    "decodes",
+    [((1, 5, 8), (1, 11, 16)), ((2, 5, 8), (3, 5, 8))],
+    ids=["one_request_8_then_16_rows", "two_then_three_requests"],
+)
+def test_back_to_back_eager_decodes_each_verify_at_their_own_width(
+    tmp_path, monkeypatch, decodes
+) -> None:
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
+    )
+    rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+    drafter = rounds.drafter
+    target = _Target(rounds)
+    runner = _runner(rounds, target)
+    # No decode graph serves the batch.
+    runner.max_capture_bs = 0
+    rng = random.Random(5)
+    for bs, verify_num, width in decodes:
+        rounds.draft(bs, rng)
+        rounds.finish_round(bs)
+        rounds.buffers.input_ids_buf[: bs * NODES] = torch.tensor(
+            [rng.randrange(VOCAB) for _ in range(bs * NODES)], dtype=torch.int32
+        )
+        # The round's verify_num, as its finalize mirrors it to the host.
+        monkeypatch.setattr(drafter.policy, "verify_ready", lambda n=verify_num: n)
+        target.logits = torch.zeros((bs * NODES, 128), device="cuda")
+        target.hidden = torch.zeros((bs * NODES, HIDDEN), device="cuda")
+        target.forwarded.clear()
+        tokens = _decode(runner, rounds, bs)
+        assert target.forwarded == {bs * width: bs * width}
+
+    def forward_full() -> torch.Tensor:
+        return _forward_full_window(target, rounds, bs)
+
+    _assert_leading_rows(target, tokens, forward_full, bs, width)
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_an_eager_server_warms_each_narrower_verify_width_at_startup(
+    tmp_path, monkeypatch
+) -> None:
+    _write_cost_data(str(tmp_path))
+    rounds = _rounds(str(tmp_path), late=None, forward_cycles=0, shape=_TREE)
+    drafter = rounds.drafter
+    target = _Target(rounds, 2)
+    runner = _runner(rounds, target, capture_bs=2)
+    monkeypatch.setattr(runner, "_capture_barrier", lambda: None)
+    executor = SimpleNamespace(forward_step=runner, config=runner.config)
+    warmup, warmed = runner.warmup_decode_path, []
+
+    def logged_warmup(batch_sizes: tuple[int, ...], *, graph_phase: bool) -> None:
+        target.forwarded.clear()
+        warmup(batch_sizes, graph_phase=graph_phase)
+        warmed.append((batch_sizes, target.forwarded.copy(), is_warming_up()))
+
+    monkeypatch.setattr(runner, "warmup_decode_path", logged_warmup)
+    # One request's widths 8, 16; a batch's 4, 8, 16 (rows 8, 16, 32).
+    one_request = [((1,), {8: 8}, True), ((1,), {16: 16}, True)]
+    batch = [((2,), {8: 8}, True), ((2,), {16: 16}, True), ((2,), {32: 32}, True)]
+    ladders = [
+        # Two-request graphs: one request pads to one.
+        ([2], False, False, []),
+        # One-request graphs only: every batch decodes eagerly.
+        ([1], False, False, batch),
+        # No one-request graph, nor padding to one: one request decodes eagerly.
+        ([2], True, False, one_request),
+        # No decode graphs.
+        ([2], False, True, one_request + batch),
+    ]
+    for capture_bs, disable_padding, disable, expected in ladders:
+        runner.capture_bs, runner.max_capture_bs = capture_bs, max(capture_bs)
+        runner.disable_padding, runner.disable = disable_padding, disable
+        warmed.clear()
+        drafter.profile_startup(executor)
+        assert warmed == expected, (capture_bs, disable_padding, disable)
+        assert drafter._graph_query_tokens is None and not drafter._round_slots
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_a_narrower_verify_of_a_batch_forwards_each_requests_leading_rows(
+    tmp_path,
+) -> None:
+    _write_cost_data(str(tmp_path))
+    rounds = _rounds(str(tmp_path), late=None, forward_cycles=0, shape=_TREE)
+    drafter, buffers = rounds.drafter, rounds.buffers
+    bs, width = 3, 8
+    tree = drafter.tree_spec
+    mask = torch.randint(
+        -(2**62), 2**62, (MAX_BS * NODES,), device=tree.mask_buf.device
+    )
+    parent = torch.randint(
+        -1, NODES, (MAX_BS, NODES), dtype=torch.int32, device=tree.parent_buf.device
+    )
+    tree.mask_buf.copy_(mask)
+    tree.parent_buf.copy_(parent)
+    full = bs * NODES
+    device = buffers.input_ids_buf.device
+    ids = torch.randint(0, VOCAB, (full,), dtype=torch.int32, device=device)
+    positions = torch.randint(0, 1000, (full,), device=device)
+    buffers.input_ids_buf[:full].copy_(ids)
+    buffers.positions_buf[:full].copy_(positions)
+    buffers.mrope_positions_buf[:, :full].copy_(positions.expand(3, -1) + 7)
+    restored = (
+        buffers.input_ids_buf,
+        buffers.positions_buf,
+        buffers.mrope_positions_buf,
+        tree.mask_buf,
+        tree.parent_buf,
+    )
+    before = [t.clone() for t in restored]
+
+    def leading(t: torch.Tensor) -> torch.Tensor:
+        return t.view(*t.shape[:-1], bs, NODES)[..., :width].flatten(-2)
+
+    ctx = rounds.decode_ctx(bs)
+    drafter.set_decode_graph_query_extent(bs * width)
+    try:
+        with drafter.target_forward_context(ctx):
+            rows = bs * width
+            assert ctx.input_num_tokens == rows
+            assert torch.equal(buffers.input_ids_buf[:rows], leading(ids))
+            assert torch.equal(buffers.positions_buf[:rows], leading(positions))
+            assert torch.equal(
+                buffers.mrope_positions_buf[:, :rows],
+                leading(positions.expand(3, -1) + 7),
+            )
+            assert torch.equal(tree.mask_buf[:rows], leading(mask[:full]))
+            assert torch.equal(
+                tree.parent_buf.view(-1)[:rows], leading(parent.view(-1)[:full])
+            )
+            # An eager forward's override (build_positions_override's view).
+            override = buffers.mrope_positions_buf[:, :full]
+            assert torch.equal(
+                override[..., :rows], leading(positions.expand(3, -1) + 7)
+            )
+        hidden = torch.randn((bs * width, HIDDEN), device="cuda")
+        assert ctx.input_num_tokens == full
+        for buffer, saved in zip(restored, before):
+            assert torch.equal(buffer, saved)
+        out = drafter.target_forward_outputs(
+            ctx, LogitsProcessorOutput(next_token_logits=None, hidden_states=hidden)
+        )
+        padded = out.hidden_states.view(bs, NODES, HIDDEN)
+        assert torch.equal(padded[:, :width], hidden.view(bs, width, HIDDEN))
+        assert not padded[:, width:].any()
+    finally:
+        drafter.set_decode_graph_query_extent(None)
 
 
 # The confidence rule below 3 requests, then widths 5, 2 (depth 1 still runs) and the full 16.
@@ -1556,6 +2238,103 @@ def test_rank_0_logs_its_round_counts(tmp_path, caplog) -> None:
     assert stats.record(5, None, False) == (
         "EAGLE-Harness rounds 2: bs<=8 rule 1r/5q; bs<=512 prefill 1r/300q w3 1r/300q"
     )
+
+
+@torch.inference_mode()
+def test_acceptance_curves_turn_the_round_stats_on(tmp_path) -> None:
+    root = str(tmp_path)
+    _write_cost_data(root)
+    for interval, logged in ((0, 200), (3, 3)):
+        with (
+            envs.TOKENSPEED_EAGLE_HARNESS_ACCEPT_STATS.override(1),
+            envs.TOKENSPEED_EAGLE_HARNESS_ROUND_STATS.override(interval),
+        ):
+            rounds = _rounds(root, late=None, forward_cycles=0, shape=_TREE)
+        assert rounds.drafter._round_stats.interval == logged
+        assert (rounds.drafter._accept_stats is not None) == (
+            not eagle_harness_device_chain_available()
+        )
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_acceptance_curves_book_each_verify_at_the_width_it_forwarded(
+    tmp_path, monkeypatch
+) -> None:
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
+    )
+    rounds = _rounds(str(tmp_path), late=None, forward_cycles=0, shape=_TREE)
+    rounds.capture((1,))
+    drafter = rounds.drafter
+    booked_bs = booked_batch_sizes(drafter.policy.cost_batch_sizes, MAX_BS)
+    drafter._accept_stats = stats = AcceptStats(
+        NODES, booked_bs, MAX_BS, drafter.device
+    )
+    path = torch.full((MAX_BS * NODES,), -1, dtype=torch.int32, device="cuda")
+    path.view(MAX_BS, NODES)[:, :2] = torch.tensor([0, 1], dtype=torch.int32)
+    drafter._sampling_backend = SimpleNamespace(
+        accepted_path=lambda bs, n: path[: bs * n].view(bs, n)
+    )
+    rng = random.Random(3)
+
+    def round_(graph: bool) -> None:
+        rounds.draft(1, rng, slots=[0])
+        drafter.prepare_round_sampling([SamplingParams(temperature=0.0)])
+        drafter.finish_round(rounds.decode_ctx(1), 1 if graph else None)
+        drafter.complete_round()
+
+    # Two clean rounds settle the batch.
+    round_(graph=True)
+    round_(graph=True)
+    booked = []
+    for kind in ("graph", "graph", "single", "eager", "graph", "eager"):
+        if kind == "graph":
+            booked.append(_verify_width(rounds, 0))
+        elif kind == "single":
+            # A window at most the narrowest bucket: one full-window capacity.
+            with monkeypatch.context() as m:
+                m.setattr(
+                    drafter, "decode_graph_query_capacities", lambda bs: (bs * NODES,)
+                )
+                assert _verify_width(rounds, 0) == NODES
+            booked.append(NODES)
+        else:
+            booked.append(_eager_verify_width(rounds, 0))
+        round_(kind != "eager")
+    assert booked[1] < NODES and booked[3] < NODES
+    bucket = booked_bs[1]
+    # A round's time holds the verify before it: only same-width pairs book.
+    rounds_at = {}
+    for before, width in zip(booked, booked[1:]):
+        if width == before:
+            rounds_at[width] = rounds_at.get(width, 0) + 1
+    assert {(bucket, w) for w in booked} == set(stats._sums)
+    assert {key: t[0] for key, t in stats._times.items()} == {
+        (bucket, w): n for w, n in rounds_at.items()
+    }
+
+    def booked_rounds(mid_chunk: int | None) -> int:
+        before = sum(t[0] for t in stats._times.values())
+        with monkeypatch.context() as m:
+            # One full-window capacity: every round verifies at one width.
+            m.setattr(
+                drafter, "decode_graph_query_capacities", lambda bs: (bs * NODES,)
+            )
+            for i in range(5):
+                assert _verify_width(rounds, 0) == NODES
+                round_(graph=True)
+                if i == mid_chunk:
+                    # A prefill-only forward of mid-chunk extends opens no round.
+                    drafter.input_buffers.all_extends_mid_chunk = True
+                    drafter.finish_round(rounds.decode_ctx(1), None)
+                    drafter.input_buffers.all_extends_mid_chunk = False
+        return sum(t[0] for t in stats._times.values()) - before
+
+    booked_rounds(None)
+    assert booked_rounds(None) == 5
+    # Neither the interrupted round nor the next books its time.
+    assert booked_rounds(2) == 3
 
 
 if __name__ == "__main__":
