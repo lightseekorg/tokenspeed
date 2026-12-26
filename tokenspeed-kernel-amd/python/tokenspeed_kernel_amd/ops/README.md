@@ -3868,8 +3868,26 @@ in registers, convolves Q, K and V, projects the gates, replays up to 16
 accepted records from LDS and applies the gated output RMSNorm. It issues
 every load before the first store, the state last: CDNA retires loads and
 stores through one in-order counter, so the convolution and gate projection
-overlap the state load only with no store queued behind it. Other windows
-walk state panels. They batch gate projection and Q/K normalization for
+overlap the state load only with no store queued behind it. Below four
+requests, windows of four to eight tokens whose gate the kernel projects (with
+at most 32 accepted records to replay) run
+`gluon_kda_retained_verify_split_gfx950`: one four-wave program
+per value split of a request head, as many splits as keep each program on its
+own CU, at most eight. Every program convolves the window's Q and K and
+projects its gates, but convolves only its own value rows. It issues every load
+before computing: weights first, then one round trip of scalar request
+indices, then the state rows and every record a window can follow, then the
+projection rows. The loads use unmasked, clamped addresses and no branch
+precedes the last one, since a masked load under a uniform condition becomes a
+branch whose join waits for every load in flight and an early return lets the
+compiler sink loads to their first use. The records reach the state rows
+through LDS, and all stores follow the last token. The kernel keeps the panel
+kernel's lane order (`HEAD_LANES` selects the per-head kernel's instead), so
+its results match bit for bit. Its body is the device function
+`kda_retained_verify_split_program`, which a persistent launch may call for one
+(request, value split) item after another on a fixed set of workgroups with
+`WARPS` waves. Other windows walk state panels. They batch gate projection and
+Q/K normalization for
 windows of 4–16 tokens, and project the gate in the kernel up to 64 rows and
 from six tokens per request; a whole-head launch with an in-kernel gate also
 applies the output norm. One-token bounded-gate windows with no value split
