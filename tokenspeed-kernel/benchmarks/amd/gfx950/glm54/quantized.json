@@ -1,0 +1,87 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "glm54.layernorm.rmsnorm_fused_parallel_fp8/c16-decode",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "layernorm",
+        "mode": "rmsnorm_fused_parallel_fp8",
+        "parameters": {
+          "tokens": 40,
+          "q_cols": 2048,
+          "kv_cols": 512,
+          "row_stride": 2624,
+          "eps": 1e-05
+        },
+        "cold_cache": true,
+        "seed": 5450
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.quantization.silu_and_mul_fp8_group32_ue8m0/c16-decode",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "quantization",
+        "mode": "silu_and_mul_fp8_group32_ue8m0",
+        "parameters": {
+          "M": 40,
+          "K": 256
+        },
+        "cold_cache": true,
+        "seed": 5451
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.layernorm.rmsnorm_fused_parallel_fp8/c32-decode",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "layernorm",
+        "mode": "rmsnorm_fused_parallel_fp8",
+        "parameters": {
+          "tokens": 96,
+          "q_cols": 2048,
+          "kv_cols": 512,
+          "row_stride": 2624,
+          "eps": 1e-05
+        },
+        "cold_cache": true,
+        "seed": 5452
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "glm54.quantization.silu_and_mul_fp8_group32_ue8m0/c32-decode",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "quantization",
+        "mode": "silu_and_mul_fp8_group32_ue8m0",
+        "parameters": {
+          "M": 96,
+          "K": 256
+        },
+        "cold_cache": true,
+        "seed": 5453
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    }
+  ]
+}

@@ -18,16 +18,20 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""The generators of GLM-5.4's decode monokernels."""
+"""The GLM-5.4 rows of the gfx950 kernel benchmark."""
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 import torch
-from tokenspeed_kernel.benchmark.generators import glm_loop
+from tokenspeed_kernel.benchmark.ci import load_suite
+from tokenspeed_kernel.benchmark.generators import dsa, glm_loop
 from tokenspeed_kernel.benchmark.harness import BenchmarkCaseError, BenchmarkRequest
 from tokenspeed_kernel.platform import current_platform
 
+_SUITE = Path(__file__).parents[2] / "benchmarks" / "amd" / "gfx950.json"
 _VERIFY = {"batch": 1, "q_len_per_req": 4, "sequence_length": 4096}
 
 
@@ -77,3 +81,30 @@ def test_monokernel_cases_launch_their_kernel(mode, parameters) -> None:
     torch.cuda.synchronize()
 
     assert prepared.registration.name == f"gluon_{mode}_decode_gfx950"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+def test_glm54_prefill_topk_selects_within_each_history() -> None:
+    if not current_platform().is_amd:
+        pytest.skip("requires an AMD GPU")
+    parameters = next(
+        case.definition["parameters"]
+        for case in load_suite(_SUITE).cases
+        if case.id.startswith("glm54.attention.dsa_prefill_topk/")
+    )
+    request = BenchmarkRequest(
+        family="attention",
+        mode="dsa_prefill_topk",
+        parameters={**parameters, "rows": 8, "prefix_tokens": 4096},
+        solution=None,
+        registration=None,
+        cold_cache=True,
+        seed=11,
+    )
+    prepared = dsa.prepare_dsa_prefill_topk(request, current_platform())
+    slots, lens = prepared.invocation.invoke()
+
+    assert prepared.registration.name == "gluon_dsa_prefill_topk_flashinfer_gfx950"
+    assert lens.tolist() == [2048] * 8
+    for row, keys in enumerate(slots.tolist()):
+        assert len(set(keys)) == 2048 and 0 <= min(keys) and max(keys) < 4097 + row

@@ -825,7 +825,9 @@ def prepare_moe_apply(
     ``do_finalize`` false returns the unweighted per-route outputs for the
     caller to normalize and reduce, and ``prequantized_input`` true hands the
     kernel MXFP4 rows the producer already normalized and quantized, as Muse
-    Spark does. Omitting them benchmarks a finalized apply of BF16 input.
+    Spark does. ``defer_topk_reduce`` true returns the weighted route rows for
+    the caller to sum, as GLM-5.4 does for its fused all-reduce. Omitting them
+    benchmarks a finalized apply of BF16 input.
     """
 
     _validate_request_options(request)
@@ -908,10 +910,19 @@ def prepare_moe_apply(
     )
     do_finalize = parameters.get("do_finalize", True)
     prequantized_input = parameters.get("prequantized_input", False)
-    if type(do_finalize) is not bool or type(prequantized_input) is not bool:
+    defer_topk_reduce = parameters.get("defer_topk_reduce", False)
+    if any(
+        type(value) is not bool
+        for value in (do_finalize, prequantized_input, defer_topk_reduce)
+    ):
         raise BenchmarkCaseError(
             BenchmarkStatus.INVALID_CASE,
-            "MoE do_finalize and prequantized_input must be boolean",
+            "MoE do_finalize, prequantized_input and defer_topk_reduce must be boolean",
+        )
+    if defer_topk_reduce and not do_finalize:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            "MoE defer_topk_reduce returns weighted routes: do_finalize must be true",
         )
     if prequantized_input and weight_dtype_name != "mxfp4":
         raise BenchmarkCaseError(
@@ -968,6 +979,11 @@ def prepare_moe_apply(
             BenchmarkStatus.NOT_APPLICABLE,
             f"Selected registration {spec.name!r} cannot defer finalization",
         )
+    if defer_topk_reduce and not plan["supports_defer_topk_reduce"]:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.NOT_APPLICABLE,
+            f"Selected registration {spec.name!r} cannot leave top-k slot rows",
+        )
     if prequantized_input and not plan["supports_prequantized_input"]:
         raise BenchmarkCaseError(
             BenchmarkStatus.NOT_APPLICABLE,
@@ -1023,6 +1039,7 @@ def prepare_moe_apply(
             ),
             do_finalize=do_finalize,
             x_quantized=x_quantized,
+            defer_topk_reduce=defer_topk_reduce,
             routing_staged=False,
         )
 
@@ -1056,6 +1073,7 @@ def prepare_moe_apply(
             "normalize_topk_weights": normalize_topk_weights,
             "do_finalize": do_finalize,
             "prequantized_input": prequantized_input,
+            "defer_topk_reduce": defer_topk_reduce,
             "fp8_scale_block_shape": block_shape,
             "mxfp4_group_size": (
                 _MXFP4_GROUP_SIZE if weight_dtype_name == "mxfp4" else None

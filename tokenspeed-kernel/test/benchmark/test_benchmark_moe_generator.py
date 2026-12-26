@@ -980,6 +980,8 @@ def _muse_apply_request(**overrides: object) -> BenchmarkRequest:
     [
         ({"do_finalize": 0}, "boolean"),
         ({"prequantized_input": "yes"}, "boolean"),
+        ({"defer_topk_reduce": 1}, "boolean"),
+        ({"defer_topk_reduce": True}, "do_finalize must be true"),
         (
             {"weight_dtype": "unquant", "internal_activation_dtype": "input"},
             "prequantized input requires MXFP4",
@@ -1013,6 +1015,32 @@ def test_moe_apply_defers_finalize_over_prequantized_input() -> None:
     assert finalized.shape == (4, 4096)
     assert deferred.parameters["do_finalize"] is False
     assert deferred.parameters["prequantized_input"] is True
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+def test_moe_apply_leaves_weighted_route_rows_for_the_caller() -> None:
+    from tokenspeed_kernel.platform import current_platform
+
+    platform = current_platform()
+    if not platform.is_cdna4:
+        pytest.skip("deferred MXFP8 route rows require an AMD CDNA4 GPU")
+
+    request = _muse_apply_request(
+        model_profile="glm54_tp8",
+        hidden_size=6144,
+        intermediate_size=2048,
+        router_logits_dtype="bfloat16",
+        weight_dtype="fp8",
+        fp8_scale_block_shape=[1, 32],
+        internal_activation_dtype="input",
+        do_finalize=True,
+        prequantized_input=False,
+        defer_topk_reduce=True,
+    )
+    prepared = prepare_moe_apply(request, platform)
+
+    assert prepared.invocation.invoke().shape == (4 * 8, 6144)
+    assert prepared.parameters["defer_topk_reduce"] is True
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
