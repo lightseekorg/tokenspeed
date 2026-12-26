@@ -59,6 +59,10 @@ public:
     // probe counts past its hit (kv_tokens, closed_kv_tokens, so the
     // junction) may then be gone from the Device.
     PreparedPrefixKeys PreparePrefixKeys(std::span<const std::string> content_hashes) const;
+    // Check the full KV pages needed at this exact boundary, ignoring a
+    // displaced partial tail and its State. Window and sink ranges can
+    // differ at the adjacent page-aligned boundary.
+    bool CoversHistoryPages(const PrefixProbe& probe, std::int32_t boundary) const;
     PrefixProbe ProbePromptPrefix(const PromptPrefix& prompt) const;
     // Whether recorded or in-flight eviction stores would extend the visible
     // hit using ordinary matching rules. Never acquires unpublished blocks.

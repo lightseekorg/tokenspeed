@@ -551,6 +551,7 @@ private:
     PrefillOperation applyEventAndBuildOperation(Request* request, fsm::SchedulePrefillEvent event);
     DecodeOperation applyEventAndBuildOperation(Request* request, fsm::ScheduleDecodeEvent event);
 
+    bool repairLostDeviceCoverage(Request& request, const AdmissionMatch& match, std::int32_t hit_tokens);
     AdmissionMatch matchPrefixAtAdmission(Request* request);
     // The same probe, matching no further than max_probe_tokens.
     AdmissionMatch matchPrefixAtAdmission(Request* request, std::int32_t max_probe_tokens);

@@ -25,6 +25,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <set>
 #include <string>
@@ -47,6 +48,12 @@ namespace tokenspeed {
 // block's page id; and records an admission's pages on a plan as the plan
 // build does.
 struct SchedulerTestAccess {
+    static void ExhaustPeerLeases(Scheduler& scheduler) {
+        scheduler.next_peer_lease_ = std::numeric_limits<std::uint32_t>::max();
+    }
+    static void FreezePeerTarget(Scheduler& scheduler, const PeerLeaseId& lease) {
+        scheduler.peer_frozen_targets_.insert(lease);
+    }
     static void BackdateSubmission(Scheduler& scheduler, const std::string& id, std::int32_t seconds) {
         scheduler.findRequest(id)->submitted_at_ -= std::chrono::seconds(seconds);
     }

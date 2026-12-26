@@ -38,6 +38,7 @@
 #include <spdlog/spdlog.h>
 
 #include "cache/core/cache_types.h"
+#include "cache/prefix/prefix_hasher.h"
 #include "cache/tier/transfer.h"
 #include "core/profile_span.h"
 #include "fsm/forward_events.h"
@@ -764,6 +765,45 @@ bool Scheduler::tryAdmitFirstDecodeWithoutPromptEndPublication(ExecutionPlan& pl
     return true;
 }
 
+// An asynchronous Host landing skips Device-resident blocks, which may be
+// evicted before admission. Try once under a new lease. KV reach alone does
+// not imply that a full-page checkpoint or its sliding window survived.
+bool Scheduler::repairLostDeviceCoverage(Request& request, const AdmissionMatch& match, std::int32_t hit_tokens) {
+    auto& waiting = request.GetIf<fsm::Submitted>()->admission;
+    const auto& landed = waiting.peer_landing;
+    if (!landed || waiting.peer_repair_attempted || landed->cache_cleared || landed->ready_hold_expired ||
+        !waiting.storage_hold || !peer_host_landings_ || !waiting.storage_hold->lease.IssuedBy(*peer_host_landings_) ||
+        !peer_frozen_targets_.empty() || match.max_cacheable_tokens < landed->end_tokens ||
+        hit_tokens >= landed->end_tokens || landed->end_tokens - hit_tokens < config_.peer_config->min_fetch_tokens) {
+        return false;
+    }
+    const auto grain = coordinator_.PrefixGranularity();
+    const auto tail = landed->end_tokens % grain;
+    if (landed->has_tail && tail != 0) {
+        // Reservation can skip a Device KV tail or State checkpoint. While
+        // this exact boundary is still published, losing either part needs
+        // repair even when every full history page is present.
+        const auto pages = static_cast<std::size_t>(landed->end_tokens / grain);
+        const ContentHash prior = pages == 0 ? ContentHash{} : ContentHash{match.candidate_prefix_hashes[pages - 1]};
+        const auto hash = HashPrefixPage(request.TokenSlice(landed->end_tokens - tail, tail), prior);
+        if (coordinator_.Store().Boundaries().Tails().TailTokensOf(hash) != tail &&
+            coordinator_.Prober().CoversHistoryPages(match.probe, landed->end_tokens)) {
+            return false;
+        }
+    }
+
+    // Keep both holds until a lookup actually starts. A local hit or an
+    // exhausted lease space must allow this same plan to admit the request.
+    waiting.peer_repair_attempted = true;
+    waiting.peer_prepared = false;
+    preparePeer(request, /*planning_forward=*/true);
+    auto* looking = request.GetIf<fsm::PeerLooking>();
+    if (!looking) return false;
+    auto& admission = looking->admission;
+    admission.storage_hold = std::exchange(admission.storage_base_hold, std::nullopt);
+    return true;
+}
+
 Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan& plan, AdmissionFeedback& feedback,
                                                                   Request* request, std::int32_t remaining,
                                                                   std::int32_t decode_input_tokens,
@@ -790,6 +830,9 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
     // junction: the first chunk is cut there so its natural checkpoint lands
     // where the KV is already cached.
     const std::int32_t kv_tokens = std::max(match.probe.device.kv_tokens, match.probe.host.kv_tokens);
+    if (repairLostDeviceCoverage(*request, match, hit_tokens)) {
+        return FirstChunkOutcome{};
+    }
     std::int32_t junction_tokens = kv_tokens > hit_tokens ? kv_tokens : 0;
     _assert(junction_tokens == 0 || junction_tokens < request->PrefillSize(),
             "a junction lies inside the unmatched prompt");
