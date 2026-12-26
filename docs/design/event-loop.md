@@ -1414,6 +1414,12 @@ capture; it keeps both their addresses and their zeros across a release.
 Kernel packages' own per-stream caches (the AMD split-K partials and gfx950
 DSA top-k workspaces) join it through `add_state_region_setter`.
 
+The executor allocates persistent M-RoPE decode deltas in `executor_inputs`.
+The registered workspace region owns cached attention buffers, KV counters,
+GDN decode indices and cuBLASLt FP4 buffers, including those created after
+warmup. Both regions preserve addresses and contents across weights release
+and resume.
+
 The default generator's graph seed and offset join the CPU-backed region when
 registered, before CUDA capture begins. They keep their addresses and values
 across weights sleep/wake; the graph's private temporary buffers remain

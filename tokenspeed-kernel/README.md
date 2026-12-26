@@ -246,6 +246,11 @@ on the calling thread. Prepared plans can use `retain_for_capture` to keep
 allocations alive until that owner is released, including on devices without
 a CUDA/HIP workspace arena.
 
+Use `persistent_workspace_region()` when a kernel caches buffers across
+calls. The runtime registers the allocation context before warmup, so
+buffers created lazily also keep their contents and addresses over a
+memory release. Standalone callers use the ordinary allocator by default.
+
 Operators can prepare compilation variants during ordinary execution with
 `ops.tuning.kernel_warmup(enabled=True)` and `is_warming_up()`. FlashInfer
 profiling uses a separate `autotune` context.
