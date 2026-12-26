@@ -69,8 +69,10 @@ from tokenspeed_kernel.ops.communication._iris.muse_spark.moetail import (
     iris_fused_gemv_lamport_allgather_muse_moetail,
 )
 from tokenspeed_kernel.ops.communication._iris.muse_spark.routed_moe import (
+    _MUSE_ROUTED_TOPK,
     iris_fused_lamport_allreduce_routed_rmsnorm_sum,
     iris_fused_lamport_column_routed_rmsnorm_sum,
+    iris_fused_lamport_twoshot_routed_rmsnorm_sum,
     iris_fused_pull_oneshot_allreduce_routed_rmsnorm_sum,
     iris_fused_routed_rmsnorm_sum_lamport_allgather,
     iris_routed_rmsnorm_weighted_sum_write_through,
@@ -125,8 +127,14 @@ _MUSE_ENCODE_BLOCK = 4096
 # collectives): BF16 as produced, or INT8 codes with FP32 block-16 scales.
 MUSE_PAYLOADS = ("bf16", "int8-block16")
 _MUSE_ROW_GATHER_PROGRAMS = 128
-_MUSE_TOPK = 8
+_MUSE_TOPK = _MUSE_ROUTED_TOPK
 _MUSE_ROUTE_WIDTH = 4096
+# Dedicated TP4 routed two-shot mailbox bounds: 48 is the smallest 16-row-aligned
+# capacity above the one-shot Lamport cutoff (43 rows on the tested heap); 256
+# caps the 3-stage TP4 mailbox at 12 MiB and covers TP4 decode buckets through
+# 256 rows.
+_MUSE_ROUTED_TWOSHOT_MIN_CAPACITY_ROWS = 48
+_MUSE_ROUTED_TWOSHOT_MAX_ROWS = 256
 _MUSE_EXPERTS = 256
 _MUSE_INTERMEDIATE = 4096
 # In an 8-rank gather of an 8192-token prefill's intermediate, 48-64
@@ -194,6 +202,14 @@ class MuseIrisState:
     ``column_routed_rmsnorm_sum``) follows the MoE-input AG in place of the
     route or routed-sum RS. Both wait at entry for every peer, so they close
     the packet, and both keep their exit waits.
+
+    At TP4 (``_MUSE_OWNED_MIN_ROWS`` to ``_MUSE_ROUTED_TWOSHOT_MAX_ROWS`` rows,
+    ``rows % 4 == 0``, BF16 payload), the fused Lamport two-shot branch of
+    ``reduce_scatter_owned_routed_rmsnorm_sum`` has no entry wait, ignores
+    ``exit_wait``, and leaves no open producer source: every rank owns rows and
+    returns only after polling all three peers' data from this launch on the
+    same stream (including graph replay), which closes the preceding MoE-input
+    packet.
 
     The residual boundary writes the next layer's input rows straight into S
     (``acquire_owned_gather_source``) with write-through stores, so the row
@@ -285,7 +301,112 @@ class MuseIrisState:
                 MuseIrisState._twoshot_boundary_region_shape(twoshot_rows, world_size),
                 torch.bfloat16,
             )
+        routed_ts_rows = MuseIrisState._routed_twoshot_max_rows(
+            max_numel, world_size=world_size, enable_lamport=enable_lamport
+        )
+        if routed_ts_rows:
+            size += allocation_bytes(
+                MuseIrisState._routed_twoshot_region_shape(routed_ts_rows, world_size),
+                torch.bfloat16,
+            )
         return size
+
+    @staticmethod
+    def _routed_twoshot_max_rows(
+        max_numel: int, *, world_size: int, enable_lamport: bool
+    ) -> int:
+        """Most rows the fused TP4 routed Lamport two-shot serves, or 0."""
+        if not (current_platform().is_cdna4 and world_size == 4 and enable_lamport):
+            return 0
+        two_shot = ProducerAllReduce.lamport_two_shot_capacity(
+            max_numel, world_size=world_size, enable_lamport=enable_lamport
+        )
+        rows = min(
+            _MUSE_ROUTED_TWOSHOT_MAX_ROWS,
+            two_shot // _MUSE_ROUTE_WIDTH // world_size * world_size,
+        )
+        return rows if rows >= _MUSE_ROUTED_TWOSHOT_MIN_CAPACITY_ROWS else 0
+
+    def _routed_twoshot_serves(
+        self,
+        num_tokens: int,
+        topk: int,
+        width: int,
+        weight_offset: float,
+        row_stride: int,
+    ) -> bool:
+        """Whether the fused TP4 Lamport two-shot serves this routed-sum launch.
+
+        Requires ``weight_offset == 1.0`` (matching the one-shot Lamport kernel
+        so unused weight offsets do not add JIT specializations) and
+        ``row_stride % 8 == 0`` (the kernel's 16-byte BF16 vector alignment).
+        """
+        return (
+            self.world_size == 4
+            and self.routed_twoshot_region is not None
+            and self.routed_twoshot_epochs is not None
+            and self.routed_twoshot_peers is not None
+            and 0 < num_tokens <= self.routed_twoshot_max_rows
+            and num_tokens % self.world_size == 0
+            and topk == _MUSE_TOPK
+            and width == _MUSE_ROUTE_WIDTH
+            and weight_offset == 1.0
+            and row_stride % 8 == 0
+        )
+
+    def _launch_routed_twoshot(
+        self,
+        routes: torch.Tensor,
+        route_map: torch.Tensor,
+        route_weights: torch.Tensor,
+        norm_weight: torch.Tensor,
+        output: torch.Tensor,
+        num_tokens: int,
+        eps: float,
+        weight_offset: float,
+        *,
+        reduce_scatter_only: bool,
+        compile_only: bool,
+    ) -> None:
+        assert self.routed_twoshot_region is not None
+        assert self.routed_twoshot_epochs is not None
+        assert self.routed_twoshot_peers is not None
+        kernel = iris_fused_lamport_twoshot_routed_rmsnorm_sum
+        args = (
+            routes,
+            route_map,
+            route_weights,
+            norm_weight,
+            output,
+            self.routed_twoshot_region,
+            self.routed_twoshot_epochs,
+            self.routed_twoshot_peers,
+            num_tokens,
+            routes.stride(0),
+            eps,
+        )
+        options = dict(
+            RANK=self.all_reduce.rank_in_group,
+            WORLD_SIZE=self.world_size,
+            WIDTH=_MUSE_ROUTE_WIDTH,
+            MAX_SHARD_ROWS=self.routed_twoshot_max_rows // self.world_size,
+            WEIGHT_OFFSET=weight_offset,
+            REDUCE_SCATTER_ONLY=reduce_scatter_only,
+            PEER_SIGNAL_STORE_CACHE=self._arch.peer_signal_store,
+            WAIT_STORES=self._arch.wait_stores,
+            num_warps=8,
+        )
+        if compile_only:
+            kernel.warmup(*args, grid=(1,), **options)
+        else:
+            kernel[(num_tokens,)](*args, **options)
+
+    @staticmethod
+    def _routed_twoshot_region_shape(
+        max_rows: int, world_size: int
+    ) -> tuple[int, int, int, int]:
+        """Shape of the fused TP4 routed two-shot mailbox region."""
+        return (3, 2, world_size, max_rows // world_size * _MUSE_ROUTE_WIDTH)
 
     @staticmethod
     def _twoshot_boundary_max_rows(
@@ -667,6 +788,30 @@ class MuseIrisState:
             # [owner][row slot], row slot < max rows / world size.
             self.twoshot_boundary_finisher_epochs = torch.zeros(
                 self.world_size * (self.twoshot_boundary_max_rows // self.world_size),
+                dtype=torch.int32,
+                device=peers.device,
+            )
+        self.routed_twoshot_max_rows = self._routed_twoshot_max_rows(
+            capacity, world_size=self.world_size, enable_lamport=enable_lamport
+        )
+        self.routed_twoshot_region: torch.Tensor | None = None
+        self.routed_twoshot_peers: tuple[int, ...] | None = None
+        self.routed_twoshot_epochs: torch.Tensor | None = None
+        if self.routed_twoshot_max_rows:
+            self.routed_twoshot_region = peers.ctx.empty(
+                self._routed_twoshot_region_shape(
+                    self.routed_twoshot_max_rows, self.world_size
+                ),
+                dtype=torch.bfloat16,
+            )
+            self.routed_twoshot_region.view(torch.int32).fill_(-(2**31))
+            base = peers.addresses[peers.rank]
+            self.routed_twoshot_peers = tuple(
+                address + self.routed_twoshot_region.data_ptr() - base
+                for address in peers.addresses[: self.world_size]
+            )
+            self.routed_twoshot_epochs = torch.zeros(
+                self.routed_twoshot_max_rows,
                 dtype=torch.int32,
                 device=peers.device,
             )
@@ -1264,11 +1409,14 @@ class MuseIrisState:
         borrows pull scratch until the next producer or collective call.
         ``payload`` (MUSE_PAYLOADS) is the encoding peers pull. ``exit_wait``
         finishes peers' reads of the weighted sums before returning; without
-        it see "Owned-row exit waits".
+        it see "Owned-row exit waits". At TP4 (``_MUSE_OWNED_MIN_ROWS`` to
+        ``_MUSE_ROUTED_TWOSHOT_MAX_ROWS`` rows, ``rows % 4 == 0``, BF16
+        payload), the fused Lamport two-shot branch ignores ``exit_wait``,
+        closes the preceding MoE-input packet by polling all three peers' data
+        on the same stream, and leaves no open producer source.
         """
         if not (
-            num_tokens >= 192
-            and self.can_use_owned_rows(num_tokens)
+            self.can_use_owned_rows(num_tokens)
             and topk == 8
             and routes.ndim == 2
             and routes.shape[1] == 4096
@@ -1297,6 +1445,32 @@ class MuseIrisState:
             for value in (routes, route_map, route_weights, norm_weight)
         ), "expert inputs must not alias the owned routed-sum prefix"
         int8_block16 = self._int8_block16(payload)
+        if not int8_block16 and self._routed_twoshot_serves(
+            num_tokens, topk, norm_weight.shape[0], weight_offset, routes.stride(0)
+        ):
+            local_rows = num_tokens // self.world_size
+            output = self.all_reduce.producer_pull.scratch[
+                : local_rows * _MUSE_ROUTE_WIDTH
+            ].view(local_rows, _MUSE_ROUTE_WIDTH)
+            self._launch_routed_twoshot(
+                routes,
+                route_map,
+                route_weights,
+                norm_weight,
+                output,
+                num_tokens,
+                eps,
+                weight_offset,
+                reduce_scatter_only=True,
+                compile_only=False,
+            )
+            # Safe under single-stream execution (including graph replay):
+            # rows % 4 == 0 gives every rank at least one row, so each returns
+            # only after polling all three peers' data from this launch, closing
+            # the preceding MoE-input packet; the fused kernel reads no producer
+            # buffer, so no peer reads remain open on return.
+            self._record_peer_reads(output, True)
+            return output
         if not int8_block16:
             self._check_local_write(self.all_reduce.producer.data[: num_tokens * 4096])
         # With int8-block16 the sum writes the payload codes and scales itself
@@ -2736,6 +2910,9 @@ class MuseIrisState:
                     and self.reduction.lamport_epochs is not None
                     and num_tokens * width <= self.reduction.lamport_max_numel
                 )
+                or self._routed_twoshot_serves(
+                    num_tokens, topk, width, weight_offset, routes.stride(0)
+                )
             )
             and topk > 0
             and routes.ndim == 2
@@ -2761,7 +2938,12 @@ class MuseIrisState:
             and self.gather.output is not None
             and self.all_reduce.producer_pull.ready_flags is not None
             and num_tokens * width <= self.all_reduce.producer_direct_max_numel
-            and num_tokens <= self.all_reduce.producer_pull.ready_flags.shape[0]
+            and (
+                num_tokens <= self.all_reduce.producer_pull.ready_flags.shape[0]
+                or self._routed_twoshot_serves(
+                    num_tokens, topk, width, weight_offset, routes.stride(0)
+                )
+            )
         )
 
     def all_reduce_routed_rmsnorm_sum(
@@ -2786,6 +2968,26 @@ class MuseIrisState:
             weight_offset,
         ):
             raise RuntimeError("unsupported Iris routed-normalization collective")
+        if num_tokens > self.routed_lamport_max_rows and self._routed_twoshot_serves(
+            num_tokens, topk, norm_weight.shape[0], weight_offset, routes.stride(0)
+        ):
+            assert self.gather.output is not None
+            output = self.gather.output[: num_tokens * _MUSE_ROUTE_WIDTH].view(
+                num_tokens, _MUSE_ROUTE_WIDTH
+            )
+            self._launch_routed_twoshot(
+                routes,
+                route_map,
+                route_weights,
+                norm_weight,
+                output,
+                num_tokens,
+                eps,
+                weight_offset,
+                reduce_scatter_only=False,
+                compile_only=False,
+            )
+            return output
         if (
             topk == 8
             and norm_weight.shape[0] == 4096
@@ -2971,10 +3173,51 @@ class MuseIrisState:
         )
         return output
 
+    def _warmup_routed_twoshot(self) -> None:
+        """Compile both TP4 fused Lamport two-shot routed-sum variants at startup."""
+        if self.routed_twoshot_region is None:
+            return
+        device = self.all_reduce.device
+        routed_rows = self.routed_twoshot_max_rows
+        dummy_routes = torch.empty(
+            (routed_rows * _MUSE_TOPK, _MUSE_ROUTE_WIDTH),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        dummy_map = torch.empty(
+            (routed_rows * _MUSE_TOPK,), dtype=torch.int32, device=device
+        )
+        dummy_weights = torch.empty(
+            (routed_rows, _MUSE_TOPK), dtype=torch.float32, device=device
+        )
+        dummy_norm = torch.empty(
+            (_MUSE_ROUTE_WIDTH,), dtype=torch.bfloat16, device=device
+        )
+        for reduce_scatter_only in (False, True):
+            out_rows = (
+                routed_rows // self.world_size if reduce_scatter_only else routed_rows
+            )
+            self._launch_routed_twoshot(
+                dummy_routes,
+                dummy_map,
+                dummy_weights,
+                dummy_norm,
+                torch.empty(
+                    (out_rows, _MUSE_ROUTE_WIDTH), dtype=torch.bfloat16, device=device
+                ),
+                routed_rows,
+                1e-6,
+                1.0,
+                reduce_scatter_only=reduce_scatter_only,
+                compile_only=True,
+            )
+
     def warmup_reduce_outputs(self) -> None:
         """Compile the two-shot pull that ``reduce_outputs`` takes between
-        the Lamport two-shot and owned-row windows, without running it."""
+        the Lamport two-shot and owned-row windows, and any prepared TP4 fused
+        routed two-shot variants, without running them."""
         self.reduction.warmup_pull_two_shot(self.gather.output)
+        self._warmup_routed_twoshot()
 
     def warmup_reduce_scatter_routed_rmsnorm_sum_all_gather(
         self, norm_weight: torch.Tensor, eps: float, weight_offset: float

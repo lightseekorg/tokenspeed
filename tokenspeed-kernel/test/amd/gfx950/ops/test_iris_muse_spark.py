@@ -1168,6 +1168,60 @@ def test_routed_lamport_polling_codegen(rank):
     assert re.search(r"\.amdhsa_private_segment_fixed_size\s+0\b", assembly)
 
 
+@pytest.mark.parametrize("reduce_scatter_only", [False, True])
+def test_routed_lamport_twoshot_polling_codegen(reduce_scatter_only):
+    """Both mailbox waits of the TP4 two-shot reread system scope on a retry.
+
+    Compile without launching. The owner's wait rereads all three peers'
+    parts together; the other ranks' wait for the reduced row is one read a
+    lane, and exists only when the rows are gathered.
+    """
+    from tokenspeed_kernel.ops.communication._iris.all_reduce import iris_arch_policy
+    from tokenspeed_kernel.ops.communication._iris.muse_spark.routed_moe import (
+        iris_fused_lamport_twoshot_routed_rmsnorm_sum as fn,
+    )
+
+    policy = iris_arch_policy(ArchVersion(9, 5))
+    kernel = _compile_gfx950(
+        fn,
+        {
+            "routes": "*bf16",
+            "route_map": "*i32",
+            "route_weights": "*fp32",
+            "norm_weight": "*bf16",
+            "output": "*bf16",
+            "region": "*bf16",
+            "epochs": "*i32",
+            "regions": ("i64",) * 4,
+            "num_tokens": "i32",
+            "row_stride": "i32",
+            "eps": "fp32",
+        },
+        {
+            "RANK": 1,
+            "WORLD_SIZE": 4,
+            "WIDTH": 4096,
+            "MAX_SHARD_ROWS": 64,
+            "WEIGHT_OFFSET": 1.0,
+            "REDUCE_SCATTER_ONLY": reduce_scatter_only,
+            "PEER_SIGNAL_STORE_CACHE": policy.peer_signal_store,
+            "WAIT_STORES": policy.wait_stores,
+        },
+        num_warps=8,
+        unspecialized=("num_tokens", "row_stride", "eps"),
+    )
+    polls = [
+        cycle
+        for cycle in polling_cycles(kernel.asm["amdgcn"])
+        if any("_load" in line for line in cycle)
+        and not any("_store" in line for line in cycle)
+    ]
+    assert len(polls) == (1 if reduce_scatter_only else 2)
+    assert sum(_batched_peer_reads(cycle, 3) for cycle in polls) == 1
+    assert sum(_batched_peer_reads(cycle, 1) for cycle in polls) == len(polls) - 1
+    assert all(votes_with_subgroup_mask(cycle) for cycle in polls)
+
+
 def test_routed_pull_stores_reach_l2_before_release():
     """Every subgroup's routed sum reaches L2 before the readiness release.
 
@@ -2184,6 +2238,7 @@ def _muse_routed_lamport_worker(rank, world_size, device):
     )
     from tokenspeed_kernel.ops.communication._iris.muse_spark.routed_moe import (
         iris_fused_lamport_allreduce_routed_rmsnorm_sum,
+        iris_fused_lamport_twoshot_routed_rmsnorm_sum,
         iris_fused_pull_oneshot_allreduce_routed_rmsnorm_sum,
     )
     from tokenspeed_kernel.ops.moe._triton.routed_norm import (
@@ -2215,17 +2270,29 @@ def _muse_routed_lamport_worker(rank, world_size, device):
             num_warps=1,
         )
 
-    # The fused path ends at the one-shot mailbox capacity, or earlier where
-    # TP8's two-shot plus the separate routed norm is faster; above it the
-    # model normalizes locally and reduces through the generic policy.
+    # The fused one-shot path ends at the one-shot mailbox capacity; on TP4
+    # the fused Lamport two-shot extends coverage for multiples of 4 up to 256.
     max_rows = state.routed_lamport_max_rows
-    # This heap prepares the two-shot on 8 ranks only; pin the policy value.
     assert max_rows == (32 if world_size == 8 else 43)
-    probe = torch.zeros((max_rows + 1) * 8, 4096, dtype=torch.bfloat16, device=device)
-    probe_map = torch.zeros((max_rows + 1) * 8, dtype=torch.int32, device=device)
-    probe_weights = torch.zeros(max_rows + 1, 8, device=device)
+    probe_max = 260 if world_size == 4 else max_rows + 1
+    probe = torch.zeros(probe_max * 8, 4096, dtype=torch.bfloat16, device=device)
+    probe_map = torch.zeros(probe_max * 8, dtype=torch.int32, device=device)
+    probe_weights = torch.zeros(probe_max, 8, device=device)
     probe_norm = torch.zeros(4096, dtype=torch.bfloat16, device=device)
-    for count, eligible in ((max_rows, True), (max_rows + 1, False)):
+    if world_size == 4:
+        eligibility = (
+            (max_rows, True),
+            (44, True),
+            (45, False),
+            (48, True),
+            (49, False),
+            (256, True),
+            (257, False),
+            (260, False),
+        )
+    else:
+        eligibility = ((max_rows, True), (max_rows + 1, False))
+    for count, eligible in eligibility:
         assert (
             state.can_all_reduce_routed_rmsnorm_sum(
                 probe[: count * 8],
@@ -2237,7 +2304,7 @@ def _muse_routed_lamport_worker(rank, world_size, device):
                 1.0,
             )
             == eligible
-        )
+        ), (world_size, count, eligible)
 
     state.all_reduce.producer_pull.ready_flags.fill_(-4)
     state.all_reduce.peers.ctx.device_barrier()
@@ -2346,6 +2413,199 @@ def _muse_routed_lamport_worker(rank, world_size, device):
                 reference[0] = 0.0
                 torch.testing.assert_close(output, reference, rtol=0, atol=0)
         dist.barrier()
+
+    if world_size == 4:
+        # Boundary fallbacks of the TP4 routed two-shot predicate:
+        # - 260 rows exceeds the 256-row cap -> falls back to unfused path.
+        # - routes.stride(0) % 8 != 0 -> rejected by can_all_reduce_routed_rmsnorm_sum.
+        for bad_rows, stride in ((260, 4096), (48, 4097)):
+            bad_routes = torch.empty(
+                (bad_rows * 8, stride), dtype=torch.bfloat16, device=device
+            )[:, :4096]
+            bad_map = torch.zeros(bad_rows * 8, dtype=torch.int32, device=device)
+            bad_w = torch.ones((bad_rows, 8), dtype=torch.float32, device=device)
+            bad_norm = torch.ones(4096, dtype=torch.bfloat16, device=device)
+            assert not state.can_all_reduce_routed_rmsnorm_sum(
+                bad_routes, bad_map, bad_rows, 8, bad_w, bad_norm, 1.0
+            )
+            assert not state._routed_twoshot_serves(
+                bad_rows, 8, 4096, 1.0, bad_routes.stride(0)
+            )
+
+        # Startup warmup_reduce_outputs() compiles both REDUCE_SCATTER_ONLY variants.
+        state.warmup_reduce_outputs()
+
+        # Regression: real TP4 decode layer order with exit_wait=False:
+        # gather_owned_moe_inputs(exit_wait=False) ->
+        # reduce_scatter_owned_routed_rmsnorm_sum(payload="bf16", exit_wait=False) ->
+        # acquire_owned_post_expert_output(rows, 8192)
+        # Must close the MoE packet and allow post-expert producer reuse at 192 & 256.
+        for reg_rows in (192, 256):
+            local_reg = reg_rows // world_size
+            x_in = torch.randn((local_reg, 4096), dtype=torch.bfloat16, device=device)
+            ids_in = torch.zeros((local_reg, 8), dtype=torch.int32, device=device)
+            w_in = torch.full((local_reg, 8), 0.125, dtype=torch.float32, device=device)
+            state.gather_owned_moe_inputs(
+                x_in, ids_in, w_in, reg_rows, local_reg, exit_wait=False
+            )
+            reg_routes = torch.randn(
+                (reg_rows * 8, 4096), dtype=torch.bfloat16, device=device
+            )
+            reg_map = torch.arange(reg_rows * 8, dtype=torch.int32, device=device)
+            reg_w = torch.full((reg_rows, 8), 0.125, dtype=torch.float32, device=device)
+            reg_norm = torch.ones(4096, dtype=torch.bfloat16, device=device)
+            with assert_no_triton_compile(
+                iris_fused_lamport_twoshot_routed_rmsnorm_sum
+            ):
+                reduced_reg = state.reduce_scatter_owned_routed_rmsnorm_sum(
+                    reg_routes,
+                    reg_map,
+                    reg_rows,
+                    8,
+                    reg_w,
+                    reg_norm,
+                    1e-5,
+                    1.0,
+                    payload="bf16",
+                    exit_wait=False,
+                )
+            assert reduced_reg is not None and reduced_reg.shape == (local_reg, 4096)
+            post_buf = state.acquire_owned_post_expert_output(reg_rows, 8192)
+            assert post_buf.shape == (local_reg, 8192)
+            torch.cuda.synchronize()
+            dist.barrier()
+
+        # TP4 fused Lamport two-shot all-reduce (44..256) and phase-1 owned
+        # reduce-scatter (192..256) with CUDA-graph replay, sleep skew,
+        # no-recompile check, and dynamic row-count switching.
+        for idx, (rows, owned_rs) in enumerate(
+            (
+                (44, False),
+                (48, False),
+                (72, False),
+                (168, False),
+                (192, False),
+                (192, True),
+                (240, True),
+                (256, True),
+            )
+        ):
+            torch.manual_seed(2300 + idx * 300 + rows)
+            values = torch.randn(rows * 8, 4096, device=device).bfloat16()
+            routes = torch.empty_like(values)
+            mapping = torch.empty(rows * 8, dtype=torch.int32, device=device)
+            weights = torch.rand(rows, 8, device=device)
+            weights /= weights.sum(-1, keepdim=True)
+            norm = torch.randn(4096, device=device).bfloat16() * 0.1
+            indices = torch.arange(rows * 8, dtype=torch.int32, device=device)
+            shard = rows // world_size
+
+            def update_ts(phase):
+                owner = (indices + phase) % (
+                    world_size - 1 if phase == 3 else world_size
+                )
+                mapping.copy_(torch.where(owner == rank, indices, -1))
+                routes.copy_(
+                    torch.where(
+                        (owner == rank)[:, None], values * (phase + 1), torch.nan
+                    )
+                )
+
+            def run_ts():
+                if rank == 0:
+                    torch.cuda._sleep(20000)
+                if owned_rs:
+                    actual = state.reduce_scatter_owned_routed_rmsnorm_sum(
+                        routes,
+                        mapping,
+                        rows,
+                        8,
+                        weights,
+                        norm,
+                        1e-5,
+                        1.0,
+                        payload="bf16",
+                        exit_wait=False,
+                    ).clone()
+                else:
+                    actual = state.all_reduce_routed_rmsnorm_sum(
+                        routes, mapping, rows, 8, weights, norm, 1e-5, 1.0
+                    ).clone()
+                local = state.all_reduce.producer.data[: rows * 4096].view(rows, 4096)
+                _launch_routed_input_scale_sum(
+                    routes,
+                    mapping,
+                    row_stride=routes.stride(0),
+                    route_weights=weights,
+                    norm_weight=norm,
+                    output=local,
+                    num_tokens=rows,
+                    topk=8,
+                    eps=1e-5,
+                    weight_offset=1.0,
+                    block=4096,
+                    single_pass=False,
+                    enable_pdl=False,
+                )
+                expected_full = state.reduction.run(
+                    local,
+                    state.gather.output[: rows * 4096].view(rows, 4096),
+                    rows * 4096,
+                ).clone()
+                expected = (
+                    expected_full[rank * shard : (rank + 1) * shard]
+                    if owned_rs
+                    else expected_full
+                )
+                return actual, expected
+
+            update_ts(0)
+            with assert_no_triton_compile(
+                iris_fused_lamport_twoshot_routed_rmsnorm_sum
+            ):
+                run_ts()
+            torch.cuda.synchronize()
+            dist.barrier()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                actual, expected = run_ts()
+            for phase in range(4):
+                update_ts(phase)
+                if rank == phase % world_size:
+                    torch.cuda._sleep(20000)
+                graph.replay()
+                torch.cuda.synchronize()
+                assert bool(torch.isfinite(actual).all())
+                torch.testing.assert_close(
+                    actual.view(torch.int16), expected.view(torch.int16), rtol=0, atol=0
+                )
+            dist.barrier()
+
+
+def _muse_routed_lamport_small_heap_worker(rank, world_size, device):
+    """Verify warmup_reduce_outputs() warms the TP4 routed two-shot on a small
+    heap (max_rows=256) where can_skip_owned_exit_waits(192) is False."""
+    from tokenspeed_kernel.ops.communication._iris.muse_spark.routed_moe import (
+        iris_fused_lamport_twoshot_routed_rmsnorm_sum,
+    )
+    from utils import assert_no_triton_compile
+
+    small_state = _muse_state(rank, device, 256, True)
+    assert not small_state.can_skip_owned_exit_waits(192)
+    assert small_state.routed_twoshot_max_rows == 256
+    small_state.warmup_reduce_outputs()
+    warm_rows = 48
+    w_routes = torch.randn((warm_rows * 8, 4096), dtype=torch.bfloat16, device=device)
+    w_map = torch.arange(warm_rows * 8, dtype=torch.int32, device=device)
+    w_weights = torch.full((warm_rows, 8), 0.125, dtype=torch.float32, device=device)
+    w_norm = torch.ones(4096, dtype=torch.bfloat16, device=device)
+    with assert_no_triton_compile(iris_fused_lamport_twoshot_routed_rmsnorm_sum):
+        w_out = small_state.all_reduce_routed_rmsnorm_sum(
+            w_routes, w_map, warm_rows, 8, w_weights, w_norm, 1e-5, 1.0
+        )
+    assert w_out.shape == (warm_rows, 4096)
+    torch.cuda.synchronize()
+    dist.barrier()
 
 
 def _muse_moetail_reference(x, weight, stream, post, alpha, beta, pre):
@@ -4383,11 +4643,17 @@ _MUSE_REPLAY_CHECKS = (
     pytest.param(
         _muse_intermediate_exchange_worker, "nccl", id="intermediate_exchange"
     ),
+    pytest.param(
+        _muse_routed_lamport_small_heap_worker,
+        "nccl",
+        id="routed_lamport_small_heap",
+    ),
 )
 # At TP4 these checks only build the state, as every other TP4 check does: the
 # route scatter returns, and the sliding tail's one TP4 assertion (no tail
 # region) does not depend on its first epoch.
 _MUSE_TP8_ONLY_CHECKS = {"tp_route_scatter", "sliding_attention_tail_epoch_wrap"}
+_MUSE_TP4_ONLY_CHECKS = {"routed_lamport_small_heap"}
 
 
 @pytest.mark.parametrize(
@@ -4396,7 +4662,8 @@ _MUSE_TP8_ONLY_CHECKS = {"tp_route_scatter", "sliding_attention_tail_epoch_wrap"
         pytest.param(world_size, *case.values, id=f"{world_size}-{case.id}")
         for world_size in (4, 8)
         for case in _MUSE_REPLAY_CHECKS
-        if world_size == 8 or case.id not in _MUSE_TP8_ONLY_CHECKS
+        if (world_size == 8 or case.id not in _MUSE_TP8_ONLY_CHECKS)
+        and (world_size == 4 or case.id not in _MUSE_TP4_ONLY_CHECKS)
     ],
 )
 def test_muse_collective_replay(check, backend, world_size):

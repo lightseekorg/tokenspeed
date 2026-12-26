@@ -35,7 +35,14 @@ from tokenspeed_kernel.ops.communication._iris.all_reduce import (
     _iris_sync_peers,
     _iris_wait_lamport_peers,
     _iris_wait_lamport_slots,
+    iris_lamport_twoshot_ag_push,
+    iris_lamport_twoshot_clear_phase,
+    iris_lamport_twoshot_rs_wait_reduce,
 )
+
+_MUSE_ROUTED_TOPK = 8
+_MUSE_ROUTED_TOPK_GL = gl.constexpr(_MUSE_ROUTED_TOPK)
+_LAMPORT_EMPTY_WORD = gl.constexpr(0x80000000)
 
 
 @gluon.jit
@@ -262,6 +269,189 @@ def iris_fused_lamport_allreduce_routed_rmsnorm_sum(
     # Finish resetting the mailbox before advancing this tile's epoch.
     WAIT_STORES()
     gl.store(epochs + program, ((stage + 1) % 3).to(gl.int32))
+
+
+@gluon.jit(do_not_specialize=["row_stride", "num_tokens", "eps"])
+def iris_fused_lamport_twoshot_routed_rmsnorm_sum(
+    routes,
+    route_map,
+    route_weights,
+    norm_weight,
+    output,
+    region,
+    epochs,
+    regions,
+    num_tokens,
+    row_stride,
+    eps,
+    RANK: gl.constexpr,
+    WORLD_SIZE: gl.constexpr,
+    WIDTH: gl.constexpr,
+    MAX_SHARD_ROWS: gl.constexpr,
+    WEIGHT_OFFSET: gl.constexpr,
+    REDUCE_SCATTER_ONLY: gl.constexpr,
+    PEER_SIGNAL_STORE_CACHE: gl.constexpr,
+    WAIT_STORES: gl.constexpr,
+):
+    """Normalize local routes and reduce across TP4 in one fused Lamport launch.
+
+    Launch one eight-subgroup program per token (``WIDTH == 4096`` covered as
+    8 subgroups x 64 lanes x 8 BF16; ``num_tokens`` divisible by
+    ``WORLD_SIZE == 4``, ``topk == _MUSE_ROUTED_TOPK``). Each program
+    normalizes and sums its local routes in the same FP32 order as
+    ``iris_routed_rmsnorm_weighted_sum_write_through``, then runs a Lamport
+    two-shot over ``region`` (``[3, 2, 4, MAX_SHARD_ROWS * WIDTH]`` BF16,
+    empty word ``_LAMPORT_EMPTY_WORD``). Epochs are keyed by
+    ``(owner, local_row)`` so changing ``num_tokens`` between launches keeps
+    every rank's stage in lockstep. With ``REDUCE_SCATTER_ONLY=True``, only
+    each rank's owned rows are written to ``output`` (``[num_tokens // 4,
+    WIDTH]``) and phase 2 is skipped. Addition order is ``(r0 + r1) + (r2 +
+    r3)``, matching the TP4 two-shot all-reduce and pull reduce-scatter bit
+    for bit.
+    """
+    gl.static_assert(WIDTH == 4096)
+    gl.static_assert(WORLD_SIZE == 4)
+    gl.static_assert(gl.num_warps() == 8)
+
+    PACK_WIDTH: gl.constexpr = 8
+    PACKS: gl.constexpr = WIDTH // PACK_WIDTH
+    WORDS_PER_ROW: gl.constexpr = WIDTH // 2
+    WORD_PACK_WIDTH: gl.constexpr = PACK_WIDTH // 2
+    MAX_SHARD_ELEMENTS: gl.constexpr = MAX_SHARD_ROWS * WIDTH
+    token = gl.program_id(0)
+    local_rows = num_tokens // WORLD_SIZE
+    owner = token // local_rows
+    local_row = token % local_rows
+    epoch_index = owner * MAX_SHARD_ROWS + local_row
+    stage = gl.load(epochs + epoch_index).to(gl.uint32).to(gl.int64) % 3
+
+    layout: gl.constexpr = gl.BlockedLayout([PACK_WIDTH], [64], [8], [0])
+    columns = gl.arange(0, WIDTH, layout=layout)
+    weight = gl.load(norm_weight + columns).to(gl.float32)
+    weight = (weight + WEIGHT_OFFSET).to(gl.bfloat16).to(gl.float32)
+    combined = gl.zeros((WIDTH,), gl.float32, layout=layout)
+    for slot in gl.static_range(_MUSE_ROUTED_TOPK_GL):
+        route = token * _MUSE_ROUTED_TOPK_GL + slot
+        source_row = gl.load(route_map + route)
+        if source_row >= 0:
+            offset = source_row.to(gl.int64) * gl.multiple_of(row_stride, 8)
+            values = gl.load(routes + offset + columns).to(gl.float32)
+            values *= weight
+            variance = gl.sum(values * values, 0) / WIDTH
+            inverse = gl.rsqrt(variance + eps)
+            route_weight = gl.load(route_weights + route).to(gl.float32)
+            combined = gl.fma(values * inverse, route_weight, combined)
+
+    local_bf16 = _iris_sanitize_lamport_bf16(combined.to(gl.bfloat16))
+    row_offsets = local_row * WIDTH + columns
+    rs_base = stage * (2 * WORLD_SIZE * MAX_SHARD_ELEMENTS)
+    ag_base = rs_base + (WORLD_SIZE * MAX_SHARD_ELEMENTS)
+
+    if owner != RANK:
+        owner_addr = _iris_group_heap_base(owner, regions)
+        owner_ptr = gl.multiple_of(owner_addr.to(gl.pointer_type(gl.bfloat16)), 16)
+        gl.amd.cdna4.buffer_store(
+            local_bf16,
+            owner_ptr + rs_base + RANK * MAX_SHARD_ELEMENTS,
+            row_offsets,
+            cache=PEER_SIGNAL_STORE_CACHE,
+        )
+        if not REDUCE_SCATTER_ONLY:
+            u32_layout: gl.constexpr = gl.BlockedLayout(
+                [1, WORD_PACK_WIDTH], [64, 1], [8, 1], [0, 1]
+            )
+            u32_pack = gl.arange(0, PACKS, layout=gl.SliceLayout(1, u32_layout))
+            u32_elem = gl.arange(
+                0, WORD_PACK_WIDTH, layout=gl.SliceLayout(0, u32_layout)
+            )
+            u32_offsets = (
+                local_row * WORDS_PER_ROW
+                + u32_pack[:, None] * WORD_PACK_WIDTH
+                + u32_elem[None, :]
+            )
+            region_u32 = gl.multiple_of(
+                region.to(gl.pointer_type(gl.uint32), bitcast=True), 16
+            )
+            out_u32 = output.to(gl.pointer_type(gl.uint32))
+            sent_u32 = gl.full(
+                [PACKS, WORD_PACK_WIDTH],
+                _LAMPORT_EMPTY_WORD,
+                gl.uint32,
+                layout=u32_layout,
+            )
+            ag_u32_ptr = region_u32 + (ag_base + owner * MAX_SHARD_ELEMENTS) // 2
+            word = gl.amd.cdna4.buffer_load(ag_u32_ptr, u32_offsets, cache=".cv")
+            waiting = _iris_subgroup_any(
+                gl.max((word == _LAMPORT_EMPTY_WORD).to(gl.int32), axis=1)
+            )
+            while waiting:
+                word = gl.amd.cdna4.buffer_load(ag_u32_ptr, u32_offsets, cache=".cv")
+                waiting = _iris_subgroup_any(
+                    gl.max((word == _LAMPORT_EMPTY_WORD).to(gl.int32), axis=1)
+                )
+            gl.amd.cdna4.buffer_store(
+                word,
+                out_u32,
+                token * WORDS_PER_ROW
+                + u32_pack[:, None] * WORD_PACK_WIDTH
+                + u32_elem[None, :],
+            )
+            gl.amd.cdna4.buffer_store(sent_u32, ag_u32_ptr, u32_offsets, cache=".wt")
+    else:
+        pack_layout: gl.constexpr = gl.BlockedLayout(
+            [1, PACK_WIDTH], [64, 1], [8, 1], [0, 1]
+        )
+        pack = gl.arange(0, PACKS, layout=gl.SliceLayout(1, pack_layout))
+        elem = gl.arange(0, PACK_WIDTH, layout=gl.SliceLayout(0, pack_layout))
+        pack_offsets = local_row * WIDTH + pack[:, None] * PACK_WIDTH + elem[None, :]
+        pack_valid = gl.full([PACKS], True, gl.int1, gl.SliceLayout(1, pack_layout))
+        local_2d = gl.convert_layout(
+            gl.reshape(local_bf16, [PACKS, PACK_WIDTH]), pack_layout
+        )
+        reduced = iris_lamport_twoshot_rs_wait_reduce(
+            region,
+            stage,
+            local_2d,
+            pack_offsets,
+            pack_valid,
+            RANK,
+            WORLD_SIZE,
+            MAX_SHARD_ELEMENTS,
+            pack_layout,
+        )
+        if REDUCE_SCATTER_ONLY:
+            gl.amd.cdna4.buffer_store(reduced, output, pack_offsets)
+        else:
+            iris_lamport_twoshot_ag_push(
+                reduced,
+                regions,
+                stage,
+                pack_offsets,
+                None,
+                token,
+                RANK,
+                WORLD_SIZE,
+                MAX_SHARD_ELEMENTS,
+                PEER_SIGNAL_STORE_CACHE,
+            )
+            gl.amd.cdna4.buffer_store(
+                reduced,
+                output,
+                token * WIDTH + pack[:, None] * PACK_WIDTH + elem[None, :],
+            )
+        iris_lamport_twoshot_clear_phase(
+            region,
+            stage,
+            pack_offsets,
+            0,
+            RANK,
+            WORLD_SIZE,
+            MAX_SHARD_ELEMENTS,
+        )
+
+    WAIT_STORES()
+    gl.barrier()
+    gl.store(epochs + epoch_index, ((stage + 1) % 3).to(gl.int32))
 
 
 @gluon.jit(do_not_specialize=["row_stride"])
