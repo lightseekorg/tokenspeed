@@ -655,14 +655,14 @@ __global__ void radix_kernel(const T* in,
                                                select_min,
                                                pass,
                                                early_stop);
-    __threadfence();
-    // Wait for every writer's fence before thread 0 publishes block completion.
-    // A threadfence alone does not wait for the other warps' histogram updates.
+    // Join CTA writers first so thread 0's GPU acq_rel increment releases all
+    // warp writes and acquires peer updates before __syncthreads_or fans out.
     __syncthreads();
 
     bool isLastBlock = false;
     if (threadIdx.x == 0) {
-        unsigned int finished = atomicInc(&counter->finished_block_cnt, gridDim.x - 1);
+        unsigned int finished =
+            nv::atomic_inc_acq_rel_gpu(&counter->finished_block_cnt, gridDim.x - 1);
         isLastBlock = (finished == (gridDim.x - 1U));
     }
 

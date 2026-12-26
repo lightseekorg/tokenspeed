@@ -334,12 +334,12 @@ __launch_bounds__(BLOCK_SIZE, 4) __global__ void AirTopPRadixKernel(
     filterAndHistogram<T, HisT_, buckets>(inBuf, outBuf, previousLen, counter, histogram,
                                           countHistogram, histogramSmem, countHistogramSmem,
                                           pass, levels);
-    // Publish each lane's writes before the leader announces completion.
-    __threadfence();
+    // Join CTA writers first so thread 0's GPU acq_rel increment releases all
+    // warp writes and acquires peer updates before __syncthreads_or fans out.
     __syncthreads();
     bool isLastBlock = false;
     if (threadIdx.x == 0) {
-        uint32_t finished = atomicInc(&counter->finishedBlockCnt, gridDim.x - 1);
+        uint32_t finished = nv::atomic_inc_acq_rel_gpu(&counter->finishedBlockCnt, gridDim.x - 1);
         isLastBlock = (finished == (gridDim.x - 1));
     }
     if (__syncthreads_or(isLastBlock)) {

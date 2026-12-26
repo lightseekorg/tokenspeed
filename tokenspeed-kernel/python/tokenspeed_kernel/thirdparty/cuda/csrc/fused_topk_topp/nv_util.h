@@ -22,6 +22,7 @@
 #define NV_UTIL_H_
 #include <cassert>
 #include <chrono>
+#include <cstdint>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -29,6 +30,9 @@
 #include <vector>
 
 #include "cuda_runtime_api.h"
+#ifdef __CUDACC__
+#include <cuda_runtime.h>
+#endif
 
 
 #define TOPK_CUDA_CHECK(val) \
@@ -41,6 +45,18 @@ namespace nv {
 
 constexpr unsigned FULL_WARP_MASK = 0xffffffff;
 constexpr int WARP_SIZE = 32;
+
+#ifdef __CUDACC__
+// GPU-scope acquire-release increment with wrap-around for last-CTA handoff.
+__device__ __forceinline__ uint32_t atomic_inc_acq_rel_gpu(uint32_t* addr, uint32_t val) {
+    uint32_t ret;
+    asm volatile("atom.acq_rel.gpu.global.inc.u32 %0, [%1], %2;"
+                 : "=r"(ret)
+                 : "l"(__cvta_generic_to_global(addr)), "r"(val)
+                 : "memory");
+    return ret;
+}
+#endif
 
 
 class CudaException : public std::runtime_error {
