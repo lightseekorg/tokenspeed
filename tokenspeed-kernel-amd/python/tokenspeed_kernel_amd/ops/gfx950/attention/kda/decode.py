@@ -1470,6 +1470,7 @@ def kda_retained_verify_split_program(
     STAGED: gl.constexpr = STAGED_RECORDS
     gl.static_assert(STAGED >= RECORDS, "split verify stages every accepted record")
     RING: gl.constexpr = TOKENS_PER_SEQUENCE + 3
+    RECORD_PREFETCH: gl.constexpr = 3
     head_idx = head_program_idx // VALUE_SPLITS
     split_idx = head_program_idx % VALUE_SPLITS
 
@@ -1502,10 +1503,16 @@ def kda_retained_verify_split_program(
     qk_token = qk_rows % TOKEN_WIDTH
     qk_columns = gl.arange(0, D, layout=gl.SliceLayout(0, qk_layout))
     qk_channels = (qk_part * (H * D) + head_idx * D)[:, None] + qk_columns[None, :]
-    # This program's value channels, one row per token.
-    v_tokens = gl.arange(0, TOKEN_WIDTH, layout=gl.SliceLayout(1, qk_layout))
+    # This program's value channels, one row per token, spread over every
+    # lane: the value conv is elementwise, so its layout is free.
+    V_PER_LANE: gl.constexpr = max(1, ROWS * TOKEN_WIDTH // (64 * WARPS))
+    V_LANES: gl.constexpr = min(64, ROWS // V_PER_LANE)
+    v_layout: gl.constexpr = gl.BlockedLayout(
+        [1, V_PER_LANE], [64 // V_LANES, V_LANES], [WARPS, 1], [1, 0]
+    )
+    v_tokens = gl.arange(0, TOKEN_WIDTH, layout=gl.SliceLayout(1, v_layout))
     v_columns = split_idx * ROWS + gl.arange(
-        0, ROWS, layout=gl.SliceLayout(0, qk_layout)
+        0, ROWS, layout=gl.SliceLayout(0, v_layout)
     )
     v_channels = (2 * H * D + head_idx * D + v_columns)[None, :] + v_tokens[:, None] * 0
 
@@ -1534,10 +1541,10 @@ def kda_retained_verify_split_program(
         TOKEN_WIDTH,
         CONV_WEIGHT_ROW_STRIDE,
         CONV_WEIGHT_COL_STRIDE,
-        NORM_KEYS_PER_LANE,
-        NORM_LANES,
+        V_PER_LANE,
+        V_LANES,
         WARPS,
-        qk_layout,
+        v_layout,
     )
     gate_layout: gl.constexpr = gl.amd.AMDMFMALayout(
         version=4, instr_shape=[16, 16, 32], transposed=True, warps_per_cta=[1, WARPS]
@@ -1549,8 +1556,20 @@ def kda_retained_verify_split_program(
     f_b_tile = gl.load(
         f_b_weight + (head_idx * D + rhs_n)[None, :] * D + rhs_k[:, None]
     )
-    gate_channels = gl.arange(0, D, layout=gl.SliceLayout(0, gate_layout))
-    gate_bias = gl.load(dt_bias + head_idx * D + gate_channels).to(gl.float32)
+    # The window's decays in a compact [TOKEN_WIDTH, D] tile: the gate tile's
+    # last rows are padding, so the decay math runs on the live rows only.
+    DECAYS_PER_LANE: gl.constexpr = max(2, TOKEN_WIDTH * D // (64 * WARPS))
+    decay_layout: gl.constexpr = gl.BlockedLayout(
+        [1, DECAYS_PER_LANE],
+        [64 * DECAYS_PER_LANE // D, D // DECAYS_PER_LANE],
+        [WARPS, 1],
+        [1, 0],
+    )
+    decay_tokens = gl.arange(0, TOKEN_WIDTH, layout=gl.SliceLayout(1, decay_layout))[
+        :, None
+    ]
+    decay_channels = gl.arange(0, D, layout=gl.SliceLayout(0, decay_layout))[None, :]
+    gate_bias = gl.load(dt_bias + head_idx * D + decay_channels).to(gl.float32)
     a_value = gl.exp(gl.load(a_log + head_idx).to(gl.float32))
     rows_layout: gl.constexpr = gl.BlockedLayout([1, 2], [1, 64], [WARPS, 1], [1, 0])
     row_tokens = gl.arange(0, TOKEN_WIDTH, layout=gl.SliceLayout(1, rows_layout))[
@@ -1759,9 +1778,6 @@ def kda_retained_verify_split_program(
         .to(mixed_qkv.dtype.element_ty)
         .to(gl.float32)
     )
-    decay_tile = _kda_decay(
-        projected, gate_bias[None, :], a_value, HAS_LOWER_BOUND, LOWER_BOUND
-    )
     betas = ()
     for token_offset in gl.static_range(TOKENS_PER_SEQUENCE):
         beta_value = beta_inputs[token_offset].to(gl.float32)
@@ -1772,8 +1788,8 @@ def kda_retained_verify_split_program(
     qk_smem.reinterpret(gl.float32, [2 * TOKEN_WIDTH, D], flat2).store(qk_value)
     v_smem = gl.allocate_shared_memory(gl.float32, [TOKEN_WIDTH, ROWS], flat1)
     v_smem.reinterpret(gl.float32, [TOKEN_WIDTH, ROWS], flat2).store(v_value)
-    decay_smem = gl.allocate_shared_memory(gl.float32, [16, D], flat1)
-    decay_smem.reinterpret(gl.float32, [16, D], flat2).store(decay_tile)
+    gate_smem = gl.allocate_shared_memory(gl.float32, [16, D], flat2)
+    gate_smem.store(projected)
     record_k = gl.allocate_shared_memory(gl.float32, [STAGED, D], flat1)
     record_k.reinterpret(gl.float32, [STAGED, D], flat2).store(staged_k)
     record_d = gl.allocate_shared_memory(gl.float32, [STAGED, D], flat1)
@@ -1781,24 +1797,47 @@ def kda_retained_verify_split_program(
     record_u = gl.allocate_shared_memory(gl.float32, [STAGED, ROWS], flat1)
     record_u.reinterpret(gl.float32, [STAGED, ROWS], flat2).store(staged_u)
     gl.barrier()
+    decay_tile = _kda_decay(
+        gate_smem.slice(0, TOKEN_WIDTH, dim=0).load(decay_layout),
+        gate_bias,
+        a_value,
+        HAS_LOWER_BOUND,
+        LOWER_BOUND,
+    )
+    decay_smem = gl.allocate_shared_memory(gl.float32, [TOKEN_WIDTH, D], flat1)
+    decay_smem.reinterpret(gl.float32, [TOKEN_WIDTH, D], flat2).store(decay_tile)
 
-    # Each record's rows load before the previous record applies, outside
-    # its branch, so the reads overlap the updates. The explicit FMA rounds
+    # Each record's rows load RECORD_PREFETCH records ahead of its update,
+    # outside the branches, so the reads overlap the updates. The explicit FMA rounds
     # as the other verify kernels' record loops do.
-    next_u = record_u.index(0).load(value_layout)
-    next_k = record_k.index(0).load(key_layout)
-    next_d = record_d.index(0).load(key_layout)
+    pending = ()
+    for position in gl.static_range(RECORD_PREFETCH):
+        if position < RECORDS:
+            pending += (
+                (
+                    record_u.index(position).load(value_layout),
+                    record_k.index(position).load(key_layout),
+                    record_d.index(position).load(key_layout),
+                ),
+            )
     for position in gl.static_range(RECORDS):
-        record = (next_u, next_k, next_d)
-        if position + 1 < RECORDS:
-            next_u = record_u.index(position + 1).load(value_layout)
-            next_k = record_k.index(position + 1).load(key_layout)
-            next_d = record_d.index(position + 1).load(key_layout)
+        record = pending[0]
+        pending = pending[1:]
+        if position + RECORD_PREFETCH < RECORDS:
+            pending += (
+                (
+                    record_u.index(position + RECORD_PREFETCH).load(value_layout),
+                    record_k.index(position + RECORD_PREFETCH).load(key_layout),
+                    record_d.index(position + RECORD_PREFETCH).load(key_layout),
+                ),
+            )
         if position < start:
             running = gl.fma(
                 record[0][:, None], record[1][None, :], running * record[2][None, :]
             )
 
+    # The decays are in LDS once every wave has stored its rows.
+    gl.barrier()
     outputs = ()
     deltas = ()
     for token_offset in gl.static_range(TOKENS_PER_SEQUENCE):
@@ -1843,13 +1882,12 @@ def kda_retained_verify_split_program(
         qk_value,
         mask=(record_live & (qk_part == 1))[:, None],
     )
-    gate_tokens = gl.arange(0, 16, layout=gl.SliceLayout(1, gate_layout))[:, None]
     gl.store(
         d_records
-        + (start + gate_tokens) * d_pos_stride
-        + gate_channels[None, :] * d_channel_stride,
+        + (start + decay_tokens) * d_pos_stride
+        + decay_channels * d_channel_stride,
         decay_tile,
-        mask=(gate_tokens < token_count) & (split_idx == 0) & live,
+        mask=(decay_tokens < token_count) & (split_idx == 0) & live,
     )
     kept_qk_row = qkv_ring_head + qk_token
     kept_qk_row = gl.where(kept_qk_row >= RING, kept_qk_row - RING, kept_qk_row)
