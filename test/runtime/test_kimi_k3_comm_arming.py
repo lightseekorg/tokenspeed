@@ -1079,6 +1079,9 @@ def test_owned_rows_start_at_the_same_rows_per_rank(monkeypatch, ranks):
     assert K3AttnComm.owns_rows(2048) and not K3AttnComm.owns_rows(2049)
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="the probe's vote tensor is on CUDA"
+)
 @pytest.mark.parametrize(
     "layout, keeps_rows",
     [
