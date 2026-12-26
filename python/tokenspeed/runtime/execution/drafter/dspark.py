@@ -338,9 +338,11 @@ class DSpark(DFlash):
         if self._greedy_keys is not None:
             # The gathered walk's projection, so the shard has its dtype and columns.
             logits = self.logits_processor._project_logits(flat, head, None)
-        else:
-            weight = head.weight
-            logits = torch.matmul(flat.to(weight.dtype), weight[:num_org].T)
+            # Each greedy step reads its position's rows in place, a position
+            # apart: no transposed copy of the block.
+            return logits.view(rows, positions, num_org).transpose(0, 1)
+        weight = head.weight
+        logits = torch.matmul(flat.to(weight.dtype), weight[:num_org].T)
         return logits.view(rows, positions, num_org).transpose(0, 1).contiguous()
 
     def _make_step_bias_fn(self, prev_tokens: torch.Tensor):
