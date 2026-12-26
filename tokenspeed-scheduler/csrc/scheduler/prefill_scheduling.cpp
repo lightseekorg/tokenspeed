@@ -80,6 +80,10 @@ std::int32_t Scheduler::PrefillContext::EstimateRemaining(Request& request) {
 }
 
 std::optional<std::int32_t> Scheduler::PrefillContext::WholePromptTokens(Request& request, Request* resident_holder) {
+    if (Config().role == Role::kFused &&
+        (!resident_holder || !PrefillAllowed(request) || !scheduler_.canCarryFusedPrompt(*resident_holder, request))) {
+        return std::nullopt;
+    }
     bool has_state_group = false;
     for (std::int32_t i = 0; i < scheduler_.coordinator_.NumGroups(); ++i) {
         has_state_group = has_state_group || scheduler_.coordinator_.GroupIsState(static_cast<std::size_t>(i));
@@ -107,8 +111,13 @@ PrefillAdmission Scheduler::PrefillContext::Admit(const PrefillAllocation& alloc
     // A failed resident owns the capacity priority. A retry of that same
     // request may still proceed without letting another request overtake it.
     if (blocked_resident_ && blocked_resident_ != &request) return {PrefillAdmissionStatus::kStopped};
-    if (serial_holder_ && !(Config().role == Role::kP && first && must_complete)) {
-        return {PrefillAdmissionStatus::kStopped};
+    if (serial_holder_) {
+        if (!first || !must_complete) return {PrefillAdmissionStatus::kStopped};
+        // Recheck the watermark after the holder and each earlier carry.
+        if (Config().role == Role::kFused &&
+            (!serial_holder_gave_way_ || !scheduler_.canCarryFusedPrompt(*serial_holder_, request))) {
+            return {PrefillAdmissionStatus::kStopped};
+        }
     }
     if (!scheduler_.prefillAllowed(request, build_)) return {PrefillAdmissionStatus::kStopped};
     feedback_.admission_failed = false;
@@ -134,7 +143,7 @@ PrefillAdmission Scheduler::PrefillContext::Admit(const PrefillAllocation& alloc
     scheduler_.pushOperation(build_, request, std::move(*operation));
     request.TrackScheduledForward();
     if (serial_holder_) {
-        // P carry/fill admits the partial holder first, but executes complete
+        // Admit the partial holder first, but execute complete
         // prompts before it, preserving the existing output prefix contract.
         const auto holder = build_.operations.begin() + static_cast<std::ptrdiff_t>(serial_holder_row_);
         std::rotate(holder, holder + 1, build_.operations.end());
@@ -142,6 +151,7 @@ PrefillAdmission Scheduler::PrefillContext::Admit(const PrefillAllocation& alloc
     }
     if (result.incomplete) {
         serial_holder_ = &request;
+        serial_holder_gave_way_ = result.chunk_gave_way;
         serial_holder_row_ = build_.operations.size() - 1;
     }
     return result;

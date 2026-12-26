@@ -865,6 +865,7 @@ private:
                                                              std::int32_t kv_page_budget, std::int32_t yield_tokens,
                                                              bool must_complete);
 
+    bool canCarryFusedPrompt(const Request& holder, const Request& prompt) const;
     std::optional<std::int32_t> wholePromptTokens(Request& request, Request* resident_holder, bool has_state_group);
 
     class PrefillContext final : public PrefillSchedulingContext {
@@ -890,6 +891,7 @@ private:
         const bool new_prompts_sealed_;
         const std::int32_t decode_reserve_;
         Request* serial_holder_{nullptr};
+        bool serial_holder_gave_way_{false};
         std::size_t serial_holder_row_{0};
         Request* blocked_resident_{nullptr};
     };
@@ -994,7 +996,7 @@ private:
     // once the run of back-to-back prefill rounds holding a decode back has
     // reached max_consecutive_prefill_rounds.
     bool prefillRunCappedBelowThreshold() const;
-    bool belowPrefillWatermark() const;
+    bool belowPrefillWatermark(std::int64_t extra_parents) const;
     bool prefillAllowed(const Request& request, const PlanBuild& build) const;
     void ageWaitingPrefills(const PlanBuild& build, std::span<Request* const> candidates, bool new_prompts_sealed);
     void schedulePrefillWork(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates,

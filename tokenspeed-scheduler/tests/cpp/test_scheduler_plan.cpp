@@ -2162,6 +2162,334 @@ protected:
     }
 };
 
+// A fused holder may give up part of a resident chunk while keeping its
+// admission priority. Use both a full-history and a sliding-window group.
+class FusedChunkYieldSuite : public PrefillDecodeIntervalSuite {
+protected:
+    SchedulerConfig MakeConfig() override {
+        auto cfg = PrefillDecodeIntervalSuite::MakeConfig();
+        cfg.max_scheduled_tokens = 8;
+        cfg.max_consecutive_prefill_rounds = 1;
+        cfg.prefill_interval_min_decoding = 1;
+        cfg.prefill_scheduling_policy = PrefillSchedulingPolicyKind::kShortPrefillFirst;
+        cfg.short_prefill_aging = ShortPrefillAging::kDisabled;
+        cfg.prefill_chunk_yield_tokens = 4;
+        cfg.prefill_chunk_yield_max_rounds = 1;
+        cfg.device_allocator.total_pages = 128;
+        cfg.cache_groups.front().total_pages = cfg.device_allocator.total_pages;
+        auto sliding = cfg.cache_groups.front();
+        sliding.group_id = "sliding";
+        sliding.attn_kind = AttnKind::kSlidingWindow;
+        sliding.sliding_window_tokens = 6;
+        cfg.cache_groups.push_back(sliding);
+        return cfg;
+    }
+
+    void StartHolder(std::int32_t budget) {
+        Submit(RequestSpec{.request_id = "long", .tokens = MakeTokens(28), .max_new_tokens = budget});
+        ASSERT_EQ(Round({"long"}), "P:long");
+    }
+};
+
+TEST_F(FusedChunkYieldSuite, CarriesAWholePromptBeforeThePartialRowAndKeepsTheDecodeInterval) {
+    StartHolder(8);
+    Submit(RequestSpec{.request_id = "short", .tokens = MakeTokens(3, 101), .max_new_tokens = 8});
+    const auto plan = PlanOnce();
+    const auto* batch = FindForwardBatch(plan);
+    ASSERT_NE(batch, nullptr);
+    EXPECT_TRUE(CompletingPrefillsFormAPrefix(*batch));
+    EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"short", "long"}));
+    EXPECT_EQ(batch->extend_prefix_lens, (std::vector<std::int32_t>{0, 8}));
+    EXPECT_EQ(batch->input_lengths, (std::vector<std::int32_t>{3, 4}));
+    SendForwardDone("short", {7});
+    SendForwardDone("long");
+
+    Submit(RequestSpec{.request_id = "later", .tokens = MakeTokens(2, 201), .max_new_tokens = 8});
+    EXPECT_EQ(Round(), "D:short");
+    EXPECT_EQ(Round(), "D:short");
+    // The configured one yield is spent. The next two chunks each take
+    // all eight tokens even though another whole prompt could fit.
+    EXPECT_EQ(Round({"long"}), "P:long");
+    EXPECT_EQ(Round(), "D:short");
+    EXPECT_EQ(Round(), "D:short");
+    EXPECT_EQ(Round(), "P:long");
+}
+
+TEST_F(FusedChunkYieldSuite, ARecoveredHolderResumesAtTheYieldedBoundaryWithItsRoundLimitSpent) {
+    auto cfg = MakeConfig();
+    cfg.overlap_schedule_depth = 1;
+    cfg.debug_force_retraction_interval = -3;
+    cfg.debug_force_retraction_max_per_request = 1;
+    SetTestSnapshotPool(cfg);
+    scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(cfg));
+
+    Submit(RequestSpec{.request_id = "long", .tokens = MakeTokens(28), .max_new_tokens = 8});
+    const auto first = PlanOnce();
+    ASSERT_NE(FindForwardBatch(first), nullptr);
+    Submit(RequestSpec{.request_id = "short", .tokens = MakeTokens(3, 101), .max_new_tokens = 8});
+    const auto carry = PlanOnce();  // The first eight tokens are still in flight.
+    const auto* batch = FindForwardBatch(carry);
+    ASSERT_NE(batch, nullptr);
+    ASSERT_EQ(batch->request_ids, (std::vector<std::string>{"short", "long"}));
+    ASSERT_EQ(batch->input_lengths, (std::vector<std::int32_t>{3, 4}));
+    SendForwardDone("long");
+    AckWriteBacks(carry);
+    SendForwardDone("short", {7});
+    SendForwardDone("long");
+
+    // The holder's image and restore each run beside one decode of the carried prompt.
+    ASSERT_EQ(Round(), "D:short");
+    ASSERT_EQ(scheduler_->RetractedSize(), 1u);
+    ASSERT_EQ(Round(), "D:short");
+    ASSERT_EQ(scheduler_->RetractedSize(), 0u);
+    SendFinish("short");
+
+    // A second prompt fits the yield budget, but the same holder already gave way once.
+    Submit(RequestSpec{.request_id = "later", .tokens = MakeTokens(2, 201), .max_new_tokens = 8});
+    const auto resumed = PlanOnce();
+    const auto* chunk = FindForwardBatch(resumed);
+    ASSERT_NE(chunk, nullptr);
+    ASSERT_EQ(chunk->request_ids, std::vector<std::string>{"long"});
+    EXPECT_EQ(chunk->extend_prefix_lens, std::vector<std::int32_t>{12});
+    EXPECT_EQ(chunk->input_lengths, std::vector<std::int32_t>{8});
+    AckWriteBacks(resumed);
+    SendForwardDone("long");
+    ASSERT_EQ(Round(), "P:long");
+    SendFinish("long");
+    ASSERT_EQ(Round(), "P:later");
+    SendFinish("later");
+    EXPECT_EQ(Round(), "-");
+    EXPECT_TRUE(scheduler_->CanClearCache());
+}
+
+TEST_F(FusedChunkYieldSuite, OnlyTheResidentThatCanAdvanceDeterminesWhetherToYield) {
+    for (auto [skipped_budget, holder_budget] : {std::pair{0, 8}, {8, 0}}) {
+        SCOPED_TRACE(holder_budget);
+        auto cfg = MakeConfig();
+        cfg.max_kv_page_num = 21;
+        cfg.prefill_chunk_yield_tokens = 2;
+        cfg.debug_force_retraction_interval = -1;
+        cfg.debug_force_retraction_max_per_request = 1;
+        cfg.disable_l2_cache = true;
+        SetTestSnapshotPool(cfg);
+        scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(cfg));
+
+        // Each partial prefill is retracted once. The cached prefix puts
+        // 'skip' eight tokens further along than 'hold' after restore.
+        Submit(RequestSpec{.request_id = "seed", .tokens = MakeTokens(8, 101), .max_new_tokens = 8});
+        ASSERT_EQ(Round(), "P:seed");
+        SendFinish("seed");
+        Submit(RequestSpec{.request_id = "end", .tokens = MakeTokens(26), .max_new_tokens = 8});
+        ASSERT_EQ(Round({"end"}), "P:end");
+        Submit(RequestSpec{.request_id = "skip", .tokens = MakeTokens(24, 101), .max_new_tokens = skipped_budget});
+        ASSERT_EQ(Round({"skip"}), "P:skip");
+        Submit(RequestSpec{.request_id = "hold", .tokens = MakeTokens(20, 201), .max_new_tokens = holder_budget});
+        ASSERT_EQ(Round({"hold"}), "P:hold");
+        ASSERT_EQ(Round({"end"}), "P:end");
+        ASSERT_EQ(Round({"end"}), "P:end");
+
+        // Finishing 'end' takes 13 pages. The remaining eight cover only
+        // the existing prefix of 'skip', but 'hold' has room to advance.
+        Submit(RequestSpec{.request_id = "short", .tokens = MakeTokens(2, 301), .max_new_tokens = 8});
+        const auto plan = PlanOnce();
+        const auto* batch = FindForwardBatch(plan);
+        ASSERT_NE(batch, nullptr);
+        if (holder_budget > 0) {
+            EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"end", "short", "hold"}));
+            EXPECT_EQ(batch->input_lengths, (std::vector<std::int32_t>{2, 2, 4}));
+        } else {
+            EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"end", "hold"}));
+            EXPECT_EQ(batch->input_lengths, (std::vector<std::int32_t>{2, 6}));
+        }
+    }
+}
+
+TEST_F(FusedChunkYieldSuite, LeavesAPartiallyReservedOrUnbudgetedRequestInOrder) {
+    for (auto [holder_budget, short_budget] : {std::pair{0, 8}, {4097, 8}, {8, 0}, {8, 4097}}) {
+        auto cfg = MakeConfig();
+        cfg.device_allocator.total_pages = 8192;
+        for (auto& group : cfg.cache_groups) group.total_pages = cfg.device_allocator.total_pages;
+        scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(cfg));
+        StartHolder(holder_budget);
+        Submit(RequestSpec{.request_id = "short", .tokens = MakeTokens(2, 101), .max_new_tokens = short_budget});
+        const auto plan = PlanOnce();
+        const auto* batch = FindForwardBatch(plan);
+        ASSERT_NE(batch, nullptr);
+        EXPECT_EQ(batch->request_ids, std::vector<std::string>{"long"});
+        EXPECT_EQ(batch->input_lengths, std::vector<std::int32_t>{8});
+    }
+}
+
+TEST_F(FusedChunkYieldSuite, KeepsALoneSlidingWindowHolderMovingWhenThePoolIsTight) {
+    auto cfg = MakeConfig();
+    cfg.device_allocator.total_pages = 35;
+    for (auto& group : cfg.cache_groups) group.total_pages = cfg.device_allocator.total_pages;
+    scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(cfg));
+    StartHolder(8);
+    Submit(RequestSpec{.request_id = "short", .tokens = MakeTokens(3, 101), .max_new_tokens = 8});
+    EXPECT_EQ(Round({"long"}), "P:long");
+    EXPECT_EQ(Round({"long"}), "P:long");
+    EXPECT_EQ(Round(), "P:longshort");
+}
+
+TEST_F(FusedChunkYieldSuite, RechecksCapacityBetweenWholePrompts) {
+    // Both prompts fit at probe time. With 55 pages, admitting the first
+    // leaves too little headroom for the second. With 64, both still fit.
+    for (const int pages : {55, 64}) {
+        SCOPED_TRACE(pages);
+        auto cfg = MakeConfig();
+        cfg.device_allocator.total_pages = pages;
+        for (auto& group : cfg.cache_groups) group.total_pages = pages;
+        scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(cfg));
+        StartHolder(8);
+        Submit(RequestSpec{.request_id = "a", .tokens = MakeTokens(2, 101), .max_new_tokens = 8});
+        Submit(RequestSpec{.request_id = "b", .tokens = MakeTokens(2, 201), .max_new_tokens = 8});
+        if (pages == 55) {
+            ASSERT_EQ(Round({"long"}), "P:along");
+            EXPECT_EQ(scheduler_->WaitingSize(), 1u);
+        } else {
+            ASSERT_EQ(Round({"long"}), "P:ablong");
+            EXPECT_EQ(scheduler_->WaitingSize(), 0u);
+            SendFinish("b");
+        }
+        SendFinish("a");
+        ASSERT_EQ(Round({"long"}), "P:long");
+        ASSERT_EQ(Round(), "P:long");
+        SendFinish("long");
+        if (pages == 55) {
+            EXPECT_EQ(Round(), "P:b");
+            SendFinish("b");
+        }
+        EXPECT_EQ(Round(), "-");
+    }
+}
+
+TEST_F(FusedChunkYieldSuite, DoesNotCutTheHolderWhenAllRequestSlotsAreBusy) {
+    auto cfg = MakeConfig();
+    cfg.max_batch_size = cfg.max_resident_requests = 1;
+    scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(cfg));
+    StartHolder(8);
+    Submit(RequestSpec{.request_id = "short", .tokens = MakeTokens(3, 101), .max_new_tokens = 8});
+    const auto plan = PlanOnce();
+    const auto* batch = FindForwardBatch(plan);
+    ASSERT_NE(batch, nullptr);
+    EXPECT_EQ(batch->request_ids, std::vector<std::string>{"long"});
+    EXPECT_EQ(batch->input_lengths, std::vector<std::int32_t>{8});
+}
+
+TEST_F(FusedChunkYieldSuite, NoYieldOnFirstAdmissionOrWhenDisabled) {
+    for (const int yield_tokens : {0, 4}) {
+        auto cfg = MakeConfig();
+        cfg.prefill_scheduling_policy = PrefillSchedulingPolicyKind::kFifo;
+        cfg.short_prefill_aging = ShortPrefillAging::kBypass;
+        cfg.prefill_chunk_yield_tokens = yield_tokens;
+        scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(cfg));
+        Submit(RequestSpec{.request_id = "long", .tokens = MakeTokens(28), .max_new_tokens = 8});
+        Submit(RequestSpec{.request_id = "short", .tokens = MakeTokens(3, 101), .max_new_tokens = 8});
+        EXPECT_EQ(Round({"long"}), "P:long");
+        EXPECT_EQ(Round({"long"}), yield_tokens > 0 ? "P:shortlong" : "P:long");
+    }
+}
+
+TEST_F(FusedChunkYieldSuite, OnlyProbesTheFirstEightWaitingPrompts) {
+    StartHolder(8);
+    for (int index = 0; index < 8; ++index) {
+        Submit(RequestSpec{.request_id = "other" + std::to_string(index),
+                           .tokens = MakeTokens(5, 101 + index * 10),
+                           .max_new_tokens = 8});
+    }
+    Submit(RequestSpec{.request_id = "short", .tokens = MakeTokens(2, 201), .max_new_tokens = 8});
+    const auto plan = PlanOnce();
+    const auto* batch = FindForwardBatch(plan);
+    ASSERT_NE(batch, nullptr);
+    EXPECT_EQ(batch->request_ids, std::vector<std::string>{"long"});
+    EXPECT_EQ(batch->input_lengths, std::vector<std::int32_t>{8});
+    SendForwardDone("long");
+    SendAbortEvent("other0");
+    EXPECT_EQ(Round({"long"}), "P:shortlong");
+}
+
+TEST_F(FusedChunkYieldSuite, RejectsStateAndReplayableGroupsOnlyWhenEnabled) {
+    for (const bool state : {false, true}) {
+        auto cfg = MakeConfig();
+        if (state) {
+            auto checkpoint = cfg.cache_groups.front();
+            checkpoint.group_id = "state";
+            checkpoint.attn_kind = AttnKind::kState;
+            checkpoint.block_granularity = 0;
+            cfg.cache_groups.push_back(checkpoint);
+        } else {
+            cfg.cache_groups.back().sliding_window_tokens = 2;
+            cfg.cache_groups.back().replayable = true;
+        }
+        cfg = WithHostPackingFromDevice(cfg);
+        EXPECT_THROW(Scheduler{cfg}, std::invalid_argument);
+        cfg.prefill_chunk_yield_tokens = 0;
+        EXPECT_NO_THROW(Scheduler{cfg});
+    }
+}
+
+TEST_F(FusedChunkYieldSuite, OverlappedCarryPreservesSlotsAndCompletingRows) {
+    auto cfg = MakeConfig();
+    cfg.overlap_schedule_depth = 1;
+    scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(cfg));
+    Submit(RequestSpec{.request_id = "long", .tokens = MakeTokens(28), .max_new_tokens = 8});
+    const auto first = PlanOnce();
+    const auto* previous = FindForwardBatch(first);
+    ASSERT_NE(previous, nullptr);
+    ASSERT_EQ(previous->request_ids, std::vector<std::string>{"long"});
+    Submit(RequestSpec{.request_id = "a", .tokens = MakeTokens(3, 101), .max_new_tokens = 8});
+    Submit(RequestSpec{.request_id = "b", .tokens = MakeTokens(1, 201), .max_new_tokens = 8});
+    const auto second = PlanOnce();  // The previous forward is still in flight.
+    const auto* batch = FindForwardBatch(second);
+    ASSERT_NE(batch, nullptr);
+    ASSERT_EQ(batch->request_ids, (std::vector<std::string>{"a", "b", "long"}));
+    EXPECT_TRUE(CompletingPrefillsFormAPrefix(*batch));
+    EXPECT_EQ(batch->input_lengths, (std::vector<std::int32_t>{3, 1, 4}));
+    EXPECT_EQ(batch->extend_prefix_lens, (std::vector<std::int32_t>{0, 0, 8}));
+    EXPECT_EQ(batch->request_pool_indices.back(), previous->request_pool_indices.front());
+    EXPECT_EQ(batch->execution_slots.back(), previous->execution_slots.front());
+    SendForwardDone("long");
+    SendForwardDone("a", {7});
+    SendForwardDone("b", {8});
+    SendForwardDone("long");
+    const auto third = PlanOnce();
+    const auto* decode = FindForwardBatch(third);
+    ASSERT_NE(decode, nullptr);
+    ASSERT_EQ(decode->request_ids, (std::vector<std::string>{"a", "b"}));
+    EXPECT_EQ(decode->NumExtends(), 0);
+    EXPECT_EQ(decode->request_pool_indices,
+              (std::vector<std::int32_t>{batch->request_pool_indices[0], batch->request_pool_indices[1]}));
+    EXPECT_EQ(decode->execution_slots,
+              (std::vector<std::int32_t>{batch->execution_slots[0], batch->execution_slots[1]}));
+}
+
+TEST_F(FusedChunkYieldSuite, ChargesTheFullCachedPrefixEvenWhenOnlyTwoTokensNeedCompute) {
+    for (const int pages : {57, 128}) {
+        auto cfg = MakeConfig();
+        cfg.device_allocator.total_pages = pages;
+        for (auto& group : cfg.cache_groups) group.total_pages = pages;
+        scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(cfg));
+        Submit(RequestSpec{.request_id = "seed", .tokens = MakeTokens(16, 101), .max_new_tokens = 8});
+        ASSERT_EQ(Round({"seed"}), "P:seed");
+        ASSERT_EQ(Round(), "P:seed");
+        SendFinish("seed");
+        StartHolder(8);
+        Submit(RequestSpec{.request_id = "hit", .tokens = MakeTokens(18, 101), .max_new_tokens = 8});
+        const auto plan = PlanOnce();
+        const auto* batch = FindForwardBatch(plan);
+        ASSERT_NE(batch, nullptr);
+        if (pages == 57) {
+            EXPECT_EQ(batch->request_ids, std::vector<std::string>{"long"});
+            EXPECT_EQ(batch->input_lengths, std::vector<std::int32_t>{8});
+        } else {
+            EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"hit", "long"}));
+            EXPECT_EQ(batch->extend_prefix_lens, (std::vector<std::int32_t>{16, 8}));
+            EXPECT_EQ(batch->input_lengths, (std::vector<std::int32_t>{2, 6}));
+        }
+    }
+}
+
 TEST_F(PrefillDecodeIntervalSuite, ANewPromptWaitsForTheIntervalsDecodeRounds) {
     Submit(MakeRequestSpec("a", 2));
     EXPECT_EQ(Round(), "P:a");
@@ -3211,9 +3539,8 @@ TEST(SchedulerConstructionTest, ValidatesConfigBeforeBuildingPools) {
     }
 }
 
-// prefill_chunk_yield_tokens is off by default on every role, and on is a P
-// role option of at most half the chunk budget.
-TEST(SchedulerConstructionTest, PrefillChunkYieldIsAPrefillRoleOptionOfAtMostHalfTheBudget) {
+// Yielding is off by default. Fused needs a finite bound and D cannot yield.
+TEST(SchedulerConstructionTest, PrefillChunkYieldRequiresAPrefillRoleAndFitsHalfTheBudget) {
     const auto config = [](Role role, std::int32_t budget, std::int32_t yield) {
         SchedulerConfig cfg{};
         cfg.role = role;
@@ -3248,8 +3575,8 @@ TEST(SchedulerConstructionTest, PrefillChunkYieldIsAPrefillRoleOptionOfAtMostHal
         EXPECT_EQ(refusal(role, 64, 0), "") << "off by default";
         EXPECT_NE(refusal(role, 64, -1).find("must be >= 0"), std::string::npos);
     }
-    EXPECT_NE(refusal(Role::kFused, 64, 8).find("P role only"), std::string::npos);
-    EXPECT_NE(refusal(Role::kD, 64, 8).find("P role only"), std::string::npos);
+    EXPECT_NE(refusal(Role::kFused, 64, 8).find("finite prefill_chunk_yield_max_rounds"), std::string::npos);
+    EXPECT_NE(refusal(Role::kD, 64, 8).find("unavailable on the D role"), std::string::npos);
     EXPECT_EQ(refusal(Role::kP, 64, 32), "") << "half the budget";
     EXPECT_NE(refusal(Role::kP, 64, 33).find("at most half"), std::string::npos);
     EXPECT_EQ(refusal(Role::kP, 65, 32), "");

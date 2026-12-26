@@ -625,8 +625,7 @@ def test_dropping_short_prompt_ends_takes_the_prefill_role_and_the_in_forward_ch
 
 
 def test_prefill_chunk_yield_round_trips_and_is_validated():
-    """The P-role knob is off by default, reaches the scheduler, and a value
-    above half the chunk budget is refused at construction."""
+    """Prefill accepts the existing bound. Fused also needs a finite round limit."""
     cfg = SchedulerConfig()
     assert cfg.prefill_chunk_yield_tokens == 0
     cfg.role = SchedulerConfig.Role.P
@@ -655,5 +654,10 @@ def test_prefill_chunk_yield_round_trips_and_is_validated():
     cfg.prefill_chunk_yield_tokens = 16
     cfg.role = SchedulerConfig.Role.D
     cfg.decode_allocation_policy = None
-    with pytest.raises(ValueError, match="P role only"):
+    with pytest.raises(ValueError, match="unavailable on the D role"):
         Scheduler(cfg)
+    cfg.role = SchedulerConfig.Role.Fused
+    with pytest.raises(ValueError, match="finite prefill_chunk_yield_max_rounds"):
+        Scheduler(cfg)
+    cfg.prefill_chunk_yield_max_rounds = 4
+    Scheduler(cfg)

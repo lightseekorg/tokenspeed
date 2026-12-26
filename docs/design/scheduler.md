@@ -428,12 +428,11 @@ and its position in the round's stable candidate span together. The context
 checks both in constant time at prefill admission, rejecting
 out-of-range positions and mismatched requests without rescanning the queue.
 The prefill gate runs before carry probes, preserving the bounded probe window. Head-of-line stopping,
-oldest-request protection and P-role carry/fill retain the rules below.
+oldest-request protection and whole-prompt admission retain the rules below.
 
 The serial policy stops selecting candidates after scheduling a chunk of a
-prefill that is still incomplete. Nothing behind it is scheduled that round
-(on the P role, whole prompts complete beside it in the budget its chunk
-leaves; see the end of this section). A resident chunk that fails
+prefill that is still incomplete. The only exception lets whole prompts
+complete beside it within the bounds described below. A resident chunk that fails
 admission ends the prefill phases too: admitting anything behind it would
 strand it.
 
@@ -443,9 +442,10 @@ half prefilled, and the half-prefilled one may never assemble its remaining
 chunks — it holds pages, makes no progress, and eventually has to be retracted,
 throwing away work already done.
 
-The cost is one round of queue latency; the alternative risks a retraction
-cycle. One full chunk already saturates the GPU, so interleaving a newcomer
-into the same round buys no throughput to offset that risk.
+Each such round delays queued prompts. A large prompt can keep the line
+across several rounds, with intervening decode rounds adding to the wait.
+One full chunk already saturates the GPU. Sharing it with whole prompts
+aims to reduce their time to first token and can add work for the resident.
 
 **Holding is a property of the *incomplete*, decided at plan-build time.** A
 chunk that reaches the end of its prompt moves the request to `PrefillDone`
@@ -533,9 +533,32 @@ end where they would without the option, and only the budget they leave is
 filled; so at most Y of the rounds the bound above counts advance by less
 than a whole budget for the carry. With
 N = 0 (the default) no chunk gives way: it ends where it would without the
-option, and only the budget it leaves is filled. The fused role does
-neither: there, retraction picks the largest incomplete prefill first, and a
-carried prompt could make the chunk's own request that victim.
+option, and only the budget it leaves is filled.
+
+**Bounded sharing on the fused role.** By default a partial prefill runs
+without any new prompts behind it. Setting both `--prefill-chunk-yield-tokens`
+and a finite positive `--prefill-chunk-yield-max-rounds` lets a resident
+chunk give way. The same eight-candidate FIFO scan and complete-only
+admission apply. A new prompt's first chunk never gives way on fused.
+The scheduler admits the resident first, limits each carried prompt to its
+estimated token count, and leaves any unused budget unfilled. Decode
+intervals and the priority of a blocked resident are unchanged.
+
+A fused carry can compete with the partial prefill for future KV pages.
+Both requests must have a declared generation budget covered by the normal
+admission reserve (§2). If a restored prompt cannot advance within the
+remaining batch KV budget, the next resident uses its own reserve to decide
+whether to yield. Before yielding and again before admitting each
+carried prompt, the scheduler checks the 90% active-parent watermark with
+room for that prompt's full input (including cached pages it could pin),
+its generation or decode slot, whichever is larger, and another full chunk
+for the resident. The estimate includes overlap and draft windows, tail copy
+sources and destinations, and one parent per group page even for sliding
+windows. The estimate restricts sharing to ordinary Device KV groups and
+excludes replayable, State and L1 mapped Host groups. It reserves no pages
+itself. If the prefix hit changes or admission fails, a shortened chunk
+still counts against the round limit even when the space goes unused.
+Later capacity pressure can still cause retraction.
 
 
 **New prompts retain submission order by default.**
@@ -549,9 +572,9 @@ counts successful later first admissions. Equal-ranked prompts keep submission o
 After eight, it receives selection priority; once it starts or leaves, the
 next oldest gets its own allowance. Priority is reevaluated after each
 admission, including within one batch. Failed admissions and resident chunks
-do not count. On the P role, first admissions filling the budget a chunk
-leaves, and those it gave way to with chunk yielding, count toward the same
-allowance. The fill follows the ranking, and so honors the protected
+do not count. First admissions carried beside a partial chunk count toward
+the same allowance. On the P role, admissions filling the leftover budget
+count too. The fill follows the ranking, and so honors the protected
 prompt: a chunk that keeps the head of line fills the budget it leaves from
 the new prompts the ranking still holds (for a resident's chunk, ranked
 after its admission, which publishes what its last chunk completed), in
@@ -561,8 +584,8 @@ whose ranked work exceeds the budget left or whose first chunk would not
 complete it, such as one cut at its junction, and stops at a full batch or
 the first capacity failure. The carry does not consult the priority: its
 bounded scan keeps submission order, and a ranked new prompt's chunk gives
-way only to prompts submitted after it. A protected prompt the carry passes
-over can still fill the budget the chunk leaves.
+way only to prompts submitted after it. On P, a protected prompt the carry
+passes over can still fill the budget the chunk leaves.
 On the fused role, a first admission granted after capacity retraction also
 counts; a resident chunk granted capacity does not.
 Priority cannot bypass resource or transfer dependencies. In the new-prompt
@@ -2548,9 +2571,9 @@ must use matching contracts; releases follow the sequence in AGENTS.md.
   helper asserts it found none set.
 - An incomplete local prefill is not overtaken (1.1). Decodes are never hostage
   to it: they consume no fresh capacity within their reserve, so they keep
-  running beside a stalled prefill. On the P role, whole prompts may complete
-  in its forward, ahead of its row, within the budget its chunk leaves or
-  gives up (`prefill_chunk_yield_tokens`). The incomplete prefill is still
+  running beside a stalled prefill. Whole prompts may complete ahead of its
+  row within the budget it explicitly gives up (§1.1). On P, they may also
+  use the budget its chunk leaves. The incomplete prefill is still
   admitted first, and a resident chunk that fails admission still stops
   everything behind it.
 - On the P role a request is a candidate only after `pd::BootstrappedEvent`,
