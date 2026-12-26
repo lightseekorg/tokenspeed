@@ -2013,8 +2013,8 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         160: (128, 64, 64, 2, 2, 5, 4, 1, 32),
     },
     # qkvfab. 33-48 rows (8 requests of six verify rows) take one 48-row tile
-    # (32 rows and a 16-row tail), 65-96 rows a 96-row tile: 21.0 against 24.0
-    # us at 48 rows and 26.3 against 30.1 us at 96 (MI355X, cold weights).
+    # (32 rows and a 16-row tail), 65-96 rows a 96-row tile: 21.0 against 22.6
+    # us at 48 rows and 26.3 against 28.9 us at 96 (MI355X, cold weights).
     (6288, 7168): {
         4: (16, 32, 256, 2, 2, 3, 1, 1),
         8: (16, 32, 256, 2, 2, 3, 1, 1),
@@ -2102,10 +2102,11 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         16: (16, 32, 256, 1, 4, 3, 1, 1),
         32: (32, 32, 256, 2, 2, 3, 1, 1),
     },
-    # lat_dn; the released DSpark drafter's MLP gate/up: 13.0 against 17.9 us
-    # at 48 rows and 14.3 against 19.5 at 64.
+    # lat_dn; the released DSpark drafter's MLP gate/up: 11.0 against 12.0 us
+    # (hipBLASLt 12.7) at its 7-row block, 13.0 against 18.2 at 48 rows and
+    # 14.3 against 19.6 at 64.
     (3584, 7168): {
-        8: (16, 16, 512, 1, 4, 2, 2, 1),
+        8: (16, 64, 128, 1, 4, 6, 4, 1),
         16: (16, 32, 256, 1, 4, 3, 2, 1),
         32: (32, 32, 256, 2, 2, 3, 2, 1),
         48: (32, 64, 64, 1, 4, 6, 4, 1, 16),
@@ -2170,7 +2171,7 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         48: (64, 64, 64, 4, 2, 5, 16, 8),
         288: (64, 128, 64, 2, 2, 4, 7, 8),
     },
-    # one layer's q|k|v (6.8 against 10.1 us at 48 rows, 12.7 against
+    # one layer's q|k|v (6.8 against 8.2 us at 48 rows, 12.7 against
     # hipBLASLt's 15.3 at 256 and 15.1 against 20.8 at 288),
     (1024, 7168): {
         8: (16, 32, 256, 1, 4, 4, 7, 1),
@@ -2181,8 +2182,8 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         256: (64, 64, 64, 2, 4, 8, 4, 1),
         288: (64, 64, 64, 4, 1, 4, 4, 8),
     },
-    # and every layer's k|v rows stacked for the context write (8.9 against
-    # 10.9 us at 48 rows, 17.4 against hipBLASLt's 21.3 at 288).
+    # and every layer's k|v rows stacked for the context write (8.8 against
+    # 9.3 us at 48 rows, 17.4 against hipBLASLt's 21.3 at 288).
     (1280, 7168): {
         8: (16, 16, 256, 1, 4, 3, 7, 1),
         16: (16, 16, 256, 1, 4, 3, 7, 1),
