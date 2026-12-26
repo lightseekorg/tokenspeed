@@ -687,8 +687,9 @@ def test_two_requests_of_8_rows_in_a_full_launch_match_the_regular_path_math(
 # 8191 keys give an attn task of a full launch of one request of 8 rows one
 # chunk of keys (64 a key group), 9000 two. At 3000
 # (test_layer_matches_the_regular_path_math) a task's keys fit in key group
-# 0, and group 1 holds only the last task's launch tokens.
-@pytest.mark.parametrize("length", [8191, 9000])
+# 0, and group 1 holds only the last task's launch tokens. Past WIDE_KEYS the
+# attn_wide tasks run too, on the CTAs of the launch's qkvg and gate tasks.
+@pytest.mark.parametrize("length", [8191, 9000, int(attention.WIDE_KEYS) + 1])
 def test_a_request_of_8_rows_in_a_full_launch_matches_the_regular_path_math(
     length,
 ):
@@ -2387,7 +2388,11 @@ def test_two_splits_an_attn_task_halve_the_attn_tasks(rows: int):
     two = attention.stages(*args, zs=False, paired=True)
     assert 2 * two[1].tasks == one[1].tasks == rows // 8 * 2 * 64
     assert two[1].writes == one[1].writes == ("part", "lse", "pflag")
-    assert (two[0], two[2]) == (one[0], one[2])
+    assert (two[0], two[-1]) == (one[0], one[-1])
+    # One request's attn_wide tasks: as many, past the attn stage's CTAs.
+    wide = [(s.tasks, s.base) for s in two[2:-1]]
+    attn = two[1]
+    assert wide == ([(attn.tasks, attn.base + attn.tasks)] if rows == 8 else [])
 
 
 @pytest.mark.parametrize("splits,zs", [(63, False), (64, True)])
@@ -2772,8 +2777,12 @@ def test_a_full_launch_of_requests_of_8_rows_runs_its_attn_in_one_round(
     assert attn.tasks == requests * int(attention.KV_HEADS) * splits // 2
     assert attn.writes == ("part", "lse", "pflag")
     assert _ctas(plan, attn) == set(range(256 - 128 * requests, 256))
+    # One request's attn_wide tasks take the CTAs without an attn task.
+    assert plan.has_stage("attn_wide") == (requests == 1)
     if requests == 1:
         assert not _ctas(plan, attn) & _ctas(plan, plan.stage("gate"))
+        wide = _ctas(plan, plan.stage("attn_wide"))
+        assert wide == set(range(256)) - _ctas(plan, attn)
     assert layer._gate_halves(True, rows, 8) == 1
     assert _ctas(plan, plan.stage("code")) == set(range(64))
     assert _ctas(plan, plan.stage("head")) == set(range(64, 64 + 16 * requests))

@@ -57,8 +57,13 @@ token at position ``L0 + t``, where ``L0`` is the request's own.
   the key groups at every length (below ``LONG_KEYS`` with BF16 q and per-key
   copies): each group's half of every chunk is a split. Group 1 of the
   request's last task takes the launch's tokens, and the task publishes both
-  splits as below, with one wait and one barrier for their two flags. A task
-  publishes FP32 ``acc / l`` and
+  splits as below, with one wait and one barrier for their two flags. From
+  ``WIDE_KEYS`` cached keys such a request has ``SPLITS`` contiguous splits
+  again, each in two key groups that the task combines. One request runs one
+  a CTA: the attn tasks take the even splits and the attn_wide tasks, on the
+  CTAs without an attn task, the odd ones. Two requests have no free CTA, so
+  their tasks run two splits each, one after the other
+  (:func:`attn_stage`). A task publishes FP32 ``acc / l`` and
   the LSE of the 8 q heads of its KV head of each row (an empty split
   publishes ``-inf``) as plain
   words, then one flag (``Mailbox.store_words`` / ``raise_flag``): at 8 rows
@@ -113,6 +118,19 @@ NBUF = gl.constexpr(3)
 # (_group_loop): below, its whole-page splits and once-a-split combine cost
 # more than they save.
 LONG_KEYS = gl.constexpr(32768)
+# Cached keys from which a request whose attn tasks take two splits each
+# (stages' paired) is "wide": it cuts its keys into SPLITS contiguous splits,
+# and _group_combine makes one of a split's two key groups. One request then
+# runs one split a CTA on the whole grid (attn_wide_task). Below, the CTAs
+# that gate and head hold at the launch's start would end their splits last.
+# At least LONG_KEYS: only the long path has the wide splits.
+WIDE_KEYS = gl.constexpr(163840)
+# Two requests share splits (attn_stage) only if this many cached keys are
+# left between the longer one's half and the shorter one's first round. The
+# margin covers the later start of the CTAs that run gate and head, and the
+# second round's load of the other request's q.
+SHARE_MARGIN = gl.constexpr(20480)
+GRID = 256  # the launch's CTAs
 WINDOW = 2048  # a sliding layer attends the last 2048 positions, its own included
 # A sliding layer's attention splits: one a task. A full layer has at least
 # twice as many tasks a request (layer.attn_splits), so the attn stage tells
@@ -195,7 +213,10 @@ def stages(
 
     With ``paired`` an attn task takes two splits of its request's KV head, one
     a key group (:func:`_group_loop`): ``splits / 2`` tasks a request and KV
-    head, which hand their outputs on as plain words and flags."""
+    head, which hand their outputs on as plain words and flags. A launch of
+    one request then also has the ``attn_wide`` stage, as many tasks on the
+    CTAs past the attn stage's: from ``WIDE_KEYS`` cached keys they take
+    every other split (:func:`attn_wide_task`), below they do nothing."""
     if merge_heads not in (1, 2) or int(GROUP) % merge_heads:
         raise ValueError(f"a merge task takes 1 or 2 q heads, got {merge_heads}")
     if zs and not (zs_handoff(rows, chain) and merge_heads == 1):
@@ -213,15 +234,15 @@ def stages(
     head, attn, merge = placement(bases, ("head", "attn", "merge"))
     proj = ("qkvg",) if own else ()
     out = ("part_zs", "lse_zs") if zs else ("part", "lse", "pflag")
+    tasks = rows // chain * int(KV_HEADS) * splits // (2 if paired else 1)
+    wide = ()
+    if paired and rows == chain:
+        at = (attn + tasks) % GRID
+        wide = (Stage("attn_wide", tasks, at, reads=proj, writes=out),)
     return (
         Stage("head", int(HEAD_TASKS) * rows, head, reads=proj),
-        Stage(
-            "attn",
-            rows // chain * int(KV_HEADS) * splits // (2 if paired else 1),
-            attn,
-            reads=proj,
-            writes=out,
-        ),
+        Stage("attn", tasks, attn, reads=proj, writes=out),
+        *wide,
         Stage(
             "merge",
             int(MERGE_TASKS) // merge_heads * rows,
@@ -858,6 +879,119 @@ def _group_publish(
 
 
 @gluon.jit
+def _publish_split(
+    mb,
+    m,
+    l,
+    acc,
+    base,
+    g,
+    s,
+    C: gl.constexpr,
+    SPLITS: gl.constexpr,
+    STAGE: gl.constexpr,
+):
+    """Split ``s`` of KV head ``g`` from its running max, sum and output:
+    FP32 ``acc / l`` of the 8 q heads of every row of the request (rows from
+    ``base``) and their LSE, as plain words and the split's flag, or (the
+    plan's handoff) as zero-sentinel words and tagged pairs."""
+    qk_mma: gl.constexpr = m.type.layout.parent
+    pv_mma: gl.constexpr = acc.type.layout
+    QM: gl.constexpr = acc.shape[0]
+    qi = gl.arange(0, QM, gl.SliceLayout(1, qk_mma))
+    l_acc = gl.convert_layout(l, gl.SliceLayout(1, pv_mma))
+    out = acc / gl.where(l_acc > 0, l_acc, 1.0)[:, None]
+    lse = gl.where(l > 0, m + gl.log2(gl.where(l > 0, l, 1.0)), float("-inf"))
+    r = gl.arange(0, QM, gl.SliceLayout(1, pv_mma))
+    c = gl.arange(0, HEAD, gl.SliceLayout(0, pv_mma))
+    part = ((s * KV_HEADS + g) * GROUP + r[:, None] % GROUP) * HEAD + c[None, :]
+    if _zs(mb.plan, STAGE):
+        gl.static_assert(
+            _part_zs_fits(mb.plan, SPLITS), "part_zs holds ZS_ROWS rows of words"
+        )
+        gl.static_assert(
+            _lse_zs_fits(mb.plan, SPLITS), "lse_zs holds a row's LSE pairs"
+        )
+        # Zero-sentinel words, each its own flag (row r's start at word
+        # r * _zs_row_words(SPLITS)), and the LSE as tagged pairs: no wait
+        # for the stores, no barrier, no flag.
+        mb.store_zs(
+            "part_zs",
+            (base + r[:, None] // GROUP) * _zs_row_words(SPLITS) + part,
+            out,
+            # (c >= 0) is always true: it broadcasts the row mask to the tile.
+            mask=(r < C * GROUP)[:, None] & (c >= 0)[None, :],
+        )
+        puts.put(
+            mb,
+            "lse_zs",
+            mb.row_offset(base + qi // GROUP) + s * Q_HEADS + g * GROUP + qi % GROUP,
+            lse,
+            mask=qi < C * GROUP,
+        )
+    else:
+        # Plain words (row r's copy starts at word 2 row_offset(r)), then the
+        # flag.
+        mb.store_words(
+            "part",
+            2 * mb.row_offset(base + r[:, None] // GROUP) + part,
+            out,
+            # (c >= 0) is always true: it broadcasts the row mask to the tile.
+            mask=(r < C * GROUP)[:, None] & (c >= 0)[None, :],
+        )
+        mb.store_words(
+            "lse",
+            2 * mb.row_offset(base + qi // GROUP)
+            + s * Q_HEADS
+            + g * GROUP
+            + qi % GROUP,
+            lse,
+            mask=qi < C * GROUP,
+        )
+        puts.raise_flag(mb, "pflag", mb.row_offset(base) + g * SPLITS + s)
+
+
+@gluon.jit
+def _first_chunks(
+    k_ring,
+    v_ring,
+    table,
+    k_cache,
+    v_cache,
+    g,
+    lo,
+    hi,
+    offs,
+    dv,
+    cl: gl.constexpr,
+    PAGES: gl.constexpr,
+):
+    """Issue the copies of chunks 0 and 1 of the keys ``lo .. hi`` and load
+    chunk 2's pages, as :func:`_group_loop` starts from: its ``pa`` and
+    ``pb`` (with ``PAGES``) and ``pages``."""
+    pa = hi * 0
+    pb = hi * 0
+    pages = gl.zeros([BN], gl.int32, gl.SliceLayout(1, cl))
+    if PAGES:
+        p0a = _page_of(table, lo, hi)
+        p0b = _page_of(table, lo + PAGE, hi)
+        p1a = _page_of(table, lo + BN, hi)
+        p1b = _page_of(table, lo + BN + PAGE, hi)
+        pa = _page_of(table, lo + 2 * BN, hi)
+        pb = _page_of(table, lo + 2 * BN + PAGE, hi)
+        _issue_chunk(k_ring, v_ring, 0, p0a, p0b, k_cache, v_cache, g, lo, hi, offs)
+        c1 = lo + BN
+        _issue_chunk(k_ring, v_ring, 1, p1a, p1b, k_cache, v_cache, g, c1, hi, offs)
+    else:
+        page0 = _load_pages(table, lo, hi, cl)
+        page1 = _load_pages(table, lo + BN, hi, cl)
+        pages = _load_pages(table, lo + 2 * BN, hi, cl)
+        _issue_kv(k_ring, v_ring, 0, page0, k_cache, v_cache, g, lo, hi, dv, cl)
+        _issue_kv(k_ring, v_ring, 1, page1, k_cache, v_cache, g, lo + BN, hi, dv, cl)
+    return pa, pb, pages
+
+
+@gluon.jit
 def _ring_keys(
     q,
     k_ring,
@@ -970,9 +1104,177 @@ def _rope_rows(cos_sin, L0, q_tok, k_tok, qp):
 
 
 @gluon.jit
+def attn_wide_task(plan: gl.constexpr, length):
+    """``(task, half, active)`` of attn_stage on this CTA, for a plan with two
+    splits a task (:func:`has_paired_splits`). ``length`` is ``seq_len`` of
+    the launch's first row. An ``attn_wide`` task (:func:`stages`) is the
+    attn task of its index with ``half`` 1, active only from ``WIDE_KEYS``
+    cached keys; the attn tasks have ``half`` 0."""
+    task, active = schedule.stage_task(plan, "attn")
+    half = 0
+    if schedule.has_stage(plan, "attn_wide"):
+        wide_task, on_wide = schedule.stage_task(plan, "attn_wide")
+        # A branch: the attn stage's CTAs do not wait for the length here.
+        if on_wide:
+            task = wide_task
+            half = 1
+            # An SGPR, so that the stage's CTAs branch on a scalar.
+            wide = (length - 1 >= WIDE_KEYS).to(gl.int32)
+            active = wave_uniform_i32(wide) != 0
+    return task, half, active
+
+
+@gluon.jit
+def paired_lengths(plan: gl.constexpr, seq_len, SPLITS: gl.constexpr):
+    """The cached lengths of a launch's two requests when their attn tasks
+    take two splits each (:func:`has_paired_splits`), else ``()``."""
+    C: gl.constexpr = schedule.chain(plan)
+    if has_paired_splits(plan, SPLITS) and schedule.rows(plan) == 2 * C:
+        return gl.load(seq_len) - 1, gl.load(seq_len + C) - 1
+    else:
+        return ()
+
+
+@gluon.jit
+def _stamp(mb, half, STAGE: gl.constexpr, point: gl.constexpr):
+    """Trace ``point`` of an attn task under ``STAGE``. In a plan with the stage
+    ``attn_wide``, a task with ``half`` 1 is of that stage."""
+    if not trace.disabled(mb.trace):
+        if schedule.has_stage(mb.plan, "attn_wide"):
+            if half == 0:
+                mb.stamp(STAGE, point)
+            else:
+                mb.stamp("attn_wide", point)
+        else:
+            mb.stamp(STAGE, point)
+
+
+@gluon.jit
 def attn_stage(
     mb,
     task,
+    half,
+    seq_len,
+    pair,
+    table,
+    table_stride,
+    k_cache,
+    v_cache,
+    cos_sin,
+    proj,
+    ROPE: gl.constexpr,
+    OWN: gl.constexpr,
+    SPLITS: gl.constexpr,
+    LAYER_WINDOW: gl.constexpr,
+    STAGE: gl.constexpr,
+):
+    """Run attn task ``task``: :func:`_attn_round` for each split it takes.
+
+    One request's task takes one round. With two requests of two splits a task
+    (:func:`has_paired_splits`) the two lengths decide which CTA runs which
+    splits, in one of two ways:
+
+    * Each task runs both its splits. The low task IDs take the shorter
+      request: their CTAs run gate and head tasks first, so they start later.
+    * The requests share: the low task IDs take the longer request. A task
+      runs its own even split, then the odd split of the other request if
+      that one is wide (``WIDE_KEYS`` cached keys). A request that is not
+      wide has both splits in its first round. This way is taken when the
+      longer request is wide and half its keys exceed the shorter one's first
+      round by ``SHARE_MARGIN``.
+
+    Only the CTA of a split changes. Its keys, its output words and the order
+    of its sums are those of the request's own launch.
+
+    Args:
+        half: 1 for an ``attn_wide`` task, else 0 (:func:`attn_wide_task`).
+        pair: The two cached lengths, or ``()`` (:func:`paired_lengths`).
+
+    :func:`_attn_round` describes the other arguments.
+    """
+    C: gl.constexpr = schedule.chain(mb.plan)
+    _stamp(mb, half, STAGE, trace.START)
+    if has_paired_splits(mb.plan, SPLITS) and schedule.rows(mb.plan) == 2 * C:
+        tasks: gl.constexpr = KV_HEADS * (SPLITS // 2)
+        gl.static_assert((tasks & (tasks - 1)) == 0, "one bit is the request")
+        n0, n1 = pair
+        shorter = gl.minimum(n0, n1)
+        longer = gl.maximum(n0, n1)
+        # Sharing saves at most half the longer request less the shorter
+        # one's first round.
+        first = gl.where(shorter >= WIDE_KEYS, shorter // 2, shorter)
+        enough = (longer >= WIDE_KEYS) & (longer // 2 - first >= SHARE_MARGIN)
+        shared = wave_uniform_i32(enough.to(gl.int32))
+        if shared != 0:
+            # XOR with ``tasks`` swaps the requests of a task ID.
+            task = task ^ gl.where(n0 < n1, tasks, 0)
+            peer = gl.where(task < tasks, n1, n0)
+            more = (peer >= WIDE_KEYS).to(gl.int32)
+            for turn in range(1 + wave_uniform_i32(more)):
+                _attn_round(
+                    mb,
+                    task ^ (turn * tasks),
+                    turn,
+                    False,
+                    seq_len,
+                    table,
+                    table_stride,
+                    k_cache,
+                    v_cache,
+                    cos_sin,
+                    proj,
+                    ROPE,
+                    OWN,
+                    SPLITS,
+                    LAYER_WINDOW,
+                    STAGE,
+                )
+        else:
+            _attn_round(
+                mb,
+                task ^ gl.where(n0 > n1, tasks, 0),
+                half,
+                True,
+                seq_len,
+                table,
+                table_stride,
+                k_cache,
+                v_cache,
+                cos_sin,
+                proj,
+                ROPE,
+                OWN,
+                SPLITS,
+                LAYER_WINDOW,
+                STAGE,
+            )
+    else:
+        _attn_round(
+            mb,
+            task,
+            half,
+            False,
+            seq_len,
+            table,
+            table_stride,
+            k_cache,
+            v_cache,
+            cos_sin,
+            proj,
+            ROPE,
+            OWN,
+            SPLITS,
+            LAYER_WINDOW,
+            STAGE,
+        )
+
+
+@gluon.jit
+def _attn_round(
+    mb,
+    task,
+    half,
+    SERIAL: gl.constexpr,
     seq_len,
     table,
     table_stride,
@@ -997,7 +1299,15 @@ def attn_stage(
     (:func:`_group_publish`). Group 1 of the request's last task also takes
     the launch's tokens (:func:`_group_own_step`).
 
+    From ``WIDE_KEYS`` cached keys a request with two splits a task instead
+    has ``SPLITS`` contiguous splits of ``ceil(n / SPLITS)`` keys, each in
+    two key groups that :func:`_group_combine` makes one. The round then takes
+    split ``2 s + half``, and with ``SERIAL`` also split ``2 s + 1`` after it.
+
     Args:
+        half: Which of its two splits the round takes from ``WIDE_KEYS`` cached
+            keys. Not used below, and 0 without two splits a task.
+        SERIAL: Take both splits of a wide request, with ``half`` 0.
         seq_len: int32 ``[rows]``, as head_stage takes it (the request's
             first row's is read).
         table: int32 page tables of the requests, one row each (``PAGE``
@@ -1015,7 +1325,6 @@ def attn_stage(
     # publishing splits 2 s and 2 s + 1.
     PAIRED: gl.constexpr = has_paired_splits(mb.plan, SPLITS)
     NT: gl.constexpr = SPLITS // 2 if PAIRED else SPLITS
-    mb.stamp(STAGE, trace.START)
     req = task // (KV_HEADS * NT)
     g = task % (KV_HEADS * NT) // NT
     s = task % NT
@@ -1030,6 +1339,8 @@ def attn_stage(
     p_layout: gl.constexpr = gl.DotOperandLayout(0, pv_mma, 4)
     v_layout: gl.constexpr = gl.DotOperandLayout(1, pv_mma, 4)
 
+    # Loaded here, not passed in: a task's second round is for the other
+    # request, and two lengths would stay in registers over the first.
     L0 = gl.load(seq_len + base) - 1
     # The cached keys of the splits: from row 0's first key, before L0.
     if LAYER_WINDOW == 0:
@@ -1050,9 +1361,17 @@ def attn_stage(
         # a split, so a chunk is two whole pages). Uniform (an SGPR), so the
         # paths branch on a scalar.
         long = wave_uniform_i32((L0 >= LONG_KEYS).to(gl.int32)) != 0
+        if PAIRED:
+            gl.static_assert(WIDE_KEYS >= LONG_KEYS, "wide splits: the long path")
+            wide = wave_uniform_i32((L0 >= WIDE_KEYS).to(gl.int32)) != 0
+            per = gl.where(wide, (L0 + SPLITS - 1) // SPLITS, per)
         if PAGES:
             per = gl.where(long, (per + PAGE - 1) // PAGE * PAGE, per)
-    lo = first + s * per
+    # The round's run of ``per`` keys: a wide split, else the task's number.
+    run = s
+    if PAIRED:
+        run = gl.where(wide, 2 * s + half, s)
+    lo = first + run * per
     hi = gl.minimum(lo + per, L0)
     if GROUPED:
         # In SGPRs: the copies' descriptors derive from them.
@@ -1086,45 +1405,45 @@ def attn_stage(
             gl.arange(0, PAGE, gl.SliceLayout(1, pcl))[:, None] * KV_STRIDE
             + gl.arange(0, HEAD, gl.SliceLayout(0, pcl))[None, :]
         )
-        pa = hi * 0
-        pb = hi * 0
-        pages = gl.zeros([BN], gl.int32, gl.SliceLayout(1, cl))
         if PAGES:
             if long:
-                p0a = _page_of(table, lo, hi)
-                p0b = _page_of(table, lo + PAGE, hi)
-                p1a = _page_of(table, lo + BN, hi)
-                p1b = _page_of(table, lo + BN + PAGE, hi)
-                pa = _page_of(table, lo + 2 * BN, hi)
-                pb = _page_of(table, lo + 2 * BN + PAGE, hi)
-                _issue_chunk(
-                    k_ring, v_ring, 0, p0a, p0b, k_cache, v_cache, g, lo, hi, offs
-                )
-                _issue_chunk(
-                    k_ring, v_ring, 1, p1a, p1b, k_cache, v_cache, g, lo + BN, hi, offs
+                pa, pb, pages = _first_chunks(
+                    k_ring,
+                    v_ring,
+                    table,
+                    k_cache,
+                    v_cache,
+                    g,
+                    lo,
+                    hi,
+                    offs,
+                    dv,
+                    cl,
+                    True,
                 )
             else:
-                page0 = _load_pages(table, lo, hi, cl)
-                page1 = _load_pages(table, lo + BN, hi, cl)
-                pages = _load_pages(table, lo + 2 * BN, hi, cl)
-                _issue_kv(k_ring, v_ring, 0, page0, k_cache, v_cache, g, lo, hi, dv, cl)
-                _issue_kv(
-                    k_ring, v_ring, 1, page1, k_cache, v_cache, g, lo + BN, hi, dv, cl
+                pa, pb, pages = _first_chunks(
+                    k_ring,
+                    v_ring,
+                    table,
+                    k_cache,
+                    v_cache,
+                    g,
+                    lo,
+                    hi,
+                    offs,
+                    dv,
+                    cl,
+                    False,
                 )
         else:
-            page0 = _load_pages(table, lo, hi, cl)
-            page1 = _load_pages(table, lo + BN, hi, cl)
-            pages = _load_pages(table, lo + 2 * BN, hi, cl)
-            _issue_kv(k_ring, v_ring, 0, page0, k_cache, v_cache, g, lo, hi, dv, cl)
-            _issue_kv(
-                k_ring, v_ring, 1, page1, k_cache, v_cache, g, lo + BN, hi, dv, cl
+            pa, pb, pages = _first_chunks(
+                k_ring, v_ring, table, k_cache, v_cache, g, lo, hi, offs, dv, cl, False
             )
     else:
-        page0 = _load_pages(table, lo, hi, cl)
-        page1 = _load_pages(table, lo + BN, hi, cl)
-        pages = _load_pages(table, lo + 2 * BN, hi, cl)
-        _issue_kv(k_ring, v_ring, 0, page0, k_cache, v_cache, g, lo, hi, dv, cl)
-        _issue_kv(k_ring, v_ring, 1, page1, k_cache, v_cache, g, lo + BN, hi, dv, cl)
+        _, _, pages = _first_chunks(
+            k_ring, v_ring, table, k_cache, v_cache, g, lo, hi, None, dv, cl, False
+        )
 
     if OWN:
         # q of the 8 heads of every row, and the launch's k and v, from this
@@ -1142,7 +1461,14 @@ def attn_stage(
                 mb.row_offset(base + k_tok)[:, :, None] + v_at,
             ),
         )
-    mb.stamp(STAGE, trace.READY)
+    # With two requests a task's trace covers both its rounds: the first READY,
+    # the last COMPUTED and the last END.
+    if PAIRED and schedule.rows(mb.plan) == 2 * C:
+        if not trace.disabled(mb.trace):
+            if half == 0:
+                mb.stamp(STAGE, trace.READY)
+    else:
+        _stamp(mb, half, STAGE, trace.READY)
     q_lo, q_hi = _pair_values(got_q, eq, 2)
     inv_q = gl.rsqrt(gl.sum(q_lo * q_lo + q_hi * q_hi, axis=1) / HEAD + EPS)[:, None]
     q_lo = q_lo * inv_q * Q_GAIN
@@ -1327,7 +1653,7 @@ def attn_stage(
     # group 1 (its last split).
     gl.barrier()
     if PAIRED:
-        if s == NT - 1:
+        if run == gl.where(wide, SPLITS, NT) - 1:
             m_w, l_w, acc_w = _group_own_step(q, cur_k, cur_v, m_w, l_w, acc_w, C)
     elif s == SPLITS - 1:
         u = gl.arange(0, KT, gl.SliceLayout(0, qk_mma))
@@ -1343,64 +1669,81 @@ def attn_stage(
             p_layout,
             QK_SCALE,
         )
-    mb.stamp(STAGE, trace.COMPUTED)
+    _stamp(mb, half, STAGE, trace.COMPUTED)
     if PAIRED:
-        _group_publish(mb, m_w, l_w, acc_w, base, g, s, C, SPLITS)
-    else:
-        l_acc = gl.convert_layout(l, gl.SliceLayout(1, pv_mma))
-        out = acc / gl.where(l_acc > 0, l_acc, 1.0)[:, None]
-        lse = gl.where(l > 0, m + gl.log2(gl.where(l > 0, l, 1.0)), float("-inf"))
-        r = gl.arange(0, QM, gl.SliceLayout(1, pv_mma))
-        c = gl.arange(0, HEAD, gl.SliceLayout(0, pv_mma))
-        part = ((s * KV_HEADS + g) * GROUP + r[:, None] % GROUP) * HEAD + c[None, :]
-        if _zs(mb.plan, STAGE):
-            gl.static_assert(
-                _part_zs_fits(mb.plan, SPLITS), "part_zs holds ZS_ROWS rows of words"
-            )
-            gl.static_assert(
-                _lse_zs_fits(mb.plan, SPLITS), "lse_zs holds a row's LSE pairs"
-            )
-            # Zero-sentinel words, each its own flag (row r's start at word
-            # r * _zs_row_words(SPLITS)), and the LSE as tagged pairs: no wait
-            # for the stores, no barrier, no flag.
-            mb.store_zs(
-                "part_zs",
-                (base + r[:, None] // GROUP) * _zs_row_words(SPLITS) + part,
-                out,
-                # (c >= 0) is always true: it broadcasts the row mask to the tile.
-                mask=(r < C * GROUP)[:, None] & (c >= 0)[None, :],
-            )
-            puts.put(
+        if wide:
+            if SERIAL:
+                # Split 2 s + 1 follows. Its first copies run while split 2 s
+                # is published.
+                lo = hi
+                hi = wave_uniform_i32(gl.minimum(lo + per, L0))
+                pa, pb, pages = _first_chunks(
+                    k_ring,
+                    v_ring,
+                    table,
+                    k_cache,
+                    v_cache,
+                    g,
+                    lo,
+                    hi,
+                    offs,
+                    dv,
+                    cl,
+                    PAGES,
+                )
+            _publish_split(
                 mb,
-                "lse_zs",
-                mb.row_offset(base + qi // GROUP)
-                + s * Q_HEADS
-                + g * GROUP
-                + qi % GROUP,
-                lse,
-                mask=qi < C * GROUP,
+                *_group_combine(m_w, l_w, acc_w, m, l, acc),
+                base,
+                g,
+                run,
+                C,
+                SPLITS,
+                STAGE,
             )
+            if SERIAL:
+                m_w, l_w, acc_w = _group_loop(
+                    q,
+                    q8,
+                    k_ring,
+                    v_ring,
+                    table,
+                    k_cache,
+                    v_cache,
+                    g,
+                    lo,
+                    hi,
+                    pa,
+                    pb,
+                    offs,
+                    pages,
+                    dv,
+                    cl,
+                    FP8QK,
+                    PAGES,
+                )
+                gl.barrier()
+                if s == NT - 1:
+                    m_w, l_w, acc_w = _group_own_step(
+                        q, cur_k, cur_v, m_w, l_w, acc_w, C
+                    )
+                # Replaces the stamp after split 2 s.
+                _stamp(mb, half, STAGE, trace.COMPUTED)
+                _publish_split(
+                    mb,
+                    *_group_combine(m_w, l_w, acc_w, m, l, acc),
+                    base,
+                    g,
+                    run + 1,
+                    C,
+                    SPLITS,
+                    STAGE,
+                )
         else:
-            # Plain words (row r's copy starts at word 2 row_offset(r)), then the
-            # flag.
-            mb.store_words(
-                "part",
-                2 * mb.row_offset(base + r[:, None] // GROUP) + part,
-                out,
-                # (c >= 0) is always true: it broadcasts the row mask to the tile.
-                mask=(r < C * GROUP)[:, None] & (c >= 0)[None, :],
-            )
-            mb.store_words(
-                "lse",
-                2 * mb.row_offset(base + qi // GROUP)
-                + s * Q_HEADS
-                + g * GROUP
-                + qi % GROUP,
-                lse,
-                mask=qi < C * GROUP,
-            )
-            puts.raise_flag(mb, "pflag", mb.row_offset(base) + g * SPLITS + s)
-    mb.stamp(STAGE, trace.END)
+            _group_publish(mb, m_w, l_w, acc_w, base, g, s, C, SPLITS)
+    else:
+        _publish_split(mb, m, l, acc, base, g, s, C, SPLITS, STAGE)
+    _stamp(mb, half, STAGE, trace.END)
 
 
 @gluon.constexpr_function
