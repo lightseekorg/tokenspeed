@@ -481,6 +481,18 @@ class QwenGDNRecipe(CacheRecipe):
         return bool(self.num_draft_layers) and self.server_args.speculative_draft_tree
 
     @cached_property
+    def verifies_draft_window(self) -> bool:
+        """Whether the target linear backend verifies multiple tokens.
+
+        DUMMY has no draft layers. A prefill worker keeps the logical width
+        for cache geometry but builds its linear backend at width one.
+        """
+        return self._verify_width > 1 and not (
+            self.pd_disaggregation_enabled
+            and self.server_args.disaggregation_mode == "prefill"
+        )
+
+    @cached_property
     def replay_ssm(self) -> bool:
         """Whether the GDN backend replays the SSM state instead of staging it."""
         linear = self.attn_config.component(LinearAttnConfig)
@@ -488,11 +500,10 @@ class QwenGDNRecipe(CacheRecipe):
             return False
         if linear.history_capacity is not None:
             return True
-        if not self.num_draft_layers:
+        if not self.verifies_draft_window:
             return False
         if not (
             self.server_args.enable_replay_ssm
-            and int(self.server_args.speculative_num_draft_tokens) > 1
             and torch.device(self.attn_config.device).type == "cuda"
         ):
             return False
@@ -520,11 +531,9 @@ class QwenGDNRecipe(CacheRecipe):
         """Return bytes needed to stage the GDN verify window."""
         if self._retained_replay_bytes is not None:
             return self._retained_replay_bytes
-        if not self.num_draft_layers:
+        if not self.verifies_draft_window:
             return 0
-        verify_rows = self.attn_config.max_bs * (
-            int(self.server_args.speculative_num_draft_tokens) + 1
-        )
+        verify_rows = self.attn_config.max_bs * (self._verify_width + 1)
         # Replay reconstructs the ssm state, so only the conv checkpoint is
         # staged; the backend reads the same decision off the linear component.
         staged = verify_rows * sum(
@@ -549,7 +558,7 @@ class QwenGDNRecipe(CacheRecipe):
             gdn_tree_verify_needs_node_states,
         )
 
-        nodes = int(self.server_args.speculative_num_draft_tokens)
+        nodes = self._verify_width
         if (
             not self.draft_tree
             or not linear_attn.tree_node_state_workspace
@@ -620,7 +629,7 @@ class QwenGDNRecipe(CacheRecipe):
         num_layers = sum(
             layer_type == LINEAR_ATTENTION for layer_type in self.target_layer_types
         )
-        verify_width = int(self.server_args.speculative_num_draft_tokens)
+        verify_width = self._verify_width
         rows = self.attn_config.max_bs * verify_width
         payload = num_layers * rows * row_width * self.attn_config.dtype.itemsize
         parameters = num_layers * 2 * num_v_heads * torch.float32.itemsize
