@@ -203,12 +203,13 @@ class MuseIrisState:
     route or routed-sum RS. Both wait at entry for every peer, so they close
     the packet, and both keep their exit waits.
 
-    At TP4 (192..256 rows, ``rows % 4 == 0``, BF16 payload), the fused Lamport
-    two-shot branch of ``reduce_scatter_owned_routed_rmsnorm_sum`` has no entry
-    wait, ignores ``exit_wait``, and leaves no open producer source: every rank
-    owns rows and returns only after polling all three peers' data from this
-    launch on the same stream (including graph replay), which closes the
-    preceding MoE-input packet.
+    At TP4 (``_MUSE_OWNED_MIN_ROWS`` to ``_MUSE_ROUTED_TWOSHOT_MAX_ROWS`` rows,
+    ``rows % 4 == 0``, BF16 payload), the fused Lamport two-shot branch of
+    ``reduce_scatter_owned_routed_rmsnorm_sum`` has no entry wait, ignores
+    ``exit_wait``, and leaves no open producer source: every rank owns rows and
+    returns only after polling all three peers' data from this launch on the
+    same stream (including graph replay), which closes the preceding MoE-input
+    packet.
 
     The residual boundary writes the next layer's input rows straight into S
     (``acquire_owned_gather_source``) with write-through stores, so the row
@@ -1408,14 +1409,14 @@ class MuseIrisState:
         borrows pull scratch until the next producer or collective call.
         ``payload`` (MUSE_PAYLOADS) is the encoding peers pull. ``exit_wait``
         finishes peers' reads of the weighted sums before returning; without
-        it see "Owned-row exit waits". At TP4 (192..256 rows, ``rows % 4 == 0``,
-        BF16 payload), the fused Lamport two-shot branch ignores ``exit_wait``,
+        it see "Owned-row exit waits". At TP4 (``_MUSE_OWNED_MIN_ROWS`` to
+        ``_MUSE_ROUTED_TWOSHOT_MAX_ROWS`` rows, ``rows % 4 == 0``, BF16
+        payload), the fused Lamport two-shot branch ignores ``exit_wait``,
         closes the preceding MoE-input packet by polling all three peers' data
         on the same stream, and leaves no open producer source.
         """
         if not (
-            num_tokens >= 192
-            and self.can_use_owned_rows(num_tokens)
+            self.can_use_owned_rows(num_tokens)
             and topk == 8
             and routes.ndim == 2
             and routes.shape[1] == 4096
@@ -1464,10 +1465,10 @@ class MuseIrisState:
                 compile_only=False,
             )
             # Safe under single-stream execution (including graph replay):
-            # rows >= 192 and rows % 4 == 0 guarantee every rank owns rows and
-            # returns only after polling all three peers' data from this launch,
-            # closing the preceding MoE-input packet; the fused kernel reads no
-            # producer buffer, so no peer reads remain open on return.
+            # rows % 4 == 0 gives every rank at least one row, so each returns
+            # only after polling all three peers' data from this launch, closing
+            # the preceding MoE-input packet; the fused kernel reads no producer
+            # buffer, so no peer reads remain open on return.
             self._record_peer_reads(output, True)
             return output
         if not int8_block16:
