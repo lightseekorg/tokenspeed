@@ -39,6 +39,10 @@ import torch.nn.functional as F
 from tokenspeed_kernel.ops.activation.triton import rmsnorm_gated_sigmoid
 from tokenspeed_kernel.ops.attention.prologue import KVCacheFormat, LatentKVCache
 from tokenspeed_kernel.ops.gemm import mm as kernel_mm
+from tokenspeed_kernel.ops.gemm import (
+    mv_gate_rmsnorm_gated_sigmoid,
+    mv_gate_rmsnorm_gated_sigmoid_supported,
+)
 from tokenspeed_kernel.ops.model.glm53_flash.monokernel import (
     Glm53FlashDsaCaches,
     Glm53FlashDsaFront,
@@ -87,6 +91,7 @@ from tokenspeed.runtime.layers.dense.fp8 import (
     apply_on_rows,
     takes_group_fp8_rows,
 )
+from tokenspeed.runtime.layers.dense.unquant import UnquantizedLinearMethod
 from tokenspeed.runtime.layers.layernorm import FusedRMSNorm, LayerNorm, RMSNorm
 from tokenspeed.runtime.layers.linear import (
     ColumnParallelLinear,
@@ -735,7 +740,9 @@ class Glm53FlashKDA(nn.Module):
             self.fused_qkvbfg_a_split_sizes,
             dim=-1,
         )
-        output_gate = self.g_b_proj(g_a)[0]
+        # Decode rows project the output gate inside the gated norm's launch.
+        gate_in_norm = self._output_norm_projects_gate(g_a)
+        output_gate = None if gate_in_norm else self.g_b_proj(g_a)[0]
         # The KDA backend reads q, k and v as strided views of the projection
         # rows in every mode, so no packed copy is made.
         conv_versions = (
@@ -778,16 +785,40 @@ class Glm53FlashKDA(nn.Module):
         core_output = core_output.reshape(
             num_tokens, self.local_num_heads * self.head_dim
         )
-        core_output = rmsnorm_gated_sigmoid(
-            core_output.contiguous(),
-            output_gate.contiguous(),
-            self.o_norm.weight,
-            self.o_norm.variance_epsilon,
-            self.local_num_heads,
-            self.head_dim,
-            enable_pdl=pdl_enabled(),
-        )
+        if gate_in_norm:
+            # Bit for bit the g_b_proj GEMV and the gated norm below.
+            core_output = mv_gate_rmsnorm_gated_sigmoid(
+                core_output.contiguous(),
+                g_a,
+                self.g_b_proj.weight,
+                self.o_norm.weight,
+                self.o_norm.variance_epsilon,
+            )
+        else:
+            core_output = rmsnorm_gated_sigmoid(
+                core_output.contiguous(),
+                output_gate.contiguous(),
+                self.o_norm.weight,
+                self.o_norm.variance_epsilon,
+                self.local_num_heads,
+                self.head_dim,
+                enable_pdl=pdl_enabled(),
+            )
         return self.o_proj(core_output, out=out)[0]
+
+    def _output_norm_projects_gate(self, g_a: torch.Tensor) -> bool:
+        """Whether one launch can run ``g_b_proj`` on ``g_a`` and the gated
+        output norm: ``g_b_proj``'s own matmul must be the GEMV that launch
+        reproduces."""
+        method = self.g_b_proj.quant_method
+        return (
+            type(method) is UnquantizedLinearMethod
+            and not method.batch_invariant
+            and self.g_b_proj.bias is None
+            and mv_gate_rmsnorm_gated_sigmoid_supported(
+                g_a, self.g_b_proj.weight, self.o_norm.weight
+            )
+        )
 
 
 class Glm53FlashIndexer(GlmDsaIndexer):
@@ -1498,8 +1529,10 @@ def _reduce_mhc_post(
     all-reduced over ``group``.
 
     A sublayer output in producer-direct memory (``_all_reduce_output``)
-    reduces and post-maps in one kernel where the backend has it; any other
-    output takes the all-reduce, then the post-mapping.
+    reduces and post-maps in one kernel where the backend has it, and so
+    does one in ordinary memory (the dense MLPs') within the group's Lamport
+    two-shot (``glm53_flash_lamport_two_shot_capacities``); any other output
+    takes the all-reduce, then the post-mapping.
     """
     fused = all_reduce_mhc_post(
         hidden_states,
@@ -1511,6 +1544,39 @@ def _reduce_mhc_post(
     if fused is not None:
         return fused
     return mhc_post(all_reduce(hidden_states, group), residual_streams, post, comb)
+
+
+def glm53_flash_lamport_two_shot_capacities(
+    mapping: Mapping, hidden_size: int, max_decode_tokens: int
+) -> dict[Group, int]:
+    """The groups whose decode all-reduces take the Lamport two-shot, with
+    the most elements one carries: every rank of a decode or verify forward,
+    ``max_decode_tokens`` rows of ``hidden_size``.
+
+    Every attention and MLP output reduces with the mHC post
+    (``_reduce_mhc_post``), on the attention TP, dense TP and MoE TP-EP
+    groups. Where the backend prepares the two-shot (gfx950 TP4), those
+    reduce and post-map in one launch whether the output is producer-direct
+    (attention, MoE) or ordinary (the dense MLPs, which then skip the staging
+    copy). At decode sizes it beats both the fused pull and the staged
+    reduce followed by a separate post; larger payloads (prefill chunks)
+    keep the pull.
+
+    Args:
+        mapping: The model's parallel mapping.
+        hidden_size: Width of the reduced rows.
+        max_decode_tokens: Most token rows of a decode or verify forward.
+
+    Returns:
+        Each group of more than one rank, in the mapping's role order, with
+        its capacity in elements.
+    """
+    groups = (mapping.attn.tp_group, mapping.dense.tp_group, mapping.moe.tp_ep_group)
+    return {
+        group: max_decode_tokens * hidden_size
+        for group in dict.fromkeys(groups)
+        if len(group) > 1
+    }
 
 
 class Glm53FlashDecoderLayer(nn.Module):
@@ -2309,6 +2375,16 @@ class Glm53FlashForConditionalGeneration(nn.Module):
                 model, self.mapping, model.config.decode_tokens_per_request
             )
         self.monokernel.pack()
+
+    def lamport_two_shot_capacities(self, max_decode_tokens: int) -> dict[Group, int]:
+        """The groups whose decode all-reduces take the Lamport two-shot
+        (``glm53_flash_lamport_two_shot_capacities``); startup reserves and
+        prepares them. None in encoder-only mode."""
+        if self.language_model is None:
+            return {}
+        return glm53_flash_lamport_two_shot_capacities(
+            self.mapping, self.language_model.config.hidden_size, max_decode_tokens
+        )
 
     def prepare_communication_runtime(self, max_num_tokens: int) -> bool:
         """Allocate the launches' mailbox on the Iris heap (which must happen

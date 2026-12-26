@@ -829,6 +829,19 @@ class AutoBackend(CommBackend):
             return False
         return self._iris.prepare_all_reduce_runtime(group, dtype)
 
+    def reserve_lamport_two_shot(
+        self, group: Group, max_numel: int, dtype: torch.dtype
+    ) -> None:
+        if self.can_prepare_all_reduce_buffers(group, dtype):
+            self._iris.reserve_lamport_two_shot(group, max_numel, dtype)
+
+    def prepare_lamport_two_shot(
+        self, group: Group, max_numel: int, dtype: torch.dtype
+    ) -> bool:
+        if not self.can_prepare_all_reduce_buffers(group, dtype):
+            return False
+        return self._iris.prepare_lamport_two_shot(group, max_numel, dtype)
+
     def can_acquire_all_reduce_outputs(
         self,
         shapes: tuple[tuple[int, ...], ...],

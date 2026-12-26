@@ -477,6 +477,31 @@ class CommBackend(ABC):
         """Prepare ordinary reductions that may first be selected by a small batch."""
         return False
 
+    def reserve_lamport_two_shot(
+        self, group: Group, max_numel: int, dtype: torch.dtype
+    ) -> None:
+        """Reserve the memory :meth:`prepare_lamport_two_shot` takes for
+        ``group``, before the backend's shared buffers exist. Nothing where
+        the backend prepares none."""
+
+    def prepare_lamport_two_shot(
+        self, group: Group, max_numel: int, dtype: torch.dtype
+    ) -> bool:
+        """Collectively prepare ``group``'s Lamport two-shot all-reduce.
+
+        Payloads of up to ``max_numel`` elements then reduce through it, with
+        data as the ready signal instead of device barriers: producer-direct
+        outputs (``all_reduce``) and ``all_reduce_mhc_post``, which then also
+        takes partials in ordinary memory. Every rank of ``group`` calls this
+        in the same order, before graph capture, after
+        :meth:`reserve_lamport_two_shot`.
+
+        Returns:
+            Whether the group's Lamport two-shot serves ``max_numel``
+            elements; False keeps the group's other reductions.
+        """
+        return False
+
     def can_acquire_all_reduce_outputs(
         self,
         shapes: tuple[tuple[int, ...], ...],

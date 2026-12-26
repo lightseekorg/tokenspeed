@@ -417,7 +417,11 @@ order on every rank, so overlapping groups retain symmetric heap offsets.
 With `--allreduce-quantization`, the quantized fused all-reduce of the
 attention TP group reserves its Iris heap bytes at the start of this phase,
 before any preparation creates the heap, and allocates its mailboxes after
-the ordinary reductions, sized by the largest forward.
+the ordinary reductions, sized by the largest forward. The groups a model
+declares for the Lamport two-shot all-reduce (`lamport_two_shot_capacities`,
+sized by the largest decode forward) follow the same pattern: their heap is
+reserved at the start of the phase and the two-shot is prepared right after
+the ordinary reductions, before graph capture.
 Pipeline, weight-sharing and named groups keep their separate communication
 lifecycles.
 

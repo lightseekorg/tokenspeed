@@ -2252,6 +2252,7 @@ def test_every_boot_leaves_the_receive_pool_out_of_the_cache_budget(
         model=torch.nn.Module(),
         prepare_multimodal_runtime=lambda: None,
         prepare_communication_runtime=lambda tokens: None,
+        lamport_two_shot_capacities=lambda max_decode_tokens: {},
     )
     monkeypatch.setattr(factory, "create_model_runner", lambda *a: (target, None))
     monkeypatch.setattr(device, "probe_arena_floor", lambda *a, **k: 8)
