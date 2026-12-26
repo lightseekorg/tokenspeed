@@ -595,6 +595,38 @@ output's MFMA chain is fixed by the constexprs alone.
 - Weight loads are streaming (`.cg`). K loops are unrolled: a loop-carried
   register copy of a pending load waits for the load and serializes the chunks.
 
+### gfx950 gate projection with the gated norm
+
+`gluon_gate_gemv_gated_norm_gfx950` (`gemm/fp16/gemv.py`) computes
+`rmsnorm_gated_sigmoid(x, a @ w.T, norm_w)`: a KDA output gate's
+up-projection and the per-head gated RMSNorm in one launch.
+
+#### Contract
+
+- `x` and `out` are `[M, N]` BF16 rows with unit inner stride (`N / 128`
+  heads of 128), `a` the `[M, K]` gate input with unit inner stride (a
+  strided column view of the fused projection), `w` its contiguous `[N, K]`
+  weight, `norm_w` the `[128]` norm weight; `2 <= M <= 16`.
+- `out` is bitwise `launch_gluon_gemv_a16w16_gfx950(a, w)` followed by
+  `rmsnorm_gated_sigmoid`. `gemm.mv_gate_rmsnorm_gated_sigmoid` takes it only
+  where `gemm.mm` selects that GEMV for `a`: one row takes the GEMV's FMA
+  tile, and past 16 rows `mm` keeps its own GEMM, so those rows keep the two
+  calls.
+- One binary per shape and `_config` tiling: `M` and the row strides are
+  runtime arguments.
+
+#### Algorithm
+
+Programs take the decode GEMV's tiling (`rows = cdiv(N, CUs)` columns, which
+must lie in one head) and its MFMA tile for the gate (`_mfma_tile_sums`, the
+same K step and waves), rounded to BF16 as the GEMV stores it. Each program
+also loads its head's rows of `x` (a few KB, shared through L2 by the head's
+programs) and sums their squares in the Triton gated norm's lane order (8
+values a lane, 16 lanes a head row), then scales its own columns with that
+kernel's products. On MI350X, 16 cold layers of GLM-5.3-Flash's TP4 shape
+(N = 2048, K = 128) in a graph take 3.1 us a layer at 6 rows and 3.3 us at
+12, against 4.6-4.7 us for the GEMV and the gated norm.
+
 ### gfx950 weight-only FP8 decode GEMV
 
 `gluon_gemv_a16w8_gfx950` (`gemm/fp16/gemv.py`) computes
