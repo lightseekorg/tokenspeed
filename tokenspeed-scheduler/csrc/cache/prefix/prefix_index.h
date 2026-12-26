@@ -1827,7 +1827,12 @@ private:
         return *cache_entries_by_pool_.emplace_back(&pool, std::move(entries)).second;
     }
     CacheEntries* findCacheEntries(const BlockPool& pool) {
-        return const_cast<CacheEntries*>(std::as_const(*this).findCacheEntries(pool));
+        for (const auto& [owner, cache_index] : cache_entries_by_pool_) {
+            if (owner == &pool) {
+                return cache_index.get();
+            }
+        }
+        return nullptr;
     }
     const CacheEntries* findCacheEntries(const BlockPool& pool) const {
         for (const auto& [owner, cache_index] : cache_entries_by_pool_) {
