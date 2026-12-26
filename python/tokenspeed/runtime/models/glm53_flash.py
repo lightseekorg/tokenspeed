@@ -1528,10 +1528,9 @@ def glm53_flash_lamport_two_shot_capacities(
     groups. Where the backend prepares the two-shot (gfx950 TP4), those
     reduce and post-map in one launch whether the output is producer-direct
     (attention, MoE) or ordinary (the dense MLPs, which then skip the staging
-    copy). On MI350X TP4 at 6-48 rows of 4096 it took 5.4-8.0 us, against
-    7.7-12.5 us for the fused pull and 13.8-17.4 us for the staged reduce
-    and a separate post (CUDA graph replay). Larger payloads (prefill
-    chunks) keep the pull.
+    copy). At decode sizes it beats both the fused pull and the staged
+    reduce followed by a separate post; larger payloads (prefill chunks)
+    keep the pull.
 
     Args:
         mapping: The model's parallel mapping.
