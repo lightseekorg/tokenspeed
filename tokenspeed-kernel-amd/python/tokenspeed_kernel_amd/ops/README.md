@@ -104,6 +104,19 @@ direct-to-LDS loads reach 5.8–5.9 TB/s, and operand-layout loads reach
 
 ## GEMM
 
+### gfx1151 small BF16 projections
+
+`gluon_mm_bf16_decode_gfx1151` reads the original contiguous BF16
+`[N, 2048]` weights for `N = 12352` or `248320`. It accepts one or two
+activation rows and a contiguous BF16 result. The operands and result need
+32-byte alignment. Tuned hipBLASLt replays keep the library path.
+
+One wave produces 16 output channels. It prefetches the next 128 columns
+while the current tile accumulates in FP32 with WMMA. Each wave starts
+one tile later than its predecessor and wraps around K, matching the block
+order of the tested default library solution. It stores only the valid
+columns of the transposed result and needs no second copy of the weights.
+
 ### gfx950 BF16 projections with FP32 output
 
 `gfx950/gemm/fp16/fp32_output.py` returns FP32 output for the measured `[N,K]`
@@ -2871,6 +2884,29 @@ that register-heavy kernel 7 us at 129 and 192 rows. That pass covers 16
 heads per program and loads even and odd dims separately, so the rotation
 needs no lane swap; it costs no more than `rope_inplace` over the real heads.
 
+### gfx1151 QSA sparse attention
+
+`gluon_qsa_sparse_attention_gfx1151` serves BF16 Q, K and V with 256 channels
+per head and 1 to 16 query heads per KV head. Head dimensions and each row
+of physical slots must be contiguous. The head and row strides can otherwise
+vary. The registration leaves FP8 and FP4 caches on the portable path.
+
+Four waves process a row, KV head and split. They stage Q in LDS and read it
+128 channels at a time to limit register pressure. Pairs of waves compute
+the two 16-slot halves of each score tile with RDNA 3 WMMA. The kernel
+redistributes the scores before softmax to match the portable reduction
+order, then partitions the value channels across the four waves.
+
+A tile without a positive slot contributes no probability mass or values.
+Skipping it saves both KV gathers and both matrix products. Each tile is
+checked independently, since the causal suffix may follow an empty tile.
+In a partially valid tile, masked lanes read finite slot 1. Slot 0 may hold
+NaNs. Empty rows return zeros. The split boundaries, 32-slot tile order,
+BF16 probability rounding and FP32 split merge follow the Triton path.
+For split rows, one wave per query head finds the maximum log-sum-exp
+across splits in parallel. It then accumulates the partials in split
+order before writing the contiguous BF16 result.
+
 ### gfx950 QSA sparse attention
 
 `gluon_qsa_sparse_attention_gfx950` serves `qsa_sparse_attention`: each query
@@ -3649,6 +3685,48 @@ Non-causal FP8 launches with prefixes of at most 16 tiles compile with
 so one block's latency bounds the launch. Longer prefixes keep the default
 scheduler, which is 3–5% faster there.
 
+### gfx1151 GDN verify with retained history
+
+`gluon_gdn_decode_mtp_retained_gfx1151` verifies chains of one to four
+tokens with BF16 queries, keys and values, 128-wide heads and a read-only
+FP32 K-last state. Request-major projections can have padding between
+tokens. Q and K row starts must be 8-byte aligned. The caller supplies
+contiguous FP32 history records and reserves room for the entire chain.
+
+One wave handles 32 value channels of a head. FP32 vector multiply-adds
+keep the four verification rows together without padding a matrix
+instruction to 16 rows. The wave projects the page in 16-column slices
+and applies accepted corrections to those projections in groups of 16.
+A four-row triangular solve produces the new corrections and BF16 outputs.
+The wave writes candidate corrections only to live slots. The first wave
+of a value head writes log decays, and the first value head of each group
+also writes the normalized keys. The launch owns no persistent buffers.
+
+### gfx1151 GDN chunked prefill
+
+`gluon_gdn_chunk_prefill_gfx1151` handles classic BF16 GDN with 128-wide
+key and value heads. Each key head serves an integer number of value heads.
+The public op supplies a dense K-last initial state and packed sequence
+offsets. The result includes a BF16 output and, when requested, an FP32
+K-last final state. GDP, decay clamps, intermediate states and checkpoint
+writes retain their existing providers.
+
+For each 64-token chunk, the kernel sequence normalizes Q/K when requested,
+scans the log gates and forms the strictly lower triangular key products.
+A 16-row diagonal solve and FP32 block products produce the inverse. Eight
+32-column WMMA tiles compute W and U per value head. Adjacent programs
+visit heads of the same chunk first to reuse the inverse in L2.
+
+Each state program carries two 64 by 32 FP32 tiles across the sequence.
+It saves BF16 copies for the output stage, which processes 32 queries at a
+time. The final multiply-add follows the portable path's rounding order,
+including the 16-row output tile used for short packed batches. The launch
+reuses the existing device chunk plans. Graph replay can mask surplus
+chunks when both the 16-row and 64-row chunk counts fit the captured
+plans. Arbitrary repartitioning at fixed token count can grow either plan,
+so this provider does not advertise device-only replay bounds. All other
+scratch storage belongs to one call.
+
 ### gfx950 GDN decode and MTP verify
 
 Two kernels run the sigmoid-gated delta-rule recurrence over the K-last
@@ -4084,6 +4162,47 @@ libdevice `exp` and round-to-nearest division. The draft top-k repeats an
 argmax that breaks ties toward the lower slot.
 
 ## MoE
+
+### gfx1151 routed experts
+
+`gluon_fp8_moe_apply_gfx1151` and `gluon_mxfp4_moe_apply_gfx1151` read the
+original linear gate/up and down weights. Each wave computes 16 route rows
+with BF16 WMMA and FP32 accumulation. For up to four tokens with at most
+one route per eight experts, the first occurrence of each expert in a
+16-slot window projects all matching rows. This lets consecutive tokens
+share weights without a separate routing pass. FP8 uses this schedule
+only for split-K and at most 16 slots. Grouping across windows avoids
+repeating the FP8 weight loads for each K split.
+
+Larger batches group route ids by expert. Each expert reserves consecutive
+16-row tiles. Adjacent waves visit the same weight columns across tiles.
+Both projections scatter to the original slots, so the final FP32 sum
+follows top-k order regardless of the order in which slots were assigned.
+Invalid expert ids contribute zero. All scratch belongs to the invocation
+or graph. Route tables are rebuilt on replay. The launcher accepts at most
+16,384 routes and at most 64 routes per expert on average. The route-id
+matrix, gate/up and route-output buffers are capped at 32, 32 and 64 MiB
+respectively.
+
+Block FP8 decodes E4M3 to BF16 and scales each FP32 partial after 128
+columns. Short batches can split at those boundaries, using up to 8 MiB
+for partials and reducing them in K order. Otherwise a persistent grid
+walks the occupied tiles and fuses gate and up with SwiGLU.
+The combine masks loads from dropped routes so the down projection can
+write into uninitialized storage. Valid rows are accumulated in slot order.
+
+Dynamic MXFP4 decodes E2M1 weight pairs with an E8M0 scale per 32 values.
+The down projection consumes the quantized product of the BF16 SiLU result
+and the BF16 up projection. Activation quantization preserves the portable
+AMD kernel's 32-bit shift behavior for tiny normalized values. For example,
+at unit scale, `2^-33` becomes `0.5` on both paths while the mathematical
+E2M1 reference rounds it to zero. This keeps routing across the workspace
+limit from changing the quantizer. The expanded BF16 activations are shared
+across output column tiles. If only the loaded module specifies SiTU or
+expert parallelism, the same weights run on portable Triton.
+For invalid experts, the activation pass skips the unwritten gate and up
+values and clears only those route outputs. Every valid route overwrites
+its own gate, up and output rows, including on graph replay.
 
 ### Packed FP8 routed experts on gfx950
 
@@ -5337,6 +5456,18 @@ From 769 to 1536 rows, each CTA of the main kernel takes one K tile
 (`SINGLE_TILE`, no pair loop), and `gluon_mhc_shifted_finish_decode_gfx950`
 finishes one token a CTA: it reads the whole collapse row and sums its squares
 itself.
+
+### gfx1151 Qwen4 hyper-connection mix
+
+`gluon_hyperconnection_mix_gfx1151` handles 1 to 16 BF16 rows, four branches
+of width 2048, and rank 256. It requires contiguous, 16-byte aligned inputs.
+The down projection, optional inject output, projection scale and SiLU keep
+the portable implementation. One wave expands 16 features for all four
+branches and directly accumulates the gated residual streams. The up
+projection rounds to BF16 before the sigmoid, as in the separate GEMM.
+The four gates stay in registers. The original up weight is used as stored.
+Deterministic mode and larger batches retain the portable path. Forcing
+the gfx1151 kernel by name in either case raises an error.
 
 ### gfx950 Qwen4 hyper-connection mix
 

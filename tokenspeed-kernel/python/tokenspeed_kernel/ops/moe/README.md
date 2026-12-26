@@ -259,6 +259,20 @@ kernels (DeepEP, Gluon Petit) and MegaMoE own the EP exchange, and the gfx950
 Gluon EP kernels are tuned for fixed EP sizes at MoE TP 1, so none of them
 declares it.
 
+## RDNA 3.5 precomputed routes
+
+On gfx1151 the Gluon FP8 and MXFP4 providers take BF16 rows, precomputed
+top-k ids and weights, and 32 to 512 local experts. Hidden width must be a
+multiple of 128. Block FP8 uses 128-by-128 scales and a multiple of 128
+intermediate columns. Dynamic MXFP4 uses groups of 32, standard SwiGLU and
+a multiple of 64 intermediate columns. Both return finalized rows. Bias,
+expert parallelism and deferred finalization use other providers.
+
+The input and checkpoint layouts match the portable implementations.
+Use `solution="triton"` to select those implementations explicitly. The
+Gluon providers also use them for empty batches and batches exceeding the
+[RDNA 3.5 workspace bounds](../../../../../tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/README.md#gfx1151-routed-experts).
+
 ## FlashInfer adapters
 
 ### Opt-in SM107 CuTe FC1 with native FC2

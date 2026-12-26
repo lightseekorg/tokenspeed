@@ -218,8 +218,9 @@ change.
 
 * NVIDIA GPU support is currently limited to `sm90`, `sm100`, `sm103`, and
   `sm107`.
-* AMD GPU support is currently limited to `gfx950`, `gfx1250`, and portable
-  kernels on `gfx1201`.
+* AMD GPU support is currently limited to `gfx950`, `gfx1250`, portable
+  kernels on `gfx1201`, and portable kernels plus registered RDNA 3.5
+  specializations on `gfx1151`.
 * NPU support targets only one or two specific models. There are currently no
   plans to expand NPU model coverage.
 

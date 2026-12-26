@@ -3869,15 +3869,39 @@ def test_gluon_mxfp4_swiglu_args_default_missing_values_to_standard_swiglu() -> 
     assert _moe_gluon._swiglu_args(w) == (1.702, 7.0, 1.0)
 
 
-def test_gluon_dsa_prefill_topk_rejects_unsupported_page_size() -> None:
+def test_gluon_dsa_prefill_topk_rejects_unsupported_page_size(
+    mi350_platform: PlatformInfo, monkeypatch: pytest.MonkeyPatch
+) -> None:
     registry = KernelRegistry.get()
     if registry.get_by_name("gluon_dsa_prefill_topk_fp8_gfx950") is None:
         pytest.skip("Gluon DSA top-k is AMD-only")
 
+    # Reach page-size filtering even on hosts without a matching CDNA kernel.
+    monkeypatch.setattr(Platform, "_instance", mi350_platform)
     with pytest.raises(kernel_NoKernelFoundError, match="traits"):
         _attention_dsa_prefill_topk(page_size=32, solution="gluon")
     with pytest.raises(kernel_NoKernelFoundError, match="traits"):
         _attention_dsa_prefill_topk(page_size=32, solution="gluon")
+
+
+def test_gluon_dsa_prefill_topk_rejects_strix_halo(
+    mi350_platform: PlatformInfo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kernel = KernelRegistry.get().get_by_name("gluon_dsa_prefill_topk_fp8_gfx950")
+    if kernel is None:
+        pytest.skip("Gluon DSA top-k is AMD-only")
+
+    halo = replace(
+        mi350_platform,
+        arch_version=ArchVersion(11, 5),
+        device_name="Strix Halo",
+        sm_features=frozenset(),
+    )
+    assert kernel.capability.satisfied_by(mi350_platform)
+    assert not kernel.capability.satisfied_by(halo)
+    monkeypatch.setattr(Platform, "_instance", halo)
+    with pytest.raises(kernel_NoKernelFoundError):
+        _attention_dsa_prefill_topk(page_size=64, solution="gluon")
 
 
 def test_gluon_dsa_prefill_topk_exact_override_checks_page_size() -> None:

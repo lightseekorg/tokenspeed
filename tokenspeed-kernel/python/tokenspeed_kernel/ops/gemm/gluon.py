@@ -495,6 +495,74 @@ if platform.is_amd:
         if block_size is not None:
             raise ValueError("dense16 Gluon MM does not accept block_size")
 
+    _GFX1151 = CapabilityRequirement(
+        vendors=frozenset({"amd"}),
+        min_arch_version=ArchVersion(11, 5),
+        max_arch_version=ArchVersion(11, 5),
+    )
+
+    if _GFX1151.satisfied_by(platform):
+        from tokenspeed_kernel.ops.gemm._hipblaslt.tuning import (
+            on_hipblaslt_replay_change,
+        )
+        from tokenspeed_kernel.registry import KernelRegistry
+
+        # Replay can change after the first MM. Drop cached winners and
+        # misses before selecting again with the new tuned solutions.
+        on_hipblaslt_replay_change(lambda: KernelRegistry.get().clear_cache())
+
+    def _bf16_decode_gfx1151(m: int, n: int, k: int) -> bool:
+        return m in (1, 2) and k == 2048 and n in (12352, 248320)
+
+    def _prefer_bf16_decode_gfx1151(m: int, n: int, k: int) -> bool:
+        return _bf16_decode_gfx1151(m, n, k) and not hipblaslt_replays_tuned_mm(m, n, k)
+
+    @register_kernel(
+        "gemm",
+        "mm",
+        name="gluon_mm_bf16_decode_gfx1151",
+        solution="gluon",
+        capability=_GFX1151,
+        signatures=_DENSE16_SIGNATURES,
+        priority=Priority.SPECIALIZED,
+        traits={
+            "mnk_problem_filter": frozenset({_prefer_bf16_decode_gfx1151}),
+            "a_contiguous": frozenset({True}),
+            "b_contiguous": frozenset({True}),
+            "b_layout": frozenset({"NK"}),
+            "has_alpha": frozenset({False}),
+            "operands_aligned_32": frozenset({True}),
+            "out_aligned_32": frozenset({True}),
+            "out_contiguous": frozenset({True}),
+            "out_dtype": frozenset({torch.bfloat16}),
+        },
+    )
+    def gluon_mm_bf16_decode_gfx1151(
+        A: torch.Tensor,
+        B: torch.Tensor,
+        A_scales: torch.Tensor | None,
+        B_scales: torch.Tensor | None,
+        out_dtype: torch.dtype,
+        *,
+        alpha: torch.Tensor | None,
+        block_size: list[int] | None,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Run the RDNA 3.5 projection only for measured small decode shapes."""
+        _validate_dense16_mm_arguments(A_scales, B_scales, block_size)
+        if (
+            not _GFX1151.satisfied_by(current_platform())
+            or not _bf16_decode_gfx1151(A.shape[0], B.shape[0], A.shape[1])
+            or alpha is not None
+            or out_dtype != torch.bfloat16
+        ):
+            raise ValueError("Unsupported gfx1151 BF16 decode problem")
+        from tokenspeed_kernel_amd.ops.gfx1151.gemm import (
+            launch_gluon_mm_bf16_decode_gfx1151,
+        )
+
+        return launch_gluon_mm_bf16_decode_gfx1151(A, B, out)
+
     @register_kernel(
         "gemm",
         "mm",
