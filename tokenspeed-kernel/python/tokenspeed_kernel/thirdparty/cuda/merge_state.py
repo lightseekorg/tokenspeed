@@ -27,7 +27,6 @@ allocates outputs, and forwards to the kernel.
 
 from __future__ import annotations
 
-import functools
 import math
 from typing import Tuple
 
@@ -41,7 +40,6 @@ LSE_LOG2 = 1.0
 LSE_LN = math.log2(math.e)  # ≈ 1.4426950408889634
 
 
-@functools.cache
 def _load_merge_state_module():
     return load_prebuilt_library("merge_state")
 

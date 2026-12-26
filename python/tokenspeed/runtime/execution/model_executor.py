@@ -68,6 +68,7 @@ from tokenspeed.runtime.configs.utils import get_rope_parameters
 from tokenspeed.runtime.distributed.process_group_manager import (
     process_group_manager as pg_manager,
 )
+from tokenspeed.runtime.engine.gc_hooks import freeze_gc
 from tokenspeed.runtime.engine.scheduler_utils import engram_context_len
 from tokenspeed.runtime.execution.accept_simulation import (
     ACCEPT_LENGTH_SCALE,
@@ -92,7 +93,7 @@ from tokenspeed.runtime.execution.forward_batch_info import (
     CaptureHiddenMode,
     ForwardMode,
 )
-from tokenspeed.runtime.execution.forward_step import ForwardStepRunner, freeze_gc
+from tokenspeed.runtime.execution.forward_step import ForwardStepRunner
 from tokenspeed.runtime.execution.input_buffer import InputBuffers
 from tokenspeed.runtime.execution.memory_delta import MemoryDeltaObserver
 from tokenspeed.runtime.execution.model_runner import ModelRunner
@@ -1021,6 +1022,9 @@ class ModelExecutor:
                 )
             if self.drafter is not None:
                 self.drafter.prepare_communication()
+        # Decode and prefill share this stream across graph rebuilds. Kernels
+        # cache scratch by stream, so a new one per rebind retains old buffers.
+        self._capture_stream = self.device_module.Stream()
         self._build_graph_owners()
 
         # Encoder graphs are installed before KV-cache sizing and retained by
@@ -1234,6 +1238,7 @@ class ModelExecutor:
             sampling_backend=self.sampling_backend,
             runtime_states=self.runtime_states,
             decode_graph_supported=self._graph_support.decode_graph,
+            capture_stream=self._capture_stream,
             moe_source_rows=tuple(
                 rows
                 for runner in (self.model_runner, self._draft_model_runner)

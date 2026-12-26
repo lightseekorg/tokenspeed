@@ -26,8 +26,6 @@ Graph and exec handles are the raw ``cudaGraph_t`` / ``cudaGraphExec_t``
 pointers as integers (``torch.cuda.CUDAGraph(keep_graph=True)``'s
 ``raw_cuda_graph()``), streams the raw ``cudaStream_t`` (``cuda_stream``)."""
 
-import functools
-
 import torch
 from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
@@ -39,7 +37,6 @@ __all__ = [
 ]
 
 
-@functools.cache
 def _module():
     return load_prebuilt_library("eagle_harness_chain")
 

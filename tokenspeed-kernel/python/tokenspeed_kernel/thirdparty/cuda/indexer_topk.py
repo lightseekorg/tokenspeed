@@ -22,13 +22,10 @@
 
 from __future__ import annotations
 
-import functools
-
 import torch
 from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
 
-@functools.cache
 def _load_indexer_topk_module():
     """Load the pre-compiled indexer_topk shared library via TVM FFI."""
     return load_prebuilt_library("indexer_topk")

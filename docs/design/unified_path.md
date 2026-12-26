@@ -186,6 +186,12 @@ the read-only source in a writable tensor nor creates an intermediate token
 copy. The pinned allocation must remain per-round: overlap can prepare the
 next round while the previous upload is still reading its source.
 
+The executor keeps one capture stream for decode and prefill. A cache-pool
+rebind or forward reload replaces the graph owners after draining their work
+and reuses that stream. Kernels such as FlashInfer BF16 GEMM cache scratch by
+device and stream. Changing the stream on every rebuild would leave another
+workspace in the cache. Concurrent executors keep separate capture streams.
+
 Active and idle forwards share the configured inference-mode or no-grad context,
 including eager collective writes into preallocated workspaces.
 
