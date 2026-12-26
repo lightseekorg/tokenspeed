@@ -335,21 +335,25 @@ class DistributedInitializer:
         if before_memory_profile is not None:
             before_memory_profile()
 
-        # Get minimum available GPU memory across all ranks
-        min_per_gpu_memory = get_available_gpu_memory(
-            config.device,
-            config.gpu_id,
-            distributed=config.world_size > 1,
-            cpu_group=pg_manager.get_process_group("gloo", mapping.world_group),
+        free_gib = get_available_gpu_memory(config.device, config.gpu_id)
+        if config.world_size == 1:
+            return free_gib
+
+        # Reduce x and -x together so every rank checks the same memory samples
+        # in one collective, including the rank with the least free memory.
+        bounds = torch.tensor([free_gib, -free_gib], dtype=torch.float64, device="cpu")
+        torch.distributed.all_reduce(
+            bounds,
+            op=torch.distributed.ReduceOp.MIN,
+            group=pg_manager.get_process_group("gloo", mapping.world_group),
         )
-
-        # Verify memory balance for tensor parallelism
-        if config.world_size > 1:
-            local_gpu_memory = get_available_gpu_memory(config.device, config.gpu_id)
-            if min_per_gpu_memory < local_gpu_memory * 0.9:
-                raise ValueError(
-                    "The memory capacity is unbalanced. "
-                    "Some GPUs may be occupied by other processes."
-                )
-
-        return min_per_gpu_memory
+        min_free_gib, neg_max_free_gib = bounds.tolist()
+        max_free_gib = -neg_max_free_gib
+        if min_free_gib < max_free_gib * 0.9:
+            raise ValueError(
+                "The memory capacity is unbalanced. "
+                f"Minimum free memory ({min_free_gib:.2f} GiB) is below 90% of "
+                f"the maximum ({max_free_gib:.2f} GiB). "
+                "Some GPUs may be occupied by other processes."
+            )
+        return min_free_gib
