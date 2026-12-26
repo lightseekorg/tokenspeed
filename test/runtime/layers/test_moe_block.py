@@ -34,6 +34,7 @@ from tokenspeed.runtime.configs.glm53_flash_config import Glm53FlashTextConfig
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution import forward_step
 from tokenspeed.runtime.layers.activation import SiluAndMul
+from tokenspeed.runtime.layers.dense.fp8 import GroupFp8Rows
 from tokenspeed.runtime.layers.mlp import GatedMLP
 from tokenspeed.runtime.layers.moe.block import MoEBlock, MoEBlockFusion
 from tokenspeed.runtime.layers.moe.expert import MoELayer
@@ -256,6 +257,16 @@ def test_writes_block_output_into_destination() -> None:
 @pytest.mark.parametrize("fusions", [(), (MoEBlockFusion.FINALIZE_ADD_SHARED,)])
 def test_empty_input(fusions) -> None:
     assert _block(fusions, None)(_input(0), 0, 0).shape == (0, _HIDDEN)
+
+
+@torch.no_grad()
+def test_refuses_quantized_rows_without_a_shared_expert() -> None:
+    block = _sigmoid_routed_block(())
+    x = _input(4)
+    rows = GroupFp8Rows.empty(4, _HIDDEN, x.device)
+    for forward in (block.forward, block.forward_deferred_combine):
+        with pytest.raises(ValueError, match="need the separate shared expert"):
+            forward(x, 4, 4, shared_input_fp8=rows)
 
 
 @torch.no_grad()

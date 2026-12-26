@@ -300,8 +300,9 @@ class MoEBlock(nn.Module):
         For a caller whose next step is a fused all-reduce + residual +
         RMSNorm (``CommManager.input_reduce_norm`` / ``final_norm``), which
         finalizes the experts' deferred routes as it reads them. Requires
-        ``defers_combine``.
+        ``defers_combine``. ``shared_input_fp8`` is ``forward``'s.
         """
+        self._require_reader(shared_input_fp8)
         if self.unit_route_weights is not None:
             # Rows that need no weight: ``BF16(row * 1)`` is the row. The slot
             # rows sum to the experts' own fold, rounded once before the shared
@@ -345,6 +346,13 @@ class MoEBlock(nn.Module):
                 route_outputs[num_routes:] if self.shared_expert_fused else None
             ),
         )
+
+    def _require_reader(self, shared_input_fp8: GroupFp8Rows | None) -> None:
+        """Refuse quantized rows that no separate shared expert reads."""
+        if shared_input_fp8 is not None and self.shared_experts is None:
+            raise ValueError(
+                "block-FP8 shared-expert rows need the separate shared expert"
+            )
 
     def _routed_and_shared(
         self,
@@ -405,10 +413,7 @@ class MoEBlock(nn.Module):
         producer-direct all-reduce memory; the routed and shared outputs are
         summed into it, or a routed launch that also runs the shared expert
         writes it there (``MoELayer.supports_out``)."""
-        if shared_input_fp8 is not None and self.shared_experts is None:
-            raise ValueError(
-                "block-FP8 shared-expert rows need the separate shared expert"
-            )
+        self._require_reader(shared_input_fp8)
         # Checked per call: a model may disable deferral after construction.
         # A routed launch that took the shared expert finalizes its rows itself.
         deferred = self._finalize_adds_shared()
