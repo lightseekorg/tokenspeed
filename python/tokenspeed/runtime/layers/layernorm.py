@@ -107,13 +107,16 @@ def _get_process_group(group: tuple[int, ...]):
     return pg_manager.get_device_process_group(group)
 
 
-def _group_fp8_buffers(rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """E4M3 codes and FP32 per-128-column scales for ``rows [T, H]``."""
+def _group_fp8_buffers(
+    rows: torch.Tensor, group_size: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """E4M3 codes for ``rows [T, H]`` and their scales: FP32 per 128 columns
+    or UE8M0 bytes per 32."""
     return (
         torch.empty(rows.shape, dtype=torch.float8_e4m3fn, device=rows.device),
         torch.empty(
-            (rows.shape[0], rows.shape[1] // 128),
-            dtype=torch.float32,
+            (rows.shape[0], rows.shape[1] // group_size),
+            dtype=torch.uint8 if group_size == 32 else torch.float32,
             device=rows.device,
         ),
     )
@@ -123,7 +126,7 @@ def quantize_norm_group_fp8(rows: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
     """Return E4M3 codes and FP32 scales for each 128-column group of BF16 rows."""
     from tokenspeed_kernel.ops.communication.iris import fp8_group_quantize_into
 
-    codes, scales = _group_fp8_buffers(rows)
+    codes, scales = _group_fp8_buffers(rows, 128)
     fp8_group_quantize_into(rows, codes, scales)
     return codes, scales
 
@@ -249,11 +252,13 @@ class RMSNorm(torch.nn.Module):
         group: tuple[int, ...],
         x: torch.Tensor,
         residual: torch.Tensor,
+        *,
+        group_size: int,
     ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """``forward_with_allreduce_fusion`` whose fused kernel also writes the
-        normalized rows quantized per 128 columns for a block-FP8 projection:
-        E4M3 codes and FP32 scales, the token-group quantizer's reciprocal
-        form (``GroupFp8Rows``). AMD only.
+        normalized rows quantized per ``group_size`` (128 or 32) columns for a
+        block-FP8 projection: E4M3 codes and scales, bit for bit the
+        token-group quantizer's (``GroupFp8Rows``). AMD only.
 
         Returns ``(normed, residual_out, (codes, scales))``, or
         ``(normed, residual_out, None)`` where no fused kernel serves the
@@ -264,13 +269,13 @@ class RMSNorm(torch.nn.Module):
         if not _is_amd:
             raise ValueError("fused group-FP8 norm outputs are implemented on AMD")
         if len(group) > 1 and quantized_allreduce_selected(x.shape[0]):
-            codes, scales = _group_fp8_buffers(x)
+            codes, scales = _group_fp8_buffers(x, group_size)
             normed, residual_out = self._quantized_allreduce_fusion(
                 group, x, residual, codes, scales
             )
             return normed, residual_out, (codes, scales)
         if len(group) > 1:
-            codes, scales = _group_fp8_buffers(x)
+            codes, scales = _group_fp8_buffers(x, group_size)
             fused_result = _allreduce_residual_rmsnorm(
                 input_tensor=x,
                 residual=residual,
@@ -297,7 +302,7 @@ class RMSNorm(torch.nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The fused all-reduce + residual + RMSNorm of rows that
         ``quantized_allreduce_selected`` gives to the quantized payloads,
-        with the optional per-128-column FP8 norm output."""
+        with the optional column-group FP8 norm output."""
         return quantized_allreduce_residual_rmsnorm(
             x,
             residual,
@@ -356,7 +361,7 @@ class RMSNorm(torch.nn.Module):
             raise ValueError("fused group-FP8 norm outputs are implemented on AMD")
         if len(group) <= 1:
             return None
-        codes, scales = _group_fp8_buffers(residual)
+        codes, scales = _group_fp8_buffers(residual, 128)
         if quantized_allreduce_selected(residual.shape[0]):
             normed, residual_out = self._quantized_moe_combine_allreduce_fusion(
                 group,
@@ -716,9 +721,9 @@ class FusedRMSNorm(nn.Module):
         Args:
             input_q_a: Q tensor to normalize
             input_kv_a: KV tensor to normalize
-            group_fp8_out_q_a: Optional E4M3 codes and FP32 scales the
-                normalized Q rows are also written to, quantized per 128
-                columns (``GroupFp8Rows``); AMD only.
+            group_fp8_out_q_a: Optional E4M3 codes and scales the normalized
+                Q rows are also written to, quantized per 128 or 32 columns
+                (``GroupFp8Rows``); AMD only.
 
         Returns:
             Tuple of (normalized_q_a, normalized_kv_a)

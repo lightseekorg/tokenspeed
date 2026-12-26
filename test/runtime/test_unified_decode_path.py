@@ -309,8 +309,8 @@ class TestFlashMLATileScheduleTest(_TorchCase):
 class TestDefaultCaptureTest(_RouterCase):
     """The default capture (idle fill + leaf idle refresh) over a real
     router: it binds the same cached per-bs views a refresh binds, seeds
-    the same buffers, and is idempotent across the capture-time re-init
-    sequence (4 warmups + 2 re-inits per capture)."""
+    the same buffers, and is idempotent across repeated metadata
+    initialization before capture."""
 
     def _default_capture(self, bs, seq_lens):
         torch = self.torch

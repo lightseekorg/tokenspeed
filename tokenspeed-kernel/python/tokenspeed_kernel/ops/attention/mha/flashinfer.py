@@ -41,6 +41,7 @@ from tokenspeed_kernel.signature import (
     format_signatures,
     tensor_format,
 )
+from tokenspeed_kernel.workspace import persistent_workspace_region
 
 platform = current_platform()
 
@@ -121,13 +122,23 @@ if platform.is_blackwell or platform.is_hopper:
 # Kernel registration
 # ------------------------------------------------------------------------------
 
-_workspace_buffer: torch.Tensor | None = None
+_workspace_buffers: dict[torch.device, torch.Tensor] = {}
 # trtllm-gen's multi-CTA KV semaphores, one zeroed buffer per device. The
 # decode kernel resets them at the end of every launch, so every decode shares
 # it; FlashInfer would otherwise zero-fill a fresh buffer per call (one more
 # launch per attention layer).
 _kv_counter_buffers: dict[torch.device, torch.Tensor] = {}
 _KV_COUNTER_BYTES = 1 << 20
+
+
+def _mha_workspace(device: torch.device) -> torch.Tensor:
+    """One zero-initialized workspace shared by prefill and decode on this device."""
+    workspace = _workspace_buffers.get(device)
+    if workspace is None:
+        with persistent_workspace_region():
+            workspace = torch.zeros(512 * 1024 * 1024, dtype=torch.uint8, device=device)
+        _workspace_buffers[device] = workspace
+    return workspace
 
 
 def _kv_counter_buffer(
@@ -144,7 +155,8 @@ def _kv_counter_buffer(
         return None
     counter = _kv_counter_buffers.get(device)
     if counter is None and not torch.cuda.is_current_stream_capturing():
-        counter = torch.zeros(_KV_COUNTER_BYTES, dtype=torch.uint8, device=device)
+        with persistent_workspace_region():
+            counter = torch.zeros(_KV_COUNTER_BYTES, dtype=torch.uint8, device=device)
         _kv_counter_buffers[device] = counter
     return counter
 
@@ -214,13 +226,6 @@ if platform.is_nvidia and platform.is_hopper_plus:
             softmax_scale = 1.0 / math.sqrt(q.shape[-1])
         # A scaled cache's rows are K / k and V / v: k joins the logit scale, v the output's.
         k_descale, v_descale = (1.0, 1.0) if fp8_kv_scales is None else fp8_kv_scales
-        global _workspace_buffer
-        if _workspace_buffer is None:
-            _workspace_buffer = torch.zeros(
-                512 * 1024 * 1024,
-                dtype=torch.uint8,
-                device=q.device,
-            )
         # TRTLLM kernels require fp32 sinks.
         if sinks is not None and sinks.dtype != torch.float32:
             sinks = sinks.to(torch.float32)
@@ -231,7 +236,7 @@ if platform.is_nvidia and platform.is_hopper_plus:
                 k_cache.permute(0, 2, 1, 3),
                 v_cache.permute(0, 2, 1, 3),
             ),
-            workspace_buffer=_workspace_buffer,
+            workspace_buffer=_mha_workspace(q.device),
             block_tables=page_table,
             seq_lens=cache_seqlens,
             max_q_len=max_seqlen_q,
@@ -291,13 +296,6 @@ if platform.is_nvidia and platform.is_hopper_plus:
             softmax_scale = 1.0 / math.sqrt(q.shape[-1])
         # A scaled cache's rows are K / k and V / v: k joins the logit scale, v the output's.
         k_descale, v_descale = (1.0, 1.0) if fp8_kv_scales is None else fp8_kv_scales
-        global _workspace_buffer
-        if _workspace_buffer is None:
-            _workspace_buffer = torch.zeros(
-                512 * 1024 * 1024,
-                dtype=torch.uint8,
-                device=q.device,
-            )
 
         # TRTLLM kernels require fp32 sinks
         if sinks is not None and sinks.dtype != torch.float32:
@@ -309,7 +307,7 @@ if platform.is_nvidia and platform.is_hopper_plus:
                 k_cache.permute(0, 2, 1, 3),
                 v_cache.permute(0, 2, 1, 3),
             ),
-            workspace_buffer=_workspace_buffer,
+            workspace_buffer=_mha_workspace(q.device),
             block_tables=page_table,
             seq_lens=cache_seqlens,
             max_seq_len=max_seqlen_k,

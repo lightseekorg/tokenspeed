@@ -27,6 +27,7 @@ import functools
 
 import torch
 from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
+from tokenspeed_kernel.workspace import persistent_workspace_region
 
 # TensorRT-LLM's CUBLAS_WORKSPACE_SIZE.
 _WORKSPACE_BYTES = 33554432
@@ -41,8 +42,9 @@ def _load_cublaslt_fp4_gemm_module():
 @functools.cache
 def _device_buffers(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
     """The per-device cuBLASLt workspace and the zero beta it reads on device."""
-    workspace = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
-    beta = torch.zeros(1, dtype=torch.float32, device=device)
+    with persistent_workspace_region():
+        workspace = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
+        beta = torch.zeros(1, dtype=torch.float32, device=device)
     return workspace, beta
 
 

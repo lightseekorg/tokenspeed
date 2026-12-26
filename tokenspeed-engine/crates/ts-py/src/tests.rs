@@ -281,3 +281,39 @@ assert "flush_cache" in str(queue) and "flush_cache" in str(fatal)
         .unwrap();
     });
 }
+
+#[test]
+fn abandoned_handshake_releases_the_listener_before_timeout() {
+    Python::initialize();
+    Python::attach(|py| {
+        let bind = |address: String| {
+            FrontendListener::bind(
+                py,
+                address,
+                "tcp://127.0.0.1:0".into(),
+                "tcp://127.0.0.1:0".into(),
+                0,
+                1,
+                "round_robin",
+                30.0,
+                5.0,
+            )
+        };
+        let listener = bind("tcp://127.0.0.1:0".into()).unwrap();
+        let pending = listener.accept().unwrap();
+        let start = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| pending.cancel());
+            assert!(pending.wait(py).is_err());
+        });
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        // The ZMQ accept loop shuts down asynchronously.
+        loop {
+            match bind(listener.handshake_address().to_owned()) {
+                Ok(_) => break,
+                Err(e) if start.elapsed() > std::time::Duration::from_secs(5) => panic!("{e}"),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+    });
+}

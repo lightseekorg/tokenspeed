@@ -198,6 +198,15 @@ checkpoint block size. The draft evaluates that many rows per request. The
 target verifies those proposals plus the anchor in both eager and graph mode.
 Omitting the width uses the full trained block.
 
+### Decode graph warmup
+
+Both the memory probe and serving capture run one eager forward on the
+capture stream for each selected batch size, query capacity and sampler
+variant. Auxiliary streams warm during that forward. Before recording, the
+runner waits for the warmup to finish, resets sampler state and restores
+graph-backed metadata. A backend that needs initialization outside this
+forward should do it where it owns the affected resources.
+
 ### Whole-graph draft overlap
 
 Decode graphs of an eligible configuration carry an external event

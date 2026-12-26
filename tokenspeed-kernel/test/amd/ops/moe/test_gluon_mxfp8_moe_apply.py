@@ -38,7 +38,7 @@ from tokenspeed_kernel.ops.moe.gluon import _prepare_gluon_mxfp8_moe, tile_w13
 from tokenspeed_kernel.platform import Platform
 from tokenspeed_kernel.selection import NoKernelFoundError
 from torch import nn
-from utils import assert_no_triton_compile, is_cdna4
+from utils import assert_no_triton_compile, is_cdna4, recorded_triton_launches
 
 GLUON_MXFP8_APPLY = "gluon_mxfp8_precomputed_moe_apply"
 gfx950 = pytest.mark.skipif(not is_cdna4(), reason="AMD CDNA4 is required")
@@ -153,10 +153,25 @@ def _routing(tokens, experts, top_k, device, generator):
     return weights, ids
 
 
-def _apply(plan, experts: _Experts, x, weights, ids):
+def _apply(plan, experts: _Experts, x, weights, ids, defer_topk_reduce=False):
     return moe_apply(
-        plan, x, experts, None, topk_weights=weights, topk_ids=ids, routing_staged=False
+        plan,
+        x,
+        experts,
+        None,
+        topk_weights=weights,
+        topk_ids=ids,
+        defer_topk_reduce=defer_topk_reduce,
+        routing_staged=False,
     )
+
+
+def _slot_sum(rows, tokens, top_k):
+    """The FP32 slot-order sum of token-order rows from +0.0, rounded once."""
+    total = rows.new_zeros((tokens, rows.shape[1]), dtype=torch.float32)
+    for slot in range(top_k):
+        total += rows[slot::top_k].float()
+    return total.bfloat16()
 
 
 @pytest.mark.parametrize(
@@ -176,6 +191,7 @@ def test_gfx950_plans_mxfp8_experts_on_the_gluon_apply(mi350_platform, ep_size, 
     # The caller routes (sigmoid + bias, top-8, routed scale) and reduces.
     assert not plan["support_routing"] and plan["supports_precomputed_topk"]
     assert not plan["supports_deferred_finalize"]
+    assert plan["supports_defer_topk_reduce"]
     assert plan["supports_mixed_tp_ep"]
 
 
@@ -314,6 +330,11 @@ def test_rank_partials_match_the_dequantized_reference(
             )
             assert partial.dtype == torch.bfloat16
             torch.testing.assert_close(partial, expected, rtol=2**-7, atol=1e-6)
+            rows = _apply(plan, rank, x, weights, ids, defer_topk_reduce=True)
+            assert rows.shape == (tokens * top_k, hidden)
+            assert _slot_sum(rows, tokens, top_k).equal(partial)
+            remote = (ids.flatten() // local) != ep_rank
+            assert not rows[remote].any()
             # A rank without tokens (attention DP) still returns its rows.
             empty = _apply(plan, rank, x[:0], weights[:0], ids[:0])
             expected_empty = mxfp8_moe_rank_partial(
@@ -445,6 +466,49 @@ def test_gfx950_partials_match_triton_routes_and_reference(
         x, *shard, weights, ids, first_expert=ep_rank * local
     )
     _assert_matches_reference(actual, expected)
+
+
+@gfx950
+@pytest.mark.parametrize(
+    "local,ep_rank,ispp", [(256, 0, 256), (32, 5, 2048)], ids=["tp8", "ep8"]
+)
+def test_gfx950_deferred_slot_rows_fold_to_the_partial(local, ep_rank, ispp):
+    """Every decode row count, one fold launch less, bit for bit."""
+    generator = torch.Generator(device="cuda").manual_seed(17)
+    _, rank, plan = _gpu_rank(256, local, 6144, ispp, ep_rank, generator)
+    for tokens in range(1, 129):
+        x = torch.randn((tokens, 6144), generator=generator, device="cuda").bfloat16()
+        weights, ids = _routing(tokens, 256, 8, "cuda", generator)
+        with recorded_triton_launches() as folded:
+            partial = _apply(plan, rank, x, weights, ids)
+        with recorded_triton_launches() as deferred:
+            rows = _apply(plan, rank, x, weights, ids, defer_topk_reduce=True)
+        assert folded == [*deferred, "_fold_routes_kernel"]
+        total = _slot_sum(rows, tokens, 8)
+        assert total.view(torch.int16).equal(partial.view(torch.int16)), tokens
+
+
+@gfx950
+@pytest.mark.parametrize(
+    "local,ep_rank,ispp", [(256, 0, 256), (32, 5, 2048)], ids=["tp8", "ep8"]
+)
+def test_gfx950_deferred_slot_rows_zero_the_masked_slots(local, ep_rank, ispp):
+    """No expert writes a masked slot's row, on a rank with every expert too."""
+    generator = torch.Generator(device="cuda").manual_seed(18)
+    _, rank, plan = _gpu_rank(256, local, 6144, ispp, ep_rank, generator)
+    for tokens in (1, 5, 64, 128):
+        x = torch.randn((tokens, 6144), generator=generator, device="cuda").bfloat16()
+        weights, ids = _routing(tokens, 256, 8, "cuda", generator)
+        ids[::2, 3] = -1
+        ids[-1] = -1
+        partial = _apply(plan, rank, x, weights, ids)
+        # The allocator hands these NaN blocks to the output.
+        stale = [x.new_full((tokens * 8, 6144), torch.nan) for _ in range(4)]
+        del stale
+        rows = _apply(plan, rank, x, weights, ids, defer_topk_reduce=True)
+        assert not rows[ids.flatten() < 0].any(), tokens
+        total = _slot_sum(rows, tokens, 8)
+        assert total.view(torch.int16).equal(partial.view(torch.int16)), tokens
 
 
 def _served_matmuls(rows, mm, matmul_type):
