@@ -1936,6 +1936,14 @@ class MuseSparkMoE(nn.Module):
             ),
         )
         self.expert_quant_kind = self.experts._quant_kind
+        if (
+            self.expert_quant_kind == "mxfp4"
+            and current_platform().is_cdna4
+            and self.ep_size == 4
+            and mapping.attn.tp_size == 4
+        ):
+            # Select the measured route distribution before warmup and capture.
+            self.experts.plan["routing_profile"] = "muse_spark"
         if self.quantized_experts and self.expert_quant_kind not in {"mxfp4", "nvfp4"}:
             raise ValueError(
                 "Muse Spark quantized experts require NVFP4 or MXFP4 weights"

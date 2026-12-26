@@ -1608,6 +1608,7 @@ def test_stage1_quantized_output_scale_panels_gfx950(
             b_layout=B_LAYOUT_MFMA16.value,
             num_warps=max(1, block_m // 32),
             wide_tile=False,
+            stream_weights=False,
         )
     kernel.__getitem__.assert_not_called()
 
@@ -1915,6 +1916,7 @@ def test_stage2_logical_k_ignores_padding_gfx950(
             a_format=a_format,
             wide_tile=False,
             out_initialized=False,
+            stream_weights=False,
         )
 
     result = run()
@@ -2030,6 +2032,7 @@ def test_deferred_stage2_masks_uninitialized_remote_routes_gfx950() -> None:
                         a_format="e2m1",
                         wide_tile=False,
                         out_initialized=False,
+                        stream_weights=False,
                     )
                 )
             initialized, uninitialized = outputs
