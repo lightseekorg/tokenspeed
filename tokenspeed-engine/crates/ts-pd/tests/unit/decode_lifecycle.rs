@@ -1333,3 +1333,97 @@ fn losing_a_node_discards_only_its_slotless_cancellations() {
         .lose_node(&format!("127.0.0.1:{}", server.port()));
     assert!(peer.shared.state().retiring.is_empty());
 }
+
+#[test]
+fn a_room_waits_for_admission_while_this_rank_keeps_admitting_others() {
+    let native = NativeLibrary::new();
+    let (mut peer, _outbox, mut mesh, group) =
+        setup(&native, Duration::from_secs(60), Duration::from_millis(600));
+    let (_prefill, _received, server) = prefill_node(None);
+    // A full node: room 20 waits for its pages while the queue moves, one
+    // other room admitted every 200 ms.
+    let rooms: Vec<u64> = (20..28).collect();
+    for &room in &rooms {
+        let rid = format!("r{room}");
+        peer.register(&rid, &bootstrap(server.port(), room))
+            .unwrap();
+        event(&mut peer, &mut mesh, &group, PdEvent::Bootstrapped(rid));
+    }
+    let shared = peer.shared.clone();
+    let mut admitted = rooms[1..].iter();
+    let mut next_at = Instant::now();
+    // Taken before each admission, so never after the peer's record of it.
+    let mut last_admitted = Instant::now();
+    let events = poll_for(
+        &mut peer,
+        &mut mesh,
+        &group,
+        Duration::from_millis(1400),
+        || {
+            if Instant::now() >= next_at {
+                next_at += Duration::from_millis(200);
+                if let Some(&room) = admitted.next() {
+                    last_admitted = Instant::now();
+                    receive_manifest(&shared, &format!("r{room}"), room, 1, b"{}");
+                }
+            }
+        },
+    );
+    assert!(
+        !events.contains(&PdEvent::Failed("r20".to_owned())),
+        "{events:?}"
+    );
+    // The queue stops moving: the room fails one timeout after the last
+    // admission.
+    event(
+        &mut peer,
+        &mut mesh,
+        &group,
+        PdEvent::Failed("r20".to_owned()),
+    );
+    assert!(last_admitted.elapsed() >= Duration::from_millis(600));
+}
+
+#[test]
+fn a_room_still_connecting_times_out_while_this_rank_admits_others() {
+    let native = NativeLibrary::new();
+    let (mut peer, _outbox, mut mesh, group) =
+        setup(&native, Duration::from_secs(60), Duration::from_millis(600));
+    let (_prefill, _received, server) = prefill_node(None);
+    let rooms: Vec<u64> = (20..28).collect();
+    for &room in &rooms {
+        let rid = format!("r{room}");
+        peer.register(&rid, &bootstrap(server.port(), room))
+            .unwrap();
+        event(&mut peer, &mut mesh, &group, PdEvent::Bootstrapped(rid));
+    }
+    // Its bootstrap server never answers the route lookup: the room stays
+    // connecting, outside this rank's admission queue.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = silent.local_addr().unwrap().port();
+    peer.register("connecting", &bootstrap(port, 40)).unwrap();
+    let shared = peer.shared.clone();
+    let mut admitted = rooms.iter();
+    let mut next_at = Instant::now();
+    let events = poll_for(
+        &mut peer,
+        &mut mesh,
+        &group,
+        Duration::from_millis(1400),
+        || {
+            if Instant::now() >= next_at {
+                next_at += Duration::from_millis(200);
+                if let Some(&room) = admitted.next() {
+                    receive_manifest(&shared, &format!("r{room}"), room, 1, b"{}");
+                }
+            }
+        },
+    );
+    // It fails one timeout after it registered, although this rank kept
+    // admitting other rooms meanwhile.
+    assert!(
+        events.contains(&PdEvent::Failed("connecting".to_owned())),
+        "{events:?}"
+    );
+    drop(silent);
+}

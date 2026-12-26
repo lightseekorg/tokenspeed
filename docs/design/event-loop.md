@@ -2134,8 +2134,9 @@ answers a room it already failed with `Failed`; a decode rank restarts the
 wait for the notice and the wait for the KV at each report from one of the
 room's own prefill ranks. Because the reports come from the loops, a loop
 that stops (a hung forward, a dead process) stops them, and the wait fails a
-timeout later. The decode's wait for its own admission and the transfer
-itself stay bounded from their start.
+timeout later. The decode's wait for its own admission restarts only when
+the rank publishes another room's manifest, and the transfer itself stays
+bounded from its start.
 A peer keeps state only
 for the rooms of requests the loop tracks (a sleep waits for those alone),
 with one exception on the prefill side: a room the decode node pre-allocated
