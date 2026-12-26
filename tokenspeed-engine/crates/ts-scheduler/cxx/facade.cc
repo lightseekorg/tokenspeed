@@ -1006,6 +1006,14 @@ bool plan_needs_device(const tokenspeed::ExecutionPlan& plan) {
             return true;
         }
     }
+    for (const auto& [group_id, pairs] : plan.host_pages_to_copy) {
+        if (!pairs.empty()) {
+            return true;
+        }
+    }
+    if (!plan.host_compacted_request_slots.empty()) {
+        return true;
+    }
     for (const tokenspeed::Operation& operation : plan.Operations()) {
         if (const auto* batch = std::get_if<tokenspeed::ForwardBatch>(&operation)) {
             if (!batch->request_ids.empty()) {
@@ -1027,6 +1035,11 @@ bool plan_needs_device(const tokenspeed::ExecutionPlan& plan) {
 
 bool plan_has_pages_to_copy(const tokenspeed::ExecutionPlan& plan) {
     for (const auto& [group_id, pairs] : plan.pages_to_copy) {
+        if (!pairs.empty()) {
+            return true;
+        }
+    }
+    for (const auto& [group_id, pairs] : plan.host_pages_to_copy) {
         if (!pairs.empty()) {
             return true;
         }

@@ -227,14 +227,16 @@ struct SnapshotRetractEvent : InvalidTransitionHandler<SnapshotRetractEvent> {
 
     SnapshotRetractEvent(CacheCoordinator* coordinator, std::int64_t epoch, bool resumes_generation,
                          RetractionImage image, std::vector<std::int32_t> kv_event_tails,
-                         std::shared_ptr<SnapshotSlotIndex> blob_slot, std::vector<StoreWait> image_stores)
+                         std::shared_ptr<SnapshotSlotIndex> blob_slot, std::vector<StoreWait> image_stores,
+                         ReqPoolIndex* out_pinned_slot = nullptr)
         : coordinator_{coordinator},
           epoch_{epoch},
           resumes_generation_{resumes_generation},
           image_{std::move(image)},
           kv_event_tails_{std::move(kv_event_tails)},
           blob_slot_{std::move(blob_slot)},
-          image_stores_{std::move(image_stores)} {}
+          image_stores_{std::move(image_stores)},
+          out_pinned_slot_{out_pinned_slot} {}
 
     Retracted operator()(Prefilling&& state);
     Retracted operator()(PrefillDone&& state);
@@ -251,6 +253,7 @@ private:
     std::vector<std::int32_t> kv_event_tails_;
     std::shared_ptr<SnapshotSlotIndex> blob_slot_;
     std::vector<StoreWait> image_stores_;
+    ReqPoolIndex* out_pinned_slot_{nullptr};
 };
 
 // The restore was admitted: fresh Device pages for the whole image (the

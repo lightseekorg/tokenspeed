@@ -44,12 +44,12 @@ namespace tokenspeed {
 // gives each group's cyclic owner count; the pool supplies its own packing.
 class ShadowOccupancy {
 public:
-    ShadowOccupancy(const BlockPool& pool, std::span<const CacheGroup> groups)
+    ShadowOccupancy(const BlockPool& pool, std::span<const CacheGroup> groups, bool allow_reserved_parents = false)
         : pool_{pool},
           groups_{groups},
           holes_by_bucket_(groups.size()),
-          empty_parent_count_{pool.NumEmptyLcmBlocks()},
-          has_l1_mapped_host_{pool.HasL1MappedHostGroups()} {
+          raw_empty_parent_count_{pool.NumEmptyLcmBlocks()},
+          reserved_parent_count_{allow_reserved_parents ? 0 : pool.RetractionParentReserve()} {
         for (std::size_t i = 0; i < groups_.size(); ++i) {
             const std::span<const std::int64_t> holes = pool_.FreeSlotsByBucket(static_cast<std::uint32_t>(i));
             holes_by_bucket_[i].assign(holes.begin(), holes.end());
@@ -87,18 +87,17 @@ public:
         return parents / limit + (parents % limit != 0);
     }
 
-    // Missing shared LCM parents only: L1 mapped host groups live in their own
-    // block pools and never compete for shared parents.
-    std::int64_t SharedParentShortfall(std::span<const BlockPlacementDemand> block_demands) const {
+    // Missing empty parents: zero exactly when the demand fits. A Remove lowers
+    // it by at most one. It either adds one hole, which shortens any bucket's
+    // and the total shortfall by at most one block, or it empties its parent:
+    // one more empty parent, and only holes leave.
+    std::int64_t ParentShortfall(std::span<const BlockPlacementDemand> block_demands) const {
         _assert(block_demands.size() == groups_.size(), "a shadow fit takes one demand per group");
         const auto& tails = pool_.HostTails();
         const auto spill_holes = tails ? holes_by_bucket_[tails->SpillGroupId()].front() : 0;
         std::int64_t parents_needed = 0;
         for (std::size_t i = 0; i < groups_.size(); ++i) {
             const auto group_id = static_cast<std::uint32_t>(i);
-            if (has_l1_mapped_host_ && pool_.IsL1MappedHostGroup(group_id)) [[unlikely]] {
-                continue;
-            }
             const std::span<std::int64_t> scratch =
                 block_demands[i].same_bucket_pairs == 0
                     ? std::span<std::int64_t>{}
@@ -108,24 +107,20 @@ public:
             parents_needed +=
                 pool_.ParentsNeeded(group_id, blocks, holes_by_bucket_[i], demand.any_bucket_blocks, spill_holes);
         }
-        return std::max<std::int64_t>(parents_needed - empty_parent_count_, 0);
-    }
-
-    // Missing blocks in one L1 mapped host group's own single-bucket block pool.
-    std::int64_t L1MappedHostGroupShortfall(std::uint32_t group_id, const BlockPlacementDemand& demand) const {
-        _assert(group_id < groups_.size() && pool_.IsL1MappedHostGroup(group_id),
-                "L1 mapped host shortfall requires an L1 mapped host group");
-        _assert(holes_by_bucket_[group_id].size() == 1, "L1 mapped host group has a single bucket");
-        return std::max<std::int64_t>(demand.TotalBlocks() - holes_by_bucket_[group_id].front(), 0);
-    }
-
-    // Counts missing shared parents and missing L1 mapped Host blocks.
-    std::int64_t ParentShortfall(std::span<const BlockPlacementDemand> block_demands) const {
-        auto shortfall = SharedParentShortfall(block_demands);
-        if (!has_l1_mapped_host_) return shortfall;
-        for (const auto group : pool_.L1MappedHostGroups())
-            shortfall += L1MappedHostGroupShortfall(group, block_demands[group]);
-        return shortfall;
+        if (parents_needed == 0) {
+            return 0;
+        }
+        const std::int64_t effective_empty = raw_empty_parent_count_ - reserved_parent_count_;
+        if (parents_needed <= effective_empty) {
+            return 0;
+        }
+        // When a prior retraction dipped below the reserve (`effective_empty < 0`),
+        // opening any empty parent requires replenishing the reserve first, while
+        // creating `parents_needed` holes in bound parents can drop `parents_needed`
+        // to 0 without opening any empty parent. Returning
+        // `parents_needed - max(effective_empty, 0)` is strictly positive whenever
+        // unfit and drops by at most 1 per Remove (preserving SelectUntilFits).
+        return parents_needed - std::max<std::int64_t>(effective_empty, 0);
     }
 
     // Group i's holes per bucket as the tentative victims would leave them.
@@ -141,21 +136,21 @@ private:
         auto& holes = holes_by_bucket_[group_id];
         ++holes[static_cast<std::size_t>(location.slot_index) % holes.size()];
         --occupied;
-        if (occupied != 0 || (has_l1_mapped_host_ && pool_.IsL1MappedHostParent(location.lcm_block_id))) return;
+        if (occupied != 0) return;
         const auto per_bucket = pool_.Packing(group_id) / static_cast<std::int64_t>(holes.size());
         for (auto& bucket : holes) bucket -= per_bucket;
-        ++empty_parent_count_;
+        ++raw_empty_parent_count_;
     }
 
     void restoreSlot(std::uint32_t group_id, CacheBlockLocation location) {
         auto* occupied = remaining_occupied_.Find(location.lcm_block_id);
         _assert(occupied != nullptr, "a restored location has no shadow occupancy");
         auto& holes = holes_by_bucket_[group_id];
-        const auto slots = pool_.LocationSlotCount(group_id);
+        const auto slots = pool_.Packing(group_id);
         _assert(*occupied < slots, "restoring a location overflowed its parent");
-        if (*occupied == 0 && !(has_l1_mapped_host_ && pool_.IsL1MappedHostParent(location.lcm_block_id))) {
-            _assert(empty_parent_count_ > 0, "restoring a location underflowed the empty parents");
-            --empty_parent_count_;
+        if (*occupied == 0) {
+            _assert(raw_empty_parent_count_ > 0, "restoring a location underflowed the empty parents");
+            --raw_empty_parent_count_;
             const auto per_bucket = slots / static_cast<std::int64_t>(holes.size());
             for (auto& bucket : holes) bucket += per_bucket;
         }
@@ -175,8 +170,8 @@ private:
     // pool's own count.
     ParentOccupancy remaining_occupied_{&scratch_};
     std::vector<std::vector<std::int64_t>> holes_by_bucket_;
-    std::int64_t empty_parent_count_{0};
-    bool has_l1_mapped_host_{false};
+    std::int64_t raw_empty_parent_count_{0};
+    std::int64_t reserved_parent_count_{0};
     mutable std::vector<std::int64_t> pair_scratch_;
 };
 

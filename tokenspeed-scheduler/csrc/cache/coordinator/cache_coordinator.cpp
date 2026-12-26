@@ -35,6 +35,8 @@
 #include <utility>
 
 #include "cache/coordinator/recovery_route.h"
+#include "cache/coordinator/shadow_occupancy.h"
+#include "cache/coordinator/tier_eviction_planner.h"
 #include "cache/prefix/prefix_matcher.h"
 #include "utils.h"
 
@@ -66,7 +68,8 @@ CacheCoordinator::CacheCoordinator(std::vector<CacheGroup> groups, std::int32_t 
                                    bool enable_l3_storage, BlockPool* host_pool, BlockPool* disk_pool,
                                    BlockPool* snapshot_pool, bool stream_device_cache_to_host,
                                    bool write_back_evictions, std::int64_t checkpoint_retention_requests,
-                                   std::int32_t checkpoint_retention_leaf_distance, bool use_pinned_entry_bound)
+                                   std::int32_t checkpoint_retention_leaf_distance, bool use_pinned_entry_bound,
+                                   bool host_l2_enabled)
     : store_{std::move(groups),
              prefix_granularity,
              pool,
@@ -75,12 +78,14 @@ CacheCoordinator::CacheCoordinator(std::vector<CacheGroup> groups, std::int32_t 
              snapshot_pool,
              write_back_evictions,
              checkpoint_retention_leaf_distance,
-             use_pinned_entry_bound},
-      stream_device_cache_to_host_{stream_device_cache_to_host && host_pool != nullptr},
+             use_pinned_entry_bound,
+             host_l2_enabled},
+      stream_device_cache_to_host_{stream_device_cache_to_host && host_pool != nullptr && host_l2_enabled},
       write_back_evictions_{write_back_evictions},
       history_{store_.Checkpoints(), checkpoint_retention_requests},
-      storage_{store_, prober_, host_, enable_l3_storage && host_pool != nullptr} {
-    _assert(!write_back_evictions_ || host_pool != nullptr, "writing evictions back needs a Host pool");
+      storage_{store_, prober_, host_, enable_l3_storage && host_pool != nullptr && host_l2_enabled} {
+    _assert(!write_back_evictions_ || (host_pool != nullptr && host_l2_enabled),
+            "writing evictions back needs a Host L2 pool");
     _assert(!(stream_device_cache_to_host_ && write_back_evictions_),
             "the Host tier is fed by publication or by eviction, not both");
 }
@@ -170,7 +175,8 @@ bool CacheCoordinator::CacheIsClearableAfterStorageDrain(
 
 bool CacheCoordinator::CacheIsClearableRetainingStorage(std::span<const CacheBlockRef* const> storage_refs) const {
     if (evictor_.HasSegments() || !deviceCacheIsClearable() || disk_.NumPinnedDiskCachedBlocks() != 0 ||
-        store_.ActiveParentGauge().AnyActive()) {
+        store_.ActiveParentGauge().AnyActive() ||
+        (store_.HostActiveParentGauge() != nullptr && store_.HostActiveParentGauge()->AnyActive())) {
         return false;
     }
     std::size_t device_entries = 0;
@@ -261,7 +267,6 @@ bool CacheCoordinator::ClearDeviceCache() {
     store_.Boundaries().ClearDeadCandidates();
     if (eviction_watermark_) {
         eviction_watermark_->shared = {};
-        eviction_watermark_->mapped = {};
     }
     return true;
 }
@@ -354,15 +359,33 @@ CacheCoordinator::BoundaryEventStatus CacheCoordinator::BoundaryEventStatusFor(c
     status.retains_descriptor = node->OnDevice() || node->OnHost() || node->OnDisk();
     if (store_.RoutingHistoryGroups().empty()) return status;
 
-    std::int64_t expected = 0;
+    std::int64_t expected_device_closed = 0;
+    std::int64_t expected_host_primary_closed = 0;
     for (const auto group : store_.RoutingHistoryGroups()) {
         const auto id = static_cast<std::int32_t>(group);
-        expected += tail_tokens > 0 ? store_.TailBlocksFor(id, tail_tokens) : store_.BlocksPerBoundary(id);
+        const std::int64_t blocks =
+            tail_tokens > 0 ? store_.TailBlocksFor(id, tail_tokens) : store_.BlocksPerBoundary(id);
+        if (store_.IsHostPrimary(group)) {
+            expected_host_primary_closed += blocks;
+        } else {
+            expected_device_closed += blocks;
+        }
     }
+    const std::int64_t expected_total_closed = expected_device_closed + expected_host_primary_closed;
     const bool ram_route = store_.DiskPool() == nullptr || node->routes.ram_route;
-    const bool device_history = node->ClosedEntries(BoundaryTree::kDevice) == expected;
+    // When Device holds every Device-primary closed block of this boundary,
+    // every Device-primary closed block on Host is paired (ClosedPairs()), so
+    // ClosedEntries(kHost) - ClosedPairs() counts only Host-primary blocks.
+    const std::int64_t host_primary_closed =
+        static_cast<std::int64_t>(node->ClosedEntries(BoundaryTree::kHost)) - node->ClosedPairs();
+    const bool host_primary_present =
+        expected_host_primary_closed == 0 || host_primary_closed == expected_host_primary_closed;
+    const bool device_history = expected_device_closed > 0 &&
+                                node->ClosedEntries(BoundaryTree::kDevice) == expected_device_closed &&
+                                host_primary_present;
     status.device_publishable = ram_route && device_history;
-    status.host_publishable = ram_route && store_.HostPool() && node->ClosedEntries(BoundaryTree::kHost) == expected;
+    status.host_publishable =
+        ram_route && store_.HostPool() && node->ClosedEntries(BoundaryTree::kHost) == expected_total_closed;
     const bool disk_history = node->routes.history_on_host_or_disk && node->ClosedEntries(BoundaryTree::kDisk) > 0;
     status.disk_publishable =
         boundary_routes_disk_enabled_.value_or(false) && node->routes.disk_route &&
@@ -704,7 +727,6 @@ template <CacheTier Tier>
 CoordinatorMatch CacheCoordinator::acquireTierWithKeys(std::span<const std::vector<CacheKey>> group_keys,
                                                        std::int32_t floor_tokens, PrefixProbe::Tier&& probe,
                                                        std::uint64_t access_epoch) {
-    const BlockPool& pool = store_.TierPool<Tier>();
     CoordinatorMatch out;
     out.num_common_tokens = probe.num_common_tokens;
     out.per_group.resize(store_.Groups().size());
@@ -717,9 +739,12 @@ CoordinatorMatch CacheCoordinator::acquireTierWithKeys(std::span<const std::vect
                     "a replayable group holds no prefix hit");
             continue;
         }
+        const BlockPool& pool = Tier == CacheTier::kDevice ? store_.PrimaryPool(i) : store_.TierPool<Tier>();
         // A State group's hits count from page 0 (PrefixProbe::Tier).
         const std::int32_t begin_block = GroupIsState(i) ? 0 : floor_tokens / store_.Geometry()[i].BlockGranularity();
-        const BlockPool* refresh = Tier == CacheTier::kDevice ? store_.HostPool() : nullptr;
+        const BlockPool* refresh = (Tier == CacheTier::kDevice && !store_.IsHostPrimary(i) && store_.HasHostL2Tier())
+                                       ? store_.HostPool()
+                                       : nullptr;
         // A continuing decode has no prefix to acquire. A partial tail can
         // still have its own matches even when the full-page range is empty.
         if (!probe.per_group[i].hits.empty()) {
@@ -727,7 +752,9 @@ CoordinatorMatch CacheCoordinator::acquireTierWithKeys(std::span<const std::vect
                 pool, group_keys[i], begin_block, probe.per_group[i], access_epoch, SessionForAccess(access_epoch),
                 refresh);
             if constexpr (Tier == CacheTier::kDevice) {
-                recordDeviceHits(std::span{group_keys[i]}.subspan(begin_block), out.per_group[i].blocks);
+                if (!store_.IsHostPrimary(i)) {
+                    recordDeviceHits(std::span{group_keys[i]}.subspan(begin_block), out.per_group[i].blocks);
+                }
             }
         }
         if (probe.tail && !probe.tail->group_keys[i].empty()) {
@@ -736,7 +763,9 @@ CoordinatorMatch CacheCoordinator::acquireTierWithKeys(std::span<const std::vect
                 pool, probe.tail->group_keys[i], /*begin_block=*/0, probe.tail->per_group[i], access_epoch,
                 SessionForAccess(access_epoch), refresh);
             if constexpr (Tier == CacheTier::kDevice) {
-                recordDeviceHits(probe.tail->group_keys[i], tail_match.blocks);
+                if (!store_.IsHostPrimary(i)) {
+                    recordDeviceHits(probe.tail->group_keys[i], tail_match.blocks);
+                }
             }
             out.per_group[i].blocks.insert(out.per_group[i].blocks.end(),
                                            std::make_move_iterator(tail_match.blocks.begin()),
@@ -877,7 +906,7 @@ CacheCoordinator::PrefixExport CacheCoordinator::ExportPrefix(PrefixProbe&& prob
                 }
             }
         };
-        export_tier(device_blocks, CacheTier::kDevice, 0);
+        export_tier(device_blocks, store_.PrimaryTier(i), 0);
         export_tier(host_blocks, CacheTier::kHost, static_cast<std::int32_t>(device_blocks.size()));
     }
     return out;
@@ -917,13 +946,63 @@ std::int32_t CacheCoordinator::NumAvailableLcmBlocks() const {
     for (std::int32_t i = 0; i < store_.DevicePool().NumLcmBlocks(); ++i) {
         const std::int32_t parent_id = i + 1;
         const std::optional<std::uint32_t> group_id = store_.DevicePool().BoundGroup(parent_id);
-        if (!group_id ||
-            store_.Groups()[*group_id].Index().ParentIsFullyEvictable(
-                store_.DevicePool(), parent_id, store_.Groups()[*group_id].Allocator().CacheBlocksPerLcmBlock())) {
+        if (!group_id || store_.Groups()[*group_id].Index().ParentIsFullyEvictable(
+                             store_.DevicePool(), parent_id, store_.DevicePool().Packing(*group_id))) {
             ++available;
         }
     }
     return available;
+}
+
+bool CacheCoordinator::HasDeviceReclaimableParentsAbove(std::int64_t threshold) const {
+    const BlockPool& pool = store_.DevicePool();
+    std::int64_t reclaimable = pool.NumEmptyLcmBlocks();
+    if (reclaimable > threshold) {
+        return true;
+    }
+    const std::int32_t total = pool.NumLcmBlocks();
+    const ActiveParents& active = store_.ActiveParentGauge();
+    // Every active parent has at least one block pinned by a live table and
+    // can never be empty or fully evictable.
+    if (static_cast<std::int64_t>(total) - active.Count() <= threshold) {
+        return false;
+    }
+    for (std::int32_t i = 0; i < total; ++i) {
+        const std::int32_t parent_id = i + 1;
+        if (active.IsActive(parent_id)) {
+            continue;
+        }
+        const std::optional<std::uint32_t> group_id = pool.BoundGroup(parent_id);
+        if (!group_id) {
+            continue;  // already counted in NumEmptyLcmBlocks()
+        }
+        if (store_.Groups()[*group_id].Index().ParentIsFullyEvictable(pool, parent_id, pool.Packing(*group_id))) {
+            if (++reclaimable > threshold) {
+                return true;
+            }
+        }
+        if (reclaimable + (total - 1 - i) <= threshold) {
+            return false;
+        }
+    }
+    return false;
+}
+
+std::int32_t CacheCoordinator::NumAvailableHostLcmBlocks() const {
+    const BlockPool* pool = store_.HostPool();
+    if (pool == nullptr) {
+        return 0;
+    }
+    std::int32_t available = 0;
+    for (std::int32_t i = 0; i < pool->NumLcmBlocks(); ++i) {
+        const std::int32_t parent_id = i + 1;
+        const std::optional<std::uint32_t> group_id = pool->BoundGroup(parent_id);
+        if (!group_id ||
+            store_.Groups()[*group_id].Index().ParentIsFullyEvictable(*pool, parent_id, pool->Packing(*group_id))) {
+            ++available;
+        }
+    }
+    return std::max<std::int32_t>(0, available - pool->RetractionParentReserve());
 }
 
 std::int32_t CacheCoordinator::CountActiveLcmBlocks(std::span<const std::span<const BlockTable>> request_tables) const {
@@ -935,6 +1014,9 @@ std::int32_t CacheCoordinator::CountActiveLcmBlocks(std::span<const std::span<co
     for (std::span<const BlockTable> tables : request_tables) {
         _assert(tables.empty() || tables.size() == store_.Groups().size(), "tables/groups size mismatch");
         for (std::size_t i = 0; i < tables.size(); ++i) {
+            if (store_.IsHostPrimary(i)) {
+                continue;
+            }
             const BlockTable& table = tables[i];
             const std::int32_t released = store_.Groups()[i].Allocator().LeadingReleasedBlocks(table);
             for (const CacheBlockRef& block_ref : table.Blocks().subspan(static_cast<std::size_t>(released))) {
@@ -942,9 +1024,6 @@ std::int32_t CacheCoordinator::CountActiveLcmBlocks(std::span<const std::span<co
                     continue;
                 }
                 const std::int32_t parent_id = block_ref->Location().lcm_block_id;
-                if (pool.IsL1MappedHostParent(parent_id)) {
-                    continue;
-                }
                 std::uint8_t& parent_seen = seen[static_cast<std::size_t>(parent_id)];
                 if (!parent_seen) {
                     parent_seen = 1;
@@ -956,57 +1035,76 @@ std::int32_t CacheCoordinator::CountActiveLcmBlocks(std::span<const std::span<co
     return active;
 }
 
-std::int32_t CacheCoordinator::CountActiveL1MappedHostBlocks(
-    std::uint32_t group_id, std::span<const std::span<const BlockTable>> request_tables) const {
-    const BlockPool& pool = store_.DevicePool();
-    const std::int32_t capacity = pool.L1MappedHostBlockCount(group_id);
-    const std::int32_t expected_parent = pool.LocationParents(group_id).first;
-    std::vector<std::uint8_t> seen(static_cast<std::size_t>(capacity), 0);
+#ifndef NDEBUG
+std::int32_t CacheCoordinator::CountActiveHostLcmBlocks(std::span<const std::span<const BlockTable>> request_tables,
+                                                        std::span<const RetractionImage* const> images) const {
+    const BlockPool* pool = store_.HostPool();
+    if (pool == nullptr) {
+        return 0;
+    }
+    std::vector<std::uint8_t> seen(static_cast<std::size_t>(pool->NumLcmBlocks()) + 1, 0);
     std::int32_t active = 0;
+    const auto count = [&](const CacheBlockRef& block) {
+        const std::int32_t parent_id = block->Location().lcm_block_id;
+        std::uint8_t& parent_seen = seen[static_cast<std::size_t>(parent_id)];
+        if (!parent_seen) {
+            parent_seen = 1;
+            ++active;
+        }
+    };
     for (std::span<const BlockTable> tables : request_tables) {
         _assert(tables.empty() || tables.size() == store_.Groups().size(), "tables/groups size mismatch");
-        if (tables.empty()) {
-            continue;
-        }
-        const BlockTable& table = tables[group_id];
-        const std::int32_t released = store_.Groups()[group_id].Allocator().LeadingReleasedBlocks(table);
-        for (const CacheBlockRef& block_ref : table.Blocks().subspan(static_cast<std::size_t>(released))) {
-            if (!block_ref) {
+        for (std::size_t i = 0; i < tables.size(); ++i) {
+            if (!store_.IsHostPrimary(i)) {
                 continue;
             }
-            const CacheBlockLocation location = block_ref->Location();
-            _assert(
-                location.lcm_block_id == expected_parent && location.slot_index >= 0 && location.slot_index < capacity,
-                "L1 mapped host table holds a block outside its pool");
-            std::uint8_t& slot_seen = seen[static_cast<std::size_t>(location.slot_index)];
-            if (!slot_seen) {
-                slot_seen = 1;
-                ++active;
+            const BlockTable& table = tables[i];
+            const std::int32_t released = store_.Groups()[i].Allocator().LeadingReleasedBlocks(table);
+            for (const CacheBlockRef& block_ref : table.Blocks().subspan(static_cast<std::size_t>(released))) {
+                if (block_ref) {
+                    count(block_ref);
+                }
+            }
+        }
+    }
+    for (const RetractionImage* image : images) {
+        _assert(image->tables.size() == store_.Groups().size(), "image/groups size mismatch");
+        for (std::size_t i = 0; i < image->tables.size(); ++i) {
+            if (!store_.IsHostPrimary(i)) {
+                continue;
+            }
+            for (const ImageSlot& slot : image->tables[i].slots) {
+                if (slot.block) {
+                    count(slot.block);
+                }
             }
         }
     }
     return active;
 }
+#endif
 
 std::int32_t CacheCoordinator::GroupAvailablePages(std::int32_t group_index) const {
     _assert(group_index >= 0 && static_cast<std::size_t>(group_index) < store_.Groups().size(),
             "cache group index out of range");
-    return store_.DevicePool().NumAvailableSlots(static_cast<std::uint32_t>(group_index));
+    const auto idx = static_cast<std::size_t>(group_index);
+    return store_.PrimaryPool(idx).NumAvailableSlots(static_cast<std::uint32_t>(group_index));
 }
 
 CacheCoordinator::ReleasableCapacity CacheCoordinator::EstimateReleasableCapacity(
     std::span<const BlockTable> tables) const {
     _assert(tables.size() == store_.Groups().size(), "release estimate requires one table per cache group");
 
-    const BlockPool& pool = store_.DevicePool();
     struct ReleasedRefs {
         const CacheBlockRef* block_ref{};
         std::uint32_t count{0};
     };
     std::vector<std::unordered_map<CacheBlockLocation, ReleasedRefs, CacheBlockLocationHash>> released_by_group(
         store_.Groups().size());
-    std::unordered_set<std::int32_t> referenced_parents;
+    std::unordered_set<std::int32_t> referenced_device_parents;
+    std::unordered_set<std::int32_t> referenced_host_parents;
     for (std::size_t group_id = 0; group_id < tables.size(); ++group_id) {
+        auto& target_parents = store_.IsHostPrimary(group_id) ? referenced_host_parents : referenced_device_parents;
         for (const CacheBlockRef& block_ref : tables[group_id].Blocks()) {
             if (!block_ref) {
                 continue;
@@ -1015,56 +1113,80 @@ CacheCoordinator::ReleasableCapacity CacheCoordinator::EstimateReleasableCapacit
             ReleasedRefs& refs = released_by_group[group_id][location];
             refs.block_ref = &block_ref;
             ++refs.count;
-            if (!pool.IsL1MappedHostParent(location.lcm_block_id)) {
-                referenced_parents.insert(location.lcm_block_id);
-            }
+            target_parents.insert(location.lcm_block_id);
         }
     }
 
-    ReleasableCapacity capacity;
-    if (pool.HasL1MappedHostGroups()) {
-        for (std::uint32_t group_id = 0; group_id < tables.size(); ++group_id) {
-            if (!pool.IsL1MappedHostGroup(group_id)) {
-                continue;
-            }
-            const PrefixCacheIndex& index = store_.Groups()[group_id].Index();
-            for (const auto& [location, refs] : released_by_group[group_id]) {
-                const std::uint32_t cached = index.Contains(pool, location) ? 1U : 0U;
-                const std::uint32_t owners = refs.block_ref->use_count();
-                _assert(owners >= refs.count, "request-owned reference count exceeds total owners");
-                if (owners - refs.count == cached) {
-                    _assert(capacity.l1_mapped_host_blocks < std::numeric_limits<std::int32_t>::max(),
-                            "releasable L1 mapped host block count exceeds int32 range");
-                    ++capacity.l1_mapped_host_blocks;
+    const auto count_reclaimable_parents = [&](const BlockPool& pool,
+                                               const std::unordered_set<std::int32_t>& referenced_parents) {
+        std::int32_t reclaimable = 0;
+        for (std::int32_t parent_id : referenced_parents) {
+            const std::optional<std::uint32_t> group_id = pool.BoundGroup(parent_id);
+            _assert(group_id.has_value(), "request table references an unbound LCM block");
+            const PrefixCacheIndex& index = store_.Groups()[*group_id].Index();
+            bool parent_becomes_reclaimable = true;
+            for (CacheBlockLocation location : pool.OccupiedLocations(parent_id)) {
+                const auto released = released_by_group[*group_id].find(location);
+                if (released == released_by_group[*group_id].end()) {
+                    parent_becomes_reclaimable = false;
+                    break;
+                }
+                const std::uint32_t owners = released->second.block_ref->use_count();
+                _assert(owners >= released->second.count, "request-owned reference count exceeds total owners");
+                const std::uint32_t retained_owners = owners - released->second.count;
+                const std::uint32_t allowed_owners = index.Contains(pool, location) ? 1U : 0U;
+                if (retained_owners != allowed_owners) {
+                    parent_becomes_reclaimable = false;
+                    break;
                 }
             }
-        }
-    }
-    for (std::int32_t parent_id : referenced_parents) {
-        const std::optional<std::uint32_t> group_id = pool.BoundGroup(parent_id);
-        _assert(group_id.has_value(), "request table references an unbound LCM block");
-        const PrefixCacheIndex& index = store_.Groups()[*group_id].Index();
-        bool parent_becomes_reclaimable = true;
-        for (CacheBlockLocation location : pool.OccupiedLocations(parent_id)) {
-            const auto released = released_by_group[*group_id].find(location);
-            if (released == released_by_group[*group_id].end()) {
-                parent_becomes_reclaimable = false;
-                break;
-            }
-            const std::uint32_t owners = released->second.block_ref->use_count();
-            _assert(owners >= released->second.count, "request-owned reference count exceeds total owners");
-            const std::uint32_t retained_owners = owners - released->second.count;
-            const std::uint32_t allowed_owners = index.Contains(pool, location) ? 1U : 0U;
-            if (retained_owners != allowed_owners) {
-                parent_becomes_reclaimable = false;
-                break;
+            if (parent_becomes_reclaimable) {
+                ++reclaimable;
             }
         }
-        if (parent_becomes_reclaimable) {
-            ++capacity.shared_lcm_blocks;
-        }
+        return reclaimable;
+    };
+
+    ReleasableCapacity capacity;
+    capacity.device_lcm_blocks = count_reclaimable_parents(store_.DevicePool(), referenced_device_parents);
+    if (store_.HostPool() != nullptr && !referenced_host_parents.empty()) {
+        capacity.host_lcm_blocks = count_reclaimable_parents(*store_.HostPool(), referenced_host_parents);
     }
     return capacity;
+}
+
+bool CacheCoordinator::ReleasesHostBlock(const RetractionImage& image) const {
+    const BlockPool* pool = store_.HostPool();
+    if (pool == nullptr) {
+        return false;
+    }
+    _assert(image.tables.size() == store_.Groups().size(), "release estimate requires one image table per cache group");
+    for (std::size_t group_id = 0; group_id < image.tables.size(); ++group_id) {
+        if (!store_.IsHostPrimary(group_id)) {
+            continue;
+        }
+        const auto& index = store_.Groups()[group_id].Index();
+        const auto& slots = image.tables[group_id].slots;
+        // The newest page is usually private. Only count repeated references
+        // for shared blocks, where one image may own several slots.
+        std::unordered_map<CacheBlockLocation, std::uint32_t, CacheBlockLocationHash> seen;
+        for (auto it = slots.rbegin(); it != slots.rend(); ++it) {
+            if (!it->block) {
+                continue;
+            }
+            const auto location = it->block->Location();
+            const std::uint32_t owners = it->block.use_count();
+            const std::uint32_t cached = index.Contains(*pool, location) ? 1U : 0U;
+            _assert(owners > cached, "retained Host block must have an image owner");
+            if (owners == cached + 1) {
+                return true;
+            }
+            if (++seen[location] == owners - cached) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 void CacheCoordinator::CacheFullBlocks(std::span<BlockTable> tables, std::span<const std::string> content_hashes,
@@ -1080,8 +1202,14 @@ void CacheCoordinator::CacheFullBlocks(std::span<BlockTable> tables, std::span<c
         }
         std::vector<CacheKey> keys = store_.KeysForGroup(content_hashes, store_.Groups()[i].Id());
         const std::int32_t blocks_per_boundary = store_.BlocksPerBoundary(static_cast<std::int32_t>(i));
-        cacheFullBlocksForGroup<CacheTier::kDevice>(i, tables[i], keys, first_prefix_page * blocks_per_boundary,
-                                                    access_epoch, boundary_kind, /*stream_completed_to_host=*/false);
+        if (store_.IsHostPrimary(i)) {
+            cacheFullBlocksForGroup<CacheTier::kHost>(i, tables[i], keys, first_prefix_page * blocks_per_boundary,
+                                                      access_epoch, boundary_kind, /*stream_completed_to_host=*/false);
+        } else {
+            cacheFullBlocksForGroup<CacheTier::kDevice>(i, tables[i], keys, first_prefix_page * blocks_per_boundary,
+                                                        access_epoch, boundary_kind,
+                                                        /*stream_completed_to_host=*/false);
+        }
     }
 }
 
@@ -1129,7 +1257,7 @@ CacheCoordinator::PinnedStoreSources CacheCoordinator::PinCompletedBlocksForStor
     snapshot.first_new_prefix_page = std::min(snapshot.first_new_prefix_page, first_store_page);
     PinnedStoreSources sources;
     for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
-        if (store_.GroupIsReplayable(static_cast<std::int32_t>(i))) continue;
+        if (store_.GroupIsReplayable(static_cast<std::int32_t>(i)) || store_.IsHostPrimary(i)) continue;
         const std::span<const CacheBlockRef> blocks = tables[i].Blocks();
         for (const CacheStore::PublishedRange& range : store_.CompletedBlockRanges(i, snapshot)) {
             _assert(range.first_cache_block >= 0, "published range starts at a negative block");
@@ -1574,6 +1702,13 @@ void CacheCoordinator::cacheCompletedBlocksForGroup(std::size_t group_index, Blo
 
 void CacheCoordinator::cacheDeviceCompletedBlocksForGroup(std::size_t group_index, BlockTable& table,
                                                           const CompletedPages& completed, std::uint64_t access_epoch) {
+    const auto publish_into = [&](BlockTable& target, const CompletedPages& pub) {
+        if (store_.IsHostPrimary(group_index)) {
+            cacheCompletedBlocksForGroup<CacheTier::kHost>(group_index, target, pub, access_epoch);
+        } else {
+            cacheCompletedBlocksForGroup<CacheTier::kDevice>(group_index, target, pub, access_epoch);
+        }
+    };
     if (completed.preserve_source_blocks) {
         // Register may replace duplicate refs. Only the publication view may
         // change: the request pins the actual PD sources until its terminal ACK.
@@ -1582,9 +1717,9 @@ void CacheCoordinator::cacheDeviceCompletedBlocksForGroup(std::size_t group_inde
                                                completed.state_checkpoint_blocks.end());
         CompletedPages publication = completed;
         publication.state_checkpoint_blocks = checkpoints;
-        cacheCompletedBlocksForGroup<CacheTier::kDevice>(group_index, publication_table, publication, access_epoch);
+        publish_into(publication_table, publication);
     } else {
-        cacheCompletedBlocksForGroup<CacheTier::kDevice>(group_index, table, completed, access_epoch);
+        publish_into(table, completed);
     }
 }
 
@@ -1634,7 +1769,8 @@ void CacheCoordinator::ReclaimExpired(std::span<BlockTable> tables, std::int32_t
     _assert(tables.size() == store_.Groups().size(), "tables/groups size mismatch");
     for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
         store_.Groups()[i].Allocator().ReclaimExpired(
-            store_.DevicePool(), tables[i], groupExpiredBlockEndAt(static_cast<std::int32_t>(i), num_computed_tokens));
+            store_.PrimaryPool(i), tables[i],
+            groupExpiredBlockEndAt(static_cast<std::int32_t>(i), num_computed_tokens));
     }
 }
 
@@ -1765,11 +1901,12 @@ std::vector<std::vector<ImageSlot>> CacheCoordinator::PublishedDataSlots(std::sp
     for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
         const DataSpan span = dataSpan(tables[i], store_.Geometry()[i], num_tokens);
         const std::span<const CacheBlockRef> blocks = tables[i].Blocks();
+        const BlockPool& primary_pool = store_.PrimaryPool(i);
         for (std::int32_t slot = 0; slot < span.num_blocks; ++slot) {
             const CacheBlockRef& block = blocks[static_cast<std::size_t>(slot)];
-            if (std::optional<CacheKey> key = store_.Groups()[i].Index().KeyOf(store_.DevicePool(), block)) {
+            if (std::optional<CacheKey> key = store_.Groups()[i].Index().KeyOf(primary_pool, block)) {
                 const std::optional<PrefixCacheIndex::CachedBlockMetadata> metadata =
-                    store_.Groups()[i].Index().MetadataFor(store_.DevicePool(), block->Location());
+                    store_.Groups()[i].Index().MetadataFor(primary_pool, block->Location());
                 _assert(metadata.has_value(), "a published slot has an index entry");
                 published[i].push_back(ImageSlot{.slot_index = slot,
                                                  .block = block,
@@ -1784,7 +1921,8 @@ std::vector<std::vector<ImageSlot>> CacheCoordinator::PublishedDataSlots(std::sp
 
 std::optional<CacheCoordinator::SnapshotPoolPlan> CacheCoordinator::planSnapshotPool(
     std::span<const BlockTable> tables, std::int32_t num_tokens,
-    std::span<const std::vector<ImageSlot>> host_served_slots) const {
+    std::span<const std::vector<ImageSlot>> host_served_slots,
+    std::span<const BlockPlacementDemand> extra_host_demands) const {
     _assert(tables.size() == store_.Groups().size(), "tables/groups size mismatch");
     _assert(host_served_slots.size() == store_.Groups().size(), "host slots/groups size mismatch");
     _assert(num_tokens >= 0, "snapshot token count must be non-negative");
@@ -1799,10 +1937,22 @@ std::optional<CacheCoordinator::SnapshotPoolPlan> CacheCoordinator::planSnapshot
         .private_slots = std::vector<std::vector<std::int32_t>>(store_.Groups().size()),
         .private_buckets = std::vector<std::vector<std::int32_t>>(store_.Groups().size()),
     };
+    std::vector<BlockPlacementDemand> demands = EmptyBlockDemands(store_);
+    if (!extra_host_demands.empty()) {
+        _assert(extra_host_demands.size() == store_.Groups().size(), "extra host demands size mismatch");
+        for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
+            demands[i] = extra_host_demands[i];
+        }
+    }
     std::int64_t parents_needed = 0;
     for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
         const GroupAllocator& allocator = store_.Groups()[i].Allocator();
         plan.spans[i] = dataSpan(tables[i], store_.Geometry()[i], num_tokens);
+        if (store_.IsHostPrimary(i)) {
+            // Host-primary blocks already live in HostPool; retraction pins them
+            // directly in the image without allocating SnapshotPool blocks.
+            continue;
+        }
         std::vector<std::uint8_t> served(static_cast<std::size_t>(plan.spans[i].num_blocks), 0);
         for (const ImageSlot& slot : host_served_slots[i]) {
             _assert(slot.InHostCache(), "a Host-served snapshot slot carries the key it is published under");
@@ -1821,13 +1971,58 @@ std::optional<CacheCoordinator::SnapshotPoolPlan> CacheCoordinator::planSnapshot
             plan.private_slots[i].push_back(slot);
             plan.private_buckets[i].push_back(bucket);
             ++blocks_by_bucket[static_cast<std::size_t>(bucket)];
+            ++demands[i].blocks_by_bucket[static_cast<std::size_t>(bucket)];
         }
-        parents_needed +=
-            ParentsNeededForBuckets(blocks_by_bucket, store_.SnapshotPool()->FreeSlotsByBucket(store_.Groups()[i].Id()),
-                                    /*any_bucket_blocks=*/0, store_.SnapshotPool()->Packing(store_.Groups()[i].Id()));
+        if (!store_.UsesUnifiedHostSnapshotPool()) {
+            parents_needed += ParentsNeededForBuckets(
+                blocks_by_bucket, store_.SnapshotPool()->FreeSlotsByBucket(store_.Groups()[i].Id()),
+                /*any_bucket_blocks=*/0, store_.SnapshotPool()->Packing(store_.Groups()[i].Id()));
+        }
     }
-    if (parents_needed > store_.SnapshotPool()->NumEmptyLcmBlocks()) {
+    if (!store_.UsesUnifiedHostSnapshotPool()) {
+        if (parents_needed > store_.SnapshotPool()->NumEmptyLcmBlocks()) {
+            return std::nullopt;
+        }
+        return plan;
+    }
+    const BlockPool& host_pool = *store_.HostPool();
+    // Unified HostPool: first check if the demand fits directly (using
+    // retraction_parent_reserve if needed); otherwise evict cold unpinned
+    // HostPool entries (L2 and cold Host-primary prefix blocks) while
+    // protecting already-pinned host_served_slots.
+    if (ShadowOccupancy{host_pool, store_.Groups(), /*allow_reserved_parents=*/true}.Fits(demands)) {
+        return plan;
+    }
+    alignas(std::max_align_t) std::byte scratch_buf[4096];
+    std::pmr::monotonic_buffer_resource scratch{scratch_buf, sizeof(scratch_buf)};
+    CacheEvictionCandidates::LocationSet protected_locations{&scratch};
+    for (std::size_t i = 0; i < host_served_slots.size(); ++i) {
+        for (const ImageSlot& slot : host_served_slots[i]) {
+            if (slot.block && slot.block.IsOwnedBy(host_pool)) {
+                protected_locations.insert(slot.block->Location());
+            }
+        }
+    }
+    TierEvictionPlanner planner{store_,
+                                history_,
+                                host_pool,
+                                CacheTier::kHost,
+                                protected_locations.empty() ? nullptr : &protected_locations,
+                                /*allow_reserved_parents=*/true};
+    if (!planner.FitWhole(demands)) {
         return std::nullopt;
+    }
+    planner.Minimize(demands);
+    const auto victims = planner.TakeVictims();
+    std::size_t total_victims = 0;
+    for (const auto& set : victims) {
+        total_victims += set.members.size();
+    }
+    plan.host_victims.reserve(total_victims);
+    for (const auto& set : victims) {
+        for (const auto& member : set.members) {
+            plan.host_victims.emplace_back(member.group_id, member.location);
+        }
     }
     return plan;
 }
@@ -1835,6 +2030,323 @@ std::optional<CacheCoordinator::SnapshotPoolPlan> CacheCoordinator::planSnapshot
 bool CacheCoordinator::SnapshotPoolHolds(std::span<const BlockTable> tables, std::int32_t num_tokens,
                                          std::span<const std::vector<ImageSlot>> host_served_slots) const {
     return planSnapshotPool(tables, num_tokens, host_served_slots).has_value();
+}
+
+bool CacheCoordinator::UnifiedHostImageFits(std::span<const std::uint32_t> l2_group_ids,
+                                            std::span<const std::int32_t> l2_buckets,
+                                            std::span<const BlockTable> tables, std::int32_t num_tokens,
+                                            std::span<const std::vector<ImageSlot>> host_served_slots) const {
+    _assert(l2_group_ids.size() == l2_buckets.size(), "L2 rows/buckets size mismatch");
+    std::vector<BlockPlacementDemand> extra = EmptyBlockDemands(store_);
+    for (std::size_t i = 0; i < l2_group_ids.size(); ++i) {
+        ++extra[l2_group_ids[i]].blocks_by_bucket[static_cast<std::size_t>(l2_buckets[i])];
+    }
+    return planSnapshotPool(tables, num_tokens, host_served_slots, extra).has_value();
+}
+
+CacheCoordinator::HostCompactionResult CacheCoordinator::CompactHostParents(
+    std::span<const HostCompactionTarget> quiescent_targets, std::int32_t parents_needed) {
+    HostCompactionResult result;
+    result.host_pages_to_copy.resize(store_.Groups().size());
+    if (parents_needed <= 0 || store_.HostPool() == nullptr || !store_.HasHostPrimaryGroups()) {
+        return result;
+    }
+    BlockPool& host_pool = *store_.HostPool();
+    std::unordered_set<std::int32_t> affected_request_slots;
+
+    for (std::size_t g = 0; g < store_.Groups().size() && result.parents_freed < parents_needed; ++g) {
+        if (!store_.IsHostPrimary(g)) {
+            continue;
+        }
+        const auto group_id = static_cast<std::uint32_t>(g);
+        const std::int32_t packing = host_pool.Packing(group_id);
+        if (packing <= 1) {
+            continue;
+        }
+        const GroupAllocator& allocator = store_.Groups()[g].Allocator();
+        PrefixCacheIndex& index = store_.Groups()[g].Index();
+        const std::int32_t shard_count = allocator.ShardCount();
+
+        struct TableSlotRef {
+            std::size_t target_idx{0};
+            std::int32_t slot{0};
+        };
+        struct CopyInSlotRef {
+            std::size_t target_idx{0};
+            std::size_t copy_in_idx{0};
+        };
+        struct BlockOwners {
+            CacheBlockRef sample_ref;
+            std::vector<TableSlotRef> table_slots;
+            std::vector<CopyInSlotRef> copy_in_slots;
+        };
+        std::unordered_map<CacheBlockLocation, BlockOwners, CacheBlockLocationHash> owners_by_loc;
+        for (std::size_t t = 0; t < quiescent_targets.size(); ++t) {
+            const HostCompactionTarget& target = quiescent_targets[t];
+            if (g < target.tables.size()) {
+                const std::span<const CacheBlockRef> blocks = target.tables[g].Blocks();
+                for (std::int32_t slot = 0; slot < static_cast<std::int32_t>(blocks.size()); ++slot) {
+                    const CacheBlockRef& block = blocks[static_cast<std::size_t>(slot)];
+                    if (!block || !block.IsOwnedBy(host_pool)) {
+                        continue;
+                    }
+                    auto& owners = owners_by_loc[block->Location()];
+                    if (!owners.sample_ref) {
+                        owners.sample_ref = block;
+                    }
+                    owners.table_slots.push_back(TableSlotRef{.target_idx = t, .slot = slot});
+                }
+            }
+            if (g < target.copy_in_blocks.size()) {
+                const auto& copy_ins = target.copy_in_blocks[g];
+                for (std::size_t ci = 0; ci < copy_ins.size(); ++ci) {
+                    const CacheBlockRef& block = copy_ins[ci];
+                    if (!block || !block.IsOwnedBy(host_pool)) {
+                        continue;
+                    }
+                    auto& owners = owners_by_loc[block->Location()];
+                    if (!owners.sample_ref) {
+                        owners.sample_ref = block;
+                    }
+                    owners.copy_in_slots.push_back(CopyInSlotRef{.target_idx = t, .copy_in_idx = ci});
+                }
+            }
+        }
+
+        struct ParentSummary {
+            std::int32_t parent_id{0};
+            std::int32_t pinned_count{0};
+            bool movable{true};
+            std::vector<CacheBlockLocation> movable_locations;
+            std::vector<CacheBlockLocation> unpinned_locations;
+            std::vector<std::vector<CacheBlockLocation>> free_by_bucket;
+            std::vector<std::vector<CacheBlockLocation>> evictable_by_bucket;
+        };
+        std::vector<ParentSummary> parents;
+        parents.reserve(static_cast<std::size_t>(host_pool.NumLcmBlocks()));
+        for (std::int32_t parent_id = 1; parent_id <= host_pool.NumLcmBlocks(); ++parent_id) {
+            if (host_pool.BoundGroup(parent_id) != group_id) {
+                continue;
+            }
+            ParentSummary summary{
+                .parent_id = parent_id,
+                .free_by_bucket = std::vector<std::vector<CacheBlockLocation>>(static_cast<std::size_t>(shard_count)),
+                .evictable_by_bucket =
+                    std::vector<std::vector<CacheBlockLocation>>(static_cast<std::size_t>(shard_count)),
+            };
+            for (std::int32_t slot = 0; slot < packing; ++slot) {
+                const CacheBlockLocation loc{.lcm_block_id = parent_id, .slot_index = slot};
+                const auto bucket = static_cast<std::size_t>(slot % shard_count);
+                if (!host_pool.IsOccupied(loc)) {
+                    summary.free_by_bucket[bucket].push_back(loc);
+                    continue;
+                }
+                const bool indexed = index.Contains(host_pool, loc);
+                const auto it = owners_by_loc.find(loc);
+                if (it == owners_by_loc.end()) {
+                    bool unpinned_cached = false;
+                    if (indexed) {
+                        if (const auto key = index.KeyOf(host_pool, loc)) {
+                            if (const auto entry = index.Inspect(host_pool, *key)) {
+                                unpinned_cached = !entry->pinned;
+                            }
+                        }
+                    }
+                    if (unpinned_cached) {
+                        summary.unpinned_locations.push_back(loc);
+                        summary.evictable_by_bucket[bucket].push_back(loc);
+                    } else {
+                        // Externally pinned (non-quiescent request, Retracted image, or transfer).
+                        summary.movable = false;
+                        ++summary.pinned_count;
+                    }
+                    continue;
+                }
+                const std::uint32_t known_refs = static_cast<std::uint32_t>(
+                    it->second.table_slots.size() + it->second.copy_in_slots.size() + (indexed ? 1u : 0u));
+                const std::uint32_t live_refs = it->second.sample_ref.use_count() - 1u;
+                ++summary.pinned_count;
+                if (known_refs != live_refs) {
+                    summary.movable = false;
+                } else {
+                    summary.movable_locations.push_back(loc);
+                }
+            }
+            parents.push_back(std::move(summary));
+        }
+
+        // Fast zero-copy pass: evict any wholly unpinned parents first.
+        for (ParentSummary& parent : parents) {
+            if (result.parents_freed >= parents_needed) {
+                break;
+            }
+            if (parent.pinned_count == 0 && parent.movable && !parent.unpinned_locations.empty()) {
+                for (const CacheBlockLocation loc : parent.unpinned_locations) {
+                    if (index.Contains(host_pool, loc)) {
+                        evictor_.EvictHostCachedBlock(group_id, loc, &CacheEvictor::HostEvictionStats::lru);
+                    }
+                }
+                parent.unpinned_locations.clear();
+                for (auto& vec : parent.evictable_by_bucket) vec.clear();
+                if (!host_pool.BoundGroup(parent.parent_id).has_value()) {
+                    ++result.parents_freed;
+                }
+            }
+        }
+        if (result.parents_freed >= parents_needed) {
+            break;
+        }
+
+        // Remove parents that were already emptied in the zero-copy pass.
+        std::erase_if(parents, [&](const ParentSummary& p) { return !host_pool.BoundGroup(p.parent_id).has_value(); });
+        if (parents.size() < 2) {
+            continue;
+        }
+        // Sort densest first (immovable parents first so they are always kept).
+        std::ranges::sort(parents, [](const ParentSummary& a, const ParentSummary& b) {
+            if (a.movable != b.movable) return !a.movable;
+            if (a.pinned_count != b.pinned_count) return a.pinned_count > b.pinned_count;
+            return a.parent_id < b.parent_id;
+        });
+
+        // Track parents that received moved blocks so src_parents and dst_parents
+        // remain strictly disjoint (zero copy cycles, single-pass CPU memcpy).
+        std::unordered_set<std::int32_t> destination_parents;
+        for (std::size_t v = parents.size(); v-- > 1 && result.parents_freed < parents_needed;) {
+            ParentSummary& victim = parents[v];
+            if (!victim.movable || victim.movable_locations.empty() || destination_parents.contains(victim.parent_id)) {
+                continue;
+            }
+            struct PlannedMove {
+                CacheBlockLocation src;
+                CacheBlockLocation dst;
+                std::size_t dst_parent_idx{0};
+                bool dst_is_evictable{false};
+            };
+            // Snapshot per-bucket cursor counts on kept parents [0, v) for dry run.
+            std::vector<std::vector<std::size_t>> free_used(
+                v, std::vector<std::size_t>(static_cast<std::size_t>(shard_count), 0));
+            std::vector<std::vector<std::size_t>> evict_used(
+                v, std::vector<std::size_t>(static_cast<std::size_t>(shard_count), 0));
+            std::vector<PlannedMove> moves;
+            moves.reserve(victim.movable_locations.size());
+            bool can_vacate = true;
+            for (const CacheBlockLocation src : victim.movable_locations) {
+                const auto bucket = static_cast<std::size_t>(src.slot_index % shard_count);
+                bool placed = false;
+                // Prefer free slots on densest kept parents (with pinned_count > 0 so they stay bound).
+                for (std::size_t k = 0; k < v && !placed; ++k) {
+                    if (parents[k].pinned_count <= 0) continue;
+                    const std::size_t idx = free_used[k][bucket];
+                    if (idx < parents[k].free_by_bucket[bucket].size()) {
+                        moves.push_back(PlannedMove{.src = src,
+                                                    .dst = parents[k].free_by_bucket[bucket][idx],
+                                                    .dst_parent_idx = k,
+                                                    .dst_is_evictable = false});
+                        ++free_used[k][bucket];
+                        placed = true;
+                    }
+                }
+                // Fall back to evictable unpinned cache slots on densest kept parents.
+                for (std::size_t k = 0; k < v && !placed; ++k) {
+                    if (parents[k].pinned_count <= 0) continue;
+                    const std::size_t idx = evict_used[k][bucket];
+                    if (idx < parents[k].evictable_by_bucket[bucket].size()) {
+                        moves.push_back(PlannedMove{.src = src,
+                                                    .dst = parents[k].evictable_by_bucket[bucket][idx],
+                                                    .dst_parent_idx = k,
+                                                    .dst_is_evictable = true});
+                        ++evict_used[k][bucket];
+                        placed = true;
+                    }
+                }
+                if (!placed) {
+                    can_vacate = false;
+                    break;
+                }
+            }
+            if (!can_vacate) {
+                continue;
+            }
+            // Commit moves: evict unpinned entries on victim parent and on chosen destinations.
+            for (const CacheBlockLocation loc : victim.unpinned_locations) {
+                if (index.Contains(host_pool, loc)) {
+                    evictor_.EvictHostCachedBlock(group_id, loc, &CacheEvictor::HostEvictionStats::lru);
+                }
+            }
+            for (const PlannedMove& move : moves) {
+                const auto bucket = static_cast<std::size_t>(move.dst.slot_index % shard_count);
+                if (move.dst_is_evictable && host_pool.IsOccupied(move.dst) && index.Contains(host_pool, move.dst)) {
+                    FatalCheck(evictor_.EvictHostCachedBlock(group_id, move.dst, &CacheEvictor::HostEvictionStats::lru),
+                               "HostCompact destination became pinned");
+                }
+                FatalCheck(!host_pool.IsOccupied(move.dst), "HostCompact destination is still occupied");
+                CacheBlockRef fresh = host_pool.AcquireBlockAt(group_id, move.dst);
+                const std::int32_t src_id = host_pool.ResolveCacheBlockId(group_id, move.src);
+                const std::int32_t dst_id = host_pool.ResolveCacheBlockId(group_id, move.dst);
+                result.host_pages_to_copy[g].emplace_back(src_id, dst_id);
+
+                auto owners_it = owners_by_loc.find(move.src);
+                FatalCheck(owners_it != owners_by_loc.end(), "HostCompact movable block missing owners");
+                for (const TableSlotRef& slot_ref : owners_it->second.table_slots) {
+                    const HostCompactionTarget& target = quiescent_targets[slot_ref.target_idx];
+                    allocator.ReplaceBlock(target.tables[g], slot_ref.slot, fresh);
+                    if (target.request_pool_index > 0) {
+                        affected_request_slots.insert(target.request_pool_index);
+                    }
+                }
+                for (const CopyInSlotRef& ci_ref : owners_it->second.copy_in_slots) {
+                    const HostCompactionTarget& target = quiescent_targets[ci_ref.target_idx];
+                    target.copy_in_blocks[g][ci_ref.copy_in_idx] = fresh;
+                    if (target.request_pool_index > 0) {
+                        affected_request_slots.insert(target.request_pool_index);
+                    }
+                }
+                if (index.Contains(host_pool, move.src)) {
+                    index.Relocate(host_pool, move.src, fresh);
+                }
+                // Release our local sample_ref to src so the victim parent can empty.
+                owners_by_loc.erase(owners_it);
+
+                // Update kept parent's slot availability and mark it as a destination parent.
+                ParentSummary& kept = parents[move.dst_parent_idx];
+                ++kept.pinned_count;
+                destination_parents.insert(kept.parent_id);
+                if (move.dst_is_evictable) {
+                    std::erase(kept.evictable_by_bucket[bucket], move.dst);
+                } else {
+                    std::erase(kept.free_by_bucket[bucket], move.dst);
+                }
+            }
+            // Update or clear any stale affinity hint pointing at the vacated parent.
+            for (const HostCompactionTarget& target : quiescent_targets) {
+                if (g < target.tables.size() && target.tables[g].PreferredParentId() == victim.parent_id) {
+                    BlockPool::AffinityHint next_preferred{};
+                    const std::span<const CacheBlockRef> blocks = target.tables[g].Blocks();
+                    for (auto it = blocks.rbegin(); it != blocks.rend(); ++it) {
+                        if (*it && it->IsOwnedBy(host_pool)) {
+                            const std::int32_t lcm_id = (*it)->Location().lcm_block_id;
+                            if (host_pool.IsDedicatedAffinity(lcm_id)) {
+                                next_preferred = BlockPool::AffinityHint{
+                                    .parent_id = lcm_id,
+                                    .binding_generation = host_pool.BindingGeneration(lcm_id),
+                                };
+                                break;
+                            }
+                        }
+                    }
+                    target.tables[g].SetPreferredParent(next_preferred);
+                }
+            }
+            FatalCheck(!host_pool.BoundGroup(victim.parent_id).has_value(),
+                       "HostCompact vacated parent still has live references");
+            ++result.parents_freed;
+        }
+    }
+
+    result.compacted_request_slots.assign(affected_request_slots.begin(), affected_request_slots.end());
+    std::ranges::sort(result.compacted_request_slots);
+    return result;
 }
 
 std::vector<std::vector<ImageSlot>> CacheCoordinator::PublishedDataSlotsAfter(std::span<const BlockTable> tables,
@@ -1866,7 +2378,7 @@ std::vector<std::vector<ImageSlot>> CacheCoordinator::PublishedDataSlotsAfter(st
                 }
                 // Register re-points a slot whose key the index holds already
                 // to that canonical block.
-                CacheBlockRef canonical = store_.Groups()[i].Index().Find(store_.DevicePool(), range.keys[j]);
+                CacheBlockRef canonical = store_.Groups()[i].Index().Find(store_.PrimaryPool(i), range.keys[j]);
                 slots.push_back(ImageSlot{.slot_index = slot,
                                           .block = canonical ? std::move(canonical) : CacheBlockRef{blocks[index]},
                                           .key = range.keys[j],
@@ -1892,18 +2404,56 @@ std::optional<CacheCoordinator::ImageTaken> CacheCoordinator::TakeImage(
     if (!plan) {
         return std::nullopt;
     }
+    const bool allow_reserved_parents = store_.UsesUnifiedHostSnapshotPool();
+    if (allow_reserved_parents && !plan->host_victims.empty()) {
+        BlockPool& host_pool = *store_.HostPool();
+        for (const auto& [group_id, location] : plan->host_victims) {
+            if (store_.Groups()[group_id].Index().Contains(host_pool, location)) {
+                FatalCheck(evictor_.EvictHostCachedBlock(group_id, location, &CacheEvictor::HostEvictionStats::lru),
+                           "planned unified snapshot Host victim became pinned");
+            }
+        }
+    }
 
     ImageTaken image;
     image.image.tables.reserve(store_.Groups().size());
+    std::size_t total_retained_host_pages = 0;
     for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
+        if (store_.IsHostPrimary(i)) {
+            total_retained_host_pages += static_cast<std::size_t>(plan->spans[i].num_blocks);
+        }
+    }
+    image.image.retained_host_pages.reserve(total_retained_host_pages);
+    for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
+        if (store_.IsHostPrimary(i)) {
+            ImageTable shape{
+                .num_blocks = plan->spans[i].num_blocks,
+                .reclaimed_prefix_blocks = std::min(tables[i].ReclaimedPrefixBlocks(), plan->spans[i].num_blocks),
+                .available_tokens = plan->spans[i].available_tokens,
+                .slots = {},
+            };
+            const std::span<const CacheBlockRef> blocks = tables[i].Blocks();
+            shape.slots.reserve(static_cast<std::size_t>(plan->spans[i].num_blocks));
+            auto& retained = image.image.retained_host_pages;
+            for (std::int32_t slot = 0; slot < plan->spans[i].num_blocks; ++slot) {
+                const CacheBlockRef& block = blocks[static_cast<std::size_t>(slot)];
+                if (!block) {
+                    continue;
+                }
+                shape.slots.push_back(ImageSlot{.slot_index = slot, .block = block});
+                retained.emplace_back(store_.HostActiveParentGauge(), block);
+            }
+            image.image.tables.push_back(std::move(shape));
+            continue;
+        }
         ImageTable shape{
             .num_blocks = plan->spans[i].num_blocks,
             .reclaimed_prefix_blocks = std::min(tables[i].ReclaimedPrefixBlocks(), plan->spans[i].num_blocks),
             .available_tokens = plan->spans[i].available_tokens,
             .slots = host_cached_slots[i],
         };
-        std::vector<CacheBlockRef> snapshot_blocks =
-            store_.SnapshotPool()->AcquireBlocksInBuckets(store_.Groups()[i].Id(), plan->private_buckets[i]);
+        std::vector<CacheBlockRef> snapshot_blocks = store_.SnapshotPool()->AcquireBlocksInBuckets(
+            store_.Groups()[i].Id(), plan->private_buckets[i], allow_reserved_parents);
         FatalCheck(snapshot_blocks.size() == plan->private_buckets[i].size(),
                    "snapshot pool no longer fits a probed image");
         for (std::size_t j = 0; j < snapshot_blocks.size(); ++j) {
@@ -1920,6 +2470,131 @@ std::optional<CacheCoordinator::ImageTaken> CacheCoordinator::TakeImage(
         image.image.tables.push_back(std::move(shape));
     }
     return image;
+}
+
+std::optional<CacheCoordinator::UnifiedImageTaken> CacheCoordinator::TakeUnifiedHostImage(
+    std::span<const BlockTable> tables, std::int32_t num_tokens,
+    std::span<const std::vector<ImageSlot>> already_host_cached_slots, std::span<const std::uint32_t> l2_group_ids,
+    std::span<const std::int32_t> l2_buckets, std::span<const ImageSlot> l2_slots) {
+    _assert(store_.UsesUnifiedHostSnapshotPool(), "TakeUnifiedHostImage requires unified HostPool snapshots");
+    _assert(already_host_cached_slots.size() == store_.Groups().size(), "host slots/groups size mismatch");
+    _assert(l2_group_ids.size() == l2_buckets.size() && l2_group_ids.size() == l2_slots.size(),
+            "L2 rows/buckets/slots size mismatch");
+    BlockPool& host_pool = *store_.HostPool();
+    for (std::size_t i = 0; i < already_host_cached_slots.size(); ++i) {
+        for (const ImageSlot& slot : already_host_cached_slots[i]) {
+            _assert(slot.block && slot.block.IsOwnedBy(host_pool),
+                    "a Host-cached snapshot slot must carry its Host L2 block");
+        }
+    }
+
+    // Build the joint view (already Host-cached slots + planned L2 boundary
+    // slots) so planSnapshotPool prices L2 + private_tail in a single pass.
+    std::vector<std::vector<ImageSlot>> host_served_slots(already_host_cached_slots.begin(),
+                                                          already_host_cached_slots.end());
+    std::vector<BlockPlacementDemand> extra = EmptyBlockDemands(store_);
+    for (std::size_t r = 0; r < l2_group_ids.size(); ++r) {
+        const std::uint32_t g = l2_group_ids[r];
+        _assert(g < store_.Groups().size() && !store_.IsHostPrimary(g),
+                "L2 boundary row must belong to a Device-primary group");
+        ++extra[g].blocks_by_bucket[static_cast<std::size_t>(l2_buckets[r])];
+        host_served_slots[g].push_back(l2_slots[r]);
+    }
+
+    std::optional<SnapshotPoolPlan> plan = planSnapshotPool(tables, num_tokens, host_served_slots, extra);
+    if (!plan) {
+        return std::nullopt;
+    }
+
+    // Evict all planned cold HostPool victims ONCE for both L2 and private tail.
+    for (const auto& [group_id, location] : plan->host_victims) {
+        if (store_.Groups()[group_id].Index().Contains(host_pool, location)) {
+            FatalCheck(evictor_.EvictHostCachedBlock(group_id, location, &CacheEvictor::HostEvictionStats::lru),
+                       "planned unified snapshot Host victim became pinned");
+        }
+    }
+
+    UnifiedImageTaken taken;
+    taken.l2_blocks.resize(l2_group_ids.size());
+    taken.image.image.tables.reserve(store_.Groups().size());
+    std::size_t total_retained_host_pages = 0;
+    for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
+        if (store_.IsHostPrimary(i)) {
+            total_retained_host_pages += static_cast<std::size_t>(plan->spans[i].num_blocks);
+        }
+    }
+    taken.image.image.retained_host_pages.reserve(total_retained_host_pages);
+
+    for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
+        if (store_.IsHostPrimary(i)) {
+            ImageTable shape{
+                .num_blocks = plan->spans[i].num_blocks,
+                .reclaimed_prefix_blocks = std::min(tables[i].ReclaimedPrefixBlocks(), plan->spans[i].num_blocks),
+                .available_tokens = plan->spans[i].available_tokens,
+                .slots = {},
+            };
+            const std::span<const CacheBlockRef> blocks = tables[i].Blocks();
+            shape.slots.reserve(static_cast<std::size_t>(plan->spans[i].num_blocks));
+            auto& retained = taken.image.image.retained_host_pages;
+            for (std::int32_t slot = 0; slot < plan->spans[i].num_blocks; ++slot) {
+                const CacheBlockRef& block = blocks[static_cast<std::size_t>(slot)];
+                if (!block) {
+                    continue;
+                }
+                shape.slots.push_back(ImageSlot{.slot_index = slot, .block = block});
+                retained.emplace_back(store_.HostActiveParentGauge(), block);
+            }
+            taken.image.image.tables.push_back(std::move(shape));
+            continue;
+        }
+
+        // Acquire this group's L2 rows and private tail rows together from the
+        // single prepared HostPool state so L2 cannot steal a parent needed by
+        // the private tail.
+        std::vector<std::size_t> group_l2_rows;
+        std::vector<std::int32_t> combined_buckets;
+        for (std::size_t r = 0; r < l2_group_ids.size(); ++r) {
+            if (l2_group_ids[r] == i) {
+                group_l2_rows.push_back(r);
+                combined_buckets.push_back(l2_buckets[r]);
+            }
+        }
+        const std::size_t num_l2 = group_l2_rows.size();
+        combined_buckets.insert(combined_buckets.end(), plan->private_buckets[i].begin(),
+                                plan->private_buckets[i].end());
+
+        std::vector<CacheBlockRef> acquired = host_pool.AcquireBlocksInBuckets(
+            store_.Groups()[i].Id(), combined_buckets, /*allow_reserved_parents=*/true);
+        FatalCheck(acquired.size() == combined_buckets.size(), "unified HostPool no longer fits a probed image");
+
+        ImageTable shape{
+            .num_blocks = plan->spans[i].num_blocks,
+            .reclaimed_prefix_blocks = std::min(tables[i].ReclaimedPrefixBlocks(), plan->spans[i].num_blocks),
+            .available_tokens = plan->spans[i].available_tokens,
+            .slots = already_host_cached_slots[i],
+        };
+        shape.slots.reserve(shape.slots.size() + combined_buckets.size());
+        for (std::size_t k = 0; k < num_l2; ++k) {
+            const std::size_t r = group_l2_rows[k];
+            taken.l2_blocks[r] = acquired[k];
+            ImageSlot l2_slot = l2_slots[r];
+            l2_slot.block = std::move(acquired[k]);
+            shape.slots.push_back(std::move(l2_slot));
+        }
+        for (std::size_t j = 0; j < plan->private_buckets[i].size(); ++j) {
+            const CacheBlockRef& source = tables[i].Blocks()[static_cast<std::size_t>(plan->private_slots[i][j])];
+            CacheBlockRef& dst = acquired[num_l2 + j];
+            taken.image.store_pairs.push_back(BlockTransfer{
+                .group_id = store_.Groups()[i].Id(),
+                .source = source,
+                .destination = dst,
+            });
+            shape.slots.push_back(ImageSlot{.slot_index = plan->private_slots[i][j], .block = std::move(dst)});
+        }
+        std::ranges::sort(shape.slots, {}, &ImageSlot::slot_index);
+        taken.image.image.tables.push_back(std::move(shape));
+    }
+    return taken;
 }
 
 void CacheCoordinator::CacheDeviceBlock(CacheBlockRef& block_ref, const CacheKey& key, std::int32_t logical_block_index,
@@ -1970,7 +2645,8 @@ CacheCoordinator MakeCoordinator(std::span<const CacheGroupSpec> specs, std::int
                                  BlockPool& pool, bool enable_l3_storage, BlockPool* host_pool, BlockPool* disk_pool,
                                  BlockPool* snapshot_pool, bool stream_device_cache_to_host, bool write_back_evictions,
                                  std::int64_t checkpoint_retention_requests,
-                                 std::int32_t checkpoint_retention_leaf_distance, bool use_pinned_entry_bound) {
+                                 std::int32_t checkpoint_retention_leaf_distance, bool use_pinned_entry_bound,
+                                 bool host_l2_enabled) {
     _assert(!specs.empty(), "MakeCoordinator requires at least one spec");
     _assert(prefix_granularity > 0, "prefix_granularity must be > 0");
     _assert(specs.size() <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()),
@@ -2011,7 +2687,8 @@ CacheCoordinator MakeCoordinator(std::span<const CacheGroupSpec> specs, std::int
                             write_back_evictions,
                             checkpoint_retention_requests,
                             checkpoint_retention_leaf_distance,
-                            use_pinned_entry_bound};
+                            use_pinned_entry_bound,
+                            host_l2_enabled};
 }
 
 }  // namespace tokenspeed

@@ -40,8 +40,20 @@ namespace tokenspeed {
 // from a block an earlier copy of the plan fills reading that copy's source.
 // Asserts that each copy destination is written once and never zeroed in the
 // plan. cache_group_ids names the plan's groups in coordinator order.
-void RecordAdmittedPages(ExecutionPlan& plan, std::span<const std::string> cache_group_ids,
+void RecordAdmittedPages(ExecutionPlan& plan, std::span<const std::string> cache_group_ids, const CacheStore& store,
                          const AdmissionResult& result);
+
+// Orders Host-primary copy pairs into anti-dependency wave order so every copy
+// whose destination is not read as a source by any remaining copy runs first.
+// Ensures both sequential memcpy and wave-parallel HostCacheStorage::copy_blocks
+// read every source before any copy overwrites it.
+void OrderHostPagesToCopy(std::vector<std::pair<std::int32_t, std::int32_t>>& copies);
+
+// Drops any ExecutionPlan::host_pages_to_copy (and Host-primary pages_to_zero)
+// entry whose destination slot is no longer occupied in HostPool for that group
+// or whose occupied allocation generation changed due to same-round
+// deduplication/eviction/release and immediate slot reuse.
+void PruneDeadHostCopies(ExecutionPlan& plan, std::span<const std::string> cache_group_ids, const CacheStore& store);
 
 // The copy-in blocks a step's admission deals with: every one the request
 // holds (held: for a step that reserves for a copy-in point or publishes the

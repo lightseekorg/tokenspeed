@@ -66,10 +66,13 @@ void HostCache::QueueCachedStateBlocksForStore(std::span<const std::string> cont
 }
 
 void HostCache::queueCachedBlocksForStore(std::span<const std::string> content_hashes, bool state_only) {
-    if (store_.HostPool() == nullptr) {
+    if (!store_.HasHostL2Tier()) {
         return;
     }
     for (const CacheGroup& group : store_.Groups()) {
+        if (store_.IsHostPrimary(group.Id())) {
+            continue;
+        }
         if (state_only && !store_.GroupIsState(group.Id())) {
             continue;
         }

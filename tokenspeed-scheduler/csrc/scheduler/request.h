@@ -370,6 +370,10 @@ public:
 
     // The copy-in blocks the request holds for its prompt end
     // (fsm::ForwardResources::copy_in_blocks).
+    const std::vector<std::vector<CacheBlockRef>>& CopyInBlocksRef() const {
+        return forwardResources("CopyInBlocksRef").copy_in_blocks;
+    }
+
     std::vector<std::vector<CacheBlockRef>>& CopyInBlocksRef() {
         return forwardResources("CopyInBlocksRef").copy_in_blocks;
     }

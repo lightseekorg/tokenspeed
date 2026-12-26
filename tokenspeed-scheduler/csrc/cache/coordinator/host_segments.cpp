@@ -61,7 +61,7 @@ public:
             return;
         }
         for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
-            if (store_.Groups()[i].Matcher().IsPrefixClosed()) {
+            if (!store_.IsHostPrimary(i) && store_.Groups()[i].Matcher().IsPrefixClosed()) {
                 closed_groups_.push_back(i);
             }
             if (const std::int32_t sink_blocks = store_.Groups()[i].Allocator().KeptHeadBlocks(); sink_blocks > 0) {
@@ -978,11 +978,20 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
             page == nullptr ? 0
                             : page->checkpoint_boundaries_in_subtree[BoundaryTree::kDevice] -
                                   (page->HasCheckpoint(BoundaryTree::kDevice) ? 1 : 0);
+        const auto has_untaken_host_primary_entry = [&] {
+            if (!store_.HasHostPrimaryGroups()) {
+                return false;
+            }
+            return std::ranges::any_of(host_entries_of(node), [&](const HostEntry& entry) {
+                return !taken.contains(entry.location) && store_.IsHostPrimary(entry.group_id);
+            });
+        };
         if (dead) {
             candidate.victim_class = VictimClass::kDead;
             candidate.epoch_sort_key = *newest_epoch(*store_.HostPool(), node, /*kv_only=*/false);
             candidate.reason = &CacheEvictor::HostEvictionStats::dead_entry;
         } else if ((store_.NumStateGroups() == 0 || node.HasCheckpoint(BoundaryTree::kDevice)) &&
+                   (num_checkpoint_entries > 0 || !has_untaken_host_primary_entry()) &&
                    store_.DeviceBoundaryResidency(CacheKey{.content_hash = node.hash}, node.tail_tokens) ==
                        CacheStore::BoundaryResidency::kComplete) {
             candidate.victim_class = VictimClass::kCoveredByDevice;
@@ -1337,7 +1346,7 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
 HostCache::CleanReserveReport HostCache::CleanReserveStatus(std::int32_t target_parents) const {
     const BlockPool* host_pool = store_.HostPool();
     if (host_pool == nullptr) return {.meets_target = true, .disk_saturated = false};
-    const std::int32_t empty_parents = host_pool->NumEmptyLcmBlocks();
+    const std::int32_t empty_parents = host_pool->NumEffectiveEmptyLcmBlocks();
     if (empty_parents >= target_parents) return {.meets_target = true, .disk_saturated = false};
     const BlockPool* disk_pool = store_.DiskPool();
     if (disk_pool == nullptr) return {.meets_target = false, .disk_saturated = false};
@@ -1523,7 +1532,9 @@ HostCache::CleanReserveReport HostCache::CleanReserveStatus(std::int32_t target_
             const bool dead_tail = node.tail_tokens > 0 && !store_.Boundaries().Tails().Contains(node.hash);
             if (dead_tail) return true;
             const bool device_covered = node_covered_by_device(node);
-            if (device_covered && node.StateEntries(BoundaryTree::kHost) == 0) return true;
+            if (device_covered && !store_.HasHostPrimaryGroups() && node.StateEntries(BoundaryTree::kHost) == 0) {
+                return true;
+            }
             if (!device_covered && node.Entries(BoundaryTree::kHost) - node.StateEntries(BoundaryTree::kHost) >
                                        node.Entries(BoundaryTree::kDisk) - node.StateEntries(BoundaryTree::kDisk)) {
                 return false;
@@ -1544,7 +1555,7 @@ HostCache::CleanReserveReport HostCache::CleanReserveStatus(std::int32_t target_
                     if (res.has_disk_peer) return;
                     if (store_.GroupIsState(g)) {
                         if (!(demotes_checkpoints && res.demoted)) clean = false;
-                    } else if (!device_covered) {
+                    } else if (!device_covered || store_.IsHostPrimary(g)) {
                         clean = false;
                     }
                 });

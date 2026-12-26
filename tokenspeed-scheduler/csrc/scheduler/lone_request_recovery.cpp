@@ -62,7 +62,7 @@ bool LoneRequestRecovery::QuiescentForFirstChunk() const {
 std::optional<AdmissionResult> LoneRequestRecovery::record(ExecutionPlan& plan,
                                                            std::optional<AdmissionResult> admission) {
     if (admission) {
-        RecordAdmittedPages(plan, cache_group_ids_, *admission);
+        RecordAdmittedPages(plan, cache_group_ids_, coordinator_.Store(), *admission);
     }
     return admission;
 }
@@ -89,9 +89,12 @@ std::optional<AdmissionResult> LoneRequestRecovery::compactAndRetry(
         return std::nullopt;
     }
     acted_in_plan_ = true;
-    RecordAdmittedPages(plan, cache_group_ids_, *compacted);
+    RecordAdmittedPages(plan, cache_group_ids_, coordinator_.Store(), *compacted);
     if (config_.peer_config) {
         for (std::size_t i = 0; i < compacted->pages_to_copy.size(); ++i) {
+            if (coordinator_.Store().IsHostPrimary(i)) {
+                continue;
+            }
             const std::uint32_t group_id = coordinator_.Store().Groups()[i].Id();
             for (const auto& pair : compacted->pages_to_copy[i]) {
                 compacted_copy_destinations_.emplace_back(group_id, pair.second);
@@ -123,9 +126,8 @@ std::optional<AdmissionResult> LoneRequestRecovery::AdmitFirstChunk(ExecutionPla
     std::optional<AdmissionResult> admission = admit_alone(PrefixProbe{prefix});
     // A Submitted request holds no pages, so nothing of its own is in flight;
     // what may scatter is the hit pages, which move with their entries.
-    // Compaction only packs shared GPU parents and cannot relieve an L1 mapped
-    // host pool shortfall.
-    if (!admission && QuiescentForFirstChunk() && !coordinator_.LastAdmissionShortfall().L1MappedHostOnly()) {
+    // Compaction only packs Device parents and cannot relieve a HostPool-only shortfall.
+    if (!admission && QuiescentForFirstChunk() && !coordinator_.LastAdmissionShortfall().HostOnly()) {
         admission =
             compactAndRetry(plan, request, PrefixProbe{prefix}, demands, RequestProgress{},
                             /*copy_in_blocks=*/{}, copy_in_point, [&] { return admit_alone(std::move(prefix)); });
@@ -156,7 +158,7 @@ std::optional<AdmissionResult> LoneRequestRecovery::AdmitStep(ExecutionPlan& pla
     // enough, the request's own blocks of packed groups are gathered into
     // fewer parents and the step is retried once in this plan build. Never
     // twice in one plan.
-    if (!admission && !coordinator_.LastAdmissionShortfall().L1MappedHostOnly() && request.ResultsInFlight() == 0 &&
+    if (!admission && !coordinator_.LastAdmissionShortfall().HostOnly() && request.ResultsInFlight() == 0 &&
         !tier_transfers_.HasLoadBacksInFlight() && !tier_transfers_.HasPinnedStoresInFlight() &&
         !hasPendingSharedL2Stores() && !PdTransferInFlight(config_.role, request) && !acted_in_plan_) {
         admission = compactAndRetry(plan, request, coordinator_.Prober().ProbePrefix(std::span<const std::string>{}),
@@ -165,7 +167,7 @@ std::optional<AdmissionResult> LoneRequestRecovery::AdmitStep(ExecutionPlan& pla
         // before the plan's copies land, and a published page's store pins
         // its block until the ACK (the gate above), so the move waits for
         // the next plan, with the pages published now.
-        if (!admission && !coordinator_.LastAdmissionShortfall().L1MappedHostOnly() && progress.completed_pages &&
+        if (!admission && !coordinator_.LastAdmissionShortfall().HostOnly() && progress.completed_pages &&
             progress.completed_pages->first_new_prefix_page <
                 static_cast<std::int32_t>(progress.completed_pages->prefix_hashes.size())) {
             const auto failed_shortfall = coordinator_.LastAdmissionShortfall();

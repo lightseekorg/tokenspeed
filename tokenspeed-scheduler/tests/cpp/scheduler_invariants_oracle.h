@@ -46,9 +46,6 @@ inline void CheckBlockPoolInvariants(const BlockPool& pool, const char* name, st
     std::vector<std::int32_t> min_occupancy(num_groups, 0);
     for (std::size_t g = 0; g < num_groups; ++g) {
         const auto gid = static_cast<std::uint32_t>(g);
-        if (pool.IsL1MappedHostGroup(gid)) {
-            continue;
-        }
         const auto buckets = pool.FreeSlotsByBucket(gid).size();
         free_by_bucket[g].assign(buckets, 0);
         min_occupancy[g] = pool.Packing(gid);
@@ -92,7 +89,7 @@ inline void CheckBlockPoolInvariants(const BlockPool& pool, const char* name, st
     }
     for (std::size_t g = 0; g < num_groups; ++g) {
         const auto gid = static_cast<std::uint32_t>(g);
-        if (pool.IsL1MappedHostGroup(gid) || free_by_bucket[g].empty()) {
+        if (free_by_bucket[g].empty()) {
             continue;
         }
         const std::span<const std::int64_t> actual_buckets = pool.FreeSlotsByBucket(gid);
@@ -251,7 +248,7 @@ inline std::vector<std::string> SchedulerInvariantViolations(const Scheduler& sc
                                                     store.SnapshotPool()};
     const std::array<const char*, 4> pool_names{"Device", "Host", "Disk", "Snapshot"};
     for (std::size_t i = 0; i < all_pools.size(); ++i) {
-        if (all_pools[i] != nullptr) {
+        if (all_pools[i] != nullptr && !(i == 3 && all_pools[i] == store.HostPool())) {
             detail::CheckBlockPoolInvariants(*all_pools[i], pool_names[i], store.Groups().size(), violations);
         }
     }
@@ -301,6 +298,10 @@ inline std::vector<std::string> SchedulerInvariantViolations(const Scheduler& sc
 
     if (scheduler.ActiveLcmBlocks() + scheduler.EmptyLcmBlocks() > scheduler.TotalLcmBlocks()) {
         violations.push_back("active and empty parents exceed the Device pool");
+    }
+    if (store.HasHostPrimaryGroups() &&
+        scheduler.HostPoolActiveBlocks() + scheduler.HostPoolFreeBlocks() > scheduler.HostPoolTotalBlocks()) {
+        violations.push_back("active and empty parents exceed the Host pool");
     }
     return violations;
 }

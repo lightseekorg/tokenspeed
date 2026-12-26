@@ -2055,10 +2055,11 @@ impl ExecutionPlan {
         ffi::plan_needs_device(&self.0)
     }
 
-    /// Whether the plan includes any Device-to-Device block copies
-    /// (`pages_to_copy`), such as private tail copies or lone-request
-    /// compaction moves. Compaction destinations that peers can observe are
-    /// withheld per page behind `ExecutionPlan::state_commit_fence`.
+    /// Whether the plan includes any Device-to-Device or Host-primary block
+    /// copies (`pages_to_copy` or `host_pages_to_copy`), such as private tail
+    /// copies or compaction moves. Device compaction destinations that peers
+    /// can observe are withheld per page behind
+    /// `ExecutionPlan::state_commit_fence`.
     pub fn has_pages_to_copy(&self) -> bool {
         ffi::plan_has_pages_to_copy(&self.0)
     }

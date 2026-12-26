@@ -58,45 +58,47 @@ inline AdmissionCandidateConstraints BuildAdmissionCandidateConstraints(
     const BlockPool& pool = store.DevicePool();
     _assert(demands.size() == groups.size(), "demands/groups size mismatch");
     AdmissionCandidateConstraints constraints{resource};
-    const auto protect = [&](std::span<const CacheBlockLocation> locations) {
-        constraints.protected_locations.reserve(constraints.protected_locations.size() + locations.size());
+    const auto protect_on = [&](CacheEvictionCandidates::LocationSet& target,
+                                std::span<const CacheBlockLocation> locations) {
+        target.reserve(target.size() + locations.size());
         for (const CacheBlockLocation location : locations) {
-            constraints.protected_locations.insert(location);
+            target.insert(location);
         }
     };
     for (std::size_t i = 0; i < groups.size(); ++i) {
-        protect(groups[i].Index().MatchedLocations(pool, (*prefix.group_keys)[i], /*begin_block=*/0,
-                                                   prefix.device.per_group[i]));
+        const BlockPool& primary_pool = store.PrimaryPool(i);
+        auto& target = store.IsHostPrimary(i) ? constraints.host_protected_locations : constraints.protected_locations;
+        protect_on(target, groups[i].Index().MatchedLocations(primary_pool, (*prefix.group_keys)[i], /*begin_block=*/0,
+                                                              prefix.device.per_group[i]));
         if (const auto& tail = prefix.device.tail; tail && !tail->group_keys[i].empty()) {
-            protect(
-                groups[i].Index().MatchedLocations(pool, tail->group_keys[i], /*begin_block=*/0, tail->per_group[i]));
+            protect_on(target, groups[i].Index().MatchedLocations(primary_pool, tail->group_keys[i], /*begin_block=*/0,
+                                                                  tail->per_group[i]));
         }
         if (const auto& state = prefix.state_at_prompt_end; state && !state->group_keys[i].empty()) {
-            protect(
-                groups[i].Index().MatchedLocations(pool, state->group_keys[i], /*begin_block=*/0, state->per_group[i]));
+            protect_on(target, groups[i].Index().MatchedLocations(primary_pool, state->group_keys[i], /*begin_block=*/0,
+                                                                  state->per_group[i]));
         }
     }
     // commitAdmission acquires the probe before committing evictions. These
     // Host sources are future pins, just like the Device prefix above.
-    if (store.UsesGds() && store.HostPool() && !prefix.host.per_group.empty()) {
-        const auto protect_host = [&](std::span<const CacheBlockLocation> locations) {
-            for (auto location : locations) constraints.host_protected_locations.insert(location);
-        };
+    if ((store.UsesGds() || store.HasHostPrimaryGroups()) && store.HostPool() && !prefix.host.per_group.empty()) {
         for (std::size_t i = 0; i < groups.size(); ++i) {
-            if (store.GroupIsReplayable(static_cast<std::int32_t>(i))) continue;
+            if (store.GroupIsReplayable(static_cast<std::int32_t>(i)) || store.IsHostPrimary(i)) continue;
             const auto first =
                 store.GroupIsState(i) ? 0 : prefix.device.full_page_tokens / geometry[i].BlockGranularity();
-            protect_host(groups[i].Index().MatchedLocations(*store.HostPool(), (*prefix.group_keys)[i], first,
-                                                            prefix.host.per_group[i]));
+            protect_on(constraints.host_protected_locations,
+                       groups[i].Index().MatchedLocations(*store.HostPool(), (*prefix.group_keys)[i], first,
+                                                          prefix.host.per_group[i]));
             if (const auto& tail = prefix.host.tail; tail && !tail->group_keys[i].empty())
-                protect_host(
+                protect_on(
+                    constraints.host_protected_locations,
                     groups[i].Index().MatchedLocations(*store.HostPool(), tail->group_keys[i], 0, tail->per_group[i]));
         }
     }
-    constraints.protected_locations.reserve(constraints.protected_locations.size() + planned_claim_locations.size());
     for (const auto& [group_id, location] : planned_claim_locations) {
-        (void)group_id;
-        constraints.protected_locations.insert(location);
+        auto& target =
+            store.IsHostPrimary(group_id) ? constraints.host_protected_locations : constraints.protected_locations;
+        target.insert(location);
     }
 
     if (store.UsesGds() && publication) {
@@ -112,6 +114,9 @@ inline AdmissionCandidateConstraints BuildAdmissionCandidateConstraints(
     // Admission can reclaim them before evicting cached blocks.
     if (num_computed_tokens) {
         for (std::size_t i = 0; i < groups.size(); ++i) {
+            if (store.IsHostPrimary(i)) {
+                continue;
+            }
             std::vector<CacheBlockLocation> reclaimable;
             if (const auto* step = std::get_if<StateStep>(&demands[i].extent)) {
                 if (const auto location =

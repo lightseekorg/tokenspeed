@@ -42,6 +42,7 @@ from tokenspeed_scheduler.tokenspeed_scheduler_ext import (  # Core; Execution p
     AbortReason,
     AttnKind,
     CacheGroupConfig,
+    CacheTier,
     CacheTransferPolicy,
     CapacityModel,
     ExecutionEvent,
@@ -106,6 +107,7 @@ __all__ = [
     "RequestSpec",
     "AttnKind",
     "CacheGroupConfig",
+    "CacheTier",
     "CacheTransferPolicy",
     "CapacityModel",
     # Execution plan & operations

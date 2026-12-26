@@ -165,7 +165,8 @@ public:
     // assumes). Returns false when the pool is short of the other blocks,
     // without mutating the table; the placed blocks go back then.
     bool Acquire(BlockPool& pool, BlockTable& table, const AcquirePlan& plan, std::int32_t first_placed_slot,
-                 std::vector<CacheBlockRef> placed) const {
+                 std::vector<CacheBlockRef> placed, bool use_affinity = false,
+                 std::int32_t spare_empty_parents = 0) const {
         const std::int32_t old_num_blocks = table.NumBlocks();
         // A dense append's run starts at the table's end; a sparse suffix's
         // after its head blocks, at the suffix's first slot.
@@ -177,6 +178,7 @@ public:
                 "placed blocks fill slots of the appended run");
         const std::int32_t num_others = plan.num_blocks - static_cast<std::int32_t>(placed.size());
         std::vector<CacheBlockRef> block_refs;
+        BlockPool::AffinityHint next_preferred_parent = table.PreferredParent();
         if (num_others > 0) {
             // The placed blocks count toward the request's bucket loads too.
             std::vector<std::int32_t> loads = BucketLoads(table);
@@ -185,10 +187,22 @@ public:
                     ++loads[static_cast<std::size_t>(block->Location().slot_index % shard_count_)];
                 }
             }
-            block_refs = pool.AcquireBlocks(group_id_, num_others, loads);
+            if (use_affinity && pool.Packing(group_id_) > 1) {
+                const std::int32_t threshold = pool.AffinityThresholdPages();
+                const bool open_dedicated =
+                    (old_num_blocks + plan.num_blocks >= threshold) || (next_preferred_parent.parent_id > 0);
+                block_refs =
+                    pool.AcquireBlocksWithAffinity(group_id_, num_others, loads, next_preferred_parent, open_dedicated,
+                                                   /*allow_reserved_parents=*/false, spare_empty_parents);
+            } else {
+                block_refs = pool.AcquireBlocks(group_id_, num_others, loads);
+            }
             if (static_cast<std::int32_t>(block_refs.size()) < num_others) {
                 return false;
             }
+        }
+        if (use_affinity) {
+            table.SetPreferredParent(next_preferred_parent);
         }
         if (!placed.empty()) {
             // Slot order: the placed run sits among the other appended slots.
@@ -302,6 +316,12 @@ public:
         _assert(current && block && BucketOf(current->Location()) == BucketOf(block->Location()),
                 "a copy-in block shares the bucket of the block it replaces");
         return table.exchange(group_id_, static_cast<std::size_t>(slot), std::move(block));
+    }
+
+    // Replaces `slot` with `block` during Host parent compaction, preserving
+    // bucket ownership and leaving tail capacity unchanged.
+    CacheBlockRef ReplaceBlock(BlockTable& table, std::int32_t slot, CacheBlockRef block) const {
+        return SwapInBlock(table, slot, std::move(block));
     }
 
     // Appends one Device destination per Host hit, each in its Host block's
