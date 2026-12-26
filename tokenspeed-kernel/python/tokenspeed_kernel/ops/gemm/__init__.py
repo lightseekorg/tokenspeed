@@ -3073,7 +3073,7 @@ def mv_weight_split(weight: torch.Tensor) -> torch.Tensor | None:
     return split_fp32_weight_bf16x3(weight)
 
 
-# Rows one weight-only FP8 GEMV launch takes; larger calls run in chunks.
+# Default chunk size for kernels without the wide_rows feature.
 MV_FP8_WEIGHT_MAX_M = 32
 
 
@@ -3086,10 +3086,10 @@ def mv_fp8_weight(
     """``(x @ weight.T) * weight_scale`` with a weight-only FP8 weight.
 
     The weight is E4M3 with one FP32 scale per row (output channel), as a
-    16-bit weight quantizes once at load. Up to ``MV_FP8_WEIGHT_MAX_M`` rows
-    take a registered GEMV that reads the weight once, or the Torch
-    reference, which upcasts the weight in chunks; more rows run as chunks of
-    that many.
+    16-bit weight quantizes once at load. Calls use chunks of up to
+    ``MV_FP8_WEIGHT_MAX_M`` rows unless a ``wide_rows`` kernel's shape
+    filter admits the whole call. A large row stride may require smaller
+    launches to keep offsets in range.
 
     Args:
         x: ``[M, K]`` 16-bit activations.
@@ -3108,20 +3108,29 @@ def mv_fp8_weight(
         out = x.new_empty((m, n))
     if not x.is_contiguous():
         x = x.contiguous()
-    if m > MV_FP8_WEIGHT_MAX_M:
-        # Each chunk re-reads the weight: past this many rows the one-launch
-        # GEMV measured slower than chunks of it (and than a BF16 GEMM).
-        for start in range(0, m, MV_FP8_WEIGHT_MAX_M):
-            stop = min(start + MV_FP8_WEIGHT_MAX_M, m)
-            mv_fp8_weight(x[start:stop], weight, weight_scale, out[start:stop])
-        return out
     kernel = select_kernel(
         "gemm",
         "mv_fp8_weight",
         mv_fp8_weight_signature(x.dtype),
         traits={"m": m, "n": n, "k": k},
     )
-    return kernel(x, weight, weight_scale, out)
+    if m <= MV_FP8_WEIGHT_MAX_M:
+        return kernel(x, weight, weight_scale, out)
+    # Each chunk re-reads the weight, yet past this many rows a one-launch
+    # GEMV measured slower than its chunks, except on the shapes a wide_rows
+    # kernel admits; either way a BF16 GEMM was faster. A forced kernel
+    # bypasses the shape filter, so it keeps the chunks.
+    spec = KernelRegistry.get().get_by_name(kernel.name)
+    if (
+        spec is not None
+        and "wide_rows" in spec.features
+        and resolve_kernel_override("gemm", "mv_fp8_weight", None) is None
+    ):
+        return kernel(x, weight, weight_scale, out)
+    for start in range(0, m, MV_FP8_WEIGHT_MAX_M):
+        stop = min(start + MV_FP8_WEIGHT_MAX_M, m)
+        mv_fp8_weight(x[start:stop], weight, weight_scale, out[start:stop])
+    return out
 
 
 def _select_mv_weightless_rmsnorm_gated_sigmoid(

@@ -53,8 +53,8 @@ class Fp8WeightOnlyConfig(QuantizationConfig):
     (``tokenspeed_kernel.ops.gemm.mv_fp8_weight``). Meant for a decode-only
     model, a speculative draft, through
     ``--speculative-draft-model-quantization fp8_weight_only``: that GEMV
-    serves up to 32 rows a launch, and larger calls run as 32-row chunks
-    that each re-read the weight.
+    serves up to 32 rows a launch (128 on some measured shapes), and larger
+    calls run as 32-row chunks that each re-read the weight.
     """
 
     @classmethod

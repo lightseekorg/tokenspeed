@@ -115,6 +115,9 @@ if platform.is_amd:
         TALL_MAX_M as _GEMV_A16W16_MAX_M,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (
+        has_wide_gemv_a16w8_gfx950 as _has_wide_gemv_a16w8,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (
         launch_gluon_gated_norm_gemv_a16w16_gfx950 as _gated_norm_gemv_a16w16_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (
@@ -1080,6 +1083,11 @@ if platform.is_amd:
             x, norm_weight, weight, out, x_norm, eps, kv, kv_norm_weight
         )
 
+    def _mv_fp8_weight_filter(m: int, n: int, k: int) -> bool:
+        return _supports_gemv_a16w8(m, n, k) and (
+            m <= MV_FP8_WEIGHT_MAX_M or _has_wide_gemv_a16w8(n, k)
+        )
+
     @register_kernel(
         "gemm",
         "mv_fp8_weight",
@@ -1088,10 +1096,8 @@ if platform.is_amd:
         capability=_GFX950_CAPABILITY,
         signatures=MV_FP8_WEIGHT_SIGNATURES,
         priority=Priority.SPECIALIZED,
-        traits={
-            "m_max": frozenset({MV_FP8_WEIGHT_MAX_M}),
-            "mnk_problem_filter": frozenset({_supports_gemv_a16w8}),
-        },
+        traits={"mnk_problem_filter": frozenset({_mv_fp8_weight_filter})},
+        features=frozenset({"wide_rows"}),
     )
     def gluon_gemv_a16w8_gfx950(
         x: torch.Tensor,
@@ -1099,9 +1105,16 @@ if platform.is_amd:
         weight_scale: torch.Tensor,
         out: torch.Tensor,
     ) -> torch.Tensor:
-        """``out = (x @ weight.T) * weight_scale`` with an E4M3 weight read once
-        and one FP32 scale per weight row; 8-32 rows measured 1.1-1.5x faster
-        than the BF16 GEMVs on 8192-hidden decode shapes (MI355X)."""
+        """``out = (x @ weight.T) * weight_scale`` with an E4M3 weight and one
+        FP32 scale per weight row; 8-32 rows measured 1.1-1.5x faster than the
+        BF16 GEMVs on 8192-hidden decode shapes (MI355X). Wide tiles also
+        serve 33-128 rows in one launch when each tile fits the buffer offsets."""
+        if is_warming_up() and _has_wide_gemv_a16w8(*weight.shape):
+            # Every row bucket through 128 rows, so no row count compiles in a
+            # graph capture or while serving. Warming allocates a dummy weight
+            # of the shape, so only these measured shapes warm here, not, say,
+            # an FP8 LM head.
+            _warm_gemv_a16w8(*weight.shape, _A16W8_MAX_M, x.dtype, x.device)
         return _gemv_a16w8_impl(x, weight, weight_scale, out)
 
     def _mm_fp8_channel_gemv_filter(m: int, n: int, k: int) -> bool:

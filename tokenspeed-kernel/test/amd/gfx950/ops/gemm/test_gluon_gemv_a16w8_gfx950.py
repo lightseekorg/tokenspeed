@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import pytest
 import torch
-from utils import assert_no_triton_compile, is_cdna4
+from utils import assert_no_triton_compile, assert_warmup_covers, is_cdna4
 
 if not is_cdna4():
     pytest.skip(
@@ -34,11 +34,14 @@ from tokenspeed_kernel.ops.gemm import mm, mv_fp8_weight  # noqa: E402
 from tokenspeed_kernel.ops.gemm.native import torch_mv_fp8_weight  # noqa: E402
 from tokenspeed_kernel.ops.quantization import quantize_fp8  # noqa: E402
 from tokenspeed_kernel.ops.tuning import kernel_warmup  # noqa: E402
+from tokenspeed_kernel.selection import kernel_override  # noqa: E402
+from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16 import gemv  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.gemv import (  # noqa: E402
     gluon_gemv_a16w8_gfx950,
     launch_gluon_gemv_a16w8_gfx950,
     prefers_gluon_gemv_a16w8_gfx950,
 )
+from torch.profiler import ProfilerActivity, profile  # noqa: E402
 
 # FP32 sums of exact products, one scale multiply and one rounding: within one
 # output ULP of the FP64 reference; atol covers summation-order noise on
@@ -115,8 +118,12 @@ def test_gemv_ignores_memory_past_k_and_n():
     )
 
 
-def test_gemv_honors_activation_and_output_row_strides():
-    m, n, k = 8, 7168, 8192
+# One tile over every row; 32-row tiles of the same columns, the last with one
+# row; one 128-row tile.
+@pytest.mark.parametrize(
+    "m,n,k", [(8, 7168, 8192), (97, 5120, 8192), (128, 16384, 5120)]
+)
+def test_gemv_honors_activation_and_output_row_strides(m, n, k):
     x_rows = torch.randn(m, k + 64, device="cuda", dtype=torch.bfloat16)
     q, scale = _quantize(torch.randn(n, k, device="cuda") / k**0.5)
     out_rows = torch.zeros(m, n + 32, device="cuda", dtype=torch.bfloat16)
@@ -125,6 +132,36 @@ def test_gemv_honors_activation_and_output_row_strides():
     launch_gluon_gemv_a16w8_gfx950(x_rows[:, :k].contiguous(), q, scale, expected)
     assert torch.equal(out_rows[:, :n], expected)
     assert torch.count_nonzero(out_rows[:, n:]) == 0
+
+
+@pytest.mark.parametrize(
+    "m,n,stride,launches",
+    [
+        (65, 16384, 2**25, 3),  # Row 64 is 4 GiB from row zero.
+        (65, 5120, 2**25, 1),  # Each 32-row tile fits from its own base.
+        (17, 16384, 2**27, 3),  # Even a 32-row chunk would wrap.
+        (2, 16384, 2**30 - 16384, 2),  # The last column reaches the 2 GiB bound.
+        (2, 16384, 2**31, 2),  # The stride itself does not fit in int32.
+    ],
+)
+def test_fp8_weight_gemv_rebases_far_rows(m, n, stride, launches):
+    # Only the live columns of these large views are touched.
+    k = 5120
+    x = torch.zeros(m, k, device="cuda", dtype=torch.bfloat16)
+    x[:, 0] = torch.arange(1, m + 1, device="cuda")
+    q = torch.ones(n, k, device="cuda", dtype=torch.float8_e4m3fn)
+    scale = torch.ones(n, device="cuda", dtype=torch.float32)
+    expected = x[:, :1].expand(m, n)
+    far = torch.empty_strided((m, n), (stride, 1), device=x.device, dtype=x.dtype)
+    far.fill_(float("nan"))
+    assert _gemv_launches(lambda: mv_fp8_weight(x, q, scale, out=far)) == launches
+    assert torch.equal(far, expected)
+
+    # The direct launcher also accepts strided activations.
+    far[:, :k].copy_(x)
+    out = x.new_empty(m, n)
+    launch_gluon_gemv_a16w8_gfx950(far[:, :k], q, scale, out)
+    assert torch.equal(out, expected)
 
 
 def test_gemv_rows_are_independent_within_a_row_bucket():
@@ -172,7 +209,7 @@ def test_gemv_compiles_once_per_row_bucket():
 
 @pytest.mark.parametrize("m", [8, 129])
 def test_mv_fp8_weight_matches_the_reference_at_any_row_count(m):
-    # Decode rows take the GEMV; rows past it take the chunked Torch path.
+    # Unmeasured shapes above 32 rows run in chunks of the same GEMV.
     n, k = 2560, 1024
     torch.manual_seed(m)
     x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
@@ -183,6 +220,86 @@ def test_mv_fp8_weight_matches_the_reference_at_any_row_count(m):
     torch.testing.assert_close(
         out, _reference(x, q, scale), rtol=_RTOL[torch.bfloat16], atol=_ATOL
     )
+
+
+# Qwen3.8-27B DFlash2 TP1 draft MLP gate/up and down, and attention output.
+_DRAFT_SHAPES = [(16384, 5120), (5120, 8192), (5120, 5120)]
+
+
+def _gemv_launches(fn) -> int:
+    """FP8-weight GEMV launches of one ``fn()`` call, traced after a first
+    call compiled them."""
+    fn()
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        fn()
+        torch.cuda.synchronize()
+    return sum(
+        "gluon_gemv_a16w8_gfx950" in event.name
+        for event in prof.events()
+        if event.device_type.name == "CUDA"
+    )
+
+
+@pytest.mark.parametrize("n,k", _DRAFT_SHAPES)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_draft_projections_match_reference_across_row_tiles(n, k, dtype):
+    torch.manual_seed(n + k)
+    x = torch.randn(129, k, device="cuda", dtype=dtype)
+    q, scale = _quantize(torch.randn(n, k, device="cuda") / k**0.5)
+    expected = _reference(x, q, scale)
+    out = x.new_empty((130, n + 16))
+    for m in (5, 8, 9, 16, 17, 32, 33, 64, 65, 96, 97, 128, 129):
+        out.fill_(float("nan"))
+        y = mv_fp8_weight(x[:m], q, scale, out=out[:m, :n])
+        torch.testing.assert_close(y, expected[:m], rtol=_RTOL[dtype], atol=_ATOL)
+        assert out[:, n:].isnan().all() and out[m:].isnan().all()
+
+
+@pytest.mark.parametrize("n,k", _DRAFT_SHAPES)
+def test_draft_projection_rows_are_independent_within_wide_row_buckets(n, k):
+    q, scale = _quantize(torch.randn(n, k, device="cuda") / k**0.5)
+    x = torch.randn(128, k, device="cuda", dtype=torch.bfloat16)
+    for full, part in ((64, 33), (128, 65)):
+        expected = mv_fp8_weight(x[:full], q, scale)[:part]
+        assert torch.equal(mv_fp8_weight(x[:part], q, scale), expected), part
+
+
+@pytest.mark.parametrize("n,k", [*_DRAFT_SHAPES, (7168, 8192)])
+def test_mv_fp8_weight_launches_per_row_count(n, k):
+    x = torch.randn(129, k, device="cuda", dtype=torch.bfloat16)
+    q, scale = _quantize(torch.randn(n, k, device="cuda") / k**0.5)
+    wide = (n, k) in _DRAFT_SHAPES
+    for m in (32, 33, 96, 128, 129):
+        expected = 1 if m <= 32 or (wide and m <= 128) else -(-m // 32)
+        launches = _gemv_launches(lambda: mv_fp8_weight(x[:m], q, scale))
+        assert launches == expected, m
+    # A forced kernel skips the registry's shape checks, so its calls keep
+    # the 32-row chunks, results included.
+    with kernel_override("gemm", "mv_fp8_weight", "gluon_gemv_a16w8_gfx950"):
+        for m in (96, 129):
+            rows = x[:m]
+            assert _gemv_launches(lambda: mv_fp8_weight(rows, q, scale)) == -(-m // 32)
+            expected = torch.cat(
+                [mv_fp8_weight(part, q, scale) for part in rows.split(32)]
+            )
+            assert torch.equal(mv_fp8_weight(rows, q, scale), expected)
+
+
+@pytest.mark.parametrize("n,k", _DRAFT_SHAPES)
+def test_draft_projection_warmup_covers_row_tiles(n, k):
+    x = torch.randn(129, k, device="cuda", dtype=torch.bfloat16)
+    q, scale = _quantize(torch.randn(n, k, device="cuda") / k**0.5)
+
+    def run(m):
+        mv_fp8_weight(x[:m], q, scale)
+
+    def warm():
+        # A shape warmed earlier in this process would compile nothing here.
+        gemv._a16w8_warmed.clear()
+        with kernel_warmup(enabled=True):
+            run(8)
+
+    assert_warmup_covers([gluon_gemv_a16w8_gfx950], warm, run, range(1, 130))
 
 
 # Qwen3.8-Flash-Next TP1 FP8 projections with measured tiles (GDN in_proj and
