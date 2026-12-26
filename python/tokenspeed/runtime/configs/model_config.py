@@ -1492,6 +1492,7 @@ def is_multimodal_model(model_architectures: list[str] | None):
         "Inkling2ForConditionalGeneration",
         "Inkling2LoopForConditionalGeneration",
         "MiniMaxM3SparseForConditionalGeneration",
+        "MuseGlimmerForConditionalGeneration",
         "MuseSparkForConditionalGeneration",
     }
     return any(arch in multimodal_architectures for arch in model_architectures or [])

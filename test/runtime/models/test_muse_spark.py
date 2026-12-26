@@ -89,6 +89,7 @@ from tokenspeed.runtime.models.muse_spark_vision import (
 )
 from tokenspeed.runtime.models.muse_spark_vision import (
     WINDOW_ATTENTION,
+    MuseSparkVisionTower,
     apply_complex_rope,
     downsample_pixel_shuffle,
     pixel_shuffle_permutation,
@@ -1286,6 +1287,105 @@ def test_vision_tower_encodes_flat_image_patches_to_text_width(
     output = model.get_vision_feature([item])
     assert output.shape == (1, 256) and output.dtype == torch.bfloat16
     assert torch.isfinite(output).all()
+
+
+def _random_vision_tower(config: dict) -> MuseSparkVisionTower:
+    with torch.device("cuda"):
+        tower = MuseSparkVisionTower(
+            raw_config=config,
+            out_hidden_size=4 * config["hidden_size"],
+            projector_hidden_size=64,
+            mapping=Mapping(rank=0, world_size=1),
+            prefix="vision_tower",
+            mm_attention_backend=None,
+        )
+    torch.manual_seed(0)
+    for parameter in tower.parameters():
+        parameter.data.normal_(0.0, 0.02)
+    return tower
+
+
+def _vision_item(modality: Modality, grid: list[int], scale: float = 1.0):
+    patches = scale * torch.randn(math.prod(grid), 24, device="cuda").bfloat16()
+    key = "image_grid_thw" if modality is Modality.IMAGE else "video_grid_thw"
+    return MultimodalDataItem(
+        modality=modality,
+        feature=patches,
+        model_specific_data={key: torch.tensor([grid])},
+    )
+
+
+@requires_gpu
+@pytest.mark.parametrize("own_place", [False, True])
+def test_vision_positions_interpolate_in_fp32(bf16_default_dtype, own_place) -> None:
+    """The gateway sends BF16 pixels; the coordinates they are sampled at stay
+    FP32, so only the interpolated embedding rounds to BF16. With
+    ``use_ij_pos_encoding`` a patch reads its own place of the table, otherwise
+    the patches read the places of the transposed grid in turn."""
+    tower = _random_vision_tower(
+        _vision_config(1, 32)
+        | {
+            "pos_emb_height": 32,
+            "pos_emb_width": 32,
+            "max_position_embeddings": 1024,
+            "use_ij_pos_encoding": own_place,
+        }
+    )
+    table = tower.patch_embedder.position_embedding_table.weight
+    table.data.normal_()
+    grid_h, grid_w = 34, 46
+    embedded = []
+    tower.patch_embedder.register_forward_hook(lambda *args: embedded.append(args[2]))
+    with torch.inference_mode():
+        tower([_vision_item(Modality.IMAGE, [1, grid_h, grid_w], scale=0.0)])
+
+    def places(cells: int) -> list[float]:
+        return [(2 * cell + 1) / cells - 1 for cell in range(cells)]
+
+    down, along = places(grid_h), places(grid_w)
+    if not own_place:
+        down, along = along, down
+    points = torch.tensor([(x, y) for y in down for x in along], dtype=torch.float64)
+    expected = torch.nn.functional.grid_sample(
+        table.double().reshape(1, 32, 32, 32).permute(0, 3, 1, 2),
+        points.cuda()[None, None],
+        align_corners=False,
+    )[0, :, 0].T
+    # Zero pixels embed to zero: what is left is the interpolated table.
+    error = (embedded[0] - expected).abs().max()
+    assert error < 2**-8 * expected.abs().max()
+
+
+@requires_gpu
+def test_vision_tower_averages_the_patches_of_videos_only(bf16_default_dtype) -> None:
+    """``video_compression_ratio`` 4 averages 2 x 2 patches before the pixel
+    shuffle, in an image's company too."""
+    tower = _random_vision_tower(_vision_config(1, 32) | {"video_compression_ratio": 4})
+    encoded, merged = [], []
+    tower.ln_post.register_forward_hook(lambda *args: encoded.append(args[2]))
+    tower.adapter.register_forward_pre_hook(lambda _, args: merged.append(args[0]))
+    items = [
+        _vision_item(Modality.IMAGE, [1, 8, 12]),
+        _vision_item(Modality.VIDEO, [2, 8, 12]),
+    ]
+    with torch.inference_mode():
+        rows = tower(items)
+
+    grids = encoded[0].float().reshape(3, 8, 12, 32).permute(0, 3, 1, 2)
+    functional = torch.nn.functional
+    image = functional.pixel_unshuffle(grids[:1], 2)
+    video = functional.pixel_unshuffle(functional.avg_pool2d(grids[1:], 2), 2)
+    expected = [
+        grid.flatten(2).transpose(1, 2).flatten(0, 1) for grid in (image, video)
+    ]
+    assert [len(part) for part in expected] == [24, 12]
+    torch.testing.assert_close(merged[0], torch.cat(expected).bfloat16())
+    assert rows.shape == (36, 64)
+
+    with pytest.raises(ValueError, match="averages 2 by 2 patches"):
+        tower([_vision_item(Modality.VIDEO, [1, 6, 7])])
+    with pytest.raises(ValueError, match="perfect square"):
+        _random_vision_tower(_vision_config(1, 32) | {"video_compression_ratio": 8})
 
 
 def test_modelopt_substring_exclusions_widen_to_matching_globs() -> None:

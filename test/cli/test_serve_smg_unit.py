@@ -69,6 +69,7 @@ from tokenspeed.cli.serve_smg import (
     _is_ergo_model,
     _is_inkling_model,
     _is_kimi_k3_model,
+    _is_muse_glimmer_model,
     _is_muse_spark_model,
     _prewarm_hf_tokenizer,
     _template_tokenizer,
@@ -439,6 +440,11 @@ def _make_muse_spark_model_dir(tmp_path):
     return str(tmp_path)
 
 
+def _make_muse_glimmer_model_dir(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "muse_glimmer"}))
+    return str(tmp_path)
+
+
 def _make_ergo_model_dir(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "ergo"}))
     return str(tmp_path)
@@ -482,6 +488,16 @@ _MODEL_FAMILIES = (
         MUSE_SPARK_MODEL_ID,
         _make_muse_spark_model_dir,
         _is_muse_spark_model,
+        MUSE_SPARK_REASONING_PARSER,
+        MUSE_SPARK_TOOL_CALL_PARSER,
+        extra_engine_args=("--grammar-backend", MUSE_SPARK_GRAMMAR_BACKEND),
+        extra_gateway_args=("--parser", MUSE_SPARK_GATEWAY_PARSER),
+    ),
+    _ModelFamily(
+        "muse_glimmer",
+        "meta-models/Muse-Glimmer-1.5-30B",
+        _make_muse_glimmer_model_dir,
+        _is_muse_glimmer_model,
         MUSE_SPARK_REASONING_PARSER,
         MUSE_SPARK_TOOL_CALL_PARSER,
         extra_engine_args=("--grammar-backend", MUSE_SPARK_GRAMMAR_BACKEND),

@@ -78,6 +78,9 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.configs.minimax_m3_config import (
         MiniMaxM3Config as MiniMaxM3Config,
     )
+    from tokenspeed.runtime.configs.muse_glimmer_config import (
+        MuseGlimmerConfig as MuseGlimmerConfig,
+    )
     from tokenspeed.runtime.configs.muse_spark_config import (
         MuseSparkConfig as MuseSparkConfig,
     )
@@ -131,6 +134,7 @@ _CONFIG_MODULES = {
     "InklingMMConfig": "inkling_config",
     "InklingModelConfig": "inkling_config",
     "InklingVisionConfig": "inkling_config",
+    "MuseGlimmerConfig": "muse_glimmer_config",
     "MuseSparkConfig": "muse_spark_config",
 }
 
