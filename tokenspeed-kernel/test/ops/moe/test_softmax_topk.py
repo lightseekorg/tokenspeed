@@ -70,8 +70,10 @@ def test_torch_reference_runs_on_cpu() -> None:
 
 needs_fused_softmax_topk = pytest.mark.skipif(
     not torch.cuda.is_available()
-    or not (Platform.get().is_nvidia or Platform.get().is_cdna5),
-    reason="fused softmax-topk requires NVIDIA or gfx1250",
+    or not (
+        Platform.get().is_nvidia or Platform.get().is_rdna4 or Platform.get().is_cdna5
+    ),
+    reason="fused softmax-topk requires NVIDIA, gfx120x or gfx1250",
 )
 
 

@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Single-launch softmax top-k routing for NVIDIA and gfx1250 GPUs."""
+"""Single-launch softmax top-k routing for NVIDIA, gfx120x and gfx1250 GPUs."""
 
 from __future__ import annotations
 
