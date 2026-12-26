@@ -493,7 +493,9 @@ def test_owned_junction_widths_split_as_the_owned_row_junction(monkeypatch, rank
             owned_rows=lambda total, rank: owned_row_share(total, ranks, rank),
         ),
     )
-    spans = [kimi_k3._ShardedResidualStream("group", r, ranks, rows) for r in range(ranks)]
+    spans = [
+        kimi_k3._ShardedResidualStream("group", r, ranks, rows) for r in range(ranks)
+    ]
     counts = scatter_count(rows, ranks)
     assert [s.owned_rows for s in spans] == counts
     assert [s.first_row for s in spans] == [sum(counts[:r]) for r in range(ranks)]

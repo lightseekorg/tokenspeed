@@ -388,7 +388,15 @@ def test_owned_junction_keeps_the_token_junction_bits(
         )
         scatter = WORLD == 8
         out = junction.mix_owned(
-            partial, parity, layer, has_delta, blocks, sources - 1, *weights, EPS, scatter
+            partial,
+            parity,
+            layer,
+            has_delta,
+            blocks,
+            sources - 1,
+            *weights,
+            EPS,
+            scatter,
         )
         torch.cuda.synchronize()
         what = f"{rows} rows, {sources} sources, delta {has_delta}, parity {parity}"
@@ -519,7 +527,15 @@ def test_column_blocks_need_eight_ranks(junction):
     blocks, prefix, weights, partial = _inputs(rows, 2, 60)
     with pytest.raises(ValueError, match="8 ranks"):
         junction.mix_owned(
-            partial, 0, _owned(prefix, rows).clone(), True, blocks, 1, *weights, EPS, True
+            partial,
+            0,
+            _owned(prefix, rows).clone(),
+            True,
+            blocks,
+            1,
+            *weights,
+            EPS,
+            True,
         )
 
 
@@ -587,11 +603,27 @@ def test_captured_owned_layers_replay(junction, rows):
     # Eager launches first, so capture finds the launch configurations cached.
     scratch = layer.clone()
     junction.mix_owned(
-        attention[3], 0, scratch, True, attention[0], sources - 1, *attention[2], EPS, False
+        attention[3],
+        0,
+        scratch,
+        True,
+        attention[0],
+        sources - 1,
+        *attention[2],
+        EPS,
+        False,
     )
     junction.mix_owned_sum(
-        scratch, _owned(moe[2], rows), _owned(moe[3], rows), 1, scratch, rows, moe[0],
-        sources - 1, *moe[4], EPS,
+        scratch,
+        _owned(moe[2], rows),
+        _owned(moe[3], rows),
+        1,
+        scratch,
+        rows,
+        moe[0],
+        sources - 1,
+        *moe[4],
+        EPS,
     )
     torch.cuda.synchronize()
     stream = torch.cuda.Stream()
@@ -615,7 +647,9 @@ def test_captured_owned_layers_replay(junction, rows):
             EPS,
         ).clone()
     for replay in range(3):
-        gen = torch.Generator(device="cuda").manual_seed(1000 * replay + dist.get_rank())
+        gen = torch.Generator(device="cuda").manual_seed(
+            1000 * replay + dist.get_rank()
+        )
         partial = attention[3]
         partial.copy_(
             (torch.randn(partial.shape, generator=gen, device="cuda") * 0.3).to(
@@ -627,9 +661,18 @@ def test_captured_owned_layers_replay(junction, rows):
         graph.replay()
         torch.cuda.synchronize()
         residual = prefix.clone()
-        mixed = junction(partial, 0, residual, True, attention[0], sources - 1, *attention[2], EPS)
-        _agree(_same_bits(moe_input, _positive_zero(mixed)), f"MoE input of replay {replay}")
+        mixed = junction(
+            partial, 0, residual, True, attention[0], sources - 1, *attention[2], EPS
+        )
+        _agree(
+            _same_bits(moe_input, _positive_zero(mixed)),
+            f"MoE input of replay {replay}",
+        )
         blocks, _, projected, shared, weights = moe
-        summed, expected = _summed_reference(blocks, residual, projected, shared, weights)
+        summed, expected = _summed_reference(
+            blocks, residual, projected, shared, weights
+        )
         _agree(_same_bits(layer, _owned(summed, rows)), f"residual of replay {replay}")
-        _agree(_same_bits(attention_input, expected), f"attention input of replay {replay}")
+        _agree(
+            _same_bits(attention_input, expected), f"attention input of replay {replay}"
+        )

@@ -4159,7 +4159,11 @@ class KimiLinearMoE(nn.Module):
                     start,
                     next_mix.block_residual,
                     next_mix.num_valid_blocks,
-                    (next_mix.res_weight, next_mix.rms_weight, next_mix.out_norm_weight),
+                    (
+                        next_mix.res_weight,
+                        next_mix.rms_weight,
+                        next_mix.out_norm_weight,
+                    ),
                     eps=next_mix.eps,
                     out_norm_eps=next_mix.out_norm_eps,
                     block_write_idx=next_mix.block_write_idx,
@@ -5770,7 +5774,9 @@ class KimiLinearModel(nn.Module):
             return None
         mapping = self.mapping
         # The attention-DP tail keeps rows only at the owned-row junction's widths.
-        attention_dp = K3AttnComm.owns_rows(rows) and attention_dp_moe_takes_owned_rows(mapping)
+        attention_dp = K3AttnComm.owns_rows(rows) and attention_dp_moe_takes_owned_rows(
+            mapping
+        )
         if (
             mapping.pp_size != 1
             or not (moe_takes_owned_rows(mapping) or attention_dp)

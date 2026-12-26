@@ -759,7 +759,9 @@ class K3AttnComm:
         residual = (
             prefix
             if block_write_idx < 0
-            else block_residual[block_write_idx, first_row : first_row + prefix.shape[0]]
+            else block_residual[
+                block_write_idx, first_row : first_row + prefix.shape[0]
+            ]
         )
         hidden = junction.mix_owned_sum(
             prefix,

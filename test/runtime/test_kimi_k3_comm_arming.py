@@ -1069,7 +1069,9 @@ def test_summed_rows_keep_this_rank_rows_of_the_residual(monkeypatch, case):
         calls.append(args)
         return "hidden"
 
-    junction = SimpleNamespace(ranks=4, max_rows=1024, MAX_SOURCES=12, mix_owned_sum=mix_owned_sum)
+    junction = SimpleNamespace(
+        ranks=4, max_rows=1024, MAX_SOURCES=12, mix_owned_sum=mix_owned_sum
+    )
     monkeypatch.setattr(K3AttnComm, "attnres_junction", junction)
     rows, first, count = 1024, 512, 256
     prefix = torch.empty((count, 7168), dtype=torch.bfloat16)
