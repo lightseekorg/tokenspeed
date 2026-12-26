@@ -294,6 +294,15 @@ def _refusals(rank, size, rendezvous):
             cute_dsl_ll_all_gather(state, bad_in, bad_out)
     with pytest.raises(ValueError, match="does not serve"):
         cute_dsl_ll_all_to_all(state, torch.zeros(size * 4096 + 16, dtype=torch.uint8, device=device), out)  # fmt: skip
+    # Score blocks overlapping across ranks or not contiguous within one are refused.
+    scores = torch.zeros((4, 512), device=device)
+    query = torch.zeros((4, 16), dtype=torch.uint8, device=device)
+    by_token = query.new_empty((4, size, 16))
+    overlapping = scores.new_empty((1, 4, 512)).expand(size, 4, 512)
+    strided_rows = scores.new_empty((size, 4, 1024))[..., :512]
+    for bad in (overlapping, strided_rows):
+        with pytest.raises(ValueError, match="does not serve"):
+            cute_dsl_ll_all_gather_with_query(state, scores, query, bad, by_token)
     # A zero float cap allocates no float workspace and serves no float words.
     bytes_only = create_ll_exchange_state(
         group,
