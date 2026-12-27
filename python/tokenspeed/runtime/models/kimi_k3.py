@@ -4020,8 +4020,13 @@ class KimiLinearMoE(nn.Module):
                 routed_input = quantizer.quantize(routed_input, pdl_enabled())
 
             if shared_communication is None and replica_tokens > 0:
-                # Opened after the routed front, whose projections the shared GEMMs would slow.
-                with fork.branch_after_main():
+                # After the routed front where main dispatches next: beside the front the shared GEMMs slow it.
+                branch = (
+                    fork.branch
+                    if self.execution_plan.owns_ep_communication
+                    else fork.branch_after_main
+                )
+                with branch():
                     if shared_activated is None:
                         # The TP partial stays live until RS on this same stream.
                         # Intervening routed communication uses the separate EP group.
