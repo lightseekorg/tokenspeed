@@ -3973,8 +3973,12 @@ class KimiLinearMoE(nn.Module):
             shared_activated = None
             if num_tokens > 0:
                 route_inputs = None
-                if fused_inputs is None and self.packed_route_projection_weight is not None:
-                    # One GEMM over the packed router and routed rows, where a kernel serves.
+                if (
+                    fused_inputs is None
+                    and self.packed_route_projection_weight is not None
+                    and ctx.forward_mode.is_decode()
+                ):
+                    # Decode rows only: at prefill widths the packed GEMM only ties and holds FP32 rows.
                     route_inputs = try_latent_moe_route_projections(
                         local_hidden,
                         self.gate.weight,

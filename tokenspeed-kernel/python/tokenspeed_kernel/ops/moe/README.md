@@ -1125,7 +1125,9 @@ contiguous FP32 logits and rounds the latent once. It serves past
 `BF16_GEMM_MAX_M` rows, where the router and the latent leave their own small-M
 kernels. With weights cold in L2 the packed path took 12.8-17.4 us at 48-224 rows
 and 13.8 us at 256, against 14.3-21.4 and 23.8 us for the separate projections,
-and tied them from 1536 rows up (a 212-SM GPU, CUDA graphs).
+and tied them from 1536 rows up (a 212-SM GPU, CUDA graphs). Kimi-K3 takes it in
+decode forwards only: at prefill widths it only ties, and its FP32 rows of every
+token would stay in the startup allocator cache.
 
 The programs are JIT-built through FlashInfer's toolchain like the Kimi-K3
 router and do not depend on the FlashInfer package shipping its experimental
