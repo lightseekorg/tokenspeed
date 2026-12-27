@@ -438,12 +438,19 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
         ),
         gate=mock.Mock(return_value=torch.empty(rows, 2)),
         routed_expert_down_proj=mock.Mock(return_value=(latent[rank, :rows], None)),
+        packed_route_projection_weight=None,
         shared_experts=mock.Mock(side_effect=shared),
         _routed_experts=experts,
         routed_expert_norm=norm if with_norm else None,
         routed_expert_up_proj=SimpleNamespace(forward_add3=up),
     )
     monkeypatch.setattr(kimi_k3, "all_gather", gather)
+    # Attention TP 1 builds no 2-part pack, so the front keeps the separate projections.
+    monkeypatch.setattr(
+        kimi_k3,
+        "try_latent_moe_route_projections",
+        mock.Mock(side_effect=AssertionError("the packed front needs the 2-part pack")),
+    )
     layer.shared_experts.shared_parallel = object() if shared_tp else None
     layer.shared_experts.shared_communication = SimpleNamespace(
         gather_inputs=shared_gather, reduce_outputs=shared_reduce
@@ -646,6 +653,7 @@ def test_attn_dp_dispatches_the_experts_quantized_input(
         ),
         gate=mock.Mock(return_value=torch.empty(rows, 2)),
         routed_expert_down_proj=mock.Mock(return_value=(latent[rank, :rows], None)),
+        packed_route_projection_weight=None,
         shared_experts=mock.Mock(side_effect=lambda value, *, down_out: value * 3),
         _routed_experts=experts,
         routed_expert_norm=None,
@@ -854,6 +862,7 @@ def test_attn_tp_ranks_route_each_row_once_and_return_replica_outputs(
             ),
             gate=gate,
             routed_expert_down_proj=lambda value: (value[:, :2], None),
+            packed_route_projection_weight=None,
             shared_experts=_SharedPartials(tp_size),
             _routed_experts=lambda routed, routing, **_: routed * 2,
             routed_expert_norm=None,
@@ -1028,6 +1037,7 @@ def test_attn_dp_fused_moe_keeps_inputs_local_and_owns_combine(
         expert_dispatch_info=None,
         gate=mock.Mock(return_value=torch.zeros(rows, 2)),
         routed_expert_down_proj=mock.Mock(return_value=(latent, None)),
+        packed_route_projection_weight=None,
         experts=SimpleNamespace(
             plan={"weight_dtype": weight_dtype},
             input_buffers=lambda num_tokens, max_tokens: (None, None, ids, weights),
@@ -1095,7 +1105,8 @@ def test_packing_leaves_the_shared_experts_apart_where_they_read_the_replica(
 
     def projection(rows: int) -> SimpleNamespace:
         return SimpleNamespace(
-            weight=torch.nn.Parameter(torch.randn(rows, 8), requires_grad=False)
+            weight=torch.nn.Parameter(torch.randn(rows, 8), requires_grad=False),
+            narrowed=False,
         )
 
     gate, routed, shared = projection(4), projection(6), projection(10)
@@ -1118,3 +1129,28 @@ def test_packing_leaves_the_shared_experts_apart_where_they_read_the_replica(
     assert (layer.packed_route_projection_weight is None) is shared_joins
     for module, weight in zip((gate, routed, shared), weights):
         assert torch.equal(module.weight, weight)
+
+
+def test_a_narrowed_latent_builds_no_route_pack() -> None:
+    """A column-sharded latent holds one rank's columns, so the packed GEMM would not see the whole latent."""
+
+    def projection(rows: int, narrowed: bool) -> SimpleNamespace:
+        return SimpleNamespace(
+            weight=torch.nn.Parameter(torch.randn(rows, 8), requires_grad=False),
+            narrowed=narrowed,
+        )
+
+    gate, routed = projection(4, False), projection(6, True)
+    layer = SimpleNamespace(
+        mapping=SimpleNamespace(attn=SimpleNamespace(dp_size=2, tp_size=4)),
+        gate=gate,
+        routed_expert_down_proj=routed,
+        shared_experts=SimpleNamespace(gate_up_proj=projection(10, False)),
+        packed_input_projection_weight=None,
+        packed_route_projection_weight=None,
+    )
+
+    KimiLinearMoE.pack_input_projection_weights(layer)
+
+    assert layer.packed_route_projection_weight is None
+    assert layer.packed_input_projection_weight is None

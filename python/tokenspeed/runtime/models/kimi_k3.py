@@ -3132,13 +3132,15 @@ class KimiLinearMoE(nn.Module):
         update re-runs this; the packed tensor is written in place so captured
         CUDA graphs keep its address. Under attention DP with TP the shared
         experts project the replica's rows and the router and routed latent
-        this rank's slice, so only those two share a tensor.
+        this rank's slice, so only those two share a tensor, and only where
+        the latent is replicated.
         """
         if self.mapping.attn.dp_size > 1 and self.mapping.attn.tp_size > 1:
-            self.packed_route_projection_weight = _pack_projection_weights(
-                self.packed_route_projection_weight,
-                (self.gate, self.routed_expert_down_proj),
-            )
+            if not self.routed_expert_down_proj.narrowed:
+                self.packed_route_projection_weight = _pack_projection_weights(
+                    self.packed_route_projection_weight,
+                    (self.gate, self.routed_expert_down_proj),
+                )
             return
         self.packed_input_projection_weight = _pack_projection_weights(
             self.packed_input_projection_weight,
@@ -3971,11 +3973,7 @@ class KimiLinearMoE(nn.Module):
             shared_activated = None
             if num_tokens > 0:
                 route_inputs = None
-                if (
-                    fused_inputs is None
-                    and local_hidden.is_cuda
-                    and not self.routed_expert_down_proj.narrowed
-                ):
+                if fused_inputs is None and self.packed_route_projection_weight is not None:
                     # One GEMM over the packed router and routed rows, where a kernel serves.
                     route_inputs = try_latent_moe_route_projections(
                         local_hidden,
