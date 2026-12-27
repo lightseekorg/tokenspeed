@@ -110,6 +110,11 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.moe_sorting import (
     single_chunk_histogram_tile,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import n16_mxfp4_shape
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_publish import (
+    RoutedRowsPublish,
+    take_package_prefill_publish,
+    withheld_package_prefill_publish,
+)
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage1 import (
     B_LAYOUT_GDOT128,
     B_LAYOUT_N16,
@@ -2275,31 +2280,35 @@ def warm_gluon_mxfp4_situ_prefill_rows(
         situ_linear_beta=float(situ_linear_beta),
     )
     device = package_w13.device
-    for rows in rows_to_warm:
-        hidden = torch.zeros((rows, hidden_dim), dtype=torch.bfloat16, device=device)
-        ids = torch.arange(rows * top_k, dtype=torch.int32, device=device)
-        ids = (ids % n_experts + expert_start).view(rows, top_k)
-        weights = torch.full(
-            (rows, top_k), 1.0 / top_k, dtype=torch.float32, device=device
-        )
-        inputs = [hidden]
-        if prefill_activation_format == "e2m1":
-            inputs.append(_quantize_mxfp4_activation(hidden))
-        for x in inputs:
-            gluon_mxfp4_fp8_precomputed_situ(
-                x,
-                weights,
-                ids,
-                w13_weight,
-                w2_weight,
-                w13_mx_scale=w13_mx_scale,
-                w2_mx_scale=w2_mx_scale,
-                situ_beta=situ_beta,
-                situ_linear_beta=situ_linear_beta,
-                expert_start=expert_start,
-                global_num_experts=global_num_experts,
-                prefill_activation_format=prefill_activation_format,
+    # The warm prefills must not take the caller's publish target.
+    with withheld_package_prefill_publish():
+        for rows in rows_to_warm:
+            hidden = torch.zeros(
+                (rows, hidden_dim), dtype=torch.bfloat16, device=device
             )
+            ids = torch.arange(rows * top_k, dtype=torch.int32, device=device)
+            ids = (ids % n_experts + expert_start).view(rows, top_k)
+            weights = torch.full(
+                (rows, top_k), 1.0 / top_k, dtype=torch.float32, device=device
+            )
+            inputs = [hidden]
+            if prefill_activation_format == "e2m1":
+                inputs.append(_quantize_mxfp4_activation(hidden))
+            for x in inputs:
+                gluon_mxfp4_fp8_precomputed_situ(
+                    x,
+                    weights,
+                    ids,
+                    w13_weight,
+                    w2_weight,
+                    w13_mx_scale=w13_mx_scale,
+                    w2_mx_scale=w2_mx_scale,
+                    situ_beta=situ_beta,
+                    situ_linear_beta=situ_linear_beta,
+                    expert_start=expert_start,
+                    global_num_experts=global_num_experts,
+                    prefill_activation_format=prefill_activation_format,
+                )
     _WARMED_SITU_PREFILL_GEOMETRIES.add(geometry)
 
 
@@ -2459,7 +2468,16 @@ def _maybe_gluon_package_mxfp4_prefill(
         or expert_start + n_experts > global_num_experts
     ):
         raise ValueError("local expert range exceeds global expert count")
-    if force_reduce is None:
+    publish = take_package_prefill_publish()
+    if publish is not None:
+        # The publishing top-k reduction finalizes the rows in place.
+        if not do_finalize or out is None or out_addend is not None:
+            raise ValueError(
+                "a published package prefill finalizes into the caller's out "
+                "without an addend"
+            )
+        force_reduce = True
+    elif force_reduce is None:
         force_reduce = _package_prefill_reduces(
             n_tokens,
             activation_format=activation_format,
@@ -2544,6 +2562,7 @@ def _maybe_gluon_package_mxfp4_prefill(
         activation_format=activation_format,
         logical_k=inter_dim,
         out_initialized=zero_out or accumulate,
+        publish=publish,
     )
     if out_addend is not None and not accumulate:
         out.add_(out_addend(None))
@@ -2789,8 +2808,12 @@ def _package_prefill_down(
     activation_format: str,
     logical_k: int,
     out_initialized: bool,
+    publish: RoutedRowsPublish | None = None,
 ) -> torch.Tensor:
     """Run the down GEMM over sorted block-scaled rows.
+
+    With ``publish`` the top-k reduction publishes finished row tiles to
+    their TP owners (``prefill_publish``).
 
     ``b_layout`` names the W2 bank layout (``B_LAYOUT_*``). ``out_initialized``
     says an atomic stage 2's ``out`` already holds its base rows, zeros or an
@@ -2828,6 +2851,7 @@ def _package_prefill_down(
         input_sorted=True,
         a_format=activation_format,
         out_initialized=out_initialized,
+        publish=publish,
         wide_tile=_stage2_wide_tile(
             routes.wide_tiles,
             routes.block_m,

@@ -72,6 +72,7 @@ owns only a sparse subset of the routed experts.
 | --- | --- |
 | `__init__.py` | Package exports: the stage invokers, the top-k route entries, the prefill weight aliases, and the scale gather. |
 | `prefill_stage1.py` / `prefill_stage2.py` | Block-ragged MXFP4/MXFP8-activation, MXFP4-weight prefill GEMMs (gdot128-preshuffled weights). |
+| `prefill_publish.py` | The package prefill's top-k reduction that publishes finished 256-row owner tiles to a TP reduce-scatter consumer (`publishing_package_prefill_rows`), bitwise the plain reduction. |
 | `decode_stage1.py` / `decode_stage2.py` | A4W4 direct and route-tiled MFMA GEMMs. Stage 1 fuses SwiGLU and optional quantization; deferred execution preserves individual stage-2 route outputs. |
 | `decode_common.py` | Direct CDNA4 MFMA primitives shared by both decode stages: tile addressing, MXFP4 operand loads, `mfma_scaled`, the K loop (optionally pipelined), and the compact scaled-upcast scale tile `situ_decode.py` reuses. |
 | `routing.py` | Fused dense top-k route kernels (softmax, sigmoid-bias, and a prefill variant); output is top-k only, **not** ragged metadata (contrast `fused/routing.py`). |

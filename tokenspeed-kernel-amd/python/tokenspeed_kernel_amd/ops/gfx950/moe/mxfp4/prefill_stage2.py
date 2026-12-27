@@ -72,6 +72,10 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import _n16_weight_offset
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_publish import (
+    RoutedRowsPublish,
+    launch_gluon_mxfp4_moe_stage2_reduce_publish_rows_gfx950,
+)
 
 # Both stages' wide tiles run the same 64 x 256 E2M1 GEMM.
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage1 import (
@@ -1945,8 +1949,13 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
     b_layout: int,
     wide_tile: bool,
     out_initialized: bool,
+    publish: RoutedRowsPublish | None = None,
 ):
     """Host-side launcher for Gluon MXFP4 MoE stage 2.
+
+    ``publish`` (reduce mode with ``do_finalize`` only) makes the top-k
+    reduction publish its finished row tiles to their TP owners
+    (``prefill_publish``); the rows' bits do not change.
 
     ``out_initialized`` says ``out`` already holds its base rows (zeros or
     rows to add onto), so the atomic epilogue skips zeroing it and accumulates
@@ -2320,7 +2329,11 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
             ),
         )
 
-    if _use_reduce and do_finalize:
+    if publish is not None:
+        if not (_use_reduce and do_finalize):
+            raise ValueError("only a finalizing reduce-mode stage 2 publishes rows")
+        launch_gluon_mxfp4_moe_stage2_reduce_publish_rows_gfx950(partials, out, publish)
+    elif _use_reduce and do_finalize:
         # Step 6: reduce. Sum partials[token, :, n] over the topk dim
         # (fp32 accumulate, bf16 output) into `out`. Tile (1, 256),
         # 1 wave/CTA.

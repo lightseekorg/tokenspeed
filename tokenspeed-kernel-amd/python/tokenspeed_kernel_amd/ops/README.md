@@ -4440,6 +4440,24 @@ This avoids the per-route partials buffer and FP32 reduction kernel, at the cost
 of order-dependent BF16 rounding. Stage 2 clears the destination on each call
 and graph replay. Larger token counts retain the FP32 reduction path.
 
+#### Publishing the reduced rows to their TP owners
+
+Inside `publishing_package_prefill_rows(RoutedRowsPublish(...))` the next
+package prefill runs stage 2 in reduce mode at any token count and reduces
+through `gluon_mxfp4_moe_stage2_reduce_publish_rows_gfx950`, so a
+reduce-scatter consumer can pull finished rows while the reduction still runs.
+Rows form 8 owner ranges of `rows / 8` (owner `q` takes `[q * L, (q + 1) * L)`
+from every rank), each cut into 256-row tiles from its first row. A fixed grid
+of 256 eight-wave programs owns (owner, 8-row group) pairs and walks the tiles
+in order: each round it sums its rows' 16 slots in slot order in FP32 (the bits
+of `gluon_mxfp4_moe_stage2_reduce_kernel`), stores them write-through, waits
+for its stores and adds 1 (relaxed, system scope) to `counters[c]` on the
+owner's symmetric heap. Each rank therefore adds `routed_publish_counts(rows)[c]`
+(the tile's 8-row groups) to every owner's tile counter per call; counters are
+never reset. Rows must be a multiple of 8. At 8192 rows it runs in 198 us
+against the plain reduction's 173 us, finishing each owner tile about a quarter
+of the way apart.
+
 ### Wide E2M1 prefill tiles
 
 A grouped configuration whose `wide_tiles` is set (in the gfx950 MXFP4
