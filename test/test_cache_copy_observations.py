@@ -785,6 +785,7 @@ def test_host_data_plane_drains_completed_cpu_observations(executor_factory):
         epd_publisher=None,
         starting=False,
         record_cache_observations=True,
+        prefills=True,
         defer_recurrent_state=False,
         replica_memory_transitions=False,
     )

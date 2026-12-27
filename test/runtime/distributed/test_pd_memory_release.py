@@ -250,6 +250,7 @@ def _projection_sleep_worker(rank, rendezvous, row_parallel):
         attn_tp_cpu_group=cpu_group,
         epd_publisher=None,
         starting=False,
+        prefills=True,
         defer_recurrent_state=False,
         replica_memory_transitions=saver.requires_replica_memory_transitions,
     )
