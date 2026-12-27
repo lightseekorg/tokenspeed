@@ -738,6 +738,7 @@ __global__ void SparseBlockVerifyDrawKernel(SparseBlockInputs a) {
   __shared__ uint32_t chosen;
   __shared__ int sh_has_q;
   __shared__ int fallback_target;
+  __shared__ int32_t sh_last_pos_tile;
 
   float* z = a.partial + static_cast<uint64_t>(b) * a.row_stride;
   const uint32_t* z_meta = reinterpret_cast<const uint32_t*>(z + n);
@@ -789,13 +790,20 @@ __global__ void SparseBlockVerifyDrawKernel(SparseBlockInputs a) {
 
   if (tx == 0) {
     float x = 0.0f;
+    int32_t last_pos_tile = -1;
     for (uint32_t i = 0; i < a.num_tiles; ++i) {
-      x = __fadd_rn(x, cdf[i]);
+      float m_i = cdf[i];
+      if (m_i > 0.0f) {
+        last_pos_tile = static_cast<int32_t>(i);
+      }
+      x = __fadd_rn(x, m_i);
       cdf[i] = x;
     }
     fallback_target = (!(x > 0.0f) || !isfinite(x)) ? 1 : 0;
+    sh_last_pos_tile = last_pos_tile;
     u = __fmul_rn(x, a.uniform_samples_for_final_sampling[b]);
-    work->sampled_id = static_cast<int32_t>(a.vocab_size - 1);
+    work->sampled_id = static_cast<int32_t>(a.vocab_size);
+    work->last_valid_id = -1;
   }
   __syncthreads();
 
@@ -821,10 +829,16 @@ __global__ void SparseBlockVerifyDrawKernel(SparseBlockInputs a) {
     }
     if (tx == 0) {
       float x = 0.0f;
+      int32_t last_pos_tile = -1;
       for (uint32_t i = 0; i < a.num_tiles; ++i) {
-        x = __fadd_rn(x, cdf[i]);
+        float m_i = cdf[i];
+        if (m_i > 0.0f) {
+          last_pos_tile = static_cast<int32_t>(i);
+        }
+        x = __fadd_rn(x, m_i);
         cdf[i] = x;
       }
+      sh_last_pos_tile = last_pos_tile;
       u = __fmul_rn(x, a.uniform_samples_for_final_sampling[b]);
     }
     __syncthreads();
@@ -840,6 +854,9 @@ __global__ void SparseBlockVerifyDrawKernel(SparseBlockInputs a) {
       lo = mid + 1;
     }
   }
+  if (lo == a.num_tiles && sh_last_pos_tile >= 0) {
+    lo = static_cast<uint32_t>(sh_last_pos_tile);
+  }
   if (lo < a.num_tiles) {
     float prefix = lo > 0 ? cdf[lo - 1] : 0.0f;
     vec_t<float, VEC_SIZE> v;
@@ -848,13 +865,18 @@ __global__ void SparseBlockVerifyDrawKernel(SparseBlockInputs a) {
     sparse_block_subtract_tile<BLOCK_THREADS, VEC_SIZE>(
         a, b, pool_idx, r, lo, eff_m, map, v, w, sh_has_q);
     sampling::DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, sampling::SCAN_ALGO,
-                                     sampling::REDUCE_ALGO, DETERMINISTIC, false>(
+                                     sampling::REDUCE_ALGO, DETERMINISTIC, true>(
         lo, a.vocab_size, PositiveProb{}, u, v, prefix, work);
   }
   __syncthreads();
 
   if (tx == 0) {
-    a.predicts[row_base + r] = work->sampled_id;
+    int32_t sampled = work->sampled_id;
+    if (sampled == static_cast<int32_t>(a.vocab_size)) {
+      sampled = (work->last_valid_id >= 0) ? work->last_valid_id
+                                           : static_cast<int32_t>(a.vocab_size - 1);
+    }
+    a.predicts[row_base + r] = sampled;
   }
 }
 

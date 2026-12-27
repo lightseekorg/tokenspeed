@@ -347,6 +347,41 @@ def test_the_executor_draft_prob_allocation_with_flashinfer(
         assert executor.runtime_states.draft_probs is None
 
 
+def test_flashinfer_block_falls_back_to_dense_above_width_32(monkeypatch):
+    monkeypatch.setitem(
+        global_server_args_dict, "speculative_rejection_sample_method", "block"
+    )
+    wide_n = 33
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.drafter = DFlash2.__new__(DFlash2)
+    executor.runtime_states = RuntimeStates(
+        req_pool_size=POOL,
+        input_vocab_size=VOCAB,
+        vocab_size=VOCAB,
+        output_length=wide_n,
+        device="cpu",
+    )
+    executor._samples_from_vocab_shard = False
+    config = SamplingBackendConfig(
+        synthetic_acceptance_length=None,
+        enable_speculative_sampling=True,
+        sampling_stream="batch",
+        logprob_order="torch",
+        max_bs=MAX_BS,
+        max_draft_tokens_per_req=wide_n,
+        max_req_pool_size=POOL,
+        vocab_size=VOCAB,
+        device="cpu",
+        enable_packed_verify=False,
+    )
+    backend = FlashInferSamplingBackend(config)
+    assert backend.reads_sparse_draft_q() is False
+    executor.sampling_backend = backend
+    executor._init_draft_probs(_executor_config("DFLASH"), wide_n)
+    assert executor.runtime_states.draft_probs is not None
+    assert executor.runtime_states.draft_probs.shape == (POOL + 1, wide_n, VOCAB)
+
+
 @pytest.mark.skipif(
     not (torch.cuda.is_available() and current_platform().is_nvidia),
     reason="NVIDIA CUDA is required",

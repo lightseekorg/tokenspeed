@@ -362,9 +362,18 @@ class FlashInferSamplingBackend(SamplingBackend):
             seed=self._seed_pool,
         )
 
+    _SPARSE_BLOCK_MAX_WIDTH = 32
+
     def reads_sparse_draft_q(self) -> bool:
-        """CUDA FlashInfer chain and block verify read sparse ``DraftTreeQ`` rows."""
-        return not self._dspark_sampling and current_platform().is_nvidia
+        """CUDA FlashInfer chain and <=32-token block verify read sparse ``DraftTreeQ`` rows."""
+        if self._dspark_sampling or not current_platform().is_nvidia:
+            return False
+        if (
+            self._block_verify
+            and self.config.max_draft_tokens_per_req > self._SPARSE_BLOCK_MAX_WIDTH
+        ):
+            return False
+        return True
 
     def reads_dense_draft_q(self) -> bool:
         """FlashInfer also verifies dense ``RuntimeStates.draft_probs`` chains."""

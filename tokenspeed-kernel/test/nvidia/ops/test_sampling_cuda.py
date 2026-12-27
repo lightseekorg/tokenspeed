@@ -832,3 +832,52 @@ def test_block_speculative_sampling_sparse_q_narrow_window_and_pdl() -> None:
         assert torch.equal(at_sp.cpu(), at_ref)
         assert torch.equal(ai_sp.cpu(), ai_ref)
         assert torch.equal(p_sp.cpu(), p_ref)
+
+
+def test_block_speculative_sampling_sparse_q_scan_rounding_never_emits_zero_prob() -> (
+    None
+):
+    """When deterministic FP32 scan rounds below tile reduction, fall back to last valid ID."""
+    bs, width, vocab, top_k, pool = 1, 2, 256, 4, 2
+    slots = torch.tensor([1], dtype=torch.int32, device="cuda")
+    draft_q = torch.zeros((pool, width - 1, top_k), dtype=torch.float32, device="cuda")
+    draft_q_ids = torch.zeros(
+        (pool, width - 1, top_k), dtype=torch.int32, device="cuda"
+    )
+    # Sentinel row: draws directly from target_probs[0, 0].
+    draft_q_slot = torch.full((pool, width), -1, dtype=torch.int32, device="cuda")
+    draft_q_pos = torch.zeros((pool, width), dtype=torch.int32, device="cuda")
+    candidates = torch.tensor([[0, 0]], dtype=torch.int32, device="cuda")
+
+    t = 9.0 * (2.0**-28)
+    target_probs = torch.zeros((bs, width, vocab), dtype=torch.float32, device="cuda")
+    target_probs[0, 0, 0] = 0.75
+    target_probs[0, 0, 128] = 0.1875
+    target_probs[0, 0, 132] = t
+    target_probs[0, 0, 136] = 0.0625 - t
+
+    coins = torch.zeros((bs, width), dtype=torch.float32, device="cuda")
+    u_final = torch.tensor([1.0 - (2.0**-24)], dtype=torch.float32, device="cuda")
+    predicts = torch.full((bs * width,), -1, dtype=torch.int32, device="cuda")
+    accept_index = torch.full((bs, width), -1, dtype=torch.int32, device="cuda")
+    accept_num = torch.full((bs,), -1, dtype=torch.int32, device="cuda")
+
+    block_speculative_sampling_sparse_q(
+        predicts=predicts,
+        accept_index=accept_index,
+        accept_token_num=accept_num,
+        candidates=candidates,
+        uniform_samples=coins,
+        uniform_samples_for_final_sampling=u_final,
+        target_probs=target_probs,
+        draft_q=draft_q,
+        draft_q_ids=draft_q_ids,
+        draft_q_slot=draft_q_slot,
+        draft_q_pos=draft_q_pos,
+        deterministic=True,
+        strict_sums=False,
+        enable_pdl=False,
+        draft_pool_indices=slots,
+    )
+    assert accept_num.tolist() == [0]
+    assert predicts[0].item() == 136
