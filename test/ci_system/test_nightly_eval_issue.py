@@ -65,6 +65,18 @@ def test_only_a_score_below_the_limit_is_reported(tmp_path, result, expected):
     assert tasks_below_limit(tmp_path) == expected
 
 
+def test_results_are_found_with_and_without_artifact_folders(tmp_path):
+    low = {"ok": False, "eval_score_check": {"passed": False}}
+    for folder, task in (("one", "eval-a"), ("two/pr-test-eval-b", "eval-b")):
+        artifact = tmp_path / folder
+        (artifact / "published").mkdir(parents=True)
+        (artifact / "result.json").write_text(json.dumps({"task": task, **low}))
+        (artifact / "published" / "result.json").write_text("{}")
+
+    assert tasks_below_limit(tmp_path / "one") == ["eval-a"]
+    assert tasks_below_limit(tmp_path / "two") == ["eval-b"]
+
+
 def test_a_second_miss_comments_on_the_open_issue_of_the_same_task():
     client = FakeGitHub([{"head_sha": "b" * 40}])
 

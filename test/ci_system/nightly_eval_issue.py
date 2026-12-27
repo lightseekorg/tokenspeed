@@ -36,7 +36,10 @@ def tasks_below_limit(results: Path) -> list[str]:
     score, so a crash, a timeout or a failed install is not in the list.
     """
     checks = {}
+    # download-artifact adds a folder per artifact only when there are several.
     for path in sorted(results.rglob("result.json")):
+        if "published" in path.relative_to(results).parts:
+            continue  # Files of the eval itself.
         result = json.loads(path.read_text(encoding="utf-8"))
         checks[result["task"]] = result.get("eval_score_check")
     return [task for task, check in checks.items() if check and not check["passed"]]
