@@ -83,6 +83,7 @@ DIM = 128
 WIDTH = 4
 LAYERS = (0, 1, 2)
 COMPONENTS = ("conv_state", "recurrent_state")
+GATE_RANK = 64
 
 
 def _prefill_solution() -> str:
@@ -128,6 +129,38 @@ def _token_streams(seed: int, tokens: int) -> dict[int, dict[str, torch.Tensor]]
     }
 
 
+def _low_rank_gates(params, streams, seed: int):
+    """``params`` and ``streams`` with each layer's gate projected from
+    low-rank rows instead of materialized, as Kimi models pass it."""
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+
+    def randn(*shape):
+        return torch.randn(
+            *shape, generator=generator, device="cuda", dtype=torch.bfloat16
+        )
+
+    return (
+        {
+            layer: {
+                **params[layer],
+                "f_b_weight": randn(HEADS * DIM, GATE_RANK) * GATE_RANK**-0.5,
+            }
+            for layer in LAYERS
+        },
+        {
+            layer: {
+                "f_a": randn(len(streams[layer]["g_raw"]), GATE_RANK),
+                **{
+                    name: values
+                    for name, values in streams[layer].items()
+                    if name != "g_raw"
+                },
+            }
+            for layer in LAYERS
+        },
+    )
+
+
 class _Server:
     """A real scheduler and a KDA backend over a three-group contract pool."""
 
@@ -138,9 +171,10 @@ class _Server:
         in_forward: bool,
         eviction_policy: str,
         recurrent_dtype: torch.dtype = torch.float32,
+        page: int = PAGE,
     ):
         self.params = params
-        self.contract = _stub_contract(prefix_granularity=PAGE, usable_pages=32)
+        self.contract = _stub_contract(prefix_granularity=page, usable_pages=32)
         self.pool = _StubContractPool(
             self.contract,
             "cuda",
@@ -163,7 +197,7 @@ class _Server:
         )
         self.backend.init_cuda_graph_state(max_bs=4)
         config = ts.SchedulerConfig()
-        config.prefix_granularity = PAGE
+        config.prefix_granularity = page
         config.num_device_pages = 33
         config.num_host_pages = 0
         config.num_snapshot_pages = 1
@@ -259,6 +293,12 @@ class _Server:
                 stream[name][begin:end], (0, 0, 0, rows - (end - begin)), value=3.0
             )
 
+        if "f_a" in stream:
+            gate = dict(
+                f_a_out=padded("f_a"), f_b_weight=self.params[layer]["f_b_weight"]
+            )
+        else:
+            gate = dict(g_raw=padded("g_raw"))
         return self.backend.forward_extend(
             None,
             None,
@@ -270,7 +310,7 @@ class _Server:
             forward_mode=ForwardMode.EXTEND,
             mixed_qkv=padded("mixed"),
             save_kv_cache=True,
-            g_raw=padded("g_raw"),
+            **gate,
             beta_raw=padded("beta_raw"),
             seq_len=rows,
             conv_weights=self.params[layer]["conv_weights"],
@@ -386,6 +426,42 @@ def test_the_spanning_forward_stores_what_a_forward_ending_there_leaves(
             second[4][layer][BOUNDARY - BUDGET : 390 - BUDGET],
             f"layer {layer} resumed output",
         )
+
+
+@requires_cuda
+def test_low_rank_gates_reach_a_separate_checkpoint_scan(eviction_policy):
+    # At a 32-token prefix granularity, which the gfx950 scan cannot store
+    # at, a second scan forms the checkpoint. It projects the gate from the
+    # low-rank rows as the forward's scan does, so the checkpoint holds what
+    # a forward ending at the boundary leaves, bit for bit, and the spanning
+    # forward is unchanged.
+    params, streams = _low_rank_gates(
+        _layer_params(61), _token_streams(62, PROMPT), seed=63
+    )
+    tokens = list(range(PROMPT))
+
+    def server(in_forward):
+        return _Server(
+            params, in_forward=in_forward, eviction_policy=eviction_policy, page=32
+        )
+
+    spanning = server(in_forward=True)
+    _, second = _prompt(spanning, "x", tokens, streams)
+    assert second[:3] == (BUDGET, PROMPT, [BOUNDARY - BUDGET])
+
+    reference = server(in_forward=False)
+    *_, ending = _prompt(reference, "r", tokens[:BOUNDARY], streams)
+    expected = reference.states(ending[3], STATE_LIVE_SLOT)
+    for key, state in spanning.states(second[3], STATE_CHECKPOINT_SLOT).items():
+        assert torch.equal(state, expected[key]), key
+
+    plain = server(in_forward=False)
+    *_, unchanged = _prompt(plain, "p", tokens, streams)
+    for layer in LAYERS:
+        assert torch.equal(second[4][layer], unchanged[4][layer])
+    live = plain.states(unchanged[3], STATE_LIVE_SLOT)
+    for key, state in spanning.states(second[3], STATE_LIVE_SLOT).items():
+        assert torch.equal(state, live[key]), key
 
 
 @requires_cuda

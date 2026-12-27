@@ -3788,6 +3788,14 @@ state layout of the decode pool.
   convolution window. Taps accumulate unrounded in FP32 and SiLU uses an
   approximate reciprocal, so outputs differ from the separate rows
   convolution by rounding; windows are bit-identical.
+- On gfx950 a `KdaPrefillGateProjection` (the `prefill_gate_projection`
+  trait, which `kda_paged_prefill_projects_gate` reports) replaces the raw
+  gate with the low-rank rows `f_a` (`[T, R]`, R 64 or 128, rows may be
+  strided; the launcher compacts rows so far apart that a 64-row chunk spans
+  at least 2 GiB, past the buffer loads' 32-bit offsets) and the up-projection
+  `f_b` (`[H * K, R]`): the prepare kernel
+  forms `f_a f_b^T` per head and rounds it to the activation dtype, as the
+  separate projection does, so only the FP32 summation order differs.
 - `cu_seqlens` (`[N + 1]`) delimits the sequences, which may be empty. The
   initial and final states are FP32 `[N, H, V, K]`.
 - Every kernel reads the live bounds from `cu_seqlens` on device: each
@@ -3818,7 +3826,16 @@ k, the chunk's cumulative decay, Aqk, and W and U through the FP32 inverse of
 off-diagonal blocks from band-shifted products, with beta folded into its
 columns. It writes W, U, Qg, Kg, Aqk and exp2 of each chunk's last decay.
 With the convolution fused, each program first convolves its chunk's rows in
-registers, two channels and a band of rows per thread.
+registers, two channels and a band of rows per thread; it issues the loads of
+all three of q, k and v before convolving any, so they are in flight together.
+Qg and Kg leave as eight adjacent channels per lane (a lane exchange from the
+FP32 MFMA layout), half the store instructions of four. With the gate
+projection fused, each warp projects all 64 rows onto its quarter of the
+head's channels: the `f_a` rows, which every warp reads, are copied into LDS
+at program start (straight from global memory when their stride is not a
+multiple of 16 elements), and each warp reads only its own `f_b` rows. The
+prepare kernel runs two programs per CU (`waves_per_eu=2`): with one, a
+program's dependent VALU chains leave each SIMD mostly idle.
 
 A state walk then carries the state across the chunks. Each warp keeps 16
 state rows in registers, W, U, Kg, Qg and Aqk stream through a two-slot LDS
