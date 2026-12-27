@@ -46,7 +46,10 @@ from tokenspeed.runtime.execution.output_layout import (  # noqa: E402
     ForwardOutputLayout,
 )
 from tokenspeed.runtime.layers.paged_attention import PagedAttention  # noqa: E402
-from tokenspeed.runtime.models import muse_spark  # noqa: E402
+from tokenspeed.runtime.models import (  # noqa: E402
+    muse_spark,
+    muse_spark_monokernel,
+)
 from tokenspeed.runtime.models.muse_spark_monokernel import (  # noqa: E402
     HIDDEN,
     MAX_ROWS,
@@ -406,6 +409,36 @@ def test_only_the_last_layers_front_takes_over_from_a_launch() -> None:
     served = MuseSparkMonokernelState.served_layers(fused, dict.fromkeys((0,)))
     assert sorted(served) == list(range(1, 61))
     assert hands_whole_rows(60, served, frozenset(), False)
+
+
+@pytest.mark.parametrize("packed", [(), (0,), (61,), (0, 61)])
+def test_the_fronts_launch_together_or_not_at_all(monkeypatch, packed) -> None:
+    """Launches one after another use the mailbox copies of even and odd
+    layers in turn, over the end of a step too. With one front alone layer
+    60 and the next step's layer 0, or layer 61 and the next step's layer 1,
+    would use the same copy."""
+    from tokenspeed_kernel.ops.model.muse_spark.monokernel import FusedDecodeLayer
+
+    def launch() -> FusedDecodeLayer:
+        return FusedDecodeLayer(
+            decode=None, weights=None, scratch_pairs=1, late_weights=None
+        )
+
+    model = torch.nn.Module()
+    model.config, model.mapping = _config(), _mapping(8, 1)
+    model.layers = torch.nn.ModuleList(_UnpackedLayer() for _ in range(62))
+    boundary = [muse_spark_monokernel.BOUNDARY_LAYER]
+    for name, make in {
+        "prepare_layer": lambda m, i: boundary if i in (0, 61) else launch(),
+        "prepare_front": lambda m, i: launch() if i in packed else None,
+        "reserve_monokernel_heap": lambda m: None,
+    }.items():
+        monkeypatch.setattr(muse_spark_monokernel, name, make)
+    enable_decode_monokernels(model)
+    fused, fronts = _launches(model)
+    order = sorted({**fused, **fronts})
+    assert sorted(fronts) == ([0, 61] if packed == (0, 61) else [])
+    assert all((a + b) % 2 for a, b in zip(order, order[1:] + order[:1]))
 
 
 def test_a_front_launch_never_leaves_a_handed_over_step_to_the_regular_code() -> None:

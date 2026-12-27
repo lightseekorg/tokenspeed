@@ -898,19 +898,25 @@ def enable_decode_monokernels(model: torch.nn.Module) -> None:
         prepared = common or prepare_layer(model, index)
         if isinstance(prepared, FusedDecodeLayer):
             layer.fused = prepared
-        elif prepared == [BOUNDARY_LAYER]:
-            layer.front = prepare_front(model, index)
-        else:
+        elif prepared != [BOUNDARY_LAYER]:
             unserved[index] = prepared
     name = type(model).__name__
     if unserved:
         raise ValueError(unserved_error(name, unserved))
+    # Both fronts or none: the launches of a step, and the first of the next
+    # one, alternate between the mailbox copies of even and odd layers. One
+    # front alone would put two launches of the same copy in a row.
+    ends = (0, len(layers) - 1)
+    fronts = [prepare_front(model, index) for index in ends]
+    if None not in fronts:
+        for index, front in zip(ends, fronts):
+            layers[index].front = front
     reserve_monokernel_heap(model)
     served = sum(layer.fused is not None for layer in layers)
-    fronts = [i for i, layer in enumerate(layers) if layer.front is not None]
     logger.info(
         f"Decode monokernel: {served} of {len(layers)} {name} layers (the first "
-        f"and the last keep the regular experts), front launches of layers {fronts}"
+        "and the last keep the regular experts), front launches of layers "
+        f"{[i for i in ends if layers[i].front is not None]}"
     )
 
 
