@@ -350,8 +350,10 @@ def rocm_small_pages() -> Iterator[None]:
     pages, not only the pinned host buffers it is for. Copies of heap tensors
     to the GPU, as in a weight load, can then hit a GPU page fault. Buffers
     allocated after the block get huge pages again. Do not allocate pinned host
-    buffers in the block: they cannot get huge pages there. No effect in a
-    process started without the tunable.
+    buffers in the block: they cannot get huge pages there. The loaders cover
+    only the checkpoint copy with it, not the post-load hooks, which can
+    allocate such buffers. No effect in a process started without the tunable
+    or with another value of it.
     """
     import torch
 
