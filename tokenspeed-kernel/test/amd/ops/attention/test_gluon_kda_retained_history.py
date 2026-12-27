@@ -1101,21 +1101,35 @@ def _force_chunk(monkeypatch):
     "case",
     [
         pytest.param(
-            dict(capacity=16, width=6, initial_length=4, accepted_rounds=(3, 6)),
-            id="six_tokens",
-        ),
-        pytest.param(
             dict(
                 capacity=16,
-                width=8,
-                initial_length=2,
-                accepted_rounds=(8,),
-                lengths=[8, 3, 8, 1],
+                width=6,
+                initial_length=4,
+                accepted_rounds=(3, 6),
                 cross_page=True,
-                null_row=True,
-                output_norm=True,
             ),
-            id="null_row_norm",
+            id="six_tokens",
+        ),
+        # A short window and a null row, at three requests (the closed form
+        # stores the output and the norm runs separately) and at four (its
+        # epilogue applies the norm). Live rows replay eight records and the
+        # null row none, so the null row's program finishes first: rows a
+        # short window stored past its tokens would land after its zeros.
+        *(
+            pytest.param(
+                dict(
+                    capacity=16,
+                    width=8,
+                    initial_length=8,
+                    accepted_rounds=(8,),
+                    lengths=lengths,
+                    null_row=True,
+                    output_norm=True,
+                    fused=fused,
+                ),
+                id=f"null_row_norm_{'fused' if fused else 'unfused'}",
+            )
+            for lengths, fused in (([8, 3, 1], False), ([8, 3, 8, 1], True))
         ),
         pytest.param(
             dict(
@@ -1136,6 +1150,7 @@ def _force_chunk(monkeypatch):
                 lengths=[4, 2, 4, 4],
                 state_dtype=torch.bfloat16,
                 output_norm=True,
+                fused=True,
             ),
             id="bf16_state",
         ),
@@ -1155,12 +1170,17 @@ def test_retained_gfx950_chunk_verify(case, monkeypatch):
     """The closed-form window matches the sequential reference to FP32
     rounding, with and without the fused output norm."""
     _force_chunk(monkeypatch)
+    case = dict(case)
+    fused = case.pop("fused", False)
     if case.get("output_norm"):
-        # The norm cases run the closed form's fused epilogue, which needs
-        # one program per head: from four requests with a projected gate.
+        # Verify fuses the norm into the closed form's epilogue once one
+        # program owns each head: from four requests with a projected gate.
         lengths = case["lengths"]
-        assert DECODE.kda_retained_verify_fuses_output_norm_gfx950(
-            len(lengths), sum(lengths), case["width"], False
+        assert (
+            DECODE.kda_retained_verify_fuses_output_norm_gfx950(
+                len(lengths), sum(lengths), case["width"], False
+            )
+            == fused
         )
     _case(
         **{
