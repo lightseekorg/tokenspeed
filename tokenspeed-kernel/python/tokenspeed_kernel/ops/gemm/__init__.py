@@ -4605,10 +4605,13 @@ def kimi3_mla_qkv_gate_projection(
 def kimi3_mla_gate_projection(
     hidden_states: torch.Tensor, weight: torch.Tensor, qkv_width: int
 ) -> torch.Tensor:
-    """The gate rows of ``kimi3_mla_qkv_gate_projection``'s split schedule alone.
+    """``weight``'s rows past ``qkv_width`` projected: the gate rows of
+    ``kimi3_mla_qkv_gate_projection``'s split schedule, alone or followed by
+    the rows packed after them (K3.1's indexer key and head-weight rows).
 
-    For callers that already hold the QKV-a rows; the gate keeps the split
-    schedule's kernel, so its bits do not change.
+    For callers that already hold the QKV-a rows. The large-M kernel, where it
+    serves, gives each output column the same bits whatever rows follow; the
+    gate alone keeps the split schedule's kernel.
     """
     gate_weight = weight[qkv_width:]
     gate = _try_gluon_largem_gfx950(hidden_states, gate_weight)

@@ -356,6 +356,30 @@ def test_largem_masks_partial_tiles(shape: tuple[int, int, int]) -> None:
     assert torch.all(backing[:, n:] == 7.0)
 
 
+def test_largem_rows_past_two_to_the_31_elements_land_in_place() -> None:
+    # A and C rows interleave in one storage, 4M elements apart: the fourth
+    # 256-row tile starts past 2**31 elements (6.1 GB in), while offsets within
+    # a tile stay under 2**31 bytes. Only the rows the GEMM reads and writes
+    # are touched.
+    m, n, k, stride = 800, 512, 512, 4_000_000
+    assert 768 * stride >= 2**31 and 255 * stride * 2 < 2**31
+    torch.manual_seed(0)
+    near_a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    storage = torch.empty(
+        ((m - 1) * stride + k + n,), device="cuda", dtype=torch.bfloat16
+    )
+    far_a = storage.as_strided((m, k), (stride, 1))
+    far_c = storage.as_strided((m, n), (stride, 1), k)
+    far_a.copy_(near_a)
+
+    launch_gluon_mm_a16w16_prefill_gfx950(far_a, b, torch.bfloat16, out=far_c)
+
+    near_c = launch_gluon_mm_a16w16_prefill_gfx950(near_a, b, torch.bfloat16)
+    assert torch.equal(far_c, near_c)
+    del storage
+
+
 def test_prefill_routes_k3_shapes_with_busy_cus() -> None:
     # qkvfab spans 25 workgroups across N. 4096 tokens launch 400 workgroups,
     # busying 78% of 256 CUs over two rounds; 3072 tokens launch 300, which
@@ -364,15 +388,29 @@ def test_prefill_routes_k3_shapes_with_busy_cus() -> None:
     assert supports_gluon_mm_a16w16_prefill_gfx950(4000, 6288, 7168)
     assert not supports_gluon_mm_a16w16_prefill_gfx950(3072, 6288, 7168)
     assert not supports_gluon_mm_a16w16_prefill_gfx950(1024, 6288, 7168)
-    # Past two rounds the long qkvfab reduction needs nearly every CU busy:
-    # 8192 tokens busy 78% over four rounds, 12288 tokens 94% over five. The
-    # short attention output reduction keeps the base rule.
-    assert not supports_gluon_mm_a16w16_prefill_gfx950(8192, 6288, 7168)
+    # K3 shapes need 70% of the CU time busy however many rounds the long
+    # reductions take: 8192 tokens busy 78% over four rounds, 7168 tokens 91%
+    # over three, 3584 tokens 68% over two.
+    assert supports_gluon_mm_a16w16_prefill_gfx950(8192, 6288, 7168)
+    assert supports_gluon_mm_a16w16_prefill_gfx950(7168, 6288, 7168)
+    assert not supports_gluon_mm_a16w16_prefill_gfx950(3584, 6288, 7168)
     assert supports_gluon_mm_a16w16_prefill_gfx950(12288, 6288, 7168)
     assert supports_gluon_mm_a16w16_prefill_gfx950(8192, 7168, 1536)
+    # The attention output at 3328 tokens: 364 workgroups, 71% over two rounds.
+    assert supports_gluon_mm_a16w16_prefill_gfx950(3328, 7168, 1536)
+    # K3.1 MLA: the packed input projection spans 15 workgroups across N and
+    # its gate-and-indexer rows 7, so 8192 tokens busy 94% and 88% of the CUs.
+    assert supports_gluon_mm_a16w16_prefill_gfx950(8192, 3808, 7168)
+    assert supports_gluon_mm_a16w16_prefill_gfx950(4096, 3808, 7168)
+    assert not supports_gluon_mm_a16w16_prefill_gfx950(2816, 3808, 7168)
+    assert supports_gluon_mm_a16w16_prefill_gfx950(8192, 1696, 7168)
+    assert not supports_gluon_mm_a16w16_prefill_gfx950(4096, 1696, 7168)
     # Unmeasured or losing shapes keep hipBLASLt at any token count.
     assert not supports_gluon_mm_a16w16_prefill_gfx950(4096, 4096, 4096)
     assert not supports_gluon_mm_a16w16_prefill_gfx950(7168, 2304, 1536)
+    # Empty operands keep it too, with no CU math on zero workgroups.
+    assert not supports_gluon_mm_a16w16_prefill_gfx950(0, 6288, 7168)
+    assert not supports_gluon_mm_a16w16_prefill_gfx950(4096, 0, 7168)
 
 
 def test_prefill_routes_qwen4_in_proj_and_qkv_with_busy_cus() -> None:
