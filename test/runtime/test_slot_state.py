@@ -45,6 +45,7 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 import torch
 
@@ -1177,3 +1178,62 @@ def test_gdn_pending_metadata_is_complete_and_snapshots_require_materialization(
     owner.records[3, 1] = 0
     with pytest.raises(RuntimeError, match="must be materialized"):
         layout.export(3, image, None, admission_id=1)
+
+
+class _V41SlotOp:
+    """Minimal forward-op stand-in exposing scheduler block-table views."""
+
+    def __init__(self, slots, windows, spans) -> None:
+        self.request_pool_indices = slots
+        self._windows = windows
+        self._spans = spans
+
+    def block_table_windows(self):
+        return self._windows
+
+    def block_table_spans(self):
+        return self._spans
+
+
+def test_deepseek_v41_slot_tables_slot_state_is_complete_and_invalidates_on_import():
+    """Verify V4.1 slot tables pass completeness and invalidate on import."""
+    from test.runtime.test_deepseek_v41_cache import R1, R2, _backend
+
+    backend = _backend("cpu", MAX_BS)
+    backend.init_incremental_slot_tables(POOL_ROWS)
+    _assert_slot_state_complete(backend, exporter=backend, slot_domains={POOL_ROWS})
+    assert backend.slot_state_bytes() == 0
+
+    op1 = _V41SlotOp(
+        slots=[3],
+        windows={
+            R1: (np.array([[10, 11, 12]], dtype=np.int32), 3),
+            R2: (np.array([[20, 21]], dtype=np.int32), 2),
+        },
+        spans={
+            R1: np.array([[0, 3]], dtype=np.int32),
+            R2: np.array([[0, 2]], dtype=np.int32),
+        },
+    )
+    st1 = backend.prepare_incremental_decode_tables(op1, [77])
+    assert st1[R1].slot_table[3, :3].tolist() == [10, 11, 12]
+    assert st1[R2].slot_table[3, :2].tolist() == [20, 21]
+
+    # Retraction restore into the same slot with the same admission_id must
+    # invalidate cached host mirrors so replaced interior pages re-upload.
+    empty_image = torch.empty((0,), dtype=torch.uint8)
+    backend.import_slot_state(3, empty_image, None, admission_id=77)
+    op2 = _V41SlotOp(
+        slots=[3],
+        windows={
+            R1: (np.array([[10, 99, 12]], dtype=np.int32), 3),
+            R2: (np.array([[20, 88]], dtype=np.int32), 2),
+        },
+        spans={
+            R1: np.array([[0, 3]], dtype=np.int32),
+            R2: np.array([[0, 2]], dtype=np.int32),
+        },
+    )
+    st2 = backend.prepare_incremental_decode_tables(op2, [77])
+    assert st2[R1].slot_table[3, :3].tolist() == [10, 99, 12]
+    assert st2[R2].slot_table[3, :2].tolist() == [20, 88]

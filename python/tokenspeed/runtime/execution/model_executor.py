@@ -3347,6 +3347,15 @@ class ModelExecutor:
                     if num_extends == 0
                     else frozenset()
                 )
+                slot_tables = (
+                    self.attn_backend.prepare_incremental_decode_tables(
+                        forward_op, admission_ids
+                    )
+                    if num_extends == 0
+                    and not self._validate_page_ids
+                    and self.draft_attn_backend in (None, self.attn_backend)
+                    else None
+                ) or None
                 # Check the per-group tables' structure and pack them once for
                 # this batch; the page IDs only under the diagnostic.
                 cache_metadata = build_managed_cache_metadata(
@@ -3359,6 +3368,7 @@ class ModelExecutor:
                     # Only an extend plans from host tables.
                     host_tables=num_extends > 0,
                     compact_group_ids=compact_group_ids,
+                    slot_tables=slot_tables,
                 )
                 block_tables = cache_metadata.tables(active_forward_op=forward_op)
                 if num_extends > 0:

@@ -3552,3 +3552,23 @@ mixed batch, the plan covers just the decode rows. The backend refreshes
 the plan and schedule storage in place for graph replay, single-row Eagle
 steps and full-width MTP updates. KVP prepares the candidate metadata for
 each tile once per forward.
+
+## Incremental slot-indexed decode page tables
+
+For append-only global decode groups (`v41.global_r1` and `v41.global_r2`),
+`DeepseekV41AttentionBackend` allocates persistent `[num_slots, max_cols]`
+int32 tables inside the CPU-backed `attention_state` memory-saver region when
+`ForwardStepRunner` initializes decode buffers. During pure decode without
+page-ID diagnostic scans, the backend compares each batch row's scheduler
+window against host mirrors keyed by `(slot, admission_id)` and checks the
+first and previously last page IDs. Steady-state decode uploads only the
+trailing page run per request (starting at `prev_pages - 1` so partial-page
+CoW splits re-sync), scatters those delta runs into the slot table on device,
+and gathers the batch rows into the persistent decode table during
+`refresh_decode_metadata`.
+
+The slot tables are purely scheduler-derived mirrors (`token_derived_slot_state`),
+so retraction images omit them. `import_slot_state` invalidates the restored
+slot's host mirror entries so the next decode step re-uploads the full page
+table for that slot, and `_publish_cache_pool` clears both device tables and
+host mirrors on a cache-pool rebind.
