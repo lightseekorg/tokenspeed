@@ -651,3 +651,25 @@ of partials rounded to BF16. The FP8 epilogue quantizes that BF16 result
 and packs its UE8M0 scales. The per-call temporary
 has one FP32 entry per split and output in the rounded row bucket.
 The different FP32 addition order can change rounding near an FP8 boundary.
+
+### Fused Blackwell MXFP8 grouped output projection
+
+On SM100/SM103 GPUs with an even SM count and sufficient opt-in shared memory,
+`deepgemm_grouped_fp8_output_projection` registers DeepGEMM's experimental
+`v41f_wv_o_proj` kernel under `("gemm", "grouped_fp8_output_projection")` for
+the DeepSeek V4.1 output geometry (`groups=8`, `rank=1024`, `width=4096`,
+`hidden=5120`). The kernel fuses `wo_a`, the per-32 UE8M0 FP8 cast, and `wo_b`
+into a single launch, avoiding the intermediate FP8 global-memory round-trip.
+
+`grouped_fp8_output_projection_eligible_rows` enables this path for every row
+count in `1..2048` (`0 < num_tokens <= 2048`), where it outperforms separate
+`wo_a + wo_b` launches. Above 2,048 rows, callers fall back to the separate
+two-kernel sequence.
+
+`v41f_wv_o_proj` compiles per 256-token `num_m_blocks` bucket and allocates a
+per-`(device, stream, num_m_blocks)` ready buffer on its first launch.
+`warmup_grouped_fp8_output_projection` runs every reachable 256-token bucket
+at startup so serving never JIT-compiles, and the wrapper allocates the ready
+buffer under `persistent_workspace_region()` so memory release leaves zero
+bytes in ordinary CUDA allocator segments. Exact-numerics (bitwise) envelopes
+retain the separate path.

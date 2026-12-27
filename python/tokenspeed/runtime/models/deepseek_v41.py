@@ -92,6 +92,7 @@ from tokenspeed_kernel.ops.gemm import (
     fp8_projection,
     grouped_bf16_projection,
     grouped_bf16_projection_quantize_fp8,
+    grouped_fp8_output_projection_eligible_rows,
     grouped_fp8_projection,
     grouped_fp8_projection_quantize_fp8,
     grouped_mxfp8_projection_quantize_fp8,
@@ -107,6 +108,7 @@ from tokenspeed_kernel.ops.gemm import (
     quantize_grouped_fp8_projection_input,
     warmup_fp8_projection,
     warmup_fp8_projections,
+    warmup_grouped_fp8_output_projection,
     warmup_grouped_mxfp8_projection,
 )
 from tokenspeed_kernel.ops.moe import (
@@ -2105,6 +2107,22 @@ class DeepseekV41Attention(nn.Module):
             self.wo_b_scales if self.wo_b_fp8 else None,
             max_tokens,
         )
+        if (
+            self._fused_output_plan is not None
+            and self.fused_wo_a_weight is not None
+            and self.fused_wo_a_scales is not None
+            and self.wo_b_fp8
+            and self.wo_b_scales is not None
+            and self.wo_b_scales.dtype == torch.int32
+        ):
+            warmup_grouped_fp8_output_projection(
+                self.fused_wo_a_weight,
+                self.fused_wo_a_scales,
+                self.wo_b.weight,
+                self.wo_b_scales,
+                max_tokens,
+                plan=self._fused_output_plan,
+            )
 
     @torch.no_grad()
     def prepare_wkv_weights_proj(self) -> None:
@@ -2245,6 +2263,23 @@ class DeepseekV41Attention(nn.Module):
                 ):
                     raise ValueError("V4.1 fused decode weights changed layout")
                 destination.copy_(source)
+        if (
+            self._fused_output_plan is None
+            and not self.canonical_decode
+            and self.wo_b_fp8
+            and self.wo_b_scales is not None
+            and self.wo_b_scales.dtype == torch.int32
+            and self.fused_wo_a_weight is not None
+            and self.fused_wo_a_scales is not None
+            and self.mapping.attn.head_tp_size == 1
+            and global_server_args_dict["numerics"] not in BITWISE_ENVELOPES
+        ):
+            try:
+                self._fused_output_plan = plan_grouped_fp8_output_projection(
+                    self.fused_wo_a_weight, self.wo_b.weight
+                )
+            except NoKernelFoundError:
+                pass
 
     def _kernel_attn_sink(self):
         if not self.attn_sink.is_cuda or self.n_kernel_heads == self.n_local_heads:
@@ -3625,6 +3660,26 @@ class DeepseekV41Attention(nn.Module):
 
     def _project_fp8(self, codes, scales, weight, weight_scales, target):
         if self.wo_b_fp8:
+            if (
+                target is None
+                and self._fused_output_plan is not None
+                and weight is self.fused_wo_a_weight
+                and codes.is_contiguous()
+                and scales.dtype == torch.int32
+                and grouped_fp8_output_projection_eligible_rows(codes.shape[0])
+                and (scales.stride(0) == 1 or codes.shape[0] == 1)
+                and scales.stride(2) >= ((codes.shape[0] + 3) // 4 * 4)
+                and scales.stride(2) % 4 == 0
+                and scales.stride(1) == scales.stride(2) * scales.shape[2]
+            ):
+                return self._fused_output_plan.kernel(
+                    codes,
+                    scales,
+                    weight,
+                    weight_scales,
+                    self.wo_b.weight,
+                    self.wo_b_scales,
+                )
             # wo_a writes wo_b's FP8 input and scales.
             codes, scales = grouped_fp8_projection_quantize_fp8(
                 codes, scales, weight, weight_scales, plan=self._wo_a_grouped_fp8_plan

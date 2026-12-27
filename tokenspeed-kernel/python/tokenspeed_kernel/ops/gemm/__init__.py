@@ -113,6 +113,8 @@ __all__ = [
     "swiglu_mm_fp8_blockscale",
     "plan_fp8_projection",
     "plan_grouped_fp8_output_projection",
+    "grouped_fp8_output_projection_eligible_rows",
+    "warmup_grouped_fp8_output_projection",
     "fp8_projection",
     "grouped_fp8_projection",
     "grouped_fp8_projection_quantize_fp8",
@@ -2530,6 +2532,76 @@ def warmup_fp8_projections(
             x, x_scales, grouped_weight, grouped_weight_scales
         )
         fp8_projection(z, z_scales, weight, weight_scales, None)
+    torch.cuda.synchronize(device)
+
+
+# The fused Blackwell output projection compiles per 256-token M bucket and
+# outperforms separate wo_a + wo_b across every row count up to 2,048.
+def grouped_fp8_output_projection_eligible_rows(num_tokens: int) -> bool:
+    """Returns whether ``num_tokens`` uses the fused output projection."""
+    return 0 < num_tokens <= 2048
+
+
+def warmup_grouped_fp8_output_projection(
+    grouped_weight: torch.Tensor,
+    grouped_weight_scales: torch.Tensor,
+    output_weight: torch.Tensor,
+    output_weight_scales: torch.Tensor,
+    max_tokens: int,
+    *,
+    plan: KernelPlan | None = None,
+) -> None:
+    """Compile the fused output projection for each reachable M bucket.
+
+    Args:
+        grouped_weight: E4M3 ``[groups, rank, input_dim]`` permuted ``wo_a``
+            codes.
+        grouped_weight_scales: Packed int32 scales for ``grouped_weight``.
+        output_weight: E4M3 ``[hidden_size, groups * rank]`` ``wo_b`` codes.
+        output_weight_scales: Packed int32 scales for ``output_weight``.
+        max_tokens: Largest token count a forward can carry.
+        plan: Optional plan from ``plan_grouped_fp8_output_projection``.
+    """
+    if max_tokens < 1 or grouped_weight_scales.dtype != torch.int32:
+        return
+    selected = (
+        plan.kernel
+        if plan is not None
+        else plan_grouped_fp8_output_projection(grouped_weight, output_weight).kernel
+    )
+    groups, _rank, input_dim = grouped_weight.shape
+    device = grouped_weight.device
+    upper = min(max_tokens, 2048)
+    bucket_rows = sorted(
+        {
+            min(m, upper)
+            for m in range(256, upper + 256, 256)
+            if grouped_fp8_output_projection_eligible_rows(min(m, upper))
+        },
+        reverse=True,
+    )
+    if not bucket_rows:
+        return
+    largest = bucket_rows[0]
+    padded = (largest + 3) // 4 * 4
+    codes = torch.zeros((largest, groups, input_dim), dtype=_fp8_dtype, device=device)
+    words = input_dim // 128
+    scale_storage = torch.full(
+        (groups * words * padded,), 0x7F7F7F7F, dtype=torch.int32, device=device
+    )
+    for tokens in bucket_rows:
+        aligned = (tokens + 3) // 4 * 4
+        x_scales = scale_storage.as_strided(
+            (tokens, groups, words), (1, words * aligned, aligned)
+        )
+        selected(
+            codes[:tokens],
+            x_scales,
+            grouped_weight,
+            grouped_weight_scales,
+            output_weight,
+            output_weight_scales,
+        )
     torch.cuda.synchronize(device)
 
 
