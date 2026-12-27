@@ -733,7 +733,9 @@ and the kernel log shows `CREATE_MKEY` and `no resources`. Back the pool with
 `PYTORCH_ALLOC_CONF=pinned_use_cuda_host_register:True,pinned_num_register_threads:8`
 ([Pinned-memory registration](scheduler-memory.md#pinned-memory-registration))
 and `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`. The host's transparent huge page
-policy must be `always` or `madvise`.
+policy must be `always` or `madvise`. The two settings act on the default Host
+L2 allocator only: leave `--kvstore-host-register-chunk-size` at 0, because a
+positive size maps the pool past both of them.
 
 Replicas read
 each other within one namespace when their configured model and draft revisions,
