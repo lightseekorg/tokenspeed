@@ -19,8 +19,9 @@
 # SOFTWARE.
 import json
 
+import nightly_eval_issue
 import pytest
-from nightly_eval_issue import report, tasks_below_limit
+from nightly_eval_issue import main, report, tasks_below_limit
 
 REPO = "lightseekorg/tokenspeed"
 RUN = f"https://github.com/{REPO}/actions/runs/5/attempts/1"
@@ -102,3 +103,33 @@ def test_first_miss_without_a_passing_run_says_none():
     report(client, REPO, "eval-a", "a" * 40, RUN)
 
     assert "passed: none" in client.issues[-1]["body"]
+
+
+def test_no_result_file_fails_the_report(tmp_path, monkeypatch):
+    monkeypatch.setattr("sys.argv", ["nightly_eval_issue.py", str(tmp_path)])
+
+    with pytest.raises(SystemExit, match="No task result"):
+        main()
+
+
+def test_issue_links_the_attempt_that_ran_the_eval(tmp_path, monkeypatch):
+    low = {"task": "eval-a", "ok": False, "eval_score_check": {"passed": False}}
+    (tmp_path / "result.json").write_text(json.dumps(low))
+    client = FakeGitHub([])
+    monkeypatch.setattr(nightly_eval_issue, "GitHubClient", lambda *args: client)
+    monkeypatch.setattr("sys.argv", ["nightly_eval_issue.py", str(tmp_path)])
+    for name, value in {
+        "GITHUB_REPOSITORY": REPO,
+        "GITHUB_SERVER_URL": "https://github.com",
+        "GITHUB_API_URL": "https://api.github.com",
+        "GITHUB_TOKEN": "unused",
+        "GITHUB_SHA": "a" * 40,
+        "GITHUB_RUN_ID": "5",
+        "GITHUB_RUN_ATTEMPT": "2",  # Only the report job ran again.
+        "RESULT_ATTEMPT": "1",
+    }.items():
+        monkeypatch.setenv(name, value)
+
+    main()
+
+    assert f"- Run: {RUN}\n" in client.issues[-1]["body"]
