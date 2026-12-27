@@ -510,6 +510,28 @@ def _check_ll_tensors(
         raise ValueError("the LL exchange does not serve these tensors")
 
 
+def _check_rank_blocks(state, input: torch.Tensor, out: torch.Tensor) -> None:
+    """Raise ValueError unless ``out`` takes ``input``'s gather rank by rank.
+
+    ``input`` must be contiguous and 16-byte aligned; ``out`` is
+    ``[ranks, *input.shape]`` of its dtype, each rank's block contiguous, the
+    blocks 16-byte aligned and apart by at least one block.
+    """
+    if (
+        input.device != state.device
+        or out.device != state.device
+        or not input.is_contiguous()
+        or input.data_ptr() % 16
+        or out.dtype != input.dtype
+        or out.shape != (state.ranks, *input.shape)
+        or not out[0].is_contiguous()
+        or out.data_ptr() % 16
+        or out.stride(0) < input.numel()
+        or out.stride(0) * out.element_size() % 16
+    ):
+        raise ValueError("the LL exchange does not serve these tensors")
+
+
 def create_ll_exchange_state(
     group: dist.ProcessGroup,
     device: torch.device,
@@ -1134,10 +1156,12 @@ if current_platform().is_nvidia:
             scores: Local FP32 or BF16 scores, [tokens, candidates].
             query: E4M3 or BF16 heads viewed as uint8 [tokens, bytes_per_token].
                 As in the float-word gather, NaN payload bits may change.
-            gathered_scores: Contiguous [ranks, tokens, candidates] output.
+            gathered_scores: [ranks, tokens, candidates] output, each rank's
+                rows contiguous and 16-byte aligned; the ranks may lie apart,
+                as a row range of a larger gather does.
             gathered_query: Contiguous uint8 [tokens, ranks, bytes_per_token] output.
         """
-        _check_ll_tensors(state, scores, gathered_scores, gather=True, floats=True)
+        _check_rank_blocks(state, scores, gathered_scores)
         _check_ll_tensors(state, query, gathered_query, gather=True, floats=True)
         if (
             query.dtype != torch.uint8
