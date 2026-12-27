@@ -166,7 +166,7 @@ Qwen3.8-Flash-Next decode batches.
   `_DECODE_CONFIGS`, or, for the buckets `_DERIVED_DECODE_BUCKETS` lists, one
   `_derived_decode_config` computes from the bucket, the weight shape and the
   CU count. A measured shape may also list finer bounds inside a bucket
-  (`48, 144, 160, 192, 288, 384`), each serving the rows from the bucket below
+  (`48, 96, 144, 160, 192, 288, 384`), each serving the rows from the bucket below
   up to it, so a few rows past a power of two do not take the next bucket's
   tiles. Each measured entry beat `torch.mm` (hipBLASLt) by at least 4%, at
   the row counts its model sends, in cold-cache sweeps at Kimi K3 TP8, Muse

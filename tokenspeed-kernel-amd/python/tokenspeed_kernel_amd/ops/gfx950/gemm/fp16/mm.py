@@ -1830,7 +1830,7 @@ DECODE_M_BUCKETS = (4, 8, 16, 32, 64, 128, 256, 512)
 # bucket below up to the smallest listed one covering them with that entry, and
 # the rest with the bucket's own. A row-tail entry is keyed by the rows its
 # tiles cover, as one more row adds a whole tile.
-DECODE_M_SUB_BUCKETS = (48, 144, 160, 192, 288, 384)
+DECODE_M_SUB_BUCKETS = (48, 96, 144, 160, 192, 288, 384)
 # A ninth config element is a row tail (TAIL_M of gluon_mm_a16w16_medium_gfx950).
 _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
     # GLM-5.3 indexer wk + weights_proj (128 + 32 rows) over the 6144 hidden
@@ -1938,12 +1938,16 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         128: (128, 64, 64, 4, 2, 4, 4, 8),
         160: (128, 64, 64, 2, 2, 5, 4, 1, 32),
     },
-    # qkvfab
+    # qkvfab. 33-48 rows (8 requests of six verify rows) take one 48-row tile
+    # (32 rows and a 16-row tail) and 65-96 rows one 96-row tile, so each
+    # streams the weight once.
     (6288, 7168): {
         4: (16, 32, 256, 2, 2, 3, 1, 1),
         8: (16, 32, 256, 2, 2, 3, 1, 1),
         32: (32, 128, 64, 2, 2, 4, 4, 1),
+        48: (32, 128, 64, 1, 4, 4, 4, 1, 16),
         64: (64, 128, 64, 4, 1, 4, 4, 1),
+        96: (64, 128, 64, 2, 2, 4, 4, 1, 32),
         128: (128, 128, 64, 2, 4, 4, 4, 8),
         144: (128, 128, 64, 1, 8, 4, 4, 1, 16),
     },
@@ -1959,12 +1963,13 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         192: (128, 32, 64, 2, 2, 4, 4, 8, 64),
         288: (128, 64, 64, 2, 2, 4, 4, 1, 32),
     },
-    # shared_dn
+    # shared_dn; also the released K3.1 DSpark drafter's o_proj at TP8.
     (7168, 768): {
         4: (16, 32, 256, 2, 2, 3, 1, 1),
         8: (16, 16, 256, 1, 4, 3, 1, 8),
         16: (16, 32, 256, 1, 4, 3, 1, 1),
         32: (32, 32, 64, 2, 2, 6, 1, 1),
+        48: (64, 32, 64, 2, 2, 6, 1, 1),
         64: (64, 32, 256, 4, 1, 3, 1, 1),
         128: (64, 64, 64, 2, 2, 4, 1, 8),
         256: (128, 64, 64, 4, 2, 4, 1, 8),
@@ -2022,12 +2027,14 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         16: (16, 32, 256, 1, 4, 3, 1, 1),
         32: (32, 32, 256, 2, 2, 3, 1, 1),
     },
-    # lat_dn; the released DSpark drafter's MLP gate/up at 8 rows.
+    # lat_dn; also the released DSpark drafter's MLP gate/up, from its 7-row
+    # block at one request up to 64 rows.
     (3584, 7168): {
-        8: (16, 16, 512, 1, 4, 2, 2, 1),
+        8: (16, 64, 128, 1, 4, 6, 4, 1),
         16: (16, 32, 256, 1, 4, 3, 2, 1),
         32: (32, 32, 256, 2, 2, 3, 2, 1),
-        64: (32, 32, 256, 2, 2, 3, 1, 8),
+        48: (32, 64, 64, 1, 4, 6, 4, 1, 16),
+        64: (32, 64, 128, 2, 2, 4, 4, 1, 32),
     },
     # K3.1 TP8 speculative-verify projections. q_b with the indexer wq_b.
     (6400, 1536): {
@@ -2042,6 +2049,22 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         128: (64, 16, 64, 4, 1, 2, 1, 8),
         256: (32, 32, 64, 2, 2, 2, 1, 1),
     },
+    # K3.1 TP8 MLA input projection [q_a | kv_a | gate | wk | weights_proj],
+    # which hipBLASLt ran before. 129-160 rows take one 160-row tile (128 rows
+    # and a 32-row tail), which beats two 96-row tiles there; 161-192 rows
+    # take the two 96-row tiles, which copy the weight non-temporally
+    # (_DECODE_NT_ROW_TILE_BUCKETS).
+    (3808, 7168): {
+        8: (16, 64, 64, 1, 4, 8, 4, 1),
+        16: (16, 64, 128, 1, 4, 6, 4, 1),
+        32: (32, 64, 64, 1, 4, 8, 4, 1),
+        48: (32, 64, 64, 1, 4, 4, 4, 1, 16),
+        64: (64, 64, 64, 4, 2, 4, 4, 1),
+        96: (64, 64, 64, 2, 2, 4, 4, 1, 32),
+        128: (128, 64, 128, 4, 1, 3, 4, 1),
+        160: (128, 64, 64, 2, 2, 4, 4, 1, 32),
+        192: (64, 64, 64, 2, 2, 4, 2, 8, 32),
+    },
     # MLA q_a with kv_a.
     (2112, 7168): {
         8: (16, 32, 256, 1, 4, 3, 7, 1),
@@ -2052,31 +2075,40 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         256: (64, 128, 64, 4, 2, 4, 4, 8),
         288: (128, 128, 64, 1, 8, 4, 7, 1, 16),
     },
-    # The released K3.1 DSpark (GQA) drafter at TP8: the MLP down projection,
+    # The released K3.1 DSpark (GQA) drafter at TP8 (48-row blocks at 8
+    # requests, up to 288 rows at 48): the MLP down projection,
     (7168, 1792): {
         8: (16, 32, 256, 1, 4, 3, 1, 1),
         16: (16, 32, 256, 1, 4, 3, 1, 1),
         32: (32, 32, 256, 2, 2, 3, 1, 1),
+        48: (64, 32, 128, 4, 1, 4, 1, 8),
     },
     # the context projection of five target taps,
     (896, 35840): {
         8: (16, 32, 512, 1, 4, 3, 7, 8),
         16: (16, 32, 512, 1, 4, 3, 7, 8),
         32: (32, 32, 256, 2, 2, 3, 7, 8),
+        48: (64, 64, 64, 4, 2, 5, 16, 8),
+        288: (64, 128, 64, 2, 2, 4, 7, 8),
     },
     # one layer's q|k|v,
     (1024, 7168): {
         8: (16, 32, 256, 1, 4, 4, 7, 1),
         16: (16, 16, 256, 1, 4, 4, 7, 1),
         32: (32, 32, 256, 2, 2, 4, 7, 1),
+        48: (64, 32, 128, 4, 2, 6, 8, 1),
         64: (64, 16, 256, 4, 1, 3, 4, 1),
+        256: (64, 64, 64, 2, 4, 8, 4, 1),
+        288: (64, 64, 64, 4, 1, 4, 4, 8),
     },
     # and every layer's k|v rows stacked for the context write.
     (1280, 7168): {
         8: (16, 16, 256, 1, 4, 3, 7, 1),
         16: (16, 16, 256, 1, 4, 3, 7, 1),
         32: (32, 32, 256, 2, 2, 3, 4, 1),
+        48: (32, 64, 64, 1, 4, 6, 8, 1, 16),
         64: (64, 32, 256, 2, 2, 3, 4, 1),
+        288: (64, 64, 64, 2, 4, 8, 2, 1),
     },
     # The preview DSpark drafter's kv_a rows, stacked for its context write.
     (2880, 7168): {
@@ -2197,8 +2229,10 @@ _DECODE_FIRST_M: dict[tuple[int, int], int] = {(13312, 2560): 193}
 # non-temporally (see _decode_weight_nt), where that measured faster than
 # cached copies on MI350X. Kimi K3 shared down at 72 and 96 rows of 64-row
 # tiles: 11.2 against 12.3-12.7 us.
+# The K3.1 MLA input projection at 161-192 rows of two 96-row tiles.
 _DECODE_NT_ROW_TILE_BUCKETS: dict[tuple[int, int], frozenset[int]] = {
     (7168, 768): frozenset({128}),
+    (3808, 7168): frozenset({192}),
 }
 
 # (N, K) -> M buckets where the config _derived_decode_config computes from
