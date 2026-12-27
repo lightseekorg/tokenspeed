@@ -810,6 +810,9 @@ def test_row_sharded_moe_inputs_feed_experts_and_tail(
         can_moe_gather_tail=lambda *args: False,
         can_reduce_moe_topk_partials=lambda shapes: False,
         can_latent_input_gather=lambda *args: False,
+        # The routed rows reduce with the shared ones only where the state takes them.
+        publish_routed=mock.Mock(return_value=None),
+        reduce_published_routed=mock.Mock(),
     )
     monkeypatch.setattr(mod, "current_platform", lambda: SimpleNamespace(is_cdna4=True))
     monkeypatch.setattr(mod, "kimi3_shared_down_projection", project_shared)
@@ -864,6 +867,12 @@ def test_row_sharded_moe_inputs_feed_experts_and_tail(
     assert route(routed_rows, full) == (weights, ids)
     assert moe.topk.call_args.args == (routed_rows, full)
     assert "out" not in moe.topk.call_args.kwargs
+    # A reducing shared partial offers the routed experts' output for publishing.
+    if deferred_taken or (row_inputs and publishes):
+        moe.iris_state.publish_routed.assert_called_once_with(routed)
+    else:
+        moe.iris_state.publish_routed.assert_not_called()
+    moe.iris_state.reduce_published_routed.assert_not_called()
     if deferred_taken:
         # The experts run inside the shared expert's context, whose record
         # joins before the tail like a published reduce.

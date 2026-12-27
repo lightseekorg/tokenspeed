@@ -89,6 +89,7 @@ def test_attention_row_vector_codegen(
         constants["WAIT_STORES"] = iris_arch_policy(ArchVersion(9, 5)).wait_stores
     if operation == "published":
         constants["TILE_ROWS"] = 256
+        constants["WIDTH"] = 7168
     signature = {}
     for name in fn.arg_names:
         if name in constants:

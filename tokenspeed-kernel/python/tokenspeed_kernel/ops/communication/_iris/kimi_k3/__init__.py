@@ -1499,6 +1499,25 @@ class K3IrisState:
         if shared_reduced is not None:
             self.sharded.join_moe_shared(shared_reduced, shared_partial)
 
+    def publish_routed(self, routed_out: torch.Tensor):
+        """Make the routed experts publish their rows into ``routed_out``.
+
+        Returns the context to run the routed experts in and the record for
+        ``reduce_published_routed``, or None, launching nothing, when the
+        overlap does not apply.
+        """
+        if self.sharded is None or not self.all_reduce.owns_outputs((routed_out,)):
+            return None
+        return self.sharded.publish_routed(routed_out)
+
+    def reduce_published_routed(self, published, shared_reduced):
+        """Reduce the published routed rows beside ``shared_reduced``'s reduction.
+
+        Returns the record that replaces ``shared_reduced`` for ``moe_tail``,
+        ``moe_tail_mix`` or ``join_moe_shared``.
+        """
+        return self.sharded.reduce_published_routed(published, shared_reduced)
+
     def take_published(self, partial: torch.Tensor):
         """The last ``project_attention`` record if it wrote ``partial``, else None."""
         if self.sharded is None:

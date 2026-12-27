@@ -3511,7 +3511,18 @@ class KimiLinearMoE(nn.Module):
                         out=shared_out,
                     )
                 )
-            with routed_stages:
+            # With the shared rows reducing on the side, the routed rows reduce
+            # there too, each owner's row tile as every rank's experts finish it.
+            routed_publish = (
+                self.iris_state.publish_routed(experts_out)
+                if shared_reduced is not None
+                and experts_out is not None
+                and not defer_topk_reduce
+                else None
+            )
+            with routed_stages, (
+                nullcontext() if routed_publish is None else routed_publish[0]
+            ):
                 routed = self._routed_experts(
                     routed_in,
                     StandardTopKOutput(topk_weights, topk_ids, None),
@@ -3520,6 +3531,10 @@ class KimiLinearMoE(nn.Module):
                     do_finalize=True,
                     out=experts_out,
                     defer_topk_reduce=defer_topk_reduce,
+                )
+            if routed_publish is not None:
+                shared_reduced = self.iris_state.reduce_published_routed(
+                    routed_publish[1], shared_reduced
                 )
         else:
             routed, shared_partial = self._replicated_moe_experts(

@@ -121,6 +121,14 @@ faster. The gathered MoE tail's finishers likewise mix the next layer's
 attention input over its snapshots and store the residual into the snapshot a
 block-write layer owes, so that layer skips its own mix.
 
+A row-sharded Kimi K3 prefill reduce-scatters the routed MoE partial beside
+the experts: where the shared expert's rows already reduce on the scatter
+stream, the experts' package prefill publishes each owner's 256-row tile as
+its top-k reduction lands it (`publishing_package_prefill_rows`), and
+`iris_k3attn_pull_scatter_published`, taking the partial's width, follows
+those tiles behind the shared reduction. It sums with
+`iris_k3moe_pull_scatter`'s FP32 tree, so the reduced rows keep their bits.
+
 ## Residual normalization and quantization
 
 `residual_rmsnorm.py` reduces BF16 rows fused with the residual add and

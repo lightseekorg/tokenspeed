@@ -21,8 +21,8 @@
 """Iris all-reduce with sharded K3 attn/MoE compute and shared result storage."""
 
 import math
-from collections.abc import Callable
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 
 import torch
@@ -502,8 +502,17 @@ def iris_k3attn_pull_scatter(
         )
 
 
+def _published_reduce_metadata(grid, kernel, args):
+    elements = args["LOCAL_ROWS"] * args["WIDTH"]
+    return {
+        "name": kernel.name,
+        "bytes": elements * (9 + int(args["HAS_RESIDUAL"])) * 2,
+        "flops32": elements * (7 + int(args["HAS_RESIDUAL"])),
+    }
+
+
 @gluon.jit(
-    launch_metadata=_reduce_metadata,
+    launch_metadata=_published_reduce_metadata,
     do_not_specialize=["LOCAL_ROWS"] + [f"TARGET_{i}" for i in range(8)],
 )
 def iris_k3attn_pull_scatter_published(
@@ -529,6 +538,7 @@ def iris_k3attn_pull_scatter_published(
     TARGET_5,
     TARGET_6,
     TARGET_7,
+    WIDTH: gl.constexpr,
     TILE_ROWS: gl.constexpr,
     BLOCK_ELEMENTS: gl.constexpr,
     NUM_PROGRAMS: gl.constexpr,
@@ -538,13 +548,16 @@ def iris_k3attn_pull_scatter_published(
 ):
     """``iris_k3attn_pull_scatter`` on each owned row tile once peers publish it.
 
-    The producers ran ``gluon_mm_a16w16_prefill_publish_rows_gfx950``: owned
+    The partial is ``[8 * LOCAL_ROWS, WIDTH]``: 7168 for the attention and
+    shared-expert projections (``gluon_mm_a16w16_prefill_publish_rows_gfx950``),
+    3584 for the routed MoE (``gluon_mxfp4_moe_stage2_reduce_publish_rows_gfx950``,
+    whose sums are ``iris_k3moe_pull_scatter``'s FP32 tree too). Owned
     ``TILE_ROWS``-row tile ``c`` (at most 8, the last possibly partial) is
     complete on every peer once ``counters[c]`` reaches ``TARGET_c`` (int32s
     that wrap). No entry barrier: the publication counts replace it.
     """
-    PARTITION_ELEMENTS = LOCAL_ROWS * 7168
-    TILE_ELEMENTS: gl.constexpr = TILE_ROWS * 7168
+    PARTITION_ELEMENTS = LOCAL_ROWS * WIDTH
+    TILE_ELEMENTS: gl.constexpr = TILE_ROWS * WIDTH
     heaps = (
         heap_base_0,
         heap_base_1,
@@ -1248,14 +1261,31 @@ def _published_tiles(max_rows: int) -> int:
     return max(1, min(8, -(-(max_rows // 8) // _LARGEM_ROW_TILE)))
 
 
+@contextmanager
+def _publishing_routed_rows(publish) -> Iterator[None]:
+    """Run the routed experts so their package prefill publishes ``publish``."""
+    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_publish import (
+        publishing_package_prefill_rows,
+        take_package_prefill_publish,
+    )
+
+    with publishing_package_prefill_rows(publish):
+        yield
+        # The reduction waits for every rank's rows, so it cannot run unpublished.
+        if take_package_prefill_publish() is not None:
+            raise RuntimeError("the routed experts did not publish their rows")
+
+
 @dataclass(frozen=True)
 class _PublishedProjection:
-    """An attention partial whose row tiles a GEMM publishes as it finishes them."""
+    """A partial whose row tiles its producer publishes as it finishes them."""
 
     out: torch.Tensor
-    # Recorded on the calling stream just before the GEMM launch.
+    # Recorded on the calling stream just before the producer launch.
     start: torch.cuda.Event
-    # Per owned row tile: every peer's published column tiles so far (int32 wrap).
+    # This rank's symmetric counters, which every peer's producer advances.
+    counters: torch.Tensor
+    # Per owned row tile: the count every peer's publications reach (int32 wrap).
     targets: tuple[int, ...]
 
 
@@ -1277,6 +1307,9 @@ class _ReducingMoeShared:
     out: torch.Tensor
     # Recorded on the side stream after the reduction.
     done: torch.cuda.Event
+    # Whether the side stream also reduces the owned routed rows (as the
+    # routed experts publish them) into the scratch.
+    routed: bool
 
 
 class IrisAllReduceShardedState:
@@ -1315,6 +1348,7 @@ class IrisAllReduceShardedState:
             + allocation_bytes((max_rows, MOE_INPUT_DATA_BYTES), torch.uint8)
             + allocation_bytes((max_rows * MOE_INPUT_SCALE_BYTES,), torch.uint8)
             + 2 * allocation_bytes((max_rows, MOE_INPUT_TOPK), torch.int32)
+            + allocation_bytes((_published_tiles(max_rows),), torch.int32)
             + allocation_bytes((_published_tiles(max_rows),), torch.int32)
             + allocation_bytes((2, max_rows // world_size, PREFILL_TOPK), torch.int16)
             + allocation_bytes((2, max_rows // world_size), torch.int32)
@@ -1373,6 +1407,12 @@ class IrisAllReduceShardedState:
         self._published_counts = [0] * 8
         self._published: _PublishedProjection | None = None
         self.scatter_stream: torch.cuda.Stream | None = None
+        # Peers' routed experts add their published row groups of each owned
+        # row tile here; the counts each tile has reached so far, as int32s.
+        self.routed_published_counters = peers.ctx.zeros(
+            (_published_tiles(max_rows),), dtype=torch.int32
+        )
+        self._routed_published_counts = [0] * 8
 
     def project_attention(
         self, activation: torch.Tensor, weight: torch.Tensor, out: torch.Tensor
@@ -1430,7 +1470,7 @@ class IrisAllReduceShardedState:
             published, shared_out, None, shared.view(local_rows, 7168), False
         )
         done.record(self.scatter_stream)
-        return _ReducingMoeShared(shared_out, done)
+        return _ReducingMoeShared(shared_out, done, False)
 
     def join_moe_shared(
         self, shared_reduced: _ReducingMoeShared | None, shared_partial: torch.Tensor
@@ -1443,6 +1483,68 @@ class IrisAllReduceShardedState:
         ):
             raise RuntimeError("the reduced shared rows are not this partial's")
         torch.cuda.current_stream(shared_partial.device).wait_event(shared_reduced.done)
+
+    def publish_routed(
+        self, routed_out: torch.Tensor
+    ) -> tuple[AbstractContextManager[None], _PublishedProjection] | None:
+        """Make the routed experts publish their rows for a reduction beside them.
+
+        ``routed_out`` is the borrowed routed producer input ``[rows, 3584]``
+        that the experts finalize into. Returns the context to run the routed
+        experts in, whose package prefill then publishes each finished owner
+        row tile, and the record to pass to ``reduce_published_routed``; or
+        None, launching nothing, unless the shapes take it. The context raises
+        if the experts did not publish.
+        """
+        rows = routed_out.shape[0] if routed_out.ndim == 2 else 0
+        if (
+            not current_platform().is_cdna4
+            or torch.cuda.is_current_stream_capturing()
+            or rows <= 0
+            or rows % 8
+            or rows > self.output.shape[0]
+            or routed_out.shape[1] != 3584
+            or routed_out.dtype != torch.bfloat16
+            or routed_out.data_ptr() != self.pull.producer.data.data_ptr()
+        ):
+            return None
+        from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_publish import (
+            RoutedRowsPublish,
+            routed_publish_counts,
+        )
+
+        for tile, count in enumerate(routed_publish_counts(rows)):
+            total = self._routed_published_counts[tile] + 8 * count
+            self._routed_published_counts[tile] = (total + (1 << 31)) % (1 << 32) - (
+                1 << 31
+            )
+        start = torch.cuda.Event()
+        start.record()
+        publish = RoutedRowsPublish(
+            self.routed_published_counters, self.heap_bases, self.rank
+        )
+        return _publishing_routed_rows(publish), _PublishedProjection(
+            routed_out,
+            start,
+            self.routed_published_counters,
+            tuple(self._routed_published_counts),
+        )
+
+    def reduce_published_routed(
+        self, published: _PublishedProjection, shared_reduced: _ReducingMoeShared
+    ) -> _ReducingMoeShared:
+        """Reduce the owned routed rows on the scatter stream as peers publish them.
+
+        Queued behind ``shared_reduced``'s reduction on the same stream; the
+        returned record covers both.
+        """
+        rows = published.out.shape[0]
+        local_rows = rows // 8
+        routed = self.pull.scratch[: local_rows * 3584].view(local_rows, 3584)
+        self._launch_published_scatter(published, published.out, None, routed, False)
+        done = torch.cuda.Event()
+        done.record(self.scatter_stream)
+        return _ReducingMoeShared(shared_reduced.out, done, True)
 
     def _publish_projection(
         self, activation: torch.Tensor, weight: torch.Tensor, out: torch.Tensor
@@ -1493,7 +1595,9 @@ class IrisAllReduceShardedState:
         for tile in range(_published_tiles(rows)):
             count = self._published_counts[tile] + per_call
             self._published_counts[tile] = (count + (1 << 31)) % (1 << 32) - (1 << 31)
-        return _PublishedProjection(out, start, tuple(self._published_counts))
+        return _PublishedProjection(
+            out, start, self.published_counters, tuple(self._published_counts)
+        )
 
     def take_published(self, partial: torch.Tensor) -> _PublishedProjection | None:
         """Hand over the last ``project_attention`` if it published ``partial``."""
@@ -1742,7 +1846,7 @@ class IrisAllReduceShardedState:
             (full[0], full[1]),
             full[3],
             full[2],
-            _ReducingMoeShared(shared_out, done),
+            _ReducingMoeShared(shared_out, done, False),
             between_package_prefill_stages(project_shared),
         )
 
@@ -1845,6 +1949,7 @@ class IrisAllReduceShardedState:
             norm_weight=norm_weight,
             eps=eps,
             shared_reduced=shared_reduced is not None,
+            routed_reduced=shared_reduced is not None and shared_reduced.routed,
         )
         iris_k3moe_push_gather[(GATHER_PROGRAMS,)](
             projected,
@@ -1998,6 +2103,7 @@ class IrisAllReduceShardedState:
             norm_weight=norm_weight,
             eps=eps,
             shared_reduced=shared_reduced is not None,
+            routed_reduced=shared_reduced is not None and shared_reduced.routed,
         )
         if next_weight is not None:
             projection = self._mix_gather_project(
@@ -2340,7 +2446,7 @@ class IrisAllReduceShardedState:
                 partial,
                 residual,
                 prefix,
-                self.published_counters,
+                published.counters,
                 *self.heap_bases,
                 RANK=self.rank,
                 LOCAL_ROWS=partial.shape[0] // 8,
@@ -2352,6 +2458,7 @@ class IrisAllReduceShardedState:
                 TARGET_5=published.targets[5],
                 TARGET_6=published.targets[6],
                 TARGET_7=published.targets[7],
+                WIDTH=partial.shape[1],
                 TILE_ROWS=_LARGEM_ROW_TILE,
                 BLOCK_ELEMENTS=2048,
                 NUM_PROGRAMS=PUBLISHED_SCATTER_PROGRAMS,
@@ -2431,10 +2538,12 @@ class IrisAllReduceShardedState:
         norm_weight: torch.Tensor | None,
         eps: float | None,
         shared_reduced: bool,
+        routed_reduced: bool,
     ) -> torch.Tensor:
         """Reduce-scatter both MoE partials, then project the owned routed rows.
 
-        With ``shared_reduced`` the scratch already holds the shared rows.
+        With ``shared_reduced`` the scratch already holds the shared rows, and
+        with ``routed_reduced`` the routed ones too.
         Returns the owned shared-expert rows, a view of the scratch.
         """
         from tokenspeed_kernel.ops.gemm import kimi3_latent_projection
@@ -2448,20 +2557,21 @@ class IrisAllReduceShardedState:
         shared = scratch[routed_elements : routed_elements + shared_elements].view(
             local_rows, 7168
         )
-        iris_k3moe_pull_scatter[(REDUCE_PROGRAMS,)](
-            self.pull.producer.data,
-            scratch,
-            self.pull.ready_flags,
-            *self.heap_bases,
-            RANK=self.rank,
-            ROWS=rows,
-            FIRST_WIDTH=3584,
-            SECOND_WIDTH=0 if shared_reduced else 7168,
-            BLOCK_ELEMENTS=2048,
-            NUM_PROGRAMS=REDUCE_PROGRAMS,
-            NUM_WARPS=4,
-            num_warps=4,
-        )
+        if not routed_reduced:
+            iris_k3moe_pull_scatter[(REDUCE_PROGRAMS,)](
+                self.pull.producer.data,
+                scratch,
+                self.pull.ready_flags,
+                *self.heap_bases,
+                RANK=self.rank,
+                ROWS=rows,
+                FIRST_WIDTH=3584,
+                SECOND_WIDTH=0 if shared_reduced else 7168,
+                BLOCK_ELEMENTS=2048,
+                NUM_PROGRAMS=REDUCE_PROGRAMS,
+                NUM_WARPS=4,
+                num_warps=4,
+            )
         normalized = (
             rmsnorm(routed, norm_weight, eps, residual=None, out=routed)
             if norm_weight is not None
