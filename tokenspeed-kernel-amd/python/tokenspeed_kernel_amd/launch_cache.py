@@ -21,10 +21,10 @@
 """Launch a compiled kernel again without re-running Triton's argument binder.
 
 ``kernel[grid](...)`` binds every argument and re-derives its specialization
-on each launch. On ROCm each tensor argument costs a Python callback
-(alignment and the buffer-op 2 GB range), about 0.8 us, so a launch with six
-tensors spends ~5 us of its ~13 us before the HIP launch. Eager prefill issues
-thousands of launches per forward, so this is host time the GPU can wait on.
+on each launch. On ROCm each tensor argument also costs a Python callback
+(alignment and the buffer-op 2 GB range), so binding takes a large share of a
+launch's host time. Eager prefill issues thousands of launches per forward, so
+this is host time the GPU can wait on.
 
 ``cached_launch`` keeps, per kernel and device, a map from a launch key to the
 compiled kernel that Triton's own ``run`` returned for it. The key holds
