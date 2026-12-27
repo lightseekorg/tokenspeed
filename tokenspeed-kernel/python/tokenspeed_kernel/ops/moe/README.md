@@ -325,9 +325,9 @@ MXFP8 x MXFP4 SiTU cubins cover the same tile configurations as SM100's. The
 SwiGLU kernels (`flashinfer_trtllm_mxfp4_moe_apply` and its FP16 variant) also
 serve SM100 through SM107, from the same SM107 build.
 
-With precomputed routes, the SiTU kernel plans the routes in the launch that
-quantizes its input to MXFP8 (`triton_mxfp8_quantize_routing`), and FlashInfer
-runs only the expert GEMMs from that routing slot
+With precomputed routes, the SiTU kernel plans the routes beside the MXFP8
+quantize of its input (`triton_mxfp8_quantize_routing`), and FlashInfer runs
+only the expert GEMMs from that routing slot
 (`trtllm_fp4_block_scale_routed_moe(routing_metadata=...)`). The slot holds
 what FlashInfer's routing kernel would write, with each expert's routes in
 token order; the expert outputs and their combination do not depend on that
@@ -342,12 +342,18 @@ keep FlashInfer's routing. FlashInfer's own slot allocator stops at top-8 and
 512 experts, so the adapter sizes the slot itself. Under PDL the launch waits
 for its predecessor first and releases the expert GEMMs only once every
 program's stores are visible, since they read the tile metadata before their
-own wait. On SM107, a Kimi K3 TP8
-expert call (896 experts, top-16, 3,584-wide latent) takes 4.2 us less at
-128 rows and 5.3 us less at 512 rows under graph replay: one 3.0 or 4.9 us
-launch replaces 8.0 or 9.6 us of quantize and routing kernels. At 1,024 and
-2,048 rows, two and four histogram passes, it takes 8.0 and 17.3 us against
-13.7 and 20.6 us.
+own wait. The plan programs come first in the launch's grid, so they run
+beside the quantize programs. Up to 16,384 routes each plan program counts all
+routes itself in 8,192-route histogram passes, two at 1,024 rows at top-16.
+Past 16,384 routes a count launch first histograms each 2,048-route slice
+once; each plan program sums those slice counts and histograms only its own
+slice's routes before its tokens. On SM107, for a Kimi K3 TP8 expert call (896
+experts, top-16, 3,584-wide latent) under graph replay, quantizing and planning
+take 3.8, 6.2 and 9.8 us at 512, 1,024 and 2,048 rows, the last with its count
+launch, against 11.0, 13.7 and 20.5 us of FlashInfer's quantize and routing
+kernels. Its quantize programs alone take 4.9 us at 2,048 rows, against 3.2 us
+for FlashInfer's standalone quantize, since they run at the register count of
+the plan they share a kernel with.
 
 The SiTU kernel also takes its MXFP8 input prequantized: E4M3 rows of the
 padded width and their linear E8M0 scale bytes, from the plan's
