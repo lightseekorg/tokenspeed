@@ -376,6 +376,12 @@ def test_loop_host_round_trip(loop_pool):
         assert (layout.buffers[buf][start : start + size] == value).all()
 
 
+def test_loop_shared_layer_has_no_index_keys(loop_pool):
+    slots = torch.tensor([64])
+    with pytest.raises(ValueError, match="layer 1 has no DSA index-K plane"):
+        loop_pool.gather_index_k_rows(1, slots, index_k_format="fp8_scaled")
+
+
 def test_loop_missing_index_key_stops_readers(loop_pool, target):
     from tokenspeed.runtime.layers.attention.backends.base import SparseTopKShare
 

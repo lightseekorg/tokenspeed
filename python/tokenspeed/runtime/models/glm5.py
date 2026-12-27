@@ -940,8 +940,6 @@ class GlmDsaSparseAttentionMixin:
         rider_ready: Callable[[], None] | None = None,
     ) -> GlmDsaDecodeTopK:
         index_k_cache = ctx.token_to_kv_pool.get_index_k_buffer(self.attn_mqa.layer_id)
-        if index_k_cache is None:
-            raise RuntimeError("GLM DSA top-k requires an index-K cache.")
         placement = ctx.attn_backend.cache_placement(self.attn_mqa)
         decode_end = decode_start + num_decode_tokens
         if indexer_output.decode_topk_inputs is None:
@@ -1558,8 +1556,6 @@ class GlmDsaSparseAttentionMixin:
         weights = indexer_output.weights[:num_prefill_tokens]
 
         index_k_cache = ctx.token_to_kv_pool.get_index_k_buffer(self.attn_mqa.layer_id)
-        if index_k_cache is None:
-            raise RuntimeError("GLM DSA top-k requires an index-K cache.")
 
         max_logits_mb = int(global_server_args_dict[_INDEXER_PREFILL_MAX_LOGITS_MB_ARG])
         max_logits_bytes = max(1, max_logits_mb) * 1024 * 1024
