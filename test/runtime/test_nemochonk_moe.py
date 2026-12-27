@@ -465,7 +465,9 @@ def test_qscale_weight_conversion_copies_the_tensor_that_waits() -> None:
         ):
             reused = tensor.clone()
             yield name, reused
-            reused.zero_()  # The stream reuses the memory.
+            # The stream reuses the memory. One is a valid scale and weight,
+            # so a missing copy fails the comparison, not a device assert.
+            reused.fill_(1)
 
     out_map = {
         name: tensor.clone()
