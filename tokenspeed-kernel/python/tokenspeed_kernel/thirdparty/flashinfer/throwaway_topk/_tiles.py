@@ -21,6 +21,7 @@
 """Kimi H32 Top-2048 query tile sizes for a power-of-two KV capacity."""
 
 MAX_QUERY_TILE = 8192
+TWO_WAVE_KEYS = 1 << 18
 
 
 def query_rows_per_tile(
@@ -35,7 +36,7 @@ def query_rows_per_tile(
         # twelve top-k sets per row for one wave, or six for each of two.
         max_rows = (256 << 20) // (8 * (12 * 2048 + 8))
         wave = 8 * min(num_sms, max_rows // 8)
-        return wave * (2 if key_capacity <= 262144 else 1)
+        return wave * (2 if key_capacity <= TWO_WAVE_KEYS else 1)
     if key_capacity >= 65536 and index_k_format == "fp8_scaled" and score_bytes == 4:
         return 1024
     return MAX_QUERY_TILE

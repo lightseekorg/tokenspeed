@@ -45,9 +45,8 @@ would exceed the history budget or the per-request workspace.
 Short batches and packed workspaces over
 1,048,576 keys keep the ordinary scorer. Each rank reuses a plan across
 layers for a given tile shape. Each launch passes the live query count.
-A partial tile rounds its input storage up to eight rows for H32 MMA,
-while the selector writes only live rows. The scorer returns
-request-relative positions with `-1` padding.
+H32 MMA consumes groups of eight query rows. Only live results reach
+the caller, as request-relative positions with `-1` padding.
 
 CuTe DSL is the default. Set `TOKENSPEED_THROWAWAY_PRIMSTS=1` to use
 PrimsTS for the following prepared shapes. Other tiles use CuTe DSL.
@@ -64,12 +63,18 @@ backends compile these stages from local sources with CuTe DSL. They do
 not require FlashInfer's experimental selective top-k implementation.
 Other operators retain their existing FlashInfer dependencies.
 
-Each launch binds the current layer's inputs. Aligned slices bind directly.
-Only the inputs need staging for partial eight-row groups or unaligned
-bounds. A short first tile uses a temporary full-size output only while
-building the plan. Each launch binds the live output view so the selector
-runs one CTA per valid row. Zero-based requests
-already have relative indices and only need their lengths updated.
+Aligned slices bind directly. For packed MXFP4 batches, the CPU mirror
+of visible lengths identifies causal runs. If a request boundary falls
+inside an eight-row group, the filter can end up scanning both histories.
+The plan aligns the runs, groups longer scans together, and scatters
+the results back in query order. It reuses a tile-sized output buffer.
+Empty padding rows never write to the caller. The original GPU bounds
+determine visibility even when the CPU lengths hide a boundary.
+
+The row map is scoped to one forward and capped at 12.5% extra rows.
+Recovery diagnostics preserve the input order for request accounting.
+Without a CPU mirror, or when first binding inside graph capture, the
+operator keeps contiguous tiles.
 
 Both MXFP4 backends share the filter bodies for loading tiles, computing
 scores and publishing candidates. CuTeDSL assigns these operations to warps
@@ -78,7 +83,8 @@ fixed at compile time.
 
 Both backends use the same sampling and storage limits. Tiles with
 at least 1,024 queries share K across eight queries and transpose K scales
-independently of the number of live queries. Through 64K keys they sample
+once per gather above 64K. Compact tiles refresh the per-row thresholds
+with the scale transpose. Through 64K keys they sample
 one key per 64 positions, at least 512, with rank sigma 4.25. Above 64K
 through 256K they sample 1,024 keys per row. Rank sigma increases from
 4.5 to 5 above 128K to limit underfilled rows. Larger capacities and
@@ -92,11 +98,14 @@ through exact recovery.
 
 MXFP4 with BF16 logits uses up to 8,192 rows through 64K keys. For longer
 contexts, a wave has one group of eight queries per SM, bounded by the
-candidate budget. A tile holds two waves through 256K keys and one wave
-above that. Startup prepares this limit in addition to smaller power-of-two
-tiles. Candidate records use four bytes through 64K and eight bytes above
-it. Their count is capped to fit a
-256 MiB arena, including row headers. FP8 with FP32 logits uses at most
+candidate budget. A tile holds two waves through 256K visible keys and one
+wave above that. For packed batches with a CPU length mirror and at least
+1,024 queries, the longest visible history sets this limit and the sample
+count. Addressing and recovery storage still cover the full packed pool.
+Startup prepares both limits and smaller power-of-two tiles.
+Candidate records use four bytes through 64K and eight bytes above it.
+Their count is capped to fit a 256 MiB arena, including row headers.
+FP8 with FP32 logits uses at most
 1,024 rows for 64K or more keys and a candidate factor of 8 for long tiles.
 The plan borrows frozen stream-local scratch when the arena fits and
 reacquires the same address before each reuse. Capture, a different stream

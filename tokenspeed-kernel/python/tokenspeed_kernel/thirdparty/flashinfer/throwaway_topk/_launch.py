@@ -169,6 +169,17 @@ class PrefillPlan:
 
     def run(self, inputs, *, live_rows: int):
         """Score the valid query rows of an MMA-aligned tile."""
+        self.run_tile(inputs, live_rows=live_rows, first_tile=True)
+
+    def run_tile(self, inputs, *, live_rows: int, first_tile: bool):
+        """Reuse transposed K scales across tiles of the same gathered keys."""
         inputs = self.bind_inputs(inputs, live_rows=live_rows)
-        for _, stage in self.stages:
+        for name, stage in self.stages:
+            # Compact K also updates per-query thresholds in its scales stage.
+            if (
+                not first_tile
+                and name == "scales"
+                and stage.launch is torch.Tensor.copy_
+            ):
+                continue
             stage.run(inputs, live_rows=live_rows)

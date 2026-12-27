@@ -28,6 +28,9 @@ from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._tiles import (
     MAX_QUERY_TILE as MAX_QUERY_TILE,
 )
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._tiles import (
+    TWO_WAVE_KEYS as TWO_WAVE_KEYS,
+)
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._tiles import (
     query_rows_per_tile,
 )
 
@@ -93,27 +96,39 @@ def warmup_kimi_prefill(
     num_sms = torch.cuda.get_device_properties(device).multi_processor_count
     for key_exp in range(MIN_KEY_ROWS.bit_length() - 1, max_keys.bit_length()):
         capacity = 1 << key_exp
-        limit = min(
-            max_tile,
-            query_tile_limit(capacity, logits_dtype, index_k_format, num_sms=num_sms),
-        )
-        for tile_exp in range(3, (limit - 1).bit_length() + 1):
-            tile = min(1 << tile_exp, limit)
-            prepare_kimi_prefill(
-                q[:tile],
-                keys[:capacity],
-                scales[:capacity],
-                weights[:tile],
-                bounds[:tile],
-                bounds[:tile],
-                out[:tile],
-                logits_dtype=logits_dtype,
-                enable_pdl=enable_pdl,
-                candidate_max_factor=serving_candidate_factor(
-                    tile, index_k_format, logits_dtype, key_capacity=capacity
+        bounds_to_warm = [None]
+        if mxfp4 and logits_dtype == torch.bfloat16 and capacity > TWO_WAVE_KEYS:
+            bounds_to_warm.append(TWO_WAVE_KEYS)
+        for max_row_keys in bounds_to_warm:
+            limit = min(
+                max_tile,
+                query_tile_limit(
+                    max_row_keys or capacity,
+                    logits_dtype,
+                    index_k_format,
+                    num_sms=num_sms,
                 ),
-                query_scales=None if query_scales is None else query_scales[:tile],
             )
+            for tile_exp in range(3, (limit - 1).bit_length() + 1):
+                tile = min(1 << tile_exp, limit)
+                if max_row_keys is not None and tile < 1024:
+                    continue
+                prepare_kimi_prefill(
+                    q[:tile],
+                    keys[:capacity],
+                    scales[:capacity],
+                    weights[:tile],
+                    bounds[:tile],
+                    bounds[:tile],
+                    out[:tile],
+                    logits_dtype=logits_dtype,
+                    max_row_keys=max_row_keys,
+                    enable_pdl=enable_pdl,
+                    candidate_max_factor=serving_candidate_factor(
+                        tile, index_k_format, logits_dtype, key_capacity=capacity
+                    ),
+                    query_scales=None if query_scales is None else query_scales[:tile],
+                )
 
 
 def select_prefill_backend(
@@ -171,6 +186,7 @@ def prepare_kimi_prefill(
     candidate_max_factor: int,
     query_scales: torch.Tensor | None = None,
     candidate_workspace=None,
+    max_row_keys: int | None = None,
 ):
     """Bind contiguous indexer tensors and return the prepared prefill operator.
 
@@ -182,6 +198,8 @@ def prepare_kimi_prefill(
     The operator writes int32 indices into out [rows, 2048] on every run.
     An optional candidate_workspace(words, device) lends frozen stream-local
     scratch. The caller must reacquire it before each reuse of the plan.
+    max_row_keys bounds the visible history for sampling in a packed batch.
+    Key addresses and recovery storage always use the full physical capacity.
     """
     from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.api import (
         ThrowawayTopK,
@@ -194,7 +212,9 @@ def prepare_kimi_prefill(
         policy.update(kv_pairing=True, shared_kv_queries=True, prepare_kv_scales=True)
         if len(keys) <= 65536:
             policy.update(samples=max(512, len(keys) // 64), sigma=4.25)
-        elif len(keys) <= 262144:
+        elif len(keys) <= TWO_WAVE_KEYS or (
+            max_row_keys is not None and max_row_keys <= TWO_WAVE_KEYS
+        ):
             # Keep a wider margin as the expected number of sampled winners falls.
             policy.update(samples=1024, sigma=4.5 if len(keys) <= 131072 else 5.0)
 

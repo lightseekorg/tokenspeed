@@ -5120,7 +5120,7 @@ def _check_kimi_throwaway_format_on_cuda(index_format):
     saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
     mxfp4 = index_format == "mxfp4"
     width = 64 if mxfp4 else 128
-    for rows, keys in (
+    cases = (
         (128, 4096),
         (257, 8192),
         (1024, 131072),
@@ -5128,7 +5128,14 @@ def _check_kimi_throwaway_format_on_cuda(index_format):
         (1024, 524288),
         (16384, 131072),
         (24576, 1048576),
-    ):
+    )
+    if mxfp4:
+        cases += ((3073, 524288),)
+    for rows, keys in cases:
+        packed = rows == 3073
+        lengths = None
+        if packed:
+            lengths = torch.arange(rows, dtype=torch.int32) % 1537 + 1
         with saver.named_region("runtime_states"):
             q = torch.zeros(
                 (rows, 32, width),
@@ -5148,6 +5155,9 @@ def _check_kimi_throwaway_format_on_cuda(index_format):
             plane[:, 64 * width :].fill_(127)
             starts = torch.arange(rows, dtype=torch.int32, device="cuda")
             ends = starts + 2048
+            if packed:
+                starts = (starts // 1537) * 131072
+                ends = starts + lengths.cuda()
             out = torch.empty((rows, 2048), dtype=torch.int32, device="cuda")
             lens = torch.empty_like(starts)
 
@@ -5159,6 +5169,7 @@ def _check_kimi_throwaway_format_on_cuda(index_format):
                 starts[:count],
                 ends[:count],
                 topk=2048,
+                candidate_lens_cpu=lengths,
                 logits_dtype=torch.bfloat16 if mxfp4 else torch.float32,
                 q_scales=None if qs is None else qs[:count],
                 index_k_format=index_format,
@@ -5178,6 +5189,10 @@ def _check_kimi_throwaway_format_on_cuda(index_format):
             )
 
         expected = torch.arange(2048, dtype=torch.int32).expand(rows, -1)
+        if packed:
+            expected = (
+                torch.where(expected < lengths[:, None], expected, -1).sort(1).values
+            )
         set_autotune_max_num_tokens(rows)
         # Grow from the warmed small tile into the long-context arena at runtime.
         with kernel_warmup(enabled=rows <= 257):
@@ -5189,7 +5204,7 @@ def _check_kimi_throwaway_format_on_cuda(index_format):
                 score(rows)
                 stream = torch.cuda.current_stream()
                 owner = current_dsa_prefill_workspaces()[(q.device, stream.cuda_stream)]
-                assert (owner.padding is None) == (rows != 257)
+                assert (owner.padding is None) == (rows != 257 and not packed)
                 assert owner.candidate_workspace.pool is pool
                 assert (
                     owner.plan._candidate_arena.data_ptr()
@@ -5231,7 +5246,10 @@ def _check_kimi_throwaway_format_on_cuda(index_format):
             torch.testing.assert_close(
                 out.cpu().sort(1).values, expected, rtol=0, atol=0
             )
-            assert (lens.cpu() == 2048).all()
+            if packed:
+                torch.testing.assert_close(lens.cpu(), lengths)
+            else:
+                assert (lens.cpu() == 2048).all()
 
 
 def _check_kimi_throwaway_prefill_on_cuda():

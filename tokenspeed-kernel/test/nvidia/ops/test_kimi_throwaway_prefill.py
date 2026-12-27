@@ -927,3 +927,97 @@ def test_kimi_fp8_prefill_reuses_scratch_across_packed_ranges(rows):
                     observed, scores.topk(2048).values, atol=2e-5, rtol=2e-6
                 )
             q.neg_()
+
+
+@pytest.mark.parametrize("primsts", ["0", "1"])
+def test_packed_mxfp4_causal_runs_rebind_keys(monkeypatch, primsts):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in {
+        (10, 0),
+        (10, 3),
+    }:
+        pytest.skip("Blackwell MXFP4 selective MQA")
+    import deep_gemm
+    from tokenspeed_kernel.ops.attention.dsa import (
+        dsa_prefill_workspaces,
+        dsa_quantize_index_query_mxfp4,
+    )
+    from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
+        _bind_mxfp4_index_queries,
+        _store_throwaway_positions,
+    )
+
+    monkeypatch.setenv("TOKENSPEED_THROWAWAY_PRIMSTS", primsts)
+    torch.manual_seed(133)
+    counts = (901, 789, 891)
+    histories = (65536, 131072, 98304)
+    rows, keys = sum(counts), sum(histories)
+    width = max(histories)
+    slots = torch.arange(keys, dtype=torch.int64, device="cuda")
+    q, qs = dsa_quantize_index_query_mxfp4(
+        torch.randn(rows, 32, 128, dtype=torch.bfloat16, device="cuda")
+    )
+    weights = torch.randn(rows, 32, device="cuda", dtype=torch.bfloat16)
+    lengths = torch.cat(
+        [
+            torch.arange(history - count + 1, history + 1, dtype=torch.int32)
+            for count, history in zip(counts, histories, strict=True)
+        ]
+    )
+    bases = torch.tensor(histories, dtype=torch.int32).cumsum(0) - torch.tensor(
+        histories
+    )
+    starts = bases.repeat_interleave(torch.tensor(counts)).int().cuda()
+    ends = starts + lengths.cuda()
+
+    def check():
+        k, ks = dsa_quantize_index_query_mxfp4(
+            torch.randn(keys, 1, 128, dtype=torch.bfloat16, device="cuda")
+        )
+        plane = torch.cat(
+            (k.reshape(-1, 64 * 64), ks.view(torch.uint8).reshape(-1, 64 * 4)), 1
+        )
+        ids, lens = dsa_prefill_topk(
+            q,
+            weights,
+            slots,
+            starts,
+            ends,
+            topk=2048,
+            q_scales=qs,
+            logits_dtype=torch.bfloat16,
+            index_k_format="mxfp4",
+            solution="flashinfer_throwaway",
+            batch_invariant=False,
+            slot_order="selection",
+            index_k_cache=plane.view(-1, 68),
+            page_size=64,
+            softmax_scale=1.0,
+            candidate_lens_cpu=lengths,
+        )
+        assert (lens == 2048).all()
+        assert ((ids >= 0) & (ids < lengths.cuda()[:, None])).all()
+        assert (ids.sort(1).values.diff(dim=1) != 0).all()
+        for begin in range(0, rows, 512):
+            span = slice(begin, begin + 512)
+            logits = deep_gemm.fp8_fp4_mqa_logits(
+                (q[span].view(torch.int8), qs[span]),
+                (k[:, 0].view(torch.int8), ks.flatten()),
+                weights[span],
+                starts[span],
+                ends[span],
+                max_seqlen_k=width,
+            )[:, :width]
+            logits.masked_fill_(
+                torch.arange(width, device="cuda")[None, :]
+                >= lengths[span].cuda()[:, None],
+                -torch.inf,
+            )
+            scores = logits.gather(1, ids[span].long()).sort(1, descending=True).values
+            torch.testing.assert_close(scores, logits.topk(2048).values, rtol=0, atol=0)
+
+    with dsa_prefill_workspaces(enabled=True):
+        check()
+        with assert_no_triton_compile(
+            _bind_mxfp4_index_queries, _store_throwaway_positions
+        ), assert_no_cute_compile():
+            check()

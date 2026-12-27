@@ -649,10 +649,15 @@ def _bind_mxfp4_index_queries(
     HEADS: tl.constexpr,
     WIDTH: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
+    row_map=None,
 ):
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
-    row = tl.program_id(0).to(tl.int64)
+    dest = tl.program_id(0).to(tl.int64)
+    row = dest
+    if row_map is not None:
+        row = tl.load(row_map + dest).to(tl.int64)
+    valid = (row >= 0) & (row < live)
     h = tl.arange(0, HEADS)
     elem = tl.arange(0, HEADS * WIDTH)
     qval = tl.load(
@@ -660,24 +665,28 @@ def _bind_mxfp4_index_queries(
         + row * qrow
         + (elem // WIDTH).to(tl.int64) * qhead
         + (elem % WIDTH).to(tl.int64) * qbyte,
-        mask=row < live,
+        mask=valid,
         other=0,
     )
-    scale = tl.load(sf + row * srow + h.to(tl.int64) * shead, mask=row < live, other=0)
-    weight = tl.load(w + row * wrow + h.to(tl.int64) * whead, mask=row < live, other=0)
-    end = tl.load(ends + tl.minimum(row, live - 1) * bstride)
-    start = tl.load(starts + row * astride, mask=row < live, other=0)
-    start = tl.where(row < live, start, end)
-    tl.store(oq + row * (HEADS * WIDTH) + elem, qval)
-    tl.store(osf + row * HEADS + h, scale)
-    tl.store(ow + row * HEADS + h, weight)
-    tl.store(oa + row, start)
-    tl.store(ob + row, end)
+    scale = tl.load(sf + row * srow + h.to(tl.int64) * shead, mask=valid, other=0)
+    weight = tl.load(w + row * wrow + h.to(tl.int64) * whead, mask=valid, other=0)
+    # A gap after row i carries ~i and inherits its exclusive end.
+    last = tl.where(row < 0, ~row, tl.minimum(row, live - 1))
+    end = tl.load(ends + last * bstride)
+    start = tl.load(starts + row * astride, mask=valid, other=0)
+    start = tl.where(valid, start, end)
+    tl.store(oq + dest * (HEADS * WIDTH) + elem, qval)
+    tl.store(osf + dest * HEADS + h, scale)
+    tl.store(ow + dest * HEADS + h, weight)
+    tl.store(oa + dest, start)
+    tl.store(ob + dest, end)
     if ENABLE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
 
 
-def bind_mxfp4_index_queries(q, sf, weights, starts, ends, *, outputs, enable_pdl):
+def bind_mxfp4_index_queries(
+    q, sf, weights, starts, ends, *, outputs, enable_pdl, row_map=None
+):
     """Fill prepared query rows, giving padded rows empty KV ranges."""
     oq, osf, ow, oa, ob = outputs
     _bind_mxfp4_index_queries[(len(oq),)](
@@ -700,6 +709,7 @@ def bind_mxfp4_index_queries(q, sf, weights, starts, ends, *, outputs, enable_pd
         HEADS=q.shape[1],
         WIDTH=q.shape[2],
         ENABLE_PDL=enable_pdl,
+        row_map=row_map,
         num_warps=4,
         **({"launch_pdl": True} if enable_pdl else {}),
     )
@@ -707,32 +717,50 @@ def bind_mxfp4_index_queries(q, sf, weights, starts, ends, *, outputs, enable_pd
 
 @triton.jit(do_not_specialize_on_alignment=["lens"])
 def _store_throwaway_positions(
-    ids, starts, ends, out, lens, TOPK: tl.constexpr, ENABLE_PDL: tl.constexpr
+    ids,
+    starts,
+    ends,
+    out,
+    lens,
+    TOPK: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
+    row_map=None,
 ):
     row = tl.program_id(0).to(tl.int64)
     offsets = row * TOPK + tl.arange(0, TOPK)
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
+    dest = row
+    if row_map is not None:
+        dest = tl.load(row_map + row).to(tl.int64)
+        if dest < 0:
+            return
     start = tl.load(starts + row)
     end = tl.load(ends + row)
     # A zero-based request already has relative positions when K3 wrote into out.
     if (start != 0) | (ids.to(tl.uint64) != out.to(tl.uint64)):
         keys = tl.load(ids + offsets)
-        tl.store(out + offsets, tl.where(keys >= 0, keys - start, -1))
-    tl.store(lens + row, tl.minimum(TOPK, tl.maximum(0, end - start)))
+        tl.store(
+            out + dest * TOPK + tl.arange(0, TOPK),
+            tl.where(keys >= 0, keys - start, -1),
+        )
+    tl.store(lens + dest, tl.minimum(TOPK, tl.maximum(0, end - start)))
     if ENABLE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
 
 
-def store_throwaway_positions(ids, starts, ends, out, lens, *, enable_pdl):
+def store_throwaway_positions(
+    ids, starts, ends, out, lens, *, enable_pdl, row_map=None
+):
     """Convert packed indices to request positions while copying only live rows."""
-    _store_throwaway_positions[(len(out),)](
+    _store_throwaway_positions[(len(ids) if row_map is not None else len(out),)](
         ids,
         starts,
         ends,
         out,
         lens,
         TOPK=out.shape[1],
+        row_map=row_map,
         ENABLE_PDL=enable_pdl,
         **({"launch_pdl": True} if enable_pdl else {}),
     )
