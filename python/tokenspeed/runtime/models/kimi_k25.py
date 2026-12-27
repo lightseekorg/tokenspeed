@@ -217,7 +217,9 @@ class KimiK25ForConditionalGeneration(torch.nn.Module):
                     name = name.replace("wo.", "attn.proj.")
                     name = name.replace("mm_projector.proj.0", "mm_projector.linear_1")
                     name = name.replace("mm_projector.proj.2", "mm_projector.linear_2")
-                    vision_weights.append((name, loaded_weight))
+                    # Kept past the language stream, which owns the tensor
+                    # only until the next one is requested.
+                    vision_weights.append((name, loaded_weight.clone()))
                 else:
                     yield name.replace("language_model.", ""), loaded_weight
 

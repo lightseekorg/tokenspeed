@@ -6770,8 +6770,12 @@ class KimiLinearForCausalLM(BaseCausalLM):
             if not is_scale and loaded_weight.dtype not in _FP8_WEIGHT_DTYPES:
                 return False  # bf16 checkpoints keep the existing fused path
             entry = fp8_fused_pending.setdefault(base, {})
-            entry[f"{leaf}.{'scale' if is_scale else 'weight'}"] = loaded_weight
+            piece = f"{leaf}.{'scale' if is_scale else 'weight'}"
+            entry[piece] = loaded_weight
             if len(entry) < 2 * len(fp8_fused_segments):
+                # The stream owns ``loaded_weight`` only until the next tensor
+                # is requested: a piece that waits is kept as a copy.
+                entry[piece] = loaded_weight.clone()
                 return True
             pieces = fp8_fused_pending.pop(base)
             # The checkpoint gate is globally head-sharded; take this
