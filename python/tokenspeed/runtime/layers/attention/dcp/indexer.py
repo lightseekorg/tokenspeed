@@ -58,6 +58,7 @@ from tokenspeed.runtime.distributed.comm_ops import (
     lends_exchange_input,
     owned_scores,
     prepare_score_gather,
+    score_gather_takes_rider,
     supports_gather_owned_topk,
 )
 from tokenspeed.runtime.layers.attention.dcp.placement import CachePlacement
@@ -824,6 +825,30 @@ def takes_owned_topm(
         )
         > 0
         and owned_scores(rows * topk * score_dtype.itemsize, group) is not None
+    )
+
+
+def owned_dsa_topk_takes_rider(
+    rows: int,
+    *,
+    topk: int,
+    group: tuple[int, ...],
+    score_dtype: torch.dtype,
+    rider_bytes: int,
+) -> bool:
+    """Whether :func:`select_owned_dsa_topk` over ``rows`` rows should carry a
+    rider of ``rider_bytes`` per row in its exchange, rather than the caller
+    gathering the rider on its own beside the scoring. Host values only, the
+    same on every rank."""
+    if len(group) <= 1 or supports_gather_owned_topk(rows, topk, group, rider_bytes):
+        return True
+    sent = (
+        _owned_topm_sent(topk)
+        if takes_owned_topm(rows, topk, group, score_dtype)
+        else topk
+    )
+    return score_gather_takes_rider(
+        rows, sent * score_dtype.itemsize, rider_bytes, group
     )
 
 
