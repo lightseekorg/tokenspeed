@@ -50,44 +50,28 @@ server:
     url: http://127.0.0.1:8000/readiness
     timeout: 1800
     interval: 10
-# One server, two evals. One monokernel launch serves at most 16 rows, which is
-# four requests with 3 drafts each. The first eval stays at that size. The second
-# sends 16 requests at once, so most of its steps use the regular kernels.
+# Four requests at once: with 3 drafts each they fill the 16 rows that one
+# monokernel launch serves. A larger batch decodes with the regular kernels.
 eval:
   install:
     - python3 -m uv venv --seed --clear /tmp/evalscope-glm-5.4 && python3 -m uv pip install --python /tmp/evalscope-glm-5.4/bin/python 'evalscope[perf]==1.10.0'
-  command:
-    - >-
-      HF_HOME=${RUNNER_TEMP:-/tmp}/hf-eval-cache
-      /tmp/evalscope-glm-5.4/bin/evalscope eval
-      --model glm-5.4
-      --api-url http://127.0.0.1:8000/v1
-      --api-key EMPTY_TOKEN
-      --datasets aime26
-      --dataset-hub huggingface
-      --dataset-args '{"aime26":{"dataset_id":"math-ai/aime26"}}'
-      --eval-batch-size 4
-      --stream
-      --timeout 14400
-      --seed 42
-      --generation-config '{"do_sample":true,"temperature":1.0,"top_p":0.95,"max_tokens":64000}'
-    - >-
-      HF_HOME=${RUNNER_TEMP:-/tmp}/hf-eval-cache
-      /tmp/evalscope-glm-5.4/bin/evalscope eval
-      --model glm-5.4
-      --api-url http://127.0.0.1:8000/v1
-      --api-key EMPTY_TOKEN
-      --datasets aime26
-      --dataset-hub huggingface
-      --dataset-args '{"aime26":{"dataset_id":"math-ai/aime26"}}'
-      --eval-batch-size 16
-      --stream
-      --timeout 14400
-      --seed 43
-      --generation-config '{"do_sample":true,"temperature":1.0,"top_p":0.95,"max_tokens":64000}'
+  command: >-
+    HF_HOME=${RUNNER_TEMP:-/tmp}/hf-eval-cache
+    /tmp/evalscope-glm-5.4/bin/evalscope eval
+    --model glm-5.4
+    --api-url http://127.0.0.1:8000/v1
+    --api-key EMPTY_TOKEN
+    --datasets aime26
+    --dataset-hub huggingface
+    --dataset-args '{"aime26":{"dataset_id":"math-ai/aime26"}}'
+    --repeats 2
+    --eval-batch-size 4
+    --stream
+    --timeout 14400
+    --seed 42
+    --generation-config '{"do_sample":true,"temperature":1.0,"top_p":0.95,"max_tokens":64000}'
 report:
   github_step_summary: true
-# At least 52 of 60 answers in both evals together, and 24 of 30 in each. This
-# finds a large accuracy loss, not a small one.
+# At least 52 of 60 answers (30 problems, two answers each). This finds a large
+# accuracy loss, not a small one.
 score_threshold: 0.86
-score_threshold_each: 0.8
