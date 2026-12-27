@@ -1004,6 +1004,12 @@ Submission is fail-closed until `TOKENSPEED_CI_GB300_SLURM_NIGHTLY_ENABLED` is
 set to `true`. This switch is independent of the per-commit workflow's enable
 variable.
 
+The `AMD MI350 Nightly Tests` workflow runs the MI350 model tests with the
+`nightly` trigger every day at 15:17 UTC and supports manual dispatch. When an
+eval on `main` ends below its `score_threshold` after its retries, the workflow
+opens an issue, or comments on the open one for that task. A crash or a failed
+install only fails the run.
+
 The two-node Kimi K3 tasks declare `slurm-gb300-4gpu`, `slurm.nodes: 2`, and
 `slurm.gpus_per_node: 4`. The runner label describes GPUs per node, while the
 Slurm topology fields describe the allocation. The NVFP4 DSpark task pairs the

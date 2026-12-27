@@ -6,8 +6,9 @@ workflow_stage: model-test
 # score gets one more server start and eval. The task fails only if both
 # attempts fail.
 retries: 1
-# By hand only: a run holds an 8-GPU MI35x runner for about 40 minutes.
+# Not on pull requests: a run holds an 8-GPU MI35x runner for about 40 minutes.
 triggers:
+  - nightly
   - manual
 runner:
   labels:

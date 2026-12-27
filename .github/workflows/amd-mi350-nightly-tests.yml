@@ -1,0 +1,98 @@
+name: AMD MI350 Nightly Tests
+
+on:
+  schedule:
+    - cron: "17 15 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: amd-mi350-nightly
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    if: github.repository == 'lightseekorg/tokenspeed'
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install scan dependency
+        run: |
+          for i in 1 2 3 4 5; do
+            python3 -m pip install pyyaml && exit 0
+            echo "pyyaml install attempt $i failed, retrying in 10s..."
+            sleep 10
+          done
+          exit 1
+
+      - name: Build nightly MI350 task matrix
+        id: matrix
+        run: |
+          matrix=$(python3 test/ci_system/pipeline.py scan \
+            --root test/ci \
+            --trigger nightly \
+            --runner-group amd-mi350 \
+            --workflow-stage model-test)
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  model-test:
+    name: ${{ matrix.name }} (${{ matrix.runner }})
+    needs: scan
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.scan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    # Fits two attempts of a 40-minute eval.
+    timeout-minutes: 120
+    steps:
+      - name: Checkout CI actions
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - name: Run task
+        uses: ./.github/actions/run-arc
+        with:
+          name: ${{ matrix.name }}
+          config: ${{ matrix.config }}
+          runner: ${{ matrix.runner }}
+          type: ${{ matrix.type }}
+          workflow-stage: ${{ matrix.workflow_stage }}
+          install-tokenspeed-mla-from-source: "0"
+          hf-token: ${{ secrets.HF_TOKEN }}
+
+  report:
+    needs: model-test
+    if: "!cancelled() && needs.model-test.result == 'failure' && github.ref == 'refs/heads/main'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout reporter
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: test/ci_system
+          persist-credentials: false
+
+      - name: Download task results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: pr-test-*-${{ github.run_id }}-${{ github.run_attempt }}
+          path: results
+
+      - name: Report evals below their limit
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 test/ci_system/nightly_eval_issue.py results
