@@ -1196,19 +1196,21 @@ def test_virtual_slots_to_local_slot_count():
 
     geometry = dict(rows_per_page=128, virtual_block_count=40, degree=4, rank=1)
 
-    def run(count):
+    def run(count, first):
         # Null and foreign blocks, a block past the capacity, and -1 holes.
-        slots = torch.randint(-1, 41 * 128, (count,), dtype=torch.int32)
-        want = placement.virtual_slots_to_local(slots, **geometry)
-        got = placement.virtual_slots_to_local(slots.to(DEVICE), **geometry)
+        slots = torch.randint(-1, 41 * 128, (first + count,), dtype=torch.int32)
+        want = placement.virtual_slots_to_local(slots[first:], **geometry)
+        got = placement.virtual_slots_to_local(slots.to(DEVICE)[first:], **geometry)
         for value, expected in zip(got, want, strict=True):
             torch.testing.assert_close(value.cpu(), expected, rtol=0, atol=0)
 
-    # The count is unspecialized: one count warms 1 and multiples of 16 too.
-    run(33)
+    # The count and the slice's offset are unspecialized: one aligned count
+    # warms 1, multiples of 16 and every offset too.
+    run(33, first=0)
     with assert_no_triton_compile(placement._translate_virtual_slots):
         for count in (1, 7, 16, 255, 256, 257, 4096, 70001):
-            run(count)
+            for first in range(4):
+                run(count, first)
 
 
 def test_mhc_mixes_split_count():

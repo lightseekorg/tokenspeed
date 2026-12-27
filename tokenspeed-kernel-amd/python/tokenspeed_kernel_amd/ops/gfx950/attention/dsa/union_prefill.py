@@ -182,6 +182,8 @@ def _rehash(slot, probe, TABLE_BITS: gl.constexpr):
 @gluon.jit(
     launch_metadata=_union_build_launch_metadata,
     do_not_specialize=("num_rows",),
+    # Row slices of a forward's lengths start at any offset.
+    do_not_specialize_on_alignment=("topk_lens",),
 )
 def gluon_dsa_prefill_union_build_gfx950(
     topk_slots,

@@ -32,7 +32,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from utils import is_cdna4
+from utils import assert_no_triton_compile, is_cdna4
 
 if not is_cdna4():
     pytest.skip(
@@ -51,6 +51,7 @@ from tokenspeed_kernel.ops.kvcache.triton_cache_placement import (  # isort: ski
 )
 from tokenspeed_kernel_amd._triton import gl, gluon  # isort: skip
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.topk_gather_merge import (  # isort: skip
+    gluon_dsa_topk_gather_merge_gfx950,
     mailbox_words,
     rider_capacity,
     topk_gather_merge_row,
@@ -358,10 +359,10 @@ def _ranks_worker(rank: int, port: int) -> None:
     merge = IrisTopkGatherMerge(peers, max_rows, RIDER_CAPACITY)
     peers.finish_prepare()
 
-    def merged(tables, positions, scores, requests, riders=None):
+    def merged(tables, positions, scores, requests, riders=None, first=0):
         rows = scores.shape[1]
         out = torch.full((rows, TOPK), 7, device=device, dtype=torch.int32)
-        lens = torch.full((rows,), 7, device=device, dtype=torch.int32)
+        lens = torch.full((first + rows,), 7, device=device, dtype=torch.int32)[first:]
         gathered = None if riders is None else torch.zeros_like(riders)
         merge.select(
             scores[rank].contiguous(),
@@ -402,6 +403,16 @@ def _ranks_worker(rank: int, port: int) -> None:
     assert merge.serves(max_rows, TOPK, RIDER_CAPACITY)
     assert not merge.serves(max_rows + 1, TOPK, 0) and not merge.serves(1, 1024, 0)
     assert not merge.serves(1, TOPK, RIDER_CAPACITY + 4)
+
+    # A mixed batch's counts start at its first decode row: every offset
+    # shares the binary the aligned counts above compiled.
+    inputs = _candidates(48, 6, "uniform", seed=48)
+    expected = _owned_shares(*inputs)[rank]
+    with assert_no_triton_compile(gluon_dsa_topk_gather_merge_gfx950):
+        for first in (1, 2, 3):
+            assert_same(merged(*inputs, first=first), expected)
+    torch.cuda.synchronize()
+    dist.barrier()
 
     # Back to back, as consecutive DSA layers: a slow rank's peers run ahead
     # by one call at most, into the other mailbox stage.
