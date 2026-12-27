@@ -74,7 +74,12 @@ class TestEagle3D2TDevice:
         # class -- which consumes the remaining (here empty) list and needs a
         # real module tree -- is stubbed out.
         model = object.__new__(Eagle3DeepseekV2ForCausalLM)
-        with mock.patch.object(DeepseekV3ForCausalLM, "load_weights"):
+        # The stub drains the stream, as the base class does.
+        with mock.patch.object(
+            DeepseekV3ForCausalLM,
+            "load_weights",
+            side_effect=lambda weights: list(weights),
+        ):
             Eagle3DeepseekV2ForCausalLM.load_weights(
                 model, [("d2t", self.D2T.to("cuda"))]
             )
