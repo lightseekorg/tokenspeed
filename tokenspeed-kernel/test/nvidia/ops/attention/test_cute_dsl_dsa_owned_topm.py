@@ -21,7 +21,7 @@
 """Check the owned selection from every rank's best scores against the owned
 selection from all of them.
 
-Every rank sends its best quarter of its candidate scores
+Every rank sends its best quarter or half of its candidate scores
 (``dsa_send_owned_topm``); ``dsa_select_owned_topm`` must give each rank the
 slots and counts ``dsa_select_owned_candidates`` gives from every rank's full
 scores, bit for bit: with skewed rows whose best scores cannot vouch for one
@@ -125,10 +125,12 @@ def _tables(rows: int, seed: int):
     return positions, table, row_requests.int()
 
 
-def _gather_best(scores: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _gather_best(
+    scores: torch.Tensor, sent: int = _SENT
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Every rank's best scores, rank-major, and every rank's score address."""
     degree, rows, _ = scores.shape
-    best = torch.empty((degree, rows, _SENT), device="cuda", dtype=torch.float32)
+    best = torch.empty((degree, rows, sent), device="cuda", dtype=torch.float32)
     for rank_scores, rank_best in zip(scores, best, strict=True):
         dsa_send_owned_topm(rank_scores, ranks=degree, out=rank_best, solution=None)
     peers = torch.tensor(
@@ -171,6 +173,7 @@ def _assert_each_rank_matches(scores, best, peers, positions, table, requests):
         torch.testing.assert_close(got[1], want[1], atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("sent", [_SENT, _TOPK // 2])
 @pytest.mark.parametrize("degree", [2, 4, 8])
 @pytest.mark.parametrize(
     "case",
@@ -187,11 +190,11 @@ def _assert_each_rank_matches(scores, best, peers, positions, table, requests):
         "nan, zeros and inf",
     ],
 )
-def test_best_scores_select_each_ranks_share_bit_for_bit(degree, case):
+def test_best_scores_select_each_ranks_share_bit_for_bit(degree, case, sent):
     rows = 48
     scores = _scores(case, degree, rows, seed=sum(map(ord, case)) + degree)
     positions, table, requests = _tables(rows, seed=degree)
-    best, peers = _gather_best(scores)
+    best, peers = _gather_best(scores, sent)
     _assert_each_rank_matches(scores, best, peers, positions, table, requests)
 
 

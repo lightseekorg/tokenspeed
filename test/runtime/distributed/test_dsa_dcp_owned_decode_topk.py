@@ -39,9 +39,10 @@ and the rider change in place, must select what the eager merge selects
 for the new batch and gather the new riders. All of it holds again on CDNA4
 with the score gather pulling its input from an Iris pull exchange, and with
 the scores merged by the Iris gather-merge, the rider riding it, at bs 16.
-On NVIDIA with an owned-score region, bs 64 (256 rows) gathers only each
-rank's best scores and reads the ranks they cannot vouch for in place, with
-the same selection, rider and replays.
+On NVIDIA with an owned-score region, bs 64 (256 rows) at four ranks
+gathers only each rank's best scores and reads the ranks they cannot vouch
+for in place, with the same selection, rider and replays; at two ranks those
+best scores would be the whole top-k, so every score is gathered.
 A logits budget that tiles the rows, the last tile one verify window, selects
 and gathers the same.
 """
@@ -362,7 +363,10 @@ def _worker(
             rows = bs * _Q_LEN
             # The best-scores leaves take FP32 scores only.
             assert takes_owned_topm(rows, _TOPK, group, logits_dtype) == (
-                owned_topm and bs == 64 and logits_dtype == torch.float32
+                owned_topm
+                and bs == 64
+                and logits_dtype == torch.float32
+                and degree > 2
             )
             # Seeded, so a failure reproduces; rank 0's draw is broadcast.
             torch.manual_seed(6900 + 1000 * degree + 13 * bs)
