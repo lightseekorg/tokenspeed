@@ -164,3 +164,23 @@ Without `entry` it only adds and normalizes, for the first pass.
 Every step rounds to BF16 as the separate tensor ops do, so the results have the same bits.
 It returns the blend twice, because a layer may update its residual in place while the next pass still needs its entry.
 AMD GPUs run one Triton launch, whose row sum follows `layernorm`'s `rmsnorm`; other devices run the separate ops.
+
+## mHC stream mean
+
+`mhc_stream_mean` averages the parallel mHC residual streams `[rows, streams,
+hidden_size]` in FP32 and rounds back to the input dtype. For four-stream BF16
+residuals with contiguous hidden rows on NVIDIA and AMD GPUs,
+`triton_mhc_stream_mean` replaces PyTorch's generic reduction kernel with one
+unrolled four-load Triton pass (`(v0 + v1 + v2 + v3) * 0.25` in FP32, matching
+`residual.mean(dim=1)` bit-for-bit).
+
+Row and stream offsets are computed in `int64` before adding tile offsets. Row
+count stays a runtime argument while pointers and strides keep Triton's
+16-alignment specialization for vectorized loads and stores, compiling a single
+specialization across varying batch sizes and 16-aligned strided views. On
+GB300 at `hidden_size = 5120`, the Triton launch takes 10.1&nbsp;microseconds
+versus 22.8&nbsp;microseconds at 1,152 rows and 465.6&nbsp;microseconds versus
+1,329&nbsp;microseconds at 65,536 rows. Other dtypes, other stream counts, and
+views with a non-unit hidden stride select `torch_mhc_stream_mean` on GPUs and
+NPUs, while tensors on any other device are averaged with `residual.mean(dim=1)`
+without going through kernel selection.
