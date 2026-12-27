@@ -361,7 +361,14 @@ def _finite_choice(choice):
 
 
 @gluon.jit
-def topk_stage(mb, task, bias, STAGE: gl.constexpr):
+def topk_stage(
+    mb,
+    task,
+    bias,
+    STAGE: gl.constexpr,
+    topk_ids_out=None,
+    topk_weights_out=None,
+):
     """The top-8 of row ``task``'s summed logits (``bias``: FP32 ``[256]``)."""
     mb.stamp(STAGE, trace.START)
     mb = mb.row(task)
@@ -432,9 +439,17 @@ def topk_stage(mb, task, bias, STAGE: gl.constexpr):
     )
     ids, picked, total = res[0], res[1], res[3]
     first = slot < TOP_K
-    # The experts stages read only the ids: publish them first.
-    puts.put(mb, "route", slot, ids, mask=first)
     weight = picked / gl.where(total == 0.0, 1.0, total)
     mb.stamp(STAGE, trace.COMPUTED)
-    puts.put(mb, "route", TOP_K + slot, weight.to(gl.int32, bitcast=True), mask=first)
+    if topk_ids_out is not None:
+        # Front-only launch: write top-k ids and weights directly for the
+        # external BF16 expert kernels and tail launch (one wave writes).
+        gl.store(topk_ids_out + task * TOP_K + slot, ids, mask=first)
+        gl.store(topk_weights_out + task * TOP_K + slot, weight, mask=first)
+    else:
+        # The experts stages read only the ids: publish them first.
+        puts.put(mb, "route", slot, ids, mask=first)
+        puts.put(
+            mb, "route", TOP_K + slot, weight.to(gl.int32, bitcast=True), mask=first
+        )
     mb.stamp(STAGE, trace.END)

@@ -112,6 +112,62 @@ def _prepare(
     )
 
 
+def prepare_muse_spark_front(
+    *, tensors: dict[str, Any], max_rows: int, solution: str | None = None
+) -> FusedDecodeLayer | None:
+    """Pack one TP8 rank's Muse Spark boundary layer (L0 / L61) for its fused
+    front launch."""
+    return _prepare("muse_spark_front", max_rows, solution, tensors=tensors)
+
+
+def muse_spark_front_decode(
+    layer: FusedDecodeLayer,
+    *,
+    h: torch.Tensor,
+    a: torch.Tensor,
+    pooled_out: torch.Tensor,
+    topk_ids_out: torch.Tensor,
+    topk_weights_out: torch.Tensor,
+    h_mid_out: torch.Tensor,
+    seq_len: torch.Tensor,
+    slot: torch.Tensor,
+    page_table: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    cos_sin: torch.Tensor,
+    scratch: torch.Tensor,
+    step: torch.Tensor,
+    peer_bases: torch.Tensor,
+    layer_index: int,
+    chain: int,
+    proj_in: torch.Tensor | None,
+    compile_only: bool,
+) -> None:
+    """Run one TP8 rank's fused front launch for a Muse Spark boundary layer."""
+    layer.decode(
+        weights=layer.weights,
+        h=h,
+        a=a,
+        pooled_out=pooled_out,
+        topk_ids_out=topk_ids_out,
+        topk_weights_out=topk_weights_out,
+        h_mid_out=h_mid_out,
+        seq_len=seq_len,
+        slot=slot,
+        page_table=page_table,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        cos_sin=cos_sin,
+        scratch=scratch,
+        step=step,
+        peer_bases=peer_bases,
+        layer_index=layer_index,
+        chain=chain,
+        proj_in=proj_in,
+        compile_only=compile_only,
+    )
+
+
 def prepare_muse_spark_layer(
     *, tensors: dict[str, Any], max_rows: int, solution: str | None = None
 ) -> FusedDecodeLayer | None:

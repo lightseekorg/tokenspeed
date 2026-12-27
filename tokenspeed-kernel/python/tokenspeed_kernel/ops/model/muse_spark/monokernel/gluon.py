@@ -36,6 +36,9 @@ try:
     )
     from tokenspeed_kernel_amd.ops.gfx950.monokernel import stuck as _stuck
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (
+        front as _muse_spark_front,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (
         layer as _muse_spark_layer,
     )
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (
@@ -79,6 +82,104 @@ if _muse_spark_layer is not None:
     # The rows of a launch: one request's decode or verify (up to 8 rows), or
     # two requests' (up to 16), a compile-time row count.
     _MUSE_TRAITS = {"rows": frozenset(range(1, _muse_spark_layer.MAX_ROWS + 1))}
+
+    @register_kernel(
+        "monokernel",
+        "muse_spark_front_prepare",
+        name="gluon_muse_spark_front_prepare_gfx950",
+        solution="gluon",
+        capability=_MUSE_GFX950,
+        signatures=format_signatures("h", "dense", {torch.bfloat16}),
+        priority=Priority.SPECIALIZED,
+        traits=_MUSE_TRAITS,
+    )
+    def gluon_muse_spark_front_prepare_gfx950(
+        *, tensors: dict[str, Any], max_rows: int
+    ) -> tuple[Any, int, None]:
+        weights = _muse_spark_weights.pack_front(**tensors)
+        scratch_pairs = max(
+            _muse_spark_front.front_plan(
+                full=weights.full,
+                rows=rows,
+                chain=rows,
+                own_qkvg=True,
+            ).scratch_pairs
+            for rows in range(1, max_rows + 1)
+        )
+        return weights, scratch_pairs, None
+
+    @register_kernel(
+        "monokernel",
+        "muse_spark_front_decode",
+        name="gluon_muse_spark_front_gfx950",
+        solution="gluon",
+        capability=_MUSE_GFX950,
+        signatures=format_signatures("h", "dense", {torch.bfloat16}),
+        priority=Priority.SPECIALIZED,
+        traits=_MUSE_TRAITS,
+    )
+    def gluon_muse_spark_front_gfx950(
+        *,
+        weights: Any,
+        h: torch.Tensor,
+        a: torch.Tensor,
+        pooled_out: torch.Tensor,
+        topk_ids_out: torch.Tensor,
+        topk_weights_out: torch.Tensor,
+        h_mid_out: torch.Tensor,
+        seq_len: torch.Tensor,
+        slot: torch.Tensor,
+        page_table: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        cos_sin: torch.Tensor,
+        scratch: torch.Tensor,
+        step: torch.Tensor,
+        peer_bases: torch.Tensor,
+        layer_index: int,
+        chain: int,
+        proj_in: torch.Tensor | None,
+        compile_only: bool,
+    ) -> None:
+        attn_ops = (
+            weights.qkvg,
+            a,
+            seq_len,
+            slot,
+            page_table,
+            k_cache,
+            v_cache,
+            cos_sin,
+            weights.o,
+            h,
+            weights.alpha1,
+            weights.beta1,
+            weights.pre_gain,
+        )
+        table_stride = 0 if page_table.ndim == 1 else page_table.stride(0)
+        _muse_spark_front.launch_gluon_muse_spark_front_gfx950(
+            scratch=scratch,
+            step=step,
+            layer=layer_index,
+            peer_bases=peer_bases,
+            attn_ops=attn_ops,
+            table_stride=table_stride,
+            router_w=weights.router,
+            router_bias=weights.router_bias,
+            w_pool=weights.pool,
+            pre_exp_gain=weights.pre_exp_gain,
+            pooled_out=pooled_out,
+            topk_ids_out=topk_ids_out,
+            topk_weights_out=topk_weights_out,
+            h_mid_out=h_mid_out,
+            proj_in=proj_in,
+            full=weights.full,
+            rows=h.shape[0],
+            chain=chain,
+            rank=weights.rank,
+            own_qkvg=proj_in is None,
+            compile_only=compile_only,
+        )
 
     @register_kernel(
         "monokernel",
