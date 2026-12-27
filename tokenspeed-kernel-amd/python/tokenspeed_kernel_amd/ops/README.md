@@ -4209,6 +4209,59 @@ zero and writes them out. Device-scope atomics are performed at the memory
 side, so the arrival needs no acquire/release: an `acq_rel` arrival would
 write back and invalidate L2 in every program.
 
+### DSpark one-launch Markov walk
+
+`tokenspeed_kernel.ops.communication.iris.iris_markov_walk` runs every greedy
+step of a vocab-sharded DSpark Markov walk in one launch,
+`gluon_draft_markov_walk_gfx950`, which exchanges each step's keys with the
+head's group itself. The DSpark drafter prepares it on the head's TP group
+(`prepare_iris_markov_walk`) and takes it for the rows it fits; larger batches
+keep one step launch and one word MAX a step.
+
+#### Contract
+
+- Inputs: BF16 `[S, B, V]` base logits of the `S` steps (any step and row
+  stride, unit column stride), the int32/int64 `[B]` anchors, the Markov
+  table, projection rows and shard start of the step kernel, and int32/int64
+  `[B, S + 1]` tokens: the anchors (negative padding ids as 0), then each
+  step's draw, bit for bit the step kernel's keys reduced with MAX over the
+  group and decoded.
+- At most 16 rows, a Markov rank of 128, 256 or 512 and at most one program
+  per compute unit (one per 128 shard columns); groups of 1 to 8 ranks.
+- State: an int64 `[2, R, 16, 2]` board and an int32 step count on the
+  group's Iris heap, and uint64 slots (two banks of 16 rows by the programs)
+  that start and end each launch at zero. Board pairs carry the step count as
+  a tag, so no launch clears them; every rank makes the same calls in one
+  stream order.
+- Rows, steps, strides, the shard start and the wait bound are runtime
+  arguments. The DSpark drafter bounds the waits by
+  `in_kernel_wait_timeout_ns`, which ends before the process group's
+  timeout. A wait for a program or a peer past the bound stores to the null
+  page, as the other bounded Iris waits of the Kimi K3 path do. The ROCm
+  runtime then aborts the rank's process with `Memory access fault by GPU
+  node-N ... on address (nil)` in its log, or, with GPU core dumps off, the
+  rank's next runtime call raises an illegal memory access
+  (`hipErrorIllegalAddress`). Either way a stalled or missing peer stops the
+  server instead of hanging it, and no step's tokens are handed out.
+
+#### Algorithm
+
+Every program must be resident at once: each keeps its 128 projection rows in
+registers for the whole walk (128 VGPRs a lane at rank 512; 249 in all, one
+workgroup a compute unit), so 160 programs take a 20480-column shard. Its four
+waves split the columns, each over the whole rank, and combine the rank's
+partial sums in the step kernel's cross-wave order, so the bias matches it
+bit for bit. A step posts each program's row keys plus one (zero is "not
+yet") to its slot with a device-scope store; program 0 polls every program's
+slots, a wave per four rows, stores the rows' best on every rank's board as
+two tagged 32-bit halves, and re-arms the bank with write-through zeros, which
+land before the next step's posts into it since banks alternate by step.
+Every program polls its own board for every rank's pairs of the step, takes
+the MAX through LDS and gathers the drawn tokens' embedding rows for the next
+step. On one MI355X (a one-rank board) a walk took 33 us at 1 and 2 rows x 6
+steps and 42 us at 16 rows x 4 steps, against 63 us, 65 us and 59 us for the
+step loop; a step costs about 3.5 us in the launch at one row.
+
 ## MoE
 
 ### Packed FP8 routed experts on gfx950
