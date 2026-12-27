@@ -69,7 +69,9 @@ def split_route_projections(
         raise ValueError("the packed projection must be a contiguous FP32 [rows, N]")
     rows, width = packed.shape
     logits = packed.new_empty((rows, experts))
-    latent = torch.empty((rows, width - experts), dtype=latent_dtype, device=packed.device)
+    latent = torch.empty(
+        (rows, width - experts), dtype=latent_dtype, device=packed.device
+    )
     if rows:
         _route_split_kernel[(rows, triton.cdiv(width, _BLOCK))](
             packed,

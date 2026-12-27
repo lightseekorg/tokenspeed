@@ -40,7 +40,10 @@ ROUTED_N = 3584
 
 def _packed_weights() -> tuple[torch.Tensor, torch.Tensor]:
     torch.manual_seed(11)
-    packed = torch.randn(ROUTER_N + ROUTED_N, HIDDEN, dtype=torch.bfloat16, device="cuda") * 0.02
+    packed = (
+        torch.randn(ROUTER_N + ROUTED_N, HIDDEN, dtype=torch.bfloat16, device="cuda")
+        * 0.02
+    )
     return packed.narrow(0, 0, ROUTER_N), packed.narrow(0, ROUTER_N, ROUTED_N)
 
 
@@ -54,7 +57,10 @@ def _serves(tokens: int) -> bool:
 
 def test_packed_view_covers_two_consecutive_projections() -> None:
     router, routed = _packed_weights()
-    assert packed_projection_weight_view(router, routed).shape == (ROUTER_N + ROUTED_N, HIDDEN)
+    assert packed_projection_weight_view(router, routed).shape == (
+        ROUTER_N + ROUTED_N,
+        HIDDEN,
+    )
     assert packed_projection_weight_view(routed, router) is None
     assert packed_projection_weight_view(router, routed.clone()) is None
 
@@ -115,7 +121,15 @@ def test_split_compiles_once_across_row_counts() -> None:
     )
 
     for rows in (16, 17):
-        split_route_projections(torch.randn(rows, ROUTER_N + ROUTED_N, device="cuda"), ROUTER_N, torch.bfloat16)
+        split_route_projections(
+            torch.randn(rows, ROUTER_N + ROUTED_N, device="cuda"),
+            ROUTER_N,
+            torch.bfloat16,
+        )
     with assert_no_triton_compile(_route_split_kernel):
         for rows in (1, 33, 96, 255, 1024):
-            split_route_projections(torch.randn(rows, ROUTER_N + ROUTED_N, device="cuda"), ROUTER_N, torch.bfloat16)
+            split_route_projections(
+                torch.randn(rows, ROUTER_N + ROUTED_N, device="cuda"),
+                ROUTER_N,
+                torch.bfloat16,
+            )

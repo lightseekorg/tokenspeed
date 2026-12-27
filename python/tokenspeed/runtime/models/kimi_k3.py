@@ -3119,7 +3119,7 @@ class KimiLinearMoE(nn.Module):
         )
 
     def _route_projection_pack(self, mapping: Mapping) -> torch.Tensor | None:
-        """Back the router and routed-down weights with one tensor where only they share rows, else None.
+        """Pack the router and routed-down rows where only they share a GEMM, else None.
 
         Under attention DP with TP the shared experts project the replica's
         rows and the router and routed latent this rank's slice, so only those

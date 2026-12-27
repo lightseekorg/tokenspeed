@@ -1141,7 +1141,8 @@ def _projection(rows: int, narrowed: bool = False) -> SimpleNamespace:
 
 
 @pytest.mark.parametrize(
-    "attn_tp_size, narrowed, packs", [(4, False, True), (4, True, False), (1, False, False)]
+    "attn_tp_size, narrowed, packs",
+    [(4, False, True), (4, True, False), (1, False, False)],
 )
 def test_only_a_replicated_latent_under_attention_tp_packs_with_the_router(
     attn_tp_size: int, narrowed: bool, packs: bool
@@ -1157,8 +1158,12 @@ def test_only_a_replicated_latent_under_attention_tp_packs_with_the_router(
     packed = KimiLinearMoE._route_projection_pack(layer, mapping)
 
     assert (packed is not None) is packs
-    assert (packed_projection_weight_view(gate.weight, routed.weight) is not None) is packs
-    assert torch.equal(gate.weight, weights[0]) and torch.equal(routed.weight, weights[1])
+    assert (
+        packed_projection_weight_view(gate.weight, routed.weight) is not None
+    ) is packs
+    assert torch.equal(gate.weight, weights[0]) and torch.equal(
+        routed.weight, weights[1]
+    )
 
 
 def test_repacking_after_a_live_update_keeps_the_route_pack_storage() -> None:

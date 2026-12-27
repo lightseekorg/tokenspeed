@@ -1119,7 +1119,7 @@ paths.
 other rows than the router, as under attention DP with TP: the shared experts
 project the replica's rows, the router and the routed latent this rank's slice.
 The router and routed weights are consecutive rows of one tensor (packed at
-load), and `torch_mm_latent_route_input` (NVIDIA) projects them with one FP32-out
+construction), and `torch_mm_latent_route_input` (NVIDIA) projects them with one FP32-out
 cuBLAS GEMM, then one Triton pass (`_triton/route_split.py`) writes the
 contiguous FP32 logits and rounds the latent once. It serves past
 `BF16_GEMM_MAX_M` rows, where the router and the latent leave their own small-M

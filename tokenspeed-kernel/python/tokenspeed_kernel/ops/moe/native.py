@@ -27,7 +27,11 @@ from typing import Literal
 import torch
 import torch.nn.functional as F
 from packaging import version
-from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement, current_platform
+from tokenspeed_kernel.platform import (
+    ArchVersion,
+    CapabilityRequirement,
+    current_platform,
+)
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import (
     dense_tensor_format,
@@ -286,6 +290,8 @@ if _MM_OUT_DTYPE and current_platform().is_nvidia:
         experts = router_weight.shape[0]
         weight = packed_projection_weight_view(router_weight, routed_weight)
         if weight is None:
-            raise ValueError("the router and routed weights must be consecutive rows of one tensor")
+            raise ValueError(
+                "the router and routed weights must be consecutive rows of one tensor"
+            )
         out = torch.mm(hidden_states, weight.t(), out_dtype=torch.float32)
         return split_route_projections(out, experts, hidden_states.dtype)

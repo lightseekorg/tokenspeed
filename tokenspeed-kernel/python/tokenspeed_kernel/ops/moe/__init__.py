@@ -750,7 +750,7 @@ def try_latent_moe_route_projections(
     router_weight: torch.Tensor,
     routed_weight: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Project the router logits and the routed latent of one activation in one pass, or return None without projecting.
+    """Project the router logits and routed latent in one pass, or return None.
 
     For callers whose shared experts read other rows than the router, so the
     shared gate/up cannot join the packed GEMM (attention DP with TP). The two
