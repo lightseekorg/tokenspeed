@@ -655,7 +655,8 @@ TEST(AdmissionPlanner, RepeatedPlansReturnIndependentDecisionsWithoutChangingThe
     std::vector<BlockTable> request(1);
     const PrefixProbe prefix = coordinator.Prober().ProbePrefix({});
     const std::vector<GroupDemand> demands{{.table = &request[0], .extent = DenseGrowth{4}}};
-    const AdmissionPlanner planner{coordinator.Store(), demands, std::nullopt, std::nullopt, prefix, {}, {}, nullptr};
+    const AdmissionPlanner planner{
+        coordinator.Store(), coordinator.History(), demands, std::nullopt, std::nullopt, prefix, {}, {}, nullptr};
     const DeviceEvictionPlanner evictions{coordinator.Store(), coordinator.Evictor().GdsRanker(), CheckpointAging{},
                                           /*evicts_segments=*/false};
     std::pmr::monotonic_buffer_resource first_resource;
@@ -665,7 +666,8 @@ TEST(AdmissionPlanner, RepeatedPlansReturnIndependentDecisionsWithoutChangingThe
     // must protect them here and release that constraint on the next call.
     const PrefixProbe hits = coordinator.Prober().ProbePrefix(hashes);
     ASSERT_EQ(hits.device.num_common_tokens, 8);
-    const AdmissionPlanner matched{coordinator.Store(), demands, std::nullopt, std::nullopt, hits, {}, {}, nullptr};
+    const AdmissionPlanner matched{
+        coordinator.Store(), coordinator.History(), demands, std::nullopt, std::nullopt, hits, {}, {}, nullptr};
     std::pmr::monotonic_buffer_resource matched_resource;
     EXPECT_FALSE(matched.Plan(evictions, &matched_resource).decisions);
     auto second = planner.Plan(evictions, &second_resource).decisions;

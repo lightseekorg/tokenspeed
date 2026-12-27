@@ -134,7 +134,7 @@ std::vector<GroupDemand> CacheCoordinator::prepareAdmission(const PrefixProbe& p
         _assert(demands[i].table != nullptr, "group demand requires a block table");
         _assert(GroupIsState(i) == std::holds_alternative<StateStep>(demands[i].extent),
                 "a State group takes a StateStep; a token-spanned group a dense or sparse extent");
-        demands[i].table->CountActiveParentsIn(&store_.ActiveParentGauge());
+        demands[i].table->CountActiveParentsIn(&store_.ActiveParentGaugeForGroup(i));
     }
     store_.ValidateProgress(progress);
     validateCopyInBlocks(progress, copy_in_blocks);
@@ -169,6 +169,13 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
     // Host tail is loaded into.
     const std::int32_t device_tail_tokens = plan.prefix.device.tail ? plan.prefix.device.tail->tail_tokens : 0;
     const std::int32_t host_tail_tokens = plan.prefix.host.tail ? plan.prefix.host.tail->tail_tokens : 0;
+    std::vector<std::uint8_t> group_has_device_tail;
+    if (plan.prefix.device.tail) {
+        group_has_device_tail.resize(store_.Groups().size(), 0);
+        for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
+            group_has_device_tail[i] = !plan.prefix.device.tail->group_keys[i].empty() ? 1 : 0;
+        }
+    }
     const std::int32_t admitted_tokens =
         std::max(plan.prefix.device.num_common_tokens, plan.prefix.host.num_common_tokens);
     const std::int32_t kv_tokens = std::max(plan.prefix.device.kv_tokens, plan.prefix.host.kv_tokens);
@@ -193,7 +200,7 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
         if (GroupIsState(i)) {
             continue;  // a State hit is installed below, as slot 0
         }
-        if (acquired_prefix.device.num_common_tokens > 0) {
+        if (!acquired_prefix.device.per_group[i].blocks.empty()) {
             store_.Groups()[i].Allocator().ClaimHitBlocks(*demands[i].table,
                                                           std::move(acquired_prefix.device.per_group[i]));
         }
@@ -245,7 +252,7 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
     const auto privatize_slot = [&](std::size_t i, BlockTable& table, std::int32_t slot,
                                     std::int32_t available_tokens) {
         GroupAllocator& allocator = store_.Groups()[i].Allocator();
-        const CacheBlockRef replaced = allocator.SwapInFreshBlock(store_.DevicePool(), table, slot, available_tokens,
+        const CacheBlockRef replaced = allocator.SwapInFreshBlock(store_.PrimaryPool(i), table, slot, available_tokens,
                                                                   /*destination=*/std::nullopt);
         const std::int32_t destination = allocator.ResolveCacheBlockId(*table.Blocks()[static_cast<std::size_t>(slot)]);
         if (replaced) {
@@ -308,7 +315,7 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
         }
         if (progress.num_computed_tokens) {
             store_.Groups()[i].Allocator().ReclaimExpired(
-                store_.DevicePool(), table,
+                store_.PrimaryPool(i), table,
                 store_.Geometry()[i].ExpiredBlockEndAt(store_.Groups()[i].Spec(), *progress.num_computed_tokens));
         }
     }
@@ -333,12 +340,28 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
     // empty records go, and an earlier call left none.
     evictor_.DropEmptySegments();
 
+    // Evict planned HostPool victims for host-primary groups.
+    if (!plan.eviction.host_victims.empty()) [[unlikely]] {
+        const BlockPool* host_pool = store_.HostPool();
+        _assert(host_pool != nullptr, "planned Host victims require a Host pool");
+        for (const VictimSet& set : plan.eviction.host_victims) {
+            for (const VictimSet::Member& member : set.members) {
+                if (store_.Groups()[member.group_id].Index().Contains(*host_pool, member.location)) {
+                    FatalCheck(evictor_.EvictHostCachedBlock(member.group_id, member.location,
+                                                             &CacheEvictor::HostEvictionStats::lru),
+                               "a planned Host victim became pinned");
+                }
+            }
+        }
+    }
+
     for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
         // A group's bucket-exact blocks (a hitter's tail copies, the Host
         // extension, the copy-in blocks reserved below) are acquired before
         // its dense growth, which is what the planner's fit assumes.
         const GroupDemand& demand = demands[i];
         BlockTable& table = *demand.table;
+        BlockPool& primary_pool = store_.PrimaryPool(i);
         // An owner that keeps writing past its published prompt end moves off
         // every block it just registered into the copy-in block it holds for
         // the slot, in that block's bucket: a published block is never
@@ -365,9 +388,11 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
         }
         // A first admission's table ends in the tail's blocks: shared full
         // pages, then this request's own copies.
-        if (!GroupIsState(i) && device_tail_tokens > 0 && table.NumBlocks() > 0) {
-            const TailSlots slots =
-                tailSlots(store_.Geometry()[i], store_.PrefixGranularity(), acquired_prefix.device.num_common_tokens);
+        if (!GroupIsState(i) && device_tail_tokens > 0 && !group_has_device_tail.empty() &&
+            group_has_device_tail[i] != 0 && table.NumBlocks() > 0) {
+            const std::int32_t tail_boundary =
+                store_.IsHostPrimary(i) ? admitted_tokens : acquired_prefix.device.num_common_tokens;
+            const TailSlots slots = tailSlots(store_.Geometry()[i], store_.PrefixGranularity(), tail_boundary);
             _assert(slots.past_end == table.NumBlocks(), "the Device tail's blocks end the claimed table");
             // A sliding group's tail blocks below its window stay holes.
             const std::int32_t first =
@@ -424,7 +449,8 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
             }
             continue;
         }
-        if (!acquired_prefix.host.per_group.empty() && !acquired_prefix.host.per_group[i].blocks.empty()) {
+        if (!store_.IsHostPrimary(i) && !acquired_prefix.host.per_group.empty() &&
+            !acquired_prefix.host.per_group[i].blocks.empty()) {
             const std::int32_t available = host_tail_tokens > 0
                                                ? tailSlots(store_.Geometry()[i], store_.PrefixGranularity(),
                                                            acquired_prefix.host.num_common_tokens)
@@ -442,13 +468,13 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
         if (copy_in_point) {
             const CacheStore::BlockRange slots = store_.CopyInSlots(i, copy_in_point->tokens);
             result.copy_in_blocks[i].resize(static_cast<std::size_t>(slots.past_end - slots.first));
-            paired = acquireCopyIns(store_.DevicePool(), store_.Groups()[i].Id(), store_.Groups()[i].Allocator(),
+            paired = acquireCopyIns(primary_pool, store_.Groups()[i].Id(), store_.Groups()[i].Allocator(),
                                     *demand.table, plan.copy_ins[i], slots.first, result.copy_in_blocks[i]);
         }
         const std::int32_t first_new_block = demand.table->NumBlocks();
         const bool acquired = store_.Groups()[i].Allocator().Acquire(
-            store_.DevicePool(), *demand.table, store_.Geometry()[i].PlanAcquire(*demand.table, demand),
-            paired.first_slot, std::move(paired.blocks));
+            primary_pool, *demand.table, store_.Geometry()[i].PlanAcquire(*demand.table, demand), paired.first_slot,
+            std::move(paired.blocks));
         FatalCheck(acquired, "admission plan no longer fits the block pool");
         // Only a dense table's slots are block-aligned to the prompt the way
         // landed_whole assumes.
@@ -491,9 +517,9 @@ std::optional<AdmissionResult> CacheCoordinator::restore(const RetractionImage& 
     _assert(image.tables.size() == store_.Groups().size(), "image/groups size mismatch");
     _assert(request_access_epoch > 0 && request_access_epoch <= history_.LatestAccessEpoch(),
             "request access epoch was not issued by this coordinator");
-    for (const GroupDemand& demand : demands) {
-        _assert(demand.table != nullptr, "group demand requires a block table");
-        demand.table->CountActiveParentsIn(&store_.ActiveParentGauge());
+    for (std::size_t i = 0; i < demands.size(); ++i) {
+        _assert(demands[i].table != nullptr, "group demand requires a block table");
+        demands[i].table->CountActiveParentsIn(&store_.ActiveParentGaugeForGroup(i));
     }
     // The rebuilt slots among the copy-in slots, each in its imaged block's
     // bucket: the partial page at the image's frontier, which the restore
@@ -549,6 +575,19 @@ std::optional<AdmissionResult> CacheCoordinator::restore(const RetractionImage& 
             shapes[i].rebuilt_copy_ins = rebuilt_copy_ins(i);
             for (const ImageSlot& slot : shape.slots) {
                 _assert(static_cast<bool>(slot.block), "image slot lost its block");
+                if (store_.IsHostPrimary(i)) {
+                    // Immutable or private Host-primary slots stay pinned in HostPool
+                    // across retraction (zero-copy). A published partial tail block
+                    // that the resumed request keeps writing needs one private Host
+                    // block (copy-on-write via pages_to_copy) so the published block
+                    // stays immutable.
+                    if (writableImageSlot(i, shape, slot.slot_index) &&
+                        store_.Groups()[i].Index().Contains(slot.block)) {
+                        ++shapes[i]
+                              .blocks_by_bucket[static_cast<std::size_t>(allocator.BucketOf(slot.block->Location()))];
+                    }
+                    continue;
+                }
                 const CacheBlockRef canonical = claim && claimable(i, shape, slot)
                                                     ? store_.Groups()[i].Index().Find(store_.DevicePool(), slot.key)
                                                     : CacheBlockRef{};
@@ -560,8 +599,7 @@ std::optional<AdmissionResult> CacheCoordinator::restore(const RetractionImage& 
             }
         }
         last_admission_shortfall_ = {};
-        candidate = planAdmission(store_, evictor_.GdsRanker(), history_.CheckpointAgingFor(CacheTier::kDevice),
-                                  prober_.ProbePrefix({}), demands,
+        candidate = planAdmission(store_, evictor_.GdsRanker(), history_, prober_.ProbePrefix({}), demands,
                                   /*num_computed_tokens=*/std::nullopt,
                                   copy_in_point ? std::optional<std::int32_t>{copy_in_point->tokens} : std::nullopt,
                                   shapes, planned_claim_locations, write_back_evictions_, &last_admission_shortfall_);
@@ -581,6 +619,12 @@ std::optional<AdmissionResult> CacheCoordinator::restore(const RetractionImage& 
         claimed[i].resize(shape.slots.size());
         for (std::size_t j = 0; j < shape.slots.size(); ++j) {
             const ImageSlot& slot = shape.slots[j];
+            if (store_.IsHostPrimary(i)) {
+                if (!writableImageSlot(i, shape, slot.slot_index) || !store_.Groups()[i].Index().Contains(slot.block)) {
+                    claimed[i][j] = slot.block;
+                }
+                continue;
+            }
             if (!claim_cached_slots || !claimable(i, shape, slot) ||
                 !store_.Groups()[i].Index().Find(store_.DevicePool(), slot.key)) {
                 continue;
@@ -613,6 +657,19 @@ std::optional<AdmissionResult> CacheCoordinator::restore(const RetractionImage& 
     // A set whose every block was dropped records nothing: this restore's
     // empty records go, and an earlier call left none.
     evictor_.DropEmptySegments();
+    if (!candidate->eviction.host_victims.empty()) {
+        const BlockPool* host_pool = store_.HostPool();
+        _assert(host_pool != nullptr, "planned Host restore victims require a Host pool");
+        for (const VictimSet& set : candidate->eviction.host_victims) {
+            for (const VictimSet::Member& member : set.members) {
+                if (store_.Groups()[member.group_id].Index().Contains(*host_pool, member.location)) {
+                    FatalCheck(evictor_.EvictHostCachedBlock(member.group_id, member.location,
+                                                             &CacheEvictor::HostEvictionStats::lru),
+                               "a planned Host restore victim became pinned");
+                }
+            }
+        }
+    }
 
     AdmissionResult result{
         .access_epoch = request_access_epoch,
@@ -624,32 +681,43 @@ std::optional<AdmissionResult> CacheCoordinator::restore(const RetractionImage& 
         GroupAllocator& allocator = store_.Groups()[i].Allocator();
         BlockTable& table = *demands[i].table;
         const ImageTable& shape = image.tables[i];
-        FatalCheck(allocator.AcquireShape(store_.DevicePool(), table, shape, std::move(claimed[i])),
+        BlockPool& primary_pool = store_.PrimaryPool(i);
+        FatalCheck(allocator.AcquireShape(primary_pool, table, shape, std::move(claimed[i])),
                    "restore plan no longer fits the block pool");
-        for (const ImageSlot& slot : shape.slots) {
-            const CacheBlockRef& destination = table.Blocks()[static_cast<std::size_t>(slot.slot_index)];
-            if (slot.InHostCache() && store_.Groups()[i].Index().Contains(destination)) {
-                continue;  // claimed: already the published Device block, nothing to copy
+        if (store_.IsHostPrimary(i)) {
+            for (const ImageSlot& slot : shape.slots) {
+                const CacheBlockRef& destination = table.Blocks()[static_cast<std::size_t>(slot.slot_index)];
+                if (destination != slot.block) {
+                    result.pages_to_copy[i].emplace_back(allocator.ResolveCacheBlockId(*slot.block),
+                                                         allocator.ResolveCacheBlockId(*destination));
+                }
             }
-            // The writable slot's row is unkeyed: its destination is the
-            // request's private copy and must not be republished at the ACK.
-            const bool republish = claimable(i, shape, slot);
-            BlockTransfer transfer{
-                .group_id = store_.Groups()[i].Id(),
-                .source = slot.block,
-                .destination = destination,
-                .key = republish ? slot.key : CacheKey{},
-                .logical_block_index = slot.logical_block_index,
-                .boundary_kind = slot.boundary_kind,
-            };
-            // A published slot comes back from Host L2 (and is re-published at
-            // the ACK); a private slot from the snapshot pool. Neither is
-            // listed in new_page_ids: the copy fills the whole block, as a
-            // Host hit's load-back does.
-            if (slot.InHostCache()) {
-                result.load_pairs.push_back(std::move(transfer));
-            } else {
-                result.snapshot_pairs.push_back(std::move(transfer));
+        } else {
+            for (const ImageSlot& slot : shape.slots) {
+                const CacheBlockRef& destination = table.Blocks()[static_cast<std::size_t>(slot.slot_index)];
+                if (slot.InHostCache() && store_.Groups()[i].Index().Contains(destination)) {
+                    continue;  // claimed: already the published Device block, nothing to copy
+                }
+                // The writable slot's row is unkeyed: its destination is the
+                // request's private copy and must not be republished at the ACK.
+                const bool republish = claimable(i, shape, slot);
+                BlockTransfer transfer{
+                    .group_id = store_.Groups()[i].Id(),
+                    .source = slot.block,
+                    .destination = destination,
+                    .key = republish ? slot.key : CacheKey{},
+                    .logical_block_index = slot.logical_block_index,
+                    .boundary_kind = slot.boundary_kind,
+                };
+                // A published slot comes back from Host L2 (and is re-published at
+                // the ACK); a private slot from the snapshot pool. Neither is
+                // listed in new_page_ids: the copy fills the whole block, as a
+                // Host hit's load-back does.
+                if (slot.InHostCache()) {
+                    result.load_pairs.push_back(std::move(transfer));
+                } else {
+                    result.snapshot_pairs.push_back(std::move(transfer));
+                }
             }
         }
         if (GroupIsState(i)) {
@@ -661,13 +729,13 @@ std::optional<AdmissionResult> CacheCoordinator::restore(const RetractionImage& 
         if (copy_in_point) {
             const CacheStore::BlockRange slots = store_.CopyInSlots(i, copy_in_point->tokens);
             result.copy_in_blocks[i].resize(static_cast<std::size_t>(slots.past_end - slots.first));
-            paired = acquireCopyIns(store_.DevicePool(), store_.Groups()[i].Id(), allocator, table,
-                                    candidate->copy_ins[i], slots.first, result.copy_in_blocks[i]);
+            paired = acquireCopyIns(primary_pool, store_.Groups()[i].Id(), allocator, table, candidate->copy_ins[i],
+                                    slots.first, result.copy_in_blocks[i]);
         }
         // Only the reserve appended beyond the imaged shape is fresh, unfilled
-        // Device memory for the plan to zero.
+        // memory for the plan to zero.
         const std::int32_t first_new_block = table.NumBlocks();
-        FatalCheck(allocator.Acquire(store_.DevicePool(), table, store_.Geometry()[i].PlanAcquire(table, demands[i]),
+        FatalCheck(allocator.Acquire(primary_pool, table, store_.Geometry()[i].PlanAcquire(table, demands[i]),
                                      paired.first_slot, std::move(paired.blocks)),
                    "restore plan no longer fits the block pool");
         const std::span<const CacheBlockRef> blocks = table.Blocks();

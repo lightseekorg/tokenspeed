@@ -41,6 +41,8 @@ struct GdsEvictionCommit {
 
 struct PlannedEviction {
     std::vector<VictimSet> victims;
+    // HostPool victims planned when host-primary groups need capacity in HostPool.
+    std::vector<VictimSet> host_victims;
     std::unique_ptr<GdsEvictionCommit> gds;
 };
 

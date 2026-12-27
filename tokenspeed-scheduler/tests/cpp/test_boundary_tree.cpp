@@ -1017,5 +1017,29 @@ TEST(BoundaryTreeTest, GdsSubtreeFieldsMatchBruteForceOracleAcrossAllTransitions
     EXPECT_EQ(tree.FirstDiskOrphan(), nullptr);
 }
 
+TEST(BoundaryTreeTest, ZeroDeviceClosedBlocksNeverExtendDevicePrefixButKeepGapDetection) {
+    // All prefix-closed groups are Host-primary: closed_blocks_per_page is 0,
+    // while has_prefix_closed_groups stays true so missing closed entries on
+    // every tier are still detected as a gap.
+    BoundaryTree::Config config = TreeConfig(/*closed_blocks_per_page=*/0, /*queue_dead_candidates=*/true);
+    BoundaryTree tree{config, /*checkpoints=*/nullptr};
+    const std::vector<std::string> pages{"page0", "page1"};
+    BoundaryTree::Hold publication = Publish(tree, pages, 0, std::nullopt);
+    BoundaryTree::Hold page0_host = tree.HoldEntry(ContentHash{"page0"}, kHostKv);
+    BoundaryTree::Hold page1_host = tree.HoldEntry(ContentHash{"page1"}, kHostKv);
+    BoundaryTree::Hold page1_ckpt = tree.HoldEntry(ContentHash{"page1"}, kDeviceCheckpoint);
+    publication.reset();
+
+    EXPECT_FALSE(tree.DeviceKvPageExtendsPrefix(NodeOf(tree, "page0")));
+    EXPECT_FALSE(tree.DeviceKvPageExtendsPrefix(NodeOf(tree, "page1")));
+    EXPECT_FALSE(tree.HasHostKvDuplicateCandidate());
+    EXPECT_FALSE(tree.HasDeadOrGapNodes());
+
+    // Dropping page0's last Host closed entry leaves a gap under page1.
+    page0_host.reset();
+    EXPECT_TRUE(tree.HasDeadOrGapNodes());
+    EXPECT_EQ(tree.PopDeadCandidate(), std::optional<ContentHash>{"page0"});
+}
+
 }  // namespace
 }  // namespace tokenspeed::test

@@ -24,1597 +24,625 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <memory_resource>
-#include <optional>
+#include <map>
+#include <numeric>
 #include <random>
-#include <span>
 #include <stdexcept>
 #include <string>
-#include <tuple>
-#include <utility>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
-#include "cache/coordinator/admission_planner.h"
-#include "cache/coordinator/device_eviction_planner.h"
-#include "cache/coordinator/parent_fit_eviction.h"
-#include "cache/prefix/prefix_hasher.h"
-#include "cache/prefix/segmented_location_index.h"
+#include "cache/coordinator/cache_coordinator.h"
+#include "cache/coordinator/clean_host_copies.h"
+#include "cache/core/block_pool.h"
+#include "cache/core/block_table.h"
+#include "cache/tier/disk_manager.h"
+#include "cache/tier/transfer_manager.h"
 #include "cache_test_access.h"
 #include "integration_test_helper.h"
 #include "scheduler/capacity_model.h"
+#include "scheduler_invariants_oracle.h"
 
 namespace tokenspeed::test {
 namespace {
 
 constexpr std::uint32_t kHostGroup = 0;
-constexpr std::uint32_t kFirstStateGroup = 1;
-constexpr std::uint32_t kIndexGroup = 8;
-constexpr std::uint32_t kSwaGroup = 9;
-constexpr std::int64_t kLiteHistoryBytesPerPage = 6 * 147456;
+constexpr std::uint32_t kStateGroup = 1;
+constexpr std::uint32_t kDeviceFullGroup = 2;
 
-SchedulerConfig MixedConfig(std::int32_t l1_mapped_host_blocks, Role role = Role::kFused) {
+CacheGroupSpec HostFullSpec(std::int32_t grain) {
+    return CacheGroupSpec{.attn_kind = AttnKind::kFull,
+                          .cache_blocks_per_lcm_block = 1,
+                          .block_granularity = grain,
+                          .primary_tier = CacheTier::kHost};
+}
+
+CacheGroupSpec DeviceFullSpec(std::int32_t grain, std::int32_t packing = 1) {
+    return CacheGroupSpec{
+        .attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = packing, .block_granularity = grain};
+}
+
+CacheGroupSpec StateSpec() {
+    return CacheGroupSpec{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0};
+}
+
+CacheGroupConfig HostGroupCfg(std::string id, std::int32_t grain, std::int32_t total_pages) {
+    return CacheGroupConfig{.group_id = std::move(id),
+                            .block_granularity = grain,
+                            .total_pages = total_pages,
+                            .attn_kind = AttnKind::kFull,
+                            .transfer_policy = CacheTransferPolicy::FullSuffix,
+                            .primary_tier = CacheTier::kHost};
+}
+
+CacheGroupConfig DeviceFullGroupCfg(std::string id, std::int32_t grain, std::int32_t total_pages,
+                                    std::int32_t packing = 1) {
+    return CacheGroupConfig{.group_id = std::move(id),
+                            .block_granularity = grain,
+                            .total_pages = total_pages,
+                            .cache_blocks_per_lcm_block = packing,
+                            .attn_kind = AttnKind::kFull,
+                            .transfer_policy = CacheTransferPolicy::FullSuffix,
+                            .primary_tier = CacheTier::kDevice};
+}
+
+CacheGroupConfig StateGroupCfg(std::string id, std::int32_t total_pages, std::int32_t ckpt_grain = 1) {
+    return CacheGroupConfig{.group_id = std::move(id),
+                            .block_granularity = 0,
+                            .total_pages = total_pages,
+                            .cache_blocks_per_lcm_block = 1,
+                            .attn_kind = AttnKind::kState,
+                            .transfer_policy = CacheTransferPolicy::LatestSnapshot,
+                            .checkpoint_granularity = ckpt_grain,
+                            .primary_tier = CacheTier::kDevice};
+}
+
+CacheKey KeyOf(std::uint32_t group_id, std::string_view hash) {
+    return CacheKey{.group_id = group_id, .content_hash = ContentHash{hash}, .page_offset = 0};
+}
+
+CacheCoordinator MakeTestCoordinator(std::span<const CacheGroupSpec> specs, std::int32_t prefix_granularity,
+                                     BlockPool& device_pool, BlockPool* host_pool, bool write_back = false,
+                                     bool host_l2 = false, BlockPool* snapshot_pool = nullptr,
+                                     BlockPool* disk_pool = nullptr, bool stream_to_host = false) {
+    return MakeCoordinator(specs, prefix_granularity, device_pool, /*enable_l3_storage=*/false, host_pool, disk_pool,
+                           snapshot_pool, stream_to_host, write_back, /*checkpoint_retention_requests=*/0,
+                           /*checkpoint_retention_leaf_distance=*/0, /*use_pinned_entry_bound=*/true, host_l2);
+}
+
+void PublishPrompt(CacheCoordinator& coordinator, const std::vector<std::string>& hashes, std::int32_t num_tokens,
+                   std::uint64_t epoch, bool publish_state) {
+    std::vector<BlockTable> tables(static_cast<std::size_t>(coordinator.NumGroups()));
+    auto admitted = AdmitForTest(coordinator, tables, coordinator.Prober().ProbePrefix(hashes),
+                                 GroupDemand{.extent = DenseGrowth{.num_tokens = num_tokens}}, RequestProgress{},
+                                 StateStep{.kind = StateStep::Kind::kRotate}, {}, std::nullopt);
+    ASSERT_TRUE(admitted.has_value());
+    CacheCompletedBlocksForTest(coordinator, tables, hashes, epoch, /*first_new_prefix_page=*/0, num_tokens,
+                                CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/false, publish_state);
+}
+
+void StoreHostL2(CacheCoordinator& coordinator, BlockPool& host_pool, std::uint32_t group_id, std::string_view hash,
+                 std::uint64_t epoch, bool allow_reserved = false) {
+    CacheBlockRef block = host_pool.AcquireBlock(group_id, allow_reserved);
+    ASSERT_TRUE(block);
+    PrefixCacheIndex::CachedBlockMetadata meta;
+    meta.eviction.last_access_epoch = epoch;
+    meta.eviction.boundary_kind = CacheBoundaryKind::kEndpoint;
+    coordinator.Host().CacheHostBlock(block, KeyOf(group_id, hash), meta);
+}
+
+void EvictDeviceKey(CacheCoordinator& coordinator, std::uint32_t group_id, std::string_view hash) {
+    const auto loc = CacheCoordinatorTestAccess::DeviceLocationOf(coordinator, group_id, KeyOf(group_id, hash));
+    ASSERT_TRUE(loc.has_value());
+    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(coordinator, group_id, *loc));
+}
+
+void AcquireHostSegmentCount(CacheCoordinator& coordinator, std::uint32_t group_id, std::size_t count) {
+    std::vector<std::uint32_t> groups(count, group_id);
+    std::vector<std::int32_t> buckets(count, 0);
+    std::vector<HostCache::HostSegmentRows> segments;
+    segments.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        segments.push_back(HostCache::HostSegmentRows{i, i + 1});
+    }
+    auto batch = coordinator.Host().AcquireHostSegments(groups, buckets, segments);
+    EXPECT_EQ(batch.stats.allocated, count);
+}
+
+DiskConfig MakeTestDiskConfig(std::int32_t max_host_blocks, std::int32_t max_ops = 2, std::int32_t max_per_op = 8,
+                              std::int32_t max_write = 8, std::int32_t clean_reserve = 0) {
+    return DiskConfig{.max_operations = max_ops,
+                      .max_blocks_per_operation = max_per_op,
+                      .max_host_blocks = max_host_blocks,
+                      .max_write_host_blocks = max_write,
+                      .max_queued_cleanings = 8,
+                      .min_prefetch_tokens = 1,
+                      .wait_timeout_us = 1000,
+                      .ready_timeout_us = 1000,
+                      .clean_reserve_host_blocks = clean_reserve};
+}
+
+RequestSpec Req(std::string id, std::vector<std::int32_t> tokens, std::int32_t max_new = 0) {
+    return RequestSpec{.request_id = std::move(id), .tokens = std::move(tokens), .max_new_tokens = max_new};
+}
+
+SchedulerConfig UnifiedHostConfig(std::int32_t usable_host_parents, std::int32_t host_packing = 4,
+                                  bool disable_l2_cache = true, std::int32_t retraction_reserve = 0,
+                                  Role role = Role::kFused) {
     SchedulerConfig config;
     config.role = role;
     config.prefix_granularity = 2;
     config.max_scheduled_tokens = 32;
-    config.max_batch_size = 4;
-    config.max_resident_requests = 4;
+    config.max_batch_size = 8;
+    config.max_resident_requests = 8;
     config.device_allocator.total_pages = 33;
-    config.disable_l2_cache = true;
-    config.snapshot_allocator.total_pages = 1;
-    config.cache_groups.push_back(CacheGroupConfig{
-        .group_id = "full_attention",
-        .block_granularity = 2,
-        .total_pages = l1_mapped_host_blocks + 1,
-        .attn_kind = AttnKind::kFull,
-        .transfer_policy = CacheTransferPolicy::FullSuffix,
-        .l1_mapped_host_pool = true,
-    });
-    for (int i = 0; i < 7; ++i) {
-        config.cache_groups.push_back(CacheGroupConfig{
-            .group_id = "linear_attention_" + std::to_string(i),
-            .total_pages = 33,
-            .attn_kind = AttnKind::kState,
-            .transfer_policy = CacheTransferPolicy::LatestSnapshot,
-        });
+    config.host_allocator.total_pages = usable_host_parents + 1;
+    config.disable_l2_cache = disable_l2_cache;
+    if (!disable_l2_cache) {
+        config.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
     }
-    config.cache_groups.push_back(CacheGroupConfig{
-        .group_id = "dsa_index_k",
-        .block_granularity = 2,
-        .total_pages = 129,
-        .cache_blocks_per_lcm_block = 4,
-        .attn_kind = AttnKind::kFull,
-        .transfer_policy = CacheTransferPolicy::FullSuffix,
-    });
-    config.cache_groups.push_back(CacheGroupConfig{
-        .group_id = "draft_swa",
-        .block_granularity = 2,
-        .total_pages = 129,
-        .cache_blocks_per_lcm_block = 4,
-        .attn_kind = AttnKind::kSlidingWindow,
-        .sliding_window_tokens = 8,
-        .transfer_policy = CacheTransferPolicy::FullSuffix,
-    });
+    config.retraction_parent_reserve = retraction_reserve;
+    config.snapshot_allocator.total_pages = 1;
+    config.cache_groups = {
+        HostGroupCfg("full_attention", 2, usable_host_parents * host_packing + 1),
+        StateGroupCfg("linear_attention", 33),
+        DeviceFullGroupCfg("dsa_index_k", 2, 129, /*packing=*/4),
+    };
+    config.host_group_packing = {host_packing, 1, 4};
     return config;
 }
 
-void ExpectHistoryPages(const ForwardBatch& batch, std::int32_t usable_pages) {
-    const auto tables = batch.BlockTables();
-    const auto& pages = tables.at("full_attention").front();
-    ASSERT_FALSE(pages.empty());
-    for (std::int32_t page : pages) {
-        EXPECT_GE(page, 1);
-        EXPECT_LE(page, usable_pages);
+SchedulerConfig HostPrimaryTwoGroupConfig(Role role, std::int32_t host_pages, std::int32_t gpu_pages,
+                                          std::int32_t granularity = 2, bool disable_prefix_cache = true) {
+    SchedulerConfig config;
+    config.role = role;
+    config.prefix_granularity = granularity;
+    config.max_scheduled_tokens = 32;
+    config.max_batch_size = 4;
+    config.max_resident_requests = 4;
+    if (role == Role::kD) {
+        config.max_remote_admissions_per_round = 4;
     }
+    config.device_allocator.total_pages = gpu_pages + 1;
+    config.host_allocator.total_pages = host_pages + 1;
+    config.disable_l2_cache = true;
+    config.disable_prefix_cache = disable_prefix_cache;
+    config.cache_groups = {
+        HostGroupCfg("full_attention", granularity, host_pages + 1),
+        DeviceFullGroupCfg("gpu_kv", granularity, gpu_pages + 1, /*packing=*/1),
+    };
+    config.host_group_packing = {1, 1};
+    SetTestSnapshotPool(config);
+    return config;
 }
 
-TEST(IndependentPoolTest, EvictionWatermarkReclaimsMappedBlocksIndependentlyOfSharedParents) {
-    Scheduler scheduler{MixedConfig(/*l1_mapped_host_blocks=*/10)};
-    auto& cache = SchedulerTestAccess::Coordinator(scheduler);
-    auto& device = SchedulerTestAccess::Pool(scheduler);
-    for (int i = 0; i < 10; ++i) {
-        auto block = device.AcquireBlock(kHostGroup);
-        cache.CacheDeviceBlock(block, {.group_id = kHostGroup, .content_hash = ContentHash{std::to_string(i)}}, 0,
-                               CacheBoundaryKind::kChunk, i + 1);
-    }
-    cache.ConfigureEvictionWatermark(std::vector<std::int64_t>(cache.NumGroups(), 1), 0.8, 1.0);
-    cache.ReclaimDeviceCapacity();
-    EXPECT_EQ(device.NumFreeSlots(kHostGroup), 2);
-    EXPECT_EQ(device.NumEmptyLcmBlocks(), 32);
-    EXPECT_EQ(cache.DeviceEvictions().watermark.blocks, 2u);
-}
-
-TEST(IndependentPoolTest, SharedWatermarkBackoffDoesNotDelayMappedReclamation) {
-    BlockPool pool{2, {1, 2, 1}};
-    const std::array specs{
-        CacheGroupSpec{.attn_kind = AttnKind::kFull, .block_granularity = 2, .l1_mapped_host_blocks = 4},
-        CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 2, .block_granularity = 2},
-        CacheGroupSpec{.attn_kind = AttnKind::kFull, .block_granularity = 2}};
-    auto cache = MakeCoordinator(specs, 2, pool, false, nullptr, nullptr, nullptr, false, false, 0);
-    // Two unpinned slots would fund group 2's parent if both were in the same parent.
-    auto shared = pool.AcquireBlocks(1, 4);
-    ASSERT_EQ(shared.size(), 4u);
-    for (int i = 0; i < 4; ++i) {
-        cache.CacheDeviceBlock(shared[i], {.group_id = 1, .content_hash = ContentHash{std::to_string(i)}}, 0,
-                               CacheBoundaryKind::kChunk, i + 1);
-        if (shared[i]->Location().slot_index == 0) shared[i].reset();
-    }
-    cache.ConfigureEvictionWatermark(std::array<std::int64_t, 3>{1, 0, 1}, 0.75, 1.0);
-    // Fail on rounds 1 and 3. Even during the 1- and 3-round delays, the
-    // independent pool must recover its one missing block on every call.
-    int publication = 0;
-    for (int round = 1; round <= 7; ++round) {
-        SCOPED_TRACE(round);
-        if (round == 4) shared.clear();
-        while (pool.NumFreeSlots(kHostGroup) > 0) {
-            auto block = pool.AcquireBlock(kHostGroup);
-            const CacheKey key{.group_id = kHostGroup,
-                               .content_hash = ContentHash{"mapped-" + std::to_string(publication++)}};
-            cache.CacheDeviceBlock(block, key, 0, CacheBoundaryKind::kChunk, round);
+const WriteBackBatch* FindWriteBackInPlan(const ExecutionPlan& plan) {
+    for (const auto& op : plan.Operations()) {
+        if (const auto* cache_op = std::get_if<CacheOperation>(&op)) {
+            if (const auto* wb = std::get_if<WriteBackBatch>(cache_op)) {
+                return wb;
+            }
         }
-        cache.ReclaimDeviceCapacity();
-        EXPECT_EQ(pool.NumFreeSlots(kHostGroup), 1);
-        EXPECT_EQ(pool.NumEmptyLcmBlocks(), round == 7 ? 1 : 0);
     }
+    return nullptr;
 }
 
-TEST(IndependentPoolTest, LocationIndexUsesOnlyItsL1MappedHostParent) {
-    constexpr std::int32_t kSharedParents = 1 << 16;
-    constexpr std::int32_t kL1MappedHostBlocks = 1 << 16;
-    BlockPool pool{kSharedParents, {1}};
-    pool.RegisterL1MappedHostGroup(kHostGroup, kL1MappedHostBlocks);
-    const BlockPool::LocationParentRange parents = pool.LocationParents(kHostGroup);
-    EXPECT_EQ(parents.first, kSharedParents + 1);
-    EXPECT_EQ(parents.count, 1);
-    SegmentedLocationIndex<int> index{pool.LocationSlotCount(kHostGroup), parents.count, 0, parents.first};
-    const CacheBlockLocation first{kSharedParents + 1, 0};
-    const CacheBlockLocation last{kSharedParents + 1, kL1MappedHostBlocks - 1};
-    index.Set(first, 11);
-    index.Set(last, 17);
-    EXPECT_EQ(index.DirectoryCount(), 1u);
-    EXPECT_EQ(index.Find(first), 11);
-    EXPECT_EQ(index.Find(last), 17);
-    EXPECT_EQ(index.Find({1, 0}), 0);
-    EXPECT_EQ(index.Find({kSharedParents, 0}), 0);
-    EXPECT_EQ(index.Find({kSharedParents + 2, 0}), 0);
-    EXPECT_THROW(index.Set({1, 0}, 23), std::runtime_error);
-    EXPECT_THROW(index.Set({kSharedParents, 0}, 23), std::runtime_error);
+Scheduler::PlanOptions DefaultPlanOptions() {
+    return Scheduler::PlanOptions{.allow_prefill = true, .apply_prefill_watermark = false};
 }
 
-TEST(IndependentPoolTest, HostCapacityDoesNotChangeGpuParentsOrPageIds) {
-    for (std::int64_t gib : {48, 128}) {
-        const auto usable = static_cast<std::int32_t>((gib << 30) / kLiteHistoryBytesPerPage - 1);
-        const auto config = MixedConfig(usable);
-        const CapacityModel capacity{config};
-        std::vector<std::int64_t> demand(config.cache_groups.size(), 0);
-        demand[kHostGroup] = usable;
-        EXPECT_EQ(capacity.LcmBlocksNeededFor(demand), 0);
-        demand[kIndexGroup] = 8;
-        EXPECT_EQ(capacity.LcmBlocksNeededFor(demand), 2);
+Scheduler::PlanOptions DecodePlanOptions() {
+    return Scheduler::PlanOptions{.allow_prefill = false, .apply_prefill_watermark = false};
+}
 
-        Scheduler scheduler{config};
-        BlockPool& pool = SchedulerTestAccess::Pool(scheduler);
-        const auto pages = pool.AcquireBlocks(kHostGroup, 4);
-        ASSERT_EQ(pages.size(), 4u);
-        for (std::size_t i = 0; i < pages.size(); ++i) {
-            EXPECT_EQ(pool.ResolveCacheBlockId(kHostGroup, pages[i]->Location()), i + 1);
+void CompleteBatchForTest(Scheduler& scheduler, const ExecutionPlan& plan,
+                          const std::vector<std::string>& finish_ids = {}, std::int32_t token = 99) {
+    const ForwardBatch* batch = FindForwardBatch(plan);
+    if (batch == nullptr || batch->request_ids.empty()) {
+        return;
+    }
+    ExecutionEvent ev;
+    for (const std::string& rid : batch->request_ids) {
+        ev.With(forward::ExtendResult{.request_id = rid, .tokens = {token}});
+        if (std::ranges::find(finish_ids, rid) != finish_ids.end()) {
+            ev.With(forward::Finish{.request_id = rid});
         }
-        EXPECT_EQ(scheduler.TotalLcmBlocks(), 32);
-        EXPECT_EQ(scheduler.EmptyLcmBlocks(), 32);
-        EXPECT_EQ(scheduler.CacheGroupAvailablePages("dsa_index_k"), 128);
-        EXPECT_EQ(scheduler.CacheGroupAvailablePages("full_attention"), usable - 4);
+    }
+    scheduler.Advance(ev);
+}
+
+void AckWriteBacksInPlan(Scheduler& scheduler, const ExecutionPlan& plan) {
+    const WriteBackBatch* wb = FindWriteBackInPlan(plan);
+    if (wb == nullptr || wb->op_ids.empty()) {
+        return;
+    }
+    ExecutionEvent ev;
+    for (const std::uint32_t op_id : wb->op_ids) {
+        ev.With(cache::WriteBackDone{.op_id = op_id});
+    }
+    scheduler.Advance(ev);
+}
+
+void AckSnapshots(Scheduler& scheduler, std::span<const std::uint32_t> op_ids) {
+    if (op_ids.empty()) return;
+    ExecutionEvent ev;
+    for (const std::uint32_t id : op_ids) {
+        ev.With(cache::SnapshotDone{.op_id = id});
+    }
+    scheduler.Advance(ev);
+}
+
+void AckRestores(Scheduler& scheduler, std::span<const std::uint32_t> op_ids) {
+    if (op_ids.empty()) return;
+    ExecutionEvent ev;
+    for (const std::uint32_t id : op_ids) {
+        ev.With(cache::RestoreDone{.op_id = id});
+    }
+    scheduler.Advance(ev);
+}
+
+void StepSingleExtend(Scheduler& scheduler, Scheduler::PlanOptions opts, const std::string& rid,
+                      std::vector<std::int32_t> tokens) {
+    const auto plan = scheduler.NextExecutionPlan(opts);
+    ASSERT_NE(FindForwardBatch(plan), nullptr);
+    scheduler.Advance(ExecutionEvent{}.With(forward::ExtendResult{.request_id = rid, .tokens = std::move(tokens)}));
+}
+
+ExecutionPlan StepExpectSnapshot(Scheduler& scheduler, Scheduler::PlanOptions opts, const std::string& expected_rid,
+                                 bool ack_now = true, std::vector<std::uint32_t>* pending_stores = nullptr) {
+    auto plan = scheduler.NextExecutionPlan(opts);
+    const auto* store = FindSnapshotStore(plan);
+    EXPECT_NE(store, nullptr);
+    if (store != nullptr) {
+        EXPECT_EQ(store->request_ids, std::vector<std::string>{expected_rid});
+        if (ack_now) {
+            AckSnapshots(scheduler, store->op_ids);
+        }
+        if (pending_stores != nullptr) {
+            pending_stores->insert(pending_stores->end(), store->op_ids.begin(), store->op_ids.end());
+        }
+    }
+    return plan;
+}
+
+ExecutionPlan StepExpectRestore(Scheduler& scheduler, Scheduler::PlanOptions opts, const std::string& expected_rid) {
+    auto plan = scheduler.NextExecutionPlan(opts);
+    const auto* restore = FindRestore(plan);
+    EXPECT_NE(restore, nullptr);
+    if (restore != nullptr) {
+        EXPECT_EQ(restore->request_ids, std::vector<std::string>{expected_rid});
+        AckRestores(scheduler, restore->op_ids);
+    }
+    return plan;
+}
+
+void ExpectClearCacheClean(Scheduler& scheduler, std::int32_t expected_full_attn_avail = -1) {
+    EXPECT_TRUE(scheduler.ClearCache());
+    EXPECT_TRUE(ClearedCacheViolations(scheduler).empty());
+    if (expected_full_attn_avail >= 0) {
+        EXPECT_EQ(scheduler.CacheGroupAvailablePages("full_attention"), expected_full_attn_avail);
     }
 }
 
-class IndependentDecodeAdmissionTest : public ::testing::TestWithParam<bool> {};
+TEST(UnifiedHostPoolTest, HostPrimaryDoesNotConsumeDeviceLcmCapacity) {
+    const auto config = UnifiedHostConfig(/*usable_host_parents=*/16, /*host_packing=*/8);
+    const CapacityModel capacity{config};
+    std::vector<std::int64_t> demand(config.cache_groups.size(), 0);
+    demand[kHostGroup] = 64;
+    EXPECT_EQ(capacity.LcmBlocksNeededFor(demand), 0);
+    demand[kDeviceFullGroup] = 8;
+    EXPECT_EQ(capacity.LcmBlocksNeededFor(demand), 2);
 
-TEST_P(IndependentDecodeAdmissionTest, EitherPoolCanBlockPdLanding) {
-    auto config = MixedConfig(12, Role::kD);
-    config.disable_prefix_cache = true;
     Scheduler scheduler{config};
-    BlockPool& pool = SchedulerTestAccess::Pool(scheduler);
-    const bool exhaust_host = GetParam();
-    const auto group = exhaust_host ? kHostGroup : kIndexGroup;
-    auto held = pool.AcquireBlocks(group, pool.NumAvailableSlots(group));
-    ASSERT_FALSE(held.empty());
-    EXPECT_EQ(scheduler.EmptyLcmBlocks(), exhaust_host ? 32 : 0);
-    EXPECT_EQ(scheduler.CacheGroupAvailablePages("full_attention"), exhaust_host ? 0 : 12);
-
-    const Scheduler::PlanOptions options{.allow_prefill = true, .apply_prefill_watermark = false};
-    scheduler.SubmitRequests({RequestSpec{.request_id = "pd", .tokens = {1, 2, 3, 4}, .max_new_tokens = 2}});
-    scheduler.Advance(ExecutionEvent{}.With(pd::BootstrappedEvent{"pd"}));
-    EXPECT_FALSE(scheduler.NextExecutionPlan(options).remote_prefill.has_value());
-    EXPECT_EQ(scheduler.WaitingSize(), 1u);
-
-    held.clear();
-    const auto landing = scheduler.NextExecutionPlan(options);
-    ASSERT_TRUE(landing.remote_prefill.has_value());
-    EXPECT_EQ(landing.remote_prefill->request_ids, std::vector<std::string>{"pd"});
-    ExpectHistoryPages(*landing.remote_prefill, 12);
-    EXPECT_EQ(landing.remote_prefill->BlockTables().size(), 10u);
-    scheduler.Advance(ExecutionEvent{}.With(pd::RemotePrefillDoneEvent{"pd", 42}));
-    scheduler.Advance(ExecutionEvent{}.With(forward::Finish{.request_id = "pd"}));
-    EXPECT_EQ(scheduler.CacheGroupAvailablePages("full_attention"), 12);
+    EXPECT_EQ(scheduler.TotalLcmBlocks(), 32);
     EXPECT_EQ(scheduler.EmptyLcmBlocks(), 32);
+    EXPECT_EQ(scheduler.HostPoolTotalBlocks(), 16);
+    EXPECT_EQ(scheduler.HostPoolFreeBlocks(), 16);
+    EXPECT_EQ(scheduler.CacheGroupAvailablePages("full_attention"), 16 * 8);
+    EXPECT_EQ(scheduler.CacheGroupAvailablePages("dsa_index_k"), 128);
+    EXPECT_TRUE(SchedulerInvariantViolations(scheduler).empty());
+
+    // Unified HostPool also allows L2 cache coexistence.
+    Scheduler with_l2{UnifiedHostConfig(/*usable_host_parents=*/16, /*host_packing=*/4, /*disable_l2_cache=*/false)};
+    EXPECT_EQ(with_l2.HostPoolTotalBlocks(), 16);
+    EXPECT_EQ(with_l2.CacheGroupAvailablePages("full_attention"), 64);
+    EXPECT_TRUE(SchedulerInvariantViolations(with_l2).empty());
 }
 
-INSTANTIATE_TEST_SUITE_P(Pressure, IndependentDecodeAdmissionTest, ::testing::Bool());
+TEST(UnifiedHostPoolTest, RetractionParentReserveLimitsNormalAllocation) {
+    BlockPool pool{/*num_lcm_blocks=*/6, /*slots_per_group=*/{4}};
+    pool.SetRetractionParentReserve(2);
+    EXPECT_EQ(pool.RetractionParentReserve(), 2);
+    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 6);
+    EXPECT_EQ(pool.NumEffectiveEmptyLcmBlocks(), 4);
+    EXPECT_EQ(pool.NumAvailableSlots(0, /*allow_reserved_parents=*/false), 16);
+    EXPECT_EQ(pool.NumAvailableSlots(0, /*allow_reserved_parents=*/true), 24);
 
-class IndependentPoolLifecycleTest : public SchedulerTestSuite {
-protected:
-    SchedulerConfig MakeConfig() override {
-        auto config = MixedConfig(9);
-        SetTestSnapshotPool(config);
-        return config;
-    }
+    auto normal = pool.AcquireBlocks(0, 16, {}, /*allow_reserved_parents=*/false);
+    EXPECT_EQ(normal.size(), 16u);
+    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 2);
+    EXPECT_EQ(pool.NumEffectiveEmptyLcmBlocks(), 0);
+    EXPECT_TRUE(pool.AcquireBlocks(0, 1, {}, /*allow_reserved_parents=*/false).empty());
 
-    void SubmitPrompt(const std::string& id, std::int32_t pages, std::int32_t start) {
-        auto spec = MakeRequestSpec(id, pages, start);
-        spec.max_new_tokens = 3;
-        Submit(spec);
-    }
-};
-
-TEST_F(IndependentPoolLifecycleTest, ReusesPrefixAndEvictsIndependentPagesUnderPressure) {
-    SubmitPrompt("first", 4, 1);
-    const auto first_plan = PlanOnce();
-    const auto* first = FindForwardBatch(first_plan);
-    ASSERT_EQ(first->request_ids, std::vector<std::string>{"first"});
-    ExpectHistoryPages(*first, 9);
-    const auto first_pages = first->BlockTables().at("full_attention").front();
-    SendForwardDone("first", {42});
-    SendFinish("first");
-
-    SubmitPrompt("hit", 5, 1);
-    const auto hit_plan = PlanOnce();
-    const auto* hit = FindForwardBatch(hit_plan);
-    ASSERT_EQ(hit->request_ids, std::vector<std::string>{"hit"});
-    ASSERT_GT(hit->extend_prefix_lens.front(), 0);
-    EXPECT_EQ(hit->BlockTables().at("full_attention").front().front(), first_pages.front());
-    SendForwardDone("hit", {43});
-    SendFinish("hit");
-
-    auto& index = SchedulerTestAccess::Coordinator(*scheduler_).GroupPrefixIndex(kHostGroup);
-    const auto& pool = SchedulerTestAccess::Pool(*scheduler_);
-    const auto old_entries = index.NumEntries(pool);
-    ASSERT_GT(old_entries, 0u);
-    const auto free = scheduler_->CacheGroupAvailablePages("full_attention");
-    ASSERT_LT(free, 5);
-    ASSERT_GT(scheduler_->EmptyLcmBlocks(), 10);
-
-    SubmitPrompt("cold", 5, 101);
-    const auto cold_plan = PlanOnce();
-    const auto* cold = FindForwardBatch(cold_plan);
-    ASSERT_EQ(cold->request_ids, std::vector<std::string>{"cold"});
-    EXPECT_EQ(cold->extend_prefix_lens, std::vector<std::int32_t>{0});
-    ExpectHistoryPages(*cold, 9);
-    EXPECT_LT(index.NumEntries(pool), old_entries);
-    SendForwardDone("cold", {44});
-    SendFinish("cold");
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
-    EXPECT_TRUE(scheduler_->ClearCache());
-    EXPECT_EQ(scheduler_->CacheGroupAvailablePages("full_attention"), 9);
-    EXPECT_EQ(scheduler_->EmptyLcmBlocks(), 32);
+    auto retract = pool.AcquireBlocks(0, 8, {}, /*allow_reserved_parents=*/true);
+    EXPECT_EQ(retract.size(), 8u);
+    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 0);
 }
 
-class IndependentPoolRetractionTest : public IndependentPoolLifecycleTest {
-protected:
-    SchedulerConfig MakeConfig() override {
-        auto config = IndependentPoolLifecycleTest::MakeConfig();
-        config.debug_force_retraction_interval = 1;
-        config.debug_force_retraction_max_per_request = 1;
-        return config;
-    }
-};
-
-TEST_F(IndependentPoolRetractionTest, SnapshotsAndRestoresPagesAlongsideGpuState) {
-    SubmitPrompt("r", 3, 1);
-    bool stored = false;
-    bool restored = false;
-    bool decoded = false;
-    for (int i = 0; i < 12 && !decoded; ++i) {
-        const auto plan = PlanOnce();
-        ASSERT_TRUE(plan.aborts.empty());
-        if (const auto* store = FindSnapshotStore(plan)) {
-            ASSERT_FALSE(store->group_ids.empty());
-            EXPECT_TRUE(std::ranges::find(store->group_ids.front(), kHostGroup) != store->group_ids.front().end());
-            EXPECT_TRUE(std::ranges::find(store->group_ids.front(), kFirstStateGroup) !=
-                        store->group_ids.front().end());
-            EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
-            stored = true;
+TEST(UnifiedHostPoolTest, RejectsInvalidHostPrimaryAndReserveConfigs) {
+    const auto expect_invalid_msg = [](const SchedulerConfig& cfg, std::string_view substr) {
+        try {
+            cfg.Validate();
+            FAIL() << "Expected Validate() to reject config with: " << substr;
+        } catch (const std::invalid_argument& ex) {
+            EXPECT_NE(std::string{ex.what()}.find(substr), std::string::npos) << ex.what();
         }
-        if (const auto* restore = FindRestore(plan)) {
-            ASSERT_TRUE(stored);
-            ASSERT_FALSE(restore->group_ids.empty());
-            bool history_restored = false;
-            for (std::size_t j = 0; j < restore->group_ids.front().size(); ++j) {
-                if (restore->group_ids.front()[j] == kHostGroup) {
-                    EXPECT_GE(restore->dst_pages.front()[j], 1);
-                    EXPECT_LE(restore->dst_pages.front()[j], 9);
-                    history_restored = true;
-                }
-            }
-            EXPECT_TRUE(history_restored);
-            restored = true;
-        }
-        AckImageStores(plan);
-        AckRestores(plan);
-        if (const auto* batch = FindForwardBatch(plan); !batch->request_ids.empty()) {
-            EXPECT_EQ(batch->request_ids, std::vector<std::string>{"r"});
-            ExpectHistoryPages(*batch, 9);
-            SendForwardDone("r", {42 + i});
-            decoded = restored && batch->NumExtends() == 0;
-        }
-    }
-    ASSERT_TRUE(decoded);
-    SendFinish("r");
-    EXPECT_TRUE(scheduler_->ClearCache());
-    EXPECT_EQ(scheduler_->CacheGroupAvailablePages("full_attention"), 9);
+    };
+
+    auto missing_host = UnifiedHostConfig(/*usable_host_parents=*/4);
+    missing_host.host_allocator.total_pages = 1;
+    missing_host.host_group_packing.clear();
+    EXPECT_THROW((void)Scheduler{missing_host}, std::invalid_argument);
+
+    auto bad_reserve = UnifiedHostConfig(/*usable_host_parents=*/4, /*host_packing=*/4,
+                                         /*disable_l2_cache=*/true, /*retraction_reserve=*/4);
+    EXPECT_THROW((void)Scheduler{bad_reserve}, std::invalid_argument);
+
+    SchedulerConfig l3_cfg = UnifiedHostConfig(8, 4, /*disable_l2_cache=*/false);
+    l3_cfg.enable_l3_storage = true;
+    l3_cfg.storage_config = StorageConfig{.max_operations = 2,
+                                          .max_keys_per_operation = 8,
+                                          .max_host_blocks = 8,
+                                          .metadata_entries = 64,
+                                          .max_prefetch_tokens = 256,
+                                          .min_prefetch_tokens = 64,
+                                          .wait_timeout_us = 1000,
+                                          .ready_timeout_us = 1000,
+                                          .pressure_high = StoragePressure{10, 1024, 1000},
+                                          .pressure_low = StoragePressure{2, 256, 200}};
+    expect_invalid_msg(l3_cfg, "primary_tier=Host is not supported with L3 storage");
+
+    SchedulerConfig disk_cfg = UnifiedHostConfig(8, 4, /*disable_l2_cache=*/false);
+    disk_cfg.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
+    disk_cfg.disk_allocator.total_pages = 17;
+    disk_cfg.disk_config = MakeTestDiskConfig(/*max_host_blocks=*/8, /*max_ops=*/4);
+    expect_invalid_msg(disk_cfg, "primary_tier=Host is not supported with disk cache");
+
+    SchedulerConfig shared_cfg = UnifiedHostConfig(8, 4, /*disable_l2_cache=*/false, 0);
+    shared_cfg.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteThrough;
+    shared_cfg.host_store_hold_max_plans = 0;
+    shared_cfg.host_store_hold_max_blocks = 0;
+    shared_cfg.shared_l2_config = SharedL2Config{.max_writes_in_flight = 2, .max_keys_per_write = 8};
+    EXPECT_THROW(shared_cfg.Validate(), std::invalid_argument);
 }
 
-TEST(IndependentPoolTest, RejectsMissingLivePageAndShardedOrNonFullGroups) {
-    auto config = MixedConfig(0);
-    EXPECT_THROW(Scheduler{config}, std::invalid_argument);
-    config = MixedConfig(9);
-    config.cache_groups.front().shard_count = 2;
-    EXPECT_THROW(Scheduler{config}, std::invalid_argument);
-    config.cache_groups.front().shard_count = 1;
-    config.cache_groups.front().attn_kind = AttnKind::kSlidingWindow;
-    EXPECT_THROW(Scheduler{config}, std::invalid_argument);
-}
-
-using IndependentVictimMember = std::tuple<std::uint32_t, std::int32_t, std::int32_t, bool, bool>;
-
-class WalkIndependentPlanner final : public DeviceEvictionPlanner {
-public:
-    using DeviceEvictionPlanner::DeviceEvictionPlanner;
-
-protected:
-    std::optional<std::vector<VictimCandidate>> candidatesThroughParentFit(
-        std::span<const BlockPlacementDemand>, const AdmissionCandidateConstraints&) const override {
-        return std::nullopt;
-    }
-};
-
-class CountingIndependentPlanner final : public DeviceEvictionPlanner {
-public:
-    using DeviceEvictionPlanner::DeviceEvictionPlanner;
-    static inline std::size_t shortcuts = 0;
-
-protected:
-    std::optional<std::vector<VictimCandidate>> candidatesThroughParentFit(
-        std::span<const BlockPlacementDemand> block_demands,
-        const AdmissionCandidateConstraints& constraints) const override {
-        std::optional<std::vector<VictimCandidate>> through_fit =
-            DeviceEvictionPlanner::candidatesThroughParentFit(block_demands, constraints);
-        shortcuts += through_fit.has_value() ? 1 : 0;
-        return through_fit;
-    }
-};
-
-std::vector<std::vector<IndependentVictimMember>> IndependentVictimsOf(const AdmissionPlan& plan) {
-    std::vector<std::vector<IndependentVictimMember>> victims;
-    for (const VictimSet& set : plan.eviction.victims) {
-        std::vector<IndependentVictimMember>& members = victims.emplace_back();
-        for (const VictimSet::Member& member : set.members) {
-            members.emplace_back(member.group_id, member.location.lcm_block_id, member.location.slot_index,
-                                 member.in_stranded_suffix, member.is_request_reclaim);
-        }
-    }
-    return victims;
-}
-
-std::vector<std::vector<std::pair<std::int32_t, std::int32_t>>> IndependentCopyInsOf(const AdmissionPlan& plan) {
-    std::vector<std::vector<std::pair<std::int32_t, std::int32_t>>> copy_ins;
-    for (const std::vector<CopyInReservation>& group : plan.copy_ins) {
-        std::vector<std::pair<std::int32_t, std::int32_t>>& reservations = copy_ins.emplace_back();
-        for (const CopyInReservation& reservation : group) {
-            reservations.emplace_back(reservation.slot, reservation.bucket);
-        }
-    }
-    return copy_ins;
-}
-
-std::vector<BlockPlacementDemand> MakeZeroDemands(const CacheStore& store) {
-    std::vector<BlockPlacementDemand> demands(store.Groups().size());
-    for (std::size_t i = 0; i < store.Groups().size(); ++i) {
-        demands[i].blocks_by_bucket.assign(static_cast<std::size_t>(store.Groups()[i].Allocator().ShardCount()), 0);
-    }
-    return demands;
-}
-
-struct SimpleVictimMember {
-    std::uint32_t group_id;
-    CacheBlockLocation location;
-};
-
-struct SimpleVictimSet {
-    std::vector<SimpleVictimMember> members;
-};
-
-// Brute-force all-groups walk + Minimize reference (without pool filtering or
-// parent-fit shortcut) for parity verification when evicts_segments == false.
-std::vector<std::pair<std::uint32_t, CacheBlockLocation>> BruteForceAllGroupsEviction(
-    const CacheStore& store, const BlockPool& pool, std::span<const BlockPlacementDemand> block_demands,
-    CheckpointAging aging, const AdmissionCandidateConstraints& constraints) {
-    CacheEvictionPlan plan{pool, store.Groups()};
-    CacheEvictionCandidates all_candidates{store.Groups(), pool, aging};
-    std::vector<SimpleVictimSet> victims;
-    std::pmr::monotonic_buffer_resource arena;
-    CacheEvictionCandidates::LocationSet selected{&arena};
-    const bool fits = plan.SelectUntilFits(block_demands, [&] {
-        const auto candidate = all_candidates.Next(
-            constraints.request_reclaim_candidates, constraints.protected_locations,
-            constraints.request_reclaim_locations, [&](CacheBlockLocation loc) { return selected.contains(loc); });
-        if (!candidate) {
-            return false;
-        }
-        selected.insert(candidate->location);
-        plan.Remove(candidate->group_id, candidate->location);
-        victims.push_back(SimpleVictimSet{.members = {{candidate->group_id, candidate->location}}});
-        return true;
-    });
-    if (!fits) {
-        return {};
-    }
-    victims = plan.Minimize(std::move(victims), block_demands);
-    std::vector<std::pair<std::uint32_t, CacheBlockLocation>> flat;
-    flat.reserve(victims.size());
-    for (const SimpleVictimSet& set : victims) {
-        for (const SimpleVictimMember& member : set.members) {
-            flat.emplace_back(member.group_id, member.location);
-        }
-    }
-    return flat;
-}
-
-TEST(IndependentPoolTest, ShadowShortfallSeparatesSharedAndL1MappedHostPools) {
-    Scheduler scheduler{MixedConfig(/*l1_mapped_host_blocks=*/12)};
-    CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(scheduler);
+TEST(UnifiedHostPoolTest, HybridHostPrimaryDuplicateAndPublishabilityAccounting) {
+    constexpr std::int32_t kP = 2;
+    const std::vector<CacheGroupSpec> specs{HostFullSpec(kP), StateSpec(), DeviceFullSpec(kP, 2)};
+    BlockPool device_pool{16, {1, 1, 2}};
+    BlockPool host_pool{6, {2, 1, 2}};
+    CacheCoordinator coordinator = MakeTestCoordinator(specs, kP, device_pool, &host_pool, /*write_back=*/true,
+                                                       /*host_l2=*/true);
     const CacheStore& store = CacheCoordinatorTestAccess::Store(coordinator);
-    BlockPool& pool = SchedulerTestAccess::Pool(scheduler);
 
-    auto host_held = pool.AcquireBlocks(kHostGroup, 10);
-    auto gpu_held = pool.AcquireBlocks(kIndexGroup, 128);  // all 32 shared LCM parents
-    ASSERT_EQ(host_held.size(), 10u);
-    ASSERT_EQ(gpu_held.size(), 128u);
-    ASSERT_EQ(pool.NumEmptyLcmBlocks(), 0);
-    ASSERT_EQ(pool.NumAvailableSlots(kHostGroup), 2);
-
-    auto demands = MakeZeroDemands(store);
-    demands[kHostGroup].any_bucket_blocks = 5;   // needs 3 more Host blocks
-    demands[kIndexGroup].any_bucket_blocks = 8;  // needs 2 shared LCM parents
-
-    ShadowOccupancy shadow{pool, store.Groups()};
-    EXPECT_EQ(shadow.L1MappedHostGroupShortfall(kHostGroup, demands[kHostGroup]), 3);
-    EXPECT_EQ(shadow.SharedParentShortfall(demands), 2);
-    EXPECT_EQ(shadow.ParentShortfall(demands), 5);
-
-    // Removing a Host block reduces only the L1 mapped host shortfall.
-    shadow.Remove(kHostGroup, host_held[0]->Location());
-    EXPECT_EQ(shadow.L1MappedHostGroupShortfall(kHostGroup, demands[kHostGroup]), 2);
-    EXPECT_EQ(shadow.SharedParentShortfall(demands), 2);
-    EXPECT_EQ(shadow.ParentShortfall(demands), 4);
-
-    // Removing 4 GPU pages in one parent empties it and reduces only the shared shortfall.
-    const std::int32_t first_parent = gpu_held[0]->Location().lcm_block_id;
-    std::vector<CacheBlockLocation> emptied;
-    for (const CacheBlockRef& block : gpu_held) {
-        if (block->Location().lcm_block_id == first_parent) {
-            emptied.push_back(block->Location());
-            shadow.Remove(kIndexGroup, block->Location());
-        }
-    }
-    ASSERT_EQ(emptied.size(), 4u);
-    EXPECT_EQ(shadow.L1MappedHostGroupShortfall(kHostGroup, demands[kHostGroup]), 2);
-    EXPECT_EQ(shadow.SharedParentShortfall(demands), 1);
-    EXPECT_EQ(shadow.ParentShortfall(demands), 3);
-
-    // Restoring both restores the exact initial shortfalls.
-    shadow.Restore(kHostGroup, host_held[0]->Location());
-    for (const CacheBlockLocation loc : emptied) {
-        shadow.Restore(kIndexGroup, loc);
-    }
-    EXPECT_EQ(shadow.L1MappedHostGroupShortfall(kHostGroup, demands[kHostGroup]), 3);
-    EXPECT_EQ(shadow.SharedParentShortfall(demands), 2);
-    EXPECT_EQ(shadow.ParentShortfall(demands), 5);
-}
-
-TEST(IndependentPoolTest, SharedShortfallSkipsLargeIdleIndependentPoolAndUsesParentFit) {
-    constexpr std::int32_t kTotalHostPages = 16384;
-    constexpr std::int32_t kCachedHostPages = 12000;  // exceeds PreScanUntil's kMaxRetainedEntries = 8192
-    Scheduler scheduler{MixedConfig(kTotalHostPages)};
-    CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(scheduler);
-    CacheStore& store = CacheCoordinatorTestAccess::Store(coordinator);
-    BlockPool& pool = SchedulerTestAccess::Pool(scheduler);
-
-    // Populate 12,000 old Host pages in independent Group 0, leaving 4,384 free pages.
-    {
-        auto host_blocks = pool.AcquireBlocks(kHostGroup, kCachedHostPages);
-        ASSERT_EQ(host_blocks.size(), static_cast<std::size_t>(kCachedHostPages));
-        for (std::int32_t i = 0; i < kCachedHostPages; ++i) {
-            coordinator.GroupPrefixIndex(kHostGroup)
-                .Register(pool, host_blocks[static_cast<std::size_t>(i)],
-                          CacheKey{.group_id = kHostGroup, .content_hash = ContentHash{"host_" + std::to_string(i)}},
-                          /*access_epoch=*/static_cast<std::uint64_t>(i) + 1, /*logical_block_index=*/i,
-                          CacheBoundaryKind::kChunk, nullptr, nullptr);
-        }
-    }
-
-    // Fill all 32 shared GPU LCM parents with newer cached dsa_index_k blocks.
-    {
-        auto gpu_blocks = pool.AcquireBlocks(kIndexGroup, 128);
-        ASSERT_EQ(gpu_blocks.size(), 128u);
-        for (std::int32_t i = 0; i < 128; ++i) {
-            coordinator.GroupPrefixIndex(kIndexGroup)
-                .Register(pool, gpu_blocks[static_cast<std::size_t>(i)],
-                          CacheKey{.group_id = kIndexGroup, .content_hash = ContentHash{"gpu_" + std::to_string(i)}},
-                          /*access_epoch=*/50000 + static_cast<std::uint64_t>(i), /*logical_block_index=*/i,
-                          CacheBoundaryKind::kChunk, nullptr, nullptr);
-        }
-    }
-    ASSERT_EQ(pool.NumEmptyLcmBlocks(), 0);
-    ASSERT_EQ(pool.NumAvailableSlots(kHostGroup), kTotalHostPages - kCachedHostPages);
-
-    // Demand fits easily on Host (independent_shortfall == 0) but needs 2 shared GPU parents.
-    auto block_demands = MakeZeroDemands(store);
-    block_demands[kHostGroup].any_bucket_blocks = 8;
-    block_demands[kIndexGroup].any_bucket_blocks = 8;
-
-    std::pmr::monotonic_buffer_resource arena;
-    const CacheEvictionCandidates::LocationSet empty_locations{&arena};
-    const ParentFitOutcome outcome =
-        PlanParentFitEviction(store, pool, block_demands, CheckpointAging{}, empty_locations, {}, empty_locations,
-                              /*expand_state_siblings=*/false);
-    ASSERT_EQ(outcome.status, ParentFitStatus::kFit);
-    EXPECT_LE(outcome.eviction.block_candidates, 16u) << "idle Host independent pool must not be scanned";
-    EXPECT_EQ(outcome.eviction.group_scans, 1u);
-    ASSERT_EQ(outcome.eviction.entries.size(), 8u);
-    for (const ParentFitEviction::Entry& entry : outcome.eviction.entries) {
-        EXPECT_NE(entry.trigger.group_id, kHostGroup) << "no Host independent page may be evicted";
-        EXPECT_EQ(entry.trigger.group_id, kIndexGroup);
-    }
-
-    // Verify AdmissionPlanner takes the parent-fit fast path, matches the walk,
-    // and leaves all 12,000 Host pages untouched on commit.
-    std::vector<BlockTable> tables(static_cast<std::size_t>(coordinator.NumGroups()));
-    std::vector<GroupDemand> demands;
-    demands.reserve(tables.size());
-    for (std::size_t i = 0; i < tables.size(); ++i) {
-        if (coordinator.GroupIsState(i)) {
-            demands.push_back(GroupDemand{.table = &tables[i], .extent = StateStep{StateStep::Kind::kRotate}});
-        } else {
-            demands.push_back(GroupDemand{.table = &tables[i], .extent = DenseGrowth{8}});
-        }
-    }
-    CountingIndependentPlanner::shortcuts = 0;
-    const auto shortcut = planAdmissionWith<CountingIndependentPlanner>(
-        store, coordinator.Evictor().GdsRanker(), CheckpointAging{}, coordinator.Prober().ProbePrefix({}), demands,
-        std::nullopt, std::nullopt, {}, {}, /*evicts_segments=*/false, nullptr);
-    const auto walk = planAdmissionWith<WalkIndependentPlanner>(
-        store, coordinator.Evictor().GdsRanker(), CheckpointAging{}, coordinator.Prober().ProbePrefix({}), demands,
-        std::nullopt, std::nullopt, {}, {}, /*evicts_segments=*/false, nullptr);
-    ASSERT_TRUE(shortcut.has_value());
-    ASSERT_TRUE(walk.has_value());
-    EXPECT_EQ(CountingIndependentPlanner::shortcuts, 1u);
-    EXPECT_EQ(IndependentVictimsOf(*shortcut), IndependentVictimsOf(*walk));
-    for (const VictimSet& set : shortcut->eviction.victims) {
-        for (const VictimSet::Member& member : set.members) {
-            EXPECT_NE(member.group_id, kHostGroup);
-        }
-    }
-
-    const auto admitted = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{}, {},
-                                            std::nullopt, std::nullopt, {}, {});
-    ASSERT_TRUE(admitted.has_value());
-    EXPECT_EQ(coordinator.GroupPrefixIndex(kHostGroup).NumEntries(pool), static_cast<std::size_t>(kCachedHostPages));
-    EXPECT_LT(coordinator.GroupPrefixIndex(kIndexGroup).NumEntries(pool), 128u);
-}
-
-TEST(IndependentPoolTest, IndependentShortfallSkipsIdleSharedGroupsAndUsesParentFit) {
-    constexpr std::int32_t kTotalHostPages = 64;
-    Scheduler scheduler{MixedConfig(kTotalHostPages)};
-    CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(scheduler);
-    CacheStore& store = CacheCoordinatorTestAccess::Store(coordinator);
-    BlockPool& pool = SchedulerTestAccess::Pool(scheduler);
-
-    // Populate shared GPU groups with very old cached entries while keeping 20+ empty parents.
-    {
-        auto index_blocks = pool.AcquireBlocks(kIndexGroup, 16);
-        auto swa_blocks = pool.AcquireBlocks(kSwaGroup, 8);
-        auto state_blocks = pool.AcquireBlocks(kFirstStateGroup, 2);
-        for (std::size_t i = 0; i < index_blocks.size(); ++i) {
-            coordinator.GroupPrefixIndex(kIndexGroup)
-                .Register(pool, index_blocks[i],
-                          CacheKey{.group_id = kIndexGroup, .content_hash = ContentHash{"idx_" + std::to_string(i)}},
-                          /*access_epoch=*/i + 1, static_cast<std::int32_t>(i), CacheBoundaryKind::kChunk, nullptr,
-                          nullptr);
-        }
-        for (std::size_t i = 0; i < swa_blocks.size(); ++i) {
-            coordinator.GroupPrefixIndex(kSwaGroup).Register(
-                pool, swa_blocks[i],
-                CacheKey{.group_id = kSwaGroup, .content_hash = ContentHash{"swa_" + std::to_string(i)}},
-                /*access_epoch=*/i + 1, static_cast<std::int32_t>(i), CacheBoundaryKind::kChunk, nullptr, nullptr);
-        }
-        for (std::size_t i = 0; i < state_blocks.size(); ++i) {
-            coordinator.GroupPrefixIndex(kFirstStateGroup)
-                .Register(
-                    pool, state_blocks[i],
-                    CacheKey{.group_id = kFirstStateGroup, .content_hash = ContentHash{"st_" + std::to_string(i)}},
-                    /*access_epoch=*/i + 1, -1, CacheBoundaryKind::kEndpoint, nullptr, nullptr);
-        }
-    }
-    // Fill independent Host Group 0 completely with newer entries (epochs 100..163).
-    std::vector<CacheBlockLocation> host_locations;
-    {
-        auto host_blocks = pool.AcquireBlocks(kHostGroup, kTotalHostPages);
-        ASSERT_EQ(host_blocks.size(), static_cast<std::size_t>(kTotalHostPages));
-        for (std::int32_t i = 0; i < kTotalHostPages; ++i) {
-            host_locations.push_back(host_blocks[static_cast<std::size_t>(i)]->Location());
-            coordinator.GroupPrefixIndex(kHostGroup)
-                .Register(pool, host_blocks[static_cast<std::size_t>(i)],
-                          CacheKey{.group_id = kHostGroup, .content_hash = ContentHash{"h_" + std::to_string(i)}},
-                          /*access_epoch=*/100 + static_cast<std::uint64_t>(i), i, CacheBoundaryKind::kChunk, nullptr,
-                          nullptr);
-        }
-    }
-    ASSERT_GT(pool.NumEmptyLcmBlocks(), 20);
-    ASSERT_EQ(pool.NumAvailableSlots(kHostGroup), 0);
-
-    // Demand needs 4 Host pages (independent_shortfall == 4) and 1 shared parent (shared_shortfall == 0).
-    auto block_demands = MakeZeroDemands(store);
-    block_demands[kHostGroup].any_bucket_blocks = 4;
-    block_demands[kIndexGroup].any_bucket_blocks = 4;
-
-    std::pmr::monotonic_buffer_resource arena;
-    const CacheEvictionCandidates::LocationSet empty_locations{&arena};
-    const ParentFitOutcome outcome =
-        PlanParentFitEviction(store, pool, block_demands, CheckpointAging{}, empty_locations, {}, empty_locations,
-                              /*expand_state_siblings=*/false);
-    ASSERT_EQ(outcome.status, ParentFitStatus::kFit);
-    EXPECT_EQ(outcome.eviction.group_scans, 1u) << "only independent Group 0 should be scanned";
-    EXPECT_EQ(outcome.eviction.block_candidates, 4u) << "only the 4 oldest Group 0 entries should be scanned";
-    ASSERT_EQ(outcome.eviction.entries.size(), 4u);
-    for (std::size_t i = 0; i < 4; ++i) {
-        EXPECT_EQ(outcome.eviction.entries[i].trigger.group_id, kHostGroup);
-        EXPECT_EQ(outcome.eviction.entries[i].trigger.location, host_locations[i]);
-    }
-
-    // Shared-group request reclaims (e.g. a cached draft_swa or State reclaim)
-    // must neither force kIneligible nor trigger shared-group scanning when
-    // shared_shortfall == 0.
-    {
-        std::vector<CacheEvictionCandidates::Candidate> shared_reclaims;
-        CacheEvictionCandidates::LocationSet shared_reclaim_locs{&arena};
-        coordinator.GroupPrefixIndex(kSwaGroup).ForEachEntry(pool, [&](const CacheKey&, const auto& snap) {
-            if (shared_reclaims.empty()) {
-                shared_reclaim_locs.insert(snap.location);
-                shared_reclaims.push_back(
-                    CacheEvictionCandidates::MakeCandidate(store.Groups()[kSwaGroup], snap.location, snap.metadata));
-            }
-        });
-        coordinator.GroupPrefixIndex(kFirstStateGroup).ForEachEntry(pool, [&](const CacheKey&, const auto& snap) {
-            if (shared_reclaims.size() == 1) {
-                shared_reclaim_locs.insert(snap.location);
-                shared_reclaims.push_back(CacheEvictionCandidates::MakeCandidate(store.Groups()[kFirstStateGroup],
-                                                                                 snap.location, snap.metadata));
-            }
-        });
-        ASSERT_EQ(shared_reclaims.size(), 2u);
-        CacheEvictionCandidates::Sort(shared_reclaims);
-        const ParentFitOutcome with_reclaims =
-            PlanParentFitEviction(store, pool, block_demands, CheckpointAging{}, empty_locations, shared_reclaims,
-                                  shared_reclaim_locs, /*expand_state_siblings=*/false);
-        ASSERT_EQ(with_reclaims.status, ParentFitStatus::kFit);
-        EXPECT_EQ(with_reclaims.eviction.group_scans, 1u);
-        EXPECT_EQ(with_reclaims.eviction.block_candidates, 4u);
-        ASSERT_EQ(with_reclaims.eviction.entries.size(), 4u);
-        for (std::size_t i = 0; i < 4; ++i) {
-            EXPECT_EQ(with_reclaims.eviction.entries[i].trigger.group_id, kHostGroup);
-            EXPECT_EQ(with_reclaims.eviction.entries[i].trigger.location, host_locations[i]);
-        }
-        AdmissionCandidateConstraints reclaim_constraints{&arena};
-        reclaim_constraints.request_reclaim_candidates = shared_reclaims;
-        for (const auto& c : shared_reclaims) {
-            reclaim_constraints.request_reclaim_locations.insert(c.location);
-        }
-        const auto brute =
-            BruteForceAllGroupsEviction(store, pool, block_demands, CheckpointAging{}, reclaim_constraints);
-        ASSERT_EQ(brute.size(), 4u);
-        for (std::size_t i = 0; i < 4; ++i) {
-            EXPECT_EQ(brute[i].first, kHostGroup);
-            EXPECT_EQ(brute[i].second, host_locations[i]);
-        }
-    }
-
-    // Verify AdmissionPlanner fast path + walk parity and zero GPU victims on commit.
-    std::vector<BlockTable> tables(static_cast<std::size_t>(coordinator.NumGroups()));
-    std::vector<GroupDemand> demands;
-    demands.reserve(tables.size());
-    for (std::size_t i = 0; i < tables.size(); ++i) {
-        if (coordinator.GroupIsState(i)) {
-            demands.push_back(GroupDemand{.table = &tables[i], .extent = StateStep{StateStep::Kind::kRotate}});
-        } else {
-            demands.push_back(GroupDemand{.table = &tables[i], .extent = DenseGrowth{8}});
-        }
-    }
-    CountingIndependentPlanner::shortcuts = 0;
-    const auto shortcut = planAdmissionWith<CountingIndependentPlanner>(
-        store, coordinator.Evictor().GdsRanker(), CheckpointAging{}, coordinator.Prober().ProbePrefix({}), demands,
-        std::nullopt, std::nullopt, {}, {}, /*evicts_segments=*/false, nullptr);
-    const auto walk = planAdmissionWith<WalkIndependentPlanner>(
-        store, coordinator.Evictor().GdsRanker(), CheckpointAging{}, coordinator.Prober().ProbePrefix({}), demands,
-        std::nullopt, std::nullopt, {}, {}, /*evicts_segments=*/false, nullptr);
-    ASSERT_TRUE(shortcut.has_value());
-    ASSERT_TRUE(walk.has_value());
-    EXPECT_EQ(CountingIndependentPlanner::shortcuts, 1u);
-    EXPECT_EQ(IndependentVictimsOf(*shortcut), IndependentVictimsOf(*walk));
-    ASSERT_EQ(shortcut->eviction.victims.size(), 4u);
-    for (const VictimSet& set : shortcut->eviction.victims) {
-        for (const VictimSet::Member& member : set.members) {
-            EXPECT_EQ(member.group_id, kHostGroup);
-        }
-    }
-
-    const auto admitted = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{}, {},
-                                            std::nullopt, std::nullopt, {}, {});
-    ASSERT_TRUE(admitted.has_value());
-    EXPECT_EQ(coordinator.GroupPrefixIndex(kIndexGroup).NumEntries(pool), 16u);
-    EXPECT_EQ(coordinator.GroupPrefixIndex(kSwaGroup).NumEntries(pool), 8u);
-    EXPECT_EQ(coordinator.GroupPrefixIndex(kFirstStateGroup).NumEntries(pool), 2u);
-    EXPECT_EQ(coordinator.GroupPrefixIndex(kHostGroup).NumEntries(pool), static_cast<std::size_t>(kTotalHostPages - 4));
-}
-
-TEST(IndependentPoolTest, JointShortfallStopsPreScanAtGroupShortfallAndMatchesWalk) {
-    constexpr std::int32_t kTotalHostPages = 12000;
-    constexpr std::int32_t kCachedHostPages = 11998;  // 2 free pages left
-    Scheduler scheduler{MixedConfig(kTotalHostPages)};
-    CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(scheduler);
-    CacheStore& store = CacheCoordinatorTestAccess::Store(coordinator);
-    BlockPool& pool = SchedulerTestAccess::Pool(scheduler);
-
-    // Fill Host independent Group 0 with 11,998 old entries in distinct epochs 1..11998.
-    std::vector<CacheBlockLocation> host_locations;
-    host_locations.reserve(kCachedHostPages);
-    {
-        auto host_blocks = pool.AcquireBlocks(kHostGroup, kCachedHostPages);
-        ASSERT_EQ(host_blocks.size(), static_cast<std::size_t>(kCachedHostPages));
-        for (std::int32_t i = 0; i < kCachedHostPages; ++i) {
-            host_locations.push_back(host_blocks[static_cast<std::size_t>(i)]->Location());
-            coordinator.GroupPrefixIndex(kHostGroup)
-                .Register(pool, host_blocks[static_cast<std::size_t>(i)],
-                          CacheKey{.group_id = kHostGroup, .content_hash = ContentHash{"jh_" + std::to_string(i)}},
-                          /*access_epoch=*/static_cast<std::uint64_t>(i) + 1, i, CacheBoundaryKind::kChunk, nullptr,
-                          nullptr);
-        }
-    }
-    // Fill all 32 shared GPU LCM parents with newer dsa_index_k entries (epochs 50000..50127).
-    {
-        auto gpu_blocks = pool.AcquireBlocks(kIndexGroup, 128);
-        ASSERT_EQ(gpu_blocks.size(), 128u);
-        for (std::int32_t i = 0; i < 128; ++i) {
-            coordinator.GroupPrefixIndex(kIndexGroup)
-                .Register(pool, gpu_blocks[static_cast<std::size_t>(i)],
-                          CacheKey{.group_id = kIndexGroup, .content_hash = ContentHash{"jg_" + std::to_string(i)}},
-                          /*access_epoch=*/50000 + static_cast<std::uint64_t>(i), i, CacheBoundaryKind::kChunk, nullptr,
-                          nullptr);
-        }
-    }
-    ASSERT_EQ(pool.NumEmptyLcmBlocks(), 0);
-    ASSERT_EQ(pool.NumAvailableSlots(kHostGroup), 2);
-
-    // Demand needs 5 Host pages (independent_shortfall == 3) and 8 GPU blocks (shared_shortfall == 2 parents).
-    auto block_demands = MakeZeroDemands(store);
-    block_demands[kHostGroup].any_bucket_blocks = 5;
-    block_demands[kIndexGroup].any_bucket_blocks = 8;
-
-    // 1) PreScanUntil with PreScanAction::kNextGroup stops scanning Group 0 after
-    //    only 3 entries instead of walking all 11,998 Host pages.
-    {
-        CacheEvictionCandidates candidates{store.Groups(), pool, CheckpointAging{}};
-        ShadowOccupancy maximum{pool, store.Groups()};
-        std::int64_t host_short = maximum.L1MappedHostGroupShortfall(kHostGroup, block_demands[kHostGroup]);
-        std::int64_t shared_short = maximum.SharedParentShortfall(block_demands);
-        ASSERT_EQ(host_short, 3);
-        ASSERT_EQ(shared_short, 2);
-        std::size_t host_entries_scanned = 0;
-        const bool ok = candidates.PreScanUntil(
-            [&](std::uint32_t group_id, std::span<const PrefixCacheIndex::EvictionCandidate> entries) {
-                if (pool.IsL1MappedHostGroup(group_id)) {
-                    for (const auto& entry : entries) {
-                        ++host_entries_scanned;
-                        maximum.Remove(group_id, entry.location);
-                        if (--host_short == 0) {
-                            return shared_short == 0 ? CacheEvictionCandidates::PreScanAction::kFit
-                                                     : CacheEvictionCandidates::PreScanAction::kNextGroup;
-                        }
-                    }
-                    return CacheEvictionCandidates::PreScanAction::kContinue;
-                }
-                for (const auto& entry : entries) {
-                    maximum.Remove(group_id, entry.location);
-                }
-                shared_short = maximum.SharedParentShortfall(block_demands);
-                if (shared_short == 0) {
-                    return host_short == 0 ? CacheEvictionCandidates::PreScanAction::kFit
-                                           : CacheEvictionCandidates::PreScanAction::kNextGroup;
-                }
-                return CacheEvictionCandidates::PreScanAction::kContinue;
-            },
-            [&](std::uint32_t group_id) {
-                return pool.IsL1MappedHostGroup(group_id) ? host_short > 0 : shared_short > 0;
-            });
-        EXPECT_TRUE(ok);
-        EXPECT_EQ(host_entries_scanned, 3u) << "PreScanUntil must leave Group 0 immediately once its shortfall hits 0";
-
-        // Replaying candidates after an early kNextGroup preserves exact epoch order past the 3 retained snapshots.
-        std::pmr::monotonic_buffer_resource replay_arena;
-        const CacheEvictionCandidates::LocationSet empty{&replay_arena};
-        for (std::size_t i = 0; i < 6; ++i) {
-            const auto next = candidates.Next({}, empty, empty, [](CacheBlockLocation) { return false; });
-            ASSERT_TRUE(next.has_value());
-            EXPECT_EQ(next->group_id, kHostGroup);
-            EXPECT_EQ(next->location, host_locations[i]);
-        }
-    }
-
-    // 2) PlanParentFitEviction scans only the tiny needed prefix of Group 0 + GPU
-    //    and matches the brute-force all-groups walk + Minimize bit-for-bit.
-    std::pmr::monotonic_buffer_resource arena;
-    AdmissionCandidateConstraints empty_constraints{&arena};
-    const ParentFitOutcome outcome =
-        PlanParentFitEviction(store, pool, block_demands, CheckpointAging{}, empty_constraints.protected_locations, {},
-                              empty_constraints.request_reclaim_locations, /*expand_state_siblings=*/false);
-    ASSERT_EQ(outcome.status, ParentFitStatus::kFit);
-    EXPECT_LE(outcome.eviction.block_candidates, 24u)
-        << "PlanParentFitEviction must stop scanning Group 0 once its shortfall is covered";
-
-    std::vector<std::pair<std::uint32_t, CacheBlockLocation>> parent_fit_victims;
-    {
-        CacheEvictionPlan plan{pool, store.Groups()};
-        std::vector<SimpleVictimSet> sets;
-        for (const ParentFitEviction::Entry& entry : outcome.eviction.entries) {
-            plan.Remove(entry.trigger.group_id, entry.trigger.location);
-            sets.push_back(SimpleVictimSet{.members = {{entry.trigger.group_id, entry.trigger.location}}});
-        }
-        sets = plan.Minimize(std::move(sets), block_demands);
-        for (const SimpleVictimSet& set : sets) {
-            for (const SimpleVictimMember& m : set.members) {
-                parent_fit_victims.emplace_back(m.group_id, m.location);
-            }
-        }
-    }
-    const auto brute_force =
-        BruteForceAllGroupsEviction(store, pool, block_demands, CheckpointAging{}, empty_constraints);
-    EXPECT_EQ(parent_fit_victims, brute_force);
-
-    // 3) Full AdmissionPlanner shortcut vs WalkIndependentPlanner parity on joint shortfall.
-    std::vector<BlockTable> tables(static_cast<std::size_t>(coordinator.NumGroups()));
-    std::vector<GroupDemand> demands;
-    demands.reserve(tables.size());
-    for (std::size_t i = 0; i < tables.size(); ++i) {
-        if (coordinator.GroupIsState(i)) {
-            demands.push_back(GroupDemand{.table = &tables[i], .extent = StateStep{StateStep::Kind::kRotate}});
-        } else {
-            demands.push_back(GroupDemand{.table = &tables[i], .extent = DenseGrowth{10}});
-        }
-    }
-    CountingIndependentPlanner::shortcuts = 0;
-    const auto shortcut = planAdmissionWith<CountingIndependentPlanner>(
-        store, coordinator.Evictor().GdsRanker(), CheckpointAging{}, coordinator.Prober().ProbePrefix({}), demands,
-        std::nullopt, std::nullopt, {}, {}, /*evicts_segments=*/false, nullptr);
-    const auto walk = planAdmissionWith<WalkIndependentPlanner>(
-        store, coordinator.Evictor().GdsRanker(), CheckpointAging{}, coordinator.Prober().ProbePrefix({}), demands,
-        std::nullopt, std::nullopt, {}, {}, /*evicts_segments=*/false, nullptr);
-    ASSERT_TRUE(shortcut.has_value());
-    ASSERT_TRUE(walk.has_value());
-    EXPECT_EQ(CountingIndependentPlanner::shortcuts, 1u);
-    EXPECT_EQ(IndependentVictimsOf(*shortcut), IndependentVictimsOf(*walk));
-
-    std::size_t host_victims = 0;
-    std::size_t shared_victims = 0;
-    for (const VictimSet& set : shortcut->eviction.victims) {
-        for (const VictimSet::Member& member : set.members) {
-            if (member.group_id == kHostGroup) {
-                ++host_victims;
-            } else {
-                ++shared_victims;
-            }
-        }
-    }
-    EXPECT_EQ(host_victims, 3u);
-    EXPECT_GT(shared_victims, 0u);
-
-    // 4) Impossible admission when GPU is fully protected returns kImpossible cleanly.
-    CacheEvictionCandidates::LocationSet all_gpu_protected{&arena};
-    coordinator.GroupPrefixIndex(kIndexGroup).ForEachEntry(pool, [&](const CacheKey&, const auto& snap) {
-        all_gpu_protected.insert(snap.location);
-    });
-    const ParentFitOutcome impossible =
-        PlanParentFitEviction(store, pool, block_demands, CheckpointAging{}, all_gpu_protected, {},
-                              empty_constraints.request_reclaim_locations, /*expand_state_siblings=*/false);
-    EXPECT_EQ(impossible.status, ParentFitStatus::kImpossible);
-}
-
-TEST(IndependentPoolTest, RandomizedMixedPoolParentFitMatchesWalkWithStateAgingAndReclaims) {
-    constexpr std::int32_t kPage = 2;
-    for (const std::int32_t gpu_shards : {1, 2}) {
-        SchedulerConfig config = MixedConfig(/*l1_mapped_host_blocks=*/26);
-        config.device_allocator.total_pages = 25;  // 24 usable shared LCM parents
-        config.checkpoint_retention_requests = 2;
-        config.checkpoint_retention_leaf_distance = 0;
-        for (CacheGroupConfig& group : config.cache_groups) {
-            if (!group.l1_mapped_host_pool) {
-                group.total_pages = 24 * group.cache_blocks_per_lcm_block + 1;
-            }
-            if (group.group_id == "dsa_index_k") {
-                group.shard_count = gpu_shards;
-            }
-        }
-        Scheduler scheduler{config};
-        CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(scheduler);
-        const BlockPool& pool = SchedulerTestAccess::Pool(scheduler);
-
-        struct Req {
-            std::vector<std::int32_t> tokens;
-            std::vector<std::string> hashes;
-            std::vector<BlockTable> tables;
-            std::int32_t hit_pages{0};
-            std::int32_t computed{0};
-            std::uint64_t access_epoch{0};
-        };
-
-        std::mt19937 random(20261212u + static_cast<std::uint32_t>(gpu_shards));
-        const auto pick = [&](std::size_t size) { return static_cast<std::size_t>(random() % size); };
-        std::vector<std::vector<std::int32_t>> histories;
-        std::vector<Req> active;
-        std::int32_t next_token = 1;
-        CountingIndependentPlanner::shortcuts = 0;
-        std::size_t shared_only_evictions = 0;
-        std::size_t independent_only_evictions = 0;
-        std::size_t joint_evictions = 0;
-
-        const auto admit_req = [&](Req& req, std::int32_t tokens, StateStep state_step) -> bool {
-            const bool first_chunk = req.computed == 0;
-            const std::span<const std::string> probed =
-                first_chunk ? std::span<const std::string>{req.hashes}.first(
-                                  static_cast<std::size_t>(req.tokens.size() - 1) / kPage)
-                            : std::span<const std::string>{};
-            std::vector<GroupDemand> demands;
-            demands.reserve(req.tables.size());
-            for (std::size_t i = 0; i < req.tables.size(); ++i) {
-                if (coordinator.GroupIsState(i)) {
-                    demands.push_back(GroupDemand{.table = &req.tables[i], .extent = state_step, .reserve_tokens = 0});
-                } else {
-                    demands.push_back(
-                        GroupDemand{.table = &req.tables[i], .extent = DenseGrowth{tokens}, .reserve_tokens = 0});
-                }
-            }
-            const std::optional<std::int32_t> computed =
-                first_chunk ? std::nullopt : std::optional<std::int32_t>{req.computed};
-            const auto plan = [&]<typename Planner>(std::optional<std::int32_t> copy_in_point) {
-                return planAdmissionWith<Planner>(coordinator.Store(), coordinator.Evictor().GdsRanker(),
-                                                  coordinator.History().CheckpointAgingFor(CacheTier::kDevice),
-                                                  coordinator.Prober().ProbePrefix(probed), demands, computed,
-                                                  copy_in_point, /*shapes=*/{},
-                                                  /*planned_claim_locations=*/{}, /*evicts_segments=*/false, nullptr);
-            };
-            const auto expect_same_plan = [&](std::optional<std::int32_t> copy_in_point) {
-                const auto shortcut = plan.template operator()<CountingIndependentPlanner>(copy_in_point);
-                const auto walk = plan.template operator()<WalkIndependentPlanner>(copy_in_point);
-                EXPECT_EQ(shortcut.has_value(), walk.has_value());
-                if (shortcut && walk) {
-                    EXPECT_EQ(IndependentVictimsOf(*shortcut), IndependentVictimsOf(*walk));
-                    EXPECT_EQ(IndependentCopyInsOf(*shortcut), IndependentCopyInsOf(*walk));
-                    if (!copy_in_point) {
-                        bool has_host = false;
-                        bool has_shared = false;
-                        for (const VictimSet& set : shortcut->eviction.victims) {
-                            for (const VictimSet::Member& member : set.members) {
-                                has_host = has_host || member.group_id == kHostGroup;
-                                has_shared = has_shared || member.group_id != kHostGroup;
-                            }
-                        }
-                        if (has_host && has_shared) {
-                            ++joint_evictions;
-                        } else if (has_host) {
-                            ++independent_only_evictions;
-                        } else if (has_shared) {
-                            ++shared_only_evictions;
-                        }
-                    }
-                }
-                return walk.has_value();
-            };
-            const bool fits = expect_same_plan(std::nullopt);
-            const auto prompt_tokens = static_cast<std::int32_t>(req.tokens.size());
-            if (prompt_tokens % kPage != 0) {
-                expect_same_plan(prompt_tokens);
-            }
-            const auto result = coordinator.Admit(
-                coordinator.Prober().ProbePrefix(probed), demands,
-                first_chunk ? RequestProgress{} : RequestProgress{.num_computed_tokens = req.computed}, {},
-                std::nullopt, first_chunk ? std::nullopt : std::optional<std::uint64_t>{req.access_epoch}, {}, {});
-            EXPECT_EQ(result.has_value(), fits);
-            if (!result) {
-                return false;
-            }
-            if (first_chunk) {
-                req.hit_pages = result->device_prefix_tokens / kPage;
-                req.computed = result->device_prefix_tokens;
-                req.access_epoch = result->access_epoch;
-            }
-            req.computed += tokens;
-            return true;
-        };
-
-        const auto finish_req = [&](Req& req, bool publish_state) {
-            const std::int32_t pages = req.computed / kPage;
-            if (req.hit_pages < pages) {
-                const std::size_t covered_tokens = static_cast<std::size_t>(pages) * static_cast<std::size_t>(kPage);
-                const RequestProgress progress{
-                    .completed_pages =
-                        CompletedPages{
-                            .tokens = std::span<const std::int32_t>{req.tokens}.first(covered_tokens),
-                            .prefix_hashes = std::span<const std::string>{req.hashes}.first(pages),
-                            .first_new_prefix_page = req.hit_pages,
-                            .publish_state = publish_state,
-                            .boundary_kind = CacheBoundaryKind::kEndpoint,
-                            .stream_completed_to_host = false,
-                        },
-                    .num_computed_tokens = req.computed,
-                };
-                coordinator.CacheCompletedBlocks(req.tables, progress, req.access_epoch);
-            }
-            req.tables.clear();
-        };
-
-        for (int step = 0; step < 3000; ++step) {
-            const std::uint32_t action = random() % 10;
-            if (action < 4 && active.size() < 4) {
-                Req req;
-                if (!histories.empty() && random() % 2 == 0) {
-                    const std::size_t recent = std::min<std::size_t>(histories.size(), 8);
-                    const auto& base = histories[histories.size() - 1 - pick(recent)];
-                    const std::size_t prefix_pages =
-                        (random() % 2 == 0) ? (base.size() / kPage) : (1 + pick(base.size() / kPage));
-                    req.tokens.assign(base.begin(), base.begin() + static_cast<std::ptrdiff_t>(prefix_pages * kPage));
-                }
-                req.tokens.push_back(-next_token++);
-                const std::size_t tail = (random() % 2 == 0) ? 0 : 1;
-                const auto length = req.tokens.size() + kPage * (1 + pick(5)) + tail;
-                while (req.tokens.size() < length) {
-                    req.tokens.push_back(next_token++);
-                }
-                if (tail == 0) {
-                    req.tokens.resize((req.tokens.size() / kPage) * kPage);
-                }
-                const TokenContainer container(req.tokens);
-                req.hashes = ComputePrefixHashes(container.FullPrefixPages(kPage, false), "");
-                req.tables.resize(static_cast<std::size_t>(coordinator.NumGroups()));
-                const std::int32_t chunk = kPage * (1 + static_cast<std::int32_t>(pick(3)));
-                const std::int32_t hit =
-                    coordinator.Prober()
-                        .ProbePrefix(std::span<const std::string>{req.hashes}.first((req.tokens.size() - 1) / kPage))
-                        .device.num_common_tokens;
-                if (admit_req(req, std::min<std::int32_t>(chunk, static_cast<std::int32_t>(req.tokens.size()) - hit),
-                              StateStep{StateStep::Kind::kRotate})) {
-                    active.push_back(std::move(req));
-                }
-            } else if (action < 8 && !active.empty()) {
-                const std::size_t index = pick(active.size());
-                Req& req = active[index];
-                const std::int32_t remaining = static_cast<std::int32_t>(req.tokens.size()) - req.computed;
-                const StateStep state_step =
-                    (random() % 2 == 0) ? StateStep{StateStep::Kind::kRelease} : StateStep{StateStep::Kind::kRotate};
-                if (remaining == 0 ||
-                    !admit_req(req, std::min<std::int32_t>(remaining, kPage * (1 + pick(3))), state_step)) {
-                    if (random() % 4 != 0) {
-                        const bool publish_state = req.computed >= kPage && req.computed % kPage == 0;
-                        finish_req(req, publish_state);
-                        histories.push_back(req.tokens);
-                    }
-                    active.erase(active.begin() + static_cast<std::ptrdiff_t>(index));
-                }
-            } else {
-                std::vector<std::pair<std::uint32_t, CacheBlockLocation>> cached;
-                for (std::uint32_t g = 0; g < static_cast<std::uint32_t>(coordinator.NumGroups()); ++g) {
-                    coordinator.GroupPrefixIndex(static_cast<std::int32_t>(g))
-                        .ForEachEntry(pool, [&](const CacheKey&, const auto& snapshot) {
-                            if (!snapshot.pinned) cached.emplace_back(g, snapshot.location);
-                        });
-                }
-                for (int i = 0; i < 3 && !cached.empty(); ++i) {
-                    const auto [g, location] = cached[pick(cached.size())];
-                    CacheCoordinatorTestAccess::EvictCachedBlock(coordinator, g, location);
-                }
-            }
-            if (HasFailure()) {
-                FAIL() << "shards=" << gpu_shards << " step=" << step;
-            }
-        }
-        for (Req& req : active) {
-            req.tables.clear();
-        }
-        EXPECT_GT(CountingIndependentPlanner::shortcuts, 100u);
-        EXPECT_GT(shared_only_evictions, 10u);
-        EXPECT_GT(independent_only_evictions, 10u);
-        EXPECT_GT(joint_evictions, 10u);
-    }
-}
-
-TEST(IndependentPoolTest, SegmentedLocationIndexRejectsInvalidBounds) {
-    EXPECT_THROW((SegmentedLocationIndex<int>{/*packing=*/0, /*parents=*/1, 0, /*first_parent=*/1}),
-                 std::runtime_error);
-    EXPECT_THROW((SegmentedLocationIndex<int>{/*packing=*/-1, /*parents=*/1, 0, /*first_parent=*/1}),
-                 std::runtime_error);
-    EXPECT_THROW((SegmentedLocationIndex<int>{/*packing=*/1, /*parents=*/-1, 0, /*first_parent=*/1}),
-                 std::runtime_error);
-    EXPECT_THROW((SegmentedLocationIndex<int>{/*packing=*/1, /*parents=*/1, 0, /*first_parent=*/0}),
-                 std::runtime_error);
-    EXPECT_THROW((SegmentedLocationIndex<int>{/*packing=*/1, /*parents=*/1, 0, /*first_parent=*/-2}),
-                 std::runtime_error);
-    SegmentedLocationIndex<int> empty_index{/*packing=*/4, /*parents=*/0, 0, /*first_parent=*/1};
-    EXPECT_EQ(empty_index.Find({1, 0}), 0);
-}
-
-TEST(IndependentPoolTest, BlockPoolDeDisguiseWideBitmapAndCrossPoolGuards) {
-    constexpr std::int32_t kSharedParents = 4;
-    constexpr std::int32_t kL1MappedHostBlocks = 130;  // spans > 2 inline 64-bit bitmap words
-    constexpr std::uint32_t kSharedGroup = 1;
-    BlockPool pool{kSharedParents, {1, 4}};
-    pool.RegisterL1MappedHostGroup(kHostGroup, kL1MappedHostBlocks);
-    pool.RegisterGroup(kSharedGroup, 4, 1);
-
-    EXPECT_EQ(pool.NumLcmBlocks(), kSharedParents);
-    EXPECT_TRUE(pool.HasL1MappedHostGroups());
-    EXPECT_TRUE(pool.IsL1MappedHostGroup(kHostGroup));
-    EXPECT_FALSE(pool.IsL1MappedHostGroup(kSharedGroup));
-    EXPECT_EQ(pool.L1MappedHostBlockCount(kHostGroup), kL1MappedHostBlocks);
-
-    const BlockPool::LocationParentRange host_range = pool.LocationParents(kHostGroup);
-    const BlockPool::LocationParentRange shared_range = pool.LocationParents(kSharedGroup);
-    EXPECT_EQ(host_range.first, kSharedParents + 1);
-    EXPECT_EQ(host_range.count, 1);
-    EXPECT_EQ(shared_range.first, 1);
-    EXPECT_EQ(shared_range.count, kSharedParents);
-    EXPECT_TRUE(pool.IsL1MappedHostParent(host_range.first));
-    EXPECT_FALSE(pool.IsL1MappedHostParent(1));
-
-    // Cross-pool guards must fail loudly.
-    EXPECT_THROW(pool.Packing(kHostGroup), std::runtime_error);
-    EXPECT_THROW(pool.MinimumParentOccupancy(kHostGroup), std::runtime_error);
-    EXPECT_THROW(pool.OccupiedLocations(host_range.first), std::runtime_error);
-    EXPECT_THROW(pool.RegisterGroup(kHostGroup, 1, 1), std::runtime_error);
-    EXPECT_THROW(pool.ResolveCacheBlockId(kSharedGroup, {host_range.first, 0}), std::runtime_error);
-    EXPECT_THROW(pool.ResolveCacheBlockId(kHostGroup, {1, 0}), std::runtime_error);
-    EXPECT_THROW(pool.AcquireBlockAt(kHostGroup, {host_range.first, 0}), std::runtime_error);
-
-    // Wide bitmap acquire / release / recycle across 64-slot word boundaries.
-    auto all_blocks = pool.AcquireBlocks(kHostGroup, kL1MappedHostBlocks);
-    ASSERT_EQ(all_blocks.size(), static_cast<std::size_t>(kL1MappedHostBlocks));
-    EXPECT_EQ(pool.NumAvailableSlots(kHostGroup), 0);
-    EXPECT_EQ(pool.NumOccupiedSlots(), kL1MappedHostBlocks);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), kSharedParents);
-    for (std::int32_t s = 0; s < kL1MappedHostBlocks; ++s) {
-        const CacheBlockLocation loc{host_range.first, s};
-        EXPECT_TRUE(pool.IsOccupied(loc));
-        EXPECT_EQ(pool.ResolveCacheBlockId(kHostGroup, loc), s + 1);
-    }
-    for (const std::int32_t released_slot : {0, 63, 64, 129}) {
-        all_blocks[static_cast<std::size_t>(released_slot)].reset();
-        EXPECT_FALSE(pool.IsOccupied({host_range.first, released_slot}));
-    }
-    EXPECT_EQ(pool.NumAvailableSlots(kHostGroup), 4);
-    EXPECT_EQ(pool.NumOccupiedSlots(), kL1MappedHostBlocks - 4);
-    auto reacquired = pool.AcquireBlocks(kHostGroup, 4);
-    ASSERT_EQ(reacquired.size(), 4u);
-    EXPECT_EQ(pool.NumAvailableSlots(kHostGroup), 0);
-    EXPECT_EQ(pool.NumOccupiedSlots(), kL1MappedHostBlocks);
-    for (const std::int32_t released_slot : {0, 63, 64, 129}) {
-        EXPECT_TRUE(pool.IsOccupied({host_range.first, released_slot}));
-    }
-    reacquired.clear();
-    all_blocks.clear();
-    EXPECT_EQ(pool.NumOccupiedSlots(), 0);
-    EXPECT_EQ(pool.NumAvailableSlots(kHostGroup), kL1MappedHostBlocks);
-}
-
-TEST(IndependentPoolTest, RejectsGdsEvictionAndHostL2CacheWithL1MappedHostPool) {
-    {
-        auto config = MixedConfig(12);
-        config.prefix_cache_evict_policy = "gds";
-        EXPECT_THROW(Scheduler{config}, std::invalid_argument);
-    }
-    {
-        auto config = MixedConfig(12);
-        config.disable_l2_cache = false;
-        config.host_allocator.total_pages = 33;
-        config.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteThrough;
-        config = WithHostPackingFromDevice(config);
-        EXPECT_THROW(Scheduler{config}, std::invalid_argument);
-    }
-    {
-        auto config = MixedConfig(12);
-        config.disable_l2_cache = false;
-        config.host_allocator.total_pages = 33;
-        config.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
-        config.evict_host_tail_checkpoints_first = true;
-        config = WithHostPackingFromDevice(config);
-        EXPECT_THROW(Scheduler{config}, std::invalid_argument);
-    }
-    {
-        Scheduler scheduler{MixedConfig(12)};
-        CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(scheduler);
-        PrefixCacheEvictionConfig gds;
-        gds.policy = PrefixCacheEvictionConfig::Policy::kGds;
-        EXPECT_THROW(coordinator.ConfigureEviction(std::move(gds)), std::invalid_argument);
-    }
-}
-
-TEST(IndependentPoolTest, PrefillWatermarkEnforcesL1MappedHostActiveRatioAndDeduplicatesPrefix) {
-    constexpr std::int32_t kHostBlocks = 10;
-    SchedulerConfig config = MixedConfig(kHostBlocks);
-    config.device_allocator.total_pages = 65;  // 64 shared LCM parents (low shared utilization)
-    for (CacheGroupConfig& group : config.cache_groups) {
-        if (!group.l1_mapped_host_pool) {
-            group.total_pages = 64 * group.cache_blocks_per_lcm_block + 1;
-        }
-    }
-    Scheduler scheduler{config};
-    CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(scheduler);
-    const Scheduler::PlanOptions no_watermark{.allow_prefill = true, .apply_prefill_watermark = false};
-
-    // First, publish a 6-block prefix so two live requests can share it.
-    const std::vector<std::int32_t> shared_prefix = MakeAlignedTokens(6, /*granularity=*/2, /*start=*/1);
-    scheduler.SubmitRequests({RequestSpec{.request_id = "seed", .tokens = shared_prefix, .max_new_tokens = 1}});
-    ASSERT_FALSE(FindForwardBatch(scheduler.NextExecutionPlan(no_watermark))->request_ids.empty());
-    scheduler.Advance(ExecutionEvent{}
-                          .With(forward::ExtendResult{.request_id = "seed", .tokens = {1001}})
-                          .With(forward::Finish{.request_id = "seed"}));
-    EXPECT_EQ(coordinator.ActiveL1MappedHostBlocks(kHostGroup), 0);
-
-    // Admit two requests sharing the 6-block prefix + 1 unique block each = 8 distinct blocks (8/10 = 0.8 <= 0.9).
-    // Without deduplication this would look like 14 > 9 blocks and falsely close the gate.
-    auto req_a_tokens = shared_prefix;
-    req_a_tokens.push_back(2001);
-    auto req_b_tokens = shared_prefix;
-    req_b_tokens.push_back(3001);
-    scheduler.SubmitRequests({RequestSpec{.request_id = "a", .tokens = req_a_tokens},
-                              RequestSpec{.request_id = "b", .tokens = req_b_tokens}});
-    ASSERT_EQ(FindForwardBatch(scheduler.NextExecutionPlan(no_watermark))->request_ids.size(), 2u);
-    scheduler.Advance(ExecutionEvent{}
-                          .With(forward::ExtendResult{.request_id = "a", .tokens = {2002}})
-                          .With(forward::ExtendResult{.request_id = "b", .tokens = {3002}}));
-    EXPECT_EQ(coordinator.ActiveL1MappedHostBlocks(kHostGroup), 8);
-
-    // Waiting request sees prefill gate OPEN at 0.80 active ratio.
-    scheduler.SubmitRequests(
-        {RequestSpec{.request_id = "waiter", .tokens = MakeAlignedTokens(1, /*granularity=*/2, /*start=*/9000)}});
-    EXPECT_TRUE(scheduler.ProbePrefillGate().wants_prefill);
-
-    // Advance a and b with decode steps that allocate 2 more distinct Host blocks -> 10/10 = 1.0 > 0.9 watermark,
-    // while shared LCM usage stays tiny (< 0.4).
-    const Scheduler::PlanOptions decode_only{.allow_prefill = false, .apply_prefill_watermark = false};
-    for (int step = 0; step < 2; ++step) {
-        const auto plan = scheduler.NextExecutionPlan(decode_only);
-        ASSERT_FALSE(FindForwardBatch(plan)->request_ids.empty());
-        scheduler.Advance(ExecutionEvent{}
-                              .With(forward::ExtendResult{.request_id = "a", .tokens = {2010 + step}})
-                              .With(forward::ExtendResult{.request_id = "b", .tokens = {3010 + step}}));
-    }
-    EXPECT_EQ(coordinator.ActiveL1MappedHostBlocks(kHostGroup), 10);
-    EXPECT_LT(static_cast<float>(scheduler.ActiveLcmBlocks()) / static_cast<float>(scheduler.TotalLcmBlocks()), 0.5F);
-    EXPECT_FALSE(scheduler.ProbePrefillGate().wants_prefill);
-
-    // Finishing both requests drops active blocks to 0 and reopens the gate.
-    scheduler.Advance(
-        ExecutionEvent{}.With(forward::Finish{.request_id = "a"}).With(forward::Finish{.request_id = "b"}));
-    EXPECT_EQ(coordinator.ActiveL1MappedHostBlocks(kHostGroup), 0);
-    EXPECT_TRUE(scheduler.ProbePrefillGate().wants_prefill);
-}
-
-TEST(IndependentPoolTest, VictimRankingFollowsBottleneckPool) {
-    const auto make_two_group_config = [](std::int32_t host_blocks, std::int32_t shared_parents) {
-        SchedulerConfig config;
-        config.role = Role::kFused;
-        config.prefix_granularity = 2;
-        config.max_scheduled_tokens = 32;
-        config.max_batch_size = 4;
-        config.max_resident_requests = 4;
-        config.device_allocator.total_pages = shared_parents + 1;
-        config.disable_l2_cache = true;
-        config.disable_prefix_cache = true;
-        config.cache_groups.push_back(CacheGroupConfig{
-            .group_id = "full_attention",
-            .block_granularity = 2,
-            .total_pages = host_blocks + 1,
-            .attn_kind = AttnKind::kFull,
-            .l1_mapped_host_pool = true,
-        });
-        config.cache_groups.push_back(CacheGroupConfig{
-            .group_id = "gpu_kv",
-            .block_granularity = 2,
-            .total_pages = shared_parents * 8 + 1,
-            .cache_blocks_per_lcm_block = 8,
-            .attn_kind = AttnKind::kFull,
-        });
-        SetTestSnapshotPool(config);
-        config.snapshot_allocator.total_pages = 33;
-        return WithHostPackingFromDevice(config);
-    };
-
-    const auto run_scenario = [&](bool l1_mapped_host_short_only) -> std::string {
-        SchedulerConfig config = make_two_group_config(
-            /*host_blocks=*/l1_mapped_host_short_only ? 12 : 64,
-            /*shared_parents=*/l1_mapped_host_short_only ? 32 : 2);
-        Scheduler scheduler{config};
-        const Scheduler::PlanOptions prefill_options{.allow_prefill = true, .apply_prefill_watermark = false};
-        const Scheduler::PlanOptions decode_options{.allow_prefill = false, .apply_prefill_watermark = false};
-        const auto admit_and_finish_prefill = [&](const RequestSpec& spec) {
-            scheduler.SubmitRequests({spec});
-            const auto plan = scheduler.NextExecutionPlan(prefill_options);
-            const auto* batch = FindForwardBatch(plan);
-            EXPECT_NE(batch, nullptr);
-            EXPECT_TRUE(std::ranges::find(batch->request_ids, spec.request_id) != batch->request_ids.end());
-            scheduler.Advance(
-                ExecutionEvent{}.With(forward::ExtendResult{.request_id = spec.request_id, .tokens = {9}}));
-        };
-
-        // `anchor` (2 prompt tokens + 2 max_new_tokens = 2 blocks) pins 2 slots of shared Parent 1 and stays exempt
-        // from retraction because its reserve covers its remaining generation.
-        admit_and_finish_prefill(RequestSpec{.request_id = "anchor", .tokens = {1, 2}, .max_new_tokens = 2});
-        // `host_heavy` (10 prompt tokens + 1 decode reserve = 6 blocks) fills the remaining 6 slots of Parent 1
-        // beside `anchor`: releasable = {shared_lcm_blocks: 0, l1_mapped_host_blocks: 6}.
-        admit_and_finish_prefill(
-            RequestSpec{.request_id = "host_heavy", .tokens = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19}});
-        // `gpu_heavy` (6 prompt tokens + 1 decode reserve = 4 blocks) opens Parent 2 alone (4/8 slots):
-        // releasable = {shared_lcm_blocks: 1, l1_mapped_host_blocks: 4}.
-        admit_and_finish_prefill(RequestSpec{.request_id = "gpu_heavy", .tokens = {30, 31, 32, 33, 34, 35}});
-
-        // Run one decode step so `host_heavy` and `gpu_heavy` transition to Decoding with 0 available tokens in
-        // their last block (still holding 6 and 4 blocks respectively; Parent 1 is 8/8 full, Parent 2 is 4/8).
-        {
-            const auto decode_plan = scheduler.NextExecutionPlan(decode_options);
-            const auto* batch = FindForwardBatch(decode_plan);
-            EXPECT_NE(batch, nullptr);
-            ExecutionEvent ev;
-            for (const std::string& rid : batch->request_ids) {
-                ev.With(forward::ExtendResult{.request_id = rid, .tokens = {10}});
-            }
-            scheduler.Advance(std::move(ev));
-        }
-
-        // Ask for a 10-token reserve (5 new blocks) on both decodes:
-        //   - l1_mapped_host_short_only: Host has 0 free blocks (needs 5), GPU has 30 empty parents -> Host-only!
-        //   - !l1_mapped_host_short_only: Host has 52 free blocks, GPU has 0 empty parents + 4 holes -> GPU-only!
-        scheduler.Advance(ExecutionEvent{}
-                              .With(forward::UpdateReserveNumTokens{.request_id = "host_heavy",
-                                                                    .reserve_num_tokens_in_next_schedule_event = 10})
-                              .With(forward::UpdateReserveNumTokens{.request_id = "gpu_heavy",
-                                                                    .reserve_num_tokens_in_next_schedule_event = 10}));
-        const auto plan = scheduler.NextExecutionPlan(decode_options);
-        const SnapshotStoreBatch* store = nullptr;
-        for (const auto& op : plan.Operations()) {
-            if (const auto* cache_op = std::get_if<CacheOperation>(&op)) {
-                if (const auto* batch = std::get_if<SnapshotStoreBatch>(cache_op)) {
-                    store = batch;
-                    break;
-                }
-            }
-        }
-        EXPECT_NE(store, nullptr);
-        return store != nullptr ? store->request_ids.front() : std::string{};
-    };
-
-    EXPECT_EQ(run_scenario(/*l1_mapped_host_short_only=*/true), "host_heavy");
-    EXPECT_EQ(run_scenario(/*l1_mapped_host_short_only=*/false), "gpu_heavy");
-}
-
-TEST(IndependentPoolTest, NoProgressAbortDetailIncludesL1MappedHostPoolSummary) {
-    SchedulerConfig config = MixedConfig(/*l1_mapped_host_blocks=*/6);
-    Scheduler scheduler{config};
-    // Pin 4 of the 6 L1 mapped host blocks externally so a valid 3-block prompt cannot be admitted alone.
-    auto pinned = SchedulerTestAccess::Pool(scheduler).AcquireBlocks(kHostGroup, 4);
-    ASSERT_EQ(pinned.size(), 4u);
-    const Scheduler::PlanOptions options{.allow_prefill = true, .apply_prefill_watermark = false};
-    scheduler.SubmitRequests(
-        {RequestSpec{.request_id = "blocked", .tokens = MakeAlignedTokens(2, /*granularity=*/2, /*start=*/1)}});
-    std::optional<SchedulerAbort> abort;
-    for (std::int64_t round = 0; round < Scheduler::kNoProgressAbortPlans + 2; ++round) {
-        const auto plan = scheduler.NextExecutionPlan(options);
-        if (!plan.aborts.empty()) {
-            abort = plan.aborts.front();
-            break;
-        }
-    }
-    ASSERT_TRUE(abort.has_value());
-    EXPECT_EQ(abort->request_id, "blocked");
-    EXPECT_EQ(abort->reason, AbortReason::kNoProgress);
-    EXPECT_NE(abort->detail.find("l1_mapped_host full_attention=2/6"), std::string::npos) << abort->detail;
-}
-
-TEST(IndependentPoolTest, EffectiveOccupancyReflectsL1MappedHostBottleneck) {
-    // 100 shared GPU LCM parents, 10 L1 mapped host blocks -> 8 Host blocks = 80% while GPU is lightly used.
-    SchedulerConfig config = MixedConfig(/*l1_mapped_host_blocks=*/10);
-    config.device_allocator.total_pages = 101;
-    config.max_scheduled_tokens = 32;
-    for (auto& group : config.cache_groups) {
-        if (!group.l1_mapped_host_pool) {
-            group.total_pages = 1 + 100 * group.cache_blocks_per_lcm_block;
-        }
-    }
-    Scheduler scheduler{config};
-    EXPECT_EQ(scheduler.EffectiveActiveLcmBlocks(), 0);
-    EXPECT_EQ(scheduler.EffectiveEmptyLcmBlocks(), 100);
-
-    // Admit one 14-token prompt (7 blocks of 2 tokens => 7/10 = 70% of L1 mapped host pool).
-    const Scheduler::PlanOptions options{.allow_prefill = true, .apply_prefill_watermark = false};
-    scheduler.SubmitRequests(
-        {RequestSpec{.request_id = "r1", .tokens = MakeAlignedTokens(7, /*granularity=*/2, /*start=*/1)}});
-    const auto plan = scheduler.NextExecutionPlan(options);
-    const auto* batch = FindForwardBatch(plan);
-    ASSERT_NE(batch, nullptr);
-    ASSERT_EQ(batch->request_ids, std::vector<std::string>{"r1"});
-
-    // Shared GPU active blocks are small (<< 80), while L1 mapped host holds 7 prompt + 1 decode reserve = 8/10 (80%).
-    EXPECT_LT(scheduler.ActiveLcmBlocks(), 20);
-    EXPECT_EQ(scheduler.EffectiveActiveLcmBlocks(), 80);
-    EXPECT_EQ(scheduler.TotalLcmBlocks() - scheduler.EffectiveEmptyLcmBlocks(), 80);
-
-    // Finish the request so blocks stay published in prefix cache (0 active, 70% resident).
-    scheduler.Advance(ExecutionEvent{}
-                          .With(forward::ExtendResult{.request_id = "r1", .tokens = {99}})
-                          .With(forward::Finish{.request_id = "r1"}));
-    (void)scheduler.NextExecutionPlan(options);
-    EXPECT_EQ(scheduler.ActiveLcmBlocks(), 0);
-    EXPECT_EQ(scheduler.EffectiveActiveLcmBlocks(), 0);
-    EXPECT_EQ(scheduler.TotalLcmBlocks() - scheduler.EffectiveEmptyLcmBlocks(), 70);
-
-    // Clear cache -> both effective gauges return to completely empty.
-    ASSERT_TRUE(scheduler.ClearCache());
-    EXPECT_EQ(scheduler.EffectiveActiveLcmBlocks(), 0);
-    EXPECT_EQ(scheduler.EffectiveEmptyLcmBlocks(), 100);
-}
-
-TEST(IndependentPoolTest, RejectsPeerConfigWithL1MappedHostPoolOnDecodeRole) {
-    SchedulerConfig config = MixedConfig(/*l1_mapped_host_blocks=*/16);
-    config.role = Role::kD;
-    config.peer_config = PeerConfig{};
-    EXPECT_THROW(config.Validate(), std::invalid_argument);
-}
-
-TEST(IndependentPoolTest, CacheStoreRejectsHostTierAndTailCheckpointPolicyWithL1MappedHostGroup) {
-    const std::array<CacheGroupSpec, 2> specs = {{
-        CacheGroupSpec{
-            .attn_kind = AttnKind::kFull,
-            .cache_blocks_per_lcm_block = 1,
-            .block_granularity = 2,
-            .l1_mapped_host_blocks = 8,
-        },
-        CacheGroupSpec{
-            .attn_kind = AttnKind::kFull,
-            .cache_blocks_per_lcm_block = 2,
-            .block_granularity = 2,
-        },
-    }};
-    BlockPool device_pool{8, std::vector<std::int32_t>{1, 2}};
-    BlockPool host_pool{8, std::vector<std::int32_t>{1, 2}};
-    EXPECT_THROW(
-        (void)MakeCoordinator(specs, /*prefix_granularity=*/2, device_pool, /*enable_l3_storage=*/false, &host_pool,
-                              /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
-                              /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0),
-        std::runtime_error);
-
-    BlockPool clean_pool{8, std::vector<std::int32_t>{1, 2}};
-    CacheCoordinator coordinator =
-        MakeCoordinator(specs, /*prefix_granularity=*/2, clean_pool, /*enable_l3_storage=*/false, /*host_pool=*/nullptr,
-                        /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
-                        /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
-    PrefixCacheEvictionConfig tail_first = PrefixCacheEvictionConfig::Lru();
-    tail_first.evict_host_tail_checkpoints_first = true;
-    EXPECT_THROW(coordinator.ConfigureEviction(tail_first), std::invalid_argument);
-}
-
-TEST(IndependentPoolTest, EffectiveAvailableAndAdmissionCurveReflectL1MappedHostBottleneck) {
-    // 100 shared GPU LCM parents, 10 L1 mapped host blocks -> L1 Host is the bottleneck.
-    SchedulerConfig config = MixedConfig(/*l1_mapped_host_blocks=*/10);
-    config.device_allocator.total_pages = 101;
-    config.max_scheduled_tokens = 32;
-    for (auto& group : config.cache_groups) {
-        if (!group.l1_mapped_host_pool) {
-            group.total_pages = 1 + 100 * group.cache_blocks_per_lcm_block;
-        }
-    }
-    Scheduler scheduler{config};
-    EXPECT_EQ(scheduler.EffectiveAvailableLcmBlocks(), 100);
-
-    const std::vector<std::int64_t> curve = scheduler.AdmissionCapacityCurve(/*token_step=*/2);
-    ASSERT_FALSE(curve.empty());
-    for (std::size_t i = 0; i < curve.size(); ++i) {
-        EXPECT_LE(curve[i], scheduler.TotalLcmBlocks());
-        if (i > 0) {
-            EXPECT_GE(curve[i], curve[i - 1]);
-        }
-    }
-    // At the max single-request extent, L1 demand saturates the projected curve near TotalLcmBlocks().
-    EXPECT_GE(curve.back(), 80);
-
-    // Admit one 14-token prompt (7 prompt + 1 decode reserve = 8/10 pinned L1 blocks -> 20% available).
-    const Scheduler::PlanOptions options{.allow_prefill = true, .apply_prefill_watermark = false};
-    scheduler.SubmitRequests(
-        {RequestSpec{.request_id = "r1", .tokens = MakeAlignedTokens(7, /*granularity=*/2, /*start=*/1)}});
-    ASSERT_NE(FindForwardBatch(scheduler.NextExecutionPlan(options)), nullptr);
-    EXPECT_GT(scheduler.AvailableLcmBlocks(), 80);
-    EXPECT_EQ(scheduler.EffectiveAvailableLcmBlocks(), 20);
-
-    // Finish the request: its 7 published L1 blocks remain resident in prefix cache,
-    // but are unpinned and evictable, so EffectiveAvailableLcmBlocks() returns to 100.
-    scheduler.Advance(ExecutionEvent{}
-                          .With(forward::ExtendResult{.request_id = "r1", .tokens = {99}})
-                          .With(forward::Finish{.request_id = "r1"}));
-    (void)scheduler.NextExecutionPlan(options);
-    EXPECT_EQ(scheduler.TotalLcmBlocks() - scheduler.EffectiveEmptyLcmBlocks(), 70);
-    EXPECT_EQ(scheduler.EffectiveAvailableLcmBlocks(), 100);
-}
-
-TEST(IndependentPoolTest, LoneRequestRecoverySkipsGpuCompactionOnL1MappedHostOnlyShortfall) {
-    SchedulerConfig config = MixedConfig(/*l1_mapped_host_blocks=*/6);
-    Scheduler scheduler{config};
-    auto pinned = SchedulerTestAccess::Pool(scheduler).AcquireBlocks(kHostGroup, 4);
-    ASSERT_EQ(pinned.size(), 4u);
-    const Scheduler::PlanOptions options{.allow_prefill = true, .apply_prefill_watermark = false};
-    scheduler.SubmitRequests(
-        {RequestSpec{.request_id = "blocked", .tokens = MakeAlignedTokens(2, /*granularity=*/2, /*start=*/1)}});
-    (void)scheduler.NextExecutionPlan(options);
-    EXPECT_EQ(scheduler.GetHostCacheStats().lone_compactions, 0u);
-}
-
-TEST(IndependentPoolTest, SegmentedLocationIndexForEachParentSliceHonorsFirstParent) {
-    constexpr std::int32_t kFirstParent = 17;
-    constexpr std::int32_t kPacking = 64;
-    SegmentedLocationIndex<std::int32_t> index{kPacking, /*parents=*/1, /*empty=*/-1, kFirstParent};
-    index.Set(CacheBlockLocation{.lcm_block_id = kFirstParent, .slot_index = 3}, 303);
-    index.Set(CacheBlockLocation{.lcm_block_id = kFirstParent, .slot_index = 41}, 410);
-
-    std::vector<std::pair<std::int32_t, std::int32_t>> visited;
-    const auto collect = [&](std::int32_t base_slot, const std::int32_t* values, std::int32_t count) {
-        for (std::int32_t i = 0; i < count; ++i) {
-            if (values[i] != -1) {
-                visited.emplace_back(base_slot + i, values[i]);
-            }
-        }
+    // Prefix B (older): populate Host L2 and evict from Device -> Host-only.
+    const std::uint64_t epoch_b = CacheCoordinatorTestAccess::NextAccessEpoch(coordinator);
+    PublishPrompt(coordinator, {"b0", "b1"}, 4, epoch_b, /*publish_state=*/true);
+    StoreHostL2(coordinator, host_pool, kStateGroup, "b1", epoch_b);
+    StoreHostL2(coordinator, host_pool, kDeviceFullGroup, "b0", epoch_b);
+    StoreHostL2(coordinator, host_pool, kDeviceFullGroup, "b1", epoch_b);
+    EvictDeviceKey(coordinator, kStateGroup, "b1");
+    EvictDeviceKey(coordinator, kDeviceFullGroup, "b1");
+    EvictDeviceKey(coordinator, kDeviceFullGroup, "b0");
+
+    // Prefix A (newer): stays on Device AND has Host L2 copies.
+    const std::uint64_t epoch_a = CacheCoordinatorTestAccess::NextAccessEpoch(coordinator);
+    PublishPrompt(coordinator, {"a0", "a1"}, 4, epoch_a, /*publish_state=*/true);
+    StoreHostL2(coordinator, host_pool, kStateGroup, "a1", epoch_a);
+    StoreHostL2(coordinator, host_pool, kDeviceFullGroup, "a0", epoch_a);
+    StoreHostL2(coordinator, host_pool, kDeviceFullGroup, "a1", epoch_a);
+    ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
+
+    const BoundaryTree::Node* node_a0 = store.Boundaries().Find(ContentHash{"a0"});
+    const BoundaryTree::Node* node_a1 = store.Boundaries().Find(ContentHash{"a1"});
+    ASSERT_NE(node_a0, nullptr);
+    ASSERT_NE(node_a1, nullptr);
+
+    // 1. BoundaryTree & Device residency accounting skip Host-primary full_attention.
+    EXPECT_TRUE(store.Boundaries().DeviceKvPageExtendsPrefix(*node_a0));
+    EXPECT_TRUE(store.Boundaries().DeviceKvPageExtendsPrefix(*node_a1));
+    EXPECT_TRUE(store.Boundaries().HasHostKvDuplicateCandidate());
+
+    std::vector<std::uint32_t> dup_groups;
+    VisitHostKvDuplicateCandidates(store, [&](const HostKvDuplicateCandidate& candidate) {
+        dup_groups.push_back(candidate.group_id);
         return true;
-    };
+    });
+    EXPECT_EQ(dup_groups, (std::vector<std::uint32_t>{kDeviceFullGroup, kDeviceFullGroup}));
+    EXPECT_EQ(store.DeviceBoundaryResidency(KeyOf(0, "a0"), 0), CacheStore::BoundaryResidency::kPartial);
+    EXPECT_FALSE(store.DeviceBoundaryComplete(*node_a0));
+    EXPECT_EQ(store.DeviceBoundaryResidency(KeyOf(0, "a1"), 0), CacheStore::BoundaryResidency::kComplete);
+    EXPECT_TRUE(store.DeviceBoundaryComplete(*node_a1));
 
-    EXPECT_TRUE(index.ForEachParentSlice(1, collect));
-    EXPECT_TRUE(visited.empty());
-    EXPECT_TRUE(index.ForEachParentSlice(kFirstParent + 1, collect));
-    EXPECT_TRUE(visited.empty());
+    // 2. BoundaryEventStatusFor: Device-primary on Device + Host-primary on Host.
+    const auto status_a1_both = coordinator.BoundaryEventStatusFor(KeyOf(0, "a1"), 0);
+    EXPECT_TRUE(status_a1_both.device_publishable);
+    EXPECT_TRUE(status_a1_both.host_publishable);
+    const auto status_b1_host_only = coordinator.BoundaryEventStatusFor(KeyOf(0, "b1"), 0);
+    EXPECT_FALSE(status_b1_host_only.device_publishable);
+    EXPECT_TRUE(status_b1_host_only.host_publishable);
 
-    EXPECT_TRUE(index.ForEachParentSlice(kFirstParent, collect));
-    EXPECT_EQ(visited, (std::vector<std::pair<std::int32_t, std::int32_t>>{{3, 303}, {41, 410}}));
+    // 3. AcquireHostSegments reclaims A's duplicate Host State + duplicate KV, sparing A's Host-primary & B.
+    AcquireHostSegmentCount(coordinator, kStateGroup, 2);
+    EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(KeyOf(kStateGroup, "a1")));
+    EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(KeyOf(kDeviceFullGroup, "a0")));
+    EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(KeyOf(kDeviceFullGroup, "a1")));
+    EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(KeyOf(kHostGroup, "a0")));
+    EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(KeyOf(kHostGroup, "a1")));
+    EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(KeyOf(kStateGroup, "b1")));
+    EXPECT_EQ(coordinator.Evictor().HostEvictions().duplicate.blocks, 1);
+    EXPECT_EQ(coordinator.Evictor().HostEvictions().duplicate_kv.blocks, 2);
+    EXPECT_EQ(coordinator.Evictor().HostEvictions().lru.blocks, 0);
+
+    const auto status_a1_dev_only = coordinator.BoundaryEventStatusFor(KeyOf(0, "a1"), 0);
+    EXPECT_TRUE(status_a1_dev_only.device_publishable);
+    EXPECT_FALSE(status_a1_dev_only.host_publishable);
+
+    // 4. Re-add safety guard: A's full_attention stays kHostOnly (not kCoveredByDevice) so older B goes via LRU.
+    StoreHostL2(coordinator, host_pool, kStateGroup, "a1", epoch_a);
+    ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 1);
+    AcquireHostSegmentCount(coordinator, kStateGroup, 5);
+    EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(KeyOf(kHostGroup, "a0")));
+    EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(KeyOf(kHostGroup, "a1")));
+    EXPECT_EQ(coordinator.Evictor().HostEvictions().duplicate.blocks, 2);
+    EXPECT_GT(coordinator.Evictor().HostEvictions().lru.blocks, 0);
+
+    // 5. Evicting Host-primary full_attention flips device_publishable to false.
+    StoreHostL2(coordinator, host_pool, kDeviceFullGroup, "a1", epoch_a);
+    EXPECT_TRUE(coordinator.BoundaryEventStatusFor(KeyOf(0, "a1"), 0).device_publishable);
+    EXPECT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coordinator, KeyOf(kHostGroup, "a1")));
+    const auto status_missing = coordinator.BoundaryEventStatusFor(KeyOf(0, "a1"), 0);
+    EXPECT_FALSE(status_missing.device_publishable);
+    EXPECT_FALSE(status_missing.host_publishable);
+    EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
 }
 
-TEST(IndependentPoolTest, SharedTiersTrackPinnedEntriesAndHostBoundaryPins) {
+TEST(UnifiedHostPoolTest, HybridKvOnlyHostPrimaryNotEvictedAsCoveredByDevice) {
+    constexpr std::int32_t kP = 2;
+    const std::vector<CacheGroupSpec> specs{HostFullSpec(kP), DeviceFullSpec(kP, 2)};
+    BlockPool device_pool{8, {1, 2}};
+    BlockPool host_pool{3, {2, 2}};
+    CacheCoordinator coordinator = MakeTestCoordinator(specs, kP, device_pool, &host_pool, /*write_back=*/true,
+                                                       /*host_l2=*/true);
+    const CacheStore& store = CacheCoordinatorTestAccess::Store(coordinator);
+
+    const std::uint64_t epoch_b = CacheCoordinatorTestAccess::NextAccessEpoch(coordinator);
+    PublishPrompt(coordinator, {"b0", "b1"}, 4, epoch_b, /*publish_state=*/false);
+    for (const std::string_view h : {"b0", "b1"}) {
+        StoreHostL2(coordinator, host_pool, 1, h, epoch_b);
+        EvictDeviceKey(coordinator, 1, h);
+    }
+
+    const std::uint64_t epoch_a = CacheCoordinatorTestAccess::NextAccessEpoch(coordinator);
+    PublishPrompt(coordinator, {"a0", "a1"}, 4, epoch_a, /*publish_state=*/false);
+    ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
+
+    const BoundaryTree::Node* node_a1 = store.Boundaries().Find(ContentHash{"a1"});
+    ASSERT_NE(node_a1, nullptr);
+    EXPECT_EQ(store.DeviceBoundaryResidency(KeyOf(0, "a1"), 0), CacheStore::BoundaryResidency::kComplete);
+    EXPECT_TRUE(store.DeviceBoundaryComplete(*node_a1));
+
+    AcquireHostSegmentCount(coordinator, 0, 1);
+    EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(KeyOf(0, "a0")));
+    EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(KeyOf(0, "a1")));
+    EXPECT_EQ(coordinator.Evictor().HostEvictions().duplicate.blocks, 0);
+    EXPECT_GT(coordinator.Evictor().HostEvictions().lru.blocks, 0);
+    EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
+}
+
+TEST(UnifiedHostPoolTest, PureHostPrimaryClosedTopologyAccounting) {
+    constexpr std::int32_t kP = 2;
+
+    // Subcase 1: Only Host-primary full_attention (no Device groups at all).
+    {
+        const std::vector<CacheGroupSpec> specs{HostFullSpec(kP)};
+        BlockPool device_pool{4, {1}};
+        BlockPool host_pool{2, {2}};
+        CacheCoordinator coordinator = MakeTestCoordinator(specs, kP, device_pool, &host_pool);
+        const CacheStore& store = CacheCoordinatorTestAccess::Store(coordinator);
+
+        PublishPrompt(coordinator, {"p0", "p1"}, 4, CacheCoordinatorTestAccess::NextAccessEpoch(coordinator), false);
+        PublishPrompt(coordinator, {"q0", "q1"}, 4, CacheCoordinatorTestAccess::NextAccessEpoch(coordinator), false);
+        ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
+
+        for (const std::string_view hash : {"p0", "p1", "q0", "q1"}) {
+            const BoundaryTree::Node* node = store.Boundaries().Find(ContentHash{hash});
+            ASSERT_NE(node, nullptr);
+            EXPECT_FALSE(store.Boundaries().DeviceKvPageExtendsPrefix(*node));
+            EXPECT_EQ(store.DeviceBoundaryResidency(KeyOf(0, hash), 0), CacheStore::BoundaryResidency::kNone);
+            EXPECT_FALSE(store.DeviceBoundaryComplete(*node));
+            const auto status = coordinator.BoundaryEventStatusFor(KeyOf(0, hash), 0);
+            EXPECT_FALSE(status.device_publishable);
+            EXPECT_TRUE(status.host_publishable);
+        }
+        EXPECT_FALSE(store.Boundaries().HasHostKvDuplicateCandidate());
+
+        AcquireHostSegmentCount(coordinator, 0, 1);
+        EXPECT_EQ(coordinator.Evictor().HostEvictions().duplicate.blocks, 0);
+        EXPECT_GT(coordinator.Evictor().HostEvictions().lru.blocks, 0);
+        EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(KeyOf(0, "q0")));
+        EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(KeyOf(0, "q1")));
+        EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
+    }
+
+    // Subcase 2: Host-primary full_attention + Device State (all closed groups kHost).
+    {
+        const std::vector<CacheGroupSpec> specs{HostFullSpec(kP), StateSpec()};
+        BlockPool device_pool{8, {1, 1}};
+        BlockPool host_pool{4, {2, 1}};
+        CacheCoordinator coordinator = MakeTestCoordinator(specs, kP, device_pool, &host_pool, /*write_back=*/true,
+                                                           /*host_l2=*/true);
+        const CacheStore& store = CacheCoordinatorTestAccess::Store(coordinator);
+
+        const std::uint64_t epoch_b = CacheCoordinatorTestAccess::NextAccessEpoch(coordinator);
+        PublishPrompt(coordinator, {"b0", "b1"}, 4, epoch_b, /*publish_state=*/true);
+        StoreHostL2(coordinator, host_pool, 1, "b1", epoch_b);
+        EvictDeviceKey(coordinator, 1, "b1");
+
+        const std::uint64_t epoch_a = CacheCoordinatorTestAccess::NextAccessEpoch(coordinator);
+        PublishPrompt(coordinator, {"a0", "a1"}, 4, epoch_a, /*publish_state=*/true);
+        StoreHostL2(coordinator, host_pool, 1, "a1", epoch_a);
+        ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
+
+        const BoundaryTree::Node* node_a0 = store.Boundaries().Find(ContentHash{"a0"});
+        const BoundaryTree::Node* node_a1 = store.Boundaries().Find(ContentHash{"a1"});
+        ASSERT_NE(node_a0, nullptr);
+        ASSERT_NE(node_a1, nullptr);
+        EXPECT_FALSE(store.Boundaries().DeviceKvPageExtendsPrefix(*node_a0));
+        EXPECT_FALSE(store.Boundaries().DeviceKvPageExtendsPrefix(*node_a1));
+        EXPECT_FALSE(store.Boundaries().HasHostKvDuplicateCandidate());
+        EXPECT_EQ(store.DeviceBoundaryResidency(KeyOf(0, "a0"), 0), CacheStore::BoundaryResidency::kNone);
+        EXPECT_EQ(store.DeviceBoundaryResidency(KeyOf(0, "a1"), 0), CacheStore::BoundaryResidency::kComplete);
+
+        for (const std::string_view hash : {"a0", "a1"}) {
+            const auto status = coordinator.BoundaryEventStatusFor(KeyOf(0, hash), 0);
+            EXPECT_FALSE(status.device_publishable);
+            EXPECT_TRUE(status.host_publishable);
+        }
+
+        AcquireHostSegmentCount(coordinator, 1, 3);
+        EXPECT_EQ(coordinator.Evictor().HostEvictions().duplicate.blocks, 1);
+        EXPECT_GT(coordinator.Evictor().HostEvictions().lru.blocks, 0);
+        EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(KeyOf(0, "a0")));
+        EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(KeyOf(0, "a1")));
+
+        EXPECT_FALSE(store.Boundaries().HasDeadOrGapNodes());
+        EXPECT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coordinator, KeyOf(0, "a0")));
+        EXPECT_TRUE(store.Boundaries().HasDeadOrGapNodes());
+        EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
+    }
+}
+
+TEST(UnifiedHostPoolTest, SharedTiersTrackPinnedEntriesAndHostBoundaryPins) {
     BlockPool device(2, {1});
     BlockPool host(2, {1});
     BlockPool disk(2, {1});
-    BoundaryTree tree(BoundaryTree::Config{.prefix_granularity = 8,
+    BoundaryTree tree{BoundaryTree::Config{.prefix_granularity = 8,
                                            .closed_blocks_per_page = 1,
                                            .num_state_groups = 0,
                                            .has_prefix_closed_groups = true,
                                            .has_host_tier = true,
                                            .has_disk_tier = true,
                                            .queue_dead_candidates = true},
-                      /*checkpoints=*/nullptr);
+                      nullptr};
     PrefixCacheIndex index(0);
     index.TrackBoundaries(tree, device, &host, &disk, /*state=*/false, /*closed=*/true);
-    const CacheKey key{.group_id = 0, .content_hash = ContentHash{"page"}, .page_offset = 0};
+    const CacheKey key = KeyOf(0, "shared");
     for (BlockPool* pool : {&device, &host, &disk}) {
         CacheBlockRef block = pool->AcquireBlock(0);
-        index.Register(*pool, block, key, /*access_epoch=*/1, /*logical_block_index=*/0, CacheBoundaryKind::kChunk,
-                       /*newly_cached=*/nullptr, /*session=*/nullptr);
+        ASSERT_TRUE(block);
+        index.Register(*pool, block, key, 1, 0, CacheBoundaryKind::kChunk, nullptr, nullptr);
         const auto* node = tree.Find(key.content_hash);
         ASSERT_NE(node, nullptr);
         EXPECT_EQ(index.NumPinnedEntries(*pool), 1);
@@ -1626,80 +654,1198 @@ TEST(IndependentPoolTest, SharedTiersTrackPinnedEntriesAndHostBoundaryPins) {
         EXPECT_EQ(index.NumPinnedEntries(*pool), 1);
         EXPECT_EQ(node->PinnedHostEntries(), pool == &host ? 1 : 0);
         hit.reset();
-        EXPECT_EQ(node->PinnedHostEntries(), 0);
         EXPECT_EQ(index.NumPinnedEntries(*pool), 0);
+        EXPECT_EQ(node->PinnedHostEntries(), 0);
+        EXPECT_TRUE(index.Invalidate(*pool, key));
     }
 }
 
-TEST(IndependentPoolTest, PrefixCacheIndexTracksPinnedEntryCountAcrossPinLifecycle) {
-    BlockPool pool{/*num_lcm_blocks=*/4, {1}};
-    pool.RegisterL1MappedHostGroup(kHostGroup, /*usable_blocks=*/8);
+TEST(UnifiedHostPoolTest, PrefillWatermarkCountsRetainedHostPagesOfRetractedRequest) {
+    SchedulerConfig config = HostPrimaryTwoGroupConfig(Role::kFused, /*host_pages=*/10, /*gpu_pages=*/32);
+    config.debug_force_retraction_interval = 3;
+    config.debug_force_retraction_max_per_request = 1;
+    Scheduler scheduler{config};
+
+    scheduler.SubmitRequests({
+        Req("r1", MakeAlignedTokens(3, 2, 1)),
+        Req("r2", MakeAlignedTokens(5, 2, 101)),
+    });
+    const auto p1 = scheduler.NextExecutionPlan(DefaultPlanOptions());
+    ASSERT_NE(FindForwardBatch(p1), nullptr);
+    ASSERT_EQ(FindForwardBatch(p1)->request_ids.size(), 2u);
+    CompleteBatchForTest(scheduler, p1, {}, 300);
+
+    const auto p2 = scheduler.NextExecutionPlan(DecodePlanOptions());
+    ASSERT_NE(FindForwardBatch(p2), nullptr);
+    CompleteBatchForTest(scheduler, p2, {}, 301);
+
+    const auto p3 = StepExpectSnapshot(scheduler, DecodePlanOptions(), "r1");
+    CompleteBatchForTest(scheduler, p3, {}, 302);
+
+    EXPECT_EQ(scheduler.HostPoolActiveBlocks(), 10);
+    scheduler.SubmitRequests({Req("wait", {501, 502})});
+    EXPECT_FALSE(scheduler.ProbePrefillGate().wants_prefill);
+    EXPECT_TRUE(SchedulerInvariantViolations(scheduler).empty());
+}
+
+TEST(UnifiedHostPoolTest, HostShortfallAbortsRetractedInPlaceRequestBeforeLiveDecode) {
+    SchedulerConfig config = HostPrimaryTwoGroupConfig(Role::kFused, /*host_pages=*/12, /*gpu_pages=*/32);
+    config.debug_force_retraction_interval = 3;
+    config.debug_force_retraction_max_per_request = 1;
+    Scheduler scheduler{config};
+
+    scheduler.SubmitRequests({
+        Req("r1", MakeAlignedTokens(2, 2, 1)),
+        Req("r2", MakeAlignedTokens(3, 2, 101)),
+        Req("r3", MakeAlignedTokens(4, 2, 201)),
+    });
+    const auto p1 = scheduler.NextExecutionPlan(DefaultPlanOptions());
+    ASSERT_NE(FindForwardBatch(p1), nullptr);
+    ASSERT_EQ(FindForwardBatch(p1)->request_ids.size(), 3u);
+    CompleteBatchForTest(scheduler, p1, {}, 300);
+    EXPECT_EQ(scheduler.CacheGroupAvailablePages("full_attention"), 0);
+
+    const auto p2 = scheduler.NextExecutionPlan(DecodePlanOptions());
+    ASSERT_NE(FindForwardBatch(p2), nullptr);
+    CompleteBatchForTest(scheduler, p2, {}, 310);
+
+    const auto p3 = StepExpectSnapshot(scheduler, DecodePlanOptions(), "r1");
+    ASSERT_TRUE(p3.aborts.empty());
+    ASSERT_NE(FindForwardBatch(p3), nullptr);
+    EXPECT_EQ(FindForwardBatch(p3)->request_ids, (std::vector<std::string>{"r2", "r3"}));
+    CompleteBatchForTest(scheduler, p3, {}, 320);
+
+    // Plan 4: Host shortfall must abort retracted r1 before live decodes r2/r3.
+    const auto p4 = scheduler.NextExecutionPlan(DecodePlanOptions());
+    ASSERT_EQ(p4.aborts.size(), 1u);
+    EXPECT_EQ(p4.aborts.front().request_id, "r1");
+    EXPECT_EQ(p4.aborts.front().reason, AbortReason::kImageDoesNotFit);
+    ASSERT_NE(FindForwardBatch(p4), nullptr);
+    EXPECT_EQ(FindForwardBatch(p4)->request_ids, std::vector<std::string>{"r2"});
+    CompleteBatchForTest(scheduler, p4, {}, 330);
+
+    const auto p5 = scheduler.NextExecutionPlan(DecodePlanOptions());
+    EXPECT_TRUE(p5.aborts.empty());
+    ASSERT_NE(FindForwardBatch(p5), nullptr);
+    EXPECT_EQ(FindForwardBatch(p5)->request_ids, (std::vector<std::string>{"r2", "r3"}));
+    CompleteBatchForTest(scheduler, p5, {"r2", "r3"}, 340);
+
+    (void)scheduler.NextExecutionPlan(DecodePlanOptions());
+    ExpectClearCacheClean(scheduler, 12);
+}
+
+class UnifiedHostW8Test : public SchedulerTestSuite {
+protected:
+    static SchedulerConfig W8Config(Role role, std::int32_t host_pages, std::int32_t gpu_pages) {
+        SchedulerConfig config = HostPrimaryTwoGroupConfig(role, host_pages, gpu_pages, /*granularity=*/128);
+        config.decode_input_tokens = 8;
+        config.max_scheduled_tokens = 2048;
+        config.max_batch_size = 8;
+        config.max_resident_requests = 8;
+        if (role == Role::kD) config.max_remote_admissions_per_round = 8;
+        SetTestSnapshotPool(config);
+        return config;
+    }
+
+    void StartDecode(const std::vector<std::int32_t>& prompt_lengths) {
+        std::vector<std::string> ids;
+        for (const auto length : prompt_lengths) {
+            const auto& id = ids.emplace_back("r" + std::to_string(ids.size()));
+            Submit(Req(id, std::vector<std::int32_t>(static_cast<std::size_t>(length), 42)));
+            if (Config().role == Role::kD) {
+                scheduler_->Advance(ExecutionEvent{}.With(pd::BootstrappedEvent{id}));
+            }
+        }
+        const auto prefill = PlanOnce();
+        const auto* prompts = Config().role == Role::kD ? FindRemoteAdmission(prefill) : FindForwardBatch(prefill);
+        ASSERT_NE(prompts, nullptr);
+        ASSERT_EQ(prompts->request_ids, ids);
+        for (const auto& id : ids) {
+            if (Config().role == Role::kD) {
+                scheduler_->Advance(ExecutionEvent{}.With(pd::RemotePrefillDoneEvent{id, 300}));
+            } else {
+                SendForwardDone(id, {300});
+            }
+        }
+        const auto decode = PlanOnce();
+        ASSERT_NE(FindForwardBatch(decode), nullptr);
+        ASSERT_EQ(FindForwardBatch(decode)->request_ids, ids);
+        for (const auto& id : ids) SendForwardDone(id, {301});
+    }
+};
+
+class UnifiedHostIdleRestoreTest : public UnifiedHostW8Test, public ::testing::WithParamInterface<Role> {
+    SchedulerConfig MakeConfig() override {
+        auto config = W8Config(GetParam(), /*host_pages=*/6, /*gpu_pages=*/32);
+        config.debug_force_retraction_interval = 1;
+        config.debug_force_retraction_max_per_request = 1;
+        return config;
+    }
+};
+
+TEST_P(UnifiedHostIdleRestoreTest, RestoresFeasibleImageBeyondNormalScanBeforeAborting) {
+    ASSERT_NO_FATAL_FAILURE(StartDecode({120, 119, 118, 117, 110}));
+    for (int i = 0; i < 5; ++i) {
+        const auto plan = PlanOnce();
+        ASSERT_TRUE(plan.aborts.empty());
+        ASSERT_EQ(FindRestore(plan), nullptr);
+        ASSERT_NE(FindSnapshotStore(plan), nullptr);
+        AckImageStores(plan);
+        if (const auto* batch = FindForwardBatch(plan)) {
+            for (const auto& id : batch->request_ids) SendForwardDone(id, {302 + i});
+        }
+    }
+    ASSERT_EQ(scheduler_->RetractedSize(), 5u);
+    ASSERT_EQ(scheduler_->CacheGroupAvailablePages("full_attention"), 1);
+    const auto plan = PlanOnce();
+    EXPECT_TRUE(plan.aborts.empty());
+    ASSERT_NE(FindRestore(plan), nullptr);
+    EXPECT_EQ(FindRestore(plan)->request_ids, std::vector<std::string>{"r4"});
+    AckRestores(plan);
+    const auto resumed = PlanOnce();
+    ASSERT_NE(FindForwardBatch(resumed), nullptr);
+    EXPECT_EQ(FindForwardBatch(resumed)->request_ids, std::vector<std::string>{"r4"});
+    EXPECT_TRUE(resumed.aborts.empty());
+    EXPECT_EQ(scheduler_->RetractedSize(), 4u);
+
+    SendForwardDone("r4", {308});
+    SendFinish("r4");
+    const auto next = PlanOnce();
+    EXPECT_TRUE(next.aborts.empty());
+    ASSERT_NE(FindRestore(next), nullptr);
+    EXPECT_EQ(FindRestore(next)->request_ids, std::vector<std::string>{"r0"});
+    AckRestores(next);
+    EXPECT_EQ(scheduler_->RetractedSize(), 3u);
+    EXPECT_TRUE(SchedulerInvariantViolations(*scheduler_).empty());
+}
+
+INSTANTIATE_TEST_SUITE_P(Roles, UnifiedHostIdleRestoreTest, ::testing::Values(Role::kD, Role::kFused));
+
+class UnifiedHostStoreAckTest : public UnifiedHostW8Test, public ::testing::WithParamInterface<bool> {
+    SchedulerConfig MakeConfig() override {
+        auto config = W8Config(Role::kD, /*host_pages=*/7, /*gpu_pages=*/6);
+        config.overlap_schedule_depth = 1;
+        return config;
+    }
+};
+
+TEST_P(UnifiedHostStoreAckTest, NewPromptWaitsForHostCapacityOnEitherSideOfStoreAck) {
+    ASSERT_NO_FATAL_FAILURE(StartDecode({376, 376}));
+    const auto pressure = PlanOnce();
+    ASSERT_TRUE(pressure.aborts.empty());
+    ASSERT_NE(FindSnapshotStore(pressure), nullptr);
+    ASSERT_EQ(FindSnapshotStore(pressure)->request_ids, std::vector<std::string>{"r0"});
+    ASSERT_NE(FindForwardBatch(pressure), nullptr);
+    ASSERT_EQ(FindForwardBatch(pressure)->request_ids, std::vector<std::string>{"r1"});
+    const bool store_landed = GetParam();
+    if (store_landed) AckImageStores(pressure);
+
+    Submit(Req("new", std::vector<std::int32_t>(160, 99)));
+    scheduler_->Advance(ExecutionEvent{}.With(pd::BootstrappedEvent{"new"}));
+    const auto next = PlanOnce();
+    EXPECT_TRUE(next.aborts.empty());
+    EXPECT_FALSE(next.remote_prefill.has_value());
+    ASSERT_NE(FindForwardBatch(next), nullptr);
+    EXPECT_EQ(FindForwardBatch(next)->request_ids, std::vector<std::string>{"r1"});
+    if (!store_landed) AckImageStores(pressure);
+
+    SendForwardDone("r1", {302});
+    SendForwardDone("r1", {303});
+    SendFinish("r1");
+    const auto restore = PlanOnce();
+    ASSERT_TRUE(restore.aborts.empty());
+    ASSERT_NE(FindRestore(restore), nullptr);
+    EXPECT_EQ(FindRestore(restore)->request_ids, std::vector<std::string>{"r0"});
+    AckRestores(restore);
+    EXPECT_TRUE(SchedulerInvariantViolations(*scheduler_).empty());
+}
+
+INSTANTIATE_TEST_SUITE_P(AckTiming, UnifiedHostStoreAckTest, ::testing::Bool());
+
+class UnifiedHostReadmissionShortfallTest : public ::testing::TestWithParam<Role> {};
+
+TEST_P(UnifiedHostReadmissionShortfallTest, AbortsNewestHolderAndRestoresOldestWithoutDeadlock) {
+    const Role role = GetParam();
+    SchedulerConfig config = HostPrimaryTwoGroupConfig(role, /*host_pages=*/6, /*gpu_pages=*/32);
+    config.debug_force_retraction_interval = 1;
+    config.debug_force_retraction_max_per_request = 1;
+    Scheduler scheduler{config};
+
+    scheduler.SubmitRequests({Req("r1", {1, 2, 3, 4}), Req("r2", {101, 102, 103, 104})});
+    if (role == Role::kD) {
+        scheduler.Advance(ExecutionEvent{}.With(pd::BootstrappedEvent{"r1"}).With(pd::BootstrappedEvent{"r2"}));
+        ASSERT_TRUE(scheduler.NextExecutionPlan(DefaultPlanOptions()).remote_prefill.has_value());
+        scheduler.Advance(
+            ExecutionEvent{}.With(pd::RemotePrefillDoneEvent{"r1", 300}).With(pd::RemotePrefillDoneEvent{"r2", 301}));
+    } else {
+        const auto plan = scheduler.NextExecutionPlan(DefaultPlanOptions());
+        ASSERT_NE(FindForwardBatch(plan), nullptr);
+        CompleteBatchForTest(scheduler, plan, {}, 300);
+    }
+    ASSERT_EQ(scheduler.CacheGroupAvailablePages("full_attention"), 0);
+
+    const auto p_dec = scheduler.NextExecutionPlan(DecodePlanOptions());
+    ASSERT_NE(FindForwardBatch(p_dec), nullptr);
+    CompleteBatchForTest(scheduler, p_dec, {}, 310);
+
+    CompleteBatchForTest(scheduler, StepExpectSnapshot(scheduler, DecodePlanOptions(), "r1"), {}, 320);
+    (void)StepExpectSnapshot(scheduler, DecodePlanOptions(), "r2");
+    ASSERT_EQ(scheduler.ActiveLcmBlocks(), 0);
+    ASSERT_EQ(scheduler.CacheGroupAvailablePages("full_attention"), 0);
+
+    const auto p_rec = StepExpectRestore(scheduler, DecodePlanOptions(), "r1");
+    ASSERT_EQ(p_rec.aborts.size(), 1u);
+    EXPECT_EQ(p_rec.aborts.front().request_id, "r2");
+    EXPECT_EQ(p_rec.aborts.front().reason, AbortReason::kImageDoesNotFit);
+
+    const auto p_res = scheduler.NextExecutionPlan(DecodePlanOptions());
+    ASSERT_NE(FindForwardBatch(p_res), nullptr);
+    EXPECT_EQ(FindForwardBatch(p_res)->request_ids, std::vector<std::string>{"r1"});
+    CompleteBatchForTest(scheduler, p_res, {"r1"}, 330);
+
+    (void)scheduler.NextExecutionPlan(DecodePlanOptions());
+    ExpectClearCacheClean(scheduler, 6);
+}
+
+INSTANTIATE_TEST_SUITE_P(Roles, UnifiedHostReadmissionShortfallTest, ::testing::Values(Role::kD, Role::kFused));
+
+TEST(UnifiedHostPoolTest, ReadmissionHostShortfallAbortsMidPrefillBeforeNewerStreamingDecode) {
+    SchedulerConfig config = HostPrimaryTwoGroupConfig(Role::kFused, /*host_pages=*/6, /*gpu_pages=*/4);
+    config.max_scheduled_tokens = 3;
+    config.debug_force_retraction_interval = 1;
+    config.debug_force_retraction_max_per_request = 1;
+    config.snapshot_allocator.total_pages = 16;
+    Scheduler scheduler{config};
+
+    scheduler.SubmitRequests({Req("d1", {1, 2})});
+    StepSingleExtend(scheduler, DefaultPlanOptions(), "d1", {10});
+
+    scheduler.SubmitRequests({Req("p1", {21, 22, 23, 24, 25})});
+    StepSingleExtend(scheduler, DefaultPlanOptions(), "p1", {});
+
+    std::vector<std::uint32_t> p1_store_ops;
+    scheduler.SubmitRequests({Req("d2", {51, 52})});
+    const auto p3 = StepExpectSnapshot(scheduler, DefaultPlanOptions(), "p1", /*ack_now=*/false, &p1_store_ops);
+    ASSERT_TRUE(p3.aborts.empty());
+    scheduler.Advance(ExecutionEvent{}.With(forward::ExtendResult{.request_id = "d1", .tokens = {11}}));
+
+    (void)StepExpectSnapshot(scheduler, DefaultPlanOptions(), "d1", /*ack_now=*/true);
+    AckSnapshots(scheduler, p1_store_ops);
+    scheduler.Advance(ExecutionEvent{}.With(forward::ExtendResult{.request_id = "d2", .tokens = {20}}));
+
+    const auto p5 = scheduler.NextExecutionPlan(DecodePlanOptions());
+    EXPECT_EQ(FindRestore(p5), nullptr);
+    scheduler.Advance(ExecutionEvent{}.With(forward::ExtendResult{.request_id = "d2", .tokens = {21}}));
+
+    (void)StepExpectSnapshot(scheduler, DecodePlanOptions(), "d2");
+
+    // Plan 7: recovery must abort mid-prefill p1 before streaming decodes d2/d1, and restore d1.
+    const auto p7 = StepExpectRestore(scheduler, DecodePlanOptions(), "d1");
+    ASSERT_EQ(p7.aborts.size(), 1u);
+    EXPECT_EQ(p7.aborts.front().request_id, "p1");
+    EXPECT_EQ(p7.aborts.front().reason, AbortReason::kImageDoesNotFit);
+
+    const auto p8 = StepExpectRestore(scheduler, DecodePlanOptions(), "d2");
+    EXPECT_TRUE(p8.aborts.empty());
+    CompleteBatchForTest(scheduler, p8, {"d1"}, 12);
+
+    const auto p9 = scheduler.NextExecutionPlan(DecodePlanOptions());
+    EXPECT_TRUE(p9.aborts.empty());
+    ASSERT_NE(FindForwardBatch(p9), nullptr);
+    EXPECT_EQ(FindForwardBatch(p9)->request_ids, std::vector<std::string>{"d2"});
+    CompleteBatchForTest(scheduler, p9, {"d2"}, 23);
+
+    (void)scheduler.NextExecutionPlan(DecodePlanOptions());
+    ExpectClearCacheClean(scheduler);
+}
+
+TEST(UnifiedHostPoolTest, RetractedHostShortfallPrefersVictimThatReleasesHostPages) {
+    SchedulerConfig config =
+        HostPrimaryTwoGroupConfig(Role::kFused, /*host_pages=*/6, /*gpu_pages=*/32, /*granularity=*/2,
+                                  /*disable_prefix_cache=*/false);
+    config.debug_force_retraction_interval = 3;
+    config.debug_force_retraction_max_per_request = 1;
+    config.snapshot_allocator.total_pages = 16;
+    Scheduler scheduler{config};
+
+    std::vector<std::uint32_t> pending_stores;
+    const auto run_and_retract = [&](const std::string& rid, std::vector<std::int32_t> prompt, std::int32_t tok_base) {
+        scheduler.SubmitRequests({Req(rid, std::move(prompt))});
+        StepSingleExtend(scheduler, DefaultPlanOptions(), rid, {tok_base});
+        StepSingleExtend(scheduler, DecodePlanOptions(), rid, {tok_base + 1});
+        (void)StepExpectSnapshot(scheduler, DecodePlanOptions(), rid, /*ack_now=*/false, &pending_stores);
+    };
+    run_and_retract("r_private", {1, 2, 3}, 200);
+    run_and_retract("r_shared", {101, 102, 103}, 300);
+
+    (void)scheduler.NextExecutionPlan(DecodePlanOptions());
+    scheduler.SubmitRequests({Req("r_active", {101, 102, 103, 300, 105, 106})});
+    StepSingleExtend(scheduler, DefaultPlanOptions(), "r_active", {400});
+    StepSingleExtend(scheduler, DecodePlanOptions(), "r_active", {401});
+    AckSnapshots(scheduler, pending_stores);
+    ASSERT_EQ(scheduler.CacheGroupAvailablePages("full_attention"), 0);
+
+    // Newer Retracted r_shared shares all its Host pages with r_active -> abort r_private.
+    scheduler.Advance(ExecutionEvent{}.With(
+        forward::UpdateReserveNumTokens{.request_id = "r_active", .reserve_num_tokens_in_next_schedule_event = 4}));
+    const auto p_ab = scheduler.NextExecutionPlan(DecodePlanOptions());
+    ASSERT_EQ(p_ab.aborts.size(), 1u);
+    EXPECT_EQ(p_ab.aborts.front().request_id, "r_private");
+    EXPECT_EQ(p_ab.aborts.front().reason, AbortReason::kImageDoesNotFit);
+    EXPECT_EQ(scheduler.RetractedSize(), 1u);
+    CompleteBatchForTest(scheduler, p_ab, {"r_active"}, 402);
+
+    ASSERT_TRUE(StepExpectRestore(scheduler, DecodePlanOptions(), "r_shared").aborts.empty());
+    const auto p_res = scheduler.NextExecutionPlan(DecodePlanOptions());
+    ASSERT_NE(FindForwardBatch(p_res), nullptr);
+    EXPECT_EQ(FindForwardBatch(p_res)->request_ids, std::vector<std::string>{"r_shared"});
+    CompleteBatchForTest(scheduler, p_res, {"r_shared"}, 302);
+
+    (void)scheduler.NextExecutionPlan(DecodePlanOptions());
+    ExpectClearCacheClean(scheduler, 6);
+}
+
+TEST(UnifiedHostPoolTest, RetractedHostShortfallBreaksMutualSharingTieWithoutDeadlock) {
+    SchedulerConfig config =
+        HostPrimaryTwoGroupConfig(Role::kFused, /*host_pages=*/5, /*gpu_pages=*/32, /*granularity=*/2,
+                                  /*disable_prefix_cache=*/false);
+    config.debug_force_retraction_interval = 3;
+    config.debug_force_retraction_max_per_request = 1;
+    config.snapshot_allocator.total_pages = 16;
+    Scheduler scheduler{config};
+
+    std::vector<std::uint32_t> pending_stores;
+    for (const std::string& rid : {std::string{"r1"}, std::string{"r2"}}) {
+        scheduler.SubmitRequests({Req(rid, {1, 2, 3})});
+        StepSingleExtend(scheduler, DefaultPlanOptions(), rid, {200});
+        StepSingleExtend(scheduler, DecodePlanOptions(), rid, {201});
+        scheduler.Advance(ExecutionEvent{}.With(
+            forward::UpdateReserveNumTokens{.request_id = rid, .reserve_num_tokens_in_next_schedule_event = 8}));
+        (void)StepExpectSnapshot(scheduler, DecodePlanOptions(), rid, /*ack_now=*/false, &pending_stores);
+    }
+    AckSnapshots(scheduler, pending_stores);
+
+    const auto plan = scheduler.NextExecutionPlan(DecodePlanOptions());
+    ASSERT_EQ(plan.aborts.size(), 2u);
+    EXPECT_EQ(plan.aborts[0].request_id, "r2");
+    EXPECT_EQ(plan.aborts[0].reason, AbortReason::kImageDoesNotFit);
+    EXPECT_EQ(plan.aborts[1].request_id, "r1");
+    EXPECT_EQ(plan.aborts[1].reason, AbortReason::kImageDoesNotFit);
+    EXPECT_EQ(scheduler.RetractedSize(), 0u);
+    ExpectClearCacheClean(scheduler, 5);
+}
+
+TEST(UnifiedHostPoolTest, MixedModeDecodeProgressesWhenNewPromptsSealedByRetractedRequest) {
+    SchedulerConfig config;
+    config.role = Role::kFused;
+    config.enable_mixed_prefill_decode = true;
+    config.state_checkpoint_in_forward = true;
+    config.prefix_granularity = 4;
+    config.max_scheduled_tokens = 8;
+    config.decode_input_tokens = 2;
+    config.max_batch_size = 4;
+    config.max_resident_requests = 4;
+    config.device_allocator.total_pages = 33;
+    config.host_allocator.total_pages = 6;
+    config.disable_l2_cache = true;
+    config.disable_prefix_cache = false;
+    config.debug_force_retraction_interval = 3;
+    config.debug_force_retraction_max_per_request = 1;
+    config.cache_groups = {
+        HostGroupCfg("full_attention", 4, 6),
+        StateGroupCfg("linear_attention_0", 33, /*ckpt_grain=*/8),
+        DeviceFullGroupCfg("gpu_kv", 4, 129, /*packing=*/4),
+    };
+    config.host_group_packing = {1, 1, 4};
+    SetTestSnapshotPool(config);
+    config.snapshot_allocator.total_pages = 16;
+    Scheduler scheduler{config};
+    const auto mixed = DefaultPlanOptions();
+
+    std::vector<std::uint32_t> pending_stores;
+    scheduler.SubmitRequests({Req("r1", {1, 2, 3, 4, 5})});
+    StepSingleExtend(scheduler, mixed, "r1", {200});
+    StepSingleExtend(scheduler, mixed, "r1", {201});
+    (void)StepExpectSnapshot(scheduler, mixed, "r1", /*ack_now=*/false, &pending_stores);
+
+    scheduler.SubmitRequests({Req("r2", {11, 12, 13, 14, 15})});
+    StepSingleExtend(scheduler, mixed, "r2", {300});
+    AckSnapshots(scheduler, pending_stores);
+    ASSERT_EQ(scheduler.CacheGroupAvailablePages("full_attention"), 0);
+    scheduler.SubmitRequests({Req("r_wait", {21, 22, 23, 24, 25})});
+
+    // Mixed mode must NOT reserve MinPrefillChunkTokens for sealed r_wait: r2 decodes immediately.
+    const auto p_dec = scheduler.NextExecutionPlan(mixed);
+    ASSERT_NE(FindForwardBatch(p_dec), nullptr);
+    EXPECT_EQ(FindForwardBatch(p_dec)->request_ids, std::vector<std::string>{"r2"});
+    CompleteBatchForTest(scheduler, p_dec, {"r2"}, 301);
+
+    (void)StepExpectRestore(scheduler, mixed, "r1");
+    bool r1_finished = false;
+    bool r_wait_finished = false;
+    for (int step = 0; step < 8 && !(r1_finished && r_wait_finished); ++step) {
+        const auto plan = scheduler.NextExecutionPlan(mixed);
+        const auto* batch = FindForwardBatch(plan);
+        ASSERT_NE(batch, nullptr);
+        ExecutionEvent ev;
+        for (const std::string& rid : batch->request_ids) {
+            if (rid == "r1") {
+                ev.With(forward::ExtendResult{.request_id = "r1", .tokens = {202}})
+                    .With(forward::Finish{.request_id = "r1"});
+                r1_finished = true;
+            } else if (rid == "r_wait") {
+                ev.With(forward::ExtendResult{.request_id = "r_wait", .tokens = {400}})
+                    .With(forward::Finish{.request_id = "r_wait"});
+                r_wait_finished = true;
+            }
+        }
+        scheduler.Advance(std::move(ev));
+    }
+    EXPECT_TRUE(r1_finished);
+    EXPECT_TRUE(r_wait_finished);
+    (void)scheduler.NextExecutionPlan(mixed);
+    ExpectClearCacheClean(scheduler, 5);
+}
+
+// ─── Adversarial Audit P0 / P1 / P2 Regression Tests ─────────────────────────
+
+TEST(UnifiedHostPoolTest, DeviceOomWithColdHostPrefixCacheReportsDeviceOnlyShortfallAndRetracts) {
+    // Part 1: Direct CacheCoordinator::Admit shortfall check.
     {
-        PrefixCacheIndex index(kHostGroup);
-        const auto make_key = [](std::string_view name) {
-            return CacheKey{.group_id = kHostGroup, .content_hash = ContentHash{name}, .page_offset = 0};
-        };
-        const auto pinned = [&] { return index.NumPinnedEntries(pool); };
+        constexpr std::int32_t kP = 2;
+        const std::vector<CacheGroupSpec> specs{HostFullSpec(kP), StateSpec()};
+        BlockPool device_pool{2, {1, 1}};
+        BlockPool host_pool{4, {2, 1}};
+        host_pool.SetRetractionParentReserve(1);
+        CacheCoordinator coordinator = MakeTestCoordinator(specs, kP, device_pool, &host_pool, false, false,
+                                                           /*snapshot_pool=*/&host_pool);
 
-        EXPECT_EQ(pinned(), 0);
-
-        // Registering keeps the entry pinned until the caller's ref drops.
-        CacheBlockRef a = pool.AcquireBlock(kHostGroup);
-        ASSERT_TRUE(a);
-        index.Register(pool, a, make_key("a"), /*access_epoch=*/1, /*logical_block_index=*/0, CacheBoundaryKind::kChunk,
-                       /*newly_cached=*/nullptr, /*session=*/nullptr);
-        EXPECT_EQ(pinned(), 1);
-
-        // Deduplicating an already-pinned entry does not double count.
-        CacheBlockRef a_dup = pool.AcquireBlock(kHostGroup);
-        ASSERT_TRUE(a_dup);
-        index.Register(pool, a_dup, make_key("a"), /*access_epoch=*/2, /*logical_block_index=*/0,
-                       CacheBoundaryKind::kChunk,
-                       /*newly_cached=*/nullptr, /*session=*/nullptr);
-        EXPECT_EQ(pinned(), 1);
-
-        a.reset();
-        EXPECT_EQ(pinned(), 1);
-        a_dup.reset();
-        EXPECT_EQ(pinned(), 0);
-
-        // Find() pins an unpinned entry and decrements once released.
-        {
-            CacheBlockRef found = index.Find(pool, make_key("a"));
-            ASSERT_TRUE(found);
-            EXPECT_EQ(pinned(), 1);
-            CacheBlockRef found2 = index.Find(pool, make_key("a"));
-            ASSERT_TRUE(found2);
-            EXPECT_EQ(pinned(), 1);
+        for (int i = 0; i < 3; ++i) {
+            PublishPrompt(coordinator, {"c" + std::to_string(i) + "_0", "c" + std::to_string(i) + "_1"}, 4,
+                          CacheCoordinatorTestAccess::NextAccessEpoch(coordinator), /*publish_state=*/true);
         }
-        EXPECT_EQ(pinned(), 0);
+        ASSERT_EQ(host_pool.NumEffectiveEmptyLcmBlocks(), 0);
+        ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 1);
 
-        // Relocate preserves pinned accounting across the block swap.
-        CacheBlockRef b = pool.AcquireBlock(kHostGroup);
+        std::vector<BlockTable> pin1(specs.size()), pin2(specs.size()), blocked(specs.size());
+        ASSERT_TRUE(AdmitForTest(coordinator, pin1, /*num_tokens=*/2).has_value());
+        ASSERT_TRUE(AdmitForTest(coordinator, pin2, /*num_tokens=*/2).has_value());
+        ASSERT_EQ(device_pool.NumEmptyLcmBlocks(), 0);
+        ASSERT_EQ(host_pool.NumEffectiveEmptyLcmBlocks(), 0);
+
+        ASSERT_FALSE(AdmitForTest(coordinator, blocked, /*num_tokens=*/4).has_value());
+        EXPECT_TRUE(coordinator.LastAdmissionShortfall().device);
+        EXPECT_FALSE(coordinator.LastAdmissionShortfall().host);
+    }
+
+    // Part 2: End-to-end Scheduler: pure Device OOM under steady-state cold Host prefix cache retracts.
+    SchedulerConfig cfg;
+    cfg.role = Role::kFused;
+    cfg.prefix_granularity = 2;
+    cfg.max_scheduled_tokens = 32;
+    cfg.max_batch_size = 4;
+    cfg.max_resident_requests = 4;
+    cfg.device_allocator.total_pages = 5;
+    cfg.host_allocator.total_pages = 7;
+    cfg.retraction_parent_reserve = 1;
+    cfg.snapshot_allocator.total_pages = 1;
+    cfg.max_retracted_requests = 4;
+    cfg.disable_l2_cache = true;
+    cfg.disable_prefix_cache = false;
+    cfg.cache_groups = {
+        HostGroupCfg("full_attention", 2, 25),
+        DeviceFullGroupCfg("dsa_index_k", 2, 17, /*packing=*/4),
+    };
+    cfg.host_group_packing = {4, 8};
+    Scheduler scheduler{cfg};
+
+    for (int i = 0; i < 3; ++i) {
+        const std::string rid = "cold-" + std::to_string(i);
+        scheduler.SubmitRequests({Req(rid, MakeAlignedTokens(7, 2, (i + 1) * 1000), 1)});
+        ExecutionPlan p = scheduler.NextExecutionPlan(DefaultPlanOptions());
+        ASSERT_NE(FindForwardBatch(p), nullptr);
+        CompleteBatchForTest(scheduler, p, {rid}, 10 + i);
+    }
+    ASSERT_EQ(scheduler.HostPoolFreeBlocks(), 1);
+    ASSERT_EQ(scheduler.HostPoolEffectiveFreeBlocks(), 0);
+
+    scheduler.SubmitRequests({Req("d1", MakeAlignedTokens(6, 2, 50000)), Req("d2", MakeAlignedTokens(5, 2, 60000))});
+    ExecutionPlan p1 = scheduler.NextExecutionPlan(DefaultPlanOptions());
+    ASSERT_NE(FindForwardBatch(p1), nullptr);
+    ASSERT_EQ(FindForwardBatch(p1)->request_ids.size(), 2u);
+    CompleteBatchForTest(scheduler, p1, {}, 200);
+    ASSERT_EQ(scheduler.EmptyLcmBlocks(), 0);
+    ASSERT_EQ(scheduler.HostPoolEffectiveFreeBlocks(), 0);
+
+    bool saw_snapshot = false;
+    for (int step = 0; step < 16 && !saw_snapshot; ++step) {
+        ExecutionPlan p = scheduler.NextExecutionPlan(DefaultPlanOptions());
+        EXPECT_TRUE(p.aborts.empty());
+        if (const SnapshotStoreBatch* snap = FindSnapshotStore(p)) {
+            saw_snapshot = true;
+            AckSnapshots(scheduler, snap->op_ids);
+            break;
+        }
+        if (FindForwardBatch(p) != nullptr) CompleteBatchForTest(scheduler, p, {}, 210 + step);
+    }
+    EXPECT_TRUE(saw_snapshot);
+    EXPECT_TRUE(SchedulerInvariantViolations(scheduler).empty());
+}
+
+class UnifiedHostAtomicRetractionTest : public ::testing::TestWithParam<bool> {};
+
+TEST_P(UnifiedHostAtomicRetractionTest, AtomicJointAcquisitionTwoParentScenario) {
+    const bool write_back = GetParam();
+    const std::vector<CacheGroupSpec> specs{DeviceFullSpec(8, 4), DeviceFullSpec(2, 4)};
+    BlockPool device_pool{16, {4, 4}};
+    BlockPool host_pool{2, {4, 4}};
+    CacheCoordinator coordinator = MakeTestCoordinator(specs, 8, device_pool, &host_pool, write_back, /*host_l2=*/true,
+                                                       /*snapshot_pool=*/&host_pool, /*disk_pool=*/nullptr,
+                                                       /*stream_to_host=*/!write_back);
+    ASSERT_TRUE(coordinator.UsesUnifiedHostSnapshotPool());
+    TierTransferManager transfers{coordinator};
+
+    // Parent 1 bound to g0: 1 pinned + 3 cached @ epoch 10; Parent 2 bound to g1: 4 cached @ epoch 1.
+    CacheBlockRef pinned_g0 = host_pool.AcquireBlock(0);
+    ASSERT_TRUE(pinned_g0);
+    const std::int32_t parent1 = pinned_g0->Location().lcm_block_id;
+    for (int i = 0; i < 3; ++i) {
+        CacheBlockRef b = host_pool.AcquireBlock(0);
         ASSERT_TRUE(b);
-        const CacheBlockLocation old_loc = b->Location();
-        index.Register(pool, b, make_key("b"), /*access_epoch=*/3, /*logical_block_index=*/1, CacheBoundaryKind::kChunk,
-                       /*newly_cached=*/nullptr, /*session=*/nullptr);
-        EXPECT_EQ(pinned(), 1);
-        {
-            CacheBlockRef moved = pool.AcquireBlock(kHostGroup);
-            ASSERT_TRUE(moved);
-            index.Relocate(pool, old_loc, moved);
-            EXPECT_EQ(pinned(), 1);
-            b.reset();
-            EXPECT_EQ(pinned(), 1);
+        ASSERT_EQ(b->Location().lcm_block_id, parent1);
+        PrefixCacheIndex::CachedBlockMetadata meta;
+        meta.eviction.last_access_epoch = 10;
+        meta.eviction.boundary_kind = CacheBoundaryKind::kEndpoint;
+        coordinator.Host().CacheHostBlock(b, KeyOf(0, "p1_g0_" + std::to_string(i)), meta);
+    }
+    std::int32_t parent2 = 0;
+    for (int i = 0; i < 4; ++i) {
+        CacheBlockRef b = host_pool.AcquireBlock(1);
+        ASSERT_TRUE(b);
+        if (i == 0) {
+            parent2 = b->Location().lcm_block_id;
+            ASSERT_NE(parent2, parent1);
+        } else {
+            ASSERT_EQ(b->Location().lcm_block_id, parent2);
         }
-        EXPECT_EQ(pinned(), 0);
+        PrefixCacheIndex::CachedBlockMetadata meta;
+        meta.eviction.last_access_epoch = 1;
+        meta.eviction.boundary_kind = CacheBoundaryKind::kEndpoint;
+        coordinator.Host().CacheHostBlock(b, KeyOf(1, "p2_g1_" + std::to_string(i)), meta);
+    }
+    ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
 
-        // Invalidate while pinned cleanly decrements the counter without underflow on later release.
-        CacheBlockRef held = index.Find(pool, make_key("b"));
-        ASSERT_TRUE(held);
-        EXPECT_EQ(pinned(), 1);
-        EXPECT_TRUE(index.Invalidate(pool, make_key("b")));
-        EXPECT_EQ(index.NumPinnedEntries(pool), 0);
-        held.reset();
-        EXPECT_EQ(pinned(), 0);
-        index.Invalidate(pool);
+    std::vector<BlockTable> victim_tables(specs.size());
+    ASSERT_TRUE(AdmitForTest(coordinator, victim_tables, /*num_tokens=*/8).has_value());
+    ASSERT_EQ(victim_tables[0].NumBlocks(), 1);
+    ASSERT_EQ(victim_tables[1].NumBlocks(), 4);
+
+    std::vector<std::vector<ImageSlot>> published(specs.size());
+    published[0].push_back(ImageSlot{.slot_index = 0, .block = victim_tables[0].Blocks()[0], .key = KeyOf(0, "v_b0")});
+
+    const auto split = transfers.SplitRetractionImage(victim_tables, /*num_tokens=*/8, published);
+    ASSERT_FALSE(split.shortfall.has_value());
+    EXPECT_EQ(split.num_host_boundaries, 1u);
+
+    SnapshotSlotAllocator blob_alloc{2};
+    auto blob_slot = std::make_shared<SnapshotSlotIndex>(blob_alloc.Allocate());
+    const auto stores = transfers.StartRetractionStores("victim", 0, blob_slot, victim_tables, 8, split);
+    ASSERT_TRUE(stores.has_value());
+    EXPECT_EQ(transfers.WriteBackStatsFor(HostStoreCause::kRetraction).image_refused, 0u);
+    ASSERT_TRUE(stores->host_store.has_value());
+    EXPECT_EQ(stores->host_store->transfers.size(), 1u);
+    EXPECT_EQ(stores->host_store->transfers[0].group_id, 0u);
+    EXPECT_EQ(stores->snapshot_store.transfers.size(), 4u);
+    for (const CacheTransfer& tr : stores->snapshot_store.transfers) EXPECT_EQ(tr.group_id, 1u);
+
+    transfers.CompleteWriteBack(stores->host_store->op_id);
+    transfers.CompleteSnapshotStore(stores->snapshot_store.op_id);
+}
+
+INSTANTIATE_TEST_SUITE_P(WritePolicies, UnifiedHostAtomicRetractionTest, ::testing::Bool());
+
+TEST(UnifiedHostPoolTest, HostPrimaryPartialTailCopyInUsesPagesToCopy) {
+    SchedulerConfig cfg = UnifiedHostConfig(/*usable_host_parents=*/8, /*host_packing=*/4, /*disable_l2_cache=*/true);
+    cfg.prefix_granularity = 4;
+    cfg.cache_groups[kHostGroup].block_granularity = 4;
+    cfg.cache_groups[kDeviceFullGroup].block_granularity = 4;
+    cfg.disable_prefix_cache = false;
+    cfg.max_retracted_requests = 2;
+    cfg.debug_force_retraction_interval = 3;
+    cfg.debug_force_retraction_max_per_request = 1;
+    Scheduler scheduler{cfg};
+
+    // Plan 1: prefill a 6-token prompt (1 full page + 2-token partial tail).
+    scheduler.SubmitRequests({Req("r1", {1, 2, 3, 4, 5, 6}, 6)});
+    ExecutionPlan p1 = scheduler.NextExecutionPlan(DefaultPlanOptions());
+    ASSERT_NE(FindForwardBatch(p1), nullptr);
+    CompleteBatchForTest(scheduler, p1, {}, 7);
+
+    // Plan 2: first decode publishes the partial tail and moves r1 onto a fresh private copy via pages_to_copy.
+    ExecutionPlan p2 = scheduler.NextExecutionPlan(DecodePlanOptions());
+    EXPECT_EQ(scheduler.TailEntries(), 1u);
+    const auto& host_copies = p2.pages_to_copy.at("full_attention");
+    ASSERT_EQ(host_copies.size(), 1u);
+    EXPECT_NE(host_copies[0].first, host_copies[0].second);
+    const auto& host_zeroes = p2.pages_to_zero.at("full_attention");
+    EXPECT_EQ(std::ranges::find(host_zeroes, host_copies[0].second), host_zeroes.end());
+    CompleteBatchForTest(scheduler, p2, {}, 8);
+
+    // Plan 3: retract and restore preserve Host-primary pages in place without errors.
+    ExecutionPlan p_ret = StepExpectSnapshot(scheduler, DecodePlanOptions(), "r1");
+    EXPECT_TRUE(p_ret.aborts.empty());
+    ExecutionPlan p_res = StepExpectRestore(scheduler, DecodePlanOptions(), "r1");
+    EXPECT_TRUE(p_res.aborts.empty());
+    EXPECT_TRUE(SchedulerInvariantViolations(scheduler).empty());
+}
+
+class FusedUnifiedHostSnapshotTest : public ::testing::TestWithParam<SchedulerConfig::HostWritePolicy> {};
+
+TEST_P(FusedUnifiedHostSnapshotTest, RegularFusedUsesUnifiedHostSnapshotPoolEndToEnd) {
+    const auto policy = GetParam();
+    SchedulerConfig cfg;
+    cfg.role = Role::kFused;
+    cfg.prefix_granularity = 2;
+    cfg.max_scheduled_tokens = 32;
+    cfg.max_batch_size = 4;
+    cfg.max_resident_requests = 4;
+    cfg.device_allocator.total_pages = 9;
+    cfg.host_allocator.total_pages = 9;
+    cfg.snapshot_allocator.total_pages = 1;
+    cfg.max_retracted_requests = 4;
+    cfg.retraction_parent_reserve = 2;
+    cfg.host_write_policy = policy;
+    if (policy == SchedulerConfig::HostWritePolicy::kWriteThrough) {
+        cfg.host_store_hold_max_plans = 0;
+        cfg.host_store_hold_max_blocks = 0;
+    }
+    cfg.debug_force_retraction_interval = 2;
+    cfg.debug_force_retraction_max_per_request = 1;
+    cfg.cache_groups = {DeviceFullGroupCfg("full_attention", 2, 9)};
+    cfg.host_group_packing = {1};
+
+    EXPECT_FALSE(cfg.HasHostPrimaryGroups());
+    EXPECT_TRUE(cfg.HasHostCache());
+    EXPECT_TRUE(cfg.UsesUnifiedHostSnapshotPool());
+    EXPECT_TRUE(cfg.HasRetractionSnapshots());
+    EXPECT_NO_THROW(cfg.Validate());
+
+    SchedulerConfig separate_cfg = cfg;
+    separate_cfg.snapshot_allocator.total_pages = 5;
+    EXPECT_FALSE(separate_cfg.UsesUnifiedHostSnapshotPool());
+    EXPECT_TRUE(separate_cfg.HasSnapshotPool());
+    EXPECT_NO_THROW(separate_cfg.Validate());
+
+    SchedulerConfig shared_l2_cfg = cfg;
+    shared_l2_cfg.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteThrough;
+    shared_l2_cfg.host_store_hold_max_plans = 0;
+    shared_l2_cfg.host_store_hold_max_blocks = 0;
+    shared_l2_cfg.shared_l2_config = SharedL2Config{.max_writes_in_flight = 2, .max_keys_per_write = 8};
+    EXPECT_FALSE(shared_l2_cfg.UsesUnifiedHostSnapshotPool());
+    EXPECT_THROW(shared_l2_cfg.Validate(), std::invalid_argument);
+
+    Scheduler scheduler{cfg};
+    EXPECT_TRUE(SchedulerTestAccess::Coordinator(scheduler).UsesUnifiedHostSnapshotPool());
+    EXPECT_EQ(scheduler.HostPoolFreeBlocks(), 8);
+    EXPECT_EQ(scheduler.HostPoolEffectiveFreeBlocks(), 6);
+
+    scheduler.SubmitRequests({Req("r1", {1, 2, 3, 4, 5}, 6)});
+    bool saw_snapshot = false;
+    bool saw_restore = false;
+    int resumed_steps = 0;
+    for (int step = 0; step < 20; ++step) {
+        ExecutionPlan p = scheduler.NextExecutionPlan(DefaultPlanOptions());
+        EXPECT_TRUE(p.aborts.empty());
+        AckWriteBacksInPlan(scheduler, p);
+        if (const auto* sn = FindSnapshotStore(p)) {
+            saw_snapshot = true;
+            EXPECT_LT(scheduler.HostPoolFreeBlocks(), 8);
+            AckSnapshots(scheduler, sn->op_ids);
+        }
+        if (const auto* rs = FindRestore(p)) {
+            saw_restore = true;
+            AckRestores(scheduler, rs->op_ids);
+        }
+        if (FindForwardBatch(p) != nullptr && !FindForwardBatch(p)->request_ids.empty()) {
+            if (saw_restore) ++resumed_steps;
+            const std::vector<std::string> fin =
+                resumed_steps >= 2 ? std::vector<std::string>{"r1"} : std::vector<std::string>{};
+            CompleteBatchForTest(scheduler, p, fin, 50 + step);
+            if (!fin.empty()) break;
+        }
+    }
+    EXPECT_TRUE(saw_snapshot);
+    EXPECT_TRUE(saw_restore);
+    for (int i = 0; i < 4; ++i) AckWriteBacksInPlan(scheduler, scheduler.NextExecutionPlan(DefaultPlanOptions()));
+    EXPECT_TRUE(scheduler.ClearCache());
+    EXPECT_EQ(scheduler.HostPoolFreeBlocks(), 8);
+    EXPECT_EQ(scheduler.EmptyLcmBlocks(), 8);
+    EXPECT_TRUE(SchedulerInvariantViolations(scheduler).empty());
+}
+
+INSTANTIATE_TEST_SUITE_P(WritePolicies, FusedUnifiedHostSnapshotTest,
+                         ::testing::Values(SchedulerConfig::HostWritePolicy::kWriteBack,
+                                           SchedulerConfig::HostWritePolicy::kWriteThrough));
+
+TEST(UnifiedHostPoolTest, RetractionParentReserveAccountedInHostCapacityAndDiskCleanReserve) {
+    // 1. SchedulerConfig::HostBlockCapacity subtracts retraction_parent_reserve (clamped >= 0).
+    SchedulerConfig cfg = UnifiedHostConfig(10, 4, /*disable_l2_cache=*/false, /*retraction_reserve=*/3);
+    EXPECT_EQ(cfg.HostBlockCapacity(), (10 - 3) * 4);
+    cfg.retraction_parent_reserve = 20;
+    EXPECT_EQ(cfg.HostBlockCapacity(), 0);
+
+    cfg.cache_groups[kHostGroup].primary_tier = CacheTier::kDevice;
+    cfg.cache_groups[kHostGroup].cache_blocks_per_lcm_block = 4;
+    cfg.device_allocator.total_pages = 11;
+    cfg.cache_groups[kHostGroup].total_pages = 41;
+    cfg.cache_groups[kStateGroup].total_pages = 11;
+    cfg.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
+    cfg.retraction_parent_reserve = 3;
+    cfg.disk_allocator.total_pages = 17;
+    cfg.disk_config = MakeTestDiskConfig(/*max_host_blocks=*/32);
+    EXPECT_THROW(cfg.Validate(), std::invalid_argument);
+    cfg.disk_config->max_host_blocks = 28;
+    EXPECT_NO_THROW(cfg.Validate());
+
+    // 2. HostCache::CleanReserveStatus and DiskTransferManager::StartCleaning use effective empty parents.
+    const std::vector<CacheGroupSpec> specs{DeviceFullSpec(2)};
+    BlockPool device_pool{8, {1}}, host_pool{6, {1}}, disk_pool{8, {1}};
+    host_pool.SetRetractionParentReserve(3);
+    CacheCoordinator coordinator = MakeTestCoordinator(specs, 2, device_pool, &host_pool, /*write_back=*/true,
+                                                       /*host_l2=*/true, /*snapshot_pool=*/&host_pool, &disk_pool);
+    EXPECT_TRUE(coordinator.Host().CleanReserveStatus(3).meets_target);
+    EXPECT_FALSE(coordinator.Host().CleanReserveStatus(4).meets_target);
+
+    {
+        PublishPrompt(coordinator, {"d0"}, 2, CacheCoordinatorTestAccess::NextAccessEpoch(coordinator), false);
+        CacheBlockRef dirty = coordinator.Host().AcquireHostBlock(0, 0);
+        ASSERT_TRUE(dirty);
+        coordinator.Host().CacheHostBlock(dirty, KeyOf(0, "d0"), std::nullopt);
+        ASSERT_TRUE(coordinator.ClearDeviceCache());
+    }
+    ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 5);
+    ASSERT_EQ(host_pool.NumEffectiveEmptyLcmBlocks(), 2);
+
+    DiskTransferManager disk_mgr{coordinator, MakeTestDiskConfig(3, 2, 4, 3, /*clean_reserve=*/3)};
+    disk_mgr.StartCleaning();
+    const auto cmds = disk_mgr.TakeCommands();
+    EXPECT_EQ(cmds.size(), 1u);
+    if (!cmds.empty()) disk_mgr.Complete(cache::DiskDone{.op_id = cmds[0].op_id, .success = true});
+}
+
+TEST(UnifiedHostPoolTest, BoundaryTreeDeadBranchCascadeCleanupOnHostPrimaryEvictionWithoutWriteBack) {
+    const std::vector<CacheGroupSpec> specs{
+        HostFullSpec(2),
+        CacheGroupSpec{.attn_kind = AttnKind::kSlidingWindow,
+                       .sliding_window = 6,
+                       .cache_blocks_per_lcm_block = 1,
+                       .block_granularity = 2,
+                       .primary_tier = CacheTier::kDevice},
+    };
+    BlockPool device_pool{8, {1, 1}}, host_pool{4, {2, 1}};
+    CacheCoordinator coordinator = MakeTestCoordinator(specs, 2, device_pool, &host_pool, false, false, &host_pool);
+
+    std::vector<BlockTable> tables(specs.size());
+    const auto a1 = AdmitForTest(coordinator, tables, /*num_tokens=*/2);
+    ASSERT_TRUE(a1.has_value());
+    CacheBlockRef spacer = host_pool.AcquireBlock(0);
+    ASSERT_TRUE(spacer);
+    const std::vector<std::string> p0_hashes{"p0"};
+    const std::vector<std::string> p012_hashes{"p0", "p1", "p2"};
+    RequestProgress p0_prog{
+        .completed_pages =
+            CompletedPages{
+                .prefix_hashes = p0_hashes, .first_new_prefix_page = 0, .boundary_kind = CacheBoundaryKind::kChunk},
+        .num_computed_tokens = 2,
+    };
+    std::vector<GroupDemand> grow_demands{
+        GroupDemand{.table = &tables[0], .extent = DenseGrowth{.num_tokens = 4}},
+        GroupDemand{.table = &tables[1], .extent = DenseGrowth{.num_tokens = 4}},
+    };
+    ASSERT_TRUE(coordinator
+                    .Admit(coordinator.Prober().ProbePrefix({}), grow_demands, p0_prog, {}, std::nullopt,
+                           a1->access_epoch, {}, {})
+                    .has_value());
+    CacheCompletedBlocksForTest(coordinator, tables, p012_hashes, a1->access_epoch, 1, 6, CacheBoundaryKind::kEndpoint,
+                                false, false);
+    const CacheBlockLocation p0_loc = tables[0].Blocks()[0]->Location();
+    ASSERT_EQ(p0_loc.lcm_block_id, 1);
+    ASSERT_EQ(tables[0].Blocks()[1]->Location().lcm_block_id, 2);
+    ASSERT_EQ(tables[0].Blocks()[2]->Location().lcm_block_id, 2);
+    coordinator.Free(tables);
+    spacer.reset();
+
+    ASSERT_EQ(coordinator.Store().Boundaries().Size(), 3u);
+    ASSERT_EQ(host_pool.OccupiedCount(1), 1);
+    ASSERT_EQ(host_pool.OccupiedCount(2), 2);
+    ASSERT_EQ(device_pool.NumOccupiedBlocks(), 3);
+
+    ASSERT_TRUE(coordinator.Evictor().EvictHostCachedBlock(0, p0_loc, &CacheEvictor::HostEvictionStats::lru));
+    EXPECT_FALSE(host_pool.BoundGroup(1).has_value());
+    coordinator.CollectDeadEntries();
+
+    EXPECT_EQ(coordinator.Store().Boundaries().Size(), 0u);
+    EXPECT_FALSE(coordinator.Store().Boundaries().HasDeadOrGapNodes());
+    EXPECT_EQ(host_pool.NumOccupiedBlocks(), 0);
+    EXPECT_EQ(host_pool.NumEmptyLcmBlocks(), 4);
+    EXPECT_EQ(device_pool.NumOccupiedBlocks(), 0);
+    EXPECT_EQ(coordinator.Evictor().HostEvictions().dead_entry.blocks, 2u);
+    EXPECT_GE(coordinator.DeviceEvictions().dead_entry_collection.blocks, 2u);
+}
+
+TEST(UnifiedHostPoolTest, ShadowOccupancyAndAcquireHostBlocksRespectReserveDeficit) {
+    const std::vector<CacheGroupSpec> specs{DeviceFullSpec(2), StateSpec()};
+    BlockPool device_pool{8, {1, 1}}, host_pool{3, {1, 1}};
+    host_pool.SetRetractionParentReserve(1);
+    CacheCoordinator coordinator = MakeTestCoordinator(specs, 2, device_pool, &host_pool, /*write_back=*/false,
+                                                       /*host_l2=*/true, /*snapshot_pool=*/&host_pool, nullptr,
+                                                       /*stream_to_host=*/true);
+
+    CacheBlockRef retract_pin = host_pool.AcquireBlock(1, /*allow_reserved_parents=*/true);
+    ASSERT_TRUE(retract_pin);
+    for (int i = 0; i < 2; ++i) {
+        StoreHostL2(coordinator, host_pool, 0, "k" + std::to_string(i), static_cast<std::uint64_t>(i) + 1,
+                    /*allow_reserved=*/true);
+    }
+    ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
+    ASSERT_EQ(host_pool.NumEffectiveEmptyLcmBlocks(), 0);
+
+    const std::array<std::uint32_t, 1> groups{1};
+    const std::array<std::int32_t, 1> buckets{0};
+    auto batch = coordinator.Host().AcquireHostBlocks(groups, buckets);
+    EXPECT_EQ(batch.stats.allocated, 1u);
+    ASSERT_EQ(batch.blocks.size(), 1u);
+    EXPECT_TRUE(static_cast<bool>(batch.blocks[0]));
+    EXPECT_EQ(host_pool.NumEmptyLcmBlocks(), 1);
+    EXPECT_EQ(host_pool.NumEffectiveEmptyLcmBlocks(), 0);
+
+    auto batch2 = coordinator.Host().AcquireHostBlocks(groups, buckets);
+    EXPECT_EQ(batch2.stats.allocated, 0u);
+    EXPECT_EQ(host_pool.NumEmptyLcmBlocks(), 1);
+}
+
+TEST(UnifiedHostPoolTest, NewPromptOnHostShortfallDoesNotAbortSecondLandedRetractedRequest) {
+    SchedulerConfig cfg;
+    cfg.role = Role::kFused;
+    cfg.prefix_granularity = 4;
+    cfg.max_scheduled_tokens = 64;
+    cfg.max_batch_size = 4;
+    cfg.max_resident_requests = 4;
+    cfg.device_allocator.total_pages = 5;
+    cfg.host_allocator.total_pages = 6;  // 5 Host parents (packing=1): A uses 2, B uses 2, 1 free
+    cfg.snapshot_allocator.total_pages = 1;
+    cfg.max_retracted_requests = 4;
+    cfg.disable_l2_cache = true;
+    cfg.disable_prefix_cache = true;
+    cfg.debug_force_retraction_interval = 1;
+    cfg.debug_force_retraction_max_per_request = 1;
+    cfg.cache_groups = {HostGroupCfg("host_full", 4, 6), StateGroupCfg("state", 5)};
+    cfg.host_group_packing = {1, 1};
+    Scheduler scheduler{cfg};
+
+    // Submit A and B (each 2 tokens, max_new=5 -> 2 Host pages each, leaving 1 free).
+    scheduler.SubmitRequests({Req("req_a", {1, 2}, 5), Req("req_b", {101, 102}, 5)});
+    ExecutionPlan p1 = scheduler.NextExecutionPlan(DefaultPlanOptions());
+    ASSERT_NE(FindForwardBatch(p1), nullptr);
+    ASSERT_EQ(FindForwardBatch(p1)->request_ids.size(), 2u);
+    CompleteBatchForTest(scheduler, p1, {}, 10);
+    EXPECT_TRUE(SchedulerInvariantViolations(scheduler).empty());
+
+    // Round 2: first decode step moves both requests from PrefillDone to Decoding.
+    ExecutionPlan p2 = scheduler.NextExecutionPlan(DecodePlanOptions());
+    ASSERT_NE(FindForwardBatch(p2), nullptr);
+    ASSERT_EQ(FindForwardBatch(p2)->request_ids.size(), 2u);
+    CompleteBatchForTest(scheduler, p2, {}, 11);
+    EXPECT_TRUE(SchedulerInvariantViolations(scheduler).empty());
+
+    // Round 3: force-retract first victim (do not ACK snapshot yet) while the other decodes.
+    ExecutionPlan p3 = scheduler.NextExecutionPlan(DecodePlanOptions());
+    const SnapshotStoreBatch* snap_1 = FindSnapshotStore(p3);
+    ASSERT_NE(snap_1, nullptr);
+    ASSERT_EQ(snap_1->op_ids.size(), 1u);
+    const std::string first_retracted = snap_1->request_ids[0];
+    const std::uint32_t snap_1_id = snap_1->op_ids[0];
+    CompleteBatchForTest(scheduler, p3, {}, 12);
+    EXPECT_TRUE(SchedulerInvariantViolations(scheduler).empty());
+
+    // Round 4: first snapshot is still in flight, so the second resident is force-retracted.
+    ExecutionPlan p4_snap = scheduler.NextExecutionPlan(DecodePlanOptions());
+    const SnapshotStoreBatch* snap_2 = FindSnapshotStore(p4_snap);
+    ASSERT_NE(snap_2, nullptr);
+    ASSERT_EQ(snap_2->op_ids.size(), 1u);
+    const std::string second_retracted = snap_2->request_ids[0];
+    ASSERT_NE(second_retracted, first_retracted);
+    const std::uint32_t snap_2_id = snap_2->op_ids[0];
+    EXPECT_TRUE(SchedulerInvariantViolations(scheduler).empty());
+
+    // Land BOTH retraction snapshots: both retracted requests retain their Host
+    // pages in place, leaving fewer free Host pages than newcomer req_c needs.
+    scheduler.Advance(
+        ExecutionEvent{}.With(cache::SnapshotDone{.op_id = snap_1_id}).With(cache::SnapshotDone{.op_id = snap_2_id}));
+    ASSERT_EQ(scheduler.RetractedSize(), 2u);
+    const std::int32_t free_host = scheduler.HostPoolFreeBlocks();
+    ASSERT_GE(free_host, 0);
+
+    // Submit newcomer req_c needing (free_host + 2) Host pages (hits Host shortfall!).
+    // Round 5 restores one retracted request (returning new_prompts_sealed=false)
+    // while the other remains landed Retracted. req_c's Host shortfall MUST NOT
+    // abort the second landed Retracted request.
+    scheduler.SubmitRequests({Req("req_c", MakeTokens(free_host * 4 + 7, 201), 2)});
+    ExecutionPlan p5_rest = scheduler.NextExecutionPlan(DefaultPlanOptions());
+    EXPECT_TRUE(p5_rest.aborts.empty());
+    const SnapshotRestoreBatch* rest_1 = FindRestore(p5_rest);
+    ASSERT_NE(rest_1, nullptr);
+    ASSERT_EQ(rest_1->op_ids.size(), 1u);
+    const std::string restored_first = rest_1->request_ids[0];
+    ASSERT_TRUE(restored_first == first_retracted || restored_first == second_retracted);
+    const std::string remaining_retracted = (restored_first == first_retracted) ? second_retracted : first_retracted;
+    EXPECT_EQ(scheduler.RetractedSize(), 2u);  // 1 Restoring + 1 landed Retracted
+    EXPECT_TRUE(SchedulerInvariantViolations(scheduler).empty());
+
+    // Land the first restore, finish it, and verify the second retracted request
+    // restores and both it and req_c complete cleanly with zero aborts.
+    scheduler.Advance(ExecutionEvent{}.With(cache::RestoreDone{.op_id = rest_1->op_ids[0]}));
+    EXPECT_EQ(scheduler.RetractedSize(), 1u);
+    EXPECT_TRUE(SchedulerInvariantViolations(scheduler).empty());
+
+    bool saw_second_restore = false;
+    bool saw_first_finish = false;
+    bool saw_second_finish = false;
+    bool saw_c_finish = false;
+    for (int step = 0; step < 16 && !(saw_first_finish && saw_second_finish && saw_c_finish); ++step) {
+        ExecutionPlan p = scheduler.NextExecutionPlan(DefaultPlanOptions());
+        EXPECT_TRUE(p.aborts.empty());
+        EXPECT_TRUE(SchedulerInvariantViolations(scheduler).empty());
+        if (const SnapshotRestoreBatch* rs = FindRestore(p)) {
+            ASSERT_EQ(rs->op_ids.size(), 1u);
+            EXPECT_EQ(rs->request_ids[0], remaining_retracted);
+            saw_second_restore = true;
+            scheduler.Advance(ExecutionEvent{}.With(cache::RestoreDone{.op_id = rs->op_ids[0]}));
+            EXPECT_TRUE(SchedulerInvariantViolations(scheduler).empty());
+        }
+        if (const ForwardBatch* fb = FindForwardBatch(p)) {
+            std::vector<std::string> finishes;
+            finishes.reserve(fb->request_ids.size());
+            for (const std::string& rid : fb->request_ids) {
+                finishes.push_back(rid);
+                if (rid == restored_first) saw_first_finish = true;
+                if (rid == remaining_retracted) saw_second_finish = true;
+                if (rid == "req_c") saw_c_finish = true;
+            }
+            CompleteBatchForTest(scheduler, p, finishes, 20 + step);
+        }
+        EXPECT_TRUE(SchedulerInvariantViolations(scheduler).empty());
+    }
+    EXPECT_TRUE(saw_second_restore);
+    EXPECT_TRUE(saw_first_finish);
+    EXPECT_TRUE(saw_second_finish);
+    EXPECT_TRUE(saw_c_finish);
+    EXPECT_TRUE(scheduler.ClearCache());
+    EXPECT_TRUE(ClearedCacheViolations(scheduler).empty());
+}
+
+TEST(UnifiedHostPoolTest, SeededMultiStepWorkloadPreservesSchedulerInvariantsOracle) {
+    for (const auto policy :
+         {SchedulerConfig::HostWritePolicy::kWriteBack, SchedulerConfig::HostWritePolicy::kWriteThrough}) {
+        SchedulerConfig cfg;
+        cfg.role = Role::kFused;
+        cfg.prefix_granularity = 4;
+        cfg.max_scheduled_tokens = 64;
+        cfg.max_batch_size = 4;
+        cfg.max_resident_requests = 4;
+        cfg.enable_mixed_prefill_decode = true;
+        cfg.device_allocator.total_pages = 7;
+        cfg.host_allocator.total_pages = 17;
+        cfg.snapshot_allocator.total_pages = 1;
+        cfg.max_retracted_requests = 4;
+        cfg.retraction_parent_reserve = 2;
+        cfg.disable_l2_cache = false;
+        cfg.disable_prefix_cache = false;
+        cfg.host_write_policy = policy;
+        if (policy == SchedulerConfig::HostWritePolicy::kWriteThrough) {
+            cfg.host_store_hold_max_plans = 0;
+            cfg.host_store_hold_max_blocks = 0;
+        }
+        cfg.cache_groups = {
+            HostGroupCfg("dsa_host", 4, 65),
+            DeviceFullGroupCfg("mla_device", 4, 13, /*packing=*/2),
+            StateGroupCfg("kda_state", 7),
+        };
+        cfg.host_group_packing = {4, 2, 1};
+        Scheduler scheduler{cfg};
+
+        std::mt19937 rng{policy == SchedulerConfig::HostWritePolicy::kWriteBack ? 20261226u : 20261227u};
+        const std::array<std::vector<std::int32_t>, 4> shared_prefixes{{
+            {10, 11, 12, 13, 14, 15, 16, 17},
+            {20, 21, 22, 23, 24, 25, 26, 27},
+            {30, 31, 32, 33, 34, 35, 36, 37},
+            {40, 41, 42, 43, 44, 45, 46, 47},
+        }};
+
+        const auto find_load_back = [](const ExecutionPlan& p) -> const LoadBackBatch* {
+            for (const auto& op : p.Operations()) {
+                if (const auto* cache_op = std::get_if<CacheOperation>(&op)) {
+                    if (const auto* lb = std::get_if<LoadBackBatch>(cache_op)) {
+                        return lb;
+                    }
+                }
+            }
+            return nullptr;
+        };
+
+        std::vector<std::uint32_t> pending_wb;
+        std::vector<std::uint32_t> pending_lb;
+        std::vector<std::uint32_t> pending_snap;
+        std::vector<std::uint32_t> pending_restore;
+        std::vector<std::uint32_t> pending_fences;
+        std::map<std::string, int> remaining_steps;
+        int next_req_id = 0;
+        int next_tok = 1000;
+
+        int saw_snapshot = 0;
+        int saw_restore = 0;
+        int saw_write_back = 0;
+
+        const auto assert_oracle = [&](int step, const char* phase) {
+            const auto violations = SchedulerInvariantViolations(scheduler);
+            ASSERT_TRUE(violations.empty()) << "step=" << step << " phase=" << phase << " first=" << violations.front();
+        };
+        const auto ack_pending = [&](bool drain_all, int step, const char* phase) {
+            ExecutionEvent ack;
+            bool any_ack = false;
+            auto drain = [&](std::vector<std::uint32_t>& ids, auto make_event) {
+                std::size_t keep = 0;
+                for (std::uint32_t id : ids) {
+                    if (drain_all || rng() % 3 != 0) {
+                        ack.With(make_event(id));
+                        any_ack = true;
+                    } else {
+                        ids[keep++] = id;
+                    }
+                }
+                ids.resize(keep);
+            };
+            drain(pending_wb, [](std::uint32_t id) { return cache::WriteBackDone{.op_id = id}; });
+            drain(pending_lb, [](std::uint32_t id) { return cache::LoadBackDone{.op_id = id}; });
+            drain(pending_snap, [](std::uint32_t id) { return cache::SnapshotDone{.op_id = id}; });
+            drain(pending_restore, [](std::uint32_t id) { return cache::RestoreDone{.op_id = id}; });
+            drain(pending_fences, [](std::uint32_t id) { return cache::StateCommitDone{.op_id = id}; });
+            if (any_ack) {
+                scheduler.Advance(std::move(ack));
+                assert_oracle(step, phase);
+            }
+        };
+        const auto collect_plan_ops = [&](const ExecutionPlan& p, bool count_stats) {
+            if (const WriteBackBatch* wb = FindWriteBackInPlan(p)) {
+                if (count_stats) saw_write_back += static_cast<int>(wb->op_ids.size());
+                pending_wb.insert(pending_wb.end(), wb->op_ids.begin(), wb->op_ids.end());
+            }
+            if (const LoadBackBatch* lb = find_load_back(p)) {
+                pending_lb.insert(pending_lb.end(), lb->op_ids.begin(), lb->op_ids.end());
+            }
+            if (const SnapshotStoreBatch* sn = FindSnapshotStore(p)) {
+                if (count_stats) saw_snapshot += static_cast<int>(sn->op_ids.size());
+                pending_snap.insert(pending_snap.end(), sn->op_ids.begin(), sn->op_ids.end());
+            }
+            if (const SnapshotRestoreBatch* rs = FindRestore(p)) {
+                if (count_stats) saw_restore += static_cast<int>(rs->op_ids.size());
+                pending_restore.insert(pending_restore.end(), rs->op_ids.begin(), rs->op_ids.end());
+            }
+            if (p.state_commit_fence.has_value()) {
+                pending_fences.push_back(*p.state_commit_fence);
+            }
+        };
+
+        for (int step = 0; step < 120; ++step) {
+            if (step < 80 && remaining_steps.size() < 6 && (step < 4 || rng() % 2 == 0)) {
+                const std::string rid = "r" + std::to_string(next_req_id++);
+                std::vector<std::int32_t> tokens;
+                const bool use_shared = (rng() % 3 != 0);
+                const std::size_t suffix_len = 8 + (rng() % 13);
+                tokens.reserve((use_shared ? 8u : 0u) + suffix_len);
+                if (use_shared) {
+                    const auto& pfx = shared_prefixes[rng() % shared_prefixes.size()];
+                    tokens.insert(tokens.end(), pfx.begin(), pfx.end());
+                }
+                for (std::size_t k = 0; k < suffix_len; ++k) tokens.push_back(next_tok++);
+                remaining_steps[rid] = 4 + static_cast<int>(rng() % 6);
+                scheduler.SubmitRequests({Req(rid, std::move(tokens))});
+                assert_oracle(step, "submit");
+            }
+
+            ack_pending(/*drain_all=*/step >= 80, step, "ack");
+
+            ExecutionPlan plan = scheduler.NextExecutionPlan(DefaultPlanOptions());
+            assert_oracle(step, "plan");
+            for (const auto& abort : plan.aborts) remaining_steps.erase(abort.request_id);
+            collect_plan_ops(plan, /*count_stats=*/true);
+
+            if (const ForwardBatch* fb = FindForwardBatch(plan)) {
+                ExecutionEvent fwd;
+                for (std::size_t idx = 0; idx < fb->request_ids.size(); ++idx) {
+                    const std::string& rid = fb->request_ids[idx];
+                    const bool is_extend = idx < fb->extend_prefix_lens.size();
+                    const bool intermediate =
+                        is_extend && fb->input_lengths[idx] + fb->extend_prefix_lens[idx] < fb->prefill_lengths[idx];
+                    if (intermediate) {
+                        fwd.With(forward::ExtendResult{.request_id = rid, .tokens = {}});
+                    } else {
+                        fwd.With(forward::ExtendResult{.request_id = rid, .tokens = {next_tok++}});
+                        auto it = remaining_steps.find(rid);
+                        if (it != remaining_steps.end() && --it->second <= 0) {
+                            fwd.With(forward::Finish{.request_id = rid});
+                            remaining_steps.erase(it);
+                        }
+                    }
+                }
+                scheduler.Advance(std::move(fwd));
+                assert_oracle(step, "forward");
+            }
+
+            if (step < 80 && !remaining_steps.empty() && rng() % 11 == 0) {
+                const std::string abort_rid = remaining_steps.begin()->first;
+                scheduler.Advance(ExecutionEvent{}.With(forward::Abort{.request_id = abort_rid}));
+                remaining_steps.erase(abort_rid);
+                assert_oracle(step, "client_abort");
+            }
+
+            if (step >= 80 && remaining_steps.empty() && pending_wb.empty() && pending_lb.empty() &&
+                pending_snap.empty() && pending_restore.empty() && pending_fences.empty() &&
+                scheduler.RetractedSize() == 0 && scheduler.WaitingSize() == 0) {
+                break;
+            }
+        }
+
+        for (int drain = 0; drain < 32; ++drain) {
+            ack_pending(/*drain_all=*/true, 1000 + drain, "drain_ack");
+            if (!remaining_steps.empty()) {
+                ExecutionEvent abort_all;
+                for (const auto& [rid, _] : remaining_steps) {
+                    abort_all.With(forward::Abort{.request_id = rid});
+                }
+                remaining_steps.clear();
+                scheduler.Advance(std::move(abort_all));
+                assert_oracle(1000 + drain, "drain_abort");
+            }
+            ExecutionPlan p = scheduler.NextExecutionPlan(DefaultPlanOptions());
+            assert_oracle(1000 + drain, "drain_plan");
+            collect_plan_ops(p, /*count_stats=*/false);
+            if (const ForwardBatch* fb = FindForwardBatch(p)) {
+                CompleteBatchForTest(scheduler, p, fb->request_ids, 2000 + drain);
+                assert_oracle(1000 + drain, "drain_fwd");
+            }
+            if (pending_wb.empty() && pending_lb.empty() && pending_snap.empty() && pending_restore.empty() &&
+                pending_fences.empty() && scheduler.RetractedSize() == 0 && scheduler.WaitingSize() == 0 &&
+                scheduler.ActiveLcmBlocks() == 0 && scheduler.HostPoolActiveBlocks() == 0) {
+                break;
+            }
+        }
+
+        EXPECT_GT(saw_write_back, 0);
+        EXPECT_GT(saw_snapshot, 0);
+        EXPECT_GT(saw_restore, 0);
+        EXPECT_TRUE(scheduler.ClearCache());
+        EXPECT_TRUE(ClearedCacheViolations(scheduler).empty());
     }
 }
 

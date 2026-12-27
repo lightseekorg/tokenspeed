@@ -88,7 +88,7 @@ PrefixProbe PrefixProber::ProbePromptPrefix(const PromptPrefix& prompt) const {
 
 bool PrefixProber::EvictionStoresExtendPrefix(const PromptPrefix& prompt, const PrefixProbe& visible) const {
     const std::int32_t hit = std::max(visible.device.num_common_tokens, visible.host.num_common_tokens);
-    if (store_.HostPool() == nullptr || evictor_.PendingKeys().empty() || prompt.max_tokens <= hit) {
+    if (!store_.HasHostL2Tier() || evictor_.PendingKeys().empty() || prompt.max_tokens <= hit) {
         return false;
     }
     const HostSuffixProbe suffix =
@@ -103,7 +103,7 @@ std::vector<PrefixProber::PrefixBoundaryAvailability> PrefixProber::InspectPrefi
     const auto& keys = *prepared_keys;
     const auto contains = [&](std::size_t i, const CacheKey& key, std::size_t tier) {
         const PrefixCacheIndex& index = store_.Groups()[i].Index();
-        const bool device = tier != 1 && index.Contains(store_.DevicePool(), key);
+        const bool device = tier != 1 && index.Contains(store_.PrimaryPool(i), key);
         const bool host = tier != 0 && store_.HostPool() != nullptr && index.Contains(*store_.HostPool(), key);
         return device || host;
     };
@@ -255,7 +255,7 @@ PrefixProbe PrefixProber::probeDecodeHistoryPrefix(const PromptPrefix& prompt,
     // The partial block of a Device KV tail is left a hole for the
     // transfer to fill whole.
     probe.device = ProbeTier(prompt, *probe.group_keys, history_match_order, /*claim_partial=*/false);
-    if (store_.HostPool() == nullptr) {
+    if (!store_.HasHostL2Tier()) {
         return probe;
     }
     probe.device_only_hit_tokens = probe.device.num_common_tokens;
@@ -327,7 +327,6 @@ PrefixProbe::Tier PrefixProber::probeTierWithKeys(std::span<const std::vector<Ca
                                                   std::span<const std::size_t> match_order,
                                                   std::int32_t num_prefix_pages, std::int32_t floor_tokens,
                                                   const std::unordered_set<CacheKey, CacheKeyHash>* extra_hits) const {
-    const BlockPool& pool = store_.TierPool<Tier>();
     PrefixProbe::Tier out;
     out.num_common_tokens = floor_tokens;
     out.full_page_tokens = floor_tokens;
@@ -345,6 +344,7 @@ PrefixProbe::Tier PrefixProber::probeTierWithKeys(std::span<const std::vector<Ca
     const std::int32_t common_tokens = SweepThenConverge(
         spanned_order, store_.Groups(), num_prefix_pages * store_.PrefixGranularity(), store_.PrefixGranularity(),
         [&](std::size_t i, std::int32_t bound_tokens) {
+            const BlockPool& pool = Tier == CacheTier::kDevice ? store_.PrimaryPool(i) : store_.TierPool<Tier>();
             const std::int32_t group_block_granularity = store_.Geometry()[i].BlockGranularity();
             out.per_group[i] = store_.Groups()[i].Matcher().Probe(store_.Groups()[i].Index(), pool, group_keys[i],
                                                                   floor_tokens / group_block_granularity,
@@ -383,7 +383,7 @@ PrefixProber::GroupBoundaryProbe PrefixProber::probeGroupBoundary(
     std::int32_t tail_tokens, std::span<const CacheKey> tail_keys, bool include_page_hits, GroupBoundaryHits hits,
     const std::unordered_set<CacheKey, CacheKeyHash>* extra_hits) const {
     const bool accepts = [&] {
-        const BlockPool& pool = store_.TierPool<Tier>();
+        const BlockPool& pool = Tier == CacheTier::kDevice ? store_.PrimaryPool(i) : store_.TierPool<Tier>();
         const CacheGroup& group = store_.Groups()[i];
         const PrefixCacheIndex& index = group.Index();
         const auto contains = [&](const CacheKey& key) {
@@ -661,6 +661,8 @@ PrefixProber::HostSuffixProbe PrefixProber::ProbeHostSuffix(
         }
     }
     const bool has_kv = std::ranges::any_of(match_order, [&](std::size_t i) { return !store_.GroupIsState(i); });
+    const bool has_device_kv = std::ranges::any_of(
+        match_order, [&](std::size_t i) { return !store_.GroupIsState(i) && !store_.IsHostPrimary(i); });
     // A Host window may complete Device Full KV even when no window on the
     // Device can resume there. Start from the closed groups' coverage; each
     // candidate below lowers the split for its missing Device window blocks.
@@ -722,8 +724,12 @@ PrefixProber::HostSuffixProbe PrefixProber::ProbeHostSuffix(
             } else {
                 // probeTierWithKeys<kHost> already verified [device_kv_tokens, host_kv_end_tokens)
                 // for closed_order, and every visited page_tokens <= host_kv_end_tokens.
+                // For host-primary groups [0, device_kv_tokens) was also verified on HostPool.
                 const std::int32_t host_known_end = host_kv_end_tokens / grain;
                 if (end <= host_known_end) {
+                    if (store_.IsHostPrimary(group)) {
+                        return orig_end;
+                    }
                     end = std::min(end, dev_known);
                     if (first >= end) return orig_end;
                 }
@@ -801,10 +807,10 @@ PrefixProber::HostSuffixProbe PrefixProber::ProbeHostSuffix(
         PrefixProbe::TailHit host_tail = make_tail();
         std::vector<GroupPrefixProbe> device_hits(store_.Groups().size());
         std::vector<GroupPrefixProbe> host_hits(store_.Groups().size());
-        // The KV tail comes whole from one tier.
-        bool kv_tail_on_device = has_kv && tail_tokens > 0 && route->device_tail;
+        // The KV tail of Device-primary groups comes whole from one tier.
+        bool kv_tail_on_device = has_device_kv && tail_tokens > 0 && route->device_tail;
         for (const std::size_t i : match_order) {
-            if (store_.GroupIsState(i) || !kv_tail_on_device) {
+            if (store_.GroupIsState(i) || store_.IsHostPrimary(i) || !kv_tail_on_device) {
                 continue;
             }
             device_tail.group_keys[i] = store_.TailKeysForGroup(i, published_hash, tail_tokens);
@@ -818,6 +824,26 @@ PrefixProber::HostSuffixProbe PrefixProber::ProbeHostSuffix(
         bool kv_accepts = true;
         for (const std::size_t i : match_order) {
             if (store_.GroupIsState(i)) {
+                continue;
+            }
+            if (store_.IsHostPrimary(i)) {
+                // Host-primary groups claim [0, boundary) directly from HostPool
+                // in device_hits/device_tail with zero Host->Device LoadBack.
+                const std::int32_t block_granularity = store_.Geometry()[i].BlockGranularity();
+                device_hits[i].hits.assign(static_cast<std::size_t>(page_tokens / block_granularity), 1);
+                host_hits[i].hits.clear();
+                if (tail_tokens > 0) {
+                    device_tail.group_keys[i] = store_.TailKeysForGroup(i, published_hash, tail_tokens);
+                    auto probe = probeGroupBoundary<CacheTier::kHost>(
+                        i, prompt.prefix_hashes, /*floor_tokens=*/0, page_tokens, tail_tokens,
+                        device_tail.group_keys[i], /*include_page_hits=*/false,
+                        GroupBoundaryHits{.tail = std::move(device_tail.per_group[i])}, extra_hits);
+                    device_tail.per_group[i] = std::move(probe.hits.tail);
+                    if (!probe.accepts) {
+                        kv_accepts = false;
+                        break;
+                    }
+                }
                 continue;
             }
             if (!kv_tail_on_device) {
@@ -925,7 +951,7 @@ PrefixProbe PrefixProber::probePrefixWithOrder(const PromptPrefix& prompt, std::
     PrefixProbe out;
     out.group_keys = ResolvePreparedPrefixKeys(prompt);
     out.device = ProbeTier(prompt, *out.group_keys, match_order, claim_partial);
-    if (store_.HostPool() == nullptr) {
+    if (!store_.HasHostL2Tier()) {
         return out;
     }
     const std::int32_t device_tokens = out.device.num_common_tokens;
@@ -985,7 +1011,7 @@ PrefixProber::PrefixListing PrefixProber::ListPrefix(const PrefixProbe& probe) c
             }
         };
         if (device_claims) {
-            add_tier(probe.device, store_.DevicePool(), CacheTier::kDevice, 0);
+            add_tier(probe.device, store_.PrimaryPool(i), store_.PrimaryTier(i), 0);
         }
         if (host_claims) {
             add_tier(probe.host, *store_.HostPool(), CacheTier::kHost, probe.device.full_page_tokens);

@@ -59,18 +59,22 @@ struct RecoveryRanges {
 template <typename FirstMissing>
 std::optional<RecoveryRanges> ResolveRecoveryRanges(const CacheStore& store, std::int32_t tokens, bool allow_host,
                                                     bool include_state, const FirstMissing& first_missing) {
+    const bool has_host_primary = store.HasHostPrimaryGroups();
     const auto page = store.PrefixGranularity();
     const auto tail = tokens % page;
     const auto full = tokens - tail;
     auto split = full;
     for (auto i : store.RoutingHistoryGroups()) {
+        if (has_host_primary && store.IsHostPrimary(i)) continue;
         const auto grain = store.Geometry()[i].BlockGranularity();
         const auto missing = first_missing(i, 0, split / grain, CacheTier::kDevice);
         const auto at = std::int64_t{missing} * grain;
         split = static_cast<std::int32_t>(at - at % page);
     }
     for (auto i : store.MatchOrder()) {
-        if (store.GroupIsState(i) || store.Groups()[i].Matcher().IsPrefixClosed()) continue;
+        if (store.GroupIsState(i) || (has_host_primary && store.IsHostPrimary(i)) ||
+            store.Groups()[i].Matcher().IsPrefixClosed())
+            continue;
         const auto window = store.SlidingWindowBlocks(static_cast<std::int32_t>(i), tokens);
         const auto grain = store.Geometry()[i].BlockGranularity();
         for (auto range : {store.SinkBlocksBelow(static_cast<std::int32_t>(i), window), window}) {
@@ -86,7 +90,7 @@ std::optional<RecoveryRanges> ResolveRecoveryRanges(const CacheStore& store, std
     bool device_tail = split == full;
     if (tail > 0 && device_tail) {
         for (auto i : store.MatchOrder()) {
-            if (store.GroupIsState(i)) continue;
+            if (store.GroupIsState(i) || (has_host_primary && store.IsHostPrimary(i))) continue;
             const auto base = full / store.Geometry()[i].BlockGranularity();
             const auto first = base + store.FirstTailBlockNeeded(static_cast<std::int32_t>(i), tail);
             const auto end = base + store.TailBlocksFor(static_cast<std::int32_t>(i), tail);
@@ -112,6 +116,19 @@ std::optional<RecoveryRanges> ResolveRecoveryRanges(const CacheStore& store, std
         const auto window = store.Groups()[i].Matcher().IsPrefixClosed()
                                 ? CacheStore::BlockRange{0, tokens / grain + (tokens % grain != 0)}
                                 : store.SlidingWindowBlocks(static_cast<std::int32_t>(i), tokens);
+        if (has_host_primary && store.IsHostPrimary(i)) [[unlikely]] {
+            // Host-primary groups live directly on HostPool; they never spill
+            // from Device or require LoadBack, so do not gate on allow_host or
+            // clear result.device_only.
+            for (auto range : {store.SinkBlocksBelow(static_cast<std::int32_t>(i), window), window}) {
+                if (range.first >= range.past_end) continue;
+                if (first_missing(i, range.first, range.past_end, CacheTier::kHost) != range.past_end) {
+                    return std::nullopt;
+                }
+                result.dependencies.push_back({i, range.first, range.past_end, CacheTier::kHost});
+            }
+            continue;
+        }
         for (auto range : {store.SinkBlocksBelow(static_cast<std::int32_t>(i), window), window}) {
             if (!add(i, range.first, std::min(range.past_end, split / grain), CacheTier::kDevice) ||
                 !add(i, std::max(range.first, split / grain), std::min(range.past_end, full / grain),
@@ -267,8 +284,9 @@ inline BoundaryRecoveryResult ResolveBoundaryRecovery(const CacheStore& store, c
     out.pending = !out.ready && used_promise;
     if (!route) return out;
 
+    const bool has_host_primary = store.HasHostPrimaryGroups();
     for (const auto& dep : route->dependencies) {
-        if (dep.tier == CacheTier::kDevice) continue;
+        if (dep.tier == CacheTier::kDevice || (has_host_primary && store.IsHostPrimary(dep.group))) continue;
         for (std::int32_t b = dep.first; b < dep.past_end; ++b) {
             const CacheKey key = key_at(dep.group, b);
             if (host_has(key) || (used_promise && store.HasReservedHostKey(key))) {

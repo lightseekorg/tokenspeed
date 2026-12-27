@@ -68,6 +68,9 @@ struct DeviceEvictionSelection {
     std::pmr::monotonic_buffer_resource scratch{scratch_buffer, sizeof(scratch_buffer)};
     // The pool as the tentative victims would leave it.
     CacheEvictionPlan eviction_plan;
+    // Post-eviction free holes by bucket on HostPool for host-primary groups
+    // that need same_bucket_pairs copy-in assignment.
+    std::vector<std::vector<std::int64_t>> host_holes_by_bucket;
     // Borrowed until the caller applies these, before committing any victims.
     std::vector<BoundaryTree::DevicePin> discovered_pins;
     // Every block a selected set holds: the set it joined (or last moved
@@ -117,20 +120,13 @@ public:
     bool CouldFitAfterEviction(std::span<const BlockPlacementDemand> block_demands, RemovableBlocks removable_blocks,
                                CacheCoordinator::AdmissionShortfall* shortfall) const {
         std::int64_t parents_needed = 0;
-        bool l1_mapped_host_short = false;
         for (std::size_t i = 0; i < groups_.size(); ++i) {
+            if (store_.IsHostPrimary(i)) {
+                continue;
+            }
             const std::int64_t need = block_demands[i].TotalBlocks();
             const std::int64_t removable = removable_blocks(i);
             const std::int64_t excess = need - pool_.NumFreeSlots(static_cast<std::uint32_t>(i)) - removable;
-            if (pool_.IsL1MappedHostGroup(static_cast<std::uint32_t>(i))) [[unlikely]] {
-                if (excess > 0) {
-                    if (shortfall == nullptr) {
-                        return false;
-                    }
-                    l1_mapped_host_short = true;
-                }
-                continue;
-            }
             const std::int64_t packing = pool_.Packing(static_cast<std::uint32_t>(i));
             // Existing holes cannot move to another group by themselves.
             // Emptying any parent requires releasing at least the smallest
@@ -140,14 +136,11 @@ public:
             parents_needed +=
                 excess > 0 ? CeilDiv(excess, packing) : -std::min((-excess) / packing, parents_reclaimable);
         }
-        const bool shared_short = parents_needed > pool_.NumEmptyLcmBlocks();
-        if (shortfall != nullptr && (shared_short || l1_mapped_host_short)) {
-            *shortfall = CacheCoordinator::AdmissionShortfall{
-                .shared = shared_short,
-                .l1_mapped_host = l1_mapped_host_short,
-            };
+        const bool device_short = parents_needed > pool_.NumEffectiveEmptyLcmBlocks();
+        if (shortfall != nullptr && device_short) {
+            *shortfall = CacheCoordinator::AdmissionShortfall{.device = true, .host = false};
         }
-        return !shared_short && !l1_mapped_host_short;
+        return !device_short;
     }
 
     // Select victims for a demand that does not fit the current placement.
@@ -159,8 +152,7 @@ public:
                                             selection.member_resource);
             if (!eviction) {
                 if (admission_shortfall != nullptr) {
-                    *admission_shortfall =
-                        CacheCoordinator::AdmissionShortfall{.shared = true, .l1_mapped_host = false};
+                    *admission_shortfall = CacheCoordinator::AdmissionShortfall{.device = true, .host = false};
                 }
                 return false;
             }
@@ -170,8 +162,7 @@ public:
         if (constraints.request_reclaim_candidates.empty() && useDeviceSegmentOrder()) {
             const bool fits = selectClosedSegments(block_demands, constraints, selection);
             if (!fits && admission_shortfall != nullptr) {
-                // Ranked write-back uses only the shared pool.
-                *admission_shortfall = CacheCoordinator::AdmissionShortfall{.shared = true, .l1_mapped_host = false};
+                *admission_shortfall = CacheCoordinator::AdmissionShortfall{.device = true, .host = false};
             }
             return fits;
         }
@@ -182,42 +173,7 @@ public:
                 selection.eviction_plan.Minimize(std::move(selection.eviction.victims), block_demands);
             return true;
         }
-        std::vector<std::uint32_t> active_groups;
-        std::vector<std::uint32_t> active_l1_mapped_host_groups;
-        bool shared_short = true;
-        bool include_state_aging = false;
-        bool any_l1_mapped_host_reclaim = false;
-        if (pool_.HasL1MappedHostGroups()) {
-            shared_short = selection.eviction_plan.SharedParentShortfall(block_demands) > 0;
-            for (std::size_t i = 0; i < groups_.size(); ++i) {
-                const auto group_id = static_cast<std::uint32_t>(i);
-                if (pool_.IsL1MappedHostGroup(group_id) &&
-                    selection.eviction_plan.L1MappedHostGroupShortfall(group_id, block_demands[i]) > 0) {
-                    active_l1_mapped_host_groups.push_back(group_id);
-                }
-            }
-            const bool any_l1_mapped_host_short = !active_l1_mapped_host_groups.empty();
-            active_groups.reserve(groups_.size());
-            for (std::size_t i = 0; i < groups_.size(); ++i) {
-                const auto group_id = static_cast<std::uint32_t>(i);
-                if (pool_.IsL1MappedHostGroup(group_id)) {
-                    if (selection.eviction_plan.L1MappedHostGroupShortfall(group_id, block_demands[i]) > 0) {
-                        active_groups.push_back(group_id);
-                    }
-                } else if (shared_short || (evicts_segments_ && any_l1_mapped_host_short && store_.GroupIsState(i))) {
-                    active_groups.push_back(group_id);
-                    include_state_aging = include_state_aging || store_.GroupIsState(i);
-                }
-            }
-            any_l1_mapped_host_reclaim =
-                std::ranges::any_of(constraints.request_reclaim_candidates,
-                                    [&](const VictimCandidate& c) { return pool_.IsL1MappedHostGroup(c.group_id); });
-        }
-        CacheEvictionCandidates candidates =
-            pool_.HasL1MappedHostGroups()
-                ? CacheEvictionCandidates{groups_, active_groups, pool_,
-                                          include_state_aging ? device_aging_ : CheckpointAging{}}
-                : CacheEvictionCandidates{groups_, pool_, device_aging_};
+        CacheEvictionCandidates candidates{groups_, pool_, device_aging_};
         if (!couldFitAfterReleasingCandidates(candidates, constraints, block_demands, admission_shortfall)) {
             return false;
         }
@@ -225,6 +181,9 @@ public:
         // sets hold: a hint only, so the table rarely regrows.
         std::int64_t shortfall = 0;
         for (std::size_t i = 0; i < groups_.size(); ++i) {
+            if (store_.IsHostPrimary(i)) {
+                continue;
+            }
             const std::int64_t free_slots = pool_.NumFreeSlots(static_cast<std::uint32_t>(i));
             shortfall += std::max<std::int64_t>(block_demands[i].TotalBlocks() - free_slots, 0);
         }
@@ -239,12 +198,9 @@ public:
         std::size_t next_retry_segment = 0;
         const bool fits = selection.eviction_plan.SelectUntilFits(block_demands, [&] {
             while (true) {
-                const std::span<const VictimCandidate> reclaim_candidates =
-                    pool_.HasL1MappedHostGroups() && !evicts_segments_ && !shared_short && !any_l1_mapped_host_reclaim
-                        ? std::span<const VictimCandidate>{}
-                        : std::span<const VictimCandidate>{constraints.request_reclaim_candidates};
                 std::optional<VictimCandidate> candidate = candidates.Next(
-                    reclaim_candidates, constraints.protected_locations, constraints.request_reclaim_locations,
+                    constraints.request_reclaim_candidates, constraints.protected_locations,
+                    constraints.request_reclaim_locations,
                     [&](CacheBlockLocation location) { return selection.set_member_by_location.contains(location); });
                 if (!candidate && next_deferred_shared_page < selection.deferred_shared_pages.size()) {
                     // The candidates ran out before the demand fits, and pages two
@@ -309,51 +265,13 @@ public:
                 }
                 reclaim_selection_changed =
                     takeVictimSet(std::move(*expanded), candidate->location, selection) || reclaim_selection_changed;
-                if (pool_.HasL1MappedHostGroups()) {
-                    if (!active_l1_mapped_host_groups.empty()) {
-                        std::erase_if(active_l1_mapped_host_groups, [&](std::uint32_t group_id) {
-                            if (selection.eviction_plan.L1MappedHostGroupShortfall(group_id, block_demands[group_id]) ==
-                                0) {
-                                candidates.DisableGroup(group_id);
-                                return true;
-                            }
-                            return false;
-                        });
-                    }
-                    if (shared_short && !active_l1_mapped_host_groups.empty() &&
-                        (evicts_segments_ || !pool_.IsL1MappedHostGroup(candidate->group_id)) &&
-                        selection.eviction_plan.SharedParentShortfall(block_demands) == 0) {
-                        shared_short = false;
-                        for (const std::uint32_t group_id : active_groups) {
-                            if (!pool_.IsL1MappedHostGroup(group_id) &&
-                                (!evicts_segments_ || !store_.GroupIsState(group_id))) {
-                                candidates.DisableGroup(group_id);
-                            }
-                        }
-                        if (!evicts_segments_) {
-                            candidates.DisableAging();
-                        }
-                    }
-                }
                 return true;
             }
         });
 
         if (!fits) {
             if (admission_shortfall != nullptr) {
-                bool l1_mapped_host_short = false;
-                for (std::size_t i = 0; i < groups_.size(); ++i) {
-                    const auto group_id = static_cast<std::uint32_t>(i);
-                    if (pool_.IsL1MappedHostGroup(group_id) &&
-                        selection.eviction_plan.L1MappedHostGroupShortfall(group_id, block_demands[i]) > 0) {
-                        l1_mapped_host_short = true;
-                        break;
-                    }
-                }
-                *admission_shortfall = CacheCoordinator::AdmissionShortfall{
-                    .shared = selection.eviction_plan.SharedParentShortfall(block_demands) > 0,
-                    .l1_mapped_host = l1_mapped_host_short,
-                };
+                *admission_shortfall = CacheCoordinator::AdmissionShortfall{.device = true, .host = false};
             }
             return false;
         }
@@ -848,91 +766,18 @@ protected:
         for (const VictimCandidate& candidate : constraints.request_reclaim_candidates) {
             maximum.Remove(candidate.group_id, candidate.location);
         }
-        if (!pool_.HasL1MappedHostGroups()) {
-            // The fit is asked again only once enough blocks have left to close
-            // the shortfall (ShadowOccupancy::ParentShortfall): at most once
-            // before an epoch's end and once at it, never in an epoch too short
-            // to complete the fit. The walk thus usually stops releasing at the
-            // block that completes the fit; that block's epoch is still read
-            // whole.
-            std::int64_t removals_until_fit = maximum.ParentShortfall(block_demands);
-            if (removals_until_fit == 0) {
-                return true;
-            }
-            const bool fit = candidates.PreScanUntil(
-                [&](std::uint32_t group_id, std::span<const PrefixCacheIndex::EvictionCandidate> entries) {
-                    bool asked = false;
-                    for (const auto& entry : entries) {
-                        if (constraints.protected_locations.contains(entry.location) ||
-                            constraints.request_reclaim_locations.contains(entry.location)) {
-                            continue;
-                        }
-                        maximum.Remove(group_id, entry.location);
-                        if (removals_until_fit > 0) {
-                            --removals_until_fit;
-                        }
-                        if (removals_until_fit == 0 && !asked) {
-                            asked = true;
-                            removals_until_fit = maximum.ParentShortfall(block_demands);
-                            if (removals_until_fit == 0) {
-                                return true;
-                            }
-                        }
-                    }
-                    if (removals_until_fit == 0) {
-                        removals_until_fit = maximum.ParentShortfall(block_demands);
-                    }
-                    return removals_until_fit == 0;
-                });
-            if (!fit && shortfall != nullptr) {
-                *shortfall = CacheCoordinator::AdmissionShortfall{.shared = true, .l1_mapped_host = false};
-            }
-            return fit;
-        }
-
-        // Mixed pool path: track shared LCM shortfall and each L1 mapped host
-        // group's shortfall separately so PreScanUntil advances immediately
-        // once the current group's pool has enough capacity.
-        std::int64_t shared_shortfall = maximum.SharedParentShortfall(block_demands);
-        std::vector<std::int64_t> l1_mapped_host_shortfall(groups_.size(), 0);
-        std::size_t unsatisfied_l1_mapped_host = 0;
-        for (std::size_t i = 0; i < groups_.size(); ++i) {
-            const auto group_id = static_cast<std::uint32_t>(i);
-            if (!pool_.IsL1MappedHostGroup(group_id)) {
-                continue;
-            }
-            l1_mapped_host_shortfall[i] = maximum.L1MappedHostGroupShortfall(group_id, block_demands[i]);
-            if (l1_mapped_host_shortfall[i] > 0) {
-                ++unsatisfied_l1_mapped_host;
-            }
-        }
-        if (shared_shortfall == 0 && unsatisfied_l1_mapped_host == 0) {
+        // The fit is asked again only once enough blocks have left to close
+        // the shortfall (ShadowOccupancy::ParentShortfall): at most once
+        // before an epoch's end and once at it, never in an epoch too short
+        // to complete the fit. The walk thus usually stops releasing at the
+        // block that completes the fit; that block's epoch is still read
+        // whole.
+        std::int64_t removals_until_fit = maximum.ParentShortfall(block_demands);
+        if (removals_until_fit == 0) {
             return true;
         }
         const bool fit = candidates.PreScanUntil(
             [&](std::uint32_t group_id, std::span<const PrefixCacheIndex::EvictionCandidate> entries) {
-                if (pool_.IsL1MappedHostGroup(group_id)) {
-                    std::int64_t& group_shortfall = l1_mapped_host_shortfall[group_id];
-                    for (const auto& entry : entries) {
-                        if (constraints.protected_locations.contains(entry.location) ||
-                            constraints.request_reclaim_locations.contains(entry.location)) {
-                            continue;
-                        }
-                        maximum.Remove(group_id, entry.location);
-                        if (group_shortfall <= 0) {
-                            continue;
-                        }
-                        --group_shortfall;
-                        if (group_shortfall == 0) {
-                            --unsatisfied_l1_mapped_host;
-                            return shared_shortfall == 0 && unsatisfied_l1_mapped_host == 0
-                                       ? CacheEvictionCandidates::PreScanAction::kFit
-                                       : CacheEvictionCandidates::PreScanAction::kNextGroup;
-                        }
-                    }
-                    return group_shortfall == 0 ? CacheEvictionCandidates::PreScanAction::kNextGroup
-                                                : CacheEvictionCandidates::PreScanAction::kContinue;
-                }
                 bool asked = false;
                 for (const auto& entry : entries) {
                     if (constraints.protected_locations.contains(entry.location) ||
@@ -940,38 +785,24 @@ protected:
                         continue;
                     }
                     maximum.Remove(group_id, entry.location);
-                    if (shared_shortfall > 0) {
-                        --shared_shortfall;
+                    if (removals_until_fit > 0) {
+                        --removals_until_fit;
                     }
-                    if (shared_shortfall == 0 && !asked) {
+                    if (removals_until_fit == 0 && !asked) {
                         asked = true;
-                        shared_shortfall = maximum.SharedParentShortfall(block_demands);
-                        if (shared_shortfall == 0) {
-                            return unsatisfied_l1_mapped_host == 0 ? CacheEvictionCandidates::PreScanAction::kFit
-                                                                   : CacheEvictionCandidates::PreScanAction::kNextGroup;
+                        removals_until_fit = maximum.ParentShortfall(block_demands);
+                        if (removals_until_fit == 0) {
+                            return true;
                         }
                     }
                 }
-                if (shared_shortfall == 0) {
-                    shared_shortfall = maximum.SharedParentShortfall(block_demands);
+                if (removals_until_fit == 0) {
+                    removals_until_fit = maximum.ParentShortfall(block_demands);
                 }
-                if (shared_shortfall == 0) {
-                    return unsatisfied_l1_mapped_host == 0 ? CacheEvictionCandidates::PreScanAction::kFit
-                                                           : CacheEvictionCandidates::PreScanAction::kNextGroup;
-                }
-                return CacheEvictionCandidates::PreScanAction::kContinue;
-            },
-            [&](std::uint32_t group_id) {
-                if (pool_.IsL1MappedHostGroup(group_id)) {
-                    return l1_mapped_host_shortfall[group_id] > 0;
-                }
-                return shared_shortfall > 0;
+                return removals_until_fit == 0;
             });
         if (!fit && shortfall != nullptr) {
-            *shortfall = CacheCoordinator::AdmissionShortfall{
-                .shared = shared_shortfall > 0,
-                .l1_mapped_host = unsatisfied_l1_mapped_host > 0,
-            };
+            *shortfall = CacheCoordinator::AdmissionShortfall{.device = true, .host = false};
         }
         return fit;
     }

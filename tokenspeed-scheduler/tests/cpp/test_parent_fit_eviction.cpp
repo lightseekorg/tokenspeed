@@ -367,14 +367,14 @@ TEST(DeviceSegmentAdmissionTest, AllPinnedPoolRejectsBeforeScanningAndRetriesAft
     ASSERT_FALSE(AdmitForTest(cache, tables, kPage));
     const auto& tree = cache.Store().Boundaries();
     EXPECT_FALSE(tree.IsDeviceSubtreePinned(tree.Find(key.content_hash)));
-    EXPECT_TRUE(cache.LastAdmissionShortfall().shared);
-    EXPECT_FALSE(cache.LastAdmissionShortfall().l1_mapped_host);
+    EXPECT_TRUE(cache.LastAdmissionShortfall().device);
+    EXPECT_FALSE(cache.LastAdmissionShortfall().host);
     EXPECT_EQ(tables[0].NumBlocks(), 0);
 
     pin.reset();
     ASSERT_TRUE(AdmitForTest(cache, tables, kPage));
-    EXPECT_FALSE(cache.LastAdmissionShortfall().shared);
-    EXPECT_FALSE(cache.LastAdmissionShortfall().l1_mapped_host);
+    EXPECT_FALSE(cache.LastAdmissionShortfall().device);
+    EXPECT_FALSE(cache.LastAdmissionShortfall().host);
     cache.Free(tables);
 }
 
@@ -437,7 +437,8 @@ TEST_F(PinnedDeviceSubtreeTest, PlanningReportsPinsWithoutUpdatingTheTree) {
     std::vector<BlockTable> tables(1);
     const std::array demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{PrefixGranularity()}}};
     const auto prefix = cache.Prober().ProbePrefix({});
-    const AdmissionPlanner planner{cache.Store(), demands, std::nullopt, std::nullopt, prefix, {}, {}, nullptr};
+    const AdmissionPlanner planner{cache.Store(), cache.History(), demands, std::nullopt, std::nullopt, prefix, {}, {},
+                                   nullptr};
     const DeviceEvictionPlanner evictions{cache.Store(), cache.Evictor().GdsRanker(), CheckpointAging{},
                                           /*evicts_segments=*/true};
     std::pmr::monotonic_buffer_resource resource;
@@ -473,7 +474,7 @@ TEST_F(PinnedDeviceSubtreeTest, AReleasedDescendantUnblocksItsAncestorsAcrossPla
     PlanOnce();
     EXPECT_FALSE(tree.IsDeviceSubtreePinned(tree.Find(ContentHash{"parent"})));
     ASSERT_TRUE(AdmitForTest(cache, tables, PrefixGranularity()));
-    EXPECT_FALSE(cache.LastAdmissionShortfall().shared);
+    EXPECT_FALSE(cache.LastAdmissionShortfall().device);
     cache.Free(tables);
 }
 
@@ -594,7 +595,7 @@ TEST(DeviceSegmentAdmissionTest, AProtectedDescendantBlocksItsPathButLeavesASibl
     const std::array demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{kPage}}};
     const std::array claims{std::pair{0u, tip}};
     const auto plan =
-        planAdmission(cache.Store(), cache.Evictor().GdsRanker(), CheckpointAging{}, cache.Prober().ProbePrefix({}),
+        planAdmission(cache.Store(), cache.Evictor().GdsRanker(), cache.History(), cache.Prober().ProbePrefix({}),
                       demands, std::nullopt, std::nullopt, {}, claims, /*evicts_segments=*/true);
     ASSERT_TRUE(plan);
     ASSERT_EQ(plan->eviction.victims.size(), 1u);
@@ -742,7 +743,7 @@ TEST(DeviceSegmentAdmissionTest, PinnedChainKeepsAnInterleavedSiblingInVictimOrd
     BlockTable table;
     const std::array demands{GroupDemand{.table = &table, .extent = DenseGrowth{3 * kPage}}};
     const auto plan = [&]<typename Planner>() {
-        return planAdmissionWith<Planner>(cache.Store(), cache.Evictor().GdsRanker(), CheckpointAging{},
+        return planAdmissionWith<Planner>(cache.Store(), cache.Evictor().GdsRanker(), cache.History(),
                                           cache.Prober().ProbePrefix({}), demands, std::nullopt, std::nullopt, {}, {},
                                           /*evicts_segments=*/true, nullptr);
     };
@@ -791,8 +792,7 @@ protected:
             Coordinator().Store().ReplayedDemands(Coordinator().Prober().ProbePrefix(probed), demands);
         const auto plan = [&]<typename Planner>(std::optional<std::int32_t> copy_in_point) {
             return planAdmissionWith<Planner>(Coordinator().Store(), Coordinator().Evictor().GdsRanker(),
-                                              Coordinator().History().CheckpointAgingFor(CacheTier::kDevice),
-                                              Coordinator().Prober().ProbePrefix(probed),
+                                              Coordinator().History(), Coordinator().Prober().ProbePrefix(probed),
                                               replayed.empty() ? demands : replayed, computed, copy_in_point,
                                               /*shapes=*/{}, /*planned_claim_locations=*/{},
                                               /*evicts_segments=*/std::get<1>(GetParam()), nullptr);
@@ -1022,8 +1022,7 @@ protected:
             Coordinator().Store().ReplayedDemands(Coordinator().Prober().ProbePrefix(probed), demands);
         const auto plan = [&]<typename Planner>(std::optional<std::int32_t> copy_in_point) {
             return planAdmissionWith<Planner>(
-                Coordinator().Store(), Coordinator().Evictor().GdsRanker(),
-                Coordinator().History().CheckpointAgingFor(CacheTier::kDevice),
+                Coordinator().Store(), Coordinator().Evictor().GdsRanker(), Coordinator().History(),
                 Coordinator().Prober().ProbePrefix(probed), replayed.empty() ? demands : replayed, computed,
                 copy_in_point, /*shapes=*/{}, /*planned_claim_locations=*/{}, /*evicts_segments=*/false, nullptr);
         };

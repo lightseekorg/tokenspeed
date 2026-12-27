@@ -72,19 +72,28 @@ public:
     };
 
     // `pool` is `tier`'s pool; `tier` selects the checkpoint retention ranks.
-    TierEvictionPlanner(const CacheStore& store, const AdmissionHistory& history, const BlockPool& pool, CacheTier tier)
+    // `protected_locations` optionally lists locations on `pool` that must not
+    // be evicted (e.g. a host-primary admission's own prefix hits).
+    TierEvictionPlanner(const CacheStore& store, const AdmissionHistory& history, const BlockPool& pool, CacheTier tier,
+                        const CacheEvictionCandidates::LocationSet* protected_locations = nullptr,
+                        bool allow_reserved_parents = false)
         : store_{store},
           groups_{store.Groups()},
           pool_{pool},
-          plan_{pool, store.Groups()},
+          plan_{pool, store.Groups(), allow_reserved_parents},
           tier_{tier},
           aging_{history.CheckpointAgingFor(tier)},
-          candidates_{store.Groups(), pool, aging_} {}
+          candidates_{store.Groups(), pool, aging_},
+          protected_locations_{protected_locations},
+          allow_reserved_parents_{allow_reserved_parents} {}
     virtual ~TierEvictionPlanner() = default;
     TierEvictionPlanner(const TierEvictionPlanner&) = delete;
     TierEvictionPlanner& operator=(const TierEvictionPlanner&) = delete;
 
     bool Fits(std::span<const BlockPlacementDemand> block_demands) const { return plan_.Fits(block_demands); }
+    std::span<const std::int64_t> HolesByBucket(std::size_t group_index) const {
+        return plan_.HolesByBucket(group_index);
+    }
 
     // Counts an entry as gone in the shadow (a victim a caller chose).
     void Seed(std::uint32_t group_id, CacheBlockLocation location) {
@@ -137,7 +146,9 @@ public:
             while (const auto copy = nextCopy()) {
                 VictimSet set;
                 for (const auto& [group, location] : copy->members) {
-                    if (taken_.contains(location)) continue;
+                    if (taken_.contains(location) ||
+                        (protected_locations_ != nullptr && protected_locations_->contains(location)))
+                        continue;
                     Seed(group, location);
                     set.members.push_back({group, location});
                 }
@@ -146,9 +157,13 @@ public:
                 return true;
             }
             while (const auto candidate =
-                       candidates_.Next({}, taken_, no_request_reclaims,
-                                        [&](CacheBlockLocation location) { return taken_.contains(location); })) {
-                if (taken_.contains(candidate->location)) continue;
+                       candidates_.Next({}, taken_, no_request_reclaims, [&](CacheBlockLocation location) {
+                           return taken_.contains(location) ||
+                                  (protected_locations_ != nullptr && protected_locations_->contains(location));
+                       })) {
+                if (taken_.contains(candidate->location) ||
+                    (protected_locations_ != nullptr && protected_locations_->contains(candidate->location)))
+                    continue;
                 if (skip_victim && skip_victim(candidate->group_id, candidate->location)) continue;
                 VictimSet set;
                 const auto take = [&](std::uint32_t group_id, CacheBlockLocation location) {
@@ -163,6 +178,7 @@ public:
                         if (!store_.GroupIsState(i)) return;
                         const auto sibling = groups_[i].Index().Inspect(pool_, sibling_key);
                         if (sibling && !sibling->pinned && !taken_.contains(sibling->location) &&
+                            !(protected_locations_ != nullptr && protected_locations_->contains(sibling->location)) &&
                             !(skip_victim && skip_victim(groups_[i].Id(), sibling->location))) {
                             take(groups_[i].Id(), sibling->location);
                         }
@@ -198,9 +214,11 @@ protected:
         alignas(std::max_align_t) std::byte empty_buf[64];
         std::pmr::monotonic_buffer_resource empty_arena{empty_buf, sizeof(empty_buf)};
         const CacheEvictionCandidates::LocationSet empty_locations{&empty_arena};
-        return PlanParentFitEviction(store_, pool_, block_demands, aging_, empty_locations,
+        const CacheEvictionCandidates::LocationSet& protected_locs =
+            protected_locations_ != nullptr ? *protected_locations_ : empty_locations;
+        return PlanParentFitEviction(store_, pool_, block_demands, aging_, protected_locs,
                                      std::span<const CacheEvictionCandidates::Candidate>{}, empty_locations,
-                                     /*expand_state_siblings=*/true);
+                                     /*expand_state_siblings=*/true, allow_reserved_parents_);
     }
 
 private:
@@ -244,6 +262,8 @@ private:
     std::unique_ptr<HostCopyCursor> copy_cursor_;
     std::optional<HostCopyVictim> peeked_copy_;
     CacheEvictionCandidates candidates_;
+    const CacheEvictionCandidates::LocationSet* protected_locations_{nullptr};
+    bool allow_reserved_parents_{false};
     // Holds taken_'s slots until the planner dies, first in the planner's own
     // raw buffer (left uninitialized: only the arena writes it), so a small
     // placement calls no allocator for it.
