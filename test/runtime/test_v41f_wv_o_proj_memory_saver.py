@@ -151,7 +151,15 @@ def _check_fused_output_release() -> None:
 
     for cycle in range(2):
         torch.cuda.synchronize()
-        tensors = (wo_a_raw, wo_a_scales, wo_b, wo_b_scales, x, scale_storage, graph_out)
+        tensors = (
+            wo_a_raw,
+            wo_a_scales,
+            wo_b,
+            wo_b_scales,
+            x,
+            scale_storage,
+            graph_out,
+        )
         retained = [
             (tensor, tensor.data_ptr(), tensor.contiguous().view(torch.uint8).cpu())
             for tensor in tensors
