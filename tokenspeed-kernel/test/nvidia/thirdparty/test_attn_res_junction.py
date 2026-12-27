@@ -30,7 +30,8 @@ leave each rank its rows of the same residual, the same mix but for the sign of
 zero, and its column block of the residual, and its gather every rank's rows;
 captured graphs of both variants at decode widths replay in any order. On 4
 ranks, where the plain BT all-reduce has no presets, its rank-order fold stands
-in for it. Run with 4 or 8 ranks (the owned-row variants need 8), for example
+in for it. Rows already summed mix on their owner as add3 and the mix leave
+them. Run with 4 or 8 ranks (the column blocks need 8), for example
 ``torchrun --nproc-per-node=8`` or
 one srun task per GPU with WORLD_SIZE, RANK, LOCAL_RANK, MASTER_ADDR and
 MASTER_PORT set.
@@ -42,6 +43,7 @@ from datetime import timedelta
 import pytest
 import torch
 import torch.distributed as dist
+from tokenspeed_kernel.ops.activation.triton import add3
 from tokenspeed_kernel.ops.communication.allreduce_fusion import (
     all_reduce,
     create_all_reduce_workspace,
@@ -51,6 +53,7 @@ from tokenspeed_kernel.ops.residual import attn_res_fwd
 from tokenspeed_kernel.thirdparty.cuda.attn_res import (
     AttnResJunction,
     attn_res_fwd_packed,
+    owned_row_share,
 )
 from tokenspeed_kernel.thirdparty.flashinfer.plain_all_reduce import (
     PLAIN_ALL_REDUCE_MIN_BYTES,
@@ -81,7 +84,7 @@ pytestmark = pytest.mark.skipif(
     WORLD not in (4, 8), reason="requires four or eight ranks"
 )
 needs_eight = pytest.mark.skipif(
-    WORLD != 8, reason="the owned-row junctions reduce over 8 ranks"
+    WORLD != 8, reason="the column blocks split H over 8 ranks"
 )
 
 
@@ -118,12 +121,12 @@ def group_sum(group):
 
 @pytest.fixture(scope="module")
 def junction(group):
-    return AttnResJunction(group, CAPACITY, H)
+    return AttnResJunction(group, CAPACITY, H, keeps_rows=True)
 
 
 @pytest.fixture(scope="module")
 def wide_junction(group):
-    return AttnResJunction(group, max(BUCKETS), H)
+    return AttnResJunction(group, max(BUCKETS), H, keeps_rows=True)
 
 
 def _inputs(rows, sources, seed):
@@ -189,7 +192,7 @@ def _positive_zero(t):
 
 
 def _owned(t, rows):
-    first, count = AttnResJunction.owned_rows(rows, dist.get_rank())
+    first, count = owned_row_share(rows, WORLD, dist.get_rank())
     return t[first : first + count]
 
 
@@ -365,7 +368,6 @@ def test_junction_writes_the_block_snapshot(group_sum, junction, rows, sources):
         _agree(_same_bits(out, mixed), f"mix at {what}")
 
 
-@needs_eight
 @pytest.mark.parametrize("rows", OWNED_ROWS)
 @pytest.mark.parametrize("sources", [1, 2, 9, 12])
 @pytest.mark.parametrize("has_delta", [True, False])
@@ -384,20 +386,29 @@ def test_owned_junction_keeps_the_token_junction_bits(
             if has_delta
             else torch.empty_like(_owned(prefix, rows))
         )
+        scatter = WORLD == 8
         out = junction.mix_owned(
-            partial, parity, layer, has_delta, blocks, sources - 1, *weights, EPS, True
+            partial,
+            parity,
+            layer,
+            has_delta,
+            blocks,
+            sources - 1,
+            *weights,
+            EPS,
+            scatter,
         )
         torch.cuda.synchronize()
         what = f"{rows} rows, {sources} sources, delta {has_delta}, parity {parity}"
         _agree(_same_bits(layer, _owned(residual, rows)), f"residual at {what}")
         _agree(_same_bits(out, _positive_zero(mixed)), f"mix at {what}")
-        _agree(
-            _same_bits(junction.columns[:rows], _positive_zero(_block(residual))),
-            f"columns at {what}",
-        )
+        if scatter:
+            _agree(
+                _same_bits(junction.columns[:rows], _positive_zero(_block(residual))),
+                f"columns at {what}",
+            )
 
 
-@needs_eight
 @pytest.mark.parametrize("rows", [THRESHOLD_ROWS, 2 * SMS + 1, CAPACITY])
 @pytest.mark.parametrize("sources", [1, 9])
 def test_owned_junction_writes_the_block_snapshot_rows(junction, rows, sources):
@@ -429,7 +440,6 @@ def test_owned_junction_writes_the_block_snapshot_rows(junction, rows, sources):
     _agree(_same_bits(out, _positive_zero(mixed)), f"mix at {rows} rows")
 
 
-@needs_eight
 @pytest.mark.parametrize("rows", [1, 9, 2 * SMS + 1, max(BUCKETS)])
 def test_owned_gather_collects_every_rank_rows(wide_junction, rows):
     full = torch.randn(
@@ -511,11 +521,183 @@ def test_captured_decode_buckets_switch_between_the_junctions(wide_junction):
             _agree(_same_bits(got, want), f"output {k} of the {rows}-row bucket")
 
 
-@pytest.mark.skipif(WORLD == 8, reason="eight ranks serve the owned-row junctions")
-def test_owned_rows_need_eight_ranks(junction):
+def test_a_junction_that_keeps_no_rows_allocates_no_owned_row_buffers(group, group_sum):
+    """A layout whose MoE takes every row reserves only the receive slots and two gather parities."""
+    replicated = AttnResJunction(group, CAPACITY, H, keeps_rows=False)
+    owned = (
+        replicated.reduced,
+        replicated.mixed,
+        replicated.residual,
+        replicated.columns,
+    )
+    assert all(t is None for t in owned) and replicated.gather.shape[0] == 2
+    rows, sources = THRESHOLD_ROWS, 5
+    blocks, prefix, weights, partial = _inputs(rows, sources, 100)
+    residual, mixed = _reference(group_sum, partial, prefix, blocks, weights, True)
+    for parity in (0, 1):
+        layer = prefix.clone()
+        out = replicated(
+            partial, parity, layer, True, blocks, sources - 1, *weights, EPS
+        )
+        torch.cuda.synchronize()
+        _agree(_same_bits(layer, residual), f"residual on parity {parity}")
+        _agree(_same_bits(out, mixed), f"mix on parity {parity}")
+    with pytest.raises(ValueError, match="keeps_rows"):
+        replicated.gather_owned(_owned(prefix, rows).clone(), rows, 0)
+
+
+@pytest.mark.skipif(WORLD == 8, reason="eight ranks split H into the column blocks")
+def test_column_blocks_need_eight_ranks(junction):
     rows = THRESHOLD_ROWS
     blocks, prefix, weights, partial = _inputs(rows, 2, 60)
     with pytest.raises(ValueError, match="8 ranks"):
-        junction.mix_owned(partial, 0, prefix, True, blocks, 1, *weights, EPS, False)
-    with pytest.raises(ValueError, match="8 ranks"):
-        junction.gather_owned(prefix, rows, 0)
+        junction.mix_owned(
+            partial,
+            0,
+            _owned(prefix, rows).clone(),
+            True,
+            blocks,
+            1,
+            *weights,
+            EPS,
+            True,
+        )
+
+
+def _summed_inputs(rows, sources, seed):
+    """Mix inputs plus the two other addends of rows already summed, as the MoE tail leaves them."""
+    blocks, prefix, weights, _ = _inputs(rows, sources, seed)
+    gen = torch.Generator(device="cuda").manual_seed(seed + 7)
+    projected, shared = (
+        (torch.randn((rows, H), generator=gen, device="cuda") * 0.3).to(torch.bfloat16)
+        for _ in range(2)
+    )
+    return blocks, prefix, projected, shared, weights
+
+
+def _summed_reference(blocks, prefix, projected, shared, weights):
+    residual = add3(prefix, projected, shared)
+    mixed = attn_res_fwd_packed(
+        residual[:, None],
+        blocks[:, :, None],
+        weights[0],
+        weights[1],
+        EPS,
+        out_norm_weight=weights[2],
+        num_blocks=blocks.shape[0],
+    )[:, 0]
+    return residual, _positive_zero(mixed)
+
+
+@pytest.mark.parametrize("rows", OWNED_ROWS)
+@pytest.mark.parametrize("sources", [1, 2, 9, 12])
+def test_owned_mix_sum_keeps_the_bits_of_add3_and_the_mix(junction, rows, sources):
+    blocks, prefix, projected, shared, weights = _summed_inputs(
+        rows, sources, 80 * rows + sources
+    )
+    residual, mixed = _summed_reference(blocks, prefix, projected, shared, weights)
+    for parity in (1, 0):
+        layer = _owned(prefix, rows).clone()
+        # The residual rows may overwrite the prefix rows they sum.
+        out = junction.mix_owned_sum(
+            layer,
+            _owned(projected, rows),
+            _owned(shared, rows),
+            parity,
+            layer,
+            rows,
+            blocks,
+            sources - 1,
+            *weights,
+            EPS,
+        )
+        torch.cuda.synchronize()
+        what = f"{rows} rows, {sources} sources, parity {parity}"
+        _agree(_same_bits(layer, _owned(residual, rows)), f"residual at {what}")
+        _agree(_same_bits(out, mixed), f"mix at {what}")
+
+
+@pytest.mark.parametrize("rows", [THRESHOLD_ROWS, 2 * SMS + 1, CAPACITY])
+def test_captured_owned_layers_replay(junction, rows):
+    """Graphs of decode layers whose residual rows stay with their owners: the attention junction
+    on one parity, the summed MoE rows' mix on the other, replayed with fresh inputs."""
+    sources = 9
+    attention = _inputs(rows, sources, 90 * rows)
+    moe = _summed_inputs(rows, sources, 91 * rows)
+    layer = _owned(attention[1], rows).clone()
+    # Eager launches first, so capture finds the launch configurations cached.
+    scratch = layer.clone()
+    junction.mix_owned(
+        attention[3],
+        0,
+        scratch,
+        True,
+        attention[0],
+        sources - 1,
+        *attention[2],
+        EPS,
+        False,
+    )
+    junction.mix_owned_sum(
+        scratch,
+        _owned(moe[2], rows),
+        _owned(moe[3], rows),
+        1,
+        scratch,
+        rows,
+        moe[0],
+        sources - 1,
+        *moe[4],
+        EPS,
+    )
+    torch.cuda.synchronize()
+    stream = torch.cuda.Stream()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
+        blocks, _, weights, partial = attention
+        moe_input = junction.mix_owned(
+            partial, 0, layer, True, blocks, sources - 1, *weights, EPS, False
+        ).clone()
+        blocks, _, projected, shared, weights = moe
+        attention_input = junction.mix_owned_sum(
+            layer,
+            _owned(projected, rows),
+            _owned(shared, rows),
+            1,
+            layer,
+            rows,
+            blocks,
+            sources - 1,
+            *weights,
+            EPS,
+        ).clone()
+    for replay in range(3):
+        gen = torch.Generator(device="cuda").manual_seed(
+            1000 * replay + dist.get_rank()
+        )
+        partial = attention[3]
+        partial.copy_(
+            (torch.randn(partial.shape, generator=gen, device="cuda") * 0.3).to(
+                torch.bfloat16
+            )
+        )
+        prefix = attention[1]
+        layer.copy_(_owned(prefix, rows))
+        graph.replay()
+        torch.cuda.synchronize()
+        residual = prefix.clone()
+        mixed = junction(
+            partial, 0, residual, True, attention[0], sources - 1, *attention[2], EPS
+        )
+        _agree(
+            _same_bits(moe_input, _positive_zero(mixed)),
+            f"MoE input of replay {replay}",
+        )
+        blocks, _, projected, shared, weights = moe
+        summed, expected = _summed_reference(
+            blocks, residual, projected, shared, weights
+        )
+        _agree(_same_bits(layer, _owned(summed, rows)), f"residual of replay {replay}")
+        _agree(
+            _same_bits(attention_input, expected), f"attention input of replay {replay}"
+        )
