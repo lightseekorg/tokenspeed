@@ -733,8 +733,8 @@ def gluon_mm_a16w16_medium_gfx950(
     ``TAIL_M > 0`` gives each program ``BLOCK_M + TAIL_M`` rows: a second
     accumulator of ``TAIL_M`` rows (a multiple of ``16 * WARPS_M``) reuses
     every weight tile the main one reads, so a non-power-of-two row count such
-    as 144 streams the weight once. It takes the LDS ring or three buffers,
-    and none of ``GROUPS``, ``ADD3``, ``GATE`` or ``QUANT_OUT``.
+    as 144 streams the weight once. It takes the LDS ring only and none of
+    ``GROUPS``, ``ADD3``, ``GATE`` or ``QUANT_OUT``.
 
     ``WEIGHT_NT`` makes the weight copies non-temporal (``.cg``, the ``nt``
     bit): for launches that read each weight byte once (one row tile), so the
@@ -919,8 +919,8 @@ def gluon_mm_a16w16_medium_gfx950(
     acc = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, mfmaLayout)
     if TAIL_M > 0:
         gl.static_assert(
-            (NUM_BUFFERS > 3 and k_tiles > NUM_BUFFERS) or NUM_BUFFERS == 3,
-            "the GEMM tail runs in the LDS ring or the three-buffer pipeline",
+            NUM_BUFFERS > 3 and k_tiles > NUM_BUFFERS,
+            "the GEMM tail runs only in the LDS ring",
         )
         acc_t = gl.zeros((TAIL_M, BLOCK_N), gl.float32, mfmaLayout)
 
@@ -1104,37 +1104,19 @@ def gluon_mm_a16w16_medium_gfx950(
             acc = cdna4.mfma(a, b, acc)
 
     else:
-        # Three buffers. A tail's rows ride in the commit group of the main
-        # rows of the same K tile, so the group counts match the tail-free
-        # pipeline.
-        if TAIL_M > 0:
-            t_offs1 = (t_offs0 + BLOCK_K * stride_ak).to(gl.int32)
-            t_offs2 = (t_offs0 + 2 * BLOCK_K * stride_ak).to(gl.int32)
         async_copy.buffer_load_to_shared(smemA.index(0), a_ptr, a_offs0, mask=a_mask)
-        if TAIL_M > 0:
-            async_copy.buffer_load_to_shared(
-                smemT.index(0), a_ptr, t_offs0, mask=t_mask
-            )
         async_copy.commit_group()
         async_copy.buffer_load_to_shared(
             smemB.index(0), b_ptr, b_offs0, cache_modifier=B_CACHE
         )
         async_copy.commit_group()
         async_copy.buffer_load_to_shared(smemA.index(1), a_ptr, a_offs1, mask=a_mask)
-        if TAIL_M > 0:
-            async_copy.buffer_load_to_shared(
-                smemT.index(1), a_ptr, t_offs1, mask=t_mask
-            )
         async_copy.commit_group()
         async_copy.buffer_load_to_shared(
             smemB.index(1), b_ptr, b_offs1, cache_modifier=B_CACHE
         )
         async_copy.commit_group()
         async_copy.buffer_load_to_shared(smemA.index(2), a_ptr, a_offs2, mask=a_mask)
-        if TAIL_M > 0:
-            async_copy.buffer_load_to_shared(
-                smemT.index(2), a_ptr, t_offs2, mask=t_mask
-            )
         async_copy.commit_group()
         async_copy.buffer_load_to_shared(
             smemB.index(2), b_ptr, b_offs2, cache_modifier=B_CACHE
@@ -1146,36 +1128,22 @@ def gluon_mm_a16w16_medium_gfx950(
         b_offs0 = (b_offs0 + b_kstep).to(gl.int32)
         b_offs1 = (b_offs1 + b_kstep).to(gl.int32)
         b_offs2 = (b_offs2 + b_kstep).to(gl.int32)
-        if TAIL_M > 0:
-            t_offs0 = (t_offs0 + a_kstep).to(gl.int32)
-            t_offs1 = (t_offs1 + a_kstep).to(gl.int32)
-            t_offs2 = (t_offs2 + a_kstep).to(gl.int32)
 
         async_copy.wait_group(4)
         a = async_copy.load_shared_relaxed(smemA.index(0), dotOpLayoutA)
         b = async_copy.load_shared_relaxed(smemB.index(0), dotOpLayoutB)
-        if TAIL_M > 0:
-            a_t = async_copy.load_shared_relaxed(smemT.index(0), dotOpLayoutA)
 
         main_loop_triples: gl.constexpr = (k_tiles - NUM_BUFFERS) // NUM_BUFFERS
         for _ in tl.range(0, main_loop_triples):
             async_copy.wait_group(2)
             with gl.amd.warp_pipeline_stage("mfma", priority=0):
                 acc = cdna4.mfma(a, b, acc)
-                if TAIL_M > 0:
-                    acc_t = cdna4.mfma(a_t, b, acc_t)
             with gl.amd.warp_pipeline_stage("mem", priority=1):
                 a = async_copy.load_shared_relaxed(smemA.index(1), dotOpLayoutA)
                 b = async_copy.load_shared_relaxed(smemB.index(1), dotOpLayoutB)
-                if TAIL_M > 0:
-                    a_t = async_copy.load_shared_relaxed(smemT.index(1), dotOpLayoutA)
                 async_copy.buffer_load_to_shared(
                     smemA.index(0), a_ptr, a_offs0, mask=a_mask
                 )
-                if TAIL_M > 0:
-                    async_copy.buffer_load_to_shared(
-                        smemT.index(0), a_ptr, t_offs0, mask=t_mask
-                    )
                 async_copy.commit_group()
                 async_copy.buffer_load_to_shared(
                     smemB.index(0), b_ptr, b_offs0, cache_modifier=B_CACHE
@@ -1185,20 +1153,12 @@ def gluon_mm_a16w16_medium_gfx950(
             async_copy.wait_group(2)
             with gl.amd.warp_pipeline_stage("mfma", priority=0):
                 acc = cdna4.mfma(a, b, acc)
-                if TAIL_M > 0:
-                    acc_t = cdna4.mfma(a_t, b, acc_t)
             with gl.amd.warp_pipeline_stage("mem", priority=1):
                 a = async_copy.load_shared_relaxed(smemA.index(2), dotOpLayoutA)
                 b = async_copy.load_shared_relaxed(smemB.index(2), dotOpLayoutB)
-                if TAIL_M > 0:
-                    a_t = async_copy.load_shared_relaxed(smemT.index(2), dotOpLayoutA)
                 async_copy.buffer_load_to_shared(
                     smemA.index(1), a_ptr, a_offs1, mask=a_mask
                 )
-                if TAIL_M > 0:
-                    async_copy.buffer_load_to_shared(
-                        smemT.index(1), a_ptr, t_offs1, mask=t_mask
-                    )
                 async_copy.commit_group()
                 async_copy.buffer_load_to_shared(
                     smemB.index(1), b_ptr, b_offs1, cache_modifier=B_CACHE
@@ -1208,20 +1168,12 @@ def gluon_mm_a16w16_medium_gfx950(
             async_copy.wait_group(2)
             with gl.amd.warp_pipeline_stage("mfma", priority=0):
                 acc = cdna4.mfma(a, b, acc)
-                if TAIL_M > 0:
-                    acc_t = cdna4.mfma(a_t, b, acc_t)
             with gl.amd.warp_pipeline_stage("mem", priority=1):
                 a = async_copy.load_shared_relaxed(smemA.index(0), dotOpLayoutA)
                 b = async_copy.load_shared_relaxed(smemB.index(0), dotOpLayoutB)
-                if TAIL_M > 0:
-                    a_t = async_copy.load_shared_relaxed(smemT.index(0), dotOpLayoutA)
                 async_copy.buffer_load_to_shared(
                     smemA.index(2), a_ptr, a_offs2, mask=a_mask
                 )
-                if TAIL_M > 0:
-                    async_copy.buffer_load_to_shared(
-                        smemT.index(2), a_ptr, t_offs2, mask=t_mask
-                    )
                 async_copy.commit_group()
                 async_copy.buffer_load_to_shared(
                     smemB.index(2), b_ptr, b_offs2, cache_modifier=B_CACHE
@@ -1233,41 +1185,25 @@ def gluon_mm_a16w16_medium_gfx950(
                 b_offs0 = (b_offs0 + b_kstep).to(gl.int32)
                 b_offs1 = (b_offs1 + b_kstep).to(gl.int32)
                 b_offs2 = (b_offs2 + b_kstep).to(gl.int32)
-                if TAIL_M > 0:
-                    t_offs0 = (t_offs0 + a_kstep).to(gl.int32)
-                    t_offs1 = (t_offs1 + a_kstep).to(gl.int32)
-                    t_offs2 = (t_offs2 + a_kstep).to(gl.int32)
 
         tiles_processed: gl.constexpr = main_loop_triples * NUM_BUFFERS
         tiles_remaining: gl.constexpr = k_tiles - tiles_processed
 
         acc = cdna4.mfma(a, b, acc)
-        if TAIL_M > 0:
-            acc_t = cdna4.mfma(a_t, b, acc_t)
         async_copy.wait_group(0)
 
         a = async_copy.load_shared_relaxed(smemA.index(1), dotOpLayoutA)
         b = async_copy.load_shared_relaxed(smemB.index(1), dotOpLayoutB)
         acc = cdna4.mfma(a, b, acc)
-        if TAIL_M > 0:
-            a_t = async_copy.load_shared_relaxed(smemT.index(1), dotOpLayoutA)
-            acc_t = cdna4.mfma(a_t, b, acc_t)
 
         a = async_copy.load_shared_relaxed(smemA.index(2), dotOpLayoutA)
         b = async_copy.load_shared_relaxed(smemB.index(2), dotOpLayoutB)
         acc = cdna4.mfma(a, b, acc)
-        if TAIL_M > 0:
-            a_t = async_copy.load_shared_relaxed(smemT.index(2), dotOpLayoutA)
-            acc_t = cdna4.mfma(a_t, b, acc_t)
 
         if tiles_remaining > 3:
             async_copy.buffer_load_to_shared(
                 smemA.index(0), a_ptr, a_offs0, mask=a_mask
             )
-            if TAIL_M > 0:
-                async_copy.buffer_load_to_shared(
-                    smemT.index(0), a_ptr, t_offs0, mask=t_mask
-                )
             async_copy.commit_group()
             async_copy.buffer_load_to_shared(
                 smemB.index(0), b_ptr, b_offs0, cache_modifier=B_CACHE
@@ -1277,18 +1213,11 @@ def gluon_mm_a16w16_medium_gfx950(
             a = async_copy.load_shared_relaxed(smemA.index(0), dotOpLayoutA)
             b = async_copy.load_shared_relaxed(smemB.index(0), dotOpLayoutB)
             acc = cdna4.mfma(a, b, acc)
-            if TAIL_M > 0:
-                a_t = async_copy.load_shared_relaxed(smemT.index(0), dotOpLayoutA)
-                acc_t = cdna4.mfma(a_t, b, acc_t)
 
         if tiles_remaining > 4:
             async_copy.buffer_load_to_shared(
                 smemA.index(1), a_ptr, a_offs1, mask=a_mask
             )
-            if TAIL_M > 0:
-                async_copy.buffer_load_to_shared(
-                    smemT.index(1), a_ptr, t_offs1, mask=t_mask
-                )
             async_copy.commit_group()
             async_copy.buffer_load_to_shared(
                 smemB.index(1), b_ptr, b_offs1, cache_modifier=B_CACHE
@@ -1298,9 +1227,6 @@ def gluon_mm_a16w16_medium_gfx950(
             a = async_copy.load_shared_relaxed(smemA.index(1), dotOpLayoutA)
             b = async_copy.load_shared_relaxed(smemB.index(1), dotOpLayoutB)
             acc = cdna4.mfma(a, b, acc)
-            if TAIL_M > 0:
-                a_t = async_copy.load_shared_relaxed(smemT.index(1), dotOpLayoutA)
-                acc_t = cdna4.mfma(a_t, b, acc_t)
 
     acc_store = gl.convert_layout(acc, layout=mfmaLayout)
     offs_cm = gl.arange(0, BLOCK_M, gl.SliceLayout(1, mfmaLayout))
@@ -2129,8 +2055,10 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
     # which hipBLASLt ran before: 11.4 against 13.0 us at 8 rows, 12.3 against
     # 17.6 at 32, 13.6 against 21.8 at 48, 14.7 against 22.6 at 64, 17.1
     # against 26.2 at 96, 20.2 against 23.3 at 128, 21.6 against 25.7 at 144
-    # and 25.3 against 27.6 at 192 (MI355X, cold weights). The 192 bucket's
-    # two 96-row tiles copy the weight non-temporally
+    # and 25.3 against 27.6 at 192 (MI355X, cold weights). 129-160 rows take
+    # one 160-row tile (128 rows and a 32-row tail), which beats the 192
+    # bucket's two 96-row tiles at 145-156 rows (21.6-22.3 against 22.8-23.1
+    # us) and ties at 160; those copy the weight non-temporally
     # (_DECODE_NT_ROW_TILE_BUCKETS).
     (3808, 7168): {
         8: (16, 64, 64, 1, 4, 8, 4, 1),
@@ -2140,7 +2068,7 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         64: (64, 64, 64, 4, 2, 4, 4, 1),
         96: (64, 64, 64, 2, 2, 4, 4, 1, 32),
         128: (128, 64, 128, 4, 1, 3, 4, 1),
-        144: (128, 64, 64, 2, 2, 4, 4, 1, 32),
+        160: (128, 64, 64, 2, 2, 4, 4, 1, 32),
         192: (64, 64, 64, 2, 2, 4, 2, 8, 32),
     },
     # MLA q_a with kv_a.
