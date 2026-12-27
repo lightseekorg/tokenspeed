@@ -1155,11 +1155,10 @@ def test_fused_grouped_output_projection_model_wiring(monkeypatch):
         attn.prepare_fused_decode()
         return attn
 
-    # Non-bitwise numerics plans and dispatches the fused output projection.
+    # Non-bitwise numerics plans, warms, and dispatches fused wo_a/wo_b.
     monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
     attn = build_full_geometry_attention(seed=17)
     assert attn._fused_output_plan is not None
-    attn.warmup_output_projections(256)
 
     fused_calls = 0
     real_fused_kernel = attn._fused_output_plan.kernel
@@ -1172,6 +1171,8 @@ def test_fused_grouped_output_projection_model_wiring(monkeypatch):
     attn._fused_output_plan = replace(
         attn._fused_output_plan, kernel=_counting_fused_kernel
     )
+    attn.warmup_output_projections(256)
+    assert fused_calls == 1
 
     width = 4096
     words = width // 128
@@ -1203,7 +1204,7 @@ def test_fused_grouped_output_projection_model_wiring(monkeypatch):
         attn.fused_wo_a_scales,
         None,
     )
-    assert fused_calls == 1
+    assert fused_calls == 2
     inter_codes, inter_scales = grouped_fp8_projection_quantize_fp8(
         codes_sliced,
         scales_sliced,
@@ -1249,7 +1250,7 @@ def test_fused_grouped_output_projection_model_wiring(monkeypatch):
         None,
     )
     assert over_out.shape == (over_rows, 5120)
-    assert fused_calls == 1
+    assert fused_calls == 2
 
     # Bitwise numerics envelope must not plan the fused output projection.
     monkeypatch.setitem(global_server_args_dict, "numerics", "rl-bitwise")
