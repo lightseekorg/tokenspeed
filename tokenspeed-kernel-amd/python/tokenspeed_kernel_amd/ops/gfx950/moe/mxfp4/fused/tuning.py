@@ -181,7 +181,11 @@ _GROUPED_MOE_CONFIGS = {
 _GROUPED_SITU_MOE_CONFIGS = {
     # Kimi K3.1 at TP8. Four stage-1 warps beat fewer at 32- and 64-row
     # tiles, and 64-row tiles beat 128-row tiles while their padding is the
-    # larger cost.
+    # larger cost. Past 2048 rows, where stage 2 reduces through FP32
+    # partials, the sort's minimum route chunks (1024 routes each instead of
+    # one chunk an expert) shrink its histogram scan: 39 -> 31 us at 8192
+    # rows. Routes within an expert only change places, so the reduced rows
+    # keep their bits; the BF16 atomic combine below that would not.
     (3584, 384, 512, 896, 896, 16): (
         (
             449,
@@ -196,11 +200,22 @@ _GROUPED_SITU_MOE_CONFIGS = {
         ),
         (
             1793,
-            16384,
+            2048,
             _GroupedMoEConfig(
                 64,
                 4,
                 use_minimum_route_chunks=False,
+                runtime_rows=False,
+                wide_tiles=False,
+            ),
+        ),
+        (
+            2049,
+            16384,
+            _GroupedMoEConfig(
+                64,
+                4,
+                use_minimum_route_chunks=True,
                 runtime_rows=False,
                 wide_tiles=False,
             ),

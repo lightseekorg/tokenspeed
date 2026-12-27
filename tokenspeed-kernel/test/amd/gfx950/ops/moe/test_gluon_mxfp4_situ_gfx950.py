@@ -2471,6 +2471,101 @@ def test_tp_situ_package_prefill_xcd_tile_order_is_exact_gfx950(
     assert torch.equal(xcd_order, linear_order)
 
 
+def test_tp_situ_package_prefill_minimum_route_chunks_keep_reduced_bits_gfx950(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Minimum route chunks only move routes within an expert, so the
+    # scratch-and-reduce combine keeps its bits (the Kimi K3.1 sort past
+    # 2048 rows takes them).
+    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4 import prefill_stage2
+    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import moe as fused_moe
+
+    stage2 = prefill_stage2.invoke_gluon_mxfp4_moe_stage2_1x2
+
+    def reduce_stage2(*args, **kwargs):
+        kwargs["force_reduce"] = True
+        return stage2(*args, **kwargs)
+
+    monkeypatch.setattr(
+        prefill_stage2, "invoke_gluon_mxfp4_moe_stage2_1x2", reduce_stage2
+    )
+    select = fused_moe._select_grouped_moe_config
+    minimum_chunks = []
+
+    def select_chunks(*args, **kwargs):
+        config = select(*args, **kwargs)
+        return config._replace(use_minimum_route_chunks=minimum_chunks[-1])
+
+    monkeypatch.setattr(fused_moe, "_select_grouped_moe_config", select_chunks)
+
+    generator = torch.Generator(device="cuda").manual_seed(20261226)
+    num_tokens, num_experts, top_k = 3072, 64, 16
+    latent_size, intermediate_size = 3584, 384
+    module, _ = _make_mxfp4_module(
+        num_experts=num_experts,
+        latent_size=latent_size,
+        intermediate_size=intermediate_size,
+        top_k=top_k,
+        generator=generator,
+    )
+    hidden_states = torch.randn(
+        num_tokens,
+        latent_size,
+        dtype=torch.bfloat16,
+        device="cuda",
+        generator=generator,
+    )
+    # Skewed loads put more than one 1024-route chunk on the busiest experts.
+    expert_bias = torch.linspace(1.0, 4.0, num_experts, device="cuda")
+    topk_ids = (
+        (
+            torch.rand(num_tokens, num_experts, device="cuda", generator=generator)
+            * expert_bias
+        )
+        .topk(top_k, dim=1)
+        .indices.to(torch.int32)
+    )
+    topk_weights = torch.rand(
+        num_tokens, top_k, device="cuda", generator=generator
+    ).softmax(dim=-1)
+    assert torch.bincount(topk_ids.flatten()).max() > 1024
+    plan = kernel_moe_plan(
+        "mxfp4",
+        input_dtype=torch.bfloat16,
+        activation="situ",
+        routing_mode="precomputed_topk",
+        ep_size=1,
+        ispp=intermediate_size,
+        internal_activation_dtype="input",
+        solution="gluon",
+        hidden=None,
+        swiglu_form=None,
+        activation_clamped=False,
+        expert_id_repeats=False,
+        fast_math=True,
+        combine_order="rank",
+        features=frozenset(),
+    )
+    kernel_moe_process_weights(plan, module)
+
+    outputs = []
+    for minimum in (False, True):
+        minimum_chunks.append(minimum)
+        outputs.append(
+            kernel_moe_apply(
+                plan,
+                hidden_states,
+                module,
+                None,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                routing_staged=False,
+            ).clone()
+        )
+    assert torch.isfinite(outputs[0]).all()
+    assert torch.equal(outputs[0], outputs[1])
+
+
 def test_ep_situ_package_prefill_matches_reference_gfx950(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
