@@ -49,7 +49,6 @@ from tokenspeed.runtime.utils import (
     set_cuda_arch,
 )
 from tokenspeed.runtime.utils.hf_transformers_utils import get_tokenizer_dir
-from tokenspeed.runtime.utils.launcher import rocm_small_pages
 from tokenspeed.runtime.utils.server_args import ServerArgs
 from tokenspeed.runtime.utils.smg_tokenizer import SmgTokenizer
 from tokenspeed.runtime.utils.startup_timing import startup_phase
@@ -244,11 +243,10 @@ class WeightLoader:
             is_draft_worker=is_draft_worker,
         ):
             loader = get_model_loader(load_config)
-            with rocm_small_pages():
-                model = loader.load_model(
-                    model_config=model_config,
-                    device_config=DeviceConfig(device),
-                )
+            model = loader.load_model(
+                model_config=model_config,
+                device_config=DeviceConfig(device),
+            )
             initialize_engram = getattr(model, "initialize_engram", None)
             if callable(initialize_engram):
                 # Immutable tokenizer/hash tensors belong to the weight lifetime,

@@ -257,17 +257,22 @@ def kernel_supports_madv_collapse(osrelease_path: str) -> bool:
     )
 
 
+def _tunable_value(tunables: str, name: str) -> str | None:
+    """The value glibc takes for ``name`` from ``tunables``: the last one set."""
+    entries = [entry.partition("=") for entry in tunables.split(":")]
+    values = [value for key, _, value in entries if key == name]
+    return values[-1] if values else None
+
+
 def _with_rocm_registration_tunable(tunables: str) -> str | None:
     """``tunables`` (a ``GLIBC_TUNABLES`` value) backing malloc with huge pages,
     or None when it sets ``glibc.malloc.hugetlb`` to keep 4 KiB pages. A set
     value is the user's choice and is kept."""
     name, value = ROCM_HOST_REGISTRATION_TUNABLE
+    chosen = _tunable_value(tunables, name)
+    if chosen is not None:
+        return tunables if chosen in ("1", "2") else None
     entries = [entry for entry in tunables.split(":") if entry]
-    chosen = [
-        entry.split("=", 1)[1] for entry in entries if entry.startswith(f"{name}=")
-    ]
-    if chosen:
-        return tunables if chosen[-1] in ("1", "2") else None
     return ":".join([*entries, f"{name}={value}"])
 
 
@@ -350,14 +355,13 @@ def rocm_small_pages() -> Iterator[None]:
     """
     import torch
 
-    tunable = "=".join(ROCM_HOST_REGISTRATION_TUNABLE)
-    if not torch.version.hip or tunable not in os.environ.get(
-        "GLIBC_TUNABLES", ""
-    ).split(":"):
+    name, value = ROCM_HOST_REGISTRATION_TUNABLE
+    tunables = os.environ.get("GLIBC_TUNABLES", "")
+    if not torch.version.hip or _tunable_value(tunables, name) != value:
         yield
         return
     try:
-        previous = set_thp_disabled(True)
+        previous = set_thp_disabled(1)
     except OSError as error:
         logger.warning(f"cannot turn off transparent huge pages: {error}")
         yield

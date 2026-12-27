@@ -110,19 +110,25 @@ def kill_process_tree(
             pass
 
 
-def set_thp_disabled(disabled: bool) -> bool:
+def set_thp_disabled(state: int) -> int:
     """Set whether the kernel gives this process no new transparent huge pages.
 
     Applies to all threads. Existing huge pages stay. Linux only.
 
+    Args:
+        state: 0 for no limit, 1 to disable them, or a returned state.
+
     Returns:
-        The previous setting.
+        The previous state. Linux 6.18+ adds flags to it above bit 0.
     """
     previous = _libc.prctl(_PR_GET_THP_DISABLE, 0, 0, 0, 0)
-    if previous < 0 or _libc.prctl(_PR_SET_THP_DISABLE, int(disabled), 0, 0, 0) != 0:
+    if (
+        previous < 0
+        or _libc.prctl(_PR_SET_THP_DISABLE, state & 1, state & ~1, 0, 0) != 0
+    ):
         errno = ctypes.get_errno()
         raise OSError(errno, os.strerror(errno))
-    return bool(previous)
+    return previous
 
 
 def set_parent_death_signal(parent_pid: int) -> None:

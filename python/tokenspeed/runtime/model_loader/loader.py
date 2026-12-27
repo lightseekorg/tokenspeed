@@ -145,6 +145,7 @@ def run_post_load_hooks(model: nn.Module, target_device: torch.device) -> None:
                 module.process_weights_after_loading(module)
 
 
+from tokenspeed.runtime.utils.launcher import rocm_small_pages
 from tokenspeed.runtime.utils.startup_timing import startup_phase
 
 logger = get_colorful_logger(__name__)
@@ -712,7 +713,7 @@ class DefaultModelLoader(BaseModelLoader):
                         self.load_config,
                     )
 
-            with startup_phase("weights.read_copy"):
+            with startup_phase("weights.read_copy"), rocm_small_pages():
                 kv_cache_scales: dict[str, torch.Tensor] = {}
                 checkpoint_shapes: dict[str, tuple[int, ...]] = {}
 

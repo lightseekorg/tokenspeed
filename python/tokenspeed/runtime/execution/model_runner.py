@@ -72,6 +72,7 @@ from tokenspeed.runtime.multimodal.embedder import warmup_multimodal_encoders
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.env import global_server_args_dict_update
 from tokenspeed.runtime.utils.hf_transformers_utils import resolve_architecture
+from tokenspeed.runtime.utils.launcher import rocm_small_pages
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
@@ -787,7 +788,7 @@ class ModelRunner:
                 require_complete=require_complete,
                 cpu_group=cpu_group,
                 preflight=_prepare_disk_load,
-            ):
+            ), rocm_small_pages():
                 # Same session and KV-cache scale screen as a distributed load.
                 rejected: list[str] = []
                 try:

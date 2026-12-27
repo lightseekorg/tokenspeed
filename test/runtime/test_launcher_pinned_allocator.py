@@ -24,6 +24,7 @@ import json
 import os
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -32,7 +33,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 from tokenspeed.runtime.cache import host_allocation  # noqa: E402
-from tokenspeed.runtime.utils import launcher  # noqa: E402
+from tokenspeed.runtime.utils import launcher, process  # noqa: E402
 
 register_cuda_ci(est_time=240, suite="runtime-1gpu")
 
@@ -593,6 +594,7 @@ def _thp_enabled():
     [
         ("7.2", "glibc.malloc.hugetlb=1", False),
         ("7.2", "glibc.malloc.hugetlb=0", True),
+        ("7.2", "glibc.malloc.hugetlb=1:glibc.malloc.hugetlb=0", True),
         (None, "glibc.malloc.hugetlb=1", True),
     ],
 )
@@ -607,7 +609,7 @@ def test_rocm_small_pages_only_in_the_block(monkeypatch, hip, tunables, inside):
 
 
 def test_rocm_small_pages_goes_on_when_prctl_is_denied(monkeypatch):
-    def denied(disabled):
+    def denied(state):
         raise PermissionError
 
     monkeypatch.setattr(torch.version, "hip", "7.2")
@@ -615,3 +617,30 @@ def test_rocm_small_pages_goes_on_when_prctl_is_denied(monkeypatch):
     monkeypatch.setattr(launcher, "set_thp_disabled", denied)
     with launcher.rocm_small_pages():
         assert _thp_enabled()
+
+
+def test_rocm_small_pages_keeps_an_earlier_state(monkeypatch):
+    monkeypatch.setattr(torch.version, "hip", "7.2")
+    monkeypatch.setenv("GLIBC_TUNABLES", "glibc.malloc.hugetlb=1")
+    before = process.set_thp_disabled(1)
+    try:
+        with launcher.rocm_small_pages():
+            assert not _thp_enabled()
+        assert not _thp_enabled()
+    finally:
+        process.set_thp_disabled(before)
+    assert _thp_enabled()
+
+
+def test_set_thp_disabled_passes_the_flags_back(monkeypatch):
+    calls = []
+    libc = SimpleNamespace(
+        prctl=lambda *args: calls.append(args) or 3 * (args[0] == 42)
+    )
+    monkeypatch.setattr(process, "_libc", libc)
+    assert process.set_thp_disabled(1) == 3
+    process.set_thp_disabled(3)
+    assert [args for args in calls if args[0] == 41] == [
+        (41, 1, 0, 0, 0),
+        (41, 1, 2, 0, 0),
+    ]
