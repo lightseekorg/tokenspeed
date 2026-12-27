@@ -269,6 +269,87 @@
         "max_regression_relative": 0.05,
         "max_regression_absolute_us": 1.0
       }
+    },
+    {
+      "id": "glm54.attention.dsa_prefill_topk/small-turn",
+      "comparison_epoch": 1,
+      "measurement_blocks": 20,
+      "definition": {
+        "family": "attention",
+        "mode": "dsa_prefill_topk",
+        "parameters": {
+          "rows": 224,
+          "prefix_tokens": 90112
+        },
+        "cold_cache": true,
+        "seed": 5424
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 10.0
+      }
+    },
+    {
+      "id": "glm54.attention.dsa_prefill/small-turn",
+      "comparison_epoch": 1,
+      "measurement_blocks": 20,
+      "definition": {
+        "family": "attention",
+        "mode": "dsa_prefill",
+        "parameters": {
+          "batch": 1,
+          "prefix_tokens": 90112,
+          "query_tokens_per_sequence": 1792,
+          "selection": "overlapping"
+        },
+        "cold_cache": true,
+        "seed": 5425
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 10.0
+      }
+    },
+    {
+      "id": "glm54.attention.dsa_prefill_topk/full-chunk",
+      "comparison_epoch": 1,
+      "measurement_blocks": 20,
+      "definition": {
+        "family": "attention",
+        "mode": "dsa_prefill_topk",
+        "parameters": {
+          "rows": 1024,
+          "prefix_tokens": 128000
+        },
+        "cold_cache": true,
+        "seed": 5427
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 10.0
+      }
+    },
+    {
+      "id": "glm54.attention.dsa_prefill/full-chunk",
+      "comparison_epoch": 1,
+      "measurement_blocks": 20,
+      "definition": {
+        "family": "attention",
+        "mode": "dsa_prefill",
+        "parameters": {
+          "batch": 1,
+          "prefix_tokens": 128000,
+          "query_tokens_per_sequence": 1024,
+          "selection": "overlapping",
+          "local_attention_heads": 64
+        },
+        "cold_cache": true,
+        "seed": 5429
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 10.0
+      }
     }
   ]
 }

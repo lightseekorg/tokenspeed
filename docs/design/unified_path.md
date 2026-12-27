@@ -186,6 +186,12 @@ the read-only source in a writable tensor nor creates an intermediate token
 copy. The pinned allocation must remain per-round: overlap can prepare the
 next round while the previous upload is still reading its source.
 
+The executor keeps one capture stream for decode and prefill. A cache-pool
+rebind or forward reload replaces the graph owners after draining their work
+and reuses that stream. Kernels such as FlashInfer BF16 GEMM cache scratch by
+device and stream. Changing the stream on every rebuild would leave another
+workspace in the cache. Concurrent executors keep separate capture streams.
+
 Active and idle forwards share the configured inference-mode or no-grad context,
 including eager collective writes into preallocated workspaces.
 
@@ -197,6 +203,15 @@ DeepSeek V4.1 DSpark can use a fixed proposal count from one through the
 checkpoint block size. The draft evaluates that many rows per request. The
 target verifies those proposals plus the anchor in both eager and graph mode.
 Omitting the width uses the full trained block.
+
+### Decode graph warmup
+
+Both the memory probe and serving capture run one eager forward on the
+capture stream for each selected batch size, query capacity and sampler
+variant. Auxiliary streams warm during that forward. Before recording, the
+runner waits for the warmup to finish, resets sampler state and restores
+graph-backed metadata. A backend that needs initialization outside this
+forward should do it where it owns the affected resources.
 
 ### Whole-graph draft overlap
 

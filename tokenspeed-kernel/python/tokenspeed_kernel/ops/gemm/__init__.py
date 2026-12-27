@@ -126,6 +126,8 @@ __all__ = [
     "mv",
     "MV_FP8_WEIGHT_MAX_M",
     "mv_fp8_weight",
+    "mv_gate_rmsnorm_gated_sigmoid",
+    "mv_gate_rmsnorm_gated_sigmoid_supported",
     "mv_rmsnorm",
     "mv_rmsnorm_supported",
     "mv_rmsnorm_gated_sigmoid",
@@ -3365,6 +3367,131 @@ def mv_rmsnorm_gated_sigmoid(
             f"gate {tuple(gate.shape)}, weight {tuple(weight.shape)}"
         )
     return kernel(x, gate, norm_weight, weight, out, eps)
+
+
+def _select_mv_gate_rmsnorm_gated_sigmoid(
+    gate_input: torch.Tensor,
+    gate_weight: torch.Tensor,
+    norm_weight: torch.Tensor,
+) -> SelectedKernel | None:
+    """Select the one-launch gate GEMV and gated norm for ``gate_input``'s
+    rows, or None."""
+    if (
+        not gate_input.is_cuda
+        or gate_input.ndim != 2
+        or gate_weight.ndim != 2
+        or gate_weight.shape[1] != gate_input.shape[1]
+        or norm_weight.ndim != 1
+        or not norm_weight.is_contiguous()
+        or norm_weight.device != gate_input.device
+        or gate_weight.device != gate_input.device
+        or resolve_kernel_override("gemm", "mm", None) is not None
+    ):
+        return None
+    m, (n, k), head_dim = gate_input.shape[0], gate_weight.shape, norm_weight.shape[0]
+    if head_dim == 0 or n % head_dim:
+        return None
+    try:
+        kernel = select_kernel(
+            "gemm",
+            "mv_gate_rmsnorm_gated_sigmoid",
+            dense_format_signature(
+                ("x", "gate_input", "weight"),
+                (gate_input.dtype, gate_input.dtype, gate_weight.dtype),
+            ),
+            traits={"m": m, "n": n, "k": k, "head_dim": head_dim},
+        )
+    except NoKernelFoundError:
+        return None
+    # The launch reproduces the GEMV that mm runs on the gate's rows and
+    # rmsnorm_gated_sigmoid bit for bit, so it only stands in where mm takes
+    # that GEMV (row-strided rows included).
+    if not _use_mv(gate_input, gate_weight, None):
+        return None
+    gemv = _select_mv(
+        m,
+        n,
+        k,
+        True,
+        gate_input.dtype,
+        gate_weight.dtype,
+        False,
+        *_mv_alignment(gate_input, gate_weight, None),
+    )
+    if gemv is not KernelRegistry.get().get_impl("gluon_gemv_a16w16_gfx950"):
+        return None
+    return kernel
+
+
+def mv_gate_rmsnorm_gated_sigmoid_supported(
+    gate_input: torch.Tensor,
+    gate_weight: torch.Tensor,
+    norm_weight: torch.Tensor,
+) -> bool:
+    """Return whether :func:`mv_gate_rmsnorm_gated_sigmoid` serves these rows.
+
+    A registered kernel must take the shape, and ``mm`` must select the GEMV
+    it reproduces for the gate projection.
+
+    Args:
+        gate_input: ``[M, K]`` input of the gate projection with a unit inner
+            stride.
+        gate_weight: Gate projection weight ``[num_heads * head_dim, K]``.
+        norm_weight: ``[head_dim]`` weight of the per-head RMSNorm.
+
+    Returns:
+        ``True`` when one launch can replace ``mm`` on the gate input followed
+        by ``rmsnorm_gated_sigmoid``.
+    """
+    return (
+        _select_mv_gate_rmsnorm_gated_sigmoid(gate_input, gate_weight, norm_weight)
+        is not None
+    )
+
+
+def mv_gate_rmsnorm_gated_sigmoid(
+    x: torch.Tensor,
+    gate_input: torch.Tensor,
+    gate_weight: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Project the gate and normalize and gate rows in one launch.
+
+    Computes ``rmsnorm_gated_sigmoid(x, mm(gate_input, gate_weight),
+    norm_weight, eps, ...)`` bit for bit where
+    :func:`mv_gate_rmsnorm_gated_sigmoid_supported` holds.
+
+    Args:
+        x: BF16 rows ``[M, num_heads * head_dim]`` with a unit inner stride.
+        gate_input: ``[M, K]`` input of the gate projection with a unit inner
+            stride.
+        gate_weight: ``[num_heads * head_dim, K]`` gate projection weight.
+        norm_weight: ``[head_dim]`` weight of the per-head RMSNorm.
+        eps: Epsilon added to each per-head variance.
+        out: Optional ``[M, num_heads * head_dim]`` destination.
+
+    Returns:
+        The gated rows (``out`` when given).
+    """
+    kernel = _select_mv_gate_rmsnorm_gated_sigmoid(gate_input, gate_weight, norm_weight)
+    if (
+        kernel is None
+        or x.ndim != 2
+        or x.shape != (gate_input.shape[0], gate_weight.shape[0])
+        or x.dtype != gate_input.dtype
+        or x.stride(1) != 1
+    ):
+        raise ValueError(
+            "mv_gate_rmsnorm_gated_sigmoid needs supported rows (see "
+            f"mv_gate_rmsnorm_gated_sigmoid_supported), got x {tuple(x.shape)}, "
+            f"gate input {tuple(gate_input.shape)}, gate weight "
+            f"{tuple(gate_weight.shape)}"
+        )
+    if out is None:
+        out = torch.empty_like(x)
+    return kernel(x, gate_input, gate_weight, norm_weight, out, eps)
 
 
 def _select_mv_rmsnorm(

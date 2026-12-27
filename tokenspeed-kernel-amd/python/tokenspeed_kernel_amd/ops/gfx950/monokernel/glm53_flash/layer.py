@@ -358,8 +358,7 @@ def gluon_glm53_flash_ffn_gfx950(
         if active:
             router.topk_stage(mb.row(task), rops, H, "topk")
         gl.amd.hint.sched_barrier()
-        picks = experts.pick_table(mb)
-        experts.expert_tasks(mb, eops, fops.q_out, fops.s_out, H, INTER, picks)
+        experts.expert_tasks(mb, eops, fops.q_out, fops.s_out, H, INTER)
         gl.amd.hint.sched_barrier()
         task, rounds = schedule.stage_rounds(PLAN, "cmb")
         for i in range(rounds):

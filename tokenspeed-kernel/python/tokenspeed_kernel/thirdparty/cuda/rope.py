@@ -24,14 +24,12 @@ Provides apply_rope_with_cos_sin_cache_inplace with support for output_q_rope /
 output_k_rope (out-of-place mode) and fused KV-buffer scatter.
 """
 
-import functools
 from typing import Any, Optional
 
 import torch
 from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
 
-@functools.cache
 def _load_rope_module():
     """Load the pre-compiled rope shared library via TVM FFI."""
     return load_prebuilt_library("rope")

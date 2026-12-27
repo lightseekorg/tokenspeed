@@ -22,18 +22,23 @@
 across memory release and resume (``docs/design/event-loop.md``).
 
 The launches' mailbox lives on the Iris heap (the communication lifecycle: a
-``weights`` release keeps it mapped). The step counter and both output sets
-(a DSA front's outputs among them) live in the memory saver's CPU-backed
+``weights`` release keeps it mapped), and so do the mailboxes of the TP
+group's Lamport two-shot (``glm53_flash_lamport_two_shot_capacities``), which
+the regular path's decode all-reduces take. The step counter and both output
+sets (a DSA front's outputs among them) live in the memory saver's CPU-backed
 ``runtime_states`` region, and the packed weights are the layers' own (the
 ``weights`` region). The checkpoints' first eight layers on four gfx950 ranks
 -- three dense layers and five MoE layers, so every kind of launch: dense
 and MoE launches ending with the next (KDA) layer's attention input, a dense
 and a MoE launch that also run the next (DSA) layer's attention front into
 that layer's caches, and the last launch -- run eagerly and from a CUDA
-graph through the registered launch op; after each of repeated drain +
-``weights`` release cycles, ordinary Torch allocator segments hold only the
-communication preparation's bytes, and after resume the launches reproduce
-their first outputs bit for bit at the same addresses."""
+graph through the registered launch op, after a dense layer's attention
+(producer-direct) and MLP (ordinary) outputs reduce with the mHC post through
+the two-shot, as the regular path reduces them in a decode step past the
+launches' rows; after each of repeated drain + ``weights`` release cycles,
+ordinary Torch allocator segments hold only the communication preparation's
+bytes, and after resume the step reproduces its first outputs bit for bit at
+the same addresses."""
 
 import os
 import sys
@@ -174,7 +179,7 @@ class _DsaAttention(nn.Module):
     (``decode_front_caches``). (The regular module needs a KV pool and an
     attention backend this test does not set up.)"""
 
-    def __init__(self, tokens: int, generator, caches) -> None:
+    def __init__(self, generator, caches) -> None:
         super().__init__()
         H, q_lora, kv_lora, heads, nope = 4096, 1536, 512, 16, 256
         cuda = {"device": "cuda", "generator": generator}
@@ -204,7 +209,6 @@ class _DsaAttention(nn.Module):
             "ape": torch.zeros(4, 128, device="cuda"),
             "w_kc": bf(heads, kv_lora, nope),
             "constants": {
-                "tokens": tokens,
                 "page": 64,
                 "index_rows": 16,
                 "norm_eps": 1e-6,
@@ -214,8 +218,10 @@ class _DsaAttention(nn.Module):
         self.caches = caches
 
     def monokernel_front_tensors(self, tokens: int) -> dict:
-        assert tokens == self.front["constants"]["tokens"]
-        return self.front
+        return {
+            **self.front,
+            "constants": {**self.front["constants"], "tokens": tokens},
+        }
 
     def decode_front_caches(self, ctx, rows: int):
         del ctx
@@ -293,9 +299,23 @@ def _check_release(rank: int, device: torch.device, release_cycles: int) -> None
     )
 
     from tokenspeed.runtime.configs.glm53_flash_config import Glm53FlashTextConfig
+    from tokenspeed.runtime.distributed.comm_backend.registry import (
+        initialize_comm_backend,
+    )
+    from tokenspeed.runtime.distributed.comm_ops import (
+        acquire_all_reduce_outputs,
+        prepare_all_reduce_runtime,
+        prepare_lamport_two_shot,
+        reserve_lamport_two_shot,
+    )
     from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
     from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
+    from tokenspeed.runtime.models.glm53_flash import (
+        _reduce_mhc_post,
+        glm53_flash_lamport_two_shot_capacities,
+    )
     from tokenspeed.runtime.models.glm53_flash_monokernel import (
+        MAX_ROWS,
         Glm53FlashMonokernel,
         served_rows,
     )
@@ -314,7 +334,6 @@ def _check_release(rank: int, device: torch.device, release_cycles: int) -> None
     assert [not config.is_kda_layer(i) for i in range(8)] == [
         i in dsa_layers for i in range(8)
     ]
-    global_server_args_dict["speculative_num_draft_tokens"] = 6
     global_server_args_dict["enable_memory_saver"] = True
     saver = TorchMemorySaverAdapter.create(enable=True, device=str(device))
     quant = Mxfp4Config.from_config(_QUARK_DYNAMIC_MXFP4)
@@ -357,7 +376,7 @@ def _check_release(rank: int, device: torch.device, release_cycles: int) -> None
 
     with saver.region(tag="weights", enable_cpu_backup=True):
         # The DSA fronts' weights in their own dtypes (FP32 scales and norms).
-        fronts = {i: _DsaAttention(6, replicated, caches) for i in dsa_layers}
+        fronts = {i: _DsaAttention(replicated, caches) for i in dsa_layers}
         with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
             layers = [
                 _Layer(config, mapping, quant, i, replicated, fronts.get(i))
@@ -371,11 +390,29 @@ def _check_release(rank: int, device: torch.device, release_cycles: int) -> None
     model = _Model(config, layers)
     monokernel = Glm53FlashMonokernel(model, mapping, 6)
     monokernel.pack()
+    # Startup's communication preparation: the two-shot's reservation before
+    # the launches' mailbox creates the heap, then the TP group's ordinary
+    # all-reduce state and its two-shot, for the served decode rows.
+    backend = initialize_comm_backend()
+    group = mapping.attn.tp_group
+    capacities = glm53_flash_lamport_two_shot_capacities(
+        mapping, config.hidden_size, max(monokernel.rows)
+    )
+    assert list(capacities) == [group]
+    for declared, numel in capacities.items():
+        reserve_lamport_two_shot(declared, numel, torch.bfloat16, backend=None)
     monokernel.prepare_communication(device)
+    assert prepare_all_reduce_runtime(
+        mapping.all_reduce_groups, torch.bfloat16, backend=None
+    )
+    for declared, numel in capacities.items():
+        assert prepare_lamport_two_shot(declared, numel, torch.bfloat16, backend=None)
+    two_shot = backend.iris.state(group, torch.bfloat16).lamport_two_shot
     torch.cuda.synchronize(device)
     torch.cuda.empty_cache()
     # What the communication preparation keeps in ordinary segments (the Iris
-    # heap with the mailbox): the launches must not add to it.
+    # heap with the mailboxes, the two-shot's stage counters): the launches
+    # and the two-shot's reductions must not add to it.
     communication_bytes = _ordinary_bytes(device)
     monokernel.prepare_launches(device)
     assert model.monokernel is monokernel
@@ -406,13 +443,31 @@ def _check_release(rank: int, device: torch.device, release_cycles: int) -> None
         )
         parts = torch.randn(len(layers), rows, H, device="cuda", generator=inputs)
         parts = (parts * (rank + 1) / 4).bfloat16()
+        # A dense layer's attention and MLP output partials, which the
+        # regular path reduces (dense_layer).
+        dense_parts = torch.randn(2, rows, H, device="cuda", generator=inputs)
+        dense_parts = (dense_parts * (rank + 1) / 4).bfloat16()
+
+    def dense_layer(rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """A dense layer's sublayer outputs reduced with the mHC post on the
+        regular path (a decode step past the launches' rows), through the
+        two-shot: the attention output from producer-direct memory, the MLP
+        output from ordinary memory."""
+        (attn_out,) = acquire_all_reduce_outputs(((rows, H),), dense_parts, group)
+        attn_out.copy_(dense_parts[0, :rows])
+        mixes = (post[:rows, :, None], comb[:rows])
+        streams = _reduce_mhc_post(attn_out, residual[:rows], *mixes, group)
+        return streams, _reduce_mhc_post(dense_parts[1, :rows], streams, *mixes, group)
 
     def step(rows: int) -> tuple[torch.Tensor, ...]:
-        """A decode step's launches: each but the last ends with the next
-        layer's attention input, before a DSA layer with its attention front
-        too (into the DSA caches); each next launch takes them. Returns
-        copies of every launch's outputs and the cache rows the step
-        writes (the outputs alternate between two buffers)."""
+        """A decode step: a dense layer's regular reductions
+        (:func:`dense_layer`), then the launches: each but the last ends with
+        the next layer's attention input, before a DSA layer with its
+        attention front too (into the DSA caches); each next launch takes
+        them. Returns the dense layer's streams, copies of every launch's
+        outputs and the cache rows the step writes (the outputs alternate
+        between two buffers)."""
+        dense_streams = dense_layer(rows)
         monokernel.start_step()
         streams, post_, comb_ = residual[:rows], post[:rows], comb[:rows]
         outputs = []
@@ -431,6 +486,7 @@ def _check_release(rank: int, device: torch.device, release_cycles: int) -> None
         monokernel.finish_step()
         # The cache rows the step writes (its requests' rows only).
         return (
+            *dense_streams,
             *outputs,
             kv_cache.view(-1, 512)[locs[:rows]],
             tail_k[slots[: rows // 6]],
@@ -441,14 +497,20 @@ def _check_release(rank: int, device: torch.device, release_cycles: int) -> None
     def snapshot(outputs: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...]:
         return tuple(t.cpu() for t in outputs)
 
+    epochs = two_shot.epochs.clone()
     expected = {r: snapshot(step(r)) for r in monokernel.rows}
-    # Every rank ends a step with the same streams (both all-reduces end
-    # equal), which a stale or partial mailbox would break.
-    mine = expected[rows][-5].to(device)
-    gathered = [torch.empty_like(mine) for _ in range(WORLD)]
-    dist.all_gather(gathered, mine)
-    assert all(torch.equal(g, mine) for g in gathered)
-    del mine, gathered
+    # The dense layer's reductions took the two-shot (its stage counters
+    # moved).
+    assert not torch.equal(epochs, two_shot.epochs)
+    # Every rank ends a step (its last launch's streams), and the dense
+    # layer, with the same streams (every all-reduce ends equal), which a
+    # stale or partial mailbox would break.
+    for streams in (expected[rows][-5], *expected[rows][:2]):
+        mine = streams.to(device)
+        gathered = [torch.empty_like(mine) for _ in range(WORLD)]
+        dist.all_gather(gathered, mine)
+        assert all(torch.equal(g, mine) for g in gathered)
+        del mine, gathered
 
     graph = torch.cuda.CUDAGraph()
     stream = torch.cuda.Stream()
@@ -473,6 +535,8 @@ def _check_release(rank: int, device: torch.device, release_cycles: int) -> None
     retained = (
         monokernel.scratch,
         monokernel.state.step,
+        two_shot.region,
+        two_shot.epochs,
         *(t for o in monokernel.outputs for t in (o.residual, o.post, o.x, o.codes)),
         *(e.w13_weight for e in experts),
         *(e._moe_backend_state.w2 for e in experts),
@@ -493,6 +557,14 @@ def _check_release(rank: int, device: torch.device, release_cycles: int) -> None
         assert [t.data_ptr() for t in retained] == addresses
         check()
     torch.cuda.synchronize(device)
+
+    # Plain decode packs the same layers for one-token requests: steps of up
+    # to MAX_ROWS of them launch, but for one row the DSA front refuses (the
+    # regular indexer query runs another GEMV tile there), so a one-request
+    # step keeps the regular path.
+    plain = Glm53FlashMonokernel(model, mapping, 1)
+    plain.pack()
+    assert plain.rows == tuple(range(2, MAX_ROWS + 1))
 
 
 def _worker(rank: int, rendezvous: str, release_cycles: int) -> None:

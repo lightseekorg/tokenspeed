@@ -172,6 +172,16 @@ head. It stands in only where `mm` selects the GEMV it reproduces bit for bit
 on the normed rows; `mv_rmsnorm_gated_sigmoid_supported` tells callers when to
 keep the gated norm and `mm` as two calls.
 
+`mv_gate_rmsnorm_gated_sigmoid` is the other way round: the gate of
+`rmsnorm_gated_sigmoid` is itself a projection (a KDA output gate's
+up-projection), and the `("gemm", "mv_gate_rmsnorm_gated_sigmoid")` operation
+projects it and normalizes and gates the rows in one launch. Each program takes
+the decode GEMV's own MFMA tile of 2 to 16 rows for its gate columns, inside
+one 128-wide head, and the head's inverse RMS in the Triton gated norm's order,
+so it stands in bit for bit only where `mm` selects that GEMV for the gate
+input; `mv_gate_rmsnorm_gated_sigmoid_supported` tells callers when to keep
+`mm` and the gated norm as two calls.
+
 On SM107, BF16 projections run FlashInfer's CuTe DSL low-latency GEMM at
 M <= 32, as on SM100 and SM103, when `_sm107_cute_dsl_bf16_admits` admits the
 weight: K a multiple of 128, and either at most 8192 output columns or

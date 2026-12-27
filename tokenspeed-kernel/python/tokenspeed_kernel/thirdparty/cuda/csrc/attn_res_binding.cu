@@ -257,7 +257,7 @@ int64_t attn_res_fwd_plan(int64_t tokens, int64_t num_blocks, bool has_delta,
                                     has_out_norm, dev, attn_res_fwd_grid_size(dev));
 }
 
-// attn_res_fwd_out_norm of ``partial``'s TP8 BT sum in one launch; mailboxes as AttnResJunction holds them.
+// attn_res_fwd_out_norm of ``partial``'s TP4 or TP8 BT sum in one launch; mailboxes as AttnResJunction holds them.
 void attn_res_junction(TensorView partial, TensorView recv, TensorView recv_peers,
                        TensorView gather, int64_t gather_multicast, int64_t rank,
                        TensorView layer_residual, bool has_delta, TensorView block_residual,
@@ -270,11 +270,12 @@ void attn_res_junction(TensorView partial, TensorView recv, TensorView recv_peer
   TVM_FFI_ICHECK_EQ(partial.ndim(), 2) << "attn_res_junction: partial must be [T, H]";
   TVM_FFI_ICHECK_EQ(partial.size(1), 7168) << "attn_res_junction: H must be 7168";
   TVM_FFI_ICHECK(T >= 1 && T <= gather.size(0)) << "attn_res_junction: T exceeds the mailbox";
-  TVM_FFI_ICHECK_EQ(recv.ndim(), 3) << "attn_res_junction: recv must be [8, R, H]";
-  TVM_FFI_ICHECK_EQ(recv.size(0), 8) << "attn_res_junction: the junction reduces over 8 ranks";
-  TVM_FFI_ICHECK(8 * recv.size(1) >= T) << "attn_res_junction: T exceeds the receive slots";
-  TVM_FFI_ICHECK_EQ(recv_peers.numel(), 8) << "attn_res_junction: recv_peers must hold 8 ranks";
-  TVM_FFI_ICHECK(rank >= 0 && rank < 8) << "attn_res_junction: rank must be in [0, 8)";
+  TVM_FFI_ICHECK_EQ(recv.ndim(), 3) << "attn_res_junction: recv must be [ranks, R, H]";
+  const int64_t ranks = recv.size(0);
+  TVM_FFI_ICHECK(ranks == 4 || ranks == 8) << "attn_res_junction: the junction reduces over 4 or 8 ranks";
+  TVM_FFI_ICHECK(ranks * recv.size(1) >= T) << "attn_res_junction: T exceeds the receive slots";
+  TVM_FFI_ICHECK_EQ(recv_peers.numel(), ranks) << "attn_res_junction: recv_peers must hold every rank";
+  TVM_FFI_ICHECK(rank >= 0 && rank < ranks) << "attn_res_junction: rank must be in [0, ranks)";
   TVM_FFI_ICHECK_EQ(layer_residual.ndim(), 2) << "attn_res_junction: layer_residual must be [T, H]";
   TVM_FFI_ICHECK_EQ(layer_residual.size(0), T) << "attn_res_junction: layer_residual must have T rows";
   TVM_FFI_ICHECK_EQ(layer_residual.size(1), 7168) << "attn_res_junction: layer_residual H must be 7168";
@@ -311,7 +312,8 @@ void attn_res_junction(TensorView partial, TensorView recv, TensorView recv_peer
       static_cast<float>(rms_eps)};
   const int dev = partial.device().device_id;
   const cudaError_t status =
-      run_attn_res_junction(args, N, has_delta, dev, get_stream(partial.device()), enable_pdl);
+      run_attn_res_junction(args, static_cast<int>(ranks), N, has_delta, dev,
+                            get_stream(partial.device()), enable_pdl);
   TVM_FFI_ICHECK(status == cudaSuccess)
       << "attn_res_junction: launch failed: " << cudaGetErrorString(status);
 }

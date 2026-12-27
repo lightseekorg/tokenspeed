@@ -246,9 +246,9 @@ struct CacheCoordinatorTestAccess {
             while (!stack.empty()) {
                 const BoundaryTree::Node* node = stack.back();
                 stack.pop_back();
-                if (node->AnyTierCheckpointsInSubtree() != 0 || node->LowerTierCheckpointsInSubtree() != 0 ||
-                    node->ChildrenWithDevCkpt() != 0 || node->prev_disk_orphan != nullptr ||
-                    node->next_disk_orphan != nullptr) {
+                if (node->ChildrenWithAnyCkpt() != 0 || node->ChildrenWithLowerCkpt() != 0 ||
+                    node->ChildrenWithHostCkpt() != 0 || node->ChildrenWithDevCkpt() != 0 ||
+                    node->prev_disk_orphan != nullptr || node->next_disk_orphan != nullptr) {
                     mismatches.push_back("non-zero GDS field on " + node->hash.ToString() + " while GDS is disabled");
                 }
                 for (const BoundaryTree::Node* child = node->first_child; child != nullptr;
@@ -257,14 +257,15 @@ struct CacheCoordinatorTestAccess {
                 }
             }
         } else {
-            // Post-order brute-force recomputation of all four GDS trackers.
+            // Post-order brute-force verification of all four OR reachability trackers and the Disk orphan list.
             std::vector<std::pair<const BoundaryTree::Node*, bool>> stack;
             for (const BoundaryTree::Node* root = tree.FirstRoot(); root != nullptr; root = root->next_sibling) {
                 stack.emplace_back(root, false);
             }
-            std::unordered_map<const BoundaryTree::Node*, std::int32_t> exp_any;
-            std::unordered_map<const BoundaryTree::Node*, std::int32_t> exp_lower;
-            std::unordered_map<const BoundaryTree::Node*, bool> exp_has_dev;
+            std::unordered_map<const BoundaryTree::Node*, bool> exp_any;
+            std::unordered_map<const BoundaryTree::Node*, bool> exp_lower;
+            std::unordered_map<const BoundaryTree::Node*, bool> exp_host;
+            std::unordered_map<const BoundaryTree::Node*, bool> exp_dev;
             std::unordered_set<const BoundaryTree::Node*> exp_orphans;
             while (!stack.empty()) {
                 const auto [node, visited] = stack.back();
@@ -277,40 +278,41 @@ struct CacheCoordinatorTestAccess {
                     }
                     continue;
                 }
-                std::int32_t any =
-                    (node->HasCheckpoint(BoundaryTree::kDevice) || node->HasCheckpoint(BoundaryTree::kHost) ||
-                     node->HasCheckpoint(BoundaryTree::kDisk))
-                        ? 1
-                        : 0;
-                std::int32_t lower =
-                    (node->HasCheckpoint(BoundaryTree::kHost) || node->HasCheckpoint(BoundaryTree::kDisk)) ? 1 : 0;
-                std::int32_t children_dev = 0;
+                std::int32_t ch_any = 0;
+                std::int32_t ch_lower = 0;
+                std::int32_t ch_host = 0;
+                std::int32_t ch_dev = 0;
                 for (const BoundaryTree::Node* child = node->first_child; child != nullptr;
                      child = child->next_sibling) {
-                    any += exp_any.at(child);
-                    lower += exp_lower.at(child);
-                    if (exp_has_dev.at(child)) ++children_dev;
+                    if (exp_any.at(child)) ++ch_any;
+                    if (exp_lower.at(child)) ++ch_lower;
+                    if (exp_host.at(child)) ++ch_host;
+                    if (exp_dev.at(child)) ++ch_dev;
                 }
-                exp_any.emplace(node, any);
-                exp_lower.emplace(node, lower);
-                const bool has_dev = (node->OnDevice() && any > 0) || children_dev > 0;
-                exp_has_dev.emplace(node, has_dev);
-                if (node->OnDisk() && any == 0) {
+                const bool has_any = node->HasAnyCheckpoint() || ch_any > 0;
+                const bool has_lower = node->HasLowerCheckpoint() || ch_lower > 0;
+                const bool has_host = node->HasHostCheckpoint() || ch_host > 0;
+                const bool has_dev = (node->OnDevice() && has_any) || ch_dev > 0;
+                exp_any.emplace(node, has_any);
+                exp_lower.emplace(node, has_lower);
+                exp_host.emplace(node, has_host);
+                exp_dev.emplace(node, has_dev);
+                if (node->OnDisk() && !has_any) {
                     exp_orphans.insert(node);
                 } else if (node->prev_disk_orphan != nullptr || node->next_disk_orphan != nullptr) {
                     mismatches.push_back("non-orphan retains disk_orphan pointers on " + node->hash.ToString());
                 }
-                if (node->AnyTierCheckpointsInSubtree() != any) {
-                    mismatches.push_back("any_tier_checkpoints_in_subtree mismatch on " + node->hash.ToString());
+                if (node->ChildrenWithAnyCkpt() != ch_any || node->HasAnyCkptInSubtree() != has_any) {
+                    mismatches.push_back("any-tier OR reachability mismatch on " + node->hash.ToString());
                 }
-                if (node->LowerTierCheckpointsInSubtree() != lower) {
-                    mismatches.push_back("lower_tier_checkpoints_in_subtree mismatch on " + node->hash.ToString());
+                if (node->ChildrenWithLowerCkpt() != ch_lower || node->HasLowerCkptInSubtree() != has_lower) {
+                    mismatches.push_back("lower-tier OR reachability mismatch on " + node->hash.ToString());
                 }
-                if (node->ChildrenWithDevCkpt() != children_dev) {
-                    mismatches.push_back("children_with_dev_ckpt mismatch on " + node->hash.ToString());
+                if (node->ChildrenWithHostCkpt() != ch_host || node->HasHostCkptInSubtree() != has_host) {
+                    mismatches.push_back("host OR reachability mismatch on " + node->hash.ToString());
                 }
-                if (node->HasDevCkptInSubtree() != has_dev) {
-                    mismatches.push_back("HasDevCkptInSubtree mismatch on " + node->hash.ToString());
+                if (node->ChildrenWithDevCkpt() != ch_dev || node->HasDevCkptInSubtree() != has_dev) {
+                    mismatches.push_back("device OR reachability mismatch on " + node->hash.ToString());
                 }
             }
             std::unordered_set<const BoundaryTree::Node*> seen_orphans;

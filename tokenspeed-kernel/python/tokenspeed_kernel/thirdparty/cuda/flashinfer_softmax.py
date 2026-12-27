@@ -22,7 +22,6 @@
 
 from __future__ import annotations
 
-import functools
 from typing import Optional, Union
 
 import torch
@@ -32,16 +31,21 @@ from tokenspeed_kernel.workspace import persistent_workspace_region
 
 _WORKSPACE_BYTES = 1 * 1024 * 1024
 
+# Kept across forward reloads so captured graphs keep valid workspace addresses.
+_workspaces: dict[torch.device, torch.Tensor] = globals().setdefault("_workspaces", {})
 
-@functools.cache
+
 def _load_module():
     return load_prebuilt_library("flashinfer_softmax")
 
 
-@functools.cache
 def _get_workspace(device: torch.device) -> torch.Tensor:
-    with persistent_workspace_region():
-        return torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
+    workspace = _workspaces.get(device)
+    if workspace is None:
+        with persistent_workspace_region():
+            workspace = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
+        _workspaces[device] = workspace
+    return workspace
 
 
 def softmax(

@@ -18,12 +18,10 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-from functools import cache
 
 from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
 
-@cache
 def _load_module():
     return load_prebuilt_library("ple_host_gather")
 

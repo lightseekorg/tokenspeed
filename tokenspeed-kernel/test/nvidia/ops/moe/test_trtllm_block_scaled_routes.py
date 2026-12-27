@@ -23,6 +23,7 @@
 Both sum each element's K blocks in one order and scale it alike, so the route
 rows must match bit for bit at every token tile, through the weight
 preprocessor, the expert tiling and the gather back to route rows.
+Only the GEMM tests require SM103. The backing storage checks use CPU tensors.
 """
 
 from __future__ import annotations
@@ -37,10 +38,13 @@ from tokenspeed_kernel.ops.moe.block_scaled import (
     block_scaled_moe_routes_plan,
     block_scaled_moe_routes_process_tensor,
 )
-from utils import assert_no_triton_compile
+from utils import assert_no_triton_compile, is_nvidia
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+if not is_nvidia():
+    pytest.skip("TRT-LLM routes use FlashInfer on NVIDIA", allow_module_level=True)
+
+requires_sm103 = pytest.mark.skipif(
+    torch.cuda.get_device_capability() != (10, 3),
     reason="the TRT-LLM-gen block-scaled routes are registered for SM103",
 )
 
@@ -136,6 +140,7 @@ def _assert_equal_local_rows(layer, actual, expected, ids, zero_remote_routes):
         assert actual[~local].count_nonzero() == 0
 
 
+@requires_sm103
 @pytest.mark.parametrize(
     "formats", [("nvfp4", "nvfp4"), ("mxfp8", "mxfp8"), ("nvfp4", "mxfp8")]
 )
@@ -156,6 +161,7 @@ def test_routes_match_the_triton_scaled_dot_at_every_tile(formats, zero_remote_r
         _assert_equal_local_rows(SMALL, actual, expected, ids, zero_remote_routes)
 
 
+@requires_sm103
 @pytest.mark.parametrize("formats", [("nvfp4", "nvfp4"), ("mxfp8", "mxfp8")])
 @pytest.mark.parametrize("tokens", [40, 600])
 def test_skewed_and_remote_only_routes(formats, tokens):
@@ -175,6 +181,7 @@ def test_skewed_and_remote_only_routes(formats, tokens):
             _assert_equal_local_rows(SMALL, actual, expected, ids, zero_remote_routes)
 
 
+@requires_sm103
 @pytest.mark.parametrize("formats", [("nvfp4", "nvfp4"), ("mxfp8", "mxfp8")])
 def test_folded_routes_match_the_triton_fold_and_the_route_rows(formats):
     generator = torch.Generator(device="cuda").manual_seed(17)
@@ -195,6 +202,7 @@ def test_folded_routes_match_the_triton_fold_and_the_route_rows(formats):
         assert torch.equal(folded[:, 0], expected.bfloat16())
 
 
+@requires_sm103
 @pytest.mark.parametrize("formats", [("nvfp4", "nvfp4"), ("mxfp8", "mxfp8")])
 def test_wide_expert_shard_matches_the_triton_scaled_dot(formats):
     generator = torch.Generator(device="cuda").manual_seed(21)
@@ -208,6 +216,7 @@ def test_wide_expert_shard_matches_the_triton_scaled_dot(formats):
         _assert_equal_local_rows(WIDE, actual, expected, ids, True)
 
 
+@requires_sm103
 @pytest.mark.parametrize("formats", [("nvfp4", "nvfp4"), ("mxfp8", "mxfp8")])
 def test_graph_replay_and_new_tiles_reuse_the_compiled_kernels(formats):
     from tokenspeed_kernel.ops.moe._flashinfer import route_tiles

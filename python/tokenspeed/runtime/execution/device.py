@@ -1770,6 +1770,11 @@ class DeviceHandle:
             executor.forget_served_inputs()
             recapture_graphs(executor, server_args)
 
+        def retire_native() -> None:
+            from tokenspeed_kernel.native_reload import release_inactive_native_builds
+
+            release_inactive_native_builds()
+
         with (
             allow_host_sync("a forward reload warms kernels and captures graphs"),
             self._suspend_layerwise_publication(),
@@ -1778,7 +1783,10 @@ class DeviceHandle:
             ),
         ):
             return self._forward_reloader.reload(
-                req.modules, warm=warm, recapture=recapture
+                req.modules,
+                warm=warm,
+                recapture=recapture,
+                retire_native=retire_native,
             )
 
     def commit_weight_update(self, success: bool) -> None:
@@ -2297,8 +2305,10 @@ def build_device_side(
     from tokenspeed.runtime.distributed.comm_ops import (
         prepare_all_reduce_runtime,
         prepare_broadcast,
+        prepare_lamport_two_shot,
         prepare_quantized_allreduce,
         prepare_word_max,
+        reserve_lamport_two_shot,
         reserve_quantized_allreduce,
     )
     from tokenspeed.runtime.distributed.utils import in_kernel_wait_timeout_ns
@@ -2393,9 +2403,24 @@ def build_device_side(
         ),
         default=0,
     )
+    # The groups whose decode all-reduces a model routes to the Lamport
+    # two-shot (target and draft may share one), with the most elements one
+    # carries. Every rank lists them in the same order.
+    lamport_two_shots: dict[tuple[tuple[int, ...], torch.dtype], int] = {}
+    for runner in (target, draft):
+        if runner is not None:
+            capacities = runner.lamport_two_shot_capacities(
+                max_batch_size * decode_input_tokens
+            )
+            for group, numel in capacities.items():
+                key = (group, runner.model_config.dtype)
+                lamport_two_shots[key] = max(numel, lamport_two_shots.get(key, 0))
     with startup_phase("communication.prepare"):
-        # The quantized fused all-reduce's mailboxes and the KVP decode's
-        # lent exchange join the Iris heap, which the preparations below create.
+        # The quantized fused all-reduce's mailboxes, the KVP decode's lent
+        # exchange and the Lamport two-shots join the Iris heap, which the
+        # preparations below create.
+        for (group, dtype), numel in lamport_two_shots.items():
+            reserve_lamport_two_shot(group, numel, dtype, backend=None)
         for hidden_size in sorted(quantized_allreduce_widths):
             reserve_quantized_allreduce(
                 server_args.mapping.attn.tp_group,
@@ -2472,6 +2497,16 @@ def build_device_side(
         prepare_all_reduce_runtime(groups, model_config.dtype, backend=None)
         if draft_model_config is not None:
             prepare_all_reduce_runtime(groups, draft_model_config.dtype, backend=None)
+        # The two-shots join the ordinary states, before graph capture.
+        for (group, dtype), numel in lamport_two_shots.items():
+            if (
+                prepare_lamport_two_shot(group, numel, dtype, backend=None)
+                and global_rank == group[0]
+            ):
+                logger.info(
+                    f"All-reduce group {group} reduces up to {numel} elements "
+                    "through the Lamport two-shot"
+                )
         # The fused all-reduce + norm launches past the exact kernels' rows
         # (CommManager.should_fuse), on the attention TP group: the same
         # ranks as the dense TP group of the final norms, since

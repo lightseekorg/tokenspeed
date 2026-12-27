@@ -431,17 +431,36 @@ class GlmLoopMonokernelDecoderLayer(GlmLoopDecoderLayer):
     def attention_cls(self):
         return GlmLoopMonokernelAttention
 
-    def forward_mlp(
-        self, hidden_states, residual, ctx, num_global_tokens, max_num_tokens_per_gpu
-    ):
-        rows = hidden_states.shape[0]
-        if not (
+    def ffn_serves(self, rows: int, ctx) -> bool:
+        return (
             self.is_moe_layer
             and ctx.forward_mode.is_decode()
             and 1 <= rows <= _MAX_ROWS
-        ):
+        )
+
+    def mlp_takes_group32_fp8_rows(self, rows: int, ctx) -> bool:
+        # The launch quantizes its BF16 rows itself.
+        return not self.ffn_serves(rows, ctx) and super().mlp_takes_group32_fp8_rows(
+            rows, ctx
+        )
+
+    def forward_mlp(
+        self,
+        hidden_states,
+        residual,
+        ctx,
+        num_global_tokens,
+        max_num_tokens_per_gpu,
+        input_fp8=None,
+    ):
+        if not self.ffn_serves(hidden_states.shape[0], ctx):
             return super().forward_mlp(
-                hidden_states, residual, ctx, num_global_tokens, max_num_tokens_per_gpu
+                hidden_states,
+                residual,
+                ctx,
+                num_global_tokens,
+                max_num_tokens_per_gpu,
+                input_fp8,
             )
 
         comm = self.comm_manager

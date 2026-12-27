@@ -76,6 +76,7 @@ from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaver
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.configs.model_config import ModelConfig
+    from tokenspeed.runtime.distributed.mapping import Group
     from tokenspeed.runtime.execution.context import ForwardContext
     from tokenspeed.runtime.execution.drafter.base import BaseDrafter
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
@@ -335,6 +336,23 @@ class ModelRunner:
         if prepare is None:
             return prepared
         return bool(prepare(max_num_tokens)) or prepared
+
+    def lamport_two_shot_capacities(self, max_decode_tokens: int) -> dict[Group, int]:
+        """The all-reduce groups whose decode reductions the model routes to
+        the Lamport two-shot, with the most elements one carries; empty for a
+        model that declares none.
+
+        Startup reserves and prepares them (``prepare_lamport_two_shot``),
+        where the backend has the two-shot, around the ordinary reductions'
+        preparation.
+
+        Args:
+            max_decode_tokens: Most token rows of a decode or verify forward.
+        """
+        capacities = getattr(self.model, "lamport_two_shot_capacities", None)
+        if capacities is None:
+            return {}
+        return capacities(max_decode_tokens)
 
     def prepare_dp_linear_communication(self, max_num_tokens: int) -> bool:
         """Prepare only the DP Linear workspaces, at their serving capacity."""

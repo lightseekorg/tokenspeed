@@ -595,6 +595,38 @@ output's MFMA chain is fixed by the constexprs alone.
 - Weight loads are streaming (`.cg`). K loops are unrolled: a loop-carried
   register copy of a pending load waits for the load and serializes the chunks.
 
+### gfx950 gate projection with the gated norm
+
+`gluon_gate_gemv_gated_norm_gfx950` (`gemm/fp16/gemv.py`) computes
+`rmsnorm_gated_sigmoid(x, a @ w.T, norm_w)`: a KDA output gate's
+up-projection and the per-head gated RMSNorm in one launch.
+
+#### Contract
+
+- `x` and `out` are `[M, N]` BF16 rows with unit inner stride (`N / 128`
+  heads of 128), `a` the `[M, K]` gate input with unit inner stride (a
+  strided column view of the fused projection), `w` its contiguous `[N, K]`
+  weight, `norm_w` the `[128]` norm weight; `2 <= M <= 16`.
+- `out` is bitwise `launch_gluon_gemv_a16w16_gfx950(a, w)` followed by
+  `rmsnorm_gated_sigmoid`. `gemm.mv_gate_rmsnorm_gated_sigmoid` takes it only
+  where `gemm.mm` selects that GEMV for `a`: one row takes the GEMV's FMA
+  tile, and past 16 rows `mm` keeps its own GEMM, so those rows keep the two
+  calls.
+- One binary per shape and `_config` tiling: `M` and the row strides are
+  runtime arguments.
+
+#### Algorithm
+
+Programs take the decode GEMV's tiling (`rows = cdiv(N, CUs)` columns, which
+must lie in one head) and its MFMA tile for the gate (`_mfma_tile_sums`, the
+same K step and waves), rounded to BF16 as the GEMV stores it. Each program
+also loads its head's rows of `x` (a few KB, shared through L2 by the head's
+programs) and sums their squares in the Triton gated norm's lane order (8
+values a lane, 16 lanes a head row), then scales its own columns with that
+kernel's products. On MI350X, 16 cold layers of GLM-5.3-Flash's TP4 shape
+(N = 2048, K = 128) in a graph take 3.1 us a layer at 6 rows and 3.3 us at
+12, against 4.6-4.7 us for the GEMV and the gated norm.
+
 ### gfx950 weight-only FP8 decode GEMV
 
 `gluon_gemv_a16w8_gfx950` (`gemm/fp16/gemv.py`) computes
@@ -1719,21 +1751,35 @@ scores, and one expansion launch (`gluon_kpool_decode_topk_expand_gfx950`).
 
 #### Algorithm
 
-The scorer is the standard-cache decode scorer's schedule over KPool pages:
-a grid sized to the GPU, every program reading all the requests' lengths and
-taking one equal run of the batch's index pages, request after request. Up to
-four rows a request, four warps take two rows by two 32-key halves, two
+The scorer runs a grid sized to the GPU. Every program reads all the
+requests' lengths and cuts each request's index pages into runs of one
+batch-wide length in whole 64-key tiles, the shortest whose runs fit the
+grid (a few halvings between the batch's tiles over the programs and over
+the programs less the nonempty requests). A long request takes more programs
+rather than longer ones, and no run crosses a request: a program that went
+on to a second request paid a second query load and pipeline fill, which
+made it the slowest of a verify batch. A batch of more nonempty requests
+than programs takes one run a request, and programs stride over the runs. Up
+to four rows a request, four warps take two rows by two 32-key halves, two
 programs a CU; eight rows (K5 verify pads six to eight) take eight warps of
 two rows each, one program a CU (four warps of four rows spill registers and
-ran about twice as long). Per request part it stages the page ids in LDS and
-copies four 16-row pages (64 keys) per stage into LDS with 64-bit per-lane
-addresses, on a four-stage pipeline, then multiplies the tile against all the
-request's rows: MFMA row `m` is query row `m // 32`, head `m % 32`, the keys
-widen to BF16, and each row's 32 heads reduce in registers. Copies past a
-run's last page re-read that page instead of being masked (a masked global
-copy branches, so an empty group would break the in-order wait counts), and
-the scores of those columns are not stored. Program 0 writes each row's
-visible pool count for the top-k.
+ran about twice as long). A run first issues the loads of its request's
+query rows and head weights. Every program of a request reads the same rows,
+so the loads keep the default cache policy (with streaming loads each program
+re-read them from memory), and padding rows read the request's last row
+rather than being masked (the select after a masked load waits on it); their
+scores are never stored. It then stages the page ids in LDS and copies four
+16-row pages (64 keys) per stage into LDS with 64-bit per-lane addresses, on
+a four-stage pipeline, and multiplies each tile against all the request's
+rows: MFMA row `m` is query row `m // 32`, head `m % 32`, the keys widen to
+BF16, and each row's 32 heads reduce in registers. Copies past a run's last
+page re-read that page instead of being masked (a masked global copy
+branches, so an empty group would break the in-order wait counts), and the
+scores of those columns are not stored. Program 0 writes each row's visible
+pool count for the top-k. A pool's score does not depend on the run that
+scores it. On MI350X, verify batches of one, two and eight 100K-token
+requests (six rows each) score in 9.0, 11.4 and 22.3 us, against 11.6, 17.8
+and 29.6 us with equal runs across requests and streaming query loads.
 
 The scores are FP32 `[tokens, max_pools]` rows written up to each row's
 pools. The top-k takes each row's pool count as its length and emits
@@ -5529,7 +5575,7 @@ banks keep the kernel above.
   stays in registers for six output tiles. Gate/up has only four output tiles
   an expert, so each XCD takes a run of consecutive tiles and the row blocks
   of one expert read its weights from one L2.
-- `gluon_mxfp8_moe_routes_decode_mm_gfx950` (down from 32 to 128 tokens,
+- `gluon_mxfp8_moe_routes_decode_mm_gfx950` (down from 32 to 256 tokens,
   gate/up from 64) keeps the BF16 activations of 16 routes in LDS for a strip
   of output tiles: twelve for the down projection, four for gate/up. Weights
   stream through three LDS slots, one in use, one ready and one refilling.

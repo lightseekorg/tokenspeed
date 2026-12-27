@@ -35,6 +35,7 @@ import yaml
 from tokenspeed_kernel.platform import ArchVersion, current_platform
 
 from tokenspeed.runtime.configs.attention import AttentionArch
+from tokenspeed.runtime.configs.glm53_flash_config import Glm53FlashTextConfig
 from tokenspeed.runtime.configs.inkling2 import Inkling2ModelConfig
 from tokenspeed.runtime.configs.model_profile import ModelProfile
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
@@ -151,6 +152,19 @@ def override_model_config(model_config, ext_yaml):
                 new_v = v
             model_config.__setattr__(k, new_v)
             logger.info(f"Override model config: {k!s}={new_v!r}")
+
+
+def decode_tokens_per_request(server_args: ServerArgs) -> int:
+    """A decode step's token rows a request, as the executor runs them: a
+    speculative verify's ``--speculative-num-draft-tokens``, else 1.
+    ``ServerArgs`` keeps a draft-token count without speculation too, so the
+    algorithm, not the count, says whether a step verifies."""
+    if server_args.speculative_algorithm is None:
+        return 1
+    tokens = server_args.speculative_num_draft_tokens
+    if tokens is None:
+        raise ValueError("speculative decoding needs a resolved draft-token count")
+    return tokens
 
 
 def is_qwen4_exp(config: PretrainedConfig) -> bool:
@@ -1023,6 +1037,11 @@ class ModelConfig:
             # draft's config has no such class: load_model_config declares
             # the field on it from its target.
             self.hf_text_config.decode_monokernel = True
+            if isinstance(self.hf_text_config, Glm53FlashTextConfig):
+                # Its launches serve decode steps of whole requests.
+                self.hf_text_config.decode_tokens_per_request = (
+                    decode_tokens_per_request(server_args)
+                )
         is_qwen4_exp_model = is_qwen4_exp(self.hf_config)
         enable_ple_hot_cache = server_args.enable_ple_hot_cache and not is_draft_worker
         if enable_ple_hot_cache and (

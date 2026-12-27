@@ -501,7 +501,7 @@ def test_stream_keeps_owned_junction_widths_in_captured_decode(capturing):
             mock.patch.object(
                 kimi_k3_comm.K3AttnComm,
                 "attnres_junction",
-                SimpleNamespace(max_rows=1024),
+                SimpleNamespace(ranks=8, max_rows=1024),
             ),
             mock.patch.object(kimi_k3, "get_is_capture_mode", return_value=capturing),
         ):

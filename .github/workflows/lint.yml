@@ -119,6 +119,9 @@ jobs:
           python -m pytest -q test/ci_system/test_install_cuda_deps.py \
             test/ci_system/test_flashinfer_jit_cache.py test/ci_system/test_cuda_install_validation.py
 
+      - name: Check Rust installation
+        run: python -m pytest -q test/ci_system/test_install_rustup.py
+
       - name: Check CI task pipeline and Slurm submission
         run: python -m pytest -q test/ci_system/test_pipeline.py test/ci_system/test_slurm_submit.py test/ci_system/test_serving_startup.py
 

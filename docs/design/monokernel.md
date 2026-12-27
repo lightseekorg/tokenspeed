@@ -85,7 +85,13 @@ regular collectives between them (the embedding's and the logits') keep
 the ranks within one launch. The zero-sentinel words have one copy and
 need no parity. Its launches serve steps of up to 12 rows:
 past them the regular kernels' expert scheduling streams the weights
-faster.
+faster. A step's rows are whole requests of one token in plain decode or of
+a verify's draft tokens under speculation (the text config's
+`decode_tokens_per_request`, which `ModelConfig` sets from the speculative
+algorithm: without one, `--speculative-num-draft-tokens` still holds a
+default count). A row count a packed launch refuses (`refusals`: a DSA front
+on one row) keeps the regular path, since a step launches every layer or
+none.
 
 A model whose regular layers already hand over a complete boundary that is
 not a hidden state, such as a residual state of pending terms, may launch a
@@ -149,7 +155,10 @@ polls, but it never blocks on a later stage. Consecutive stages may instead
 hand out their tasks as tickets in plan order from a counter (a CTA draws the
 next ticket when it finishes a task): a task then waits only on tickets drawn
 before it, which CTAs run without waiting on it. The counter is 0 between
-launches; the CTA that draws the last ticket resets it.
+launches; the CTA that draws the last ticket resets it. A ticket's work must
+not depend on the CTA that draws it: every CTA derives it from the same
+published inputs with the same arithmetic (GLM-5.3-Flash's experts group the
+routes into units this way, each CTA building the same table).
 
 **Tags make scratch reuse safe.** A mailbox pair is `(payload, tag)`, and the
 tag encodes the step and the layer. The kernel stores and loads each pair as

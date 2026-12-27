@@ -1142,6 +1142,40 @@ if is_cdna4():
         assert torch.equal(got[False], want)
         assert torch.equal(got[True], want)
 
+    @gluon.jit
+    def _flags_at_kernel(scratch, step_ptr, PLAN: gl.constexpr):
+        # Thread i raises flag i // 4 where i is 2 or 5 above a multiple of
+        # 64: threads of every wave, two of them in wave 0.
+        mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step_ptr, 0), PLAN, None)
+        nw: gl.constexpr = gl.num_warps()
+        i = gl.arange(0, 64 * nw, mailbox.lane_layout(nw))
+        mb.raise_flags_at("f", i // 4, (i == 2) | (i % 64 == 5))
+
+    def test_raise_flags_at_puts_a_flag_a_masked_thread():
+        """Mailbox.raise_flags_at puts the flag pair at each masked thread's
+        index, in every wave, and nothing else."""
+        plan = Plan(
+            grid=1,
+            stages=(Stage("s", 1, 0, writes=("f",)),),
+            regions=(("pad", 3), ("f", 64)),
+            rows=1,
+            chain=1,
+        )
+        step = torch.full((1,), 5, dtype=torch.int32, device="cuda")
+        sentinel = 0x5A5A5A5A5A5A5A5A
+        scratch = torch.full(
+            (plan.scratch_pairs,), sentinel, dtype=torch.int64, device="cuda"
+        )
+        # The flags' helpers call _extern.release_wait_vmem.
+        _flags_at_kernel[(1,)](
+            scratch, step, plan.key, num_warps=4, **extern_compile_options()
+        )
+        torch.cuda.synchronize()
+        want = torch.full((plan.scratch_pairs,), sentinel, dtype=torch.int64)
+        for thread in (2, 5, 69, 133, 197):
+            want[plan.offset("f") + thread // 4] = (launch_tag(5, 0) << 32) | 1
+        assert torch.equal(scratch.cpu(), want)
+
     def _does_not_compile(match, kernel, *args):
         """``kernel`` of ``args``, the last of them a plan, fails to compile
         with ``match`` in its errors."""

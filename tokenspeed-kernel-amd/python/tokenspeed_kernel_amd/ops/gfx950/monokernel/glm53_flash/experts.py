@@ -30,15 +30,18 @@ tile helpers, so every route row equals the regular path's.
 A row has ``PICKS`` picks: its 8 routes, then the shared expert (expert
 ``288``, which every row takes once more, as the regular launch runs it). The
 launch groups the picks into units of up to 16 picks of one expert
-(:func:`pick_table`, once a CTA), so each expert's weights stream once a
+(:func:`pick_table`, once a CTA: the shared expert's units, then the routed
+experts' in ascending expert order), so each expert's weights stream once a
 launch. The up and down tasks are tickets of a counter
 (:func:`expert_tasks`):
 
 * up, units x ``inter / 128`` tasks: 128 intermediate columns (16 a wave) of
   a unit's picks: the decode stage 1 chain (``_stage1_step`` over the 256-K
-  steps of W13), ``_silu_and_mul`` (clamped SwiGLU; the shared expert rounds
-  as the dense path) and the MXFP4 requantization, to the intermediate
-  workspace (a row a pick), written through, under a flag a pick.
+  steps of W13) over the MoE input rows (whose flags :func:`pick_table`
+  polls with the routes), ``_silu_and_mul`` (clamped SwiGLU; the shared
+  expert rounds as the dense path) and the MXFP4 requantization, to the
+  intermediate workspace (a row a pick), written through, under a flag a
+  pick.
 * down, units x ``H / 1024`` tasks: four tiles of 256 output columns of a
   unit's picks: the decode stage 2 chain over the intermediate, BF16 route
   rows to the route workspace, written through, under a flag a pick.
@@ -50,7 +53,11 @@ launch. The up and down tasks are tickets of a counter
 
 from __future__ import annotations
 
-from tokenspeed_kernel_amd._extern import wave_uniform_i32
+from tokenspeed_kernel_amd._extern import (
+    wave_inclusive_sum_i32,
+    wave_popcount_i64,
+    wave_uniform_i32,
+)
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.mxfp4_gemm import (
     _join_halves,
@@ -156,18 +163,54 @@ class ExpertOps:
 
 
 @gluon.jit
-def expert_tasks(mb, eops, xq, xs, H: gl.constexpr, INTER: gl.constexpr, table):
-    """Every up task, then every down task, as tickets in that order: a CTA
-    starts with ticket ``program_id`` and draws the next from a counter when
-    it finishes a task, so the CTAs stay busy to the end whatever the unit
-    count (static rounds left most CTAs idle behind the last round's few).
-    A down task waits only on up tasks of earlier tickets, which CTAs that
-    never wait on it run."""
+def _touch(ops, xq, xs):
+    """Load the operands' kernel arguments at this point."""
+    # An empty asm that reads them keeps the compiler from sinking their
+    # first loads to the ticket loop, past the routes' poll, where they wait
+    # out a scalar cache miss. asm: an empty template (no instruction); Gluon
+    # has no op that loads a value at a program point.
+    gl.inline_asm(
+        "",
+        "=s" + ",s" * 14,
+        [
+            ops.w13.to(gl.int64),
+            ops.w13_scale.to(gl.int64),
+            ops.w2.to(gl.int64),
+            ops.w2_scale.to(gl.int64),
+            ops.sw13.to(gl.int64),
+            ops.sw13_scale.to(gl.int64),
+            ops.sw2.to(gl.int64),
+            ops.sw2_scale.to(gl.int64),
+            ops.iq.to(gl.int64),
+            ops.is_.to(gl.int64),
+            ops.out.to(gl.int64),
+            ops.queue.to(gl.int64),
+            xq.to(gl.int64),
+            xs.to(gl.int64),
+        ],
+        gl.int32,
+        is_pure=False,
+    )
+
+
+@gluon.jit
+def expert_tasks(mb, eops, xq, xs, H: gl.constexpr, INTER: gl.constexpr):
+    """The launch's units (:func:`pick_table`), then every up task and every
+    down task, as tickets in that order: a CTA starts with ticket
+    ``program_id`` and draws the next from a counter when it finishes a
+    task, so the CTAs stay busy to the end whatever the unit count (static
+    rounds left most CTAs idle behind the last round's few). A down task
+    waits only on up tasks of earlier tickets, which CTAs that never wait on
+    it run."""
     NBU: gl.constexpr = INTER // UP_N
     NBD: gl.constexpr = H // (DOWN_N * DOWN_SUB)
-    G = gl.num_programs(0)
-    ups = table[2] * NBU
-    total = ups + table[2] * NBD
+    G: gl.constexpr = schedule.grid(mb.plan)
+    # The operands load while the routes are awaited.
+    _touch(eops, xq, xs)
+    table = pick_table(mb)
+    units = table[0]
+    ups = units * NBU
+    total = ups + units * NBD
     # A CTA's first ticket is its index (no draw to wait for); the counter
     # hands out the tickets past the grid.
     t = gl.program_id(0)
@@ -184,144 +227,152 @@ def expert_tasks(mb, eops, xq, xs, H: gl.constexpr, INTER: gl.constexpr, table):
         gl.store(eops.queue, 0)
 
 
-PICK_BLOCK = gl.constexpr(64)  # picks of a pick table block
+@gluon.jit
+def _popcount(word):
+    """Set bits of each int32 ``word``."""
+    return wave_popcount_i64(word.to(gl.uint32).to(gl.int64))
 
 
 @gluon.jit
 def pick_table(mb):
-    """Build the launch's units of picks once a CTA.
+    """Group the launch's picks into units, once a CTA: every CTA builds the
+    same table from the routes.
 
     The shared expert's units come first: unit ``u < S = ceil(R / UNIT)``
-    holds rows ``UNIT u ..``. A routed pick ``q`` is ``(row q // TOP_K, slot
-    q % TOP_K)``; the routed units follow in leading-pick order (an expert
-    with more than ``UNIT`` picks has a unit for each ``UNIT`` of them in
-    pick order). Routed pick ``q``'s code is ``UNIT u + j``: place ``j`` of
-    unit ``u``.
+    holds rows ``UNIT u ..`` at places ``0 ..``. The routed experts' units
+    follow in ascending expert order. An expert that ``c`` rows route has
+    ``ceil(c / UNIT)`` units: its picks in row order, ``UNIT`` a unit (the
+    pick of rank ``UNIT k + j`` among its expert's picks sits at place ``j``
+    of the expert's unit ``k``). The routes' poll also waits for every row's
+    MoE input flag (``xflag``), which the up tasks' loads read behind.
+
+    The table takes three passes over LDS, a barrier each: the picks OR
+    their row bits into their experts' row masks; every wave counts the
+    experts' picks and numbers their first units (a prefix sum within the
+    wave); every pick takes its rank from its expert's row mask and stores
+    itself at its place, and a unit's first pick stores the unit.
 
     Returns:
-        ``(code_smem, ids_smem, units)``: the routed picks' codes and
-        experts (-1 past the picks) and the unit count.
+        ``(units, unit_smem, place_smem)``: the unit count; unit ``u``'s
+        expert and live place count (``expert | count << 16``) at
+        ``unit_smem[u]``; the pick at its place ``j`` (``row | slot << 8``,
+        slot ``TOP_K``: the shared expert) at ``place_smem[UNIT u + j]``.
     """
     R: gl.constexpr = schedule.rows(mb.plan)
-    M: gl.constexpr = UNIT
     P: gl.constexpr = R * TOP_K
-    B: gl.constexpr = PICK_BLOCK
-    NB: gl.constexpr = (P + B - 1) // B
-    PP: gl.constexpr = max(B, triton.next_power_of_2(P))
-    S: gl.constexpr = (R + M - 1) // M
-    NW: gl.constexpr = gl.num_warps()
-    sl: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
-    lanes: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
-    l1: gl.constexpr = gl.BlockedLayout([max(1, PP // (64 * NW))], [64], [NW], [0])
-    q = gl.arange(0, PP, l1)
-    # The routes' tagged pairs (topk's). Wave 0 spins on a pair a row first:
-    # the CTAs without router tasks reach this poll at the launch's start,
-    # and every wave of 256 CTAs polling floods the L2.
-    lanes1 = gl.arange(0, 64 * NW, lanes)
-    mb.pre_poll("rt", mb.row_offset(gl.minimum(lanes1, R - 1)) + 2 * TOP_K - 1)
-    ids = mb.poll("rt", mb.row_offset(gl.minimum(q // TOP_K, R - 1)) + q % TOP_K)
-    ids = gl.where(q < P, ids, -1 - q)
-    ids_smem = gl.allocate_shared_memory(gl.int32, [PP], sl)
-    ids_smem.store(ids)
-    gl.barrier()
-    # [B, B] tiles of (pick, earlier pick): a pick's rank among its expert's
-    # picks. Picks of one row differ, so only blocks up to the pick's count.
-    l2: gl.constexpr = gl.BlockedLayout([1, 1], [8, 8], [NW, 1], [1, 0])
-    pl: gl.constexpr = gl.SliceLayout(1, l2)
-    ql: gl.constexpr = gl.SliceLayout(0, l2)
-    rank_smem = gl.allocate_shared_memory(gl.int32, [PP], sl)
-    for pb in gl.static_range(NB):
-        pp = pb * B + gl.arange(0, B, pl)
-        ep = ids_smem.slice(pb * B, B).load(pl)
-        rank = gl.zeros([B], gl.int32, pl)
-        for qb in gl.static_range(pb + 1):
-            qq = qb * B + gl.arange(0, B, ql)
-            eq = ids_smem.slice(qb * B, B).load(ql)
-            same = (ep[:, None] == eq[None, :]) & (qq[None, :] < pp[:, None])
-            rank += gl.sum(same.to(gl.int32), axis=1)
-        rank_smem.slice(pb * B, B).store(rank)
-    gl.barrier()
-    # A unit's lead has rank M i; units number the leads in pick order.
-    rank1 = rank_smem.load(l1)
-    lead = ((rank1 % M == 0) & (q < P)).to(gl.int32)
-    first_smem = gl.allocate_shared_memory(gl.int32, [PP], sl)
-    first_smem.store(gl.where(lead > 0, gl.cumsum(lead, axis=0) - lead, -1))
-    gl.barrier()
-    # A pick's unit: its lead's (an earlier or the same pick of its expert).
-    code_smem = gl.allocate_shared_memory(gl.int32, [PP], sl)
-    for pb in gl.static_range(NB):
-        pp = pb * B + gl.arange(0, B, pl)
-        ep = ids_smem.slice(pb * B, B).load(pl)
-        rank = rank_smem.slice(pb * B, B).load(pl)
-        unit = gl.zeros([B], gl.int32, pl)
-        for qb in gl.static_range(pb + 1):
-            eq = ids_smem.slice(qb * B, B).load(ql)
-            rq = rank_smem.slice(qb * B, B).load(ql)
-            fq = first_smem.slice(qb * B, B).load(ql)
-            mine = (
-                (ep[:, None] == eq[None, :])
-                & (fq[None, :] >= 0)
-                & (rq[None, :] == (rank - rank % M)[:, None])
-            )
-            unit += gl.sum(gl.where(mine, fq[None, :], 0), axis=1)
-        code = gl.where(pp < P, (S + unit) * M + rank % M, -1)
-        code_smem.slice(pb * B, B).store(code)
-    if NB * B < PP:
-        code_smem.slice(NB * B, PP - NB * B).store(
-            gl.full([PP - NB * B], -1, gl.int32, l1)
-        )
-    gl.barrier()
-    return code_smem, ids_smem, S + gl.sum(lead, axis=0)
-
-
-@gluon.jit
-def _unit_picks(mb, table, u):
-    """Unit ``u`` of :func:`pick_table`: ``(active, expert, rows, slots,
-    live)``, the last three ``[UNIT]``."""
-    code_smem, ids_smem, units = table
-    R: gl.constexpr = schedule.rows(mb.plan)
-    PP: gl.constexpr = code_smem.shape[0]
     S: gl.constexpr = (R + UNIT - 1) // UNIT
     NW: gl.constexpr = gl.num_warps()
-    # [UNIT, PP]: the picks along a wave's lanes, so the sums stay in it.
-    lm: gl.constexpr = gl.BlockedLayout(
-        [UNIT // NW, PP // 64], [1, 64], [NW, 1], [1, 0]
+    T: gl.constexpr = 64 * NW
+    EP: gl.constexpr = triton.next_power_of_2(EXPERTS)
+    EL: gl.constexpr = EP // 64  # experts a lane holds in the prefix sum
+    # Row-mask words an expert: row r's bit r % 32 of word r // 32.
+    MW: gl.constexpr = (R + 31) // 32
+    U: gl.constexpr = triton.next_power_of_2(S + P)  # units: at most S + P
+    gl.static_assert(P <= T, "a pick a thread")
+    sl: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
+    lanes: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
+    t = gl.arange(0, T, lanes)
+    # The masks start at zero, and the shared expert's units, which need no
+    # route, are filled in while the routes are awaited.
+    mask_smem = gl.allocate_shared_memory(gl.int32, [MW * EP], sl)
+    mask_smem.store(
+        gl.zeros([MW * EP], gl.int32, gl.BlockedLayout([MW * EP // T], [64], [NW], [0]))
     )
-    cl: gl.constexpr = gl.SliceLayout(0, lm)
-    code = code_smem.load(cl)
-    j = gl.arange(0, UNIT, gl.SliceLayout(1, lm))
-    pm = gl.arange(0, PP, cl)
-    sel = code[None, :] == u * UNIT + j[:, None]
-    rows = gl.sum(gl.where(sel, pm[None, :] // TOP_K, 0), axis=1)
-    slots = gl.sum(gl.where(sel, pm[None, :] % TOP_K, 0), axis=1)
-    live = gl.sum(sel.to(gl.int32), axis=1) > 0
-    expert = gl.max(gl.where(code == u * UNIT, ids_smem.load(cl), 0), axis=0)
-    # The shared expert's units: its picks are the rows in order.
-    shared = u < S
-    k = u * UNIT + j
-    rows = gl.where(shared, gl.minimum(k, R - 1), rows)
-    slots = gl.where(shared, TOP_K, slots)
-    live = gl.where(shared, k < R, live)
-    expert = gl.where(shared, EXPERTS, expert)
-    return u < units, wave_uniform_i32(expert), rows, slots, live
+    unit_smem = gl.allocate_shared_memory(gl.int32, [U], sl)
+    uu = gl.arange(0, U, gl.BlockedLayout([max(1, U // T)], [64], [NW], [0]))
+    unit_smem.store(
+        gl.where(uu < S, EXPERTS | (gl.minimum(R - UNIT * uu, UNIT) << 16), 0)
+    )
+    place_smem = gl.allocate_shared_memory(gl.int32, [U * UNIT], sl)
+    pp = gl.arange(
+        0, U * UNIT, gl.BlockedLayout([max(1, U * UNIT // T)], [64], [NW], [0])
+    )
+    place_smem.store(gl.where(pp < S * UNIT, pp | (TOP_K << 8), 0))
+    # The routes' tagged pairs (topk's). Wave 0 spins on a pair a row first:
+    # the CTAs without router tasks reach this poll at the launch's start,
+    # and every wave of 256 CTAs polling floods the L2. Then every thread
+    # polls a pick and a row's MoE input flag, in one round trip.
+    mb.pre_poll("rt", mb.row_offset(gl.minimum(t, R - 1)) + 2 * TOP_K - 1)
+    row = t // TOP_K
+    slot = t % TOP_K
+    ids, _ = mb.poll_many(
+        ("rt", "xflag"), (mb.row_offset(row) + slot, gl.minimum(t, R - 1))
+    )
+    pick = t < P
+    expert = gl.where(pick, ids, 0)
+    mask_smem.atomic_scatter_or(
+        gl.full([T], 1, gl.int32, lanes) << (row % 32),
+        (row // 32) * EP + expert,
+        0,
+        mask=pick,
+    )
+    gl.barrier()
+    # Every wave holds every expert, EL a lane: the prefix sum of the units
+    # adds in the lane, then across the wave's lanes (DPP).
+    le: gl.constexpr = gl.BlockedLayout([EL], [64], [NW], [0])
+    l2: gl.constexpr = gl.BlockedLayout([1, EL], [64, 1], [NW, 1], [1, 0])
+    count = gl.zeros([64, EL], gl.int32, l2)
+    for w in gl.static_range(MW):
+        word = gl.reshape(mask_smem.slice(w * EP, EP).load(le), [64, EL])
+        count += _popcount(gl.convert_layout(word, l2, assert_trivial=True))
+    n = (count + UNIT - 1) // UNIT
+    lane_n = gl.sum(n, axis=1)
+    lane_end = wave_inclusive_sum_i32(lane_n)
+    first = S + (lane_end - lane_n)[:, None] + gl.cumsum(n, axis=1) - n
+    units = S + gl.max(lane_end, axis=0)
+    first_smem = gl.allocate_shared_memory(gl.int32, [EP], sl)
+    first_smem.store(
+        gl.convert_layout(gl.reshape(first, [EP]), le, assert_trivial=True)
+    )
+    gl.barrier()
+    # A pick's rank: the rows before its row that route its expert.
+    routes = gl.zeros([T], gl.int64, lanes)
+    for w in gl.static_range(MW):
+        word = mask_smem.gather(w * EP + expert, 0)
+        routes |= word.to(gl.uint32).to(gl.int64) << (32 * w)
+    below = routes & ((gl.full([T], 1, gl.int64, lanes) << row.to(gl.int64)) - 1)
+    rank = wave_popcount_i64(below)
+    unit = first_smem.gather(expert, 0) + rank // UNIT
+    # Exchanges as masked stores (a scatter has no mask): a pick at its place,
+    # a unit's first pick the unit's expert and live place count.
+    place_smem.atomic_scatter_xchg(
+        row | (slot << 8), unit * UNIT + rank % UNIT, 0, mask=pick
+    )
+    live = gl.minimum(wave_popcount_i64(routes) - rank, UNIT)
+    unit_smem.atomic_scatter_xchg(
+        expert | (live << 16), unit, 0, mask=pick & (rank % UNIT == 0)
+    )
+    gl.barrier()
+    return units, unit_smem, place_smem
 
 
 @gluon.jit
-def _raise_pick_flags(
-    mb, region: gl.constexpr, rows, slots, live, NB: gl.constexpr, nb
-):
-    """A flag a live pick of a unit: ``region`` at the pick's row, ``slot *
-    NB + nb``."""
+def _unit(table, u):
+    """Unit ``u`` of :func:`pick_table`: its expert and live place count,
+    wave-uniform."""
+    one: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
+    entry = gl.sum(table[1].gather(gl.full([1], 0, gl.int32, one) + u, 0), axis=0)
+    return wave_uniform_i32(entry & 0xFFFF), wave_uniform_i32(entry >> 16)
+
+
+@gluon.jit
+def _unit_places(table, u, layout: gl.constexpr):
+    """Unit ``u``'s places ``0 .. UNIT - 1`` in ``layout``: ``(rows, slots,
+    places)``; place ``j`` is live while ``j`` is below the unit's count."""
+    j = gl.arange(0, UNIT, layout)
+    pick = table[2].gather(u * UNIT + j, 0)
+    return pick & 0xFF, pick >> 8, j
+
+
+@gluon.jit
+def _raise_pick_flags(mb, region: gl.constexpr, table, u, count, NB: gl.constexpr, nb):
+    """A flag a live pick of unit ``u``: ``region`` at the pick's row,
+    ``slot * NB + nb``; thread ``j`` raises place ``j``'s."""
     fl: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
-    flag = gl.convert_layout(mb.row_offset(rows) + slots * NB + nb, fl)
-    flive = gl.convert_layout(live, fl)
-    jj = gl.arange(0, UNIT, fl)
-    indices = ()
-    masks = ()
-    for i in gl.static_range(UNIT):
-        indices += (gl.sum(gl.where(jj == i, flag, 0), axis=0),)
-        masks += (gl.sum(gl.where((jj == i) & flive, 1, 0), axis=0) > 0,)
-    mb.raise_flags(region, indices, masks)
+    j = gl.arange(0, 64 * gl.num_warps(), fl)
+    pick = table[2].gather(u * UNIT + gl.minimum(j, UNIT - 1), 0)
+    flag = mb.row_offset(pick & 0xFF) + (pick >> 8) * NB + nb
+    mb.raise_flags_at(region, flag, j < count)
 
 
 @gluon.jit
@@ -337,130 +388,117 @@ def up_stage(
     STAGE: gl.constexpr,
 ):
     """Task ``task`` of up: unit ``task // NB``'s block ``task % NB`` of
-    ``UP_N`` intermediate columns; no work past the last unit."""
+    ``UP_N`` intermediate columns."""
     mb.stamp(STAGE, trace.START)
     NB: gl.constexpr = INTER // UP_N
     u = task // NB
     nb = task % NB
-    active, expert, rows, slots, live = _unit_picks(mb, table, u)
-    if active:
-        NW: gl.constexpr = gl.num_warps()
-        gl.static_assert(UP_N == 16 * NW, "an up task's waves take 16 columns each")
-        layouts: gl.constexpr = _mfma_layouts(1, NW, 16, UP_N)
-        mfma: gl.constexpr = layouts[0]
-        dot_a: gl.constexpr = layouts[1]
-        dot_b: gl.constexpr = layouts[2]
-        a_scale_l: gl.constexpr = layouts[3]
-        b_scale_l: gl.constexpr = layouts[4]
-        w_expert, ws_expert, b_off, bs_off, up_off = _stage1_weights(
-            ops.w13,
-            ops.w13_scale,
-            ops.sw13,
-            ops.sw13_scale,
-            expert,
-            nb * UP_N,
-            EXPERTS,
-            H,
-            INTER,
-            UP_N,
-            dot_b,
-            b_scale_l,
-            True,
+    expert, count = _unit(table, u)
+    NW: gl.constexpr = gl.num_warps()
+    gl.static_assert(UP_N == 16 * NW, "an up task's waves take 16 columns each")
+    layouts: gl.constexpr = _mfma_layouts(1, NW, 16, UP_N)
+    mfma: gl.constexpr = layouts[0]
+    dot_a: gl.constexpr = layouts[1]
+    dot_b: gl.constexpr = layouts[2]
+    a_scale_l: gl.constexpr = layouts[3]
+    b_scale_l: gl.constexpr = layouts[4]
+    w_expert, ws_expert, b_off, bs_off, up_off = _stage1_weights(
+        ops.w13,
+        ops.w13_scale,
+        ops.sw13,
+        ops.sw13_scale,
+        expert,
+        nb * UP_N,
+        EXPERTS,
+        H,
+        INTER,
+        UP_N,
+        dot_b,
+        b_scale_l,
+        True,
+    )
+    NUM_K: gl.constexpr = H // 256
+    # The unit's rows of the MoE input (``_decode_stage1_load_a`` past the
+    # caches: xq wrote them in this launch under the flags pick_table
+    # polled); dead places load nothing.
+    a_l: gl.constexpr = gl.BlockedLayout([1, 16], [16, 4], [1, NW], [1, 0])
+    tok_a, _, j_a = _unit_places(table, u, gl.SliceLayout(1, a_l))
+    live_a = j_a < count
+    mb.stamp(STAGE, trace.READY)
+    a_off = (tok_a * (H // 2))[:, None] + gl.arange(0, 256, gl.SliceLayout(0, a_l))[
+        None, :
+    ]
+    a = ()
+    for j in gl.static_range(NUM_K // 2):
+        a += (
+            gl.amd.cdna4.buffer_load(
+                xq, a_off + j * 256, mask=live_a[:, None], other=0, cache=".cv"
+            ),
         )
-        # The unit's rows' MoE inputs (the entry's flags; a dead pick polls
-        # the unit's first row's).
-        fl: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
-        frow = gl.convert_layout(rows, fl)
-        flive = gl.convert_layout(live, fl)
-        fj = gl.arange(0, UNIT, fl)
-        frow = gl.where(flive, frow, gl.sum(gl.where(fj == 0, frow, 0), axis=0))
-        mb.poll_flags("xflag", frow)
-        gl.barrier()
-        mb.stamp(STAGE, trace.READY)
-        NUM_K: gl.constexpr = H // 256
-        # The unit's rows of the MoE input (``_decode_stage1_load_a`` past the
-        # caches: xq wrote them in this launch); dead picks load nothing.
-        a_l: gl.constexpr = gl.BlockedLayout([1, 16], [16, 4], [1, NW], [1, 0])
-        tok_a = gl.convert_layout(rows, gl.SliceLayout(1, a_l))
-        live_a = gl.convert_layout(live, gl.SliceLayout(1, a_l))
-        a_off = (tok_a * (H // 2))[:, None] + gl.arange(0, 256, gl.SliceLayout(0, a_l))[
-            None, :
-        ]
-        a = ()
-        for j in gl.static_range(NUM_K // 2):
-            a += (
-                gl.amd.cdna4.buffer_load(
-                    xq, a_off + j * 256, mask=live_a[:, None], other=0, cache=".cv"
+    H_SC: gl.constexpr = H // 32
+    tok_s, _, j_s = _unit_places(table, u, gl.SliceLayout(1, a_scale_l))
+    tok_s = gl.where(j_s < count, tok_s, 0)
+    xs_words = xs.to(gl.pointer_type(gl.uint32))
+    as_off = (tok_s * (H_SC // 4))[:, None] + gl.arange(
+        0, 4, gl.SliceLayout(0, a_scale_l)
+    )[None, :] * (H_SC // 16)
+    words = ()
+    for j in gl.static_range(NUM_K // 2):
+        words += (gl.amd.cdna4.buffer_load(xs_words, as_off + j, cache=".cv"),)
+    # The activations issue first: vmcnt retires in issue order, so staging
+    # them waits for none of the weights.
+    DEPTH: gl.constexpr = UP_DEPTH
+    w = ()
+    for kt in gl.static_range(DEPTH):
+        w += (_stage1_load_b(kt, w_expert, ws_expert, b_off, bs_off, up_off, ".cg"),)
+    a_smem = gl.allocate_shared_memory(
+        gl.uint8,
+        [triton.next_power_of_2(NUM_K // 2), 16, 256],
+        gl.SwizzledSharedLayout(16, 1, 8, [1, 0]),
+    )
+    for j in gl.static_range(NUM_K // 2):
+        a_smem.index(j).store(a[j])
+    gl.barrier()
+    gate = gl.zeros((16, UP_N), gl.float32, mfma)
+    up = gl.zeros((16, UP_N), gl.float32, mfma)
+    for kt in gl.static_range(NUM_K):
+        if kt + DEPTH < NUM_K:
+            w += (
+                _stage1_load_b(
+                    kt + DEPTH, w_expert, ws_expert, b_off, bs_off, up_off, ".cg"
                 ),
             )
-        H_SC: gl.constexpr = H // 32
-        tok_s = gl.convert_layout(gl.where(live, rows, 0), gl.SliceLayout(1, a_scale_l))
-        xs_words = xs.to(gl.pointer_type(gl.uint32))
-        as_off = (tok_s * (H_SC // 4))[:, None] + gl.arange(
-            0, 4, gl.SliceLayout(0, a_scale_l)
-        )[None, :] * (H_SC // 16)
-        words = ()
-        for j in gl.static_range(NUM_K // 2):
-            words += (gl.amd.cdna4.buffer_load(xs_words, as_off + j, cache=".cv"),)
-        # The activations issue first: vmcnt retires in issue order, so
-        # staging them waits for none of the weights.
-        DEPTH: gl.constexpr = UP_DEPTH
-        # The MoE inputs' poll comes before the weights issue: the poll waits
-        # for every load in flight (vmcnt), so weights issued before it would
-        # stream in two halves. The entries raised the flags long before.
-        w = ()
-        for kt in gl.static_range(DEPTH):
-            w += (
-                _stage1_load_b(kt, w_expert, ws_expert, b_off, bs_off, up_off, ".cg"),
-            )
-        a_smem = gl.allocate_shared_memory(
-            gl.uint8,
-            [triton.next_power_of_2(NUM_K // 2), 16, 256],
-            gl.SwizzledSharedLayout(16, 1, 8, [1, 0]),
-        )
-        for j in gl.static_range(NUM_K // 2):
-            a_smem.index(j).store(a[j])
-        gl.barrier()
-        gate = gl.zeros((16, UP_N), gl.float32, mfma)
-        up = gl.zeros((16, UP_N), gl.float32, mfma)
-        for kt in gl.static_range(NUM_K):
-            if kt + DEPTH < NUM_K:
-                w += (
-                    _stage1_load_b(
-                        kt + DEPTH, w_expert, ws_expert, b_off, bs_off, up_off, ".cg"
-                    ),
-                )
-            stage = a_smem.index(kt // 2)
-            a0 = stage.slice(kt % 2 * 128, 64, 1).load(dot_a)
-            a1 = stage.slice(kt % 2 * 128 + 64, 64, 1).load(dot_a)
-            gate, up = _stage1_step(gate, up, a0, a1, words[kt // 2], w[kt], kt)
-        mb.stamp(STAGE, trace.COMPUTED)
-        act = _silu_and_mul(gate, up, expert, EXPERTS, True, LIMIT)
-        act = gl.convert_layout(act, scaled_downcast_layout(16, UP_N, NW))
-        packed, scale = _mxfp4_quantize_tile_impl(act)
-        q_l: gl.constexpr = packed.type.layout
-        qr = gl.convert_layout(rows * PICKS + slots, gl.SliceLayout(1, q_l))
-        qlv = gl.convert_layout(live, gl.SliceLayout(1, q_l))
-        qc = nb * (UP_N // 2) + gl.arange(0, UP_N // 2, gl.SliceLayout(0, q_l))
-        gl.amd.cdna4.buffer_store(
-            packed,
-            ops.iq,
-            (qr * (INTER // 2))[:, None] + qc[None, :],
-            mask=qlv[:, None],
-            cache=".wt",
-        )
-        s_l: gl.constexpr = scale.type.layout
-        sr = gl.convert_layout(rows * PICKS + slots, gl.SliceLayout(1, s_l))
-        slv = gl.convert_layout(live, gl.SliceLayout(1, s_l))
-        sc = nb * (UP_N // 32) + gl.arange(0, UP_N // 32, gl.SliceLayout(0, s_l))
-        gl.amd.cdna4.buffer_store(
-            scale,
-            ops.is_,
-            (sr * (INTER // 32))[:, None] + sc[None, :],
-            mask=slv[:, None],
-            cache=".wt",
-        )
-        _raise_pick_flags(mb, "hflag", rows, slots, live, NB, nb)
+        stage = a_smem.index(kt // 2)
+        a0 = stage.slice(kt % 2 * 128, 64, 1).load(dot_a)
+        a1 = stage.slice(kt % 2 * 128 + 64, 64, 1).load(dot_a)
+        gate, up = _stage1_step(gate, up, a0, a1, words[kt // 2], w[kt], kt)
+    mb.stamp(STAGE, trace.COMPUTED)
+    act = _silu_and_mul(gate, up, expert, EXPERTS, True, LIMIT)
+    act = gl.convert_layout(act, scaled_downcast_layout(16, UP_N, NW))
+    packed, scale = _mxfp4_quantize_tile_impl(act)
+    q_l: gl.constexpr = packed.type.layout
+    q_rows, q_slots, q_j = _unit_places(table, u, gl.SliceLayout(1, q_l))
+    qr = q_rows * PICKS + q_slots
+    qc = nb * (UP_N // 2) + gl.arange(0, UP_N // 2, gl.SliceLayout(0, q_l))
+    gl.amd.cdna4.buffer_store(
+        packed,
+        ops.iq,
+        (qr * (INTER // 2))[:, None] + qc[None, :],
+        mask=(q_j < count)[:, None],
+        cache=".wt",
+    )
+    s_l: gl.constexpr = scale.type.layout
+    s_rows, s_slots, s_j = _unit_places(table, u, gl.SliceLayout(1, s_l))
+    sr = s_rows * PICKS + s_slots
+    sc = nb * (UP_N // 32) + gl.arange(0, UP_N // 32, gl.SliceLayout(0, s_l))
+    gl.amd.cdna4.buffer_store(
+        scale,
+        ops.is_,
+        (sr * (INTER // 32))[:, None] + sc[None, :],
+        mask=(s_j < count)[:, None],
+        cache=".wt",
+    )
+    _raise_pick_flags(mb, "hflag", table, u, count, NB, nb)
     mb.stamp(STAGE, trace.END)
 
 
@@ -470,142 +508,140 @@ def down_stage(
 ):
     """Task ``task`` of down: unit ``task // NB``'s block ``task % NB`` of
     ``DOWN_SUB`` tiles of ``DOWN_N`` output columns over one staging of the
-    unit's intermediates; no work past the last unit."""
+    unit's intermediates."""
     mb.stamp(STAGE, trace.START)
     NB: gl.constexpr = H // (DOWN_N * DOWN_SUB)
     NBU: gl.constexpr = INTER // UP_N
     u = task // NB
     nb = task % NB
-    active, expert, rows, slots, live = _unit_picks(mb, table, u)
-    if active:
-        NW: gl.constexpr = gl.num_warps()
-        BN_HALF: gl.constexpr = DOWN_N // 2
-        gl.static_assert(
-            BN_HALF == 16 * NW, "a down task's waves take 16 columns a half"
+    expert, count = _unit(table, u)
+    NW: gl.constexpr = gl.num_warps()
+    BN_HALF: gl.constexpr = DOWN_N // 2
+    gl.static_assert(BN_HALF == 16 * NW, "a down task's waves take 16 columns a half")
+    layouts: gl.constexpr = _mfma_layouts(1, NW, 16, BN_HALF)
+    mfma: gl.constexpr = layouts[0]
+    dot_a: gl.constexpr = layouts[1]
+    dot_b: gl.constexpr = layouts[2]
+    a_scale_l: gl.constexpr = layouts[3]
+    b_scale_l: gl.constexpr = layouts[4]
+    I_PK: gl.constexpr = INTER // 2
+    I_SC: gl.constexpr = INTER // 32
+    KT: gl.constexpr = (INTER + 127) // 128
+    w_expert, ws_words = _stage2_weights(
+        ops.w2,
+        ops.w2_scale,
+        ops.sw2,
+        ops.sw2_scale,
+        expert,
+        EXPERTS,
+        H,
+        INTER,
+        True,
+    )
+    # The first two tiles' W2 fragments over the whole K issue first (the
+    # expert's W2 is read once), the next tile's while a tile computes.
+    w = ()
+    for c in gl.static_range(2):
+        w += (
+            _down_weights(
+                w_expert, ws_words, nb * DOWN_SUB + c, INTER, dot_b, b_scale_l
+            ),
         )
-        layouts: gl.constexpr = _mfma_layouts(1, NW, 16, BN_HALF)
-        mfma: gl.constexpr = layouts[0]
-        dot_a: gl.constexpr = layouts[1]
-        dot_b: gl.constexpr = layouts[2]
-        a_scale_l: gl.constexpr = layouts[3]
-        b_scale_l: gl.constexpr = layouts[4]
-        I_PK: gl.constexpr = INTER // 2
-        I_SC: gl.constexpr = INTER // 32
-        KT: gl.constexpr = (INTER + 127) // 128
-        w_expert, ws_words = _stage2_weights(
-            ops.w2,
-            ops.w2_scale,
-            ops.sw2,
-            ops.sw2_scale,
-            expert,
-            EXPERTS,
-            H,
-            INTER,
-            True,
+    # The unit's picks' up flags (a dead place polls its unit's first's:
+    # place 0 is always live).
+    fl2: gl.constexpr = gl.BlockedLayout([1, 1], [16, 4], [NW, 1], [1, 0])
+    frow, fslot, jj = _unit_places(table, u, gl.SliceLayout(1, fl2))
+    flive = jj < count
+    frow = gl.where(flive, frow, gl.sum(gl.where(jj == 0, frow, 0), axis=0))
+    fslot = gl.where(flive, fslot, gl.sum(gl.where(jj == 0, fslot, 0), axis=0))
+    fj = gl.arange(0, triton.next_power_of_2(NBU), gl.SliceLayout(0, fl2))
+    # Wave 0 holds every flag and spins alone (down tasks wait through up).
+    lanes: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
+    mb.poll_waves(
+        "hflag",
+        (mb.row_offset(frow) + fslot * NBU)[:, None] + gl.minimum(fj, NBU - 1)[None, :],
+        seam.spin_waves(gl.arange(0, 64 * NW, lanes), 1),
+    )
+    gl.barrier()
+    mb.stamp(STAGE, trace.READY)
+    a_rows, a_slots, a_j = _unit_places(table, u, gl.SliceLayout(1, dot_a))
+    ra = a_rows * PICKS + a_slots
+    la = a_j < count
+    ak = gl.arange(0, 64, gl.SliceLayout(0, dot_a))
+    a_off = (ra * I_PK)[:, None] + ak[None, :]
+    s_rows, s_slots, s_j = _unit_places(table, u, gl.SliceLayout(1, a_scale_l))
+    rsc = s_rows * PICKS + s_slots
+    lsc = s_j < count
+    ask = gl.arange(0, 4, gl.SliceLayout(0, a_scale_l))
+    as_off = (rsc * I_SC)[:, None] + ask[None, :]
+    a_bufs = ()
+    for kt in gl.static_range(KT):
+        a = gl.amd.cdna4.buffer_load(
+            ops.iq,
+            a_off + kt * 64,
+            mask=la[:, None] & (ak + kt * 64 < I_PK)[None, :],
+            other=0,
+            cache=".cv",
         )
-        # The first two tiles' W2 fragments over the whole K issue first (the
-        # expert's W2 is read once), the next tile's while a tile computes.
-        w = ()
-        for c in gl.static_range(2):
+        a_s = gl.amd.cdna4.buffer_load(
+            ops.is_,
+            as_off + kt * 4,
+            mask=lsc[:, None] & (ask + kt * 4 < I_SC)[None, :],
+            other=127,
+            cache=".cv",
+        )
+        a_bufs += ((a, a_s),)
+    c_rows, c_slots, c_j = _unit_places(table, u, gl.SliceLayout(1, mfma))
+    cm = c_rows * PICKS + c_slots
+    clv = c_j < count
+    for c in gl.static_range(DOWN_SUB):
+        if c + 2 < DOWN_SUB:
             w += (
                 _down_weights(
-                    w_expert, ws_words, nb * DOWN_SUB + c, INTER, dot_b, b_scale_l
+                    w_expert,
+                    ws_words,
+                    nb * DOWN_SUB + c + 2,
+                    INTER,
+                    dot_b,
+                    b_scale_l,
                 ),
             )
-        # The unit's picks' up flags (a dead pick polls its unit's first's).
-        fl2: gl.constexpr = gl.BlockedLayout([1, 1], [16, 4], [NW, 1], [1, 0])
-        frow = gl.convert_layout(rows, gl.SliceLayout(1, fl2))
-        fslot = gl.convert_layout(slots, gl.SliceLayout(1, fl2))
-        flive = gl.convert_layout(live, gl.SliceLayout(1, fl2))
-        jj = gl.arange(0, UNIT, gl.SliceLayout(1, fl2))
-        frow = gl.where(flive, frow, gl.sum(gl.where(jj == 0, frow, 0), axis=0))
-        fslot = gl.where(flive, fslot, gl.sum(gl.where(jj == 0, fslot, 0), axis=0))
-        fj = gl.arange(0, triton.next_power_of_2(NBU), gl.SliceLayout(0, fl2))
-        # Wave 0 holds every flag and spins alone (down tasks wait through up).
-        lanes: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
-        mb.poll_waves(
-            "hflag",
-            (mb.row_offset(frow) + fslot * NBU)[:, None]
-            + gl.minimum(fj, NBU - 1)[None, :],
-            seam.spin_waves(gl.arange(0, 64 * NW, lanes), 1),
-        )
-        gl.barrier()
-        mb.stamp(STAGE, trace.READY)
-        ra = gl.convert_layout(rows * PICKS + slots, gl.SliceLayout(1, dot_a))
-        la = gl.convert_layout(live, gl.SliceLayout(1, dot_a))
-        ak = gl.arange(0, 64, gl.SliceLayout(0, dot_a))
-        a_off = (ra * I_PK)[:, None] + ak[None, :]
-        rsc = gl.convert_layout(rows * PICKS + slots, gl.SliceLayout(1, a_scale_l))
-        lsc = gl.convert_layout(live, gl.SliceLayout(1, a_scale_l))
-        ask = gl.arange(0, 4, gl.SliceLayout(0, a_scale_l))
-        as_off = (rsc * I_SC)[:, None] + ask[None, :]
-        a_bufs = ()
+        acc0 = gl.zeros((16, BN_HALF), gl.float32, mfma)
+        acc1 = gl.zeros((16, BN_HALF), gl.float32, mfma)
         for kt in gl.static_range(KT):
-            a = gl.amd.cdna4.buffer_load(
-                ops.iq,
-                a_off + kt * 64,
-                mask=la[:, None] & (ak + kt * 64 < I_PK)[None, :],
-                other=0,
-                cache=".cv",
+            a, a_s = a_bufs[kt]
+            b0, b1, words = w[c][kt]
+            acc0 = gl.amd.cdna4.mfma_scaled(
+                a,
+                a_s,
+                "e2m1",
+                b0,
+                (words >> (kt % 2 * 16)).to(gl.uint8),
+                "e2m1",
+                acc0,
             )
-            a_s = gl.amd.cdna4.buffer_load(
-                ops.is_,
-                as_off + kt * 4,
-                mask=lsc[:, None] & (ask + kt * 4 < I_SC)[None, :],
-                other=127,
-                cache=".cv",
+            acc1 = gl.amd.cdna4.mfma_scaled(
+                a,
+                a_s,
+                "e2m1",
+                b1,
+                (words >> (kt % 2 * 16 + 8)).to(gl.uint8),
+                "e2m1",
+                acc1,
             )
-            a_bufs += ((a, a_s),)
-        cm = gl.convert_layout(rows * PICKS + slots, gl.SliceLayout(1, mfma))
-        clv = gl.convert_layout(live, gl.SliceLayout(1, mfma))
-        for c in gl.static_range(DOWN_SUB):
-            if c + 2 < DOWN_SUB:
-                w += (
-                    _down_weights(
-                        w_expert,
-                        ws_words,
-                        nb * DOWN_SUB + c + 2,
-                        INTER,
-                        dot_b,
-                        b_scale_l,
-                    ),
-                )
-            acc0 = gl.zeros((16, BN_HALF), gl.float32, mfma)
-            acc1 = gl.zeros((16, BN_HALF), gl.float32, mfma)
-            for kt in gl.static_range(KT):
-                a, a_s = a_bufs[kt]
-                b0, b1, words = w[c][kt]
-                acc0 = gl.amd.cdna4.mfma_scaled(
-                    a,
-                    a_s,
-                    "e2m1",
-                    b0,
-                    (words >> (kt % 2 * 16)).to(gl.uint8),
-                    "e2m1",
-                    acc0,
-                )
-                acc1 = gl.amd.cdna4.mfma_scaled(
-                    a,
-                    a_s,
-                    "e2m1",
-                    b1,
-                    (words >> (kt % 2 * 16 + 8)).to(gl.uint8),
-                    "e2m1",
-                    acc1,
-                )
-            acc = _join_halves(acc0, acc1, 16, DOWN_N)
-            out = gl.convert_layout(acc.to(gl.bfloat16), mfma)
-            cn = (nb * DOWN_SUB + c) * DOWN_N + gl.arange(
-                0, DOWN_N, gl.SliceLayout(0, mfma)
-            )
-            gl.amd.cdna4.buffer_store(
-                out,
-                ops.out,
-                (cm * H)[:, None] + cn[None, :],
-                mask=clv[:, None],
-                cache=".wt",
-            )
-        _raise_pick_flags(mb, "dflag", rows, slots, live, NB, nb)
+        acc = _join_halves(acc0, acc1, 16, DOWN_N)
+        out = gl.convert_layout(acc.to(gl.bfloat16), mfma)
+        cn = (nb * DOWN_SUB + c) * DOWN_N + gl.arange(
+            0, DOWN_N, gl.SliceLayout(0, mfma)
+        )
+        gl.amd.cdna4.buffer_store(
+            out,
+            ops.out,
+            (cm * H)[:, None] + cn[None, :],
+            mask=clv[:, None],
+            cache=".wt",
+        )
+    _raise_pick_flags(mb, "dflag", table, u, count, NB, nb)
     mb.stamp(STAGE, trace.END)
 
 

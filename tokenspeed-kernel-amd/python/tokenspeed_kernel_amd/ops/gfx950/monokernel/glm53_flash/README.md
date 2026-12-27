@@ -63,12 +63,15 @@ the regular path keeps those steps.
 | `dih` | `dsa.py` | index heads | A head's index query through its Hadamard transform. |
 | `dabs` | `dsa.py` | heads x kv_lora / 32 | Two BF16 tiles of a head's absorbed query (`q_nope` times `w_kc`), as E4M3: the sparse core's query. |
 
-Every CTA builds the launch's units from the routes once (`pick_table`: the
-shared expert's units first, then the routed picks grouped by expert in pick
-order). The up and down tasks are tickets, all up tasks first: a CTA starts
-with ticket `program_id` and draws the next from a counter (`ExpertOps.queue`,
-reset by the CTA that draws the last ticket), so the expert phase ends
-together whatever the unit count.
+Every CTA builds the launch's units from the routes once (`pick_table`): the
+shared expert's units first, then the routed experts' in ascending expert
+order, an expert's picks in row order, 16 a unit. The table is three LDS
+passes (row masks by atomic OR, the units' prefix sum within each wave, each
+pick's place from its rank), and the routes' poll also waits for the rows' MoE
+input flags, so an up task issues its loads at once. The up and down tasks
+are tickets, all up tasks first: a CTA starts with ticket `program_id` and
+draws the next from a counter (`ExpertOps.queue`, reset by the CTA that draws
+the last ticket), so the expert phase ends together whatever the unit count.
 
 A DSA tail (`ffn_plan(..., dsa_dims)`, before a DSA layer) runs that
 layer's attention front: from ent2's codes to the sparse core's E4M3 query
@@ -146,7 +149,10 @@ bit for bit on the same inputs; its latent norms sum in another order
 arithmetic in another order (within a BF16 step and an E4M3 step), and the
 projections the regular path runs on hipBLASLt (the indexer key, weights and
 gate, the absorbed query) are the decode GEMV's tile (within a BF16 step of
-hipBLASLt, the query within an E4M3 step).
+hipBLASLt, the query within an E4M3 step). On one row the regular indexer
+query runs the GEMV's FMA tile, which `diq` does not reproduce: a DSA tail
+refuses one row (`dsa.check`), and a one-request plain-decode step keeps the
+regular path.
 
 ## Tests
 
@@ -162,8 +168,8 @@ a tail, and with a DSA tail at 6 and 12)
 (`test_glm53_flash_dense_ffn_launch`). The DSA tail against the FP8 decode
 GEMM,
 `rmsnorm_fused_parallel`, the decode GEMV and Hadamard, torch's matmuls and
-LayerNorm and the KPool append at one and two MTP-5 requests and three MTP-3
-requests, on an index plane viewed as serving views it, with the caches'
+LayerNorm and the KPool append at one and two MTP-5 requests, three MTP-3
+requests and two and twelve plain-decode requests, on an index plane viewed as serving views it, with the caches'
 geometry changing between the two launches (no compile)
 (`test_glm53_flash_ffn_dsa_tail`).
 `test/runtime/distributed/test_glm53_flash_monokernel_memory.py` runs a
