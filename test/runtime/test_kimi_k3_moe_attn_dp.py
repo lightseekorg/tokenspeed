@@ -1084,3 +1084,37 @@ def test_attn_dp_fused_moe_keeps_inputs_local_and_owns_combine(
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+@pytest.mark.parametrize("attn_tp_size, shared_joins", [(4, False), (1, True)])
+def test_packing_leaves_the_shared_experts_apart_where_they_read_the_replica(
+    attn_tp_size: int, shared_joins: bool
+) -> None:
+    """Under attention DP with TP only the router and routed rows share a tensor."""
+    from tokenspeed_kernel.ops.moe import packed_projection_weight_view
+
+    def projection(rows: int) -> SimpleNamespace:
+        return SimpleNamespace(
+            weight=torch.nn.Parameter(torch.randn(rows, 8), requires_grad=False)
+        )
+
+    gate, routed, shared = projection(4), projection(6), projection(10)
+    weights = [module.weight.detach().clone() for module in (gate, routed, shared)]
+    layer = SimpleNamespace(
+        mapping=SimpleNamespace(attn=SimpleNamespace(dp_size=2, tp_size=attn_tp_size)),
+        gate=gate,
+        routed_expert_down_proj=routed,
+        shared_experts=SimpleNamespace(gate_up_proj=shared),
+        packed_input_projection_weight=None,
+        packed_route_projection_weight=None,
+    )
+
+    KimiLinearMoE.pack_input_projection_weights(layer)
+
+    assert packed_projection_weight_view(gate.weight, routed.weight) is not None
+    joined = packed_projection_weight_view(gate.weight, routed.weight, shared.weight)
+    assert (joined is not None) is shared_joins
+    assert (layer.packed_input_projection_weight is not None) is shared_joins
+    assert (layer.packed_route_projection_weight is None) is shared_joins
+    for module, weight in zip((gate, routed, shared), weights):
+        assert torch.equal(module.weight, weight)

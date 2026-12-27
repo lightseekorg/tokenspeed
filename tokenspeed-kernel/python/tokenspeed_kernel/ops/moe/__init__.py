@@ -66,6 +66,7 @@ __all__ = [
     "latent_moe_expert_shared",
     "latent_moe_input_projections",
     "try_latent_moe_input_projections",
+    "try_latent_moe_route_projections",
     "MEGA_GATE_MIN_TOKENS",
     "mega_gate_warmup_token_counts",
     "moe_apply",
@@ -536,18 +537,14 @@ def record_expert_load(
 REGION_ALIGNMENT = 128
 
 
-def packed_projection_weight_view(
-    router_weight: torch.Tensor,
-    routed_weight: torch.Tensor,
-    shared_gate_up_weight: torch.Tensor,
-) -> torch.Tensor | None:
-    """Return the single tensor backing three consecutive projection weights.
+def packed_projection_weight_view(*parts: torch.Tensor) -> torch.Tensor | None:
+    """Return the single tensor backing consecutive projection weights.
 
-    Returns ``None`` unless the three weights are contiguous rows of one
-    allocation in router/routed/shared order, which is what lets one GEMM read
-    them as a single operand.
+    Returns ``None`` unless the weights are contiguous rows of one allocation
+    in the given order (router/routed/shared, or router/routed), which is what
+    lets one GEMM read them as a single operand.
     """
-    parts = (router_weight, routed_weight, shared_gate_up_weight)
+    router_weight = parts[0]
     if not all(part.ndim == 2 and part.is_contiguous() for part in parts):
         return None
     hidden_size = router_weight.shape[1]
@@ -746,6 +743,83 @@ def try_latent_moe_input_projections(
             )
 
     return None
+
+
+def try_latent_moe_route_projections(
+    hidden_states: torch.Tensor,
+    router_weight: torch.Tensor,
+    routed_weight: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Project the router logits and the routed latent of one activation in one pass, or return None without projecting.
+
+    For callers whose shared experts read other rows than the router, so the
+    shared gate/up cannot join the packed GEMM (attention DP with TP). The two
+    weights must be consecutive rows of one allocation
+    (:func:`packed_projection_weight_view`). Automatic selection declines
+    correctness references, so a caller keeps its separate projections where
+    no kernel serves.
+
+    Args:
+        hidden_states: ``[tokens, hidden_size]`` activation, at least one row.
+        router_weight: ``[num_experts, hidden_size]`` router weight.
+        routed_weight: ``[latent_size, hidden_size]`` routed down-projection
+            weight, the rows right after ``router_weight``.
+
+    Returns:
+        ``(router_logits, routed_input)``: contiguous FP32 ``[tokens,
+        num_experts]`` logits and the contiguous ``[tokens, latent_size]``
+        latent in the input dtype, or None.
+    """
+    if hidden_states.ndim != 2 or hidden_states.shape[0] < 1:
+        raise ValueError("hidden_states must have shape [tokens, hidden_size]")
+    tokens, hidden_size = hidden_states.shape
+    weights = (router_weight, routed_weight)
+    if any(
+        weight.ndim != 2
+        or weight.shape[1] != hidden_size
+        or weight.dtype != hidden_states.dtype
+        or weight.device != hidden_states.device
+        for weight in weights
+    ):
+        raise ValueError(
+            "projection weights must match the input width, dtype, and device"
+        )
+    signature = format_signature(
+        hidden_states=dense_tensor_format(hidden_states.dtype),
+        router_weight=dense_tensor_format(router_weight.dtype),
+        routed_weight=dense_tensor_format(routed_weight.dtype),
+    )
+    traits = {
+        "tokens": tokens,
+        "hidden_size": hidden_size,
+        "num_experts": router_weight.shape[0],
+        "latent_size": routed_weight.shape[0],
+        "inputs_contiguous": hidden_states.is_contiguous(),
+        "weights_packed": packed_projection_weight_view(*weights) is not None,
+    }
+    try:
+        kernel = select_kernel("moe", "latent_route_input", signature, traits=traits)
+    except NoKernelFoundError:
+        return None
+    spec = KernelRegistry.get().get_by_name(kernel.name)
+    assert spec is not None
+    if spec.priority == Priority.REFERENCE:
+        return None
+    ShapeCapture.get().record(
+        "moe", "latent_route_input", kernel.name, hidden_states.dtype, traits
+    )
+    with kernel_scope(
+        "moe",
+        "latent_route_input",
+        hidden_states.dtype,
+        kernel_name=kernel.name,
+        **traits,
+    ):
+        return kernel(
+            hidden_states=hidden_states,
+            router_weight=router_weight,
+            routed_weight=routed_weight,
+        )
 
 
 # ===-----------------------------------------------------------------------===#
