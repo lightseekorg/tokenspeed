@@ -309,7 +309,9 @@ def _markov_walk(logits, anchors, table, projection, bounds, workspace, reduce, 
     steps, rows, _ = logits.shape
     previous = anchors
     for step in range(steps):
-        keys = torch.empty((len(bounds) - 1, rows), dtype=torch.int64, device=logits.device)
+        keys = torch.empty(
+            (len(bounds) - 1, rows), dtype=torch.int64, device=logits.device
+        )
         for shard, (start, end) in enumerate(zip(bounds, bounds[1:])):
             draft_markov_shard_keys(
                 logits[step, :, start:end],
@@ -398,7 +400,9 @@ def test_markov_keys_keep_the_greedy_rules(device):
             reduce,
             tokens,
         )
-        assert torch.equal(tokens[:, 1], _greedy_tokens(logits, torch.zeros_like(logits)))
+        assert torch.equal(
+            tokens[:, 1], _greedy_tokens(logits, torch.zeros_like(logits))
+        )
 
 
 def test_markov_step_keys_may_overwrite_the_previous_keys(device):

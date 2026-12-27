@@ -111,7 +111,8 @@ def _previous_tokens(prev_ptr, prev_stride, rows, row_ok, SHARDS: gl.constexpr):
         best = gl.load(prev_ptr + rows, mask=row_ok, other=0)
         for shard in gl.static_range(1, SHARDS):
             best = gl.maximum(
-                best, gl.load(prev_ptr + shard * prev_stride + rows, mask=row_ok, other=0)
+                best,
+                gl.load(prev_ptr + shard * prev_stride + rows, mask=row_ok, other=0),
             )
         token = _INT32_MAX - (best & _LOW32).to(gl.int32)
         token = gl.where(token == _INT32_MAX, 0, token)
