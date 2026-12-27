@@ -304,6 +304,10 @@ def test_glm54_aime26_samples_each_problem_twice_and_retries_a_low_score():
     assert flag_value(eval_tokens, "--timeout") == flag_value(
         server_tokens, "--request-timeout-secs"
     )
+    # One monokernel launch serves 16 rows; a larger batch takes the regular kernels.
+    assert "--decode-monokernel" in server_tokens
+    rows_per_request = int(flag_value(server_tokens, "--speculative-num-draft-tokens"))
+    assert int(flag_value(eval_tokens, "--eval-batch-size")) * rows_per_request == 16
     # EvalScope reports the share of right answers with four decimals.
     answers = 30 * int(flag_value(eval_tokens, "--repeats"))
     assert round(51 / answers, 4) < task["score_threshold"] <= round(52 / answers, 4)
