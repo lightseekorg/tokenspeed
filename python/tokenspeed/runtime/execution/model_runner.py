@@ -238,7 +238,13 @@ class ModelRunner:
         set_global_expert_location_metadata(self.expert_placement)
         try:
             self.load_model()
-            if server_args.enable_eplb and self.expert_placement is not None:
+            if (
+                server_args.enable_eplb
+                and self.expert_placement is not None
+                and not (
+                    self.is_draft_worker and server_args.eplb_balance_draft is False
+                )
+            ):
                 with self.memory_saver_adapter.named_region("runtime_states"):
                     self.expert_location_updater = build_expert_location_updater(
                         self.model, model_config, server_args

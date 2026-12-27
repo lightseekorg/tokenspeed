@@ -1836,7 +1836,11 @@ def _warmup_expert_placements(
     if target is None or target.physical_load is None:
         return ()
     draft = executor.draft_model_runner
-    if draft is not None and draft.expert_placement is not None:
+    if (
+        draft is not None
+        and draft.expert_placement is not None
+        and draft.expert_placement.physical_load is not None
+    ):
         return target, draft.expert_placement
     return (target,)
 

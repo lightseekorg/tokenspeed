@@ -145,6 +145,10 @@ def expert_placement_requested(server_args) -> bool:
     """
     return (
         server_args.ep_num_redundant_experts > 0
+        or (
+            server_args.draft_ep_num_redundant_experts is not None
+            and server_args.draft_ep_num_redundant_experts > 0
+        )
         or server_args.init_expert_location != "trivial"
         or server_args.expert_distribution_recorder_mode is not None
         or server_args.enable_eplb
@@ -695,6 +699,7 @@ class ServerArgs:
     ep_size: int = 1
     init_expert_location: str = "trivial"
     ep_num_redundant_experts: int = 0
+    draft_ep_num_redundant_experts: int | None = None
     ep_dispatch_algorithm: (
         Literal[
             "static",
@@ -1550,7 +1555,13 @@ class ServerArgs:
         if self.served_model_name is None:
             self.served_model_name = self.model
 
-        if self.ep_num_redundant_experts > 0 and self.ep_dispatch_algorithm is None:
+        if (
+            self.ep_num_redundant_experts > 0
+            or (
+                self.draft_ep_num_redundant_experts is not None
+                and self.draft_ep_num_redundant_experts > 0
+            )
+        ) and self.ep_dispatch_algorithm is None:
             self.ep_dispatch_algorithm = "static"
 
         if self.seed is None:
@@ -4029,6 +4040,22 @@ class ServerArgs:
                 f"layers run with ep_size={self.mapping.moe.ep_size}; enable "
                 "expert parallelism (--ep-size > 1) or drop the redundant experts."
             )
+        if self.draft_ep_num_redundant_experts is not None:
+            if self.draft_ep_num_redundant_experts < 0:
+                raise ValueError(
+                    "--draft-ep-num-redundant-experts must be non-negative"
+                )
+            if (
+                self.draft_ep_num_redundant_experts > 0
+                and self.mapping.moe.ep_size <= 1
+            ):
+                raise ValueError(
+                    "--draft-ep-num-redundant-experts "
+                    f"{self.draft_ep_num_redundant_experts} replicates draft "
+                    "experts across expert-parallel ranks, but the MoE layers "
+                    f"run with ep_size={self.mapping.moe.ep_size}; enable "
+                    "expert parallelism (--ep-size > 1) or drop the redundant experts."
+                )
         if expert_placement_requested(self):
             if self.ep_dispatch_algorithm is None:
                 raise ValueError(
@@ -5569,6 +5596,14 @@ class ServerArgs:
             default=ServerArgs.ep_num_redundant_experts,
             help="Add this many physical expert slots per MoE layer for replicas "
             "of hot experts; the total must divide over the EP size.",
+        )
+        parser.add_argument(
+            "--draft-ep-num-redundant-experts",
+            type=int,
+            default=ServerArgs.draft_ep_num_redundant_experts,
+            help="Override --ep-num-redundant-experts for the draft model's MoE "
+            "layers when target and draft expert counts have different "
+            "remainders modulo ep_size.",
         )
         parser.add_argument(
             "--ep-dispatch-algorithm",
