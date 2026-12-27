@@ -1300,10 +1300,6 @@ class KdaAttnBackend(CapacityPrefillBackend):
         if query_start_loc.dtype != torch.int64:
             raise RuntimeError("KDA prefill requires metadata-built int64 boundaries")
         if state_checkpoints is not None and not self._scan_stores_checkpoints:
-            if g_kda is None:
-                g_kda = self._kda_gate(None, f_a_out, f_b_weight)[
-                    :num_real_tokens
-                ].view(1, num_real_tokens, num_value_heads, head_k_dim)
             state_checkpoints.states.index_copy_(
                 0,
                 self.forward_metadata.scan_checkpoint_rows,
@@ -1311,6 +1307,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
                     (query, key, value, g_kda, beta_kda),
                     recurrent_state,
                     cu_seqlens_cpu,
+                    gate_projection=gate_projection,
                     A_log=A_log,
                     dt_bias=dt_bias,
                     lower_bound=lower_bound,
@@ -1356,6 +1353,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         recurrent_state: torch.Tensor,
         cu_seqlens_cpu: torch.Tensor,
         *,
+        gate_projection: KdaPrefillGateProjection | None,
         A_log: torch.Tensor,
         dt_bias: torch.Tensor,
         lower_bound: float | None,
@@ -1367,9 +1365,13 @@ class KdaAttnBackend(CapacityPrefillBackend):
         ending at the checkpoint would leave in the live slot.
 
         Args:
-            inputs: Packed ``(query, key, value, gate, beta)`` of the forward.
+            inputs: Packed ``(query, key, value, gate, beta)`` of the forward;
+                ``gate`` is None when the forward's scan projects it.
             recurrent_state: The forward's per-row input states.
             cu_seqlens_cpu: Host int64 boundaries of the forward's rows.
+            gate_projection: The forward's gate projection, or None. This
+                scan projects the gate from the same low-rank rows, as a
+                forward ending at the checkpoint would.
             A_log: FP32 gate parameter.
             dt_bias: FP32 gate bias.
             lower_bound: KDA decay clamp.
@@ -1388,8 +1390,19 @@ class KdaAttnBackend(CapacityPrefillBackend):
             tensor.pin_memory().to(recurrent_state.device, non_blocking=True)
             for tensor in (checkpoints.rows, prefix_cu_seqlens_cpu)
         )
+        query, key, value, gate, beta = inputs
+        span_gate_projection = (
+            None
+            if gate_projection is None
+            else KdaPrefillGateProjection(
+                _pack_token_spans(gate_projection.f_a[None], spans)[0],
+                gate_projection.f_b,
+            )
+        )
         result = kda_paged_prefill(
-            *(_pack_token_spans(tensor, spans) for tensor in inputs),
+            *(_pack_token_spans(tensor, spans) for tensor in (query, key, value)),
+            None if gate is None else _pack_token_spans(gate, spans),
+            _pack_token_spans(beta, spans),
             A_log,
             dt_bias,
             initial_state=recurrent_state[rows],
@@ -1401,6 +1414,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
             lower_bound=lower_bound,
             solution=None if self.kda_backend == "auto" else self.kda_backend,
             recurrent_layout=self.kda_recurrent_layout,
+            gate_projection=span_gate_projection,
         )
         return result.final_state
 

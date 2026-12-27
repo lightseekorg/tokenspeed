@@ -1656,6 +1656,11 @@ def launch_gluon_kda_paged_prefill_gfx950(
                 "gate projection needs [T, R] f_a rows with unit column stride "
                 "and a contiguous [H*K, R] f_b in the inputs' dtype, R 64 or 128"
             )
+        # A chunk's f_a rows are buffer loads at 32-bit byte offsets from its
+        # first row; compact rows spaced too far apart for them.
+        last_offset = (_CHUNK_SIZE - 1) * f_a.stride(0) + gate_rank
+        if last_offset * f_a.element_size() >= 2**31:
+            f_a = f_a.contiguous()
         g_raw = f_a
         gate_args = (f_a, f_b, f_a.stride(0))
         # Rows the compiler can prove 16-byte aligned (a stride specialized as

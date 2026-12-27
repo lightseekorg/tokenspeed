@@ -380,6 +380,57 @@ def test_kda_prefill_projects_the_gate(
         )
 
 
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 projects the prefill gate")
+def test_kda_prefill_projects_the_gate_from_rows_past_32_bit_offsets() -> None:
+    """f_a rows 17.8M elements apart put a chunk's last row past 2**31 bytes
+    from its first; the scan reads them as it reads contiguous rows."""
+    torch.manual_seed(59)
+    heads, dim, rank, tokens = 2, 128, 64, 64
+    stride = 2**24 + 2**20
+    assert (tokens - 1) * stride * 2 >= 2**31
+    q = torch.randn(1, tokens, heads, dim, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    near = torch.randn(tokens, rank, device="cuda", dtype=torch.bfloat16)
+    storage = torch.empty(
+        (tokens - 1) * stride + rank, device="cuda", dtype=torch.bfloat16
+    )
+    far = storage.as_strided((tokens, rank), (stride, 1))
+    far.copy_(near)
+    f_b = torch.randn(heads * dim, rank, device="cuda", dtype=torch.bfloat16) * (
+        rank**-0.5
+    )
+    beta = torch.randn(1, tokens, heads, device="cuda", dtype=torch.bfloat16)
+    a_log = torch.randn(heads, device="cuda", dtype=torch.float32) * 0.1 - 2.0
+    dt_bias = torch.randn(heads, dim, device="cuda", dtype=torch.float32)
+    initial_state = torch.randn(1, heads, dim, dim, device="cuda")
+    cu_seqlens_cpu = torch.tensor([0, tokens], dtype=torch.int64)
+
+    def prefill(f_a):
+        return kda_paged_prefill(
+            q,
+            k,
+            v,
+            None,
+            beta,
+            a_log,
+            dt_bias,
+            initial_state=initial_state,
+            cu_seqlens=cu_seqlens_cpu.cuda(),
+            cu_seqlens_cpu=cu_seqlens_cpu,
+            capacity=None,
+            plan=None,
+            plan_layer=0,
+            gate_projection=KdaPrefillGateProjection(f_a, f_b),
+        )
+
+    expected = prefill(near)
+    actual = prefill(far)
+    assert torch.equal(actual.out, expected.out)
+    assert torch.equal(actual.final_state, expected.final_state)
+    del storage
+
+
 _KERNELS = [
     getattr(_prefill, f"gluon_kda_paged_prefill_{stage}_{_ARCH}")
     for stage in ("prepare", "state_walk", "group_summary", "chain_groups")
