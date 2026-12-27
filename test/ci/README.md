@@ -239,6 +239,10 @@ score miss. Use it for infrastructure flakes (CUDA launch failure, NVLink
 barrier timeout, GPU memory-access fault) where a clean second attempt is
 cheap relative to a red PR.
 
+`eval.command` can be a list. The evals then run one after the other on the same
+server. `score_threshold` applies to the mean of their scores, and the optional
+`score_threshold_each` is the lowest score that each of them may have.
+
 The AMD Kimi-K2.5 AIME25, NVIDIA Kimi-K2.5 EAGLE3 AIME25, and B200 GLM-5.2
 AIME26 gates write EvalScope results under
 `.ci-artifacts/published/evalscope-results`. Their CI artifact upload runs on

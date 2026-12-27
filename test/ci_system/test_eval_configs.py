@@ -19,6 +19,7 @@
 # SOFTWARE.
 
 import json
+import re
 import shlex
 from collections import Counter
 from pathlib import Path
@@ -61,6 +62,7 @@ GPQA_DATASET_SOURCE_PRELUDE = (
     f"GPQA_DATASET_ARGS='{GPQA_HUGGINGFACE_DATASET_ARGS}'; "
     "fi;"
 )
+EVAL_VARIANT_FLAGS = re.compile(r"--(?:eval-batch-size|seed) \d+")
 DATASETS = {
     "aime25": {
         "count": 8,
@@ -142,7 +144,13 @@ def test_evalscope_configs_use_expected_dataset_sources():
 
     for path in sorted(EVAL_CONFIG_DIR.glob("*.yaml")):
         task = yaml.safe_load(path.read_text(encoding="utf-8"))
-        command = task.get("eval", {}).get("command", "")
+        commands = task.get("eval", {}).get("command", "")
+        if isinstance(commands, list):
+            # The evals of one task differ only in the batch size and the seed.
+            assert len({EVAL_VARIANT_FLAGS.sub("", item) for item in commands}) == 1
+            command = commands[0]
+        else:
+            command = commands
         if "evalscope eval" not in command:
             continue
 
@@ -284,11 +292,11 @@ def test_muse_spark_aime26_uses_validated_mxfp4_configuration(tp_size, ep_size):
     assert task["score_threshold"] == 0.91
 
 
-def test_glm54_aime26_samples_each_problem_twice_and_retries_a_low_score():
+def test_glm54_aime26_covers_the_monokernel_and_the_regular_kernels():
     path = EVAL_CONFIG_DIR / "glm-5.4-mxfp8-mtp-evalscope-aime26-amd.yaml"
     task = yaml.safe_load(path.read_text(encoding="utf-8"))
     server_tokens = shlex.split(task["server"]["command"])
-    eval_tokens = shlex.split(task["eval"]["command"])
+    eval_tokens = shlex.split(task["eval"]["command"][0])
     generation_config = json.loads(flag_value(eval_tokens, "--generation-config"))
 
     assert task["triggers"] == ["manual"]
@@ -307,10 +315,13 @@ def test_glm54_aime26_samples_each_problem_twice_and_retries_a_low_score():
     # One monokernel launch serves 16 rows; a larger batch takes the regular kernels.
     assert "--decode-monokernel" in server_tokens
     rows_per_request = int(flag_value(server_tokens, "--speculative-num-draft-tokens"))
+    regular_tokens = shlex.split(task["eval"]["command"][1])
     assert int(flag_value(eval_tokens, "--eval-batch-size")) * rows_per_request == 16
-    # EvalScope reports the share of right answers with four decimals.
-    answers = 30 * int(flag_value(eval_tokens, "--repeats"))
-    assert round(51 / answers, 4) < task["score_threshold"] <= round(52 / answers, 4)
+    assert int(flag_value(regular_tokens, "--eval-batch-size")) * rows_per_request > 16
+    assert flag_value(eval_tokens, "--seed") != flag_value(regular_tokens, "--seed")
+    # 52 of 60 answers in total, 24 of 30 in each eval.
+    assert 51 / 60 < task["score_threshold"] <= 52 / 60
+    assert 23 / 30 < task["score_threshold_each"] <= 24 / 30
 
 
 def test_qwen38_flash_next_runs_gsm8k_with_kvstore_enabled():

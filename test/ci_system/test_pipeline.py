@@ -1336,6 +1336,31 @@ def test_check_eval_score_threshold_skips_runner_without_mapping_entry():
     )
 
 
+@pytest.mark.parametrize(
+    "scores,passed",
+    [
+        ((0.8, 0.9333), True),
+        ((0.9, 0.8), False),
+        ((0.7667, 1.0), False),
+        ((1.0, 0.7667), False),
+    ],
+)
+def test_check_eval_score_threshold_limits_the_mean_and_each_eval(scores, passed):
+    task = {"score_threshold": 0.86, "score_threshold_each": 0.8}
+    results = [r for score in scores for r in _eval_command_results(score)]
+    check = check_eval_score_threshold(task, results, ["eval"], "amd-mi350-8gpu")
+    assert check["score"] == pytest.approx(sum(scores) / 2)
+    assert check["passed"] is passed
+
+
+def test_check_eval_score_threshold_needs_a_score_from_each_eval():
+    results = [*_eval_command_results(0.9), {"stage": "eval"}]
+    with pytest.raises(ValueError, match="no score was found"):
+        check_eval_score_threshold(
+            {"score_threshold": 0.86}, results, ["eval"], "amd-mi350-8gpu"
+        )
+
+
 def test_check_eval_score_threshold_still_supports_scalar():
     task = {"score_threshold": 0.7}
     check = check_eval_score_threshold(

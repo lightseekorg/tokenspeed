@@ -1472,21 +1472,27 @@ def check_eval_score_threshold(
         return None
 
     scores = []
-    for result in command_results:
-        if result.get("stage") != "eval":
-            continue
+    eval_results = [r for r in command_results if r.get("stage") == "eval"]
+    for result in eval_results:
         for key in ("evalscope_score", "inspect_score"):
             if key in result:
                 scores.append(float(result[key]))
                 break
-    if not scores:
+    if not scores or len(scores) != len(eval_results):
         print("[eval-score] no eval score found in command output", flush=True)
         raise ValueError("eval.score_threshold is configured but no score was found")
 
-    score = scores[-1]
+    # Several eval commands count alike: the threshold applies to their mean, and
+    # score_threshold_each to every one of them.
+    score = sum(scores) / len(scores)
     min_score, max_score = parse_eval_score_threshold(threshold)
     passed = score >= min_score and (max_score is None or score <= max_score)
     threshold_text = format_eval_score_threshold(min_score, max_score)
+    min_each = task.get("score_threshold_each")
+    if min_each is not None:
+        passed = passed and min(scores) >= min_each
+        each = ", ".join(f"{item:g}" for item in scores)
+        threshold_text += f", each of {each} >= {min_each:g}"
     status = "passed" if passed else "failed"
     print(
         f"[eval-score] score={score:g}, threshold={threshold_text}, status={status}",
@@ -1988,7 +1994,11 @@ def get_stage_commands(task: Dict[str, Any]) -> List[tuple[str, Any]]:
                 raise ValueError(f"{task_type}.install must be a string list")
             stages.append((f"{task_type}.install", section_install))
         if section.get("command"):
-            stages.append((task_type, [section["command"]]))
+            command = section["command"]
+            if task_type == "eval" and isinstance(command, list):
+                stages.append((task_type, command))
+            else:
+                stages.append((task_type, [command]))
         return stages
 
     raise ValueError(f"unsupported task type: {task_type}")
