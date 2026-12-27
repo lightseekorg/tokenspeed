@@ -323,12 +323,31 @@ def iris_muse_moetail_reduce(
 
 
 @gluon.jit
+def _head_sum_squares(stream):
+    # Mirror the [8 contiguous columns, 64 lanes, 4 waves] Triton layout.
+    # Group the 16 physical waves into four identical copies of the reduction.
+    L: gl.constexpr = gl.DistributedLinearLayout(
+        reg_bases=[[1], [2], [4], [2048], [4096]],
+        lane_bases=[[8], [16], [32], [64], [128], [256]],
+        warp_bases=[[512], [1024], [0], [0]],
+        block_bases=[],
+        shape=[8192],
+    )
+    vals = gl.convert_layout(stream, L)
+    return gl.sum(vals * vals, 0)
+
+
+@gluon.jit
 def iris_muse_moetail_publish(
     values,
     operands,
     row,
     out_stream_ptr,
     pre_bf16_ptr,
+    owned_ptr,
+    RANK: gl.constexpr,
+    LOCAL_WIDTH: gl.constexpr,
+    HEAD: gl.constexpr,
     WIDTH: gl.constexpr,
     POST_EPS: gl.constexpr,
     POST_WEIGHT_OFFSET: gl.constexpr,
@@ -355,8 +374,20 @@ def iris_muse_moetail_publish(
     gl.amd.cdna4.buffer_store(
         stream, out_stream_ptr + row * WIDTH, columns, cache=OUT_CACHE
     )
+    if owned_ptr is not None:
+        # Keep full rows for any tap while handing the rank its contiguous slice.
+        local = columns - RANK * LOCAL_WIDTH
+        gl.store(
+            owned_ptr + row * LOCAL_WIDTH + local,
+            stream,
+            mask=(local >= 0) & (local < LOCAL_WIDTH),
+        )
     if HAS_PRE:
-        pre = stream * gl.rsqrt(gl.sum(stream * stream, 0) / WIDTH + PRE_EPS)
+        if HEAD:
+            ss = _head_sum_squares(stream)
+        else:
+            ss = gl.sum(stream * stream, 0)
+        pre = stream * gl.rsqrt(ss / WIDTH + PRE_EPS)
         pre *= (
             (pre_weight.to(gl.float32) + PRE_WEIGHT_OFFSET)
             .to(gl.bfloat16)
@@ -415,7 +446,13 @@ def _iris_muse_moetail_row(
     pre_weight_ptr,
     out_stream_ptr,
     pre_bf16_ptr,
+    owned_ptr,
+    lens_ptr,
+    row_lens_ptr,
+    chain,
     row,
+    RANK: gl.constexpr,
+    HEAD: gl.constexpr,
     WORLD_SIZE: gl.constexpr,
     LOCAL_WIDTH: gl.constexpr,
     MAX_ELEMENTS: gl.constexpr,
@@ -432,12 +469,16 @@ def _iris_muse_moetail_row(
         stream_ptr, alpha_ptr, beta_ptr, post_weight_ptr, pre_weight_ptr, row, WIDTH,
         HAS_PRE, NUM_WARPS
     )  # fmt: skip
+    if lens_ptr is not None:
+        end = gl.load(lens_ptr + row // chain)
+        gl.store(row_lens_ptr + row, end - chain + row % chain + 1)
     stages = iris_muse_moetail_row_stages(epochs, row, LOCAL_WIDTH)
     values = iris_muse_moetail_reduce(
         region, stages, row, WORLD_SIZE, LOCAL_WIDTH, MAX_ELEMENTS, NUM_WARPS, ".cv"
     )  # fmt: skip
     iris_muse_moetail_publish(
-        values, operands, row, out_stream_ptr, pre_bf16_ptr, WIDTH, POST_EPS,
+        values, operands, row, out_stream_ptr, pre_bf16_ptr, owned_ptr,
+        RANK, LOCAL_WIDTH, HEAD, WIDTH, POST_EPS,
         POST_WEIGHT_OFFSET, PRE_EPS, PRE_WEIGHT_OFFSET, HAS_PRE, NUM_WARPS, ""
     )  # fmt: skip
     iris_muse_moetail_release(
@@ -446,7 +487,7 @@ def _iris_muse_moetail_row(
     )  # fmt: skip
 
 
-@gluon.jit(do_not_specialize=("M",))
+@gluon.jit(do_not_specialize=("M", "chain"))
 def iris_fused_gemv_lamport_allgather_muse_moetail(
     x_ptr,
     weight_ptr,
@@ -475,6 +516,11 @@ def iris_fused_gemv_lamport_allgather_muse_moetail(
     PRE_WEIGHT_OFFSET: gl.constexpr,
     HAS_PRE: gl.constexpr,
     PEER_SIGNAL_STORE_CACHE: gl.constexpr,
+    step_ptr=None,
+    owned_ptr=None,
+    lens_ptr=None,
+    row_lens_ptr=None,
+    chain=None,
 ):
     """Project, gather and normalize M decode rows of Muse's post-expert tail.
 
@@ -502,12 +548,18 @@ def iris_fused_gemv_lamport_allgather_muse_moetail(
     gl.static_assert(LOCAL_WIDTH % 512 == 0)
     gl.static_assert(MAX_ELEMENTS % 512 == 0 and BLOCK_M * LOCAL_WIDTH <= MAX_ELEMENTS)
     program = gl.program_id(0)
+    if step_ptr is not None:
+        # The preceding launches have returned. This collective uses its own
+        # epochs, so no other CTA in this launch reads the monokernel step.
+        if program == 0:
+            gl.store(step_ptr, gl.load(step_ptr) + 1)
     # The reducers are the last programs so every sender dispatches before
     # any of them spins.
     if program >= LOCAL_WIDTH // OUTPUTS:
         _iris_muse_moetail_row(
             region, epochs, stream_ptr, post_weight_ptr, alpha_ptr, beta_ptr,
-            pre_weight_ptr, out_stream_ptr, pre_bf16_ptr, program - LOCAL_WIDTH // OUTPUTS,
+            pre_weight_ptr, out_stream_ptr, pre_bf16_ptr, owned_ptr, lens_ptr, row_lens_ptr,
+            chain, program - LOCAL_WIDTH // OUTPUTS, RANK, step_ptr is not None,
             WORLD_SIZE, LOCAL_WIDTH, MAX_ELEMENTS, POST_EPS, POST_WEIGHT_OFFSET, PRE_EPS,
             PRE_WEIGHT_OFFSET, HAS_PRE, NUM_WARPS
         )  # fmt: skip
@@ -527,7 +579,7 @@ def iris_fused_gemv_lamport_allgather_muse_moetail(
         )  # fmt: skip
 
 
-@gluon.jit(do_not_specialize=("M",))
+@gluon.jit(do_not_specialize=("M", "chain"))
 def iris_columns_lamport_allgather_muse_moetail(
     y_ptr,
     region,
@@ -553,6 +605,11 @@ def iris_columns_lamport_allgather_muse_moetail(
     PRE_WEIGHT_OFFSET: gl.constexpr,
     HAS_PRE: gl.constexpr,
     PEER_SIGNAL_STORE_CACHE: gl.constexpr,
+    step_ptr=None,
+    owned_ptr=None,
+    lens_ptr=None,
+    row_lens_ptr=None,
+    chain=None,
 ):
     """Gather and normalize M decode rows from this rank's projected columns.
 
@@ -569,10 +626,16 @@ def iris_columns_lamport_allgather_muse_moetail(
     gl.static_assert(LOCAL_WIDTH % 512 == 0)
     gl.static_assert(MAX_ELEMENTS % 512 == 0 and BLOCK_M * LOCAL_WIDTH <= MAX_ELEMENTS)
     program = gl.program_id(0)
+    if step_ptr is not None:
+        # The preceding launches have returned. This collective uses its own
+        # epochs, so no other CTA in this launch reads the monokernel step.
+        if program == 0:
+            gl.store(step_ptr, gl.load(step_ptr) + 1)
     if program >= LOCAL_WIDTH // OUTPUTS:
         _iris_muse_moetail_row(
             region, epochs, stream_ptr, post_weight_ptr, alpha_ptr, beta_ptr,
-            pre_weight_ptr, out_stream_ptr, pre_bf16_ptr, program - LOCAL_WIDTH // OUTPUTS,
+            pre_weight_ptr, out_stream_ptr, pre_bf16_ptr, owned_ptr, lens_ptr, row_lens_ptr,
+            chain, program - LOCAL_WIDTH // OUTPUTS, RANK, step_ptr is not None,
             WORLD_SIZE, LOCAL_WIDTH, MAX_ELEMENTS, POST_EPS, POST_WEIGHT_OFFSET, PRE_EPS,
             PRE_WEIGHT_OFFSET, HAS_PRE, NUM_WARPS
         )  # fmt: skip

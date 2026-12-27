@@ -350,6 +350,11 @@ def _rows_gemv(rows):
 
 
 _MOETAIL = dict(
+    step_ptr=None,
+    owned_ptr=None,
+    lens_ptr=None,
+    row_lens_ptr=None,
+    chain=None,
     RANK=5,
     WORLD_SIZE=8,
     MAX_ELEMENTS=43 * 4096,

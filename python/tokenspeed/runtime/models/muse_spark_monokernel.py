@@ -640,6 +640,31 @@ class MuseSparkMonokernelState(MonokernelState):
         concatenated captures."""
         return self.taps[:rows].view(rows, -1)
 
+    @staticmethod
+    def entry_buffers(
+        stream: torch.Tensor, ends: torch.Tensor, requests: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int] | None:
+        """Outputs for the preceding Iris boundary, with the request end lengths.
+
+        A launch normally gathers its own residual slice and expands the
+        chain lengths. If the metadata layout differs, keep that fallback.
+        """
+        rows = stream.shape[0]
+        if (
+            ends.ndim != 1
+            or ends.numel() < requests
+            or ends.dtype != torch.int32
+            or ends.device != stream.device
+            or not ends.is_contiguous()
+        ):
+            return None
+        return (
+            stream.new_empty((rows, OWNED)),
+            ends[:requests],
+            ends.new_empty(rows),
+            rows // requests,
+        )
+
     def row_lengths(
         self, group_id: int, seq_lens: torch.Tensor, requests: int, chain: int
     ) -> torch.Tensor:

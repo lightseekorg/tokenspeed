@@ -698,6 +698,32 @@ class _StepState(MonokernelState):
         return self.taps[:rows]
 
 
+def test_final_capture_keeps_the_residual_when_the_boundary_returns_the_head_input():
+    model, sink, ctx = _tapping_model([2])
+    state = _StepState(stores_taps=False, taps=None)
+    model.monokernel_state = state
+    hidden = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    head = torch.full_like(hidden, 7.0, dtype=torch.bfloat16)
+
+    def finish(layer, inputs, result):
+        state.launched = True
+        state.step[:1].add_(1)
+        state.lm_head_input = head
+
+    with model.layers[-1].register_forward_hook(finish):
+        out, _ = model.forward(torch.tensor([0, 1]), torch.tensor([0, 1]), ctx, hidden)
+    assert torch.equal(out, head) and state.step.tolist() == [1, 0]
+    torch.testing.assert_close(sink.captures[0][1], hidden + 6.0, rtol=0, atol=0)
+    # An ordinary next forward must normalize the new stream again.
+    out, _ = model.forward(
+        torch.tensor([0, 1]), torch.tensor([0, 1]), ctx, hidden + 2.0
+    )
+    assert torch.equal(out, -(hidden + 8.0).bfloat16()) and state.step.tolist() == [
+        1,
+        0,
+    ]
+
+
 def test_a_monokernel_step_brackets_the_layers_and_keeps_the_regular_capture() -> None:
     # With a capture sink, the launches do not store the taps: the model
     # captures the rows the layer before the tap returned, as without

@@ -190,6 +190,23 @@ def test_a_tap_after_a_regular_layer_leaves_every_tap_to_the_capture() -> None:
     assert hands_whole_rows(16, set(fused), frozenset(taps), False)
 
 
+def test_first_launch_receives_only_the_current_request_lengths():
+    ends = torch.tensor([101, 400000, 99999], dtype=torch.int32)
+    stream = torch.zeros((16, HIDDEN), dtype=torch.float32)
+    owned, source, lengths, chain = MuseSparkMonokernelState.entry_buffers(
+        stream, ends, 2
+    )
+    assert owned.shape == (16, HIDDEN // 8) and owned.dtype == stream.dtype
+    assert lengths.shape == (16,) and lengths.dtype == ends.dtype and chain == 8
+    ends[1] += 1
+    assert source.tolist() == [101, 400001]
+    assert (
+        MuseSparkMonokernelState.entry_buffers(stream, ends.to(torch.int64), 2) is None
+    )
+    assert MuseSparkMonokernelState.entry_buffers(stream, ends[::2], 2) is None
+    assert MuseSparkMonokernelState.entry_buffers(stream, ends[:1], 2) is None
+
+
 def test_a_verify_step_gives_each_row_its_token_length() -> None:
     """Verify metadata holds each request's length after the step; row t of
     a request's rows is its token at position seq - chain + t."""

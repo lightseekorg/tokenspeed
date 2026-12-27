@@ -2137,6 +2137,11 @@ def test_moetail_lamport_codegen(block_m):
         fn,
         types,
         {
+            "step_ptr": None,
+            "owned_ptr": None,
+            "lens_ptr": None,
+            "row_lens_ptr": None,
+            "chain": None,
             "RANK": 5,
             "WORLD_SIZE": 8,
             "K": 4096,
@@ -3230,6 +3235,8 @@ def _muse_moetail_worker(rank, world_size, device):
                     1.0,
                     1e-6,
                     1.0,
+                    step=None,
+                    entry=None,
                 )
             )
         return outputs
@@ -3270,10 +3277,85 @@ def _muse_moetail_worker(rank, world_size, device):
             check(rows, outputs[rows])
     torch.cuda.synchronize()
     dist.barrier()
+    if world_size == 8:
+        _check_muse_monokernel_boundaries(
+            state, rank, weights, streams, xs, post, alpha, beta, pres[0]
+        )
+        torch.cuda.synchronize()
+        dist.barrier()
     assert bool((reduction.lamport_region.view(torch.int32) == -(2**31)).all())
     epochs = [torch.empty_like(reduction.lamport_epochs) for _ in range(world_size)]
     dist.all_gather(epochs, reduction.lamport_epochs)
     assert all(torch.equal(e, reduction.lamport_epochs) for e in epochs)
+
+
+def _check_muse_monokernel_boundaries(
+    state, rank, weights, streams, xs, post, alpha, beta, gain
+):
+    """Compare both graph handoffs with the original individual operations."""
+    from tokenspeed_kernel.ops.communication._iris.muse_spark.moetail import (
+        iris_columns_lamport_allgather_muse_moetail,
+        iris_fused_gemv_lamport_allgather_muse_moetail,
+    )
+    from tokenspeed_kernel.ops.layernorm import affine_rmsnorm
+    from utils import assert_no_triton_compile
+
+    device = post.device
+    counter = torch.tensor([17, 2718], dtype=torch.int32, device=device)
+    ends = torch.tensor([96000, 380000], dtype=torch.int32, device=device)
+
+    def run(rows, requests):
+        args = (xs[rows][0], weights[0], streams[rows][0], post, alpha, beta)
+        owned = torch.empty(rows, 1024, dtype=torch.float32, device=device)
+        lengths = ends.new_empty(rows)
+        entry = (owned, ends[:requests], lengths, rows // requests)
+        regular, next_input = state.gemv_all_gather_boundary(
+            *args, gain, 1e-8, 1.0, 1e-5, 1.0, step=None, entry=None
+        )
+        first, actual_input = state.gemv_all_gather_boundary(
+            *args, gain, 1e-8, 1.0, 1e-5, 1.0, step=None, entry=entry
+        )
+        last, head = state.gemv_all_gather_boundary(
+            *args, gain, 1e-8, 1.0, 1e-5, 0.0, step=counter, entry=None
+        )
+        return regular, next_input, first, actual_input, last, head, owned, lengths
+
+    def check(rows, requests, result, expected_step):
+        regular, next_input, first, actual_input, last, head, owned, lengths = result
+        expected = affine_rmsnorm(regular, gain, 1e-5, 0.0, torch.bfloat16)
+        assert torch.equal(expected.view(torch.int16), head.view(torch.int16))
+        assert torch.equal(first.view(torch.int32), regular.view(torch.int32))
+        assert torch.equal(last.view(torch.int32), regular.view(torch.int32))
+        assert torch.equal(actual_input.view(torch.int16), next_input.view(torch.int16))
+        assert torch.equal(owned, regular[:, rank * 1024 : (rank + 1) * 1024])
+        chain = rows // requests
+        offsets = torch.arange(1 - chain, 1, device=device, dtype=torch.int32)
+        assert torch.equal(
+            lengths.view(requests, chain), ends[:requests, None] + offsets
+        )
+        assert counter.tolist() == [expected_step, 2718]
+
+    n = 17
+    for rows in (8, 16):
+        n += 1
+        check(rows, 2, run(rows, 2), n)
+    with assert_no_triton_compile(
+        iris_fused_gemv_lamport_allgather_muse_moetail,
+        iris_columns_lamport_allgather_muse_moetail,
+    ):
+        n += 1
+        check(8, 1, run(8, 1), n)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        results = [run(8, 1), run(16, 2)]
+    for phase in range(12):
+        ends.add_(phase + 1)
+        for rows in (8, 16):
+            streams[rows][0].mul_(-1.125).add_(phase * 0.125)
+        graph.replay()
+        n += 2
+        for requests, result in enumerate(results, 1):
+            check(8 * requests, requests, result, n)
 
 
 def _muse_sliding_attention_tail_worker(rank, world_size, device, first_epoch):
@@ -3586,6 +3668,8 @@ def _muse_decode_step_lamport_worker(rank, world_size, device):
                         1.0,
                         1e-6,
                         1.0,
+                        step=None,
+                        entry=None,
                     )
                 outputs.append((boundary, packed, scales, routed, raw, tail))
             return outputs
