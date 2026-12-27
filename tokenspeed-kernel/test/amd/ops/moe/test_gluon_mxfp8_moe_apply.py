@@ -539,7 +539,7 @@ def test_gfx950_timed_bank_kernels_keep_the_bits(monkeypatch, routing):
     # Every decode row count and one on each side, both sides of the prefill
     # switches, and chunks with and without a partial tail.
     chunks = (2047, 2048, 2049, 2560, 4095, 4096, 4097, 5376, 7192, 8192)
-    for rows in (*range(31, 258), *chunks):
+    for rows in (*range(3, 258), *chunks):
         x = torch.randn((rows, 6144), generator=generator, device="cuda").bfloat16()
         weights, ids = _routing(rows, 256, 8, "cuda", generator)
         if routing == "one-expert":
