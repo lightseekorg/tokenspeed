@@ -189,6 +189,7 @@ def test_mhc_stream_mean_fallback_and_strided():
 
 def test_mhc_stream_mean_does_not_recompile_across_rows_and_strides():
     """Varying batch sizes and 16-aligned strides must not recompile."""
+    _mhc_stream_mean4_kernel.device_caches.clear()
     warm = torch.randn((16, 4, 5120), device="cuda", dtype=torch.bfloat16)
     mhc_stream_mean(warm)
     with assert_no_triton_compile(_mhc_stream_mean4_kernel):
