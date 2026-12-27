@@ -45,7 +45,6 @@ from tokenspeed_kernel.numerics.torch.quantization import (
     dequantize_mxfp4,
     fake_quantize_mxfp4_even,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import attention
 
 HEAD, HEADS, KV_HEADS, GROUP, PAGE = 64, 16, 2, 8, 64
 HIDDEN, POOLED, INTER, TOP_K, OWNED = 8192, 4096, 512, 8, 1024
@@ -181,6 +180,10 @@ def attention_z(qkvg, k_cache, v_cache, table, length, window, cs, *, long_split
     through the head norm (``z = a / rms(a) * gate`` moves by ``(da + |z| *
     rms(da)) / rms(a) * gate``), then z's own BF16 rounding.
     """
+    # The tests import this module before they skip on other hardware, where
+    # the AMD package may be missing.
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import attention
+
     rope = window != 0
     kv_dtype = k_cache.dtype
     rows = qkvg.shape[0]
