@@ -271,6 +271,20 @@ The MoE input gather copies a 2048-byte packet tile with two 64-lane
 subgroups at 16 bytes per lane on TP4 and for TP8 MXFP4. TP8 BF16 retains
 four subgroups. Both launches use the same packet layout and peer waits.
 
+Two launches fuse the row-local work of an owned-row layer with the gather
+behind it, with the same bits as the separate kernels:
+
+- **MoE input gather, up to 128 rows a rank:** RMSNorm, MXFP4 quantization and
+  top-k of the owned rows, then the packet gather. It replaces four launches.
+- **MLP boundary and row gather, up to 64 rows a rank:** post-norm, gated
+  residual and the next layer's pre-norm, then the gather of its input rows.
+
+Each program writes its rows into the pull scratch, meets the same program of
+every other rank, and reads the same rows from them. Larger batches keep the
+separate kernels, which spread their work over more programs. A launch reads
+its peers only after they wrote their rows in the same launch, so the exit-wait
+rules above do not change.
+
 The column-owned path completes routes in one launch with its own mailboxes
 and per-(token, owner) stages. Rank q sums
 the partials of columns [512q, 512q + 512) of every route and publishes them

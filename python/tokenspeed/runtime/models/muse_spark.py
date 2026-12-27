@@ -2617,6 +2617,7 @@ class MuseSparkMoE(nn.Module):
                 enable=get_is_cuda_graph_phase(), overlap=get_is_capture_mode()
             ) as fork:
                 norm_weight = self.pre_expert_norm.weight
+                fused_owned_gather = False
                 if owned_global_rows is not None:
                     local_rows = hidden_states.shape[0]
                     output = hidden_states.new_empty(
@@ -2625,7 +2626,20 @@ class MuseSparkMoE(nn.Module):
                     compressed = self.pre_expert_proj.forward_owned_rows(
                         hidden_states, output
                     )
+                    iris = self.iris_state
+                    bias = self.gate.e_score_correction_bias
                     if (
+                        iris is not None
+                        and self.expert_quant_kind == "mxfp4"
+                        and self.experts.supports_prequantized_input
+                        and norm_weight is not None
+                        and bias is not None
+                        and resolve_kernel_override("moe", "sigmoid_bias_topk", None)
+                        is None
+                    ):
+                        fused_owned_gather = True
+                        compressed_quantized = None
+                    elif (
                         self.expert_quant_kind == "mxfp4"
                         and self.experts.supports_prequantized_input
                     ):
@@ -2684,29 +2698,74 @@ class MuseSparkMoE(nn.Module):
                         if owned_global_rows is None
                         else None
                     )
-                    topk_weights, topk_ids = self._select_experts(
-                        router_logits, prepared
-                    )
+                    if not (
+                        fused_owned_gather
+                        and iris.can_gather_owned_rmsnorm_mxfp4_topk_moe_inputs(
+                            compressed,
+                            norm_weight,
+                            router_logits,
+                            self.gate.e_score_correction_bias,
+                            self.topk,
+                            owned_global_rows,
+                        )
+                    ):
+                        fused_owned_gather = False
+                        topk_weights, topk_ids = self._select_experts(
+                            router_logits, prepared
+                        )
         if owned_global_rows is not None:
             iris = self.iris_state
             assert iris is not None
-            expert_input = (
-                compressed_quantized if compressed_quantized is not None else compressed
-            )
-            compressed, topk_ids, topk_weights = iris.gather_owned_moe_inputs(
-                expert_input,
-                topk_ids,
-                topk_weights,
-                owned_global_rows,
-                min(
-                    local_rows,
-                    max(
-                        0,
-                        owned_global_rows - iris.all_reduce.rank_in_group * local_rows,
-                    ),
+            valid_rows = min(
+                local_rows,
+                max(
+                    0,
+                    owned_global_rows - iris.all_reduce.rank_in_group * local_rows,
                 ),
-                exit_wait=exit_wait,
             )
+            if fused_owned_gather:
+                compressed, topk_ids, topk_weights = (
+                    iris.gather_owned_rmsnorm_mxfp4_topk_moe_inputs(
+                        compressed,
+                        norm_weight,
+                        self.pre_expert_norm.eps,
+                        self.pre_expert_norm.weight_offset,
+                        router_logits,
+                        self.gate.e_score_correction_bias,
+                        self.topk,
+                        self.route_scale,
+                        owned_global_rows,
+                        valid_rows,
+                        exit_wait=exit_wait,
+                    )
+                )
+            else:
+                # Fallback quantization runs on main stream after leaving fork.branch()
+                # so it strictly follows forward_owned_rows writing `compressed`.
+                if (
+                    compressed_quantized is None
+                    and self.expert_quant_kind == "mxfp4"
+                    and self.experts.supports_prequantized_input
+                ):
+                    compressed_quantized = rmsnorm_mxfp4_quant(
+                        compressed,
+                        norm_weight,
+                        self.pre_expert_norm.eps,
+                        self.pre_expert_norm.weight_offset,
+                    )
+                expert_input = (
+                    compressed_quantized
+                    if compressed_quantized is not None
+                    else compressed
+                )
+                compressed, topk_ids, topk_weights = iris.gather_owned_moe_inputs(
+                    expert_input,
+                    topk_ids,
+                    topk_weights,
+                    owned_global_rows,
+                    valid_rows,
+                    exit_wait=exit_wait,
+                )
             compressed_quantized = None
             router_logits = None
         combined = self._experts_combined(
@@ -3352,6 +3411,41 @@ class MuseSparkDecoderLayer(nn.Module):
         ):
             hidden_states, next_attention_input, next_attention_input_fp8 = (
                 post_norm_residual_pre_norm_bf16_fp8(*boundary_args)
+            )
+        elif (
+            gather_next
+            and sentinel is None
+            and resolve_kernel_override("residual", "post_norm_residual_pre_norm", None)
+            is None
+            and iris.can_fuse_owned_mlp_boundary_all_gather(
+                hidden_states,
+                mlp_output,
+                post_norm.weight,
+                alpha,
+                beta,
+                next_weight,
+                owned_global_rows,
+            )
+        ):
+            # One launch with the same bits as post_norm_residual_pre_norm_bf16
+            # and all_gather_owned_rows, up to 64 owned rows a rank. The last
+            # layer has no next input norm and keeps the separate kernels.
+            return (
+                *iris.fuse_owned_mlp_boundary_all_gather(
+                    hidden_states,
+                    mlp_output,
+                    post_norm.weight,
+                    post_norm.eps,
+                    post_norm.weight_offset,
+                    alpha,
+                    beta,
+                    next_weight,
+                    next_eps,
+                    next_weight_offset,
+                    owned_global_rows,
+                    exit_wait=exit_wait,
+                ),
+                None,
             )
         elif (
             gather_next
