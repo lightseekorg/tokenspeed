@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from functools import cached_property
-from typing import TYPE_CHECKING, ClassVar
+from typing import ClassVar
 
 import numpy as np
 import torch
@@ -37,9 +37,6 @@ from tokenspeed.runtime.layers.attention.kv_cache.mla import MLATokenToKVPool
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     STATE_LAYER_TYPES,
 )
-
-if TYPE_CHECKING:
-    from tokenspeed.runtime.layers.layernorm import LayerNorm
 
 
 class HybridKDATokenToKVPool(MLATokenToKVPool):
@@ -176,24 +173,3 @@ class HybridKDADSATokenToKVPool(HybridKDATokenToKVPool, DSATokenToKVPool):
     @property
     def index_k_page_size(self) -> int:
         return self._index_k_page_size
-
-    def get_index_k_buffer(self, layer_id: int) -> torch.Tensor:
-        buffer = super().get_index_k_buffer(layer_id)
-        if buffer is None:
-            raise ValueError(f"layer {layer_id} has no DSA index-K plane")
-        return buffer
-
-    def set_index_k_buffer(
-        self,
-        layer_id: int,
-        loc: torch.Tensor,
-        index_k: torch.Tensor,
-        *,
-        write_mask: torch.Tensor | None,
-        key_norm: LayerNorm | None = None,
-    ) -> None:
-        if self.index_k_buffer[layer_id] is None:
-            raise ValueError(f"layer {layer_id} has no DSA index-K plane")
-        super().set_index_k_buffer(
-            layer_id, loc, index_k, write_mask=write_mask, key_norm=key_norm
-        )

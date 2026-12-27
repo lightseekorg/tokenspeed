@@ -341,7 +341,10 @@ class DeepseekV4MoE(nn.Module):
                     "V4.1 expert placement does not match the routed expert geometry"
                 )
             physical_experts = placement.num_physical_experts
-            if global_server_args_dict["enable_eplb"]:
+            if (
+                global_server_args_dict["enable_eplb"]
+                and placement.physical_load is not None
+            ):
                 row_mask = placement.load_rows
                 assert row_mask is not None and placement.physical_load is not None
                 dispatch = EplbDispatch(

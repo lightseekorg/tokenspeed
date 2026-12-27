@@ -2200,6 +2200,18 @@ class ModelExecutor:
         # State groups are masked in place on the dense upload; never compact.
         return target - frozenset(self._state_group_ids())
 
+    def _incremental_decode_slot_tables(
+        self, forward_op, admission_ids: tuple[int, ...] | None
+    ):
+        if self.draft_attn_backend not in (None, self.attn_backend):
+            return None
+        return (
+            self.attn_backend.prepare_incremental_decode_tables(
+                forward_op, admission_ids
+            )
+            or None
+        )
+
     @nvtx_range("sampling", color="yellow")
     def _run_sampling(
         self,
@@ -3347,6 +3359,11 @@ class ModelExecutor:
                     if num_extends == 0
                     else frozenset()
                 )
+                slot_tables = (
+                    self._incremental_decode_slot_tables(forward_op, admission_ids)
+                    if num_extends == 0 and not self._validate_page_ids
+                    else None
+                )
                 # Check the per-group tables' structure and pack them once for
                 # this batch; the page IDs only under the diagnostic.
                 cache_metadata = build_managed_cache_metadata(
@@ -3359,6 +3376,7 @@ class ModelExecutor:
                     # Only an extend plans from host tables.
                     host_tables=num_extends > 0,
                     compact_group_ids=compact_group_ids,
+                    slot_tables=slot_tables,
                 )
                 block_tables = cache_metadata.tables(active_forward_op=forward_op)
                 if num_extends > 0:

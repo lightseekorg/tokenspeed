@@ -233,16 +233,13 @@ def test_glm_loop_prepared_mxfp8_scales_survive_weight_release():
         )
 
 
-@pytest.mark.parametrize("decode_monokernel", [False, True])
-def test_glm_loop_checkpoint_plans_separate_lcm_groups(
-    tmp_path, monkeypatch, decode_monokernel
-):
+def _loop_cache(tmp_path, monkeypatch, decode_monokernel):
     if current_platform().is_amd and not torch.cuda.is_available():
         monkeypatch.setattr(
             "tokenspeed.runtime.utils.server_args.get_amdgpu_memory_capacity",
             lambda: current_platform().total_memory // (1024 * 1024),
         )
-    text = _text_config()
+    text = _text_config(indexer_types=["full", "shared", "full"])
     (tmp_path / "config.json").write_text(
         json.dumps(
             dict(
@@ -294,21 +291,137 @@ def test_glm_loop_checkpoint_plans_separate_lcm_groups(
         overlap_schedule_depth=0,
     ).setup()
 
-    full, window = setup.spec.cache_group_specs
+    return attn, setup.spec
+
+
+@pytest.mark.parametrize("decode_monokernel", [False, True])
+def test_glm_loop_checkpoint_plans_separate_lcm_groups(
+    tmp_path, monkeypatch, decode_monokernel
+):
+    attn, spec = _loop_cache(tmp_path, monkeypatch, decode_monokernel)
+    assert attn.cache_cell_size() == 576 * 2 + 2 * 132 // 4
+    full, window = spec.cache_group_specs
     assert full.attn_kind == "full_history"
     assert window.attn_kind == "sliding_window"
     assert window.sliding_window_tokens == 128
     assert not window.replayable
     assert [
         field.field_id
-        for field in setup.spec.memory_plan.fields
+        for field in spec.memory_plan.fields
         if field.group_id == window.group_id
     ] == ["layer.3.latent_kv"]
     assert {
         field.field_id
-        for field in setup.spec.memory_plan.fields
-        if field.group_id == full.group_id and field.field_id.startswith("layer.4.")
-    } == {"layer.4.latent_kv", "layer.4.index_k"}
+        for field in spec.memory_plan.fields
+        if field.group_id == full.group_id
+    } == {f"layer.{i}.latent_kv" for i in (0, 1, 2, 4)} | {
+        f"layer.{i}.index_k" for i in (0, 2, 4)
+    }
+
+
+@pytest.fixture
+def loop_pool(tmp_path, monkeypatch):
+    from test.runtime.cache_pool_test_utils import make_pool
+
+    from tokenspeed.runtime.layers.attention.kv_cache.dsa import DSATokenToKVPool
+
+    _, spec = _loop_cache(tmp_path, monkeypatch, True)
+    _, pool = make_pool(
+        DSATokenToKVPool,
+        spec.memory_plan,
+        cache_group_specs=spec.cache_group_specs,
+        model_dtype=torch.bfloat16,
+        dtype=torch.bfloat16,
+        quant_method="",
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        index_head_dim=128,
+        layer_num=5,
+        rank=0,
+    )
+    return pool
+
+
+def test_loop_host_round_trip(loop_pool):
+    from tokenspeed_kernel.ops.kvcache.host_transfer import _transfer_dma
+
+    from tokenspeed.runtime.cache.host_storage import HostCachePlan
+
+    layout = loop_pool.cache_transfer_layout()
+    rows = (layout.num_lcm_blocks + 1) * loop_pool.arena.plan.prefix_granularity
+    assert loop_pool.get_kv_size_bytes() == rows * (5 * 576 * 2 + 3 * 132)
+    plan = HostCachePlan.build(
+        layout, group_specs=loop_pool.arena.cache_group_specs, block_alignment=1
+    )
+    host = torch.empty(plan.parent_bytes, dtype=torch.uint8)
+    # Copy the first full-history page, including the draft after the shared layer.
+    group = layout.groups[0]
+    ranges = [
+        (
+            f.device_buffer_index,
+            f.device_block_zero_offset_bytes + f.block_stride_bytes,
+            offset,
+            f.payload_bytes,
+        )
+        for f, offset in zip(group.fields, plan.field_offsets[0], strict=True)
+    ]
+    assert len(ranges) == 7
+    for value, (buf, start, _, size) in enumerate(ranges, 1):
+        layout.buffers[buf][start : start + size].fill_(value)
+    _transfer_dma("d2h", layout.buffers, host, ranges)
+    for buffer in layout.buffers:
+        buffer.zero_()
+    _transfer_dma("h2d", layout.buffers, host, ranges)
+    for value, (buf, start, _, size) in enumerate(ranges, 1):
+        assert (layout.buffers[buf][start : start + size] == value).all()
+
+
+def test_loop_shared_layer_has_no_index_keys(loop_pool):
+    slots = torch.tensor([64])
+    with pytest.raises(ValueError, match="layer 1 has no DSA index-K plane"):
+        loop_pool.gather_index_k_rows(1, slots, index_k_format="fp8_scaled")
+
+
+def test_loop_missing_index_key_stops_readers(loop_pool, target):
+    from tokenspeed.runtime.layers.attention.backends.base import SparseTopKShare
+
+    slots = torch.tensor([64])
+
+    class Backend:
+        sparse_topk = SparseTopKShare()
+
+        def write_locations(self, layer, mode):
+            return slots
+
+    ctx = ForwardContext(
+        attn_backend=Backend(),
+        token_to_kv_pool=loop_pool,
+        bs=1,
+        num_extends=0,
+        input_num_tokens=1,
+        forward_mode=ForwardMode.DECODE,
+        output_layout=ForwardOutputLayout(0, 0, 1, 1),
+    )
+    attn = target.model.layers[0].self_attn
+    # Simulate a selector bound to a layout missing its plane.
+    loop_pool.index_k_buffer[0] = None
+    error = "layer 0 has no DSA index-K plane"
+    with pytest.raises(ValueError, match=error):
+        attn._compute_decode_topk_indices_portable(
+            indexer_output=None,
+            ctx=ctx,
+            seq_lens=torch.ones(1),
+            page_table=slots[None],
+            q_len_per_req=1,
+            decode_start=0,
+            num_tokens=1,
+            num_decode_tokens=1,
+            topk=1,
+        )
+    with pytest.raises(ValueError, match=error):
+        loop_pool.gather_index_k_rows(0, slots, index_k_format="fp8_scaled")
+    with pytest.raises(ValueError, match=error):
+        attn.attend_decode(torch.zeros(1), torch.zeros(1, 1), ctx)
 
 
 def _check_eager_prefill_after_startup(rank, args, ports):

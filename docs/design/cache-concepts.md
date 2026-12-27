@@ -1153,12 +1153,16 @@ flight, so the device handle orders the default stream behind the
 execution stream before every plan's loads and restores: the zeroing and
 the block copies, which wait there too, are absent from many plans. Every
 stream the Host cache executor orders against is an argument, never ambient
-thread state. When cooperative all-SM kernels (such as MegaMoE or Gluon
-Petit) cannot share compute units with concurrent SM-occupying transfer
-kernels, `DeviceHandle` fences any unretired kernel-IO write, load, or
+thread state. Before a forward that can launch cooperative all-SM kernels,
+`DeviceHandle` fences any unretired kernel-IO write, load, or
 restore events onto the default stream via
-`HostCacheExecutor.fence_pending_transfers` right before forward launch
-(including idle DP forwards). Under kernel IO this serializes that round's
+`HostCacheExecutor.fence_pending_transfers` to preserve grid residency.
+With MegaMoE or Gluon Petit that is every forward, idle DP forwards
+included. With decode monokernels it is every decode and idle forward, and
+a forward with prompt rows only when the draft takes monokernels, since the
+drafter can run decode steps there; transfers an unfenced forward leaves
+pending wait for the next fence.
+Under kernel IO this serializes that round's
 pending pinned writes and full L2 load ahead of the forward, forfeiting
 layerwise load overlap; pure DMA transfers (`--kvstore-io-backend direct` or
 automatic DMA fallback) use copy engines rather than SMs and stay unfenced
@@ -3342,6 +3346,11 @@ verify workspace; its index-K rows are packed in the plane's own format
 (`DSAConfig.index_k_format`: FP8 bytes with scales, or bf16 keys), so the
 recipe's bytes and the leaf's allocation follow one row width and the
 gather hands the indexer the plane's form, sharded pages or not.
+
+Ordinary DSA stores index keys on every layer unless the model specifies
+`DSAConfig.index_layer_ids`. These local layer IDs identify the layers that
+compute a selection. Layers that reuse it keep their latent KV alone.
+The draft has its own configuration and layer numbering.
 
 Consumers bind a pool's compute view and read its arena's runtime contract.
 Views sharing an arena share that contract, rather than accepting separately

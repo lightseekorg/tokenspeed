@@ -2200,17 +2200,18 @@ def test_paged_scores_mask_native_rows_in_place(monkeypatch, alignment_bytes):
         calls.append("clean")
         return dsv41_clean_logits_for_selection(*args)
 
-    def mask(*args):
+    def mask(values, lengths, table, pages, page_size, invalid_flag=None):
         calls.append("mask")
-        return dsv41_mask_table_pages(*args)
+        return dsv41_mask_table_pages(values, lengths, table, pages, page_size)
 
     monkeypatch.setattr(native, "_api", lambda queries: Api())
     monkeypatch.setattr(
         native,
-        "safe_metadata",
+        "safe_metadata_with_invalid_flag",
         lambda t, lens, p, cap, size: (
             t.masked_fill((t < 0) | (t >= p), 0),
             lens.clamp(0, cap).to(torch.int32),
+            torch.tensor(1, dtype=torch.int32, device=t.device),
         ),
     )
     monkeypatch.setattr(native, "clean_logits_for_selection", clean)
@@ -2336,12 +2337,62 @@ def test_mask_invalid_table_pages_chunks_match_the_reference(
 
     reference = storage.to("cpu", copy=True)
     dsv41_mask_table_pages(reference[:, :capacity], lengths.cpu(), table, pages, 64)
+    _, _, has_invalid = implementation.safe_metadata_with_invalid_flag(
+        device_table, lengths, pages, capacity, 64
+    )
+    assert int(has_invalid.item()) == 1
     out = implementation.mask_invalid_table_pages(
-        storage[:, :capacity], lengths, device_table, pages, 64
+        storage[:, :capacity], lengths, device_table, pages, 64, has_invalid
     )
     assert out.data_ptr() == storage.data_ptr()
     assert torch.equal(_bits(storage).cpu(), _bits(reference))
     assert torch.isneginf(storage[2, 0]) and not torch.isinf(storage[10]).any()
+
+
+def test_safe_metadata_with_invalid_flag_late_chunk_hole(triton_device):
+    """Detect a sole live hole in chunk >= 4 (second strided loop iteration).
+
+    With four column-chunk programs of 1024 pages each, pages past 4096 require
+    a second iteration of the strided chunk loop in _safe_metadata. Verify both
+    a lone live hole in chunk 5 (flag == 1, masked bitwise to reference) and a
+    clean prefix with an invalid page strictly past length (flag == 0).
+    """
+    device = triton_device
+    torch.manual_seed(63)
+    pages, width = 70, 6144
+    capacity = width * 64
+    live_pages = 5300
+    hole_page = 5200  # Chunk index 5 (>= 4 column programs).
+    lengths = torch.tensor([64, live_pages * 64], dtype=torch.int32, device=device)
+
+    table = torch.randint(0, pages, (2, width), dtype=torch.int32)
+    # Invalid page past length in chunk 5 must not trip the flag.
+    table[1, 5500] = -1
+    clean_tbl = table.to(device)
+    safe_clean, _, flag_clean = implementation.safe_metadata_with_invalid_flag(
+        clean_tbl, lengths, pages, capacity, 64
+    )
+    assert int(flag_clean.item()) == 0
+    assert torch.equal(safe_clean[1, :live_pages].cpu(), table[1, :live_pages])
+
+    # Place the sole live hole in chunk 5 and verify flag, table and mask.
+    table[1, hole_page] = pages + 3
+    hole_tbl = table.to(device)
+    safe_hole, safe_lens, flag_hole = implementation.safe_metadata_with_invalid_flag(
+        hole_tbl, lengths, pages, capacity, 64
+    )
+    assert int(flag_hole.item()) == 1
+    expected_safe = torch.where((table >= 0) & (table < pages), table, 0)
+    assert torch.equal(safe_hole[:, :live_pages].cpu(), expected_safe[:, :live_pages])
+
+    values = torch.randn((2, capacity), dtype=torch.bfloat16, device=device)
+    reference = values.to("cpu", copy=True)
+    dsv41_mask_table_pages(reference, lengths.cpu(), table, pages, 64)
+    implementation.mask_invalid_table_pages(
+        values, safe_lens, hole_tbl, pages, 64, flag_hole
+    )
+    assert torch.equal(_bits(values).cpu(), _bits(reference))
+    assert torch.isneginf(values[1, hole_page * 64 : (hole_page + 1) * 64]).all()
 
 
 def _fused_slots(rows, k, ratio, device):
@@ -2522,7 +2573,14 @@ def test_mask_invalid_table_pages_rows_past_int32(triton_device):
     reference = values.to("cpu", copy=True)
     dsv41_mask_table_pages(reference, lengths.cpu(), table, 8, 64)
 
-    implementation.mask_invalid_table_pages(values, lengths, table.to(device), 8, 64)
+    table_dev = table.to(device)
+    _, _, has_invalid = implementation.safe_metadata_with_invalid_flag(
+        table_dev, lengths, 8, capacity, 64
+    )
+    assert int(has_invalid.item()) == 1
+    implementation.mask_invalid_table_pages(
+        values, lengths, table_dev, 8, 64, has_invalid
+    )
     assert torch.equal(_bits(values).cpu(), _bits(reference))
     assert torch.isneginf(values[2, 64:128]).all()
     sentinel = storage[:capacity]
@@ -2912,11 +2970,15 @@ def test_prepared_paged_geometry_is_the_scoring_geometry(monkeypatch):
 
     def safe(t, lens, p, cap, size):
         built.append("table")
-        return t.masked_fill((t < 0) | (t >= p), 0), lens.clamp(0, cap).to(torch.int32)
+        return (
+            t.masked_fill((t < 0) | (t >= p), 0),
+            lens.clamp(0, cap).to(torch.int32),
+            torch.tensor(0, dtype=torch.int32, device=t.device),
+        )
 
     monkeypatch.setattr(native, "_api", lambda queries: api)
     monkeypatch.setattr(native, "_api_for", lambda heads, device: api)
-    monkeypatch.setattr(native, "safe_metadata", safe)
+    monkeypatch.setattr(native, "safe_metadata_with_invalid_flag", safe)
     monkeypatch.setattr(native, "clean_logits_for_selection", lambda *args: args[0])
     monkeypatch.setattr(native, "mask_invalid_table_pages", lambda *args: args[0])
     monkeypatch.setattr(native, "deep_select_alignment", lambda: (1024, 32))
@@ -2955,7 +3017,7 @@ def test_prepared_paged_geometry_is_the_scoring_geometry(monkeypatch):
     (entry,) = metadata.paged.values()
     prepared = score(metadata)
     assert built == ["table", "schedule"]
-    table_p, _, context_p, schedule_p, indices_p = entry.tensors
+    table_p, _, context_p, schedule_p, indices_p, _ = entry.tensors
     assert prepared["block_table"] is table_p
     assert prepared["context_lens"] is context_p
     assert prepared["schedule_meta"] is schedule_p
