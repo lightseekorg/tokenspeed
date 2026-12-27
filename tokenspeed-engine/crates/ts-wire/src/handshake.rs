@@ -218,8 +218,9 @@ wire_struct! {
         /// attention-DP rank `r > 0`.
         pub peer_prefix_endpoint: Option<String> = None,
         /// The hex digest of the cache identity the engine started with.
-        /// Until a live weight update, which registers no new digest, engines
-        /// read from each other exactly when their digests are equal.
+        /// Until a live weight update, which registers no new digest, a
+        /// prefill or fused engine reads only from an engine whose digest
+        /// equals its own.
         pub peer_prefix_identity: Option<String> = None,
     }
 }

@@ -203,8 +203,8 @@ class WireEngineCoreReadyResponse(msgspec.Struct):
     image_shm_claim: bool = False
     # With peer prefix sharing (``--peer-prefix-port``): the name a request's
     # ``peer_holder`` gives this engine, and the hex digest of the cache
-    # identity it started with. Until a live weight update, engines read from
-    # each other exactly when their digests are equal.
+    # identity it started with. Until a live weight update, a prefill or fused
+    # engine reads only from an engine whose digest equals its own.
     peer_prefix_endpoint: str | None = None
     peer_prefix_identity: str | None = None
 

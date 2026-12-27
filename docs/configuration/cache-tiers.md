@@ -694,8 +694,10 @@ request computes the prefix itself.
 Each engine tells its frontend both facts a router picks a holder by when it
 registers: `peer_prefix_endpoint`, the exact name a request gives as
 `peer_holder`, and `peer_prefix_identity`, the digest of its cache namespace.
-Two engines that still serve the weights they started with can read from each
-other exactly when their digests are equal.
+A read needs equal digests. While both engines serve the weights they started
+with, a Prefill or fused engine can read from any engine that registered its
+digest, and from no other. A Decode engine reads from nobody, but others can
+read from it.
 
 The digest is a snapshot of the engine's start, and a live weight update does
 not register a new one. After an update, equal digests no longer promise a
