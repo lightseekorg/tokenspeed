@@ -2656,8 +2656,14 @@ def test_nccl_suspend_and_resume_reach_the_communicators(
     assert trace == [*expected, "resume"]
 
 
-def test_cooperative_mega_moe_fences_l2_transfers_before_forward(wire_ops):
-    """MegaMoE rounds fence L2 streams onto default_stream before forward."""
+@pytest.mark.parametrize("backend,monokernel", [("mega_moe", False), ("auto", True)])
+def test_cooperative_forward_fences_l2_transfers(wire_ops, backend, monokernel):
+    """Cooperative rounds fence pending transfers before active and idle launches."""
+    from tokenspeed.runtime.execution.device import _requires_l2_transfer_fence
+
+    args = SimpleNamespace(
+        moe_backend=backend, draft_moe_backend=None, decode_monokernel=monokernel
+    )
     trace: list = []
     store, load = _WriteBackOp("store"), _LoadBackOp("load")
     l2 = SimpleNamespace(
@@ -2682,7 +2688,7 @@ def test_cooperative_mega_moe_fences_l2_transfers_before_forward(wire_ops):
     isolated = _handle(
         trace,
         host_cache_executor=l2,
-        fence_l2_transfers_before_forward=True,
+        fence_l2_transfers_before_forward=_requires_l2_transfer_fence(args),
     )
     default = isolated._executor.default_stream
 
@@ -2728,14 +2734,18 @@ def test_cooperative_mega_moe_fences_l2_transfers_before_forward(wire_ops):
         ("flashinfer_trtllm", "auto", False),
     ],
 )
-def test_uses_cooperative_mega_moe_detects_target_and_draft_backends(
+def test_requires_l2_transfer_fence_detects_target_and_draft_backends(
     moe_backend: str, draft_moe_backend: str | None, expected: bool
 ) -> None:
     """Cooperative MegaMoE detection covers target and draft backends."""
-    from tokenspeed.runtime.execution.device import _uses_cooperative_mega_moe
+    from tokenspeed.runtime.execution.device import _requires_l2_transfer_fence
 
-    args = SimpleNamespace(moe_backend=moe_backend, draft_moe_backend=draft_moe_backend)
-    assert _uses_cooperative_mega_moe(args) is expected
+    args = SimpleNamespace(
+        moe_backend=moe_backend,
+        draft_moe_backend=draft_moe_backend,
+        decode_monokernel=False,
+    )
+    assert _requires_l2_transfer_fence(args) is expected
 
 
 @pytest.fixture

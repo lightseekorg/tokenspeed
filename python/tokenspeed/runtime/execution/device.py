@@ -539,7 +539,7 @@ class DeviceHandle:
             fence_l2_transfers_before_forward: Whether to order the default
                 stream behind unretired kernel-IO L2 transfers right before
                 launching a forward (needed for cooperative all-SM kernels
-                such as MegaMoE and Gluon Petit).
+                such as MegaMoE, Gluon Petit and decode monokernels).
         """
         self._rebuild_peer_geometry = rebuild_peer_geometry
         # Private by convention AND by absence: nothing below returns it.
@@ -2210,21 +2210,17 @@ def _retraction_pool_request(
     )
 
 
-def _uses_cooperative_mega_moe(server_args: ServerArgs) -> bool:
-    """Check whether target or draft MoE runs cooperative all-SM kernels.
+def _requires_l2_transfer_fence(server_args: ServerArgs) -> bool:
+    """Fence every forward if a target or draft can require the whole grid.
 
-    Covers CUDA MegaMoE and AMD Gluon Petit MegaMoE, whose persistent all-SM
-    kernels synchronize across the whole grid and cannot share compute units
-    with concurrent L2 transfer streams.
-
-    Args:
-        server_args: Parsed server arguments selecting the MoE backends.
-
-    Returns:
-        True when target or draft MoE uses a cooperative MegaMoE backend.
+    MegaMoE, Gluon Petit and decode monokernels require concurrent residency
+    and cannot share compute units with kernel-IO transfers. Even a prefill
+    round can launch decode steps in the drafter.
     """
     from tokenspeed.runtime.layers.moe.utils import MoeBackend
 
+    if server_args.decode_monokernel:
+        return True
     backends = [MoeBackend(server_args.moe_backend)]
     if server_args.draft_moe_backend is not None:
         backends.append(MoeBackend(server_args.draft_moe_backend))
@@ -3192,7 +3188,7 @@ def build_device_side(
                 else None
             ),
             peer_outbox=peer_outbox,
-            fence_l2_transfers_before_forward=_uses_cooperative_mega_moe(server_args),
+            fence_l2_transfers_before_forward=_requires_l2_transfer_fence(server_args),
         ),
     )
 
