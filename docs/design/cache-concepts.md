@@ -1153,11 +1153,15 @@ flight, so the device handle orders the default stream behind the
 execution stream before every plan's loads and restores: the zeroing and
 the block copies, which wait there too, are absent from many plans. Every
 stream the Host cache executor orders against is an argument, never ambient
-thread state. When MegaMoE, Gluon Petit or decode monokernels are enabled,
+thread state. Before a forward that can launch cooperative all-SM kernels,
 `DeviceHandle` fences any unretired kernel-IO write, load, or
 restore events onto the default stream via
-`HostCacheExecutor.fence_pending_transfers` before every forward
-(including prefill and idle DP forwards) to preserve grid residency.
+`HostCacheExecutor.fence_pending_transfers` to preserve grid residency.
+With MegaMoE or Gluon Petit that is every forward, idle DP forwards
+included. With decode monokernels it is every decode and idle forward, and
+a forward with prompt rows only when the draft takes monokernels, since the
+drafter can run decode steps there; transfers an unfenced forward leaves
+pending wait for the next fence.
 Under kernel IO this serializes that round's
 pending pinned writes and full L2 load ahead of the forward, forfeiting
 layerwise load overlap; pure DMA transfers (`--kvstore-io-backend direct` or

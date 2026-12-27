@@ -349,7 +349,7 @@ def _peer():
     return _Peer()
 
 
-def _handle(trace, *, fence_l2_transfers_before_forward: bool, **kwargs):
+def _handle(trace, *, fence_l2_transfers_before_forward, **kwargs):
     return DeviceHandle(
         SimpleNamespace(
             device="cpu",
@@ -2656,14 +2656,9 @@ def test_nccl_suspend_and_resume_reach_the_communicators(
     assert trace == [*expected, "resume"]
 
 
-@pytest.mark.parametrize("backend,monokernel", [("mega_moe", False), ("auto", True)])
-def test_cooperative_forward_fences_l2_transfers(wire_ops, backend, monokernel):
+@pytest.mark.parametrize("fence", [True, "decode"])
+def test_cooperative_forward_fences_l2_transfers(wire_ops, fence):
     """Cooperative rounds fence pending transfers before active and idle launches."""
-    from tokenspeed.runtime.execution.device import _requires_l2_transfer_fence
-
-    args = SimpleNamespace(
-        moe_backend=backend, draft_moe_backend=None, decode_monokernel=monokernel
-    )
     trace: list = []
     store, load = _WriteBackOp("store"), _LoadBackOp("load")
     l2 = SimpleNamespace(
@@ -2688,7 +2683,7 @@ def test_cooperative_forward_fences_l2_transfers(wire_ops, backend, monokernel):
     isolated = _handle(
         trace,
         host_cache_executor=l2,
-        fence_l2_transfers_before_forward=_requires_l2_transfer_fence(args),
+        fence_l2_transfers_before_forward=fence,
     )
     default = isolated._executor.default_stream
 
@@ -2708,6 +2703,15 @@ def test_cooperative_forward_fences_l2_transfers(wire_ops, backend, monokernel):
     ]
 
     # Even with empty cache_ops, residual transfers from prior rounds fence.
+    trace.clear()
+    _execute(isolated, _plan(cache=[]), _planned(num_extends=0))
+    assert trace == [("load_backs", ()), ("fence_l2", default), "forward"]
+
+    # A round with prompt rows leaves its load pending under "decode"; the next
+    # decode round, which has no transfer of its own, waits for it.
+    trace.clear()
+    _execute(isolated, _plan(cache=[load]), _planned(num_extends=1))
+    assert (("fence_l2", default) in trace) is (fence is True)
     trace.clear()
     _execute(isolated, _plan(cache=[]), _planned(num_extends=0))
     assert trace == [("load_backs", ()), ("fence_l2", default), "forward"]
@@ -2734,18 +2738,54 @@ def test_cooperative_forward_fences_l2_transfers(wire_ops, backend, monokernel):
         ("flashinfer_trtllm", "auto", False),
     ],
 )
-def test_requires_l2_transfer_fence_detects_target_and_draft_backends(
+def test_l2_transfer_fence_detects_target_and_draft_backends(
     moe_backend: str, draft_moe_backend: str | None, expected: bool
 ) -> None:
     """Cooperative MegaMoE detection covers target and draft backends."""
-    from tokenspeed.runtime.execution.device import _requires_l2_transfer_fence
+    assert _fence_for(moe_backend, draft_moe_backend) is expected
+
+
+def _fence_for(moe_backend, draft_moe_backend=None, *, monokernel=(), draft=()):
+    """The fence of a server; ``monokernel`` names the target's architecture
+    under ``--decode-monokernel``."""
+    from tokenspeed.runtime.execution.device import _l2_transfer_fence
+
+    def config(architectures):
+        return SimpleNamespace(hf_config=SimpleNamespace(architectures=architectures))
 
     args = SimpleNamespace(
         moe_backend=moe_backend,
         draft_moe_backend=draft_moe_backend,
-        decode_monokernel=False,
+        decode_monokernel=bool(monokernel),
     )
-    assert _requires_l2_transfer_fence(args) is expected
+    return _l2_transfer_fence(
+        args, config([*monokernel]), config([*draft]) if draft else None
+    )
+
+
+@pytest.mark.parametrize(
+    ("moe_backend", "target", "draft", "expected"),
+    [
+        (
+            "auto",
+            "GlmLoopForConditionalGeneration",
+            "GlmLoopForConditionalGenerationNextN",
+            True,
+        ),
+        ("auto", "GlmLoopForConditionalGeneration", None, "decode"),
+        # DFlash2 takes monokernels with a Muse Spark target only.
+        ("auto", "MuseSparkForConditionalGeneration", "DFlash2DraftModel", True),
+        ("auto", "Qwen4ExpForCausalLM", "DFlash2DraftModel", "decode"),
+        ("gluon_petit", "GlmLoopForConditionalGeneration", None, True),
+    ],
+)
+def test_l2_transfer_fence_covers_prefill_with_a_monokernel_draft(
+    moe_backend, target, draft, expected
+):
+    fence = _fence_for(
+        moe_backend, monokernel=(target,), draft=(draft,) if draft else ()
+    )
+    assert fence == expected
 
 
 @pytest.fixture
