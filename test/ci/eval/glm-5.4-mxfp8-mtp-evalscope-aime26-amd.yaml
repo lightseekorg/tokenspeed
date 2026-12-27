@@ -2,8 +2,9 @@ api_version: ci.tokenspeed.io/v1
 name: eval-glm-5.4-mxfp8-mtp-aime26-amd
 type: eval
 workflow_stage: model-test
-# Answers are sampled, so the score changes from run to run. One more server
-# start and eval must also miss the threshold before the task fails.
+# Answers are sampled, so the score changes from run to run. A crash or a low
+# score gets one more server start and eval. The task fails only if both
+# attempts fail.
 retries: 1
 # By hand only: a run holds an 8-GPU MI35x runner for about 40 minutes.
 triggers:

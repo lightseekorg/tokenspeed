@@ -284,7 +284,7 @@ def test_muse_spark_aime26_uses_validated_mxfp4_configuration(tp_size, ep_size):
     assert task["score_threshold"] == 0.91
 
 
-def test_glm54_aime26_samples_each_problem_twice_and_retries_a_low_score():
+def test_glm54_aime26_samples_each_problem_twice_and_retries_once():
     path = EVAL_CONFIG_DIR / "glm-5.4-mxfp8-mtp-evalscope-aime26-amd.yaml"
     task = yaml.safe_load(path.read_text(encoding="utf-8"))
     server_tokens = shlex.split(task["server"]["command"])
