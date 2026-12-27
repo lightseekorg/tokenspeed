@@ -1124,12 +1124,14 @@ def test_fused_grouped_output_projection_model_wiring(monkeypatch):
     from tokenspeed_kernel.ops.gemm import (
         GROUPED_FP8_OUTPUT_PROJECTION_MAX_TOKENS,
         fp8_projection,
+        grouped_fp8_output_projection_eligible,
         grouped_fp8_projection_quantize_fp8,
     )
     from tokenspeed_kernel.thirdparty.deepgemm import has_v41f_wv_o_proj
 
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
+    _require_fused_cuda()
     if not has_v41f_wv_o_proj():
         pytest.skip("requires deep_gemm._C.experimental.v41f_wv_o_proj")
 
@@ -1154,24 +1156,46 @@ def test_fused_grouped_output_projection_model_wiring(monkeypatch):
         return attn
 
     # Non-bitwise numerics plans and dispatches the fused output projection.
-    monkeypatch.setitem(global_server_args_dict, "numerics", "default")
+    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
     attn = build_full_geometry_attention(seed=17)
     assert attn._fused_output_plan is not None
     attn.warmup_output_projections(256)
 
+    fused_calls = 0
+    real_fused_kernel = attn._fused_output_plan.kernel
+
+    def _counting_fused_kernel(*args, **kwargs):
+        nonlocal fused_calls
+        fused_calls += 1
+        return real_fused_kernel(*args, **kwargs)
+
+    attn._fused_output_plan = replace(
+        attn._fused_output_plan, kernel=_counting_fused_kernel
+    )
+
     width = 4096
     words = width // 128
-    # Exercise a sliced view with scale column stride wider than aligned rows.
+    # Exercise a sliced view with varied UE8M0 scales whose column stride
+    # exceeds the 4-row aligned active length so stride bugs fail parity.
     backing_rows = 64
     active_rows = 37
     codes_backing = _random_codes((backing_rows, 8, width), "cuda")
-    scale_backing = torch.full(
-        (8 * words * backing_rows,), 0x7F7F7F7F, dtype=torch.int32, device="cuda"
+    scale_backing = (
+        torch.randint(
+            120,
+            127,
+            (8 * words * backing_rows * 4,),
+            dtype=torch.uint8,
+            device="cuda",
+        )
+        .view(torch.int32)
+        .contiguous()
     )
     scales_sliced = scale_backing.as_strided(
         (active_rows, 8, words), (1, words * backing_rows, backing_rows)
     )
     codes_sliced = codes_backing[:active_rows]
+    assert grouped_fp8_output_projection_eligible(codes_sliced, scales_sliced)
     actual = attn._project_fp8(
         codes_sliced,
         scales_sliced,
@@ -1179,6 +1203,7 @@ def test_fused_grouped_output_projection_model_wiring(monkeypatch):
         attn.fused_wo_a_scales,
         None,
     )
+    assert fused_calls == 1
     inter_codes, inter_scales = grouped_fp8_projection_quantize_fp8(
         codes_sliced,
         scales_sliced,
@@ -1201,12 +1226,21 @@ def test_fused_grouped_output_projection_model_wiring(monkeypatch):
     # to the separate two-kernel path cleanly.
     over_rows = GROUPED_FP8_OUTPUT_PROJECTION_MAX_TOKENS + 4
     over_codes = _random_codes((over_rows, 8, width), "cuda")
-    over_storage = torch.full(
-        (8 * words * over_rows,), 0x7F7F7F7F, dtype=torch.int32, device="cuda"
+    over_storage = (
+        torch.randint(
+            120,
+            127,
+            (8 * words * over_rows * 4,),
+            dtype=torch.uint8,
+            device="cuda",
+        )
+        .view(torch.int32)
+        .contiguous()
     )
     over_scales = over_storage.as_strided(
         (over_rows, 8, words), (1, words * over_rows, over_rows)
     )
+    assert not grouped_fp8_output_projection_eligible(over_codes, over_scales)
     over_out = attn._project_fp8(
         over_codes,
         over_scales,
@@ -1215,6 +1249,7 @@ def test_fused_grouped_output_projection_model_wiring(monkeypatch):
         None,
     )
     assert over_out.shape == (over_rows, 5120)
+    assert fused_calls == 1
 
     # Bitwise numerics envelope must not plan the fused output projection.
     monkeypatch.setitem(global_server_args_dict, "numerics", "rl-bitwise")
