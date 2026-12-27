@@ -3895,6 +3895,18 @@ convolution taps. The prepare writes each row's snapshot (applied count and
 ring head) for verify and commit. Empty requests and padding pages stay
 unchanged.
 
+On AMD the prepare is `gluon_kda_batched_retained_prepare`: program
+`(layer, row, split)` seeds its share of the row's ring and readies heads
+`split, split + splits, ...`. A folding head stages its corrections, keys and
+decays in LDS once; four waves then fold the state in `[PANEL, 128]` panels
+of 16 values a lane, record by record as `fma(u, k, s * d)`, the Triton
+prepare's contraction, so both fold bit for bit alike. Reading the records
+from global memory per panel would re-read a head's keys and decays once per
+wave and bind the fold by L1 traffic. Heads with a unit key stride and a
+`head_dim` value stride take vector loads and stores; other strides fold the
+same values with element accesses in a separate head loop, since under one
+loop LLVM merges both cases' stores into element stores.
+
 Verify reads `eff` records: H when H is fitting, or 0 when it is overflowing
 (the prepare folded its records) or invalid. Each architecture's kernel
 derives it with one scalar select
