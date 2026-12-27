@@ -363,10 +363,7 @@ def _worker(
             rows = bs * _Q_LEN
             # The best-scores leaves take FP32 scores only.
             assert takes_owned_topm(rows, _TOPK, group, logits_dtype) == (
-                owned_topm
-                and bs == 64
-                and logits_dtype == torch.float32
-                and degree > 2
+                owned_topm and bs == 64 and logits_dtype == torch.float32 and degree > 2
             )
             # Seeded, so a failure reproduces; rank 0's draw is broadcast.
             torch.manual_seed(6900 + 1000 * degree + 13 * bs)
