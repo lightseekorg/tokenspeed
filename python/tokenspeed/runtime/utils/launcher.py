@@ -344,8 +344,9 @@ def rocm_small_pages() -> Iterator[None]:
     ``ROCM_HOST_REGISTRATION_TUNABLE`` puts all of malloc in transparent huge
     pages, not only the pinned host buffers it is for. Copies of heap tensors
     to the GPU, as in a weight load, can then hit a GPU page fault. Buffers
-    allocated after the block get huge pages again. No effect in a process
-    started without the tunable.
+    allocated after the block get huge pages again. Do not allocate pinned host
+    buffers in the block: they cannot get huge pages there. No effect in a
+    process started without the tunable.
     """
     import torch
 
