@@ -2812,27 +2812,29 @@ class Eagle3DeepseekV2ForCausalLM(DeepseekV3ForCausalLM):
         return model_kwargs
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
-        remapped = []
-        for name, loaded_weight in weights:
-            if "d2t" in name:
-                self.hot_token_id = loaded_weight + torch.arange(
-                    loaded_weight.size(0), device=loaded_weight.device
-                )
-                continue
-            if "t2d" in name:
-                continue
-            if "embed_tokens" in name:
-                self._embed_loaded_from_checkpoint = True
+        # Renamed as the stream is consumed: it owns each tensor only until
+        # the next one is requested.
+        def remapped():
+            for name, loaded_weight in weights:
+                if "d2t" in name:
+                    self.hot_token_id = loaded_weight + torch.arange(
+                        loaded_weight.size(0), device=loaded_weight.device
+                    )
+                    continue
+                if "t2d" in name:
+                    continue
+                if "embed_tokens" in name:
+                    self._embed_loaded_from_checkpoint = True
 
-            new_name = re.sub(r"^layers\.0\.", "midlayer.", name)
+                new_name = re.sub(r"^layers\.0\.", "midlayer.", name)
 
-            if "lm_head" not in new_name:
-                new_name = f"model.{new_name}"
-            else:
-                self.load_lm_head_from_target = False
-            remapped.append((new_name, loaded_weight))
+                if "lm_head" not in new_name:
+                    new_name = f"model.{new_name}"
+                else:
+                    self.load_lm_head_from_target = False
+                yield new_name, loaded_weight
 
-        return super().load_weights(remapped)
+        return super().load_weights(remapped())
 
     def post_load_weights(self):
         absorb_mla_kv_b_proj(self.model.midlayer.self_attn)

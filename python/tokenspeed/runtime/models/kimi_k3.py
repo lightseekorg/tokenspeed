@@ -4067,8 +4067,13 @@ class KimiLinearMoE(nn.Module):
                 routed_input = quantizer.quantize(routed_input, pdl_enabled())
 
             if shared_communication is None and replica_tokens > 0:
-                # Opened after the routed front, whose projections the shared GEMMs would slow.
-                with fork.branch_after_main():
+                # After the routed front where main dispatches next: beside the front the shared GEMMs slow it.
+                branch = (
+                    fork.branch
+                    if self.execution_plan.owns_ep_communication
+                    else fork.branch_after_main
+                )
+                with branch():
                     if shared_activated is None:
                         # The TP partial stays live until RS on this same stream.
                         # Intervening routed communication uses the separate EP group.
@@ -6818,8 +6823,12 @@ class KimiLinearForCausalLM(BaseCausalLM):
             if not is_scale and loaded_weight.dtype not in _FP8_WEIGHT_DTYPES:
                 return False  # bf16 checkpoints keep the existing fused path
             entry = fp8_fused_pending.setdefault(base, {})
-            entry[f"{leaf}.{'scale' if is_scale else 'weight'}"] = loaded_weight
+            piece = f"{leaf}.{'scale' if is_scale else 'weight'}"
+            entry[piece] = loaded_weight
             if len(entry) < 2 * len(fp8_fused_segments):
+                # The stream owns ``loaded_weight`` only until the next tensor
+                # is requested: a piece that waits is kept as a copy.
+                entry[piece] = loaded_weight.clone()
                 return True
             pieces = fp8_fused_pending.pop(base)
             # The checkpoint gate is globally head-sharded; take this

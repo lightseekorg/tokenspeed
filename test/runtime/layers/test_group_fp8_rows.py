@@ -20,13 +20,14 @@
 
 """Producers hand block-FP8 linears rows they quantized (``GroupFp8Rows``)."""
 
+import importlib.util
 import os
 import sys
+from pathlib import Path
 
 import pytest
 import torch
 from tokenspeed_kernel.platform import ArchVersion, current_platform
-from torch.profiler import ProfilerActivity, profile
 
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -34,6 +35,13 @@ sys.path.insert(
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=30, suite="runtime-1gpu")
+
+_KERNEL_TEST_UTILS = (
+    Path(__file__).resolve().parents[3] / "tokenspeed-kernel/test/utils.py"
+)
+_spec = importlib.util.spec_from_file_location("kernel_test_utils", _KERNEL_TEST_UTILS)
+_kernel_test_utils = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_kernel_test_utils)
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -111,10 +119,9 @@ def test_norm_output_rows_feed_the_gemm_without_a_quantize_launch(monkeypatch, m
         group_fp8_out_q_a=(fp8.codes, fp8.scales),
     )
     apply_on_rows(layer, rows, fp8)
-    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+    with _kernel_test_utils.recorded_triton_launches() as launched:
         actual = apply_on_rows(layer, rows, fp8)
-        torch.cuda.synchronize()
-    launched = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
+    assert launched
     assert not any("quantize" in name for name in launched), launched
     exact, magnitude = _reference(rows, layer)
     bound = 2.0**-8 * exact.abs() + 2.0**-16 * magnitude
@@ -175,10 +182,9 @@ def test_swiglu_rows_feed_the_down_projection_in_one_launch(monkeypatch, m):
     activation = SiluAndMul(10.0)
     gate_up = (torch.randn(m, 1024, device="cuda") * 3).bfloat16()
     layer.forward_with_activation(gate_up, activation)
-    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+    with _kernel_test_utils.recorded_triton_launches() as launched:
         actual, _ = layer.forward_with_activation(gate_up, activation)
-        torch.cuda.synchronize()
-    launched = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
+    assert launched
     # Where the decode GEMM quantizes BF16 rows itself it also computes their
     # SwiGLU; from there on one kernel computes the SwiGLU and its codes.
     in_gemm = m <= 16
@@ -203,10 +209,9 @@ def test_swiglu_group32_rows_equal_the_two_launches(monkeypatch, m):
     gate_up = (torch.randn(m, 512, device="cuda") * 3).bfloat16()
     gate_up[0, :32] = 0
     layer.forward_with_activation(gate_up, activation)
-    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+    with _kernel_test_utils.recorded_triton_launches() as launched:
         actual, _ = layer.forward_with_activation(gate_up, activation)
-        torch.cuda.synchronize()
-    launched = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
+    assert launched
     assert any("silu_and_mul_fp8_group32" in name for name in launched), launched
     assert not any("quantize" in name for name in launched), launched
     assert torch.equal(actual, layer(activation(gate_up))[0])
