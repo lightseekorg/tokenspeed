@@ -185,11 +185,7 @@ class PooledSamplingBackend(SamplingBackend):
             (max_pad_bs,), dtype=torch.int32, device=config.device
         )
         self._predict_max = max_pad_bs * max_n
-        self._output_pack_buf = torch.zeros(
-            (self._predict_max + max_pad_bs,),
-            dtype=torch.int32,
-            device=config.device,
-        )
+        self._allocate_output_pack(self._predict_max + max_pad_bs, max_pad_bs)
         self._predict_buf = self._output_pack_buf[: self._predict_max]
         self._accept_length_buf = self._output_pack_buf[self._predict_max :]
         self._accept_index_buf = torch.zeros(

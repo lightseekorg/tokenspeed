@@ -1722,9 +1722,10 @@ masking, supported configurations, and cost.
 `sample()` and `verify()` land their outputs in each sampling backend's
 persistent output buffers, on eager and replay alike. When tokens and accept
 lengths share one region (`_output_pack_buf`, where every `verify()` lands
-them), `get_packed_output_d2h` brings both back in one device-to-host copy;
-otherwise (`sonic`, which returns its own token and length buffers) it returns
-None and the executor makes two. The stop conditions cut the returned accept
+them), `get_packed_output_d2h` brings both back in one device-to-host copy,
+together with the request ends that the stop conditions wrote behind that
+region; otherwise (`sonic`, which returns its own token and length buffers) it
+returns None and the executor makes three. The stop conditions cut the returned accept
 lengths in place (0 for a stopped request), so a backend whose decode rows
 return a buffer of ones refills it on every call, as `sonic` and FlashInfer do.
 

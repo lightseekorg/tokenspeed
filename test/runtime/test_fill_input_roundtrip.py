@@ -422,11 +422,15 @@ def test_state_writes_take_the_batch_rows_then_the_sink_row(buffers):
     op = scheduler.next_execution_plan().forward[0]
     assert op.num_extends() == 0 and len(op.request_ids) == 2
     ib.state_write_req_pool_indices_buf.fill_(-1)
+    ib.input_lengths_buf.fill_(-1)
     _fill(ib, runtime, op)
 
     rows = ib.state_write_req_pool_indices_buf.tolist()
     assert rows[:2] == list(op.request_pool_indices)
     assert rows[2:] == [PAD_POOL] * (MAX_BS - 2)
+    assert ib.input_lengths_buf.tolist() == list(op.input_lengths) + [0] * (
+        MAX_TOKENS - 2
+    )
     assert ib.execution_slots_buf.tolist() == list(op.execution_slots) + [pad] * (
         MAX_BS - 2
     )

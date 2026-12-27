@@ -345,6 +345,10 @@ class SamplingBackend(ABC):
         self._predict_buf: torch.Tensor = self._output_pack_buf
         self._accept_length_buf: torch.Tensor = self._output_pack_buf
         self._accept_index_buf: torch.Tensor = self._output_pack_buf
+        self._host_outputs_buf: torch.Tensor = self._output_pack_buf
+        # Per row, whether the device ended the request; the executor's stop
+        # conditions write it.
+        self.request_ends_buf: torch.Tensor = self._output_pack_buf
         self._allocate_verify_outputs(config.max_bs, config.max_draft_tokens_per_req)
 
     @staticmethod
@@ -429,16 +433,24 @@ class SamplingBackend(ABC):
         sends.
         """
         self._predict_max = max_rows * max_n
-        self._output_pack_buf = torch.zeros(
-            (verify_outputs_words(max_rows, max_n),),
-            dtype=torch.int32,
-            device=self.config.device,
-        )
+        self._allocate_output_pack(verify_outputs_words(max_rows, max_n), max_rows)
         self._predict_buf = self._output_pack_buf[: self._predict_max]
         self._accept_length_buf = self._output_pack_buf[
             self._predict_max : self._predict_max + max_rows
         ]
         self._accept_index_buf = self._output_pack_buf[self._predict_max + max_rows :]
+
+    def _allocate_output_pack(self, words: int, max_rows: int) -> None:
+        """Allocate the packed outputs, with ``max_rows`` request ends behind them.
+
+        One host copy covers both. The request ends are no part of the pack:
+        every rank writes its own after ``broadcast_verify_outputs``.
+        """
+        self._host_outputs_buf = torch.zeros(
+            (words + max_rows,), dtype=torch.int32, device=self.config.device
+        )
+        self._output_pack_buf = self._host_outputs_buf[:words]
+        self.request_ends_buf = self._host_outputs_buf[words:]
 
     def _allocate_pool_index_buffer(self, max_rows: int) -> None:
         """Size the int32 pool-index staging buffer for up to ``max_rows`` rows."""
@@ -988,12 +1000,12 @@ class SamplingBackend(ABC):
         self,
         output_tokens: torch.Tensor,
         output_lengths: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        """One D2H of the packed predict+accept_length region.
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """One D2H of the output tokens, their lengths and ``request_ends_buf``.
 
         Applies when both outputs alias into ``_output_pack_buf``, where
         ``verify()`` lands them (and a backend's ``sample()`` may). Otherwise
-        returns None and the caller falls back to two D2Hs.
+        returns None and the caller falls back to one D2H each.
         """
         if (
             output_tokens.data_ptr() != self._output_pack_buf.data_ptr()
@@ -1002,15 +1014,17 @@ class SamplingBackend(ABC):
             return None
         n_t = output_tokens.numel()
         n_l = output_lengths.numel()
-        # Copy the whole [0, predict_max + n_l). The gap [n_t, predict_max)
-        # is stale padding (max_bs * max_n  vs.  bs * n) — small enough that
-        # the saved launch beats the wasted bandwidth.
-        size = self._predict_max + n_l
-        cpu_pack = torch.empty(size, dtype=torch.int32, pin_memory=True)
-        cpu_pack.copy_(self._output_pack_buf[:size], non_blocking=True)
+        # Copy the whole buffer, with the rows this batch does not use and
+        # accept_index in between — small enough that the saved launches beat
+        # the wasted bandwidth.
+        cpu_pack = torch.empty(
+            self._host_outputs_buf.numel(), dtype=torch.int32, pin_memory=True
+        )
+        cpu_pack.copy_(self._host_outputs_buf, non_blocking=True)
         return (
             cpu_pack[:n_t].view(output_tokens.shape),
             cpu_pack[self._predict_max : self._predict_max + n_l],
+            cpu_pack[self._output_pack_buf.numel() :],
         )
 
     @abstractmethod
