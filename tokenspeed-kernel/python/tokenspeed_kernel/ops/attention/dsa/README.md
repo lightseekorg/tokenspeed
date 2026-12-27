@@ -837,7 +837,8 @@ that plan. All tiles share the original page storage. Forced windows reuse
 the tile's pages with the general scorer.
 
 Changing the decode budget requires rebuilding the metadata. The owned
-merge requires one tile. The full merge can exchange several complete tiles
+merge scores every prepared decode tile into one score buffer, then runs one
+gather and one selection. The full merge can exchange several complete tiles
 together.
 
 The kernel mode distinguishes a KVP candidate plan from a replicated

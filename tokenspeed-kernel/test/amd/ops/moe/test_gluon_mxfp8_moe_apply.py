@@ -539,7 +539,7 @@ def test_gfx950_timed_bank_kernels_keep_the_bits(monkeypatch, routing):
     # Every decode row count and one on each side, both sides of the prefill
     # switches, and chunks with and without a partial tail.
     chunks = (2047, 2048, 2049, 2560, 4095, 4096, 4097, 5376, 7192, 8192)
-    for rows in (*range(31, 130), *chunks):
+    for rows in (*range(31, 258), *chunks):
         x = torch.randn((rows, 6144), generator=generator, device="cuda").bfloat16()
         weights, ids = _routing(rows, 256, 8, "cuda", generator)
         if routing == "one-expert":
@@ -566,6 +566,12 @@ def test_gfx950_timed_bank_kernels_keep_the_bits(monkeypatch, routing):
             mm.gluon_mxfp8_moe_routes_prefill_mm_gfx950,
         )
     }
+    for rows, kernel in (
+        (256, mm.gluon_mxfp8_moe_routes_decode_mm_gfx950),
+        (257, mm.gluon_block_scaled_moe_routes_mm_gfx950),
+    ):
+        w13, w2, _ = select(rows, ("mxfp8", "mxfp8"), True, True)
+        assert (w13.kernel, w2.kernel) == (kernel, kernel), rows
 
 
 @gfx950
@@ -598,7 +604,7 @@ def test_gfx950_startup_compiles_every_row_class(experts, local, hidden, ispp, t
     with kernel_warmup(enabled=True, decode_bounds=None):
         run(24)
         run(8192)
-    edges = (16, 32, 64, 128, 512, 1024, 2048, 4096)
+    edges = (16, 32, 64, 128, 256, 512, 1024, 2048, 4096)
     with assert_no_triton_compile(
         _route_and_block_quantize,
         _swiglu_quantize,
