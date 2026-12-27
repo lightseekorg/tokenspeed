@@ -3870,8 +3870,9 @@ every load before the first store, the state last: CDNA retires loads and
 stores through one in-order counter, so the convolution and gate projection
 overlap the state load only with no store queued behind it. Below four
 requests, windows of four to eight tokens whose gate the kernel projects (with
-at most 32 accepted records to replay) run
-`gluon_kda_retained_verify_split_gfx950`: one four-wave program
+at most 32 accepted records to replay and a QKV ring in the projection's
+dtype, since each convolution tap reads one or the other through one pointer)
+run `gluon_kda_retained_verify_split_gfx950`: one four-wave program
 per value split of a request head, as many splits as keep each program on its
 own CU, at most eight. Every program convolves the window's Q and K and
 projects its gates, but convolves only its own value rows. It issues every load
@@ -3886,7 +3887,8 @@ kernel's lane order (`HEAD_LANES` selects the per-head kernel's instead), so
 its results match bit for bit. Its body is the device function
 `kda_retained_verify_split_program`, which a persistent launch may call for one
 (request, value split) item after another on a fixed set of workgroups with
-`WARPS` waves. Other windows walk state panels. They batch gate projection and
+`WARPS` waves; it statically asserts that the ring and projection dtypes
+match. Other windows walk state panels. They batch gate projection and
 Q/K normalization for
 windows of 4–16 tokens, and project the gate in the kernel up to 64 rows and
 from six tokens per request; a whole-head launch with an in-kernel gate also

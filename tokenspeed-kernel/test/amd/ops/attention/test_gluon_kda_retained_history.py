@@ -1233,7 +1233,7 @@ def test_retained_gfx950_split_verify_records_past_int32_offsets():
 
 
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 split verify")
-def test_retained_gfx950_split_verify_fp16_projection_bf16_ring():
+def test_retained_gfx950_split_verify_fp16_projection_bf16_ring(monkeypatch):
     """An FP16 projection beside a BF16 ring, which the split kernel cannot
     read through one pointer, verifies (and warms every request count) on
     the other plans as beside an FP16 ring holding the same rows."""
@@ -1267,6 +1267,12 @@ def test_retained_gfx950_split_verify_fp16_projection_bf16_ring():
         )
     for matching, mixed in zip(*results):
         assert torch.equal(mixed, matching)
+    # A caller that runs the split kernel on such a pair fails to compile
+    # with the device function's message, which the kernel's error chains.
+    monkeypatch.setattr(DECODE, "_kda_split_verify", lambda *_: True)
+    with pytest.raises(Exception) as failure:
+        DECODE._launch_kda_verify_gfx950(**{**inputs, "qkv_ring": ring.bfloat16()})
+    assert "the ring must hold the projection's dtype" in str(failure.getrepr())
 
 
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 head verify")

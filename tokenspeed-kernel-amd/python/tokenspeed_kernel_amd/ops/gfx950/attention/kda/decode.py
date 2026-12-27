@@ -1464,8 +1464,16 @@ def kda_retained_verify_split_program(
     value-split panel kernel's equations and lane layout bit for bit. A
     norm_gate (one value split) applies the gated output RMSNorm as the
     per-head kernel does.
+
+    ``qkv_ring`` must hold ``mixed_qkv``'s dtype: each convolution tap reads
+    the projection or the ring through one pointer.
     """
     gl.static_assert(D == 128, "split verify convolves 128-channel heads")
+    gl.static_assert(
+        mixed_qkv.dtype.element_ty == qkv_ring.dtype.element_ty,
+        "split verify reads each tap through one pointer: the ring must hold "
+        "the projection's dtype",
+    )
     gl.static_assert(TOKEN_WIDTH <= 8, "split verify stages up to eight tokens")
     gl.static_assert(TOKENS_PER_SEQUENCE <= TOKEN_WIDTH)
     ROWS: gl.constexpr = D // VALUE_SPLITS
