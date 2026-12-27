@@ -581,3 +581,37 @@ print(json.dumps({"fork": "passed", "fresh_process": "passed"}))
         "fork": "passed",
         "fresh_process": "passed",
     }
+
+
+def _thp_enabled():
+    with open("/proc/self/status") as status:
+        return dict(line.split(":", 1) for line in status)["THP_enabled"].strip() == "1"
+
+
+@pytest.mark.parametrize(
+    ("hip", "tunables", "inside"),
+    [
+        ("7.2", "glibc.malloc.hugetlb=1", False),
+        ("7.2", "glibc.malloc.hugetlb=0", True),
+        (None, "glibc.malloc.hugetlb=1", True),
+    ],
+)
+def test_rocm_small_pages_only_in_the_block(monkeypatch, hip, tunables, inside):
+    monkeypatch.setattr(torch.version, "hip", hip)
+    monkeypatch.setenv("GLIBC_TUNABLES", tunables)
+    assert _thp_enabled()
+    with pytest.raises(ValueError), launcher.rocm_small_pages():
+        assert _thp_enabled() == inside
+        raise ValueError
+    assert _thp_enabled()
+
+
+def test_rocm_small_pages_goes_on_when_prctl_is_denied(monkeypatch):
+    def denied(disabled):
+        raise PermissionError
+
+    monkeypatch.setattr(torch.version, "hip", "7.2")
+    monkeypatch.setenv("GLIBC_TUNABLES", "glibc.malloc.hugetlb=1")
+    monkeypatch.setattr(launcher, "set_thp_disabled", denied)
+    with launcher.rocm_small_pages():
+        assert _thp_enabled()

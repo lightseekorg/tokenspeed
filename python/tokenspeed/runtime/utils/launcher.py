@@ -30,12 +30,14 @@ import re
 import socket
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from collections.abc import Mapping as EnvironmentMapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import psutil
+
+from tokenspeed.runtime.utils.process import set_thp_disabled
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.distributed.mapping import Mapping
@@ -333,6 +335,36 @@ def set_pinned_allocator_default() -> None:
         os.environ["GLIBC_TUNABLES"] = tunables
     if added:
         os.environ[key] = config
+
+
+@contextlib.contextmanager
+def rocm_small_pages() -> Iterator[None]:
+    """Keep memory this process first touches in the block in 4 KiB pages.
+
+    ``ROCM_HOST_REGISTRATION_TUNABLE`` puts all of malloc in transparent huge
+    pages, not only the pinned host buffers it is for. Copies of heap tensors
+    to the GPU, as in a weight load, can then hit a GPU page fault. Buffers
+    allocated after the block get huge pages again. No effect in a process
+    started without the tunable.
+    """
+    import torch
+
+    tunable = "=".join(ROCM_HOST_REGISTRATION_TUNABLE)
+    if not torch.version.hip or tunable not in os.environ.get(
+        "GLIBC_TUNABLES", ""
+    ).split(":"):
+        yield
+        return
+    try:
+        previous = set_thp_disabled(True)
+    except OSError as error:
+        logger.warning(f"cannot turn off transparent huge pages: {error}")
+        yield
+        return
+    try:
+        yield
+    finally:
+        set_thp_disabled(previous)
 
 
 def warn_rocm_numa_balancing() -> None:

@@ -39,6 +39,8 @@ import psutil
 _process_shutdown_started = False
 
 _PR_SET_PDEATHSIG = 1
+_PR_SET_THP_DISABLE = 41
+_PR_GET_THP_DISABLE = 42
 
 if sys.platform.startswith("linux"):
     # Bound once so a post-fork child (a ``preexec_fn``) only calls prctl.
@@ -106,6 +108,21 @@ def kill_process_tree(
             itself.send_signal(signal.SIGQUIT)
         except psutil.NoSuchProcess:
             pass
+
+
+def set_thp_disabled(disabled: bool) -> bool:
+    """Set whether the kernel gives this process no new transparent huge pages.
+
+    Applies to all threads. Existing huge pages stay. Linux only.
+
+    Returns:
+        The previous setting.
+    """
+    previous = _libc.prctl(_PR_GET_THP_DISABLE, 0, 0, 0, 0)
+    if previous < 0 or _libc.prctl(_PR_SET_THP_DISABLE, int(disabled), 0, 0, 0) != 0:
+        errno = ctypes.get_errno()
+        raise OSError(errno, os.strerror(errno))
+    return bool(previous)
 
 
 def set_parent_death_signal(parent_pid: int) -> None:
