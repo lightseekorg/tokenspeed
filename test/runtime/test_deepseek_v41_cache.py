@@ -8062,28 +8062,20 @@ def test_refresh_decode_metadata_incremental_slot_tables():
 
 def test_executor_incremental_slot_table_wiring_and_draft_guard():
     """Verify ModelExecutor slot-table wiring and distinct-drafter guard."""
-    from contextlib import nullcontext
-    from types import SimpleNamespace
-
     from tokenspeed.runtime.execution.model_executor import ModelExecutor
     from tokenspeed.runtime.layers.attention.backends.base import CachePoolBinding
     from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
         build_managed_cache_metadata,
     )
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
 
     backend = _backend("cpu", 4)
     backend.init_incremental_slot_tables(12)
 
-    contract = SimpleNamespace(
-        group_specs=(
-            SimpleNamespace(group_id=R1, attn_kind="full"),
-            SimpleNamespace(group_id=R2, attn_kind="full"),
-            SimpleNamespace(group_id=SWA, attn_kind="swa"),
-            SimpleNamespace(group_id=TAIL, attn_kind="swa"),
-        ),
-        virtual_block_counts={R1: 128, R2: 128, SWA: 128, TAIL: 128},
-    )
-    memory_saver = SimpleNamespace(named_region=lambda _name: nullcontext())
+    contract = backend.cache_pool.arena.runtime_contract
+    memory_saver = TorchMemorySaverAdapter.create(False, device="cpu")
 
     executor = ModelExecutor.__new__(ModelExecutor)
     executor.attn_backend = backend
@@ -8114,8 +8106,9 @@ def test_executor_incremental_slot_table_wiring_and_draft_guard():
     # back to dense tables for global groups.
     executor.draft_attn_backend = CachePoolBinding()
     assert executor._incremental_decode_slot_tables(op, (10, 11)) is None
-    assert backend._slot_admission_ids[2] == -1
-    assert backend._slot_admission_ids[5] == -1
+    for gid in (R1, R2):
+        assert backend._slot_table_adm[gid][2] == -1
+        assert backend._slot_table_adm[gid][5] == -1
     dense_meta = build_managed_cache_metadata(
         op,
         memory_saver_adapter=memory_saver,
@@ -8153,10 +8146,10 @@ def test_executor_incremental_slot_table_wiring_and_draft_guard():
     assert set(slot_bt.compact_windows) == {SWA, TAIL}
     assert not set(slot_bt)
     torch.testing.assert_close(
-        slot_bt.slot_tables[R1].table[2, :3],
+        slot_bt.slot_tables[R1].slot_table[2, :3],
         torch.tensor([1, 2, 3], dtype=torch.int32),
     )
     torch.testing.assert_close(
-        slot_bt.slot_tables[R2].table[5, :3],
+        slot_bt.slot_tables[R2].slot_table[5, :3],
         torch.tensor([13, 14, 15], dtype=torch.int32),
     )
