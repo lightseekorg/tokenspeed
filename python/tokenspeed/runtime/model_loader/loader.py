@@ -1045,7 +1045,7 @@ class ShardedStateLoader(BaseModelLoader):
             ]
             state_dict = self._filter_subtensors(model.state_dict())
             for path in filepaths:
-                with safe_open(path, framework="pt") as f:
+                with rocm_small_pages(), safe_open(path, framework="pt") as f:
                     for key in f.keys():  # noqa: SIM118
                         tensor = f.get_tensor(key)
                         # If loading with LoRA enabled, additional padding may

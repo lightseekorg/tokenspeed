@@ -589,6 +589,12 @@ def _thp_enabled():
         return dict(line.split(":", 1) for line in status)["THP_enabled"].strip() == "1"
 
 
+@pytest.fixture
+def thp_on():
+    if not _thp_enabled():
+        pytest.skip("this process started with huge pages off")
+
+
 @pytest.mark.parametrize(
     ("hip", "tunables", "inside"),
     [
@@ -598,17 +604,16 @@ def _thp_enabled():
         (None, "glibc.malloc.hugetlb=1", True),
     ],
 )
-def test_rocm_small_pages_only_in_the_block(monkeypatch, hip, tunables, inside):
+def test_rocm_small_pages_only_in_the_block(monkeypatch, thp_on, hip, tunables, inside):
     monkeypatch.setattr(torch.version, "hip", hip)
     monkeypatch.setenv("GLIBC_TUNABLES", tunables)
-    assert _thp_enabled()
     with pytest.raises(ValueError), launcher.rocm_small_pages():
         assert _thp_enabled() == inside
         raise ValueError
     assert _thp_enabled()
 
 
-def test_rocm_small_pages_goes_on_when_prctl_is_denied(monkeypatch):
+def test_rocm_small_pages_goes_on_when_prctl_is_denied(monkeypatch, thp_on):
     def denied(state):
         raise PermissionError
 
@@ -619,7 +624,7 @@ def test_rocm_small_pages_goes_on_when_prctl_is_denied(monkeypatch):
         assert _thp_enabled()
 
 
-def test_rocm_small_pages_keeps_an_earlier_state(monkeypatch):
+def test_rocm_small_pages_keeps_an_earlier_state(monkeypatch, thp_on):
     monkeypatch.setattr(torch.version, "hip", "7.2")
     monkeypatch.setenv("GLIBC_TUNABLES", "glibc.malloc.hugetlb=1")
     before = process.set_thp_disabled(1)
