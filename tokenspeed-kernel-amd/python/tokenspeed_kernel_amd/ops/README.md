@@ -4129,12 +4129,8 @@ one LDS sum. Each program raises its rows' keys with device-scope
 `atomic_max`, waits for its raises (`s_waitcnt vmcnt(0)` and a barrier) and
 arrives on one relaxed counter; the last arriver exchanges the keys back to
 zero and writes them out. Device-scope atomics are performed at the memory
-side, so the arrival needs no acquire/release: an `acq_rel` arrival wrote
-back and invalidated L2 in every program and cost 2 us a step. On MI355X a
-step takes 9.4 us at one row against 8.2 us for the hipBLASLt bias GEMM
-alone; a K3.1 walk at TP8 (one step launch and one Iris word MAX a position,
-then a pick) took 96 us against 148 us at 1 request x 7 steps and 82 us
-against 134 us at 8 requests x 5 steps.
+side, so the arrival needs no acquire/release: an `acq_rel` arrival would
+write back and invalidate L2 in every program.
 
 ## MoE
 

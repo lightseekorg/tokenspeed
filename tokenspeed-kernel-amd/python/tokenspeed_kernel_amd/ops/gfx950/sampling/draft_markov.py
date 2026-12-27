@@ -53,9 +53,9 @@ _INT32_MAX = gl.constexpr(2**31 - 1)
 _LOW32 = gl.constexpr(0xFFFFFFFF)
 _SIGN32 = gl.constexpr(0x80000000)
 _SIGN64 = gl.constexpr(0x8000000000000000)
-# Projection columns per program: 320 programs over a 20480-column shard
-# measured fastest (64 columns: 9.4 us at one row on MI355X; 32: 12.4, 128:
-# 10.4), balancing weight bytes in flight against key raises.
+# Projection columns per program: 64 (320 programs over a 20480-column shard)
+# beat 32 and 128 on MI355X, balancing weight bytes in flight against key
+# raises.
 _BLOCK_N = 64
 # Byte offsets of the 32-bit buffer instructions.
 _MAX_BUFFER_BYTES = 1 << 31
@@ -254,8 +254,8 @@ def gluon_draft_markov_shard_keys_gfx950(
     # Raise the rows' keys, then arrive once every wave's raise has landed.
     # Device-scope atomics are performed at the memory side, so relaxed ones
     # suffice: the last arriver's exchange is issued after every raise was
-    # acknowledged. An acq_rel arrival writes back and invalidates the L2 of
-    # every program (13 us a step instead of 11 at 320 programs).
+    # acknowledged. An acq_rel arrival would write back and invalidate the L2
+    # of every program.
     gl.atomic_max(keys_ws_ptr + o_m, row_key, mask=row_ok, sem="relaxed", scope="gpu")
     wait_vmem()
     gl.barrier()
