@@ -260,7 +260,7 @@ def kernel_supports_madv_collapse(osrelease_path: str) -> bool:
 def _tunable_value(tunables: str, name: str) -> str | None:
     """The value glibc takes for ``name`` from ``tunables``: the last one set."""
     entries = [entry.partition("=") for entry in tunables.split(":")]
-    values = [value for key, _, value in entries if key == name]
+    values = [value for key, sep, value in entries if sep and key == name]
     return values[-1] if values else None
 
 
