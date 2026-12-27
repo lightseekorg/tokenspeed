@@ -415,8 +415,8 @@ public:
             }
             return;
         }
-        constexpr auto kWordBits = static_cast<std::size_t>(kInlineOccupancySlots);
-        const std::size_t num_words = (static_cast<std::size_t>(parent.slots) + kWordBits - 1) / kWordBits;
+        const std::size_t num_words =
+            CeilDiv(static_cast<std::size_t>(parent.slots), static_cast<std::size_t>(kInlineOccupancySlots));
         const std::uint64_t* const words = parent.wide_occupancy.get();
         _assert(words != nullptr, "wide LCM parent missing occupancy words");
         for (std::size_t w = 0; w < num_words; ++w) {
