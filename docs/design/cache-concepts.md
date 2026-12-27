@@ -3343,6 +3343,11 @@ verify workspace; its index-K rows are packed in the plane's own format
 recipe's bytes and the leaf's allocation follow one row width and the
 gather hands the indexer the plane's form, sharded pages or not.
 
+Ordinary DSA stores index keys on every layer unless the model specifies
+`DSAConfig.index_layer_ids`. These local layer IDs identify the layers that
+compute a selection. Layers that reuse it keep their latent KV alone.
+The draft has its own configuration and layer numbering.
+
 Consumers bind a pool's compute view and read its arena's runtime contract.
 Views sharing an arena share that contract, rather than accepting separately
 injected copies of its geometry. Batch metadata retains the same contract for
