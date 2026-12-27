@@ -1075,6 +1075,8 @@ def test_retained_gfx950_chunk_verify_selection():
     assert not DECODE._kda_chunk_verify(24, 8, False, 16, -7.0, True)
     assert not DECODE._kda_chunk_verify(24, 6, True, 16, -5.0, True)
     assert not DECODE._kda_chunk_verify(24, 6, False, 16, -5.0, False)
+    # Past 32 records to replay the window stays on the per-head kernel.
+    assert not DECODE._kda_chunk_verify(24, 6, False, 40, -5.0, True)
 
 
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 closed-form verify")
@@ -1243,6 +1245,61 @@ def test_retained_gfx950_split_verify_matches_panels_bitwise(
         assert torch.equal(split_result, panel_result)
 
 
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 closed-form verify")
+@pytest.mark.parametrize("batch,width,start", [(4, 6, 4), (5, 8, 8)])
+def test_retained_gfx950_chunk_verify_matches_head_records_bitwise(
+    batch, width, start, monkeypatch
+):
+    """The closed form keeps the per-head kernel's convolution, norms, key
+    and decay records and ring rows bit for bit."""
+    results = []
+    for chunk_min_batch in (DECODE._CHUNK_VERIFY_MIN_BATCH, 1):
+        monkeypatch.setattr(DECODE, "_CHUNK_VERIFY_MIN_BATCH", chunk_min_batch)
+        assert DECODE._kda_chunk_verify(batch, width, False, 16, -5.0, True) == (
+            chunk_min_batch == 1
+        )
+        inputs = _split_verify_inputs(batch, width, start)
+        DECODE._launch_kda_verify_gfx950(**inputs)
+        results.append(
+            (inputs["retained_key"], inputs["retained_decay"], inputs["qkv_ring"])
+        )
+    for head_result, chunk_result in zip(*results):
+        assert torch.equal(chunk_result, head_result)
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 closed-form verify")
+def test_retained_gfx950_chunk_verify_ignores_padded_fp16_overflow(monkeypatch):
+    """One live token in a four-token FP16 window: the padded rows repeat its
+    input, whose doubled key channel overflows FP16 and normalizes to NaN.
+    The closed form matches the token loop, which never reads those rows."""
+    width, channel = 4, 128  # The first K channel of the only head.
+    inputs = _split_verify_inputs(1, width, 0, heads=1)
+    for name in ("mixed_qkv", "f_a_out", "beta_logits"):
+        inputs[name] = inputs[name][:1].half()
+    inputs["f_b_weight"] = inputs["f_b_weight"].half()
+    inputs["qkv_ring"] = inputs["qkv_ring"].half()
+    inputs["query_start_loc"] = torch.tensor([0, 1], device="cuda", dtype=torch.int32)
+    # The live key convolves to 32768; a padded row's to 65536, past FP16.
+    inputs["mixed_qkv"][0, channel] = 32768
+    inputs["qkv_ring"][:, :, channel] = 0
+    inputs["conv_weights"][channel] = torch.tensor([0.0, 0.0, 1.0, 1.0])
+    names = ("correction", "retained_key", "retained_decay")
+    results = []
+    for chunk_min_batch in (DECODE._CHUNK_VERIFY_MIN_BATCH, 1):
+        monkeypatch.setattr(DECODE, "_CHUNK_VERIFY_MIN_BATCH", chunk_min_batch)
+        run = {
+            **inputs,
+            **{name: inputs[name].clone() for name in (*names, "qkv_ring")},
+        }
+        output = DECODE._launch_kda_verify_gfx950(**run)
+        results.append((output, *(run[name][1, :, 0] for name in names)))
+    loop, chunk = results
+    assert torch.isfinite(chunk[0]).all()
+    torch.testing.assert_close(chunk[0], loop[0], atol=1e-3, rtol=1e-3)
+    for chunk_record, loop_record in zip(chunk[1:], loop[1:]):
+        torch.testing.assert_close(chunk_record, loop_record, atol=3e-6, rtol=3e-5)
+
+
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 split verify")
 def test_retained_gfx950_split_verify_does_not_recompile():
     # Batch, page counts, request strides and every retained arena stride
@@ -1321,11 +1378,16 @@ def test_retained_gfx950_split_verify_records_past_int32_offsets(chunked, monkey
 
 
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 split verify")
-def test_retained_gfx950_split_verify_rows_past_int32_offsets():
+@pytest.mark.parametrize("chunked", [False, True], ids=["split", "chunk"])
+def test_retained_gfx950_split_verify_rows_past_int32_offsets(chunked, monkeypatch):
     """The window's last projection rows and the ring rows around its head
     lie beyond 2^31 elements in views with large row strides."""
     width = 8
-    assert DECODE._kda_split_verify(1, width, False, 16, True)
+    if chunked:
+        monkeypatch.setattr(DECODE, "_CHUNK_VERIFY_MIN_BATCH", 1)
+        assert DECODE._kda_chunk_verify(1, width, False, 16, -5.0, True)
+    else:
+        assert DECODE._kda_split_verify(1, width, False, 16, True)
     inputs = _split_verify_inputs(1, width, 4, heads=1)
     # The head at row 9 of 11 reads ring row 8 and writes rows 9 and 10.
     inputs["qkv_ring_heads"].fill_(9)
