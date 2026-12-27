@@ -876,7 +876,7 @@ def cache_gather(cache, slots, cache_format, out):
     return _gather(cache, slots, cache_format, out)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["CS0", "SS0", "CAPACITY"])
 def _compressor_tail_scatter_kernel(
     Content,
     Scores,
@@ -1720,7 +1720,7 @@ def index_topk(
     return out
 
 
-@triton.jit(do_not_specialize=["N", "PAGES"])
+@triton.jit(do_not_specialize=["N", "PAGES", "C0", "G0"])
 def _compressor_pool(
     CONTENT,
     SCORES,
@@ -1733,11 +1733,12 @@ def _compressor_pool(
     EPS: tl.constexpr,
     HAS_NORM: tl.constexpr,
     # The row count is the forward's token count; a constexpr here would
-    # recompile the kernel for every new prefill length.
+    # recompile the kernel for every new prefill length. Row strides C0 and G0
+    # stay runtime so standalone and joint compressor outputs share one build.
     N,
-    C0: tl.constexpr,
+    C0,
     C1: tl.constexpr,
-    G0: tl.constexpr,
+    G0,
     G1: tl.constexpr,
     P0: tl.constexpr,
     S0: tl.constexpr,

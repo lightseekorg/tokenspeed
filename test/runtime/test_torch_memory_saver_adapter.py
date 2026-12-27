@@ -1721,6 +1721,82 @@ def test_shifted_mhc_weights_survive_repeated_memory_release():
 
 
 @torch.inference_mode()
+def _check_dsv41_fused_joint_q_and_compressor_on_cuda():
+    from test.runtime.test_deepseek_v41_fused_decode import (
+        _index_source_attention,
+        _load_decode_projections,
+        _load_indexer_q_projection,
+    )
+
+    from tokenspeed_kernel.platform import pdl_enabled
+
+    previous_pdl = pdl_enabled()
+    pdl_enabled(True)
+    try:
+        saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+        with saver.region(tag="weights", enable_cpu_backup=True):
+            attn = _index_source_attention(seed=4810)
+            _load_decode_projections(attn, seed=4811)
+            _load_indexer_q_projection(attn, seed=4812, scale_exp=123)
+            attn.prepare_fused_decode()
+            attn.prepare_joint_compressor()
+        buffers = (
+            attn.fused_joint_q_weight,
+            attn.fused_joint_q_scales,
+            attn.fused_q_weight,
+            attn.joint_compressor_weight,
+        )
+        assert all(b is not None for b in buffers)
+        assert attn.fused_q_weight.data_ptr() == attn.fused_joint_q_weight.data_ptr()
+        assert {
+            "fused_joint_q_weight",
+            "fused_joint_q_scales",
+            "joint_compressor_weight",
+        }.isdisjoint(attn.state_dict())
+        snapshots = [(b, b.data_ptr(), b.cpu().clone()) for b in buffers]
+        for _ in range(2):
+            attn.prepare_fused_decode()
+            attn.prepare_joint_compressor()
+            torch.cuda.synchronize()
+            saver.pause(tag="weights")
+            torch.cuda.empty_cache()
+            assert _ordinary_cuda_bytes() == 0
+            saver.resume(tag="weights")
+            for tensor, pointer, reference in snapshots:
+                assert tensor.data_ptr() == pointer
+                if tensor.dtype == torch.float8_e4m3fn:
+                    torch.testing.assert_close(
+                        tensor.cpu().view(torch.uint8),
+                        reference.view(torch.uint8),
+                        rtol=0,
+                        atol=0,
+                    )
+                else:
+                    torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
+    finally:
+        pdl_enabled(previous_pdl)
+
+
+def test_dsv41_fused_joint_q_and_compressor_survive_repeated_memory_release():
+    """Verify V4.1 fused joint Q and joint compressor survive weights sleep."""
+    from tokenspeed_kernel.ops.attention.dsv41.flash_mla import (
+        is_flash_mla_fused_decode_available,
+    )
+    from tokenspeed_kernel.platform import current_platform
+
+    if (
+        not torch.cuda.is_available()
+        or torch.version.hip is not None
+        or not current_platform().is_blackwell
+        or not is_flash_mla_fused_decode_available()
+    ):
+        pytest.skip("requires Blackwell CUDA with fused FlashMLA and memory saver")
+    _run_with_cuda_memory_saver(
+        _check_dsv41_fused_joint_q_and_compressor_on_cuda, timeout=180
+    )
+
+
+@torch.inference_mode()
 def _check_gdn_prefill_state_pages_on_cuda():
     from tokenspeed_kernel.ops.attention.gdn import gdn_chunk_prefill
     from tokenspeed_kernel.ops.attention.gdn.triton import prepare_prefill_state_inputs

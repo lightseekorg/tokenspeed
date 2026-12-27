@@ -6,6 +6,15 @@ native Blackwell kernel applies RoPE to Q, packs it as MXFP4 and rounds the
 scaled head weights once to BF16. A Reindex window can use the same rounded
 values for Full or native sparse scoring.
 
+Blackwell paged fused decode (`selected_attention_fp8` with `prefill_kv=None`)
+accepts 16-byte-aligned strided token rows with dense `[H, 512]` heads,
+matching Ascend. This allows a joint main-and-index FP8 query projection to
+split its output without copying either slice. Startup warmup compiles
+`_index_query_rope_quant` for both dense and strided query layouts, while
+`_compressor_pool` and `_compressor_tail_scatter_kernel` keep projection row
+strides as runtime parameters so standalone and joint compressor outputs share
+one compiled kernel.
+
 The native Blackwell DeepGEMM indexer writes BF16 logits and passes BF16 rows
 through masking, alignment, candidate gathering, and DeepSelect. Full dense and
 paged scoring reduce heads in FP32 by default. Set
