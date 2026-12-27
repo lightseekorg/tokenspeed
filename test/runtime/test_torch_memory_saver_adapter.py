@@ -354,6 +354,7 @@ def test_capture_segment_uses_thread_local_mode_and_preserves_rng_storage(
         "cache_layout",
         "cache_transfer",
         "workspace",
+        "kernel_state",
     ],
 )
 def test_named_buffers_preserve_contents_and_addresses_across_discard(
@@ -406,6 +407,7 @@ def test_named_buffer_scope_is_restored_after_failure(memory, buffers):
         "cache_layout",
         "cache_transfer",
         "workspace",
+        "kernel_state",
     ],
 )
 def test_disabled_named_region_leaves_allocations_resident(memory, buffers, name):
@@ -422,6 +424,79 @@ def test_unknown_named_region_is_rejected(memory, enabled):
     with pytest.raises(KeyError, match="unknown_owner"):
         with saver.named_region("unknown_owner"):
             pytest.fail("unknown region entered its allocation scope")
+
+
+def _segment_pool(tensor: torch.Tensor) -> tuple[int, int]:
+    address = tensor.data_ptr()
+    for segment in torch.cuda.memory_snapshot():
+        if segment["address"] <= address < segment["address"] + segment["total_size"]:
+            return tuple(segment["segment_pool_id"])
+    raise AssertionError("tensor outside every allocator segment")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA allocator")
+def test_disabled_kernel_state_keeps_out_of_transient_segments():
+    saver = adapter.TorchMemorySaverAdapter.create(enable=False, device="cuda")
+    torch.cuda.empty_cache()
+    reserved = torch.cuda.memory_reserved()
+    transient = torch.empty(64 << 20, dtype=torch.uint8, device="cuda")
+    del transient
+    with saver.named_region("kernel_state"):
+        state = torch.zeros(12 << 20, dtype=torch.uint8, device="cuda")
+        with saver.named_region("kernel_state"):
+            nested = torch.zeros(12 << 20, dtype=torch.uint8, device="cuda")
+    torch.cuda.empty_cache()
+    assert _segment_pool(nested) == _segment_pool(state)
+    assert _segment_pool(state) != (0, 0)
+    # The freed transient segment is released; only the state's stay.
+    assert torch.cuda.memory_reserved() - reserved <= 24 << 20
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA allocator")
+@pytest.mark.parametrize(
+    "name",
+    [
+        "executor_inputs",
+        "runtime_states",
+        "attention_state",
+        "cache_layout",
+        "cache_transfer",
+        "workspace",
+    ],
+)
+def test_disabled_named_regions_keep_the_default_pool_and_its_release(name):
+    saver = adapter.TorchMemorySaverAdapter.create(enable=False, device="cuda")
+    torch.cuda.empty_cache()
+    reserved = torch.cuda.memory_reserved()
+    with saver.named_region(name):
+        buffer = torch.empty(64 << 20, dtype=torch.uint8, device="cuda")
+    assert _segment_pool(buffer) == (0, 0)
+    del buffer
+    torch.cuda.empty_cache()
+    assert torch.cuda.memory_reserved() == reserved
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA allocator")
+def test_disabled_kernel_state_around_graph_capture():
+    saver = adapter.TorchMemorySaverAdapter.create(enable=False, device="cuda")
+    with saver.named_region("kernel_state"):
+        state = torch.zeros(1024, dtype=torch.float32, device="cuda")
+    source = torch.arange(1024, dtype=torch.float32, device="cuda")
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        with saver.named_region("kernel_state"):
+            scratch = source * 2
+        state.add_(scratch)
+    with saver.named_region("kernel_state"):
+        later = torch.zeros(1024, dtype=torch.float32, device="cuda")
+    # The capture owns what it allocates; state before and after it keeps its pool.
+    assert _segment_pool(scratch) == tuple(graph.pool())
+    assert _segment_pool(state) == _segment_pool(later) != (0, 0)
+    graph.replay()
+    graph.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(state, source * 4)
+    assert torch.count_nonzero(later).item() == 0
 
 
 @pytest.mark.parametrize("nccl_suspendable", [False, True])

@@ -744,13 +744,13 @@ class ModelExecutor:
             enable=config.enable_memory_saver, device=config.device
         )
         register_kernel_workspace_region(
-            partial(self.memory_saver_adapter.named_region, "workspace")
+            partial(self.memory_saver_adapter.named_region, "kernel_state")
         )
         register_hc_workspace_region(self.memory_saver_adapter)
         # Split-K and arrival counters (eager buffers and capture arenas) keep
         # their zeros and addresses across a release.
         set_zeroed_state_region(
-            partial(self.memory_saver_adapter.named_region, "workspace")
+            partial(self.memory_saver_adapter.named_region, "kernel_state")
         )
         self.model_runner = model_runner
         self.sampling_backend = sampling_backend
