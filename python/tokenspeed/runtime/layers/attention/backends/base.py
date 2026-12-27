@@ -452,18 +452,6 @@ class CachePoolBinding:
         """
         return frozenset()
 
-    def init_incremental_slot_tables(self, num_slots: int) -> None:
-        """Allocate persistent slot-indexed tables for incremental decode.
-
-        Called inside the ``attention_state`` memory-saver region after decode
-        buffers are initialized. Backends without incremental slot tables leave
-        this as a no-op.
-
-        Args:
-            num_slots: Total number of request-pool slots (including padding).
-        """
-        del num_slots
-
     def prepare_incremental_decode_tables(
         self, forward_op, admission_ids
     ) -> Mapping[str, object]:

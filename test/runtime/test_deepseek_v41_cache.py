@@ -8058,3 +8058,105 @@ def test_refresh_decode_metadata_incremental_slot_tables():
         },
     )
     assert backend.prepare_incremental_decode_tables(op_after_rebind, [10]) == {}
+
+
+def test_executor_incremental_slot_table_wiring_and_draft_guard():
+    """Verify ModelExecutor slot-table wiring and distinct-drafter guard."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.execution.model_executor import ModelExecutor
+    from tokenspeed.runtime.layers.attention.backends.base import CachePoolBinding
+    from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
+        build_managed_cache_metadata,
+    )
+
+    backend = _backend("cpu", 4)
+    backend.init_incremental_slot_tables(12)
+
+    contract = SimpleNamespace(
+        group_specs=(
+            SimpleNamespace(group_id=R1, attn_kind="full"),
+            SimpleNamespace(group_id=R2, attn_kind="full"),
+            SimpleNamespace(group_id=SWA, attn_kind="swa"),
+            SimpleNamespace(group_id=TAIL, attn_kind="swa"),
+        ),
+        virtual_block_counts={R1: 128, R2: 128, SWA: 128, TAIL: 128},
+    )
+    memory_saver = SimpleNamespace(named_region=lambda _name: nullcontext())
+
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.attn_backend = backend
+    executor.draft_attn_backend = None
+    executor._cache_runtime_contract = contract
+
+    r1_arr = np.array([[1, 2, 3, -1], [4, 5, 6, 7]], dtype=np.int32)
+    r2_arr = np.array([[11, 12, -1], [13, 14, 15]], dtype=np.int32)
+    swa_arr = np.array([[21, 22], [23, 24]], dtype=np.int32)
+    tail_arr = np.array([[31, 32], [33, 34]], dtype=np.int32)
+    op = _SlotForwardOp(
+        slots=[2, 5],
+        windows={
+            R1: (r1_arr, 4),
+            R2: (r2_arr, 3),
+            SWA: (swa_arr, 2),
+            TAIL: (tail_arr, 2),
+        },
+        spans={
+            R1: np.array([[0, 3], [0, 4]], dtype=np.int32),
+            R2: np.array([[0, 2], [0, 3]], dtype=np.int32),
+            SWA: np.array([[0, 2], [0, 2]], dtype=np.int32),
+            TAIL: np.array([[0, 2], [0, 2]], dtype=np.int32),
+        },
+    )
+
+    # Distinct draft backend returns before touching host mirrors and falls
+    # back to dense tables for global groups.
+    executor.draft_attn_backend = CachePoolBinding()
+    assert executor._incremental_decode_slot_tables(op, (10, 11)) is None
+    assert backend._slot_admission_ids[2] == -1
+    assert backend._slot_admission_ids[5] == -1
+    dense_meta = build_managed_cache_metadata(
+        op,
+        memory_saver_adapter=memory_saver,
+        device="cpu",
+        contract=contract,
+        num_requests=2,
+        validate_page_ids=False,
+        host_tables=False,
+        compact_group_ids=executor._compact_decode_group_ids(),
+        slot_tables=None,
+    )
+    dense_bt = dense_meta.tables(active_forward_op=op)
+    assert set(dense_bt) == {R1, R2, SWA, TAIL}
+    assert not dense_bt.slot_tables
+
+    # Shared or absent draft backend routes global groups to slot tables
+    # and skips dense uploads for them while keeping SWA/tail compact.
+    executor.draft_attn_backend = backend
+    slot_tables = executor._incremental_decode_slot_tables(op, (10, 11))
+    assert slot_tables is not None
+    assert set(slot_tables) == {R1, R2}
+    slot_meta = build_managed_cache_metadata(
+        op,
+        memory_saver_adapter=memory_saver,
+        device="cpu",
+        contract=contract,
+        num_requests=2,
+        validate_page_ids=False,
+        host_tables=False,
+        compact_group_ids=executor._compact_decode_group_ids(),
+        slot_tables=slot_tables,
+    )
+    slot_bt = slot_meta.tables(active_forward_op=op)
+    assert set(slot_bt.slot_tables) == {R1, R2}
+    assert set(slot_bt.compact_windows) == {SWA, TAIL}
+    assert not set(slot_bt)
+    torch.testing.assert_close(
+        slot_bt.slot_tables[R1].table[2, :3],
+        torch.tensor([1, 2, 3], dtype=torch.int32),
+    )
+    torch.testing.assert_close(
+        slot_bt.slot_tables[R2].table[5, :3],
+        torch.tensor([13, 14, 15], dtype=torch.int32),
+    )

@@ -2203,14 +2203,14 @@ class ModelExecutor:
     def _incremental_decode_slot_tables(
         self, forward_op, admission_ids: tuple[int, ...] | None
     ):
-        tables = self.attn_backend.prepare_incremental_decode_tables(
-            forward_op, admission_ids
-        )
-        if not tables:
-            return None
         if self.draft_attn_backend not in (None, self.attn_backend):
             return None
-        return tables
+        return (
+            self.attn_backend.prepare_incremental_decode_tables(
+                forward_op, admission_ids
+            )
+            or None
+        )
 
     @nvtx_range("sampling", color="yellow")
     def _run_sampling(
