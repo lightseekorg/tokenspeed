@@ -389,6 +389,23 @@ def test_owned_rows_inject_the_decode_junction_columns(monkeypatch):
     assert torch.all(shared[:, :4] == 1) and torch.all(shared[:, 6:] == 1)
 
 
+def test_a_four_rank_owned_junction_leaves_no_columns_to_inject(monkeypatch):
+    """Under attention DP the tail adds its own rows: no column blocks wait for the shared branch."""
+    comm = _shared_output_comm()
+    comm.mapping = Mapping(
+        rank=0, world_size=8, attn_tp_size=4, attn_dp_size=2, moe_ep_size=8
+    )
+    monkeypatch.setattr(mod.K3AttnComm, "row_junction", None)
+    monkeypatch.setattr(
+        mod.K3AttnComm,
+        "attnres_junction",
+        SimpleNamespace(rank=1, ranks=4, columns=None, max_rows=1024),
+    )
+    # At the owned-row widths of four ranks, the junction keeps rows but scatters no columns.
+    assert mod.K3AttnComm.owns_rows(512)
+    assert not comm.row_columns_ready(512)
+
+
 @pytest.mark.parametrize("m", [512, 2048])
 @pytest.mark.parametrize("served", [False, True])
 @pytest.mark.parametrize("block_write_idx", [-1, 3])

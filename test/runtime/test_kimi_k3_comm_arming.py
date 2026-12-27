@@ -1067,14 +1067,158 @@ def test_the_junction_probe_refuses_a_group_multicast_does_not_reach(
 
 
 @pytest.mark.parametrize("ranks", [4, 8])
-def test_owned_rows_need_an_eight_rank_junction(monkeypatch, ranks):
-    """Only an eight-rank junction leaves each rank its own rows; a four-rank one mixes every row."""
+def test_owned_rows_start_at_the_same_rows_per_rank(monkeypatch, ranks):
+    """Owned-row junctions serve from 64 rows a rank: 512 rows over eight ranks, 256 over four."""
     from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm
 
     monkeypatch.setattr(
         K3AttnComm, "attnres_junction", SimpleNamespace(ranks=ranks, max_rows=2048)
     )
-    assert K3AttnComm.owns_rows(1024) is (ranks == 8)
+    assert not K3AttnComm.owns_rows(64 * ranks - 1)
+    assert K3AttnComm.owns_rows(64 * ranks)
+    assert K3AttnComm.owns_rows(2048) and not K3AttnComm.owns_rows(2049)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="the probe's vote tensor is on CUDA"
+)
+@pytest.mark.parametrize(
+    "layout, keeps_rows",
+    [
+        (dict(world_size=4, attn_tp_size=4, moe_tp_size=4), False),
+        (dict(world_size=8, attn_tp_size=4, attn_dp_size=2, moe_ep_size=8), True),
+        (dict(world_size=8, attn_tp_size=8, moe_tp_size=8), True),
+    ],
+)
+def test_the_junction_reserves_owned_rows_only_where_the_moe_takes_them(
+    monkeypatch, layout, keeps_rows
+):
+    """A TP4 group whose MoE reduces every row builds the junction without the owned-row buffers."""
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.models import kimi_k3_comm
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    built = []
+
+    class RecordingJunction:
+        @staticmethod
+        def support_error(group, hidden_size, max_rows):
+            return None
+
+        def __init__(self, group, max_rows, hidden_size, *, keeps_rows):
+            built.append(keeps_rows)
+
+    monkeypatch.setattr(kimi_k3_comm, "AttnResJunction", RecordingJunction)
+    monkeypatch.setattr(kimi_k3_comm.K3AttnComm, "attnres_junction", None)
+    monkeypatch.setattr(kimi_k3_comm, "_get_process_group", lambda ranks: object())
+    # The probe's vote is a collective; one process stands for the group.
+    monkeypatch.setattr(kimi_k3_comm.dist, "all_reduce", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        kimi_k3_comm, "current_platform", lambda: SimpleNamespace(is_nvidia=True)
+    )
+    for name, value in (
+        ("force_deterministic_rsag", False),
+        ("batch_invariant_collectives", False),
+        ("enable_memory_saver", False),
+        ("device", "cuda"),
+    ):
+        monkeypatch.setitem(global_server_args_dict, name, value)
+    comm = object.__new__(kimi_k3_comm.K3AttnComm)
+    comm.mapping = Mapping(rank=0, **layout)
+    comm.hidden_size = 7168
+    assert comm.prepare_attnres_junction(1024)
+    assert built == [keeps_rows]
+
+
+@pytest.mark.parametrize("case", ["prefix", "block_write", "eps", "sources", "narrow"])
+def test_summed_rows_keep_this_rank_rows_of_the_residual(monkeypatch, case):
+    """The attention-DP tail's rows update in place, or land in the next layer's snapshot slot."""
+    from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm
+
+    calls = []
+
+    def mix_owned_sum(*args):
+        calls.append(args)
+        return "hidden"
+
+    junction = SimpleNamespace(
+        ranks=4, max_rows=1024, MAX_SOURCES=12, mix_owned_sum=mix_owned_sum
+    )
+    monkeypatch.setattr(K3AttnComm, "attnres_junction", junction)
+    rows, first, count = 1024, 512, 256
+    prefix = torch.empty((count, 7168), dtype=torch.bfloat16)
+    blocks = torch.empty((12, rows, 7168), dtype=torch.bfloat16)
+    mixed = K3AttnComm.mix_summed_rows(
+        prefix,
+        torch.empty_like(prefix),
+        torch.empty_like(prefix),
+        255 if case == "narrow" else rows,
+        first,
+        blocks,
+        12 if case == "sources" else 3,
+        (Mock(), Mock(), Mock()),
+        eps=1e-6,
+        out_norm_eps=1e-5 if case == "eps" else 1e-6,
+        block_write_idx=4 if case == "block_write" else -1,
+    )
+    if case in ("eps", "sources", "narrow"):
+        assert mixed is None and calls == []
+        return
+    residual, hidden = mixed
+    assert hidden == "hidden"
+    if case == "block_write":
+        assert residual.data_ptr() == blocks[4, first].data_ptr()
+        assert residual.shape == (count, 7168)
+    else:
+        assert residual is prefix
+    # The MoE parity, and the residual rows as the kernel's output.
+    assert calls[0][3] == 1 and calls[0][4] is residual
+
+
+@pytest.mark.parametrize(
+    "layout, takes",
+    [
+        (dict(world_size=8, attn_tp_size=4, attn_dp_size=2, moe_ep_size=8), True),
+        (dict(world_size=8, attn_tp_size=8, moe_tp_size=8), False),
+        (dict(world_size=8, attn_tp_size=1, attn_dp_size=8, moe_ep_size=8), False),
+    ],
+)
+def test_the_attention_dp_tail_takes_owned_rows_with_attention_tp(layout, takes):
+    """Under attention DP with EP each attention-TP rank's routed slice is its owned rows."""
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.models.kimi_k3_comm import attention_dp_moe_takes_owned_rows
+
+    assert attention_dp_moe_takes_owned_rows(Mapping(rank=0, **layout)) is takes
+
+
+@pytest.mark.parametrize("ranks", [4, 8])
+@pytest.mark.parametrize("padded", [True, False])
+def test_the_junction_owns_the_rows_scatter_count_gives_each_rank(ranks, padded):
+    """Owned-row junctions and the attention-DP MoE split a forward's rows alike, at every decode bucket."""
+    from tokenspeed_kernel.thirdparty.cuda.attn_res import owned_row_share
+
+    from tokenspeed.runtime.execution.forward_step import (
+        DecodeLadderArgs,
+        get_batch_sizes_to_capture,
+    )
+    from tokenspeed.runtime.execution.query_shard import scatter_count
+
+    ladder = get_batch_sizes_to_capture(
+        DecodeLadderArgs(
+            cudagraph_capture_sizes=None,
+            max_num_seqs=512,
+            data_parallel_size=2,
+            disable_cuda_graph_padding=not padded,
+            max_cudagraph_capture_size=512,
+        )
+    )
+    widths = (1, 4, 8)
+    # Odd counts no bucket pads to, as an eager forward takes them.
+    for rows in sorted({b * w for b in ladder for w in widths} | {37, 1021}):
+        first = 0
+        for rank, count in enumerate(scatter_count(rows, ranks)):
+            assert owned_row_share(rows, ranks, rank) == (first, count), (rows, rank)
+            first += count
 
 
 def _recording_row_junction(rank):
@@ -1209,7 +1353,7 @@ def _recording_owned_junction(rank):
 
     class RecordingOwnedJunction(AttnResJunction):
         def __init__(self):
-            self.hidden_size, self.max_rows, self.rank = 7168, 1024, rank
+            self.hidden_size, self.max_rows, self.rank, self.ranks = 7168, 1024, rank, 8
             self.min_rows = -(-PLAIN_ALL_REDUCE_MIN_BYTES // (2 * 7168))
             self.residual = torch.empty((128, 7168), dtype=torch.bfloat16)
             self.calls = []
@@ -1329,6 +1473,7 @@ def test_owned_rows_gather_on_alternating_parities(monkeypatch):
 @pytest.mark.parametrize("rows", [511, 512])
 def test_mix_for_moe_keeps_owned_rows_in_the_decode_junction(monkeypatch, rows):
     """At owned-row widths the attention junction scatters the residual's columns; below, the row junction is asked."""
+    from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm
 
     monkeypatch.setattr(
@@ -1343,6 +1488,7 @@ def test_mix_for_moe_keeps_owned_rows_in_the_decode_junction(monkeypatch, rows):
         lambda: SimpleNamespace(is_cdna4=False),
     )
     comm = object.__new__(K3AttnComm)
+    comm.mapping = Mapping(rank=0, world_size=8, attn_tp_size=8, moe_tp_size=8)
     partial = torch.empty((rows, 7168), dtype=torch.bfloat16)
     prefix, blocks = object(), object()
     weights = (object(), object(), object())
@@ -1381,6 +1527,44 @@ def test_mix_for_moe_keeps_owned_rows_in_the_decode_junction(monkeypatch, rows):
         assert mixed is None
         owned_mix.assert_not_called()
         row_mix.assert_called_once()
+
+
+def test_mix_for_moe_scatters_columns_only_for_the_tp_moe(monkeypatch):
+    """The attention-DP tail adds its own rows, so its MoE input mix leaves no column blocks."""
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm
+
+    monkeypatch.setattr(
+        K3AttnComm, "attnres_junction", SimpleNamespace(ranks=4, max_rows=1024)
+    )
+    owned_mix = Mock(return_value="owned")
+    monkeypatch.setattr(K3AttnComm, "mix_owned_rows", owned_mix)
+    monkeypatch.setattr(
+        "tokenspeed.runtime.models.kimi_k3_comm.current_platform",
+        lambda: SimpleNamespace(is_cdna4=False),
+    )
+    comm = object.__new__(K3AttnComm)
+    comm.mapping = Mapping(
+        rank=0, world_size=8, attn_tp_size=4, attn_dp_size=2, moe_ep_size=8
+    )
+    weights = (object(), object(), object())
+    mixed = comm.mix_for_moe(
+        torch.empty((256, 7168), dtype=torch.bfloat16),
+        object(),
+        object(),
+        weights[0],
+        weights[1],
+        eps=1e-6,
+        out_norm_weight=weights[2],
+        out_norm_eps=1e-6,
+        num_valid_blocks=3,
+        residual_is_sharded=True,
+        published=None,
+        window_round=None,
+        defer_gather=False,
+    )
+    assert mixed == "owned"
+    assert owned_mix.call_args.kwargs["scatter_columns"] is False
 
 
 @pytest.mark.parametrize(
