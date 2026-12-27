@@ -341,6 +341,8 @@ def build_transfer_geometry(
         ValueError: A field appears twice, has two consumers or none, or a
             consumer names an unknown field.
     """
+    if not layout.buffers:
+        raise ValueError("Device transfer geometry requires at least one device buffer")
     device = layout.buffers[0].device
     fields_by_id = {}
     for group_index, group in enumerate(layout.groups):

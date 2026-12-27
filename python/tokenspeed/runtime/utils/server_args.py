@@ -2403,25 +2403,34 @@ class ServerArgs:
                 "--retraction-snapshot-max-requests must be non-negative"
             )
         if self.kv_offload_config is not None:
-            if host_gb > 0 or ratio not in (None, 0) or max_requests > 0:
-                raise ValueError(
-                    "KV offloading aborts requests under decode memory pressure; "
-                    "retraction snapshot pools are unsupported. Remove the "
-                    "--retraction-snapshot-host-gb, --retraction-snapshot-ratio "
-                    "and --retraction-snapshot-max-requests overrides "
-                    "(a ratio of 0 is allowed)."
-                )
-            if self.debug_force_retraction_interval != 0:
-                raise ValueError(
-                    "KV offloading has no recovery images; "
-                    "--debug-force-retraction-interval is unsupported."
-                )
-            # Reuse the scheduler's no-pool capacity abort path. Host history
-            # and fixed hot partitions follow the ordinary request ownership.
-            self.retraction_snapshot_host_gb = 0.0
-            self.retraction_snapshot_ratio = 0.0
-            self.retraction_snapshot_max_requests = 0
-            return
+            if self.kv_offload_config.get("independent_host_groups", False):
+                if host_gb > 0 or (ratio is not None and ratio > 0):
+                    raise ValueError(
+                        "With --kv-offload-config (independent_host_groups=True), "
+                        "retraction snapshots share the unified Host pool sized by "
+                        "kv_offload_config.host_gb; remove --retraction-snapshot-host-gb "
+                        "and positive --retraction-snapshot-ratio "
+                        "(a ratio of 0 disables retraction)."
+                    )
+            else:
+                if (
+                    host_gb > 0
+                    or ratio not in (None, 0)
+                    or max_requests > 0
+                    or self.debug_force_retraction_interval != 0
+                ):
+                    raise ValueError(
+                        "Coupled KV offloading (independent_host_groups=False) aborts "
+                        "requests under decode memory pressure; retraction snapshot "
+                        "pools are unsupported. Remove the --retraction-snapshot-host-gb, "
+                        "--retraction-snapshot-ratio, --retraction-snapshot-max-requests "
+                        "and --debug-force-retraction-interval overrides "
+                        "(a ratio of 0 is allowed)."
+                    )
+                self.retraction_snapshot_host_gb = 0.0
+                self.retraction_snapshot_ratio = 0.0
+                self.retraction_snapshot_max_requests = 0
+                return
         if self.shared_l2_config is not None and self.retracting_role:
             # A retraction image's Host part would go to the pool's proxy
             # tier, which holds no bytes.
@@ -2503,14 +2512,16 @@ class ServerArgs:
                 options = json.loads(options)
             except json.JSONDecodeError as exc:
                 raise ValueError("--kv-offload-config must be valid JSON") from exc
-        required = {"layers", "hot_tokens", "host_gb", "overlap"}
-        optional = {"independent_host_groups"}
+        required = {"layers", "hot_tokens", "overlap"}
+        optional = {"host_gb", "independent_host_groups"}
         if (
             not isinstance(options, dict)
             or not required <= options.keys() <= required | optional
         ):
             raise ValueError(
-                f"--kv-offload-config requires {sorted(required)}; optional: {sorted(optional)}"
+                f"--kv-offload-config requires {sorted(required | {'host_gb'})}; "
+                "optional: ['independent_host_groups'] "
+                "(or omit host_gb when --kvstore-size > 0)"
             )
         if type(options.get("independent_host_groups", False)) is not bool:
             raise ValueError("independent_host_groups must be a bool")
@@ -2525,7 +2536,21 @@ class ServerArgs:
         hot = options["hot_tokens"]
         if type(hot) is not int or hot <= 0 or hot & (hot - 1):
             raise ValueError("offload hot_tokens must be a positive power of two")
-        host = options["host_gb"]
+        has_host_gb = "host_gb" in options
+        if has_host_gb and self.kvstore_size > 0:
+            raise ValueError(
+                "Conflicting Host DRAM budgets: --kvstore-size and "
+                "--kv-offload-config.host_gb cannot both be specified; "
+                "configure a single unified Host budget."
+            )
+        if not has_host_gb:
+            if self.kvstore_size <= 0:
+                raise ValueError(
+                    "--kv-offload-config requires 'host_gb' (or a positive --kvstore-size)"
+                )
+            host = float(self.kvstore_size) * 1e9 / float(1 << 30)
+        else:
+            host = options["host_gb"]
         if (
             type(host) not in (int, float)
             or not math.isfinite(host)
@@ -2535,7 +2560,37 @@ class ServerArgs:
             raise ValueError("offload host_gb must be a finite positive GiB budget")
         if type(options["overlap"]) is not bool:
             raise ValueError("offload overlap must be an explicit bool")
-        self.kv_offload_config = dict(options, layers=list(layers))
+        if self.enable_memory_saver and self.kvstore_storage_backend is not None:
+            raise ValueError(
+                "--enable-memory-saver with --kv-offload-config cannot be combined "
+                "with --kvstore-storage-backend: L3 RDMA memory registrations pin "
+                "Host pages without sleep/wake deregistration"
+            )
+        if options.get("independent_host_groups", False):
+            self._validate_unified_host_pool_exclusivity()
+        self.kv_offload_config = dict(options, layers=list(layers), host_gb=host)
+
+    def _validate_unified_host_pool_exclusivity(self) -> None:
+        unsupported = [
+            flag
+            for flag, active in (
+                ("--shared-l2-config", self.shared_l2_config is not None),
+                ("--peer-prefix-port", self.peer_prefix_port is not None),
+                (
+                    "--kvstore-storage-backend",
+                    self.kvstore_storage_backend is not None
+                    or self.kvstore_storage_backend_extra_config is not None,
+                ),
+                ("--disk-tier-paths", self.disk_tier_paths is not None),
+            )
+            if active
+        ]
+        if unsupported:
+            raise ValueError(
+                "Unified HostPool (--kv-offload-config with "
+                "independent_host_groups=True) is not supported with "
+                f"{', '.join(unsupported)}"
+            )
 
     def resolve_speculative_decoding(self):
         if self.speculative_algorithm == "DUMMY":
@@ -3504,6 +3559,10 @@ class ServerArgs:
             )
         self.validate_peer_prefix_options()
         self.validate_disk_tier_options()
+        if isinstance(self.kv_offload_config, dict) and self.kv_offload_config.get(
+            "independent_host_groups", False
+        ):
+            self._validate_unified_host_pool_exclusivity()
         if self.kvstore_storage_backend is not None and self.pipeline_parallel_size > 1:
             raise ValueError(
                 "Asynchronous L3 currently requires --pipeline-parallel-size 1"

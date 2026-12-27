@@ -20,6 +20,7 @@
 
 """Arena-owned KV offloading: authoritative Host rows and GPU compute buffers."""
 
+import math
 from contextlib import nullcontext
 from dataclasses import dataclass
 from dataclasses import fields as dataclass_fields
@@ -123,10 +124,51 @@ if _CLEAR_COVERED_DEVICE_FIELDS != _OFFLOAD_DEVICE_TENSOR_FIELDS:
     )
 
 
+def _is_contiguous_strides(shape: tuple[int, ...], strides: tuple[int, ...]) -> bool:
+    expected = 1
+    for dim, stride in zip(reversed(shape), reversed(strides), strict=True):
+        if dim != 1 and stride != expected:
+            return False
+        expected *= dim
+    return True
+
+
+def _validate_offload_host_tensor(
+    host: torch.Tensor, row_shape: tuple[int, ...]
+) -> None:
+    if host.device.type != "cpu" or not host.is_pinned():
+        raise ValueError("offloaded fields require contiguous pinned host rows")
+    if tuple(host.shape[1:]) == row_shape:
+        if not host.is_contiguous():
+            raise ValueError("offloaded fields require contiguous pinned host rows")
+        return
+    if host.ndim == len(row_shape) + 2 and tuple(host.shape[2:]) == row_shape:
+        page_tokens = int(host.shape[1])
+        if page_tokens <= 0 or (page_tokens & (page_tokens - 1)) != 0:
+            raise ValueError(
+                "paged offloaded host tensor requires power-of-two page_tokens, "
+                f"got {page_tokens}"
+            )
+        page_elems = page_tokens * math.prod(row_shape)
+        if host.stride(0) < page_elems or not _is_contiguous_strides(
+            (page_tokens, *row_shape), tuple(host.stride()[1:])
+        ):
+            raise ValueError(
+                "paged offloaded host tensor requires contiguous intra-page rows"
+            )
+        return
+    raise ValueError(
+        f"offloaded host shape {tuple(host.shape)} is incompatible with "
+        f"row shape {row_shape}"
+    )
+
+
 class SparseKVOffload:
     """Load selected Host KV and write accepted GPU rows back to history."""
 
-    def __init__(self, arena, config: KVOffloadConfig, *, workspaces):
+    def __init__(
+        self, arena, config: KVOffloadConfig, *, workspaces, host_storage=None
+    ):
         self.config = config
         self.fields: dict[str, OffloadField] = {}
         self.prefetch_stream = torch.cuda.Stream(device=arena.device)
@@ -138,16 +180,12 @@ class SparseKVOffload:
         self.batch_size = 0
         self.execution_stream: torch.cuda.Stream | None = None
 
+        host_owner = arena if host_storage is None else host_storage
         validated = []
         for workspace in workspaces:
             name = workspace.field_id
-            host = arena.field(name)
-            if (
-                host.device.type != "cpu"
-                or not host.is_pinned()
-                or not host.is_contiguous()
-            ):
-                raise ValueError("offloaded fields require contiguous pinned host rows")
+            host = host_owner.field(name)
+            _validate_offload_host_tensor(host, tuple(workspace.row_shape))
             validated.append((name, workspace, host))
 
         # Persistent hot KV and residency metadata belong to the kv_cache
@@ -199,13 +237,16 @@ class SparseKVOffload:
                 hot=config.hot_tokens,
             )
 
+    @property
+    def device_nbytes(self) -> int:
+        return sum(state.device_nbytes for state in self.fields.values())
+
     def begin(
         self, requests: torch.Tensor, *, num_extends: int, stream: torch.cuda.Stream
     ):
-        """Bind an offloading batch and mask null/padded scheduler slots.
+        """Bind a decode batch and mask null/padded scheduler slots.
 
-        Reset per-field prefetch/current-write bookkeeping. Offloaded arenas
-        never run local prefill or restore a retracted request.
+        Reset per-field prefetch/current-write bookkeeping.
         """
         if num_extends:
             raise ValueError("KV offloading supports decode only, not local prefill")

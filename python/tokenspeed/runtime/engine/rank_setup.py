@@ -541,6 +541,7 @@ def scheduler_config_from_args(
         role=server_args.disaggregation_mode,
         num_snapshot_pages=specs.num_snapshot_pages,
         host_group_packing=specs.host_group_packing,
+        retraction_parent_reserve=getattr(specs, "retraction_parent_reserve", 0),
         max_retracted_requests=specs.max_retracted_requests,
         storage_config=storage_config,
         num_disk_pages=num_disk_pages,
