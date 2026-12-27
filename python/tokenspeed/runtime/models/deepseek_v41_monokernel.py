@@ -125,8 +125,7 @@ class DeepseekV41Monokernel:
         self.index_topk = int(model.config.index_topk)
         # Up to 8 requests' DSpark verify blocks. At TP2 the output
         # projection's woa runs one round of 128 tasks a 16-row tile: up to
-        # 32 rows. At TP4 past 36 rows the regular path is faster (48 rows:
-        # 9.8 vs 11.3 ms a step).
+        # 32 rows.
         max_rows = (
             32
             if self.world == 2
