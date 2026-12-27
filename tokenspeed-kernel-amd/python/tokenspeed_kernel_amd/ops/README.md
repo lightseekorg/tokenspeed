@@ -3792,8 +3792,8 @@ state layout of the decode pool.
   trait, which `kda_paged_prefill_projects_gate` reports) replaces the raw
   gate with the low-rank rows `f_a` (`[T, R]`, R 64 or 128, rows may be
   strided; the launcher compacts rows so far apart that a 64-row chunk spans
-  2 GB, past the buffer loads' 32-bit offsets) and the up-projection `f_b`
-  (`[H * K, R]`): the prepare kernel
+  at least 2 GiB, past the buffer loads' 32-bit offsets) and the up-projection
+  `f_b` (`[H * K, R]`): the prepare kernel
   forms `f_a f_b^T` per head and rounds it to the activation dtype, as the
   separate projection does, so only the FP32 summation order differs.
 - `cu_seqlens` (`[N + 1]`) delimits the sequences, which may be empty. The
