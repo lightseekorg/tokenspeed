@@ -724,6 +724,64 @@ def test_final_capture_keeps_the_residual_when_the_boundary_returns_the_head_inp
     ]
 
 
+@pytest.mark.parametrize("requests", [1, 2])
+def test_monokernel_entry_reads_the_bound_group_at_decode(requests: int) -> None:
+    from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+    from tokenspeed.runtime.layers.attention.backends.paged.mha import (
+        MHAAttnBackend,
+        MHADecodeMetadata,
+    )
+    from tokenspeed.runtime.layers.attention.backends.paged.router import (
+        CacheGroupRouter,
+    )
+
+    # Skip model weights and the distributed Iris heap. Communication setup
+    # connects the layers before the executor creates the KV pool.
+    model = _stub(module.MuseSparkModel)
+    first = _stub(MuseSparkDecoderLayer)
+    second = _stub(MuseSparkDecoderLayer)
+    second.self_attn = _stub(MuseSparkAttention)
+    attn = module.PagedAttention(16, 64, 0.125, 2, 1, rotary_emb=None, qk_norm=None)
+    second.self_attn.attn = attn
+    model.layers = torch.nn.ModuleList([first, second])
+    state = module.MuseSparkMonokernelState.__new__(module.MuseSparkMonokernelState)
+    state.fused = {1: None}
+    model.monokernel_state = state
+    model.bind_monokernel_boundaries()
+
+    rows = 8 * requests
+    stream = torch.empty((rows, 8192))
+    state.start_step()
+    assert first._prepare_launch_entry(stream, _forward_context("EXTEND", rows)) is None
+    assert state.owned is None and not state.seq_lens
+
+    attn.bind_cache_group("full")
+    leaf = MHAAttnBackend.__new__(MHAAttnBackend)
+    router = CacheGroupRouter(
+        lambda group, size: leaf,
+        is_draft=False,
+        spec_num_tokens=8,
+        device="cpu",
+        consumed_group_ids=None,
+    )
+    router.leaves["full"] = leaf
+    ctx = _forward_context("DECODE", requests)
+    ctx.attn_backend = router
+    ctx.input_num_tokens = rows
+    ctx.output_layout = ForwardOutputLayout(0, 0, requests, 8)
+    for offset in (0, 32):
+        state.start_step()
+        ends = torch.tensor([100, 239], dtype=torch.int32) + offset
+        leaf.forward_decode_metadata = MHADecodeMetadata(
+            page_table=torch.empty((requests, 1), dtype=torch.int32), seq_lens=ends
+        )
+        owned, current, lengths, chain = first._prepare_launch_entry(stream, ctx)
+        assert chain == 8 and torch.equal(current, ends[:requests])
+        assert state.owned is owned and owned.shape == (rows, 1024)
+        assert state.row_lengths("full", ends, requests, chain) is lengths
+        assert lengths.shape == (rows,)
+
+
 def test_a_monokernel_step_brackets_the_layers_and_keeps_the_regular_capture() -> None:
     # With a capture sink, the launches do not store the taps: the model
     # captures the rows the layer before the tap returned, as without

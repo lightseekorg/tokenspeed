@@ -544,7 +544,7 @@ class MuseSparkMonokernelState(MonokernelState):
         # next layer launches too.
         self.owned: torch.Tensor | None = None
         # Each row's length, by cache group (made once per step).
-        self.seq_lens: dict[int, torch.Tensor] = {}
+        self.seq_lens: dict[str, torch.Tensor] = {}
         self.write_stuck_sidecar()
         atexit.register(self.report_stuck)
 
@@ -666,7 +666,7 @@ class MuseSparkMonokernelState(MonokernelState):
         )
 
     def row_lengths(
-        self, group_id: int, seq_lens: torch.Tensor, requests: int, chain: int
+        self, group_id: str, seq_lens: torch.Tensor, requests: int, chain: int
     ) -> torch.Tensor:
         """Each row's length from the step's ``seq_lens`` (each request's
         length after the step): ``seq - chain + t + 1`` for row ``t`` of a

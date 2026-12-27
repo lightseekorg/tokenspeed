@@ -148,9 +148,12 @@ Muse Spark can pass work between the regular FFN boundary and the
 monokernels on either side of the stack. At entry the Iris reducer
 writes both the full residual for capture and each rank's contiguous
 slice for the first launch. It also expands the request end lengths
-for that launch's cache group. At exit the last regular layer can
-return the normalized BF16 head input through the step state. Its
-collective uses independent epochs, so it can advance the step once
+for that launch's cache group. Communication setup precedes KV pool
+binding, so the boundary keeps the next attention module and reads
+its group and current request lengths at decode time. At exit the
+last regular layer can return the normalized BF16 head input through
+the step state. Its collective uses independent epochs, so it can
+advance the step once
 after all launches that read the old tag. The model still captures
 the full FP32 residual before consuming that head input. When either
 boundary cannot supply these outputs, the existing layer and step
