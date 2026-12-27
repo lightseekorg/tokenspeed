@@ -1154,7 +1154,9 @@ def test_fused_grouped_output_projection_model_wiring(monkeypatch):
     if not has_v41f_wv_o_proj():
         pytest.skip("requires deep_gemm._C.experimental.v41f_wv_o_proj")
 
-    def build_full_geometry_attention(seed: int) -> DeepseekV41Attention:
+    def build_full_geometry_attention(
+        seed: int, *, prepare_fused: bool = True
+    ) -> DeepseekV41Attention:
         torch.manual_seed(seed)
         config = _supported_config(groups=8, q_rank=128)
         config.o_lora_rank = 1024
@@ -1171,7 +1173,8 @@ def test_fused_grouped_output_projection_model_wiring(monkeypatch):
             )
         _initialize(attn)
         _load_decode_projections(attn, seed=seed)
-        attn.prepare_fused_decode()
+        if prepare_fused:
+            attn.prepare_fused_decode()
         return attn
 
     # Non-bitwise numerics plans, warms, and dispatches fused wo_a/wo_b.
@@ -1272,6 +1275,7 @@ def test_fused_grouped_output_projection_model_wiring(monkeypatch):
     assert fused_calls == 2
 
     # Bitwise numerics envelope must not plan the fused output projection.
+    bitwise_attn = build_full_geometry_attention(seed=19, prepare_fused=False)
     monkeypatch.setitem(global_server_args_dict, "numerics", "rl-bitwise")
-    bitwise_attn = build_full_geometry_attention(seed=19)
+    bitwise_attn.prepare_fused_decode()
     assert bitwise_attn._fused_output_plan is None
