@@ -1110,7 +1110,7 @@ def _force_chunk(monkeypatch):
                 width=8,
                 initial_length=2,
                 accepted_rounds=(8,),
-                lengths=[8, 3, 1],
+                lengths=[8, 3, 8, 1],
                 cross_page=True,
                 null_row=True,
                 output_norm=True,
@@ -1133,6 +1133,7 @@ def _force_chunk(monkeypatch):
                 width=4,
                 initial_length=2,
                 accepted_rounds=(2, 4),
+                lengths=[4, 2, 4, 4],
                 state_dtype=torch.bfloat16,
                 output_norm=True,
             ),
@@ -1154,6 +1155,13 @@ def test_retained_gfx950_chunk_verify(case, monkeypatch):
     """The closed-form window matches the sequential reference to FP32
     rounding, with and without the fused output norm."""
     _force_chunk(monkeypatch)
+    if case.get("output_norm"):
+        # The norm cases run the closed form's fused epilogue, which needs
+        # one program per head: from four requests with a projected gate.
+        lengths = case["lengths"]
+        assert DECODE.kda_retained_verify_fuses_output_norm_gfx950(
+            len(lengths), sum(lengths), case["width"], False
+        )
     _case(
         **{
             "cross_page": False,
