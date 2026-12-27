@@ -502,8 +502,14 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
         ]
     else:
         if rows:
-            before_bmm = expected_events.index("experts")
-            expected_events[before_bmm:before_bmm] = ["branch", "shared", "branch_done"]
+            # The shared branch opens after the routed front, before routed communication.
+            before_send = 1 if nvfp4 else 0
+            expected_events[before_send:before_send] = [
+                "branch_after_main",
+                "branch",
+                "shared",
+                "branch_done",
+            ]
         expected_events = ["fork", *expected_events, "join"]
     if rows:
         expected_events.append("up")
@@ -995,10 +1001,20 @@ def test_attn_dp_fused_moe_keeps_inputs_local_and_owns_combine(
     events = []
 
     @contextmanager
+    def branch():
+        events.append("branch")
+        yield
+
+    @contextmanager
+    def branch_after_main():
+        events.append("branch_after_main")
+        yield
+
+    @contextmanager
     def scope(**kwargs):
         yield SimpleNamespace(
-            branch=nullcontext,
-            branch_after_main=nullcontext,
+            branch=branch,
+            branch_after_main=branch_after_main,
             record_checkpoint=lambda: events.append("record_gather"),
             join_checkpoint=lambda: events.append("join_gather"),
             join=lambda: events.append("join"),
@@ -1053,14 +1069,19 @@ def test_attn_dp_fused_moe_keeps_inputs_local_and_owns_combine(
     result = KimiLinearMoE._forward_attn_dp(layer, hidden, prefix, ctx)
     if shared_tp:
         assert events == [
+            "branch",
             "gather",
             "record_gather",
             "join_gather",
             "join",
             "join",
             "experts",
+            "branch_after_main",
             "reduce",
         ]
+    elif rows:
+        # MegaMoE owns the dispatch: the shared branch still starts with the scope.
+        assert events == ["branch", "join", "experts"]
     else:
         assert events == ["join", "experts"]
     routed.assert_called_once()

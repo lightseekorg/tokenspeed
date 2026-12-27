@@ -4019,6 +4019,25 @@ class KimiLinearMoE(nn.Module):
                 # Send the experts' quantized input: fewer bytes, one quantize per row.
                 routed_input = quantizer.quantize(routed_input, pdl_enabled())
 
+            if shared_communication is None and replica_tokens > 0:
+                # After the routed front where main dispatches next: beside the front the shared GEMMs slow it.
+                branch = (
+                    fork.branch
+                    if self.execution_plan.owns_ep_communication
+                    else fork.branch_after_main
+                )
+                with branch():
+                    if shared_activated is None:
+                        # The TP partial stays live until RS on this same stream.
+                        # Intervening routed communication uses the separate EP group.
+                        shared_output = self.shared_experts(
+                            hidden_states, down_out=shared_out
+                        )
+                    else:
+                        shared_output = kimi3_shared_down_projection(
+                            shared_activated, self.shared_experts.down_proj.weight
+                        )
+
             if shared_communication is not None:
                 # Never overlap shared AG with routed communication, including
                 # the all-gather fallback and ranks with no local tokens.
@@ -4063,19 +4082,6 @@ class KimiLinearMoE(nn.Module):
                     with fork.branch_after_main():
                         shared_output = shared_communication.reduce_outputs(
                             shared_output, num_tokens
-                        )
-
-            if shared_communication is None and replica_tokens > 0:
-                with fork.branch():
-                    if shared_activated is None:
-                        # The TP partial stays live until RS on this same stream.
-                        # Intervening routed communication uses the separate EP group.
-                        shared_output = self.shared_experts(
-                            hidden_states, down_out=shared_out
-                        )
-                    else:
-                        shared_output = kimi3_shared_down_projection(
-                            shared_activated, self.shared_experts.down_proj.weight
                         )
 
             routing = StandardTopKOutput(
