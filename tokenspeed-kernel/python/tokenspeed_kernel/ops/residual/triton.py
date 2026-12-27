@@ -756,7 +756,7 @@ def _mhc_post_hc4_triton_kernel(
     # No early trigger: releasing the next kernel at exit measured faster.
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
-    token_id = tl.program_id(0)
+    token_id = tl.program_id(0).to(tl.int64)
     hidden_block_id = tl.program_id(1)
     hidden_offsets = hidden_block_id * block_h + tl.arange(0, block_h)
     hidden_mask = hidden_offsets < hidden_size
@@ -1202,7 +1202,10 @@ def triton_mhc_post(
     comb_flat = comb.view(-1, hc_mult, hc_mult)
     num_tokens = residual_flat.shape[0]
     if hc_mult == 4:
-        block_h = 256
+        # Derive the tile width solely from static hidden_size so token count
+        # never enters the JIT cache key, widening large widths to cut CTA
+        # scheduling and redundant post/comb loads.
+        block_h = min(2048, max(256, triton.next_power_of_2(hidden_size)))
         enable_pdl = pdl_enabled()
         _mhc_post_hc4_triton_kernel[(num_tokens, triton.cdiv(hidden_size, block_h))](
             comb_flat,
@@ -1720,7 +1723,7 @@ def _mhc_pre_layer_norm_hc4_kernel(
 ):
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
-    token_id = tl.program_id(0)
+    token_id = tl.program_id(0).to(tl.int64)
     hidden_offsets = tl.arange(0, block_h)
     hidden_mask = hidden_offsets < hidden_size
     residual_base = token_id * 4 * hidden_size

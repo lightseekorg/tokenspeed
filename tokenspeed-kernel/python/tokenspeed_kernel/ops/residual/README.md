@@ -76,6 +76,15 @@ rank 256 (Qwen4-35B-A3B), or 6.9 MiB at width 2,560 and rank 320.
 The fused reduction changes BF16 rounding and
 can change greedy tokens. Exact-numerics execution retains the standard mixer.
 
+## Portable mHC post and pre-norm (hc=4)
+
+`triton_mhc_post` (`_mhc_post_hc4_triton_kernel`) widens its hidden tile to
+`min(2048, max(256, next_power_of_2(hidden_size)))` with four warps, reducing
+CTA scheduling and repeated `post`/`comb` coefficient loads while preserving
+the exact FP32 FMA accumulation order. Both `_mhc_post_hc4_triton_kernel` and
+`_mhc_pre_layer_norm_hc4_kernel` compute row base offsets in `int64` so token
+batches spanning more than `2**31` elements never wrap.
+
 ## Engram gate
 
 `normalized_dot_gate` uses a shared Triton kernel on NVIDIA, AMD and Ascend.
