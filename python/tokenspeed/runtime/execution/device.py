@@ -159,7 +159,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 import torch
 from tokenspeed_engine.scheduler import Cache
@@ -521,7 +521,7 @@ class DeviceHandle:
         rebuild_peer_geometry: Callable[[str], PeerGeometry] | None = None,
         forward_reloader: ForwardReloader | None = None,
         peer_outbox=None,
-        fence_l2_transfers_before_forward: bool,
+        fence_l2_transfers_before_forward: bool | Literal["decode"],
     ) -> None:
         """Bind the device-side executors behind the control-plane handle.
 
@@ -539,7 +539,8 @@ class DeviceHandle:
             fence_l2_transfers_before_forward: Whether to order the default
                 stream behind unretired kernel-IO L2 transfers right before
                 launching a forward (needed for cooperative all-SM kernels
-                such as MegaMoE and Gluon Petit).
+                such as MegaMoE, Gluon Petit and decode monokernels).
+                ``"decode"`` leaves out forwards with prompt rows.
         """
         self._rebuild_peer_geometry = rebuild_peer_geometry
         # Private by convention AND by absence: nothing below returns it.
@@ -579,9 +580,7 @@ class DeviceHandle:
         # With peer prefix sharing, where the host learns that a plan's
         # landings may be read (``PeerOutbox.reads_ready``); None without.
         self._peer_outbox = peer_outbox
-        self._fence_l2_transfers_before_forward: bool = (
-            fence_l2_transfers_before_forward
-        )
+        self._fence_l2_transfers_before_forward = fence_l2_transfers_before_forward
 
     def bind_device_thread(self) -> None:
         """Bind the calling thread to this rank's device. Called once per
@@ -900,7 +899,7 @@ class DeviceHandle:
             self._prepare_remote_prefill_slots(remote_prefill)
 
         if planned is not None:
-            self._fence_l2_before_forward()
+            self._fence_l2_before_forward(planned)
 
         if planned is None:
             result = None
@@ -1067,10 +1066,20 @@ class DeviceHandle:
         if self._l2 is not None:
             self._l2.shutdown()
 
-    def _fence_l2_before_forward(self) -> None:
-        """Order cooperative forwards behind in-flight kernel-IO L2 work."""
-        if self._l2 is not None and self._fence_l2_transfers_before_forward:
-            self._l2.fence_pending_transfers(self._executor.default_stream)
+    def _fence_l2_before_forward(self, planned: PlannedForward | None) -> None:
+        """Order cooperative forwards behind in-flight kernel-IO L2 work.
+
+        Args:
+            planned: This rank's round, None for a DP-idle forward. Transfers
+                that an unfenced round leaves pending wait for the next fence.
+        """
+        mode = self._fence_l2_transfers_before_forward
+        if self._l2 is None or not mode:
+            return
+        has_prompt_rows = planned is not None and planned.forward_op.num_extends() > 0
+        if mode == "decode" and has_prompt_rows:
+            return
+        self._l2.fence_pending_transfers(self._executor.default_stream)
 
     def run_idle_forward(self, dp_metadata: DpForwardMetadata) -> None:
         """Run a zero-token forward so this DP rank joins the round's collectives.
@@ -1081,7 +1090,7 @@ class DeviceHandle:
         if self._weight_memory is not None:
             self._weight_memory.require_usable()
         self.settle()
-        self._fence_l2_before_forward()
+        self._fence_l2_before_forward(None)
         self._executor.execute_idle_forward(dp_metadata)
 
     def _prepare_remote_prefill_slots(self, remote_prefill) -> None:
@@ -2214,27 +2223,33 @@ def _retraction_pool_request(
     )
 
 
-def _uses_cooperative_mega_moe(server_args: ServerArgs) -> bool:
-    """Check whether target or draft MoE runs cooperative all-SM kernels.
+def _l2_transfer_fence(
+    server_args: ServerArgs, draft_model_config: ModelConfig | None
+) -> bool | Literal["decode"]:
+    """Which forwards can require the whole grid, in the target or the draft.
 
-    Covers CUDA MegaMoE and AMD Gluon Petit MegaMoE, whose persistent all-SM
-    kernels synchronize across the whole grid and cannot share compute units
-    with concurrent L2 transfer streams.
-
-    Args:
-        server_args: Parsed server arguments selecting the MoE backends.
-
-    Returns:
-        True when target or draft MoE uses a cooperative MegaMoE backend.
+    MegaMoE, Gluon Petit and decode monokernels require concurrent residency
+    and cannot share compute units with kernel-IO transfers. The MoE kernels
+    run in every forward (True). A monokernel runs in decode steps only
+    (``"decode"``), but a draft that takes monokernels can launch such steps
+    in a prefill round too (True).
     """
     from tokenspeed.runtime.layers.moe.utils import MoeBackend
 
     backends = [MoeBackend(server_args.moe_backend)]
     if server_args.draft_moe_backend is not None:
         backends.append(MoeBackend(server_args.draft_moe_backend))
-    return any(
-        backend.is_mega_moe() or backend.is_gluon_petit() for backend in backends
-    )
+    if any(backend.is_mega_moe() or backend.is_gluon_petit() for backend in backends):
+        return True
+    if not server_args.decode_monokernel:
+        return False
+    # ``load_model_config`` sets the switch on every draft's config.
+    if (
+        draft_model_config is not None
+        and draft_model_config.hf_text_config.decode_monokernel
+    ):
+        return True
+    return "decode"
 
 
 def build_device_side(
@@ -3196,7 +3211,9 @@ def build_device_side(
                 else None
             ),
             peer_outbox=peer_outbox,
-            fence_l2_transfers_before_forward=_uses_cooperative_mega_moe(server_args),
+            fence_l2_transfers_before_forward=_l2_transfer_fence(
+                server_args, draft_model_config
+            ),
         ),
     )
 
