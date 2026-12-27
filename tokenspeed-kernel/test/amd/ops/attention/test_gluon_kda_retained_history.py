@@ -1110,11 +1110,12 @@ def _force_chunk(monkeypatch):
             ),
             id="six_tokens",
         ),
-        # A short window and a null row, at three requests (the closed form
-        # stores the output and the norm runs separately) and at four (its
-        # epilogue applies the norm). Live rows replay eight records and the
-        # null row none, so the null row's program finishes first: rows a
-        # short window stored past its tokens would land after its zeros.
+        # A short window right before a full-width null row (always the last
+        # request), at three requests (the closed form stores the output and
+        # the norm runs separately) and at four (its epilogue applies the
+        # norm). Live rows replay eight records and the null row none, so the
+        # null row's program finishes first: rows the short window stored
+        # past its tokens would land on its zeros, inside the output.
         *(
             pytest.param(
                 dict(
@@ -1129,7 +1130,7 @@ def _force_chunk(monkeypatch):
                 ),
                 id=f"null_row_norm_{'fused' if fused else 'unfused'}",
             )
-            for lengths, fused in (([8, 3, 1], False), ([8, 3, 8, 1], True))
+            for lengths, fused in (([8, 3, 8], False), ([8, 8, 3, 8], True))
         ),
         pytest.param(
             dict(
