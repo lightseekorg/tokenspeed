@@ -98,13 +98,16 @@ def report(client: GitHubClient, repo: str, task: str, sha: str, run_url: str) -
 
 
 def main() -> None:
+    results = Path(sys.argv[1])
+    if not any(results.rglob("result.json")):
+        raise SystemExit("No task result to report on")
     repo = os.environ["GITHUB_REPOSITORY"]
     run_url = (
         f"{os.environ['GITHUB_SERVER_URL']}/{repo}/actions/runs/"
-        f"{os.environ['GITHUB_RUN_ID']}/attempts/{os.environ['GITHUB_RUN_ATTEMPT']}"
+        f"{os.environ['GITHUB_RUN_ID']}/attempts/{os.environ['RESULT_ATTEMPT']}"
     )
     client = GitHubClient(os.environ["GITHUB_TOKEN"], os.environ["GITHUB_API_URL"])
-    for task in tasks_below_limit(Path(sys.argv[1])):
+    for task in tasks_below_limit(results):
         report(client, repo, task, os.environ["GITHUB_SHA"], run_url)
 
 
