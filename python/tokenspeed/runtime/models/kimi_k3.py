@@ -3023,7 +3023,9 @@ class KimiLinearMoE(nn.Module):
         )
         self.packed_input_projection_weight: torch.Tensor | None = None
         # Router and routed-down rows alone, where the shared experts read other rows.
-        self.packed_route_projection_weight: torch.Tensor | None = None
+        self.packed_route_projection_weight: torch.Tensor | None = (
+            self._route_projection_pack(mapping)
+        )
         # TP8 decode chain over Lamport mailboxes; bound by prepare_communication_runtime.
         self.decode_moe: KimiK3DecodeMoELayer | None = None
 
@@ -3121,6 +3123,23 @@ class KimiLinearMoE(nn.Module):
             experts_supports_deferred_finalize=self.experts.supports_deferred_finalize,
         )
 
+    def _route_projection_pack(self, mapping: Mapping) -> torch.Tensor | None:
+        """Back the router and routed-down weights with one tensor where only they share rows, else None.
+
+        Under attention DP with TP the shared experts project the replica's
+        rows and the router and routed latent this rank's slice, so only those
+        two share a GEMM, and only a replicated latent holds every row. Built
+        before loading, so loading fills the rows in place and frees no
+        weights the allocator would keep.
+        """
+        if (
+            mapping.attn.dp_size == 1
+            or mapping.attn.tp_size == 1
+            or self.routed_expert_down_proj.narrowed
+        ):
+            return None
+        return _pack_projection_weights(None, (self.gate, self.routed_expert_down_proj))
+
     def pack_input_projection_weights(self) -> None:
         """Back the router, routed-down, and shared gate/up weights with one tensor.
 
@@ -3130,13 +3149,13 @@ class KimiLinearMoE(nn.Module):
         view of that tensor, so the rebinding adds no steady-state memory and
         leaves the separate composition working unchanged. A live weight
         update re-runs this; the packed tensor is written in place so captured
-        CUDA graphs keep its address. Under attention DP with TP the shared
-        experts project the replica's rows and the router and routed latent
-        this rank's slice, so only those two share a tensor, and only where
-        the latent is replicated.
+        CUDA graphs keep its address. Under attention DP with TP only the
+        router and routed rows share a tensor, packed at construction
+        (``_route_projection_pack``); this keeps them packed.
         """
         if self.mapping.attn.dp_size > 1 and self.mapping.attn.tp_size > 1:
-            if not self.routed_expert_down_proj.narrowed:
+            if self.packed_route_projection_weight is not None:
+                # A live update that rebinds either weight lands back in the packed rows.
                 self.packed_route_projection_weight = _pack_projection_weights(
                     self.packed_route_projection_weight,
                     (self.gate, self.routed_expert_down_proj),

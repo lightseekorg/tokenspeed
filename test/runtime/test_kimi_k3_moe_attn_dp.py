@@ -1096,23 +1096,63 @@ if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
 
 
-@pytest.mark.parametrize("attn_tp_size, shared_joins", [(4, False), (1, True)])
-def test_packing_leaves_the_shared_experts_apart_where_they_read_the_replica(
-    attn_tp_size: int, shared_joins: bool
+def _projection(rows: int, narrowed: bool = False) -> SimpleNamespace:
+    return SimpleNamespace(
+        weight=torch.nn.Parameter(torch.randn(rows, 8), requires_grad=False),
+        narrowed=narrowed,
+    )
+
+
+@pytest.mark.parametrize(
+    "attn_tp_size, narrowed, packs", [(4, False, True), (4, True, False), (1, False, False)]
+)
+def test_only_a_replicated_latent_under_attention_tp_packs_with_the_router(
+    attn_tp_size: int, narrowed: bool, packs: bool
 ) -> None:
-    """Under attention DP with TP only the router and routed rows share a tensor."""
+    """The router and routed rows share a tensor where the shared experts read the replica's rows instead."""
     from tokenspeed_kernel.ops.moe import packed_projection_weight_view
 
-    def projection(rows: int) -> SimpleNamespace:
-        return SimpleNamespace(
-            weight=torch.nn.Parameter(torch.randn(rows, 8), requires_grad=False),
-            narrowed=False,
-        )
+    gate, routed = _projection(4), _projection(6, narrowed)
+    weights = [gate.weight.detach().clone(), routed.weight.detach().clone()]
+    layer = SimpleNamespace(gate=gate, routed_expert_down_proj=routed)
+    mapping = SimpleNamespace(attn=SimpleNamespace(dp_size=2, tp_size=attn_tp_size))
 
-    gate, routed, shared = projection(4), projection(6), projection(10)
-    weights = [module.weight.detach().clone() for module in (gate, routed, shared)]
+    packed = KimiLinearMoE._route_projection_pack(layer, mapping)
+
+    assert (packed is not None) is packs
+    assert (packed_projection_weight_view(gate.weight, routed.weight) is not None) is packs
+    assert torch.equal(gate.weight, weights[0]) and torch.equal(routed.weight, weights[1])
+
+
+def test_repacking_after_a_live_update_keeps_the_route_pack_storage() -> None:
+    gate, routed = _projection(4), _projection(6)
     layer = SimpleNamespace(
-        mapping=SimpleNamespace(attn=SimpleNamespace(dp_size=2, tp_size=attn_tp_size)),
+        mapping=SimpleNamespace(attn=SimpleNamespace(dp_size=2, tp_size=4)),
+        gate=gate,
+        routed_expert_down_proj=routed,
+        shared_experts=SimpleNamespace(gate_up_proj=_projection(10)),
+        packed_input_projection_weight=None,
+        packed_route_projection_weight=None,
+    )
+    layer.packed_route_projection_weight = KimiLinearMoE._route_projection_pack(
+        layer, layer.mapping
+    )
+    packed = layer.packed_route_projection_weight
+    updated = torch.randn_like(gate.weight)
+    gate.weight.data = updated
+
+    KimiLinearMoE.pack_input_projection_weights(layer)
+
+    assert layer.packed_route_projection_weight is packed
+    assert torch.equal(packed[:4], updated)
+    assert gate.weight.data_ptr() == packed.data_ptr()
+    assert layer.packed_input_projection_weight is None
+
+
+def test_attention_tp1_keeps_the_three_way_pack() -> None:
+    gate, routed, shared = _projection(4), _projection(6), _projection(10)
+    layer = SimpleNamespace(
+        mapping=SimpleNamespace(attn=SimpleNamespace(dp_size=2, tp_size=1)),
         gate=gate,
         routed_expert_down_proj=routed,
         shared_experts=SimpleNamespace(gate_up_proj=shared),
@@ -1122,35 +1162,5 @@ def test_packing_leaves_the_shared_experts_apart_where_they_read_the_replica(
 
     KimiLinearMoE.pack_input_projection_weights(layer)
 
-    assert packed_projection_weight_view(gate.weight, routed.weight) is not None
-    joined = packed_projection_weight_view(gate.weight, routed.weight, shared.weight)
-    assert (joined is not None) is shared_joins
-    assert (layer.packed_input_projection_weight is not None) is shared_joins
-    assert (layer.packed_route_projection_weight is None) is shared_joins
-    for module, weight in zip((gate, routed, shared), weights):
-        assert torch.equal(module.weight, weight)
-
-
-def test_a_narrowed_latent_builds_no_route_pack() -> None:
-    """A column-sharded latent holds one rank's columns, so the packed GEMM would not see the whole latent."""
-
-    def projection(rows: int, narrowed: bool) -> SimpleNamespace:
-        return SimpleNamespace(
-            weight=torch.nn.Parameter(torch.randn(rows, 8), requires_grad=False),
-            narrowed=narrowed,
-        )
-
-    gate, routed = projection(4, False), projection(6, True)
-    layer = SimpleNamespace(
-        mapping=SimpleNamespace(attn=SimpleNamespace(dp_size=2, tp_size=4)),
-        gate=gate,
-        routed_expert_down_proj=routed,
-        shared_experts=SimpleNamespace(gate_up_proj=projection(10, False)),
-        packed_input_projection_weight=None,
-        packed_route_projection_weight=None,
-    )
-
-    KimiLinearMoE.pack_input_projection_weights(layer)
-
     assert layer.packed_route_projection_weight is None
-    assert layer.packed_input_projection_weight is None
+    assert layer.packed_input_projection_weight is not None
