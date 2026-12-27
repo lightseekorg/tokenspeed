@@ -34,6 +34,7 @@ pytest.importorskip("tokenspeed_kernel_amd")
 
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import stuck  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (  # noqa: E402
+    front,
     layer,
     stuck_report,
 )
@@ -62,3 +63,26 @@ def test_the_report_knows_the_ranks_that_did_not_run(tmp_path, monkeypatch, stan
     path.write_bytes(t.numpy().tobytes())
     monkeypatch.setattr(stuck, "summarize", lambda t, plan_of: plan_of(1))
     assert stuck_report.describe_file(str(path)) == [ran]
+
+
+def test_the_report_rebuilds_the_fronts_and_the_layers_beside_them():
+    """Layer 0's front hands no projection on, so layer 1 projects its own;
+    layer 60 projects for layer 61's front, which reads it."""
+    kinds = {i: {"full": i in (1, 61), "front": i in (0, 61)} for i in range(62)}
+    plan_of = stuck_report.plans_of(kinds, [(8, 8)], False, None)
+
+    def layer_plan(full, own_qkvg, next_qkvg):
+        return layer.layer_plan(
+            full=full,
+            rows=8,
+            chain=8,
+            warm_next=False,
+            own_qkvg=own_qkvg,
+            next_qkvg=next_qkvg,
+            check_parity=False,
+        )
+
+    assert plan_of(0) == [front.front_plan(full=False, rows=8, chain=8, own_qkvg=True)]
+    assert plan_of(1) == [layer_plan(True, True, True)]
+    assert plan_of(60) == [layer_plan(False, False, True)]
+    assert plan_of(61) == [front.front_plan(full=True, rows=8, chain=8, own_qkvg=False)]

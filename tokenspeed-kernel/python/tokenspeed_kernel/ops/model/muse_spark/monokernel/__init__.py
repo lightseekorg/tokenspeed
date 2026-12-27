@@ -141,9 +141,27 @@ def muse_spark_front_decode(
     layer_index: int,
     chain: int,
     proj_in: torch.Tensor | None,
+    stuck_rec: torch.Tensor | None,
     compile_only: bool,
 ) -> None:
-    """Run one TP8 rank's fused front launch for a Muse Spark boundary layer."""
+    """Run one TP8 rank's front launch of a Muse Spark boundary layer: all of
+    the layer before its experts.
+
+    Args:
+        layer: The packed layer (:func:`prepare_muse_spark_front`).
+        h: This rank's FP32 columns ``[rows, 1024]`` of the residual that
+            enters the layer.
+        a: BF16 attention input ``[rows, 8192]``; not read with ``proj_in``.
+        pooled_out: BF16 ``[rows, 4096]``, the normalized expert input.
+        topk_ids_out: int32 ``[rows, 8]``, the routes' expert ids.
+        topk_weights_out: FP32 ``[rows, 8]``, the routes' weights.
+        h_mid_out: FP32 ``[rows, 8192]``, the residual after attention.
+        proj_in: None, or the q | k | v that the launch before projected.
+        stuck_rec: None, or the record of :func:`muse_spark_stuck_record`.
+        compile_only: Compile the launch without running it.
+
+    The other operands are :func:`muse_spark_layer_decode`'s.
+    """
     layer.decode(
         weights=layer.weights,
         h=h,
@@ -164,6 +182,7 @@ def muse_spark_front_decode(
         layer_index=layer_index,
         chain=chain,
         proj_in=proj_in,
+        stuck_rec=stuck_rec,
         compile_only=compile_only,
     )
 

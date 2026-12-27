@@ -139,6 +139,7 @@ if _muse_spark_layer is not None:
         layer_index: int,
         chain: int,
         proj_in: torch.Tensor | None,
+        stuck_rec: torch.Tensor | None,
         compile_only: bool,
     ) -> None:
         attn_ops = (
@@ -178,6 +179,7 @@ if _muse_spark_layer is not None:
             chain=chain,
             rank=weights.rank,
             own_qkvg=proj_in is None,
+            stuck_rec=stuck_rec,
             compile_only=compile_only,
         )
 
@@ -316,7 +318,14 @@ if _muse_spark_layer is not None:
             _stuck.close(self._buf, remove)
 
         def layer_kinds(self, layers: dict) -> dict[int, dict]:
-            return {i: {"full": bool(f.weights.full)} for i, f in layers.items()}
+            front = _muse_spark_weights.FrontWeights
+            return {
+                i: {
+                    "full": bool(f.weights.full),
+                    "front": isinstance(f.weights, front),
+                }
+                for i, f in layers.items()
+            }
 
         def describe(self, layers: dict, launches: list) -> list[str]:
             # Serving's launches do not check the peer parity (see the launch).

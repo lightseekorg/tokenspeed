@@ -469,6 +469,8 @@ class MuseSparkMonokernelState(MonokernelState):
         )
         self.fused = fused
         self.served = self.served_layers(fused, fronts)
+        # Every launch that writes the stuck-poll record.
+        self.recorded = {**fused, **fronts}
         self.cpu_group = cpu_group
         # The layers whose entering residual a draft reads.
         self.tapped = frozenset(taps)
@@ -623,6 +625,14 @@ class MuseSparkMonokernelState(MonokernelState):
             self.seq_lens[group_id] = lengths
         return lengths
 
+    def meet_after_compile(self, rows: int, chain: int) -> None:
+        """Wait until every rank compiled a launch, and record its shape for
+        the stuck-poll report."""
+        dist.barrier(group=self.cpu_group)
+        if (rows, chain) not in self.launches:
+            self.launches.add((rows, chain))
+            self.write_stuck_sidecar()
+
     def write_stuck_sidecar(self) -> None:
         """Describe the launches next to a file-backed stuck-poll record (its
         ``.json``), for decoding the file after the process died."""
@@ -630,7 +640,7 @@ class MuseSparkMonokernelState(MonokernelState):
         if path is None:
             return
         side = {
-            "layers": self.stuck.layer_kinds(self.fused),
+            "layers": self.stuck.layer_kinds(self.recorded),
             "launches": sorted(self.launches),
             # Serving's launches do not check the peer parity.
             "check_parity": False,
@@ -644,7 +654,7 @@ class MuseSparkMonokernelState(MonokernelState):
         remove a record file and its sidecar."""
         record = self.stuck
         if record.any():
-            for line in record.describe(self.fused, sorted(self.launches)):
+            for line in record.describe(self.recorded, sorted(self.launches)):
                 logger.error(f"decode monokernel stuck poll: {line}")
             return
         path = record.path
@@ -777,10 +787,11 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
             layer_index=index,
             chain=chain,
             proj_in=proj_in,
+            stuck_rec=state.stuck.tensor,
         )
         if state.compiled.first(index, rows, chain, False, False):
             muse_spark_front_decode(front, compile_only=True, **operands)
-            dist.barrier(group=state.cpu_group)
+            state.meet_after_compile(rows, chain)
         state.launched = True
         muse_spark_front_decode(front, compile_only=False, **operands)
         return residual, (expert_input, route_weights, route_ids)
@@ -861,10 +872,7 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
             # a minute, and a first launch compiles for longer on some ranks
             # than on others: every rank compiles, then the ranks meet.
             muse_spark_layer_decode(fused, compile_only=True, **operands)
-            dist.barrier(group=state.cpu_group)
-            if (rows, chain) not in state.launches:
-                state.launches.add((rows, chain))
-                state.write_stuck_sidecar()
+            state.meet_after_compile(rows, chain)
         muse_spark_layer_decode(fused, compile_only=False, **operands)
         if whole_rows:
             state.owned = None

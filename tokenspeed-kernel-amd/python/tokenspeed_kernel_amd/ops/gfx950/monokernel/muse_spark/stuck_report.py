@@ -42,6 +42,7 @@ import sys
 
 import torch
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import stuck
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.front import front_plan
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.layer import layer_plan
 
 
@@ -53,8 +54,11 @@ def served_flags(layer: int, rows: int, layers: dict[int, dict]) -> dict[str, bo
     previous layer launches reads its own from there; at one row a launch
     whose next layer launches warms that layer's QKVG weights instead
     (``projection_hand_off`` and ``warm_next`` in the seam,
-    ``python/tokenspeed/runtime/models/muse_spark_monokernel.py``)."""
-    prev, nxt = layer - 1 in layers, layer + 1 in layers
+    ``python/tokenspeed/runtime/models/muse_spark_monokernel.py``). A front
+    launch reads such a projection but hands none on."""
+    before = layers.get(layer - 1)
+    prev = before is not None and not before.get("front", False)
+    nxt = layer + 1 in layers
     return {
         "warm_next": rows == 1 and nxt,
         "own_qkvg": rows == 1 or not prev,
@@ -70,7 +74,7 @@ def plans_of(
 ):
     """``plan_of(layer)`` for :func:`stuck.decode`: the plan of each
     compiled ``(rows, chain)`` launch of layer ``layer`` (its kind from
-    ``layers``: ``{"full": bool}``), with ``flags`` (``layer_plan``'s
+    ``layers``: ``{"full": bool, "front": bool}``), with ``flags`` (``layer_plan``'s
     ``warm_next``, ``own_qkvg``, ``next_qkvg`` and ``standins`` of every
     launch), or with :func:`served_flags` when ``flags`` is None.
     ``check_parity`` (the layer bench's launches check it; serving's do not)
@@ -80,6 +84,16 @@ def plans_of(
         kind = layers.get(layer)
         if kind is None:
             return []
+        if kind.get("front", False):
+            return [
+                front_plan(
+                    full=kind["full"],
+                    rows=rows,
+                    chain=chain,
+                    own_qkvg=served_flags(layer, rows, layers)["own_qkvg"],
+                )
+                for rows, chain in launches
+            ]
         return [
             layer_plan(
                 full=kind["full"],

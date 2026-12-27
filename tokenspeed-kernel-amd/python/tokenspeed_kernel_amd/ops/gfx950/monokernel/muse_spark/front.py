@@ -30,7 +30,8 @@ tail launch directly:
   * ``pooled_out``: contiguous BF16 ``[rows, 4096]`` (pre-expert RMS-normed).
   * ``topk_ids``: contiguous int32 ``[rows, 8]`` global expert IDs.
   * ``topk_weights``: contiguous float32 ``[rows, 8]`` normalized route weights.
-  * ``h_mid``: contiguous float32 ``[rows, 1024]`` owned ``h'`` residual slice.
+  * ``h_mid``: contiguous float32 ``[rows, 8192]``, the whole ``h'`` residual
+    rows on every rank.
 """
 
 from __future__ import annotations
@@ -297,6 +298,7 @@ def gluon_muse_spark_front_gfx950(
     code_quads,
     proj_in,
     trace_buf,
+    stuck_rec,
     PLAN: gl.constexpr,
     RANK: gl.constexpr,
     SPLITS: gl.constexpr,
@@ -307,7 +309,7 @@ def gluon_muse_spark_front_gfx950(
     trace_table = trace.allocate(trace_buf)
     peers = mailbox.load_peers(peer_bases, RANK, layer & 1, WORLD)
     mb = mailbox.Mailbox(
-        scratch, mailbox.launch_tag(step, layer), PLAN, trace_table, peers, None
+        scratch, mailbox.launch_tag(step, layer), PLAN, trace_table, peers, stuck_rec
     )
     code_task, code_active = schedule.stage_task(PLAN, "code")
     if code_active:
@@ -488,6 +490,7 @@ def launch_gluon_muse_spark_front_gfx950(
     rank: int,
     own_qkvg: bool,
     trace_buf: torch.Tensor | None = None,
+    stuck_rec: torch.Tensor | None = None,
     compile_only: bool = False,
 ):
     """Launch ``gluon_muse_spark_front_gfx950``."""
@@ -513,6 +516,7 @@ def launch_gluon_muse_spark_front_gfx950(
             *code,
             proj_arg,
             trace_buf,
+            stuck_rec,
             plan.key,
             rank,
             attn_splits(full),
