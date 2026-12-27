@@ -35,6 +35,7 @@ from tokenspeed_kernel_amd._extern import (
     extern_compile_options,
     wait_vmem,
     wave_inclusive_sum_i32,
+    wave_uniform_i32,
 )
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.indexing import (
@@ -3086,18 +3087,23 @@ def _dsa_sampled_multi_cta_topk_kernel(
     ctas_through = gl.cumsum(batch_ctas, 0)
     # Hardware gives program i to XCD i % NUM_XCDS. Each XCD takes an equal,
     # contiguous range of the batch's CTAs, so a row's CTAs share an L2 and
-    # every XCD works whatever the batch's share of the grid.
+    # every XCD works whatever the batch's share of the grid. The block sums
+    # below are uniform, but the compiler cannot tell: marked so, the row's
+    # buffer descriptors live in SGPRs instead of wrapping every buffer
+    # access in a readfirstlane loop.
     pid = gl.program_id(0)
-    xcd_ctas = gl.cdiv(gl.sum(batch_ctas, axis=0), NUM_XCDS)
+    xcd_ctas = wave_uniform_i32(gl.cdiv(gl.sum(batch_ctas, axis=0), NUM_XCDS))
     if pid // NUM_XCDS >= xcd_ctas:
         return
     program = (pid % NUM_XCDS) * xcd_ctas + pid // NUM_XCDS
-    row = gl.sum((ctas_through <= program).to(gl.int32), axis=0)
+    row = wave_uniform_i32(gl.sum((ctas_through <= program).to(gl.int32), axis=0))
     if row >= rows:
         return
     in_row = batch_rows == row
-    participants = gl.sum(gl.where(in_row, batch_ctas, 0), axis=0)
-    cta = program - gl.sum(gl.where(in_row, ctas_through, 0), axis=0) + participants
+    participants = wave_uniform_i32(gl.sum(gl.where(in_row, batch_ctas, 0), axis=0))
+    cta = wave_uniform_i32(
+        program - gl.sum(gl.where(in_row, ctas_through, 0), axis=0) + participants
+    )
     req, candidate_len = _multi_cta_decode_row(row, row_ends, q_len_per_req)
     row_out = out + row.to(gl.int64) * out_stride
     output_layout: gl.constexpr = _vector_layout(W, triton.cdiv(topk, 64 * W))
