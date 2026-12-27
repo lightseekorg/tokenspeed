@@ -181,8 +181,20 @@ With online EPLB, V4.1 hashes each local token row and its EP rank to a
 replica and counts live routes. When you use its DSpark draft, choose
 explicitly whether to rebalance it. `--eplb-balance-draft` starts the draft
 with a trivial placement and gives it its own redundant slots, staging
-buffer, and apply chunks. `--no-eplb-balance-draft` keeps the draft on its
-ordinary layout. Offline `EXPERT_LOAD` profiles record the target.
+buffer, and apply chunks. `--no-eplb-balance-draft` skips online draft
+rebalancing and load recording; without `--draft-ep-num-redundant-experts`,
+the draft stays on its ordinary layout.
+
+When target and draft MoE layers have different routed expert counts (for
+example, 384 target experts and 128 draft experts at EP24), a single
+`--ep-num-redundant-experts` value may not make both physical slot counts
+divisible by `ep_size`. Pass `--draft-ep-num-redundant-experts` to size the
+draft's redundant slots independently (such as 96 target and 64 draft at
+EP24). When omitted, the draft inherits `--ep-num-redundant-experts` only
+under `--eplb-balance-draft` and otherwise gets no redundant slots. Passing a
+positive `--draft-ep-num-redundant-experts` without online draft EPLB gives
+the draft a static trivial placement without enabling target placement or
+draft load recording. Offline `EXPERT_LOAD` profiles record the target.
 
 ## Dynamic expert rebalancing
 

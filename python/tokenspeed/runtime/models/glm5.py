@@ -70,6 +70,7 @@ from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 from torch import nn
 
+from tokenspeed.runtime.configs.glm_dsa import glm_dsa_skip_indexer_topk
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.distributed import Mapping
 from tokenspeed.runtime.distributed.comm_manager import CommManager
@@ -318,29 +319,6 @@ class GlmDsaDecodeWindow:
     num_tokens: int
     num_reqs: int
     q_len_per_req: int
-
-
-def _glm_dsa_skip_indexer_topk(config, layer_id: int | None) -> bool:
-    if layer_id is None:
-        return False
-    indexer_types = getattr(config, "indexer_types", None)
-    if indexer_types is not None and layer_id < len(indexer_types):
-        return indexer_types[layer_id] in ("S", "shared")
-    pattern = getattr(config, "index_topk_pattern", None)
-    if pattern is not None and layer_id < len(pattern):
-        return pattern[layer_id] in ("S", "shared")
-    freq = int(getattr(config, "index_topk_freq", 1) or 1)
-    if freq <= 1:
-        return False
-    offset = getattr(config, "index_skip_topk_offset", None)
-    if offset is None:
-        return max(layer_id - 1, 0) % freq != 0
-    if offset <= 0:
-        raise ValueError(
-            "index_skip_topk_offset must be positive; offset <= 0 marks "
-            "layer 0 as shared with no prior top-k to reuse"
-        )
-    return max(layer_id - offset + 1, 0) % freq != 0
 
 
 def _glm_dsa_rope_scaling(
@@ -962,8 +940,6 @@ class GlmDsaSparseAttentionMixin:
         rider_ready: Callable[[], None] | None = None,
     ) -> GlmDsaDecodeTopK:
         index_k_cache = ctx.token_to_kv_pool.get_index_k_buffer(self.attn_mqa.layer_id)
-        if index_k_cache is None:
-            raise RuntimeError("GLM DSA top-k requires an index-K cache.")
         placement = ctx.attn_backend.cache_placement(self.attn_mqa)
         decode_end = decode_start + num_decode_tokens
         if indexer_output.decode_topk_inputs is None:
@@ -1580,8 +1556,6 @@ class GlmDsaSparseAttentionMixin:
         weights = indexer_output.weights[:num_prefill_tokens]
 
         index_k_cache = ctx.token_to_kv_pool.get_index_k_buffer(self.attn_mqa.layer_id)
-        if index_k_cache is None:
-            raise RuntimeError("GLM DSA top-k requires an index-K cache.")
 
         max_logits_mb = int(global_server_args_dict[_INDEXER_PREFILL_MAX_LOGITS_MB_ARG])
         max_logits_bytes = max(1, max_logits_mb) * 1024 * 1024
@@ -2934,7 +2908,7 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
         self.owned_decode_topk = not is_nextn
         # NextN may reuse the prior draft's top-k; shared layers lack indexer weights.
         self.skip_indexer_topk = (
-            True if is_nextn else _glm_dsa_skip_indexer_topk(config, layer_id)
+            True if is_nextn else glm_dsa_skip_indexer_topk(config, layer_id)
         )
         if self.skip_indexer_topk and not self.is_nextn:
             self.indexer = None

@@ -74,8 +74,13 @@ sets invalid table pages inside [0, end) to -inf in DeepGEMM's own rows
 (`mask_invalid_table_pages`) and selects from them at the cleaned copy's
 padded width. It keeps the cleaned copy when DeepGEMM's row stride misses
 DeepSelect's input alignment. The cleaner remains for prepared blocks.
-The mask runs one program per row and 1024-page chunk, so a long row's
-pages are checked in parallel rather than by one looping program.
+Paged DeepGEMM scoring obtains a device-side invalid-page flag from
+`safe_metadata_with_invalid_flag` (which already scans the active table
+prefix across parallel column chunks) and passes it to
+`mask_invalid_table_pages`. When no live page in the batch is out of range, a
+single persistent wave exits immediately without rescanning the block table;
+when any live page is invalid, the wave strides over `(row, 1024-page chunk)`
+tasks in parallel across SMs so a long row's pages do not serialize on one CTA.
 
 On Ascend, paged Full prepares a contiguous int32 page table, bounded row
 lengths and query IDs for DeepGEMM in one launch. Consecutive verified

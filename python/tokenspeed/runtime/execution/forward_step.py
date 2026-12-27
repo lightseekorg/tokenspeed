@@ -548,6 +548,12 @@ class ForwardStepRunner:
                 max_tokens_per_req=self.max_tokens_per_req,
                 overlap_schedule_depth=self.overlap_schedule_depth,
                 max_extend_tokens=config.prefill_graph_max_tokens,
+                incremental_slot_count=(
+                    config.max_req_pool_size + 1
+                    if not config.prefill_only
+                    and draft_attn_backend in (None, attn_backend)
+                    else 0
+                ),
             )
             if draft_attn_backend is not None:
                 draft_attn_backend.init_cuda_graph_state(
@@ -1725,7 +1731,9 @@ class ForwardStepRunner:
                 )
                 delivered = set(block_tables or {})
                 if isinstance(block_tables, BatchBlockTables):
-                    delivered |= set(block_tables.compact_windows)
+                    delivered |= set(block_tables.compact_windows) | set(
+                        block_tables.slot_tables
+                    )
                 missing = set(published) - delivered
                 if missing:
                     raise RuntimeError(
