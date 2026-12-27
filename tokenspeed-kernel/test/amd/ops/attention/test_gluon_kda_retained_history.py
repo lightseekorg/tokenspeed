@@ -1069,14 +1069,31 @@ def test_retained_gfx950_split_verify(case):
 
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 closed-form verify")
 def test_retained_gfx950_chunk_verify_selection():
-    assert DECODE._kda_chunk_verify(24, 6, False, 16, -5.0, True)
-    assert not DECODE._kda_chunk_verify(23, 6, False, 16, -5.0, True)
-    assert not DECODE._kda_chunk_verify(24, 6, False, 16, None, True)
-    assert not DECODE._kda_chunk_verify(24, 8, False, 16, -7.0, True)
-    assert not DECODE._kda_chunk_verify(24, 6, True, 16, -5.0, True)
-    assert not DECODE._kda_chunk_verify(24, 6, False, 16, -5.0, False)
+    chunk = DECODE._kda_chunk_verify
+    # The closed form engages once the per-head programs outnumber the CUs.
+    for heads, first in ((12, 22), (6, 43), (24, 11)):
+        assert not chunk(first - 1, heads, 256, 6, False, 16, -5.0, True)
+        assert chunk(first, heads, 256, 6, False, 16, -5.0, True)
+    # Below four requests the split kernel keeps every head count.
+    assert not chunk(3, 96, 256, 6, False, 16, -5.0, True)
+    assert not chunk(24, 12, 256, 6, False, 16, None, True)
+    assert not chunk(24, 12, 256, 8, False, 16, -7.0, True)
+    assert not chunk(24, 12, 256, 6, True, 16, -5.0, True)
+    assert not chunk(24, 12, 256, 6, False, 16, -5.0, False)
     # Past 32 records to replay the window stays on the per-head kernel.
-    assert not DECODE._kda_chunk_verify(24, 6, False, 40, -5.0, True)
+    assert not chunk(24, 12, 256, 6, False, 40, -5.0, True)
+
+
+def _force_chunk(monkeypatch):
+    """Take the closed form at any request and head count, whose selection has
+    its own test; the window itself must still qualify."""
+    chunk = DECODE._kda_chunk_verify
+
+    def forced(batch, heads, cus, *window):
+        assert chunk(max(batch, DECODE._HEAD_VERIFY_MIN_BATCH), heads, 0, *window)
+        return True
+
+    monkeypatch.setattr(DECODE, "_kda_chunk_verify", forced)
 
 
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 closed-form verify")
@@ -1136,11 +1153,7 @@ def test_retained_gfx950_chunk_verify_selection():
 def test_retained_gfx950_chunk_verify(case, monkeypatch):
     """The closed-form window matches the sequential reference to FP32
     rounding, with and without the fused output norm."""
-    monkeypatch.setattr(DECODE, "_CHUNK_VERIFY_MIN_BATCH", 1)
-    lengths = case.get("lengths", [case["width"]])
-    assert DECODE._kda_chunk_verify(
-        len(lengths), case["width"], False, case["capacity"], -5.0, True
-    )
+    _force_chunk(monkeypatch)
     _case(
         **{
             "cross_page": False,
@@ -1253,11 +1266,9 @@ def test_retained_gfx950_chunk_verify_matches_head_records_bitwise(
     """The closed form keeps the per-head kernel's convolution, norms, key
     and decay records and ring rows bit for bit."""
     results = []
-    for chunk_min_batch in (DECODE._CHUNK_VERIFY_MIN_BATCH, 1):
-        monkeypatch.setattr(DECODE, "_CHUNK_VERIFY_MIN_BATCH", chunk_min_batch)
-        assert DECODE._kda_chunk_verify(batch, width, False, 16, -5.0, True) == (
-            chunk_min_batch == 1
-        )
+    for chunked in (False, True):
+        if chunked:
+            _force_chunk(monkeypatch)
         inputs = _split_verify_inputs(batch, width, start)
         DECODE._launch_kda_verify_gfx950(**inputs)
         results.append(
@@ -1285,8 +1296,9 @@ def test_retained_gfx950_chunk_verify_ignores_padded_fp16_overflow(monkeypatch):
     inputs["conv_weights"][channel] = torch.tensor([0.0, 0.0, 1.0, 1.0])
     names = ("correction", "retained_key", "retained_decay")
     results = []
-    for chunk_min_batch in (DECODE._CHUNK_VERIFY_MIN_BATCH, 1):
-        monkeypatch.setattr(DECODE, "_CHUNK_VERIFY_MIN_BATCH", chunk_min_batch)
+    for chunked in (False, True):
+        if chunked:
+            _force_chunk(monkeypatch)
         run = {
             **inputs,
             **{name: inputs[name].clone() for name in (*names, "qkv_ring")},
@@ -1342,8 +1354,7 @@ def test_retained_gfx950_split_verify_records_past_int32_offsets(chunked, monkey
     width, capacity = 4, 36
     start = capacity - width
     if chunked:
-        monkeypatch.setattr(DECODE, "_CHUNK_VERIFY_MIN_BATCH", 1)
-        assert DECODE._kda_chunk_verify(1, width, False, capacity, -5.0, True)
+        _force_chunk(monkeypatch)
     else:
         assert DECODE._kda_split_verify(1, width, False, capacity, True)
     inputs = _split_verify_inputs(1, width, start, heads=1, capacity=capacity)
@@ -1384,8 +1395,7 @@ def test_retained_gfx950_split_verify_rows_past_int32_offsets(chunked, monkeypat
     lie beyond 2^31 elements in views with large row strides."""
     width = 8
     if chunked:
-        monkeypatch.setattr(DECODE, "_CHUNK_VERIFY_MIN_BATCH", 1)
-        assert DECODE._kda_chunk_verify(1, width, False, 16, -5.0, True)
+        _force_chunk(monkeypatch)
     else:
         assert DECODE._kda_split_verify(1, width, False, 16, True)
     inputs = _split_verify_inputs(1, width, 4, heads=1)
@@ -1432,11 +1442,17 @@ def test_retained_gfx950_split_verify_rows_past_int32_offsets(chunked, monkeypat
 
 
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 split verify")
+@pytest.mark.parametrize("chunked", [False, True], ids=["split", "chunk"])
 @pytest.mark.parametrize("large", ["tap", "channel"])
-def test_retained_gfx950_split_verify_conv_weights_past_int32_offsets(large):
+def test_retained_gfx950_split_verify_conv_weights_past_int32_offsets(
+    large, chunked, monkeypatch
+):
     """Convolution weights whose last tap (or channel) lies beyond 2^31
     elements verify as the same weights stored contiguously."""
-    assert DECODE._kda_split_verify(1, 6, False, 16, True)
+    if chunked:
+        _force_chunk(monkeypatch)
+    else:
+        assert DECODE._kda_split_verify(1, 6, False, 16, True)
     inputs = _split_verify_inputs(1, 6, 4, heads=1)
     weights = inputs["conv_weights"]
     channels, taps = weights.shape
@@ -1469,8 +1485,7 @@ def test_retained_gfx950_split_verify_request_metadata_past_int32_offsets(
     end of query_start_loc) overflow them."""
     batch, width = 3, 6
     if chunked:
-        monkeypatch.setattr(DECODE, "_CHUNK_VERIFY_MIN_BATCH", 1)
-        assert DECODE._kda_chunk_verify(batch, width, False, 16, -5.0, True)
+        _force_chunk(monkeypatch)
     else:
         assert DECODE._kda_split_verify(batch, width, False, 16, True)
     inputs = _split_verify_inputs(batch, width, 4)

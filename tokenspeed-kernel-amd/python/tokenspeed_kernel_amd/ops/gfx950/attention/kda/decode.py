@@ -2536,17 +2536,22 @@ def _kda_split_value_splits(heads: int, batch: int, cus: int) -> int:
     return min(_SPLIT_VERIFY_MAX_SPLITS, 1 << (fitting.bit_length() - 1))
 
 
-# From 24 requests, windows of four to eight tokens with a projected, bounded
-# gate run the split kernel's closed form on whole heads (CHUNKED): FP32
-# MFMAs replace the token loop, which no longer pays for itself below that.
-# The closed form divides keys by the window's decay products, so it needs
-# every product above exp(-48).
-_CHUNK_VERIFY_MIN_BATCH = 24
+# The per-head kernel's eight-wave programs fit one per CU. Once the request
+# heads outnumber the CUs it runs a second round, while the split kernel's
+# closed form on whole heads (CHUNKED, four-wave programs) pairs two on a CU,
+# which costs less: from there windows of four to eight tokens with a
+# projected, bounded gate take the closed form, whose FP32 MFMAs replace the
+# token loop. Within one round the per-head kernel is faster; at 6, 12 and 24
+# heads on 256 CUs the measured switch is the first request count past the
+# CUs. The closed form divides keys by the window's decay products, so it
+# needs every product above exp(-48).
 _CHUNK_VERIFY_MAX_LOG_DECAY = 48.0
 
 
 def _kda_chunk_verify(
     batch: int,
+    heads: int,
+    cus: int,
     tokens: int,
     raw_g_given: bool,
     capacity: int,
@@ -2555,9 +2560,8 @@ def _kda_chunk_verify(
 ) -> bool:
     # The split kernel reads the taps as _kda_split_verify describes.
     return (
-        batch >= _CHUNK_VERIFY_MIN_BATCH
-        and _HEAD_VERIFY_MIN_TOKENS <= tokens <= _HEAD_VERIFY_MAX_TOKENS
-        and not raw_g_given
+        _kda_head_verify(batch, tokens, raw_g_given)
+        and heads * batch > cus
         and lower_bound is not None
         and tokens * abs(lower_bound) <= _CHUNK_VERIFY_MAX_LOG_DECAY
         and capacity - tokens <= _SPLIT_VERIFY_MAX_RECORDS
@@ -2593,7 +2597,14 @@ def _verify_plan(
     ``cus`` CUs; ``ring_matches_projection`` says whether the QKV ring holds
     the projection's dtype."""
     if _kda_chunk_verify(
-        batch, tokens, raw_g_given, capacity, lower_bound, ring_matches_projection
+        batch,
+        heads,
+        cus,
+        tokens,
+        raw_g_given,
+        capacity,
+        lower_bound,
+        ring_matches_projection,
     ):
         return _VerifyPlan(
             kernel="chunk",
@@ -2918,8 +2929,9 @@ def _warm_verify_plans(
     cus = _num_cus(ops.mixed_qkv.device.index)
     seen = set()
     # Past one request per CU and past the inline gate's rows, every count
-    # takes one plan: one value split at four waves and a projected gate.
-    for batch in range(1, max(cus, _INLINE_GATE_MAX_ROWS) + 1):
+    # takes one plan: one value split at four waves and a projected gate, or
+    # the closed form, which starts by cus + 1 requests at any head count.
+    for batch in range(1, max(cus + 1, _INLINE_GATE_MAX_ROWS) + 1):
         rows = batch * tokens
         plan = _verify_plan(
             batch,
