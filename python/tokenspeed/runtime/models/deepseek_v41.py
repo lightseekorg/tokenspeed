@@ -127,6 +127,7 @@ from tokenspeed_kernel.ops.quantization import (
 )
 from tokenspeed_kernel.ops.residual import (
     mhc_apply_pre_quantize_fp8,
+    mhc_stream_mean,
     prepare_mhc_decode_weight,
     prepare_mhc_shifted_weight,
     try_mhc_decode_boundary,
@@ -4437,7 +4438,7 @@ class DeepseekV41DecoderLayer(nn.Module):
                 if pending_post is None
                 else pending_post.finish(hidden_states)
             )
-            captured = residual.mean(dim=1) if capture_input else None
+            captured = mhc_stream_mean(residual) if capture_input else None
             x = _v41_hc_input(residual, pre_mix, self.attn_norm)
             self.attn(positions, x, ctx, reduce_output=True)
             # A rank with no CED tail still joins the other DP ranks' MoE.
@@ -4694,7 +4695,7 @@ class DeepseekV41DecoderLayer(nn.Module):
                             (
                                 joined.tap
                                 if joined.tap is not None
-                                else hidden_states.mean(dim=1)
+                                else mhc_stream_mean(hidden_states)
                             )
                             if capture_input
                             else None
@@ -4712,7 +4713,7 @@ class DeepseekV41DecoderLayer(nn.Module):
                         None,
                         None,
                         None,
-                        hidden_states.mean(dim=1) if capture_input else None,
+                        mhc_stream_mean(hidden_states) if capture_input else None,
                     )
 
             else:
@@ -4790,7 +4791,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             quantize_fp8=False,
             fp8_staging=None,
         )
-        captured = residual.mean(dim=1) if capture_input else None
+        captured = mhc_stream_mean(residual) if capture_input else None
         if mixes is None:
             mixes = v41_hc_mixes(
                 residual,
@@ -4953,7 +4954,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         )
         # The model applies Engram before entry. Taps read the completed stream
         # even when MegaMHC also prepared this attention's input and coefficients.
-        captured = residual.mean(dim=1) if capture_input else None
+        captured = mhc_stream_mean(residual) if capture_input else None
         overlap = attn_overlap and attn_mixes is None
         consumer = torch.cuda.current_stream() if can_overlap else None
         _share_hc_residual(residual, self.hc_stream_fork, overlap)
@@ -5972,7 +5973,7 @@ class DeepseekV41Model(nn.Module):
                 x = _v41_hc_input(h, pre_mix, source.attn_norm)
                 source.attn.write_prefill_kv(x, ctx)
             if self.ced_decoder_start in self.dspark_capture_layers:
-                state.captured.append(h.mean(dim=1))
+                state.captured.append(mhc_stream_mean(h))
         state.hidden, state.pre_mix = h, pre_mix
         return state
 
