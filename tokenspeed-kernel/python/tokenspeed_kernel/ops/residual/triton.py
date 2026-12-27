@@ -1809,7 +1809,7 @@ def mhc_pre_layer_norm_hc4(
         eps=eps,
         block_h=block_h,
         ENABLE_PDL=enable_pdl,
-        num_warps=4,
+        num_warps=8,
         **({"launch_pdl": True} if enable_pdl else {}),
     )
 

@@ -103,12 +103,12 @@ def test_hc4_post_and_pre_layer_norm_no_recompile_across_token_counts():
             post.unsqueeze(-1) * x.float().unsqueeze(1)
             + torch.einsum("tik,tih->tkh", comb, residual.float())
         ).to(torch.bfloat16)
-        torch.testing.assert_close(post_out, ref_post, rtol=1e-2, atol=2e-2)
+        torch.testing.assert_close(post_out, ref_post, rtol=2**-7, atol=1e-5)
 
         ln_out = torch.empty((tokens, hidden), dtype=torch.bfloat16, device="cuda")
         mhc_pre_layer_norm_hc4(pre, residual, weight, ln_out, eps=eps)
         ref_ln = _ref_mhc_pre_layer_norm_hc4(pre, residual, weight, eps)
-        torch.testing.assert_close(ln_out, ref_ln, rtol=1e-2, atol=2e-2)
+        torch.testing.assert_close(ln_out, ref_ln, rtol=2**-6, atol=1e-4)
 
     run_pair(8)
     with assert_no_triton_compile(
@@ -156,6 +156,6 @@ def test_hc4_post_and_pre_layer_norm_int64_offsets_past_2gb():
     torch.testing.assert_close(
         ln_out[last],
         torch.ones((hidden,), dtype=torch.bfloat16, device="cuda"),
-        rtol=1e-2,
-        atol=1e-2,
+        rtol=2**-7,
+        atol=1e-4,
     )
