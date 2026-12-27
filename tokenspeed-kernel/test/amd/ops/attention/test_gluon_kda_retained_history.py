@@ -1282,6 +1282,44 @@ def test_retained_gfx950_split_verify_rows_past_int32_offsets():
 
 
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 split verify")
+def test_retained_gfx950_split_verify_request_metadata_past_int32_offsets():
+    """The last request's entries in its index vectors lie beyond 2^31
+    elements: strides that fit 32 bits times request index 2 (or 3, the
+    end of query_start_loc) overflow them."""
+    batch, width = 3, 6
+    assert DECODE._kda_split_verify(batch, width, False, 16, True)
+    inputs = _split_verify_inputs(batch, width, 4)
+    index_stride = ((1 << 30) + 16) // 16 * 16
+    start_stride = ((1 << 31) // batch + 16) // 16 * 16
+    assert index_stride < 1 << 31 < 2 * index_stride
+    assert (batch - 1) * start_stride < 1 << 31 < batch * start_stride
+    # One INT32 arena interleaves the vectors; only their entries hold data.
+    arena = torch.empty(
+        (batch - 1) * index_stride + 8, device="cuda", dtype=torch.int32
+    )
+    assert batch * start_stride + 8 <= arena.numel()
+    names = ("read_indices", "live_indices", "qkv_ring_heads", "record_slots")
+    far = {
+        name: arena.as_strided((batch,), (index_stride,), offset)
+        for offset, name in enumerate(names)
+    }
+    far["query_start_loc"] = arena.as_strided((batch + 1,), (start_stride,), len(names))
+    for name, view in far.items():
+        view.copy_(inputs[name])
+    ring = inputs["qkv_ring"].clone()
+    records = ("correction", "retained_key", "retained_decay")
+    near_records = [inputs[name].clone() for name in records]
+    expected = DECODE._launch_kda_verify_gfx950(**inputs)
+    output = DECODE._launch_kda_verify_gfx950(
+        **{**inputs, **far, **dict(zip(records, near_records)), "qkv_ring": ring}
+    )
+    assert torch.equal(output, expected)
+    for far_records, name in zip(near_records, records):
+        assert torch.equal(far_records, inputs[name])
+    assert torch.equal(ring, inputs["qkv_ring"])
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 split verify")
 def test_retained_gfx950_split_verify_fp16_projection_bf16_ring(monkeypatch):
     """An FP16 projection beside a BF16 ring, which the split kernel cannot
     read through one pointer, verifies (and warms every request count) on

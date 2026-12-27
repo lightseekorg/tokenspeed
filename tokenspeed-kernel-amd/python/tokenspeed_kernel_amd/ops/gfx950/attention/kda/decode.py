@@ -1593,7 +1593,10 @@ def kda_retained_verify_split_program(
         norm_scale = gl.load(norm_weight + row_channels).to(gl.float32)
     gl.amd.hint.sched_barrier()
 
-    # The request's indices: one round trip of scalar loads.
+    # The request's indices: one round trip of scalar loads. The request
+    # index scales metadata strides the launcher does not bound, so it is
+    # 64-bit whatever index the caller passes.
+    sequence_idx = sequence_idx.to(gl.int64)
     token_base = gl.load(query_start_loc + sequence_idx * query_stride).to(gl.int64)
     token_count = (
         gl.load(query_start_loc + (sequence_idx + 1) * query_stride).to(gl.int64)
