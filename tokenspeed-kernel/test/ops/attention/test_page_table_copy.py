@@ -545,9 +545,11 @@ class TestSlotTableValidation:
     """Validation guards for slot-table scatter and gather launchers."""
 
     def test_scatter_validation_raises(self):
-        """Wrong dtype or non-contiguous slot table raises ValueError."""
+        """Wrong dtype or non-contiguous slot table or vectors raise."""
         slot_table = torch.zeros((4, 8), dtype=torch.int32, device="cuda")
         one = torch.zeros((1,), dtype=torch.int32, device="cuda")
+        two = torch.zeros((2,), dtype=torch.int32, device="cuda")
+        strided = torch.zeros((4,), dtype=torch.int32, device="cuda")[::2]
         with pytest.raises(ValueError, match="int32"):
             page_table.scatter_slot_block_table_runs(
                 slot_table.long(), one, one, one, one, one
@@ -555,6 +557,14 @@ class TestSlotTableValidation:
         with pytest.raises(ValueError, match="contiguous"):
             page_table.scatter_slot_block_table_runs(
                 slot_table[:, ::2], one, one, one, one, one
+            )
+        with pytest.raises(ValueError, match="contiguous"):
+            page_table.scatter_slot_block_table_runs(
+                slot_table, strided, two, two, two, two
+            )
+        with pytest.raises(ValueError, match="contiguous"):
+            page_table.scatter_slot_block_table_runs(
+                slot_table, two, two, two, two, strided
             )
         with pytest.raises(ValueError, match="disagree"):
             page_table.scatter_slot_block_table_runs(
@@ -572,6 +582,7 @@ class TestSlotTableValidation:
         out = torch.zeros((2, 8), dtype=torch.int32, device="cuda")
         slots = torch.zeros((2,), dtype=torch.int32, device="cuda")
         pages = torch.ones((2,), dtype=torch.int32, device="cuda")
+        strided = torch.zeros((4,), dtype=torch.int32, device="cuda")[::2]
         with pytest.raises(ValueError, match="int32"):
             page_table.gather_slot_page_table(
                 slot_table, slots.long(), pages, out, 1, 4
@@ -580,6 +591,10 @@ class TestSlotTableValidation:
             page_table.gather_slot_page_table(
                 slot_table[:, ::2], slots, pages, out, 1, 4
             )
+        with pytest.raises(ValueError, match="contiguous"):
+            page_table.gather_slot_page_table(slot_table, strided, pages, out, 1, 4)
+        with pytest.raises(ValueError, match="contiguous"):
+            page_table.gather_slot_page_table(slot_table, slots, strided, out, 1, 4)
         with pytest.raises(ValueError, match="capacity"):
             page_table.gather_slot_page_table(slot_table, slots, pages, out, 3, 4)
         with pytest.raises(ValueError, match="capacity"):

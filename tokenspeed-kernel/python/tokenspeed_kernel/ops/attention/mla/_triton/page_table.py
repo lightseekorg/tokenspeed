@@ -333,6 +333,14 @@ def scatter_slot_block_table_runs(
         or values.ndim != 1
     ):
         raise ValueError("slot block table scatter metadata shapes disagree")
+    if not (
+        run_slots.is_contiguous()
+        and run_starts.is_contiguous()
+        and run_counts.is_contiguous()
+        and run_offsets.is_contiguous()
+        and values.is_contiguous()
+    ):
+        raise ValueError("slot block table scatter vectors must be contiguous")
     if num_runs == 0:
         return
     if not slot_table.is_cuda:
@@ -443,8 +451,12 @@ def gather_slot_page_table(
         or out.ndim != 2
         or slot_table.stride(1) != 1
         or out.stride(1) != 1
+        or row_slots.ndim != 1
+        or row_pages.ndim != 1
+        or not row_slots.is_contiguous()
+        or not row_pages.is_contiguous()
     ):
-        raise ValueError("page table columns must be contiguous")
+        raise ValueError("page table columns and slot vectors must be contiguous")
     if (
         not 0 <= live_rows <= min(row_slots.shape[0], row_pages.shape[0], out.shape[0])
         or source_cols < 0

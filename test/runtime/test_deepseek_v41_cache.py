@@ -8005,14 +8005,27 @@ def test_refresh_decode_metadata_incremental_slot_tables():
         r2_pages=[3, 3, 1],
     )
 
+    # 2b. Interior page relocation (e.g., compaction SwapInFreshBlock) with
+    # unchanged admission_id and unchanged first/last pages must re-upload
+    # from the first differing interior column without import_slot_state.
+    run_step(
+        bs=4,
+        slots=[2, 7, 5],
+        adms=[10, 11, 12],
+        r1_rows=[[1, 200, 3, 30], [4, 5, 600, 70], [8, 9, -1, -1]],
+        r1_pages=[4, 4, 2],
+        r2_rows=[[21, 222, 29], [23, 240, 250], [26, -1, -1]],
+        r2_pages=[3, 3, 1],
+    )
+
     # 3. Reuse slot 5 under a new admission (full upload) and shrink bs=2.
     run_step(
         bs=2,
         slots=[5, 2],
         adms=[99, 10],
-        r1_rows=[[50, 51, 52, -1], [1, 2, 3, 30]],
+        r1_rows=[[50, 51, 52, -1], [1, 200, 3, 30]],
         r1_pages=[3, 4],
-        r2_rows=[[60, 61, -1], [21, 22, 29]],
+        r2_rows=[[60, 61, -1], [21, 222, 29]],
         r2_pages=[2, 3],
     )
 

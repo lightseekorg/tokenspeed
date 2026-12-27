@@ -531,7 +531,6 @@ class _SlotGroupDeltaPlan(NamedTuple):
         run_starts: Starting column index per delta run.
         run_counts: Entry count per delta run.
         run_offsets: Packed value offset per delta run.
-        cur_first: First page ID per batch row (``-2`` when empty).
     """
 
     group_id: str
@@ -543,7 +542,6 @@ class _SlotGroupDeltaPlan(NamedTuple):
     run_starts: np.ndarray
     run_counts: np.ndarray
     run_offsets: np.ndarray
-    cur_first: np.ndarray
 
 
 class DeepseekV41AttentionBackend(AttentionBackend):
@@ -609,10 +607,9 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._windowed_dirty_spans: dict[str, torch.Tensor] = {}
         self._windowed_dirty: dict[str, bool] = {}
         self._slot_block_tables: dict[str, torch.Tensor] = {}
+        self._slot_table_host: dict[str, np.ndarray] = {}
         self._slot_table_adm: dict[str, np.ndarray] = {}
         self._slot_table_pages: dict[str, np.ndarray] = {}
-        self._slot_table_first_page: dict[str, np.ndarray] = {}
-        self._slot_table_last_page: dict[str, np.ndarray] = {}
         self._swa_plans: dict[tuple[ForwardMode, int], V41SWAQueryPlan] = {}
         self._sharded_swa_plans: dict[tuple[int, int], tuple] = {}
         self._prefill_spans: tuple[V41PrefillSpan, ...] = ()
@@ -727,10 +724,9 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._windowed_dirty_spans.clear()
         self._windowed_dirty.clear()
         self._slot_block_tables.clear()
+        self._slot_table_host.clear()
         self._slot_table_adm.clear()
         self._slot_table_pages.clear()
-        self._slot_table_first_page.clear()
-        self._slot_table_last_page.clear()
         self._swa_plans.clear()
         self._sharded_swa_plans.clear()
         self._prefill_layouts.clear()
@@ -755,6 +751,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         **kwargs,
     ) -> None:
         """Allocate request tables and packed token views for eager and graph verify."""
+        incremental_slot_count = int(kwargs.pop("incremental_slot_count", 0))
         del kwargs
         if max_tokens_per_req != self.spec_num_tokens:
             raise ValueError(
@@ -768,6 +765,8 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 raise RuntimeError(
                     "V4.1 decode capacity cannot change after initialization"
                 )
+            if incremental_slot_count > 0:
+                self.init_incremental_slot_tables(incremental_slot_count)
             return
         self._max_decode_bs = max_bs
         horizon = (1 + overlap_schedule_depth) * max_tokens_per_req
@@ -812,6 +811,8 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             for gid in self._decode_buffers.block_tables
         }
         self._windowed_dirty = {gid: False for gid in self._decode_buffers.block_tables}
+        if incremental_slot_count > 0:
+            self.init_incremental_slot_tables(incremental_slot_count)
 
     def compact_decode_block_table_groups(self) -> frozenset[str]:
         """Return replayable groups updated directly from compact windows."""
@@ -826,8 +827,6 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             if 0 <= slot < adm_arr.shape[0]:
                 adm_arr[slot] = -1
                 self._slot_table_pages[gid][slot] = 0
-                self._slot_table_first_page[gid][slot] = -2
-                self._slot_table_last_page[gid][slot] = -2
 
     def init_incremental_slot_tables(self, num_slots: int) -> None:
         """Allocate persistent slot-indexed tables for global decode groups.
@@ -848,10 +847,9 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             self._slot_block_tables[gid] = torch.zeros(
                 (num_slots, width), dtype=torch.int32, device=self.device
             )
+            self._slot_table_host[gid] = np.full((num_slots, width), -2, dtype=np.int32)
             self._slot_table_adm[gid] = np.full(num_slots, -1, dtype=np.int64)
             self._slot_table_pages[gid] = np.zeros(num_slots, dtype=np.int32)
-            self._slot_table_first_page[gid] = np.full(num_slots, -2, dtype=np.int32)
-            self._slot_table_last_page[gid] = np.full(num_slots, -2, dtype=np.int32)
 
     def _plan_incremental_group_delta(
         self,
@@ -900,26 +898,26 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             return None
 
         adm_arr = self._slot_table_adm[gid]
-        prev_pages = self._slot_table_pages[gid][slots_np]
-        first_arr = self._slot_table_first_page[gid]
-        last_arr = self._slot_table_last_page[gid]
+        prev_pages_arr = self._slot_table_pages[gid]
+        host_mirror = self._slot_table_host[gid]
 
-        # Validate slot continuity: same admission_id, non-shrinking length,
-        # and matching first & last-cached pages (catches retraction restore
-        # reusing the same slot + admission_id with freshly allocated pages).
-        row_idx = np.arange(bs)
-        cur_first = np.where(pages_np > 0, arr[:, 0], -2).astype(np.int32, copy=False)
-        prev_last_col = np.clip(prev_pages - 1, 0, columns - 1)
-        cur_prev_last = arr[row_idx, prev_last_col]
-        same = (
-            (adm_arr[slots_np] == adms_np)
-            & (prev_pages > 0)
-            & (prev_pages <= pages_np)
-            & (first_arr[slots_np] == cur_first)
-            & (last_arr[slots_np] == cur_prev_last)
-        )
-        # Re-sync from prev_pages - 1 on hits to handle partial-page CoW splits.
-        starts = np.where(same, prev_pages - 1, 0).astype(np.int32, copy=False)
+        # Compare each slot's retained prefix against the host mirror so both
+        # CoW last-page splits and interior block relocations (such as
+        # compaction SwapInFreshBlock) upload from the first differing column.
+        starts = np.zeros(bs, dtype=np.int32)
+        for row in range(bs):
+            pages = int(pages_np[row])
+            if pages <= 0:
+                continue
+            slot = int(slots_np[row])
+            prev_pages = int(prev_pages_arr[slot])
+            if adm_arr[slot] == int(adms_np[row]) and 0 < prev_pages <= pages:
+                cur_prefix = arr[row, :prev_pages]
+                mir_prefix = host_mirror[slot, :prev_pages]
+                if np.array_equal(cur_prefix, mir_prefix):
+                    starts[row] = prev_pages
+                else:
+                    starts[row] = int(np.flatnonzero(cur_prefix != mir_prefix)[0])
         counts = np.maximum(pages_np - starts, 0).astype(np.int32, copy=False)
         active_rows = np.flatnonzero(counts > 0)
         num_runs = int(active_rows.shape[0])
@@ -947,7 +945,6 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             run_starts=run_starts,
             run_counts=run_counts,
             run_offsets=run_offsets,
-            cur_first=cur_first,
         )
         # Layout: [pages(bs), slots, starts, counts, offsets, vals].
         return plan, bs + 4 * num_runs + val_count
@@ -996,8 +993,9 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         staged_np[:bs] = slots_np
         cursor = bs
         slices: list[tuple[str, int, int, int, int, int]] = []
-        row_idx = np.arange(bs)
         for plan in plans:
+            gid = plan.group_id
+            host_mirror = self._slot_table_host[gid]
             pages_off = cursor
             staged_np[pages_off : pages_off + bs] = plan.pages
             cursor += bs
@@ -1012,31 +1010,24 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 staged_np[meta_off + 3 * nr : meta_off + 4 * nr] = plan.run_offsets
                 vals_dst = staged_np[val_off : val_off + val_count]
                 if int(plan.run_counts.max()) == 1:
-                    vals_dst[:] = plan.window[plan.active_rows, plan.run_starts]
+                    vals = plan.window[plan.active_rows, plan.run_starts]
+                    vals_dst[:] = vals
+                    host_mirror[plan.run_slots, plan.run_starts] = vals
                 else:
                     for idx in range(nr):
                         row = int(plan.active_rows[idx])
+                        slot = int(plan.run_slots[idx])
                         start = int(plan.run_starts[idx])
                         count = int(plan.run_counts[idx])
                         off = int(plan.run_offsets[idx])
-                        vals_dst[off : off + count] = plan.window[
-                            row, start : start + count
-                        ]
+                        seg = plan.window[row, start : start + count]
+                        vals_dst[off : off + count] = seg
+                        host_mirror[slot, start : start + count] = seg
             cursor = val_off + val_count
-            slices.append(
-                (plan.group_id, plan.columns, pages_off, meta_off, nr, val_off)
-            )
+            slices.append((gid, plan.columns, pages_off, meta_off, nr, val_off))
 
-            # Update host mirrors after staging.
-            gid = plan.group_id
             self._slot_table_adm[gid][slots_np] = adms_np
             self._slot_table_pages[gid][slots_np] = plan.pages
-            self._slot_table_first_page[gid][slots_np] = plan.cur_first
-            last_col = np.clip(plan.pages - 1, 0, plan.columns - 1)
-            cur_last = np.where(
-                plan.pages > 0, plan.window[row_idx, last_col], -2
-            ).astype(np.int32, copy=False)
-            self._slot_table_last_page[gid][slots_np] = cur_last
 
         uploaded = staged.to(self.device, non_blocking=is_cuda) if is_cuda else staged
         row_slots_dev = uploaded[:bs]

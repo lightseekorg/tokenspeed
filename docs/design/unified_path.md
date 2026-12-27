@@ -3560,12 +3560,12 @@ For append-only global decode groups (`v41.global_r1` and `v41.global_r2`),
 int32 tables inside the CPU-backed `attention_state` memory-saver region when
 `ForwardStepRunner` initializes decode buffers. During pure decode without
 page-ID diagnostic scans, the backend compares each batch row's scheduler
-window against host mirrors keyed by `(slot, admission_id)` and checks the
-first and previously last page IDs. Steady-state decode uploads only the
-trailing page run per request (starting at `prev_pages - 1` so partial-page
-CoW splits re-sync), scatters those delta runs into the slot table on device,
-and gathers the batch rows into the persistent decode table during
-`refresh_decode_metadata`.
+window against a full host mirror keyed by `(slot, admission_id)`. Steady-state
+decode uploads only from the first differing column (or zero entries when the
+retained prefix and page count are unchanged), catching both partial-page CoW
+splits and interior compaction relocations (`SwapInFreshBlock`), scatters those
+delta runs into the slot table on device, and gathers the batch rows into the
+persistent decode table during `refresh_decode_metadata`.
 
 The slot tables are purely scheduler-derived mirrors (`token_derived_slot_state`),
 so retraction images omit them. `import_slot_state` invalidates the restored

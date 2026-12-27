@@ -694,12 +694,15 @@ def _is_runtime_component(value) -> bool:
 
 
 def _tensor_attributes(obj) -> dict[str, torch.Tensor]:
-    """``name -> tensor`` over the object's own attributes and, one level down,
-    the runtime components it holds (``component.tensor``)."""
+    """Collect ``name -> tensor`` over attributes, dicts, and components."""
     found: dict[str, torch.Tensor] = {}
     for name, value in vars(obj).items():
         if isinstance(value, torch.Tensor):
             found[name] = value
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                if isinstance(item, torch.Tensor):
+                    found[f"{name}[{key}]"] = item
         elif _is_runtime_component(value):
             for sub_name, sub_value in vars(value).items():
                 if isinstance(sub_value, torch.Tensor):
@@ -745,7 +748,9 @@ def _assert_slot_state_complete(
     uncovered = sorted(
         name
         for name, tensor in per_slot.items()
-        if tensor.untyped_storage().data_ptr() not in exported and name not in declared
+        if tensor.untyped_storage().data_ptr() not in exported
+        and name not in declared
+        and name.split("[", 1)[0] not in declared
     )
     assert not uncovered, (
         f"{type(owner).__name__} keeps per-slot state with no exporter: {uncovered}. "
@@ -1201,6 +1206,9 @@ def test_deepseek_v41_slot_tables_slot_state_is_complete_and_invalidates_on_impo
 
     backend = _backend("cpu", MAX_BS)
     backend.init_incremental_slot_tables(POOL_ROWS)
+    discovered = _per_slot_tensors(backend, {POOL_ROWS})
+    assert f"_slot_block_tables[{R1}]" in discovered
+    assert f"_slot_block_tables[{R2}]" in discovered
     _assert_slot_state_complete(backend, exporter=backend, slot_domains={POOL_ROWS})
     assert backend.slot_state_bytes() == 0
 
