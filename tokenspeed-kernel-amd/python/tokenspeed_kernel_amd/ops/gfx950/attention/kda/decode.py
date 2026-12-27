@@ -1602,7 +1602,9 @@ def kda_retained_verify_split_program(
     read_idx = gl.load(read_indices + sequence_idx * read_stride)
     recurrent_idx = gl.load(live_indices + sequence_idx * live_stride).to(gl.int64)
     slot = gl.load(record_slots + sequence_idx * slot_stride).to(gl.int64)
-    qkv_ring_head = gl.load(qkv_ring_heads + sequence_idx * QKV_RING_HEAD_STRIDE)
+    qkv_ring_head = gl.load(qkv_ring_heads + sequence_idx * QKV_RING_HEAD_STRIDE).to(
+        gl.int64
+    )
     # All six in flight before any use: scalar loads retire out of order, so
     # a use waits for every one issued before it.
     gl.amd.hint.sched_barrier()
@@ -1627,13 +1629,13 @@ def kda_retained_verify_split_program(
             max_row,
         )
         - token_base
-    ).to(gl.int32)
+    )
     recurrent_idx = gl.where(valid_read, recurrent_idx, 0)
     slot = gl.where(valid_slot, slot, 0)
     qkv_ring_head = gl.where(valid_read & valid_head, qkv_ring_head, 0)
-    # Per-request bases in 64 bits; offsets within a request's rows, ring and
-    # state head stay 32-bit. The record arenas take any strides, so their
-    # offsets are 64-bit too.
+    # Per-request bases in 64 bits; offsets within a state head stay 32-bit.
+    # Projection, ring and record rows take any strides, so the row indices
+    # (last_row, the ring head) and record offsets are 64-bit too.
     mixed_rows = mixed_qkv + token_base * MIXED_ROW_STRIDE
     qkv_ring_rows = qkv_ring + slot * QKV_RING_SLOT_STRIDE
     state_rows = (

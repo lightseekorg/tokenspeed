@@ -1233,6 +1233,55 @@ def test_retained_gfx950_split_verify_records_past_int32_offsets():
 
 
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 split verify")
+def test_retained_gfx950_split_verify_rows_past_int32_offsets():
+    """The window's last projection rows and the ring rows around its head
+    lie beyond 2^31 elements in views with large row strides."""
+    width = 8
+    assert DECODE._kda_split_verify(1, width, False, 16, True)
+    inputs = _split_verify_inputs(1, width, 4, heads=1)
+    # The head at row 9 of 11 reads ring row 8 and writes rows 9 and 10.
+    inputs["qkv_ring_heads"].fill_(9)
+    ring_stride = 1 << 28
+    rows, row_width = inputs["mixed_qkv"].shape[0], inputs["mixed_qkv"].stride(0)
+    row_stride = ((1 << 31) // (rows - 1) + 16) // 16 * 16
+    assert 8 * ring_stride >= 1 << 31 and (rows - 1) * row_stride > 1 << 31
+    projection = inputs["mixed_qkv"].as_strided((rows, row_width), (row_width, 1))
+    far_projection = torch.empty(
+        (rows - 1) * row_stride + row_width, device="cuda", dtype=projection.dtype
+    ).as_strided((rows, row_width), (row_stride, 1))
+    far_projection.copy_(projection)
+    ring = inputs["qkv_ring"]
+    slots, ring_rows, channels = ring.shape
+    far_ring = torch.empty(
+        (ring_rows - 1) * ring_stride + slots * channels,
+        device="cuda",
+        dtype=ring.dtype,
+    ).as_strided(ring.shape, (channels, ring_stride, 1))
+    far_ring.copy_(ring)
+    far = {
+        name: far_projection[:, inputs[name].storage_offset() :][
+            :, : inputs[name].shape[1]
+        ]
+        for name in ("mixed_qkv", "f_a_out", "beta_logits")
+    }
+    names = ("correction", "retained_key", "retained_decay")
+    near_records = [inputs[name].clone() for name in names]
+    expected = DECODE._launch_kda_verify_gfx950(**inputs)
+    output = DECODE._launch_kda_verify_gfx950(
+        **{
+            **inputs,
+            **far,
+            **dict(zip(names, near_records)),
+            "qkv_ring": far_ring,
+        }
+    )
+    assert torch.equal(output, expected)
+    for far_records, name in zip(near_records, names):
+        assert torch.equal(far_records, inputs[name])
+    assert torch.equal(far_ring, ring)
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 split verify")
 def test_retained_gfx950_split_verify_fp16_projection_bf16_ring(monkeypatch):
     """An FP16 projection beside a BF16 ring, which the split kernel cannot
     read through one pointer, verifies (and warms every request count) on
