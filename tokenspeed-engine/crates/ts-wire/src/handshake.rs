@@ -213,6 +213,14 @@ wire_struct! {
         /// A local sender may publish image tensors using the claim protocol
         /// in [`crate::multimodal::IMAGE_SHM_PREFIX`]. Older hosts omit this.
         pub image_shm_claim: bool = false,
+        /// With peer prefix sharing, the name a request's `peer_holder`
+        /// gives this engine: `host:port`, or `host:port/r` for
+        /// attention-DP rank `r > 0`.
+        pub peer_prefix_endpoint: Option<String> = None,
+        /// The hex digest of the cache identity the engine started with. A
+        /// reader uses only a holder whose identity equals its own; a weight
+        /// update can move it without a new registration.
+        pub peer_prefix_identity: Option<String> = None,
     }
 }
 

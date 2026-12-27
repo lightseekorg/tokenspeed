@@ -34,6 +34,7 @@ import msgspec
 import pytest
 from transformers import PretrainedConfig
 
+from tokenspeed.runtime.cache.peer import peer_endpoint_name
 from tokenspeed.runtime.engine import zmq_wire
 from tokenspeed.runtime.engine.io_struct import (
     AbortReq,
@@ -229,6 +230,38 @@ def test_ready_response_is_map_encoded():
     assert raw_engine_ready["multimodal_encoder_dtype"] == "bfloat16"
 
 
+def _raw_engine_ready(
+    server_args: ServerArgs, *, dp_rank: int, peer: tuple[str, bytes] | None
+) -> dict:
+    """The map a scheduler engine's ``dp_rank`` registers with."""
+    mapping = server_args.mapping
+    ready = zmq_wire.engine_ready_response(
+        server_args=server_args,
+        # A real ModelConfig needs the model's files.
+        model_config=SimpleNamespace(
+            context_len=256,
+            vocab_size=128,
+            dtype="bfloat16",
+            hf_config=PretrainedConfig(),
+        ),
+        geometry=SchedulerCacheGeometry(
+            prefix_granularity=64,
+            num_device_pages=16,
+            num_usable_pages=16,
+            token_capacity=1024,
+        ),
+        multimodal_encoder_dtype=None,
+        world_size=mapping.world_size,
+        dp_size=mapping.attn.dp_size,
+        attn_tp_size=mapping.attn.tp_size,
+        dp_rank=dp_rank,
+        kv_cache_size_tokens=1024,
+        bootstrap=None,
+        peer=peer,
+    )
+    return msgspec.msgpack.decode(zmq_wire.encode(ready))
+
+
 @pytest.mark.parametrize(
     "mode, dp_size, extra_slots, window",
     [
@@ -252,34 +285,27 @@ def test_a_decode_engines_window_counts_its_extra_slots(
         model="m",
         disaggregation_mode=mode,
         max_num_seqs=2,
+        chunked_prefill_size=64,
         data_parallel_size=dp_size,
         disaggregation_decode_extra_slots=extra_slots,
     )
-    mapping = server_args.mapping
-    ready = zmq_wire.engine_ready_response(
-        server_args=server_args,
-        # A real ModelConfig needs the model's files.
-        model_config=SimpleNamespace(
-            context_len=256,
-            vocab_size=128,
-            dtype="bfloat16",
-            hf_config=PretrainedConfig(),
-        ),
-        geometry=SchedulerCacheGeometry(
-            prefix_granularity=64,
-            num_device_pages=16,
-            num_usable_pages=16,
-            token_capacity=1024,
-        ),
-        multimodal_encoder_dtype=None,
-        world_size=mapping.world_size,
-        dp_size=mapping.attn.dp_size,
-        attn_tp_size=mapping.attn.tp_size,
-        dp_rank=0,
-        kv_cache_size_tokens=1024,
-        bootstrap=None,
+    raw = _raw_engine_ready(server_args, dp_rank=0, peer=None)
+    assert raw["max_num_seqs"] == window
+
+
+def test_an_engine_registers_its_peer_endpoint_and_cache_identity():
+    """A frontend names a holder by what the holder registered."""
+    server_args = ServerArgs(
+        model="m", max_num_seqs=2, chunked_prefill_size=64, data_parallel_size=2
     )
-    assert msgspec.msgpack.decode(zmq_wire.encode(ready))["max_num_seqs"] == window
+    name = peer_endpoint_name("10.0.0.7", 7100, 1)
+    raw = _raw_engine_ready(server_args, dp_rank=1, peer=(name, bytes(range(32))))
+    assert raw["peer_prefix_endpoint"] == "10.0.0.7:7100/1"
+    assert bytes.fromhex(raw["peer_prefix_identity"]) == bytes(range(32))
+
+    alone = _raw_engine_ready(server_args, dp_rank=1, peer=None)
+    assert alone["peer_prefix_endpoint"] is None
+    assert alone["peer_prefix_identity"] is None
 
 
 def test_an_encode_server_registers_its_role_bootstrap_and_model_facts():

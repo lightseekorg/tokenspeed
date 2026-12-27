@@ -201,6 +201,11 @@ class WireEngineCoreReadyResponse(msgspec.Struct):
     output_vocab_size: int | None = None
     # The native host advertises support for producer-owned image segments.
     image_shm_claim: bool = False
+    # With peer prefix sharing (``--peer-prefix-port``): the name a request's
+    # ``peer_holder`` gives this engine, and the hex digest of the cache
+    # identity it started with. An engine reads only from an equal identity.
+    peer_prefix_endpoint: str | None = None
+    peer_prefix_identity: str | None = None
 
 
 _ENC = msgspec.msgpack.Encoder()
@@ -353,6 +358,7 @@ def engine_ready_response(
     dp_rank: int,
     kv_cache_size_tokens: int,
     bootstrap: tuple[str, int] | None,
+    peer: tuple[str, bytes] | None,
 ) -> WireEngineCoreReadyResponse:
     """The ready response an engine rank registers with. The host declares
     the request types and positional layouts on top.
@@ -369,8 +375,11 @@ def engine_ready_response(
         kv_cache_size_tokens: The tokens the cache admits.
         bootstrap: A prefill engine's KV bootstrap server, ``(host, port)``;
             None for the other roles.
+        peer: This rank's peer prefix endpoint, ``(name, cache identity)``;
+            None without peer prefix sharing.
     """
     host, port = bootstrap if bootstrap is not None else (None, None)
+    peer_name, peer_identity = peer if peer is not None else (None, None)
     # The frontend keeps at most request_window requests on this engine group.
     # A decode engine's extra slots, per attention-DP rank, also hold requests
     # whose KV is still landing, so its window includes them.
@@ -399,6 +408,10 @@ def engine_ready_response(
         disaggregation_mode=server_args.disaggregation_mode,
         bootstrap_host=host,
         bootstrap_port=port,
+        peer_prefix_endpoint=peer_name,
+        peer_prefix_identity=(
+            peer_identity.hex() if peer_identity is not None else None
+        ),
         **_model_facts(model_config.hf_config),
     )
 

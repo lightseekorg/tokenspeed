@@ -206,6 +206,7 @@ def test_ready_response_uses_the_effective_output_vocabulary(
         dp_rank=0,
         kv_cache_size_tokens=64,
         bootstrap=None,
+        peer=None,
     )
     raw = msgspec.msgpack.decode(encode(ready))
     assert raw["output_vocab_size"] == effective_output

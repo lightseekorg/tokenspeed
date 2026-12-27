@@ -691,6 +691,14 @@ and the remaining prompt. Every replica serves its own
 cache the same way. If the holder does not answer, or a read fails, the
 request computes the prefix itself.
 
+Each engine tells its frontend both facts a router picks a holder by when it
+registers: `peer_prefix_endpoint`, the exact name a request gives as
+`peer_holder`, and `peer_prefix_identity`, the digest of its cache namespace.
+Two engines can read from each other only when their digests are equal. The
+digest is the one the engine started with, so after a live weight update a
+router may still name a holder that no longer matches. The reader then
+computes the prefix itself.
+
 ### Peer prefix sharing configuration
 
 The following table lists the peer prefix sharing flags and their defaults:
