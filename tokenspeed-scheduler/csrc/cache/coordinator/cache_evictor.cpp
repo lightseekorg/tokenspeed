@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <memory_resource>
 #include <numeric>
 #include <optional>
@@ -34,6 +35,8 @@
 #include <vector>
 
 #include "cache/coordinator/flat_hash_map.h"
+#include "cache/coordinator/gds_capacity_units.h"
+#include "cache/coordinator/gds_rank_worker.h"
 #include "cache/coordinator/gds_tiered.h"
 #include "cache/prefix/prefix_mutation.h"
 #include "utils.h"
@@ -123,7 +126,125 @@ private:
     Cursor removal_;
 };
 
+GdsEvictionStats buildGdsStats(const GdsEvictionStats& committed, const CacheStore& store,
+                               const std::shared_ptr<const GdsRankSnapshot>& snap) {
+    auto stats = committed;
+    stats.watermark = store.Checkpoints().Watermark();
+    stats.host_watermark = store.Checkpoints().HostWatermark();
+    if (snap) {
+        stats.ready_units = snap->ready_units;
+        stats.device_ready_units = snap->device_ready_units;
+        stats.pending_units = snap->pending_units;
+        stats.disk_recoverable_units = snap->disk_recoverable_units;
+        stats.disk_route_losses = snap->disk_route_losses;
+        stats.broken_units = snap->broken_units;
+        stats.dependency_points = snap->total_checkpoints;
+        // After converging RecoveryIndex onto BoundaryTree, both legacy range/leaf
+        // counters report the live BoundaryTree node count.
+        stats.dependency_ranges = snap->total_boundary_nodes;
+        stats.dependency_leaves = snap->total_boundary_nodes;
+    }
+    return stats;
+}
+
 }  // namespace
+
+CacheEvictor::CacheEvictor(CacheStore& store) : store_{store} {}
+
+CacheEvictor::~CacheEvictor() {
+    Shutdown();
+}
+
+void CacheEvictor::Shutdown() noexcept {
+    store_.Checkpoints().SetPrefixMutationSink(nullptr);
+    if (gds_ranker_) {
+        gds_ranker_->Shutdown();
+        gds_ranker_.reset();
+    }
+}
+
+void CacheEvictor::ConfigureEviction() {
+    Shutdown();
+    if (!store_.UsesGds()) return;
+
+    const auto& groups = store_.Groups();
+    const auto& geometry = store_.Geometry();
+    const auto& config = store_.EvictionConfig();
+    const BlockPool* host_pool = store_.HostPool();
+
+    GdsRankConfig cfg;
+    cfg.prefix_granularity = store_.PrefixGranularity();
+    cfg.num_groups = groups.size();
+    cfg.num_state_groups = store_.NumStateGroups();
+    cfg.has_host_tier = host_pool != nullptr;
+    cfg.has_disk_tier = store_.DiskPool() != nullptr;
+    cfg.write_back_evictions = store_.WritesBackEvictions();
+    cfg.prefill_cost = *config.prefill_cost;
+    cfg.host_cost_divisor = config.host_cost_divisor;
+    cfg.disk_cost_divisor = config.disk_cost_divisor;
+    cfg.disk_block_costs = config.disk_block_costs;
+
+    const GdsCapacityUnits dev_units{store_.DevicePool(), groups.size()};
+    cfg.device_scale = dev_units.Scale();
+    std::optional<GdsCapacityUnits> host_units;
+    if (host_pool != nullptr) {
+        host_units.emplace(*host_pool, groups.size());
+        cfg.host_scale = host_units->Scale();
+    }
+
+    cfg.group_is_state.reserve(groups.size());
+    cfg.group_is_prefix_closed.reserve(groups.size());
+    cfg.group_is_sliding.reserve(groups.size());
+    cfg.group_is_replayable.reserve(groups.size());
+    cfg.group_sliding_window.reserve(groups.size());
+    cfg.group_sink_blocks.reserve(groups.size());
+    cfg.group_blocks_per_boundary.reserve(groups.size());
+    cfg.group_block_granularity.reserve(groups.size());
+    cfg.device_group_weights.reserve(groups.size());
+    cfg.host_group_weights.reserve(groups.size());
+    cfg.host_group_packing.reserve(groups.size());
+
+    for (std::size_t g = 0; g < groups.size(); ++g) {
+        const auto& spec = groups[g].Spec();
+        cfg.group_is_state.push_back(spec.attn_kind == AttnKind::kState);
+        cfg.group_is_prefix_closed.push_back(groups[g].Matcher().IsPrefixClosed());
+        cfg.group_is_sliding.push_back(spec.attn_kind == AttnKind::kSlidingWindow);
+        cfg.group_is_replayable.push_back(spec.replayable);
+        cfg.group_sliding_window.push_back(spec.attn_kind == AttnKind::kSlidingWindow ? spec.sliding_window : 0);
+        cfg.group_sink_blocks.push_back(
+            spec.attn_kind == AttnKind::kSlidingWindow ? groups[g].Allocator().KeptHeadBlocks() : 0);
+        cfg.group_blocks_per_boundary.push_back(store_.BlocksPerBoundary(static_cast<std::int32_t>(g)));
+        cfg.group_block_granularity.push_back(spec.attn_kind == AttnKind::kState ? 0 : geometry[g].BlockGranularity());
+        cfg.device_group_weights.push_back(dev_units.Weight(static_cast<std::uint32_t>(g)));
+        if (host_pool != nullptr) {
+            cfg.host_group_weights.push_back(host_units->Weight(static_cast<std::uint32_t>(g)));
+            cfg.host_group_packing.push_back(host_pool->Packing(static_cast<std::uint32_t>(g)));
+        }
+    }
+
+    gds_ranker_ = std::make_unique<GdsRankWorker>(std::move(cfg));
+    store_.Checkpoints().SetPrefixMutationSink(gds_ranker_.get());
+}
+
+GdsRankWorker* CacheEvictor::GdsRanker() const noexcept {
+    return gds_ranker_.get();
+}
+
+GdsEvictionStats CacheEvictor::GdsStats() const {
+    return buildGdsStats(gds_stats_, store_, gds_ranker_ ? gds_ranker_->CurrentSnapshot() : nullptr);
+}
+
+GdsEvictionStats CacheEvictor::LatestGdsStats() const {
+    return buildGdsStats(gds_stats_, store_, gds_ranker_ ? gds_ranker_->LatestSnapshot() : nullptr);
+}
+
+void CacheEvictor::PlanningRoundGuard::beginRound(GdsRankWorker* worker) noexcept {
+    worker->BeginRound();
+}
+
+void CacheEvictor::PlanningRoundGuard::endRound(GdsRankWorker* worker, bool flush_on_end) noexcept {
+    worker->EndRound(flush_on_end);
+}
 
 CacheEvictor::PendingHostStore::PendingHostStore(CacheEvictor& evictor, BoundaryTree::Node& node, const CacheKey& key,
                                                  bool checkpoint, bool reserved)
@@ -341,11 +462,11 @@ std::vector<CacheEvictor::UnevictedVictim> CacheEvictor::EvictPlanned(const Plan
     if (commit.tiered) {
         store_.Checkpoints().CommitWatermark(commit.tiered->stats.watermark);
         store_.Checkpoints().CommitHostWatermark(commit.tiered->stats.host_watermark);
-        store_.CommitGdsStats(commit.tiered->stats);
+        gds_stats_.Add(commit.tiered->stats);
         CommitGdsTrace(commit.tiered->trace);
     } else {
         store_.Checkpoints().CommitWatermark(commit.stats.watermark);
-        store_.CommitGdsStats(commit.stats);
+        gds_stats_.Add(commit.stats);
         CommitGdsTrace(commit.trace);
     }
     return unevicted;

@@ -589,8 +589,10 @@ TEST(IndependentPoolTest, SharedShortfallSkipsLargeIdleIndependentPoolAndUsesPar
         }
     }
     CountingIndependentPlanner::shortcuts = 0;
-    const CountingIndependentPlanner counting_evictions{store, CheckpointAging{}, /*evicts_segments=*/false};
-    const WalkIndependentPlanner walk_evictions{store, CheckpointAging{}, /*evicts_segments=*/false};
+    const CountingIndependentPlanner counting_evictions{store, coordinator.Evictor().GdsRanker(), CheckpointAging{},
+                                                        /*evicts_segments=*/false};
+    const WalkIndependentPlanner walk_evictions{store, coordinator.Evictor().GdsRanker(), CheckpointAging{},
+                                                /*evicts_segments=*/false};
     const AdmissionPlanOutcome shortcut_outcome =
         planAdmissionWith(store, counting_evictions, coordinator.Prober().ProbePrefix({}), demands, std::nullopt,
                           std::nullopt, {}, {}, nullptr);
@@ -744,8 +746,10 @@ TEST(IndependentPoolTest, IndependentShortfallSkipsIdleSharedGroupsAndUsesParent
         }
     }
     CountingIndependentPlanner::shortcuts = 0;
-    const CountingIndependentPlanner counting_evictions{store, CheckpointAging{}, /*evicts_segments=*/false};
-    const WalkIndependentPlanner walk_evictions{store, CheckpointAging{}, /*evicts_segments=*/false};
+    const CountingIndependentPlanner counting_evictions{store, coordinator.Evictor().GdsRanker(), CheckpointAging{},
+                                                        /*evicts_segments=*/false};
+    const WalkIndependentPlanner walk_evictions{store, coordinator.Evictor().GdsRanker(), CheckpointAging{},
+                                                /*evicts_segments=*/false};
     const AdmissionPlanOutcome shortcut_outcome =
         planAdmissionWith(store, counting_evictions, coordinator.Prober().ProbePrefix({}), demands, std::nullopt,
                           std::nullopt, {}, {}, nullptr);
@@ -909,8 +913,10 @@ TEST(IndependentPoolTest, JointShortfallStopsPreScanAtGroupShortfallAndMatchesWa
         }
     }
     CountingIndependentPlanner::shortcuts = 0;
-    const CountingIndependentPlanner counting_evictions{store, CheckpointAging{}, /*evicts_segments=*/false};
-    const WalkIndependentPlanner walk_evictions{store, CheckpointAging{}, /*evicts_segments=*/false};
+    const CountingIndependentPlanner counting_evictions{store, coordinator.Evictor().GdsRanker(), CheckpointAging{},
+                                                        /*evicts_segments=*/false};
+    const WalkIndependentPlanner walk_evictions{store, coordinator.Evictor().GdsRanker(), CheckpointAging{},
+                                                /*evicts_segments=*/false};
     const AdmissionPlanOutcome shortcut_outcome =
         planAdmissionWith(store, counting_evictions, coordinator.Prober().ProbePrefix({}), demands, std::nullopt,
                           std::nullopt, {}, {}, nullptr);
@@ -1006,7 +1012,7 @@ TEST(IndependentPoolTest, RandomizedMixedPoolParentFitMatchesWalkWithStateAgingA
             const std::optional<std::int32_t> computed =
                 first_chunk ? std::nullopt : std::optional<std::int32_t>{req.computed};
             const auto plan = [&]<typename Planner>(std::optional<std::int32_t> copy_in_point) {
-                const Planner evictions{coordinator.Store(),
+                const Planner evictions{coordinator.Store(), coordinator.Evictor().GdsRanker(),
                                         coordinator.History().CheckpointAgingFor(CacheTier::kDevice),
                                         /*evicts_segments=*/false};
                 return planAdmissionWith(coordinator.Store(), evictions, coordinator.Prober().ProbePrefix(probed),
@@ -1532,7 +1538,7 @@ TEST(IndependentPoolTest, CacheStoreRejectsHostTierAndTailCheckpointPolicyWithL1
                         /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     PrefixCacheEvictionConfig tail_first = PrefixCacheEvictionConfig::Lru();
     tail_first.evict_host_tail_checkpoints_first = true;
-    EXPECT_THROW(coordinator.Store().ConfigureEviction(tail_first), std::invalid_argument);
+    EXPECT_THROW(coordinator.ConfigureEviction(tail_first), std::invalid_argument);
 }
 
 TEST(IndependentPoolTest, EffectiveAvailableAndAdmissionCurveReflectL1MappedHostBottleneck) {

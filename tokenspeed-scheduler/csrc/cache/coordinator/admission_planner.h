@@ -497,11 +497,11 @@ AdmissionPlanOutcome planAdmissionWith(
     const CheckpointPublication* publication);
 
 inline AdmissionPlanOutcome planAdmission(
-    CacheStore& store, CheckpointAging device_aging, PrefixProbe&& prefix, std::span<const GroupDemand> demands,
-    std::optional<std::int32_t> num_computed_tokens, std::optional<std::int32_t> copy_in_point,
-    std::span<const PlannedShape> shapes,
+    CacheStore& store, GdsRankWorker* gds_ranker, CheckpointAging device_aging, PrefixProbe&& prefix,
+    std::span<const GroupDemand> demands, std::optional<std::int32_t> num_computed_tokens,
+    std::optional<std::int32_t> copy_in_point, std::span<const PlannedShape> shapes,
     std::span<const std::pair<std::uint32_t, CacheBlockLocation>> planned_claim_locations, bool evicts_segments) {
-    const DeviceEvictionPlanner evictions{store, device_aging, evicts_segments};
+    const DeviceEvictionPlanner evictions{store, gds_ranker, device_aging, evicts_segments};
     return planAdmissionWith(store, evictions, std::move(prefix), demands, num_computed_tokens, copy_in_point, shapes,
                              planned_claim_locations, nullptr);
 }

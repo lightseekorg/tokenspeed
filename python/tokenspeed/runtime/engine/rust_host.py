@@ -122,6 +122,7 @@ from tokenspeed.runtime.engine.rank_setup import (
     request_length_limits,
     resolve_chunked_prefill_size,
     scheduler_config_from_args,
+    uses_draft_position_hash,
 )
 from tokenspeed.runtime.engine.result_buffers import (
     completed_result,
@@ -199,6 +200,7 @@ from tokenspeed.runtime.utils import (
 from tokenspeed.runtime.utils.env import envs
 from tokenspeed.runtime.utils.hf_transformers_utils import (
     get_tokenizer_dir,
+    resolve_architecture,
 )
 from tokenspeed.runtime.utils.host_sync import allow_host_sync
 from tokenspeed.runtime.utils.jit_compile_check import (
@@ -2003,6 +2005,17 @@ class HostBootstrap:
                 context_len=model_config.context_len,
                 max_single_request_tokens=self._max_single_request_tokens,
                 decode_input_tokens=decode_input_tokens,
+                use_draft_position_hash=uses_draft_position_hash(
+                    speculative_algorithm=spec_algorithm,
+                    sampling_backend=server_args.sampling_backend,
+                    enable_adaptive_verify=server_args.enable_adaptive_verify,
+                    enable_dsv41_adaptive_dspark=server_args.enable_dsv41_adaptive_dspark,
+                    draft_architecture=(
+                        resolve_architecture(draft_model_config.hf_config)
+                        if draft_model_config is not None
+                        else None
+                    ),
+                ),
                 max_kv_page_num=scheduler_config.max_kv_page_num,
                 prefix_granularity=geometry.prefix_granularity,
             )

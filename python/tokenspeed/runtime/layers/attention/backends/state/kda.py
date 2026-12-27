@@ -1101,7 +1101,10 @@ class KdaAttnBackend(CapacityPrefillBackend):
     def warmup_decode_kernels(self) -> None:
         """Compile the post-verify commit (``commit_verified_state``) over one
         padding row: an empty window over padding pages, the null record row
-        and no request slot, which publishes and materializes nothing."""
+        and no request slot, which publishes and materializes nothing. Every
+        decode round commits, a plain decode's one token included, so a
+        decode role holds the retained workspace from the pool's bind
+        (``preallocate_verify_workspace``) before any forward."""
         super().warmup_decode_kernels()
         if not self.deferred_state_commit:
             return
@@ -1173,6 +1176,11 @@ class KdaAttnBackend(CapacityPrefillBackend):
             raise RuntimeError(
                 "the KDA decode commit needs the request stop flags "
                 "(bind_request_stop_flags)"
+            )
+        if self._retained_records is None:
+            raise RuntimeError(
+                "the KDA decode commit needs the retained workspace "
+                "(preallocate_verify_workspace)"
             )
         correction, key, decay = self._retained_records.unbind(2)
         self._batched_replay_kernel(

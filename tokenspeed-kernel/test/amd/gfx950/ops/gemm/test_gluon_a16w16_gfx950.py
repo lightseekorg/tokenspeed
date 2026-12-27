@@ -31,6 +31,7 @@ from utils import (
     assert_warmup_covers,
     compiled_kernels,
     is_cdna4,
+    recorded_triton_launches,
 )
 
 if not is_cdna4():
@@ -49,6 +50,7 @@ from tokenspeed_kernel.ops.gemm import (  # noqa: E402
     mv,
 )
 from tokenspeed_kernel.ops.gemm.gluon import (  # noqa: E402
+    warm_gluon_mm_a16w16_decode,
     warm_gluon_mm_a16w16_pipelined,
     warm_gluon_mm_a16w16_skinny,
 )
@@ -705,6 +707,9 @@ def test_decode_gemm_warmup_compiles_every_row_bucket(n: int, k: int) -> None:
         (6288, 7168, set()),
         (256, 2048, {128, 256}),
         (7168, 768, {256}),
+        # GLM-5.3-Flash KDA projection: one tile a bucket, the 48-row tile with
+        # its row tail included.
+        (6416, 4096, set()),
     ],
 )
 def test_decode_gemm_weight_hint_follows_row_tiles_and_measurements(
@@ -950,6 +955,74 @@ def test_absorbed_query_bmm_row_count_does_not_recompile() -> None:
         run(rows)
     with assert_no_triton_compile(gluon_mm_a16w16_medium_gfx950):
         for rows in (3, 5, 8, 9, 15, 24, 33, 48, 61, 64):
+            run(rows)
+
+
+def _glm53_absorbed_query_operands(rows: int, integer: bool = False):
+    """GLM-5.3-Flash TP4's absorption: q_nope [16, rows, 256] (a view of q's
+    rows), the K-major w_kc operand [16, 512, 256] and the query buffer
+    [rows, 16, 576] whose 512 latent channels it fills."""
+    heads, nope, rope, latent = 16, 256, 64, 512
+    generator = torch.Generator(device="cuda").manual_seed(rows)
+
+    def values(shape, scale):
+        if integer:
+            return torch.randint(-8, 9, shape, device="cuda", generator=generator)
+        return scale * torch.randn(shape, device="cuda", generator=generator)
+
+    q = values((rows, heads, nope + rope), 1.0).to(torch.bfloat16)
+    w_kc_t = values((heads, latent, nope), 0.05).to(torch.bfloat16)
+    query = torch.full(
+        (rows, heads, latent + rope), 7.0, device="cuda", dtype=torch.bfloat16
+    )
+    return q[..., :nope].transpose(0, 1), w_kc_t, query
+
+
+_GLM53_ABSORB_ROWS = (17, 24, 32, 33, 48, 64)
+
+
+def test_glm53_flash_absorbed_query_bmm_takes_the_grouped_decode_gemm() -> None:
+    """17-64 rows launch the grouped decode GEMM, which fills only the latent
+    channels with the BF16-rounded FP64 product of integer inputs (every FP32
+    partial sum is exact); 16 rows have no config and keep torch.bmm."""
+    for rows in _GLM53_ABSORB_ROWS:
+        q_nope, w_kc_t, query = _glm53_absorbed_query_operands(rows, integer=True)
+        with recorded_triton_launches() as launched:
+            bmm(q_nope, w_kc_t, out=query[..., :512].transpose(0, 1))
+        assert launched == ["gluon_mm_a16w16_medium_gfx950"], (rows, launched)
+        exact = torch.bmm(q_nope.double(), w_kc_t.double().transpose(1, 2))
+        actual = query[..., :512].transpose(0, 1)
+        assert torch.equal(
+            actual.view(torch.int16), exact.to(torch.bfloat16).view(torch.int16)
+        ), rows
+        assert torch.all(query[..., 512:] == 7.0)
+    q_nope, w_kc_t, query = _glm53_absorbed_query_operands(16)
+    with recorded_triton_launches() as launched:
+        bmm(q_nope, w_kc_t, out=query[..., :512].transpose(0, 1))
+    assert not launched
+
+
+@pytest.mark.parametrize("rows", _GLM53_ABSORB_ROWS)
+def test_glm53_flash_absorbed_query_bmm_matches_fp64_reference(rows: int) -> None:
+    q_nope, w_kc_t, query = _glm53_absorbed_query_operands(rows)
+    bmm(q_nope, w_kc_t, out=query[..., :512].transpose(0, 1))
+    expected = torch.bmm(q_nope.double(), w_kc_t.double().transpose(1, 2))
+    # One BF16 rounding of the FP32 sum: half a BF16 step.
+    torch.testing.assert_close(
+        query[..., :512].transpose(0, 1).double(), expected, atol=_ATOL, rtol=2**-8
+    )
+
+
+def test_glm53_flash_absorbed_query_bmm_row_count_does_not_recompile() -> None:
+    q_nope, w_kc_t, query = _glm53_absorbed_query_operands(64)
+
+    def run(rows):
+        bmm(q_nope[:, :rows], w_kc_t, out=query[:rows, :, :512].transpose(0, 1))
+
+    for rows in (17, 32, 33, 64):
+        run(rows)
+    with assert_no_triton_compile(gluon_mm_a16w16_medium_gfx950):
+        for rows in range(17, 65):
             run(rows)
 
 
@@ -1941,3 +2014,146 @@ def test_qwen38_router_and_lm_head_select_by_row_count(
         m, n, k, True, torch.bfloat16, torch.bfloat16, False, True, True
     ).__name__
     assert name == kernel
+
+
+# GLM-5.3-Flash TP4 projections at 17-64 rows (speculative verify of 3-10
+# requests of six rows): the KDA fused q|k|v|beta|f_a|g_a projection takes the
+# decode GEMM (17-32 rows, 33-48 in one tile with a row tail, 49-64), the KDA
+# o_proj the pipelined GEMM (two row ranges with their own configs), and the
+# MoE router gate and the DSA indexer's [wk; weights_proj] and KPool
+# compression gate the decode GEMM's derived configs.
+_GLM53_KDA_QKV = (6416, 4096)
+_GLM53_KDA_O = (4096, 2048)
+_GLM53_DERIVED = [(288, 4096), (160, 4096), (128, 4096)]
+_GLM53_ROWS = (17, 24, 32, 33, 40, 48, 49, 56, 64)
+_GLM53_CASES = [
+    pytest.param(*_GLM53_KDA_QKV, "gluon_mm_a16w16_decode_gfx950", id="kda-qkv"),
+    pytest.param(*_GLM53_KDA_O, "gluon_mm_a16w16_pipelined_gfx950", id="kda-o"),
+    *[
+        pytest.param(n, k, "gluon_mm_a16w16_decode_gfx950", id=f"derived-{n}x{k}")
+        for n, k in _GLM53_DERIVED
+    ],
+]
+
+
+def _glm53_direct(a: torch.Tensor, weight: torch.Tensor, kernel: str):
+    """The kernel selection names, launched directly."""
+    if kernel == "gluon_mm_a16w16_pipelined_gfx950":
+        return _pipelined(a, weight)
+    return _decode(a, weight, torch.bfloat16)
+
+
+@pytest.mark.parametrize(("n", "k", "kernel"), _GLM53_CASES)
+def test_glm53_flash_projections_select_by_row_count(n: int, k: int, kernel: str):
+    """17-64 rows take the measured kernel and 65 keep Torch's path; up to 16
+    rows the KDA projections keep the GEMV."""
+
+    def selected(m: int) -> str:
+        return _select_mv(
+            m, n, k, True, torch.bfloat16, torch.bfloat16, False, True, True
+        ).__name__
+
+    for m in _GLM53_ROWS:
+        assert selected(m) == kernel, m
+    assert selected(65) == "torch_decode_gemv"
+    if (n, k) in (_GLM53_KDA_QKV, _GLM53_KDA_O):
+        assert selected(16) == "gluon_gemv_a16w16_gfx950"
+
+
+def test_glm53_flash_kda_qkv_takes_a_48_row_tile_from_33_rows():
+    """The 48-row sub-bucket serves 33-48 rows with one 32 + 16-row tile, and
+    shapes that do not list it keep their 64-row bucket."""
+    n, k = _GLM53_KDA_QKV
+    assert [_choose_decode_bucket(m, n, k) for m in (17, 32, 33, 48, 49, 64)] == [
+        32,
+        32,
+        48,
+        48,
+        64,
+        64,
+    ]
+    assert _decode_tile_rows(_decode_configs(n, k)[48]) == 48
+    assert _choose_decode_bucket(40, 640, 2560) == 64
+
+
+@pytest.mark.parametrize(("n", "k", "kernel"), _GLM53_CASES)
+def test_glm53_flash_projections_round_the_exact_product_once(
+    n: int, k: int, kernel: str
+):
+    """With small integer inputs every FP32 partial sum, split-K's included,
+    is exact (|sum| <= 4096 * 64 < 2**24), so mm returns the BF16-rounded FP64
+    product bit for bit at every row count, as the selected kernel does."""
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    a = torch.randint(-8, 9, (64, k), device="cuda", generator=generator)
+    weight = torch.randint(-8, 9, (n, k), device="cuda", generator=generator)
+    a, weight = a.to(torch.bfloat16), weight.to(torch.bfloat16)
+    exact = a.double() @ weight.double().T
+    expected = exact.to(torch.bfloat16).view(torch.int16)
+    assert int((expected.view(torch.bfloat16).double() != exact).sum()) > 0
+    for m in _GLM53_ROWS:
+        actual = mm(a[:m], weight).view(torch.int16)
+        assert torch.equal(actual, expected[:m]), m
+        direct = _glm53_direct(a[:m], weight, kernel).view(torch.int16)
+        assert torch.equal(actual, direct), m
+
+
+@pytest.mark.parametrize(("n", "k", "kernel"), _GLM53_CASES)
+def test_glm53_flash_projections_match_fp64_reference(n: int, k: int, kernel: str):
+    """One BF16 rounding of an FP32 accumulation: at most half a BF16 step
+    (2**-8 relative) from the FP64 product, plus FP32 summation noise."""
+    a, weight = _pipelined_problem(n, k, 64)
+    for m in _GLM53_ROWS:
+        actual = mm(a[:m], weight)
+        expected = a[:m].double() @ weight.double().T
+        torch.testing.assert_close(actual.double(), expected, atol=_ATOL, rtol=2**-8)
+        assert torch.equal(
+            actual.view(torch.int16),
+            _glm53_direct(a[:m], weight, kernel).view(torch.int16),
+        )
+
+
+def test_glm53_flash_kda_o_proj_rows_do_not_depend_on_the_batch():
+    """Both row ranges' configs give a row the same bits, so a row does not
+    change with the batch's row count, across the range boundary too."""
+    a, weight = _pipelined_problem(*_GLM53_KDA_O, 64)
+    full = _pipelined(a, weight).view(torch.int16)
+    for m in _GLM53_ROWS:
+        assert torch.equal(_pipelined(a[:m], weight).view(torch.int16), full[:m]), m
+    # Rows at an offset that is not a multiple of the row tile.
+    shifted = _pipelined(torch.cat((a[40:47], a[:33])), weight).view(torch.int16)
+    assert torch.equal(shifted[7:], full[:33])
+
+
+def test_glm53_flash_kda_qkv_rows_do_not_depend_on_the_batch_in_a_bucket():
+    """A bucket's tile and K split are fixed, so inside one a row's bits do
+    not depend on the batch's row count."""
+    a, weight = _pipelined_problem(*_GLM53_KDA_QKV, 64)
+    for rows in ((17, 24, 32), (33, 40, 48), (49, 56, 64)):
+        outs = [mm(a[:m], weight).view(torch.int16) for m in rows]
+        for out in outs[1:]:
+            assert torch.equal(out[: rows[0]], outs[0]), rows
+
+
+@pytest.mark.parametrize(("n", "k", "kernel"), _GLM53_CASES)
+def test_glm53_flash_projections_warm_every_row_count(n: int, k: int, kernel: str):
+    """The warm hook mm runs on a weight during kernel warmup, met at two
+    rows, which these kernels do not take, compiles every config of 17-64
+    rows (both pipelined ranges, the decode GEMM's three buckets): no row
+    count compiles afterwards. (The hook alone: mm would also warm the GEMV,
+    whose once-per-shape memo outlives the cleared JIT caches of another
+    test's warm-up check on the same weight shape.)"""
+    a, weight = _pipelined_problem(n, k, 64)
+    pipelined = kernel == "gluon_mm_a16w16_pipelined_gfx950"
+    jit = (
+        gluon_mm_a16w16_pipelined_gfx950 if pipelined else gluon_mm_a16w16_medium_gfx950
+    )
+    hook = warm_gluon_mm_a16w16_pipelined if pipelined else warm_gluon_mm_a16w16_decode
+
+    def warm() -> None:
+        with kernel_warmup(enabled=True):
+            hook(a[:2], weight)
+
+    def run(m: int) -> None:
+        mm(a[:m], weight)
+
+    assert_warmup_covers((jit,), warm, run, range(17, 65))

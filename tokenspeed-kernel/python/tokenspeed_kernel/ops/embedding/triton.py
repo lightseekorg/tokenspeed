@@ -1373,11 +1373,17 @@ def _vocab_shard_embedding_kernel(
     capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
     priority=Priority.PORTABLE,
 )
-def vocab_shard_embedding(weight, indices, org_range, num_org_padding, added_range):
-    """Gather this shard's rows for global IDs and zero every other row."""
-    out = torch.empty(
-        (*indices.shape, weight.shape[1]), dtype=weight.dtype, device=indices.device
-    )
+def vocab_shard_embedding(
+    weight, indices, org_range, num_org_padding, added_range, out=None
+):
+    """Gather this shard's rows for global IDs and zero every other row (into
+    ``out`` when given)."""
+    if out is None:
+        out = torch.empty(
+            (*indices.shape, weight.shape[1]),
+            dtype=weight.dtype,
+            device=indices.device,
+        )
     org_start, org_end = org_range
     added_start, added_end = added_range
     if indices.numel():

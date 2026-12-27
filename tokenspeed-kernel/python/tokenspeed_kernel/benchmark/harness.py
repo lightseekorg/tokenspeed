@@ -181,6 +181,7 @@ def _load_builtin_generators() -> None:
         prepare_dsa_decode_topk,
         prepare_dsa_index_candidates,
         prepare_dsa_prefill,
+        prepare_dsa_prefill_topk,
         prepare_dsa_select_owned_candidates,
         prepare_kpool_decode_append,
         prepare_kpool_decode_topk,
@@ -206,12 +207,18 @@ def _load_builtin_generators() -> None:
         prepare_mxfp4_linear,
         prepare_prepared_fp32_router_gemv,
     )
+    from tokenspeed_kernel.benchmark.generators.glm_loop import (
+        prepare_glm_loop_attn_front,
+        prepare_glm_loop_moe_ffn,
+        prepare_glm_loop_repeat_attn,
+    )
     from tokenspeed_kernel.benchmark.generators.kda import (
         prepare_kda_fused_paged_verify,
         prepare_kda_paged_prefill,
         prepare_kda_retained_commit,
     )
     from tokenspeed_kernel.benchmark.generators.layernorm import (
+        prepare_rmsnorm_fused_parallel_fp8,
         prepare_weightless_rmsnorm_gated_sigmoid,
     )
     from tokenspeed_kernel.benchmark.generators.mha import (
@@ -241,6 +248,7 @@ def _load_builtin_generators() -> None:
     )
     from tokenspeed_kernel.benchmark.generators.quantization import (
         prepare_fp8_with_scale,
+        prepare_silu_and_mul_fp8_group32,
     )
     from tokenspeed_kernel.benchmark.generators.residual import (
         prepare_attn_res_fwd,
@@ -252,6 +260,15 @@ def _load_builtin_generators() -> None:
         prepare_post_norm_residual_pre_norm,
     )
 
+    for mode, prepare in (
+        ("glm_loop_attn_front", prepare_glm_loop_attn_front),
+        ("glm_loop_moe_ffn", prepare_glm_loop_moe_ffn),
+        ("glm_loop_repeat_attn", prepare_glm_loop_repeat_attn),
+    ):
+        _BENCHMARK_GENERATORS.setdefault(("monokernel", mode), prepare)
+    _BENCHMARK_GENERATORS.setdefault(
+        ("attention", "dsa_prefill_topk"), prepare_dsa_prefill_topk
+    )
     _BENCHMARK_GENERATORS.setdefault(
         ("attention", "kda_paged_prefill"), prepare_kda_paged_prefill
     )
@@ -379,6 +396,14 @@ def _load_builtin_generators() -> None:
     _BENCHMARK_GENERATORS.setdefault(("moe", "softmax_topk"), prepare_softmax_topk)
     _BENCHMARK_GENERATORS.setdefault(
         ("quantization", "fp8_with_scale"), prepare_fp8_with_scale
+    )
+    _BENCHMARK_GENERATORS.setdefault(
+        ("quantization", "silu_and_mul_fp8_group32_ue8m0"),
+        prepare_silu_and_mul_fp8_group32,
+    )
+    _BENCHMARK_GENERATORS.setdefault(
+        ("layernorm", "rmsnorm_fused_parallel_fp8"),
+        prepare_rmsnorm_fused_parallel_fp8,
     )
     _BENCHMARK_GENERATORS.setdefault(("moe", "apply"), prepare_moe_apply)
     _BENCHMARK_GENERATORS.setdefault(

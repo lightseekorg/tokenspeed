@@ -173,7 +173,7 @@ AdmissionOutcome LoneRequestAdmission::Admit(PrefixProbe&& prefix, std::span<con
                                              std::optional<std::uint64_t> request_access_epoch,
                                              const std::string& session_id, const std::string& cache_group_id) {
     ProfileSpan profile_span{"LoneRequestAdmission::Admit"};
-    const LoneRequestEvictionPlanner evictions{coordinator_.Store(),
+    const LoneRequestEvictionPlanner evictions{coordinator_.Store(), coordinator_.Evictor().GdsRanker(),
                                                coordinator_.History().CheckpointAgingFor(CacheTier::kDevice),
                                                coordinator_.WritesBackEvictions()};
     return coordinator_.AdmitWith(evictions, std::move(prefix), demands, progress, copy_in_blocks, copy_in_point,
@@ -212,7 +212,7 @@ std::optional<AdmissionResult> LoneRequestAdmission::Compact(PrefixProbe&& prefi
         // The aging read for each plan, as an admission reads it: the
         // compaction's evictions can empty the checkpoint tree.
         const LoneRequestEvictionPlanner retry_evictions{
-            store, coordinator_.History().CheckpointAgingFor(CacheTier::kDevice), write_back};
+            store, evictor.GdsRanker(), coordinator_.History().CheckpointAgingFor(CacheTier::kDevice), write_back};
         return std::holds_alternative<AdmissionPlan>(planAdmissionWith(
             store, retry_evictions, PrefixProbe{prefix}, demands, progress.num_computed_tokens, reserve_point,
             /*shapes=*/{}, /*planned_claim_locations=*/{},
@@ -406,8 +406,8 @@ std::optional<AdmissionResult> LoneRequestAdmission::Compact(PrefixProbe&& prefi
         return std::nullopt;
     }
 
-    const LoneRequestEvictionPlanner evictions{store, coordinator_.History().CheckpointAgingFor(CacheTier::kDevice),
-                                               write_back};
+    const LoneRequestEvictionPlanner evictions{
+        store, evictor.GdsRanker(), coordinator_.History().CheckpointAgingFor(CacheTier::kDevice), write_back};
     DeviceEvictionSelection selection{store, member_resource.get()};
     const AdmissionCandidateConstraints constraints = BuildAdmissionCandidateConstraints(
         store, demands, progress.num_computed_tokens, prefix, /*planned_claim_locations=*/{}, &selection.scratch,

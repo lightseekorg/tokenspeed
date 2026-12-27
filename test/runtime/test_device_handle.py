@@ -192,6 +192,7 @@ def test_dflash_rebound_stream_is_eagerly_warmed_before_final_capture(
         drafter_impl=None,
         prepare_multimodal_runtime=lambda: None,
         prepare_communication_runtime=lambda count: None,
+        lamport_two_shot_capacities=lambda max_decode_tokens: {},
     )
     pools = []
     group = CacheGroupSpec(

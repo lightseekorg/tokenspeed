@@ -36,7 +36,14 @@ from utils import (
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
+from tokenspeed_kernel.ops.activation import silu_and_mul
+from tokenspeed_kernel.ops.gemm import (
+    has_swiglu_mm_fp8_blockscale,
+)
 from tokenspeed_kernel.ops.gemm import mm as kernel_mm
+from tokenspeed_kernel.ops.gemm import (
+    swiglu_mm_fp8_blockscale,
+)
 from tokenspeed_kernel.ops.quantization import quantize_fp8
 from tokenspeed_kernel.ops.quantization.triton import _fp8_token_group_quantize_kernel
 from tokenspeed_kernel.workspace import capture_session, zeroed_state
@@ -322,6 +329,88 @@ def test_unaligned_rows_are_rejected():
         launch(view, w, None, sw)
 
 
+# GLM-5.3-Flash's shared expert down projection at TP4 plus the projection
+# shapes, at every row count the SwiGLU form serves.
+SWIGLU_SHAPES = [(4096, 512)] + SHAPES
+SWIGLU_CASES = [
+    (m, n, k)
+    for n, k in SWIGLU_SHAPES
+    for m in (1, 3, 4, 5, 8, 13, 16)
+    if decode.supports_gluon_swiglu_mm_fp8_blockscale_decode_gfx950(m, n, k)
+]
+
+
+def swiglu_operands(m: int, n: int, k: int, seed: int = 5):
+    torch.manual_seed(seed)
+    # Gates and ups beyond the clamp limit in both directions, and rows of
+    # different magnitude.
+    gate_up = torch.randn((m, 2 * k), device="cuda") * 6.0
+    gate_up[:, k:] *= torch.exp2(torch.randint(-4, 3, (m, 1), device="cuda").float())
+    _, w, sw = operands(1, n, k, seed)
+    return gate_up.to(torch.bfloat16), w, sw
+
+
+def test_swiglu_form_serves_the_shared_expert_down_projection():
+    # Draft batches at c1-c8 take every row count up to 16 on this shape.
+    assert all(
+        decode.supports_gluon_swiglu_mm_fp8_blockscale_decode_gfx950(m, 4096, 512)
+        for m in range(1, 17)
+    )
+    assert not decode.supports_gluon_swiglu_mm_fp8_blockscale_decode_gfx950(
+        200, 4096, 512
+    )
+
+
+@pytest.mark.parametrize("limit", [10.0, None])
+@pytest.mark.parametrize("m,n,k", SWIGLU_CASES)
+def test_swiglu_rows_match_silu_and_mul_then_the_bf16_form(m, n, k, limit):
+    gate_up, w, sw = swiglu_operands(m, n, k)
+    # A row-strided view: the kernel reads the up half K columns after the gate.
+    backing = torch.zeros((m, 2 * k + 64), device="cuda", dtype=torch.bfloat16)
+    backing[:, : 2 * k] = gate_up
+    for rows in (gate_up, backing[:, : 2 * k]):
+        actual = swiglu_mm_fp8_blockscale(rows, w, sw, limit)
+        expected = launch(silu_and_mul(rows, None, limit=limit), w, None, sw)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+def test_swiglu_op_launches_only_the_gemm_and_writes_out():
+    m, n, k = 4, 4096, 512
+    gate_up, w, sw = swiglu_operands(m, n, k)
+    out = torch.full((m, n), float("nan"), device="cuda", dtype=torch.bfloat16)
+    swiglu_mm_fp8_blockscale(gate_up, w, sw, 10.0, out=out)
+    with recorded_triton_launches() as launched:
+        actual = swiglu_mm_fp8_blockscale(gate_up, w, sw, 10.0, out=out)
+    assert actual is out
+    assert len(launched) == 1, launched
+    assert "gluon_mm_fp8_blockscale_decode_gfx950" in launched[0], launched
+    expected = launch(silu_and_mul(gate_up, None, limit=10.0), w, None, sw)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+def test_swiglu_op_rejects_what_it_does_not_serve():
+    n, k = 4096, 512
+    gate_up, w, sw = swiglu_operands(300, n, k)
+    assert has_swiglu_mm_fp8_blockscale(gate_up[:16], w)
+    # Rows the GEMM leaves to a separate quantization.
+    assert not has_swiglu_mm_fp8_blockscale(gate_up, w)
+    # A width other than twice the weight's K, and unaligned rows.
+    assert not has_swiglu_mm_fp8_blockscale(gate_up[:4, :k], w)
+    backing = torch.empty((4, 2 * k + 3), device="cuda", dtype=torch.bfloat16)
+    assert not has_swiglu_mm_fp8_blockscale(backing[:, : 2 * k], w)
+    with pytest.raises(ValueError, match=r"\[M, 2K\] rows"):
+        swiglu_mm_fp8_blockscale(gate_up[:4, :k], w, sw, 10.0)
+
+
+@pytest.mark.parametrize("bucket_rows", [(1, 2, 3, 4), (5, 8), (9, 13, 16)])
+def test_swiglu_rows_within_a_bucket_reuse_compiled_kernels(bucket_rows):
+    gate_up, w, sw = swiglu_operands(bucket_rows[-1], 4096, 512)
+    swiglu_mm_fp8_blockscale(gate_up[: bucket_rows[0]], w, sw, 10.0)
+    with assert_no_triton_compile(decode.gluon_mm_fp8_blockscale_decode_gfx950):
+        for m in bucket_rows[1:]:
+            swiglu_mm_fp8_blockscale(gate_up[:m], w, sw, 10.0)
+
+
 # Kept after the profiler-based test above, which loses its GPU records on
 # ROCm when it runs after this one. The block-scale dispatch takes these
 # weights' chunk-sized launches too.
@@ -354,4 +443,30 @@ def test_warmup_prepares_every_row_bucket(n, k):
         warm,
         run,
         (1, 3, 4, 5, 8, 9, 16, 17, 32, 33, 64, 65, 128, 200, 256, 300, 512),
+    )
+
+
+@pytest.mark.parametrize("n,k", [(4096, 512), (2048, 2048)])
+def test_swiglu_warmup_prepares_every_row_bucket(n, k):
+    """Under warmup one SwiGLU launch compiles every row bucket the weight
+    takes, so the other row counts compile nothing."""
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+
+    gate_up, w, sw = swiglu_operands(16, n, k)
+    rows = [
+        m
+        for m in range(1, 17)
+        if decode.supports_gluon_swiglu_mm_fp8_blockscale_decode_gfx950(m, n, k)
+    ]
+    assert rows
+
+    def run(m: int) -> None:
+        swiglu_mm_fp8_blockscale(gate_up[:m], w, sw, 10.0)
+
+    def warm() -> None:
+        with kernel_warmup(enabled=True):
+            run(rows[0])
+
+    assert_warmup_covers(
+        (decode.gluon_mm_fp8_blockscale_decode_gfx950,), warm, run, rows
     )

@@ -22,15 +22,15 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Uncached memory every rank of a tensor-parallel group can read and write.
+"""Uncached memory every rank of a group can read and write.
 
-The MoE tail's ranks reduce across the group inside the kernel, through each
-other's buffers. Each rank allocates one uncached buffer through this
-process's HIP runtime and maps every peer's buffer through HIP IPC handles.
+For kernels whose ranks exchange data inside a launch, through each other's
+buffers. Each rank allocates one uncached buffer through this process's HIP
+runtime and maps every peer's buffer through HIP IPC handles.
 
 The memory is uncached (``hipDeviceMallocUncached``), so a consumer reads each
 handoff at its home memory, never through a stale cache line. The Iris
-symmetric heap allocates fine-grained memory instead, so the tail does not
+symmetric heap allocates fine-grained memory instead, so these kernels do not
 use it.
 
 Modified from ROCm/ATOM (https://github.com/ROCm/ATOM, MIT License) at
@@ -156,8 +156,7 @@ class PeerBuffer:
     Construction is collective: every rank must build its buffers in the same
     order. A failure on any rank, in the allocation, the IPC handle export or
     the mapping of a peer's buffer, raises :class:`PeerMemoryError` on every
-    rank. The buffer starts zeroed; the tail's peer buffer then takes the
-    start state of :func:`contract.init_peer_bytes`.
+    rank. The buffer starts zeroed.
 
     A buffer is never freed: it lives until the process exits, and a
     failed construction keeps its memory in ``_RETIRED``. Pages a kernel had

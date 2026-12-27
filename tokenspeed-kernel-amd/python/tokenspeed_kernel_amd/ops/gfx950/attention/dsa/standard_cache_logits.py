@@ -2504,10 +2504,12 @@ def _fp8_index_k_launch_metadata(grid, kernel, args):
     }
 
 
+# As the one-row scorer: slots may start anywhere in a history buffer, and a row
+# tile passes slices of the row bounds.
 @gluon.jit(
     launch_metadata=_fp8_index_k_launch_metadata,
     do_not_specialize=("num_rows", "num_candidates", "logits_stride"),
-    do_not_specialize_on_alignment=("row_starts", "row_ends"),
+    do_not_specialize_on_alignment=("kv_workspace_slots", "row_starts", "row_ends"),
 )
 def gluon_dsa_prefill_topk_fp8_rows_gfx950(
     q,
