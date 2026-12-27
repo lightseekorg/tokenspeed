@@ -267,6 +267,14 @@ def wave_uniform_i32(value, _semantic):
 
 
 @tl.core.extern
+def wave_index(_semantic):
+    """This wave's index in its CTA as an int32 scalar, wave-uniform (in an
+    SGPR): for addresses and buffer descriptors of a wave's own. ``gl.arange``
+    gives it only as a tensor. Launch with :func:`extern_compile_options`."""
+    return _call("wave", "index", [], (), tl.int32, is_pure=True, _semantic=_semantic)
+
+
+@tl.core.extern
 def wave_ballot_i64(predicate, _semantic):
     """Return an int64 mask of active lanes with nonzero int32 ``predicate``.
 
