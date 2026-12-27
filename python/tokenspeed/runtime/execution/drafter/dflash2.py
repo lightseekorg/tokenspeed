@@ -95,10 +95,9 @@ class DFlash2(DFlash):
     # The walk samples each step from the selector's q and records it.
     supports_speculative_sampling = True
 
-    @property
-    def records_sparse_draft_q(self) -> bool:
-        """The walk's sparse q, unless block verification reads a dense one."""
-        return global_server_args_dict["speculative_rejection_sample_method"] != "block"
+    # The walk records a sparse q whenever the verifier reads sparse tables;
+    # otherwise the executor allocates dense draft_probs.
+    records_sparse_draft_q = True
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -211,6 +210,12 @@ class DFlash2(DFlash):
         self._draft_q = self.runtime_states.future_draft_q
         self._canonical_sparse_q = sampling_backend.uses_canonical_sparse_draft_q()
         if self._canonical_sparse_q:
+            if self.draft_vocab_size > self.runtime_states.vocab_size:
+                raise ValueError(
+                    f"DFlash2 canonical sparse sampling requires draft_vocab_size "
+                    f"({self.draft_vocab_size}) <= target vocab_size "
+                    f"({self.runtime_states.vocab_size})"
+                )
             input_buffers = getattr(self, "input_buffers", None)
             max_bs = (
                 input_buffers.max_bs

@@ -23,7 +23,9 @@
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.sampling import torch_topk_topp_renorm
+from tokenspeed_kernel.ops.sampling.block_verify import torch_block_verify
 from tokenspeed_kernel.ops.sampling.cuda import (
+    block_speculative_sampling_sparse_q,
     chain_speculative_sampling_sparse_q,
     chain_speculative_sampling_target_only,
     fused_topk_topp_prepare,
@@ -572,3 +574,261 @@ def test_chain_speculative_sampling_sparse_q_narrow_window() -> None:
         assert torch.equal(p_sp, p_ref)
         assert torch.equal(ai_sp, ai_ref)
         assert torch.equal(at_sp, at_ref)
+
+
+@pytest.mark.parametrize("top_k", [16, 48])
+@pytest.mark.parametrize("strict_sums", [False, True])
+def test_block_speculative_sampling_sparse_q_analytical_and_graph(
+    top_k: int, strict_sums: bool
+) -> None:
+    """Sparse block verify matches analytical Sun et al. decisions and graph replay."""
+    bs, width, vocab, pool = 8, 8, 163840, 10
+    slots = torch.arange(bs, 0, -1, device="cuda", dtype=torch.int32)
+    draft_q = torch.zeros((pool, width - 1, top_k), dtype=torch.float32, device="cuda")
+    draft_q_ids = torch.zeros(
+        (pool, width - 1, top_k), dtype=torch.int32, device="cuda"
+    )
+    draft_q_slot = torch.full((pool, width), -1, dtype=torch.int32, device="cuda")
+    draft_q_pos = torch.zeros((pool, width), dtype=torch.int32, device="cuda")
+    candidates = torch.full((bs, width), 4095, dtype=torch.int32, device="cuda")
+    candidates[:, 0] = 42
+
+    # Each row proposes token 4095 with q=1, while target splits 0.5/0.5 on
+    # token 4095 and token vocab-1. Prefix ratios are 2^-j, so a later prefix can
+    # pass even after every shorter prefix failed, and every residual/bonus draw
+    # must land on vocab-1 (outside the entire sparse proposal support).
+    draft_q[1:, :, 0] = 1.0
+    draft_q_ids[1:, :, :] = torch.arange(4095, 4095 + top_k, device="cuda").int()
+    draft_q_slot[1:, 1:] = torch.arange(width - 1, device="cuda", dtype=torch.int32)
+    target_probs = torch.zeros((bs, width, vocab), dtype=torch.float32, device="cuda")
+    target_probs[:, : width - 1, 4095] = 0.5
+    target_probs[:, : width - 1, -1] = 0.5
+    target_probs[:, width - 1, -1] = 1.0
+    coins = torch.full((bs, width), 0.99, dtype=torch.float32, device="cuda")
+    last = torch.full((bs,), 0.5, dtype=torch.float32, device="cuda")
+    predicts = torch.empty((bs * width,), dtype=torch.int32, device="cuda")
+    accept_index = torch.empty((bs, width), dtype=torch.int32, device="cuda")
+    accept_num = torch.empty((bs,), dtype=torch.int32, device="cuda")
+
+    def run() -> None:
+        predicts.fill_(-1)
+        accept_index.fill_(-1)
+        block_speculative_sampling_sparse_q(
+            predicts=predicts,
+            accept_index=accept_index,
+            accept_token_num=accept_num,
+            candidates=candidates,
+            uniform_samples=coins,
+            uniform_samples_for_final_sampling=last,
+            target_probs=target_probs,
+            draft_q=draft_q,
+            draft_q_ids=draft_q_ids,
+            draft_q_slot=draft_q_slot,
+            draft_q_pos=draft_q_pos,
+            deterministic=True,
+            strict_sums=strict_sums,
+            enable_pdl=False,
+            draft_pool_indices=slots,
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            run()
+    torch.cuda.current_stream().wait_stream(stream)
+
+    rows = torch.arange(bs, device="cuda")
+    cols = rows[None, :]
+    for shift in range(bs):
+        expected = rows.roll(shift)
+        coins.fill_(0.99)
+        coins[rows, expected - 1] = 0.0
+        graph.replay()
+        assert torch.equal(accept_num, expected.int())
+        pred_2d = predicts.view(bs, width)
+        assert (pred_2d[cols < expected[:, None]] == 4095).all()
+        assert (pred_2d[rows, expected] == vocab - 1).all()
+        kept = cols <= expected[:, None]
+        assert torch.equal(
+            accept_index[kept], (rows[:, None] * width + cols)[kept].int()
+        )
+
+    # Sentinel slot (-1) and padding slot (0) must reject at step 0 without
+    # consuming stale proposals.
+    draft_q_slot[slots[0].long(), 1:] = -1
+    slots[1] = 0
+    coins.zero_()
+    graph.replay()
+    assert accept_num.tolist() == [0, 0] + [width - 1] * (bs - 2)
+
+
+@pytest.mark.parametrize("vocab,top_k", [(4097, 16), (40001, 48)])
+@pytest.mark.parametrize("strict_sums", [False, True])
+def test_block_speculative_sampling_sparse_q_matches_oracle(
+    vocab: int, top_k: int, strict_sums: bool
+) -> None:
+    """Sparse CUDA block verify matches torch_block_verify on dense proposals."""
+    torch.manual_seed(vocab + top_k)
+    bs, width, pool = 6, 8, 12
+    slots = torch.tensor([1, 2, 4, 6, 8, 10], dtype=torch.int32, device="cuda")
+    draft_q = torch.zeros((pool, width - 1, top_k), dtype=torch.float32, device="cuda")
+    draft_q_ids = torch.zeros(
+        (pool, width - 1, top_k), dtype=torch.int32, device="cuda"
+    )
+    draft_q_slot = torch.full((pool, width), -1, dtype=torch.int32, device="cuda")
+    draft_q_pos = torch.zeros((pool, width), dtype=torch.int32, device="cuda")
+    dense_draft = torch.full(
+        (pool, width, vocab), 2.0, dtype=torch.float32, device="cuda"
+    )
+    candidates = torch.zeros((bs, width), dtype=torch.int32, device="cuda")
+    candidates[:, 0] = 3
+    target_logits = torch.randn(bs, width, vocab, device="cuda") * 2.0
+
+    for b in range(bs):
+        s = int(slots[b].item())
+        if b == 0:
+            continue  # sentinel row
+        for step in range(width - 1):
+            c_ids = torch.randperm(vocab, device="cuda")[:top_k].to(torch.int32)
+            c_probs = torch.softmax(torch.randn(top_k, device="cuda") * 2.0, dim=0)
+            draft_q[s, step] = c_probs
+            draft_q_ids[s, step] = c_ids
+            draft_q_slot[s, step + 1] = step
+            chosen = step % top_k
+            draft_q_pos[s, step + 1] = chosen
+            candidates[b, step + 1] = c_ids[chosen]
+            dense_draft[s, step].zero_()
+            dense_draft[s, step].scatter_(0, c_ids.long(), c_probs)
+            if step < b:
+                target_logits[b, step, c_ids[chosen].long()] += 6.0
+
+    target_probs = softmax_batch_invariant(
+        target_logits.view(bs * width, vocab),
+        temperature=torch.ones(bs * width, device="cuda"),
+    ).view(bs, width, vocab)
+    u = torch.rand(bs, width, device="cuda")
+    u_final = torch.rand(bs, device="cuda")
+
+    p_ref = torch.full((bs * width,), -1, dtype=torch.int32)
+    ai_ref = torch.full((bs, width), -1, dtype=torch.int32)
+    at_ref = torch.zeros((bs,), dtype=torch.int32)
+    torch_block_verify(
+        predicts=p_ref,
+        accept_index=ai_ref,
+        accept_token_num=at_ref,
+        candidates=candidates.cpu(),
+        uniform_samples=u.cpu(),
+        uniform_samples_for_final_sampling=u_final.cpu(),
+        target_probs=target_probs.cpu(),
+        draft_probs=dense_draft.cpu(),
+        draft_pool_indices=slots.cpu(),
+        reject_draft_prob_threshold=1.5,
+    )
+
+    p_sp = torch.full((bs * width,), -1, dtype=torch.int32, device="cuda")
+    ai_sp = torch.full((bs, width), -1, dtype=torch.int32, device="cuda")
+    at_sp = torch.zeros((bs,), dtype=torch.int32, device="cuda")
+    block_speculative_sampling_sparse_q(
+        predicts=p_sp,
+        accept_index=ai_sp,
+        accept_token_num=at_sp,
+        candidates=candidates,
+        uniform_samples=u,
+        uniform_samples_for_final_sampling=u_final,
+        target_probs=target_probs,
+        draft_q=draft_q,
+        draft_q_ids=draft_q_ids,
+        draft_q_slot=draft_q_slot,
+        draft_q_pos=draft_q_pos,
+        deterministic=True,
+        strict_sums=strict_sums,
+        enable_pdl=False,
+        draft_pool_indices=slots,
+    )
+    assert torch.equal(at_sp.cpu(), at_ref)
+    assert torch.equal(ai_sp.cpu(), ai_ref)
+    assert torch.equal(p_sp.cpu(), p_ref)
+
+
+def test_block_speculative_sampling_sparse_q_narrow_window_and_pdl() -> None:
+    """Narrower verify windows (including N=1) and PDL match torch_block_verify."""
+    torch.manual_seed(29)
+    vocab, bs, max_width, top_k, pool = 8192, 4, 8, 16, 8
+    slots = torch.tensor([1, 2, 4, 6], dtype=torch.int32, device="cuda")
+    draft_q = torch.zeros(
+        (pool, max_width - 1, top_k), dtype=torch.float32, device="cuda"
+    )
+    draft_q_ids = torch.zeros(
+        (pool, max_width - 1, top_k), dtype=torch.int32, device="cuda"
+    )
+    draft_q_slot = torch.full((pool, max_width), -1, dtype=torch.int32, device="cuda")
+    draft_q_pos = torch.zeros((pool, max_width), dtype=torch.int32, device="cuda")
+    for width in (1, 4):
+        dense_draft = torch.full(
+            (pool, width, vocab), 2.0, dtype=torch.float32, device="cuda"
+        )
+        candidates = torch.zeros((bs, width), dtype=torch.int32, device="cuda")
+        candidates[:, 0] = 7
+        for b in range(bs):
+            s = int(slots[b].item())
+            for step in range(width - 1):
+                c_ids = torch.randperm(vocab, device="cuda")[:top_k].to(torch.int32)
+                c_probs = torch.softmax(
+                    torch.randn(top_k, device="cuda", dtype=torch.float32), dim=0
+                )
+                draft_q[s, step] = c_probs
+                draft_q_ids[s, step] = c_ids
+                draft_q_slot[s, step + 1] = step
+                draft_q_pos[s, step + 1] = 0
+                candidates[b, step + 1] = c_ids[0]
+                dense_draft[s, step].zero_()
+                dense_draft[s, step].scatter_(0, c_ids.long(), c_probs)
+        target_logits = torch.randn(bs * width, vocab, device="cuda") * 2.0
+        target_probs = softmax_batch_invariant(
+            target_logits, temperature=torch.ones(bs * width, device="cuda")
+        ).view(bs, width, vocab)
+        u = torch.rand(bs, width, device="cuda")
+        u_final = torch.rand(bs, device="cuda")
+
+        p_ref = torch.full((bs * width,), -1, dtype=torch.int32)
+        ai_ref = torch.full((bs, width), -1, dtype=torch.int32)
+        at_ref = torch.zeros((bs,), dtype=torch.int32)
+        torch_block_verify(
+            predicts=p_ref,
+            accept_index=ai_ref,
+            accept_token_num=at_ref,
+            candidates=candidates.cpu(),
+            uniform_samples=u.cpu(),
+            uniform_samples_for_final_sampling=u_final.cpu(),
+            target_probs=target_probs.cpu(),
+            draft_probs=dense_draft.cpu(),
+            draft_pool_indices=slots.cpu(),
+            reject_draft_prob_threshold=1.5,
+        )
+
+        p_sp = torch.full((bs * width,), -1, dtype=torch.int32, device="cuda")
+        ai_sp = torch.full((bs, width), -1, dtype=torch.int32, device="cuda")
+        at_sp = torch.zeros((bs,), dtype=torch.int32, device="cuda")
+        block_speculative_sampling_sparse_q(
+            predicts=p_sp,
+            accept_index=ai_sp,
+            accept_token_num=at_sp,
+            candidates=candidates,
+            uniform_samples=u,
+            uniform_samples_for_final_sampling=u_final,
+            target_probs=target_probs,
+            draft_q=draft_q,
+            draft_q_ids=draft_q_ids,
+            draft_q_slot=draft_q_slot,
+            draft_q_pos=draft_q_pos,
+            deterministic=True,
+            strict_sums=False,
+            enable_pdl=True,
+            draft_pool_indices=slots,
+        )
+        assert torch.equal(at_sp.cpu(), at_ref)
+        assert torch.equal(ai_sp.cpu(), ai_ref)
+        assert torch.equal(p_sp.cpu(), p_ref)

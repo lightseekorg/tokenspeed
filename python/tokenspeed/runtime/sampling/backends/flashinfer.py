@@ -28,6 +28,7 @@ from tokenspeed_kernel.ops.sampling import argmax as sampling_argmax
 from tokenspeed_kernel.ops.sampling import chain_verify_coins
 from tokenspeed_kernel.ops.sampling.block_verify import block_speculative_sampling
 from tokenspeed_kernel.ops.sampling.cuda import (
+    block_speculative_sampling_sparse_q,
     chain_speculative_sampling_sparse_q,
     chain_speculative_sampling_target_only,
 )
@@ -362,12 +363,8 @@ class FlashInferSamplingBackend(SamplingBackend):
         )
 
     def reads_sparse_draft_q(self) -> bool:
-        """Standard CUDA FlashInfer chain verify reads DFlash2's sparse q."""
-        return (
-            not self._block_verify
-            and not self._dspark_sampling
-            and current_platform().is_nvidia
-        )
+        """CUDA FlashInfer chain and block verify read sparse ``DraftTreeQ`` rows."""
+        return not self._dspark_sampling and current_platform().is_nvidia
 
     def reads_dense_draft_q(self) -> bool:
         """FlashInfer also verifies dense ``RuntimeStates.draft_probs`` chains."""
@@ -1001,10 +998,6 @@ class FlashInferSamplingBackend(SamplingBackend):
                     "block verification and synthetic acceptance on this backend "
                     "require recorded draft probabilities"
                 )
-            if self._block_verify and use_sparse_q:
-                raise RuntimeError(
-                    "block verification requires dense draft_probs, not sparse draft_q"
-                )
             if use_draft_prob:
                 assert raw_draft_probs is not None
                 self._validate_draft_probs(raw_draft_probs, n)
@@ -1016,19 +1009,39 @@ class FlashInferSamplingBackend(SamplingBackend):
             # for its cost, then the forced lengths replace its outcome. The
             # block verifier is a different rejection method and is not run.
             if self._block_verify and not synthetic:
-                assert raw_draft_probs is not None
-                block_speculative_sampling(
-                    predicts=predict,
-                    accept_index=accept_index,
-                    accept_token_num=accept_length,
-                    candidates=candidates,
-                    uniform_samples=coins,
-                    uniform_samples_for_final_sampling=final_coins,
-                    target_probs=target_probs,
-                    draft_probs=raw_draft_probs,
-                    draft_pool_indices=pool_indices,
-                    reject_draft_prob_threshold=self.config.spec_reject_draft_prob_threshold,
-                )
+                if use_sparse_q:
+                    assert raw_draft_q is not None
+                    block_speculative_sampling_sparse_q(
+                        predicts=predict,
+                        accept_index=accept_index,
+                        accept_token_num=accept_length,
+                        candidates=candidates,
+                        uniform_samples=coins,
+                        uniform_samples_for_final_sampling=final_coins,
+                        target_probs=target_probs,
+                        draft_q=raw_draft_q.q,
+                        draft_q_ids=raw_draft_q.q_ids,
+                        draft_q_slot=raw_draft_q.slot,
+                        draft_q_pos=raw_draft_q.pos,
+                        deterministic=per_request_stream or not dp_sampling,
+                        draft_pool_indices=self._req_pool_indices_for_kernels(
+                            pool_indices, bs
+                        ),
+                    )
+                else:
+                    assert raw_draft_probs is not None
+                    block_speculative_sampling(
+                        predicts=predict,
+                        accept_index=accept_index,
+                        accept_token_num=accept_length,
+                        candidates=candidates,
+                        uniform_samples=coins,
+                        uniform_samples_for_final_sampling=final_coins,
+                        target_probs=target_probs,
+                        draft_probs=raw_draft_probs,
+                        draft_pool_indices=pool_indices,
+                        reject_draft_prob_threshold=self.config.spec_reject_draft_prob_threshold,
+                    )
             elif use_sparse_q:
                 assert raw_draft_q is not None
                 chain_speculative_sampling_sparse_q(

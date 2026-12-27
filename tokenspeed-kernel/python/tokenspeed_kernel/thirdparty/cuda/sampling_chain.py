@@ -18,8 +18,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Speculative decoding chain sampling ops: verify_chain_greedy,
-chain_speculative_sampling_target_only, chain_speculative_sampling_sparse_q."""
+"""Speculative decoding chain and block sampling ops: verify_chain_greedy,
+chain_speculative_sampling_target_only, chain_speculative_sampling_sparse_q,
+block_speculative_sampling_sparse_q."""
 
 import functools
 import math
@@ -211,5 +212,63 @@ def chain_speculative_sampling_sparse_q(
         draft_pool_indices,
         scratch,
         bool(deterministic),
+        enable_pdl,
+    )
+
+
+def block_speculative_sampling_sparse_q(
+    predicts: torch.Tensor,
+    accept_index: torch.Tensor,
+    accept_token_num: torch.Tensor,
+    candidates: torch.Tensor,
+    uniform_samples: torch.Tensor,
+    uniform_samples_for_final_sampling: torch.Tensor,
+    target_probs: torch.Tensor,
+    draft_q: torch.Tensor,
+    draft_q_ids: torch.Tensor,
+    draft_q_slot: torch.Tensor,
+    draft_q_pos: torch.Tensor,
+    *,
+    deterministic: bool = True,
+    strict_sums: bool = False,
+    enable_pdl: bool | None = None,
+    draft_pool_indices: torch.Tensor | None = None,
+) -> None:
+    """Three-stage tiled sparse block verify reading ``DraftTreeQ`` rows.
+
+    Implements Sun et al. (2024) block verification over sparse ``K``-candidate
+    proposals without materializing dense ``[pool, N, V]`` draft distributions.
+    Non-trivial prefix thresholds are bracketed in FP64 from the sparse support
+    and recomputed via exact tiled FP32 CUB sums whenever the bracket straddles
+    a coin (or unconditionally when ``strict_sums=True``).
+    """
+    bs = candidates.shape[0]
+    if bs == 0:
+        return
+    num_draft_tokens = candidates.shape[1]
+    vocab_size = target_probs.shape[2]
+    vec_size = math.gcd(4, vocab_size)
+    tile_size = 1024 * vec_size
+    num_tiles = (vocab_size + tile_size - 1) // tile_size
+    header_size = ((num_draft_tokens + 3) + 3) & ~3
+    row_stride = header_size + num_draft_tokens * num_tiles
+    scratch = target_probs.new_empty((bs, row_stride))
+    enable_pdl = pdl_enabled() if enable_pdl is None else enable_pdl
+    _load_sampling_chain_module().block_speculative_sampling_sparse_q(
+        predicts,
+        accept_index,
+        accept_token_num,
+        candidates,
+        uniform_samples,
+        uniform_samples_for_final_sampling,
+        target_probs,
+        draft_q,
+        draft_q_ids,
+        draft_q_slot,
+        draft_q_pos,
+        draft_pool_indices,
+        scratch,
+        bool(deterministic),
+        bool(strict_sums),
         enable_pdl,
     )

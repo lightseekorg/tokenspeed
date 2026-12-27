@@ -44,6 +44,7 @@ from tokenspeed_kernel.ops.sampling.triton import dflash2_sample_path  # noqa: E
 from tokenspeed_kernel.ops.sampling.triton.common import (  # noqa: E402
     TOP_K_DISABLED,
 )
+from tokenspeed_kernel.platform import current_platform  # noqa: E402
 
 from tokenspeed.runtime.execution.drafter.base import BaseDrafter  # noqa: E402
 from tokenspeed.runtime.execution.drafter.dflash import DFlash  # noqa: E402
@@ -296,41 +297,30 @@ def test_triton_reads_the_sparse_q_except_under_block_verification(
 
 
 def test_dflash2_refuses_a_dense_verifier_without_dense_rows(monkeypatch):
-    # Block verification reads dense rows only; binding without allocated
+    # Triton block verification reads dense rows only; binding without allocated
     # draft_probs fails.
     monkeypatch.setitem(
         global_server_args_dict, "speculative_rejection_sample_method", "block"
     )
-    config = SamplingBackendConfig(
-        synthetic_acceptance_length=None,
-        enable_speculative_sampling=True,
-        sampling_stream="batch",
-        logprob_order="torch",
-        max_bs=MAX_BS,
-        max_draft_tokens_per_req=N,
-        max_req_pool_size=POOL,
-        vocab_size=VOCAB,
-        device="cpu",
-        enable_packed_verify=False,
-    )
     with pytest.raises(ValueError, match="dense proposal table"):
-        _dflash2(_states()).bind_sampling_backend(FlashInferSamplingBackend(config))
+        _dflash2(_states()).bind_sampling_backend(
+            _triton_backend(enable_speculative_sampling=True)
+        )
 
 
 @pytest.mark.parametrize(
     ("rejection_method", "drafter_cls", "allocates_dense"),
     [
         ("standard", DFlash2, False),
-        ("block", DFlash2, True),
+        ("block", DFlash2, False),
         ("standard", DFlash, True),
+        ("block", DFlash, True),
     ],
 )
 def test_the_executor_draft_prob_allocation_with_flashinfer(
     monkeypatch, rejection_method, drafter_cls, allocates_dense
 ):
-    from tokenspeed_kernel.platform import current_platform
-
-    if not current_platform().is_nvidia and rejection_method == "standard":
+    if not current_platform().is_nvidia:
         allocates_dense = True
     monkeypatch.setitem(
         global_server_args_dict, "speculative_rejection_sample_method", rejection_method
@@ -357,7 +347,10 @@ def test_the_executor_draft_prob_allocation_with_flashinfer(
         assert executor.runtime_states.draft_probs is None
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and current_platform().is_nvidia),
+    reason="NVIDIA CUDA is required",
+)
 def test_dflash2_standard_flashinfer_uses_canonical_sparse_proposals(monkeypatch):
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
     from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
@@ -498,6 +491,32 @@ def test_dflash2_standard_flashinfer_uses_canonical_sparse_proposals(monkeypatch
     )
     assert torch.equal(pred_sp, pred_ref)
     assert torch.equal(acc_sp, acc_ref)
+
+
+@pytest.mark.skipif(
+    not current_platform().is_nvidia, reason="NVIDIA FlashInfer sparse path"
+)
+def test_dflash2_canonical_sparse_rejects_wider_draft_vocab(monkeypatch):
+    monkeypatch.setitem(
+        global_server_args_dict, "speculative_rejection_sample_method", "standard"
+    )
+    states = _states()
+    drafter = _dflash2(states)
+    drafter.draft_vocab_size = VOCAB + 8
+    config = SamplingBackendConfig(
+        synthetic_acceptance_length=None,
+        enable_speculative_sampling=True,
+        sampling_stream="batch",
+        logprob_order="torch",
+        max_bs=MAX_BS,
+        max_draft_tokens_per_req=N,
+        max_req_pool_size=POOL,
+        vocab_size=VOCAB,
+        device="cpu",
+        enable_packed_verify=False,
+    )
+    with pytest.raises(ValueError, match="draft_vocab_size"):
+        drafter.bind_sampling_backend(FlashInferSamplingBackend(config))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")

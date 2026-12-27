@@ -18,7 +18,7 @@ Use this reference to configure draft models, draft trees, rejection sampling, a
 | `--enable-speculative-sampling` | Draft-prob rejection sampling for the chain drafters, EAGLE-Harness trees and chains, and `DFLASH` with a [base draft](#dflash-with-a-base-draft) or [DFlash2 draft](#dflash-with-a-dflash2-draft). Off by default. |
 | `--enable-draft-forward-batch-invariant` | Make a `DFLASH` draft's rows independent of the batch they run in: its decode attention folds a row's keys in index order and its context K\|V write uses a batch-invariant GEMM plan and takes the per-layer path in every round (the stacked fused write is off). Needs `--numerics rl-bitwise` (refused under `auto`, where the draft's other GEMMs are not batch-invariant) and a batch-invariant `gemm.mm` leaf with BF16 output, which the kernel tree does not provide (its gfx950 leaf writes FP32), so a provider from outside the tree is required on every platform; without one the launch stops when the draft is built. Supported and verified only for a DFLASH GQA draft whose layers all use a sliding window, unquantized, with a drafter attention backend of `mha` or `triton` (the only decode kernel declaring batch invariance is Triton's, so a pin to `fa3`, `fa4`, or `flashinfer` fails); any other draft or backend (for example `trtllm`) fails at startup. Off by default, also under `--numerics rl-bitwise`. See [Draft forward batch invariance](../design/numerics.md#draft-forward-batch-invariance---enable-draft-forward-batch-invariant). |
 | `--speculative-rejection-sample-method` | Verify rule, named as vLLM's `rejection_sample_method`: `standard` (default, token-wise), `block` (block verification; see [Block verification](#block-verification-experimental)), or `synthetic` (set by `--synthetic-acceptance-length`). |
-| `--spec-reject-draft-prob-threshold` | With `--enable-speculative-sampling`, recorded draft probabilities above this value mark a request with no proposal yet and always reject. Defaults to `2.0`; must lie within `[1.0, 2**20]`. Applies whenever dense proposal rows are allocated (including `DFLASH` with a DFlash2 draft under dense verifiers or block verification); no effect on `DFLASH` with a DFlash2 draft under token-wise `triton`, where it records a sparse `q`. |
+| `--spec-reject-draft-prob-threshold` | With `--enable-speculative-sampling`, recorded draft probabilities above this value mark a request with no proposal yet and always reject. Defaults to `2.0`; must lie within `[1.0, 2**20]`. Applies whenever dense proposal rows are allocated (including `DFLASH` with a DFlash2 draft under dense verifiers or Triton block verification); no effect on sparse `q` paths (`DFLASH` with a DFlash2 draft under token-wise `triton` or CUDA `flashinfer` / `flashinfer_full`). |
 | `--eagle3-layers-to-capture` | Target layers whose hidden states feed an `EAGLE3` or `EAGLE4` draft. A target whose forward returns no layer taps (for example Qwen3, Qwen3-MoE, or DeepSeek V4.1) refuses these drafts and `DFLASH` at startup. |
 | `--speculative-exec-mode` | `EAGLE4` drafting (see [EAGLE-4](#eagle-4)): `-1` (default) static chains and trees, `0` EAGLE-Harness dynamic chains and trees, `1` the same for evaluation runs, `2` measures the EAGLE-Harness cost data. |
 | `--speculative-data-path` | EAGLE-Harness run directory: the cost data exec modes 0 and 1 read, which exec mode 2 writes. |
@@ -291,28 +291,34 @@ greedily is a measurement, not a given.
 
 `DFLASH` takes the flag with a DFlash2 draft (a checkpoint with candidate
 selector weights) on both sparse (`triton` under standard token-wise
-verification) and dense (`flashinfer`, `flashinfer_full`, `sonic`, or `triton`
-under [block verification](#block-verification-experimental)) verifiers. The
-DFlash2 walk picks one of the selector's `K` candidates per draft step, and
-storage follows what the configured verifier reads:
+verification, and CUDA `flashinfer` / `flashinfer_full` under standard or
+[block verification](#block-verification-experimental)) and dense (`sonic`,
+non-NVIDIA `flashinfer` / `flashinfer_full`, or `triton` under block
+verification) verifiers. The DFlash2 walk picks one of the selector's `K`
+candidates per draft step, and storage follows what the configured verifier
+reads:
 
-#### Sparse path (token-wise `triton`, and standard CUDA `flashinfer` / `flashinfer_full`)
+#### Sparse path (token-wise `triton`, and CUDA `flashinfer` / `flashinfer_full`)
 
-Under `--sampling-backend triton`, `flashinfer` (the NVIDIA default), or
-`flashinfer_full` with standard token-wise verification, a sampling request
-draws each step's candidate from `q = softmax(scores / T)` over the `K` edges
-out of the previous pick, with noise keyed by the request's seed, the round,
-and the drawn token id, so every TP rank draws the same token. The walk records
-`q` and the candidate ids per step (`K` entries instead of a vocabulary row) in
-`RuntimeStates.future_draft_q`. Verify accepts draft `x` with probability
-`min(1, p'(x) / q(x))` and on rejection samples from `norm(max(p' - q, 0))`,
-where `p'` is the target distribution after the request's temperature, top-k,
-and top-p.
+Under `--sampling-backend triton` (standard token-wise verification) or CUDA
+`flashinfer` (the NVIDIA default) / `flashinfer_full` (standard token-wise or
+block verification), a sampling request draws each step's candidate from
+`q = softmax(scores / T)` over the `K` edges out of the previous pick, with
+noise keyed by the request's seed, the round, and the drawn token id, so every
+TP rank draws the same token. The walk records `q` and the candidate ids per
+step (`K` entries instead of a vocabulary row) in
+`RuntimeStates.future_draft_q`. Under standard verification, verify accepts
+draft `x` with probability `min(1, p'(x) / q(x))` and on rejection samples from
+`norm(max(p' - q, 0))`, where `p'` is the target distribution after the
+request's temperature, top-k, and top-p. Under CUDA `flashinfer` /
+`flashinfer_full` block verification, the three-stage tiled sparse block
+verifier computes clipped prefix likelihood ratios and positive residuals
+directly from `RuntimeStates.future_draft_q`.
 
 - On `flashinfer` / `flashinfer_full` (NVIDIA), the canonical sparse walk and
-  two-stage tiled sparse verifier preserve the exact dense FlashInfer softmax,
-  Philox Gumbel-max, and residual-sampling reduction order (including under
-  `--numerics rl-bitwise`). Requests with top-p only (top-k disabled,
+  tiled sparse chain/block verifiers preserve the exact dense FlashInfer
+  softmax, Philox Gumbel-max, and residual-sampling reduction order (including
+  under `--numerics rl-bitwise`). Requests with top-p only (top-k disabled,
   `top_p < 1`) also sample proposals on this path, greedy requests record a
   one-hot `q` with canonical lowest-id tie breaking, and fresh admissions or PD
   landings (`slot = -1`) reject and draw from the full target distribution.
@@ -341,11 +347,11 @@ and top-p.
   draft's `p(argmax q)`. Keep sampling parameters uniform across a batch for
   the best acceptance.
 
-#### Dense path (`sonic`, non-NVIDIA `flashinfer`, or block verification)
+#### Dense path (`sonic`, non-NVIDIA `flashinfer`, or `triton` block verification)
 
 With `--sampling-backend sonic` under standard verification, non-NVIDIA
 `flashinfer` / `flashinfer_full`, or with
-`--speculative-rejection-sample-method block` on `flashinfer` or `triton`, the
+`--speculative-rejection-sample-method block` on `triton`, the
 walk records a dense `q` instead: each step draws through the shared proposal
 sampler over a whole-vocabulary logit row holding the `K` edges' scores at
 their candidates and `-inf` elsewhere, recording `q` as a whole-vocabulary row
@@ -461,10 +467,12 @@ the `draft_sample_method` and `rejection_sample_method` keys. It supports `DSPAR
 with `--speculative-eagle-topk 1`, and `DFLASH`; block verification is defined
 on a single chain, so draft trees are refused. EAGLE3 already samples its
 chain under `--enable-speculative-sampling`, and its hot-token `q` is recorded
-over the full vocabulary with zeros outside the draft vocabulary. Every
-`DFLASH` draft records a dense, whole-vocabulary `q` here; a DFlash2 walk's is
-zero outside each step's `K` edges and a Domino corrector's outside its
-candidate pool. The feature is disabled by default; without it, the greedy
+over the full vocabulary with zeros outside the draft vocabulary. On CUDA
+`flashinfer` / `flashinfer_full`, `DFLASH` drafts that record sparse proposals
+(such as DFlash2) keep `RuntimeStates.future_draft_q` and run the tiled sparse
+block verifier without allocating dense `draft_probs`; base `DFLASH`, Domino
+correctors, and Triton block verification record a dense whole-vocabulary `q`.
+The feature is disabled by default; without it, the greedy
 DSpark path and the token-wise EAGLE3 and DFLASH verifiers are unchanged. The
 verifier supports attention DP and PD decode; the FlashInfer backend also
 supports DP sampling. Prefill-only workers accept the settings but do not
