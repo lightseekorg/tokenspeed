@@ -22,7 +22,13 @@
 
 import pytest
 import torch
-from utils import assert_no_triton_compile, is_amd, recorded_triton_launches
+from utils import (
+    assert_no_triton_compile,
+    is_amd,
+    launched_constexpr,
+    recorded_kernel_launches,
+    recorded_triton_launches,
+)
 
 if not is_amd():
     pytest.skip("AMD GPU is required", allow_module_level=True)
@@ -242,6 +248,23 @@ def test_launch_hooks_see_cached_launches():
         for _ in range(3):
             _gluon_copy_kernel[(4,)](src, dst, 1000, BLOCK=256)
     assert names == ["_gluon_copy_kernel"] * 3
+
+
+def test_recorded_launches_name_the_selected_binary():
+    """Tests observe which binary a cached launch selected through the launch
+    hook, as they would for a kernel launched through JITFunction.run."""
+    device = torch.device("cuda")
+    src = torch.randn(4096, dtype=torch.bfloat16, device=device)
+    dst = torch.empty(4096, dtype=torch.float32, device=device)
+    case = dict(src=src, bias=None, n=1000, src_offset=0, scale=1.0, flag=False)
+    with recorded_kernel_launches(_scaled_copy_kernel) as (launched,):
+        expected_off, _ = _launch(case, dst)  # a miss, then hits
+        _launch(case, dst)
+        expected_on, _ = _launch(dict(case, flag=True), dst)
+    assert launched == [expected_off, expected_off, expected_on]
+    assert launched_constexpr(_scaled_copy_kernel, launched[0], "FLAG") is False
+    assert launched_constexpr(_scaled_copy_kernel, launched[2], "FLAG") is True
+    assert launched[0].metadata.num_warps == 4
 
 
 def test_cleared_device_caches_retire_cached_launches():
