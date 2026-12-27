@@ -37,10 +37,11 @@ class ParentOccupancy {
 public:
     explicit ParentOccupancy(std::pmr::memory_resource* resource) : slots_{resource} {}
 
-    // The count of `parent`, inserted as `initial` when absent. The next
-    // GetOrInsert may grow or rehash the slots and so invalidate the
+    // The count of `parent`, inserted as `initial()` when absent. The next
+    // GetOrInsertWith may grow or rehash the slots and so invalidate the
     // returned reference, like any pointer from Find.
-    std::int32_t& GetOrInsert(std::int32_t parent, std::int32_t initial) {
+    template <class Initial>
+    std::int32_t& GetOrInsertWith(std::int32_t parent, Initial&& initial) {
         _assert(parent > 0, "the reserved null parent has no shadow occupancy");
         if (slots_.empty()) grow();
         auto found = find(slots_, parent, mixed_hash_);
@@ -57,9 +58,13 @@ public:
             position = find(slots_, parent, mixed_hash_).position;
         }
         auto& slot = slots_[position];
-        slot = Slot{parent, initial};
+        slot = Slot{parent, initial()};
         ++size_;
         return slot.occupied;
+    }
+
+    std::int32_t& GetOrInsert(std::int32_t parent, std::int32_t initial) {
+        return GetOrInsertWith(parent, [initial] { return initial; });
     }
 
     std::int32_t* Find(std::int32_t parent) {

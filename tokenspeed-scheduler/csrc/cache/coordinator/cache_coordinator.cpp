@@ -129,9 +129,29 @@ bool CacheCoordinator::GroupIsState(std::size_t i) const {
     return store_.GroupIsState(i);
 }
 
+bool CacheCoordinator::clearsHostPrimaryOnL1Clear() const noexcept {
+    // When Host L2 is disabled, a KV-only L1 sleep discards the unified Host
+    // backing pages along with Device pages, so Host-primary entries must be
+    // checked and flushed as part of an L1 clear.
+    return store_.HasHostPrimaryGroups() && !store_.HasHostL2Tier();
+}
+
 bool CacheCoordinator::deviceCacheIsClearable() const {
     for (const CacheGroup& group : store_.Groups()) {
         if (group.Index().NumPinnedEntries(store_.DevicePool()) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool CacheCoordinator::hostPrimaryCacheIsClearable() const {
+    const BlockPool* host_pool = store_.HostPool();
+    if (host_pool == nullptr) {
+        return true;
+    }
+    for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
+        if (store_.IsHostPrimary(i) && store_.Groups()[i].Index().NumPinnedEntries(*host_pool) != 0) {
             return false;
         }
     }
@@ -143,7 +163,7 @@ bool CacheCoordinator::CacheIsClearable(bool include_host) const {
         return false;
     }
     if (!include_host) {
-        return true;
+        return !clearsHostPrimaryOnL1Clear() || hostPrimaryCacheIsClearable();
     }
     return host_.IsClearable() && disk_.NumPinnedDiskCachedBlocks() == 0;
 }
@@ -225,7 +245,8 @@ bool CacheCoordinator::CacheIsClearableRetainingStorage(std::span<const CacheBlo
 }
 
 void CacheCoordinator::ClearCacheRetainingStorage() {
-    FatalCheck(ClearDeviceCache(), "retaining-storage clear keeps its Device preflight valid");
+    FatalCheck(clearDeviceCache(/*include_host_primary=*/false),
+               "retaining-storage clear keeps its Device preflight valid");
     evictor_.InvalidateHostEntries();
     disk_.InvalidateAll();
     store_.Boundaries().ClearAfterCacheClear();
@@ -234,6 +255,10 @@ void CacheCoordinator::ClearCacheRetainingStorage() {
 }
 
 bool CacheCoordinator::ClearDeviceCache() {
+    return clearDeviceCache(clearsHostPrimaryOnL1Clear());
+}
+
+bool CacheCoordinator::clearDeviceCache(bool include_host_primary) {
     // Every plan drains what its admissions, restores and compactions recorded; a clear
     // runs between plans and drops what it evicts.
     _assert(!evictor_.HasSegments(), "a cache clear runs with no eviction left undrained");
@@ -253,6 +278,27 @@ bool CacheCoordinator::ClearDeviceCache() {
         }
     }
 
+    std::vector<std::pair<std::uint32_t, CacheBlockLocation>> host_primary_locations;
+    if (include_host_primary) {
+        const BlockPool* host_pool = store_.HostPool();
+        _assert(host_pool != nullptr, "Host-primary groups require a Host pool");
+        for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
+            if (!store_.IsHostPrimary(i)) {
+                continue;
+            }
+            const CacheGroup& group = store_.Groups()[i];
+            const PrefixCacheIndex& index = group.Index();
+            const std::vector<PrefixCacheIndex::EvictionCandidate> group_entries =
+                index.EvictableCandidates(*host_pool);
+            if (static_cast<std::int32_t>(group_entries.size()) != index.NumEntries(*host_pool)) {
+                return false;
+            }
+            for (const PrefixCacheIndex::EvictionCandidate& entry : group_entries) {
+                host_primary_locations.emplace_back(group.Id(), entry.location);
+            }
+        }
+    }
+
     host_.DropPendingStores();
     // The cascade of an earlier eviction may already have taken one.
     for (const CacheEvictor::UnevictedVictim& victim : evictor_.EvictPlanned(
@@ -262,9 +308,21 @@ bool CacheCoordinator::ClearDeviceCache() {
                                          .request_reclaim = &CacheEvictor::DeviceEvictionStats::flush})) {
         FatalCheck(!store_.DevicePool().IsOccupied(victim.location), "clearable Device cache entry disappeared");
     }
-    // A Device-only clear leaves Host L2 untouched: the Host pages under a
-    // Device prefix it emptied are not collected for it.
-    store_.Boundaries().ClearDeadCandidates();
+    for (const auto& [group_id, location] : host_primary_locations) {
+        evictor_.FlushHostEntry(group_id, location);
+    }
+    if (include_host_primary && store_.Boundaries().Size() == 0 && host_.NumHostCachedBlocks() == 0 &&
+        store_.DiskPool() == nullptr) {
+        // With Host L2 disabled and every Device and Host-primary entry flushed,
+        // no tier retains a boundary: drop tail hints and checkpoints as ClearCache does.
+        store_.Boundaries().ClearAfterCacheClear();
+        boundary_routes_disk_enabled_.reset();
+        store_.Checkpoints().Clear();
+    } else {
+        // A Device-only clear leaves Host L2 untouched: the Host pages under a
+        // Device prefix it emptied are not collected for it.
+        store_.Boundaries().ClearDeadCandidates();
+    }
     if (eviction_watermark_) {
         eviction_watermark_->shared = {};
     }
@@ -273,7 +331,7 @@ bool CacheCoordinator::ClearDeviceCache() {
 
 bool CacheCoordinator::ClearCache() {
     if (store_.HostPool() == nullptr) {
-        return ClearDeviceCache();
+        return clearDeviceCache(/*include_host_primary=*/false);
     }
 
     // Every entry of a lower tier, or nullopt when one is held.
@@ -305,10 +363,10 @@ bool CacheCoordinator::ClearCache() {
         disk_locations = std::move(*entries);
     }
 
-    // ClearDeviceCache performs its complete pin check before mutation. Since
+    // clearDeviceCache performs its complete pin check before mutation. Since
     // Host and Disk were checked above, a false return leaves every tier
     // unchanged.
-    if (!ClearDeviceCache()) {
+    if (!clearDeviceCache(/*include_host_primary=*/false)) {
         return false;
     }
     for (const auto& [group_id, location] : *host_locations) {

@@ -97,19 +97,33 @@ public:
         const auto spill_holes = tails ? holes_by_bucket_[tails->SpillGroupId()].front() : 0;
         std::int64_t parents_needed = 0;
         for (std::size_t i = 0; i < groups_.size(); ++i) {
-            const auto group_id = static_cast<std::uint32_t>(i);
-            const std::span<std::int64_t> scratch =
-                block_demands[i].same_bucket_pairs == 0
-                    ? std::span<std::int64_t>{}
-                    : std::span<std::int64_t>(pair_scratch_).first(holes_by_bucket_[i].size());
             const auto& demand = block_demands[i];
-            const auto blocks = BlocksByBucketWithPairs(demand, holes_by_bucket_[i], scratch);
-            parents_needed +=
-                pool_.ParentsNeeded(group_id, blocks, holes_by_bucket_[i], demand.any_bucket_blocks, spill_holes);
+            const auto& holes = holes_by_bucket_[i];
+            const std::span<std::int64_t> scratch = demand.same_bucket_pairs == 0
+                                                        ? std::span<std::int64_t>{}
+                                                        : std::span<std::int64_t>(pair_scratch_).first(holes.size());
+            const auto blocks = BlocksByBucketWithPairs(demand, holes, scratch);
+            if (!tails) [[likely]] {
+                parents_needed += ParentsNeededForBuckets(blocks, holes, demand.any_bucket_blocks,
+                                                          pool_.Packing(static_cast<std::uint32_t>(i)));
+            } else {
+                parents_needed += pool_.ParentsNeeded(static_cast<std::uint32_t>(i), blocks, holes,
+                                                      demand.any_bucket_blocks, spill_holes);
+            }
         }
         if (reserved_parent_count_ == 0) [[likely]] {
             return std::max<std::int64_t>(parents_needed - raw_empty_parent_count_, 0);
         }
+        return parentShortfallWithReserve(parents_needed);
+    }
+
+    // Group i's holes per bucket as the tentative victims would leave them.
+    std::span<const std::int64_t> HolesByBucket(std::size_t i) const { return holes_by_bucket_[i]; }
+
+    std::size_t TouchedParents() const { return remaining_occupied_.size(); }
+
+private:
+    [[gnu::cold, gnu::noinline]] std::int64_t parentShortfallWithReserve(std::int64_t parents_needed) const {
         if (parents_needed == 0) {
             return 0;
         }
@@ -126,17 +140,19 @@ public:
         return parents_needed - std::max<std::int64_t>(effective_empty, 0);
     }
 
-    // Group i's holes per bucket as the tentative victims would leave them.
-    std::span<const std::int64_t> HolesByBucket(std::size_t i) const { return holes_by_bucket_[i]; }
-
-    std::size_t TouchedParents() const { return remaining_occupied_.size(); }
-
-private:
     void removeSlot(std::uint32_t group_id, CacheBlockLocation location) {
-        auto& occupied =
-            remaining_occupied_.GetOrInsert(location.lcm_block_id, pool_.OccupiedCount(location.lcm_block_id));
+        auto& occupied = remaining_occupied_.GetOrInsertWith(
+            location.lcm_block_id, [&] { return pool_.OccupiedCount(location.lcm_block_id); });
         _assert(occupied > 0, "the shadow released the same location twice");
         auto& holes = holes_by_bucket_[group_id];
+        if (holes.size() == 1) [[likely]] {
+            ++holes[0];
+            --occupied;
+            if (occupied != 0) return;
+            holes[0] -= pool_.Packing(group_id);
+            ++raw_empty_parent_count_;
+            return;
+        }
         ++holes[static_cast<std::size_t>(location.slot_index) % holes.size()];
         --occupied;
         if (occupied != 0) return;
@@ -151,6 +167,16 @@ private:
         auto& holes = holes_by_bucket_[group_id];
         const auto slots = pool_.Packing(group_id);
         _assert(*occupied < slots, "restoring a location overflowed its parent");
+        if (holes.size() == 1) [[likely]] {
+            if (*occupied == 0) {
+                _assert(raw_empty_parent_count_ > 0, "restoring a location underflowed the empty parents");
+                --raw_empty_parent_count_;
+                holes[0] += slots;
+            }
+            ++*occupied;
+            --holes[0];
+            return;
+        }
         if (*occupied == 0) {
             _assert(raw_empty_parent_count_ > 0, "restoring a location underflowed the empty parents");
             --raw_empty_parent_count_;

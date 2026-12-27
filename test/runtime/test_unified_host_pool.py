@@ -27,7 +27,7 @@ import ctypes.util
 import gc
 import http.client
 import json
-import logging
+import math
 import mmap
 import os
 from contextlib import contextmanager
@@ -739,7 +739,7 @@ def test_chunked_registration_numa_and_va_invariant_sleep_wake() -> None:
             assert len(st.cuda_registration_chunks()) == len(chunks)
 
 
-def test_allocator_numa_ranks_rdma_chunks_and_kvstore_warning(caplog) -> None:
+def test_allocator_numa_ranks_rdma_chunks_and_kvstore_warning() -> None:
     tot, avail = 100 << 30, 80 << 30
     alloc = ha_mod.HostDramAllocator(
         device="cpu",
@@ -772,7 +772,7 @@ def test_allocator_numa_ranks_rdma_chunks_and_kvstore_warning(caplog) -> None:
         0 < s <= (4 << 30) and s % pb == 0 and s % mmap.PAGESIZE == 0 for _, s in ch
     )
 
-    with caplog.at_level(logging.WARNING, logger=dev_mod.logger.name):
+    with patch.object(dev_mod.logger, "warning") as warn:
         for sz, rt, st_obj in (
             (0, ServerArgs.kvstore_ratio, object()),
             (0, 4.0, None),
@@ -783,7 +783,12 @@ def test_allocator_numa_ranks_rdma_chunks_and_kvstore_warning(caplog) -> None:
                 SimpleNamespace(kvstore_size=sz, kvstore_ratio=rt),
                 unified_host_storage=st_obj,
             )
-    assert len(caplog.records) == 2
+    assert warn.call_count == 2
+    assert all("Unified HostPool" in c.args[0] for c in warn.call_args_list)
+    assert [c.args[1:] for c in warn.call_args_list] == [
+        (0, 4.0),
+        (128, ServerArgs.kvstore_ratio),
+    ]
 
 
 # 2. device.py ordering (#5065 fence, copy partition, async host zero, RestoreOp reset, warmup)
@@ -1294,6 +1299,9 @@ def test_arena_cross_stream_sync_numa_ranks_and_int32_clamping() -> None:
             )
             assert b.num_host_lcm_blocks == ((1 << 31) - 2) // mp_v
     P = 64
+    page_bytes = max(8192, mmap.PAGESIZE)
+    cols = page_bytes // (P * 2)
+    idx_cols = cols // 4
     specs = (
         _spec("full_attention", "full_history", P),
         _spec("sharded_index", "sliding_window", P, 128, shard_count=8),
@@ -1306,7 +1314,7 @@ def test_arena_cross_stream_sync_numa_ranks_and_int32_clamping() -> None:
                     plan_mod.CacheFieldSpec(
                         "layer.0.kv",
                         "host.layer.0.kv",
-                        (P, 64),
+                        (P, cols),
                         "bfloat16",
                         exact_page_stride=True,
                     ),
@@ -1316,7 +1324,7 @@ def test_arena_cross_stream_sync_numa_ranks_and_int32_clamping() -> None:
                 specs[1],
                 (
                     plan_mod.CacheFieldSpec(
-                        "layer.1.idx", "shared", (P, 16), "bfloat16"
+                        "layer.1.idx", "shared", (P, idx_cols), "bfloat16"
                     ),
                 ),
             ),
@@ -1331,7 +1339,7 @@ def test_arena_cross_stream_sync_numa_ranks_and_int32_clamping() -> None:
         reserved_tokens=16,
         topk=32,
         queries=1,
-        host_budget_bytes=3 * 8192,
+        host_budget_bytes=3 * page_bytes,
         overlap=False,
         cyclic_tokens=16,
         selection_consumers=(("layer.0.kv", "layer.0.kv"),),
@@ -1455,13 +1463,15 @@ def test_layout_combine_coupled_rejection_and_all_independent_zero_reserve() -> 
 
     # All-independent zero-Device-history recipe: buffers=(), allocates unified Host storage cleanly & reserve == 0.
     isp = _spec("full_attention", "full_history", 64)
+    page_bytes = max(8192, mmap.PAGESIZE)
+    cols = page_bytes // (64 * 2)
     ip = plan_mod.pack(
         (
             (
                 isp,
                 (
                     plan_mod.CacheFieldSpec(
-                        "l0", "host.l0", (64, 64), "bfloat16", exact_page_stride=True
+                        "l0", "host.l0", (64, cols), "bfloat16", exact_page_stride=True
                     ),
                 ),
             ),
@@ -1474,7 +1484,7 @@ def test_layout_combine_coupled_rejection_and_all_independent_zero_reserve() -> 
         reserved_tokens=16,
         topk=16,
         queries=1,
-        host_budget_bytes=5 * 8192,
+        host_budget_bytes=5 * page_bytes,
         overlap=False,
         cyclic_tokens=0,
         selection_consumers=(),
@@ -1701,7 +1711,7 @@ def test_host_cache_executor_unified_round_trip_and_guards(io_backend) -> None:
         specs,
         device=dev,
         num_parents=3,
-        chunk_bytes=2 * kb,
+        chunk_bytes=max(2 * kb, math.lcm(kb, mmap.PAGESIZE)),
         host_primary_group_ids=("dsa",),
     ) as st:
         with pytest.raises(ValueError, match="Huffman"):

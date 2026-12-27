@@ -47,6 +47,9 @@ void CacheGroupConfig::ValidateCapacityInputs() const {
     if (primary_tier == CacheTier::kHost && attn_kind != AttnKind::kFull) {
         throw std::invalid_argument(where + "primary_tier=Host requires a Full cache group");
     }
+    if (primary_tier == CacheTier::kHost && shard_count != 1) {
+        throw std::invalid_argument(where + "primary_tier=Host requires shard_count == 1");
+    }
     if (attn_kind == AttnKind::kState) {
         if (block_granularity != 0) {
             throw std::invalid_argument(where +

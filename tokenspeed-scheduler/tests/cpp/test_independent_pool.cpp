@@ -1849,5 +1849,232 @@ TEST(UnifiedHostPoolTest, SeededMultiStepWorkloadPreservesSchedulerInvariantsOra
     }
 }
 
+TEST(UnifiedHostPoolTest, RejectsShardedHostPrimaryGroupConfig) {
+    CacheGroupConfig sharded_host = HostGroupCfg("full_attention", /*grain=*/4, /*total_pages=*/9);
+    sharded_host.cache_blocks_per_lcm_block = 2;
+    sharded_host.shard_count = 2;
+
+    try {
+        sharded_host.ValidateCapacityInputs();
+        FAIL() << "Expected ValidateCapacityInputs() to reject sharded Host-primary group";
+    } catch (const std::invalid_argument& ex) {
+        EXPECT_NE(std::string{ex.what()}.find("primary_tier=Host requires shard_count == 1"), std::string::npos)
+            << ex.what();
+    }
+    EXPECT_THROW(sharded_host.Validate(), std::invalid_argument);
+
+    SchedulerConfig cfg = UnifiedHostConfig(/*usable_host_parents=*/4, /*host_packing=*/2);
+    cfg.cache_groups[0].cache_blocks_per_lcm_block = 2;
+    cfg.cache_groups[0].shard_count = 2;
+    EXPECT_THROW(cfg.Validate(), std::invalid_argument);
+    EXPECT_THROW((void)Scheduler{cfg}, std::invalid_argument);
+}
+
+TEST(UnifiedHostPoolTest, ClearL1CacheClearsAllHostPrimaryEntriesWhenL2Disabled) {
+    SchedulerConfig cfg;
+    cfg.role = Role::kFused;
+    cfg.prefix_granularity = 4;
+    cfg.max_scheduled_tokens = 32;
+    cfg.max_batch_size = 4;
+    cfg.max_resident_requests = 4;
+    cfg.device_allocator.total_pages = 5;
+    cfg.host_allocator.total_pages = 9;
+    cfg.snapshot_allocator.total_pages = 1;
+    cfg.disable_l2_cache = true;
+    cfg.disable_prefix_cache = false;
+    cfg.cache_groups = {HostGroupCfg("full_attention", /*grain=*/4, /*total_pages=*/17)};
+    cfg.host_group_packing = {2};
+    Scheduler scheduler{cfg};
+
+    const std::vector<std::int32_t> prompt{1, 2, 3, 4, 5, 6, 7, 8};
+    scheduler.SubmitRequests({Req("req1", prompt, /*max_new=*/2)});
+
+    // Prefill req1 and advance one token so its prompt pages are published and
+    // remain pinned while req1 is still decoding.
+    const ExecutionPlan prefill1 = scheduler.NextExecutionPlan(DefaultPlanOptions());
+    const ForwardBatch* fb1 = FindForwardBatch(prefill1);
+    ASSERT_NE(fb1, nullptr);
+    ASSERT_EQ(fb1->extend_prefix_lens.size(), 1u);
+    EXPECT_EQ(fb1->extend_prefix_lens[0], 0);
+    CompleteBatchForTest(scheduler, prefill1, /*finish_ids=*/{}, /*token=*/42);
+
+    const ExecutionPlan decode1 = scheduler.NextExecutionPlan(DefaultPlanOptions());
+    ASSERT_NE(FindForwardBatch(decode1), nullptr);
+    EXPECT_LT(scheduler.HostPoolFreeBlocks(), scheduler.HostPoolTotalBlocks());
+    // Active request pins its published Host-primary blocks, so L1 clear must refuse.
+    EXPECT_FALSE(scheduler.CanClearL1Cache());
+    EXPECT_FALSE(scheduler.ClearL1Cache());
+
+    // Finish req1 and release its active table references.
+    CompleteBatchForTest(scheduler, decode1, /*finish_ids=*/{"req1"}, /*token=*/43);
+    (void)scheduler.NextExecutionPlan(DefaultPlanOptions());
+    EXPECT_EQ(scheduler.HostPoolActiveBlocks(), 0);
+    EXPECT_LT(scheduler.HostPoolFreeBlocks(), scheduler.HostPoolTotalBlocks());
+
+    // KV-only sleep with L2 disabled discards unified Host pages, so L1 clear
+    // must flush Host-primary entries too.
+    EXPECT_TRUE(scheduler.CanClearL1Cache());
+    EXPECT_TRUE(scheduler.ClearL1Cache());
+    EXPECT_EQ(scheduler.HostPoolFreeBlocks(), scheduler.HostPoolTotalBlocks());
+    EXPECT_TRUE(ClearedCacheViolations(scheduler).empty());
+    EXPECT_TRUE(SchedulerInvariantViolations(scheduler).empty());
+
+    // After resume, repeating the exact same prompt must miss completely.
+    scheduler.SubmitRequests({Req("req2", prompt, /*max_new=*/1)});
+    const ExecutionPlan prefill2 = scheduler.NextExecutionPlan(DefaultPlanOptions());
+    const ForwardBatch* fb2 = FindForwardBatch(prefill2);
+    ASSERT_NE(fb2, nullptr);
+    ASSERT_EQ(fb2->extend_prefix_lens.size(), 1u);
+    EXPECT_EQ(fb2->extend_prefix_lens[0], 0);
+    EXPECT_EQ(fb2->input_lengths[0], static_cast<std::int32_t>(prompt.size()));
+    CompleteBatchForTest(scheduler, prefill2, /*finish_ids=*/{"req2"}, /*token=*/44);
+    (void)scheduler.NextExecutionPlan(DefaultPlanOptions());
+    EXPECT_TRUE(SchedulerInvariantViolations(scheduler).empty());
+}
+
+TEST(UnifiedHostPoolTest, ClearL1CacheClearsHybridDeviceAndHostPrimaryEntriesWhenL2Disabled) {
+    SchedulerConfig cfg = UnifiedHostConfig(/*usable_host_parents=*/8, /*host_packing=*/4, /*disable_l2_cache=*/true);
+    cfg.disable_prefix_cache = false;
+    Scheduler scheduler{cfg};
+
+    const std::vector<std::int32_t> prompt{10, 11, 12, 13, 14, 15, 16, 17};
+    scheduler.SubmitRequests({Req("req1", prompt, /*max_new=*/2)});
+
+    const ExecutionPlan prefill1 = scheduler.NextExecutionPlan(DefaultPlanOptions());
+    const ForwardBatch* fb1 = FindForwardBatch(prefill1);
+    ASSERT_NE(fb1, nullptr);
+    EXPECT_EQ(fb1->extend_prefix_lens[0], 0);
+    CompleteBatchForTest(scheduler, prefill1, /*finish_ids=*/{}, /*token=*/51);
+
+    const ExecutionPlan decode1 = scheduler.NextExecutionPlan(DefaultPlanOptions());
+    ASSERT_NE(FindForwardBatch(decode1), nullptr);
+    EXPECT_FALSE(scheduler.CanClearL1Cache());
+    EXPECT_FALSE(scheduler.ClearL1Cache());
+
+    CompleteBatchForTest(scheduler, decode1, /*finish_ids=*/{"req1"}, /*token=*/52);
+    (void)scheduler.NextExecutionPlan(DefaultPlanOptions());
+    EXPECT_LT(scheduler.EmptyLcmBlocks(), scheduler.TotalLcmBlocks());
+    EXPECT_LT(scheduler.HostPoolFreeBlocks(), scheduler.HostPoolTotalBlocks());
+
+    EXPECT_TRUE(scheduler.CanClearL1Cache());
+    EXPECT_TRUE(scheduler.ClearL1Cache());
+    EXPECT_EQ(scheduler.EmptyLcmBlocks(), scheduler.TotalLcmBlocks());
+    EXPECT_EQ(scheduler.HostPoolFreeBlocks(), scheduler.HostPoolTotalBlocks());
+    EXPECT_TRUE(ClearedCacheViolations(scheduler).empty());
+    EXPECT_TRUE(SchedulerInvariantViolations(scheduler).empty());
+
+    // Repeating the prompt after sleep/resume must miss on both Device and Host-primary groups.
+    scheduler.SubmitRequests({Req("req2", prompt, /*max_new=*/1)});
+    const ExecutionPlan prefill2 = scheduler.NextExecutionPlan(DefaultPlanOptions());
+    const ForwardBatch* fb2 = FindForwardBatch(prefill2);
+    ASSERT_NE(fb2, nullptr);
+    ASSERT_EQ(fb2->extend_prefix_lens.size(), 1u);
+    EXPECT_EQ(fb2->extend_prefix_lens[0], 0);
+    EXPECT_EQ(fb2->input_lengths[0], static_cast<std::int32_t>(prompt.size()));
+    CompleteBatchForTest(scheduler, prefill2, /*finish_ids=*/{"req2"}, /*token=*/53);
+    (void)scheduler.NextExecutionPlan(DefaultPlanOptions());
+    EXPECT_TRUE(SchedulerInvariantViolations(scheduler).empty());
+}
+
+TEST(UnifiedHostPoolTest, ClearL1CachePreservesHostPrimaryAndHostL2WhenL2Enabled) {
+    SchedulerConfig cfg = UnifiedHostConfig(/*usable_host_parents=*/8, /*host_packing=*/4, /*disable_l2_cache=*/false);
+    cfg.disable_prefix_cache = false;
+    cfg.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteThrough;
+    cfg.host_store_hold_max_plans = 0;
+    cfg.host_store_hold_max_blocks = 0;
+    Scheduler scheduler{cfg};
+
+    const std::vector<std::int32_t> prompt{20, 21, 22, 23, 24, 25, 26, 27};
+    scheduler.SubmitRequests({Req("req1", prompt, /*max_new=*/1)});
+
+    const ExecutionPlan prefill1 = scheduler.NextExecutionPlan(DefaultPlanOptions());
+    const ForwardBatch* fb1 = FindForwardBatch(prefill1);
+    ASSERT_NE(fb1, nullptr);
+    EXPECT_EQ(fb1->extend_prefix_lens[0], 0);
+    CompleteBatchForTest(scheduler, prefill1, /*finish_ids=*/{"req1"}, /*token=*/61);
+
+    // Publish and drain write-through Host L2 stores.
+    for (int step = 0; step < 4; ++step) {
+        const ExecutionPlan p = scheduler.NextExecutionPlan(DefaultPlanOptions());
+        AckWriteBacksInPlan(scheduler, p);
+    }
+    const CacheCoordinator& coord = SchedulerTestAccess::Coordinator(scheduler);
+    const BlockPool* host_pool = coord.Store().HostPool();
+    ASSERT_NE(host_pool, nullptr);
+    EXPECT_GT(coord.GroupPrefixIndex(kHostGroup).NumEntries(*host_pool), 0);
+    EXPECT_GT(coord.GroupPrefixIndex(kStateGroup).NumEntries(*host_pool), 0);
+    EXPECT_GT(coord.GroupPrefixIndex(kDeviceFullGroup).NumEntries(*host_pool), 0);
+    EXPECT_LT(scheduler.EmptyLcmBlocks(), scheduler.TotalLcmBlocks());
+
+    // With Host L2 enabled, unified Host pages survive L1 sleep: ClearL1Cache
+    // clears Device entries while preserving Host-primary and Host L2 entries.
+    EXPECT_TRUE(scheduler.CanClearL1Cache());
+    EXPECT_TRUE(scheduler.ClearL1Cache());
+    EXPECT_EQ(scheduler.EmptyLcmBlocks(), scheduler.TotalLcmBlocks());
+    EXPECT_GT(coord.GroupPrefixIndex(kHostGroup).NumEntries(*host_pool), 0);
+    EXPECT_GT(coord.GroupPrefixIndex(kStateGroup).NumEntries(*host_pool), 0);
+    EXPECT_GT(coord.GroupPrefixIndex(kDeviceFullGroup).NumEntries(*host_pool), 0);
+    EXPECT_TRUE(SchedulerInvariantViolations(scheduler).empty());
+
+    // Submitting an extension of the prompt hits the preserved Host-primary +
+    // Host L2 prefix (including the State checkpoint at token 8).
+    const std::vector<std::int32_t> extended_prompt{20, 21, 22, 23, 24, 25, 26, 27, 28, 29};
+    scheduler.SubmitRequests({Req("req2", extended_prompt, /*max_new=*/1)});
+    bool saw_extend = false;
+    bool finished_req2 = false;
+    std::int32_t hit_prefix_len = 0;
+    const auto ack_cache_ops = [&](const ExecutionPlan& p) {
+        AckWriteBacksInPlan(scheduler, p);
+        ExecutionEvent ack;
+        bool any_ack = false;
+        for (const auto& op : p.Operations()) {
+            if (const auto* cache_op = std::get_if<CacheOperation>(&op)) {
+                if (const auto* lb = std::get_if<LoadBackBatch>(cache_op)) {
+                    for (const std::uint32_t id : lb->op_ids) {
+                        ack.With(cache::LoadBackDone{.op_id = id});
+                        any_ack = true;
+                    }
+                }
+            }
+        }
+        if (p.state_commit_fence.has_value()) {
+            ack.With(cache::StateCommitDone{.op_id = *p.state_commit_fence});
+            any_ack = true;
+        }
+        if (any_ack) {
+            scheduler.Advance(std::move(ack));
+        }
+    };
+    for (int step = 0; step < 8 && !finished_req2; ++step) {
+        const ExecutionPlan p = scheduler.NextExecutionPlan(DefaultPlanOptions());
+        ack_cache_ops(p);
+        if (const ForwardBatch* fb2 = FindForwardBatch(p)) {
+            if (!saw_extend) {
+                saw_extend = true;
+                ASSERT_EQ(fb2->extend_prefix_lens.size(), 1u);
+                hit_prefix_len = fb2->extend_prefix_lens[0];
+            }
+            const bool intermediate = !fb2->extend_prefix_lens.empty() &&
+                                      fb2->input_lengths[0] + fb2->extend_prefix_lens[0] < fb2->prefill_lengths[0];
+            if (intermediate) {
+                scheduler.Advance(ExecutionEvent{}.With(forward::ExtendResult{.request_id = "req2", .tokens = {}}));
+            } else {
+                CompleteBatchForTest(scheduler, p, /*finish_ids=*/{"req2"}, /*token=*/62);
+                finished_req2 = true;
+            }
+        }
+    }
+    EXPECT_TRUE(saw_extend);
+    EXPECT_TRUE(finished_req2);
+    EXPECT_EQ(hit_prefix_len, static_cast<std::int32_t>(prompt.size()));
+
+    for (int step = 0; step < 4; ++step) {
+        const ExecutionPlan p = scheduler.NextExecutionPlan(DefaultPlanOptions());
+        ack_cache_ops(p);
+    }
+    EXPECT_TRUE(scheduler.ClearCache());
+    EXPECT_TRUE(ClearedCacheViolations(scheduler).empty());
+}
+
 }  // namespace
 }  // namespace tokenspeed::test

@@ -21,6 +21,7 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -61,6 +62,14 @@ inline std::int64_t ParentsNeededForBuckets(std::span<const std::int64_t> blocks
             "bucket count must divide the parent packing and dense demand must be non-negative");
     // Every eviction candidate asks again; one slot per parent or bucket, the
     // common geometry, skips the integer divisions.
+    if (buckets == 1) [[likely]] {
+        _assert(blocks_by_bucket[0] >= 0 && holes_by_bucket[0] >= 0, "bucket demand and holes must be non-negative");
+        const std::int64_t total_short = blocks_by_bucket[0] + any_bucket_blocks - holes_by_bucket[0];
+        if (total_short <= 0) {
+            return 0;
+        }
+        return packing == 1 ? total_short : CeilDiv(total_short, packing);
+    }
     const auto parents_for = [](std::int64_t blocks, std::int64_t slots_per_parent) {
         return slots_per_parent == 1 ? blocks : CeilDiv(blocks, slots_per_parent);
     };
@@ -153,7 +162,8 @@ public:
                           std::pmr::new_delete_resource()},
           num_lcm_blocks_{num_lcm_blocks},
           lcm_blocks_(checkedLcmBlockCount(num_lcm_blocks)),
-          group_availability_(slots_per_group.size() + (tails_ ? 1 : 0)) {
+          group_availability_(slots_per_group.size() + (tails_ ? 1 : 0)),
+          num_groups_{group_availability_.size()} {
         if (tails_) slots_per_group.push_back(tails_->Config().tail_slots_per_parent);
         for (std::size_t group_id = 0; group_id < slots_per_group.size(); ++group_id) {
             const auto packing = slots_per_group[group_id];
@@ -372,6 +382,55 @@ public:
         return location.slot_index >= 0 && location.slot_index < lcm_block.slots &&
                lcm_block.SlotOccupied(static_cast<std::size_t>(location.slot_index));
     }
+    // Visits every occupied LCM parent once as (lcm_block_id, group_id, occupied_count).
+    template <class Visit>
+    void ForEachOccupiedParent(Visit&& visit) const {
+        const LcmBlock* const blocks = lcm_blocks_.data();
+        const std::int32_t count = num_lcm_blocks_;
+        for (std::int32_t i = 0; i < count; ++i) {
+            const std::uint32_t occupied = blocks[i].occupied_count;
+            if (occupied == 0) {
+                continue;
+            }
+            _assert(blocks[i].bound_group.has_value(), "occupied LCM parent has a bound group");
+            visit(i + 1, *blocks[i].bound_group, static_cast<std::int32_t>(occupied));
+        }
+    }
+    // Visits occupied slot indices in `lcm_block_id` in ascending order,
+    // stopping early if `visit(slot_index)` returns false.
+    template <class Visit>
+    void ForEachOccupiedSlot(std::int32_t lcm_block_id, Visit&& visit) const {
+        const LcmBlock& parent = lcmBlock(lcm_block_id);
+        if (parent.occupied_count == 0) {
+            return;
+        }
+        if (parent.slots <= kInlineOccupancySlots) {
+            std::uint64_t bits = parent.occupancy;
+            while (bits != 0) {
+                const auto slot = static_cast<std::int32_t>(std::countr_zero(bits));
+                if (!visit(slot)) {
+                    return;
+                }
+                bits &= bits - 1;
+            }
+            return;
+        }
+        const std::size_t num_words = static_cast<std::size_t>(parent.slots / kInlineOccupancySlots +
+                                                               (parent.slots % kInlineOccupancySlots != 0 ? 1 : 0));
+        const std::uint64_t* const words = parent.wide_occupancy.get();
+        _assert(words != nullptr, "wide LCM parent missing occupancy words");
+        for (std::size_t w = 0; w < num_words; ++w) {
+            std::uint64_t bits = words[w];
+            const std::int32_t base = static_cast<std::int32_t>(w * kInlineOccupancySlots);
+            while (bits != 0) {
+                const auto slot = base + static_cast<std::int32_t>(std::countr_zero(bits));
+                if (!visit(slot)) {
+                    return;
+                }
+                bits &= bits - 1;
+            }
+        }
+    }
     std::int64_t NumOccupiedSlots() const noexcept {
         std::int64_t count = 0;
         for (const LcmBlock& block : lcm_blocks_) {
@@ -398,14 +457,13 @@ public:
     // A hint for a later Release(location): prefetches its LCM parent's
     // record, found by its ID alone. Parent records live as long as the pool.
     void PrefetchRelease(CacheBlockLocation location) const noexcept {
-        if (location.lcm_block_id > 0 && static_cast<std::size_t>(location.lcm_block_id) <= lcm_blocks_.size())
-            [[likely]] {
+        if (location.lcm_block_id > 0 && location.lcm_block_id <= num_lcm_blocks_) [[likely]] {
             PrefetchObject(lcm_blocks_[static_cast<std::size_t>(location.lcm_block_id - 1)]);
         }
     }
 
     void Release(CacheBlockLocation location) noexcept {
-        FatalCheck(location.lcm_block_id > 0 && static_cast<std::size_t>(location.lcm_block_id) <= lcm_blocks_.size(),
+        FatalCheck(location.lcm_block_id > 0 && location.lcm_block_id <= num_lcm_blocks_,
                    "CacheBlock location has invalid LCM block id");
         LcmBlock& parent = lcm_blocks_[static_cast<std::size_t>(location.lcm_block_id - 1)];
         FatalCheck(location.slot_index >= 0 && location.slot_index < parent.slots,
@@ -492,11 +550,11 @@ private:
     };
 
     const GroupAvailability& placement(std::uint32_t group_id) const noexcept {
-        FatalCheck(group_id < group_availability_.size(), "group id has no placement in this pool");
+        FatalCheck(group_id < num_groups_, "group id has no placement in this pool");
         return group_availability_[group_id];
     }
     GroupAvailability& placement(std::uint32_t group_id) noexcept {
-        FatalCheck(group_id < group_availability_.size(), "group id has no placement in this pool");
+        FatalCheck(group_id < num_groups_, "group id has no placement in this pool");
         return group_availability_[group_id];
     }
 
@@ -708,8 +766,7 @@ private:
     }
 
     const LcmBlock& lcmBlock(std::int32_t lcm_block_id) const {
-        _assert(lcm_block_id > 0 && static_cast<std::size_t>(lcm_block_id) <= lcm_blocks_.size(),
-                "LCM block id out of range");
+        _assert(lcm_block_id > 0 && lcm_block_id <= num_lcm_blocks_, "LCM block id out of range");
         return lcm_blocks_[static_cast<std::size_t>(lcm_block_id - 1)];
     }
 
@@ -846,6 +903,7 @@ private:
     // Dense group IDs and immutable packing are configured at construction.
     // Bucket geometry is fixed by registration before the first allocation.
     std::vector<GroupAvailability> group_availability_;
+    const std::size_t num_groups_;
     // Empty parents reserved for retraction snapshots on a unified HostPool.
     std::int32_t retraction_parent_reserve_{0};
     // Words of a wide parent's occupancy bits; 0 when every packing fits inline.

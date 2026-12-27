@@ -851,19 +851,24 @@ protected:
                                 std::span<const BlockPlacementDemand> block_demands,
                                 const AdmissionCandidateConstraints& constraints,
                                 DeviceEvictionSelection& selection) const {
-        selection.set_member_by_location.reserve(candidates.size());
+        _assert(!evicts_segments_, "parent-fit shortcut only runs without segment eviction");
+        const bool has_reclaims = !constraints.request_reclaim_locations.empty();
+        selection.eviction.victims.reserve(candidates.size());
         std::size_t next = 0;
         const bool fits = selection.eviction_plan.SelectUntilFits(block_demands, [&] {
             if (next == candidates.size()) {
                 return false;
             }
             const VictimCandidate& candidate = candidates[next++];
-            std::optional<ExpandedVictimSet> expanded =
-                expandVictimSet(candidate, /*candidates_ran_out=*/false, constraints, selection);
-            _assert(expanded.has_value(), "a candidate without segments leaves alone");
-            // Whether a reclaim left only matters to retrying passed-over
-            // segments.
-            takeVictimSet(std::move(*expanded), candidate.location, selection);
+            const bool is_request_reclaim =
+                has_reclaims && constraints.request_reclaim_locations.contains(candidate.location);
+            VictimSet& set = selection.eviction.victims.emplace_back(selection.member_resource);
+            set.members.reserve(1);
+            set.members.push_back(VictimSet::Member{.group_id = candidate.group_id,
+                                                    .location = candidate.location,
+                                                    .in_stranded_suffix = false,
+                                                    .is_request_reclaim = is_request_reclaim});
+            selection.eviction_plan.Remove(candidate.group_id, candidate.location);
             return true;
         });
         _assert(fits && next == candidates.size(), "the demand first fits after the last candidate through the fit");

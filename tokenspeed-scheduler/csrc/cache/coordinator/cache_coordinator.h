@@ -770,7 +770,10 @@ private:
     // inside: the restored request writes and later republishes those blocks,
     // so they are copied, never claimed. Every slot below is immutable.
     bool writableImageSlot(std::size_t group_index, const ImageTable& shape, std::int32_t slot_index) const;
+    bool clearsHostPrimaryOnL1Clear() const noexcept;
     bool deviceCacheIsClearable() const;
+    bool hostPrimaryCacheIsClearable() const;
+    bool clearDeviceCache(bool include_host_primary);
     // Admit's copy_in_blocks: every slot's block for an owner copying in past
     // its tail, none otherwise.
     void validateCopyInBlocks(const RequestProgress& progress,

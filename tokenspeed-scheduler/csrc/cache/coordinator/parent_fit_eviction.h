@@ -101,7 +101,8 @@ inline ParentFitOutcome PlanParentFitEviction(
 
     ShadowOccupancy shadow{pool, groups, allow_reserved_parents};
     ParentFitEviction result;
-    if (shadow.Fits(block_demands)) {
+    std::int64_t shortfall = shadow.ParentShortfall(block_demands);
+    if (shortfall == 0) {
         return {.status = ParentFitStatus::kFit, .eviction = std::move(result)};
     }
 
@@ -156,9 +157,11 @@ inline ParentFitOutcome PlanParentFitEviction(
     std::vector<std::int64_t> pair_scratch;
     const auto short_of_holes = [&](std::uint32_t group_id) {
         const std::span<const std::int64_t> holes = shadow.HolesByBucket(group_id);
-        pair_scratch.assign(holes.size(), 0);
-        return ParentsNeededForBucketsAndPairs(block_demands[group_id], holes, pool.Packing(group_id), pair_scratch) >
-               0;
+        const BlockPlacementDemand& demand = block_demands[group_id];
+        if (demand.same_bucket_pairs != 0) {
+            pair_scratch.assign(holes.size(), 0);
+        }
+        return ParentsNeededForBucketsAndPairs(demand, holes, pool.Packing(group_id), pair_scratch) > 0;
     };
 
     // Packing == 1 parents never hold partial holes: every evictable entry of
@@ -238,7 +241,10 @@ inline ParentFitOutcome PlanParentFitEviction(
     std::vector<std::uint32_t> active_hole_groups;
     active_hole_groups.reserve(groups.size());
 
-    while (!shadow.Fits(block_demands)) {
+    // Without HostTails, every shadow.Remove lowers ParentShortfall by at most
+    // 1, so re-asking before `shortfall` removals cannot observe a fit.
+    std::int64_t removals_since_check = 0;
+    while (shortfall > 0) {
         std::optional<std::uint64_t> min_epoch;
         const auto consider_epoch = [&](std::optional<std::uint64_t> epoch) {
             if (epoch && (!min_epoch || *epoch < *min_epoch)) {
@@ -321,6 +327,7 @@ inline ParentFitOutcome PlanParentFitEviction(
                 for (const CacheEvictionCandidates::Candidate& child : best_parent_children) {
                     if (selected_locations.insert(child.location)) {
                         shadow.Remove(child.group_id, child.location);
+                        ++removals_since_check;
                         const std::size_t first_member = result.members.size();
                         result.members.emplace_back(child.group_id, child.location);
                         result.entries.push_back({.trigger = child, .first_member = first_member, .num_members = 1});
@@ -339,6 +346,7 @@ inline ParentFitOutcome PlanParentFitEviction(
                 const bool inserted = selected_locations.insert(trigger.location);
                 _assert(inserted, "state or reclaim candidate was not already selected");
                 shadow.Remove(trigger.group_id, trigger.location);
+                ++removals_since_check;
                 result.members.emplace_back(trigger.group_id, trigger.location);
                 if (expand_state_siblings && store.GroupIsState(trigger.group_id)) {
                     const auto key = groups[trigger.group_id].Index().KeyOf(pool, trigger.location);
@@ -351,6 +359,7 @@ inline ParentFitOutcome PlanParentFitEviction(
                             !request_reclaim_locations.contains(sibling->location) &&
                             selected_locations.insert(sibling->location)) {
                             shadow.Remove(groups[i].Id(), sibling->location);
+                            ++removals_since_check;
                             result.members.emplace_back(groups[i].Id(), sibling->location);
                         }
                     });
@@ -366,6 +375,7 @@ inline ParentFitOutcome PlanParentFitEviction(
                 const bool inserted = selected_locations.insert(trigger.location);
                 _assert(inserted, "hole candidate was not already selected");
                 shadow.Remove(trigger.group_id, trigger.location);
+                ++removals_since_check;
                 const std::size_t first_member = result.members.size();
                 result.members.emplace_back(trigger.group_id, trigger.location);
                 result.entries.push_back({.trigger = trigger, .first_member = first_member, .num_members = 1});
@@ -374,6 +384,10 @@ inline ParentFitOutcome PlanParentFitEviction(
             }
             case Winner::kNone:
                 break;
+        }
+        if (removals_since_check >= shortfall) {
+            shortfall = shadow.ParentShortfall(block_demands);
+            removals_since_check = 0;
         }
     }
     _assert(shadow.Fits(block_demands), "parent-fit selection must satisfy the demand");

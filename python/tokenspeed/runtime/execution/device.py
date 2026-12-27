@@ -2390,9 +2390,9 @@ def _compute_retraction_parent_reserve(
     """Compute HostPool parents reserved strictly for retraction snapshots."""
     if (
         host_cache_executor is None
-        or not host_cache_executor.unified_snapshot_storage
+        or not getattr(host_cache_executor, "unified_snapshot_storage", False)
         or snapshot_pool.disabled
-        or host_cache_executor.host_storage is None
+        or getattr(host_cache_executor, "host_storage", None) is None
     ):
         return 0
     layout = getattr(host_cache_executor, "layout", None)
