@@ -1939,8 +1939,8 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         160: (128, 64, 64, 2, 2, 5, 4, 1, 32),
     },
     # qkvfab. 33-48 rows (8 requests of six verify rows) take one 48-row tile
-    # (32 rows and a 16-row tail), 65-96 rows a 96-row tile: 21.0 against 22.6
-    # us at 48 rows and 26.3 against 28.9 us at 96 (MI355X, cold weights).
+    # (32 rows and a 16-row tail) and 65-96 rows one 96-row tile, so each
+    # streams the weight once.
     (6288, 7168): {
         4: (16, 32, 256, 2, 2, 3, 1, 1),
         8: (16, 32, 256, 2, 2, 3, 1, 1),
@@ -1963,8 +1963,7 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         192: (128, 32, 64, 2, 2, 4, 4, 8, 64),
         288: (128, 64, 64, 2, 2, 4, 4, 1, 32),
     },
-    # shared_dn; the released K3.1 DSpark drafter's o_proj at TP8 (4.8 against
-    # 5.2 us at 48 rows).
+    # shared_dn; also the released K3.1 DSpark drafter's o_proj at TP8.
     (7168, 768): {
         4: (16, 32, 256, 2, 2, 3, 1, 1),
         8: (16, 16, 256, 1, 4, 3, 1, 8),
@@ -2028,9 +2027,8 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         16: (16, 32, 256, 1, 4, 3, 1, 1),
         32: (32, 32, 256, 2, 2, 3, 1, 1),
     },
-    # lat_dn; the released DSpark drafter's MLP gate/up: 11.0 against 12.0 us
-    # (hipBLASLt 12.7) at its 7-row block, 13.0 against 18.2 at 48 rows and
-    # 14.3 against 19.6 at 64.
+    # lat_dn; also the released DSpark drafter's MLP gate/up, from its 7-row
+    # block at one request up to 64 rows.
     (3584, 7168): {
         8: (16, 64, 128, 1, 4, 6, 4, 1),
         16: (16, 32, 256, 1, 4, 3, 2, 1),
@@ -2052,13 +2050,9 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         256: (32, 32, 64, 2, 2, 2, 1, 1),
     },
     # K3.1 TP8 MLA input projection [q_a | kv_a | gate | wk | weights_proj],
-    # which hipBLASLt ran before: 11.4 against 13.0 us at 8 rows, 12.3 against
-    # 17.6 at 32, 13.6 against 21.8 at 48, 14.7 against 22.6 at 64, 17.1
-    # against 26.2 at 96, 20.2 against 23.3 at 128, 21.6 against 25.7 at 144
-    # and 25.3 against 27.6 at 192 (MI355X, cold weights). 129-160 rows take
-    # one 160-row tile (128 rows and a 32-row tail), which beats the 192
-    # bucket's two 96-row tiles at 145-156 rows (21.6-22.3 against 22.8-23.1
-    # us) and ties at 160; those copy the weight non-temporally
+    # which hipBLASLt ran before. 129-160 rows take one 160-row tile (128 rows
+    # and a 32-row tail), which beats two 96-row tiles there; 161-192 rows
+    # take the two 96-row tiles, which copy the weight non-temporally
     # (_DECODE_NT_ROW_TILE_BUCKETS).
     (3808, 7168): {
         8: (16, 64, 64, 1, 4, 8, 4, 1),
@@ -2081,17 +2075,15 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         256: (64, 128, 64, 4, 2, 4, 4, 8),
         288: (128, 128, 64, 1, 8, 4, 7, 1, 16),
     },
-    # The released K3.1 DSpark (GQA) drafter at TP8 (48-row block of 8
-    # requests, up to 288 rows at 48 requests; MI355X, cold weights): the MLP
-    # down projection (7.9 against hipBLASLt's 11.4 us at 48 rows),
+    # The released K3.1 DSpark (GQA) drafter at TP8 (48-row blocks at 8
+    # requests, up to 288 rows at 48): the MLP down projection,
     (7168, 1792): {
         8: (16, 32, 256, 1, 4, 3, 1, 1),
         16: (16, 32, 256, 1, 4, 3, 1, 1),
         32: (32, 32, 256, 2, 2, 3, 1, 1),
         48: (64, 32, 128, 4, 1, 4, 1, 8),
     },
-    # the context projection of five target taps (18.0 against 22.0 us at 48
-    # rows, 39.6 against 42.9 at 288),
+    # the context projection of five target taps,
     (896, 35840): {
         8: (16, 32, 512, 1, 4, 3, 7, 8),
         16: (16, 32, 512, 1, 4, 3, 7, 8),
@@ -2099,8 +2091,7 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         48: (64, 64, 64, 4, 2, 5, 16, 8),
         288: (64, 128, 64, 2, 2, 4, 7, 8),
     },
-    # one layer's q|k|v (6.8 against 8.2 us at 48 rows, 12.7 against
-    # hipBLASLt's 15.3 at 256 and 15.1 against 20.8 at 288),
+    # one layer's q|k|v,
     (1024, 7168): {
         8: (16, 32, 256, 1, 4, 4, 7, 1),
         16: (16, 16, 256, 1, 4, 4, 7, 1),
@@ -2110,8 +2101,7 @@ _DECODE_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, ...]]] = {
         256: (64, 64, 64, 2, 4, 8, 4, 1),
         288: (64, 64, 64, 4, 1, 4, 4, 8),
     },
-    # and every layer's k|v rows stacked for the context write (8.8 against
-    # 9.3 us at 48 rows, 17.4 against hipBLASLt's 21.3 at 288).
+    # and every layer's k|v rows stacked for the context write.
     (1280, 7168): {
         8: (16, 16, 256, 1, 4, 3, 7, 1),
         16: (16, 16, 256, 1, 4, 3, 7, 1),
@@ -2238,8 +2228,8 @@ _DECODE_FIRST_M: dict[tuple[int, int], int] = {(13312, 2560): 193}
 # (N, K) -> M buckets of several row tiles that still copy the weight
 # non-temporally (see _decode_weight_nt), where that measured faster than
 # cached copies on MI350X. Kimi K3 shared down at 72 and 96 rows of 64-row
-# tiles: 11.2 against 12.3-12.7 us. The K3.1 MLA input projection at 161-192
-# rows of 96-row tiles (MI355X).
+# tiles: 11.2 against 12.3-12.7 us.
+# The K3.1 MLA input projection at 161-192 rows of two 96-row tiles.
 _DECODE_NT_ROW_TILE_BUCKETS: dict[tuple[int, int], frozenset[int]] = {
     (7168, 768): frozenset({128}),
     (3808, 7168): frozenset({192}),
