@@ -33,7 +33,9 @@ import torch
 from tokenspeed_kernel.numerics.torch.quantization import quantize_fp8_ue8m0_groups
 from tokenspeed_kernel.ops.attention.dsv41 import rope_quantize_fp8_grouped
 from tokenspeed_kernel.ops.gemm import (
+    GROUPED_FP8_OUTPUT_PROJECTION_MAX_TOKENS,
     fp8_projection,
+    grouped_fp8_output_projection_eligible,
     grouped_fp8_output_projection_eligible_rows,
     grouped_fp8_projection,
     grouped_fp8_projection_quantize_fp8,
@@ -474,8 +476,11 @@ def test_fused_grouped_output_projection_matches_separate(tokens):
     """Verify fused V4.1 output projection matches separate wo_a and wo_b."""
     if not has_v41f_wv_o_proj():
         pytest.skip("requires deep_gemm._C.experimental.v41f_wv_o_proj")
-    assert grouped_fp8_output_projection_eligible_rows(tokens) == (0 < tokens <= 2048)
-    assert not grouped_fp8_output_projection_eligible_rows(2049)
+    max_rows = GROUPED_FP8_OUTPUT_PROJECTION_MAX_TOKENS
+    assert grouped_fp8_output_projection_eligible_rows(tokens) == (
+        0 < tokens <= max_rows
+    )
+    assert not grouped_fp8_output_projection_eligible_rows(max_rows + 1)
 
     input_dim, hidden = HEADS_PER_GROUP * 512, 5120
     wo_a, wo_a_raw = _weights(GROUPS, OUTPUT_DIM, input_dim)
@@ -491,20 +496,92 @@ def test_fused_grouped_output_projection_matches_separate(tokens):
         codes, scales, grouped, wo_a_scales
     )
     expected = fp8_projection(inter_codes, inter_scales, wo_b, wo_b_scales, None)
-    actual = plan.kernel(codes, scales, grouped, wo_a_scales, wo_b, wo_b_scales)
+    # rope_quantize_fp8_grouped returns a transposed view; materialize
+    # contiguous [tokens, groups, width] codes to match _project_fp8.
+    fused_codes = codes.contiguous()
+    if tokens > 0:
+        assert grouped_fp8_output_projection_eligible(fused_codes, scales)
+    actual = plan.kernel(fused_codes, scales, grouped, wo_a_scales, wo_b, wo_b_scales)
     assert actual.shape == (tokens, hidden)
     assert actual.dtype == torch.bfloat16
-    torch.testing.assert_close(actual, expected, rtol=1e-2, atol=2e-2)
+    if tokens > 0:
+        # Both paths compute the same quantized reduction; different FP32
+        # accumulation orders can flip occasional intermediate FP8 roundings.
+        diff_norm = (actual.float() - expected.float()).norm()
+        ref_norm = expected.float().norm()
+        assert diff_norm <= 0.003 * ref_norm + 1e-5
 
     if tokens == 1152:
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            graphed = plan.kernel(
-                codes, scales, grouped, wo_a_scales, wo_b, wo_b_scales
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            warmed = plan.kernel(
+                fused_codes, scales, grouped, wo_a_scales, wo_b, wo_b_scales
             )
-        graphed.zero_()
-        graph.replay()
+        stream.synchronize()
+        torch.testing.assert_close(warmed, actual, rtol=0, atol=0)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.stream(stream):
+            with torch.cuda.graph(graph, stream=stream):
+                graphed = plan.kernel(
+                    fused_codes, scales, grouped, wo_a_scales, wo_b, wo_b_scales
+                )
+            graphed.zero_()
+            graph.replay()
+        stream.synchronize()
         torch.testing.assert_close(graphed, actual, rtol=0, atol=0)
+
+
+@requires_fp8_projection
+def test_fused_grouped_output_projection_layout_and_capture_guards():
+    """Verify layout validation and uncaptured-stream capture guard raise."""
+    if not has_v41f_wv_o_proj():
+        pytest.skip("requires deep_gemm._C.experimental.v41f_wv_o_proj")
+    input_dim, hidden = HEADS_PER_GROUP * 512, 5120
+    wo_a, wo_a_raw = _weights(GROUPS, OUTPUT_DIM, input_dim)
+    wo_a_scales = prepare_grouped_fp8_projection(wo_a, wo_a_raw, GROUPS)
+    grouped = wo_a.view(GROUPS, OUTPUT_DIM, input_dim)
+    wo_b, wo_b_raw = _weights(1, hidden, GROUPS * OUTPUT_DIM)
+    wo_b_scales = prepare_fp8_projection(wo_b, wo_b_raw)
+    plan = plan_grouped_fp8_output_projection(grouped, wo_b)
+
+    # Non-contiguous [tokens, groups, width] input must raise ValueError.
+    values, positions, cache = _inputs(8)
+    noncontig_codes, scales = rope_quantize_fp8_grouped(
+        values, positions, cache, GROUPS
+    )
+    assert not noncontig_codes.is_contiguous()
+    assert not grouped_fp8_output_projection_eligible(noncontig_codes, scales)
+    with pytest.raises(ValueError, match="contiguous"):
+        plan.kernel(noncontig_codes, scales, grouped, wo_a_scales, wo_b, wo_b_scales)
+
+    # Row counts above GROUPED_FP8_OUTPUT_PROJECTION_MAX_TOKENS must raise.
+    over = GROUPED_FP8_OUTPUT_PROJECTION_MAX_TOKENS + 4
+    over_codes = torch.zeros(
+        (over, GROUPS, input_dim), dtype=torch.float8_e4m3fn, device="cuda"
+    )
+    words = input_dim // 128
+    over_storage = torch.full(
+        (GROUPS * words * over,), 0x7F7F7F7F, dtype=torch.int32, device="cuda"
+    )
+    over_scales = over_storage.as_strided(
+        (over, GROUPS, words), (1, words * over, over)
+    )
+    assert not grouped_fp8_output_projection_eligible(over_codes, over_scales)
+    with pytest.raises(ValueError, match="contiguous"):
+        plan.kernel(over_codes, over_scales, grouped, wo_a_scales, wo_b, wo_b_scales)
+
+    # Capturing an unwarmed bucket on a fresh stream must raise RuntimeError.
+    fresh_stream = torch.cuda.Stream()
+    fresh_stream.wait_stream(torch.cuda.current_stream())
+    contig_codes = noncontig_codes.contiguous()
+    graph = torch.cuda.CUDAGraph()
+    with pytest.raises(RuntimeError, match="uncaptured launch"):
+        with torch.cuda.stream(fresh_stream):
+            with torch.cuda.graph(graph, stream=fresh_stream):
+                plan.kernel(
+                    contig_codes, scales, grouped, wo_a_scales, wo_b, wo_b_scales
+                )
 
 
 @requires_fp8_projection

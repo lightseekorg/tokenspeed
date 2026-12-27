@@ -113,6 +113,8 @@ __all__ = [
     "swiglu_mm_fp8_blockscale",
     "plan_fp8_projection",
     "plan_grouped_fp8_output_projection",
+    "GROUPED_FP8_OUTPUT_PROJECTION_MAX_TOKENS",
+    "grouped_fp8_output_projection_eligible",
     "grouped_fp8_output_projection_eligible_rows",
     "warmup_grouped_fp8_output_projection",
     "fp8_projection",
@@ -2535,11 +2537,44 @@ def warmup_fp8_projections(
     torch.cuda.synchronize(device)
 
 
-# The fused Blackwell output projection compiles per 256-token M bucket and
-# outperforms separate wo_a + wo_b across every row count up to 2,048.
+GROUPED_FP8_OUTPUT_PROJECTION_MAX_TOKENS = 2048
+
+
+# The fused Blackwell output projection compiles per 256-token M bucket and is
+# dispatched for row counts up to GROUPED_FP8_OUTPUT_PROJECTION_MAX_TOKENS.
 def grouped_fp8_output_projection_eligible_rows(num_tokens: int) -> bool:
     """Returns whether ``num_tokens`` uses the fused output projection."""
-    return 0 < num_tokens <= 2048
+    return 0 < num_tokens <= GROUPED_FP8_OUTPUT_PROJECTION_MAX_TOKENS
+
+
+def grouped_fp8_output_projection_eligible(
+    codes: torch.Tensor, scales: torch.Tensor
+) -> bool:
+    """Returns whether ``codes`` and ``scales`` satisfy the fused layout."""
+    if (
+        codes.ndim != 3
+        or codes.dtype != _fp8_dtype
+        or not codes.is_contiguous()
+        or not grouped_fp8_output_projection_eligible_rows(codes.shape[0])
+    ):
+        return False
+    tokens, groups, width = codes.shape
+    if width % 128 != 0:
+        return False
+    words = width // 128
+    if (
+        scales.ndim != 3
+        or scales.dtype != torch.int32
+        or scales.shape != (tokens, groups, words)
+    ):
+        return False
+    aligned = (tokens + 3) // 4 * 4
+    return (
+        (scales.stride(0) == 1 or tokens == 1)
+        and scales.stride(2) >= aligned
+        and scales.stride(2) % 4 == 0
+        and scales.stride(1) == scales.stride(2) * words
+    )
 
 
 def warmup_grouped_fp8_output_projection(
@@ -2571,7 +2606,7 @@ def warmup_grouped_fp8_output_projection(
     )
     groups, _rank, input_dim = grouped_weight.shape
     device = grouped_weight.device
-    upper = min(max_tokens, 2048)
+    upper = min(max_tokens, GROUPED_FP8_OUTPUT_PROJECTION_MAX_TOKENS)
     bucket_rows = sorted(
         {
             min(m, upper)

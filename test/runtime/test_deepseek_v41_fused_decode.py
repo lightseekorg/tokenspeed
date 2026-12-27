@@ -1112,3 +1112,111 @@ def test_warmup_covers_every_deep_gemm_front_projection(tmp_path, groups):
         timeout=900,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and current_platform().is_blackwell),
+    reason="Blackwell fused V4.1 output projection requires SM10x",
+)
+@torch.inference_mode()
+def test_fused_grouped_output_projection_model_wiring(monkeypatch):
+    """Verify V4.1 attention plans, warms, and dispatches fused wo_a/wo_b."""
+    from tokenspeed_kernel.ops.gemm import (
+        GROUPED_FP8_OUTPUT_PROJECTION_MAX_TOKENS,
+        fp8_projection,
+        grouped_fp8_projection_quantize_fp8,
+    )
+    from tokenspeed_kernel.thirdparty.deepgemm import has_v41f_wv_o_proj
+
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    if not has_v41f_wv_o_proj():
+        pytest.skip("requires deep_gemm._C.experimental.v41f_wv_o_proj")
+
+    def build_full_geometry_attention(seed: int) -> DeepseekV41Attention:
+        torch.manual_seed(seed)
+        config = _supported_config(groups=8, q_rank=128)
+        config.o_lora_rank = 1024
+        config.hidden_size = 5120
+        with torch.device("cuda"):
+            attn = DeepseekV41Attention(
+                config,
+                _mapping(0, 1, 1),
+                1,
+                config.num_hidden_layers,
+                v41_mxfp8_config(_quant()),
+                "layers.1.attn",
+                aux_stream=None,
+            )
+        _initialize(attn)
+        _load_decode_projections(attn, seed=seed)
+        attn.prepare_fused_decode()
+        return attn
+
+    # Non-bitwise numerics plans and dispatches the fused output projection.
+    monkeypatch.setitem(global_server_args_dict, "numerics", "default")
+    attn = build_full_geometry_attention(seed=17)
+    assert attn._fused_output_plan is not None
+    attn.warmup_output_projections(256)
+
+    width = 4096
+    words = width // 128
+    # Exercise a sliced view with scale column stride wider than aligned rows.
+    backing_rows = 64
+    active_rows = 37
+    codes_backing = _random_codes((backing_rows, 8, width), "cuda")
+    scale_backing = torch.full(
+        (8 * words * backing_rows,), 0x7F7F7F7F, dtype=torch.int32, device="cuda"
+    )
+    scales_sliced = scale_backing.as_strided(
+        (active_rows, 8, words), (1, words * backing_rows, backing_rows)
+    )
+    codes_sliced = codes_backing[:active_rows]
+    actual = attn._project_fp8(
+        codes_sliced,
+        scales_sliced,
+        attn.fused_wo_a_weight,
+        attn.fused_wo_a_scales,
+        None,
+    )
+    inter_codes, inter_scales = grouped_fp8_projection_quantize_fp8(
+        codes_sliced,
+        scales_sliced,
+        attn.fused_wo_a_weight,
+        attn.fused_wo_a_scales,
+        plan=attn._wo_a_grouped_fp8_plan,
+    )
+    expected = fp8_projection(
+        inter_codes,
+        inter_scales,
+        attn.wo_b.weight,
+        attn.wo_b_scales,
+        None,
+        plan=attn._wo_b_fp8_plan,
+    )
+    diff_norm = (actual.float() - expected.float()).norm()
+    assert diff_norm <= 0.003 * expected.float().norm() + 1e-5
+
+    # Above GROUPED_FP8_OUTPUT_PROJECTION_MAX_TOKENS, _project_fp8 falls back
+    # to the separate two-kernel path cleanly.
+    over_rows = GROUPED_FP8_OUTPUT_PROJECTION_MAX_TOKENS + 4
+    over_codes = _random_codes((over_rows, 8, width), "cuda")
+    over_storage = torch.full(
+        (8 * words * over_rows,), 0x7F7F7F7F, dtype=torch.int32, device="cuda"
+    )
+    over_scales = over_storage.as_strided(
+        (over_rows, 8, words), (1, words * over_rows, over_rows)
+    )
+    over_out = attn._project_fp8(
+        over_codes,
+        over_scales,
+        attn.fused_wo_a_weight,
+        attn.fused_wo_a_scales,
+        None,
+    )
+    assert over_out.shape == (over_rows, 5120)
+
+    # Bitwise numerics envelope must not plan the fused output projection.
+    monkeypatch.setitem(global_server_args_dict, "numerics", "rl-bitwise")
+    bitwise_attn = build_full_geometry_attention(seed=19)
+    assert bitwise_attn._fused_output_plan is None

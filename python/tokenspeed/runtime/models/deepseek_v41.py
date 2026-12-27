@@ -92,7 +92,7 @@ from tokenspeed_kernel.ops.gemm import (
     fp8_projection,
     grouped_bf16_projection,
     grouped_bf16_projection_quantize_fp8,
-    grouped_fp8_output_projection_eligible_rows,
+    grouped_fp8_output_projection_eligible,
     grouped_fp8_projection,
     grouped_fp8_projection_quantize_fp8,
     grouped_mxfp8_projection_quantize_fp8,
@@ -3664,13 +3664,7 @@ class DeepseekV41Attention(nn.Module):
                 target is None
                 and self._fused_output_plan is not None
                 and weight is self.fused_wo_a_weight
-                and codes.is_contiguous()
-                and scales.dtype == torch.int32
-                and grouped_fp8_output_projection_eligible_rows(codes.shape[0])
-                and (scales.stride(0) == 1 or codes.shape[0] == 1)
-                and scales.stride(2) >= ((codes.shape[0] + 3) // 4 * 4)
-                and scales.stride(2) % 4 == 0
-                and scales.stride(1) == scales.stride(2) * scales.shape[2]
+                and grouped_fp8_output_projection_eligible(codes, scales)
             ):
                 return self._fused_output_plan.kernel(
                     codes,

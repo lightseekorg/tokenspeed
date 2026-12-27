@@ -185,8 +185,8 @@ def _check_fused_output_release() -> None:
             assert torch.equal(tensor.contiguous().view(torch.uint8).cpu(), value)
         for tokens, ref in expected.items():
             torch.testing.assert_close(run_eager(tokens, stream), ref, rtol=0, atol=0)
-        graph_out.zero_()
         with torch.cuda.stream(stream):
+            graph_out.zero_()
             graph.replay()
         stream.synchronize()
         torch.testing.assert_close(graph_out.cpu(), expected[300], rtol=0, atol=0)

@@ -568,9 +568,25 @@ if has_optional_package("deep_gemm"):
                 Contiguous BF16 ``[tokens, 5120]`` hidden states.
             """
             m = x.shape[0]
-            out = torch.empty((m, 5120), dtype=torch.bfloat16, device=x.device)
             if not m:
-                return out
+                if x.ndim != 3 or x.shape[1:] != (8, 4096):
+                    raise ValueError(
+                        "deepgemm_grouped_fp8_output_projection requires "
+                        "[tokens, 8, 4096] codes"
+                    )
+                return torch.empty((0, 5120), dtype=torch.bfloat16, device=x.device)
+            from tokenspeed_kernel.ops.gemm import (
+                grouped_fp8_output_projection_eligible,
+            )
+
+            if x.shape[1:] != (8, 4096) or not grouped_fp8_output_projection_eligible(
+                x, x_scales
+            ):
+                raise ValueError(
+                    "deepgemm_grouped_fp8_output_projection requires contiguous "
+                    "E4M3 [1..2048, 8, 4096] codes and MN-major int32 scales"
+                )
+            out = torch.empty((m, 5120), dtype=torch.bfloat16, device=x.device)
             return v41f_wv_o_proj(
                 x,
                 x_scales,
