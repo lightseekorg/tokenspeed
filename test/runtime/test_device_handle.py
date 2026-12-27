@@ -1902,6 +1902,24 @@ def test_first_expert_load_window_excludes_startup_routes(windowed):
         load = LayerExpertLoad(bank.physical_load[0], bank.load_rows)
         load.record(torch.tensor([[0]]))
         assert bank.physical_load[0, 0].item() == 1
+    # A static draft placement without load counters beside a recording target
+    # must leave the draft untouched while still resetting the target counters.
+    static_draft = expert_location.ExpertLocationMetadata.from_physical_to_logical_map(
+        torch.tensor([[1, 0, 1, 0]]), 2, ep_size=2, ep_rank=0, ep_rank_nodes=(0, 0)
+    )
+    placement.physical_load.fill_(9)
+    static_executor = SimpleNamespace(
+        device_module=_DeviceModule(),
+        execution_stream="execution-stream",
+        draft_model_runner=SimpleNamespace(expert_placement=static_draft),
+    )
+    expert_location.set_global_expert_location_metadata(placement)
+    try:
+        start_expert_load_window(static_executor)
+    finally:
+        expert_location.set_global_expert_location_metadata(None)
+    assert not placement.physical_load.any()
+    assert static_draft.physical_load is None
     # Without load recording there is nothing to reset and nothing is touched.
     start_expert_load_window(SimpleNamespace())
 
