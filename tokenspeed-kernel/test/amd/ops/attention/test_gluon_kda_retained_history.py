@@ -1460,12 +1460,19 @@ def test_retained_gfx950_split_verify_conv_weights_past_int32_offsets(large):
 
 
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 split verify")
-def test_retained_gfx950_split_verify_request_metadata_past_int32_offsets():
+@pytest.mark.parametrize("chunked", [False, True], ids=["split", "chunk"])
+def test_retained_gfx950_split_verify_request_metadata_past_int32_offsets(
+    chunked, monkeypatch
+):
     """The last request's entries in its index vectors lie beyond 2^31
     elements: strides that fit 32 bits times request index 2 (or 3, the
     end of query_start_loc) overflow them."""
     batch, width = 3, 6
-    assert DECODE._kda_split_verify(batch, width, False, 16, True)
+    if chunked:
+        monkeypatch.setattr(DECODE, "_CHUNK_VERIFY_MIN_BATCH", 1)
+        assert DECODE._kda_chunk_verify(batch, width, False, 16, -5.0, True)
+    else:
+        assert DECODE._kda_split_verify(batch, width, False, 16, True)
     inputs = _split_verify_inputs(batch, width, 4)
     index_stride = ((1 << 30) + 16) // 16 * 16
     start_stride = ((1 << 31) // batch + 16) // 16 * 16
