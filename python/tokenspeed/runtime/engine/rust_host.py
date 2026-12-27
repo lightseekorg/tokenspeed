@@ -1232,7 +1232,15 @@ class HostDataPlane:
             )
             if idle_forward:
                 self._device.run_idle_forward(dp_metadata)
-        self._gc_hooks.note_round(forwarded=results is not None or idle_forward)
+        # With attention DP the ranks' batches differ, so ask for any rank's
+        # prefill: every rank must collect in the same round.
+        if dp_metadata is not None:
+            prefilled = not dp_metadata.all_decode_or_idle
+        else:
+            prefilled = planned is not None and planned.forward_op.num_extends() > 0
+        self._gc_hooks.note_round(
+            forwarded=results is not None or idle_forward, prefilled=prefilled
+        )
         if results is None:
             return None
         if self._signal_emitter is not None:

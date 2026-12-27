@@ -895,11 +895,13 @@ round waits on the whole group, each rank's collection stalls every rank. So
 JIT mark: it collects once, freezes the survivors (`gc.freeze`: no later
 collection walks them) and raises the generation-2 threshold far enough that
 CPython does not start full collections by itself. The data plane's
-`GcHooks` runs one on the forward thread every `FULL_COLLECTION_INTERVAL`
-forwarded rounds, a count that is the same on every rank, so the ranks
-collect in the same round and each collection walks only what serving keeps
-alive. An EPD encode rank does the same and counts its vision-tower batches,
-which every rank of its attention-TP group forms alike. The young
+`GcHooks` makes one due every `FULL_COLLECTION_INTERVAL` forwarded rounds and
+runs it on the forward thread in the next round in which any rank prefills, or
+after eight intervals without one. It then overlaps a prefill instead of
+interrupting a decode. The count and the prefill are the same on every rank, so
+the ranks collect in the same round and each collection walks only what serving
+keeps alive. An EPD encode rank does the same and counts its vision-tower
+batches, which every rank of its attention-TP group forms alike. The young
 generations still collect automatically.
 
 Graph capture runs before that mark and collects for its own reason: a

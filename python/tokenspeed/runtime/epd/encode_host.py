@@ -527,7 +527,8 @@ class EncodeDataPlane:
                 failure = self._run_tower(misses)
             self._publish(misses, from_cache=False, failure=failure)
         self._observe("encoded", [])
-        self._gc_hooks.note_round(forwarded=True)
+        # Every batch is part of a prompt's prefill; no decode runs here.
+        self._gc_hooks.note_round(forwarded=True, prefilled=True)
 
     def _run_tower(
         self, misses: list[tuple[int, int, MultimodalDataItem]]

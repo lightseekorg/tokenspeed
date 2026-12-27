@@ -34,10 +34,12 @@ parallel group, so each rank's pause stalls every rank.
 objects into the permanent generation (``gc.freeze``), which no collection
 walks, and raises the generation-2 threshold far enough that CPython does not
 start full collections by itself while the data plane runs its own.
-``GcHooks`` runs one on the forward thread every ``FULL_COLLECTION_INTERVAL``
-forwarded rounds. That count is the same on every rank, so all ranks collect
-in the same round, and each collection walks only the objects serving keeps
-alive. The young generations keep their automatic collections.
+``GcHooks`` makes one due every ``FULL_COLLECTION_INTERVAL`` forwarded rounds
+and runs it on the forward thread in the next round with a prefill, so that it
+does not interrupt a running decode. Both the count and the prefill are the
+same on every rank, so all ranks collect in the same round, and each collection
+walks only the objects serving keeps alive. The young generations keep their
+automatic collections.
 """
 
 from __future__ import annotations
@@ -57,19 +59,23 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-# Forwarded rounds between two full collections: about 15 s of decoding at a
-# 15 ms step; longer on an EPD encode rank, whose vision-tower batches take
+# Forwarded rounds until the next full collection is due: about 15 s of decoding
+# at a 15 ms step; longer on an EPD encode rank, whose vision-tower batches take
 # longer. With the startup objects frozen, one collection walks only what
 # serving keeps alive in Python: each admitted request's sampling parameters,
 # stop criteria and multimodal inputs. Its tokens live in the Rust control
 # plane, so the walk does not grow with the requests' lengths.
 FULL_COLLECTION_INTERVAL = 1024
 
+# Intervals after which a collection runs even without a prefill. What it frees
+# comes mostly from admitted requests, so little piles up while none arrives.
+_MAX_INTERVALS_WITHOUT_PREFILL = 8
+
 # The generation-2 threshold while serving: how many generation-1 collections
 # CPython lets pass before it starts a full collection (10 by default). The
-# interval above resets that count long before it gets here; this bound only
+# hooks' collections reset that count long before it gets here; this bound only
 # matters for a process that keeps allocating without forwarding.
-_SERVING_GEN2_THRESHOLD = 10_000
+_SERVING_GEN2_THRESHOLD = 10_000 * _MAX_INTERVALS_WITHOUT_PREFILL
 
 
 def freeze_startup_heap() -> None:
@@ -124,10 +130,10 @@ def freeze_gc(enable_cudagraph_gc: bool):
 
 
 class GcHooks:
-    """Runs a full garbage collection every N forwarded rounds.
+    """Runs a full garbage collection about every N forwarded rounds.
 
     Self-contained: it depends only on its interval. The data plane calls
-    ``note_round`` on the forward thread with a flag that is the same on
+    ``note_round`` on the forward thread with flags that are the same on
     every rank, so every rank collects in the same round: a language-model
     rank after it launches each round's forward (a real or a DP-idle one, as
     the expert rebalance counts), an EPD encode rank after each vision-tower
@@ -141,12 +147,22 @@ class GcHooks:
                 f"{full_collection_interval:d}"
             )
         self._full_collection_interval = full_collection_interval
-        self._forwarded_rounds = 0
+        self._max_rounds = full_collection_interval * _MAX_INTERVALS_WITHOUT_PREFILL
+        self._rounds_since_collection = 0
 
-    def note_round(self, *, forwarded: bool) -> None:
-        """Count a round that forwarded; collect when the count is due."""
+    def note_round(self, *, forwarded: bool, prefilled: bool) -> None:
+        """Count a round that forwarded; run a due collection behind a prefill.
+
+        Args:
+            forwarded: Whether any rank forwarded a batch this round.
+            prefilled: Whether any rank's batch had a prefill row. The
+                collection then overlaps the prefill on the device; it delays
+                that request's first token by at most its own length.
+        """
         if not forwarded:
             return
-        self._forwarded_rounds += 1
-        if self._forwarded_rounds % self._full_collection_interval == 0:
+        self._rounds_since_collection += 1
+        due = self._full_collection_interval if prefilled else self._max_rounds
+        if self._rounds_since_collection >= due:
             gc.collect()
+            self._rounds_since_collection = 0
