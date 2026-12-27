@@ -3229,7 +3229,14 @@ def load_fused_indexer_projection(
         )
         if is_fp8_weight or "weight_scale_inv" in name:
             entry = pending_fp8_wk.setdefault(module_name, {})
-            entry["weight" if is_fp8_weight else "scale"] = loaded_weight
+            # The stream owns ``loaded_weight`` only until the next tensor is
+            # requested: the half of the pair that waits is kept as a copy.
+            paired = ("scale" if is_fp8_weight else "weight") in entry
+            entry["weight" if is_fp8_weight else "scale"] = (
+                loaded_weight
+                if paired and weight_block_size is not None
+                else loaded_weight.clone()
+            )
             if len(entry) < 2 or weight_block_size is None:
                 return
             del pending_fp8_wk[module_name]

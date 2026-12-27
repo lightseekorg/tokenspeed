@@ -558,7 +558,12 @@ def preprocess_fp8_pb_wo_weights(
             yield name, weight
         else:  # dequant: pair the FP8 weight with its scale sidecar
             entry = pending.setdefault(module, {})
-            entry["scale" if is_scale else "weight"] = weight
+            # The stream owns ``weight`` only until the next tensor is
+            # requested: the half of a pair that waits is kept as a copy.
+            paired = ("weight" if is_scale else "scale") in entry
+            entry["scale" if is_scale else "weight"] = (
+                weight if paired else weight.clone()
+            )
             if "weight" in entry and "scale" in entry:
                 del pending[module]
                 yield (
