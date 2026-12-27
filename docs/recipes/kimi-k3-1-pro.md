@@ -181,6 +181,13 @@ applies the rows of the following table:
   holds the sessions' prefixes, so the commands pass `--disable-kvstore`.
 - The DFlash2 commands use `--gpu-memory-utilization 0.92`, and 0.95 at a
   concurrency of 1 or 4.
+- Consider adding `--enable-eager-prefill-padding`. It pads an eager prefill
+  chunk to the next multiple of 256 tokens from 4,096 tokens (of 2,048 below),
+  when the filler stays within an eighth of the chunk, so the chunk keeps the
+  row-sharded MoE and the KDA projection that overlaps the TP gather. Agentic
+  chunks rarely land on such a multiple, so this shortens the time to first
+  token of such chunks over a cached prefix. Mixed prefill and decode batches
+  (`--enable-mixed-batch`) are not padded.
 
 ### Serve with prefill/decode disaggregation
 
@@ -213,7 +220,7 @@ table:
   `--gpu-memory-utilization 0.88`, and keeps a host KV cache of 176 GB per GPU
   that takes only the pages the GPU evicts (`--kvstore-write-policy
   write_back`). `--enable-eager-prefill-padding` pads eager prefill steps to
-  whole 2,048-row tiles.
+  whole 256-row tiles from 4,096 rows (2,048-row tiles below).
 - **Prefill scheduling**: `--prefill-scheduling-policy short-prefill-first`
   admits short prompts first, and a long prompt yields to waiting short ones
   every `--prefill-chunk-yield-tokens` tokens. From a concurrency of 64,
