@@ -4431,7 +4431,19 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let _span = profile::span("Frontend::receive");
         let frontend = &mut self.frontend;
         messages.extend(match wait {
-            Some(_) => ArcMutexGuard::unlocked(&mut self.scheduler, || frontend.receive(wait)),
+            Some(_) => {
+                // A read asks its holder three times. An idle holder that answered only
+                // between its waits would add up to one wait to each. Restricted to
+                // single-rank replicas because followers sample peer reports in relay()
+                // before blocking for rank 0's inputs.
+                let _window = (self.ranks.replica.size() == 1)
+                    .then_some(self.peer.as_ref())
+                    .flatten()
+                    .and_then(|peer| {
+                        peer.cache_window(crate::peer::CacheWait::Idle, self.forwards_completed)
+                    });
+                ArcMutexGuard::unlocked(&mut self.scheduler, || frontend.receive(wait))
+            }
             None => frontend.receive(wait),
         });
         self.local_inputs(stop_requested || self.frontend.closed(), messages)
