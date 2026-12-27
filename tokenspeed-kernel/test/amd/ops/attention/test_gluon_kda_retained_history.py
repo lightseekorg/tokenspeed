@@ -1007,6 +1007,18 @@ def test_retained_gfx950_head_verify(case, monkeypatch):
         ),
         pytest.param(
             dict(
+                capacity=16,
+                width=5,
+                initial_length=3,
+                # The next round reads the null row's live page.
+                accepted_rounds=(2,),
+                lengths=[5, 2, 3],
+                null_row=True,
+            ),
+            id="null_row",
+        ),
+        pytest.param(
+            dict(
                 capacity=32,
                 width=6,
                 initial_length=26,
@@ -1042,7 +1054,7 @@ def test_retained_gfx950_split_verify(case):
     verifies four to eight tokens."""
     lengths = case.get("lengths", [case["width"]])
     assert DECODE._kda_split_verify(
-        len(lengths), case["width"], False, case["capacity"]
+        len(lengths), case["width"], False, case["capacity"], True
     )
     _case(
         **{
@@ -1180,6 +1192,81 @@ def test_retained_gfx950_split_verify_reads_past_int32_offsets():
     state[far].copy_(state[1])
     output = DECODE._launch_kda_verify_gfx950(**inputs)
     assert torch.equal(output, near)
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 split verify")
+def test_retained_gfx950_split_verify_records_past_int32_offsets():
+    """The last replayed record and the window's records lie beyond 2^31
+    float elements in a record arena with a large position stride."""
+    width, capacity = 4, 36
+    start = capacity - width
+    assert DECODE._kda_split_verify(1, width, False, capacity, True)
+    inputs = _split_verify_inputs(1, width, start, heads=1, capacity=capacity)
+    names = ("correction", "retained_key", "retained_decay")
+    near = [inputs[name] for name in names]
+    slots, heads, _, dim = near[0].shape
+    # One arena holds each slot's three records side by side at every
+    # position; only the positions the batch touches hold data.
+    position_stride = ((1 << 31) // (start - 1) + 16) // 16 * 16
+    slot_stride = 3 * heads * dim
+    assert (start - 1) * position_stride > (1 << 31)
+    arena = torch.empty(
+        (capacity - 1) * position_stride + slots * slot_stride, device="cuda"
+    )
+    far = [
+        arena.as_strided(
+            near[0].shape, (slot_stride, dim, position_stride, 1), part * heads * dim
+        )
+        for part in range(3)
+    ]
+    for far_records, near_records in zip(far, near):
+        far_records.copy_(near_records)
+    ring = inputs["qkv_ring"].clone()
+    expected = DECODE._launch_kda_verify_gfx950(**inputs)
+    output = DECODE._launch_kda_verify_gfx950(
+        **{**inputs, **dict(zip(names, far)), "qkv_ring": ring}
+    )
+    assert torch.equal(output, expected)
+    for far_records, near_records in zip(far, near):
+        assert torch.equal(far_records, near_records)
+    assert torch.equal(ring, inputs["qkv_ring"])
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 split verify")
+def test_retained_gfx950_split_verify_fp16_projection_bf16_ring():
+    """An FP16 projection beside a BF16 ring, which the split kernel cannot
+    read through one pointer, verifies (and warms every request count) on
+    the other plans as beside an FP16 ring holding the same rows."""
+    batch, width = 1, 4
+    assert not DECODE._kda_split_verify(batch, width, False, 16, False)
+    inputs = _split_verify_inputs(batch, width, 3)
+    # Rows both dtypes hold exactly, so the two rings agree.
+    projection = (
+        torch.randint(-8, 9, inputs["mixed_qkv"].shape, device="cuda") * 0.125
+    ).half()
+    ring = torch.randint(-8, 9, inputs["qkv_ring"].shape, device="cuda") * 0.125
+    inputs.update(
+        mixed_qkv=projection,
+        f_a_out=inputs["f_a_out"].half(),
+        f_b_weight=inputs["f_b_weight"].half(),
+        beta_logits=inputs["beta_logits"].half(),
+    )
+    names = ("correction", "retained_key", "retained_decay")
+    results = []
+    for ring_dtype in (torch.float16, torch.bfloat16):
+        run = {
+            **inputs,
+            **{name: inputs[name].clone() for name in names},
+            "qkv_ring": ring.to(ring_dtype),
+        }
+        output = DECODE._launch_kda_verify_gfx950(
+            **run, warm_variants=ring_dtype == torch.bfloat16
+        )
+        results.append(
+            (output, *(run[name] for name in names), run["qkv_ring"].float())
+        )
+    for matching, mixed in zip(*results):
+        assert torch.equal(mixed, matching)
 
 
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 head verify")

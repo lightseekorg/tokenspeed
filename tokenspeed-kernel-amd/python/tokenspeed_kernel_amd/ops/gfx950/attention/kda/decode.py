@@ -1275,19 +1275,23 @@ def gluon_kda_retained_verify_head_gfx950(
 
 
 def _split_verify_launch_metadata(grid, kernel, args):
-    """Report a full window's work and traffic: the state rows, every staged
-    record, the projection rows and the stored window."""
+    """Report a full window's work and traffic: the window's updates, the
+    most records a window can replay, and the gate projection; the state
+    rows, every staged record (padding included), the projection rows and
+    the stored window."""
     batch = grid[1]
     heads, dim = args["H"], args["D"]
     tokens, records = args["TOKENS_PER_SEQUENCE"], args["STAGED_RECORDS"]
+    replayed = args["CAPACITY"] - tokens
     state = args["state_pool"].element_size()
     activation = args["mixed_qkv"].element_size()
     rows = batch * heads * dim
     return {
         "name": kernel.name,
-        # Decay, two products and the update per state element and token;
-        # the gate projection.
-        "flops32": 8 * rows * dim * (tokens + records)
+        # Decay, two products and the update per state element and token; a
+        # replayed record's decay and FMA; the gate projection.
+        "flops32": 8 * rows * dim * tokens
+        + 3 * rows * dim * replayed
         + 2 * batch * tokens * heads * dim * dim,
         "bytes": rows * dim * state
         + 3 * rows * (records + tokens) * 4
@@ -1619,18 +1623,20 @@ def kda_retained_verify_split_program(
     recurrent_idx = gl.where(valid_read, recurrent_idx, 0)
     slot = gl.where(valid_slot, slot, 0)
     qkv_ring_head = gl.where(valid_read & valid_head, qkv_ring_head, 0)
-    # Per-request bases in 64 bits; offsets within a request's rows, ring,
-    # records and state head stay 32-bit.
+    # Per-request bases in 64 bits; offsets within a request's rows, ring and
+    # state head stay 32-bit. The record arenas take any strides, so their
+    # offsets are 64-bit too.
     mixed_rows = mixed_qkv + token_base * MIXED_ROW_STRIDE
     qkv_ring_rows = qkv_ring + slot * QKV_RING_SLOT_STRIDE
     state_rows = (
         state_pool + recurrent_idx * STATE_POOL_PAGE_STRIDE + head_idx * (D * D)
     )
-    u_records = correction + slot * u_slot_stride + head_idx * u_head_stride
-    k_records = retained_key + slot * kg_slot_stride + head_idx * kg_head_stride
-    d_records = retained_decay + slot * d_page_stride + head_idx * d_head_stride
+    record_head = head_idx.to(gl.int64)
+    u_records = correction + slot * u_slot_stride + record_head * u_head_stride
+    k_records = retained_key + slot * kg_slot_stride + record_head * kg_head_stride
+    d_records = retained_decay + slot * d_page_stride + record_head * d_head_stride
 
-    start = gl.load(retained_length + slot * length_stride)
+    start = gl.load(retained_length + slot * length_stride).to(gl.int64)
     start = gl.where((start < 0) | (start > RECORDS), 0, start)
     running = gl.load(
         state_rows + value_channels[:, None] * D + key_offsets[None, :],
@@ -1642,8 +1648,10 @@ def kda_retained_verify_split_program(
     staged_layout: gl.constexpr = gl.BlockedLayout([1, 4], [2, 32], [WARPS, 1], [1, 0])
     staged_positions = gl.minimum(
         gl.arange(0, STAGED, layout=gl.SliceLayout(1, staged_layout)), CAPACITY - 1
-    )[:, None]
-    staged_channels = gl.arange(0, D, layout=gl.SliceLayout(0, staged_layout))[None, :]
+    ).to(gl.int64)[:, None]
+    staged_channels = gl.arange(0, D, layout=gl.SliceLayout(0, staged_layout)).to(
+        gl.int64
+    )[None, :]
     staged_k = gl.load(
         k_records
         + staged_positions * kg_pos_stride
@@ -1658,10 +1666,10 @@ def kda_retained_verify_split_program(
     )
     u_positions = gl.minimum(
         gl.arange(0, STAGED, layout=gl.SliceLayout(1, u_layout)), CAPACITY - 1
-    )[:, None]
+    ).to(gl.int64)[:, None]
     u_rows = (
         split_idx * ROWS + gl.arange(0, ROWS, layout=gl.SliceLayout(0, u_layout))
-    )[None, :]
+    ).to(gl.int64)[None, :]
     staged_u = gl.load(
         u_records + u_positions * u_pos_stride + u_rows * u_channel_stride
     )
@@ -1862,7 +1870,7 @@ def kda_retained_verify_split_program(
         gl.store(
             u_records
             + (start + token_offset) * u_pos_stride
-            + value_channels * u_channel_stride,
+            + value_channels.to(gl.int64) * u_channel_stride,
             deltas[token_offset],
             mask=live & (token_offset < token_count),
         )
@@ -1878,14 +1886,14 @@ def kda_retained_verify_split_program(
     gl.store(
         k_records
         + (start + qk_token)[:, None] * kg_pos_stride
-        + qk_columns[None, :] * k_channel_stride,
+        + qk_columns.to(gl.int64)[None, :] * k_channel_stride,
         qk_value,
         mask=(record_live & (qk_part == 1))[:, None],
     )
     gl.store(
         d_records
         + (start + decay_tokens) * d_pos_stride
-        + decay_channels * d_channel_stride,
+        + decay_channels.to(gl.int64) * d_channel_stride,
         decay_tile,
         mask=(decay_tokens < token_count) & (split_idx == 0) & live,
     )
@@ -2113,13 +2121,21 @@ _SPLIT_VERIFY_MAX_RECORDS = 32
 
 
 def _kda_split_verify(
-    batch: int, tokens: int, raw_g_given: bool, capacity: int
+    batch: int,
+    tokens: int,
+    raw_g_given: bool,
+    capacity: int,
+    ring_matches_projection: bool,
 ) -> bool:
+    # The split kernel reads each convolution tap from the projection or the
+    # ring through one pointer, so both must hold the same dtype; a BF16 ring
+    # beside an FP16 projection takes the panel kernel.
     return (
         batch < _HEAD_VERIFY_MIN_BATCH
         and _HEAD_VERIFY_MIN_TOKENS <= tokens <= _HEAD_VERIFY_MAX_TOKENS
         and not raw_g_given
         and capacity - tokens <= _SPLIT_VERIFY_MAX_RECORDS
+        and ring_matches_projection
     )
 
 
@@ -2149,9 +2165,11 @@ def _verify_plan(
     heads: int,
     capacity: int,
     cus: int,
+    ring_matches_projection: bool,
 ) -> _VerifyPlan:
     """The verify plan of ``batch`` requests over ``rows`` query rows on
-    ``cus`` CUs."""
+    ``cus`` CUs; ``ring_matches_projection`` says whether the QKV ring holds
+    the projection's dtype."""
     if _kda_head_verify(batch, tokens, raw_g_given):
         return _VerifyPlan(
             kernel="head",
@@ -2160,7 +2178,7 @@ def _verify_plan(
             warps=8,
             staged_records=min(triton.next_power_of_2(capacity), 16),
         )
-    if _kda_split_verify(batch, tokens, raw_g_given, capacity):
+    if _kda_split_verify(batch, tokens, raw_g_given, capacity, ring_matches_projection):
         return _VerifyPlan(
             kernel="split",
             gate_gemm=False,
@@ -2470,7 +2488,14 @@ def _warm_verify_plans(
     for batch in range(1, max(cus, _INLINE_GATE_MAX_ROWS) + 1):
         rows = batch * tokens
         plan = _verify_plan(
-            batch, rows, tokens, raw_g_given, ops.num_heads, capacity, cus
+            batch,
+            rows,
+            tokens,
+            raw_g_given,
+            ops.num_heads,
+            capacity,
+            cus,
+            ops.qkv_ring.dtype == ops.mixed_qkv.dtype,
         )
         fuses_norm = kda_retained_verify_fuses_output_norm_gfx950(
             batch, rows, tokens, raw_g_given
@@ -2588,6 +2613,7 @@ def _launch_kda_verify_gfx950(
         num_heads,
         correction.shape[2],
         _num_cus(mixed_qkv.device.index),
+        qkv_ring.dtype == mixed_qkv.dtype,
     )
     if warm_variants:
         _warm_verify_plans(
