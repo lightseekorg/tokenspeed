@@ -259,9 +259,14 @@ def test_kvp_decode_reuses_local_schedule_without_deep_gemm(fmt):
                 assert ((positions >= 0) & (positions < lengths[:, None])).all()
                 assert (positions // page_size % 2 == 0).all()
                 assert (positions.sort(dim=1).values.diff(dim=1) > 0).all()
-        assert not indexer.owned_dsa_topk_fits(
-            width, batches[1], page_size=page_size, topk=topk, rider_bytes=0
-        )
+        # The owned top-k scores every prepared tile, so tiling does not decide it.
+        fits = [
+            indexer.owned_dsa_topk_fits(
+                width, meta, page_size=page_size, topk=topk, rider_bytes=0
+            )
+            for meta in batches
+        ]
+        assert fits == [fits[0]] * len(batches)
     finally:
         registry.restore(saved)
 
