@@ -356,6 +356,30 @@ def test_largem_masks_partial_tiles(shape: tuple[int, int, int]) -> None:
     assert torch.all(backing[:, n:] == 7.0)
 
 
+def test_largem_rows_past_two_to_the_31_elements_land_in_place() -> None:
+    # A and C rows interleave in one storage, 4M elements apart: the fourth
+    # 256-row tile starts past 2**31 elements (6.1 GB in), while offsets within
+    # a tile stay under 2**31 bytes. Only the rows the GEMM reads and writes
+    # are touched.
+    m, n, k, stride = 800, 512, 512, 4_000_000
+    assert 768 * stride >= 2**31 and 255 * stride * 2 < 2**31
+    torch.manual_seed(0)
+    near_a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    storage = torch.empty(
+        ((m - 1) * stride + k + n,), device="cuda", dtype=torch.bfloat16
+    )
+    far_a = storage.as_strided((m, k), (stride, 1))
+    far_c = storage.as_strided((m, n), (stride, 1), k)
+    far_a.copy_(near_a)
+
+    launch_gluon_mm_a16w16_prefill_gfx950(far_a, b, torch.bfloat16, out=far_c)
+
+    near_c = launch_gluon_mm_a16w16_prefill_gfx950(near_a, b, torch.bfloat16)
+    assert torch.equal(far_c, near_c)
+    del storage
+
+
 def test_prefill_routes_k3_shapes_with_busy_cus() -> None:
     # qkvfab spans 25 workgroups across N. 4096 tokens launch 400 workgroups,
     # busying 78% of 256 CUs over two rounds; 3072 tokens launch 300, which
@@ -384,6 +408,9 @@ def test_prefill_routes_k3_shapes_with_busy_cus() -> None:
     # Unmeasured or losing shapes keep hipBLASLt at any token count.
     assert not supports_gluon_mm_a16w16_prefill_gfx950(4096, 4096, 4096)
     assert not supports_gluon_mm_a16w16_prefill_gfx950(7168, 2304, 1536)
+    # Empty operands keep it too, with no CU math on zero workgroups.
+    assert not supports_gluon_mm_a16w16_prefill_gfx950(0, 6288, 7168)
+    assert not supports_gluon_mm_a16w16_prefill_gfx950(4096, 0, 7168)
 
 
 def test_prefill_routes_qwen4_in_proj_and_qkv_with_busy_cus() -> None:

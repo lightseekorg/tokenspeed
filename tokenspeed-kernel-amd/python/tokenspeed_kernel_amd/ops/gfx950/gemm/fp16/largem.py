@@ -313,7 +313,9 @@ def largem_mfma_lds_tile(
     offs_bn = gl.arange(0, BLOCK_N // 2, gl.SliceLayout(0, gLoadLayoutB))
     offs_bk = gl.arange(0, BLOCK_K, gl.SliceLayout(1, gLoadLayoutB))
 
-    a_base = a_ptr + row_base * stride_am
+    # The tile's first row offset grows with the token count: widen it before
+    # the stride so it cannot wrap. Rows within the tile stay int32 offsets.
+    a_base = a_ptr + row_base.to(gl.int64) * stride_am
     b_base = b_ptr + col_base * stride_bn
 
     rows_top = gl.minimum(offs_am, last_row)
@@ -781,7 +783,8 @@ def _largem_store_tile(
     offs_cm = gl.arange(0, BLOCK_M // 2, gl.SliceLayout(1, gStoreLayoutC))
     offs_cn = gl.arange(0, BLOCK_N // 2, gl.SliceLayout(0, gStoreLayoutC))
     c_quad_offsets = stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
-    c_tl_base = c_ptr + row_base * stride_cm + col_base * stride_cn
+    # As for the A rows: widen the token-scaled row offset, keep tile offsets int32.
+    c_tl_base = c_ptr + row_base.to(gl.int64) * stride_cm + col_base * stride_cn
     c_bl_base = c_tl_base + (BLOCK_M // 2) * stride_cm
     c_tr_base = c_tl_base + (BLOCK_N // 2) * stride_cn
     c_br_base = c_bl_base + (BLOCK_N // 2) * stride_cn
@@ -847,17 +850,18 @@ def supports_gluon_mm_a16w16_prefill_gfx950(M: int, N: int, K: int) -> bool:
         most ``_QWEN4_PREFILL_LONG_K_MAX_ROUNDS`` rounds or keep them
         ``_QWEN4_PREFILL_LONG_K_MIN_CU_UTILIZATION`` busy.
     """
-    if M < 1:
+    # Every gemm.mm selection asks; turn away unmeasured shapes before any math.
+    k3 = (N, K) in _K3_PREFILL_SHAPES
+    if M < 1 or not (k3 or (N, K) in _QWEN4_PREFILL_SHAPES):
         return False
     workgroups = triton.cdiv(M, LARGEM_BLOCK_M) * triton.cdiv(N, LARGEM_BLOCK_N)
-    busy = workgroups / (triton.cdiv(workgroups, LARGEM_NUM_CUS) * LARGEM_NUM_CUS)
-    if (N, K) in _K3_PREFILL_SHAPES:
+    rounds = triton.cdiv(workgroups, LARGEM_NUM_CUS)
+    busy = workgroups / (rounds * LARGEM_NUM_CUS)
+    if k3:
         return busy >= _K3_PREFILL_MIN_CU_UTILIZATION
-    if (N, K) not in _QWEN4_PREFILL_SHAPES or busy < _QWEN4_PREFILL_MIN_CU_UTILIZATION:
-        return False
-    return (
+    return busy >= _QWEN4_PREFILL_MIN_CU_UTILIZATION and (
         K < _QWEN4_PREFILL_LONG_K
-        or triton.cdiv(workgroups, LARGEM_NUM_CUS) <= _QWEN4_PREFILL_LONG_K_MAX_ROUNDS
+        or rounds <= _QWEN4_PREFILL_LONG_K_MAX_ROUNDS
         or busy >= _QWEN4_PREFILL_LONG_K_MIN_CU_UTILIZATION
     )
 
