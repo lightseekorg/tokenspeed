@@ -161,6 +161,7 @@ def make_greedy_block(
         drafter._samples_vocab_shard = False
         drafter._greedy_workspace = None
         drafter._greedy_keys = drafter._greedy_gathered_keys = None
+        drafter._markov_walk = None
         drafter.markov_head = VanillaMarkov(vocab_size=vocab, markov_rank=16).to(
             device=device, dtype=torch.bfloat16
         )

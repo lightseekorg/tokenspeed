@@ -41,6 +41,7 @@ if TYPE_CHECKING:
         StagedPullTwoShot,
     )
     from tokenspeed_kernel.ops.communication._iris.broadcast import IrisBroadcast
+    from tokenspeed_kernel.ops.communication._iris.markov_walk import IrisMarkovWalk
     from tokenspeed_kernel.ops.communication._iris.quantized_residual_rmsnorm import (
         QuantizedResidualRMSNorm,
     )
@@ -942,6 +943,96 @@ def iris_lamport_word_max(
         The elementwise maximum over the group, in ``out``.
     """
     return state.run(words, out)
+
+
+def iris_markov_walk_rows(world_size: int, columns: int, markov_rank: int) -> int:
+    """Most rows of a DSpark greedy Markov walk that one launch takes.
+
+    Args:
+        world_size: Ranks the vocabulary is sharded over.
+        columns: Columns of the widest rank's shard.
+        markov_rank: The Markov head's rank (its table's width).
+
+    Returns:
+        The rows ``iris_markov_walk`` takes over this geometry; 0 when this
+        device has no one-launch walk for it.
+    """
+    # Iris is installed only on ROCm, so check the device before importing it.
+    if not _platform.is_cdna4:
+        return 0
+    from tokenspeed_kernel.ops.communication._iris.markov_walk import IrisMarkovWalk
+
+    return IrisMarkovWalk.supported_rows(world_size, columns, markov_rank)
+
+
+def prepare_iris_markov_walk(
+    all_reduce: IrisAllReduce, columns: int, markov_rank: int, timeout_ns: int
+) -> "IrisMarkovWalk":
+    """Allocate a one-launch Markov walk's board and slots on a group's heap.
+
+    Collective: every rank of the group calls it in the same order, before
+    graph capture, with the same geometry. The buffers come from the shared
+    heap that the group's first preparation sized; Iris's allocator enforces
+    its capacity.
+
+    Args:
+        all_reduce: The group's prepared all-reduce, which supplies the peers.
+        columns: Columns of the widest rank's shard.
+        markov_rank: The Markov head's rank, with
+            ``iris_markov_walk_rows(...) > 0``.
+        timeout_ns: Longest in-kernel wait for a peer; a longer one stops the
+            launch with a memory fault, which fails the process.
+
+    Returns:
+        The prepared walk, used with ``iris_markov_walk``.
+    """
+    from tokenspeed_kernel.ops.communication._iris.markov_walk import IrisMarkovWalk
+
+    state = IrisMarkovWalk(all_reduce.peers, columns, markov_rank, timeout_ns)
+    all_reduce.peers.finish_prepare()
+    return state
+
+
+def iris_markov_walk(
+    state: "IrisMarkovWalk",
+    block_logits: torch.Tensor,
+    anchors: torch.Tensor,
+    embedding: torch.Tensor,
+    projection: torch.Tensor,
+    *,
+    vocab_start: int,
+    tokens_out: torch.Tensor,
+) -> torch.Tensor:
+    """Every greedy step of a DSpark Markov walk over this rank's shard, in
+    one launch that exchanges each step's keys with the group.
+
+    Step ``k`` draws the tokens ``draft_markov_shard_keys`` with the keys
+    of step ``k - 1`` (the anchors first), reduced with MAX over the group,
+    and ``draft_markov_pick`` would, bit for bit.
+
+    Args:
+        state: The group's prepared walk.
+        block_logits: BF16 ``[S, B, V]`` base logits of the shard's ``S``
+            steps, unit column stride, ``B`` within ``state.max_rows``.
+        anchors: Int32/int64 ``[B]`` ids the walk starts from, any stride.
+        embedding: BF16 contiguous ``[vocab, rank]`` Markov table.
+        projection: BF16 contiguous ``[P, rank]`` projection rows of the
+            shard's first ``P <= V`` columns; later columns take no bias.
+        vocab_start: Global id of the shard's column 0.
+        tokens_out: Int32/int64 ``[B, S + 1]``: the anchors (a negative
+            padding id records as 0), then each step's tokens.
+
+    Returns:
+        ``tokens_out``.
+    """
+    return state.run(
+        block_logits,
+        anchors,
+        embedding,
+        projection,
+        vocab_start=vocab_start,
+        tokens_out=tokens_out,
+    )
 
 
 # Columns per scale of the optional quantized norm output, by the scales'

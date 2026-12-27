@@ -57,6 +57,7 @@ def _drafter(spec_num_tokens: int = 8, vocab: int = VOCAB) -> DSpark:
     drafter._samples_vocab_shard = False
     drafter._greedy_workspace = None
     drafter._greedy_keys = drafter._greedy_gathered_keys = None
+    drafter._markov_walk = None
     torch.manual_seed(0)
     head = VanillaMarkov(vocab_size=vocab, markov_rank=RANK)
     drafter.markov_head = head

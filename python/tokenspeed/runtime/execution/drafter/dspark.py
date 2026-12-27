@@ -20,7 +20,9 @@
 Static Markov head and fixed verify window. Each Markov step uses the shared
 sampler, on this rank's vocabulary shard when the sampled rows stay sharded.
 Greedy point proposals take each step's argmax instead and record no q, over
-this rank's shard when the shards tile the vocabulary.
+this rank's shard when the shards tile the vocabulary: every step in one
+launch where the head's group prepared the one-launch walk and the rows fit
+it, otherwise a launch and a key exchange a step.
 No confidence head / SPS-STS / ragged verify.
 """
 
@@ -31,6 +33,11 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
+from tokenspeed_kernel.ops.communication.iris import (
+    iris_markov_walk,
+    iris_markov_walk_rows,
+    prepare_iris_markov_walk,
+)
 from tokenspeed_kernel.ops.sampling.draft import (
     DraftGreedyWorkspace,
     draft_greedy_step,
@@ -47,6 +54,7 @@ from typing_extensions import override
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.distributed.comm_backend.registry import get_global_backend
 from tokenspeed.runtime.distributed.comm_ops import all_gather_single
+from tokenspeed.runtime.distributed.utils import in_kernel_wait_timeout_ns
 from tokenspeed.runtime.execution.drafter.dflash import DFlash
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.logits_processor import LogitsMetadata
@@ -56,6 +64,8 @@ from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.communication._iris.markov_walk import IrisMarkovWalk
+
     from tokenspeed.runtime.sampling.backends.base import SamplingBackend
 
 
@@ -81,6 +91,8 @@ class DSpark(DFlash):
         # Each step's shard keys and every rank's, when the greedy walk stays on this rank's shard.
         self._greedy_keys: torch.Tensor | None = None
         self._greedy_gathered_keys: torch.Tensor | None = None
+        # Set by prepare_communication: every greedy step of a walk in one launch.
+        self._markov_walk: IrisMarkovWalk | None = None
 
     @override
     def supports_point_proposals(self) -> bool:
@@ -109,6 +121,46 @@ class DSpark(DFlash):
             self._greedy_gathered_keys = torch.zeros(
                 tp_size * width, dtype=torch.int64, device=device
             )
+
+    @override
+    def prepare_communication(self) -> None:
+        """Prepare the head group's one-launch greedy walk, when the walk
+        stays on this rank's shard."""
+        if self._greedy_keys is not None:
+            self._markov_walk = self._prepare_markov_walk()
+
+    def _prepare_markov_walk(self) -> IrisMarkovWalk | None:
+        """The head group's one-launch greedy walk, or None to keep a launch
+        and a key exchange per step.
+
+        Collective over the head's group: the padded shard width, the Markov
+        rank and the group's route decide alike on every rank. Taken where
+        the group's performance route is Iris and its all-reduce is prepared
+        (the word MAX's); the board comes out of that heap's headroom.
+        """
+        from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
+
+        group = self.logits_processor.tp_group
+        columns = int(self.lm_head.num_embeddings_per_partition)
+        markov_rank = int(self.markov_head.markov_w1.weight.shape[1])
+        backend = get_global_backend()
+        if (
+            iris_markov_walk_rows(len(group), columns, markov_rank) == 0
+            or not isinstance(backend, AutoBackend)
+            or not backend.can_prepare_all_reduce_buffers(group, torch.bfloat16)
+        ):
+            return None
+        all_reduce = backend.iris.state(group, torch.bfloat16)
+        if all_reduce is None:
+            return None
+        return prepare_iris_markov_walk(
+            all_reduce,
+            columns,
+            markov_rank,
+            in_kernel_wait_timeout_ns(
+                global_server_args_dict["distributed_timeout_seconds"]
+            ),
+        )
 
     def _markov_shard_fits(self) -> bool:
         """Whether a Markov step can run on this rank's raw head shard (see ``keep_draft_logits_vocab_sharded``)."""
@@ -242,7 +294,8 @@ class DSpark(DFlash):
 
         Each step records the tokens of the step before (the anchors first),
         adds their Markov bias to its shard logits and keys each row; the
-        group's MAX of the keys is the step's draw.
+        group's MAX of the keys is the step's draw. The one-launch walk takes
+        every step of the rows it fits.
         """
         start = int(self.lm_head.shard_indices.org_vocab_start_index)
         columns = int(block_logits.shape[-1])
@@ -251,6 +304,20 @@ class DSpark(DFlash):
         weight = self.markov_head.markov_w2.weight
         # Added vocabulary columns past the Markov head take no bias.
         projection = weight[start : min(start + columns, weight.shape[0])]
+        walk = self._markov_walk
+        if walk is not None and 0 < rows <= walk.max_rows:
+            # Bypasses the registry: the launch exchanges its keys through the
+            # group's Iris heap, as the word MAX does.
+            iris_markov_walk(
+                walk,
+                block_logits[: self.spec_num_tokens - 1],
+                anchors,
+                table,
+                projection,
+                vocab_start=start,
+                tokens_out=next_tokens,
+            )
+            return
         previous = anchors
         for k in range(1, self.spec_num_tokens):
             keys = draft_markov_shard_keys(

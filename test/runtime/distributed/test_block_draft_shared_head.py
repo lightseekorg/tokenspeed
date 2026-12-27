@@ -200,6 +200,7 @@ def _worker(rank, rendezvous, runtime_kind):
         drafter._samples_vocab_shard = False
         drafter._greedy_workspace = None
         drafter._greedy_keys = drafter._greedy_gathered_keys = None
+        drafter._markov_walk = None
     drafter.block_ids_buf = torch.zeros(
         (max_bs, drafter.draft_query_width), device=device, dtype=torch.int32
     )
