@@ -476,6 +476,31 @@ def test_disabled_named_regions_keep_the_default_pool_and_its_release(name):
     assert torch.cuda.memory_reserved() == reserved
 
 
+def test_disabled_kernel_state_is_unmanaged_without_cuda(monkeypatch):
+    def no_cuda(*args, **kwargs):
+        raise AssertionError("queried CUDA on a build without it")
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    for name in ("is_current_stream_capturing", "current_device", "MemPool"):
+        monkeypatch.setattr(torch.cuda, name, no_cuda)
+    saver = adapter.TorchMemorySaverAdapter.create(enable=False, device="npu")
+    with saver.named_region("kernel_state"):
+        state = torch.zeros(4)
+    assert state.device.type == "cpu"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA allocator")
+def test_disabled_kernel_state_pools_again_after_a_failed_scope():
+    saver = adapter.TorchMemorySaverAdapter.create(enable=False, device="cuda")
+    with pytest.raises(RuntimeError, match="allocation failed"):
+        with saver.named_region("kernel_state"):
+            raise RuntimeError("allocation failed")
+    assert adapter._active_buffer_pool.get() is None
+    with saver.named_region("kernel_state"):
+        state = torch.zeros(12 << 20, dtype=torch.uint8, device="cuda")
+    assert _segment_pool(state) != (0, 0)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA allocator")
 def test_disabled_kernel_state_around_graph_capture():
     saver = adapter.TorchMemorySaverAdapter.create(enable=False, device="cuda")

@@ -63,6 +63,10 @@ def test_packed_view_covers_two_consecutive_projections() -> None:
     )
     assert packed_projection_weight_view(routed, router) is None
     assert packed_projection_weight_view(router, routed.clone()) is None
+    assert (
+        packed_projection_weight_view(router_weight=router, routed_weight=routed)
+        is not None
+    )
 
 
 @pytest.mark.parametrize("tokens", [1, 16, 32, 33, 64, 128, 256, 1024])

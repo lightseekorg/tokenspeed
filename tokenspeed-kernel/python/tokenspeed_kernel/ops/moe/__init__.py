@@ -537,14 +537,20 @@ def record_expert_load(
 REGION_ALIGNMENT = 128
 
 
-def packed_projection_weight_view(*parts: torch.Tensor) -> torch.Tensor | None:
+def packed_projection_weight_view(
+    router_weight: torch.Tensor,
+    routed_weight: torch.Tensor,
+    shared_gate_up_weight: torch.Tensor | None = None,
+) -> torch.Tensor | None:
     """Return the single tensor backing consecutive projection weights.
 
     Returns ``None`` unless the weights are contiguous rows of one allocation
-    in the given order (router/routed/shared, or router/routed), which is what
-    lets one GEMM read them as a single operand.
+    in router/routed/shared order (router/routed without the shared weight),
+    which is what lets one GEMM read them as a single operand.
     """
-    router_weight = parts[0]
+    parts = (router_weight, routed_weight)
+    if shared_gate_up_weight is not None:
+        parts += (shared_gate_up_weight,)
     if not all(part.ndim == 2 and part.is_contiguous() for part in parts):
         return None
     hidden_size = router_weight.shape[1]

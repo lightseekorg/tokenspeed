@@ -526,7 +526,12 @@ class _TorchMemorySaverAdapterNoop(TorchMemorySaverAdapter):
         """
         if name not in _NAMED_REGION_POOLS:
             raise KeyError(name)
-        if name != "kernel_state" or torch.cuda.is_current_stream_capturing():
+        # Ascend's CPU Torch build and CPU-only hosts have no CUDA pool to take.
+        if (
+            name != "kernel_state"
+            or not torch.cuda.is_available()
+            or torch.cuda.is_current_stream_capturing()
+        ):
             yield
             return
         device = torch.cuda.current_device()
@@ -538,9 +543,11 @@ class _TorchMemorySaverAdapterNoop(TorchMemorySaverAdapter):
             yield
             return
         token = _active_buffer_pool.set(pool)
-        with torch.cuda.use_mem_pool(pool, device):
-            yield
-        _active_buffer_pool.reset(token)
+        try:
+            with torch.cuda.use_mem_pool(pool, device):
+                yield
+        finally:
+            _active_buffer_pool.reset(token)
 
     @contextmanager
     def kv_persistent_region(self):
