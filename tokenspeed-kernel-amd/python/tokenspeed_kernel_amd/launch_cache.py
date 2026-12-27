@@ -26,13 +26,14 @@ on each launch. On ROCm each tensor argument costs a Python callback
 tensors spends ~5 us of its ~13 us before the HIP launch. Eager prefill issues
 thousands of launches per forward, so this is host time the GPU can wait on.
 
-``cached_launch`` keeps, per kernel, a map from a launch key to the compiled
-kernel that Triton's own ``run`` returned for it. The key holds everything the
-specialization reads, computed without the callback: each tensor's dtype,
-16-byte alignment and whether its storage fits the 2 GB buffer range; for
-every other argument, the result of Triton's own native specializer; the
-constexpr values; the launch options; the device; and the compile-affecting
-knobs. Equal keys therefore imply equal Triton specializations, so a hit
+``cached_launch`` keeps, per kernel and device, a map from a launch key to the
+compiled kernel that Triton's own ``run`` returned for it. The key holds
+everything the specialization reads, computed without the callback: each
+tensor's dtype, 16-byte alignment and whether its storage fits the 2 GB buffer
+range; for every other argument, the result of Triton's own native
+specializer; the constexpr values; the launch options; the compile-affecting
+knobs; and the hash of a stages inspection hook, when one is installed. Equal
+keys therefore imply equal Triton specializations, so a hit
 launches exactly the kernel ``run`` would. A miss is the ordinary path: it
 goes through ``run``, which compiles if needed and launches, and its kernel is
 remembered under the key.
@@ -165,10 +166,14 @@ class _CachedLaunch:
 
     def __init__(self, fn, **options):
         super().__init__(fn, **options)
-        # Launch key -> (compiled kernel, _direct_launch of it, the Triton
-        # kernel cache that held it). Clearing device_caches, as tests do to
-        # force compiles, retires the entries made before.
-        self._launch_keys: dict[tuple, tuple[Any, tuple | None, dict]] = {}
+        # Device -> (the Triton kernel cache its launch keys were filled from,
+        # launch key -> (compiled kernel, _direct_launch of it)). Clearing
+        # device_caches, as tests do to force compiles, gives the device a new
+        # kernel cache; its next launch starts a new map, which releases the
+        # kernels of the old one.
+        self._launch_maps: dict[
+            int, tuple[dict, dict[tuple, tuple[Any, tuple | None]]]
+        ] = {}
         # Generated on the first launch, once a device is current.
         self._bind: Callable[..., tuple[tuple, tuple]] | None = None
 
@@ -182,9 +187,9 @@ class _CachedLaunch:
         return self._launch(grid, args, kwargs)
 
     def _launch(self, grid, args, kwargs):
-        # Pre-run hooks and a stages inspection hook must run on every launch,
-        # so they stay on Triton's path.
-        if self.pre_run_hooks or knobs.runtime.add_stages_inspection_hook:
+        # Pre-run hooks take every launch's arguments, so they stay on
+        # Triton's path.
+        if self.pre_run_hooks:
             return super().run(*args, grid=grid, warmup=False, **kwargs)
         bind = self._bind
         if bind is None:
@@ -192,34 +197,38 @@ class _CachedLaunch:
             # the hit path reads the current device without torch's lazy init.
             bind = self._bind = _make_binder(self)
         arg_key, values = bind(*args, **kwargs)
-        device = _current_device()
+        stages_hook = knobs.runtime.add_stages_inspection_hook
         key = (
-            device,
             # What JITFunction.run adds to the compile options per launch.
             kwargs.get("debug", self.debug) or knobs.runtime.debug,
             knobs.compilation.instrumentation_mode,
             knobs.compilation.fpsan_homomorphic_casts,
+            # The hash JITFunction.run adds to the specialization for a stages
+            # inspection hook. The hook changes the stages only inside a
+            # compile, which a miss reaches through Triton's run.
+            None if stages_hook is None else stages_hook()[1],
             arg_key,
         )
+        device = _current_device()
         kernel_cache = self.device_caches[device][0]
+        launch_map = self._launch_maps.get(device)
+        if launch_map is None or launch_map[0] is not kernel_cache:
+            launch_map = self._launch_maps[device] = (kernel_cache, {})
+        launch_keys = launch_map[1]
         try:
-            entry = self._launch_keys.get(key)
+            entry = launch_keys.get(key)
         except TypeError:
             # A launch option is a dict or list, such as extern_libs.
             key = _hashable(key)
-            entry = self._launch_keys.get(key)
-        if entry is None or entry[2] is not kernel_cache:
+            entry = launch_keys.get(key)
+        if entry is None:
             kernel = super().run(*args, grid=grid, warmup=False, **kwargs)
             if kernel is not None:
-                if len(self._launch_keys) >= _MAX_KEYS_PER_KERNEL:
-                    del self._launch_keys[next(iter(self._launch_keys))]
-                self._launch_keys[key] = (
-                    kernel,
-                    _direct_launch(kernel),
-                    self.device_caches[device][0],
-                )
+                if len(launch_keys) >= _MAX_KEYS_PER_KERNEL:
+                    del launch_keys[next(iter(launch_keys))]
+                launch_keys[key] = (kernel, _direct_launch(kernel))
             return kernel
-        kernel, direct, _ = entry
+        kernel, direct = entry
         # JITFunction.run's check that the globals the kernel read are unchanged.
         for (name, _), (value, globals_dict) in self.used_global_vals.items():
             if globals_dict.get(name, _MISSING) != value:

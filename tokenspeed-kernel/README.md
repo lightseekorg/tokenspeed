@@ -363,7 +363,8 @@ hot path takes `@cached_launch` above its jit decorator
 remembers the compiled kernel that Triton's `run` returned under a key that
 determines Triton's specialization: each tensor's dtype, alignment and
 storage range, Triton's native specialization of every other argument, the
-constexprs, launch options, device and compile knobs. A repeat launch then
+constexprs, launch options, compile knobs and a stages inspection hook's
+hash, kept per device. A repeat launch then
 skips the binder (about 6.5 us). On other platforms the decorator returns
 the kernel unchanged.
 

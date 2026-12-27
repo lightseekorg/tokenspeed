@@ -20,6 +20,9 @@
 
 """cached_launch launches exactly the kernel Triton's own run would select."""
 
+import gc
+import weakref
+
 import pytest
 import torch
 from utils import (
@@ -66,6 +69,14 @@ def _gluon_copy_kernel(src, dst, num_elements, BLOCK: gl.constexpr):
     offsets = gl.program_id(0) * BLOCK + gl.arange(0, BLOCK, layout)
     mask = offsets < num_elements
     gl.store(dst + offsets, gl.load(src + offsets, mask=mask), mask=mask)
+
+
+@cached_launch
+@triton.jit
+def _hooked_copy_kernel(src, dst, num_elements, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < num_elements
+    tl.store(dst + offsets, tl.load(src + offsets, mask=mask), mask=mask)
 
 
 def _expected_kernel(kernel, grid, *args, **kwargs):
@@ -277,6 +288,65 @@ def test_cleared_device_caches_retire_cached_launches():
     # The launch went back through Triton, which loaded a fresh kernel.
     assert again is not first
     assert again is _gluon_copy_kernel[(4,)](src, dst, 1000, BLOCK=256)
+
+
+def test_cleared_device_caches_release_their_kernels():
+    """After device_caches is cleared and the kernel launches again, no
+    launch entry keeps the old binaries alive."""
+    device = torch.device("cuda")
+    src = torch.randn(4096, dtype=torch.bfloat16, device=device)
+    dst = torch.empty(4096, dtype=torch.bfloat16, device=device)
+    # 1024 elements, a multiple of 16, specialize apart from 1000.
+    old = [
+        weakref.ref(_gluon_copy_kernel[(4,)](src, dst, n, BLOCK=256))
+        for n in (1000, 1024)
+    ]
+    assert old[0]() is not old[1]()
+    _gluon_copy_kernel.device_caches.clear()
+    _gluon_copy_kernel[(4,)](src, dst, 1000, BLOCK=256)
+    gc.collect()
+    assert [ref() for ref in old] == [None, None]
+
+
+def test_a_stages_inspection_hook_keys_cached_launches():
+    """A process-wide stages inspection hook, such as the one Petit's library
+    linker installs, keeps repeat launches on the cache: they launch the
+    kernel warmup selects with the hook, and a new hook hash gets its own key
+    and compile."""
+    device = torch.device("cuda")
+    src = torch.randn(4096, dtype=torch.bfloat16, device=device)
+    dst = torch.empty(4096, dtype=torch.bfloat16, device=device)
+    digest = "0"
+
+    def hook(*args):
+        # Triton calls it with no arguments for its key, then with the
+        # compile stages to inspect.
+        if not args:
+            return "launch-cache-test", digest
+
+    def launch():
+        return _hooked_copy_kernel[(4,)](src, dst, 1000, BLOCK=256)
+
+    def selected():
+        return _expected_kernel(_hooked_copy_kernel, (4,), src, dst, 1000, BLOCK=256)
+
+    previous = triton.knobs.runtime.add_stages_inspection_hook
+    triton.knobs.runtime.add_stages_inspection_hook = hook
+    try:
+        first = launch()
+        assert first is selected()
+        with assert_no_triton_compile(_hooked_copy_kernel):
+            assert all(launch() is first for _ in range(3))
+        # The launches took the cached path, which builds the binder.
+        assert _hooked_copy_kernel._bind is not None
+        digest = "1"
+        rehashed = launch()
+        assert rehashed is not first
+        assert rehashed is selected()
+    finally:
+        triton.knobs.runtime.add_stages_inspection_hook = previous
+    torch.cuda.synchronize()
+    torch.testing.assert_close(dst[:1000], src[:1000], atol=0, rtol=0)
 
 
 def test_callable_grid_receives_bound_arguments():
