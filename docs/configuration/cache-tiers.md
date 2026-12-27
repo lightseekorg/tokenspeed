@@ -694,10 +694,15 @@ request computes the prefix itself.
 Each engine tells its frontend both facts a router picks a holder by when it
 registers: `peer_prefix_endpoint`, the exact name a request gives as
 `peer_holder`, and `peer_prefix_identity`, the digest of its cache namespace.
-Two engines can read from each other only when their digests are equal. The
-digest is the one the engine started with, so after a live weight update a
-router may still name a holder that no longer matches. The reader then
-computes the prefix itself.
+Two engines that still serve the weights they started with can read from each
+other exactly when their digests are equal.
+
+The digest is a snapshot of the engine's start, and a live weight update does
+not register a new one. After an update, equal digests no longer promise a
+match, and different digests no longer rule one out. A request that names a
+holder without a match computes the prefix itself. A router that pairs engines
+by digest finds an updated engine's new peers only after that engine restarts
+and registers again.
 
 ### Peer prefix sharing configuration
 

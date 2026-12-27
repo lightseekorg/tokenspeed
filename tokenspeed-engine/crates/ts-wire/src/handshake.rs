@@ -217,9 +217,9 @@ wire_struct! {
         /// gives this engine: `host:port`, or `host:port/r` for
         /// attention-DP rank `r > 0`.
         pub peer_prefix_endpoint: Option<String> = None,
-        /// The hex digest of the cache identity the engine started with. A
-        /// reader uses only a holder whose identity equals its own; a weight
-        /// update can move it without a new registration.
+        /// The hex digest of the cache identity the engine started with.
+        /// Until a live weight update, which registers no new digest, engines
+        /// read from each other exactly when their digests are equal.
         pub peer_prefix_identity: Option<String> = None,
     }
 }
