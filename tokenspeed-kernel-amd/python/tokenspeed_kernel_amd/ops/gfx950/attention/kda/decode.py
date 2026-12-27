@@ -1331,10 +1331,14 @@ def _kda_conv_weight_taps(
     columns = gl.arange(
         0, COLUMNS, layout=gl.SliceLayout(0, gl.SliceLayout(2, layout3))
     )
-    taps = gl.arange(0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(1, layout3)))
-    channels = (first_channel + (rows // ROWS_PER_PART) * part_stride)[
-        :, None
-    ] + columns[None, :]
+    # The weights' strides are unbounded: 64-bit offsets.
+    taps = gl.arange(0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(1, layout3))).to(
+        gl.int64
+    )
+    channels = (
+        (first_channel + (rows // ROWS_PER_PART) * part_stride)[:, None]
+        + columns[None, :]
+    ).to(gl.int64)
     weights = gl.load(
         conv_weights
         + channels[:, :, None] * CONV_WEIGHT_ROW_STRIDE

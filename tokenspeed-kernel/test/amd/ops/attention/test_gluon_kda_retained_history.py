@@ -1282,6 +1282,34 @@ def test_retained_gfx950_split_verify_rows_past_int32_offsets():
 
 
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 split verify")
+@pytest.mark.parametrize("large", ["tap", "channel"])
+def test_retained_gfx950_split_verify_conv_weights_past_int32_offsets(large):
+    """Convolution weights whose last tap (or channel) lies beyond 2^31
+    elements verify as the same weights stored contiguously."""
+    assert DECODE._kda_split_verify(1, 6, False, 16, True)
+    inputs = _split_verify_inputs(1, 6, 4, heads=1)
+    weights = inputs["conv_weights"]
+    channels, taps = weights.shape
+    last = (taps if large == "tap" else channels) - 1
+    stride = ((1 << 31) // last + 16) // 16 * 16
+    assert stride < 1 << 31 < last * stride
+    strides = (1, stride) if large == "tap" else (stride, 1)
+    far = torch.empty(
+        last * stride + (channels if large == "tap" else taps),
+        device="cuda",
+        dtype=weights.dtype,
+    ).as_strided(weights.shape, strides)
+    far.copy_(weights)
+    names = ("correction", "retained_key", "retained_decay", "qkv_ring")
+    near = {name: inputs[name].clone() for name in names}
+    expected = DECODE._launch_kda_verify_gfx950(**{**inputs, **near})
+    output = DECODE._launch_kda_verify_gfx950(**{**inputs, "conv_weights": far})
+    assert torch.equal(output, expected)
+    for name in names:
+        assert torch.equal(inputs[name], near[name])
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 split verify")
 def test_retained_gfx950_split_verify_request_metadata_past_int32_offsets():
     """The last request's entries in its index vectors lie beyond 2^31
     elements: strides that fit 32 bits times request index 2 (or 3, the
