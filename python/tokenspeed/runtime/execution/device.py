@@ -1073,11 +1073,13 @@ class DeviceHandle:
             planned: This rank's round, None for a DP-idle forward. Transfers
                 that an unfenced round leaves pending wait for the next fence.
         """
-        fence = self._fence_l2_transfers_before_forward
-        if fence == "decode":
-            fence = planned is None or planned.forward_op.num_extends() == 0
-        if self._l2 is not None and fence:
-            self._l2.fence_pending_transfers(self._executor.default_stream)
+        mode = self._fence_l2_transfers_before_forward
+        if self._l2 is None or not mode:
+            return
+        has_prompt_rows = planned is not None and planned.forward_op.num_extends() > 0
+        if mode == "decode" and has_prompt_rows:
+            return
+        self._l2.fence_pending_transfers(self._executor.default_stream)
 
     def run_idle_forward(self, dp_metadata: DpForwardMetadata) -> None:
         """Run a zero-token forward so this DP rank joins the round's collectives.
@@ -2218,9 +2220,7 @@ def _retraction_pool_request(
 
 
 def _l2_transfer_fence(
-    server_args: ServerArgs,
-    model_config: ModelConfig,
-    draft_model_config: ModelConfig | None,
+    server_args: ServerArgs, draft_model_config: ModelConfig | None
 ) -> bool | Literal["decode"]:
     """Which forwards can require the whole grid, in the target or the draft.
 
@@ -2231,7 +2231,6 @@ def _l2_transfer_fence(
     in a prefill round too (True).
     """
     from tokenspeed.runtime.layers.moe.utils import MoeBackend
-    from tokenspeed.runtime.utils.server_args import draft_takes_decode_monokernel
 
     backends = [MoeBackend(server_args.moe_backend)]
     if server_args.draft_moe_backend is not None:
@@ -2240,10 +2239,10 @@ def _l2_transfer_fence(
         return True
     if not server_args.decode_monokernel:
         return False
-    if draft_model_config is not None and draft_takes_decode_monokernel(
-        True,
-        model_config.hf_config.architectures or [],
-        draft_model_config.hf_config.architectures or [],
+    # ``load_model_config`` sets the switch on every draft's config.
+    if (
+        draft_model_config is not None
+        and draft_model_config.hf_text_config.decode_monokernel
     ):
         return True
     return "decode"
@@ -3209,7 +3208,7 @@ def build_device_side(
             ),
             peer_outbox=peer_outbox,
             fence_l2_transfers_before_forward=_l2_transfer_fence(
-                server_args, model_config, draft_model_config
+                server_args, draft_model_config
             ),
         ),
     )

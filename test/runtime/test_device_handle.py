@@ -2745,22 +2745,23 @@ def test_l2_transfer_fence_detects_target_and_draft_backends(
     assert _fence_for(moe_backend, draft_moe_backend) is expected
 
 
-def _fence_for(moe_backend, draft_moe_backend=None, *, monokernel=(), draft=()):
-    """The fence of a server; ``monokernel`` names the target's architecture
+def _fence_for(moe_backend, draft_moe_backend=None, *, target=None, draft=None):
+    """The fence of a server; ``target`` and ``draft`` name the architectures
     under ``--decode-monokernel``."""
     from tokenspeed.runtime.execution.device import _l2_transfer_fence
-
-    def config(architectures):
-        return SimpleNamespace(hf_config=SimpleNamespace(architectures=architectures))
+    from tokenspeed.runtime.utils.server_args import draft_takes_decode_monokernel
 
     args = SimpleNamespace(
         moe_backend=moe_backend,
         draft_moe_backend=draft_moe_backend,
-        decode_monokernel=bool(monokernel),
+        decode_monokernel=target is not None,
     )
-    return _l2_transfer_fence(
-        args, config([*monokernel]), config([*draft]) if draft else None
+    draft_config = draft and SimpleNamespace(
+        hf_text_config=SimpleNamespace(
+            decode_monokernel=draft_takes_decode_monokernel(True, [target], [draft])
+        )
     )
+    return _l2_transfer_fence(args, draft_config)
 
 
 @pytest.mark.parametrize(
@@ -2782,10 +2783,7 @@ def _fence_for(moe_backend, draft_moe_backend=None, *, monokernel=(), draft=()):
 def test_l2_transfer_fence_covers_prefill_with_a_monokernel_draft(
     moe_backend, target, draft, expected
 ):
-    fence = _fence_for(
-        moe_backend, monokernel=(target,), draft=(draft,) if draft else ()
-    )
-    assert fence == expected
+    assert _fence_for(moe_backend, target=target, draft=draft) == expected
 
 
 @pytest.fixture
