@@ -40,6 +40,7 @@ register_cuda_ci(est_time=1, suite="runtime-1gpu")
 from tokenspeed.runtime.configs.model_config import AttentionArch  # noqa: E402
 from tokenspeed.runtime.layers.attention.backends.paged import dsa  # noqa: E402
 from tokenspeed.runtime.layers.attention.configs import base as configs  # noqa: E402
+from tokenspeed.runtime.layers.attention.configs import dsa as dsa_configs  # noqa: E402
 from tokenspeed.runtime.layers.attention.configs.dsa import DSAConfig  # noqa: E402
 from tokenspeed.runtime.layers.attention.registry import (  # noqa: E402
     _get_backend_cls,
@@ -977,7 +978,7 @@ def test_dcp_decode_records_core_on_the_real_k31_selection(monkeypatch, solution
     assert backend._dcp_decode_records_core is (solution != "triton")
 
 
-def _row_shard_leaf(monkeypatch, platform, **settings):
+def _row_shard_leaf(monkeypatch, platform, *, core_shards_rows=False, **settings):
     config, spec = _config(
         monkeypatch,
         "cpu",
@@ -986,6 +987,8 @@ def _row_shard_leaf(monkeypatch, platform, **settings):
         kvp_group=(0,),
         attn_tp_group=tuple(range(8)),
     )
+    # A KVP config names a GPU; the leaf's tensors stay on the CPU.
+    monkeypatch.setattr(configs.torch, "device", lambda _: SimpleNamespace(type="cuda"))
     spec = replace(
         spec,
         num_attention_heads=settings.pop("heads", 64),
@@ -993,6 +996,11 @@ def _row_shard_leaf(monkeypatch, platform, **settings):
     )
     config = replace(config, components=(spec,), **settings)
     monkeypatch.setattr(dsa, "current_platform", lambda: platform)
+    monkeypatch.setattr(dsa_configs, "current_platform", lambda: platform)
+    # The registry holds the host's cores, not those of ``platform``.
+    monkeypatch.setattr(
+        dsa_configs, "_dsa_prefill_core_shards_rows", lambda _: core_shards_rows
+    )
     monkeypatch.setattr(
         dsa.DSABackend,
         "_make_dense_leaf",
@@ -1024,6 +1032,8 @@ def _row_shard_leaf(monkeypatch, platform, **settings):
         ({"tp": 1, "attn_tp_group": (0,)}, False, False),
         ({"attn_tp_group": (0, 1)}, False, False),
         ({"kvp_group": (0, 1)}, False, False),
+        ({"kvp_size": 8, "kvp_group": tuple(range(8))}, True, False),
+        ({"kvp_size": 8, "kvp_group": tuple(range(8)), "is_draft": True}, False, False),
         ({"qcp_group": (0, 1)}, False, False),
         ({"dtype": torch.float16}, False, True),
         ({"kv_cache_dtype": torch.float8_e4m3fn}, False, True),
@@ -1065,6 +1075,55 @@ def test_row_shard_prefill_admission(monkeypatch, vendor, settings, amd, nvidia)
     expected = nvidia if platform.is_nvidia else amd
     assert leaf._row_shard_prefill is expected
     assert connected == ([leaf.attn_tp_group] if expected else [])
+
+
+@pytest.mark.parametrize(
+    "core,expected",
+    [("gluon_dsa_prefill_gfx950", True), ("flashinfer_trtllm_dsa_prefill", False)],
+)
+def test_kvp_row_shard_prefill_follows_the_registry(monkeypatch, core, expected):
+    # A selective prefill gathers its KVP history on every vendor. The selected
+    # core, not the vendor, decides whether its rows are split.
+    platform = replace(current_platform(), vendor="nvidia")
+    monkeypatch.setitem(dsa.global_server_args_dict, "numerics", "auto")
+    monkeypatch.setitem(dsa.global_server_args_dict, "enable_prefill_throwaway", True)
+    monkeypatch.setattr(
+        dsa, "select_kernel", lambda *a, **kw: SimpleNamespace(name=core)
+    )
+    leaf, connected = _row_shard_leaf(
+        monkeypatch, platform, kvp_size=8, kvp_group=tuple(range(8))
+    )
+    assert not leaf._row_shard_prefill and not connected
+    leaf.configure_runtime(block_granularity=128, virtual_block_count=17, shard_count=8)
+    assert leaf._row_shard_prefill is expected
+    assert connected == ([leaf.attn_tp_group] if expected else [])
+
+
+@pytest.mark.parametrize("is_draft", [False, True])
+def test_kvp_history_rows_split_over_the_owners(monkeypatch, is_draft):
+    # A core that declares ``row_shard`` splits the gathered rows over the KVP
+    # group. The leaf then has no row shard over attention TP.
+    platform = replace(current_platform(), vendor="nvidia")
+    monkeypatch.setitem(dsa.global_server_args_dict, "numerics", "auto")
+    monkeypatch.setitem(dsa.global_server_args_dict, "enable_prefill_throwaway", False)
+    monkeypatch.setattr(
+        dsa,
+        "select_kernel",
+        lambda *a, **kw: SimpleNamespace(name="flashinfer_trtllm_dsa_prefill"),
+    )
+    owners = tuple(range(8, 16))
+    leaf, connected = _row_shard_leaf(
+        monkeypatch,
+        platform,
+        core_shards_rows=True,
+        kvp_size=8,
+        kvp_group=owners,
+        is_draft=is_draft,
+    )
+    leaf.configure_runtime(block_granularity=128, virtual_block_count=17, shard_count=8)
+    assert leaf._history_prefill is leaf._history_rows_sharded is (not is_draft)
+    assert not leaf._row_shard_prefill
+    assert connected == ([] if is_draft else [owners])
 
 
 @pytest.mark.parametrize(
@@ -1153,7 +1212,58 @@ def test_row_shard_prefill_cutoff_and_heads(monkeypatch, vendor, minimum, core_h
             run(minimum, 12, torch.bfloat16, **{key: lens})
 
 
-def test_gfx950_prefill_pair_matches_local_heads(monkeypatch):
+def test_gfx950_gathered_history_splits_long_groups_only(monkeypatch):
+    """Under KVP the row shard runs over gathered pages, never over the pool,
+    and does not limit the gathered history."""
+    platform = replace(current_platform(), vendor="amd", arch_version=ArchVersion(9, 5))
+    monkeypatch.setitem(dsa.global_server_args_dict, "numerics", "auto")
+    monkeypatch.setattr(
+        dsa,
+        "select_kernel",
+        lambda *a, **kw: SimpleNamespace(name="gluon_dsa_prefill_gfx950"),
+    )
+    group = tuple(range(8))
+    leaf, _ = _row_shard_leaf(monkeypatch, platform, kvp_size=8, kvp_group=group)
+    leaf.configure_runtime(block_granularity=128, virtual_block_count=17, shard_count=8)
+    assert leaf._history_prefill and not leaf._history_rows_sharded
+    layer = SimpleNamespace(head_dim=576, logit_cap=0, scaling=0.125)
+    kv = torch.empty(64, 512, dtype=torch.bfloat16)
+    sharded = []
+    monkeypatch.setattr(
+        leaf,
+        "_forward_row_shard_sparse_prefill",
+        lambda **kw: sharded.append(kw["q_view"].shape[0]) or kw["kv_cache"],
+    )
+    monkeypatch.setattr(dsa, "dsa_prefill", lambda **kw: "local")
+    monkeypatch.setattr(dsa, "_with_local_partial", lambda state, partial: state)
+    minimum = dsa._ROW_SHARD_MIN_ROWS
+
+    def run(rows, partial=None):
+        slots = torch.zeros(1, 2048, dtype=torch.int32).expand(rows, -1)
+        q = torch.empty(1, 8, 576, dtype=torch.bfloat16).expand(rows, -1, -1)
+        return leaf._prefill_rows(layer, q, kv, slots, slots[:, 0], None, 64, partial)
+
+    assert run(minimum) is kv and sharded == [minimum]
+    assert run(minimum - 1) == run(minimum, (kv, kv)) == "local"
+    assert sharded == [minimum]
+
+    leaf.history_prefill = SimpleNamespace(groups=())
+    monkeypatch.setattr(leaf, "_attend_history_pages", lambda groups, **kw: kv)
+    slots = torch.zeros(minimum, 2048, dtype=torch.int32)
+    leaf.forward_sparse_prefill(
+        q=torch.empty(minimum, 8, 576, dtype=torch.bfloat16),
+        layer=SimpleNamespace(**vars(layer), layer_id=0, v_head_dim=512),
+        token_to_kv_pool=SimpleNamespace(get_key_buffer=lambda _: kv),
+        kv_seq_lens=None,
+        topk_slots=slots,
+        topk_lens=slots[:, 0],
+        max_seq_len=64,
+    )
+    assert sharded == [minimum]
+
+
+@pytest.mark.parametrize("kvp", [False, True])
+def test_gfx950_prefill_pair_matches_local_heads(monkeypatch, kvp):
     import math
     from functools import partial
 
@@ -1232,12 +1342,30 @@ def test_gfx950_prefill_pair_matches_local_heads(monkeypatch):
     queries = []
     for rank, block in enumerate(blocks):
         leaf, _ = _row_shard_leaf(
-            monkeypatch, platform, heads=world * heads, attn_tp_rank=rank
+            monkeypatch,
+            platform,
+            heads=world * heads,
+            attn_tp_rank=rank,
+            **(dict(kvp_size=world, kvp_group=tuple(range(world))) if kvp else {}),
         )
         leaf.kernel_solution = "gluon"
         leaf.configure_runtime(
-            block_granularity=128, virtual_block_count=2, shard_count=1
+            block_granularity=128,
+            virtual_block_count=2,
+            shard_count=len(leaf.kvp_group),
         )
+        gathers = []
+        if kvp:
+            plane = torch.full((64, 576), 99, dtype=torch.bfloat16)
+            pool = SimpleNamespace(get_key_buffer=[plane, cache[1]].__getitem__)
+            leaf._history_workspace = SimpleNamespace(kv=None)
+
+            def gather(kv, row_bytes, group, workspace):
+                assert kv is plane and row_bytes == 1152
+                gathers.append(group)
+                return cache[0]
+
+            monkeypatch.setattr(leaf, "_gather_history_pages", gather)
 
         def transfer(output, value, group, *, input_split_sizes, output_split_sizes):
             assert group == tuple(range(world))
@@ -1263,7 +1391,12 @@ def test_gfx950_prefill_pair_matches_local_heads(monkeypatch):
             softmax_scale=scale,
             slot_order="selection",
         )
-        if rank == 0:
+        if kvp:
+            for plan in (None, SimpleNamespace(groups=("a", "b"))):
+                leaf.history_prefill = plan
+                assert leaf.forward_row_shard_prefill_pair(**inputs) is None
+            leaf.history_prefill = SimpleNamespace(groups=("all",))
+        if rank == 0 and not kvp:
             for change in (
                 dict(q=block[:-1]),
                 dict(q=query[:-1]),
@@ -1281,6 +1414,7 @@ def test_gfx950_prefill_pair_matches_local_heads(monkeypatch):
                 )
         result = leaf.forward_row_shard_prefill_pair(**inputs)
         assert result.shape == (rows, heads, 512)
+        assert gathers == (["all"] if kvp else [])
         results.append(result)
 
     # Complete the inverse all-to-all after all eight owners produced their rows.

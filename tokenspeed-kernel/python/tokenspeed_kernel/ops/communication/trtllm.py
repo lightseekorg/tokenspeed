@@ -2121,8 +2121,8 @@ if current_platform().is_nvidia:
                 (self.tp_size * max_rows, hidden), dtype=torch.bfloat16, device=device
             )
 
-        def gather(self, inputs):
-            """Return borrowed [TP*M,H] BF16 rows, valid until the next gather."""
+        def gather(self, inputs, out=None):
+            """Return [TP*M,H] BF16 rows: ``out``, or borrowed until the next gather."""
             if (
                 inputs.dtype != torch.bfloat16
                 or not inputs.is_contiguous()
@@ -2130,10 +2130,18 @@ if current_platform().is_nvidia:
                 or not 0 < inputs.shape[0] <= self.max_rows
             ):
                 raise ValueError("Invalid TRT-LLM AllGather input")
+            rows = self.tp_size * inputs.shape[0]
+            if out is None:
+                out = self.out[:rows]
+            elif (
+                out.shape != (rows, self.hidden)
+                or out.dtype != torch.bfloat16
+                or not out.is_contiguous()
+            ):
+                raise ValueError("Invalid TRT-LLM AllGather destination")
             from tokenspeed_kernel.thirdparty.cuda.trtllm import trtllm_allgather_fusion
 
             local = inputs.view(-1, self.kernel_hidden)
-            out = self.out[: self.tp_size * inputs.shape[0]]
             trtllm_allgather_fusion(
                 allgather_in=local,
                 world_size=self.tp_size,
@@ -2264,13 +2272,14 @@ if current_platform().is_nvidia:
         solution="trtllm",
         signatures=format_signatures(("inputs",), "dense", {torch.bfloat16}),
     )
-    def trtllm_allgather(state, inputs):
-        """Gather BF16 [M,H] rows into borrowed [TP*M,H] subgroup-rank order.
+    def trtllm_allgather(state, inputs, out=None):
+        """Gather BF16 [M,H] rows into [TP*M,H] subgroup-rank order.
 
         state is a preallocated TrtllmAllGatherState. All peers call on one
-        serialized stream; finish reading the returned view before the next call.
+        serialized stream. The rows land in ``out``, contiguous [TP*M,H] BF16,
+        or else in a borrowed view; finish reading it before the next call.
         """
-        return state.gather(inputs)
+        return state.gather(inputs, out)
 
     class TrtllmReduceScatterState:
         """Own peer scratch shared by sequential layers, not by concurrent streams.
@@ -2296,9 +2305,7 @@ if current_platform().is_nvidia:
                 raise ValueError(
                     "Lamport BF16 TRT-LLM reduction width must be divisible by 8"
                 )
-            # Bound allocation and prevent the native wrapper silently selecting
-            # two-shot on inputs larger than its signed-int32 Lamport address space.
-            if self.tp_size * self.tp_size * max_rows * hidden * 2 >= 2**31 - 2**21:
+            if max_rows > self.max_rows_for(self.tp_size, hidden):
                 raise ValueError("TRT-LLM reduction exceeds one-shot Lamport capacity")
             self.group = group
             self.max_rows = max_rows
@@ -2320,6 +2327,15 @@ if current_platform().is_nvidia:
             # The native helper's destroy routine frees shared IPC allocations,
             # but not the separately allocated local ring-control flags.
             self.control_ptr = self.workspace[-1].item()
+
+        @staticmethod
+        def max_rows_for(tp_size: int, hidden: int) -> int:
+            """Most rows per rank of a state the kernel addresses in int32.
+
+            A Lamport slot holds ``tp_size**2 * rows * hidden`` BF16 values, and the
+            kernel offsets its third slot by twice that in signed 32-bit bytes.
+            """
+            return (2**30 - 1) // (tp_size * tp_size * hidden * 2)
 
         def input_buffer(self, rows: int) -> torch.Tensor:
             """Borrow a local GEMM destination; peers never read this buffer."""

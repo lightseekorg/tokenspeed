@@ -212,6 +212,7 @@ from tokenspeed.runtime.layers.vocab_parallel_embedding import (
 )
 from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
 from tokenspeed.runtime.model_loader.weight_utils import (
+    SAFE_WEIGHTS_INDEX_NAME,
     bind_checkpoint_dir,
     default_weight_loader,
 )
@@ -5389,8 +5390,17 @@ class DeepseekV41Model(nn.Module):
                     ),
                 )
             else:
+                namespace = (
+                    f"group-{mapping.rank // group_size}"
+                    if group_size < mapping.world_size
+                    else None
+                )
                 self.engram_group = EngramGroup(
-                    group_size, store_path, device, host=host_table
+                    group_size,
+                    store_path,
+                    device,
+                    host=host_table,
+                    namespace=namespace,
                 )
             engram_storage = self.engram_group
         elif host_table and config.engram_layer_ids:
@@ -7042,8 +7052,6 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         checkpoint_dir = self._checkpoint_dir
         if checkpoint_dir is None:
             return
-        from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
-
         from tokenspeed.runtime.model_loader.weight_utils import open_safetensors_slice
 
         index_path = os.path.join(checkpoint_dir, SAFE_WEIGHTS_INDEX_NAME)

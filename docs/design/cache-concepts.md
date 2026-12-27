@@ -818,9 +818,11 @@ the GPU workspace. Restore copies the complete dense and convolution states
 and starts the restored slot with an accepted count of zero and an unseeded
 ring, so its first verify reads the restored block. A remote peer
 does not observe stream order: with peers, a plan whose retractions publish
-such an endpoint carries a `state_commit_fence`; the data plane acknowledges
-it on the execution stream right behind the folds, and the scheduler refuses
-peer pins of those blocks until the ACK (RFC 0004, "Pin").
+such an endpoint (or whose lone-request compaction relocates Device pages via
+`pages_to_copy`) carries a `state_commit_fence`; the data plane acknowledges
+it on the execution stream behind the folds and device copies, and
+the scheduler refuses peer pins of those blocks until the ACK (RFC 0004,
+"Pin").
 
 State groups may additionally restrict reusable checkpoints with
 `checkpoint_granularity`: intermediate prefill forwards end on its multiples,
@@ -1007,7 +1009,13 @@ Cache recipes size per-slot records, pre-convolution rings (`T + 3` rows of
 `retained_slot_state` to `RequestSlotLayout(max_bs).capacity` rows via
 `kda_execution_slot_bytes`, independent of `max_resident_requests`. Routing and
 `prepared_round_state` are budgeted by verify batch size; prefill-only engines
-allocate no decode records. On Kimi-K3 TP8 (`T = 4`, `C = 16`, 69 layers,
+allocate no decode records. Every decode round runs the retained verify and
+commit, ordinary decode with a window of one, so a decode role allocates this
+workspace when its pool binds (the recipe's `uses_paged_state_verify`), in the
+restorable attention-state region, and no commit or startup warmup depends on
+an earlier forward having allocated it. GLM-5.3-Flash's planned workspace also
+holds its request-local KPool tails, which the cache pool allocates itself
+(`pool_workspace_bytes`). On Kimi-K3 TP8 (`T = 4`, `C = 16`, 69 layers,
 4,608 BF16 channels): 4.245 MiB ring + 19.41 MiB FP32 records + 8 B state =
 23.65 MiB/slot. Adding LCM pages grows dense checkpoint capacity without
 growing the record budget.
@@ -1594,11 +1602,15 @@ Its state lives in components it composes, each behind its own interface:
 `CacheStore` (`cache_store.h`) owns the cache's structure -- the groups, their
 geometry and match order, the boundary and checkpoint trees, the facts the
 group specs fix -- with the group geometry queries over them; `CacheEvictor`
-(`cache_evictor.h`) is how an entry leaves either tier's index, with the
-write-back records Device evictions leave and the eviction counters;
+(`cache_evictor.h`) is how an entry leaves any tier's index, with the
+write-back records Device evictions leave, the eviction counters, and the GDS
+rank worker lifecycle (configuration, planning-round synchronization,
+statistics, and shutdown);
 `HostCache` (`host_cache.h`) is Host L2 -- its allocation and the placement
 plans that choose Host victims, Host publication and queries, the settlement
 of eviction write-backs, the stores queued for the Host;
+`DiskCache` (`disk_cache.h`) is the local SSD tier below Host and owns the
+synchronous Disk GDS eviction index;
 `PrefixProber` (`prefix_prober.h`) is read-only prefix matching over both
 tiers (`ProbePromptPrefix` and the probes below); `StorageQueries`
 (`storage_queries.h`) is the L3 storage side of matching -- the keys to ask
@@ -1607,10 +1619,12 @@ storage for and the Host blocks a storage read lands in;
 admissions checkpoint retention ranks by; `SessionRegistry`
 (`session_registry.h`) keeps each access epoch's cache owner. Callers reach
 the components through the coordinator's accessors (`Store()`,
-`Evictor()`, `Prober()`, `Storage()`, `History()`, `Host()`). The coordinator orchestrates
+`Evictor()`, `Prober()`, `Storage()`, `History()`, `Host()`, `Disk()`).
+`CacheCoordinator::ConfigureEviction` is the single entry that configures the
+store, evictor, and disk tier together. The coordinator orchestrates
 the request-level operations that change the cache -- admit, publish,
 restore, free -- over them, and choosing Device victims stays with the
-planner (`DeviceEvictionPlanner`). The admission vocabulary (`PrefixProbe`,
+planners (`DeviceEvictionPlanner` and the GDS planners). The admission vocabulary (`PrefixProbe`,
 `AdmissionResult`, …) is in `admission_types.h`. A rare path works through the same interfaces:
 `LoneRequestAdmission` (`lone_request_admission.h`, `scheduler.md` §1.4)
 supplies its eviction planner through `CacheCoordinator::AdmitWith` and moves

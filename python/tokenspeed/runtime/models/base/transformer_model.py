@@ -22,9 +22,10 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 from torch import nn
-from transformers import PretrainedConfig
 
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import ForwardContext
@@ -37,6 +38,9 @@ from tokenspeed.runtime.models.base.aux_capture import (  # noqa: F401 (re-expor
 )
 from tokenspeed.runtime.models.base.decoder_layer import BaseDecoderLayer
 from tokenspeed.runtime.utils import add_prefix, make_layers
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
 
 
 class BaseTransformerModel(AuxCaptureModelMixin, nn.Module):

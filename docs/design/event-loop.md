@@ -417,7 +417,11 @@ order on every rank, so overlapping groups retain symmetric heap offsets.
 With `--allreduce-quantization`, the quantized fused all-reduce of the
 attention TP group reserves its Iris heap bytes at the start of this phase,
 before any preparation creates the heap, and allocates its mailboxes after
-the ordinary reductions, sized by the largest forward.
+the ordinary reductions, sized by the largest forward. The groups a model
+declares for the Lamport two-shot all-reduce (`lamport_two_shot_capacities`,
+sized by the largest decode forward) follow the same pattern: their heap is
+reserved at the start of the phase and the two-shot is prepared right after
+the ordinary reductions, before graph capture.
 Pipeline, weight-sharing and named groups keep their separate communication
 lifecycles.
 
@@ -875,6 +879,10 @@ entry and keeps automatic collection off until it exits. Decode captures
 those collections, and any automatic one during a decode capture, walk only
 what the captures created; an enforce-eager boot runs none of this.
 `--enable-cudagraph-gc` keeps the heap unfrozen.
+
+Forward reload unfreezes the heap before releasing old graphs. The final
+capture can keep the heap frozen through the transition back to serving.
+A veto on any rank unfreezes it before rollback releases the failed capture.
 
 ### Issuing-thread profiling
 
@@ -1413,6 +1421,12 @@ replays without zeroing. The executor registers the region before warmup and
 capture; it keeps both their addresses and their zeros across a release.
 Kernel packages' own per-stream caches (the AMD split-K partials and gfx950
 DSA top-k workspaces) join it through `add_state_region_setter`.
+
+The executor allocates persistent M-RoPE decode deltas in `executor_inputs`.
+The registered workspace region owns cached attention buffers, KV counters,
+GDN decode indices and cuBLASLt FP4 buffers, including those created after
+warmup. Both regions preserve addresses and contents across weights release
+and resume.
 
 The default generator's graph seed and offset join the CPU-backed region when
 registered, before CUDA capture begins. They keep their addresses and values
@@ -2228,7 +2242,7 @@ For orientation, one `EventLoop::round`:
    `dispatch_prefetch` (advancing L3/Disk/Peer Host-tier prefetching through
    the same single policy without planning a forward or device cache ops) and
    poll transfers, yielding briefly in `wait_for_head_forward` (opening a peer
-   progress window when copies are clear) when the round produced no other
+   progress window) when the round produced no other
    work. Otherwise plan
    (`next_execution_plan`), count its cache ops, finish the
    requests the plan aborted (`plan.aborts`: a capacity retraction whose
@@ -2267,7 +2281,9 @@ For orientation, one `EventLoop::round`:
    a source may be re-granted and zeroed by this very plan -- or re-granted
    as another group's copy destination, which the arena writes only after
    every pair reading those byte ranges; a destination is never zeroed;
-   no op id, no ACK), then
+   no op id or ACK for private copies, while with peers lone-request
+   compaction destinations are acknowledged by the plan's
+   `state_commit_fence`), then
    page zeroing (the new owner's sanitization of the fresh pages nothing
    fills whole: a copy destination and a block a remote landing fills are
    left out), then the Device-bound copies
@@ -2611,8 +2627,10 @@ KV arrival is measured separately.
 ## Recurrent-state materialization feedback
 
 Retained KDA and GDN histories use scheduler cache operations for retraction
-folds. The data plane records `StateCommitDone` after the fold, and peer
-exports wait on this acknowledgment for the affected State pages.
+folds, and lone-request compaction attaches its relocated Device copy
+destinations to the same plan `state_commit_fence`. The data plane records
+`StateCommitDone` on the execution stream behind the folds and device
+copies, and peer exports wait on this acknowledgment for the affected pages.
 
 For single-round GDN replay, the data plane retires snapshot and abort slots
 before running the corresponding plan. Releases use the same forward queue
@@ -2628,7 +2646,7 @@ the latest issued fence.
 
 A registered TP8/KVP8 replica has a private CPU mesh for peer progress. While the
 control thread waits in forward execution, completion, or attention-DP agreement,
-it can lend the scheduler to the peer worker when device copies are clear. Each
+it can lend the scheduler to the peer worker. Each
 member reports its scheduler round, wait site and forward sequence on that mesh.
 Only a matching window on every member permits a protocol step. The ordinary
 replica round also advances the same state machine and delivers its events to

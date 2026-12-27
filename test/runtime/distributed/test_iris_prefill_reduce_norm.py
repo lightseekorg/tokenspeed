@@ -408,10 +408,10 @@ def _exactness(rank, mapping, device):
     # A zero residual in the cancellation columns preserves the unit difference.
     residual[:, : len(placements)] = 0
     pending, gate_residual = manager.post_mlp_fused(partial.clone(), residual, ctx)
-    ordinary_gate = legacy.complete_output(partial.clone(), residual, ctx)
+    ordinary_gate = sum(legacy.reduce_output(partial.clone(), residual, ctx))
     assert not _bits_equal(ordinary_gate, complete + residual)
     assert _bits_equal(
-        manager.complete_output(pending, gate_residual, ctx), complete + residual
+        sum(manager.reduce_output(pending, gate_residual, ctx)), complete + residual
     )
 
     for boundary_norm, combine_order in (("unfused", "rank"), ("fused", "slot")):
@@ -427,7 +427,7 @@ def _exactness(rank, mapping, device):
         reduced, gate_residual = vetoed.post_mlp_fused(producer_rows, residual, ctx)
         expected = ordinary_gate if combine_order == "rank" else complete + residual
         assert _bits_equal(
-            vetoed.complete_output(reduced, gate_residual, ctx), expected
+            sum(vetoed.reduce_output(reduced, gate_residual, ctx)), expected
         )
 
 

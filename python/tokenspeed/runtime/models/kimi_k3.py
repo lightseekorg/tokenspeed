@@ -133,8 +133,9 @@ from tokenspeed.runtime.distributed.comm_ops import (
     all_gather,
     all_reduce,
     can_acquire_all_reduce_outputs,
+    prepare_token_rsag,
     reduce_scatter,
-    token_all_gather,
+    token_add3_all_gather,
     token_reduce_scatter,
 )
 from tokenspeed.runtime.distributed.mapping import DenseLayerMapping, Mapping
@@ -218,8 +219,10 @@ from tokenspeed.runtime.models.kimi_k3_comm import (
     K3MoeTailComm,
     ProjectedWindows,
     RowWindows,
+    attention_dp_moe_takes_owned_rows,
     moe_takes_owned_rows,
     project_attention_partial,
+    residual_rows_stay_owned,
 )
 from tokenspeed.runtime.models.kimi_k3_projection import (
     KimiKDAColumnProj,
@@ -1106,10 +1109,10 @@ _K3_SHARDED_RESIDUAL_MIN_TOKENS = 1024
 
 
 class _ShardedResidualStream:
-    """Per-forward state of a TP8 residual stream kept row-sharded across layers.
+    """Per-forward state of a residual stream kept row-sharded across layers.
 
-    Rank ``r`` keeps rows ``[r * local_rows, ...)``, ``local_rows = ceil(rows /
-    8)``, ``owned_rows`` of them (fewer on the last ranks of an uneven split).
+    Rank ``r`` keeps ``owned_rows`` consecutive rows from ``first_row``, as the
+    junction that keeps them splits the rows (``K3AttnComm.owned_span``).
     A MoE tail that finishes its rank's consecutive residual rows can push the
     next layer's mixed, normalized input instead of the residual (``activation``),
     leaving ``prefix_sum`` with this rank's rows only (``sharded``), plus the
@@ -1123,19 +1126,12 @@ class _ShardedResidualStream:
         self.group = group
         self.rows = rows
         self.local_rows = ceil_div(rows, world_size)
-        self.first_row, self.owned_rows = self.owned_span(rows, rank, world_size)
+        self.first_row, self.owned_rows = K3AttnComm.owned_span(rows, rank)
         self.next_mix: _AttnResMixSpec | None = None
         self.activation: torch.Tensor | None = None
         self.projection: torch.Tensor | None = None
         self.sharded = False
         self.sharded_blocks: list[int] = []
-
-    @staticmethod
-    def owned_span(rows: int, rank: int, world_size: int) -> tuple[int, int]:
-        """The first row and the count of the rows ``rank`` keeps of ``rows``."""
-        local_rows = ceil_div(rows, world_size)
-        first_row = min(rank * local_rows, rows)
-        return first_row, min(local_rows, rows - first_row)
 
     def gather(self, prefix: torch.Tensor) -> torch.Tensor:
         """Return every row of a residual that holds this rank's rows."""
@@ -3028,6 +3024,11 @@ class KimiLinearMoE(nn.Module):
                     top_k=self.top_k,
                     num_experts=self.num_physical_experts,
                     dtype=self.gate.weight.dtype,
+                    dispatch_format=(
+                        None
+                        if self.experts.input_quantizer is None
+                        else self.experts.input_quantizer.format
+                    ),
                 )
                 if (
                     self.moe_alltoall is None
@@ -3844,7 +3845,10 @@ class KimiLinearMoE(nn.Module):
         hidden_states: torch.Tensor,
         prefix_sum: torch.Tensor,
         ctx: ForwardContext,
-    ) -> torch.Tensor:
+        *,
+        prefix_is_sharded: bool,
+        next_mix: _AttnResMixSpec | None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, None]:
         """Keep dense work local and dispatch/combine only routed expert activations.
 
         Each attention-TP rank routes a disjoint slice of its replica's rows
@@ -3852,7 +3856,11 @@ class KimiLinearMoE(nn.Module):
         attention-TP group and read all of the replica's rows; their partial
         sums reduce-scatter onto the slices, and the outputs gather back.
         In decode graphs, the shared reduction overlaps routed normalization
-        and up projection after EP combine.
+        and up projection after EP combine. A sharded ``prefix_sum`` holds
+        this rank's slice only; given ``next_mix`` where the owned-row
+        junction serves, the slice's owner mixes the next layer's input and
+        every rank collects it, returning ``(slice of the residual, the
+        input, None)`` instead of gathering the residual.
         """
         counts = (
             ctx.collective_global_num_tokens
@@ -3865,7 +3873,7 @@ class KimiLinearMoE(nn.Module):
             counts is None
             or len(counts) != self.mapping.world_size
             or replica_tokens != counts[replica_rank_start]
-            or prefix_sum.shape != hidden_states.shape
+            or (not prefix_is_sharded and prefix_sum.shape != hidden_states.shape)
         ):
             raise ValueError(
                 "Kimi-K3 attention DP requires matching collective token counts."
@@ -3882,7 +3890,11 @@ class KimiLinearMoE(nn.Module):
         num_tokens = replica_slices[self.mapping.attn.tp_rank]
         start = sum(replica_slices[: self.mapping.attn.tp_rank])
         local_hidden = hidden_states.narrow(0, start, num_tokens)
-        local_prefix = prefix_sum.narrow(0, start, num_tokens)
+        if prefix_is_sharded and prefix_sum.shape[0] != num_tokens:
+            raise ValueError("A sharded residual must hold this rank's slice")
+        local_prefix = (
+            prefix_sum if prefix_is_sharded else prefix_sum.narrow(0, start, num_tokens)
+        )
 
         routing_out = None
         if self.execution_plan.use_mega_moe:
@@ -4006,6 +4018,31 @@ class KimiLinearMoE(nn.Module):
                             (0, self.routed_hidden // 16), dtype=torch.uint8
                         ),
                     )
+            elif (
+                self.moe_alltoall is not None
+                and (quantizer := self.experts.input_quantizer) is not None
+            ):
+                # Send the experts' quantized input: fewer bytes, one quantize per row.
+                routed_input = quantizer.quantize(routed_input, pdl_enabled())
+
+            if shared_communication is None and replica_tokens > 0:
+                # After the routed front where main dispatches next: beside the front the shared GEMMs slow it.
+                branch = (
+                    fork.branch
+                    if self.execution_plan.owns_ep_communication
+                    else fork.branch_after_main
+                )
+                with branch():
+                    if shared_activated is None:
+                        # The TP partial stays live until RS on this same stream.
+                        # Intervening routed communication uses the separate EP group.
+                        shared_output = self.shared_experts(
+                            hidden_states, down_out=shared_out
+                        )
+                    else:
+                        shared_output = kimi3_shared_down_projection(
+                            shared_activated, self.shared_experts.down_proj.weight
+                        )
 
             if shared_communication is not None:
                 # Never overlap shared AG with routed communication, including
@@ -4015,9 +4052,11 @@ class KimiLinearMoE(nn.Module):
             if self.execution_plan.owns_ep_communication:
                 pass
             elif self.moe_alltoall is not None:
-                routed_input, topk_ids, topk_weights = self.moe_alltoall.dispatch(
-                    routed_input, topk_ids, topk_weights, max_tokens
+                # FP32 weights take the sentinel protocol; BF16 round-trips exactly.
+                routed_input, topk_ids, received_weights = self.moe_alltoall.dispatch(
+                    routed_input, topk_ids, topk_weights.float(), max_tokens
                 )
+                topk_weights = received_weights.to(topk_weights.dtype)
             else:
                 prequantized = isinstance(routed_input, tuple)
                 payloads = (
@@ -4049,19 +4088,6 @@ class KimiLinearMoE(nn.Module):
                     with fork.branch_after_main():
                         shared_output = shared_communication.reduce_outputs(
                             shared_output, num_tokens
-                        )
-
-            if shared_communication is None and replica_tokens > 0:
-                with fork.branch():
-                    if shared_activated is None:
-                        # The TP partial stays live until RS on this same stream.
-                        # Intervening routed communication uses the separate EP group.
-                        shared_output = self.shared_experts(
-                            hidden_states, down_out=shared_out
-                        )
-                    else:
-                        shared_output = kimi3_shared_down_projection(
-                            shared_activated, self.shared_experts.down_proj.weight
                         )
 
             routing = StandardTopKOutput(
@@ -4129,6 +4155,29 @@ class KimiLinearMoE(nn.Module):
 
         addends = None
         if split_projection:
+            owned = (
+                None
+                if next_mix is None
+                else K3AttnComm.mix_summed_rows(
+                    local_prefix,
+                    projected if num_tokens else local_prefix,
+                    shared_output,
+                    replica_tokens,
+                    start,
+                    next_mix.block_residual,
+                    next_mix.num_valid_blocks,
+                    (
+                        next_mix.res_weight,
+                        next_mix.rms_weight,
+                        next_mix.out_norm_weight,
+                    ),
+                    eps=next_mix.eps,
+                    out_norm_eps=next_mix.out_norm_eps,
+                    block_write_idx=next_mix.block_write_idx,
+                )
+            )
+            if owned is not None:
+                return (*owned, None)
             # Empty owners must join the same fused gather as their peers.
             output = local_prefix
             addends = (projected if num_tokens else local_prefix, shared_output)
@@ -4153,7 +4202,7 @@ class KimiLinearMoE(nn.Module):
                 eps=None,
             )
         if self.mapping.attn.tp_size > 1:
-            output = token_all_gather(output, tp_group, replica_slices, addends=addends)
+            output = token_add3_all_gather(output, tp_group, replica_slices, addends)
         return output
 
     def forward(
@@ -4175,7 +4224,7 @@ class KimiLinearMoE(nn.Module):
         Reduce routed output and, for small batches, the shared shard inside
         the stream fork. Join before projecting and assembling the output.
         When ``prefix_is_sharded`` is true, ``prefix_sum`` contains this rank's
-        consecutive rows (``_ShardedResidualStream.owned_span``). The AMD tail
+        consecutive rows (``K3AttnComm.owned_span``). The AMD tail
         consumes them directly or gathers the residual before a path that
         expects every row; the shared branch injects the column block the
         attention's row junction stored where it did. Given ``next_mix``, a
@@ -4191,19 +4240,26 @@ class KimiLinearMoE(nn.Module):
         filler, route to none. None routes every row.
         """
         if prefix_is_sharded and (
-            not moe_takes_owned_rows(self.mapping)
+            not residual_rows_stay_owned(self.mapping)
             or self.native_latent_moe is not None
             or prefix_sum.shape[1] != hidden_states.shape[1]
-            or prefix_sum.shape[0] > ceil_div(hidden_states.shape[0], 8)
+            or prefix_sum.shape[0]
+            > ceil_div(hidden_states.shape[0], self.mapping.attn.tp_size)
         ):
             raise ValueError(
-                "A residual with only this rank's rows requires matching TP8 groups and at most an eighth of the token rows, rounded up"
+                "A residual with only this rank's rows requires a MoE that takes them and at most its share of the token rows"
             )
         if self.mapping.attn.dp_size > 1 and self.mapping.moe.tp_ep_size > 1:
             if ctx is None:
                 raise ValueError("Kimi-K3 attention DP requires a ForwardContext.")
             # These two paths route every row; live_rows bounds only the paths below.
-            return self._forward_attn_dp(hidden_states, prefix_sum, ctx)
+            return self._forward_attn_dp(
+                hidden_states,
+                prefix_sum,
+                ctx,
+                prefix_is_sharded=prefix_is_sharded,
+                next_mix=next_mix,
+            )
 
         if self.execution_plan.use_native:
             return self._forward_amd(
@@ -4891,15 +4947,15 @@ class KimiLinearDecoderLayer(nn.Module):
             h,
             self.self_attn.o_proj,
         )
+        owned_stream = stream is not None and K3AttnComm.owns_rows(h.shape[0])
         mixes_for_moe = (
             (
-                projection_out is not None
-                or (stream is not None and K3AttnComm.owns_rows(h.shape[0]))
+                (projection_out is not None and moe_takes_owned_rows(self.mapping))
+                or (owned_stream and residual_rows_stay_owned(self.mapping))
             )
             and self.is_moe_layer
             and isinstance(self.block_sparse_moe, KimiLinearMoE)
             and self.block_sparse_moe.native_latent_moe is None
-            and moe_takes_owned_rows(self.mapping)
         )
         # The MoE's input mix takes the projection's row windows as they land.
         if mixes_for_moe and not K3AttnComm.owns_rows(h.shape[0]):
@@ -5715,9 +5771,13 @@ class KimiLinearModel(nn.Module):
         ):
             return None
         mapping = self.mapping
+        # The attention-DP tail keeps rows only at the owned-row junction's widths.
+        attention_dp = K3AttnComm.owns_rows(rows) and attention_dp_moe_takes_owned_rows(
+            mapping
+        )
         if (
             mapping.pp_size != 1
-            or not moe_takes_owned_rows(mapping)
+            or not (moe_takes_owned_rows(mapping) or attention_dp)
             or self.norm is None
         ):
             return None
@@ -6244,6 +6304,23 @@ class KimiLinearForCausalLM(BaseCausalLM):
                 attn_comm.prepare_attnres_junction(min(max_num_tokens, decode_rows))
                 or prepared
             )
+        if self.mapping.attn.has_dp and self.mapping.attn.tp_size > 1:
+            # The attention-DP MoE tail moves decode rows over attention TP.
+            decode_rows = (
+                global_server_args_dict["max_num_seqs"]
+                // self.mapping.attn.dp_size
+                * _decode_verify_width()
+            )
+            prepared = (
+                prepare_token_rsag(
+                    self.mapping.attn.tp_group,
+                    self.config.hidden_size,
+                    ceil_div(
+                        min(max_num_tokens, decode_rows), self.mapping.attn.tp_size
+                    ),
+                )
+                or prepared
+            )
         prepared = self._prepare_decode_chain() or prepared
         prepared = self._prepare_moe_tail() or prepared
         return bool(shared_mlps) or prepared
@@ -6739,8 +6816,12 @@ class KimiLinearForCausalLM(BaseCausalLM):
             if not is_scale and loaded_weight.dtype not in _FP8_WEIGHT_DTYPES:
                 return False  # bf16 checkpoints keep the existing fused path
             entry = fp8_fused_pending.setdefault(base, {})
-            entry[f"{leaf}.{'scale' if is_scale else 'weight'}"] = loaded_weight
+            piece = f"{leaf}.{'scale' if is_scale else 'weight'}"
+            entry[piece] = loaded_weight
             if len(entry) < 2 * len(fp8_fused_segments):
+                # The stream owns ``loaded_weight`` only until the next tensor
+                # is requested: a piece that waits is kept as a copy.
+                entry[piece] = loaded_weight.clone()
                 return True
             pieces = fp8_fused_pending.pop(base)
             # The checkpoint gate is globally head-sharded; take this

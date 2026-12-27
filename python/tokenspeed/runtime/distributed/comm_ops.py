@@ -548,6 +548,35 @@ def prepare_all_reduce_lane(
     return backend.prepare_all_reduce_lane(group, hidden_dim)
 
 
+def prepare_token_rsag(
+    group: Group, width: int, max_rows: int, backend: CommBackend | None = None
+) -> bool:
+    """Prepare backend-owned states for small token reduce-scatters and all-gathers.
+
+    Collective: every rank of ``group`` calls in the same order with the same
+    arguments, before cache planning and graph capture. ``token_reduce_scatter``,
+    ``acquire_token_reduce_scatter_input`` and ``token_add3_all_gather`` then
+    take the states for calls of at most ``max_rows`` rows per rank. The
+    one-shot gather may send -0.0 as +0.0, so ``token_all_gather``, which moves
+    bytes, keeps its routes; deterministic and batch-invariant collectives
+    prepare nothing.
+
+    Args:
+        group: Global ranks of the collectives.
+        width: Row width in elements.
+        max_rows: Rows per rank the states serve, capped where the one-shot
+            kernel's addressing ends; larger calls keep the ordinary token
+            collectives.
+        backend: Backend to prepare, or ``None`` for the global backend.
+
+    Returns:
+        Whether the backend prepared dedicated states.
+    """
+    if backend is None:
+        backend = get_global_backend()
+    return backend.prepare_token_rsag(group, width, max_rows)
+
+
 def prepare_shard_exchange(
     group: Group,
     channels: int,
@@ -746,6 +775,43 @@ def prepare_all_reduce_runtime(
     return prepared
 
 
+def reserve_lamport_two_shot(
+    group: Group, max_numel: int, dtype: torch.dtype, backend: CommBackend | None
+) -> None:
+    """Reserve what :func:`prepare_lamport_two_shot` takes for ``group``; call
+    before the backend's shared buffers exist (the first communication
+    preparation creates them)."""
+    if backend is None:
+        backend = get_global_backend()
+    backend.reserve_lamport_two_shot(group, max_numel, dtype)
+
+
+def prepare_lamport_two_shot(
+    group: Group, max_numel: int, dtype: torch.dtype, backend: CommBackend | None
+) -> bool:
+    """Prepare ``group``'s Lamport two-shot all-reduce before graph capture.
+
+    Payloads of up to ``max_numel`` elements then take it: producer-direct
+    outputs (:func:`all_reduce`) and :func:`all_reduce_mhc_post`, whose
+    partial may then be in ordinary memory too. Collective: every rank of
+    ``group`` calls it in the same order with the same arguments, after
+    :func:`reserve_lamport_two_shot`.
+
+    Args:
+        group: Global ranks of the reductions.
+        max_numel: Most elements one reduction carries.
+        dtype: Element type of the reductions.
+        backend: Backend to prepare, or None for the configured global backend.
+
+    Returns:
+        Whether the group's Lamport two-shot serves ``max_numel`` elements;
+        False keeps the group's other reductions.
+    """
+    if backend is None:
+        backend = get_global_backend()
+    return backend.prepare_lamport_two_shot(group, max_numel, dtype)
+
+
 def prepare_word_max(group: Group, max_rows: int, backend: CommBackend | None) -> bool:
     """Prepare ``group``'s all-reduce MAX of int64 words before graph capture.
 
@@ -932,6 +998,23 @@ def try_combine_records(
         head_dim=head_dim,
         partial_dtype=partial_dtype,
         output_dtype=output_dtype,
+    )
+
+
+def score_gather_takes_rider(
+    rows: int,
+    score_row_bytes: int,
+    rider_row_bytes: int,
+    group: Group,
+    backend: CommBackend | None = None,
+) -> bool:
+    """Whether :func:`prepare_score_gather` should carry a rider of
+    ``rider_row_bytes`` per row, as ``CommBackend.score_gather_takes_rider``.
+    Host values only."""
+    if backend is None:
+        backend = get_global_backend()
+    return backend.score_gather_takes_rider(
+        rows, score_row_bytes, rider_row_bytes, group
     )
 
 
@@ -1351,8 +1434,6 @@ def token_all_gather(
     group: Group,
     scattered_num_tokens: list[int],
     backend=None,
-    *,
-    addends: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Gather token rows into an output the caller owns.
 
@@ -1362,19 +1443,41 @@ def token_all_gather(
         scattered_num_tokens: Number of tokens on each rank in the group,
             e.g. [50, 50, 51, 49] for 4 ranks with 200 total tokens.
         backend: Communication backend, or None for the global backend.
-        addends: Two optional local contributions to add before gathering.
-            Supply them on every rank, including ranks with zero rows.
 
     Returns:
         Rows in rank order, valid across subsequent collectives.
     """
     if backend is None:
         backend = get_global_backend()
-    if addends is not None:
-        return backend.token_add3_all_gather(
-            tensor, group, scattered_num_tokens, addends
-        )
     return backend.token_all_gather(tensor, group, scattered_num_tokens)
+
+
+def token_add3_all_gather(
+    tensor: torch.Tensor,
+    group: Group,
+    scattered_num_tokens: list[int],
+    addends: tuple[torch.Tensor, torch.Tensor] | None,
+    backend=None,
+) -> torch.Tensor:
+    """Gather activation rows into an output the caller owns.
+
+    Unlike :func:`token_all_gather`, a zero may arrive with either sign, which
+    lets prepared one-shot states serve the gather.
+
+    Args:
+        tensor: This rank's local token rows.
+        group: Ranks participating in the gather.
+        scattered_num_tokens: Number of tokens on each rank in the group.
+        addends: Two local contributions to add before gathering, or None.
+            Pass the same choice on every rank, including ranks with zero rows.
+        backend: Communication backend, or None for the global backend.
+
+    Returns:
+        Rows in rank order, valid across subsequent collectives.
+    """
+    if backend is None:
+        backend = get_global_backend()
+    return backend.token_add3_all_gather(tensor, group, scattered_num_tokens, addends)
 
 
 def token_all_gather_rows(

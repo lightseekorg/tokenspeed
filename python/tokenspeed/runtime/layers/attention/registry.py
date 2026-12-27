@@ -1219,8 +1219,10 @@ def _prepare_fixed_workspaces(
     draft_pool_options: object | None = None,
 ) -> None:
     """Allocate the fixed workspaces the recipe reserved from the cache budget
-    (``CacheRecipe.workspace_bytes``) and check the bytes agree. The verify
-    width is the target backend's resolved width, including one for ordinary decode.
+    for the attention backends (``CacheRecipe.workspace_bytes`` less
+    ``pool_workspace_bytes``, which the cache pool allocates) and check the
+    bytes agree. The verify width is the target backend's resolved width,
+    including one for ordinary decode.
 
     The verify workspaces of the paged-state families, Qwen4-Exp's QSA BF16
     prefill scratch (``qsa_bf16_scratch``, the target's) and the history
@@ -1728,7 +1730,8 @@ def create_attn_components(
             uses_paged_state_verify=cache_setup.uses_paged_state_verify,
             is_inkling=cache_family == "inkling",
             qsa_bf16_scratch=qsa_bf16_scratch,
-            expected_bytes=fixed_workspace_bytes,
+            # The pool allocated its own share when it was built.
+            expected_bytes=fixed_workspace_bytes - cache_setup.pool_workspace_bytes,
             pool_options=target_spec.pool_options,
             draft_pool_options=(
                 draft_view_spec.pool_options if draft_view_spec is not None else None

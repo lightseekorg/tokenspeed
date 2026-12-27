@@ -126,6 +126,7 @@ jobs:
               tokenspeed_scheduler_gds_benchmark \
               tokenspeed_scheduler_gds_intervals_benchmark \
               tokenspeed_scheduler_hybrid_policy_benchmark \
+              tokenspeed_scheduler_hybrid_chain_eviction_benchmark \
               tokenspeed_scheduler_forward_batch_benchmark \
               tokenspeed_scheduler_block_pool_benchmark \
               tokenspeed_scheduler_group_allocator_benchmark; do

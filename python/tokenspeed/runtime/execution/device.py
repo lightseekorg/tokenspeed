@@ -546,7 +546,7 @@ class DeviceHandle:
         self._executor = executor
         self._signal_emitter: HostSignalEmitter | None = None
         # State commit fences (``ExecutionPlan.state_commit_fence``): each
-        # one's ACK waits on an event behind its plan's retraction commits.
+        # one's ACK waits on an event behind its plan's folds and device copies.
         # Its own queue, as the fence needs no Host cache.
         self._state_commits = CompletionQueue()
         self._weight_memory = weight_memory
@@ -691,9 +691,7 @@ class DeviceHandle:
         that IS the correctness argument for same-round page reuse: the
         retraction victims' state completed in their live pages first
         (``state_folds``: the pages a retraction publishes and, unless its
-        image is refused, images; with peers, ``state_commit_fence`` is
-        acknowledged behind the folds, so a peer pins those pages only then),
-        then the Host-bound stores
+        image is refused, images), then the Host-bound stores
         (``WriteBackOp`` and ``SnapshotOp``: the
         stream-ordered ones -- a retraction image's two legs (the L2
         write-back of the victim's hash-complete pages, the snapshot store of
@@ -710,7 +708,10 @@ class DeviceHandle:
         block a lone request's compaction moves; the source may be re-granted
         by this very plan, so the copy precedes the zeroing; the execution
         stream waits for the copies, so a later plan's stores, which order
-        behind it, read what they wrote even when no forward ran between),
+        behind it, read what they wrote even when no forward ran between; with
+        peers, ``state_commit_fence`` is recorded on the execution stream right
+        behind both ``state_folds`` and ``pages_to_copy``, so a peer pins those
+        pages only once the fold or copy has landed on-device),
         then page zeroing (the new owner's sanitization), then the
         Device-bound copies (``LoadBackOp`` and ``RestoreOp``, ordered behind
         the zeroing and the forwards in flight, which may still write a
@@ -813,27 +814,6 @@ class DeviceHandle:
             executor.attn_backend.fold_deferred_state(
                 folds, stream=executor.execution_stream
             )
-        if fence is not None:
-            # A peer reads from outside the streams: the scheduler lets it pin
-            # the endpoints these retractions published once every replica
-            # member acknowledges the commit enqueued above.
-            if self._signal_emitter is not None and self._signal_emitter.cache_lanes:
-                from tokenspeed.runtime.engine.host_signal_emitter import (
-                    LANE_STATE_COMMIT,
-                )
-
-                self._signal_emitter.emit_cache_op(
-                    LANE_STATE_COMMIT,
-                    "StateCommitDoneEvent",
-                    [int(fence)],
-                    stream=executor.execution_stream,
-                )
-            else:
-                committed = executor.device_module.Event()
-                committed.record(executor.execution_stream)
-                done = Cache.StateCommitDoneEvent()
-                done.op_id = fence
-                self._state_commits.push(committed, done)
         if l2 is not None and cache_ops:
             # Ahead of the zeroing: a stream-ordered store's sources may be
             # this very plan's pages_to_zero, and its fence lands on the
@@ -851,6 +831,29 @@ class DeviceHandle:
         # stream, behind the execution stream, is the whole argument.
         if copies:
             executor.copy_cache_pages(copies)
+        if fence is not None:
+            # A peer reads from outside the streams: the scheduler lets it pin
+            # the pages this plan's folds or compaction copies made visible
+            # once every replica member acknowledges the fence recorded behind
+            # both on the execution stream (copy_cache_pages orders the
+            # execution stream behind the copies).
+            if self._signal_emitter is not None and self._signal_emitter.cache_lanes:
+                from tokenspeed.runtime.engine.host_signal_emitter import (
+                    LANE_STATE_COMMIT,
+                )
+
+                self._signal_emitter.emit_cache_op(
+                    LANE_STATE_COMMIT,
+                    "StateCommitDoneEvent",
+                    [int(fence)],
+                    stream=executor.execution_stream,
+                )
+            else:
+                committed = executor.device_module.Event()
+                committed.record(executor.execution_stream)
+                done = Cache.StateCommitDoneEvent()
+                done.op_id = fence
+                self._state_commits.push(committed, done)
         if pages:
             executor.zero_cache_pages(pages)
         if l2 is not None:
@@ -1767,6 +1770,11 @@ class DeviceHandle:
             executor.forget_served_inputs()
             recapture_graphs(executor, server_args)
 
+        def retire_native() -> None:
+            from tokenspeed_kernel.native_reload import release_inactive_native_builds
+
+            release_inactive_native_builds()
+
         with (
             allow_host_sync("a forward reload warms kernels and captures graphs"),
             self._suspend_layerwise_publication(),
@@ -1775,7 +1783,10 @@ class DeviceHandle:
             ),
         ):
             return self._forward_reloader.reload(
-                req.modules, warm=warm, recapture=recapture
+                req.modules,
+                warm=warm,
+                recapture=recapture,
+                retire_native=retire_native,
             )
 
     def commit_weight_update(self, success: bool) -> None:
@@ -2294,8 +2305,10 @@ def build_device_side(
     from tokenspeed.runtime.distributed.comm_ops import (
         prepare_all_reduce_runtime,
         prepare_broadcast,
+        prepare_lamport_two_shot,
         prepare_quantized_allreduce,
         prepare_word_max,
+        reserve_lamport_two_shot,
         reserve_quantized_allreduce,
     )
     from tokenspeed.runtime.distributed.utils import in_kernel_wait_timeout_ns
@@ -2316,11 +2329,13 @@ def build_device_side(
     )
     from tokenspeed.runtime.execution.prefill_graph import narrowing_prefill_model
     from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
+    from tokenspeed.runtime.layers.attention.configs.base import resolve_dtype
     from tokenspeed.runtime.layers.attention.dcp.cache import (
         prepare_prefix_history_transport,
     )
     from tokenspeed.runtime.layers.attention.dcp.comm import (
         gather_group_value_weight,
+        partials_merge_shape,
         prepare_decode_exchange,
         reserve_decode_exchange,
         streams_group_value_projection,
@@ -2388,9 +2403,24 @@ def build_device_side(
         ),
         default=0,
     )
+    # The groups whose decode all-reduces a model routes to the Lamport
+    # two-shot (target and draft may share one), with the most elements one
+    # carries. Every rank lists them in the same order.
+    lamport_two_shots: dict[tuple[tuple[int, ...], torch.dtype], int] = {}
+    for runner in (target, draft):
+        if runner is not None:
+            capacities = runner.lamport_two_shot_capacities(
+                max_batch_size * decode_input_tokens
+            )
+            for group, numel in capacities.items():
+                key = (group, runner.model_config.dtype)
+                lamport_two_shots[key] = max(numel, lamport_two_shots.get(key, 0))
     with startup_phase("communication.prepare"):
-        # The quantized fused all-reduce's mailboxes and the KVP decode's
-        # lent exchange join the Iris heap, which the preparations below create.
+        # The quantized fused all-reduce's mailboxes, the KVP decode's lent
+        # exchange and the Lamport two-shots join the Iris heap, which the
+        # preparations below create.
+        for (group, dtype), numel in lamport_two_shots.items():
+            reserve_lamport_two_shot(group, numel, dtype, backend=None)
         for hidden_size in sorted(quantized_allreduce_widths):
             reserve_quantized_allreduce(
                 server_args.mapping.attn.tp_group,
@@ -2437,6 +2467,9 @@ def build_device_side(
                     else DistributedConfig.distributed_timeout_seconds
                 ),
                 value_heads=value_heads.pop() if len(value_heads) == 1 else None,
+                merge_shape=partials_merge_shape(
+                    dsa_attentions, resolve_dtype(server_args.kv_cache_dtype)
+                ),
                 decode_rows=max_batch_size * decode_input_tokens,
                 # The DSA attentions' owned decode top-k gathers float words.
                 float_words=bool(dsa_attentions),
@@ -2451,19 +2484,29 @@ def build_device_side(
                     default=0,
                 ),
             )
-            if takes_group_value_weight(kvp_group):
-                streams = streams_group_value_projection(kvp_group)
-                for attention, weight in value_attentions:
+            streams = streams_group_value_projection(kvp_group)
+            for attention, weight in value_attentions:
+                attention.group_value_streams = streams
+                if takes_group_value_weight(kvp_group, weight):
                     attention.group_value_weight = gather_group_value_weight(
                         weight, kvp_group, None
                     )
-                    attention.group_value_streams = streams
         # Large startup batches can select RCCL while a later prefix hit selects
         # Iris. Prepare that small-batch route before the serving sync guard.
         groups = server_args.mapping.all_reduce_groups
         prepare_all_reduce_runtime(groups, model_config.dtype, backend=None)
         if draft_model_config is not None:
             prepare_all_reduce_runtime(groups, draft_model_config.dtype, backend=None)
+        # The two-shots join the ordinary states, before graph capture.
+        for (group, dtype), numel in lamport_two_shots.items():
+            if (
+                prepare_lamport_two_shot(group, numel, dtype, backend=None)
+                and global_rank == group[0]
+            ):
+                logger.info(
+                    f"All-reduce group {group} reduces up to {numel} elements "
+                    "through the Lamport two-shot"
+                )
         # The fused all-reduce + norm launches past the exact kernels' rows
         # (CommManager.should_fuse), on the attention TP group: the same
         # ranks as the dense TP group of the final norms, since

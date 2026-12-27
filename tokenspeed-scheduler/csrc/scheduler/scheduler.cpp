@@ -784,7 +784,7 @@ bool Scheduler::belowPrefillWatermark() const {
 
 ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     ProfileSpan profile_span{"Scheduler::NextExecutionPlan"};
-    const auto gds_round_guard = coordinator_.Store().BeginGdsPlanningRound(/*flush_on_end=*/true);
+    const auto gds_round_guard = coordinator_.BeginPlanningRound(/*flush_on_end=*/true);
     // The stream-ordered stores this plan makes (retraction images, eviction
     // write-backs) go out in it; the pinned ones wait in held_write_backs_
     // until a plan emits them (below).
@@ -849,6 +849,9 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
             return std::holds_alternative<PrefillOperation>(operation);
         });
         plan.With(ForwardBatch{std::move(built.forward)});
+    }
+    for (const auto& page : lone_requests_.CompactedCopyDestinations()) {
+        uncommitted_state_pages_.insert(page);
     }
     for (auto& [request, grant] : local_candidates) {
         if (request->Is<fsm::Submitted>()) {
@@ -962,8 +965,9 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     if (!built.snapshot_stores.empty()) {
         plan.With(CacheOperation{SnapshotStoreBatch{built.snapshot_stores}});
     }
-    // The endpoints this plan's retractions published wait for the runtime's
-    // commit, which it acknowledges under one fence for the whole plan.
+    // Published pages whose Device bytes are written asynchronously by this
+    // plan (retraction state folds and lone-request compaction copies) wait
+    // for the runtime's commit, acknowledged under one fence for the whole plan.
     if (!uncommitted_state_pages_.empty()) {
         plan.state_commit_fence = next_state_commit_fence_++;
         state_commit_fences_.emplace(*plan.state_commit_fence, std::exchange(uncommitted_state_pages_, {}));
@@ -1108,7 +1112,7 @@ ExecutionPlan Scheduler::PreparePrefetch() {
     if (!storage_transfers_ && !disk_transfers_ && !config_.peer_config) {
         return plan;
     }
-    const auto gds_round_guard = coordinator_.Store().BeginGdsPlanningRound(/*flush_on_end=*/false);
+    const auto gds_round_guard = coordinator_.BeginPlanningRound(/*flush_on_end=*/false);
     preparePrefetchStage(/*planning_forward=*/false);
     collectPrefetchOperations(plan, /*include_background_io=*/false);
     return plan;

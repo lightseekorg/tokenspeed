@@ -38,7 +38,6 @@ import torch
 import yaml
 from tokenspeed_kernel.platform import current_platform
 from torch import nn
-from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
 from tokenspeed.runtime import model_hub
 from tokenspeed.runtime.configs.device_config import DeviceConfig
@@ -54,6 +53,7 @@ from tokenspeed.runtime.model_loader.utils import (
     set_default_torch_dtype,
 )
 from tokenspeed.runtime.model_loader.weight_utils import (
+    SAFE_WEIGHTS_INDEX_NAME,
     download_safetensors_index_file_from_hf,
     download_weights_from_hf,
     filter_duplicate_safetensors_files,

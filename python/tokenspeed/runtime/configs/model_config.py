@@ -20,19 +20,22 @@
 
 """Model configuration helpers and derived runtime metadata."""
 
+from __future__ import annotations
+
 import copy
 import json
 import math
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 import torch
 import yaml
 from tokenspeed_kernel.platform import ArchVersion, current_platform
-from transformers import PretrainedConfig
 
 from tokenspeed.runtime.configs.attention import AttentionArch
+from tokenspeed.runtime.configs.glm53_flash_config import Glm53FlashTextConfig
 from tokenspeed.runtime.configs.inkling2 import Inkling2ModelConfig
 from tokenspeed.runtime.configs.model_profile import ModelProfile
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
@@ -63,6 +66,9 @@ from tokenspeed.runtime.utils.spec_block_geometry import (
     resolve_block_widths,
     validate_block_widths,
 )
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
 
 logger = get_colorful_logger(__name__)
 
@@ -146,6 +152,19 @@ def override_model_config(model_config, ext_yaml):
                 new_v = v
             model_config.__setattr__(k, new_v)
             logger.info(f"Override model config: {k!s}={new_v!r}")
+
+
+def decode_tokens_per_request(server_args: ServerArgs) -> int:
+    """A decode step's token rows a request, as the executor runs them: a
+    speculative verify's ``--speculative-num-draft-tokens``, else 1.
+    ``ServerArgs`` keeps a draft-token count without speculation too, so the
+    algorithm, not the count, says whether a step verifies."""
+    if server_args.speculative_algorithm is None:
+        return 1
+    tokens = server_args.speculative_num_draft_tokens
+    if tokens is None:
+        raise ValueError("speculative decoding needs a resolved draft-token count")
+    return tokens
 
 
 def is_qwen4_exp(config: PretrainedConfig) -> bool:
@@ -439,6 +458,7 @@ def beam_default_moe_backend(
     none applies, the FP8 per-channel kernels' preprocessor pads any partition
     (Beam's 320 at TP8, 640 at TP4 and 2,560 under EP8 need no padding).
     """
+    assert server_args.mapping is not None
     moe = server_args.mapping.moe
     reason = beam_default_platform()
     if not reason and dtype != torch.bfloat16:
@@ -650,11 +670,16 @@ def _apply_block_spec_widths(
     if block_size is None:
         return None
     if getattr(server_args, "_speculative_widths_explicit", True):
+        num_draft_tokens = server_args.speculative_num_draft_tokens
+        if num_draft_tokens is None:
+            raise ValueError(
+                "speculative_num_draft_tokens is required for block speculation"
+            )
         validate_block_widths(
             algorithm,
             block_size,
             server_args.speculative_num_steps,
-            server_args.speculative_num_draft_tokens,
+            num_draft_tokens,
             allow_shorter=True,
         )
         num_steps = int(server_args.speculative_num_steps)
@@ -788,17 +813,19 @@ class ModelConfig:
         trust_remote_code: bool = False,
         revision: str | None = None,
         context_length: int | None = None,
-        model_override_args: dict | None = None,
+        model_override_args: str | None = None,
         dtype: str = "auto",
         quantization: str | None = None,
         override_config_file: str | None = None,
         is_draft_worker: bool | None = False,
-        server_args: ServerArgs = None,
+        server_args: ServerArgs | None = None,
     ) -> None:
+        if server_args is None:
+            raise ValueError("server_args is required")
         # Plugins may register the architecture, its config class and its
         # profile; every resolution below must see them.
         ensure_loaded()
-        if server_args is not None and server_args.speculative_algorithm is not None:
+        if server_args.speculative_algorithm is not None:
             # Post-discovery replacement for the CLI choices= this flag no
             # longer carries: plugins may have added algorithms.
             from tokenspeed.runtime.execution.drafter import (
@@ -815,12 +842,14 @@ class ModelConfig:
         self.mapping = server_args.mapping
 
         # Parse args
-        self.model_override_args = json.loads(model_override_args)
+        self.model_override_args: dict[str, Any] = (
+            json.loads(model_override_args) if model_override_args is not None else {}
+        )
         kwargs = {}
         if override_config_file and override_config_file.strip():
             kwargs["_configuration_file"] = override_config_file.strip()
 
-        download_dir = server_args.download_dir if server_args is not None else None
+        download_dir = server_args.download_dir
         self.download_dir = download_dir
         self.hf_config = get_config(
             model_path,
@@ -1008,6 +1037,11 @@ class ModelConfig:
             # draft's config has no such class: load_model_config declares
             # the field on it from its target.
             self.hf_text_config.decode_monokernel = True
+            if isinstance(self.hf_text_config, Glm53FlashTextConfig):
+                # Its launches serve decode steps of whole requests.
+                self.hf_text_config.decode_tokens_per_request = (
+                    decode_tokens_per_request(server_args)
+                )
         is_qwen4_exp_model = is_qwen4_exp(self.hf_config)
         enable_ple_hot_cache = server_args.enable_ple_hot_cache and not is_draft_worker
         if enable_ple_hot_cache and (

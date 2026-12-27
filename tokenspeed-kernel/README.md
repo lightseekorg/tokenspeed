@@ -246,6 +246,11 @@ on the calling thread. Prepared plans can use `retain_for_capture` to keep
 allocations alive until that owner is released, including on devices without
 a CUDA/HIP workspace arena.
 
+Use `persistent_workspace_region()` when a kernel caches buffers across
+calls. The runtime registers the allocation context before warmup, so
+buffers created lazily also keep their contents and addresses over a
+memory release. Standalone callers use the ordinary allocator by default.
+
 Operators can prepare compilation variants during ordinary execution with
 `ops.tuning.kernel_warmup(enabled=True)` and `is_warming_up()`. FlashInfer
 profiling uses a separate `autotune` context.
@@ -291,8 +296,8 @@ has cached its binary, so the monitor reports such a call while serving.
 Across processes, `tokenspeed_kernel.cute_compile_cache` keeps `cute.compile`
 binaries in CuTe DSL's on-disk cache (`CUTE_DSL_CACHE_DIR`), which cutlass-dsl
 itself uses only for direct `@cute.jit` calls. It wraps
-`BaseDSL.compile_and_cache`, so tracing still runs and a hit skips lowering and
-ptxas (about half of the startup CuTe compile time). The key adds the source
+`BaseDSL.compile_and_cache`, so a hit skips lowering and ptxas.
+The key adds the source
 of the kernel's defining module, the cutlass-dsl version, the target and device
 architecture, the compile options and, with `--enable-tvm-ffi`, the TVM-FFI
 argument spec (attached after compiling, so an explicit stream and the
@@ -310,6 +315,20 @@ installs only on the cutlass-dsl releases it was verified against, and only
 when the parameters it reads are still there; otherwise it stays off with one
 warning. Verify a new release with `test/nvidia/test_cute_compile_cache.py`
 before widening that range.
+
+On cutlass-dsl 4.8.0 and 4.8.1, QSA streaming top-k and packed sampling also
+save the original MLIR before lowering. A hit restores the verified module
+and launch symbol, then goes through the same binary lookup, including the
+module hash and TVM-FFI checks.
+`cute_compile_cache_stats().trace_hits` counts these restores separately.
+Set `TOKENSPEED_DISABLE_CUTE_TRACE_CACHE=1` to keep only the binary cache.
+Only opt in pure, single-launch kernels whose complete local source dependencies
+are known. Register modules or packages after loading all helpers. A package
+covers its loaded submodules. A change to that set, the file contents or
+the source paths requires retracing. The key includes kernel fields, constexpr values,
+MLIR argument types, stream convention and compiler environment. Code that
+reads external state or relies on trace side effects must keep tracing.
+Direct JIT calls, PyIR and custom trace hooks keep the normal path.
 
 A runtime argument still keys the cache: Triton specializes an integer on
 whether it is 1 or divisible by 16, and a pointer on 16-byte alignment.

@@ -23,10 +23,10 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
-from transformers import PretrainedConfig
 
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import (
@@ -56,12 +56,19 @@ from tokenspeed.runtime.models.glm5 import (
     pad_fused_qkv_a_proj_weight_for_fp8_blockscale,
 )
 
+if TYPE_CHECKING:
+    from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
+
 
 class GlmMoeDsaModelNextN(DeepseekModelNextN):
     decoder_cls = GlmMoeDsaDecoderLayer
     # Quark MXFP4 checkpoints list the draft layer's block-FP8 attention
     # modules by checkpoint name (``model.layers.78.self_attn.*``).
     decoder_named_after_checkpoint_layer = True
+
+    def decoder_positions(self, positions: torch.Tensor, ctx: ForwardContext):
+        """What the decoder layer takes as ``positions``."""
+        return positions
 
     def forward(
         self,
@@ -90,7 +97,7 @@ class GlmMoeDsaModelNextN(DeepseekModelNextN):
 
         residual = None
         hidden_states, residual = self.decoder(
-            positions,
+            self.decoder_positions(positions, ctx),
             hidden_states,
             ctx,
             residual,
