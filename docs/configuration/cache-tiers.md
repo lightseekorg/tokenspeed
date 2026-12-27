@@ -722,7 +722,20 @@ Peer sharing is refused with
 `--kvstore-storage-backend`, `--pipeline-parallel-size > 1`,
 `--query-context-parallel-size > 1`. KV-page sharding
 requires the [sharded peer protocol](../rfcs/0004-peer-prefix-sharing.md).
-RDMA devices come from `--disaggregation-ib-device`. Replicas read
+RDMA devices come from `--disaggregation-ib-device`.
+
+Each RDMA device registers the whole Host L2 pool and Device cache, with one
+translation entry for every page of memory. A large pool of 4 KiB pages can use
+up a NIC's entries, on virtual functions most of all. The engine then stops at
+startup with `peer prefix sharing: registering N bytes at ADDRESS failed (-202)`,
+and the kernel log shows `CREATE_MKEY` and `no resources`. Back the pool with
+2 MiB pages instead: before you start the engine, set
+`PYTORCH_ALLOC_CONF=pinned_use_cuda_host_register:True,pinned_num_register_threads:8`
+([Pinned-memory registration](scheduler-memory.md#pinned-memory-registration))
+and `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`. The host's transparent huge page
+policy must be `always` or `madvise`.
+
+Replicas read
 each other within one namespace when their configured model and draft revisions,
 cache layout, and numerical settings are compatible. Deploy the same weights on
 all peers and identify each generation with the same `--weight-version`. At
