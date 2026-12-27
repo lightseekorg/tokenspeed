@@ -1573,8 +1573,9 @@ class IrisAllReduceShardedState:
         routes them with ``route(rows, logits) -> (weights, ids)`` and quantizes
         the latent to E2M1, then gathers those compact results. The rank's
         shared gate/up columns still project every row. Projections, routing
-        and quantization are row-local, so the values match the replicated
-        computation's.
+        and quantization are row-local; the owned-row projection splits its
+        reduction over K parts to fill the GPU, so its sums round differently
+        from the replicated computation's, at FP32 rounding.
 
         Returns ``((packed, scales), topk_weights, topk_ids, shared_input)``
         for all rows, valid until the next gather, or ``None`` before launching
@@ -1601,11 +1602,10 @@ class IrisAllReduceShardedState:
                 self.join_gather(attention_gather)
             return None
         from tokenspeed_kernel_amd.ops.gfx950.moe.fp16.latent_input_largem import (
-            launch_gluon_latent_input_largem_routed_gfx950,
             launch_gluon_latent_input_largem_shared_gfx950,
         )
-        from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.quantize import (
-            _quantize_mxfp4_activation,
+        from tokenspeed_kernel_amd.ops.gfx950.moe.fp16.latent_input_routed_mxfp4 import (
+            launch_gluon_latent_input_routed_mxfp4_gfx950,
         )
 
         local, full = self.moe_input_views(rows)
@@ -1615,14 +1615,14 @@ class IrisAllReduceShardedState:
             if attention_gather is None
             else attention_gather.own_rows
         )
-        logits, latent = launch_gluon_latent_input_largem_routed_gfx950(
-            owned, packed_weight, warm_variants=is_warming_up()
+        # The projection quantizes the routed latent straight into the gather.
+        logits = launch_gluon_latent_input_routed_mxfp4_gfx950(
+            owned, packed_weight, (local[0], local[1]), warm_variants=is_warming_up()
         )
         # The prefill router allocates its outputs; copy them into the gather.
         weights, ids = route(owned, logits)
         local[3].copy_(weights)
         local[2].copy_(ids)
-        _quantize_mxfp4_activation(latent, out=(local[0], local[1]))
         self.gather_moe_inputs(rows)
         if attention_gather is not None:
             # The shared rows need every row.
@@ -1696,25 +1696,23 @@ class IrisAllReduceShardedState:
         ):
             return None
         from tokenspeed_kernel_amd.ops.gfx950.moe.fp16.latent_input_largem import (
-            launch_gluon_latent_input_largem_routed_gfx950,
             launch_gluon_latent_input_largem_shared_gfx950,
+        )
+        from tokenspeed_kernel_amd.ops.gfx950.moe.fp16.latent_input_routed_mxfp4 import (
+            launch_gluon_latent_input_routed_mxfp4_gfx950,
         )
         from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.moe import (
             between_package_prefill_stages,
         )
-        from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.quantize import (
-            _quantize_mxfp4_activation,
-        )
 
         local, full = self.moe_input_views(rows)
         owned = attention_gather.own_rows
-        logits, latent = launch_gluon_latent_input_largem_routed_gfx950(
-            owned, packed_weight, warm_variants=is_warming_up()
+        logits = launch_gluon_latent_input_routed_mxfp4_gfx950(
+            owned, packed_weight, (local[0], local[1]), warm_variants=is_warming_up()
         )
         weights, ids = route(owned, logits)
         local[3].copy_(weights)
         local[2].copy_(ids)
-        _quantize_mxfp4_activation(latent, out=(local[0], local[1]))
         self.gather_moe_inputs(rows)
         local_rows = rows // 8
         reduced = self.pull.scratch[local_rows * 3584 : local_rows * (3584 + 7168)]

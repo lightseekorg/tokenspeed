@@ -4150,6 +4150,34 @@ latent/shared stores independently, with tail rows and columns masked. Unlike
 the mid-range path, it materializes BF16 gate/up values and applies SiTU in a
 separate Gluon kernel.
 
+#### Row-sharded router and routed latent (split-K)
+
+The TP8 row-sharded prefill (`moe_row_sharded_inputs`) projects only the router
+and routed-latent rows of the packed weight, for its own eighth of the tokens,
+and quantizes the latent to MXFP4 for the expert gather
+(`launch_gluon_latent_input_routed_mxfp4_gfx950`). 1024 owned rows of an
+8192-token chunk are only 4 x 18 large-M tiles, so the reduction splits into
+`min(28, CUs // tiles)` K parts of whole 128-wide units (largem's K step pair),
+each part a `largem_mfma_lds_tile` over its K range writing FP32 partial tiles.
+A second kernel adds the parts in split order (deterministic), stores the FP32
+logits, and rounds the latent to BF16 and quantizes it exactly as
+`_quantize_mxfp4_activation` would those BF16 rows, writing E2M1 bytes and the
+CDNA4-swizzled scales into the caller's (gather) buffers. Row counts and the
+split count are runtime values, so one binary serves every row count. Where the
+rows already fill the CUs with one part a tile (2048 owned rows on 256 CUs),
+the unsplit projection and the activation quantizer run instead, with their
+bits: the FP32 parts would only add a round trip (230 vs 241 us alone, 331 vs
+365 us beside the attention gather).
+
+Contract: BF16 `[M, 7168]` rows and the packed `[6016, 7168]` weight; the
+latent destinations are contiguous uint8 `[M, 1792]` and a swizzled scale view
+`[112 * 32, ceil(M / 32)]`; returns FP32 `[M, 896]` logits. The split sums
+round differently from the unsplit projection at FP32 level, so logits and the
+BF16 latent can differ from `launch_gluon_latent_input_largem_routed_gfx950` by
+one rounding (rarely flipping an E2M1 code or a near-tie route). MI355X, owned
+rows per TP rank: 1024 rows 148 -> 68 us, 384 rows 140 -> 44 us, 128 rows 137 ->
+32 us (old: large-M routed projection plus the separate quantize).
+
 ### gfx1250 latent input projection
 
 The same Kimi K3 packed projection as the preceding gfx950 entry, with

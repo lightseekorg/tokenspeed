@@ -79,13 +79,16 @@ def _prepare(rank: int, device: torch.device, group):
 
 def _check_row_inputs(rank: int, device: torch.device, group, state) -> None:
     from tokenspeed_kernel_amd.ops.gfx950.moe.fp16.latent_input_largem import (
-        launch_gluon_latent_input_largem_gfx950,
+        launch_gluon_latent_input_largem_shared_gfx950,
     )
-    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.quantize import (
-        _quantize_mxfp4_activation,
+    from tokenspeed_kernel_amd.ops.gfx950.moe.fp16.latent_input_routed_mxfp4 import (
+        launch_gluon_latent_input_routed_mxfp4_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.routing import (
         invoke_sigmoid_bias_topk_route_prefill_gluon,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.scale_layout import (
+        empty_swizzled_cdna4_mxfp4_scale,
     )
 
     # Every rank holds the same rows and weights, as after the attention gather.
@@ -111,19 +114,31 @@ def _check_row_inputs(rank: int, device: torch.device, group, state) -> None:
             hidden = (torch.randn(rows, 7168, device=device, generator=generator)).to(
                 torch.bfloat16
             )
-            router, latent, shared = launch_gluon_latent_input_largem_gfx950(
-                hidden,
-                weight[:896],
-                weight[896:4480],
-                weight[4480:],
-                weight,
-                beta=4.0,
-                linear_beta=25.0,
+            # Each rank projects and quantizes its consecutive eighth of the
+            # rows (the split reduction rounds by row count, so the reference
+            # projects the same shards).
+            local_rows = rows // 8
+            packed = torch.empty(rows, 3584 // 2, dtype=torch.uint8, device=device)
+            scales = empty_swizzled_cdna4_mxfp4_scale(rows, 3584 // 32, device=device)
+            router = torch.cat(
+                [
+                    launch_gluon_latent_input_routed_mxfp4_gfx950(
+                        hidden[first : first + local_rows],
+                        weight,
+                        (
+                            packed[first : first + local_rows],
+                            scales[:, first // 32 :][:, : local_rows // 32],
+                        ),
+                    )
+                    for first in range(0, rows, local_rows)
+                ]
+            )
+            shared = launch_gluon_latent_input_largem_shared_gfx950(
+                hidden, weight, beta=4.0, linear_beta=25.0
             )
             ids, weights = invoke_sigmoid_bias_topk_route_prefill_gluon(
                 router, bias, 16, routed_scaling_factor=2.5, normalize_topk_weights=True
             )
-            packed, scales = _quantize_mxfp4_activation(latent)
             if rank == (rows // 256 + layer) % 8:
                 # A late rank must still see every peer's shard.
                 torch.cuda._sleep(2_000_000)
