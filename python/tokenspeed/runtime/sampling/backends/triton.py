@@ -162,6 +162,15 @@ def _sort_rows_descending(probs: torch.Tensor) -> tuple[torch.Tensor, torch.Tens
     return ranked, ids
 
 
+# Rows per pass of block_target_probs. A pass holds about eight fp32 / int64
+# [rows, V] temporaries: over the widest verify (256 requests x 16 rows,
+# V 248320) a single pass would take ~32 GB of the CUDA-graph memory pool,
+# which is carved out of the KV cache. Rows are independent, so 256-row passes
+# build the same law with ~2 GB of temporaries, and a verify of at most 256
+# rows (one row per request, or 16 requests at window 16) still takes one pass.
+_TARGET_PROBS_CHUNK_ROWS = 256
+
+
 def block_target_probs(
     logits: torch.Tensor,
     temperature: torch.Tensor,
@@ -170,6 +179,7 @@ def block_target_probs(
     *,
     sample_route: int,
     top_k_pad: int,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Each verify row's normalized target law for block verification.
 
@@ -181,8 +191,9 @@ def block_target_probs(
     so their verify stays exactly greedy. On the top-k routes every row's
     top_k is finite and at most ``top_k_pad``, so only that many candidates are
     ranked; the other filtering routes sort whole rows (in row chunks,
-    ``_sort_rows_descending``, so the sort captures on ROCm). Tensor-only, so
-    it captures in a graph.
+    ``_sort_rows_descending``, so the sort captures on ROCm). The rows are
+    built in passes of ``_TARGET_PROBS_CHUNK_ROWS``, so the temporaries are
+    one pass's. Tensor-only, so it captures in a graph.
 
     Args:
         logits: ``[rows, V]`` target logits, vocabulary mask applied.
@@ -191,13 +202,54 @@ def block_target_probs(
         top_p: ``[rows]`` top-p.
         sample_route: The batch's sampling route (which filters it uses).
         top_k_pad: Bound on every finite top_k on the top-k routes.
+        out: ``[rows, V]`` contiguous fp32 to write the law into, or None.
 
     Returns:
-        ``[rows, V]`` contiguous fp32 probabilities.
+        ``[rows, V]`` contiguous fp32 probabilities (``out`` when given).
     """
+    rows = logits.shape[0]
+    if out is None and rows <= _TARGET_PROBS_CHUNK_ROWS:
+        return _target_probs_pass(
+            logits,
+            temperature,
+            top_k,
+            top_p,
+            sample_route=sample_route,
+            top_k_pad=top_k_pad,
+        )
+    if out is None:
+        out = torch.empty(
+            (rows, logits.shape[1]), dtype=torch.float32, device=logits.device
+        )
+    for start in range(0, rows, _TARGET_PROBS_CHUNK_ROWS):
+        stop = min(start + _TARGET_PROBS_CHUNK_ROWS, rows)
+        _target_probs_pass(
+            logits[start:stop],
+            temperature[start:stop],
+            top_k[start:stop],
+            top_p[start:stop],
+            sample_route=sample_route,
+            top_k_pad=top_k_pad,
+            out=out[start:stop],
+        )
+    return out
+
+
+def _target_probs_pass(
+    logits: torch.Tensor,
+    temperature: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    *,
+    sample_route: int,
+    top_k_pad: int,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """One pass of ``block_target_probs`` over all of ``logits``' rows,
+    written into ``out`` (a new tensor when None)."""
     probs = torch.softmax(torch.div(logits.float(), temperature.view(-1, 1)), dim=-1)
     if sample_route == _SAMPLE_ROUTE_GUMBEL_NO_FILTER:
-        return probs
+        return probs if out is None else out.copy_(probs)
     if sample_route in (_SAMPLE_ROUTE_GUMBEL_TOP_K, _SAMPLE_ROUTE_GUMBEL_TOP_K_TOP_P):
         ranked, ids = torch.topk(probs, min(top_k_pad, probs.shape[1]), dim=-1)
     else:
@@ -209,7 +261,8 @@ def block_target_probs(
     top_p = top_p.view(-1, 1)
     keep &= (ranked.cumsum(dim=-1) - ranked < top_p) | (top_p >= 1.0 - _SAMPLING_EPS)
     kept = torch.zeros_like(probs).scatter_(1, ids, ranked.masked_fill(~keep, 0.0))
-    kept = kept / kept.sum(dim=-1, keepdim=True)
+    del probs, ranked, ids, keep
+    kept = torch.div(kept, kept.sum(dim=-1, keepdim=True), out=out)
     greedy = (top_k == 1).view(-1, 1)
     canonical = sampling_argmax(logits).to(torch.int64).clamp_min_(0).view(-1, 1)
     kept.masked_fill_(greedy, 0.0)
@@ -1301,6 +1354,7 @@ class TritonSamplingBackend(SamplingBackend):
                 self._top_p_pool[slots],
                 sample_route=self._sample_route,
                 top_k_pad=self._top_k_top_p_pad,
+                out=self._target_probs[: logits.shape[0]],
             )
         rows = logits.shape[0]
         return target_probs_from_pools(
