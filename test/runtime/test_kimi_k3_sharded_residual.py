@@ -34,9 +34,6 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
-from tokenspeed_kernel.ops.communication._iris.kimi_k3.allreduce_sharded import (  # noqa: E402
-    IrisAllReduceShardedState,
-)
 from tokenspeed_kernel.thirdparty.cuda.attn_res import owned_row_share  # noqa: E402
 
 from tokenspeed.runtime.distributed.mapping import Mapping  # noqa: E402
@@ -608,6 +605,14 @@ def test_stream_is_limited_to_tp8_prefill_rows(cdna4):
     assert all(rejected_stream is None for rejected_stream in rejected)
 
 
+def _iris_sharded_state():
+    # The Iris package imports tokenspeed-iris, which only ROCm installs.
+    module = pytest.importorskip(
+        "tokenspeed_kernel.ops.communication._iris.kimi_k3.allreduce_sharded"
+    )
+    return module.IrisAllReduceShardedState
+
+
 def test_prefill_pads_to_whole_kda_projection_tiles_only_on_the_iris_tail():
     """Prefill pads to the rows the Iris MoE tail projects the next KDA input
     for beside its gather, up to the rows that tail was prepared for; without
@@ -615,7 +620,7 @@ def test_prefill_pads_to_whole_kda_projection_tiles_only_on_the_iris_tail():
     group = ("tp",)
     attn = SimpleNamespace(dp_size=1, tp_size=8, tp_rank=2, tp_group=group)
     moe = SimpleNamespace(tp_size=8, ep_size=1, tp_ep_group=group)
-    state = IrisAllReduceShardedState
+    state = _iris_sharded_state()
     tail = SimpleNamespace(
         sharded=SimpleNamespace(
             NEXT_PROJECTION_ROW_TILE=state.NEXT_PROJECTION_ROW_TILE,
@@ -663,7 +668,7 @@ def test_kda_layer_hands_its_projection_to_the_tail_for_the_rows_it_takes():
     layer = SimpleNamespace(
         self_attn=attention,
         k3_comm=SimpleNamespace(
-            iris_state=SimpleNamespace(sharded=IrisAllReduceShardedState)
+            iris_state=SimpleNamespace(sharded=_iris_sharded_state())
         ),
         self_attention_res_proj=SimpleNamespace(weight=torch.ones(1, _HIDDEN)),
         self_attention_res_norm=norm,
