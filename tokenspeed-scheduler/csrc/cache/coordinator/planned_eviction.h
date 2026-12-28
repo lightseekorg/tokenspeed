@@ -34,23 +34,11 @@ namespace tokenspeed {
 // inspected, and destroyed without exposing them through PlannedEviction.
 struct EvictionCommit;
 
-class EvictionCommitHandle {
-public:
-    EvictionCommitHandle() noexcept;
-    explicit EvictionCommitHandle(std::unique_ptr<EvictionCommit> commit) noexcept;
-    ~EvictionCommitHandle() noexcept;
-    EvictionCommitHandle(const EvictionCommitHandle&) = delete;
-    EvictionCommitHandle& operator=(const EvictionCommitHandle&) = delete;
-    EvictionCommitHandle(EvictionCommitHandle&&) noexcept;
-    EvictionCommitHandle& operator=(EvictionCommitHandle&&) noexcept;
-
-    explicit operator bool() const noexcept { return static_cast<bool>(commit_); }
-    void Reset() noexcept;
-    const EvictionCommit* Get() const noexcept { return commit_.get(); }
-
-private:
-    std::unique_ptr<EvictionCommit> commit_;
+struct EvictionCommitDeleter {
+    void operator()(EvictionCommit* commit) const noexcept;
 };
+
+using EvictionCommitHandle = std::unique_ptr<EvictionCommit, EvictionCommitDeleter>;
 
 static_assert(sizeof(EvictionCommitHandle) == sizeof(void*),
               "EvictionCommitHandle must remain pointer-sized with zero LRU overhead");

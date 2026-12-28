@@ -2101,22 +2101,16 @@ struct EvictionCommit {
     GdsEvictionCommit gds;
 };
 
-EvictionCommitHandle::EvictionCommitHandle() noexcept = default;
-EvictionCommitHandle::EvictionCommitHandle(std::unique_ptr<EvictionCommit> commit) noexcept
-    : commit_{std::move(commit)} {}
-EvictionCommitHandle::~EvictionCommitHandle() noexcept = default;
-EvictionCommitHandle::EvictionCommitHandle(EvictionCommitHandle&&) noexcept = default;
-EvictionCommitHandle& EvictionCommitHandle::operator=(EvictionCommitHandle&&) noexcept = default;
-void EvictionCommitHandle::Reset() noexcept {
-    commit_.reset();
+void EvictionCommitDeleter::operator()(EvictionCommit* commit) const noexcept {
+    std::default_delete<EvictionCommit>{}(commit);
 }
 
 EvictionCommitHandle MakeGdsEvictionCommit(GdsEvictionCommit commit) {
-    return EvictionCommitHandle{std::make_unique<EvictionCommit>(EvictionCommit{.gds = std::move(commit)})};
+    return EvictionCommitHandle{std::make_unique<EvictionCommit>(EvictionCommit{.gds = std::move(commit)}).release()};
 }
 
 const GdsEvictionCommit* GdsCommitOf(const PlannedEviction& plan) noexcept {
-    const EvictionCommit* commit = plan.commit.Get();
+    const EvictionCommit* commit = plan.commit.get();
     return commit != nullptr ? &commit->gds : nullptr;
 }
 

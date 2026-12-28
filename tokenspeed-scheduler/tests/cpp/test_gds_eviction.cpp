@@ -1661,7 +1661,7 @@ TEST_F(GdsWriteBack, OpaqueGdsPlanMoveDiscardCommitAndClearCache) {
         std::weak_ptr<const TieredGdsPlan> reset_weak = reset_plan;
         PlannedEviction cleared = TieredVictims(std::move(reset_plan), &arena);
         ASSERT_FALSE(reset_weak.expired());
-        cleared.commit.Reset();
+        cleared.commit.reset();
         EXPECT_FALSE(cleared.HasCommit());
         EXPECT_TRUE(reset_weak.expired());
     }
