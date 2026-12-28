@@ -38,13 +38,10 @@ use std::{
 #[derive(Clone, Copy)]
 pub(crate) enum CacheWait {
     // Control agreement and batch agreement can occur in the same forward.
-    // Reserve 4 for the query-only wait during pending page copies.
     ControlGate = 5,
     Execute = 1,
     DataParallel = 2,
     Complete = 3,
-    // A page copy is still unconfirmed. Never acquire pins or touch DMA here.
-    LookupOnly = 4,
 }
 
 type Point = [i64; 3];
@@ -112,14 +109,7 @@ impl Progress {
                                 break;
                             }
                             let pending = *point_worker.lock();
-                            if pending.is_none_or(|p| {
-                                let c = control.lock();
-                                if p[1] == CacheWait::LookupOnly as i64 {
-                                    !c.has_query()
-                                } else {
-                                    !c.has_work()
-                                }
-                            }) {
+                            if pending.is_none_or(|_| !control.lock().has_work()) {
                                 thread::park();
                                 continue;
                             }
@@ -144,12 +134,7 @@ impl Progress {
                             continue;
                         };
                         let mut c = control.lock();
-                        let only_queries = row[1] == CacheWait::LookupOnly as i64;
-                        let report = if only_queries {
-                            c.query_report()
-                        } else {
-                            c.report()
-                        };
+                        let report = c.report();
                         let reports = if let Some((m, g)) = mesh.as_mut() {
                             m.all_gather(g, &report)?
                         } else {
@@ -161,12 +146,8 @@ impl Progress {
                             ..PeerRound::default()
                         };
                         let scheduler = cache.as_deref_mut().unwrap();
-                        if only_queries {
-                            c.advance_queries(reports, scheduler, &mut round)?;
-                        } else {
-                            let reads = reads.as_ref().map(|r| r.lock());
-                            c.advance(reports, scheduler, reads.as_deref(), &mut round)?;
-                        }
+                        let reads = reads.as_ref().map(|r| r.lock());
+                        c.advance(reports, scheduler, reads.as_deref(), &mut round)?;
                         if round.has_feedback() && tx.send(Ok(round)).is_err() {
                             break;
                         }

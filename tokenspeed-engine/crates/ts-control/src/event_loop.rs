@@ -5083,8 +5083,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     }
 
     /// Yield briefly while waiting for the head in-flight prefill forward to
-    /// finish, releasing `self.scheduler` and opening a peer progress window
-    /// for queries only if device copies are pending.
+    /// finish, releasing `self.scheduler` and opening a peer progress window.
+    /// Per-page `state_commit_fence` withholding keeps unconfirmed copies out
+    /// of peer pins while the full protocol window remains available.
     ///
     /// Only reached on `Role::Prefill` under `async_complete()` (where a 500 us
     /// backoff avoids spinning the control loop and replica mesh while keeping

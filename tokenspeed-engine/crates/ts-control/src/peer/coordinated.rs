@@ -431,34 +431,6 @@ impl Control {
             self.attempts.insert(id, a);
         }
     }
-    // Soft offers only consult metadata. A subsequent PIN must still recheck
-    // the complete manifest after device copies have retired.
-    fn query(m: &Message) -> bool {
-        matches!(m, Message::Lookup(..) | Message::LayoutReply(..))
-    }
-
-    pub fn has_query(&self) -> bool {
-        self.ch
-            .as_ref()
-            .is_some_and(|ch| ch.inbox.lock().front().is_some_and(|(_, m)| Self::query(m)))
-    }
-
-    pub fn query_report(&mut self) -> Vec<u8> {
-        // Stop at the first non-query. Never overtake an earlier lease operation.
-        let messages = self
-            .ch
-            .as_ref()
-            .map(|ch| {
-                let mut q = ch.inbox.lock();
-                let n = q.iter().take_while(|(_, m)| Self::query(m)).count();
-                q.drain(..n).collect()
-            })
-            .unwrap_or_default();
-        // Both reports carry pending deadlines. A layout reply can send
-        // a lookup here, so members still need the leader's clock rebase.
-        self.encode_report(messages, Vec::new(), Vec::new())
-    }
-
     pub fn report(&mut self) -> Vec<u8> {
         let inbox = self
             .ch
@@ -698,28 +670,9 @@ impl Control {
             _ => (),
         }
     }
-    pub fn advance_queries(
-        &mut self,
-        mut reports: Vec<Report>,
-        s: &mut Scheduler,
-        round: &mut PeerRound,
-    ) -> Result<(), PeerError> {
-        if reports.len() != self.layout.members.len()
-            || reports.iter().any(|r| {
-                !r.votes.is_empty()
-                    || !r.proposals.is_empty()
-                    || r.messages.iter().any(|(_, m)| !Self::query(m))
-            })
-        {
-            return Err(PeerError::Report);
-        }
-        self.update_disk_availability(&reports);
-        self.receive_messages(&mut reports[0], s, round);
-        Ok(())
-    }
-
-    // Even a read-only lookup must omit a Disk tail that a follower can
-    // no longer serve. Otherwise the next pin loses the entire prefix.
+    // Every full report must agree on Disk availability before new offers.
+    // Otherwise a follower can lose a Disk tail and the next pin loses the
+    // entire prefix.
     fn update_disk_availability(&mut self, reports: &[Report]) {
         let all_can_serve_disk = reports.iter().all(|r| r.can_serve_disk);
         if self.layout.can_push_disk()

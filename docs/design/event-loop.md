@@ -996,8 +996,7 @@ scheduler's state advances, and why:
 
 * **Peer feedback** — the foreground applies agreed peer events at the head
   of a round and publishes deferred reader feedback after a matching wait
-  window, including at the attention-DP gate before the next plan. A
-  query-only window does not advance scheduler state.
+  window, including at the attention-DP gate before the next plan.
 * **Head of the round** — completed Host cache ops (`CacheOps::acknowledged`:
   `WriteBackDone`, `LoadBackDone`, `SnapshotDone`, `RestoreDone`, each
   replica-intersected), together with the L3 agreement's storage facts
@@ -2246,8 +2245,8 @@ For orientation, one `EventLoop::round`:
    `dispatch_prefetch` (advancing L3/Disk/Peer Host-tier prefetching through
    the same single policy without planning a forward or device cache ops) and
    poll transfers, yielding briefly in `wait_for_head_forward` (opening a peer
-   progress window when copies are clear, or a query-only window while copies
-   are pending) when the round produced no other
+   progress window while per-page `state_commit_fence` withholds uncopied pages)
+   when the round produced no other
    work. Otherwise plan
    (`next_execution_plan`), count its cache ops, finish the
    requests the plan aborted (`plan.aborts`: a capacity retraction whose
@@ -2681,17 +2680,11 @@ forwards request attribution even when it has no scheduler events or landings.
 Device submission still requires the local plan fence.
 The reader publishes a landing only after member retirement and holder closure.
 
-If a device copy is still awaiting confirmation during forward completion,
-the members can agree on a query-only window. Rank zero drains consecutive
-layout replies and lookup requests from the front of the queue, stopping at
-the first other message. It may answer with a soft offer from cache metadata.
-This window takes no read-state lock and advances no pins, transfers, votes,
-or retirement. Pending proposals stay queued for the next full protocol step,
-where a pin still requires revalidation of the offered pages. The reader uses
-the original receipt time for offers queued during this window. Query rounds
-carry rank zero's pending lookup deadlines and each member's current Disk
-availability. If any member cannot serve Disk, the holder limits new offers
-to Device and Host pages before replying, preserving the usable prefix.
+Device copies that are still awaiting confirmation remain withheld by the
+per-page `state_commit_fence`. The members can keep the ordinary full progress
+window open while the control thread waits. The fence keeps uncopied pages out
+of PIN and export until each copy is acknowledged, so normal lookup, pin, vote
+and retirement work can continue in the same full protocol window.
 
 Rank zero timestamps lookup dispatch and receipt on its monotonic clock. The
 receipt must precede the deadline, even if admission happens several rounds
