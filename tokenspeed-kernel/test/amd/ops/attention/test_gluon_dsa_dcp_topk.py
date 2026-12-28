@@ -217,6 +217,45 @@ def test_row_bounded_topk_warmup_covers_every_row_count_and_width(
     )
 
 
+def test_row_bounded_topk_captures_no_scratch_over_a_table_wide_buffer():
+    # KVP decode's owned scores keep the page table's width (max_model_len
+    # columns), and every captured batch size holds what its graph allocates:
+    # a selection sized by that width (two-kernel scratch: about 0.5 GB at 48
+    # rows of 1M columns) would grow the decode graphs per captured size.
+    rows, width, topk = 48, 1 << 20, 2048
+    generator = torch.Generator(device="cuda").manual_seed(5)
+    logits = torch.rand((rows, width), device="cuda", generator=generator)
+    lengths = torch.randint(
+        topk // 2, 40000, (rows,), device="cuda", generator=generator
+    ).int()
+    out = torch.empty((rows, topk), device="cuda", dtype=torch.int32)
+    counts = torch.empty((rows,), device="cuda", dtype=torch.int32)
+
+    def select():
+        gluon_dsa_row_bounded_logical_topk_gfx950(
+            logits, None, lengths, topk=topk, out=out, lens_out=counts
+        )
+
+    select()
+    torch.cuda.synchronize()
+    want = out.clone(), counts.clone()
+    base = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.graph(graph, stream=stream):
+        select()
+    torch.cuda.synchronize()
+    assert torch.cuda.max_memory_allocated() == base
+    out.fill_(-7)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(counts, want[1])
+    for row in range(rows):
+        _assert_row_topk(logits, out, counts, lengths, row, topk)
+
+
 # K3.1's cache geometry: 64-token index pages inside 128-token cache blocks,
 # block ``b`` on rank ``(b - 1) % degree``.
 _PAGE, _BLOCK = 64, 128
@@ -403,10 +442,13 @@ def test_owned_selection_reads_positions_past_int32_offsets():
 
 
 def test_owned_selection_launches_one_specialization_across_batch_rows():
-    def select(rows):
+    def select(rows, first=0):
         table, virtual_blocks, positions, scores = _owned_candidates(
             2, rows, 1, 2048, seed=rows
         )
+        # A mixed batch's decode rows follow its `first` prefill rows.
+        out = torch.empty((first + rows, 2048), device="cuda", dtype=torch.int32)
+        lens_out = torch.empty(first + rows, device="cuda", dtype=torch.int32)
         dsa_select_owned_candidates(
             scores,
             positions[1].contiguous(),
@@ -416,12 +458,16 @@ def test_owned_selection_launches_one_specialization_across_batch_rows():
             topk=2048,
             page_size=_PAGE,
             solution="gluon",
+            out=out[first:],
+            lens_out=lens_out[first:],
         )
 
     select(1)
     with assert_no_triton_compile(_select_owned_from_gathered_kernel):
         for rows in (3, 8, 37, 64):
             select(rows)
+        for first in (1, 2, 3):
+            select(8, first)
 
 
 def test_owned_selection_refuses_gathered_scores_it_cannot_take():

@@ -187,6 +187,15 @@ Qwen3.8-Flash-Next decode batches.
   GEMM's measured config has no split-K
   (`supports_gluon_mm_a16w16_column_shard_gfx950`), each column therefore
   equals the replicated GEMM's bitwise.
+- `launch_gluon_grouped_mm_a16w16_decode_gfx950` runs the decode kernel over
+  `G` independent `[N, K]` weights in one launch (MLA absorption and value
+  projection, DeepSeek V4.1 `wo_a`), with an optional sigmoid gate or
+  group-32 E4M3 output in the epilogue, for the `(G, N, K)` and M buckets of
+  `_GROUPED_DECODE_CONFIGS`. `compile_gluon_grouped_mm_a16w16_decode_gfx950`
+  compiles every bucket's binary for one operand layout without launching;
+  the registered grouped `bmm` and MLA value projection call it during
+  startup warmup, so a row count the startup forward did not run (a short
+  prefill chunk, a mixed batch's extend rows) compiles nothing while serving.
 - Other shapes retain the default PyTorch path. The small- and medium-M
   kernels remain available for direct use, but the package does not register
   them for automatic selection.
@@ -2282,8 +2291,9 @@ per-key atomics. Its per-call scratch is a list of 8192 keys and slots a row
    The arrival atomic also sums the listed counts.
 4. **Selection.** The last CTA to arrive loads the row's list (system-scope
    loads past the caches) and finds the k-th smallest key with 12-bit radix
-   passes whose digits start at the keys' highest differing bit, so the
-   crowded candidates spread over the histogram; once at most 64 keys share
+   passes whose digits start at the highest bit where the least listed key
+   and the bound differ, so the crowded candidates spread over the histogram
+   (every listed key shares the bits above it); once at most 64 keys share
    the bits found so far they rank themselves in LDS. It emits the keys below
    the threshold and the tied ones that fit, and re-zeroes the counters.
 
@@ -3949,6 +3959,18 @@ state is 0 gets ring rows 0..2 of each layer seeded from its source page's
 convolution taps. The prepare writes each row's snapshot (applied count and
 ring head) for verify and commit. Empty requests and padding pages stay
 unchanged.
+
+On AMD the prepare is `gluon_kda_batched_retained_prepare`: program
+`(layer, row, split)` seeds its share of the row's ring and readies heads
+`split, split + splits, ...`. A folding head stages its corrections, keys and
+decays in LDS once; four waves then fold the state in `[PANEL, 128]` panels
+of 16 values a lane, record by record as `fma(u, k, s * d)`, the Triton
+prepare's contraction, so both fold bit for bit alike. Reading the records
+from global memory per panel would re-read a head's keys and decays once per
+wave and bind the fold by L1 traffic. Heads with a unit key stride and a
+`head_dim` value stride take vector loads and stores; other strides fold the
+same values with element accesses in a separate head loop, since under one
+loop LLVM merges both cases' stores into element stores.
 
 Verify reads `eff` records: H when H is fitting, or 0 when it is overflowing
 (the prepare folded its records) or invalid. Each architecture's kernel
@@ -5630,8 +5652,8 @@ banks keep the kernel above.
   stays in registers for six output tiles. Gate/up has only four output tiles
   an expert, so each XCD takes a run of consecutive tiles and the row blocks
   of one expert read its weights from one L2.
-- `gluon_mxfp8_moe_routes_decode_mm_gfx950` (down from 32 to 256 tokens,
-  gate/up from 64) keeps the BF16 activations of 16 routes in LDS for a strip
+- `gluon_mxfp8_moe_routes_decode_mm_gfx950` (down from 4 to 256 tokens,
+  gate/up from 12) keeps the BF16 activations of 16 routes in LDS for a strip
   of output tiles: twelve for the down projection, four for gate/up. Weights
   stream through three LDS slots, one in use, one ready and one refilling.
   `scaled_upcast` turns their codes and exponents into BF16.

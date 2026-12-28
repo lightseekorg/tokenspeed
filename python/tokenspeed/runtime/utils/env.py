@@ -239,6 +239,10 @@ class EnvField:
         raise NotImplementedError()
 
     def get(self) -> Any:
+        return self.get_or(self.default)
+
+    def get_or(self, default: Any) -> Any:
+        """Return the parsed value, or ``default`` if it is unset or invalid."""
         value = os.getenv(self.name)
         if self._set_to_none:
             if value is not None:
@@ -246,15 +250,15 @@ class EnvField:
             return None
 
         if value is None:
-            return self.default
+            return default
 
         try:
             return self.parse(value)
         except ValueError as e:
             warnings.warn(
-                f'Invalid value for {self.name}: {e}, using default "{self.default}"'
+                f'Invalid value for {self.name}: {e}, using default "{default}"'
             )
-            return self.default
+            return default
 
     def is_set(self):
         #  If None is manually set, it is considered as set.
@@ -347,7 +351,7 @@ class Envs:
     TOKENSPEED_USE_MODELSCOPE = EnvBool(False)
 
     # Breakable prefill capture
-    TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP = EnvBool(False)
+    TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP = EnvBool(True)
     TOKENSPEED_PREFILL_GRAPH_SAVE = EnvStr(None)
     TOKENSPEED_PREFILL_GRAPH_LOAD = EnvStr(None)
 
