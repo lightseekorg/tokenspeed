@@ -117,7 +117,9 @@ def resolve_host(host: str) -> str:
     except ValueError:
         pass
     infos = socket.getaddrinfo(host, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
-    return infos[0][4][0]
+    address = infos[0][4][0]
+    assert isinstance(address, str)
+    return address
 
 
 def get_local_ip_by_remote() -> str | None:

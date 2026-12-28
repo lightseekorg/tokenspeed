@@ -252,16 +252,16 @@ def triton_dsv41_index_key_norm_rope(
     return out
 
 
-# A weight row stride varies with its producer: a fused projection passes a
-# strided column slice.
-@triton.jit(do_not_specialize=["W0"], do_not_specialize_on_alignment=["W"])
+# Query and weight row strides vary with their producers: fused projections
+# pass strided column slices.
+@triton.jit(do_not_specialize=["Q0", "W0"], do_not_specialize_on_alignment=["W"])
 def _index_query_rope_weights(
     Q,
     W,
     POS,
     CS,
     OUT,
-    Q0: tl.constexpr,
+    Q0,
     Q1: tl.constexpr,
     Q2: tl.constexpr,
     W0,
@@ -699,6 +699,7 @@ register_triton_warmup(
     _index_query_rope_quant,
     variants=lambda args: (
         {
+            "DENSE_QUERY": (False, True),
             "DENSE_WEIGHTS": (False, True),
             "num_warps": (2, 4) if _use_query_warp_buckets(args["H"]) else (2,),
         },

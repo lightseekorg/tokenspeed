@@ -467,9 +467,12 @@ def test_decode_records_compile_once_across_tokens():
     degree, local_heads, most = 8, 12, 240
     q, cache, slots, lengths = _inputs(most, degree, local_heads, seed=7)
 
-    def run(tokens):
+    def run(tokens, first=0):
         rows = q.view(torch.uint8)[:, :tokens].contiguous().view(q.dtype)
-        kwargs = _kwargs(cache, slots[:tokens], lengths[:tokens])
+        # A mixed batch's decode rows follow its `first` prefill rows.
+        kwargs = _kwargs(
+            cache, slots[first : first + tokens], lengths[first : first + tokens]
+        )
         dsa_decode_dcp_records(q=rows, **kwargs)
         if tokens > 96:
             return
@@ -498,4 +501,6 @@ def test_decode_records_compile_once_across_tokens():
     ):
         for tokens in (16, 20, 48, 72, 120, 168, 240):
             run(tokens)
+        for tokens, first in ((20, 1), (48, 3), (72, 5), (120, 2), (168, 7)):
+            run(tokens, first)
     torch.cuda.synchronize()

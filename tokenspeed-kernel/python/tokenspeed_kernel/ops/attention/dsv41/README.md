@@ -6,6 +6,15 @@ native Blackwell kernel applies RoPE to Q, packs it as MXFP4 and rounds the
 scaled head weights once to BF16. A Reindex window can use the same rounded
 values for Full or native sparse scoring.
 
+Blackwell paged fused decode (`selected_attention_fp8` with `prefill_kv=None`)
+accepts 16-byte-aligned strided token rows with dense `[H, 512]` heads,
+matching Ascend. This allows a joint main-and-index FP8 query projection to
+split its output without copying either slice. Startup warmup compiles
+`_index_query_rope_quant` for both dense and strided query layouts, while
+`_compressor_pool` and `_compressor_tail_scatter_kernel` keep projection row
+strides as runtime parameters so standalone and joint compressor outputs share
+one compiled kernel.
+
 The native Blackwell DeepGEMM indexer writes BF16 logits and passes BF16 rows
 through masking, alignment, candidate gathering, and DeepSelect. Full dense and
 paged scoring reduce heads in FP32 by default. Set
@@ -74,8 +83,13 @@ sets invalid table pages inside [0, end) to -inf in DeepGEMM's own rows
 (`mask_invalid_table_pages`) and selects from them at the cleaned copy's
 padded width. It keeps the cleaned copy when DeepGEMM's row stride misses
 DeepSelect's input alignment. The cleaner remains for prepared blocks.
-The mask runs one program per row and 1024-page chunk, so a long row's
-pages are checked in parallel rather than by one looping program.
+Paged DeepGEMM scoring obtains a device-side invalid-page flag from
+`safe_metadata_with_invalid_flag` (which already scans the active table
+prefix across parallel column chunks) and passes it to
+`mask_invalid_table_pages`. When no live page in the batch is out of range, a
+single persistent wave exits immediately without rescanning the block table;
+when any live page is invalid, the wave strides over `(row, 1024-page chunk)`
+tasks in parallel across SMs so a long row's pages do not serialize on one CTA.
 
 On Ascend, paged Full prepares a contiguous int32 page table, bounded row
 lengths and query IDs for DeepGEMM in one launch. Consecutive verified
@@ -320,6 +334,12 @@ decoding, falling back to the general byte-strided `_gather_kernel` for FP32,
 V4, unpack (`slots=None`), or unaligned views.
 On Blackwell, the global KV path handles four rows per CTA and converts
 E2M1 pairs to FP16 in hardware before scaling and packing the BF16 output.
+
+`dspark_workspace` splits the history copy (`_dspark_workspace_kernel`) from
+current-block normalization, RoPE, and SWA encoding
+(`_dspark_workspace_current_kernel`). The history copy issues 128-bit `uint64`
+vector loads and stores at two warps when the window and output strides are
+16-byte aligned, falling back to BF16 row copies for unaligned views.
 
 ### Sixteen-head Blackwell decode
 

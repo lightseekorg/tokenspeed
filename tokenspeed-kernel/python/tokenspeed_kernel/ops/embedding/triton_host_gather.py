@@ -69,7 +69,7 @@ _SORT_MIN_ROWS = 32768
 _GROUP_HOST_DEDUP_MIN_ROWS = 1 << 15
 _GROUP_HBM_DEDUP_MIN_ROWS = 1 << 17
 _GROUP_MAX_BUCKETS = 1 << 21  # At most 8 MiB of temporary int32 positions.
-# Rows per program on the sorted path and the aligned 64-bit canonical path:
+# Rows per program on the sorted path and the vectorized canonical paths:
 # their reads are issued together so more stay in flight while waiting on the
 # host or peer link. Scalar unsorted lookups run one row per program.
 _ROWS_PER_PROGRAM = 4
@@ -150,7 +150,7 @@ def _host_mxfp8_row_gather_kernel(
     is_sorted: tl.constexpr,
     canonical: tl.constexpr,
     packed_scales: tl.constexpr,
-    vec_u64: tl.constexpr,
+    vec_bytes: tl.constexpr,
     peer_mapped: tl.constexpr,
     floor_exponent: tl.constexpr,
 ):
@@ -160,12 +160,12 @@ def _host_mxfp8_row_gather_kernel(
     # floor), as quantizing the dequantized BF16 row would. When canonical is
     # True, the table was already canonicalized in place once after load, so
     # valid rows copy their bytes directly and invalid ids emit zero codes
-    # with floor_exponent. When vec_u64 is True (aligned canonical rows with
-    # power-of-two dim divisible by 128), codes transfer as 64-bit words and
-    # four-group exponents transfer as 32-bit words. For sorted lookups,
-    # _copy_duplicate_rows_kernel copies the first result of each run to
-    # its duplicates. For hash-based group lookups, _copy_group_rows_kernel
-    # copies matching rows in the original input order.
+    # with floor_exponent. When vec_bytes >= 4 (4- or 8-byte aligned canonical
+    # rows with power-of-two dim divisible by 128), codes transfer as 64-bit
+    # or 32-bit words and four-group exponents transfer as 32-bit words. For
+    # sorted lookups, _copy_duplicate_rows_kernel copies the first result of
+    # each run to its duplicates. For hash-based group lookups,
+    # _copy_group_rows_kernel copies matching rows in the original input order.
     entry = tl.program_id(0).to(tl.int64) * rows_per_program + tl.arange(
         0, rows_per_program
     )
@@ -187,14 +187,22 @@ def _host_mxfp8_row_gather_kernel(
             live = live & (tl.load(head_ptr + entry, mask=live, other=-1) == entry)
     valid = live & (idx >= 0) & (idx < n_rows)
     row_base = table_ptr + tl.where(valid, idx, 0) * table_stride
-    if canonical and vec_u64:
-        cols_u64 = tl.arange(0, dim // 8)
+    if canonical and vec_bytes >= 4:
         words_per_entry: tl.constexpr = dim // 128
         words = tl.arange(0, words_per_entry)
-        host_codes_u64 = tl.cast(row_base, tl.pointer_type(tl.uint64))
         eviction: tl.constexpr = "" if peer_mapped else "evict_first"
-        codes_u64 = tl.load(
-            host_codes_u64[:, None] + cols_u64[None, :],
+        if vec_bytes == 8:
+            cols_vec = tl.arange(0, dim // 8)
+            host_codes_vec = tl.cast(row_base, tl.pointer_type(tl.uint64))
+            codes_out_vec = tl.cast(codes_ptr, tl.pointer_type(tl.uint64))
+            vec_cols_per_row: tl.constexpr = dim // 8
+        else:
+            cols_vec = tl.arange(0, dim // 4)
+            host_codes_vec = tl.cast(row_base, tl.pointer_type(tl.uint32))
+            codes_out_vec = tl.cast(codes_ptr, tl.pointer_type(tl.uint32))
+            vec_cols_per_row: tl.constexpr = dim // 4
+        codes_vec = tl.load(
+            host_codes_vec[:, None] + cols_vec[None, :],
             mask=valid[:, None],
             other=0,
             eviction_policy=eviction,
@@ -206,10 +214,9 @@ def _host_mxfp8_row_gather_kernel(
             # Issue both remote reads before either store. Repeated IDs can
             # reuse the cached rows without a separate copy of the padding row.
             exp_u32 = tl.load(exp_ptrs, mask=valid[:, None], other=floor_word)
-        codes_out_u64 = tl.cast(codes_ptr, tl.pointer_type(tl.uint64))
         tl.store(
-            codes_out_u64 + dst[:, None] * (dim // 8) + cols_u64[None, :],
-            codes_u64,
+            codes_out_vec + dst[:, None] * vec_cols_per_row + cols_vec[None, :],
+            codes_vec,
             mask=live[:, None],
         )
         if not peer_mapped:
@@ -416,7 +423,7 @@ def _warmup_compile(kernel, *args, **kwargs) -> None:
         compiled._init_handles()
 
 
-def _can_vec_u64_gather(
+def _vec_gather_bytes(
     *,
     canonical: bool,
     dim: int,
@@ -426,17 +433,20 @@ def _can_vec_u64_gather(
     codes_bytes: torch.Tensor,
     scales: torch.Tensor,
     packed_scales: bool,
-) -> bool:
-    """Return whether canonical MXFP8 rows satisfy the 64-bit gather path."""
-    return (
+) -> int:
+    """Return code word width (8, 4, or 0) for canonical MXFP8 rows."""
+    if not (
         canonical
         and dim == block_dim
         and dim % 128 == 0
-        and table_ptr % 8 == 0
-        and table_stride % 8 == 0
-        and codes_bytes.data_ptr() % 8 == 0
         and (packed_scales or scales.data_ptr() % 4 == 0)
-    )
+    ):
+        return 0
+    if table_ptr % 8 == 0 and table_stride % 8 == 0 and codes_bytes.data_ptr() % 8 == 0:
+        return 8
+    if table_ptr % 4 == 0 and table_stride % 4 == 0 and codes_bytes.data_ptr() % 4 == 0:
+        return 4
+    return 0
 
 
 def _launch_mxfp8_row_gather(
@@ -487,7 +497,7 @@ def _launch_mxfp8_row_gather(
     scale_stride = scales.stride(1) if packed_scales else 0
     table_ptr = current_platform().device_visible_data_ptr(table)
     codes_bytes = codes.view(torch.uint8)
-    vec_u64 = _can_vec_u64_gather(
+    vec_bytes = _vec_gather_bytes(
         canonical=canonical,
         dim=dim,
         block_dim=block_dim,
@@ -498,8 +508,8 @@ def _launch_mxfp8_row_gather(
         packed_scales=packed_scales,
     )
     vec_eligible = canonical and dim == block_dim and dim % 128 == 0
-    unsorted_rpp = _ROWS_PER_PROGRAM if vec_u64 else 1
-    num_warps = 2 if vec_u64 else 4
+    unsorted_rpp = _ROWS_PER_PROGRAM if vec_bytes >= 4 else 1
+    num_warps = 2 if vec_bytes >= 4 else 4
     if entries < _SORT_MIN_ROWS:
         _host_mxfp8_row_gather_kernel[(triton.cdiv(entries, unsorted_rpp),)](
             table_ptr=table_ptr,
@@ -521,7 +531,7 @@ def _launch_mxfp8_row_gather(
             is_sorted=False,
             canonical=canonical,
             packed_scales=packed_scales,
-            vec_u64=vec_u64,
+            vec_bytes=vec_bytes,
             peer_mapped=False,
             floor_exponent=_FLOOR_EXPONENT,
             num_warps=num_warps,
@@ -535,10 +545,10 @@ def _launch_mxfp8_row_gather(
                 if indices.dtype == torch.int64
                 else torch.zeros((1,), dtype=indices.dtype, device=codes.device)
             )
-            vec_modes = (False, True) if vec_eligible else (False,)
+            vec_modes = (0, 4, 8) if vec_eligible else (0,)
             for warm_vec in vec_modes:
-                warm_nw = 2 if warm_vec else 4
-                if warm_vec != vec_u64:
+                warm_nw = 2 if warm_vec >= 4 else 4
+                if warm_vec != vec_bytes:
                     _warmup_compile(
                         _host_mxfp8_row_gather_kernel,
                         table_ptr=table_ptr,
@@ -556,11 +566,11 @@ def _launch_mxfp8_row_gather(
                         scale_stride=scale_stride,
                         dim=dim,
                         block_dim=block_dim,
-                        rows_per_program=_ROWS_PER_PROGRAM if warm_vec else 1,
+                        rows_per_program=_ROWS_PER_PROGRAM if warm_vec >= 4 else 1,
                         is_sorted=False,
                         canonical=canonical,
                         packed_scales=packed_scales,
-                        vec_u64=warm_vec,
+                        vec_bytes=warm_vec,
                         peer_mapped=False,
                         floor_exponent=_FLOOR_EXPONENT,
                         num_warps=warm_nw,
@@ -586,7 +596,7 @@ def _launch_mxfp8_row_gather(
                     is_sorted=True,
                     canonical=canonical,
                     packed_scales=packed_scales,
-                    vec_u64=warm_vec,
+                    vec_bytes=warm_vec,
                     peer_mapped=False,
                     floor_exponent=_FLOOR_EXPONENT,
                     num_warps=warm_nw,
@@ -636,7 +646,7 @@ def _launch_mxfp8_row_gather(
         is_sorted=True,
         canonical=canonical,
         packed_scales=packed_scales,
-        vec_u64=vec_u64,
+        vec_bytes=vec_bytes,
         peer_mapped=False,
         floor_exponent=_FLOOR_EXPONENT,
         num_warps=num_warps,
@@ -655,10 +665,10 @@ def _launch_mxfp8_row_gather(
         packed_scales=packed_scales,
     )
     if is_warming_up():
-        vec_modes = (False, True) if vec_eligible else (False,)
+        vec_modes = (0, 4, 8) if vec_eligible else (0,)
         for warm_vec in vec_modes:
-            warm_nw = 2 if warm_vec else 4
-            if warm_vec != vec_u64:
+            warm_nw = 2 if warm_vec >= 4 else 4
+            if warm_vec != vec_bytes:
                 _warmup_compile(
                     _host_mxfp8_row_gather_kernel,
                     table_ptr=table_ptr,
@@ -680,7 +690,7 @@ def _launch_mxfp8_row_gather(
                     is_sorted=True,
                     canonical=canonical,
                     packed_scales=packed_scales,
-                    vec_u64=warm_vec,
+                    vec_bytes=warm_vec,
                     peer_mapped=False,
                     floor_exponent=_FLOOR_EXPONENT,
                     num_warps=warm_nw,
@@ -702,11 +712,11 @@ def _launch_mxfp8_row_gather(
                 scale_stride=scale_stride,
                 dim=dim,
                 block_dim=block_dim,
-                rows_per_program=_ROWS_PER_PROGRAM if warm_vec else 1,
+                rows_per_program=_ROWS_PER_PROGRAM if warm_vec >= 4 else 1,
                 is_sorted=False,
                 canonical=canonical,
                 packed_scales=packed_scales,
-                vec_u64=warm_vec,
+                vec_bytes=warm_vec,
                 peer_mapped=False,
                 floor_exponent=_FLOOR_EXPONENT,
                 num_warps=warm_nw,
@@ -842,7 +852,7 @@ def triton_group_mxfp8_row_gather(
     packed = scale_layout == "packed"
     ptr = current_platform().device_visible_data_ptr(table)
     code_bytes = codes.view(torch.uint8)
-    if not _can_vec_u64_gather(
+    vec_bytes = _vec_gather_bytes(
         canonical=True,
         dim=dim,
         block_dim=_next_power_of_2(dim),
@@ -851,7 +861,8 @@ def triton_group_mxfp8_row_gather(
         codes_bytes=code_bytes,
         scales=scales,
         packed_scales=packed,
-    ):
+    )
+    if vec_bytes == 0:
         # Narrow rows and unaligned views need the bytewise path.
         return _launch_mxfp8_row_gather(
             table, indices, codes, scales, canonical=True, scale_layout=scale_layout
@@ -916,7 +927,7 @@ def triton_group_mxfp8_row_gather(
             is_sorted=False,
             canonical=True,
             packed_scales=packed,
-            vec_u64=True,
+            vec_bytes=vec_bytes,
             peer_mapped=True,
             floor_exponent=_FLOOR_EXPONENT,
             num_warps=2,

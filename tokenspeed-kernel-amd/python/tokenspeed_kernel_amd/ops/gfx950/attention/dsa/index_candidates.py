@@ -25,6 +25,7 @@ import torch
 from tokenspeed_kernel_amd._triton import triton
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (
     _BF16_DECODE_CHUNK_N,
+    _BF16_DECODE_NUM_STAGES,
     _BF16_DECODE_NUM_WARPS,
     _BF16_PREFILL_BLOCK_N,
     _BF16_PREFILL_CHUNK_N,
@@ -55,6 +56,7 @@ _PREFILL_MIN_ROWS = 64
 # Decode groups of 3 to 64 requests split their spans into runs of one length
 # over the batch, as the longest context is often several times the mean.
 _BALANCE_MIN_REQUESTS = 3
+_BALANCE_SMALL_BATCH = 16
 _BALANCE_MAX_REQUESTS = 64
 # mxfp4 verify groups instead take a power-of-two count of programs per
 # request, about two per CU in all and at least 16 each.
@@ -156,7 +158,7 @@ def _owned_query_group_metadata(q, pages, lengths, query_group_size):
 
 def launch_gluon_dsa_index_candidates_gfx950(
     q: torch.Tensor,
-    q_scales: torch.Tensor,
+    q_scales: torch.Tensor | None,
     weights: torch.Tensor,
     index_k_cache: torch.Tensor,
     pages: torch.Tensor,
@@ -168,6 +170,7 @@ def launch_gluon_dsa_index_candidates_gfx950(
     query_requests: torch.Tensor | None,
     request_count: int | None,
     index_k_format: str = "fp8_scaled",
+    warm_variants: bool = False,
 ) -> torch.Tensor:
     """Score compact pages with the exact regular-serving native arithmetic.
 
@@ -177,21 +180,22 @@ def launch_gluon_dsa_index_candidates_gfx950(
     retains its own runtime visible length. Thus appended foreign tokens do
     not remove owned keys, and four verify rows can share each key tile.
     Only each row's valid prefix is written, NaN and infinite scores as
-    -inf. The tail is uninitialized.
+    -inf. The tail is uninitialized. BF16 queries take no ``q_scales``.
 
     ``query_requests`` (each row's request, int32) and ``request_count``
     (how many the rows may belong to) let prefill-sized one-row groups share
     key tiles across a block of rows: every row's list is a prefix of a later
     row's of its request, as causal windows' are. The scores are the same.
+    ``warm_variants`` also compiles, without launching, the decode scorer's
+    binaries for the other group sizes and request counts (startup warmup).
     """
     page_stride = _check_fp8_rows_scorer_inputs(
         q, q_scales, weights, index_k_cache, page_size, index_k_format
     )
-    if q.dtype not in (torch.float8_e4m3fn, torch.uint8):
-        raise TypeError(
-            "owned-page native scorer requires fp8_e4m3 or mxfp4 queries and "
-            "explicit scales"
-        )
+    q_fp8 = q.dtype != torch.bfloat16
+    if q_scales is None:
+        # The head weights stand in for a BF16 query's unused scales.
+        q_scales = weights
     table = _owned_query_group_metadata(q, pages, lengths, query_group_size)
     requests = table.shape[0]
     if any(value.nbytes >= 2**31 for value in (q, q_scales, weights, lengths)):
@@ -222,9 +226,7 @@ def launch_gluon_dsa_index_candidates_gfx950(
             index_k_format,
         )
     rows = triton.next_power_of_2(query_group_size)
-    warps_m, warps_n, block_n, waves = _fp8_rows_decode_shape(
-        rows, q.shape[1], q_fp8=True
-    )
+    waves = _fp8_rows_decode_shape(rows, q.shape[1], q_fp8=q_fp8)[-1]
     chunks = triton.cdiv(width, _BF16_DECODE_CHUNK_N)
     device_index = q.device.index
     if device_index is None:
@@ -259,8 +261,12 @@ def launch_gluon_dsa_index_candidates_gfx950(
         # request. One binary serves each bucket of request counts.
         work_target = _device_compute_units(device_index) * waves
         grid = (requests, triton.cdiv(work_target, requests) + 1)
-        batch_pad = 16 if requests <= 16 else _BALANCE_MAX_REQUESTS
-    gluon_dsa_decode_topk_fp8_rows_gfx950[grid](
+        batch_pad = (
+            _BALANCE_SMALL_BATCH
+            if requests <= _BALANCE_SMALL_BATCH
+            else _BALANCE_MAX_REQUESTS
+        )
+    args = (
         q,
         q_scales,
         *_scaled_index_k_views(index_k_cache, index_k_format),
@@ -282,26 +288,48 @@ def launch_gluon_dsa_index_candidates_gfx950(
         float(softmax_scale),
         width,
         query_group_size,
-        PAGE_SIZE=page_size,
-        PAGE_STRIDE_BYTES=page_stride,
-        NUM_HEADS=q.shape[1],
-        HEAD_DIM=_rows_head_dim(q),
-        ROWS=rows,
-        BLOCK_N=block_n,
-        CHUNK_N=_BF16_DECODE_CHUNK_N,
-        WARPS_M=warps_m,
-        WARPS_N=warps_n,
-        NUM_STAGES=_FP8_ROWS_DECODE_NUM_STAGES,
-        Q_FORMAT=_ROWS_Q_FORMATS[q.dtype],
-        USE_BUFFER_LOAD=_fp8_rows_buffer_load(index_k_cache),
-        USE_BUFFER_STORE=logits.nbytes < 2**31,
-        CHUNK_LOOP=splits < chunks,
-        explicit_row_lens=lengths,
-        NONFINITE_TO_NEG_INF=True,
-        work_target=work_target,
-        BATCH_PAD=batch_pad,
-        num_warps=_BF16_DECODE_NUM_WARPS,
-        waves_per_eu=waves,
-        llvm_cl_opts=_MULTI_ROW_SCORES_LLVM_CL_OPTS,
+    )
+
+    def options(rows, chunk_loop, batch_pad):
+        warps_m, warps_n, block_n, waves = _fp8_rows_decode_shape(
+            rows, q.shape[1], q_fp8=q_fp8
+        )
+        return dict(
+            PAGE_SIZE=page_size,
+            PAGE_STRIDE_BYTES=page_stride,
+            NUM_HEADS=q.shape[1],
+            HEAD_DIM=_rows_head_dim(q),
+            ROWS=rows,
+            BLOCK_N=block_n,
+            CHUNK_N=_BF16_DECODE_CHUNK_N,
+            WARPS_M=warps_m,
+            WARPS_N=warps_n,
+            NUM_STAGES=(
+                _FP8_ROWS_DECODE_NUM_STAGES if q_fp8 else _BF16_DECODE_NUM_STAGES
+            ),
+            Q_FORMAT=_ROWS_Q_FORMATS[q.dtype],
+            USE_BUFFER_LOAD=_fp8_rows_buffer_load(index_k_cache),
+            USE_BUFFER_STORE=logits.nbytes < 2**31,
+            CHUNK_LOOP=chunk_loop,
+            explicit_row_lens=lengths,
+            NONFINITE_TO_NEG_INF=True,
+            work_target=work_target,
+            BATCH_PAD=batch_pad,
+            num_warps=_BF16_DECODE_NUM_WARPS,
+            waves_per_eu=waves,
+            llvm_cl_opts=_MULTI_ROW_SCORES_LLVM_CL_OPTS,
+        )
+
+    if warm_variants:
+        balanced_pads = (_BALANCE_SMALL_BATCH, _BALANCE_MAX_REQUESTS)
+        for group_rows in (1, 2, 4, 8):
+            # mxfp4 groups never balance runs over the batch.
+            pads = () if index_k_format == "mxfp4" and group_rows > 1 else balanced_pads
+            for loop, pad in ((False, 0), (True, 0), *((True, pad) for pad in pads)):
+                gluon_dsa_decode_topk_fp8_rows_gfx950.warmup(
+                    *args, grid=grid, **options(group_rows, loop, pad)
+                )
+    gluon_dsa_decode_topk_fp8_rows_gfx950[grid](
+        *args, **options(rows, splits < chunks, batch_pad)
     )
     return logits

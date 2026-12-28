@@ -192,6 +192,7 @@ def test_dflash_rebound_stream_is_eagerly_warmed_before_final_capture(
         drafter_impl=None,
         prepare_multimodal_runtime=lambda: None,
         prepare_communication_runtime=lambda count: None,
+        lamport_two_shot_capacities=lambda max_decode_tokens: {},
     )
     pools = []
     group = CacheGroupSpec(
@@ -348,7 +349,7 @@ def _peer():
     return _Peer()
 
 
-def _handle(trace, *, fence_l2_transfers_before_forward: bool, **kwargs):
+def _handle(trace, *, fence_l2_transfers_before_forward, **kwargs):
     return DeviceHandle(
         SimpleNamespace(
             device="cpu",
@@ -1901,6 +1902,24 @@ def test_first_expert_load_window_excludes_startup_routes(windowed):
         load = LayerExpertLoad(bank.physical_load[0], bank.load_rows)
         load.record(torch.tensor([[0]]))
         assert bank.physical_load[0, 0].item() == 1
+    # A static draft placement without load counters beside a recording target
+    # must leave the draft untouched while still resetting the target counters.
+    static_draft = expert_location.ExpertLocationMetadata.from_physical_to_logical_map(
+        torch.tensor([[1, 0, 1, 0]]), 2, ep_size=2, ep_rank=0, ep_rank_nodes=(0, 0)
+    )
+    placement.physical_load.fill_(9)
+    static_executor = SimpleNamespace(
+        device_module=_DeviceModule(),
+        execution_stream="execution-stream",
+        draft_model_runner=SimpleNamespace(expert_placement=static_draft),
+    )
+    expert_location.set_global_expert_location_metadata(placement)
+    try:
+        start_expert_load_window(static_executor)
+    finally:
+        expert_location.set_global_expert_location_metadata(None)
+    assert not placement.physical_load.any()
+    assert static_draft.physical_load is None
     # Without load recording there is nothing to reset and nothing is touched.
     start_expert_load_window(SimpleNamespace())
 
@@ -2655,8 +2674,9 @@ def test_nccl_suspend_and_resume_reach_the_communicators(
     assert trace == [*expected, "resume"]
 
 
-def test_cooperative_mega_moe_fences_l2_transfers_before_forward(wire_ops):
-    """MegaMoE rounds fence L2 streams onto default_stream before forward."""
+@pytest.mark.parametrize("fence", [True, "decode"])
+def test_cooperative_forward_fences_l2_transfers(wire_ops, fence):
+    """Cooperative rounds fence pending transfers before active and idle launches."""
     trace: list = []
     store, load = _WriteBackOp("store"), _LoadBackOp("load")
     l2 = SimpleNamespace(
@@ -2681,7 +2701,7 @@ def test_cooperative_mega_moe_fences_l2_transfers_before_forward(wire_ops):
     isolated = _handle(
         trace,
         host_cache_executor=l2,
-        fence_l2_transfers_before_forward=True,
+        fence_l2_transfers_before_forward=fence,
     )
     default = isolated._executor.default_stream
 
@@ -2701,6 +2721,15 @@ def test_cooperative_mega_moe_fences_l2_transfers_before_forward(wire_ops):
     ]
 
     # Even with empty cache_ops, residual transfers from prior rounds fence.
+    trace.clear()
+    _execute(isolated, _plan(cache=[]), _planned(num_extends=0))
+    assert trace == [("load_backs", ()), ("fence_l2", default), "forward"]
+
+    # A round with prompt rows leaves its load pending under "decode"; the next
+    # decode round, which has no transfer of its own, waits for it.
+    trace.clear()
+    _execute(isolated, _plan(cache=[load]), _planned(num_extends=1))
+    assert (("fence_l2", default) in trace) is (fence is True)
     trace.clear()
     _execute(isolated, _plan(cache=[]), _planned(num_extends=0))
     assert trace == [("load_backs", ()), ("fence_l2", default), "forward"]
@@ -2727,14 +2756,52 @@ def test_cooperative_mega_moe_fences_l2_transfers_before_forward(wire_ops):
         ("flashinfer_trtllm", "auto", False),
     ],
 )
-def test_uses_cooperative_mega_moe_detects_target_and_draft_backends(
+def test_l2_transfer_fence_detects_target_and_draft_backends(
     moe_backend: str, draft_moe_backend: str | None, expected: bool
 ) -> None:
     """Cooperative MegaMoE detection covers target and draft backends."""
-    from tokenspeed.runtime.execution.device import _uses_cooperative_mega_moe
+    assert _fence_for(moe_backend, draft_moe_backend) is expected
 
-    args = SimpleNamespace(moe_backend=moe_backend, draft_moe_backend=draft_moe_backend)
-    assert _uses_cooperative_mega_moe(args) is expected
+
+def _fence_for(moe_backend, draft_moe_backend=None, *, target=None, draft=None):
+    """The fence of a server; ``target`` and ``draft`` name the architectures
+    under ``--decode-monokernel``."""
+    from tokenspeed.runtime.execution.device import _l2_transfer_fence
+    from tokenspeed.runtime.utils.server_args import draft_takes_decode_monokernel
+
+    args = SimpleNamespace(
+        moe_backend=moe_backend,
+        draft_moe_backend=draft_moe_backend,
+        decode_monokernel=target is not None,
+    )
+    draft_config = draft and SimpleNamespace(
+        hf_text_config=SimpleNamespace(
+            decode_monokernel=draft_takes_decode_monokernel(True, [target], [draft])
+        )
+    )
+    return _l2_transfer_fence(args, draft_config)
+
+
+@pytest.mark.parametrize(
+    ("moe_backend", "target", "draft", "expected"),
+    [
+        (
+            "auto",
+            "GlmLoopForConditionalGeneration",
+            "GlmLoopForConditionalGenerationNextN",
+            True,
+        ),
+        ("auto", "GlmLoopForConditionalGeneration", None, "decode"),
+        # DFlash2 takes monokernels with a Muse Spark target only.
+        ("auto", "MuseSparkForConditionalGeneration", "DFlash2DraftModel", True),
+        ("auto", "Qwen4ExpForCausalLM", "DFlash2DraftModel", "decode"),
+        ("gluon_petit", "GlmLoopForConditionalGeneration", None, True),
+    ],
+)
+def test_l2_transfer_fence_covers_prefill_with_a_monokernel_draft(
+    moe_backend, target, draft, expected
+):
+    assert _fence_for(moe_backend, target=target, draft=draft) == expected
 
 
 @pytest.fixture

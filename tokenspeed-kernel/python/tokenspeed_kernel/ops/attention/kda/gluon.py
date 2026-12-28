@@ -28,6 +28,7 @@ import torch
 from tokenspeed_kernel.ops.attention.kda import (
     KdaOutputNorm,
     KdaPrefillConv,
+    KdaPrefillGateProjection,
     KdaPrefillResult,
     KdaQkvRing,
     KdaRetainedHistory,
@@ -65,6 +66,9 @@ if current_platform().is_amd:
         PrefillConv as _PrefillConv,
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.kda.prefill import (
+        PrefillGateProjection as _PrefillGateProjection,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.kda.prefill import (
         launch_gluon_kda_paged_prefill_gfx950 as _kda_prefill_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.attention.kda.decode import (
@@ -94,6 +98,7 @@ if current_platform().is_amd:
             # Every kernel reads the live bounds on device.
             "prefill_capacity": frozenset({True}),
             "state_checkpoints": frozenset({True}),
+            "prefill_gate_projection": frozenset({True}),
         },
         priority=Priority.SPECIALIZED,
     )
@@ -102,11 +107,16 @@ if current_platform().is_amd:
         capacity: KdaPrefillCapacity | None,
         state_checkpoints: GdnStateCheckpoints | None,
         conv: KdaPrefillConv | None = None,
+        gate_projection: KdaPrefillGateProjection | None = None,
         **kwargs,
     ) -> KdaPrefillResult:
         """Run specialized gfx950 KDA prefill with V-major state."""
         if conv is not None:
             conv = _PrefillConv(conv.weight, conv.states, conv.blocks, conv.has_history)
+        if gate_projection is not None:
+            gate_projection = _PrefillGateProjection(
+                gate_projection.f_a, gate_projection.f_b
+            )
         if capacity is not None:
             capacity = _PrefillCapacity(capacity.token_capacity, capacity.num_sequences)
             # The launch is sized by the capacity alone.
@@ -125,6 +135,7 @@ if current_platform().is_amd:
             capacity=capacity,
             checkpoints=checkpoints,
             conv=conv,
+            gate_projection=gate_projection,
             warm_variants=is_warming_up(),
         )
         return KdaPrefillResult(out=output, final_state=final_state)
@@ -483,6 +494,29 @@ if current_platform().is_amd:
         from tokenspeed_kernel.ops.attention.kda._retained import batched_commit
 
         batched_commit(**kwargs)
+
+    @register_kernel(
+        "attention",
+        "kda_retained_prepare",
+        name="gluon_kda_batched_retained_prepare",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            vendors=frozenset({"amd"}), min_arch_version=ArchVersion(9, 5)
+        ),
+        signatures=format_signatures(("q", "k", "v"), "dense", {torch.bfloat16}),
+        priority=Priority.SPECIALIZED,
+        traits={
+            "batched_layers": frozenset({True}),
+            "retained_history": frozenset({True}),
+            "head_dim": frozenset({128}),
+            "recurrent_layout": frozenset({"v_major"}),
+        },
+    )
+    def gluon_kda_batched_retained_prepare(**kwargs) -> None:
+        """Ready every AMD layer's live pages for verify; the counts stay as they are."""
+        from tokenspeed_kernel.ops.attention.kda._retained import batched_prepare
+
+        batched_prepare(**kwargs)
 
     @register_kernel(
         "attention",

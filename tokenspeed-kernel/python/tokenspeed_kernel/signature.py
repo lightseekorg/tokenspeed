@@ -181,6 +181,7 @@ class FormatSignature:
         return f"{roles}, layouts={{{layouts}}}"
 
 
+@functools.cache
 def tensor_format(
     format: str,
     storage_dtype: torch.dtype,
@@ -195,12 +196,21 @@ def tensor_format(
             Use "dense" with an FP8 storage dtype for unscaled FP8 tensors.
         storage_dtype: Physical dtype used by the main tensor payload.
         scale: Optional scale sidecar metadata bundled with this tensor role.
+
+    Returns:
+        The format; equal arguments return the same (immutable) object, since
+        per-call dispatchers build formats on every call.
     """
     return TensorFormat(storage_dtype=storage_dtype, format=format, scale=scale)
 
 
+@functools.cache
 def dense_tensor_format(storage_dtype: torch.dtype) -> TensorFormat:
-    """Construct a dense, unscaled tensor format for storage_dtype."""
+    """Construct a dense, unscaled tensor format for storage_dtype.
+
+    Per-call dispatchers build these on every call; repeat calls return the
+    same (immutable) object.
+    """
     return tensor_format("dense", storage_dtype)
 
 
@@ -231,10 +241,19 @@ def format_signature(
         ...     )
         ... )
     """
-    return FormatSignature(
-        tuple(roles.items()),
-        frozenset({None}) if layouts is None else frozenset(layouts),
-    )
+    layout_set = _CANONICAL_LAYOUTS if layouts is None else frozenset(layouts)
+    key = (tuple(roles.items()), layout_set)
+    # Per-call dispatchers build a signature on every call; construction sorts
+    # and validates the roles, so equal requests share one (immutable) object.
+    signature = _FORMAT_SIGNATURES.get(key)
+    if signature is None:
+        signature = _FORMAT_SIGNATURES[key] = FormatSignature(*key)
+    return signature
+
+
+_CANONICAL_LAYOUTS: frozenset[Callable | None] = frozenset({None})
+# Signatures built by format_signature, keyed by its arguments in call order.
+_FORMAT_SIGNATURES: dict[tuple, FormatSignature] = {}
 
 
 @functools.cache

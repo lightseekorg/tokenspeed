@@ -756,7 +756,7 @@ def _mhc_post_hc4_triton_kernel(
     # No early trigger: releasing the next kernel at exit measured faster.
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
-    token_id = tl.program_id(0)
+    token_id = tl.program_id(0).to(tl.int64)
     hidden_block_id = tl.program_id(1)
     hidden_offsets = hidden_block_id * block_h + tl.arange(0, block_h)
     hidden_mask = hidden_offsets < hidden_size
@@ -1202,7 +1202,10 @@ def triton_mhc_post(
     comb_flat = comb.view(-1, hc_mult, hc_mult)
     num_tokens = residual_flat.shape[0]
     if hc_mult == 4:
-        block_h = 256
+        # Derive the tile width solely from static hidden_size so token count
+        # never enters the JIT cache key, widening large widths to cut CTA
+        # scheduling and redundant post/comb loads.
+        block_h = min(2048, max(256, triton.next_power_of_2(hidden_size)))
         enable_pdl = pdl_enabled()
         _mhc_post_hc4_triton_kernel[(num_tokens, triton.cdiv(hidden_size, block_h))](
             comb_flat,
@@ -1720,7 +1723,7 @@ def _mhc_pre_layer_norm_hc4_kernel(
 ):
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
-    token_id = tl.program_id(0)
+    token_id = tl.program_id(0).to(tl.int64)
     hidden_offsets = tl.arange(0, block_h)
     hidden_mask = hidden_offsets < hidden_size
     residual_base = token_id * 4 * hidden_size
@@ -1935,6 +1938,78 @@ def triton_mhc_init(hidden, hc_mult):
             num_warps=4,
         )
     return residual, pre
+
+
+@triton.jit(do_not_specialize=["rows"])
+def _mhc_stream_mean4_kernel(
+    x_ptr,
+    out_ptr,
+    rows,
+    stride_m,
+    stride_s,
+    out_stride_m,
+    hidden_size: tl.constexpr,
+    block_d: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    if row >= rows:
+        return
+    col = tl.program_id(1) * block_d + tl.arange(0, block_d)
+    mask = col < hidden_size
+    row_ptr = x_ptr + row * stride_m
+    out_row_ptr = out_ptr + row * out_stride_m
+    s = tl.zeros((), dtype=tl.int64) + stride_s
+    v0 = tl.load(row_ptr + col, mask=mask, other=0.0).to(tl.float32)
+    v1 = tl.load((row_ptr + s) + col, mask=mask, other=0.0).to(tl.float32)
+    v2 = tl.load((row_ptr + 2 * s) + col, mask=mask, other=0.0).to(tl.float32)
+    v3 = tl.load((row_ptr + 3 * s) + col, mask=mask, other=0.0).to(tl.float32)
+    mean = ((v0 + v1 + v2 + v3) * 0.25).to(tl.bfloat16)
+    tl.store(out_row_ptr + col, mean, mask=mask)
+
+
+@register_kernel(
+    "residual",
+    "mhc_stream_mean",
+    name="triton_mhc_stream_mean",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    signatures=format_signatures(("residual",), "dense", {torch.bfloat16}),
+    traits={
+        "hc_mult": frozenset({4}),
+        "hidden_dimension_contiguous": frozenset({True}),
+        "inputs_on_same_gpu": frozenset({True}),
+    },
+    priority=Priority.PERFORMANT,
+)
+def triton_mhc_stream_mean(residual: torch.Tensor) -> torch.Tensor:
+    """Compute the 4-stream BF16 mHC residual mean in FP32 via Triton."""
+    if (
+        residual.ndim != 3
+        or residual.shape[1] != 4
+        or residual.dtype != torch.bfloat16
+        or residual.stride(2) != 1
+        or residual.device.type != "cuda"
+    ):
+        raise ValueError(
+            "triton_mhc_stream_mean requires a 3D BF16 CUDA/ROCm tensor "
+            "with 4 streams and contiguous hidden dimension"
+        )
+    rows, _, hidden_size = residual.shape
+    out = residual.new_empty((rows, hidden_size))
+    if rows:
+        block_d = 1024
+        _mhc_stream_mean4_kernel[(rows, triton.cdiv(hidden_size, block_d))](
+            residual,
+            out,
+            rows,
+            residual.stride(0),
+            residual.stride(1),
+            out.stride(0),
+            hidden_size=hidden_size,
+            block_d=block_d,
+            num_warps=8,
+        )
+    return out
 
 
 def mhc_apply_pre(residual: torch.Tensor, pre: torch.Tensor) -> torch.Tensor:

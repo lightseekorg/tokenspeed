@@ -106,7 +106,8 @@ class PLEHostCache:
             )
         head_dim = table.shape[1]
         validate_ple_hot_cache_geometry(ngram_heads, head_dim, vocab_start, vocab_end)
-        launch = ple_staged_gather()
+        # Check availability up front, but never pin an old native function.
+        ple_staged_gather()
         logger.info(
             f"PLE hot cache enabled: slots={slot_count}, storage={table.dtype}, "
             f"heads={ngram_heads}, head_dim={table.shape[1]}; "
@@ -123,7 +124,6 @@ class PLEHostCache:
         self._table = table
         self._storage_dtype = table.dtype
         self._is_fp8 = table.dtype == torch.float8_e4m3fn
-        self._launch = launch
         self._tags: torch.Tensor | None = None
         self._hot: torch.Tensor | None = None
         self._winners: torch.Tensor | None = None
@@ -209,7 +209,7 @@ class PLEHostCache:
         self._winners.fill_(-1)
         address = current_platform().device_visible_data_ptr(self._table)
         aligned_tokens = ids.shape[0] // self.TILE_TOKENS * self.TILE_TOKENS
-        self._launch(
+        ple_staged_gather()(
             address,
             ids,
             self._tags,

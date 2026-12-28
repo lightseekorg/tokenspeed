@@ -886,6 +886,38 @@ def mhc_init(
     return kernel(hidden, hc_mult)
 
 
+def mhc_stream_mean(residual: _torch.Tensor) -> _torch.Tensor:
+    """Average mHC residual streams in FP32 and round to the input dtype.
+
+    Args:
+        residual: Floating point residual streams ``[rows, streams, hidden_size]``.
+
+    Returns:
+        Contiguous tensor ``[rows, hidden_size]`` with the same dtype and device
+        as ``residual``.
+    """
+    if residual.ndim != 3 or residual.shape[1] < 1:
+        raise ValueError("mhc_stream_mean requires [rows, streams >= 1, hidden_size]")
+    rows, streams, hidden_size = residual.shape
+    if rows == 0 or hidden_size == 0:
+        return residual.new_empty((rows, hidden_size))
+    if residual.device.type not in ("cuda", "npu"):
+        return residual.mean(dim=1)
+    kernel = select_kernel(
+        "residual",
+        "mhc_stream_mean",
+        format_signature(residual=dense_tensor_format(residual.dtype)),
+        traits={
+            "hc_mult": int(streams),
+            "hidden_dimension_contiguous": residual.stride(2) == 1,
+            "inputs_on_same_gpu": True,
+        },
+        override=None,
+        solution=None,
+    )
+    return kernel(residual)
+
+
 def mhc_mixes(
     residual: _torch.Tensor,
     weight: _torch.Tensor,
@@ -1715,6 +1747,9 @@ import tokenspeed_kernel.ops.residual.triton  # noqa: E402,F401
 from tokenspeed_kernel.ops.residual.cute_fused import (  # noqa: E402
     set_gated_residual_workspace_region,
 )
+from tokenspeed_kernel.ops.residual.gated_blend import (  # noqa: E402
+    gated_blend_rmsnorm,
+)
 from tokenspeed_kernel.ops.residual.gated_boundary import (  # noqa: E402
     boundary_gathers_mailbox,
     post_norm_residual_pre_norm,
@@ -1737,6 +1772,7 @@ __all__ = [
     "attn_res_fwd",
     "attn_res_fwd_available",
     "boundary_gathers_mailbox",
+    "gated_blend_rmsnorm",
     "gated_residual_combine",
     "gated_residual_finalize_combine_norm",
     "gated_residual_mix",
@@ -1748,6 +1784,7 @@ __all__ = [
     "mhc_mixes",
     "mhc_post",
     "mhc_pre",
+    "mhc_stream_mean",
     "pad_gated_residual_projection_weight",
     "post_norm_residual_pre_norm",
     "post_norm_residual_pre_norm_bf16",

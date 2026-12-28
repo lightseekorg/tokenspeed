@@ -42,7 +42,11 @@ def _rank_scores(row_scores, rank, rank_stride, local):
     return gl.where(values == values, values, -float("inf"))
 
 
-@gluon.jit(do_not_specialize=("rank", "rank_stride", "position_stride", "table_stride"))
+# A mixed batch hands the decode rows' counts at any row offset.
+@gluon.jit(
+    do_not_specialize=("rank", "rank_stride", "position_stride", "table_stride"),
+    do_not_specialize_on_alignment=("counts",),
+)
 def _select_owned_from_gathered_kernel(
     scores,
     positions,

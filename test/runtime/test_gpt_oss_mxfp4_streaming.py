@@ -46,7 +46,7 @@ from tokenspeed.runtime.models.gpt_oss import GptOssForCausalLM
 
 class TestGptOssMxfp4Streaming:
     def test_load_mxfp4_weights_streams_experts(self):
-        # The "weight" stand-in is the name; the stubs never touch tensor data.
+        # The stubs never read tensor data; only the names are checked.
         items = [
             "model.embed_tokens.weight",
             "model.layers.0.mlp.experts.gate_up_proj_blocks",
@@ -60,7 +60,7 @@ class TestGptOssMxfp4Streaming:
         def source():
             for name in items:
                 pulled.append(name)
-                yield name, name
+                yield name, torch.zeros(1)
 
         seen_experts = []
         received = {}
