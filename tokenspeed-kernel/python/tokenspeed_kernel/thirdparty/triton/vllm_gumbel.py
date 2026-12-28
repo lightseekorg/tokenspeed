@@ -95,7 +95,8 @@ def _uniform32(seed, position, columns):
 
 
 @triton.jit
-def gumbel_noise(seed, position, columns):
+def exp_noise(seed, position, columns):
+    """Standard exponential variate ``-log(1 - u)`` from ``_uniform32``."""
     u = _uniform32(seed, position, columns)
     # The winning tail is u -> 0; preserve its 32-bit source resolution.
     polynomial = 1.0 / 8.0
@@ -106,9 +107,13 @@ def gumbel_noise(seed, position, columns):
     polynomial = 1.0 / 3.0 + u * polynomial
     polynomial = 1.0 / 2.0 + u * polynomial
     polynomial = 1.0 + u * polynomial
-    log_one_minus_u = tl.where(
+    return tl.where(
         u < 0.25,
-        -u * polynomial,
-        tl.log(tl.maximum(1.0 - u, 5.960464477539063e-08)),
+        u * polynomial,
+        -tl.log(tl.maximum(1.0 - u, 5.960464477539063e-08)),
     )
-    return -tl.log(-log_one_minus_u)
+
+
+@triton.jit
+def gumbel_noise(seed, position, columns):
+    return -tl.log(exp_noise(seed, position, columns))

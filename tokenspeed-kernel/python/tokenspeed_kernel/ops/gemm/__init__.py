@@ -167,6 +167,8 @@ __all__ = [
     "prepare_mxfp8_weight_scales",
     "prepare_shuffled_mxfp8_weight_scales",
     "prepare_mxfp8_decode_weight",
+    "mxfp8_decode_warmup",
+    "mxfp8_decode_warmup_rows",
     "prepare_nvfp4_a16_weights",
 ]
 
@@ -728,6 +730,17 @@ def _mm_traits(
         "out_inner_stride_one": out is None or out.stride(-1) == 1,
         "pdl_enabled": enable_pdl,
     }
+    if (
+        quant == "mxfp8"
+        and block_size is not None
+        and tuple(block_size) == (1, 32)
+        and current_platform().is_cdna4
+    ):
+        traits["value_rows_aligned_16"] = (
+            (online_contiguous_a or (A.data_ptr() % 16 == 0 and A.stride(0) % 16 == 0))
+            and B.data_ptr() % 16 == 0
+            and B.stride(0) % 16 == 0
+        )
     if quant == "fp8" or (
         quant == "mxfp8" and block_size is not None and tuple(block_size) == (128, 128)
     ):
@@ -2650,6 +2663,40 @@ def _mv_alignment(
     )
 
 
+# Row-strided activations: rows ``stride(0)`` elements apart (more than K) with
+# unit inner stride, such as a column slice of a wider projection. Only kernels
+# whose registration declares the ``x_row_strided`` trait take them (the row
+# stride is their runtime argument). A stride that is a multiple of 16
+# elements keeps the specialization of a contiguous K (a multiple of 16 for
+# those kernels), so no row stride compiles a binary of its own; the bound
+# keeps the rows' element offsets within the 32-bit buffer offsets.
+_ROW_STRIDE_MULTIPLE = 16
+_ROW_STRIDE_MAX_ELEMENTS = 1 << 30
+
+
+def _mv_row_strided(x: torch.Tensor) -> bool:
+    """Whether ``x`` is a row-strided ``[M, K]`` view an mv kernel may take:
+    see ``_ROW_STRIDE_MULTIPLE`` and ``_ROW_STRIDE_MAX_ELEMENTS``."""
+    if x.ndim != 2 or x.is_contiguous() or x.stride(1) != 1:
+        return False
+    m, k = x.shape
+    return (
+        x.stride(0) % _ROW_STRIDE_MULTIPLE == 0
+        and (m - 1) * x.stride(0) + k <= _ROW_STRIDE_MAX_ELEMENTS
+    )
+
+
+@lru_cache(maxsize=1)
+def _row_strided_mv_impls() -> frozenset:
+    """The registered mv kernels that declare ``x_row_strided``."""
+    reg = KernelRegistry.get()
+    return frozenset(
+        reg.get_impl(spec.name)
+        for spec in reg.get_for_operator("gemm", "mv")
+        if True in spec.traits.get("x_row_strided", ())
+    )
+
+
 @lru_cache(maxsize=64)
 def _select_mv(
     m: int,
@@ -2712,13 +2759,14 @@ def _use_mv(
     ):
         # FI compiles per row count; serving's eager rows take the caller's GEMM.
         return not is_serving()
+    row_strided = _mv_row_strided(x)
     if (
         not x.is_cuda
         or x.ndim != 2
         or weight.ndim != 2
         or x.dtype != torch.bfloat16
         or weight.dtype != torch.bfloat16
-        or not x.is_contiguous()
+        or not (x.is_contiguous() or row_strided)
         or not weight.is_contiguous()
     ):
         return False
@@ -2729,6 +2777,8 @@ def _use_mv(
     # declares an alignment trait (_mv_alignment).
     operands_aligned, out_aligned = _mv_alignment(x, weight, out)
     if platform.is_cdna4:
+        # A row-strided x takes the kernel a contiguous x of its shape would,
+        # when that kernel takes a row stride; otherwise mm's own path.
         impl = _select_mv(
             m,
             n,
@@ -2742,6 +2792,8 @@ def _use_mv(
         )
         if impl is torch_decode_gemv:
             return False
+        if row_strided:
+            return impl in _row_strided_mv_impls()
         # Single rows keep mm's own path (Torch's skinny GEMM or hipBLASLt)
         # except where a gfx950 GEMV measured faster: the row-CTA GEMV and the
         # decode GEMV each on their measured shapes.
@@ -2750,7 +2802,7 @@ def _use_mv(
             or prefers_gluon_rowcta_bf16_gemv_gfx950(n, k)
             or impl is KernelRegistry.get().get_impl("gluon_gemv_a16w16_gfx950")
         )
-    if not platform.is_cdna5 or k < 256:
+    if row_strided or not platform.is_cdna5 or k < 256:
         return False
     return (
         _select_mv(
@@ -2780,7 +2832,9 @@ def mv(
     FlashInfer owns runner/tactic selection on the supported BF16 range.
     The registry retains other architectures, unsupported input layouts and
     FP32 weights, which also take BF16 activations and return FP32.
-    Noncontiguous inputs and other dtypes take Torch. A kernel that declares
+    Noncontiguous inputs and other dtypes take Torch, except row-strided
+    activations (rows a multiple of 16 elements apart, unit inner stride) on
+    a kernel that declares the ``x_row_strided`` trait. A kernel that declares
     the 16-byte alignment traits is not selected for an operand or an ``out``
     that starts off such a boundary.
 
@@ -2816,7 +2870,8 @@ def mv(
         if is_serving():
             return torch_decode_gemv(x, weight, out)
         return flashinfer_bf16_gemm(x, weight, out)
-    if not x.is_contiguous() or not weight.is_contiguous():
+    row_strided = _mv_row_strided(x)
+    if not (x.is_contiguous() or row_strided) or not weight.is_contiguous():
         return torch_decode_gemv(x, weight, out)
     impl = _select_mv(
         x.shape[0],
@@ -2828,6 +2883,10 @@ def mv(
         weight_split is not None,
         *_mv_alignment(x, weight, out),
     )
+    # A row-strided x takes the kernel a contiguous x of its shape would,
+    # when that kernel takes a row stride (_row_strided_mv_impls).
+    if row_strided and impl not in _row_strided_mv_impls():
+        return torch_decode_gemv(x, weight, out)
     if impl is triton_bf16x3_gemm_fp32:
         return impl(x, weight_split, out)
     return impl(x, weight, out)
@@ -5267,6 +5326,8 @@ if has_flashinfer_mxfp8():
     )
 from tokenspeed_kernel.ops.gemm.gluon import (  # noqa: E402
     MXFP4_LINEAR_MFMA_LAYOUT,
+    mxfp8_decode_warmup,
+    mxfp8_decode_warmup_rows,
     prepare_mxfp4_linear_mfma_weight,
     warm_gluon_gemv_a16w16,
     warm_gluon_mm_a16w16_decode,

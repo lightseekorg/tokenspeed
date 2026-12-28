@@ -33,7 +33,11 @@ from tokenspeed.runtime.layers.moe.topk import (
 
 
 def test_topk_call_can_override_configured_output_format() -> None:
-    topk = TopK(top_k=2, output_format=TopKOutputFormat.STANDARD)
+    topk = TopK(
+        top_k=2,
+        output_format=TopKOutputFormat.STANDARD,
+        router_bias_space="score",
+    )
     hidden_states = torch.empty((3, 4))
     router_logits = torch.empty((3, 8))
 
@@ -83,6 +87,7 @@ def test_plain_route_uses_kernel_package_topk(
         topk_config=TopKConfig(
             top_k=2,
             router_topk="fused",
+            router_bias_space="score",
             renormalize=True,
             routed_scaling_factor=2.5,
             topk_indices_dtype=torch.int32,
@@ -126,6 +131,7 @@ def test_correction_bias_route_forwards_renormalize(
         topk_config=TopKConfig(
             top_k=2,
             router_topk="fused",
+            router_bias_space="score",
             renormalize=renormalize,
             correction_bias=torch.zeros((8,), dtype=torch.float32),
             routed_scaling_factor=1.0,
@@ -166,6 +172,7 @@ def test_sigmoid_bias_topk_is_routed_exactly_where_the_config_names_it(
         **{
             "top_k": 2,
             "router_topk": "fused",
+            "router_bias_space": "score",
             "use_grouped_topk": True,
             "num_expert_group": 1,
             "topk_group": 1,
@@ -243,6 +250,7 @@ def test_correction_bias_route_can_take_the_torch_order(
     config = TopKConfig(
         top_k=2,
         router_topk="torch",
+        router_bias_space="score",
         renormalize=False,
         correction_bias=bias,
         routed_scaling_factor=1.5,
@@ -262,9 +270,9 @@ def test_topk_reads_the_router_topk_switch(monkeypatch: pytest.MonkeyPatch) -> N
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
     monkeypatch.setitem(global_server_args_dict, "router_topk", "torch")
-    assert TopK(top_k=2).topk_config.router_topk == "torch"
+    assert TopK(top_k=2, router_bias_space="score").topk_config.router_topk == "torch"
     monkeypatch.setitem(global_server_args_dict, "router_topk", "fused")
-    assert TopK(top_k=2).topk_config.router_topk == "fused"
+    assert TopK(top_k=2, router_bias_space="score").topk_config.router_topk == "fused"
 
 
 def test_torch_router_refuses_renormalization_at_construction(
@@ -275,11 +283,16 @@ def test_torch_router_refuses_renormalization_at_construction(
     bias = torch.zeros(8)
     monkeypatch.setitem(global_server_args_dict, "router_topk", "torch")
     with pytest.raises(ValueError, match="--router-topk torch"):
-        TopK(top_k=2, renormalize=True, correction_bias=bias)
+        TopK(
+            top_k=2,
+            renormalize=True,
+            correction_bias=bias,
+            router_bias_space="score",
+        )
     # Only the correction-bias route is the torch order's; other routes keep
     # their own renormalization, and the fused route always may.
-    TopK(top_k=2, renormalize=False, correction_bias=bias)
-    TopK(top_k=2, renormalize=True)
+    TopK(top_k=2, renormalize=False, correction_bias=bias, router_bias_space="score")
+    TopK(top_k=2, renormalize=True, router_bias_space="score")
     TopK(
         top_k=2,
         renormalize=True,
@@ -287,9 +300,10 @@ def test_torch_router_refuses_renormalization_at_construction(
         use_grouped_topk=True,
         num_expert_group=2,
         topk_group=1,
+        router_bias_space="score",
     )
     monkeypatch.setitem(global_server_args_dict, "router_topk", "fused")
-    TopK(top_k=2, renormalize=True, correction_bias=bias)
+    TopK(top_k=2, renormalize=True, correction_bias=bias, router_bias_space="score")
 
 
 def test_simulated_routing_spreads_tokens_over_fixed_experts(
@@ -297,7 +311,11 @@ def test_simulated_routing_spreads_tokens_over_fixed_experts(
 ) -> None:
     monkeypatch.setenv("TOKENSPEED_MOE_ROUTING_SIMULATION", "uniform")
     monkeypatch.setattr(topk_module, "_simulated_logits", {})
-    topk = TopK(top_k=16, output_format=TopKOutputFormat.BYPASSED)
+    topk = TopK(
+        top_k=16,
+        output_format=TopKOutputFormat.BYPASSED,
+        router_bias_space="score",
+    )
     hidden_states = torch.empty((16, 4))
     router_logits = torch.zeros((16, 896))
 

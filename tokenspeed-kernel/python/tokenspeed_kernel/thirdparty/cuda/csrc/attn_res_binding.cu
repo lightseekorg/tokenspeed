@@ -493,11 +493,128 @@ void attn_res_rows_gather(TensorView owned, TensorView gathered, int64_t gathere
       << "attn_res_rows_gather: launch failed: " << cudaGetErrorString(status);
 }
 
+// ``attn_res_junction`` with row owners: ``layer_residual`` holds this rank's ``ceil(T / 8)``-row share.
+void attn_res_junction_owned(TensorView partial, TensorView recv, TensorView recv_peers,
+                             TensorView gather, int64_t gather_multicast, int64_t rank,
+                             TensorView layer_residual, bool has_delta, TensorView block_residual,
+                             TensorView res_weight, TensorView rms_weight,
+                             TensorView out_norm_weight, TensorView output, int64_t num_blocks,
+                             double rms_eps, TensorView reduced, TensorView column_peers,
+                             TensorView column_rows, Optional<TensorView> columns,
+                             bool enable_pdl) {
+  cudaSetDevice(partial.device().device_id);
+  const int64_t T = partial.size(0);
+  const int N = static_cast<int>(num_blocks) + 1;
+  const int64_t share = (T + 7) / 8;
+  const int64_t first_row = std::min<int64_t>(rank * share, T);
+  const int64_t owned = std::min<int64_t>(share, T - first_row);
+  TVM_FFI_ICHECK(N >= 1 && N <= 12) << "attn_res_junction_owned: N=" << N << " must be in [1, 12]";
+  TVM_FFI_ICHECK_EQ(partial.ndim(), 2) << "attn_res_junction_owned: partial must be [T, H]";
+  TVM_FFI_ICHECK_EQ(partial.size(1), 7168) << "attn_res_junction_owned: H must be 7168";
+  TVM_FFI_ICHECK(T >= 1 && T <= gather.size(0)) << "attn_res_junction_owned: T exceeds the mailbox";
+  TVM_FFI_ICHECK_EQ(recv.ndim(), 3) << "attn_res_junction_owned: recv must be [8, R, H]";
+  TVM_FFI_ICHECK_EQ(recv.size(0), 8) << "attn_res_junction_owned: the junction reduces over 8 ranks";
+  TVM_FFI_ICHECK(recv.size(1) >= share) << "attn_res_junction_owned: a share exceeds the receive slots";
+  TVM_FFI_ICHECK_EQ(recv_peers.numel(), 8) << "attn_res_junction_owned: recv_peers must hold 8 ranks";
+  TVM_FFI_ICHECK(rank >= 0 && rank < 8) << "attn_res_junction_owned: rank must be in [0, 8)";
+  TVM_FFI_ICHECK_EQ(layer_residual.ndim(), 2) << "attn_res_junction_owned: layer_residual must be [rows, H]";
+  TVM_FFI_ICHECK_EQ(layer_residual.size(0), owned)
+      << "attn_res_junction_owned: layer_residual must hold this rank's rows";
+  TVM_FFI_ICHECK_EQ(layer_residual.size(1), 7168) << "attn_res_junction_owned: layer_residual H must be 7168";
+  TVM_FFI_ICHECK_EQ(block_residual.ndim(), 3) << "attn_res_junction_owned: block_residual must be [K, T, H]";
+  TVM_FFI_ICHECK(num_blocks <= block_residual.size(0) && block_residual.size(1) == T)
+      << "attn_res_junction_owned: block_residual must hold num_blocks snapshots of T rows";
+  TVM_FFI_ICHECK_EQ(block_residual.size(2), 7168) << "attn_res_junction_owned: block_residual H must be 7168";
+  TVM_FFI_ICHECK(T * 7168 <= std::numeric_limits<int>::max())
+      << "attn_res_junction_owned: the block-residual stride must fit in int32";
+  for (TensorView tensor : {partial, recv, gather, layer_residual, block_residual, res_weight,
+                            rms_weight, out_norm_weight, output}) {
+    TVM_FFI_ICHECK_EQ(encode_dlpack_dtype(tensor.dtype()), bfloat16_code)
+        << "attn_res_junction_owned: tensors must be bf16";
+    CHECK_CONTIGUOUS(tensor);
+  }
+  TVM_FFI_ICHECK_EQ(output.numel(), T * 7168) << "attn_res_junction_owned: output must be [T, H]";
+  TVM_FFI_ICHECK(reduced.ndim() == 2 && reduced.size(0) >= share && reduced.size(1) == 7168)
+      << "attn_res_junction_owned: reduced must hold a share of [rows, H]";
+  TVM_FFI_ICHECK_EQ(encode_dlpack_dtype(reduced.dtype()), bfloat16_code)
+      << "attn_res_junction_owned: reduced must be bf16";
+  CHECK_CONTIGUOUS(reduced);
+  TVM_FFI_ICHECK_EQ(column_peers.numel(), 8) << "attn_res_junction_owned: column_peers must hold 8 ranks";
+  TVM_FFI_ICHECK(column_rows.ndim() == 2 && column_rows.size(0) >= T && column_rows.size(1) == 7168 / 8)
+      << "attn_res_junction_owned: column_rows must hold T rows of a column block";
+  const long long* peers = nullptr;
+  bf16_t* collected = nullptr;
+  if (columns.has_value()) {
+    TensorView out = columns.value();
+    TVM_FFI_ICHECK(out.ndim() == 2 && out.size(0) >= T && out.size(1) == 7168 / 8)
+        << "attn_res_junction_owned: columns must hold T rows of a column block";
+    TVM_FFI_ICHECK_EQ(encode_dlpack_dtype(out.dtype()), bfloat16_code)
+        << "attn_res_junction_owned: columns must be bf16";
+    CHECK_CONTIGUOUS(out);
+    peers = reinterpret_cast<const long long*>(column_peers.data_ptr());
+    collected = reinterpret_cast<bf16_t*>(out.data_ptr());
+  }
+  const JunctionArgs args{
+      reinterpret_cast<const bf16_t*>(partial.data_ptr()),
+      reinterpret_cast<bf16_t*>(recv.data_ptr()),
+      reinterpret_cast<const long long*>(recv_peers.data_ptr()),
+      reinterpret_cast<bf16_t*>(gather.data_ptr()),
+      static_cast<long long>(gather_multicast),
+      static_cast<int>(rank),
+      static_cast<int>(T),
+      static_cast<int>(recv.size(1)),
+      N > 1 ? reinterpret_cast<const bf16_t*>(block_residual.data_ptr()) : nullptr,
+      reinterpret_cast<bf16_t*>(layer_residual.data_ptr()),
+      reinterpret_cast<const bf16_t*>(res_weight.data_ptr()),
+      reinterpret_cast<const bf16_t*>(rms_weight.data_ptr()),
+      reinterpret_cast<const bf16_t*>(out_norm_weight.data_ptr()),
+      reinterpret_cast<bf16_t*>(output.data_ptr()),
+      7168,
+      static_cast<int>(T * 7168),
+      static_cast<float>(rms_eps)};
+  const int dev = partial.device().device_id;
+  const cudaError_t status =
+      run_attn_res_junction_owned(args, reinterpret_cast<bf16_t*>(reduced.data_ptr()), peers,
+                                  reinterpret_cast<bf16_t*>(column_rows.data_ptr()), collected, N,
+                                  has_delta, dev, get_stream(partial.device()), enable_pdl);
+  TVM_FFI_ICHECK(status == cudaSuccess)
+      << "attn_res_junction_owned: launch failed: " << cudaGetErrorString(status);
+}
+
+// Every rank's ``ceil(T / 8)``-row share of a T-row tensor into ``output`` on every rank, through ``gather``.
+void attn_res_owned_gather(TensorView owned, TensorView gather, int64_t gather_multicast,
+                           int64_t rank, int64_t rows, TensorView output, bool enable_pdl) {
+  cudaSetDevice(owned.device().device_id);
+  const int64_t share = (rows + 7) / 8;
+  const int64_t first_row = std::min<int64_t>(rank * share, rows);
+  TVM_FFI_ICHECK(rows >= 1 && rows <= gather.size(0)) << "attn_res_owned_gather: rows exceed the buffer";
+  TVM_FFI_ICHECK(rank >= 0 && rank < 8) << "attn_res_owned_gather: rank must be in [0, 8)";
+  TVM_FFI_ICHECK_EQ(owned.ndim(), 2) << "attn_res_owned_gather: owned must be [rows, H]";
+  TVM_FFI_ICHECK_EQ(owned.size(0), std::min<int64_t>(share, rows - first_row))
+      << "attn_res_owned_gather: owned must hold this rank's rows";
+  TVM_FFI_ICHECK_EQ(output.numel(), rows * 7168) << "attn_res_owned_gather: output must be [rows, H]";
+  for (TensorView tensor : {owned, gather, output}) {
+    TVM_FFI_ICHECK_EQ(encode_dlpack_dtype(tensor.dtype()), bfloat16_code)
+        << "attn_res_owned_gather: tensors must be bf16";
+    CHECK_CONTIGUOUS(tensor);
+  }
+  TVM_FFI_ICHECK_EQ(gather.size(gather.ndim() - 1), 7168) << "attn_res_owned_gather: H must be 7168";
+  const int dev = owned.device().device_id;
+  const cudaError_t status = run_owned_rows_gather(
+      reinterpret_cast<const bf16_t*>(owned.data_ptr()), reinterpret_cast<bf16_t*>(gather.data_ptr()),
+      static_cast<long long>(gather_multicast), static_cast<int>(rank), static_cast<int>(rows),
+      reinterpret_cast<bf16_t*>(output.data_ptr()), dev, get_stream(owned.device()), enable_pdl);
+  TVM_FFI_ICHECK(status == cudaSuccess)
+      << "attn_res_owned_gather: launch failed: " << cudaGetErrorString(status);
+}
+
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(attn_res_fwd, attn_res_fwd);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(attn_res_fwd_out_norm, attn_res_fwd_out_norm);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(attn_res_fwd_on, attn_res_fwd_on);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(attn_res_fwd_plan, attn_res_fwd_plan);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(attn_res_junction, attn_res_junction);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(attn_res_junction_owned, attn_res_junction_owned);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(attn_res_owned_gather, attn_res_owned_gather);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(attn_res_rows_junction, attn_res_rows_junction);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(attn_res_rows_windows_open, attn_res_rows_windows_open);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(attn_res_rows_window_ready, attn_res_rows_window_ready);

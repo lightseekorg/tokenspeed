@@ -293,14 +293,35 @@ an orphan merely because its only route needs a Disk read.
 
 The index owns metadata, not cache blocks. `CacheBlockRef`, request/FSM
 state, and transfer handles retain physical ownership; registrations and
-residency updates have RAII lifetimes. The current implementation maintains
-shared ranges and route summaries lazily via dirty-leaf invalidation (flushing
-affected subtrees only on route queries or views rather than eagerly on every
-mutation), while an asynchronous background `GdsRankWorker` maintains a compact
-mirrored tree (with boundary-erase recycling and compaction) and publishes
+residency updates have RAII lifetimes. Route availability and dependency
+summaries are tracked directly on `BoundaryTree`, while an asynchronous
+background `GdsRankWorker` maintains a compact mirrored tree (with
+boundary-erase recycling, compaction, and 64-bit capacity units) and publishes
 immutable `GdsRankSnapshot` tables tagged with monotonic `commit_epoch` values.
-Mirrored TP ranks pin the exact round-boundary epoch (`BeginRound`/`EndRound`)
-so every rank consumes an identical ranking snapshot off the critical path.
+To guarantee bit-exact determinism across mirrored TP ranks regardless of
+background thread scheduling jitter, `GdsRankWorker` enforces a **Pure-Function
++ Logical Epoch Contract**:
+
+- **Deterministic event stream only**: `MirrorState` evolves solely from the
+  main thread's lockstep `PrefixMutationEvent` sequence (`applyBatch()`), including
+  incremental `disk_only_ok` and `disk_route_losses` maintenance at any tree
+  size; wall-clock time, worker latency, and hash iteration order never affect
+  mirror state or rankings.
+- **Pure-function snapshot construction**: `buildSnapshot(epoch) const` is a
+  strictly `const` pure function of `MirrorState` (writing only generation-
+  stamped scratch buffers, with zero mirror mutations) executing one unified
+  `O(N_mem)` production path with bounded Disk-frontier expansion (no
+  tree-size-dependent or erase-flag dual-path branching; full-tree evaluation is
+  retained strictly as a test-only differential oracle).
+- **One snapshot per logical epoch**: `workerLoop()` drains and materializes
+  exactly one submitted `PendingBatch` per iteration without timing-dependent
+  coalescing.
+- **Exact epoch pinning and lookup**: mirrored TP ranks pin the round-boundary
+  epoch (`BeginRound`/`EndRound`), `snapshot_ring_` retains all snapshots
+  `>= min(pinned_epoch_, waiting_epoch_)`, and `SnapshotAt(target_epoch)`
+  returns the exact matching epoch (asserting on an unexpected non-shutdown miss
+  rather than silently returning a newer snapshot). `LatestSnapshot()` is
+  restricted to non-blocking telemetry export and never feeds planning.
 
 <a id="3-use-one-gds-comparison-for-retention-admission-and-eviction"></a>
 <a id="_3-use-one-gds-comparison-for-retention-admission-and-eviction"></a>

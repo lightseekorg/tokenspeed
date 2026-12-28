@@ -220,7 +220,7 @@ def configure_draft_target(
         # The draft's quantized copy of the shared head is draft weight memory:
         # allocated like the draft's loaded weights, before the KV-cache
         # budget is profiled. ServerArgs admits the flag only for drafts
-        # with quantize_lm_head (DRAFT_QUANTIZATION_ARCHITECTURES).
+        # with quantize_lm_head (DRAFT_LM_HEAD_QUANTIZATION_ARCHITECTURES).
         with weights_region(
             draft_model_runner.memory_saver_adapter,
             server_args,

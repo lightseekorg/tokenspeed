@@ -101,7 +101,11 @@ def preprocessed_experts(rank: int, experts: int, device: torch.device):
 
 # A launch with fewer GPUs than ranks (the layer bench's --gpus 1, 2 or 4):
 # before each launch the host writes the absent ranks' segment of every peer
-# region with the launch's tag, as if those ranks had already put.
+# region with the launch's tag, as if those ranks had already put. A fixed
+# peer region (Plan.fixed: moe_tail's ffz and ffzs) holds zero-sentinel
+# words in one copy instead: there the host writes all ones, two words of
+# value 0 a pair whatever the tag, as an absent rank of a zero-shard model
+# would put them. The launch's plan names the absent ranks (Plan.standins).
 
 
 @triton.jit(do_not_specialize=["lay", "n"])
@@ -138,7 +142,8 @@ def fill_absent_ranks(scratch, index, bits, step, layer: int) -> None:
 def _peer_slices(plan, parity: int):
     """(offset, segment) of copy ``parity`` of each rank-ordered block of
     each peer region (:func:`moe_tail.rank_blocks`), in every row: rank
-    ``r`` writes segment ``r`` of a block."""
+    ``r`` writes segment ``r`` of a block. A fixed peer region has one copy
+    for either parity."""
     return [(off, seg) for _, off, seg in _named_peer_slices(plan, parity)]
 
 
@@ -149,10 +154,18 @@ def _named_peer_slices(plan, parity: int):
     sizes = dict(plan.regions)
     out = []
     for r in plan.peers:
-        blocks = moe_tail.rank_blocks(r, sizes[r])
-        assert sum(n for _, n in blocks) == sizes[r], (r, blocks, sizes[r])
+        if plan.is_fixed(r):
+            # Words, two a pair: moe_tail.fixed_row_words(r) a row.
+            words = moe_tail.fixed_row_words(r)
+            blocks = [(s // 2, n // 2) for s, n in moe_tail.rank_blocks(r, words)]
+            size, first, stride = words // 2, plan.offset(r), words // 2
+        else:
+            blocks = moe_tail.rank_blocks(r, sizes[r])
+            size, stride = sizes[r], plan.row_pairs
+            first = plan.offset(r) + parity * plan.peer_copy(r)
+        assert sum(n for _, n in blocks) == size, (r, blocks, size)
         for row in range(plan.rows):
-            base = plan.offset(r) + parity * plan.peer_copy(r) + row * plan.row_pairs
+            base = first + row * stride
             for start, n in blocks:
                 assert n % WORLD == 0, (r, start, n)
                 out.append((r, base + start, n // WORLD))
@@ -171,9 +184,19 @@ def absent_index(plan, parity: int, gpus: int) -> torch.Tensor:
 
 def absent_flags(plan, parity: int, gpus: int) -> torch.Tensor:
     """Which of :func:`absent_index`'s pairs are flags (``Plan.flags``)."""
+    return _absent_where(plan, parity, gpus, plan.is_flag)
+
+
+def absent_fixed(plan, parity: int, gpus: int) -> torch.Tensor:
+    """Which of :func:`absent_index`'s pairs are in a fixed peer region
+    (``Plan.fixed``): two zero-sentinel words each."""
+    return _absent_where(plan, parity, gpus, plan.is_fixed)
+
+
+def _absent_where(plan, parity: int, gpus: int, test) -> torch.Tensor:
     return torch.cat(
         [
-            torch.full(((WORLD - gpus) * seg,), plan.is_flag(r))
+            torch.full(((WORLD - gpus) * seg,), test(r))
             for r, _, seg in _named_peer_slices(plan, parity)
         ]
     )
@@ -182,11 +205,16 @@ def absent_flags(plan, parity: int, gpus: int) -> torch.Tensor:
 def ghost_payloads(plan, parity: int, gpus: int, payloads=None) -> torch.Tensor:
     """The low words the fill writes into :func:`absent_index`'s pairs:
     ``payloads`` (zeros when None), with every flag pair 1, the payload of
-    a raised flag (``Mailbox.poll_flags`` waits for exactly that)."""
+    a raised flag (``Mailbox.poll_flags`` waits for exactly that), and
+    every pair of a fixed peer region all ones: two zero-sentinel words of
+    value 0, which the tag leaves as they are. Rank 0's words there are no
+    values to copy (``payloads`` after a settle pass): its out tasks zero
+    its ``ffz`` words after each launch."""
     flags = absent_flags(plan, parity, gpus)
     out = torch.zeros(len(flags), dtype=torch.int64) if payloads is None else payloads
     out = out.clone()
     out[flags.to(out.device)] = 1
+    out[absent_fixed(plan, parity, gpus).to(out.device)] = -1
     return out
 
 

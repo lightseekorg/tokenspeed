@@ -105,12 +105,22 @@ def test_fused_topk_routing_matches_the_kernels_it_replaces(
         topk_weights_dtype=torch.float32,
         override=None,
         solution="triton",
+        bias_space="score",
     )
     theirs = _slot(ids_ref, weights_ref, offset, local, tile_n)
     flashinfer_moe.populate_trtllm_moe_routing_metadata_(theirs, ids_ref, weights_ref)
     ours = _slot(ids_ref, weights_ref, offset, local, tile_n)
     weights, ids = triton_sigmoid_bias_topk_routing(
-        logits, bias, topk, 1.5, normalize, offset, local, ours.slots[0], False
+        logits,
+        bias,
+        topk,
+        1.5,
+        normalize,
+        offset,
+        local,
+        ours.slots[0],
+        False,
+        bias_space="score",
     )
     torch.cuda.synchronize()
     assert torch.equal(ids, ids_ref) and torch.equal(weights, weights_ref)
@@ -126,7 +136,16 @@ def test_fused_topk_routing_refuses_wide_batches() -> None:
     slot = _slot(ids, torch.ones(5, 8, device="cuda"), 64, 64, 8).slots[0]
     with pytest.raises(ValueError, match="1 to 4 tokens"):
         triton_sigmoid_bias_topk_routing(
-            logits, torch.zeros(256, device="cuda"), 8, 1.0, True, 64, 64, slot, False
+            logits,
+            torch.zeros(256, device="cuda"),
+            8,
+            1.0,
+            True,
+            64,
+            64,
+            slot,
+            False,
+            bias_space="score",
         )
 
 
@@ -200,6 +219,7 @@ def _populate(prepared, logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tenso
         LOCAL,
         prepared.routing,
         False,
+        bias_space="score",
     )
 
 

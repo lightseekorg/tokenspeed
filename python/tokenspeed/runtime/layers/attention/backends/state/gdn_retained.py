@@ -241,6 +241,9 @@ class _GdnHistoryWorkspace:
             batch: Number of leading batch rows the forward runs.
         """
 
+    def begin_verify(self, read_pages: torch.Tensor, write_pages: torch.Tensor) -> None:
+        """Start any work that may only run once per actual forward."""
+
     def warmup(self, conv: torch.Tensor, state: torch.Tensor) -> None:
         """Compile the prepare and acceptance stages before a request owns a slot."""
         slots = torch.zeros(1, device=self.ring.device, dtype=torch.int64)
@@ -250,13 +253,16 @@ class _GdnHistoryWorkspace:
         )
         stopped = torch.zeros(2, device=self.ring.device, dtype=torch.bool)
         self.prepare(slots, requests, pages, pages, actual_bs=1)
+        self.begin_verify(pages, pages)
         self.commit(requests, stopped)
         self.materialize(pages, pages, slots)
         initial = torch.empty(
             (1, *state.shape[1:]), dtype=torch.float32, device=state.device
         )
         has_history = torch.zeros_like(requests, dtype=torch.bool)
-        self.prepare_prefill(0, initial, has_history, conv, pages[0], slots)
+        self.prepare_prefill(
+            0, initial, has_history, conv, pages[0], slots, source_pages=pages[0]
+        )
 
 
 class GdnRetainedHistory(_GdnHistoryWorkspace):
@@ -276,7 +282,9 @@ class GdnRetainedHistory(_GdnHistoryWorkspace):
     def nbytes(self) -> int:
         return super().nbytes + self.records.nbytes
 
-    def descriptor(self, layer: int, batch: int) -> GdnRetainedReplay:
+    def descriptor(
+        self, layer: int, batch: int, write_pages: torch.Tensor
+    ) -> GdnRetainedReplay:
         return GdnRetainedReplay(
             self.records[layer],
             self.decode_slots[:batch],
@@ -407,6 +415,8 @@ class GdnRetainedHistory(_GdnHistoryWorkspace):
         conv: torch.Tensor,
         live_pages: torch.Tensor,
         slots: torch.Tensor,
+        *,
+        source_pages: torch.Tensor,
     ) -> None:
         """Fold retained history into prefill inputs for one GDN layer in place.
 
@@ -419,6 +429,7 @@ class GdnRetainedHistory(_GdnHistoryWorkspace):
         Args:
             layer: Zero-based GDN state layer index into ``records`` and
                 ``ring``.
+            source_pages: State pages already gathered into initial.
             initial: Gathered FP32 initial recurrent-state tensor for the
                 prefill batch, updated in place.
             has_history: Boolean vector of length equal to the prefill batch

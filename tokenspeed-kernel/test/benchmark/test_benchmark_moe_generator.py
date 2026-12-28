@@ -284,9 +284,11 @@ def test_moe_apply_generator_precomputes_local_ep_routes(
         renormalize,
         routed_scaling_factor,
         correction_bias,
+        bias_space,
         topk_weights_dtype,
     ):
         seen["route_shape"] = tuple(router_logits.shape)
+        seen["bias_space"] = bias_space
         seen["route_dtype"] = router_logits.dtype
         seen["correction_bias_shape"] = tuple(correction_bias.shape)
         seen["score_function"] = score_function
@@ -367,6 +369,7 @@ def test_moe_apply_generator_precomputes_local_ep_routes(
     assert seen["route_dtype"] is torch.bfloat16
     assert seen["correction_bias_shape"] == (4,)
     assert seen["score_function"] == "sigmoid"
+    assert seen["bias_space"] == "score"
     assert seen["selection_method"] == "topk"
     assert seen["renormalize"] is True
     assert seen["routed_scaling_factor"] == 2.5

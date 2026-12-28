@@ -23,7 +23,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 # Activations applied to the up projection alone; their w13 has no gate half.
-NON_GATED_ACTIVATIONS = frozenset({"relu2"})
+NON_GATED_ACTIVATIONS = frozenset({"relu2", "clamped_relu2"})
 
 
 @dataclass(frozen=True)

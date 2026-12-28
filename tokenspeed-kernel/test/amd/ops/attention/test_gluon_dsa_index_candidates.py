@@ -45,6 +45,7 @@ from tokenspeed_kernel.ops.attention.dsa import (  # isort: skip
 PAGE_SIZE = 64
 HEAD_DIM = 128
 GLUON = "gluon_dsa_index_candidates_gfx950"
+GLUON_BF16 = "gluon_dsa_index_candidates_bf16_gfx950"
 
 
 def _fp8_query(rows: int, heads: int, device: str):
@@ -149,22 +150,6 @@ def test_gluon_owned_page_scorer_is_default_and_matches_reference(heads, group, 
         query_group_size=group,
     )
     assert pages is not None and pages.kernel == GLUON
-    # A BF16 query is outside the Gluon leaf's contract and keeps the
-    # portable scorer, which plans no pages.
-    assert (
-        plan_dsa_index_candidates(
-            q.to(torch.bfloat16),
-            weights,
-            cache,
-            table,
-            requests,
-            lens,
-            page_size=PAGE_SIZE,
-            logits_dtype=torch.float32,
-            query_group_size=group,
-        )
-        is None
-    )
 
     kwargs = dict(
         page_size=PAGE_SIZE,
@@ -525,3 +510,195 @@ def test_gluon_owned_page_scorer_forces_mandatory_windows(device):
         assert forced.numel() > 0
         assert torch.isin(forced, got).all(), f"row {row} dropped a mandatory token"
         assert (scores[row][torch.isin(offsets[row], forced)] == float("inf")).all()
+
+
+def _bf16_rows(requests: int, group: int, columns: int, device: str):
+    """``_owned_batch`` with BF16 queries. The table repeats cache pages, so
+    many keys of a row have equal scores."""
+    table, request_ids, lens, q, _, weights = _owned_batch(
+        requests, group, columns, device
+    )
+    # Page 0 is the null page of a local table.
+    table = torch.where(table == 0, -1, table)
+    return table, request_ids, lens, q.to(torch.bfloat16), weights
+
+
+def _portable_scores(q, weights, cache, table, requests, lens, **windows):
+    """The portable leaf's score of every table column, by logical position;
+    -inf where the row sees no owned key."""
+    from tokenspeed_kernel.ops.attention.dsa.triton import triton_dsa_index_candidates
+
+    width = table.shape[1] * PAGE_SIZE
+    offsets, scores = triton_dsa_index_candidates(
+        q,
+        weights,
+        cache,
+        table,
+        requests,
+        lens,
+        page_size=PAGE_SIZE,
+        topk=width,
+        softmax_scale=0.1,
+        **windows,
+    )
+    dense = torch.full((q.shape[0], width + 1), float("-inf"), device=q.device)
+    dense.scatter_(1, torch.where(offsets >= 0, offsets, width).long(), scores)
+    return dense[:, :width]
+
+
+def _assert_same_selection(got, want):
+    """Both selections have the same scores in each row and the same keys above
+    the row's lowest score. Two leaves can order a row's keys differently, and
+    choose differently among keys that tie at the cutoff."""
+    (offsets, scores), (want_offsets, want_scores) = got, want
+    assert torch.equal(scores.sort(dim=1).values, want_scores.sort(dim=1).values)
+    cutoff = scores.min(dim=1, keepdim=True).values
+    kept = offsets.masked_fill(scores == cutoff, -1).sort(dim=1).values
+    want_kept = want_offsets.masked_fill(want_scores == cutoff, -1).sort(dim=1).values
+    assert torch.equal(kept, want_kept)
+
+
+# One row per request, a full verify group, and rows of several tiles. The
+# last case forces windows.
+@pytest.mark.parametrize(
+    ("requests", "group", "columns", "initial", "local"),
+    [(2, 1, 96, 0, 0), (16, 4, 96, 0, 0), (3, 4, 700, 0, 0), (3, 4, 96, 4, 64)],
+)
+def test_gluon_bf16_candidates_have_the_portable_score_bits(
+    requests, group, columns, initial, local, device
+):
+    """Every selected score has the portable scorer's bits, and the selected
+    keys are an exact top-k of the row's owned keys, each taken once."""
+    topk = 2048
+    table, request_ids, lens, q, weights = _bf16_rows(requests, group, columns, device)
+    cache, _ = _pack_index_k_cache(
+        torch.randn(320 * PAGE_SIZE, HEAD_DIM, device=device), PAGE_SIZE
+    )
+    windows = dict(initial_tokens=initial, local_tokens=local)
+    pages = plan_dsa_index_candidates(
+        q,
+        weights,
+        cache,
+        table,
+        request_ids,
+        lens,
+        page_size=PAGE_SIZE,
+        logits_dtype=torch.float32,
+        query_group_size=group,
+    )
+    assert pages is not None and pages.kernel == GLUON_BF16
+
+    def candidates(solution, pages):
+        return dsa_index_candidates(
+            q,
+            weights,
+            cache,
+            table,
+            request_ids,
+            lens,
+            page_size=PAGE_SIZE,
+            topk=topk,
+            softmax_scale=0.1,
+            **windows,
+            solution=solution,
+            pages=pages,
+            query_group_size=group,
+            logits_dtype=torch.float32,
+        )
+
+    offsets, scores = candidates(None, pages)
+    portable_offsets, portable_scores = candidates("triton", None)
+    dense = _portable_scores(q, weights, cache, table, request_ids, lens, **windows)
+    ties = 0
+    for row in range(q.shape[0]):
+        visible = torch.arange(int(lens[row]), device=device)
+        owned = visible[table[int(request_ids[row])][visible // PAGE_SIZE] > 0]
+        count = min(owned.numel(), topk)
+        picked = offsets[row, :count].long()
+        assert torch.isin(picked, owned).all(), f"row {row}"
+        assert (picked[1:] > picked[:-1]).all(), f"row {row} does not ascend"
+        assert (offsets[row, count:] == -1).all()
+        assert torch.equal(scores[row, :count], dense[row, picked])
+        assert (scores[row, count:] == float("-inf")).all()
+        best = dense[row, owned].topk(count).values
+        assert torch.equal(scores[row, :count].sort(descending=True).values, best)
+        if count:
+            ties += int(
+                (dense[row, owned] == best[-1]).sum() > (best == best[-1]).sum()
+            )
+    if columns == 700:
+        assert ties, "no row ties at its cutoff"
+
+    _assert_same_selection((offsets, scores), (portable_offsets, portable_scores))
+    for _ in range(5):
+        again, again_scores = candidates(None, pages)
+        assert torch.equal(again, offsets) and torch.equal(again_scores, scores)
+
+
+def test_gluon_bf16_candidates_replay_live_lengths(device):
+    """A captured decode at max-model-len's static width follows the table and
+    the lengths of each replay, and other batches reuse its binary."""
+    from tokenspeed_kernel.ops.attention.dsa._triton.index_candidates import (
+        _gather_candidates,
+    )
+    from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
+        _dsa_compact_logits_fp8_kernel,
+    )
+
+    requests, group, columns = 4, 4, 16385
+    cache, _ = _pack_index_k_cache(
+        torch.randn(320 * PAGE_SIZE, HEAD_DIM, device=device), PAGE_SIZE
+    )
+    table, request_ids, lens, q, weights = _bf16_rows(requests, group, columns, device)
+    # Live contexts are far shorter than the table.
+    live = [
+        torch.tensor(firsts, dtype=torch.int32, device=device).repeat_interleave(group)
+        + torch.arange(group, dtype=torch.int32, device=device).repeat(requests)
+        for firsts in ([5000, 70, 0, 30_000], [90_000, 1, 12_345, 640])
+    ]
+
+    def select(rows=slice(None), pages=None, group=group):
+        return dsa_index_candidates(
+            q[rows],
+            weights[rows],
+            cache,
+            table,
+            request_ids[rows],
+            lens[rows],
+            page_size=PAGE_SIZE,
+            topk=2048,
+            softmax_scale=0.1,
+            initial_tokens=0,
+            local_tokens=0,
+            solution=None,
+            pages=pages,
+            query_group_size=group,
+            logits_dtype=torch.float32,
+        )
+
+    lens.copy_(live[0])
+    select()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = select()
+    for lengths in live:
+        lens.copy_(lengths)
+        graph.replay()
+        _assert_same_selection(captured, select())
+    planned = plan_dsa_index_candidates(
+        q,
+        weights,
+        cache,
+        table,
+        request_ids,
+        lens,
+        page_size=PAGE_SIZE,
+        query_group_size=None,
+        logits_dtype=torch.float32,
+    )
+    with assert_no_triton_compile(_dsa_compact_logits_fp8_kernel, _gather_candidates):
+        select(slice(group, 3 * group))
+        select(slice(1, 3), planned.rows(1, 3), group=1)
+        table = table[:, :97].contiguous()
+        lens.clamp_(max=97 * PAGE_SIZE)
+        select()

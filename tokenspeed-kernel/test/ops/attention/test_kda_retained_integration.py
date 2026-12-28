@@ -35,7 +35,7 @@ from kda_retained_reference import (
 from tokenspeed_kernel.numerics.torch.attention.kda import kda_delta_rule_steps
 from tokenspeed_kernel.ops.attention import kda
 from tokenspeed_kernel.platform import current_platform
-from utils import assert_no_triton_compile
+from utils import assert_no_triton_compile, recorded_triton_launches
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
 
@@ -707,23 +707,26 @@ def test_batched_retained_commit_folds_ended_requests(
         state_dtype=state_dtype,
         contiguous_records=contiguous_records,
     )
-    # ROCm's profiler can miss the device activity of the first window a
-    # process opens; open a throwaway one so the measured window sees it.
-    with profile(activities=[ProfilerActivity.CUDA]):
-        torch.zeros(1, device="cuda")
-        torch.cuda.synchronize()
-    torch.cuda.synchronize()
-    with (
-        _assert_cutedsl_dispatch(
-            "_compile_batched_commit", expect_dispatch=contiguous_records
-        ),
-        profile(activities=[ProfilerActivity.CUDA]) as trace,
-    ):
-        _resolve_commit()(**args)
-        torch.cuda.synchronize()
-    launched = [
-        event.name for event in trace.events() if event.device_type == DeviceType.CUDA
-    ]
+    if current_platform().is_amd:
+        # ROCm's profiler can miss a window's device activity. Triton's launch
+        # hook does not, and the commit there is a Gluon kernel.
+        with recorded_triton_launches() as launched:
+            _resolve_commit()(**args)
+            torch.cuda.synchronize()
+    else:
+        with (
+            _assert_cutedsl_dispatch(
+                "_compile_batched_commit", expect_dispatch=contiguous_records
+            ),
+            profile(activities=[ProfilerActivity.CUDA]) as trace,
+        ):
+            _resolve_commit()(**args)
+            torch.cuda.synchronize()
+        launched = [
+            event.name
+            for event in trace.events()
+            if event.device_type == DeviceType.CUDA
+        ]
     assert len(launched) == 1 and "retained_batched_commit" in launched[0]
     convs, length, states = actual
     expected_convs, expected_length, expected_states = expected

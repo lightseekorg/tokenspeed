@@ -229,6 +229,7 @@ def _routing_tensors(
         routed_scaling_factor=routed_scaling_factor,
         correction_bias=_correction_bias(experts, device=router_logits.device),
         topk_weights_dtype=weights_dtype,
+        bias_space="score",
     )
     if expert_start:
         topk_ids = topk_ids + expert_start
@@ -640,6 +641,7 @@ def prepare_sigmoid_bias_topk(
             routed_scaling_factor=routed_scaling_factor,
             correction_bias=correction_bias,
             topk_weights_dtype=weights_dtype,
+            bias_space="score",
         )
 
     return PreparedBenchmark(

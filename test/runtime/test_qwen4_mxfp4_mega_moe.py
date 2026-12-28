@@ -32,11 +32,14 @@ from tokenspeed.runtime.configs.qwen4_exp_config import Qwen4ExpTextConfig
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.distributed.process_group_manager import process_group_manager
 from tokenspeed.runtime.layers.moe import utils as moe_utils
-from tokenspeed.runtime.layers.moe.utils import All2AllBackend, MoeBackend
+from tokenspeed.runtime.layers.moe.utils import (
+    All2AllBackend,
+    MoeBackend,
+    mega_moe_capacity,
+)
 from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
 from tokenspeed.runtime.models.qwen3_5_moe import (
     Qwen3_5MoeSparseMoeBlock,
-    _mxfp4_mega_moe_capacity,
 )
 from tokenspeed.runtime.models.qwen4_exp import load_qwen4_exp_weights
 from tokenspeed.runtime.utils.env import global_server_args_dict
@@ -68,7 +71,7 @@ def test_capacity_includes_prefill_and_verify(
         "max_model_len": 2048,
     }.items():
         monkeypatch.setitem(global_server_args_dict, key, value)
-    assert _mxfp4_mega_moe_capacity(mapping) == expected
+    assert mega_moe_capacity(mapping.attn.dp_size) == expected
 
 
 @pytest.mark.parametrize("max_model_len", [None, 0])
@@ -79,7 +82,7 @@ def test_unchunked_mxfp4_megamoe_requires_max_model_len(monkeypatch, max_model_l
     monkeypatch.setitem(global_server_args_dict, "chunked_prefill_size", -1)
     monkeypatch.setitem(global_server_args_dict, "max_model_len", max_model_len)
     with pytest.raises(ValueError, match="--max-model-len"):
-        _mxfp4_mega_moe_capacity(mapping)
+        mega_moe_capacity(mapping.attn.dp_size)
 
 
 @pytest.mark.parametrize(

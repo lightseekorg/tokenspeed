@@ -88,7 +88,9 @@ def test_unfused_materializes_the_bf16_sum_before_a_standalone_norm(monkeypatch)
     norm = StubNorm()
     manager = _manager("unfused", monkeypatch, norm)
     hidden, residual = _inputs()
-    out, new_residual = manager.input_reduce_norm(hidden.clone(), residual.clone())
+    out, new_residual = manager.input_reduce_norm(
+        hidden.clone(), residual.clone(), ctx=None
+    )
     bf16_sum = hidden + residual
     assert norm.calls == [1]
     assert torch.equal(new_residual, bf16_sum)
@@ -100,7 +102,9 @@ def test_fused_keeps_the_add_norm_kernel(monkeypatch):
     norm = StubNorm()
     manager = _manager("fused", monkeypatch, norm)
     hidden, residual = _inputs()
-    out, new_residual = manager.input_reduce_norm(hidden.clone(), residual.clone())
+    out, new_residual = manager.input_reduce_norm(
+        hidden.clone(), residual.clone(), ctx=None
+    )
     assert norm.calls == [2]
     # The fused form normalizes the fp32 sum; it differs from the unfused
     # norm of the rounded sum, which is the whole point of the switch.
@@ -115,7 +119,7 @@ def test_first_layer_has_no_residual_to_add(monkeypatch, mode):
     norm = StubNorm()
     manager = _manager(mode, monkeypatch, norm)
     hidden, _ = _inputs()
-    out, new_residual = manager.input_reduce_norm(hidden, None)
+    out, new_residual = manager.input_reduce_norm(hidden, None, ctx=None)
     assert new_residual is hidden
     assert norm.calls == [1]
     assert torch.equal(out, StubNorm._norm(hidden))
@@ -176,7 +180,7 @@ def test_unfused_vetoes_the_fused_all_reduce_norm_where_it_is_relied_upon(
             dense_batch_invariant=False,
             query_sharded=False,
         )
-        assert manager.should_fuse(4) is fuses, mode
+        assert manager.should_fuse(4, ctx=None) is fuses, mode
 
 
 def test_group_fp8_input_norm_completes_the_producers_pending_all_reduce(
@@ -217,6 +221,8 @@ def test_group_fp8_input_norm_completes_the_producers_pending_all_reduce(
         post_attn_layernorm=norm,
     )
     hidden, residual = _inputs()
-    assert manager.should_fuse_input(3) and not manager.should_fuse(3)
-    manager.input_reduce_norm_group_fp8(hidden, residual)
+    assert manager.should_fuse_input(3, ctx=None) and not manager.should_fuse(
+        3, ctx=None
+    )
+    manager.input_reduce_norm_group_fp8(hidden, residual, ctx=None)
     assert fused_rows == [3] and norm.calls == []

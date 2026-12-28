@@ -176,6 +176,7 @@ def _fused_a4w4_block(fusions):
         correction_bias=bias,
         routed_scaling_factor=2.5,
         output_format=experts.topk_output_format,
+        router_bias_space="score",
     )
     block = MoEBlock(gate, topk, experts, shared, None, fusions)
     run_post_load_hooks(block, torch.device("cuda"))
@@ -308,8 +309,8 @@ def test_deferred_combine_feeds_the_next_norm_bitwise() -> None:
         assert deferred.shared_outputs is not None
         combined = block(x, m, m)
         torch.testing.assert_close(deferred.finalize(), combined, rtol=0, atol=0)
-        got = manager.input_reduce_norm(deferred, residual.clone())
-        want = manager.input_reduce_norm(combined, residual.clone())
+        got = manager.input_reduce_norm(deferred, residual.clone(), ctx=None)
+        want = manager.input_reduce_norm(combined, residual.clone(), ctx=None)
         for a, b in zip(got, want, strict=True):
             torch.testing.assert_close(a, b, rtol=0, atol=0)
 

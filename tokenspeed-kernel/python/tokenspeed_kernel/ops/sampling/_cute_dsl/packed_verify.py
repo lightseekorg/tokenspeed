@@ -178,9 +178,10 @@ def draw(
     coin: Float32,
     sums: cute.Tensor,
     ids: cute.Tensor,
+    tile_masses: cute.Tensor,
     vocab: cutlass.Constexpr,
 ):
-    """Two coalesced vocabulary passes; no lane scans the whole vocabulary."""
+    """Keep the exact tile mass order; reread only tiles crossing the CDF."""
     tid = cute.arch.thread_idx()[0]
     mass = Float32(0)
     for tile in range(cute.ceil_div(vocab, _TILE)):
@@ -192,24 +193,30 @@ def draw(
         _, tile_mass = block_prefix(partial, sums)
         # Use the same tile reductions and addition order as the CDF pass.
         mass += tile_mass
+        if tid == 0:
+            tile_masses[tile] = tile_mass
+    cute.arch.sync_threads()
     threshold = coin * mass
     sampled = Int32(vocab)
     cumulative = Float32(0)
     tile = Int32(0)
     found = Boolean(False)
     while tile < cute.ceil_div(vocab, _TILE) and not found and mass > 0:
-        values = cute.make_rmem_tensor(cute.make_layout(_ITEMS), Float32)
-        local_sum = Float32(0)
-        for item in cutlass.range_constexpr(_ITEMS):
-            token = tile * _TILE + tid * _ITEMS + item
-            value = Float32(0)
-            if token < vocab:
-                value = probability(p, q, token, residual)
-            values[item] = value
-            local_sum += value
-        before, tile_sum = block_prefix(local_sum, sums)
-        # All lanes take the same branch, keeping CTA barriers converged.
+        tile_sum = tile_masses[tile]
+        # All lanes take the same branch. The first pass uses exactly the
+        # same tile reduction as the CDF pass, so skipped tiles add identical
+        # FP32 masses in the original order.
         if cumulative + tile_sum > threshold:
+            values = cute.make_rmem_tensor(cute.make_layout(_ITEMS), Float32)
+            local_sum = Float32(0)
+            for item in cutlass.range_constexpr(_ITEMS):
+                token = tile * _TILE + tid * _ITEMS + item
+                value = Float32(0)
+                if token < vocab:
+                    value = probability(p, q, token, residual)
+                values[item] = value
+                local_sum += value
+            before, _ = block_prefix(local_sum, sums)
             prefix = cumulative + before
             candidate = Int32(vocab)
             for item in cutlass.range_constexpr(_ITEMS):
@@ -263,12 +270,17 @@ class SampleProbs:
         smem = utils.SmemAllocator()
         sums = smem.allocate_tensor(Float32, cute.make_layout(8), byte_alignment=16)
         ids = smem.allocate_tensor(Int32, cute.make_layout(8), byte_alignment=16)
+        tile_masses = smem.allocate_tensor(
+            Float32,
+            cute.make_layout(cute.ceil_div(self.vocab, _TILE)),
+            byte_alignment=16,
+        )
         p = cute.make_tensor(
             probs.iterator + row * Int64(probs.stride[0]),
             cute.make_layout(self.vocab),
         )
         coin = uniform(seeds[row], positions[row], tag)
-        token = draw(p, p, Boolean(False), coin, sums, ids, self.vocab)
+        token = draw(p, p, Boolean(False), coin, sums, ids, tile_masses, self.vocab)
         if tid == 0:
             output[row] = token
 
@@ -333,6 +345,11 @@ class PackedVerify:
         smem = utils.SmemAllocator()
         sums = smem.allocate_tensor(Float32, cute.make_layout(8), byte_alignment=16)
         ids = smem.allocate_tensor(Int32, cute.make_layout(8), byte_alignment=16)
+        tile_masses = smem.allocate_tensor(
+            Float32,
+            cute.make_layout(cute.ceil_div(self.vocab, _TILE)),
+            byte_alignment=16,
+        )
         output_base = b * Int64(self.width)
         for col in range(tid, self.width, _THREADS):
             predicts[output_base + col] = 0
@@ -401,7 +418,9 @@ class PackedVerify:
             if rejected:
                 tag = Uint32(RNG_TAG_REJECT)
             coin = uniform(seed, encoded, tag)
-            token = draw(p_row, q_row, residual, coin, sums, ids, self.vocab)
+            token = draw(
+                p_row, q_row, residual, coin, sums, ids, tile_masses, self.vocab
+            )
             if tid == 0:
                 predicts[output_base + step] = token
                 accept_length[b] = step + 1

@@ -258,13 +258,16 @@ def test_dp_local_cuda_graph_accepts_fixed_greedy(backend, draft_backend, role):
     assert args.mapping.attn.dp_size == 2
 
 
-def test_dp_local_cuda_graph_accepts_sampled_adaptive():
+@pytest.mark.parametrize(
+    "flag", ["--enable-dsv41-adaptive-dspark", "--enable-adaptive-verify"]
+)
+def test_dp_local_cuda_graph_accepts_sampled_adaptive(flag):
     args = prepare_server_args(
         _dp_local_graph_args()
         + [
             "--sampling-backend",
             "flashinfer",
-            "--enable-dsv41-adaptive-dspark",
+            flag,
             "--sampling-stream",
             "per-request",
             "--disable-prefill-graph",
@@ -509,6 +512,90 @@ def test_gds_refuses_disabled_prefix_cache(flags):
         ["--model", "x", "--disable-prefix-caching", "--disable-kvstore"]
     )
     assert not args.enable_prefix_caching
+
+
+@pytest.mark.parametrize("algorithm", ["DFLASH", "DSPARK"])
+@pytest.mark.parametrize(
+    "flag", ["--enable-adaptive-verify", "--enable-dsv41-adaptive-dspark"]
+)
+def test_adaptive_disallows_fixed_width_output(algorithm, flag):
+    if algorithm == "DFLASH" and flag == "--enable-dsv41-adaptive-dspark":
+        pytest.skip("DSpark alias is not a DFlash option")
+    argv = [
+        "--model",
+        "x",
+        "--speculative-algorithm",
+        algorithm,
+        "--disable-prefill-graph",
+        "--sampling-backend",
+        "flashinfer" if algorithm == "DFLASH" else "greedy",
+        flag,
+        "--enable-output-logprobs",
+    ]
+    if algorithm == "DFLASH":
+        argv += ["--speculative-draft-model-path", "y"]
+    with pytest.raises(ValueError, match="full-vocab-top-k does not support"):
+        prepare_server_args(
+            argv
+            + [
+                "--full-vocab-top-k",
+                "16",
+                "--logprob-order",
+                "blockwise",
+            ]
+        )
+    with pytest.raises(ValueError, match="adaptive verification does not support"):
+        prepare_server_args(argv + ["--enable-output-cumulative-probs"])
+
+
+def test_dflash_adaptive_rejects_both_simulated_acceptance_modes(monkeypatch):
+    argv = [
+        "--model",
+        "x",
+        "--speculative-algorithm",
+        "DFLASH",
+        "--speculative-draft-model-path",
+        "y",
+        "--sampling-backend",
+        "flashinfer",
+        "--enable-adaptive-verify",
+        "--disable-prefill-graph",
+    ]
+    assert prepare_server_args(argv).enable_adaptive_verify
+    with pytest.raises(
+        ValueError, match="adaptive verification requires real acceptance"
+    ):
+        prepare_server_args(argv + ["--synthetic-acceptance-length", "2"])
+    monkeypatch.setenv("TOKENSPEED_SPEC_SIMULATED_ACCEPT_LEN", "2")
+    with pytest.raises(ValueError, match="real acceptance"):
+        prepare_server_args(argv)
+
+
+@pytest.mark.parametrize(
+    ("algorithm", "adaptive"),
+    [("DFLASH", True), ("DFLASH", False), ("DSPARK", True)],
+)
+def test_explicit_history_capacity_with_adaptive_verify(algorithm, adaptive):
+    argv = [
+        "--model",
+        "unused",
+        "--speculative-algorithm",
+        algorithm,
+        "--sampling-backend",
+        "triton" if algorithm == "DFLASH" else "greedy",
+        "--disable-prefill-graph",
+        "--linear-attn-history-capacity",
+        "16",
+    ]
+    if algorithm == "DFLASH":
+        argv += ["--speculative-draft-model-path", "draft"]
+    if adaptive:
+        argv.append("--enable-adaptive-verify")
+    if algorithm == "DFLASH" and adaptive:
+        with pytest.raises(ValueError, match="--linear-attn-history-capacity"):
+            prepare_server_args(argv)
+    else:
+        assert prepare_server_args(argv).linear_attn_history_capacity == 16
 
 
 @pytest.mark.parametrize("adaptive", [False, True])

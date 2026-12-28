@@ -232,8 +232,8 @@ def _stage_mxfp4_mega_moe_inputs_kernel(
 
 
 def _stage_block_m(num_tokens: int) -> int:
-    """Tokens per program: one for small batches, more as the batch grows."""
-    return 32 if num_tokens >= 1024 else 8 if num_tokens >= 64 else 1
+    """Returns the token tile height for a staging launch."""
+    return 64 if num_tokens >= 512 else 16 if num_tokens >= 64 else 1
 
 
 def _eplb_args(

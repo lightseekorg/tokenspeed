@@ -15,6 +15,9 @@ speculative decoding, and Engram table settings.
     access to `deepseek-ai/DeepSeek-V4.1-Flash`. Prefill/decode
     disaggregation also needs RDMA between the trays and Mooncake on every
     tray.
+  - Vera Rubin: one tray for the
+    [agentic configuration](#serve-agentic-traffic-on-vera-rubin) and access
+    to `deepseek-ai/DeepSeek-V4.1-Flash-1214`.
   - MI355X: four GPUs for the
     [agentic configuration](#serve-agentic-traffic-on-mi355x) and access to
     `deepseek-ai/DeepSeek-V4.1-Flash`.
@@ -89,6 +92,27 @@ table:
   example to `mlx5_0,mlx5_1,mlx5_2,mlx5_3` to keep transfers on the
   InfiniBand fabric. Automatic discovery also includes Ethernet RNICs, which
   can pair RoCE and InfiniBand endpoints that can't connect.
+
+## Serve agentic traffic on Vera Rubin
+
+The **DSpark, Engram tables in HBM** configuration serves one TP4 engine on a
+Vera Rubin tray with up to 16 running requests, mixed prefill and decode
+batches, and no host KV cache. Its settings are tuned on SWE-smith multi-turn
+sessions with 50,000-token first turns, at 1 to 16 concurrent requests.
+
+- The Engram tables stay in HBM, which is faster than `--engram-host-table`
+  at one request.
+- 32,768-token prefill chunks. A 65,536-token chunk runs out of HBM.
+- With `--prefill-decode-interval 8`, up to 8 decode rounds run after each
+  prefill chunk. An interval of 24 is about 5% faster at 16 concurrent
+  requests and slower at 4.
+- DSpark runs 7 steps with a matching block size
+  (`--hf-overrides '{"dspark_block_size":7}'`). Longer blocks are slower.
+
+The command samples greedily, so requests' `temperature`, `top_p`, and `top_k`
+are ignored. To sample with them, turn on **Sampling parameters**, which
+passes `--sampling-backend flashinfer` and is 2% to 8% slower at one or two
+requests.
 
 ## Serve agentic traffic on MI355X
 
@@ -514,6 +538,12 @@ NUMA memory instead, add `--engram-host-table` on every instance. Each GPU
 loads only its own rows from the checkpoint. With
 `--load-format runai_streamer`, it range-reads only those rows from a `gs://`
 or `s3://` checkpoint.
+
+For both HBM and host NUMA tables, each GPU converts its own rows in place
+to the MXFP8 activation format before publication when all instances use
+MXFP8 for that layer's WKV input. Lookups then copy the codes and scales
+directly. If any instance needs BF16 rows, the group keeps the original
+checkpoint representation for that layer.
 
 A store that has admitted a full group rejects later workers. To replace a
 worker or reload weights, restart the whole group with a fresh store.

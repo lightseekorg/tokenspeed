@@ -85,6 +85,76 @@ def test_cpu_strided_source_view():
     _run_and_check(source, out, live_rows=3)
 
 
+def _windowed_oracle(
+    windows: torch.Tensor,
+    first_cols: torch.Tensor,
+    out_shape: tuple[int, int],
+    live_rows: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    rows, out_cols = out_shape
+    width = windows.shape[1]
+    out = torch.zeros(out_shape, dtype=torch.int32)
+    spans = torch.zeros((rows, 2), dtype=torch.int32)
+    for row in range(live_rows):
+        if width <= 0:
+            continue
+        start = min(max(int(first_cols[row].item()), 0), out_cols)
+        end = min(start + width, out_cols)
+        if end > start:
+            out[row, start:end] = windows[row, : end - start].cpu()
+            spans[row, 0] = start
+            spans[row, 1] = end
+    return out, spans
+
+
+def _run_windowed_sequence(device: str) -> None:
+    torch.manual_seed(7)
+    max_rows, out_cols = 8, 512
+    out = torch.zeros((max_rows, out_cols), dtype=torch.int32, device=device)
+    prev_spans = torch.zeros((max_rows, 2), dtype=torch.int32, device=device)
+    # Multi-step sequence covering: initial write, overlapping slide right,
+    # disjoint far jump, wide window > BLOCK (128), shrinking batch & live_rows,
+    # idle live_rows=0, zero-width window, and regrowing back to max_rows.
+    steps = [
+        (6, 5, 4, [0, 10, 100, 300, 508]),
+        (6, 5, 4, [2, 11, 400, 150, 508]),
+        (8, 7, 160, [0, 32, 64, 128, 200, 300, 352]),
+        (4, 2, 3, [50, 490]),
+        (4, 0, 3, []),
+        (8, 6, 0, [10, 20, 30, 40, 50, 60]),
+        (8, 8, 5, [0, 1, 200, 500, 127, 255, 383, 507]),
+        (8, 0, 1, []),
+    ]
+    for bs, live_rows, width, starts in steps:
+        src_rows = max(live_rows, 1)
+        windows = torch.randint(
+            1, 1000, (src_rows, width), dtype=torch.int32, device=device
+        )
+        if width > 0 and live_rows > 0:
+            windows[0, -1] = -1  # Preserve invalid trailing sentinel verbatim.
+        padded_starts = starts + [0] * (src_rows - len(starts))
+        first_cols = torch.tensor(padded_starts, dtype=torch.int32, device=device)
+        win_before = windows.clone()
+        fc_before = first_cols.clone()
+
+        expected_out, expected_spans = _windowed_oracle(
+            windows, first_cols, (bs, out_cols), live_rows
+        )
+        page_table.update_windowed_page_table(
+            windows, first_cols, out[:bs], prev_spans[:bs], live_rows
+        )
+        if device == "cuda":
+            torch.cuda.synchronize()
+        assert torch.equal(out[:bs], expected_out.to(device))
+        assert torch.equal(prev_spans[:bs], expected_spans.to(device))
+        assert torch.equal(windows, win_before)
+        assert torch.equal(first_cols, fc_before)
+
+
+def test_cpu_windowed_update_sequence():
+    _run_windowed_sequence("cpu")
+
+
 if not torch.cuda.is_available():
     pytest.skip("CUDA required for the remaining cases", allow_module_level=True)
 
@@ -192,3 +262,139 @@ class TestValidation:
         out = torch.zeros((2, 4), dtype=torch.int32, device="cuda")
         with pytest.raises(ValueError, match="capacity"):
             page_table.copy_page_table(source, out, 2)
+
+
+def test_cuda_windowed_update_sequence():
+    _run_windowed_sequence("cuda")
+
+
+def test_cuda_windowed_update_no_recompile_and_unaligned_views():
+    """Windowed updater reuses one compiled kernel across shapes and offsets."""
+    # Warm up on a typical V4.1 tail shape.
+    out = torch.zeros((168, 524288), dtype=torch.int32, device="cuda")
+    prev_spans = torch.zeros((168, 2), dtype=torch.int32, device="cuda")
+    windows = torch.randint(1, 1000, (168, 4), dtype=torch.int32, device="cuda")
+    first_cols = torch.full((168,), 375000, dtype=torch.int32, device="cuda")
+    page_table.update_windowed_page_table(windows, first_cols, out, prev_spans, 168)
+    torch.cuda.synchronize()
+
+    # Backing buffer sliced at odd int32 offsets (4-byte aligned, not 16-byte)
+    # to mirror views carved out of the shared scheduler upload tensor.
+    upload = torch.randint(1, 1000, (200000,), dtype=torch.int32, device="cuda")
+    with assert_no_triton_compile(page_table._update_windowed_page_table_kernel):
+        for rows, cols, width, live_rows, offset in (
+            (1, 16, 1, 1, 1),
+            (1, 16, 0, 1, 3),
+            (2, 1024, 4, 0, 5),
+            (17, 4096, 129, 9, 7),
+            (64, 524288, 4, 64, 1),
+            (168, 524288, 6, 120, 3),
+            (168, 524288, 2, 0, 1),
+        ):
+            win = upload[offset : offset + rows * width].view(rows, width)
+            fc = torch.full(
+                (rows,), max(cols - max(width, 1), 0), dtype=torch.int32, device="cuda"
+            )
+            fc_unaligned = torch.cat(
+                (torch.zeros(1, dtype=torch.int32, device="cuda"), fc)
+            )[1:]
+            tbl = torch.zeros((rows, cols), dtype=torch.int32, device="cuda")
+            spans = torch.zeros((rows, 2), dtype=torch.int32, device="cuda")
+            page_table.update_windowed_page_table(
+                win, fc_unaligned, tbl, spans, live_rows
+            )
+        torch.cuda.synchronize()
+
+
+def test_cuda_windowed_update_int64_offset_above_int32():
+    """Row offsets exceeding 2^31 int32 elements write and clear accurately."""
+    # 4100 * 524288 = 2,149,580,800 > 2^31 int32 elements (~8.6 GB).
+    rows, cols = 4100, 524288
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < rows * cols * 4 + (1 << 30):
+        pytest.skip("Insufficient free GPU memory for >2^31 int32 element table")
+    out = torch.zeros((rows, cols), dtype=torch.int32, device="cuda")
+    prev_spans = torch.zeros((rows, 2), dtype=torch.int32, device="cuda")
+    # Touch the far rows whose row * stride exceeds 2^31 int32 elements.
+    windows = torch.zeros((rows, 4), dtype=torch.int32, device="cuda")
+    windows[-1] = torch.tensor([11, 22, 33, 44], dtype=torch.int32, device="cuda")
+    first_cols = torch.zeros((rows,), dtype=torch.int32, device="cuda")
+    first_cols[-1] = cols - 4
+
+    page_table.update_windowed_page_table(windows, first_cols, out, prev_spans, rows)
+    torch.cuda.synchronize()
+    assert out[-1, cols - 4 :].tolist() == [11, 22, 33, 44]
+    assert prev_spans[-1].tolist() == [cols - 4, cols]
+
+    # Slide far row and verify the previous span is cleared via int64 offset.
+    windows[-1] = torch.tensor([55, 66, 77, 88], dtype=torch.int32, device="cuda")
+    first_cols[-1] = cols - 12
+    page_table.update_windowed_page_table(windows, first_cols, out, prev_spans, rows)
+    torch.cuda.synchronize()
+    assert out[-1, cols - 12 : cols - 8].tolist() == [55, 66, 77, 88]
+    assert out[-1, cols - 4 :].tolist() == [0, 0, 0, 0]
+    assert prev_spans[-1].tolist() == [cols - 12, cols - 8]
+
+
+class TestWindowedValidation:
+    def _valid_args(self, device="cuda"):
+        windows = torch.ones((2, 4), dtype=torch.int32, device=device)
+        first_cols = torch.zeros((2,), dtype=torch.int32, device=device)
+        out = torch.zeros((2, 8), dtype=torch.int32, device=device)
+        prev_spans = torch.zeros((2, 2), dtype=torch.int32, device=device)
+        return windows, first_cols, out, prev_spans
+
+    def test_wrong_dtype_raises(self):
+        """Non-int32 windowed update inputs raise ValueError."""
+        windows, first_cols, out, prev_spans = self._valid_args()
+        with pytest.raises(ValueError, match="int32"):
+            page_table.update_windowed_page_table(
+                windows.long(), first_cols, out, prev_spans, 1
+            )
+        with pytest.raises(ValueError, match="int32"):
+            page_table.update_windowed_page_table(
+                windows, first_cols.long(), out, prev_spans, 1
+            )
+        with pytest.raises(ValueError, match="int32"):
+            page_table.update_windowed_page_table(
+                windows, first_cols, out.long(), prev_spans, 1
+            )
+        with pytest.raises(ValueError, match="int32"):
+            page_table.update_windowed_page_table(
+                windows, first_cols, out, prev_spans.long(), 1
+            )
+
+    def test_non_unit_stride_and_bad_spans_raise(self):
+        """Non-contiguous columns and mismatched prev_spans shapes raise."""
+        windows, first_cols, out, prev_spans = self._valid_args()
+        backing = torch.zeros((2, 8), dtype=torch.int32, device=out.device)
+        with pytest.raises(ValueError, match="contiguous"):
+            page_table.update_windowed_page_table(
+                backing[:, ::2], first_cols, out, prev_spans, 1
+            )
+        with pytest.raises(ValueError, match="contiguous"):
+            page_table.update_windowed_page_table(
+                windows, first_cols, backing[:, ::2], prev_spans, 1
+            )
+        with pytest.raises(ValueError, match="prev_spans"):
+            page_table.update_windowed_page_table(
+                windows,
+                first_cols,
+                out,
+                torch.zeros((3, 2), dtype=torch.int32, device=out.device),
+                1,
+            )
+
+    def test_capacity_bounds_raise(self):
+        windows, first_cols, out, prev_spans = self._valid_args()
+        with pytest.raises(ValueError, match="capacity"):
+            page_table.update_windowed_page_table(
+                windows, first_cols, out, prev_spans, 3
+            )
+        with pytest.raises(ValueError, match="capacity"):
+            page_table.update_windowed_page_table(
+                windows, first_cols, out, prev_spans, -1
+            )
+        wide = torch.ones((2, 10), dtype=torch.int32, device=out.device)
+        with pytest.raises(ValueError, match="capacity"):
+            page_table.update_windowed_page_table(wide, first_cols, out, prev_spans, 2)

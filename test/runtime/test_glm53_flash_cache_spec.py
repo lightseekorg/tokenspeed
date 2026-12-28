@@ -100,6 +100,8 @@ def _recipe(
         layer_ids=_LINEAR_LAYER_IDS,
         tp_size=linear_tp_size,
         history_capacity=kda_history_capacity,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     attn_config = AttnConfig(
         device="cpu",

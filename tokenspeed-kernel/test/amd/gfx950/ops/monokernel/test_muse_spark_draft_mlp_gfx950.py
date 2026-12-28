@@ -22,7 +22,6 @@
 
 from __future__ import annotations
 
-import socket
 from datetime import timedelta
 
 import dflash2_draft_reference as ref
@@ -31,7 +30,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from tokenspeed_kernel.benchmark import muse_spark_monokernel as inputs
-from utils import is_cdna4
+from utils import file_rendezvous, is_cdna4
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
@@ -247,7 +246,7 @@ def _plan(rows: int) -> Plan:
     )
 
 
-def _worker(me: int, port: int, rows: int, present) -> None:
+def _worker(me: int, init_method: str, rows: int, present) -> None:
     """``present``: None for the whole TP8 group, one process a rank; or the
     two rank programs that run (process ``me`` runs ``present[me]``) in a
     zero-shard model (:func:`_shared_inputs`) whose other ranks' puts
@@ -255,7 +254,7 @@ def _worker(me: int, port: int, rows: int, present) -> None:
     torch.cuda.set_device(me)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=me,
         world_size=WORLD if present is None else len(present),
         timeout=timedelta(seconds=300),
@@ -376,10 +375,8 @@ def _worker(me: int, port: int, rows: int, present) -> None:
 def test_draft_mlp_half_matches_the_reference_stage_by_stage(rows: int):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_worker, args=(port, rows, None), nprocs=WORLD, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(_worker, args=(init_method, rows, None), nprocs=WORLD, join=True)
 
 
 @pytest.mark.parametrize("present", standins.PAIRS, ids=standins.PAIR_IDS)
@@ -396,7 +393,5 @@ def test_draft_mlp_half_matches_the_reference_stage_by_stage_on_two_gpus(
     of the eight-rank all-reduce (see muse_spark_standins)."""
     if torch.cuda.device_count() < 2:
         pytest.skip("requires 2 GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_worker, args=(port, rows, present), nprocs=2, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(_worker, args=(init_method, rows, present), nprocs=2, join=True)

@@ -1052,6 +1052,48 @@ const dsv41FlashDspark = (blockSize: number) => [
   ...draftSteps(blockSize)
 ];
 
+// One TP4 engine on a Vera Rubin tray, tuned on SWE-smith multi-turn sessions at 1 to 16 concurrent requests.
+const dsv41FlashVeraRubin: Variant = {
+  id: "vera-rubin-agentic",
+  platforms: ["vera-rubin"],
+  topology: "1 {tray} tray × 4 GPUs",
+  weights: "DSpark, Engram tables in HBM",
+  bin: "ts serve",
+  env: dsv41FlashEnv,
+  model: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+  modelFlag: true,
+  args: [
+    "--served-model-name deepseek-v41-flash",
+    "--trust-remote-code",
+    "--language-model-only",
+    "--reasoning-parser deepseek_v41",
+    "--tool-call-parser deepseek_v41",
+    "--max-model-len 1048576",
+    "--tensor-parallel-size 4",
+    "--disable-kvstore",
+    "--retraction-snapshot-ratio 0",
+    "--gpu-memory-utilization 0.93",
+    ...decodeGraphs(16, upTo(16)),
+    "--chunked-prefill-size 32768",
+    "--enable-mixed-batch",
+    "--prefill-decode-interval 8",
+    "--speculative-algorithm DSPARK",
+    ...dsv41FlashDspark(7),
+    "--sampling-backend greedy",
+    "--stream-interval 20"
+  ],
+  options: [
+    {
+      id: "sampling",
+      label: "Sampling parameters",
+      help: "Samples with each request's temperature, top_p, and top_k instead of greedily.",
+      default: "off",
+      on: { set: ["--sampling-backend flashinfer"] }
+    }
+  ],
+  verify: readiness
+};
+
 const dsv41FlashPdGateway = (prefillEngines: number) =>
   pdGateway(dsv41FlashModel, prefillEngines, 1, [
     "--reasoning-parser deepseek_v41",
@@ -1474,6 +1516,7 @@ export const recipes: Recipe[] = [
       },
       dsv41FlashAgg,
       dsv41FlashPd,
+      dsv41FlashVeraRubin,
       dsv41FlashMi355x
     ]
   },
@@ -1561,6 +1604,91 @@ export const recipes: Recipe[] = [
       },
       glm53FlashAmd("amd", "Quark MXFP4", "amd/GLM-5.3-Flash-Quark-MXFP4", false),
       glm53FlashAmd("amd-fp8", "Base checkpoint (FP8)", "zai-org/GLM-5.3-Flash", true)
+    ]
+  },
+  {
+    id: "glm-5-4",
+    family: "GLM",
+    name: "GLM-5.4",
+    page: "glm-5-4",
+    variants: [
+      {
+        id: "b300",
+        platforms: ["gb300"],
+        topology: "4 GPUs",
+        weights: "MXFP8",
+        bin: "ts serve",
+        model: "zai-org/GLM-5.4",
+        args: [
+          "--data-parallel-size 4",
+          "--ep-size 4",
+          "--dist-init-addr 127.0.0.1:29500",
+          "--moe-backend mega_moe",
+          "--kv-cache-dtype bfloat16",
+          "--max-model-len 65536",
+          "--max-num-seqs 32",
+          "--gpu-memory-utilization 0.88",
+          "--speculative-algorithm MTP",
+          "--speculative-eagle-topk 1",
+          "--speculative-num-steps 3",
+          "--speculative-num-draft-tokens 4"
+        ],
+        verify: readiness
+      },
+      {
+        id: "amd",
+        platforms: ["mi355x"],
+        topology: "8 GPUs",
+        weights: "MXFP8",
+        bin: "ts serve",
+        env: ["HSA_NO_SCRATCH_RECLAIM=1"],
+        model: "zai-org/GLM-5.4",
+        args: [
+          "--trust-remote-code",
+          "--tensor-parallel-size 8",
+          "--ep-size 1",
+          "--decode-monokernel",
+          "--max-model-len 65536",
+          "--max-num-seqs 32",
+          "--chunked-prefill-size 8192",
+          "--max-prefill-tokens 8192",
+          "--gpu-memory-utilization 0.92",
+          "--disable-prefix-caching",
+          "--disable-kvstore",
+          "--enable-startup-requests",
+          "--sampling-backend triton",
+          "--speculative-algorithm MTP",
+          "--speculative-eagle-topk 1",
+          "--speculative-num-steps 3",
+          "--speculative-num-draft-tokens 4"
+        ],
+        options: [
+          {
+            id: "kv",
+            label: "KV cache",
+            default: "standard",
+            choices: [
+              { id: "standard", label: "Standard" },
+              {
+                id: "sharded",
+                label: "Sharded: 16 or more clients with long shared histories",
+                remove: ["--decode-monokernel", "--disable-prefix-caching"],
+                set: [
+                  "--kv-parallel-size 8",
+                  "--decode-context-parallel-size 8",
+                  "--max-model-len 1048576",
+                  "--enable-prefix-caching",
+                  "--max-num-seqs 32",
+                  "--cudagraph-capture-sizes 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32",
+                  "--prefill-decode-interval 24",
+                  "--prefill-decode-min-interval 8"
+                ]
+              }
+            ]
+          }
+        ],
+        verify: readiness
+      }
     ]
   },
   {

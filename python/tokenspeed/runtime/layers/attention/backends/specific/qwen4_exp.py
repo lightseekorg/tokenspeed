@@ -60,6 +60,9 @@ def qwen4_exp_backend(attn_backend: AttentionBackend) -> Qwen4ExpBackend:
 class Qwen4ExpBackend(AttentionBackend):
     """Broadcast cache lifecycle calls; model layers retain their compute order."""
 
+    # QSA and PLE side state still require a uniform verify window.
+    supports_packed_verify = False
+
     def __init__(
         self,
         config: AttnConfig,

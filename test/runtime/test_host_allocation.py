@@ -22,6 +22,7 @@
 
 import ctypes
 import ctypes.util
+import errno
 import gc
 import json
 import logging
@@ -35,6 +36,7 @@ import psutil
 import pytest
 import torch
 
+from tokenspeed.runtime.cache import host_allocation
 from tokenspeed.runtime.cache.host_allocation import (
     _mapping_huge_page_bytes,
     allocate_host_buffer,
@@ -245,6 +247,73 @@ def test_collapse_backs_the_aligned_interior_with_huge_pages():
     assert torch.all(buffer == 3).item()
     del buffer
     mapping.close()
+
+
+class _FakeLibc:
+    """A libc whose ``madvise`` fails with each errno in turn, then succeeds."""
+
+    def __init__(self, errors):
+        self.errors = list(errors)
+        self.calls = 0
+
+    def madvise(self, *_args):
+        self.calls += 1
+        if not self.errors:
+            return 0
+        ctypes.set_errno(self.errors.pop(0))
+        return -1
+
+
+def _collapse_with_errors(monkeypatch, tmp_path, errors, huge=1 << 30) -> _FakeLibc:
+    osrelease = tmp_path / "osrelease"
+    osrelease.write_text("6.8.0-84-generic\n")
+    monkeypatch.setattr(launcher, "KERNEL_OSRELEASE", str(osrelease))
+    monkeypatch.setattr(host_allocation, "_COLLAPSE_RETRY_SECONDS", 0)
+    monkeypatch.setattr(
+        host_allocation, "_mapping_huge_page_bytes", lambda _address: (4 << 30, huge)
+    )
+    libc = _FakeLibc(errors)
+    monkeypatch.setattr(host_allocation.ctypes, "CDLL", lambda *_a, **_k: libc)
+    collapse_to_huge_pages(
+        torch.empty(8 << 20, dtype=torch.uint8), purpose="test buffer"
+    )
+    return libc
+
+
+@pytest.mark.parametrize("error", [errno.EAGAIN, errno.ENOMEM, errno.EINVAL])
+def test_collapse_retries_a_transient_error(monkeypatch, tmp_path, caplog, error):
+    with caplog.at_level(
+        logging.INFO, logger="tokenspeed.runtime.cache.host_allocation"
+    ):
+        libc = _collapse_with_errors(monkeypatch, tmp_path, [error, error])
+    assert libc.calls == 3
+    assert "after 3 MADV_COLLAPSE calls" in caplog.text
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+@pytest.mark.parametrize("error", [errno.EAGAIN, errno.ENOMEM, errno.EINVAL])
+def test_collapse_warns_when_the_retries_run_out(monkeypatch, tmp_path, caplog, error):
+    attempts = host_allocation._COLLAPSE_ATTEMPTS
+    with caplog.at_level(
+        logging.WARNING, logger="tokenspeed.runtime.cache.host_allocation"
+    ):
+        libc = _collapse_with_errors(monkeypatch, tmp_path, [error] * attempts)
+    assert libc.calls == attempts
+    assert "1.0 of 4.0 GiB in huge pages" in caplog.text
+    assert os.strerror(error) in caplog.text
+
+
+def test_collapse_raises_when_einval_leaves_no_huge_page(monkeypatch, tmp_path):
+    attempts = host_allocation._COLLAPSE_ATTEMPTS
+    with pytest.raises(OSError, match="MADV_COLLAPSE of test buffer failed") as raised:
+        _collapse_with_errors(monkeypatch, tmp_path, [errno.EINVAL] * attempts, huge=0)
+    assert raised.value.errno == errno.EINVAL
+
+
+def test_collapse_raises_any_other_error(monkeypatch, tmp_path):
+    with pytest.raises(OSError, match="MADV_COLLAPSE of test buffer failed") as raised:
+        _collapse_with_errors(monkeypatch, tmp_path, [errno.EPERM])
+    assert raised.value.errno == errno.EPERM
 
 
 def test_collapse_warns_on_a_kernel_without_madv_collapse(
@@ -769,6 +838,20 @@ def test_numa_memory_guard_rejects_over_budget_before_prefault(
             prefault=True,
         )
     assert not memset_called
+
+
+def test_embedding_l2_requires_binding_to_the_reported_node(
+    cuda_registration, monkeypatch
+):
+    from tokenspeed_kernel import host_memory
+
+    from tokenspeed.runtime.cache import host_allocation
+    from tokenspeed.runtime.cache.l2.embedding import HostEmbeddingStorage
+
+    monkeypatch.setattr(host_memory, "host_numa_node", lambda device_index: 0)
+    monkeypatch.setattr(host_allocation, "_load_libnuma", lambda: None)
+    with pytest.raises(OSError, match="NUMA node 0"):
+        HostEmbeddingStorage(2 << 20, torch.device("cuda:0"))
 
 
 def test_host_cache_wake_rechecks_cgroup_without_numa(cuda_registration, monkeypatch):

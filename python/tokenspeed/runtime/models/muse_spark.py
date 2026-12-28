@@ -138,7 +138,7 @@ from tokenspeed.runtime.models.base import (
     BaseTransformerModel,
     RoutedExpertShape,
 )
-from tokenspeed.runtime.models.base.transformer_model import notify_target_capture
+from tokenspeed.runtime.models.base.aux_capture import notify_target_capture
 from tokenspeed.runtime.models.muse_spark_audio import MuseSparkAudioTower
 from tokenspeed.runtime.models.muse_spark_monokernel import (
     MAX_ROWS as MONOKERNEL_MAX_ROWS,
@@ -2540,6 +2540,7 @@ class MuseSparkMoE(nn.Module):
                 self.experts_per_rank,
                 prepared.routing,
                 pdl_enabled(),
+                bias_space="score",
             )
         return moe_topk(
             router_logits=router_logits,
@@ -2556,6 +2557,7 @@ class MuseSparkMoE(nn.Module):
             topk_weights_dtype=torch.float32,
             override=None,
             solution=None,
+            bias_space="score",
         )
 
     def forward(

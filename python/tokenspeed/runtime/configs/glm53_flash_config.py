@@ -154,6 +154,7 @@ class Glm53FlashTextConfig(PretrainedConfig):
         scoring_func: str = "sigmoid",
         topk_method: str = "noaux_tc",
         first_k_dense_replace: int = 3,
+        decode_monokernel: bool = False,
         **kwargs,
     ) -> None:
         self.vocab_size = vocab_size
@@ -282,6 +283,9 @@ class Glm53FlashTextConfig(PretrainedConfig):
         self.scoring_func = scoring_func
         self.topk_method = topk_method
         self.first_k_dense_replace = first_k_dense_replace
+        # --decode-monokernel: the MoE layers run their decode FFN halves as
+        # monokernel launches (set by ModelConfig, never by the checkpoint).
+        self.decode_monokernel = bool(decode_monokernel)
         super().__init__(
             pad_token_id=pad_token_id,
             bos_token_id=bos_token_id,
@@ -294,7 +298,11 @@ class Glm53FlashTextConfig(PretrainedConfig):
         return self.layer_types[layer_id] == _LINEAR_ATTENTION_LAYER
 
     def is_dsa_layer(self, layer_id: int) -> bool:
-        return self.layer_types[layer_id] == "deepseek_sparse_attention"
+        # Newer transformers releases rewrite the first label to the second.
+        return self.layer_types[layer_id] in (
+            "deepseek_sparse_attention",
+            "indexed_attention",
+        )
 
     @property
     def layers_block_type(self) -> list[str]:

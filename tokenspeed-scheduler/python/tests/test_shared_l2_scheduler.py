@@ -814,8 +814,6 @@ def _with_peer_sharing(cfg):
         name="rank",
         incarnation=1,
         max_leases=8,
-        soft_pin_us=1000,
-        hard_pin_us=1000,
         lookup_timeout_us=1000,
         min_fetch_tokens=GRAIN,
         landing_tier=ts.PeerLandingTier.Host,

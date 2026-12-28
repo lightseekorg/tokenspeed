@@ -418,7 +418,22 @@ class YaRNScalingRotaryEmbedding(RotaryEmbedding):
         attn_factor: float = 1,
         beta_fast: int = 32,
         beta_slow: int = 1,
+        cache_position_limit: int | None = None,
+        cache_position_count: int | None = None,
     ) -> None:
+        """
+        Args:
+            cache_position_limit: Maximum number of table rows to materialize.
+                The checkpoint context still determines the YaRN frequencies.
+            cache_position_count: Exact number of rows, resolved by get_rope.
+        """
+        self.cache_position_count = (
+            cache_position_count
+            if cache_position_count is not None
+            else _effective_yarn_cache_limit(
+                max_position_embeddings, scaling_factor, cache_position_limit
+            )
+        )
         self.scaling_factor = scaling_factor
         self.extrapolation_factor = extrapolation_factor
         self.attn_factor = attn_factor
@@ -459,9 +474,10 @@ class YaRNScalingRotaryEmbedding(RotaryEmbedding):
 
     def _compute_cos_sin_cache(self) -> torch.Tensor:
         inv_freq = self._compute_inv_freq(self.scaling_factor)
-        t = torch.arange(
-            self.max_position_embeddings * self.scaling_factor, dtype=torch.float32
-        )
+        extent = self.max_position_embeddings * self.scaling_factor
+        if self.cache_position_count is not None:
+            extent = self.cache_position_count
+        t = torch.arange(extent, dtype=torch.float32)
         freqs = torch.einsum("i,j -> ij", t, inv_freq)
         cos = freqs.cos() * self.mscale
         sin = freqs.sin() * self.mscale
@@ -1139,11 +1155,14 @@ class RopeScaling:
         return scaling
 
 
-def deepseek_yarn_native_positions(rope_scaling: dict[str, Any] | None) -> int | None:
-    """Return the unpadded DeepSeek YaRN table size, if applicable."""
+_YARN_ROPE_TYPES = ("yarn", "deepseek_yarn")
+
+
+def yarn_native_positions(rope_scaling: dict[str, Any] | None) -> int | None:
+    """Return the unpadded YaRN or DeepSeek YaRN table size, if applicable."""
     if (
         rope_scaling is None
-        or RopeScaling.type_from_dict(rope_scaling) != "deepseek_yarn"
+        or RopeScaling.type_from_dict(rope_scaling) not in _YARN_ROPE_TYPES
     ):
         return None
     scaling = RopeScaling.from_dict(rope_scaling)
@@ -1261,6 +1280,7 @@ def _build_yarn(
         args.is_neox_style,
         scaling.factor,
         args.dtype,
+        cache_position_count=args.cache_position_count,
         extrapolation_factor=scaling.extrapolation_factor,
         attn_factor=scaling.attn_factor,
         beta_fast=scaling.beta_fast,
@@ -1338,15 +1358,15 @@ def get_rope(
     cache_position_limit: int | None = None,
     cache_position_count: int | None = None,
 ) -> RotaryEmbedding:
-    """Reuse a RoPE table. DeepSeek YaRN accepts a cap or an exact row count."""
+    """Reuse a RoPE table. YaRN scalings accept a cap or an exact row count."""
     scaling = None
     if cache_position_limit is not None or cache_position_count is not None:
         scaling = (
             RopeScaling.from_dict(rope_scaling) if rope_scaling is not None else None
         )
-        if scaling is None or scaling.rope_type != "deepseek_yarn":
+        if scaling is None or scaling.rope_type not in _YARN_ROPE_TYPES:
             raise ValueError(
-                "explicit RoPE cache sizing is only supported for deepseek_yarn"
+                "explicit RoPE cache sizing is only supported for yarn and deepseek_yarn"
             )
         if cache_position_count is None:
             cache_position_count = _effective_yarn_cache_limit(

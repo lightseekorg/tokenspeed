@@ -365,7 +365,9 @@ def mask_index_scores(
         "OFFSET_STRIDE",
         "VALUE_STRIDE",
         "SCORE_STRIDE",
-    ]
+    ],
+    # A tile's rows of the planned pages start at any row.
+    do_not_specialize_on_alignment=["Positions", "Lengths"],
 )
 def _gather_candidates(
     Offsets,

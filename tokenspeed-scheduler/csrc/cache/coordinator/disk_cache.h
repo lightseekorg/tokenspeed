@@ -39,6 +39,7 @@
 #include "cache/coordinator/admission_types.h"
 #include "cache/coordinator/cache_evictor.h"
 #include "cache/coordinator/cache_store.h"
+#include "cache/coordinator/gds_disk_eviction.h"
 #include "cache/coordinator/prefix_prober.h"
 #include "cache/core/cache_block_ref.h"
 #include "cache/core/cache_types.h"
@@ -49,7 +50,16 @@ namespace tokenspeed {
 class DiskCache {
 public:
     DiskCache(CacheStore& store, CacheEvictor& evictor, AdmissionHistory& history, const PrefixProber& prober)
-        : store_{store}, evictor_{evictor}, history_{history}, prober_{prober} {}
+        : store_{store}, evictor_{evictor}, history_{history}, prober_{prober} {
+        store_.Boundaries().SetDiskGdsObserver([this](const BoundaryTree::Node& node, bool state_removed) {
+            if (state_removed) {
+                gds_eviction_.OnDiskStateRemoved(node.hash);
+            } else {
+                gds_eviction_.ObserveDiskCheckpoint(node);
+            }
+        });
+    }
+    ~DiskCache() { store_.Boundaries().SetDiskGdsObserver({}); }
     DiskCache(const DiskCache&) = delete;
     DiskCache& operator=(const DiskCache&) = delete;
     DiskCache(DiskCache&&) = delete;
@@ -98,6 +108,8 @@ public:
     std::int32_t NumFreeLcmBlocks() const {
         return store_.DiskPool() == nullptr ? 0 : store_.DiskPool()->NumEmptyLcmBlocks();
     }
+    std::size_t GdsTrackedLeaves() const noexcept { return gds_eviction_.TrackedLeaves(); }
+    std::size_t GdsHeapSize() const noexcept { return gds_eviction_.HeapSize(); }
     // The keys of the prompt's prefix up to its max_tokens the Disk holds:
     // every group's page keys and the keys of each published tail the
     // prompt's own tokens reach. A prefetch's Host-suffix probe takes them as
@@ -109,6 +121,7 @@ private:
     CacheEvictor& evictor_;
     AdmissionHistory& history_;
     const PrefixProber& prober_;
+    GdsDiskEvictionIndex gds_eviction_{store_};
 };
 
 }  // namespace tokenspeed

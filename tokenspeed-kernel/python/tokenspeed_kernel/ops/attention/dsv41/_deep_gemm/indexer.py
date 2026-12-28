@@ -212,6 +212,44 @@ def _gather_index_pages(
     tl.store(F + row, word.to(tl.int32), row < N)
 
 
+@triton.jit(
+    do_not_specialize=["cache_stride_vec", "table_stride", "num_pages"],
+    do_not_specialize_on_alignment=["table_ptr"],
+)
+def _gather_index_pages_i32(
+    cache_ptr,
+    table_ptr,
+    data_ptr,
+    scales_ptr,
+    cache_stride_vec,
+    table_stride,
+    num_pages,
+    page_size: tl.constexpr,
+):
+    logical_page = tl.program_id(0).to(tl.int64)
+    physical_page = tl.load(table_ptr + logical_page * table_stride).to(tl.int64)
+    valid = (physical_page >= 0) & (physical_page < num_pages)
+    # Clamp invalid page IDs to 0 before scaling so INT64_MAX cannot overflow.
+    safe_page = tl.where(valid, physical_page, 0)
+    cache_i32 = cache_ptr.to(tl.pointer_type(tl.int32))
+    data_i32 = data_ptr.to(tl.pointer_type(tl.int32))
+    # cache_stride_vec is in 16-byte (4x int32) units, preserving 128-bit loads.
+    src_base = cache_i32 + (safe_page * cache_stride_vec) * 4
+    payload_words: tl.constexpr = page_size * 16
+    payload_offs = tl.arange(0, payload_words)
+    payload = tl.load(src_base + payload_offs, mask=valid, other=0)
+    dst_data_base = data_i32 + logical_page * payload_words
+    tl.store(dst_data_base + payload_offs, payload)
+    scale_offs = tl.arange(0, page_size)
+    scales = tl.load(
+        src_base + payload_words + scale_offs,
+        mask=valid,
+        other=0x7F7F7F7F,
+    )
+    dst_scales_base = scales_ptr + logical_page * page_size
+    tl.store(dst_scales_base + scale_offs, scales)
+
+
 def gather_index_pages(
     cache: torch.Tensor, pages: torch.Tensor, page_size: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -223,25 +261,51 @@ def gather_index_pages(
     Page zero is valid. Invalid pages yield zero payload and 127 scale bytes.
     Each call reads current cache bytes, including padded or strided pages.
     """
-    count = pages.numel() * page_size
+    num_logical_pages = pages.numel()
+    count = num_logical_pages * page_size
     data = torch.empty((count, 64), dtype=torch.uint8, device=cache.device)
     scales = torch.empty((count,), dtype=torch.int32, device=cache.device)
     if count:
-        _gather_index_pages[(triton.cdiv(count, 32),)](
-            cache,
-            pages,
-            data,
-            scales,
-            cache.stride(0),
-            pages.stride(0),
-            count,
-            cache.shape[0],
-            page_size,
-            32,
-            cache.stride(1) if cache.ndim == 3 else 68,
-            cache.stride(-1),
-            num_warps=4,
+        row_stride = cache.stride(1) if cache.ndim == 3 else 68
+        byte_stride = cache.stride(-1)
+        vector_aligned = (
+            cache.dtype == torch.uint8
+            and row_stride == 68
+            and byte_stride == 1
+            and cache.stride(0) >= 0
+            and cache.stride(0) % 16 == 0
+            and cache.data_ptr() % 16 == 0
+            and page_size > 0
+            and (page_size & (page_size - 1)) == 0
         )
+        if vector_aligned:
+            _gather_index_pages_i32[(num_logical_pages,)](
+                cache,
+                pages,
+                data,
+                scales,
+                cache.stride(0) // 16,
+                pages.stride(0),
+                cache.shape[0],
+                page_size=page_size,
+                num_warps=2,
+            )
+        else:
+            _gather_index_pages[(triton.cdiv(count, 32),)](
+                cache,
+                pages,
+                data,
+                scales,
+                cache.stride(0),
+                pages.stride(0),
+                count,
+                cache.shape[0],
+                page_size,
+                32,
+                row_stride,
+                byte_stride,
+                num_warps=4,
+            )
     return data, scales
 
 

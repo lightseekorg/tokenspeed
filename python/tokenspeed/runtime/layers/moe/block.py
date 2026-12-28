@@ -100,6 +100,7 @@ class MoEBlock(nn.Module):
         self.router_topk_fused = (
             MoEBlockFusion.ROUTER_TOPK in fusions
             and config.uses_sigmoid_bias_topk
+            and config.router_bias_space == "score"
             and config.custom_routing_function is None
             and (config.output_format or TopKOutputFormat.STANDARD)
             == TopKOutputFormat.STANDARD
@@ -144,6 +145,7 @@ class MoEBlock(nn.Module):
                 hidden_states=hidden_states,
                 gate_weight=self.gate.weight,
                 prepared_routing=prepared_routing,
+                bias_space=config.router_bias_space,
             )
         except NoKernelFoundError:
             return None

@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from functools import cache
 
+import torch
 from lib.moe.rocm.fused_moe import (
     FusedMoESolutionId,
     IsGfx950,
@@ -57,6 +58,40 @@ class MegaMoEParams:
     # [topk, hidden] rows.
     reduce_routes: bool
     stream: object = None
+
+
+_live_rows_pairs: dict[torch.device, torch.Tensor] = {}
+
+
+def MegaMoELiveRows(device):
+    """Return the int32 (live, padded) pair every launch on ``device`` reads.
+
+    Created as (1, 1) on first use and shared by every caller, so it keeps its
+    address for captured graphs. A launch routes only its first
+    ``num_tokens * live // padded`` rows; a padded graph replay writes its
+    counts before the replay and (1, 1) after it.
+
+    The first use must not be inside a CUDA graph capture: there the (1, 1)
+    fill is only recorded, so every launch outside that graph would read
+    uninitialized counts (an eager launch after the capture then dispatches
+    an arbitrary row count and faults). The workspace build creates the pair
+    eagerly; a first use under capture raises instead.
+    """
+    device = torch.device(device)
+    if device.index is None:
+        device = torch.device(device.type, torch.cuda.current_device())
+    pair = _live_rows_pairs.get(device)
+    if pair is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "MegaMoE live-row pair first requested inside a CUDA graph "
+                "capture, where its (1, 1) initialization would only run on "
+                "replay; create it before capturing (MegaMoELiveRows, which "
+                "the workspace build calls)"
+            )
+        pair = torch.ones(2, dtype=torch.int32, device=device)
+        _live_rows_pairs[device] = pair
+    return pair
 
 
 @dataclass(frozen=True)
@@ -219,11 +254,12 @@ class MegaMoESolutionAdapter:
         stage1, stage2, combine = self.Kernels(
             external_input_count == 3, *self.Stage1Tile(p.num_tokens), p.reduce_routes
         )
-        import torch
         from lib.streams import native_stream
 
         def Launch(kernel, grid):
             return kernel.warmup if compile_only else kernel[grid]
+
+        live_rows = MegaMoELiveRows(p.workspace.device)
 
         def Grid(blocks):
             # warmup() takes the grid as a keyword; a launch takes it above.
@@ -240,6 +276,7 @@ class MegaMoESolutionAdapter:
                 p.input_tokens,
                 p.input_topk_ids,
                 p.input_topk_weights,
+                live_rows,
                 stage1,
                 num_warps=stage1.kNumWarps,
                 enable_fp_fusion=False,
@@ -264,6 +301,7 @@ class MegaMoESolutionAdapter:
                 p.output_row_stride,
                 p.workspace,
                 p.rank,
+                live_rows,
                 combine,
                 num_warps=combine.kNumWarps,
                 enable_fp_fusion=False,

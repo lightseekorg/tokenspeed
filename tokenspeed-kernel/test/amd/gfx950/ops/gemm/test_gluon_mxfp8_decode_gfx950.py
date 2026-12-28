@@ -31,6 +31,7 @@ if not is_cdna4():
         allow_module_level=True,
     )
 
+from tokenspeed_kernel.ops.gemm import mm as kernel_mm  # noqa: E402
 from tokenspeed_kernel.ops.gemm import (  # noqa: E402
     mm_mxfp8_swiglu_quantize_fp8,
     prepare_grouped_mxfp8_projection,
@@ -40,12 +41,14 @@ from tokenspeed_kernel.ops.quantization import (  # noqa: E402
     quantize_fp8,
     silu_and_mul_quantize_fp8_group32,
 )
+from tokenspeed_kernel.profiling import ShapeCapture  # noqa: E402
 from tokenspeed_kernel.workspace import capture_session, zeroed_state  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode, mm  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (  # noqa: E402
     gluon_grouped_mm_mxfp8_decode_quant_num_counters_gfx950,
     gluon_mm_mxfp8_decode_gfx950,
     gluon_mm_mxfp8_decode_num_counters_gfx950,
+    gluon_mm_mxfp8_decode_partial_scratch_gfx950,
     gluon_mm_mxfp8_decode_swiglu_num_counters_gfx950,
     launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950,
     launch_gluon_mm_mxfp8_decode_gfx950,
@@ -74,10 +77,14 @@ def _reference(a, b, a_scales, b_scales) -> torch.Tensor:
     )
 
 
-def _run(a, b, a_scales, b_scales, out=None) -> torch.Tensor:
+def _run(a, b, a_scales, b_scales, out=None, b_preshuffled=None) -> torch.Tensor:
     counters = zeroed_state(
         gluon_mm_mxfp8_decode_num_counters_gfx950(
-            a.shape[0], b.shape[0], a.shape[1], fp32_scales=False, preshuffled=False
+            a.shape[0],
+            b.shape[0],
+            a.shape[1],
+            fp32_scales=False,
+            preshuffled=b_preshuffled is not None,
         ),
         dtype=torch.int32,
         device=a.device,
@@ -92,14 +99,15 @@ def _run(a, b, a_scales, b_scales, out=None) -> torch.Tensor:
         block_size=[1, 32],
         counters=counters,
         out=out,
-        B_preshuffled=None,
+        B_preshuffled=b_preshuffled,
+        allocate_partials=gluon_mm_mxfp8_decode_partial_scratch_gfx950,
     )
 
 
 @pytest.mark.parametrize(
     "m,n,k",
     [
-        # DeepSeek V4.1 TP4 decode projections across the M buckets.
+        # Wide projections across the M buckets.
         (1, 8192, 1280),
         (6, 5120, 2048),
         (24, 1152, 5120),
@@ -112,12 +120,35 @@ def _run(a, b, a_scales, b_scales, out=None) -> torch.Tensor:
         (512, 4096, 1280),
         # Ragged N and a K that is not a multiple of the K tile.
         (37, 1000, 800),
+        # K 256 stays on the decode kernel at every row count.
+        (1, 6144, 256),
+        (16, 6144, 256),
+        (64, 6144, 256),
+        (256, 6144, 256),
+        (257, 6144, 256),
+        (512, 6144, 256),
+        (513, 6144, 256),
+        (2048, 6144, 256),
+        # Short K with a K tail past 256 rows.
+        (1000, 1000, 160),
     ],
 )
 def test_matches_dequantized_reference(m: int, n: int, k: int) -> None:
     torch.manual_seed(0)
     a, b, a_scales, b_scales = _operands(m, n, k)
     actual = _run(a, b, a_scales, b_scales)
+    torch.testing.assert_close(
+        actual.float(), _reference(a, b, a_scales, b_scales), atol=_ATOL, rtol=_RTOL
+    )
+
+
+@pytest.mark.parametrize("m", [144, 288])
+def test_preshuffled_matches_dequantized_reference(m: int) -> None:
+    torch.manual_seed(0)
+    a, b, a_scales, b_scales = _operands(m, 8192, 1280)
+    actual = _run(
+        a, b, a_scales, b_scales, b_preshuffled=preshuffle_mxfp8_decode_weight(b)
+    )
     torch.testing.assert_close(
         actual.float(), _reference(a, b, a_scales, b_scales), atol=_ATOL, rtol=_RTOL
     )
@@ -193,6 +224,23 @@ def test_row_count_does_not_recompile() -> None:
             )
 
 
+def test_short_k_rows_past_256_do_not_recompile() -> None:
+    torch.manual_seed(0)
+    n, k = 6144, 256
+    a, b, a_scales, b_scales = _operands(2048, n, k)
+    expected = _reference(a, b, a_scales, b_scales)
+
+    def run(rows: int) -> torch.Tensor:
+        return _run(a[:rows], b, a_scales[:rows], b_scales)
+
+    run(257)
+    with assert_no_triton_compile(gluon_mm_mxfp8_decode_gfx950):
+        for rows in (300, 512, 513, 1000, 2047, 2048):
+            torch.testing.assert_close(
+                run(rows).float(), expected[:rows], atol=_ATOL, rtol=_RTOL
+            )
+
+
 def test_hip_graph_replay_keeps_counters_zeroed() -> None:
     # A captured split-K launch gets counters zeroed outside the graph; every
     # replay leaves them zeroed for the next.
@@ -259,7 +307,18 @@ def test_swiglu_epilogue_is_the_tile_gemm_then_silu_and_mul_quantize(
         device=a.device,
     )
     gate_up = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
-    decode._launch(a, b, a_scales, b_scales, gate_up, config, counters, None, None)
+    decode._launch(
+        a,
+        b,
+        a_scales,
+        b_scales,
+        gate_up,
+        config,
+        counters,
+        None,
+        None,
+        gluon_mm_mxfp8_decode_partial_scratch_gfx950,
+    )
     want_codes, want_scales = silu_and_mul_quantize_fp8_group32(gate_up, limit)
     assert torch.equal(codes.view(torch.uint8), want_codes.view(torch.uint8))
     assert torch.equal(scales, want_scales)
@@ -434,3 +493,112 @@ def test_grouped_weight_prepare_keeps_only_exact_fp8_weights() -> None:
     perturbed = weight.clone()
     perturbed[1, 7, 11] = 0.3
     assert prepare_grouped_mxfp8_projection(perturbed) is None
+
+
+def test_writes_output_beyond_uint32_byte_offsets() -> None:
+    m, n, k = 4098, 16, 256
+    row_stride = 2**19
+    backing = torch.empty(
+        ((m - 1) * row_stride + n,), device="cuda", dtype=torch.bfloat16
+    )
+    out = backing.as_strided((m, n), (row_stride, 1))
+    assert (m - 1) * row_stride * out.element_size() > 2**32
+
+    a = torch.zeros((m, k), device="cuda")
+    a[0, 0], a[-1, 0] = -7, 3
+    a = a.to(torch.float8_e4m3fn)
+    b = torch.ones((n, k), device="cuda").to(torch.float8_e4m3fn)
+    a_scales = torch.full((m, k // 32), 127, device="cuda", dtype=torch.uint8)
+    b_scales = torch.full((n, k // 32), 127, device="cuda", dtype=torch.uint8)
+    out[0].fill_(-7)
+    out[-1].fill_(-1)
+    assert _run(a, b, a_scales, b_scales, out=out) is out
+    assert out[0].eq(-7).all()
+    assert out[-1].eq(3).all()
+
+
+@pytest.mark.parametrize(
+    "m,n,offset,row_padding,out_row_stride,kernel",
+    [
+        (2048, 1024, 1, 0, None, "triton_mm_fp8_blockscale"),
+        (2048, 1024, 0, 1, None, "torch_mm_fp8_blockscale"),
+        (4098, 16, 1, 0, 2**19, "triton_mm_fp8_blockscale"),
+    ],
+)
+def test_mm_skips_decode_with_unaligned_value_rows(
+    m, n, offset, row_padding, out_row_stride, kernel
+):
+    k = 256
+    generator = torch.Generator(device="cuda").manual_seed(56)
+    b = torch.randint(-4, 5, (n, k), device="cuda", generator=generator).to(
+        torch.float8_e4m3fn
+    )
+    a_scales = torch.full((m, k // 32), 127, device="cuda", dtype=torch.uint8)
+    b_scales = torch.full((n, k // 32), 127, device="cuda", dtype=torch.uint8)
+    storage = torch.empty(m * (k + row_padding) + offset, device="cuda", dtype=b.dtype)
+    a = storage[offset:].view(m, k + row_padding)[:, :k]
+    a.copy_(
+        torch.randint(-4, 5, (m, k), device=a.device, generator=generator).to(a.dtype)
+    )
+    out = None
+    if out_row_stride is not None:
+        backing = torch.empty(
+            (m - 1) * out_row_stride + n, device="cuda", dtype=torch.bfloat16
+        )
+        out = backing.as_strided((m, n), (out_row_stride, 1))
+        backing[n] = -7
+        out[-1].fill_(-1)
+    ShapeCapture.reset()
+    capture = ShapeCapture.get()
+    capture.enabled = True
+    try:
+        output = kernel_mm(
+            a,
+            b,
+            A_scales=a_scales,
+            B_scales=b_scales,
+            block_size=[1, 32],
+            out_dtype=torch.bfloat16,
+            out=out,
+            quant="mxfp8",
+        )
+    finally:
+        capture.enabled = False
+    assert capture._records[-1].kernel_name == kernel
+    assert output.equal(_reference(a, b, a_scales, b_scales).bfloat16())
+    if out is not None:
+        assert output is out
+        assert backing[n].item() == -7
+
+
+@pytest.mark.parametrize("m", [4, 2048])
+def test_mm_applies_alpha_with_unaligned_value_rows(m):
+    n, k = 1024, 256
+    storage = torch.ones(m * k + 1, device="cuda").to(torch.float8_e4m3fn)
+    a = storage[1:].view(m, k)
+    b = torch.ones((n, k), device="cuda").to(a.dtype)
+    a_scales = torch.full((m, k // 32), 127, device="cuda", dtype=torch.uint8)
+    b_scales = torch.full((n, k // 32), 127, device="cuda", dtype=torch.uint8)
+    alpha = torch.tensor(0.5, device="cuda")
+    ShapeCapture.reset()
+    capture = ShapeCapture.get()
+    capture.enabled = True
+    try:
+        output = kernel_mm(
+            a,
+            b,
+            A_scales=a_scales,
+            B_scales=b_scales,
+            alpha=alpha,
+            block_size=[1, 32],
+            out_dtype=torch.bfloat16,
+            quant="mxfp8",
+        )
+    finally:
+        capture.enabled = False
+    expected = torch_mm_fp8_blockscale(
+        a, b, a_scales, b_scales, torch.bfloat16, alpha=alpha, block_size=[1, 32]
+    )
+    assert capture._records[-1].kernel_name == "torch_mm_fp8_blockscale"
+    assert expected.eq(128).all()
+    assert output.equal(expected)

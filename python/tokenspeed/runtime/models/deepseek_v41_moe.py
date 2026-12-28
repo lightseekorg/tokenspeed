@@ -24,6 +24,7 @@ import functools
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.communication import DeferredExpertRows
@@ -39,7 +40,6 @@ from tokenspeed_kernel.ops.moe.cuda import moe_finalize_fuse_shared
 from tokenspeed_kernel.ops.quantization import quantize_fp8
 from tokenspeed_kernel.platform import pdl_enabled
 from torch import nn
-from transformers import PretrainedConfig
 
 from tokenspeed.runtime.distributed import Mapping
 from tokenspeed.runtime.distributed.comm_manager import CommManager
@@ -67,6 +67,10 @@ from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.cuda_stream import StreamFork, graph_branches_overlap
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.nvtx import nvtx_range
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
+
 
 logger = logging.getLogger(__name__)
 
@@ -186,6 +190,8 @@ class DeepseekV4TopK(TopK):
             renormalize=renormalize,
             correction_bias=correction_bias,
             routed_scaling_factor=routed_scaling_factor,
+            # The correction bias is added to the sqrt-softplus scores.
+            router_bias_space="score",
         )
         self.hash_routing = hash_routing
         self.weights_dtype = weights_dtype
@@ -744,9 +750,13 @@ class DeepseekV4MoE(nn.Module):
         """
         if staging is not None and not self.shared_expert_fused:
             raise ValueError("Pre-staged MegaMoE inputs require a fused shared expert")
+        # Padded CUDA-graph replays must stage routing through the kernel so
+        # filler rows are masked via mega_moe_live_requests.
+        capturing = hidden_states.is_cuda and torch.cuda.is_current_stream_capturing()
         routing_out = (
             staging.routing_out
             if staging is not None
+            and not capturing
             and self.eplb_routing is None
             and self.static_dispatch is None
             else None

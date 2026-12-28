@@ -327,6 +327,10 @@ def test_kvp_decode_candidates_refuse_more_requests_than_the_scorer_holds():
 @pytest.mark.parametrize("logits_dtype", [torch.float32, torch.bfloat16])
 def test_sharded_decode_uses_each_rows_local_length(group, fmt, logits_dtype):
     """Verify compact page boundaries, including a rank missing the final page."""
+    if fmt == "mxfp4" and (
+        platform.current_platform().arch_version > platform.ArchVersion(10, 3)
+    ):
+        pytest.skip("DeepGEMM MXFP4 is registered only through SM103")
     # Rank zero owns page 256 but not 257. Some windows end just after that
     # boundary, so multiple rows see the same local end. The first atom of an
     # eight-row MXFP4 window must not subtract four from a flat local length.

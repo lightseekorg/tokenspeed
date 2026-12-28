@@ -143,7 +143,6 @@ impl Prompt {
             tokens: self.tokens.clone(),
             max_tokens: self.max_tokens,
             pages: Vec::new(),
-            demote: false,
             num_tokens: 0,
             checkpoint: Vec::new(),
             request_id: String::new(),

@@ -1118,6 +1118,183 @@ def test_the_row_junction_takes_every_windowed_partial(monkeypatch):
     assert not K3AttnComm.row_junction.calls
 
 
+def _recording_owned_junction(rank):
+    """An AttnResJunction with the real ``serves`` and split that records its owned-row launches."""
+    from tokenspeed_kernel.thirdparty.cuda.attn_res import AttnResJunction
+    from tokenspeed_kernel.thirdparty.flashinfer.plain_all_reduce import (
+        PLAIN_ALL_REDUCE_MIN_BYTES,
+    )
+
+    class RecordingOwnedJunction(AttnResJunction):
+        def __init__(self):
+            self.hidden_size, self.max_rows, self.rank = 7168, 1024, rank
+            self.min_rows = -(-PLAIN_ALL_REDUCE_MIN_BYTES // (2 * 7168))
+            self.residual = torch.empty((128, 7168), dtype=torch.bfloat16)
+            self.calls = []
+
+        def mix_owned(self, *args):
+            self.calls.append(args)
+            return "hidden"
+
+    return RecordingOwnedJunction()
+
+
+@pytest.mark.parametrize(
+    "case", ["full", "sharded", "no_prefix", "block_write", "eps", "sources"]
+)
+def test_the_owned_row_junction_keeps_this_rank_rows(monkeypatch, case):
+    """The residual the owned-row junction updates is this rank's rows of the right tensor."""
+    from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm
+
+    rows, rank = 1023, 7
+    junction = _recording_owned_junction(rank)
+    monkeypatch.setattr(K3AttnComm, "attnres_junction", junction)
+    partial = torch.empty((rows, 7168), dtype=torch.bfloat16)
+    blocks = torch.empty((12, rows, 7168), dtype=torch.bfloat16)
+    full = torch.empty_like(partial)
+    prefix = {
+        "full": full,
+        "sharded": full[896:].clone(),
+        "no_prefix": None,
+        "block_write": None,
+        "eps": full,
+        "sources": full,
+    }[case]
+    weights = (Mock(), Mock(), Mock())
+    mixed = K3AttnComm.mix_owned_rows(
+        partial,
+        1,
+        prefix,
+        blocks,
+        12 if case == "sources" else 3,
+        weights,
+        eps=1e-6,
+        out_norm_eps=1e-5 if case == "eps" else 1e-6,
+        block_write_idx=4 if case == "block_write" else -1,
+        residual_is_sharded=case == "sharded",
+        scatter_columns=case == "full",
+    )
+    if case in ("eps", "sources"):
+        assert mixed is None and not junction.calls
+        return
+    args = junction.calls[0]
+    residual = args[2]
+    assert mixed == (residual, "hidden")
+    assert residual.shape == (127, 7168)
+    assert args[0] is partial and args[1] == 1 and args[3] is (prefix is not None)
+    assert args[4] is blocks and args[5] == 3
+    assert args[6:9] == weights and args[9] == 1e-6
+    assert args[10] is (case == "full")
+    if case == "full":
+        assert residual.data_ptr() == full[896].data_ptr()
+    elif case == "sharded":
+        assert residual is prefix
+    elif case == "no_prefix":
+        assert residual.data_ptr() == junction.residual.data_ptr()
+    elif case == "block_write":
+        assert residual.data_ptr() == blocks[4, 896].data_ptr()
+
+
+@pytest.mark.parametrize(
+    "rows, owned",
+    [(511, False), (512, True), (1024, True), (2048, True), (2049, False)],
+)
+def test_the_owned_row_junctions_serve_decode_widths(monkeypatch, rows, owned):
+    """From the measured threshold through the mailbox junction's rows; the row junction past them."""
+    from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm
+
+    monkeypatch.setattr(K3AttnComm, "attnres_junction", SimpleNamespace(max_rows=2048))
+    assert K3AttnComm.owns_rows(rows) is owned
+    monkeypatch.setattr(K3AttnComm, "attnres_junction", SimpleNamespace(max_rows=768))
+    assert K3AttnComm.owns_rows(rows) is (owned and rows <= 768)
+    monkeypatch.setattr(K3AttnComm, "attnres_junction", None)
+    assert not K3AttnComm.owns_rows(rows)
+
+
+def test_owned_rows_gather_on_alternating_parities(monkeypatch):
+    """Consecutive gathers of owned rows alternate their Lamport rows; other widths take the row junction's."""
+    from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm
+
+    calls = []
+
+    def gather(owned, rows, parity):
+        calls.append((owned, rows, parity))
+        return "gathered"
+
+    monkeypatch.setattr(
+        K3AttnComm,
+        "attnres_junction",
+        SimpleNamespace(max_rows=1024, gather_owned=gather),
+    )
+    monkeypatch.setattr(K3AttnComm, "owned_gather_parity", 0)
+    owned = torch.empty((64, 7168), dtype=torch.bfloat16)
+    assert [K3AttnComm.gather_rows(owned, 512, "tp") for _ in range(3)] == [
+        "gathered"
+    ] * 3
+    assert [parity for *_, parity in calls] == [0, 1, 0]
+    assert all(rows == 512 and o is owned for o, rows, _ in calls)
+    row = Mock(gather=Mock(return_value=torch.zeros(2)))
+    monkeypatch.setattr(K3AttnComm, "row_junction", row)
+    K3AttnComm.gather_rows(owned, 2047, "tp")
+    row.gather.assert_called_once_with(owned, 2047)
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize("rows", [511, 512])
+def test_mix_for_moe_keeps_owned_rows_in_the_decode_junction(monkeypatch, rows):
+    """At owned-row widths the attention junction scatters the residual's columns; below, the row junction is asked."""
+    from tokenspeed.runtime.models.kimi_k3_comm import K3AttnComm
+
+    monkeypatch.setattr(K3AttnComm, "attnres_junction", SimpleNamespace(max_rows=1024))
+    owned_mix = Mock(return_value="owned")
+    row_mix = Mock(return_value=None)
+    monkeypatch.setattr(K3AttnComm, "mix_owned_rows", owned_mix)
+    monkeypatch.setattr(K3AttnComm, "mix_rows", row_mix)
+    monkeypatch.setattr(
+        "tokenspeed.runtime.models.kimi_k3_comm.current_platform",
+        lambda: SimpleNamespace(is_cdna4=False),
+    )
+    comm = object.__new__(K3AttnComm)
+    partial = torch.empty((rows, 7168), dtype=torch.bfloat16)
+    prefix, blocks = object(), object()
+    weights = (object(), object(), object())
+    mixed = comm.mix_for_moe(
+        partial,
+        prefix,
+        blocks,
+        weights[0],
+        weights[1],
+        eps=1e-6,
+        out_norm_weight=weights[2],
+        out_norm_eps=1e-6,
+        num_valid_blocks=3,
+        residual_is_sharded=True,
+        published=None,
+        window_round=None,
+        defer_gather=False,
+    )
+    if rows == 512:
+        assert mixed == "owned"
+        owned_mix.assert_called_once_with(
+            partial,
+            0,
+            prefix,
+            blocks,
+            3,
+            weights,
+            eps=1e-6,
+            out_norm_eps=1e-6,
+            block_write_idx=-1,
+            residual_is_sharded=True,
+            scatter_columns=True,
+        )
+        row_mix.assert_not_called()
+    else:
+        assert mixed is None
+        owned_mix.assert_not_called()
+        row_mix.assert_called_once()
+
+
 @pytest.mark.parametrize(
     "staged, attn_tp, moe_tp, moe_ep, prepared",
     [

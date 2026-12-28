@@ -22,6 +22,7 @@
 
 import os
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -40,6 +41,7 @@ from tokenspeed.runtime.layers.moe.topk import TopK
 from tokenspeed.runtime.layers.quantization.fp8 import Fp8Config
 from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
 from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
+from tokenspeed.runtime.models import deepseek_v3
 from tokenspeed.runtime.models.deepseek_v3 import DeepseekV3MLP, DeepseekV3MoE
 from tokenspeed.runtime.models.glm53_flash import Glm53FlashMoE
 
@@ -90,7 +92,10 @@ def _block(fusions, alt_stream) -> MoEBlock:
             prefix="model.layers.0.mlp.shared_experts",
         )
     topk = TopK(
-        top_k=_TOP_K, renormalize=True, output_format=experts.topk_output_format
+        top_k=_TOP_K,
+        renormalize=True,
+        output_format=experts.topk_output_format,
+        router_bias_space="score",
     )
     gate.weight.data.copy_(randn(_EXPERTS, _HIDDEN))
     for e in range(_EXPERTS):
@@ -135,6 +140,7 @@ def _sigmoid_routed_block(fusions) -> MoEBlock:
         correction_bias=bias,
         routed_scaling_factor=2.5,
         output_format=experts.topk_output_format,
+        router_bias_space="score",
     )
     experts.process_weights_after_loading(experts)
     return MoEBlock(gate, topk, experts, None, None, fusions)
@@ -407,6 +413,7 @@ def _glm_moe(tp_size: int) -> DeepseekV3MoE:
             _quark_mxfp4_config(),
             layer_index=3,
             prefix="model.layers.3.mlp",
+            float32_router_logits=False,
         )
     _load_random_weights(block)
     return block
@@ -507,6 +514,32 @@ def test_glm_flash_routes_mtp_batches_through_the_fused_router(tp_size: int) -> 
         # The experts read the launch's quantized tokens and expert grouping
         # instead of running their prep launch, bit for bit.
         assert torch.equal(experts(prepared), experts(None)), tokens
+
+
+def test_glm_flash_gate_keeps_bf16_logits(monkeypatch) -> None:
+    """The config declares a float32 router, but the fused router and the
+    decode monokernel of this model use BF16 logits, so the gate does too."""
+    config = Glm53FlashTextConfig()
+    assert config.moe_router_dtype == "float32"
+    with set_default_torch_dtype(torch.bfloat16), torch.device("meta"):
+        gate = Glm53FlashMoE(
+            config,
+            _tp_mapping(8),
+            _quark_mxfp4_config(),
+            layer_index=3,
+            prefix="model.layers.3.mlp",
+        ).gate
+    assert not gate.float32_logits
+    calls = []
+    monkeypatch.setattr(
+        deepseek_v3, "mm", lambda a, b, **options: calls.append(options) or a @ b.T
+    )
+    monkeypatch.setattr(deepseek_v3, "_platform", SimpleNamespace(is_amd=True))
+    gate.use_dsv3_router_gemm = False
+    gate.weight = nn.Parameter(torch.randn(4, 8).to(torch.bfloat16))
+    logits = gate(torch.randn(3, 8).to(torch.bfloat16))
+    assert logits.dtype == torch.bfloat16
+    assert calls == [{}]
 
 
 def _glm_flash_moe_and_reference(tp_size: int, quant) -> tuple[Glm53FlashMoE, MoEBlock]:

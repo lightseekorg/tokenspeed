@@ -55,6 +55,7 @@ def _sigmoid_topk(
         logical_to_physical_map=logical_to_physical_map,
         topk_weights_dtype=weights_dtype,
         num_token_non_padded=num_token_non_padded,
+        bias_space="score",
     )
 
 
@@ -71,6 +72,7 @@ def test_minimax_adapter_matches_torch(tokens, experts, topk, normalize):
         topk=topk,
         routed_scaling_factor=2.5,
         normalize_topk_weights=normalize,
+        bias_space="score",
     )
     ref_w, ref_i = torch_sigmoid_bias_topk(**kwargs)
     got_w, got_i = triton_minimax_sigmoid_bias_topk(**kwargs)
@@ -94,6 +96,7 @@ def test_entry_point_selects_fused_kernel():
         topk=16,
         routed_scaling_factor=1.0,
         normalize_topk_weights=True,
+        bias_space="score",
     )
     got_w, got_i = _sigmoid_topk(
         logits, bias, 16, routed_scaling_factor=1.0, normalize_topk_weights=True
@@ -234,6 +237,7 @@ def test_bounded_rows_select_only_a_kernel_that_applies_the_bound():
         topk=16,
         routed_scaling_factor=1.0,
         normalize_topk_weights=True,
+        bias_space="score",
     )
     assert torch.equal(got_i[:2304], ref_i[:2304])
     assert torch.equal(got_w[:2304], ref_w[:2304])

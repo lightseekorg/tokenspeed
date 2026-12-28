@@ -1,0 +1,108 @@
+// Copyright (c) 2026 LightSeek Foundation
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+//! Python ownership of one encoder prompt.
+
+use bytes::Bytes;
+use pyo3::{create_exception, prelude::*, pybacked::PyBackedBytes};
+use ts_client::InputError;
+
+use super::{engine_error, EngineError};
+
+create_exception!(
+    tokenspeed_engine._native,
+    EncoderOverloaded,
+    EngineError,
+    "Other inputs occupy the encoder window."
+);
+create_exception!(
+    tokenspeed_engine._native,
+    EncoderInputTooLarge,
+    EngineError,
+    "The prompt exceeds an empty input window."
+);
+
+pub(super) fn input_error(error: InputError) -> PyErr {
+    match error {
+        InputError::Overloaded => EncoderOverloaded::new_err(error.to_string()),
+        InputError::InputTooLarge => EncoderInputTooLarge::new_err(error.to_string()),
+        InputError::Client(_) => engine_error(error),
+    }
+}
+
+#[pyclass(module = "tokenspeed_engine._native")]
+pub(super) struct InputReservation(Option<ts_client::InputReservation>);
+
+impl InputReservation {
+    pub(super) fn new(reservation: ts_client::InputReservation) -> Self {
+        Self(Some(reservation))
+    }
+}
+
+#[pymethods]
+impl InputReservation {
+    /// Give an unused reservation back, including on a preparation error.
+    fn close(&mut self) {
+        self.0.take();
+    }
+
+    /// Start all writes after validating the whole prompt. The send task
+    /// borrows immutable bytes until the transport has finished with them.
+    fn submit(&mut self, items: Vec<Vec<PyBackedBytes>>) -> PyResult<EncodeSubmission> {
+        let reservation = self
+            .0
+            .take()
+            .ok_or_else(|| engine_error("encoder reservation already consumed"))?;
+        let frames = items
+            .into_iter()
+            .map(|frames| frames.into_iter().map(Bytes::from_owner).collect())
+            .collect();
+        reservation
+            .submit_frames(frames)
+            .map(|s| EncodeSubmission(Some(s)))
+            .map_err(input_error)
+    }
+}
+
+#[pyclass(module = "tokenspeed_engine._native")]
+pub(super) struct EncodeSubmission(Option<ts_client::EncodeSubmission>);
+
+#[pymethods]
+impl EncodeSubmission {
+    /// Await the socket writes once, independently of prefill registration.
+    fn wait_sent<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let sent = self
+            .0
+            .as_mut()
+            .ok_or_else(|| engine_error("encoder inputs withdrawn"))?
+            .wait_sent();
+        pyo3_async_runtimes::tokio::future_into_py(
+            py,
+            async move { sent.await.map_err(engine_error) },
+        )
+    }
+
+    /// Cancel outstanding inputs if the prompt failed before all embeddings arrived.
+    fn withdraw(&mut self) {
+        if let Some(submission) = self.0.take() {
+            submission.withdraw();
+        }
+    }
+}

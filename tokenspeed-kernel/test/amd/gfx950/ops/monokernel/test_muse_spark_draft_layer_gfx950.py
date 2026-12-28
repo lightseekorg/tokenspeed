@@ -23,7 +23,6 @@
 from __future__ import annotations
 
 import contextlib
-import socket
 from datetime import timedelta
 
 import dflash2_draft_reference as ref
@@ -32,7 +31,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from tokenspeed_kernel.benchmark import muse_spark_monokernel_gluon as gluon_inputs
-from utils import assert_no_triton_compile, is_cdna4
+from utils import assert_no_triton_compile, file_rendezvous, is_cdna4
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
@@ -105,7 +104,7 @@ def _gather(t: torch.Tensor, present) -> list[torch.Tensor]:
     return whole
 
 
-def _worker(me: int, port: int, prefix: int, present) -> None:
+def _worker(me: int, init_method: str, prefix: int, present) -> None:
     """``present``: None for the whole TP8 group, one process a rank; or the
     two rank programs that run (process ``me`` runs ``present[me]``) in a
     zero-shard model (:func:`_inputs`) whose other ranks' puts (exactly
@@ -114,7 +113,7 @@ def _worker(me: int, port: int, prefix: int, present) -> None:
     torch.cuda.set_device(me)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=me,
         world_size=WORLD if present is None else len(present),
         timeout=timedelta(seconds=300),
@@ -281,10 +280,8 @@ def test_draft_layer_in_one_launch_hands_the_attention_partial_to_the_mlp(
 ):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_worker, args=(port, prefix, None), nprocs=WORLD, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(_worker, args=(init_method, prefix, None), nprocs=WORLD, join=True)
 
 
 @pytest.mark.parametrize("present", standins.PAIRS, ids=standins.PAIR_IDS)
@@ -302,14 +299,12 @@ def test_draft_layer_in_one_launch_hands_the_attention_partial_to_the_mlp_on_two
     muse_spark_standins)."""
     if torch.cuda.device_count() < 2:
         pytest.skip("requires 2 GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_worker, args=(port, prefix, present), nprocs=2, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(_worker, args=(init_method, prefix, present), nprocs=2, join=True)
 
 
 def _two_requests_worker(
-    me: int, port: int, prefixes: tuple[int, int], present
+    me: int, init_method: str, prefixes: tuple[int, int], present
 ) -> None:
     """``present``: None for the whole TP8 group, one process a rank; or the
     two rank programs that run (process ``me`` runs ``present[me]``) while
@@ -320,7 +315,7 @@ def _two_requests_worker(
     torch.cuda.set_device(me)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=me,
         world_size=WORLD if present is None else len(present),
         timeout=timedelta(seconds=300),
@@ -441,10 +436,13 @@ def test_draft_layer_of_two_requests_matches_a_launch_of_each(
     which runs per request (its own length, pages and keys)."""
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_two_requests_worker, args=(port, prefixes, None), nprocs=WORLD, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _two_requests_worker,
+            args=(init_method, prefixes, None),
+            nprocs=WORLD,
+            join=True,
+        )
 
 
 @pytest.mark.parametrize("present", standins.PAIRS, ids=standins.PAIR_IDS)
@@ -460,10 +458,13 @@ def test_draft_layer_of_two_requests_matches_a_launch_of_each_on_two_gpus(
     ones (see muse_spark_standins)."""
     if torch.cuda.device_count() < 2:
         pytest.skip("requires 2 GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_two_requests_worker, args=(port, prefixes, present), nprocs=2, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _two_requests_worker,
+            args=(init_method, prefixes, present),
+            nprocs=2,
+            join=True,
+        )
 
 
 def test_one_binary_serves_every_layer_step_and_length():

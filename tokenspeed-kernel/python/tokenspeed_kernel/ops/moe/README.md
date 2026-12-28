@@ -19,6 +19,11 @@ weighted sum.
 
 ## Original block-scaled expert rows
 
+The shared Triton route table stores route IDs and expert counts as signed
+32-bit integers. The routing launch rejects more than `2**31 - 1` routes.
+The legacy Triton BF16 and block-FP8 projections and combine use 64-bit
+row bases for token and route buffers.
+
 `block_scaled_moe_routes` consumes original NVFP4 or MXFP8 weights and returns
 BF16 `[tokens, top_k, hidden]` rows, gamma already applied inside each expert.
 `block_scaled_moe_routes_plan` fixes the implementation for a layer's formats
@@ -90,9 +95,23 @@ first expert projection, which waits first. The one-launch quantizer waits
 first too; the two launches of the decode-sized NVFP4 quantizer trigger
 first, so the second projection prefetches across both.
 
-The explicit `torch` solution supplies a CPU numerical oracle. The portable
-`triton` solution reuses the common route grouping; it does not assert
-cross-vendor bitwise GEMM equivalence. Different FP32 reduction
+On gfx950, `gluon_mxfp8_precomputed_moe_apply` runs `moe_apply` for E4M3
+experts with UE8M0 [1, 32] scales through these routes. The plan must specify
+the `fp8` weight dtype and the `(1, 32)` scale block. The preprocessor
+interleaves each expert's gate and up rows with their scale rows. It selects
+`gluon_block_scaled_moe_routes_gfx950` on gfx950 and the `torch` oracle on
+CPU. The apply takes precomputed top-k and returns the folded `[tokens,
+hidden]` partial of the rank's EP expert range and MoE TP intermediate shard.
+The caller reduces it over the MoE TP-EP group. The hidden width and each
+intermediate shard width must be multiples of 32. On gfx950, use
+`--moe-backend auto` or `--moe-backend gluon` for this apply kernel.
+Both projections round their outputs to BF16 before the next operation. The
+apply kernel lacks qualification for
+`batch_invariant`.
+
+The explicit `torch` route solution supplies a CPU numerical oracle. The
+portable `triton` route solution reuses the common route grouping. It is
+available through `block_scaled_moe_routes_plan`. Different FP32 reduction
 associations remain observable near cancellation and must be checked against
 native operator and model references before qualification.
 
@@ -300,7 +319,8 @@ parameters come from the model.
 The SiTU kernel (`flashinfer_trtllm_mxfp4_situ_moe_apply`) serves SM100
 through SM107: on SM107 FlashInfer builds `fused_moe_trtllm_sm107`, whose
 MXFP8 x MXFP4 SiTU cubins cover the same tile configurations as SM100's. The
-SwiGLU kernels (`flashinfer_trtllm_mxfp4_moe_apply`) stay on SM100 and SM103.
+SwiGLU kernels (`flashinfer_trtllm_mxfp4_moe_apply` and its FP16 variant) also
+serve SM100 through SM107, from the same SM107 build.
 
 With precomputed routes, the SiTU kernel plans the routes in the launch that
 quantizes its input to MXFP8 (`triton_mxfp8_quantize_routing`), and FlashInfer
@@ -1210,6 +1230,10 @@ and routes directly into views of this full-capacity symmetric allocation.
 
 ## DeepSeek V4 MegaMoE shared expert (`deep_gemm.py`)
 
+DeepGEMM also runs MXFP8 routed experts with E4M3 weights and 1x32 UE8M0
+scales. The two formats reuse the same staging kernel and weight-scale
+layout, with separate symmetric workspaces keyed by their MMA type.
+
 DeepGEMM's MXFP4 MegaMoE can run one MXFP8 shared expert of the routed
 experts' intermediate size inside the same launch. The MoE plan exposes this
 as `fuse_shared_expert`; `MoELayer.fuse_shared_expert` hands over the shared
@@ -1278,6 +1302,26 @@ TP x EP size, the layouts that give whole batches (the padding contract in
 DP4/TP2/EP8, it stays (1, 1). The kernel reads the counts at launch, so new
 values do not recompile it.
 
+## Gluon Petit MegaMoE filler rows (`gluon.py`)
+
+Every Petit launch reads its device's int32 `(live, padded)` pair from
+`gluon_petit_live_requests`, a pointer argument of Stage 1 and the combine.
+Stage 1 counts and sends, and the combine writes, only the first
+`num_tokens * live // padded` rows (a 64-bit product), so a row past that
+share reaches no expert on any rank. The combine leaves those output rows
+unwritten; a captured Petit call zeroes them in the graph
+(`zero_padded_rows`, one program a row that reads the pair when it runs), so
+a filler row's routed output is zero, as with DeepGEMM. The workspace build
+creates the pair eagerly; a first request inside a CUDA graph capture
+raises, since the pair's (1, 1) fill would only run on replay. Eager calls
+run at (1, 1), which routes every row.
+
+The runtime takes either backend's pair from `moe_live_requests`
+(`tokenspeed.runtime.layers.moe.utils`) and writes it in two places, each
+before its replay and (1, 1) after: the decode runner around a padded decode
+replay, under the whole-batch layouts above, and the prefill graph around
+each stage of a narrowed attention-DP prefill replay, as token counts.
+
 ## DeepSeek V4 MegaMoE direct staging (`deep_gemm.py`)
 
 With a fused shared expert, `moe_prepare_mega_moe_staging_buffers` returns the
@@ -1320,9 +1364,9 @@ without an uncaptured launch first raises. Token counts are passed unpadded:
 DeepGEMM specializes only on the configuration its heuristic picks for a count,
 so warmup compiles one representative count per configuration
 (`mega_gate_warmup_token_counts`) across `[MEGA_GATE_MIN_TOKENS,
-MEGA_GATE_MAX_TOKENS]` (`1024..65536`). Batches outside that span take the
+MEGA_GATE_MAX_TOKENS]` (`48..65536`). Batches outside that span take the
 unfused router (`tokens_min` and `tokens_max` traits), avoiding a decode CG
-regression on small token counts.
+regression on tiny token counts.
 
 ## Masked expert load recording (`record_expert_load`)
 
@@ -1555,3 +1599,38 @@ execution are rejected. The aligner requires fewer than 2^24 tokens, at most
 
 Prepare weights inside the caller's CPU-backed weights region. The provider
 retains no auxiliary device bank and requires no external expert library.
+
+## FlashInfer CuTe DSL and Triton MXFP4 ClampedRelu2 (`flashinfer_cutedsl.py`, `_triton/relu2.py`)
+
+NemoChonk Flash and Nano routed experts are non-gated packed MXFP4 (`w1`, `w2`)
+with tanh-clamped squared ReLU (`relu(L * tanh(x / L)) ** 2`, `L = 16.0`) and
+precomputed FP32 top-k routing (in `"logit"` bias space for Flash and `"score"`
+bias space for Nano).
+
+- On SM100/SM103, `flashinfer_cutedsl_mxfp4_clamped_relu2_routed_moe_apply`
+  (`solution="flashinfer_cutedsl"`, `Priority.SPECIALIZED`) quantizes BF16 latent
+  inputs to MXFP8 (`mxfp8_quantize`, linear E8M0 scales) and runs FlashInfer's
+  `cute_dsl_fused_moe` with `quant_mode="w4a8"`, `ActivationType.ClampedRelu2`,
+  `swap_ab=True`, and `local_expert_offset` for EP. Its weight preprocessor
+  swizzles linear E8M0 scales into expert-major 128x4 MMA tile storage read via
+  `convert_sf_to_mma_layout(..., sf_vec_size=32)`, and stores all persistent
+  tensors (`cutedsl_w*_alpha`, `cutedsl_clamped_relu2_limit`) as parameters so
+  they live in the memory-saver `weights` region. Tactics are bucketed by mean
+  routes per expert (`tile_size` 16/32/64/128). The atomic fused finalize
+  is not run-to-run reproducible; `plan["cutlass_fused_finalize"] = False`
+  always takes the deterministic non-fused finalize, and SM103 takes it above
+  1024 tokens regardless. `_tokenspeed_warmup` compiles every reachable `(tactic,
+  use_fused_finalize)` combination up to `max_num_tokens`.
+- On SM90, AMD, and as a GPU reference (`solution="triton"`,
+  `Priority.PORTABLE`), `triton_mxfp4_clamped_relu2_moe_apply` extends
+  `_triton/relu2.py` with the tanh clamp (rounding the clamped activation to
+  BF16 before `relu` and square, as the checkpoint's MoE does) and a slot-order FP32 route combine.
+
+## Biased sigmoid top-k bias space
+
+`moe_topk(..., score_function="sigmoid", bias_space=...)`,
+`_moe_sigmoid_bias_topk`, and `minimax_biased_grouped_topk` accept an explicit
+`bias_space` (`"score"` for `sigmoid(logits) + bias`, or `"logit"` for
+`logits + bias`). Weights are always the unbiased `sigmoid(logits)` at the
+selected ids. Kernels supporting `"logit"` declare the `logit_bias_space`
+feature so kernels that implement only `"score"` are excluded automatically.

@@ -24,9 +24,11 @@ share of the merged selection."""
 
 from __future__ import annotations
 
+import itertools
+
 import pytest
 import torch
-from utils import assert_no_triton_compile, is_cdna4
+from utils import assert_no_triton_compile, assert_warmup_covers, is_cdna4
 
 if not is_cdna4():
     pytest.skip(
@@ -56,6 +58,9 @@ from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.candidate_merge import (  # 
 )
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.owned_selection import (  # isort: skip
     _select_owned_from_gathered_kernel,
+)
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import (  # isort: skip
+    sparse_mla,
 )
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (  # isort: skip
     gluon_dsa_row_bounded_logical_topk_gfx950,
@@ -112,6 +117,53 @@ def test_row_bounded_topk_selects_each_rows_largest_owned_scores(topk, width):
         _assert_row_topk(logits, offsets, counts, lengths, row, topk)
 
 
+@pytest.mark.parametrize("topk", [512, 2048])
+def test_row_bounded_topk_ascends_whatever_the_arrival_order(topk, monkeypatch):
+    # The selection stores a row's columns as its waves arrive. Shuffle them
+    # after the launch: the result must stay the same, also where many scores
+    # tie at the cutoff.
+    rows, width = 64, 1 << 20
+    generator = torch.Generator(device="cuda").manual_seed(topk)
+    logits = torch.randint(0, 997, (rows, width), device="cuda", generator=generator)
+    logits = logits.float()
+    lengths = torch.randint(
+        topk // 2, 40 * topk, (rows,), device="cuda", generator=generator
+    ).int()
+    lengths[:4] = torch.tensor([0, topk - 3, topk, 300000])
+    select = sparse_mla._dsa_oneblock_topk_indices
+
+    def shuffled(*args, **kwargs):
+        out, counts = select(*args, **kwargs)
+        for row, count in enumerate(counts.tolist()):
+            out[row, :count] = out[row, torch.randperm(count, device="cuda")]
+        return out, counts
+
+    def ascending():
+        return gluon_dsa_row_bounded_logical_topk_gfx950(
+            logits, None, lengths, topk=topk, ascending=True
+        )
+
+    want, want_counts = ascending()
+    monkeypatch.setattr(sparse_mla, "_dsa_oneblock_topk_indices", shuffled)
+    for _ in range(3):
+        offsets, counts = ascending()
+        assert torch.equal(offsets, want) and torch.equal(counts, want_counts)
+    for row in range(rows):
+        _assert_row_topk(logits, want, want_counts, lengths, row, topk)
+        picked = want[row, : int(want_counts[row])]
+        assert (picked[1:] > picked[:-1]).all(), f"row {row}"
+
+
+def test_row_bounded_topk_refuses_to_sort_rows_with_a_start():
+    # The sort and the tie order count columns from zero.
+    logits = torch.zeros((1, 4096), device="cuda")
+    bounds = torch.tensor([1000, 4096], device="cuda", dtype=torch.int32)
+    with pytest.raises(ValueError, match="rows from column 0"):
+        gluon_dsa_row_bounded_logical_topk_gfx950(
+            logits, bounds[:1], bounds[1:], topk=512, ascending=True
+        )
+
+
 def test_row_bounded_topk_reads_rows_past_int32_offsets():
     # A max-model-len-wide buffer whose last rows start past 2**31 logits;
     # the rows before them are empty and never read.
@@ -131,6 +183,38 @@ def test_row_bounded_topk_reads_rows_past_int32_offsets():
     assert (counts[:-tail] == 0).all()
     for row in range(rows - tail, rows):
         _assert_row_topk(logits, offsets, counts, lengths, row, topk)
+
+
+@pytest.mark.parametrize("ascending", [False, True])
+@pytest.mark.parametrize("warm_width", [2048, 8192])
+def test_row_bounded_topk_warmup_covers_every_row_count_and_width(
+    warm_width, ascending
+):
+    # Rows no wider than the top-k take another kernel than wider ones.
+    topk = 2048
+    cus = torch.cuda.get_device_properties(0).multi_processor_count
+
+    def run(shape, warm_variants=False):
+        rows, width = shape
+        gluon_dsa_row_bounded_logical_topk_gfx950(
+            torch.zeros((rows, width), device="cuda"),
+            None,
+            torch.full((rows,), width, device="cuda", dtype=torch.int32),
+            topk=topk,
+            ascending=ascending,
+            warm_variants=warm_variants,
+        )
+
+    assert_warmup_covers(
+        (
+            sparse_mla._dsa_trivial_topk_kernel,
+            sparse_mla._dsa_oneblock_manual_radix_topk_kernel,
+        )
+        + ((sparse_mla._dsa_sort_topk_kernel,) if ascending else ()),
+        lambda: run((1, warm_width), warm_variants=True),
+        run,
+        itertools.product((1, cus, cus + 1), (2048, 8192)),
+    )
 
 
 # K3.1's cache geometry: 64-token index pages inside 128-token cache blocks,

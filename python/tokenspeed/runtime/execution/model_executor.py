@@ -169,7 +169,10 @@ from tokenspeed.runtime.sampling.sampling_batch_info import (
     request_vocab_mask,
 )
 from tokenspeed.runtime.sampling.tree_verify import TreeVerifyBatch, accepted_path_rows
-from tokenspeed.runtime.sampling.utils import top_token_logprobs
+from tokenspeed.runtime.sampling.utils import (
+    gather_token_logprobs_torch,
+    top_token_logprobs,
+)
 from tokenspeed.runtime.utils import get_colorful_logger, is_pin_memory_available
 from tokenspeed.runtime.utils.common import maybe_inference_mode
 from tokenspeed.runtime.utils.env import envs, global_server_args_dict
@@ -181,6 +184,7 @@ from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaver
 
 if TYPE_CHECKING:
     from tokenspeed_engine import scheduler
+    from tokenspeed_kernel.graph_archive import GraphArchive
 
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
@@ -225,22 +229,41 @@ def _sampling_info_for_requests(
 
 
 def _set_sampled_top_logprobs(
-    logits_output: LogitsProcessorOutput, prefill_logits: torch.Tensor, top_k: int
+    logits_output: LogitsProcessorOutput,
+    sampled_rows: LogitsProcessorOutput,
+    sampled: torch.Tensor,
+    top_k: int,
 ) -> None:
     """Report each prefill row's ``top_k`` most likely tokens beside its sample.
 
-    ``prefill_logits`` are the rows the sampler drew from (any grammar mask
-    already applied in place), so the alternatives are of the distribution
-    the sampled token's own logprob is read from: ``top_token_logprobs``, the
-    prompt rows' top-k arithmetic too, most likely first. Only eager
-    prefills ask (``ForwardContext.sampled_top_k`` is 0 in every captured
-    graph), so no graph records this.
+    ``sampled_rows`` is what the sampler drew from: its ``next_token_logits``
+    (any grammar mask already applied in place) and the ``sampled`` tokens'
+    ``next_token_logprobs`` the backend wrote. The alternatives are
+    ``top_token_logprobs`` of those rows, the prompt rows' top-k arithmetic
+    too, most likely first; they go to ``logits_output``. Only eager prefills
+    ask (``ForwardContext.sampled_top_k`` is 0 in every captured graph), so no
+    graph records this.
+
+    The sampled tokens' logprobs are then replaced in place by the same fp32
+    log-softmax gathered at the sampled ids (``gather_token_logprobs_torch``),
+    so a position reports one logprob per token from one source: the sampled
+    value is its top-k entry bit for bit, exact ties stay ties, and a greedy
+    token is the top-k maximum. A backend's own gather (the triton fused
+    kernel) can round the last bits differently, which under an exact tie
+    put the sampled token below its tied alternative. Rows of a forward
+    without a top-k keep the backend's value: no log-softmax is computed for
+    them.
     """
-    if top_k <= 0 or prefill_logits.shape[0] == 0:
+    logits = sampled_rows.next_token_logits
+    if top_k <= 0 or logits.shape[0] == 0:
         return
-    values, ids = top_token_logprobs(prefill_logits, top_k)
+    values, ids = top_token_logprobs(logits, top_k)
     logits_output.sampled_top_logprobs_val = values
     logits_output.sampled_top_logprobs_idx = ids
+    if sampled_rows.next_token_logprobs is not None:
+        sampled_rows.next_token_logprobs.copy_(
+            gather_token_logprobs_torch(logits, sampled.long())
+        )
 
 
 PREFILL_GRAPH_DEFAULT_MAX_TOKENS = 8192
@@ -374,6 +397,15 @@ class MoESourceRowsModel(Protocol):
 
 
 @runtime_checkable
+class EagerPrefillRowsModel(Protocol):
+    """A model that names the eager extend row counts startup must warm."""
+
+    def eager_prefill_warmup_rows(
+        self, max_num_tokens: int, max_graph_rows: int
+    ) -> tuple[int, ...]: ...
+
+
+@runtime_checkable
 class RopeTableModel(Protocol):
     """A model that sizes its RoPE table itself (Beam's covers the
     speculative pad past the context)."""
@@ -493,6 +525,7 @@ class ModelExecutorConfig:
     input_logprob_chunk_tokens: int
     # --full-vocab-top-k width; the registry selects the normalizer.
     full_vocab_top_k: int
+    enable_adaptive_verify: bool
     # Query context parallelism (mapping.attn.qcp_size / qcp_rank): an extend
     # forward's rows are split over the attention TP group and this executor
     # computes shard ``query_shard_rank``; size 1 means every rank computes
@@ -655,6 +688,7 @@ class ModelExecutorConfig:
             ),
             spec_num_steps=server_args.speculative_num_steps,
             spec_num_tokens=server_args.speculative_num_draft_tokens,
+            enable_adaptive_verify=server_args.enable_adaptive_verify,
             spec_topk=(
                 server_args.speculative_eagle_topk
                 if server_args.speculative_algorithm
@@ -870,6 +904,7 @@ class ModelExecutor:
             self._pp_is_last_stage
             and self.full_vocab_topk is None
             and shard_top_k is not None
+            and (self.drafter is None or not self.drafter.requires_full_target_logits)
             and self.model_runner.model.logits_processor.keep_sampled_logits_vocab_sharded(
                 self.model_runner.model.lm_head,
                 self.sampling_backend.supports_vocab_shard,
@@ -997,6 +1032,7 @@ class ModelExecutor:
             model_is_mrope=config.model_is_mrope,
             input_buffers=self.input_buffers,
             device=self.device,
+            draft_uses_mrope=self.drafter is not None and self.drafter.draft_uses_mrope,
         )
 
         logger.info("ModelExecutor initialized")
@@ -1165,7 +1201,12 @@ class ModelExecutor:
         A graph owner is built for one pool: a rebind releases its graphs and
         replaces it rather than re-pointing it at a new arena.
         """
-        self.forward_step = ForwardStepRunner(
+        runner_cls = (
+            self.drafter.decode_step_runner_type(ForwardStepRunner)
+            if self.drafter is not None and not self.config.prefill_only
+            else ForwardStepRunner
+        )
+        self.forward_step = runner_cls(
             forward_func=self._forward_step,
             attn_backend=self.attn_backend,
             token_to_kv_pool=self.token_to_kv_pool,
@@ -1227,6 +1268,7 @@ class ModelExecutor:
         *,
         entries: int | None,
         observer: MemoryDeltaObserver,
+        prefill_archive: GraphArchive | None = None,
     ) -> None:
         """Pin the workspace, then capture the graphs.
 
@@ -1240,6 +1282,8 @@ class ModelExecutor:
         ``entries`` samples each ladder at the probe's positions; ``None``
         captures every graph.
         """
+        if prefill_archive is not None and self.prefill_graph.disable:
+            raise ValueError("Graph archives require enabled target prefill graphs")
         workspace_pool(self.device).freeze()
         # Eager and prefill-only boots still validate their managed weights and KV.
         with (
@@ -1253,7 +1297,10 @@ class ModelExecutor:
             if not self.prefill_graph.disable:
                 with startup_phase("graph.capture.prefill"):
                     self.prefill_graph.capture(
-                        self.forward_step, entries=entries, observer=observer
+                        self.forward_step,
+                        entries=entries,
+                        observer=observer,
+                        prefill_archive=prefill_archive,
                     )
                 # Only a drafter that declared the ladder gets a window to fill.
                 if self.captures_drafter_prefill_graph:
@@ -1450,7 +1497,13 @@ class ModelExecutor:
                     else contextlib.nullcontext()
                 ),
                 torch.no_grad(),
-                kernel_warmup(enabled=True),
+                kernel_warmup(
+                    enabled=True,
+                    decode_bounds=(
+                        self.forward_step.max_decode_bs,
+                        self.config.physical_context_len,
+                    ),
+                ),
                 gdn_projection_warmup(
                     self.forward_step.capture_query_sizes() if tune_mode else ()
                 ),
@@ -1476,9 +1529,20 @@ class ModelExecutor:
                         self._autotune_draft_experts(num_tokens)
                     # Elsewhere a missing prefill graph mostly means DeepEP,
                     # whose normal dispatch times out on these extends.
-                    for short in _extra_eager_extend_warmup_tokens(
+                    eager_rows = _extra_eager_extend_warmup_tokens(
                         self.config, num_tokens
-                    ):
+                    )
+                    model = self.model_runner.model
+                    if isinstance(model, EagerPrefillRowsModel) and not eager_rows:
+                        max_graph_rows = (
+                            0
+                            if self.prefill_graph.disable
+                            else self.prefill_graph.capture_buckets[-1]
+                        )
+                        eager_rows = model.eager_prefill_warmup_rows(
+                            num_tokens, max_graph_rows
+                        )
+                    for short in eager_rows:
                         self._warm_extend(short)
                     if self.drafter is not None and not self.config.prefill_only:
                         # Prefill-only roles do not allocate decode/verify scratch.
@@ -1499,6 +1563,19 @@ class ModelExecutor:
                             ),
                             graph_phase=False,
                         )
+                    elif not self.config.prefill_only:
+                        # Without a drafter, no other step warms decode before
+                        # serving. Under kernel warmup, a decode at the maximum
+                        # batch also compiles the variants that smaller batches
+                        # select. Lookup only: an attention TP peer can receive
+                        # no rows, so no peer may enter lockstep tuning here.
+                        with autotune(
+                            tune_mode=False, tuning_buckets=None, round_up=None
+                        ):
+                            self.forward_step.warmup_decode_path(
+                                batch_sizes=(self.forward_step.max_decode_bs,),
+                                graph_phase=False,
+                            )
                 if (
                     tune
                     and hipblaslt_autotune_enabled()
@@ -1572,6 +1649,7 @@ class ModelExecutor:
             self.attn_backend.warmup_prefill_kernels()
             if self.draft_attn_backend not in (None, self.attn_backend):
                 self.draft_attn_backend.warmup_prefill_kernels()
+            self._warmup_prefill_index_topk()
         if not self.config.prefill_only:
             # Prefill-only roles never run a decode round.
             self.attn_backend.warmup_decode_kernels()
@@ -1675,6 +1753,29 @@ class ModelExecutor:
                 0,
                 padding_index,
             )
+
+    def _warmup_prefill_index_topk(self) -> None:
+        """Warm the target's sparse prefill index top-k once, on its first
+        indexer layer: its DSA layers share the indexer geometry, the index-K
+        format and the cache placement."""
+        from tokenspeed.runtime.models.glm5 import GlmDsaSparseAttentionMixin
+
+        layer = next(
+            (
+                module
+                for module in self.model_runner.model.modules()
+                if isinstance(module, GlmDsaSparseAttentionMixin)
+                and module.indexer is not None
+            ),
+            None,
+        )
+        if layer is None:
+            return
+        layer.warmup_prefill_index_topk(
+            self.token_to_kv_pool,
+            activation_dtype=self.model_runner.model_config.dtype,
+            placement=self.attn_backend.cache_placement(layer.attn_mqa),
+        )
 
     def _warmup_vocab_shard_sampling(self) -> None:
         """Compile the sampler's selection from vocabulary shards before serving.
@@ -1870,6 +1971,10 @@ class ModelExecutor:
     def _pp_is_first_stage(self) -> bool:
         return self.config.pp_rank == 0
 
+    def run_target_forward(self, ctx: ForwardContext):
+        """Execute the target model forward pass for a prepared decode/capture context."""
+        return self._run_target_forward(ctx)
+
     @nvtx_range("target_forward", color="red")
     def _run_target_forward(self, ctx: ForwardContext):
         # The model's rows: the whole packed span, or this rank's shard of it
@@ -2051,7 +2156,7 @@ class ModelExecutor:
         if ctx.decode_query_indptr is not None:
             if self.drafter is None:
                 raise ValueError("packed verification requires a drafter")
-            return self.drafter.verify_candidates()
+            return self.drafter.verify_candidates_for_context(ctx)
         n = self.config.output_length
         num_prefill_tokens = ctx.input_num_tokens - num_decodes * n
         return self.input_buffers.input_ids_buf[
@@ -2064,6 +2169,17 @@ class ModelExecutor:
             for spec in self._cache_runtime_contract.group_specs
             if spec.attn_kind == "state"
         )
+
+    def _compact_decode_group_ids(self) -> frozenset[str]:
+        target = self.attn_backend.compact_decode_block_table_groups()
+        if not target:
+            return frozenset()
+        if self.draft_attn_backend not in (None, self.attn_backend):
+            target = (
+                target & self.draft_attn_backend.compact_decode_block_table_groups()
+            )
+        # State groups are masked in place on the dense upload; never compact.
+        return target - frozenset(self._state_group_ids())
 
     @nvtx_range("sampling", color="yellow")
     def _run_sampling(
@@ -2189,7 +2305,7 @@ class ModelExecutor:
             sampled = self.sampling_backend.sample(logits_output, sampling_info)
             if sampled_top_k:
                 _set_sampled_top_logprobs(
-                    logits_output, logits_output.next_token_logits, sampled_top_k
+                    logits_output, logits_output, sampled[0], sampled_top_k
                 )
             return sampled
         if num_extends == 0:
@@ -2251,7 +2367,7 @@ class ModelExecutor:
             )
             if sampled_top_k:
                 _set_sampled_top_logprobs(
-                    logits_output, prefill_out.next_token_logits, sampled_top_k
+                    logits_output, prefill_out, tokens, sampled_top_k
                 )
             # verify writes the same backend buffers; snapshot the prefix.
             token_parts.append(tokens.clone() if num_decodes else tokens)
@@ -2394,13 +2510,15 @@ class ModelExecutor:
             stream=self.device_module.current_stream(),
         )
         ctx.dspark_context_producer = self.dspark_context_producer
-        if self.drafter is not None:
-            self.drafter.prepare_target_forward(ctx)
-
         if self.drafter is None:
             logits_output = self._run_target_forward(ctx)
         else:
             with self.drafter.target_forward_context(ctx):
+                if ctx.adaptive_verify_layout is not None:
+                    self.forward_step.mark_packed_expert_rows(
+                        ctx.adaptive_verify_layout
+                    )
+                self.drafter.prepare_target_forward(ctx)
                 logits_output = self._run_target_forward(ctx)
             logits_output = self.drafter.target_forward_outputs(ctx, logits_output)
 
@@ -2481,7 +2599,8 @@ class ModelExecutor:
             if self.forward_step.draft_overlap is not None:
                 indices = self.forward_step.draft_overlap.snapshot(indices)
             draft_accept_lengths = accept_lengths
-            if ctx.output_layout.num_decodes:
+            preserve_zero_commits = ctx.adaptive_verify_layout is not None
+            if ctx.output_layout.num_decodes and not preserve_zero_commits:
                 draft_accept_lengths = drafter_accept_lengths(
                     accept_lengths, ctx.output_layout.decode_request_slice
                 )
@@ -2612,6 +2731,10 @@ class ModelExecutor:
             self._init_draft_probs(config, spec_num_tokens)
             if self.drafter is not None:
                 self.drafter.bind_sampling_backend(self.sampling_backend)
+                if config.enable_adaptive_verify:
+                    self.drafter.bind_target_verify_backend(
+                        self.attn_backend, self.sampling_backend
+                    )
 
     def _init_draft_probs(
         self, config: ModelExecutorConfig, spec_num_tokens: int
@@ -3200,6 +3323,11 @@ class ModelExecutor:
             block_tables = {}
             block_tables_cpu = {}
             if bs > 0:
+                compact_group_ids = (
+                    self._compact_decode_group_ids()
+                    if num_extends == 0
+                    else frozenset()
+                )
                 # Check the per-group tables' structure and pack them once for
                 # this batch; the page IDs only under the diagnostic.
                 cache_metadata = build_managed_cache_metadata(
@@ -3211,6 +3339,7 @@ class ModelExecutor:
                     validate_page_ids=self._validate_page_ids,
                     # Only an extend plans from host tables.
                     host_tables=num_extends > 0,
+                    compact_group_ids=compact_group_ids,
                 )
                 block_tables = cache_metadata.tables(active_forward_op=forward_op)
                 if num_extends > 0:
@@ -3287,6 +3416,8 @@ class ModelExecutor:
                 nonlocal grammar_completion, mrope_ms, invalid_drafts
                 # The previous round's drafts are this forward's inputs.
                 self.complete_pending_drafting()
+                if self.config.enable_adaptive_verify and self.drafter is not None:
+                    self.drafter.reset_verify_step_inputs(self.input_buffers)
                 invalid_drafts = self.input_buffers.load_round_inputs(
                     forward_op,
                     self.runtime_states,
@@ -3353,6 +3484,8 @@ class ModelExecutor:
                     forward_op.request_pool_indices,
                     num_extends,
                 )
+                if self.config.enable_adaptive_verify:
+                    self.drafter.prepare_verify_context_bounds(stop_criteria)
             if timing_enabled:
                 input_fill_done = time.perf_counter()
                 input_fill_ms = (input_fill_done - timing_start) * 1000.0
@@ -3466,6 +3599,9 @@ class ModelExecutor:
                     decode_input_ids=decode_input_ids,
                     output_layout=output_layout,
                     query_shard=query_shard,
+                    adaptive_verify_native_required=(
+                        grammar_inputs is not None and grammar_inputs.has_matchers
+                    ),
                 )
                 ctx.apply_dp_metadata(
                     dp_metadata,
@@ -3577,6 +3713,12 @@ class ModelExecutor:
                     input_lengths=self.input_buffers.input_lengths_buf[:bs],
                     num_extends=num_extends,
                     output_layout=ctx.output_layout,
+                )
+            if self.drafter is not None and total_tokens > 0:
+                self.drafter.observe_round_outcomes(
+                    ctx,
+                    output_lengths=output_lengths,
+                    request_ends=self.request_ends[:bs],
                 )
             with nvtx_range("output_d2h", color="green"):
                 output_d2h_start = time.perf_counter() if timing_enabled else 0.0

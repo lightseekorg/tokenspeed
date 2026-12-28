@@ -923,10 +923,8 @@ def test_bind_refuses_greedy_drafters_and_arms_chain_drafters(monkeypatch):
     from tokenspeed.runtime.execution.drafter import speculative_sampling as spec
     from tokenspeed.runtime.execution.drafter.base import BaseDrafter
     from tokenspeed.runtime.execution.runtime_states import RuntimeStates
-    from tokenspeed.runtime.sampling.backends.base import (
-        SamplingBackendConfig,
-        SpeculativeSamplingPools,
-    )
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+    from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
 
     assert Eagle.supports_speculative_sampling and Mtp.supports_speculative_sampling
     # Base DFLASH samples its block and records the dense q; a drafter that
@@ -937,20 +935,18 @@ def test_bind_refuses_greedy_drafters_and_arms_chain_drafters(monkeypatch):
     states = RuntimeStates(POOL, VOCAB, VOCAB, N, "cpu")
     states.init_draft_probs(spec_num_tokens=N, reject_threshold=2.0)
     buffers = _draft_buffers()
-    pools = SpeculativeSamplingPools(
-        temperature=torch.ones(POOL + 1),
-        top_k=torch.ones(POOL + 1, dtype=torch.int32),
-        top_p=torch.ones(POOL + 1),
-        seed=torch.zeros(POOL + 1, dtype=torch.int64),
-    )
-    backend = SimpleNamespace(
-        config=SamplingBackendConfig(
+    backend = GreedySamplingBackend(
+        SamplingBackendConfig(
             synthetic_acceptance_length=None,
             sampling_stream="batch",
             logprob_order="torch",
             enable_packed_verify=False,
-        ),
-        speculative_sampling_pools=lambda: pools,
+            max_bs=MAX_BS,
+            max_req_pool_size=POOL,
+            max_draft_tokens_per_req=N,
+            vocab_size=VOCAB,
+            device="cpu",
+        )
     )
 
     block = BaseDrafter(spec_num_tokens=N, runtime_states=states, input_buffers=buffers)

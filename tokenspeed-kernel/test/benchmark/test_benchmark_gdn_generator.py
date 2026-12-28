@@ -89,7 +89,9 @@ def test_gdn_decode_generators_select_like_the_operations(
 ) -> None:
     captured = _capture_selections(monkeypatch)
     with pytest.raises(RuntimeError, match="selection captured"):
-        gdn_ops.gdn_decode_step(**_decode_args(4, 1))
+        gdn_ops.gdn_decode_step(
+            **_decode_args(4, 1), num_householder=1, decay_lower_bound=None
+        )
     with pytest.raises(RuntimeError, match="selection captured"):
         gdn_generator.prepare_gdn_decode_step(
             _request("gdn_decode_step", batch=4), None
@@ -99,6 +101,8 @@ def test_gdn_decode_generators_select_like_the_operations(
             **_decode_args(4, 4),
             tree_ancestors=None,
             pending_replay=None,
+            num_householder=1,
+            decay_lower_bound=None,
         )
     with pytest.raises(RuntimeError, match="selection captured"):
         gdn_generator.prepare_gdn_decode_mtp(
@@ -126,6 +130,8 @@ def test_gdn_chunk_prefill_generator_selects_like_the_operation(
             initial_state=torch.empty((2, 24, 128, 128), device="cuda"),
             cu_seqlens=torch.tensor([0, 32, 64], dtype=torch.int32, device="cuda"),
             qk_l2norm=True,
+            num_householder=1,
+            decay_lower_bound=None,
         )
     with pytest.raises(RuntimeError, match="selection captured"):
         gdn_generator.prepare_gdn_chunk_prefill(

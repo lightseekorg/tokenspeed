@@ -919,6 +919,21 @@ def cache_ops_from_plan(
     return CacheOperations(tuple(device), tuple(storage))
 
 
+class CompactWindowTable(NamedTuple):
+    """One cache group's unexpanded scheduler window on the target device.
+
+    Attributes:
+        windows: ``[rows, width]`` int32 page IDs for each row's active
+            column window ``[first_cols[r], first_cols[r] + width)``.
+        first_cols: ``[rows]`` int32 starting column index per row.
+        columns: Logical absolute column width reported by the scheduler.
+    """
+
+    windows: torch.Tensor
+    first_cols: torch.Tensor
+    columns: int
+
+
 class PackedBlockTables(NamedTuple):
     """One batch's per-group block tables, uploaded once.
 
@@ -927,11 +942,14 @@ class PackedBlockTables(NamedTuple):
         tables_cpu: The same tables as views into one pinned host copy, for
             planning that must not wait on the device; empty unless asked for.
         spans: Per-group ``(released, pages)`` bounds from the same scheduler read.
+        compact_windows: Unexpanded per-group windows for groups listed in
+            ``compact_group_ids``, sharing the same H2D upload buffer.
     """
 
     tables: dict[str, torch.Tensor]
     tables_cpu: dict[str, torch.Tensor]
     spans: dict[str, np.ndarray]
+    compact_windows: dict[str, CompactWindowTable]
 
 
 def block_tables_from_forward_op(
@@ -964,24 +982,32 @@ def packed_block_tables_from_forward_op(
     expected_group_ids: tuple[str, ...] | None = None,
     max_page_id: int | None = None,
     max_page_ids: Mapping[str, int] | None = None,
+    compact_group_ids: frozenset[str] = frozenset(),
 ) -> PackedBlockTables:
-    """Bridge the per-group block tables to GPU int32 tensors: absolute
-    page indices, null hole = 0 preserved, ragged-row padding -1. No
-    base-offset companion -- the cache path never compacts.
+    """Bridge the per-group block tables to GPU int32 tensors.
 
+    Preserves absolute page indices, null holes (0), and ragged-row padding
+    (-1). Groups listed in ``compact_group_ids`` stay in compact window form
+    (``CompactWindowTable``) inside the same single H2D upload rather than
+    being expanded to full absolute column widths. All other groups occupy
+    one shared packed storage.
+
+    When every dense group's window covers its absolute width, the upload
+    already contains the final rows and needs no expansion.
     On Ascend 950, decode uploads compact windows when the transfer savings
     amortize expansion. Ascend uses the absolute upload for host mirrors and
     small savings. Other Ascend devices always use the absolute upload.
     In the compact path all groups ride one H2D copy and one kernel
-    rebuilds them into one device storage; the returned per-group views share
-    it, which is the precondition of the routers' one-launch fill of every
-    group (``GroupTableStacks.fill``). Per-group uploads would fail its
-    same-storage check and fall back to one launch per group. The copy
-    carries the scheduler's compact row windows (``block_table_windows``)
-    and their absolute spans (``block_table_spans``). The expansion fills
-    omitted columns with null holes before the window and padding after it.
-    With ``host_tables`` the tables are also rebuilt in pinned host memory,
-    so a backend planning an extend from them reads them without a D2H sync.
+    rebuilds the expanded groups into one device storage; the returned
+    per-group views share it, which is the precondition of the routers'
+    one-launch fill of every group (``GroupTableStacks.fill``). Per-group
+    uploads would fail its same-storage check and fall back to one launch per
+    group. The copy carries the scheduler's compact row windows
+    (``block_table_windows``) and their absolute spans
+    (``block_table_spans``). The expansion fills omitted columns with null
+    holes before the window and padding after it. With ``host_tables`` the
+    tables are also rebuilt in pinned host memory, so a backend planning an
+    extend from them reads them without a D2H sync.
 
     Structural contract checks run whenever bounds or expected groups are
     supplied. Every page ID is scanned against the bounds, and every row
@@ -999,11 +1025,14 @@ def packed_block_tables_from_forward_op(
             packed buffer and the returned views follow it.
         max_page_id: Optional common inclusive upper bound for page IDs.
         max_page_ids: Optional per-group inclusive upper bounds.
+        compact_group_ids: Optional group IDs to return as unexpanded
+            ``CompactWindowTable`` views instead of dense expanded tables.
+            Cannot be combined with ``host_tables=True``.
 
     Returns:
         Device and (with ``host_tables``) host per-group tensor views in
         ``expected_group_ids`` order when supplied, otherwise preserving
-        producer order, together with the row spans read while packing.
+        producer order, together with row spans and any compact windows.
 
     Raises:
         ValueError: If strict contract validation or a row span fails before
@@ -1011,6 +1040,8 @@ def packed_block_tables_from_forward_op(
     """
     if max_page_id is not None and max_page_ids is not None:
         raise ValueError("pass max_page_id or max_page_ids, not both")
+    if compact_group_ids and host_tables:
+        raise ValueError("compact_group_ids cannot be combined with host_tables")
     strict_validation = (
         expected_group_ids is not None
         or max_page_id is not None
@@ -1060,6 +1091,13 @@ def packed_block_tables_from_forward_op(
         ordered_items = [windows_by_id[group_id] for group_id in expected_group_ids]
     else:
         ordered_items = window_items
+    if compact_group_ids:
+        unknown_compact = compact_group_ids - {key for key, _, _ in ordered_items}
+        if unknown_compact:
+            raise ValueError(
+                "compact_group_ids contains unknown cache groups: "
+                f"{sorted(unknown_compact)}"
+            )
     if strict_validation:
         for group_id, arr, _ in ordered_items:
             if not isinstance(arr, np.ndarray):
@@ -1090,9 +1128,13 @@ def packed_block_tables_from_forward_op(
     device = torch.device(device) if isinstance(device, str) else device
     out: dict[str, torch.Tensor] = {}
     out_cpu: dict[str, torch.Tensor] = {}
+    compact_out: dict[str, CompactWindowTable] = {}
     # (key, window, absolute columns, offset in packed storage, row starts)
     packable: list[tuple[str, np.ndarray, int, int, np.ndarray]] = []
+    # (key, window, absolute columns, row starts)
+    compact_items: list[tuple[str, np.ndarray, int, np.ndarray]] = []
     empty_groups: list[tuple[str, int]] = []
+    empty_compact: list[tuple[str, int]] = []
     total = 0
     for key, arr, columns in ordered_items:
         if num_reqs is not None and arr.shape[0] != num_reqs:
@@ -1106,8 +1148,6 @@ def packed_block_tables_from_forward_op(
             raise ValueError(f"cache group {key!r} has invalid absolute columns")
         if strict_validation and columns == 0:
             raise ValueError(f"cache group {key!r} has zero width")
-        if total + arr.shape[0] * columns >= 1 << 31:
-            raise ValueError("block tables beyond 2**31 entries need int64 row fields")
         spans = spans_by_id.get(key)
         if (
             not isinstance(spans, np.ndarray)
@@ -1138,31 +1178,58 @@ def packed_block_tables_from_forward_op(
                 )
         if columns == 0:
             # Kept out of the pack: CacheBatchMetadata rejects a zero-width table.
-            empty_groups.append((key, arr.shape[0]))
+            if key in compact_group_ids:
+                empty_compact.append((key, arr.shape[0]))
+            else:
+                empty_groups.append((key, arr.shape[0]))
             continue
+        if key in compact_group_ids:
+            compact_items.append((key, arr, columns, first))
+            continue
+        if total + arr.shape[0] * columns >= 1 << 31:
+            raise ValueError("block tables beyond 2**31 entries need int64 row fields")
         packable.append((key, arr, columns, total, first))
         total += arr.shape[0] * columns
     for key, rows in empty_groups:
         out[key] = torch.empty((rows, 0), dtype=torch.int32, device=device)
         if host_tables:
             out_cpu[key] = torch.empty((rows, 0), dtype=torch.int32)
-    if not packable:
-        return PackedBlockTables(out, out_cpu, spans_by_id)
+    for key, rows in empty_compact:
+        compact_out[key] = CompactWindowTable(
+            windows=torch.empty((rows, 0), dtype=torch.int32, device=device),
+            first_cols=torch.zeros((rows,), dtype=torch.int32, device=device),
+            columns=0,
+        )
+    if not packable and not compact_items:
+        return PackedBlockTables(out, out_cpu, spans_by_id, compact_out)
     pin_memory = device.type in ("cuda", "npu")
     from tokenspeed_kernel.ops.metadata import uses_compact_block_table_upload
 
-    if uses_compact_block_table_upload(
+    if packable and uses_compact_block_table_upload(
         device,
         host_tables=host_tables,
         absolute_entries=total,
         window_shapes=(arr.shape for _, arr, _, _, _ in packable),
     ):
-        packed = _expand_packed_windows(packable, total, device, pin_memory)
+        packed, uploaded_compact = _expand_packed_windows(
+            packable, compact_items, total, device, pin_memory
+        )
+        compact_out.update(uploaded_compact)
         if host_tables:
             staged = _stage_packed_tables(packable, total, pin_memory=pin_memory)
     else:
-        staged = _stage_packed_tables(packable, total, pin_memory=pin_memory)
-        packed = staged.to(device, non_blocking=True)
+        staged, compact_offsets = _stage_packed_tables_with_compact(
+            packable, compact_items, total, pin_memory=pin_memory
+        )
+        # Keep the host mirror independent of in-place state row padding,
+        # even when the destination device is also CPU.
+        packed = staged.to(device, non_blocking=True, copy=host_tables)
+        for key, fc_off, win_off, rows, width, columns in compact_offsets:
+            compact_out[key] = CompactWindowTable(
+                windows=packed[win_off : win_off + rows * width].view(rows, width),
+                first_cols=packed[fc_off : fc_off + rows],
+                columns=columns,
+            )
     if host_tables:
         for key, arr, columns, offset, _ in packable:
             shape = (arr.shape[0], columns)
@@ -1172,11 +1239,23 @@ def packed_block_tables_from_forward_op(
         shape = (arr.shape[0], columns)
         size = shape[0] * shape[1]
         out[key] = packed[offset : offset + size].view(shape)
-    return PackedBlockTables(out, out_cpu, spans_by_id)
+    return PackedBlockTables(out, out_cpu, spans_by_id, compact_out)
 
 
 def _stage_packed_tables(packable, total: int, *, pin_memory: bool) -> torch.Tensor:
-    staged = torch.empty(total, dtype=torch.int32, pin_memory=pin_memory)
+    staged, _ = _stage_packed_tables_with_compact(
+        packable, (), total, pin_memory=pin_memory
+    )
+    return staged
+
+
+def _stage_packed_tables_with_compact(
+    packable, compact_items, total: int, *, pin_memory: bool
+) -> tuple[torch.Tensor, list[tuple[str, int, int, int, int, int]]]:
+    compact_entries = sum(arr.shape[0] + arr.size for _, arr, _, _ in compact_items)
+    staged = torch.empty(
+        total + compact_entries, dtype=torch.int32, pin_memory=pin_memory
+    )
     staged_np = staged.numpy()
     for _, arr, columns, offset, first in packable:
         rows, width = arr.shape
@@ -1198,10 +1277,25 @@ def _stage_packed_tables(packable, total: int, *, pin_memory: bool) -> torch.Ten
                 destination[:start] = 0
                 destination[start : start + width] = source
                 destination[start + width :] = -1
-    return staged
+    cursor = total
+    compact_offsets: list[tuple[str, int, int, int, int, int]] = []
+    for key, arr, columns, first in compact_items:
+        rows, width = arr.shape
+        fc_off = cursor
+        staged_np[fc_off : fc_off + rows] = first
+        cursor += rows
+        win_off = cursor
+        if arr.size:
+            np.copyto(
+                staged_np[win_off : win_off + arr.size].reshape(rows, width),
+                arr,
+            )
+            cursor += arr.size
+        compact_offsets.append((key, fc_off, win_off, rows, width, columns))
+    return staged, compact_offsets
 
 
-def _expand_packed_windows(packable, total, device, pin_memory):
+def _expand_packed_windows(packable, compact_items, total, device, pin_memory):
     from tokenspeed_kernel.ops.metadata import (
         BLOCK_TABLE_ROW_FIELDS,
         expand_block_table_rows,
@@ -1210,13 +1304,18 @@ def _expand_packed_windows(packable, total, device, pin_memory):
     num_rows = sum(arr.shape[0] for _, arr, _, _, _ in packable)
     fields = num_rows * BLOCK_TABLE_ROW_FIELDS
     num_values = sum(arr.size for _, arr, _, _, _ in packable)
+    compact_entries = sum(arr.shape[0] + arr.size for _, arr, _, _ in compact_items)
     # Fresh pinned stages per step (event-fenced; reuse races overlap).
     # arr is a read-only zero-copy view over the C++ buffer; np.copyto
     # reads it into our own writable pinned tensors (never writes back).
-    upload = torch.empty(fields + num_values, dtype=torch.int32, pin_memory=pin_memory)
+    upload = torch.empty(
+        fields + num_values + compact_entries,
+        dtype=torch.int32,
+        pin_memory=pin_memory,
+    )
     upload_np = upload.numpy()
     row_fields = upload_np[:fields].reshape(num_rows, BLOCK_TABLE_ROW_FIELDS)
-    values = upload_np[fields:]
+    values = upload_np[fields : fields + num_values]
     row_at = value_at = 0
     for _, arr, columns, offset, first in packable:
         rows, width = arr.shape
@@ -1231,12 +1330,36 @@ def _expand_packed_windows(packable, total, device, pin_memory):
         np.copyto(windows, arr)
         row_at += rows
         value_at += rows * width
+    cursor = fields + num_values
+    compact_offsets: list[tuple[str, int, int, int, int, int]] = []
+    for key, arr, columns, first in compact_items:
+        rows, width = arr.shape
+        fc_off = cursor
+        upload_np[fc_off : fc_off + rows] = first
+        cursor += rows
+        win_off = cursor
+        if arr.size:
+            np.copyto(
+                upload_np[win_off : win_off + arr.size].reshape(rows, width),
+                arr,
+            )
+            cursor += arr.size
+        compact_offsets.append((key, fc_off, win_off, rows, width, columns))
     upload = upload.to(device, non_blocking=True)
     packed = torch.empty(total, dtype=torch.int32, device=device)
     expand_block_table_rows(
-        upload[:fields].view(num_rows, BLOCK_TABLE_ROW_FIELDS), upload[fields:], packed
+        upload[:fields].view(num_rows, BLOCK_TABLE_ROW_FIELDS),
+        upload[fields : fields + num_values],
+        packed,
     )
-    return packed
+    compact_out: dict[str, CompactWindowTable] = {}
+    for key, fc_off, win_off, rows, width, columns in compact_offsets:
+        compact_out[key] = CompactWindowTable(
+            windows=upload[win_off : win_off + rows * width].view(rows, width),
+            first_cols=upload[fc_off : fc_off + rows],
+            columns=columns,
+        )
+    return packed, compact_out
 
 
 def _classify_param(name: str) -> str:

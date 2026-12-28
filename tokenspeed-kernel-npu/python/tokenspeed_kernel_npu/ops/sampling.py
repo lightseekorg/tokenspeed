@@ -48,6 +48,17 @@ for _name in (
         )
 
 
+def resolve_draft_writer():
+    """Older sampling extensions only provide the ordinary probability sampler."""
+    packet = getattr(torch.ops.custom, "npu_post_topk_sample", None)
+    op = getattr(packet, "draft", None)
+    if op is None or not torch._C._dispatch_has_kernel_for_dispatch_key(
+        op.name(), "PrivateUse1"
+    ):
+        return None
+    return op
+
+
 @dataclass(frozen=True)
 class SamplingWorkspace:
     """Retain the operator-allocated scratch tensors across graph replay."""
@@ -347,6 +358,7 @@ __all__ = [
     "mega_verify_sampling",
     "min_p_renorm_prob",
     "prepare_sampling_scores",
+    "resolve_draft_writer",
     "sample_from_probs",
     "verify_chain_greedy",
 ]

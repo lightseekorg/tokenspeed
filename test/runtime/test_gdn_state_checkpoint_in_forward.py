@@ -184,6 +184,8 @@ class TestGdnStateCheckpointInForward:
             num_v_heads=self.H,
             qk_l2norm=True,
             interval_granularity=PAGE,
+            num_householder=1,
+            decay_lower_bound=None,
         ):
             pytest.skip("no GDN prefill kernel stores state checkpoints here")
         self.ts = ts
@@ -689,6 +691,8 @@ def test_startup_refuses_a_state_consumer_that_cannot_store_the_checkpoint(
         num_v_heads=16,
         qk_l2norm=True,
         interval_granularity=64,
+        num_householder=1,
+        decay_lower_bound=None,
     ):
         pytest.skip("no GDN prefill kernel stores state checkpoints here")
     config, spec = _mamba_config_pair(

@@ -31,9 +31,7 @@ import warnings
 from collections.abc import Callable
 from typing import Any
 
-import huggingface_hub
 import torch
-from huggingface_hub import snapshot_download
 from transformers import (
     AutoConfig,
     AutoTokenizer,
@@ -44,6 +42,7 @@ from transformers import (
 )
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
+from tokenspeed.runtime import model_hub
 from tokenspeed.runtime.configs import (
     DeepseekV41Config,
     DeepseekV41TextConfig,
@@ -71,6 +70,7 @@ from tokenspeed.runtime.configs import (
 from tokenspeed.runtime.configs.beam_config import BeamConfig
 from tokenspeed.runtime.configs.ergo_config import ErgoConfig
 from tokenspeed.runtime.configs.glm53_flash_config import Glm53FlashConfig
+from tokenspeed.runtime.configs.glm_loop_config import GlmLoopConfig
 from tokenspeed.runtime.configs.nemotron_h_config import NemotronHConfig
 from tokenspeed.runtime.configs.qwen4_exp_config import (
     QWEN4_ARCHITECTURES,
@@ -79,10 +79,11 @@ from tokenspeed.runtime.configs.qwen4_exp_config import (
     qwen4_moe_runtime_config,
 )
 from tokenspeed.runtime.hf_hub_retry import call_with_hf_rate_limit_retry
+from tokenspeed.runtime.model_hub import snapshot_download
 from tokenspeed.runtime.utils import lru_cache_frozenset
+from tokenspeed.runtime.utils.smg_tokenizer import _TURN_FINAL_STOP_TOKEN_TEXTS
 
 _HF_COMMIT_HASH_RE = re.compile(r"[0-9a-f]{40}")
-_TURN_FINAL_STOP_TOKEN_TEXTS = ("<|eom_id|>", "<|eot|>")
 logger = logging.getLogger(__name__)
 
 _CONFIG_REGISTRY: dict[str, type[PretrainedConfig]] = {
@@ -110,6 +111,7 @@ _CONFIG_REGISTRY: dict[str, type[PretrainedConfig]] = {
     Inkling2MTPConfig.model_type: Inkling2MTPConfig,
     Inkling2VisionConfig.model_type: Inkling2VisionConfig,
     Glm53FlashConfig.model_type: Glm53FlashConfig,
+    GlmLoopConfig.model_type: GlmLoopConfig,
     NemotronHConfig.model_type: NemotronHConfig,
     MuseSparkConfig.model_type: MuseSparkConfig,
     "glm5_next": Glm53FlashConfig,
@@ -134,13 +136,13 @@ def _resolve_registered_config(
         return _CONFIG_REGISTRY[model_type]
     architectures = raw_config.get("architectures") or ()
     architecture = architectures[0] if architectures else ""
-    # Allow exports identified by architecture when Transformers has no parser.
-    if model_type not in CONFIG_MAPPING and not (
-        trust_remote_code and "AutoConfig" in (raw_config.get("auto_map") or {})
-    ):
-        config_class = QWEN4_MOE_CONFIGS.get(model_type) or (
-            QWEN4_MOE_ARCHITECTURE_CONFIGS.get(architecture)
-        )
+    if not (trust_remote_code and "AutoConfig" in (raw_config.get("auto_map") or {})):
+        # Newer Transformers releases parse these types too, but default
+        # indexer_n_heads, which enables QSA for checkpoints without an indexer.
+        config_class = QWEN4_MOE_CONFIGS.get(model_type)
+        # Allow exports identified by architecture when Transformers has no parser.
+        if config_class is None and model_type not in CONFIG_MAPPING:
+            config_class = QWEN4_MOE_ARCHITECTURE_CONFIGS.get(architecture)
         if config_class is not None:
             return config_class
     return _ARCHITECTURE_CONFIG_REGISTRY.get(architecture)
@@ -529,7 +531,7 @@ def get_config(
                 model,
                 revision=revision,
                 ignore_patterns=["*.pt", "*.safetensors", "*.bin"],
-                local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+                local_files_only=model_hub.is_offline(),
             )
 
         with get_lock(model):
@@ -705,6 +707,8 @@ def get_config(
         "Glm53FlashForConditionalGeneration",
         "Glm53FlashForConditionalGenerationNextN",
         "Glm53FlashConfig",
+        "GlmLoopForConditionalGeneration",
+        "GlmLoopForConditionalGenerationNextN",
         "Qwen3_5MoeForConditionalGeneration",
         "Qwen3_5MoeForConditionalGenerationNextN",
         "Qwen3_5MoeConfig",
@@ -767,7 +771,7 @@ def get_generation_config(
                     model,
                     revision=revision,
                     ignore_patterns=["*.pt", "*.safetensors", "*.bin"],
-                    local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+                    local_files_only=model_hub.is_offline(),
                 )
 
             with get_lock(model):
@@ -936,6 +940,41 @@ def _wrap_deepseek_tokenizer(
     return wrapped_tokenizer
 
 
+def _download_tokenizer_files(tokenizer_name: str, revision: str | None) -> str:
+    """Download a Hub repository's tokenizer files; the caller holds its lock."""
+    return call_with_hf_rate_limit_retry(
+        f"downloading tokenizer files of {tokenizer_name}",
+        lambda: snapshot_download(
+            tokenizer_name,
+            revision=revision,
+            ignore_patterns=["*.pt", "*.safetensors", "*.bin"],
+            local_files_only=model_hub.is_offline(),
+        ),
+    )
+
+
+def get_tokenizer_dir(
+    tokenizer_name: str,
+    *,
+    revision: str | None = None,
+    download_dir: str | None = None,
+) -> str:
+    """The local directory of the tokenizer files ``get_tokenizer`` loads
+    for the same arguments, downloaded the same way when they are remote."""
+    from tokenspeed.runtime.model_loader.object_store import (
+        resolve_checkpoint_metadata_dir,
+    )
+    from tokenspeed.runtime.model_loader.weight_utils import get_lock
+
+    resolved_dir = resolve_checkpoint_metadata_dir(
+        tokenizer_name, download_dir=download_dir, sync=True
+    )
+    if resolved_dir is not None:
+        return resolved_dir
+    with get_lock(tokenizer_name):
+        return _download_tokenizer_files(tokenizer_name, revision)
+
+
 def get_tokenizer(
     tokenizer_name: str,
     *args,
@@ -1057,18 +1096,9 @@ def get_tokenizer(
     else:
         from tokenspeed.runtime.model_loader.weight_utils import get_lock
 
-        def download_tokenizer_files() -> str:
-            return snapshot_download(
-                tokenizer_name,
-                revision=tokenizer_revision,
-                ignore_patterns=["*.pt", "*.safetensors", "*.bin"],
-                local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
-            )
-
         with get_lock(tokenizer_name):
-            tokenizer_path = call_with_hf_rate_limit_retry(
-                f"downloading tokenizer files of {tokenizer_name}",
-                download_tokenizer_files,
+            tokenizer_path = _download_tokenizer_files(
+                tokenizer_name, tokenizer_revision
             )
             snapshot_revision = _snapshot_commit_hash(tokenizer_path)
             if trust_remote_code and snapshot_revision is not None:

@@ -463,11 +463,14 @@ def gdn_retained_round_kernel(
     STATE_DTYPE: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
     SINGLE_HISTORY_TILE: tl.constexpr,
+    SPLIT_FIRST: tl.constexpr,
 ):
     """Prepare live pages or publish acceptance in one cross-layer launch."""
-    row = tl.program_id(0).to(tl.int64)
+    SPLIT_AXIS: tl.constexpr = 0 if SPLIT_FIRST else 2
+    row = tl.program_id(2 - SPLIT_AXIS).to(tl.int64)
     layer = tl.program_id(1).to(tl.int64)
-    split = tl.program_id(2)
+    split = tl.program_id(SPLIT_AXIS)
+    splits = tl.num_programs(SPLIT_AXIS)
     slot = tl.load(slots + row).to(tl.int64)
     owned = (slot > 0) & (slot < slot_count - 1)
     group = tl.load(group_indices + layer)
@@ -510,7 +513,7 @@ def gdn_retained_round_kernel(
         stride = tl.load(state_strides + layer)
         slot_records = records + layer * record_layer_stride + slot * record_slot_stride
         tiles: tl.constexpr = HV * tl.cdiv(K, BK) * tl.cdiv(V, BV)
-        for tile in tl.range(split, tiles, tl.num_programs(2), num_stages=1):
+        for tile in tl.range(split, tiles, splits, num_stages=1):
             _fold_retained_tile(
                 base + source * stride,
                 base + destination * stride,
@@ -536,9 +539,7 @@ def gdn_retained_round_kernel(
             channel_stride = tl.load(strides + 1)
             tap_stride = tl.load(strides + 2)
             ring_slot = ring + layer * ring_layer_stride + slot * ring_slot_stride
-            for tile in tl.range(
-                split, tl.cdiv(CHANNELS, CONV_BLOCK), tl.num_programs(2)
-            ):
+            for tile in tl.range(split, tl.cdiv(CHANNELS, CONV_BLOCK), splits):
                 _write_retained_taps(
                     ring_slot,
                     conv + destination * page_stride,

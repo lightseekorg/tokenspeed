@@ -808,6 +808,7 @@ class InklingGate(nn.Module):
             routed_scaling_factor=self.route_scale,
             num_sink_experts=self.n_shared,
             sink_global_scale=self.global_scale,
+            router_bias_space="score",
         )
 
     def forward(

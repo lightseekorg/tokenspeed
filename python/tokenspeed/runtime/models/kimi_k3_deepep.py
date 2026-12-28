@@ -130,6 +130,7 @@ class KimiLinearMoEDeepEP(nn.Module):
             routed_scaling_factor=self.routed_scaling_factor,
             output_format=TopKOutputFormat.STANDARD,
             topk_weights_dtype=torch.float32,
+            router_bias_space="score",
         )
         self.routed_expert_down_proj = Kimi3LatentProjection(
             config.hidden_size,
