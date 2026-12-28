@@ -719,12 +719,17 @@ class TestRequestHandlerProtonProfile:
         ), mock.patch.object(profiler_mod, "start_profiling"), mock.patch.object(
             profiler_mod, "stop_profiling"
         ) as stop_profiling:
+            start_result = self.handler.profile(_start_req(self.output_dir))
+            assert start_result.success
+            self.profile_sync.assert_called_once_with(
+                self.handler._profile_sync_buf, group=self.handler.attn_tp_cpu_group
+            )
+            self.profile_sync.reset_mock()
 
             def sync_after_finalize(tensor, group):
                 assert stop_profiling.called
 
             self.profile_sync.side_effect = sync_after_finalize
-            self.handler.profile(_start_req(self.output_dir))
             result = self.handler.profile(ProfileReq(type=ProfileReqType.STOP_PROFILE))
 
         assert result.success
@@ -767,12 +772,40 @@ class TestRequestHandlerProtonProfile:
             "stop_profiling",
             side_effect=RuntimeError("finalize failed"),
         ):
-            self.handler.profile(_start_req(self.output_dir))
+            start_result = self.handler.profile(_start_req(self.output_dir))
+            assert start_result.success
+            self.profile_sync.assert_called_once_with(
+                self.handler._profile_sync_buf, group=self.handler.attn_tp_cpu_group
+            )
+            self.profile_sync.reset_mock()
             result = self.handler.profile(ProfileReq(type=ProfileReqType.STOP_PROFILE))
 
         assert not (result.success)
         assert ("Failed to finalize Proton profiling") in (result.message)
         assert not (self.handler.profile_in_progress)
+        self.profile_sync.assert_called_once_with(
+            self.handler._profile_sync_buf, group=self.handler.attn_tp_cpu_group
+        )
+
+    def test_start_profile_syncs_and_unwinds_peer_on_proton_failure(self):
+        self.handler.attn_tp_cpu_group = object()
+
+        def peer_reports_error(tensor, group):
+            assert int(tensor.item()) == 0
+            tensor.fill_(1)
+
+        with mock.patch.object(
+            profiler_mod, "proton_available", return_value=True
+        ), mock.patch.object(profiler_mod, "start_profiling"), mock.patch.object(
+            profiler_mod, "stop_profiling"
+        ) as stop_profiling:
+            self.profile_sync.side_effect = peer_reports_error
+            result = self.handler.profile(_start_req(self.output_dir))
+
+        assert not result.success
+        assert "peer rank failed to start Proton profiling" in result.message
+        assert not self.handler.profile_in_progress
+        stop_profiling.assert_called_once()
         self.profile_sync.assert_called_once_with(
             self.handler._profile_sync_buf, group=self.handler.attn_tp_cpu_group
         )

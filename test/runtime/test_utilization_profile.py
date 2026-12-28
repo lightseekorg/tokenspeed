@@ -2533,8 +2533,10 @@ def test_profiler_proton_mkdir_failure_syncs_and_stage_predicate_handles_failure
 
     from tokenspeed.runtime.engine import profiler as profiler_mod
     from tokenspeed.runtime.engine.profiler import Profiler
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 
-    # 1. Stage-based profiling failure in start_profile must not crash _profile_batch_predicate.
+    # 1. Stage-based profiling failure in start_profile must sync across ranks even
+    #    without a timeline config and must not crash _profile_batch_predicate.
     monkeypatch.delenv("TOKENSPEED_TIMELINE_CONFIG", raising=False)
     monkeypatch.setattr(profiler_mod, "proton_available", lambda: True)
     monkeypatch.setattr(
@@ -2549,9 +2551,15 @@ def test_profiler_proton_mkdir_failure_syncs_and_stage_predicate_handles_failure
         server_args=SimpleNamespace(enable_eplb=False),
         device=None,
         attn_mapping=SimpleNamespace(has_dp=False, tp_rank=0, dp_rank=0),
-        sync_size=1,
+        sync_size=2,
         sync_group=None,
         host_spans=None,
+    )
+    stage_syncs: list[bool] = []
+    monkeypatch.setattr(
+        prof_stage,
+        "_profile_sync",
+        lambda *, local_error=False: (stage_syncs.append(local_error), local_error)[1],
     )
     assert prof_stage.init_profile(
         output_dir=str(tmp_path / "stage-out"),
@@ -2563,15 +2571,10 @@ def test_profiler_proton_mkdir_failure_syncs_and_stage_predicate_handles_failure
         profile_by_stage=True,
         profile_id="p-stage",
     ).success
-    fake_extend = SimpleNamespace(
-        name="EXTEND",
-        is_extend_or_mixed=lambda: True,
-        is_decode=lambda: False,
-        is_idle=lambda: False,
-    )
     # Must return cleanly without TypeError when init_profiler() resets counters to None.
-    prof_stage._profile_batch_predicate(fake_extend)
+    prof_stage._profile_batch_predicate(ForwardMode.EXTEND)
     assert prof_stage.profiler_prefill_ct is None
+    assert stage_syncs == [True]
 
     # 2. mkdir failure during Proton startup must still enter _profile_sync.
     cfg_path = tmp_path / "cupti-mk.json"

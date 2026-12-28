@@ -591,10 +591,8 @@ class Profiler:
             except Exception as exc:
                 logger.exception("Failed to start Proton profiling")
                 local_proton_error = exc
-            any_proton_error = (
-                self._profile_sync(local_error=local_proton_error is not None)
-                if timeline_window_active
-                else (local_proton_error is not None)
+            any_proton_error = self._profile_sync(
+                local_error=local_proton_error is not None
             )
             if any_proton_error:
                 if local_proton_error is None:
