@@ -419,20 +419,34 @@ impl DiskTier {
         // ring with 2 MiB HugeTLB avoids normal-RAM pressure and eliminates
         // `IORING_REGISTER_BUFFERS` / RDMA 4K-page overhead, while falling
         // back cleanly to standard pages if the HugeTLB pool is exhausted.
-        let ring = (ring_bytes > 0)
-            .then(|| {
-                if ts_disk::is_hugetlb_range(host.base, host.len) {
+        // Classify the Host pool at most once and pass the known flags to
+        // `Executor` so `io_uring` startup does not scan `/proc/self/smaps` a
+        // second time.
+        let (ring, executor) = if ring_bytes > 0 {
+            let host_is_hugetlb = ts_disk::is_hugetlb_range(host.base, host.len);
+            let ring = Arc::new(
+                if host_is_hugetlb {
                     Memory::map_prefer_hugetlb(ring_bytes)
                 } else {
                     Memory::map(ring_bytes)
                 }
-            })
-            .transpose()
-            .map_err(|error| DiskError::Settings(format!("the push staging ring: {error}")))?
-            .map(Arc::new);
-        let mut regions = vec![(host.base, host.len)];
-        regions.extend(ring.iter().map(|ring| (ring.address(), ring.size())));
-        let executor = Arc::new(Executor::start(file, &regions, settings.executor)?);
+                .map_err(|error| DiskError::Settings(format!("the push staging ring: {error}")))?,
+            );
+            let regions = [
+                (host.base, host.len, host_is_hugetlb),
+                (ring.address(), ring.size(), ring.is_hugetlb()),
+            ];
+            let executor = Arc::new(Executor::start_with_hugetlb_flags(
+                file,
+                &regions,
+                settings.executor,
+            )?);
+            (Some(ring), executor)
+        } else {
+            let regions = [(host.base, host.len)];
+            let executor = Arc::new(Executor::start(file, &regions, settings.executor)?);
+            (None, executor)
+        };
         executor.retain_until_retired(Arc::clone(&settings.host_owner));
         if let Some(ring) = &ring {
             // Keep the peer staging ring mapped until shutdown confirms every
@@ -1705,5 +1719,135 @@ mod tests {
             staging_plan_with_coalesce(ALIGNMENT, usize::MAX, true),
             Err(DiskError::Settings(_))
         ));
+    }
+
+    #[test]
+    fn push_ring_matches_host_hugetlb_backing_and_reads_from_disk() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        };
+        use ts_disk::{Backend, RegistrationMode};
+        use ts_l3::GroupLayout;
+
+        // Non-HugeTLB Host pool keeps a standard non-HugeTLB staging ring.
+        let (mut ordinary_tier, _ordinary_file, _ordinary_host) = sharded_tier(ALIGNMENT);
+        let (_, _, ordinary_ring, _, _) = ordinary_tier.push_source().unwrap();
+        assert!(!ordinary_ring.is_hugetlb());
+        ordinary_tier.close(Duration::from_secs(5));
+
+        // HugeTLB Host pool selects a 2 MiB HugeTLB staging ring whose
+        // underlying mapping (2 MiB) is larger than its logical size
+        // (`2 * ALIGNMENT`) and uses unregistered O_DIRECT on io_uring.
+        let mut huge_host = match Memory::map_hugetlb(2 * ALIGNMENT) {
+            Ok(mem) => mem,
+            Err(error) => {
+                eprintln!("skipping HugeTLB DiskTier check: 2 MiB HugeTLB unavailable ({error})");
+                return;
+            }
+        };
+        assert!(huge_host.is_hugetlb());
+        let pattern: Vec<u8> = (0..ALIGNMENT)
+            .map(|i| ((i * 37 + 5) & 0xff) as u8)
+            .collect();
+        huge_host.write_at(0, &pattern);
+        let huge_host = Arc::new(huge_host);
+
+        static NEXT_HUGE_FILE: AtomicUsize = AtomicUsize::new(0);
+        let test_dir = std::env::var_os("TS_DISK_TEST_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let file = Scratch(test_dir.join(format!(
+            "ts-control-disk-hugetlb-{}-{}",
+            std::process::id(),
+            NEXT_HUGE_FILE.fetch_add(1, Ordering::Relaxed),
+        )));
+        let layout = HostLayout {
+            groups: vec![GroupLayout {
+                packing: 1,
+                block_bytes: ALIGNMENT,
+                shard_count: 1,
+            }],
+            lcm_block_bytes: ALIGNMENT,
+            num_lcm_blocks: 2,
+            owner_rank: 0,
+            tp_rank: 0,
+        };
+        let mut tier = DiskTier::start(
+            &DiskSettings {
+                file: file.0.clone(),
+                file_bytes: (2 * ALIGNMENT) as u64,
+                executor: ExecutorConfig {
+                    backend: Backend::IoUring,
+                    queue_depth: 2,
+                    write_queue_depth: 1,
+                    max_io_bytes: ALIGNMENT,
+                    write_bytes_per_second: 1 << 30,
+                },
+                host: HostBuffer {
+                    base: huge_host.address(),
+                    len: huge_host.size(),
+                },
+                host_owner: huge_host.clone(),
+                host_layout: layout.clone(),
+                disk_layout: layout,
+                max_operations: 4,
+                push_ring_bytes: 2 * ALIGNMENT,
+            },
+            None,
+        )
+        .unwrap();
+
+        let (executor, _, ring, _, _) = tier.push_source().unwrap();
+        assert!(ring.is_hugetlb());
+        assert_eq!(ring.size(), 2 * ALIGNMENT);
+        assert_eq!(
+            executor.stats().uring_registration_mode,
+            RegistrationMode::Unregistered
+        );
+
+        // Write from the HugeTLB Host pool to disk, then read into the HugeTLB
+        // staging ring and verify byte-for-byte.
+        let (tx, rx) = mpsc::channel();
+        executor
+            .submit(
+                Job {
+                    direction: Direction::Write,
+                    ios: vec![Io {
+                        file_offset: 0,
+                        address: huge_host.address(),
+                        len: ALIGNMENT,
+                    }],
+                },
+                move |report| {
+                    let _ = tx.send(report.outcome);
+                },
+            )
+            .unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(()));
+
+        let (tx, rx) = mpsc::channel();
+        executor
+            .submit(
+                Job {
+                    direction: Direction::Read,
+                    ios: vec![Io {
+                        file_offset: 0,
+                        address: ring.address(),
+                        len: ALIGNMENT,
+                    }],
+                },
+                move |report| {
+                    let _ = tx.send(report.outcome);
+                },
+            )
+            .unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(()));
+
+        let mut got = vec![0u8; ALIGNMENT];
+        ring.read_at(0, &mut got);
+        assert_eq!(got, pattern);
+        assert_eq!(executor.stats().actual_bounce_io_bytes_total, 0);
+        tier.close(Duration::from_secs(5));
     }
 }

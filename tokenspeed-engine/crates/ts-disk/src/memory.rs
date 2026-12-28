@@ -517,13 +517,23 @@ unsafe impl Sync for Memory {}
 #[cfg(target_os = "linux")]
 const HUGEPAGE_2M: usize = 2 << 20;
 
+/// Fault one byte per 2 MiB page via `readv` from `/dev/zero`.
+///
+/// Unlike a userspace store, a kernel copy returns `EFAULT` (or a short read)
+/// if the cgroup hugetlb quota or NUMA mempolicy rejects the allocation,
+/// instead of terminating the process with `SIGBUS`.
+///
+/// # Safety
+///
+/// `base..base + mapped_len` must be a writable mapping exclusively owned by
+/// the caller (with no concurrent readers or writers), and `mapped_len` must
+/// be a multiple of [`HUGEPAGE_2M`].
 #[cfg(target_os = "linux")]
-pub(crate) fn prefault_hugetlb_pages(base: NonNull<u8>, mapped_len: usize) -> io::Result<()> {
+pub(crate) unsafe fn prefault_hugetlb_pages(
+    base: NonNull<u8>,
+    mapped_len: usize,
+) -> io::Result<()> {
     debug_assert_eq!(mapped_len % HUGEPAGE_2M, 0);
-    // Fault one byte per 2 MiB page via `readv` from `/dev/zero`. Unlike a
-    // userspace store, a kernel copy returns `EFAULT` (or a short read) if the
-    // cgroup hugetlb quota or NUMA mempolicy rejects the allocation, instead of
-    // terminating the process with `SIGBUS`.
     const MAX_BATCH_PAGES: usize = 1024;
     let zeros = File::open("/dev/zero")?;
     let mut iovs = Vec::with_capacity(MAX_BATCH_PAGES);
@@ -669,7 +679,9 @@ impl Memory {
                     );
                 }
             }
-            prefault_hugetlb_pages(mem.base, mapped_len)?;
+            // SAFETY: `mem.base..mem.base + mapped_len` is the writable 2 MiB-
+            // aligned mapping just created above and exclusively owned by `mem`.
+            unsafe { prefault_hugetlb_pages(mem.base, mapped_len) }?;
             Ok(mem)
         }
         #[cfg(not(target_os = "linux"))]
@@ -1070,16 +1082,23 @@ mod tests {
         // `map_hugetlb` reports `is_hugetlb() == true`, preserves logical size,
         // and releases pages cleanly on drop.
         #[cfg(target_os = "linux")]
-        if let Ok(mut huge) = Memory::map_hugetlb(logical) {
-            assert!(huge.is_hugetlb());
-            assert_eq!(huge.size(), logical);
-            assert!(super::is_hugetlb_range(huge.address(), huge.size()));
-            assert!(huge.mapped_len >= logical);
-            assert_eq!(huge.mapped_len % super::HUGEPAGE_2M, 0);
-            huge.write_at(logical - pattern.len(), &pattern);
-            let mut got = vec![0u8; pattern.len()];
-            huge.read_at(logical - pattern.len(), &mut got);
-            assert_eq!(got, pattern);
+        match Memory::map_hugetlb(logical) {
+            Ok(mut huge) => {
+                assert!(huge.is_hugetlb());
+                assert_eq!(huge.size(), logical);
+                assert!(super::is_hugetlb_range(huge.address(), huge.size()));
+                assert!(huge.mapped_len >= logical);
+                assert_eq!(huge.mapped_len % super::HUGEPAGE_2M, 0);
+                huge.write_at(logical - pattern.len(), &pattern);
+                let mut got = vec![0u8; pattern.len()];
+                huge.read_at(logical - pattern.len(), &mut got);
+                assert_eq!(got, pattern);
+            }
+            Err(error) => {
+                eprintln!(
+                    "skipping direct Memory::map_hugetlb check: 2 MiB HugeTLB unavailable ({error})"
+                );
+            }
         }
     }
 }

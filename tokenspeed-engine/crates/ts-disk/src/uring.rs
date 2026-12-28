@@ -345,6 +345,7 @@ impl Buffers {
         let mut bounce_pool = None;
         Self::register_with_pool(
             buffers,
+            None,
             depth,
             max_io_bytes,
             &mut bounce_pool,
@@ -376,20 +377,28 @@ impl Buffers {
 
     fn register_with_pool(
         buffers: &[libc::iovec],
+        known_hugetlb: Option<&[bool]>,
         depth: usize,
         max_io_bytes: usize,
         bounce_pool: &mut Option<Arc<BounceMemory>>,
         register: impl FnMut(&[libc::iovec]) -> io::Result<()>,
         unregister: impl FnMut() -> io::Result<()>,
     ) -> io::Result<Self> {
-        let ranges: Vec<(usize, usize)> = buffers
-            .iter()
-            .map(|iov| (iov.iov_base as usize, iov.iov_len))
-            .collect();
-        let hugetlb_pieces = hugetlb_range_mask(&ranges);
+        let discovered;
+        let hugetlb_pieces = match known_hugetlb {
+            Some(flags) => flags,
+            None => {
+                let ranges: Vec<(usize, usize)> = buffers
+                    .iter()
+                    .map(|iov| (iov.iov_base as usize, iov.iov_len))
+                    .collect();
+                discovered = hugetlb_range_mask(&ranges);
+                &discovered
+            }
+        };
         Self::register_with_pool_and_hugetlb(
             buffers,
-            &hugetlb_pieces,
+            hugetlb_pieces,
             depth,
             max_io_bytes,
             bounce_pool,
@@ -1500,6 +1509,7 @@ impl Ring {
         let ring_ref = startup.ring.as_ref().expect("startup ring initialized");
         let buffers = Buffers::register_with_pool(
             &iovecs,
+            pieces.hugetlb_flags(),
             depth,
             max_io_bytes,
             &mut startup.bounce_pool,
@@ -2968,6 +2978,11 @@ mod tests {
         };
         if ptr == libc::MAP_FAILED {
             // Host has no reserved 2 MiB HugeTLB pages.
+            eprintln!(
+                "skipping real_hugetlb_mapping_routes_direct_unfixed_and_round_trips: \
+                 mmap MAP_HUGETLB unavailable ({})",
+                io::Error::last_os_error()
+            );
             return;
         }
         struct UnmapGuard(*mut libc::c_void, usize);
@@ -2991,7 +3006,13 @@ mod tests {
         // Prefault both 2 MiB pages via `/dev/zero` `readv` so cgroup/NUMA
         // exhaustion surfaces as an error instead of `SIGBUS`.
         let base_nn = std::ptr::NonNull::new(ptr.cast::<u8>()).unwrap();
-        if crate::memory::prefault_hugetlb_pages(base_nn, HUGE_LEN).is_err() {
+        // SAFETY: `base_nn..base_nn + HUGE_LEN` is the writable 2 MiB-aligned
+        // mapping just created above and exclusively owned by `_guard`.
+        if let Err(error) = unsafe { crate::memory::prefault_hugetlb_pages(base_nn, HUGE_LEN) } {
+            eprintln!(
+                "skipping real_hugetlb_mapping_routes_direct_unfixed_and_round_trips: \
+                 HugeTLB prefault unavailable ({error})"
+            );
             return;
         }
         assert_eq!(
@@ -3123,6 +3144,56 @@ mod tests {
         assert_eq!(huge_out, pattern.as_slice());
         assert_eq!(ord_out, pattern.as_slice());
         executor.close(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn preclassified_hugetlb_hints_bypass_register_buffers() {
+        let scratch = ScratchFile::new("preclassified-hugetlb-hints");
+        let file = DiskFile::create(&scratch.0, (16 * ALIGNMENT) as u64).unwrap();
+        let hinted_huge = Memory::map(2 * ALIGNMENT).unwrap();
+        let hinted_ordinary = Memory::map(2 * ALIGNMENT).unwrap();
+        let (huge_idx, ord_idx) = if hinted_huge.address() < hinted_ordinary.address() {
+            (0, 1)
+        } else {
+            (1, 0)
+        };
+        let pieces = Pieces::new_with_hugetlb(&[
+            (hinted_huge.address(), hinted_huge.size(), true),
+            (hinted_ordinary.address(), hinted_ordinary.size(), false),
+        ])
+        .unwrap();
+        let mut seen = Vec::new();
+        let ring = Ring::with_buffer_registration(&file, &pieces, 4, 1 << 20, |_, iovecs| {
+            seen.push(
+                iovecs
+                    .iter()
+                    .map(|iov| (iov.iov_base as usize, iov.iov_len))
+                    .collect::<Vec<_>>(),
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            seen,
+            vec![vec![(hinted_ordinary.address(), hinted_ordinary.size())]]
+        );
+        assert_eq!(
+            ring.buffers.piece_routes[huge_idx],
+            PieceRoute::DirectUnfixed
+        );
+        assert_eq!(ring.buffers.piece_routes[ord_idx], PieceRoute::Fixed(0));
+        assert_eq!(ring.registration_mode(), RegistrationMode::Fixed);
+        drop(ring);
+
+        // All-HugeTLB hint skips `register_buffers` completely.
+        let all_huge =
+            Pieces::new_with_hugetlb(&[(hinted_huge.address(), hinted_huge.size(), true)]).unwrap();
+        let ring = Ring::with_buffer_registration(&file, &all_huge, 4, 1 << 20, |_, _| {
+            panic!("pre-classified HugeTLB pieces must not invoke register_buffers")
+        })
+        .unwrap();
+        assert_eq!(ring.buffers.piece_routes, [PieceRoute::DirectUnfixed]);
+        assert_eq!(ring.registration_mode(), RegistrationMode::Unregistered);
     }
 
     #[test]

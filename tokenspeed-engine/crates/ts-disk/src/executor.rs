@@ -347,18 +347,32 @@ pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) struct Pieces {
     /// (start, end) of each piece, sorted and disjoint.
     pieces: Vec<(usize, usize)>,
+    /// Optional pre-classified HugeTLB flag per piece when the caller already
+    /// inspected its regions, avoiding a second `/proc/self/smaps` scan.
+    hugetlb: Option<Vec<bool>>,
 }
 
 impl Pieces {
     pub(crate) fn new(memory: &[(usize, usize)]) -> Result<Self, StartError> {
+        let tagged: Vec<(usize, usize, bool)> = memory
+            .iter()
+            .map(|&(address, size)| (address, size, false))
+            .collect();
+        let mut pieces = Self::new_with_hugetlb(&tagged)?;
+        pieces.hugetlb = None;
+        Ok(pieces)
+    }
+
+    pub(crate) fn new_with_hugetlb(memory: &[(usize, usize, bool)]) -> Result<Self, StartError> {
         if memory.is_empty() {
             return Err(StartError::Memory("at least one region is required"));
         }
         let mut regions = memory.to_vec();
-        regions.sort_unstable();
+        regions.sort_unstable_by_key(|&(address, size, _)| (address, size));
         let mut pieces = Vec::new();
+        let mut hugetlb = Vec::new();
         let mut previous_end = 0;
-        for (address, size) in regions {
+        for (address, size, is_hugetlb) in regions {
             if size == 0 || address % ALIGNMENT != 0 || size % ALIGNMENT != 0 {
                 return Err(StartError::Memory(
                     "every region must be non-empty and aligned",
@@ -378,14 +392,22 @@ impl Pieces {
                 }
                 let piece_end = start + (end - start).min(PIECE_BYTES);
                 pieces.push((start, piece_end));
+                hugetlb.push(is_hugetlb);
                 start = piece_end;
             }
         }
-        Ok(Self { pieces })
+        Ok(Self {
+            pieces,
+            hugetlb: Some(hugetlb),
+        })
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.pieces.iter().copied()
+    }
+
+    pub(crate) fn hugetlb_flags(&self) -> Option<&[bool]> {
+        self.hugetlb.as_deref()
     }
 
     /// The piece holding `address`: its index and end.
@@ -553,6 +575,27 @@ impl Executor {
         memory: &[(usize, usize)],
         config: ExecutorConfig,
     ) -> Result<Self, StartError> {
+        Self::start_with_pieces(file, Pieces::new(memory)?, config)
+    }
+
+    /// Like [`Executor::start`], but accepts pre-classified `(address, size,
+    /// is_hugetlb)` tuples so callers that already inspected their backing
+    /// regions (for example, via [`crate::is_hugetlb_range`] and
+    /// [`crate::Memory::is_hugetlb`]) avoid a redundant `/proc/self/smaps`
+    /// scan on `io_uring` startup.
+    pub fn start_with_hugetlb_flags(
+        file: DiskFile,
+        memory: &[(usize, usize, bool)],
+        config: ExecutorConfig,
+    ) -> Result<Self, StartError> {
+        Self::start_with_pieces(file, Pieces::new_with_hugetlb(memory)?, config)
+    }
+
+    fn start_with_pieces(
+        file: DiskFile,
+        pieces: Pieces,
+        config: ExecutorConfig,
+    ) -> Result<Self, StartError> {
         if config.queue_depth == 0 || config.queue_depth > 4096 {
             return Err(StartError::Config("queue_depth must be in [1, 4096]"));
         }
@@ -579,7 +622,6 @@ impl Executor {
             Backend::IoUring => crate::bounce::worker_count()?,
             Backend::Psync => 0,
         };
-        let pieces = Pieces::new(memory)?;
         if pieces
             .iter()
             .any(|(start, end)| !is_range_mapped(start, end - start))
