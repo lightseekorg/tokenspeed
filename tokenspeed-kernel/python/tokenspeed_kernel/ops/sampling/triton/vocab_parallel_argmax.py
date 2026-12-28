@@ -169,7 +169,9 @@ def vocab_parallel_argmax_keys(
     rows = logits.shape[0]
     if rows == 0:
         return out
-    local_index = argmax(logits)
+    # The CuTe DSL argmax takes compact rows only; a compact shard, the usual
+    # case, passes through uncopied.
+    local_index = argmax(logits.contiguous())
     _pack_argmax_key_kernel[(rows,)](
         logits, logits.stride(0), local_index, out, vocab_offset
     )
