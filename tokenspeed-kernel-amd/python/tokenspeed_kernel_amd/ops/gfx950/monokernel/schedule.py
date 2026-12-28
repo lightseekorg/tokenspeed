@@ -269,6 +269,7 @@ __all__ = [
     "row_pairs",
     "row_task",
     "rows",
+    "share_ctas",
     "stage_base",
     "stage_event",
     "stage_rounds",
