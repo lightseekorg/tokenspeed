@@ -34,7 +34,10 @@ from tokenspeed_kernel.numerics.torch.attention.dsv41 import (
 from tokenspeed_kernel.ops.attention import dsv41
 from tokenspeed_kernel.ops.attention.dsv41 import triton as implementation
 from tokenspeed_kernel.ops.attention.dsv41._deep_gemm import indexer as dsv41_indexer
-from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.indexer import gather_index_pages
+from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.indexer import (
+    gather_index_pages,
+    gather_index_pages_with_invalid_flag,
+)
 from tokenspeed_kernel.ops.attention.dsv41.triton import (
     pack_index_inputs,
     pack_index_queries,
@@ -1112,3 +1115,46 @@ def test_prefill_gather_addresses_past_int32_word_offset():
     finally:
         del cache
         torch.cuda.empty_cache()
+
+
+@pytest.mark.parametrize("aligned", [True, False])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+def test_prefill_gather_invalid_flag_and_graph_replay(aligned):
+    """Verify gather_index_pages_with_invalid_flag toggles across replays.
+
+    Covers both the 16-byte-aligned vectorized kernel and the byte-strided
+    fallback, toggling between all-valid pages (has_invalid == 0) and pages
+    containing -1 or out-of-range IDs (has_invalid == 1) inside a CUDA graph.
+    """
+    torch.manual_seed(736)
+    if aligned:
+        cache = torch.randint(0, 256, (8, 4352), device="cuda", dtype=torch.uint8)
+    else:
+        raw = torch.randint(0, 256, (8, 4360), device="cuda", dtype=torch.uint8)
+        cache = raw[:, 4:4356]
+        assert cache.data_ptr() % 16 != 0
+    pages = torch.tensor([0, 3, 7, 1], device="cuda", dtype=torch.int32)
+    data0, scales0, flag0 = gather_index_pages_with_invalid_flag(cache, pages, 64)
+    assert flag0.ndim == 0 and flag0.dtype == torch.int32
+    assert int(flag0.item()) == 0
+    exp_d, exp_s = torch_dsv41_index_cache_gather(cache, pages)
+    torch.testing.assert_close(data0, exp_d, rtol=0, atol=0)
+    torch.testing.assert_close(scales0, exp_s, rtol=0, atol=0)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        g_data, g_scales, g_flag = gather_index_pages_with_invalid_flag(
+            cache, pages, 64
+        )
+    for pattern, expect_invalid in (
+        ([0, 2, 5, 7], 0),
+        ([0, -1, 5, 7], 1),
+        ([1, 2, 3, 4], 0),
+        ([0, 8, 5, 7], 1),
+    ):
+        pages.copy_(torch.tensor(pattern, device="cuda", dtype=torch.int32))
+        graph.replay()
+        assert int(g_flag.item()) == expect_invalid
+        exp_d, exp_s = torch_dsv41_index_cache_gather(cache, pages)
+        torch.testing.assert_close(g_data, exp_d, rtol=0, atol=0)
+        torch.testing.assert_close(g_scales, exp_s, rtol=0, atol=0)

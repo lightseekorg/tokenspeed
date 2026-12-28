@@ -393,14 +393,14 @@ def _gather_kernel(
 
 
 @triton.jit(
-    do_not_specialize=["cp_u32", "capacity", "nrows"],
-    do_not_specialize_on_alignment=["c_ptr", "slots_ptr", "o_ptr"],
+    do_not_specialize=["cp_vec", "capacity", "nrows"],
+    do_not_specialize_on_alignment=["slots_ptr"],
 )
 def _gather_fp4_u32_kernel(
     c_ptr,
     slots_ptr,
     o_ptr,
-    cp_u32,
+    cp_vec,
     capacity,
     nrows,
     words: tl.constexpr,
@@ -409,11 +409,14 @@ def _gather_fp4_u32_kernel(
     is_global: tl.constexpr,
     native_global: tl.constexpr,
     row_tile: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    # Vectorized 2D gather for 4-byte-aligned page-planar FP4 caches ("global"
-    # and "index") into contiguous BF16 outputs. Casting pointers to uint32
-    # keeps 64-row pages strided across LCM pools on the fast path while
-    # coalescing loads/stores into 128-bit transactions.
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
+    # Vectorized 2D gather for 16-byte-aligned page-planar FP4 caches
+    # ("global" and "index") into contiguous BF16 outputs. Passing cp_vec in
+    # 16-byte (4x uint32) units keeps 64-row strided LCM pages on the fast
+    # path while preserving 128-bit coalesced loads and stores.
     c_u32 = c_ptr.to(tl.pointer_type(tl.uint32))
     o_u32 = o_ptr.to(tl.pointer_type(tl.uint32))
     zero64 = tl.zeros((), dtype=tl.int64)
@@ -424,7 +427,7 @@ def _gather_fp4_u32_kernel(
     slot = tl.where(valid, slot, 0)
     page = slot // 64
     prow = slot % 64
-    pbase = c_u32 + page[:, None] * (zero64 + cp_u32)
+    pbase = c_u32 + (page[:, None] * (zero64 + cp_vec)) * 4
 
     w = tl.arange(0, words)[None, :]
     word = tl.load(pbase + prow[:, None] * words + w, mask=valid[:, None], other=0)
@@ -454,70 +457,90 @@ def _gather_fp4_u32_kernel(
         hi = (hi * scale).to(tl.bfloat16).to(tl.uint16, bitcast=True)
         packed = lo.to(tl.uint32) | (hi.to(tl.uint32) << 16)
         dst = o_u32 + rows[:, None] * (words * 4) + tl.arange(0, words * 4)[None, :]
-        tl.store(dst, packed.reshape(row_tile, words * 4), mask=rmask[:, None])
-        return
-    if is_global:
-        scale = s_byte.to(tl.float8e4nv, bitcast=True).to(tl.float32)
-    else:
-        scale = tl.where(
-            s_byte == 0,
-            2.0**-127,
-            (s_byte.to(tl.int32) << 23).to(tl.float32, bitcast=True),
+        tl.store(
+            dst,
+            packed.reshape(row_tile, words * 4),
+            mask=rmask[:, None],
+            eviction_policy="evict_first",
         )
-    v0 = tl.where(valid[:, None], _e2m1_decode(word & 15) * scale, 0.0).to(tl.bfloat16)
-    v1 = tl.where(valid[:, None], _e2m1_decode((word >> 4) & 15) * scale, 0.0).to(
-        tl.bfloat16
-    )
-    p0 = (v1.to(tl.uint16, bitcast=True).to(tl.uint32) << 16) | v0.to(
-        tl.uint16, bitcast=True
-    ).to(tl.uint32)
-    v2 = tl.where(valid[:, None], _e2m1_decode((word >> 8) & 15) * scale, 0.0).to(
-        tl.bfloat16
-    )
-    v3 = tl.where(valid[:, None], _e2m1_decode((word >> 12) & 15) * scale, 0.0).to(
-        tl.bfloat16
-    )
-    p1 = (v3.to(tl.uint16, bitcast=True).to(tl.uint32) << 16) | v2.to(
-        tl.uint16, bitcast=True
-    ).to(tl.uint32)
-    v4 = tl.where(valid[:, None], _e2m1_decode((word >> 16) & 15) * scale, 0.0).to(
-        tl.bfloat16
-    )
-    v5 = tl.where(valid[:, None], _e2m1_decode((word >> 20) & 15) * scale, 0.0).to(
-        tl.bfloat16
-    )
-    p2 = (v5.to(tl.uint16, bitcast=True).to(tl.uint32) << 16) | v4.to(
-        tl.uint16, bitcast=True
-    ).to(tl.uint32)
-    v6 = tl.where(valid[:, None], _e2m1_decode((word >> 24) & 15) * scale, 0.0).to(
-        tl.bfloat16
-    )
-    v7 = tl.where(valid[:, None], _e2m1_decode((word >> 28) & 15) * scale, 0.0).to(
-        tl.bfloat16
-    )
-    p3 = (v7.to(tl.uint16, bitcast=True).to(tl.uint32) << 16) | v6.to(
-        tl.uint16, bitcast=True
-    ).to(tl.uint32)
-    p0123 = tl.reshape(tl.join(tl.join(p0, p2), tl.join(p1, p3)), (row_tile, words * 4))
-    b = tl.arange(0, words * 4)[None, :]
-    tl.store(o_u32 + rows[:, None] * (words * 4) + b, p0123, mask=rmask[:, None])
+    else:
+        if is_global:
+            scale = s_byte.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+        else:
+            scale = tl.where(
+                s_byte == 0,
+                2.0**-127,
+                (s_byte.to(tl.int32) << 23).to(tl.float32, bitcast=True),
+            )
+        v0 = tl.where(valid[:, None], _e2m1_decode(word & 15) * scale, 0.0).to(
+            tl.bfloat16
+        )
+        v1 = tl.where(valid[:, None], _e2m1_decode((word >> 4) & 15) * scale, 0.0).to(
+            tl.bfloat16
+        )
+        p0 = (v1.to(tl.uint16, bitcast=True).to(tl.uint32) << 16) | v0.to(
+            tl.uint16, bitcast=True
+        ).to(tl.uint32)
+        v2 = tl.where(valid[:, None], _e2m1_decode((word >> 8) & 15) * scale, 0.0).to(
+            tl.bfloat16
+        )
+        v3 = tl.where(valid[:, None], _e2m1_decode((word >> 12) & 15) * scale, 0.0).to(
+            tl.bfloat16
+        )
+        p1 = (v3.to(tl.uint16, bitcast=True).to(tl.uint32) << 16) | v2.to(
+            tl.uint16, bitcast=True
+        ).to(tl.uint32)
+        v4 = tl.where(valid[:, None], _e2m1_decode((word >> 16) & 15) * scale, 0.0).to(
+            tl.bfloat16
+        )
+        v5 = tl.where(valid[:, None], _e2m1_decode((word >> 20) & 15) * scale, 0.0).to(
+            tl.bfloat16
+        )
+        p2 = (v5.to(tl.uint16, bitcast=True).to(tl.uint32) << 16) | v4.to(
+            tl.uint16, bitcast=True
+        ).to(tl.uint32)
+        v6 = tl.where(valid[:, None], _e2m1_decode((word >> 24) & 15) * scale, 0.0).to(
+            tl.bfloat16
+        )
+        v7 = tl.where(valid[:, None], _e2m1_decode((word >> 28) & 15) * scale, 0.0).to(
+            tl.bfloat16
+        )
+        p3 = (v7.to(tl.uint16, bitcast=True).to(tl.uint32) << 16) | v6.to(
+            tl.uint16, bitcast=True
+        ).to(tl.uint32)
+        p0123 = tl.reshape(
+            tl.join(tl.join(p0, p2), tl.join(p1, p3)), (row_tile, words * 4)
+        )
+        b = tl.arange(0, words * 4)[None, :]
+        tl.store(
+            o_u32 + rows[:, None] * (words * 4) + b,
+            p0123,
+            mask=rmask[:, None],
+            eviction_policy="evict_first",
+        )
+    if enable_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit(
-    do_not_specialize=["cp_u32", "capacity", "nrows"],
-    do_not_specialize_on_alignment=["c_ptr", "slots_ptr", "o_ptr"],
+    do_not_specialize=["cp_vec", "capacity", "nrows"],
+    do_not_specialize_on_alignment=["slots_ptr"],
 )
 def _gather_swa_u32_kernel(
     c_ptr,
     slots_ptr,
     o_ptr,
-    cp_u32,
+    cp_vec,
     capacity,
     nrows,
     row_tile: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
-    # Vectorized 2D gather for 4-byte-aligned page-planar FP8 SWA caches
-    # (512 FP8 bytes = 128 u32 data words + 16 UE8M0 bytes = 4 u32 scale words).
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
+    # Vectorized 2D gather for 16-byte-aligned page-planar FP8 SWA caches
+    # (512 FP8 bytes = 128 u32 data words + 16 UE8M0 bytes = 4 u32 scale
+    # words). cp_vec is in 16-byte (4x uint32) units.
     c_u32 = c_ptr.to(tl.pointer_type(tl.uint32))
     o_u32 = o_ptr.to(tl.pointer_type(tl.uint32))
     zero64 = tl.zeros((), dtype=tl.int64)
@@ -528,7 +551,7 @@ def _gather_swa_u32_kernel(
     slot = tl.where(valid, slot, 0)
     page = slot // 64
     prow = slot % 64
-    pbase = c_u32 + page[:, None] * (zero64 + cp_u32)
+    pbase = c_u32 + (page[:, None] * (zero64 + cp_vec)) * 4
 
     w = tl.arange(0, 128)[None, :]
     word = tl.load(pbase + prow[:, None] * 128 + w, mask=valid[:, None], other=0)
@@ -572,7 +595,14 @@ def _gather_swa_u32_kernel(
     ).to(tl.uint32)
     p01 = tl.reshape(tl.join(p0, p1), (row_tile, 256))
     o_col = tl.arange(0, 256)[None, :]
-    tl.store(o_u32 + rows[:, None] * 256 + o_col, p01, mask=rmask[:, None])
+    tl.store(
+        o_u32 + rows[:, None] * 256 + o_col,
+        p01,
+        mask=rmask[:, None],
+        eviction_policy="evict_first",
+    )
+    if enable_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 def _layout(cache_format):
@@ -675,9 +705,10 @@ def _can_use_vectorized_gather(cache, slots, cache_format, out):
     return (
         cache.stride(1) == row_bytes
         and cache.stride(2) == 1
-        and cache.stride(0) % 4 == 0
-        and cache.data_ptr() % 4 == 0
-        and out.data_ptr() % 4 == 0
+        and cache.stride(0) >= 0
+        and cache.stride(0) % 16 == 0
+        and cache.data_ptr() % 16 == 0
+        and out.data_ptr() % 16 == 0
     )
 
 
@@ -697,19 +728,23 @@ def _gather(cache, slots, cache_format, out):
         capacity = cache.shape[0] * cache.shape[1]
         if _can_use_vectorized_gather(cache, slots, cache_format, out):
             native_global = cache_format == "global" and current_platform().is_blackwell
-            row_tile = 4 if native_global else 8
+            row_tile = 8
             grid = (triton.cdiv(rows, row_tile),)
-            cp_u32 = cache.stride(0) // 4
+            cp_vec = cache.stride(0) // 16
+            enable_pdl = pdl_enabled()
+            pdl_kwargs = {"launch_pdl": True} if enable_pdl else {}
             if cache_format == "swa":
                 _gather_swa_u32_kernel[grid](
                     cache,
                     slots,
                     out,
-                    cp_u32,
+                    cp_vec,
                     capacity,
                     rows,
                     row_tile=row_tile,
+                    enable_pdl=enable_pdl,
                     num_warps=4,
+                    **pdl_kwargs,
                 )
             else:
                 words, scale_words, words_per_group, is_global = (
@@ -719,7 +754,7 @@ def _gather(cache, slots, cache_format, out):
                     cache,
                     slots,
                     out,
-                    cp_u32,
+                    cp_vec,
                     capacity,
                     rows,
                     words=words,
@@ -728,7 +763,9 @@ def _gather(cache, slots, cache_format, out):
                     is_global=is_global,
                     native_global=native_global,
                     row_tile=row_tile,
-                    num_warps=2,
+                    enable_pdl=enable_pdl,
+                    num_warps=4,
+                    **pdl_kwargs,
                 )
         else:
             _gather_kernel[(rows,)](
@@ -5159,56 +5196,128 @@ def clean_logits(values, lengths, table, pages, capacity, page_size):
 
 
 @triton.jit(
-    do_not_specialize=["X0", "L0", "T0", "S0", "TC", "NP"],
-    do_not_specialize_on_alignment=["S"],
+    do_not_specialize=[
+        "num_chunks",
+        "total_tasks",
+        "x_stride",
+        "len_stride",
+        "table_stride",
+        "start_stride",
+        "table_cols",
+        "num_pages",
+    ],
+    do_not_specialize_on_alignment=[
+        "x_ptr",
+        "len_ptr",
+        "table_ptr",
+        "start_ptr",
+        "flag_ptr",
+    ],
 )
 def _mask_invalid_pages(
-    X,
-    L,
-    T,
-    S,
-    X0,
-    L0,
-    T0,
-    S0,
-    TC,
-    NP,
-    P: tl.constexpr,
-    B: tl.constexpr,
+    x_ptr,
+    len_ptr,
+    table_ptr,
+    start_ptr,
+    flag_ptr,
+    num_chunks,
+    total_tasks,
+    x_stride,
+    len_stride,
+    table_stride,
+    start_stride,
+    table_cols,
+    num_pages,
+    page_size: tl.constexpr,
+    block_pages: tl.constexpr,
+    group_pages: tl.constexpr,
     enable_pdl: tl.constexpr,
 ):
     if enable_pdl:
         tl.extra.cuda.gdc_wait()
-    # One program per query row, looping only over its live pages.
-    row = tl.program_id(0).to(tl.int64)
-    end = tl.minimum(tl.maximum(tl.load(L + row * L0), 0), TC * P)
-    # The row's history starts at packed key column S[row], i.e. page S[row] / P
-    # of the flattened history page list.
-    base = tl.load(S + row * S0).to(tl.int64) // P
-    for first in range(0, tl.cdiv(end, P), B):
-        page_index = first + tl.arange(0, B)
-        live = page_index * P < end
-        page = tl.load(T + (base + page_index) * T0, live, other=0).to(tl.int64)
-        invalid = live & ((page < 0) | (page >= NP))
-        # Normally every live page is valid and nothing is written.
-        if tl.max(invalid.to(tl.int32), axis=0) > 0:
-            column = page_index[:, None] * P + tl.arange(0, P)[None, :]
-            value = tl.full((B, P), float("-inf"), X.dtype.element_ty)
-            tl.store(X + row * X0 + column, value, invalid[:, None] & (column < end))
+    # Fast-exit when gather_index_pages_with_invalid_flag proved every gathered
+    # history page is valid: one persistent wave returns without scanning.
+    if tl.load(flag_ptr) == 0:
+        if enable_pdl:
+            tl.extra.cuda.gdc_launch_dependents()
+        return
+    pid = tl.program_id(0).to(tl.int64)
+    stride = tl.num_programs(0).to(tl.int64)
+    n_chunks = num_chunks.to(tl.int64)
+    n_tasks = total_tasks.to(tl.int64)
+    x0_64 = x_stride.to(tl.int64)
+    l0_64 = len_stride.to(tl.int64)
+    t0_64 = table_stride.to(tl.int64)
+    s0_64 = start_stride.to(tl.int64)
+    tc64 = table_cols.to(tl.int64)
+    np64 = num_pages.to(tl.int64)
+    for task in range(pid, n_tasks, stride):
+        row = task // n_chunks
+        chunk = task - row * n_chunks
+        first = chunk * block_pages
+        end = tl.minimum(
+            tl.maximum(tl.load(len_ptr + row * l0_64).to(tl.int64), 0),
+            tc64 * page_size,
+        )
+        if first * page_size < end:
+            # The row's history starts at packed key column start[row], i.e.
+            # page start[row] // page_size of history_pages.
+            base = tl.load(start_ptr + row * s0_64).to(tl.int64) // page_size
+            x_row = x_ptr + row * x0_64
+            page_index = first + tl.arange(0, block_pages).to(tl.int64)
+            live = page_index * page_size < end
+            page = tl.load(table_ptr + (base + page_index) * t0_64, live, other=0).to(
+                tl.int64
+            )
+            invalid = live & ((page < 0) | (page >= np64))
+            if tl.max(invalid.to(tl.int32), axis=0) > 0:
+                last = tl.minimum(
+                    first + block_pages, (end + page_size - 1) // page_size
+                )
+                for group in range(first, last, group_pages):
+                    index = group + tl.arange(0, group_pages).to(tl.int64)
+                    held = tl.load(
+                        table_ptr + (base + index) * t0_64, index < last, other=0
+                    ).to(tl.int64)
+                    hole = (index < last) & ((held < 0) | (held >= np64))
+                    column = index[:, None] * page_size + tl.arange(0, page_size)[
+                        None, :
+                    ].to(tl.int64)
+                    tl.store(
+                        x_row + column,
+                        float("-inf"),
+                        hole[:, None] & (column < end),
+                    )
     if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
-def mask_invalid_pages(values, lengths, history_pages, starts, pages, page_size):
+def mask_invalid_pages(
+    values, lengths, history_pages, starts, pages, page_size, invalid_flag
+):
     """Set logits of invalid pages in [0, length) to -inf in place.
 
-    values is [rows, >= width * page_size] with unit column stride, where
-    history_pages is the flattened [histories * width] page list of the packed
-    dense keys and starts holds each row's packed key start (history * width *
-    page_size). Rows of one history share its page row, so the table is read
-    per history, not per row. Columns at or beyond length are left untouched:
-    consumers read [0, length). Unlike clean_logits, nothing is copied.
-    Returns values.
+    Rows sharing one packed history share its page slice starting at
+    ``starts[row] // page_size`` inside ``history_pages``. Columns at or beyond
+    ``length`` are left untouched. When ``invalid_flag`` is 0, a single
+    persistent wave returns immediately without scanning ``history_pages``;
+    when nonzero, the wave strides over ``(row, 1024-page chunk)`` tasks in
+    parallel across SMs.
+
+    Args:
+        values: Score tensor ``[rows, >= width * page_size]`` with unit column
+            stride, modified in place.
+        lengths: Int32 ``[rows]`` visible sequence lengths.
+        history_pages: Flattened integer ``[histories * width]`` page list.
+        starts: Integer ``[rows]`` packed key column starts.
+        pages: Total physical page count; valid pages are in ``[0, pages)``.
+        page_size: Tokens per page.
+        invalid_flag: 0D int32 tensor on ``values.device`` (from
+            ``gather_index_pages_with_invalid_flag``); 0 skips the page scan
+            and nonzero runs the chunk-parallel mask.
+
+    Returns:
+        ``values`` after masking live invalid pages in place.
     """
     if (
         values.ndim != 2
@@ -5218,14 +5327,30 @@ def mask_invalid_pages(values, lengths, history_pages, starts, pages, page_size)
         or history_pages.ndim != 1
     ):
         raise RuntimeError("DeepGEMM returned incompatible score geometry")
+    if (
+        invalid_flag.ndim != 0
+        or invalid_flag.dtype != torch.int32
+        or invalid_flag.device != values.device
+    ):
+        raise ValueError("invalid_flag must be a 0D int32 tensor on values.device")
     width = values.shape[1] // page_size
     if values.shape[0] and width:
         enable_pdl = pdl_enabled()
-        _mask_invalid_pages[(values.shape[0],)](
+        num_chunks = triton.cdiv(width, 1024)
+        total_tasks = values.shape[0] * num_chunks
+        if values.device.type == "cpu":
+            # Triton CPU interpreter tests have no GPU SMs to query.
+            num_programs = min(total_tasks, 4)
+        else:
+            num_programs = min(total_tasks, current_platform().sm_count)
+        _mask_invalid_pages[(num_programs,)](
             values,
             lengths,
             history_pages,
             starts,
+            invalid_flag,
+            num_chunks,
+            total_tasks,
             values.stride(0),
             lengths.stride(0),
             history_pages.stride(0),
@@ -5233,7 +5358,8 @@ def mask_invalid_pages(values, lengths, history_pages, starts, pages, page_size)
             width,
             pages,
             page_size,
-            256,
+            1024,
+            max(1, 1024 // page_size),
             enable_pdl=enable_pdl,
             num_warps=4,
             **({"launch_pdl": True} if enable_pdl else {}),

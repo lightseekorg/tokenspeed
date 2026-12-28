@@ -2509,3 +2509,47 @@ def test_ascend_two_ranks_read_one_host_engram(tmp_path):
     if not engram.current_platform().is_ascend_950 or torch.npu.device_count() < 2:
         pytest.skip("requires two Ascend 950 devices")
     mp.spawn(_ascend_shared_host_table_worker, args=(tmp_path,), nprocs=2)
+
+
+@pytest.mark.parametrize(
+    "device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+)
+def test_engram_forward_optional_out_matches_out_of_place(device):
+    """Verify DeepseekV41Engram optional out matches out-of-place bitwise.
+
+    Tests out=None (non-mutating), explicit disjoint out, and in-place
+    out=hidden_states on both CPU and CUDA when available.
+    """
+    torch.manual_seed(301)
+    cfg = _config()
+    module = DeepseekV41Engram(
+        cfg,
+        1,
+        _mapping(0, 1, 1),
+        None,
+        "model.layers.1.engram",
+        device,
+        None,
+    )
+    hidden = torch.randn(
+        5, cfg.hc_mult, cfg.hidden_size, dtype=torch.bfloat16, device=device
+    )
+    ids = torch.randint(0, 72, (5, 6), device=device)
+    mask = torch.tensor([True, False, True, False, True], device=device)
+    orig = hidden.clone()
+
+    expected = module(hidden, ids, mask, query_shard=None)
+    assert torch.equal(hidden, orig)
+
+    disjoint = torch.empty_like(hidden)
+    got_disjoint = module(hidden, ids, mask, query_shard=None, out=disjoint)
+    assert got_disjoint is disjoint
+    assert torch.equal(got_disjoint.view(torch.uint16), expected.view(torch.uint16))
+
+    in_place = orig.clone()
+    got_inplace = module(in_place, ids, mask, query_shard=None, out=in_place)
+    assert got_inplace is in_place
+    assert torch.equal(got_inplace.view(torch.uint16), expected.view(torch.uint16))
+    assert torch.equal(
+        in_place[~mask].view(torch.uint16), orig[~mask].view(torch.uint16)
+    )
