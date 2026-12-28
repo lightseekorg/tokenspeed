@@ -178,15 +178,11 @@ def _front(
     # CTAs).
     SPREAD: gl.constexpr = front.wqb_spread(PLAN)
     if SPREAD:
-        # Every spread task's weights (front.wqb_spread_tasks) before the poll.
-        sp_tasks, sp_live = front.wqb_spread_tasks(PLAN)
-        sp_wts = ()
-        for k in gl.static_range(len(sp_tasks)):
-            sp_wts += (
-                front.wqb_weights(sp_tasks[k], ops, front.SPREAD_COLUMNS, sp_live[k]),
-            )
-        if sp_live[0]:
-            front.wqb_spread_stage(mb, sp_tasks, sp_live, ops, sp_wts, "wqb", OWN > 0)
+        # The spread task's weights (front.wqb_spread_weights) before the poll.
+        sp_e, sp_keep = front.wqb_spread_cta(PLAN)
+        sp_wts = front.wqb_spread_weights(PLAN, ops, sp_e, sp_keep)
+        if sp_keep:
+            front.wqb_spread_stage(mb, sp_e, sp_keep, ops, sp_wts, "wqb", OWN > 0)
     else:
         if not WQB_EARLY:
             wqb_wts = front.wqb_weights(

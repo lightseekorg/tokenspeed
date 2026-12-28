@@ -1049,13 +1049,9 @@ def _front_part(
     gl.amd.hint.sched_barrier()
     SPREAD: gl.constexpr = front.wqb_spread(PLAN)
     if SPREAD:
-        # Every spread task's weights (front.wqb_spread_tasks) before the poll.
-        sp_tasks, sp_live = front.wqb_spread_tasks(PLAN)
-        sp_wts = ()
-        for k in gl.static_range(len(sp_tasks)):
-            sp_wts += (
-                front.wqb_weights(sp_tasks[k], ops, front.SPREAD_COLUMNS, sp_live[k]),
-            )
+        # The spread task's weights (front.wqb_spread_weights) before the poll.
+        sp_e, sp_keep = front.wqb_spread_cta(PLAN)
+        sp_wts = front.wqb_spread_weights(PLAN, ops, sp_e, sp_keep)
     elif WQB_ON and not WQB_EARLY:
         # Past the qn / kv tasks (their issue held those tasks ~2.5 us past
         # 8 rows, where their CTAs have wqb tasks). A CTA without a wqb task
@@ -1147,10 +1143,8 @@ def _front_part(
         gl.amd.hint.sched_barrier()
     if WQB_ON:
         if SPREAD:
-            if sp_live[0]:
-                front.wqb_spread_stage(
-                    mb, sp_tasks, sp_live, ops, sp_wts, "wqb", OWN > 0
-                )
+            if sp_keep:
+                front.wqb_spread_stage(mb, sp_e, sp_keep, ops, sp_wts, "wqb", OWN > 0)
         elif wqb_rounds > 0:
             front.wqb_stage(mb, wqb_task, ops, wqb_wts, "wqb", OWN > 0)
         gl.amd.hint.sched_barrier()

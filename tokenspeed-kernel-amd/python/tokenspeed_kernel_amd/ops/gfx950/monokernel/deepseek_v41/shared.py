@@ -494,13 +494,21 @@ def _split(num_warps, n):
 
 @gluon.jit
 def _issue_groups(
-    w, w_col, ws, ws_col, N: gl.constexpr, GROUPS: gl.constexpr, live=True
+    w,
+    w_col,
+    ws,
+    ws_col,
+    N: gl.constexpr,
+    GROUPS: gl.constexpr,
+    live=True,
+    live_n=None,
 ):
     """Issue every weight load of a projection task; nothing waits here.
     Call it before the task's polls. Column ``n``'s codes are ``32 GROUPS``
     bytes from byte ``w_col[n]`` (a multiple of 16), its exponents
     ``GROUPS`` bytes from ``ws_col[n]`` (any layouts; none past ``live``
-    false). Returns one ``[S,
+    false; ``live_n``, in ``w_col``'s layout, also none for its false
+    columns). Returns one ``[S,
     128, N]`` code tile and its ``[S, N, 4]`` exponents a chain step ``i``:
     warp group ``s`` loads K step ``S i + s`` (4 groups); groups past
     ``GROUPS`` read as zero."""
@@ -522,13 +530,28 @@ def _issue_groups(
     ]
     w = w.to(gl.pointer_type(gl.uint8), bitcast=True)
     ws = ws.to(gl.pointer_type(gl.uint8), bitcast=True)
+    code_live = live
+    scale_live = live
+    if live_n is not None:
+        code_live = (
+            gl.convert_layout(live_n, gl.SliceLayout(0, gl.SliceLayout(1, bl)))[
+                None, None, :
+            ]
+            & live
+        )
+        scale_live = (
+            gl.convert_layout(live_n, gl.SliceLayout(0, gl.SliceLayout(2, bsl)))[
+                None, :, None
+            ]
+            & live
+        )
     codes = ()
     scales = ()
     for i in gl.static_range((STEPS + S - 1) // S):
         kb = (i * S + s) * 128 + k
-        codes += (cdna4.buffer_load(w, n + kb, mask=(kb < GROUPS * 32) & live),)
+        codes += (cdna4.buffer_load(w, n + kb, mask=(kb < GROUPS * 32) & code_live),)
         g = (i * S + ss) * 4 + sj
-        scales += (cdna4.buffer_load(ws, sn + g, mask=(g < GROUPS) & live),)
+        scales += (cdna4.buffer_load(ws, sn + g, mask=(g < GROUPS) & scale_live),)
     return codes, scales
 
 
