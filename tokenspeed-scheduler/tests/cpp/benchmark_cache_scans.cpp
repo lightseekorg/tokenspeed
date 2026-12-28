@@ -216,11 +216,12 @@ void MeasureAdmission(std::int32_t pool_size, std::int32_t iterations, bool meas
     if (measure_no_demand) {
         std::array<GroupDemand, 1> no_demand{GroupDemand{.table = &table}};
         Measure("admit_no_demand_cached_pool", pool_size, 0, iterations, [&] {
-            const std::optional<AdmissionResult> result = coordinator.Admit(
+            const AdmissionOutcome outcome = coordinator.Admit(
                 coordinator.Prober().ProbePrefix({}), no_demand, RequestProgress{}, /*copy_in_blocks=*/{},
                 /*copy_in_point=*/std::nullopt,
                 /*request_access_epoch=*/std::nullopt, /*session_id=*/{}, /*cache_group_id=*/{});
-            if (!result) {
+            const auto* result = std::get_if<AdmissionResult>(&outcome);
+            if (result == nullptr) {
                 std::abort();
             }
             return result->access_epoch;
@@ -231,11 +232,12 @@ void MeasureAdmission(std::int32_t pool_size, std::int32_t iterations, bool meas
         std::array<GroupDemand, 1> demand{GroupDemand{.table = &table, .extent = DenseGrowth{4}}};
         std::uint64_t next_key = static_cast<std::uint64_t>(pool_size);
         Measure("admit_small_demand_evict_and_restore", pool_size, 1, iterations, [&] {
-            const std::optional<AdmissionResult> result = coordinator.Admit(
+            const AdmissionOutcome outcome = coordinator.Admit(
                 coordinator.Prober().ProbePrefix({}), demand, RequestProgress{}, /*copy_in_blocks=*/{},
                 /*copy_in_point=*/std::nullopt,
                 /*request_access_epoch=*/std::nullopt, /*session_id=*/{}, /*cache_group_id=*/{});
-            if (!result) {
+            const auto* result = std::get_if<AdmissionResult>(&outcome);
+            if (result == nullptr) {
                 std::abort();
             }
             std::uint64_t checksum = result->access_epoch;
@@ -278,10 +280,10 @@ void MeasurePinnedAdmission(std::int32_t pool_size, std::int32_t iterations) {
     BlockTable table;
     const std::array demand{GroupDemand{.table = &table, .extent = DenseGrowth{4}}};
     Measure("admit_small_demand_all_pinned", pool_size, 1, iterations, [&] {
-        const auto result = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demand, RequestProgress{},
-                                              /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                                              /*session_id=*/{}, /*cache_group_id=*/{});
-        if (result) {
+        const AdmissionOutcome result =
+            coordinator.Admit(coordinator.Prober().ProbePrefix({}), demand, RequestProgress{}, /*copy_in_blocks=*/{},
+                              /*copy_in_point=*/std::nullopt, std::nullopt, /*session_id=*/{}, /*cache_group_id=*/{});
+        if (std::holds_alternative<AdmissionResult>(result)) {
             std::abort();
         }
         return std::uint64_t{1};

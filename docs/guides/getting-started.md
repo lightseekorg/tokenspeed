@@ -233,13 +233,16 @@ readiness, and verify inference with an API request. For model-specific launch
 configurations, see [Model recipes](../recipes/models.md).
 
 <a id="amd-rdna4-gfx1201"></a>
-### Optional: Launch on AMD RDNA4 (`gfx1201`)
+<a id="amd-rdna3-gfx1100"></a>
+### Optional: Launch on AMD RDNA3 (`gfx1100`) or RDNA4 (`gfx1201`)
 
-`gfx1201` devices, including the Radeon AI PRO R9700, use the existing portable
-Triton kernels and ROCm library implementations. Install a ROCm PyTorch build
-that includes `gfx1201` device support. Dense BF16 inference is the initial
-supported path. TokenSpeed does not enable the `gfx950` and `gfx1250`
-specialized kernels for this architecture.
+`gfx1100` devices, including the Radeon PRO W7900, and `gfx1201` devices,
+including the Radeon AI PRO R9700, use the existing portable Triton kernels and
+ROCm library implementations. Install a ROCm PyTorch build that includes device
+support for your architecture. Dense BF16 inference is the initial supported
+path. TokenSpeed does not enable the `gfx950` and `gfx1250` specialized kernels
+for these architectures. `gfx1100` has no FP8 matrix instructions, and FP8
+checkpoints are untested there.
 
 For a small single-GPU model, start with Triton attention and eager execution:
 
@@ -255,9 +258,8 @@ tokenspeed serve Qwen/Qwen3-0.6B \
 
 Use `Qwen/Qwen3-0.6B` as the model name when verifying this server with the API
 request in [Launching a server](launching.md#minimal-launch). Architecture
-detection reports RDNA4 separately
-from CDNA4/CDNA5. CDNA-specific matrix and async-copy capabilities remain
-disabled for `gfx1201`.
+detection reports RDNA3 and RDNA4 separately from CDNA4/CDNA5. CDNA-specific
+matrix and async-copy capabilities remain disabled for `gfx1100` and `gfx1201`.
 
 <a id="ascend-npu"></a>
 ### Optional: Launch on Ascend NPU

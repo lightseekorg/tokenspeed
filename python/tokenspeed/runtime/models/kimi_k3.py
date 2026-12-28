@@ -114,6 +114,7 @@ from tokenspeed_kernel.ops.moe import (
     latent_moe_decode_pipeline_available,
     latent_moe_input_projections,
     try_latent_moe_input_projections,
+    try_latent_moe_route_projections,
 )
 from tokenspeed_kernel.ops.moe._cute_dsl.latent_down import KimiK3LatentDownOp
 from tokenspeed_kernel.ops.moe._cute_dsl.latent_tail import multicast_backend_available
@@ -2649,6 +2650,25 @@ def attn_tp_route_slices(
     ]
 
 
+def _pack_projection_weights(
+    packed: torch.Tensor | None, modules: tuple[nn.Module, ...]
+) -> torch.Tensor:
+    """Back the modules' weights with one tensor of their rows, in order, and return it."""
+    # Held so the row views stay alive; deliberately not a registered
+    # buffer, which would duplicate every projection in the state dict.
+    # Any layout a packed GEMM cannot read is caught downstream by
+    # ``packed_projection_weight_view``, leaving the composition in place.
+    packed = bind_or_copy(
+        packed, torch.cat([module.weight for module in modules], dim=0)
+    )
+    offset = 0
+    for module in modules:
+        rows = module.weight.shape[0]
+        module.weight.data = packed.narrow(0, offset, rows)
+        offset += rows
+    return packed
+
+
 class KimiLinearMoE(nn.Module):
     """Kimi-K3 MoE block: sigmoid / noaux_tc router + Latent MoE + shared experts.
 
@@ -2997,6 +3017,10 @@ class KimiLinearMoE(nn.Module):
             activation_situ_linear_beta=situ_linear_beta,
         )
         self.packed_input_projection_weight: torch.Tensor | None = None
+        # Router and routed-down rows alone, where the shared experts read other rows.
+        self.packed_route_projection_weight: torch.Tensor | None = (
+            self._route_projection_pack(mapping)
+        )
         # TP8 decode chain over Lamport mailboxes; bound by prepare_communication_runtime.
         self.decode_moe: KimiK3DecodeMoELayer | None = None
 
@@ -3094,6 +3118,23 @@ class KimiLinearMoE(nn.Module):
             experts_supports_deferred_finalize=self.experts.supports_deferred_finalize,
         )
 
+    def _route_projection_pack(self, mapping: Mapping) -> torch.Tensor | None:
+        """Pack the router and routed-down rows where only they share a GEMM, else None.
+
+        Under attention DP with TP the shared experts project the replica's
+        rows and the router and routed latent this rank's slice, so only those
+        two share a GEMM, and only a replicated latent holds every row. Built
+        before loading, so loading fills the rows in place and frees no
+        weights the allocator would keep.
+        """
+        if (
+            mapping.attn.dp_size == 1
+            or mapping.attn.tp_size == 1
+            or self.routed_expert_down_proj.narrowed
+        ):
+            return None
+        return _pack_projection_weights(None, (self.gate, self.routed_expert_down_proj))
+
     def pack_input_projection_weights(self) -> None:
         """Back the router, routed-down, and shared gate/up weights with one tensor.
 
@@ -3103,30 +3144,22 @@ class KimiLinearMoE(nn.Module):
         view of that tensor, so the rebinding adds no steady-state memory and
         leaves the separate composition working unchanged. A live weight
         update re-runs this; the packed tensor is written in place so captured
-        CUDA graphs keep its address.
+        CUDA graphs keep its address. Under attention DP with TP only the
+        router and routed rows share a tensor, packed at construction
+        (``_route_projection_pack``); this keeps them packed.
         """
         if self.mapping.attn.dp_size > 1 and self.mapping.attn.tp_size > 1:
+            if self.packed_route_projection_weight is not None:
+                # A live update that rebinds either weight lands back in the packed rows.
+                self.packed_route_projection_weight = _pack_projection_weights(
+                    self.packed_route_projection_weight,
+                    (self.gate, self.routed_expert_down_proj),
+                )
             return
-        modules = (
-            self.gate,
-            self.routed_expert_down_proj,
-            self.shared_experts.gate_up_proj,
-        )
-        # Held so the row views stay alive; deliberately not a registered
-        # buffer, which would duplicate every projection in the state dict.
-        # Any layout a packed GEMM cannot read is caught downstream by
-        # ``packed_projection_weight_view``, leaving the composition in place.
-        self.packed_input_projection_weight = bind_or_copy(
+        self.packed_input_projection_weight = _pack_projection_weights(
             self.packed_input_projection_weight,
-            torch.cat([module.weight for module in modules], dim=0),
+            (self.gate, self.routed_expert_down_proj, self.shared_experts.gate_up_proj),
         )
-        offset = 0
-        for module in modules:
-            rows = module.weight.shape[0]
-            module.weight.data = self.packed_input_projection_weight.narrow(
-                0, offset, rows
-            )
-            offset += rows
 
     def _apply_reads_gathered_fp8(self) -> bool:
         """Whether the apply takes the FP8 latent the gather quantizes instead
@@ -3964,10 +3997,24 @@ class KimiLinearMoE(nn.Module):
 
             shared_activated = None
             if num_tokens > 0:
-                if fused_inputs is None:
-                    router_logits = self.gate(local_hidden)
-                else:
+                route_inputs = None
+                if (
+                    fused_inputs is None
+                    and self.packed_route_projection_weight is not None
+                    and ctx.forward_mode.is_decode()
+                ):
+                    # Decode rows only: at prefill widths the packed GEMM only ties and holds FP32 rows.
+                    route_inputs = try_latent_moe_route_projections(
+                        local_hidden,
+                        self.gate.weight,
+                        self.routed_expert_down_proj.weight,
+                    )
+                if fused_inputs is not None:
                     router_logits, routed_input, shared_activated = fused_inputs
+                elif route_inputs is not None:
+                    router_logits, routed_input = route_inputs
+                else:
+                    router_logits = self.gate(local_hidden)
                 topk = self.topk(
                     local_hidden,
                     router_logits,
@@ -3976,7 +4023,7 @@ class KimiLinearMoE(nn.Module):
                     expert_location_dispatch_info=self.expert_dispatch_info,
                     out=routing_out,
                 )
-                if fused_inputs is None:
+                if fused_inputs is None and route_inputs is None:
                     routed_input, _ = self.routed_expert_down_proj(local_hidden)
                 topk_ids = topk.topk_ids
                 topk_weights = topk.topk_weights

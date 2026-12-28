@@ -1637,7 +1637,7 @@ store, evictor, and disk tier together. The coordinator orchestrates
 the request-level operations that change the cache -- admit, publish,
 restore, free -- over them, and choosing Device victims stays with the
 planners (`DeviceEvictionPlanner` and the GDS planners). The admission vocabulary (`PrefixProbe`,
-`AdmissionResult`, …) is in `admission_types.h`. A rare path works through the same interfaces:
+`AdmissionResult`, `AdmissionShortfall`, `AdmissionOutcome`, …) is in `admission_types.h`. A rare path works through the same interfaces:
 `LoneRequestAdmission` (`lone_request_admission.h`, `scheduler.md` §1.4)
 supplies its eviction planner through `CacheCoordinator::AdmitWith` and moves
 blocks through the store and the evictor, without reaching the

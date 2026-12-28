@@ -51,13 +51,12 @@ ARCH = "gfx950" if is_cdna4() else "gfx1250"
 DECODE = importlib.import_module(
     f"tokenspeed_kernel_amd.ops.{ARCH}.attention.kda.decode"
 )
-from tokenspeed_kernel.ops.attention.kda._triton import retained as prepared
 from tokenspeed_kernel_amd.ops import _kda_records as records
 
 # The verify with the prepare ahead of it, then the commit's single launch.
 VERIFY_KERNELS = (
     getattr(DECODE, f"gluon_kda_fused_paged_verify_nostore_vmajor_{ARCH}"),
-    prepared.retained_batched_prepare_kernel,
+    records.gluon_kda_batched_retained_prepare,
 )
 COMMIT_KERNELS = (records.retained_batched_commit_kernel,)
 KERNELS = VERIFY_KERNELS + COMMIT_KERNELS

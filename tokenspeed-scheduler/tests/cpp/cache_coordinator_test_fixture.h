@@ -30,6 +30,7 @@
 #include <span>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "cache/allocator/group_allocator.h"
@@ -116,7 +117,11 @@ inline std::optional<AdmissionResult> RestoreDemands(CacheCoordinator& coordinat
     for (std::size_t i = 0; i < tables.size(); ++i) {
         demands[i].table = &tables[i];
     }
-    return coordinator.Restore(snapshot, demands, /*copy_in_point=*/std::nullopt, access_epoch);
+    AdmissionOutcome outcome = coordinator.Restore(snapshot, demands, /*copy_in_point=*/std::nullopt, access_epoch);
+    if (auto* result = std::get_if<AdmissionResult>(&outcome)) {
+        return std::move(*result);
+    }
+    return std::nullopt;
 }
 
 inline std::vector<std::vector<ImageSlot>> NoHostSlots(std::int32_t num_groups) {
