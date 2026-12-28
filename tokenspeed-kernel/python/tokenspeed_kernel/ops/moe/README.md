@@ -1371,16 +1371,19 @@ y_shared_sf_out=..., shared_sf_block_m=...)`, when the installed DeepGEMM
 `mega_mhc` takes these targets) and the fused router (`moe_topk(..., out=...)`
 with `deep_gemm_bf16_mega_gate`). The apply then takes `x_quantized` and stages
 only the routing (`stage_mega_moe_routing_inputs`, the staging kernel without
-its activation tiles), or nothing with `routing_staged=True`. On uncaptured
-forwards under online EPLB, `deep_gemm_bf16_mega_gate` accepts
-`expert_dispatch=(dispatch, ep_rank)` and writes physical replica slots
-directly into `out`, skipping `stage_mega_moe_routing_inputs`; load recording
-then runs via `record_expert_load` only while the sampling window is open on
-host. Under CUDA graph capture, routing stays unstaged so
-`stage_mega_moe_routing_inputs` masks padded filler rows via
-`mega_moe_live_requests` and checks `recording_enabled` on device. Warmup
-compiles the routing-only staging at every tile size and compiles both logical
-and `expert_dispatch` variants of `deep_gemm_bf16_mega_gate`.
+its activation tiles), or nothing with `routing_staged=True`. Across unplaced, static
+placement, and online EPLB forwards, `deep_gemm_bf16_mega_gate` accepts
+`expert_dispatch=(dispatch, ep_rank)` (physical replica mapping) and
+`token_mask` (live-row masking for padded CUDA-graph replays) and writes
+directly into `out`, skipping `stage_mega_moe_routing_inputs`. Under online
+EPLB, load recording then runs via `record_expert_load` (skipped on host when
+the sampling window is closed on uncaptured forwards, and gated on device by
+`recording_enabled` inside captured graphs). When a capture does not supply
+`token_mask` (for example prefill graphs or small decode batches), routing
+stays unstaged so `stage_mega_moe_routing_inputs` masks padded filler rows via
+`mega_moe_live_requests`. Warmup compiles the routing-only staging at every
+tile size and compiles logical, `expert_dispatch`, and `token_mask` variants
+of `deep_gemm_bf16_mega_gate`.
 
 A plan can advertise `routed_fp8_input_buffers` to let the producer write
 quantized activations directly to the expert buffers. Plans that omit the
@@ -1400,7 +1403,9 @@ the rows `image_token_mask` marks), and normalizes and scales the unbiased
 (feature `expert_dispatch`), it maps each selected logical expert `e` for token
 `t` to `dispatch.replicas[e, (ep_rank + t * 23333) % dispatch.num_replicas[e]]`
 directly inside the launch; otherwise it emits logical ids for downstream
-placement mapping.
+placement mapping. When `token_mask` is supplied (feature `token_mask`), rows
+marked False receive expert ID `-1` and weight `0.0` directly inside the
+launch.
 
 DeepGEMM caches one zeroed barrier per CUDA stream at the stream's first
 launch. That launch runs inside the runtime's persistent workspace region

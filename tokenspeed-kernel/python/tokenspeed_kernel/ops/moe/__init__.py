@@ -1602,6 +1602,7 @@ def moe_topk(
     num_token_non_padded: torch.Tensor | None = None,
     image_bias: torch.Tensor | None = None,
     image_token_mask: torch.Tensor | None = None,
+    token_mask: torch.Tensor | None = None,
     random_routing: tuple[torch.Tensor, int] | None = None,
     expert_dispatch: tuple[ExpertDispatch, int] | None = None,
     bias_space: Literal["logit", "score"] | None = None,
@@ -1664,6 +1665,9 @@ def moe_topk(
             rows ``image_token_mask`` marks (multimodal image tokens).
         image_token_mask: Boolean ``[tokens]`` mask paired with
             ``image_bias``.
+        token_mask: Optional contiguous boolean ``[tokens]`` live-row mask for
+            fused sqrt-softplus routing; rows marked False receive expert ID
+            ``-1`` and weight ``0.0`` in every slot.
     Returns:
         Weights and expert ids shaped [tokens, top_k], using the requested
         output dtypes, or the supplied out buffers.
@@ -1750,6 +1754,25 @@ def moe_topk(
         ):
             raise ValueError(
                 "expert_dispatch requires colocated replica tables for every expert"
+            )
+    if token_mask is not None:
+        if (
+            score_function != "sqrt_softplus"
+            or selection_method != "topk"
+            or router_logits is not None
+            or hidden_states is None
+            or gate_weight is None
+            or prepared_routing is not None
+            or random_routing is not None
+            or logical_to_physical_map is not None
+            or token_mask.shape != hidden_states.shape[:1]
+            or token_mask.dtype != torch.bool
+            or not token_mask.is_contiguous()
+            or token_mask.device != hidden_states.device
+        ):
+            raise ValueError(
+                "token_mask requires fused sqrt-softplus routing and a "
+                "contiguous boolean per token on hidden_states' device"
             )
     if selection_method not in {"topk", "hash"}:
         raise ValueError(f"unsupported MoE selection method: {selection_method!r}")
@@ -1868,6 +1891,7 @@ def moe_topk(
                 None,
                 None,
                 None,
+                None,
             )
         topk_weights, topk_ids = _moe_sigmoid_bias_topk(
             router_logits,
@@ -1961,6 +1985,7 @@ def moe_topk(
             prepared_routing,
             image_bias,
             image_token_mask,
+            token_mask,
             out,
             random_routing,
             expert_dispatch,
@@ -2061,19 +2086,23 @@ def _fused_router_topk(
     prepared_routing: object | None,
     image_bias: torch.Tensor | None,
     image_token_mask: torch.Tensor | None,
+    token_mask: torch.Tensor | None,
     out: tuple[torch.Tensor, torch.Tensor] | None,
     random_routing: tuple[torch.Tensor, int] | None,
     expert_dispatch: tuple[ExpertDispatch, int] | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Route ``hidden_states`` with a fused router GEMM and top-k kernel."""
     routing_kind = _routing_kind(correction_bias, hash_indices_table)
-    features = frozenset()
+    feature_set: set[str] = set()
     if isinstance(prepared_routing, MaskedGateRouting):
-        features = frozenset({"masked_routing"})
+        feature_set.add("masked_routing")
     elif random_routing is not None:
-        features = frozenset({"random_routing"})
-    elif expert_dispatch is not None:
-        features = frozenset({"expert_dispatch"})
+        feature_set.add("random_routing")
+    if expert_dispatch is not None:
+        feature_set.add("expert_dispatch")
+    if token_mask is not None:
+        feature_set.add("token_mask")
+    features = frozenset(feature_set)
     kernel, fused_traits = _router_topk_kernel(
         hidden_states,
         gate_weight,
@@ -2107,6 +2136,8 @@ def _fused_router_topk(
         if image_bias is not None:
             prepared_kwargs["image_bias"] = image_bias
             prepared_kwargs["image_token_mask"] = image_token_mask
+        if token_mask is not None:
+            prepared_kwargs["token_mask"] = token_mask
         if expert_dispatch is not None:
             prepared_kwargs["expert_dispatch"] = expert_dispatch
         if out is not None:

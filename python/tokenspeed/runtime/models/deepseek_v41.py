@@ -116,7 +116,7 @@ from tokenspeed_kernel.ops.gemm import (
 )
 from tokenspeed_kernel.ops.moe import (
     MEGA_GATE_MIN_TOKENS,
-    EplbDispatch,
+    ExpertDispatch,
     MegaMoEStagingBuffers,
     mega_gate_warmup_token_counts,
     moe_topk,
@@ -4186,10 +4186,14 @@ class DeepseekV41MoE(DeepseekV4MoE):
         hidden_states: torch.Tensor,
         image_mask: torch.Tensor | None,
         out: tuple[torch.Tensor, torch.Tensor] | None,
+        *,
+        live_token_mask: torch.Tensor | None = None,
     ) -> StandardTopKOutput | None:
         """Top-k from a fused router kernel, or None when none serves the batch.
 
-        ``out`` holds MegaMoE's routing views for the kernel to fill.
+        ``out`` holds MegaMoE's routing views for the kernel to fill. When
+        ``live_token_mask`` is supplied alongside ``out``, padded filler rows
+        receive ``-1`` IDs and zero weights inside the launch.
         """
         kwargs = (
             self._fused_router_kwargs(image_mask)
@@ -4201,9 +4205,13 @@ class DeepseekV41MoE(DeepseekV4MoE):
         if out is not None:
             kwargs["out"] = out
             kwargs["topk_indices_dtype"] = out[1].dtype
-            if self.eplb_routing is not None:
-                dispatch, _ = self.eplb_routing
-                kwargs["expert_dispatch"] = (dispatch, dispatch.source_rank)
+            fused_dispatch = self._fused_expert_dispatch()
+            if fused_dispatch is not None:
+                kwargs["expert_dispatch"] = fused_dispatch
+            if live_token_mask is not None:
+                kwargs["token_mask"] = live_token_mask
+        elif live_token_mask is not None:
+            raise ValueError("live_token_mask requires staged MegaMoE routing output")
         elif self.use_mega_moe:
             # DeepGEMM's bf16_mega_gate produces int64 IDs and MegaMoE's
             # routing-staging kernel reads int64 directly, so keeping int64
@@ -4233,13 +4241,26 @@ class DeepseekV41MoE(DeepseekV4MoE):
             return topk_output
         return super()._compute_topk_output(hidden_states, image_mask)
 
-    def _compute_staged_topk_output(self, hidden_states, image_mask, routing_out):
-        return self._fused_topk_output(hidden_states, image_mask, routing_out)
+    def _compute_staged_topk_output(
+        self,
+        hidden_states,
+        image_mask,
+        routing_out,
+        *,
+        live_token_mask: torch.Tensor | None = None,
+    ):
+        return self._fused_topk_output(
+            hidden_states,
+            image_mask,
+            routing_out,
+            live_token_mask=live_token_mask,
+        )
 
     def warmup_router(self, max_tokens: int) -> None:
         """Compile fused router configs up to ``max_tokens`` rows.
 
-        Sweeps token counts in ``MEGA_GATE_MIN_TOKENS..max_tokens`` on CUDA.
+        Sweeps token counts in ``MEGA_GATE_MIN_TOKENS..max_tokens`` on CUDA
+        across logical, physical-dispatch, image-bias, and live-mask variants.
         """
         if (
             max_tokens < MEGA_GATE_MIN_TOKENS
@@ -4253,14 +4274,15 @@ class DeepseekV41MoE(DeepseekV4MoE):
         def route(
             hidden: torch.Tensor,
             image_mask: torch.Tensor | None,
-            expert_dispatch: tuple[EplbDispatch, int] | None,
+            expert_dispatch: tuple[ExpertDispatch, int] | None,
+            token_mask: torch.Tensor | None,
         ) -> bool:
             """Launch the fused router once and report whether a kernel ran."""
-            extra = (
-                {"expert_dispatch": expert_dispatch}
-                if expert_dispatch is not None
-                else {}
-            )
+            extra: dict[str, object] = {}
+            if expert_dispatch is not None:
+                extra["expert_dispatch"] = expert_dispatch
+            if token_mask is not None:
+                extra["token_mask"] = token_mask
             try:
                 moe_topk(
                     None,
@@ -4292,16 +4314,19 @@ class DeepseekV41MoE(DeepseekV4MoE):
             (token_counts[0], weight.shape[1]), dtype=weight.dtype, device=weight.device
         )
         # A platform without a fused router skips the full sweep allocation.
-        if not route(probe, None, None):
+        if not route(probe, None, None, None):
             return
-        dispatch_modes: tuple[tuple[EplbDispatch, int] | None, ...] = (None,)
-        if self.eplb_routing is not None:
-            dispatch, _ = self.eplb_routing
-            dispatch_modes = (None, (dispatch, dispatch.source_rank))
+        dispatch_modes: tuple[tuple[ExpertDispatch, int] | None, ...] = (None,)
+        fused_dispatch = self._fused_expert_dispatch()
+        if fused_dispatch is not None:
+            dispatch_modes = (None, fused_dispatch)
+        image_modes = (False,) if self.gate.bias_vl is None else (False, True)
+        mask_modes = (False, True) if self.use_mega_moe else (False,)
         if (
             len(token_counts) == 1
-            and self.gate.bias_vl is None
+            and len(image_modes) == 1
             and len(dispatch_modes) == 1
+            and len(mask_modes) == 1
         ):
             return
         hidden = (
@@ -4312,23 +4337,29 @@ class DeepseekV41MoE(DeepseekV4MoE):
         image_mask = torch.zeros(
             hidden.shape[0], dtype=torch.bool, device=weight.device
         )
-        image_modes = (False,) if self.gate.bias_vl is None else (False, True)
+        token_mask = (
+            torch.ones(hidden.shape[0], dtype=torch.bool, device=weight.device)
+            if self.use_mega_moe
+            else None
+        )
         for expert_dispatch in dispatch_modes:
             for with_image in image_modes:
-                counts = (
-                    token_counts[1:]
-                    if expert_dispatch is None and not with_image
-                    else token_counts
-                )
-                for tokens in counts:
-                    # Ascending counts: once no fused router serves a batch,
-                    # larger batches take the unfused router too.
-                    if not route(
-                        hidden[:tokens],
-                        image_mask[:tokens] if with_image else None,
-                        expert_dispatch,
-                    ):
-                        break
+                for with_mask in mask_modes:
+                    counts = (
+                        token_counts[1:]
+                        if expert_dispatch is None and not with_image and not with_mask
+                        else token_counts
+                    )
+                    for tokens in counts:
+                        # Ascending counts: once no fused router serves a
+                        # batch, larger batches take the unfused router too.
+                        if not route(
+                            hidden[:tokens],
+                            image_mask[:tokens] if with_image else None,
+                            expert_dispatch,
+                            token_mask[:tokens] if with_mask else None,
+                        ):
+                            break
 
 
 @dataclass(frozen=True)
@@ -4880,6 +4911,37 @@ class DeepseekV41DecoderLayer(nn.Module):
         ):
             self.prepare_decode_mhc_weights()
 
+    def _admits_mega_moe_fp8_staging(
+        self, rows: int, *, decode_hc: bool, is_cuda: bool, device: torch.device
+    ) -> bool:
+        """Return whether this layer requests MegaMoE direct FP8 staging.
+
+        Args:
+            rows: Local token row count entering the FFN boundary.
+            decode_hc: Whether the forward uses the decode HC path.
+            is_cuda: Whether the activation tensor resides on CUDA.
+            device: Device of the activation tensor.
+
+        Returns:
+            True when ``forward`` acquires ``mega_moe_staging_buffers`` for
+            ``rows`` so direct-staged routing can run.
+        """
+        if not self.ffn.use_mega_moe or not self.ffn.shared_expert_fused or rows <= 0:
+            return False
+        if is_breakable_capture_active():
+            return False
+        if decode_hc and rows <= _MHC_SINGLE_WAVE_MAX_ROWS:
+            if self.hc_ffn_packed_weight is not None:
+                return True
+            can_overlap = (
+                is_cuda
+                and self.hc_stream_fork.aux_stream is not None
+                and self.hc_stream_fork.aux_stream.device == device
+            )
+            if can_overlap and graph_branches_overlap():
+                return False
+        return True
+
     def forward(
         self,
         hidden_states,
@@ -4895,6 +4957,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         decoder_view: V41DecoderView | None = None,
         initial_stream: torch.Tensor | None = None,
         gate_rows: V41GateRows | None = None,
+        live_token_mask: torch.Tensor | None = None,
     ):
         """Run one decoder layer and optional next-layer Engram row prefetch.
 
@@ -5009,6 +5072,8 @@ class DeepseekV41DecoderLayer(nn.Module):
                 gate_rows = replace(
                     gate_rows, valid=gate_rows.valid.index_select(0, rows.keep_rows)
                 )
+            if live_token_mask is not None:
+                live_token_mask = live_token_mask.index_select(0, rows.keep_rows)
         routed_out = None
         if (
             ctx.forward_mode.is_extend() or decode_hc
@@ -5033,9 +5098,10 @@ class DeepseekV41DecoderLayer(nn.Module):
             and x.shape[0] <= _MHC_SINGLE_WAVE_MAX_ROWS
         )
         # Packed CuTe decode or MegaMHC writes MegaMoE's FP8 activations and
-        # scales directly; under CUDA-graph capture, forward_mega_moe keeps
-        # routing_out=None so stage_mega_moe_routing_inputs still masks filler
-        # rows via mega_moe_live_requests.
+        # scales directly; under CUDA-graph capture, forward_mega_moe stages
+        # routing directly when live_token_mask is supplied and otherwise keeps
+        # routing_out=None so stage_mega_moe_routing_inputs masks filler rows via
+        # mega_moe_live_requests.
         ffn_staging = (
             self.ffn.mega_moe_staging_buffers(residual.shape[0])
             if (ffn_packed_weight is not None or not prefer_ffn_overlap)
@@ -5130,14 +5196,18 @@ class DeepseekV41DecoderLayer(nn.Module):
                         self.hc_eps,
                         self.hc_sinkhorn_iters,
                     )
+            active_staging = None if ffn_quantized is None else ffn_staging
             x = self._forward_ffn(
                 x,
                 image_mask,
                 ctx,
                 defer_reduce=defer_moe,
-                staging=None if ffn_quantized is None else ffn_staging,
+                staging=active_staging,
                 x_quantized=ffn_quantized if routed_out is not None else None,
                 gate_rows=gate_rows,
+                live_token_mask=(
+                    live_token_mask if active_staging is not None else None
+                ),
                 shared_quantized=shared_quantized,
             )
             ffn_pre, post, comb = ffn_mixes
@@ -5607,6 +5677,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         staging: MegaMoEStagingBuffers | None,
         x_quantized=None,
         gate_rows=None,
+        live_token_mask: torch.Tensor | None = None,
         shared_quantized=None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None] | DeferredExpertRows:
         """MoE output after its communication.
@@ -5614,7 +5685,9 @@ class DeepseekV41DecoderLayer(nn.Module):
         With defer_reduce, the pending plain all-reduce over the MoE TPxEP
         group is left to the caller; admission guarantees one is required.
         ``staging`` holds the MegaMoE inputs MegaMHC already wrote for ``x``.
-        ``shared_quantized`` holds the shared expert's FP8 input rows of ``x``.
+        ``live_token_mask`` marks live rows for direct-staged MegaGate during
+        CUDA-graph capture. ``shared_quantized`` holds the shared expert's FP8
+        input rows of ``x``.
 
         Returns:
             The MoE output. With a deferred reduction that fuses into the HC
@@ -5642,8 +5715,18 @@ class DeepseekV41DecoderLayer(nn.Module):
                 staging=staging,
                 **({"x_quantized": x_quantized} if x_quantized is not None else {}),
                 **({"gate_rows": gate_rows} if gate_rows is not None else {}),
+                **(
+                    {"live_token_mask": live_token_mask}
+                    if live_token_mask is not None
+                    else {}
+                ),
             )
-        if staging is not None or x_quantized is not None or gate_rows is not None:
+        if (
+            staging is not None
+            or x_quantized is not None
+            or gate_rows is not None
+            or live_token_mask is not None
+        ):
             raise ValueError("Pre-staged MoE inputs require expert-owned communication")
         # DP ranks may mix image and text rows. Carry the routing mask in
         # the same gather as the activations; keep the wire width 16B aligned.
@@ -5794,6 +5877,9 @@ class V41RowState:
     # Unfinished decode boundary carried across non-narrowing stages
     # (monokernel V41HCJoined or unreduced V41HCPost).
     pending: V41HCPost | V41HCJoined | None = None
+    # Per-step live-row bool mask for decode CUDA-graph direct-staged MegaGate;
+    # decode-only, never narrowed or landed in fixed prefill states.
+    live_token_mask: torch.Tensor | None = None
 
     @property
     def rows(self) -> int:
@@ -5856,6 +5942,8 @@ class V41RowState:
             )
         if self.pending is not None:
             raise ValueError("V4.1 joined boundaries do not land in a fixed state")
+        if self.live_token_mask is not None:
+            raise ValueError("V4.1 decode live masks do not land in a fixed state")
         if len(self.captured) != len(dst.captured):
             raise ValueError("V4.1 row states disagree on tap layout")
         pairs = tuple(zip(self._tensors(), dst._tensors(), strict=True))
@@ -6377,6 +6465,11 @@ class DeepseekV41Model(nn.Module):
             capture_input=layer.layer_id in self.dspark_capture_layers,
             engram_prefetch=engram_prefetch,
             **({"gate_rows": gate_rows} if gate_rows is not None else {}),
+            **(
+                {"live_token_mask": state.live_token_mask}
+                if state.live_token_mask is not None
+                else {}
+            ),
         )
         if tap is not None:
             captured.append(tap)
@@ -6409,6 +6502,57 @@ class DeepseekV41Model(nn.Module):
                 self.config.n_routed_experts, device=valid.device, dtype=torch.int32
             )
         return V41GateRows(valid, self.mapping.moe.ep_rank if random else None, counts)
+
+    def _decode_live_token_mask(
+        self,
+        ctx: ForwardContext,
+        hidden: torch.Tensor,
+        image_mask: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        """Build one per-step live-row mask for captured decode MegaGate.
+
+        Computed once per decode CUDA-graph capture from persistent
+        ``metadata.request_indices`` (``-1`` on padded and packed-verify filler
+        rows) and shared across all target layers, avoiding per-layer
+        ``stage_mega_moe_routing_inputs`` launches.
+
+        Args:
+            ctx: Current forward context.
+            hidden: Local decode residual tensor shaped ``[rows, ...]``.
+            image_mask: Optional image-row mask.
+
+        Returns:
+            Contiguous boolean ``[rows]`` tensor on ``hidden.device`` during
+            decode CUDA-graph capture when direct-staged MegaGate applies,
+            else None.
+        """
+        rows = hidden.shape[0]
+        device = hidden.device
+        if (
+            not ctx.forward_mode.is_decode()
+            or not hidden.is_cuda
+            or not torch.cuda.is_current_stream_capturing()
+            or rows < MEGA_GATE_MIN_TOKENS
+            or not self.layers
+            or self._joins_stages(ctx, rows, image_mask)
+        ):
+            return None
+        first_layer = self.layers[0]
+        if (
+            not first_layer._admits_mega_moe_fp8_staging(
+                rows, decode_hc=True, is_cuda=hidden.is_cuda, device=device
+            )
+            or first_layer.ffn.gate.weight.device != device
+            or first_layer.ffn._fused_router_kwargs(image_mask) is None
+        ):
+            return None
+        metadata = ctx.attn_backend.query_metadata(ctx.forward_mode)
+        if (
+            metadata.request_indices.shape != (rows,)
+            or metadata.request_indices.device != device
+        ):
+            return None
+        return (metadata.request_indices >= 0).contiguous()
 
     def _prepare_prefill_stage(self, ctx, rows, *, decoder):
         backend = ctx.attn_backend
@@ -6561,8 +6705,16 @@ class DeepseekV41Model(nn.Module):
                 h = h.unsqueeze(1).repeat(1, self.config.hc_mult, 1)
                 pre_mix = torch.zeros(h.shape[:2], dtype=torch.float32, device=h.device)
                 pre_mix[:, 0] = 1
+        live_token_mask = self._decode_live_token_mask(ctx, h, image_mask)
         state = V41RowState(
-            h, pre_mix, positions, image_mask, hashes, engram_token_mask, []
+            h,
+            pre_mix,
+            positions,
+            image_mask,
+            hashes,
+            engram_token_mask,
+            [],
+            live_token_mask=live_token_mask,
         )
         self._prepare_prefill_stage(ctx, state.rows, decoder=False)
         pending_post = None
@@ -6713,6 +6865,7 @@ class DeepseekV41Model(nn.Module):
             kept(mask),
             [kept(tap) for tap in captured],
             carry,
+            state.live_token_mask if keep is None else None,
         )
 
     def decoder_forward(
@@ -6764,6 +6917,11 @@ class DeepseekV41Model(nn.Module):
                     ),
                     decoder_view=ctx.attn_backend.decoder_view(),
                     **({"gate_rows": gate_rows} if gate_rows is not None else {}),
+                    **(
+                        {"live_token_mask": state.live_token_mask}
+                        if state.live_token_mask is not None
+                        else {}
+                    ),
                 )
                 if layers:
                     pending_post = post
@@ -7938,10 +8096,11 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
             for module in routers:
                 if module._fused_router_kwargs(None) is None:
                     continue
-                eplb_dispatch_shape = (
+                fused_dispatch = module._fused_expert_dispatch()
+                dispatch_shape = (
                     None
-                    if module.eplb_routing is None
-                    else tuple(module.eplb_routing[0].replicas.shape)
+                    if fused_dispatch is None
+                    else tuple(fused_dispatch[0].replicas.shape)
                 )
                 router_key = (
                     module.gate.weight.device,
@@ -7951,7 +8110,8 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
                     module.topk.topk_config.top_k,
                     module.topk.topk_config.renormalize,
                     module.topk.topk_config.routed_scaling_factor,
-                    eplb_dispatch_shape,
+                    module.use_mega_moe,
+                    dispatch_shape,
                 )
                 if router_key not in warmed_routers:
                     module.warmup_router(max_tokens)

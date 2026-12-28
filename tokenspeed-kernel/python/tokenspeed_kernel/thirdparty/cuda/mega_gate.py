@@ -312,6 +312,7 @@ def bf16_mega_gate(
     correction_bias: torch.Tensor | None = None,
     image_bias: torch.Tensor | None = None,
     image_token_mask: torch.Tensor | None = None,
+    token_mask: torch.Tensor | None = None,
     ep_rank: int | None = None,
     to_physical_map: torch.Tensor | None = None,
     logical_count: torch.Tensor | None = None,
@@ -329,6 +330,8 @@ def bf16_mega_gate(
         image_bias: Optional ``[experts]`` selection bias that replaces
             ``correction_bias`` on the rows ``image_token_mask`` marks.
         image_token_mask: Boolean ``[tokens]`` rows taking ``image_bias``.
+        token_mask: Optional contiguous boolean ``[tokens]`` live-row mask;
+            rows marked False receive expert ID ``-1`` and weight ``0.0``.
         ep_rank: Non-negative EP rank used to spread replica selection across
             ranks when ``to_physical_map`` is supplied.
         to_physical_map: Optional contiguous INT32 ``[experts, max_replicas]``
@@ -412,6 +415,15 @@ def bf16_mega_gate(
         or image_token_mask.device != device
     ):
         raise ValueError(f"image_token_mask must be a [{num_tokens}] bool on {device}")
+    if token_mask is not None and (
+        token_mask.shape != (num_tokens,)
+        or token_mask.dtype != torch.bool
+        or not token_mask.is_contiguous()
+        or token_mask.device != device
+    ):
+        raise ValueError(
+            f"token_mask must be a contiguous [{num_tokens}] bool on {device}"
+        )
     if to_physical_map is not None and (
         to_physical_map.ndim != 2
         or to_physical_map.shape[0] != num_routed_experts
@@ -475,7 +487,7 @@ def bf16_mega_gate(
             routed_scaling_factor=float(routed_scaling_factor),
             ep_rank=0 if ep_rank is None else int(ep_rank),
             scoring_func="sqrtsoftplus",
-            mask=None,
+            mask=token_mask,
             bias=correction_bias,
             image_bias=image_bias,
             image_token_mask=image_token_mask,

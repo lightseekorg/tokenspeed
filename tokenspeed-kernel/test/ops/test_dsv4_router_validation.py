@@ -343,3 +343,57 @@ def test_moe_topk_expert_dispatch_and_mega_gate_validation() -> None:
             to_physical_map=replicas,
             logical_count=counts[:8],
         )
+
+    mask = torch.tensor([True, False, True, False], dtype=torch.bool)
+    with pytest.raises(ValueError, match="token_mask requires"):
+        moe_topk(
+            torch.zeros((4, 16)),
+            top_k=2,
+            score_function="sqrt_softplus",
+            selection_method="topk",
+            renormalize=True,
+            routed_scaling_factor=1.0,
+            token_mask=mask,
+        )
+    with pytest.raises(ValueError, match="contiguous bool"):
+        moe_topk(
+            None,
+            top_k=2,
+            score_function="sqrt_softplus",
+            selection_method="topk",
+            renormalize=True,
+            routed_scaling_factor=1.0,
+            hidden_states=hidden,
+            gate_weight=weight,
+            token_mask=mask.to(torch.int32),
+        )
+    with pytest.raises(ValueError, match="contiguous bool"):
+        moe_topk(
+            None,
+            top_k=2,
+            score_function="sqrt_softplus",
+            selection_method="topk",
+            renormalize=True,
+            routed_scaling_factor=1.0,
+            hidden_states=hidden,
+            gate_weight=weight,
+            token_mask=torch.ones(8, dtype=torch.bool)[::2],
+        )
+    with pytest.raises(ValueError, match="token_mask"):
+        bf16_mega_gate(
+            hidden,
+            weight,
+            4,
+            renormalize=True,
+            routed_scaling_factor=1.0,
+            token_mask=mask[:3],
+        )
+    with pytest.raises(ValueError, match="token_mask"):
+        bf16_mega_gate(
+            hidden,
+            weight,
+            4,
+            renormalize=True,
+            routed_scaling_factor=1.0,
+            token_mask=torch.ones(8, dtype=torch.bool)[::2],
+        )
