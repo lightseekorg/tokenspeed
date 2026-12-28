@@ -19,7 +19,8 @@
 # SOFTWARE.
 
 """Greedy DSpark point walks over two vocabulary shards draw the gathered walk's tokens,
-from supplied block logits and through the head's own projection (BF16 or FP32 logits).
+from supplied block logits and through the head's own projection (BF16 or FP32 logits),
+on a plain TP head and on an attention-DP head within one attention TP group.
 """
 
 import sys
@@ -42,7 +43,12 @@ _GROUP = (0, 1)
 
 
 def _drafter(
-    rank: int, device: torch.device, *, point_proposals: bool, fp32_logits: bool
+    rank: int,
+    device: torch.device,
+    *,
+    point_proposals: bool,
+    fp32_logits: bool,
+    dp_head: bool,
 ):
     from test.runtime.block_draft_test_utils import bind_greedy_block
 
@@ -60,7 +66,8 @@ def _drafter(
         ErgoLogitsProcessor if fp32_logits else LogitsProcessor
     )(
         PretrainedConfig(vocab_size=_VOCAB),
-        dp_lm_head_tp=False,
+        skip_all_gather=dp_head,
+        dp_lm_head_tp=dp_head,
         attn_tp_size=len(_GROUP),
         **tp,
     )
@@ -80,7 +87,13 @@ def _drafter(
     )
     drafter.markov_head.requires_grad_(False)
     states, slots = bind_greedy_block(
-        drafter, _ROWS, _WIDTH, _VOCAB, device, point_proposals=point_proposals
+        drafter,
+        _ROWS,
+        _WIDTH,
+        _VOCAB,
+        device,
+        point_proposals=point_proposals,
+        shares_dp_head=dp_head,
     )
     return drafter, states, slots
 
@@ -102,13 +115,15 @@ def _block_logits(device: torch.device, seed: int) -> torch.Tensor:
     return logits.to(device, torch.bfloat16)
 
 
-def _case(rank: int) -> None:
+def _case(rank: int, *, dp_head: bool) -> None:
     device = torch.device("cuda", rank)
     torch.manual_seed(11)
     dense, dense_states, slots = _drafter(
-        rank, device, point_proposals=False, fp32_logits=False
+        rank, device, point_proposals=False, fp32_logits=False, dp_head=dp_head
     )
-    shard, _, _ = _drafter(rank, device, point_proposals=True, fp32_logits=False)
+    shard, _, _ = _drafter(
+        rank, device, point_proposals=True, fp32_logits=False, dp_head=dp_head
+    )
     assert dense._greedy_keys is None and shard._greedy_keys is not None
     weight = dense.markov_head.markov_w2.weight
     weight[_VOCAB // 2 + 5].copy_(weight[5])
@@ -170,14 +185,16 @@ def _case(rank: int) -> None:
     assert not shard._greedy_workspace.arrivals.any()
 
 
-def _projection_case(rank: int, *, fp32_logits: bool) -> None:
+def _projection_case(rank: int, *, fp32_logits: bool, dp_head: bool) -> None:
     """Both walks project the block through the head: the shard walk with the processor's own projection."""
     device = torch.device("cuda", rank)
     torch.manual_seed(13)
     dense, dense_states, slots = _drafter(
-        rank, device, point_proposals=False, fp32_logits=fp32_logits
+        rank, device, point_proposals=False, fp32_logits=fp32_logits, dp_head=dp_head
     )
-    shard, _, _ = _drafter(rank, device, point_proposals=True, fp32_logits=fp32_logits)
+    shard, _, _ = _drafter(
+        rank, device, point_proposals=True, fp32_logits=fp32_logits, dp_head=dp_head
+    )
     assert shard._greedy_keys is not None
     shard.markov_head.load_state_dict(dense.markov_head.state_dict())
     generator = torch.Generator(device="cpu").manual_seed(17)
@@ -193,8 +210,15 @@ def _projection_case(rank: int, *, fp32_logits: bool) -> None:
     for count in (_ROWS, 1, 2):
         dense_states.reset_draft_probs(slots)
         dense._sample_block(hidden[:count], anchors[:count, None], expected[:count])
-        shard._sample_block(hidden[:count], anchors[:count, None], actual[:count])
+        shard._sample_native_block(
+            hidden[:count], anchors[:count, None], actual[:count], base_ctx=None
+        )
         assert torch.equal(actual[:count], expected[:count])
+    if dp_head:
+        # An idle DP replica's ranks all skip the walk: no collective is left pending.
+        shard._sample_native_block(
+            hidden[:0], anchors[:0, None], actual[:0], base_ctx=None
+        )
 
 
 def _worker(rank: int, rendezvous: str) -> None:
@@ -216,9 +240,10 @@ def _worker(rank: int, rendezvous: str) -> None:
     process_group_manager.register_process_group("nccl", _GROUP, dist.group.WORLD)
     set_global_backend(NcclBackend())
     with torch.inference_mode():
-        _case(rank)
-        for fp32_logits in (False, True):
-            _projection_case(rank, fp32_logits=fp32_logits)
+        for dp_head in (False, True):
+            _case(rank, dp_head=dp_head)
+            for fp32_logits in (False, True):
+                _projection_case(rank, fp32_logits=fp32_logits, dp_head=dp_head)
     # Clean runs only: a failed run's pending collective would hang teardown.
     dist.destroy_process_group()
 

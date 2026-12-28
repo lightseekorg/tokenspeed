@@ -597,14 +597,19 @@ class LogitsProcessor(nn.Module):
         Plain TP vocabulary sharding, without the attention-DP row exchanges or
         DP sampling, which the vocabulary-shard consumers all require.
         """
+        return not (
+            self.skip_all_gather or self.dp_lm_head_tp
+        ) and self._projects_head_columns(lm_head)
+
+    def _projects_head_columns(self, lm_head: VocabParallelEmbedding) -> bool:
+        """Whether every rank projects whole columns of one unquantized
+        vocab-parallel head, without DP sampling."""
         # Plain vocab-parallel heads only (a replicated or absent head has no
         # vocabulary shard).
         if not isinstance(lm_head, VocabParallelEmbedding):
             return False
         return not (
             self.tp_size <= 1
-            or self.skip_all_gather
-            or self.dp_lm_head_tp
             or self.dp_sampling_enabled
             # A quantized head's method; a dense head's (Inkling2's FP32
             # output) only chooses the GEMM's output precision.
@@ -614,14 +619,29 @@ class LogitsProcessor(nn.Module):
             )
         )
 
+    @property
+    def head_rows_replicated(self) -> bool:
+        """Whether every rank of the head's group projects the same rows: no
+        attention-DP head spans DP replicas, so none gathers their rows."""
+        return not self._head_spans_dp
+
     def gathers_shard_projections(self, lm_head: VocabParallelEmbedding) -> bool:
         """Whether the gathered logits are the ranks' ``_project_logits`` side by side.
 
         Equal, unpadded shards without added tokens tile the vocabulary, and
         nothing scales or caps the logits after the projection. A processor
         that caps them elsewhere than ``sampled_shard_softcap`` overrides this.
+        An attention-DP head within one attention TP group also qualifies: its
+        ranks project the same rows and gather the shards without a row exchange.
         """
-        if not self.projects_vocab_shards(lm_head):
+        if not (
+            self.projects_vocab_shards(lm_head)
+            or (
+                self.dp_lm_head_tp
+                and self.head_rows_replicated
+                and self._projects_head_columns(lm_head)
+            )
+        ):
             return False
         shard = lm_head.shard_indices
         columns = int(shard.num_org_elements)

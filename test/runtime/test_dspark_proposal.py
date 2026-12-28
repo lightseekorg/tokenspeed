@@ -641,7 +641,11 @@ def test_point_proposals_need_the_tiled_draw_over_a_gathered_head(monkeypatch) -
     monkeypatch.setitem(global_server_args_dict, "numerics", "fast")
     assert drafter.supports_point_proposals()
     drafter._shares_dp_head = True
+    drafter.logits_processor = SimpleNamespace(head_rows_replicated=False)
     assert not drafter.supports_point_proposals()
+    # A DP head within one attention TP group projects the same rows on every rank.
+    drafter.logits_processor.head_rows_replicated = True
+    assert drafter.supports_point_proposals()
     drafter._shares_dp_head = False
     monkeypatch.setitem(
         global_server_args_dict, "numerics", next(iter(BITWISE_ENVELOPES))
