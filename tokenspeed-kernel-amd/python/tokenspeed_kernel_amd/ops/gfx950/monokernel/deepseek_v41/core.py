@@ -114,6 +114,17 @@ def paired(rows: int, nt: int) -> bool:
     return rows * nt > 256 and nt % 2 == 0
 
 
+@gluon.constexpr_function
+def bf16_parts(plan):
+    """Whether att stores its tiles' ``P V`` as BF16 (atc reads half the
+    bytes; the regular kernel's split partials are BF16 too): with the plain
+    front's spread wq_b (``front.wqb_spread``, up to 8 rows), else FP32."""
+    p = plan.plan
+    if not p.has_stage("wqb"):
+        return False
+    return p.stage("wqb").tasks * 16 == 64 // p.dims.world * 512
+
+
 def stages(bases: dict[str, int], rows: int, world: int, nt: int) -> tuple[Stage, ...]:
     att, atc = placement(bases, ("att", "atc"))
     heads = local_heads(world)
@@ -976,6 +987,7 @@ def _att_one_stage(mb, task, ops, STAGE: gl.constexpr, rows, RATIO: gl.constexpr
     ST: gl.constexpr = (ops.SWA_W + TILE - 1) // TILE
     HEADS: gl.constexpr = 64 // schedule.world(mb.plan)
     UW: gl.constexpr = HEADS * HEAD_DIM + 2 * HEADS
+    BF16P: gl.constexpr = bf16_parts(mb.plan)
     row = task // NT
     tile = task % NT
     mfma: gl.constexpr = _mfma(NW)
@@ -1055,11 +1067,20 @@ def _att_one_stage(mb, task, ops, STAGE: gl.constexpr, rows, RATIO: gl.constexpr
         p_dot = gl.convert_layout(p.to(gl.bfloat16), q_dot)
         acc = cdna4.mfma(p_dot, v_dot, gl.zeros([BLOCK_H, HEAD_DIM], gl.float32, mfma))
         acc = gl.convert_layout(acc, out_layout)
-        mb.store_words(
-            "atp",
-            base + ((hb * BLOCK_H + oh) * HEAD_DIM)[:, None] + od[None, :],
-            acc,
-        )
+        if BF16P:
+            # BF16 at the words' first half (atc's bf16_parts read).
+            cdna4.buffer_store(
+                acc.to(gl.bfloat16),
+                mb._words("atp").to(gl.pointer_type(gl.bfloat16), bitcast=True),
+                2 * base + ((hb * BLOCK_H + oh) * HEAD_DIM)[:, None] + od[None, :],
+                cache=".wt",
+            )
+        else:
+            mb.store_words(
+                "atp",
+                base + ((hb * BLOCK_H + oh) * HEAD_DIM)[:, None] + od[None, :],
+                acc,
+            )
         sh = hb * BLOCK_H + gl.arange(0, BLOCK_H, head_layout)
         stat = base + HEADS * HEAD_DIM + 2 * sh
         mb.store_words("atp", stat, m)
@@ -1152,14 +1173,24 @@ def atc_stage(mb, task, ops, STAGE: gl.constexpr):
     dims3 = db * DIM_B + gl.arange(
         0, DIM_B, gl.SliceLayout(0, gl.SliceLayout(1, layout))
     )
-    values = cdna4.buffer_load(
-        words.to(gl.pointer_type(gl.float32), bitcast=True),
-        (base + splits[:, None] * UW + heads[None, :] * HEAD_DIM)[:, :, None]
-        + dims3[None, None, :],
-        mask=smask[:, :, None] & (dims3 < HEAD_DIM)[None, None, :],
-        other=0.0,
-        cache=".cv",
-    )
+    if bf16_parts(mb.plan):
+        values = cdna4.buffer_load(
+            words.to(gl.pointer_type(gl.bfloat16), bitcast=True),
+            (2 * (base + splits[:, None] * UW) + heads[None, :] * HEAD_DIM)[:, :, None]
+            + dims3[None, None, :],
+            mask=smask[:, :, None] & (dims3 < HEAD_DIM)[None, None, :],
+            other=0.0,
+            cache=".cv",
+        ).to(gl.float32)
+    else:
+        values = cdna4.buffer_load(
+            words.to(gl.pointer_type(gl.float32), bitcast=True),
+            (base + splits[:, None] * UW + heads[None, :] * HEAD_DIM)[:, :, None]
+            + dims3[None, None, :],
+            mask=smask[:, :, None] & (dims3 < HEAD_DIM)[None, None, :],
+            other=0.0,
+            cache=".cv",
+        )
     merged = gl.sum(values * weight[:, :, None], axis=0)
     scale = gl.convert_layout(
         gl.where(total > 0.0, 1.0 / total, 0.0), gl.SliceLayout(1, out_layout)
