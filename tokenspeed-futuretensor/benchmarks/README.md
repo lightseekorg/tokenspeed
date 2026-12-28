@@ -3,6 +3,19 @@
 Use the CPU benchmarks in `benchmarks/cpp/` for changes to indexing, load
 planning, read scheduling, buffer management, transfer routing and control frames.
 
+## Pull requests
+
+Pull requests touching `tokenspeed-futuretensor/` run lint, Catch2 with ASan + UBSan
+and TSan in separate jobs, and a CPU comparison of the PR base and head.
+The benchmark summary reports a simulated four-rank read plan and the median
+of ten Google Benchmark samples per revision. Positive time deltas mean slower
+execution. Timings on shared runners are informational. A failed benchmark or
+incomplete sample set fails the job.
+
+To reproduce the summary, pass the two Release build directories to
+`python3 benchmarks/compare.py build-base build-head`. Build both
+`futuretensor_benchmarks` and `futuretensor_read_plan_simulation` in each.
+
 ## Compare two revisions
 
 Use the same benchmark sources, compiler and Release flags in both worktrees.
