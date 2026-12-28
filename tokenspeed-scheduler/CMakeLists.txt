@@ -60,6 +60,7 @@ add_library(tokenspeed_scheduler_core STATIC
     csrc/scheduler/lone_request_recovery.cpp
     csrc/scheduler/request.cpp
     csrc/scheduler/types.cpp
+    csrc/scheduler/prefill_decode_pacer.cpp
     csrc/scheduler/prefill_policy.cpp
     csrc/scheduler/prefill_scheduling.cpp
     csrc/scheduler/outside_event_handler.cpp
@@ -209,6 +210,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
         tests/cpp/test_cache_scenarios.cpp
         tests/cpp/test_cache_scenarios_retraction.cpp
         tests/cpp/test_cache_scenarios_prefix_and_tiers.cpp
+        tests/cpp/test_prefill_decode_pacer.cpp
         tests/cpp/test_prefill_policy.cpp
         tests/cpp/test_scheduler_plan.cpp
         tests/cpp/test_delayed_decode_admission.cpp
