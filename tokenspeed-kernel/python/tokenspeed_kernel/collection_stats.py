@@ -1391,18 +1391,20 @@ def build_collection_stats(
             if kstep is None:
                 gpu_unstepped_by_graph_node_id[kgnid].append(g_idx)
 
-    # Track how many op scopes across the whole summary own each explicit key,
-    # so spanless steps only accept ambiguous/unstepped GPU events whose key
-    # uniquely identifies a single owner.
-    global_op_key_counts: Counter[tuple[str, Any]] = Counter()
+    # Track how many distinct steps/iterations across the whole summary own
+    # each explicit key, so spanless steps can narrow multiple ops within one
+    # step via correlation/graph_node_id while still rejecting keys repeated
+    # across steps without a time window or matching step_id.
+    global_op_key_steps: dict[tuple[str, Any], set[Any]] = defaultdict(set)
     for sc in util["scopes"]:
         if sc.get("kind") != "op":
             continue
         lbl = sc["trace_label"]
-        tev_sc = ts_event_by_key.get((lbl, sc.get("step_id")))
+        sc_sid = sc.get("step_id")
+        sc_skey = sc_sid if sc_sid is not None else f"iter-{sc.get('iter_id')}"
+        tev_sc = ts_event_by_key.get((lbl, sc_sid))
         targs_sc = (tev_sc or {}).get("args") or {}
-        global_op_key_counts[("scope", lbl)] += 1
-        seen_sids: set[Any] = set()
+        global_op_key_steps[("scope", lbl)].add(sc_skey)
         for sid_key in ("scope_id", "op_id"):
             val = _validate_id_key(sc.get(sid_key), f"scopes[].{sid_key}")
             tval = _validate_id_key(
@@ -1410,10 +1412,8 @@ def build_collection_stats(
             )
             if val is None:
                 val = tval
-            if val is not None and val not in seen_sids:
-                seen_sids.add(val)
-                global_op_key_counts[("scope_id", val)] += 1
-        seen_exts: set[Any] = set()
+            if val is not None:
+                global_op_key_steps[("scope_id", val)].add(sc_skey)
         for ext_key in ("external_id", "ext_id"):
             val = _validate_id_key(sc.get(ext_key), f"scopes[].{ext_key}")
             tval = _validate_id_key(
@@ -1421,10 +1421,8 @@ def build_collection_stats(
             )
             if val is None:
                 val = tval
-            if val is not None and val not in seen_exts:
-                seen_exts.add(val)
-                global_op_key_counts[("ext_id", val)] += 1
-        seen_corrs: set[Any] = set()
+            if val is not None:
+                global_op_key_steps[("ext_id", val)].add(sc_skey)
         for corr_key in ("correlation", "corr_id"):
             val = _validate_id_key(sc.get(corr_key), f"scopes[].{corr_key}")
             tval = _validate_id_key(
@@ -1432,18 +1430,14 @@ def build_collection_stats(
             )
             if val is None:
                 val = tval
-            if val is not None and val not in seen_corrs:
-                seen_corrs.add(val)
-                global_op_key_counts[("corr_id", val)] += 1
+            if val is not None:
+                global_op_key_steps[("corr_id", val)].add(sc_skey)
         sc_corrs = _validate_id_list(sc.get("correlations"), "scopes[].correlations")
         ta_corrs = _validate_id_list(
             targs_sc.get("correlations"), "traceEvents[].args.correlations"
         )
         for val in ta_corrs or sc_corrs:
-            if val not in seen_corrs:
-                seen_corrs.add(val)
-                global_op_key_counts[("corr_id", val)] += 1
-        seen_gnids: set[Any] = set()
+            global_op_key_steps[("corr_id", val)].add(sc_skey)
         sc_gnids = _validate_id_list(
             sc.get("graph_node_ids"), "scopes[].graph_node_ids"
         )
@@ -1451,9 +1445,7 @@ def build_collection_stats(
             targs_sc.get("graph_node_ids"), "traceEvents[].args.graph_node_ids"
         )
         for val in ta_gnids or sc_gnids:
-            if val not in seen_gnids:
-                seen_gnids.add(val)
-                global_op_key_counts[("graph_node_id", val)] += 1
+            global_op_key_steps[("graph_node_id", val)].add(sc_skey)
 
     global_assigned_gpu: set[int] = set()
 
@@ -1597,37 +1589,37 @@ def build_collection_stats(
         elif step_id is not None:
             candidate_indices.update(gpu_by_step_id.get(step_id, ()))
             for lbl in by_scope_label:
-                if global_op_key_counts[("scope", lbl)] == 1:
+                if len(global_op_key_steps[("scope", lbl)]) == 1:
                     candidate_indices.update(gpu_unstepped_by_scope_label.get(lbl, ()))
             for sid_val in by_scope_id:
-                if global_op_key_counts[("scope_id", sid_val)] == 1:
+                if len(global_op_key_steps[("scope_id", sid_val)]) == 1:
                     candidate_indices.update(gpu_unstepped_by_scope_id.get(sid_val, ()))
             for ext_val in by_ext_id:
-                if global_op_key_counts[("ext_id", ext_val)] == 1:
+                if len(global_op_key_steps[("ext_id", ext_val)]) == 1:
                     candidate_indices.update(gpu_unstepped_by_ext_id.get(ext_val, ()))
             for cval in by_corr_id:
-                if global_op_key_counts[("corr_id", cval)] == 1:
+                if len(global_op_key_steps[("corr_id", cval)]) == 1:
                     candidate_indices.update(gpu_unstepped_by_corr_id.get(cval, ()))
             for gnid in by_graph_node_id:
-                if global_op_key_counts[("graph_node_id", gnid)] == 1:
+                if len(global_op_key_steps[("graph_node_id", gnid)]) == 1:
                     candidate_indices.update(
                         gpu_unstepped_by_graph_node_id.get(gnid, ())
                     )
         else:
             for lbl in by_scope_label:
-                if global_op_key_counts[("scope", lbl)] == 1:
+                if len(global_op_key_steps[("scope", lbl)]) == 1:
                     candidate_indices.update(gpu_all_by_scope_label.get(lbl, ()))
             for sid_val in by_scope_id:
-                if global_op_key_counts[("scope_id", sid_val)] == 1:
+                if len(global_op_key_steps[("scope_id", sid_val)]) == 1:
                     candidate_indices.update(gpu_all_by_scope_id.get(sid_val, ()))
             for ext_val in by_ext_id:
-                if global_op_key_counts[("ext_id", ext_val)] == 1:
+                if len(global_op_key_steps[("ext_id", ext_val)]) == 1:
                     candidate_indices.update(gpu_all_by_ext_id.get(ext_val, ()))
             for cval in by_corr_id:
-                if global_op_key_counts[("corr_id", cval)] == 1:
+                if len(global_op_key_steps[("corr_id", cval)]) == 1:
                     candidate_indices.update(gpu_all_by_corr_id.get(cval, ()))
             for gnid in by_graph_node_id:
-                if global_op_key_counts[("graph_node_id", gnid)] == 1:
+                if len(global_op_key_steps[("graph_node_id", gnid)]) == 1:
                     candidate_indices.update(gpu_all_by_graph_node_id.get(gnid, ()))
 
         eps = 0.1
@@ -1798,7 +1790,7 @@ def build_collection_stats(
 
             def _key_allowed(kind: str, val: Any) -> bool:
                 return (not require_unique_global) or (
-                    global_op_key_counts[(kind, val)] == 1
+                    len(global_op_key_steps[(kind, val)]) == 1
                 )
 
             owner: int | None = None
@@ -1946,10 +1938,12 @@ def build_collection_stats(
                 _, op_idx, t0, t1, _, _, _ = active_heap[0]
                 ets = float(ev.get("ts", 0.0))
                 eend = ets + float(ev.get("dur", 0.0))
+                if not _span_contains(t0, t1, ets, eend):
+                    continue
                 assigned_by_op[op_idx].append(_to_kernel_record(ev))
                 global_assigned_gpu.add(g_idx)
                 k_stream = (ev.get("args") or {}).get("stream")
-                if k_stream is not None and _span_contains(t0, t1, ets, eend):
+                if k_stream is not None:
                     inferred_op_streams[op_idx].add(k_stream)
             else:
                 ambiguous_events.append((mid, g_idx, ev))
@@ -2039,10 +2033,11 @@ def build_collection_stats(
                         inferred_op_streams[cand_op].add(k_stream)
 
         # Micro-pass 2c: disambiguate remaining overlapped kernels.
-        # Full containment is checked first because each op span covers its own
-        # GPU events; among containing spans, explicit stream matches and
-        # non-conflicting inferred streams resolve concurrent overlaps while
-        # neutral unknown-stream ops fall back to shorter span length.
+        # Only spans that fully contain the kernel are eligible because each op
+        # span covers its own GPU events (an untimed op's kernel extending past
+        # a neighbor stays unattributed); among containing spans, explicit stream
+        # matches and non-conflicting inferred streams resolve concurrent overlaps
+        # while neutral unknown-stream ops fall back to shorter span length.
         for mid, g_idx, ev, active_heap in _iter_active_spans(ambiguous_events):
             kargs = ev.get("args") or {}
             k_stream = kargs.get("stream")
@@ -2051,10 +2046,11 @@ def build_collection_stats(
             ets = float(ev.get("ts", 0.0))
             eend = ets + float(ev.get("dur", 0.0))
 
-            best_key: tuple[int, int, int, int, float, float, int] | None = None
+            best_key: tuple[int, int, int, float, float, int] | None = None
             best_op: int | None = None
             for _, op_idx, t0, t1, op_streams, op_dev, op_pid in active_heap:
-                contained_rank = 0 if _span_contains(t0, t1, ets, eend) else 1
+                if not _span_contains(t0, t1, ets, eend):
+                    continue
                 explicit_stream_rank = (
                     0
                     if _explicit_stream_dev_match(op_streams, op_dev, k_stream, k_dev)
@@ -2083,7 +2079,6 @@ def build_collection_stats(
                 span_dur = max(0.0, t1 - t0)
                 mid_dist = abs((0.5 * (t0 + t1)) - mid)
                 cand_key = (
-                    contained_rank,
                     explicit_stream_rank,
                     inferred_stream_mismatch,
                     dev_rank,

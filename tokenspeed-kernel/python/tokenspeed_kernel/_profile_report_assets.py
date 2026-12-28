@@ -3284,6 +3284,22 @@ APP_JS = """
 
     const bf16BtnLabel = rep.hardware.bf16_tflops !== null && rep.hardware.bf16_tflops !== undefined ? `BF16 (${rep.hardware.bf16_tflops}T)` : "BF16 (N/A)";
     const fp8BtnLabel = rep.hardware.fp8_tflops !== null && rep.hardware.fp8_tflops !== undefined ? `FP8 (${rep.hardware.fp8_tflops}T)` : "FP8 (N/A)";
+    const rfCutoffUnavailable =
+      state.rooflineCoreOnly &&
+      vd.global_ops.some(
+        (o) =>
+          o.ai !== null &&
+          o.ai >= 2.0 &&
+          o.achieved_tflops !== null &&
+          o.achieved_tflops > 0 &&
+          o.module !== "Norm / Quant" &&
+          (o.e2e_ratio_pct === null || o.e2e_ratio_pct === undefined)
+      );
+    const rfSubtitle =
+      "Vertical dashed lines show headroom to physical ceiling · Labels show MFU/MBU at each op's native precision · Click a bubble to inspect its layer" +
+      (rfCutoffUnavailable
+        ? " · E2E share cutoff (≥0.25%) skipped because model/layer E2E timing is unavailable"
+        : "");
 
     mainEl.innerHTML = `
       ${kpiHtml}
@@ -3341,7 +3357,7 @@ APP_JS = """
         <div class="card-header">
           <div class="card-title-group">
             <div class="card-title">3. Core Operator Roofline (bubble area ∝ per-step cumulative duration)</div>
-            <div class="card-subtitle">Vertical dashed lines show headroom to physical ceiling · Labels show MFU/MBU at each op's native precision · Click a bubble to inspect its layer</div>
+            <div class="card-subtitle">${rfSubtitle}</div>
           </div>
           <div class="card-actions">
             <div class="seg-group">
@@ -3429,7 +3445,11 @@ APP_JS = """
       .filter((o) => {
         if (o.ai === null || o.ai <= 0 || o.achieved_tflops === null || o.achieved_tflops <= 0) return false;
         if (state.rooflineCoreOnly) {
-          return o.ai >= 2.0 && (o.e2e_ratio_pct ?? 0) >= 0.25 && o.module !== "Norm / Quant";
+          const passesE2e =
+            o.e2e_ratio_pct === null || o.e2e_ratio_pct === undefined
+              ? true
+              : o.e2e_ratio_pct >= 0.25;
+          return o.ai >= 2.0 && passesE2e && o.module !== "Norm / Quant";
         }
         return true;
       })
