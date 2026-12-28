@@ -22,5 +22,5 @@
 
 See VENDOR.md for the source revision and the local changes; the TokenSpeed entry
 points are ``gvr_decode_topk`` and ``gvr_prefill_topk`` in
-``tokenspeed_kernel.ops.attention.dsa.cute_dsl``.
+``tokenspeed_kernel.ops.attention.dsa.gvr_topk``.
 """

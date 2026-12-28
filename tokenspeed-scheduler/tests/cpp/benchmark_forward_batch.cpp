@@ -45,6 +45,14 @@
 #include "scheduler/operations/forward.h"
 
 namespace tokenspeed {
+namespace benchmark {
+
+[[gnu::noinline]] ForwardBatch BuildForwardBatchStep(std::vector<ForwardOperation> ops) {
+    return ForwardBatch{std::move(ops)};
+}
+
+}  // namespace benchmark
+
 namespace {
 
 constexpr int kWarmups = 4;
@@ -209,7 +217,7 @@ void Run(int batch_size, int released_prefix_slots, int repeats) {
         auto input = ops;
         const auto cpu_start = ThreadCpuNs();
         const auto start = Clock::now();
-        const ForwardBatch batch{std::move(input)};
+        const ForwardBatch batch = benchmark::BuildForwardBatchStep(std::move(input));
         const auto end = Clock::now();
         const auto cpu_end = ThreadCpuNs();
         asm volatile("" : : "g"(&batch) : "memory");

@@ -57,8 +57,11 @@ such pages:
   collapse them.
 - **Kernel NUMA balancing** (`/proc/sys/kernel/numa_balancing` nonzero)
   migrates pages between NUMA nodes, huge pages included, so ROCm keeps the
-  serial `hipHostMalloc` default on such hosts; `hipHostMalloc` memory is a
-  shared mapping that NUMA balancing skips. To keep parallel registration on
+  serial `hipHostMalloc` default on such hosts; ROCm binds `hipHostMalloc`
+  memory to the GPU's node with `mbind`, and NUMA balancing skips bound pages.
+  In a container, add `--cap-add SYS_NICE` to `docker run` (`--privileged`
+  includes it): Docker otherwise denies `mbind`, and the stalls can occur with
+  `hipHostMalloc` too. The launcher warns then. To keep parallel registration on
   such a host, disable NUMA balancing (`sysctl kernel.numa_balancing=0`);
   setting the registration options explicitly on a host that keeps NUMA
   balancing brings the stalls back.
@@ -136,7 +139,7 @@ The following table describes the parameters that control scheduling, prefix reu
 | `--enable-prefix-caching` / `--disable-prefix-caching` | Enable or disable prefix cache reuse. |
 | `--enforce-eager` | Disable device-graph execution (CUDA Graph on CUDA, ACL Graph on NPU). |
 | `--disable-prefill-graph` | Keep prefill eager while leaving decode device graphs enabled. |
-| `--decode-monokernel` | Run each decoder layer's small decode steps as one persistent monokernel launch on gfx950 ([decode monokernel design](../design/monokernel.md)). Off by default. Models: Qwen3.8-Flash-Next (`Qwen4ExpForCausalLM`, `Qwen4ExpForConditionalGeneration`), Muse Spark (`MuseSparkForConditionalGeneration`, with its DFlash2 draft), Inkling 2 (`Inkling2ForConditionalGeneration`, and `Inkling2LoopForConditionalGeneration` for looped checkpoints), and DeepSeek V4.1 (`DeepseekV41ForCausalLM`, TP 2, 4, or 8 with attention TP equal to MoE TP and MoE EP 1, steps of up to 48 token rows, 32 at TP 2 and 12 at TP 4). Startup fails when a layer cannot be packed; larger steps keep the regular path. |
+| `--decode-monokernel` | Run each decoder layer's small decode steps as one persistent monokernel launch on gfx950 ([decode monokernel design](../design/monokernel.md)). Off by default. Models: Qwen3.8-Flash-Next (`Qwen4ExpForCausalLM`, `Qwen4ExpForConditionalGeneration`), Muse Spark (`MuseSparkForConditionalGeneration`, with its DFlash2 draft), Inkling 2 (`Inkling2ForConditionalGeneration`, and `Inkling2LoopForConditionalGeneration` for looped checkpoints), DeepSeek V4.1 (`DeepseekV41ForCausalLM`, TP 2, 4, or 8 with attention TP equal to MoE TP and MoE EP 1, steps of up to 48 token rows, 32 at TP 2 and 12 at TP 4), and GLM-5.3-Flash with MXFP4 experts (`Glm53FlashForConditionalGeneration`, also named `Glm5NextForConditionalGeneration`: the FFN halves of MoE layers 3-44 and the attention front of each DSA layer after one, TP 2 or 4 with attention TP equal to MoE TP and MoE EP 1, steps of up to 12 token rows, such as one or two requests' MTP verifies). Startup fails when a layer cannot be packed; larger steps keep the regular path. |
 | `--dense-fp8-small-m {none,qkv}` | Muse Spark on gfx950: `qkv` runs decode and verify forwards' QKV projection at 33-128 rows as an FP8 GEMM (per-row FP8 activations, a per-channel FP8 weight copy made while the weights load; its memory is logged at startup, and releasing `weights` releases it (contents restored on resume)). Prefill and extend forwards stay BF16, so prompt K / V stays BF16. Startup refuses what it cannot serve (for example TP8, other GPUs, `--weight-memory-policy discard`, `--model-update-config`). A numerics change: refused under `--numerics rl-bitwise` and `--batch-invariant-collectives`. `none` (default) keeps BF16. |
 | `--monokernel-stuck-record-dir` | With `--decode-monokernel`: a directory on tmpfs (for example `/dev/shm`) where each rank keeps its stuck-poll record file; the file is GPU-registered host memory, and a disk filesystem's periodic writeback of it stalls decode. A launch poll that gives up writes what it waited for there before the launch traps, so the record outlives the process. Without it the records stay in pinned memory and are logged when the failure reaches Python. |
 | `--inkling2-loop-num-passes` | Looped Inkling 2 checkpoints with `loop_config.is_varloop=true`: run the looped core this many times (at least 1) instead of the checkpoint's `num_passes`. Each pass is 12 more layer visits, each with its own KV cache and convolution state unless `--inkling2-loop-share-cache` is set. DSpark drafts read hidden states at fixed visits, so with a draft model only the checkpoint's count is accepted; model-free `DUMMY` drafting serves any count. With `--decode-monokernel` each visit takes one of a step's 64 launch tags, so the 24-layer checkpoint serves at most 4 passes there. Unset by default; other checkpoints refuse it. |
@@ -198,6 +201,85 @@ the model context.
 `--chunked-prefill-size` is intentionally separate from
 `--max-num-batched-tokens`: in TokenSpeed it is the scheduler's per-iteration
 issue budget, while `--max-total-tokens` controls the global token pool.
+
+### Prefill graph warmup
+
+Set `TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP=1` on every node to run one
+eager forward instead of the default three before capturing each ordinary
+and inline target prefill graph. All ranks must use the same setting because
+warmup forwards can issue collectives.
+
+Before enabling this option in production, verify that one forward completes
+lazy initialization for each shape on your model and backend. Check graph
+replay, first-request latency and serving throughput. See
+[Graded CUDA-graph support](../design/unified_path.md#graded-cuda-graph-support)
+for the capture and rank agreement rules.
+
+### Experimental prefill graph archives
+
+NVIDIA workers can save ordinary and inline target prefill graphs and
+restore them in fresh processes. Leave both environment variables unset
+for normal capture. On AMD and Ascend, leave both unset. Requesting an
+archive on an unsupported device stops startup. Decode and draft graphs
+always use their usual capture.
+The archive includes executable CUDA code. Use a private, trusted directory
+and keep it immutable while loading. Checksums detect file damage but do
+not authenticate the writer.
+
+Install the matching `tokenspeed-kernel[foundry]` package in the worker
+environment. Standard images omit the extra. For SM107 workloads with
+oversized shared memory, follow the [Foundry build instructions](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-kernel/python/tokenspeed_kernel/thirdparty/foundry/README.md).
+
+Use Linux, the same GPU type, driver, software build, model snapshot, kernel
+settings and launch arguments for both runs. Use a fixed KV budget and disable
+the graph memory probe and autotuning. Memory saver, layerwise load waits
+and narrowing prefill graphs are unsupported.
+
+For an existing single-rank launch, set `MODEL` and `MAX_TOTAL_TOKENS` to
+the model and its tested token budget. Choose a new archive directory.
+
+```bash
+hook=$(python -c 'from importlib.util import find_spec; from pathlib import Path; print(Path(find_spec("foundry").origin).with_name("libcuda_hook.so"))')
+archive="$HOME/.cache/prefill-graphs/my-run"
+args=(--model "$MODEL" --max-total-tokens "$MAX_TOTAL_TOKENS"
+      --disable-cudagraph-memory-reserve --disable-autotune)
+
+LD_PRELOAD="$hook${LD_PRELOAD:+:$LD_PRELOAD}" TOKENSPEED_PREFILL_GRAPH_SAVE="$archive" \
+    python -m tokenspeed.cli serve "${args[@]}"
+
+# Stop the first server before starting a new worker.
+LD_PRELOAD="$hook${LD_PRELOAD:+:$LD_PRELOAD}" TOKENSPEED_PREFILL_GRAPH_LOAD="$archive" \
+    python -m tokenspeed.cli serve "${args[@]}"
+```
+
+Check the restored and recaptured counts in the startup log. Every variant
+still runs warmup and a smoke replay. A missing archive or incompatible
+layout stops startup. The worker checks selected settings and addresses
+but does not hash weights. Save to a new directory after changing code,
+weights or configuration. Forward reloads recapture in memory and leave
+the archive untouched.
+
+#### Tensor-parallel workers
+
+Use the same commands with your TP arguments. Each rank writes a
+`rank-<global rank>` subdirectory. Load the parent on every rank, using
+the same mode, rank mapping and capture plan. All shards must come from
+one save. Only a single TP group is supported.
+
+Use verified MNNVL one-shot or two-shot all-reduce kernels or shared-group
+NCCL sums. New archives run those sums eagerly with the live communicator,
+which adds CPU work during replay. Save again to benefit from this on
+older archives. All ranks recapture through the last incompatible variant.
+If none can be restored, startup fails.
+
+#### Multiple single-rank layouts
+
+Temporary allocations during warmup can change later addresses. To cover
+multiple layouts, save each to a separate child directory under a trusted
+parent. Keep one published archive per `layout_key` in the child manifests.
+Point `TOKENSPEED_PREFILL_GRAPH_LOAD` at the parent to select the one
+matching child. Zero or multiple matches stop startup. Point directly at
+a child to select it explicitly or to load an older archive without a key.
 
 ### KDA prefill graphs
 

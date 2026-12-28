@@ -27,9 +27,10 @@ variants have their own modules (``longcat_large.py``, ``llama_eagle3.py``).
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 from torch import nn
-from transformers import LlamaConfig
 
 from tokenspeed.runtime.configs.utils import get_rope_theta
 from tokenspeed.runtime.distributed.mapping import Mapping
@@ -40,6 +41,7 @@ from tokenspeed.runtime.layers.paged_attention import PagedAttention
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.layers.rotary_embedding import get_rope
 from tokenspeed.runtime.models.base import (
+    AuxCaptureCausalLMMixin,
     BaseCausalLM,
     BaseDecoderLayer,
     BaseTransformerModel,
@@ -48,6 +50,9 @@ from tokenspeed.runtime.models.utils import (
     validate_attention_partition,
 )
 from tokenspeed.runtime.utils import add_prefix
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.configs.protocols import ConfigLike as LlamaConfig
 
 
 class LlamaAttention(nn.Module):
@@ -203,9 +208,10 @@ class LlamaModel(BaseTransformerModel):
     layer_cls = LlamaDecoderLayer
 
 
-class LlamaForCausalLM(BaseCausalLM):
+class LlamaForCausalLM(AuxCaptureCausalLMMixin, BaseCausalLM):
+    supports_packed_verify = True
+
     model_cls = LlamaModel
-    supports_aux_capture = True
 
     def get_input_embeddings(self) -> nn.Module:
         return self.model.embed_tokens

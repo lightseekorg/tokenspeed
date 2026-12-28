@@ -27,8 +27,6 @@ can be captured in a CUDA graph once and replayed for any round. Tables and
 state are contiguous CUDA tensors; ``frontier`` and the rows of
 ``top_scores`` may be strided."""
 
-import functools
-
 import torch
 from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
@@ -41,7 +39,6 @@ __all__ = [
 ]
 
 
-@functools.cache
 def _module():
     return load_prebuilt_library("eagle_harness_policy")
 

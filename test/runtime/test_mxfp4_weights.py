@@ -116,6 +116,25 @@ class TestMxfp4Weights:
         )
         assert torch.equal(layer.w2_weight_scale.data[0], raw_w2_scale)
 
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_float_scales_are_refused(self, dtype):
+        layer = nn.Module()
+        create_mxfp4_weight_pair(
+            _mxfp4_spec(num_local_experts=1, hidden_size=64, intermediate_size=64),
+            layer,
+        )
+        with pytest.raises(ValueError, match="UE8M0"):
+            load_model_weight(
+                layer.w13_weight_scale,
+                torch.full((64, 2), 2.0**-7, dtype=dtype),
+                "w1",
+                local_expert_id=0,
+                tp_rank=0,
+                is_bias=False,
+                use_presharded_weights=False,
+                do_transpose=False,
+            )
+
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))

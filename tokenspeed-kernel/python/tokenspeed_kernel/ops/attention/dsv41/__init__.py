@@ -103,6 +103,8 @@ __all__ = [
     "dense_prefill",
     "selected_attention",
     "selected_attention_fp8",
+    "h16_decode",
+    "can_use_h16_decode",
     "has_canonical_fused_prefill",
     "allocate_fp8_output",
     "scatter_attention_output_fp8",
@@ -743,6 +745,115 @@ def dense_prefill(
         )
 
 
+def can_use_h16_decode(q: torch.Tensor, groups: int, selection_width: int) -> bool:
+    """Select the low-row CuTe kernel for complete 16-head paged decode."""
+    from tokenspeed_kernel.ops.attention.dsv41.cute_dsl import supports_h16_decode
+
+    # Short contexts lose at the third CTA wave. Budget the full SWA and
+    # selection tile counts so the decision is independent of live KV lengths.
+    max_selection = 512
+    tiles_per_row = (128 + max_selection) // 64
+    return (
+        q.is_cuda
+        and q.dtype == torch.bfloat16
+        and q.shape[1:] == (16, 512)
+        and 0 < q.size(0) * tiles_per_row <= 2 * current_platform().sm_count
+        and groups == 2
+        and 0 < selection_width <= max_selection
+        and selection_width % 64 == 0
+        and supports_h16_decode()
+    )
+
+
+def h16_decode(
+    q: torch.Tensor,
+    swa_cache: torch.Tensor,
+    swa_slots: torch.Tensor,
+    swa_lens: torch.Tensor,
+    global_cache: torch.Tensor,
+    global_slots: torch.Tensor,
+    global_lens: torch.Tensor,
+    attn_sink: torch.Tensor,
+    softmax_scale: float,
+    positions: torch.Tensor,
+    inverse_rope: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Attend with 16 post-RoPE heads and produce the canonical FP8 projection input.
+
+    Uses the page-planar SWA and global fields, lengths, physical slots, sink and
+    QK scale of selected_attention. Positions index the inverse RoPE table.
+    Returns the same code and packed scale layouts as rope_quantize_fp8_grouped
+    with two groups of eight heads. All scratch is owned by this invocation.
+    """
+    _validate_rope(q, positions, inverse_rope)
+    rows = q.size(0)
+    if (
+        not rows
+        or q.shape[1:] != (16, 512)
+        or q.dtype != torch.bfloat16
+        or inverse_rope.size(1) != 64
+    ):
+        raise ValueError("H16 decode requires BF16 [T,16,512] and a 64-wide RoPE table")
+    # The CuTe loader uses a 16-byte vector for Q and SWA and an
+    # eight-byte vector for the packed global field.
+    if q.data_ptr() % 16 or q.stride(0) % 8 or q.stride(1) % 8:
+        raise ValueError("H16 query rows and heads require 16-byte alignment")
+    if (
+        attn_sink.device != q.device
+        or attn_sink.shape != (16,)
+        or attn_sink.dtype != torch.float32
+        or not attn_sink.is_contiguous()
+    ):
+        raise ValueError("H16 decode requires FP32 [16] sink logits")
+    for cache, slots, lens, width in (
+        (swa_cache, swa_slots, swa_lens, 528),
+        (global_cache, global_slots, global_lens, 288),
+    ):
+        if (
+            cache is None
+            or cache.ndim != 3
+            or not cache.size(0)
+            or cache.shape[1:] != (64, width)
+            or cache.dtype != torch.uint8
+            or cache.stride()[1:] != (width, 1)
+            or cache.stride(0) < 64 * width
+            or cache.data_ptr() % (16 if width == 528 else 8)
+            or cache.stride(0) % (16 if width == 528 else 8)
+        ):
+            raise ValueError(f"Expected page-planar uint8 [pages,64,{width}] KV")
+        if (
+            slots is None
+            or lens is None
+            or slots.ndim != 2
+            or slots.size(0) != rows
+            or not slots.size(1)
+            or slots.size(1) % 64
+            or slots.stride(1) != 1
+            or lens.shape != (rows,)
+            or not lens.is_contiguous()
+            or any(t.dtype not in (torch.int32, torch.int64) for t in (slots, lens))
+            or any(t.device != q.device for t in (cache, slots, lens))
+        ):
+            raise ValueError(
+                "Expected integer [T,64*k] slots and [T] lengths on the query device"
+            )
+    if swa_slots.size(1) + global_slots.size(1) > 32 * 64:
+        raise ValueError("H16 merge requires at most one tile per lane")
+    return _kernel("h16_decode", q)(
+        q,
+        swa_cache,
+        swa_slots,
+        swa_lens,
+        global_cache,
+        global_slots,
+        global_lens,
+        attn_sink,
+        softmax_scale,
+        positions,
+        inverse_rope,
+    )
+
+
 def selected_attention(
     q: torch.Tensor,
     swa_cache: torch.Tensor,
@@ -1280,11 +1391,10 @@ def index_topk(
     optional request IDs; invalid pages before each row's end are set to -inf
     in DeepGEMM's own rows, which TopK borrows with exclusive ends (a cleaned
     copy only when their stride misses DeepSelect's alignment). Blackwell
-    dense scoring (prefill, history_rows) scores the caller's whole batch:
-    packed keys plus per-row
-    cu_seq_len starts, without a 128MiB inner tile. The runtime keeps one
-    call's BF16 logits within index_logit_rows. DeepSelect borrows the MQA
-    view; invalid pages before each row's end are set to -inf in place.
+    dense scoring (prefill, history_rows) packs the keys once per call.
+    The runtime bounds each BF16 logits tile by index_logit_rows. Full
+    layers can share ranges and schedules for identical query tiles.
+    DeepSelect borrows the MQA view with invalid pages masked in place.
     Candidate block reduction only writes valid blocks and the final aligned
     prefetch segment. For paged and candidate-source scoring, native logits
     and their cleaned copy can coexist. Hopper retains its 32MiB paged /
@@ -2886,6 +2996,7 @@ import tokenspeed_kernel.ops.attention.dsv41._triton.rope  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41._triton.kvp  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41._triton.dense_prefill  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41.gluon  # noqa: E402,F401
+import tokenspeed_kernel.ops.attention.dsv41.cute_dsl  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41.deep_select  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41.deep_gemm  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41.flash_mla  # noqa: E402,F401

@@ -29,6 +29,7 @@ from unittest import mock
 
 import pytest
 
+from tokenspeed.runtime.cache.l3 import identity as l3_identity
 from tokenspeed.runtime.cache.l3.config import (
     MooncakeStoreConfig,
     MooncakeStoreSettings,
@@ -423,6 +424,31 @@ class TestStorageKeyTest:
                 revision="",
             ).startswith("local-")
 
+    def test_checkpoint_id_keeps_each_shard_digest_with_its_shard(self):
+
+        def checkpoint_id(payloads, workers):
+            l3_identity._local_checkpoint_fingerprint.cache_clear()
+            with tempfile.TemporaryDirectory() as directory:
+                with open(os.path.join(directory, "config.json"), "w") as handle:
+                    handle.write('{"model_type":"x"}')
+                for index, payload in enumerate(payloads):
+                    name = f"model-{index:05d}-of-{len(payloads):05d}.safetensors"
+                    with open(os.path.join(directory, name), "wb") as handle:
+                        handle.write(payload)
+                with mock.patch.object(l3_identity, "_WEIGHT_DIGEST_WORKERS", workers):
+                    return self._checkpoint_id(
+                        directory,
+                        load_format="auto",
+                        hf_config=SimpleNamespace(),
+                        revision="",
+                    )
+
+        shards = [bytes([index]) * (index + 1) for index in range(6)]
+        parallel = checkpoint_id(shards, workers=4)
+        assert parallel == checkpoint_id(shards, workers=1)
+        swapped = [shards[1], shards[0], *shards[2:]]
+        assert checkpoint_id(swapped, workers=4) != parallel
+
     def test_checkpoint_id_does_not_trust_hex_basename_outside_hf_snapshots(self):
         commit = "d" * 40
         with (
@@ -760,8 +786,6 @@ class TestStorageKeyTest:
 
     def test_checkpoint_id_fingerprints_sharded_state_pattern_files(self):
         """Custom shard patterns must hash the files the loader would open."""
-
-        from tokenspeed.runtime.cache.l3 import identity as l3_identity
 
         with tempfile.TemporaryDirectory() as directory:
             with open(os.path.join(directory, "config.json"), "w") as handle:
@@ -1271,7 +1295,6 @@ class TestStorageKeyTest:
             )
 
     def test_local_fingerprint_is_cached_per_directory(self):
-        from tokenspeed.runtime.cache.l3 import identity as l3_identity
 
         l3_identity._local_checkpoint_fingerprint.cache_clear()
         with tempfile.TemporaryDirectory() as directory:
@@ -1302,7 +1325,6 @@ class TestStorageKeyTest:
     def test_checkpoint_id_fingerprints_object_store_versions_without_heavy_imports(
         self,
     ):
-        from tokenspeed.runtime.cache.l3 import identity as l3_identity
 
         uri = "gs://example-bucket/org/model"
         base_entries = (

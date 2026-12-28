@@ -25,9 +25,11 @@ from typing import Any
 import pytest
 import tokenspeed_kernel.benchmark.generators.dsa as dsa_generator
 import torch
+from dsa_helpers import make_dsa_decode_plan
 from tokenspeed_kernel.benchmark.harness import (
     BenchmarkCaseError,
     BenchmarkRequest,
+    BenchmarkStatus,
 )
 
 _GLM53_CONFIG = {
@@ -536,6 +538,22 @@ def test_dsa_prefill_rejects_unimplemented_selections(
         )
 
 
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"kvp_size": 0}, "kvp_size must be a positive integer"),
+        ({"kvp_size": 2.0}, "kvp_size must be a positive integer"),
+        ({"kvp_size": 2048}, "every rank at least q_len_per_req"),
+    ],
+)
+def test_dsa_decode_rejects_invalid_kv_parallel_split(overrides, message) -> None:
+    shape = {"batch": 1, "q_len_per_req": 4, "sequence_length": 4096, **overrides}
+    with pytest.raises(BenchmarkCaseError, match=message):
+        dsa_generator.prepare_dsa_decode(
+            _request("dsa_decode", {**_FULL_GLM53_CONFIG, **shape}), None
+        )
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 @pytest.mark.parametrize(
     ("mode", "prepare", "shape", "tokens"),
@@ -616,7 +634,7 @@ def test_indexer_config_derives_kimi_k31_geometry() -> None:
     [
         ({"model_profile": "glm53_flash_tp4"}, "model_profile"),
         ({"index_k_format": "bf16"}, "index_k_format"),
-        ({"kv_cache_dtype": "bfloat16"}, "kv_cache_dtype"),
+        ({"kv_cache_dtype": "float16"}, "kv_cache_dtype"),
         ({"validation": {"runs": 1}}, "not implemented"),
     ],
 )
@@ -657,7 +675,7 @@ def test_indexer_decode_rejects_invalid_verify_shapes(shape) -> None:
 
 
 def test_indexer_verify_rows_follow_each_window_causally() -> None:
-    requests, causal_lens = dsa_generator._verify_rows(2, 3, 100, device="cpu")
+    requests, causal_lens = dsa_generator.verify_rows(2, 3, 100, device="cpu")
 
     assert requests.tolist() == [0, 0, 0, 1, 1, 1]
     assert causal_lens.tolist() == [98, 99, 100, 98, 99, 100]
@@ -686,8 +704,8 @@ def test_indexer_owned_page_table_follows_runtime_cache_placement() -> None:
 
 
 def test_indexer_spread_slots_stay_in_each_rows_history() -> None:
-    requests, causal_lens = dsa_generator._verify_rows(2, 4, 3000, device="cpu")
-    slots, lens = dsa_generator._spread_slots(
+    requests, causal_lens = dsa_generator.verify_rows(2, 4, 3000, device="cpu")
+    slots, lens = dsa_generator.spread_slots(
         causal_lens, requests, topk=2048, region_slots=3000, device="cpu"
     )
 
@@ -703,7 +721,7 @@ def test_indexer_spread_slots_stay_in_each_rows_history() -> None:
 def _capture_generator_selection(monkeypatch, mode, prepare, config, shape):
     captured = {}
 
-    def capture(_request, _platform, selected_mode, signature, traits):
+    def capture(_request, _platform, selected_mode, signature, traits, *_features):
         captured.update(mode=selected_mode, signature=signature, traits=traits)
         raise RuntimeError("selection captured")
 
@@ -738,19 +756,16 @@ def _index_operands(rows: int, slots: int = 64 * 4):
 
 
 def _decode_topk_call(dsa_ops):
-    q, q_scales, weights, plane = _index_operands(16)
-    return dsa_ops.dsa_decode_topk(
+    q, _, weights, plane = _index_operands(16)
+    return make_dsa_decode_plan(
         q,
         weights,
         torch.full((2,), 4096, dtype=torch.int32),
-        torch.zeros((2, 16384), dtype=torch.int32),
+        plane,
         page_size=64,
         topk=2048,
-        softmax_scale=1.0,
         batch_invariant=False,
         q_len_per_req=8,
-        index_k_cache=plane,
-        q_scales=q_scales,
         slot_order="selection",
         index_k_format="mxfp4",
         logits_dtype=torch.float32,
@@ -905,18 +920,15 @@ def test_indexer_config_derives_glm53_fp8_scaled_geometry() -> None:
 
 def _fp8_scaled_decode_topk_call(dsa_ops):
     rows = 8
-    return dsa_ops.dsa_decode_topk(
+    return make_dsa_decode_plan(
         torch.zeros((rows, 32, 128), dtype=torch.bfloat16),
         torch.zeros((rows, 160), dtype=torch.bfloat16)[:, 128:],
         torch.full((2,), 4096, dtype=torch.int32),
-        torch.zeros((2, 16384), dtype=torch.int32),
+        torch.zeros((64 * 4, 132), dtype=torch.uint8),
         page_size=64,
         topk=2048,
-        softmax_scale=1.0,
         batch_invariant=False,
         q_len_per_req=4,
-        index_k_cache=torch.zeros((64 * 4, 132), dtype=torch.uint8),
-        q_scales=None,
         slot_order="selection",
         index_k_format="fp8_scaled",
         logits_dtype=torch.float32,
@@ -940,6 +952,17 @@ def test_indexer_fp8_scaled_decode_topk_selection_matches_operation_api(
     assert generator == operation_selection
 
 
+def test_decode_topk_benchmark_reports_unavailable_kernel(
+    fresh_registry, b200_platform, monkeypatch
+) -> None:
+    monkeypatch.setattr(dsa_generator, "load_builtin_kernels", lambda: None)
+    shape = {"batch": 2, "q_len_per_req": 6, "sequence_length": 4096}
+    request = _request("dsa_decode_topk", {**_K31_CONFIG, **shape})
+    with pytest.raises(BenchmarkCaseError) as exc:
+        dsa_generator.prepare_dsa_decode_topk(request, b200_platform)
+    assert exc.value.status == BenchmarkStatus.NOT_APPLICABLE
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 def test_indexer_fp8_scaled_decode_topk_selects_within_each_history() -> None:
     from tokenspeed_kernel.platform import current_platform
@@ -956,3 +979,36 @@ def test_indexer_fp8_scaled_decode_topk_selects_within_each_history() -> None:
     assert slots.shape == (8, 2048)
     assert lens.tolist() == [2048] * 8
     assert all(len(set(row)) == 2048 for row in slots.tolist())
+
+
+@pytest.mark.parametrize("fmt", ["mxfp4", "fp8_scaled"])
+@pytest.mark.parametrize("mode", ["dsa_decode_topk", "dsa_decode_index_candidates"])
+def test_indexer_decode_benchmark_provider(mode, fmt):
+    from tokenspeed_kernel.platform import current_platform
+
+    if not torch.cuda.is_available() or not current_platform().is_blackwell:
+        pytest.skip("Requires the Blackwell paged scorer")
+    params = dict(
+        _K31_CONFIG,
+        index_k_format=fmt,
+        batch=2,
+        q_len_per_req=6,
+        sequence_length=4096,
+        max_context=4096,
+        kvp_size=2,
+    )
+    request = _request(mode, params)
+    prepare = (
+        dsa_generator.prepare_dsa_decode_topk
+        if mode == "dsa_decode_topk"
+        else dsa_generator.prepare_dsa_index_candidates
+    )
+    case = prepare(request, current_platform())
+    assert case.registration.mode == mode
+    assert case.registration.solution == "trtllm_cutedsl"
+    slots, result = case.invocation.invoke()
+    assert slots.shape == (12, 2048)
+    if mode == "dsa_decode_index_candidates":
+        assert result.dtype == torch.float32
+    else:
+        assert result.eq(2048).all()

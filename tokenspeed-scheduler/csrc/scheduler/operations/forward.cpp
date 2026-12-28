@@ -578,7 +578,7 @@ std::optional<AdmissionResult> Scheduler::admitWithKvEventTracking(ExecutionPlan
                                                                    std::optional<CopyInPoint> copy_in_point) {
     fsm::CacheProgress& cache_progress = request.CacheProgressRef();
     if (progress.completed_pages) {
-        registerKvEventPublication(request, cache_progress.prefix_hashes, *progress.completed_pages);
+        kv_events_.RegisterPublication(request, cache_progress.prefix_hashes, *progress.completed_pages);
     }
     const StepCopyIns copy_ins = StepCopyInsOf(request, progress, copy_in_point);
     const auto attempt = [&] {
@@ -1005,15 +1005,15 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
         // the bytes available before any forward reads them). A Host tail is
         // loaded into the hitter's private page and stays unpublished.
         const std::int32_t first_extension_prefix_page = probed_device_full_page_tokens / prefix_granularity;
-        registerKvEventPrefixPages(*request, match.prefix_hashes, first_extension_prefix_page,
-                                   static_cast<std::int32_t>(match.prefix_hashes.size()));
+        kv_events_.RegisterPrefixPages(*request, match.prefix_hashes, first_extension_prefix_page,
+                                       static_cast<std::int32_t>(match.prefix_hashes.size()));
         for (std::size_t i = 0; i < match.extension_hashes.size(); ++i) {
             coordinator_.CacheFullBlocks(
                 tables, std::span<const std::string>(match.extension_hashes).subspan(i, 1), admission->access_epoch,
                 first_extension_prefix_page + static_cast<std::int32_t>(i), CacheBoundaryKind::kChunk);
         }
     }
-    registerUndescribedLowerTierKvEventPages(*request, match.candidate_prefix_hashes);
+    kv_events_.RegisterUndescribedLowerTierPages(*request, match.candidate_prefix_hashes);
     const std::int32_t shared_l2_hit_prefix_pages =
         shared_l2_proxy_ ? request->GetIf<fsm::Submitted>()->admission.shared_l2_hit_prefix_pages : 0;
     _assert(shared_l2_hit_prefix_pages >= 0, "shared L2 hit prefix pages must be non-negative");
@@ -1603,9 +1603,9 @@ void Scheduler::publishCompletedPrefix(Request& victim, const StateCommitPages& 
         // no admission has registered yet, and any page below them it
         // publishes under) and the tail need their token descriptors first,
         // exactly as publishCompletedPages registers before it caches.
-        registerKvEventPublication(victim, cache_progress.prefix_hashes, *progress.completed_pages);
+        kv_events_.RegisterPublication(victim, cache_progress.prefix_hashes, *progress.completed_pages);
         coordinator_.CacheCompletedBlocks(victim.BlockTablesRef(), progress, cache_progress.access_epoch);
-        if (peer_exports_) {
+        if (config_.peer_config) {
             // The live blocks hold their state only once the runtime folds it
             // at the start of this plan (ExecutionPlan::state_folds); a peer
             // reads outside device order.
@@ -1782,7 +1782,7 @@ std::optional<ImageShortfall> Scheduler::retractVictim(Request& victim, PlanBuil
         write_back_operations.push_back(std::move(*stores->host_store));
     }
     build.snapshot_stores.push_back(std::move(stores->snapshot_store));
-    std::vector<std::int32_t> kv_event_tails = kvEventTailsOf(stores->image);
+    std::vector<std::int32_t> kv_event_tails = kv_events_.TailsOf(stores->image);
     victim.Apply(fsm::SnapshotRetractEvent{&coordinator_, next_retraction_epoch_++, victim.HasGeneratedOutput(),
                                            std::move(stores->image), std::move(kv_event_tails), std::move(blob_slot),
                                            std::move(stores->image_stores)});

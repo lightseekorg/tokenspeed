@@ -266,6 +266,8 @@ def _backend(
         head_k_dim=d_state,
         head_v_dim=head_dim,
         conv_kernel_size=4,
+        num_householder=1,
+        decay_lower_bound=None,
         layer_ids=(0,),
         tp_size=1,
         chunk_size=128,
@@ -451,6 +453,8 @@ def _super_attn_config(tp: int, kv_dtype: torch.dtype, *, is_draft: bool, device
                 head_k_dim=128,
                 head_v_dim=64,
                 conv_kernel_size=4,
+                num_householder=1,
+                decay_lower_bound=None,
                 layer_ids=state_ids,
                 tp_size=tp,
                 chunk_size=128,
@@ -815,7 +819,7 @@ def test_mtp_head_refuses_patterns_its_narrowing_cannot_serve(blocks: list[str])
     from tokenspeed.runtime.models.nemotron_h_nextn import NemotronHForCausalLMNextN
 
     config = _config(num_nextn_predict_layers=1, mtp_layers_block_type=blocks)
-    assert list(config.mtp_layers_block_type) == blocks
+    assert config.mtp_block_types == blocks
     with pytest.raises(NotImplementedError, match="opens with its only attention"):
         NemotronHForCausalLMNextN(config, Mapping(rank=0, world_size=1))
 

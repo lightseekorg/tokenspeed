@@ -365,13 +365,16 @@ def mask_index_scores(
         "OFFSET_STRIDE",
         "VALUE_STRIDE",
         "SCORE_STRIDE",
-    ]
+    ],
+    # A tile's rows of the planned pages start at any row.
+    do_not_specialize_on_alignment=["Positions", "Lengths"],
 )
 def _gather_candidates(
     Offsets,
     Logits,
     Positions,
     Lengths,
+    GlobalLengths,
     Values,
     Logical,
     Scores,
@@ -410,6 +413,9 @@ def _gather_candidates(
         score = tl.load(
             Values + row * VALUE_STRIDE + col, mask=valid, other=-float("inf")
         )
+    if GlobalLengths is not None:
+        # If all global keys fit, every local key participates in the merge.
+        score = tl.where(tl.load(GlobalLengths + row) <= TOPK, 0.0, score)
     page = tl.load(Positions + row * COLS + offset // PAGE, mask=valid, other=-1)
     valid = valid & (score > -float("inf"))
     logical = page * PAGE + offset % PAGE
@@ -450,12 +456,14 @@ def gather_index_candidates(
     page_size: int,
     *,
     lengths: torch.Tensor | None = None,
+    global_lengths: torch.Tensor | None = None,
     selected_scores: torch.Tensor | None = None,
     scores_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Map local offsets to logical positions and scores in the logits dtype.
 
     Optional lengths bound reads when the logits tail is uninitialized.
+    Optional global_lengths give all-key decode rows zero scores.
     Optional selected_scores reuse values already returned by the selector.
     The two outputs share packed records for candidate exchange,
     unless ``scores_out`` (``[rows, topk]`` with contiguous rows, such
@@ -474,6 +482,7 @@ def gather_index_candidates(
         logits,
         positions,
         lengths,
+        global_lengths,
         selected_scores,
         logical,
         scores_out,

@@ -18,10 +18,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// Peer prefix sharing (docs/rfcs/0004-peer-prefix-sharing.md): the holder
-// answers lookups, pins and releases from its own cache; the reader asks
-// once per prompt, admits a landing for what its holder can add, and either
-// keeps the landed prefix or is admitted again from its local hit.
+// Peer prefix sharing (docs/design/cache-concepts.md). The holder checks
+// and pins offers. The reader admits Host landings before local prefill.
 
 #include <algorithm>
 #include <cmath>
@@ -39,19 +37,10 @@
 
 namespace tokenspeed {
 
-bool Scheduler::PeerPagesMatch(const cache::PeerLookup& lookup, std::int32_t num_tokens,
-                               std::span<const PeerPage> pages) const {
-    if (!PeerExports::Matches(coordinator_, lookup, num_tokens, pages)) {
-        return false;
-    }
-    return peerPagesReady(pages);
-}
-
 bool Scheduler::peerPagesReady(std::span<const PeerPage> pages) const {
-    // A decoded endpoint a retraction published holds its deferred state only
-    // after the runtime acknowledged the commit (ExecutionPlan::
-    // state_commit_fence); local forwards order behind it, a remote read
-    // does not.
+    // Device pages whose bytes are still being folded or copied on-device by a
+    // plan wait for its state_commit_fence; local forwards order behind them,
+    // a remote read does not.
     if (std::ranges::any_of(pages, [&](const PeerPage& page) {
             return page.tier == CacheTier::kDevice && awaitsStateCommit(page.group_id, page.block_id);
         })) {
@@ -92,13 +81,9 @@ Scheduler::PeerStats Scheduler::GetPeerStats() const {
             stats.frozen_blocks += it->second.size();
         }
     }
-    if (peer_exports_) {
-        stats.leases = peer_exports_->NumLeases();
-        stats.pinned_blocks = peer_exports_->NumPinnedBlocks();
-    }
     if (peer_offer_tickets_) {
-        stats.leases += peer_offer_tickets_->NumLeases();
-        stats.pinned_blocks += peer_offer_tickets_->NumPinnedBlocks();
+        stats.leases = peer_offer_tickets_->NumLeases();
+        stats.pinned_blocks = peer_offer_tickets_->NumPinnedBlocks();
     }
     for (const auto& request : requests_) {
         stats.looking_requests += request->Is<fsm::PeerLooking>();
@@ -108,16 +93,12 @@ Scheduler::PeerStats Scheduler::GetPeerStats() const {
 }
 
 void Scheduler::handleEvent(const cache::PeerTick& event) {
-    if (!peer_exports_) throw std::invalid_argument("a peer tick without configured peer sharing");
+    if (!config_.peer_config) throw std::invalid_argument("a peer tick without configured peer sharing");
     if (event.now_us < peer_now_us_) throw std::invalid_argument("the peer clock moved backwards");
     peer_now_us_ = event.now_us;
-    if (!event.expire) {
-        return;
-    }
     // Registered transfers time offers on the protocol thread. An answer can
     // reach all ranks before its deadline while a long forward owns the scheduler.
     const bool protocol_clock = config_.peer_config->versioned_shards || async_host_peer_;
-    peer_exports_->Expire(peer_now_us_, protocol_clock);
     std::erase_if(peer_host_grants_, [](const auto& entry) { return entry.second.expired(); });
     for (const auto& request : requests_) {
         if (const auto* looking = request->GetIf<fsm::PeerLooking>();
@@ -142,21 +123,6 @@ void Scheduler::handleEvent(const cache::PeerTick& event) {
     }
 }
 
-void Scheduler::handleEvent(const cache::PeerLookup& event) {
-    if (!peer_exports_) throw std::invalid_argument("a peer lookup without configured peer sharing");
-    peer_exports_->Lookup(coordinator_, event, peer_now_us_);
-}
-
-void Scheduler::handleEvent(const cache::PeerPin& event) {
-    if (!peer_exports_) throw std::invalid_argument("a peer pin without configured peer sharing");
-    peer_exports_->Pin(coordinator_, event, peer_now_us_, nullptr);
-}
-
-void Scheduler::handleEvent(const cache::PeerRelease& event) {
-    if (!peer_exports_) throw std::invalid_argument("a peer release without configured peer sharing");
-    peer_exports_->Release(coordinator_, event, peer_now_us_);
-}
-
 void Scheduler::handleEvent(const cache::PeerLookupAnswered& event) {
     for (const auto& request : requests_) {
         const auto* looking = request->GetIf<fsm::PeerLooking>();
@@ -174,7 +140,7 @@ void Scheduler::handleEvent(const cache::PeerLookupAnswered& event) {
                 : std::nullopt});
         return;
     }
-    // The request gave the wait up or ended: the soft pin expires at the holder.
+    // The request gave up or ended. An unanswered offer holds no pages.
 }
 
 void Scheduler::handleEvent(const cache::PeerTargetRetired& event) {
@@ -275,35 +241,16 @@ bool Scheduler::EnableAsyncHostPeer() {
     return true;
 }
 
-bool Scheduler::ApplyPeerExport(const cache::PeerLookup& event, std::int64_t now_us) {
-    peer_exports_->Expire(now_us, /*retain_hard=*/true);
-    // A duplicate lookup must not release pages still being read.
-    if (peer_exports_->Held(event.lease)) return false;
-    peer_exports_->Lookup(coordinator_, event, now_us);
-    return peer_exports_->HasLease(event.lease);
+// The Rust offer API passes the round time. Only the protocol times offers.
+bool Scheduler::PinPeerOffer(const cache::PeerLookup& checkpoint, const PeerAnswer& answer, std::int64_t /*now_us*/) {
+    return peer_offer_tickets_ && peerPagesReady(answer.pages) &&
+           peer_offer_tickets_->Pin(coordinator_, checkpoint, answer);
 }
 
-bool Scheduler::PinPeerOffer(const cache::PeerLookup& checkpoint, const cache::PeerPin& pin, std::int64_t now_us) {
-    if (!config_.peer_config || pin.pages.empty() || !peerPagesReady(pin.pages)) return false;
-    if (!peer_offer_tickets_) peer_offer_tickets_ = std::make_unique<PeerExports>(*config_.peer_config);
-    if (peer_offer_tickets_->HasLease(pin.lease)) return false;
-    peer_offer_tickets_->Pin(coordinator_, pin, now_us, &checkpoint);
-    return peer_offer_tickets_->Held(pin.lease);
-}
-
-bool Scheduler::ClosePeerOffer(const PeerLeaseId& lease, std::int64_t now_us) {
+bool Scheduler::ClosePeerOffer(const PeerLeaseId& lease, std::int64_t /*now_us*/) {
     // Absence is a completed close, including a retry after local release.
-    if (!peer_offer_tickets_ || !peer_offer_tickets_->Held(lease)) return true;
-    peer_offer_tickets_->Release(coordinator_, cache::PeerRelease{.lease = lease, .demote = false}, now_us);
+    if (peer_offer_tickets_) peer_offer_tickets_->Release(lease);
     return true;
-}
-void Scheduler::ApplyPeerExport(const cache::PeerPin& event, std::int64_t now_us, const cache::PeerLookup* checkpoint) {
-    peer_exports_->Expire(now_us, /*retain_hard=*/true);
-    if (!peerPagesReady(event.pages)) return;
-    peer_exports_->Pin(coordinator_, event, now_us, checkpoint);
-}
-void Scheduler::ApplyPeerExport(const cache::PeerRelease& event, std::int64_t now_us) {
-    peer_exports_->Release(coordinator_, event, now_us);
 }
 
 std::optional<PeerFetchOperation> Scheduler::ReservePeerHost(const PeerLeaseId& lease, std::int32_t num_tokens,
@@ -388,8 +335,7 @@ void Scheduler::startPeerHostLanding(Request& request) {
     auto started = reservePeerHost(request, hit, tail);
     if (!started) {
         // The local hit grew to the answer, or the Host cannot take the whole
-        // answered prefix now: admitted from the local hit; the soft pin
-        // lapses at the holder.
+        // answered prefix now. Admit from the local hit.
         spdlog::debug("[Peer] rid={} Host landing of {} tokens not started; admitted from the local hit", request.Id(),
                       hit.num_tokens);
         return;

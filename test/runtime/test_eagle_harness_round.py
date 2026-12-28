@@ -1322,6 +1322,7 @@ def _runner(rounds: _Rounds, target: _Target) -> ForwardStepRunner:
         input_logprob_chunk_tokens=1024,
         decode_only_attention=False,
         prefill_graph_capture_batch_sizes=None,
+        enable_adaptive_verify=False,
         enable_dp_local_cuda_graph=False,
         query_shard_size=1,
         query_shard_rank=0,

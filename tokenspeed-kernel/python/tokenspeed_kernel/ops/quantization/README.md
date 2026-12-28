@@ -61,6 +61,11 @@ With `return_normalized=False`, the function omits allocating and writing
 the BF16 normalized tensor and returns `None` in its slot when callers read
 only FP8 outputs.
 
+`MXFP8Rows` carries activation codes, scales and their layout across a
+graph break. Use `leading(rows)` to take matching prefixes of codes and
+row-addressable scales. An F8_128x4 tile interleaves four bands of 32 rows.
+Its swizzled scale buffer must travel intact with the exact decode bucket.
+
 ## MN-major FP32 token-group scales
 
 Explicitly selecting `override="trtllm_quantize_fp8_mn_major"` with
@@ -89,7 +94,7 @@ MN-major scales, and the FP8 MoE always does.
 
 ## DeepGEMM packed UE8M0
 
-On SM100/SM103, `quantize_fp8(..., granularity="token_group", group_size=128,
+On SM100/SM103/SM107, `quantize_fp8(..., granularity="token_group", group_size=128,
 scale_encoding="packed_ue8m0")` produces E4M3 codes and int32 scales with
 shape `[M, ceil(K/512)]` and strides `[1, round_up(M,4)]`. Four exponent
 bytes share each word. Quantization uses bit-level upward rounding of the
@@ -100,7 +105,7 @@ PDL and CUDA Graph replay use the same implementation.
 ### CuTe DSL implementation
 
 The BF16/group128/packed-UE8M0 path selects CuTe DSL by default on
-SM100/SM103. Ordinary FP32-scale quantization uses the registered quantizers.
+SM100/SM103/SM107. Ordinary FP32-scale quantization uses the registered quantizers.
 Eight lanes quantize each group of 128, using packed BF16 arithmetic and
 FP8x2 conversion. The scale recipe floors absmax at FP32 `1e-10`, multiplies
 by FP32 `1/448`, and rounds the exponent upward, matching SGLang's BF16
@@ -122,7 +127,7 @@ quantizers and copies unaligned inputs when needed.
 ## Output gate and packed UE8M0
 
 The CuTe DSL `output_fp8_quant_pack` implementation fuses a BF16 sigmoid gate or per-head RMSNorm with a
-SiLU/sigmoid gate into group128 quantization on SM100/SM103. The
+SiLU/sigmoid gate into group128 quantization on SM100/SM103/SM107. The
 kernel rounds the gated result to BF16 before quantizing and writes packed
 UE8M0 scales with zero padding. Each warp owns one head-row and uses a
 hardware warp-max reduction for group absmax; inverse scales are built from

@@ -34,6 +34,20 @@ region of each present rank's mailbox, what that rank would have put:
   model, in which every weight shard of the absent ranks, and every column
   they own, is zero.
 
+The fixed peer regions (``Plan.fixed``: moe_tail's ``ffz``, ``ffzs``,
+``rz`` and ``cmbz``) hold zero-sentinel words in one copy, which the host writes in that
+form. ``rz`` carries ``rr``'s words from 2 to 8 rows
+(moe_experts.zs_partials), so its stand-ins are ``rr``'s: a request's rows
+read the same values in launches of every width; so are ``cmbz``'s, which
+carries ``cmb``'s words at 8 rows (moe_tail.zs_cmb), ``cmb``'s. A launch that
+reads no word of a fixed peer region (``rz`` at one row and past 8 rows,
+``cmbz`` at other widths than 8) gets no
+stand-ins there: an absent rank would put none, and no reader would zero
+them, so they would outlast the launch.
+Their plan names the absent ranks (``Plan.standins``), so that comb1 leaves
+their sums as the host wrote them, and every out task waits for its rank's
+comb1 tasks (``ss3``) before it reads the sums (moe_tail).
+
 What two GPUs cannot check: the rank order of a sum over all eight ranks
 (two non-zero terms add the same way in either order), and the values the
 present ranks put into the absent ranks' segments (they land in a local
@@ -45,6 +59,7 @@ from __future__ import annotations
 import zlib
 
 import torch
+from monokernel_testing import zs_enc
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import moe_tail
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import launch_tag
 
@@ -61,24 +76,26 @@ def absent_columns(n: int, width: int, present) -> torch.Tensor:
     return ~torch.isin(torch.arange(n) // width, torch.tensor(present))
 
 
-def _word_regions(plan) -> set[str]:
-    """Peer regions that producers fill with plain words (two a pair) under
-    a flag, rather than tagged pairs."""
-    words = {"xin"}
-    if moe_tail.ffn_words(plan.rows):
-        words.add("ffn")
-    return words
+# Peer regions that producers fill with plain words (two a pair) under a
+# flag, rather than tagged pairs.
+WORD_REGIONS = ("xin",)
+# Regions whose stand-ins are another region's: rz holds rr's words from 2
+# to 8 rows (moe_experts.zs_partials), and cmbz cmb's at 8 rows
+# (moe_tail.zs_cmb).
+KEY_REGIONS = {"rz": "rr", "cmbz": "cmb"}
 
 
 def _segments(plan, region: str):
     """``(start, n)`` of each rank-ordered block of ``region`` in data units
-    a row: words for a word region, else pairs. Rank ``r`` owns data
-    indices ``start + r n / 8 ..`` of every block."""
+    a row: words for a word region or a fixed peer region, else pairs. Rank
+    ``r`` owns data indices ``start + r n / 8 ..`` of every block."""
+    if plan.is_fixed(region):
+        words = moe_tail.fixed_row_words(region)
+        return list(moe_tail.rank_blocks(region, words))
     size = dict(plan.regions)[region]
     blocks = moe_tail.rank_blocks(region, size)
-    # xin's blocks count pairs of two words; ffn's count its tagged indices,
-    # which its word form keeps as word indices.
-    if region == "xin":
+    # xin's blocks count pairs of two words.
+    if region in WORD_REGIONS:
         return [(2 * start, 2 * n) for start, n in blocks]
     return list(blocks)
 
@@ -91,8 +108,10 @@ def _values(key: str, n: int) -> torch.Tensor:
     return (halves[:, 1] << 16) | halves[:, 0]
 
 
-def _absent_ranks(present) -> list[int]:
-    return [r for r in range(WORLD) if r not in present]
+def absent_ranks(present) -> tuple[int, ...]:
+    """The ranks outside ``present``: the ``Plan.standins`` of a launch of
+    the ranks ``present``."""
+    return tuple(r for r in range(WORLD) if r not in present)
 
 
 def standin_fill(
@@ -107,7 +126,8 @@ def standin_fill(
 ) -> None:
     """Write every absent rank's segment of every peer region of
     ``scratch`` (copy ``copy``) for the launch of ``layer`` at ``step``, as
-    that rank would have put it.
+    that rank would have put it: of a fixed peer region only if a stage of
+    the launch reads it (see the module docstring).
 
     Args:
         scratch: The present rank's int64 mailbox (any device).
@@ -122,32 +142,48 @@ def standin_fill(
             stand-in values.
     """
     assert len(rows) == plan.rows
+    if any(plan.is_fixed(r) for r in plan.peers):
+        # comb1 leaves the absent ranks' sums, and out waits for ss3.
+        assert plan.standins == absent_ranks(present), (plan.standins, present)
     tag = launch_tag(step, layer)
-    words = _word_regions(plan)
     idx, val = [], []
     flat32 = scratch.view(torch.int32)
+    read = {r for stage in plan.stages for r in stage.reads}
     for region in plan.peers:
         if region in plan.external:
             continue  # the host fills a stage test's external inputs itself
-        base = plan.offset(region) + copy * plan.peer_copy(region)
+        fixed = plan.is_fixed(region)
+        if fixed and region not in read:
+            continue  # no reader of this launch would zero its words
+        if fixed:
+            # One copy, of words: row t at fixed_row_words(region) t.
+            base, stride = 2 * plan.offset(region), moe_tail.fixed_row_words(region)
+        else:
+            base = plan.offset(region) + copy * plan.peer_copy(region)
+            stride = plan.row_pairs
         for t, (request, row) in enumerate(rows):
-            at = base + t * plan.row_pairs
+            at = base + t * stride
             for start, n in _segments(plan, region):
                 seg = n // WORLD
-                for a in _absent_ranks(present):
+                for a in absent_ranks(present):
                     lo = start + a * seg
                     if plan.is_flag(region):
                         pairs = torch.arange(at + lo, at + lo + seg)
                         idx.append(pairs)
                         val.append(torch.full((seg,), (tag << 32) | 1))
                         continue
-                    key = f"{region}/{request}/{row}/{a}/{start}"
+                    name = KEY_REGIONS.get(region, region)
+                    key = f"{name}/{request}/{row}/{a}/{start}"
                     w = (
                         torch.zeros(seg, dtype=torch.int32)
                         if zero
                         else _values(key, seg)
                     )
-                    if region in words:
+                    if fixed:
+                        # Zero-sentinel words, as store_zs_peer puts them.
+                        first = at + lo
+                        flat32[first : first + seg] = zs_enc(w).to(flat32.device)
+                    elif region in WORD_REGIONS:
                         # Plain words: no tag; word i of the row at 2 at + i.
                         first = 2 * at + lo
                         flat32[first : first + seg] = w.to(flat32.device)

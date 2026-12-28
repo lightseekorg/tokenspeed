@@ -497,9 +497,23 @@ class ExpertLocationMetadata:
     # -------------------------------- construction ------------------------------------
 
     @staticmethod
-    def init_trivial(server_args: ServerArgs, model_config: ModelConfig):
-        """Trivial location - logical expert i corresponds to physical expert i"""
-        common = ExpertLocationMetadata._init_common(server_args, model_config)
+    def init_trivial(
+        server_args: ServerArgs, model_config: ModelConfig, *, draft: bool
+    ):
+        """Build trivial placement where slot i holds logical expert i % n.
+
+        Args:
+            server_args: Serving options specifying EP size and redundancy.
+            model_config: Configuration of the model whose placement is built.
+            draft: Whether this placement belongs to the draft model, selecting
+                ``draft_ep_num_redundant_experts`` when configured.
+
+        Returns:
+            A new ``ExpertLocationMetadata`` with trivial round-robin slots.
+        """
+        common = ExpertLocationMetadata._init_common(
+            server_args, model_config, draft=draft
+        )
         num_physical_experts = common["num_physical_experts"]
         model_config_for_expert_location = common["model_config_for_expert_location"]
         num_layers = model_config_for_expert_location.num_layers
@@ -514,6 +528,7 @@ class ExpertLocationMetadata:
             server_args,
             model_config,
             physical_to_logical_map=physical_to_logical_map,
+            draft=draft,
         )
 
     @staticmethod
@@ -521,22 +536,40 @@ class ExpertLocationMetadata:
         server_args: ServerArgs,
         model_config: ModelConfig,
         physical_to_logical_map,
+        *,
+        draft: bool,
     ):
+        """Build an expert placement from an explicit physical-to-logical map.
+
+        Args:
+            server_args: Serving options specifying EP size and redundancy.
+            model_config: Configuration of the model whose placement is built.
+            physical_to_logical_map: ``[layers, physical]`` tensor or array
+                mapping each physical slot to its logical expert id.
+            draft: Whether this placement belongs to the draft model, selecting
+                ``draft_ep_num_redundant_experts`` when configured.
+
+        Returns:
+            A new ``ExpertLocationMetadata`` populated from the mapping.
+        """
         if not isinstance(physical_to_logical_map, torch.Tensor):
             physical_to_logical_map = torch.tensor(physical_to_logical_map)
 
-        common = ExpertLocationMetadata._init_common(server_args, model_config)
+        common = ExpertLocationMetadata._init_common(
+            server_args, model_config, draft=draft
+        )
         model_config_for_expert_location = common["model_config_for_expert_location"]
         if tuple(physical_to_logical_map.shape) != (
             model_config_for_expert_location.num_layers,
             common["num_physical_experts"],
         ):
+            redundant = common["num_redundant_experts"]
             raise ValueError(
                 f"physical_to_logical_map has shape "
                 f"{tuple(physical_to_logical_map.shape)}, expected "
                 f"({model_config_for_expert_location.num_layers}, "
                 f"{common['num_physical_experts']}) for this model and "
-                f"--ep-num-redundant-experts {server_args.ep_num_redundant_experts}."
+                f"redundant experts {redundant}."
             )
         # The inverse map is built on the host and moved once with the map.
         logical_to_all_physical_map = _compute_logical_to_all_physical_map(
@@ -565,7 +598,9 @@ class ExpertLocationMetadata:
             logical_count = logical_count.sum(dim=0)
         logical_count = logical_count.cpu()
 
-        common = ExpertLocationMetadata._init_common(server_args, model_config)
+        common = ExpertLocationMetadata._init_common(
+            server_args, model_config, draft=False
+        )
         model_config_for_expert_location = common["model_config_for_expert_location"]
         num_physical_experts = common["num_physical_experts"]
         num_groups = model_config_for_expert_location.num_groups
@@ -603,21 +638,27 @@ class ExpertLocationMetadata:
         )
 
     @staticmethod
-    def _init_common(server_args: ServerArgs, model_config: ModelConfig):
+    def _init_common(
+        server_args: ServerArgs, model_config: ModelConfig, *, draft: bool
+    ):
         model_config_for_expert_location = (
             ModelConfigForExpertLocation.from_model_config(model_config)
         )
 
+        num_redundant_experts = (
+            server_args.draft_ep_num_redundant_experts
+            if draft and server_args.draft_ep_num_redundant_experts is not None
+            else server_args.ep_num_redundant_experts
+        )
         num_physical_experts = (
-            model_config_for_expert_location.num_logical_experts
-            + server_args.ep_num_redundant_experts
+            model_config_for_expert_location.num_logical_experts + num_redundant_experts
         )
         ep_size = server_args.mapping.moe.ep_size
         if ep_size <= 0 or num_physical_experts % ep_size != 0:
             raise ValueError(
                 f"{num_physical_experts} physical experts "
                 f"({model_config_for_expert_location.num_logical_experts} routed + "
-                f"{server_args.ep_num_redundant_experts} redundant) do not divide "
+                f"{num_redundant_experts} redundant) do not divide "
                 f"over ep_size={ep_size}."
             )
         num_local_physical_experts = num_physical_experts // ep_size
@@ -626,6 +667,7 @@ class ExpertLocationMetadata:
             model_config_for_expert_location=model_config_for_expert_location,
             num_physical_experts=num_physical_experts,
             num_local_physical_experts=num_local_physical_experts,
+            num_redundant_experts=num_redundant_experts,
             ep_size=ep_size,
         )
 
@@ -966,14 +1008,37 @@ def build_expert_placement(
     Args:
         server_args: Serving options that control placement and load recording.
         model_config: Configuration for the runner whose placement is built.
-        draft: Build a separate trivial placement for a supported draft with
-            online draft EPLB enabled, or return None if that path is disabled
-            or unsupported. When false, use the target's configured placement.
+        draft: Build a separate trivial placement for a supported draft when
+            online draft EPLB or explicit draft redundancy
+            (``--draft-ep-num-redundant-experts > 0``) is enabled, or return
+            None if neither applies or the draft does not support placement.
+            When false, build the target's configured placement only when a
+            target placement option is requested.
+
+    Returns:
+        An ``ExpertLocationMetadata`` instance, or None when routing stays
+        untouched for this runner.
     """
-    if not expert_placement_requested(server_args) or (
+    draft_redundant_requested = (
         draft
-        and (not server_args.enable_eplb or server_args.eplb_balance_draft is False)
-    ):
+        and server_args.draft_ep_num_redundant_experts is not None
+        and server_args.draft_ep_num_redundant_experts > 0
+    )
+    draft_eplb_enabled = (
+        draft
+        and server_args.enable_eplb
+        and server_args.eplb_balance_draft is not False
+    )
+    target_placement_requested = (
+        server_args.ep_num_redundant_experts > 0
+        or server_args.init_expert_location != "trivial"
+        or server_args.expert_distribution_recorder_mode is not None
+        or server_args.enable_eplb
+    )
+    if draft:
+        if not (draft_eplb_enabled or draft_redundant_requested):
+            return None
+    elif not target_placement_requested:
         return None
     # Deferred: the model base imports the MoE layers, whose router imports
     # this module for its placement view.
@@ -984,7 +1049,7 @@ def build_expert_placement(
     if draft:
         if not (is_causal_lm and model_class.supports_draft_eplb):
             return None
-        if server_args.eplb_balance_draft is None:
+        if server_args.enable_eplb and server_args.eplb_balance_draft is None:
             raise ValueError(
                 f"{architecture} supports draft EPLB. With --enable-eplb, pass "
                 "--eplb-balance-draft or --no-eplb-balance-draft explicitly."
@@ -999,9 +1064,10 @@ def build_expert_placement(
     if opted_in is not True:
         raise ValueError(
             f"{architecture} does not route through an expert placement; "
-            "--ep-num-redundant-experts, --init-expert-location, "
-            "--ep-dispatch-algorithm and --expert-distribution-recorder-mode "
-            "apply only to models that opt in (supports_expert_placement)."
+            "--ep-num-redundant-experts, --draft-ep-num-redundant-experts, "
+            "--init-expert-location, --ep-dispatch-algorithm and "
+            "--expert-distribution-recorder-mode apply only to models that "
+            "opt in (supports_expert_placement)."
         )
     geometry = ModelConfigForExpertLocation.from_model_config(model_config)
     if geometry.num_logical_experts <= 1:
@@ -1011,11 +1077,13 @@ def build_expert_placement(
     # A target profile contains target logical ids. The draft starts with its
     # own trivial rows and learns its placement from its own online samples.
     placement = (
-        ExpertLocationMetadata.init_trivial(server_args, model_config)
+        ExpertLocationMetadata.init_trivial(server_args, model_config, draft=True)
         if draft
         else compute_initial_expert_location_metadata(server_args, model_config)
     )
-    if server_args.expert_distribution_recorder_mode is not None:
+    if server_args.expert_distribution_recorder_mode is not None and (
+        not draft or draft_eplb_enabled
+    ):
         windowed = (
             server_args.enable_eplb
             and server_args.eplb_window_size is not None
@@ -1175,7 +1243,9 @@ def compute_initial_expert_location_metadata(
     data = server_args.init_expert_location
     form = init_expert_location_form(data)
     if form == "trivial":
-        return ExpertLocationMetadata.init_trivial(server_args, model_config)
+        return ExpertLocationMetadata.init_trivial(
+            server_args, model_config, draft=False
+        )
 
     if form in ("directory", "glob"):
         record_paths = _expert_load_record_paths(data, form)
@@ -1220,6 +1290,7 @@ def compute_initial_expert_location_metadata(
             server_args,
             model_config,
             physical_to_logical_map=data_dict["physical_to_logical_map"],
+            draft=False,
         )
     else:
         raise NotImplementedError(

@@ -79,7 +79,7 @@ def _gather_kv_tile(
 
 # Production H64/D512 sparse-attention path builds on the ROCm/AITER PR #3456
 # pipeline (MIT) with TokenSpeed ABI, lens, masking, and BLOCK_K=32 support.
-@gluon.jit
+@gluon.jit(do_not_specialize=("num_queries", "num_kv_rows"))
 def gluon_dsv41_dense_prefill_sparse_k64_gfx950(
     q,
     kv,
@@ -465,7 +465,7 @@ def gluon_dsv41_dense_prefill_sparse_k64_gfx950(
     )
 
 
-@gluon.jit
+@gluon.jit(do_not_specialize=("num_queries", "num_kv_rows"))
 def gluon_dsv41_dense_prefill_sparse_k32_gfx950(
     q,
     kv,

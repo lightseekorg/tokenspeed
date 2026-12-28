@@ -295,6 +295,7 @@ def test_kimi3_router_projection_matches_torch_and_captures() -> None:
         expected,
         correction_bias,
         16,
+        bias_space="score",
         routed_scaling_factor=1.0,
         normalize_topk_weights=True,
     )
@@ -302,6 +303,7 @@ def test_kimi3_router_projection_matches_torch_and_captures() -> None:
         output,
         correction_bias,
         16,
+        bias_space="score",
         routed_scaling_factor=1.0,
         normalize_topk_weights=True,
     )

@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""CuTe DSL entry points for MXFP4 index packing and Hopper sparse scoring.
+"""CuTe DSL entry points for Blackwell decode, MXFP4 index packing and Hopper sparse scoring.
 
 The registered ``deep_gemm_hopper`` indexer uses the sparse scorer to read only
 the candidate pool during a Reindex pass.
@@ -35,7 +35,44 @@ __all__ = [
     "cute_dsl_dsa_quantize_index_query_mxfp4",
     "sparse_index_scores",
     "sparse_index_scores_supported",
+    "supports_h16_decode",
 ]
+
+_H16 = CapabilityRequirement(
+    min_arch_version=ArchVersion(10, 0),
+    max_arch_version=ArchVersion(10, 7),
+    vendors=frozenset({"nvidia"}),
+)
+
+
+@register_kernel(
+    "attention",
+    "dsv41_h16_decode",
+    name="cute_dsl_dsv41_h16_decode",
+    solution="cute_dsl",
+    capability=_H16,
+    signatures=format_signatures("x", "dense", {torch.bfloat16}),
+    traits={},
+    priority=Priority.SPECIALIZED,
+)
+def cute_dsl_dsv41_h16_decode(*args):
+    from tokenspeed_kernel.ops.attention.dsv41._cute_dsl.blackwell_decode import (
+        launch_h16_decode,
+    )
+
+    return launch_h16_decode(*args)
+
+
+def supports_h16_decode():
+    """The packed E4M3 to BF16 pair conversion requires PTX 9.2."""
+    if not _H16.satisfied_by(current_platform()):
+        return False
+    try:
+        from cutlass import CUDA_VERSION
+    except ImportError:
+        return False
+    return (CUDA_VERSION.major, CUDA_VERSION.minor) >= (13, 2)
+
 
 _BLOCKS_PER_TILE = 16
 _SUPPORTED = None

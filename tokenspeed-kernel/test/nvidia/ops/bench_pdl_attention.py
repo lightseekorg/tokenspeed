@@ -80,7 +80,12 @@ def _gdn(batch, steps, solution):
 
     def forward():
         if steps == 1:
-            out = gdn_decode_step(**args, output_state_indices=writes[:, 0])
+            out = gdn_decode_step(
+                **args,
+                output_state_indices=writes[:, 0],
+                num_householder=1,
+                decay_lower_bound=None,
+            )
         else:
             out = gdn_decode_mtp(
                 **args,
@@ -89,6 +94,8 @@ def _gdn(batch, steps, solution):
                 intermediate_states_buffer=None,
                 tree_ancestors=None,
                 pending_replay=None,
+                num_householder=1,
+                decay_lower_bound=None,
             )
         return gated_rmsnorm(
             out.reshape(-1, dim),

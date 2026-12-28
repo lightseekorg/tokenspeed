@@ -348,7 +348,7 @@ def shard_partials(
             routing = BypassedTopKOutput(
                 hidden_states,
                 router_logits,
-                TopKConfig(top_k=TOP_K, router_topk="fused"),
+                TopKConfig(top_k=TOP_K, router_topk="fused", router_bias_space="score"),
             )
         else:
             routing = StandardTopKOutput(

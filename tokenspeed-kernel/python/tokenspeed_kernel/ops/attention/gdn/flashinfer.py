@@ -159,6 +159,8 @@ if is_available():
             "qk_l2norm": frozenset({False, True}),
             "state_checkpoints": frozenset({False, True}),
             "state_dtype": frozenset({torch.bfloat16, torch.float32}),
+            "num_householder": frozenset({1}),
+            "decay_lower_bound": frozenset({False, True}),
         },
     )
     def flashinfer_gdn_chunk_prefill(
@@ -171,6 +173,8 @@ if is_available():
         scale: float | None,
         initial_state: torch.Tensor | GdnPrefillStatePages,
         cu_seqlens: torch.Tensor,
+        num_householder: int,
+        decay_lower_bound: float | None,
         qk_l2norm: bool = False,
         output_final_state: bool = True,
         output_h: bool = False,
@@ -202,12 +206,25 @@ if is_available():
         state dtype and its cumulative counts, at any interval that is a
         multiple of 64.
         """
+        if num_householder != 1:
+            raise ValueError(
+                "FlashInfer GDN chunk prefill supports only num_householder=1, "
+                f"got {num_householder}"
+            )
         batched = q.dim() == 4
         q3 = q.squeeze(0) if batched else q
         k3 = k.squeeze(0) if batched else k
         v3 = v.squeeze(0) if batched else v
+        if k3.ndim == 4:
+            k3 = k3.squeeze(2)
+        if v3.ndim == 4:
+            v3 = v3.squeeze(2)
         g2 = g.squeeze(0) if g.dim() == 3 else g
-        beta2 = beta.squeeze(0) if beta.dim() == 3 else beta
+        if decay_lower_bound is not None:
+            g2 = g2.clamp_min(decay_lower_bound)
+        beta2 = beta.squeeze(0) if beta.dim() >= 3 else beta
+        if beta2.ndim == 3:
+            beta2 = beta2.squeeze(2)
 
         if qk_l2norm:
             q3 = l2norm_fwd(q3)
@@ -347,6 +364,8 @@ if is_decode_available():
             "padding_safe": frozenset({False}),
             "strided_qkv": frozenset({False}),
             "strided_state": frozenset({False, True}),
+            "num_householder": frozenset({1}),
+            "decay_lower_bound": frozenset({False}),
         },
     )
     def flashinfer_gdn_decode_step(
@@ -360,6 +379,8 @@ if is_decode_available():
         b: torch.Tensor,
         initial_state: torch.Tensor,
         initial_state_indices: torch.Tensor,
+        num_householder: int,
+        decay_lower_bound: float | None,
         scale: float | None = None,
         output_state_indices: torch.Tensor | None = None,
         use_qk_l2norm: bool = True,
@@ -380,6 +401,17 @@ if is_decode_available():
 
         Returns the [B, 1, HV, V] decode output (q.dtype).
         """
+        if num_householder != 1 or decay_lower_bound is not None:
+            raise ValueError(
+                "FlashInfer GDN decode supports only num_householder=1 and "
+                f"decay_lower_bound=None, got {num_householder=}, {decay_lower_bound=}"
+            )
+        if k.ndim == 5:
+            k = k.squeeze(3)
+        if v.ndim == 5:
+            v = v.squeeze(3)
+        if b.ndim == 4:
+            b = b.squeeze(3)
         # Normalize decay inputs for FlashInfer's FP32 CuteDSL/DLPack boundary.
         A_log = A_log.detach().float()
         dt_bias = dt_bias.detach().float()
@@ -424,6 +456,8 @@ if is_decode_available():
             "separate_output_state": frozenset({False}),
             "strided_qkv": frozenset({False}),
             "strided_state": frozenset({False, True}),
+            "num_householder": frozenset({1}),
+            "decay_lower_bound": frozenset({False}),
         },
     )
     def flashinfer_gdn_decode_mtp(
@@ -437,6 +471,8 @@ if is_decode_available():
         b: torch.Tensor,
         initial_state: torch.Tensor,
         initial_state_indices: torch.Tensor,
+        num_householder: int,
+        decay_lower_bound: float | None,
         scale: float | None = None,
         disable_state_update: bool = True,
         use_qk_l2norm: bool = True,
@@ -480,6 +516,17 @@ if is_decode_available():
 
         Returns the [B, T, HV, V] decode output (q.dtype).
         """
+        if num_householder != 1 or decay_lower_bound is not None:
+            raise ValueError(
+                "FlashInfer GDN MTP supports only num_householder=1 and "
+                f"decay_lower_bound=None, got {num_householder=}, {decay_lower_bound=}"
+            )
+        if k.ndim == 5:
+            k = k.squeeze(3)
+        if v.ndim == 5:
+            v = v.squeeze(3)
+        if b.ndim == 4:
+            b = b.squeeze(3)
         if tree_ancestors is not None or replay_payload is not None:
             raise NotImplementedError(
                 "FlashInfer GDN MTP kernels do not support trees or replay payloads"
@@ -581,6 +628,8 @@ if is_rubin_decode_available():
             "state_dtype": frozenset({torch.bfloat16}),
             "strided_qkv": frozenset({False, True}),
             "strided_state": frozenset({False, True}),
+            "num_householder": frozenset({1}),
+            "decay_lower_bound": frozenset({False}),
         },
     )
     def flashinfer_rubin_gdn_decode_step(
@@ -594,6 +643,8 @@ if is_rubin_decode_available():
         b: torch.Tensor,
         initial_state: torch.Tensor,
         initial_state_indices: torch.Tensor,
+        num_householder: int,
+        decay_lower_bound: float | None,
         scale: float | None,
         output_state_indices: torch.Tensor | None,
         use_qk_l2norm: bool,
@@ -607,6 +658,17 @@ if is_rubin_decode_available():
         ``output_state_indices=None`` writes to the read rows. ``scale=None``
         means ``128**-0.5``; ``use_qk_l2norm`` selects normalization in kernel.
         """
+        if num_householder != 1 or decay_lower_bound is not None:
+            raise ValueError(
+                "FlashInfer Rubin GDN supports only num_householder=1 and "
+                f"decay_lower_bound=None, got {num_householder=}, {decay_lower_bound=}"
+            )
+        if k.ndim == 5:
+            k = k.squeeze(3)
+        if v.ndim == 5:
+            v = v.squeeze(3)
+        if b.ndim == 4:
+            b = b.squeeze(3)
         if q.shape[1] != 1 or q.shape[-1] != 128 or v.shape[-1] != 128:
             raise ValueError("FlashInfer Rubin GDN requires T=1 and K=V=128")
         if initial_state.dtype != torch.bfloat16 or q.dtype != torch.bfloat16:

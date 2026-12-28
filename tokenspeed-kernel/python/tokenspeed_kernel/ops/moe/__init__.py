@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 import torch
+from tokenspeed_kernel.ops.moe.types import RouterBiasSpace
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.registry import KernelRegistry, Priority
@@ -52,6 +53,7 @@ __all__ = [
     "gather_moe_routes",
     "moe_finalize_add_shared",
     "COMBINE_ORDERS",
+    "RouterBiasSpace",
     "ExpertDispatch",
     "EplbDispatch",
     "MegaMoEStagingBuffers",
@@ -64,6 +66,7 @@ __all__ = [
     "latent_moe_expert_shared",
     "latent_moe_input_projections",
     "try_latent_moe_input_projections",
+    "try_latent_moe_route_projections",
     "MEGA_GATE_MIN_TOKENS",
     "mega_gate_warmup_token_counts",
     "moe_apply",
@@ -537,15 +540,17 @@ REGION_ALIGNMENT = 128
 def packed_projection_weight_view(
     router_weight: torch.Tensor,
     routed_weight: torch.Tensor,
-    shared_gate_up_weight: torch.Tensor,
+    shared_gate_up_weight: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
-    """Return the single tensor backing three consecutive projection weights.
+    """Return the single tensor backing consecutive projection weights.
 
-    Returns ``None`` unless the three weights are contiguous rows of one
-    allocation in router/routed/shared order, which is what lets one GEMM read
-    them as a single operand.
+    Returns ``None`` unless the weights are contiguous rows of one allocation
+    in router/routed/shared order (router/routed without the shared weight),
+    which is what lets one GEMM read them as a single operand.
     """
-    parts = (router_weight, routed_weight, shared_gate_up_weight)
+    parts = (router_weight, routed_weight)
+    if shared_gate_up_weight is not None:
+        parts += (shared_gate_up_weight,)
     if not all(part.ndim == 2 and part.is_contiguous() for part in parts):
         return None
     hidden_size = router_weight.shape[1]
@@ -744,6 +749,83 @@ def try_latent_moe_input_projections(
             )
 
     return None
+
+
+def try_latent_moe_route_projections(
+    hidden_states: torch.Tensor,
+    router_weight: torch.Tensor,
+    routed_weight: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Project the router logits and routed latent in one pass, or return None.
+
+    For callers whose shared experts read other rows than the router, so the
+    shared gate/up cannot join the packed GEMM (attention DP with TP). The two
+    weights must be consecutive rows of one allocation
+    (:func:`packed_projection_weight_view`). Automatic selection declines
+    correctness references, so a caller keeps its separate projections where
+    no kernel serves.
+
+    Args:
+        hidden_states: ``[tokens, hidden_size]`` activation, at least one row.
+        router_weight: ``[num_experts, hidden_size]`` router weight.
+        routed_weight: ``[latent_size, hidden_size]`` routed down-projection
+            weight, the rows right after ``router_weight``.
+
+    Returns:
+        ``(router_logits, routed_input)``: contiguous FP32 ``[tokens,
+        num_experts]`` logits and the contiguous ``[tokens, latent_size]``
+        latent in the input dtype, or None.
+    """
+    if hidden_states.ndim != 2 or hidden_states.shape[0] < 1:
+        raise ValueError("hidden_states must have shape [tokens, hidden_size]")
+    tokens, hidden_size = hidden_states.shape
+    weights = (router_weight, routed_weight)
+    if any(
+        weight.ndim != 2
+        or weight.shape[1] != hidden_size
+        or weight.dtype != hidden_states.dtype
+        or weight.device != hidden_states.device
+        for weight in weights
+    ):
+        raise ValueError(
+            "projection weights must match the input width, dtype, and device"
+        )
+    signature = format_signature(
+        hidden_states=dense_tensor_format(hidden_states.dtype),
+        router_weight=dense_tensor_format(router_weight.dtype),
+        routed_weight=dense_tensor_format(routed_weight.dtype),
+    )
+    traits = {
+        "tokens": tokens,
+        "hidden_size": hidden_size,
+        "num_experts": router_weight.shape[0],
+        "latent_size": routed_weight.shape[0],
+        "inputs_contiguous": hidden_states.is_contiguous(),
+        "weights_packed": packed_projection_weight_view(*weights) is not None,
+    }
+    try:
+        kernel = select_kernel("moe", "latent_route_input", signature, traits=traits)
+    except NoKernelFoundError:
+        return None
+    spec = KernelRegistry.get().get_by_name(kernel.name)
+    assert spec is not None
+    if spec.priority == Priority.REFERENCE:
+        return None
+    ShapeCapture.get().record(
+        "moe", "latent_route_input", kernel.name, hidden_states.dtype, traits
+    )
+    with kernel_scope(
+        "moe",
+        "latent_route_input",
+        hidden_states.dtype,
+        kernel_name=kernel.name,
+        **traits,
+    ):
+        return kernel(
+            hidden_states=hidden_states,
+            router_weight=router_weight,
+            routed_weight=routed_weight,
+        )
 
 
 # ===-----------------------------------------------------------------------===#
@@ -1129,6 +1211,7 @@ def _moe_sigmoid_bias_topk(
     correction_bias: torch.Tensor,
     topk: int,
     *,
+    bias_space: Literal["logit", "score"],
     routed_scaling_factor: float = 1.0,
     normalize_topk_weights: bool = True,
     logical_to_physical_map: torch.Tensor | None = None,
@@ -1138,7 +1221,7 @@ def _moe_sigmoid_bias_topk(
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
     num_token_non_padded: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Select experts using ``sigmoid(logits) + correction_bias``.
+    """Select experts using ``sigmoid(logits) + bias`` or ``logits + bias``.
 
     Args:
         router_logits: Router logits with shape ``[tokens, experts]``.
@@ -1159,14 +1242,21 @@ def _moe_sigmoid_bias_topk(
             kernel must support these buffers.
         num_token_non_padded: Optional [1] INT32 device count of leading rows
             to route; later rows (a padded graph's filler) get ids -1 and
-            weights 0. Only kernels declaring the ``num_token_non_padded``
-            feature are selected, and they must also apply any dispatch map.
+            weights 0. A kernel declaring the ``num_token_non_padded``
+            feature is preferred, and must also apply any dispatch map; where
+            none serves the call, the unpadded route runs and the padded rows
+            are masked after it.
+        bias_space: Whether ``correction_bias`` is added in ``"score"`` space
+            (``sigmoid(logits) + bias``) or ``"logit"`` space
+            (``logits + bias``). Weights are always unbiased sigmoid scores.
 
     Returns:
         ``(topk_weights, topk_ids)`` with shapes ``[tokens, topk]``. Supplied
         output buffers are returned in place. Without buffers, weights use
         ``weights_dtype`` and IDs use INT32. A dispatch map produces physical IDs.
     """
+    if bias_space not in ("logit", "score"):
+        raise ValueError(f"bias_space must be 'logit' or 'score', got {bias_space!r}")
     if router_logits.dim() != 2:
         raise ValueError("router_logits must have shape [tokens, experts]")
     tokens, experts = router_logits.shape
@@ -1234,10 +1324,14 @@ def _moe_sigmoid_bias_topk(
         "weights_dtype": out[0].dtype if out is not None else weights_dtype,
         "ids_dtype": out[1].dtype if out is not None else torch.int32,
     }
-    bound, features = {}, None
+    bound: dict[str, Any] = {}
+    feature_set: set[str] = set()
     if num_token_non_padded is not None:
-        bound = {"num_token_non_padded": num_token_non_padded}
-        features = frozenset({"num_token_non_padded"})
+        bound["num_token_non_padded"] = num_token_non_padded
+        feature_set.add("num_token_non_padded")
+    if bias_space == "logit":
+        feature_set.add("logit_bias_space")
+    features = frozenset(feature_set) if feature_set else None
     if logical_to_physical_map is not None and (
         (override is not None and override.endswith("_mapped"))
         or (
@@ -1276,21 +1370,41 @@ def _moe_sigmoid_bias_topk(
                 weights_dtype=weights_dtype,
                 **bound,
             )
+            if spec is not None and "logit_bias_space" in spec.features:
+                kwargs["bias_space"] = bias_space
             if supports_output_buffers:
                 topk_weights, topk_ids = mapped_kernel(**kwargs, out=out)
             else:
                 topk_weights, topk_ids = mapped_kernel(**kwargs)
             return topk_weights, topk_ids
 
-    kernel = select_kernel(
-        "moe",
-        "sigmoid_bias_topk",
-        signature,
-        features=features,
-        traits=traits,
-        override=override,
-        solution=solution,
-    )
+    try:
+        kernel = select_kernel(
+            "moe",
+            "sigmoid_bias_topk",
+            signature,
+            features=features,
+            traits=traits,
+            override=override,
+            solution=solution,
+        )
+        bounded = num_token_non_padded is not None
+    except NoKernelFoundError:
+        if num_token_non_padded is None:
+            raise
+        # No kernel applies the row bound here (AMD's Gluon routes): take the
+        # route an unpadded call takes and mask the padded rows after it.
+        unbounded_features = feature_set - {"num_token_non_padded"}
+        kernel = select_kernel(
+            "moe",
+            "sigmoid_bias_topk",
+            signature,
+            features=frozenset(unbounded_features) if unbounded_features else None,
+            traits=traits,
+            override=override,
+            solution=solution,
+        )
+        bounded = False
     spec = KernelRegistry.get().get_by_name(kernel.name)
     supports_output_buffers = spec is not None and True in spec.traits.get(
         "supports_output_buffers", frozenset({False})
@@ -1306,12 +1420,19 @@ def _moe_sigmoid_bias_topk(
         routed_scaling_factor=routed_scaling_factor,
         normalize_topk_weights=normalize_topk_weights,
         weights_dtype=weights_dtype,
-        **bound,
+        **(bound if bounded else {}),
     )
+    if spec is not None and "logit_bias_space" in spec.features:
+        kwargs["bias_space"] = bias_space
     if supports_output_buffers:
         topk_weights, topk_ids = kernel(**kwargs, out=out)
     else:
         topk_weights, topk_ids = kernel(**kwargs)
+    if num_token_non_padded is not None and not bounded:
+        rows = torch.arange(topk_ids.shape[0], device=topk_ids.device)
+        padded = (rows >= num_token_non_padded).unsqueeze(1)
+        topk_ids.masked_fill_(padded, -1)
+        topk_weights.masked_fill_(padded, 0)
     if logical_to_physical_map is not None:
         topk_ids = logical_to_physical_map[topk_ids.long()].to(torch.int32)
         if out is not None:
@@ -1366,6 +1487,8 @@ def moe_sigmoid_bias_topk_routing(
     num_local_experts: int,
     routing: object,
     enable_pdl: bool,
+    *,
+    bias_space: Literal["logit", "score"],
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Select experts as ``moe_sigmoid_bias_topk`` does and fill ``routing`` in the same launch.
 
@@ -1388,6 +1511,7 @@ def moe_sigmoid_bias_topk_routing(
         num_local_experts=num_local_experts,
         routing=routing,
         enable_pdl=enable_pdl,
+        bias_space=bias_space,
     )
 
 
@@ -1445,6 +1569,7 @@ def moe_topk(
     image_bias: torch.Tensor | None = None,
     image_token_mask: torch.Tensor | None = None,
     random_routing: tuple[torch.Tensor, int] | None = None,
+    bias_space: Literal["logit", "score"] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Produce expert weights and ids using a registered MoE TopK kernel.
 
@@ -1564,6 +1689,22 @@ def moe_topk(
         raise ValueError("topk_indices_dtype must be torch.int32 or torch.int64")
     if not topk_weights_dtype.is_floating_point:
         raise ValueError("topk_weights_dtype must be a floating-point dtype")
+    if score_function == "sigmoid":
+        if bias_space not in ("logit", "score"):
+            raise ValueError(
+                "sigmoid routing requires an explicit bias_space ('logit' or "
+                f"'score'), got {bias_space!r}"
+            )
+        if bias_space == "logit" and router_logits is None:
+            raise ValueError(
+                "bias_space='logit' is supported only for sigmoid routing over "
+                "router_logits"
+            )
+    elif bias_space is not None:
+        raise ValueError(
+            f"bias_space applies only to sigmoid routing, got {bias_space!r} "
+            f"for {score_function!r}"
+        )
     if num_token_non_padded is not None and (
         score_function != "sigmoid" or router_logits is None
     ):
@@ -1664,6 +1805,7 @@ def moe_topk(
             solution=solution,
             out=out,
             num_token_non_padded=num_token_non_padded,
+            bias_space=bias_space,
         )
         return topk_weights, topk_ids.to(topk_indices_dtype)
 
@@ -2259,7 +2401,16 @@ def relu2_moe_routes(
     if output_dtype not in (torch.float32, torch.bfloat16):
         raise ValueError("Expert projections must return BF16 or FP32")
     kernel = select_kernel(
-        "moe", "relu2_routes", dense_format_signature(("x",), (x.dtype,))
+        "moe",
+        "relu2_routes",
+        dense_format_signature(("x",), (x.dtype,)),
+        traits={
+            "weight_dtype": "unquant" if up_scale is None else "mxfp4",
+            "hidden": hidden,
+            "ispp": intermediate,
+            # Whether every row of x is reachable with 32-bit buffer offsets.
+            "buffer_offsets_fit_int32": x.numel() * x.element_size() < 2**31,
+        },
     )
     return kernel(
         x, topk_ids, expert_start, up, down, up_scale, down_scale, output_dtype
@@ -2698,9 +2849,10 @@ def moe_plan(
     the selected apply kernel, then pinned by callable in the returned plan so load
     time does not rerun selection or conflict resolution. The plan carries
     ``combine_order`` and ``process_group`` for the apply kernel to read.
-    Unquantized CUTLASS plans use fused expert reduction by default.
-    Set ``plan["cutlass_fused_finalize"] = False`` before warmup to use
-    a separate reduction instead of floating-point atomics.
+    Unquantized CUTLASS, CuTe DSL NVFP4 SiTU and CuTe DSL MXFP4 ClampedRelu2
+    plans use fused expert reduction by default. Set
+    ``plan["cutlass_fused_finalize"] = False`` before warmup to use a separate
+    reduction instead of floating-point atomics.
     """
     weight_dtype = _normalize_weight_dtype(weight_dtype)
     _validate_a2a_backend(a2a_backend)
@@ -2742,6 +2894,15 @@ def moe_plan(
         with_bias=with_bias,
         combine_order=combine_order,
     )
+    if (
+        weight_dtype == "fp8"
+        and traits.get("fp8_scale_block_shape") == (1, 32)
+        and current_platform().is_cdna4
+    ):
+        from tokenspeed_kernel.ops.moe.block_scaled import _validate_mxfp8_widths
+
+        _validate_mxfp8_widths(("mxfp8", "mxfp8"), hidden, ispp)
+
     traits["persistent_workspace"] = persistent_max_num_tokens_per_gpu is not None
     traits["locality_domain_weights"] = solution == "flashinfer_dual_domain"
 
@@ -2889,6 +3050,8 @@ def moe_plan(
         # (plan, w, num_tokens, top_k) -> buffers a fused router fills for
         # the kernel's routing launch (``routing_prepared``), or None.
         "prepare_routing": getattr(kernel.impl, "_tokenspeed_prepare_routing", None),
+        # (plan, w) -> the MoEInputQuantizer of w's input, or None.
+        "quantize_input": getattr(kernel.impl, "_tokenspeed_quantize_input", None),
         # (plan, w, num_tokens) -> MegaMoEStagingBuffers its producers write
         # (``x_quantized``, ``routing_staged``), or None.
         "prepare_mega_moe_staging_buffers": getattr(
@@ -2936,6 +3099,18 @@ def moe_plan(
         "internal_activation_dtype": internal_activation_dtype,
         "fp32_correction_bias": fp32_correction_bias,
     }
+
+
+def require_ue8m0_expert_scales(w: torch.nn.Module) -> None:
+    """Raise unless the experts' block scales are UE8M0 exponents in uint8.
+
+    The kernel traits name the scale block shape only, so FP32 [1, 32] scales
+    select the MXFP8 kernels too. These would read the floats as bytes.
+    """
+    for name in ("w13_weight_scale_inv", "w2_weight_scale_inv"):
+        dtype = getattr(w, name).dtype
+        if dtype != torch.uint8:
+            raise ValueError(f"MXFP8 experts need UE8M0 {name}, got {dtype}")
 
 
 def moe_process_weights(
@@ -3312,6 +3487,9 @@ import tokenspeed_kernel.ops.moe.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.marlin  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.native  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.triton  # noqa: E402,F401
+
+if current_platform().is_nvidia:
+    import tokenspeed_kernel.ops.moe.block_scaled  # noqa: E402,F401
 from tokenspeed_kernel.ops.moe.native import (
     torch_softmax_topk,
     torch_softmax_bias_topk,

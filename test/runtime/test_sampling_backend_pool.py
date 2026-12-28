@@ -940,3 +940,14 @@ class TestPrepareStepGuardRails:
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))
+
+
+def test_packed_profiles_require_exact_native_row_rs():
+    from dataclasses import replace
+
+    backend = TritonSamplingBackend(replace(_make_config(), device="cpu"))
+    assert set(backend.packed_profile_variants(4)) == {
+        CUDA_GRAPH_VARIANT_TRITON_VERIFY_NO_FILTER,
+        CUDA_GRAPH_VARIANT_TRITON_TOP_K,
+        CUDA_GRAPH_VARIANT_TRITON_TOP_K_TOP_P,
+    }

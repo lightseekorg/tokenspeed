@@ -18,8 +18,39 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+"""Persistent decode inputs and per-forward prefill workspaces for DSA."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
+from typing import TypeVar
+
+import torch
+from tokenspeed_kernel.workspace import persistent_workspace_region
+
+_Key = TypeVar("_Key")
+
+
+def grown_constant(
+    cache: dict[_Key, list[torch.Tensor]],
+    key: _Key,
+    numel: int,
+    make: Callable[[int], torch.Tensor],
+) -> torch.Tensor:
+    """Grow a constant tensor while retaining addresses used by captured graphs."""
+    buffers = cache.setdefault(key, [])
+    if not buffers or buffers[-1].numel() < numel:
+        size = max(numel, 2 * buffers[-1].numel() if buffers else 0)
+        if torch.cuda.is_current_stream_capturing():
+            # Never store a graph-private pool tensor in a process-wide cache:
+            # its memory can be recycled by another graph on replay.
+            return make(numel)
+        with persistent_workspace_region():
+            buffers.append(make(size))
+    return buffers[-1][:numel]
+
 
 _prefill_workspaces: ContextVar[dict | None] = ContextVar(
     "dsa_prefill_workspaces", default=None

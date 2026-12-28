@@ -24,8 +24,10 @@ import functools
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
+from tokenspeed_kernel.ops.communication import DeferredExpertRows
 from tokenspeed_kernel.ops.gemm import dsv4_linear_fp32, mm_mxfp8_swiglu_quantize_fp8
 from tokenspeed_kernel.ops.moe import (
     EplbDispatch,
@@ -38,7 +40,6 @@ from tokenspeed_kernel.ops.moe.cuda import moe_finalize_fuse_shared
 from tokenspeed_kernel.ops.quantization import quantize_fp8
 from tokenspeed_kernel.platform import pdl_enabled
 from torch import nn
-from transformers import PretrainedConfig
 
 from tokenspeed.runtime.distributed import Mapping
 from tokenspeed.runtime.distributed.comm_manager import CommManager
@@ -66,6 +67,10 @@ from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.cuda_stream import StreamFork, graph_branches_overlap
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.nvtx import nvtx_range
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
+
 
 logger = logging.getLogger(__name__)
 
@@ -185,6 +190,8 @@ class DeepseekV4TopK(TopK):
             renormalize=renormalize,
             correction_bias=correction_bias,
             routed_scaling_factor=routed_scaling_factor,
+            # The correction bias is added to the sqrt-softplus scores.
+            router_bias_space="score",
         )
         self.hash_routing = hash_routing
         self.weights_dtype = weights_dtype
@@ -334,7 +341,10 @@ class DeepseekV4MoE(nn.Module):
                     "V4.1 expert placement does not match the routed expert geometry"
                 )
             physical_experts = placement.num_physical_experts
-            if global_server_args_dict["enable_eplb"]:
+            if (
+                global_server_args_dict["enable_eplb"]
+                and placement.physical_load is not None
+            ):
                 row_mask = placement.load_rows
                 assert row_mask is not None and placement.physical_load is not None
                 dispatch = EplbDispatch(
@@ -743,9 +753,13 @@ class DeepseekV4MoE(nn.Module):
         """
         if staging is not None and not self.shared_expert_fused:
             raise ValueError("Pre-staged MegaMoE inputs require a fused shared expert")
+        # Padded CUDA-graph replays must stage routing through the kernel so
+        # filler rows are masked via mega_moe_live_requests.
+        capturing = hidden_states.is_cuda and torch.cuda.is_current_stream_capturing()
         routing_out = (
             staging.routing_out
             if staging is not None
+            and not capturing
             and self.eplb_routing is None
             and self.static_dispatch is None
             else None
@@ -880,19 +894,18 @@ class DeepseekV4MoE(nn.Module):
             shared_x_quantized,
         )
 
-    def _forward_normal(
+    def _normal_expert_rows(
         self,
         hidden_states: torch.Tensor,
         input_ids: torch.Tensor,
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
+        *,
+        deferred_finalize: bool,
         split_shared: bool,
         out: torch.Tensor | None,
         shared_x_quantized: tuple[torch.Tensor, torch.Tensor] | None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Return (routed, shared) with ``split_shared``, else (sum, None)."""
-        if hidden_states.shape[0] == 0 and not self.use_gluon_petit:
-            return (hidden_states if out is None else out.copy_(hidden_states)), None
+    ):
         # On ROCm, a kernel that does not overlap shared experts opens the fork
         # before the router. In a CUDA graph the shared expert then runs beside
         # the router, top-k and sorting, whose small grids leave CUs idle.
@@ -906,12 +919,6 @@ class DeepseekV4MoE(nn.Module):
         if not router_fork:
             with nvtx_range("moe_select_experts"):
                 topk_output = self._compute_topk_output(hidden_states, input_ids)
-        # The deferred finalize adds the shared expert, which split_shared keeps apart.
-        deferred_finalize = (
-            not split_shared
-            and hidden_states.dtype == torch.bfloat16
-            and self.experts.supports_deferred_cuda_finalize
-        )
         shared = None
         # A routed-expert kernel that overlaps shared experts (Gluon Petit)
         # leaves this rank waiting for its EP peers: issue the shared expert on
@@ -965,7 +972,7 @@ class DeepseekV4MoE(nn.Module):
                         out=out,
                         out_addend=shared_addend,
                     )
-                return (routed if routed is out else out.copy_(routed)), None
+                return routed, None
             with nvtx_range("moe_experts"):
                 routed = self._forward_routed_experts(
                     hidden_states,
@@ -982,6 +989,60 @@ class DeepseekV4MoE(nn.Module):
                     shared = self._forward_shared_experts(
                         hidden_states, None, None, shared_x_quantized
                     )
+        return routed, shared
+
+    def forward_uncombined(
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor,
+        num_global_tokens: int,
+        max_num_tokens_per_gpu: int,
+        *,
+        shared_x_quantized: tuple[torch.Tensor, torch.Tensor] | None,
+    ) -> DeferredExpertRows:
+        """Retain the per-route GEMM rows for an admitted mHC reduction."""
+        routed, shared = self._normal_expert_rows(
+            hidden_states,
+            input_ids,
+            num_global_tokens,
+            max_num_tokens_per_gpu,
+            deferred_finalize=True,
+            split_shared=False,
+            out=None,
+            shared_x_quantized=shared_x_quantized,
+        )
+        values, weights, index = routed
+        return DeferredExpertRows(values, weights, index, shared)
+
+    def _forward_normal(
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor,
+        num_global_tokens: int,
+        max_num_tokens_per_gpu: int,
+        split_shared: bool,
+        out: torch.Tensor | None,
+        shared_x_quantized: tuple[torch.Tensor, torch.Tensor] | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Return (routed, shared) with ``split_shared``, else (sum, None)."""
+        if hidden_states.shape[0] == 0 and not self.use_gluon_petit:
+            return (hidden_states if out is None else out.copy_(hidden_states)), None
+        # The deferred finalize adds the shared expert, which split_shared keeps apart.
+        deferred_finalize = (
+            not split_shared
+            and hidden_states.dtype == torch.bfloat16
+            and self.experts.supports_deferred_cuda_finalize
+        )
+        routed, shared = self._normal_expert_rows(
+            hidden_states,
+            input_ids,
+            num_global_tokens,
+            max_num_tokens_per_gpu,
+            deferred_finalize=deferred_finalize,
+            split_shared=split_shared,
+            out=out,
+            shared_x_quantized=shared_x_quantized,
+        )
         if deferred_finalize:
             # Reduce routed rows and add the shared expert in one finalize.
             gemm2_out, expert_weights, expanded_idx = routed
@@ -996,7 +1057,9 @@ class DeepseekV4MoE(nn.Module):
             )
             return (result if out is None else out.copy_(result)), None
         if shared is None or split_shared:
-            return (routed if out is None else out.copy_(routed)), shared
+            return (
+                routed if out is None or routed is out else out.copy_(routed)
+            ), shared
         return torch.add(routed, shared, out=out), None
 
     def forward(

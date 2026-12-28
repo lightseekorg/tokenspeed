@@ -808,6 +808,7 @@ class InklingGate(nn.Module):
             routed_scaling_factor=self.route_scale,
             num_sink_experts=self.n_shared,
             sink_global_scale=self.global_scale,
+            router_bias_space="score",
         )
 
     def forward(
@@ -2118,10 +2119,14 @@ class InklingForConditionalGeneration(nn.Module):
             name = "model." + name.removeprefix("llm.")
 
             if name == "model.embed.weight":
-                embed_tokens_weight = w
+                if "lm_head.weight" not in loaded and "lm_head.weight" in params_dict:
+                    # A tied head reads it after the stream ends, which owns
+                    # ``w`` only until the next tensor is requested.
+                    embed_tokens_weight = w.clone()
                 load_param("model.embed_tokens.weight", w)
                 continue
             if name == "model.unembed.weight":
+                embed_tokens_weight = None
                 load_param("lm_head.weight", w)
                 continue
 

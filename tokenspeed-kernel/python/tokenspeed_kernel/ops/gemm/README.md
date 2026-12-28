@@ -64,9 +64,9 @@ measured faster. For more information, see the
 [AMD operations documentation](../../../../../tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/README.md).
 
 Output and scale constraints differ by backend. CuTe DSL and DeepGEMM require
-a contiguous output; CuTe DSL also requires 16-byte alignment. Triton writes
-using output strides; FlashInfer can copy a temporary result into a strided or
-unaligned output. The common `mm` API still requires
+a contiguous output. CuTe DSL also requires 16-byte alignment. Triton writes
+with 64-bit output row offsets. FlashInfer can copy a temporary result into a
+strided or unaligned output. The common `mm` API still requires
 the output's innermost stride to be one. DeepGEMM also requires contiguous
 weight scales; FlashInfer normalizes its scale layouts internally.
 For 128x128 block FP8, both CuTe DSL and FlashInfer require 16-byte-aligned A/B
@@ -75,6 +75,9 @@ Triton. CuTe DSL selection also requires aligned scale pointers; an unaligned
 scale view falls back to FlashInfer where its M range permits, or Triton.
 This scale check is conservative even when a layout copy would align the view.
 Online quantization supplies freshly allocated, aligned activations and scales.
+
+The portable Triton block-scale GEMM and the gfx950 skinny MXFP8 GEMM require
+`alpha` to be absent. The Torch block-scale reference supports `alpha`.
 
 Activation-scale storage is part of selection. CuTe DSL reads MN-major scales
 (`stride(0) == 1`) in place and FlashInfer reads K-major ones; each registration
@@ -101,6 +104,16 @@ they need not match a vendor GEMM bit for bit.
 and registry both use the `("gemm", "mv")` operation. The gfx950 row-CTA GEMV
 declares its minimum N and K through the shared shape traits, and takes more
 than one row only for measured shapes, through its `mnk_problem_filter`.
+
+`mv` and `mm`'s `mv` branch take contiguous activations, and row-strided ones
+(unit inner stride, rows a multiple of 16 elements apart and the furthest
+element within 2^30, such as a column slice of a wider projection's rows)
+only on a kernel whose registration declares the `x_row_strided` trait: such
+an `x` takes the kernel a contiguous `x` of its shape would select when that
+kernel declares it, and otherwise the path it took before. The gfx950 decode
+GEMV (`gluon_gemv_a16w16_gfx950`) declares it; its row stride is a runtime
+argument, and a stride that is a multiple of 16 keeps a contiguous `K`'s
+specialization, so no stride compiles a binary of its own.
 
 On CDNA4, ordinary GEMM dispatch admits the measured single-row
 `[1,8192] @ [4608,8192].T` projection alongside the multirow cases.
@@ -133,6 +146,13 @@ unless it runs a row count that selects them. For the kernel's contract, see the
 Callers that publish directly into a collective buffer pass that buffer as
 `out` to the same `mv` operation.
 
+After weight loading, the runtime warms the gfx950 MXFP8 decode GEMM for
+each canonical dense linear layout. It runs the linear's normal dispatch at
+one row count per configuration in each decode bucket, including split-K
+changes within a bucket. BF16 and FP16 calls also warm activation quantization.
+The warmup also covers prequantized row slices when they can change scale
+alignment. It uses temporary split-K scratch outside the weights region.
+
 `mv_fp8_weight` projects 16-bit rows through a weight-only FP8 weight: E4M3
 with one FP32 scale per output channel, as a 16-bit checkpoint quantizes at
 load. Activations stay 16-bit, so the only roundings past the weight's are
@@ -151,6 +171,16 @@ per-head `rmsnorm_gated_sigmoid` on 2 to 8 rows, each wave's K step one whole
 head. It stands in only where `mm` selects the GEMV it reproduces bit for bit
 on the normed rows; `mv_rmsnorm_gated_sigmoid_supported` tells callers when to
 keep the gated norm and `mm` as two calls.
+
+`mv_gate_rmsnorm_gated_sigmoid` is the other way round: the gate of
+`rmsnorm_gated_sigmoid` is itself a projection (a KDA output gate's
+up-projection), and the `("gemm", "mv_gate_rmsnorm_gated_sigmoid")` operation
+projects it and normalizes and gates the rows in one launch. Each program takes
+the decode GEMV's own MFMA tile of 2 to 16 rows for its gate columns, inside
+one 128-wide head, and the head's inverse RMS in the Triton gated norm's order,
+so it stands in bit for bit only where `mm` selects that GEMV for the gate
+input; `mv_gate_rmsnorm_gated_sigmoid_supported` tells callers when to keep
+`mm` and the gated norm as two calls.
 
 On SM107, BF16 projections run FlashInfer's CuTe DSL low-latency GEMM at
 M <= 32, as on SM100 and SM103, when `_sm107_cute_dsl_bf16_admits` admits the
@@ -423,18 +453,18 @@ keeps a row's result independent of the batch, and its PDL order.
 
 `solution="deepgemm"` selects the appropriate block-FP8 kernel for the GPU.
 Explicit overrides are `deepgemm_mm_fp8_blockscale` on SM90 and
-`deepgemm_mm_fp8_blockscale_packed` on SM100/SM103. Serving can opt in with
+`deepgemm_mm_fp8_blockscale_packed` on SM100/SM103/SM107. Serving can opt in with
 `--dense-gemm-backend deepgemm` for standard block-FP8 dense linears. The
 default `auto` route remains unchanged; routed experts use their own backend.
 
-This optional DeepGEMM integration supports SM90, SM100 and SM103, contiguous
+This optional DeepGEMM integration supports SM90, SM100, SM103 and SM107, contiguous
 E4M3 operands A[M,K]/B[N,K], BF16 output, N divisible by 64, and K divisible
 by 128. On Hopper it converts canonical FP32 1x128 activation and 128x128
 weight scales to the required layout without UE8M0 rounding. Conversion is part of each call,
 including graph capture; no persistent weight cache is created. Unsupported
 forced calls fail explicitly. It does not claim batch-invariant numerics.
 
-On SM100/SM103, dense FP8 layers configured for DeepGEMM call
+On SM100/SM103/SM107, dense FP8 layers configured for DeepGEMM call
 `prepare_deepgemm_fp8_weight` after loading. It requantizes weights onto
 power-of-two scales and packs them once. The layer pins DeepGEMM for forward.
 Activations use the registered `packed_ue8m0` quantizer,
@@ -452,7 +482,7 @@ canonical `[groups * N, K / 32]` weight scales out once for the serving kernel
 and returns None where no kernel serves the weights, so callers keep their
 dequantized BF16 path. `has_grouped_fp8_projection` answers the same question
 from the device and shape alone, before any weight is loaded. The DeepGEMM
-kernel (SM100/SM103) takes activation scales packed four per int32, MN-major
+kernel (SM100/SM103/SM107) takes activation scales packed four per int32, MN-major
 and TMA-aligned, which is what `dsv41.rope_quantize_fp8_grouped` writes.
 `grouped_fp8_projection_quantize_fp8` instead writes E4M3 codes of the
 BF16-rounded result with packed scales in that same layout, which
@@ -483,7 +513,7 @@ rows and refreshes a separate MN-major scale buffer at its original address.
 A reload that changes a prepared joint projection's scale format requires a
 new model instance.
 
-On SM100/SM103, DeepGEMM picks a tile configuration from the token count (one per 16 tokens)
+On SM100/SM103/SM107, DeepGEMM picks a tile configuration from the token count (one per 16 tokens)
 and JIT-compiles each on first use. `warmup_fp8_projections` launches every
 configuration up to a token bound at startup so serving never compiles.
 
@@ -608,3 +638,45 @@ the block decoder plus planned BF16 GEMM, including partial blocks.
 This compatibility choice does not depend on the serving batch size; an
 explicit unavailable kernel override still fails. Both paths read canonical
 codes and scales on every forward, including after in-place weight updates.
+
+### Low-row MXFP8 grouped output projection
+
+Blackwell uses split-K for grouped projections with BF16 or quantized output
+for up to 64 rows, 2,048 total output channels and 65,536 output elements.
+This admits 64 rows at 1,024 channels and 32 rows at 2,048 channels.
+K is 4,096. Read-only weights and packed 32-channel scales must have the
+prepared DeepGEMM layout. Each CTA computes 128 output channels over one
+of 16 slices of 256 input channels. Both outputs use the same FP32 sum
+of partials rounded to BF16. The FP8 epilogue quantizes that BF16 result
+and packs its UE8M0 scales. The per-call temporary
+has one FP32 entry per split and output in the rounded row bucket.
+The different FP32 addition order can change rounding near an FP8 boundary.
+
+### Fused Blackwell MXFP8 grouped output projection
+
+On SM100/SM103 GPUs with an even SM count and sufficient opt-in shared memory,
+`deepgemm_grouped_fp8_output_projection` registers DeepGEMM's experimental
+`v41f_wv_o_proj` kernel under `("gemm", "grouped_fp8_output_projection")` for
+the DeepSeek V4.1 output geometry (`groups=8`, `rank=1024`, `width=4096`,
+`hidden=5120`). The kernel fuses `wo_a`, the per-32 UE8M0 FP8 cast, and `wo_b`
+into a single launch, avoiding the intermediate FP8 global-memory round-trip.
+
+`grouped_fp8_output_projection_eligible_rows` and
+`grouped_fp8_output_projection_eligible` gate dispatch to contiguous E4M3
+activations and MN-major int32 scales for row counts in `1..2048`
+(`0 < num_tokens <= GROUPED_FP8_OUTPUT_PROJECTION_MAX_TOKENS`), and the
+registered wrapper validates the same contract. On GB300 across 40 DeepSeek
+V4.1 layers, measured latencies beat separate `wo_a + wo_b` across 1,024 to
+2,048 rows (56.8&nbsp;microseconds vs. 137.4&nbsp;microseconds per layer at
+1,024 rows; 70.3&nbsp;microseconds vs. 119.6&nbsp;microseconds at 1,152 rows;
+71.0&nbsp;microseconds vs. 113.4&nbsp;microseconds at 1,280 rows). Above
+2,048 rows, callers fall back to the separate two-kernel sequence.
+
+`v41f_wv_o_proj` compiles per 256-token `num_m_blocks` bucket and allocates a
+per-`(device, stream, num_m_blocks)` ready buffer on its first launch.
+`warmup_grouped_fp8_output_projection` runs every reachable 256-token bucket
+up to `GROUPED_FP8_OUTPUT_PROJECTION_MAX_TOKENS` at startup so serving never
+JIT-compiles, and the wrapper allocates the ready buffer under
+`persistent_workspace_region()` so memory release leaves zero bytes in
+ordinary CUDA allocator segments. Exact-numerics (bitwise) envelopes retain
+the separate path.

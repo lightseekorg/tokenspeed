@@ -32,6 +32,10 @@ from typing import Any, Dict, List, Optional
 # this line makes it possible to directly load `libcudart.so` using `ctypes`
 import torch  # noqa
 import torch.distributed as dist
+from tokenspeed_kernel._foundry_communication import (
+    record_ipc_ranges,
+    release_ipc_ranges,
+)
 from tokenspeed_kernel.platform import current_platform
 from torch.distributed import ProcessGroup
 
@@ -265,6 +269,7 @@ if current_platform().is_nvidia:
             else:
                 pointers.append(cudart.cudaIpcOpenMemHandle(h).value)
 
+        record_ipc_ranges(pointers, size_in_bytes)
         dist.barrier(group=group)
         return pointers
 
@@ -279,6 +284,7 @@ if current_platform().is_nvidia:
             return
         rank = dist.get_rank(group=group)
         cudart.cudaDeviceSynchronize()
+        release_ipc_ranges(pointers)
         for peer, pointer in enumerate(pointers):
             if peer != rank and pointer is not None:
                 cudart.cudaIpcCloseMemHandle(ctypes.c_void_p(pointer))

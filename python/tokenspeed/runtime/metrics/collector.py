@@ -417,7 +417,7 @@ class EngineMetrics:
         )
         self.time_per_output_token_seconds = factory.histogram(
             name="tokenspeed:time_per_output_token_seconds",
-            documentation="Time between nonempty emitted chunks divided by tokens in the later chunk.",
+            documentation="Time per output token between nonempty chunks, weighted by tokens in the later chunk.",
             labelnames=labelnames,
             buckets=[
                 0.001,
@@ -676,9 +676,19 @@ class EngineMetrics:
         if self.enabled and math.isfinite(seconds) and seconds >= 0.0:
             self.decode_time_seconds.labels(**self.labels).observe(seconds)
 
-    def observe_time_per_output_token(self, seconds: float) -> None:
-        if self.enabled and math.isfinite(seconds) and seconds >= 0.0:
-            self.time_per_output_token_seconds.labels(**self.labels).observe(seconds)
+    def observe_time_per_output_token(
+        self, seconds: float, num_tokens: int = 1
+    ) -> None:
+        """Record the gap in seconds for one output token or a chunk of num_tokens."""
+        if (
+            self.enabled
+            and math.isfinite(seconds)
+            and seconds >= 0.0
+            and num_tokens > 0
+        ):
+            self.time_per_output_token_seconds.labels(**self.labels).observe_weighted(
+                seconds / num_tokens, total=seconds, weight=num_tokens
+            )
 
     def observe_e2e_time_per_output_token(self, seconds: float) -> None:
         if self.enabled and math.isfinite(seconds) and seconds >= 0.0:

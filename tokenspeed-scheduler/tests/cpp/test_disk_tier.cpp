@@ -43,6 +43,7 @@
 #include <vector>
 
 #include "cache/coordinator/cache_coordinator.h"
+#include "cache/coordinator/recovery_route.h"
 #include "cache/coordinator/gds_tiered.h"
 #include "cache/coordinator/tier_eviction_planner.h"
 #include "cache/core/block_pool.h"
@@ -615,29 +616,26 @@ TEST(DiskTierTest, APeerListingNamesEachPageFromTheFastestTierHoldingIt) {
     EXPECT_EQ(answer.pages[2].block_id, write.disk_blocks[2]) << "a Disk page names its Disk block";
     ASSERT_GT(answer.pages[2].slot_gen, 0u);
     EXPECT_NE(answer.pages[2].slot_gen, answer.pages[3].slot_gen);
-    EXPECT_TRUE(PeerExports::Matches(cache.coordinator, lookup, answer.num_tokens, answer.pages));
-    auto stale = answer.pages;
-    --stale[2].slot_gen;
-    EXPECT_FALSE(PeerExports::Matches(cache.coordinator, lookup, answer.num_tokens, stale));
+    auto stale = answer;
+    --stale.pages[2].slot_gen;
 
     // The hard pin holds the Disk blocks too, until the release.
     PeerExports exports{PeerConfig{.name = "holder",
                                    .incarnation = 1,
                                    .max_leases = 4,
-                                   .soft_pin_us = 100,
-                                   .hard_pin_us = 1000,
                                    .lookup_timeout_us = 100,
                                    .min_fetch_tokens = 1,
                                    .landing_tier = PeerLandingTier::kDevice,
                                    .max_host_landing_bytes = 0,
                                    .host_ready_timeout_us = 0}};
-    exports.Lookup(cache.coordinator, lookup, /*now_us=*/0);
-    exports.Pin(cache.coordinator,
-                cache::PeerPin{.lease = lookup.lease, .num_tokens = answer.num_tokens, .pages = answer.pages},
-                /*now_us=*/1, nullptr);
-    EXPECT_TRUE(exports.Held(lookup.lease));
+    EXPECT_FALSE(exports.Pin(cache.coordinator, lookup, stale));
+    EXPECT_EQ(cache.coordinator.Host().NumPinnedHostCachedBlocks(), 0);
+    EXPECT_EQ(cache.coordinator.Disk().NumPinnedDiskCachedBlocks(), 0);
+    ASSERT_TRUE(exports.Pin(cache.coordinator, lookup, answer));
     EXPECT_EQ(cache.coordinator.Disk().NumPinnedDiskCachedBlocks(), 2);
-    exports.Release(cache.coordinator, cache::PeerRelease{.lease = lookup.lease, .demote = false}, /*now_us=*/2);
+    EXPECT_EQ(cache.coordinator.Host().NumPinnedHostCachedBlocks(), 2);
+    exports.Release(lookup.lease);
+    EXPECT_EQ(cache.coordinator.Host().NumPinnedHostCachedBlocks(), 0);
     EXPECT_EQ(cache.coordinator.Disk().NumPinnedDiskCachedBlocks(), 0);
 }
 
@@ -1799,8 +1797,6 @@ TEST(DiskTierTest, HybridPeerListAndPinKeepsDeviceStateWhenKvIsOnDisk) {
     PeerConfig peer_cfg{.name = "holder",
                         .incarnation = 1,
                         .max_leases = 4,
-                        .soft_pin_us = 1000,
-                        .hard_pin_us = 10000,
                         .lookup_timeout_us = 1000,
                         .min_fetch_tokens = kGrain,
                         .landing_tier = PeerLandingTier::kDevice,
@@ -1808,15 +1804,11 @@ TEST(DiskTierTest, HybridPeerListAndPinKeepsDeviceStateWhenKvIsOnDisk) {
                         .host_ready_timeout_us = 0,
                         .versioned_shards = true};
     PeerExports exports{peer_cfg};
-    exports.Lookup(cache.coordinator, lookup, /*now_us=*/0);
-    exports.Pin(cache.coordinator,
-                cache::PeerPin{.lease = answer.lease, .num_tokens = answer.num_tokens, .pages = answer.pages},
-                /*now_us=*/0, nullptr);
-    EXPECT_TRUE(exports.Held(answer.lease));
+    ASSERT_TRUE(exports.Pin(cache.coordinator, lookup, answer));
     EXPECT_EQ(exports.NumPinnedBlocks(), 3u);
     EXPECT_FALSE(cache.coordinator.ClearCache()) << "Disk + Device pins hold blocks";
 
-    exports.Release(cache.coordinator, cache::PeerRelease{.lease = answer.lease}, /*now_us=*/0);
+    exports.Release(answer.lease);
     EXPECT_EQ(exports.NumPinnedBlocks(), 0u);
     EXPECT_EQ(exports.NumLeases(), 0u);
     EXPECT_TRUE(cache.coordinator.ClearCache());
@@ -2914,17 +2906,17 @@ TEST(DiskGdsTest, DiskAncestorProtectsHostStateAndReadArrivalDoesNotCountAsReuse
     cache.EvictFromHost(std::span{a_keys}.first(1));
     const ContentHash hash{a.hashes.back()};
     auto& store = cache.coordinator.Store();
-    const auto route = store.RecoveryDependencies().At(hash);
+    const auto route = ResolveBoundaryRecovery(store, hash);
     EXPECT_FALSE(route.ready);
     EXPECT_TRUE(route.disk_recoverable);
     EXPECT_NEAR(route.disk_read_cost, 0.01, 1e-12);
-    EXPECT_EQ(store.GdsStats().broken_units, 0u);
+    EXPECT_EQ(cache.coordinator.GdsStats().broken_units, 0u);
     auto held = HoldFreeHost(cache);
     auto destination = cache.coordinator.Host().AcquireHostBlock(1, 0);
     ASSERT_TRUE(destination);
     EXPECT_TRUE(cache.coordinator.Host().ContainsHostCachedBlock(a_keys.back()));
     EXPECT_FALSE(cache.coordinator.Host().ContainsHostCachedBlock(b_keys.back()));
-    EXPECT_GT(store.GdsStats().host_watermark, 0);
+    EXPECT_GT(cache.coordinator.GdsStats().host_watermark, 0);
     auto before = store.Checkpoints().RecoveryPoints();
     auto read = cache.disks.StartRead(a.Prefix());
     ASSERT_TRUE(read);
@@ -2932,7 +2924,7 @@ TEST(DiskGdsTest, DiskAncestorProtectsHostStateAndReadArrivalDoesNotCountAsReuse
     ASSERT_EQ(commands.size(), 1u);
     EXPECT_EQ(commands[0].group_ids.size(), 1u);
     cache.disks.Complete(cache::DiskDone{read.OperationId(), true});
-    EXPECT_TRUE(store.RecoveryDependencies().At(hash).ready);
+    EXPECT_TRUE(ResolveBoundaryRecovery(store, hash).ready);
     EXPECT_EQ(cache.HostHitTokens(a), 16);
     const auto after = store.Checkpoints().RecoveryPoints();
     ASSERT_EQ(before.size(), after.size());
@@ -2954,7 +2946,8 @@ TEST(DiskGdsTest, RejectedHostSegmentRestoresCoverageBeforeLaterSingleRows) {
     const auto& store = cache.coordinator.Store();
     // Only the clean KV page can leave. The two-row segment tries that
     // removal but cannot fit; one following row can use it, and no more can.
-    auto selected = PlanTieredHostAllocation(store, groups, buckets, ends, false, false);
+    auto selected =
+        PlanTieredHostAllocation(store, cache.coordinator.Evictor().GdsRanker(), groups, buckets, ends, false, false);
     EXPECT_EQ(selected.accepted, (std::vector<bool>{false, false, true, false, false}));
     ASSERT_EQ(selected.plan->host_removals.size(), 1u);
     EXPECT_EQ(selected.plan->host_removals.front().key, keys.front());
@@ -2971,9 +2964,9 @@ TEST(DiskGdsTest, RejectedHostSegmentRestoresCoverageBeforeLaterSingleRows) {
     EXPECT_FALSE(cache.OnHost(keys.front()));
     EXPECT_TRUE(cache.OnHost(keys.back()));
     EXPECT_EQ(cache.host.NumEmptyLcmBlocks(), 1);
-    EXPECT_TRUE(store.RecoveryDependencies().At(ContentHash{prompt.hashes.back()}).disk_recoverable);
-    EXPECT_EQ(store.GdsStats().logical_evictions, 0u);
-    EXPECT_DOUBLE_EQ(store.GdsStats().host_watermark, 0);
+    EXPECT_TRUE(ResolveBoundaryRecovery(store, ContentHash{prompt.hashes.back()}).disk_recoverable);
+    EXPECT_EQ(cache.coordinator.GdsStats().logical_evictions, 0u);
+    EXPECT_DOUBLE_EQ(cache.coordinator.GdsStats().host_watermark, 0);
 }
 
 TEST(DiskGdsTest, OneAckReleasesPreservationHoldsBetweenSegments) {
@@ -3053,15 +3046,15 @@ TEST(DiskGdsTest, OptionalRowsReclaimDeviceDuplicatesThenDiskCopiesWithoutLogica
     EXPECT_FALSE(cache.OnHost(old_keys.front()));
     EXPECT_TRUE(cache.OnHost(old_keys.back()));
     const auto& store = cache.coordinator.Store();
-    const auto& route = store.RecoveryDependencies().At(ContentHash{old.hashes.back()});
+    const auto route = ResolveBoundaryRecovery(store, ContentHash{old.hashes.back()});
     EXPECT_TRUE(route.disk_recoverable);
     EXPECT_GT(route.disk_read_cost, 0);
-    EXPECT_TRUE(store.RecoveryDependencies().At(duplicate.content_hash).device_ready);
-    EXPECT_EQ(store.GdsStats().host_clean_copies_released, 1u);
-    EXPECT_EQ(store.GdsStats().host_copy_rejections, 1u);
-    EXPECT_EQ(store.GdsStats().logical_evictions, 0u);
-    EXPECT_EQ(store.GdsStats().logical_rejections, 0u);
-    EXPECT_DOUBLE_EQ(store.GdsStats().host_watermark, 0);
+    EXPECT_TRUE(ResolveBoundaryRecovery(store, duplicate.content_hash).device_ready);
+    EXPECT_EQ(cache.coordinator.GdsStats().host_clean_copies_released, 1u);
+    EXPECT_EQ(cache.coordinator.GdsStats().host_copy_rejections, 1u);
+    EXPECT_EQ(cache.coordinator.GdsStats().logical_evictions, 0u);
+    EXPECT_EQ(cache.coordinator.GdsStats().logical_rejections, 0u);
+    EXPECT_DOUBLE_EQ(cache.coordinator.GdsStats().host_watermark, 0);
     cache.coordinator.Free(tables);
 }
 
@@ -3079,7 +3072,7 @@ TEST(DiskGdsTest, CleanStatePrecedesDirtyLossUnderBothPolicies) {
         EXPECT_FALSE(cache.coordinator.Host().ContainsHostCachedBlock(a.back()));
         EXPECT_TRUE(cache.coordinator.Host().ContainsHostCachedBlock(b.back()));
         EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(a.back()));
-        const auto stats = cache.coordinator.Store().GdsStats();
+        const auto stats = cache.coordinator.GdsStats();
         EXPECT_DOUBLE_EQ(stats.host_watermark, 0);
         EXPECT_EQ(stats.logical_evictions, 0u);
         EXPECT_EQ(stats.logical_rejections, 0u);
@@ -3111,7 +3104,7 @@ TEST(DiskGdsTest, BlockPlacementReclaimsDeadEntriesBeforeCleanCopies) {
                 for (const auto& key : clean) EXPECT_TRUE(cache.OnHost(key));
                 EXPECT_LT(std::ranges::count_if(dead, [&](const CacheKey& key) { return cache.OnHost(key); }),
                           dead_before);
-                EXPECT_EQ(cache.coordinator.Store().GdsStats().host_watermark, 0);
+                EXPECT_EQ(cache.coordinator.GdsStats().host_watermark, 0);
             }
         }
     }
@@ -3138,7 +3131,7 @@ TEST(DiskGdsTest, BlockPlacementReclaimsDeviceCopiesBeforeCleanCopies) {
             for (const auto& key : duplicate) EXPECT_FALSE(cache.OnHost(key));
             EXPECT_EQ(cache.coordinator.Prober().ProbePromptPrefix(duplicate_prompt.Prefix()).device.num_common_tokens,
                       4);
-            EXPECT_EQ(cache.coordinator.Store().GdsStats().host_watermark, 0);
+            EXPECT_EQ(cache.coordinator.GdsStats().host_watermark, 0);
             cache.coordinator.Free(device_tables);
         }
     }
@@ -3159,7 +3152,7 @@ TEST(DiskGdsTest, BlockPlacementKeepsHostDescendantsOfADiskAncestorLive) {
         ASSERT_TRUE(block);
         for (const auto& key : std::span{disk_backed}.subspan(1)) EXPECT_TRUE(cache.OnHost(key));
         EXPECT_LT(std::ranges::count_if(clean, [&](const CacheKey& key) { return cache.OnHost(key); }), clean.size());
-        EXPECT_EQ(cache.coordinator.Store().GdsStats().host_watermark, 0);
+        EXPECT_EQ(cache.coordinator.GdsStats().host_watermark, 0);
     }
 }
 
@@ -3170,13 +3163,13 @@ TEST(DiskGdsTest, AFailedWholeLandingLeavesHostContentAndPolicyUnchanged) {
         if (gds) ConfigureDiskGds(cache);
         const auto keys = cache.OnHostOnly(Prompt(1, 1));
         auto held = HoldFreeHost(cache);
-        const auto before = cache.coordinator.Store().GdsStats();
+        const auto before = cache.coordinator.GdsStats();
         const std::array<std::uint32_t, 3> groups{1, 1, 1};
         const std::array<std::int32_t, 3> buckets{0, 0, 0};
         auto landing = cache.coordinator.Host().AcquireHostLanding(groups, buckets);
         EXPECT_EQ(landing.stats.allocated, 0u);
         for (const auto& key : keys) EXPECT_TRUE(cache.coordinator.Host().ContainsHostCachedBlock(key));
-        const auto after = cache.coordinator.Store().GdsStats();
+        const auto after = cache.coordinator.GdsStats();
         EXPECT_EQ(after.committed_plans, before.committed_plans);
         EXPECT_EQ(after.logical_evictions, before.logical_evictions);
         EXPECT_DOUBLE_EQ(after.host_watermark, before.host_watermark);
@@ -3195,9 +3188,9 @@ TEST(DiskGdsTest, DiskRemovalInvalidatesRoutesEvenWhileAnIoOwnerKeepsTheBytes) {
     ASSERT_TRUE(cache.coordinator.Disk().DropUnreadableEntry(keys[0]));
     EXPECT_FALSE(cache.coordinator.Disk().ContainsDiskCachedBlock(keys[0]));
     EXPECT_EQ(cache.disk.NumEmptyLcmBlocks(), free_before);
-    EXPECT_FALSE(cache.coordinator.Store().RecoveryDependencies().At(ContentHash{prompt.hashes.back()}).Available());
-    EXPECT_EQ(cache.coordinator.Store().GdsStats().disk_route_losses, 1u);
-    EXPECT_DOUBLE_EQ(cache.coordinator.Store().GdsStats().host_watermark, 0);
+    EXPECT_FALSE(ResolveBoundaryRecovery(cache.coordinator.Store(), ContentHash{prompt.hashes.back()}).Available());
+    EXPECT_EQ(cache.coordinator.GdsStats().disk_route_losses, 1u);
+    EXPECT_DOUBLE_EQ(cache.coordinator.GdsStats().host_watermark, 0);
     source.reset();
     EXPECT_EQ(cache.disk.NumEmptyLcmBlocks(), free_before + 1);
 }
@@ -3219,7 +3212,7 @@ TEST(DiskGdsTest, CleaningUsesCurrentHostScoresInsteadOfAckOrder) {
         cache.coordinator.Store().Groups()[cheaper.front().group_id].Index().Find(cache.host, cheaper.front());
     EXPECT_EQ(commands[0].host_blocks[0], cache.coordinator.Allocator(0).ResolveCacheBlockId(*source));
     EXPECT_EQ(commands[0].group_ids[0], 0u) << "history before its State";
-    EXPECT_DOUBLE_EQ(cache.coordinator.Store().GdsStats().host_watermark, 0);
+    EXPECT_DOUBLE_EQ(cache.coordinator.GdsStats().host_watermark, 0);
     cache.disks.Complete(cache::DiskDone{commands[0].op_id, true});
 }
 
@@ -3270,55 +3263,12 @@ TEST(DiskGdsTest, CreditRejectionDoesNotEvictHostForAnUnstartedRead) {
     auto commands = cache.disks.TakeCommands();
     ASSERT_EQ(commands.size(), 1u);
     auto held = HoldFreeHost(cache);
-    const auto before = cache.coordinator.Store().GdsStats();
+    const auto before = cache.coordinator.GdsStats();
     EXPECT_FALSE(cache.disks.StartRead(disk_prompt.Prefix()));
     for (const auto& key : host_keys) EXPECT_TRUE(cache.coordinator.Host().ContainsHostCachedBlock(key));
-    EXPECT_EQ(cache.coordinator.Store().GdsStats().committed_plans, before.committed_plans);
-    EXPECT_DOUBLE_EQ(cache.coordinator.Store().GdsStats().host_watermark, before.host_watermark);
+    EXPECT_EQ(cache.coordinator.GdsStats().committed_plans, before.committed_plans);
+    EXPECT_DOUBLE_EQ(cache.coordinator.GdsStats().host_watermark, before.host_watermark);
     cache.disks.Complete(cache::DiskDone{commands[0].op_id, true});
-}
-
-TEST(DiskGdsTest, HandoffStopsQueuedCleaningAndSuppressesAnIssuedWritesPublication) {
-    for (bool issued : {false, true}) {
-        SCOPED_TRACE(issued);
-        DiskTierCache cache(FullAndState(), 32, GdsDiskLimits());
-        ConfigureDiskGds(cache);
-        const auto keys = cache.OnHostOnly(Prompt(2, 1));
-        cache.disks.StartCleaning();
-        std::vector<DiskOperation> commands;
-        if (issued) commands = cache.disks.TakeCommands();
-        ASSERT_EQ(cache.disks.NumOperations(), 1u);
-        const auto epoch = CacheCoordinatorTestAccess::NextAccessEpoch(cache.coordinator);
-        EXPECT_GT(cache.coordinator.DemoteExportedChain(keys, epoch), 0);
-        if (issued) {
-            ASSERT_EQ(commands.size(), 1u);
-            EXPECT_GT(cache.coordinator.Host().NumPinnedHostCachedBlocks(), 0);
-            cache.disks.Complete(cache::DiskDone{commands[0].op_id, true});
-        } else {
-            EXPECT_TRUE(cache.disks.TakeCommands().empty());
-        }
-        for (const auto& key : keys) EXPECT_FALSE(cache.coordinator.Disk().ContainsDiskCachedBlock(key));
-        EXPECT_EQ(cache.coordinator.Host().NumPinnedHostCachedBlocks(), 0);
-        EXPECT_EQ(cache.disks.NumOperations(), 0u);
-    }
-}
-
-TEST(DiskGdsTest, NewUseCancelsHandoffBeforeCleaningAckAtTheSameWatermark) {
-    DiskTierCache cache(FullAndState(), 32, GdsDiskLimits());
-    ConfigureDiskGds(cache);
-    const Prompt prompt(2, 1);
-    const auto keys = cache.OnHostOnly(prompt);
-    cache.disks.StartCleaning();
-    auto commands = cache.disks.TakeCommands();
-    ASSERT_EQ(commands.size(), 1u);
-    const auto epoch = CacheCoordinatorTestAccess::NextAccessEpoch(cache.coordinator);
-    ASSERT_GT(cache.coordinator.DemoteExportedChain(keys, epoch), 0);
-    auto exported = cache.coordinator.ExportListing(
-        cache.coordinator.Prober().ListPrefix(cache.coordinator.Prober().ProbePromptPrefix(prompt.Prefix())));
-    EXPECT_GT(exported.num_tokens, 0);
-    cache.disks.Complete(cache::DiskDone{commands[0].op_id, true});
-    for (const auto& key : keys) EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(key));
-    EXPECT_DOUBLE_EQ(cache.coordinator.Store().GdsStats().host_watermark, 0);
 }
 
 TEST(DiskGdsTest, CleaningWaitsForPublishedPrerequisitesAndKeepsThemDuringPlacement) {
@@ -3369,16 +3319,18 @@ TEST(DiskGdsTest, CleaningVisitorStopsBeforeLaterCandidateExpansion) {
     cache.OnHostOnly(Prompt(4, 1));
     cache.OnHostOnly(Prompt(4, 2));
     std::vector<ContentHash> candidates;
-    VisitGdsHostCleaningCandidates(cache.coordinator.Store(), [&](const HostCleaningCandidate& candidate) {
-        candidates.push_back(candidate.hash);
-        return true;
-    });
+    VisitGdsHostCleaningCandidates(cache.coordinator.Store(), cache.coordinator.Evictor().GdsRanker(),
+                                   [&](const HostCleaningCandidate& candidate) {
+                                       candidates.push_back(candidate.hash);
+                                       return true;
+                                   });
     ASSERT_EQ(candidates.size(), 2u);
     std::vector<ContentHash> visited;
-    VisitGdsHostCleaningCandidates(cache.coordinator.Store(), [&](const HostCleaningCandidate& candidate) {
-        visited.push_back(candidate.hash);
-        return false;
-    });
+    VisitGdsHostCleaningCandidates(cache.coordinator.Store(), cache.coordinator.Evictor().GdsRanker(),
+                                   [&](const HostCleaningCandidate& candidate) {
+                                       visited.push_back(candidate.hash);
+                                       return false;
+                                   });
     EXPECT_EQ(visited, std::vector<ContentHash>{candidates.front()});
 }
 
@@ -3392,10 +3344,11 @@ TEST(DiskGdsTest, AnOlderMemoryAncestorCanBeCheaperThanTheNearestDiskAncestor) {
     CopyToDisk(cache, std::span{middle}.last(1));
     cache.EvictFromHost(std::span{middle}.last(1));
     std::vector<HostCleaningCandidate> candidates;
-    VisitGdsHostCleaningCandidates(cache.coordinator.Store(), [&](HostCleaningCandidate candidate) {
-        candidates.push_back(std::move(candidate));
-        return true;
-    });
+    VisitGdsHostCleaningCandidates(cache.coordinator.Store(), cache.coordinator.Evictor().GdsRanker(),
+                                   [&](HostCleaningCandidate candidate) {
+                                       candidates.push_back(std::move(candidate));
+                                       return true;
+                                   });
     const auto found =
         std::ranges::find_if(candidates, [&](const auto& c) { return c.hash == ContentHash{deep.hashes.back()}; });
     ASSERT_NE(found, candidates.end());
@@ -3452,7 +3405,7 @@ TEST(DiskGdsTest, DiskOnlyTailRestoresFullHistoryStateAndTheRequiredWindow) {
     ASSERT_TRUE(cache.coordinator.ClearDeviceCache());
     CopyToDisk(cache, required.keys);
     cache.EvictFromHost(required.keys);
-    const auto route = cache.coordinator.Store().RecoveryDependencies().At(prefix.tail->hash);
+    const auto route = ResolveBoundaryRecovery(cache.coordinator.Store(), prefix.tail->hash);
     EXPECT_TRUE(route.disk_recoverable);
     EXPECT_FALSE(route.ready);
     EXPECT_NEAR(route.disk_read_cost, required.keys.size() * 0.01, 1e-12);
@@ -3463,7 +3416,7 @@ TEST(DiskGdsTest, DiskOnlyTailRestoresFullHistoryStateAndTheRequiredWindow) {
     EXPECT_EQ(commands[0].group_ids.size(), required.keys.size());
     cache.disks.Complete(cache::DiskDone{lease.OperationId(), true});
     EXPECT_EQ(cache.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens, 11);
-    EXPECT_TRUE(cache.coordinator.Store().RecoveryDependencies().At(prefix.tail->hash).ready);
+    EXPECT_TRUE(ResolveBoundaryRecovery(cache.coordinator.Store(), prefix.tail->hash).ready);
 }
 
 TEST(DiskGdsTest, CleanPlacementPricesSharedReadsBeforeUniqueReads) {
@@ -3481,8 +3434,8 @@ TEST(DiskGdsTest, CleanPlacementPricesSharedReadsBeforeUniqueReads) {
     EXPECT_TRUE(cache.coordinator.Host().ContainsHostCachedBlock(shallow.front()));
     EXPECT_FALSE(cache.coordinator.Host().ContainsHostCachedBlock(deep.back()));
     EXPECT_TRUE(cache.coordinator.Host().ContainsHostCachedBlock(shallow.back()));
-    EXPECT_DOUBLE_EQ(cache.coordinator.Store().GdsStats().host_watermark, 0);
-    EXPECT_EQ(cache.coordinator.Store().GdsStats().logical_evictions, 0u);
+    EXPECT_DOUBLE_EQ(cache.coordinator.GdsStats().host_watermark, 0);
+    EXPECT_EQ(cache.coordinator.GdsStats().logical_evictions, 0u);
 }
 
 TEST(DiskGdsTest, PartialOnDiskBoundaryCleansRemainingDirtySwaAndStateKeys) {
@@ -3750,39 +3703,33 @@ TEST(DiskTierTest, LruCleaningWaitsForInFlightAncestorsAndPinsDiskPrerequisites)
     EXPECT_EQ(cache.coordinator.Host().NumPinnedHostCachedBlocks(), 0);
 }
 
-TEST(DiskTierTest, LruCleaningSkipsDemotedChainsAndSuppressesIssuedPublication) {
-    // Demoting BEFORE StartCleaning must skip the chain without starting any write.
-    {
-        DiskTierCache cache(FullAndState(), /*disk_parents=*/32, Limits());
-        const auto keys = cache.OnHostOnly(Prompt(2, 1));
-        const auto epoch = CacheCoordinatorTestAccess::NextAccessEpoch(cache.coordinator);
-        EXPECT_GT(cache.coordinator.DemoteExportedChain(keys, epoch), 0);
-        cache.disks.StartCleaning();
-        EXPECT_TRUE(cache.disks.TakeCommands().empty());
-        EXPECT_EQ(cache.disks.NumOperations(), 0u);
-        for (const auto& key : keys) EXPECT_FALSE(cache.coordinator.Disk().ContainsDiskCachedBlock(key));
-    }
-    // Demoting AFTER StartCleaning cancels unissued writes and suppresses
-    // Disk publication on ACK for already-issued writes.
+TEST(DiskTierTest, LruCleaningSkipsSupersededStateAndResumesAfterUse) {
     for (bool issued : {false, true}) {
         SCOPED_TRACE(issued);
         DiskTierCache cache(FullAndState(), /*disk_parents=*/32, Limits());
+        cache.coordinator.SetCheckpointDemotion(true);
         const auto keys = cache.OnHostOnly(Prompt(2, 1));
+        ASSERT_EQ(keys.back().group_id, 1u);
         cache.disks.StartCleaning();
+        ASSERT_EQ(cache.disks.NumOperations(), 1u);
         std::vector<DiskOperation> commands;
         if (issued) commands = cache.disks.TakeCommands();
-        ASSERT_EQ(cache.disks.NumOperations(), 1u);
-        const auto epoch = CacheCoordinatorTestAccess::NextAccessEpoch(cache.coordinator);
-        EXPECT_GT(cache.coordinator.DemoteExportedChain(keys, epoch), 0);
+        ASSERT_EQ(cache.coordinator.DemoteEntries(std::span{keys}.last(1)), 1);
         if (issued) {
             ASSERT_EQ(commands.size(), 1u);
             cache.disks.Complete(cache::DiskDone{.op_id = commands[0].op_id, .success = true});
         } else {
             EXPECT_TRUE(cache.disks.TakeCommands().empty());
         }
-        for (const auto& key : keys) EXPECT_FALSE(cache.coordinator.Disk().ContainsDiskCachedBlock(key));
+        EXPECT_FALSE(cache.coordinator.Disk().ContainsDiskCachedBlock(keys.back()));
         EXPECT_EQ(cache.coordinator.Host().NumPinnedHostCachedBlocks(), 0);
         EXPECT_EQ(cache.disks.NumOperations(), 0u);
+        cache.coordinator.Host().TouchHostKeys(keys);
+        cache.disks.StartCleaning();
+        const auto retry = cache.disks.TakeCommands();
+        ASSERT_EQ(retry.size(), 1u);
+        cache.disks.Complete(cache::DiskDone{.op_id = retry.front().op_id, .success = true});
+        EXPECT_TRUE(cache.coordinator.Disk().ContainsDiskCachedBlock(keys.back()));
     }
 }
 
@@ -4972,10 +4919,12 @@ TEST(DiskTierTest, CleaningBacksOffUnderUnadmittedChurnAndWakesOnQualifyingEvent
         DiskConfig limits = Limits();
         limits.min_clean_tokens = 2 * kGrain;
         DiskTierCache cache(FullAndState(), /*disk_parents=*/32, limits, /*host_parents=*/16);
+        cache.coordinator.SetCheckpointDemotion(true);
 
         const auto keys = cache.OnHostOnly(Prompt(2, 88));
-        const auto epoch = CacheCoordinatorTestAccess::NextAccessEpoch(cache.coordinator);
-        ASSERT_GT(cache.coordinator.DemoteExportedChain(keys, epoch), 0);
+        ASSERT_FALSE(keys.empty());
+        ASSERT_EQ(keys.back().group_id, 1u);
+        ASSERT_EQ(cache.coordinator.DemoteEntries(std::span{keys}.last(1)), 1);
 
         cache.disks.StartCleaning();
         EXPECT_TRUE(cache.disks.TakeCommands().empty());
@@ -5252,8 +5201,7 @@ TEST(DiskTierTest, LruCleaningHybridZeroMinTokensWithDemotedCheckpointsAndKvChur
         // occupies 1 whole Host parent -> 4 cleanable parents >= target 4.
         for (int i = 0; i < 4; ++i) {
             const std::array state_only{branches[i].back()};
-            ASSERT_EQ(
-                cache.coordinator.DemoteEntries(state_only, CacheCoordinator::DemotionCause::kSupersededCheckpoint), 1);
+            ASSERT_EQ(cache.coordinator.DemoteEntries(state_only), 1);
         }
         while (cache.host.NumEmptyLcmBlocks() > 0) {
             branches.push_back(cache.OnHostOnly(Prompt(1, 100 + static_cast<std::int32_t>(branches.size()))));
@@ -5853,7 +5801,7 @@ TEST(DiskTierTest, CleanReserveStatusTracksHostPinsAndDiskInvalidationInO1) {
         EXPECT_FALSE(cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/3).meets_target);
         EXPECT_TRUE(cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/2).meets_target);
     }
-    // Dropping `pin` decrements the bound pinned counters in finishRelease and restores clean reserve immediately.
+    // Dropping `pin` immediately restores all three clean Host parents.
     EXPECT_TRUE(cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/3).meets_target);
 
     // Pinning leaf P1.KV via AcquireCleaningSource() blocks P0's subtree as
@@ -5868,6 +5816,82 @@ TEST(DiskTierTest, CleanReserveStatusTracksHostPinsAndDiskInvalidationInO1) {
     // Bulk Disk invalidation clears disk_common_by_parent and DiskHostPairs().
     cache.coordinator.Disk().InvalidateAll();
     EXPECT_FALSE(cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/1).meets_target);
+}
+
+TEST(DiskTierTest, LruModeHasZeroGdsSideEffectsAndSwitchesCleanlyToGds) {
+    DiskConfig limits = Limits();
+    limits.max_host_blocks = 16;
+    limits.max_write_host_blocks = 16;
+    limits.max_blocks_per_operation = 16;
+    DiskTierCache cache(FullAndState(), /*disk_parents=*/16, limits, /*host_parents=*/16);
+    auto& coordinator = cache.coordinator;
+    const BoundaryTree& tree = coordinator.Store().Boundaries();
+
+    const auto expect_lru_isolated = [&] {
+        EXPECT_FALSE(coordinator.UsesGds());
+        EXPECT_FALSE(tree.GdsEnabled());
+        EXPECT_FALSE(tree.HasDiskGdsObserver());
+        EXPECT_EQ(tree.GdsCheckpoints(), nullptr);
+        EXPECT_EQ(tree.PrefixMutations(), nullptr);
+        EXPECT_EQ(tree.FirstDiskOrphan(), nullptr);
+        EXPECT_EQ(coordinator.Disk().GdsTrackedLeaves(), 0u);
+        EXPECT_EQ(coordinator.Disk().GdsHeapSize(), 0u);
+        EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
+    };
+
+    expect_lru_isolated();
+
+    // Populate Device, Host, and Disk entries (including State checkpoints and Disk-only KV orphans)
+    // under LRU: zero GDS subtree counters, zero Disk orphan list maintenance, zero GDS observer work.
+    const auto p1 = Prompt(3, 800);
+    const auto keys = cache.OnHostOnly(p1);
+    ASSERT_EQ(keys.size(), 4u);  // 3 Full KV + 1 State checkpoint
+    CopyToDisk(cache, keys);
+    expect_lru_isolated();
+
+    // Evict State from Host and Disk to leave Disk KV orphans while staying in LRU.
+    const CacheKey& state_key = keys.back();
+    ASSERT_TRUE(coordinator.Disk().DropUnreadableEntry(state_key));
+    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coordinator, state_key));
+    expect_lru_isolated();
+
+    // Clear all caches (leaving zero checkpoints so policy reconfiguration is valid),
+    // seed Disk-only KV pages under LRU, and verify switching LRU -> GDS rebuilds
+    // BoundaryTree GDS state (including Disk orphans) and binds DiskGdsObserver.
+    ASSERT_TRUE(coordinator.ClearCache());
+    expect_lru_isolated();
+
+    const auto p_orphan = Prompt(2, 900);
+    for (const auto& h : p_orphan.hashes) {
+        CacheBlockRef kv = cache.disk.AcquireBlock(0);
+        ASSERT_TRUE(kv);
+        coordinator.Disk().CacheDiskBlock(kv, CacheKey{.group_id = 0, .content_hash = ContentHash{h}}, {});
+    }
+    expect_lru_isolated();
+
+    coordinator.ConfigureEviction(PrefixCacheEvictionConfig::Gds(PrefillCost{1.0, 0.0}, {0.01, 0.01}));
+    EXPECT_TRUE(coordinator.UsesGds());
+    EXPECT_TRUE(tree.GdsEnabled());
+    EXPECT_TRUE(tree.HasDiskGdsObserver());
+    EXPECT_NE(tree.GdsCheckpoints(), nullptr);
+    EXPECT_NE(tree.PrefixMutations(), nullptr);
+    EXPECT_NE(tree.FirstDiskOrphan(), nullptr);
+    EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
+
+    // Publishing a Disk checkpoint under GDS tracks it in DiskCache's GDS index, and
+    // re-running DiskCache::ConfigureEviction rebuilds the tracked leaf from BoundaryTree.
+    const auto p2 = Prompt(2, 950);
+    const auto keys2 = cache.OnHostOnly(p2);
+    CopyToDisk(cache, keys2);
+    EXPECT_EQ(coordinator.Disk().GdsTrackedLeaves(), 1u);
+    coordinator.Disk().ConfigureEviction();
+    EXPECT_EQ(coordinator.Disk().GdsTrackedLeaves(), 1u);
+    EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
+
+    // Switching back to LRU clears GDS observer, tracked Disk leaves, and BoundaryTree GDS state.
+    ASSERT_TRUE(coordinator.ClearCache());
+    coordinator.ConfigureEviction(PrefixCacheEvictionConfig::Lru());
+    expect_lru_isolated();
 }
 
 }  // namespace

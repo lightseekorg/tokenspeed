@@ -204,6 +204,8 @@ def test_cache_family_preserves_qwen4_without_indexer_or_gdn(
                     conv_kernel_size=4,
                     layer_ids=(0,),
                     tp_size=1,
+                    num_householder=1,
+                    decay_lower_bound=None,
                 ),
             ),
         )
@@ -332,6 +334,8 @@ def test_qwen4_side_caches_preserve_kv_capacity(
                 conv_kernel_size=4,
                 layer_ids=(0, 2),
                 tp_size=1,
+                num_householder=1,
+                decay_lower_bound=None,
             ),
         )
         recipe = make_qwen4_exp_recipe(

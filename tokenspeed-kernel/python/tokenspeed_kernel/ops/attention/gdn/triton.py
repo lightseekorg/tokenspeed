@@ -61,12 +61,14 @@ from tokenspeed_kernel.ops.attention.gdn._triton.causal_conv1d_metadata import (
 from tokenspeed_kernel.ops.attention.gdn._triton.chain_verify import (
     gdn_chain_verify_warm_batch_sizes,
     launch_gdn_chain_verify,
+    supports_fp32_retained_chain,
 )
 from tokenspeed_kernel.ops.attention.gdn._triton.chunk import (
     chunk_gated_delta_rule,
 )
 from tokenspeed_kernel.ops.attention.gdn._triton.chunk_delta_h import CHUNK_SIZE
 from tokenspeed_kernel.ops.attention.gdn._triton.index import (
+    clear_chunk_plan_cache,
     prepare_chunk_indices,
     set_total_chunks_hint,
     set_total_chunks_hint_uniform,
@@ -131,6 +133,7 @@ def _chain_ancestors(q: torch.Tensor) -> torch.Tensor:
         "output_h": frozenset({False, True}),
         "qk_l2norm": frozenset({False, True}),
         "state_checkpoints": frozenset({False, True}),
+        "decay_lower_bound": frozenset({False, True}),
     },
 )
 def triton_gdn_chunk_prefill(
@@ -143,6 +146,8 @@ def triton_gdn_chunk_prefill(
     scale: float | None,
     initial_state: torch.Tensor,
     cu_seqlens: torch.Tensor,
+    num_householder: int,
+    decay_lower_bound: float | None,
     qk_l2norm: bool = False,
     output_final_state: bool = True,
     output_h: bool = False,
@@ -166,6 +171,8 @@ def triton_gdn_chunk_prefill(
         use_qk_l2norm_in_kernel=qk_l2norm,
         output_h=output_h,
         state_checkpoints=state_checkpoints,
+        num_householder=num_householder,
+        decay_lower_bound=decay_lower_bound,
     )
     if output_h:
         out, final_state, h = result
@@ -200,7 +207,32 @@ def _latest_ancestor(ancestors_row, step, valid):
 
 
 @triton.jit(
-    do_not_specialize=["T", "h0_row_stride", "ht_row_stride", "intermediate_row_stride"]
+    do_not_specialize=[
+        "T",
+        "h0_row_stride",
+        "ht_row_stride",
+        "intermediate_row_stride",
+        "q_stride_b",
+        "q_stride_t",
+        "q_stride_h",
+        "k_stride_b",
+        "k_stride_t",
+        "k_stride_h",
+        "k_stride_n",
+        "v_stride_b",
+        "v_stride_t",
+        "v_stride_h",
+        "v_stride_n",
+        "a_stride_b",
+        "a_stride_t",
+        "a_stride_h",
+        "b_stride_b",
+        "b_stride_t",
+        "b_stride_h",
+        "b_stride_n",
+        "decay_lower_bound",
+    ],
+    do_not_specialize_on_alignment=["q", "k", "v", "a", "b"],
 )
 def _fused_gdn_decode_update_kernel(
     A_log,
@@ -208,6 +240,7 @@ def _fused_gdn_decode_update_kernel(
     dt_bias,
     softplus_beta,
     softplus_threshold,
+    decay_lower_bound,
     q,
     k,
     v,
@@ -225,12 +258,35 @@ def _fused_gdn_decode_update_kernel(
     tree_ancestors,
     scale,
     T,
+    q_stride_b,
+    q_stride_t,
+    q_stride_h,
+    k_stride_b,
+    k_stride_t,
+    k_stride_h,
+    k_stride_n,
+    v_stride_b,
+    v_stride_t,
+    v_stride_h,
+    v_stride_n,
+    a_stride_b,
+    a_stride_t,
+    a_stride_h,
+    b_stride_b,
+    b_stride_t,
+    b_stride_h,
+    b_stride_n,
+    q_stride_d: tl.constexpr,
+    k_stride_d: tl.constexpr,
+    v_stride_d: tl.constexpr,
     H: tl.constexpr,
     HV: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
+    NUM_HOUSEHOLDER: tl.constexpr,
+    HAS_DECAY_LOWER_BOUND: tl.constexpr,
     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
     DISABLE_STATE_UPDATE: tl.constexpr,
     CACHE_INTERMEDIATE_STATES: tl.constexpr,
@@ -238,26 +294,26 @@ def _fused_gdn_decode_update_kernel(
     HAS_PER_TOKEN_OUTPUT_STATE_INDICES: tl.constexpr,
     HAS_TREE: tl.constexpr,
     T_BLOCK: tl.constexpr,
-    Q_STRIDES: tl.constexpr,
-    K_STRIDES: tl.constexpr,
-    V_STRIDES: tl.constexpr,
-    A_STRIDES: tl.constexpr,
-    B_STRIDES: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
-    """Dense-batch (no varlen) sigmoid-gating delta-rule decode/MTP update.
+    """Dense-batch (no varlen) sigmoid-gating delta-rule / DeltaProduct decode/MTP update.
 
-    q, k: [B, T, H, K]; v: [B, T, HV, V]; a, b: [B, T, HV]; o: [B, T, HV, V]
-    (input strides are explicit so decode can consume packed QKV views
-    without intermediate copies). h0_source is the K-last
-    ``[pool_size, HV, V, K]`` SSM state pool (matches gdn_chunk_prefill's
-    contract); h0_indices ([B]) selects each batch entry's read row, ``-1``
-    skipped (state contribution treated as zero -- mirrors flashinfer's
-    float32 legacy decode path; output for that batch entry is undefined).
-    ``ht_dest`` is the K-last pool both output-state index forms address; it
-    may be ``h0_source`` itself. All state row strides, including the dense
-    intermediate buffer's, stay runtime so both tree-output forms keep the
-    same layout and rounding of their reductions.
+    q: [B, T, H, K]; k: [B, T, H, n, K]; v: [B, T, HV, n, V]; a: [B, T, HV];
+    b: [B, T, HV, n]; o: [B, T, HV, V] (input strides are runtime so decode
+    can consume packed or projection-strided views without copies or
+    recompilation). h0_source is the K-last ``[pool_size, HV, V, K]`` SSM state
+    pool (matches gdn_chunk_prefill's contract); h0_indices ([B]) selects each
+    batch entry's read row, ``-1`` skipped (state contribution treated as zero
+    -- mirrors flashinfer's float32 legacy decode path; output for that batch
+    entry is undefined). ``ht_dest`` is the K-last pool both output-state index
+    forms address; it may be ``h0_source`` itself. All state row strides,
+    including the dense intermediate buffer's, stay runtime so both tree-output
+    forms keep the same layout and rounding of their reductions.
+
+    Per token t: decay ``S *= exp(g_t)`` is applied once (with ``g_t`` clamped
+    at ``decay_lower_bound`` when ``HAS_DECAY_LOWER_BOUND``), then
+    ``NUM_HOUSEHOLDER`` rank-1 delta updates run with ``S`` in registers, then
+    one readout ``o_t = scale * S q_t`` is written.
 
     T=1 is a plain decode step; T>1 is an MTP verify step. Three independent,
     mutually-exclusive-by-convention state-output mechanisms:
@@ -287,20 +343,21 @@ def _fused_gdn_decode_update_kernel(
         # Release successor setup; its wait still guards all dependent reads.
         tl.extra.cuda.gdc_launch_dependents()
     i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-    i_n, i_hv = i_nh // HV, i_nh % HV
+    i_n = (i_nh // HV).to(tl.int64)
+    i_hv = i_nh % HV
     i_h = i_hv // (HV // H)
 
     o_k = i_k * BK + tl.arange(0, BK)
     o_v = i_v * BV + tl.arange(0, BV)
 
-    p_q = q + i_n * Q_STRIDES[0] + i_h * Q_STRIDES[2] + o_k * Q_STRIDES[3]
-    p_k = k + i_n * K_STRIDES[0] + i_h * K_STRIDES[2] + o_k * K_STRIDES[3]
-    p_v = v + i_n * V_STRIDES[0] + i_hv * V_STRIDES[2] + o_v * V_STRIDES[3]
-    p_b = b + i_n * B_STRIDES[0] + i_hv * B_STRIDES[2]
+    p_q = q + i_n * q_stride_b + i_h.to(tl.int64) * q_stride_h + o_k * q_stride_d
+    p_k = k + i_n * k_stride_b + i_h.to(tl.int64) * k_stride_h + o_k * k_stride_d
+    p_v = v + i_n * v_stride_b + i_hv.to(tl.int64) * v_stride_h + o_v * v_stride_d
+    p_b = b + i_n * b_stride_b + i_hv.to(tl.int64) * b_stride_h
     p_o = o + (i_n * T * HV + i_hv) * V + o_v
 
     p_A_log = A_log + i_hv
-    p_a = a + i_n * A_STRIDES[0] + i_hv * A_STRIDES[2]
+    p_a = a + i_n * a_stride_b + i_hv.to(tl.int64) * a_stride_h
     p_dt_bias = dt_bias + i_hv
 
     mask_k = o_k < K
@@ -327,32 +384,31 @@ def _fused_gdn_decode_update_kernel(
         nodes = tl.arange(0, T_BLOCK)
         parents = _latest_ancestor(tree_ancestors + i_n * T, nodes, nodes < T)
 
-    # Prefetch the next step's operands to overlap the current state update.
     b_A_log = tl.load(p_A_log).to(tl.float32)
     b_dt_bias = tl.load(p_dt_bias).to(tl.float32)
     n_q = tl.load(p_q, mask=mask_k, other=0).to(tl.float32)
-    n_k = tl.load(p_k, mask=mask_k, other=0).to(tl.float32)
-    n_v = tl.load(p_v, mask=mask_v, other=0).to(tl.float32)
-    n_b = tl.load(p_b).to(tl.float32)
     n_a = tl.load(p_a).to(tl.float32)
+    if NUM_HOUSEHOLDER == 1:
+        n_k = tl.load(p_k, mask=mask_k, other=0).to(tl.float32)
+        n_v = tl.load(p_v, mask=mask_v, other=0).to(tl.float32)
+        n_b = tl.load(p_b).to(tl.float32)
     for step_idx in range(0, T):
         b_q = n_q
-        b_k = n_k
-        b_v = n_v
-        b_b = n_b
         b_a = n_a
         has_next = step_idx + 1 < T
-        n_q = tl.load(p_q + Q_STRIDES[1], mask=mask_k & has_next, other=0).to(
-            tl.float32
-        )
-        n_k = tl.load(p_k + K_STRIDES[1], mask=mask_k & has_next, other=0).to(
-            tl.float32
-        )
-        n_v = tl.load(p_v + V_STRIDES[1], mask=mask_v & has_next, other=0).to(
-            tl.float32
-        )
-        n_b = tl.load(p_b + B_STRIDES[1], mask=has_next, other=0).to(tl.float32)
-        n_a = tl.load(p_a + A_STRIDES[1], mask=has_next, other=0).to(tl.float32)
+        n_q = tl.load(p_q + q_stride_t, mask=mask_k & has_next, other=0).to(tl.float32)
+        n_a = tl.load(p_a + a_stride_t, mask=has_next, other=0).to(tl.float32)
+        if NUM_HOUSEHOLDER == 1:
+            b_k = n_k
+            b_v = n_v
+            b_b = n_b
+            n_k = tl.load(p_k + k_stride_t, mask=mask_k & has_next, other=0).to(
+                tl.float32
+            )
+            n_v = tl.load(p_v + v_stride_t, mask=mask_v & has_next, other=0).to(
+                tl.float32
+            )
+            n_b = tl.load(p_b + b_stride_t, mask=has_next, other=0).to(tl.float32)
         if HAS_TREE:
             parent = _latest_ancestor(tree_ancestors + i_n * T, step_idx, True)
             if parent != step_idx - 1:
@@ -374,7 +430,7 @@ def _fused_gdn_decode_update_kernel(
                     else:
                         p_parent = (
                             intermediate_states_buffer
-                            + (i_n.to(tl.int64) * T + parent) * intermediate_row_stride
+                            + (i_n * T + parent) * intermediate_row_stride
                             + i_hv * V * K
                             + o_v[None, :] * K
                             + o_k[:, None]
@@ -414,17 +470,38 @@ def _fused_gdn_decode_update_kernel(
             x,
         )
         b_g = -tl.exp(b_A_log) * softplus_x
-        b_beta = 1.0 / (1.0 + tl.exp(-b_b))
+        if HAS_DECAY_LOWER_BOUND:
+            b_g = tl.maximum(b_g, decay_lower_bound)
 
         if USE_QK_L2NORM_IN_KERNEL:
             b_q = b_q / (tl.sqrt(tl.sum(b_q * b_q) + 1e-6))
-            b_k = b_k / (tl.sqrt(tl.sum(b_k * b_k) + 1e-6))
         b_q = b_q * scale
 
+        # Decay the state once per real token, then apply NUM_HOUSEHOLDER
+        # rank-1 delta updates while b_h stays in registers.
         b_h *= tl.exp(b_g)
-        b_v -= tl.sum(b_h * b_k[:, None], 0)
-        b_v *= b_beta
-        b_h += b_k[:, None] * b_v[None, :]
+        if NUM_HOUSEHOLDER == 1:
+            b_beta = 1.0 / (1.0 + tl.exp(-b_b))
+            if USE_QK_L2NORM_IN_KERNEL:
+                b_k = b_k / (tl.sqrt(tl.sum(b_k * b_k) + 1e-6))
+            b_v -= tl.sum(b_h * b_k[:, None], 0)
+            b_v *= b_beta
+            b_h += b_k[:, None] * b_v[None, :]
+        else:
+            for j in tl.static_range(NUM_HOUSEHOLDER):
+                b_kj = tl.load(p_k + j * k_stride_n, mask=mask_k, other=0).to(
+                    tl.float32
+                )
+                b_vj = tl.load(p_v + j * v_stride_n, mask=mask_v, other=0).to(
+                    tl.float32
+                )
+                b_bj = tl.load(p_b + j * b_stride_n).to(tl.float32)
+                b_beta = 1.0 / (1.0 + tl.exp(-b_bj))
+                if USE_QK_L2NORM_IN_KERNEL:
+                    b_kj = b_kj / (tl.sqrt(tl.sum(b_kj * b_kj) + 1e-6))
+                b_vj -= tl.sum(b_h * b_kj[:, None], 0)
+                b_vj *= b_beta
+                b_h += b_kj[:, None] * b_vj[None, :]
 
         b_o = tl.sum(b_h * b_q[:, None], 0)
         tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=mask_v)
@@ -432,7 +509,7 @@ def _fused_gdn_decode_update_kernel(
         if CACHE_INTERMEDIATE_STATES:
             cache_ptr = (
                 intermediate_states_buffer
-                + (i_n.to(tl.int64) * T + step_idx) * intermediate_row_stride
+                + (i_n * T + step_idx) * intermediate_row_stride
                 + i_hv * V * K
                 + o_v[None, :] * K
                 + o_k[:, None]
@@ -462,12 +539,12 @@ def _fused_gdn_decode_update_kernel(
                     mask=mask_h,
                 )
 
-        p_q += Q_STRIDES[1]
-        p_k += K_STRIDES[1]
-        p_v += V_STRIDES[1]
-        p_b += B_STRIDES[1]
+        p_q += q_stride_t
+        p_k += k_stride_t
+        p_v += v_stride_t
+        p_b += b_stride_t
         p_o += HV * V
-        p_a += A_STRIDES[1]
+        p_a += a_stride_t
 
     if HAS_OUTPUT_STATE_INDICES:
         out_idx = tl.load(output_state_indices + i_n).to(tl.int64)
@@ -504,6 +581,8 @@ def _launch_fused_gdn_decode_update(
     initial_state: torch.Tensor,
     initial_state_indices: torch.Tensor,
     output_state: torch.Tensor | None,
+    num_householder: int,
+    decay_lower_bound: float | None,
     scale: float | None,
     use_qk_l2norm: bool,
     disable_state_update: bool,
@@ -514,16 +593,23 @@ def _launch_fused_gdn_decode_update(
     compile_only: bool,
 ) -> torch.Tensor:
     """Shared launcher for the ``gdn_decode_step`` (T=1) / ``gdn_decode_mtp``
-    (T>1) Triton fallback kernels. q/k: [B, T, H, K]; v: [B, T, HV, V]; a/b:
-    [B, T, HV]; initial_state is the K-last [pool_size, HV, V, K] SSM state
-    pool (the shared runtime contract -- see module docstring); output_state
-    is the K-last pool the output-state indices address (None: initial_state).
-    ``compile_only`` prepares the specialization without launching it.
+    (T>1) Triton fallback kernels. q: [B, T, H, K]; k: [B, T, H, (n,) K];
+    v: [B, T, HV, (n,) V]; a: [B, T, HV]; b: [B, T, HV (, n)]; initial_state
+    is the K-last [pool_size, HV, V, K] SSM state pool (the shared runtime
+    contract -- see module docstring); output_state is the K-last pool the
+    output-state indices address (None: initial_state). ``compile_only``
+    prepares the specialization without launching it.
     """
     enable_pdl = pdl_enabled()
+    if k.ndim == 4:
+        k = k.unsqueeze(3)
+    if v.ndim == 4:
+        v = v.unsqueeze(3)
+    if b.ndim == 3:
+        b = b.unsqueeze(3)
     B, T, H, K = q.shape
     HV = v.shape[2]
-    V = v.shape[3]
+    V = v.shape[4]
     if scale is None:
         scale = K**-0.5
     for state in (initial_state, output_state):
@@ -553,6 +639,9 @@ def _launch_fused_gdn_decode_update(
         dt_bias=dt_bias,
         softplus_beta=1.0,
         softplus_threshold=20.0,
+        decay_lower_bound=(
+            0.0 if decay_lower_bound is None else float(decay_lower_bound)
+        ),
         q=q,
         k=k,
         v=v,
@@ -572,12 +661,35 @@ def _launch_fused_gdn_decode_update(
         tree_ancestors=tree_ancestors,
         scale=scale,
         T=T,
+        q_stride_b=q.stride(0),
+        q_stride_t=q.stride(1),
+        q_stride_h=q.stride(2),
+        k_stride_b=k.stride(0),
+        k_stride_t=k.stride(1),
+        k_stride_h=k.stride(2),
+        k_stride_n=k.stride(3),
+        v_stride_b=v.stride(0),
+        v_stride_t=v.stride(1),
+        v_stride_h=v.stride(2),
+        v_stride_n=v.stride(3),
+        a_stride_b=a.stride(0),
+        a_stride_t=a.stride(1),
+        a_stride_h=a.stride(2),
+        b_stride_b=b.stride(0),
+        b_stride_t=b.stride(1),
+        b_stride_h=b.stride(2),
+        b_stride_n=b.stride(3),
+        q_stride_d=q.stride(3),
+        k_stride_d=k.stride(4),
+        v_stride_d=v.stride(4),
         H=H,
         HV=HV,
         K=K,
         V=V,
         BK=BK,
         BV=BV,
+        NUM_HOUSEHOLDER=num_householder,
+        HAS_DECAY_LOWER_BOUND=decay_lower_bound is not None,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm,
         DISABLE_STATE_UPDATE=disable_state_update,
         CACHE_INTERMEDIATE_STATES=intermediate_states_buffer is not None,
@@ -585,11 +697,6 @@ def _launch_fused_gdn_decode_update(
         HAS_PER_TOKEN_OUTPUT_STATE_INDICES=(per_token_output_state_indices is not None),
         HAS_TREE=tree_ancestors is not None,
         T_BLOCK=1 if tree_ancestors is None else triton.next_power_of_2(T),
-        Q_STRIDES=q.stride(),
-        K_STRIDES=k.stride(),
-        V_STRIDES=v.stride(),
-        A_STRIDES=a.stride(),
-        B_STRIDES=b.stride(),
         num_warps=1,
         num_stages=3,
         ENABLE_PDL=enable_pdl,
@@ -616,6 +723,7 @@ def _launch_fused_gdn_decode_update(
         "strided_qkv": frozenset({False, True}),
         "strided_state": frozenset({False, True}),
         "padding_safe": frozenset({False, True}),
+        "decay_lower_bound": frozenset({False, True}),
     },
 )
 def triton_gdn_decode_step(
@@ -629,14 +737,16 @@ def triton_gdn_decode_step(
     b: torch.Tensor,
     initial_state: torch.Tensor,
     initial_state_indices: torch.Tensor,
+    num_householder: int,
+    decay_lower_bound: float | None,
     scale: float | None = None,
     output_state_indices: torch.Tensor | None = None,
     use_qk_l2norm: bool = True,
 ) -> torch.Tensor:
-    """Portable Triton fallback for ``gdn_decode_step`` (see
-    ``flashinfer/gated_delta_rule.py`` for the shared contract). State is
-    always updated: to ``output_state_indices`` when given, else back to
-    ``initial_state_indices`` in place.
+    """Portable Triton implementation for ``gdn_decode_step`` (GDN and GDP).
+
+    State is always updated: to ``output_state_indices`` when given, else back
+    to ``initial_state_indices`` in place.
     """
     return _launch_fused_gdn_decode_update(
         q,
@@ -649,6 +759,8 @@ def triton_gdn_decode_step(
         initial_state=initial_state,
         initial_state_indices=initial_state_indices,
         output_state=None,
+        num_householder=num_householder,
+        decay_lower_bound=decay_lower_bound,
         scale=scale,
         use_qk_l2norm=use_qk_l2norm,
         disable_state_update=False,
@@ -666,6 +778,7 @@ def triton_gdn_decode_step(
         "h0_row_stride",
         "record_slot_stride",
         "record_slot_count",
+        "decay_lower_bound",
     ],
     do_not_specialize_on_alignment=["a", "b"],
 )
@@ -675,6 +788,7 @@ def _gdn_tree_verify_chunked_kernel(
     dt_bias,
     softplus_beta,
     softplus_threshold,
+    decay_lower_bound,
     q,
     k,
     v,
@@ -702,6 +816,7 @@ def _gdn_tree_verify_chunked_kernel(
     T_BLOCK: tl.constexpr,
     HAS_REPLAY: tl.constexpr,
     HAS_RETAINED: tl.constexpr,
+    HAS_DECAY_LOWER_BOUND: tl.constexpr,
     LOG2_T_BLOCK: tl.constexpr,
     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
@@ -893,7 +1008,8 @@ def _gdn_tree_verify_chunked_kernel(
         x,
     )
     # A finite floor keeps an infinite gate's zero decay out of 0 * inf below.
-    b_g = tl.maximum(-b_A * softplus_x, -1e30)
+    gate_floor = decay_lower_bound if HAS_DECAY_LOWER_BOUND else -1e30
+    b_g = tl.maximum(-b_A * softplus_x, gate_floor)
     b_beta = 1.0 / (1.0 + tl.exp(-b_b))
 
     if HAS_RETAINED:
@@ -961,6 +1077,7 @@ def _launch_gdn_tree_verify_chunked(
     b: torch.Tensor,
     initial_state: torch.Tensor,
     initial_state_indices: torch.Tensor,
+    decay_lower_bound: float | None,
     scale: float | None,
     use_qk_l2norm: bool,
     tree_ancestors: torch.Tensor | None,
@@ -969,6 +1086,12 @@ def _launch_gdn_tree_verify_chunked(
     compile_only: bool,
 ) -> torch.Tensor:
     enable_pdl = pdl_enabled()
+    if k.ndim == 5:
+        k = k.squeeze(3)
+    if v.ndim == 5:
+        v = v.squeeze(3)
+    if b.ndim == 4:
+        b = b.squeeze(3)
     B, T, H, K = q.shape
     HV, V = v.shape[2], v.shape[3]
     if scale is None:
@@ -1022,6 +1145,9 @@ def _launch_gdn_tree_verify_chunked(
         dt_bias=dt_bias,
         softplus_beta=1.0,
         softplus_threshold=20.0,
+        decay_lower_bound=(
+            0.0 if decay_lower_bound is None else float(decay_lower_bound)
+        ),
         q=q,
         k=k,
         v=v,
@@ -1050,6 +1176,7 @@ def _launch_gdn_tree_verify_chunked(
         T_BLOCK=T_BLOCK,
         HAS_REPLAY=replay_payload is not None,
         HAS_RETAINED=retained is not None,
+        HAS_DECAY_LOWER_BOUND=decay_lower_bound is not None,
         LOG2_T_BLOCK=T_BLOCK.bit_length() - 1,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm,
         # Three TF32 products per FP32 one keep FP32 accuracy on tensor cores.
@@ -1106,6 +1233,7 @@ def _launch_gdn_tree_verify_chunked(
         "separate_output_state": frozenset({False, True}),
         "strided_qkv": frozenset({False, True}),
         "strided_state": frozenset({False, True}),
+        "decay_lower_bound": frozenset({False, True}),
     },
 )
 def triton_gdn_decode_mtp(
@@ -1119,6 +1247,8 @@ def triton_gdn_decode_mtp(
     b: torch.Tensor,
     initial_state: torch.Tensor,
     initial_state_indices: torch.Tensor,
+    num_householder: int,
+    decay_lower_bound: float | None,
     scale: float | None = None,
     disable_state_update: bool = True,
     use_qk_l2norm: bool = True,
@@ -1128,15 +1258,18 @@ def triton_gdn_decode_mtp(
     tree_ancestors: torch.Tensor | None,
     replay_payload: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Portable Triton fallback for ``gdn_decode_mtp`` (see
-    ``flashinfer/gated_delta_rule.py`` for the shared contract). Supports both
-    batch-scoped intermediate-state caching and direct per-token pool scatter
-    through ``output_state_indices``, and draft trees: ReplaySSM trees given no
-    ``intermediate_states_buffer`` in the chunked form, which also fills
-    ``replay_payload``, the others step by step.
+    """Portable Triton implementation for ``gdn_decode_mtp`` (GDN and GDP).
+
+    Supports both batch-scoped intermediate-state caching and direct per-token
+    pool scatter through ``output_state_indices``, and draft trees: for
+    ``num_householder == 1``, ReplaySSM trees given no
+    ``intermediate_states_buffer`` run in the chunked form (which also fills
+    ``replay_payload``), while all other cases (including ``num_householder >
+    1``) run step by step with state in registers.
     """
     if (
-        tree_ancestors is None
+        num_householder == 1
+        and tree_ancestors is None
         and disable_state_update
         and intermediate_states_buffer is None
         and output_state_indices is None
@@ -1166,6 +1299,7 @@ def triton_gdn_decode_mtp(
                 b=b,
                 initial_state=initial_state,
                 initial_state_indices=initial_state_indices,
+                decay_lower_bound=decay_lower_bound,
                 scale=scale,
                 use_qk_l2norm=use_qk_l2norm,
                 # Compile-only warmup needs the mask's pointer type, not its data.
@@ -1188,6 +1322,8 @@ def triton_gdn_decode_mtp(
                     initial_state=initial_state,
                     initial_state_indices=initial_state_indices,
                     output_state=None,
+                    num_householder=num_householder,
+                    decay_lower_bound=decay_lower_bound,
                     scale=scale,
                     use_qk_l2norm=use_qk_l2norm,
                     disable_state_update=True,
@@ -1199,7 +1335,8 @@ def triton_gdn_decode_mtp(
                 )
             tree_ancestors = _chain_ancestors(q)
     if (
-        tree_ancestors is not None
+        num_householder == 1
+        and tree_ancestors is not None
         and output_state_indices is None
         and intermediate_states_buffer is None
     ):
@@ -1213,6 +1350,7 @@ def triton_gdn_decode_mtp(
             b=b,
             initial_state=initial_state,
             initial_state_indices=initial_state_indices,
+            decay_lower_bound=decay_lower_bound,
             scale=scale,
             use_qk_l2norm=use_qk_l2norm,
             tree_ancestors=tree_ancestors,
@@ -1233,6 +1371,8 @@ def triton_gdn_decode_mtp(
         initial_state=initial_state,
         initial_state_indices=initial_state_indices,
         output_state=output_state,
+        num_householder=num_householder,
+        decay_lower_bound=decay_lower_bound,
         scale=scale,
         use_qk_l2norm=use_qk_l2norm,
         disable_state_update=disable_state_update,
@@ -1281,7 +1421,12 @@ def triton_gdn_decode_mtp_retained(
     if (
         platform.is_nvidia
         and platform.arch_version >= ArchVersion(10, 0)
-        and gdn_chain_verify_supported(q.shape[-1], v.shape[-1], initial_state.dtype)
+        and (
+            gdn_chain_verify_supported(q.shape[-1], v.shape[-1], initial_state.dtype)
+            or supports_fp32_retained_chain(
+                q.shape[-1], v.shape[-1], q.shape[1], initial_state.dtype
+            )
+        )
         and _chain_rows_dense(q, k, v, a, b)
     ):
         return launch_gdn_chain_verify(
@@ -1308,6 +1453,7 @@ def triton_gdn_decode_mtp_retained(
         b=b,
         initial_state=initial_state,
         initial_state_indices=initial_state_indices,
+        decay_lower_bound=None,
         scale=scale,
         use_qk_l2norm=use_qk_l2norm,
         tree_ancestors=None,
@@ -1334,6 +1480,8 @@ def triton_gdn_decode_mtp_retained(
     traits={
         "chunked_chain": frozenset({True}),
         "verify_tokens": frozenset(range(2, 17)),
+        "num_householder": frozenset({1}),
+        "decay_lower_bound": frozenset({False}),
         "output_only": frozenset({True}),
         "tree": frozenset({False}),
         "replay_payload": frozenset({False}),
@@ -1353,6 +1501,8 @@ def triton_gdn_decode_mtp_chain(
     b: torch.Tensor,
     initial_state: torch.Tensor,
     initial_state_indices: torch.Tensor,
+    num_householder: int,
+    decay_lower_bound: float | None,
     scale: float | None,
     disable_state_update: bool,
     use_qk_l2norm: bool,
@@ -1369,6 +1519,17 @@ def triton_gdn_decode_mtp_chain(
     replay-payload destination must be absent. Returns ``[B, T, HV, V]`` in
     the query dtype without writing the committed state.
     """
+    if num_householder != 1 or decay_lower_bound is not None:
+        raise ValueError(
+            "the chunked chain kernel requires num_householder=1 and "
+            f"decay_lower_bound=None, got {num_householder=}, {decay_lower_bound=}"
+        )
+    if k.ndim == 5:
+        k = k.squeeze(3)
+    if v.ndim == 5:
+        v = v.squeeze(3)
+    if b.ndim == 4:
+        b = b.squeeze(3)
     if not disable_state_update or any(
         x is not None
         for x in (
@@ -1407,7 +1568,11 @@ def triton_gdn_decode_mtp_chain(
         ("q", "k", "v"), "dense", {torch.float16, torch.bfloat16}
     ),
     priority=Priority.PORTABLE,
-    traits={"strided_state": frozenset({False, True})},
+    traits={
+        "strided_state": frozenset({False, True}),
+        "num_householder": frozenset({1}),
+        "decay_lower_bound": frozenset({False}),
+    },
 )
 def triton_gdn_chain_verify(
     q: torch.Tensor,
@@ -1420,10 +1585,23 @@ def triton_gdn_chain_verify(
     b: torch.Tensor,
     initial_state: torch.Tensor,
     initial_state_indices: torch.Tensor,
+    num_householder: int,
+    decay_lower_bound: float | None,
     scale: float | None,
     use_qk_l2norm: bool,
 ) -> torch.Tensor:
     """Read-only chain verify in the chunked form (see ``gdn_chain_verify``)."""
+    if num_householder != 1 or decay_lower_bound is not None:
+        raise ValueError(
+            "triton_gdn_chain_verify requires num_householder=1 and "
+            f"decay_lower_bound=None, got {num_householder=}, {decay_lower_bound=}"
+        )
+    if k.ndim == 5:
+        k = k.squeeze(3)
+    if v.ndim == 5:
+        v = v.squeeze(3)
+    if b.ndim == 4:
+        b = b.squeeze(3)
     return launch_gdn_chain_verify(
         q,
         k,
@@ -1457,13 +1635,13 @@ def _gdn_selected_requests(mask, selected, B, BLOCK: tl.constexpr):
     tl.store(selected + B, count)
 
 
-def _retained_fold_tiles(geometry, state_dtype, capacity):
+def _retained_fold_tiles(geometry, state_dtype, capacity, *, fp32_tile_limit):
     platform = current_platform()
     heads, value_heads, key_dim, value_dim = geometry
     use_bf16_dot = platform.is_nvidia and state_dtype != torch.float32
     single_history_tile = capacity <= GDN_HISTORY_TILE.value
     wide_values = use_bf16_dot and single_history_tile
-    key_tile_limit = 64 if use_bf16_dot else 32
+    key_tile_limit = 64 if use_bf16_dot else fp32_tile_limit
     value_tile_limit = 128 if wide_values else key_tile_limit
     bk = max(16, min(triton.next_power_of_2(key_dim), key_tile_limit))
     bv = max(16, min(triton.next_power_of_2(value_dim), value_tile_limit))
@@ -1521,7 +1699,7 @@ def triton_gdn_retained_commit(
             request_mask, request_workspace, batch, BLOCK=128, num_warps=4
         )
     tiles, cta_budget, config = _retained_fold_tiles(
-        geometry, state_dtype, records.shape[2]
+        geometry, state_dtype, records.shape[2], fp32_tile_limit=32
     )
     enable_pdl = pdl_enabled()
     ctas_per_layer = min(batch * tiles, triton.cdiv(cta_budget, layers))
@@ -1597,6 +1775,22 @@ def triton_gdn_retained_conv_update(
     )
 
 
+def _retained_round_launch(geometry, state_dtype, capacity, layers, batch):
+    platform = current_platform()
+    split_first = platform.is_cdna4
+    tiles, budget, config = _retained_fold_tiles(
+        geometry, state_dtype, capacity, fp32_tile_limit=64 if split_first else 32
+    )
+    splits = triton.cdiv(budget, layers * batch)
+    if split_first:
+        # A single request can overflow or end in an otherwise idle batch.
+        # Keep adjacent splits of each page busy even if its neighbors skip I/O.
+        splits = max(splits, triton.cdiv(platform.sm_count, layers))
+    splits = min(tiles, splits)
+    grid = (splits, layers, batch) if split_first else (batch, layers, splits)
+    return grid, dict(config, SPLIT_FIRST=split_first)
+
+
 @register_kernel(
     "attention",
     "gdn_retained_round",
@@ -1637,9 +1831,10 @@ def triton_gdn_retained_round(
     if batch == 0:
         return
     layers, slot_count, capacity, _ = records.shape
-    tiles, budget, config = _retained_fold_tiles(geometry, state_dtype, capacity)
-    splits = min(tiles, triton.cdiv(budget, layers * batch))
-    gdn_retained_round_kernel[(batch, layers, splits)](
+    grid, config = _retained_round_launch(
+        geometry, state_dtype, capacity, layers, batch
+    )
+    gdn_retained_round_kernel[grid](
         records,
         ring,
         slot_state,
@@ -1710,7 +1905,9 @@ def triton_gdn_retained_prefill(
     if batch == 0:
         return
     slot_count, capacity, _ = records.shape
-    tiles, budget, config = _retained_fold_tiles(geometry, initial.dtype, capacity)
+    tiles, budget, config = _retained_fold_tiles(
+        geometry, initial.dtype, capacity, fp32_tile_limit=32
+    )
     splits = min(tiles, triton.cdiv(budget, batch))
     gdn_retained_prefill_kernel[(batch, splits)](
         records,
@@ -1795,7 +1992,15 @@ def triton_gdn_retained_conv_writeback(
     )
 
 
-@gluon.jit(do_not_specialize=["B", "T", "PAYLOAD_LAYER_STRIDE", "L"])
+@gluon.jit(
+    do_not_specialize=[
+        "B",
+        "T",
+        "PAYLOAD_LAYER_STRIDE",
+        "L",
+        "decay_lower_bound",
+    ]
+)
 def _gdn_replay_commit_kernel(
     payload,
     parameters,
@@ -1805,6 +2010,7 @@ def _gdn_replay_commit_kernel(
     write_indices,
     accepted_length,
     selected_requests,
+    decay_lower_bound,
     B,
     T,
     PAYLOAD_LAYER_STRIDE,
@@ -1821,6 +2027,9 @@ def _gdn_replay_commit_kernel(
     THREADS_V: gl.constexpr,
     SPT_K: gl.constexpr,
     TOKENS_PER_CHUNK: gl.constexpr,
+    NUM_HOUSEHOLDER: gl.constexpr,
+    N_POW2: gl.constexpr,
+    HAS_DECAY_LOWER_BOUND: gl.constexpr,
 ):
     """Recompute accepted GDN states with one Triton program per state tile."""
     if ENABLE_PDL:
@@ -1857,9 +2066,11 @@ def _gdn_replay_commit_kernel(
         mask_v = o_v < V
         mask_h = mask_k[:, None] & mask_v[None, :]
 
-        key_width: gl.constexpr = H * K
-        value_width: gl.constexpr = HV * V
-        payload_width: gl.constexpr = key_width + value_width + 2 * HV
+        key_width: gl.constexpr = H * NUM_HOUSEHOLDER * K
+        value_width: gl.constexpr = HV * NUM_HOUSEHOLDER * V
+        payload_width: gl.constexpr = (
+            key_width + value_width + HV * (1 + NUM_HOUSEHOLDER)
+        )
         layer_base = i_l.to(gl.int64) * PAYLOAD_LAYER_STRIDE
         request_base = layer_base + i_n.to(gl.int64) * T * payload_width
 
@@ -1959,77 +2170,153 @@ def _gdn_replay_commit_kernel(
             [1, 2], [4, WARP_SIZE // 4], [1, gl.num_warps()], [1, 0]
         )
         shared_layout: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
-        shared_k = gl.allocate_shared_memory(
-            gl.float32, [TOKENS_PER_CHUNK, BK], shared_layout
-        )
-        shared_v = gl.allocate_shared_memory(
-            gl.float32, [TOKENS_PER_CHUNK, BV], shared_layout
-        )
+        if NUM_HOUSEHOLDER == 1:
+            shared_k = gl.allocate_shared_memory(
+                gl.float32, [TOKENS_PER_CHUNK, BK], shared_layout
+            )
+            shared_v = gl.allocate_shared_memory(
+                gl.float32, [TOKENS_PER_CHUNK, BV], shared_layout
+            )
+        else:
+            shared_k = gl.allocate_shared_memory(
+                gl.float32, [N_POW2, TOKENS_PER_CHUNK, BK], shared_layout
+            )
+            shared_v = gl.allocate_shared_memory(
+                gl.float32, [N_POW2, TOKENS_PER_CHUNK, BV], shared_layout
+            )
         key_nodes = gl.arange(0, TOKENS_PER_CHUNK, layout=gl.SliceLayout(1, key_layout))
         keys = gl.arange(0, BK, layout=gl.SliceLayout(0, key_layout))
         value_nodes = gl.arange(
             0, TOKENS_PER_CHUNK, layout=gl.SliceLayout(1, value_layout)
         )
         values = i_v * BV + gl.arange(0, BV, layout=gl.SliceLayout(0, value_layout))
+        gate_layout: gl.constexpr = gl.BlockedLayout(
+            [1], [WARP_SIZE], [gl.num_warps()], [0]
+        )
         for start in range(0, steps, TOKENS_PER_CHUNK):
             key_tokens = start + key_nodes
             key_rows = payload + request_base + key_tokens.to(gl.int64) * payload_width
-            keys_raw = gl.load(
-                key_rows[:, None] + i_h * K + keys[None, :],
-                mask=(key_tokens < steps)[:, None] & (keys < K)[None, :],
-                other=0,
-            ).to(gl.float32)
-            keys_normalized = (
-                keys_raw / gl.sqrt(gl.sum(keys_raw * keys_raw, 1) + 1e-6)[:, None]
-            )
-            shared_k.store(keys_normalized)
             value_tokens = start + value_nodes
             value_rows = (
                 payload + request_base + value_tokens.to(gl.int64) * payload_width
             )
-            values_raw = gl.load(
-                value_rows[:, None] + key_width + i_hv * V + values[None, :],
-                mask=(value_tokens < steps)[:, None] & (values < V)[None, :],
-                other=0,
-            ).to(gl.float32)
-            shared_v.store(values_raw)
             raw_a = gl.load(
                 key_rows + key_width + value_width + i_hv,
                 mask=key_tokens < steps,
                 other=0,
             ).to(gl.float32)
-            raw_b = gl.load(
-                key_rows + key_width + value_width + HV + i_hv,
-                mask=key_tokens < steps,
-                other=0,
-            ).to(gl.float32)
             x = raw_a + b_dt_bias
             softplus = gl.where(x <= 20.0, gl.log(1.0 + gl.exp(x)), x)
-            decay = gl.exp(b_A * softplus)
-            beta = 1.0 / (1.0 + gl.exp(-raw_b))
-            gate_layout: gl.constexpr = gl.BlockedLayout(
-                [1], [WARP_SIZE], [gl.num_warps()], [0]
-            )
-            decay = gl.convert_layout(decay, gate_layout)
-            beta = gl.convert_layout(beta, gate_layout)
-            gl.barrier()
-            for step in gl.static_range(0, TOKENS_PER_CHUNK):
-                if start + step < steps:
-                    index = gl.full([1], step, gl.int32, layout=gate_layout)
-                    b_decay = gl.sum(gl.gather(decay, index, 0), 0)
-                    b_beta = gl.sum(gl.gather(beta, index, 0), 0)
-                    b_k = gl.convert_layout(
-                        gl.reshape(shared_k.slice(step, 1).load(key_read_layout), [BK]),
-                        gl.SliceLayout(1, layout),
+            log_decay = b_A * softplus
+            if HAS_DECAY_LOWER_BOUND:
+                log_decay = gl.maximum(log_decay, decay_lower_bound)
+            decay = gl.convert_layout(gl.exp(log_decay), gate_layout)
+            if NUM_HOUSEHOLDER == 1:
+                keys_raw = gl.load(
+                    key_rows[:, None] + i_h * K + keys[None, :],
+                    mask=(key_tokens < steps)[:, None] & (keys < K)[None, :],
+                    other=0,
+                ).to(gl.float32)
+                keys_normalized = (
+                    keys_raw / gl.sqrt(gl.sum(keys_raw * keys_raw, 1) + 1e-6)[:, None]
+                )
+                shared_k.store(keys_normalized)
+                values_raw = gl.load(
+                    value_rows[:, None] + key_width + i_hv * V + values[None, :],
+                    mask=(value_tokens < steps)[:, None] & (values < V)[None, :],
+                    other=0,
+                ).to(gl.float32)
+                shared_v.store(values_raw)
+                raw_b = gl.load(
+                    key_rows + key_width + value_width + HV + i_hv,
+                    mask=key_tokens < steps,
+                    other=0,
+                ).to(gl.float32)
+                beta = gl.convert_layout(1.0 / (1.0 + gl.exp(-raw_b)), gate_layout)
+                gl.barrier()
+                for step in gl.static_range(0, TOKENS_PER_CHUNK):
+                    if start + step < steps:
+                        index = gl.full([1], step, gl.int32, layout=gate_layout)
+                        b_decay = gl.sum(gl.gather(decay, index, 0), 0)
+                        b_beta = gl.sum(gl.gather(beta, index, 0), 0)
+                        b_k = gl.convert_layout(
+                            gl.reshape(
+                                shared_k.slice(step, 1).load(key_read_layout), [BK]
+                            ),
+                            gl.SliceLayout(1, layout),
+                        )
+                        b_v = gl.convert_layout(
+                            gl.reshape(shared_v.slice(step, 1).load(layout), [BV]),
+                            gl.SliceLayout(0, layout),
+                        )
+                        next_h = b_h * b_decay
+                        delta = b_v - gl.sum(next_h * b_k[:, None], 0)
+                        next_h += b_k[:, None] * (delta * b_beta)[None, :]
+                        b_h = next_h
+            else:
+                betas = ()
+                for j in gl.static_range(NUM_HOUSEHOLDER):
+                    keys_raw = gl.load(
+                        key_rows[:, None]
+                        + (i_h * NUM_HOUSEHOLDER + j) * K
+                        + keys[None, :],
+                        mask=(key_tokens < steps)[:, None] & (keys < K)[None, :],
+                        other=0,
+                    ).to(gl.float32)
+                    keys_normalized = (
+                        keys_raw
+                        / gl.sqrt(gl.sum(keys_raw * keys_raw, 1) + 1e-6)[:, None]
                     )
-                    b_v = gl.convert_layout(
-                        gl.reshape(shared_v.slice(step, 1).load(layout), [BV]),
-                        gl.SliceLayout(0, layout),
+                    shared_k.index(j).store(keys_normalized)
+                    values_raw = gl.load(
+                        value_rows[:, None]
+                        + key_width
+                        + (i_hv * NUM_HOUSEHOLDER + j) * V
+                        + values[None, :],
+                        mask=(value_tokens < steps)[:, None] & (values < V)[None, :],
+                        other=0,
+                    ).to(gl.float32)
+                    shared_v.index(j).store(values_raw)
+                    raw_b = gl.load(
+                        key_rows
+                        + key_width
+                        + value_width
+                        + HV
+                        + i_hv * NUM_HOUSEHOLDER
+                        + j,
+                        mask=key_tokens < steps,
+                        other=0,
+                    ).to(gl.float32)
+                    beta_j = gl.convert_layout(
+                        1.0 / (1.0 + gl.exp(-raw_b)), gate_layout
                     )
-                    next_h = b_h * b_decay
-                    delta = b_v - gl.sum(next_h * b_k[:, None], 0)
-                    next_h += b_k[:, None] * (delta * b_beta)[None, :]
-                    b_h = next_h
+                    betas = betas + (beta_j,)
+                gl.barrier()
+                for step in gl.static_range(0, TOKENS_PER_CHUNK):
+                    if start + step < steps:
+                        index = gl.full([1], step, gl.int32, layout=gate_layout)
+                        b_decay = gl.sum(gl.gather(decay, index, 0), 0)
+                        next_h = b_h * b_decay
+                        for j in gl.static_range(NUM_HOUSEHOLDER):
+                            b_beta = gl.sum(gl.gather(betas[j], index, 0), 0)
+                            b_k = gl.convert_layout(
+                                gl.reshape(
+                                    shared_k.index(j)
+                                    .slice(step, 1)
+                                    .load(key_read_layout),
+                                    [BK],
+                                ),
+                                gl.SliceLayout(1, layout),
+                            )
+                            b_v = gl.convert_layout(
+                                gl.reshape(
+                                    shared_v.index(j).slice(step, 1).load(layout), [BV]
+                                ),
+                                gl.SliceLayout(0, layout),
+                            )
+                            delta = b_v - gl.sum(next_h * b_k[:, None], 0)
+                            next_h += b_k[:, None] * (delta * b_beta)[None, :]
+                        b_h = next_h
             # Finish every consumer before overwriting the next shared chunk.
             gl.barrier()
 
@@ -2382,7 +2669,10 @@ def _ring_replay_supported(
         ("q", "k", "v"), "dense", {torch.float16, torch.bfloat16}
     ),
     priority=Priority.PORTABLE,
-    traits={"flat_state": frozenset({True})},
+    traits={
+        "flat_state": frozenset({True}),
+        "decay_lower_bound": frozenset({False, True}),
+    },
 )
 def triton_gdn_replay_commit(
     payload: torch.Tensor,
@@ -2403,6 +2693,8 @@ def triton_gdn_replay_commit(
     head_v_dim: int,
     state_dtype: torch.dtype,
     rows_aligned: bool,
+    num_householder: int,
+    decay_lower_bound: float | None,
 ) -> None:
     """Replay all GDN layers and write their final accepted states.
 
@@ -2451,14 +2743,19 @@ def triton_gdn_replay_commit(
             BLOCK=128,
             num_warps=4,
         )
-    if rows_aligned and _ring_replay_supported(
-        payload,
-        draft_token_num,
-        num_k_heads,
-        num_v_heads,
-        head_k_dim,
-        head_v_dim,
-        state_dtype,
+    if (
+        num_householder == 1
+        and decay_lower_bound is None
+        and rows_aligned
+        and _ring_replay_supported(
+            payload,
+            draft_token_num,
+            num_k_heads,
+            num_v_heads,
+            head_k_dim,
+            head_v_dim,
+            state_dtype,
+        )
     ):
         group_tiles = (num_v_heads // num_k_heads) * (head_v_dim // 64)
         _gdn_replay_commit_ring_kernel[
@@ -2542,6 +2839,9 @@ def triton_gdn_replay_commit(
         write_indices=write_indices,
         accepted_length=accepted_length,
         selected_requests=selected_requests,
+        decay_lower_bound=(
+            0.0 if decay_lower_bound is None else float(decay_lower_bound)
+        ),
         B=batch_size,
         T=draft_token_num,
         PAYLOAD_LAYER_STRIDE=payload.stride(0),
@@ -2556,7 +2856,10 @@ def triton_gdn_replay_commit(
         num_warps=4,
         num_stages=3,
         ENABLE_PDL=enable_pdl,
-        TOKENS_PER_CHUNK=8,
+        TOKENS_PER_CHUNK=8 if num_householder == 1 else 4,
+        NUM_HOUSEHOLDER=num_householder,
+        N_POW2=triton.next_power_of_2(num_householder),
+        HAS_DECAY_LOWER_BOUND=decay_lower_bound is not None,
         WARP_SIZE=triton.runtime.driver.active.get_current_target().warp_size,
         THREADS_V=4,
         SPT_K=(

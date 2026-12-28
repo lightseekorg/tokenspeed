@@ -193,6 +193,8 @@ def test_named_decode_solution_rejects_unsupported_state():
             initial_state_indices=rows,
             output_state_indices=rows,
             solution="flashinfer_rubin",
+            num_householder=1,
+            decay_lower_bound=None,
         )
 
 
@@ -219,6 +221,8 @@ def test_decode_numerics_and_split_pages(batch, heads, value_heads, pdl):
         initial_state=pool,
         initial_state_indices=read,
         output_state_indices=write,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     torch.testing.assert_close(out[valid].double(), reference, atol=0.002, rtol=0.02)
     torch.testing.assert_close(
@@ -244,6 +248,8 @@ def test_decode_graph_refresh_and_padding(pdl):
             initial_state_indices=read,
             output_state_indices=write,
             solution="flashinfer_rubin",
+            num_householder=1,
+            decay_lower_bound=None,
         )
 
     call()
@@ -290,6 +296,8 @@ def test_bf16_verify_auto_keeps_null_state(pdl):
         disable_state_update=False,
         tree_ancestors=None,
         pending_replay=None,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     assert torch.isfinite(out[[0, 2]]).all()
     untouched = [i for i in range(pool.shape[0]) if i not in (1, 3)]
@@ -332,6 +340,8 @@ def test_prefill_varlen_checkpoints_and_graph(pdl):
             output_h=False,
             state_checkpoints=spec,
             solution="flashinfer",
+            num_householder=1,
+            decay_lower_bound=None,
         )
 
     call()

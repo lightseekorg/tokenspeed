@@ -732,9 +732,10 @@ class AscendDSAKernels:
         All-empty rows use finite equal merge weights and return zero; other
         rows retain their LSE weights. Return BF16 output with shape [N,D].
         """
-        from tokenspeed_kernel_npu.ops.mla_dcp import merge_dcp_partials
+        # DSA only needs the tensor merge, independent of packed MLA graph handlers.
+        from tokenspeed_kernel_npu.ops.dcp_tensors import merge_normalized_partials
 
-        return merge_dcp_partials(output, lse)
+        return merge_normalized_partials(output, lse)
 
     def merge_topk_fused(self, indices, values, *, group, rank_size):
         return torch.ops.custom.npu_dcp_merge_topk(

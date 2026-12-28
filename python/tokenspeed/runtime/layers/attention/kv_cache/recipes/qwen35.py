@@ -56,6 +56,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
 from tokenspeed.runtime.utils.env import envs
 from tokenspeed.runtime.utils.server_args import (
     DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY,
+    FLASHINFER_GDN_VERIFY_BACKENDS,
     validate_linear_attn_history_capacity,
 )
 
@@ -119,9 +120,10 @@ class QwenGDNRecipe(CacheRecipe):
         When ``configured`` is ``None``, automatically selects
         ``DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY`` (16) on supported CUDA
         ReplaySSM chain-verify configurations whose verify width is above 1
-        and fits in the default capacity; returns ``None`` for unsupported
-        recipes, non-CUDA devices, disabled ReplaySSM, single-round deferred
-        mode (``--enable-deferred-gdn-state``), prefill-only disaggregation,
+        and fits in the default capacity; returns ``None`` for adaptive
+        verification, unsupported recipes, non-CUDA devices, disabled
+        ReplaySSM, single-round deferred mode
+        (``--enable-deferred-gdn-state``), prefill-only disaggregation,
         verify width 1 (ordinary decode or MTP with
         ``--speculative-num-steps 0``, where no candidates are replayed),
         verify widths wider than the default, or unsupported kernel/runtime
@@ -159,6 +161,7 @@ class QwenGDNRecipe(CacheRecipe):
         if configured is None and (
             device != "cuda"
             or not args.enable_replay_ssm
+            or args.enable_adaptive_verify
             or args.enable_deferred_gdn_state
             or width > DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY
         ):
@@ -176,11 +179,16 @@ class QwenGDNRecipe(CacheRecipe):
                 gdn_retained_replay_supported,
             )
 
+            linear_attn = self.attn_config.component(LinearAttnConfig)
             state_dtype = {"bfloat16": torch.bfloat16, "float32": torch.float32}[
                 self._state_shapes[3]
             ]
             if gdn_retained_replay_supported(
-                self.attn_config.dtype, state_dtype=state_dtype, verify_width=width
+                self.attn_config.dtype,
+                state_dtype=state_dtype,
+                verify_width=width,
+                num_householder=linear_attn.num_householder,
+                decay_lower_bound=linear_attn.decay_lower_bound,
             ):
                 if configured is None and width == 1:
                     # A verify width of 1 (ordinary decode, or MTP with
@@ -488,13 +496,24 @@ class QwenGDNRecipe(CacheRecipe):
             and torch.device(self.attn_config.device).type == "cuda"
         ):
             return False
+        if self.draft_tree and linear.num_householder > 1:
+            # Only GDN captures tree replay payloads (the chunked tree scan and
+            # the n == 1 split kernel), so a GDP tree stages its states.
+            return False
         return self._replay_commit_supported(self.attn_config.dtype)
 
     def _replay_commit_supported(self, dtype: torch.dtype) -> bool:
         """Whether this family's replay kernel runs here for ``dtype`` payloads."""
         from tokenspeed_kernel.ops.attention.gdn import gdn_replay_commit_supported
 
-        return bool(gdn_replay_commit_supported(dtype))
+        linear_attn = self.attn_config.component(LinearAttnConfig)
+        return bool(
+            gdn_replay_commit_supported(
+                dtype,
+                num_householder=linear_attn.num_householder,
+                decay_lower_bound=linear_attn.decay_lower_bound,
+            )
+        )
 
     @override
     def workspace_bytes(self) -> int:
@@ -564,10 +583,8 @@ class QwenGDNRecipe(CacheRecipe):
             verify_width=self._verify_width,
         )
 
-        if (
-            self.attn_config.component(LinearAttnConfig).gdn_verify_backend
-            == "flashinfer"
-        ):
+        backend = self.attn_config.component(LinearAttnConfig).gdn_verify_backend
+        if backend in FLASHINFER_GDN_VERIFY_BACKENDS:
             from tokenspeed.runtime.layers.attention.backends.state.gdn_fi_history import (
                 fi_history_extra_bytes,
             )
@@ -582,6 +599,7 @@ class QwenGDNRecipe(CacheRecipe):
                 key_dim,
                 value_dim,
                 self._verify_width,
+                paged=backend == "flashinfer_paged",
             )
         return size
 
@@ -590,12 +608,15 @@ class QwenGDNRecipe(CacheRecipe):
 
         Mirrors ``_GDNReplayWorkspace``: one key/value/a/b payload row per
         draft position in the model dtype, plus the per-layer fp32
-        ``A_log``/``dt_bias`` pair.
+        ``A_log``/``dt_bias`` pair. GDP rows hold ``n`` keys, values and betas
+        per token.
         """
         conv_shape, _, ssm_shape, state_dtype = self._state_shapes
         num_v_heads, head_v_dim, head_k_dim = ssm_shape
-        key_width = (conv_shape[0] - num_v_heads * head_v_dim) // 2
-        row_width = key_width + num_v_heads * head_v_dim + 2 * num_v_heads
+        linear_attn = self.attn_config.component(LinearAttnConfig)
+        n = linear_attn.num_householder
+        q_width = (conv_shape[0] - n * num_v_heads * head_v_dim) // (1 + n)
+        row_width = n * q_width + n * num_v_heads * head_v_dim + (1 + n) * num_v_heads
         num_layers = sum(
             layer_type == LINEAR_ATTENTION for layer_type in self.target_layer_types
         )
@@ -619,7 +640,7 @@ class QwenGDNRecipe(CacheRecipe):
                 deferred_gdn_metadata_bytes,
             )
 
-            geometry = (key_width // head_k_dim, num_v_heads, head_k_dim, head_v_dim)
+            geometry = (q_width // head_k_dim, num_v_heads, head_k_dim, head_v_dim)
             dtype = {"bfloat16": torch.bfloat16, "float32": torch.float32}[state_dtype]
             request_slot_count = RequestSlotLayout(
                 self.attn_config.max_resident_requests
@@ -630,7 +651,11 @@ class QwenGDNRecipe(CacheRecipe):
                 request_slot_count=request_slot_count,
             )
             if gdn_pending_replay_supported(
-                self.attn_config.dtype, geometry=geometry, state_dtype=dtype
+                self.attn_config.dtype,
+                geometry=geometry,
+                state_dtype=dtype,
+                num_householder=linear_attn.num_householder,
+                decay_lower_bound=linear_attn.decay_lower_bound,
             ):
                 return 2 * payload + parameters + metadata
         return payload + parameters

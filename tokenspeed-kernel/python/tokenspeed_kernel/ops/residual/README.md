@@ -38,11 +38,12 @@ Shared GPU tests compare the kernels with the CPU equations.
 
 ## Gated residual decode
 
-On SM107, the (4, 2560, 320) geometry selects the fused CuTe mixer
-through 448 token rows. Paired measurements regressed from 449 through
-512 rows with injection, so larger calls retain GEMM/Triton. Other
-geometries retain their limits. Selection uses actual token
-rows, independently of eager/graph execution or injection rows.
+On SM107 the fused CuTe mixer covers up to 448 token rows for
+(4, 2560, 320) and 576 for (4, 2048, 256). Both use split-K 16 at 17–64
+rows and stream larger batches when the token tiles fit one resident
+round. At width 2048, rows 65–96 keep the faster generic 16-row tile.
+Larger calls beyond each limit use GEMM/Triton. Selection uses actual
+token rows, independently of eager/graph execution or injection rows.
 Diagnostic overrides support up to 1,024 rows.
 
 Warmup prepares eligible plans and workspaces on the execution stream
@@ -74,6 +75,15 @@ only for eligible boundaries. Each uses about 4.5 MiB at hidden width 2,048 and
 rank 256 (Qwen4-35B-A3B), or 6.9 MiB at width 2,560 and rank 320.
 The fused reduction changes BF16 rounding and
 can change greedy tokens. Exact-numerics execution retains the standard mixer.
+
+## Portable mHC post and pre-norm (hc=4)
+
+`triton_mhc_post` (`_mhc_post_hc4_triton_kernel`) widens its hidden tile to
+`min(2048, max(256, next_power_of_2(hidden_size)))` with four warps, reducing
+CTA scheduling and repeated `post`/`comb` coefficient loads while preserving
+the exact FP32 FMA accumulation order. Both `_mhc_post_hc4_triton_kernel` and
+`_mhc_pre_layer_norm_hc4_kernel` compute row base offsets in `int64` so token
+batches spanning more than `2**31` elements never wrap.
 
 ## Engram gate
 
@@ -114,3 +124,63 @@ launch is 1.5 us to 1.9 us faster than the two at 8 rows to 64 rows. It is
 0.9 us faster at 128 rows and breaks even at 256 rows. It is 8% to 25% faster
 at 1,024 rows to 4,096 rows. Each call does the work of one finalize launch and
 one combine-norm launch.
+
+## Wide residual
+
+Wide residual ops (`wide_residual_init`, `wide_residual_read`,
+`wide_residual_write`, `wide_residual_write_read`, `wide_residual_readout`)
+maintain `num_streams` parallel residual streams packed along the last axis as
+`[..., num_streams * hidden_size]` (typically BF16 streams with FP32 internal
+math).
+
+- `wide_residual_init` repeats `[..., hidden_size]` token embeddings across all
+  `num_streams` streams.
+- `wide_residual_write` updates each stream in FP32 with
+  `(1 - max_forget * sigmoid(-retention_logit_s)) * X_s + 2 * sigmoid(write_logit_s) * U`,
+  optionally adding `extra_update` to `U` in FP32 (for shortcut-MoE
+  routed + shared outputs), and rounds back to `streams.dtype`.
+- `wide_residual_read` and `wide_residual_readout` form
+  `sum_s sigmoid(read_logit_s) * X_s` in FP32. When RMSNorm is applied, the mix
+  rounds to `norm_weight.dtype` before the FP32 variance reduction, and the
+  output is stored in `norm_weight.dtype`. With `norm_weight.dtype ==
+  streams.dtype` this matches unfused `RMSNorm(read(X))`; with mixed dtypes
+  (e.g. BF16 streams, FP32 weight) the fused read rounds and returns in the
+  weight dtype, while the unfused read would round to the stream dtype first.
+- `wide_residual_write_read` fuses one write (with optional `extra_update`) and
+  one or two reads (each with optional RMSNorm) in a single launch, reading the
+  newly written rounded streams.
+
+All row offsets are computed in `int64` before adding tile offsets. Row counts
+only set the launch grid; `eps` and `max_forget` are runtime scalars
+(`do_not_specialize`), and row strides are specialized only on their
+16-alignment, which keeps row bases vectorizable. Varying batch sizes never
+trigger Triton recompilation.
+
+## Gated loop boundary
+
+`gated_blend_rmsnorm` closes one pass of a gated layer loop.
+It adds the residual, blends the sum with the rows that the pass started from, `entry + sigmoid(logits) * (sum - entry)`, and applies the next layer's input RMSNorm.
+Without `entry` it only adds and normalizes, for the first pass.
+Every step rounds to BF16 as the separate tensor ops do, so the results have the same bits.
+It returns the blend twice, because a layer may update its residual in place while the next pass still needs its entry.
+AMD GPUs run one Triton launch, whose row sum follows `layernorm`'s `rmsnorm`; other devices run the separate ops.
+
+## mHC stream mean
+
+`mhc_stream_mean` averages the parallel mHC residual streams `[rows, streams,
+hidden_size]` in FP32 and rounds back to the input dtype. For four-stream BF16
+residuals with contiguous hidden rows on NVIDIA and AMD GPUs,
+`triton_mhc_stream_mean` replaces PyTorch's generic reduction kernel with one
+unrolled four-load Triton pass (`(v0 + v1 + v2 + v3) * 0.25` in FP32, matching
+`residual.mean(dim=1)` bit-for-bit).
+
+Row and stream offsets are computed in `int64` before adding tile offsets. Row
+count stays a runtime argument while pointers and strides keep Triton's
+16-alignment specialization for vectorized loads and stores, compiling a single
+specialization across varying batch sizes and 16-aligned strided views. On
+GB300 at `hidden_size = 5120`, the Triton launch takes 10.1&nbsp;microseconds
+versus 22.8&nbsp;microseconds at 1,152 rows and 465.6&nbsp;microseconds versus
+1,329&nbsp;microseconds at 65,536 rows. Other dtypes, other stream counts, and
+views with a non-unit hidden stride select `torch_mhc_stream_mean` on GPUs and
+NPUs, while tensors on any other device are averaged with `residual.mean(dim=1)`
+without going through kernel selection.

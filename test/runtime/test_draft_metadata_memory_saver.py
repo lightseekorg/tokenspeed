@@ -58,7 +58,9 @@ def _check_lazy_buffers():
         TorchMemorySaverAdapter,
     )
 
-    global_server_args_dict.update(numerics="auto", enable_memory_saver=True)
+    global_server_args_dict.update(
+        numerics="auto", enable_memory_saver=True, dsa_slot_order="selection"
+    )
     saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
     register_workspace_region(partial(saver.named_region, "workspace"))
     dsa_spec = DSAConfig(
@@ -74,8 +76,8 @@ def _check_lazy_buffers():
         scaling=192**-0.5,
         index_topk=2048,
         index_head_dim=128,
-        index_n_heads=16,
-        index_k_format="bf16",
+        index_n_heads=32,
+        index_k_format="fp8_scaled",
         indexer_logits_dtype=torch.float32,
     )
     softmax = MHAConfig(
@@ -92,6 +94,8 @@ def _check_lazy_buffers():
         conv_kernel_size=4,
         layer_ids=(0,),
         tp_size=1,
+        num_householder=1,
+        decay_lower_bound=None,
     )
 
     def config(components):
@@ -190,6 +194,8 @@ def _check_lazy_buffers():
         ]
         for metadata in dsa._dense_backend._decode_views_by_bs.values():
             retained.extend((metadata._dsa_seq_lens_2d, metadata._dsa_kv_seq_lens))
+            if metadata._dsa_plan is not None:
+                retained.append(metadata._dsa_plan.schedule)
         saved = [
             (value, value.data_ptr(), value.cpu().view(torch.uint8).clone())
             for value in retained

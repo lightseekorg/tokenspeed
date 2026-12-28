@@ -29,7 +29,7 @@ import site
 import sys
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
-from functools import cache, lru_cache, wraps
+from functools import cache, cached_property, lru_cache, wraps
 from inspect import signature
 from pathlib import Path
 
@@ -245,9 +245,9 @@ class PlatformInfo:
         """
         return self.is_amd
 
-    @property
+    @cached_property
     def arch(self) -> str:
-        """Short architecture string for cache keys."""
+        """Short architecture string for cache keys (each selection reads it)."""
         return str(self.arch_version)
 
     def register_host_tensor_for_gpu_access(self, tensor: torch.Tensor) -> None:
@@ -1054,7 +1054,7 @@ def prepare_worker_cpu_affinity(
 ) -> Callable[[int], contextlib.AbstractContextManager[int | None]] | None:
     """Return a spawn context factory for the local visible device IDs, or None to inherit.
 
-    A shutdown request interrupts the NVIDIA topology probe before rank creation.
+    A shutdown request interrupts the GPU topology probe before rank creation.
     The context yields the device's host NUMA node as the worker's device order
     sees it, or None where the platform reports none.
     """
@@ -1068,4 +1068,8 @@ def prepare_worker_cpu_affinity(
         )
 
         return prepare_nvidia_worker_affinity(device_ids, stop_requested=stop_requested)
+    if device == "cuda" and torch.version.hip:
+        from tokenspeed_kernel._amd_worker_affinity import prepare_amd_worker_affinity
+
+        return prepare_amd_worker_affinity(device_ids, stop_requested=stop_requested)
     return None

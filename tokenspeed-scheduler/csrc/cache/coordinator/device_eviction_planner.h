@@ -99,8 +99,10 @@ struct DeviceEvictionSelection {
 // placement demand. Only an admission can reclaim an input from a request.
 class DeviceEvictionPlanner {
 public:
-    DeviceEvictionPlanner(const CacheStore& store, CheckpointAging device_aging, bool evicts_segments)
+    DeviceEvictionPlanner(const CacheStore& store, GdsRankWorker* gds_ranker, CheckpointAging device_aging,
+                          bool evicts_segments)
         : store_{store},
+          gds_ranker_{gds_ranker},
           device_aging_{device_aging},
           groups_{store.Groups()},
           pool_{store.DevicePool()},
@@ -153,8 +155,8 @@ public:
     bool Plan(std::span<const BlockPlacementDemand> block_demands, const AdmissionCandidateConstraints& constraints,
               DeviceEvictionSelection& selection, CacheCoordinator::AdmissionShortfall* admission_shortfall) const {
         if (store_.UsesGds() && store_.NumStateGroups() > 0) {
-            auto eviction =
-                PlanGdsEviction(store_, constraints, block_demands, selection.eviction_plan, selection.member_resource);
+            auto eviction = PlanGdsEviction(store_, gds_ranker_, constraints, block_demands, selection.eviction_plan,
+                                            selection.member_resource);
             if (!eviction) {
                 if (admission_shortfall != nullptr) {
                     *admission_shortfall =
@@ -382,49 +384,61 @@ protected:
         std::vector<const Node*> roots;
         std::vector<const Node*> pending;
         CacheEvictionPlan& trial = selection.eviction_plan;
+        // A peer offer can release capacity between plans. If even every
+        // unpinned entry would fall short, keep the ordinary scan and retry
+        // cadence. This hint never rejects an admission.
+        const bool reuse_pins = store_.UsesDevicePinnedEntryBound() ||
+                                CouldFitAfterEviction(
+                                    demands,
+                                    [&](std::size_t i) {
+                                        const auto& index = groups_[i].Index();
+                                        return index.NumEntries(pool_) - index.NumPinnedEntries(pool_);
+                                    },
+                                    nullptr);
         const auto& order = boundary_tree_.RankedDeviceSegments();
         auto next = order.begin();
-        const auto find_blocker = [&](const Node* root) -> const Node* {
+        const auto find_blocker = [&](const Node* root) -> BoundaryTree::DevicePin {
             pending.clear();
             pending.push_back(root);
             for (std::size_t i = 0; i < pending.size(); ++i) {
                 const Node* node = pending[i];
                 for (const auto& member : node->DeviceMembers()) {
-                    const bool pinned = !member.block->unique();
-                    if (pinned || constraints.protected_locations.contains((*member.block)->Location())) {
-                        if (pinned && boundary_tree_.ReusesDevicePins()) {
-                            selection.discovered_pins.push_back({node, member.block});
-                        }
-                        return node;
-                    }
+                    if (!member.block->unique()) return {node, reuse_pins ? member.block : nullptr};
+                    if (constraints.protected_locations.contains((*member.block)->Location())) return {node, nullptr};
                 }
                 for (const Node* child = node->first_child; child; child = child->next_sibling) {
                     if (!child->OnDevice()) continue;
                     if (const Visit* status = visited.Find(child)) {
-                        if (*status == Visit::kBlocked) return node;
-                    } else if (const auto* pin = boundary_tree_.DeviceSubtreePin(child)) {
+                        if (*status == Visit::kBlocked) return {node, nullptr};
+                    } else if (const auto* pin = reuse_pins ? boundary_tree_.DeviceSubtreePin(child) : nullptr) {
                         // A skipped ranked root has no visit in this admission.
                         // Restore the shared ancestor path without walking the subtree.
-                        selection.discovered_pins.push_back({node, pin});
-                        return node;
+                        return {node, pin};
                     } else {
                         pending.push_back(child);
                     }
                 }
             }
-            return nullptr;
+            return {};
         };
         const bool fit = trial.SelectUntilFits(demands, [&] {
             while (next != order.end()) {
                 const auto& segment = (next++)->second;
-                if (segment.LivePin()) continue;
+                if (reuse_pins && segment.LivePin()) continue;
                 const Node* root = segment.node;
                 if (visited.contains(root)) continue;
-                if (const Node* blocker = find_blocker(root)) {
+                if (const auto blocker = find_blocker(root); blocker.node) {
+                    if (blocker.block) selection.discovered_pins.push_back(blocker);
                     // Even a request-local protected hit blocks every enclosing
                     // Device segment. A later ancestor must not walk this path again.
-                    for (const Node* node = blocker; node && node->OnDevice(); node = node->parent) {
-                        if (!visited.TryEmplace(node, Visit::kBlocked).second) break;
+                    for (const Node* node = blocker.node; node && node->OnDevice(); node = node->parent) {
+                        // Reuse the pin immediately for consecutive ancestors in
+                        // rank order, avoiding a hash insertion and lookup for each.
+                        if (blocker.block && next != order.end() && next->second.node == node) {
+                            ++next;
+                        } else if (!visited.TryEmplace(node, Visit::kBlocked).second) {
+                            break;
+                        }
                     }
                     continue;
                 }
@@ -1025,6 +1039,7 @@ protected:
     }
 
     const CacheStore& store_;
+    GdsRankWorker* const gds_ranker_;
     const CheckpointAging device_aging_;
     const std::vector<CacheGroup>& groups_;
     const BlockPool& pool_;

@@ -58,7 +58,9 @@ EPS = 1e-6
 
 
 def _backend():
-    if not gdn_replay_commit_supported(torch.bfloat16):
+    if not gdn_replay_commit_supported(
+        torch.bfloat16, num_householder=1, decay_lower_bound=None
+    ):
         pytest.skip("GDN ReplaySSM kernel unavailable on this platform")
     gen = torch.Generator(device=DEVICE).manual_seed(5)
     conv = torch.randn(8, CONV_DIM, 3, device=DEVICE, generator=gen) * 0.02

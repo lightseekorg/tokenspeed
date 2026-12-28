@@ -96,13 +96,13 @@ git clone https://github.com/SemiAnalysisAI/InferenceX.git "$CLIENT_ROOT/inferen
 git -C "$CLIENT_ROOT/inferencex" checkout 8a4399800362674881c466f5e3cd32218d3c9181
 python3 -m pip uninstall -y aiperf
 python3 -m pip install 'agentx-harness==1.0.14'
-python3 -m pip install 'prometheus-client==0.26.0'
+python3 -m pip install 'prometheus-client==0.27.0'
 ```
 
 `agentx-harness` supplies the `aiperf` Python package, so do not retain the
 separate upstream `aiperf` distribution. No client venv or source patches are
 used. AgentX 1.0.14 declares `prometheus-client~=0.23.1`, while TokenSpeed needs
-`>=0.26,<0.27`; retain 0.26.0 for TokenSpeed. `pip check` reports this metadata
+`>=0.27`; retain 0.27.0 for TokenSpeed. `pip check` reports this metadata
 mismatch. The client invokes the installed `agentx` CLI and the pinned
 InferenceX reporting modules directly, avoiding InferenceX runtime bootstrap.
 

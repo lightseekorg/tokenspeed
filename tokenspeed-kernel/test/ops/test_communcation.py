@@ -170,8 +170,38 @@ def worker_main(rank: int, world_size: int, port: int, hidden_size: int) -> None
                 check_fused_add3_gather(rsag, cases[-2])
             check_row_reduce_scatter(rank, world_size, device)
             check_multicast_rows(rank, world_size, device)
+            check_inner_all_gather_token_counts(rsag)
     finally:
         dist.destroy_process_group()
+
+
+def check_inner_all_gather_token_counts(rsag) -> None:
+    """The hidden-dim gather takes its token count at runtime: one binary for
+    counts that are and are not multiples of 16."""
+    from utils import assert_no_triton_compile
+
+    world_size, rank = rsag.world_size, rsag.rank_in_group
+
+    def gather(tokens: int) -> None:
+        local = torch.full(
+            (tokens, 8), rank + 1, dtype=torch.bfloat16, device=rsag.device
+        )
+        result = triton_communication.all_gather_inner(
+            rsag, local, tp_hidden_dim=8 * world_size
+        )
+        expected = (
+            torch.arange(1, world_size + 1, dtype=torch.bfloat16, device=rsag.device)
+            .repeat_interleave(8)
+            .expand(tokens, -1)
+        )
+        torch.testing.assert_close(result, expected, atol=0, rtol=0)
+
+    gather(32)
+    with assert_no_triton_compile(
+        triton_communication.nvidia_rsag_all_gather_kernel_inner
+    ):
+        for tokens in (33, 16, 7):
+            gather(tokens)
 
 
 def check_rsag_add3_replay(rsag, tokens):

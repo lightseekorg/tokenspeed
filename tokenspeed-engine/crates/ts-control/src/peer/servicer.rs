@@ -50,7 +50,6 @@ pub fn empty_event() -> PeerEventView {
         tokens: Vec::new(),
         max_tokens: 0,
         pages: Vec::new(),
-        demote: false,
         num_tokens: 0,
         checkpoint: Vec::new(),
         request_id: String::new(),

@@ -88,6 +88,7 @@ from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
     V41_SWA_GROUP_ID,
     V41_WINDOW_SIZE,
 )
+from tokenspeed.runtime.layers.logits_processor import LogitsMetadata
 from tokenspeed.runtime.models.deepseek_v41_dspark_heads import (
     DsparkSampledWorkspace,
     dspark_greedy_workspace,
@@ -243,6 +244,7 @@ class DeepseekV41DSpark(BaseDrafter):
     """V4.1 DSpark block drafter whose windows live in the SWA cache group."""
 
     supports_dp_local_graph: bool = True
+    supports_block_vocab_projection = True
     shares_target_embed_head = True
     supports_speculative_sampling = True
 
@@ -310,6 +312,7 @@ class DeepseekV41DSpark(BaseDrafter):
                     min_batch_size=self.adaptive_min_batch_size,
                     verify_width=self.spec_num_tokens,
                     min_gain=0.02,
+                    reserve_padding_anchors=True,
                 )
             )
             self.verify_graph_token_step = 16
@@ -404,19 +407,34 @@ class DeepseekV41DSpark(BaseDrafter):
                     )
         super().configure_decode_graph_scope(local=local)
 
+    def supports_point_proposals(self) -> bool:
+        # The Markov argmax is a deterministic target-vocabulary ID.
+        return True
+
+    def _clamp_output_ids(self, tokens: torch.Tensor) -> None:
+        # Clamping point proposals before publication would hide invalid draw IDs.
+        if self.runtime_states is not None and self.runtime_states.point_proposals:
+            tokens = tokens[:, :1]
+        tokens.clamp_(0, int(self.vocab_size) - 1)
+
     def bind_sampling_backend(self, sampling_backend) -> None:
         if self.runtime_states is None:
             return
-        if self.runtime_states.draft_probs is None:
-            if self.runtime_states.local_draft_mass is not None:
-                raise ValueError(
-                    "V4.1 DSpark requires dense draft_probs; "
-                    "verifier-owned local_draft_mass is not supported"
-                )
-            raise ValueError("V4.1 DSpark requires dense draft_probs")
+        if self.runtime_states.local_draft_mass is not None:
+            raise ValueError(
+                "V4.1 DSpark requires dense draft_probs; "
+                "verifier-owned local_draft_mass is not supported"
+            )
         from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
 
         if isinstance(sampling_backend, GreedySamplingBackend):
+            if (
+                not self.runtime_states.point_proposals
+                and self.runtime_states.draft_probs is None
+            ):
+                raise ValueError(
+                    "V4.1 DSpark greedy mode requires point proposals or dense draft_probs"
+                )
             self.candidates, self.partials = dspark_greedy_workspace(
                 int(self.draft_model.mapping.attn.tp_size),
                 int(self.input_buffers.max_bs),
@@ -424,6 +442,8 @@ class DeepseekV41DSpark(BaseDrafter):
                 self.device,
             )
             return
+        if self.runtime_states.draft_probs is None:
+            raise ValueError("V4.1 DSpark requires dense draft_probs")
         if not uses_sampled_dspark_proposals(type(sampling_backend)):
             raise ValueError(
                 "sampled V4.1 DSpark requires flashinfer, flashinfer_full or sonic"
@@ -1650,6 +1670,45 @@ class DeepseekV41DSpark(BaseDrafter):
         if isinstance(rows, torch.Tensor):
             next_tokens.index_copy_(0, rows, tokens)
 
+    def _block_base_logits(
+        self, draft_hidden: torch.Tensor, draft_ctx: ForwardContext
+    ) -> torch.Tensor:
+        """Return one block in the vocabulary layout consumed by the Markov head."""
+        mapping = self.draft_model.mapping
+        if mapping.lm_head.tp_size > mapping.attn.tp_size:
+            # Idle ranks join the same exchange through the draft model's exit_logits.
+            rows, steps, hidden = draft_hidden.shape
+            logits = self.draft_model.logits_processor._get_logits(
+                draft_hidden.reshape(rows * steps, hidden),
+                self.lm_head,
+                LogitsMetadata.from_forward_context(draft_ctx),
+                require_full_vocab=True,
+            )
+            return logits.view(rows, steps, logits.shape[-1])
+
+        markov_vocab = int(self.model.markov_projection.num_embeddings_per_partition)
+        step_major = (
+            self.candidates is not None
+            and dspark_block_greedy_ascend_prefers_step_major(
+                draft_hidden.device,
+                self.model.markov_head.embedding.weight,
+                self.model.markov_head.projection.weight,
+                markov_vocab,
+                self.model.markov_projection.shard_indices.num_org_elements,
+                int(self.candidates.shape[1]),
+            )
+        )
+        logits_input = (
+            draft_hidden.transpose(0, 1).contiguous() if step_major else draft_hidden
+        )
+        base_logits = self.model.local_base_logits(logits_input, self.lm_head.weight)
+        if step_major:
+            # Keep each step contiguous for zero-copy DeepGEMM and argmax.
+            base_logits = base_logits.transpose(0, 1)
+        if self._sampled_workspace is not None and mapping.attn.tp_size > 1:
+            base_logits = all_gather(base_logits, mapping.attn.tp_group, dim=-1)
+        return base_logits
+
     def _propose(
         self,
         draft_ctx: ForwardContext,
@@ -1674,47 +1733,20 @@ class DeepseekV41DSpark(BaseDrafter):
             draft_ctx,
             confidence_hidden_out=capture,
         )
+        base_logits = self._block_base_logits(draft_hidden, draft_ctx)
         markov_vocab = int(self.model.markov_projection.num_embeddings_per_partition)
-        step_major = (
-            self.candidates is not None
-            and dspark_block_greedy_ascend_prefers_step_major(
-                draft_hidden.device,
-                self.model.markov_head.embedding.weight,
-                self.model.markov_head.projection.weight,
-                markov_vocab,
-                self.model.markov_projection.shard_indices.num_org_elements,
-                int(self.candidates.shape[1]),
-            )
-        )
-        logits_input = (
-            draft_hidden.transpose(0, 1).contiguous() if step_major else draft_hidden
-        )
-        base_logits = self.model.local_base_logits(logits_input, self.lm_head.weight)
-        if step_major:
-            # Keep [batch, block, vocab] shape while each [:, step, :] slice is
-            # contiguous [batch, vocab] for zero-copy DeepGEMM + argmax.
-            base_logits = base_logits.transpose(0, 1)
-        attn = self.draft_model.mapping.attn
-        if self._sampled_workspace is not None and attn.tp_size > 1:
-            # Only the Markov correction depends on the previous draw.
-            base_logits = all_gather(base_logits, attn.tp_group, dim=-1)
         if base_logits.shape[-1] != markov_vocab:
             raise ValueError(
                 "DSpark base logits do not span the Markov projection's "
                 f"vocabulary: {base_logits.shape[-1]} != {markov_vocab}"
             )
-        assert (
-            self.runtime_states is not None
-            and self.runtime_states.draft_probs is not None
-        )
         if self._sampled_workspace is None:
             assert self.candidates is not None
             sample_dspark_block_greedy(
                 base_logits,
                 bonus,
                 self.model.markov_head,
-                # The target head is ReplicatedLinear under DP; the Markov head
-                # retains the identical vocabulary layout, including TP padding.
+                # The walk follows the Markov projection's local vocabulary.
                 self.model.markov_projection,
                 self.tp_group,
                 self.candidates,
@@ -1722,8 +1754,16 @@ class DeepseekV41DSpark(BaseDrafter):
                 tokens[:, 1:],
                 mutate_logits=True,
             )
-            self.runtime_states.record_point_proposals(write_slots, tokens[:, 1:])
+            if (
+                self.runtime_states is not None
+                and self.runtime_states.draft_probs is not None
+            ):
+                self.runtime_states.record_point_proposals(write_slots, tokens[:, 1:])
         else:
+            assert (
+                self.runtime_states is not None
+                and self.runtime_states.draft_probs is not None
+            )
             sample_dspark_block_sampled(
                 base_logits,
                 bonus,
@@ -1816,8 +1856,8 @@ class DeepseekV41DSpark(BaseDrafter):
             pool,
         )
         self._draft_blocks(base_ctx, start_pos, next_tokens)
-        next_tokens[:num_prefill_outputs].clamp_(0, int(self.vocab_size) - 1)
-        next_tokens[num_extends:].clamp_(0, int(self.vocab_size) - 1)
+        self._clamp_output_ids(next_tokens[:num_prefill_outputs])
+        self._clamp_output_ids(next_tokens[num_extends:])
         return next_tokens
 
     @torch.inference_mode()

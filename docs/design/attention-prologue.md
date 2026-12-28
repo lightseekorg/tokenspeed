@@ -13,6 +13,12 @@ section on this page). DeepSeek V4.1
 attention is not a `PagedAttention` layer and keeps its own fused steps over
 its own cache groups.
 
+On Blackwell, V4.1 fused decode can write the sliding-window KV rows
+during Q-latent normalization and FP8 quantization. When an index source
+can run its indexer on an auxiliary stream, the main stream writes those
+rows after Q projection so the write overlaps the indexer. Both paths
+hand FlashMLA an unrotated query and reuse the completed cache write.
+
 For absorbed NoPE attention with a tensorwise FP8 cache, the absorption GEMM
 can write the query prefix directly from FP32 accumulation to FP8. The same
 MLA prologue entry completes its activation-dtype tail and writes latent KV
@@ -55,6 +61,10 @@ Typed holders carry each optional step: `HeadNorm` or `RelativeHeadNorm`
 
 In the runtime, a layer states its steps once: `PagedAttention(...,
 rotary_emb=..., qk_norm=...)`, with `None` for a step the layer skips.
+When looking up the RoPE rows takes launches of its own and every layer rotates
+by the same ones, the model gathers them once a forward and hands them down as
+the layers' `positions`, so `as_rotary` launches nothing. GLM-5.4 does this for
+its T/H/W positions (`GlmLoopRopeRows`).
 `PagedAttention.forward` runs a GQA layer's prologue before core attention.
 After core attention, `PagedAttention.attend(..., rmsnorm_output_gate=
 RMSNormOutputGate(gate, eps))` returns `weightless_rmsnorm_gated_sigmoid` of the
@@ -418,14 +428,19 @@ cache store. PrimTS and portable Triton decode the stored bytes during prefill, 
 so quantization error is part of the attention numerics. FP4 writes to padding
 slot 0 are masked to keep the null page finite for grouped reads. The prologue
 derives the logical head width from the format so norm and RoPE keep their
-full-width contract. The QSA indexer's compressed keys and raw-key tail stay
-BF16. Checkpoint per-tensor KV scales are incompatible with FP4 KV.
+full-width contract. Checkpoint per-tensor KV scales are incompatible with FP4 KV.
 
 For aligned 256-channel Q/K with RMSNorm on Blackwell, batches above 256
 rows use a warp per token-head row. The warp reproduces the reference RMSNorm
 reduction across four 64-channel groups in registers, then applies RoPE and
 packs K/V with the native E2M1x2 conversion. Both FP4 scale layouts share the
 same byte contract and padding rules.
+
+The QSA indexer keeps raw keys in BF16. Compressed keys default to BF16
+independently of the KV format. With `TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX=1`,
+target and draft each store a single E4M3 index after normalization and RoPE.
+This experimental FlatKV option can change block selection and excludes
+bitwise numerics and monokernel decode.
 
 Ascend native DSA exposes BF16 KV cache storage in the runtime.
 

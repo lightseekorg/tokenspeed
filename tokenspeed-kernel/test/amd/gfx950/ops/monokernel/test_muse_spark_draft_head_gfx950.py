@@ -24,7 +24,6 @@ vocabulary-parallel top 16 of every draft step and the selector's scores."""
 from __future__ import annotations
 
 import contextlib
-import socket
 from datetime import timedelta
 
 import pytest
@@ -32,7 +31,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from tokenspeed_kernel.benchmark import muse_spark_monokernel as inputs
-from utils import assert_no_triton_compile, is_cdna4
+from utils import assert_no_triton_compile, file_rendezvous, is_cdna4
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
@@ -96,7 +95,7 @@ def _reference_scores(x, hidden_proj, pred, succ, anchor, ids, unary):
     return unary[:, None, :] + edge.float()
 
 
-def _worker(me: int, port: int, seed: int, present) -> None:
+def _worker(me: int, init_method: str, seed: int, present) -> None:
     """``present``: None for the whole TP8 group, one process a rank; or the
     two rank programs that run (process ``me`` runs ``present[me]``) in a
     zero-shard model: the other ranks' vocabulary shards are zero, so their
@@ -109,7 +108,7 @@ def _worker(me: int, port: int, seed: int, present) -> None:
     torch.cuda.set_device(me)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=me,
         world_size=WORLD if present is None else len(present),
         timeout=timedelta(seconds=300),
@@ -295,10 +294,8 @@ def test_draft_head_in_one_launch_matches_the_vocab_parallel_top16_and_selector(
 ):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_worker, args=(port, seed, None), nprocs=WORLD, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(_worker, args=(init_method, seed, None), nprocs=WORLD, join=True)
 
 
 @pytest.mark.parametrize("present", standins.PAIRS, ids=standins.PAIR_IDS)
@@ -314,10 +311,8 @@ def test_draft_head_in_one_launch_matches_the_vocab_parallel_top16_and_selector_
     more than two ranks."""
     if torch.cuda.device_count() < 2:
         pytest.skip("requires 2 GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_worker, args=(port, seed, present), nprocs=2, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(_worker, args=(init_method, seed, present), nprocs=2, join=True)
 
 
 def test_one_binary_serves_every_step_and_block():

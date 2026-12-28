@@ -2156,6 +2156,7 @@ def _muse_lamport_gather_mxfp4_topk_worker(rank, world_size, device):
                 topk_weights_dtype=torch.float32,
                 override=None,
                 solution=None,
+                bias_space="score",
             )
             assert torch.equal(ids, reference_ids)
             assert torch.equal(weights, reference_weights)

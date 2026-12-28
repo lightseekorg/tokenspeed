@@ -40,6 +40,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel import (
     schedule,
     trace,
 )
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import puts
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.attn_tail import TAIL_TASKS
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.dims import (
     HIDDEN,
@@ -129,4 +130,4 @@ def _pool_pass(mb, tiles, p0: gl.constexpr, n: gl.constexpr, task, RANK: gl.cons
     for r in gl.static_range(WORLD):
         # The padding rows past n are masked; (p >= 0) is always true and
         # broadcasts the row mask to the words' shape.
-        mb.put_peer("cg", r, at, word, mask=(row < n) & (p >= 0))
+        puts.put_peer(mb, "cg", r, at, word, mask=(row < n) & (p >= 0))

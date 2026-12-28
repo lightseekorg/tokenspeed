@@ -45,6 +45,8 @@ def test_prefill_state_pages_replay(state_dtype, index_dtype, write_checkpoints)
         num_v_heads=value_heads,
         qk_l2norm=True,
         state_checkpoints=write_checkpoints,
+        num_householder=1,
+        decay_lower_bound=None,
     ):
         pytest.skip("requires a GDN prefill scan with indexed state")
 
@@ -94,6 +96,8 @@ def test_prefill_state_pages_replay(state_dtype, index_dtype, write_checkpoints)
             output_final_state=True,
             output_h=False,
             state_checkpoints=state_checkpoints,
+            num_householder=1,
+            decay_lower_bound=None,
         )
 
     paged = GdnPrefillStatePages(pool, reads, writes)

@@ -656,7 +656,8 @@ TEST(AdmissionPlanner, RepeatedPlansReturnIndependentDecisionsWithoutChangingThe
     const PrefixProbe prefix = coordinator.Prober().ProbePrefix({});
     const std::vector<GroupDemand> demands{{.table = &request[0], .extent = DenseGrowth{4}}};
     const AdmissionPlanner planner{coordinator.Store(), demands, std::nullopt, std::nullopt, prefix, {}, {}, nullptr};
-    const DeviceEvictionPlanner evictions{coordinator.Store(), CheckpointAging{}, /*evicts_segments=*/false};
+    const DeviceEvictionPlanner evictions{coordinator.Store(), coordinator.Evictor().GdsRanker(), CheckpointAging{},
+                                          /*evicts_segments=*/false};
     std::pmr::monotonic_buffer_resource first_resource;
     std::pmr::monotonic_buffer_resource second_resource;
     auto first = planner.Plan(evictions, &first_resource).decisions;

@@ -223,7 +223,10 @@ class _WindowAttention:
         fp8_out=None,
         prefill_query_rope_cache=None,
         query_rope_cache=None,
+        grouped_decode=None,
     ):
+        if grouped_decode is not None:
+            raise ValueError("DSpark window attention cannot use a paged decode plan")
         if prefill_query_rope_cache is not None:
             raise ValueError("DSpark window attention only serves decode")
         if query_rope_cache is not None:
@@ -422,7 +425,8 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
             bias=False,
             params_dtype=torch.bfloat16,
             org_num_embeddings=None,
-            padding_size=64,
+            # DP owners receive only real vocabulary columns, even with a sharded head.
+            padding_size=1 if mapping.attn.has_dp else 64,
             quant_config=None,
             prefix=add_prefix("markov_projection", prefix),
             tp_rank=None if replicated else mapping.attn.tp_rank,

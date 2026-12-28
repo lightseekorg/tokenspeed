@@ -22,7 +22,12 @@
 
 import pytest
 import torch
-from tokenspeed_kernel.ops.attention.dsa import dsa_decode_topk, plan_dsa_topk
+from tokenspeed_kernel.ops.attention.dsa import (
+    DSADecodeTopKConfig,
+    dsa_decode_topk,
+    dsa_plan,
+    plan_dsa_topk,
+)
 from tokenspeed_kernel.ops.attention.mla import (
     mla_project_value,
     plan_mla_project_value,
@@ -333,19 +338,25 @@ def _register_decode_topk(name, *, priority, traits):
     )
 
 
-def _plan_decode_topk(**overrides):
-    kwargs = dict(
+def _decode_geometry(*, topk=3):
+    return dict(
         logits_dtype=torch.float32,
-        mode="dsa_decode_topk",
         index_heads=2,
         head_dim=8,
-        topk=3,
+        topk=topk,
         page_size=4,
         q_dtype=torch.bfloat16,
         weights_dtype=torch.float32,
         index_k_format="bf16",
         slot_order="sorted",
         forced_initial_local=False,
+    )
+
+
+def _plan_decode_topk(**overrides):
+    kwargs = dict(
+        **_decode_geometry(),
+        mode="dsa_decode_topk",
         q_lens=frozenset({1, 2}),
         workspace_rows=False,
     )
@@ -361,21 +372,40 @@ def _decode_topk(plan, rows, *, topk=3):
     block_table = torch.tensor([[2, 0], [1, 3]], dtype=torch.int32)
     seq_lens = torch.tensor([7, 6], dtype=torch.int32)
     tokens = torch.cat([torch.arange(2 * r, 2 * r + 2) for r in rows])
+    config = DSADecodeTopKConfig(
+        **_decode_geometry(topk=topk),
+        index_k_layout="packed",
+        topk_layout="global_slots",
+        batch_invariant=True,
+    )
+    forward_plan = dsa_plan(
+        config=config, seq_lens_2d=seq_lens[rows, None].expand(-1, 2), kernel_plan=plan
+    )
     return dsa_decode_topk(
         q[tokens],
         weights[tokens],
         seq_lens[rows],
         block_table[rows],
-        page_size=4,
-        topk=topk,
+        plan=forward_plan,
         softmax_scale=1.0,
-        batch_invariant=True,
-        q_len_per_req=2,
         index_k_cache=index_k_cache,
-        slot_order="sorted",
-        kernel_plan=plan,
-        logits_dtype=torch.float32,
     )
+
+
+def test_dsa_decode_checks_precision_for_deterministic_selection():
+    _register_decode_topk(
+        "fp32_ties",
+        priority=1,
+        traits={
+            "slot_order": frozenset({"selection", "sorted"}),
+            "q_len": frozenset({1, 2}),
+            "logits_dtype": frozenset({torch.float32, torch.bfloat16}),
+            "deterministic_logits_dtype": frozenset({torch.float32}),
+        },
+    )
+    _plan_decode_topk(logits_dtype=torch.float32)
+    with pytest.raises(NoKernelFoundError):
+        _plan_decode_topk(logits_dtype=torch.bfloat16)
 
 
 def test_dsa_topk_plan_keeps_its_provider_across_batches():

@@ -31,8 +31,8 @@ from typing import Any
 
 import torch
 from torch import nn
-from transformers import PretrainedConfig
 
+from tokenspeed.runtime.configs.gpt_oss_config import GptOssConfig
 from tokenspeed.runtime.configs.utils import get_rope_theta
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import ForwardContext
@@ -56,6 +56,7 @@ from tokenspeed.runtime.layers.quantization import QuantizationConfig
 from tokenspeed.runtime.layers.rotary_embedding import get_rope
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
 from tokenspeed.runtime.models.base import (
+    AuxCaptureCausalLMMixin,
     BaseCausalLM,
     BaseMoEDecoderLayer,
     BaseTransformerModel,
@@ -325,6 +326,7 @@ class GptOssSparseMoeBlock(nn.Module):
             topk_indices_dtype=(
                 torch.int64 if get_all2all_backend().is_deepep() else torch.int32
             ),
+            router_bias_space="score",
         )
 
     def forward(
@@ -365,13 +367,6 @@ class GptOssSparseMoeBlock(nn.Module):
             for name, x in self.experts.named_parameters()
             if name not in ["correction_bias"]
         ]
-
-
-class GptOssConfig(PretrainedConfig):
-    model_type = "gpt_oss"
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
 
 
 def get_attention_sliding_window_size(config):
@@ -464,9 +459,8 @@ class GptOssModel(BaseTransformerModel):
     layer_cls = GptOssDecoderLayer
 
 
-class GptOssForCausalLM(BaseCausalLM):
+class GptOssForCausalLM(AuxCaptureCausalLMMixin, BaseCausalLM):
     model_cls = GptOssModel
-    supports_aux_capture = True
 
     @property
     def routed_experts_weights_of_layer(self) -> dict[int, list[torch.Tensor]]:
@@ -675,7 +669,9 @@ class GptOssForCausalLM(BaseCausalLM):
                 if ".experts" in name:
                     yield name, weight
                 else:
-                    normal_weights.append((name, weight))
+                    # Kept past the expert stream, which owns the tensor only
+                    # until the next one is requested.
+                    normal_weights.append((name, weight.clone()))
 
         # Draining the generator is what fills ``normal_weights``.
         mxfp4_loaded_params = self._load_mxfp4_experts_weights(expert_weights())
