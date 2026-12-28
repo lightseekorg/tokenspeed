@@ -86,6 +86,43 @@ _INFRA_MODULES = frozenset(
 _GENERIC_PROJECTION_FAMILIES = frozenset(
     {"gemm", "linear", "layernorm", "quant", "activation", "residual"}
 )
+_ATTENTION_PROJ_NAMES = frozenset(
+    {
+        "qkv_proj",
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "o_proj",
+        "q_a_proj",
+        "q_b_proj",
+        "kv_a_proj",
+        "kv_b_proj",
+        "kv_a_proj_with_mqa",
+        "out_proj",
+        "c_attn",
+        "c_proj",
+    }
+)
+_MOE_CLASS_RE = re.compile(
+    r"(?:MoE|Moe)(?:Block|Layer|Experts|FFN|Router)?$"
+    r"|(?:Sparse|Fused|Routed|Shared|Latent)Experts?(?:MLP|Block|Layer)?$"
+    r"|Router(?:Block|Gate)?$"
+)
+
+
+def _is_moe_class_name(cls_name: str) -> bool:
+    return bool(_MOE_CLASS_RE.search(cls_name))
+
+
+def _is_single_linear_module(module_path: str, class_chain: list[str]) -> bool:
+    leaf = module_path.rsplit(".", 1)[-1].lower()
+    if "." not in module_path and leaf.endswith(("_proj", "_linear", "_gemm")):
+        return True
+    if len(class_chain) == 1 and class_chain[0].lower().endswith(
+        ("linear", "projection", "proj")
+    ):
+        return True
+    return False
 
 
 def _format_dynamic_module_name(raw_segment: str) -> str:
@@ -326,61 +363,126 @@ def classify_op_module_generic(
         for tok in ("indexer", "topk", "sparse_mla", "sparse_attn", "sparse_attention")
     ):
         return "Indexer / Sparse"
-    # 5. Structural PyTorch submodule hierarchy (distinguishes generic GEMMs & mixers).
+    # 5. Structural PyTorch submodule hierarchy (path-first so model-name class
+    # prefixes such as GlmMoeDsaAttention or Qwen3_5MoeMLP never hijack roles).
     if module_path or module_type:
-        ctx = f"{module_path or ''} {module_type or ''}".lower()
-        if any(
-            tok in ctx
-            for tok in ("lm_head", "embed", "vocab", "logits", "sampler", "sampling")
+        path_low = (module_path or "").lower()
+        path_segs = [s for s in path_low.split(".") if s]
+        class_chain = [c for c in (module_type or "").split("/") if c]
+        cls_low = " ".join(class_chain).lower()
+
+        # 5a. Match explicit submodule path roles first.
+        if path_low:
+            if any(
+                tok in path_low
+                for tok in (
+                    "lm_head",
+                    "embed",
+                    "vocab",
+                    "logits",
+                    "sampler",
+                    "sampling",
+                )
+            ):
+                return "LM Head / Emb"
+            if any(
+                tok in path_low
+                for tok in ("indexer", "sparse_attn", "sparse_mla", "selector")
+            ):
+                return "Indexer / Sparse"
+            if any(tok in path_low for tok in ("moe", "expert", "router")):
+                return "MoE"
+            if any(seg in _ATTENTION_PROJ_NAMES for seg in path_segs) or any(
+                tok in path_low
+                for tok in (
+                    "attn",
+                    "attention",
+                    "mla",
+                    "mha",
+                    "gqa",
+                    "mamba",
+                    "ssm",
+                    "deltanet",
+                    "gdn",
+                    "conv",
+                    "kv_cache",
+                    "kvcache",
+                    "rotary",
+                    "rope",
+                )
+            ):
+                return "Attention"
+            if any(
+                tok in path_low
+                for tok in (
+                    "mlp",
+                    "ffn",
+                    "feed_forward",
+                    "feedforward",
+                    "swiglu",
+                    "gate_proj",
+                    "up_proj",
+                    "down_proj",
+                    "gate_up_proj",
+                )
+            ):
+                # Ambiguous FFN attribute names (e.g. self.mlp) may hold an MoE block.
+                if any(_is_moe_class_name(c) for c in class_chain):
+                    return "MoE"
+                return "MLP / FFN"
+            if any(
+                tok in path_low
+                for tok in (
+                    "layernorm",
+                    "rmsnorm",
+                    "norm",
+                    "quant",
+                    "residual",
+                    "act_fn",
+                )
+            ):
+                return "Norm / Quant"
+
+        # 5b. Fall back to module class names when the path itself is unrecognized/absent.
+        if class_chain:
+            if any(
+                tok in cls_low for tok in ("lmhead", "embedding", "sampler", "logits")
+            ):
+                return "LM Head / Emb"
+            if any(tok in cls_low for tok in ("indexer", "selector")):
+                return "Indexer / Sparse"
+            if any(_is_moe_class_name(c) for c in class_chain):
+                return "MoE"
+            if any(
+                tok in cls_low
+                for tok in (
+                    "attention",
+                    "attn",
+                    "mla",
+                    "mha",
+                    "gqa",
+                    "mamba",
+                    "ssm",
+                    "deltanet",
+                    "gdn",
+                    "conv",
+                    "rotary",
+                    "rope",
+                )
+            ):
+                return "Attention"
+            if any(tok in cls_low for tok in ("mlp", "ffn", "feedforward")):
+                return "MLP / FFN"
+            if any(tok in cls_low for tok in ("layernorm", "rmsnorm", "norm", "quant")):
+                return "Norm / Quant"
+
+        # 5c. Unknown top-level decoder-layer block (e.g. a custom hybrid sequence mixer):
+        # derive a readable bucket name, excluding plain standalone linear layers.
+        if (
+            layer_id is not None
+            and module_path
+            and not _is_single_linear_module(module_path, class_chain)
         ):
-            return "LM Head / Emb"
-        if any(tok in ctx for tok in ("moe", "expert", "router")):
-            return "MoE"
-        if any(tok in ctx for tok in ("indexer", "sparse", "selector")):
-            return "Indexer / Sparse"
-        if any(
-            tok in ctx
-            for tok in (
-                "mlp",
-                "ffn",
-                "feed_forward",
-                "feedforward",
-                "swiglu",
-                "gate_proj",
-                "up_proj",
-                "down_proj",
-                "gate_up_proj",
-            )
-        ):
-            return "MLP / FFN"
-        if any(
-            tok in ctx
-            for tok in (
-                "attn",
-                "attention",
-                "mla",
-                "mha",
-                "gqa",
-                "mamba",
-                "ssm",
-                "deltanet",
-                "gdn",
-                "conv",
-                "kv_cache",
-                "kvcache",
-                "rotary",
-                "rope",
-            )
-        ):
-            return "Attention"
-        if any(
-            tok in ctx
-            for tok in ("layernorm", "rmsnorm", "norm", "quant", "residual", "act_fn")
-        ):
-            return "Norm / Quant"
-        # Unknown top-level decoder-layer submodule (e.g. a custom hybrid sequence mixer):
-        # derive a readable bucket name directly from the layer attribute instead of Other.
-        if layer_id is not None and module_path:
             top_seg = module_path.split(".", 1)[0]
             if (
                 top_seg
@@ -3175,10 +3277,15 @@ class _ReportCache:
     ) -> None:
         self.root_dir = root_dir
         self.semantics = semantics
-        self._cache: dict[str, tuple[Path, float, dict[str, Any]]] = {}
+        self._by_util: dict[Path, tuple[float, dict[str, Any]]] = {}
+        self._qualified_meta: dict[str, dict[str, Any]] = {}
 
     def list_runs(self) -> list[dict[str, Any]]:
-        return discover_runs(self.root_dir)
+        runs = discover_runs(self.root_dir)
+        self._qualified_meta = {
+            r["id"]: r for r in runs if r["id"] != Path(r["dir"]).name
+        }
+        return runs
 
     def _resolve_meta(
         self, run_id: str, runs_list: list[dict[str, Any]]
@@ -3188,45 +3295,43 @@ class _ReportCache:
                 return meta
         # Backward-compatible bare directory name lookup when a directory holds
         # multiple summaries (e.g. --default-run myrun -> myrun:rank-0).
-        dir_matches = [
-            meta
-            for meta in runs_list
-            if Path(meta["dir"]).name == run_id or meta["id"].startswith(f"{run_id}:")
-        ]
+        dir_matches = [meta for meta in runs_list if Path(meta["dir"]).name == run_id]
         if dir_matches:
             dir_matches.sort(key=lambda m: Path(m["util_path"]).name)
             return dir_matches[0]
         raise KeyError(f"Unknown run: {run_id}")
 
-    def get_report(self, run_id: str) -> dict[str, Any]:
-        cached = self._cache.get(run_id)
-        if cached is not None:
-            cached_path, cached_mtime, cached_rep = cached
+    def get_report(
+        self, run_id: str, *, runs: list[dict[str, Any]] | None = None
+    ) -> dict[str, Any]:
+        meta: dict[str, Any] | None = None
+        if runs is not None:
+            meta = self._resolve_meta(run_id, runs)
+        elif ":" in run_id and run_id in self._qualified_meta:
+            cand = self._qualified_meta[run_id]
+            util_path = Path(cand["util_path"])
             try:
-                if cached_path.stat().st_mtime == cached_mtime:
-                    return cached_rep
+                cur_mtime = util_path.stat().st_mtime
             except OSError:
-                self._cache.pop(run_id, None)
-        runs_list = self.list_runs()
-        meta = self._resolve_meta(run_id, runs_list)
+                self._qualified_meta.pop(run_id, None)
+            else:
+                meta = {**cand, "mtime": cur_mtime}
+        if meta is None:
+            meta = self._resolve_meta(run_id, self.list_runs())
+
         canonical_id = meta["id"]
         util_path = Path(meta["util_path"])
-        cached_canonical = self._cache.get(canonical_id)
-        if (
-            cached_canonical is not None
-            and cached_canonical[0] == util_path
-            and cached_canonical[1] == meta["mtime"]
-        ):
-            self._cache[run_id] = cached_canonical
-            return cached_canonical[2]
-        rep = build_collection_stats(util_path, semantics=self.semantics)
-        rep["server_run_id"] = canonical_id
-        rep["run_dir_name"] = Path(meta["dir"]).name
-        entry = (util_path, meta["mtime"], rep)
-        self._cache[canonical_id] = entry
-        if run_id != canonical_id:
-            self._cache[run_id] = entry
-        return rep
+        cached = self._by_util.get(util_path)
+        if cached is not None and cached[0] == meta["mtime"]:
+            base_rep = cached[1]
+        else:
+            base_rep = build_collection_stats(util_path, semantics=self.semantics)
+            self._by_util[util_path] = (meta["mtime"], base_rep)
+        return {
+            **base_rep,
+            "server_run_id": canonical_id,
+            "run_dir_name": Path(meta["dir"]).name,
+        }
 
 
 def make_http_server(
@@ -3278,7 +3383,7 @@ def make_http_server(
                 )
                 if chosen_id:
                     try:
-                        initial = cache.get_report(chosen_id)
+                        initial = cache.get_report(chosen_id, runs=runs)
                     except KeyError as exc:
                         self._send_bytes(
                             f"Not Found: {exc}".encode("utf-8"),

@@ -1751,3 +1751,133 @@ def test_generic_structural_module_path_classification_and_fallbacks(
     assert "Foo Mixer" in mod_map
     assert "LM Head / Emb" in mod_map
     assert "Other" not in mod_map
+
+    # 3. Model-name "Moe" prefixes on Attention / Dense MLP classes must NOT hijack roles,
+    # direct layer attention projections (qkv_proj/o_proj) stay Attention, and standalone
+    # linear layers stay Linear / GEMM instead of inventing custom mixer buckets.
+    assert (
+        collection_stats.classify_op_module_generic(
+            "gemm.mm",
+            module_path="self_attn.q_proj",
+            module_type="GlmMoeDsaAttention/Linear",
+            layer_id=0,
+        )
+        == "Attention"
+    )
+    assert (
+        collection_stats.classify_op_module_generic(
+            "attention.mla_decode",
+            module_path="self_attn",
+            module_type="GlmMoeDsaAttention",
+            layer_id=0,
+        )
+        == "Attention"
+    )
+    assert (
+        collection_stats.classify_op_module_generic(
+            "gemm.mm",
+            module_path="mlp.down_proj",
+            module_type="Qwen3_5MoeMLP/RowParallelLinear",
+            layer_id=0,
+        )
+        == "MLP / FFN"
+    )
+    assert (
+        collection_stats.classify_op_module_generic(
+            "gemm.mm",
+            module_path="mlp.gate_proj",
+            module_type="Qwen3_5MoeSparseMoeBlock/ReplicatedLinear",
+            layer_id=0,
+        )
+        == "MoE"
+    )
+    assert (
+        collection_stats.classify_op_module_generic(
+            "gemm.mm",
+            module_path="qkv_proj",
+            module_type="QKVParallelLinear",
+            layer_id=0,
+        )
+        == "Attention"
+    )
+    assert (
+        collection_stats.classify_op_module_generic(
+            "gemm.mm",
+            module_path="o_proj",
+            module_type="RowParallelLinear",
+            layer_id=0,
+        )
+        == "Attention"
+    )
+    assert (
+        collection_stats.classify_op_module_generic(
+            "gemm.mm",
+            module_path="aux_proj",
+            module_type="ColumnParallelLinear",
+            layer_id=0,
+        )
+        == "Linear / GEMM"
+    )
+
+
+def test_server_revalidates_bare_dir_cache_and_rejects_colon_prefix_alias(
+    tmp_path: Path,
+) -> None:
+    # 1. Directory whose name contains a colon ("trial:evening") must NOT match "?run=trial".
+    colon_dir = tmp_path / "trial:evening"
+    _write_synthetic_run(colon_dir)
+
+    # 2. Directory initially holding only rank-1, then receiving rank-0 later.
+    growing_dir = tmp_path / "growing"
+    util_dir = growing_dir / "utilization"
+    util_dir.mkdir(parents=True)
+
+    def _minimal_util(rank: int) -> str:
+        return json.dumps(
+            {
+                "schema": "tokenspeed.cupti_utilization/v1",
+                "run_id": f"grow-r{rank}",
+                "rank": rank,
+                "hardware": {
+                    "name": "Test GPU",
+                    "hbm_bytes_per_second": 4.0e12,
+                    "compute_flops_per_second": {"bf16_tensor": 800.0e12},
+                },
+                "scopes": [],
+            }
+        )
+
+    (util_dir / "rank-1.cupti-utilization.json").write_text(
+        _minimal_util(1), encoding="utf-8"
+    )
+
+    server = make_http_server(tmp_path, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(f"{base}/api/report?run=trial", timeout=5)
+        assert exc.value.code == 404
+
+        with urllib.request.urlopen(
+            f"{base}/api/report?run=growing", timeout=5
+        ) as resp:
+            first_rep = json.loads(resp.read().decode("utf-8"))
+        assert first_rep["rank"] == 1
+        assert first_rep["server_run_id"] == "growing"
+
+        # Now rank-0 finishes in the same directory; bare "growing" must switch to rank-0.
+        (util_dir / "rank-0.cupti-utilization.json").write_text(
+            _minimal_util(0), encoding="utf-8"
+        )
+        with urllib.request.urlopen(
+            f"{base}/api/report?run=growing", timeout=5
+        ) as resp:
+            second_rep = json.loads(resp.read().decode("utf-8"))
+        assert second_rep["rank"] == 0
+        assert second_rep["server_run_id"] == "growing:rank-0"
+    finally:
+        server.shutdown()
+        server.server_close()
