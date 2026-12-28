@@ -2181,14 +2181,15 @@ TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
     }
     {
         // Bypass aging: a protected prompt placed first in carry that hits
-        // kCapacityBlocked hands off to ranked Fill the same way. In a 43-page
-        // pool (42 usable), after two carrying rounds accrue 8 bypasses on
+        // kCapacityBlocked hands off to ranked Fill the same way. In a 47-page
+        // pool (46 usable), after two carrying rounds accrue 8 bypasses on
         // protected_cached (extending "earlier"'s 10 cached pages by 3 tokens),
-        // resident holds 28 pages at [88, 112) and the 4 unacknowledged carries
-        // b4..b7 hold 4 pages, leaving 0 free pages. protected_cached fails on
-        // capacity and ranked Fill still runs s1, s2 and s3 beside resident.
+        // resident holds 28 pages at [88, 112) and the 8 unacknowledged carries
+        // b0..b7 hold 8 pages, leaving 0 free pages without evicting "earlier".
+        // protected_cached fails on capacity and ranked Fill still runs s1, s2
+        // and s3 beside resident.
         batch_ = 16;
-        pages_ = 43;
+        pages_ = 47;
         Restart(6);
         config_.enable_short_prefill_first = true;
         config_.short_prefill_aging = ShortPrefillAging::kBypass;
@@ -2196,7 +2197,7 @@ TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
         const std::vector<std::int32_t> cached = MakeTokens(40, 5000);
         Publish("earlier", cached);
         SubmitPrompt("resident", MakeTokens(160, 1000));
-        CHECK(Round() == (PrefillRows{{"resident", 0, 32, 160}}));
+        CHECK(Round(/*ack=*/false) == (PrefillRows{{"resident", 0, 32, 160}}));
         SubmitPrompt("protected_cached", Extending(cached, {7001, 7002, 7003}));
         for (int round = 0; round < 2; ++round) {
             PrefillRows expected;
@@ -2207,12 +2208,12 @@ TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
                 expected.push_back({id, 0, 1, 1});
             }
             expected.push_back({"resident", 32 + 28 * round, 60 + 28 * round, 160});
-            CHECK(Round() == expected);
+            CHECK(Round(/*ack=*/false) == expected);
         }
         SubmitPrompt("s1", MakeTokens(1, 2000));
         SubmitPrompt("s2", MakeTokens(2, 3000));
         SubmitPrompt("s3", MakeTokens(3, 4000));
-        CHECK(Round() ==
+        CHECK(Round(/*ack=*/false) ==
               (PrefillRows{{"s1", 0, 1, 1}, {"s2", 0, 2, 2}, {"s3", 0, 3, 3}, {"resident", 88, 112, 160}}));
     }
 }
