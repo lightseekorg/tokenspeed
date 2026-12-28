@@ -87,12 +87,13 @@ class DSpark(DFlash):
         """Whether a greedy walk may propose bare token IDs.
 
         The walk takes the tiled sampler's greedy draw over the gathered head,
-        so a DP-shared head that gathers rows across DP replicas and the
-        bitwise envelopes' canonical draw keep q.
+        so the bitwise envelopes' canonical draw keeps q. A DP-shared head keeps
+        q unless the shard walk takes it: its gathered rows go through the
+        bound draft sampler.
         """
-        return (
-            not self._shares_dp_head or self.logits_processor.head_rows_replicated
-        ) and global_server_args_dict["numerics"] not in BITWISE_ENVELOPES
+        if self._shares_dp_head and not self._greedy_shards_tile_vocab():
+            return False
+        return global_server_args_dict["numerics"] not in BITWISE_ENVELOPES
 
     @override
     def bind_sampling_backend(self, sampling_backend: SamplingBackend) -> None:

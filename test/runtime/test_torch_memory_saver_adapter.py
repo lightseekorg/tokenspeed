@@ -3527,7 +3527,13 @@ def _check_shared_draft_workspace_on_cuda(runtime_kind):
             drafter.logits_processor = model.logits_processor
             drafter.bind_memory_saver_adapter(saver)
             states, slots = bind_greedy_block(
-                drafter, rows, width, vocab, "cuda", point_proposals=False
+                drafter,
+                rows,
+                width,
+                vocab,
+                "cuda",
+                point_proposals=False,
+                shares_dp_head=False,
             )
             hidden = torch.randn(
                 rows, width, config.hidden_size, dtype=torch.bfloat16, device="cuda"

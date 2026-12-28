@@ -81,7 +81,7 @@ def bind_greedy_block(
     device: torch.device | str,
     *,
     point_proposals: bool,
-    shares_dp_head: bool = False,
+    shares_dp_head: bool,
 ) -> tuple[RuntimeStates, torch.Tensor]:
     """Bind dense q rows, or point proposals, in reverse slot order, leaving slot zero reserved."""
     drafter.spec_num_tokens = width
@@ -166,6 +166,12 @@ def make_greedy_block(
             device=device, dtype=torch.bfloat16
         )
     states, slots = bind_greedy_block(
-        drafter, rows, width, vocab, device, point_proposals=point_proposals
+        drafter,
+        rows,
+        width,
+        vocab,
+        device,
+        point_proposals=point_proposals,
+        shares_dp_head=False,
     )
     return drafter, states, slots
