@@ -2870,9 +2870,9 @@ def test_the_bench_stands_in_for_the_absent_ranks_flags_as_raised(
     exactly ``(tag << 32) | 1``, as ``raise_flag_peers`` writes it, from
     the first launch on: ``Mailbox.poll_flags`` waits for that value, so a
     ghost flag of payload 0 stops the launch. A word of a fixed peer region
-    that the launch reads (ffz, ffzs, rz from 2 to 8 rows and cmbz at 8 rows:
-    zero-sentinel words, one copy) must read all ones, a word of value 0, whatever the
-    payloads and the tag: a zero word there would read as not yet written,
+    that the launch reads (ffz, ffzs, rz from 2 to 8 rows and cmbz at 8 or 16
+    rows: zero-sentinel words, one copy) must read all ones, a word of value 0,
+    whatever the payloads and the tag: a zero word there would read as not yet written,
     and its readers would wait for it."""
     plan = layer.layer_plan(
         full=full,
@@ -2915,7 +2915,8 @@ def test_the_bench_stands_in_for_the_absent_ranks_flags_as_raised(
             fixed = moe_tail.FIXED_PEERS + moe_tail.RZ_PEERS + moe_tail.CMBZ_PEERS
             for name in fixed:
                 if name not in read:
-                    continue  # rz at one row and past 8 rows, cmbz except at 8
+                    # rz at one row and past 8 rows, cmbz except at 8 and 16
+                    continue
                 n = moe_tail.fixed_row_words(name)
                 for row in range(rows):
                     base = 2 * plan.offset(name) + row * n
