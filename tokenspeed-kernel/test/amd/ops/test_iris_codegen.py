@@ -192,7 +192,8 @@ def test_iris_arch_policy_codegen(arch, world_size, input_published, tmp_path):
 
 @pytest.mark.skipif(not current_platform().is_cdna4, reason="gfx950 codegen")
 @pytest.mark.parametrize("exit_barrier", [False, True])
-def test_iris_pull_twoshot_stores_reach_l2_before_release(exit_barrier):
+@pytest.mark.parametrize("rank_ordered", [False, True])
+def test_iris_pull_twoshot_stores_reach_l2_before_release(exit_barrier, rank_ordered):
     """Every subgroup's partition stores reach L2 before the readiness release.
 
     All eight subgroups store the reduced partition, and one thread runs the
@@ -224,6 +225,7 @@ def test_iris_pull_twoshot_stores_reach_l2_before_release(exit_barrier):
         "ELEMENT_DTYPE": gl.bfloat16,
         "ELEMENTS_PER_WORD": 4,
         "EXIT_BARRIER": exit_barrier,
+        "RANK_ORDERED": rank_ordered,
         "PEER_PAYLOAD_LOAD_CACHE": policy.peer_payload_load,
         "PEER_SIGNAL_STORE_CACHE": policy.peer_signal_store,
         "residual": None,

@@ -638,6 +638,9 @@ def supports_gluon_fp32_router_gemv_mm_a16w16_gfx950(
         and n % block_n == 0
         and k % (split_k * waves * 16) == 0
         and mm_config is not None
+        # The shared launch's decode GEMM has no row tail (TAIL_M, a ninth
+        # config element).
+        and len(mm_config) == 8
         # Both halves run the same wave count, the launch's num_warps.
         and mm_config[3] * mm_config[4] == waves
     )

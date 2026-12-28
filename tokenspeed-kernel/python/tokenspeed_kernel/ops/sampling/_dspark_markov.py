@@ -27,6 +27,7 @@ from dataclasses import dataclass
 import torch
 
 _DSPARK_MARKOV_BLOCK_V: int = 2048
+_DSPARK_MARKOV_DIRECT_BLOCK_V: int = 4096
 
 __all__ = [
     "DsparkMarkovSampleWorkspace",
@@ -104,7 +105,12 @@ def dspark_markov_sample_workspace(
             "dspark_markov_sample_workspace requires max_rows >= 0, vocab_size > 0, "
             f"rank > 0; got {max_rows=} {vocab_size=} {rank=}"
         )
-    num_blocks = (vocab_size + _DSPARK_MARKOV_BLOCK_V - 1) // _DSPARK_MARKOV_BLOCK_V
+    # Preserve the 2048-column reduction geometry for bitwise and non-fused
+    # callers; direct recording uses 4096-column tiles to halve partial state.
+    block_size_v = (
+        _DSPARK_MARKOV_DIRECT_BLOCK_V if record_uncut_rows else _DSPARK_MARKOV_BLOCK_V
+    )
+    num_blocks = (vocab_size + block_size_v - 1) // block_size_v
     block_p = 1 << (num_blocks - 1).bit_length()
     # Stage 2 reads all softmax partials in every tile. A tile cannot
     # overwrite even its own partial until its peers have finished reading.
@@ -132,7 +138,7 @@ def dspark_markov_sample_workspace(
         seeds=torch.empty((max_rows,), dtype=torch.int64, device=device),
         vocab_size=vocab_size,
         rank=rank,
-        block_size_v=_DSPARK_MARKOV_BLOCK_V,
+        block_size_v=block_size_v,
         block_p=block_p,
         draw_stats=draw_stats,
     )

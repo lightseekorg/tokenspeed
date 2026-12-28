@@ -66,7 +66,7 @@ CacheCoordinator::CacheCoordinator(std::vector<CacheGroup> groups, std::int32_t 
                                    bool enable_l3_storage, BlockPool* host_pool, BlockPool* disk_pool,
                                    BlockPool* snapshot_pool, bool stream_device_cache_to_host,
                                    bool write_back_evictions, std::int64_t checkpoint_retention_requests,
-                                   std::int32_t checkpoint_retention_leaf_distance, bool reuse_device_pins)
+                                   std::int32_t checkpoint_retention_leaf_distance, bool use_pinned_entry_bound)
     : store_{std::move(groups),
              prefix_granularity,
              pool,
@@ -75,7 +75,7 @@ CacheCoordinator::CacheCoordinator(std::vector<CacheGroup> groups, std::int32_t 
              snapshot_pool,
              write_back_evictions,
              checkpoint_retention_leaf_distance,
-             reuse_device_pins},
+             use_pinned_entry_bound},
       stream_device_cache_to_host_{stream_device_cache_to_host && host_pool != nullptr},
       write_back_evictions_{write_back_evictions},
       history_{store_.Checkpoints(), checkpoint_retention_requests},
@@ -110,14 +110,13 @@ CacheCoordinator::RecoveryMetadata CacheCoordinator::TrackRecoveryMetadata(const
 }
 
 CacheCoordinator::~CacheCoordinator() {
-    // Dropping the groups releases their Host entries, which the boundary
-    // tree reports to the mutation sink. Its owner (the scheduler) is already
-    // tearing down, so the sink goes first.
+    // Teardown order: detach the external KV sink while the scheduler is
+    // tearing down, drain recorded write-back segments while the rank worker is
+    // still alive, shut down and join the rank worker, then clear groups before
+    // reverse member destruction.
     store_.SetMutationSink(nullptr);
-    // The recorded write-backs and the index entries point at the store's
-    // boundary tree and at the evictor's pending keys: drop them while both
-    // still exist.
     evictor_.ClearSegments();
+    evictor_.Shutdown();
     store_.ClearGroups();
 }
 
@@ -1971,7 +1970,7 @@ CacheCoordinator MakeCoordinator(std::span<const CacheGroupSpec> specs, std::int
                                  BlockPool& pool, bool enable_l3_storage, BlockPool* host_pool, BlockPool* disk_pool,
                                  BlockPool* snapshot_pool, bool stream_device_cache_to_host, bool write_back_evictions,
                                  std::int64_t checkpoint_retention_requests,
-                                 std::int32_t checkpoint_retention_leaf_distance, bool reuse_device_pins) {
+                                 std::int32_t checkpoint_retention_leaf_distance, bool use_pinned_entry_bound) {
     _assert(!specs.empty(), "MakeCoordinator requires at least one spec");
     _assert(prefix_granularity > 0, "prefix_granularity must be > 0");
     _assert(specs.size() <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()),
@@ -2012,7 +2011,7 @@ CacheCoordinator MakeCoordinator(std::span<const CacheGroupSpec> specs, std::int
                             write_back_evictions,
                             checkpoint_retention_requests,
                             checkpoint_retention_leaf_distance,
-                            reuse_device_pins};
+                            use_pinned_entry_bound};
 }
 
 }  // namespace tokenspeed

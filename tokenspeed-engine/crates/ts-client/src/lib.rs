@@ -76,7 +76,8 @@ mod error;
 mod handshake;
 
 pub use client::{
-    AddOutcome, AddStats, ClientListener, EngineClient, EngineLoad, OutputChunk, RequestStream,
+    AddOutcome, AddStats, ClientListener, EncodeSubmission, EngineClient, EngineLoad, InputError,
+    InputReservation, OutputChunk, RequestStream,
 };
 pub use config::{ClientConfig, LoadBalance, Routing};
 pub use error::{Error, Result, StreamError};
