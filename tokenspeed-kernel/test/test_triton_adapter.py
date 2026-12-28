@@ -57,6 +57,8 @@ def _load_adapter(*, is_npu):
                         modules[".".join(parts[: depth - 1])], parts[depth - 1], module
                     )
     modules["torch"].npu = SimpleNamespace(is_available=lambda: is_npu)
+    # Like a CUDA or Ascend torch build; the adapter picks its launch cache by it.
+    modules["torch"].version = SimpleNamespace(hip=None)
     if is_npu:
         provider = modules["tokenspeed_kernel_npu._triton"]
         for name in ("libdevice", "proton", "tl", "triton"):

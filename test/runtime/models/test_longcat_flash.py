@@ -685,7 +685,7 @@ class TestLongcatRowLayout:
             return hidden_states, hidden_states
 
         layer.comm_manager = SimpleNamespace(
-            should_fuse_input=lambda num_tokens: False,
+            should_fuse_input=lambda num_tokens, ctx: False,
             final_norm=lambda hidden, residual, ctx, norm: (hidden, None),
         )
         model = self._backbone(

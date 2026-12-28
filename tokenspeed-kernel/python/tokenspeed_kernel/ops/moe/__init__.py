@@ -66,6 +66,7 @@ __all__ = [
     "latent_moe_expert_shared",
     "latent_moe_input_projections",
     "try_latent_moe_input_projections",
+    "try_latent_moe_route_projections",
     "MEGA_GATE_MIN_TOKENS",
     "mega_gate_warmup_token_counts",
     "moe_apply",
@@ -539,15 +540,17 @@ REGION_ALIGNMENT = 128
 def packed_projection_weight_view(
     router_weight: torch.Tensor,
     routed_weight: torch.Tensor,
-    shared_gate_up_weight: torch.Tensor,
+    shared_gate_up_weight: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
-    """Return the single tensor backing three consecutive projection weights.
+    """Return the single tensor backing consecutive projection weights.
 
-    Returns ``None`` unless the three weights are contiguous rows of one
-    allocation in router/routed/shared order, which is what lets one GEMM read
-    them as a single operand.
+    Returns ``None`` unless the weights are contiguous rows of one allocation
+    in router/routed/shared order (router/routed without the shared weight),
+    which is what lets one GEMM read them as a single operand.
     """
-    parts = (router_weight, routed_weight, shared_gate_up_weight)
+    parts = (router_weight, routed_weight)
+    if shared_gate_up_weight is not None:
+        parts += (shared_gate_up_weight,)
     if not all(part.ndim == 2 and part.is_contiguous() for part in parts):
         return None
     hidden_size = router_weight.shape[1]
@@ -746,6 +749,83 @@ def try_latent_moe_input_projections(
             )
 
     return None
+
+
+def try_latent_moe_route_projections(
+    hidden_states: torch.Tensor,
+    router_weight: torch.Tensor,
+    routed_weight: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Project the router logits and routed latent in one pass, or return None.
+
+    For callers whose shared experts read other rows than the router, so the
+    shared gate/up cannot join the packed GEMM (attention DP with TP). The two
+    weights must be consecutive rows of one allocation
+    (:func:`packed_projection_weight_view`). Automatic selection declines
+    correctness references, so a caller keeps its separate projections where
+    no kernel serves.
+
+    Args:
+        hidden_states: ``[tokens, hidden_size]`` activation, at least one row.
+        router_weight: ``[num_experts, hidden_size]`` router weight.
+        routed_weight: ``[latent_size, hidden_size]`` routed down-projection
+            weight, the rows right after ``router_weight``.
+
+    Returns:
+        ``(router_logits, routed_input)``: contiguous FP32 ``[tokens,
+        num_experts]`` logits and the contiguous ``[tokens, latent_size]``
+        latent in the input dtype, or None.
+    """
+    if hidden_states.ndim != 2 or hidden_states.shape[0] < 1:
+        raise ValueError("hidden_states must have shape [tokens, hidden_size]")
+    tokens, hidden_size = hidden_states.shape
+    weights = (router_weight, routed_weight)
+    if any(
+        weight.ndim != 2
+        or weight.shape[1] != hidden_size
+        or weight.dtype != hidden_states.dtype
+        or weight.device != hidden_states.device
+        for weight in weights
+    ):
+        raise ValueError(
+            "projection weights must match the input width, dtype, and device"
+        )
+    signature = format_signature(
+        hidden_states=dense_tensor_format(hidden_states.dtype),
+        router_weight=dense_tensor_format(router_weight.dtype),
+        routed_weight=dense_tensor_format(routed_weight.dtype),
+    )
+    traits = {
+        "tokens": tokens,
+        "hidden_size": hidden_size,
+        "num_experts": router_weight.shape[0],
+        "latent_size": routed_weight.shape[0],
+        "inputs_contiguous": hidden_states.is_contiguous(),
+        "weights_packed": packed_projection_weight_view(*weights) is not None,
+    }
+    try:
+        kernel = select_kernel("moe", "latent_route_input", signature, traits=traits)
+    except NoKernelFoundError:
+        return None
+    spec = KernelRegistry.get().get_by_name(kernel.name)
+    assert spec is not None
+    if spec.priority == Priority.REFERENCE:
+        return None
+    ShapeCapture.get().record(
+        "moe", "latent_route_input", kernel.name, hidden_states.dtype, traits
+    )
+    with kernel_scope(
+        "moe",
+        "latent_route_input",
+        hidden_states.dtype,
+        kernel_name=kernel.name,
+        **traits,
+    ):
+        return kernel(
+            hidden_states=hidden_states,
+            router_weight=router_weight,
+            routed_weight=routed_weight,
+        )
 
 
 # ===-----------------------------------------------------------------------===#
@@ -2814,6 +2894,15 @@ def moe_plan(
         with_bias=with_bias,
         combine_order=combine_order,
     )
+    if (
+        weight_dtype == "fp8"
+        and traits.get("fp8_scale_block_shape") == (1, 32)
+        and current_platform().is_cdna4
+    ):
+        from tokenspeed_kernel.ops.moe.block_scaled import _validate_mxfp8_widths
+
+        _validate_mxfp8_widths(("mxfp8", "mxfp8"), hidden, ispp)
+
     traits["persistent_workspace"] = persistent_max_num_tokens_per_gpu is not None
     traits["locality_domain_weights"] = solution == "flashinfer_dual_domain"
 
@@ -2961,6 +3050,8 @@ def moe_plan(
         # (plan, w, num_tokens, top_k) -> buffers a fused router fills for
         # the kernel's routing launch (``routing_prepared``), or None.
         "prepare_routing": getattr(kernel.impl, "_tokenspeed_prepare_routing", None),
+        # (plan, w) -> the MoEInputQuantizer of w's input, or None.
+        "quantize_input": getattr(kernel.impl, "_tokenspeed_quantize_input", None),
         # (plan, w, num_tokens) -> MegaMoEStagingBuffers its producers write
         # (``x_quantized``, ``routing_staged``), or None.
         "prepare_mega_moe_staging_buffers": getattr(
@@ -3008,6 +3099,18 @@ def moe_plan(
         "internal_activation_dtype": internal_activation_dtype,
         "fp32_correction_bias": fp32_correction_bias,
     }
+
+
+def require_ue8m0_expert_scales(w: torch.nn.Module) -> None:
+    """Raise unless the experts' block scales are UE8M0 exponents in uint8.
+
+    The kernel traits name the scale block shape only, so FP32 [1, 32] scales
+    select the MXFP8 kernels too. These would read the floats as bytes.
+    """
+    for name in ("w13_weight_scale_inv", "w2_weight_scale_inv"):
+        dtype = getattr(w, name).dtype
+        if dtype != torch.uint8:
+            raise ValueError(f"MXFP8 experts need UE8M0 {name}, got {dtype}")
 
 
 def moe_process_weights(
@@ -3384,6 +3487,9 @@ import tokenspeed_kernel.ops.moe.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.marlin  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.native  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.triton  # noqa: E402,F401
+
+if current_platform().is_nvidia:
+    import tokenspeed_kernel.ops.moe.block_scaled  # noqa: E402,F401
 from tokenspeed_kernel.ops.moe.native import (
     torch_softmax_topk,
     torch_softmax_bias_topk,

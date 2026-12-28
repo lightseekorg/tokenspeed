@@ -434,7 +434,7 @@ def _resolved_model_dir(model_path: str, *, revision: str) -> str | None:
     if _is_object_store_uri(model_path):
         return None
     try:
-        from huggingface_hub import snapshot_download
+        from tokenspeed.runtime.model_hub import snapshot_download
 
         return snapshot_download(
             model_path,

@@ -75,3 +75,18 @@ def torch_attn_res_fwd(
         rs = (of.square().mean(-1, keepdim=True) + output_eps).rsqrt()
         out = (of * rs * out_norm_weight.float()).to(layer_residual.dtype)
     return out
+
+
+@register_kernel(
+    "residual",
+    "mhc_stream_mean",
+    name="torch_mhc_stream_mean",
+    solution="torch",
+    signatures=format_signatures(
+        ("residual",), "dense", {torch.bfloat16, torch.float16, torch.float32}
+    ),
+    priority=Priority.PORTABLE,
+)
+def torch_mhc_stream_mean(residual: torch.Tensor) -> torch.Tensor:
+    """Compute the mean across mHC residual streams with PyTorch."""
+    return residual.mean(dim=1)

@@ -35,7 +35,7 @@ protected:
     StorageLeaseIssuer() = default;
     StorageLeaseIssuer(const StorageLeaseIssuer&) = default;
     StorageLeaseIssuer& operator=(const StorageLeaseIssuer&) = default;
-    ~StorageLeaseIssuer() = default;
+    virtual ~StorageLeaseIssuer() = default;
     virtual void detach(std::uint64_t operation_id) noexcept = 0;
 };
 

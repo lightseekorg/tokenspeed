@@ -925,9 +925,9 @@ def test_dsa_decode_partitions_candidates_and_merges_gathered_heads(
         assert kwargs["q"].shape == (query_width, 8, 128)
         return torch.full((query_width, 8, 128), 7.0), torch.zeros(query_width, 8)
 
-    def combine(out, lse, *, group, rank, sink, keep_all_heads):
+    def combine(out, lse, *, group, rank, sink, keep_all_heads, local_partial):
         assert sink is None and group == backend.kvp_group
-        assert keep_all_heads is False
+        assert keep_all_heads is False and local_partial is None
         assert lse.shape == out.shape[:-1]
         return out[:, rank * 2 : (rank + 1) * 2]
 
@@ -1062,10 +1062,10 @@ def test_dsa_prefill_partitions_candidates_and_merges_gathered_heads(
         assert kwargs["q"].shape == (2, 8, 128)
         return torch.full((2, 8, 128), 7.0), torch.zeros(2, 8)
 
-    def combine(out, lse, *, group, rank, sink, keep_all_heads):
+    def combine(out, lse, *, group, rank, sink, keep_all_heads, local_partial):
         calls.append("combine")
         assert sink is None and group == backend.kvp_group
-        assert keep_all_heads is False
+        assert keep_all_heads is False and local_partial is None
         assert lse.shape == out.shape[:-1]
         return out[:, rank * 2 : (rank + 1) * 2]
 
@@ -1087,8 +1087,11 @@ def test_dsa_prefill_partitions_candidates_and_merges_gathered_heads(
         assert kwargs["solution"] is None and kwargs["slot_order"] == "selection"
         return torch.zeros((4, 2, 2, 65), dtype=torch.int32)
 
-    def combine_records(records, *, group, head_dim, partial_dtype, output_dtype, sink):
+    def combine_records(
+        records, *, group, head_dim, partial_dtype, output_dtype, sink, local_partial
+    ):
         calls.append("combine_records")
+        assert local_partial is None
         assert records.shape == (4, 2, 2, 65)
         assert group == backend.kvp_group and sink is None and head_dim == 128
         assert partial_dtype == output_dtype == torch.bfloat16

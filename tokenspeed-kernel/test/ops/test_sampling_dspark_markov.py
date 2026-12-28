@@ -29,14 +29,17 @@ import torch
 from tokenspeed_kernel.ops.sampling import (
     dspark_markov_sample_workspace,
     dspark_markov_softmax,
+    dspark_markov_softmax_inplace,
     dspark_probs_scatter_and_sample,
 )
 from tokenspeed_kernel.ops.sampling.packed_verify import (
     DRAFT_POS_HASH_MUL,
     RNG_TAG_DRAFT,
 )
+from tokenspeed_kernel.ops.sampling.triton import dspark_markov as dspark_markov_mod
 from tokenspeed_kernel.platform import current_platform
-from utils import assert_no_triton_compile
+from tokenspeed_kernel.thirdparty.deepgemm import has_cublaslt_gemm_nt
+from utils import assert_no_triton_compile, recorded_triton_launches
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
 
@@ -128,6 +131,7 @@ def _setup(
     ],
 )
 @pytest.mark.parametrize("record_uncut", [False, True])
+@pytest.mark.parametrize("inplace", [False, True])
 def test_dspark_markov_softmax_and_scatter_match_reference(
     rows: int,
     block: int,
@@ -136,7 +140,9 @@ def test_dspark_markov_softmax_and_scatter_match_reference(
     rank: int,
     offset: int,
     record_uncut: bool,
+    inplace: bool,
 ):
+    """Verify Markov softmax and scatter match FP32 reference across modes."""
     pool_rows = 24
     (
         base_logits,
@@ -156,6 +162,7 @@ def test_dspark_markov_softmax_and_scatter_match_reference(
         pool_rows=pool_rows,
         record_uncut=record_uncut,
     )
+    assert ws.block_size_v == (4096 if record_uncut else 2048)
     # Exercise an aligned partial tile and the same width on a misaligned view.
     if offset:
         backing = torch.full((rows, vocab + 2), -4.0, device="cuda")
@@ -187,11 +194,13 @@ def test_dspark_markov_softmax_and_scatter_match_reference(
     )
     anchor_ids = tokens[1 : 1 + rows, 0]
     tokens_before = tokens.clone()
+    base_before = base_logits.clone()
     storage = torch.full(
         (pool_rows, block, vocab + 2 * offset), -3.0, device="cuda", dtype=torch.float32
     )
     draft_probs = storage[:, :, offset : offset + vocab]
     draft_before = draft_probs.clone()
+    softmax_op = dspark_markov_softmax_inplace if inplace else dspark_markov_softmax
 
     prev = anchor_ids.clone()
     expected_tokens = []
@@ -200,7 +209,7 @@ def test_dspark_markov_softmax_and_scatter_match_reference(
         clamped = prev.clamp(0, vocab - 1).long()
         emb = embedding[clamped]
         bias_fp32 = emb.float() @ projection[:vocab].float().T
-        logits = base_logits[:, step, :vocab].float() + bias_fp32
+        logits = base_before[:, step, :vocab].float() + bias_fp32
         row_probs = []
         row_toks = []
         for r in range(rows):
@@ -224,7 +233,7 @@ def test_dspark_markov_softmax_and_scatter_match_reference(
         prev = torch.tensor(row_toks, device="cuda", dtype=torch.int32)
         expected_tokens.append(prev)
 
-        actual_p = dspark_markov_softmax(
+        actual_p = softmax_op(
             base_logits,
             step,
             anchor_ids,
@@ -263,6 +272,9 @@ def test_dspark_markov_softmax_and_scatter_match_reference(
             gather_next_embed=(step + 1 < block),
         )
 
+    if not inplace:
+        assert torch.equal(base_logits, base_before)
+
     if offset:
         assert (backing[:, [0, -1]] == -4.0).all()
         assert (storage[:, :, [0, -1]] == -3.0).all()
@@ -284,9 +296,17 @@ def test_dspark_markov_softmax_and_scatter_match_reference(
         )
 
 
-def test_dspark_markov_no_triton_recompilation_and_empty_rows():
+@pytest.mark.parametrize(
+    ("record_uncut", "inplace"),
+    [(False, False), (True, True)],
+)
+def test_dspark_markov_no_triton_recompilation_and_empty_rows(
+    record_uncut: bool,
+    inplace: bool,
+):
+    """Verify varying row counts and strides compile no new Triton kernels."""
     base_logits, emb, proj, t_pool, k_pool, p_pool, s_pool, ws = _setup(
-        18, 5, 2048, 2112, 64, pool_rows=16
+        18, 5, 2048, 2112, 64, pool_rows=16, record_uncut=record_uncut
     )
     slots = torch.arange(18, device="cuda") % 16
     write_slots = (slots + 3) % 16
@@ -294,8 +314,12 @@ def test_dspark_markov_no_triton_recompilation_and_empty_rows():
     draft_probs = torch.zeros((16, 5, 2048), device="cuda", dtype=torch.float32)
     out = torch.empty((18, 5), device="cuda", dtype=torch.int32)
     anchors = torch.arange(18, device="cuda", dtype=torch.int32) % 2048
+    direct_kw = (
+        {"write_slots": write_slots, "draft_probs": draft_probs} if record_uncut else {}
+    )
+    softmax_op = dspark_markov_softmax_inplace if inplace else dspark_markov_softmax
 
-    empty_out = dspark_markov_softmax(
+    empty_out = softmax_op(
         base_logits[:0],
         0,
         anchors[:0],
@@ -309,43 +333,69 @@ def test_dspark_markov_no_triton_recompilation_and_empty_rows():
         ws,
         2048,
         prepare_step_inputs=True,
+        **(
+            {"write_slots": write_slots[:0], "draft_probs": draft_probs}
+            if record_uncut
+            else {}
+        ),
     )
     assert empty_out.shape == (0, 2048)
 
     # Warm up both gather_next_embed={True, False}.
-    for step in range(5):
-        probs = dspark_markov_softmax(
-            base_logits,
-            step,
-            anchors,
-            emb,
-            proj,
-            slots,
-            t_pool,
-            k_pool,
-            p_pool,
-            s_pool,
-            ws,
-            2048,
-            prepare_step_inputs=(step == 0),
-        )
-        dspark_probs_scatter_and_sample(
-            probs,
-            write_slots,
-            draft_probs,
-            step,
-            ws.seeds[:18],
-            start_pos,
-            step + 1,
-            RNG_TAG_DRAFT,
-            emb,
-            out,
-            ws,
-            2048,
-            gather_next_embed=(step + 1 < 5),
-        )
+    warm_base = base_logits.clone()
+    with recorded_triton_launches() as launched:
+        for step in range(5):
+            probs = softmax_op(
+                warm_base,
+                step,
+                anchors,
+                emb,
+                proj,
+                slots,
+                t_pool,
+                k_pool,
+                p_pool,
+                s_pool,
+                ws,
+                2048,
+                prepare_step_inputs=(step == 0),
+                **direct_kw,
+            )
+            dspark_probs_scatter_and_sample(
+                probs,
+                write_slots,
+                draft_probs,
+                step,
+                ws.seeds[:18],
+                start_pos,
+                step + 1,
+                RNG_TAG_DRAFT,
+                emb,
+                out,
+                ws,
+                2048,
+                gather_next_embed=(step + 1 < 5),
+            )
+    if (
+        record_uncut
+        and inplace
+        and current_platform().is_nvidia
+        and has_cublaslt_gemm_nt()
+    ):
+        assert "_dspark_markov_stage1_readonly_kernel" in launched
 
-    with assert_no_triton_compile():
+    kernels = (
+        dspark_markov_mod._dspark_markov_init_kernel,
+        dspark_markov_mod._dspark_markov_stage1_kernel,
+        dspark_markov_mod._dspark_markov_stage1_vector_kernel,
+        dspark_markov_mod._dspark_markov_stage1_readonly_kernel,
+        dspark_markov_mod._dspark_markov_stage1_triton_dot_kernel,
+        dspark_markov_mod._dspark_markov_stage2_norm_kernel,
+        dspark_markov_mod._dspark_scatter_and_mass_kernel,
+        dspark_markov_mod._dspark_scatter_filtered_kernel,
+        dspark_markov_mod._dspark_select_and_embed_kernel,
+    )
+    with assert_no_triton_compile(*kernels):
         for rows in (1, 3, 7, 16, 17):
             strided_base = torch.cat(
                 [base_logits[:rows], torch.zeros_like(base_logits[:rows])], dim=-1
@@ -353,8 +403,13 @@ def test_dspark_markov_no_triton_recompilation_and_empty_rows():
             strided_out = torch.empty((rows, 10), device="cuda", dtype=torch.int32)[
                 :, :5
             ]
+            row_direct_kw = (
+                {"write_slots": write_slots[:rows], "draft_probs": draft_probs}
+                if record_uncut
+                else {}
+            )
             for step in range(5):
-                probs = dspark_markov_softmax(
+                probs = softmax_op(
                     strided_base,
                     step,
                     anchors[:rows],
@@ -368,6 +423,7 @@ def test_dspark_markov_no_triton_recompilation_and_empty_rows():
                     ws,
                     2048,
                     prepare_step_inputs=(step == 0),
+                    **row_direct_kw,
                 )
                 dspark_probs_scatter_and_sample(
                     probs,
@@ -384,6 +440,98 @@ def test_dspark_markov_no_triton_recompilation_and_empty_rows():
                     2048,
                     gather_next_embed=(step + 1 < 5),
                 )
+
+
+def test_dspark_markov_inplace_skips_overlapping_expanded_steps():
+    """Expanded step views must route through workspace without aliasing."""
+    rows, block, vocab, rank = 4, 3, 2048, 64
+    _, emb, proj, t_pool, k_pool, p_pool, s_pool, ws = _setup(
+        rows, block, vocab, vocab, rank, pool_rows=8, seed=29, record_uncut=True
+    )
+    gen = torch.Generator(device="cuda").manual_seed(31)
+    single_step = torch.randn((rows, 1, vocab), device="cuda", generator=gen)
+    before = single_step.clone()
+    expanded = single_step.expand(rows, block, vocab)
+    assert expanded.stride(1) == 0
+    slots = torch.arange(rows, device="cuda", dtype=torch.int32)
+    write_slots = slots.clone()
+    start_pos = torch.arange(rows, device="cuda", dtype=torch.int64) * 11
+    anchors = torch.tensor([3, 7, 11, 15], device="cuda", dtype=torch.int32)
+    draft_probs = torch.zeros((8, block, vocab), device="cuda", dtype=torch.float32)
+    ref_probs = torch.zeros_like(draft_probs)
+    out = torch.empty((rows, block), device="cuda", dtype=torch.int32)
+    ref_out = torch.empty_like(out)
+
+    for step in range(block):
+        p_in = dspark_markov_softmax_inplace(
+            expanded,
+            step,
+            anchors,
+            emb,
+            proj,
+            slots,
+            t_pool,
+            k_pool,
+            p_pool,
+            s_pool,
+            ws,
+            vocab,
+            prepare_step_inputs=(step == 0),
+            write_slots=write_slots,
+            draft_probs=draft_probs,
+        )
+        dspark_probs_scatter_and_sample(
+            p_in,
+            write_slots,
+            draft_probs,
+            step,
+            ws.seeds[:rows],
+            start_pos,
+            step + 1,
+            RNG_TAG_DRAFT,
+            emb,
+            out,
+            ws,
+            vocab,
+            gather_next_embed=(step + 1 < block),
+        )
+    assert torch.equal(single_step, before)
+
+    for step in range(block):
+        p_ref = dspark_markov_softmax(
+            expanded,
+            step,
+            anchors,
+            emb,
+            proj,
+            slots,
+            t_pool,
+            k_pool,
+            p_pool,
+            s_pool,
+            ws,
+            vocab,
+            prepare_step_inputs=(step == 0),
+            write_slots=write_slots,
+            draft_probs=ref_probs,
+        )
+        dspark_probs_scatter_and_sample(
+            p_ref,
+            write_slots,
+            ref_probs,
+            step,
+            ws.seeds[:rows],
+            start_pos,
+            step + 1,
+            RNG_TAG_DRAFT,
+            emb,
+            ref_out,
+            ws,
+            vocab,
+            gather_next_embed=(step + 1 < block),
+        )
+    torch.testing.assert_close(draft_probs, ref_probs, atol=0, rtol=0)
+    assert torch.equal(out, ref_out)
 
 
 @pytest.mark.parametrize(
@@ -473,8 +621,9 @@ def test_dspark_markov_scatter_beyond_2gb_and_matches_sample_probs(record_uncut)
     anchors = torch.tensor([13, 99], device="cuda", dtype=torch.int32)
     out = torch.empty((rows, block), device="cuda", dtype=torch.int32)
 
-    def normalize(workspace, **kwargs):
-        return dspark_markov_softmax(
+    def normalize(workspace, *, inplace: bool, **kwargs):
+        softmax_op = dspark_markov_softmax_inplace if inplace else dspark_markov_softmax
+        return softmax_op(
             base_logits,
             step,
             anchors,
@@ -499,11 +648,16 @@ def test_dspark_markov_scatter_beyond_2gb_and_matches_sample_probs(record_uncut)
         draft_probs[write_slots, 0] = -1
         if record_uncut:
             # Direct recording leaves workspace.probs invalid for these rows.
-            expected = normalize(replace(ws, draw_stats=None)).clone()
-            probs = normalize(ws, write_slots=write_slots, draft_probs=draft_probs)
+            expected = normalize(replace(ws, draw_stats=None), inplace=False).clone()
+            probs = normalize(
+                ws,
+                inplace=True,
+                write_slots=write_slots,
+                draft_probs=draft_probs,
+            )
             probs.fill_(float("nan"))
         else:
-            probs = expected = normalize(ws)
+            probs = expected = normalize(ws, inplace=False)
         position_delta = 1 + (step + 1) * DRAFT_POS_HASH_MUL
         dspark_probs_scatter_and_sample(
             probs,
