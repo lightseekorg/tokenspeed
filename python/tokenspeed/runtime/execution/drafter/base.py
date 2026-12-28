@@ -770,6 +770,8 @@ class HiddenStateDrafter(BaseDrafter):
     supports_pd_layerwise_finalization = True
     supports_speculative_sampling = True
     drafts_from_vocab_shard = True
+    # All ones: the draft top-k of ``--speculative-greedy-drafts``.
+    constant_slot_state = ("draft_sampler._draft_top_k",)
 
     def supports_point_proposals(self) -> bool:
         return True
