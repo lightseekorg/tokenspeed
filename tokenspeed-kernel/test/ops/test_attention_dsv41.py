@@ -3010,7 +3010,8 @@ class _FakeDeepGemm:
     """
 
     def __init__(self, history):
-        self.history = history
+        # The interpreter compares BF16 as uint16. Widen the rounded scores for the -inf mask.
+        self.history = history.float()
 
     def get_num_sms(self):
         return 4
@@ -3025,7 +3026,7 @@ class _FakeDeepGemm:
         rows = weights[:, 0].long()
         # DeepGEMM pads each BF16 row to 1024 bytes and returns the capacity.
         padded = -(-max_context_len // 512) * 512
-        logits = torch.full((rows.numel(), padded), torch.nan, dtype=torch.bfloat16)
+        logits = self.history.new_full((rows.numel(), padded), torch.nan)
         scored = torch.arange(max_context_len)[None, :] < context_lens.view(-1, 1)
         logits[:, :max_context_len] = self.history[rows, :max_context_len].masked_fill(
             ~scored, torch.nan
@@ -3171,6 +3172,10 @@ def test_native_index_topk_fused_selection_matches_the_separate_passes(
 
     monkeypatch.setattr(native, "_api", lambda queries: api)
     monkeypatch.setattr(indexer, "_warmup_sparse_mqa", lambda *args: None)
+    monkeypatch.setattr(indexer._sparse_workspace, "launch", lambda device, fn: fn())
+    # The CPU interpreter cannot execute CUDA grid dependency instructions.
+    monkeypatch.setattr(implementation, "pdl_enabled", lambda: False)
+    monkeypatch.setattr(indexer, "pdl_enabled", lambda: False)
     # _clean_logits strides its tiles with a loop the interpreter cannot run.
     monkeypatch.setattr(
         native, "clean_logits_for_selection", dsv41_clean_logits_for_selection
@@ -3361,6 +3366,7 @@ def test_prepared_sparse_geometry_is_the_scoring_geometry(monkeypatch):
     monkeypatch.setattr(indexer, "_normalize_candidate_blocks", Normalize())
     monkeypatch.setattr(indexer, "_mask_candidate_logits", Mask())
     monkeypatch.setattr(indexer, "_warmup_sparse_mqa", lambda *args: None)
+    monkeypatch.setattr(indexer._sparse_workspace, "launch", lambda device, fn: fn())
     monkeypatch.setattr(indexer, "deep_select_alignment", lambda: (1024, 32))
     monkeypatch.setattr(native, "_api_for", lambda heads, device: api)
     # Native sparse reads need 512-byte page strides.
