@@ -812,6 +812,35 @@ def _parse_finite_float(val: Any, field_name: str) -> float:
     return f
 
 
+def _validate_id_key(val: Any, field_name: str) -> str | int | float | None:
+    if val is None:
+        return None
+    if isinstance(val, bool) or not isinstance(val, (str, int, float)):
+        raise ValueError(
+            f"Invalid ownership ID for {field_name}: expected string or number, "
+            f"got {type(val).__name__}"
+        )
+    if isinstance(val, float) and not math.isfinite(val):
+        raise ValueError(f"Non-finite ownership ID for {field_name}: {val!r}")
+    return val
+
+
+def _validate_id_list(val: Any, field_name: str) -> list[str | int | float]:
+    if val is None:
+        return []
+    if not isinstance(val, list):
+        raise ValueError(
+            f"Invalid ownership ID list for {field_name}: expected list, "
+            f"got {type(val).__name__}"
+        )
+    out: list[str | int | float] = []
+    for item in val:
+        checked = _validate_id_key(item, f"{field_name}[]")
+        if checked is not None:
+            out.append(checked)
+    return out
+
+
 def _load_trace(trace_path: Path | None) -> list[dict[str, Any]]:
     if trace_path is None or not trace_path.is_file():
         return []
@@ -1218,6 +1247,9 @@ def build_collection_stats(
             raise ValueError(
                 f"Invalid cupti-utilization JSON in {files['util']}: scope missing string 'trace_label'"
             )
+        _validate_id_key(s.get("step_id"), "scopes[].step_id")
+        _validate_id_key(s.get("iter_id"), "scopes[].iter_id")
+        _validate_id_key(s.get("layer_id"), "scopes[].layer_id")
 
     raw_hw = util.get("hardware")
     if raw_hw is not None and not isinstance(raw_hw, dict):
@@ -1249,15 +1281,35 @@ def build_collection_stats(
 
     # Load timeline events for exact Op <-> GPU kernel attribution
     trace_events = _load_trace(files["trace"])
-    ts_event_by_key: dict[tuple[str, str | None], dict[str, Any]] = {}
+    ts_event_by_key: dict[tuple[str, Any], dict[str, Any]] = {}
     gpu_events: list[dict[str, Any]] = []
     for ev in trace_events:
         cat = ev.get("cat")
         if cat == "tokenspeed":
             args = ev.get("args") or {}
-            scope_label = args.get("scope")
+            scope_label = _validate_id_key(
+                args.get("scope"), "traceEvents[].args.scope"
+            )
+            ev_step_id = _validate_id_key(
+                args.get("step_id"), "traceEvents[].args.step_id"
+            )
+            for id_field in (
+                "scope_id",
+                "op_id",
+                "external_id",
+                "ext_id",
+                "correlation",
+                "corr_id",
+                "stream",
+                "device",
+            ):
+                _validate_id_key(args.get(id_field), f"traceEvents[].args.{id_field}")
+            for list_field in ("correlations", "graph_node_ids", "streams"):
+                _validate_id_list(
+                    args.get(list_field), f"traceEvents[].args.{list_field}"
+                )
             if scope_label:
-                ts_event_by_key[(scope_label, args.get("step_id"))] = ev
+                ts_event_by_key[(str(scope_label), ev_step_id)] = ev
         elif cat in ("kernel", "gpu_memcpy", "gpu_memset"):
             gpu_events.append(ev)
 
@@ -1270,12 +1322,12 @@ def build_collection_stats(
     # (eff_span is None), keeping timed multi-replay traces strictly O(M log M).
     # Unstepped indices avoid cross-step scans when step_id is known; full
     # indices recover unique owners when a summary has neither step_id nor spans.
-    gpu_unstepped_by_scope_label: dict[str, list[int]] = defaultdict(list)
+    gpu_unstepped_by_scope_label: dict[Any, list[int]] = defaultdict(list)
     gpu_unstepped_by_scope_id: dict[Any, list[int]] = defaultdict(list)
     gpu_unstepped_by_ext_id: dict[Any, list[int]] = defaultdict(list)
     gpu_unstepped_by_corr_id: dict[Any, list[int]] = defaultdict(list)
     gpu_unstepped_by_graph_node_id: dict[Any, list[int]] = defaultdict(list)
-    gpu_all_by_scope_label: dict[str, list[int]] = defaultdict(list)
+    gpu_all_by_scope_label: dict[Any, list[int]] = defaultdict(list)
     gpu_all_by_scope_id: dict[Any, list[int]] = defaultdict(list)
     gpu_all_by_ext_id: dict[Any, list[int]] = defaultdict(list)
     gpu_all_by_corr_id: dict[Any, list[int]] = defaultdict(list)
@@ -1286,46 +1338,62 @@ def build_collection_stats(
             cur_max = end
         gpu_max_end.append(cur_max)
         kargs = ev.get("args") or {}
-        kstep = kargs.get("step_id")
+        _validate_id_key(kargs.get("stream"), "traceEvents[].args.stream")
+        _validate_id_key(kargs.get("device"), "traceEvents[].args.device")
+        kstep = _validate_id_key(kargs.get("step_id"), "traceEvents[].args.step_id")
         if kstep is not None:
             gpu_by_step_id[kstep].append(g_idx)
-        ks = kargs.get("scope") or kargs.get("op_scope")
+        ks_primary = _validate_id_key(kargs.get("scope"), "traceEvents[].args.scope")
+        ks_alt = _validate_id_key(kargs.get("op_scope"), "traceEvents[].args.op_scope")
+        ks = ks_primary or ks_alt
         if ks is not None:
             gpu_all_by_scope_label[ks].append(g_idx)
             if kstep is None:
                 gpu_unstepped_by_scope_label[ks].append(g_idx)
-        ksid = kargs.get("scope_id")
+        ksid = _validate_id_key(kargs.get("scope_id"), "traceEvents[].args.scope_id")
+        ksid_alt = _validate_id_key(kargs.get("op_id"), "traceEvents[].args.op_id")
         if ksid is None:
-            ksid = kargs.get("op_id")
+            ksid = ksid_alt
         if ksid is not None:
             gpu_all_by_scope_id[ksid].append(g_idx)
             if kstep is None:
                 gpu_unstepped_by_scope_id[ksid].append(g_idx)
-        kext = kargs.get("external_id")
+        kext = _validate_id_key(
+            kargs.get("external_id"), "traceEvents[].args.external_id"
+        )
+        kext_alt = _validate_id_key(kargs.get("ext_id"), "traceEvents[].args.ext_id")
         if kext is None:
-            kext = kargs.get("ext_id")
+            kext = kext_alt
         if kext is not None:
             gpu_all_by_ext_id[kext].append(g_idx)
             if kstep is None:
                 gpu_unstepped_by_ext_id[kext].append(g_idx)
-        kcorr = kargs.get("correlation")
+        kcorr = _validate_id_key(
+            kargs.get("correlation"), "traceEvents[].args.correlation"
+        )
+        kcorr_alt = _validate_id_key(kargs.get("corr_id"), "traceEvents[].args.corr_id")
         if kcorr is None:
-            kcorr = kargs.get("corr_id")
+            kcorr = kcorr_alt
         if kcorr is not None:
             gpu_all_by_corr_id[kcorr].append(g_idx)
             if kstep is None:
                 gpu_unstepped_by_corr_id[kcorr].append(g_idx)
-        kgnid = kargs.get("orig_graph_node_id")
+        kgnid = _validate_id_key(
+            kargs.get("orig_graph_node_id"), "traceEvents[].args.orig_graph_node_id"
+        )
+        kgnid_alt = _validate_id_key(
+            kargs.get("graph_node_id"), "traceEvents[].args.graph_node_id"
+        )
         if kgnid is None:
-            kgnid = kargs.get("graph_node_id")
+            kgnid = kgnid_alt
         if kgnid is not None:
             gpu_all_by_graph_node_id[kgnid].append(g_idx)
             if kstep is None:
                 gpu_unstepped_by_graph_node_id[kgnid].append(g_idx)
 
     # Track how many op scopes across the whole summary own each explicit key,
-    # so iter_id-only summaries without step_id or trace spans only accept
-    # stepped GPU events whose key uniquely identifies a single owner.
+    # so spanless steps only accept ambiguous/unstepped GPU events whose key
+    # uniquely identifies a single owner.
     global_op_key_counts: Counter[tuple[str, Any]] = Counter()
     for sc in util["scopes"]:
         if sc.get("kind") != "op":
@@ -1336,34 +1404,53 @@ def build_collection_stats(
         global_op_key_counts[("scope", lbl)] += 1
         seen_sids: set[Any] = set()
         for sid_key in ("scope_id", "op_id"):
-            val = sc.get(sid_key)
+            val = _validate_id_key(sc.get(sid_key), f"scopes[].{sid_key}")
+            tval = _validate_id_key(
+                targs_sc.get(sid_key), f"traceEvents[].args.{sid_key}"
+            )
             if val is None:
-                val = targs_sc.get(sid_key)
+                val = tval
             if val is not None and val not in seen_sids:
                 seen_sids.add(val)
                 global_op_key_counts[("scope_id", val)] += 1
         seen_exts: set[Any] = set()
         for ext_key in ("external_id", "ext_id"):
-            val = sc.get(ext_key)
+            val = _validate_id_key(sc.get(ext_key), f"scopes[].{ext_key}")
+            tval = _validate_id_key(
+                targs_sc.get(ext_key), f"traceEvents[].args.{ext_key}"
+            )
             if val is None:
-                val = targs_sc.get(ext_key)
+                val = tval
             if val is not None and val not in seen_exts:
                 seen_exts.add(val)
                 global_op_key_counts[("ext_id", val)] += 1
         seen_corrs: set[Any] = set()
         for corr_key in ("correlation", "corr_id"):
-            val = sc.get(corr_key)
+            val = _validate_id_key(sc.get(corr_key), f"scopes[].{corr_key}")
+            tval = _validate_id_key(
+                targs_sc.get(corr_key), f"traceEvents[].args.{corr_key}"
+            )
             if val is None:
-                val = targs_sc.get(corr_key)
+                val = tval
             if val is not None and val not in seen_corrs:
                 seen_corrs.add(val)
                 global_op_key_counts[("corr_id", val)] += 1
-        for val in targs_sc.get("correlations") or sc.get("correlations") or ():
+        sc_corrs = _validate_id_list(sc.get("correlations"), "scopes[].correlations")
+        ta_corrs = _validate_id_list(
+            targs_sc.get("correlations"), "traceEvents[].args.correlations"
+        )
+        for val in ta_corrs or sc_corrs:
             if val not in seen_corrs:
                 seen_corrs.add(val)
                 global_op_key_counts[("corr_id", val)] += 1
         seen_gnids: set[Any] = set()
-        for val in targs_sc.get("graph_node_ids") or sc.get("graph_node_ids") or ():
+        sc_gnids = _validate_id_list(
+            sc.get("graph_node_ids"), "scopes[].graph_node_ids"
+        )
+        ta_gnids = _validate_id_list(
+            targs_sc.get("graph_node_ids"), "traceEvents[].args.graph_node_ids"
+        )
+        for val in ta_gnids or sc_gnids:
             if val not in seen_gnids:
                 seen_gnids.add(val)
                 global_op_key_counts[("graph_node_id", val)] += 1
@@ -1460,12 +1547,14 @@ def build_collection_stats(
                 if cval is not None:
                     _add_index(by_corr_id, cval, op_idx)
             for cval in targs.get("correlations") or oscope.get("correlations") or ():
-                _add_index(by_corr_id, cval, op_idx)
+                if cval is not None:
+                    _add_index(by_corr_id, cval, op_idx)
 
             for gnid in (
                 targs.get("graph_node_ids") or oscope.get("graph_node_ids") or ()
             ):
-                _add_index(by_graph_node_id, gnid, op_idx)
+                if gnid is not None:
+                    _add_index(by_graph_node_id, gnid, op_idx)
 
             ts_us = info["ts_us"]
             dur_us = info["dur_us_trace"]
@@ -1479,7 +1568,8 @@ def build_collection_stats(
                 if targs.get("stream") is not None:
                     op_streams.add(targs["stream"])
                 for st in targs.get("streams") or ():
-                    op_streams.add(st)
+                    if st is not None:
+                        op_streams.add(st)
                 op_dev = targs.get("device")
                 op_pid = tev.get("pid") if tev else None
                 span_entry = (ts_us, end_us, op_streams, op_dev, op_pid)
@@ -1507,26 +1597,38 @@ def build_collection_stats(
         elif step_id is not None:
             candidate_indices.update(gpu_by_step_id.get(step_id, ()))
             for lbl in by_scope_label:
-                candidate_indices.update(gpu_unstepped_by_scope_label.get(lbl, ()))
+                if global_op_key_counts[("scope", lbl)] == 1:
+                    candidate_indices.update(gpu_unstepped_by_scope_label.get(lbl, ()))
             for sid_val in by_scope_id:
-                candidate_indices.update(gpu_unstepped_by_scope_id.get(sid_val, ()))
+                if global_op_key_counts[("scope_id", sid_val)] == 1:
+                    candidate_indices.update(gpu_unstepped_by_scope_id.get(sid_val, ()))
             for ext_val in by_ext_id:
-                candidate_indices.update(gpu_unstepped_by_ext_id.get(ext_val, ()))
+                if global_op_key_counts[("ext_id", ext_val)] == 1:
+                    candidate_indices.update(gpu_unstepped_by_ext_id.get(ext_val, ()))
             for cval in by_corr_id:
-                candidate_indices.update(gpu_unstepped_by_corr_id.get(cval, ()))
+                if global_op_key_counts[("corr_id", cval)] == 1:
+                    candidate_indices.update(gpu_unstepped_by_corr_id.get(cval, ()))
             for gnid in by_graph_node_id:
-                candidate_indices.update(gpu_unstepped_by_graph_node_id.get(gnid, ()))
+                if global_op_key_counts[("graph_node_id", gnid)] == 1:
+                    candidate_indices.update(
+                        gpu_unstepped_by_graph_node_id.get(gnid, ())
+                    )
         else:
             for lbl in by_scope_label:
-                candidate_indices.update(gpu_all_by_scope_label.get(lbl, ()))
+                if global_op_key_counts[("scope", lbl)] == 1:
+                    candidate_indices.update(gpu_all_by_scope_label.get(lbl, ()))
             for sid_val in by_scope_id:
-                candidate_indices.update(gpu_all_by_scope_id.get(sid_val, ()))
+                if global_op_key_counts[("scope_id", sid_val)] == 1:
+                    candidate_indices.update(gpu_all_by_scope_id.get(sid_val, ()))
             for ext_val in by_ext_id:
-                candidate_indices.update(gpu_all_by_ext_id.get(ext_val, ()))
+                if global_op_key_counts[("ext_id", ext_val)] == 1:
+                    candidate_indices.update(gpu_all_by_ext_id.get(ext_val, ()))
             for cval in by_corr_id:
-                candidate_indices.update(gpu_all_by_corr_id.get(cval, ()))
+                if global_op_key_counts[("corr_id", cval)] == 1:
+                    candidate_indices.update(gpu_all_by_corr_id.get(cval, ()))
             for gnid in by_graph_node_id:
-                candidate_indices.update(gpu_all_by_graph_node_id.get(gnid, ()))
+                if global_op_key_counts[("graph_node_id", gnid)] == 1:
+                    candidate_indices.update(gpu_all_by_graph_node_id.get(gnid, ()))
 
         eps = 0.1
         bucket_sets: dict[int, set[int]] = {}
@@ -1653,9 +1755,9 @@ def build_collection_stats(
                 span_dur = max(0.0, t1 - t0)
                 mid_dist = abs((0.5 * (t0 + t1)) - mid)
                 cand_key = (
+                    contained_rank,
                     stream_rank,
                     dev_rank,
-                    contained_rank,
                     span_dur,
                     mid_dist,
                     op_idx,
@@ -1688,11 +1790,10 @@ def build_collection_stats(
             if not step_confirmed:
                 continue
 
-            # When a summary has neither step_id nor trace spans, a GPU event
-            # carrying a step_id may only match a key that uniquely identifies
-            # one op across the entire summary.
-            require_unique_global = (
-                step_id is None and eff_span is None and k_step is not None
+            # Without a time window, require a globally unique owner key unless
+            # both step and GPU event carry a matching step_id.
+            require_unique_global = eff_span is None and (
+                step_id is None or k_step is None
             )
 
             def _key_allowed(kind: str, val: Any) -> bool:
@@ -1835,6 +1936,9 @@ def build_collection_stats(
                 return False
             return True
 
+        def _span_contains(t0: float, t1: float, ets: float, eend: float) -> bool:
+            return (t0 - eps) <= ets and eend <= (t1 + eps)
+
         # Micro-pass 2a: unambiguous single-enclosing events (keeps O(active) memory)
         ambiguous_events: list[tuple[float, int, dict[str, Any]]] = []
         for mid, g_idx, ev, active_heap in _iter_active_spans(fallback_events):
@@ -1845,7 +1949,7 @@ def build_collection_stats(
                 assigned_by_op[op_idx].append(_to_kernel_record(ev))
                 global_assigned_gpu.add(g_idx)
                 k_stream = (ev.get("args") or {}).get("stream")
-                if k_stream is not None and (t0 - eps) <= ets and eend <= (t1 + eps):
+                if k_stream is not None and _span_contains(t0, t1, ets, eend):
                     inferred_op_streams[op_idx].add(k_stream)
             else:
                 ambiguous_events.append((mid, g_idx, ev))
@@ -1863,7 +1967,8 @@ def build_collection_stats(
             explicit_matches = [
                 cand[1]
                 for cand in active_heap
-                if _explicit_stream_dev_match(cand[4], cand[5], k_stream, k_dev)
+                if _span_contains(cand[2], cand[3], ets, eend)
+                and _explicit_stream_dev_match(cand[4], cand[5], k_stream, k_dev)
             ]
             if len(explicit_matches) == 1:
                 cand_op = explicit_matches[0]
@@ -1902,13 +2007,13 @@ def build_collection_stats(
             explicit_matches = [
                 cand[1]
                 for cand in active_heap
-                if _explicit_stream_dev_match(cand[4], cand[5], k_stream, k_dev)
+                if _span_contains(cand[2], cand[3], ets, eend)
+                and _explicit_stream_dev_match(cand[4], cand[5], k_stream, k_dev)
             ]
             edge_ops = [
                 cand
                 for cand in active_heap
-                if (cand[2] - eps) <= ets
-                and eend <= (cand[3] + eps)
+                if _span_contains(cand[2], cand[3], ets, eend)
                 and (abs(ets - cand[2]) <= eps or abs(eend - cand[3]) <= eps)
             ]
             if len(edge_ops) == 1:
@@ -1923,6 +2028,7 @@ def build_collection_stats(
                 )
                 claimed_by_other = k_stream is not None and any(
                     other[1] != cand_op
+                    and _span_contains(other[2], other[3], ets, eend)
                     and k_stream in (other[4] | inferred_op_streams[other[1]])
                     for other in active_heap
                 )
@@ -1933,9 +2039,10 @@ def build_collection_stats(
                         inferred_op_streams[cand_op].add(k_stream)
 
         # Micro-pass 2c: disambiguate remaining overlapped kernels.
-        # Ops with no known stream are treated as neutral (same rank as a
-        # matching inferred stream), penalizing only ops whose known streams
-        # exclude k_stream so containment and span length resolve same-stream overlaps.
+        # Full containment is checked first because each op span covers its own
+        # GPU events; among containing spans, explicit stream matches and
+        # non-conflicting inferred streams resolve concurrent overlaps while
+        # neutral unknown-stream ops fall back to shorter span length.
         for mid, g_idx, ev, active_heap in _iter_active_spans(ambiguous_events):
             kargs = ev.get("args") or {}
             k_stream = kargs.get("stream")
@@ -1947,6 +2054,7 @@ def build_collection_stats(
             best_key: tuple[int, int, int, int, float, float, int] | None = None
             best_op: int | None = None
             for _, op_idx, t0, t1, op_streams, op_dev, op_pid in active_heap:
+                contained_rank = 0 if _span_contains(t0, t1, ets, eend) else 1
                 explicit_stream_rank = (
                     0
                     if _explicit_stream_dev_match(op_streams, op_dev, k_stream, k_dev)
@@ -1972,14 +2080,13 @@ def build_collection_stats(
                     )
                     else 1
                 )
-                contained_rank = 0 if ((t0 - eps) <= ets and eend <= (t1 + eps)) else 1
                 span_dur = max(0.0, t1 - t0)
                 mid_dist = abs((0.5 * (t0 + t1)) - mid)
                 cand_key = (
+                    contained_rank,
                     explicit_stream_rank,
                     inferred_stream_mismatch,
                     dev_rank,
-                    contained_rank,
                     span_dur,
                     mid_dist,
                     op_idx,
@@ -2745,7 +2852,7 @@ def build_collection_stats(
                 if not lr["is_draft"] and lr["gpu_duration_ns"] is not None
             )
         fallback_layer_e2e_ns /= n_s
-        e2e_denom_ns = (
+        e2e_denom_ns: float | None = (
             avg_main_e2e_ns
             if avg_main_e2e_ns is not None and avg_main_e2e_ns > 0
             else (
@@ -2754,7 +2861,7 @@ def build_collection_stats(
                 else (
                     avg_draft_e2e_ns
                     if avg_draft_e2e_ns is not None and avg_draft_e2e_ns > 0
-                    else 1.0
+                    else None
                 )
             )
         )
@@ -2994,7 +3101,7 @@ def build_collection_stats(
                             "dur_ns": 0.0,
                             "dur_valid_count": 0,
                             "dur_by_unit": defaultdict(float),
-                            "kernels_by_unit": defaultdict(list),
+                            "timed_kernels_by_unit": defaultdict(list),
                             "dur_valid_invocations": set(),
                             "dur_unavail_invocations": set(),
                             "active_ns": 0.0,
@@ -3013,10 +3120,10 @@ def build_collection_stats(
                         g["dur_valid_count"] += 1
                         g["dur_by_unit"][b_idx] += o["gpu_duration_ns"]
                         g["dur_valid_invocations"].add(b_idx)
+                        if o["kernels"]:
+                            g["timed_kernels_by_unit"][b_idx].extend(o["kernels"])
                     else:
                         g["dur_unavail_invocations"].add(b_idx)
-                    if o["kernels"]:
-                        g["kernels_by_unit"][b_idx].extend(o["kernels"])
                     if o["gpu_active_ns"] is not None:
                         g["active_ns"] += o["gpu_active_ns"]
                     g["bus_bytes"] += o["bus_bytes"]
@@ -3097,7 +3204,7 @@ def build_collection_stats(
                         )
                         k_acc = _new_kernel_acc()
                         for u in complete_valid:
-                            for k in acc["kernels_by_unit"].get(u, ()):
+                            for k in acc["timed_kernels_by_unit"].get(u, ()):
                                 _add_kernel_record(k_acc, k)
                         k_denom = complete_denom
                         timing_partial = False
@@ -3118,7 +3225,7 @@ def build_collection_stats(
                         )
                         k_acc = _new_kernel_acc()
                         for u in acc["dur_valid_invocations"]:
-                            for k in acc["kernels_by_unit"].get(u, ()):
+                            for k in acc["timed_kernels_by_unit"].get(u, ()):
                                 _add_kernel_record(k_acc, k)
                         k_denom = partial_denom if partial_denom > 0 else divisor
                         timing_partial = d_ns is not None
@@ -3190,7 +3297,7 @@ def build_collection_stats(
                     ),
                     "e2e_ratio_pct": (
                         round((step_op_dur_ns / e2e_denom_ns * 100.0), 3)
-                        if step_op_dur_ns is not None
+                        if step_op_dur_ns is not None and e2e_denom_ns is not None
                         else None
                     ),
                     "flops": m["flops"],
@@ -3274,8 +3381,8 @@ def build_collection_stats(
                     ),
                     "e2e_ratio_pct": (
                         round((step_dur_ns / e2e_denom_ns * 100.0), 3)
-                        if step_dur_ns is not None
-                        else 0.0
+                        if step_dur_ns is not None and e2e_denom_ns is not None
+                        else None
                     ),
                     "mfu": round(l_mfu * 100.0, 2) if l_mfu is not None else None,
                     "mbu": round(l_mbu * 100.0, 2) if l_mbu is not None else None,
@@ -3430,7 +3537,7 @@ def build_collection_stats(
                             "module": o["module"],
                             "dur_ns_sum": 0.0,
                             "dur_by_inst": defaultdict(float),
-                            "kernels_by_inst": defaultdict(list),
+                            "timed_kernels_by_inst": defaultdict(list),
                             "dur_valid_insts": set(),
                             "dur_unavail_insts": set(),
                             "calls_total": 0,
@@ -3448,10 +3555,10 @@ def build_collection_stats(
                         a["dur_ns_sum"] += o["gpu_duration_ns"]
                         a["dur_by_inst"][inst_idx] += o["gpu_duration_ns"]
                         a["dur_valid_insts"].add(inst_idx)
+                        if o["kernels"]:
+                            a["timed_kernels_by_inst"][inst_idx].extend(o["kernels"])
                     else:
                         a["dur_unavail_insts"].add(inst_idx)
-                    if o["kernels"]:
-                        a["kernels_by_inst"][inst_idx].extend(o["kernels"])
                     _add_op_metric_sample(
                         a,
                         dur=o["gpu_duration_ns"],
@@ -3476,7 +3583,7 @@ def build_collection_stats(
                     )
                     k_acc = _new_kernel_acc()
                     for u in complete_valid_insts:
-                        for k in a["kernels_by_inst"].get(u, ()):
+                        for k in a["timed_kernels_by_inst"].get(u, ()):
                             _add_kernel_record(k_acc, k)
                     k_denom = complete_denom
                     timing_partial = False
@@ -3491,7 +3598,7 @@ def build_collection_stats(
                     )
                     k_acc = _new_kernel_acc()
                     for u in a["dur_valid_insts"]:
-                        for k in a["kernels_by_inst"].get(u, ()):
+                        for k in a["timed_kernels_by_inst"].get(u, ()):
                             _add_kernel_record(k_acc, k)
                     k_denom = (
                         partial_denom
@@ -3563,12 +3670,12 @@ def build_collection_stats(
                         ),
                         "e2e_ratio_pct": (
                             round((d_avg * 1e3 / e2e_denom_ns * 100.0), 3)
-                            if d_avg is not None
+                            if d_avg is not None and e2e_denom_ns is not None
                             else None
                         ),
                         "group_e2e_ratio_pct": (
                             round((d_total * 1e3 / e2e_denom_ns * 100.0), 2)
-                            if d_total is not None
+                            if d_total is not None and e2e_denom_ns is not None
                             else None
                         ),
                         "flops": m["flops"],
@@ -3670,11 +3777,13 @@ def build_collection_stats(
                     ),
                     "single_e2e_ratio_pct": (
                         round((avg_dur_us * 1e3 / e2e_denom_ns * 100.0), 2)
-                        if avg_dur_us is not None
-                        else 0.0
+                        if avg_dur_us is not None and e2e_denom_ns is not None
+                        else None
                     ),
-                    "total_e2e_ratio_pct": round(
-                        (total_dur_us * 1e3 / e2e_denom_ns * 100.0), 2
+                    "total_e2e_ratio_pct": (
+                        round((total_dur_us * 1e3 / e2e_denom_ns * 100.0), 2)
+                        if valid_raw_dur and e2e_denom_ns is not None
+                        else None
                     ),
                     "mfu": (
                         round(_weighted_avg(mfus_g) * 100.0, 2) if mfus_g else None
@@ -3758,7 +3867,7 @@ def build_collection_stats(
                         "dur_ns": 0.0,
                         "dur_valid_count": 0,
                         "dur_by_step": defaultdict(float),
-                        "kernels_by_step": defaultdict(list),
+                        "timed_kernels_by_step": defaultdict(list),
                         "dur_valid_steps": set(),
                         "dur_unavail_steps": set(),
                         "no_compute": o["no_model_float_compute"],
@@ -3773,10 +3882,10 @@ def build_collection_stats(
                     a["dur_valid_count"] += 1
                     a["dur_by_step"][s_idx] += o["gpu_duration_ns"]
                     a["dur_valid_steps"].add(s_idx)
+                    if o["kernels"]:
+                        a["timed_kernels_by_step"][s_idx].extend(o["kernels"])
                 else:
                     a["dur_unavail_steps"].add(s_idx)
-                if o["kernels"]:
-                    a["kernels_by_step"][s_idx].extend(o["kernels"])
                 a["op_count"] += o["op_count"]
                 a["cov_count"] += o["covered_op_count"]
                 a["layer_types"][ltype] += 1
@@ -3806,7 +3915,7 @@ def build_collection_stats(
                 )
                 k_acc = _new_kernel_acc()
                 for u in complete_valid_steps:
-                    for k in a["kernels_by_step"].get(u, ()):
+                    for k in a["timed_kernels_by_step"].get(u, ()):
                         _add_kernel_record(k_acc, k)
                 k_denom = complete_denom
                 timing_partial = False
@@ -3821,7 +3930,7 @@ def build_collection_stats(
                 )
                 k_acc = _new_kernel_acc()
                 for u in a["dur_valid_steps"]:
-                    for k in a["kernels_by_step"].get(u, ()):
+                    for k in a["timed_kernels_by_step"].get(u, ()):
                         _add_kernel_record(k_acc, k)
                 k_denom = partial_denom if partial_denom > 0 else n_s
                 timing_partial = d_ns is not None
@@ -3891,7 +4000,7 @@ def build_collection_stats(
                     ),
                     "e2e_ratio_pct": (
                         round((d_ns / e2e_denom_ns * 100.0), 2)
-                        if d_ns is not None
+                        if d_ns is not None and e2e_denom_ns is not None
                         else None
                     ),
                     "flops": m["flops"],
@@ -3942,123 +4051,126 @@ def build_collection_stats(
             else:
                 r["cum_e2e_pct"] = None
 
-        # Functional Module E2E Composition
-        mod_e2e_acc: dict[str, float] = defaultdict(float)
-        mod_layer_cnt: dict[str, set[str]] = defaultdict(set)
-        for o in global_ops_out:
-            if (
-                o["module"] in ("Draft", "Unresolved")
-                or o["primary_layer_type"] == "Ambiguous"
-                or o["total_dur_us"] is None
-            ):
-                continue
-            mod_e2e_acc[o["module"]] += o["total_dur_us"]
-        for lrec in layers_out:
-            if lrec["is_draft"]:
-                continue
-            for m in (lrec.get("module_breakdown_us") or {}).keys():
-                mod_layer_cnt[m].add(lrec["key"])
+        # Functional Module E2E Composition (omitted when no measured E2E denominator exists)
+        module_comp: list[dict[str, Any]] = []
+        comp: list[dict[str, Any]] = []
+        if e2e_denom_ns is not None:
+            mod_e2e_acc: dict[str, float] = defaultdict(float)
+            mod_layer_cnt: dict[str, set[str]] = defaultdict(set)
+            for o in global_ops_out:
+                if (
+                    o["module"] in ("Draft", "Unresolved")
+                    or o["primary_layer_type"] == "Ambiguous"
+                    or o["total_dur_us"] is None
+                ):
+                    continue
+                mod_e2e_acc[o["module"]] += o["total_dur_us"]
+            for lrec in layers_out:
+                if lrec["is_draft"]:
+                    continue
+                for m in (lrec.get("module_breakdown_us") or {}).keys():
+                    mod_layer_cnt[m].add(lrec["key"])
 
-        module_comp = []
-        total_mod_e2e_us = 0.0
-        for m, us in sorted(mod_e2e_acc.items(), key=lambda z: -z[1]):
-            if us <= 0:
-                continue
-            total_mod_e2e_us += us
-            lcnt = len(mod_layer_cnt.get(m, set()))
-            m_label = f"{m} (×{lcnt} layers)" if lcnt > 0 else m
-            module_comp.append(
-                {
-                    "key": f"mod::{m}",
-                    "module": m,
-                    "label": m_label,
-                    "color": merged_module_meta.get(m, {"color": "#64748B"})["color"],
-                    "dur_ms": round(us / 1e3, 3),
-                    "pct": round(us * 1e3 / e2e_denom_ns * 100.0, 2),
-                    "filter_module": m,
-                }
+            total_mod_e2e_us = 0.0
+            for m, us in sorted(mod_e2e_acc.items(), key=lambda z: -z[1]):
+                if us <= 0:
+                    continue
+                total_mod_e2e_us += us
+                lcnt = len(mod_layer_cnt.get(m, set()))
+                m_label = f"{m} (×{lcnt} layers)" if lcnt > 0 else m
+                module_comp.append(
+                    {
+                        "key": f"mod::{m}",
+                        "module": m,
+                        "label": m_label,
+                        "color": merged_module_meta.get(m, {"color": "#64748B"})[
+                            "color"
+                        ],
+                        "dur_ms": round(us / 1e3, 3),
+                        "pct": round(us * 1e3 / e2e_denom_ns * 100.0, 2),
+                        "filter_module": m,
+                    }
+                )
+            has_untimed_main_op = any(
+                o["module"] not in ("Draft", "Unresolved")
+                and o["primary_layer_type"] != "Ambiguous"
+                and (o["total_dur_us"] is None or o.get("timing_coverage_partial"))
+                for o in global_ops_out
             )
-        has_untimed_main_op = any(
-            o["module"] not in ("Draft", "Unresolved")
-            and o["primary_layer_type"] != "Ambiguous"
-            and (o["total_dur_us"] is None or o.get("timing_coverage_partial"))
-            for o in global_ops_out
-        )
-        ref_e2e_us = (
-            (avg_main_e2e_ns / 1e3)
-            if avg_main_e2e_ns is not None
-            else (e2e_denom_ns / 1e3)
-        )
-        mod_gap_us = max(0.0, ref_e2e_us - total_mod_e2e_us)
-        if mod_gap_us > ref_e2e_us * 0.008:
-            module_comp.append(
-                {
-                    "key": "mod::gap",
-                    "module": (
-                        "Untimed / Unscoped"
-                        if has_untimed_main_op
-                        else "Bubble / Unscoped"
-                    ),
-                    "label": (
-                        "Untimed / Unclassified"
-                        if has_untimed_main_op
-                        else "Bubble / Unclassified"
-                    ),
-                    "color": "#CBD5E1",
-                    "dur_ms": round(mod_gap_us / 1e3, 3),
-                    "pct": round(mod_gap_us * 1e3 / e2e_denom_ns * 100.0, 2),
-                    "filter_module": None,
-                }
+            ref_e2e_us = (
+                (avg_main_e2e_ns / 1e3)
+                if avg_main_e2e_ns is not None
+                else (e2e_denom_ns / 1e3)
             )
+            mod_gap_us = max(0.0, ref_e2e_us - total_mod_e2e_us)
+            if mod_gap_us > ref_e2e_us * 0.008:
+                module_comp.append(
+                    {
+                        "key": "mod::gap",
+                        "module": (
+                            "Untimed / Unscoped"
+                            if has_untimed_main_op
+                            else "Bubble / Unscoped"
+                        ),
+                        "label": (
+                            "Untimed / Unclassified"
+                            if has_untimed_main_op
+                            else "Bubble / Unclassified"
+                        ),
+                        "color": "#CBD5E1",
+                        "dur_ms": round(mod_gap_us / 1e3, 3),
+                        "pct": round(mod_gap_us * 1e3 / e2e_denom_ns * 100.0, 2),
+                        "filter_module": None,
+                    }
+                )
 
-        # Layer-Type E2E Composition
-        comp = []
-        main_layers_sum_us = 0.0
-        for lt in layer_types_out:
-            if lt["layer_type"] == "Draft":
-                continue
-            seg_us = lt["total_dur_ms"] * 1e3
-            main_layers_sum_us += seg_us
-            comp.append(
-                {
-                    "key": lt["key"],
-                    "label": f"{lt['label']} (×{lt['count']})",
-                    "color": lt["color"],
-                    "dur_ms": lt["total_dur_ms"],
-                    "pct": round(seg_us * 1e3 / e2e_denom_ns * 100.0, 2),
-                    "drill_key": lt["key"],
-                }
+            # Layer-Type E2E Composition
+            main_layers_sum_us = 0.0
+            for lt in layer_types_out:
+                if lt["layer_type"] == "Draft":
+                    continue
+                seg_us = lt["total_dur_ms"] * 1e3
+                main_layers_sum_us += seg_us
+                comp.append(
+                    {
+                        "key": lt["key"],
+                        "label": f"{lt['label']} (×{lt['count']})",
+                        "color": lt["color"],
+                        "dur_ms": lt["total_dur_ms"],
+                        "pct": round(seg_us * 1e3 / e2e_denom_ns * 100.0, 2),
+                        "drill_key": lt["key"],
+                    }
+                )
+            non_layer_main_us = sum(
+                o["total_dur_us"]
+                for o in global_ops_out
+                if o["primary_layer_type"] == "Non-Layer"
+                and o["module"] != "Draft"
+                and o["total_dur_us"] is not None
             )
-        non_layer_main_us = sum(
-            o["total_dur_us"]
-            for o in global_ops_out
-            if o["primary_layer_type"] == "Non-Layer"
-            and o["module"] != "Draft"
-            and o["total_dur_us"] is not None
-        )
-        if non_layer_main_us > 0:
-            comp.append(
-                {
-                    "key": "non_layer",
-                    "label": "Non-Layer (LM Head / Emb)",
-                    "color": "#059669",
-                    "dur_ms": round(non_layer_main_us / 1e3, 3),
-                    "pct": round(non_layer_main_us * 1e3 / e2e_denom_ns * 100.0, 2),
-                    "drill_key": None,
-                }
-            )
-        residual_us = max(0.0, ref_e2e_us - main_layers_sum_us - non_layer_main_us)
-        if residual_us > ref_e2e_us * 0.005:
-            comp.append(
-                {
-                    "key": "other_gap",
-                    "label": "Inter-Layer Gap / Unscoped",
-                    "color": "#CBD5E1",
-                    "dur_ms": round(residual_us / 1e3, 3),
-                    "pct": round(residual_us * 1e3 / e2e_denom_ns * 100.0, 2),
-                    "drill_key": None,
-                }
-            )
+            if non_layer_main_us > 0:
+                comp.append(
+                    {
+                        "key": "non_layer",
+                        "label": "Non-Layer (LM Head / Emb)",
+                        "color": "#059669",
+                        "dur_ms": round(non_layer_main_us / 1e3, 3),
+                        "pct": round(non_layer_main_us * 1e3 / e2e_denom_ns * 100.0, 2),
+                        "drill_key": None,
+                    }
+                )
+            residual_us = max(0.0, ref_e2e_us - main_layers_sum_us - non_layer_main_us)
+            if residual_us > ref_e2e_us * 0.005:
+                comp.append(
+                    {
+                        "key": "other_gap",
+                        "label": "Inter-Layer Gap / Unscoped",
+                        "color": "#CBD5E1",
+                        "dur_ms": round(residual_us / 1e3, 3),
+                        "pct": round(residual_us * 1e3 / e2e_denom_ns * 100.0, 2),
+                        "drill_key": None,
+                    }
+                )
 
         main_bubble_ns = (
             max(0.0, avg_main_e2e_ns - avg_main_active_ns)
@@ -4087,7 +4199,7 @@ def build_collection_stats(
                 ),
                 "main_bubble_pct": (
                     round(main_bubble_ns / e2e_denom_ns * 100.0, 2)
-                    if main_bubble_ns is not None
+                    if main_bubble_ns is not None and e2e_denom_ns is not None
                     else None
                 ),
                 "draft_e2e_ms": (

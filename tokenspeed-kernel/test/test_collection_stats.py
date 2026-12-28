@@ -25,6 +25,7 @@ from __future__ import annotations
 import gzip
 import json
 import logging
+import os
 import re
 import threading
 import urllib.error
@@ -4900,3 +4901,527 @@ def test_same_stream_overlap_explicit_stream_priority_and_iter_only_stepped_even
         "k_unique_stepped"
     ]
     assert iter0_ops["gemm.repeated"]["kernels"] == []
+
+
+def test_containment_priority_partial_kernels_null_e2e_and_id_validation(
+    tmp_path: Path,
+) -> None:
+    # 1. Full containment beats inferred/explicit stream priority:
+    #    (a) Outer op A [0, 100] has stream-1 edge kernels [0, 4] and [96, 100] plus an
+    #        interior stream-2 kernel [5, 95] touching neither edge, while inner op B [40, 60]
+    #        has stream-1 kernels [40, 48] and [52, 60]. A must keep [5, 95].
+    #    (b) Overlapping ops [200, 300] (explicit stream=1) and [285, 315] (undeclared)
+    #        with matching stream-1 kernels [200, 300] and [285, 315] (plus a second pair
+    #        where the trailing kernel [485, 510] does not touch the end boundary):
+    #        each op must keep only the kernels contained in its own span.
+    ct_dir = tmp_path / "containment_cases" / "utilization"
+    ct_dir.mkdir(parents=True)
+    ct_l0 = "layer=0 | model.layers.0 | rank=0 iter=0 call=0 | ts.profile/ct/0/layer/0/0/0/None"
+    ct_a = (
+        "layer=0 | op=moe.outer_int | rank=0 iter=0 call=0 | ts.profile/ct/0/op/0/0/0/0"
+    )
+    ct_b = "layer=0 | op=gemm.inner_int | rank=0 iter=0 call=1 | ts.profile/ct/0/op/0/0/0/1"
+    ct_ov0 = (
+        "layer=0 | op=gemm.ov_decl | rank=0 iter=0 call=2 | ts.profile/ct/0/op/0/0/0/2"
+    )
+    ct_ov1 = (
+        "layer=0 | op=gemm.ov_undec | rank=0 iter=0 call=3 | ts.profile/ct/0/op/0/0/0/3"
+    )
+    ct_ov2 = (
+        "layer=0 | op=gemm.ov_decl2 | rank=0 iter=0 call=4 | ts.profile/ct/0/op/0/0/0/4"
+    )
+    ct_ov3 = "layer=0 | op=gemm.ov_undec2 | rank=0 iter=0 call=5 | ts.profile/ct/0/op/0/0/0/5"
+    (ct_dir / "rank-0.cupti-utilization.json").write_text(
+        json.dumps(
+            {
+                "schema": "tokenspeed.cupti_utilization/v1",
+                "run_id": "containment-cases",
+                "rank": 0,
+                "hardware": {"name": "Test GPU"},
+                "scopes": [
+                    {
+                        "kind": "layer",
+                        "trace_label": ct_l0,
+                        "layer_id": 0,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "step_id": "s0",
+                        "gpu_duration_ns": 600_000.0,
+                    },
+                    {
+                        "kind": "op",
+                        "trace_label": ct_a,
+                        "layer_id": 0,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "step_id": "s0",
+                        "gpu_duration_ns": 100_000.0,
+                    },
+                    {
+                        "kind": "op",
+                        "trace_label": ct_b,
+                        "layer_id": 0,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "step_id": "s0",
+                        "gpu_duration_ns": 20_000.0,
+                    },
+                    {
+                        "kind": "op",
+                        "trace_label": ct_ov0,
+                        "layer_id": 0,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "step_id": "s0",
+                        "gpu_duration_ns": 100_000.0,
+                    },
+                    {
+                        "kind": "op",
+                        "trace_label": ct_ov1,
+                        "layer_id": 0,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "step_id": "s0",
+                        "gpu_duration_ns": 30_000.0,
+                    },
+                    {
+                        "kind": "op",
+                        "trace_label": ct_ov2,
+                        "layer_id": 0,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "step_id": "s0",
+                        "gpu_duration_ns": 100_000.0,
+                    },
+                    {
+                        "kind": "op",
+                        "trace_label": ct_ov3,
+                        "layer_id": 0,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "step_id": "s0",
+                        "gpu_duration_ns": 30_000.0,
+                    },
+                ],
+            }
+        )
+    )
+    with gzip.open(ct_dir / "rank-0.cupti.trace.json.gz", "wt") as gz:
+        json.dump(
+            {
+                "traceEvents": [
+                    {
+                        "ph": "X",
+                        "cat": "tokenspeed",
+                        "tid": "Op",
+                        "ts": 0.0,
+                        "dur": 100.0,
+                        "name": "outer_int",
+                        "args": {"scope": ct_a, "step_id": "s0"},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "tokenspeed",
+                        "tid": "Op",
+                        "ts": 40.0,
+                        "dur": 20.0,
+                        "name": "inner_int",
+                        "args": {"scope": ct_b, "step_id": "s0"},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "kernel",
+                        "tid": "stream 1",
+                        "ts": 0.0,
+                        "dur": 4.0,
+                        "name": "outer_s1_head",
+                        "args": {"device": 0, "stream": 1},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "kernel",
+                        "tid": "stream 1",
+                        "ts": 96.0,
+                        "dur": 4.0,
+                        "name": "outer_s1_tail",
+                        "args": {"device": 0, "stream": 1},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "kernel",
+                        "tid": "stream 2",
+                        "ts": 5.0,
+                        "dur": 90.0,
+                        "name": "outer_s2_interior",
+                        "args": {"device": 0, "stream": 2},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "kernel",
+                        "tid": "stream 1",
+                        "ts": 40.0,
+                        "dur": 8.0,
+                        "name": "inner_s1_k1",
+                        "args": {"device": 0, "stream": 1},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "kernel",
+                        "tid": "stream 1",
+                        "ts": 52.0,
+                        "dur": 8.0,
+                        "name": "inner_s1_k2",
+                        "args": {"device": 0, "stream": 1},
+                    },
+                    # Overlapping ops [200, 300] (explicit stream=1) and [285, 315] (undeclared)
+                    {
+                        "ph": "X",
+                        "cat": "tokenspeed",
+                        "tid": "Op",
+                        "ts": 200.0,
+                        "dur": 100.0,
+                        "name": "ov_decl",
+                        "args": {"scope": ct_ov0, "step_id": "s0", "stream": 1},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "tokenspeed",
+                        "tid": "Op",
+                        "ts": 285.0,
+                        "dur": 30.0,
+                        "name": "ov_undec",
+                        "args": {"scope": ct_ov1, "step_id": "s0"},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "kernel",
+                        "tid": "stream 1",
+                        "ts": 200.0,
+                        "dur": 100.0,
+                        "name": "ov_decl_k",
+                        "args": {"device": 0, "stream": 1},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "kernel",
+                        "tid": "stream 1",
+                        "ts": 285.0,
+                        "dur": 30.0,
+                        "name": "ov_undec_k",
+                        "args": {"device": 0, "stream": 1},
+                    },
+                    # Second overlapping pair where trailing kernel [485, 510] is not exact-both-edges
+                    {
+                        "ph": "X",
+                        "cat": "tokenspeed",
+                        "tid": "Op",
+                        "ts": 400.0,
+                        "dur": 100.0,
+                        "name": "ov_decl2",
+                        "args": {"scope": ct_ov2, "step_id": "s0", "stream": 1},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "tokenspeed",
+                        "tid": "Op",
+                        "ts": 485.0,
+                        "dur": 30.0,
+                        "name": "ov_undec2",
+                        "args": {"scope": ct_ov3, "step_id": "s0"},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "kernel",
+                        "tid": "stream 1",
+                        "ts": 400.0,
+                        "dur": 80.0,
+                        "name": "ov_decl2_k",
+                        "args": {"device": 0, "stream": 1},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "kernel",
+                        "tid": "stream 1",
+                        "ts": 485.0,
+                        "dur": 25.0,
+                        "name": "ov_undec2_k",
+                        "args": {"device": 0, "stream": 1},
+                    },
+                ]
+            },
+            gz,
+        )
+    rep_ct = build_collection_stats(tmp_path / "containment_cases")
+    ct_ops = {
+        o["op_name"]: o for o in rep_ct["views"]["s0"]["layers"][0]["ops_grouped"]
+    }
+    assert {k["name"] for k in ct_ops["moe.outer_int"]["kernels"]} == {
+        "outer_s1_head",
+        "outer_s1_tail",
+        "outer_s2_interior",
+    }
+    assert ct_ops["moe.outer_int"]["kernel_sum_us"] == pytest.approx(98.0)
+    assert {k["name"] for k in ct_ops["gemm.inner_int"]["kernels"]} == {
+        "inner_s1_k1",
+        "inner_s1_k2",
+    }
+    assert ct_ops["gemm.inner_int"]["kernel_sum_us"] == pytest.approx(16.0)
+    assert [k["name"] for k in ct_ops["gemm.ov_decl"]["kernels"]] == ["ov_decl_k"]
+    assert [k["name"] for k in ct_ops["gemm.ov_undec"]["kernels"]] == ["ov_undec_k"]
+    assert [k["name"] for k in ct_ops["gemm.ov_decl2"]["kernels"]] == ["ov_decl2_k"]
+    assert [k["name"] for k in ct_ops["gemm.ov_undec2"]["kernels"]] == ["ov_undec2_k"]
+
+    # 2. Partial rows must collect kernels only from timed calls (at layer, layer-type, and
+    #    global levels), and untimed layer + no model timing must produce None E2E shares and
+    #    omit percentage-based compositions rather than dividing by a 1 ns sentinel.
+    pt_dir = tmp_path / "partial_kernels_and_null_e2e" / "utilization"
+    pt_dir.mkdir(parents=True)
+    pt_l0 = "layer=0 | model.layers.0 | rank=0 iter=0 call=0 | ts.profile/pt/0/layer/0/0/0/None"
+    pt_c0 = "layer=0 | op=gemm.part | rank=0 iter=0 call=0 | ts.profile/pt/0/op/0/0/0/0"
+    pt_c1 = "layer=0 | op=gemm.part | rank=0 iter=0 call=1 | ts.profile/pt/0/op/0/0/0/1"
+    (pt_dir / "rank-0.cupti-utilization.json").write_text(
+        json.dumps(
+            {
+                "schema": "tokenspeed.cupti_utilization/v1",
+                "run_id": "partial-kernels-null-e2e",
+                "rank": 0,
+                "hardware": {"name": "Test GPU"},
+                "scopes": [
+                    {
+                        "kind": "layer",
+                        "trace_label": pt_l0,
+                        "layer_id": 0,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "step_id": "s0",
+                        "gpu_duration_ns": 0.0,
+                        "unavailable_reason": "cupti_dropped",
+                    },
+                    {
+                        "kind": "op",
+                        "trace_label": pt_c0,
+                        "layer_id": 0,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "step_id": "s0",
+                        "module_path": "mlp.up_proj",
+                        "gpu_duration_ns": 100_000.0,
+                    },
+                    {
+                        "kind": "op",
+                        "trace_label": pt_c1,
+                        "layer_id": 0,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "step_id": "s0",
+                        "module_path": "mlp.up_proj",
+                        "gpu_duration_ns": 0.0,
+                        "unavailable_reason": "cupti_dropped",
+                    },
+                ],
+            }
+        )
+    )
+    with gzip.open(pt_dir / "rank-0.cupti.trace.json.gz", "wt") as gz:
+        json.dump(
+            {
+                "traceEvents": [
+                    {
+                        "ph": "X",
+                        "cat": "kernel",
+                        "tid": "stream 1",
+                        "ts": 10.0,
+                        "dur": 100.0,
+                        "name": "k_timed_call",
+                        "args": {"stream": 1, "scope": pt_c0, "step_id": "s0"},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "kernel",
+                        "tid": "stream 1",
+                        "ts": 120.0,
+                        "dur": 80.0,
+                        "name": "k_untimed_call",
+                        "args": {"stream": 1, "scope": pt_c1, "step_id": "s0"},
+                    },
+                ]
+            },
+            gz,
+        )
+    rep_pt = build_collection_stats(tmp_path / "partial_kernels_and_null_e2e")
+    v_pt = rep_pt["views"]["all"]
+    pt_layer = v_pt["layers"][0]
+    pt_lt = v_pt["layer_types"][0]
+    pt_lg = pt_layer["ops_grouped"][0]
+    pt_ltop = pt_lt["ops_grouped"][0]
+    pt_gl = v_pt["global_ops"][0]
+
+    assert pt_lg["dur_us"] == pytest.approx(100.0)
+    assert pt_lg["timing_coverage_partial"] is True
+    assert [(k["name"], k["pct_of_op"]) for k in pt_lg["kernels"]] == [
+        ("k_timed_call", 100.0)
+    ]
+    assert [(k["name"], k["pct_of_op"]) for k in pt_ltop["kernels"]] == [
+        ("k_timed_call", 100.0)
+    ]
+    assert [(k["name"], k["pct_of_op"]) for k in pt_gl["kernels"]] == [
+        ("k_timed_call", 100.0)
+    ]
+    # Untimed call slot in ordered view still preserves its kernel with None % of op.
+    assert [
+        (k["name"], k["pct_of_op"]) for k in pt_layer["ops_ordered"][1]["kernels"]
+    ] == [("k_untimed_call", None)]
+
+    # Without any measured model/layer E2E denominator, all E2E shares are None and
+    # percentage-based compositions are omitted.
+    assert pt_layer["e2e_ratio_pct"] is None
+    assert pt_lg["e2e_ratio_pct"] is None
+    assert pt_lt["single_e2e_ratio_pct"] is None
+    assert pt_lt["total_e2e_ratio_pct"] is None
+    assert pt_ltop["e2e_ratio_pct"] is None
+    assert pt_ltop["group_e2e_ratio_pct"] is None
+    assert pt_gl["e2e_ratio_pct"] is None
+    assert pt_gl["cum_e2e_pct"] is None
+    assert v_pt["module_composition"] == []
+    assert v_pt["composition"] == []
+
+    # 3. Spanless iter_id-only summary with repeated scope label & untagged GPU events
+    #    must leave ambiguous events unattributed (not 200% on iter 0) and scale cleanly.
+    untag_dir = tmp_path / "spanless_untagged_repeated" / "utilization"
+    untag_dir.mkdir(parents=True)
+    ut_scopes: list[dict] = []
+    ut_events: list[dict] = []
+    rep_lbl = (
+        "layer=0 | op=gemm.rep_untag | rank=0 iter=0 call=0 | ts.profile/ru/0/op/0"
+    )
+    for i in range(16):
+        ut_scopes.append(
+            {
+                "kind": "layer",
+                "trace_label": f"layer=0 | model.layers.0 | rank=0 iter={i} call=0 | ts.profile/ru/0/l/{i}",
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": i,
+                "gpu_duration_ns": 100_000.0,
+            }
+        )
+        ut_scopes.append(
+            {
+                "kind": "op",
+                "trace_label": rep_lbl,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": i,
+                "gpu_duration_ns": 100_000.0,
+            }
+        )
+        ut_events.append(
+            {
+                "ph": "X",
+                "cat": "kernel",
+                "tid": "stream 1",
+                "ts": i * 200.0,
+                "dur": 100.0,
+                "name": f"k_untag_{i}",
+                "args": {"stream": 1, "scope": rep_lbl},
+            }
+        )
+    (untag_dir / "rank-0.cupti-utilization.json").write_text(
+        json.dumps(
+            {
+                "schema": "tokenspeed.cupti_utilization/v1",
+                "run_id": "spanless-untagged-repeated",
+                "rank": 0,
+                "hardware": {"name": "Test GPU"},
+                "scopes": ut_scopes,
+            }
+        )
+    )
+    with gzip.open(untag_dir / "rank-0.cupti.trace.json.gz", "wt") as gz:
+        json.dump({"traceEvents": ut_events}, gz)
+    rep_ut_rep = build_collection_stats(tmp_path / "spanless_untagged_repeated")
+    for i in range(16):
+        assert (
+            rep_ut_rep["views"][f"iter-{i}"]["layers"][0]["ops_grouped"][0]["kernels"]
+            == []
+        )
+
+    # 4. Unhashable ownership IDs (e.g. list-valued correlation on a tagged kernel) must raise
+    #    ValueError -> ReportLoadError instead of an uncaught TypeError, keeping '/' usable.
+    bad_root = tmp_path / "bad_id_root"
+    good_run = _write_synthetic_run(bad_root / "run_good", include_trace=False)
+    bad_run = _write_synthetic_run(bad_root / "run_bad_corr", include_trace=False)
+    # Make bad_run newer so it is selected as the default page run.
+    bad_util = bad_run / "utilization" / "rank-0.cupti-utilization.json"
+    good_util = good_run / "utilization" / "rank-0.cupti-utilization.json"
+    bad_mtime = good_util.stat().st_mtime + 10.0
+    os.utime(bad_util, (bad_mtime, bad_mtime))
+    with gzip.open(bad_run / "utilization" / "rank-0.cupti.trace.json.gz", "wt") as gz:
+        json.dump(
+            {
+                "traceEvents": [
+                    {
+                        "ph": "X",
+                        "cat": "kernel",
+                        "tid": "stream 1",
+                        "ts": 10.0,
+                        "dur": 20.0,
+                        "name": "k_bad_corr",
+                        "args": {
+                            "stream": 1,
+                            "step_id": "step-0",
+                            "scope": "layer=0 | op=moe.experts | rank=0 iter=0 call=0 | ts.profile/x",
+                            "correlation": [1, 2],
+                        },
+                    }
+                ]
+            },
+            gz,
+        )
+    with pytest.raises(ValueError, match="Invalid ownership ID"):
+        build_collection_stats(bad_run)
+    cache = _ReportCache(bad_root)
+    with pytest.raises(ReportLoadError):
+        cache.get_report("run_bad_corr")
+
+    # Also verify unhashable ownership IDs in the summary JSON raise ValueError.
+    bad_scope_run = tmp_path / "bad_scope_id" / "utilization"
+    bad_scope_run.mkdir(parents=True)
+    (bad_scope_run / "rank-0.cupti-utilization.json").write_text(
+        json.dumps(
+            {
+                "schema": "tokenspeed.cupti_utilization/v1",
+                "run_id": "bad-scope-id",
+                "rank": 0,
+                "hardware": {"name": "Test GPU"},
+                "scopes": [
+                    {
+                        "kind": "op",
+                        "trace_label": "layer=0 | op=gemm.mm | rank=0 iter=0 call=0 | ts.profile/bad",
+                        "layer_id": 0,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "step_id": "s0",
+                        "correlation": {"nested": 1},
+                        "gpu_duration_ns": 10_000.0,
+                    }
+                ],
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="Invalid ownership ID"):
+        build_collection_stats(tmp_path / "bad_scope_id")
+
+    srv = make_http_server(bad_root, host="127.0.0.1", port=0)
+    srv_port = srv.server_address[1]
+    srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    srv_thread.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{srv_port}/", timeout=5) as resp:
+            assert resp.status == 200
+            body = resp.read().decode("utf-8")
+        assert "run_good" in body
+        assert "Invalid ownership ID" in body
+    finally:
+        srv.shutdown()
+        srv.server_close()

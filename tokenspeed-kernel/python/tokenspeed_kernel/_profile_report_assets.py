@@ -3308,10 +3308,12 @@ APP_JS = """
           </div>
         </div>
         <div class="card-body">
-          <div class="comp-bar-wrap">
-            <div class="comp-bar">${compSegs}</div>
-            <div class="comp-legend">${compLegend}</div>
-          </div>
+          ${activeComp.length
+            ? `<div class="comp-bar-wrap">
+                 <div class="comp-bar">${compSegs}</div>
+                 <div class="comp-legend">${compLegend}</div>
+               </div>`
+            : `<div class="empty-state" style="padding:14px;">E2E latency composition unavailable (no measured model or layer timing).</div>`}
           ${stepPills}
         </div>
       </div>
