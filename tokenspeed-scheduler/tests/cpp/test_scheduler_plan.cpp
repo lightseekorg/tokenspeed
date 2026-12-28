@@ -1763,27 +1763,234 @@ TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
 
 // In rank order too, the fill ends at its first capacity failure. In a
 // 28-page pool no page is free once the 100-token prompt's second chunk and
-// s1 and s2, which it gives way to, hold theirs. "a" ranks first, 1 token
-// past the 40 "earlier" left cached, but its own hit keeps those pages from
-// being evicted for the page it needs, so the fill ends there: "b", which
-// could evict one, waits, though it fits the 2 tokens left and was submitted
-// before a. "x" fits neither the knob beside s1 and s2 nor what is left.
+// s3, s1 and s2, which it gives way to (5 of the 6-token knob), hold theirs.
+// "a" ranks first in the 3 tokens left, 2 tokens past the 40 "earlier" left
+// cached, but its own hit keeps those pages from being evicted for the page
+// it needs, so the fill ends there: "b", which could evict one, waits, though
+// it fits the 3 tokens left and was submitted before a.
 TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
                  "PrefillChunkYieldSuite.TheRankedFillEndsAtItsFirstCapacityFailure") {
-    pages_ = 28;
+    const auto run = [this](bool with_a) {
+        pages_ = 28;
+        Restart(6);
+        config_.enable_short_prefill_first = true;
+        scheduler_ = std::make_unique<Scheduler>(config_);
+        const std::vector<std::int32_t> earlier = MakeTokens(40, 5000);
+        Publish("earlier", earlier);
+        SubmitPrompt("holder", MakeTokens(100, 1000));
+        CHECK(Round() == (PrefillRows{{"holder", 0, 32, 100}}));
+        SubmitPrompt("s1", MakeTokens(2, 2000));
+        SubmitPrompt("s2", MakeTokens(2, 3000));
+        SubmitPrompt("s3", MakeTokens(1, 4000));
+        SubmitPrompt("b", MakeTokens(3, 6000));
+        if (with_a) {
+            SubmitPrompt("a", Extending(earlier, {7001, 7002}));
+        }
+        return Round();
+    };
+    CHECK(run(true) == (PrefillRows{{"s3", 0, 1, 1}, {"s1", 0, 2, 2}, {"s2", 0, 2, 2}, {"holder", 32, 56, 100}}));
+    CHECK(run(false) ==
+          (PrefillRows{{"s3", 0, 1, 1}, {"s1", 0, 2, 2}, {"s2", 0, 2, 2}, {"b", 0, 3, 3}, {"holder", 32, 56, 100}}));
+}
+
+// Under short-prefill-first, chunk-yield carry ranks eligible waiting prompts
+// by remaining work instead of probing only the first eight FIFO candidates:
+// short prompts queued behind a dozen long prompts are still carried in
+// ascending remaining-work order, for both resident chunks and a promoted new
+// prompt's first chunk. Under FIFO, the eight-probe scan stays unchanged and
+// yields nothing when ten or more long prompts sit at the front of the queue.
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.ShortPrefillCarryFindsShortPromptsBehindManyLongPrompts") {
+    // Resident chunk with short-prefill-first.
     Restart(16);
     config_.enable_short_prefill_first = true;
     scheduler_ = std::make_unique<Scheduler>(config_);
-    const std::vector<std::int32_t> earlier = MakeTokens(40, 5000);
-    Publish("earlier", earlier);
     SubmitPrompt("holder", MakeTokens(100, 1000));
     CHECK(Round() == (PrefillRows{{"holder", 0, 32, 100}}));
-    SubmitPrompt("s1", MakeTokens(8, 2000));
-    SubmitPrompt("s2", MakeTokens(6, 3000));
-    SubmitPrompt("x", MakeTokens(3, 4000));
-    SubmitPrompt("b", MakeTokens(2, 6000));
-    SubmitPrompt("a", Extending(earlier, {7001}));
-    CHECK(Round() == (PrefillRows{{"s1", 0, 8, 8}, {"s2", 0, 6, 6}, {"holder", 32, 48, 100}}));
+    for (int i = 0; i < 12; ++i) {
+        SubmitPrompt("long" + std::to_string(i), MakeTokens(100, 10000 + 200 * i));
+    }
+    SubmitPrompt("s_mid", MakeTokens(6, 2000));
+    SubmitPrompt("s_big", MakeTokens(12, 3000));
+    SubmitPrompt("s_small", MakeTokens(5, 4000));
+    CHECK(Round() == (PrefillRows{{"s_small", 0, 5, 5}, {"s_mid", 0, 6, 6}, {"holder", 32, 52, 100}}));
+    CHECK(Round() == (PrefillRows{{"s_big", 0, 12, 12}, {"holder", 52, 72, 100}}));
+
+    // Initial admission of an overdue long prompt with 11 long prompts behind it.
+    Restart(16);
+    config_.enable_short_prefill_first = true;
+    config_.short_prefill_aging = ShortPrefillAging::kWaitTime;
+    config_.short_prefill_wait_seconds = 60;
+    scheduler_ = std::make_unique<Scheduler>(config_);
+    for (int i = 0; i < 12; ++i) {
+        SubmitPrompt("long" + std::to_string(i), MakeTokens(100, 10000 + 200 * i));
+    }
+    SubmitPrompt("s_b", MakeTokens(6, 2000));
+    SubmitPrompt("s_a", MakeTokens(5, 3000));
+    SchedulerTestAccess::BackdateSubmission(*scheduler_, "long0", 60);
+    CHECK(Round() == (PrefillRows{{"s_a", 0, 5, 5}, {"s_b", 0, 6, 6}, {"long0", 0, 20, 100}}));
+
+    // Contrast with FIFO: 12 long prompts exhaust the eight-probe window.
+    Restart(16);
+    SubmitPrompt("holder", MakeTokens(100, 1000));
+    CHECK(Round() == (PrefillRows{{"holder", 0, 32, 100}}));
+    for (int i = 0; i < 12; ++i) {
+        SubmitPrompt("long" + std::to_string(i), MakeTokens(100, 10000 + 200 * i));
+    }
+    SubmitPrompt("s_small", MakeTokens(5, 4000));
+    CHECK(Round() == (PrefillRows{{"holder", 32, 64, 100}}));
+}
+
+// Ranked carry still enforces the KV page budget and whole-prompt eligibility:
+// a short remaining-work prompt whose total pages exceed max_kv_page_num, or
+// whose first chunk would stop at a State junction, is skipped while the next
+// eligible prompt is carried.
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.ShortPrefillCarryRespectsKvPagesAndSkipsJunctionPrompts") {
+    kv_pages_ = 20;
+    Restart(16);
+    config_.enable_short_prefill_first = true;
+    scheduler_ = std::make_unique<Scheduler>(config_);
+    const std::vector<std::int32_t> earlier = MakeTokens(36, 5000);
+    Publish("earlier", earlier);
+    SubmitPrompt("holder", MakeTokens(72, 1000));
+    CHECK(Round() == (PrefillRows{{"holder", 0, 32, 72}}));
+    SubmitPrompt("cached_short", Extending(earlier, {7001, 7002}));
+    SubmitPrompt("cold_short", MakeTokens(6, 2000));
+    CHECK(Round() == (PrefillRows{{"cold_short", 0, 6, 6}, {"holder", 32, 56, 72}}));
+
+    kv_pages_ = 0;
+    hybrid_ = true;
+    Restart(16);
+    config_.enable_short_prefill_first = true;
+    scheduler_ = std::make_unique<Scheduler>(config_);
+    const std::vector<std::int32_t> shared = MakeTokens(8, 5000);
+    Publish("earlier", Extending(shared, {5100, 5101, 5102}));
+    SubmitPrompt("holder", MakeTokens(100, 1000));
+    CHECK(Round() == (PrefillRows{{"holder", 0, 32, 100}}));
+    SubmitPrompt("junction", Extending(shared, {6100}));
+    SubmitPrompt("plain", MakeTokens(10, 2000));
+    CHECK(Round() == (PrefillRows{{"plain", 0, 10, 10}, {"holder", 32, 52, 100}}));
+}
+
+// Under wait-time aging, at most one overdue prompt is promoted per scheduling
+// round: once admitted, subsequent selections in the same round (including any
+// fill behind an incomplete chunk) rank strictly by remaining work. A rejected
+// overdue candidate does not spend the round's overdue slot.
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.WaitTimeAgingPromotesAtMostOneOverduePromptPerRound") {
+    // Multiple overdue prompts: only the oldest is promoted in Round 1, and
+    // fresh short prompts use the rest of the round instead of collapsing to FIFO.
+    Restart(0);
+    config_.enable_short_prefill_first = true;
+    config_.short_prefill_aging = ShortPrefillAging::kWaitTime;
+    config_.short_prefill_wait_seconds = 60;
+    scheduler_ = std::make_unique<Scheduler>(config_);
+    SubmitPrompt("old1", MakeTokens(12, 1000));
+    SubmitPrompt("old2", MakeTokens(12, 2000));
+    SubmitPrompt("old3", MakeTokens(12, 3000));
+    SubmitPrompt("fresh1", MakeTokens(6, 4000));
+    SubmitPrompt("fresh2", MakeTokens(6, 5000));
+    SubmitPrompt("fresh3", MakeTokens(8, 6000));
+    SchedulerTestAccess::BackdateSubmission(*scheduler_, "old1", 60);
+    SchedulerTestAccess::BackdateSubmission(*scheduler_, "old2", 60);
+    SchedulerTestAccess::BackdateSubmission(*scheduler_, "old3", 60);
+    CHECK(Round() == (PrefillRows{{"old1", 0, 12, 12}, {"fresh1", 0, 6, 6}, {"fresh2", 0, 6, 6}, {"fresh3", 0, 8, 8}}));
+    SubmitPrompt("fresh4", MakeTokens(6, 7000));
+    SubmitPrompt("fresh5", MakeTokens(6, 8000));
+    SubmitPrompt("fresh6", MakeTokens(8, 9000));
+    CHECK(Round() == (PrefillRows{{"old2", 0, 12, 12}, {"fresh4", 0, 6, 6}, {"fresh5", 0, 6, 6}, {"fresh6", 0, 8, 8}}));
+
+    // Overdue long prompt with chunk yield and a backlog of overdue long prompts.
+    Restart(16);
+    config_.enable_short_prefill_first = true;
+    config_.short_prefill_aging = ShortPrefillAging::kWaitTime;
+    config_.short_prefill_wait_seconds = 60;
+    scheduler_ = std::make_unique<Scheduler>(config_);
+    for (int i = 0; i < 10; ++i) {
+        const std::string id = "old" + std::to_string(i);
+        SubmitPrompt(id, MakeTokens(100, 10000 + 200 * i));
+        SchedulerTestAccess::BackdateSubmission(*scheduler_, id, 60);
+    }
+    SubmitPrompt("s1", MakeTokens(6, 2000));
+    SubmitPrompt("s2", MakeTokens(5, 3000));
+    CHECK(Round() == (PrefillRows{{"s2", 0, 5, 5}, {"s1", 0, 6, 6}, {"old0", 0, 20, 100}}));
+
+    // A capacity-blocked overdue prompt does not burn the round's overdue slot:
+    // "pin" holds 8 of 16 usable pages while its transfer is unacknowledged,
+    // leaving 8 pages free. old_big needs 9 pages and is blocked, so old_fit1
+    // (4 pages) is promoted next; once old_fit1 is admitted, fresh1 and fresh2
+    // (2 pages each) beat old_fit2 (4 pages).
+    pages_ = 17;
+    Restart(0);
+    config_.enable_short_prefill_first = true;
+    config_.short_prefill_aging = ShortPrefillAging::kWaitTime;
+    config_.short_prefill_wait_seconds = 60;
+    scheduler_ = std::make_unique<Scheduler>(config_);
+    SubmitPrompt("pin", MakeTokens(28, 500));
+    CHECK(Round(/*ack=*/false) == (PrefillRows{{"pin", 0, 28, 28}}));
+    CHECK(Round(/*ack=*/false) == PrefillRows{});
+    CHECK(handed_off_ == std::vector<std::string>{"pin"});
+    SubmitPrompt("old_big", MakeTokens(32, 1000));
+    SubmitPrompt("old_fit1", MakeTokens(12, 2000));
+    SubmitPrompt("old_fit2", MakeTokens(12, 3000));
+    SubmitPrompt("fresh1", MakeTokens(4, 4000));
+    SubmitPrompt("fresh2", MakeTokens(4, 5000));
+    SchedulerTestAccess::BackdateSubmission(*scheduler_, "old_big", 60);
+    SchedulerTestAccess::BackdateSubmission(*scheduler_, "old_fit1", 60);
+    SchedulerTestAccess::BackdateSubmission(*scheduler_, "old_fit2", 60);
+    CHECK(Round(/*ack=*/false) == (PrefillRows{{"old_fit1", 0, 12, 12}, {"fresh1", 0, 4, 4}, {"fresh2", 0, 4, 4}}));
+
+    // Fill behind an overdue incomplete chunk does not promote a second overdue
+    // prompt: old_holder spends the round's slot at its junction, so fresh1 and
+    // fresh2 fill the leftover budget ahead of old_second.
+    pages_ = 257;
+    hybrid_ = true;
+    Restart(0);
+    config_.enable_short_prefill_first = true;
+    config_.short_prefill_aging = ShortPrefillAging::kWaitTime;
+    config_.short_prefill_wait_seconds = 60;
+    scheduler_ = std::make_unique<Scheduler>(config_);
+    const std::vector<std::int32_t> shared = MakeTokens(8, 5000);
+    Publish("earlier", Extending(shared, {5100, 5101, 5102}));
+    SubmitPrompt("old_holder", Extending(shared, MakeTokens(20, 8000)));
+    SubmitPrompt("old_second", MakeTokens(16, 2000));
+    SubmitPrompt("fresh1", MakeTokens(10, 3000));
+    SubmitPrompt("fresh2", MakeTokens(10, 4000));
+    SchedulerTestAccess::BackdateSubmission(*scheduler_, "old_holder", 60);
+    SchedulerTestAccess::BackdateSubmission(*scheduler_, "old_second", 60);
+    CHECK(Round() == (PrefillRows{{"fresh1", 0, 10, 10}, {"fresh2", 0, 10, 10}, {"old_holder", 0, 8, 28}}));
+}
+
+// Bypass aging retains its oldest-waiter protection when ranked carry admits
+// short prompts from behind a deep backlog of long prompts.
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.BypassAgingPreservesOldestProtectionWithRankedCarry") {
+    batch_ = 16;
+    Restart(16);
+    config_.enable_short_prefill_first = true;
+    config_.short_prefill_aging = ShortPrefillAging::kBypass;
+    scheduler_ = std::make_unique<Scheduler>(config_);
+    SubmitPrompt("resident", MakeTokens(112, 1000));
+    CHECK(Round() == (PrefillRows{{"resident", 0, 32, 112}}));
+    SubmitPrompt("old_long", MakeTokens(100, 5000));
+    for (int i = 1; i <= 10; ++i) {
+        SubmitPrompt("long" + std::to_string(i), MakeTokens(100, 10000 + 200 * i));
+    }
+    for (int round = 0; round < 2; ++round) {
+        PrefillRows expected;
+        for (int i = 0; i < 4; ++i) {
+            const int idx = 4 * round + i;
+            const std::string id = "s" + std::to_string(idx);
+            SubmitPrompt(id, MakeTokens(4, 20000 + 100 * idx));
+            expected.push_back({id, 0, 4, 4});
+        }
+        expected.push_back({"resident", 32 + 16 * round, 48 + 16 * round, 112});
+        CHECK(Round() == expected);
+    }
+    CHECK(Round() == (PrefillRows{{"resident", 64, 96, 112}}));
+    SubmitPrompt("late_short", MakeTokens(17, 30000));
+    CHECK(Round() == (PrefillRows{{"resident", 96, 112, 112}, {"old_long", 0, 16, 100}}));
 }
 
 // In submission order and with the knob at 0 too, the fill ends at its first

@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <limits>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -48,7 +49,7 @@ struct WholePrompt {
     std::int32_t pages;
 };
 
-// The serial policies probe a bounded FIFO list once for carry and FIFO fill.
+// FIFO selection probes a bounded FIFO list once for carry and fill.
 std::vector<WholePrompt> wholePromptsAfter(PrefillSchedulingContext& context, std::size_t from,
                                            Request* resident_holder) {
     const auto& config = context.Config();
@@ -125,17 +126,23 @@ public:
         pending_ = pending_.subspan(1);
         return PrefillCandidate{next_index_++, request};
     }
-    void Fill(PrefillSchedulingContext& context, std::optional<std::vector<WholePrompt>>& whole_prompts,
-              std::size_t from) {
-        if (!whole_prompts) whole_prompts = wholePromptsAfter(context, from, nullptr);
+    void OnAdmitted() {}
+    std::vector<WholePrompt> Carry(PrefillSchedulingContext& context, std::size_t from, bool holder_is_new,
+                                   Request* resident_holder, std::int32_t holder_max_pages) {
+        if (!whole_prompts_) whole_prompts_ = wholePromptsAfter(context, from, resident_holder);
+        return carriedPrompts(context, *whole_prompts_, from, holder_is_new, holder_max_pages);
+    }
+    void Fill(PrefillSchedulingContext& context, std::size_t from) {
+        if (!whole_prompts_) whole_prompts_ = wholePromptsAfter(context, from, nullptr);
         const auto behind =
-            std::ranges::find_if(*whole_prompts, [from](const auto& prompt) { return prompt.index >= from; });
-        carryWholePrompts(context, std::span<const WholePrompt>(behind, whole_prompts->end()));
+            std::ranges::find_if(*whole_prompts_, [from](const auto& prompt) { return prompt.index >= from; });
+        carryWholePrompts(context, std::span<const WholePrompt>(behind, whole_prompts_->end()));
     }
 
 private:
     std::span<Request* const> pending_;
     std::size_t next_index_{0};
+    std::optional<std::vector<WholePrompt>> whole_prompts_;
 };
 
 class ShortPrefillSelection {
@@ -148,18 +155,23 @@ public:
         if (pending_.empty()) return std::nullopt;
         // Stable ties and protected requests retain submission order. Age is
         // read after every successful first admission, including within a batch.
+        const auto aging = context.Config().short_prefill_aging;
+        pending_overdue_promotion_ = false;
         auto selected = pending_.begin();
-        if (context.Config().short_prefill_aging == ShortPrefillAging::kDisabled) {
+        if (aging == ShortPrefillAging::kDisabled || (aging == ShortPrefillAging::kWaitTime && promoted_overdue_)) {
             selected = std::ranges::min_element(pending_, {}, &Candidate::remaining_tokens);
-        } else if (context.Config().short_prefill_aging == ShortPrefillAging::kWaitTime) {
+        } else if (aging == ShortPrefillAging::kWaitTime) {
             const auto cutoff =
                 std::chrono::steady_clock::now() - std::chrono::seconds{context.Config().short_prefill_wait_seconds};
             selected = std::ranges::min_element(pending_, {}, [cutoff](const Candidate& prompt) {
                 const bool aged = prompt.request->SubmittedAt() <= cutoff &&
                                   prompt.remaining_tokens != std::numeric_limits<std::int32_t>::max();
-                return std::pair{!aged, aged ? 0 : prompt.remaining_tokens};
+                return std::tuple{!aged, aged ? prompt.request->SubmittedAt() : cutoff,
+                                  aged ? 0 : prompt.remaining_tokens};
             });
-        } else if (context.Config().short_prefill_aging == ShortPrefillAging::kWaitRounds) {
+            pending_overdue_promotion_ = selected->request->SubmittedAt() <= cutoff &&
+                                         selected->remaining_tokens != std::numeric_limits<std::int32_t>::max();
+        } else if (aging == ShortPrefillAging::kWaitRounds) {
             selected = std::ranges::min_element(
                 pending_, {}, [chunk = context.Config().max_scheduled_tokens](const Candidate& prompt) {
                     const auto age = prompt.request->GetIf<fsm::Submitted>()->admission.short_prefill_age;
@@ -180,7 +192,53 @@ public:
         pending_.erase(selected);
         return candidate;
     }
-    void Fill(PrefillSchedulingContext& context, std::optional<std::vector<WholePrompt>>&, std::size_t) {
+    void OnAdmitted() {
+        if (pending_overdue_promotion_) {
+            promoted_overdue_ = true;
+            pending_overdue_promotion_ = false;
+        }
+    }
+    std::vector<WholePrompt> Carry(PrefillSchedulingContext& context, std::size_t /*from*/, bool holder_is_new,
+                                   Request* resident_holder, std::int32_t holder_max_pages) {
+        const auto& config = context.Config();
+        const auto budget = context.Budget();
+        const std::int64_t slots = std::int64_t{budget.request_slots} - (holder_is_new ? 1 : 0);
+        const std::int64_t page_budget = std::int64_t{budget.kv_pages} - holder_max_pages;
+        if (budget.batch_slots <= 1 || slots <= 0 || (config.max_kv_page_num > 0 && page_budget <= 0)) return {};
+        // A resident's admission publishes completed pages and checkpoints that
+        // Fill must observe afterwards, so do not populate pending_ ahead of it.
+        std::vector<Candidate> ranked;
+        if (resident_holder != nullptr) {
+            ranked = CollectCandidates(context, config.prefill_chunk_yield_tokens);
+        } else {
+            Load(context);
+            ranked.reserve(pending_.size());
+            for (const Candidate& prompt : pending_) {
+                if (prompt.remaining_tokens <= config.prefill_chunk_yield_tokens) {
+                    ranked.push_back(prompt);
+                }
+            }
+        }
+        std::ranges::stable_sort(ranked, {}, &Candidate::remaining_tokens);
+        std::vector<WholePrompt> carried;
+        std::int64_t tokens = 0;
+        std::int64_t pages = 0;
+        for (const Candidate& prompt : ranked) {
+            const auto count = static_cast<std::int64_t>(carried.size()) + 1;
+            if (count + 1 > budget.batch_slots || count > slots) break;
+            if (tokens + prompt.remaining_tokens > config.prefill_chunk_yield_tokens) break;
+            if (!prompt.request->Is<fsm::Submitted>() || !context.Eligible(*prompt.request)) continue;
+            const std::int32_t prompt_pages = CeilDiv(prompt.request->PrefillSize(), config.prefix_granularity);
+            if (config.max_kv_page_num > 0 && pages + prompt_pages > page_budget) continue;
+            const auto whole_tokens = context.WholePromptTokens(*prompt.request, resident_holder);
+            if (!whole_tokens || tokens + *whole_tokens > config.prefill_chunk_yield_tokens) continue;
+            tokens += *whole_tokens;
+            pages += prompt_pages;
+            carried.push_back({prompt.index, prompt.request, *whole_tokens, prompt_pages});
+        }
+        return carried;
+    }
+    void Fill(PrefillSchedulingContext& context, std::size_t) {
         Load(context);  // A resident's admission has now published its progress.
         while (!context.Budget().stopped && context.Budget().request_slots > 0) {
             // The carry may have admitted a ranked prompt. Remove it before
@@ -195,9 +253,12 @@ public:
             ProfileSpan profile_span{"Scheduler::carryWholePrompts"};
             const auto result =
                 context.Admit({*candidate, context.Budget().tokens, 0, PrefillCompletion::kRequireComplete});
-            if (result.status == PrefillAdmissionStatus::kCapacityBlocked ||
-                result.status == PrefillAdmissionStatus::kStopped)
+            if (result.status == PrefillAdmissionStatus::kScheduled) {
+                OnAdmitted();
+            } else if (result.status == PrefillAdmissionStatus::kCapacityBlocked ||
+                       result.status == PrefillAdmissionStatus::kStopped) {
                 return;
+            }
         }
     }
 
@@ -207,18 +268,28 @@ private:
         std::size_t index;
         std::int32_t remaining_tokens;
     };
-    void Load(PrefillSchedulingContext& context) {
-        if (loaded_) return;
-        loaded_ = true;
+    static std::vector<Candidate> CollectCandidates(PrefillSchedulingContext& context, std::int32_t max_remaining) {
+        std::vector<Candidate> result;
         const auto candidates = context.Candidates();
         for (std::size_t index = 0; index < candidates.size(); ++index) {
             Request* request = candidates[index];
             if (request->Is<fsm::Submitted>() && context.Eligible(*request)) {
-                pending_.push_back({request, index, context.EstimateRemaining(*request)});
+                const std::int32_t remaining = context.EstimateRemaining(*request);
+                if (remaining <= max_remaining) {
+                    result.push_back({request, index, remaining});
+                }
             }
         }
+        return result;
+    }
+    void Load(PrefillSchedulingContext& context) {
+        if (loaded_) return;
+        loaded_ = true;
+        pending_ = CollectCandidates(context, std::numeric_limits<std::int32_t>::max());
     }
     bool loaded_{false};
+    bool promoted_overdue_{false};
+    bool pending_overdue_promotion_{false};
     std::vector<Candidate> pending_;
 };
 
@@ -226,8 +297,7 @@ private:
 // P-role whole prompts may use its remaining budget. New policies need not
 // use this algorithm: Schedule can submit any safe selection and quota.
 template <typename Selection, typename NewPrompts>
-bool scheduleTier(PrefillSchedulingContext& context, Selection& selection, NewPrompts& new_prompts, bool resident,
-                  std::optional<std::vector<WholePrompt>>& whole_prompts) {
+bool scheduleTier(PrefillSchedulingContext& context, Selection& selection, NewPrompts& new_prompts, bool resident) {
     const auto& config = context.Config();
     while (true) {
         const auto budget = context.Budget();
@@ -241,28 +311,29 @@ bool scheduleTier(PrefillSchedulingContext& context, Selection& selection, NewPr
         if (!context.PrefillAllowed(*request)) return false;
         const std::size_t from = config.role == Role::kP && !resident ? candidate->index + 1 : 0;
         std::vector<WholePrompt> carried;
-        std::int32_t yield_tokens = 0;
+        std::int64_t yield_tokens = 0;
         if (config.prefill_chunk_yield_tokens > 0 &&
             request->PrefillPacing().rounds_given_way < config.prefill_chunk_yield_max_rounds &&
             (resident ? request->UnscheduledPrefillSize() : request->PrefillSize()) > budget.tokens) {
-            if (!whole_prompts) whole_prompts = wholePromptsAfter(context, from, resident ? request : nullptr);
             const std::int64_t holder_end =
                 resident ? std::int64_t{request->PrefillSize() - request->UnscheduledPrefillSize()} + budget.tokens
                          : request->PrefillSize();
-            const auto holder_pages =
-                CheckedInt32(holder_end / config.prefix_granularity + (holder_end % config.prefix_granularity != 0));
-            carried = carriedPrompts(context, *whole_prompts, from, !resident, holder_pages);
+            const auto holder_pages = CheckedInt32(CeilDiv(holder_end, std::int64_t{config.prefix_granularity}));
+            carried = new_prompts.Carry(context, from, !resident, resident ? request : nullptr, holder_pages);
             for (const auto& prompt : carried) yield_tokens += prompt.tokens;
         }
-        const auto result = context.Admit({*candidate, budget.tokens, yield_tokens, PrefillCompletion::kAllowPartial});
+        const auto result =
+            context.Admit({*candidate, budget.tokens, CheckedInt32(yield_tokens), PrefillCompletion::kAllowPartial});
         if (result.status == PrefillAdmissionStatus::kStopped) return false;
         if (result.status == PrefillAdmissionStatus::kCapacityBlocked && resident) return false;
-        if (result.status != PrefillAdmissionStatus::kScheduled || !result.incomplete) continue;
+        if (result.status != PrefillAdmissionStatus::kScheduled) continue;
+        selection.OnAdmitted();
+        if (!result.incomplete) continue;
         const auto carry = carryWholePrompts(context, carried);
         if (carry.admitted > 0 || result.chunk_gave_way)
             ++request->GetIf<fsm::Prefilling>()->prefill.pacing.rounds_given_way;
         if (config.role == Role::kP && !carry.stopped && !context.Budget().stopped) {
-            new_prompts.Fill(context, whole_prompts, from);
+            new_prompts.Fill(context, from);
         }
         return false;
     }
@@ -272,9 +343,8 @@ template <typename Selection>
 void scheduleSerial(PrefillSchedulingContext& context) {
     FifoSelection residents{context};
     Selection new_prompts{context};
-    std::optional<std::vector<WholePrompt>> whole_prompts;
-    if (scheduleTier(context, residents, new_prompts, true, whole_prompts)) {
-        scheduleTier(context, new_prompts, new_prompts, false, whole_prompts);
+    if (scheduleTier(context, residents, new_prompts, true)) {
+        scheduleTier(context, new_prompts, new_prompts, false);
     }
 }
 
