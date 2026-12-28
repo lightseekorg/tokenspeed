@@ -873,13 +873,17 @@ def _chain_pair_words(a_smem, s_smem, wts, wl: gl.constexpr):
     m3: gl.constexpr = mx.mfma_layout(S, NWV)
     al: gl.constexpr = mx.a_layout(S, NWV)
     sal: gl.constexpr = mx.scale_layout(S, NWV, 0)
+    # Every step's operands from LDS first, then the MFMAs (no wait a step).
+    a_steps = ()
+    s_steps = ()
+    for i in gl.static_range(len(codes)):
+        a_steps += (a_smem.slice(i * S, S, 0).load(al),)
+        s_steps += (s_smem.slice(i * S, S, 0).load(sal),)
     chains = gl.zeros([S, 16, N], gl.float32, m3)
     for i in gl.static_range(len(codes)):
-        a = a_smem.slice(i * S, S, 0).load(al)
-        a_s = s_smem.slice(i * S, S, 0).load(sal)
         chains = cdna4.mfma_scaled(
-            a.to(gl.float8e4nv, bitcast=True),
-            a_s,
+            a_steps[i].to(gl.float8e4nv, bitcast=True),
+            s_steps[i],
             "e4m3",
             codes[i].to(gl.float8e4nv, bitcast=True),
             scales[i],
@@ -921,13 +925,17 @@ def _chain_sum_groups(a_smem, s_smem, wts):
     m3: gl.constexpr = mx.mfma_layout(S, NWV)
     al: gl.constexpr = mx.a_layout(S, NWV)
     sal: gl.constexpr = mx.scale_layout(S, NWV, 0)
+    # Every step's operands from LDS first, then the MFMAs (no wait a step).
+    a_steps = ()
+    s_steps = ()
+    for i in gl.static_range(len(codes)):
+        a_steps += (a_smem.slice(i * S, S, 0).load(al),)
+        s_steps += (s_smem.slice(i * S, S, 0).load(sal),)
     chains = gl.zeros([S, 16, N], gl.float32, m3)
     for i in gl.static_range(len(codes)):
-        a = a_smem.slice(i * S, S, 0).load(al)
-        a_s = s_smem.slice(i * S, S, 0).load(sal)
         chains = cdna4.mfma_scaled(
-            a.to(gl.float8e4nv, bitcast=True),
-            a_s,
+            a_steps[i].to(gl.float8e4nv, bitcast=True),
+            s_steps[i],
             "e4m3",
             codes[i].to(gl.float8e4nv, bitcast=True),
             scales[i],
