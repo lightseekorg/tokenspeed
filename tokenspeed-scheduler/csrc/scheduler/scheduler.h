@@ -32,6 +32,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include <variant>
 #include <vector>
 
 #include "cache/coordinator/cache_coordinator.h"
@@ -461,7 +462,7 @@ private:
     struct AdmissionFeedback {
         struct BlockedRequest {
             Request* request{nullptr};
-            CacheCoordinator::AdmissionShortfall shortfall{};
+            AdmissionShortfall shortfall{};
         };
         // Set by the admission paths (recordAdmission, admitStep, the first
         // chunk's and a restore's) when the last admission failed for capacity (as
@@ -469,13 +470,13 @@ private:
         // it before each attempt.
         bool admission_failed{false};
         // Pool shortfall recorded for the last failed admission attempt.
-        CacheCoordinator::AdmissionShortfall last_shortfall{};
+        AdmissionShortfall last_shortfall{};
         // The first candidate whose admission failed for capacity, in phase
         // order -- the request a retraction would serve. A readmission is
         // never recorded here: when it needs a victim, the two simply do not
         // fit together, and swapping them is pure thrash.
         Request* capacity_blocker{nullptr};
-        CacheCoordinator::AdmissionShortfall blocker_shortfall{};
+        AdmissionShortfall blocker_shortfall{};
         // Every candidate whose admission failed for capacity this round, in
         // phase order (the blocker first). When the victim turns out to be
         // the blocker itself, the next of these, if any, is who its pages
@@ -562,7 +563,7 @@ private:
     // Records a coordinator admission's pages on the plan, or notes the
     // failure in `feedback`; returns the admission.
     std::optional<AdmissionResult> recordAdmission(ExecutionPlan& plan, AdmissionFeedback& feedback,
-                                                   std::optional<AdmissionResult> admission);
+                                                   AdmissionOutcome outcome);
     // Admits a scheduled request's next step against its live cache progress,
     // which the caller has advanced for the step (and commits on success).
     // The publication of a prompt end spends the copy-in
@@ -595,7 +596,8 @@ private:
         AdmissionResult admission;
         std::int32_t tokens{0};
     };
-    std::optional<ColdFirstChunkAdmission> tryAdmitLoneFirstChunkWithoutPrefixHit(
+    using ColdFirstChunkOutcome = std::variant<ColdFirstChunkAdmission, AdmissionShortfall>;
+    std::optional<ColdFirstChunkOutcome> tryAdmitLoneFirstChunkWithoutPrefixHit(
         ExecutionPlan& plan, Request& request, fsm::PrefillSource source, std::vector<BlockTable>& tables,
         std::int32_t unyielded_budget, std::int32_t decode_input_tokens, std::int64_t kv_token_limit,
         std::int32_t yield_tokens, std::int32_t headroom, std::int32_t state_checkpoint);
@@ -931,7 +933,7 @@ private:
     };
     // `ignore_exemption`: the empty-round retraction (docs/design/scheduler.md §2).
     VictimChoice chooseVictim(std::span<Request* const> candidates, bool ignore_exemption,
-                              CacheCoordinator::AdmissionShortfall shortfall = {}) const;
+                              AdmissionShortfall shortfall) const;
     // The first half of a retraction: publishes the pages the victim completed
     // since its last admission (see forward.cpp). `live_state` is the
     // victim's liveDeferredStatePages, taken before the publication.

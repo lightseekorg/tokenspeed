@@ -243,13 +243,14 @@ public:
             const std::array demands{GroupDemand{.table = &tables[i],
                                                  .extent = DenseGrowth{config_.request_tokens - config_.HitTokens()},
                                                  .reserve_tokens = 1}};
-            std::optional<AdmissionResult> result;
+            AdmissionOutcome outcome{AdmissionShortfall{}};
             sample.admit += Measure([&] {
-                result = Coordinator().Admit(std::move(probe), demands, RequestProgress{}, {}, std::nullopt,
-                                             std::nullopt, /*session_id=*/{},
-                                             /*cache_group_id=*/{});
+                outcome = Coordinator().Admit(std::move(probe), demands, RequestProgress{}, {}, std::nullopt,
+                                              std::nullopt, /*session_id=*/{},
+                                              /*cache_group_id=*/{});
             });
-            Require(result.has_value(), "cache admission failed");
+            const auto* result = std::get_if<AdmissionResult>(&outcome);
+            Require(result != nullptr, "cache admission failed");
             Require(result->new_page_ids[0].size() == config_.EvictedPages() / config_.batch_size,
                     "unexpected fresh-page count");
             Require(tables[i].NumBlocks() == config_.request_tokens / config_.page_size + 1,
@@ -371,10 +372,11 @@ private:
         std::array<BlockTable, 1> tables;
         const std::array demands{
             GroupDemand{.table = &tables[0], .extent = DenseGrowth{total - hit}, .reserve_tokens = 0}};
-        const auto result =
+        const AdmissionOutcome outcome =
             Coordinator().Admit(std::move(probe), demands, RequestProgress{}, {}, std::nullopt, std::nullopt,
                                 /*session_id=*/{}, /*cache_group_id=*/{});
-        Require(result.has_value(), "cache fill failed");
+        const auto* result = std::get_if<AdmissionResult>(&outcome);
+        Require(result != nullptr, "cache fill failed");
         if (enable_events_) {
             const auto history = static_cast<std::int32_t>(&hashes - histories_.data());
             Request request(RequestSpec{.request_id = "fill", .tokens = HistoryTokens(history, total)},
