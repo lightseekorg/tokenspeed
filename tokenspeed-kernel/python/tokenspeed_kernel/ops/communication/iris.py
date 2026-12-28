@@ -881,10 +881,8 @@ def prepare_iris_lamport_word_max(
 # every 64-word tile of the call has its own mailbox tile (IrisBroadcast takes
 # at most 128), so its programs publish in parallel, each after one peer
 # round trip. A larger call, or one past the mailboxes a group prepared,
-# streams through them in rounds and each round waits a peer round trip:
-# 624 words through 3 prepared tiles took 28.7 us against RCCL's 18 us on
-# MI355X TP8, while one-round calls of 104-136 words took 15.1-15.5 us
-# against 17.2-17.3 us.
+# streams through them in rounds and each round waits a peer round trip, so
+# on MI355X TP8 only one-round calls beat RCCL's broadcast.
 IRIS_BROADCAST_MAX_BYTES = 128 * 64 * 4
 
 
