@@ -56,7 +56,6 @@ from tokenspeed_kernel.ops.sampling import (
     vocab_topk_merge_supports,
 )
 from tokenspeed_kernel.ops.sampling.triton import (
-    DRAFT_SAMPLE_OFFSET_SALT,
     CanonicalSparseWalkWorkspace,
     canonical_sparse_walk_workspace,
     dflash2_sample_path,
@@ -71,6 +70,9 @@ from tokenspeed.runtime.distributed.comm_ops import (
 )
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.drafter.dflash import DFlash
+from tokenspeed.runtime.execution.drafter.speculative_sampling import (
+    fill_proposal_round_offsets,
+)
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from tokenspeed.runtime.layers.vocab_parallel_topk import (
@@ -234,16 +236,15 @@ class DFlash2(DFlash):
         round_offsets = self._round_offsets
         if round_offsets is None:
             return
-        bs = accept_lengths.numel()
-        offsets = round_offsets[:bs]
-        offsets[:num_extends].copy_(self.input_buffers.seq_lens_buf[:num_extends])
-        if num_extends < bs:
-            decode_slots = self.input_buffers.req_pool_indices_buf[num_extends:bs]
-            offsets[num_extends:].copy_(
-                self.runtime_states.valid_cache_lengths[decode_slots]
-            )
-            offsets[num_extends:].add_(accept_lengths[num_extends:])
-        offsets.mul_(self.spec_num_tokens).add_(DRAFT_SAMPLE_OFFSET_SALT)
+        fill_proposal_round_offsets(
+            round_offsets,
+            accept_lengths,
+            num_extends=num_extends,
+            seq_lens_buf=self.input_buffers.seq_lens_buf,
+            req_pool_indices_buf=self.input_buffers.req_pool_indices_buf,
+            valid_cache_lengths=self.runtime_states.valid_cache_lengths,
+            spec_num_tokens=self.spec_num_tokens,
+        )
 
     @override
     def prepare_communication(self) -> None:

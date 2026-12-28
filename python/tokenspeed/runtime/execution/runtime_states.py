@@ -499,9 +499,11 @@ class RuntimeStates:
         if self.future_draft_q is not None:
             # The sparse draft q (sampled trees, the DFlash2 chain) the same
             # way: slot -1 on every node is "no proposal", so the first verify
-            # checks the drafts against the target's own draw (target-only
-            # rule) instead of a previous occupant's q. A PD landing resets
-            # here too, before its shipped candidates arrive without q.
+            # never consumes a previous occupant's q (Triton checks against the
+            # target's own draw; FlashInfer sparse verify rejects the first
+            # draft and samples the full target, matching the dense sentinel).
+            # A PD landing resets here too, before its shipped candidates arrive
+            # without q.
             self.future_draft_q.slot.index_fill_(0, extend_request_pool_indices, -1)
 
     def changed_stop_rows(self, admission_ids, request_pool_indices, stop_criteria):
@@ -695,5 +697,6 @@ class RuntimeStates:
         # draft_probs still hold the sentinel reset_states wrote when the
         # remote cache length was seeded, so the first local verify rejects
         # them at column 1 and samples token 0 from the full target. A sparse
-        # draft q (future_draft_q) row holds slot -1 from the same reset, so
-        # there the first verify checks them by the target-only rule.
+        # draft q (future_draft_q) row holds slot -1 from the same reset:
+        # Triton checks them by the target-only rule, while FlashInfer sparse
+        # verify rejects column 1 and samples token 0 from the full target.

@@ -78,6 +78,33 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.sampling.backends.base import SpeculativeSamplingPools
 
 
+def fill_proposal_round_offsets(
+    round_offsets: torch.Tensor,
+    accept_lengths: torch.Tensor,
+    *,
+    num_extends: int,
+    seq_lens_buf: torch.Tensor,
+    req_pool_indices_buf: torch.Tensor,
+    valid_cache_lengths: torch.Tensor,
+    spec_num_tokens: int,
+) -> None:
+    """Populate per-request Philox draft offset bases for the current round.
+
+    Leading extend rows anchor at ``seq_lens_buf`` (chunk end including cached
+    prefix); trailing decode rows anchor at ``valid_cache_lengths + accept_lengths``.
+    Shared between :class:`DraftProposalSampler` and ``DFlash2``'s canonical
+    sparse walk so dense and sparse proposal streams stay bit-identical.
+    """
+    bs = accept_lengths.numel()
+    offsets = round_offsets[:bs]
+    offsets[:num_extends].copy_(seq_lens_buf[:num_extends])
+    if num_extends < bs:
+        decode_slots = req_pool_indices_buf[num_extends:bs]
+        offsets[num_extends:].copy_(valid_cache_lengths[decode_slots])
+        offsets[num_extends:].add_(accept_lengths[num_extends:])
+    offsets.mul_(spec_num_tokens).add_(DRAFT_SAMPLE_OFFSET_SALT)
+
+
 class DraftProposalSampler:
     """Sample one draft step from ``q`` and record ``q`` for verify."""
 
@@ -218,13 +245,15 @@ class DraftProposalSampler:
             return
         seq_lens = self._seq_lens_buf
         assert seq_lens is not None
-        bs = accept_lengths.numel()
-        offsets = round_offsets[:bs]
-        offsets[:num_extends].copy_(seq_lens[:num_extends])
-        decode_slots = self._req_pool_indices_buf[num_extends:bs]
-        offsets[num_extends:].copy_(self._valid_cache_lengths[decode_slots])
-        offsets[num_extends:].add_(accept_lengths[num_extends:])
-        offsets.mul_(self._spec_num_tokens).add_(DRAFT_SAMPLE_OFFSET_SALT)
+        fill_proposal_round_offsets(
+            round_offsets,
+            accept_lengths,
+            num_extends=num_extends,
+            seq_lens_buf=seq_lens,
+            req_pool_indices_buf=self._req_pool_indices_buf,
+            valid_cache_lengths=self._valid_cache_lengths,
+            spec_num_tokens=self._spec_num_tokens,
+        )
 
     def _refresh_offsets(self, step: int, bs: int) -> None:
         """This step's Philox offset per slot: its round's position and the salted step."""

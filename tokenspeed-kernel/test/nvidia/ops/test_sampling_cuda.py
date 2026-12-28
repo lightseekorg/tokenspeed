@@ -1191,3 +1191,202 @@ def test_dflash2_sample_path_canonical_and_no_recompile() -> None:
             anchor_in=strided_anchors,
             tokens_out=padded_tokens,
         )
+
+
+def test_canonical_gumbel_centering_is_shift_invariant_and_unbiased_at_low_temp() -> (
+    None
+):
+    """Low-T canonical Gumbel draws center finite rows so sparse and dense match and stay unbiased."""
+    from tokenspeed_kernel.ops.sampling import (
+        draft_sample_and_record,
+        draft_sample_workspace,
+    )
+    from tokenspeed_kernel.ops.sampling.triton import (
+        DRAFT_SAMPLE_OFFSET_SALT,
+        canonical_sparse_walk_workspace,
+        dflash2_sample_path_canonical,
+    )
+
+    device = "cuda"
+    vocab, steps, top_k = 163840, 1, 3
+    bs = 4096
+    pool = bs + 1
+    ids = (
+        torch.tensor([0, 128, 132], dtype=torch.int32, device=device)
+        .view(1, 1, top_k)
+        .expand(bs, steps, top_k)
+        .contiguous()
+    )
+    anchors = torch.zeros((bs,), dtype=torch.int64, device=device)
+    req_pool = torch.arange(1, bs + 1, dtype=torch.int64, device=device)
+    table_rows = req_pool.clone()
+    temp_pool = torch.full((pool,), 1.1e-6, dtype=torch.float32, device=device)
+    top_k_pool = torch.full((pool,), _TOP_K_DISABLED, dtype=torch.int32, device=device)
+    seed_pool = torch.arange(-1, bs, dtype=torch.int64, device=device).clamp_min(0)
+    seed_pool[1:] = torch.arange(bs, dtype=torch.int64, device=device)
+    valid_lens = torch.full((pool,), 16, dtype=torch.int32, device=device)
+    round_offsets = torch.full(
+        (bs,), DRAFT_SAMPLE_OFFSET_SALT + 32, dtype=torch.int64, device=device
+    )
+    ws = canonical_sparse_walk_workspace(bs * steps, top_k, device)
+
+    results = []
+    for base_score in (20.0, 0.0):
+        raw = torch.tensor(
+            [base_score, base_score, base_score - 20.0],
+            dtype=torch.float32,
+            device=device,
+        )
+        scores = raw.view(1, 1, 1, top_k).expand(bs, steps, top_k, top_k).contiguous()
+        tokens = torch.empty((bs, steps + 1), dtype=torch.int32, device=device)
+        q = torch.empty((pool, steps, top_k), dtype=torch.float32, device=device)
+        q_ids = torch.empty((pool, steps, top_k), dtype=torch.int32, device=device)
+        pos = torch.empty((pool, steps + 1), dtype=torch.int32, device=device)
+        slot = torch.empty((pool, steps + 1), dtype=torch.int32, device=device)
+        dflash2_sample_path_canonical(
+            ids,
+            scores,
+            anchors,
+            req_pool,
+            temp_pool,
+            top_k_pool,
+            seed_pool,
+            valid_lens,
+            round_offsets,
+            2,
+            vocab,
+            tokens,
+            table_rows,
+            q,
+            q_ids,
+            pos,
+            slot,
+            ws,
+        )
+        tok0 = int((tokens[:, 1] == 0).sum().item())
+        assert 1900 <= tok0 <= 2200, f"biased low-T draw: tok0={tok0}/4096"
+        assert torch.equal(
+            q[1:, 0],
+            torch.tensor([0.5, 0.5, 0.0], device=device).expand(bs, top_k),
+        )
+        results.append(tokens[:, 1].clone())
+
+    # Exact shift invariance across all 4096 seeds.
+    assert torch.equal(results[0], results[1])
+
+    # Dense canonical draft_sample_and_record must match bit-for-bit on a slice.
+    small = 32
+    dense_logits = torch.full(
+        (small, vocab), float("-inf"), dtype=torch.float32, device=device
+    )
+    dense_logits[:, 0] = 20.0
+    dense_logits[:, 128] = 20.0
+    dense_logits[:, 132] = 0.0
+    dense_q = torch.full((small + 1, 2, vocab), 3.0, dtype=torch.float32, device=device)
+    dense_out = torch.empty((small,), dtype=torch.int32, device=device)
+    dense_ws = draft_sample_workspace(
+        small, vocab, device, probability_order="canonical", pool_rows=small + 1
+    )
+    draft_sample_and_record(
+        dense_logits,
+        req_pool[:small],
+        req_pool[:small],
+        temp_pool[: small + 1],
+        top_k_pool[: small + 1],
+        seed_pool[: small + 1],
+        valid_lens[: small + 1],
+        round_offsets[:small],
+        dense_q,
+        dense_ws,
+        step=0,
+        offset_scale=2,
+        sentinel=3.0,
+        inverse_vocab_map=None,
+        bias=None,
+        out=dense_out,
+    )
+    assert torch.equal(dense_out, results[0][:small])
+
+
+def test_sparse_verify_addresses_pool_offsets_past_int32() -> None:
+    """Sparse chain and block verifiers widen draft_q pool offsets past 2**31 elements."""
+    width, slots_per_row, top_k, vocab = 2, 1, 256, 256
+    pool_rows = (2**31) // (slots_per_row * top_k) + 2
+    assert (pool_rows - 1) * slots_per_row * top_k > 2**31
+    # draft_q (fp32) + draft_q_ids (int32) + draft_q_slot/pos (int32) ≈ 16.1 GiB.
+    needed_bytes = pool_rows * (slots_per_row * top_k * 8 + width * 8) + (2 << 30)
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < needed_bytes:
+        pytest.skip("insufficient free CUDA memory for >2**31 draft_q pool test")
+
+    last_slot = pool_rows - 1
+    draft_q = torch.empty(
+        (pool_rows, slots_per_row, top_k), dtype=torch.float32, device="cuda"
+    )
+    draft_q_ids = torch.empty(
+        (pool_rows, slots_per_row, top_k), dtype=torch.int32, device="cuda"
+    )
+    draft_q_slot = torch.empty((pool_rows, width), dtype=torch.int32, device="cuda")
+    draft_q_pos = torch.empty((pool_rows, width), dtype=torch.int32, device="cuda")
+
+    draft_q[last_slot].zero_()
+    draft_q_ids[last_slot].zero_()
+    draft_q[last_slot, 0, 0] = 1.0
+    draft_q_ids[last_slot, 0, 0] = 5
+    draft_q_slot[last_slot] = torch.tensor([-1, 0], dtype=torch.int32, device="cuda")
+    draft_q_pos[last_slot].zero_()
+
+    target_probs = torch.zeros((1, width, vocab), dtype=torch.float32, device="cuda")
+    target_probs[0, 0, 5] = 0.25
+    target_probs[0, 0, 9] = 0.75
+    target_probs[0, 1, 13] = 1.0
+    candidates = torch.tensor([[0, 5]], dtype=torch.int32, device="cuda")
+    pool_idx = torch.tensor([last_slot], dtype=torch.int32, device="cuda")
+
+    for coin_val, expected_acc, expected_toks in (
+        (0.1, [1], [5, 13]),
+        (0.9, [0], [9, -1]),
+    ):
+        coins = torch.full((1, width), coin_val, dtype=torch.float32, device="cuda")
+        final_coin = torch.tensor([0.5], dtype=torch.float32, device="cuda")
+        for use_block in (False, True):
+            predicts = torch.full((width,), -1, dtype=torch.int32, device="cuda")
+            accept_index = torch.full((1, width), -1, dtype=torch.int32, device="cuda")
+            accept_num = torch.full((1,), -1, dtype=torch.int32, device="cuda")
+            if use_block:
+                block_speculative_sampling_sparse_q(
+                    predicts=predicts,
+                    accept_index=accept_index,
+                    accept_token_num=accept_num,
+                    candidates=candidates,
+                    uniform_samples=coins,
+                    uniform_samples_for_final_sampling=final_coin,
+                    target_probs=target_probs,
+                    draft_q=draft_q,
+                    draft_q_ids=draft_q_ids,
+                    draft_q_slot=draft_q_slot,
+                    draft_q_pos=draft_q_pos,
+                    strict_sums=False,
+                    deterministic=True,
+                    enable_pdl=False,
+                    draft_pool_indices=pool_idx,
+                )
+            else:
+                chain_speculative_sampling_sparse_q(
+                    predicts=predicts,
+                    accept_index=accept_index,
+                    accept_token_num=accept_num,
+                    candidates=candidates,
+                    uniform_samples=coins,
+                    uniform_samples_for_final_sampling=final_coin,
+                    target_probs=target_probs,
+                    draft_q=draft_q,
+                    draft_q_ids=draft_q_ids,
+                    draft_q_slot=draft_q_slot,
+                    draft_q_pos=draft_q_pos,
+                    deterministic=True,
+                    enable_pdl=False,
+                    draft_pool_indices=pool_idx,
+                )
+            assert accept_num.tolist() == expected_acc
+            assert predicts.tolist() == expected_toks

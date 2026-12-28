@@ -273,10 +273,19 @@ def triton_canonical_draft_sample_and_record(
             logits, temperature=scratch.temperatures[:rows, None]
         )
     else:
-        probabilities = torch.softmax(
-            logits.float() / scratch.temperatures[:rows, None], -1
+        logits_f = logits.float()
+        row_max_f = logits_f.amax(dim=-1, keepdim=True)
+        centered = torch.where(
+            torch.isfinite(row_max_f), logits_f - row_max_f, logits_f
         )
+        probabilities = torch.softmax(centered / scratch.temperatures[:rows, None], -1)
     canonical = argmax(logits)
+    row_max = (
+        logits.gather(1, canonical.long().clamp_min(0)[:, None])
+        .squeeze(1)
+        .to(torch.float32)
+        .contiguous()
+    )
     _finite_partials[(rows, tiles)](
         probabilities, scratch.finite_partials, vocab, tiles, BLOCK, num_warps=4
     )
@@ -310,6 +319,7 @@ def triton_canonical_draft_sample_and_record(
         scratch.local_ids[:rows],
         scratch.local_scores[:rows],
         scratch.tokens[:rows],
+        row_max=row_max,
     )
     _finish_tokens[(triton.cdiv(rows, 128),)](
         sampled,

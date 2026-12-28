@@ -230,6 +230,112 @@ def _dflash2_sample_path_kernel(
             tl.store(slot_ptr + node_base + node + 1, tl.where(proposal, node, -1))
 
 
+def _validate_dflash2_walk_inputs(
+    candidate_ids: torch.Tensor,
+    scores: torch.Tensor,
+    anchor_token_ids: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    temperature_pool: torch.Tensor,
+    top_k_pool: torch.Tensor,
+    seed_pool: torch.Tensor,
+    valid_cache_lengths: torch.Tensor,
+    vocab_size: int,
+    tokens: torch.Tensor,
+    table_rows: torch.Tensor,
+    q: torch.Tensor,
+    q_ids: torch.Tensor,
+    pos: torch.Tensor,
+    slot: torch.Tensor,
+    *,
+    step: int | None,
+    fn_name: str,
+    extra_cuda_tensors: tuple[torch.Tensor, ...] = (),
+) -> tuple[int, int, int]:
+    if candidate_ids.ndim != 3:
+        raise ValueError(f"candidate_ids must be 3D, got {candidate_ids.ndim}D")
+    batch_size, num_steps, top_k = candidate_ids.shape
+    if top_k < 1:
+        raise ValueError("DFlash2 needs at least one candidate per step")
+    if step is not None and (type(step) is not int or not 0 <= step < num_steps):
+        raise ValueError(f"step must be in [0, {num_steps}), got {step!r}")
+    expected = (
+        (batch_size, num_steps, top_k, top_k) if step is None else (batch_size, top_k)
+    )
+    if scores.shape != expected:
+        raise ValueError(f"scores shape {tuple(scores.shape)} must be {expected}")
+    for name, tensor, shape in (
+        ("anchor_token_ids", anchor_token_ids, (batch_size,)),
+        ("req_pool_indices", req_pool_indices, (batch_size,)),
+        ("table_rows", table_rows, (batch_size,)),
+        ("tokens", tokens, (batch_size, num_steps + 1)),
+    ):
+        if tensor.shape != shape:
+            raise ValueError(f"{name} shape {tuple(tensor.shape)} must be {shape}")
+    for name, tensor, shape in (
+        ("q", q, (num_steps, top_k)),
+        ("q_ids", q_ids, (num_steps, top_k)),
+        ("pos", pos, (num_steps + 1,)),
+        ("slot", slot, (num_steps + 1,)),
+    ):
+        if tensor.shape[1:] != shape:
+            raise ValueError(f"{name} rows {tuple(tensor.shape[1:])} must be {shape}")
+    for name, tensor, dtype in (
+        ("tokens", tokens, torch.int32),
+        ("q", q, torch.float32),
+        ("q_ids", q_ids, torch.int32),
+        ("pos", pos, torch.int32),
+        ("slot", slot, torch.int32),
+        ("req_pool_indices", req_pool_indices, torch.int64),
+        ("table_rows", table_rows, torch.int64),
+        ("top_k_pool", top_k_pool, torch.int32),
+        ("seed_pool", seed_pool, torch.int64),
+        ("valid_cache_lengths", valid_cache_lengths, torch.int32),
+    ):
+        if tensor.dtype != dtype:
+            raise ValueError(f"{name} must be {dtype}, got {tensor.dtype}")
+    if not all(
+        tensor.is_contiguous()
+        for tensor in (
+            candidate_ids,
+            scores,
+            q,
+            q_ids,
+            pos,
+            slot,
+            req_pool_indices,
+            table_rows,
+        )
+    ):
+        raise ValueError(
+            "candidate_ids, scores, q, q_ids, pos, slot, req_pool_indices and "
+            "table_rows must be contiguous"
+        )
+    if tokens.stride(1) != 1:
+        raise ValueError("tokens rows must be contiguous")
+    if vocab_size <= 0:
+        raise ValueError(f"vocab_size must be positive, got {vocab_size}")
+    tensors = (
+        candidate_ids,
+        scores,
+        anchor_token_ids,
+        req_pool_indices,
+        temperature_pool,
+        top_k_pool,
+        seed_pool,
+        valid_cache_lengths,
+        tokens,
+        table_rows,
+        q,
+        q_ids,
+        pos,
+        slot,
+        *extra_cuda_tensors,
+    )
+    if not all(tensor.device.type == "cuda" for tensor in tensors):
+        raise ValueError(f"{fn_name} requires CUDA tensors")
+    return batch_size, num_steps, top_k
+
+
 def dflash2_sample_path(
     candidate_ids: torch.Tensor,
     scores: torch.Tensor,
@@ -304,88 +410,26 @@ def dflash2_sample_path(
         ValueError: An input is not the shape, dtype or layout the kernel
             indexes with.
     """
-    if candidate_ids.ndim != 3:
-        raise ValueError(f"candidate_ids must be 3D, got {candidate_ids.ndim}D")
-    batch_size, num_steps, top_k = candidate_ids.shape
-    if top_k < 1:
-        raise ValueError("DFlash2 needs at least one candidate per step")
-    if step is not None and (type(step) is not int or not 0 <= step < num_steps):
-        raise ValueError(f"step must be in [0, {num_steps}), got {step!r}")
-    expected = (
-        (batch_size, num_steps, top_k, top_k) if step is None else (batch_size, top_k)
-    )
-    if scores.shape != expected:
-        raise ValueError(f"scores shape {tuple(scores.shape)} must be {expected}")
-    for name, tensor, shape in (
-        ("anchor_token_ids", anchor_token_ids, (batch_size,)),
-        ("req_pool_indices", req_pool_indices, (batch_size,)),
-        ("table_rows", table_rows, (batch_size,)),
-        ("tokens", tokens, (batch_size, num_steps + 1)),
-    ):
-        if tensor.shape != shape:
-            raise ValueError(f"{name} shape {tuple(tensor.shape)} must be {shape}")
-    for name, tensor, shape in (
-        ("q", q, (num_steps, top_k)),
-        ("q_ids", q_ids, (num_steps, top_k)),
-        ("pos", pos, (num_steps + 1,)),
-        ("slot", slot, (num_steps + 1,)),
-    ):
-        if tensor.shape[1:] != shape:
-            raise ValueError(f"{name} rows {tuple(tensor.shape[1:])} must be {shape}")
-    for name, tensor, dtype in (
-        ("tokens", tokens, torch.int32),
-        ("q", q, torch.float32),
-        ("q_ids", q_ids, torch.int32),
-        ("pos", pos, torch.int32),
-        ("slot", slot, torch.int32),
-        ("req_pool_indices", req_pool_indices, torch.int64),
-        ("table_rows", table_rows, torch.int64),
-        ("top_k_pool", top_k_pool, torch.int32),
-        ("seed_pool", seed_pool, torch.int64),
-        ("valid_cache_lengths", valid_cache_lengths, torch.int32),
-    ):
-        if tensor.dtype != dtype:
-            raise ValueError(f"{name} must be {dtype}, got {tensor.dtype}")
-    if not all(
-        tensor.is_contiguous()
-        for tensor in (
-            candidate_ids,
-            scores,
-            q,
-            q_ids,
-            pos,
-            slot,
-            req_pool_indices,
-            table_rows,
-        )
-    ):
-        raise ValueError(
-            "candidate_ids, scores, q, q_ids, pos, slot, req_pool_indices and "
-            "table_rows must be contiguous"
-        )
-    if tokens.stride(1) != 1:
-        raise ValueError("tokens rows must be contiguous")
-    if vocab_size <= 0:
-        raise ValueError(f"vocab_size must be positive, got {vocab_size}")
-    tensors = (
+    batch_size, num_steps, top_k = _validate_dflash2_walk_inputs(
         candidate_ids,
         scores,
         anchor_token_ids,
         req_pool_indices,
         temperature_pool,
         top_k_pool,
-        top_p_pool,
         seed_pool,
         valid_cache_lengths,
+        vocab_size,
         tokens,
         table_rows,
         q,
         q_ids,
         pos,
         slot,
+        step=step,
+        fn_name="dflash2_sample_path",
+        extra_cuda_tensors=(top_p_pool,),
     )
-    if not all(tensor.device.type == "cuda" for tensor in tensors):
-        raise ValueError("dflash2_sample_path requires CUDA tensors")
     if batch_size == 0 or num_steps == 0:
         return tokens
 
@@ -527,8 +571,10 @@ def _dflash2_canonical_walk_kernel(
         )
         best_lane = tl.where(best_lane < TOP_K, best_lane, 0)
 
-        # Canonical Philox Gumbel-max (matches gumbel_sample_from_pools).
-        scaled = row / temperature
+        # Canonical Philox Gumbel-max (matches gumbel_sample_from_pools with
+        # row_max centering so low-temperature draws keep full FP32 precision).
+        centered = row - tl.where(finite, row_max, 0.0)
+        scaled = centered / temperature
         uniform = tl.maximum(
             tl.rand(tl.randint(seed, draft_offset + step), ids), 1.0e-7
         )
@@ -684,23 +730,6 @@ def dflash2_sample_path_canonical(
     Returns:
         ``tokens``, filled in place.
     """
-    if candidate_ids.ndim != 3:
-        raise ValueError(f"candidate_ids must be 3D, got {candidate_ids.ndim}D")
-    batch_size, num_steps, top_k = candidate_ids.shape
-    if top_k < 1:
-        raise ValueError("DFlash2 needs at least one candidate per step")
-    if step is not None and (type(step) is not int or not 0 <= step < num_steps):
-        raise ValueError(f"step must be in [0, {num_steps}), got {step!r}")
-    expected = (
-        (batch_size, num_steps, top_k, top_k) if step is None else (batch_size, top_k)
-    )
-    if scores.shape != expected:
-        raise ValueError(f"scores shape {tuple(scores.shape)} must be {expected}")
-    if vocab_size <= 0:
-        raise ValueError(f"vocab_size must be positive, got {vocab_size}")
-    if batch_size == 0 or num_steps == 0:
-        return tokens
-    total_rows = batch_size * num_steps
     stage_scores = workspace.scores
     stage_probs = workspace.probs
     stage_ids = workspace.ids
@@ -708,27 +737,79 @@ def dflash2_sample_path_canonical(
     stage_valid = workspace.valid
     stage_greedy = workspace.greedy
     stage_lane = workspace.lane
-    if stage_scores.shape[0] < total_rows or stage_scores.shape[1] != top_k:
-        raise ValueError(
-            f"workspace.scores shape {tuple(stage_scores.shape)} too small for "
-            f"{(total_rows, top_k)}"
-        )
-    if stage_probs.shape[0] < total_rows or stage_probs.shape[1] != top_k:
-        raise ValueError(
-            f"workspace.probs shape {tuple(stage_probs.shape)} too small for "
-            f"{(total_rows, top_k)}"
-        )
-    if tokens.stride(1) != 1:
-        raise ValueError("tokens rows must be contiguous")
+    extra_cuda = (
+        stage_scores,
+        stage_probs,
+        stage_ids,
+        stage_temps,
+        stage_valid,
+        stage_greedy,
+        stage_lane,
+        *((round_offsets,) if round_offsets is not None else ()),
+    )
+    batch_size, num_steps, top_k = _validate_dflash2_walk_inputs(
+        candidate_ids,
+        scores,
+        anchor_token_ids,
+        req_pool_indices,
+        temperature_pool,
+        top_k_pool,
+        seed_pool,
+        valid_cache_lengths,
+        vocab_size,
+        tokens,
+        table_rows,
+        q,
+        q_ids,
+        pos,
+        slot,
+        step=step,
+        fn_name="dflash2_sample_path_canonical",
+        extra_cuda_tensors=extra_cuda,
+    )
+    if round_offsets is not None:
+        if round_offsets.ndim != 1 or round_offsets.shape[0] < batch_size:
+            raise ValueError(
+                f"round_offsets shape {tuple(round_offsets.shape)} too small for "
+                f"{(batch_size,)}"
+            )
+        if round_offsets.dtype != torch.int64:
+            raise ValueError(
+                f"round_offsets must be torch.int64, got {round_offsets.dtype}"
+            )
+        if not round_offsets.is_contiguous():
+            raise ValueError("round_offsets must be contiguous")
+    if draft_vocab_size is not None and draft_vocab_size <= 0:
+        raise ValueError(f"draft_vocab_size must be positive, got {draft_vocab_size}")
+    if batch_size == 0 or num_steps == 0:
+        return tokens
+    total_rows = batch_size * num_steps
+    for name, tensor, dtype in (
+        ("workspace.scores", stage_scores, torch.float32),
+        ("workspace.probs", stage_probs, torch.float32),
+        ("workspace.ids", stage_ids, torch.int32),
+    ):
+        if tensor.ndim != 2 or tensor.shape[0] < total_rows or tensor.shape[1] != top_k:
+            raise ValueError(
+                f"{name} shape {tuple(tensor.shape)} too small for {(total_rows, top_k)}"
+            )
+        if tensor.dtype != dtype:
+            raise ValueError(f"{name} must be {dtype}, got {tensor.dtype}")
+    for name, tensor, dtype in (
+        ("workspace.temps", stage_temps, torch.float32),
+        ("workspace.valid", stage_valid, torch.int32),
+        ("workspace.greedy", stage_greedy, torch.int32),
+        ("workspace.lane", stage_lane, torch.int32),
+    ):
+        if tensor.ndim != 1 or tensor.shape[0] < total_rows:
+            raise ValueError(
+                f"{name} shape {tuple(tensor.shape)} too small for {(total_rows,)}"
+            )
+        if tensor.dtype != dtype:
+            raise ValueError(f"{name} must be {dtype}, got {tensor.dtype}")
     if not all(
         tensor.is_contiguous()
         for tensor in (
-            q,
-            q_ids,
-            pos,
-            slot,
-            req_pool_indices,
-            table_rows,
             stage_scores,
             stage_probs,
             stage_ids,
@@ -738,13 +819,13 @@ def dflash2_sample_path_canonical(
             stage_lane,
         )
     ):
-        raise ValueError("canonical sparse walk outputs and scratch must be contiguous")
+        raise ValueError("canonical sparse walk workspace tensors must be contiguous")
 
     max_token_id = (vocab_size if draft_vocab_size is None else draft_vocab_size) - 1
     k_pad = triton.next_power_of_2(top_k)
     _dflash2_canonical_walk_kernel[(batch_size,)](
-        candidate_ids.contiguous(),
-        scores.contiguous(),
+        candidate_ids,
+        scores,
         anchor_token_ids,
         req_pool_indices,
         temperature_pool,
@@ -790,8 +871,13 @@ def dflash2_sample_path_canonical(
                 out=stage_probs[:total_rows],
             )
         else:
+            row_scores = stage_scores[:total_rows]
+            row_max = row_scores.amax(dim=-1, keepdim=True)
+            centered = torch.where(
+                torch.isfinite(row_max), row_scores - row_max, row_scores
+            )
             probs = torch.softmax(
-                stage_scores[:total_rows] / stage_temps[:total_rows, None],
+                centered / stage_temps[:total_rows, None],
                 dim=-1,
                 out=stage_probs[:total_rows],
             )

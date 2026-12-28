@@ -58,6 +58,30 @@ arithmetic and residual scan, replacing the batch gather with 64-bit row
 addressing so every sampling backend (chain, block, synthetic, and full) reads
 the proposal pool directly without a gather buffer.
 
+On NVIDIA CUDA, `chain_speculative_sampling_sparse_q` and
+`block_speculative_sampling_sparse_q` (`tokenspeed_kernel.ops.sampling.cuda`,
+gated by `sparse_speculative_sampling_available`) verify sparse `DraftTreeQ`
+chains (`draft_q`, `draft_q_ids`, `draft_q_slot`, `draft_q_pos`, optional
+`draft_pool_indices`) without materializing dense `[pool, N, V]` proposal rows:
+
+* Both require an explicit `deterministic` flag (`strict_sums` is also required
+  on `block_speculative_sampling_sparse_q`). Node `i + 1` reads slot
+  `draft_q_slot[pool, i + 1]`; `slot < 0` marks an unavailable proposal, which
+  rejects the step and samples from the full target row (matching the dense
+  sentinel contract).
+* `chain_speculative_sampling_sparse_q` runs a two-stage tiled residual sum and
+  crossing-tile scan (`BLOCK_THREADS = 1024`, `VEC_SIZE = gcd(4, V)`) matching
+  the dense `chain_speculative_sampling_target_only(..., use_draft_prob=True)`
+  fast path bit-for-bit, including the zero-residual fallback to the full target
+  row and last-positive-token fallback inside the crossing tile.
+* `block_speculative_sampling_sparse_q` supports chain widths `N <= 32`
+  (wider block windows fall back to dense `block_speculative_sampling`). It
+  brackets non-trivial prefix acceptance thresholds in FP64 from the sparse `K`
+  support and recomputes ambiguous prefixes (or all non-trivial prefixes when
+  `strict_sums=True`) via exact tiled FP32 CUB sums before the residual draw.
+* Every pool, candidate, target-row, and scratch offset widens to 64-bit before
+  multiplication.
+
 ## Packed probability sampling (`packed_verify.py`)
 
 `sample_probs` draws from already filtered and normalized FP32 rows.
@@ -352,4 +376,21 @@ Workspace capacity counts proposal rows (`S * B`), and remains owned by the
 existing runtime-state memory region.
 The canonical softmax groups rows only within its original dispatch recipe:
 steps whose serial batch uses the split-vocabulary reduction never become a
-single-CTA reduction merely because several steps are sampled together.
+single-CTA reduction merely because several steps are sampled together. Both
+the dense canonical sampler (`triton_canonical_draft_sample_and_record`) and
+the sparse canonical walk (`dflash2_sample_path_canonical`) center finite rows
+by their unscaled row maximum before temperature scaling and adding Philox
+Gumbel noise (`gumbel_sample_from_pools(..., row_max=...)`), avoiding FP32
+mantissa swamping at very low temperatures.
+
+For sparse `K`-candidate DFlash2 lattices on NVIDIA CUDA,
+`sparse_softmax_batch_invariant` (`tokenspeed_kernel.ops.sampling.flashinfer`)
+reproduces the exact slice (`DEFAULT_SLICE_SIZE = 8192`, `V >= 24576`) and tile
+(`BLOCK_THREADS = 1024`, `VEC_SIZE = gcd(4, V)`) reduction topology and
+unscaled-max non-FMA `(x - max) * inv_temp` rounding of
+`softmax_batch_invariant`, tiling oversized batches across the 1 MiB persistent
+workspace. `dflash2_sample_path_canonical` (`tokenspeed_kernel.ops.sampling.triton`,
+with `canonical_sparse_walk_workspace`) walks the lattice, stages the selected
+`K` candidates, normalizes them with `sparse_softmax_batch_invariant` (or
+centered `torch.softmax` on non-NVIDIA platforms), and writes `DraftTreeQ`
+directly.

@@ -328,6 +328,51 @@ def test_softmax_low_temperature_normalization(
     torch.testing.assert_close(got_sparse, ref, rtol=1e-6, atol=1e-6)
 
 
+@pytest.mark.parametrize("vocab", [4096, 163840])
+def test_softmax_low_temperature_near_tie_shift_invariance(
+    vocab: int, device: str
+) -> None:
+    """Keeping max in unscaled logit units preserves near-tie resolution at low T."""
+    ids = torch.tensor([[0, 128, 132]], dtype=torch.int32, device=device)
+    near_tie = torch.tensor(
+        [[20.0, 19.999998092651367, 0.0]], dtype=torch.float32, device=device
+    )
+    shifted = near_tie - 20.0
+    temperature = torch.tensor([1.1e-6], dtype=torch.float32, device=device)
+    ref = torch.softmax((near_tie.double() - 20.0) / 1.1e-6, dim=-1).float()
+
+    for scores in (near_tie, shifted):
+        dense = torch.full(
+            (1, vocab), float("-inf"), dtype=torch.float32, device=device
+        )
+        dense.scatter_(1, ids.long(), scores)
+        got_dense = softmax_batch_invariant(dense, temperature=temperature).gather(
+            1, ids.long()
+        )
+        got_sparse = sparse_softmax_batch_invariant(
+            ids, scores, vocab_size=vocab, temperature=temperature
+        )
+        assert torch.equal(got_sparse.view(torch.int32), got_dense.view(torch.int32))
+        torch.testing.assert_close(got_sparse, ref, rtol=1e-5, atol=1e-5)
+
+    # Zero-temperature fallback must not turn masked -inf lanes into NaN.
+    zero_temp = torch.tensor([0.0], dtype=torch.float32, device=device)
+    dense_zero = torch.full(
+        (1, vocab), float("-inf"), dtype=torch.float32, device=device
+    )
+    dense_zero.scatter_(1, ids.long(), near_tie)
+    got_dense_zero = softmax_batch_invariant(dense_zero, temperature=zero_temp).gather(
+        1, ids.long()
+    )
+    got_sparse_zero = sparse_softmax_batch_invariant(
+        ids, near_tie, vocab_size=vocab, temperature=zero_temp
+    )
+    assert torch.isfinite(got_dense_zero).all()
+    assert torch.equal(
+        got_sparse_zero.view(torch.int32), got_dense_zero.view(torch.int32)
+    )
+
+
 def test_sparse_softmax_tiles_large_batch_within_persistent_workspace(
     device: str,
 ) -> None:

@@ -169,7 +169,7 @@ def chain_speculative_sampling_sparse_q(
     draft_q_slot: torch.Tensor,
     draft_q_pos: torch.Tensor,
     *,
-    deterministic: bool = True,
+    deterministic: bool,
     enable_pdl: bool | None = None,
     draft_pool_indices: torch.Tensor | None = None,
 ) -> None:
@@ -237,7 +237,7 @@ def block_speculative_sampling_sparse_q(
     draft_q_pos: torch.Tensor,
     *,
     strict_sums: bool,
-    deterministic: bool = True,
+    deterministic: bool,
     enable_pdl: bool | None = None,
     draft_pool_indices: torch.Tensor | None = None,
 ) -> None:
