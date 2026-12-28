@@ -2491,6 +2491,7 @@ def test_ascend_weights_only_sleep_keeps_cache_pages_usable():
         cache_group_specs=(group,),
         enable_memory_saver=True,
         backup_device_kv=True,
+        use_unified_host_storage=False,
     )
     saver = arena.memory_saver_adapter
     with saver.region(tag="weights", enable_cpu_backup=True):

@@ -207,7 +207,12 @@ def test_sliding_window_draft_layer_rides_a_sliding_cache_group(
         decode_input_tokens=4,
         overlap_schedule_depth=0,
     )
-    arena = create_cache_arena(setup.spec, device="cpu", enable_memory_saver=False)
+    arena = create_cache_arena(
+        setup.spec,
+        device="cpu",
+        enable_memory_saver=False,
+        use_unified_host_storage=False,
+    )
     draft_view = create_cache_pool(
         setup.spec, draft_attn_config, arena, num_layers=1, rank=0, field_layer_offset=2
     )

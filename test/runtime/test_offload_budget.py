@@ -633,7 +633,7 @@ def test_arena_copy_syncs_offload_and_clear_zeroes_host_on_cpu(monkeypatch):
     monkeypatch.setattr(torch.cuda, "Event", object)
     monkeypatch.setattr(offload_mod, "reset_lru", lambda *args, **kwargs: None)
 
-    arena = CacheArena(
+    arena = CacheArena.for_probe(
         plan, device="cpu", cache_group_specs=groups, storage_plan=storage
     )
     sync_calls = 0
@@ -689,7 +689,7 @@ def test_independent_host_arena_on_cpu_skips_cuda_registration_on_cuda_build(
     monkeypatch.setattr(torch.cuda, "Event", object)
     monkeypatch.setattr(offload_mod, "reset_lru", lambda *args, **kwargs: None)
 
-    arena = CacheArena(
+    arena = CacheArena.for_probe(
         plan, device="cpu", cache_group_specs=groups, storage_plan=storage
     )
     assert arena.field("host").shape == (5 * 8, 32)
@@ -739,7 +739,7 @@ def test_independent_host_arena_uses_pinned_allocator_without_nvidia_cuda(monkey
     monkeypatch.setattr(torch.cuda, "Event", object)
     monkeypatch.setattr(offload_mod, "reset_lru", lambda *args, **kwargs: None)
 
-    arena = CacheArena(
+    arena = CacheArena.for_probe(
         plan, device="cpu", cache_group_specs=groups, storage_plan=storage
     )
     assert pinned_allocations == [(storage.host_bytes,)]
@@ -756,7 +756,7 @@ def test_independent_host_arena_binds_sparse_rows():
     cfg = replace(cfg, host_budget_bytes=mmap.PAGESIZE)
     plan = layout.bind(2, independent_group_page_counts={"history": 5})
     storage = plan_cache_storage(plan, groups, offload=cfg, device="cuda:0")
-    arena = CacheArena(
+    arena = CacheArena.for_probe(
         plan, device="cuda:0", cache_group_specs=groups, storage_plan=storage
     )
     history = arena.field("host")
@@ -894,6 +894,7 @@ def test_host_region_binds_to_gpu_numa_node(monkeypatch):
         device="cuda:0",
         cache_group_specs=groups,
         storage_plan=storage,
+        use_unified_host_storage=False,
     )
     assert queried_devices == [0]
     host_regions = sum(1 for r in storage.regions if r.placement == "host")
@@ -904,7 +905,12 @@ def test_host_region_binds_to_gpu_numa_node(monkeypatch):
     seen_nodes.clear()
     queried_devices.clear()
     # Device-only arenas must not query GPU NUMA topology or bind Host pages.
-    CacheArena(memory_plan, device="cuda:0", cache_group_specs=groups)
+    CacheArena(
+        memory_plan,
+        device="cuda:0",
+        cache_group_specs=groups,
+        use_unified_host_storage=False,
+    )
     assert queried_devices == []
     assert all(node is None for node in seen_nodes)
 

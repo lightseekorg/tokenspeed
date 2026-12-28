@@ -43,6 +43,7 @@
 #include "cache/coordinator/group_geometry.h"
 #include "cache/coordinator/planned_eviction.h"
 #include "cache/coordinator/shadow_occupancy.h"
+#include "cache/coordinator/tier_eviction_planner.h"
 #include "cache/core/block_placement_demand.h"
 #include "cache/core/block_pool.h"
 #include "cache/core/cache_types.h"
@@ -122,12 +123,13 @@ struct AdmissionAttempt {
 // Immutable request view. Each Plan call owns its working set and returns decisions.
 class AdmissionPlanner {
 public:
-    AdmissionPlanner(const CacheStore& store, std::span<const GroupDemand> demands,
+    AdmissionPlanner(const CacheStore& store, CheckpointAging host_aging, std::span<const GroupDemand> demands,
                      std::optional<std::int32_t> num_computed_tokens, std::optional<std::int32_t> copy_in_point,
                      const PrefixProbe& prefix, std::span<const PlannedShape> shapes,
                      std::span<const std::pair<std::uint32_t, CacheBlockLocation>> planned_claim_locations,
                      const CheckpointPublication* publication)
         : store_{store},
+          host_aging_{host_aging},
           groups_{store.Groups()},
           pool_{store.DevicePool()},
           geometry_{store.Geometry()},
@@ -152,8 +154,10 @@ public:
         // Assign the pairs against the space left by the final victim set.
         for (std::size_t i = 0; i < groups_.size(); ++i) {
             if (capacity.block_demands[i].same_bucket_pairs == 0) continue;
-            const auto pair_buckets =
-                AssignPairBuckets(capacity.block_demands[i], selection.eviction_plan.HolesByBucket(i));
+            const auto holes = store_.IsHostPrimary(i)
+                                   ? std::span<const std::int64_t>{selection.host_holes_by_bucket[i]}
+                                   : selection.eviction_plan.HolesByBucket(i);
+            const auto pair_buckets = AssignPairBuckets(capacity.block_demands[i], holes);
             auto next_pair = pair_buckets.begin();
             for (CopyInReservation& copy_in : capacity.copy_ins[i]) {
                 if (copy_in.bucket < 0) copy_in.bucket = *next_pair++;
@@ -169,6 +173,9 @@ protected:
     bool fitWithEviction(std::span<const BlockPlacementDemand> block_demands, const DeviceEvictionPlanner& evictions,
                          DeviceEvictionSelection& selection, AdmissionShortfall* admission_shortfall = nullptr) const {
         ProfileSpan profile_span{"AdmissionPlanner::fitWithEviction"};
+        if (store_.HasHostPrimaryGroups()) [[unlikely]] {
+            return fitHybridWithEviction(block_demands, evictions, selection, admission_shortfall);
+        }
         // Existing local holes plus empty parents are the zero-eviction
         // capacity. Do not discard cache merely to make placement denser: a
         // request's own scattered blocks are gathered by its compaction
@@ -177,37 +184,195 @@ protected:
         if (selection.eviction_plan.Fits(block_demands)) {
             return true;
         }
-        const auto removable_blocks = [this](std::size_t i) {
-            // Only this step's released input or newly expired window slots
-            // can fund it. Live history and the State output stay owned by the
-            // request. Counting them would hide an otherwise impossible fit.
-            std::int64_t request_reclaim = 0;
-            if (num_computed_tokens_) {
-                const BlockTable& table = *demands_[i].table;
-                if (const auto* step = std::get_if<StateStep>(&demands_[i].extent)) {
-                    request_reclaim =
-                        groups_[i].Allocator().ReleasableStateInput(groups_[i].Index(), table, *step) ? 1 : 0;
-                } else {
-                    const std::int32_t expired_block_end =
-                        geometry_[i].ExpiredBlockEndAt(groups_[i].Spec(), *num_computed_tokens_);
-                    request_reclaim = groups_[i].Allocator().ExpiredBlockSlotsAt(table, expired_block_end).size();
+        return fitDeviceAfterPrecheck(block_demands, evictions, selection, admission_shortfall);
+    }
+
+    [[gnu::noinline]] bool fitHybridWithEviction(std::span<const BlockPlacementDemand> block_demands,
+                                                 const DeviceEvictionPlanner& evictions,
+                                                 DeviceEvictionSelection& selection,
+                                                 AdmissionShortfall* admission_shortfall = nullptr) const {
+        _assert(host_pool_ != nullptr, "host-primary groups require a Host pool");
+        std::vector<BlockPlacementDemand> device_demands = EmptyBlockDemands(store_);
+        std::vector<BlockPlacementDemand> host_demands = EmptyBlockDemands(store_);
+        for (std::size_t i = 0; i < groups_.size(); ++i) {
+            if (store_.IsHostPrimary(i)) {
+                host_demands[i] = block_demands[i];
+            } else {
+                device_demands[i] = block_demands[i];
+            }
+        }
+        std::optional<AdmissionCandidateConstraints> constraints;
+        const auto get_constraints = [&]() -> const AdmissionCandidateConstraints& {
+            if (!constraints) {
+                constraints.emplace(BuildAdmissionCandidateConstraints(store_, demands_, num_computed_tokens_, prefix_,
+                                                                       planned_claim_locations_, &selection.scratch,
+                                                                       publication_));
+            }
+            return *constraints;
+        };
+        if (!fitDeviceWithEviction(device_demands, evictions, selection, /*admission_shortfall=*/nullptr,
+                                   &get_constraints)) {
+            if (admission_shortfall != nullptr) {
+                // Fast path: check current HostPool free capacity first; if
+                // occupied by evictable prefix cache, run a read-only
+                // TierEvictionPlanner check so pure Device OOM never falsely
+                // reports a Host shortfall and triggers CapacityAbort.
+                bool host_fits = ShadowOccupancy{*host_pool_, groups_}.Fits(host_demands);
+                if (!host_fits) {
+                    const AdmissionCandidateConstraints& host_constraints = get_constraints();
+                    std::optional<TierEvictionPlanner> host_planner;
+                    host_fits = planHostEviction(host_demands, host_constraints.host_protected_locations, host_planner);
+                }
+                *admission_shortfall = AdmissionShortfall{
+                    .device = true,
+                    .host = !host_fits,
+                };
+            }
+            return false;
+        }
+        if (!fitHostWithEviction(host_demands, selection, get_constraints)) {
+            if (admission_shortfall != nullptr) {
+                *admission_shortfall = AdmissionShortfall{
+                    .device = false,
+                    .host = true,
+                };
+            }
+            return false;
+        }
+        return true;
+    }
+
+    // Fits `host_demands` on `*host_pool_` into `host_planner`. When the
+    // retraction parent reserve is depleted (`NumEmptyLcmBlocks() <
+    // RetractionParentReserve()`), emptying a bound parent of a demanded packed
+    // group destroys its holes while the reserve absorbs the freed empty
+    // parent. If the ordinary pass fails under a depleted reserve, retry once
+    // while deferring the last eviction from parents bound to demanded packed
+    // groups so their free slots can satisfy the demand without opening an
+    // empty parent.
+    bool planHostEviction(std::span<const BlockPlacementDemand> host_demands,
+                          const CacheEvictionCandidates::LocationSet& protected_locations,
+                          std::optional<TierEvictionPlanner>& host_planner) const {
+        host_planner.emplace(store_, host_aging_, *host_pool_, CacheTier::kHost, &protected_locations);
+        if (host_planner->FitWhole(host_demands)) {
+            return true;
+        }
+        if (host_pool_->RetractionParentReserve() <= 0 ||
+            host_pool_->NumEmptyLcmBlocks() >= host_pool_->RetractionParentReserve()) {
+            return false;
+        }
+        std::vector<bool> defer_emptying(groups_.size(), false);
+        bool any_deferred_group = false;
+        for (std::size_t i = 0; i < groups_.size(); ++i) {
+            const auto group_id = static_cast<std::uint32_t>(i);
+            if (host_pool_->Packing(group_id) > 1 && host_demands[i].TotalBlocks() > 0) {
+                defer_emptying[i] = true;
+                any_deferred_group = true;
+            }
+        }
+        if (!any_deferred_group) {
+            return false;
+        }
+        host_planner.emplace(store_, host_aging_, *host_pool_, CacheTier::kHost, &protected_locations);
+        const TierEvictionPlanner* planner_ptr = &*host_planner;
+        return host_planner->Fit(host_demands,
+                                 [planner_ptr, &defer_emptying](std::uint32_t group_id, CacheBlockLocation location) {
+                                     return defer_emptying[group_id] && planner_ptr->ReserveDepleted() &&
+                                            planner_ptr->RemainingOccupied(location.lcm_block_id) <= 1;
+                                 });
+    }
+
+    template <typename GetConstraints>
+    bool fitHostWithEviction(std::span<const BlockPlacementDemand> host_demands, DeviceEvictionSelection& selection,
+                             const GetConstraints& get_constraints) const {
+        _assert(host_pool_ != nullptr, "host-primary groups require a Host pool");
+        const auto record_holes = [&](const auto& holes_of) {
+            selection.host_holes_by_bucket.resize(groups_.size());
+            for (std::size_t i = 0; i < groups_.size(); ++i) {
+                if (store_.IsHostPrimary(i) && host_demands[i].same_bucket_pairs > 0) {
+                    const auto h = holes_of(i);
+                    selection.host_holes_by_bucket[i].assign(h.begin(), h.end());
                 }
             }
-            // Peer admissions keep the available-order bound even when a ranked
-            // scan can skip a subtree blocked by a live offer.
-            const auto& index = groups_[i].Index();
-            const std::int64_t cached = store_.UsesDevicePinnedEntryBound()
-                                            ? index.NumEntries(pool_) - index.NumPinnedEntries(pool_)
-                                            : static_cast<std::int64_t>(index.PotentiallyEvictableEntries(pool_));
-            return cached + request_reclaim;
         };
+        if (ShadowOccupancy{*host_pool_, groups_}.Fits(host_demands)) {
+            record_holes([&](std::size_t i) { return host_pool_->FreeSlotsByBucket(static_cast<std::uint32_t>(i)); });
+            return true;
+        }
+        const AdmissionCandidateConstraints& constraints = get_constraints();
+        std::optional<TierEvictionPlanner> host_planner;
+        if (!planHostEviction(host_demands, constraints.host_protected_locations, host_planner)) {
+            return false;
+        }
+        host_planner->Minimize(host_demands);
+        record_holes([&](std::size_t i) { return host_planner->HolesByBucket(i); });
+        auto host_victims = host_planner->TakeVictims();
+        if (selection.eviction.host_victims.empty()) {
+            selection.eviction.host_victims.reserve(host_victims.size());
+        }
+        for (const auto& tier_set : host_victims) {
+            VictimSet set{selection.member_resource};
+            set.members.reserve(tier_set.members.size());
+            for (const auto& [group_id, location] : tier_set.members) {
+                set.members.push_back(VictimSet::Member{.group_id = group_id,
+                                                        .location = location,
+                                                        .in_stranded_suffix = false,
+                                                        .is_request_reclaim = false});
+            }
+            selection.eviction.host_victims.push_back(std::move(set));
+        }
+        return true;
+    }
+
+    std::int64_t removableDeviceBlocks(std::size_t i) const {
+        // Only this step's released input or newly expired window slots
+        // can fund it. Live history and the State output stay owned by the
+        // request. Counting them would hide an otherwise impossible fit.
+        std::int64_t request_reclaim = 0;
+        if (num_computed_tokens_) {
+            const BlockTable& table = *demands_[i].table;
+            if (const auto* step = std::get_if<StateStep>(&demands_[i].extent)) {
+                request_reclaim = groups_[i].Allocator().ReleasableStateInput(groups_[i].Index(), table, *step) ? 1 : 0;
+            } else {
+                const std::int32_t expired_block_end =
+                    geometry_[i].ExpiredBlockEndAt(groups_[i].Spec(), *num_computed_tokens_);
+                request_reclaim = groups_[i].Allocator().ExpiredBlockSlotsAt(table, expired_block_end).size();
+            }
+        }
+        // Peer admissions keep the available-order bound even when a ranked
+        // scan can skip a subtree blocked by a live offer.
+        const auto& index = groups_[i].Index();
+        const std::int64_t cached = store_.UsesDevicePinnedEntryBound()
+                                        ? index.NumEntries(pool_) - index.NumPinnedEntries(pool_)
+                                        : static_cast<std::int64_t>(index.PotentiallyEvictableEntries(pool_));
+        return cached + request_reclaim;
+    }
+
+    bool fitDeviceAfterPrecheck(std::span<const BlockPlacementDemand> block_demands,
+                                const DeviceEvictionPlanner& evictions, DeviceEvictionSelection& selection,
+                                AdmissionShortfall* admission_shortfall) const {
+        const auto removable_blocks = [this](std::size_t i) { return removableDeviceBlocks(i); };
         if (!evictions.CouldFitAfterEviction(block_demands, removable_blocks, admission_shortfall)) {
             return false;
         }
-
-        AdmissionCandidateConstraints constraints =
+        const AdmissionCandidateConstraints constraints =
             BuildAdmissionCandidateConstraints(store_, demands_, num_computed_tokens_, prefix_,
                                                planned_claim_locations_, &selection.scratch, publication_);
+        return evictions.Plan(block_demands, constraints, selection, admission_shortfall);
+    }
+
+    template <typename GetConstraints>
+    bool fitDeviceWithEviction(std::span<const BlockPlacementDemand> block_demands,
+                               const DeviceEvictionPlanner& evictions, DeviceEvictionSelection& selection,
+                               AdmissionShortfall* admission_shortfall, const GetConstraints* get_constraints) const {
+        if (selection.eviction_plan.Fits(block_demands)) {
+            return true;
+        }
+        const auto removable_blocks = [this](std::size_t i) { return removableDeviceBlocks(i); };
+        if (!evictions.CouldFitAfterEviction(block_demands, removable_blocks, admission_shortfall)) {
+            return false;
+        }
+        const AdmissionCandidateConstraints& constraints = (*get_constraints)();
         return evictions.Plan(block_demands, constraints, selection, admission_shortfall);
     }
 
@@ -246,7 +411,7 @@ protected:
                 block_demand.blocks_by_bucket = std::move(tail.blocks_by_bucket);
                 block_demand.any_bucket_blocks = growth_blocks + tail.any_bucket_adjustment;
                 prefix_tail_slots = std::move(tail.tail_slots);
-                if (!prefix_.host.per_group.empty()) {
+                if (!prefix_.host.per_group.empty() && !store_.IsHostPrimary(i)) {
                     const PrefixAllocation host = hostHitAllocation(i);
                     for (std::size_t b = 0; b < buckets; ++b)
                         block_demand.blocks_by_bucket[b] += host.blocks_by_bucket[b];
@@ -305,11 +470,14 @@ protected:
         const std::int32_t block_granularity = geometry_[i].BlockGranularity();
         const GroupAllocator& allocator = groups_[i].Allocator();
         if (const auto& tail = prefix_.device.tail; tail && !tail->group_keys[i].empty()) {
-            const std::vector<CacheBlockLocation> copied =
-                groups_[i].Index().MatchedLocations(pool_, tail->group_keys[i], /*begin_block=*/0, tail->per_group[i]);
+            const BlockPool& primary_pool = store_.PrimaryPool(i);
+            const std::vector<CacheBlockLocation> copied = groups_[i].Index().MatchedLocations(
+                primary_pool, tail->group_keys[i], /*begin_block=*/0, tail->per_group[i]);
             // Key j of the tail is the j-th block of its page.
-            const std::int32_t first_slot =
-                tailSlots(geometry_[i], prefix_granularity_, prefix_.device.num_common_tokens).first;
+            const std::int32_t tail_boundary_tokens =
+                store_.IsHostPrimary(i) ? std::max(prefix_.device.num_common_tokens, prefix_.host.num_common_tokens)
+                                        : prefix_.device.num_common_tokens;
+            const std::int32_t first_slot = tailSlots(geometry_[i], prefix_granularity_, tail_boundary_tokens).first;
             auto source = copied.begin();
             for (std::size_t j = 0; j < tail->per_group[i].hits.size(); ++j) {
                 if (tail->per_group[i].hits[j] == 0) {
@@ -468,6 +636,7 @@ protected:
     }
 
     const CacheStore& store_;
+    CheckpointAging host_aging_;
     const std::vector<CacheGroup>& groups_;
     const BlockPool& pool_;
     const std::span<const GroupGeometry> geometry_;
@@ -490,20 +659,20 @@ using AdmissionPlanOutcome = std::variant<AdmissionPlan, AdmissionShortfall>;
 // Ordinary admission and lone-request recovery share the request planner.
 // The eviction planner supplies the victim selection rules for a shortfall.
 AdmissionPlanOutcome planAdmissionWith(
-    CacheStore& store, const DeviceEvictionPlanner& evictions, PrefixProbe&& prefix,
+    CacheStore& store, const DeviceEvictionPlanner& evictions, CheckpointAging host_aging, PrefixProbe&& prefix,
     std::span<const GroupDemand> demands, std::optional<std::int32_t> num_computed_tokens,
     std::optional<std::int32_t> copy_in_point, std::span<const PlannedShape> shapes,
     std::span<const std::pair<std::uint32_t, CacheBlockLocation>> planned_claim_locations,
     const CheckpointPublication* publication);
 
 inline AdmissionPlanOutcome planAdmission(
-    CacheStore& store, GdsRankWorker* gds_ranker, CheckpointAging device_aging, PrefixProbe&& prefix,
-    std::span<const GroupDemand> demands, std::optional<std::int32_t> num_computed_tokens,
+    CacheStore& store, GdsRankWorker* gds_ranker, CheckpointAging device_aging, CheckpointAging host_aging,
+    PrefixProbe&& prefix, std::span<const GroupDemand> demands, std::optional<std::int32_t> num_computed_tokens,
     std::optional<std::int32_t> copy_in_point, std::span<const PlannedShape> shapes,
     std::span<const std::pair<std::uint32_t, CacheBlockLocation>> planned_claim_locations, bool evicts_segments) {
     const DeviceEvictionPlanner evictions{store, gds_ranker, device_aging, evicts_segments};
-    return planAdmissionWith(store, evictions, std::move(prefix), demands, num_computed_tokens, copy_in_point, shapes,
-                             planned_claim_locations, nullptr);
+    return planAdmissionWith(store, evictions, host_aging, std::move(prefix), demands, num_computed_tokens,
+                             copy_in_point, shapes, planned_claim_locations, nullptr);
 }
 
 }  // namespace tokenspeed

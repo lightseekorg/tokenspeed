@@ -78,9 +78,9 @@ public:
     struct Config {
         // P: the tokens of one prefix page.
         std::int32_t prefix_granularity;
-        // The blocks one page holds across the prefix-closed groups: the
-        // Device holds a page whole once it indexes that many of its
-        // prefix-closed blocks.
+        // The blocks one page holds across the Device-primary prefix-closed
+        // groups: the Device holds a page whole once it indexes that many of
+        // its prefix-closed blocks.
         std::int32_t closed_blocks_per_page;
         // With any State group, a boundary serves a resume only with a
         // checkpoint boundary at or under it; a checkpoint is complete on a
@@ -655,12 +655,12 @@ public:
     // The oldest Host leaf; next_host_leaf walks the rest.
     const Node* FirstHostLeaf() const { return first_host_leaf_; }
 
-    // Whether the Device holds `node`'s page whole -- every prefix-closed block
-    // of a chain hash -- and the page continues its parent's boundary (page 0:
-    // no parent). The Device prefix up to a page is complete when this holds
-    // for the page and every page above it.
+    // Whether the Device holds `node`'s page whole -- every Device-primary
+    // prefix-closed block of a chain hash -- and the page continues its
+    // parent's boundary (page 0: no parent). The Device prefix up to a page is
+    // complete when this holds for the page and every page above it.
     bool DeviceKvPageExtendsPrefix(const Node& node) const noexcept {
-        return config_.has_prefix_closed_groups && node.tail_tokens == 0 &&
+        return config_.closed_blocks_per_page > 0 && node.tail_tokens == 0 &&
                node.closed_entries_[kDevice] == config_.closed_blocks_per_page &&
                node.boundary_tokens ==
                    (node.parent == nullptr ? 0 : node.parent->boundary_tokens) + config_.prefix_granularity;

@@ -159,7 +159,12 @@ def _stack(directory: str, rank: int, world_size: int, kvp_size: int):
     ).setup()
     full, window = setup.spec.cache_group_specs
     assert (full.shard_count, window.shard_count) == (kvp_size, 1)
-    arena = create_cache_arena(setup.spec, device="cuda", enable_memory_saver=False)
+    arena = create_cache_arena(
+        setup.spec,
+        device="cuda",
+        enable_memory_saver=False,
+        use_unified_host_storage=False,
+    )
     pool = create_cache_pool(
         setup.spec, attn_config, arena, num_layers=len(setup.spec.layer_types), rank=0
     )

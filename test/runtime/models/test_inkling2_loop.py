@@ -360,7 +360,12 @@ def test_every_visit_checkpoints_its_convolutions_on_its_cache_pages(
         overlap_schedule_depth=0,
     )
     setup = recipe.setup()
-    arena = create_cache_arena(setup.spec, device="cpu", enable_memory_saver=False)
+    arena = create_cache_arena(
+        setup.spec,
+        device="cpu",
+        enable_memory_saver=False,
+        use_unified_host_storage=False,
+    )
     layers = text.num_cache_layers
     pool = create_cache_pool(
         setup.spec.layer_view(first_layer=0, num_layers=layers),

@@ -573,7 +573,7 @@ TierTransferManager::RetractionImageSplit TierTransferManager::SplitRetractionIm
     // an earlier store carries it (the image then waits for that store too),
     // else a Host block acquired in the Device block's bucket and copied by
     // the retraction's own write-back -- one row to place.
-    if (coordinator_.Host().HasPool()) {
+    if (coordinator_.Store().HasHostL2Tier()) {
         const InFlightHostBlocks in_flight = inFlightHostBlocks();
         // The rows to place by boundary, each content hash numbered in the
         // order the image's slots first name it, the prefix-closed groups'
@@ -592,6 +592,9 @@ TierTransferManager::RetractionImageSplit TierTransferManager::SplitRetractionIm
         std::ranges::stable_partition(group_order,
                                       [&](std::int32_t g) { return coordinator_.GroupMatcher(g).IsPrefixClosed(); });
         for (const std::int32_t g : group_order) {
+            if (coordinator_.Store().IsHostPrimary(static_cast<std::size_t>(g))) {
+                continue;
+            }
             const GroupAllocator& allocator = coordinator_.Allocator(g);
             for (ImageSlot& slot : published[static_cast<std::size_t>(g)]) {
                 const auto [boundary, numbered] =
@@ -649,7 +652,18 @@ TierTransferManager::RetractionImageSplit TierTransferManager::SplitRetractionIm
         split.num_host_boundaries =
             coordinator_.Host().NumHostBoundariesThatFit(split.group_ids, split.buckets, split.boundaries);
     }
-    if (!coordinator_.SnapshotPoolHolds(tables, num_tokens, host_served(split.boundaries.size()))) {
+    if (coordinator_.UsesUnifiedHostSnapshotPool()) {
+        // Both L2 boundaries and private snapshot tail share one HostPool:
+        // verify their joint demand fits in a single pass (every unserved data
+        // slot consumes one HostPool block whether it rides L2 or private tail).
+        const std::size_t l2_rows =
+            split.num_host_boundaries == 0 ? 0 : split.boundaries[split.num_host_boundaries - 1].past_end_row;
+        if (!coordinator_.UnifiedHostImageFits(std::span<const std::uint32_t>{split.group_ids}.first(l2_rows),
+                                               std::span<const std::int32_t>{split.buckets}.first(l2_rows), tables,
+                                               num_tokens, host_served(split.num_host_boundaries))) {
+            split.shortfall = ImageShortfall::kSnapshotPool;
+        }
+    } else if (!coordinator_.SnapshotPoolHolds(tables, num_tokens, host_served(split.boundaries.size()))) {
         split.shortfall = ImageShortfall::kSnapshotPool;
     } else if (!coordinator_.SnapshotPoolHolds(tables, num_tokens, host_served(split.num_host_boundaries))) {
         split.shortfall = ImageShortfall::kHostL2;
@@ -676,46 +690,80 @@ std::optional<TierTransferManager::RetractionStores> TierTransferManager::StartR
     std::vector<std::vector<ImageSlot>> host_slots = std::move(split.host_slots);
     std::vector<StoreWait> image_stores = std::move(split.host_slot_stores);
 
-    // The L2 leg: the rows of the boundaries the split counted get Host
-    // blocks by its plan, copied by this retraction's own write-back.
+    // The L2 leg + tail leg. When unified HostPool backs both L2 boundaries and
+    // private snapshot blocks, acquire both atomically from one prepared pool state.
     std::vector<StoreTicket> tickets;
     std::vector<BlockTransfer> host_store_pairs;
-    if (!split.slots.empty()) {
-        HostCache::HostAllocationBatch host_blocks =
-            coordinator_.Host().AcquireHostBoundaries(split.group_ids, split.buckets, split.boundaries);
+    std::optional<CacheCoordinator::ImageTaken> taken;
+    if (coordinator_.UsesUnifiedHostSnapshotPool()) {
         const std::size_t num_host_rows =
             split.num_host_boundaries == 0 ? 0 : split.boundaries[split.num_host_boundaries - 1].past_end_row;
-        _assert(host_blocks.stats.allocated == num_host_rows,
-                "the Host places the rows of the boundaries the split counted");
+        std::optional<CacheCoordinator::UnifiedImageTaken> unified = coordinator_.TakeUnifiedHostImage(
+            tables, num_tokens, host_slots, std::span<const std::uint32_t>{split.group_ids}.first(num_host_rows),
+            std::span<const std::int32_t>{split.buckets}.first(num_host_rows),
+            std::span<const ImageSlot>{split.slots}.first(num_host_rows));
+        if (!unified) {
+            ++stats.image_refused;
+            return std::nullopt;
+        }
+        host_store_pairs.reserve(num_host_rows);
+        tickets.reserve(num_host_rows);
         for (std::size_t i = 0; i < split.slots.size(); ++i) {
-            CacheBlockRef& host_block = host_blocks.blocks[i];
-            if (!host_block) {
+            if (i >= num_host_rows) {
                 ++stats.snapshot_fallback;
-                continue;  // a boundary past the ones the Host holds: this slot rides the snapshot pool instead
+                continue;
             }
+            CacheBlockRef& host_block = unified->l2_blocks[i];
             ImageSlot& slot = split.slots[i];
             host_store_pairs.push_back(BlockTransfer{
                 .group_id = split.group_ids[i],
-                .source = slot.block,
+                .source = std::move(slot.block),
                 .destination = host_block,
                 .key = slot.key,
             });
-            // The ticket's Host pin is dropped at the ACK, which publishes the
-            // entry; the image's own pin on the same block outlives it.
-            tickets.push_back(StoreTicket{slot.key, CacheBlockRef{}, host_block});
-            slot.block = std::move(host_block);
-            host_slots[split.group_ids[i]].push_back(std::move(slot));
+            tickets.push_back(StoreTicket{slot.key, CacheBlockRef{}, std::move(host_block)});
         }
-        for (std::vector<ImageSlot>& slots : host_slots) {
-            std::ranges::sort(slots, {}, &ImageSlot::slot_index);
+        taken = std::move(unified->image);
+    } else {
+        if (!split.slots.empty()) {
+            const std::size_t num_host_rows =
+                split.num_host_boundaries == 0 ? 0 : split.boundaries[split.num_host_boundaries - 1].past_end_row;
+            HostCache::HostAllocationBatch host_blocks =
+                coordinator_.Host().AcquireHostBoundaries(split.group_ids, split.buckets, split.boundaries);
+            _assert(host_blocks.stats.allocated == num_host_rows,
+                    "the Host places the rows of the boundaries the split counted");
+            host_store_pairs.reserve(num_host_rows);
+            tickets.reserve(num_host_rows);
+            for (std::size_t i = 0; i < split.slots.size(); ++i) {
+                CacheBlockRef& host_block = host_blocks.blocks[i];
+                if (!host_block) {
+                    ++stats.snapshot_fallback;
+                    continue;  // a boundary past the ones the Host holds: this slot rides the snapshot pool instead
+                }
+                ImageSlot& slot = split.slots[i];
+                host_store_pairs.push_back(BlockTransfer{
+                    .group_id = split.group_ids[i],
+                    .source = slot.block,
+                    .destination = host_block,
+                    .key = slot.key,
+                });
+                // The ticket's Host pin is dropped at the ACK, which publishes the
+                // entry; the image's own pin on the same block outlives it.
+                tickets.push_back(StoreTicket{slot.key, CacheBlockRef{}, host_block});
+                slot.block = std::move(host_block);
+                host_slots[split.group_ids[i]].push_back(std::move(slot));
+            }
+            for (std::vector<ImageSlot>& slots : host_slots) {
+                std::ranges::sort(slots, {}, &ImageSlot::slot_index);
+            }
         }
-    }
 
-    // The tail leg: every other data slot, in the snapshot pool.
-    std::optional<CacheCoordinator::ImageTaken> taken = coordinator_.TakeImage(tables, num_tokens, host_slots);
-    if (!taken) {
-        ++stats.image_refused;
-        return std::nullopt;  // the acquired Host blocks and tickets die here, unused (no plan reaches this)
+        // The tail leg: every other data slot, in the snapshot pool.
+        taken = coordinator_.TakeImage(tables, num_tokens, host_slots);
+        if (!taken) {
+            ++stats.image_refused;
+            return std::nullopt;  // the acquired Host blocks and tickets die here, unused (no plan reaches this)
+        }
     }
 
     RetractionStores stores{.image = std::move(taken->image)};

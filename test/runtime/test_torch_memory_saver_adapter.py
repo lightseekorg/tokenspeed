@@ -667,7 +667,11 @@ def _check_managed_metadata_on_cuda():
         max_padding_fraction=0.25,
     )
     arena = CacheArena(
-        layout.bind(2), "cuda", cache_group_specs=(group,), enable_memory_saver=True
+        layout.bind(2),
+        "cuda",
+        cache_group_specs=(group,),
+        enable_memory_saver=True,
+        use_unified_host_storage=False,
     )
     table = arena._zero_field_tables[group.group_id][1]
     address = table.data_ptr()
@@ -1385,6 +1389,7 @@ def _check_compact_qsa_pages_on_cuda():
         device="cuda",
         enable_memory_saver=True,
         backup_device_kv=True,
+        use_unified_host_storage=False,
     )
     pages = [arena.field(qsa_compressed_field(layer))[0] for layer in (7, 9)]
     assert all(page.dtype == torch.float8_e4m3fn for page in pages)

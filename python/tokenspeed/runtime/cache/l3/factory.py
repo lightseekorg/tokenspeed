@@ -368,6 +368,7 @@ def l3_settings(
     *,
     host_cache: HostCacheResources | None,
     world_cpu_group: ProcessGroup | None,
+    retraction_parent_reserve: int = 0,
 ) -> L3Settings | None:
     """The settings the engine host starts this rank's L3 executor from.
 
@@ -424,7 +425,11 @@ def l3_settings(
 
     config = StorageRuntimeConfig.from_extra_config(
         server_args.kvstore_storage_backend_extra_config,
-        host_blocks=host_block_capacity(host_storage, ownership.shard_counts),
+        host_blocks=host_block_capacity(
+            host_storage,
+            ownership.shard_counts,
+            retraction_parent_reserve=retraction_parent_reserve,
+        ),
         prefix_granularity=host_cache.memory_plan.prefix_granularity,
     )
     deployment_id = cache_deployment_id(

@@ -859,7 +859,10 @@ def _transfer_kda_pool(usable_pages: int, recurrent_dtype: torch.dtype):
         max_padding_fraction=float("inf"),
     ).bind(usable_pages)
     arena = CacheArena(
-        plan, "cuda", cache_group_specs=tuple(spec for spec, _ in groups)
+        plan,
+        "cuda",
+        cache_group_specs=tuple(spec for spec, _ in groups),
+        use_unified_host_storage=False,
     )
     return HybridKDATokenToKVPool(
         arena=arena,
@@ -929,6 +932,7 @@ def test_cache_pressure_restores_retained_kda_state_and_continues_decode(
         nprocs_per_node=1,
         world_cpu_group=None,
         block_alignment=1,
+        unified_snapshot_storage=False,
     )
     config = ts.SchedulerConfig()
     config.prefix_granularity = _P

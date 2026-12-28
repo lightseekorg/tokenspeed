@@ -85,7 +85,12 @@ def worker(configuration):
         alignment=256,
         max_padding_fraction=0.25,
     )
-    arena = CacheArena(layout.bind(32 * 1024), "cuda", cache_group_specs=(group,))
+    arena = CacheArena(
+        layout.bind(32 * 1024),
+        "cuda",
+        cache_group_specs=(group,),
+        use_unified_host_storage=False,
+    )
     assert_restored()
     before = torch.full((24 << 20,), 17, dtype=torch.uint8, device="cuda")
     # Even a failed load must restore settings and leave the next scope usable.

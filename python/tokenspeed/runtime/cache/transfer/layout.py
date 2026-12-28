@@ -100,6 +100,7 @@ class CacheGroupLayout:
     group_id: str
     cache_blocks_per_lcm_block: int
     fields: tuple[CacheField, ...]
+    host_primary: bool = False
 
     def __post_init__(self) -> None:
         if not self.group_id:
@@ -125,7 +126,8 @@ class CacheTransferLayout:
         _positive("num_lcm_blocks", self.num_lcm_blocks)
         if not self.groups:
             raise ValueError("layout must contain at least one cache group")
-        if not self.buffers:
+        device_groups = tuple(group for group in self.groups if not group.host_primary)
+        if device_groups and not self.buffers:
             raise ValueError("layout must contain at least one device buffer")
 
         group_ids = tuple(group.group_id for group in self.groups)
@@ -136,7 +138,11 @@ class CacheTransferLayout:
         field_ids = tuple(field.field_id for field in fields)
         if len(field_ids) != len(set(field_ids)):
             raise ValueError("layout contains a duplicate field")
-        if any(field.device_buffer_index >= len(self.buffers) for field in fields):
+        if any(
+            field.device_buffer_index >= len(self.buffers)
+            for group in device_groups
+            for field in group.fields
+        ):
             raise ValueError("field device_buffer_index is outside the buffer tuple")
 
         known_fields = set(field_ids)
@@ -251,6 +257,121 @@ def layout_from_lcm_plan(
     )
 
 
+def layout_from_storage_regions(
+    plan: CacheMemoryPlan,
+    storage_plan: object,
+    regions: dict[str, object],
+    *,
+    consumers: tuple[tuple[str, ...], ...],
+    group_ids: tuple[str, ...] | None = None,
+    field_ids: frozenset[str] | None = None,
+) -> CacheTransferLayout:
+    """Derive transfer rows from a multi-region CacheArena (mixed Device/Host).
+
+    Device-resident fields reference their exact Device region buffer and
+    region-relative byte offset. Host-primary offloaded fields carry their
+    exact ``payload_bytes`` and ``block_stride_bytes`` so ``HostCacheStorage``
+    sizes compact Host blocks identically, while never participating in
+    Device <-> Host transfers.
+    """
+    known_field_ids = {field.field_id for field in plan.fields}
+    if field_ids is None:
+        field_ids = frozenset(known_field_ids)
+    else:
+        unknown_fields = field_ids - known_field_ids
+        if unknown_fields:
+            raise ValueError(
+                f"selected cache fields are absent from the plan: {sorted(unknown_fields)}"
+            )
+    fields_by_group = {
+        group.group_id: tuple(
+            field
+            for field in plan.fields
+            if field.group_id == group.group_id and field.field_id in field_ids
+        )
+        for group in plan.groups
+    }
+    groups_by_id = {group.group_id: group for group in plan.groups}
+    selected_group_ids = {
+        group_id for group_id, fields in fields_by_group.items() if fields
+    }
+    if group_ids is None:
+        ordered_groups = tuple(
+            group for group in plan.groups if group.group_id in selected_group_ids
+        )
+    else:
+        if len(group_ids) != len(set(group_ids)):
+            raise ValueError("scheduler cache groups contain a duplicate group")
+        if set(group_ids) != selected_group_ids:
+            raise ValueError("scheduler and transfer cache groups do not match")
+        ordered_groups = tuple(groups_by_id[group_id] for group_id in group_ids)
+
+    regions_by_id = {region.region_id: region for region in storage_plan.regions}
+    device_region_ids = tuple(
+        region.region_id
+        for region in storage_plan.regions
+        if region.placement == "device" and region.region_id in regions
+    )
+    buffers = tuple(regions[rid] for rid in device_region_ids)
+    buffer_index_by_region = {rid: idx for idx, rid in enumerate(device_region_ids)}
+    bindings_by_field = {b.field_id: b for b in storage_plan.fields}
+
+    groups = []
+    for group in ordered_groups:
+        is_host_primary = bool(group.independent)
+        fields = []
+        for field in fields_by_group[group.group_id]:
+            binding = bindings_by_field[field.field_id]
+            region = regions_by_id[binding.region_id]
+            if is_host_primary:
+                if region.placement != "host":
+                    raise ValueError(
+                        f"independent cache group {group.group_id!r} cannot contain "
+                        f"device-placed field {field.field_id!r}"
+                    )
+                # Host-primary group: never transferred D2H/H2D; retain exact
+                # payload_bytes and block_stride_bytes for HostCacheStorage sizing.
+                buf_idx = 0
+                block_zero_offset = 0
+            else:
+                if region.placement != "device":
+                    raise ValueError(
+                        f"coupled offload group {group.group_id!r} mixes Device and "
+                        f"Host field {field.field_id!r}; field-level mixed storage "
+                        "transfers are unsupported"
+                    )
+                if binding.region_id not in buffer_index_by_region:
+                    raise ValueError(
+                        f"device region {binding.region_id!r} for field "
+                        f"{field.field_id!r} is not allocated"
+                    )
+                buf_idx = buffer_index_by_region[binding.region_id]
+                block_zero_offset = binding.offset_bytes
+            fields.append(
+                CacheField(
+                    field_id=field.field_id,
+                    device_buffer_index=buf_idx,
+                    device_block_zero_offset_bytes=block_zero_offset,
+                    block_stride_bytes=field.page_stride_bytes,
+                    payload_bytes=field.payload_bytes,
+                )
+            )
+        groups.append(
+            CacheGroupLayout(
+                group_id=group.group_id,
+                cache_blocks_per_lcm_block=group.cache_blocks_per_lcm_block,
+                fields=tuple(fields),
+                host_primary=is_host_primary,
+            )
+        )
+    return CacheTransferLayout(
+        num_lcm_blocks=plan.num_lcm_blocks,
+        groups=tuple(groups),
+        buffers=buffers,
+        consumers=consumers,
+    )
+
+
 def combine_cache_transfer_layouts(
     target: CacheTransferLayout,
     draft: CacheTransferLayout | None,
@@ -291,6 +412,7 @@ def combine_cache_transfer_layouts(
         if (
             draft_group.cache_blocks_per_lcm_block
             != target_group.cache_blocks_per_lcm_block
+            or draft_group.host_primary != target_group.host_primary
         ):
             raise ValueError(
                 f"target and draft cache group {group_id!r} use different geometry"
@@ -308,13 +430,36 @@ def combine_cache_transfer_layouts(
             raise ValueError("scheduler and transfer cache groups do not match")
         ordered_group_ids = group_ids
 
-    shared_arena = (
-        len(target.buffers) == 1
-        and len(draft.buffers) == 1
-        and target.buffers[0] is draft.buffers[0]
-    )
-    if not shared_arena:
+    target_buf_ids = {id(buf) for buf in target.buffers}
+    draft_buf_ids = {id(buf) for buf in draft.buffers}
+    if target_buf_ids and draft_buf_ids and not (target_buf_ids & draft_buf_ids):
         raise ValueError("target and draft cache views must share one arena")
+
+    combined_buffers: list[object] = []
+    buffer_index_by_id: dict[int, int] = {}
+    for layout in (target, draft):
+        for buf in layout.buffers:
+            buf_id = id(buf)
+            if buf_id not in buffer_index_by_id:
+                buffer_index_by_id[buf_id] = len(combined_buffers)
+                combined_buffers.append(buf)
+
+    def _remap_field(
+        layout: CacheTransferLayout, group: CacheGroupLayout, field: CacheField
+    ) -> CacheField:
+        if group.host_primary:
+            return field
+        new_index = buffer_index_by_id[id(layout.buffers[field.device_buffer_index])]
+        if new_index == field.device_buffer_index:
+            return field
+        return CacheField(
+            field_id=field.field_id,
+            device_buffer_index=new_index,
+            device_block_zero_offset_bytes=field.device_block_zero_offset_bytes,
+            block_stride_bytes=field.block_stride_bytes,
+            payload_bytes=field.payload_bytes,
+        )
+
     target_fields = {
         field.field_id for group in target.groups for field in group.fields
     }
@@ -329,7 +474,7 @@ def combine_cache_transfer_layouts(
             )
 
         target_locations = {
-            field.field_id: (group.group_id, field)
+            field.field_id: (group.group_id, _remap_field(target, group, field))
             for group in target.groups
             for field in group.fields
         }
@@ -337,29 +482,26 @@ def combine_cache_transfer_layouts(
             field.field_id
             for group in draft.groups
             for field in group.fields
-            if target_locations[field.field_id] != (group.group_id, field)
+            if target_locations[field.field_id]
+            != (group.group_id, _remap_field(draft, group, field))
         )
         if conflicts:
             raise ValueError(
                 f"shared target/draft arena fields use conflicting layouts {conflicts}"
             )
-    if any(
-        field.device_buffer_index != 0
-        for layout in (target, draft)
-        for group in layout.groups
-        for field in group.fields
-    ):
-        raise ValueError("shared arena fields must use device buffer zero")
     groups = []
     for group_id in ordered_group_ids:
         target_group = target_groups.get(group_id)
         draft_group = draft_groups.get(group_id)
         fields = ()
         if target_group is not None:
-            fields += target_group.fields
+            fields += tuple(
+                _remap_field(target, target_group, field)
+                for field in target_group.fields
+            )
         if draft_group is not None:
             fields += tuple(
-                field
+                _remap_field(draft, draft_group, field)
                 for field in draft_group.fields
                 if field.field_id not in aliased_fields
             )
@@ -369,6 +511,7 @@ def combine_cache_transfer_layouts(
                 group_id=group_id,
                 cache_blocks_per_lcm_block=geometry.cache_blocks_per_lcm_block,
                 fields=fields,
+                host_primary=geometry.host_primary,
             )
         )
     draft_consumers = tuple(
@@ -378,6 +521,6 @@ def combine_cache_transfer_layouts(
     return CacheTransferLayout(
         num_lcm_blocks=target.num_lcm_blocks,
         groups=tuple(groups),
-        buffers=target.buffers,
+        buffers=tuple(combined_buffers),
         consumers=target.consumers + draft_consumers,
     )

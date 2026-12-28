@@ -448,8 +448,8 @@ TEST(RetractionImageTest, ALoneRestoreDropsClaimsThatBindTooManyParents) {
         if (!alone_variant) {
             const auto* shortfall = std::get_if<AdmissionShortfall>(&outcome);
             ASSERT_NE(shortfall, nullptr) << "the claimed layout needs thirteen parents";
-            EXPECT_TRUE(shortfall->shared);
-            EXPECT_FALSE(shortfall->l1_mapped_host);
+            EXPECT_TRUE(shortfall->device);
+            EXPECT_FALSE(shortfall->host);
             EXPECT_EQ(restored[0].NumBlocks(), 0);
             EXPECT_EQ(restored[1].NumBlocks(), 0);
             EXPECT_EQ(coordinator.DeviceEvictions().restore.blocks, 0u);
@@ -2407,7 +2407,7 @@ TEST(RetractionImageTest, TwoRoundRestoreReportsRoundTwoShortfallWhenNoClaimsSti
         coordinator.RestoreWithoutClaimsIfUnfit(image->image, demands, /*copy_in_point=*/std::nullopt, epoch);
     const auto* round2_shortfall = std::get_if<AdmissionShortfall>(&both_rounds_fail);
     ASSERT_NE(round2_shortfall, nullptr);
-    EXPECT_EQ(*round2_shortfall, (AdmissionShortfall{.shared = true, .l1_mapped_host = false}));
+    EXPECT_EQ(*round2_shortfall, (AdmissionShortfall{.device = true, .host = false}));
     EXPECT_EQ(restored[0].NumBlocks(), 0);
     EXPECT_EQ(restored[1].NumBlocks(), 0);
     EXPECT_EQ(coordinator.DeviceEvictions().restore.blocks, 0u);
@@ -2418,7 +2418,7 @@ TEST(RetractionImageTest, TwoRoundRestoreReportsRoundTwoShortfallWhenNoClaimsSti
         coordinator.Restore(image->image, demands, /*copy_in_point=*/std::nullopt, epoch);
     const auto* round1_shortfall = std::get_if<AdmissionShortfall>(&single_round);
     ASSERT_NE(round1_shortfall, nullptr);
-    EXPECT_EQ(*round1_shortfall, (AdmissionShortfall{.shared = true, .l1_mapped_host = false}));
+    EXPECT_EQ(*round1_shortfall, (AdmissionShortfall{.device = true, .host = false}));
 
     const AdmissionOutcome second_round_fits =
         lone.Restore(image->image, demands, /*copy_in_point=*/std::nullopt, epoch);

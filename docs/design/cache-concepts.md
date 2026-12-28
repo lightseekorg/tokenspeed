@@ -1269,23 +1269,27 @@ slot; `scheduler.md` §2 and §4 describe the FSM side):
 * the **tail** — every block of a group L2 never holds (a drafter-private
   group, a replayable group's private pages, a state group's unpublished
   slot 0, a partial page the index did not take) and the request's slot-state
-  blob — goes to the **retraction snapshot pool**: a small, request-private, pinned pool
-  sized like the Host L2 tier (an explicit `--retraction-snapshot-host-gb`,
-  else `--retraction-snapshot-ratio` of the Device KV, else derived: by
-  default one tail per configured snapshot request row, cache/l2/sizing.py), never
-  evicted, never prefix-indexed, allocated by the scheduler like the Host L2
-  pool and addressed by scheduler (virtual) block id. Without the L2 tier
-  (`--disable-kvstore`) the whole image goes there, and the derived default
-  is a tenth of the Device KV -- an on-by-default pool stays cheap to pin;
-  retraction-snapshot-ratio=1 uses Device KV's usable LCM-block count for
-  snapshot KV. Image rows are limited separately and default to rank-local
-  resident capacity, including extra decode slots; an explicit positive cap
-  takes precedence. Both rows and Host space must fit, so the default does
-  not guarantee that every resident can be suspended.
+  blob — goes to the **retraction snapshot storage**: either shared directly
+  inside the unified Host pool (the default with Host KVStore or
+  `independent_host_groups=true`, protecting up to one image tail via
+  `retraction_parent_reserve` with `num_snapshot_pages=1`), or a separate
+  request-private, pinned pool when `--retraction-snapshot-host-gb` or a
+  positive `--retraction-snapshot-ratio` is specified, when `--disable-kvstore`
+  runs without independent Host groups (derived default: 0.1 of Device KV), or
+  when Huffman compression / asymmetric sleep release prevents sharing (derived
+  default: one tail per configured snapshot request row, `cache/l2/sizing.py`).
+  Snapshot blocks are never evicted or prefix-indexed and are addressed by
+  scheduler (virtual) block id. Image rows are limited separately and default
+  to rank-local resident capacity, including extra decode slots; an explicit
+  positive cap takes precedence. Both rows and Host space must fit, so the
+  default does not guarantee that every resident can be suspended.
 
-The runtime side is **one** `HostCacheExecutor` (`cache/l2/executor.py`)
-owning two `HostCacheStorage` buffers over the same field geometry, each with
-its own `build_transfer_geometry`; the executor only chooses a buffer per row.
+The runtime side is **one** `HostCacheExecutor` (`cache/l2/executor.py`). Under
+unified snapshot storage (`unified_snapshot_storage=True`), both L2 and snapshot
+legs address the single shared `HostCacheStorage` buffer; under explicit
+separate snapshot sizing (`unified_snapshot_storage=False`), the executor owns
+two `HostCacheStorage` buffers over the same field geometry, each with its own
+`build_transfer_geometry`, and chooses a buffer per row.
 Wire ops (`cache/transfer/ops.py`, the runtime image of the scheduler's
 `SnapshotStoreOperation`/`SnapshotRestoreOperation`): a `SnapshotOp`
 (`op_id, request_id, request_pool_index, snapshot_slot, transfers`) stores
@@ -2002,11 +2006,17 @@ Its responsibilities:
   request-private **snapshot pool** on the same stream-ordered footing —
   because the victim's sources are re-granted in the same round
   (`scheduler.md` §2).
-  The snapshot pool is a third `BlockPool` the coordinator owns beside Device
-  and Host L2: never prefix-indexed, never evicted, its blocks held only by
-  the `Retracted`/`Restoring` state that imaged them, and `Validate` requires
-  it to be stated on every role (the null page alone means no image ever
-  fits, so every capacity block aborts its victim — `scheduler.md` §2).
+  When using a separate snapshot pool (`snapshot_allocator.total_pages > 1`),
+  the coordinator owns it as a third `BlockPool` beside Device and Host L2:
+  never prefix-indexed, never evicted, its blocks held only by the
+  `Retracted`/`Restoring` state that imaged them. When using unified snapshot
+  storage (`snapshot_allocator.total_pages == 1` with `max_retracted_requests > 0`
+  and a Host pool), snapshot blocks are allocated directly from the shared
+  Host `BlockPool` while `retraction_parent_reserve` protects headroom from
+  ordinary Host L2 writes and L3/Disk credit capacity. `Validate` requires the
+  snapshot configuration to be explicit on every role (`total_pages == 1` and
+  `max_retracted_requests == 0` disables retraction, so every capacity block
+  aborts its victim — `scheduler.md` §2).
   The way back is one `SnapshotRestoreOperation` whose rows name their Host
   tier; its L2-tier destinations are republished at the ACK
   (`CompleteSnapshotRestore`) exactly as a prefix load-back's are.
@@ -3890,29 +3900,34 @@ hot partition throughout PD landing and execution, so request-slot allocation
 and history-page admission provide the admission checks. Null and padding
 requests are masked before installing tags or writing KV.
 
-**Independent Host history.** With `independent_host_groups: true` in the
-Lite offload config, a completely offloaded `full_attention` group has a
-contiguous Host-only page ID space (tracked in the C++ scheduler as an
-`l1_mapped_host_pool` separate from shared GPU LCM parents). Its budget covers
-page zero and OS-page rounding of each field's mapping; startup CUDA-graph
-probes validate the full budget and bind only the probe's working pages. C++
-admission, eviction, prefill watermarking, and victim selection track each
-L1 mapped host pool alongside the GPU LCM pool without cross-pool candidate
-scanning, and reject unsupported GDS or Host L2 combinations explicitly.
-The group's prefix location index starts at its own parent, not at the first
-shared parent. Across every tier (Device L1, L1-mapped Host, Host L2, and Disk
-L3), `PrefixCacheIndex::NumPinnedEntries` maintains its pinned-entry count in
-O(1) directly on `CacheBlockControl`'s `1 <-> 2` ownership transitions via an
-RAII binding (`CacheBlockPinnedCounterBinding`), so admission, metrics, and
-clearability checks read pinned counts without walking the index; Host L2
-entries also bind their `BoundaryTree::Node` pinned counter as the secondary
-counter on `CacheBlockControl` for eviction. Each physical `CacheBlock` can
-bind to at most one `PrefixCacheIndex` entry at a time. Closing a peer offer
-updates these counters and runs unique-owner callbacks under the same
-exclusive scheduler access as ordinary block release.
-The normal scheduler tables and PD transfer manifests carry the pages of
-each group, so the prefill and decode ranks may use different placements.
-Device history, hot rows and metadata fit the ordinary device budget.
+**Unified Host pool and Host-primary groups.** With
+`independent_host_groups: true` in `--kv-offload-config`, a completely offloaded
+`full_attention` group uses `CacheTier::kHost` (`primary_tier=Host`) inside the
+unified Host pool (`HostCacheStorage`, backed by `host_allocator` and
+`host_group_packing` in the C++ scheduler; the legacy separate
+`l1_mapped_host_pool` field was removed). The shared Host buffer reserves
+Parent 0 as zeroed null pages so strided 3D Host offload views keep linear page
+indexing alongside Device-primary Host L2 blocks and unified retraction
+snapshots. C++ admission, eviction, proactive watermarking, and victim
+selection maintain isolated per-tier accounting (`Device` vs `Host`) so Host
+primary groups coexist cleanly with Host L2 prefix caching and retraction
+snapshots (pinning existing Host-primary blocks in place with zero copy), while
+rejecting unsupported combinations (peer prefix sharing, shared L2, L3 storage,
+Disk tier, Huffman compression, GDS eviction, and
+`--kvstore-evict-tail-checkpoints-first`) explicitly. Across every tier (Device
+L1, Host-primary, Host L2, and Disk L3), `PrefixCacheIndex::NumPinnedEntries`
+maintains its pinned-entry count in O(1) directly on `CacheBlockControl`'s
+`1 <-> 2` ownership transitions via an RAII binding
+(`CacheBlockPinnedCounterBinding`), so admission, metrics, and clearability
+checks read pinned counts without walking the index; Host L2 entries also bind
+their `BoundaryTree::Node` pinned counter as the secondary counter on
+`CacheBlockControl` for eviction. Each physical `CacheBlock` can bind to at
+most one `PrefixCacheIndex` entry at a time. Closing a peer offer updates these
+counters and runs unique-owner callbacks under the same exclusive scheduler
+access as ordinary block release. The normal scheduler tables and PD transfer
+manifests carry the pages of each group, so prefill GPUs can RDMA-land
+Host-primary groups directly into the decode rank's unified Host pool. Device
+history, hot rows and metadata fit the ordinary device budget.
 
 The arena uses explicit registration for independent groups on NVIDIA CUDA.
 Non-NVIDIA platforms use the PyTorch pinned allocator. Coupled

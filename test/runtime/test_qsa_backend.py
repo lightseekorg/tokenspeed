@@ -238,7 +238,10 @@ def test_qsa_rebind_rejection_leaves_the_entire_tree_unchanged() -> None:
         for spec in replacement.arena.cache_group_specs
     )
     arena = CacheArena(
-        replacement.arena.plan, "cpu", cache_group_specs=replacement_specs
+        replacement.arena.plan,
+        "cpu",
+        cache_group_specs=replacement_specs,
+        use_unified_host_storage=False,
     )
     replacement = MHATokenToKVPool(arena, torch.bfloat16, 1, 2, 4, 0)
 

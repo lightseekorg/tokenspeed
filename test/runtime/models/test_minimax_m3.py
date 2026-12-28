@@ -296,7 +296,12 @@ def test_msa_binds_real_dense_and_sparse_leaves(dense_backend, threshold) -> Non
         decode_input_tokens=1,
         overlap_schedule_depth=0,
     )
-    arena = create_cache_arena(setup.spec, device="cpu", enable_memory_saver=False)
+    arena = create_cache_arena(
+        setup.spec,
+        device="cpu",
+        enable_memory_saver=False,
+        use_unified_host_storage=False,
+    )
     pool = create_cache_pool(
         setup.spec, config, arena, num_layers=model_config.num_attention_layers, rank=0
     )

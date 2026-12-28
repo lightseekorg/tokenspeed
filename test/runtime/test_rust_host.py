@@ -334,6 +334,7 @@ def _patch_bootstrap(monkeypatch, *, cache_groups, scheduler_cls=None):
         cache_groups=tuple(cache_groups),
         num_host_pages=0,
         num_snapshot_pages=1,
+        retraction_parent_reserve=0,
         host_group_packing=(),
         max_retracted_requests=0,
         multimodal_encoder_dtype=None,

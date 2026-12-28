@@ -83,7 +83,9 @@ def test_mha_pool_and_leaf_preserve_consecutive_kv_fields_with_page_padding():
         cache_blocks_per_lcm_block={"target": 5, "draft_swa": 2},
         max_padding_fraction=float("inf"),
     )
-    arena = CacheArena(layout.bind(2), "cpu", cache_group_specs=specs)
+    arena = CacheArena(
+        layout.bind(2), "cpu", cache_group_specs=specs, use_unified_host_storage=False
+    )
     pool = MHATokenToKVPool(arena, torch.bfloat16, 2, 8, 1, 0, field_layer_offset=1)
     key, value = pool.get_kv_buffer(0)
     assert key.ndim == value.ndim == 4

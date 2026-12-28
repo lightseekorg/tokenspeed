@@ -466,6 +466,7 @@ def _device_request(**overrides):
         max_context_len=4096,
         decode_input_tokens=1,
         overlap_schedule_depth=0,
+        has_unified_host_storage=False,
     )
 
 

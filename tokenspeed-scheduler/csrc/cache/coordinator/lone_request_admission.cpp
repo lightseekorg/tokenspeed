@@ -72,10 +72,7 @@ public:
                 block_demand.blocks_by_bucket[b] += bucket_pinned[i][b];
             }
             block_demand.any_bucket_blocks += free_movers[i];
-            if (pool_.IsL1MappedHostGroup(groups_[i].Id())) {
-                if (block_demand.TotalBlocks() > pool_.L1MappedHostBlockCount(groups_[i].Id())) {
-                    return std::numeric_limits<std::int64_t>::max();
-                }
+            if (store_.IsHostPrimary(i)) {
                 continue;
             }
             const std::vector<std::int64_t> holes(bucket_pinned[i].size(), 0);
@@ -213,10 +210,11 @@ std::optional<AdmissionResult> LoneRequestAdmission::Compact(PrefixProbe&& prefi
         // compaction's evictions can empty the checkpoint tree.
         const LoneRequestEvictionPlanner retry_evictions{
             store, evictor.GdsRanker(), coordinator_.History().CheckpointAgingFor(CacheTier::kDevice), write_back};
-        return std::holds_alternative<AdmissionPlan>(planAdmissionWith(
-            store, retry_evictions, PrefixProbe{prefix}, demands, progress.num_computed_tokens, reserve_point,
-            /*shapes=*/{}, /*planned_claim_locations=*/{},
-            progress.completed_pages ? &*progress.completed_pages : nullptr));
+        return std::holds_alternative<AdmissionPlan>(
+            planAdmissionWith(store, retry_evictions, coordinator_.History().CheckpointAgingFor(CacheTier::kHost),
+                              PrefixProbe{prefix}, demands, progress.num_computed_tokens, reserve_point,
+                              /*shapes=*/{}, /*planned_claim_locations=*/{},
+                              progress.completed_pages ? &*progress.completed_pages : nullptr));
     };
 
     // The blocks of the request in each packed, token-spanned group -- the
@@ -261,8 +259,8 @@ std::optional<AdmissionResult> LoneRequestAdmission::Compact(PrefixProbe&& prefi
         const PrefixCacheIndex& index = store.Groups()[i].Index();
         const BlockTable& table = *demands[i].table;
         bucket_pinned[i].assign(static_cast<std::size_t>(allocator.ShardCount()), 0);
-        const bool compacts = !store.DevicePool().IsL1MappedHostGroup(allocator.Id()) &&
-                              store.Geometry()[i].HasTokenSpan() && store.DevicePool().Packing(allocator.Id()) > 1;
+        const bool compacts = !store.IsHostPrimary(i) && store.Geometry()[i].HasTokenSpan() &&
+                              store.DevicePool().Packing(allocator.Id()) > 1;
         // The copy-in blocks the request holds, each with the block it serves
         // (Admit reserves them so): that block keeps its bucket as well.
         std::vector<bool> copy_in_beside(static_cast<std::size_t>(table.NumBlocks()), false);
@@ -347,28 +345,26 @@ std::optional<AdmissionResult> LoneRequestAdmission::Compact(PrefixProbe&& prefi
         // claims the pages, and copies a tail block into the hitter's own
         // fresh block from where it was before this plan moved it
         // (RecordAdmittedPages).
+        const BlockPool& primary_pool = store.PrimaryPool(i);
         std::vector<CacheBlockLocation> probe_blocks = index.MatchedLocations(
-            store.DevicePool(), (*prefix.group_keys)[i], /*begin_block=*/0, prefix.device.per_group[i]);
+            primary_pool, (*prefix.group_keys)[i], /*begin_block=*/0, prefix.device.per_group[i]);
         const std::size_t num_full_page_blocks = probe_blocks.size();
         if (const auto& tail = prefix.device.tail; tail && !tail->group_keys[i].empty()) {
             const std::vector<CacheBlockLocation> tail_blocks =
-                index.MatchedLocations(store.DevicePool(), tail->group_keys[i], /*begin_block=*/0, tail->per_group[i]);
+                index.MatchedLocations(primary_pool, tail->group_keys[i], /*begin_block=*/0, tail->per_group[i]);
             probe_blocks.insert(probe_blocks.end(), tail_blocks.begin(), tail_blocks.end());
         }
         if (!compacts) {
             // A group the compaction does not gather (a State group among
-            // them, with the prompt-end checkpoint the D role claims): its
-            // hits are held where they are.
+            // them, with the prompt-end checkpoint the D role claims, or a
+            // host-primary group): its hits are held where they are.
             if (const auto& state = prefix.state_at_prompt_end; state && !state->group_keys[i].empty()) {
-                const std::vector<CacheBlockLocation> state_blocks = index.MatchedLocations(
-                    store.DevicePool(), state->group_keys[i], /*begin_block=*/0, state->per_group[i]);
+                const std::vector<CacheBlockLocation> state_blocks =
+                    index.MatchedLocations(primary_pool, state->group_keys[i], /*begin_block=*/0, state->per_group[i]);
                 probe_blocks.insert(probe_blocks.end(), state_blocks.begin(), state_blocks.end());
             }
-            if (store.DevicePool().IsL1MappedHostGroup(allocator.Id())) {
-                bucket_pinned[i][0] += static_cast<std::int64_t>(probe_blocks.size());
-            }
             for (const CacheBlockLocation location : probe_blocks) {
-                hit_pins.push_back(index.Find(store.DevicePool(), *index.KeyOf(store.DevicePool(), location)));
+                hit_pins.push_back(index.Find(primary_pool, *index.KeyOf(primary_pool, location)));
             }
             continue;
         }
@@ -389,6 +385,7 @@ std::optional<AdmissionResult> LoneRequestAdmission::Compact(PrefixProbe&& prefi
 
     auto member_resource = std::make_unique<std::pmr::monotonic_buffer_resource>();
     const LoneRequestPlanner planner{store,
+                                     coordinator_.History().CheckpointAgingFor(CacheTier::kHost),
                                      demands,
                                      progress.num_computed_tokens,
                                      reserve_point,

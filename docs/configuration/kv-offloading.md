@@ -4,16 +4,18 @@ Use this reference to configure sparse KV offload and understand its execution c
 
 ## Offload configuration
 
-`--kv-offload-config` accepts a JSON object with four required fields and one
-optional field. The following table describes the fields:
+`--kv-offload-config` accepts a JSON object with three required fields (`layers`,
+`hot_tokens`, `overlap`), a Host budget (`host_gb`, which may be omitted only when
+a positive `--kvstore-size` supplies the unified Host budget), and one optional
+field (`independent_host_groups`). The following table describes the fields:
 
 | Field | Type | Purpose |
 | --- | --- | --- |
 | `layers` | Array of nonnegative integers | Unique target attention layer IDs. |
 | `hot_tokens` | Integer | Hot-token capacity for each request, as a positive power of two. |
-| `host_gb` | Number | Finite positive Host budget in GiB. |
+| `host_gb` | Number (optional if `--kvstore-size > 0`) | Finite positive Host budget in GiB; cannot be combined with a positive `--kvstore-size`. |
 | `overlap` | Boolean | Explicitly enable or disable cross-layer prefetch. |
-| `independent_host_groups` | Boolean (optional, default `false`) | Give fully offloaded `full_attention` groups their own Host page pool decoupled from GPU LCM parents, when supported by the recipe. |
+| `independent_host_groups` | Boolean (optional, default `false`) | Place fully offloaded `full_attention` groups in the unified Host pool (`primary_tier=Host`) decoupled from GPU LCM parents, when supported by the recipe. |
 
 Omitting `--kv-offload-config` disables offload.
 
@@ -44,22 +46,37 @@ The `kv_offload_window_ring` option does not implicitly enable multi-token
 prediction (MTP), CUDA Graph, or scheduler overlap, and does not change
 numerical settings.
 
-## Capacity aborts and client retries
+## Retraction snapshots and capacity aborts
 
-Offloading uses capacity aborts instead of snapshot recovery. TokenSpeed
-automatically disables its snapshot pool. If you enable offloading, TokenSpeed
-rejects:
+Behavior under decode memory pressure depends on whether the resolved recipe
+uses coupled offloading or independent Host groups:
 
-- Positive `--retraction-snapshot-host-gb` or `--retraction-snapshot-ratio`
-  values.
-- Positive `--retraction-snapshot-max-requests` values.
-- Nonzero `--debug-force-retraction-interval` values.
+- **Coupled offloading (`independent_host_groups: false`, or a recipe with no
+  independent Host groups)**: Uses capacity aborts instead of snapshot recovery.
+  TokenSpeed automatically disables its snapshot pool and rejects:
+  - Positive `--retraction-snapshot-host-gb` or `--retraction-snapshot-ratio`
+    values.
+  - Positive `--retraction-snapshot-max-requests` values.
+  - Nonzero `--debug-force-retraction-interval` values.
 
-An explicit `--retraction-snapshot-ratio 0` remains valid.
+  An explicit `--retraction-snapshot-ratio 0` remains valid.
+- **Unified Host pool (`independent_host_groups: true` on a supported recipe)**:
+  Host-primary offloaded groups, Host L2 prefix cache (when KVStore is enabled),
+  and retraction snapshots share one unified Host pool sized by `host_gb` (or
+  `--kvstore-size`). Retraction snapshots are enabled by default on retracting
+  roles using the shared Host pool with `retraction_parent_reserve`, and accept
+  `--retraction-snapshot-max-requests`, `--debug-force-retraction-interval`, or
+  `--retraction-snapshot-ratio 0` to disable retraction. Separate snapshot pool
+  sizing (`--retraction-snapshot-host-gb` or positive
+  `--retraction-snapshot-ratio`) is rejected. The unified Host pool cannot be
+  combined with `--shared-l2-config`, `--peer-prefix-port`,
+  `--kvstore-storage-backend`, `--disk-tier-paths`, `--kvstore-huffman-config`,
+  GDS eviction, or `--kvstore-evict-tail-checkpoints-first`.
 
-Under decode memory pressure, the scheduler releases the victim's history
-blocks and request slot and reports `CapacityAbort` to the client. To continue
-after a capacity abort, submit a new request.
+When no eligible retraction image fits—or when snapshots are disabled—the
+scheduler releases the victim's history blocks and request slot and reports
+`CapacityAbort` to the client. To continue after a capacity abort, submit a new
+request.
 
 The fixed hot allocation persists. Before another prefill/decode (PD) owner
 uses a request partition, TokenSpeed invalidates that partition.

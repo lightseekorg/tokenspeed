@@ -205,7 +205,10 @@ def test_kimi_k3_bf16_draft_uses_typed_view_over_fp8_target_arena() -> None:
         **common_config,
     )
     arena = create_cache_arena(
-        merged_spec, device=target_config.device, enable_memory_saver=False
+        merged_spec,
+        device=target_config.device,
+        enable_memory_saver=False,
+        use_unified_host_storage=False,
     )
     target_pool = create_cache_pool(
         target_spec,
@@ -385,7 +388,12 @@ def test_kimi_k3_gqa_block_draft_kv_pages_join_the_full_attention_group() -> Non
         cache_group_specs=tuple(spec for spec, _ in groups),
         token_capacity=128,
     )
-    arena = create_cache_arena(merged_spec, device="cpu", enable_memory_saver=False)
+    arena = create_cache_arena(
+        merged_spec,
+        device="cpu",
+        enable_memory_saver=False,
+        use_unified_host_storage=False,
+    )
     target_pool = create_cache_pool(
         merged_spec.layer_view(first_layer=0, num_layers=num_target_layers),
         recipe.attn_config,

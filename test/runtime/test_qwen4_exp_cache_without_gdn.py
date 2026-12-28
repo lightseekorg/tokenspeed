@@ -376,7 +376,12 @@ def test_qwen4_side_caches_preserve_kv_capacity(
         max_padding_fraction=recipe.max_padding_fraction,
     )
     plan = layout.bind(2 * len(groups))
-    arena = CacheArena(plan, "cpu", cache_group_specs=tuple(spec for spec, _ in groups))
+    arena = CacheArena(
+        plan,
+        "cpu",
+        cache_group_specs=tuple(spec for spec, _ in groups),
+        use_unified_host_storage=False,
+    )
     written = []
     for parent, group in enumerate(plan.groups):
         count = group.cache_blocks_per_lcm_block
@@ -415,6 +420,7 @@ def test_qwen4_side_cache_geometry_can_require_separate_planes(geometry: str) ->
         setup.spec.memory_plan,
         "cpu",
         cache_group_specs=setup.spec.cache_group_specs,
+        use_unified_host_storage=False,
     )
     assert arena.field(qwen4_exp_ple_conv_field(0)).shape[-2:] == (
         recipe.model_config.hf_text_config.short_conv_state_shape
@@ -448,7 +454,12 @@ def _flat_kv_recipe() -> Qwen4ExpRecipe:
 def _flat_kv_pool(recipe):
     setup = recipe.setup()
     config = replace(recipe.attn_config, device="cpu")
-    arena = create_cache_arena(setup.spec, device="cpu", enable_memory_saver=False)
+    arena = create_cache_arena(
+        setup.spec,
+        device="cpu",
+        enable_memory_saver=False,
+        use_unified_host_storage=False,
+    )
     pool = create_cache_pool(
         setup.spec,
         config,
@@ -618,7 +629,12 @@ def test_qsa_target_can_share_flat_kv_with_a_dense_mxfp8_draft() -> None:
         kv_cache_mxfp8=True,
     )
     setup = recipe.setup()
-    arena = create_cache_arena(setup.spec, device="cpu", enable_memory_saver=False)
+    arena = create_cache_arena(
+        setup.spec,
+        device="cpu",
+        enable_memory_saver=False,
+        use_unified_host_storage=False,
+    )
     draft = create_cache_pool(
         setup.spec.layer_view(first_layer=2, num_layers=1),
         recipe.draft_attn_config,

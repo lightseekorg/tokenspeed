@@ -106,6 +106,16 @@ public:
             if (slot) visit(slot->Location());
     }
 
+    template <class Visit>
+    void VisitSpillOwners(Visit visit) const {
+        std::lock_guard lock(mutex_);
+        for (const auto& [owner_block_id, row] : rows_) {
+            const bool ready = row->state == State::Ready;
+            for (const auto& slot : row->slots)
+                if (slot) visit(slot->Location().lcm_block_id, owner_block_id, ready);
+        }
+    }
+
     class Reservation {
     public:
         Reservation() = default;

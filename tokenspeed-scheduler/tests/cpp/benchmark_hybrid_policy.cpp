@@ -25,6 +25,7 @@
 #include <iostream>
 #include <numeric>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include "cache/coordinator/admission_planner.h"
@@ -37,8 +38,8 @@ namespace tokenspeed::benchmark {
 [[gnu::noinline]] std::uint64_t RunHybridPolicyStep(CacheStore& store, GdsRankWorker* ranker,
                                                     const PrefixProber& prober, std::span<const GroupDemand> demand,
                                                     bool write_back) {
-    auto outcome = planAdmission(store, ranker, CheckpointAging{}, prober.ProbePrefix({}), demand, std::nullopt,
-                                 std::nullopt, {}, {}, write_back);
+    auto outcome = planAdmission(store, ranker, CheckpointAging{}, CheckpointAging{}, prober.ProbePrefix({}), demand,
+                                 std::nullopt, std::nullopt, {}, {}, write_back);
     const auto* plan = std::get_if<AdmissionPlan>(&outcome);
     FatalCheck(plan != nullptr, "benchmark pressure plan fits");
     std::uint64_t count = 0;

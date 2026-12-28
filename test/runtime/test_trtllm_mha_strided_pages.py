@@ -151,7 +151,9 @@ def _pool_and_backend(*, heads, dim, device, kernel_page_size, draft_causal):
         cache_blocks_per_lcm_block={"target": 5, "draft": 2},
         max_padding_fraction=float("inf"),
     )
-    arena = CacheArena(layout.bind(2), device, cache_group_specs=specs)
+    arena = CacheArena(
+        layout.bind(2), device, cache_group_specs=specs, use_unified_host_storage=False
+    )
     pool = MHATokenToKVPool(
         arena, torch.bfloat16, heads, dim, 1, 0, field_layer_offset=1
     )

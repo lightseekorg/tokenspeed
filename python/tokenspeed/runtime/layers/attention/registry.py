@@ -69,6 +69,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.base import (
 from tokenspeed.runtime.layers.attention.kv_cache.factory import (
     create_cache_arena,
     create_cache_pool,
+    create_probe_cache_arena,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.ordinary import (
     OrdinaryRecipe,
@@ -1667,18 +1668,62 @@ def create_attn_components(
             f"build={build}, pp_rank={server_args.mapping.pp_rank}\n"
             f"{format_cache_layout(spec.memory_plan)}",
         )
-    arena = create_cache_arena(
-        spec,
-        device=config.device,
+    arena_device_pool = cache_arena_pool(
+        disaggregation_mode=server_args.disaggregation_mode,
+        ib_device=server_args.disaggregation_ib_device,
         enable_memory_saver=enable_memory_saver,
-        backup_device_kv=server_args.backup_device_kv,
-        device_pool=cache_arena_pool(
-            disaggregation_mode=server_args.disaggregation_mode,
-            ib_device=server_args.disaggregation_ib_device,
-            enable_memory_saver=enable_memory_saver,
-            device=config.device,
-        ),
+        device=config.device,
     )
+    if probe_batch_rows is not None:
+        arena = create_probe_cache_arena(
+            spec,
+            device=config.device,
+            enable_memory_saver=enable_memory_saver,
+            backup_device_kv=server_args.backup_device_kv,
+            device_pool=arena_device_pool,
+        )
+    else:
+        use_unified_host_storage = (
+            spec.storage_plan is not None
+            and spec.storage_plan.offload is not None
+            and bool(spec.storage_plan.offload.independent_group_ids)
+        )
+        if use_unified_host_storage:
+            from tokenspeed.runtime.cache.disk import host_block_alignment
+            from tokenspeed.runtime.distributed.process_group_manager import (
+                process_group_manager as pg_manager,
+            )
+
+            cpu_group = (
+                pg_manager.get_process_group("gloo", server_args.mapping.world_group)
+                if server_args.mapping.world_size > 1
+                else None
+            )
+            arena = create_cache_arena(
+                spec,
+                device=config.device,
+                enable_memory_saver=enable_memory_saver,
+                backup_device_kv=server_args.backup_device_kv,
+                device_pool=arena_device_pool,
+                use_unified_host_storage=True,
+                host_block_alignment=host_block_alignment(server_args),
+                host_register_chunk_bytes=int(
+                    server_args.kvstore_host_register_chunk_size * 1024**3
+                ),
+                host_register_serialize=server_args.kvstore_host_register_serialize,
+                host_headroom_bytes=server_args.kvstore_host_headroom_gib * 1024**3,
+                nprocs_per_node=server_args.mapping.nprocs_per_node,
+                world_cpu_group=cpu_group,
+            )
+        else:
+            arena = create_cache_arena(
+                spec,
+                device=config.device,
+                enable_memory_saver=enable_memory_saver,
+                backup_device_kv=server_args.backup_device_kv,
+                device_pool=arena_device_pool,
+                use_unified_host_storage=False,
+            )
     backend, pool = _create_target_components(
         backend=reuse_target_backend,
         server_args=server_args,

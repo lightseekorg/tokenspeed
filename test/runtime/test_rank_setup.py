@@ -79,6 +79,7 @@ def _specs(*, num_host_pages: int, num_snapshot_pages: int, max_retracted: int):
         host_group_packing=(),
         num_host_pages=num_host_pages,
         num_snapshot_pages=num_snapshot_pages,
+        retraction_parent_reserve=0,
         max_retracted_requests=max_retracted,
     )
 

@@ -258,7 +258,12 @@ def host_cache(request, io_backend):
     recipe.cache_budget_bytes = 0
     recipe.probe_batch_rows = 4
     setup = recipe.setup()
-    arena = create_cache_arena(setup.spec, device="cuda", enable_memory_saver=False)
+    arena = create_cache_arena(
+        setup.spec,
+        device="cuda",
+        enable_memory_saver=False,
+        use_unified_host_storage=False,
+    )
     num_target_layers = setup.num_target_layers
     pool = create_cache_pool(
         setup.spec.layer_view(first_layer=0, num_layers=num_target_layers),
@@ -306,6 +311,7 @@ def host_cache(request, io_backend):
         nprocs_per_node=1,
         world_cpu_group=None,
         block_alignment=1,
+        unified_snapshot_storage=False,
     )
     # A model executor without a model: the fields the handle reads.
     model_executor = ModelExecutor.__new__(ModelExecutor)

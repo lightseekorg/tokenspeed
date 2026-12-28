@@ -127,6 +127,7 @@ def run(args):
         pack(((group, fields),), prefix_granularity=64).bind(batch + 2),
         "cuda",
         cache_group_specs=(group,),
+        use_unified_host_storage=False,
     )
     pool = HybridMHATokenToKVPool(
         arena=arena,

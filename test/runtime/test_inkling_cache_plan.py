@@ -189,7 +189,12 @@ def test_hidden_checkpoints_in_distinct_parents_are_disjoint():
     # Enough parents for the scheduler's per-request reservations at max_bs=4.
     setup, attn, text = _setup(4, torch.bfloat16, False, 1 << 30)
     plan = setup.spec.memory_plan
-    arena = create_cache_arena(setup.spec, device="cpu", enable_memory_saver=False)
+    arena = create_cache_arena(
+        setup.spec,
+        device="cpu",
+        enable_memory_saver=False,
+        use_unified_host_storage=False,
+    )
     pool = create_cache_pool(
         setup.spec, attn, arena, num_layers=text.num_hidden_layers, rank=0
     )

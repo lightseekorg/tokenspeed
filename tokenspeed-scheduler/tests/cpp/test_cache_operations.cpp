@@ -1007,9 +1007,9 @@ TEST(CacheOperationTest, RetractionReleaseEstimateExcludesBlocksOwnedByAnotherRe
                                 CacheBoundaryKind::kChunk);
 
     CacheBlockRef other_request_ref = tables[0].Blocks()[1];
-    EXPECT_EQ(coordinator.EstimateReleasableCapacity(tables).shared_lcm_blocks, 1);
+    EXPECT_EQ(coordinator.EstimateReleasableCapacity(tables).device_lcm_blocks, 1);
     other_request_ref.reset();
-    EXPECT_EQ(coordinator.EstimateReleasableCapacity(tables).shared_lcm_blocks, 2);
+    EXPECT_EQ(coordinator.EstimateReleasableCapacity(tables).device_lcm_blocks, 2);
 }
 
 TEST(CacheOperationTest, DecodeRejectsRequestWhoseMaximumExtentCannotFitDevice) {

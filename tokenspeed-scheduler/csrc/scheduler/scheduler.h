@@ -355,11 +355,11 @@ public:
     // TotalLcmBlocks - EmptyLcmBlocks - ActiveLcmBlocks.
     std::int32_t EmptyLcmBlocks() const { return coordinator_.NumEmptyLcmBlocks(); }
     std::int32_t ActiveLcmBlocks() const;
-    // Bottleneck occupancy across the shared GPU LCM pool and any L1 mapped
-    // host pools, projected onto [0, TotalLcmBlocks()] for control-plane Load,
-    // GetAdmission snapshots, router MinimumCacheUsage balancing, and Prometheus
-    // occupancy gauges. Equal to Available/Active/EmptyLcmBlocks() without L1
-    // mapped host pools.
+    // Bottleneck occupancy across the Device LCM pool and the unified Host
+    // pool (when primary_tier=Host groups exist), projected onto
+    // [0, TotalLcmBlocks()] for control-plane Load, GetAdmission snapshots,
+    // router MinimumCacheUsage balancing, and Prometheus occupancy gauges.
+    // Equal to Available/Active/EmptyLcmBlocks() without Host-primary groups.
     std::int32_t EffectiveAvailableLcmBlocks() const;
     std::int32_t EffectiveActiveLcmBlocks() const;
     std::int32_t EffectiveEmptyLcmBlocks() const;
@@ -397,6 +397,10 @@ public:
     bool PdTransferPinned(const std::string& request_id) const;
     std::int32_t HostPoolCachedBlocks() const { return coordinator_.Host().NumHostCachedBlocks(); }
     std::int32_t HostPoolFreeBlocks() const { return coordinator_.Host().NumFreeLcmBlocks(); }
+    std::int32_t HostPoolEffectiveFreeBlocks() const { return coordinator_.NumEffectiveEmptyHostLcmBlocks(); }
+    std::int32_t HostPoolActiveBlocks() const { return coordinator_.NumActiveHostLcmBlocks(); }
+    std::int32_t HostPoolAvailableBlocks() const { return coordinator_.NumAvailableHostLcmBlocks(); }
+    std::int32_t HostPoolRetractionReserve() const { return host_pool_.RetractionParentReserve(); }
     // Host pool parents, empty or not (0 without a Host pool).
     std::shared_ptr<HostTailPool> HostTails() const { return host_pool_.HostTails(); }
     std::int32_t HostPoolTotalBlocks() const { return host_pool_.NumLcmBlocks(); }
@@ -491,6 +495,11 @@ private:
         // (scheduleReadmission). Like capacity_blocked, it makes the plan
         // emit the pinned Host stores the scheduler holds (BuiltOperations).
         bool readmission_blocked{false};
+        // Set by scheduleReadmission when a landed Retracted request failed
+        // scheduleRestore on a Host pool shortfall. Sticky across attempts in
+        // the round so maybeRecoverReadmissionHostShortfall can abort the
+        // lowest-priority in-place Host holder if the round is otherwise idle.
+        bool readmission_host_blocked{false};
 
         void NoteCapacityBlocked(Request* request) {
             if (capacity_blocker == nullptr) {
@@ -507,6 +516,9 @@ private:
         std::vector<LoadBackOperation> load_backs;
         std::vector<SnapshotStoreOperation> snapshot_stores;
         std::vector<SnapshotRestoreOperation> snapshot_restores;
+        // Landed readmissions ranked once by scheduleReadmission and reused by
+        // idle Host shortfall recovery and blocked_alone selection.
+        std::vector<Request*> readmissions;
         // The request this build left blocked for capacity -- the first
         // whose admission failed for it, else the landed image the restore
         // phase tried first (rankedReadmissions) -- while no other request
@@ -520,7 +532,8 @@ private:
         bool emit_held_write_backs{false};
     };
     BuiltOperations buildForwardOperations(ExecutionPlan& plan, std::vector<Request*> candidates,
-                                           std::vector<WriteBackOperation>& write_back_operations, PlanOptions options);
+                                           std::vector<WriteBackOperation>& write_back_operations, PlanOptions options,
+                                           bool has_prefilling_request);
     // What considering a Submitted request for admission produced: the
     // first-chunk event (admitted), or no event (feedback distinguishes
     // capacity failure from waiting for a request slot).
@@ -798,6 +811,9 @@ private:
         // a readmission's restore: cache ops riding beside the batch.
         std::vector<SnapshotStoreOperation> snapshot_stores;
         std::vector<SnapshotRestoreOperation> snapshot_restores;
+        // Landed readmissions ranked once by scheduleReadmission and reused by
+        // idle Host shortfall recovery and blocked_alone selection.
+        std::vector<Request*> readmissions;
         // A round schedules each request at most once, whatever states it
         // moves through while the phases run (a prompt completed by the
         // prefill phase is PrefillDone by the time the decode phase walks
@@ -813,6 +829,7 @@ private:
         // `scheduled`, a forced retraction victim sitting the round out is
         // not among them.
         std::unordered_set<const Request*> prefilled;
+        bool has_prefilling_request{false};
         bool pushed_prefill{false};
         bool pushed_decode{false};
         bool Full(std::int32_t max_batch_size) const {
@@ -912,6 +929,7 @@ private:
     // round: true once any landed image waited for Device pages, so a
     // newcomer cannot take the pages it is waiting for.
     bool scheduleReadmission(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates);
+    bool tryReadmissions(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> ranked);
 
     // The capacity-retraction entry shared by the D and fused grammars:
     // fires only when no prefill progressed and admission failed. Retracts
@@ -921,6 +939,13 @@ private:
     // retraction offers it to the round's failed decodes first.
     void maybeRetractForCapacity(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates,
                                  std::vector<WriteBackOperation>& write_back_operations);
+    // Idle recovery when a landed readmission failed scheduleRestore on a Host
+    // pool shortfall (sticky AdmissionFeedback::readmission_host_blocked).
+    // Fires only when this round scheduled nothing and no live request or
+    // in-flight transfer can release Host pages: tries remaining landed images
+    // past the normal scan cap first, then aborts the lowest-priority Retracted
+    // in-place Host holder until a landed image restores or none remain.
+    void maybeRecoverReadmissionHostShortfall(AdmissionFeedback& feedback, PlanBuild& build);
     // Who gives way, and whether it can be imaged. `victim` is nullptr when
     // nobody can (every resident is exempt or there is no resident); with a
     // shortfall it is the newest retractable resident, to be aborted because
@@ -963,7 +988,7 @@ private:
     // The stall diagnostic (docs/design/scheduler.md §2), called once per
     // NextExecutionPlan. It never changes a plan.
     void trackStalledRounds(std::size_t num_live_requests, bool plan_is_empty);
-    std::string l1MappedHostPoolSummary() const;
+    std::string hostPrimaryPoolSummary() const;
 
     // One plan-building grammar per engine role: the roles share the
     // scheduling mechanism (schedulePrefill / scheduleDecode / admission)
@@ -995,6 +1020,9 @@ private:
     // reached max_consecutive_prefill_rounds.
     bool prefillRunCappedBelowThreshold() const;
     bool belowPrefillWatermark() const;
+    bool newcomersCanRun(bool new_prompts_sealed) const {
+        return !new_prompts_sealed && req_pool_allocator_.AvailableSlots() > 0;
+    }
     bool prefillAllowed(const Request& request, const PlanBuild& build) const;
     void ageWaitingPrefills(const PlanBuild& build, std::span<Request* const> candidates, bool new_prompts_sealed);
     void schedulePrefillWork(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates,

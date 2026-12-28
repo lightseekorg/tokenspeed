@@ -281,6 +281,7 @@ def test_fp4_hybrid_pool_size_counts_attention_payloads_and_scales() -> None:
         setup.spec,
         device="cpu",
         enable_memory_saver=False,
+        use_unified_host_storage=False,
     )
     pool = create_cache_pool(
         setup.spec,
@@ -311,6 +312,7 @@ def test_cache_factory_rejects_incompatible_fp4_formats(
         setup.spec,
         device="cpu",
         enable_memory_saver=False,
+        use_unified_host_storage=False,
     )
     with pytest.raises(ValueError, match=message):
         create_cache_pool(
@@ -339,7 +341,12 @@ def test_fp4_recipe_pool_stores_target_and_draft_bytes(flat_kv: bool) -> None:
 
     recipe = _fp4_recipe(speculative=True, flat_kv=flat_kv)
     setup = recipe.setup()
-    arena = create_cache_arena(setup.spec, device="cuda", enable_memory_saver=False)
+    arena = create_cache_arena(
+        setup.spec,
+        device="cuda",
+        enable_memory_saver=False,
+        use_unified_host_storage=False,
+    )
     target_spec = setup.spec.layer_view(
         first_layer=0, num_layers=setup.num_target_layers
     )

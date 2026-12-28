@@ -492,7 +492,9 @@ def _k31_pool(
         cache_group_specs=tuple(group for group, _ in groups),
         token_capacity=num_lcm_blocks * 12 * 128,
     )
-    arena = create_cache_arena(spec, device=device, enable_memory_saver=False)
+    arena = create_cache_arena(
+        spec, device=device, enable_memory_saver=False, use_unified_host_storage=False
+    )
     target = create_cache_pool(
         spec.layer_view(first_layer=0, num_layers=recipe.num_target_layers),
         recipe.attn_config,
@@ -2771,7 +2773,9 @@ def _k31_attention_stack(
         cache_group_specs=tuple(group for group, _ in groups),
         token_capacity=num_lcm_blocks * packing * 128,
     )
-    arena = create_cache_arena(spec, device="cuda", enable_memory_saver=False)
+    arena = create_cache_arena(
+        spec, device="cuda", enable_memory_saver=False, use_unified_host_storage=False
+    )
     pool = create_cache_pool(
         spec.layer_view(first_layer=0, num_layers=93),
         recipe.attn_config,

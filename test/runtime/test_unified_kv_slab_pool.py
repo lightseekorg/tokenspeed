@@ -352,7 +352,9 @@ class TestMHAPoolSlabLayoutTest:
         )
 
         with pytest.raises((ValueError), match=("at least one cache group spec")):
-            CacheArena(plan, "cpu", cache_group_specs=())
+            CacheArena(
+                plan, "cpu", cache_group_specs=(), use_unified_host_storage=False
+            )
 
     def test_arena_aligns_recipe_specs_with_plan(self):
         # Recipe specs carry default packing; the arena overwrites it (and the

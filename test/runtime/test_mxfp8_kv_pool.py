@@ -344,7 +344,10 @@ def _create_config_pool(config):
         overlap_schedule_depth=0,
     )
     arena = create_cache_arena(
-        setup.spec, device=config.device, enable_memory_saver=False
+        setup.spec,
+        device=config.device,
+        enable_memory_saver=False,
+        use_unified_host_storage=False,
     )
     return create_cache_pool(
         setup.spec,

@@ -462,7 +462,12 @@ def _draft_backend(attn, config, *, requests, pages, width, device):
         cache_group_specs=tuple(group_spec for group_spec, _ in groups),
         token_capacity=requests * pages * 64,
     )
-    arena = create_cache_arena(pool_spec, device=str(device), enable_memory_saver=False)
+    arena = create_cache_arena(
+        pool_spec,
+        device=str(device),
+        enable_memory_saver=False,
+        use_unified_host_storage=False,
+    )
     pool = create_cache_pool(pool_spec, attn_config, arena, num_layers=1, rank=0)
     backend = create_glm_loop_router(attn_config, spec, backend_name=None)
     backend.set_cache_pool(pool)

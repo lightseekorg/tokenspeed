@@ -551,7 +551,12 @@ def _prefill_cache_and_backend(monkeypatch):
         cache_blocks_per_lcm_block={"full_attention": 1},
         max_padding_fraction=float("inf"),
     )
-    arena = CacheArena(layout.bind(3), "npu", cache_group_specs=(group,))
+    arena = CacheArena(
+        layout.bind(3),
+        "npu",
+        cache_group_specs=(group,),
+        use_unified_host_storage=False,
+    )
     kwargs = {
         "arena": arena,
         "dtype": torch.bfloat16,

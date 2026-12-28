@@ -2486,14 +2486,23 @@ runtime never hits either refusal; they are defense in depth.
 `SnapshotPoolFreeBlocks()` and `HostPoolPinnedBlocks()` are the leak checks:
 with no request suspended both must read empty and zero.
 
-**Configuration** is explicit on every role: `snapshot_allocator.total_pages`
-(`1` = the null page alone = no image ever fits, so a capacity block aborts
-the newest resident instead of imaging one; §2) and `max_retracted_requests`
-(`0` with no pool, `> 0` with one; the runtime's slot-state arena has that
-many rows plus the null row) are validated together. The P role refuses a
-snapshot pool. The runtime defaults the snapshot request cap to rank-local
-resident capacity C (B+E on D, B on fused); an explicit positive cap takes
-precedence. This is a budget for suspended images: retraction frees Device
+**Configuration** is explicit on every role: `snapshot_allocator.total_pages`,
+`max_retracted_requests`, and `retraction_parent_reserve` are validated
+together. When `snapshot_allocator.total_pages == 1` and
+`max_retracted_requests == 0`, retraction is disabled and every capacity block
+aborts the newest resident (§2). When `snapshot_allocator.total_pages > 1` and
+`max_retracted_requests > 0`, retraction uses a separate snapshot `BlockPool`.
+When `snapshot_allocator.total_pages == 1` and `max_retracted_requests > 0`
+beside a local Host pool (`host_allocator.total_pages > 1`, without shared L2),
+retraction shares the unified Host pool directly while
+`retraction_parent_reserve` protects up to one image tail of Host parents from
+ordinary Host L2 writes and L3/Disk credit capacity. Groups with
+`primary_tier=CacheTier::kHost` also share `host_allocator` and require
+`host_allocator.total_pages > 1`, matching `host_group_packing`, and
+`total_pages >= 1 + usable_host_parents * host_group_packing[i]`. The P role
+refuses a snapshot pool. The runtime defaults the snapshot request cap to
+rank-local resident capacity C (B+E on D, B on fused); an explicit positive cap
+takes precedence. This is a budget for suspended images: retraction frees Device
 rows for new admissions, which can create further demand for images. The
 row budget does not guarantee enough Host space. Rows and image storage
 must both fit; when no eligible image fits, capacity recovery uses the abort

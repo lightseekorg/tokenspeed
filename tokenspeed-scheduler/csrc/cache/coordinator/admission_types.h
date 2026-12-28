@@ -183,10 +183,10 @@ struct AdmissionResult {
 // Which physical pools lacked capacity on a failed admission or restore
 // attempt (both false for a non-capacity failure).
 struct AdmissionShortfall {
-    bool shared{false};
-    bool l1_mapped_host{false};
+    bool device{false};
+    bool host{false};
 
-    bool L1MappedHostOnly() const noexcept { return l1_mapped_host && !shared; }
+    bool HostOnly() const noexcept { return host && !device; }
     bool operator==(const AdmissionShortfall&) const = default;
 };
 

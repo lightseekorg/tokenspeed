@@ -141,7 +141,12 @@ def build_native_drafter(
         overlap_schedule_depth=0,
     )
     setup = recipe.setup()
-    arena = create_cache_arena(setup.spec, device=device, enable_memory_saver=False)
+    arena = create_cache_arena(
+        setup.spec,
+        device=device,
+        enable_memory_saver=False,
+        use_unified_host_storage=False,
+    )
     target_attention = recipe.attn_config
     target_pool = create_cache_pool(
         setup.spec.layer_view(first_layer=0, num_layers=2),
@@ -471,7 +476,9 @@ def test_context_write_preserves_target_fields_and_rebinds_without_shared_fc(
         for name, value in target_before.items()
     )
     original = pool.get_key_buffer(0).clone()
-    arena = create_cache_arena(spec, device="cpu", enable_memory_saver=False)
+    arena = create_cache_arena(
+        spec, device="cpu", enable_memory_saver=False, use_unified_host_storage=False
+    )
     replacement = create_cache_pool(
         spec, attention, arena, num_layers=5, rank=0, field_layer_offset=2
     )
