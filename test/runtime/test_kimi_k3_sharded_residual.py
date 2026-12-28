@@ -659,8 +659,8 @@ def test_prefill_pads_to_whole_kda_projection_tiles_only_on_the_iris_tail():
 
 def test_kda_layer_hands_its_projection_to_the_tail_for_the_rows_it_takes():
     """The MoE tail projects the next KDA layer's input beside its gather for
-    whole 2048-row tiles, and from 4096 rows for whole 256-row tiles; other
-    rows leave it to the layer."""
+    whole 2048-row tiles, and from 4096 rows for whole 256-row tiles unless a
+    graph is captured; other rows leave it to the layer."""
     weight = torch.empty((6288, 7168), device="meta")
     attention = mock.Mock(spec=kimi_k3.KimiLinearKDA)
     attention.precomputable_projection_weight.return_value = weight
@@ -690,6 +690,13 @@ def test_kda_layer_hands_its_projection_to_the_tail_for_the_rows_it_takes():
     # Partial 2048-row tiles below 4096 rows, or not whole 256-row tiles.
     for rows in (1792, 2304, 3072, 4104, 8200):
         assert next_weight(rows) is None
+    # A captured gather runs on the calling stream, with nothing beside it to
+    # pay for partial tiles.
+    with mock.patch("torch.cuda.is_current_stream_capturing", return_value=True):
+        for rows in (2048, 4096, 8192):
+            assert next_weight(rows) is weight
+        for rows in (4352, 5120, 7680):
+            assert next_weight(rows) is None
 
 
 @pytest.mark.parametrize("moe_ep_size", (1, 2))

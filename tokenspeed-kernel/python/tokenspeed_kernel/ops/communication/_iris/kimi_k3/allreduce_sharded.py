@@ -1464,7 +1464,9 @@ class IrisAllReduceShardedState:
     # row tiles on each of the 8 ranks at any row count. From the rows where
     # the row-sharded MoE inputs start, it also takes the rows those take:
     # whole 32-row scale blocks a rank, the last GEMM tile partial. With fewer
-    # rows, a partial tile costs the projection more than the overlap saves.
+    # rows, or while a graph is captured (the gather then runs on the calling
+    # stream, _gather_side_stream), a partial tile costs the projection more
+    # than the overlap saves.
     NEXT_PROJECTION_ROW_TILE = MOE_INPUT_ROW_ALIGN
     NEXT_PROJECTION_WHOLE_TILE = 8 * _LARGEM_ROW_TILE
     NEXT_PROJECTION_PARTIAL_MIN_ROWS = 4096
@@ -1476,6 +1478,7 @@ class IrisAllReduceShardedState:
         return rows % cls.NEXT_PROJECTION_WHOLE_TILE == 0 or (
             rows % cls.NEXT_PROJECTION_ROW_TILE == 0
             and rows >= cls.NEXT_PROJECTION_PARTIAL_MIN_ROWS
+            and not torch.cuda.is_current_stream_capturing()
         )
 
     @staticmethod
