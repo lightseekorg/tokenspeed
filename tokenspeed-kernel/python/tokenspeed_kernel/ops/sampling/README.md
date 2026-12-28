@@ -222,6 +222,19 @@ path the only difference is the FP32 summation order of the bias, which can
 flip a BF16 rounding and so a near-tie. In-shard exact ties go to the lowest
 id; `distributed_argmax`'s per-thread scan does not guarantee that.
 
+## Greedy DSpark walk over vocabulary shards
+
+`draft_markov_shard_keys` is one position of the same walk as a family op over
+this rank's vocabulary shard. It records the previous position's tokens (the
+anchors, or the decoded keys of every shard), adds their Markov bias to the
+shard's base logits and keys each row as `draft_greedy_shard_keys` does, with
+the top bit flipped so that an int64 MAX over the shards (the group's word
+MAX, or a gather) is the greedy draw; `draft_markov_pick` decodes the last
+position. The DSpark drafter's greedy shard walk is one step launch and one
+exchange per position. The portable solution is the unfused gather, bias GEMM
+and shard keys; gfx950 runs one Gluon launch (see the AMD ops README), whose
+bias differs from the GEMM's only in its FP32 summation order.
+
 ## Sampled DSpark Markov step
 
 V4.1 DSpark records each draft step's normalized FP32 distribution in
