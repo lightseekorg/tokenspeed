@@ -1422,6 +1422,59 @@ def test_compressor_pool_token_count_and_capacity_do_not_recompile(device):
     run(32, pages)
 
 
+def test_compressor_pool_and_tail_scatter_strides_do_not_recompile(device):
+    """Verify standalone and joint compressor row strides share one build."""
+    torch.manual_seed(1409)
+
+    def run(count, pages, row_width):
+        tail = torch.zeros(pages, 2, 2, 512, device=device)
+        tail[-1].normal_()
+        projection = torch.randn(count, row_width, device=device)
+        content, scores = projection[:, :512], projection[:, 512:1024]
+        previous = torch.arange(count, device=device) - 1
+        slots = torch.full((count,), pages * 2 - 1, device=device, dtype=torch.int32)
+        active = torch.arange(count, device=device) % 2 == 1
+        active[0] = True
+        got = dsv41.compressor_pool(
+            content, scores, previous, tail, slots, active, None, None, 0.0
+        )
+        want = dsv41.compressor_pool(
+            content.contiguous(),
+            scores.contiguous(),
+            previous,
+            tail,
+            slots,
+            active,
+            None,
+            None,
+            0.0,
+        )
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+        write_slots = torch.full((count,), -1, device=device, dtype=torch.int32)
+        write_slots[-1] = 2
+        got_tail = torch.zeros_like(tail)
+        want_tail = torch.zeros_like(tail)
+        dsv41.compressor_tail_scatter(content, scores, got_tail, write_slots)
+        dsv41.compressor_tail_scatter(
+            content.contiguous(), scores.contiguous(), want_tail, write_slots
+        )
+        torch.testing.assert_close(got_tail, want_tail, rtol=0, atol=0)
+
+    # Warm on standalone wkv_wgate width (1024), then test joint widths.
+    run(16, 4, 1024)
+    with assert_no_triton_compile(
+        implementation._compressor_pool, implementation._compressor_tail_scatter_kernel
+    ):
+        for count, pages, width in (
+            (16, 4, 1056),
+            (33, 7, 1056),
+            (17, 5, 1032),
+            (64, 9, 1024),
+        ):
+            run(count, pages, width)
+
+
 def _native_available():
     from tokenspeed_kernel.ops.attention.dsv41.flash_mla import (
         is_flash_mla_v41_available,

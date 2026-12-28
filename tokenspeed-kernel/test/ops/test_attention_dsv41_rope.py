@@ -30,6 +30,10 @@ from tokenspeed_kernel.ops.attention.dsv41 import (
     index_key_norm_rope,
     index_query_rope_weights,
 )
+from tokenspeed_kernel.ops.attention.dsv41._triton.rope import (
+    _index_query_rope_quant,
+    _index_query_rope_weights,
+)
 from tokenspeed_kernel.ops.attention.dsv41.triton import (
     _rope_pad_query,
     _rope_pad_query_swa_insert,
@@ -37,7 +41,7 @@ from tokenspeed_kernel.ops.attention.dsv41.triton import (
     rope_inplace,
 )
 from tokenspeed_kernel.ops.tuning import kernel_warmup
-from utils import assert_warmup_covers
+from utils import assert_no_triton_compile, assert_warmup_covers
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 
@@ -833,3 +837,72 @@ def test_rope_pad_query_large_offset():
     finally:
         del out
         torch.cuda.empty_cache()
+
+
+def test_index_query_rope_quant_warmup_covers_strided_query():
+    """Verify dense warmup covers strided joint-Q index query quantization."""
+    torch.manual_seed(623)
+    heads = 32
+    scale = 0.023456789
+    table = _table("cuda")
+
+    def run(case):
+        tokens, strided_q, strided_w = case
+        q_width = 64 * 512 + heads * 128 if strided_q else heads * 128
+        q_parent = torch.randn(tokens, q_width, device="cuda", dtype=torch.bfloat16)
+        q = q_parent[:, -heads * 128 :].unflatten(-1, (heads, 128))
+        w_parent = torch.randn(
+            tokens, 512 + heads if strided_w else heads, device="cuda"
+        ).bfloat16()
+        weights = w_parent[:, -heads:]
+        positions = (
+            torch.arange(tokens, device="cuda", dtype=torch.int32) % table.shape[0] - 1
+        )
+        rotated = rope_inplace(q.contiguous().clone(), positions, table)
+        want, want_w = pack_index_inputs(rotated, weights * scale, torch.bfloat16)
+        got, got_w = dsv41.index_query_rope_quant(
+            q, weights, positions, table, scale, torch.bfloat16
+        )
+        for actual, expected in zip(got, want, strict=True):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        _assert_bits(got_w, want_w)
+
+    def warm():
+        with kernel_warmup(enabled=True):
+            run((1, False, False))
+
+    cases = (
+        (1, True, False),
+        (16, True, True),
+        (64, False, True),
+        (400, True, False),
+        (400, False, False),
+    )
+    assert_warmup_covers([_index_query_rope_quant], warm, run, cases)
+
+
+def test_index_query_rope_weights_strided_query_does_not_recompile(device):
+    """Verify query row strides do not recompile index_query_rope_weights."""
+    torch.manual_seed(629)
+    heads = 8
+    scale = 0.023456789
+    table = _table(device)
+
+    def run(tokens, q_width, w_width):
+        q_parent = torch.randn(tokens, q_width, device=device, dtype=torch.bfloat16)
+        query = q_parent[:, -heads * 128 :].unflatten(-1, (heads, 128))
+        w_parent = torch.randn(tokens, w_width, device=device, dtype=torch.bfloat16)
+        weights = w_parent[:, -heads:]
+        positions = torch.arange(tokens, device=device, dtype=torch.int32) % 257
+        want_q = rope_inplace(query.contiguous().clone(), positions, table)
+        want_w = weights * scale
+        got_q, got_w = index_query_rope_weights(query, weights, positions, table, scale)
+        assert got_q is query
+        _assert_bits(got_q, want_q)
+        _assert_bits(got_w, want_w)
+
+    run(4, heads * 128, heads)
+    with assert_no_triton_compile(_index_query_rope_weights):
+        run(7, 64 * 512 + heads * 128, heads)
+        run(16, 64 * 512 + heads * 128, 512 + heads)
+        run(19, heads * 128 + 128, heads + 8)
