@@ -3897,27 +3897,51 @@ def test_dsa_prefill_metadata_handles_strided_slots_negative_prefix_and_empty():
 
 def test_external_registry_impl_does_not_inherit_builtin_engine_contract():
     reg = KernelRegistry()
-    spec = KernelSpec(
+    ext_spec = KernelSpec(
         family="gemm",
         mode="mm",
         name="triton_mm_fp8_blockscale",
         solution="triton",
         registration_module="external_plugin.custom_gemm",
     )
-    assert default_engine_contract(spec) is not None
+    assert default_engine_contract(ext_spec) is not None
 
     def _custom_impl(a, b):
         return a @ b
 
     _custom_impl.__module__ = "external_plugin.custom_gemm"
-    reg.register(spec, _custom_impl, profile=OpProfile("custom_rule.v1"))
-    wrapped = reg.get_impl("triton_mm_fp8_blockscale")
-    assert wrapped is not None
+    reg.register(ext_spec, _custom_impl, profile=OpProfile("custom_rule.v1"))
+    wrapped_ext = reg.get_impl("triton_mm_fp8_blockscale")
+    assert wrapped_ext is not None
+
+    builtin_reg = KernelRegistry()
+    builtin_spec = KernelSpec(
+        family="gemm",
+        mode="mm",
+        name="triton_mm_fp8_blockscale",
+        solution="triton",
+        registration_module="tokenspeed_kernel.ops.gemm.triton",
+    )
+
+    def _builtin_impl(a, b):
+        return a @ b
+
+    _builtin_impl.__module__ = "tokenspeed_kernel.ops.gemm.triton"
+    builtin_reg.register(
+        builtin_spec, _builtin_impl, profile=OpProfile("custom_rule.v1")
+    )
+    wrapped_builtin = builtin_reg.get_impl("triton_mm_fp8_blockscale")
+    assert wrapped_builtin is not None
+
     session = ProfileSession(run_id="ext-eng", model_id="m", rank=0, backend="none")
     with session.iteration(iter_id=0):
-        wrapped(torch.ones((2, 2)), torch.ones((2, 2)))
-    assert len(session.ops) == 1
-    assert session.ops[0].scalar_args.get("selected_engine_contract") is None
+        wrapped_ext(torch.ones((2, 2)), torch.ones((2, 2)))
+        wrapped_builtin(torch.ones((2, 2)), torch.ones((2, 2)))
+    assert len(session.ops) == 2
+    assert session.ops[0].scalar_args["selected_engine_contract_id"] is None
+    assert session.ops[1].scalar_args["selected_engine_contract_id"] == (
+        "gemm.triton_mm_fp8_blockscale.fp8_e4m3_tensor.v1"
+    )
 
 
 def test_cost_registry_analyze_preserves_layer_occurrence_and_model_name():
@@ -4016,7 +4040,6 @@ def test_profiling_start_shape_capture_registers_exit_handlers_once(monkeypatch)
     from tokenspeed_kernel import profiling as prof_mod
 
     registered: list = []
-    monkeypatch.setattr(prof_mod, "_EXIT_HANDLERS_REGISTERED", False)
     monkeypatch.setattr(atexit, "register", lambda fn: registered.append(fn))
     prof_mod.start_shape_capture()
     prof_mod.start_shape_capture()

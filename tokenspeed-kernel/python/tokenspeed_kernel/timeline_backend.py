@@ -70,12 +70,39 @@ class TimelineBackend(Protocol):
 
 
 @runtime_checkable
+class EagerProfileObserver(Protocol):
+    """Observer protocol required by ProfileSession during eager execution."""
+
+    def record_func(
+        self, label: str, *, display_name: str
+    ) -> AbstractContextManager[Any]: ...
+
+    def snapshot_integer_values(
+        self, source: Any, target: dict[str, Any], name: str
+    ) -> None: ...
+
+    def snapshot_integer_selection(
+        self,
+        producer: Callable[[], Any],
+        target: dict[str, Any],
+        inputs: dict[str, Any],
+        name: str,
+    ) -> None: ...
+
+    def discard(self) -> None: ...
+
+
+@runtime_checkable
 class EagerTimelineBackend(TimelineBackend, Protocol):
     """Extended protocol for factory-backed backends observing eager execution."""
 
-    def make_eager_observer(self, *, max_metadata_bytes: int | None = None) -> Any: ...
+    def make_eager_observer(
+        self, *, max_metadata_bytes: int | None = None
+    ) -> EagerProfileObserver: ...
 
-    def register_pending_eager(self, session: Any, observer: Any) -> None: ...
+    def register_pending_eager(
+        self, session: Any, observer: EagerProfileObserver
+    ) -> None: ...
 
 
 @dataclass(frozen=True)

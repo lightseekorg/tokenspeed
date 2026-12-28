@@ -44,6 +44,7 @@ from tokenspeed_kernel.profile_utilization import (
     annotate_torch_trace,
 )
 from tokenspeed_kernel.timeline_backend import (
+    EagerProfileObserver,
     EagerTimelineBackend,
     get_timeline_backend,
     list_timeline_backends,
@@ -463,6 +464,7 @@ class RuntimeUtilizationProfile:
     def abort_window(self) -> None:
         """Idempotently unwind a started profiling window without exporting reports."""
         self._window.stop()
+        self._eager_report_pending = False
         if self._cupti is not None:
             self._cupti.abort()
         if self._eager_stack is not None:
@@ -524,13 +526,16 @@ class RuntimeUtilizationProfile:
     def begin_step(self, *, step, request_ids, pool_indices):
         if not self._window.select():
             return None
+        cupti = self._cupti
         on_ready = (
             (
-                lambda ready_step: self._cupti.finalize_replay_metadata(
-                    ready_step.step_id
+                lambda ready_step: (
+                    cupti.finalize_replay_metadata(ready_step.step_id)
+                    if ready_step.capture is not None
+                    else None
                 )
             )
-            if self._cupti is not None
+            if cupti is not None and hasattr(cupti, "finalize_replay_metadata")
             else None
         )
         return ProfileStep(
@@ -628,6 +633,11 @@ class RuntimeUtilizationProfile:
                 )
             except Exception as exc:
                 errors.append(exc)
+        elif self._eager_report_pending:
+            try:
+                self._finish_eager(None, suffix=self._active_window_suffix)
+            except Exception as exc:
+                errors.append(exc)
         if self._cupti is not None:
             try:
                 self.wait_export()
@@ -668,12 +678,23 @@ class RuntimeUtilizationProfile:
         elif batch_size == 1:
             metadata["query_width"] = input_tokens
         if self._cupti is not None:
+            if not isinstance(self._cupti, EagerTimelineBackend):
+                step.unavailable(
+                    f"timeline_backend_{self.config.backend}_lacks_eager_observer"
+                )
+                yield
+                return
             if torch.cuda.is_available() and torch.cuda.is_initialized():
                 self._validated_hardware_for(torch.cuda.current_device())
             session = self._session(f"eager:{step.serving_step}")
             observer = self._cupti.make_eager_observer(
                 max_metadata_bytes=self.config.max_metadata_bytes
             )
+            if not isinstance(observer, EagerProfileObserver):
+                raise TypeError(
+                    f"Timeline backend {self.config.backend!r} returned an eager observer "
+                    "that does not implement EagerProfileObserver"
+                )
             with ExitStack() as stack:
                 if hasattr(self._cupti, "selected_step_scope"):
                     stack.enter_context(self._cupti.selected_step_scope())
@@ -820,10 +841,11 @@ class RuntimeUtilizationProfile:
                 # metadata synchronization/report export to stop_window().
                 self._detach_eager_hooks(None)
         except BaseException as error:
-            try:
-                self._finish_eager(error)
-            except OSError as exc:
-                self._deferred_finish_error = exc
+            if self._eager_stack is not None:
+                try:
+                    self._finish_eager(error)
+                except OSError as exc:
+                    self._deferred_finish_error = exc
             raise
         finally:
             self.current_step = previous

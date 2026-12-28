@@ -2272,9 +2272,36 @@ def test_torch_final_step_defers_metrics_export_to_stop_window(tmp_path):
     # Hooks detached after final selected step, but metrics.json must wait for stop_window().
     assert prof._eager_stack is None
     assert not (out_dir / "rank-0.metrics.json").exists()
+    # An exception in a later unselected forward must NOT discard the completed report.
+    with pytest.raises(RuntimeError, match="later unselected error"):
+        with prof.iteration(step=2, identity=None):
+            raise RuntimeError("later unselected error")
     prof.stop_window()
     assert (out_dir / "rank-0.metrics.json").is_file()
     prof.close()
+
+    # close() must also flush a completed pending Torch report if stop_window() wasn't called.
+    out_dir2 = tmp_path / "defer_close"
+    cfg2 = UtilizationProfileConfig(
+        **_profile_config(
+            out_dir2,
+            hardware,
+            run_id="defer-close",
+            window=(1, 1, 16),
+            policy="logical_io_once",
+            backend="torch",
+        )
+    )
+    prof2 = RuntimeUtilizationProfile(
+        cfg2, model=model, model_id="toy", rank=0, graph_enabled=False
+    )
+    prof2.start_window()
+    step2 = prof2.begin_step(step=1, request_ids=("r0",), pool_indices=(0,))
+    with prof2.iteration(step=1, identity=step2):
+        _ = model(torch.zeros((2, 4)))
+    assert not (out_dir2 / "rank-0.metrics.json").exists()
+    prof2.close()
+    assert (out_dir2 / "rank-0.metrics.json").is_file()
 
 
 def test_validated_hardware_propagates_to_cupti_backend_and_custom_eager_backend(
@@ -2356,10 +2383,17 @@ def test_validated_hardware_propagates_to_cupti_backend_and_custom_eager_backend
 
         def make_eager_observer(self, **_kw):
             class _Obs:
-                def enter_scope(self, *_a, **_kw):
-                    pass
+                def __init__(self):
+                    self.recorded: list[str] = []
 
-                def exit_scope(self, *_a, **_kw):
+                def record_func(self, label, *, display_name):
+                    self.recorded.append(display_name)
+                    return nullcontext()
+
+                def snapshot_integer_values(self, source, target, name):
+                    target[name] = tuple(source.tolist())
+
+                def snapshot_integer_selection(self, producer, target, inputs, name):
                     pass
 
                 def discard(self):
@@ -2413,9 +2447,175 @@ def test_validated_hardware_propagates_to_cupti_backend_and_custom_eager_backend
                 decode_query_width=None,
                 query_sharded=False,
             ):
-                pass
+                _ = model.layers[0](torch.zeros((2, 4)))
         assert step.shared_eager_backend == "good_eager_test"
         assert len(created[0].pending) == 1
+        assert created[0].pending[0][1].recorded
+        # Completing result synchronization must succeed even without finalize_replay_metadata.
+        ev = object()
+        step.bind_result_event(ev)
+        step.device_results_ready(ev)
         prof.close()
     finally:
         unregister_timeline_backend("good_eager_test")
+
+    # 3. Graph-only TimelineBackend lacking EagerTimelineBackend must mark eager() unavailable
+    #    rather than raising AttributeError during non-decode prefill.
+    class _GraphOnlyBackend:
+        def __init__(self, **_kw):
+            pass
+
+        def on_capture_begin(self):
+            pass
+
+        def on_capture_complete(self):
+            pass
+
+        def start(self):
+            pass
+
+        def abort(self):
+            pass
+
+        def stop_and_export(self, **_kw):
+            return {"scopes": []}
+
+        def wait_export(self):
+            return None
+
+        def replay_scope(self, **_kw):
+            return nullcontext()
+
+    register_timeline_backend(
+        "graph_only_test",
+        supported_devices=("cuda",),
+        supports_graph=True,
+        requires_eager=False,
+        factory=_GraphOnlyBackend,
+        replace=True,
+    )
+    try:
+        go_cfg = UtilizationProfileConfig(
+            **_profile_config(
+                tmp_path / "graph-only",
+                hw_path,
+                run_id="graph-only",
+                window=(1, 1, 16),
+                policy="logical_io_once",
+                backend="graph_only_test",
+            )
+        )
+        gprof = RuntimeUtilizationProfile(
+            go_cfg, model=model, model_id="toy", rank=0, graph_enabled=True
+        )
+        gprof.start_window()
+        gstep = gprof.begin_step(step=1, request_ids=("r0",), pool_indices=(0,))
+        with gprof.iteration(step=1, identity=gstep):
+            with gprof.eager(
+                batch_size=1,
+                input_tokens=4,
+                decode_query_width=None,
+                query_sharded=False,
+            ):
+                _ = model.layers[0](torch.zeros((2, 4)))
+        assert gstep.unavailable_reason == (
+            "timeline_backend_graph_only_test_lacks_eager_observer"
+        )
+        gprof.close()
+    finally:
+        unregister_timeline_backend("graph_only_test")
+
+
+def test_profiler_proton_mkdir_failure_syncs_and_stage_predicate_handles_failure(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.engine import profiler as profiler_mod
+    from tokenspeed.runtime.engine.profiler import Profiler
+
+    # 1. Stage-based profiling failure in start_profile must not crash _profile_batch_predicate.
+    monkeypatch.delenv("TOKENSPEED_TIMELINE_CONFIG", raising=False)
+    monkeypatch.setattr(profiler_mod, "proton_available", lambda: True)
+    monkeypatch.setattr(
+        profiler_mod, "profile_config_from_env", lambda *, output: output
+    )
+    monkeypatch.setattr(
+        profiler_mod,
+        "start_profiling",
+        lambda _cfg: (_ for _ in ()).throw(RuntimeError("proton stage boom")),
+    )
+    prof_stage = Profiler(
+        server_args=SimpleNamespace(enable_eplb=False),
+        device=None,
+        attn_mapping=SimpleNamespace(has_dp=False, tp_rank=0, dp_rank=0),
+        sync_size=1,
+        sync_group=None,
+        host_spans=None,
+    )
+    assert prof_stage.init_profile(
+        output_dir=str(tmp_path / "stage-out"),
+        start_step=None,
+        num_steps=2,
+        activities=["PROTON"],
+        with_stack=False,
+        record_shapes=False,
+        profile_by_stage=True,
+        profile_id="p-stage",
+    ).success
+    fake_extend = SimpleNamespace(
+        name="EXTEND",
+        is_extend_or_mixed=lambda: True,
+        is_decode=lambda: False,
+        is_idle=lambda: False,
+    )
+    # Must return cleanly without TypeError when init_profiler() resets counters to None.
+    prof_stage._profile_batch_predicate(fake_extend)
+    assert prof_stage.profiler_prefill_ct is None
+
+    # 2. mkdir failure during Proton startup must still enter _profile_sync.
+    cfg_path = tmp_path / "cupti-mk.json"
+    cfg_path.write_text(json.dumps({"backend": "cupti", "ranks": [0, 1]}))
+    monkeypatch.setenv("TOKENSPEED_TIMELINE_CONFIG", str(cfg_path))
+    blocking_file = tmp_path / "not_a_dir"
+    blocking_file.write_text("x")
+    events: list[str] = []
+
+    class _Dev:
+        def utilization_backend(self):
+            return "cupti"
+
+        def start_utilization_window(self):
+            events.append("start")
+
+        def abort_utilization_window(self):
+            events.append("abort")
+
+    prof_mk = Profiler(
+        server_args=SimpleNamespace(enable_eplb=False),
+        device=_Dev(),
+        attn_mapping=SimpleNamespace(has_dp=False, tp_rank=0, dp_rank=0),
+        sync_size=2,
+        sync_group=None,
+        host_spans=None,
+    )
+    sync_calls: list[bool] = []
+    monkeypatch.setattr(
+        prof_mk,
+        "_profile_sync",
+        lambda *, local_error=False: (sync_calls.append(local_error), local_error)[1],
+    )
+    assert prof_mk.init_profile(
+        output_dir=str(blocking_file / "subdir"),
+        start_step=None,
+        num_steps=None,
+        activities=["PROTON"],
+        with_stack=False,
+        record_shapes=False,
+        profile_by_stage=False,
+        profile_id="p-mk",
+    ).success
+    res = prof_mk.start_profile()
+    assert res is not None and res.success is False
+    assert sync_calls == [False, True]
+    assert events == ["start", "abort"]

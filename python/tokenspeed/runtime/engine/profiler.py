@@ -579,14 +579,14 @@ class Profiler:
             self._device.reset_expert_load()
 
         if "PROTON" in activities:
-            Path(self.profiler_output_dir).mkdir(parents=True, exist_ok=True)
-            # Proton appends the output format extension (e.g. ".hatchet").
-            proton_output = os.path.join(
-                self.profiler_output_dir,
-                f"{self.profile_id}-{self.profile_rank_tag}{stage_suffix}.proton",
-            )
             local_proton_error: Exception | None = None
             try:
+                Path(self.profiler_output_dir).mkdir(parents=True, exist_ok=True)
+                # Proton appends the output format extension (e.g. ".hatchet").
+                proton_output = os.path.join(
+                    self.profiler_output_dir,
+                    f"{self.profile_id}-{self.profile_rank_tag}{stage_suffix}.proton",
+                )
                 start_profiling(profile_config_from_env(output=proton_output))
             except Exception as exc:
                 logger.exception("Failed to start Proton profiling")
@@ -901,7 +901,9 @@ class Profiler:
         if self.profile_by_stage and forward_mode is not None:
             if forward_mode.is_extend_or_mixed():
                 if self.profiler_prefill_ct == 0:
-                    self.start_profile(forward_mode)
+                    start_res = self.start_profile(forward_mode)
+                    if start_res is not None and not start_res.success:
+                        return
                 self.profiler_prefill_ct += 1
                 if self.profiler_prefill_ct > self.profiler_target_prefill_ct:
                     if self.profile_in_progress:
@@ -910,7 +912,9 @@ class Profiler:
                 if self.profiler_decode_ct == 0:
                     if self.profile_in_progress:
                         self.stop_profile(ForwardMode.EXTEND)
-                    self.start_profile(forward_mode)
+                    start_res = self.start_profile(forward_mode)
+                    if start_res is not None and not start_res.success:
+                        return
                 self.profiler_decode_ct += 1
                 if self.profiler_decode_ct > self.profiler_target_decode_ct:
                     if self.profile_in_progress:
