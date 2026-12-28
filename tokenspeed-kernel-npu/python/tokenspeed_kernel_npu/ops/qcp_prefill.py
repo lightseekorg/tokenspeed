@@ -74,22 +74,43 @@ class AscendQCPPrefillTransport:
         self.degree = len(ranks)
         self.rank = ranks.index(dist.get_rank())
         self.device = kv_cache.device
-        self.local_rows = kv_cache.numel() // 576
-        if layout.degree != self.degree or layout.has_index != (
-            index_cache is not None
+        if kv_cache.dtype == torch.bfloat16:
+            self.kv_dtype = torch.bfloat16
+            self.kv_width = 576
+            self._kv_words = 576
+        elif kv_cache.dtype == torch.int8:
+            self.kv_dtype = torch.int8
+            self.kv_width = 672
+            self._kv_words = 336
+        else:
+            raise ValueError(
+                f"Prefill requires BF16 or C8 INT8 kv_cache, got {kv_cache.dtype}"
+            )
+        self.local_rows = kv_cache.numel() // self.kv_width
+        if (
+            layout.degree != self.degree
+            or layout.has_index != (index_cache is not None)
+            or getattr(layout, "kv_row_bytes", 1152) != self._kv_words * 2
         ):
             raise ValueError(
-                "Prefill workspace layout must match cache owners and planes"
+                "Prefill workspace layout must match cache owners, dtype and planes"
             )
         self.layout = layout
-        for cache, width in ((kv_cache, 576), (index_cache, 128)):
-            if cache is not None and (
-                cache.device != self.device
-                or cache.dtype != torch.bfloat16
-                or not cache.is_contiguous()
-                or cache.numel() != self.local_rows * width
-            ):
-                raise ValueError("Prefill needs matching contiguous BF16 cache planes")
+        if (
+            kv_cache.device != self.device
+            or not kv_cache.is_contiguous()
+            or kv_cache.ndim < 2
+            or kv_cache.shape[-1] != self.kv_width
+            or kv_cache.numel() != self.local_rows * self.kv_width
+        ):
+            raise ValueError("Prefill needs contiguous matching KV cache plane")
+        if index_cache is not None and (
+            index_cache.device != self.device
+            or index_cache.dtype != torch.bfloat16
+            or not index_cache.is_contiguous()
+            or index_cache.numel() != self.local_rows * 128
+        ):
+            raise ValueError("Prefill needs matching contiguous BF16 index cache plane")
         if self.degree > 1 and (
             history_group is None
             or tuple(dist.get_process_group_ranks(history_group)) != tuple(ranks)
@@ -110,7 +131,11 @@ class AscendQCPPrefillTransport:
 
         # Final attention inputs also receive history directly. DSA uses both
         # planes; MLA needs only latent KV.
-        self._attention_kv = plane(self.layout.attention_plane_rows, 576)
+        self._attention_kv = (
+            plane(self.layout.attention_plane_rows, self._kv_words)
+            .view(self.kv_dtype)
+            .view(self.layout.attention_plane_rows, self.kv_width)
+        )
         self._attention_index = (
             plane(self.layout.attention_plane_rows, 128)
             if self.layout.has_index
@@ -119,14 +144,23 @@ class AscendQCPPrefillTransport:
         # History/current share send storage. Only current needs a separate
         # receive packet before store_current unpacks into the attention planes.
         self._gather_send = plane(self.layout.gather_send_rows, self.layout.width)
-        self._current_receive = plane(
-            self.layout.current_receive_rows, self.layout.width
+        raw_receive = plane(self.layout.current_receive_rows, self.layout.width)
+        self._current_receive = (
+            raw_receive
+            if self.layout.has_index
+            else raw_receive.view(self.kv_dtype).view(
+                self.layout.current_receive_rows, self.kv_width
+            )
         )
         # History sends use separate contiguous planes so the collectives can
         # write directly to attention's planes. Current packets reuse this space.
         send = self._gather_send.view(-1)
-        split = self.layout.gather_send_rows * 576
-        self._history_send_kv = send[:split].view(-1, 576)
+        split = self.layout.gather_send_rows * self._kv_words
+        self._history_send_kv = (
+            send[:split]
+            .view(self.kv_dtype)
+            .view(self.layout.gather_send_rows, self.kv_width)
+        )
         self._history_send_index = (
             send[split:].view(-1, 128) if self.layout.has_index else None
         )
@@ -209,8 +243,8 @@ class AscendQCPPrefillTransport:
         """Run the history AllGatherV collective(s) from staged send buffers."""
         if staged.has_history and self.degree > 1 and sum(staged.history_counts):
             torch_npu.distributed.all_gather_into_tensor_uneven(
-                output=staged.receive_kv,
-                input=staged.send_kv,
+                output=staged.receive_kv.view(torch.bfloat16),
+                input=staged.send_kv.view(torch.bfloat16),
                 output_split_sizes=list(staged.history_counts),
                 group=self.history_group,
             )
@@ -265,20 +299,24 @@ class AscendQCPPrefillTransport:
         local_rows = row_counts[self.rank]
         total_rows = sum(row_counts)
         if index is None:
-            # Split/MLA mode has no index plane; send contiguous BF16 KV directly
+            # Split/MLA mode has no index plane; send contiguous KV directly
             # instead of launching an identity _pack_current copy.
             if (
-                kv.dtype != torch.bfloat16
+                kv.dtype != self.kv_dtype
                 or kv.device != self.device
                 or not kv.is_contiguous()
                 or kv.ndim < 2
-                or kv.shape[-1] != 576
-                or kv.numel() != local_rows * 576
+                or kv.shape[-1] != self.kv_width
+                or kv.numel() != local_rows * self.kv_width
             ):
-                raise ValueError(
-                    "Current Prefill planes must be contiguous BF16 rows on one device"
+                dtype_label = (
+                    "BF16" if self.kv_dtype == torch.bfloat16 else "C8 INT8"
                 )
-            flat_kv = kv.reshape(local_rows, 576)
+                raise ValueError(
+                    f"Current Prefill planes must be contiguous {dtype_label}"
+                    " rows on one device"
+                )
+            flat_kv = kv.reshape(local_rows, self.kv_width)
             if self.degree == 1:
                 return flat_kv
             self.peak_buffer_bytes = max(
@@ -288,8 +326,8 @@ class AscendQCPPrefillTransport:
             receive = self._current_receive[:total_rows]
             if total_rows:
                 torch_npu.distributed.all_gather_into_tensor_uneven(
-                    output=receive,
-                    input=flat_kv,
+                    output=receive.view(torch.bfloat16),
+                    input=flat_kv.view(torch.bfloat16),
                     output_split_sizes=list(row_counts),
                     group=self.history_group,
                 )
