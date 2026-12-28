@@ -2262,9 +2262,13 @@ class IrisAllReduceShardedState:
         """
         local_rows = projected.shape[0]
         res_weight, rms_weight, out_norm_weight = weights
-        # The mix lands in this rank's rows of the output, where peers pull it.
-        first_row = self.rank * local_rows
-        mixed = output[first_row : first_row + local_rows]
+        if gather_next_projection:
+            mixed = torch.empty_like(projected)
+        else:
+            # The mix lands in this rank's rows of the output, where peers
+            # pull it.
+            first_row = self.rank * local_rows
+            mixed = output[first_row : first_row + local_rows]
         k3moe_residual_mix_rows[(_MIX_ROWS_PROGRAMS,)](
             projected,
             shared,
@@ -2289,9 +2293,6 @@ class IrisAllReduceShardedState:
         )
         main = torch.cuda.current_stream(mixed.device)
         side = self._gather_side_stream(mixed.device)
-        # Launched first, so the projection's waiting programs never hold the
-        # CUs the gather needs.
-        pending = self._pull_gather(mixed, output, side)
         rows = local_rows * 8
         if not gather_next_projection:
             from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.largem import (
@@ -2299,6 +2300,9 @@ class IrisAllReduceShardedState:
                 launch_gluon_mm_a16w16_prefill_wait_rows_gfx950,
             )
 
+            # Launched first, so the projection's waiting programs never hold
+            # the CUs the gather needs.
+            pending = self._pull_gather(mixed, output, side)
             out = torch.empty(
                 (rows, next_weight.shape[0]), device=mixed.device, dtype=mixed.dtype
             )
@@ -2319,6 +2323,24 @@ class IrisAllReduceShardedState:
             )
             main.wait_stream(side)
             return out
+        # The MLA q_a/kv_a rows project only this rank's rows, so no GEMM
+        # takes gathered tiles as they land: the push gather serves them.
+        side.wait_stream(main)
+        with torch.cuda.stream(side):
+            iris_k3attn_push_gather[(SIDE_GATHER_PROGRAMS,)](
+                mixed,
+                output,
+                self.gather_flags,
+                *self.heap_bases,
+                RANK=self.rank,
+                LOCAL_ROWS=local_rows,
+                BLOCK_ELEMENTS=2048,
+                NUM_PROGRAMS=SIDE_GATHER_PROGRAMS,
+                NUM_WARPS=4,
+                num_warps=4,
+                WAIT_STORES=self._arch.wait_stores,
+            )
+        mixed.record_stream(side)
         qkv_rows = torch.nn.functional.linear(mixed, next_weight)
         main.wait_stream(side)
         qkv = self.qkv_output[:rows]

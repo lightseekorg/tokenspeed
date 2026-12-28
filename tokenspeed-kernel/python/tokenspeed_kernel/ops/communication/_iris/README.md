@@ -136,7 +136,9 @@ graph replays it unchanged. An entry exchange orders each program's rows
 before the peers' pulls of them, and an exit exchange ends every peer's reads
 before the launch completes, so the next mix may overwrite the rows. The
 attention mix's gather keeps the push: it lands before the MoE's sort and
-gate/up kernels, which a pull's longer run slowed.
+gate/up kernels, which a pull's longer run slowed. So does the MoE tail's
+gather for an MLA layer, whose replicated q_a/kv_a weight projects only this
+rank's rows: no GEMM takes its gathered tiles as they land.
 
 ## Residual normalization and quantization
 
