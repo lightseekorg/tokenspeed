@@ -2917,7 +2917,7 @@ APP_JS = """
                     <span class="expand-chevron" aria-hidden="true">▸</span>
                     <span>
                       <span class="op-friendly" style="display:block;">${escHtml(r.friendly_name)}</span>
-                      <span class="op-raw" style="display:block;">${escHtml(r.op_name)}${r.layer_count > 0 ? ` · ${r.layer_count} layers` : " · Non-Layer"}</span>
+                      <span class="op-raw" style="display:block;">${escHtml(r.op_name)}${r.layer_count > 0 ? ` · ${r.layer_count} layers` : r.primary_layer_type === "Ambiguous" ? " · Unresolved" : " · Non-Layer"}</span>
                     </span>
                   </button>
                 </div>
@@ -3177,7 +3177,7 @@ APP_JS = """
         <div class="kpi-card">
           <div class="kpi-label">Comm Utilization</div>
           <div class="kpi-value" style="color:#dc2626;">${sum.estimated_comm_util !== null ? fmtPct(sum.estimated_comm_util, 2) : "—"}</div>
-          <div class="kpi-sub">${sum.draft_e2e_ms > 0 ? `Draft model overhead ${fmtMs(sum.draft_e2e_ms)}` : "No draft model in step"}</div>
+          <div class="kpi-sub">${sum.draft_e2e_ms === null || sum.draft_e2e_ms === undefined ? "Draft model timing unavailable" : sum.draft_e2e_ms > 0 ? `Draft model overhead ${fmtMs(sum.draft_e2e_ms)}` : "No draft model in step"}</div>
         </div>
         <div class="kpi-card">
           <div class="kpi-label">Op Cost Coverage</div>
@@ -3297,7 +3297,7 @@ APP_JS = """
             }</div>
           </div>
           <div class="card-actions">
-            ${sum.draft_e2e_ms > 0 ? `<span class="pill pill-hw">Draft: ${fmtMs(sum.draft_e2e_ms)}</span>` : ""}
+            ${sum.draft_e2e_ms === null || sum.draft_e2e_ms === undefined ? `<span class="pill pill-warn">Draft: Unavailable</span>` : sum.draft_e2e_ms > 0 ? `<span class="pill pill-hw">Draft: ${fmtMs(sum.draft_e2e_ms)}</span>` : ""}
             <div class="seg-group">
               <button type="button" class="seg-btn ${state.compMode === "module" ? "active" : ""}" data-compmode="module">By Module</button>
               <button type="button" class="seg-btn ${state.compMode === "layer_type" ? "active" : ""}" data-compmode="layer_type">By Layer Type</button>

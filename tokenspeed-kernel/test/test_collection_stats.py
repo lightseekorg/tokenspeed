@@ -2817,3 +2817,763 @@ def test_profiling_start_shape_capture_registers_exit_handlers_once(
         prof_mod._atexit_stop_profiling,
         prof_mod._atexit_stop_shape_capture,
     ]
+
+
+def test_sparse_op_denominators_layer_layer_type_and_global(tmp_path: Path) -> None:
+    # 1. Layer-type sparse op: 10 layers of same type, 100 us gemm in all 10 layers,
+    #    100 us rms_norm in only 1 layer -> group total must be 100 us (~9.09%), not 1000 us.
+    lt_dir = tmp_path / "sparse_lt" / "utilization"
+    lt_dir.mkdir(parents=True)
+    lt_scopes: list[dict[str, object]] = [
+        {
+            "kind": "layer",
+            "trace_label": "MainModel | rank=0 iter=0 call=0 | ts.profile/s/0/model/None/0/0/None",
+            "layer_id": None,
+            "occurrence": 0,
+            "iter_id": 0,
+            "step_id": "s0",
+            "gpu_duration_ns": 1_100_000.0,
+        }
+    ]
+    for lid in range(10):
+        lt_scopes.append(
+            {
+                "kind": "layer",
+                "trace_label": f"layer={lid} | model.layers.{lid} | rank=0 iter=0 call=0 | ts.profile/s/0/layer/{lid}/0/0/None",
+                "layer_id": lid,
+                "occurrence": 0,
+                "iter_id": 0,
+                "step_id": "s0",
+                "gpu_duration_ns": 200_000.0 if lid == 0 else 100_000.0,
+            }
+        )
+        lt_scopes.append(
+            {
+                "kind": "op",
+                "trace_label": f"layer={lid} | op=gemm.mm | rank=0 iter=0 call=0 | ts.profile/s/0/op/{lid}/0/0/0",
+                "layer_id": lid,
+                "occurrence": 0,
+                "iter_id": 0,
+                "step_id": "s0",
+                "module_path": "self_attn.q_proj",
+                "gpu_duration_ns": 100_000.0,
+            }
+        )
+        if lid == 0:
+            lt_scopes.append(
+                {
+                    "kind": "op",
+                    "trace_label": "layer=0 | op=layernorm.rms_norm | rank=0 iter=0 call=1 | ts.profile/s/0/op/0/0/0/1",
+                    "layer_id": 0,
+                    "occurrence": 0,
+                    "iter_id": 0,
+                    "step_id": "s0",
+                    "module_path": "input_layernorm",
+                    "gpu_duration_ns": 100_000.0,
+                }
+            )
+    (lt_dir / "rank-0.cupti-utilization.json").write_text(
+        json.dumps(
+            {
+                "schema": "tokenspeed.cupti_utilization/v1",
+                "run_id": "sparse-lt",
+                "rank": 0,
+                "hardware": {"name": "Test GPU"},
+                "scopes": lt_scopes,
+            }
+        )
+    )
+    rep_lt = build_collection_stats(tmp_path / "sparse_lt")
+    lt_entry = rep_lt["views"]["all"]["layer_types"][0]
+    norm_row = next(
+        o for o in lt_entry["ops_grouped"] if o["op_name"] == "layernorm.rms_norm"
+    )
+    assert norm_row["dur_us"] == pytest.approx(10.0)
+    assert norm_row["total_group_dur_us"] == pytest.approx(100.0)
+    assert norm_row["group_e2e_ratio_pct"] == pytest.approx(
+        100.0 / 1100.0 * 100.0, abs=0.1
+    )
+
+    # 2. Per-layer & global sparse op across 4 steps + untimed step exclusion.
+    st_dir = tmp_path / "sparse_steps" / "utilization"
+    st_dir.mkdir(parents=True)
+    st_scopes: list[dict[str, object]] = []
+    for s_idx in range(4):
+        sid = f"s{s_idx}"
+        st_scopes.append(
+            {
+                "kind": "layer",
+                "trace_label": f"MainModel | rank=0 iter={s_idx} call=0 | ts.profile/st/0/model/None/{s_idx}/0/None",
+                "layer_id": None,
+                "occurrence": 0,
+                "iter_id": s_idx,
+                "step_id": sid,
+                "gpu_duration_ns": 200_000.0,
+            }
+        )
+        st_scopes.append(
+            {
+                "kind": "layer",
+                "trace_label": f"layer=0 | model.layers.0 | rank=0 iter={s_idx} call=0 | ts.profile/st/0/layer/0/{s_idx}/0/None",
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": s_idx,
+                "step_id": sid,
+                "gpu_duration_ns": 200_000.0,
+            }
+        )
+        if s_idx == 0:
+            st_scopes.append(
+                {
+                    "kind": "op",
+                    "trace_label": "layer=0 | op=gemm.sparse | rank=0 iter=0 call=0 | ts.profile/st/0/op/0/0/0/0",
+                    "layer_id": 0,
+                    "occurrence": 0,
+                    "iter_id": 0,
+                    "step_id": sid,
+                    "module_path": "self_attn.q_proj",
+                    "gpu_duration_ns": 100_000.0,
+                }
+            )
+            st_scopes.append(
+                {
+                    "kind": "op",
+                    "trace_label": "layer=0 | op=gemm.unavail | rank=0 iter=0 call=1 | ts.profile/st/0/op/0/0/0/1",
+                    "layer_id": 0,
+                    "occurrence": 0,
+                    "iter_id": 0,
+                    "step_id": sid,
+                    "module_path": "mlp.gate_proj",
+                    "gpu_duration_ns": 90_000.0,
+                }
+            )
+        elif s_idx == 1:
+            st_scopes.append(
+                {
+                    "kind": "op",
+                    "trace_label": "layer=0 | op=gemm.unavail | rank=0 iter=1 call=1 | ts.profile/st/0/op/0/1/0/1",
+                    "layer_id": 0,
+                    "occurrence": 0,
+                    "iter_id": 1,
+                    "step_id": sid,
+                    "module_path": "mlp.gate_proj",
+                    "gpu_duration_ns": 0.0,
+                    "unavailable_reason": "cupti_dropped",
+                }
+            )
+    (st_dir / "rank-0.cupti-utilization.json").write_text(
+        json.dumps(
+            {
+                "schema": "tokenspeed.cupti_utilization/v1",
+                "run_id": "sparse-steps",
+                "rank": 0,
+                "hardware": {"name": "Test GPU"},
+                "scopes": st_scopes,
+            }
+        )
+    )
+    rep_st = build_collection_stats(tmp_path / "sparse_steps")
+    view = rep_st["views"]["all"]
+    l0_ops = {o["op_name"]: o for o in view["layers"][0]["ops_grouped"]}
+    g_ops = {o["op_name"]: o for o in view["global_ops"]}
+    # gemm.sparse appeared only in step 0 of 4 -> 100 / 4 = 25 us per step, 100 us avg/call.
+    assert l0_ops["gemm.sparse"]["dur_us"] == pytest.approx(25.0)
+    assert g_ops["gemm.sparse"]["total_dur_us"] == pytest.approx(25.0)
+    assert g_ops["gemm.sparse"]["avg_call_dur_us"] == pytest.approx(100.0)
+    # gemm.unavail timed in s0 (90 us), present & untimed in s1, absent in s2 & s3 -> 90 / 3 = 30 us.
+    assert l0_ops["gemm.unavail"]["dur_us"] == pytest.approx(30.0)
+    assert g_ops["gemm.unavail"]["total_dur_us"] == pytest.approx(30.0)
+    # Module E2E composition must reflect 25 us (0.025 ms) for Attention, not 100 us.
+    attn_comp = next(
+        c for c in view["module_composition"] if c["module"] == "Attention"
+    )
+    assert attn_comp["dur_ms"] == pytest.approx(0.025, abs=1e-4)
+
+
+def test_module_breakdown_excludes_untimed_layer_calls_with_fallback(
+    tmp_path: Path,
+) -> None:
+    util_dir = tmp_path / "mod_align" / "utilization"
+    util_dir.mkdir(parents=True)
+    payload = {
+        "schema": "tokenspeed.cupti_utilization/v1",
+        "run_id": "mod-align",
+        "rank": 0,
+        "hardware": {"name": "Test GPU"},
+        "scopes": [
+            # Step 0: valid 100 us layer (60 us Attention + 40 us MoE).
+            {
+                "kind": "layer",
+                "trace_label": "layer=0 | model.layers.0 | rank=0 iter=0 call=0 | ts.profile/m/0/layer/0/0/0/None",
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 0,
+                "step_id": "s0",
+                "gpu_duration_ns": 100_000.0,
+            },
+            {
+                "kind": "op",
+                "trace_label": "layer=0 | op=attention.fwd | rank=0 iter=0 call=0 | ts.profile/m/0/op/0/0/0/0",
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 0,
+                "step_id": "s0",
+                "module_path": "self_attn",
+                "gpu_duration_ns": 60_000.0,
+            },
+            {
+                "kind": "op",
+                "trace_label": "layer=0 | op=moe.gemm | rank=0 iter=0 call=1 | ts.profile/m/0/op/0/0/0/1",
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 0,
+                "step_id": "s0",
+                "module_path": "moe.experts",
+                "gpu_duration_ns": 40_000.0,
+            },
+            # Step 1: layer timing unavailable (lost MoE record), Attention op still timed at 60 us.
+            {
+                "kind": "layer",
+                "trace_label": "layer=0 | model.layers.0 | rank=0 iter=1 call=0 | ts.profile/m/0/layer/0/1/0/None",
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 1,
+                "step_id": "s1",
+                "gpu_duration_ns": 0.0,
+                "unavailable_reason": "cupti_dropped",
+            },
+            {
+                "kind": "op",
+                "trace_label": "layer=0 | op=attention.fwd | rank=0 iter=1 call=0 | ts.profile/m/0/op/0/1/0/0",
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 1,
+                "step_id": "s1",
+                "module_path": "self_attn",
+                "gpu_duration_ns": 60_000.0,
+            },
+            {
+                "kind": "op",
+                "trace_label": "layer=0 | op=moe.gemm | rank=0 iter=1 call=1 | ts.profile/m/0/op/0/1/0/1",
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 1,
+                "step_id": "s1",
+                "module_path": "moe.experts",
+                "gpu_duration_ns": 0.0,
+                "unavailable_reason": "cupti_dropped",
+            },
+            # Layer 1: all calls lack layer timing -> fallback sums over all calls.
+            {
+                "kind": "layer",
+                "trace_label": "layer=1 | model.layers.1 | rank=0 iter=0 call=0 | ts.profile/m/0/layer/1/0/0/None",
+                "layer_id": 1,
+                "occurrence": 0,
+                "iter_id": 0,
+                "step_id": "s0",
+                "gpu_duration_ns": 0.0,
+                "unavailable_reason": "cupti_dropped",
+            },
+            {
+                "kind": "op",
+                "trace_label": "layer=1 | op=attention.fwd | rank=0 iter=0 call=0 | ts.profile/m/0/op/1/0/0/0",
+                "layer_id": 1,
+                "occurrence": 0,
+                "iter_id": 0,
+                "step_id": "s0",
+                "module_path": "self_attn",
+                "gpu_duration_ns": 50_000.0,
+            },
+        ],
+    }
+    (util_dir / "rank-0.cupti-utilization.json").write_text(json.dumps(payload))
+    rep = build_collection_stats(tmp_path / "mod_align")
+    view = rep["views"]["all"]
+    layers = {ly["key"]: ly for ly in view["layers"]}
+    assert layers["model.layers.0"]["module_breakdown_us"][
+        "Attention"
+    ] == pytest.approx(60.0)
+    assert layers["model.layers.0"]["module_breakdown_us"]["MoE"] == pytest.approx(40.0)
+    # Layer 1 has no valid layer duration -> fallback still reports 50 us.
+    assert layers["model.layers.1"]["module_breakdown_us"][
+        "Attention"
+    ] == pytest.approx(50.0)
+    lt_moe = next(
+        lt for lt in view["layer_types"] if "model.layers.0" in lt["layer_keys"]
+    )
+    lt_attn = next(m for m in lt_moe["module_breakdown"] if m["module"] == "Attention")
+    assert lt_attn["dur_us"] == pytest.approx(60.0)
+    assert lt_attn["pct"] == pytest.approx(60.0)
+
+
+def test_server_handles_truncated_gzip_trace_and_missing_scope_field(
+    tmp_path: Path,
+) -> None:
+    import os
+    import time
+
+    valid_dir = _write_synthetic_run(tmp_path / "run_good", include_trace=False)
+
+    # 1. Run with valid summary JSON + truncated gzip trace (raises EOFError).
+    trunc_dir = _write_synthetic_run(tmp_path / "run_trunc_gz", include_trace=True)
+    gz_path = trunc_dir / "utilization" / "rank-0.cupti.trace.json.gz"
+    raw_gz = gz_path.read_bytes()
+    gz_path.write_bytes(raw_gz[: max(12, len(raw_gz) // 2)])
+
+    # 2. Run with valid JSON missing required scope field 'trace_label' (raises KeyError).
+    bad_schema_dir = tmp_path / "run_missing_field" / "utilization"
+    bad_schema_dir.mkdir(parents=True)
+    bad_schema_util = bad_schema_dir / "rank-0.cupti-utilization.json"
+    bad_schema_util.write_text(
+        json.dumps(
+            {
+                "schema": "tokenspeed.cupti_utilization/v1",
+                "run_id": "bad-schema",
+                "rank": 0,
+                "hardware": {"name": "Test GPU"},
+                "scopes": [{"kind": "op", "step_id": "s0"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    now = time.time()
+    os.utime(
+        valid_dir / "utilization" / "rank-0.cupti-utilization.json",
+        (now - 30, now - 30),
+    )
+    os.utime(bad_schema_util, (now - 10, now - 10))
+    os.utime(
+        trunc_dir / "utilization" / "rank-0.cupti-utilization.json",
+        (now, now),
+    )
+
+    server = make_http_server(tmp_path, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # Default index page stays HTTP 200 when newest run has a truncated gzip trace.
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/") as resp:
+            assert resp.status == 200
+            body = resp.read().decode("utf-8")
+        assert "window.__INITIAL_ERROR__" in body
+        assert "run_good" in body
+        assert "run_trunc_gz" in body
+
+        # Direct report/export for both truncated gzip and missing-field summary return 422.
+        for bad_run in ("run_trunc_gz", "run_missing_field"):
+            for endpoint in (
+                f"/api/report?run={bad_run}",
+                f"/api/export?run={bad_run}",
+                f"/?run={bad_run}",
+            ):
+                with pytest.raises(urllib.error.HTTPError) as exc_info:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}{endpoint}")
+                assert exc_info.value.code == 422
+
+        # Unknown run lookup still returns HTTP 404 (KeyError reserved for lookup).
+        for endpoint in (
+            "/api/report?run=does_not_exist",
+            "/api/export?run=does_not_exist",
+            "/?run=does_not_exist",
+        ):
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}{endpoint}")
+            assert exc_info.value.code == 404
+
+        # Make missing-field run newest: default "/" must still return 200 with selector (not 404).
+        os.utime(bad_schema_util, (now + 10, now + 10))
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/") as resp:
+            assert resp.status == 200
+            body2 = resp.read().decode("utf-8")
+        assert "window.__INITIAL_ERROR__" in body2
+        assert "run_good" in body2
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_unavailable_draft_main_fallback_and_total_step_average(
+    tmp_path: Path,
+) -> None:
+    # 1. Unavailable draft timing in step 1 must not be averaged as 0 or shown as 0 ms.
+    d_dir = tmp_path / "draft_unavail" / "utilization"
+    d_dir.mkdir(parents=True)
+    (d_dir / "rank-0.cupti-utilization.json").write_text(
+        json.dumps(
+            {
+                "schema": "tokenspeed.cupti_utilization/v1",
+                "run_id": "draft-unavail",
+                "rank": 0,
+                "hardware": {"name": "Test GPU"},
+                "scopes": [
+                    {
+                        "kind": "layer",
+                        "trace_label": "MainModel | rank=0 iter=0 call=0 | ts.profile/d/0/model/None/0/0/None",
+                        "layer_id": None,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "step_id": "s0",
+                        "gpu_duration_ns": 100_000.0,
+                    },
+                    {
+                        "kind": "layer",
+                        "trace_label": "DraftModel | rank=0 iter=0 call=0 | ts.profile/d/0/model/None/0/1/None",
+                        "layer_id": None,
+                        "occurrence": 1,
+                        "iter_id": 0,
+                        "step_id": "s0",
+                        "gpu_duration_ns": 80_000.0,
+                    },
+                    {
+                        "kind": "layer",
+                        "trace_label": "MainModel | rank=0 iter=1 call=0 | ts.profile/d/0/model/None/1/0/None",
+                        "layer_id": None,
+                        "occurrence": 0,
+                        "iter_id": 1,
+                        "step_id": "s1",
+                        "gpu_duration_ns": 100_000.0,
+                    },
+                    {
+                        "kind": "layer",
+                        "trace_label": "DraftModel | rank=0 iter=1 call=0 | ts.profile/d/0/model/None/1/1/None",
+                        "layer_id": None,
+                        "occurrence": 1,
+                        "iter_id": 1,
+                        "step_id": "s1",
+                        "gpu_duration_ns": 0.0,
+                        "unavailable_reason": "cupti_dropped",
+                    },
+                ],
+            }
+        )
+    )
+    rep_d = build_collection_stats(tmp_path / "draft_unavail")
+    assert rep_d["views"]["s1"]["summary"]["draft_e2e_ms"] is None
+    assert rep_d["views"]["s1"]["summary"]["total_step_e2e_ms"] is None
+    assert rep_d["views"]["all"]["summary"]["draft_e2e_ms"] == pytest.approx(0.08)
+    assert rep_d["views"]["all"]["summary"]["total_step_e2e_ms"] == pytest.approx(0.18)
+    s1_bar = next(s for s in rep_d["steps"] if s["key"] == "s1")
+    assert s1_bar["draft_e2e_ms"] is None
+
+    # 2. Main fallback without model scope returns None if any main layer lacks timing.
+    fb_dir = tmp_path / "main_fb" / "utilization"
+    fb_dir.mkdir(parents=True)
+    (fb_dir / "rank-0.cupti-utilization.json").write_text(
+        json.dumps(
+            {
+                "schema": "tokenspeed.cupti_utilization/v1",
+                "run_id": "main-fb",
+                "rank": 0,
+                "hardware": {"name": "Test GPU"},
+                "scopes": [
+                    {
+                        "kind": "layer",
+                        "trace_label": "layer=0 | model.layers.0 | rank=0 iter=0 call=0 | ts.profile/f/0/layer/0/0/0/None",
+                        "layer_id": 0,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "step_id": "s0",
+                        "gpu_duration_ns": 100_000.0,
+                    },
+                    {
+                        "kind": "layer",
+                        "trace_label": "layer=1 | model.layers.1 | rank=0 iter=0 call=0 | ts.profile/f/0/layer/1/0/0/None",
+                        "layer_id": 1,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "step_id": "s0",
+                        "gpu_duration_ns": 0.0,
+                        "unavailable_reason": "cupti_dropped",
+                    },
+                ],
+            }
+        )
+    )
+    rep_fb = build_collection_stats(tmp_path / "main_fb")
+    assert rep_fb["views"]["all"]["summary"]["main_e2e_ms"] is None
+    assert rep_fb["views"]["all"]["summary"]["draft_e2e_ms"] == 0.0
+
+    # 3. Total step E2E averages valid per-step totals rather than adding mismatched means.
+    tot_dir = tmp_path / "total_avg" / "utilization"
+    tot_dir.mkdir(parents=True)
+    (tot_dir / "rank-0.cupti-utilization.json").write_text(
+        json.dumps(
+            {
+                "schema": "tokenspeed.cupti_utilization/v1",
+                "run_id": "total-avg",
+                "rank": 0,
+                "hardware": {"name": "Test GPU"},
+                "scopes": [
+                    # Step 0: main=100 us, draft=20 us -> total=120 us.
+                    {
+                        "kind": "layer",
+                        "trace_label": "MainModel | rank=0 iter=0 call=0 | ts.profile/t/0/model/None/0/0/None",
+                        "layer_id": None,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "step_id": "s0",
+                        "gpu_duration_ns": 100_000.0,
+                    },
+                    {
+                        "kind": "layer",
+                        "trace_label": "DraftModel | rank=0 iter=0 call=0 | ts.profile/t/0/model/None/0/1/None",
+                        "layer_id": None,
+                        "occurrence": 1,
+                        "iter_id": 0,
+                        "step_id": "s0",
+                        "gpu_duration_ns": 20_000.0,
+                    },
+                    # Step 1: main=unavailable, draft=60 us -> total=None.
+                    {
+                        "kind": "layer",
+                        "trace_label": "MainModel | rank=0 iter=1 call=0 | ts.profile/t/0/model/None/1/0/None",
+                        "layer_id": None,
+                        "occurrence": 0,
+                        "iter_id": 1,
+                        "step_id": "s1",
+                        "gpu_duration_ns": 0.0,
+                        "unavailable_reason": "cupti_dropped",
+                    },
+                    {
+                        "kind": "layer",
+                        "trace_label": "DraftModel | rank=0 iter=1 call=0 | ts.profile/t/0/model/None/1/1/None",
+                        "layer_id": None,
+                        "occurrence": 1,
+                        "iter_id": 1,
+                        "step_id": "s1",
+                        "gpu_duration_ns": 60_000.0,
+                    },
+                ],
+            }
+        )
+    )
+    rep_tot = build_collection_stats(tmp_path / "total_avg")
+    s_all = rep_tot["views"]["all"]["summary"]
+    assert s_all["main_e2e_ms"] == pytest.approx(0.1)
+    assert s_all["draft_e2e_ms"] == pytest.approx(0.04)
+    # Only step 0 has a valid total (120 us); must NOT be 100 + 40 = 140 us.
+    assert s_all["total_step_e2e_ms"] == pytest.approx(0.12)
+
+
+def test_kernel_attribution_explicit_scope_beats_shared_correlation_and_respects_replay(
+    tmp_path: Path,
+) -> None:
+    util_dir = tmp_path / "corr_prio" / "utilization"
+    util_dir.mkdir(parents=True)
+    l0_lbl = "layer=0 | model.layers.0 | rank=0 iter=0 call=0 | ts.profile/c/0/layer/0/0/0/None"
+    op0_lbl = "layer=0 | op=gemm.op0 | rank=0 iter=0 call=0 | ts.profile/c/0/op/0/0/0/0"
+    op1_lbl = "layer=0 | op=gemm.op1 | rank=0 iter=0 call=1 | ts.profile/c/0/op/0/0/0/1"
+    util_payload = {
+        "schema": "tokenspeed.cupti_utilization/v1",
+        "run_id": "corr-prio",
+        "rank": 0,
+        "hardware": {"name": "Test GPU"},
+        "scopes": [
+            # Replay s0: op0 and op1 share correlation=42.
+            {
+                "kind": "layer",
+                "trace_label": l0_lbl,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 0,
+                "step_id": "s0",
+                "gpu_duration_ns": 150_000.0,
+            },
+            {
+                "kind": "op",
+                "trace_label": op0_lbl,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 0,
+                "step_id": "s0",
+                "correlation": 42,
+                "graph_node_ids": [10],
+                "gpu_duration_ns": 50_000.0,
+            },
+            {
+                "kind": "op",
+                "trace_label": op1_lbl,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 0,
+                "step_id": "s0",
+                "correlation": 42,
+                "graph_node_ids": [11],
+                "gpu_duration_ns": 60_000.0,
+            },
+            # Replay s1: reuses correlation=42 in a later interval.
+            {
+                "kind": "layer",
+                "trace_label": l0_lbl,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 1,
+                "step_id": "s1",
+                "gpu_duration_ns": 150_000.0,
+            },
+            {
+                "kind": "op",
+                "trace_label": op0_lbl,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 1,
+                "step_id": "s1",
+                "correlation": 42,
+                "gpu_duration_ns": 50_000.0,
+            },
+        ],
+    }
+    trace_payload = {
+        "traceEvents": [
+            {
+                "ph": "X",
+                "cat": "tokenspeed",
+                "tid": "Op",
+                "ts": 100.0,
+                "dur": 50.0,
+                "name": "op0",
+                "args": {"scope": op0_lbl, "step_id": "s0", "stream": 7},
+            },
+            {
+                "ph": "X",
+                "cat": "tokenspeed",
+                "tid": "Op",
+                "ts": 160.0,
+                "dur": 60.0,
+                "name": "op1",
+                "args": {"scope": op1_lbl, "step_id": "s0", "stream": 7},
+            },
+            # Explicitly scoped to op0 while sharing correlation=42 with op1.
+            {
+                "ph": "X",
+                "cat": "kernel",
+                "tid": "stream 7",
+                "ts": 110.0,
+                "dur": 20.0,
+                "name": "kernel_for_op0",
+                "args": {"stream": 7, "scope": op0_lbl, "correlation": 42},
+            },
+            # Shared correlation=42 without scope, disambiguated via graph_node_id + interval.
+            {
+                "ph": "X",
+                "cat": "kernel",
+                "tid": "stream 7",
+                "ts": 170.0,
+                "dur": 25.0,
+                "name": "kernel_for_op1",
+                "args": {"stream": 7, "correlation": 42, "graph_node_id": 11},
+            },
+            # Step s1 op and kernel (no step_id on kernel; must not be stolen by s0).
+            {
+                "ph": "X",
+                "cat": "tokenspeed",
+                "tid": "Op",
+                "ts": 500.0,
+                "dur": 50.0,
+                "name": "op0",
+                "args": {"scope": op0_lbl, "step_id": "s1", "stream": 7},
+            },
+            {
+                "ph": "X",
+                "cat": "kernel",
+                "tid": "stream 7",
+                "ts": 510.0,
+                "dur": 30.0,
+                "name": "kernel_for_s1",
+                "args": {"stream": 7, "correlation": 42},
+            },
+        ]
+    }
+    (util_dir / "rank-0.cupti-utilization.json").write_text(json.dumps(util_payload))
+    with gzip.open(util_dir / "rank-0.cupti.trace.json.gz", "wt") as gz:
+        json.dump(trace_payload, gz)
+
+    rep = build_collection_stats(tmp_path / "corr_prio")
+    s0_ops = {o["op_name"]: o for o in rep["views"]["s0"]["layers"][0]["ops_grouped"]}
+    s1_ops = {o["op_name"]: o for o in rep["views"]["s1"]["layers"][0]["ops_grouped"]}
+    assert [k["name"] for k in s0_ops["gemm.op0"]["kernels"]] == ["kernel_for_op0"]
+    assert [k["name"] for k in s0_ops["gemm.op1"]["kernels"]] == ["kernel_for_op1"]
+    assert [k["name"] for k in s1_ops["gemm.op0"]["kernels"]] == ["kernel_for_s1"]
+
+
+def test_unresolved_layer_op_isolated_from_main_model_global_row_and_modules(
+    tmp_path: Path,
+) -> None:
+    util_dir = tmp_path / "unres_iso" / "utilization"
+    util_dir.mkdir(parents=True)
+    main_l0 = "layer=0 | model.layers.0 | rank=0 iter=0 call=0 | ts.profile/u/0/layer/0/0/0/None"
+    draft_l0 = "layer=0 | draft.layers.0 | rank=0 iter=0 call=0 | ts.profile/u/0/layer/0/0/0/None"
+    op_main = "layer=0 | op=gemm.mm | rank=0 iter=0 call=0 | ts.profile/u/0/op/0/0/0/0"
+    op_ambig = "layer=0 | op=gemm.mm | rank=0 iter=0 call=1 | ts.profile/u/0/op/0/0/0/1"
+    payload = {
+        "schema": "tokenspeed.cupti_utilization/v1",
+        "run_id": "unres-iso",
+        "rank": 0,
+        "hardware": {"name": "Test GPU"},
+        "scopes": [
+            {
+                "kind": "layer",
+                "trace_label": main_l0,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 0,
+                "step_id": "s0",
+                "model_name": "MainModel",
+                "gpu_duration_ns": 200_000.0,
+            },
+            {
+                "kind": "layer",
+                "trace_label": draft_l0,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 0,
+                "step_id": "s0",
+                "model_name": "DraftModel",
+                "gpu_duration_ns": 80_000.0,
+            },
+            {
+                "kind": "op",
+                "trace_label": op_main,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 0,
+                "step_id": "s0",
+                "model_name": "MainModel",
+                "module_path": "self_attn.out_proj",
+                "gpu_duration_ns": 120_000.0,
+            },
+            # Ambiguous op sharing the exact same module_path as the main-model op.
+            {
+                "kind": "op",
+                "trace_label": op_ambig,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 0,
+                "step_id": "s0",
+                "module_path": "self_attn.out_proj",
+                "gpu_duration_ns": 50_000.0,
+            },
+        ],
+    }
+    (util_dir / "rank-0.cupti-utilization.json").write_text(json.dumps(payload))
+    rep = build_collection_stats(tmp_path / "unres_iso")
+    view = rep["views"]["all"]
+    main_rows = [o for o in view["global_ops"] if o["module"] == "Attention"]
+    unres_rows = [
+        o for o in view["global_ops"] if o["primary_layer_type"] == "Ambiguous"
+    ]
+    assert len(main_rows) == 1
+    assert main_rows[0]["total_dur_us"] == pytest.approx(120.0)
+    assert main_rows[0]["sample_layer_key"] == "model.layers.0"
+    assert main_rows[0]["layer_count"] == 1
+    assert len(unres_rows) == 1
+    assert unres_rows[0]["module"] == "Unresolved"
+    assert unres_rows[0]["semantic_key"].startswith("Unresolved::")
+    assert unres_rows[0]["total_dur_us"] == pytest.approx(50.0)
+    assert unres_rows[0]["sample_layer_key"] is None
+    assert unres_rows[0]["layer_count"] == 0
+    mod_comp = {c["module"]: c for c in view["module_composition"]}
+    assert "Unresolved" not in mod_comp
+    assert mod_comp["Attention"]["dur_ms"] == pytest.approx(0.12, abs=1e-4)
