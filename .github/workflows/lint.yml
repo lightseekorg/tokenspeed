@@ -103,6 +103,7 @@ jobs:
           python -m ruff check \
             --select F401,F841,F821,F823,F811,F541,TID251,UP035,UP006,UP007,UP045 \
             python/tokenspeed/runtime
+          python -m ruff check --select TID251 python/tokenspeed
 
       - name: Check release orchestration
         run: |
@@ -111,6 +112,11 @@ jobs:
 
       - name: Check CI path filter and MI450 report digest
         run: python -m pytest -q test/ci_system/test_ci_path_filter.py test/ci_system/test_mi450_sim_report_digest.py
+
+      - name: Check CUDA dependency installation
+        run: |
+          python -m pytest -q test/ci_system/test_install_cuda_deps.py \
+            test/ci_system/test_flashinfer_jit_cache.py test/ci_system/test_cuda_install_validation.py
 
       - name: Check CI task pipeline and Slurm submission
         run: python -m pytest -q test/ci_system/test_pipeline.py test/ci_system/test_slurm_submit.py test/ci_system/test_serving_startup.py
@@ -121,7 +127,9 @@ jobs:
       - name: Lint scheduler Python and file starts
         run: |
           python -m ruff check tokenspeed-scheduler
-          python -m pytest -q tokenspeed-scheduler/tests/test_check_cpp_architecture.py
+          python -m pytest -q \
+            tokenspeed-scheduler/tests/test_check_cpp_architecture.py \
+            tokenspeed-scheduler/tests/test_check_header_self_containment.py
           python - <<'PY'
           import subprocess
           from pathlib import Path

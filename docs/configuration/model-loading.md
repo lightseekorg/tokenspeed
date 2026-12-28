@@ -16,7 +16,7 @@ The following table lists the parameters for selecting model and tokenizer sourc
 | positional `model` | Model path or Hugging Face repo ID. |
 | `--model` | Equivalent to positional `model`. |
 | `--tokenizer` | Tokenizer path when it differs from the model path. |
-| `--tokenizer-mode` | Select tokenizer behavior. `auto` uses fast tokenizers and model-specific hooks when available. |
+| `--tokenizer-mode` | Accepted for compatibility and ignored: the engine always reads the gateway's tokenizer. |
 | `--load-format` | Weight loading format: `auto`, `pt`, `safetensors`, `runai_streamer`, `npcache`, `dummy`, or `extensible`. `runai_streamer` requires `runai-model-streamer>=0.16.1` and streams safetensors from local paths or object-store URIs (`gs://`, `s3://`). |
 | `--model-loader-extra-config` | Optional JSON object of loader-specific options. For `runai_streamer` options, see [Run:ai model streamer options](#run-ai-model-streamer-options) on this page. |
 | `--trust-remote-code` | Allow custom model code from the model repository. `ts serve` forwards this flag to SMG when enabled, allowing its Python chat renderer fallback. Disabled by default on the CLI. |

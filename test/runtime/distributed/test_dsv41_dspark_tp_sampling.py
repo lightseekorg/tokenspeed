@@ -87,7 +87,7 @@ def _build_drafter(rank, world_size, device, group, backend, *, memory_saver: bo
     draft = SimpleNamespace(
         model=model,
         lm_head=head,
-        mapping=SimpleNamespace(attn=head),
+        mapping=SimpleNamespace(attn=head, lm_head=head),
         logits_processor=LogitsProcessor(
             PretrainedConfig(vocab_size=vocab),
             dp_lm_head_tp=False,

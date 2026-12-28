@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Operations for the explicitly selected FlashInfer private-state layout."""
+"""FlashInfer retained GDN history for private and page-backed FP16 bases."""
 
 import torch
 from tokenspeed_kernel.ops.attention.gdn._triton.fp16_history import (

@@ -398,7 +398,7 @@ def _config_layer_fields(
     spec = config.component(SoftmaxAttnConfig)
     rows = prefix_granularity
     if isinstance(spec, DSAConfig):
-        return _mla_layer_fields(config, rows, layer_id, occurrence) + (
+        return mla_layer_fields(config, rows, layer_id, occurrence) + (
             index_k_field(config, rows, layer_id),
         )
     if isinstance(spec, MSAConfig):
@@ -407,7 +407,7 @@ def _config_layer_fields(
             fields += (index_k_field(config, rows, layer_id),)
         return fields
     if isinstance(spec, MLAConfig):
-        return _mla_layer_fields(config, rows, layer_id, occurrence)
+        return mla_layer_fields(config, rows, layer_id, occurrence)
     if isinstance(spec, MHAConfig):
         return mha_layer_fields(config, rows, layer_id, occurrence)
     raise TypeError(f"no ordinary cache recipe for {type(spec).__name__}")
@@ -450,7 +450,7 @@ def mha_layer_fields(config, rows: int, layer_id: int, occurrence: int):
     )
 
 
-def _mla_layer_fields(config, rows: int, layer_id: int, occurrence: int):
+def mla_layer_fields(config, rows: int, layer_id: int, occurrence: int):
     """One MLA layer's latent page, split into planes when quantized."""
     spec = config.component(SoftmaxAttnConfig)
     if rows <= 0:

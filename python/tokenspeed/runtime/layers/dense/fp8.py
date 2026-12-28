@@ -31,6 +31,8 @@ import torch
 from tokenspeed_kernel.ops.gemm import (
     mm,
     mm_activation_scale_layout,
+    mxfp8_decode_warmup,
+    mxfp8_decode_warmup_rows,
     prepare_mxfp8_decode_weight,
     prepare_mxfp8_weight_scales,
     prepare_shuffled_mxfp8_weight_scales,
@@ -522,6 +524,69 @@ def prepare_fp8_linear_weight_scales(model: torch.nn.Module) -> None:
         quant_method = getattr(module, "quant_method", None)
         if isinstance(quant_method, Fp8LinearMethod):
             quant_method.prepare_weight_scales(module)
+
+
+@torch.inference_mode()
+def warmup_mxfp8_linear_decode(model: torch.nn.Module) -> None:
+    """Warm the decode variants for the model's loaded MXFP8 linears."""
+    seen = set()
+    with mxfp8_decode_warmup():
+        for layer in model.modules():
+            method = getattr(layer, "quant_method", None)
+            if (
+                not isinstance(method, Fp8LinearMethod)
+                or not method.block_quant
+                or tuple(method.quant_config.weight_block_size) != (1, 32)
+                or method.prepared_weight_scales is not None
+            ):
+                continue
+            weight, scales = layer.weight, layer.weight_scale_inv
+            if (
+                weight.dtype != torch.float8_e4m3fn
+                or scales.dtype != torch.uint8
+                or scales.stride(1) != 1
+            ):
+                continue
+            key = (
+                weight.device,
+                weight.shape,
+                weight.stride(),
+                weight.data_ptr() % 16,
+                scales.stride(),
+                scales.data_ptr() % 16,
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            rows = mxfp8_decode_warmup_rows(weight)
+            if not rows:
+                continue
+            k = weight.shape[1]
+            # A producer can pass a contiguous row slice with an unaligned
+            # scale pointer if the scale row is not a multiple of 16 bytes.
+            warm_offset_scales = (k // 32) % 16 != 0
+            input_rows = rows[-1] + int(warm_offset_scales)
+            for dtype in (torch.bfloat16, torch.float16):
+                inputs = torch.ones((input_rows, k), device=weight.device, dtype=dtype)
+                for m in rows:
+                    method._apply_block(layer, inputs[:m], None, None, dtype, None)
+                if warm_offset_scales:
+                    codes, block_scales = quantize_fp8(
+                        inputs,
+                        granularity="token_group",
+                        group_size=32,
+                        scale_encoding="ue8m0",
+                        enable_pdl=pdl_enabled(),
+                    )
+                    for m in rows:
+                        method._apply_block(
+                            layer,
+                            codes[1 : m + 1],
+                            None,
+                            block_scales[1 : m + 1],
+                            dtype,
+                            None,
+                        )
 
 
 @dataclass(frozen=True)

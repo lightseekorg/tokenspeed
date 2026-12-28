@@ -710,8 +710,10 @@ def _select_pools(
             q_len_per_req=1,
             block_n=plan.block_n,
             emit_positions=True,
+            flashinfer_ties=False,
             out=out,
             lens_out=lens_out,
+            compile_only=False,
         )
     else:
         _dsa_oneblock_topk_indices(
@@ -725,6 +727,7 @@ def _select_pools(
             q_len_per_req=1,
             is_decode=True,
             emit_positions=True,
+            flashinfer_ties=False,
             plan=_oneblock_launch_plan(logits.shape[1], is_decode=True),
             out=out,
             lens_out=lens_out,

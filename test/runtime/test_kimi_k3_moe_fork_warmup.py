@@ -1077,7 +1077,7 @@ def test_non_iris_moe_tail_materializes_a_sharded_residual(monkeypatch, rows):
     moe.comm.up_proj_ag = mock.Mock(side_effect=moe.comm.up_proj_ag)
     moe.comm.up_proj_inject_ar = mock.Mock(side_effect=moe.comm.up_proj_inject_ar)
     # Without the row junction's columns, the shard is gathered after the join.
-    moe.comm.row_columns_ready = False
+    moe.comm.row_columns_ready = lambda num_tokens: False
 
     result = KimiLinearMoE.forward(moe, full, shard, rows, rows, prefix_is_sharded=True)
 
@@ -1112,7 +1112,7 @@ def test_row_junction_residual_is_injected_in_the_shared_branch(monkeypatch):
         fork.events.append("up_proj_inject_ar")
         return result
 
-    moe.comm.row_columns_ready = True
+    moe.comm.row_columns_ready = lambda num_tokens: True
     moe.comm.inject_row_residual = inject_row_residual
     moe.comm.up_proj_inject_ar = up_proj_inject_ar
     monkeypatch.setattr(mod, "all_gather", mock.Mock(side_effect=AssertionError))

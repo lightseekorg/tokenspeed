@@ -112,7 +112,6 @@ from tokenspeed_kernel.ops.gemm import (
 from tokenspeed_kernel.ops.moe import (
     MEGA_GATE_MIN_TOKENS,
     MegaMoEStagingBuffers,
-    deep_gemm,
     mega_gate_warmup_token_counts,
     moe_topk,
 )
@@ -135,6 +134,7 @@ from tokenspeed_kernel.ops.residual import (
 from tokenspeed_kernel.ops.tuning import kernel_warmup
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.selection import KernelPlan, NoKernelFoundError
+from tokenspeed_kernel.workspace import persistent_workspace_region
 from torch import nn
 
 from tokenspeed.runtime.configs.deepseek_v41_config import DeepseekV41Config
@@ -197,7 +197,7 @@ from tokenspeed.runtime.layers.moe.expert import MoELayer
 from tokenspeed.runtime.layers.moe.loader import build_moe_checkpoint_loader
 from tokenspeed.runtime.layers.moe.schema import ExpertCheckpointSchema
 from tokenspeed.runtime.layers.moe.topk import StandardTopKOutput
-from tokenspeed.runtime.layers.moe.utils import get_moe_backend
+from tokenspeed.runtime.layers.moe.utils import get_moe_backend, moe_live_requests
 from tokenspeed.runtime.layers.paged_attention import QueryShardGather
 from tokenspeed.runtime.layers.parameter import ModelWeightParameter
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
@@ -212,6 +212,7 @@ from tokenspeed.runtime.layers.vocab_parallel_embedding import (
 )
 from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
 from tokenspeed.runtime.model_loader.weight_utils import (
+    SAFE_WEIGHTS_INDEX_NAME,
     bind_checkpoint_dir,
     default_weight_loader,
 )
@@ -248,6 +249,7 @@ from tokenspeed.runtime.multimodal.inputs import (
 from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.cuda_stream import StreamFork, graph_branches_overlap
 from tokenspeed.runtime.utils.env import envs, global_server_args_dict
+from tokenspeed.runtime.utils.server_args import spec_rope_positions
 
 logger = logging.getLogger(__name__)
 _ROPE_TABLES = WeakValueDictionary()
@@ -713,7 +715,20 @@ class DeepseekV41RotaryEmbedding(nn.Module):
             smooth = 1 - ramp
             freqs = freqs / factor * (1 - smooth) + freqs * smooth
         self.register_buffer("inv_freq", freqs, persistent=False)
-        self.max_positions = config.max_position_embeddings
+        # The kernels index the table by raw position, so it covers the longer of
+        # the checkpoint's context and --max-model-len, plus the positions
+        # speculative decoding writes past it. The frequencies do not depend on
+        # the table length: the added rows continue the same schedule.
+        args = global_server_args_dict
+        context = max(
+            int(config.max_position_embeddings), int(args["max_model_len"] or 0)
+        )
+        verify_width = (
+            int(args["speculative_num_draft_tokens"])
+            if args["speculative_algorithm"] is not None
+            else 0
+        )
+        self.max_positions = spec_rope_positions(context, verify_width)
         self._table_key = (
             self.dim,
             base,
@@ -5442,7 +5457,17 @@ class DeepseekV41Model(nn.Module):
             self.engram_hash = EngramHashState(
                 self.config, tokenizer, self.embed_tokens.weight.device
             )
-        if self.engram_group is not None:
+        if isinstance(self.engram_group, EngramGroup):
+            # Some loaders fill parameters again after post_load_weights.
+            # Only convert immutable shards once those writes are final.
+            self.engram_group.publish_loaded(
+                mxfp8_tables=(
+                    layer.engram.embed
+                    for layer in self.layers
+                    if layer.engram is not None and layer.engram.uses_mxfp8_rows
+                )
+            )
+        elif self.engram_group is not None:
             self.engram_group.publish_loaded()
 
     def forward(
@@ -6135,10 +6160,11 @@ class DeepseekV41Model(nn.Module):
         return int(ctx.attn_backend.decoder_view().metadata.positions.numel())
 
     def dp_prefill_graph_live_counts(self) -> torch.Tensor | None:
-        """Borrow MegaMoE's live-row counts for full-world EP with local attention.
+        """Borrow the MegaMoE live-row counts for full-world EP with local attention.
 
         For this layout the model constructor already requires dense TP1,
         full-world EP implies MoE TP1, and attention TP1 implies replicated KV.
+        DeepGEMM's and Gluon Petit's MegaMoE both read such a pair.
         """
         if (
             self.mapping.attn.tp_size != 1
@@ -6146,16 +6172,16 @@ class DeepseekV41Model(nn.Module):
             or self.mapping.moe.ep_size != self.mapping.world_size
         ):
             return None
-        if any(
+        live = moe_live_requests(get_moe_backend(), self.embed_tokens.weight.device)
+        if live is None or any(
             not layer.ffn.owns_ep_communication
-            or layer.ffn.experts.plan["apply_kernel_name"]
-            != "deep_gemm_mxfp4_mega_moe_apply"
+            or layer.ffn.experts.plan["apply_kernel_name"] != live.apply_kernel_name
             for layer in self.layers
         ):
             return None
-        # Each stage writes its live token rows into the selected provider's
-        # persistent count pair, also used by ForwardStepRunner for decode.
-        return deep_gemm.mega_moe_live_requests(self.embed_tokens.weight.device)
+        # Each stage writes its live token rows into the backend's persistent
+        # count pair, also used by ForwardStepRunner for decode.
+        return live.pair
 
     def allocate_decoder_state(self, rows: int) -> V41RowState:
         """A zero ``rows``-row state laid out like ``narrowing_forward``'s output.
@@ -6272,12 +6298,15 @@ class _DeepseekV41LogitsProcessor(LogitsProcessor):
         # V4.1 has no logit softcap. Masking this rank's raw head shard covers
         # full-vocab gather, vocab-sharded sampling and distributed argmax alike.
         logits = super()._project_logits(hidden_states, lm_head, embedding_bias)
-        width = logits.shape[-1]
         start = (
             int(lm_head.shard_indices.org_vocab_start_index)
             if isinstance(lm_head, VocabParallelEmbedding)
             else 0
         )
+        return self._mask_logits(logits, start)
+
+    def _mask_logits(self, logits: torch.Tensor, start: int) -> torch.Tensor:
+        width = logits.shape[-1]
         key = (logits.device, width, start)
         if key not in self._blocked_token_indices:
             local_ids = [
@@ -6285,11 +6314,12 @@ class _DeepseekV41LogitsProcessor(LogitsProcessor):
                 for token_id in self._blocked_token_ids
                 if start <= token_id < start + width
             ]
-            self._blocked_token_indices[key] = (
-                torch.tensor(local_ids, dtype=torch.int64, device=logits.device)
-                if local_ids
-                else None
-            )
+            with persistent_workspace_region():
+                self._blocked_token_indices[key] = (
+                    torch.tensor(local_ids, dtype=torch.int64, device=logits.device)
+                    if local_ids
+                    else None
+                )
         indices = self._blocked_token_indices[key]
         if indices is not None:
             if logits.device.type == "npu":
@@ -6396,6 +6426,20 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
     supports_expert_placement = True
     # MegaMoE dispatches rank-local attention rows itself.
     expert_placement_local_rows = True
+
+    @property
+    def rope_positions(self) -> int | None:
+        """Positions every layer's RoPE table covers, which the executor checks
+        the physical context extent against (RopeTableModel); None for an
+        encoder-only model."""
+        return next(
+            (
+                module.max_positions
+                for module in self.modules()
+                if isinstance(module, DeepseekV41RotaryEmbedding)
+            ),
+            None,
+        )
 
     @property
     def routed_experts_weights_of_layer(self):
@@ -6999,8 +7043,6 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         checkpoint_dir = self._checkpoint_dir
         if checkpoint_dir is None:
             return
-        from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
-
         from tokenspeed.runtime.model_loader.weight_utils import open_safetensors_slice
 
         index_path = os.path.join(checkpoint_dir, SAFE_WEIGHTS_INDEX_NAME)

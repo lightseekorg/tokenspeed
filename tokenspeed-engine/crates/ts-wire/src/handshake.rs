@@ -51,6 +51,40 @@ pub const STATUS_HELLO: &str = "HELLO";
 pub const STATUS_READY: &str = "READY";
 
 wire_struct! {
+    /// An INIT requesting admission for one encoder. Ordinary INIT maps
+    /// contain the same addresses and omit the capability request.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct EncoderInit: map {
+        /// Where to connect.
+        pub addresses: HandshakeAddresses,
+        /// Request tracked submissions and release receipts.
+        pub encode_input_window_v1: bool = false,
+    }
+}
+
+wire_struct! {
+    /// Only returned to a frontend requesting encoder admission.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct EncoderReady: map {
+        /// `READY`, like the ordinary handshake status.
+        pub status: String,
+        /// Absent on an engine that did not confirm the protocol.
+        pub encode_input_window_v1: Option<EncoderCapacity> = None,
+    }
+}
+
+wire_struct! {
+    /// Pending inputs a single encoder can hold across all TP ranks.
+    #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+    pub struct EncoderCapacity: map {
+        /// Media items.
+        pub items: u64,
+        /// Request frames and any shared tensor storage.
+        pub bytes: u64,
+    }
+}
+
+wire_struct! {
     /// Engine to frontend handshake status (HELLO or READY).
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct ReadyMessage: map + Default {

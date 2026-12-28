@@ -415,7 +415,9 @@ def _qcp_main(rank: int, rendezvous: str) -> None:
     assert moe.gather_residual(mine, ctx) is mine
     assert moe.post_attn_comm(mine, mine, ctx) == (mine, mine)
     assert dense.post_final_norm_comm(mine, mine, ctx) == (mine, mine)
-    assert not moe.use_all_reduce_norm_fusion(is_moe=True) and not moe.should_fuse(4)
+    assert not moe.use_all_reduce_norm_fusion(is_moe=True) and not moe.should_fuse(
+        4, ctx=None
+    )
 
     # MoE: gather the shards to every rank of the EP group (rank by rank,
     # the shard's gather order), apply this rank's "experts" (a per-rank

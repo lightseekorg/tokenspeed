@@ -22,20 +22,19 @@
 
 from __future__ import annotations
 
-import socket
 from datetime import timedelta
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from utils import is_cdna4
+from utils import file_rendezvous, is_cdna4
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
 import muse_spark_standins as standins  # noqa: E402
-from monokernel_testing import fill, payloads, words  # noqa: E402
+from monokernel_testing import fill, payloads, words, zs_words  # noqa: E402
 from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
     IrisGroup,
     get_or_create_context,
@@ -45,9 +44,11 @@ from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (  # noqa: E402
     attn_tail,
+    moe_tail,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
     Plan,
+    Stage,
     launch_tag,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (  # noqa: E402
@@ -69,6 +70,7 @@ def tail_kernel(
     alpha,
     beta,
     pre_gain,
+    ffn_alpha,
     PLAN: gl.constexpr,
     RANK: gl.constexpr,
 ):
@@ -79,20 +81,48 @@ def tail_kernel(
         attn_tail.oproj_stage(mb, task, w, RANK, "oproj")
     task, active = schedule.stage_task(PLAN, "tail1")
     if active:
-        attn_tail.tail_stages(mb, task, h, alpha, beta, pre_gain, RANK)
+        attn_tail.tail_stages(mb, task, h, alpha, beta, pre_gain, ffn_alpha, RANK)
 
 
-def _plan(rows: int) -> Plan:
+_REGIONS = (("z", Q // 2),) + attn_tail.regions()
+# The MoE tail's ffz too, a fixed peer region past the rows of the widest
+# launch: tail2 puts alpha2 h' into it. A row holds two copies of each peer
+# region, so the row's pairs come from a plan with _plan's peers.
+_FFZ = tuple(f for f in moe_tail.fixed() if f[0] == "ffz")
+_FIXED_BASE = (
+    int(attn_tail.FFZ_ROWS)
+    * Plan(
+        grid=256,
+        stages=(),
+        regions=_REGIONS,
+        rows=1,
+        chain=1,
+        world=WORLD,
+        peers=attn_tail.PEERS,
+    ).row_pairs
+)
+
+
+def _plan(rows: int, present) -> Plan:
+    """oproj, tail1 and tail2 of ``rows`` rows; ``present``: None, or the
+    two ranks that run (the others are the plan's stand-ins). ffz's readers,
+    the out tasks (moe_tail), do not run here: a stage of one task that the
+    kernel does not run names them, for the plan's check that a fixed region
+    has a reader. So the words stay as tail2 stored them."""
     return Plan(
         grid=256,
-        stages=attn_tail.stages({"oproj": 0, "tail": 128}, rows),
-        regions=(("z", Q // 2),) + attn_tail.regions(),
+        stages=attn_tail.stages({"oproj": 0, "tail": 128}, rows)
+        + (Stage("out", 1, 0, reads=("ffz",), clears=("ffz",)),),
+        regions=_REGIONS,
         rows=rows,
         chain=rows,
         external=("z",),
         world=WORLD,
-        peers=attn_tail.PEERS,
+        peers=attn_tail.PEERS + ("ffz",),
         flags=attn_tail.FLAGS,
+        fixed=_FFZ,
+        fixed_base=_FIXED_BASE,
+        standins=() if present is None else standins.absent_ranks(present),
     )
 
 
@@ -121,6 +151,27 @@ def _shared_inputs(launch: int, rows: int, present):
     return h, alpha, beta, pre_gain
 
 
+def _ffn_alpha(launch: int) -> torch.Tensor:
+    """The FFN residual gate's ``alpha2`` (all 8192 columns)."""
+    g = torch.Generator().manual_seed(9500 + launch)
+    return torch.rand(HIDDEN, generator=g) + 0.5
+
+
+def _ffz_row(scratch, plan, row: int) -> torch.Tensor:
+    """Row ``row`` of ``ffz`` as stored: zero-sentinel words, p's pairs then
+    ``alpha2 h'`` from ``attn_tail.FFZ_AH_AT``."""
+    n = int(attn_tail.FFZ_ROW_WORDS)
+    return zs_words(scratch, plan, "ffz", n, row * n).cpu()
+
+
+def _alpha_h(scratch, plan, row: int) -> torch.Tensor:
+    """The FP32 ``alpha2 h'`` block of row ``row`` of ``ffz``, all 8192
+    columns, from its zero-sentinel words, every one of which is set."""
+    got = _ffz_row(scratch, plan, row)[int(attn_tail.FFZ_AH_AT) :]
+    assert torch.all(got != 0), int((got == 0).sum())
+    return (~got).view(torch.float32)
+
+
 def _reference_b(launch: int, rows: int, present):
     """The reduced, BF16-rounded ``o_proj`` output ``b``, and the sum of the
     ranks' partials' magnitudes, both ``[rows, 8192]``."""
@@ -144,6 +195,54 @@ def _rank_order_sum(red: torch.Tensor) -> torch.Tensor:
     return total.to(torch.bfloat16).float()
 
 
+def _fma32(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+    """FP32 ``fma(a, b, c)`` of FP32 tensors: ``a b + c``, rounded once.
+    ``a b`` is exact in FP64, and a TwoSum gives ``a b + c = s + e`` exactly.
+    Where ``s`` is halfway between two FP32 values, ``e`` sets the side."""
+    p, c = a.double() * b.double(), c.double()
+    s = p + c
+    v = s - p
+    e = (p - (s - v)) + (c - v)
+    r = s.float()
+    d = s - r.double()
+    other = torch.nextafter(r, torch.where(d > 0, torch.inf, -torch.inf).float())
+    half = (d != 0) & ((r.double() + other.double()) * 0.5 == s)
+    return torch.where(half & (e != 0) & ((e > 0) == (d > 0)), other, r)
+
+
+def _wave_sum(x: torch.Tensor) -> torch.Tensor:
+    """``gl.sum`` over a wave of 64 lanes (one value a lane, ``x [..., 64]``)
+    in the order of the gfx950 DPP reduction: in each row of 16 lanes, the
+    lanes 8 apart, then 4, 2 and 1 apart (row_shr); then rows 0 + 1 and
+    2 + 3 (row_bcast:15), and the two sums (row_bcast:31). FP32 addition
+    commutes, so only this tree sets the bits."""
+    x = x.unflatten(-1, (4, 16))
+    for n in (8, 4, 2, 1):
+        x = x[..., :n] + x[..., n : 2 * n]
+    r = x[..., 0]
+    return (r[..., 0] + r[..., 1]) + (r[..., 2] + r[..., 3])
+
+
+def _tail1_sums(b, h, alpha, beta) -> torch.Tensor:
+    """tail1's four FP32 sums of each task of 128 columns, ``[rows, 64, 4]``
+    (task ``8 r + t`` is task ``t`` of rank ``r``), from ``b``, ``h``
+    ``[rows, 8192]`` and ``alpha``, ``beta`` ``[8192]``. A lane holds one
+    pair of columns and forms each sum with tail1's explicit fma."""
+    lo, hi = b[:, 0::2], b[:, 1::2]
+    bb_lo, bb_hi = beta[0::2] * lo, beta[1::2] * hi
+    ah_lo, ah_hi = alpha[0::2] * h[:, 0::2], alpha[1::2] * h[:, 1::2]
+    lanes = torch.stack(
+        [
+            _fma32(lo, lo, hi * hi),
+            _fma32(bb_lo, bb_lo, bb_hi * bb_hi),
+            _fma32(ah_hi, bb_hi, ah_lo * bb_lo),
+            _fma32(ah_lo, ah_lo, ah_hi * ah_hi),
+        ],
+        dim=-1,
+    )
+    return _wave_sum(lanes.unflatten(1, (HIDDEN // 128, 64)).transpose(-1, -2))
+
+
 def _reference_tail(launch: int, b: torch.Tensor, present):
     """``(h', u)`` of ``b [rows, 8192]`` in FP64, and the size of each one's
     terms: ``|beta * b'| + |alpha * h|`` for h' (where the two cancel, FP32
@@ -160,7 +259,7 @@ def _reference_tail(launch: int, b: torch.Tensor, present):
     return hp, hp * inv_hp * pre_gain, hp_size, hp_size * inv_hp * pre_gain.abs()
 
 
-def _worker(me: int, port: int, rows: int, present) -> None:
+def _worker(me: int, init_method: str, rows: int, present) -> None:
     """``present``: None for the whole TP8 group, one process a rank; or the
     two rank programs that run (process ``me`` runs ``present[me]``) in a
     zero-shard model whose other ranks' puts (exactly zero) the host
@@ -168,7 +267,7 @@ def _worker(me: int, port: int, rows: int, present) -> None:
     torch.cuda.set_device(me)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=me,
         world_size=WORLD if present is None else len(present),
         timeout=timedelta(seconds=300),
@@ -177,7 +276,7 @@ def _worker(me: int, port: int, rows: int, present) -> None:
         device = torch.device(f"cuda:{me}")
         ctx = get_or_create_context(heap_size=256 << 20)
         group = IrisGroup(ctx, dist.group.WORLD, me, device)
-        plan = _plan(rows)
+        plan = _plan(rows, present)
         scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
         if present is None:
             rank, model, bases = me, ALL, group.bases
@@ -193,6 +292,10 @@ def _worker(me: int, port: int, rows: int, present) -> None:
             step = 7 + k
             z, w = _rank_inputs(rank, k, rows, model)
             h, alpha, beta, pre_gain = _shared_inputs(k, rows, model)
+            ffn_alpha = _ffn_alpha(k)
+            # The out tasks of the last launch zeroed their ffz words.
+            ffz = 2 * plan.offset("ffz")
+            scratch.view(torch.int32)[ffz : ffz + 2 * _FFZ[0][1]] = 0
             if present is not None:
                 standins.standin_fill(
                     scratch,
@@ -222,6 +325,7 @@ def _worker(me: int, port: int, rows: int, present) -> None:
                 alpha[own].to(device),
                 beta[own].to(device),
                 pre_gain[own].to(device),
+                ffn_alpha[own].to(device),
                 plan.key,
                 rank,
                 num_warps=8,
@@ -264,6 +368,17 @@ def _worker(me: int, port: int, rows: int, present) -> None:
             for r, part in zip(ALL if present is None else present, parts):
                 whole_b[:, r * OWNED : (r + 1) * OWNED] = part
             want_hp, want_u, hp_size, u_size = _reference_tail(k, whole_b, model)
+            # Every rank holds tail1's sums of every rank's tasks in ss1, bit
+            # for bit those of the explicit fma and the wave's order.
+            sums = int(attn_tail.TAIL_TASKS) * int(attn_tail.SUMS)
+            want_ss1 = _tail1_sums(whole_b, h, alpha, beta).view(torch.int32)
+            for row in range(rows):
+                got = payloads(
+                    scratch, plan, "ss1", WORLD * sums, tag, row=row, copy=step & 1
+                ).cpu()
+                for r in ALL if present is None else present:
+                    at = slice(r * sums, (r + 1) * sums)
+                    assert torch.equal(got[at], want_ss1[row].flatten()[at]), (row, r)
             for row in range(rows):
                 hp = payloads(scratch, plan, "hp", OWNED, tag, row=row)
                 err = (hp.view(torch.float32).cpu().double() - want_hp[row, own]).abs()
@@ -288,23 +403,45 @@ def _worker(me: int, port: int, rows: int, present) -> None:
                     # The absent ranks' columns of the MoE input stay zero.
                     absent = standins.absent_columns(HIDDEN, OWNED, present)
                     assert not xin.view(torch.bfloat16).cpu()[absent].float().any()
+            # Every rank holds alpha2 h' of every rank's owned columns in its
+            # ffz: the FP32 product of that rank's h', bit for bit (an absent
+            # rank's h' is zero). tail2 writes no p word: those of the
+            # present ranks' columns stay zero.
+            mine = torch.stack(
+                [
+                    payloads(scratch, plan, "hp", OWNED, tag, row=row)
+                    .cpu()
+                    .view(torch.float32)
+                    for row in range(rows)
+                ]
+            )
+            parts = [torch.empty_like(mine) for _ in range(dist.get_world_size())]
+            dist.all_gather(parts, mine)
+            whole_hp = torch.zeros(rows, HIDDEN)
+            for r, part in zip(ALL if present is None else present, parts):
+                whole_hp[:, r * OWNED : (r + 1) * OWNED] = part
+            want = (ffn_alpha * whole_hp).view(torch.int32)
+            for row in range(rows):
+                got = _alpha_h(scratch, plan, row).view(torch.int32)
+                assert torch.equal(got, want[row]), row
+                p = _ffz_row(scratch, plan, row)[: int(attn_tail.FFZ_AH_AT)]
+                for r in ALL if present is None else present:
+                    assert not p[r * OWNED // 2 : (r + 1) * OWNED // 2].any(), (row, r)
             dist.barrier()
     finally:
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("rows", [1, 8])
+@pytest.mark.parametrize("rows", [1, 8, 16])
 def test_attention_tail_reduces_scatters_and_normalizes_across_ranks(rows: int):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_worker, args=(port, rows, None), nprocs=WORLD, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(_worker, args=(init_method, rows, None), nprocs=WORLD, join=True)
 
 
 @pytest.mark.parametrize("present", standins.PAIRS, ids=standins.PAIR_IDS)
-@pytest.mark.parametrize("rows", [1, 8])
+@pytest.mark.parametrize("rows", [1, 8, 16])
 def test_attention_tail_reduces_scatters_and_normalizes_on_two_gpus(rows: int, present):
     """As :func:`test_attention_tail_reduces_scatters_and_normalizes_across_ranks`
     with the production rank programs ``present`` on two GPUs, in a
@@ -314,7 +451,5 @@ def test_attention_tail_reduces_scatters_and_normalizes_on_two_gpus(rows: int, p
     check the rank order of an eight-rank sum (see muse_spark_standins)."""
     if torch.cuda.device_count() < 2:
         pytest.skip("requires 2 GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_worker, args=(port, rows, present), nprocs=2, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(_worker, args=(init_method, rows, present), nprocs=2, join=True)

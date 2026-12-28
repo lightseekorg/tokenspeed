@@ -477,6 +477,44 @@ def test_uneven_rows_split_by_ceiling_and_gather_through_the_row_junction():
     torch.testing.assert_close(gathered[1][0], full[1792:])
 
 
+@pytest.mark.parametrize("capturing", (False, True))
+def test_stream_keeps_owned_junction_widths_in_captured_decode(capturing):
+    attn = SimpleNamespace(dp_size=1, tp_size=8, tp_rank=4, tp_group=("tp",))
+    moe = SimpleNamespace(tp_size=8, ep_size=1, tp_ep_group=("tp",))
+    model = SimpleNamespace(
+        mapping=SimpleNamespace(pp_size=1, attn=attn, moe=moe), norm=object()
+    )
+
+    def stream(rows):
+        hidden = torch.empty((rows, _HIDDEN), device="meta")
+        with (
+            mock.patch.object(
+                kimi_k3_comm,
+                "current_platform",
+                return_value=SimpleNamespace(is_cdna4=False),
+            ),
+            mock.patch.object(
+                kimi_k3_comm.K3AttnComm,
+                "row_junction",
+                SimpleNamespace(max_rows=8192),
+            ),
+            mock.patch.object(
+                kimi_k3_comm.K3AttnComm,
+                "attnres_junction",
+                SimpleNamespace(max_rows=1024),
+            ),
+            mock.patch.object(kimi_k3, "get_is_capture_mode", return_value=capturing),
+        ):
+            return kimi_k3.KimiLinearModel._sharded_residual_stream(model, hidden)
+
+    assert stream(511) is None
+    for rows in (512, 1024):
+        accepted = stream(rows)
+        assert (accepted.rows, accepted.local_rows) == (rows, rows // 8)
+    # Past the owned-row widths only an eager prefill takes the row junction.
+    assert (stream(1025) is None) is capturing
+
+
 @pytest.mark.parametrize("cdna4", (True, False))
 def test_stream_is_limited_to_tp8_prefill_rows(cdna4):
     group = ("tp",)

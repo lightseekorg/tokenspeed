@@ -25,7 +25,10 @@ all-reduce followed by ``attn_res_fwd_packed`` does: with and without a delta,
 for 1 to 12 sources, on both sides of the payload threshold, the resident-grid
 size and the mailbox capacity, eagerly and in replayed graphs that alternate
 the parities. Before a block-write layer the sum lands in its snapshot slot, as
-the BT all-reduce and the snapshot copy leave it. Run with 8 ranks, for example ``torchrun --nproc-per-node=8`` or
+the BT all-reduce and the snapshot copy leave it. The owned-row variant must
+leave each rank its rows of the same residual, the same mix but for the sign of
+zero, and its column block of the residual, and its gather every rank's rows;
+captured graphs of both variants at decode widths replay in any order. Run with 8 ranks, for example ``torchrun --nproc-per-node=8`` or
 one srun task per GPU with WORLD_SIZE, RANK, LOCAL_RANK, MASTER_ADDR and
 MASTER_PORT set.
 """
@@ -64,6 +67,11 @@ ROWS = sorted(
     {THRESHOLD_ROWS, SMS, SMS + 1, 2 * SMS, 2 * SMS + 1, CAPACITY}
     & set(range(CAPACITY + 1))
 )
+
+# Uneven and empty shares, the resident grids and capacity.
+OWNED_ROWS = sorted({1, 7, 9, THRESHOLD_ROWS, SMS + 1, 2 * SMS + 1, CAPACITY})
+# Decode buckets on both sides of the owned-row threshold.
+BUCKETS = (448, 512, 1024, 2048)
 
 pytestmark = pytest.mark.skipif(
     int(os.environ.get("WORLD_SIZE", "1")) != 8, reason="requires eight ranks"
@@ -112,6 +120,11 @@ def junction(group):
     return AttnResJunction(group, CAPACITY, H)
 
 
+@pytest.fixture(scope="module")
+def wide_junction(group):
+    return AttnResJunction(group, max(BUCKETS), H)
+
+
 def _inputs(rows, sources, seed):
     device = torch.device("cuda", torch.cuda.current_device())
     gen = torch.Generator(device=device).manual_seed(seed)
@@ -157,6 +170,21 @@ def _agree(ok, what):
 
 def _same_bits(a, b):
     return torch.equal(a.view(torch.int16), b.view(torch.int16))
+
+
+def _positive_zero(t):
+    """``t`` with -0.0 as +0.0, as the owned-row Lamport rows carry it."""
+    return torch.where(t == 0, torch.zeros_like(t), t)
+
+
+def _owned(t, rows):
+    first, count = AttnResJunction.owned_rows(rows, dist.get_rank())
+    return t[first : first + count]
+
+
+def _block(t):
+    width = H // 8
+    return t[:, dist.get_rank() * width : (dist.get_rank() + 1) * width]
 
 
 @pytest.mark.parametrize("rows", ROWS)
@@ -261,3 +289,145 @@ def test_junction_writes_the_block_snapshot(workspace, junction, rows, sources):
         what = f"{rows} rows, {sources} sources, parity {parity}"
         _agree(_same_bits(written, expected), f"snapshots at {what}")
         _agree(_same_bits(out, mixed), f"mix at {what}")
+
+
+@pytest.mark.parametrize("rows", OWNED_ROWS)
+@pytest.mark.parametrize("sources", [1, 2, 9, 12])
+@pytest.mark.parametrize("has_delta", [True, False])
+def test_owned_junction_keeps_the_token_junction_bits(
+    junction, rows, sources, has_delta
+):
+    blocks, prefix, weights, partial = _inputs(rows, sources, 30 * rows + sources)
+    # The token junction sums alike at any width, below BT's payload threshold too.
+    residual = prefix.clone() if has_delta else torch.empty_like(prefix)
+    mixed = junction(
+        partial, 0, residual, has_delta, blocks, sources - 1, *weights, EPS
+    )
+    for parity in (1, 0):
+        layer = (
+            _owned(prefix, rows).clone()
+            if has_delta
+            else torch.empty_like(_owned(prefix, rows))
+        )
+        out = junction.mix_owned(
+            partial, parity, layer, has_delta, blocks, sources - 1, *weights, EPS, True
+        )
+        torch.cuda.synchronize()
+        what = f"{rows} rows, {sources} sources, delta {has_delta}, parity {parity}"
+        _agree(_same_bits(layer, _owned(residual, rows)), f"residual at {what}")
+        _agree(_same_bits(out, _positive_zero(mixed)), f"mix at {what}")
+        _agree(
+            _same_bits(junction.columns[:rows], _positive_zero(_block(residual))),
+            f"columns at {what}",
+        )
+
+
+@pytest.mark.parametrize("rows", [THRESHOLD_ROWS, 2 * SMS + 1, CAPACITY])
+@pytest.mark.parametrize("sources", [1, 9])
+def test_owned_junction_writes_the_block_snapshot_rows(junction, rows, sources):
+    blocks, _, weights, partial = _inputs(rows, sources, 40 * rows + sources)
+    valid = sources - 1
+    unused = torch.randn((2, rows, H), device=blocks.device).to(torch.bfloat16)
+    storage = torch.cat((blocks, unused))
+    token = storage.clone()
+    mixed = junction(
+        partial, 0, token[valid], False, token[:valid], valid, *weights, EPS
+    )
+    # Only this rank's rows of the slot take the sum.
+    expected = storage.clone()
+    _owned(expected[valid], rows).copy_(_owned(token[valid], rows))
+    written = storage.clone()
+    out = junction.mix_owned(
+        partial,
+        1,
+        _owned(written[valid], rows),
+        False,
+        written[:valid],
+        valid,
+        *weights,
+        EPS,
+        False,
+    )
+    torch.cuda.synchronize()
+    _agree(_same_bits(written, expected), f"snapshots at {rows} rows")
+    _agree(_same_bits(out, _positive_zero(mixed)), f"mix at {rows} rows")
+
+
+@pytest.mark.parametrize("rows", [1, 9, 2 * SMS + 1, max(BUCKETS)])
+def test_owned_gather_collects_every_rank_rows(wide_junction, rows):
+    full = torch.randn(
+        (rows, H), generator=torch.Generator("cuda").manual_seed(rows), device="cuda"
+    ).to(torch.bfloat16)
+    full[0, :8] = -0.0
+    for parity in (0, 1, 0):
+        gathered = wide_junction.gather_owned(_owned(full, rows).clone(), rows, parity)
+        torch.cuda.synchronize()
+        _agree(
+            _same_bits(gathered, _positive_zero(full)),
+            f"gather of {rows} rows, parity {parity}",
+        )
+
+
+def test_captured_decode_buckets_switch_between_the_junctions(wide_junction):
+    """Graphs of the token junction below the owned-row threshold and of the owned-row one above it
+    replay in any order on the same mailboxes, as decode buckets switch."""
+    sources = 9
+    graphs, checks = {}, {}
+    stream = torch.cuda.Stream()
+    for rows in BUCKETS:
+        blocks, prefix, weights, partial = _inputs(rows, sources, 50 * rows)
+        token_residual = prefix.clone()
+        token_attn = wide_junction(
+            partial, 0, token_residual, True, blocks, sources - 1, *weights, EPS
+        )
+        token_columns = _block(token_residual).clone()
+        token_moe = wide_junction(
+            partial, 1, token_residual, False, blocks, sources - 1, *weights, EPS
+        )
+        torch.cuda.synchronize()
+        owned = rows >= 512
+        layer = (_owned(prefix, rows) if owned else prefix).clone()
+        if owned:
+            # Eager launches first, so capture finds the launch configuration cached.
+            scratch = layer.clone()
+            wide_junction.mix_owned(
+                partial, 0, scratch, True, blocks, sources - 1, *weights, EPS, True
+            )
+            wide_junction.gather_owned(scratch, rows, 1)
+            torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
+            if owned:
+                # Both launches write the junction's ``mixed`` rows.
+                attn = wide_junction.mix_owned(
+                    partial, 0, layer, True, blocks, sources - 1, *weights, EPS, True
+                ).clone()
+                columns = wide_junction.columns[:rows].clone()
+                moe = wide_junction.mix_owned(
+                    partial, 1, layer, False, blocks, sources - 1, *weights, EPS, False
+                )
+                tap = wide_junction.gather_owned(layer, rows, 0)
+            else:
+                attn = wide_junction(
+                    partial, 0, layer, True, blocks, sources - 1, *weights, EPS
+                )
+                columns = _block(layer).clone()
+                moe = wide_junction(
+                    partial, 1, layer, False, blocks, sources - 1, *weights, EPS
+                )
+                tap = layer.clone()
+        # The graph keeps raw addresses only, so its inputs stay alive with it.
+        graphs[rows] = (graph, layer, prefix, owned, (blocks, weights, partial))
+        checks[rows] = (
+            (attn, _positive_zero(token_attn) if owned else token_attn),
+            (columns, _positive_zero(token_columns) if owned else token_columns),
+            (moe, _positive_zero(token_moe) if owned else token_moe),
+            (tap, _positive_zero(token_residual) if owned else token_residual),
+        )
+    for rows in (512, 448, 2048, 512, 1024, 448, 2048, 1024):
+        graph, layer, prefix, owned, _ = graphs[rows]
+        layer.copy_(_owned(prefix, rows) if owned else prefix)
+        graph.replay()
+        torch.cuda.synchronize()
+        for k, (got, want) in enumerate(checks[rows]):
+            _agree(_same_bits(got, want), f"output {k} of the {rows}-row bucket")

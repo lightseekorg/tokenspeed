@@ -26,8 +26,9 @@
 Kimi K25 Model Configuration.
 """
 
-from transformers import DeepseekV3Config
 from transformers.configuration_utils import PretrainedConfig
+
+from tokenspeed.runtime.configs.deepseek_v3_config import DeepseekV3Config
 
 
 class KimiK25VisionConfig(PretrainedConfig):

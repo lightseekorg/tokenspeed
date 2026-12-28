@@ -46,6 +46,28 @@ use crate::{net::ascii, status::TransferPoll, wire::WireError};
 /// The room a registration names in place of an item's.
 const REGISTER_ROOM: &[u8] = b"None";
 
+/// Abandon an item for which prefill never published a destination.
+/// The room identifies the attempt, the sender id scopes it to one process.
+const DROP_PENDING: &[u8] = b"DropPendingEmbedding";
+
+fn drop_pending_frames(sender_id: &Bytes, room: u64) -> Vec<Bytes> {
+    vec![
+        Bytes::from_static(DROP_PENDING),
+        sender_id.clone(),
+        ascii(room),
+    ]
+}
+
+fn pending_drop(frames: &[Bytes]) -> Option<(&[u8], u64)> {
+    let [op, sender, room] = frames else {
+        return None;
+    };
+    if op.as_ref() != DROP_PENDING {
+        return None;
+    }
+    Some((sender, crate::net::parse_uint(room, u64::MAX)?))
+}
+
 /// A balanced contiguous row shard of `span` rows over `size` ranks: this
 /// rank's `(row_start, row_count)` (`shard_rows`). The first `span % size`
 /// ranks get one extra row; the shards tile `[0, span)` in rank order. Both

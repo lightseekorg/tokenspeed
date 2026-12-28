@@ -87,3 +87,73 @@ def mask_padded_routes(
         enable_pdl,
         **({"launch_pdl": True} if enable_pdl else {}),
     )
+
+
+@triton.jit(do_not_specialize=["num_tokens", "stride_row"])
+def _zero_padded_moe_rows_kernel(
+    out,
+    live_requests,
+    num_tokens,
+    stride_row,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    live = num_tokens.to(tl.int64) * tl.load(live_requests).to(tl.int64)
+    live //= tl.load(live_requests + 1)
+    if row >= live:
+        cols = tl.arange(0, BLOCK)
+        for start in tl.static_range(0, WIDTH, BLOCK):
+            tl.store(
+                out + row * stride_row + start + cols,
+                tl.zeros([BLOCK], out.dtype.element_ty),
+                start + cols < WIDTH,
+            )
+
+
+def zero_padded_rows(
+    out: torch.Tensor, num_tokens: int, live_requests: torch.Tensor
+) -> None:
+    """Zero rows ``num_tokens * live_requests[0] // live_requests[1]`` and on.
+
+    The pair is read when the kernel runs, so a captured graph zeroes each
+    replay's own filler rows; (1, 1) zeroes none. One program a row; live rows
+    return at once.
+
+    Args:
+        out: Row-strided ``[num_tokens, width]`` tensor with contiguous columns
+            whose rows past the live count a kernel left unwritten (Gluon
+            Petit's Combine writes only the live rows of a padded graph
+            replay).
+        num_tokens: The number of rows of ``out``.
+        live_requests: The device's int32 ``(live, padded)`` request pair.
+
+    Raises:
+        ValueError: ``out`` is not a CUDA ``[num_tokens, width]`` tensor with
+            contiguous columns, or ``live_requests`` is not a contiguous int32
+            pair on ``out``'s device.
+    """
+    if (
+        out.ndim != 2
+        or not out.is_cuda
+        or out.stride(1) != 1
+        or out.shape[0] != num_tokens
+    ):
+        raise ValueError("expected a CUDA [num_tokens, width] row-strided tensor")
+    if (
+        live_requests.shape != (2,)
+        or live_requests.dtype != torch.int32
+        or live_requests.device != out.device
+        or not live_requests.is_contiguous()
+    ):
+        raise ValueError("live_requests must be an int32 (live, padded) device pair")
+    if out.numel() == 0:
+        return
+    _zero_padded_moe_rows_kernel[(num_tokens,)](
+        out,
+        live_requests,
+        num_tokens,
+        out.stride(0),
+        out.shape[1],
+        1024,
+    )

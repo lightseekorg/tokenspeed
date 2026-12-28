@@ -250,6 +250,7 @@ def _launch_pull_twoshot(
     *,
     arch: IrisArchPolicy,
     exit_barrier: bool,
+    rank_ordered: bool,
     hc_post: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
     elements_per_word = _PACKED_WORD_BYTES // inputs.element_size()
@@ -281,6 +282,7 @@ def _launch_pull_twoshot(
         ELEMENT_DTYPE=_PRODUCER_DIRECT_GL_DTYPES[inputs.dtype],
         ELEMENTS_PER_WORD=elements_per_word,
         EXIT_BARRIER=exit_barrier,
+        RANK_ORDERED=rank_ordered,
         PEER_PAYLOAD_LOAD_CACHE=arch.peer_payload_load,
         PEER_SIGNAL_STORE_CACHE=arch.peer_signal_store,
         **_hc_post_args(hc_post, elements_per_word),
@@ -305,7 +307,12 @@ def _hc_post_args(
 
 
 class StagedPullTwoShot:
-    """Own stable staging, partition scratch, and completion epochs."""
+    """Own stable staging, partition scratch, and completion epochs.
+
+    Each rank must use the same tensor shape and collective order.
+    Use the same stream for the staging copy and reduction on each rank.
+    Keep calls that share this state in stream order.
+    """
 
     @staticmethod
     def supported(world_size: int, dtype: torch.dtype) -> bool:
@@ -339,7 +346,17 @@ class StagedPullTwoShot:
             self.peers.world_size, numel, self.input.dtype
         )
 
-    def run(self, tensor: torch.Tensor, out: torch.Tensor) -> None:
+    def reduce_rank_ordered(self, tensor: torch.Tensor) -> torch.Tensor:
+        """Reduce BF16 into local storage with the row-owned kernel's sum order."""
+        if tensor.dtype != torch.bfloat16 or not self.can_run(tensor.numel()):
+            raise ValueError("Invalid BF16 payload for the staged Iris two-shot")
+        out = torch.empty_like(tensor, memory_format=torch.contiguous_format)
+        self.run(tensor.contiguous(), out, rank_ordered=True)
+        return out
+
+    def run(
+        self, tensor: torch.Tensor, out: torch.Tensor, *, rank_ordered: bool
+    ) -> None:
         self.input[: tensor.numel()].copy_(tensor.view(-1))
         # Packed stores require an aligned destination; ranks keep the same
         # collective when a caller supplies an element-aligned tensor view.
@@ -355,6 +372,7 @@ class StagedPullTwoShot:
             aligned_output,
             arch=self._arch,
             exit_barrier=True,
+            rank_ordered=rank_ordered,
         )
         if aligned_output is not out:
             out.copy_(aligned_output)
@@ -420,6 +438,7 @@ class ProducerPull:
                 out,
                 arch=self._arch,
                 exit_barrier=False,
+                rank_ordered=False,
                 hc_post=hc_post,
             )
             return
@@ -1559,7 +1578,37 @@ def iris_pull_oneshot(
     )
 
 
-@gluon.jit(do_not_specialize=["NUM_PROGRAMS", "NUM_TILES"])
+@gluon.jit
+def _sanitize_lamport_bf16x4(word):
+    low = _iris_sanitize_lamport_bf16x2(word.to(gl.uint32)).to(gl.uint64)
+    high = _iris_sanitize_lamport_bf16x2((word >> 32).to(gl.uint32)).to(gl.uint64)
+    return low | (high << 32)
+
+
+@gluon.jit
+def _rank_ordered_bf16_sum(
+    packed, layout: gl.constexpr, RANKS: gl.constexpr, WORDS: gl.constexpr
+):
+    # Every thread holds all ranks of its words. Gather each rank in order.
+    for rank in gl.static_range(RANKS):
+        index = gl.full((1, WORDS), rank, gl.int32, layout)
+        word = gl.sum(gl.gather(packed, index, axis=0), axis=0)
+        term = _unpack_16bitx4(_sanitize_lamport_bf16x4(word), gl.bfloat16)
+        if rank == 0:
+            sums = term
+        else:
+            sums = (
+                sums[0] + term[0],
+                sums[1] + term[1],
+                sums[2] + term[2],
+                sums[3] + term[3],
+            )
+    return _sanitize_lamport_bf16x4(
+        _pack_16bitx4(sums[0], sums[1], sums[2], sums[3], gl.bfloat16)
+    )
+
+
+@gluon.jit(do_not_specialize=["PARTITION_WORDS", "NUM_PROGRAMS", "NUM_TILES"])
 def iris_pull_twoshot(
     input_sym_ptr,
     scratch_sym_ptr,
@@ -1586,6 +1635,7 @@ def iris_pull_twoshot(
     ELEMENT_DTYPE: gl.constexpr,
     ELEMENTS_PER_WORD: gl.constexpr,
     EXIT_BARRIER: gl.constexpr,
+    RANK_ORDERED: gl.constexpr,
     PEER_PAYLOAD_LOAD_CACHE: gl.constexpr,
     PEER_SIGNAL_STORE_CACHE: gl.constexpr,
     residual=None,
@@ -1682,16 +1732,17 @@ def iris_pull_twoshot(
         [WORLD_SIZE, BLOCK_WORDS],
         shared_layout,
     )
-    rank_start = RANK * PARTITION_WORDS
+    rank_start = PARTITION_WORDS.to(gl.int64) * RANK
 
     # Reduce only this rank's partition of the full input into symmetric scratch.
     tile_id = block_id
     while tile_id < NUM_TILES:
-        partition_offset = tile_id * BLOCK_WORDS + words
+        tile_start = tile_id.to(gl.int64) * BLOCK_WORDS
+        partition_offset = tile_start + words
         input_offset = rank_start + partition_offset
         mask = partition_offset < PARTITION_WORDS
         values = gl.load(
-            peer_inputs + gl.expand_dims(input_offset.to(gl.int32), 0),
+            peer_inputs + gl.expand_dims(input_offset, 0),
             mask=gl.expand_dims(mask, 0),
             other=0,
             cache_modifier=PEER_PAYLOAD_LOAD_CACHE,
@@ -1699,22 +1750,28 @@ def iris_pull_twoshot(
         peer_values.store(values)
 
         packed = peer_values.load(reduce_layout)
-        value_0, value_1, value_2, value_3 = _unpack_word(
-            packed, ELEMENT_DTYPE, ELEMENTS_PER_WORD
-        )
-        reduced = _pack_word(
-            gl.sum(value_0, axis=0),
-            gl.sum(value_1, axis=0),
-            gl.sum(value_2, axis=0),
-            gl.sum(value_3, axis=0),
-            ELEMENT_DTYPE,
-            ELEMENTS_PER_WORD,
-        )
+        if RANK_ORDERED:
+            gl.static_assert(ELEMENT_DTYPE == gl.bfloat16)
+            reduced = _rank_ordered_bf16_sum(
+                packed, reduce_layout, WORLD_SIZE, BLOCK_WORDS
+            )
+        else:
+            value_0, value_1, value_2, value_3 = _unpack_word(
+                packed, ELEMENT_DTYPE, ELEMENTS_PER_WORD
+            )
+            reduced = _pack_word(
+                gl.sum(value_0, axis=0),
+                gl.sum(value_1, axis=0),
+                gl.sum(value_2, axis=0),
+                gl.sum(value_3, axis=0),
+                ELEMENT_DTYPE,
+                ELEMENTS_PER_WORD,
+            )
         gl.amd.cdna4.buffer_store(
             reduced,
-            tl.cast(scratch_sym_ptr, gl.pointer_type(gl.uint64)),
-            (tile_id * BLOCK_WORDS + reduce_words).to(gl.int32),
-            mask=tile_id * BLOCK_WORDS + reduce_words < PARTITION_WORDS,
+            tl.cast(scratch_sym_ptr, gl.pointer_type(gl.uint64)) + tile_start,
+            reduce_words,
+            mask=tile_start + reduce_words < PARTITION_WORDS,
             cache=".wt",
         )
         tile_id += NUM_PROGRAMS
@@ -1746,17 +1803,17 @@ def iris_pull_twoshot(
     # Gather one reduced partition from every rank into the local output.
     tile_id = block_id
     while tile_id < NUM_TILES:
-        partition_offset = tile_id * BLOCK_WORDS + words
+        partition_offset = tile_id.to(gl.int64) * BLOCK_WORDS + words
         mask = partition_offset < PARTITION_WORDS
         values = gl.load(
-            peer_scratch + gl.expand_dims(partition_offset.to(gl.int32), 0),
+            peer_scratch + gl.expand_dims(partition_offset, 0),
             mask=gl.expand_dims(mask, 0),
             other=0,
             cache_modifier=PEER_PAYLOAD_LOAD_CACHE,
         )
-        output_offset = gl.expand_dims(peer_ids * PARTITION_WORDS, 1) + gl.expand_dims(
-            partition_offset, 0
-        )
+        output_offset = gl.expand_dims(
+            peer_ids.to(gl.int64) * PARTITION_WORDS, 1
+        ) + gl.expand_dims(partition_offset, 0)
         if HC_POST:
             x_0, x_1, x_2, x_3 = _unpack_16bitx4(values, gl.bfloat16)
             _mhc_post_words(

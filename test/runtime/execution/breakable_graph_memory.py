@@ -21,6 +21,7 @@
 """Exercise breakable-graph storage growth and real allocator sleep/wake."""
 
 import gc
+from collections import Counter
 from dataclasses import dataclass
 
 import torch
@@ -120,6 +121,7 @@ class ToyInner(torch.nn.Module):
         super().__init__()
         self.embed_tokens = torch.nn.Embedding(4, 16, device="cuda")
         self.with_aux = False
+        self.warmups: Counter[int] = Counter()
 
     @break_point
     def add_metadata(self, value, ctx):
@@ -128,6 +130,8 @@ class ToyInner(torch.nn.Module):
         )
 
     def forward(self, input_ids, positions, ctx, *, input_embeds):
+        if BreakableCapture.current() is None:
+            self.warmups[input_embeds.shape[0]] += 1
         hidden = self.add_metadata(input_embeds + 1, ctx) + 2
         return hidden, [hidden * 2] if self.with_aux else None
 
@@ -218,6 +222,7 @@ def prefill_storage(saver):
     from tokenspeed.runtime.execution.input_buffer import InputBuffers
     from tokenspeed.runtime.execution.memory_delta import NULL_MEMORY_DELTA_OBSERVER
     from tokenspeed.runtime.execution.prefill_graph import PrefillGraph
+    from tokenspeed.runtime.utils.env import envs
 
     config = prefill_config()
     with saver.named_region("executor_inputs"):
@@ -231,14 +236,24 @@ def prefill_storage(saver):
         input_buffers=buffers,
         config=config,
         memory_saver_adapter=saver,
-        num_warmup=1,
     )
     # Recapture changes the output spec after clearing its old captures, as
     # reload-forward does. Output storage is allocated lazily on each pass.
-    for with_aux in (False, True):
+    for entries, single, with_aux, expected_count in (
+        (None, False, False, 3),
+        (5, True, True, 3),
+        (None, True, False, 1),
+        (None, True, True, 1),
+    ):
         model.model.with_aux = with_aux
+        model.model.warmups.clear()
         graph.release_graphs()
-        graph.capture(entries=None, observer=NULL_MEMORY_DELTA_OBSERVER)
+        with envs.TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP.override(single):
+            graph.capture(entries=entries, observer=NULL_MEMORY_DELTA_OBSERVER)
+        variants = Counter(bucket for bucket, _ in graph._captures)
+        assert variants and model.model.warmups == {
+            bucket: count * expected_count for bucket, count in variants.items()
+        }
         contexts = {
             bucket: graph.make_dummy_batch(bucket, 1) for bucket, _ in graph._captures
         }

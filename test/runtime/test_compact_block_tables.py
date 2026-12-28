@@ -579,8 +579,12 @@ def test_compact_upload_drains_before_release_and_refills_after_resume():
         torch.testing.assert_close(device_table.cpu(), expected, rtol=0, atol=0)
 
 
-def test_compact_group_ids_preserve_unexpanded_windows_and_validate():
+@pytest.mark.parametrize("device_type", ["cpu", "cuda"])
+def test_compact_group_ids_preserve_unexpanded_windows_and_validate(device_type):
     """Compact decode groups stay unexpanded in the shared upload."""
+    if device_type == "cuda" and not torch.cuda.is_available():
+        pytest.skip("cuda device unavailable")
+
     from tokenspeed.runtime.engine.scheduler_utils import (
         packed_block_tables_from_forward_op,
     )
@@ -598,7 +602,7 @@ def test_compact_group_ids_preserve_unexpanded_windows_and_validate():
     legacy = op.block_tables_arrays()
     result = packed_block_tables_from_forward_op(
         op,
-        "cpu",
+        device_type,
         host_tables=False,
         num_reqs=1,
         compact_group_ids=frozenset({"swa"}),
@@ -607,20 +611,32 @@ def test_compact_group_ids_preserve_unexpanded_windows_and_validate():
     assert set(result.compact_windows) == {"swa"}
     cw = result.compact_windows["swa"]
     assert cw.columns == legacy["swa"].shape[1]
+    assert cw.first_cols.device.type == device_type
+    assert cw.windows.device.type == device_type
     assert cw.first_cols.tolist() == [3]
     assert cw.windows.tolist() == legacy["swa"][:, 3:].tolist()
-    # Non-compact groups remain packed in one shared storage.
-    ptrs = {t.untyped_storage().data_ptr() for t in result.tables.values() if t.numel()}
+    for group_id, table in result.tables.items():
+        assert table.device.type == device_type
+        assert table.tolist() == legacy[group_id].tolist()
+    # Non-compact and compact groups share one uploaded storage.
+    ptrs = {
+        t.untyped_storage().data_ptr()
+        for t in (*result.tables.values(), cw.windows, cw.first_cols)
+        if t.numel()
+    }
     assert len(ptrs) == 1
 
     # Host tables and compact_group_ids are mutually exclusive; unknown fails.
     with pytest.raises(ValueError, match="host_tables"):
         packed_block_tables_from_forward_op(
-            op, "cpu", host_tables=True, compact_group_ids=frozenset({"swa"})
+            op, device_type, host_tables=True, compact_group_ids=frozenset({"swa"})
         )
     with pytest.raises(ValueError, match="unknown"):
         packed_block_tables_from_forward_op(
-            op, "cpu", host_tables=False, compact_group_ids=frozenset({"missing"})
+            op,
+            device_type,
+            host_tables=False,
+            compact_group_ids=frozenset({"missing"}),
         )
 
     specs = (
@@ -662,7 +678,7 @@ def test_compact_group_ids_preserve_unexpanded_windows_and_validate():
     )
     metadata = CacheBatchMetadata.from_forward_op(
         op,
-        device="cpu",
+        device=device_type,
         contract=contract,
         num_requests=1,
         validate_page_ids=True,
@@ -672,6 +688,11 @@ def test_compact_group_ids_preserve_unexpanded_windows_and_validate():
     tables = metadata.tables(active_forward_op=op)
     assert set(tables) == {"full", "state"}
     assert set(tables.compact_windows) == {"swa"}
+    for group_id, table in tables.items():
+        assert table.device.type == device_type
+        assert table.tolist() == legacy[group_id].tolist()
+    assert tables.compact_windows["swa"].first_cols.device.type == device_type
+    assert tables.compact_windows["swa"].windows.device.type == device_type
     assert tables.compact_windows["swa"].first_cols.tolist() == [3]
     assert (
         tables.compact_windows["swa"].windows.tolist() == legacy["swa"][:, 3:].tolist()

@@ -1885,6 +1885,24 @@ def _rotate_interleaved(value, partner, cosine, sine, odd):
     return tl.where(odd, first + second, first - second)
 
 
+@triton.jit
+def _rotate_pairs(x, cos_sin, position, row_stride, rope_dim: tl.constexpr, valid):
+    # Rotate the trailing rope_dim dims in adjacent (even, odd) pairs in
+    # registers so callers share one bit-exact sequence without tl.gather.
+    even, odd = tl.split(tl.reshape(x, (256, 2)))
+    pair = tl.arange(0, 256) - (256 - rope_dim // 2)
+    rope_pair = pair >= 0
+    cosine = tl.load(cos_sin + position * row_stride + pair, rope_pair & valid, 1.0)
+    sine = tl.load(
+        cos_sin + position * row_stride + rope_dim // 2 + pair,
+        rope_pair & valid,
+        0.0,
+    )
+    rot_even = tl.where(rope_pair, even * cosine - odd * sine, even)
+    rot_odd = tl.where(rope_pair, odd * cosine + even * sine, odd)
+    return tl.reshape(tl.join(rot_even, rot_odd), (512,))
+
+
 @triton.jit(do_not_specialize=["NP"], do_not_specialize_on_alignment=["POS", "SLOTS"])
 def _swa_rope_insert(
     X,
@@ -2014,12 +2032,12 @@ def _swa_rope_insert_row(
         normalized = (
             (x * rstd * tl.load(W + d).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
         )
-    partner = tl.gather(normalized, d ^ 1, axis=0)
-    pair = (d - 448) // 2
-    rope = d >= 448
-    cosine = tl.load(CS + position * CS0 + pair, rope & position_valid, 1.0)
-    sine = tl.load(CS + position * CS0 + 32 + pair, rope & position_valid, 0.0)
     if ASCEND:
+        partner = tl.gather(normalized, d ^ 1, axis=0)
+        pair = (d - 448) // 2
+        rope = d >= 448
+        cosine = tl.load(CS + position * CS0 + pair, rope & position_valid, 1.0)
+        sine = tl.load(CS + position * CS0 + 32 + pair, rope & position_valid, 0.0)
         # Complex64 multiplication on NPU accumulates the signed cross term
         # before the final BF16 rounding, including values near a midpoint.
         signed_sine = tl.where((d & 1) != 0, sine, -sine)
@@ -2028,9 +2046,11 @@ def _swa_rope_insert_row(
             tl.fma(partner, signed_sine, normalized * cosine),
             tl.fma(normalized, cosine, partner * signed_sine),
         )
+        rotated = tl.where(rope, rotation.to(tl.bfloat16), normalized.to(tl.bfloat16))
     else:
-        rotation = _rotate_interleaved(normalized, partner, cosine, sine, (d & 1) != 0)
-    rotated = tl.where(rope, rotation.to(tl.bfloat16), normalized.to(tl.bfloat16))
+        rotated = _rotate_pairs(normalized, CS, position, CS0, 64, position_valid).to(
+            tl.bfloat16
+        )
     # The V4 row stores only the 448 NoPE dims as E4M3; its RoPE tail -- exactly
     # the dims rotated above -- travels as raw BF16 in a plane of its own. The
     # reduction still covers all 512 so one divide serves both layouts; the
@@ -2043,7 +2063,13 @@ def _swa_rope_insert_row(
     # Use the same IEEE exponent rule as the portable cache codec.
     exponent = _ue8m0_exponent(amax * (1.0 / 448.0))
     scale = (exponent << 23).to(tl.float32, bitcast=True)
-    quantized = tl.reshape(tl.div_rn(values, scale[:, None]), (512,)).to(tl.float8e4nv)
+    if ASCEND:
+        quantized = tl.reshape(tl.div_rn(values, scale[:, None]), (512,)).to(
+            tl.float8e4nv
+        )
+    else:
+        inv_scale = _ue8m0_inverse(exponent)
+        quantized = tl.reshape(values * inv_scale[:, None], (512,)).to(tl.float8e4nv)
     if HAS_OUT:
         write_out = True
         if PREFILL_COUNTS is not None:
@@ -2451,79 +2477,125 @@ def _launch_rope_inplace(values, positions, cache, weights, weight_scale):
     return values
 
 
+_QUERY_HEADS_PER_CTA_COARSE = 8
+_QUERY_HEADS_PER_CTA_BUCKETS = (1, _QUERY_HEADS_PER_CTA_COARSE)
+
+
+def _query_heads_per_cta(tokens: int, heads_to_write: int) -> int:
+    """Choose heads per CTA from SM count and batch width."""
+    if (
+        heads_to_write >= _QUERY_HEADS_PER_CTA_COARSE
+        and tokens * triton.cdiv(heads_to_write, _QUERY_HEADS_PER_CTA_COARSE)
+        >= current_platform().sm_count
+    ):
+        return _QUERY_HEADS_PER_CTA_COARSE
+    return 1
+
+
 @triton.jit
 def _rope_pad_query(
-    X,
-    POS,
-    CS,
-    OUT,
-    X0: tl.constexpr,
-    X1: tl.constexpr,
-    P0: tl.constexpr,
-    CS0: tl.constexpr,
-    H: tl.constexpr,
-    HP: tl.constexpr,
-    R: tl.constexpr,
-    MAX_POS: tl.constexpr,
+    x_ptr,
+    pos_ptr,
+    cs_ptr,
+    out_ptr,
+    x0: tl.constexpr,
+    x1: tl.constexpr,
+    p0: tl.constexpr,
+    cs0: tl.constexpr,
+    heads: tl.constexpr,
+    heads_padded: tl.constexpr,
+    heads_to_write: tl.constexpr,
+    rope_dim: tl.constexpr,
+    max_pos: tl.constexpr,
+    heads_per_cta: tl.constexpr,
     enable_pdl: tl.constexpr,
 ):
     if enable_pdl:
         tl.extra.cuda.gdc_wait()
-    _rope_pad_query_head(
+    _rope_pad_query_heads(
         tl.program_id(0).to(tl.int64),
-        tl.program_id(1).to(tl.int64),
-        X,
-        POS,
-        CS,
-        OUT,
-        X0,
-        X1,
-        P0,
-        CS0,
-        H,
-        HP,
-        R,
-        MAX_POS,
+        tl.program_id(1).to(tl.int64) * heads_per_cta,
+        x_ptr,
+        pos_ptr,
+        cs_ptr,
+        out_ptr,
+        x0,
+        x1,
+        p0,
+        cs0,
+        heads,
+        heads_padded,
+        heads_to_write,
+        rope_dim,
+        max_pos,
+        heads_per_cta,
     )
     if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit
-def _rope_pad_query_head(
+def _rope_pad_query_heads(
     token,
-    head,
-    X,
-    POS,
-    CS,
-    OUT,
-    X0: tl.constexpr,
-    X1: tl.constexpr,
-    P0: tl.constexpr,
-    CS0: tl.constexpr,
-    H: tl.constexpr,
-    HP: tl.constexpr,
-    R: tl.constexpr,
-    MAX_POS: tl.constexpr,
+    head_base,
+    x_ptr,
+    pos_ptr,
+    cs_ptr,
+    out_ptr,
+    x0: tl.constexpr,
+    x1: tl.constexpr,
+    p0: tl.constexpr,
+    cs0: tl.constexpr,
+    heads: tl.constexpr,
+    heads_padded: tl.constexpr,
+    heads_to_write: tl.constexpr,
+    rope_dim: tl.constexpr,
+    max_pos: tl.constexpr,
+    heads_per_cta: tl.constexpr,
 ):
-    """Head ``head`` of token ``token`` of :func:`_rope_pad_query`."""
+    """Rotate and zero-pad up to ``heads_per_cta`` heads of ``token``."""
     d = tl.arange(0, 512)
-    position = tl.maximum(tl.load(POS + token * P0).to(tl.int64), 0)
-    valid_position = position < MAX_POS
-    tl.device_assert(valid_position, "RoPE position is outside the cosine/sine table")
-    live = head < H
-    x = tl.load(X + token * X0 + head * X1 + d, live, 0.0)
-    partner = tl.gather(x, d ^ 1, axis=0).to(tl.float32)
-    tail = d >= 512 - R
-    pair = (d - (512 - R)) // 2
-    cosine = tl.load(CS + position * CS0 + pair, tail & live & valid_position, 1.0)
-    sine = tl.load(
-        CS + position * CS0 + R // 2 + pair, tail & live & valid_position, 0.0
-    )
-    rotated = _rotate_interleaved(x, partner, cosine, sine, (d & 1) != 0)
-    value = tl.where(tail, rotated.to(x.dtype), x)
-    value = tl.where(live, value, 0.0)
-    tl.store(OUT + (token * HP + head) * 512 + d, value)
+    zeros = tl.zeros((512,), dtype=out_ptr.dtype.element_ty)
+    if head_base < heads:
+        position = tl.maximum(tl.load(pos_ptr + token * p0).to(tl.int64), 0)
+        valid_position = position < max_pos
+        tl.device_assert(
+            valid_position, "RoPE position is outside the cosine/sine table"
+        )
+        # Load cos/sin once per CTA and reuse across all coarsened heads.
+        pair = tl.arange(0, 256) - (256 - rope_dim // 2)
+        rope_pair = pair >= 0
+        cosine = tl.load(
+            cs_ptr + position * cs0 + pair, rope_pair & valid_position, 1.0
+        )
+        sine = tl.load(
+            cs_ptr + position * cs0 + rope_dim // 2 + pair,
+            rope_pair & valid_position,
+            0.0,
+        )
+        for offset in tl.static_range(heads_per_cta):
+            head = head_base + offset
+            if head < heads_to_write:
+                if head < heads:
+                    x = tl.load(x_ptr + token * x0 + head * x1 + d)
+                    even, odd = tl.split(tl.reshape(x.to(tl.float32), (256, 2)))
+                    rot_even = tl.where(rope_pair, even * cosine - odd * sine, even)
+                    rot_odd = tl.where(rope_pair, odd * cosine + even * sine, odd)
+                    value = tl.reshape(tl.join(rot_even, rot_odd), (512,)).to(x.dtype)
+                else:
+                    value = zeros
+                tl.store(out_ptr + (token * heads_padded + head) * 512 + d, value)
+    else:
+        for offset in tl.static_range(heads_per_cta):
+            head = head_base + offset
+            if head < heads_to_write:
+                tl.store(out_ptr + (token * heads_padded + head) * 512 + d, zeros)
+
+
+register_triton_warmup(
+    _rope_pad_query,
+    variants=({"heads_per_cta": _QUERY_HEADS_PER_CTA_BUCKETS},),
+)
 
 
 @_register_rope("dsv41_rope_pad_query")
@@ -2539,7 +2611,9 @@ def _launch_query(values, positions, cache, output, heads_to_write):
     hp = output.shape[1]
     if n:
         enable_pdl = pdl_enabled()
-        _rope_pad_query[(n, heads_to_write)](
+        heads_per_cta = _query_heads_per_cta(n, heads_to_write)
+        grid = (n, triton.cdiv(heads_to_write, heads_per_cta))
+        kernel_launcher(_rope_pad_query, grid)(
             values,
             positions,
             cache,
@@ -2550,8 +2624,10 @@ def _launch_query(values, positions, cache, output, heads_to_write):
             cache.stride(0),
             h,
             hp,
+            heads_to_write,
             cache.shape[1],
             cache.shape[0],
+            heads_per_cta=heads_per_cta,
             enable_pdl=enable_pdl,
             num_warps=4,
             enable_fp_fusion=False,
@@ -2598,15 +2674,35 @@ def _rope_pad_query_swa_insert(
     GROUP: tl.constexpr,
     VALUES: tl.constexpr,
     SCALE_BYTES: tl.constexpr,
+    heads_per_cta: tl.constexpr,
 ):
-    """:func:`_rope_pad_query` (programs ``(t, h < HEADS)``) and
-    :func:`_swa_rope_insert` without ``out`` (programs ``(t, HEADS)``) in one
-    launch, each program bit for bit its kernel's."""
+    """Fused :func:`_rope_pad_query` and :func:`_swa_rope_insert` in one launch.
+
+    Head blocks ``b < ceil(HEADS / heads_per_cta)`` run query RoPE padding and
+    the final block along axis 1 runs SWA RoPE scatter without ``out``, each
+    matching its separate kernel bit for bit.
+    """
     token = tl.program_id(0).to(tl.int64)
-    head = tl.program_id(1).to(tl.int64)
-    if head < HEADS:
-        _rope_pad_query_head(
-            token, head, Q, Q_POS, Q_CS, Q_OUT, Q0, Q1, QP0, Q_CS0, H, HP, R, Q_MAX_POS
+    block = tl.program_id(1).to(tl.int64)
+    head_blocks: tl.constexpr = (HEADS + heads_per_cta - 1) // heads_per_cta
+    if block < head_blocks:
+        _rope_pad_query_heads(
+            token,
+            block * heads_per_cta,
+            Q,
+            Q_POS,
+            Q_CS,
+            Q_OUT,
+            Q0,
+            Q1,
+            QP0,
+            Q_CS0,
+            H,
+            HP,
+            HEADS,
+            R,
+            Q_MAX_POS,
+            heads_per_cta,
         )
     else:
         _swa_rope_insert_row(
@@ -2734,7 +2830,9 @@ def rope_pad_query_swa_scatter(
         n,
     )
     if n:
-        _rope_pad_query_swa_insert[(n, hp + 1)](
+        heads_per_cta = _query_heads_per_cta(n, hp)
+        grid = (n, triton.cdiv(hp, heads_per_cta) + 1)
+        kernel_launcher(_rope_pad_query_swa_insert, grid)(
             values,
             positions,
             cache,
@@ -2768,11 +2866,18 @@ def rope_pad_query_swa_scatter(
             swa_rows.group,
             swa_rows.value_bytes,
             _scale_bytes(cache_format),
+            heads_per_cta=heads_per_cta,
             num_warps=4,
             enable_fp_fusion=False,
             debug=True,
         )
     return output
+
+
+register_triton_warmup(
+    _rope_pad_query_swa_insert,
+    variants=({"heads_per_cta": _QUERY_HEADS_PER_CTA_BUCKETS},),
+)
 
 
 @triton.jit(
@@ -3217,19 +3322,31 @@ def _dspark_row_value(
         position = tl.maximum(tl.load(POS + token * POS0).to(tl.int64), 0)
         valid = position < MAX_POS
         tl.device_assert(valid, "DSpark RoPE position is outside the cosine/sine table")
-        partner = tl.gather(x, d ^ 1, axis=0)
-        tail = d >= 512 - R
-        pair = (d - (512 - R)) // 2
-        cosine = tl.load(CS + position * CS0 + pair, tail & valid, 1.0)
-        sine = tl.load(CS + position * CS0 + R // 2 + pair, tail & valid, 0.0)
-        rotated = _rotate_interleaved(x, partner, cosine, sine, (d & 1) != 0)
-        x = tl.where(tail, rotated.to(tl.bfloat16), x.to(tl.bfloat16)).to(tl.float32)
+        if _ASCEND_DSPARK:
+            partner = tl.gather(x, d ^ 1, axis=0)
+            tail = d >= 512 - R
+            pair = (d - (512 - R)) // 2
+            cosine = tl.load(CS + position * CS0 + pair, tail & valid, 1.0)
+            sine = tl.load(CS + position * CS0 + R // 2 + pair, tail & valid, 0.0)
+            rotated = _rotate_interleaved(x, partner, cosine, sine, (d & 1) != 0)
+            x = tl.where(tail, rotated.to(tl.bfloat16), x.to(tl.bfloat16)).to(
+                tl.float32
+            )
+        else:
+            x = (
+                _rotate_pairs(x, CS, position, CS0, R, valid)
+                .to(tl.bfloat16)
+                .to(tl.float32)
+            )
     # All-channel 1x32 E4M3/E8M0 round trip, the reference SWA row codec.
     values = tl.reshape(x, (16, 32))
     amax = tl.maximum(tl.max(tl.abs(values), 1), 1.0e-4)
     exponent = _ue8m0_exponent(amax * (1.0 / 448.0))
     scale = (exponent << 23).to(tl.float32, bitcast=True)
-    quantized = tl.div_rn(values, scale[:, None]).to(tl.float8e4nv)
+    if _ASCEND_DSPARK:
+        quantized = tl.div_rn(values, scale[:, None]).to(tl.float8e4nv)
+    else:
+        quantized = (values * _ue8m0_inverse(exponent)[:, None]).to(tl.float8e4nv)
     if _ASCEND_DSPARK:
         # Decode the stored E4M3 bits so the compiler preserves the FP8 rounding.
         bits = quantized.to(tl.uint8, bitcast=True)
@@ -4908,6 +5025,7 @@ def clean_logits(values, lengths, table, pages, capacity, page_size):
 
 @triton.jit(
     do_not_specialize=["X0", "L0", "T0", "S0", "TC", "NP"],
+    do_not_specialize_on_alignment=["S"],
 )
 def _mask_invalid_pages(
     X,
@@ -5089,6 +5207,7 @@ def mask_invalid_table_pages(values, lengths, table, pages, page_size):
 
 @triton.jit(
     do_not_specialize=["L0", "O0", "N", "CAP"],
+    do_not_specialize_on_alignment=["OFFSET"],
 )
 def _dense_ranges(L, OFFSET, START, END, L0, O0, N, CAP, B: tl.constexpr):
     row = tl.program_id(0) * B + tl.arange(0, B)

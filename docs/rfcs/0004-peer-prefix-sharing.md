@@ -136,10 +136,10 @@ prefill chunk is hundreds of milliseconds; answering at the next round would
 make every lookup and pin wait that long. The scheduler is therefore shared
 with the servicer under a lock that the control thread holds through a
 round's scheduler work and releases while it waits on the device, on an idle
-frontend, on a paused round's sleep (when no device copies were just queued),
-or on an attention-DP collective (`gate`'s `all_reduce` on single-member
-replicas and `dp_round`'s `all_gather` on frozen rounds) or idle forward when
-no forward or device copy batch is still queued on the device. A loop waiting
+frontend, on a paused round's sleep, or on an attention-DP collective (`gate`'s
+`all_reduce` on single-member replicas and `dp_round`'s `all_gather` on frozen
+rounds) or idle forward when no forward is still queued on the device. A loop
+waiting
 on a transfer -- a prefill replica on its PD sends, a landing on its reads --
 does none of those and spins through empty rounds, so the control thread also
 hands the lock to a waiting servicer once per round. The servicer answers with
@@ -167,9 +167,10 @@ built, and the next plan is built after the head that applies the pin. A
 member whose data plane still runs the plan dispatched before the answer
 touches no page an accepted pin named: that plan's evictions were already in
 the scheduler state the answer read, and the pin rejects Device pages whose
-H2D load has not been acknowledged by every replica member, and decoded
+H2D load has not been acknowledged by every replica member, decoded
 endpoints a retraction published whose deferred state commit has not been
-acknowledged.
+acknowledged, and Device destinations of lone-request compaction copies whose
+`state_commit_fence` has not been acknowledged.
 
 **Lookup and soft pin.** The holder probes its own Device and Host prefix
 with the ordinary matchers, so a hybrid model's reply is already cut to a
@@ -195,8 +196,11 @@ boundary, still resolves to exactly the answered pages and that none of its
 Device pages is an unacknowledged prefix-load destination. Nor may it be a
 decoded endpoint that a retraction published in a State group whose decode
 state the runtime commits only at that retraction
-(`CacheGroupConfig::deferred_decode_state`, KDA): the plan carries a
-`state_commit_fence`, and the pin waits for its `StateCommitDone`. Local
+(`CacheGroupConfig::deferred_decode_state`, KDA), or a Device destination of a
+lone-request compaction copy (`pages_to_copy`): the plan carries a
+`state_commit_fence`, the data plane acknowledges it on the execution stream
+behind the folds and device copies, and the pin waits for its
+`StateCommitDone`. Local
 forwards can use these indexed pages through their layerwise H2D fences and
 device order; remote reads have no such ordering. A pin refused during a load
 or a commit falls back locally;
@@ -617,12 +621,17 @@ namespace, prefix length, and full source-page mapping against the lookup
 and its writable grant before issuing DMA. Eviction or a changed mapping
 falls back to local prefill without a second lookup. While the holder has
 unretired replay work, both ordinary and checkpoint PINs reject any mapping
-containing Device pages. Host-only mappings remain eligible. In coordinated
-mode, the control loop's idle/DP-round/`gate()` lock-release windows also wait
-until pending device `pages_to_copy` batches have retired behind a completed
-forward before handing `scheduler.lock()` to `ts-peer-servicer`; the
-pre-existing round-head `bump` and `complete()` lock windows remain unchanged
-and can still hand the scheduler over while an in-flight copy batch is pending.
+containing Device pages. Host-only mappings remain eligible. Pages whose Device
+bytes are written asynchronously by a plan before remote reads can observe
+device order — deferred-decode-state folds published by a retraction and Device
+destinations of lone-request compaction copies (`pages_to_copy`) — are withheld
+per page in `Scheduler::peerPagesReady` behind `ExecutionPlan::state_commit_fence`
+until every replica member acknowledges `cache::StateCommitDone` on the
+execution stream behind the folds and device copies. Unrelated settled Device
+pages and Host/Disk pages remain pinnable while a fence is open;
+request-private copies (such as prompt-end copy-in and partial-tail hits) open
+no fence and block no pin, and copies-only plans that queue no forward retire
+their fence through `StateCommitDone` without waiting for later traffic.
 
 Coordinated replicas keep their existing namespace. Independent Host and Device
 replicas use `async-host-v2:` and `async-device-v3:` respectively. During a

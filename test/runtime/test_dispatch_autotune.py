@@ -236,6 +236,7 @@ class _AutotuneConfig:
     attention_tp_size: int = 1
     chunked_prefill_size: int = -1
     context_len: int = 4
+    physical_context_len: int = 4
     world_size: int = 1
     world_group: tuple[int, ...] | None = (0,)
     global_rank: int = 0
@@ -263,6 +264,7 @@ def _eager_extend_events(span, speculative):
 class _ModelRunnerDouble:
     def __init__(self, forward):
         self.forward = forward
+        self.model = None
 
 
 class _InputBuffersDouble:
@@ -420,15 +422,17 @@ def test_startup_uses_native_buckets_without_reading_capture_sizes(
         if failure:
             raise RuntimeError("profiling failed")
 
-    def draft(*, batch_sizes, graph_phase):
-        # One request per attention TP peer, within the decode state.
-        assert batch_sizes == (min(attention_tp_size, max_decode_bs),)
+    def decode(*, batch_sizes, graph_phase):
+        expected_bs = (
+            min(attention_tp_size, max_decode_bs) if speculative else max_decode_bs
+        )
+        assert batch_sizes == (expected_bs,)
         assert tuning_module.is_autotuning() is (
-            not disabled and tuning_module._autotuner is not None
+            speculative and not disabled and tuning_module._autotuner is not None
         )
         assert graph_phase is False
         assert tuning_module.is_warming_up()
-        events.append("draft")
+        events.append("decode")
 
     def prefill_batch(num_tokens, batch_size):
         assert batch_size == -(-num_tokens // 4)
@@ -454,7 +458,7 @@ def test_startup_uses_native_buckets_without_reading_capture_sizes(
         prefill_graph=_PrefillGraphDouble(make_dummy_batch=prefill_batch),
         # Deliberately no capture_bs or graph-enabled flag: neither controls tuning.
         forward_step=_ForwardStepDouble(
-            warmup_decode_path=draft, max_decode_bs=max_decode_bs
+            warmup_decode_path=decode, max_decode_bs=max_decode_bs
         ),
         drafter=_DrafterDouble(events) if speculative else None,
         model_input_kwargs=lambda n, bs, rows: {
@@ -512,7 +516,7 @@ def test_startup_uses_native_buckets_without_reading_capture_sizes(
                 else []
             ),
             *_eager_extend_events(32 if chunk_size < 0 else chunk_size, speculative),
-            *(["draft"] if speculative and not prefill_only else []),
+            *(["decode"] if not prefill_only else []),
             ("runtime_kernels",),
             ("group", None),
             *(["save"] if not disabled else []),
@@ -839,7 +843,7 @@ class _PrefillCaptureDouble:
         self.disable = disable
         self._on_capture = on_capture
 
-    def capture(self, runner, *, entries, observer):
+    def capture(self, runner, *, entries, observer, prefill_archive):
         self._on_capture(runner)
 
     def captured_hidden_spec(self):
@@ -2439,7 +2443,9 @@ def test_extend_warmup_scores_full_vocab_before_serving(
         prefill_graph=_PrefillGraphDouble(
             make_dummy_batch=lambda n, bs: _DummyBatch(bs=bs, query_shard=None)
         ),
-        forward_step=_ForwardStepDouble(),
+        forward_step=_ForwardStepDouble(
+            warmup_decode_path=lambda **kwargs: None, max_decode_bs=1
+        ),
         drafter=None,
         model_input_kwargs=lambda n, bs, rows: {},
         events=[],

@@ -26,7 +26,10 @@ from test.ci_system.ci_register import register_cuda_ci
 import pytest
 import torch
 
-from tokenspeed.runtime.execution.drafter.dflash_verify import DFlashVerifyState
+from tokenspeed.runtime.execution.drafter.dflash_verify import (
+    DFlashAdaptiveVerify,
+    DFlashVerifyState,
+)
 from tokenspeed.runtime.layers.attention.packed_verify import (
     packed_mha_supported,
     packed_verify_layer_supported,
@@ -130,11 +133,10 @@ def test_profile_layout_matches_requested_shape(cached):
     from test.runtime.test_dflash2 import cpu_dflash
 
     d = cpu_dflash()
-    d._adaptive_state = DFlashVerifyState(
-        width=4, max_bs=4, device="cpu", single_rank=True
-    )
+    state = DFlashVerifyState(width=4, max_bs=4, device="cpu", single_rank=True)
+    d._adaptive_verify = DFlashAdaptiveVerify(None, state)
     if cached is not None:
-        d._adaptive_layout = d._adaptive_state.capture_layout(
+        d._adaptive_layout = state.capture_layout(
             batch_size=cached[0], query_capacity=cached[1]
         )
     layout = d.decode_verify_layout(batch_size=3, query_capacity=6)
@@ -149,8 +151,8 @@ def test_slot_restore_discards_old_feedback_for_same_admission():
 
     d = cpu_dflash()
     state = DFlashVerifyState(width=4, max_bs=1, device="cpu", single_rank=True)
-    d._adaptive_verify = controller_for(state)
-    f = d._adaptive_verify.feedback
+    d._adaptive_verify = DFlashAdaptiveVerify(controller_for(state), state)
+    f = d._adaptive_verify.controller.feedback
     for _ in range(3):
         f.prepare(["same-admission"], [0], num_extends=0)
         f.publish(f.snapshot(), [[1.0, 2.0, 3.0]], context_lengths=[100])

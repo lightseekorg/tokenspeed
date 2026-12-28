@@ -43,6 +43,7 @@
 #include <vector>
 
 #include "cache/coordinator/cache_coordinator.h"
+#include "cache/coordinator/recovery_route.h"
 #include "cache/coordinator/gds_tiered.h"
 #include "cache/coordinator/tier_eviction_planner.h"
 #include "cache/core/block_pool.h"
@@ -2905,7 +2906,7 @@ TEST(DiskGdsTest, DiskAncestorProtectsHostStateAndReadArrivalDoesNotCountAsReuse
     cache.EvictFromHost(std::span{a_keys}.first(1));
     const ContentHash hash{a.hashes.back()};
     auto& store = cache.coordinator.Store();
-    const auto route = store.RecoveryDependencies().At(hash);
+    const auto route = ResolveBoundaryRecovery(store, hash);
     EXPECT_FALSE(route.ready);
     EXPECT_TRUE(route.disk_recoverable);
     EXPECT_NEAR(route.disk_read_cost, 0.01, 1e-12);
@@ -2923,7 +2924,7 @@ TEST(DiskGdsTest, DiskAncestorProtectsHostStateAndReadArrivalDoesNotCountAsReuse
     ASSERT_EQ(commands.size(), 1u);
     EXPECT_EQ(commands[0].group_ids.size(), 1u);
     cache.disks.Complete(cache::DiskDone{read.OperationId(), true});
-    EXPECT_TRUE(store.RecoveryDependencies().At(hash).ready);
+    EXPECT_TRUE(ResolveBoundaryRecovery(store, hash).ready);
     EXPECT_EQ(cache.HostHitTokens(a), 16);
     const auto after = store.Checkpoints().RecoveryPoints();
     ASSERT_EQ(before.size(), after.size());
@@ -2962,7 +2963,7 @@ TEST(DiskGdsTest, RejectedHostSegmentRestoresCoverageBeforeLaterSingleRows) {
     EXPECT_FALSE(cache.OnHost(keys.front()));
     EXPECT_TRUE(cache.OnHost(keys.back()));
     EXPECT_EQ(cache.host.NumEmptyLcmBlocks(), 1);
-    EXPECT_TRUE(store.RecoveryDependencies().At(ContentHash{prompt.hashes.back()}).disk_recoverable);
+    EXPECT_TRUE(ResolveBoundaryRecovery(store, ContentHash{prompt.hashes.back()}).disk_recoverable);
     EXPECT_EQ(store.GdsStats().logical_evictions, 0u);
     EXPECT_DOUBLE_EQ(store.GdsStats().host_watermark, 0);
 }
@@ -3044,10 +3045,10 @@ TEST(DiskGdsTest, OptionalRowsReclaimDeviceDuplicatesThenDiskCopiesWithoutLogica
     EXPECT_FALSE(cache.OnHost(old_keys.front()));
     EXPECT_TRUE(cache.OnHost(old_keys.back()));
     const auto& store = cache.coordinator.Store();
-    const auto& route = store.RecoveryDependencies().At(ContentHash{old.hashes.back()});
+    const auto route = ResolveBoundaryRecovery(store, ContentHash{old.hashes.back()});
     EXPECT_TRUE(route.disk_recoverable);
     EXPECT_GT(route.disk_read_cost, 0);
-    EXPECT_TRUE(store.RecoveryDependencies().At(duplicate.content_hash).device_ready);
+    EXPECT_TRUE(ResolveBoundaryRecovery(store, duplicate.content_hash).device_ready);
     EXPECT_EQ(store.GdsStats().host_clean_copies_released, 1u);
     EXPECT_EQ(store.GdsStats().host_copy_rejections, 1u);
     EXPECT_EQ(store.GdsStats().logical_evictions, 0u);
@@ -3186,7 +3187,7 @@ TEST(DiskGdsTest, DiskRemovalInvalidatesRoutesEvenWhileAnIoOwnerKeepsTheBytes) {
     ASSERT_TRUE(cache.coordinator.Disk().DropUnreadableEntry(keys[0]));
     EXPECT_FALSE(cache.coordinator.Disk().ContainsDiskCachedBlock(keys[0]));
     EXPECT_EQ(cache.disk.NumEmptyLcmBlocks(), free_before);
-    EXPECT_FALSE(cache.coordinator.Store().RecoveryDependencies().At(ContentHash{prompt.hashes.back()}).Available());
+    EXPECT_FALSE(ResolveBoundaryRecovery(cache.coordinator.Store(), ContentHash{prompt.hashes.back()}).Available());
     EXPECT_EQ(cache.coordinator.Store().GdsStats().disk_route_losses, 1u);
     EXPECT_DOUBLE_EQ(cache.coordinator.Store().GdsStats().host_watermark, 0);
     source.reset();
@@ -3400,7 +3401,7 @@ TEST(DiskGdsTest, DiskOnlyTailRestoresFullHistoryStateAndTheRequiredWindow) {
     ASSERT_TRUE(cache.coordinator.ClearDeviceCache());
     CopyToDisk(cache, required.keys);
     cache.EvictFromHost(required.keys);
-    const auto route = cache.coordinator.Store().RecoveryDependencies().At(prefix.tail->hash);
+    const auto route = ResolveBoundaryRecovery(cache.coordinator.Store(), prefix.tail->hash);
     EXPECT_TRUE(route.disk_recoverable);
     EXPECT_FALSE(route.ready);
     EXPECT_NEAR(route.disk_read_cost, required.keys.size() * 0.01, 1e-12);
@@ -3411,7 +3412,7 @@ TEST(DiskGdsTest, DiskOnlyTailRestoresFullHistoryStateAndTheRequiredWindow) {
     EXPECT_EQ(commands[0].group_ids.size(), required.keys.size());
     cache.disks.Complete(cache::DiskDone{lease.OperationId(), true});
     EXPECT_EQ(cache.coordinator.Prober().ProbePromptPrefix(prefix).host.num_common_tokens, 11);
-    EXPECT_TRUE(cache.coordinator.Store().RecoveryDependencies().At(prefix.tail->hash).ready);
+    EXPECT_TRUE(ResolveBoundaryRecovery(cache.coordinator.Store(), prefix.tail->hash).ready);
 }
 
 TEST(DiskGdsTest, CleanPlacementPricesSharedReadsBeforeUniqueReads) {

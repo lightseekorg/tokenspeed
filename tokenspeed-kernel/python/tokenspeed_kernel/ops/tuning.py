@@ -50,6 +50,7 @@ __all__ = [
     "autotune_cache_path",
     "extra_warmup_forward_rows",
     "get_autotune_max_num_tokens",
+    "get_decode_warmup_bounds",
     "is_autotuning",
     "is_warming_up",
     "kernel_warmup",
@@ -75,6 +76,9 @@ _EPHEMERAL_RECORD_NAMES = frozenset(
 _autotune_max_num_tokens = _DEFAULT_AUTOTUNE_MAX_NUM_TOKENS
 _autotune_process_group: dist.ProcessGroup | None = None
 _warmup_enabled: ContextVar[bool] = ContextVar("kernel_warmup_enabled", default=False)
+_decode_warmup_bounds: ContextVar[tuple[int, int] | None] = ContextVar(
+    "decode_warmup_bounds", default=None
+)
 
 # A max-budget forward does not reach gfx950's small-row GEMV and gather
 # families: one, two and four rows, one 16-row tile, and several tiles.
@@ -94,7 +98,9 @@ _TOKEN_GEMMS = frozenset(
 
 
 @contextlib.contextmanager
-def kernel_warmup(*, enabled: bool) -> Generator[None]:
+def kernel_warmup(
+    *, enabled: bool, decode_bounds: tuple[int, int] | None = None
+) -> Generator[None]:
     """Allow encountered kernels to prepare their finite compile variants.
 
     This state is independent of FlashInfer and tactic profiling. Kernels own
@@ -103,20 +109,28 @@ def kernel_warmup(*, enabled: bool) -> Generator[None]:
 
     Args:
         enabled: Whether kernels may run their startup warmup helpers.
+        decode_bounds: Maximum requests and context tokens for decode warmup.
 
     Yields:
         ``None``. The previous state is restored on exit, including on error.
     """
     token = _warmup_enabled.set(enabled)
+    bounds_token = _decode_warmup_bounds.set(decode_bounds if enabled else None)
     try:
         yield
     finally:
+        _decode_warmup_bounds.reset(bounds_token)
         _warmup_enabled.reset(token)
 
 
 def is_warming_up() -> bool:
     """Return whether kernel warmup is enabled in the current context."""
     return _warmup_enabled.get()
+
+
+def get_decode_warmup_bounds() -> tuple[int, int] | None:
+    """Return the configured decode bounds during startup warmup."""
+    return _decode_warmup_bounds.get()
 
 
 def extra_warmup_forward_rows(max_rows: int) -> tuple[int, ...]:

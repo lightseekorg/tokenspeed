@@ -56,6 +56,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
 from tokenspeed.runtime.utils.env import envs
 from tokenspeed.runtime.utils.server_args import (
     DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY,
+    FLASHINFER_GDN_VERIFY_BACKENDS,
     validate_linear_attn_history_capacity,
 )
 
@@ -582,10 +583,8 @@ class QwenGDNRecipe(CacheRecipe):
             verify_width=self._verify_width,
         )
 
-        if (
-            self.attn_config.component(LinearAttnConfig).gdn_verify_backend
-            == "flashinfer"
-        ):
+        backend = self.attn_config.component(LinearAttnConfig).gdn_verify_backend
+        if backend in FLASHINFER_GDN_VERIFY_BACKENDS:
             from tokenspeed.runtime.layers.attention.backends.state.gdn_fi_history import (
                 fi_history_extra_bytes,
             )
@@ -600,6 +599,7 @@ class QwenGDNRecipe(CacheRecipe):
                 key_dim,
                 value_dim,
                 self._verify_width,
+                paged=backend == "flashinfer_paged",
             )
         return size
 

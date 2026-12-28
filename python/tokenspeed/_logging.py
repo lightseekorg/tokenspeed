@@ -219,7 +219,7 @@ def suppress_noisy_third_party_logs():
     _suppress_flash_attn_jit_cache_debug_log()
 
     try:
-        from huggingface_hub.utils import disable_progress_bars
+        from tokenspeed.runtime.model_hub import disable_progress_bars
 
         disable_progress_bars()
     except Exception:

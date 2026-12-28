@@ -154,6 +154,20 @@ class DraftOverlapModel(Protocol):
 
 
 @runtime_checkable
+class MRoPEDraft(Protocol):
+    """A draft that declares whether it reads three-axis MRoPE positions."""
+
+    uses_mrope_positions: bool
+
+
+@runtime_checkable
+class PrefillBoundaryDraft(Protocol):
+    """A draft with row counts that its extend forward alone does not warm."""
+
+    def warmup_prefill_boundaries(self, num_tokens: int) -> None: ...
+
+
+@runtime_checkable
 class SplitExtendDraft(Protocol):
     """A one-layer draft whose rows meet only at attention: its extend rounds split."""
 
@@ -230,6 +244,10 @@ class Eagle(HiddenStateDrafter):
         # For constructing fallback global_num_tokens during CUDA graph capture.
         self.dp_size = draft_model_runner.mapping.attn.dp_size
         self.world_size = draft_model_runner.mapping.world_size
+        model = draft_model_runner.model
+        self.draft_uses_mrope = (
+            isinstance(model, MRoPEDraft) and model.uses_mrope_positions
+        )
 
         # Draft-side request-token history (e.g. a draft with its own n-gram
         # over-embedding). The drafter owns the per-slot write frontier: it
@@ -276,6 +294,12 @@ class Eagle(HiddenStateDrafter):
         self._extend_graph_engaged = False
         self._kv_tile: _KVTile | None = None
         self._split_draft = isinstance(draft_model_runner.model, SplitExtendDraft)
+
+    @override
+    def warmup_extend(self, num_tokens: int) -> None:
+        model = self.draft_model_runner.model
+        if isinstance(model, PrefillBoundaryDraft):
+            model.warmup_prefill_boundaries(num_tokens)
 
     def decode_overlap_ineligibility(self) -> str | None:
         """The draft tail's first unmet condition for releasing the execution stream early, or None."""
@@ -554,7 +578,7 @@ class Eagle(HiddenStateDrafter):
         logits_output = self.draft_model_runner.forward(
             ctx=ctx,
             input_ids=input_ids,
-            positions=buffers.positions_buf[rows],
+            positions=self._first_step_positions(rows),
             captured_hidden_states=draft_input.base_out_hidden_states,
             spec_step_idx=0,
             **history_kwargs,
@@ -567,6 +591,11 @@ class Eagle(HiddenStateDrafter):
                 num_prefill_rows=draft_input.num_extends,
             )
         return logits_output, dsa_topk
+
+    def _first_step_positions(self, rows: slice | torch.Tensor) -> torch.Tensor:
+        if self.draft_uses_mrope:
+            return self.input_buffers.mrope_positions_buf[:, rows]
+        return self.input_buffers.positions_buf[rows]
 
     @nvtx_range("draft_multi_step", color="purple")
     def _run_multi_step_decode(
@@ -607,6 +636,11 @@ class Eagle(HiddenStateDrafter):
         torch.add(cache_start, 1, out=draft_seq_lens)
 
         positions = cache_start.repeat_interleave(lanes)
+        rope_delta = (
+            self.input_buffers.mrope_position_deltas_buf[:bs].repeat_interleave(lanes)
+            if self.draft_uses_mrope
+            else None
+        )
         # Step i's write window: a chain's one advancing slot, or K lane slots per request.
         slot_starts = positions if self.tree_lanes is None else cache_start.clone()
 
@@ -699,7 +733,11 @@ class Eagle(HiddenStateDrafter):
                         if i == 0
                         else self._map_hot(draft_ids.reshape(-1))
                     ),
-                    positions=positions,
+                    positions=(
+                        positions
+                        if rope_delta is None
+                        else (positions + rope_delta).expand(3, -1)
+                    ),
                     captured_hidden_states=hidden,
                     spec_step_idx=i,
                     **history_kwargs,
@@ -1323,7 +1361,7 @@ class Eagle(HiddenStateDrafter):
                 logits_output = self.draft_model_runner.forward(
                     ctx=ctx,
                     input_ids=ib.shifted_prefill_ids_buf[:bs],
-                    positions=ib.positions_buf[:bs],
+                    positions=self._first_step_positions(slice(0, bs)),
                     captured_hidden_states=buffers.hidden_in[:bs],
                     spec_step_idx=0,
                 )

@@ -114,7 +114,23 @@ def test_publish_wrapped_and_empty_slots_preserves_public_guards():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
-def test_direct_verify_matches_packed_with_padding_and_fold():
+@pytest.mark.parametrize(
+    "paged,t,bits,batch,heads_per_key",
+    [
+        (False, 4, None, 4, 3),
+        (True, 4, None, 4, 3),
+        # The flushing page sets the highest of seven page bits.
+        (True, 4, 7, 4, 3),
+        # Three heads per CTA exercise the compact flush loop.
+        (True, 4, 23, 35, 3),
+        # T >= 5 and four heads per CTA select kernel_early on Rubin.
+        (True, 6, None, 64, 4),
+        (True, 6, 23, 64, 4),
+    ],
+)
+def test_direct_verify_matches_flashinfer_with_padding_and_fold(
+    paged, t, bits, batch, heads_per_key
+):
     if torch.cuda.get_device_capability() != (10, 7):
         pytest.skip("requires SM107")
     from flashinfer.gdn_kernels.gdn_replay_mtp_umma_rubin import (
@@ -126,7 +142,8 @@ def test_direct_verify_matches_packed_with_padding_and_fold():
 
     dev = torch.device("cuda")
     gen = torch.Generator(device=dev).manual_seed(741)
-    batch, t, h, hv, dim = 4, 4, 2, 6, 128
+    h = 2 if batch == 4 else 16
+    hv, dim = h * heads_per_key, 128
 
     def random(shape, dtype):
         return (torch.randn(shape, device=dev, generator=gen) * 0.05).to(dtype)
@@ -138,9 +155,15 @@ def test_direct_verify_matches_packed_with_padding_and_fold():
     ]
     ba = random((batch, t, 128 + 2 * hv), torch.bfloat16)
     b, a = ba[..., 128:].split(hv, dim=-1)
-    pages = torch.tensor([0, 2, -1, 1], device=dev, dtype=torch.int32)
-    lengths = torch.tensor([0, 3, 0, 14], device=dev, dtype=torch.int32)
-    bases = torch.tensor([0, 31, 0, 24], device=dev, dtype=torch.int32)
+
+    def rows(values, padding):
+        return torch.tensor(
+            values + [padding] * (batch - len(values)), device=dev, dtype=torch.int32
+        )
+
+    pages = rows([0, 2, -1, 1], -1)
+    lengths = rows([0, 3, 0, 14], 0)
+    bases = rows([0, 31, 0, 24], 0)
     al = random((hv,), torch.float32)
     dt = random((hv,), torch.float32)
     state = random((3, hv, dim, dim), torch.float16)
@@ -167,33 +190,180 @@ def test_direct_verify_matches_packed_with_padding_and_fold():
         cache_base=bases,
         output=reference,
         scale=dim**-0.5,
-        flush_min=13,
+        flush_min=17 - t,
         use_qk_l2norm_in_kernel=True,
         restart_hist_on_flush=False,
         persistent=False,
     )
-    result = verify_fp16_history(
-        q,
-        k,
-        v,
-        a=a,
-        b=b,
-        A_log=al,
-        dt_bias=dt,
-        state=state,
-        pages=pages,
-        keys=keys,
-        updates=updates,
-        gates=gates,
-        lengths=lengths,
-        bases=bases,
-        output=out,
-        scale=dim**-0.5,
-        flush_min=13,
-    )
+    state_pages = None
+    if paged:
+        # Cross 2**31 elements once for each addressing scheme.
+        far = 73 if batch == 4 else 5
+        stride = 61_341_696 // 2 if batch == 4 else (hv + 1) * dim * dim
+        physical = [4, far, 2]
+        state_pages = rows([4, 2, 0, far], 0)
+        pool = torch.empty_strided(
+            (far + 1, hv, dim, dim),
+            (stride, dim * dim, dim, 1),
+            device=dev,
+            dtype=state.dtype,
+        )
+        pool[0].fill_(-10)
+        pool[physical] = state
+        state = pool
+        if bits is not None:
+            pages = torch.where(pages < 0, -1, (pages << bits) | state_pages)
+            state_pages = None
+
+    def verify(bases_fp16, indices):
+        n = indices.numel()
+        return verify_fp16_history(
+            q[:n],
+            k[:n],
+            v[:n],
+            a=a[:n],
+            b=b[:n],
+            A_log=al,
+            dt_bias=dt,
+            state=bases_fp16,
+            state_pages=state_pages[:n] if state_pages is not None else None,
+            packed_page_bits=bits,
+            pages=indices,
+            keys=keys,
+            updates=updates,
+            gates=gates,
+            lengths=lengths[:n],
+            bases=bases[:n],
+            output=out[:n],
+            scale=dim**-0.5,
+            flush_min=17 - t,
+        )
+
+    result = verify(state, pages)
+    if paged:
+        from utils import assert_no_cute_compile
+
+        # Vary batch, leading stride and pool size without touching a live row.
+        with assert_no_cute_compile():
+            verify(state[::2], torch.full_like(pages[:2], -1))
+        assert torch.all(state[0] == -10)
+        state = state[physical]
     assert result.data_ptr() == out.data_ptr()
     assert torch.all(out[2] == -9)
     for actual, wanted in zip(
         (out, state, keys, updates, gates), (reference, *expected), strict=True
     ):
         assert torch.equal(actual, wanted)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
+def test_paged_seed_and_publish_across_state_groups():
+    dev = torch.device("cuda")
+    stride = 61_341_696 // 2
+    # Reversed group order. The second row moves an existing FP16 base
+    # while the first seeds from a shared checkpoint or a cold start.
+    public = torch.empty_strided(
+        (2, 74, 1, 128, 128),
+        (128 * 128, stride, 128 * 128, 128, 1),
+        device=dev,
+        dtype=torch.bfloat16,
+    )
+    public[:, 0].fill_(-9)
+    public[:, 1].fill_(0.375)
+    base = public.view(torch.float16)
+    base[:, 2].fill_(1.0009765625)
+    reads = torch.tensor([[1, 2], [0, 2]], dtype=torch.int32, device=dev)
+    writes = torch.tensor([[73, 3], [3, 73]], dtype=torch.int32, device=dev)
+    slots = torch.tensor([2, 1], device=dev)
+    cursors = torch.zeros((4, 2), dtype=torch.int32, device=dev)
+    cursors[1, 1] = 1
+    addresses = torch.tensor(
+        [t.data_ptr() for t in public], device=dev, dtype=torch.uint64
+    )
+    strides = torch.tensor([stride, stride], device=dev)
+    groups = torch.tensor([1, 0], device=dev)
+    bases = cursors.new_zeros(4)
+    fi_slots, lengths, starts, heads = cursors.new_empty((4, 2))
+    prepare_fp16_history(
+        slots,
+        cursors,
+        bases,
+        fi_slots,
+        lengths,
+        starts,
+        heads,
+        cursors.new_empty(3),
+        reads,
+        writes,
+        addresses,
+        strides,
+        groups,
+        None,
+        2,
+        paged_shape=(1, 128, 128),
+    )
+    assert torch.all(base[0, 3] == 0)
+    assert torch.all(base[1, 73] == 0.375)
+    assert torch.equal(base[0, 73], base[0, 2])
+    assert torch.equal(base[1, 3], base[1, 2])
+    keys = public.new_empty((2, 4, 1, 32, 128))
+    publish_fp16_history(
+        None,
+        keys,
+        keys.half(),
+        keys.new_empty((2, 4, 1, 32), dtype=torch.float32),
+        lengths=cursors[:, 0],
+        bases=bases,
+        slots=slots,
+        pages=writes,
+        state_addresses=addresses,
+        state_row_strides=strides,
+        group_indices=groups,
+    )
+    assert torch.all(public[:, 0] == -9)
+    assert torch.all(public[:, 1] == 0.375)
+    assert torch.all(public[0, 73] == 1)
+    assert torch.all(public[1, 73] == 0.375)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
+def test_pack_live_slot_and_page_extremes_without_affecting_acceptance():
+    # Every active row is already on its live page, so no seed or page
+    # allocation is needed to exercise the largest representable indices.
+    dev = torch.device("cuda")
+    slots = torch.tensor([1, 128, 129, 0, -1, 42, 19], device=dev)
+    pages = torch.tensor(
+        [[1, 2**23 - 1, 3, 4, 5, -1, 7]], device=dev, dtype=torch.int32
+    )
+    cursor = torch.ones((130, 2), device=dev, dtype=torch.int32)
+    packed, fi_slots, lengths, starts, heads = cursor.new_empty((5, 7))
+    rows = slots.new_zeros(1)
+    prepare_fp16_history(
+        slots,
+        cursor,
+        cursor.new_zeros(130),
+        fi_slots,
+        lengths,
+        starts,
+        heads,
+        cursor.new_empty(8),
+        pages,
+        pages,
+        rows.to(torch.uint64),
+        rows,
+        rows,
+        None,
+        6,
+        paged_shape=(1, 128, 128),
+        packed_rows=(packed, 23),
+    )
+    assert packed.tolist() == [
+        (1 << 23) | 1,
+        (128 << 23) | (2**23 - 1),
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+    ]
+    assert fi_slots.tolist() == [1, 128, -1, -1, -1, -1, -1]

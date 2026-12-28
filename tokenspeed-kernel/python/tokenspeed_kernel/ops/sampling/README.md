@@ -86,6 +86,11 @@ arithmetic and residual scan, replacing the batch gather with 64-bit row
 addressing so every sampling backend (chain, block, synthetic, and full) reads
 the proposal pool directly without a gather buffer.
 
+For finite top-k, Triton's `target_probs_from_pools` clears each tile of the
+dense target row while selecting that tile's candidates. The next launch
+merges candidates, applies top-p and scatters the normalized probabilities.
+This keeps excluded tokens at zero when the output buffer is reused.
+
 ## Packed probability sampling
 
 `sample_probs` draws from already filtered and normalized FP32 rows.
@@ -229,6 +234,15 @@ a point mass at the canonical argmax. Other rows draw from the distribution.
   pool offsets, the same `Philox4x32-10` counter (`RNG_TAG_DRAFT`), and the
   strict `CDF > u * mass` rule with lowest-index argmax fallback. The draw
   writes `next_tokens_out[:, step]` and prefetches the next bigram embedding.
+
+For direct recording on the CUDA matrix-multiply path, the first Markov
+stage specializes on the alignment of the vocabulary bound, pointers and
+row strides. This lets Triton vectorize masked loads and stores on aligned
+rows. The reduction can round differently. Bitwise and non-fused calls
+keep the existing reduction layout. L2 hints favor the intermediate
+workspace over base logits that are read only once. Scatter marks its
+proposal stores for early eviction. Normalization uses the default store
+policy for proposals recorded directly.
 
 ## Synthetic verify outputs
 

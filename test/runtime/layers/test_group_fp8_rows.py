@@ -195,11 +195,13 @@ def test_one_rank_input_norm_leaves_the_quantization_to_the_projection():
     x = torch.randn(32, 6144, device="cuda").bfloat16()
     residual = torch.randn(32, 6144, device="cuda").bfloat16()
     # No fused all-reduce on one rank: the same rows and no quantized copy.
-    hidden, new_residual, fp8 = manager.input_reduce_norm_group_fp8(x, residual.clone())
-    want = manager.input_reduce_norm(x, residual.clone())
+    hidden, new_residual, fp8 = manager.input_reduce_norm_group_fp8(
+        x, residual.clone(), ctx=None
+    )
+    want = manager.input_reduce_norm(x, residual.clone(), ctx=None)
     assert fp8 is None
     torch.testing.assert_close(hidden, want[0], rtol=0, atol=0)
     torch.testing.assert_close(new_residual, want[1], rtol=0, atol=0)
     # The first layer has no residual to add.
-    hidden, new_residual, fp8 = manager.input_reduce_norm_group_fp8(x, None)
+    hidden, new_residual, fp8 = manager.input_reduce_norm_group_fp8(x, None, ctx=None)
     assert fp8 is None and new_residual is x

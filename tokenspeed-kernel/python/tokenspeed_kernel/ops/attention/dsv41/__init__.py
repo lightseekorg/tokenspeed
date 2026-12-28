@@ -1391,11 +1391,10 @@ def index_topk(
     optional request IDs; invalid pages before each row's end are set to -inf
     in DeepGEMM's own rows, which TopK borrows with exclusive ends (a cleaned
     copy only when their stride misses DeepSelect's alignment). Blackwell
-    dense scoring (prefill, history_rows) scores the caller's whole batch:
-    packed keys plus per-row
-    cu_seq_len starts, without a 128MiB inner tile. The runtime keeps one
-    call's BF16 logits within index_logit_rows. DeepSelect borrows the MQA
-    view; invalid pages before each row's end are set to -inf in place.
+    dense scoring (prefill, history_rows) packs the keys once per call.
+    The runtime bounds each BF16 logits tile by index_logit_rows. Full
+    layers can share ranges and schedules for identical query tiles.
+    DeepSelect borrows the MQA view with invalid pages masked in place.
     Candidate block reduction only writes valid blocks and the final aligned
     prefetch segment. For paged and candidate-source scoring, native logits
     and their cleaned copy can coexist. Hopper retains its 32MiB paged /

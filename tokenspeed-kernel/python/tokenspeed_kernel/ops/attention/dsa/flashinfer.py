@@ -554,8 +554,7 @@ def _flashinfer_batch_invariant_dsa_impl(
         seen.add(rows)
     if lse is None:
         return result if out is None else out
-    # Rows with no local slots get LSE -inf, so DCP combines ignore their output.
-    lse = lse.masked_fill((lengths == 0)[:, None], -float("inf"))
+    # The core itself writes LSE -inf for rows with no local slots (contract test in test_dsa_batch_invariant_decode).
     return (result if out is None else out), lse
 
 
