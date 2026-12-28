@@ -40,8 +40,8 @@ verify every drafted node.
 
 A round, on one stream (every launch graph-capturable, sizes on the device):
 
-0. On the host, eagerly: ``next_round`` (the round count, and exec mode 1's
-   benchmark batch size).
+0. On the host, eagerly: ``next_round`` (the round count, its verify cap,
+   and exec mode 1's benchmark batch size).
 1. ``begin_round``: depth 0's decision, depth 1's slots (a width table
    round: every depth's slots and go flags and the round's counts, which its
    decisions leave as they are; its slots queue no work deltas).
@@ -51,7 +51,9 @@ A round, on one stream (every launch graph-capturable, sizes on the device):
    ``d`` drafts and leaves ``go[d + 1]`` one depth ahead), then draft depth
    ``d`` (``widths[d]`` lanes, children from ``cumu_starts[d]``) and queue
    its work deltas when ``work_sizes[d]`` (that node count). The work deltas
-   of every depth take ``past_verify_num`` as their verify width. The
+   of every depth take ``past_verify_num`` as their verify width (the batch
+   size's widest recent verify, at least its tier's floor bounded by the
+   round's verify cap). The
    decision that stops the round also writes ``verify_count`` and ``flat``
    and, in a sampled round, the next sampled round's planned stop depth.
 4. Rank the pool's best ``verify_count`` of ``cumu_count`` nodes;
@@ -84,6 +86,7 @@ from tokenspeed_kernel.ops.sampling.eagle_harness import (
     eagle_harness_policy_decide_tree,
     eagle_harness_policy_load,
     eagle_harness_policy_select_verify,
+    eagle_harness_policy_verify_cap_supported,
 )
 
 from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
@@ -101,7 +104,11 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
 __all__ = ["DevicePolicy", "write_round_slots"]
 
 
-# Scalars of the int32 state tensor (``State`` in eagle_harness_policy.cu).
+# Scalars of the int32 state tensor (``State`` in eagle_harness_policy.cu, up
+# to ``_TABLE_WIDTH``). ``_VERIFY_CAP``, the round's verify cap (next_round's),
+# is a Triton-build-only scalar the .cu enum does not know (its kernels never
+# touch the word, and on CUDA the cap is 0): a scalar added to that enum must
+# take a placeholder ``kVerifyCap`` first.
 (
     _TINY,
     _TIER,
@@ -124,8 +131,9 @@ __all__ = ["DevicePolicy", "write_round_slots"]
     _FLAT,
     _VERIFY_NUM,
     _TABLE_WIDTH,
+    _VERIFY_CAP,
     _NUM_STATE,
-) = range(22)
+) = range(23)
 # Rows of the slot tensor (``SlotRow``).
 _WIDTH_ROW, _CUMU_START_ROW, _WORK_SIZE_ROW, _GO_ROW, _NUM_SLOT_ROWS = range(5)
 # Columns of the batch table (``BatchCol``).
@@ -740,6 +748,14 @@ class DevicePolicy:
         self.publishes_verify_num = (
             not self.chain and not eagle_harness_device_chain_available()
         )
+        # Whether next_round takes a verify cap: host-launched tree rounds on
+        # policy kernels that read the cap word (the CUDA build's do not).
+        self.takes_verify_cap = (
+            self.publishes_verify_num and eagle_harness_policy_verify_cap_supported()
+        )
+        # The round's verify cap (state ``_VERIFY_CAP``, 0: none) as last
+        # written (on the host).
+        self._verify_cap_host = 0
         self.verify_host = torch.zeros((1,), dtype=torch.int64, pin_memory=True)
         self._verify_host_view = self.verify_host.numpy()
 
@@ -752,16 +768,46 @@ class DevicePolicy:
         self.verify_count = self._state[_VERIFY_COUNT : _VERIFY_COUNT + 1]
         self.verify_num = self._state[_VERIFY_NUM : _VERIFY_NUM + 1]
 
-    def next_round(self, batch_size: int) -> None:
+    def next_round(self, batch_size: int, verify_cap: int | None = None) -> None:
         """On the host before each round (its ``begin_round``) of
         ``batch_size`` requests (0: none): counts it, and in exec mode 1 reads
         the benchmark's batch size at its first round past one request, which
-        a batch cut may read. A load is enqueued on the current stream, the
-        rounds' stream.
+        a batch cut may read. Its verify cap (the online verify width,
+        ``online_w``; None: none, as ``verify_num_limit``) bounds its verify
+        floor and verify_num. Online rounds switch caps often, so a change
+        also moves the verify history, which sizes the draft budgets: a
+        narrower cap clamps it, a wider one (or none) restarts it at the cap
+        (a few rounds at a wider cap otherwise draft for the narrower one's
+        history). A load or cap write (on change) is enqueued on the current
+        stream, which each later ``begin_round`` follows.
 
         Raises:
             FileNotFoundError: Exec mode 1's benchmark config is missing then.
+            ValueError: ``verify_cap`` where not ``takes_verify_cap``, or
+                below 1.
         """
+        cap = self.verify_num_limit
+        if verify_cap is not None:
+            if not self.takes_verify_cap:
+                raise ValueError(
+                    "EAGLE-Harness online verify caps need host-launched tree "
+                    "rounds on policy kernels that read the cap"
+                )
+            if verify_cap < 1:
+                raise ValueError(
+                    f"an EAGLE-Harness verify cap is at least 1 (None: no cap), "
+                    f"got {verify_cap}"
+                )
+            cap = min(verify_cap, self.verify_num_limit)
+        previous = self._verify_cap_host or self.verify_num_limit
+        if cap < previous:
+            self._hist.clamp_(max=cap)
+        elif cap > previous:
+            self._hist.fill_(cap)
+        cap = cap if cap < self.verify_num_limit else 0
+        if cap != self._verify_cap_host:
+            self._state[_VERIFY_CAP].fill_(cap)
+            self._verify_cap_host = cap
         if self._benchmark_pending and batch_size > 1:
             benchmark_batch_size = first_rank_value(
                 self._benchmark_batch_size, self.file_group

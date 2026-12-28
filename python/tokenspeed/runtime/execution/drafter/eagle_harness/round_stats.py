@@ -33,10 +33,12 @@ __all__ = ["RoundStats"]
 class RoundStats:
     """Cumulative rounds and requests per live batch size bucket (sizes up to
     1, 2, 4, ..., 512), by verify width where the width table decides the
-    round (``w<W>``), else ``rule`` (the confidence rule; its width stays on
-    the device); rounds drafted after a prefill forward also count under
-    ``prefill``; and one request's verify forwards by the round's
-    ``verify_num`` and the verify width it ran at (``record_verify``). Every
+    round (``w<W>``; ``w0``: a W=0 round, which drafts no tree), else
+    ``rule`` (the confidence rule; its width stays on the device); rounds
+    drafted after a prefill forward also count under
+    ``prefill``; and the verify forwards that read their round's
+    ``verify_num`` (one request's or a batch's), by it and the verify width
+    they ran at (``record_verify``). Every
     ``interval`` rounds ``record`` returns a log line, so a window's counts
     are the difference of the lines at its ends.
 
@@ -61,8 +63,8 @@ class RoundStats:
 
     def record(self, bs: int, width: int | None, prefill: bool) -> str | None:
         """Book a round of ``bs`` live requests the table drew ``width`` for
-        (None: the confidence rule decided); the log line every ``interval``
-        rounds, else None."""
+        (None: the confidence rule decided; 0: a W=0 round); the log line
+        every ``interval`` rounds, else None."""
         kinds = self.counts.setdefault(self.bucket(bs), {})
         for kind in ("rule" if width is None else f"w{width}",) + (
             ("prefill",) if prefill else ()

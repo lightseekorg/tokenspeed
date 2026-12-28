@@ -61,6 +61,14 @@ def _count(value: int) -> torch.Tensor:
     return torch.tensor([value], dtype=torch.int32, device=_DEVICE)
 
 
+def _state_count(value: int, index: int) -> torch.Tensor:
+    """A device int32 ``[1]`` count at ``index`` of a state buffer, as the
+    policy holds ``verify_num`` (an odd index: not 16-byte aligned)."""
+    state = torch.zeros(32, dtype=torch.int32, device=_DEVICE)
+    state[index] = value
+    return state[index : index + 1]
+
+
 def _distinct_scores(rows: int, cols: int, generator: torch.Generator) -> torch.Tensor:
     """Scores in (0, 1) whose values and products almost surely never tie."""
     return (torch.rand((rows, cols), generator=generator) * 0.98 + 0.01).to(_DEVICE)
@@ -858,8 +866,10 @@ def test_residual_bonus_inverts_the_cdf_of_a_wide_row(vocab: int) -> None:
     assert torch.equal(predicts.view(bs, n)[:, -1].cpu().long(), expected)
 
 
-def _triton_tree_round(rows: int, depth: int, k: int = 2) -> None:
-    """One depth of the Triton build's tree kernels at ``rows`` live rows."""
+def _triton_tree_round(rows: int, depth: int, k: int = 2, verify_at: int = -1) -> None:
+    """One depth of the Triton build's tree kernels at ``rows`` live rows; the
+    verify tree's ``verify_num`` at ``verify_at`` of a state buffer (-1: a
+    tensor of its own)."""
     hidden_size, nodes, verify, num_slots = 64, 1024, 64, 64
 
     def zeros(*shape, dtype=torch.int64):
@@ -891,14 +901,16 @@ def _triton_tree_round(rows: int, depth: int, k: int = 2) -> None:
     eh_triton.triton_eagle_harness_write_verify_tree(
         indices, pool_tokens, pool_prev, zeros(rows, verify),
         zeros(rows, 16, dtype=torch.int32), zeros(rows, 16, dtype=torch.int32),
-        _count(rows), _count(k),
+        _count(rows), _count(k) if verify_at < 0 else _state_count(k, verify_at),
     )  # fmt: skip
 
 
 def test_triton_tree_kernels_do_not_recompile_across_rounds() -> None:
     """Row counts and depths are runtime arguments of the Triton build: rounds
-    at new batch sizes and depths reuse the compiled kernels."""
-    _triton_tree_round(rows=5, depth=2)
+    at new batch sizes and depths reuse the compiled kernels. So is the
+    verify tree's ``verify_num`` address: a W=0 round's own tensor reuses the
+    kernel the policy's state buffer compiled."""
+    _triton_tree_round(rows=5, depth=2, verify_at=19)
     with assert_no_triton_compile(
         eh_tree._draft_depth_update_kernel,
         eh_tree._update_node_data_kernel,
@@ -907,6 +919,7 @@ def test_triton_tree_kernels_do_not_recompile_across_rounds() -> None:
     ):
         for rows, depth in ((1, 1), (16, 16), (17, 31), (32, 3)):
             _triton_tree_round(rows=rows, depth=depth)
+            _triton_tree_round(rows=rows, depth=depth, verify_at=rows % 4)
 
 
 def _triton_sampled_round(bs: int, slot_base: int, launch: int, width: int) -> None:
