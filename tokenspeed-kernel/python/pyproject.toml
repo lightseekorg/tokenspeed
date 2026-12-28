@@ -12,3 +12,4 @@ dynamic = ["version", "dependencies"]
 
 [project.optional-dependencies]
 foundry = ["foundry-core==0.1.0"]
+profiling = ["PyYAML>=6", "nvidia-ml-py>=13.580.82"]
