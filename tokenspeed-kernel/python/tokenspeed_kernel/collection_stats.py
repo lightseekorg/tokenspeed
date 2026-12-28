@@ -3325,6 +3325,15 @@ class _ReportCache:
         if dir_matches:
             dir_matches.sort(key=lambda m: Path(m["util_path"]).name)
             return dir_matches[0]
+        # Backward-compatible raw '<dir>:<summary_prefix>' lookup when unambiguous
+        # (e.g. --default-run 2026-12-28T05:12:rank-1).
+        raw_matches = [
+            meta
+            for meta in runs_list
+            if f"{Path(meta['dir']).name}:{meta['summary_prefix']}" == run_id
+        ]
+        if len(raw_matches) == 1:
+            return raw_matches[0]
         raise KeyError(f"Unknown run: {run_id}")
 
     def get_report(

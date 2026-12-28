@@ -1997,6 +1997,53 @@ def test_server_revalidates_bare_dir_cache_and_rejects_colon_prefix_alias(
             ) as resp:
                 seen_ranks.add(json.loads(resp.read().decode("utf-8"))["rank"])
         assert seen_ranks == {0, 1}
+        # Ambiguous raw '<dir>:<prefix>' string matching both runs must be rejected.
+        with pytest.raises(urllib.error.HTTPError) as exc_ambig_raw:
+            urllib.request.urlopen(
+                f"{base}/api/report?run={urllib.parse.quote('run:rank-0.w:rank-1', safe='')}",
+                timeout=5,
+            )
+        assert exc_ambig_raw.value.code == 404
     finally:
         server.shutdown()
         server.server_close()
+
+    # 6. Unambiguous raw '--default-run <dir>:<summary_prefix>' with ':' or '%' in dir name
+    # opens the home page and resolves to the run's canonical escaped ID.
+    ts_root = tmp_path / "ts_default_root"
+    ts_dir = ts_root / "2026-12-28T05:12" / "utilization"
+    ts_dir.mkdir(parents=True)
+    (ts_dir / "rank-0.cupti-utilization.json").write_text(
+        _minimal_util(0), encoding="utf-8"
+    )
+    (ts_dir / "rank-1.cupti-utilization.json").write_text(
+        _minimal_util(1), encoding="utf-8"
+    )
+    pct_dir = ts_root / "load%50" / "utilization"
+    pct_dir.mkdir(parents=True)
+    (pct_dir / "rank-2.cupti-utilization.json").write_text(
+        _minimal_util(2), encoding="utf-8"
+    )
+    ts_server = make_http_server(
+        ts_root, host="127.0.0.1", port=0, default_run="2026-12-28T05:12:rank-1"
+    )
+    ts_port = ts_server.server_address[1]
+    ts_thread = threading.Thread(target=ts_server.serve_forever, daemon=True)
+    ts_thread.start()
+    try:
+        ts_base = f"http://127.0.0.1:{ts_port}"
+        with urllib.request.urlopen(f"{ts_base}/", timeout=5) as resp:
+            assert resp.status == 200
+            home_html = resp.read().decode("utf-8")
+        assert '"run_id":"grow-r1"' in home_html
+        assert '"2026-12-28T05%3A12:rank-1"' in home_html
+        with urllib.request.urlopen(
+            f"{ts_base}/api/report?run={urllib.parse.quote('load%50:rank-2', safe='')}",
+            timeout=5,
+        ) as resp:
+            pct_rep = json.loads(resp.read().decode("utf-8"))
+        assert pct_rep["rank"] == 2
+        assert pct_rep["server_run_id"] == "load%2550:rank-2"
+    finally:
+        ts_server.shutdown()
+        ts_server.server_close()
