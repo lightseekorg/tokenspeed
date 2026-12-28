@@ -198,3 +198,16 @@ versus 22.8&nbsp;microseconds at 1,152 rows and 465.6&nbsp;microseconds versus
 views with a non-unit hidden stride select `torch_mhc_stream_mean` on GPUs and
 NPUs, while tensors on any other device are averaged with `residual.mean(dim=1)`
 without going through kernel selection.
+
+## Blackwell CuTe DSL mHC boundary
+
+On SM100/SM103/SM107, `try_mhc_shifted_post_pre_norm_quantize_fp8` dispatches
+four-stream (`hc=4`) decode boundaries up to 336 token rows to the CuTe DSL
+`MhcBoundaryKernel` (`cute_dsl/mhc_boundary.py`), keeping larger batches on
+DeepGEMM's `MegaMHC`. The kernel extends the shifted post-combine and pre-norm
+pass with coalesced group-32 FP8 quantization, optional MegaMoE routed/shared
+UTCCP scale staging (`y_fp8_out`, `y_routed_sf_out`, `y_shared_sf_out`),
+optional `store_y_bf16=False` when downstream consumers read only FP8, and a
+multi-wave cluster grid so batches up to 336 rows avoid persistent-loop
+register spills. Global row offsets are widened to `int64` and the CuTe compile
+cache keys only on static shape, output-mode, and layout invariants.

@@ -117,6 +117,7 @@ def test_shifted_mhc_matches_reference(tokens, hidden, iters):
 
 @pytest.mark.parametrize("enable_pdl", [False, True])
 def test_packed_decode_mhc_replays_new_inputs_and_weights(enable_pdl, request):
+    """Verify BF16 packed decode mHC across single- and multi-wave graphs."""
     previous = pdl_enabled()
     request.addfinalizer(lambda: pdl_enabled(previous))
     pdl_enabled(enable_pdl)
@@ -127,16 +128,37 @@ def test_packed_decode_mhc_replays_new_inputs_and_weights(enable_pdl, request):
 
     with assert_no_cute_compile():
         args["pre"] = args["pre"].t().contiguous().t()
-        assert try_mhc_decode_boundary(**args, packed_weight=packed) is None
-        for rows in (0, 1, 15, 126, 224, 230, 336, 337):
+        assert (
+            try_mhc_decode_boundary(
+                **args,
+                packed_weight=packed,
+                quantize_mode="none",
+                store_y_bf16=True,
+            )
+            is None
+        )
+        for rows in (0, 1, 15, 126, 224, 230, 336, 337, 864, 1440):
             args = _inputs(rows, 5120, 20)
             weight = args.pop("weight")
-            if rows in (0, 337):
-                assert try_mhc_decode_boundary(**args, packed_weight=packed) is None
+            if rows == 0:
+                assert (
+                    try_mhc_decode_boundary(
+                        **args,
+                        packed_weight=packed,
+                        quantize_mode="none",
+                        store_y_bf16=True,
+                    )
+                    is None
+                )
                 continue
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
-                outputs = try_mhc_decode_boundary(**args, packed_weight=packed)
+                outputs = try_mhc_decode_boundary(
+                    **args,
+                    packed_weight=packed,
+                    quantize_mode="none",
+                    store_y_bf16=True,
+                )
             assert outputs is not None
             for _ in range(2):
                 args["residual"].normal_()
@@ -146,6 +168,324 @@ def test_packed_decode_mhc_replays_new_inputs_and_weights(enable_pdl, request):
                 expected = _reference(dict(args, weight=weight))
                 for got, ref in zip(outputs, expected, strict=True):
                     torch.testing.assert_close(got, ref, atol=0.02, rtol=0.01)
+
+
+def _shared_utccp_rows(tokens: int, block_m: int, device: torch.device) -> torch.Tensor:
+    """Return MegaMoE shared-expert UTCCP scale row indices for each token."""
+    aligned = (block_m + 127) // 128 * 128
+    rows = []
+    for token in range(tokens):
+        m_in_block = token % block_m
+        rows.append(
+            (token // block_m) * aligned
+            + (m_in_block // 128) * 128
+            + (m_in_block % 32) * 4
+            + (m_in_block % 128) // 32
+        )
+    return torch.tensor(rows, dtype=torch.int64, device=device)
+
+
+def _unpack_ue8m0_exponents(packed: torch.Tensor) -> torch.Tensor:
+    """Unpack int32 packed UE8M0 scale words into int32 per-group exponents."""
+    shifts = torch.arange(4, device=packed.device) * 8
+    return ((packed[..., None] >> shifts) & 255).flatten(-2).to(torch.int32)
+
+
+def test_packed_decode_mhc_fp8_matches_reference_and_skips_y_bf16():
+    """Verify packed FP8 decode mHC parity, y_bf16 elision, and no compiles."""
+    args = _inputs(16, 5120, 20)
+    packed = prepare_mhc_decode_weight(args.pop("weight"), 20, out=None)
+    if packed is None:
+        pytest.skip("requires the 16-CTA CuTe DSL mHC boundary")
+
+    with assert_no_cute_compile():
+        for rows in (1, 15, 16, 17, 126, 230, 336, 337, 864, 960, 1440):
+            case = _inputs(rows, 5120, 20)
+            weight = case.pop("weight")
+            # Exercise zero and sub-threshold groups (min_amax = 1e-4).
+            case["x"][0, :32] = 0.0
+            case["residual"][0, :, :32] = 0.0
+            case["x"][-1, 32:64] = 1.0e-7
+            case["residual"][-1, :, 32:64] = 1.0e-7
+            assert prepare_mhc_decode_weight(weight, 20, out=packed) is packed
+
+            with_bf16 = try_mhc_decode_boundary(
+                **case,
+                packed_weight=packed,
+                quantize_mode="packed",
+                store_y_bf16=True,
+            )
+            without_bf16 = try_mhc_decode_boundary(
+                **case,
+                packed_weight=packed,
+                quantize_mode="packed",
+                store_y_bf16=False,
+            )
+            assert with_bf16 is not None and without_bf16 is not None
+            assert with_bf16[1] is not None and without_bf16[1] is None
+
+            # Parity against FP32 reference and MegaMHC FP8 when available.
+            ref = _reference(dict(case, weight=weight))
+            for got, expected in zip(with_bf16[:5], ref, strict=True):
+                torch.testing.assert_close(got, expected, atol=0.02, rtol=0.01)
+            mega = try_mhc_shifted_post_pre_norm_quantize_fp8(**case, weight=weight)
+            if mega is not None:
+                for got, expected in zip(with_bf16[:5], mega[:5], strict=True):
+                    torch.testing.assert_close(got, expected, atol=0.02, rtol=0.01)
+
+            # Bit-exact group-32 E4M3 codes and MN-major packed UE8M0 scales.
+            y_bf16, codes, scales = with_bf16[1], with_bf16[5], with_bf16[6]
+            assert codes.dtype == torch.float8_e4m3fn and codes.shape == (rows, 5120)
+            assert scales.dtype == torch.int32 and scales.shape == (rows, 5120 // 128)
+            assert scales.stride() == (1, (rows + 3) // 4 * 4)
+            expected_codes, expected_exp = quantize_fp8_ue8m0_groups(
+                y_bf16, 32, min_amax=1e-4
+            )
+            torch.testing.assert_close(
+                _unpack_ue8m0_exponents(scales), expected_exp, atol=0, rtol=0
+            )
+            torch.testing.assert_close(
+                codes.view(torch.uint8),
+                expected_codes.view(torch.uint8),
+                atol=0,
+                rtol=0,
+            )
+
+            # store_y_bf16=False must produce bit-identical residual, mixes,
+            # codes, and scales.
+            for idx in (0, 2, 3, 4, 6):
+                torch.testing.assert_close(
+                    without_bf16[idx], with_bf16[idx], atol=0, rtol=0
+                )
+            torch.testing.assert_close(
+                without_bf16[5].view(torch.uint8),
+                with_bf16[5].view(torch.uint8),
+                atol=0,
+                rtol=0,
+            )
+
+        # Verify CUDA-graph capture and replay with store_y_bf16=False.
+        graph_case = _inputs(864, 5120, 20)
+        graph_weight = graph_case.pop("weight")
+        assert prepare_mhc_decode_weight(graph_weight, 20, out=packed) is packed
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            graph_out = try_mhc_decode_boundary(
+                **graph_case,
+                packed_weight=packed,
+                quantize_mode="packed",
+                store_y_bf16=False,
+            )
+        assert graph_out is not None and graph_out[1] is None
+        for _ in range(2):
+            graph_case["residual"].normal_()
+            graph_weight.neg_()
+            assert prepare_mhc_decode_weight(graph_weight, 20, out=packed) is packed
+            graph.replay()
+            eager_out = try_mhc_decode_boundary(
+                **graph_case,
+                packed_weight=packed,
+                quantize_mode="packed",
+                store_y_bf16=True,
+            )
+            assert eager_out is not None
+            for idx in (0, 2, 3, 4, 6):
+                torch.testing.assert_close(
+                    graph_out[idx], eager_out[idx], atol=0, rtol=0
+                )
+            torch.testing.assert_close(
+                graph_out[5].view(torch.uint8),
+                eager_out[5].view(torch.uint8),
+                atol=0,
+                rtol=0,
+            )
+            ref = _reference(dict(graph_case, weight=graph_weight))
+            for got, expected in zip(eager_out[:5], ref, strict=True):
+                torch.testing.assert_close(got, expected, atol=0.02, rtol=0.01)
+
+
+def test_packed_decode_mhc_mega_moe_staging_matches_reference():
+    """Verify MegaMoE direct-staged decode mHC scales and zero recompiles."""
+    args = _inputs(16, 5120, 20)
+    packed = prepare_mhc_decode_weight(args.pop("weight"), 20, out=None)
+    if packed is None:
+        pytest.skip("requires the 16-CTA CuTe DSL mHC boundary")
+
+    hidden = 5120
+    capacity = 2048
+    shared_storage = torch.full(
+        (hidden // 128, capacity), -1, dtype=torch.int32, device="cuda"
+    ).mT
+
+    with assert_no_cute_compile():
+        for rows, block_m in (
+            (1, 16),
+            (17, 32),
+            (65, 48),
+            (200, 64),
+            (336, 128),
+            (337, 192),
+            (864, 192),
+            (1440, 256),
+        ):
+            case = _inputs(rows, hidden, 20)
+            weight = case.pop("weight")
+            assert prepare_mhc_decode_weight(weight, 20, out=packed) is packed
+            shared_storage.fill_(-1)
+            y_fp8_out = torch.empty(
+                (rows, hidden), dtype=torch.float8_e4m3fn, device="cuda"
+            )
+            y_routed_sf_out = torch.empty(
+                (rows, hidden // 128), dtype=torch.int32, device="cuda"
+            )
+            y_shared_sf_out = shared_storage[:rows]
+
+            outputs = try_mhc_decode_boundary(
+                **case,
+                packed_weight=packed,
+                quantize_mode="mega_moe",
+                store_y_bf16=True,
+                y_fp8_out=y_fp8_out,
+                y_routed_sf_out=y_routed_sf_out,
+                y_shared_sf_out=y_shared_sf_out,
+                shared_sf_block_m=block_m,
+            )
+            assert outputs is not None
+            assert outputs[5] is y_fp8_out and outputs[6] is y_routed_sf_out
+            y_bf16 = outputs[1]
+            assert y_bf16 is not None
+
+            expected_codes, expected_exp = quantize_fp8_ue8m0_groups(
+                y_bf16, 32, min_amax=1e-4
+            )
+            torch.testing.assert_close(
+                y_fp8_out.view(torch.uint8),
+                expected_codes.view(torch.uint8),
+                atol=0,
+                rtol=0,
+            )
+            torch.testing.assert_close(
+                _unpack_ue8m0_exponents(y_routed_sf_out),
+                expected_exp,
+                atol=0,
+                rtol=0,
+            )
+            shared_rows = _shared_utccp_rows(rows, block_m, y_bf16.device)
+            torch.testing.assert_close(
+                shared_storage[shared_rows], y_routed_sf_out, atol=0, rtol=0
+            )
+            untouched = torch.ones(capacity, dtype=torch.bool, device="cuda")
+            untouched[shared_rows] = False
+            assert (shared_storage[untouched] == -1).all()
+
+        # Verify CUDA-graph capture and replay for direct MegaMoE staging.
+        g_rows, g_block_m = 864, 192
+        g_case = _inputs(g_rows, hidden, 20)
+        g_weight = g_case.pop("weight")
+        assert prepare_mhc_decode_weight(g_weight, 20, out=packed) is packed
+        shared_storage.fill_(-1)
+        g_fp8 = torch.empty((g_rows, hidden), dtype=torch.float8_e4m3fn, device="cuda")
+        g_routed_sf = torch.empty(
+            (g_rows, hidden // 128), dtype=torch.int32, device="cuda"
+        )
+        g_shared_sf = shared_storage[:g_rows]
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            g_out = try_mhc_decode_boundary(
+                **g_case,
+                packed_weight=packed,
+                quantize_mode="mega_moe",
+                store_y_bf16=True,
+                y_fp8_out=g_fp8,
+                y_routed_sf_out=g_routed_sf,
+                y_shared_sf_out=g_shared_sf,
+                shared_sf_block_m=g_block_m,
+            )
+        assert g_out is not None and g_out[1] is not None
+        g_shared_rows = _shared_utccp_rows(g_rows, g_block_m, g_fp8.device)
+        for _ in range(2):
+            g_case["residual"].normal_()
+            g_weight.neg_()
+            assert prepare_mhc_decode_weight(g_weight, 20, out=packed) is packed
+            graph.replay()
+            expected_codes, expected_exp = quantize_fp8_ue8m0_groups(
+                g_out[1], 32, min_amax=1e-4
+            )
+            torch.testing.assert_close(
+                g_fp8.view(torch.uint8),
+                expected_codes.view(torch.uint8),
+                atol=0,
+                rtol=0,
+            )
+            torch.testing.assert_close(
+                _unpack_ue8m0_exponents(g_routed_sf), expected_exp, atol=0, rtol=0
+            )
+            torch.testing.assert_close(
+                shared_storage[g_shared_rows], g_routed_sf, atol=0, rtol=0
+            )
+
+
+def test_packed_decode_mhc_handles_int64_offsets_past_2gb():
+    """Verify multi-wave packed decode mHC stays exact past 2**31 elements."""
+    # 108,000 * 4 * 5120 = 2.21e9 > 2**31 elements (~4.42 GB per residual).
+    rows, hidden = 108_000, 5120
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < 16 << 30:
+        pytest.skip("requires at least 16 GiB free GPU memory for >2**31 test")
+    args = _inputs(16, hidden, 20)
+    weight = args.pop("weight")
+    packed = prepare_mhc_decode_weight(weight, 20, out=None)
+    if packed is None:
+        pytest.skip("requires the 16-CTA CuTe DSL mHC boundary")
+
+    x = torch.zeros((rows, hidden), dtype=torch.bfloat16, device="cuda")
+    residual = torch.zeros((rows, 4, hidden), dtype=torch.bfloat16, device="cuda")
+    pre = torch.full((rows, 4), 0.25, dtype=torch.float32, device="cuda")
+    post = torch.full((rows, 4), 0.5, dtype=torch.float32, device="cuda")
+    comb = torch.full((rows, 4, 4), 0.25, dtype=torch.float32, device="cuda")
+    # Populate the far end past 2**31 elements so int32 wraparound fails.
+    tail = 32
+    tail_case = _inputs(tail, hidden, 20)
+    x[-tail:].copy_(tail_case["x"])
+    residual[-tail:].copy_(tail_case["residual"])
+    pre[-tail:].copy_(tail_case["pre"])
+    post[-tail:].copy_(tail_case["post"])
+    comb[-tail:].copy_(tail_case["comb"])
+
+    with assert_no_cute_compile():
+        outputs = try_mhc_decode_boundary(
+            x,
+            residual,
+            pre,
+            post,
+            comb,
+            packed,
+            tail_case["scale"],
+            tail_case["base"],
+            tail_case["rms_eps"],
+            tail_case["hc_eps"],
+            20,
+            tail_case["norm_weight"],
+            tail_case["norm_eps"],
+            quantize_mode="packed",
+            store_y_bf16=True,
+        )
+    assert outputs is not None
+    ref = _reference(dict(tail_case, weight=weight))
+    for got, expected in zip(outputs[:5], ref, strict=True):
+        torch.testing.assert_close(got[-tail:], expected, atol=0.02, rtol=0.01)
+    expected_codes, expected_exp = quantize_fp8_ue8m0_groups(
+        outputs[1][-tail:], 32, min_amax=1e-4
+    )
+    torch.testing.assert_close(
+        outputs[5][-tail:].view(torch.uint8),
+        expected_codes.view(torch.uint8),
+        atol=0,
+        rtol=0,
+    )
+    torch.testing.assert_close(
+        _unpack_ue8m0_exponents(outputs[6][-tail:]), expected_exp, atol=0, rtol=0
+    )
 
 
 @pytest.mark.parametrize(

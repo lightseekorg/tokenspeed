@@ -4242,11 +4242,14 @@ class V41HCJoined:
         return residual
 
 
+# BF16 attention cutoff where packed CuTe mHC beats overlapped local HC.
 _MHC_ATTN_MAX_ROWS = 16
 # SM103 decode crossover where MegaMHC FP8 + DeepGEMM wq_a_wkv beats the
-# overlapped Triton mHC + FlashInfer projection path.
+# overlapped Triton mHC + FlashInfer projection path when packed CuTe is absent.
 _MHC_ATTN_MEGA_MIN_ROWS = 385
-# FFN performance cutoff, currently equal to mhc_boundary.SINGLE_WAVE_ROWS.
+# Single-wave packed CuTe cutoff, equal to mhc_boundary.SINGLE_WAVE_ROWS.
+# Above 336 rows on SM100-family GPUs, MegaMHC's full-SM UMMA pipeline beats
+# multi-wave packed CuTe.
 _MHC_FFN_MAX_ROWS = 336
 
 
@@ -4318,6 +4321,7 @@ def _v41_hc_post_pre(
     sinkhorn_iters: int,
     prefer_overlap: bool,
     quantize_fp8: bool,
+    store_y_bf16: bool,
     fp8_staging: MegaMoEStagingBuffers | None,
     routed_out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ):
@@ -4326,12 +4330,36 @@ def _v41_hc_post_pre(
     Missing outputs are computed in the consumer's stream fork, preserving
     input/coefficient overlap on the local path.
 
+    Args:
+        residual: Current BF16 residual streams ``[rows, 4, hidden]``.
+        pre_mix: Carried FP32 pre-mix ``[rows, 4]`` for collapsing ``residual``.
+        pending: Pending post update or already-joined boundary from the
+            previous sublayer, or None when no post is pending.
+        hc_weights: ``(fn, scale, base)`` weights for the consumer's mixes.
+        packed_weight: Packed CuTe DSL decode mixer weight, or None to bypass
+            the packed decode boundary.
+        norm: Consumer input RMSNorm module.
+        hc_norm_eps: Epsilon for coefficient RMS normalization.
+        hc_eps: Epsilon for pre-mix and Sinkhorn normalization.
+        sinkhorn_iters: Number of Sinkhorn normalization iterations.
+        prefer_overlap: Whether to prefer overlapped local HC when packed CuTe
+            does not serve the boundary.
+        quantize_fp8: Whether to emit FP8 codes and group-32 scales alongside
+            the join.
+        store_y_bf16: Whether the fused packed decode boundary writes the BF16
+            normalized input. Set False only when an FP8 consumer reads
+            ``quantized`` exclusively and no BF16 consumer reads ``x``.
+        fp8_staging: Optional MegaMoE symmetric-buffer views for direct FP8
+            and routed/shared scale staging.
+        routed_out: Optional Ascend routed FP8 destination views.
+
     Returns:
         Tuple ``(residual, x, mixes, quantized)`` containing the completed
-        residual, optional normalized input, optional consumer coefficients,
+        residual, optional normalized BF16 input (None when not computed or
+        elided with ``store_y_bf16=False``), optional consumer coefficients,
         and optional quantized outputs. Attention consumes MXFP8Rows with
-        row-addressable scales from MegaMHC or swizzled scales from the
-        routed all-reduce. The FFN consumes its routed destinations or
+        row-addressable scales from packed CuTe or MegaMHC, or swizzled scales
+        from the routed all-reduce. The FFN consumes its routed destinations or
         MegaMoE staging views. No quantized output is returned otherwise.
     """
     if pending is None:
@@ -4360,8 +4388,22 @@ def _v41_hc_post_pre(
             fp8_out=fp8_out,
         )
         return residual, x, None, fp8_out
-    if packed_weight is not None:
+    if packed_weight is not None and routed_out is None:
         _, scale, base = hc_weights
+        if fp8_staging is not None:
+            quantize_mode = "mega_moe"
+            staging_kwargs = {
+                "y_fp8_out": fp8_staging.x,
+                "y_routed_sf_out": fp8_staging.x_sf,
+                "y_shared_sf_out": fp8_staging.shared_x_sf,
+                "shared_sf_block_m": fp8_staging.shared_block_m,
+            }
+        elif quantize_fp8:
+            quantize_mode = "packed"
+            staging_kwargs = {}
+        else:
+            quantize_mode = "none"
+            staging_kwargs = {}
         shifted = try_mhc_decode_boundary(
             pending.x,
             residual,
@@ -4376,8 +4418,22 @@ def _v41_hc_post_pre(
             sinkhorn_iters,
             norm.weight,
             norm.variance_epsilon,
+            quantize_mode=quantize_mode,
+            store_y_bf16=store_y_bf16,
+            **staging_kwargs,
         )
         if shifted is not None:
+            if quantize_mode == "mega_moe":
+                residual, x, pre, post, comb, *_ = shifted
+                return residual, x, (pre, post, comb), fp8_staging.x_quantized
+            if quantize_mode == "packed":
+                residual, x, pre, post, comb, codes, scales = shifted
+                return (
+                    residual,
+                    x,
+                    (pre, post, comb),
+                    MXFP8Rows(codes, scales, "rowwise"),
+                )
             residual, x, pre, post, comb = shifted
             return residual, x, (pre, post, comb), None
     if not prefer_overlap:
@@ -4720,21 +4776,21 @@ class DeepseekV41DecoderLayer(nn.Module):
         # Decode graphs on HIP run the coefficient branch in line, so the
         # fused join is faster there; eager decode takes it too, which keeps
         # the warmups on the captured kernels. Above _MHC_FFN_MAX_ROWS on CUDA,
-        # MegaMHC with direct FP8 staging beats the overlapped local path.
+        # MegaMHC with direct FP8 staging beats both multi-wave packed CuTe and
+        # the overlapped local path.
         prefer_ffn_overlap = (
             decode_hc
             and can_overlap
             and graph_branches_overlap()
             and x.shape[0] <= _MHC_FFN_MAX_ROWS
         )
-        # A MegaMHC join writes MegaMoE's FP8 activations and scales directly;
-        # under CUDA-graph capture, forward_mega_moe keeps routing_out=None so
-        # stage_mega_moe_routing_inputs still masks filler rows via
-        # mega_moe_live_requests.
+        # Packed CuTe decode or MegaMHC writes MegaMoE's FP8 activations and
+        # scales directly; under CUDA-graph capture, forward_mega_moe keeps
+        # routing_out=None so stage_mega_moe_routing_inputs still masks filler
+        # rows via mega_moe_live_requests.
         ffn_staging = (
             self.ffn.mega_moe_staging_buffers(residual.shape[0])
-            if ffn_packed_weight is None
-            and not prefer_ffn_overlap
+            if (ffn_packed_weight is not None or not prefer_ffn_overlap)
             and not is_breakable_capture_active()
             else None
         )
@@ -4763,6 +4819,8 @@ class DeepseekV41DecoderLayer(nn.Module):
             sinkhorn_iters=self.hc_sinkhorn_iters,
             prefer_overlap=prefer_ffn_overlap,
             quantize_fp8=routed_out is not None,
+            # The MoE router (bf16_mega_gate / gate) always reads BF16 x.
+            store_y_bf16=True,
             fp8_staging=ffn_staging,
             routed_out=routed_out,
         )
@@ -4986,6 +5044,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             sinkhorn_iters=self.hc_sinkhorn_iters,
             prefer_overlap=False,
             quantize_fp8=False,
+            store_y_bf16=True,
             fp8_staging=None,
         )
         captured = mhc_stream_mean(residual) if capture_input else None
@@ -5123,6 +5182,31 @@ class DeepseekV41DecoderLayer(nn.Module):
                 attn_quantize_fp8 and hidden_states.shape[0] >= _MHC_ATTN_MEGA_MIN_ROWS
             )
         )
+        # Single-wave packed CuTe decode replaces MegaMHC/overlap on FP8 decode
+        # attention up to _MHC_FFN_MAX_ROWS; larger batches take MegaMHC, while
+        # BF16 wq_a_wkv retains the _MHC_ATTN_MAX_ROWS cutoff.
+        attn_packed_weight = (
+            self.hc_attn_packed_weight
+            if decode_hc
+            and (
+                (attn_quantize_fp8 and hidden_states.shape[0] <= _MHC_FFN_MAX_ROWS)
+                or hidden_states.shape[0] <= _MHC_ATTN_MAX_ROWS
+            )
+            else None
+        )
+        # Skip y_bf16 stores on FP8-only decode attention layers where wq_a_wkv
+        # consumes (y_fp8, y_sf) directly and no indexer, compressor, Engram,
+        # or row narrowing reads BF16 hidden states.
+        attn_store_y_bf16 = not (
+            decode_hc
+            and attn_packed_weight is not None
+            and attn_quantize_fp8
+            and self.engram is None
+            and self.attn.indexer is None
+            and self.attn.compressor is None
+            and decoder_view is None
+            and rows.keep_rows is None
+        )
         residual, x, attn_mixes, attn_quantized = _v41_hc_post_pre(
             hidden_states,
             pre_mix,
@@ -5136,17 +5220,14 @@ class DeepseekV41DecoderLayer(nn.Module):
                 self.hc_attn_scale,
                 self.hc_attn_base,
             ),
-            packed_weight=(
-                self.hc_attn_packed_weight
-                if decode_hc and hidden_states.shape[0] <= _MHC_ATTN_MAX_ROWS
-                else None
-            ),
+            packed_weight=attn_packed_weight,
             norm=self.attn_norm,
             hc_norm_eps=self.norm_eps,
             hc_eps=self.hc_eps,
             sinkhorn_iters=self.hc_sinkhorn_iters,
             prefer_overlap=prefer_attn_overlap,
             quantize_fp8=attn_quantize_fp8,
+            store_y_bf16=attn_store_y_bf16,
             fp8_staging=None,
         )
         # The model applies Engram before entry. Taps read the completed stream
@@ -5197,7 +5278,7 @@ class DeepseekV41DecoderLayer(nn.Module):
                     attn_quantized = MXFP8Rows(codes, scales, "rowwise")
                 else:
                     x = _norm(initial_stream, self.attn_norm)
-            elif x is None:
+            elif x is None and attn_quantized is None:
                 if isinstance(
                     self.attn.wq_a_wkv.quant_method, _ReferenceFp8LinearMethod
                 ):
@@ -5208,18 +5289,24 @@ class DeepseekV41DecoderLayer(nn.Module):
                         attn_quantized = MXFP8Rows(codes, scales, "rowwise")
                 else:
                     x = _v41_hc_input(residual, pre_mix, self.attn_norm)
+            # When the packed boundary elided y_bf16 on an FP8-only attention
+            # layer, forward pending_post.x solely for shape/dtype/device
+            # metadata; wq_a_wkv reads attn_quantized directly.
+            attn_x = pending_post.x if x is None else x
             # wo_b returns contiguous BF16 with these rows and hidden width;
             # CED narrows, while graph handoffs keep padding. HC mixes have
             # fixed contiguous FP32 layouts, sliced with residual below.
             # Unsupported fusion must not move all-reduce past the HC join.
             attn_rows = (
-                rows.keep_rows.numel() if rows.keep_rows is not None else x.shape[0]
+                rows.keep_rows.numel()
+                if rows.keep_rows is not None
+                else attn_x.shape[0]
             )
             defer_attn = partial_output or (
                 decode_hc
                 and self.attn.mapping.attn.head_tp_size > 1
                 and _v41_supports_reduce_fusion(
-                    x if x.shape[0] == attn_rows else x[:attn_rows],
+                    attn_x if attn_x.shape[0] == attn_rows else attn_x[:attn_rows],
                     self.ffn_norm.weight,
                     self.attn.mapping.attn.head_tp_group,
                     self.hc_ffn_shifted_weight,
@@ -5227,7 +5314,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             )
             x = self.attn(
                 positions,
-                x,
+                attn_x,
                 ctx,
                 reduce_output=not defer_attn,
                 hidden_fp8=attn_quantized,
