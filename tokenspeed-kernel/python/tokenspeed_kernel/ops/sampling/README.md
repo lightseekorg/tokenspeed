@@ -65,7 +65,11 @@ a thread can clear the two aligned vectors it just consumed. For a tail or
 an unaligned tile, all threads finish reading before any thread clears it.
 The main stream owns Top-K rows through scatter, and the side stream owns
 Top-P-only rows through writeback. Both wait for initialization and join
-before the next consumer. Greedy and uncut rows remain untouched in place.
+before the next consumer. Inside CUDA graph conditional-node capture
+(`begin_capture_to_if_node`), `single_stream_fused_topk_topp` passes a null
+side-stream handle so both paths stay on the active stream rather than forking
+onto a side stream already captured by the enclosing graph. Greedy and uncut
+rows remain untouched in place.
 Out-of-place output must not overlap the input. Empty batches are a no-op.
 The vocabulary must be nonempty.
 
@@ -278,23 +282,30 @@ a point mass at the canonical argmax. Other rows draw from the distribution.
   writes `next_tokens_out[:, step]` and prefetches the next bigram embedding.
 
 For direct recording (`record_uncut_rows=True`) on the CUDA matrix-multiply
-path, `dspark_markov_sample_workspace` selects 4096-token vocabulary blocks
-(`num_warps=8` on stage 1, stage 2, and scatter) and enables PDL handoffs
-between stage 1, stage 2, and the following filter. Callers that own
-`base_logits` can opt into `dspark_markov_softmax_inplace`: on aligned BF16
-embeddings and FP32 `base_logits` with pairwise-disjoint step slices and
-DeepGEMM available, it accumulates the bigram bias into
+path, `dspark_markov_sample_workspace` uses 2048-token vocabulary blocks
+(`num_warps=4` with 128-bit vectorized loads on aligned BF16/FP32 logits and
+proposal tables, and reciprocal multiplication in stage 2), allocates a
+scalar boolean `any_filtered` flag populated during step-0 metadata gather, and
+enables PDL handoffs between stage 1, stage 2, and the following filter.
+Callers that own `base_logits` can opt into `dspark_markov_softmax_inplace`: on
+aligned BF16 embeddings and FP32 or BF16 `base_logits` with pairwise-disjoint
+step slices and DeepGEMM available, it accumulates the bigram bias into
 `base_logits[:rows, step, :vocab_size]` in place via `cublaslt_gemm_nt` and
-runs a read-only stage-1 reduction directly over `base_logits`, eliminating the
-intermediate logit write to `workspace.probs`. Because DeepGEMM caches one
-persistent cuBLASLt workspace per CUDA stream, each capture stream must run an
-uncaptured launch first so that workspace lands in
-`persistent_workspace_region()`. The read-only
-`dspark_markov_softmax` entry (and overlapping layouts) keeps `base_logits`
-unmodified via `torch.mm`. Workspaces without direct recording (bitwise and
-non-fused calls) retain the original 2048-token block geometry, `num_warps=4`,
-and reduction layout. Large-vocab streaming loads and direct-recording stores
-use `evict_first` so intermediate probability buffers do not thrash L2.
+runs a read-only stage-1 reduction directly over `base_logits` (with FP32
+accumulation in stage 1 and stage 2), eliminating the intermediate logit write
+to `workspace.probs`. Because DeepGEMM caches one persistent cuBLASLt workspace
+per CUDA stream, each capture stream must run an uncaptured launch first so
+that workspace lands in `persistent_workspace_region()`. For native CUDA graph
+conditional-node capture (`begin_capture_to_if_node`), direct-recording callers
+can split `dspark_probs_scatter_filtered` (inside the `any_filtered` branch
+with in-place Top-K/Top-P renorm) from `dspark_probs_sample_direct` (after the
+branch) so uncut batches skip filtering and scatter on GPU without host
+synchronization or extra graphs. The read-only `dspark_markov_softmax` entry
+(and overlapping layouts) keeps `base_logits` unmodified via `torch.mm`.
+Workspaces without direct recording (bitwise and non-fused calls) retain the
+original 2048-token block geometry, `num_warps=4`, and reduction layout.
+Large-vocab streaming loads and direct-recording stores use `evict_first` so
+intermediate probability buffers do not thrash L2.
 
 ## Synthetic verify outputs
 

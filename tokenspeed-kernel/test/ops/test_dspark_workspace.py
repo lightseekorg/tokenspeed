@@ -218,6 +218,12 @@ def test_workspace_window_offsets_past_int32(row_stride):
         )
         expected = _reference((values, None, None, window, page, row, None), 2, False)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        split_out = torch.empty_like(actual)
+        dsv41.dspark_workspace_history(window, page, row, split_out)
+        dsv41.dspark_workspace_current(
+            values, None, None, None, None, split_out, page.shape[1], 2
+        )
+        torch.testing.assert_close(split_out, expected, rtol=0, atol=0)
         sentinel = storage[: page_rows * width]
         torch.testing.assert_close(sentinel, torch.full_like(sentinel, 7.0))
     finally:
@@ -269,3 +275,107 @@ def test_workspace_preserves_deferred_norm(with_rope):
         values, weight, 1e-6, pos, rope, window, page, row, 6
     )
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_workspace_split_aux_stream_overlap_graph_and_no_compile():
+    """Verify split history/current ops match fused under aux_stream graphs."""
+    warm = _inputs(1, 1, 64, False)
+    _workspace(warm, 1, True)
+    aux_stream = torch.cuda.Stream()
+    fork_event = torch.cuda.Event()
+    join_event = torch.cuda.Event()
+
+    with assert_no_triton_compile(
+        _dspark_workspace_kernel, _dspark_workspace_current_kernel
+    ):
+        for batch, block, history, strided in [
+            (2, 6, 128, False),
+            (4, 5, 33, True),
+            (3, 4, 0, True),
+        ]:
+            # dspark_block needs a positive window; slice empty history below.
+            args = _inputs(batch, block, max(history, 4), strided)
+            values, positions, table, window, page, row, _ = args
+            if history == 0:
+                page, row = page[:, :0], row[:, :0]
+            weight = torch.rand(512, device="cuda", dtype=torch.bfloat16) + 0.5
+            expected = dsv41.dspark_workspace(
+                values, weight, 1e-6, positions, table, window, page, row, block
+            )
+            out = torch.empty(
+                (batch, history + block, 512), dtype=torch.bfloat16, device="cuda"
+            )
+            main_stream = torch.cuda.current_stream()
+            fork_event.record(main_stream)
+            out.record_stream(aux_stream)
+            page.record_stream(aux_stream)
+            row.record_stream(aux_stream)
+            with torch.cuda.stream(aux_stream):
+                aux_stream.wait_event(fork_event)
+                dsv41.dspark_workspace_history(window, page, row, out)
+                join_event.record(aux_stream)
+            main_stream.wait_event(join_event)
+            dsv41.dspark_workspace_current(
+                values, weight, 1e-6, positions, table, out, history, block
+            )
+            torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+    args = _inputs(4, 5, 128, False)
+    values, positions, table, window, page, row, _ = args
+    weight = torch.rand(512, device="cuda", dtype=torch.bfloat16) + 0.5
+    capture_stream = torch.cuda.Stream()
+    capture_stream.wait_stream(torch.cuda.current_stream())
+    out = torch.empty((4, 133, 512), dtype=torch.bfloat16, device="cuda")
+
+    def run_split() -> None:
+        fork_event.record(capture_stream)
+        if not torch.cuda.is_current_stream_capturing():
+            out.record_stream(aux_stream)
+            page.record_stream(aux_stream)
+            row.record_stream(aux_stream)
+        with torch.cuda.stream(aux_stream):
+            aux_stream.wait_event(fork_event)
+            dsv41.dspark_workspace_history(window, page, row, out)
+            join_event.record(aux_stream)
+        capture_stream.wait_event(join_event)
+        dsv41.dspark_workspace_current(
+            values, weight, 1e-6, positions, table, out, 128, 5
+        )
+
+    with torch.cuda.stream(capture_stream):
+        run_split()
+    capture_stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=capture_stream):
+        run_split()
+    for _ in range(2):
+        values.normal_()
+        window.normal_()
+        out.zero_()
+        capture_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(capture_stream):
+            graph.replay()
+        capture_stream.synchronize()
+        expected = dsv41.dspark_workspace(
+            values, weight, 1e-6, positions, table, window, page, row, 5
+        )
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    graph.reset()
+    with pytest.raises(ValueError, match="DSpark workspace out"):
+        dsv41.dspark_workspace_history(
+            window,
+            page,
+            row,
+            torch.empty((4, 64, 512), dtype=torch.bfloat16, device="cuda"),
+        )
+    with pytest.raises(ValueError, match="DSpark workspace out"):
+        dsv41.dspark_workspace_current(
+            values,
+            weight,
+            1e-6,
+            positions,
+            table,
+            torch.empty((4, 132, 512), dtype=torch.bfloat16, device="cuda"),
+            128,
+            5,
+        )

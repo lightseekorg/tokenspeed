@@ -24,7 +24,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import torch
@@ -33,7 +34,10 @@ from tokenspeed_kernel.ops.sampling import (
     dspark_markov_sample_workspace,
     dspark_markov_softmax,
     dspark_markov_softmax_inplace,
+    dspark_probs_sample_direct,
     dspark_probs_scatter_and_sample,
+    dspark_probs_scatter_filtered,
+    single_stream_fused_topk_topp,
 )
 from tokenspeed_kernel.ops.sampling.packed_verify import (
     DRAFT_POS_HASH_MUL,
@@ -286,6 +290,72 @@ def dspark_sampled_workspace(
     )
 
 
+def _capturing_cuda_graph_for_if_node(
+    device: torch.device,
+) -> torch.cuda.CUDAGraph | None:
+    """Return the capturing CUDA graph if native IF nodes are available.
+
+    Args:
+        device: Accelerator device executing the DSpark Markov walk.
+
+    Returns:
+        Active ``torch.cuda.CUDAGraph`` when capturing on NVIDIA CUDA 12.4+
+        with PyTorch conditional-node support, or ``None`` otherwise.
+    """
+    if (
+        device.type != "cuda"
+        or torch.version.hip is not None
+        or not torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+    cuda_ver = torch.version.cuda
+    if cuda_ver is None:
+        return None
+    parts = cuda_ver.split(".")
+    if len(parts) < 2 or (int(parts[0]), int(parts[1])) < (12, 4):
+        return None
+    try:
+        get_graph = torch.cuda.CUDAGraph.get_currently_capturing_graph
+        _ = torch.cuda.CUDAGraph.begin_capture_to_if_node
+        _ = torch.cuda.CUDAGraph.end_capture_to_conditional_node
+    except AttributeError:
+        return None
+    return get_graph()
+
+
+@contextmanager
+def _capture_if_node(
+    graph: torch.cuda.CUDAGraph | None, predicate: torch.Tensor | None
+) -> Iterator[None]:
+    """Wrap a CUDA-graph capture region in a conditional IF node when active.
+
+    Enters ``single_stream_fused_topk_topp`` for the child graph body so
+    ``fused_topk_topp_renorm`` stays on the active stream instead of forking
+    onto a side stream already captured by the enclosing CUDA graph.
+
+    Args:
+        graph: Currently capturing CUDA graph, or ``None`` outside conditional
+            capture.
+        predicate: 0-d ``torch.bool`` CUDA tensor gating the IF node body when
+            ``graph`` is active.
+
+    Yields:
+        Control to the conditional body, always closing the conditional node on
+        exit when ``graph`` is active.
+    """
+    if graph is None:
+        yield
+        return
+    if predicate is None:
+        raise ValueError("CUDA graph IF node requires a boolean predicate tensor")
+    graph.begin_capture_to_if_node(predicate)
+    try:
+        with single_stream_fused_topk_topp():
+            yield
+    finally:
+        graph.end_capture_to_conditional_node()
+
+
 def _sample_dspark_block_sampled_impl(
     base_logits: torch.Tensor,
     bonus_token_ids: torch.Tensor,
@@ -327,6 +397,13 @@ def _sample_dspark_block_sampled_impl(
     kernel_ws = workspace.kernel_ws
     base_positions = start_pos.to(torch.int64)
     direct = kernel_ws.draw_stats is not None
+    capturing_graph = (
+        _capturing_cuda_graph_for_if_node(base_logits.device)
+        if direct
+        and kernel_ws.any_filtered is not None
+        and workspace.topk_topp_ws is not None
+        else None
+    )
     softmax_op = (
         dspark_markov_softmax_inplace if mutate_logits else dspark_markov_softmax
     )
@@ -348,27 +425,61 @@ def _sample_dspark_block_sampled_impl(
             write_slots=write_slots if direct else None,
             draft_probs=draft_probs if direct else None,
         )
-        filtered = workspace.renorm_probs(
-            probs,
-            kernel_ws.top_ks[:rows],
-            kernel_ws.top_ps[:rows],
-            workspace=workspace.topk_topp_ws,
-        )
-        dspark_probs_scatter_and_sample(
-            filtered,
-            write_slots,
-            draft_probs,
-            step,
-            kernel_ws.seeds[:rows],
-            base_positions,
-            1 + (step + 1) * DRAFT_POS_HASH_MUL,
-            RNG_TAG_DRAFT,
-            embedding_weight,
-            output,
-            kernel_ws,
-            vocab_size,
-            gather_next_embed=(step + 1 < block),
-        )
+        if direct:
+            # Wrap in-place renorm + filtered scatter in a native CUDA graph IF
+            # node keyed by step-0 any_filtered so uncut batches skip all nine
+            # launches on GPU with zero host sync.
+            with _capture_if_node(capturing_graph, kernel_ws.any_filtered):
+                filtered = workspace.renorm_probs(
+                    probs,
+                    kernel_ws.top_ks[:rows],
+                    kernel_ws.top_ps[:rows],
+                    workspace=workspace.topk_topp_ws,
+                )
+                dspark_probs_scatter_filtered(
+                    filtered,
+                    write_slots,
+                    draft_probs,
+                    step,
+                    kernel_ws,
+                    vocab_size,
+                )
+            dspark_probs_sample_direct(
+                write_slots,
+                draft_probs,
+                step,
+                kernel_ws.seeds[:rows],
+                base_positions,
+                1 + (step + 1) * DRAFT_POS_HASH_MUL,
+                RNG_TAG_DRAFT,
+                embedding_weight,
+                output,
+                kernel_ws,
+                vocab_size,
+                gather_next_embed=(step + 1 < block),
+            )
+        else:
+            filtered = workspace.renorm_probs(
+                probs,
+                kernel_ws.top_ks[:rows],
+                kernel_ws.top_ps[:rows],
+                workspace=workspace.topk_topp_ws,
+            )
+            dspark_probs_scatter_and_sample(
+                filtered,
+                write_slots,
+                draft_probs,
+                step,
+                kernel_ws.seeds[:rows],
+                base_positions,
+                1 + (step + 1) * DRAFT_POS_HASH_MUL,
+                RNG_TAG_DRAFT,
+                embedding_weight,
+                output,
+                kernel_ws,
+                vocab_size,
+                gather_next_embed=(step + 1 < block),
+            )
     return output
 
 

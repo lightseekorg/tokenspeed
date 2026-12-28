@@ -24,6 +24,10 @@ Matches the result of flashinfer's ``top_k_renorm_prob`` followed by
 ``top_p_renorm_prob(..., is_deterministic=True)`` in one launch sequence.
 """
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 import torch
 from tokenspeed_kernel.platform import pdl_enabled
 from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
@@ -36,6 +40,34 @@ from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 _side_streams: dict[torch.device, torch.cuda.Stream] = globals().setdefault(
     "_side_streams", {}
 )
+
+# Context-local override keeping fused_topk_topp_renorm on the caller's stream
+# inside CUDA graph conditional nodes (begin_capture_to_if_node), where forking
+# onto a side stream already captured by the enclosing graph fails capture.
+_single_stream_override: ContextVar[bool] = globals().setdefault(
+    "_single_stream_override",
+    ContextVar("fused_topk_topp_single_stream", default=False),
+)
+
+
+@contextmanager
+def single_stream_fused_topk_topp() -> Iterator[None]:
+    """Keep fused_topk_topp_renorm on the caller's CUDA stream in this scope.
+
+    CUDA graph conditional-node capture (``begin_capture_to_if_node``) cannot
+    fork onto a side stream that is already captured into the enclosing graph.
+    While active, ``_get_side_stream_handle`` returns ``0`` so
+    ``fused_topk_topp_renorm`` runs single-stream on the active stream without
+    modifying ``_side_streams``.
+
+    Yields:
+        None. Restores the previous stream-selection mode on exit.
+    """
+    token = _single_stream_override.set(True)
+    try:
+        yield
+    finally:
+        _single_stream_override.reset(token)
 
 
 def prepare_for_device(device: torch.device | str | int) -> None:
@@ -52,9 +84,20 @@ def prepare_for_device(device: torch.device | str | int) -> None:
 
 
 def _get_side_stream_handle(device: torch.device) -> int:
-    """Return the raw ``cudaStream_t`` (as int64) for the device's side stream,
-    creating it if we're not currently inside a capture region. Returns 0 to
-    signal "no side stream" if we'd have to create one inside capture."""
+    """Return the raw ``cudaStream_t`` handle for the device's side stream.
+
+    Creates the side stream lazily when not currently inside a capture region.
+
+    Args:
+        device: CUDA device whose side stream handle should be fetched.
+
+    Returns:
+        Raw ``cudaStream_t`` integer handle, or ``0`` when
+        ``single_stream_fused_topk_topp`` is active or when creating a new
+        stream would occur inside CUDA graph capture.
+    """
+    if _single_stream_override.get():
+        return 0
     stream = _side_streams.get(device)
     if stream is not None:
         return int(stream.cuda_stream)
