@@ -326,6 +326,12 @@ V4, unpack (`slots=None`), or unaligned views.
 On Blackwell, the global KV path handles four rows per CTA and converts
 E2M1 pairs to FP16 in hardware before scaling and packing the BF16 output.
 
+`dspark_workspace` splits the history copy (`_dspark_workspace_kernel`) from
+current-block normalization, RoPE, and SWA encoding
+(`_dspark_workspace_current_kernel`). The history copy issues 128-bit `uint64`
+vector loads and stores at two warps when the window and output strides are
+16-byte aligned, falling back to BF16 row copies for unaligned views.
+
 ### Sixteen-head Blackwell decode
 
 Compressed layers with 16 local heads and two FP8 projection groups use
