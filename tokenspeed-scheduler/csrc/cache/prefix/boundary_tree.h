@@ -98,6 +98,8 @@ public:
         // Queue the nodes that may have died for the coordinator's collection
         // (write_back_evictions).
         bool queue_dead_candidates;
+        // Maintain per-bucket aged Host State orders (checkpoint_retention_requests > 0).
+        bool checkpoint_retention_enabled;
     };
 
     // What an index entry stands for in its node: its tier and the kind of its
@@ -636,6 +638,9 @@ public:
     }
 
     bool RanksHostStateSegments() const noexcept { return host_state_ranking_.has_value(); }
+    bool TracksAgedHostState() const noexcept {
+        return host_state_ranking_.has_value() && config_.checkpoint_retention_enabled;
+    }
     const HostStateOrder& RankedHostStateBucket(HostStateBucket bucket) const noexcept {
         if (host_state_ranking_) {
             return host_state_ranking_->buckets[static_cast<std::size_t>(bucket)];
@@ -1532,7 +1537,7 @@ private:
             return;
         }
         host_state_ranking_.emplace();
-        if (checkpoints_ != nullptr) {
+        if (checkpoints_ != nullptr && config_.checkpoint_retention_enabled) {
             checkpoints_->SetHostAgedDistanceObserver(onCheckpointHostAgedDistance, this);
         }
         for (Node& node : node_storage_) {
@@ -1887,8 +1892,9 @@ private:
             hint = pos;
             state.bucket = bucket;
             state.position = pos;
-            const std::int32_t aged_distance =
-                checkpoints_ != nullptr ? checkpoints_->AgedDistance(node.hash, CacheTier::kHost) : 0;
+            const std::int32_t aged_distance = (checkpoints_ != nullptr && config_.checkpoint_retention_enabled)
+                                                   ? checkpoints_->AgedDistance(node.hash, CacheTier::kHost)
+                                                   : 0;
             if (aged_distance > 0) {
                 auto& aged_order = ranking.aged_buckets[idx];
                 auto& aged_hint = ranking.aged_hints[idx];
@@ -1913,9 +1919,8 @@ private:
     }
 
     void detachHostStateMember(Node& node, const CacheBlockRef& block) noexcept {
-        if (!host_state_ranking_ || node.host_state_ == nullptr) {
-            return;
-        }
+        FatalCheck(host_state_ranking_.has_value() && node.host_state_ != nullptr,
+                   "a registered Host State block has active Host State ranking");
         auto& ranking = *host_state_ranking_;
         HostStateState& state = *node.host_state_;
         auto& members = state.members;

@@ -74,6 +74,7 @@ CacheCoordinator::CacheCoordinator(std::vector<CacheGroup> groups, std::int32_t 
              disk_pool,
              snapshot_pool,
              write_back_evictions,
+             checkpoint_retention_requests > 0,
              checkpoint_retention_leaf_distance,
              use_pinned_entry_bound},
       stream_device_cache_to_host_{stream_device_cache_to_host && host_pool != nullptr},

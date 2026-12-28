@@ -1076,6 +1076,10 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
     std::array<BoundaryTree::AgedHostStateOrder::const_iterator, BoundaryTree::kNumHostStateBuckets> aged_it{};
     std::array<BoundaryTree::AgedHostStateOrder::const_iterator, BoundaryTree::kNumHostStateBuckets> aged_end{};
     if (has_host_state_ranking) {
+        if (aging.tree != nullptr) {
+            _assert(store_.Boundaries().TracksAgedHostState(),
+                    "aged Host State orders must be active when checkpoint retention is enabled");
+        }
         for (std::size_t b = 0; b < BoundaryTree::kNumHostStateBuckets; ++b) {
             const auto bucket = static_cast<BoundaryTree::HostStateBucket>(b);
             const auto& order = store_.Boundaries().RankedHostStateBucket(bucket);

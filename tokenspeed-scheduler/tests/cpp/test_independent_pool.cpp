@@ -1606,7 +1606,8 @@ TEST(IndependentPoolTest, SharedTiersTrackPinnedEntriesAndHostBoundaryPins) {
                                            .has_prefix_closed_groups = true,
                                            .has_host_tier = true,
                                            .has_disk_tier = true,
-                                           .queue_dead_candidates = true},
+                                           .queue_dead_candidates = true,
+                                           .checkpoint_retention_enabled = false},
                       /*checkpoints=*/nullptr);
     PrefixCacheIndex index(0);
     index.TrackBoundaries(tree, device, &host, &disk, /*state=*/false, /*closed=*/true);

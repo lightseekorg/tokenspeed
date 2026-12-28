@@ -3859,6 +3859,84 @@ TEST(HostSegmentIndexedOracleTest, SingleHostTailReplacementKeepsDeviceEpochInde
     EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
 }
 
+TEST(HostSegmentIndexedOracleTest, ZeroRetentionSkipsAgedHostStateBucketsAcrossMultiTurnSessions) {
+    const std::vector<CacheGroupSpec> specs{
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 4, .block_granularity = 4},
+        {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
+    };
+    const std::vector<std::int32_t> packing{4, 1};
+    BlockPool device{32, packing};
+    BlockPool host{32, packing};
+    auto coordinator = MakeCoordinator(specs, /*prefix_granularity=*/4, device, /*enable_l3_storage=*/false, &host,
+                                       /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
+                                       /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/true,
+                                       /*checkpoint_retention_requests=*/0);
+    EXPECT_TRUE(coordinator.Store().Boundaries().RanksHostStateSegments());
+    EXPECT_FALSE(coordinator.Store().Boundaries().TracksAgedHostState());
+
+    std::vector<std::int32_t> tokens(12);
+    for (std::size_t t = 0; t < tokens.size(); ++t) {
+        tokens[t] = 500 + static_cast<std::int32_t>(t);
+    }
+    std::vector<std::string> hashes;
+    ContentHash prior;
+    for (int p = 0; p < 3; ++p) {
+        prior = HashPrefixPage(std::span{tokens}.subspan(static_cast<std::size_t>(p) * 4, 4), prior);
+        hashes.push_back(prior.ToString());
+    }
+    for (int turn = 1; turn <= 3; ++turn) {
+        std::vector<BlockTable> tables(2);
+        auto probe = coordinator.Prober().ProbePrefix(std::span{hashes}.first(static_cast<std::size_t>(turn)));
+        const std::int32_t matched_pages = probe.device.full_page_tokens / 4;
+        const std::array<GroupDemand, 2> demands{{
+            {.table = &tables[0], .extent = DenseGrowth{turn * 4}},
+            {.table = &tables[1], .extent = StateStep{StateStep::Kind::kRotate}},
+        }};
+        const auto admit =
+            coordinator.Admit(std::move(probe), demands, RequestProgress{}, {}, std::nullopt, std::nullopt, {}, {});
+        ASSERT_TRUE(admit.has_value());
+        coordinator.CacheCompletedBlocks(
+            tables,
+            RequestProgress{.completed_pages =
+                                CompletedPages{.tokens = std::span{tokens}.first(static_cast<std::size_t>(turn) * 4),
+                                               .prefix_hashes = std::span{hashes}.first(static_cast<std::size_t>(turn)),
+                                               .first_new_prefix_page = matched_pages,
+                                               .publish_state = true,
+                                               .boundary_kind = CacheBoundaryKind::kEndpoint},
+                            .num_computed_tokens = turn * 4},
+            admit->access_epoch);
+        coordinator.Free(tables);
+    }
+    for (const std::string& h : hashes) {
+        coordinator.Store().ForEachBoundaryKey(Key(h, 0), 0, [&](std::size_t g, const CacheKey& key) {
+            const auto dev_loc = CacheCoordinatorTestAccess::DeviceLocationOf(coordinator, g, key);
+            ASSERT_TRUE(dev_loc.has_value());
+            const auto meta = coordinator.GroupPrefixIndex(g).MetadataFor(device, *dev_loc);
+            CacheBlockRef hb = host.AcquireBlock(key.group_id);
+            coordinator.Host().CacheHostBlock(hb, key, meta);
+        });
+    }
+    for (const std::string& h : hashes) {
+        coordinator.Store().ForEachBoundaryKey(Key(h, 0), 0, [&](std::size_t g, const CacheKey& key) {
+            if (const auto dev_loc = CacheCoordinatorTestAccess::DeviceLocationOf(coordinator, g, key)) {
+                (void)CacheCoordinatorTestAccess::EvictCachedBlock(coordinator, key.group_id, *dev_loc);
+            }
+        });
+    }
+    (void)coordinator.TakeEvictedSegments();
+
+    // CheckpointTree still tracks multi-turn aged distance, while BoundaryTree
+    // keeps every aged Host State bucket empty when retention is disabled.
+    EXPECT_GT(coordinator.Checkpoints().AgedDistance(ContentHash{hashes[0]}, CacheTier::kHost), 0);
+    for (std::size_t b = 0; b < BoundaryTree::kNumHostStateBuckets; ++b) {
+        EXPECT_TRUE(coordinator.Store()
+                        .Boundaries()
+                        .RankedAgedHostStateBucket(static_cast<BoundaryTree::HostStateBucket>(b))
+                        .empty());
+    }
+    EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
+}
+
 }  // namespace
 
 }  // namespace tokenspeed::test

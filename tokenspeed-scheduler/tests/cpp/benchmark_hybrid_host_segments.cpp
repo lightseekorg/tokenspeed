@@ -137,8 +137,13 @@ void Run(HostSegmentMode mode, std::string_view mode_name, std::int32_t num_sess
                                                                  : "blocks_per_session must be at least 2");
     Require(blocks_per_session <= std::numeric_limits<std::int32_t>::max() / kPrefixGranularity,
             "blocks_per_session * kPrefixGranularity exceeds int32");
+    const std::int32_t priority_victims = num_sessions - (num_sessions * 3) / 4;
     Require(segments_per_step >= 1 && segments_per_step < num_sessions,
             "segments_per_step must lie in [1, num_sessions - 1]");
+    Require(!aged_mode || segments_per_step <= priority_victims,
+            "segments_per_step must not exceed single-turn priority victims in aged modes");
+    Require(!aged_mode || std::int64_t{num_sessions} * 8 <= kMaxCheckpointRetentionRequests,
+            "num_sessions exceeds kMaxCheckpointRetentionRequests in aged modes");
     Require(warmups >= 0 && repeats >= 1, "warmups must be non-negative and repeats positive");
 
     const std::int32_t full_packing = blocks_per_session;
@@ -349,6 +354,10 @@ void Run(HostSegmentMode mode, std::string_view mode_name, std::int32_t num_sess
     }
     Require(host.NumEmptyLcmBlocks() == 0, "Host pool must be completely full before benchmarking");
     Require(host.NumFreeSlots(0) == 0, "Host KV group must have zero free slots before benchmarking");
+    std::int64_t initial_host_state_entries = 0;
+    for (std::uint32_t g = 1; g < static_cast<std::uint32_t>(kNumGroups); ++g) {
+        initial_host_state_entries += coordinator.GroupPrefixIndex(g).NumEntries(host);
+    }
 
     // Build the fixed per-step segment request: `segments_per_step` segments,
     // each requesting `blocks_per_session` Full KV blocks and `kNumStateGroups` State blocks.
@@ -419,7 +428,7 @@ void Run(HostSegmentMode mode, std::string_view mode_name, std::int32_t num_sess
     };
     std::cout << std::setprecision(6) << "{\"benchmark\":\"hybrid_host_segments\",\"mode\":\"" << mode_name
               << "\",\"num_sessions\":" << num_sessions << ",\"host_parents\":" << host_parents
-              << ",\"host_state_entries\":" << static_cast<std::int64_t>(num_sessions) * kNumStateGroups
+              << ",\"host_state_entries\":" << initial_host_state_entries
               << ",\"blocks_per_session\":" << blocks_per_session << ",\"segments_per_step\":" << segments_per_step
               << ",\"warmups\":" << warmups << ",\"repeats\":" << repeats
               << ",\"wall_p50_us\":" << quantile(wall_us, 50) << ",\"wall_p95_us\":" << quantile(wall_us, 95)

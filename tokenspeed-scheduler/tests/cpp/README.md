@@ -383,7 +383,9 @@ directory and compares them with `test/ci_system/scheduler_perf_guard.py`:
   eviction of a fixed Hybrid suffix must not scale per evicted page across a
   10x deeper chain (15K to 150K tokens), and full-pool Hybrid Host L2
   write-back LRU segment planning (`HostCache::AcquireHostSegments`) must stay
-  bounded across 8x more resident Host sessions (256 to 2,048 sessions). `ForwardBatch`
+  bounded across 8x more resident Host sessions (256 to 2,048 sessions) and
+  across 4x more multi-turn aged sessions under nonzero checkpoint retention
+  with tail-first eviction (256 to 1,024 sessions). `ForwardBatch`
   construction and steady-state sparse `GroupAllocator` appends must not scale
   with 4x longer released prefixes, and fragmented `BlockPool` acquire/release
   must stay logarithmic across 4x more parents.

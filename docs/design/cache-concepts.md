@@ -481,16 +481,23 @@ It rechecks the reference count on reuse and clears the path on removal.
 A peer CLOSE releases the offer under the scheduler lock. The next scan
 can evict the subtree once no other owner holds its blocks.
 
-For Host L2 write-back placement on hybrid models (at least one State group),
-`BoundaryTree` maintains an incremental order of Host State checkpoints
-partitioned by victim bucket (demoted, Disk-clean, tail, aligned) and ordered
-by newest State access epoch, boundary tokens, and first State block location,
-alongside intrusive lists for checkpointless Host leaves, dead Host State
-entries, Device/Host shared checkpoints, and active superseded-tail epochs.
+For Host L2 write-back placement on hybrid models (at least one State group)
+under LRU eviction, `BoundaryTree` maintains an incremental order of Host State
+checkpoints partitioned by victim bucket (demoted, Disk-clean, tail, aligned)
+and ordered by newest State access epoch, boundary tokens, and first State
+block location, alongside intrusive lists for checkpointless Host leaves, dead
+Host State entries, Device/Host shared checkpoints, and active superseded-tail
+epochs. When `checkpoint_retention_requests > 0`, each bucket also maintains a
+cutoff-independent aged order keyed by descending aged distance (`CheckpointTree`
+reports Host aged-distance transitions via a zero-allocation observer); when
+retention is disabled, aged orders stay empty and the observer is not
+registered. The entire Host State ranking index is disabled while GDS eviction
+is configured (`BoundaryTree::SetGdsEnabled(true)`).
 `HostCache::planHostSegments` pulls only the lowest-ranked Host checkpoints it
-needs instead of scanning every Host State entry, and `acquireHostPlacement`
-lazily suspends pinned Host State boundaries out of their bucket until a
-one-shot unique-owner callback restores them without allocating.
+needs across the regular and aged bucket orders instead of scanning every Host
+State entry, and `acquireHostPlacement` lazily suspends pinned Host State
+boundaries out of their bucket (and aged bucket, if present) until a one-shot
+unique-owner callback restores them without allocating.
 
 Set both parameters to enable proactive eviction or omit both to keep it
 disabled. For example,

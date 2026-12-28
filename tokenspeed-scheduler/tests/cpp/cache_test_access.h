@@ -356,6 +356,12 @@ struct CacheCoordinatorTestAccess {
                 }
                 for (std::size_t b = 0; b < BoundaryTree::kNumHostStateBuckets; ++b) {
                     const auto bucket = static_cast<BoundaryTree::HostStateBucket>(b);
+                    if (!tree.TracksAgedHostState()) {
+                        if (!tree.RankedAgedHostStateBucket(bucket).empty()) {
+                            mismatches.push_back("aged_buckets populated while checkpoint retention is disabled");
+                        }
+                        continue;
+                    }
                     std::unordered_map<const BoundaryTree::Node*, std::int32_t> expected_aged;
                     for (const auto& [key, node] : tree.RankedHostStateBucket(bucket)) {
                         const std::int32_t dist =
