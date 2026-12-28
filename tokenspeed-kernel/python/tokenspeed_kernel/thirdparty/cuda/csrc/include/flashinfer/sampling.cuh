@@ -2336,8 +2336,10 @@ __global__ void ChainSpeculativeSamplingKernelTargetOnlyFastPath(
   const bool subtract_draft_probs = use_draft_probs && !fallback_target;
   DType u = coin * sum_relu_q_minus_p;
 
+  const uint32_t num_tiles = ceil_div(d, BLOCK_THREADS * VEC_SIZE);
+  uint32_t recovery_tiles = num_tiles;
   DType aggregate_relu_q_minus_p(0);
-  for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
+  for (uint32_t i = 0; i < num_tiles; ++i) {
     q_vec.fill(DType(0));
     p_vec.fill(DType(0));
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
@@ -2376,6 +2378,7 @@ __global__ void ChainSpeculativeSamplingKernelTargetOnlyFastPath(
                            DETERMINISTIC, false>(
         i, d, [&](DType x) { return x > 0; }, u, relu_q_minus_p_vec, aggregate_relu_q_minus_p, &temp_storage);
     if (aggregate_relu_q_minus_p > u) {
+      recovery_tiles = i + 1;
       break;
     }
   }
@@ -2384,7 +2387,7 @@ __global__ void ChainSpeculativeSamplingKernelTargetOnlyFastPath(
   int sampled_id = temp_storage.sampled_id;
   if (sampled_id == static_cast<int>(d)) {
     int thread_last = -1;
-    for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
+    for (uint32_t i = 0; i < recovery_tiles; ++i) {
       q_vec.fill(DType(0));
       p_vec.fill(DType(0));
       if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {

@@ -834,11 +834,12 @@ def test_block_speculative_sampling_sparse_q_narrow_window_and_pdl() -> None:
         assert torch.equal(p_sp.cpu(), p_ref)
 
 
-def test_block_speculative_sampling_sparse_q_scan_rounding_never_emits_zero_prob() -> (
-    None
-):
-    """When deterministic FP32 scan rounds below tile reduction, fall back to last valid ID."""
-    bs, width, vocab, top_k, pool = 1, 2, 256, 4, 2
+@pytest.mark.parametrize("vocab,tail_mass", [(256, None), (8192, (5000, 2.0**-30))])
+def test_block_speculative_sampling_sparse_q_scan_rounding_never_emits_zero_prob(
+    vocab: int, tail_mass: tuple[int, float] | None
+) -> None:
+    """When deterministic FP32 scan rounds below tile reduction, fall back to last valid ID in the crossing tile."""
+    bs, width, top_k, pool = 1, 2, 4, 2
     slots = torch.tensor([1], dtype=torch.int32, device="cuda")
     draft_q = torch.zeros((pool, width - 1, top_k), dtype=torch.float32, device="cuda")
     draft_q_ids = torch.zeros(
@@ -855,6 +856,8 @@ def test_block_speculative_sampling_sparse_q_scan_rounding_never_emits_zero_prob
     target_probs[0, 0, 128] = 0.1875
     target_probs[0, 0, 132] = t
     target_probs[0, 0, 136] = 0.0625 - t
+    if tail_mass is not None:
+        target_probs[0, 0, tail_mass[0]] = tail_mass[1]
 
     coins = torch.zeros((bs, width), dtype=torch.float32, device="cuda")
     u_final = torch.tensor([1.0 - (2.0**-24)], dtype=torch.float32, device="cuda")
