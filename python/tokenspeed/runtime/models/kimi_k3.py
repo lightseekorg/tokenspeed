@@ -84,8 +84,10 @@ from tokenspeed_kernel.ops.communication.peer_weights import (
     create_peer_weight_store,
 )
 from tokenspeed_kernel.ops.gemm import (
+    RouterLogitPartials,
     kimi3_mla_qkv_gate_projection,
     kimi3_qkvfab_projection,
+    kimi3_router_logit_partials,
     kimi3_router_projection,
     kimi3_shared_down_projection,
     kimi3_shared_situ_projection,
@@ -2261,6 +2263,13 @@ class KimiLinearMoEGate(nn.Module):
             self.weight,
         )
 
+    def project_partials(
+        self, hidden_states: torch.Tensor
+    ) -> RouterLogitPartials | None:
+        """The logits as FP32 K-slice partials for a top-k that adds them, or
+        None where they are projected whole (``kimi3_router_logit_partials``)."""
+        return kimi3_router_logit_partials(hidden_states, self.weight)
+
     def project_columns(
         self, hidden_states: torch.Tensor, rank: int, ranks: int
     ) -> torch.Tensor:
@@ -4366,7 +4375,15 @@ class KimiLinearMoE(nn.Module):
             # under concurrent GEMMs). When the selected experts need
             # precomputed TopK runs on the fork branch beside down_proj;
             # routing bypasses it.
-            router_logits = self.gate(hidden_states)
+            # The sigmoid-bias TopK adds K-slice partials itself, saving the GEMM's split-K reduce.
+            router_logits = (
+                self.gate.project_partials(hidden_states)
+                if routing_output_format.is_standard()
+                and self.topk.topk_config.takes_logit_partials
+                else None
+            )
+            if router_logits is None:
+                router_logits = self.gate(hidden_states)
             routed_in = shared_partial = None
 
         # Eager, prefill-graph and decode-graph forwards overlap the shared branch alike.
