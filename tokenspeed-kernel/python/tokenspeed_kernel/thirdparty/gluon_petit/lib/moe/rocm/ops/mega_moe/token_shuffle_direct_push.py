@@ -1,4 +1,4 @@
-"""Native compact planner and source-push dispatch with fixed CTA roles."""
+"""Compact planner and source-push dispatch in CTA arrival order."""
 
 from typing import NamedTuple
 
@@ -38,7 +38,7 @@ from tokenspeed_kernel._triton import tl
 class Shm(NamedTuple):
     expert_count: object
     source_count: object
-    generation: object
+    entry: object
     payload_plan: object
 
 
@@ -113,7 +113,7 @@ class DirectPushTokenShuffle(DeviceTemplate):
             Shm(
                 shm,
                 shm + self.kNumExperts,
-                shm + 2 * self.kNumExperts,
+                (shm + 2 * self.kNumExperts).to(l.pointer_type(l.uint64)),
                 shm + 2 * self.kNumExperts + 2,
             ),
             l.full((), 0, l.uint32),
@@ -124,21 +124,37 @@ class DirectPushTokenShuffle(DeviceTemplate):
 
     @device_method
     def Run(self, state, block, tid, wid, wtid):
-        generation = atomic_add(
-            state.workspace_.control_,
-            self.Workspace.DirectPushEntryCountOffset(state.workspace_.rank_id_, block),
-            0,
-            1,
-            BufferResource.kAtomicScopeAgent,
-            tid == 0,
+        # The first resident CTA must be able to plan even if block 0 has
+        # not started. Pack the arrival count (low) and prior epoch (high)
+        # into the first two aligned entry words. Relaxed GPU atomics only
+        # assign tickets here. The epoch gate publishes the plan separately.
+        offset = self.Workspace.DirectPushEntryCountOffset(state.workspace_.rank_id_, 0)
+        counter = (state.workspace_.base_ + offset).to(l.pointer_type(l.uint64))
+        # Broadcast through the reserved LDS slot. A scalar Gluon atomic
+        # would allocate compiler scratch alongside the raw LDS workspace.
+        zeros = l.full(tid.shape, 0, l.uint32, tid.type.layout)
+        entry = l.atomic_add(
+            counter + zeros,
+            l.full((), 1, l.uint64),
+            mask=tid == 0,
+            sem="relaxed",
+            scope="gpu",
         )
-        lds_store_masked(
-            state.shm_.generation + l.full(tid.shape, 0, l.uint32, tid.type.layout),
-            generation,
-            tid == 0,
-        )
+        lds_store_masked(state.shm_.entry + zeros, entry, tid == 0)
         l.barrier()
-        epoch = lds_load(state.shm_.generation) + 1
+        ticket = lds_load(state.shm_.entry)
+        arrival = ticket.to(l.uint32)
+        epoch = ((ticket >> 32) + 1).to(l.uint32)
+        # All CTAs have their tickets by the last arrival. Launches sharing a
+        # workspace are ordered, so only this CTA advances the epoch for reuse.
+        if arrival == l.num_programs(0) - 1:
+            l.atomic_xchg(
+                counter + zeros,
+                epoch.to(l.uint64) << 32,
+                mask=tid == 0,
+                sem="relaxed",
+                scope="gpu",
+            )
         state = DirectPushState(
             state.num_tokens_,
             state.workspace_,
@@ -149,16 +165,20 @@ class DirectPushTokenShuffle(DeviceTemplate):
             state.input_topk_weights_,
         )
         parity, expected = epoch & 1, self.Expected(epoch)
-        owner = block == 0
-        if owner:
+        if arrival == 0:
             self.AdmitLaunch(state, tid, epoch)
             self.PopulateSendCounters(state, tid, parity, expected)
             self.BuildDestinationPlan(state, tid, wid, wtid, parity, expected)
-        elif block <= self.kProducerBlocks:
+        else:
             self.WaitForOwnerAdmission(state, epoch, tid)
+        # A compute CTA can wait for a payload from any producer. Drain the
+        # producer queue before taking compute work, so progress never needs
+        # a particular producer CTA to become resident.
+        slot = self.NextProducer(state, tid)
+        while slot < self.kProducerBlocks:
             self.PushPayload(
                 state,
-                block - 1,
+                slot,
                 tid,
                 wid,
                 wtid,
@@ -166,7 +186,28 @@ class DirectPushTokenShuffle(DeviceTemplate):
                 expected,
                 self.kProducerBlocks,
             )
+            slot = self.NextProducer(state, tid)
         return state, epoch
+
+    @device_method
+    def NextProducer(self, state, tid):
+        # BuildDestinationPlan resets both sets of work heads before opening
+        # the gate. Set zero holds the compute tickets.
+        slot = atomic_add(
+            state.workspace_.local_,
+            self.Workspace.DirectPushWorkHeadOffset(0, 1),
+            0,
+            1,
+            BufferResource.kAtomicScopeAgent,
+            tid == 0,
+        )
+        lds_store_masked(
+            state.shm_.payload_plan + l.full(tid.shape, 0, l.uint32, tid.type.layout),
+            slot,
+            tid == 0,
+        )
+        l.barrier()
+        return lds_load(state.shm_.payload_plan)
 
     @device_method
     def LoadLocalNumTokens(self, state, lane):
@@ -265,7 +306,8 @@ class DirectPushTokenShuffle(DeviceTemplate):
 
     @device_method
     def Expected(self, epoch):
-        return ((epoch + 1) // 2) * self.kNumRanks
+        # The parity signals wrap modulo 2^32, just like the launch epoch.
+        return (((epoch.to(l.uint64) + 1) // 2) * self.kNumRanks).to(l.uint32)
 
     @device_method
     def StoreParityValue(

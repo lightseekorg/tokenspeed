@@ -23,7 +23,12 @@ import importlib
 import pytest
 import torch
 from tokenspeed_kernel._triton import gluon as g
-from tokenspeed_kernel.ops.moe.gluon import gluon_petit_capacity
+from tokenspeed_kernel.ops.moe.gluon import (
+    _DSV4_PROFILE,
+    _GPT_OSS_120B_PROFILE,
+    _megamoe_config,
+    gluon_petit_capacity,
+)
 from tokenspeed_kernel.thirdparty.gluon_petit import load_petit_kernel
 
 petit_kernel = load_petit_kernel()
@@ -234,6 +239,124 @@ def _scale_load(source, out, Input: l.constexpr):
         value = lds_load_masked(shm + index, index < Input.kShmStageWords * 2)
         l.store(out + index, value, index < Input.kShmStageWords * 2)
     storage._keep_alive()
+
+
+@g.jit
+def _dispatch_only(
+    base, tokens, ids, weights, rows, first_block, Dispatch: l.constexpr
+):
+    # Stop before compute waits on the arrival masks. A missing producer
+    # then fails an assertion on the host instead of hanging the GPU.
+    tid = l.arange(
+        0, Dispatch.kThreads, layout=l.BlockedLayout([1], [64], [l.num_warps()], [0])
+    ).to(l.uint32)
+    storage = l.allocate_shared_memory(
+        l.uint32,
+        [(Dispatch.kShmWords + 3) // 4, 4],
+        l.SwizzledSharedLayout(1, 1, 1, [0]),
+    )
+    shm = l.full((), 0, l.uint64).to(l.pointer_type(l.uint32))
+    workspace = Dispatch.Workspace.Initialize(base, 0)
+    state = Dispatch.Construct(rows, workspace, shm, tokens, ids, weights)
+    block = l.program_id(0).to(l.uint32) + first_block
+    Dispatch.Run(state, block, tid, tid // 64, tid % 64)
+    storage._keep_alive()
+
+
+def _dispatch_case(profile, rows):
+    """Build a rank-zero workspace and route every input to local experts."""
+    config = _megamoe_config(profile, world_size=8, max_tokens_per_rank=64)
+    mega = importlib.import_module("lib.moe.rocm.mega_moe")
+    adapter = mega._MegaMoESolution(config._solution_id_for_tokens(rows))
+    stage, _, _ = adapter.Kernels(True, *adapter.Stage1Tile(rows), True)
+    dispatch = stage.TokenDispatch
+    ws = dispatch.Workspace
+    base = torch.zeros(ws.kWorkspaceBytes, dtype=torch.uint8, device="cuda")
+    tokens = torch.randint(
+        256, (rows, dispatch.kInputTokenBytes), device="cuda", dtype=torch.uint8
+    )
+    ids = torch.arange(config.topk, device="cuda", dtype=torch.int32).repeat(rows, 1)
+    weights = torch.ones(ids.shape, device="cuda")
+
+    def launch(*, epoch, blocks, first_block):
+        # Supply the peer signals rank zero would observe in this epoch.
+        control = base.view(torch.uint32)
+        signal = (((epoch + 1) // 2) * config.world_size) & 0xFFFFFFFF
+        for peer in range(1, config.world_size):
+            control[ws.DirectPushLaunchReadyOffset(0, peer) // 4] = epoch
+            control[ws.DirectPushCountDoneOffset(0, epoch & 1, peer) // 4] = signal
+            control[ws.DirectPushPlanReadyOffset(0, epoch & 1, peer) // 4] = signal
+        _dispatch_only[(blocks,)](
+            base,
+            tokens,
+            ids,
+            weights,
+            rows,
+            first_block,
+            dispatch,
+            num_warps=stage.kNumWarps,
+            llvm_fn_attrs=mega.raw_lds_attrs(dispatch),
+        )
+        return signal
+
+    return config, dispatch, base, tokens, launch
+
+
+@pytest.mark.parametrize(
+    "profile,rows",
+    [(_DSV4_PROFILE, 8), (_GPT_OSS_120B_PROFILE, 64)],
+    ids=["dsv4", "gpt-oss-120b"],
+)
+def test_dispatch_with_fewer_resident_ctas_than_producers(profile, rows):
+    """Two CTAs must be able to deliver all routes without the rest of the grid."""
+    config, dispatch, base, _, launch = _dispatch_case(profile, rows)
+    ws = dispatch.Workspace
+    start = ws.kRankSymBufferBase + ws.kL1PayloadArrivalMaskSlotOffset
+    expected = torch.full(
+        (config.topk, (rows + 31) // 32), -1, dtype=torch.int32, device="cuda"
+    )
+    if rows % 32:
+        expected[:, -1] = (1 << (rows % 32)) - 1
+    masks = base[start:].view(torch.int32)[: expected.numel()].view_as(expected)
+    # Exercise both buffers and reuse the first with a new generation.
+    for epoch in (1, 2, 3):
+        masks.zero_()
+        launch(epoch=epoch, blocks=2, first_block=0)
+        torch.testing.assert_close(masks, expected)
+
+
+@pytest.mark.parametrize(
+    "profile,rows",
+    [(_DSV4_PROFILE, 8), (_GPT_OSS_120B_PROFILE, 64)],
+    ids=["dsv4", "gpt-oss-120b"],
+)
+def test_dispatch_planner_without_block_zero(profile, rows):
+    """A nonzero CTA must be able to publish the plan for its rank."""
+    _, dispatch, base, _, launch = _dispatch_case(profile, rows)
+    ws = dispatch.Workspace
+    control = base.view(torch.uint32)
+    gate = ws.DirectPushEpochGateOffset(0) // 4
+    count = (ws.kLocalOffsetBase + ws.RecvSumCounterOffset(0)) // 4
+    ready = [ws.DirectPushPlanReadyOffset(0, p, 0) // 4 for p in range(2)]
+    # On the first single-CTA launch, let a fixed-owner implementation
+    # return without waiting for the absent block 0. Its empty local plan
+    # then fails the host assertion. An elected planner resets the queue.
+    control[gate] = 1
+    queue = ws.kLocalOffsetBase + ws.DirectPushWorkHeadOffset(0, 1)
+    control[queue // 4] = dispatch.kProducerBlocks
+    # Reuse one workspace with changing grid sizes, including across epoch wrap.
+    ticket = ws.DirectPushEntryCountOffset(0, 0) // 4
+    for previous in (0, 0xFFFFFFFE):
+        control[ticket + 1] = previous
+        for step, blocks in enumerate((1, 2, 3, 2), start=1):
+            epoch = (previous + step) & 0xFFFFFFFF
+            # Clear the previous launch's count so stale data cannot pass.
+            control[count] = 0
+            signal = launch(epoch=epoch, blocks=blocks, first_block=1)
+            assert control[gate].item() == epoch
+            assert control[ready[epoch & 1]].item() == signal
+            assert control[count].item() == rows, (previous, step, epoch, blocks)
+            assert control[ticket : ticket + 2].tolist() == [0, epoch]
 
 
 def _gpt_oss_capacity() -> int:
