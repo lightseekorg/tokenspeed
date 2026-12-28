@@ -438,6 +438,9 @@ def test_candidate_unary_logits_are_promoted_to_fp32() -> None:
     )
 
 
+_COPY_READ = "tokenspeed.runtime.models.dflash2.mv_fp8_weight_supported"
+
+
 def _fp8_head_drafter(
     fp8_source,
     lm_head,
@@ -465,7 +468,10 @@ def _fp8_head_drafter(
     draft.fp8_head = None
     target = torch.nn.Module()
     target.lm_head = fp8_source
-    draft.copy_target_head_fp8(target)
+    target.logits_processor = SimpleNamespace(dp_lm_head_tp=False)
+    # The copy is made on every platform, to check its projection there.
+    with mock.patch(_COPY_READ, return_value=True):
+        draft.copy_target_head_fp8(target)
     drafter = DFlash2.__new__(DFlash2)
     drafter.model = SimpleNamespace(
         config=SimpleNamespace(vocab_size=vocab),
@@ -1575,6 +1581,38 @@ def test_draft_capture_does_not_replace_persistent_residual(monkeypatch, initial
         assert torch.all(buffer == 3)
 
 
+@pytest.mark.parametrize("shared", [False, True], ids=["local", "shared_across_dp"])
+@pytest.mark.parametrize("served", [False, True], ids=["portable", "dedicated"])
+def test_the_fp8_head_copy_is_made_only_where_drafting_reads_it(served, shared) -> None:
+    """A draft projects through the copy where a dedicated FP8 GEMV serves the
+    head shard's shape, and every row of a head shared across attention DP.
+    Elsewhere the copy would only take memory from the KV cache."""
+    from tokenspeed.runtime.layers.quantization.fp8_weight_only import (
+        Fp8WeightOnlyConfig,
+    )
+    from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
+
+    target = torch.nn.Module()
+    target.lm_head = ParallelLMHead(
+        300, 64, params_dtype=torch.bfloat16, tp_rank=0, tp_size=1, tp_group=(0,)
+    )
+    target.logits_processor = SimpleNamespace(dp_lm_head_tp=shared)
+    torch.nn.init.normal_(target.lm_head.weight, std=0.05)
+    draft = DFlash2DraftModel.__new__(DFlash2DraftModel)
+    torch.nn.Module.__init__(draft)
+    draft.quant_config = Fp8WeightOnlyConfig()
+    draft.fp8_head = None
+
+    with mock.patch(_COPY_READ, return_value=served) as supported:
+        draft.copy_target_head_fp8(target)
+
+    assert (draft.fp8_head is not None) == (served or shared)
+    if not shared:
+        row, weight = supported.call_args.args
+        assert (row.shape, row.dtype) == ((1, 64), torch.bfloat16)
+        assert (weight.shape, weight.dtype) == ((300, 64), torch.float8_e4m3fn)
+
+
 def test_copy_target_head_fp8_rewrites_the_copy_in_place() -> None:
     """A live target update re-copies the head into the FP8 tensors the
     candidate top-k and captured graphs hold."""
@@ -1598,7 +1636,9 @@ def test_copy_target_head_fp8_rewrites_the_copy_in_place() -> None:
     draft.fp8_head = None
     target = torch.nn.Module()
     target.lm_head = head
-    draft.copy_target_head_fp8(target)
+    target.logits_processor = SimpleNamespace(dp_lm_head_tp=False)
+    with mock.patch(_COPY_READ, return_value=True):
+        draft.copy_target_head_fp8(target)
     q, scale = draft.fp8_head
     with torch.no_grad():
         head.weight.mul_(-2.0)

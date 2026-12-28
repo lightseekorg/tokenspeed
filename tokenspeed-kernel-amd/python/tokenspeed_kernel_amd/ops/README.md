@@ -648,7 +648,8 @@ kernel's products. On MI350X, 16 cold layers of GLM-5.3-Flash's TP4 shape
 
 - `x` is `[M, K]` BF16 or FP16 with unit inner stride and `1 <= M <= 128`;
   `w` a contiguous `[N, K]` `float8_e4m3fn` matrix with `K` a multiple of 16
-  and at least 64; `s` a contiguous FP32 `[N]`; `out` `[M, N]` in `x`'s dtype
+  and at least 64, and `N * K` below 2 GiB, the reach of the kernel's 32-bit
+  buffer offsets; `s` a contiguous FP32 `[N]`; `out` `[M, N]` in `x`'s dtype
   with unit inner stride.
 - Each E4M3 value upcasts exactly to `x`'s dtype, products sum in FP32, the
   row scale multiplies the sum once, and the output rounds once.

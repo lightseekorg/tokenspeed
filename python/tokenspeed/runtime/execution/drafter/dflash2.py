@@ -363,20 +363,10 @@ class DFlash2(DFlash):
             and int(self.lm_head.num_embeddings) == int(self.lm_head.org_vocab_size)
         )
         if self.candidates_use_fp8_head and not self.candidate_topk.enabled:
-            weight = self.model.fp8_head[0]
-            row = weight.new_empty(
-                (1, weight.shape[1]), dtype=self.lm_head.weight.dtype
+            logger.info(
+                f"DFlash2 scores up to {MV_FP8_WEIGHT_MAX_M} draft rows through "
+                "the FP8 head copy; more rows keep the 16-bit head"
             )
-            if mv_fp8_weight_supported(row, weight):
-                logger.info(
-                    f"DFlash2 scores up to {MV_FP8_WEIGHT_MAX_M} draft rows "
-                    "through the FP8 head copy; more rows keep the 16-bit head"
-                )
-            else:
-                logger.info(
-                    "DFlash2 keeps the 16-bit head for its candidates: no "
-                    "dedicated FP8 GEMV serves the head's shape here"
-                )
         monokernels = self.model.monokernel_state
         if monokernels is not None:
             # --decode-monokernel: the top 16 and the selector of the blocks

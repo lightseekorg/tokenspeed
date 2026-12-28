@@ -904,7 +904,11 @@ def test_a_weight_update_requantizes_the_fp8_head_in_place() -> None:
     with torch.no_grad():
         head.weight.copy_(torch.randn_like(head.weight))
     drafter.model.quant_config = Fp8WeightOnlyConfig()
-    drafter.model.copy_target_head_fp8(drafter.target_model)
+    drafter.target_model.logits_processor = SimpleNamespace(dp_lm_head_tp=False)
+    with mock.patch(
+        "tokenspeed.runtime.models.dflash2.mv_fp8_weight_supported", return_value=True
+    ):
+        drafter.model.copy_target_head_fp8(drafter.target_model)
     q, scale = drafter.model.fp8_head
     with torch.no_grad():
         head.weight.mul_(-2.0)
