@@ -2809,7 +2809,6 @@ def test_profiling_start_shape_capture_registers_exit_handlers_once(
     from tokenspeed_kernel import profiling as prof_mod
 
     registered: list = []
-    monkeypatch.setattr(prof_mod, "_EXIT_HANDLERS_REGISTERED", False)
     monkeypatch.setattr(atexit, "register", lambda fn: registered.append(fn))
     prof_mod.start_shape_capture()
     prof_mod.start_shape_capture()

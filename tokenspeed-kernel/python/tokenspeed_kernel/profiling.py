@@ -409,16 +409,17 @@ def _atexit_stop_shape_capture() -> None:
         )
 
 
-_EXIT_HANDLERS_REGISTERED = False
+_EXIT_HANDLERS_REGISTERED_WITH: object | None = None
 
 
 def _ensure_exit_handlers() -> None:
-    global _EXIT_HANDLERS_REGISTERED
-    if _EXIT_HANDLERS_REGISTERED:
+    global _EXIT_HANDLERS_REGISTERED_WITH
+    register_fn = atexit.register
+    if _EXIT_HANDLERS_REGISTERED_WITH is register_fn:
         return
-    _EXIT_HANDLERS_REGISTERED = True
-    atexit.register(_atexit_stop_profiling)
-    atexit.register(_atexit_stop_shape_capture)
+    _EXIT_HANDLERS_REGISTERED_WITH = register_fn
+    register_fn(_atexit_stop_profiling)
+    register_fn(_atexit_stop_shape_capture)
 
 
 def bootstrap_profiling_from_env() -> None:
