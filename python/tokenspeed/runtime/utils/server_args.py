@@ -4862,7 +4862,10 @@ class ServerArgs:
         parser.add_argument(
             "--short-prefill-wait-seconds",
             type=int,
-            help="With wait-time aging, prioritize first chunks waiting this many seconds in arrival order.",
+            help="With wait-time aging, promote at most one eligible first chunk "
+            "waiting at least this many seconds per scheduling round (oldest "
+            "first), ordering remaining selections in the round by remaining "
+            "work.",
         )
         parser.add_argument(
             "--short-prefill-aging",
@@ -4872,7 +4875,9 @@ class ServerArgs:
             "prompt after eight later admissions. From its fourth eligible "
             "prefill round, wait-rounds ranks each waiting prompt at no more "
             "than one chunk of work. On single-rank replicas, wait-time promotes "
-            "prompts after --short-prefill-wait-seconds. "
+            "at most one eligible prompt waiting at least "
+            "--short-prefill-wait-seconds per scheduling round (oldest first), "
+            "with remaining selections ordered by remaining work. "
             "With none, a long prompt can wait indefinitely "
             "for its first chunk while shorter prompts keep arriving.",
         )

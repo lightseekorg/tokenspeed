@@ -572,15 +572,21 @@ rank order, priority reevaluated after each admission, whether submitted
 before the chunk's prompt or after, with no probe limit. It skips a prompt
 whose ranked work exceeds the budget left or whose first chunk would not
 complete it, such as one cut at its junction, and stops at a full batch or
-the first capacity failure. The carry does not consult aging priority, but under
-`--prefill-scheduling-policy short-prefill-first` it ranks all eligible
-waiting prompts by remaining work (ties in submission order, without the
-eight-probe FIFO cap and whether submitted before or after the chunk's prompt)
-and probes whole-prompt eligibility only while remaining work fits the
-remaining yield budget; for a resident chunk, those pre-admission estimates
-are not reused by the post-admission fill, which re-ranks after publication. A
-protected prompt the carry passes over can still fill the budget the chunk
-leaves.
+the first capacity failure. Under
+`--prefill-scheduling-policy short-prefill-first`, the carry ranks all
+eligible waiting prompts without the eight-probe FIFO cap, whether submitted
+before or after the chunk's prompt, and skips carry construction for a new
+holder whose uncached suffix plus replay already fits the remaining token
+budget (a new holder cut short at a junction still runs the post-admission
+fill). When a fitting prompt is protected under `bypass` aging, or is the
+oldest eligible overdue prompt under `wait-time` aging and the round's
+overdue slot has not been claimed by the holder or an earlier admission, the
+carry places that prompt first and orders the rest by remaining work (ties in
+submission order, or by `wait-rounds` age on equal work). It probes
+whole-prompt eligibility only while remaining work fits the remaining yield
+budget; for a resident chunk, those pre-admission estimates are not reused by
+the post-admission fill, which re-ranks after publication. A protected prompt
+the carry passes over can still fill the budget the chunk leaves.
 On the fused role, a first admission granted after capacity retraction also
 counts; a resident chunk granted capacity does not.
 Priority cannot bypass resource or transfer dependencies. In the new-prompt
@@ -599,18 +605,21 @@ stream of shorter prompts can still delay a long one.
 
 With `--short-prefill-aging wait-time`, prompts keep shortest-work order
 until they have waited at least `--short-prefill-wait-seconds` (a required
-positive integer). At most one eligible prompt past that threshold is
-promoted per scheduling round, oldest first (earliest submission time, ties
-in submission order); once an overdue prompt is admitted, subsequent
-selections in the same round — including any fill behind an incomplete chunk —
-rank strictly by remaining work so a backlog of overdue prompts does not
-collapse the round into FIFO. If a selected overdue prompt fails admission
-(for example on capacity), the round's overdue slot is not spent and the next
-overdue prompt remains eligible. Waiting starts when the scheduler constructs
-the request. Resident chunks, prefix availability and capacity limits still
-apply, so this priority does not guarantee a first-token deadline. Each
-replica must have a single scheduler rank. Mirrored ranks could cross the
-threshold on different rounds because each reads its own monotonic clock.
+positive integer). On both P and fused roles, at most one eligible prompt
+past that threshold is promoted per scheduling round, oldest first (earliest
+submission time, ties in submission order); once an overdue prompt is
+admitted — whether directly, through chunk-yield carry, or during a fill —
+subsequent selections in the same round rank strictly by remaining work so a
+backlog of overdue prompts does not collapse the round into FIFO. If a
+selected or carried overdue prompt fails admission (for example on capacity
+or after an eviction), the round's overdue slot is not spent and the next
+overdue prompt remains eligible. A steady stream of shorter prompts can
+therefore delay additional overdue prompts beyond the first promoted each
+round. Waiting starts when the scheduler constructs the request. Resident
+chunks, prefix availability and capacity limits still apply, so this priority
+does not guarantee a first-token deadline. Each replica must have a single
+scheduler rank. Mirrored ranks could cross the threshold on different rounds
+because each reads its own monotonic clock.
 
 With `--short-prefill-aging none`, waiting prompts are ranked by remaining
 work throughout their wait. Ties keep submission order. A longer prompt can
