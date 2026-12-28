@@ -113,6 +113,53 @@ def poll_pairs_masks(ptr, indices, tag, masks, SCOPE: gl.constexpr, guard):
 
 
 @gluon.jit
+def issue_pairs(ptr, indices, mask, SCOPE: gl.constexpr):
+    """The first poll of :func:`finish_pairs`: issue the loads, so that loads
+    issued after them do not delay their return."""
+    desc = descriptor(ptr.to(gl.pointer_type(gl.uint64)))
+    words = ()
+    for i in gl.static_range(len(indices)):
+        words += (
+            gl.amd.cdna3.buffer.atomic_load(
+                desc, indices[i], mask=mask, sem="relaxed", scope=SCOPE
+            ),
+        )
+    return words
+
+
+@gluon.jit
+def finish_pairs(ptr, indices, tag, mask, words, SCOPE: gl.constexpr, guard):
+    """:func:`poll_pairs` from the first poll's words (:func:`issue_pairs`)."""
+    epoch, own, peers, rank, FLAGS_OFFSET, SITE = guard
+    desc = descriptor(ptr.to(gl.pointer_type(gl.uint64)))
+    pending = gl.full(mask.shape, False, gl.int1, mask.type.layout)
+    for i in gl.static_range(len(indices)):
+        pending = pending | (mask & ((words[i] >> 32).to(gl.int32) != tag))
+    polls = 0
+    first_check = gl.full((), 0, gl.uint64, gl.BlockedLayout([1], [64], [8], [0]))
+    while wave_pending(pending):
+        sleep_one()
+        next_words = ()
+        pending = gl.full(mask.shape, False, gl.int1, mask.type.layout)
+        for i in gl.static_range(len(indices)):
+            word = gl.amd.cdna3.buffer.atomic_load(
+                desc, indices[i], mask=mask, sem="relaxed", scope=SCOPE
+            )
+            next_words += (word,)
+            pending = pending | (mask & ((word >> 32).to(gl.int32) != tag))
+        words = next_words
+        polls += 1
+        if polls % 64 == 0:
+            first_check = guard_tick(
+                epoch, own, peers, rank, polls, first_check, FLAGS_OFFSET, SITE
+            )
+    values = ()
+    for i in gl.static_range(len(indices)):
+        values += (words[i].to(gl.uint32).to(gl.float32, bitcast=True),)
+    return values
+
+
+@gluon.jit
 def poll_regions(regions, indices, masks, tag, SCOPE: gl.constexpr, guard):
     """:func:`poll_pairs` over one pair in each of several regions."""
     epoch, own, peers, rank, FLAGS_OFFSET, SITE = guard

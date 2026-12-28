@@ -36,9 +36,7 @@ CacheBlock::~CacheBlock() noexcept {
 namespace internal_cache_block_ref {
 
 void CacheBlockControl::retain() noexcept {
-    // The caller already owns a live reference. Publication and final retirement
-    // synchronize separately, so incrementing requires only atomicity.
-    const auto prior = strong_count_.fetch_add(1, std::memory_order_relaxed);
+    const auto prior = strong_count_++;
     // Preserve the original 31-bit owner limit.
     FatalCheck(prior != 0 && prior < static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()),
                "cannot retain a destroyed or saturated CacheBlockControl");
@@ -97,7 +95,7 @@ void CacheBlockControl::unbindPinnedCounters() noexcept {
 }
 
 void CacheBlockControl::release() noexcept {
-    const auto prior = strong_count_.fetch_sub(1, std::memory_order_acq_rel);
+    const auto prior = strong_count_--;
     FatalCheck(prior != 0, "CacheBlockControl release requires a live reference");
     if (prior == 1) {
         while (unique_observers_ != nullptr) {

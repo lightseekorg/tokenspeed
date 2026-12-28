@@ -101,7 +101,7 @@ CLIENT_ROOT="$SHARED/agentx-client"
 mkdir -p "$CLIENT_ROOT"
 git clone https://github.com/SemiAnalysisAI/InferenceX.git "$CLIENT_ROOT/inferencex"
 python3 -m pip uninstall -y aiperf
-python3 -m pip install 'agentx-harness==1.0.14' 'prometheus-client==0.26.0'
+python3 -m pip install 'agentx-harness==1.0.14' 'prometheus-client==0.27.0'
 
 MODEL_CACHE="$SHARED/hf-cache/hub"
 hf download deepseek-ai/DeepSeek-V4.1-Flash \

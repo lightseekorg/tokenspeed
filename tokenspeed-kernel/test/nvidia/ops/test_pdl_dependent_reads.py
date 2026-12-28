@@ -522,13 +522,37 @@ def _case_dsv41_dspark_rows():
 
 
 def _case_dsv41_dspark_workspace():
+    """Returns a PDL race case for the DSpark current-block kernel."""
     torch.manual_seed(116)
-    batch, history, block_size = 2, 8, 6
+    batch, block_size = 2, 6
+    # Empty history skips _dspark_workspace_kernel so
+    # _dspark_workspace_current_kernel runs directly after the slow producer.
     real = torch.randn(batch * block_size, 512, dtype=torch.bfloat16, device=DEVICE)
     norm_weight = torch.randn(512, dtype=torch.bfloat16, device=DEVICE)
     positions = torch.arange(batch * block_size, device=DEVICE)
     cache = _dsv41_cos_sin_cache()
     window = torch.randn(2, 64, 512, dtype=torch.bfloat16, device=DEVICE)
+    page = torch.empty((batch, 0), dtype=torch.int64, device=DEVICE)
+    row = torch.empty((batch, 0), dtype=torch.int64, device=DEVICE)
+
+    def run(values):
+        out = dspark_workspace(
+            values, norm_weight, 1e-6, positions, cache, window, page, row, block_size
+        )
+        return (out,)
+
+    return real, run
+
+
+def _case_dsv41_dspark_workspace_history():
+    """Returns a PDL race case for the DSpark history-copy kernel."""
+    torch.manual_seed(122)
+    batch, history, block_size = 2, 8, 6
+    values = torch.randn(batch * block_size, 512, dtype=torch.bfloat16, device=DEVICE)
+    norm_weight = torch.randn(512, dtype=torch.bfloat16, device=DEVICE)
+    positions = torch.arange(batch * block_size, device=DEVICE)
+    cache = _dsv41_cos_sin_cache()
+    real = torch.randn(2, 64, 512, dtype=torch.bfloat16, device=DEVICE)
     page = torch.ones(batch, history, dtype=torch.int64, device=DEVICE)
     row = (
         torch.arange(history, dtype=torch.int64, device=DEVICE)
@@ -537,7 +561,7 @@ def _case_dsv41_dspark_workspace():
         .contiguous()
     )
 
-    def run(values):
+    def run(window):
         out = dspark_workspace(
             values, norm_weight, 1e-6, positions, cache, window, page, row, block_size
         )
@@ -1575,6 +1599,7 @@ _CASES = {
     "dsv41_compressor_pool": _case_dsv41_compressor_pool,
     "dsv41_dspark_rows": _case_dsv41_dspark_rows,
     "dsv41_dspark_workspace": _case_dsv41_dspark_workspace,
+    "dsv41_dspark_workspace_history": _case_dsv41_dspark_workspace_history,
     "dsv41_rope_pad_query": _case_dsv41_rope_pad_query,
     "dsv41_clean_logits": _case_dsv41_clean_logits,
     "dsv41_clean_logits_block_max": _case_dsv41_clean_logits_block_max,

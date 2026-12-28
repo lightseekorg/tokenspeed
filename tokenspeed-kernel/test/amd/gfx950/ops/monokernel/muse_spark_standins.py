@@ -83,6 +83,9 @@ WORD_REGIONS = ("xin",)
 # to 8 rows (moe_experts.zs_partials), and cmbz cmb's at 8 rows
 # (moe_tail.zs_cmb).
 KEY_REGIONS = {"rz": "rr", "cmbz": "cmb"}
+# The draft layer's coefficient partials (draft_mlp): one rank-ordered block
+# a K part, two of them.
+COEF_REGIONS = ("acpart", "cpart")
 
 
 def _segments(plan, region: str):
@@ -93,6 +96,8 @@ def _segments(plan, region: str):
         words = moe_tail.fixed_row_words(region)
         return list(moe_tail.rank_blocks(region, words))
     size = dict(plan.regions)[region]
+    if region in COEF_REGIONS:
+        return [(0, size // 2), (size // 2, size // 2)]
     blocks = moe_tail.rank_blocks(region, size)
     # xin's blocks count pairs of two words.
     if region in WORD_REGIONS:

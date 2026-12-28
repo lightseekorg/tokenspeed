@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Row-major block-scaled expert GEMM with BF16 operand materialization."""
+"""Row-major block-scaled expert GEMM with BF16 or scaled MXFP8 MFMA."""
 
 from typing import Any
 
@@ -386,16 +386,14 @@ def _ring_depth(BM, BN, BK, NVFP4):
 
 
 @gluon.jit
-def ring_stages(
+def _ring_weight_stages(
     WS,
-    BM: gl.constexpr,
     BN: gl.constexpr,
     BK: gl.constexpr,
     depth: gl.constexpr,
     NVFP4: gl.constexpr,
 ):
-    """The LDS ring of ``ring_dot`` (``WS``: the group scales), of ``depth``
-    stages, for NVFP4 or MXFP8 weights."""
+    """The weights and group scales (``WS``) of ``depth`` ring stages."""
     NW: gl.constexpr = gl.num_warps()
     layouts: gl.constexpr = _ring_layouts(BN, BK, NW, NVFP4)
     if NVFP4:
@@ -409,8 +407,54 @@ def ring_stages(
         [depth, _scale_copy_rows(BN, BK, NW, NVFP4), s_cols],
         layouts[4],
     )
-    x_ring = gl.allocate_shared_memory(gl.bfloat16, [depth, BM, BK], layouts[5])
-    return w_ring, s_ring, x_ring
+    return w_ring, s_ring
+
+
+@gluon.jit
+def _ring_activation_stages(BM: gl.constexpr, BK: gl.constexpr, depth: gl.constexpr):
+    """The BF16 activations of ``depth`` ring stages."""
+    NW: gl.constexpr = gl.num_warps()
+    x_shared: gl.constexpr = _ring_layouts(16 * NW, BK, NW, True)[5]
+    return gl.allocate_shared_memory(gl.bfloat16, [depth, BM, BK], x_shared)
+
+
+@gluon.jit
+def ring_stages(
+    WS,
+    BM: gl.constexpr,
+    BN: gl.constexpr,
+    BK: gl.constexpr,
+    depth: gl.constexpr,
+    NVFP4: gl.constexpr,
+):
+    """The LDS ring of ``ring_dot`` (``WS``: the group scales), of ``depth``
+    stages, for NVFP4 or MXFP8 weights."""
+    w_ring, s_ring = _ring_weight_stages(WS, BN, BK, depth, NVFP4)
+    return w_ring, s_ring, _ring_activation_stages(BM, BK, depth)
+
+
+@gluon.jit
+def _row_offset(row, K: gl.constexpr, GROUP: gl.constexpr, TILED: gl.constexpr):
+    """Offset of a weight row, or of its scales with ``GROUP`` 32, from the
+    start of its 64-row tile. A ``TILED`` bank stores each 64-row tile as
+    ``K // 256`` blocks of 64 rows x 256 columns, one after the other."""
+    if TILED:
+        offset = row // 64 * (64 * K // GROUP) + row % 64 * (256 // GROUP)
+    else:
+        offset = row * (K // GROUP)
+    return offset
+
+
+@gluon.jit
+def _block_offset(block, BK: gl.constexpr, GROUP: gl.constexpr, TILED: gl.constexpr):
+    """Offset of K block ``block`` of ``BK`` columns from block 0."""
+    if TILED:
+        PER: gl.constexpr = 256 // BK
+        gl.static_assert(256 % BK == 0)
+        offset = block // PER * (64 * 256 // GROUP) + block % PER * (BK // GROUP)
+    else:
+        offset = block * (BK // GROUP)
+    return offset
 
 
 @gluon.jit
@@ -422,6 +466,7 @@ def ring_weights(
     BN: gl.constexpr,
     BK: gl.constexpr,
     NVFP4: gl.constexpr,
+    TILED: gl.constexpr,
 ):
     """Per-lane copy addresses of K block 0 of weight rows ``w_row0 + [0,
     BN)``: the weights and their group scales. Per-lane addresses, not buffer
@@ -438,7 +483,9 @@ def ring_weights(
         GROUP: gl.constexpr = 16
     else:
         cols = gl.arange(0, BK, layout=gl.SliceLayout(0, layouts[0]))
-        w_at = (W + w_row0 * K) + (rows[:, None] * K + cols[None, :])
+        w_at = (W + w_row0 * K) + (
+            _row_offset(rows, K, 1, TILED)[:, None] + cols[None, :]
+        )
         GROUP: gl.constexpr = 32
     S_ROWS: gl.constexpr = _scale_copy_rows(BN, BK, NW, NVFP4)
     srows = gl.arange(0, S_ROWS, layout=gl.SliceLayout(1, layouts[1]))
@@ -446,7 +493,7 @@ def ring_weights(
         srows = srows % BN
     scols = gl.arange(0, BK // GROUP, layout=gl.SliceLayout(0, layouts[1]))
     s_at = (WS + w_row0 * (K // GROUP)) + (
-        srows[:, None] * (K // GROUP) + scols[None, :]
+        _row_offset(srows, K, GROUP, TILED)[:, None] + scols[None, :]
     )
     return w_at, s_at
 
@@ -470,22 +517,29 @@ def ring_activations(X, row_starts, rows_valid, BM: gl.constexpr, BK: gl.constex
 
 @gluon.jit
 def ring_issue_weights(
-    rings, slot, block, w_at, s_at, BK: gl.constexpr, NVFP4: gl.constexpr
+    rings,
+    slot,
+    block,
+    w_at,
+    s_at,
+    BK: gl.constexpr,
+    NVFP4: gl.constexpr,
+    TILED: gl.constexpr,
 ):
     """Copy K block ``block`` of a tile's weights and group scales into ring
     slot ``slot``; read once, they skip L1."""
     w_ring, s_ring, _ = rings
     if NVFP4:
-        w_step: gl.constexpr = BK // 8
-        s_step: gl.constexpr = BK // 16
+        w_step = block * (BK // 8)
+        s_step = block * (BK // 16)
     else:
-        w_step: gl.constexpr = BK
-        s_step: gl.constexpr = BK // 32
+        w_step = _block_offset(block, BK, 1, TILED)
+        s_step = _block_offset(block, BK, 32, TILED)
     gl.amd.cdna4.async_copy.global_load_to_shared(
-        w_ring.index(slot), w_at + block * w_step, cache_modifier=".cg"
+        w_ring.index(slot), w_at + w_step, cache_modifier=".cg"
     )
     gl.amd.cdna4.async_copy.global_load_to_shared(
-        s_ring.index(slot), s_at + block * s_step, cache_modifier=".cg"
+        s_ring.index(slot), s_at + s_step, cache_modifier=".cg"
     )
 
 
@@ -538,21 +592,35 @@ def _upcast_ring_weights(
 
 
 @gluon.jit
+def _ring_mfma(
+    acc,
+    a,
+    words,
+    scale,
+    BN: gl.constexpr,
+    BK: gl.constexpr,
+    NVFP4: gl.constexpr,
+):
+    """``acc`` plus the activation operand ``a`` times the weights of
+    ``_ring_load_weights`` values."""
+    dot_b: gl.constexpr = gl.DotOperandLayout(1, acc.type.layout, 8)
+    value = _upcast_ring_weights(words, scale, BN, BK, NVFP4)
+    return gl.amd.cdna4.mfma(
+        a, gl.convert_layout(gl.permute(value, (1, 0)), dot_b), acc
+    )
+
+
+@gluon.jit
 def ring_block(
     acc, rings, slot, BN: gl.constexpr, BK: gl.constexpr, NVFP4: gl.constexpr
 ):
     """``acc`` plus the activations times the weights of ring slot ``slot``:
     one K block of ``ring_dot``."""
-    mfma_layout: gl.constexpr = acc.type.layout
-    dot_a: gl.constexpr = gl.DotOperandLayout(0, mfma_layout, 8)
-    dot_b: gl.constexpr = gl.DotOperandLayout(1, mfma_layout, 8)
+    dot_a: gl.constexpr = gl.DotOperandLayout(0, acc.type.layout, 8)
     _, _, x_ring = rings
     words, scale = _ring_load_weights(rings, slot, BN, BK, NVFP4)
     a = x_ring.index(slot).load(dot_a)
-    value = _upcast_ring_weights(words, scale, BN, BK, NVFP4)
-    return gl.amd.cdna4.mfma(
-        a, gl.convert_layout(gl.permute(value, (1, 0)), dot_b), acc
-    )
+    return _ring_mfma(acc, a, words, scale, BN, BK, NVFP4)
 
 
 @gluon.jit
@@ -596,6 +664,7 @@ def ring_dot(
     depth: gl.constexpr,
     X_CACHE: gl.constexpr,
     NVFP4: gl.constexpr,
+    TILED: gl.constexpr,
 ):
     """``acc`` plus a tile's activations times its NVFP4 or MXFP8 weights, K
     block by K block in order (the MFMA K order of the masked loop, so the
@@ -620,7 +689,7 @@ def ring_dot(
         gl.barrier()
         following = gl.minimum(i + depth - 1, blocks - 1)
         ring_issue_weights(
-            rings, (i + depth - 1) % depth, following, w_at, s_at, BK, NVFP4
+            rings, (i + depth - 1) % depth, following, w_at, s_at, BK, NVFP4, TILED
         )
         ring_issue_activations(
             rings, (i + depth - 1) % depth, following, x_at, x_mask, BK, X_CACHE
@@ -642,8 +711,9 @@ def _next_power_of_2(value):
 # activation variants run at two waves per SIMD (one when LDS allows no
 # more). Left to aim for three, LLVM's default scheduler miscompiles the NVFP4
 # masked loop at prefill tiles (wrong routes); capping the target at the
-# occupancy the kernel reaches anyway avoids it.
-GLUON_BLOCK_SCALED_ROUTES_MM_OPTIONS = {"waves_per_eu": 2}
+# occupancy the kernel reaches anyway avoids it. The bank is untiled unless the
+# caller says so.
+GLUON_BLOCK_SCALED_ROUTES_MM_OPTIONS = {"waves_per_eu": 2, "W_TILED": False}
 
 
 @gluon.jit(
@@ -673,19 +743,32 @@ def gluon_block_scaled_moe_routes_mm_gfx950(
     BN: gl.constexpr,
     BK: gl.constexpr,
     BF16_X: gl.constexpr,
+    W_TILED: gl.constexpr,
 ):
     """Route rows of each local expert times its weights, FP32 accumulation.
 
     With ``BF16_X``, ``X`` holds BF16 activations (the exact values of the
     quantized input, ``XS`` unused) instead of codes to decode for every
     output tile. ``XA`` still gives the NVFP4 rows' outer factors.
+    ``W_TILED`` reads an MXFP8 bank in the layout of ``_row_offset``.
     """
-    load_layout: gl.constexpr = gl.BlockedLayout([1, 4], [4, 16], [4, 1], [1, 0])
-    mfma_layout: gl.constexpr = gl.amd.AMDMFMALayout(
-        version=4, instr_shape=[16, 16, 32], transposed=True, warps_per_cta=[1, 4]
+    gl.static_assert(not W_TILED or (not NVFP4 and N % 64 == 0 and K % 256 == 0))
+    MX: gl.constexpr = not NVFP4 and not BF16_X
+    load_layout: gl.constexpr = (
+        gl.BlockedLayout([1, 16], [8, 8], [4, 1], [1, 0])
+        if MX
+        else gl.BlockedLayout([1, 4], [4, 16], [4, 1], [1, 0])
     )
-    dot_a: gl.constexpr = gl.DotOperandLayout(0, mfma_layout, 8)
-    dot_b: gl.constexpr = gl.DotOperandLayout(1, mfma_layout, 8)
+    mfma_layout: gl.constexpr = gl.amd.AMDMFMALayout(
+        version=4,
+        instr_shape=[16, 16, 128 if MX else 32],
+        transposed=True,
+        warps_per_cta=[1, 4],
+    )
+    # E4M3 operands of scaled MFMA take k_width 16: with 32, each UE8M0 scale
+    # lands on two 16-wide K chunks of different 32-wide groups.
+    dot_a: gl.constexpr = gl.DotOperandLayout(0, mfma_layout, 16 if MX else 8)
+    dot_b: gl.constexpr = gl.DotOperandLayout(1, mfma_layout, 16 if MX else 8)
     # Tiles run expert by expert, each expert's row blocks by output column
     # tiles. Every program finds its tiles' experts from one load of all route
     # counts and their prefix sum, instead of a dependent load per expert.
@@ -693,38 +776,40 @@ def gluon_block_scaled_moe_routes_mm_gfx950(
     count_layout: gl.constexpr = gl.BlockedLayout([1], [64], [4], [0])
     experts = gl.arange(0, _next_power_of_2(E), layout=count_layout)
     counts = gl.load(Counts + experts, experts < E, other=0)
-    expert_tiles = gl.cdiv(counts, BM) * tiles_n
+    expert_tiles = gl.cdiv(counts.to(gl.int64), BM) * tiles_n
     expert_end = gl.cumsum(expert_tiles, 0)
     total_tiles = gl.sum(expert_tiles, 0)
     # Whole tiles of NVFP4 or MXFP8 weights and BF16 activations stream
     # through an LDS ring (``ring_dot``); other shapes take the masked loop.
     RING: gl.constexpr = BF16_X and N % BN == 0 and K % BK == 0
+    gl.static_assert(not W_TILED or RING or MX, "the masked loop reads rows, not tiles")
     DEPTH: gl.constexpr = _ring_depth(BM, BN, BK, NVFP4)
     if RING:
         rings = ring_stages(WS, BM, BN, BK, DEPTH, NVFP4)
-    tile = gl.program_id(0)
+    tile = gl.program_id(0).to(gl.int64)
     while tile < total_tiles:
         expert = gl.sum((expert_end <= tile).to(gl.int32), 0)
         here = experts == expert
         count = gl.sum(gl.where(here, counts, 0), 0)
         local = tile - gl.sum(gl.where(here, expert_end - expert_tiles, 0), 0)
-        m = (local // tiles_n) * BM + gl.arange(
+        m = (local // tiles_n).to(gl.int32) * BM + gl.arange(
             0, BM, layout=gl.SliceLayout(1, load_layout)
         )
-        n0 = (local % tiles_n) * BN
+        n0 = (local % tiles_n).to(gl.int32) * BN
         n = n0 + gl.arange(0, BN, layout=gl.SliceLayout(1, load_layout))
         if RING:
             # The weights' first blocks need only the expert: issue them
             # before the routes' load.
             w_at, s_at = ring_weights(
-                W, WS, expert.to(gl.int64) * N + n0, K, BN, BK, NVFP4
+                W, WS, expert.to(gl.int64) * N + n0, K, BN, BK, NVFP4, W_TILED
             )
             for s in gl.static_range(DEPTH - 1):
-                ring_issue_weights(rings, s, min(s, K // BK - 1), w_at, s_at, BK, NVFP4)
+                ring_issue_weights(
+                    rings, s, min(s, K // BK - 1), w_at, s_at, BK, NVFP4, W_TILED
+                )
                 gl.amd.cdna4.async_copy.commit_group()
-        route = gl.load(Routes + expert * route_count + m, m < count, other=0).to(
-            gl.int64
-        )
+        expert_routes = Routes + expert.to(gl.int64) * route_count
+        route = gl.load(expert_routes + m, m < count, other=0).to(gl.int64)
         xrow = route // TOP_K if INPUT_PER_TOKEN else route
         wrow = expert.to(gl.int64) * N + n.to(gl.int64)
         # The checkpoint's outer factor applies after the FP32 dot reduction;
@@ -755,7 +840,60 @@ def gluon_block_scaled_moe_routes_mm_gfx950(
                 DEPTH,
                 "",
                 NVFP4,
+                W_TILED,
             )
+        elif MX:
+            sa: gl.constexpr = gl.amd.cdna4.get_mfma_scale_layout(dot_a, [BM, BK // 32])
+            sb: gl.constexpr = gl.amd.cdna4.get_mfma_scale_layout(dot_b, [BN, BK // 32])
+            xr = gl.convert_layout(xrow, gl.SliceLayout(1, sa))
+            valid = gl.convert_layout(m < count, gl.SliceLayout(1, sa))
+            sn = n0 + gl.arange(0, BN, layout=gl.SliceLayout(1, sb))
+            wr = expert.to(gl.int64) * N + sn.to(gl.int64)
+            if W_TILED:
+                base = expert.to(gl.int64) * (N * K)
+                wcol = gl.arange(0, BK, layout=gl.SliceLayout(0, load_layout))
+                scol = gl.arange(0, BK // 32, layout=gl.SliceLayout(0, sb))
+                w_at = _row_offset(n, K, 1, True)[:, None] + wcol[None, :]
+                s_at = _row_offset(sn, K, 32, True)[:, None] + scol[None, :]
+            for start in range(gl.cdiv(K, BK)):
+                k = start * BK + gl.arange(0, BK, layout=gl.SliceLayout(0, load_layout))
+                ka = start * (BK // 32) + gl.arange(
+                    0, BK // 32, layout=gl.SliceLayout(0, sa)
+                )
+                kb = start * (BK // 32) + gl.arange(
+                    0, BK // 32, layout=gl.SliceLayout(0, sb)
+                )
+                xv = gl.load(
+                    X + xrow[:, None] * K + k[None, :],
+                    (m < count)[:, None] & (k < K)[None, :],
+                    other=0.0,
+                )
+                if W_TILED:
+                    w_ptr = W + base + (_block_offset(start, BK, 1, True) + w_at)
+                    s_ptr = (
+                        WS + base // 32 + (_block_offset(start, BK, 32, True) + s_at)
+                    )
+                else:
+                    w_ptr = W + wrow[:, None] * K + k[None, :]
+                    s_ptr = WS + wr[:, None] * (K // 32) + kb[None, :]
+                wv = gl.load(
+                    w_ptr,
+                    (n < N)[:, None] & (k < K)[None, :],
+                    other=0.0,
+                )
+                xs = gl.load(
+                    XS + xr[:, None] * (K // 32) + ka[None, :],
+                    valid[:, None] & (ka < K // 32)[None, :],
+                    other=127,
+                )
+                ws = gl.load(
+                    s_ptr,
+                    (sn < N)[:, None] & (kb < K // 32)[None, :],
+                    other=127,
+                )
+                a = gl.convert_layout(xv, dot_a)
+                b = gl.convert_layout(gl.permute(wv, (1, 0)), dot_b)
+                acc = gl.amd.cdna4.mfma_scaled(a, xs, "e4m3", b, ws, "e4m3", acc)
         else:
             for start in range(gl.cdiv(K, BK)):
                 k = start * BK + gl.arange(0, BK, layout=gl.SliceLayout(0, load_layout))
@@ -802,3 +940,526 @@ def gluon_block_scaled_moe_routes_mm_gfx950(
             (m < count)[:, None] & (out_n < N)[None, :],
         )
         tile += num_programs
+
+
+@gluon.jit
+def _load_scaled_activations(
+    X,
+    XS,
+    rows,
+    scale_rows,
+    live,
+    scale_live,
+    block,
+    K: gl.constexpr,
+    BK: gl.constexpr,
+    code_layout: gl.constexpr,
+    scale_layout: gl.constexpr,
+):
+    """K block ``block`` of the E4M3 activation ``rows`` and their UE8M0
+    scales; rows that are not ``live`` read as zero with scale one."""
+    k = block * BK + gl.arange(0, BK, layout=gl.SliceLayout(0, code_layout))
+    group = block * (BK // 32) + gl.arange(
+        0, BK // 32, layout=gl.SliceLayout(0, scale_layout)
+    )
+    codes = gl.load(X + rows[:, None] * K + k[None, :], live[:, None], other=0.0)
+    scales = gl.load(
+        XS + scale_rows[:, None] * (K // 32) + group[None, :],
+        scale_live[:, None],
+        other=127,
+    )
+    return codes, scales
+
+
+@gluon.jit
+def _load_scaled_weights(
+    W,
+    WS,
+    n0,
+    block,
+    K: gl.constexpr,
+    BN: gl.constexpr,
+    BK: gl.constexpr,
+    W_TILED: gl.constexpr,
+    code_layout: gl.constexpr,
+    scale_layout: gl.constexpr,
+):
+    """K block ``block`` of the E4M3 weight rows ``n0 + [0, BN)`` of the
+    expert at ``W`` and their UE8M0 scales, in the layout of ``_row_offset``."""
+    rows = n0 + gl.arange(0, BN, layout=gl.SliceLayout(1, code_layout))
+    cols = gl.arange(0, BK, layout=gl.SliceLayout(0, code_layout))
+    scale_rows = n0 + gl.arange(0, BN, layout=gl.SliceLayout(1, scale_layout))
+    groups = gl.arange(0, BK // 32, layout=gl.SliceLayout(0, scale_layout))
+    w_at = _row_offset(rows, K, 1, W_TILED)[:, None] + cols[None, :]
+    s_at = _row_offset(scale_rows, K, 32, W_TILED)[:, None] + groups[None, :]
+    codes = gl.load(W + (_block_offset(block, BK, 1, W_TILED) + w_at))
+    scales = gl.load(WS + (_block_offset(block, BK, 32, W_TILED) + s_at))
+    return codes, scales
+
+
+@gluon.jit
+def _scaled_block(acc, a, xs, w, ws):
+    """``acc`` plus the E4M3 activation operand ``a`` times E4M3 weights."""
+    dot_b: gl.constexpr = gl.DotOperandLayout(1, acc.type.layout, 16)
+    b = gl.convert_layout(gl.permute(w, (1, 0)), dot_b)
+    return gl.amd.cdna4.mfma_scaled(a, xs, "e4m3", b, ws, "e4m3", acc)
+
+
+@gluon.jit(
+    do_not_specialize=["route_count", "num_programs"],
+    launch_metadata=_expert_mm_metadata,
+)
+def gluon_mxfp8_moe_routes_prefill_mm_gfx950(
+    X,
+    XS,
+    XA,
+    W,
+    WS,
+    WA,
+    WD,
+    Y,
+    Routes,
+    Counts,
+    route_count,
+    num_programs,
+    N: gl.constexpr,
+    K: gl.constexpr,
+    E: gl.constexpr,
+    TOP_K: gl.constexpr,
+    INPUT_PER_TOKEN: gl.constexpr,
+    NVFP4: gl.constexpr,
+    BM: gl.constexpr,
+    BN: gl.constexpr,
+    BK: gl.constexpr,
+    BF16_X: gl.constexpr,
+    W_TILED: gl.constexpr,
+):
+    """``gluon_block_scaled_moe_routes_mm_gfx950`` for long MXFP8 prefill:
+    whole tiles of E4M3 activations and weights through scaled MFMA, with
+    each K block's loads issued one block ahead.
+
+    A projection of two K blocks keeps its activation tile in registers for a
+    strip of output tiles, one eighth of ``N``. A projection with fewer output
+    tiles than XCDs gives each XCD a run of consecutive tiles instead, so that
+    the row blocks of one expert read its weights from one L2.
+    """
+    gl.static_assert(not NVFP4 and not BF16_X)
+    gl.static_assert(N % BN == 0 and K % BK == 0)
+    XCDS: gl.constexpr = 8
+    code_layout: gl.constexpr = gl.BlockedLayout([1, 16], [8, 8], [4, 1], [1, 0])
+    out_layout: gl.constexpr = gl.BlockedLayout([1, 8], [8, 8], [4, 1], [1, 0])
+    mfma_layout: gl.constexpr = gl.amd.AMDMFMALayout(
+        version=4, instr_shape=[16, 16, 128], transposed=True, warps_per_cta=[2, 2]
+    )
+    dot_a: gl.constexpr = gl.DotOperandLayout(0, mfma_layout, 16)
+    dot_b: gl.constexpr = gl.DotOperandLayout(1, mfma_layout, 16)
+    xs_layout: gl.constexpr = gl.amd.cdna4.get_mfma_scale_layout(dot_a, [BM, BK // 32])
+    ws_layout: gl.constexpr = gl.amd.cdna4.get_mfma_scale_layout(dot_b, [BN, BK // 32])
+    REUSE_X: gl.constexpr = K == 2 * BK and N % (BN * XCDS) == 0
+    STRIP: gl.constexpr = N // (BN * XCDS) if REUSE_X else 1
+    strips_n: gl.constexpr = N // (BN * STRIP)
+    count_layout: gl.constexpr = gl.BlockedLayout([1], [64], [4], [0])
+    experts = gl.arange(0, _next_power_of_2(E), layout=count_layout)
+    counts = gl.load(Counts + experts, experts < E, other=0)
+    expert_tiles = gl.cdiv(counts.to(gl.int64), BM) * strips_n
+    expert_end = gl.cumsum(expert_tiles, 0)
+    total_tiles = gl.sum(expert_tiles, 0)
+    tile = gl.program_id(0).to(gl.int64)
+    if strips_n < XCDS:
+        # Consecutive programs start on consecutive XCDs.
+        xcd = tile % XCDS
+        first = xcd * (num_programs // XCDS) + gl.minimum(xcd, num_programs % XCDS)
+        tile = first + tile // XCDS
+    while tile < total_tiles:
+        expert = gl.sum((expert_end <= tile).to(gl.int32), 0)
+        here = experts == expert
+        count = gl.sum(gl.where(here, counts, 0), 0)
+        local = tile - gl.sum(gl.where(here, expert_end - expert_tiles, 0), 0)
+        m = (local // strips_n).to(gl.int32) * BM + gl.arange(
+            0, BM, layout=gl.SliceLayout(1, code_layout)
+        )
+        strip = (local % strips_n).to(gl.int32) * (BN * STRIP)
+        live = m < count
+        expert_routes = Routes + expert.to(gl.int64) * route_count
+        route = gl.load(expert_routes + m, live, other=0).to(gl.int64)
+        out_row = gl.convert_layout(route, gl.SliceLayout(1, out_layout))
+        out_live = gl.convert_layout(live, gl.SliceLayout(1, out_layout))
+        xrow = route // TOP_K if INPUT_PER_TOKEN else route
+        xs_row = gl.convert_layout(xrow, gl.SliceLayout(1, xs_layout))
+        xs_live = gl.convert_layout(live, gl.SliceLayout(1, xs_layout))
+        w = W + expert.to(gl.int64) * (N * K)
+        ws = WS + expert.to(gl.int64) * (N * K) // 32
+        if REUSE_X:
+            w0, ws0 = _load_scaled_weights(
+                w, ws, strip, 0, K, BN, BK, W_TILED, code_layout, ws_layout
+            )
+            x0, xs0 = _load_scaled_activations(
+                X, XS, xrow, xs_row, live, xs_live, 0, K, BK, code_layout, xs_layout
+            )
+            a0 = gl.convert_layout(x0, dot_a)
+            x1, xs1 = _load_scaled_activations(
+                X, XS, xrow, xs_row, live, xs_live, 1, K, BK, code_layout, xs_layout
+            )
+            a1 = gl.convert_layout(x1, dot_a)
+        for col in range(STRIP):
+            n0 = strip + col * BN
+            acc = gl.zeros((BM, BN), gl.float32, mfma_layout)
+            if REUSE_X:
+                w1, ws1 = _load_scaled_weights(
+                    w, ws, n0, 1, K, BN, BK, W_TILED, code_layout, ws_layout
+                )
+                acc = _scaled_block(acc, a0, xs0, w0, ws0)
+                if col + 1 < STRIP:
+                    w0, ws0 = _load_scaled_weights(
+                        w, ws, n0 + BN, 0, K, BN, BK, W_TILED, code_layout, ws_layout
+                    )
+                acc = _scaled_block(acc, a1, xs1, w1, ws1)
+            else:
+                x0, xs0 = _load_scaled_activations(
+                    X, XS, xrow, xs_row, live, xs_live, 0, K, BK, code_layout, xs_layout
+                )
+                w0, ws0 = _load_scaled_weights(
+                    w, ws, n0, 0, K, BN, BK, W_TILED, code_layout, ws_layout
+                )
+                for block in range(1, K // BK):
+                    x1, xs1 = _load_scaled_activations(
+                        X,
+                        XS,
+                        xrow,
+                        xs_row,
+                        live,
+                        xs_live,
+                        block,
+                        K,
+                        BK,
+                        code_layout,
+                        xs_layout,
+                    )
+                    w1, ws1 = _load_scaled_weights(
+                        w, ws, n0, block, K, BN, BK, W_TILED, code_layout, ws_layout
+                    )
+                    acc = _scaled_block(acc, gl.convert_layout(x0, dot_a), xs0, w0, ws0)
+                    x0, xs0, w0, ws0 = x1, xs1, w1, ws1
+                acc = _scaled_block(acc, gl.convert_layout(x0, dot_a), xs0, w0, ws0)
+            # Round first: the exchange to 16 contiguous bytes a lane then
+            # moves half the bytes.
+            result = gl.convert_layout(acc.to(gl.bfloat16), out_layout)
+            out_n = n0 + gl.arange(0, BN, layout=gl.SliceLayout(0, out_layout))
+            gl.store(
+                Y + out_row[:, None] * N + out_n[None, :], result, out_live[:, None]
+            )
+        tile += num_programs
+
+
+@gluon.jit
+def _decode_rings(
+    WS, BM: gl.constexpr, BN: gl.constexpr, BK: gl.constexpr, X_SLOTS: gl.constexpr
+):
+    """Three one-stage rings of MXFP8 weights that share ``X_SLOTS`` stages of
+    activations. Each is an allocation of its own, so the compiler sees that
+    the refill of one slot does not touch the slot being read."""
+    ring0 = _ring_weight_stages(WS, BN, BK, 1, False)
+    ring1 = _ring_weight_stages(WS, BN, BK, 1, False)
+    ring2 = _ring_weight_stages(WS, BN, BK, 1, False)
+    x_ring = _ring_activation_stages(BM, BK, X_SLOTS)
+    return ring0 + (x_ring,), ring1 + (x_ring,), ring2 + (x_ring,)
+
+
+@gluon.jit
+def _decode_block(acc, a, ring, BN: gl.constexpr, BK: gl.constexpr):
+    """``acc`` plus ``a`` times the weights of one of ``_decode_rings``.
+
+    The BF16 weights equal ``_upcast_mxfp8_tile``'s. The hardware conversion
+    takes packed codes that share a scale, so it saves the FP32 product and
+    the instructions for exponents 0 and 255."""
+    grouped: gl.constexpr = _mxfp8_weight_layouts(BN, BK, gl.num_warps())[1]
+    dot_b: gl.constexpr = gl.DotOperandLayout(1, acc.type.layout, 8)
+    codes, exponents = _ring_load_weights(ring, 0, BN, BK, False)
+    exponents = gl.convert_layout(exponents, gl.SliceLayout(2, grouped))
+    codes = gl.convert_layout(gl.reshape(codes, [BN, BK // 32, 32]), grouped)
+    codes, exponents = gl.broadcast(codes, exponents[:, :, None])
+    w = gl.amd.cdna4.scaled_upcast(codes, exponents, gl.bfloat16)
+    w = gl.permute(gl.reshape(w, [BN, BK]), (1, 0))
+    return gl.amd.cdna4.mfma(a, gl.convert_layout(w, dot_b), acc)
+
+
+@gluon.jit
+def _wait_for_copies(pending: gl.constexpr):
+    """Make all but the newest ``pending`` copy groups visible to every lane."""
+    gl.amd.cdna4.async_copy.wait_group(pending)
+    gl.barrier()
+
+
+@gluon.jit
+def _store_routes(Y, route, live, n0, acc, N: gl.constexpr, BN: gl.constexpr):
+    """Store an output tile. The transposed MFMA layout already gives a lane
+    four consecutive columns."""
+    out_n = n0 + gl.arange(0, BN, layout=gl.SliceLayout(0, acc.type.layout))
+    gl.store(Y + route[:, None] * N + out_n[None, :], acc, live[:, None])
+
+
+@gluon.jit
+def _decode_strip_step(
+    Y,
+    route,
+    live,
+    n0,
+    j,
+    w_at,
+    s_at,
+    zero,
+    a,
+    rings,
+    SLOT: gl.constexpr,
+    N: gl.constexpr,
+    K: gl.constexpr,
+    BN: gl.constexpr,
+    BK: gl.constexpr,
+    W_TILED: gl.constexpr,
+):
+    """Output tile ``j`` of a strip of one K block, from weight slot ``SLOT``.
+    Tile ``j + 1`` is in flight; tile ``j + 2`` refills the free slot before
+    the dot, so only tile ``j + 1`` is left to wait for after it."""
+    ring_issue_weights(
+        rings[(SLOT + 2) % 3],
+        0,
+        0,
+        w_at + (j + 2) * (BN * K),
+        s_at + (j + 2) * (BN * K // 32),
+        BK,
+        False,
+        W_TILED,
+    )
+    gl.amd.cdna4.async_copy.commit_group()
+    acc = _decode_block(zero, a, rings[SLOT], BN, BK)
+    _wait_for_copies(1)
+    _store_routes(Y, route, live, n0 + j * BN, acc, N, BN)
+
+
+@gluon.jit
+def _decode_k_step(
+    accs,
+    i,
+    w_at,
+    s_at,
+    x_at,
+    x_mask,
+    rings,
+    STEP: gl.constexpr,
+    LAST: gl.constexpr,
+    K: gl.constexpr,
+    BN: gl.constexpr,
+    BK: gl.constexpr,
+    W_TILED: gl.constexpr,
+):
+    """K block ``i`` of a strip of output tiles with the same activations.
+    Before each dot, the free slot takes the weights two tiles ahead, which
+    for the last two tiles are the first two of block ``i + 1``. That block's
+    activations copy with its first weights. ``STEP``: ``i`` within a turn of
+    the three slots."""
+    STRIP: gl.constexpr = len(accs)
+    dot_a: gl.constexpr = gl.DotOperandLayout(0, accs[0].type.layout, 8)
+    a = rings[0][2].index(i % 2).load(dot_a)
+    updated = ()
+    for j in gl.static_range(STRIP):
+        if not LAST or j < STRIP - 2:
+            ring_issue_weights(
+                rings[(STEP * STRIP + j + 2) % 3],
+                0,
+                i + (j + 2) // STRIP,
+                w_at + (j + 2) % STRIP * (BN * K),
+                s_at + (j + 2) % STRIP * (BN * K // 32),
+                BK,
+                False,
+                W_TILED,
+            )
+            if j == STRIP - 2:
+                ring_issue_activations(rings[0], 1 - i % 2, i + 1, x_at, x_mask, BK, "")
+            gl.amd.cdna4.async_copy.commit_group()
+        updated += (_decode_block(accs[j], a, rings[(STEP * STRIP + j) % 3], BN, BK),)
+        if not LAST or j < STRIP - 2:
+            gl.amd.cdna4.async_copy.wait_group(1)
+        elif j == STRIP - 2:
+            gl.amd.cdna4.async_copy.wait_group(0)
+        gl.barrier()
+    return updated
+
+
+@gluon.jit(
+    do_not_specialize=["route_count", "num_programs"],
+    launch_metadata=_expert_mm_metadata,
+)
+def gluon_mxfp8_moe_routes_decode_mm_gfx950(
+    X,
+    XS,
+    XA,
+    W,
+    WS,
+    WA,
+    WD,
+    Y,
+    Routes,
+    Counts,
+    route_count,
+    num_programs,
+    N: gl.constexpr,
+    K: gl.constexpr,
+    E: gl.constexpr,
+    TOP_K: gl.constexpr,
+    INPUT_PER_TOKEN: gl.constexpr,
+    NVFP4: gl.constexpr,
+    BM: gl.constexpr,
+    BN: gl.constexpr,
+    BK: gl.constexpr,
+    BF16_X: gl.constexpr,
+    W_TILED: gl.constexpr,
+):
+    """``gluon_block_scaled_moe_routes_mm_gfx950`` for many-row MXFP8 decode:
+    BF16 activations times whole weight tiles, with the MFMA order and so the
+    bits of its LDS ring.
+
+    One activation tile serves several output tiles: a strip of an eighth of
+    ``N`` (at least two) when ``K`` is one block, else four. Weights stream
+    through three LDS slots: one in use, one ready or in flight, one refilling.
+    """
+    gl.static_assert(not NVFP4 and BF16_X)
+    BLOCKS: gl.constexpr = K // BK
+    STRIP: gl.constexpr = max(2, N // (8 * BN)) if BLOCKS == 1 else 4
+    gl.static_assert(K % BK == 0 and N % (STRIP * BN) == 0)
+    gl.static_assert(not W_TILED or BN % 64 == 0)
+    mfma_layout: gl.constexpr = gl.amd.AMDMFMALayout(
+        version=4, instr_shape=[16, 16, 32], transposed=True, warps_per_cta=[1, 4]
+    )
+    dot_a: gl.constexpr = gl.DotOperandLayout(0, mfma_layout, 8)
+    strips_n: gl.constexpr = N // (STRIP * BN)
+    count_layout: gl.constexpr = gl.BlockedLayout([1], [64], [4], [0])
+    experts = gl.arange(0, _next_power_of_2(E), layout=count_layout)
+    counts = gl.load(Counts + experts, experts < E, other=0).to(gl.int64)
+    row_blocks = gl.cdiv(counts, BM)
+    block_end = gl.cumsum(row_blocks, 0)
+    block_begin = block_end - row_blocks
+    total_strips = gl.sum(row_blocks, 0) * strips_n
+    rings = _decode_rings(WS, BM, BN, BK, min(BLOCKS, 2))
+    strip = gl.program_id(0).to(gl.int64)
+    while strip < total_strips:
+        row_block = strip // strips_n
+        here = (block_begin <= row_block) & (row_block < block_end)
+        # One reduction finds the expert and the block's last live row, which
+        # gives both the block's first row and its mask.
+        last_row = gl.minimum((row_block - block_begin + 1) * BM, counts) - 1
+        packed = gl.sum(gl.where(here, (experts.to(gl.int64) << 32) | last_row, 0), 0)
+        expert = packed >> 32
+        last = packed.to(gl.int32)
+        count = last + 1
+        m = last // BM * BM + gl.arange(0, BM, layout=gl.SliceLayout(1, mfma_layout))
+        n0 = (strip % strips_n).to(gl.int32) * (STRIP * BN)
+        w0_at, s0_at = ring_weights(W, WS, expert * N + n0, K, BN, BK, False, W_TILED)
+        # The first weights need only the expert: issue them before the
+        # routes' load.
+        ring_issue_weights(rings[0], 0, 0, w0_at, s0_at, BK, False, W_TILED)
+        gl.amd.cdna4.async_copy.commit_group()
+        expert_routes = Routes + expert * route_count
+        live = m < count
+        route = gl.load(expert_routes + m, live, other=0).to(gl.int64)
+        xrow = route // TOP_K if INPUT_PER_TOKEN else route
+        x_at, x_mask = ring_activations(X, xrow * K, live, BM, BK)
+        ring_issue_activations(rings[0], 0, 0, x_at, x_mask, BK, "")
+        gl.amd.cdna4.async_copy.commit_group()
+        w1_at = w0_at + BN * K
+        s1_at = s0_at + BN * K // 32
+        ring_issue_weights(rings[1], 0, 0, w1_at, s1_at, BK, False, W_TILED)
+        gl.amd.cdna4.async_copy.commit_group()
+        _wait_for_copies(1)
+
+        zero = gl.zeros((BM, BN), gl.float32, mfma_layout)
+        x_ring = rings[0][2]
+        # Whole turns of the three slots run as a loop, the rest unrolled.
+        if BLOCKS == 1:
+            a = x_ring.index(0).load(dot_a)
+            TURNS: gl.constexpr = (STRIP - 2) // 3 * 3
+            for base in range(0, TURNS, 3):
+                for slot in gl.static_range(3):
+                    _decode_strip_step(
+                        Y,
+                        route,
+                        live,
+                        n0,
+                        base + slot,
+                        w0_at,
+                        s0_at,
+                        zero,
+                        a,
+                        rings,
+                        slot,
+                        N,
+                        K,
+                        BN,
+                        BK,
+                        W_TILED,
+                    )
+            for j in gl.static_range(TURNS, STRIP - 2):
+                _decode_strip_step(
+                    Y,
+                    route,
+                    live,
+                    n0,
+                    j,
+                    w0_at,
+                    s0_at,
+                    zero,
+                    a,
+                    rings,
+                    j - TURNS,
+                    N,
+                    K,
+                    BN,
+                    BK,
+                    W_TILED,
+                )
+            for j in gl.static_range(STRIP - 2, STRIP):
+                acc = _decode_block(zero, a, rings[j % 3], BN, BK)
+                if j == STRIP - 2:
+                    gl.amd.cdna4.async_copy.wait_group(0)
+                gl.barrier()
+                _store_routes(Y, route, live, n0 + j * BN, acc, N, BN)
+        else:
+            accs = ()
+            for j in gl.static_range(STRIP):
+                accs += (zero,)
+            TURNS: gl.constexpr = (BLOCKS - 1) // 3 * 3
+            for base in range(0, TURNS, 3):
+                for step in gl.static_range(3):
+                    accs = _decode_k_step(
+                        accs,
+                        base + step,
+                        w0_at,
+                        s0_at,
+                        x_at,
+                        x_mask,
+                        rings,
+                        step,
+                        False,
+                        K,
+                        BN,
+                        BK,
+                        W_TILED,
+                    )
+            for i in gl.static_range(TURNS, BLOCKS):
+                accs = _decode_k_step(
+                    accs,
+                    i,
+                    w0_at,
+                    s0_at,
+                    x_at,
+                    x_mask,
+                    rings,
+                    i - TURNS,
+                    i == BLOCKS - 1,
+                    K,
+                    BN,
+                    BK,
+                    W_TILED,
+                )
+            for j in gl.static_range(STRIP):
+                _store_routes(Y, route, live, n0 + j * BN, accs[j], N, BN)
+        strip += num_programs

@@ -98,10 +98,12 @@ def test_steps_without_speculation_launch_up_to_max_rows() -> None:
     assert served_rows(MAX_ROWS + 1) == ()
 
 
-def test_moe_layers_launch_and_dense_layers_keep_the_regular_code() -> None:
+def test_dense_and_moe_layers_launch() -> None:
+    """Every layer launches its FFN half: the dense layers 0-2 and the MoE
+    layers after them (a served step launches 45 times)."""
     config = Glm53FlashTextConfig()
     assert config.mlp_layer_types[:4] == ["dense", "dense", "dense", "sparse"]
-    assert monokernel_layer_ids(config) == tuple(range(3, config.num_hidden_layers))
+    assert monokernel_layer_ids(config) == tuple(range(config.num_hidden_layers))
     # The switch is ModelConfig's to set, never the checkpoint's.
     assert not config.decode_monokernel
 

@@ -153,8 +153,9 @@ def test_batched_default_dispatch_respects_row_limit(
     check(result, reference(values, 0.25), dtype)
 
 
-def test_other_geometry_keeps_original_row_limit():
-    rows, hc_count, hidden_size, lowrank = 257, 4, 2048, 256
+@pytest.mark.parametrize("rows", [257, 576, 577])
+def test_h2048_default_row_limit(rows):
+    hc_count, hidden_size, lowrank = 4, 2048, 256
     generator = torch.Generator(device="cuda").manual_seed(2718)
     values = tuple(
         torch.randn(shape, dtype=torch.bfloat16, device="cuda", generator=generator)
@@ -179,7 +180,10 @@ def test_other_geometry_keeps_original_row_limit():
         override=None,
         solution=None,
     )
-    assert capture._records[-1].kernel_name == "triton_hyperconnection_mix"
+    fused = current_platform().arch_version == ArchVersion(10, 7) and rows <= 576
+    assert capture._records[-1].kernel_name == (
+        "cute_fused_hyperconnection_mix" if fused else "triton_hyperconnection_mix"
+    )
     expected = torch_hyperconnection_mix(
         *(value.cpu() for value in values), 4, 2048, 256, 260, 0.25, True
     )

@@ -23,10 +23,10 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
-from transformers import PretrainedConfig
 
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import (
@@ -56,12 +56,19 @@ from tokenspeed.runtime.models.glm5 import (
     pad_fused_qkv_a_proj_weight_for_fp8_blockscale,
 )
 
+if TYPE_CHECKING:
+    from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
+
 
 class GlmMoeDsaModelNextN(DeepseekModelNextN):
     decoder_cls = GlmMoeDsaDecoderLayer
     # Quark MXFP4 checkpoints list the draft layer's block-FP8 attention
     # modules by checkpoint name (``model.layers.78.self_attn.*``).
     decoder_named_after_checkpoint_layer = True
+
+    def decoder_positions(self, positions: torch.Tensor, ctx: ForwardContext):
+        """What the decoder layer takes as ``positions``."""
+        return positions
 
     def forward(
         self,
@@ -81,13 +88,16 @@ class GlmMoeDsaModelNextN(DeepseekModelNextN):
         else:
             # The embedding is zeroed at position 0, where the sequence has
             # no previous token.
-            fused = self.eh_proj_input(input_ids, positions, captured_hidden_states)
+            token_positions = positions[0] if positions.ndim == 2 else positions
+            fused = self.eh_proj_input(
+                input_ids, token_positions, captured_hidden_states
+            )
 
         hidden_states, _ = self.eh_proj(fused)
 
         residual = None
         hidden_states, residual = self.decoder(
-            positions,
+            self.decoder_positions(positions, ctx),
             hidden_states,
             ctx,
             residual,
@@ -102,6 +112,7 @@ class GlmMoeDsaModelNextN(DeepseekModelNextN):
 
 class GlmMoeDsaForCausalLMNextN(DeepseekNextNWeights, GlmMoeDsaForCausalLM):
     compute_dsa_topk_first_step = True
+    model_cls = GlmMoeDsaModelNextN
 
     def __init__(
         self,
@@ -127,7 +138,7 @@ class GlmMoeDsaForCausalLMNextN(DeepseekNextNWeights, GlmMoeDsaForCausalLM):
 
         self.quant_config = quant_config
 
-        self.model = GlmMoeDsaModelNextN(
+        self.model = self.model_cls(
             config, mapping=self.mapping, quant_config=quant_config
         )
 

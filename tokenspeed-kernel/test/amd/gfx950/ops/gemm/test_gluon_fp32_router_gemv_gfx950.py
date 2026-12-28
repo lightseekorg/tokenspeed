@@ -326,6 +326,48 @@ def test_registered_router_with_mm_warms_every_decode_bucket() -> None:
     )
 
 
+def test_router_with_mm_skips_decode_gemm_buckets_with_a_row_tail() -> None:
+    """A decode GEMM bucket whose config has a row tail keeps separate launches.
+
+    The 6288 x 7168 GEMM takes a 48-row tile (32 rows and a 16-row tail) at
+    33-48 rows, at which the 8192 x 256 router's plan still takes the shared
+    launch's tile; the shared launch has no row tail, so those rows decline it
+    (dispatch and warmup raised on that config before), while the 32- and
+    64-row buckets keep it."""
+    plan = _router_plan()
+    x, weight = _problem(64, 8192, 256, 37)
+    prepared = fp32_router_gemv_process_weight(plan, weight)
+    mm_b = (torch.randn(6288, 7168, device="cuda") * 0.02).bfloat16()
+
+    def supported(rows: int) -> bool:
+        mm_a = torch.zeros((rows, 7168), device="cuda", dtype=torch.bfloat16)
+        return fp32_router_gemv_with_mm_supported(
+            plan, x[:rows].contiguous(), mm_a, mm_b
+        )
+
+    assert supported(32) and supported(64)
+    assert not any(supported(rows) for rows in (33, 40, 48))
+
+    def run(rows: int) -> None:
+        generator = torch.Generator(device="cuda").manual_seed(rows)
+        mm_a = torch.randn(rows, 7168, device="cuda", generator=generator).bfloat16()
+        mm_out = torch.empty((rows, 6288), dtype=torch.bfloat16, device="cuda")
+        router_rows = x[:rows].contiguous()
+        if fp32_router_gemv_with_mm_supported(plan, router_rows, mm_a, mm_b):
+            fp32_router_gemv_execute_with_mm(
+                plan, router_rows, prepared, MULTIPLIER, mm_a, mm_b, mm_out
+            )
+            assert torch.equal(mm_out, mm(mm_a, mm_b))
+
+    def warm() -> None:
+        with kernel_warmup(enabled=True):
+            run(32)
+
+    assert_warmup_covers(
+        (gluon_fp32_router_gemv_mm_a16w16_gfx950,), warm, run, (32, 33, 48, 50, 64)
+    )
+
+
 def test_tp4_router_with_mm_warms_two_binaries_and_reuses_them() -> None:
     """Warmup compiles one shared launch binary per decode GEMM bucket served.
 

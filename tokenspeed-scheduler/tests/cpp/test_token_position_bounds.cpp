@@ -85,11 +85,12 @@ protected:
     void SetUp() override {
         std::array<BlockTable, 1>& tables = tables_.emplace();
         const std::array demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{kTokens}}};
-        const std::optional<AdmissionResult> admitted =
+        const AdmissionOutcome outcome =
             coordinator_.Admit(coordinator_.Prober().ProbePrefix({}), demands, RequestProgress{}, /*copy_in_blocks=*/{},
                                /*copy_in_point=*/std::nullopt, std::nullopt, /*session_id=*/{},
                                /*cache_group_id=*/{});
-        ASSERT_TRUE(admitted);
+        const auto* admitted = std::get_if<AdmissionResult>(&outcome);
+        ASSERT_NE(admitted, nullptr);
         ASSERT_EQ(tables[0].NumBlocks(), kBlocks);
         ASSERT_EQ(tables[0].AvailableTokens(), kBlocks * std::int64_t{kPage} - kTokens);
         coordinator_.CacheFullBlocks(tables, hashes_, admitted->access_epoch, 0, CacheBoundaryKind::kChunk);

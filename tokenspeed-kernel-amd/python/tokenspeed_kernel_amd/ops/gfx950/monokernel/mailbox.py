@@ -116,6 +116,21 @@ def launch_tag(step_ptr, layer):
 
 
 @gluon.jit
+def count_tag(count):
+    """The tag of launch ``count`` (uint32) of a kernel that counts its own
+    launches in its own scratch. No layer shares the count, so the tag has no
+    layer slots and comes back only after 2**32 - 1 launches."""
+    return count + 1
+
+
+@gluon.jit
+def next_count(count):
+    """The count (uint32) after ``count``. It skips 2**32 - 1, whose tag would
+    be 0, the tag of a pair that was never written."""
+    return gl.where(count >= 0xFFFFFFFE, 0, count + 1).to(gl.uint32)
+
+
+@gluon.jit
 def put(scratch, offsets, payload, tag, mask=None):
     """Publish ``payload`` (32-bit values) at pair ``offsets`` of ``scratch``.
 
@@ -1303,6 +1318,15 @@ class Mailbox:
             )
 
     @gluon.jit
+    def raise_flags_at(self, region: gl.constexpr, indices, mask):
+        """Publish a tensor of local flags after this CTA's bulk stores."""
+        gl.static_assert(not schedule.is_peer(self.plan, region))
+        _extern.release_wait_vmem()
+        gl.barrier()
+        values = gl.full(indices.shape, 1, gl.int32, indices.type.layout)
+        self.put(region, indices, values, mask)
+
+    @gluon.jit
     def store_words_peer(self, region: gl.constexpr, peer, index, values, mask=None):
         """:meth:`store_words` into rank ``peer``'s copy of peer region
         ``region`` (``peer`` may be this rank), published with
@@ -1825,7 +1849,9 @@ __all__ = [
     "ZS_ONES",
     "load_peers",
     "lane_layout",
+    "count_tag",
     "launch_tag",
+    "next_count",
     "poll",
     "poll_many_waves",
     "pre_poll",

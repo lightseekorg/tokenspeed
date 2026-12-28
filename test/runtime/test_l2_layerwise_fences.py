@@ -826,14 +826,17 @@ def test_a_load_lands_after_the_forwards_in_flight(host_cache):
     assert torch.equal(loaded, host_rows)
 
 
+@pytest.mark.parametrize("fence", [True, "decode"])
 @pytest.mark.parametrize("io_backend", ["kernel", "direct"])
 @pytest.mark.parametrize(
     "host_cache", [("mha", "full_attention")], ids=["mha"], indirect=True
 )
 def test_cooperative_forward_fences_kernel_l2_load_and_leaves_direct_dma_overlapped(
-    host_cache, io_backend
+    host_cache, io_backend, fence
 ):
-    """DeviceHandle fences kernel-IO loads before cooperative forwards."""
+    """DeviceHandle fences kernel-IO loads before cooperative forwards. Under
+    ``"decode"`` a prefill round does not wait for its load, and the decode
+    round after it does."""
     from tokenspeed.runtime.execution.device import DeviceHandle
     from tokenspeed.runtime.execution.types import PlannedForward
 
@@ -858,11 +861,11 @@ def test_cooperative_forward_fences_kernel_l2_load_and_leaves_direct_dma_overlap
     fenced_handle = DeviceHandle(
         cache.model_executor,
         host_cache_executor=cache.executor,
-        fence_l2_transfers_before_forward=True,
+        fence_l2_transfers_before_forward=fence,
     )
     fenced_handle.bind_device_thread()
     planned = PlannedForward(
-        forward_op=None,
+        forward_op=SimpleNamespace(num_extends=lambda: 1),
         admission_ids=(),
         sampling_params_list=[],
         dp_metadata=None,
@@ -882,6 +885,12 @@ def test_cooperative_forward_fences_kernel_l2_load_and_leaves_direct_dma_overlap
         planned,
         cache_ops=[cache.LoadBackOp(3, [cache.group], 1, page)],
     )
+    if fence == "decode":
+        cache.execution_stream.synchronize()
+        assert not cache.executor.load_stream.query()
+        assert torch.all(seen == 0)
+        decode = replace(planned, forward_op=SimpleNamespace(num_extends=lambda: 0))
+        fenced_handle.execute(cache.ts.ExecutionPlan(), decode, cache_ops=[])
     cache.execution_stream.synchronize()
     if io_backend == "kernel":
         assert torch.equal(seen, host_rows)

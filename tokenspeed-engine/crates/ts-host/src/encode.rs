@@ -331,15 +331,21 @@ pub fn serve(bootstrap: Py<PyAny>, stop: &AtomicBool) -> Result<(), HostError> {
     let mut mesh = Mesh::connect(settings.rank, listener, &addresses, HANDSHAKE_TIMEOUT)?;
     mesh.set_operation_timeout(settings.cpu_collective_timeout)?;
     let group = Group::new(TP_GROUP, settings.tp_ranks.clone(), settings.rank)?;
+    let limits = limits.common(&mut mesh, &group)?;
     let intake = match &settings.frontend {
         Some(dial) => {
             let mut ready: EngineCoreReadyResponse = ts_wire::decode_bytes(&dial.ready_response)?;
             ready.declare_encoder();
-            let intake = EncodeIntake::connect(
+            let capacity = ts_wire::handshake::EncoderCapacity {
+                items: limits.items as u64,
+                bytes: limits.bytes,
+            };
+            let intake = EncodeIntake::connect_with_capacity(
                 &dial.handshake_address,
                 dial.engine_index,
                 ready,
                 HANDSHAKE_TIMEOUT,
+                Some(capacity),
             )?;
             Some(Box::new(intake) as Box<dyn Intake + Send>)
         }
