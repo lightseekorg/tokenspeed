@@ -113,6 +113,31 @@ class HostEmbeddingStorage:
         with self._copy_stream():
             self._copy_pages(pages, value, to_host=True)
 
+    def restore(
+        self, key: int, rows: int, widths: tuple[int, int], dtype: torch.dtype
+    ) -> None:
+        """A successful GET has populated pages without a local store."""
+        self._layouts[key] = tuple(
+            (torch.Size((rows, width)), dtype) for width in widths if width
+        )
+
+    def publish(self, key: int, pages: list[int], value: Embedding) -> None:
+        # A PUT transfers whole pages. This synchronous CPU write completes
+        # before the copy stream starts filling the rest of the page.
+        used = sum(t.nbytes for t in value if t is not None) % PAGE_BYTES
+        if used:
+            self.buffer.narrow(
+                0, pages[-1] * PAGE_BYTES + used, PAGE_BYTES - used
+            ).zero_()
+        self.store(key, pages, value)
+
+    def record_event(self):
+        return self._stream.record_event() if self._stream is not None else None
+
+    def synchronize(self) -> None:
+        if self._stream is not None:
+            self._stream.synchronize()
+
     def load(self, key: int, pages: list[int]) -> Embedding:
         layout = self._layouts.pop(key)
         # Allocate on the copy stream so H2D can overlap earlier tower work.

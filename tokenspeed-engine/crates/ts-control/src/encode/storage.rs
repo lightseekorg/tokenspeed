@@ -1,0 +1,642 @@
+// Copyright (c) 2026 LightSeek Foundation
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+//! Optional shared embedding storage. Only the leader queries and publishes.
+//! Each rank reads the same complete object into its own Host pages.
+
+use std::{
+    collections::{HashMap, HashSet},
+    num::NonZeroU64,
+    sync::Arc,
+    time::Duration,
+};
+
+use sha2::{Digest, Sha256};
+use ts_l3::{Executor, Operation, StorageKey, StoragePressure};
+use ts_wire::MultimodalDataItem;
+
+use super::{cache::HostEntry, CachePlan, EmbeddingCache, EncodedRows};
+
+/// Layout of the tower's output and the encoder's asynchronous I/O budgets.
+pub struct StorageConfig {
+    /// Main and deepstack elements per output row.
+    pub widths: (i64, i64),
+    /// Output scalar type, as in the send ring.
+    pub dtype: String,
+    /// Size of one scalar in bytes.
+    pub element_bytes: u64,
+    /// Bounds for a pending lookup and a completed read awaiting dispatch.
+    pub timeouts_us: (u64, u64),
+    /// Maximum pages held by storage transfers.
+    pub max_host_blocks: usize,
+    /// Stop issuing work at high pressure and resume below the low mark.
+    pub pressure_high: StoragePressure,
+    /// Low watermark.
+    pub pressure_low: StoragePressure,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Object {
+    pub key: u64,
+    digest: String,
+    rows: i64,
+    bytes: u64,
+    count: usize,
+}
+
+impl Object {
+    fn keys(&self) -> impl Iterator<Item = StorageKey> + '_ {
+        (0..self.count).map(|page| StorageKey {
+            group: 0,
+            content_hash: self.digest.clone(),
+            page_offset: page as i32,
+        })
+    }
+}
+
+// Prefix variable fields with their length. The frontend hashes the pixels,
+// but grid dimensions and other tower inputs can change their interpretation.
+fn identity(item: &MultimodalDataItem, rows: i64) -> Option<[u8; 32]> {
+    fn field(hash: &mut Sha256, value: &[u8]) {
+        hash.update((value.len() as u64).to_le_bytes());
+        hash.update(value);
+    }
+    fn layout(hash: &mut Sha256, dtype: &str, shape: &[i64]) {
+        field(
+            hash,
+            dtype.strip_prefix("torch.").unwrap_or(dtype).as_bytes(),
+        );
+        hash.update((shape.len() as u64).to_le_bytes());
+        for n in shape {
+            hash.update(n.to_le_bytes());
+        }
+    }
+    let mut hash = Sha256::new();
+    hash.update(item.hash?.to_le_bytes());
+    hash.update([item.modality as u8]);
+    hash.update(rows.to_le_bytes());
+    if let Some(tensor) = &item.feature {
+        layout(&mut hash, &tensor.dtype, &tensor.shape);
+    } else {
+        let handle = item.feature_shm.as_ref()?;
+        layout(&mut hash, &handle.dtype, &handle.shape);
+    }
+    let mut metadata: Vec<_> = item.model_specific_data.0.iter().collect();
+    metadata.sort_by_key(|(name, _)| name);
+    for (name, tensor) in metadata {
+        // The packer marks image frames for request metrics only.
+        if name == "metric_has_video" {
+            continue;
+        }
+        field(&mut hash, name.as_bytes());
+        layout(&mut hash, &tensor.dtype, &tensor.shape);
+        field(&mut hash, &tensor.data);
+    }
+    Some(hash.finalize().into())
+}
+
+fn blocks(entry: &HostEntry) -> Option<Vec<i32>> {
+    // ts-l3 reserves block zero. The encoder's page table starts at zero.
+    entry
+        .pages
+        .iter()
+        .map(|&page| i32::try_from(page.checked_add(1)?).ok())
+        .collect()
+}
+
+enum Job {
+    Query(Vec<(u64, usize)>),
+    Get {
+        key: u64,
+        waiters: HashSet<u64>,
+        entry: Arc<HostEntry>,
+    },
+    Put(Arc<HostEntry>),
+}
+
+/// Extra data-plane work for a placement that touches shared pages.
+#[derive(Debug)]
+pub struct StorageTransfer {
+    /// L3 reads that need a layout (key, rows) before promotion.
+    pub restored: Vec<(u64, i64)>,
+    /// Copy this device fill to Host for publication.
+    pub mirror: Option<(u64, Vec<usize>)>,
+    /// Report this fence after all page transfers have retired.
+    pub fence: u64,
+}
+
+struct Copy {
+    _pins: Vec<Arc<HostEntry>>,
+    publish: Option<(Object, Arc<HostEntry>)>,
+}
+
+enum Phase {
+    // One reference per admission sharing the existence query.
+    Query(Arc<u64>),
+    Found,
+    Reading(u64),
+    Loaded(Arc<HostEntry>),
+    Ready(Arc<HostEntry>),
+    Miss,
+}
+
+struct Lookup {
+    deadline: u64,
+    phase: Phase,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Vote {
+    Success,
+    Pending,
+    Failed,
+}
+
+impl Lookup {
+    fn vote(&self) -> Vote {
+        match self.phase {
+            Phase::Miss => Vote::Failed,
+            Phase::Query(_) | Phase::Reading(_) => Vote::Pending,
+            _ => Vote::Success,
+        }
+    }
+}
+
+/// One rank's L3 operations, including detached jobs that still own pages.
+pub struct EmbeddingStorage {
+    executor: Executor,
+    config: StorageConfig,
+    leader: bool,
+    page_bytes: NonZeroU64,
+    capacity: u64,
+    next_id: u64,
+    pressured: bool,
+    jobs: HashMap<u64, Job>,
+    copies: HashMap<u64, Copy>,
+    lookups: HashMap<u64, Lookup>,
+    quarantine: Vec<Arc<HostEntry>>,
+    arena: Option<Box<dyn Send>>,
+    pub(super) now: u64,
+}
+
+impl Drop for EmbeddingStorage {
+    fn drop(&mut self) {
+        if let Err(error) = self.executor.close(Duration::from_secs(5)) {
+            tracing::error!(%error, "retaining the encoder Host arena until process exit");
+            std::mem::forget(self.arena.take());
+        }
+    }
+}
+
+impl EmbeddingStorage {
+    /// Keep the owner of the executor's registered memory alive through shutdown.
+    pub fn new(
+        executor: Executor,
+        config: StorageConfig,
+        leader: bool,
+        page_bytes: NonZeroU64,
+        capacity: u64,
+        arena: Box<dyn Send>,
+    ) -> Self {
+        Self {
+            executor,
+            config,
+            leader,
+            page_bytes,
+            capacity,
+            next_id: 0,
+            pressured: false,
+            jobs: HashMap::new(),
+            copies: HashMap::new(),
+            lookups: HashMap::new(),
+            quarantine: Vec::new(),
+            arena: Some(arena),
+            now: 0,
+        }
+    }
+
+    pub(super) fn object(&self, item: &MultimodalDataItem, rows: i64) -> Option<Object> {
+        let (main, deep) = self.config.widths;
+        let bytes = u64::try_from(rows.checked_mul(main.checked_add(deep)?)?)
+            .ok()?
+            .checked_mul(self.config.element_bytes)?;
+        if bytes == 0 || bytes > self.capacity {
+            return None;
+        }
+        let count = usize::try_from(bytes.div_ceil(self.page_bytes.get())).ok()?;
+        i32::try_from(count).ok()?;
+        let hash = identity(item, rows)?;
+        Some(Object {
+            key: u64::from_le_bytes(hash[..8].try_into().unwrap()),
+            digest: format!("{:x}", sha2::digest::Output::<Sha256>::from(hash)),
+            rows,
+            bytes,
+            count,
+        })
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        !self.jobs.is_empty() || !self.copies.is_empty()
+    }
+
+    pub(super) fn vote(&self, id: u64) -> Vote {
+        self.lookups.get(&id).map_or(Vote::Success, Lookup::vote)
+    }
+
+    fn id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn can_transfer(&self, count: usize) -> bool {
+        if self.pressured
+            || !self.quarantine.is_empty()
+            || count > self.executor.config().max_keys_per_operation
+            || self.jobs.len() >= self.executor.config().max_operations
+        {
+            return false;
+        }
+        let issued = self
+            .jobs
+            .values()
+            .map(|job| match job {
+                Job::Query(_) => 0,
+                Job::Get { entry, .. } | Job::Put(entry) => entry.pages.len(),
+            })
+            .sum::<usize>();
+        // Several admissions can be waiting on the same completed GET.
+        let mut counted = HashSet::new();
+        let held = self
+            .lookups
+            .values()
+            .map(|lookup| match &lookup.phase {
+                Phase::Loaded(entry) | Phase::Ready(entry) if counted.insert(entry.pages[0]) => {
+                    entry.pages.len()
+                }
+                _ => 0,
+            })
+            .sum::<usize>();
+        if self.jobs.len() + counted.len() >= self.executor.config().max_operations {
+            return false;
+        }
+        let staging = self
+            .copies
+            .values()
+            .filter_map(|copy| copy.publish.as_ref())
+            .map(|(object, _)| object.count)
+            .sum::<usize>();
+        issued + held + staging + count <= self.config.max_host_blocks
+    }
+
+    /// The caller has already fenced the tower output via the send ring.
+    pub(super) fn mirror(
+        &self,
+        cache: &mut EmbeddingCache,
+        object: &Object,
+        rows: &EncodedRows,
+        plan: &mut CachePlan,
+    ) -> Option<(Object, Arc<HostEntry>)> {
+        if !self.leader
+            || rows.rows != object.rows
+            || rows.dtype != self.config.dtype
+            || (rows.hidden, rows.deepstack_width) != self.config.widths
+            || rows.nbytes + rows.deepstack_nbytes != object.bytes
+            || !self.can_transfer(object.count)
+        {
+            return None;
+        }
+        let entry = cache.reserve(object.bytes, plan)?;
+        cache.install(object.key, entry.clone());
+        Some((object.clone(), entry))
+    }
+
+    pub(super) fn fence(
+        &mut self,
+        pins: Vec<Arc<HostEntry>>,
+        restored: Vec<(u64, i64)>,
+        publish: Option<(Object, Arc<HostEntry>)>,
+    ) -> Option<StorageTransfer> {
+        if pins.is_empty() && publish.is_none() {
+            return None;
+        }
+        let fence = self.id();
+        let mirror = publish
+            .as_ref()
+            .map(|(object, entry)| (object.key, entry.pages.clone()));
+        self.copies.insert(
+            fence,
+            Copy {
+                _pins: pins,
+                publish,
+            },
+        );
+        Some(StorageTransfer {
+            fence,
+            mirror,
+            restored,
+        })
+    }
+
+    pub(super) fn has_copies(&self) -> bool {
+        !self.copies.is_empty()
+    }
+
+    pub(super) fn poll(&mut self, copies: Vec<u64>) {
+        let poll = self.executor.poll();
+        self.now = poll.now_us as u64;
+        let p = poll.pressure;
+        let high = self.config.pressure_high;
+        let low = self.config.pressure_low;
+        if p.queued_operations >= high.queued_operations
+            || p.queued_bytes >= high.queued_bytes
+            || p.oldest_operation_us >= high.oldest_operation_us
+        {
+            self.pressured = true;
+        } else if p.queued_operations <= low.queued_operations
+            && p.queued_bytes <= low.queued_bytes
+            && p.oldest_operation_us <= low.oldest_operation_us
+        {
+            self.pressured = false;
+        }
+        for done in poll.completions {
+            let Some(job) = self.jobs.remove(&done.op_id) else {
+                continue;
+            };
+            if !done.retired {
+                tracing::error!(
+                    op_id = done.op_id,
+                    "encoder L3 I/O did not retire, restart this worker to restore shared caching"
+                );
+            }
+            match job {
+                Job::Query(batch) => {
+                    let mut answers = done.success.into_iter();
+                    for (id, count) in batch {
+                        let found = answers.by_ref().take(count).filter(|v| *v).count() == count;
+                        if let Some(lookup) = self
+                            .lookups
+                            .get_mut(&id)
+                            .filter(|l| matches!(&l.phase, Phase::Query(op) if **op == done.op_id))
+                        {
+                            lookup.phase = if done.retired && found {
+                                Phase::Found
+                            } else {
+                                Phase::Miss
+                            };
+                        }
+                    }
+                }
+                Job::Get { waiters, entry, .. } => {
+                    let complete = done.retired
+                        && done.success.len() == entry.pages.len()
+                        && done.success.iter().all(|v| *v);
+                    for id in waiters {
+                        let lookup = self.lookups.get_mut(&id).expect("attached reader");
+                        lookup.phase = if complete {
+                            Phase::Loaded(entry.clone())
+                        } else {
+                            Phase::Miss
+                        };
+                    }
+                    if !done.retired {
+                        self.quarantine.push(entry);
+                    }
+                }
+                Job::Put(entry) if !done.retired => self.quarantine.push(entry),
+                Job::Put(_) => {}
+            }
+        }
+        for fence in copies {
+            let Some((object, entry)) = self.copies.remove(&fence).and_then(|c| c.publish) else {
+                continue;
+            };
+            if !self.can_transfer(object.count) {
+                continue;
+            }
+            let op_id = self.id();
+            let Some(host_blocks) = blocks(&entry) else {
+                continue;
+            };
+            let op = Operation::Put {
+                op_id,
+                keys: object.keys().collect(),
+                host_blocks,
+            };
+            if self.executor.submit(&[op]).is_ok() {
+                self.jobs.insert(op_id, Job::Put(entry));
+            }
+        }
+    }
+
+    /// Resolve only agreed local misses. A round is also the coalescing
+    /// window for existence queries. Never delay a local hit to fill a batch.
+    pub(super) fn resolve(
+        &mut self,
+        now: u64,
+        votes: &HashMap<u64, Vote>,
+        ready: &mut HashMap<u64, bool>,
+        queued: &std::collections::VecDeque<u64>,
+        requests: &HashMap<u64, super::Admitted>,
+    ) -> (Vec<u64>, Vec<u64>) {
+        let mut queries = Vec::new();
+        let mut reads = Vec::new();
+        for &id in queued {
+            let Some(hit) = ready.get_mut(&id) else {
+                continue;
+            };
+            if *hit {
+                self.detach(id);
+                continue;
+            }
+            let Some(object) = &requests[&id].object else {
+                continue;
+            };
+            let Some(lookup) = self.lookups.get_mut(&id) else {
+                if object.count > self.config.max_host_blocks
+                    || object.count > self.executor.config().max_keys_per_operation
+                {
+                    continue;
+                }
+                self.lookups.insert(
+                    id,
+                    Lookup {
+                        deadline: now.saturating_add(self.config.timeouts_us.0),
+                        // Non-leaders defer to TP0's existence vote.
+                        phase: Phase::Found,
+                    },
+                );
+                if self.leader {
+                    queries.push(id);
+                }
+                ready.remove(&id);
+                continue;
+            };
+            let vote = votes[&id];
+            if vote == Vote::Failed || now >= lookup.deadline {
+                let phase = std::mem::replace(&mut lookup.phase, Phase::Miss);
+                self.stop_waiting(id, phase);
+                continue;
+            }
+            if vote == Vote::Success {
+                match &lookup.phase {
+                    Phase::Found => reads.push(id),
+                    Phase::Loaded(entry) => {
+                        lookup.phase = Phase::Ready(entry.clone());
+                        lookup.deadline = now.saturating_add(self.config.timeouts_us.1);
+                        *hit = true;
+                    }
+                    Phase::Ready(_) => *hit = true,
+                    _ => unreachable!("pending or failed vote"),
+                }
+            }
+            if !*hit {
+                ready.remove(&id);
+            }
+        }
+        (reads, queries)
+    }
+
+    /// Issue new existence checks last so they cannot take the last credit
+    /// away from reads already agreed in this round.
+    pub(super) fn query_misses(
+        &mut self,
+        queries: Vec<u64>,
+        requests: &HashMap<u64, super::Admitted>,
+    ) {
+        let max_keys = self.executor.config().max_keys_per_operation;
+        let mut batch = Vec::new();
+        let mut keys = Vec::new();
+        for id in queries {
+            let object = requests[&id].object.as_ref().expect("L3 query");
+            if keys.len() + object.count > max_keys {
+                self.query(std::mem::take(&mut batch), std::mem::take(&mut keys));
+            }
+            batch.push((id, object.count));
+            keys.extend(object.keys());
+        }
+        if !batch.is_empty() {
+            self.query(batch, keys);
+        }
+    }
+
+    fn query(&mut self, batch: Vec<(u64, usize)>, keys: Vec<StorageKey>) {
+        let op_id = self.id();
+        if self.can_transfer(0)
+            && self
+                .executor
+                .submit(&[Operation::Query { op_id, keys }])
+                .is_ok()
+        {
+            let query = Arc::new(op_id);
+            for (id, _) in &batch {
+                self.lookups.get_mut(id).unwrap().phase = Phase::Query(query.clone());
+            }
+            self.jobs.insert(op_id, Job::Query(batch));
+        } else {
+            for (id, _) in batch {
+                self.lookups.get_mut(&id).unwrap().phase = Phase::Miss;
+            }
+        }
+    }
+
+    // Reserve only after batch selection. Evicting a local hit between
+    // the TP vote and its promotion would invalidate the snapshot.
+    pub(super) fn read(
+        &mut self,
+        cache: &mut EmbeddingCache,
+        id: u64,
+        object: &Object,
+        plan: &mut CachePlan,
+    ) {
+        let phase = self
+            .get(cache, id, object, plan)
+            .map_or(Phase::Miss, Phase::Reading);
+        self.lookups.get_mut(&id).unwrap().phase = phase;
+    }
+
+    fn get(
+        &mut self,
+        cache: &mut EmbeddingCache,
+        id: u64,
+        object: &Object,
+        plan: &mut CachePlan,
+    ) -> Option<u64> {
+        // Join before checking the budget. A shared read owns one set of pages
+        // and remains live until its last admission leaves.
+        for (&op_id, job) in &mut self.jobs {
+            if let Job::Get { key, waiters, .. } = job {
+                if *key == object.key && !waiters.is_empty() {
+                    waiters.insert(id);
+                    return Some(op_id);
+                }
+            }
+        }
+        if !self.can_transfer(object.count) {
+            return None;
+        }
+        let entry = cache.reserve(object.bytes, plan)?;
+        let op_id = self.id();
+        self.executor
+            .submit(&[Operation::Get {
+                op_id,
+                keys: object.keys().collect(),
+                host_blocks: blocks(&entry)?,
+            }])
+            .ok()?;
+        self.jobs.insert(
+            op_id,
+            Job::Get {
+                key: object.key,
+                waiters: HashSet::from([id]),
+                entry,
+            },
+        );
+        Some(op_id)
+    }
+
+    fn stop_waiting(&mut self, id: u64, phase: Phase) {
+        let cancel = match phase {
+            Phase::Query(query) => Arc::into_inner(query),
+            Phase::Reading(op_id) => {
+                let Some(Job::Get { waiters, .. }) = self.jobs.get_mut(&op_id) else {
+                    unreachable!("reader belongs to a pending GET");
+                };
+                waiters.remove(&id);
+                waiters.is_empty().then_some(op_id)
+            }
+            _ => None,
+        };
+        // A queued job retires at once. A running native call still owns
+        // its credit and pages until the executor reports its completion.
+        if let Some(op_id) = cancel {
+            let _ = self.executor.submit(&[Operation::Cancel { op_id }]);
+        }
+    }
+
+    pub(super) fn detach(&mut self, id: u64) -> Option<Arc<HostEntry>> {
+        match self.lookups.remove(&id)?.phase {
+            Phase::Ready(entry) => Some(entry),
+            phase => {
+                self.stop_waiting(id, phase);
+                None
+            }
+        }
+    }
+}

@@ -751,10 +751,11 @@ Ordinary encode requests carry no ticket and produce no receipt.
 The Rust `EncodeLoop` owns the embedding index, byte budgets, LRU order and
 Host page allocation. Each readiness exchange intersects cache hits for
 items with registered destinations. A hit may reside on different tiers
-on different ranks. One local miss makes every rank charge the item
-against the tower budget. Only items with leased send slots acquire
-cached tensors. Queued items keep their pixels and are checked again
-because residency can change between batches. The forward thread
+on different ranks. If local reuse fails, all ranks try shared storage
+when configured, then charge unresolved items against the tower budget.
+Only items with leased send slots acquire cached tensors. Queued items
+keep their pixels and are checked again because residency can change
+between batches. The forward thread
 copies hits into their send slots before pinning pixels for misses.
 For batches with shared-memory misses, TP ranks check over the CPU group
 that every rank pinned its inputs before entering the tower collectives.
@@ -768,11 +769,23 @@ send-slot event, the forward thread copies cached slices that would otherwise
 keep a larger tower batch alive. Each entry retains only its own bytes.
 A cache plan loads Host hits, retains the requested tensors, then demotes
 device victims.
-All Host reads and writes run in plan order on one copy stream, so a page
+With local caching, all Host accesses run on one copy stream, so a page
 can be reassigned after its last read is queued. The forward stream waits
 on the copy stream before consuming a restored tensor. The send-slot event
 fences a tower output before Rust schedules its first store. No cache copy
 requires a host wait.
+
+For shared embeddings, TP0 batches existence queries for each round of
+ready misses. Every rank reads complete objects into its own L2 pages.
+Concurrent requests for the same key can share an in-flight read. After
+a successful vote every rank uses the shared result, replacing any older
+local copy. The readiness exchange includes the leader clock and each rank's
+result. A failed page or deadline sends all ranks to the tower. Reads
+reserve pages after batch selection to preserve the voted local hits.
+Only TP0 mirrors a tower fill to L2 and submits a PUT after its copy event.
+Each transfer keeps its pages until the copy event or storage completion,
+including cancelled reads. Unretired I/O quarantines the affected pages
+and retains the registered arena until process exit.
 
 The symmetric rule holds on the data plane: **the forward thread never
 synchronizes with the device on the per-round path.** Every host

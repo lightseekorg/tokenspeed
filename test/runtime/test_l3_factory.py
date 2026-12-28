@@ -461,3 +461,137 @@ def test_settings_resolve_draft_eagle_layers_and_explicit_override(
     changed = l3_settings(args, model, draft, **factory_kwargs)
     assert automatic.deployment_id == explicit.deployment_id
     assert changed.deployment_id != automatic.deployment_id
+
+
+def test_encoder_store_reuses_complete_pages_across_replicas(tmp_path, monkeypatch):
+    from transformers import Qwen3_5Config
+
+    from tokenspeed.runtime.cache.embedding_cache import EmbeddingStorage
+    from tokenspeed.runtime.cache.l2.embedding import PAGE_BYTES
+    from tokenspeed.runtime.cache.l3.embedding import embedding_l3
+    from tokenspeed.runtime.epd.encode_host import EncodeDataPlane, SendRing
+    from tokenspeed.runtime.execution.device import EncoderModelFacts
+
+    path = tmp_path / "encoder"
+    Qwen3_5Config(
+        architectures=["Qwen3_5ForConditionalGeneration"],
+        text_config={
+            "hidden_size": 16,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "num_hidden_layers": 1,
+            "head_dim": 8,
+        },
+        vision_config={"out_hidden_size": 16},
+    ).save_pretrained(path)
+    (path / "model.safetensors").write_bytes(b"vision")
+    args = ServerArgs(
+        model=str(path),
+        device="cuda",
+        dtype="bfloat16",
+        world_size=1,
+        nprocs_per_node=1,
+        attention_backend="triton",
+        disaggregation_mode="encode",
+        encoder_storage_backend="memory",
+        weight_version="v1",
+    )
+    args.mapping.rank = 0
+    model = ModelConfig(str(path), server_args=args, dtype="bfloat16")
+
+    def settings(cache, options, *, group=None):
+        args.encoder_storage_backend_extra_config = json.dumps(options)
+        return embedding_l3(
+            args,
+            model,
+            cache=cache,
+            output=EncoderModelFacts(
+                device="cpu", hidden=16, num_deepstack=1, dtype=torch.bfloat16
+            ),
+            tp_group=group,
+        )
+
+    def replica(pages):
+        return EmbeddingStorage(2 * PAGE_BYTES, pages * PAGE_BYTES, torch.device("cpu"))
+
+    options = {"processor_id": "v1"}
+    with pytest.raises(ValueError, match="--encoder-storage-backend-extra-config"):
+        settings(replica(4), [])
+    with pytest.raises(ValueError, match="processor_id"):
+        settings(replica(4), {})
+    with pytest.raises(ValueError, match="twice"):
+        settings(replica(3), options)
+    writer, reader = replica(4), replica(4)
+    with pytest.raises(ValueError, match="max_prefetch_tokens"):
+        settings(writer, {**options, "async": {"max_prefetch_tokens": 1}})
+    tuned = settings(writer, {**options, "async": {"wait_timeout_ms": 17}})
+    assert tuned.store.runtime.scheduler.wait_timeout_us == 17_000
+
+    # Emulate two TP peers exchanging startup facts without a process group.
+    peers = []
+
+    def gather(results, local, *, group):
+        peers.append(local)
+        results[:] = [peers[0], local]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.distributed, "get_world_size", lambda group: 2)
+        patch.setattr(torch.distributed, "get_rank", lambda group: len(peers))
+        patch.setattr(torch.distributed, "all_gather_object", gather)
+        settings(writer, options, group=object())
+        patch.setattr(args, "weight_version", "v2")
+        with pytest.raises(ValueError, match="weight version"):
+            settings(reader, options, group=object())
+
+    first, second = settings(writer, options), settings(reader, options)
+    changed = settings(reader, {"processor_id": "v2"})
+    assert first.store.deployment_id != changed.store.deployment_id
+    assert first.store.runtime.scheduler.wait_timeout_us == 50_000
+
+    def plane(cache, storage):
+        return EncodeDataPlane(
+            model=None,
+            cache=cache,
+            storage=storage,
+            ring=SendRing(
+                slots=1,
+                slot_bytes=PAGE_BYTES,
+                deepstack=True,
+                device="cpu",
+                http_rvq=False,
+            ),
+            device="cpu",
+            tp_cpu_group=None,
+        )
+
+    source, target = plane(writer, first), plane(reader, second)
+    put, get = L3Executor(first.store), L3Executor(second.store)
+    rows = PAGE_BYTES // 32 // 2 + 1
+    main = torch.ones((rows, 16), dtype=torch.bfloat16)
+    deep = torch.full_like(main, -2)
+    keys = [(0, "image", 0), (0, "image", 1)]
+    try:
+        writer.host.buffer.fill_(255)
+        writer.stage(1, (main, deep))
+        source.apply_cache([], [], (1, 1), [], [], (10, (1, [2, 0]), []))
+        source.drain_cache()
+        assert source.completed_copies() == [10]
+        assert source.completed_copies() == []
+        assert run_storage(put, StorageOp(1, StorageKind.Put, keys, [3, 1]))[1] == [
+            True,
+            True,
+        ]
+        assert run_storage(get, StorageOp(2, StorageKind.Get, keys, [2, 4]))[1] == [
+            True,
+            True,
+        ]
+        target.apply_cache([(1, [1, 3])], [], None, [], [], (11, None, [(1, rows)]))
+        assert target.completed_copies() == [11]
+        [(_, restored)] = reader.apply([], [(2, 1)], None, [], [])
+        assert torch.equal(restored[0], main)
+        assert torch.equal(restored[1], deep)
+        assert reader.host.buffer[3 * PAGE_BYTES + 64 :].count_nonzero() == 0
+        assert put.delete_namespace()
+    finally:
+        get.close(5.0)
+        put.close(5.0)
