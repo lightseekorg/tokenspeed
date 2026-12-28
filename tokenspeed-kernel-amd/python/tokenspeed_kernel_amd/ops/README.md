@@ -5237,12 +5237,14 @@ one-request buffer regions; a wider launch uses its own regions past them,
 so one-request launches keep their layout. A reduction across ranks adds the
 eight ranks' words in rank order, so every rank computes the same sums. One
 group of workgroups projects the attention output while another reduces it
-slice by slice, mixes the residual blocks and normalizes. The router, latent
-and shared-expert projections then read the tagged rows. Every workgroup
-takes routed gate/up tasks over the sorted union of the rows' experts, then
-down tasks, and the shared-expert and latent up projections add into the
-exchanged layer output. Each task issues its weight loads before it waits on
-its inputs. The kernel is modified from sgl-amd-mono (Apache License 2.0);
+slice by slice, mixes the residual blocks and normalizes; the completed
+blocks' partials of the mix go out before the attention output's reduction
+arrives. The router, latent and shared-expert projections then read the
+tagged rows. Every workgroup takes routed gate/up tasks over the sorted union
+of the rows' experts, then down tasks, and the shared-expert and latent up
+projections add into the exchanged layer output. Each task issues its weight
+loads before it waits on its inputs, and a gate/up task past the union reads
+nothing. The kernel is modified from sgl-amd-mono (Apache License 2.0);
 see `THIRDPARTYNOTICES`.
 
 ## Residual
