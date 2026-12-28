@@ -528,9 +528,11 @@ const HUGEPAGE_2M: usize = 2 << 20;
 ///
 /// # Safety
 ///
-/// `base..base + mapped_len` must be a writable mapping exclusively owned by
-/// the caller (with no concurrent readers or writers), and `mapped_len` must
-/// be a multiple of [`HUGEPAGE_2M`].
+/// `base..base + mapped_len` must be a mapped region exclusively owned by the
+/// caller (with no concurrent readers or writers), and `mapped_len` must be a
+/// multiple of [`HUGEPAGE_2M`]. All writes go through the kernel via
+/// `/dev/zero` `readv`, so any non-writable or unbacked page is reported as an
+/// I/O error (for example `EFAULT`) rather than raising `SIGBUS` or `SIGSEGV`.
 #[cfg(target_os = "linux")]
 pub(crate) unsafe fn prefault_hugetlb_pages(
     base: NonNull<u8>,
@@ -1143,8 +1145,10 @@ mod tests {
             },
             0
         );
-        // SAFETY: `base..base + total` remains mapped and exclusively owned by
-        // `mem`; the second slice is intentionally read-only to test `-EFAULT`.
+        // SAFETY: `base..base + total` is mapped, exclusively owned by `mem`
+        // with no concurrent access, and `total` is a multiple of `HUGEPAGE_2M`;
+        // `prefault_hugetlb_pages` writes strictly through kernel `readv` and
+        // reports non-writable pages as `EFAULT`.
         let err = unsafe { super::prefault_hugetlb_pages(base, total) }.unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EFAULT));
     }
