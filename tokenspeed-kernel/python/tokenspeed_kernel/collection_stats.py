@@ -39,7 +39,6 @@ import heapq
 import html
 import importlib
 import json
-import mimetypes
 import re
 import sys
 from collections import Counter, defaultdict
@@ -51,7 +50,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-ASSETS_DIR = Path(__file__).resolve().parent / "_profile_report_assets"
+from tokenspeed_kernel._profile_report_assets import REPORT_ASSETS
 
 MODULE_META: dict[str, dict[str, str]] = {
     "MoE": {"label": "MoE", "color": "#D97706", "bg": "#FFFBEB"},
@@ -3552,10 +3551,10 @@ def render_html_report(
         else "TokenSpeed CUPTI Profiler"
     )
     if inline_assets:
-        css = (ASSETS_DIR / "style.css").read_text(encoding="utf-8")
-        js_roof = (ASSETS_DIR / "roofline.js").read_text(encoding="utf-8")
-        js_tl = (ASSETS_DIR / "timeline.js").read_text(encoding="utf-8")
-        js_app = (ASSETS_DIR / "app.js").read_text(encoding="utf-8")
+        css = REPORT_ASSETS["style.css"][1]
+        js_roof = REPORT_ASSETS["roofline.js"][1]
+        js_tl = REPORT_ASSETS["timeline.js"][1]
+        js_app = REPORT_ASSETS["app.js"][1]
         head_assets = f"<style>\n{css}\n</style>"
         body_scripts = (
             f"<script>\n{js_roof}\n</script>\n"
@@ -3935,18 +3934,15 @@ def make_http_server(
 
             if path.startswith("/static/"):
                 rel = path[len("/static/") :]
-                if ".." in rel or rel.startswith("/"):
+                if ".." in rel or rel.startswith("/") or "/" in rel:
                     self._send_bytes(b"forbidden", "text/plain", HTTPStatus.FORBIDDEN)
                     return
-                fpath = ASSETS_DIR / rel
-                if not fpath.is_file():
+                asset = REPORT_ASSETS.get(rel)
+                if asset is None:
                     self._send_bytes(b"not found", "text/plain", HTTPStatus.NOT_FOUND)
                     return
-                ctype, _ = mimetypes.guess_type(str(fpath))
-                self._send_bytes(
-                    fpath.read_bytes(),
-                    f"{ctype or 'application/octet-stream'}; charset=utf-8",
-                )
+                ctype, content = asset
+                self._send_bytes(content.encode("utf-8"), ctype)
                 return
 
             self._send_bytes(b"not found", "text/plain", HTTPStatus.NOT_FOUND)

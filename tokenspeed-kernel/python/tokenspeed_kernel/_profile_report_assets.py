@@ -1,3 +1,2195 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""Embedded CSS and viewer scripts for tokenspeed_kernel.collection_stats."""
+
+from __future__ import annotations
+
+STYLE_CSS = """
+/* TokenSpeed CUPTI Profiler — Authoritative Publication-Grade Light UI */
+:root {
+  --bg-page: #f8fafc;
+  --bg-card: #ffffff;
+  --bg-subtle: #f1f5f9;
+  --bg-hover: #f8fafc;
+  --border: #e2e8f0;
+  --border-strong: #cbd5e1;
+  --ink: #0f172a;
+  --ink-secondary: #334155;
+  --ink-muted: #64748b;
+  --ink-faint: #94a3b8;
+
+  --accent: #2563eb;
+  --accent-soft: #eff6ff;
+  --purple: #7c3aed;
+  --purple-soft: #f5f3ff;
+  --amber: #d97706;
+  --amber-soft: #fffbeb;
+  --red: #dc2626;
+  --red-soft: #fef2f2;
+  --emerald: #059669;
+  --emerald-soft: #ecfdf5;
+  --cyan: #0891b2;
+  --cyan-soft: #ecfeff;
+
+  --radius-sm: 6px;
+  --radius: 10px;
+  --radius-lg: 14px;
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.08);
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg-page);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+.num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 50;
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(8px);
+  border-bottom: 1px solid var(--border);
+  padding: 10px 24px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.brand-mark {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: #0f172a;
+  color: #ffffff;
+  font-family: var(--font-mono);
+  font-weight: 700;
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  letter-spacing: -0.5px;
+}
+
+.brand-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ink);
+  letter-spacing: -0.01em;
+}
+
+.brand-sub {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+
+.pill-phase-prefill { background: var(--purple-soft); color: var(--purple); border-color: #ddd6fe; }
+.pill-phase-decode { background: var(--accent-soft); color: var(--accent); border-color: #bfdbfe; }
+.pill-hw { background: var(--bg-subtle); color: var(--ink-secondary); border-color: var(--border); font-family: var(--font-mono); font-weight: 500; }
+.pill-ok { background: var(--emerald-soft); color: var(--emerald); border-color: #a7f3d0; }
+.pill-warn { background: var(--amber-soft); color: var(--amber); border-color: #fde68a; }
+
+.topbar-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ctrl-select {
+  appearance: none;
+  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 5px 28px 5px 10px;
+  font-size: 12.5px;
+  color: var(--ink);
+  font-family: var(--font-sans);
+  cursor: pointer;
+  max-width: 340px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+}
+
+.ctrl-select:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.14);
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-card);
+  color: var(--ink-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.14s ease;
+  text-decoration: none;
+}
+
+.btn:hover {
+  background: var(--bg-subtle);
+  color: var(--ink);
+  border-color: #94a3b8;
+}
+
+.btn-primary {
+  background: #0f172a;
+  color: #ffffff;
+  border-color: #0f172a;
+}
+
+.btn-primary:hover {
+  background: #1e293b;
+  color: #ffffff;
+}
+
+.btn-sm {
+  padding: 3px 8px;
+  font-size: 11.5px;
+}
+
+.container {
+  max-width: 1460px;
+  margin: 0 auto;
+  padding: 20px 24px 64px;
+}
+
+.breadcrumb-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+  padding: 10px 16px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+  flex-wrap: wrap;
+}
+
+.breadcrumb-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.breadcrumb-sep { color: var(--ink-faint); }
+
+.breadcrumb-current {
+  font-weight: 700;
+  font-size: 14.5px;
+  color: var(--ink);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.breadcrumb-nav {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.card {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow);
+  margin-bottom: 18px;
+  overflow: hidden;
+}
+
+.card-header {
+  padding: 14px 20px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.card-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.card-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ink);
+  letter-spacing: -0.01em;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.card-subtitle { font-size: 12px; color: var(--ink-muted); }
+
+.card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.card-body { padding: 18px 20px; }
+.card-body-flush { padding: 0; }
+
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+  gap: 12px;
+  margin-bottom: 18px;
+}
+
+.kpi-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.kpi-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.kpi-value {
+  font-size: 22px;
+  font-weight: 700;
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+.kpi-sub { font-size: 11.5px; color: var(--ink-muted); }
+
+.kpi-bar {
+  height: 4px;
+  background: var(--bg-subtle);
+  border-radius: 99px;
+  overflow: hidden;
+  margin-top: 4px;
+}
+
+.kpi-bar-fill { height: 100%; border-radius: 99px; }
+
+.comp-bar-wrap { margin-top: 4px; }
+
+.comp-bar {
+  display: flex;
+  height: 28px;
+  border-radius: 7px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+}
+
+.comp-seg {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #ffffff;
+  font-size: 11.5px;
+  font-weight: 600;
+  font-family: var(--font-mono);
+  white-space: nowrap;
+  overflow: hidden;
+  transition: filter 0.14s ease;
+  padding: 0 4px;
+}
+
+.comp-seg.clickable { cursor: pointer; }
+.comp-seg.clickable:hover { filter: brightness(1.08); }
+
+.comp-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin-top: 10px;
+}
+
+.comp-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+}
+
+.comp-legend-item.clickable { cursor: pointer; }
+.comp-legend-item.clickable:hover { background: var(--bg-subtle); border-color: var(--border); }
+
+.dot { width: 9px; height: 9px; border-radius: 2px; flex-shrink: 0; }
+
+.layer-type-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(270px, 1fr));
+  gap: 12px;
+  margin-bottom: 18px;
+}
+
+.lt-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  background: var(--bg-card);
+  cursor: pointer;
+  transition: all 0.15s ease;
+  position: relative;
+  border-left: 4px solid var(--accent);
+}
+
+.lt-card:hover {
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-md);
+  transform: translateY(-1px);
+}
+
+.lt-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.lt-name { font-weight: 700; font-size: 14px; color: var(--ink); }
+
+.lt-count {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 99px;
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+}
+
+.lt-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.lt-metric-label { font-size: 10.5px; color: var(--ink-muted); }
+.lt-metric-val { font-family: var(--font-mono); font-size: 13.5px; font-weight: 700; color: var(--ink); }
+
+.lt-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.lt-drill-cta { color: var(--accent); font-weight: 600; }
+
+.seg-group {
+  display: inline-flex;
+  background: var(--bg-subtle);
+  padding: 2px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+}
+
+.seg-btn {
+  border: none;
+  background: transparent;
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  border-radius: 5px;
+  cursor: pointer;
+  transition: all 0.12s ease;
+}
+
+.seg-btn.active {
+  background: var(--bg-card);
+  color: var(--ink);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.table-toolbar {
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--border);
+  background: #fcfdff;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.search-input {
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 5px 10px;
+  font-size: 12.5px;
+  width: 240px;
+  color: var(--ink);
+  background: var(--bg-card);
+}
+
+.search-input:focus { outline: none; border-color: var(--accent); }
+
+.chip-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+.chip {
+  padding: 3px 9px;
+  border-radius: 99px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--ink-secondary);
+  cursor: pointer;
+  transition: all 0.12s ease;
+}
+
+.chip:hover { border-color: var(--border-strong); }
+.chip.active { background: var(--ink); color: #ffffff; border-color: var(--ink); }
+
+.table-scroll { overflow-x: auto; }
+
+table.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+table.data-table th {
+  text-align: left;
+  padding: 9px 12px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--ink-muted);
+  background: #f8fafc;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+  user-select: none;
+}
+
+table.data-table th.sortable { cursor: pointer; }
+table.data-table th.sortable:hover { color: var(--ink); }
+table.data-table th.num-col, table.data-table td.num-col { text-align: right; }
+
+table.data-table td {
+  padding: 9px 12px;
+  border-bottom: 1px solid #f1f5f9;
+  vertical-align: middle;
+}
+
+table.data-table tbody tr.op-row { cursor: pointer; transition: background 0.1s ease; }
+table.data-table tbody tr.op-row:hover { background: #f8fafc; }
+table.data-table tbody tr.op-row.expanded,
+table.data-table tbody tr.op-row.highlighted { background: #eff6ff; }
+
+.op-title-cell { display: flex; align-items: center; gap: 8px; }
+
+.expand-chevron {
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink-faint);
+  transition: transform 0.15s ease;
+  flex-shrink: 0;
+}
+
+.op-row.expanded .expand-chevron { transform: rotate(90deg); color: var(--accent); }
+.op-friendly { font-weight: 600; color: var(--ink); }
+.op-raw { font-size: 11px; color: var(--ink-faint); font-family: var(--font-mono); }
+
+.mod-tag {
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.metric-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+  min-width: 76px;
+}
+
+.metric-val {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  font-size: 12.5px;
+}
+
+.mini-bar {
+  width: 72px;
+  height: 5px;
+  background: #e2e8f0;
+  border-radius: 99px;
+  overflow: hidden;
+}
+
+.mini-bar-fill { height: 100%; border-radius: 99px; }
+.ratio-cell { min-width: 90px; }
+
+.prec-tag {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: #f1f5f9;
+  color: #475569;
+  margin-left: 4px;
+  vertical-align: middle;
+}
+
+.diag-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.diag-blue { background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; }
+.diag-emerald { background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; }
+.diag-amber { background: #fffbeb; color: #b45309; border: 1px solid #fde68a; }
+.diag-red { background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; }
+.diag-slate { background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; }
+
+tr.kernel-drawer-row td { padding: 0; background: #f8fafc; border-bottom: 2px solid #cbd5e1; }
+.kernel-drawer { padding: 12px 18px 14px 40px; }
+
+.kernel-drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.kernel-subtable {
+  width: 100%;
+  border-collapse: collapse;
+  background: #ffffff;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  font-size: 11.8px;
+}
+
+.kernel-subtable th {
+  background: #f1f5f9;
+  color: var(--ink-muted);
+  padding: 6px 10px;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  border-bottom: 1px solid var(--border);
+}
+
+.kernel-subtable td { padding: 6px 10px; border-bottom: 1px solid #f1f5f9; }
+.kernel-name-mono { font-family: var(--font-mono); font-size: 11.5px; color: var(--ink); word-break: break-all; }
+
+.svg-wrap { width: 100%; overflow-x: auto; position: relative; }
+.svg-wrap svg { display: block; width: 100%; height: auto; }
+
+.two-col {
+  display: grid;
+  grid-template-columns: 1.35fr 1fr;
+  gap: 18px;
+  margin-bottom: 18px;
+}
+
+@media (max-width: 1080px) {
+  .two-col { grid-template-columns: 1fr; }
+}
+
+.timeline-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+  background: #fcfdff;
+  flex-wrap: wrap;
+}
+
+.timeline-canvas-wrap {
+  position: relative;
+  width: 100%;
+  background: #ffffff;
+  overflow: hidden;
+  cursor: grab;
+}
+
+.timeline-canvas-wrap:active { cursor: grabbing; }
+.timeline-canvas { display: block; width: 100%; }
+
+.timeline-inspector {
+  padding: 10px 16px;
+  border-top: 1px solid var(--border);
+  background: #f8fafc;
+  font-size: 12px;
+  color: var(--ink-secondary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  min-height: 40px;
+}
+
+.tooltip {
+  position: fixed;
+  z-index: 9999;
+  pointer-events: none;
+  background: rgba(15, 23, 42, 0.96);
+  color: #f8fafc;
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-size: 12px;
+  line-height: 1.45;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.28);
+  max-width: 380px;
+  display: none;
+}
+
+.tooltip-title { font-weight: 700; font-size: 12.5px; margin-bottom: 4px; color: #ffffff; }
+.tooltip-sub { font-family: var(--font-mono); font-size: 10.5px; color: #94a3b8; margin-bottom: 6px; word-break: break-all; }
+.tooltip-grid { display: grid; grid-template-columns: auto auto; gap: 2px 14px; }
+.tooltip-k { color: #cbd5e1; }
+.tooltip-v { font-family: var(--font-mono); font-weight: 600; text-align: right; color: #ffffff; }
+
+.step-strip { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+
+.step-pill {
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: #ffffff;
+  font-size: 11.5px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  transition: all 0.12s ease;
+}
+
+.step-pill:hover { border-color: var(--accent); }
+.step-pill.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+
+.empty-state { padding: 32px; text-align: center; color: var(--ink-muted); font-size: 13px; }
+
+.callout {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 14px;
+  border-radius: 8px;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  color: #92400e;
+  font-size: 12.5px;
+  margin-bottom: 14px;
+}
+
+.callout strong { color: #78350f; }
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+button:focus-visible,
+a:focus-visible,
+select:focus-visible,
+input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.brand-btn {
+  border: none;
+  padding: 0;
+  background: transparent;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.brand-mark.brand-btn {
+  background: #0f172a;
+  color: #ffffff;
+}
+
+button.comp-seg {
+  border: 0;
+  height: 100%;
+  appearance: none;
+}
+
+button.comp-legend-item {
+  background: transparent;
+  font-family: inherit;
+  text-align: left;
+}
+
+button.lt-card {
+  width: 100%;
+  text-align: left;
+  font-family: inherit;
+  color: inherit;
+  display: block;
+}
+
+button.step-pill {
+  font-family: inherit;
+  color: inherit;
+}
+
+.th-sort-btn {
+  background: transparent;
+  border: none;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  text-transform: inherit;
+  letter-spacing: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.th-sort-btn:hover {
+  color: var(--ink);
+}
+
+.op-toggle-btn {
+  background: transparent;
+  border: none;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.link-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--accent);
+  font-weight: 600;
+  cursor: pointer;
+  text-decoration: underline;
+  font-size: inherit;
+}
+
+@media print {
+  .topbar-controls, .btn, .table-toolbar { display: none !important; }
+  .card { break-inside: avoid; box-shadow: none; }
+}
+"""
+
+ROOFLINE_JS = """
+/* Authoritative SVG Roofline Chart (Log-Log, Publication-Grade Light Style)
+ *  - Shaded Memory-Bound (soft blue) vs Compute-Bound (soft warm yellow) regimes
+ *  - Solid black physical ceiling + dashed gray engineering ceiling (85% HBM / 80% Tensor)
+ *  - Annotated ridge point + vertical drop-lines for key underutilized ops
+ *  - Bubble area proportional to single-step cumulative duration
+ *  - Smart label placement with collision avoidance & interactive drill-down
+ */
+
+window.TSRoofline = (function () {
+  const SVG_NS = "http://www.w3.org/2000/svg";
+
+  function el(tag, attrs, text) {
+    const node = document.createElementNS(SVG_NS, tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v !== null && v !== undefined) node.setAttribute(k, String(v));
+      }
+    }
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function formatDur(us) {
+    if (us >= 1000) return (us / 1000).toFixed(2) + " ms";
+    if (us >= 10) return us.toFixed(1) + " µs";
+    return us.toFixed(2) + " µs";
+  }
+
+  function computeCeiling(ai, peakTflops, hbmTbs) {
+    return Math.min(peakTflops, ai * hbmTbs);
+  }
+
+  function render(container, options) {
+    const {
+      points,
+      hardware,
+      ceilingMode = "bf16",
+      title = "",
+      compact = false,
+      legendItems = null,
+      onPointClick = null,
+      onHover = null,
+    } = options;
+
+    container.innerHTML = "";
+    const valid = (points || []).filter(
+      (p) => p.ai !== null && p.ai !== undefined && p.ai > 0 && p.achieved_tflops > 0 && p.dur_us > 0
+    );
+
+    if (!valid.length) {
+      container.innerHTML = `<div class="empty-state">No operators with both valid FLOPs and HBM bytes in this view (operators may be purely memory- or communication-bound).</div>`;
+      return null;
+    }
+
+    const hw = hardware || {};
+    const hbmTbs = typeof hw.hbm_tbs === "number" && hw.hbm_tbs > 0 ? hw.hbm_tbs : null;
+    const rawPeak = ceilingMode === "fp8" ? hw.fp8_tflops : hw.bf16_tflops;
+    const peakTflops = typeof rawPeak === "number" && rawPeak > 0 ? rawPeak : null;
+    const rawAlt = ceilingMode === "fp8" ? hw.bf16_tflops : hw.fp8_tflops;
+    const altPeak = typeof rawAlt === "number" && rawAlt > 0 ? rawAlt : null;
+    const modeTag = ceilingMode === "fp8" ? "FP8" : "BF16";
+    const peakLabel = peakTflops !== null ? `${modeTag} ${peakTflops} TFLOP/s` : `${modeTag} Peak unavailable`;
+    const hasFullCeiling = hbmTbs !== null && peakTflops !== null;
+    const ridgeAI = hasFullCeiling ? peakTflops / hbmTbs : null;
+
+    const W = compact ? 760 : 1240;
+    const H = compact ? 420 : 600;
+    const margin = compact
+      ? { top: 44, right: 24, bottom: 54, left: 66 }
+      : { top: 48, right: 32, bottom: 62, left: 78 };
+    const plotW = W - margin.left - margin.right;
+    const plotH = H - margin.top - margin.bottom;
+
+    const ais = valid.map((p) => p.ai).concat(ridgeAI !== null ? [ridgeAI] : []);
+    const tfs = valid.map((p) => p.achieved_tflops).concat(peakTflops !== null ? [peakTflops] : []);
+    const minAI = Math.pow(10, Math.floor(Math.log10(Math.max(1e-6, Math.min(...ais) * 0.55))));
+    let maxAI = Math.pow(10, Math.ceil(Math.log10(Math.max(1e-5, Math.max(...ais) * 2.2))));
+    if (maxAI <= minAI) maxAI = minAI * 10;
+    const minTF = Math.pow(10, Math.floor(Math.log10(Math.max(1e-6, Math.min(...tfs) * 0.5))));
+    let maxTF = Math.pow(
+      10,
+      Math.ceil(Math.log10(Math.max(1e-5, peakTflops !== null ? peakTflops * 1.9 : 0, Math.max(...tfs) * 1.5)))
+    );
+    if (maxTF <= minTF) maxTF = minTF * 10;
+
+    const logMinX = Math.log10(minAI);
+    const logMaxX = Math.log10(maxAI);
+    const logMinY = Math.log10(minTF);
+    const logMaxY = Math.log10(maxTF);
+
+    const xScale = (ai) => margin.left + ((Math.log10(ai) - logMinX) / (logMaxX - logMinX)) * plotW;
+    const yScale = (tf) => margin.top + plotH - ((Math.log10(tf) - logMinY) / (logMaxY - logMinY)) * plotH;
+
+    const svg = el("svg", {
+      viewBox: `0 0 ${W} ${H}`,
+      xmlns: SVG_NS,
+      style: "background:#ffffff; font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;",
+    });
+
+    const clipId = "rf-clip-" + Math.random().toString(36).slice(2, 8);
+    const defs = el("defs");
+    const clip = el("clipPath", { id: clipId });
+    clip.appendChild(el("rect", { x: margin.left, y: margin.top, width: plotW, height: plotH }));
+    defs.appendChild(clip);
+    svg.appendChild(defs);
+
+    if (title) {
+      svg.appendChild(
+        el(
+          "text",
+          {
+            x: W / 2,
+            y: 26,
+            "text-anchor": "middle",
+            "font-size": compact ? 13.5 : 16,
+            "font-weight": 700,
+            fill: "#0f172a",
+          },
+          title
+        )
+      );
+    }
+
+    const ridgeX = ridgeAI !== null ? Math.max(margin.left, Math.min(margin.left + plotW, xScale(ridgeAI))) : null;
+    if (hasFullCeiling && ridgeX !== null) {
+      svg.appendChild(
+        el("rect", {
+          x: margin.left,
+          y: margin.top,
+          width: Math.max(0, ridgeX - margin.left),
+          height: plotH,
+          fill: "#f0f7ff",
+          opacity: 0.72,
+        })
+      );
+      svg.appendChild(
+        el("rect", {
+          x: ridgeX,
+          y: margin.top,
+          width: Math.max(0, margin.left + plotW - ridgeX),
+          height: plotH,
+          fill: "#fefce8",
+          opacity: 0.68,
+        })
+      );
+    } else {
+      svg.appendChild(
+        el("rect", {
+          x: margin.left,
+          y: margin.top,
+          width: plotW,
+          height: plotH,
+          fill: "#f8fafc",
+          opacity: 0.65,
+        })
+      );
+    }
+
+    const gGrid = el("g", { class: "rf-grid" });
+    const minPowX = Math.ceil(logMinX);
+    const maxPowX = Math.floor(logMaxX);
+    for (let p = Math.floor(logMinX); p <= Math.ceil(logMaxX); p++) {
+      for (let m = 1; m <= 9; m++) {
+        const val = m * Math.pow(10, p);
+        if (val < minAI || val > maxAI) continue;
+        const x = xScale(val);
+        gGrid.appendChild(
+          el("line", {
+            x1: x,
+            y1: margin.top,
+            x2: x,
+            y2: margin.top + plotH,
+            stroke: m === 1 ? "#cbd5e1" : "#e2e8f0",
+            "stroke-width": m === 1 ? 1 : 0.6,
+            "stroke-dasharray": m === 1 ? null : "2,2",
+          })
+        );
+      }
+    }
+    for (let p = Math.floor(logMinY); p <= Math.ceil(logMaxY); p++) {
+      for (let m = 1; m <= 9; m++) {
+        const val = m * Math.pow(10, p);
+        if (val < minTF || val > maxTF) continue;
+        const y = yScale(val);
+        gGrid.appendChild(
+          el("line", {
+            x1: margin.left,
+            y1: y,
+            x2: margin.left + plotW,
+            y2: y,
+            stroke: m === 1 ? "#cbd5e1" : "#e2e8f0",
+            "stroke-width": m === 1 ? 1 : 0.6,
+            "stroke-dasharray": m === 1 ? null : "2,2",
+          })
+        );
+      }
+    }
+    svg.appendChild(gGrid);
+
+    if (hasFullCeiling && ridgeX !== null) {
+      svg.appendChild(
+        el("line", {
+          x1: ridgeX,
+          y1: margin.top,
+          x2: ridgeX,
+          y2: margin.top + plotH,
+          stroke: "#64748b",
+          "stroke-width": 1.3,
+          "stroke-dasharray": "3,4",
+        })
+      );
+
+      if (!compact) {
+        svg.appendChild(
+          el("text", { x: margin.left + 14, y: margin.top + 22, "font-size": 12.5, "font-weight": 700, fill: "#1e40af" }, "Memory-Bound Regime")
+        );
+        svg.appendChild(
+          el("text", { x: margin.left + 14, y: margin.top + 39, "font-size": 11.5, fill: "#2563eb" }, "Optimization focus: improve HBM bandwidth utilization (MBU)")
+        );
+        svg.appendChild(
+          el("text", { x: ridgeX + 16, y: margin.top + 22, "font-size": 12.5, "font-weight": 700, fill: "#92400e" }, "Compute-Bound Regime")
+        );
+        svg.appendChild(
+          el("text", { x: ridgeX + 16, y: margin.top + 39, "font-size": 11.5, fill: "#b45309" }, "Optimization focus: improve Tensor Core utilization (MFU)")
+        );
+      } else {
+        svg.appendChild(
+          el("text", { x: margin.left + 10, y: margin.top + 18, "font-size": 11, "font-weight": 700, fill: "#1e40af" }, "Memory-Bound (MBU)")
+        );
+        svg.appendChild(
+          el("text", { x: Math.min(ridgeX + 10, margin.left + plotW - 150), y: margin.top + 18, "font-size": 11, "font-weight": 700, fill: "#92400e" }, "Compute-Bound (MFU)")
+        );
+      }
+    } else {
+      const missingParts = [];
+      if (hbmTbs === null) missingParts.push("HBM");
+      if (peakTflops === null) missingParts.push(modeTag);
+      const badgeTxt = `Peak unavailable (${missingParts.join(" / ")})`;
+      const badgeW = Math.max(165, badgeTxt.length * 6.8 + 18);
+      svg.appendChild(
+        el("rect", {
+          x: margin.left + 10,
+          y: margin.top + 10,
+          width: badgeW,
+          height: 24,
+          rx: 5,
+          fill: "#fffbeb",
+          stroke: "#fde68a",
+          "stroke-width": 1,
+        })
+      );
+      svg.appendChild(
+        el(
+          "text",
+          {
+            x: margin.left + 19,
+            y: margin.top + 26,
+            "font-size": 11,
+            "font-weight": 700,
+            fill: "#b45309",
+          },
+          badgeTxt
+        )
+      );
+    }
+
+    const gRoof = el("g", { "clip-path": `url(#${clipId})` });
+    if (hasFullCeiling) {
+      if (altPeak !== null && altPeak !== peakTflops && altPeak <= maxTF * 1.05) {
+        const altRidge = altPeak / hbmTbs;
+        const altPts = [
+          [minAI, computeCeiling(minAI, altPeak, hbmTbs)],
+          [altRidge, altPeak],
+          [maxAI, altPeak],
+        ]
+          .map(([a, t]) => `${xScale(a).toFixed(1)},${yScale(t).toFixed(1)}`)
+          .join(" ");
+        gRoof.appendChild(
+          el("polyline", {
+            points: altPts,
+            fill: "none",
+            stroke: "#94a3b8",
+            "stroke-width": 1.1,
+            "stroke-dasharray": "2,4",
+            opacity: 0.7,
+          })
+        );
+        const altLabel = ceilingMode === "fp8" ? `BF16 Reference (${altPeak}T)` : `FP8 Reference (${altPeak}T)`;
+        gRoof.appendChild(
+          el(
+            "text",
+            {
+              x: margin.left + plotW - 8,
+              y: yScale(altPeak) - 5,
+              "text-anchor": "end",
+              "font-size": 10.5,
+              fill: "#64748b",
+            },
+            altLabel
+          )
+        );
+      }
+
+      const engRidge = (peakTflops * 0.8) / (hbmTbs * 0.85);
+      const engPts = [
+        [minAI, Math.min(peakTflops * 0.8, minAI * hbmTbs * 0.85)],
+        [engRidge, peakTflops * 0.8],
+        [maxAI, peakTflops * 0.8],
+      ]
+        .map(([a, t]) => `${xScale(a).toFixed(1)},${yScale(t).toFixed(1)}`)
+        .join(" ");
+      gRoof.appendChild(
+        el("polyline", {
+          points: engPts,
+          fill: "none",
+          stroke: "#64748b",
+          "stroke-width": 1.8,
+          "stroke-dasharray": "7,5",
+        })
+      );
+
+      const physPts = [
+        [minAI, computeCeiling(minAI, peakTflops, hbmTbs)],
+        [ridgeAI, peakTflops],
+        [maxAI, peakTflops],
+      ]
+        .map(([a, t]) => `${xScale(a).toFixed(1)},${yScale(t).toFixed(1)}`)
+        .join(" ");
+      gRoof.appendChild(
+        el("polyline", {
+          points: physPts,
+          fill: "none",
+          stroke: "#0f172a",
+          "stroke-width": 2.8,
+        })
+      );
+    } else if (hbmTbs !== null) {
+      const bwPts = [
+        [minAI, minAI * hbmTbs],
+        [maxAI, maxAI * hbmTbs],
+      ]
+        .map(([a, t]) => `${xScale(a).toFixed(1)},${yScale(t).toFixed(1)}`)
+        .join(" ");
+      gRoof.appendChild(
+        el("polyline", {
+          points: bwPts,
+          fill: "none",
+          stroke: "#0f172a",
+          "stroke-width": 2.4,
+        })
+      );
+    } else if (peakTflops !== null) {
+      const py = yScale(peakTflops);
+      gRoof.appendChild(
+        el("line", {
+          x1: margin.left,
+          y1: py,
+          x2: margin.left + plotW,
+          y2: py,
+          stroke: "#0f172a",
+          "stroke-width": 2.4,
+        })
+      );
+    }
+    svg.appendChild(gRoof);
+
+    const placedBoxes = [
+      { x: margin.left + plotW - (compact ? 180 : 380), y: margin.top + plotH - (compact ? 60 : 115), w: compact ? 180 : 380, h: compact ? 60 : 115 },
+    ];
+
+    if (hasFullCeiling && ridgeX !== null) {
+      const ridgeY = yScale(peakTflops);
+      svg.appendChild(el("circle", { cx: ridgeX, cy: ridgeY, r: 5.5, fill: "#0f172a", stroke: "#ffffff", "stroke-width": 1.5 }));
+      const annBoxX = Math.max(margin.left + 190, ridgeX - 185);
+      const annBoxY = Math.max(margin.top + 8, ridgeY - 38);
+      placedBoxes.push({ x: annBoxX - 4, y: annBoxY - 4, w: 144, h: 44 });
+      svg.appendChild(
+        el("line", {
+          x1: annBoxX + 126,
+          y1: annBoxY + 18,
+          x2: ridgeX - 7,
+          y2: ridgeY - 2,
+          stroke: "#334155",
+          "stroke-width": 1.2,
+        })
+      );
+      svg.appendChild(
+        el("rect", {
+          x: annBoxX,
+          y: annBoxY,
+          width: 132,
+          height: 36,
+          rx: 5,
+          fill: "rgba(255,255,255,0.92)",
+          stroke: "#cbd5e1",
+          "stroke-width": 1,
+        })
+      );
+      svg.appendChild(
+        el("text", { x: annBoxX + 7, y: annBoxY + 14, "font-size": 11, "font-weight": 700, fill: "#0f172a" }, `Ridge ${ridgeAI.toFixed(1)} FLOP/B`)
+      );
+      svg.appendChild(
+        el("text", { x: annBoxX + 7, y: annBoxY + 29, "font-size": 11, fill: "#334155", "font-family": "JetBrains Mono, monospace" }, `${peakTflops} TFLOP/s`)
+      );
+    }
+
+    const maxDur = Math.max(...valid.map((p) => p.dur_us));
+    const minR = compact ? 4.5 : 5.5;
+    const maxR = compact ? 14 : 20;
+    const rScale = (dur) => minR + Math.sqrt(Math.max(0, dur) / Math.max(maxDur, 1e-9)) * (maxR - minR);
+
+    const byImportance = [...valid].sort((a, b) => b.dur_us - a.dur_us);
+
+    const gDrops = el("g", { "clip-path": `url(#${clipId})` });
+    if (hbmTbs !== null || peakTflops !== null) {
+      byImportance.slice(0, compact ? 5 : 8).forEach((p) => {
+        const ceilTF = hasFullCeiling
+          ? computeCeiling(p.ai, peakTflops, hbmTbs)
+          : hbmTbs !== null
+          ? p.ai * hbmTbs
+          : peakTflops;
+        if (ceilTF === null || ceilTF <= 0) return;
+        const ratio = p.achieved_tflops / Math.max(ceilTF, 1e-9);
+        if (ratio < 0.65) {
+          const px = xScale(p.ai);
+          const py = yScale(p.achieved_tflops);
+          const cy = yScale(ceilTF);
+          gDrops.appendChild(
+            el("line", {
+              x1: px,
+              y1: py,
+              x2: px,
+              y2: cy,
+              stroke: p.color || "#64748b",
+              "stroke-width": 1.1,
+              "stroke-dasharray": "2.5,3",
+              opacity: 0.45,
+            })
+          );
+        }
+      });
+    }
+    svg.appendChild(gDrops);
+
+    const gDots = el("g", { "clip-path": `url(#${clipId})` });
+    const drawOrder = [...valid].sort((a, b) => b.dur_us - a.dur_us);
+    drawOrder.forEach((p) => {
+      const px = xScale(p.ai);
+      const py = yScale(p.achieved_tflops);
+      const r = rScale(p.dur_us);
+      const circle = el("circle", {
+        cx: px,
+        cy: py,
+        r: r.toFixed(1),
+        fill: p.color || "#2563eb",
+        "fill-opacity": 0.88,
+        stroke: "#ffffff",
+        "stroke-width": 1.6,
+        style: "cursor:pointer; transition: r 0.12s ease, fill-opacity 0.12s ease;",
+      });
+      circle.addEventListener("mouseenter", (evt) => {
+        circle.setAttribute("fill-opacity", "1");
+        circle.setAttribute("stroke", "#0f172a");
+        circle.setAttribute("stroke-width", "2.2");
+        if (onHover) onHover(evt, p);
+      });
+      circle.addEventListener("mousemove", (evt) => {
+        if (onHover) onHover(evt, p);
+      });
+      circle.addEventListener("mouseleave", () => {
+        circle.setAttribute("fill-opacity", "0.88");
+        circle.setAttribute("stroke", "#ffffff");
+        circle.setAttribute("stroke-width", "1.6");
+        if (onHover) onHover(null, null);
+      });
+      circle.addEventListener("click", () => {
+        if (onPointClick) onPointClick(p);
+      });
+      gDots.appendChild(circle);
+    });
+    svg.appendChild(gDots);
+
+    const maxLabels = compact ? 10 : 18;
+    const gLabels = el("g", { "pointer-events": "none" });
+
+    function intersects(a, b) {
+      return !(a.x + a.w < b.x || b.x + b.w < a.x || a.y + a.h < b.y || b.y + b.h < a.y);
+    }
+
+    byImportance.slice(0, maxLabels).forEach((p) => {
+      const px = xScale(p.ai);
+      const py = yScale(p.achieved_tflops);
+      const r = rScale(p.dur_us);
+      const opPeak = typeof p.peak_tflops === "number" && p.peak_tflops > 0 ? p.peak_tflops : peakTflops;
+      const opRidge = opPeak !== null && hbmTbs !== null ? opPeak / hbmTbs : null;
+      const preferMfu = p.prefer_mfu === true || (opRidge !== null && p.ai >= opRidge);
+      let statStr = "";
+      if (preferMfu && p.mfu !== null && p.mfu !== undefined) {
+        statStr = `${p.mfu.toFixed(1)}% MFU`;
+      } else if (!preferMfu && p.mbu !== null && p.mbu !== undefined) {
+        statStr = `${p.mbu.toFixed(1)}% MBU`;
+      } else if (p.mfu !== null && p.mfu !== undefined) {
+        statStr = `${p.mfu.toFixed(1)}% MFU`;
+      } else if (p.mbu !== null && p.mbu !== undefined) {
+        statStr = `${p.mbu.toFixed(1)}% MBU`;
+      }
+      const txt = statStr ? `${p.label} (${statStr})` : p.label;
+      const fontSize = compact ? 10.5 : 11.5;
+      const estW = txt.length * (fontSize * 0.57) + 12;
+      const estH = fontSize + 7;
+
+      const offsets = [
+        [r + 8, -estH / 2],
+        [-r - 8 - estW, -estH / 2],
+        [-estW / 2, -r - estH - 6],
+        [-estW / 2, r + 6],
+        [r + 12, -r - estH - 4],
+        [-r - 12 - estW, -r - estH - 4],
+        [r + 12, r + 6],
+        [-r - 12 - estW, r + 6],
+        [r + 18, -estH - 18],
+        [-estW - 18, 18],
+      ];
+
+      let chosen = null;
+      for (const [dx, dy] of offsets) {
+        const bx = Math.max(margin.left + 4, Math.min(margin.left + plotW - estW - 4, px + dx));
+        const by = Math.max(margin.top + 46, Math.min(margin.top + plotH - estH - 4, py + dy));
+        const cand = { x: bx, y: by, w: estW, h: estH };
+        if (!placedBoxes.some((b) => intersects(cand, b))) {
+          chosen = cand;
+          break;
+        }
+      }
+      if (!chosen) return;
+      placedBoxes.push(chosen);
+
+      const cx = chosen.x + chosen.w / 2;
+      const cy = chosen.y + chosen.h / 2;
+      const dist = Math.hypot(cx - px, cy - py);
+      if (dist > r + 14) {
+        const lx = cx > px ? chosen.x : chosen.x + chosen.w;
+        gLabels.appendChild(
+          el("line", {
+            x1: px,
+            y1: py,
+            x2: lx,
+            y2: cy,
+            stroke: "#94a3b8",
+            "stroke-width": 0.9,
+          })
+        );
+      }
+
+      gLabels.appendChild(
+        el("rect", {
+          x: chosen.x,
+          y: chosen.y,
+          width: chosen.w,
+          height: chosen.h,
+          rx: 4,
+          fill: "rgba(255,255,255,0.90)",
+          stroke: "#e2e8f0",
+          "stroke-width": 0.9,
+        })
+      );
+      gLabels.appendChild(
+        el(
+          "text",
+          {
+            x: chosen.x + 6,
+            y: chosen.y + fontSize + 2,
+            "font-size": fontSize,
+            "font-weight": 600,
+            fill: "#1e293b",
+          },
+          txt
+        )
+      );
+    });
+    svg.appendChild(gLabels);
+
+    svg.appendChild(
+      el("rect", {
+        x: margin.left,
+        y: margin.top,
+        width: plotW,
+        height: plotH,
+        fill: "none",
+        stroke: "#334155",
+        "stroke-width": 1.3,
+      })
+    );
+
+    const gAxes = el("g");
+    for (let p = minPowX; p <= maxPowX; p++) {
+      const val = Math.pow(10, p);
+      const x = xScale(val);
+      gAxes.appendChild(el("line", { x1: x, y1: margin.top + plotH, x2: x, y2: margin.top + plotH + 5, stroke: "#334155", "stroke-width": 1.2 }));
+      const t = el("text", { x, y: margin.top + plotH + 20, "text-anchor": "middle", "font-size": 12, fill: "#334155", "font-family": "JetBrains Mono, monospace" });
+      t.appendChild(el("tspan", {}, "10"));
+      t.appendChild(el("tspan", { dy: -5, "font-size": 9 }, String(p)));
+      gAxes.appendChild(t);
+    }
+    const minPowY = Math.ceil(logMinY);
+    const maxPowY = Math.floor(logMaxY);
+    for (let p = minPowY; p <= maxPowY; p++) {
+      const val = Math.pow(10, p);
+      const y = yScale(val);
+      gAxes.appendChild(el("line", { x1: margin.left - 5, y1: y, x2: margin.left, y2: y, stroke: "#334155", "stroke-width": 1.2 }));
+      const t = el("text", { x: margin.left - 10, y: y + 4, "text-anchor": "end", "font-size": 12, fill: "#334155", "font-family": "JetBrains Mono, monospace" });
+      t.appendChild(el("tspan", {}, "10"));
+      t.appendChild(el("tspan", { dy: -5, "font-size": 9 }, String(p)));
+      gAxes.appendChild(t);
+    }
+
+    gAxes.appendChild(
+      el(
+        "text",
+        {
+          x: margin.left + plotW / 2,
+          y: H - 14,
+          "text-anchor": "middle",
+          "font-size": compact ? 11.5 : 13,
+          "font-weight": 600,
+          fill: "#1e293b",
+        },
+        "Arithmetic Intensity (OI = FLOPs / Theoretical Min Bytes, FLOP/Byte)"
+      )
+    );
+    gAxes.appendChild(
+      el(
+        "text",
+        {
+          x: 20,
+          y: margin.top + plotH / 2,
+          transform: `rotate(-90 20 ${margin.top + plotH / 2})`,
+          "text-anchor": "middle",
+          "font-size": compact ? 11.5 : 13,
+          "font-weight": 600,
+          fill: "#1e293b",
+        },
+        "Achieved Performance (TFLOP/s)"
+      )
+    );
+    svg.appendChild(gAxes);
+
+    if (!compact) {
+      const modsPresent = legendItems || Array.from(
+        new Map(valid.map((p) => [p.module, { label: p.module, color: p.color }])).values()
+      );
+      const itemsToDraw = modsPresent.slice(0, 8);
+      const cols = 2;
+      const rowH = 19;
+      const actualRows = Math.max(2, Math.ceil((itemsToDraw.length + 2) / cols));
+      const boxW = 395;
+      const actualBoxH = actualRows * rowH + 18;
+      const bx = margin.left + plotW - boxW - 10;
+      const actualBy = margin.top + plotH - actualBoxH - 10;
+
+      const gLeg = el("g");
+      gLeg.appendChild(
+        el("rect", {
+          x: bx,
+          y: actualBy,
+          width: boxW,
+          height: actualBoxH,
+          rx: 6,
+          fill: "rgba(255,255,255,0.94)",
+          stroke: "#cbd5e1",
+          "stroke-width": 1,
+        })
+      );
+
+      const hbmLegendStr = hbmTbs !== null ? `${hbmTbs} TB/s` : "HBM Peak unavailable";
+      gLeg.appendChild(el("line", { x1: bx + 12, y1: actualBy + 18, x2: bx + 32, y2: actualBy + 18, stroke: hasFullCeiling ? "#0f172a" : "#94a3b8", "stroke-width": 2.6 }));
+      gLeg.appendChild(
+        el(
+          "text",
+          { x: bx + 38, y: actualBy + 22, "font-size": 11, "font-weight": 600, fill: hasFullCeiling ? "#0f172a" : "#b45309" },
+          hasFullCeiling ? `Physical Ceiling (${hbmLegendStr} · ${peakLabel})` : `Peak unavailable (${hbmLegendStr} · ${peakLabel})`
+        )
+      );
+
+      gLeg.appendChild(el("line", { x1: bx + 12, y1: actualBy + 37, x2: bx + 32, y2: actualBy + 37, stroke: "#64748b", "stroke-width": 1.8, "stroke-dasharray": "5,3" }));
+      gLeg.appendChild(
+        el(
+          "text",
+          { x: bx + 38, y: actualBy + 41, "font-size": 11, fill: "#475569" },
+          hasFullCeiling ? "Engineering Target (85% HBM · 80% Tensor)" : "Hardware peak missing; undefined ceiling hidden"
+        )
+      );
+
+      itemsToDraw.forEach((m, idx) => {
+        const slot = idx + 2;
+        const col = Math.floor(slot / actualRows);
+        const row = slot % actualRows;
+        const sx = bx + (col === 0 ? 12 : 235);
+        const sy = actualBy + 12 + row * rowH;
+        gLeg.appendChild(el("rect", { x: sx, y: sy, width: 14, height: 10, rx: 2, fill: m.color }));
+        gLeg.appendChild(el("text", { x: sx + 20, y: sy + 9, "font-size": 11, fill: "#1e293b", "font-weight": 500 }, m.label));
+      });
+      svg.appendChild(gLeg);
+    }
+
+    container.appendChild(svg);
+    return svg;
+  }
+
+  return { render, formatDur };
+})();
+"""
+
+TIMELINE_JS = """
+/* Focused Layer Timeline Renderer (Canvas, Zoom/Pan, Synchronized 3-Track View)
+ * Tracks:
+ *   1. Layer Span (wall time)
+ *   2. TokenSpeed Op Track (colored by module, shows MFU/MBU on hover)
+ *   3. GPU Stream CUDA Kernels / Memcpy / Memset (one lane per CUDA stream)
+ */
+
+window.TSTimeline = (function () {
+  function fmtUs(us) {
+    if (us === null || us === undefined || isNaN(us)) return "—";
+    if (us >= 1000) return (us / 1000).toFixed(2) + " ms";
+    if (us >= 10) return us.toFixed(1) + " µs";
+    return us.toFixed(2) + " µs";
+  }
+
+  function escHtml(s) {
+    return String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function kernelKindLabel(cat) {
+    if (cat === "gpu_memcpy") return "GPU Memcpy";
+    if (cat === "gpu_memset") return "GPU Memset";
+    return "CUDA Kernel";
+  }
+
+  function create(container, options) {
+    const {
+      timeline,
+      moduleColors,
+      layerLabel,
+      onSelectOp = null,
+      onHover = null,
+    } = options;
+
+    container.innerHTML = "";
+    if (!timeline || !timeline.dur_us || timeline.dur_us <= 0) {
+      container.innerHTML = `<div class="empty-state">No timeline details are available for this view (no matching <code>cupti.trace.json.gz</code> events were found).</div>`;
+      return null;
+    }
+
+    const totalDur = timeline.dur_us;
+    const ops = timeline.ops || [];
+    const kernels = timeline.kernels || [];
+    const streams = Array.from(new Set(kernels.map((k) => k.stream ?? 0))).sort((a, b) => a - b);
+    if (!streams.length) streams.push(0);
+
+    // Chronological event index for keyboard navigation across ops and GPU launches.
+    const navItems = [
+      ...ops.map((o, idx) => ({
+        kind: "op",
+        data: o,
+        t0: o.rel_ts_us ?? 0,
+        dur: o.dur_us ?? 0,
+        label: `[Op] ${o.friendly_name} (+${fmtUs(o.rel_ts_us)}, ${fmtUs(o.dur_us)})`,
+        order: 0,
+        idx,
+      })),
+      ...kernels.map((k, idx) => ({
+        kind: "kernel",
+        data: k,
+        t0: k.rel_ts_us ?? 0,
+        dur: k.dur_us ?? 0,
+        label: `[${kernelKindLabel(k.cat)} S${k.stream ?? 0}] ${k.short_name} (+${fmtUs(k.rel_ts_us)}, ${fmtUs(k.dur_us)})`,
+        order: 1,
+        idx,
+      })),
+    ].sort((a, b) => a.t0 - b.t0 || a.order - b.order || a.idx - b.idx);
+
+    let viewStart = 0;
+    let viewEnd = totalDur;
+    let highlightOpName = null;
+    let selectedItem = null;
+    let selectedNavIdx = -1;
+    let isDragging = false;
+    let dragStartX = 0;
+    let dragStartView0 = 0;
+    let dragStartView1 = 0;
+
+    const eventSelectOpts = [
+      `<option value="-1">Select timeline event (${navItems.length})...</option>`,
+      ...navItems.map((it, i) => `<option value="${i}">${escHtml(it.label)}</option>`),
+    ].join("");
+
+    const toolbar = document.createElement("div");
+    toolbar.className = "timeline-toolbar";
+    toolbar.innerHTML = `
+      <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+        <span style="font-weight:700; font-size:12.5px; color:#0f172a;">Focused Timeline · ${escHtml(layerLabel)}</span>
+        <span class="num" style="font-size:11.5px; color:#64748b;" data-role="span-info"></span>
+      </div>
+      <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+        <span style="font-size:11px; color:#64748b;">Scroll to zoom · Drag to pan · Arrow keys or list to inspect</span>
+        <button type="button" class="btn btn-sm" data-act="prev-event" title="Previous event (Left Arrow)">‹ Prev</button>
+        <label class="sr-only" for="tl-event-select">Inspect timeline event</label>
+        <select id="tl-event-select" class="ctrl-select" style="max-width:250px; height:26px; font-size:11.5px;" data-role="event-select">${eventSelectOpts}</select>
+        <button type="button" class="btn btn-sm" data-act="next-event" title="Next event (Right Arrow)">Next ›</button>
+        <button type="button" class="btn btn-sm" data-act="zoom-in">Zoom In +</button>
+        <button type="button" class="btn btn-sm" data-act="zoom-out">Zoom Out −</button>
+        <button type="button" class="btn btn-sm" data-act="reset">Reset View</button>
+      </div>
+    `;
+
+    const canvasWrap = document.createElement("div");
+    canvasWrap.className = "timeline-canvas-wrap";
+    const canvas = document.createElement("canvas");
+    canvas.className = "timeline-canvas";
+    canvas.tabIndex = 0;
+    canvas.setAttribute("role", "application");
+    canvas.setAttribute(
+      "aria-label",
+      `Focused timeline for ${layerLabel}. Use Left and Right arrows to step through events, plus and minus to zoom, 0 to reset.`
+    );
+    canvasWrap.appendChild(canvas);
+
+    const inspector = document.createElement("div");
+    inspector.className = "timeline-inspector";
+    inspector.setAttribute("aria-live", "polite");
+    const defaultInspectorHtml = `<span>Click any <strong>Op</strong> or <strong>GPU Event</strong> on the timeline (or use the event selector / Left and Right arrow keys) to inspect details and highlight the table.</span>`;
+    inspector.innerHTML = defaultInspectorHtml;
+
+    container.appendChild(toolbar);
+    container.appendChild(canvasWrap);
+    container.appendChild(inspector);
+
+    const spanInfoEl = toolbar.querySelector('[data-role="span-info"]');
+    const eventSelectEl = toolbar.querySelector('[data-role="event-select"]');
+
+    const LABEL_W = 112;
+    const RULER_H = 26;
+    const TRACK_H = 30;
+    const TRACK_GAP = 6;
+    const tracks = [
+      { kind: "layer", label: "Layer Span", y: RULER_H + 6, h: 24 },
+      { kind: "op", label: "TokenSpeed Ops", y: RULER_H + 36, h: TRACK_H },
+    ];
+    streams.forEach((sid, idx) => {
+      tracks.push({
+        kind: "stream",
+        stream: sid,
+        label: `GPU Stream ${sid}`,
+        y: RULER_H + 36 + TRACK_H + 10 + idx * (TRACK_H + TRACK_GAP),
+        h: TRACK_H - 2,
+      });
+    });
+    const totalH = tracks[tracks.length - 1].y + tracks[tracks.length - 1].h + 14;
+
+    let hitRects = [];
+    let logicalW = 960;
+    let currentLabelW = LABEL_W;
+
+    function getCanvasCoords(evt) {
+      const rect = canvas.getBoundingClientRect();
+      const scaleX = rect.width > 0 ? logicalW / rect.width : 1;
+      const scaleY = rect.height > 0 ? totalH / rect.height : 1;
+      return {
+        x: (evt.clientX - rect.left) * scaleX,
+        y: (evt.clientY - rect.top) * scaleY,
+        scaleX,
+      };
+    }
+
+    function ensureVisible(t0, dur) {
+      const t1 = t0 + dur;
+      if (t0 >= viewStart && t1 <= viewEnd) return;
+      const span = Math.max(1e-3, viewEnd - viewStart);
+      if (dur > span) {
+        viewStart = Math.max(0, t0);
+        viewEnd = Math.min(totalDur, t1);
+        return;
+      }
+      const mid = t0 + 0.5 * dur;
+      viewStart = Math.max(0, mid - 0.5 * span);
+      viewEnd = Math.min(totalDur, viewStart + span);
+      if (viewEnd - viewStart < span) {
+        viewStart = Math.max(0, viewEnd - span);
+      }
+    }
+
+    function applySelection(hit, { panIntoView = false } = {}) {
+      selectedItem = hit;
+      if (hit) {
+        selectedNavIdx = navItems.findIndex(
+          (it) => it.kind === hit.kind && it.data === hit.data
+        );
+      } else {
+        selectedNavIdx = -1;
+      }
+      if (eventSelectEl) {
+        eventSelectEl.value = String(selectedNavIdx);
+      }
+      if (hit && hit.kind === "op") {
+        const o = hit.data;
+        highlightOpName = o.op_name;
+        if (panIntoView) ensureVisible(o.rel_ts_us ?? 0, o.dur_us ?? 0);
+        const mfuStr = o.mfu !== null && o.mfu !== undefined ? (o.mfu * 100).toFixed(2) + "%" : "—";
+        const mbuStr = o.mbu !== null && o.mbu !== undefined ? (o.mbu * 100).toFixed(2) + "%" : "—";
+        inspector.innerHTML = `
+          <div><strong>Op:</strong> ${escHtml(o.friendly_name)} <span class="op-raw">(${escHtml(o.op_name)})</span> · <strong>Module:</strong> ${escHtml(o.module)}</div>
+          <div class="num">Start +${fmtUs(o.rel_ts_us)} · Duration <strong>${fmtUs(o.dur_us)}</strong> · MFU <strong>${mfuStr}</strong> · Est.MBU <strong>${mbuStr}</strong></div>
+        `;
+        if (onSelectOp) onSelectOp(o.op_name);
+      } else if (hit && hit.kind === "kernel") {
+        const k = hit.data;
+        if (panIntoView) ensureVisible(k.rel_ts_us ?? 0, k.dur_us ?? 0);
+        const gridStr = k.grid ? `[${k.grid.join(",")}]` : "—";
+        const blkStr = k.block ? `[${k.block.join(",")}]` : "—";
+        const fullName = k.full_name || k.name || k.short_name || "";
+        const kindLabel = kernelKindLabel(k.cat);
+        inspector.innerHTML = `
+          <div><strong>${escHtml(kindLabel)}:</strong> <span class="kernel-name-mono" title="${escHtml(fullName)}">${escHtml(k.short_name)}</span></div>
+          <div class="num">Stream ${escHtml(k.stream)} · Start +${fmtUs(k.rel_ts_us)} · Duration <strong>${fmtUs(k.dur_us)}</strong> · Grid ${escHtml(gridStr)} · Block ${escHtml(blkStr)} · Regs ${escHtml(k.regs ?? "—")} · SMem ${escHtml(k.smem ?? "—")}B</div>
+        `;
+      } else {
+        highlightOpName = null;
+        inspector.innerHTML = defaultInspectorHtml;
+        if (onSelectOp) onSelectOp(null);
+      }
+      draw();
+    }
+
+    function stepSelection(delta) {
+      if (!navItems.length) return;
+      let nextIdx = selectedNavIdx + delta;
+      if (selectedNavIdx < 0) {
+        nextIdx = delta > 0 ? 0 : navItems.length - 1;
+      } else if (nextIdx < 0) {
+        nextIdx = navItems.length - 1;
+      } else if (nextIdx >= navItems.length) {
+        nextIdx = 0;
+      }
+      const item = navItems[nextIdx];
+      applySelection({ kind: item.kind, data: item.data }, { panIntoView: true });
+    }
+
+    function draw() {
+      const dpr = window.devicePixelRatio || 1;
+      const wrapRect = canvasWrap.getBoundingClientRect();
+      const cssWidth = wrapRect.width || canvasWrap.clientWidth || 960;
+      const width = Math.max(120, Math.floor(cssWidth));
+      logicalW = width;
+      currentLabelW = Math.min(LABEL_W, Math.max(48, Math.floor(width * 0.3)));
+      canvas.width = Math.round(width * dpr);
+      canvas.height = Math.round(totalH * dpr);
+      canvas.style.height = totalH + "px";
+
+      const ctx = canvas.getContext("2d");
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, width, totalH);
+
+      const plotX = currentLabelW;
+      const plotW = Math.max(20, width - currentLabelW - 12);
+      const span = Math.max(1e-3, viewEnd - viewStart);
+      const tToX = (t) => plotX + ((t - viewStart) / span) * plotW;
+
+      spanInfoEl.textContent = `Window [${fmtUs(viewStart)} .. ${fmtUs(viewEnd)}] · Span ${fmtUs(span)} · ${ops.length} Ops / ${kernels.length} GPU Events`;
+
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, width, totalH);
+
+      ctx.fillStyle = "#f8fafc";
+      ctx.fillRect(0, 0, currentLabelW, totalH);
+      ctx.strokeStyle = "#e2e8f0";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(currentLabelW, 0);
+      ctx.lineTo(currentLabelW, totalH);
+      ctx.stroke();
+
+      ctx.fillStyle = "#f8fafc";
+      ctx.fillRect(currentLabelW, 0, width - currentLabelW, RULER_H);
+      ctx.strokeStyle = "#e2e8f0";
+      ctx.beginPath();
+      ctx.moveTo(0, RULER_H);
+      ctx.lineTo(width, RULER_H);
+      ctx.stroke();
+
+      const targetTicks = Math.max(4, Math.floor(plotW / 120));
+      const rawStep = span / targetTicks;
+      const mag = Math.pow(10, Math.floor(Math.log10(rawStep)));
+      const norm = rawStep / mag;
+      const niceStep = (norm < 1.5 ? 1 : norm < 3.5 ? 2 : norm < 7.5 ? 5 : 10) * mag;
+      const firstTick = Math.ceil(viewStart / niceStep) * niceStep;
+
+      ctx.font = "10.5px 'JetBrains Mono', monospace";
+      ctx.textBaseline = "middle";
+      for (let t = firstTick; t <= viewEnd; t += niceStep) {
+        const x = tToX(t);
+        if (x < plotX || x > width - 8) continue;
+        ctx.strokeStyle = "#f1f5f9";
+        ctx.beginPath();
+        ctx.moveTo(x, RULER_H);
+        ctx.lineTo(x, totalH);
+        ctx.stroke();
+
+        ctx.strokeStyle = "#94a3b8";
+        ctx.beginPath();
+        ctx.moveTo(x, RULER_H - 5);
+        ctx.lineTo(x, RULER_H);
+        ctx.stroke();
+
+        ctx.fillStyle = "#64748b";
+        ctx.fillText("+" + fmtUs(t), x + 3, RULER_H / 2);
+      }
+
+      tracks.forEach((tr) => {
+        ctx.fillStyle = tr.kind === "stream" ? "#fcfdff" : "#ffffff";
+        ctx.fillRect(plotX + 1, tr.y, plotW, tr.h);
+        ctx.strokeStyle = "#f1f5f9";
+        ctx.strokeRect(plotX + 0.5, tr.y + 0.5, plotW, tr.h);
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(4, tr.y, currentLabelW - 8, tr.h);
+        ctx.clip();
+        ctx.fillStyle = "#475569";
+        ctx.font = "600 11px Inter, -apple-system, sans-serif";
+        ctx.fillText(tr.label, 10, tr.y + tr.h / 2);
+        ctx.restore();
+      });
+
+      hitRects = [];
+
+      const lTrack = tracks[0];
+      const lx0 = Math.max(plotX, tToX(0));
+      const lx1 = Math.min(plotX + plotW, tToX(totalDur));
+      if (lx1 > lx0) {
+        ctx.fillStyle = "#e2e8f0";
+        ctx.fillRect(lx0, lTrack.y + 2, lx1 - lx0, lTrack.h - 4);
+        ctx.strokeStyle = "#94a3b8";
+        ctx.strokeRect(lx0 + 0.5, lTrack.y + 2.5, Math.max(1, lx1 - lx0 - 1), lTrack.h - 5);
+        if (lx1 - lx0 > 60) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(lx0 + 4, lTrack.y + 2, lx1 - lx0 - 8, lTrack.h - 4);
+          ctx.clip();
+          ctx.fillStyle = "#0f172a";
+          ctx.font = "600 11px 'JetBrains Mono', monospace";
+          ctx.fillText(`${layerLabel} (${fmtUs(totalDur)})`, lx0 + 8, lTrack.y + lTrack.h / 2);
+          ctx.restore();
+        }
+      }
+
+      const opTrack = tracks[1];
+      ops.forEach((o) => {
+        const t0 = o.rel_ts_us;
+        const t1 = t0 + o.dur_us;
+        if (t1 < viewStart || t0 > viewEnd) return;
+        const x0 = Math.max(plotX, tToX(t0));
+        const x1 = Math.min(plotX + plotW, tToX(t1));
+        const w = Math.max(1.5, x1 - x0);
+        const col = (moduleColors && moduleColors[o.module]) || "#2563eb";
+        const isHi = highlightOpName && o.op_name === highlightOpName;
+        const isSel = selectedItem && selectedItem.kind === "op" && selectedItem.data === o;
+
+        ctx.fillStyle = col;
+        ctx.globalAlpha = highlightOpName && !isHi ? 0.28 : 0.88;
+        ctx.fillRect(x0, opTrack.y + 2, w, opTrack.h - 4);
+        ctx.globalAlpha = 1;
+
+        ctx.strokeStyle = isSel || isHi ? "#0f172a" : "#ffffff";
+        ctx.lineWidth = isSel || isHi ? 1.8 : 0.8;
+        ctx.strokeRect(x0 + 0.5, opTrack.y + 2.5, Math.max(1, w - 1), opTrack.h - 5);
+        ctx.lineWidth = 1;
+
+        if (w > 46) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(x0 + 3, opTrack.y + 2, w - 6, opTrack.h - 4);
+          ctx.clip();
+          ctx.fillStyle = "#ffffff";
+          ctx.font = "600 10.5px Inter, -apple-system, sans-serif";
+          ctx.fillText(o.friendly_name, x0 + 5, opTrack.y + opTrack.h / 2);
+          ctx.restore();
+        }
+
+        hitRects.push({ x: x0, y: opTrack.y + 2, w, h: opTrack.h - 4, kind: "op", data: o });
+      });
+
+      const streamTrackMap = new Map(tracks.filter((t) => t.kind === "stream").map((t) => [t.stream, t]));
+      kernels.forEach((k) => {
+        const t0 = k.rel_ts_us;
+        const t1 = t0 + k.dur_us;
+        if (t1 < viewStart || t0 > viewEnd) return;
+        const tr = streamTrackMap.get(k.stream ?? 0);
+        if (!tr) return;
+        const x0 = Math.max(plotX, tToX(t0));
+        const x1 = Math.min(plotX + plotW, tToX(t1));
+        const w = Math.max(1.4, x1 - x0);
+        const isMemcpy = k.cat === "gpu_memcpy";
+        const isMemset = k.cat === "gpu_memset";
+        const isSel = selectedItem && selectedItem.kind === "kernel" && selectedItem.data === k;
+
+        ctx.fillStyle = isMemcpy ? "#f59e0b" : isMemset ? "#0891b2" : "#334155";
+        ctx.globalAlpha = isSel ? 1.0 : 0.82;
+        ctx.fillRect(x0, tr.y + 3, w, tr.h - 6);
+        ctx.globalAlpha = 1;
+
+        ctx.strokeStyle = isSel ? "#2563eb" : "#ffffff";
+        ctx.lineWidth = isSel ? 1.8 : 0.6;
+        ctx.strokeRect(x0 + 0.5, tr.y + 3.5, Math.max(1, w - 1), tr.h - 7);
+        ctx.lineWidth = 1;
+
+        if (w > 54) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(x0 + 3, tr.y + 3, w - 6, tr.h - 6);
+          ctx.clip();
+          ctx.fillStyle = "#ffffff";
+          ctx.font = "500 10px 'JetBrains Mono', monospace";
+          ctx.fillText(k.short_name, x0 + 4, tr.y + tr.h / 2);
+          ctx.restore();
+        }
+
+        hitRects.push({ x: x0, y: tr.y + 3, w, h: tr.h - 6, kind: "kernel", data: k });
+      });
+    }
+
+    function hitTest(evt) {
+      const { x: mx, y: my } = getCanvasCoords(evt);
+      for (let i = hitRects.length - 1; i >= 0; i--) {
+        const r = hitRects[i];
+        if (mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h) {
+          return r;
+        }
+      }
+      return null;
+    }
+
+    function zoomAt(factor, centerRatio) {
+      const span = viewEnd - viewStart;
+      const newSpan = Math.max(Math.min(totalDur, span * factor), Math.min(totalDur, 0.5));
+      const centerT = viewStart + span * centerRatio;
+      viewStart = Math.max(0, centerT - newSpan * centerRatio);
+      viewEnd = Math.min(totalDur, viewStart + newSpan);
+      if (viewEnd - viewStart < newSpan) {
+        viewStart = Math.max(0, viewEnd - newSpan);
+      }
+      draw();
+    }
+
+    canvas.addEventListener("wheel", (evt) => {
+      evt.preventDefault();
+      const { x } = getCanvasCoords(evt);
+      const plotW = Math.max(1, logicalW - currentLabelW - 12);
+      const ratio = Math.max(0, Math.min(1, (x - currentLabelW) / plotW));
+      zoomAt(evt.deltaY > 0 ? 1.3 : 1 / 1.3, ratio);
+    }, { passive: false });
+
+    canvas.addEventListener("mousedown", (evt) => {
+      isDragging = true;
+      dragStartX = evt.clientX;
+      dragStartView0 = viewStart;
+      dragStartView1 = viewEnd;
+    });
+
+    function onMouseMove(evt) {
+      if (!isDragging) return;
+      const rect = canvas.getBoundingClientRect();
+      const scaleX = rect.width > 0 ? logicalW / rect.width : 1;
+      const plotW = Math.max(1, logicalW - currentLabelW - 12);
+      const dx = (evt.clientX - dragStartX) * scaleX;
+      const span = dragStartView1 - dragStartView0;
+      const dt = (-dx / plotW) * span;
+      let ns = dragStartView0 + dt;
+      let ne = dragStartView1 + dt;
+      if (ns < 0) { ne -= ns; ns = 0; }
+      if (ne > totalDur) { ns = Math.max(0, ns - (ne - totalDur)); ne = totalDur; }
+      viewStart = ns;
+      viewEnd = ne;
+      draw();
+    }
+
+    function onMouseUp() {
+      isDragging = false;
+    }
+
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+
+    canvas.addEventListener("mousemove", (evt) => {
+      if (isDragging) return;
+      const hit = hitTest(evt);
+      canvas.style.cursor = hit ? "pointer" : "grab";
+      if (onHover) onHover(evt, hit);
+    });
+
+    canvas.addEventListener("mouseleave", () => {
+      if (onHover) onHover(null, null);
+    });
+
+    canvas.addEventListener("click", (evt) => {
+      if (Math.abs(evt.clientX - dragStartX) > 4) return;
+      canvas.focus();
+      const hit = hitTest(evt);
+      applySelection(hit);
+    });
+
+    canvas.addEventListener("keydown", (evt) => {
+      if (evt.key === "ArrowRight") {
+        evt.preventDefault();
+        stepSelection(1);
+      } else if (evt.key === "ArrowLeft") {
+        evt.preventDefault();
+        stepSelection(-1);
+      } else if (evt.key === "+" || evt.key === "=") {
+        evt.preventDefault();
+        zoomAt(0.65, 0.5);
+      } else if (evt.key === "-" || evt.key === "_") {
+        evt.preventDefault();
+        zoomAt(1.5, 0.5);
+      } else if (evt.key === "0") {
+        evt.preventDefault();
+        viewStart = 0;
+        viewEnd = totalDur;
+        applySelection(null);
+      } else if (evt.key === "Escape") {
+        evt.preventDefault();
+        applySelection(null);
+      }
+    });
+
+    toolbar.querySelector('[data-act="prev-event"]').addEventListener("click", () => stepSelection(-1));
+    toolbar.querySelector('[data-act="next-event"]').addEventListener("click", () => stepSelection(1));
+    if (eventSelectEl) {
+      eventSelectEl.addEventListener("change", (evt) => {
+        const idx = parseInt(evt.target.value, 10);
+        if (!isNaN(idx) && idx >= 0 && idx < navItems.length) {
+          const item = navItems[idx];
+          applySelection({ kind: item.kind, data: item.data }, { panIntoView: true });
+        } else {
+          applySelection(null);
+        }
+      });
+    }
+
+    toolbar.querySelector('[data-act="zoom-in"]').addEventListener("click", () => zoomAt(0.65, 0.5));
+    toolbar.querySelector('[data-act="zoom-out"]').addEventListener("click", () => zoomAt(1.5, 0.5));
+    toolbar.querySelector('[data-act="reset"]').addEventListener("click", () => {
+      viewStart = 0;
+      viewEnd = totalDur;
+      applySelection(null);
+    });
+
+    const ro = new ResizeObserver(() => draw());
+    ro.observe(canvasWrap);
+    requestAnimationFrame(draw);
+
+    return {
+      highlightOp(opName) {
+        highlightOpName = opName;
+        draw();
+      },
+      destroy() {
+        window.removeEventListener("mousemove", onMouseMove);
+        window.removeEventListener("mouseup", onMouseUp);
+        ro.disconnect();
+      },
+    };
+  }
+
+  return { create };
+})();
+"""
+
+APP_JS = """
 /* TokenSpeed CUPTI Profiler — Progressive Drill-Down Web Application
  * Level 1 (Overview): Model E2E + Layerwise Breakdown + Authoritative Roofline + Core Ops
  * Level 2 (Layer / Layer-Type Detail): Sorted Layer Ops (Dur, Layerwise%, Model-E2E%, MBU, MFU, AI) + Layer Roofline + Focused Timeline
@@ -141,7 +2333,7 @@
   function downloadSvg(svgEl, filename) {
     if (!svgEl) return;
     const serializer = new XMLSerializer();
-    const src = '<?xml version="1.0" encoding="UTF-8"?>\n' + serializer.serializeToString(svgEl);
+    const src = '<?xml version="1.0" encoding="UTF-8"?>\\n' + serializer.serializeToString(svgEl);
     const blob = new Blob([src], { type: "image/svg+xml;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -1715,3 +3907,11 @@
     }
   });
 })();
+"""
+
+REPORT_ASSETS: dict[str, tuple[str, str]] = {
+    "style.css": ("text/css; charset=utf-8", STYLE_CSS),
+    "roofline.js": ("application/javascript; charset=utf-8", ROOFLINE_JS),
+    "timeline.js": ("application/javascript; charset=utf-8", TIMELINE_JS),
+    "app.js": ("application/javascript; charset=utf-8", APP_JS),
+}
