@@ -352,6 +352,25 @@ def test_fp8_prefill_rejects_a_nonpositive_scale(scale: float) -> None:
         launch(q, kv8, indices, lens, sink, scale)
 
 
+@needs_gfx950
+def test_fp8_prefill_rejects_an_out_that_aliases_q() -> None:
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
+        launch_gluon_dsv41_dense_prefill_fp8_gfx950 as launch,
+    )
+
+    device = torch.device("cuda:0")
+    # out one token ahead of q in one buffer: a program could overwrite the
+    # next token's query before that token's program reads it.
+    buf = torch.zeros((3, 64, 512), dtype=torch.bfloat16, device=device)
+    q, out = buf[:-1], buf[1:]
+    kv8 = torch.zeros((8, 512), dtype=torch.float8_e4m3fn, device=device)
+    indices = torch.zeros((2, 128), dtype=torch.int32, device=device)
+    lens = torch.full((2,), 128, dtype=torch.int32, device=device)
+    sink = torch.zeros(64, dtype=torch.float32, device=device)
+    with pytest.raises(ValueError, match="out must not alias q"):
+        launch(q, kv8, indices, lens, sink, 512**-0.5, out=out)
+
+
 # E4M3 rows past 2 GiB, the reach of 32-bit buffer byte offsets.
 _PAST_2GIB_ROWS = (1 << 22) + 4096
 

@@ -116,6 +116,22 @@ def test_prefill_batch_layout_orders_histories_then_swa_keys() -> None:
     assert swa_only["workspace_history_rows"] == 0
 
 
+@pytest.mark.parametrize("ratio", [1, 2])
+def test_prefill_spread_selections_do_not_repeat_between_neighbours(ratio) -> None:
+    # A 2048-token chunk on a 100000-token prefix: every query's history is
+    # 100 to 200 times the 512 selected rows, and at ratio 2 neighbours often
+    # see the same history.
+    layout = dsv41_generator.prefill_batch_layout([(100000, 2048)], 128, 512, ratio)
+    selected = layout["indices"][:, 128:].long()
+    visible = (layout["positions"] + 1) // ratio
+
+    assert (selected[:, 1:] > selected[:, :-1]).all()
+    assert (selected[:, 0] >= 0).all() and (selected[:, -1] < visible).all()
+    for t in range(selected.shape[0] - 1):
+        shared = set(selected[t].tolist()) & set(selected[t + 1].tolist())
+        assert len(shared) <= 5, (t, len(shared))
+
+
 def test_parse_prefill_requests_reads_pairs_and_refuses_others() -> None:
     assert dsv41_generator.parse_prefill_requests("100000:2048,0:5") == [
         (100000, 2048),

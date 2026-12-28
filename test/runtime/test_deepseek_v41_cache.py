@@ -3149,8 +3149,9 @@ def test_gpu_quantized_joint_attention_and_reindex_reuse():
     not torch.cuda.is_available() or not current_platform().is_cdna4,
     reason="the E4M3 prefill workspace's kernel is gfx950 only",
 )
+@pytest.mark.parametrize("query_group", [(0,), (0, 1)], ids=["one-rank", "two-rank"])
 @pytest.mark.parametrize("layer", [0, 20])
-def test_gpu_prefill_fp8_workspace_matches_reference(monkeypatch, layer):
+def test_gpu_prefill_fp8_workspace_matches_reference(monkeypatch, layer, query_group):
     """At 64 query heads on gfx950 the backend gathers histories to E4M3,
     casts the SWA keys into the E4M3 workspace and runs the FP8-dot kernel;
     the output agrees with the torch reference over the cached values within
@@ -3158,12 +3159,16 @@ def test_gpu_prefill_fp8_workspace_matches_reference(monkeypatch, layer):
     cosine similarity per token and head measured 0.9967 on layer 20 (gfx950,
     first run), so the check is at least 0.99, about three times that
     deviation. Layer 0 is SWA-only; layer 20 owns the ratio-1 history, whose
-    compressed rows are the tokens' own (the reference indexes them so)."""
+    compressed rows are the tokens' own (the reference indexes them so). A
+    two-rank query group holding 64 heads a rank cannot exchange heads, so it
+    keeps the E4M3 workspace."""
     monkeypatch.setenv("TOKENSPEED_DSV41_PREFILL_FP8", "1")
     heads = 64
     recipe = _recipe("cuda")
     spec = replace(
-        recipe.attn_config.component(DeepseekV41Config), num_attention_heads=heads
+        recipe.attn_config.component(DeepseekV41Config),
+        num_attention_heads=heads,
+        attention_query_group=query_group,
     )
     recipe.attn_config = replace(recipe.attn_config, components=(spec,))
     backend = DeepseekV41AttentionBackend(recipe.attn_config, spec)

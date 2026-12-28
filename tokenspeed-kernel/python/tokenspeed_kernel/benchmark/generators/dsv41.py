@@ -222,12 +222,16 @@ def _filled_cache(
     return cache
 
 
-def spread_rows(visible: torch.Tensor, width: int) -> tuple[torch.Tensor, torch.Tensor]:
+def spread_rows(
+    visible: torch.Tensor, width: int, phase: torch.Tensor | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Select ``min(width, visible)`` distinct rows spread over each history.
 
     Args:
         visible: Integer ``[T]`` visible row counts.
         width: Selection capacity.
+        phase: Optional ``[T]`` fractions in [0, 1) that place each history's
+            rows that far into their evenly spaced intervals; zero when None.
 
     Returns:
         Position-sorted int32 ``[T, width]`` logical rows padded with -1, and
@@ -236,8 +240,16 @@ def spread_rows(visible: torch.Tensor, width: int) -> tuple[torch.Tensor, torch.
     visible = visible.to(torch.int64).clamp_min(0)
     lens = visible.clamp_max(width)
     column = torch.arange(width, dtype=torch.int64, device=visible.device)
-    # floor(j * visible / lens) is strictly increasing in j when visible >= lens.
-    rows = column[None, :] * visible[:, None] // lens.clamp_min(1)[:, None]
+    offset = 0
+    if phase is not None:
+        # Clamped so rounding of phase * visible never reaches visible.
+        offset = torch.minimum(
+            (phase.to(torch.float64) * visible).to(torch.int64),
+            (visible - 1).clamp_min(0),
+        )[:, None]
+    # floor((j * visible + offset) / lens) is strictly increasing in j when
+    # visible >= lens, and stays below visible while offset < visible.
+    rows = (column[None, :] * visible[:, None] + offset) // lens.clamp_min(1)[:, None]
     rows = rows.masked_fill(column[None, :] >= lens[:, None], -1)
     return rows.to(torch.int32), lens.to(torch.int32)
 
@@ -402,6 +414,8 @@ def parse_prefill_requests(value: object) -> list[tuple[int, int]]:
 
 
 _PREFILL_SELECTIONS = frozenset({"spread", "shared"})
+# The golden ratio's fractional part, (sqrt(5) - 1) / 2.
+_GOLDEN = 0.6180339887498949
 
 
 def prefill_batch_layout(
@@ -429,9 +443,10 @@ def prefill_batch_layout(
             layer, which has no history rows.
         device: Device of the returned tensors.
         selection: How much the selections overlap. ``spread`` spreads each
-            query's rows over its own visible history, so neighbouring
-            queries share few rows once the history outgrows the width (no
-            reuse: every query reads new rows); ``shared`` gives every query
+            query's rows over its own visible history, each query at its own
+            offset into the evenly spaced intervals, so neighbouring queries
+            share almost no rows once the history is several times the width
+            (the least reuse); ``shared`` gives every query
             of a request the rows spread over the history visible to its
             chunk's first query (causal for the whole chunk), the full reuse
             of a chunk whose queries select alike.
@@ -461,9 +476,13 @@ def prefill_batch_layout(
         window = torch.where(window >= 0, window + swa_base, -1)
         if ratio:
             visible = (positions + 1) // ratio
+            phase = None
             if selection == "shared":
                 visible = visible[:1].expand_as(visible)
-            selected, _ = spread_rows(visible, index_topk)
+            else:
+                # Golden-ratio steps keep neighbouring queries' offsets apart.
+                phase = torch.remainder(positions.to(torch.float64) * _GOLDEN, 1.0)
+            selected, _ = spread_rows(visible, index_topk, phase)
             selected = torch.where(selected >= 0, selected + history_base, -1)
             window = torch.cat((window, selected), dim=-1)
         parts.append(window.to(torch.int32))

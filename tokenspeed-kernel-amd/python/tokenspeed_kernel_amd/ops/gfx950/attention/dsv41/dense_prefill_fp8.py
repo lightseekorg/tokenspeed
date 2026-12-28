@@ -41,6 +41,9 @@ import math
 import torch
 from tokenspeed_kernel_amd import _scratch
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, triton
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.dense_prefill import (
+    _shares_storage,
+)
 
 __all__ = ["launch_gluon_dsv41_dense_prefill_fp8_gfx950"]
 
@@ -487,6 +490,17 @@ def launch_gluon_dsv41_dense_prefill_fp8_gfx950(
         out.shape != q.shape or out.dtype != q.dtype or not out.is_contiguous()
     ):
         raise ValueError("out must be a contiguous BF16 tensor shaped like q")
+    if out is not None:
+        # Programs store their rows while others may still read q.
+        for name, tensor in (
+            ("q", q),
+            ("kv", kv),
+            ("indices", indices),
+            ("lens", lens),
+            ("attn_sink", attn_sink),
+        ):
+            if _shares_storage(out, tensor):
+                raise ValueError(f"out must not alias {name}")
     if tokens == 0:
         return output
     sink = attn_sink.reshape(-1)[:heads].to(torch.float32).contiguous()

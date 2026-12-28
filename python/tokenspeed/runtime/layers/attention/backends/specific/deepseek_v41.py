@@ -107,6 +107,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.deepseek_v41 import (
     DeepseekV41CachePool,
 )
 from tokenspeed.runtime.layers.attention.prefill_head_exchange import (
+    exchanges_prefill_heads,
     selected_prefill_with_head_exchange,
     should_exchange_prefill_heads,
 )
@@ -4957,11 +4958,14 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             # (load_global_histories) writes BF16 only.
             and all(batch.history_spans is None for batch in layout.batches)
             and fused_decode_groups is None
+            # The head layout the exchange below would take, by the same test.
             and not (
                 canonical
                 and q.is_cuda
                 and index_process_group is None
-                and len(self.spec.attention_query_group) > 1
+                and exchanges_prefill_heads(
+                    q.shape[1], len(self.spec.attention_query_group)
+                )
             )
         )
         if fp8 != self._prefill_kv_held_fp8:
