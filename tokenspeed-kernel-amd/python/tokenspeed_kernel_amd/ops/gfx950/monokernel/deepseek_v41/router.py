@@ -154,7 +154,8 @@ def router_stage(mb, task, ops, nops, H: gl.constexpr, STAGE: gl.constexpr):
 @gluon.constexpr_function
 def _wow_cleared(plan):
     """Whether router zeroes woa's zero-sentinel output (``wowz``)."""
-    return plan.plan.has_stage("router") and "wowz" in plan.plan.stage("router").clears
+    p = plan.plan
+    return p.has_stage("router") and "wowz" in p.stage("router").clears
 
 
 @gluon.constexpr_function

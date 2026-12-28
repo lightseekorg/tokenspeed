@@ -141,13 +141,15 @@ def xo_zs_row(world):
 def xo_zs(plan):
     """Whether atc stores wo_a's input as zero-sentinel words (``xoz``,
     zeroed by wob) rather than tagged pairs (``xo8p``)."""
-    return "xoz" in plan.plan.stage("atc").writes
+    p = plan.plan
+    return p.has_stage("atc") and "xoz" in p.stage("atc").writes
 
 
 @gluon.constexpr_function
 def _qw_cleared(plan):
     """Whether att zeroes wqb's zero-sentinel input (``qwz``)."""
-    return "qwz" in plan.plan.stage("att").clears
+    p = plan.plan
+    return p.has_stage("att") and "qwz" in p.stage("att").clears
 
 
 @gluon.constexpr_function
@@ -160,7 +162,8 @@ def _qw_row_words(plan):
 def _q_zs(plan):
     """Whether att polls the rotated query as zero-sentinel words (``qz``,
     zeroed by atc) rather than tagged pairs (``qp``)."""
-    return "qz" in plan.plan.stage("att").reads
+    p = plan.plan
+    return p.has_stage("att") and "qz" in p.stage("att").reads
 
 
 @gluon.constexpr_function

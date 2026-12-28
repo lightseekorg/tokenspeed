@@ -1204,21 +1204,24 @@ def qw_zs_row():
 def _qw_zs(plan):
     """Whether qn stores wqb's input as zero-sentinel words (``qwz``,
     zeroed by att) rather than tagged pairs (``qwp``)."""
-    return "qwz" in plan.plan.stage("qn").writes
+    p = plan.plan
+    return p.has_stage("qn") and "qwz" in p.stage("qn").writes
 
 
 @gluon.constexpr_function
 def _qkv_zs(plan):
     """Whether qkv stores its split partials as zero-sentinel words (qn's
     in ``qkqz``, kv's in ``qkkz``) rather than tagged pairs (``qkvp``)."""
-    return "qkqz" in plan.plan.stage("qkv").writes
+    p = plan.plan
+    return p.has_stage("qkv") and "qkqz" in p.stage("qkv").writes
 
 
 @gluon.constexpr_function
 def _q_zs(plan):
     """Whether wqb stores the rotated query as zero-sentinel words in
     ``qz`` (``layer.layer_plan``'s ATT_ZS knob)."""
-    return "qz" in plan.plan.stage("wqb").writes
+    p = plan.plan
+    return p.has_stage("wqb") and "qz" in p.stage("wqb").writes
 
 
 @gluon.jit

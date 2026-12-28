@@ -114,7 +114,8 @@ def zs_fixed(world: int) -> tuple[tuple[str, int], ...]:
 def _wow_zs(plan):
     """Whether woa stores its output as zero-sentinel words (``wowz``,
     zeroed by router) rather than tagged pairs (``wowp``)."""
-    return "wowz" in plan.plan.stage("woa").writes
+    p = plan.plan
+    return p.has_stage("woa") and "wowz" in p.stage("woa").writes
 
 
 def stages(
