@@ -39,7 +39,7 @@ import random
 import sys
 from collections.abc import Callable
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -416,10 +416,17 @@ class _Rounds:
 
 
 def _rounds(
-    root: str, *, late: bool | None, forward_cycles: int, shape: _Shape
+    root: str,
+    *,
+    late: bool | None,
+    forward_cycles: int,
+    shape: _Shape,
+    packed: bool = False,
 ) -> _Rounds:
     """A drafter of ``shape`` as the executor builds and binds it, on cost
-    data at ``root``; ``late`` times its policy's launches (None: as served)."""
+    data at ``root``; ``late`` times its policy's launches (None: as served).
+    ``packed``: whether the target's attention packs a batch's verify
+    (``TreeSpec``)."""
     nodes = shape.nodes
     states = RuntimeStates(
         req_pool_size=POOL,
@@ -457,13 +464,13 @@ def _rounds(
         vocab_size=VOCAB,
         harness=harness,
     )
-    drafter.bind_tree(
-        TreeSpec(
-            TreeSpecConfig(topk=shape.k, num_steps=shape.steps, num_nodes=nodes),
-            max_bs=MAX_BS,
-            device=drafter.device,
-        )
+    tree_spec = TreeSpec(
+        TreeSpecConfig(topk=shape.k, num_steps=shape.steps, num_nodes=nodes),
+        max_bs=MAX_BS,
+        device=drafter.device,
     )
+    tree_spec.packed_tree_verify_supported = packed
+    drafter.bind_tree(tree_spec)
     if late is not None:
         drafter.policy = _TimedPolicy(
             load_cost_data(os.path.join(root, "cost")),
@@ -480,6 +487,19 @@ def _rounds(
             late=late,
         )
     return _Rounds(drafter, buffers, states, nodes)
+
+
+class _Caps:
+    """Round verify caps (``RoundCaps``): ``cap`` every round (None:
+    uncapped); logs each round's arguments."""
+
+    def __init__(self, cap: int | None = None) -> None:
+        self.cap = cap
+        self.rounds: list[dict] = []
+
+    def round_cap(self, **round_args) -> int | None:
+        self.rounds.append(round_args)
+        return self.cap
 
 
 def _decode_batch(bs: int, width: int):
@@ -737,8 +757,9 @@ def test_one_request_verifies_at_the_narrowest_width_holding_its_tree(
     """One request's next forward verifies at the narrowest of 8, 16 and the
     full window holding the round's ``verify_num`` nodes, which its finalize
     (late here) mirrors to the host; the window rows past that width hold no
-    node. Batches verify the full window. With round stats on, the drafter
-    logs the verify widths per ``verify_num``."""
+    node. Batches verify the full window, or under round caps every request
+    at that width. With round stats on, the drafter logs the verify widths
+    per ``verify_num``."""
     # Trees of 6, 12 or 32 nodes; the steeper the bs=1 verify cost, the
     # smaller the trees.
     _write_cost_data(
@@ -748,7 +769,9 @@ def test_one_request_verifies_at_the_narrowest_width_holding_its_tree(
     )
     num_rounds = 12
     with envs.TOKENSPEED_EAGLE_HARNESS_ROUND_STATS.override(num_rounds + 1):
-        rounds = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE)
+        rounds = _rounds(
+            str(tmp_path), late=True, forward_cycles=0, shape=_TREE, packed=True
+        )
     if graphs:
         rounds.capture((MAX_BS,))
     drafter = rounds.drafter
@@ -785,6 +808,24 @@ def test_one_request_verifies_at_the_narrowest_width_holding_its_tree(
         rounds.decode_ctx(2), actual_bs=2, padded_bs=2
     )
     assert width == 2 * NODES
+    # Round caps (use_round_caps; uncapped here) narrow batches, taken
+    # before the decode graphs' capture.
+    if graphs:
+        with pytest.raises(RuntimeError, match="before the decode graphs"):
+            drafter.use_round_caps(_Caps())
+        return
+    assert drafter.use_round_caps(_Caps())
+    assert drafter.decode_graph_query_capacities(2) == (16, 32, 2 * NODES)
+    # The round's one request replays the two-request graph.
+    rows = drafter.prepare_decode_graph_token_layout(
+        rounds.decode_ctx(2), actual_bs=1, padded_bs=2
+    )
+    verify_num = int(drafter.policy.verify_num.item())
+    assert rows == 2 * next(w for w in (8, 16, NODES) if w >= verify_num)
+    # With expert load recording, the live request counts its own rows only.
+    mask = torch.zeros((rows,), dtype=torch.bool, device="cuda")
+    drafter.mark_packed_verify_rows(mask, bs=1)
+    assert mask[: rows // 2].all() and not mask[rows // 2 :].any()
 
 
 @needs_host_chain
@@ -1117,16 +1158,27 @@ def test_device_chained_policies_publish_no_verify_num(tmp_path, monkeypatch) ->
 
 @torch.inference_mode()
 def test_a_narrower_verify_marks_its_rows_live_for_expert_load(tmp_path) -> None:
-    """With expert load recording, a narrower verify's MoE rows all count,
-    as the full window's do for one request; batches verify the full window
-    and never mark packed rows."""
+    """With expert load recording, a narrower verify's MoE rows count per
+    request, as the full window's do: the live requests' leading ``width``
+    rows each, request-major; the padding requests' rows behind them not."""
     _write_cost_data(str(tmp_path))
     drafter = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE).drafter
-    mask = torch.zeros((NODES,), dtype=torch.bool, device="cuda")
+    mask = torch.zeros((4 * NODES,), dtype=torch.bool, device="cuda")
+    with pytest.raises(ValueError, match="do not hold"):
+        # No round laid out its verify width yet.
+        drafter.mark_packed_verify_rows(mask[:8], bs=1)
+    drafter._verify_query_width = 8
     drafter.mark_packed_verify_rows(mask[:8], bs=1)
     assert mask[:8].all() and not mask[8:].any()
-    with pytest.raises(ValueError, match="full window"):
-        drafter.mark_packed_verify_rows(mask[:16], bs=2)
+    # Three live requests in a four-request graph.
+    mask.fill_(True)
+    drafter.mark_packed_verify_rows(mask[:32], bs=3)
+    assert mask[:24].all() and not mask[24:32].any() and mask[32:].all()
+    drafter._verify_query_width = 16
+    drafter.mark_packed_verify_rows(mask[:64], bs=4)
+    assert mask[:64].all()
+    with pytest.raises(ValueError, match="do not hold"):
+        drafter.mark_packed_verify_rows(mask[:32], bs=3)
 
 
 def _target_logits_processor(
@@ -1174,18 +1226,21 @@ def _target_logits_processor(
         (1, False, True, (NODES,)),
     ],
 )
-def test_one_request_verifies_the_full_window_where_widths_cannot_narrow(
-    tmp_path, attn_dp_size, vocab_sharded, dp_sampling, capacities
+def test_requests_verify_the_full_window_where_widths_cannot_narrow(
+    tmp_path, caplog, attn_dp_size, vocab_sharded, dp_sampling, capacities
 ) -> None:
-    """One request keeps the full window under attention data parallelism
+    """Requests keep the full window under attention data parallelism
     (each rank would pick its width from its own round's ``verify_num``,
     while the globally padded graphs' collectives need one width on every
     rank) and for a target whose decode logits come as a vocabulary shard
-    or a DP sampling layout plan, which a narrower verify cannot pad."""
+    or a DP sampling layout plan, which a narrower verify cannot pad: the
+    drafter then refuses round caps, which narrow a batch elsewhere."""
     _write_cost_data(
         str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
     )
-    drafter = _rounds(str(tmp_path), late=True, forward_cycles=0, shape=_TREE).drafter
+    drafter = _rounds(
+        str(tmp_path), late=True, forward_cycles=0, shape=_TREE, packed=True
+    ).drafter
     drafter.draft_model_runner.mapping = Mapping(
         rank=0, world_size=attn_dp_size, attn_dp_size=attn_dp_size
     )
@@ -1196,6 +1251,11 @@ def test_one_request_verifies_the_full_window_where_widths_cannot_narrow(
     drafter.wire_target(target)
     assert drafter.decode_graph_query_capacities(1) == capacities
     assert drafter.decode_graph_query_capacities(2) == (2 * NODES,)
+    narrows = len(capacities) > 1
+    with caplog.at_level(logging.WARNING):
+        assert drafter.use_round_caps(_Caps()) == narrows
+    assert narrows or "verify the full window" in caplog.text
+    assert drafter.decode_graph_query_capacities(2) == tuple(2 * c for c in capacities)
 
 
 @torch.inference_mode()
@@ -1211,6 +1271,7 @@ def test_a_narrower_verify_pads_its_outputs_to_the_window() -> None:
             next_token_logits=logits, next_token_ids=ids, hidden_states=hidden
         ),
         NODES,
+        num_requests=1,
     )
     for row, full in (
         (logits, padded.next_token_logits),
@@ -1226,6 +1287,39 @@ def test_a_narrower_verify_pads_its_outputs_to_the_window() -> None:
                 full_vocab_topk=torch.zeros((8, 4), device="cuda"),
             ),
             NODES,
+            num_requests=1,
+        )
+
+
+@torch.inference_mode()
+def test_a_narrower_verify_of_a_batch_pads_each_requests_rows() -> None:
+    """Several requests' narrower verify outputs, request-major, each gain
+    zero rows up to their window."""
+    bs, width = 3, 8
+    logits = torch.randn((bs * width, VOCAB), device="cuda")
+    ids = torch.arange(bs * width, device="cuda")
+    hidden = torch.randn((bs * width, HIDDEN), device="cuda", dtype=torch.bfloat16)
+    padded = pad_verify_rows(
+        LogitsProcessorOutput(
+            next_token_logits=logits, next_token_ids=ids, hidden_states=hidden
+        ),
+        bs * NODES,
+        num_requests=bs,
+    )
+    for row, full in (
+        (logits, padded.next_token_logits),
+        (ids, padded.next_token_ids),
+        (hidden, padded.hidden_states),
+    ):
+        assert full.shape == (bs * NODES, *row.shape[1:]) and full.dtype == row.dtype
+        full = full.view(bs, NODES, *row.shape[1:])
+        assert torch.equal(full[:, :width], row.view(bs, width, *row.shape[1:]))
+        assert not full[:, width:].any()
+    with pytest.raises(ValueError, match="do not split"):
+        pad_verify_rows(
+            LogitsProcessorOutput(next_token_logits=logits),
+            bs * NODES + 1,
+            num_requests=bs,
         )
 
 
@@ -1260,16 +1354,17 @@ class _Target:
     """Stands in for the target forward as ``ModelExecutor`` runs it inside
     the drafter's ``target_forward_context``: each row's logits and hidden
     state a function of its input token alone, written (padded to the window
-    by ``target_forward_outputs``) to fixed buffers the test reads after a
-    replay. Logs the rows each captured width forwards."""
+    by ``target_forward_outputs``) to the leading rows of fixed buffers of
+    ``bs`` requests the test reads after a replay. Logs the rows each
+    captured width forwards."""
 
-    def __init__(self, rounds: _Rounds) -> None:
+    def __init__(self, rounds: _Rounds, bs: int = 1) -> None:
         generator = torch.Generator().manual_seed(0)
         self.drafter, self.buffers = rounds.drafter, rounds.buffers
         self.embed = torch.randn((VOCAB, HIDDEN), generator=generator).cuda()
         self.table = torch.randn((VOCAB, 128), generator=generator).cuda()
-        self.logits = torch.zeros((NODES, 128), device="cuda")
-        self.hidden = torch.zeros((NODES, HIDDEN), device="cuda")
+        self.logits = torch.zeros((bs * NODES, 128), device="cuda")
+        self.hidden = torch.zeros((bs * NODES, HIDDEN), device="cuda")
         self.forwarded: dict[int | None, int] = {}
 
     def __call__(self, *, bs: int, ctx: ForwardContext, sampling_info) -> tuple:
@@ -1282,8 +1377,9 @@ class _Target:
                 hidden_states=torch.tanh(self.embed[ids]),
             )
         output = self.drafter.target_forward_outputs(ctx, output)
-        self.logits.copy_(output.next_token_logits)
-        self.hidden.copy_(output.hidden_states)
+        window = output.next_token_logits.shape[0]
+        self.logits[:window].copy_(output.next_token_logits)
+        self.hidden[:window].copy_(output.hidden_states)
         tokens = output.next_token_logits.argmax(dim=-1).to(torch.int32)
         return (
             tokens,
@@ -1294,8 +1390,8 @@ class _Target:
         )
 
 
-def _runner(rounds: _Rounds, target: _Target) -> ForwardStepRunner:
-    """A real forward step runner of one-request decode graphs over
+def _runner(rounds: _Rounds, target: _Target, capture_bs: int = 1) -> ForwardStepRunner:
+    """A real forward step runner of ``capture_bs``-request decode graphs over
     ``rounds``' drafter, its target forward ``target``."""
     config = ModelExecutorConfig(
         max_req_pool_size=POOL,
@@ -1311,10 +1407,10 @@ def _runner(rounds: _Rounds, target: _Target) -> ForwardStepRunner:
         device="cuda",
         gpu_id=torch.cuda.current_device(),
         global_rank=0,
-        cudagraph_capture_sizes=[1],
+        cudagraph_capture_sizes=[capture_bs],
         disable_cuda_graph_padding=False,
         spec_topk=1,
-        max_cudagraph_capture_size=1,
+        max_cudagraph_capture_size=capture_bs,
         model_is_mrope=False,
         autotune_cache_key=None,
         prefill_only=False,
@@ -1420,6 +1516,282 @@ def test_a_narrow_decode_graph_forwards_the_full_graphs_rows_of_the_tree(
         assert torch.equal(tokens[:width], full_tokens[:width])
         assert not logits[width:].any() and not hidden[width:].any()
     assert widths == widths_taken
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_a_padded_batchs_narrow_decode_graph_forwards_each_requests_leading_rows(
+    tmp_path, monkeypatch
+) -> None:
+    """Under round caps three requests replay the decode graphs of four (one
+    padding request) at the narrowest width holding the settled round's
+    ``verify_num``: each live request's rows up to that width (gathered
+    request-major inside the graph) are the full graph's on the same inputs,
+    bit for bit, and every request's rows past it zero."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.06, tree_verify_widths=(0, 5, 11, 31)
+    )
+    rounds = _rounds(
+        str(tmp_path), late=True, forward_cycles=0, shape=_TREE, packed=True
+    )
+    drafter = rounds.drafter
+    assert drafter.use_round_caps(_Caps())
+    bs, graph_bs = 3, 4
+    target = _Target(rounds, graph_bs)
+    runner = _runner(rounds, target, capture_bs=graph_bs)
+    monkeypatch.setattr(runner, "_capture_barrier", lambda: None)
+    monkeypatch.setattr(forward_step_module, "global_graph_memory_pool", None)
+    for plan in runner._cuda_graph_capture_plans(graph_bs):
+        runner.graphs[plan.graph_key] = runner._capture_one(
+            plan, observer=nullcontext()
+        )
+    capacities = drafter.decode_graph_query_capacities(graph_bs)
+    assert set(runner.graphs) == {("default", graph_bs)} | {
+        (f"default:query{rows}", graph_bs) for rows in capacities[:-1]
+    }
+    rounds.ladder = (graph_bs,)
+    full = runner.graphs[("default", graph_bs)]
+
+    rng = random.Random(5)
+    empty = torch.zeros(0, dtype=torch.int32)
+    widths = set()
+    for _ in range(12):
+        rounds.draft(bs, rng)
+        rounds.finish_round(bs)
+        rounds.buffers.input_ids_buf[: graph_bs * NODES] = torch.tensor(
+            [rng.randrange(VOCAB) for _ in range(graph_bs * NODES)],
+            dtype=torch.int32,
+        )
+        tokens = runner(
+            bs,
+            rounds.decode_ctx(bs),
+            None,
+            extend_with_prefix=False,
+            extend_prefix_lens=empty,
+            extend_prefix_lens_cpu=empty,
+            extend_seq_lens=empty,
+            extend_seq_lens_cpu=empty,
+            extend_replay_lens_cpu=empty,
+            extend_prompt_lens_cpu=empty,
+            block_tables_cpu={},
+            settle=drafter.complete_round,
+            block_tables={},
+        )[0].clone()
+        assert runner.last_graph_bs == graph_bs
+        width = runner._decode_query_tokens // graph_bs
+        verify_num = int(drafter.policy.verify_num.item())
+        assert width * graph_bs == next(
+            rows for rows in capacities if rows >= graph_bs * verify_num
+        )
+        widths.add(width)
+        logits = target.logits.clone().unflatten(0, (-1, NODES))
+        hidden = target.hidden.clone().unflatten(0, (-1, NODES))
+        full.graph.replay()
+        full_tokens = full.outputs[0].view(-1, NODES)
+        full_logits = target.logits.unflatten(0, (-1, NODES))
+        full_hidden = target.hidden.unflatten(0, (-1, NODES))
+        assert torch.equal(logits[:bs, :width], full_logits[:bs, :width])
+        assert torch.equal(hidden[:bs, :width], full_hidden[:bs, :width])
+        assert torch.equal(tokens.view(bs, NODES)[:, :width], full_tokens[:bs, :width])
+        assert not logits[:, width:].any() and not hidden[:, width:].any()
+    assert min(widths) < NODES
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_a_narrower_verify_of_a_batch_forwards_each_requests_leading_rows(
+    tmp_path,
+) -> None:
+    """A batch's narrower verify graph forwards each request's leading window
+    rows: the target forward reads them request-major from the front of the
+    input buffers and the tree's mask words and parents, and all are
+    restored for the sampler and the commit."""
+    _write_cost_data(str(tmp_path))
+    rounds = _rounds(str(tmp_path), late=None, forward_cycles=0, shape=_TREE)
+    drafter, buffers = rounds.drafter, rounds.buffers
+    bs, width = 3, 8
+    tree = drafter.tree_spec
+    mask = torch.randint(
+        -(2**62), 2**62, (MAX_BS * NODES,), device=tree.mask_buf.device
+    )
+    parent = torch.randint(
+        -1, NODES, (MAX_BS, NODES), dtype=torch.int32, device=tree.parent_buf.device
+    )
+    tree.mask_buf.copy_(mask)
+    tree.parent_buf.copy_(parent)
+    full = bs * NODES
+    device = buffers.input_ids_buf.device
+    ids = torch.randint(0, VOCAB, (full,), dtype=torch.int32, device=device)
+    positions = torch.randint(0, 1000, (full,), device=device)
+    buffers.input_ids_buf[:full].copy_(ids)
+    buffers.positions_buf[:full].copy_(positions)
+    buffers.mrope_positions_buf[:, :full].copy_(positions.expand(3, -1) + 7)
+    restored = (
+        buffers.input_ids_buf,
+        buffers.positions_buf,
+        buffers.mrope_positions_buf,
+        tree.mask_buf,
+        tree.parent_buf,
+    )
+    before = [t.clone() for t in restored]
+
+    def leading(t: torch.Tensor) -> torch.Tensor:
+        return t.view(*t.shape[:-1], bs, NODES)[..., :width].flatten(-2)
+
+    ctx = rounds.decode_ctx(bs)
+    drafter.set_decode_graph_query_extent(bs * width)
+    try:
+        with drafter.target_forward_context(ctx):
+            rows = bs * width
+            assert ctx.input_num_tokens == rows
+            assert torch.equal(buffers.input_ids_buf[:rows], leading(ids))
+            assert torch.equal(buffers.positions_buf[:rows], leading(positions))
+            assert torch.equal(
+                buffers.mrope_positions_buf[:, :rows],
+                leading(positions.expand(3, -1) + 7),
+            )
+            assert torch.equal(tree.mask_buf[:rows], leading(mask[:full]))
+            assert torch.equal(
+                tree.parent_buf.view(-1)[:rows], leading(parent.view(-1)[:full])
+            )
+        assert ctx.input_num_tokens == full
+        for buffer, saved in zip(restored, before):
+            assert torch.equal(buffer, saved)
+    finally:
+        drafter.set_decode_graph_query_extent(None)
+
+
+@needs_host_chain
+@pytest.mark.parametrize(
+    "missing, message",
+    [
+        ("packed", "does not pack a batch's verify"),
+        ("verify_cap", "do not read a verify cap"),
+    ],
+)
+@torch.inference_mode()
+def test_round_caps_need_a_target_packing_a_batchs_verify(
+    tmp_path, caplog, monkeypatch, missing: str, message: str
+) -> None:
+    """Where the target's attention does not pack a batch's verify (any
+    backend that does not declare ``packed_tree_verify_supported``), or the
+    policy kernels do not read a verify cap, the drafter refuses round caps
+    with a warning and runs as without them."""
+    _write_cost_data(str(tmp_path))
+    if missing == "verify_cap":
+        monkeypatch.setattr(
+            device_policy_module,
+            "eagle_harness_policy_verify_cap_supported",
+            lambda: False,
+        )
+    drafter = _rounds(
+        str(tmp_path),
+        late=None,
+        forward_cycles=0,
+        shape=_TREE,
+        packed=missing != "packed",
+    ).drafter
+    with caplog.at_level(logging.WARNING):
+        assert not drafter.use_round_caps(_Caps())
+    assert message in caplog.text
+    assert not drafter.reads_mean_context_len
+    assert drafter.decode_graph_query_capacities(1) == (8, 16, NODES)
+    assert drafter.decode_graph_query_capacities(2) == (2 * NODES,)
+
+
+@needs_host_chain
+@torch.inference_mode()
+def test_round_caps_bound_each_rounds_trees(tmp_path) -> None:
+    """Under round caps each tree round asks for its cap with its live
+    requests at the input buffers' mean cached length and the padded batch
+    it replays: its trees hold at most the cap's nodes, and its batch's next
+    forward verifies at the narrowest width per request holding them."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
+    )
+    rounds = _rounds(
+        str(tmp_path), late=None, forward_cycles=0, shape=_TREE, packed=True
+    )
+    drafter = rounds.drafter
+    caps = _Caps()
+    assert drafter.use_round_caps(caps) and drafter.reads_mean_context_len
+    assert rounds.buffers.reads_mean_context_len
+    rounds.capture((2,))
+    rng = random.Random(7)
+    for i, cap in enumerate((16, 8, NODES, 5, 16)):
+        caps.cap = cap
+        rounds.buffers.mean_context_len = 100 * (i + 1)
+        slots = rounds.draft(2, rng)
+        rounds.finish_round(2)
+        drafter.complete_round()
+        assert caps.rounds[-1] == dict(
+            bs=2, batch=2, ctx_len=100 * (i + 1), graph_bs=2, num_extends=0
+        )
+        rows = drafter.prepare_decode_graph_token_layout(
+            rounds.decode_ctx(2), actual_bs=2, padded_bs=2
+        )
+        verify_num = int(drafter.policy.verify_num.item())
+        assert verify_num <= cap
+        assert rows == 2 * next(w for w in (8, 16, NODES) if w >= verify_num)
+        parents = rounds.verify_tree(slots)[:, NODES:]
+        assert (parents[:, cap:] == -1).all()
+    assert len(caps.rounds) == 5
+
+
+@needs_host_chain
+@torch.inference_mode()
+@pytest.mark.parametrize("capped", [False, True])
+def test_a_prefill_round_under_round_caps_joins_the_decode_batch(
+    tmp_path, capped
+) -> None:
+    """Under round caps a prefill-only round's requests join the decode batch
+    whose trees an earlier round drafted: its cap is asked for the joined
+    batch, and the batch's next verify holds every round's trees. Without caps the
+    mirror holds the prefill round's tree alone, so the batch verifies the
+    full window."""
+    _write_cost_data(
+        str(tmp_path), verify_slope=0.02, tree_verify_widths=(0, 5, 11, 31)
+    )
+    rounds = _rounds(
+        str(tmp_path), late=None, forward_cycles=0, shape=_TREE, packed=True
+    )
+    drafter = rounds.drafter
+    caps = _Caps()
+    if capped:
+        assert drafter.use_round_caps(caps)
+    capacities = drafter.decode_graph_query_capacities(4)
+    rng = random.Random(11)
+    for decode_cap, prefill_cap in ((16, 8), (8, 16), (NODES, 8)):
+        slots = rng.sample(range(POOL), 3)
+        caps.cap = decode_cap
+        rounds.buffers.mean_context_len = 900
+        rounds.draft(2, rng, slots[:2])
+        rounds.finish_round(2)
+        drafter.complete_round()
+        decode_num = drafter._wait_verify_num()
+        # A prefill-only forward runs eagerly (no graph), as served.
+        caps.cap = prefill_cap
+        rounds.buffers.mean_context_len = 300
+        rounds.draft(1, rng, slots[2:])
+        drafter.prepare_round_sampling([SamplingParams(temperature=0.0)])
+        drafter.finish_round(replace(rounds.decode_ctx(1), num_extends=1), None)
+        drafter.complete_round()
+        prefill_num = drafter._wait_verify_num()
+        rounds.buffers.req_pool_indices_host = tuple(slots)
+        rows = drafter.prepare_decode_graph_token_layout(
+            rounds.decode_ctx(3), actual_bs=3, padded_bs=4
+        )
+        if not capped:
+            assert capacities == (rows,) == (4 * NODES,)
+            continue
+        assert caps.rounds[-1] == dict(
+            bs=1, batch=3, ctx_len=300, graph_bs=None, num_extends=1
+        )
+        assert decode_num <= decode_cap and prefill_num <= prefill_cap
+        verify_num = max(decode_num, prefill_num)
+        assert rows == next(c for c in capacities if c >= 4 * verify_num)
+        parents = rounds.verify_tree(slots)[:, NODES:]
+        assert (parents[:, rows // 4 :] == -1).all()
 
 
 # The confidence rule below 3 requests, then widths 5, 2 (depth 1 still runs) and the full 16.
