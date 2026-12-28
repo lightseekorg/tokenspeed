@@ -550,6 +550,40 @@ def test_largem_rows_past_two_to_the_31_elements_land_in_place() -> None:
     del storage
 
 
+def test_largem_weight_rows_past_two_to_the_31_elements_load_in_place() -> None:
+    # Weight rows 4M elements apart, as in a padded weight: the fourth
+    # 256-column tile starts past 2**31 elements (6.1 GB in), while offsets
+    # within a tile stay under 2**31 bytes. Only the rows the GEMM reads are
+    # written.
+    m, n, k, stride = 512, 800, 512, 4_000_000
+    assert 768 * stride >= 2**31 and 255 * stride * 2 < 2**31
+    torch.manual_seed(0)
+    a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    near_b = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    storage = torch.empty(((n - 1) * stride + k,), device="cuda", dtype=torch.bfloat16)
+    far_b = storage.as_strided((n, k), (stride, 1))
+    far_b.copy_(near_b)
+    near_c = launch_gluon_mm_a16w16_prefill_gfx950(a, near_b, torch.bfloat16)
+
+    far_c = launch_gluon_mm_a16w16_prefill_gfx950(a, far_b, torch.bfloat16)
+    assert torch.equal(far_c, near_c)
+    # The wait-rows GEMM over rows already in place: every counter is at its
+    # target.
+    ready = torch.zeros((8,), device="cuda", dtype=torch.int32)
+    far_c = launch_gluon_mm_a16w16_prefill_wait_rows_gfx950(
+        a,
+        far_b,
+        torch.empty_like(near_c),
+        ready,
+        num_sources=8,
+        first_source=0,
+        ready_target=0,
+        num_programs=64,
+    )
+    assert torch.equal(far_c, near_c)
+    del storage
+
+
 def test_prefill_routes_k3_shapes_with_busy_cus() -> None:
     # qkvfab spans 25 workgroups across N. 4096 tokens launch 400 workgroups,
     # busying 78% of 256 CUs over two rounds; 3072 tokens launch 300, which

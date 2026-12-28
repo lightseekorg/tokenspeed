@@ -314,10 +314,12 @@ def largem_mfma_lds_tile(
     offs_bn = gl.arange(0, BLOCK_N // 2, gl.SliceLayout(0, gLoadLayoutB))
     offs_bk = gl.arange(0, BLOCK_K, gl.SliceLayout(1, gLoadLayoutB))
 
-    # The tile's first row offset grows with the token count: widen it before
-    # the stride so it cannot wrap. Rows within the tile stay int32 offsets.
+    # The tile's first row offset grows with the token count, and its first
+    # weight row's with the weight's row stride, which a padded or sliced
+    # weight can make arbitrary: widen both before the stride so they cannot
+    # wrap. Rows within the tile stay int32 offsets.
     a_base = a_ptr + row_base.to(gl.int64) * stride_am
-    b_base = b_ptr + col_base * stride_bn
+    b_base = b_ptr + col_base.to(gl.int64) * stride_bn
 
     rows_top = gl.minimum(offs_am, last_row)
     rows_bot = gl.minimum(offs_am + BLOCK_M // 2, last_row)
