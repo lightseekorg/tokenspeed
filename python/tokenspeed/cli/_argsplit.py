@@ -48,8 +48,8 @@ from __future__ import annotations
 
 import argparse
 import functools
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Iterable
 
 _ORCH_FLAGS = {
     "--engine-startup-timeout",
