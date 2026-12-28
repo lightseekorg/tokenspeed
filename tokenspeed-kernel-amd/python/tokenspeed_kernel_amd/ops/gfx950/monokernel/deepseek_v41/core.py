@@ -1171,10 +1171,8 @@ def atc_stage(mb, task, ops, STAGE: gl.constexpr):
         other=0.0,
         cache=".cv",
     )
-    frame = gl.maximum(gl.max(smax, axis=0), sink)
-    frame = gl.where(frame > -float("inf"), frame, 0.0)
-    weight = gl.exp(smax - frame[None, :])
-    total = gl.exp(sink - frame) + gl.sum(ssum * weight, axis=0)
+    # The tiles' P V issue with their statistics, before the weights' reductions
+    # (their barriers would hold the loads back a round trip).
     dims3 = db * DIM_B + gl.arange(
         0, DIM_B, gl.SliceLayout(0, gl.SliceLayout(1, layout))
     )
@@ -1186,7 +1184,7 @@ def atc_stage(mb, task, ops, STAGE: gl.constexpr):
             mask=smask[:, :, None] & (dims3 < HEAD_DIM)[None, None, :],
             other=0.0,
             cache=".cv",
-        ).to(gl.float32)
+        )
     else:
         values = cdna4.buffer_load(
             words.to(gl.pointer_type(gl.float32), bitcast=True),
@@ -1196,7 +1194,11 @@ def atc_stage(mb, task, ops, STAGE: gl.constexpr):
             other=0.0,
             cache=".cv",
         )
-    merged = gl.sum(values * weight[:, :, None], axis=0)
+    frame = gl.maximum(gl.max(smax, axis=0), sink)
+    frame = gl.where(frame > -float("inf"), frame, 0.0)
+    weight = gl.exp(smax - frame[None, :])
+    total = gl.exp(sink - frame) + gl.sum(ssum * weight, axis=0)
+    merged = gl.sum(values.to(gl.float32) * weight[:, :, None], axis=0)
     scale = gl.convert_layout(
         gl.where(total > 0.0, 1.0 / total, 0.0), gl.SliceLayout(1, out_layout)
     )
