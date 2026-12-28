@@ -62,6 +62,7 @@ Each attention break reads its row plan from the live context.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -75,9 +76,11 @@ from weakref import WeakKeyDictionary, WeakValueDictionary
 import torch
 import torch.nn.functional as F
 from tokenspeed_kernel.ops.attention.dsv41 import (
+    DeferredCandidateExtraction,
     IndexKeyInput,
     IndexQueryInput,
     allocate_fp8_output,
+    defer_candidate_extraction,
     has_canonical_fused_prefill,
     index_query_rope_weights,
     prepare_fused_decode_weights,
@@ -1928,6 +1931,10 @@ class DeepseekV41Attention(nn.Module):
         self._fused_output_plan: KernelPlan | None = None
         self._fused_q_fp8_plan: KernelPlan | None = None
         self._fused_joint_q_fp8_plan: KernelPlan | None = None
+        # Per-forward decode event sink populated by DeepseekV41Model.forward
+        # on the candidate-source layer so block extraction can finish
+        # asynchronously on aux_stream after releasing main for core attention.
+        self._deferred_candidate_events: list[torch.cuda.Event] | None = None
 
     def prepare_joint_query(self):
         """Main and index Q consume the same normalized latent on unpartitioned rows."""
@@ -3188,8 +3195,6 @@ class DeepseekV41Attention(nn.Module):
                 "page-planar SWA MXFP8 and compressed NVFP4 KV"
             )
         fused_output = fused_decode or canonical_attention
-        qkv = self._project_qkv(hidden_states, hidden_fp8)
-        qr, swa = qkv.split((self.q_norm.weight.numel(), self.head_dim), dim=-1)
         index_q, index_weights, index_group, prepared = None, None, None, None
         needs_scores = False
         partition = None
@@ -3222,101 +3227,6 @@ class DeepseekV41Attention(nn.Module):
             and self.stream_fork.aux_stream is not None
             and self.stream_fork.aux_stream.device == hidden_states.device
         )
-        need_normalized = (
-            (rows.keep_rows is not None)
-            or (partition is not None and scale_layout != "canonical")
-            or (self.joint_q_weight is not None and needs_scores and partition is None)
-            or (
-                self.indexer is not None
-                and needs_scores
-                and not isinstance(
-                    self.indexer.wq_b.quant_method, _ReferenceFp8LinearMethod
-                )
-            )
-        )
-        if (
-            qr.shape[0] > 0
-            and qr.dtype == torch.bfloat16
-            and (
-                canonical_attention
-                or (
-                    qr.is_cuda
-                    and (
-                        current_platform().is_nvidia
-                        or current_platform().is_cdna4
-                        or current_platform().is_cdna5
-                    )
-                )
-            )
-            and isinstance(self.wq_b.quant_method, _ReferenceFp8LinearMethod)
-        ):
-            # Write the scales in a layout every projection sharing them reads
-            # as given. Narrowing forces canonical: only it selects by row.
-            q_norm_result = None
-            # CDNA5 keeps query RoPE inside the stream fork.
-            rotates_decode_query = fused_decode or (
-                not canonical_attention and current_platform().is_cdna4
-            )
-            if (
-                mode.is_decode()
-                and rotates_decode_query
-                # With the indexer on the auxiliary stream, keep the SWA
-                # write after the Q projection so the two can overlap.
-                and not (fused_decode and can_overlap_index)
-                and rows.keep_rows is None
-                and query_gather is None
-            ):
-                self.rotary_emb._prepare_cache(swa.device)
-                q_norm_result = backend.write_decode_swa_with_q_norm(
-                    self.layer_id,
-                    swa,
-                    qr,
-                    self.q_norm.weight,
-                    self.q_norm.variance_epsilon,
-                    scale_layout,
-                    need_normalized,
-                    positions,
-                    requests,
-                    mode,
-                    swa_rope_cache=self.rotary_emb.cos_sin_cache,
-                    swa_norm_weight=self.kv_norm.weight,
-                    swa_norm_eps=self.kv_norm.variance_epsilon,
-                )
-            swa_written_with_q_norm = q_norm_result is not None
-            # FlashMLA already rotates Q in fused decode. Only the other
-            # path needs a separate query RoPE table in forward_v41.
-            decode_query_rope = swa_written_with_q_norm and not fused_decode
-            if swa_written_with_q_norm:
-                qr, q_input, q_scale = q_norm_result
-            else:
-                qr, q_input, q_scale = rmsnorm_quantize_fp8_group32(
-                    qr,
-                    self.q_norm.weight,
-                    self.q_norm.variance_epsilon,
-                    scale_layout=scale_layout,
-                    return_normalized=need_normalized,
-                    override=None,
-                    solution=None if canonical_attention else "triton",
-                    plan=self._q_norm_quant_plan,
-                )
-        else:
-            swa_written_with_q_norm = False
-            decode_query_rope = False
-            qr = q_input = _attention_norm(qr, self.q_norm) if qr.shape[0] else qr
-            q_scale = None
-        index_q_input, index_q_scale = qr, None
-        if (
-            q_scale is not None
-            and self.indexer is not None
-            and isinstance(self.indexer.wq_b.quant_method, _ReferenceFp8LinearMethod)
-        ):
-            # Both reference methods read the layout _q_scale_layout agreed on
-            # with this projection, so they share one quantization of Q.
-            index_q_input, index_q_scale = q_input, q_scale
-        if hidden_states.is_cuda:
-            # Lazy shared constants are produced before the fork event, so both
-            # branches observe them even on the first eager decode after loading.
-            self.rotary_emb._prepare_cache(hidden_states.device)
         prefill_overlap = (
             mode.is_extend()
             and not mode.is_mixed()
@@ -3328,392 +3238,580 @@ class DeepseekV41Attention(nn.Module):
             and partition is None
         )
         overlap = (mode.is_decode() or prefill_overlap) and can_overlap_index
+        # Unfused indexer head-weight projections (sparse Reindex layers) read
+        # hidden_states directly and can overlap with wq_a_wkv + q_norm on
+        # aux_stream before the main index branch waits on q_norm.
+        early_weights_overlap = (
+            overlap
+            and self.indexer is not None
+            and self.joint_compressor_weight is None
+            and self.fused_wkv_weights_proj is None
+            and needs_scores
+            and partition is None
+            and rows.keep_rows is None
+            and hidden_states.shape[0] > 0
+        )
         consumer = torch.cuda.current_stream() if overlap else None
-        if overlap:
-            for tensor in (hidden_states, qr, positions, requests):
-                if tensor is not None:
-                    tensor.record_stream(self.stream_fork.aux_stream)
-            if index_q_scale is not None:
-                for tensor in (index_q_input, index_q_scale):
-                    tensor.record_stream(self.stream_fork.aux_stream)
-        joint_main_q = None
-        with self.stream_fork.scope(enable=overlap, overlap=True) as fork:
-            # Submit the longer compressor/index branch first. Serial eager and
-            # captured decode execute these identical operations and dependency joins.
-            with fork.branch():
-                compressor_projection = joint_index_weights = None
-                if (
-                    self.joint_compressor_weight is not None
+        early_index_weights: torch.Tensor | None = None
+        deferred_candidates: DeferredCandidateExtraction | None = None
+        with (
+            self.stream_fork.scope(enable=overlap, overlap=True)
+            if early_weights_overlap
+            else contextlib.nullcontext()
+        ) as early_fork:
+            if early_weights_overlap:
+                assert early_fork is not None
+                hidden_states.record_stream(self.stream_fork.aux_stream)
+                with early_fork.branch():
+                    early_index_weights, _ = self.indexer.weights_proj(
+                        hidden_states, block_scale=None, output_dtype=None
+                    )
+            qkv = self._project_qkv(hidden_states, hidden_fp8)
+            qr, swa = qkv.split((self.q_norm.weight.numel(), self.head_dim), dim=-1)
+            need_normalized = (
+                (rows.keep_rows is not None)
+                or (partition is not None and scale_layout != "canonical")
+                or (
+                    self.joint_q_weight is not None
                     and needs_scores
                     and partition is None
-                    and rows.keep_rows is None
-                    and rows.query_shard is None
-                    and rows.source_shard is None
-                    and source_gather is None
-                    and hidden_states.shape[0] > 0
-                ):
-                    compressor_projection, joint_index_weights = (
-                        self._project_joint_compressor(hidden_states)
-                    )
-                fuse_wkv = (
-                    self.fused_wkv_weights_proj is not None
-                    and compressor_projection is None
+                )
+                or (
+                    self.indexer is not None
                     and needs_scores
-                    and partition is None
-                    and rows.keep_rows is None
-                    and rows.source_shard is None
-                    and hidden_states.shape[0] > 0
-                )
-                precomputed_latent, precomputed_weights = (
-                    self._project_ratio1_wkv_and_weights(hidden_states)
-                    if fuse_wkv
-                    else (None, None)
-                )
-                self._write_global_kv(
-                    hidden_states,
-                    source_positions,
-                    source_requests,
-                    backend,
-                    mode,
-                    key_rows=source_gather,
-                    precomputed_latent=precomputed_latent,
-                    projected=compressor_projection,
-                )
-                if rows.keep_rows is not None:
-                    # Preserve the projection batch: narrowing before QKV can
-                    # change quantized GEMM arithmetic for the retained rows.
-                    # Norm and group-32 quantization are row-local, so their
-                    # selected rows equal an unnarrowed batch's bit for bit.
-                    keep = rows.keep_rows
-                    shared = index_q_input is q_input
-                    hidden_states, qr, swa = (
-                        t.index_select(0, keep) for t in (hidden_states, qr, swa)
+                    and not isinstance(
+                        self.indexer.wq_b.quant_method, _ReferenceFp8LinearMethod
                     )
-                    if q_scale is not None:
-                        # These are E4M3 codes. Gather the bytes so the same
-                        # operation also works on devices without FP8 index_select.
-                        q_input = (
-                            q_input.view(torch.uint8)
-                            .index_select(0, keep)
-                            .view(q_input.dtype)
-                        )
-                        q_scale = q_scale.index_select(0, keep)
-                    else:
-                        q_input = qr
-                    if shared:
-                        index_q_input, index_q_scale = q_input, q_scale
-                    else:
-                        index_q_input, index_q_scale = qr, None
-                    query_slice = (
-                        rows.query_shard.local_row_ids
-                        if rows.query_shard is not None
-                        else slice(None)
-                    )
-                    positions, requests = (
-                        (
-                            rows.query.positions[query_slice],
-                            rows.query.request_indices[query_slice],
-                        )
-                        if rows.query_shard is not None
-                        else (rows.query.positions, rows.query.request_indices)
-                    )
-                if self.indexer is not None:
-                    if rows.keep_rows is not None:
-                        needs_scores = backend.indexer_needs_scores(
-                            self.layer_id,
-                            positions,
-                            requests,
-                            mode,
-                        )
-                        partition = (
-                            backend.plan_indexer_queries(
-                                self.layer_id, positions, requests, mode, index_group
-                            )
-                            if needs_scores
-                            and rows.query_shard is None
-                            and hidden_states.is_cuda
-                            and mode.is_extend()
-                            and not mode.is_mixed()
-                            else None
-                        )
-                    if needs_scores:
-                        index_x, index_input, index_scale, index_positions = (
-                            hidden_states,
-                            index_q_input,
-                            index_q_scale,
-                            positions,
-                        )
-                        if partition is not None:
-                            if index_scale is not None and (
-                                index_scale.ndim == 1
-                                or index_scale.dtype == torch.int32
-                            ):
-                                # F8_128x4 scales and DeepGEMM's packed words do
-                                # not slice by row: a sliced copy loses the
-                                # row stride padded to four that TMA needs. The
-                                # projection quantizes the local BF16 rows into
-                                # the same codes and scales.
-                                index_input, index_scale = qr, None
-                            # Only indexer projections consume the local query rows.
-                            index_x, index_input, index_positions = (
-                                t[partition.local_slice].contiguous()
-                                for t in (hidden_states, index_input, positions)
-                            )
-                            if index_scale is not None:
-                                index_scale = index_scale[
-                                    partition.local_slice
-                                ].contiguous()
-                        if (
-                            index_x.shape[0]
-                            and self.joint_q_weight is not None
-                            and partition is None
-                        ):
-                            # Both consumers now see exactly the retained query rows.
-                            joint_main_q, index_projection = self._project_joint_query(
-                                q_input, q_scale
-                            )
-                            weights = joint_index_weights
-                            if weights is None:
-                                weights, _ = self.indexer.weights_proj(
-                                    index_x, block_scale=None, output_dtype=None
-                                )
-                            rope_table = None
-                            if (
-                                index_projection.device.type == "npu"
-                                and current_platform().is_ascend_950
-                                and (mode.is_extend() or mode.is_decode())
-                                and index_projection.dtype
-                                == weights.dtype
-                                == torch.bfloat16
-                                and backend.index_format == "index"
-                                and self.rotary_emb.dim == 64
-                            ):
-                                rope_table = self.rotary_emb.prepare_prefill_table(
-                                    index_projection.device
-                                )
-                            index_q, index_weights = (
-                                self.indexer.query_from_projections(
-                                    index_projection,
-                                    weights,
-                                    index_positions,
-                                    self.rotary_emb,
-                                    mode.is_decode(),
-                                    **(
-                                        {"prefill_cos_sin": rope_table}
-                                        if rope_table is not None
-                                        else {}
-                                    ),
-                                )
-                            )
-                        elif (
-                            index_x.shape[0]
-                            and mode.is_decode()
-                            and fused_decode
-                            and self.fused_joint_q_weight is not None
-                            and partition is None
-                            and q_scale is not None
-                            and q_scale.dtype == torch.int32
-                        ):
-                            joint_out = fp8_projection(
-                                q_input,
-                                q_scale,
-                                self.fused_joint_q_weight,
-                                self.fused_joint_q_scales,
-                                None,
-                                plan=self._fused_joint_q_fp8_plan,
-                            )
-                            joint_main_q, index_projection = joint_out.split(
-                                (
-                                    self.fused_q_weight.shape[0],
-                                    self.indexer.wq_b.weight.shape[0],
-                                ),
-                                dim=-1,
-                            )
-                            if overlap:
-                                joint_main_q.record_stream(consumer)
-                                fork.record_checkpoint()
-                            weights = (
-                                joint_index_weights
-                                if joint_index_weights is not None
-                                else precomputed_weights
-                            )
-                            if weights is None:
-                                weights, _ = self.indexer.weights_proj(
-                                    index_x, block_scale=None, output_dtype=None
-                                )
-                            index_q, index_weights = (
-                                self.indexer.query_from_projections(
-                                    index_projection,
-                                    weights,
-                                    index_positions,
-                                    self.rotary_emb,
-                                    mode.is_decode(),
-                                )
-                            )
-                        elif index_x.shape[0]:
-                            index_q, index_weights = self.indexer(
-                                index_x,
-                                index_input,
-                                index_scale,
-                                index_positions,
-                                self.rotary_emb,
-                                precomputed_weights=(
-                                    joint_index_weights
-                                    if joint_index_weights is not None
-                                    else precomputed_weights
-                                ),
-                                defer_rope=mode.is_decode(),
-                            )
-                        else:
-                            index_q = index_x.new_empty(
-                                (0, self.indexer.n_local_heads, self.indexer.head_dim)
-                            )
-                            index_weights = index_x.new_empty(
-                                (0, self.indexer.n_local_heads)
-                            )
-                    if mode.is_decode() or partition is not None:
-                        prepared = backend.prepare_global_selection(
-                            self.layer_id,
-                            index_q,
-                            index_weights,
-                            positions,
-                            requests,
-                            mode,
-                            index_group,
-                            projected_partition=partition,
-                        )
-                        index_q = index_weights = None
-            out_dtype = self.q_norm.weight.dtype if qr is None else qr.dtype
-            if joint_main_q is not None:
-                if overlap:
-                    fork.join_checkpoint()
-                q = joint_main_q
-            elif q_input.shape[0]:
-                if fused_decode:
-                    q = self._project_fused_q(q_input, q_scale, out_dtype)
-                else:
-                    q, _ = self.wq_b(
-                        q_input,
-                        block_scale=q_scale,
-                        output_dtype=out_dtype if q_scale is not None else None,
-                    )
-            else:
-                q = q_input.new_empty(
-                    (0, self.n_local_heads * self.head_dim), dtype=out_dtype
                 )
-            q = q.unflatten(-1, (self.n_local_heads, self.head_dim))
-            # Where the attention rotates its output back, pure prefill (and
-            # decode that wrote its SWA rows with the q latent's norm) also
-            # hands it the query unrotated: the kernel rotates both.
-            defer_query_rope = decode_query_rope or (
-                not fused_output
-                and mode.is_extend()
-                and not mode.is_mixed()
-                and query_gather is None
-                and self._out_rope_cache(q) is not None
             )
-            swa_rope_cache = None
-            swa_norm_weight = None
-            if swa.is_cuda and self.head_dim == 512 and self.rotary_emb.dim == 64:
-                self.rotary_emb._prepare_cache(swa.device)
-                swa_rope_cache = self.rotary_emb.cos_sin_cache
-                if (
-                    current_platform().is_blackwell
-                    or current_platform().is_cdna4
-                    or current_platform().is_cdna5
-                ):
-                    swa_norm_weight = self.kv_norm.weight
-                else:
-                    swa = _attention_norm(swa, self.kv_norm) if swa.shape[0] else swa
-            elif canonical_attention:
-                swa_rope_cache = self.rotary_emb.prepare_prefill_table(swa.device)
-                swa_norm_weight = self.kv_norm.weight
-            elif swa.shape[0]:
-                swa = _attention_norm(swa, self.kv_norm)
-                swa = self.rotary_emb.apply_owned(swa, positions, False)
-            grouped_decode = None
             if (
-                mode.is_decode()
-                and not defer_query_rope
-                and self.wo_a_fp8
-                and not fused_output
-                and query_gather is None
-                and isinstance(backend, DeepseekV41AttentionBackend)
-            ):
-                grouped_decode = backend.plan_grouped_decode(
-                    self.layer_id,
-                    q,
-                    self.n_local_groups,
-                    self.rotary_emb.inverse_cos_sin_cache,
+                qr.shape[0] > 0
+                and qr.dtype == torch.bfloat16
+                and (
+                    canonical_attention
+                    or (
+                        qr.is_cuda
+                        and (
+                            current_platform().is_nvidia
+                            or current_platform().is_cdna4
+                            or current_platform().is_cdna5
+                        )
+                    )
                 )
-            swa_written = swa_written_with_q_norm
-            if (
-                not swa_written
-                and not fused_decode
-                and q.is_cuda
-                and mode.is_decode()
-                and self.head_dim == 512
-                and self.n_local_heads != self.n_kernel_heads
-                and backend.pads_decode_query_heads
+                and isinstance(self.wq_b.quant_method, _ReferenceFp8LinearMethod)
             ):
-                padded = None
-                # The query's RoPE and this step's SWA rows in one launch, on
-                # a backend that offers it.
-                write_with_query = getattr(backend, "write_decode_swa_with_query", None)
+                # Write the scales in a layout every projection sharing them
+                # reads as given. Narrowing forces canonical: only it selects
+                # by row.
+                q_norm_result = None
+                # CDNA5 keeps query RoPE inside the stream fork.
+                rotates_decode_query = fused_decode or (
+                    not canonical_attention and current_platform().is_cdna4
+                )
                 if (
-                    write_with_query is not None
-                    and swa_norm_weight is not None
+                    mode.is_decode()
+                    and rotates_decode_query
+                    # With the indexer on the auxiliary stream, keep the SWA
+                    # write after the Q projection so the two can overlap.
+                    and not (fused_decode and can_overlap_index)
                     and rows.keep_rows is None
                     and query_gather is None
                 ):
-                    padded = write_with_query(
+                    self.rotary_emb._prepare_cache(swa.device)
+                    q_norm_result = backend.write_decode_swa_with_q_norm(
                         self.layer_id,
                         swa,
+                        qr,
+                        self.q_norm.weight,
+                        self.q_norm.variance_epsilon,
+                        scale_layout,
+                        need_normalized,
+                        positions,
+                        requests,
+                        mode,
+                        swa_rope_cache=self.rotary_emb.cos_sin_cache,
+                        swa_norm_weight=self.kv_norm.weight,
+                        swa_norm_eps=self.kv_norm.variance_epsilon,
+                    )
+                swa_written_with_q_norm = q_norm_result is not None
+                # FlashMLA already rotates Q in fused decode. Only the other
+                # path needs a separate query RoPE table in forward_v41.
+                decode_query_rope = swa_written_with_q_norm and not fused_decode
+                if swa_written_with_q_norm:
+                    qr, q_input, q_scale = q_norm_result
+                else:
+                    qr, q_input, q_scale = rmsnorm_quantize_fp8_group32(
+                        qr,
+                        self.q_norm.weight,
+                        self.q_norm.variance_epsilon,
+                        scale_layout=scale_layout,
+                        return_normalized=need_normalized,
+                        override=None,
+                        solution=None if canonical_attention else "triton",
+                        plan=self._q_norm_quant_plan,
+                    )
+            else:
+                swa_written_with_q_norm = False
+                decode_query_rope = False
+                qr = q_input = _attention_norm(qr, self.q_norm) if qr.shape[0] else qr
+                q_scale = None
+            index_q_input, index_q_scale = qr, None
+            if (
+                q_scale is not None
+                and self.indexer is not None
+                and isinstance(
+                    self.indexer.wq_b.quant_method, _ReferenceFp8LinearMethod
+                )
+            ):
+                # Both reference methods read the layout _q_scale_layout agreed
+                # on with this projection, so they share one quantization of Q.
+                index_q_input, index_q_scale = q_input, q_scale
+            if hidden_states.is_cuda:
+                # Lazy shared constants are produced before the fork event, so
+                # both branches observe them even on the first eager decode.
+                self.rotary_emb._prepare_cache(hidden_states.device)
+            if overlap:
+                for tensor in (hidden_states, qr, positions, requests):
+                    if tensor is not None:
+                        tensor.record_stream(self.stream_fork.aux_stream)
+                if index_q_scale is not None:
+                    for tensor in (index_q_input, index_q_scale):
+                        tensor.record_stream(self.stream_fork.aux_stream)
+            joint_main_q = None
+            with (
+                contextlib.nullcontext(early_fork)
+                if early_weights_overlap
+                else self.stream_fork.scope(enable=overlap, overlap=True)
+            ) as fork:
+                # Submit the longer compressor/index branch first. Serial
+                # eager and captured decode execute identical ops and joins.
+                index_branch = (
+                    fork.branch_after_main if early_weights_overlap else fork.branch
+                )
+                with index_branch():
+                    compressor_projection = joint_index_weights = None
+                    if (
+                        self.joint_compressor_weight is not None
+                        and needs_scores
+                        and partition is None
+                        and rows.keep_rows is None
+                        and rows.query_shard is None
+                        and rows.source_shard is None
+                        and source_gather is None
+                        and hidden_states.shape[0] > 0
+                    ):
+                        compressor_projection, joint_index_weights = (
+                            self._project_joint_compressor(hidden_states)
+                        )
+                    fuse_wkv = (
+                        self.fused_wkv_weights_proj is not None
+                        and compressor_projection is None
+                        and needs_scores
+                        and partition is None
+                        and rows.keep_rows is None
+                        and rows.source_shard is None
+                        and hidden_states.shape[0] > 0
+                    )
+                    precomputed_latent, precomputed_weights = (
+                        self._project_ratio1_wkv_and_weights(hidden_states)
+                        if fuse_wkv
+                        else (None, early_index_weights)
+                    )
+                    self._write_global_kv(
+                        hidden_states,
+                        source_positions,
+                        source_requests,
+                        backend,
+                        mode,
+                        key_rows=source_gather,
+                        precomputed_latent=precomputed_latent,
+                        projected=compressor_projection,
+                    )
+                    if rows.keep_rows is not None:
+                        # Preserve the projection batch: narrowing before QKV
+                        # can change quantized GEMM arithmetic for retained
+                        # rows. Norm and group-32 quantization are row-local,
+                        # so their selected rows match an unnarrowed batch.
+                        keep = rows.keep_rows
+                        shared = index_q_input is q_input
+                        hidden_states, qr, swa = (
+                            t.index_select(0, keep) for t in (hidden_states, qr, swa)
+                        )
+                        if q_scale is not None:
+                            # E4M3 codes: gather bytes so devices without FP8
+                            # index_select take the same path.
+                            q_input = (
+                                q_input.view(torch.uint8)
+                                .index_select(0, keep)
+                                .view(q_input.dtype)
+                            )
+                            q_scale = q_scale.index_select(0, keep)
+                        else:
+                            q_input = qr
+                        if shared:
+                            index_q_input, index_q_scale = q_input, q_scale
+                        else:
+                            index_q_input, index_q_scale = qr, None
+                        query_slice = (
+                            rows.query_shard.local_row_ids
+                            if rows.query_shard is not None
+                            else slice(None)
+                        )
+                        positions, requests = (
+                            (
+                                rows.query.positions[query_slice],
+                                rows.query.request_indices[query_slice],
+                            )
+                            if rows.query_shard is not None
+                            else (rows.query.positions, rows.query.request_indices)
+                        )
+                    if self.indexer is not None:
+                        if rows.keep_rows is not None:
+                            needs_scores = backend.indexer_needs_scores(
+                                self.layer_id,
+                                positions,
+                                requests,
+                                mode,
+                            )
+                            partition = (
+                                backend.plan_indexer_queries(
+                                    self.layer_id,
+                                    positions,
+                                    requests,
+                                    mode,
+                                    index_group,
+                                )
+                                if needs_scores
+                                and rows.query_shard is None
+                                and hidden_states.is_cuda
+                                and mode.is_extend()
+                                and not mode.is_mixed()
+                                else None
+                            )
+                        if needs_scores:
+                            index_x, index_input, index_scale, index_positions = (
+                                hidden_states,
+                                index_q_input,
+                                index_q_scale,
+                                positions,
+                            )
+                            if partition is not None:
+                                if index_scale is not None and (
+                                    index_scale.ndim == 1
+                                    or index_scale.dtype == torch.int32
+                                ):
+                                    # F8_128x4 scales and DeepGEMM's packed
+                                    # words do not slice by row: a sliced copy
+                                    # loses the row stride padded to four that
+                                    # TMA needs. The projection quantizes the
+                                    # local BF16 rows into the same scales.
+                                    index_input, index_scale = qr, None
+                                # Only indexer projections read local rows.
+                                index_x, index_input, index_positions = (
+                                    t[partition.local_slice].contiguous()
+                                    for t in (hidden_states, index_input, positions)
+                                )
+                                if index_scale is not None:
+                                    index_scale = index_scale[
+                                        partition.local_slice
+                                    ].contiguous()
+                            if (
+                                index_x.shape[0]
+                                and self.joint_q_weight is not None
+                                and partition is None
+                            ):
+                                # Both consumers see the retained query rows.
+                                joint_main_q, index_projection = (
+                                    self._project_joint_query(q_input, q_scale)
+                                )
+                                weights = (
+                                    joint_index_weights
+                                    if joint_index_weights is not None
+                                    else precomputed_weights
+                                )
+                                if weights is None:
+                                    weights, _ = self.indexer.weights_proj(
+                                        index_x, block_scale=None, output_dtype=None
+                                    )
+                                rope_table = None
+                                if (
+                                    index_projection.device.type == "npu"
+                                    and current_platform().is_ascend_950
+                                    and (mode.is_extend() or mode.is_decode())
+                                    and index_projection.dtype
+                                    == weights.dtype
+                                    == torch.bfloat16
+                                    and backend.index_format == "index"
+                                    and self.rotary_emb.dim == 64
+                                ):
+                                    rope_table = self.rotary_emb.prepare_prefill_table(
+                                        index_projection.device
+                                    )
+                                index_q, index_weights = (
+                                    self.indexer.query_from_projections(
+                                        index_projection,
+                                        weights,
+                                        index_positions,
+                                        self.rotary_emb,
+                                        mode.is_decode(),
+                                        **(
+                                            {"prefill_cos_sin": rope_table}
+                                            if rope_table is not None
+                                            else {}
+                                        ),
+                                    )
+                                )
+                            elif (
+                                index_x.shape[0]
+                                and mode.is_decode()
+                                and fused_decode
+                                and self.fused_joint_q_weight is not None
+                                and partition is None
+                                and q_scale is not None
+                                and q_scale.dtype == torch.int32
+                            ):
+                                joint_out = fp8_projection(
+                                    q_input,
+                                    q_scale,
+                                    self.fused_joint_q_weight,
+                                    self.fused_joint_q_scales,
+                                    None,
+                                    plan=self._fused_joint_q_fp8_plan,
+                                )
+                                joint_main_q, index_projection = joint_out.split(
+                                    (
+                                        self.fused_q_weight.shape[0],
+                                        self.indexer.wq_b.weight.shape[0],
+                                    ),
+                                    dim=-1,
+                                )
+                                if overlap:
+                                    joint_main_q.record_stream(consumer)
+                                    fork.record_checkpoint()
+                                weights = (
+                                    joint_index_weights
+                                    if joint_index_weights is not None
+                                    else precomputed_weights
+                                )
+                                if weights is None:
+                                    weights, _ = self.indexer.weights_proj(
+                                        index_x, block_scale=None, output_dtype=None
+                                    )
+                                index_q, index_weights = (
+                                    self.indexer.query_from_projections(
+                                        index_projection,
+                                        weights,
+                                        index_positions,
+                                        self.rotary_emb,
+                                        mode.is_decode(),
+                                    )
+                                )
+                            elif index_x.shape[0]:
+                                index_q, index_weights = self.indexer(
+                                    index_x,
+                                    index_input,
+                                    index_scale,
+                                    index_positions,
+                                    self.rotary_emb,
+                                    precomputed_weights=(
+                                        joint_index_weights
+                                        if joint_index_weights is not None
+                                        else precomputed_weights
+                                    ),
+                                    defer_rope=mode.is_decode(),
+                                )
+                            else:
+                                index_q = index_x.new_empty(
+                                    (
+                                        0,
+                                        self.indexer.n_local_heads,
+                                        self.indexer.head_dim,
+                                    )
+                                )
+                                index_weights = index_x.new_empty(
+                                    (0, self.indexer.n_local_heads)
+                                )
+                        if mode.is_decode() or partition is not None:
+                            defer_l20 = (
+                                overlap
+                                and mode.is_decode()
+                                and self.layer_id == self.ced_decoder_start
+                                and self._deferred_candidate_events is not None
+                                and torch.cuda.current_stream() != consumer
+                            )
+                            if defer_l20:
+                                deferred_candidates = DeferredCandidateExtraction()
+                                with defer_candidate_extraction(deferred_candidates):
+                                    prepared = backend.prepare_global_selection(
+                                        self.layer_id,
+                                        index_q,
+                                        index_weights,
+                                        positions,
+                                        requests,
+                                        mode,
+                                        index_group,
+                                        projected_partition=partition,
+                                    )
+                            else:
+                                prepared = backend.prepare_global_selection(
+                                    self.layer_id,
+                                    index_q,
+                                    index_weights,
+                                    positions,
+                                    requests,
+                                    mode,
+                                    index_group,
+                                    projected_partition=partition,
+                                )
+                            index_q = index_weights = None
+                out_dtype = self.q_norm.weight.dtype if qr is None else qr.dtype
+                if joint_main_q is not None:
+                    if overlap:
+                        fork.join_checkpoint()
+                    q = joint_main_q
+                elif q_input.shape[0]:
+                    if fused_decode:
+                        q = self._project_fused_q(q_input, q_scale, out_dtype)
+                    else:
+                        q, _ = self.wq_b(
+                            q_input,
+                            block_scale=q_scale,
+                            output_dtype=out_dtype if q_scale is not None else None,
+                        )
+                else:
+                    q = q_input.new_empty(
+                        (0, self.n_local_heads * self.head_dim), dtype=out_dtype
+                    )
+                q = q.unflatten(-1, (self.n_local_heads, self.head_dim))
+                # Where the attention rotates its output back, pure prefill (and
+                # decode that wrote its SWA rows with the q latent's norm) also
+                # hands it the query unrotated: the kernel rotates both.
+                defer_query_rope = decode_query_rope or (
+                    not fused_output
+                    and mode.is_extend()
+                    and not mode.is_mixed()
+                    and query_gather is None
+                    and self._out_rope_cache(q) is not None
+                )
+                swa_rope_cache = None
+                swa_norm_weight = None
+                if swa.is_cuda and self.head_dim == 512 and self.rotary_emb.dim == 64:
+                    self.rotary_emb._prepare_cache(swa.device)
+                    swa_rope_cache = self.rotary_emb.cos_sin_cache
+                    if (
+                        current_platform().is_blackwell
+                        or current_platform().is_cdna4
+                        or current_platform().is_cdna5
+                    ):
+                        swa_norm_weight = self.kv_norm.weight
+                    else:
+                        swa = (
+                            _attention_norm(swa, self.kv_norm) if swa.shape[0] else swa
+                        )
+                elif canonical_attention:
+                    swa_rope_cache = self.rotary_emb.prepare_prefill_table(swa.device)
+                    swa_norm_weight = self.kv_norm.weight
+                elif swa.shape[0]:
+                    swa = _attention_norm(swa, self.kv_norm)
+                    swa = self.rotary_emb.apply_owned(swa, positions, False)
+                grouped_decode = None
+                if (
+                    mode.is_decode()
+                    and not defer_query_rope
+                    and self.wo_a_fp8
+                    and not fused_output
+                    and query_gather is None
+                    and isinstance(backend, DeepseekV41AttentionBackend)
+                ):
+                    grouped_decode = backend.plan_grouped_decode(
+                        self.layer_id,
                         q,
+                        self.n_local_groups,
+                        self.rotary_emb.inverse_cos_sin_cache,
+                    )
+                swa_written = swa_written_with_q_norm
+                if (
+                    not swa_written
+                    and not fused_decode
+                    and q.is_cuda
+                    and mode.is_decode()
+                    and self.head_dim == 512
+                    and self.n_local_heads != self.n_kernel_heads
+                    and backend.pads_decode_query_heads
+                ):
+                    padded = None
+                    # The query's RoPE and this step's SWA rows in one launch,
+                    # on a backend that offers it.
+                    write_with_query = getattr(
+                        backend, "write_decode_swa_with_query", None
+                    )
+                    if (
+                        write_with_query is not None
+                        and swa_norm_weight is not None
+                        and rows.keep_rows is None
+                        and query_gather is None
+                    ):
+                        padded = write_with_query(
+                            self.layer_id,
+                            swa,
+                            q,
+                            positions,
+                            requests,
+                            mode,
+                            swa_rope_cache=swa_rope_cache,
+                            swa_norm_weight=swa_norm_weight,
+                            swa_norm_eps=self.kv_norm.variance_epsilon,
+                            # Compact attention consumes the real heads.
+                            heads_out=(
+                                self.n_local_heads
+                                if grouped_decode is not None
+                                or current_platform().is_cdna4
+                                else None
+                            ),
+                        )
+                    swa_written = padded is not None
+                    q = (
+                        padded
+                        if swa_written
+                        else rope_pad_query(
+                            q, positions, self.rotary_emb.cos_sin_cache, None
+                        )
+                    )
+                elif not fused_output and q.shape[0] and not defer_query_rope:
+                    q = self.rotary_emb.apply_owned(q, positions, False)
+                if (
+                    mode.is_decode()
+                    and self.is_index_source
+                    and rows.keep_rows is None
+                    and query_gather is None
+                    and not swa_written
+                ):
+                    # Publish this step's SWA rows on the main stream while the
+                    # index branch still runs; forward_v41 then skips its write.
+                    # Nothing on the index branch reads the SWA cache, and the
+                    # attention that reads it follows on this stream.
+                    backend.write_decode_swa(
+                        self.layer_id,
+                        swa,
                         positions,
                         requests,
                         mode,
                         swa_rope_cache=swa_rope_cache,
                         swa_norm_weight=swa_norm_weight,
                         swa_norm_eps=self.kv_norm.variance_epsilon,
-                        # Compact attention consumes the real heads directly.
-                        heads_out=(
-                            self.n_local_heads
-                            if grouped_decode is not None or current_platform().is_cdna4
-                            else None
-                        ),
                     )
-                swa_written = padded is not None
-                q = (
-                    padded
-                    if swa_written
-                    else rope_pad_query(
-                        q, positions, self.rotary_emb.cos_sin_cache, None
-                    )
-                )
-            elif not fused_output and q.shape[0] and not defer_query_rope:
-                q = self.rotary_emb.apply_owned(q, positions, False)
-            if (
-                mode.is_decode()
-                and self.is_index_source
-                and rows.keep_rows is None
-                and query_gather is None
-                and not swa_written
-            ):
-                # Publish this step's SWA rows on the main stream while the
-                # index branch still runs; forward_v41 then skips its write.
-                # Nothing on the index branch reads the SWA cache, and the
-                # attention that reads it follows on this stream.
-                backend.write_decode_swa(
-                    self.layer_id,
-                    swa,
-                    positions,
-                    requests,
-                    mode,
-                    swa_rope_cache=swa_rope_cache,
-                    swa_norm_weight=swa_norm_weight,
-                    swa_norm_eps=self.kv_norm.variance_epsilon,
-                )
+        if deferred_candidates is not None and deferred_candidates.has_tasks:
+            # Main has joined only row picks and slots; run candidate-block
+            # reduction and top-k on aux_stream overlapping core attention,
+            # output projection, and MoE before Reindex geometry reads them.
+            aux = self.stream_fork.aux_stream
+            assert aux is not None
+            assert self._deferred_candidate_events is not None
+            with torch.cuda.stream(aux):
+                deferred_candidates.run()
+                done = torch.cuda.Event()
+                done.record(aux)
+            self._deferred_candidate_events.append(done)
         if overlap:
             # Aux-owned scratch can outlive this layer through source/reuse
             # records. Main consumers and allocator reuse both follow the join.
@@ -5816,10 +5914,21 @@ class DeepseekV41Model(nn.Module):
             engram_token_mask=engram_token_mask,
             image_mask=image_mask,
         )
-        state = self.narrowing_forward(state, ctx)
+        candidate_events: list[torch.cuda.Event] = []
+        if geometry_builds is not None and self.ced_decoder_start < len(self.layers):
+            source_attn = self.layers[self.ced_decoder_start].attn
+            source_attn._deferred_candidate_events = candidate_events
+            try:
+                state = self.narrowing_forward(state, ctx)
+            finally:
+                source_attn._deferred_candidate_events = None
+            geometry_builds.extend(candidate_events)
+        else:
+            state = self.narrowing_forward(state, ctx)
         if geometry_builds is not None:
-            # After the candidate source published its blocks; the build then
-            # overlaps the layers before the first Reindex source.
+            # After the candidate source published its blocks (or queued their
+            # deferred extraction on aux_stream); the build is ordered after
+            # them on aux_stream and overlaps the layers before Reindex.
             geometry_builds.append(
                 self._index_geometry_branch(
                     lambda: backend.prepare_reindex_index_geometry(
@@ -5827,6 +5936,13 @@ class DeepseekV41Model(nn.Module):
                     )
                 )
             )
+        if candidate_events and any(
+            layer.attn.is_index_source
+            and layer.attn.stream_fork.aux_stream is not self.aux_stream
+            for layer in self.layers[self.ced_decoder_start + 1 :]
+        ):
+            for done in candidate_events:
+                torch.cuda.current_stream().wait_event(done)
         hidden, captured = self.decoder_forward(state, ctx)
         if self.monokernel is not None:
             self.monokernel.finish_step()

@@ -62,6 +62,8 @@ from tokenspeed_kernel.ops.attention.dsv41._inputs import (
     SelectionSlots,
 )
 from tokenspeed_kernel.ops.attention.dsv41._metadata import (
+    DeferredCandidateExtraction,
+    defer_candidate_extraction,
     index_logit_rows,
     tiled_index_logit_bytes,
 )
@@ -82,6 +84,8 @@ __all__ = [
     "PreparedRoPEPositions",
     "prepare_index_query",
     "SelectionSlots",
+    "DeferredCandidateExtraction",
+    "defer_candidate_extraction",
     "decode_rows",
     "decode_window",
     "global_slots",
