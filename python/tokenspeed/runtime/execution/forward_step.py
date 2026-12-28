@@ -1257,6 +1257,30 @@ class ForwardStepRunner:
         self._capture_barrier()
         global_graph_memory_pool = graph.pool()
 
+        if (
+            self.utilization_profile is not None
+            and self.utilization_profile.needs_post_capture_calibration()
+        ):
+            # One-shot startup calibration builds static (Model ID, Stream ID,
+            # Task ID) -> (Op, Layer) maps without inserting any node into the
+            # captured graph; aclprof is finalized before serving begins.
+            with self.device_module.stream(self.stream):
+                self._prepare_sampling_capture(bs=bs, variant=sampler_variant)
+                self.input_buffers.seq_lens_buf[:bs].fill_(self.max_tokens_per_req)
+                self._init_capture_metadata(
+                    bs, query_tokens=query_tokens, variant=variant
+                )
+                self.utilization_profile.calibrate_capture(
+                    graph_key=(variant, bs),
+                    run_eager=run_once,
+                    replay_graph=graph.replay,
+                    synchronize=self.device_module.synchronize,
+                )
+            if self.sampling_backend is not None:
+                self.sampling_backend.reset_capture_state()
+            self.device_module.synchronize()
+            self._capture_barrier()
+
         if self._graph_debug and self.device != "npu":
             self._snapshot_graph_metadata(plan.graph_key)
 

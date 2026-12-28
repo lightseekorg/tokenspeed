@@ -2681,7 +2681,7 @@ def test_published_hardware_profiles_roundtrip_and_mig_checks():
     assert paths
     for path in paths:
         profile = HardwareProfile.from_file(path)
-        assert profile.schema_version == 2
+        assert profile.schema_version in (2, 3)
         report = json.loads(json.dumps(asdict(profile)))
         assert hardware_for_analysis(report, path) == profile
         assert (

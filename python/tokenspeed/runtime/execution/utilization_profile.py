@@ -110,6 +110,31 @@ class UtilizationProfileConfig:
             raise ValueError("ranks must contain distinct nonnegative integers")
 
 
+@dataclass(frozen=True)
+class _DeviceRef:
+    type: str
+    index: int | None = None
+
+    def __str__(self) -> str:
+        return self.type if self.index is None else f"{self.type}:{self.index}"
+
+
+def _parse_device(device: Any) -> tuple[str, int | None]:
+    if isinstance(device, int):
+        return "cuda", device
+    if isinstance(device, str):
+        base, sep, idx_text = device.partition(":")
+        if base == "npu":
+            return "npu", int(idx_text) if sep and idx_text else None
+        dev = torch.device(device)
+        return dev.type, dev.index
+    dev_type = getattr(device, "type", None)
+    if isinstance(dev_type, str):
+        return dev_type, getattr(device, "index", None)
+    dev = torch.device(device)
+    return dev.type, dev.index
+
+
 class RuntimeUtilizationProfile:
     """One configured rank; preserves computation and exports Op/Layer/Model utilization."""
 
@@ -122,6 +147,7 @@ class RuntimeUtilizationProfile:
         rank: int,
         graph_enabled: bool = False,
         mapping=None,
+        device: Any = "cuda",
     ):
         self.config, self.model, self.model_id, self.rank = (
             config,
@@ -129,6 +155,11 @@ class RuntimeUtilizationProfile:
             model_id,
             rank,
         )
+        self._device_type, self._device_index = _parse_device(device)
+        try:
+            self.device: Any = torch.device(device)
+        except RuntimeError:
+            self.device = _DeviceRef(self._device_type, self._device_index)
         self.graph_enabled = graph_enabled
         self.hardware = HardwareProfile.from_file(config.hardware)
         self.output = Path(config.output_dir) / f"rank-{rank}.metrics.json"
@@ -176,14 +207,17 @@ class RuntimeUtilizationProfile:
         self._cupti_trace_path: Path | None = None
         self._backend_spec = get_timeline_backend(config.backend)
         if self._backend_spec is not None and self._backend_spec.factory is not None:
-            self._cupti = self._backend_spec.factory(
-                run_id=config.run_id,
-                rank=rank,
-                hardware=self.hardware,
-                costs=self.costs,
-                max_metadata_bytes=config.max_metadata_bytes,
-                metadata_slots=config.metadata_slots,
-            )
+            factory_kwargs: dict[str, Any] = {
+                "run_id": config.run_id,
+                "rank": rank,
+                "hardware": self.hardware,
+                "costs": self.costs,
+                "max_metadata_bytes": config.max_metadata_bytes,
+                "metadata_slots": config.metadata_slots,
+            }
+            if self._device_type == "npu":
+                factory_kwargs["output_dir"] = config.output_dir
+            self._cupti = self._backend_spec.factory(**factory_kwargs)
             if (
                 not graph_enabled or self._backend_spec.requires_eager
             ) and not isinstance(self._cupti, EagerTimelineBackend):
@@ -247,16 +281,29 @@ class RuntimeUtilizationProfile:
             max_metadata_bytes=self.config.max_metadata_bytes,
         )
 
+    def _current_runtime_device(self) -> Any | None:
+        if self._device_type == "npu":
+            npu_mod = getattr(torch, "npu", None)
+            if npu_mod is not None and npu_mod.is_available():
+                idx = (
+                    self._device_index
+                    if self._device_index is not None
+                    else npu_mod.current_device()
+                )
+                return f"npu:{idx}"
+            return None
+        if torch.cuda.is_available() and torch.cuda.is_initialized():
+            return torch.cuda.current_device()
+        return None
+
     def _validated_hardware_for(self, device) -> HardwareProfile:
-        dev_obj = torch.device(device) if not isinstance(device, int) else None
-        dev_type = dev_obj.type if dev_obj is not None else "cuda"
+        dev_type, dev_idx = _parse_device(device)
         if dev_type == "cuda":
-            dev_idx = dev_obj.index if dev_obj is not None else device
             if dev_idx is None:
                 dev_idx = torch.cuda.current_device()
             key: Any = ("cuda", dev_idx)
         else:
-            key = (dev_type, getattr(dev_obj, "index", 0))
+            key = (dev_type, dev_idx if dev_idx is not None else 0)
         cached = self._validated_hardware.get(key)
         if cached is None:
             cached = (
@@ -272,6 +319,36 @@ class RuntimeUtilizationProfile:
                 elif hasattr(self._cupti, "hardware"):
                     self._cupti.hardware = cached
         return cached
+
+    def needs_post_capture_calibration(self) -> bool:
+        """Return True when the backend builds its graph map after capture."""
+        return (
+            self.graph_enabled
+            and self._cupti is not None
+            and hasattr(self._cupti, "calibrate_graph")
+        )
+
+    def calibrate_capture(
+        self,
+        *,
+        graph_key,
+        run_eager,
+        replay_graph,
+        synchronize,
+    ) -> None:
+        """Run one-shot post-capture calibration (e.g. NPU aclprof task_map)."""
+        if not self.needs_post_capture_calibration():
+            return
+        capture = self._captures.get(graph_key)
+        if capture is None:
+            return
+        with allow_host_sync("post-capture graph utilization calibration"):
+            self._cupti.calibrate_graph(
+                capture,
+                run_eager=run_eager,
+                replay_graph=replay_graph,
+                synchronize=synchronize,
+            )
 
     def on_capture_begin(self) -> None:
         """Arm capture-phase backend hooks (e.g. CUPTI GRAPHNODE_CLONED subscriber)."""
@@ -361,7 +438,7 @@ class RuntimeUtilizationProfile:
         path = os.environ.get("TOKENSPEED_TIMELINE_CONFIG")
         if not path:
             return None
-        dev_type = torch.device(device).type
+        dev_type, _ = _parse_device(device)
         if dev_type == "cuda" and torch.version.hip is not None:
             raise ValueError("Utilization timelines require NVIDIA CUDA")
         if not Path(path).is_file():
@@ -414,16 +491,15 @@ class RuntimeUtilizationProfile:
             rank=rank,
             graph_enabled=not enforce_eager,
             mapping=mapping,
+            device=device,
         )
 
     def start_window(self, *, window_id: str | None = None) -> None:
         self.wait_export()
-        if (
-            self.hardware.schema_version in (2, 3)
-            and torch.cuda.is_available()
-            and torch.cuda.is_initialized()
-        ):
-            self._validated_hardware_for(torch.cuda.current_device())
+        if self.hardware.schema_version in (2, 3):
+            active_dev = self._current_runtime_device()
+            if active_dev is not None:
+                self._validated_hardware_for(active_dev)
         collector = self._collector()
         self._window.start()
         try:
@@ -492,9 +568,12 @@ class RuntimeUtilizationProfile:
         )
         if self._cupti is not None:
             out_dir = Path(self.config.output_dir)
-            trace_path = out_dir / f"{tag}.cupti.trace.json.gz"
-            summary_path = out_dir / f"{tag}.cupti-utilization.json"
-            with allow_host_sync("flush CUPTI activity and export Perfetto trace"):
+            backend_tag = self.config.backend
+            trace_path = out_dir / f"{tag}.{backend_tag}.trace.json.gz"
+            summary_path = out_dir / f"{tag}.{backend_tag}-utilization.json"
+            with allow_host_sync(
+                f"flush {backend_tag} activity and export Perfetto trace"
+            ):
                 self._cupti_summary = self._cupti.stop_and_export(
                     trace_path=trace_path,
                     summary_path=summary_path,
@@ -550,33 +629,58 @@ class RuntimeUtilizationProfile:
 
     @contextmanager
     def capture(self, *, graph_key, batch_size, query_width, storage_region=None):
-        if not self.graph_enabled or self._nodes is None:
+        if not self.graph_enabled:
             yield
             return
-        from tokenspeed_kernel.profile_cupti import GraphCapture
+        make_capture = getattr(self._cupti, "make_capture", None)
+        if make_capture is None and self._nodes is None:
+            yield
+            return
 
         self._collector()
-        hardware = self._validated_hardware_for(torch.cuda.current_device())
+        active_dev = self._current_runtime_device()
+        if active_dev is not None:
+            hardware = self._validated_hardware_for(active_dev)
+        elif self.device.type == "cuda":
+            hardware = self._validated_hardware_for(torch.cuda.current_device())
+        else:
+            hardware = self.hardware
         self._capture_sequence += 1
         capture_id = f"{self.config.run_id}:r{self.rank}:c{self._capture_sequence}"
-        with storage_region() if storage_region is not None else nullcontext():
-            capture = GraphCapture(
+        capture_metadata = {
+            **self.static_metadata,
+            "run_id": self.config.run_id,
+            "logical_batch": batch_size,
+            "query_width": query_width,
+        }
+        if callable(make_capture):
+            capture = make_capture(
                 session=self._session(capture_id),
                 costs=self.costs,
                 hardware=hardware,
                 capture_id=capture_id,
                 graph_key=graph_key,
-                nodes=self._nodes,
                 max_metadata_bytes=self.config.max_metadata_bytes,
                 max_scopes=self.config.max_scopes,
-                metadata={
-                    **self.static_metadata,
-                    "run_id": self.config.run_id,
-                    "logical_batch": batch_size,
-                    "query_width": query_width,
-                },
+                metadata=capture_metadata,
                 modules=self._modules_with_model_names(),
             )
+        else:
+            from tokenspeed_kernel.profile_cupti import GraphCapture
+
+            with storage_region() if storage_region is not None else nullcontext():
+                capture = GraphCapture(
+                    session=self._session(capture_id),
+                    costs=self.costs,
+                    hardware=hardware,
+                    capture_id=capture_id,
+                    graph_key=graph_key,
+                    nodes=self._nodes,
+                    max_metadata_bytes=self.config.max_metadata_bytes,
+                    max_scopes=self.config.max_scopes,
+                    metadata=capture_metadata,
+                    modules=self._modules_with_model_names(),
+                )
         with capture:
             yield
         self._captures[graph_key] = capture
@@ -684,8 +788,9 @@ class RuntimeUtilizationProfile:
                 )
                 yield
                 return
-            if torch.cuda.is_available() and torch.cuda.is_initialized():
-                self._validated_hardware_for(torch.cuda.current_device())
+            active_dev = self._current_runtime_device()
+            if active_dev is not None:
+                self._validated_hardware_for(active_dev)
             session = self._session(f"eager:{step.serving_step}")
             observer = self._cupti.make_eager_observer(
                 max_metadata_bytes=self.config.max_metadata_bytes

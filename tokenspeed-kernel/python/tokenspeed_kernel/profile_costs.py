@@ -475,9 +475,17 @@ def _wrap_rule(fn, hbm_policy: str, rule: str, notes: str | None = None):
     return evaluate
 
 
+_ENGINE_SUFFIXES = ("_tensor", "_simt", "_cube", "_vector", "_mxu")
+
+
 def _fp32_simt(op: OpRecord, tensor: TensorDescription) -> str | None:
-    if tensor.device.startswith("cuda:") and not op.autocast_enabled:
+    if op.autocast_enabled:
+        return None
+    if tensor.device.startswith("cuda:"):
         return "fp32_simt"
+    if tensor.device.startswith("npu:"):
+        sel = _selected_engine_contract(op)
+        return sel[0] if sel is not None else "fp32_vector"
     return None
 
 
@@ -487,7 +495,7 @@ def _selected_engine_contract(op: OpRecord) -> tuple[str, str] | None:
     ct, cid = a.get("selected_compute_type"), a.get("selected_engine_contract_id")
     if not (
         isinstance(ct, str)
-        and ct.endswith(("_tensor", "_simt"))
+        and ct.endswith(_ENGINE_SUFFIXES)
         and isinstance(cid, str)
         and cid
     ):
@@ -510,14 +518,14 @@ def _matmul_compute_type(op: OpRecord, *operands: TensorDescription) -> str | No
     if (
         op.autocast_enabled
         or not operands
-        or any(not t.device.startswith("cuda:") for t in operands)
+        or any(not t.device.startswith(("cuda:", "npu:")) for t in operands)
     ):
         return None
     ct = _trait(op, "compute_type")
     if ct is None:
         sel = _selected_engine_contract(op)
         return sel[0] if sel is not None else None
-    if not isinstance(ct, str) or not ct.endswith(("_tensor", "_simt")):
+    if not isinstance(ct, str) or not ct.endswith(_ENGINE_SUFFIXES):
         _fail("Explicit compute_type must identify precision and engine")
     return ct
 
@@ -1492,7 +1500,7 @@ def _small_op_cost(op: OpRecord, hbm: str) -> OpCost:
             (len(weight.shape), len(ids.shape)) != (2, 1)
             or y.shape != (*ids.shape, weight.shape[1])
             or not _same_dtype_device(weight, y)
-            or not weight.device.startswith("cuda:")
+            or not weight.device.startswith(("cuda:", "npu:"))
             or ids.device != weight.device
             or weight.stride[-1] != 1
             or min(begin, ab, pad) < 0

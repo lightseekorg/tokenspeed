@@ -129,7 +129,8 @@ def _snapshot_selection(
 
 def _record_torch_execution_context(arguments: dict[str, Any], metadata: dict) -> None:
     """Read host-owned math settings during profiling; never query a device."""
-    matmul = torch.backends.cuda.matmul
+    cuda_backends = getattr(torch.backends, "cuda", None)
+    matmul = getattr(cuda_backends, "matmul", None)
     for name in (
         "allow_tf32",
         "allow_fp16_reduced_precision_reduction",
@@ -137,12 +138,15 @@ def _record_torch_execution_context(arguments: dict[str, Any], metadata: dict) -
         "allow_fp16_accumulation",
     ):
         metadata[f"torch_matmul_{name}"] = getattr(matmul, name, None)
+    pref_blas_fn = getattr(cuda_backends, "preferred_blas_library", None)
     metadata.update(
         torch_version=str(torch.__version__),
         torch_cuda_version=torch.version.cuda,
         torch_git_version=torch.version.git_version,
         torch_float32_matmul_precision=torch.get_float32_matmul_precision(),
-        torch_preferred_blas_library=str(torch.backends.cuda.preferred_blas_library()),
+        torch_preferred_blas_library=(
+            str(pref_blas_fn()) if callable(pref_blas_fn) else None
+        ),
         profile_argument_names=tuple(arguments),
         profile_none_arguments=tuple(k for k, v in arguments.items() if v is None),
         profile_tensor_arguments=tuple(
@@ -263,11 +267,14 @@ class _ImplementationEngineContract:
     contract_id: str
 
 
+_ENGINE_CONTRACT_SUFFIXES = ("_simt", "_tensor", "_cube", "_vector", "_mxu")
+
+
 def profile_engine_contract(*, compute_type: str, contract_id: str) -> Callable:
     """Declare an implementation-owned compute contract without wrapping it."""
     if (
         not isinstance(compute_type, str)
-        or not compute_type.endswith(("_simt", "_tensor"))
+        or not compute_type.endswith(_ENGINE_CONTRACT_SUFFIXES)
         or not isinstance(contract_id, str)
         or not contract_id
     ):
@@ -288,7 +295,7 @@ def _implementation_engine_contract(implementation: Callable) -> tuple[str, str]
         not isinstance(contract, _ImplementationEngineContract)
         or contract.implementation is not implementation
         or not isinstance(contract.compute_type, str)
-        or not contract.compute_type.endswith(("_simt", "_tensor"))
+        or not contract.compute_type.endswith(_ENGINE_CONTRACT_SUFFIXES)
         or not isinstance(contract.contract_id, str)
         or not contract.contract_id
     ):
@@ -462,7 +469,7 @@ class ProfileSession:
             self._timeline.snapshot_integer_values(source, target, name)
         elif source.device.type == "cpu":
             target[name] = tuple(source.tolist())
-        elif self.backend == "torch" and source.is_cuda:
+        elif self.backend == "torch" and source.device.type in ("cuda", "npu"):
             nbytes = source.numel() * source.element_size()
             if (
                 self.max_metadata_bytes is not None
@@ -473,7 +480,12 @@ class ProfileSession:
                     (id(target), name, "torch_metadata_byte_capacity")
                 )
                 return
-            stream = torch.cuda.current_stream(source.device)
+            dev_mod = (
+                torch.npu
+                if source.device.type == "npu" and hasattr(torch, "npu")
+                else torch.cuda
+            )
+            stream = dev_mod.current_stream(source.device)
             with torch.profiler.record_function(PROFILE_METADATA_COPY_LABEL):
                 host = torch.empty_like(source, device="cpu", pin_memory=True)
                 host.copy_(source, non_blocking=True)
@@ -890,7 +902,15 @@ def wrap_op_for_profiling(
         mod_stack = _module_stack.get()
         op_module_path = mod_stack[-1][0] if mod_stack else None
         op_module_type = "/".join(cls for _, cls in mod_stack) if mod_stack else None
-        autocast = torch.is_autocast_enabled("cuda") or torch.is_autocast_enabled("cpu")
+        autocast = (
+            torch.is_autocast_enabled("cuda")
+            or torch.is_autocast_enabled("cpu")
+            or (
+                hasattr(torch, "npu")
+                and torch.npu.is_available()
+                and torch.is_autocast_enabled("npu")
+            )
+        )
         error, start = None, time.perf_counter_ns()
         label = session.trace_label(
             level="op",

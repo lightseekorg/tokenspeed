@@ -823,6 +823,11 @@ class HardwareProfile:
 
     def validate_runtime_device(self, device: Any) -> HardwareProfile:
         """Dispatch device identity verification by runtime device type / vendor."""
+        if (
+            isinstance(device, str)
+            and (device == "npu" or device.startswith("npu:"))
+        ) or getattr(device, "type", None) == "npu":
+            return self.validate_npu_device(device)
         import torch
 
         dev = torch.device(device) if not isinstance(device, int) else None
