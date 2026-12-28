@@ -97,11 +97,14 @@ shared value once across all four streams (`hc=4`) and writes the gated update
 with `evict_first`.
 
 A false token mask exits early without loading keys, weights, or values. An
-optional `out` buffer may alias `residual` for an in-place update, skipping
-the residual copy on masked rows as well; `DeepseekV41Model._run_layer` uses
-the in-place path when finishing an unreduced `V41HCPost` produces an
-exclusively owned HC buffer. Startup warmup precompiles both out-of-place and
-in-place specializations.
+optional `out` buffer must either alias `residual` at the exact same address
+for an in-place update (skipping the residual copy on masked rows as well) or
+be memory-disjoint from all inputs; `DeepseekV41Model._run_layer` uses the
+in-place path when finishing an unreduced `V41HCPost` produces an exclusively
+owned HC buffer. Tiling the FP32 variance and dot-product sums across
+`block_d` changes the FP32 reduction order relative to a single full-width
+reduction while preserving tight FP32/BF16 accuracy. Startup warmup
+precompiles both out-of-place and in-place specializations.
 
 On Ascend 950, a V4.1 layer with Engram materializes the four-stream BF16
 residual with TileKernels mHC post before the lookup and gate. After the gate,

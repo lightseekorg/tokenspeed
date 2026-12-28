@@ -1806,6 +1806,17 @@ __all__ = [
 ]
 
 
+def _tensors_overlap(a: _torch.Tensor, b: _torch.Tensor) -> bool:
+    """Returns whether two contiguous same-device tensors share bytes."""
+    a_bytes = a.nbytes
+    b_bytes = b.nbytes
+    if a_bytes == 0 or b_bytes == 0:
+        return False
+    a_start = a.data_ptr()
+    b_start = b.data_ptr()
+    return a_start < b_start + b_bytes and b_start < a_start + a_bytes
+
+
 def normalized_dot_gate(
     residual, key_value, query_weight, key_weight, mask, eps, *, out=None
 ):
@@ -1821,7 +1832,9 @@ def normalized_dot_gate(
             unchanged.
         eps: Positive epsilon for both RMS normalizations.
         out: Optional contiguous BF16 destination matching ``residual`` shape
-            and device. May alias ``residual`` for an in-place update.
+            and device. Must either alias ``residual`` at the exact same
+            address for an in-place update or be memory-disjoint from all
+            inputs.
 
     Returns:
         BF16 ``[..., C, H]`` (``out`` when supplied). Each stream uses
@@ -1854,15 +1867,26 @@ def normalized_dot_gate(
         raise ValueError(
             "normalized_dot_gate requires contiguous colocated BF16 accelerator operands"
         )
-    if out is not None and (
-        out.shape != residual.shape
-        or out.dtype != residual.dtype
-        or out.device != residual.device
-        or not out.is_contiguous()
-    ):
-        raise ValueError(
-            "normalized_dot_gate out must be contiguous BF16 matching residual"
-        )
+    if out is not None:
+        if (
+            out.shape != residual.shape
+            or out.dtype != residual.dtype
+            or out.device != residual.device
+            or not out.is_contiguous()
+        ):
+            raise ValueError(
+                "normalized_dot_gate out must be contiguous BF16 matching residual"
+            )
+        if (
+            out.data_ptr() != residual.data_ptr() and _tensors_overlap(out, residual)
+        ) or any(
+            _tensors_overlap(out, src)
+            for src in (key_value, query_weight, key_weight, mask)
+        ):
+            raise ValueError(
+                "normalized_dot_gate out must alias residual exactly or be "
+                "disjoint from all inputs"
+            )
     kernel = select_kernel(
         "residual",
         "normalized_dot_gate",

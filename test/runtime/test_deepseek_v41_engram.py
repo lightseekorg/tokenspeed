@@ -2531,6 +2531,12 @@ def test_engram_forward_optional_out_matches_out_of_place(device):
         device,
         None,
     )
+    codes, scales = _weights(72, 32)
+    module.embed.weight_loader(module.embed.weight, codes)
+    module.embed.weight_loader(module.embed.scale, scales)
+    module.wkv.weight.data.copy_(torch.randn(160, 192) * 0.03)
+    module.q_weight.data.copy_(torch.randn(4, 32))
+    module.k_weight.data.copy_(torch.randn(4, 32))
     hidden = torch.randn(
         5, cfg.hc_mult, cfg.hidden_size, dtype=torch.bfloat16, device=device
     )
@@ -2540,6 +2546,11 @@ def test_engram_forward_optional_out_matches_out_of_place(device):
 
     expected = module(hidden, ids, mask, query_shard=None)
     assert torch.equal(hidden, orig)
+    assert torch.isfinite(expected).all()
+    assert not torch.equal(expected[mask], orig[mask])
+    assert torch.equal(
+        expected[~mask].view(torch.uint16), orig[~mask].view(torch.uint16)
+    )
 
     disjoint = torch.empty_like(hidden)
     got_disjoint = module(hidden, ids, mask, query_shard=None, out=disjoint)

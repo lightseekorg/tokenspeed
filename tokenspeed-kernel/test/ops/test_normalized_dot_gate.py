@@ -208,3 +208,37 @@ def test_normalized_dot_gate_int64_offsets_past_2gb():
     assert torch.equal(
         residual[0], torch.full((hc, dim), 3.25, dtype=torch.bfloat16, device="cuda")
     )
+
+
+def test_normalized_dot_gate_rejects_partial_and_input_overlap():
+    """Verify out rejects partial residual overlap and input aliasing."""
+    tokens, hc, dim = 4, 4, 32
+    buf = torch.randn((tokens + 1, hc, dim), dtype=torch.bfloat16, device="cuda")
+    kv = torch.randn((tokens, (hc + 1) * dim), dtype=torch.bfloat16, device="cuda")
+    qw = torch.randn((hc, dim), dtype=torch.bfloat16, device="cuda")
+    kw = torch.randn((hc, dim), dtype=torch.bfloat16, device="cuda")
+    mask = torch.ones((tokens,), dtype=torch.bool, device="cuda")
+
+    # Shifted contiguous views partially overlap residual in byte range.
+    with pytest.raises(ValueError, match="alias residual exactly or be disjoint"):
+        normalized_dot_gate(buf[:-1], kv, qw, kw, mask, 1e-20, out=buf[1:])
+
+    # Overlapping key_value, weights, or mask is also rejected.
+    kv_alias = kv.view(-1)[: tokens * hc * dim].view(tokens, hc, dim)
+    with pytest.raises(ValueError, match="alias residual exactly or be disjoint"):
+        normalized_dot_gate(buf[:-1], kv, qw, kw, mask, 1e-20, out=kv_alias)
+
+    shared = torch.zeros(tokens * hc * dim * 2, dtype=torch.uint8, device="cuda")
+    out_from_shared = shared.view(torch.bfloat16).view(tokens, hc, dim)
+    qw_alias = shared[: hc * dim * 2].view(torch.bfloat16).view(hc, dim)
+    kw_alias = shared[: hc * dim * 2].view(torch.bfloat16).view(hc, dim)
+    mask_alias = shared[:tokens].view(torch.bool)
+    for bad_qw, bad_kw, bad_mask in (
+        (qw_alias, kw, mask),
+        (qw, kw_alias, mask),
+        (qw, kw, mask_alias),
+    ):
+        with pytest.raises(ValueError, match="alias residual exactly or be disjoint"):
+            normalized_dot_gate(
+                buf[:-1], kv, bad_qw, bad_kw, bad_mask, 1e-20, out=out_from_shared
+            )

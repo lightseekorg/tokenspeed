@@ -1733,8 +1733,12 @@ class DeepseekV41Engram(nn.Module):
         dot = (h * weight * key).sum(-1) * rstd * self.dim**-0.5
         gate = torch.sigmoid(torch.copysign(dot.abs().clamp_min(1e-6).sqrt(), dot))
         gate = gate.masked_fill(~token_mask.unsqueeze(-1), 0)
-        result = (h + gate.unsqueeze(-1) * value.float().unsqueeze(-2)).to(
+        updated = (h + gate.unsqueeze(-1) * value.float().unsqueeze(-2)).to(
             hidden_states.dtype
+        )
+        # Preserve masked rows bitwise even if value contains nonfinite entries.
+        result = torch.where(
+            token_mask.unsqueeze(-1).unsqueeze(-1), updated, hidden_states
         )
         if out is not None:
             out.copy_(result)
