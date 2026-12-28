@@ -22,12 +22,9 @@
 
 from __future__ import annotations
 
-import math
-
 import numpy as np
 import pytest
 import torch
-from tokenspeed_kernel.platform import current_platform
 
 _MASK32 = 0xFFFFFFFF
 _MASK64 = 0xFFFFFFFFFFFFFFFF
@@ -37,7 +34,6 @@ _W0 = 0x9E3779B9
 _W1 = 0xBB67AE85
 _POSITION_STRIDE = 10000019
 _TARGET, _DRAFT, _ACCEPT, _REJECT, _BONUS = range(5)
-_RESIDUAL_PENALTY = math.exp(-5e-5)
 
 
 def _mulhilo(a: int, b: int) -> tuple[int, int]:
@@ -132,8 +128,7 @@ def _oracle_verify(
                 residual = target_probs[start + step]
             else:
                 residual = torch.clamp(
-                    target_probs[start + step]
-                    - _RESIDUAL_PENALTY * draft_probs[req, step],
+                    target_probs[start + step] - draft_probs[req, step],
                     min=0,
                 )
             u_reject = _philox_uniform(int(seeds[req]), position, _REJECT)
@@ -162,7 +157,11 @@ def _api():
 
 
 def _need_cuda() -> None:
-    if not torch.cuda.is_available() or not current_platform().is_hopper_plus:
+    if not torch.cuda.is_available():
+        pytest.skip("NVIDIA SM90+ GPU is required for packed sampling kernels")
+    from tokenspeed_kernel.platform import current_platform
+
+    if not current_platform().is_hopper_plus:
         pytest.skip("NVIDIA SM90+ GPU is required for packed sampling kernels")
 
 
@@ -526,6 +525,37 @@ def test_verify_packed_chain_uses_reordered_pool_indices() -> None:
                 torch.testing.assert_close(got.cpu(), ref, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize(
+    ("target_values", "draft_values", "candidate", "seed", "expected"),
+    [
+        # Token 0 has p[t] == q[t] > 0; with seed=16, the old scaled
+        # residual draws token 0 instead of token 2.
+        ([0.999, 0.0005, 0.0005], [0.999, 0.001, 0.0], 1, 16, 2),
+        # p <= q everywhere gives zero residual mass and falls back to argmax(p)=1.
+        # With seed=12, the old scaled residual draws token 0 instead.
+        ([0.2, 0.5, 0.3], [0.2, 0.5, 0.5], 2, 12, 1),
+    ],
+)
+def test_verify_zero_residual_paths_use_exact_cuda_behavior(
+    target_values, draft_values, candidate, seed, expected
+) -> None:
+    _need_cuda()
+    api = _api()
+    p = torch.tensor(target_values, device="cuda", dtype=torch.float32)
+    q = torch.tensor(draft_values, device="cuda", dtype=torch.float32)
+    target = p.expand(2, -1).contiguous()
+    draft = q.expand(1, 2, -1).contiguous()
+    candidates = torch.tensor([[0, candidate]], device="cuda", dtype=torch.int32)
+    starts = torch.tensor([0, 2], device="cuda", dtype=torch.int64)
+    seeds = torch.tensor([seed], device="cuda", dtype=torch.int64)
+    positions = torch.tensor([123], device="cuda", dtype=torch.int64)
+    predicts, _, lengths = _run_verify(
+        api, (candidates, target, draft, starts, seeds, positions)
+    )
+    assert lengths.tolist() == [1]
+    assert predicts[0].item() == expected
+
+
 def test_verify_rejection_never_emits_zero_residual_mass_token() -> None:
     _need_cuda()
     api = _api()
@@ -547,7 +577,7 @@ def test_verify_rejection_never_emits_zero_residual_mass_token() -> None:
     positions = torch.tensor([123], device="cuda", dtype=torch.int64)
     actual = _run_verify(api, (candidates, target, q, starts, seeds, positions))
     assert actual[2].tolist() == [1]
-    residual = torch.clamp(p - _RESIDUAL_PENALTY * q[0, 0], min=0)
+    residual = torch.clamp(p - q[0, 0], min=0)
     token = actual[0][0].item()
     assert residual[token].item() > 0
 
@@ -575,7 +605,7 @@ def test_verify_packed_chain_samples_conditional_residual() -> None:
     assert abs(accept_rate - 0.25) < 0.025
     rejected_tokens = actual[0].view(rows, width)[rejected, 0].long()
     counts = torch.bincount(rejected_tokens, minlength=vocab).float()
-    residual = torch.clamp(p - _RESIDUAL_PENALTY * q, min=0)
+    residual = torch.clamp(p - q, min=0)
     residual_probs = residual / residual.sum()
     expected = rejected.sum() * residual_probs
     sigma = torch.sqrt(rejected.sum() * residual_probs * (1 - residual_probs))
@@ -600,9 +630,7 @@ def test_verify_packed_chain_first_token_tracks_target_law(
 ) -> None:
     """Check the complete proposal and accept/reject path against target p.
 
-    Verification uses max(p - exp(-5e-5) * q, 0) on rejection, so this is a
-    statistical sanity check for that documented epsilon approximation, not a
-    proof of an exact target distribution.
+    Verification uses the exact max(p - q, 0) residual on rejection.
     """
     _need_cuda()
     api = _api()

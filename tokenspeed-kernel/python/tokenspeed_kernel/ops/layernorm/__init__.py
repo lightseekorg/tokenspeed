@@ -214,7 +214,7 @@ def grouped_rmsnorm(
 
 def nextn_input_rmsnorm(
     embed_weight: torch.Tensor,
-    input_ids: torch.Tensor,
+    input_ids: torch.Tensor | None,
     positions: torch.Tensor | None,
     hidden_states: torch.Tensor,
     enorm_weight: torch.Tensor,
@@ -227,14 +227,16 @@ def nextn_input_rmsnorm(
     """A column window of a NextN (MTP) layer's ``eh_proj`` input.
 
     Row ``t`` of the whole input is ``[enorm(e_t) | hnorm(hidden_t)]``, where
-    ``e_t`` is ``embed_weight[input_ids[t]]``, zero where ``positions[t] ==
-    0`` when ``positions`` is given; this returns its columns
+    ``e_t`` is ``embed_weight[input_ids[t]]`` (``embed_weight[t]`` without
+    ids), zero where ``positions[t] == 0`` when ``positions`` is given; this returns its columns
     ``[column_start, column_start + width)`` in one launch, bit-identical to
     the gather, the two ``rmsnorm`` calls and their concatenation.
 
     Args:
-        embed_weight: The whole ``[vocab, hidden]`` embedding table.
-        input_ids: ``[rows]`` token ids.
+        embed_weight: The whole ``[vocab, hidden]`` embedding table, or with
+            ``input_ids`` None the rows' ``[rows, hidden]`` embeddings (such
+            as a vocab-parallel lookup's reduced rows).
+        input_ids: ``[rows]`` token ids, or None.
         positions: ``[rows]`` positions, or None for no mask.
         hidden_states: ``[rows, hidden]`` target hidden states.
         enorm_weight: ``[hidden]`` embedding norm weight.

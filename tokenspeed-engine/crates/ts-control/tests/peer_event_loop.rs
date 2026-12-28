@@ -25,7 +25,7 @@ use std::{
     collections::{HashMap, VecDeque},
     ffi::CString,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Mutex as StdMutex, Once,
     },
     thread,
@@ -390,10 +390,16 @@ struct DeviceHooks {
     complete_ready: Option<Arc<AtomicBool>>,
     fail_complete_ready: Option<Arc<AtomicBool>>,
     events: Option<Arc<StdMutex<Vec<String>>>>,
+    hold_state_commits: Option<Arc<AtomicBool>>,
+    saw_state_commit: Option<Arc<AtomicBool>>,
+    hold_copy_forward: Option<Arc<AtomicBool>>,
+    saw_copy_forward: Option<Arc<AtomicBool>>,
+    forward_count: Option<Arc<AtomicU64>>,
 }
 struct HookedDevice {
     gen: HashMap<String, i32>,
     acks: Vec<CacheEvent>,
+    held_state_commits: Vec<CacheEvent>,
     hooks: Arc<DeviceHooks>,
 }
 impl DataPlane for HookedDevice {
@@ -409,25 +415,51 @@ impl DataPlane for HookedDevice {
         plan: ExecutionPlan,
         d: &Dispatch<'_>,
     ) -> Result<Option<ForwardResult>, DataPlaneError> {
+        if plan.has_pages_to_copy() {
+            if let Some(saw) = &self.hooks.saw_copy_forward {
+                saw.store(true, Ordering::Release);
+            }
+        }
         if let Some(fence) = &self.hooks.peer_fence {
             if !plan.peer_fetches().is_empty() {
                 fence.ready();
             }
         }
-        self.acks
-            .extend(plan.cache_ops().into_iter().map(|op| CacheEvent {
-                kind: match op.kind {
-                    CacheOpKind::WriteBack => CacheEventKind::WriteBackDone,
-                    CacheOpKind::LoadBack => CacheEventKind::LoadBackDone,
-                    CacheOpKind::SnapshotStore => CacheEventKind::SnapshotDone,
-                    CacheOpKind::SnapshotRestore => CacheEventKind::RestoreDone,
-                    _ => unreachable!(),
-                },
+        let hold_state_commits = self
+            .hooks
+            .hold_state_commits
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire));
+        for op in plan.cache_ops() {
+            let kind = match op.kind {
+                CacheOpKind::WriteBack => CacheEventKind::WriteBackDone,
+                CacheOpKind::LoadBack => CacheEventKind::LoadBackDone,
+                CacheOpKind::SnapshotStore => CacheEventKind::SnapshotDone,
+                CacheOpKind::SnapshotRestore => CacheEventKind::RestoreDone,
+                CacheOpKind::StateCommit => {
+                    if let Some(saw) = &self.hooks.saw_state_commit {
+                        saw.store(true, Ordering::Release);
+                    }
+                    CacheEventKind::StateCommitDone
+                }
+                _ => unreachable!(),
+            };
+            let event = CacheEvent {
+                kind,
                 op_id: op.op_id,
-            }));
+            };
+            if op.kind == CacheOpKind::StateCommit && hold_state_commits {
+                self.held_state_commits.push(event);
+            } else {
+                self.acks.push(event);
+            }
+        }
         let Some(b) = d.forward else {
             return Ok(None);
         };
+        if let Some(count) = &self.hooks.forward_count {
+            count.fetch_add(1, Ordering::AcqRel);
+        }
         if let Some(log) = &self.hooks.events {
             let mut entries = log.lock().unwrap();
             for rid in &b.request_ids {
@@ -447,8 +479,22 @@ impl DataPlane for HookedDevice {
     fn wait_for_completion(
         &self,
         _p: &ForwardResult,
-        _timeout: Duration,
+        timeout: Duration,
     ) -> Result<bool, DataPlaneError> {
+        if self
+            .hooks
+            .saw_copy_forward
+            .as_ref()
+            .is_some_and(|saw| saw.load(Ordering::Acquire))
+            && self
+                .hooks
+                .hold_copy_forward
+                .as_ref()
+                .is_some_and(|hold| hold.load(Ordering::Acquire))
+        {
+            thread::sleep(timeout.min(Duration::from_millis(2)));
+            return Ok(false);
+        }
         Ok(true)
     }
     fn supports_async_complete(&self) -> bool {
@@ -473,7 +519,16 @@ impl DataPlane for HookedDevice {
         Ok(p)
     }
     fn poll_cache_events(&mut self) -> Result<Vec<CacheEvent>, DataPlaneError> {
-        Ok(std::mem::take(&mut self.acks))
+        let mut ready = std::mem::take(&mut self.acks);
+        if !self
+            .hooks
+            .hold_state_commits
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            ready.append(&mut self.held_state_commits);
+        }
+        Ok(ready)
     }
     fn replay_retirement_enabled(&self) -> bool {
         false
@@ -652,6 +707,7 @@ fn spawn_rank(
             HookedDevice {
                 gen: HashMap::new(),
                 acks: Vec::new(),
+                held_state_commits: Vec::new(),
                 hooks,
             },
             fe.map(|state| ChannelFrontend { state }),
@@ -1301,6 +1357,15 @@ fn mixed_remappable_participation_refuses_memory_and_weight_calls() {
 
 #[test]
 fn a_live_reader_rediscovers_the_holder_and_fences_reused_transport_addresses() {
+    reused_transport_address_case(true);
+}
+
+#[test]
+fn a_non_remappable_reader_fences_reused_transport_addresses_and_reads_fresh_ones() {
+    reused_transport_address_case(false);
+}
+
+fn reused_transport_address_case(remappable: bool) {
     use ts_control::peer::{geometry::Spans, read::PageReader};
 
     const STRIDE: u64 = 32_768;
@@ -1334,13 +1399,26 @@ fn a_live_reader_rediscovers_the_holder_and_fences_reused_transport_addresses() 
     }
 
     let stop = Arc::new(AtomicBool::new(false));
-    let start = |initial, layouts, reader: Arc<dyn PageReader>| {
-        let listener = PeerListener::bind("127.0.0.1", 0).unwrap();
-        let name = format!("127.0.0.1:{}", listener.port());
-        let scheduler = Arc::new(Mutex::new(configured_peer_scheduler(&name, 1, "Fused")));
+    let start = |port,
+                 incarnation,
+                 initial,
+                 layouts: Option<VecDeque<Arc<Replica>>>,
+                 reader: Arc<dyn PageReader>,
+                 rank_stop: Arc<AtomicBool>| {
+        let listener = PeerListener::bind("127.0.0.1", port).unwrap();
+        let bound_port = listener.port();
+        let name = format!("127.0.0.1:{bound_port}");
+        let scheduler = Arc::new(Mutex::new(configured_peer_scheduler(
+            &name,
+            incarnation,
+            "Fused",
+        )));
         let probe = Arc::new(MemoryProbe::default());
         let mut peer = Peer::start(
-            peer_settings(&name),
+            PeerSettings {
+                incarnation,
+                ..peer_settings(&name)
+            },
             0,
             initial,
             Some(listener),
@@ -1352,12 +1430,15 @@ fn a_live_reader_rediscovers_the_holder_and_fences_reused_transport_addresses() 
             300_000,
         )
         .unwrap();
-        peer.enable_memory_transitions(Box::new(TestRegistration {
-            probe: probe.clone(),
-            layouts,
-            fail: false,
-            wait_for: None,
-        }));
+        let memory = layouts.map(|layouts| {
+            peer.enable_memory_transitions(Box::new(TestRegistration {
+                probe: probe.clone(),
+                layouts,
+                fail: false,
+                wait_for: None,
+            }));
+            probe.clone()
+        });
         peer.start_versioned_progress(None).unwrap();
         let frontend = Arc::new(FrontendState::default());
         let listener = Listener::bind("127.0.0.1").unwrap();
@@ -1372,13 +1453,13 @@ fn a_live_reader_rediscovers_the_holder_and_fences_reused_transport_addresses() 
             Some(frontend.clone()),
             Arc::new(DeviceHooks {
                 peer_fence: Some(peer.fence()),
-                memory: Some(probe.clone()),
+                memory,
                 ..DeviceHooks::default()
             }),
             Some(peer),
             None,
             0,
-            stop.clone(),
+            rank_stop,
         );
         (
             MemoryRank {
@@ -1388,35 +1469,25 @@ fn a_live_reader_rediscovers_the_holder_and_fences_reused_transport_addresses() 
                 endpoint: name,
             },
             scheduler,
+            bound_port,
         )
     };
     let arena = Arena::new(6 * STRIDE as usize);
     for (base, byte) in [(STRIDE, 11), (2 * STRIDE, 22), (3 * STRIDE, 33)] {
         arena.write(base, &[byte; PAGE_BYTES as usize * PAGES]);
     }
-    let (holder_a, _) = start(
-        test_layout(STRIDE, "reused"),
-        [test_layout(2 * STRIDE, "a-new")].into(),
-        Arc::new(arena.clone()),
-    );
-    let (holder_b, _) = start(
-        test_layout(4 * STRIDE, "b-old"),
-        [
-            test_layout(3 * STRIDE, "reused"),
-            test_layout(3 * STRIDE, "b-new"),
-        ]
-        .into(),
-        Arc::new(arena.clone()),
-    );
     let (native, reads) = mpsc::channel();
-    let (reader, scheduler) = start(
+    let (reader, scheduler, _) = start(
+        0,
+        1,
         test_layout(5 * STRIDE, "reader"),
-        VecDeque::new(),
+        remappable.then(VecDeque::new),
         Arc::new(CachingReader {
-            arena,
+            arena: arena.clone(),
             bases: StdMutex::default(),
             reads: native,
         }),
+        stop.clone(),
     );
 
     let prefix: Vec<_> = (1..=48 * PAGE).collect();
@@ -1424,25 +1495,8 @@ fn a_live_reader_rediscovers_the_holder_and_fences_reused_transport_addresses() 
         rank.frontend.push(add_req(rid, prefix.clone(), 1));
         assert_eq!(rank.frontend.wait_finished(rid), "length");
     };
-    let cycle = |rank: &MemoryRank, previous_replies| {
-        rank.frontend.push(release_kv());
-        assert!(
-            matches!(&rank.frontend.wait_replies(previous_replies + 1)[previous_replies],
-                         ControlOutput::ReleaseMemoryOccupation(reply) if reply.success)
-        );
-        rank.frontend.push(resume_kv());
-        assert!(
-            matches!(&rank.frontend.wait_replies(previous_replies + 2)[previous_replies + 1],
-                         ControlOutput::ResumeMemoryOccupation(reply) if reply.success)
-        );
-        rank.frontend.push(resume_scheduler());
-        assert!(
-            matches!(&rank.frontend.wait_replies(previous_replies + 3)[previous_replies + 2],
-                         ControlOutput::ResumeScheduler(reply) if reply.success)
-        );
-    };
     let mut flush_count = 0;
-    let mut read = |endpoint: &str, rid, expected_hits: usize| {
+    let mut try_read = |endpoint: &str, rid: &str| -> (u64, Vec<(String, Vec<u8>)>) {
         reader.frontend.push(EngineRequest::Control(Box::new(
             ControlRequest::FlushCache(FlushCacheReqInput {
                 rid: None,
@@ -1451,7 +1505,7 @@ fn a_live_reader_rediscovers_the_holder_and_fences_reused_transport_addresses() 
         )));
         flush_count += 1;
         assert!(
-            matches!(&reader.frontend.wait_replies(flush_count)[flush_count-1],
+            matches!(&reader.frontend.wait_replies(flush_count)[flush_count - 1],
                          ControlOutput::FlushCache(reply) if reply.success)
         );
         let mut tokens = prefix.clone();
@@ -1467,14 +1521,18 @@ fn a_live_reader_rediscovers_the_holder_and_fences_reused_transport_addresses() 
         let landed = scheduler.lock().peer_stats().landed_tokens - before;
         let outputs = reader.frontend.finished.lock().unwrap();
         let output = &outputs[rid];
-        assert_eq!(landed, expected_hits as u64, "{rid}");
         assert_eq!(output.cached_tokens, landed as i64, "{rid}");
         assert_eq!(output.output_ids.len(), 1, "{rid}");
         eprintln!(
             "{rid}: peer={landed} cached={} output={:?}",
             output.cached_tokens, output.output_ids
         );
-        reads.try_iter().collect::<Vec<_>>()
+        (landed, reads.try_iter().collect())
+    };
+    let mut read = |endpoint: &str, rid, expected_hits: usize| {
+        let (landed, reports) = try_read(endpoint, rid);
+        assert_eq!(landed, expected_hits as u64, "{rid}");
+        reports
     };
     let check_bytes = |reports: Vec<(String, Vec<u8>)>, session, value| {
         assert!(!reports.is_empty(), "no Device READ for {session}");
@@ -1485,53 +1543,178 @@ fn a_live_reader_rediscovers_the_holder_and_fences_reused_transport_addresses() 
         }
     };
 
-    assert!(read(&holder_a.endpoint, "cold", 0).is_empty());
-    seed(&holder_a, "seed-a");
-    check_bytes(
-        read(&holder_a.endpoint, "read-a", prefix.len()),
-        "reused",
-        11,
-    );
-    cycle(&holder_a, 0);
-    seed(&holder_a, "seed-a-recovered");
-    check_bytes(
-        read(&holder_a.endpoint, "first-after-resume", prefix.len()),
-        "a-new",
-        22,
-    );
-
-    {
-        let outputs = reader.frontend.finished.lock().unwrap();
-        assert_eq!(
-            outputs["first-after-resume"].output_ids,
-            outputs["read-a"].output_ids
+    let mut holders = Vec::new();
+    if remappable {
+        let (holder_a, _, _) = start(
+            0,
+            1,
+            test_layout(STRIDE, "reused"),
+            Some([test_layout(2 * STRIDE, "a-new")].into()),
+            Arc::new(arena.clone()),
+            stop.clone(),
         );
+        let (holder_b, _, _) = start(
+            0,
+            1,
+            test_layout(4 * STRIDE, "b-old"),
+            Some(
+                [
+                    test_layout(3 * STRIDE, "reused"),
+                    test_layout(3 * STRIDE, "b-new"),
+                ]
+                .into(),
+            ),
+            Arc::new(arena),
+            stop.clone(),
+        );
+        let cycle = |rank: &MemoryRank, previous_replies| {
+            rank.frontend.push(release_kv());
+            assert!(
+                matches!(&rank.frontend.wait_replies(previous_replies + 1)[previous_replies],
+                             ControlOutput::ReleaseMemoryOccupation(reply) if reply.success)
+            );
+            rank.frontend.push(resume_kv());
+            assert!(
+                matches!(&rank.frontend.wait_replies(previous_replies + 2)[previous_replies + 1],
+                             ControlOutput::ResumeMemoryOccupation(reply) if reply.success)
+            );
+            rank.frontend.push(resume_scheduler());
+            assert!(
+                matches!(&rank.frontend.wait_replies(previous_replies + 3)[previous_replies + 2],
+                             ControlOutput::ResumeScheduler(reply) if reply.success)
+            );
+        };
+
+        assert!(read(&holder_a.endpoint, "cold", 0).is_empty());
+        seed(&holder_a, "seed-a");
+        check_bytes(
+            read(&holder_a.endpoint, "read-a", prefix.len()),
+            "reused",
+            11,
+        );
+        cycle(&holder_a, 0);
+        seed(&holder_a, "seed-a-recovered");
+        check_bytes(
+            read(&holder_a.endpoint, "first-after-resume", prefix.len()),
+            "a-new",
+            22,
+        );
+        {
+            let outputs = reader.frontend.finished.lock().unwrap();
+            assert_eq!(
+                outputs["first-after-resume"].output_ids,
+                outputs["read-a"].output_ids
+            );
+        }
+
+        cycle(&holder_b, 0);
+        seed(&holder_b, "seed-b-reused");
+        let failed = scheduler.lock().peer_stats().failed_landings;
+        assert!(read(&holder_b.endpoint, "reused-address", 0).is_empty());
+        assert_eq!(scheduler.lock().peer_stats().failed_landings, failed + 1);
+        cycle(&holder_b, 3);
+        seed(&holder_b, "seed-b-fresh");
+        check_bytes(
+            read(&holder_b.endpoint, "first-b-fresh", prefix.len()),
+            "b-new",
+            33,
+        );
+        // A listener which never serves discovery must fall back under the lookup budget.
+        let unavailable = PeerListener::bind("127.0.0.1", 0).unwrap();
+        assert!(read(
+            &format!("127.0.0.1:{}", unavailable.port()),
+            "unavailable",
+            0
+        )
+        .is_empty());
+        holders.extend([holder_a, holder_b]);
+    } else {
+        // Non-remappable holder restarts on the same endpoint across incarnations
+        // 1 -> 2 (reusing "reused") -> 3 (fresh "a-fresh"), exercising cached
+        // generation mismatch, rediscovery, session fencing, and recovery.
+        let stop_a1 = Arc::new(AtomicBool::new(false));
+        let (holder_a1, _, holder_a_port) = start(
+            0,
+            1,
+            test_layout(STRIDE, "reused"),
+            None,
+            Arc::new(arena.clone()),
+            stop_a1.clone(),
+        );
+        let endpoint_a = holder_a1.endpoint.clone();
+        seed(&holder_a1, "seed-a-1");
+        check_bytes(read(&endpoint_a, "read-a-1", prefix.len()), "reused", 11);
+        stop_a1.store(true, Ordering::Relaxed);
+        holder_a1.thread.join().unwrap().unwrap();
+
+        let stop_a2 = Arc::new(AtomicBool::new(false));
+        let (holder_a2, _, _) = start(
+            holder_a_port,
+            2,
+            test_layout(2 * STRIDE, "reused"),
+            None,
+            Arc::new(arena.clone()),
+            stop_a2.clone(),
+        );
+        seed(&holder_a2, "seed-a-2");
+        // After the holder restarts on the same endpoint, the reader's PUSH
+        // socket reconnects, observes a miss on cached incarnation 1,
+        // rediscovers incarnation 2, and must reject the reused session without
+        // issuing any native read.
+        let failed = scheduler.lock().peer_stats().failed_landings;
+        for attempt in 0..5 {
+            let (landed, reports) = try_read(&endpoint_a, &format!("a-reused-{attempt}"));
+            assert_eq!(landed, 0);
+            assert!(reports.is_empty());
+            if scheduler.lock().peer_stats().failed_landings > failed {
+                break;
+            }
+        }
+        assert_eq!(scheduler.lock().peer_stats().failed_landings, failed + 1);
+        stop_a2.store(true, Ordering::Relaxed);
+        holder_a2.thread.join().unwrap().unwrap();
+
+        let (holder_a3, _, _) = start(
+            holder_a_port,
+            3,
+            test_layout(2 * STRIDE, "a-fresh"),
+            None,
+            Arc::new(arena.clone()),
+            stop.clone(),
+        );
+        seed(&holder_a3, "seed-a-3");
+        let mut landed_fresh = Vec::new();
+        for attempt in 0..5 {
+            let (landed, reports) = try_read(&endpoint_a, &format!("a-fresh-{attempt}"));
+            if landed == prefix.len() as u64 {
+                landed_fresh = reports;
+                break;
+            }
+            assert_eq!(landed, 0);
+            assert!(reports.is_empty());
+        }
+        check_bytes(landed_fresh, "a-fresh", 22);
+
+        let (holder_b_reused, _, _) = start(
+            0,
+            1,
+            test_layout(3 * STRIDE, "reused"),
+            None,
+            Arc::new(arena),
+            stop.clone(),
+        );
+        seed(&holder_b_reused, "seed-b-reused");
+        let failed = scheduler.lock().peer_stats().failed_landings;
+        let (landed, reports) = try_read(&holder_b_reused.endpoint, "b-reused-rejected");
+        assert_eq!(landed, 0);
+        assert!(reports.is_empty());
+        assert_eq!(scheduler.lock().peer_stats().failed_landings, failed + 1);
+        holders.extend([holder_a3, holder_b_reused]);
     }
 
-    cycle(&holder_b, 0);
-    seed(&holder_b, "seed-b-reused");
-    let failed = scheduler.lock().peer_stats().failed_landings;
-    assert!(read(&holder_b.endpoint, "reused-address", 0).is_empty());
-    assert_eq!(scheduler.lock().peer_stats().failed_landings, failed + 1);
-    cycle(&holder_b, 3);
-    seed(&holder_b, "seed-b-fresh");
-    check_bytes(
-        read(&holder_b.endpoint, "first-b-fresh", prefix.len()),
-        "b-new",
-        33,
-    );
-    // A listener which never serves discovery must fall back under the lookup budget.
-    let unavailable = PeerListener::bind("127.0.0.1", 0).unwrap();
-    assert!(read(
-        &format!("127.0.0.1:{}", unavailable.port()),
-        "unavailable",
-        0
-    )
-    .is_empty());
     assert!(reader.probe.events().is_empty());
-
     stop.store(true, Ordering::Relaxed);
-    for rank in [reader, holder_a, holder_b] {
+    for rank in std::iter::once(reader).chain(holders) {
         rank.thread.join().unwrap().unwrap();
     }
 }
@@ -1823,9 +2006,153 @@ fn fused_peer_engine_keeps_blocking_commit_without_async_poll() {
     handle.join().unwrap().unwrap();
 }
 
-fn make_lookup_prompt(mut prefix: Vec<i32>) -> ts_control::peer::wire::Prompt {
+const COMPACTION_PAGE: i32 = 8;
+const COMPACTION_PARENTS: usize = 29;
+const COMPACTION_HOST_PAGES: usize = 33;
+
+fn compaction_peer_scheduler(name: &str, incarnation: u64) -> Scheduler {
+    interpreter();
+    Python::attach(|py| {
+        let code = format!(
+            "import tokenspeed_scheduler as ts\n\
+             cfg = ts.SchedulerConfig()\n\
+             cfg.role = ts.SchedulerConfig.Role.Fused\n\
+             cfg.prefix_granularity = {COMPACTION_PAGE}\n\
+             cfg.max_scheduled_tokens = 64\n\
+             cfg.max_batch_size = 64\n\
+             cfg.max_resident_requests = 64\n\
+             cfg.decode_input_tokens = 1\n\
+             cfg.overlap_schedule_depth = 0\n\
+             cfg.num_device_pages = {}\n\
+             cfg.num_snapshot_pages = 1\n\
+             cfg.max_retracted_requests = 0\n\
+             cfg.disable_l2_cache = False\n\
+             cfg.num_host_pages = {COMPACTION_HOST_PAGES}\n\
+             cfg.host_group_packing = [2, 1]\n\
+             cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack\n\
+             cfg.cache_groups = [\n\
+               ts.CacheGroupConfig(group_id='full_attention', block_granularity={COMPACTION_PAGE}, \
+                 total_pages={}, cache_blocks_per_lcm_block=2, attn_kind=ts.AttnKind.Full, \
+                 transfer_policy=ts.CacheTransferPolicy.FullSuffix),\n\
+               ts.CacheGroupConfig(group_id='sliding', block_granularity={COMPACTION_PAGE}, \
+                 total_pages={}, attn_kind=ts.AttnKind.SlidingWindow, sliding_window_tokens=64, \
+                 transfer_policy=ts.CacheTransferPolicy.FullSuffix),\n\
+             ]\n\
+             cfg.peer_config = ts.PeerConfig(name='{name}', incarnation={incarnation}, max_leases=16, \
+               lookup_timeout_us=2_000_000, min_fetch_tokens={COMPACTION_PAGE}, \
+               landing_tier=ts.PeerLandingTier.Host, max_host_landing_bytes=64 * {PAGE_BYTES}, \
+               host_block_bytes=[{PAGE_BYTES}, {PAGE_BYTES}], host_rank_count=1, \
+               host_ready_timeout_us=1_000_000, versioned_shards=True)\n\
+             result = ts.Scheduler(cfg)\n",
+            COMPACTION_PARENTS + 1,
+            (COMPACTION_PARENTS + 1) * 2,
+            COMPACTION_PARENTS + 1,
+        );
+        let g = PyDict::new(py);
+        py.run(&CString::new(code).unwrap(), Some(&g), None)
+            .unwrap();
+        Scheduler::from_python(&g.get_item("result").unwrap().unwrap()).unwrap()
+    })
+}
+
+fn compaction_layout(base: u64, session: &str) -> Arc<Replica> {
+    let full_pages = (COMPACTION_PARENTS + 1) * 2;
+    let sliding_pages = COMPACTION_PARENTS + 1;
+    let lcm_bytes = 2 * PAGE_BYTES;
+    let contract = serde_json::json!({
+        "plan": {
+            "prefix_granularity": COMPACTION_PAGE,
+            "lcm_block_bytes": lcm_bytes,
+            "num_lcm_blocks": COMPACTION_PARENTS,
+            "groups": [
+                {"group_id": "full_attention", "cache_blocks_per_lcm_block": 2, "page_count": full_pages},
+                {"group_id": "sliding", "cache_blocks_per_lcm_block": 1, "page_count": sliding_pages}
+            ],
+            "planes": [
+                {"plane_id": "kv0", "bytes_per_lcm_block": lcm_bytes, "arena_offset_bytes": 0},
+                {"plane_id": "kv1", "bytes_per_lcm_block": PAGE_BYTES, "arena_offset_bytes": 0}
+            ],
+            "fields": [
+                {"group_id": "full_attention", "field_id": "layer.0.kv", "plane_id": "kv0",
+                 "shape": [COMPACTION_PAGE, 8], "dtype": "uint8", "field_offset_bytes": 0, "page_stride_bytes": PAGE_BYTES},
+                {"group_id": "sliding", "field_id": "layer.1.kv", "plane_id": "kv1",
+                 "shape": [COMPACTION_PAGE, 8], "dtype": "uint8", "field_offset_bytes": 0, "page_stride_bytes": PAGE_BYTES}
+            ],
+            "resident_block_bytes": null
+        },
+        "group_specs": [
+            {"group_id": "full_attention", "attn_kind": "full_history", "rows_per_page": COMPACTION_PAGE,
+             "entry_stride_tokens": 1, "sliding_window_tokens": null, "replayable": false,
+             "transfer_policy": "full_suffix", "shard_count": 1},
+            {"group_id": "sliding", "attn_kind": "sliding_window", "rows_per_page": COMPACTION_PAGE,
+             "entry_stride_tokens": 1, "sliding_window_tokens": 64, "replayable": false,
+             "transfer_policy": "full_suffix", "shard_count": 1}
+        ],
+        "transfer_schema": {"fields": []},
+        "field_addresses": null
+    });
+    let full_bytes = full_pages as u64 * PAGE_BYTES;
+    let sliding_bytes = sliding_pages as u64 * PAGE_BYTES;
+    let host_base = base + full_bytes + sliding_bytes;
+    let host_bytes = COMPACTION_HOST_PAGES as u64 * lcm_bytes;
+    let member = Member {
+        geometry: RankGeometry {
+            session: session.into(),
+            device: vec![
+                DeviceField {
+                    group_id: 0,
+                    field_id: "layer.0.kv".into(),
+                    address: base,
+                    page_stride: PAGE_BYTES,
+                    bytes: PAGE_BYTES,
+                },
+                DeviceField {
+                    group_id: 1,
+                    field_id: "layer.1.kv".into(),
+                    address: base + full_bytes,
+                    page_stride: PAGE_BYTES,
+                    bytes: PAGE_BYTES,
+                },
+            ],
+            host: Some(HostPool {
+                address: host_base,
+                groups: vec![
+                    HostGroup {
+                        parent_bytes: lcm_bytes,
+                        packing: 2,
+                        block_bytes: PAGE_BYTES,
+                        field_offsets: vec![("layer.0.kv".into(), 0)],
+                    },
+                    HostGroup {
+                        parent_bytes: lcm_bytes,
+                        packing: 1,
+                        block_bytes: PAGE_BYTES,
+                        field_offsets: vec![("layer.1.kv".into(), 0)],
+                    },
+                ],
+            }),
+            push: None,
+        },
+        bounds: vec![full_pages as i64, sliding_pages as i64],
+        disk_bounds: vec![],
+        regions: vec![(base, full_bytes + sliding_bytes + host_bytes)],
+    };
+    Arc::new(
+        Replica::register(
+            [9; 32],
+            contract.to_string().as_bytes(),
+            &[member.encode(0)],
+            true,
+        )
+        .unwrap(),
+    )
+}
+
+fn make_lookup_prompt_with(
+    mut sched: Scheduler,
+    mut prefix: Vec<i32>,
+) -> ts_control::peer::wire::Prompt {
     prefix.push(999_999);
-    let mut sched = configured_peer_scheduler("probe-reader:1", 99, "Fused");
     sched
         .submit_requests(&[ts_scheduler::RequestSpec {
             admission_id: 0,
@@ -1871,6 +2198,507 @@ fn discover_holder(
         }
         other => panic!("expected LayoutReply, got {other:?}"),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lookup_and_pin_prompt(
+    probe: &ts_control::peer::net::PeerNet,
+    replies: &mpsc::Receiver<Vec<bytes::Bytes>>,
+    holder_endpoint: &str,
+    reader_gen: &ts_control::peer::v1::Generation,
+    holder_gen: &ts_control::peer::v1::Generation,
+    semantic: [u8; 32],
+    digest: [u8; 32],
+    lease: u64,
+    prompt: ts_control::peer::wire::Prompt,
+) -> (
+    ts_control::peer::v1::Key,
+    ts_control::peer::v1::Offer,
+    Vec<ts_scheduler::PeerPageView>,
+    bool,
+) {
+    use ts_control::peer::v1::{Closure, Disposition, Key, Message};
+
+    let key = Key {
+        reader: reader_gen.clone(),
+        holder: holder_gen.clone(),
+        lease,
+    };
+    probe
+        .versioned(
+            holder_endpoint,
+            &Message::Lookup(key.clone(), semantic, digest, digest, prompt),
+        )
+        .unwrap();
+    let frames = replies
+        .recv_timeout(Duration::from_secs(3))
+        .expect("holder did not reply to Lookup");
+    let Some(Message::Offered(k, Some((offer, _, pages)))) = Message::decode(&frames[1], true)
+    else {
+        panic!(
+            "expected Offered hit for lease {lease}, got {:?}",
+            Message::decode(&frames[1], true)
+        );
+    };
+    assert_eq!(k, key);
+    probe
+        .versioned(holder_endpoint, &Message::Pin(key.clone(), offer.clone()))
+        .unwrap();
+    let frames = replies
+        .recv_timeout(Duration::from_secs(3))
+        .expect("holder did not reply to Pin");
+    match Message::decode(&frames[1], true) {
+        Some(Message::Grant(k, o, ok)) => {
+            assert_eq!(k, key);
+            assert_eq!(o, offer);
+            if !ok {
+                let ack_frames = replies
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("holder did not emit rollback Ack after refused Pin");
+                assert_eq!(
+                    Message::decode(&ack_frames[1], true),
+                    Some(Message::Ack(
+                        key.clone(),
+                        offer.id,
+                        Disposition::Abort,
+                        Closure::Closed,
+                    ))
+                );
+            }
+            (key, offer, pages, ok)
+        }
+        other => panic!("expected Grant for lease {lease}, got {other:?}"),
+    }
+}
+
+fn release_offer(
+    probe: &ts_control::peer::net::PeerNet,
+    replies: &mpsc::Receiver<Vec<bytes::Bytes>>,
+    holder_endpoint: &str,
+    key: ts_control::peer::v1::Key,
+    offer_id: u64,
+) {
+    use ts_control::peer::v1::{Closure, Disposition, Message};
+
+    probe
+        .versioned(
+            holder_endpoint,
+            &Message::Release(key.clone(), offer_id, Disposition::Abort),
+        )
+        .unwrap();
+    let frames = replies
+        .recv_timeout(Duration::from_secs(3))
+        .expect("holder did not reply to Release");
+    assert_eq!(
+        Message::decode(&frames[1], true),
+        Some(Message::Ack(
+            key,
+            offer_id,
+            Disposition::Abort,
+            Closure::Closed,
+        ))
+    );
+}
+
+#[test]
+fn compaction_relocated_pages_wait_for_state_commit_fence_including_copies_only_plan() {
+    use ts_control::peer::{net::PeerNet, v1::Generation};
+    use ts_scheduler::PeerTier;
+
+    for copies_only in [false, true] {
+        let stop = Arc::new(AtomicBool::new(false));
+        let arena = Arena::new(200_000);
+        let pl = PeerListener::bind("127.0.0.1", 0).unwrap();
+        let holder_name = format!("127.0.0.1:{}", pl.port());
+        let scheduler = Arc::new(Mutex::new(compaction_peer_scheduler(&holder_name, 1)));
+        let layout = compaction_layout(4096, "local");
+        let mut peer = Peer::start(
+            peer_settings(&holder_name),
+            0,
+            layout,
+            Some(pl),
+            scheduler.clone(),
+            PeerTransfers {
+                reader: Arc::new(arena),
+                pusher: Arc::new(NoPushes),
+            },
+            300_000,
+        )
+        .unwrap();
+        peer.start_versioned_progress(None).unwrap();
+
+        let fe = Arc::new(FrontendState::default());
+        // Queue all eight one-page seeds before starting the loop so they are
+        // admitted in one plan, leaving eight [cached | hole] history parents.
+        for k in 0..8 {
+            let base = 100 + 50 * k;
+            let rid = format!("a{k}");
+            fe.push(add_req(&rid, (base..base + COMPACTION_PAGE).collect(), 1));
+        }
+        let hold_state_commits = Arc::new(AtomicBool::new(false));
+        let saw_state_commit = Arc::new(AtomicBool::new(false));
+        let forward_count = Arc::new(AtomicU64::new(0));
+        let mesh = Listener::bind("127.0.0.1").unwrap();
+        let addr = format!("127.0.0.1:{}", mesh.port().unwrap());
+        let handle = spawn_rank(
+            0,
+            mesh,
+            vec![addr],
+            vec![0],
+            None,
+            scheduler.clone(),
+            Some(fe.clone()),
+            Arc::new(DeviceHooks {
+                peer_fence: Some(peer.fence()),
+                hold_state_commits: Some(hold_state_commits.clone()),
+                saw_state_commit: Some(saw_state_commit.clone()),
+                forward_count: Some(forward_count.clone()),
+                ..DeviceHooks::default()
+            }),
+            Some(peer),
+            None,
+            0,
+            stop.clone(),
+        );
+
+        for k in 0..8 {
+            assert_eq!(fe.wait_finished(&format!("a{k}")), "length");
+        }
+
+        let (tx, replies) = mpsc::channel();
+        let probe = PeerNet::start("127.0.0.1", 0, tx).unwrap();
+        let callback = format!("127.0.0.1:{}", probe.port());
+        let reader_gen = Generation {
+            name: callback.clone(),
+            incarnation: 7,
+            epoch: 1,
+        };
+        let (holder_gen, semantic, digest) =
+            discover_holder(&probe, &replies, &holder_name, &callback);
+        let mut lease = 1u64;
+
+        // Pin all eight seed prefixes via real peer leases.
+        let mut seed_leases = Vec::new();
+        for k in 0..8 {
+            let base = 100 + 50 * k;
+            let prefix: Vec<i32> = (base..base + COMPACTION_PAGE).collect();
+            let prompt = make_lookup_prompt_with(compaction_peer_scheduler("probe:1", 99), prefix);
+            let (k_offer, offer, _, ok) = lookup_and_pin_prompt(
+                &probe,
+                &replies,
+                &holder_name,
+                &reader_gen,
+                &holder_gen,
+                semantic,
+                digest,
+                lease,
+                prompt,
+            );
+            lease += 1;
+            assert!(ok, "seed pin a{k} must succeed");
+            seed_leases.push((k_offer, offer.id));
+        }
+
+        // Submit R (126 tokens, 64-token chunk). Chunk 1 finishes and publishes
+        // R's first 64 tokens while a0..a7 remain pinned.
+        let prompt_r: Vec<i32> = (3000..3126).collect();
+        fe.push(add_req("R", prompt_r.clone(), 1));
+        let wait = Instant::now();
+        loop {
+            let lookup_prompt = make_lookup_prompt_with(
+                compaction_peer_scheduler("probe:1", 99),
+                prompt_r[..64].to_vec(),
+            );
+            let key = ts_control::peer::v1::Key {
+                reader: reader_gen.clone(),
+                holder: holder_gen.clone(),
+                lease,
+            };
+            lease += 1;
+            probe
+                .versioned(
+                    &holder_name,
+                    &ts_control::peer::v1::Message::Lookup(
+                        key,
+                        semantic,
+                        digest,
+                        digest,
+                        lookup_prompt,
+                    ),
+                )
+                .unwrap();
+            let frames = replies
+                .recv_timeout(Duration::from_secs(3))
+                .expect("holder did not reply while waiting for R chunk 1 publication");
+            if let Some(ts_control::peer::v1::Message::Offered(_, Some((offer, _, _)))) =
+                ts_control::peer::v1::Message::decode(&frames[1], true)
+            {
+                if offer.end == 64 {
+                    break;
+                }
+            }
+            assert!(
+                wait.elapsed() < Duration::from_secs(5),
+                "R's first chunk never published (copies_only={copies_only})"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Hold StateCommitDone and release enough seed leases to trigger
+        // lone-request compaction relocating R's published page. Keeping a0,
+        // a6, and a7 pinned leaves the retry short of sliding parents, yielding
+        // a copies-only compaction plan with no forward.
+        let forwards_before_compaction = forward_count.load(Ordering::Acquire);
+        hold_state_commits.store(true, Ordering::Release);
+        let release_end = if copies_only { 6 } else { 8 };
+        for (k_offer, offer_id) in seed_leases.drain(1..release_end) {
+            release_offer(&probe, &replies, &holder_name, k_offer, offer_id);
+        }
+
+        let wait = Instant::now();
+        while !saw_state_commit.load(Ordering::Acquire) {
+            assert!(
+                wait.elapsed() < Duration::from_secs(5),
+                "compaction never emitted StateCommit (copies_only={copies_only})"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        if copies_only {
+            // Abort R so the holder goes idle with zero forwards following the
+            // copies-only compaction plan.
+            fe.push(EngineRequest::Abort(vec!["R".to_owned()]));
+            let wait = Instant::now();
+            while scheduler.lock().request_token_size("R") != -1 {
+                assert!(
+                    wait.elapsed() < Duration::from_secs(5),
+                    "R did not retire after abort in copies_only mode"
+                );
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(
+                forward_count.load(Ordering::Acquire),
+                forwards_before_compaction,
+                "copies-only compaction must not require any forward"
+            );
+        } else {
+            assert_eq!(fe.wait_finished("R"), "length");
+        }
+
+        // While StateCommitDone is withheld, PIN on R's relocated 64-token
+        // prefix must be refused...
+        let relocated_prompt = make_lookup_prompt_with(
+            compaction_peer_scheduler("probe:1", 99),
+            prompt_r[..64].to_vec(),
+        );
+        let (_, _, reloc_pages, reloc_ok) = lookup_and_pin_prompt(
+            &probe,
+            &replies,
+            &holder_name,
+            &reader_gen,
+            &holder_gen,
+            semantic,
+            digest,
+            lease,
+            relocated_prompt.clone(),
+        );
+        lease += 1;
+        assert!(reloc_pages.iter().any(|p| p.tier == PeerTier::Device));
+        assert!(
+            !reloc_ok,
+            "relocated Device page must not be pinnable before StateCommitDone (copies_only={copies_only})"
+        );
+
+        // ...while an unrelated settled Device prefix (a0) remains pinnable.
+        let unrelated_prompt = make_lookup_prompt_with(
+            compaction_peer_scheduler("probe:1", 99),
+            (100..100 + COMPACTION_PAGE).collect(),
+        );
+        let (unrel_key, unrel_offer, unrel_pages, unrel_ok) = lookup_and_pin_prompt(
+            &probe,
+            &replies,
+            &holder_name,
+            &reader_gen,
+            &holder_gen,
+            semantic,
+            digest,
+            lease,
+            unrelated_prompt,
+        );
+        lease += 1;
+        assert!(unrel_pages.iter().any(|p| p.tier == PeerTier::Device));
+        assert!(
+            unrel_ok,
+            "unrelated settled Device pages must stay pinnable during compaction commit (copies_only={copies_only})"
+        );
+        release_offer(&probe, &replies, &holder_name, unrel_key, unrel_offer.id);
+
+        // Release StateCommitDone (with zero forwards following in copies_only
+        // mode): the EventLoop polls StateCommitDone and the relocated prefix
+        // becomes pinnable without waiting for later traffic.
+        hold_state_commits.store(false, Ordering::Release);
+        let wait = Instant::now();
+        loop {
+            let (k_ok, o_ok, pages_ok, ok) = lookup_and_pin_prompt(
+                &probe,
+                &replies,
+                &holder_name,
+                &reader_gen,
+                &holder_gen,
+                semantic,
+                digest,
+                lease,
+                relocated_prompt.clone(),
+            );
+            lease += 1;
+            assert!(pages_ok.iter().any(|p| p.tier == PeerTier::Device));
+            if ok {
+                release_offer(&probe, &replies, &holder_name, k_ok, o_ok.id);
+                break;
+            }
+            assert!(
+                wait.elapsed() < Duration::from_secs(5),
+                "relocated Device prefix never became pinnable after StateCommitDone (copies_only={copies_only})"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        if copies_only {
+            assert_eq!(
+                forward_count.load(Ordering::Acquire),
+                forwards_before_compaction,
+                "copies-only compaction fence must retire without any subsequent forward"
+            );
+        }
+
+        for (k_offer, offer_id) in seed_leases {
+            release_offer(&probe, &replies, &holder_name, k_offer, offer_id);
+        }
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap().unwrap();
+    }
+}
+
+#[test]
+fn private_tail_copy_does_not_emit_state_commit_or_block_unrelated_device_pins() {
+    use ts_control::peer::{net::PeerNet, v1::Generation};
+    use ts_scheduler::PeerTier;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let arena = Arena::new(200_000);
+    let pl = PeerListener::bind("127.0.0.1", 0).unwrap();
+    let holder_name = format!("127.0.0.1:{}", pl.port());
+    let scheduler = Arc::new(Mutex::new(configured_peer_scheduler(
+        &holder_name,
+        1,
+        "Fused",
+    )));
+    let layout = test_layout(4096, "local");
+    let mut peer = Peer::start(
+        peer_settings(&holder_name),
+        0,
+        layout,
+        Some(pl),
+        scheduler.clone(),
+        PeerTransfers {
+            reader: Arc::new(arena),
+            pusher: Arc::new(NoPushes),
+        },
+        300_000,
+    )
+    .unwrap();
+    peer.start_versioned_progress(None).unwrap();
+
+    let fe = Arc::new(FrontendState::default());
+    let hold_copy_forward = Arc::new(AtomicBool::new(false));
+    let saw_copy_forward = Arc::new(AtomicBool::new(false));
+    let saw_state_commit = Arc::new(AtomicBool::new(false));
+    let mesh = Listener::bind("127.0.0.1").unwrap();
+    let addr = format!("127.0.0.1:{}", mesh.port().unwrap());
+    let handle = spawn_rank(
+        0,
+        mesh,
+        vec![addr],
+        vec![0],
+        None,
+        scheduler,
+        Some(fe.clone()),
+        Arc::new(DeviceHooks {
+            peer_fence: Some(peer.fence()),
+            hold_copy_forward: Some(hold_copy_forward.clone()),
+            saw_copy_forward: Some(saw_copy_forward.clone()),
+            saw_state_commit: Some(saw_state_commit.clone()),
+            ..DeviceHooks::default()
+        }),
+        Some(peer),
+        None,
+        0,
+        stop.clone(),
+    );
+
+    let device_prefix: Vec<i32> = (5001..=5000 + 4 * PAGE).collect();
+    fe.push(add_req("device-seed", device_prefix.clone(), 1));
+    assert_eq!(fe.wait_finished("device-seed"), "length");
+
+    let (tx, replies) = mpsc::channel();
+    let probe = PeerNet::start("127.0.0.1", 0, tx).unwrap();
+    let callback = format!("127.0.0.1:{}", probe.port());
+    let reader_gen = Generation {
+        name: callback.clone(),
+        incarnation: 8,
+        epoch: 1,
+    };
+    let (holder_gen, semantic, digest) = discover_holder(&probe, &replies, &holder_name, &callback);
+
+    // Submit an unaligned prompt whose first decode emits a request-private
+    // tail copy (`OwnerTail::kCopiedIn`) and hold that forward in flight.
+    hold_copy_forward.store(true, Ordering::Release);
+    fe.push(add_req("copy-req", (6001..=6000 + PAGE + 3).collect(), 2));
+    let wait = Instant::now();
+    while !saw_copy_forward.load(Ordering::Acquire) {
+        assert!(
+            wait.elapsed() < Duration::from_secs(5),
+            "copy-req never emitted a plan with pages_to_copy"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        !saw_state_commit.load(Ordering::Acquire),
+        "request-private tail copy must not emit a StateCommit fence"
+    );
+
+    let prompt = make_lookup_prompt_with(
+        configured_peer_scheduler("probe:1", 99, "Fused"),
+        device_prefix,
+    );
+    let (k, o, pages, ok) = lookup_and_pin_prompt(
+        &probe,
+        &replies,
+        &holder_name,
+        &reader_gen,
+        &holder_gen,
+        semantic,
+        digest,
+        1,
+        prompt,
+    );
+    assert!(pages.iter().any(|p| p.tier == PeerTier::Device));
+    assert!(
+        ok,
+        "unrelated settled Device pin must succeed during a request-private tail copy"
+    );
+    release_offer(&probe, &replies, &holder_name, k, o.id);
+
+    hold_copy_forward.store(false, Ordering::Release);
+    assert_eq!(fe.wait_finished("copy-req"), "length");
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap().unwrap();
+}
+
+fn make_lookup_prompt(prefix: Vec<i32>) -> ts_control::peer::wire::Prompt {
+    make_lookup_prompt_with(
+        configured_peer_scheduler("probe-reader:1", 99, "Fused"),
+        prefix,
+    )
 }
 
 #[test]
@@ -1938,6 +2766,7 @@ fn late_release_during_kv_sleep_does_not_panic_install_layout_on_resume() {
         HookedDevice {
             gen: HashMap::new(),
             acks: Vec::new(),
+            held_state_commits: Vec::new(),
             hooks: Arc::new(DeviceHooks {
                 peer_fence: Some(peer.fence()),
                 memory: Some(memory.clone()),

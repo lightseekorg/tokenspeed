@@ -21,10 +21,8 @@
 #pragma once
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <map>
 #include <memory>
 #include <optional>
@@ -38,7 +36,6 @@
 
 #include "cache/coordinator/cache_coordinator.h"
 #include "cache/core/block_pool.h"
-#include "cache/prefix/flat_pointer_index.h"
 #include "cache/tier/transfer_manager.h"
 #include "cache/tier/disk_manager.h"
 #include "cache/tier/peer_exports.h"
@@ -54,6 +51,7 @@
 #include "scheduler/execution_event.h"
 #include "scheduler/execution_plan.h"
 #include "scheduler/kv_cache_events.h"
+#include "scheduler/kv_event_reconciler.h"
 #include "scheduler/lone_request_recovery.h"
 #include "scheduler/operations/cache.h"
 #include "scheduler/prefill_policy.h"
@@ -120,8 +118,6 @@ class Scheduler {
 public:
     explicit Scheduler(const SchedulerConfig& config);
     Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> prefill_policy);
-    // Detaches the KV event sink first: members destroyed after the KV event
-    // index (in-flight transfers, pending Host stores) still release holds.
     ~Scheduler();
 
     // The stall diagnostic (docs/design/scheduler.md §2): consecutive plans
@@ -620,51 +616,6 @@ private:
     bool tryAdmitFirstDecodeWithoutPromptEndPublication(ExecutionPlan& plan, AdmissionFeedback& feedback,
                                                         Request& request, std::int32_t num_computed_tokens,
                                                         std::int32_t reserve_tokens);
-    // Registers the descriptors of full pages [first_page, past_end_page).
-    void registerKvEventPrefixPages(Request& request, std::span<const std::string> prefix_hashes,
-                                    std::int32_t first_page, std::int32_t past_end_page);
-    // Registers descriptors for candidate prefix pages that are already
-    // resident on Host/Disk without a local descriptor (e.g., an L3 read into
-    // Host after local eviction when a partial State read prevented a Host
-    // admission extension), while still skipping genuinely absent cold pages.
-    void registerUndescribedLowerTierKvEventPages(Request& request, std::span<const std::string> prefix_hashes);
-    // The descriptors a publication mutates: its full pages from the first it
-    // registers an entry under (CacheCoordinator::FirstPublishedPage) and, at
-    // a tail, the partial page under its tail hash (token_ids = the rows below
-    // T, parent = the last full page).
-    void registerKvEventPublication(Request& request, std::span<const std::string> prefix_hashes,
-                                    const CompletedPages& completed);
-    // The boundaries (in tokens) of the tails an image's published slots sit
-    // at, read off their descriptors at the retraction (none with the feed
-    // off): the restore republishes such a slot after a drain may have
-    // dropped its descriptor.
-    std::vector<std::int32_t> kvEventTailsOf(const RetractionImage& image) const;
-    // The descriptors a restore's ACK mutates when it republishes the image's
-    // L2 slots: the whole prefix chain and the image's tails (kvEventTailsOf).
-    // A drain dropped them when the victim's pages left the Device.
-    void registerKvEventRestore(Request& request, std::span<const std::string> prefix_hashes,
-                                std::span<const std::int32_t> tails);
-    // The descriptor of `tail` past the full pages `prefix_hashes`.
-    void registerKvEventTail(Request& request, std::span<const std::string> prefix_hashes, const TailPublication& tail);
-    struct KvEventBoundary {
-        ContentHash content_hash;
-        KvEventDescriptorRef stored;
-        // Position in the prefix chain (page index). Consumers resolve a
-        // Stored event's parent_block_hash on receipt, so DrainKvEvents
-        // orders each batch by depth rather than by mutation order.
-        std::int32_t depth{0};
-        // Out on each medium (KvEventMedium order).
-        std::array<bool, kNumKvEventMedia> published{};
-        bool needs_reconcile{false};
-        KvEventBoundary* next_free{nullptr};
-    };
-    struct KvEventBoundaryKey {
-        const ContentHash& operator()(const KvEventBoundary* boundary) const noexcept { return boundary->content_hash; }
-    };
-    KvEventBoundary* acquireBoundarySlot(const ContentHash& content_hash, KvEventDescriptorRef stored,
-                                         std::int32_t depth);
-    void releaseBoundarySlot(KvEventBoundary* boundary);
-    void markKvEventBoundaryForReconcile(KvEventBoundary* boundary);
     // Finished requests whose forwards have all landed: publish the frontier
     // (state and KV tail) and release the pages. Runs after every batch of
     // events, so a request that finished quiescent settles with its Finish
@@ -705,8 +656,8 @@ private:
     // being built is acknowledged. A duplicate the index kept from another
     // request holds committed state and stays readable.
     void withholdUncommittedState(const Request& request, std::int32_t state_slot, const StateCommitPages& candidates);
-    // Whether `page` of `group` is a published endpoint whose deferred decode
-    // state the runtime has not acknowledged committing yet.
+    // Whether `page` of `group` awaits an on-device fold or compaction copy
+    // acknowledged by cache::StateCommitDone.
     bool peerPagesReady(std::span<const PeerPage> pages) const;
     bool awaitsStateCommit(std::uint32_t group, std::int32_t page) const;
     // The dead checkpoints SchedulerConfig::state_checkpoint_in_forward skips
@@ -1117,11 +1068,10 @@ private:
     std::vector<WriteBackOperation> held_write_backs_;
     std::optional<std::int64_t> held_since_plan_{};
     std::size_t held_blocks_{0};
-    // Decoded endpoints of deferred-decode-state groups that a retraction
-    // published while peers can pin: gathered while a plan is built, then
-    // held under that plan's state_commit_fence until the runtime
-    // acknowledges the commit (cache::StateCommitDone). No PIN exports any of
-    // them (peerPagesReady).
+    // Device pages made peer-visible by a plan's retraction state folds or
+    // lone-request compaction copies while peers can pin: gathered during
+    // planning, then held under state_commit_fence until cache::StateCommitDone.
+    // No PIN exports any of them (peerPagesReady).
     StateCommitPages uncommitted_state_pages_;
     std::map<std::uint32_t, StateCommitPages> state_commit_fences_;
     std::uint32_t next_state_commit_fence_{0};
@@ -1168,34 +1118,6 @@ private:
     // or restore fails (docs/design/scheduler.md §1.4).
     LoneRequestRecovery lone_requests_{coordinator_, tier_transfers_, requests_, config_, cache_group_ids_};
     std::unordered_map<std::string, Request*> requests_by_id_;
-    // What the prefix index cannot tell us about a boundary: the token
-    // descriptor the external event carries, and whether that event is
-    // currently out (a BlockStored not yet followed by its BlockRemoved).
-    // Residency itself is the coordinator's answer, never mirrored here.
-    // Cache mutations and registrations only mark a boundary for reconcile;
-    // DrainKvEvents reconciles each marked boundary against its residency on
-    // the Device and on the Host, so the order of evictions and publications
-    // inside one admission does not matter. After a drain, a descriptor exists
-    // exactly for the boundaries with any Device cached child, including State
-    // entries excluded from routing residency, or any Host entry or pending
-    // Host store: their later mutations still need the descriptor.
-    // Declared before `kv_event_boundaries_` so the index is destroyed before its nodes.
-    std::deque<KvEventBoundary> kv_event_boundary_storage_;
-    KvEventBoundary* free_kv_event_boundaries_{nullptr};
-    FlatPointerIndex<KvEventBoundary*, ContentHash, KvEventBoundaryKey, std::hash<ContentHash>> kv_event_boundaries_{
-        nullptr};
-    // The boundaries marked for reconcile. Mutations mark them in whatever
-    // order the coordinator touches pages (evictions run suffix-first), so
-    // this order carries no meaning; DrainKvEvents sorts the batch.
-    std::vector<KvEventBoundary*> kv_event_boundaries_to_reconcile_;
-    std::vector<KvEventMutation> kv_event_mutations_;
-    KvEventPrefixView kv_event_prefix_view_;
-    // Tracks boundaries currently holding lower-tier (Host/Disk) residency with
-    // no local KV-event descriptor (such as an L3 read into Host after local
-    // eviction). Entries are added/removed by kLowerTierResidency notifications
-    // and erased once a prompt registers their descriptor, so unrelated cold
-    // admissions stay O(1) even while Host/Disk remain warm.
-    std::unordered_set<ContentHash> kv_event_undescribed_lower_tier_;
 
     // SchedulerConfig::demote_superseded_state_checkpoints where it takes
     // effect (a model with State groups, outside the D role): what finishes
@@ -1207,6 +1129,9 @@ private:
     // Decode steps admitted through the coordinator instead of consuming
     // their reserve in place (scheduleDecode). Read by tests only.
     std::uint64_t decode_admissions_{0};
+    // Declared last so ~KvEventReconciler() detaches the coordinator mutation
+    // sink before requests, transfer managers, and coordinator_ release holds.
+    KvEventReconciler kv_events_{coordinator_, config_.prefix_granularity, config_.enable_kv_cache_events};
 };
 
 }  // namespace tokenspeed

@@ -537,7 +537,9 @@ def test_unfused_beam_boundaries_keep_the_owned_depth_scale_pair(
             hidden, residual, ctx, norm
         )
     else:
-        output, residual_out = layer.comm_manager.input_reduce_norm(hidden, residual)
+        output, residual_out = layer.comm_manager.input_reduce_norm(
+            hidden, residual, ctx=None
+        )
     assert torch.equal(residual_out, expected_sum)
     assert torch.equal(
         output, _boundary_rmsnorm(expected_sum, norm.weight, norm.variance_epsilon)

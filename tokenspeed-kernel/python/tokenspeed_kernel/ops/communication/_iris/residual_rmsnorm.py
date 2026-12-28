@@ -126,12 +126,13 @@ class LamportResidualRMSNorm:
             residual_out: Contiguous BF16 ``[rows, width]`` destination of
                 the new residual; a new tensor when None.
             fp8_out: Contiguous FP8 E4M3 ``[rows, width]`` destination of
-                the BF16 normalized rows quantized per 128-column group, as
-                the reciprocal-form token-group quantizer would
-                (``fp8_group_quantize_into``), in the same launch; None for
+                the BF16 normalized rows quantized per column group, as the
+                token-group quantizer would (``fp8_group_quantize_into``), in
+                the same launch; None for
                 no FP8 output. Given exactly when ``fp8_scales_out`` is.
-            fp8_scales_out: Contiguous FP32 ``[rows, width // 128]``
-                destination of the groups' scales.
+            fp8_scales_out: Contiguous destination of the groups' scales:
+                FP32 ``[rows, width // 128]`` or UE8M0 uint8
+                ``[rows, width // 32]``.
 
         Returns:
             ``(norm_out, residual_out)``.
@@ -318,8 +319,8 @@ def _residual_rmsnorm_metadata(grid, kernel, args):
     fp8_bytes = 0
     fp8_flops = 0
     if args["FP8_OUT"]:
-        # One code byte per element and an FP32 scale per 128 elements; the
-        # group max, the scaling and the clamp.
+        # One code byte per element and an FP32 scale per 128 elements or a
+        # UE8M0 byte per 32; the group max, the scaling and the clamp.
         fp8_bytes = elements + elements // 32
         fp8_flops = 3 * elements
     return {
@@ -535,22 +536,33 @@ def _iris_fp8_group_quantize(
     WIDTH: gl.constexpr,
     BLOCK: gl.constexpr,
 ):
-    """Quantize one BF16 row per contiguous 128-column group to FP8 E4M3.
+    """Quantize one BF16 row per contiguous column group to FP8 E4M3.
 
-    Bitwise the standalone token-group quantizer in its reciprocal form
-    (``fp8_group_quantize_into``), run on the BF16 values just stored:
-    ``scale = max(amax, 1e-10) / 448`` per group, ``code = e4m3(clamp(y *
-    (1 / scale), -448, 448))``. A wave holds whole groups (it covers at least
+    Bitwise the standalone token-group quantizer (``fp8_group_quantize_into``),
+    run on the BF16 values just stored. The scales' type selects its form.
+    FP32: ``scale = max(amax, 1e-10) / 448`` per 128 columns, ``code =
+    e4m3(clamp(y * (1 / scale), -448, 448))``. UE8M0 bytes: ``scale`` is the
+    power of two at or above ``max(amax, 1e-4) / 448`` per 32 columns, ``code
+    = e4m3(y * (1 / scale))``. A wave holds whole groups (it covers at least
     128 columns), so the group max needs no shared memory. Groups past
     ``WIDTH`` are padding and are not stored.
     """
-    GROUP: gl.constexpr = 128
+    UE8M0: gl.constexpr = fp8_scales_ptr.dtype.element_ty == gl.uint8
+    GROUP: gl.constexpr = 32 if UE8M0 else 128
     GROUPS: gl.constexpr = BLOCK // GROUP
     gl.static_assert(WIDTH % GROUP == 0 and BLOCK % GROUP == 0)
     values = gl.reshape(normed.to(gl.float32), [GROUPS, GROUP])
-    scale = gl.maximum(gl.max(gl.abs(values), 1), 1e-10) / 448.0
-    inverse_scale = 1.0 / scale
-    codes = gl.clamp(values * inverse_scale[:, None], -448.0, 448.0)
+    if UE8M0:
+        amax = gl.maximum(gl.max(gl.abs(values), 1), 1e-4)
+        bits = (amax * (1.0 / 448.0)).to(gl.int32, bitcast=True)
+        exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(gl.int32)
+        scale = exponent.to(gl.uint8)
+        inverse_scale = 1.0 / (exponent << 23).to(gl.float32, bitcast=True)
+        codes = values * inverse_scale[:, None]
+    else:
+        scale = gl.maximum(gl.max(gl.abs(values), 1), 1e-10) / 448.0
+        inverse_scale = 1.0 / scale
+        codes = gl.clamp(values * inverse_scale[:, None], -448.0, 448.0)
     gl.amd.cdna4.buffer_store(
         codes.to(gl.float8e4nv),
         fp8_out_ptr,
@@ -587,7 +599,7 @@ def _iris_residual_rmsnorm_finish(
     The row is laid out over ``BLOCK`` columns, the power of two the lanes
     cover; columns past ``WIDTH`` load as zeros and are neither awaited nor
     stored. With ``FP8_OUT`` the stored BF16 row is also quantized per
-    128-column group (``_iris_fp8_group_quantize``).
+    column group (``_iris_fp8_group_quantize``).
     """
     PAIRS: gl.constexpr = WIDTH // 2
     THREADS: gl.constexpr = 64 * NUM_WARPS
@@ -684,8 +696,9 @@ def iris_lamport_residual_rmsnorm(
     reduces and broadcasts it. Workgroup (row, CHUNKS) waits for the reduced
     row, then writes ``residual_out = bf16(sum + residual)`` and
     ``norm_out = bf16(rmsnorm(sum + residual) * weight)`` from the FP32 sum,
-    and with ``FP8_OUT`` also ``norm_out`` quantized per 128-column group into
-    FP8 codes ``[rows, WIDTH]`` and FP32 scales ``[rows, WIDTH // 128]``.
+    and with ``FP8_OUT`` also ``norm_out`` quantized per column group into FP8
+    codes ``[rows, WIDTH]`` and FP32 scales ``[rows, WIDTH // 128]`` or UE8M0
+    scales ``[rows, WIDTH // 32]``.
     The normalizing workgroups are dispatched last, so the chunk workgroups
     they and the owners wait for are never stuck behind them. Negative zero
     is sent as zero. With ``MOE_COMBINE``, ``input_ptr`` holds a MoE layer's

@@ -104,6 +104,7 @@ VENDOR_PATHS = {
         "test/ci_system/cuda_coredump.py",
         "test/ci_system/diagnose_nvidia_state.sh",
         "test/ci_system/flashinfer_jit_cache_installer.py",
+        "test/ci_system/install_cuda_deps.sh",
         "test/ci_system/install_deps_cu129.py",
         "tokenspeed-mla",
         "tokenspeed-kernel/python/requirements/cuda.txt",

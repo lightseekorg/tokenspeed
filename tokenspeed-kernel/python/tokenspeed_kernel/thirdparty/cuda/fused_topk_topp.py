@@ -24,24 +24,18 @@ Matches the result of flashinfer's ``top_k_renorm_prob`` followed by
 ``top_p_renorm_prob(..., is_deterministic=True)`` in one launch sequence.
 """
 
-import functools
-
 import torch
 from tokenspeed_kernel.platform import pdl_enabled
 from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
-
-
-@functools.cache
-def _load_fused_topk_topp_module():
-    return load_prebuilt_library("fused_topk_topp")
-
 
 # Persistent per-device side streams used to overlap the top-p radix with the
 # top-k radix on the main stream. Streams must be pre-created OUTSIDE CUDA
 # graph capture (cudaStreamCreate is illegal inside capture), so callers that
 # replay the kernel from a captured graph have to register them up front via
 # ``prepare_for_device`` — typically from the sampling backend's ``__init__``.
-_side_streams: dict[torch.device, torch.cuda.Stream] = {}
+_side_streams: dict[torch.device, torch.cuda.Stream] = globals().setdefault(
+    "_side_streams", {}
+)
 
 
 def prepare_for_device(device: torch.device | str | int) -> None:
@@ -73,7 +67,7 @@ def _get_side_stream_handle(device: torch.device) -> int:
 def fused_topk_topp_workspace_size(batch_size: int, vocab_size: int) -> int:
     """Workspace size (in bytes) required by ``fused_topk_topp_renorm``."""
     return int(
-        _load_fused_topk_topp_module().fused_topk_topp_workspace_size(
+        load_prebuilt_library("fused_topk_topp").fused_topk_topp_workspace_size(
             int(batch_size), int(vocab_size)
         )
     )
@@ -120,7 +114,7 @@ def fused_topk_topp_renorm(
         ws_bytes = fused_topk_topp_workspace_size(probs.size(0), probs.size(1))
         workspace = torch.empty(ws_bytes, dtype=torch.uint8, device=probs.device)
     side_handle = _get_side_stream_handle(probs.device)
-    _load_fused_topk_topp_module().fused_topk_topp_renorm(
+    load_prebuilt_library("fused_topk_topp").fused_topk_topp_renorm(
         probs,
         top_ks,
         top_ps,

@@ -24,7 +24,7 @@ from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel._optional import has_optional_package
-from tokenspeed_kernel._triton import _IS_NPU, libdevice, tl, triton
+from tokenspeed_kernel._triton import _IS_NPU, cached_launch, libdevice, tl, triton
 from tokenspeed_kernel.ops.attention.dsv41._inputs import PreparedIndexQuery
 from tokenspeed_kernel.ops.attention.dsv41._triton.ascend import (
     _ascend_e4m3_to_fp32,
@@ -4054,6 +4054,7 @@ def _pack_index_query_row(X, V, S, X0, X1, X2, row, HEADS: tl.constexpr):
     tl.store(S + row + tl.arange(0, 1), _ue8m0_word(exponent))
 
 
+@cached_launch
 @triton.jit(
     do_not_specialize=["X0", "X1", "X2", "weights_stride"],
     do_not_specialize_on_alignment=["weights_ptr", "weights_out_ptr"],
@@ -4196,6 +4197,7 @@ def _absorb_query_tile(
     tl.store(O + m[:, None] * O0 + h * O1 + n[None, :], q, mask=rows)
 
 
+@cached_launch
 @triton.jit(
     do_not_specialize=["X0", "X1", "X2", "weights_stride", "num_tokens"],
     do_not_specialize_on_alignment=["weights_ptr", "weights_out_ptr"],
@@ -4829,7 +4831,7 @@ _ACTIVE_PAGE_TILE = 2048
 )
 def _safe_metadata_max_pages(
     lengths_ptr,
-    max_pages_ptr,
+    stats_ptr,
     length_stride,
     num_rows,
     table_cols,
@@ -4838,7 +4840,7 @@ def _safe_metadata_max_pages(
     block_size: tl.constexpr,
     enable_pdl: tl.constexpr,
 ):
-    """Compute the batch-wide maximum sanitized page count in one program."""
+    """Compute batch-wide max sanitized page count and reset invalid flag."""
     if enable_pdl:
         tl.extra.cuda.gdc_wait()
     l0_64 = length_stride.to(tl.int64)
@@ -4857,7 +4859,8 @@ def _safe_metadata_max_pages(
     # Clamp to at least page 0 so zero-length rows clamped to 1 still have a
     # valid page entry.
     max_pages = tl.minimum(tl.maximum((max_len + page_size - 1) // page_size, 1), tc64)
-    tl.store(max_pages_ptr, max_pages.to(tl.int32))
+    tl.store(stats_ptr, max_pages.to(tl.int32))
+    tl.store(stats_ptr + 1, tl.full((), 0, tl.int32))
     if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
@@ -4869,7 +4872,7 @@ def _safe_metadata_max_pages(
 def _safe_metadata(
     T,
     L,
-    MAX_PAGES,
+    STATS,
     OT,
     OL,
     T0,
@@ -4885,58 +4888,64 @@ def _safe_metadata(
     if enable_pdl:
         tl.extra.cuda.gdc_wait()
     row = tl.program_id(0).to(tl.int64)
+    pid_c = tl.program_id(1)
     tc64 = TC.to(tl.int64)
     t0_64 = T0.to(tl.int64)
     t1_64 = T1.to(tl.int64)
     length = tl.minimum(
         tl.maximum(tl.load(L + row * L0.to(tl.int64)).to(tl.int64), 0),
         tl.minimum(CAP.to(tl.int64), tc64 * P),
-    ).to(tl.int32)
-    tl.store(OL + row, length)
+    )
+    if pid_c == 0:
+        tl.store(OL + row, length.to(tl.int32))
     # Sanitize up to the batch's largest active page count so grouped runs
     # whose scheduler reads the first row's table up to the last row's length
     # never see uninitialized columns.
-    active_pages = tl.load(MAX_PAGES).to(tl.int64)
+    active_pages = tl.load(STATS).to(tl.int64)
     num_chunks = (active_pages + B - 1) // B
-    offs = tl.arange(0, B)
-    for chunk in range(0, num_chunks):
+    offs = tl.arange(0, B).to(tl.int64)
+    for chunk in range(pid_c, num_chunks, tl.num_programs(1)):
         column = chunk * B + offs
         mask = column < active_pages
-        page = tl.load(T + row * t0_64 + column.to(tl.int64) * t1_64, mask, other=0).to(
-            tl.int64
-        )
+        page = tl.load(T + row * t0_64 + column * t1_64, mask, other=0).to(tl.int64)
         valid = (page >= 0) & (page < NP)
         tl.store(
-            OT + row * tc64 + column.to(tl.int64),
+            OT + row * tc64 + column,
             tl.where(valid, page, 0).to(tl.int32),
             mask,
         )
+        # Only live pages inside this row's clamped length can create a logit
+        # hole that mask_invalid_table_pages needs to set to -inf.
+        live_invalid = mask & (column * P < length) & ~valid
+        if tl.max(live_invalid.to(tl.int32), axis=0) > 0:
+            tl.atomic_or(STATS + 1, 1)
     if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
-def safe_metadata(table, lengths, pages, capacity, page_size):
-    """Sanitize active page-table entries and clamp lengths to capacity.
+def safe_metadata_with_invalid_flag(table, lengths, pages, capacity, page_size):
+    """Sanitize active page-table entries, clamp lengths, and flag live holes.
 
     Args:
-        table: Int32 ``[rows, cols]`` logical-to-physical page table.
+        table: Integer ``[rows, cols]`` logical-to-physical page table.
         lengths: Int32 ``[rows]`` visible sequence lengths.
         pages: Total physical page count for bounds masking.
         capacity: Maximum supported sequence length.
         page_size: Tokens per page.
 
     Returns:
-        Tuple ``(safe_table, safe_lengths)`` with out-of-range page IDs
-        zeroed across the active prefix and lengths clamped to ``[0, capacity]``.
+        Tuple ``(safe_table, safe_lengths, has_invalid)`` where ``has_invalid``
+        is a 0D int32 device tensor equal to 1 if any live page in
+        ``[0, safe_lengths[row])`` lies outside ``[0, pages)``, else 0.
     """
     safe_table = torch.empty(table.shape, dtype=torch.int32, device=table.device)
     safe_lengths = torch.empty(lengths.shape, dtype=torch.int32, device=lengths.device)
     if lengths.numel():
         enable_pdl = pdl_enabled()
-        max_pages = torch.empty((), dtype=torch.int32, device=table.device)
+        stats = torch.empty((2,), dtype=torch.int32, device=table.device)
         _safe_metadata_max_pages[(1,)](
             lengths,
-            max_pages,
+            stats,
             lengths.stride(0),
             lengths.numel(),
             table.shape[1],
@@ -4947,10 +4956,12 @@ def safe_metadata(table, lengths, pages, capacity, page_size):
             num_warps=4,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
-        _safe_metadata[(table.shape[0],)](
+        block = 1024
+        col_programs = min(4, max(1, triton.cdiv(table.shape[1], block)))
+        _safe_metadata[(table.shape[0], col_programs)](
             table,
             lengths,
-            max_pages,
+            stats,
             safe_table,
             safe_lengths,
             table.stride(0),
@@ -4960,11 +4971,36 @@ def safe_metadata(table, lengths, pages, capacity, page_size):
             pages,
             capacity,
             page_size,
-            _ACTIVE_PAGE_TILE,
+            block,
             enable_pdl=enable_pdl,
             num_warps=4,
             **({"launch_pdl": True} if enable_pdl else {}),
         )
+        return safe_table, safe_lengths, stats[1]
+    return (
+        safe_table,
+        safe_lengths,
+        torch.zeros((), dtype=torch.int32, device=table.device),
+    )
+
+
+def safe_metadata(table, lengths, pages, capacity, page_size):
+    """Sanitize active page-table entries and clamp lengths to capacity.
+
+    Args:
+        table: Integer ``[rows, cols]`` logical-to-physical page table.
+        lengths: Int32 ``[rows]`` visible sequence lengths.
+        pages: Total physical page count for bounds masking.
+        capacity: Maximum supported sequence length.
+        page_size: Tokens per page.
+
+    Returns:
+        Tuple ``(safe_table, safe_lengths)`` with out-of-range page IDs
+        zeroed across the active prefix and lengths clamped to ``[0, capacity]``.
+    """
+    safe_table, safe_lengths, _ = safe_metadata_with_invalid_flag(
+        table, lengths, pages, capacity, page_size
+    )
     return safe_table, safe_lengths
 
 
@@ -5107,69 +5143,119 @@ def mask_invalid_pages(values, lengths, history_pages, starts, pages, page_size)
 
 
 @triton.jit(
-    do_not_specialize=["X0", "L0", "T0", "TC", "NP"],
+    do_not_specialize=[
+        "num_chunks",
+        "total_tasks",
+        "x_stride",
+        "len_stride",
+        "table_row_stride",
+        "table_col_stride",
+        "table_cols",
+        "num_pages",
+    ],
+    do_not_specialize_on_alignment=["x_ptr", "len_ptr", "table_ptr", "flag_ptr"],
 )
 def _mask_invalid_table_pages(
-    X,
-    L,
-    T,
-    X0,
-    L0,
-    T0,
-    T1,
-    TC,
-    NP,
-    P: tl.constexpr,
-    B: tl.constexpr,
-    G: tl.constexpr,
+    x_ptr,
+    len_ptr,
+    table_ptr,
+    flag_ptr,
+    num_chunks,
+    total_tasks,
+    x_stride,
+    len_stride,
+    table_row_stride,
+    table_col_stride,
+    table_cols,
+    num_pages,
+    page_size: tl.constexpr,
+    block_pages: tl.constexpr,
+    group_pages: tl.constexpr,
     enable_pdl: tl.constexpr,
 ):
     if enable_pdl:
         tl.extra.cuda.gdc_wait()
-    # Program (row, chunk) checks table pages [chunk * B, chunk * B + B) of its
-    # row, so a long row's chunks run in parallel instead of one CTA looping
-    # over them; chunks at or past the row's end do nothing. T1 is left
-    # specialized: the selection table has unit stride. This is the paged
-    # counterpart of _mask_invalid_pages.
-    row = tl.program_id(0).to(tl.int64)
-    first = tl.program_id(1) * B
-    end = tl.minimum(tl.maximum(tl.load(L + row * L0), 0), TC * P)
-    if first * P < end:
-        page_index = first + tl.arange(0, B)
-        live = page_index * P < end
-        page = tl.load(T + row * T0 + page_index * T1, live, other=0)
-        invalid = live & ((page < 0) | (page >= NP))
-        # Normally every live page is valid and nothing is written. Otherwise
-        # write -inf G pages at a time, rereading their ids in the store
-        # layout: a [B, P] tile would hold every register and convert the
-        # flags through shared memory even when nothing is stored.
-        if tl.max(invalid.to(tl.int32), axis=0) > 0:
-            last = tl.minimum(first + B, tl.cdiv(end, P))
-            for group in range(first, last, G):
-                index = group + tl.arange(0, G)
-                held = tl.load(T + row * T0 + index * T1, index < last, other=0)
-                hole = (index < last) & ((held < 0) | (held >= NP))
-                column = index[:, None] * P + tl.arange(0, P)[None, :]
-                tl.store(
-                    X + row * X0 + column,
-                    float("-inf"),
-                    hole[:, None] & (column < end),
+    # Fast-exit when safe_metadata proved no live page in the batch is out of
+    # range: one wave of programs returns immediately without scanning T.
+    if tl.load(flag_ptr) == 0:
+        if enable_pdl:
+            tl.extra.cuda.gdc_launch_dependents()
+        return
+    # Persistent grid over (row, chunk) tasks checks table pages
+    # [chunk * block_pages, (chunk + 1) * block_pages) in parallel across SMs
+    # when any hole exists, so a long row's chunks do not serialize on one CTA.
+    pid = tl.program_id(0).to(tl.int64)
+    stride = tl.num_programs(0).to(tl.int64)
+    n_chunks = num_chunks.to(tl.int64)
+    n_tasks = total_tasks.to(tl.int64)
+    x0_64 = x_stride.to(tl.int64)
+    l0_64 = len_stride.to(tl.int64)
+    t0_64 = table_row_stride.to(tl.int64)
+    t1_64 = table_col_stride.to(tl.int64)
+    tc64 = table_cols.to(tl.int64)
+    np64 = num_pages.to(tl.int64)
+    for task in range(pid, n_tasks, stride):
+        row = task // n_chunks
+        chunk = task - row * n_chunks
+        first = chunk * block_pages
+        end = tl.minimum(
+            tl.maximum(tl.load(len_ptr + row * l0_64).to(tl.int64), 0),
+            tc64 * page_size,
+        )
+        if first * page_size < end:
+            x_row = x_ptr + row * x0_64
+            t_row = table_ptr + row * t0_64
+            page_index = first + tl.arange(0, block_pages).to(tl.int64)
+            live = page_index * page_size < end
+            page = tl.load(t_row + page_index * t1_64, live, other=0).to(tl.int64)
+            invalid = live & ((page < 0) | (page >= np64))
+            # Write -inf group_pages at a time, rereading ids in the store
+            # layout so registers stay compact even when nothing is written.
+            if tl.max(invalid.to(tl.int32), axis=0) > 0:
+                last = tl.minimum(
+                    first + block_pages, (end + page_size - 1) // page_size
                 )
+                for group in range(first, last, group_pages):
+                    index = group + tl.arange(0, group_pages).to(tl.int64)
+                    held = tl.load(t_row + index * t1_64, index < last, other=0).to(
+                        tl.int64
+                    )
+                    hole = (index < last) & ((held < 0) | (held >= np64))
+                    column = index[:, None] * page_size + tl.arange(0, page_size)[
+                        None, :
+                    ].to(tl.int64)
+                    tl.store(
+                        x_row + column,
+                        float("-inf"),
+                        hole[:, None] & (column < end),
+                    )
     if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
 
-def mask_invalid_table_pages(values, lengths, table, pages, page_size):
-    """Set logits of invalid pages in [0, length) to -inf in place, per table row.
+def mask_invalid_table_pages(values, lengths, table, pages, page_size, invalid_flag):
+    """Set logits of invalid pages in [0, length) to -inf in place per row.
 
-    values is [rows, >= width * page_size] with unit column stride and table
-    is integer [rows, width]: row r scored its history through table row r
-    (paged scoring). A page outside [0, pages) is invalid, as
-    clean_logits_for_selection treats it, so [0, length) of every row ends up
-    bit-identical to that cleaned copy. Columns at or beyond length are left
-    untouched: consumers read [0, length). Nothing is copied. Rows are checked
-    in 1024-page chunks in parallel, so the longest row does not serialize the
-    launch. Returns values.
+    Row ``r`` scored its history through ``table[r]`` (paged scoring). Any page
+    outside ``[0, pages)`` is masked to ``-inf`` within ``[0, length)``,
+    matching ``clean_logits_for_selection`` bitwise while leaving columns at or
+    beyond ``length`` untouched. When ``invalid_flag`` is 0, a single persistent
+    wave returns immediately without rescanning ``table``; when nonzero, the
+    wave strides over ``(row, 1024-page chunk)`` tasks in parallel across SMs.
+
+    Args:
+        values: Score tensor ``[rows, >= width * page_size]`` with unit column
+            stride, modified in place.
+        lengths: Int32 ``[rows]`` visible sequence lengths.
+        table: Integer ``[rows, width]`` logical-to-physical page table.
+        pages: Total physical page count; valid pages are in ``[0, pages)``.
+        page_size: Tokens per page.
+        invalid_flag: 0D int32 tensor on ``values.device`` (from
+            ``safe_metadata_with_invalid_flag``); 0 skips the table scan and
+            nonzero runs the chunk-parallel mask.
+
+    Returns:
+        ``values`` after masking live invalid pages in place.
     """
     if (
         values.ndim != 2
@@ -5180,15 +5266,28 @@ def mask_invalid_table_pages(values, lengths, table, pages, page_size):
         or values.shape[1] < table.shape[1] * page_size
     ):
         raise RuntimeError("DeepGEMM returned incompatible score geometry")
+    if (
+        invalid_flag.ndim != 0
+        or invalid_flag.dtype != torch.int32
+        or invalid_flag.device != values.device
+    ):
+        raise ValueError("invalid_flag must be a 0D int32 tensor on values.device")
     if values.shape[0] and table.shape[1]:
-        # 1024 pages per program keeps a 1M-token table (16385 pages) at 17
-        # programs per row, under one wave for 96 rows; 16-page store groups
-        # keep the kernel at about 30 registers.
         enable_pdl = pdl_enabled()
-        _mask_invalid_table_pages[(values.shape[0], triton.cdiv(table.shape[1], 1024))](
+        num_chunks = triton.cdiv(table.shape[1], 1024)
+        total_tasks = values.shape[0] * num_chunks
+        if values.device.type == "cpu":
+            # Triton CPU interpreter tests have no GPU SMs to query.
+            num_programs = min(total_tasks, 4)
+        else:
+            num_programs = min(total_tasks, current_platform().sm_count)
+        _mask_invalid_table_pages[(num_programs,)](
             values,
             lengths,
             table,
+            invalid_flag,
+            num_chunks,
+            total_tasks,
             values.stride(0),
             lengths.stride(0),
             table.stride(0),

@@ -203,6 +203,8 @@ change.
   kernel interface.
 * Third-party kernel libraries belong under `tokenspeed-kernel`; avoid direct
   runtime dependencies or imports that bypass it.
+* Model Hub access belongs behind `tokenspeed.runtime.model_hub`; avoid direct
+  `huggingface_hub` imports elsewhere under `python/tokenspeed/`.
 * Runtime code (`python/tokenspeed/`) should dispatch kernels across hardware
   platforms through the `tokenspeed-kernel` registry (`select_kernel`,
   `KernelPlan.select()`, or the family-level ops built on them) rather than

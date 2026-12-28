@@ -119,6 +119,7 @@ SUPPORTED_MULTI_NODE_FILTERS = ("all", "only", "exclude")
 _PRIORITY_ORDER = {value: index for index, value in enumerate(SUPPORTED_PRIORITIES)}
 B200_RUNNER_LABEL_ENV = "TOKENSPEED_B200_RUNNER_LABEL"
 EXCLUDED_RUNNER_LABELS_ENV = "TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS"
+STALE_PROCESS_GRACE_S = 5.0
 STALE_PROCESS_PATTERNS = [
     r"ts serve",
     r"python.*-m\s+smg(\s|\.launch|$)",
@@ -803,15 +804,80 @@ def _pkill(
     )
 
 
+def _can_shorten_stale_grace(reused_runner: str | None, env: dict[str, str]) -> bool:
+    return (
+        reused_runner is not None
+        and reused_runner.startswith(("b200-", "b200v2-"))
+        and env.get("GITHUB_ACTIONS") == "true"
+    )
+
+
+def _wait_for_stale_exit(
+    patterns: list[str], env: dict[str, str], cwd: Path, deadline: float
+) -> bool:
+    """Return early only after a clean scan. All probes share the TERM deadline."""
+    pattern = "|".join(patterns)
+    # Reserve the last 50 ms for reaping a timed-out probe.
+    probe_deadline = deadline - 0.05
+
+    def probe(tool: str) -> int:
+        # Run directly so the pattern cannot match a shell wrapping the probe.
+        if time.monotonic() >= probe_deadline:
+            raise TimeoutError
+        proc = subprocess.Popen(
+            [tool, "-f", pattern],
+            env=env,
+            cwd=cwd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        assert proc.stderr is not None
+        try:
+            _, errors = proc.communicate(
+                timeout=max(0.0, probe_deadline - time.monotonic())
+            )
+        except subprocess.TimeoutExpired:
+            # Never block on a stuck helper after the deadline.
+            proc.kill()
+            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            raise
+        finally:
+            proc.stderr.close()
+        if errors or proc.returncode not in (0, 1):
+            raise OSError(f"{tool} could not verify stale processes")
+        return proc.returncode
+
+    try:
+        if probe("pgrep") == 1:
+            return True
+        # pidwait uses pidfds. Targets can disappear before it starts, or new
+        # ones can appear while it waits. Always check the full pattern again.
+        probe("pidwait")
+        return probe("pgrep") == 1
+    except (OSError, subprocess.TimeoutExpired):
+        # Some runner images lack pidwait. An incomplete scan cannot shorten TERM.
+        return False
+
+
 def kill_stale_processes(
     env: Dict[str, str],
     cwd: Path,
     dry_run: bool,
+    *,
+    reused_runner: str | None = None,
 ) -> None:
     for pattern in STALE_PROCESS_PATTERNS:
         _pkill(pattern, "TERM", env, cwd, dry_run)
     if not dry_run:
-        time.sleep(5)
+        deadline = time.monotonic() + STALE_PROCESS_GRACE_S
+        # Keep the full grace on first setup and teardown. A previous pod
+        # may still own GPU resources outside the current PID namespace.
+        if not (
+            sys.platform == "linux"
+            and _can_shorten_stale_grace(reused_runner, env)
+            and _wait_for_stale_exit(STALE_PROCESS_PATTERNS, env, cwd, deadline)
+        ):
+            time.sleep(max(0.0, deadline - time.monotonic()))
     for pattern in STALE_PROCESS_PATTERNS:
         _pkill(pattern, "KILL", env, cwd, dry_run)
 
@@ -969,7 +1035,9 @@ def setup_runner(
         )
         return local_env, pgm
 
-    kill_stale_processes(local_env, cwd, dry_run)
+    kill_stale_processes(
+        local_env, cwd, dry_run, reused_runner=runner if reuse_state else None
+    )
     if should_run_nvidia_gpu_cleanup(runner):
         shell_run(
             "bash test/ci_system/cleanup_nvidia_gpu_state.sh",

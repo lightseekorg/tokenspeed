@@ -108,7 +108,7 @@ The CuTe implementation operates on normalized probabilities; its RNG and
 FP32 scan have the explicit contracts described in the following paragraphs.
 
 Verification accepts a proposal `x` when `u < min(1, p(x) / q(x))`.
-At the first rejection it samples `max(p - exp(-5e-5) * q, 0)` normalized by
+At the first rejection it samples `max(p - q, 0)` normalized by
 its total mass. A recorded `q(x) > reject_draft_prob_threshold` marks an
 unavailable proposal and samples the full target law instead. When every
 proposal passes, the last target

@@ -354,6 +354,7 @@ def test_capture_segment_uses_thread_local_mode_and_preserves_rng_storage(
         "cache_layout",
         "cache_transfer",
         "workspace",
+        "kernel_state",
     ],
 )
 def test_named_buffers_preserve_contents_and_addresses_across_discard(
@@ -406,6 +407,7 @@ def test_named_buffer_scope_is_restored_after_failure(memory, buffers):
         "cache_layout",
         "cache_transfer",
         "workspace",
+        "kernel_state",
     ],
 )
 def test_disabled_named_region_leaves_allocations_resident(memory, buffers, name):
@@ -422,6 +424,104 @@ def test_unknown_named_region_is_rejected(memory, enabled):
     with pytest.raises(KeyError, match="unknown_owner"):
         with saver.named_region("unknown_owner"):
             pytest.fail("unknown region entered its allocation scope")
+
+
+def _segment_pool(tensor: torch.Tensor) -> tuple[int, int]:
+    address = tensor.data_ptr()
+    for segment in torch.cuda.memory_snapshot():
+        if segment["address"] <= address < segment["address"] + segment["total_size"]:
+            return tuple(segment["segment_pool_id"])
+    raise AssertionError("tensor outside every allocator segment")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA allocator")
+def test_disabled_kernel_state_keeps_out_of_transient_segments():
+    saver = adapter.TorchMemorySaverAdapter.create(enable=False, device="cuda")
+    torch.cuda.empty_cache()
+    reserved = torch.cuda.memory_reserved()
+    transient = torch.empty(64 << 20, dtype=torch.uint8, device="cuda")
+    del transient
+    with saver.named_region("kernel_state"):
+        state = torch.zeros(12 << 20, dtype=torch.uint8, device="cuda")
+        with saver.named_region("kernel_state"):
+            nested = torch.zeros(12 << 20, dtype=torch.uint8, device="cuda")
+    torch.cuda.empty_cache()
+    assert _segment_pool(nested) == _segment_pool(state)
+    assert _segment_pool(state) != (0, 0)
+    # The freed transient segment is released; only the state's stay.
+    assert torch.cuda.memory_reserved() - reserved <= 24 << 20
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA allocator")
+@pytest.mark.parametrize(
+    "name",
+    [
+        "executor_inputs",
+        "runtime_states",
+        "attention_state",
+        "cache_layout",
+        "cache_transfer",
+        "workspace",
+    ],
+)
+def test_disabled_named_regions_keep_the_default_pool_and_its_release(name):
+    saver = adapter.TorchMemorySaverAdapter.create(enable=False, device="cuda")
+    torch.cuda.empty_cache()
+    reserved = torch.cuda.memory_reserved()
+    with saver.named_region(name):
+        buffer = torch.empty(64 << 20, dtype=torch.uint8, device="cuda")
+    assert _segment_pool(buffer) == (0, 0)
+    del buffer
+    torch.cuda.empty_cache()
+    assert torch.cuda.memory_reserved() == reserved
+
+
+def test_disabled_kernel_state_is_unmanaged_without_cuda(monkeypatch):
+    def no_cuda(*args, **kwargs):
+        raise AssertionError("queried CUDA on a build without it")
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    for name in ("is_current_stream_capturing", "current_device", "MemPool"):
+        monkeypatch.setattr(torch.cuda, name, no_cuda)
+    saver = adapter.TorchMemorySaverAdapter.create(enable=False, device="npu")
+    with saver.named_region("kernel_state"):
+        state = torch.zeros(4)
+    assert state.device.type == "cpu"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA allocator")
+def test_disabled_kernel_state_pools_again_after_a_failed_scope():
+    saver = adapter.TorchMemorySaverAdapter.create(enable=False, device="cuda")
+    with pytest.raises(RuntimeError, match="allocation failed"):
+        with saver.named_region("kernel_state"):
+            raise RuntimeError("allocation failed")
+    assert adapter._active_buffer_pool.get() is None
+    with saver.named_region("kernel_state"):
+        state = torch.zeros(12 << 20, dtype=torch.uint8, device="cuda")
+    assert _segment_pool(state) != (0, 0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA allocator")
+def test_disabled_kernel_state_around_graph_capture():
+    saver = adapter.TorchMemorySaverAdapter.create(enable=False, device="cuda")
+    with saver.named_region("kernel_state"):
+        state = torch.zeros(1024, dtype=torch.float32, device="cuda")
+    source = torch.arange(1024, dtype=torch.float32, device="cuda")
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        with saver.named_region("kernel_state"):
+            scratch = source * 2
+        state.add_(scratch)
+    with saver.named_region("kernel_state"):
+        later = torch.zeros(1024, dtype=torch.float32, device="cuda")
+    # The capture owns what it allocates; state before and after it keeps its pool.
+    assert _segment_pool(scratch) == tuple(graph.pool())
+    assert _segment_pool(state) == _segment_pool(later) != (0, 0)
+    graph.replay()
+    graph.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(state, source * 4)
+    assert torch.count_nonzero(later).item() == 0
 
 
 @pytest.mark.parametrize("nccl_suspendable", [False, True])
@@ -1056,6 +1156,123 @@ def _check_native_tp_shared_tail_on_cuda():
 )
 def test_native_tp_shared_tail_survives_repeated_memory_release():
     _run_with_cuda_memory_saver(_check_native_tp_shared_tail_on_cuda, timeout=180)
+
+
+@torch.inference_mode()
+def _check_mxfp8_routed_experts(weights_region, released_weights):
+    from test.runtime.layers.test_moe_mxfp8_experts_amd import (
+        EXPERTS,
+        HIDDEN,
+        TOP_K,
+        _checkpoint,
+        _layer,
+        _load_experts,
+    )
+
+    from tokenspeed.runtime.layers.moe.topk import StandardTopKOutput
+    from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
+
+    tensors, _ = _checkpoint(torch.Generator().manual_seed(56))
+    with (
+        weights_region,
+        set_default_torch_dtype(torch.bfloat16),
+        torch.device("cuda"),
+    ):
+        layer = _layer(tp_rank=0, tp_size=1, ep_rank=0, ep_size=1)
+        _load_experts(layer, tensors, ep_rank=0, ep_size=1)
+    assert layer.plan["apply_kernel_name"] == "gluon_mxfp8_precomputed_moe_apply"
+
+    pointers = [tensor.data_ptr() for tensor in layer.parameters()]
+    generator = torch.Generator().manual_seed(57)
+    x = torch.randn((1025, HIDDEN), generator=generator).bfloat16()
+    ids = torch.rand((1025, EXPERTS), generator=generator).topk(TOP_K, dim=1).indices
+    weights = torch.rand((1025, TOP_K), generator=generator)
+
+    def run(rows):
+        return (
+            layer(
+                hidden_states=x[:rows].cuda(),
+                topk_output=StandardTopKOutput(
+                    weights[:rows].cuda(),
+                    ids[:rows].to(device="cuda", dtype=torch.int32),
+                    None,
+                ),
+                num_global_tokens=rows,
+                max_num_tokens_per_gpu=rows,
+                routing_staged=False,
+            )
+            .view(torch.int16)
+            .cpu()
+        )
+
+    expected = {}
+    for rows in (1023, 1024, 1025):
+        expected[rows] = run(rows)
+        torch.cuda.synchronize()
+        with released_weights():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            ordinary_bytes = _ordinary_cuda_bytes()
+            assert ordinary_bytes == 0, ordinary_bytes
+        assert [tensor.data_ptr() for tensor in layer.parameters()] == pointers
+        for active_rows, partial in expected.items():
+            assert run(active_rows).equal(partial)
+
+
+def _check_mxfp8_routed_experts_on_gfx950():
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+
+    @contextmanager
+    def released_weights():
+        saver.pause(tag="weights")
+        try:
+            yield
+        finally:
+            saver.resume(tag="weights")
+
+    _check_mxfp8_routed_experts(
+        saver.region(tag="weights", enable_cpu_backup=True), released_weights
+    )
+
+
+def test_mxfp8_routed_experts_release_and_resume_on_gfx950():
+    from tokenspeed_kernel.platform import current_platform
+
+    if not current_platform().is_cdna4:
+        pytest.skip("The MXFP8 apply requires gfx950")
+    try:
+        _run_with_cuda_memory_saver(_check_mxfp8_routed_experts_on_gfx950, timeout=300)
+    except RuntimeError as error:
+        if "torch_memory_saver: could not detect CUDA runtime" not in str(error):
+            raise
+        # Known limitation: the torch_memory_saver preload hooks detect only the
+        # CUDA runtime. The private-pool test below checks placement on gfx950.
+        pytest.skip("requires ROCm torch_memory_saver hooks; the preload requires CUDA")
+
+
+def _check_mxfp8_routed_experts_placement_on_gfx950():
+    pool = torch.cuda.MemPool()
+    _check_mxfp8_routed_experts(torch.cuda.use_mem_pool(pool), nullcontext)
+
+
+def test_mxfp8_routed_experts_leave_no_ordinary_segments_on_gfx950():
+    from tokenspeed_kernel.platform import current_platform
+
+    if not current_platform().is_cdna4:
+        pytest.skip("The MXFP8 apply requires gfx950")
+    # Private pools test allocation placement without the native unmap hooks.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from test.runtime.test_torch_memory_saver_adapter import "
+            "_check_mxfp8_routed_experts_placement_on_gfx950; "
+            "_check_mxfp8_routed_experts_placement_on_gfx950()",
+        ],
+        cwd=Path(__file__).resolve().parents[2],
+        check=True,
+        timeout=300,
+    )
 
 
 def _check_retained_gdn_on_cuda(backend="triton"):
@@ -1772,7 +1989,10 @@ def test_gdp_prefill_chunk_plans_leave_zero_ordinary_bytes_after_release():
 
 
 def _check_gated_residual_workspace_on_cuda():
-    _check_gated_residual_workspace(2048, 256, (1, 33))
+    rows = (
+        (1, 33, 192, 576) if torch.cuda.get_device_capability() == (10, 7) else (1, 33)
+    )
+    _check_gated_residual_workspace(2048, 256, rows)
 
 
 def _check_wide_gated_residual_workspace_on_cuda():

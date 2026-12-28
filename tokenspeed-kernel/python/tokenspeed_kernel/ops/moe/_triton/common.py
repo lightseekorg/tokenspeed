@@ -65,7 +65,8 @@ def _route_expert(
 ):
     """List the routes of local expert ``expert_id`` in route order."""
     count = 0
-    num_blocks = tl.cdiv(num_routes, BLOCK_ROUTES)
+    num_blocks = num_routes // BLOCK_ROUTES + (num_routes % BLOCK_ROUTES != 0)
+    expert_routes = expert_route_ids_ptr + expert_id.to(tl.int64) * num_routes
     for block_id in range(num_blocks):
         route_ids = block_id * BLOCK_ROUTES + tl.arange(0, BLOCK_ROUTES)
         route_mask = route_ids < num_routes
@@ -73,7 +74,7 @@ def _route_expert(
         matches = route_mask & (selected_experts == expert_start + expert_id)
         local_rank = tl.cumsum(matches.to(tl.int32), axis=0) - 1
         tl.store(
-            expert_route_ids_ptr + expert_id * num_routes + count + local_rank,
+            expert_routes + (count + local_rank),
             route_ids,
             mask=matches,
         )
@@ -81,12 +82,19 @@ def _route_expert(
     tl.store(expert_counts_ptr + expert_id, count)
 
 
+def _routing_num_routes(topk_ids: torch.Tensor) -> int:
+    num_routes = topk_ids.numel()
+    if num_routes > torch.iinfo(torch.int32).max:
+        raise ValueError("Route count exceeds the int32 route table limit")
+    return num_routes
+
+
 def _routing(
     topk_ids: torch.Tensor, num_experts: int, expert_start: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Group route ids by the local experts ``expert_start + [0, num_experts)``."""
+    num_routes = _routing_num_routes(topk_ids)
     topk_ids = topk_ids.to(torch.int32).contiguous()
-    num_routes = topk_ids.numel()
     expert_route_ids = torch.empty(
         (num_experts, num_routes), device=topk_ids.device, dtype=torch.int32
     )
@@ -128,16 +136,16 @@ def _combine_kernel(
     token_mask = token_offsets < num_tokens
     hidden_mask = hidden_offsets < hidden_size
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    first_routes = token_offsets.to(tl.int64) * top_k
     for slot in range(top_k):
-        route_offsets = token_offsets * top_k + slot
+        route_offsets = first_routes + slot
         route_mask = token_mask
         if SKIP_INVALID_IDS:
             ids = tl.load(topk_ids_ptr + route_offsets, mask=token_mask, other=-1)
             route_mask &= (ids >= 0) & (ids < num_experts)
+        route_rows = route_output_ptr + route_offsets * hidden_size
         values = tl.load(
-            route_output_ptr
-            + route_offsets[:, None] * hidden_size
-            + hidden_offsets[None, :],
+            route_rows[:, None] + hidden_offsets[None, :],
             mask=route_mask[:, None] & hidden_mask[None, :],
             other=0.0,
         )
@@ -148,8 +156,9 @@ def _combine_kernel(
         acc += weighted
     if ROUND_WEIGHTED_ROUTES:
         acc *= OUTPUT_SCALE
+    output_rows = output_ptr + token_offsets.to(tl.int64) * hidden_size
     tl.store(
-        output_ptr + token_offsets[:, None] * hidden_size + hidden_offsets[None, :],
+        output_rows[:, None] + hidden_offsets[None, :],
         acc,
         mask=token_mask[:, None] & hidden_mask[None, :],
     )

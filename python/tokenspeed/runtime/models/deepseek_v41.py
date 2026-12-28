@@ -92,6 +92,7 @@ from tokenspeed_kernel.ops.gemm import (
     fp8_projection,
     grouped_bf16_projection,
     grouped_bf16_projection_quantize_fp8,
+    grouped_fp8_output_projection_eligible,
     grouped_fp8_projection,
     grouped_fp8_projection_quantize_fp8,
     grouped_mxfp8_projection_quantize_fp8,
@@ -107,6 +108,7 @@ from tokenspeed_kernel.ops.gemm import (
     quantize_grouped_fp8_projection_input,
     warmup_fp8_projection,
     warmup_fp8_projections,
+    warmup_grouped_fp8_output_projection,
     warmup_grouped_mxfp8_projection,
 )
 from tokenspeed_kernel.ops.moe import (
@@ -125,6 +127,7 @@ from tokenspeed_kernel.ops.quantization import (
 )
 from tokenspeed_kernel.ops.residual import (
     mhc_apply_pre_quantize_fp8,
+    mhc_stream_mean,
     prepare_mhc_decode_weight,
     prepare_mhc_shifted_weight,
     try_mhc_decode_boundary,
@@ -212,6 +215,7 @@ from tokenspeed.runtime.layers.vocab_parallel_embedding import (
 )
 from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
 from tokenspeed.runtime.model_loader.weight_utils import (
+    SAFE_WEIGHTS_INDEX_NAME,
     bind_checkpoint_dir,
     default_weight_loader,
 )
@@ -2104,6 +2108,22 @@ class DeepseekV41Attention(nn.Module):
             self.wo_b_scales if self.wo_b_fp8 else None,
             max_tokens,
         )
+        if (
+            self._fused_output_plan is not None
+            and self.fused_wo_a_weight is not None
+            and self.fused_wo_a_scales is not None
+            and self.wo_b_fp8
+            and self.wo_b_scales is not None
+            and self.wo_b_scales.dtype == torch.int32
+        ):
+            warmup_grouped_fp8_output_projection(
+                self.fused_wo_a_weight,
+                self.fused_wo_a_scales,
+                self.wo_b.weight,
+                self.wo_b_scales,
+                max_tokens,
+                plan=self._fused_output_plan,
+            )
 
     @torch.no_grad()
     def prepare_wkv_weights_proj(self) -> None:
@@ -2244,6 +2264,23 @@ class DeepseekV41Attention(nn.Module):
                 ):
                     raise ValueError("V4.1 fused decode weights changed layout")
                 destination.copy_(source)
+        if (
+            self._fused_output_plan is None
+            and not self.canonical_decode
+            and self.wo_b_fp8
+            and self.wo_b_scales is not None
+            and self.wo_b_scales.dtype == torch.int32
+            and self.fused_wo_a_weight is not None
+            and self.fused_wo_a_scales is not None
+            and self.mapping.attn.head_tp_size == 1
+            and global_server_args_dict["numerics"] not in BITWISE_ENVELOPES
+        ):
+            try:
+                self._fused_output_plan = plan_grouped_fp8_output_projection(
+                    self.fused_wo_a_weight, self.wo_b.weight
+                )
+            except NoKernelFoundError:
+                pass
 
     def _kernel_attn_sink(self):
         if not self.attn_sink.is_cuda or self.n_kernel_heads == self.n_local_heads:
@@ -3624,6 +3661,20 @@ class DeepseekV41Attention(nn.Module):
 
     def _project_fp8(self, codes, scales, weight, weight_scales, target):
         if self.wo_b_fp8:
+            if (
+                target is None
+                and self._fused_output_plan is not None
+                and weight is self.fused_wo_a_weight
+                and grouped_fp8_output_projection_eligible(codes, scales)
+            ):
+                return self._fused_output_plan.kernel(
+                    codes,
+                    scales,
+                    weight,
+                    weight_scales,
+                    self.wo_b.weight,
+                    self.wo_b_scales,
+                )
             # wo_a writes wo_b's FP8 input and scales.
             codes, scales = grouped_fp8_projection_quantize_fp8(
                 codes, scales, weight, weight_scales, plan=self._wo_a_grouped_fp8_plan
@@ -4387,7 +4438,7 @@ class DeepseekV41DecoderLayer(nn.Module):
                 if pending_post is None
                 else pending_post.finish(hidden_states)
             )
-            captured = residual.mean(dim=1) if capture_input else None
+            captured = mhc_stream_mean(residual) if capture_input else None
             x = _v41_hc_input(residual, pre_mix, self.attn_norm)
             self.attn(positions, x, ctx, reduce_output=True)
             # A rank with no CED tail still joins the other DP ranks' MoE.
@@ -4644,7 +4695,7 @@ class DeepseekV41DecoderLayer(nn.Module):
                             (
                                 joined.tap
                                 if joined.tap is not None
-                                else hidden_states.mean(dim=1)
+                                else mhc_stream_mean(hidden_states)
                             )
                             if capture_input
                             else None
@@ -4662,7 +4713,7 @@ class DeepseekV41DecoderLayer(nn.Module):
                         None,
                         None,
                         None,
-                        hidden_states.mean(dim=1) if capture_input else None,
+                        mhc_stream_mean(hidden_states) if capture_input else None,
                     )
 
             else:
@@ -4740,7 +4791,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             quantize_fp8=False,
             fp8_staging=None,
         )
-        captured = residual.mean(dim=1) if capture_input else None
+        captured = mhc_stream_mean(residual) if capture_input else None
         if mixes is None:
             mixes = v41_hc_mixes(
                 residual,
@@ -4903,7 +4954,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         )
         # The model applies Engram before entry. Taps read the completed stream
         # even when MegaMHC also prepared this attention's input and coefficients.
-        captured = residual.mean(dim=1) if capture_input else None
+        captured = mhc_stream_mean(residual) if capture_input else None
         overlap = attn_overlap and attn_mixes is None
         consumer = torch.cuda.current_stream() if can_overlap else None
         _share_hc_residual(residual, self.hc_stream_fork, overlap)
@@ -5389,8 +5440,17 @@ class DeepseekV41Model(nn.Module):
                     ),
                 )
             else:
+                namespace = (
+                    f"group-{mapping.rank // group_size}"
+                    if group_size < mapping.world_size
+                    else None
+                )
                 self.engram_group = EngramGroup(
-                    group_size, store_path, device, host=host_table
+                    group_size,
+                    store_path,
+                    device,
+                    host=host_table,
+                    namespace=namespace,
                 )
             engram_storage = self.engram_group
         elif host_table and config.engram_layer_ids:
@@ -5913,7 +5973,7 @@ class DeepseekV41Model(nn.Module):
                 x = _v41_hc_input(h, pre_mix, source.attn_norm)
                 source.attn.write_prefill_kv(x, ctx)
             if self.ced_decoder_start in self.dspark_capture_layers:
-                state.captured.append(h.mean(dim=1))
+                state.captured.append(mhc_stream_mean(h))
         state.hidden, state.pre_mix = h, pre_mix
         return state
 
@@ -7042,8 +7102,6 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         checkpoint_dir = self._checkpoint_dir
         if checkpoint_dir is None:
             return
-        from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
-
         from tokenspeed.runtime.model_loader.weight_utils import open_safetensors_slice
 
         index_path = os.path.join(checkpoint_dir, SAFE_WEIGHTS_INDEX_NAME)

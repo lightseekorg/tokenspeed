@@ -36,7 +36,9 @@ from tokenspeed_kernel.numerics.torch.activation import (
 )
 from tokenspeed_kernel.numerics.torch.quantization import (
     dequantize_fp8_blocks,
+    dequantize_fp8_groups,
     dequantize_mxfp4,
+    fake_quantize_block_scaled_mxfp8,
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import (
@@ -309,6 +311,56 @@ def fp8_block_scaled_moe_routes(
     return partials.float().sum(dim=1).to(torch.bfloat16), clamp_active
 
 
+def mxfp8_moe_rank_partial(
+    hidden_states: torch.Tensor,
+    gate: tuple[torch.Tensor, torch.Tensor],
+    up: tuple[torch.Tensor, torch.Tensor],
+    down: tuple[torch.Tensor, torch.Tensor],
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    *,
+    first_expert: int,
+) -> torch.Tensor:
+    """One rank's partial of SiLU experts over MXFP8 weights, in the rounding
+    order of ``tokenspeed_kernel.ops.moe.block_scaled``.
+
+    Each projection is ``(E4M3 codes, UE8M0 [1, 32] scale bytes)`` of the
+    rank's experts ``first_expert + [0, E)`` and its intermediate shard:
+    ``gate`` and ``up`` ``[E, I, H]``, ``down`` ``[E, H, I]``. The input and
+    the BF16 SwiGLU output (route weight applied) take the
+    :func:`fake_quantize_block_scaled_mxfp8` round trip. Each route row
+    rounds to BF16, then a token's local rows sum in FP32 slot order and
+    round to BF16 once. Routes to other experts add nothing.
+
+    Returns:
+        BF16 ``[tokens, hidden]``.
+    """
+    if hidden_states.shape[0] == 0:
+        return hidden_states.new_empty(hidden_states.shape, dtype=torch.bfloat16)
+    x = fake_quantize_block_scaled_mxfp8(hidden_states.float())
+    rows = torch.zeros(
+        (*topk_ids.shape, hidden_states.shape[1]),
+        device=hidden_states.device,
+        dtype=torch.bfloat16,
+    )
+    for expert in range(gate[0].shape[0]):
+        tokens, slots = torch.where(topk_ids == first_expert + expert)
+        if tokens.numel() == 0:
+            continue
+        g = F.linear(x[tokens], dequantize_fp8_groups(*(t[expert] for t in gate), 32))
+        u = F.linear(x[tokens], dequantize_fp8_groups(*(t[expert] for t in up), 32))
+        g, u = g.bfloat16().float(), u.bfloat16().float()
+        h = ((g * torch.sigmoid(g)) * u) * topk_weights[tokens, slots, None].float()
+        h = fake_quantize_block_scaled_mxfp8(h.bfloat16().float())
+        rows[tokens, slots] = F.linear(
+            h, dequantize_fp8_groups(*(t[expert] for t in down), 32)
+        ).bfloat16()
+    total = torch.zeros_like(rows[:, 0], dtype=torch.float32)
+    for slot in range(topk_ids.shape[1]):
+        total += rows[:, slot].float()
+    return total.bfloat16()
+
+
 @register_kernel(
     "moe",
     "softmax_topk",
@@ -420,6 +472,39 @@ def torch_latent_input(
         F.linear(hidden_states, shared_gate_up_weight), gate_clamp, up_clamp
     )
     return router_logits, routed_input, shared_input
+
+
+@register_kernel(
+    "moe",
+    "latent_route_input",
+    name="torch_latent_route_input",
+    solution="torch",
+    signatures=frozenset(
+        {
+            format_signature(
+                hidden_states=dense_tensor_format(dtype),
+                router_weight=dense_tensor_format(dtype),
+                routed_weight=dense_tensor_format(dtype),
+            )
+            for dtype in (torch.bfloat16, torch.float16)
+        }
+    ),
+    priority=Priority.REFERENCE,
+)
+def torch_latent_route_input(
+    *,
+    hidden_states: torch.Tensor,
+    router_weight: torch.Tensor,
+    routed_weight: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The router and routed projections of a latent-MoE input.
+
+    Returns:
+        ``(router_logits, routed_input)``: FP32 router logits and the routed
+        latent in the input dtype.
+    """
+    router_logits = F.linear(hidden_states.float(), router_weight.float())
+    return router_logits, F.linear(hidden_states, routed_weight)
 
 
 @register_kernel(
