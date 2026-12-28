@@ -201,6 +201,9 @@ if platform.is_nvidia:
         do_finalize: bool = True,
         enable_pdl: bool = False,
     ):
+        # Idle DP ranks can have zero rows. CUTLASS rejects a null input pointer.
+        if x.shape[0] == 0:
+            return x
         if enable_pdl:
             # Not silently: a caller enabling PDL globally would otherwise
             # misread its perf measurements with nothing in the logs.

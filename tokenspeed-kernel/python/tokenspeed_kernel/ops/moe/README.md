@@ -720,6 +720,10 @@ shared quantizer rather than an upstream model operation.
 
 ### Unquantized CUTLASS MoE workspace
 
+For zero input rows, the FP16/BF16 adapter returns the empty input before
+requesting workspace or launching CUTLASS. Idle ranks still participate in
+the surrounding collectives.
+
 `flashinfer_cutlass_unquant_moe_apply` hands `cutlass_fused_moe` one
 persistent scratch buffer per device (`cutlass_unquant_moe_workspace`),
 sized through `cutlass_fused_moe_workspace_size`, zero-filled when it is
