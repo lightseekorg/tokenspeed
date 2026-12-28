@@ -341,6 +341,20 @@ current-block normalization, RoPE, and SWA encoding
 vector loads and stores at two warps when the window and output strides are
 16-byte aligned, falling back to BF16 row copies for unaligned views.
 
+`dspark_rows_multi` fuses per-stage DSpark context-window writes into one
+Triton launch (`_dspark_rows_multi_kernel`) across up to four stages per launch
+(chunking larger stage counts). Each token program loads its physical SWA slot,
+position, and RoPE cosine/sine pair once, computes all stage window addresses in
+64-bit integer arithmetic without multiplying `pages * page_rows` in 32-bit,
+and keeps tensor strides, pool page counts, and pointer alignments
+unspecialized so warmup covers serving pool sizes without recompiling.
+
+`dspark_block` accepts an optional contiguous `int32` `rope_positions`
+destination and populates `max(position, 0)` in the same launch that builds the
+draft block's `int64` positions. Draft layers wrap that buffer in
+`PreparedRoPEPositions` and pass it into `selected_attention_fp8`, avoiding
+per-stage `clamp_min(0).to(torch.int32)` launches across draft stages.
+
 ### Sixteen-head Blackwell decode
 
 Compressed layers with 16 local heads and two FP8 projection groups use
