@@ -732,6 +732,13 @@ def detect_run_files(run_dir: Path) -> dict[str, Path | None]:
     return _detect_run_files_for_util(util_files[0])
 
 
+def _make_run_id(dir_name: str, summary_prefix: str) -> str:
+    """Build an injective ``<dir>:<summary_prefix>`` run ID."""
+    esc_dir = dir_name.replace("%", "%25").replace(":", "%3A")
+    esc_prefix = summary_prefix.replace("%", "%25").replace(":", "%3A")
+    return f"{esc_dir}:{esc_prefix}"
+
+
 def discover_runs(root_dir: Path) -> list[dict[str, Any]]:
     """Discover profiling runs under ``root_dir``, exposing every rank/window summary."""
     runs: list[dict[str, Any]] = []
@@ -752,7 +759,7 @@ def discover_runs(root_dir: Path) -> list[dict[str, Any]]:
             trace_path = _find_exact_trace(util_path)
             prefix = util_path.name.removesuffix(".cupti-utilization.json")
             stat = util_path.stat()
-            run_entry_id = f"{cand.name}:{prefix}"
+            run_entry_id = _make_run_id(cand.name, prefix)
             run_entry_name = f"{cand.name} ({prefix})" if multi else cand.name
             runs.append(
                 {
@@ -3292,7 +3299,11 @@ class _ReportCache:
         for r in runs:
             rid = r["id"]
             dpath = Path(r["dir"])
-            if dpath.name not in dirs and dpath.name not in ambiguous:
+            if (
+                ":" not in dpath.name
+                and dpath.name not in dirs
+                and dpath.name not in ambiguous
+            ):
                 dirs[dpath.name] = dpath
             # Keep first match in discovery order; skip caching any ID that also
             # names a bare run directory so ambiguous IDs always revalidate.
@@ -3346,7 +3357,7 @@ class _ReportCache:
                 else:
                     prefix = first_util.name.removesuffix(".cupti-utilization.json")
                     meta = {
-                        "id": f"{cand_dir.name}:{prefix}",
+                        "id": _make_run_id(cand_dir.name, prefix),
                         "dir": str(cand_dir),
                         "util_path": str(first_util),
                         "mtime": cur_mtime,

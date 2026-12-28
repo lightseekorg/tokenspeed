@@ -1940,6 +1940,63 @@ def test_server_revalidates_bare_dir_cache_and_rejects_colon_prefix_alias(
         assert rep_ambig["run_id"] == "grow-r0"
         assert '"run_id":"grow-r0"' in page_html
         assert '"run_id":"grow-r0"' in exp_html
+
+        # 4. Pre-caching a colon directory "late:rank-0" BEFORE "late/rank-0" arrives:
+        # once "late/rank-0" lands, requesting "late" then exporting its returned ID
+        # (WITHOUT calling /api/runs first) must export rank-0, not rank-2.
+        late_colon = tmp_path / "late:rank-0" / "utilization"
+        late_colon.mkdir(parents=True)
+        (late_colon / "rank-2.cupti-utilization.json").write_text(
+            _minimal_util(2), encoding="utf-8"
+        )
+        late_dir = tmp_path / "late" / "utilization"
+        late_dir.mkdir(parents=True)
+        (late_dir / "rank-1.cupti-utilization.json").write_text(
+            _minimal_util(1), encoding="utf-8"
+        )
+        with urllib.request.urlopen(
+            f"{base}/api/report?run=late%3Arank-0", timeout=5
+        ) as resp:
+            assert json.loads(resp.read().decode("utf-8"))["rank"] == 2
+        with urllib.request.urlopen(f"{base}/api/report?run=late", timeout=5) as resp:
+            assert json.loads(resp.read().decode("utf-8"))["rank"] == 1
+        # Now rank-0 arrives in "late"; do NOT refresh /api/runs before querying & exporting.
+        (late_dir / "rank-0.cupti-utilization.json").write_text(
+            _minimal_util(0), encoding="utf-8"
+        )
+        with urllib.request.urlopen(f"{base}/api/report?run=late", timeout=5) as resp:
+            late_r0 = json.loads(resp.read().decode("utf-8"))
+        assert late_r0["rank"] == 0 and late_r0["server_run_id"] == "late:rank-0"
+        with urllib.request.urlopen(
+            f"{base}/api/export?run={urllib.parse.quote(late_r0['server_run_id'], safe='')}",
+            timeout=5,
+        ) as resp:
+            assert '"run_id":"grow-r0"' in resp.read().decode("utf-8")
+
+        # 5. Colon-containing dir & prefix pairs produce distinct, reachable IDs.
+        col_a = tmp_path / "run" / "utilization"
+        col_a.mkdir(parents=True)
+        (col_a / "rank-0.w:rank-1.cupti-utilization.json").write_text(
+            _minimal_util(0), encoding="utf-8"
+        )
+        col_b = tmp_path / "run:rank-0.w" / "utilization"
+        col_b.mkdir(parents=True)
+        (col_b / "rank-1.cupti-utilization.json").write_text(
+            _minimal_util(1), encoding="utf-8"
+        )
+        with urllib.request.urlopen(f"{base}/api/runs", timeout=5) as resp:
+            all_runs = json.loads(resp.read().decode("utf-8"))
+        col_ids = [
+            r["id"] for r in all_runs if Path(r["dir"]).name in ("run", "run:rank-0.w")
+        ]
+        assert len(col_ids) == 2 and len(set(col_ids)) == 2
+        seen_ranks = set()
+        for cid in col_ids:
+            with urllib.request.urlopen(
+                f"{base}/api/report?run={urllib.parse.quote(cid, safe='')}", timeout=5
+            ) as resp:
+                seen_ranks.add(json.loads(resp.read().decode("utf-8"))["rank"])
+        assert seen_ranks == {0, 1}
     finally:
         server.shutdown()
         server.server_close()
