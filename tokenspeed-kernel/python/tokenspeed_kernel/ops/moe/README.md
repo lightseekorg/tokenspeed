@@ -1359,6 +1359,9 @@ each stage of a narrowed attention-DP prefill replay, as token counts.
 
 ## DeepSeek V4 MegaMoE direct staging (`deep_gemm.py`)
 
+For 64 or more tokens, activation staging reserves a column of CTAs
+for routing so replica lookups can overlap FP8 quantization.
+
 With a fused shared expert, `moe_prepare_mega_moe_staging_buffers` returns the
 symmetric-buffer views of a launch (`MegaMoEStagingBuffers`): the FP8 codes,
 the routed experts' scales, the shared expert's scales laid out for the
