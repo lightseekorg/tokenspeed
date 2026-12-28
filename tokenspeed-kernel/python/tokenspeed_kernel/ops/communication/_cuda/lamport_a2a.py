@@ -281,7 +281,7 @@ def _ranges_overlap(
     "lamport_a2a",
     implementation="cuda_tokenspeed_a2a_lamport",
     profile=OpProfile(
-        "lamport_a2a.v1",
+        "lamport_a2a",
         scalar_args=("state.tp_size", "state.channels", "inverse"),
     ),
 )
@@ -398,7 +398,7 @@ def tokenspeed_a2a_lamport(state, inputs, inverse, out: torch.Tensor | None):
     "lamport_a2a_fp8_quantize",
     implementation="cuda_tokenspeed_a2a_lamport_fp8_quantize",
     profile=OpProfile(
-        "lamport_a2a.v1",
+        "lamport_a2a",
         scalar_args=("state.tp_size", "state.channels"),
     ),
 )
@@ -491,7 +491,7 @@ def tokenspeed_a2a_lamport_fp8_quantize(state, inputs):
     "lamport_a2a_fp8",
     implementation="cuda_tokenspeed_a2a_lamport_fp8",
     profile=OpProfile(
-        "lamport_a2a.v1",
+        "lamport_a2a",
         scalar_args=("state.tp_size", "state.channels", "rows"),
     ),
 )

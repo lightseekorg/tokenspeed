@@ -72,6 +72,56 @@ def _hardware(root, *, compute, hbm):
     return path
 
 
+class _FakeReplayCuptiExt:
+    def __init__(self, clone_map: dict[int, int] | None = None):
+        self._ts = 1_000_000
+        self._clone_map = dict(clone_map or {})
+
+    def start_activity(self):
+        pass
+
+    def get_timestamp(self):
+        self._ts += 1000
+        return self._ts
+
+    def push_external_id(self, _eid):
+        pass
+
+    def pop_external_id(self):
+        return 0
+
+    def stop_and_flush(self):
+        return {
+            "kernels": [
+                (
+                    "gemm_k",
+                    0,
+                    7,
+                    10_000,
+                    20_000,
+                    101,
+                    1,
+                    77,
+                    1,
+                    1,
+                    1,
+                    128,
+                    1,
+                    1,
+                    32,
+                    0,
+                    0,
+                )
+            ],
+            "memcpys": [],
+            "memsets": [],
+            "external_corrs": {101: 1},
+            "clone_map": dict(self._clone_map),
+            "dropped_records": 0,
+            "parse_errors": 0,
+        }
+
+
 def _profile_config(output, hardware, *, run_id, window, policy, backend="torch"):
     start, steps, scopes = window
     return dict(
@@ -727,7 +777,7 @@ def _prep_sel(args):
 @profile_function(
     "gemm",
     "mm_with_sel",
-    profile=OpProfile("torch_mm.v1", metadata_preparer=_prep_sel),
+    profile=OpProfile("torch_mm", metadata_preparer=_prep_sel),
 )
 def mm_with_sel(A, B, *, x):
     return mm(A, B, out_dtype=torch.bfloat16)
@@ -923,58 +973,10 @@ def test_runtime_replay_padded_and_query_sharded_bucket_invalidates_costs(
     from tokenspeed_kernel import profile_cupti
     from tokenspeed_kernel.op_profile import OpRecord, TensorDescription
 
-    class _FakeExt:
-        def __init__(self):
-            self._ts = 1_000_000
-
-        def start_activity(self):
-            pass
-
-        def get_timestamp(self):
-            self._ts += 1000
-            return self._ts
-
-        def push_external_id(self, _eid):
-            pass
-
-        def pop_external_id(self):
-            return 0
-
-        def stop_and_flush(self):
-            return {
-                "kernels": [
-                    (
-                        "gemm_k",
-                        0,
-                        7,
-                        10_000,
-                        20_000,
-                        101,
-                        1,
-                        77,
-                        1,
-                        1,
-                        1,
-                        128,
-                        1,
-                        1,
-                        32,
-                        0,
-                        0,
-                    )
-                ],
-                "memcpys": [],
-                "memsets": [],
-                "external_corrs": {101: 1},
-                "clone_map": {},
-                "dropped_records": 0,
-                "parse_errors": 0,
-            }
-
     monkeypatch.setattr(
         profile_cupti,
         "load_cupti_extension",
-        lambda: (_FakeExt(), "fake_cupti.so", "fake_cudart.so"),
+        lambda: (_FakeReplayCuptiExt(), "fake_cupti.so", "fake_cudart.so"),
     )
     model = torch.nn.Module()
     model.layers = torch.nn.ModuleList([torch.nn.Identity()])
@@ -999,7 +1001,7 @@ def test_runtime_replay_padded_and_query_sharded_bucket_invalidates_costs(
         inner_id=0,
         op_name="gemm.mm",
         implementation="torch_mm",
-        cost_rule="torch_mm.v1",
+        cost_rule="torch_mm",
         trace_label="op0",
         cpu_start_ns=0,
         cpu_duration_ns=100,
@@ -1676,58 +1678,10 @@ def test_packed_adaptive_verify_replay_invalidates_costs_when_padded_or_unknown(
     from tokenspeed_kernel import profile_cupti
     from tokenspeed_kernel.op_profile import OpRecord, TensorDescription
 
-    class _FakeExt:
-        def __init__(self):
-            self._ts = 1_000_000
-
-        def start_activity(self):
-            pass
-
-        def get_timestamp(self):
-            self._ts += 1000
-            return self._ts
-
-        def push_external_id(self, _eid):
-            pass
-
-        def pop_external_id(self):
-            return 0
-
-        def stop_and_flush(self):
-            return {
-                "kernels": [
-                    (
-                        "gemm_k",
-                        0,
-                        7,
-                        10_000,
-                        20_000,
-                        101,
-                        1,
-                        77,
-                        1,
-                        1,
-                        1,
-                        128,
-                        1,
-                        1,
-                        32,
-                        0,
-                        0,
-                    )
-                ],
-                "memcpys": [],
-                "memsets": [],
-                "external_corrs": {101: 1},
-                "clone_map": {77: 77},
-                "dropped_records": 0,
-                "parse_errors": 0,
-            }
-
     monkeypatch.setattr(
         profile_cupti,
         "load_cupti_extension",
-        lambda: (_FakeExt(), "cupti.so", "cudart.so"),
+        lambda: (_FakeReplayCuptiExt({77: 77}), "cupti.so", "cudart.so"),
     )
     hw_path = tmp_path / "hw.json"
     hw_path.write_text(
@@ -1772,7 +1726,7 @@ def test_packed_adaptive_verify_replay_invalidates_costs_when_padded_or_unknown(
         inner_id=0,
         op_name="gemm.mm",
         implementation="torch_mm",
-        cost_rule="torch_mm.v1",
+        cost_rule="torch_mm",
         trace_label="op0",
         cpu_start_ns=0,
         cpu_duration_ns=100,

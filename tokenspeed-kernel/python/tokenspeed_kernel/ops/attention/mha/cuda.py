@@ -570,7 +570,7 @@ elif (
         "mha_varlen",
         implementation="fa3_mha_varlen",
         profile=OpProfile(
-            "attention_varlen.v1",
+            "attention_varlen",
             scalar_args=("causal", "window_size", "attention_chunk"),
             integer_tensor_args=(
                 "cu_seqlens_q",

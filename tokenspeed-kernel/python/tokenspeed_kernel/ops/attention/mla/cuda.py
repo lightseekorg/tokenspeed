@@ -44,7 +44,7 @@ if current_platform().is_hopper_plus and has_optional_package("flash_mla"):
         "mla_decode",
         implementation="flashmla_decode",
         profile=OpProfile(
-            "flashmla_decode.v1",
+            "flashmla_decode",
             scalar_args=("head_dim_v", "causal", "is_fp8_kvcache"),
             integer_tensor_args=("cache_seqlens",),
             metadata_preparer=prepare_half_tensor_metadata,

@@ -216,13 +216,12 @@ def _partition_from_inventory(cuda_uuid: str, inventory: str) -> dict[str, Any]:
 
 @dataclass(frozen=True)
 class HardwareProfile:
-    """Per-rank dense peaks with immutable source evidence for version 2."""
+    """Per-rank dense peaks with immutable source evidence."""
 
     name: str
     compute_flops_per_second: dict[str, float]
     hbm_bytes_per_second: float | None
     source: str
-    schema_version: int = 1
     device: dict[str, Any] | None = None
     units: dict[str, str] | None = None
     compute_metadata: dict[str, dict[str, Any]] | None = None
@@ -231,6 +230,10 @@ class HardwareProfile:
     communication_capacities: list[dict[str, Any]] | None = None
     input_snapshot: dict[str, Any] | None = field(default=None, compare=False)
     selection: dict[str, Any] | None = field(default=None, compare=False)
+
+    @property
+    def is_structured(self) -> bool:
+        return self.device is not None
 
     def __post_init__(self) -> None:
         if not _nonempty_text(self.name) or not _nonempty_text(self.source):
@@ -244,16 +247,11 @@ class HardwareProfile:
         )
         if not all(_positive(v) for v in values):
             raise ValueError("Hardware peaks must be finite and positive")
-        if type(self.schema_version) is not int or self.schema_version not in (1, 2, 3):
-            raise ValueError("Unsupported hardware schema_version")
-        if self.schema_version == 2:
-            self._validate_v2()
-        elif self.schema_version == 3:
-            self._validate_v3()
+        if self.device is not None:
+            self._validate_structured()
         elif any(
             v is not None
             for v in (
-                self.device,
                 self.units,
                 self.compute_metadata,
                 self.sources,
@@ -262,7 +260,7 @@ class HardwareProfile:
             )
         ):
             raise ValueError(
-                "Structured hardware identity requires schema_version: 2 or 3"
+                "Structured hardware profile fields require device metadata"
             )
         if self.input_snapshot is not None:
             snap = self.input_snapshot
@@ -280,136 +278,13 @@ class HardwareProfile:
                     "Hardware capacities differ from the saved input snapshot"
                 )
 
-    def _validate_v2(self) -> None:
-        dev = self.device
-        if not isinstance(dev, dict) or dev.get("vendor") != "NVIDIA":
-            raise ValueError("Version 2 requires an explicit NVIDIA device identity")
-        for key in ("sku", "form_factor"):
-            if not _nonempty_text(dev.get(key)):
-                raise ValueError(f"Missing device {key}")
-        if not all(_positive(dev.get(k)) for k in ("memory_gb", "power_watts")):
-            raise ValueError(
-                "Device memory_gb and nominal power_watts must be positive"
-            )
-        if dev.get("partition") not in {"full_device", "mig"}:
-            raise ValueError("Device partition must be full_device or mig")
-        if dev["partition"] == "mig":
-            if not _nonempty_text(dev.get("mig_profile")):
-                raise ValueError("MIG profiles require the exact mig_profile")
-        elif dev.get("mig_profile") is not None:
-            raise ValueError("Full-device profiles cannot carry a MIG profile")
-        names = dev.get("match_names")
-        if (
-            not isinstance(names, list)
-            or not names
-            or any(not _nonempty_text(n) for n in names)
-            or len(names) != len(set(names))
-        ):
-            raise ValueError("match_names must contain unique exact device names")
-        if self.units != {"compute": "FLOP/s", "hbm": "byte/s"}:
-            raise ValueError("Hardware units must be FLOP/s and byte/s")
-        if not isinstance(self.sources, list) or not self.sources:
-            raise ValueError("Structured official sources are required")
-        ids = []
-        for src in self.sources:
-            if not isinstance(src, dict) or any(
-                not _nonempty_text(src.get(k))
-                for k in ("id", "title", "url", "accessed")
-            ):
-                raise ValueError("Sources require id, title, url and accessed")
-            if not src["url"].startswith("https://"):
-                raise ValueError("Hardware sources must use HTTPS URLs")
-            ids.append(src["id"])
-        if len(ids) != len(set(ids)):
-            raise ValueError("Hardware source IDs must be unique")
-        id_set = set(ids)
-        self._validate_communication_capacities(id_set)
-        if (
-            self.hbm_bytes_per_second is not None
-            and self.bandwidth_source_id not in id_set
-        ):
-            raise ValueError("Bandwidth needs an explicit source ID")
-        self._validate_communication_capacities(id_set)
-        peaks, info = self.compute_flops_per_second, self.compute_metadata
-        if not isinstance(info, dict) or info.keys() != peaks.keys():
-            raise ValueError("Every compute peak needs matching explicit metadata")
-        for key, meta in info.items():
-            if not isinstance(meta, dict):
-                raise ValueError(f"Invalid compute metadata for {key}")
-            precision, engine = meta.get("precision"), meta.get("engine")
-            if (
-                not isinstance(precision, str)
-                or re.fullmatch(r"[a-z][a-z0-9_]*", precision) is None
-                or engine not in {"tensor", "simt"}
-                or key != f"{precision}_{engine}"
-            ):
-                raise ValueError(
-                    f"Compute key {key} must identify precision and engine"
-                )
-            if meta.get("sparsity") != "dense" or meta.get("source_id") not in id_set:
-                raise ValueError(
-                    "Compute peaks require dense semantics and a source ID"
-                )
-            if meta.get("kind") == "derived":
-                deriv = meta.get("derivation")
-                if not isinstance(deriv, dict):
-                    raise ValueError("Derived peaks require an explicit derivation")
-                base, ratio = (
-                    deriv.get("base_compute_type"),
-                    deriv.get("throughput_ratio"),
-                )
-                if (
-                    key != "bf16_simt"
-                    or base != "fp32_simt"
-                    or ratio != 2
-                    or deriv.get("compute_capability") != "9.0"
-                    or dev.get("compute_capability") != "9.0"
-                    or deriv.get("source_id") not in id_set
-                    or deriv.get("reference") != "cc9_scalar_fma_throughput_ratio"
-                    or info.get(base, {}).get("kind") == "derived"
-                    or not _positive(peaks.get(base))
-                ):
-                    raise ValueError("Unsupported derived scalar throughput contract")
-                if not _matches_peak(peaks[key], peaks[base] * ratio):
-                    raise ValueError(
-                        "Derived peak disagrees with source throughput ratio"
-                    )
-                continue
-            pub_sparsity, factor = (
-                meta.get("published_sparsity"),
-                meta.get("dense_conversion_factor"),
-            )
-            if (
-                pub_sparsity not in {"dense", "sparse"}
-                or type(factor) not in (int, float)
-                or factor != (0.5 if pub_sparsity == "sparse" else 1)
-            ):
-                raise ValueError(
-                    "Published sparsity requires an explicit dense conversion (1 or 0.5)"
-                )
-            if engine == "simt" and pub_sparsity != "dense":
-                raise ValueError(
-                    "SIMT peaks cannot use Tensor Core sparsity conversion"
-                )
-            unit, value = meta.get("published_unit"), meta.get("published_value")
-            if unit not in {"FLOP/s", "TFLOP/s"} or not _positive(value):
-                raise ValueError(
-                    "Published compute peaks need explicit values and units"
-                )
-            if not _matches_peak(
-                peaks[key], value * (1e12 if unit == "TFLOP/s" else 1) * factor
-            ):
-                raise ValueError(
-                    f"Dense peak for {key} disagrees with its published conversion"
-                )
-
-    def _validate_v3(self) -> None:
-        """Multi-vendor schema v3 supporting NVIDIA GPU, Ascend NPU, AMD, and TPU."""
+    def _validate_structured(self) -> None:
+        """Validate structured hardware profiles across supported accelerators."""
         dev = self.device
         supported_vendors = {"NVIDIA", "Huawei", "Ascend", "Google", "AMD"}
         if not isinstance(dev, dict) or dev.get("vendor") not in supported_vendors:
             raise ValueError(
-                f"Version 3 requires device.vendor in {sorted(supported_vendors)}"
+                f"Hardware profile requires device.vendor in {sorted(supported_vendors)}"
             )
         for key in ("sku", "form_factor"):
             if not _nonempty_text(dev.get(key)):
@@ -420,10 +295,13 @@ class HardwareProfile:
             )
         if dev.get("partition") not in {"full_device", "mig", "vnpu", "chip"}:
             raise ValueError(
-                "Version 3 device partition must be full_device, mig, vnpu, or chip"
+                "Hardware device partition must be full_device, mig, vnpu, or chip"
             )
-        if dev["partition"] == "mig" and not _nonempty_text(dev.get("mig_profile")):
-            raise ValueError("MIG profiles require the exact mig_profile")
+        if dev["partition"] == "mig":
+            if not _nonempty_text(dev.get("mig_profile")):
+                raise ValueError("MIG profiles require the exact mig_profile")
+        elif dev.get("mig_profile") is not None:
+            raise ValueError("Non-MIG profiles cannot carry a mig_profile")
         names = dev.get("match_names")
         if (
             not isinstance(names, list)
@@ -476,6 +354,31 @@ class HardwareProfile:
                 raise ValueError(
                     "Compute peaks require dense semantics and a source ID"
                 )
+            if meta.get("kind") == "derived":
+                deriv = meta.get("derivation")
+                if not isinstance(deriv, dict):
+                    raise ValueError("Derived peaks require an explicit derivation")
+                base, ratio = (
+                    deriv.get("base_compute_type"),
+                    deriv.get("throughput_ratio"),
+                )
+                if (
+                    key != "bf16_simt"
+                    or base != "fp32_simt"
+                    or ratio != 2
+                    or deriv.get("compute_capability") != "9.0"
+                    or dev.get("compute_capability") != "9.0"
+                    or deriv.get("source_id") not in id_set
+                    or deriv.get("reference") != "cc9_scalar_fma_throughput_ratio"
+                    or info.get(base, {}).get("kind") == "derived"
+                    or not _positive(peaks.get(base))
+                ):
+                    raise ValueError("Unsupported derived scalar throughput contract")
+                if not _matches_peak(peaks[key], peaks[base] * ratio):
+                    raise ValueError(
+                        "Derived peak disagrees with source throughput ratio"
+                    )
+                continue
             pub_sparsity = meta.get("published_sparsity", "dense")
             factor = meta.get("dense_conversion_factor", 1)
             if (
@@ -485,6 +388,10 @@ class HardwareProfile:
             ):
                 raise ValueError(
                     "Published sparsity requires an explicit dense conversion (1 or 0.5)"
+                )
+            if engine == "simt" and pub_sparsity != "dense":
+                raise ValueError(
+                    "SIMT peaks cannot use Tensor Core sparsity conversion"
                 )
             unit, value = meta.get("published_unit"), meta.get("published_value")
             if unit not in {"FLOP/s", "TFLOP/s", "TOP/s"} or not _positive(value):
@@ -680,11 +587,11 @@ class HardwareProfile:
 
     def validate_device(self, observed: dict[str, Any]) -> HardwareProfile:
         board_fields = ("sku", "form_factor", "memory_gb", "power_watts")
-        if self.schema_version == 1:
+        if not self.is_structured:
             return replace(
                 self,
                 selection={
-                    "status": "legacy_unverified",
+                    "status": "unverified_inline",
                     "observed": observed,
                     "unverified_fields": [*board_fields, "partition"],
                 },
@@ -725,8 +632,8 @@ class HardwareProfile:
         )
 
     def matches_validated_cuda_device(self, device: Any) -> bool:
-        """Return True if this schema v2/v3 profile already proved identity for device."""
-        if self.schema_version not in (2, 3) or not isinstance(self.selection, dict):
+        """Return True if this structured profile already proved identity for device."""
+        if not self.is_structured or not isinstance(self.selection, dict):
             return False
         if self.selection.get("status") != "explicit_selection_checked":
             return False
@@ -771,7 +678,7 @@ class HardwareProfile:
             "uuid": cuda_uuid,
             "partition": "unknown",
         }
-        if self.schema_version in (2, 3):
+        if self.is_structured:
             if cuda_uuid is None:
                 raise ValueError(
                     "CUDA device UUID unavailable; supply an independently verified device identity"
@@ -797,7 +704,7 @@ class HardwareProfile:
         return self.validate_device(observed)
 
     def validate_npu_device(self, device: Any) -> HardwareProfile:
-        """Validate a schema v3 Ascend NPU hardware profile against torch.npu."""
+        """Validate an Ascend NPU hardware profile against torch.npu."""
         import torch
 
         npu_mod = getattr(torch, "npu", None)
@@ -813,7 +720,7 @@ class HardwareProfile:
         }
         if total_mem is not None:
             observed["total_memory_bytes"] = int(total_mem)
-            if self.schema_version == 3 and self.device is not None:
+            if self.is_structured and self.device is not None:
                 expected_gb = self.device["memory_gb"]
                 if not expected_gb * 0.85 <= total_mem / 1e9 <= expected_gb * 1.15:
                     raise ValueError(
@@ -841,7 +748,7 @@ def hardware_for_analysis(
     recorded: dict[str, Any], path: str | Path | None
 ) -> HardwareProfile:
     profile = HardwareProfile(**recorded)
-    if profile.schema_version == 1 and profile.selection is None:
+    if not profile.is_structured and profile.selection is None:
         profile = profile.validate_device({})
     if path is not None:
         selected = HardwareProfile.from_file(path)
@@ -2169,7 +2076,7 @@ def analyze_utilization(
             and invalid_reason is None
             and (
                 record.get("op_name") == "moe.experts"
-                or record.get("cost_rule") == "grouped_experts.v2"
+                or record.get("cost_rule") == "grouped_experts"
             )
             and timing.gpu_events
         ):

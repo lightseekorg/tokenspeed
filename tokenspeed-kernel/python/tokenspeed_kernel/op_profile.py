@@ -1070,7 +1070,7 @@ def prepare_torch_dense_gemm_metadata(
         )
     if compute_type is not None:
         metadata["compute_type"] = compute_type
-        metadata["compute_type_source"] = "torch_cuda_blas_contract.v1"
+        metadata["compute_type_source"] = "torch_cuda_blas_contract"
 
 
 def prepare_half_tensor_metadata(
@@ -1091,7 +1091,7 @@ def prepare_half_tensor_metadata(
     ct = {torch.bfloat16: "bf16_tensor", torch.float16: "fp16_tensor"}.get(tensor.dtype)
     if ct is not None:
         metadata["compute_type"] = ct
-        metadata["compute_type_source"] = "flash_cuda_tensor_contract.v1"
+        metadata["compute_type_source"] = "flash_cuda_tensor_contract"
 
 
 _BITMAP_UNIQUE_MAX_DOMAIN = 1_048_576
@@ -1305,7 +1305,7 @@ def _prepare_mha_decode_metadata(arguments: dict[str, Any]) -> None:
         ct = {torch.bfloat16: "bf16_tensor", torch.float16: "fp16_tensor"}.get(q.dtype)
         if ct is not None:
             metadata["compute_type"] = ct
-            metadata["compute_type_source"] = f"mha.triton_mha_decode.{ct}.v1"
+            metadata["compute_type_source"] = f"mha.triton_mha_decode.{ct}"
 
     cache_seqlens = arguments.get("cache_seqlens")
     if not isinstance(cache_seqlens, torch.Tensor) or not cache_seqlens.is_cuda:
@@ -1332,25 +1332,25 @@ def _prepare_mha_decode_metadata(arguments: dict[str, Any]) -> None:
     record_integer_selection("mha_decode_kv_sum", _summarize_mha_kv)
 
 
-_FP8_BLOCK_MM_V2 = OpProfile(cost_rule="fp8_block_mm.v2")
-_FP8_SCALED_MM_V1 = OpProfile(cost_rule="fp8_scaled_mm.v1")
-_NVFP4_MM_V1 = OpProfile(cost_rule="nvfp4_mm.v1")
-_DENSE_MV_V1 = OpProfile(cost_rule="dense_mv.v1")
-_DENSE_ROUTER_V1 = OpProfile(cost_rule="dense_router.v1")
-_GROUPED_BF16_V1 = OpProfile(cost_rule="grouped_bf16_projection.v1")
+_FP8_BLOCK_MM = OpProfile(cost_rule="fp8_block_mm")
+_FP8_SCALED_MM = OpProfile(cost_rule="fp8_scaled_mm")
+_NVFP4_MM = OpProfile(cost_rule="nvfp4_mm")
+_DENSE_MV = OpProfile(cost_rule="dense_mv")
+_DENSE_ROUTER = OpProfile(cost_rule="dense_router")
+_GROUPED_BF16 = OpProfile(cost_rule="grouped_bf16_projection")
 
 _BUILTIN_OP_PROFILES: dict[tuple[str, str, str], OpProfile] = {
     ("gemm", "mm", "torch_mm"): OpProfile(
-        "torch_mm.v1", metadata_preparer=prepare_torch_dense_gemm_metadata
+        "torch_mm", metadata_preparer=prepare_torch_dense_gemm_metadata
     ),
     ("gemm", "bmm", "torch_bmm"): OpProfile(
-        "torch_bmm.v1", metadata_preparer=prepare_torch_dense_gemm_metadata
+        "torch_bmm", metadata_preparer=prepare_torch_dense_gemm_metadata
     ),
-    ("gemm", "mm", "flashinfer_mm_bf16_small_n_splitk"): OpProfile("torch_mm.v1"),
-    ("gemm", "mm", "deepgemm_mm_fp8_blockscale"): OpProfile("fp8_block_mm.v1"),
-    ("gemm", "mm", "hopper_mm_fp8_blockscale"): OpProfile("fp8_block_mm.v1"),
+    ("gemm", "mm", "flashinfer_mm_bf16_small_n_splitk"): OpProfile("torch_mm"),
+    ("gemm", "mm", "deepgemm_mm_fp8_blockscale"): OpProfile("fp8_block_mm_128"),
+    ("gemm", "mm", "hopper_mm_fp8_blockscale"): OpProfile("fp8_block_mm_128"),
     **{
-        ("gemm", mode, name): _FP8_BLOCK_MM_V2
+        ("gemm", mode, name): _FP8_BLOCK_MM
         for mode, name in (
             ("mm", "deepgemm_mm_fp8_blockscale_packed"),
             ("mm", "triton_mm_fp8_blockscale"),
@@ -1364,7 +1364,7 @@ _BUILTIN_OP_PROFILES: dict[tuple[str, str, str], OpProfile] = {
         )
     },
     **{
-        ("gemm", mode, name): _FP8_SCALED_MM_V1
+        ("gemm", mode, name): _FP8_SCALED_MM
         for mode, name in (
             ("mm", "torch_mm_fp8_scaled"),
             ("mm", "torch_mm_fp8_scaled_mnk"),
@@ -1377,7 +1377,7 @@ _BUILTIN_OP_PROFILES: dict[tuple[str, str, str], OpProfile] = {
         )
     },
     **{
-        ("gemm", "mm", name): _NVFP4_MM_V1
+        ("gemm", "mm", name): _NVFP4_MM
         for name in (
             "cublaslt_mm_nvfp4",
             "flashinfer_mm_nvfp4",
@@ -1386,7 +1386,7 @@ _BUILTIN_OP_PROFILES: dict[tuple[str, str, str], OpProfile] = {
         )
     },
     ("gemm", "mv", "torch_decode_gemv"): OpProfile(
-        "dense_mv.v1",
+        "dense_mv",
         metadata_preparer=partial(
             prepare_torch_dense_gemm_metadata,
             lhs_name="x",
@@ -1395,36 +1395,36 @@ _BUILTIN_OP_PROFILES: dict[tuple[str, str, str], OpProfile] = {
         ),
     ),
     **{
-        ("gemm", "mv", name): _DENSE_MV_V1
+        ("gemm", "mv", name): _DENSE_MV
         for name in (
             "triton_rowcta_gemv",
             "torch_simt_gemm_fp32",
         )
     },
-    ("gemm", "router_projection", "cute_dsl_ll_bf16_router"): _DENSE_ROUTER_V1,
-    ("gemm", "dsv4_linear_fp32", "cuda_dsv3_dsv4_linear_fp32"): _DENSE_ROUTER_V1,
-    ("gemm", "dsv4_linear_fp32", "cute_dsl_dsv4_linear_fp32"): _DENSE_ROUTER_V1,
+    ("gemm", "router_projection", "cute_dsl_ll_bf16_router"): _DENSE_ROUTER,
+    ("gemm", "dsv4_linear_fp32", "cuda_dsv3_dsv4_linear_fp32"): _DENSE_ROUTER,
+    ("gemm", "dsv4_linear_fp32", "cute_dsl_dsv4_linear_fp32"): _DENSE_ROUTER,
     (
         "gemm",
         "grouped_bf16_projection",
         "torch_grouped_bf16_projection",
-    ): _GROUPED_BF16_V1,
+    ): _GROUPED_BF16,
     (
         "gemm",
         "grouped_bf16_projection",
         "grouped_bf16_projection_rowcta",
-    ): _GROUPED_BF16_V1,
+    ): _GROUPED_BF16,
     ("attention", "attn_merge_state", "cuda_attn_merge_state"): OpProfile(
-        "attention_merge_state.v1"
+        "attention_merge_state"
     ),
     ("attention", "attn_merge_state", "triton_attn_merge_state"): OpProfile(
-        "attention_merge_state.v1"
+        "attention_merge_state"
     ),
     ("attention", "mla_prologue", "triton_mla_prologue"): OpProfile(
-        "mla_nope_prologue.v1"
+        "mla_nope_prologue"
     ),
     ("attention", "dsa_prefill", "triton_dsa_prefill"): OpProfile(
-        "dsa_prefill.v1",
+        "dsa_prefill",
         scalar_args=(
             "max_seqlen_k",
             "qk_nope_head_dim",
@@ -1436,7 +1436,7 @@ _BUILTIN_OP_PROFILES: dict[tuple[str, str, str], OpProfile] = {
         metadata_preparer=_prepare_dsa_prefill_metadata,
     ),
     ("attention", "dsa_decode", "triton_dsa_decode"): OpProfile(
-        "dsa_decode.v1",
+        "dsa_decode",
         scalar_args=(
             "max_seqlen_k",
             "qk_nope_head_dim",
@@ -1453,7 +1453,7 @@ _BUILTIN_OP_PROFILES: dict[tuple[str, str, str], OpProfile] = {
         "mha_decode_with_kvcache",
         "triton_mha_decode_with_kvcache",
     ): OpProfile(
-        "mha_decode_with_kvcache.v1",
+        "mha_decode_with_kvcache",
         scalar_args=(
             "max_seqlen_k",
             "max_seqlen_q",
@@ -1464,13 +1464,13 @@ _BUILTIN_OP_PROFILES: dict[tuple[str, str, str], OpProfile] = {
         metadata_preparer=_prepare_mha_decode_metadata,
     ),
     ("quantization", "fp8_with_scale", "trtllm_quantize_fp8_with_scale"): OpProfile(
-        "fp8_token_group_128.v1"
+        "fp8_token_group_128"
     ),
     ("quantization", "fp8_with_scale", "trtllm_quantize_fp8_mn_major"): OpProfile(
-        "fp8_token_group_128.v1"
+        "fp8_token_group_128"
     ),
     ("embedding", "vocab_shard_embedding", "triton_vocab_shard_embedding"): OpProfile(
-        "vocab_shard_embedding.v1",
+        "vocab_shard_embedding",
         scalar_args=("org_range", "num_org_padding", "added_range"),
         integer_tensor_args=("indices",),
         metadata_preparer=_prepare_vocab_shard_embedding_metadata,
@@ -1480,26 +1480,22 @@ _BUILTIN_OP_PROFILES: dict[tuple[str, str, str], OpProfile] = {
 _BUILTIN_ENGINE_CONTRACTS: dict[tuple[str, str, str], tuple[str, str]] = {
     ("attention", "mla_decode_with_kvcache", "triton_mla_decode_with_kvcache"): (
         "fp32_simt",
-        "mla.triton_decode.fp32_simt.v1",
-    ),
-    ("attention", "mla_project_value", "aok_mla_project_value"): (
-        "bf16_tensor",
-        "mla.aok_project_value.bf16_tensor.v1",
+        "mla.triton_decode.fp32_simt",
     ),
     ("attention", "dsa_prefill", "triton_dsa_prefill"): (
         "bf16_tensor",
-        "dsa.triton_dsa_prefill.bf16_tensor.v1",
+        "dsa.triton_dsa_prefill.bf16_tensor",
     ),
     ("attention", "dsa_decode", "triton_dsa_decode"): (
         "bf16_tensor",
-        "dsa.triton_dsa_decode.bf16_tensor.v1",
+        "dsa.triton_dsa_decode.bf16_tensor",
     ),
     ("moe", "apply", "flashinfer_cutlass_fp8_moe_apply"): (
         "fp8_e4m3_tensor",
-        "moe.flashinfer_cutlass_fp8.fp8_e4m3_tensor.v1",
+        "moe.flashinfer_cutlass_fp8.fp8_e4m3_tensor",
     ),
     **{
-        ("gemm", mode, name): ("fp8_e4m3_tensor", f"gemm.{name}.fp8_e4m3_tensor.v1")
+        ("gemm", mode, name): ("fp8_e4m3_tensor", f"gemm.{name}.fp8_e4m3_tensor")
         for mode, name in (
             ("mm", "deepgemm_mm_fp8_blockscale"),
             ("mm", "hopper_mm_fp8_blockscale"),
@@ -1517,7 +1513,7 @@ _BUILTIN_ENGINE_CONTRACTS: dict[tuple[str, str, str], tuple[str, str]] = {
         )
     },
     **{
-        ("gemm", "mm", name): ("nvfp4_tensor", f"gemm.{name}.nvfp4_tensor.v1")
+        ("gemm", "mm", name): ("nvfp4_tensor", f"gemm.{name}.nvfp4_tensor")
         for name in (
             "cublaslt_mm_nvfp4",
             "flashinfer_mm_nvfp4",
@@ -1526,14 +1522,14 @@ _BUILTIN_ENGINE_CONTRACTS: dict[tuple[str, str, str], tuple[str, str]] = {
     },
     ("gemm", "mm", "flashinfer_cute_dsl_mm_nvfp4_a16"): (
         "bf16_tensor",
-        "gemm.flashinfer_cute_dsl_mm_nvfp4_a16.bf16_tensor.v1",
+        "gemm.flashinfer_cute_dsl_mm_nvfp4_a16.bf16_tensor",
     ),
     ("gemm", "mm", "flashinfer_mm_bf16_small_n_splitk"): (
         "bf16_tensor",
-        "gemm.flashinfer_mm_bf16_small_n_splitk.bf16_tensor.v1",
+        "gemm.flashinfer_mm_bf16_small_n_splitk.bf16_tensor",
     ),
     **{
-        ("gemm", mode, name): ("fp32_simt", f"gemm.{name}.fp32_simt.v1")
+        ("gemm", mode, name): ("fp32_simt", f"gemm.{name}.fp32_simt")
         for mode, name in (
             ("mm", "cute_dsl_mm_fp8_tensor_scaled_m1"),
             ("mv", "triton_rowcta_gemv"),

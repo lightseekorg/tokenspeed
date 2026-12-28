@@ -1957,7 +1957,7 @@ def _dist_argmax_invoke_kernel(
     family="sampling",
     name="distributed_argmax",
     profile=OpProfile(
-        "distributed_argmax.v1",
+        "distributed_argmax",
         scalar_args=("state.world_size", "state.rank_in_group"),
         integer_tensor_args=(),
         tensor_args=("state.slot_buffer", "state.round_id_gpu", "state.warps_done_gpu"),

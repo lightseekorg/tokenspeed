@@ -124,7 +124,7 @@ def moe_expert_weight_dtype(quant_config, prefix: str) -> str:
 
 
 def _prepare_moe_profile_metadata(arguments: dict[str, Any]) -> None:
-    """Record actual MoE routing and placement fields for grouped_experts.v2."""
+    """Record actual MoE routing and placement fields for grouped_experts."""
     metadata = current_op_metadata()
     if metadata is None:
         return
@@ -1089,7 +1089,7 @@ class MoELayer(torch.nn.Module):
         "experts",
         implementation="moe_experts_api",
         profile=OpProfile(
-            "grouped_experts.v2",
+            "grouped_experts",
             scalar_args=(
                 "self.hidden_size",
                 "self.profile_useful_intermediate_size",

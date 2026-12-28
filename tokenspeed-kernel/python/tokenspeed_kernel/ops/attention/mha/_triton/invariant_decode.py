@@ -220,7 +220,7 @@ def _invariant_decode_kernel(
     "invariant_decode",
     implementation="triton_invariant_decode",
     profile=OpProfile(
-        "invariant_decode.v1",
+        "invariant_decode",
         scalar_args=("max_seqlen_q", "window_left", "window_sink"),
         integer_tensor_args=("cache_seqlens",),
     ),

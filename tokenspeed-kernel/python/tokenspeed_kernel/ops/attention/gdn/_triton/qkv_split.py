@@ -276,7 +276,7 @@ def _fused_qkv_split_l2norm_kernel(  # noqa: E501
     "qkv_split",
     implementation="triton_fused_qkv_split_gdn_prefill",
     profile=OpProfile(
-        "qkv_split.v1",
+        "qkv_split",
         scalar_args=("fuse_l2norm",),
         integer_tensor_args=("valid_tokens",),
     ),

@@ -419,7 +419,7 @@ class RuntimeUtilizationProfile:
     def start_window(self, *, window_id: str | None = None) -> None:
         self.wait_export()
         if (
-            self.hardware.schema_version in (2, 3)
+            self.hardware.is_structured
             and torch.cuda.is_available()
             and torch.cuda.is_initialized()
         ):

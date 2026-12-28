@@ -53,7 +53,7 @@ def profile_all_reduce(implementation: str):
         "communication",
         "all_reduce",
         implementation=implementation,
-        profile=OpProfile("nccl_all_reduce_sum.v1"),
+        profile=OpProfile("nccl_all_reduce_sum"),
     )
 
 
@@ -63,7 +63,7 @@ def profile_all_to_all(implementation: str):
         "communication",
         "all_to_all",
         implementation=implementation,
-        profile=OpProfile("nccl_all_to_all.v1"),
+        profile=OpProfile("nccl_all_to_all"),
     )
 
 

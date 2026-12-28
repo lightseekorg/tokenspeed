@@ -211,7 +211,7 @@ def _apply_stop_conditions_torch(
     family="sampling",
     name="apply_stop_conditions",
     profile=OpProfile(
-        "sampling_support.v1",
+        "sampling_support",
         scalar_args=(
             "num_extends",
             "num_prefill_outputs",

@@ -624,7 +624,7 @@ def test_register_kernel_defers_profiling_for_import_ref_and_partial():
         name="test_deferred_partial_mm",
         solution="triton",
         signatures=frozenset(),
-        profile=OpProfile("torch_mm.v1"),
+        profile=OpProfile("torch_mm"),
     )(partial(ref, bias=None))
     assert isinstance(registered, partial)
     resolved = KernelRegistry.get().get_impl("test_deferred_partial_mm")
@@ -637,12 +637,12 @@ def test_register_kernel_defers_profiling_for_import_ref_and_partial():
     assert session.ops[0].implementation == "test_deferred_partial_mm"
 
 
-def _sample_deferred_mm_v2(a, b):
+def _sample_deferred_mm_alt(a, b):
     return a @ b.T
 
 
 def _sample_factory_mm():
-    return _sample_deferred_mm_v2
+    return _sample_deferred_mm_alt
 
 
 def test_reregister_deferred_profile_preserved_and_snapshotted():
@@ -650,7 +650,7 @@ def test_reregister_deferred_profile_preserved_and_snapshotted():
     from tokenspeed_kernel.op_profile import OpProfile, ProfileSession
 
     registry = KernelRegistry.get()
-    spec_v1 = KernelSpec(
+    spec_first = KernelSpec(
         name="test_reregister_deferred_mm",
         family="gemm",
         mode="mm",
@@ -658,45 +658,49 @@ def test_reregister_deferred_profile_preserved_and_snapshotted():
         format_signatures=frozenset(),
     )
     registry.register(
-        spec_v1,
+        spec_first,
         ImportRef(__name__, "_sample_deferred_mm"),
-        profile=OpProfile("rule_v1.v1"),
+        profile=OpProfile("rule_first"),
     )
     assert registry._deferred_profiles["test_reregister_deferred_mm"].cost_rule == (
-        "rule_v1.v1"
+        "rule_first"
     )
     snap = registry.snapshot()
 
     # Re-registering the same name with a new deferred FactoryRef & profile must
     # keep the new deferred profile after _unregister removes the old one.
-    spec_v2 = replace(spec_v1, solution="cutlass")
+    spec_second = replace(spec_first, solution="cutlass")
     registry.register(
-        spec_v2,
+        spec_second,
         FactoryRef(ImportRef(__name__, "_sample_factory_mm"), (), ()),
-        profile=OpProfile("rule_v2.v1"),
+        profile=OpProfile("rule_second"),
     )
     assert registry._deferred_profiles["test_reregister_deferred_mm"].cost_rule == (
-        "rule_v2.v1"
+        "rule_second"
     )
-    resolved_v2 = registry.get_impl("test_reregister_deferred_mm")
-    assert resolved_v2 is not None
-    session_v2 = ProfileSession(run_id="rereg-v2", model_id="m", rank=0, backend="none")
-    with session_v2.iteration(iter_id=0):
-        out_v2 = resolved_v2(torch.ones(2, 4), torch.ones(3, 4))
-    assert out_v2.shape == (2, 3)
-    assert len(session_v2.ops) == 1
-    assert session_v2.ops[0].cost_rule == "rule_v2.v1"
+    resolved_second = registry.get_impl("test_reregister_deferred_mm")
+    assert resolved_second is not None
+    session_second = ProfileSession(
+        run_id="rereg-second", model_id="m", rank=0, backend="none"
+    )
+    with session_second.iteration(iter_id=0):
+        out_second = resolved_second(torch.ones(2, 4), torch.ones(3, 4))
+    assert out_second.shape == (2, 3)
+    assert len(session_second.ops) == 1
+    assert session_second.ops[0].cost_rule == "rule_second"
 
     # Restoring the snapshot must restore the original deferred profile.
     registry.restore(snap)
     assert registry._deferred_profiles["test_reregister_deferred_mm"].cost_rule == (
-        "rule_v1.v1"
+        "rule_first"
     )
-    resolved_v1 = registry.get_impl("test_reregister_deferred_mm")
-    assert resolved_v1 is not None
-    session_v1 = ProfileSession(run_id="rereg-v1", model_id="m", rank=0, backend="none")
-    with session_v1.iteration(iter_id=0):
-        out_v1 = resolved_v1(torch.ones(2, 4), torch.ones(3, 4))
-    assert out_v1.shape == (2, 3)
-    assert len(session_v1.ops) == 1
-    assert session_v1.ops[0].cost_rule == "rule_v1.v1"
+    resolved_first = registry.get_impl("test_reregister_deferred_mm")
+    assert resolved_first is not None
+    session_first = ProfileSession(
+        run_id="rereg-first", model_id="m", rank=0, backend="none"
+    )
+    with session_first.iteration(iter_id=0):
+        out_first = resolved_first(torch.ones(2, 4), torch.ones(3, 4))
+    assert out_first.shape == (2, 3)
+    assert len(session_first.ops) == 1
+    assert session_first.ops[0].cost_rule == "rule_first"

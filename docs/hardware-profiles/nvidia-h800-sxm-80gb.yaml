@@ -1,4 +1,3 @@
-schema_version: 2
 name: NVIDIA H800 SXM 80GB
 device: {
   vendor: NVIDIA, sku: H800, compute_capability: "9.0", form_factor: SXM,

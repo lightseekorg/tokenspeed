@@ -49,4 +49,4 @@ def record_silu_profile_engine(metadata, *, implementation):
     metadata["activation_package_version"] = getattr(module, "__version__", None)
     metadata["activation_source_branch"] = "flashinfer.silu_and_mul:unclamped"
     if matches and module is not None:
-        metadata["activation_engine_contract"] = "flashinfer.silu.float.b2.v1"
+        metadata["activation_engine_contract"] = "flashinfer.silu.float.b2"

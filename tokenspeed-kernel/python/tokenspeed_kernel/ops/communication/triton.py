@@ -1434,7 +1434,7 @@ def nvidia_multimem_all_reduce(
     "rsag_reduce_scatter",
     implementation="nvidia_rsag_reduce_scatter",
     profile=OpProfile(
-        "rsag_reduce_scatter.v1",
+        "rsag_reduce_scatter",
         scalar_args=("state.world_size", "state.rank_in_group"),
     ),
 )
@@ -1495,7 +1495,7 @@ def nvidia_rsag_reduce_scatter(
     "rsag_all_gather",
     implementation="nvidia_rsag_all_gather",
     profile=OpProfile(
-        "rsag_all_gather.v1",
+        "rsag_all_gather",
         scalar_args=("state.world_size", "state.rank_in_group"),
     ),
 )

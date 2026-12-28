@@ -1350,7 +1350,7 @@ if current_platform().is_nvidia:
         "all_reduce_residual_rmsnorm",
         implementation="trtllm_allreduce_residual_rmsnorm",
         profile=OpProfile(
-            "all_reduce_residual_rmsnorm.v1",
+            "all_reduce_residual_rmsnorm",
             scalar_args=(
                 "rank",
                 "block_quant_fp8",

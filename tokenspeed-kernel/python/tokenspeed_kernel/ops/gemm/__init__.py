@@ -3083,7 +3083,7 @@ _profiled_triton_bf16x3_gemm_fp32 = wrap_op_for_profiling(
         mode="mv",
         solution="triton",
     ),
-    profile=OpProfile("dense_mv.v1"),
+    profile=OpProfile("dense_mv"),
 )
 _profiled_triton_rowcta_gemm_fp32 = wrap_op_for_profiling(
     triton_rowcta_gemm_fp32,
@@ -3093,7 +3093,7 @@ _profiled_triton_rowcta_gemm_fp32 = wrap_op_for_profiling(
         mode="mv",
         solution="triton",
     ),
-    profile=OpProfile("dense_mv.v1"),
+    profile=OpProfile("dense_mv"),
 )
 
 

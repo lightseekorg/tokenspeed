@@ -48,7 +48,7 @@ if current_platform().is_nvidia:
             "layernorm",
             "fused_add_rmsnorm",
             implementation="flashinfer_fused_add_rmsnorm",
-            profile=OpProfile("fused_add_rmsnorm.v1"),
+            profile=OpProfile("fused_add_rmsnorm"),
         )(with_pdl_default(_fused_add_rmsnorm))
         gemma_fused_add_rmsnorm = with_pdl_default(_gemma_fused_add_rmsnorm)
         gemma_rmsnorm = with_pdl_default(_gemma_rmsnorm)
@@ -56,7 +56,7 @@ if current_platform().is_nvidia:
             "layernorm",
             "rmsnorm",
             implementation="flashinfer_rmsnorm",
-            profile=OpProfile("rmsnorm.v1"),
+            profile=OpProfile("rmsnorm"),
         )(with_pdl_default(_rmsnorm))
 
         @register_kernel(

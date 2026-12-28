@@ -377,9 +377,7 @@ def _get_fused_lm_head_gemm():
 @profile_function(
     family="gemm",
     name="lm_head_mm",
-    profile=OpProfile(
-        "torch_mm.v1", metadata_preparer=prepare_torch_dense_gemm_metadata
-    ),
+    profile=OpProfile("torch_mm", metadata_preparer=prepare_torch_dense_gemm_metadata),
 )
 def _profiled_lm_head_mm(A, B):
     return torch.matmul(A, B.T)

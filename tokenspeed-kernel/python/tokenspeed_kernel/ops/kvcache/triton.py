@@ -2056,7 +2056,7 @@ def _prepare_mla_scatter_profile(arguments: dict) -> None:
     "kvcache",
     "mla_scatter",
     profile=OpProfile(
-        "mla_cache_scatter.v1", metadata_preparer=_prepare_mla_scatter_profile
+        "mla_cache_scatter", metadata_preparer=_prepare_mla_scatter_profile
     ),
 )
 def set_mla_kv_buffer_triton(
@@ -2627,7 +2627,7 @@ def _get_mla_kv_buffer_per_loc_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
 
-@profile_function("kvcache", "mla_gather", profile=OpProfile("mla_cache_gather.v1"))
+@profile_function("kvcache", "mla_gather", profile=OpProfile("mla_cache_gather"))
 def get_mla_kv_buffer_triton(
     kv_buffer: torch.Tensor,
     loc: torch.Tensor,

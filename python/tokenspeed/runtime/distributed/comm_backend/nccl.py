@@ -237,7 +237,7 @@ class NcclBackend(CommBackend):
         "communication",
         "all_gather",
         implementation="nccl_all_gather",
-        profile=OpProfile("nccl_all_gather.v1", scalar_args=("dim",)),
+        profile=OpProfile("nccl_all_gather", scalar_args=("dim",)),
     )
     def all_gather(
         self, tensor: torch.Tensor, group: Group, dim: int = 0

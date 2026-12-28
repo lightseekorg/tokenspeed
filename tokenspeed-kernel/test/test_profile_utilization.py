@@ -68,11 +68,11 @@ from tokenspeed_kernel.profile_costs import (
     CollectiveTraffic,
     DenseMatmulCost,
     default_cost_registry,
+    diagnostic_grouped_experts_cost,
+    diagnostic_mla_decode_cost,
+    diagnostic_mla_project_value_cost,
     grouped_expert_cost,
-    grouped_experts_cost_v2,
     mla_decode_cost,
-    mla_decode_cost_v2,
-    mla_project_value_cost_v2,
 )
 from tokenspeed_kernel.profile_utilization import (
     GraphReplayCollector,
@@ -201,7 +201,7 @@ def test_fp8_block_matmul_counts_scales_without_assuming_compute_engine():
         out.copy_(a @ b.T)
         return out
 
-    mm = _reference(reference, "gemm", "mm", "fp8_block_mm.v1")
+    mm = _reference(reference, "gemm", "mm", "fp8_block_mm_128")
     a = torch.full((3, 256), 0.5).to(torch.float8_e4m3fn)
     b = torch.full((192, 256), 0.25).to(torch.float8_e4m3fn)
     a_scale, b_scale = torch.full((3, 2), 0.5), torch.full((2, 2), 2.0)
@@ -240,7 +240,7 @@ def test_rmsnorm_cost_counts_explicit_outputs(parallel):
         reference(input1, weight1, eps, out=output1)
         reference(input2, weight2, eps, out=output2)
 
-    rule = "rmsnorm_fused_parallel.v1" if parallel else "rmsnorm.v1"
+    rule = "rmsnorm_fused_parallel" if parallel else "rmsnorm"
     fn = _reference(
         reference_parallel if parallel else reference, "layernorm", "rmsnorm", rule
     )
@@ -295,7 +295,7 @@ def test_fp8_quantization_cost_counts_values_and_scales(fixed_format):
         torch_quantize_fp8_with_scale,
         "quantization",
         "fp8_with_scale",
-        "fp8_token_group_128.v1",
+        "fp8_token_group_128",
         traits=traits,
     )
     x = torch.full((3, 256), 0.5, dtype=torch.bfloat16)
@@ -349,9 +349,7 @@ def test_mla_nope_cost_describes_holders_and_counts_touched_cache_rows():
         cache.kv_cache[cache.slots, 0] = latent_cache
         return MLAPrologueOutput(query=query, key=None, value=None)
 
-    prologue = _reference(
-        reference, "attention", "mla_prologue", "mla_nope_prologue.v1"
-    )
+    prologue = _reference(reference, "attention", "mla_prologue", "mla_nope_prologue")
     query = torch.full((2, 3, 8), 42, dtype=torch.bfloat16)
     q_pe = torch.full((2, 3, 2), 0.5, dtype=query.dtype)
     latent = torch.arange(16, dtype=query.dtype).reshape(2, 8)
@@ -400,7 +398,7 @@ def test_mla_cache_copy_cost_counts_only_accessed_rows(paged):
         cache_k_rope.copy_(values[..., 6:])
 
     scatter, gather = (
-        _reference(fn, "kvcache", f"mla_{mode}", f"mla_cache_{mode}.v1")
+        _reference(fn, "kvcache", f"mla_{mode}", f"mla_cache_{mode}")
         for fn, mode in ((scatter, "scatter"), (gather, "gather"))
     )
     # Paged storage deliberately has a gap between pages. Neither those gaps
@@ -486,7 +484,7 @@ def test_paged_mla_uses_visible_length_snapshots(query_length, causal):
         reference,
         "attention",
         "mla_decode",
-        "flashmla_decode.v1",
+        "flashmla_decode",
         scalar_args=("head_dim_v", "causal", "is_fp8_kvcache"),
         integer_tensor_args=("cache_seqlens",),
     )
@@ -547,7 +545,7 @@ def test_varlen_attention_cost_uses_actual_causal_pairs(causal):
         reference,
         "attention",
         "mha_varlen",
-        "attention_varlen.v1",
+        "attention_varlen",
         scalar_args=("causal", "window_size", "attention_chunk"),
         integer_tensor_args=("cu_seqlens_q", "cu_seqlens_k"),
     )
@@ -612,7 +610,7 @@ def test_attention_merge_cost_counts_boundary_io(inplace):
         return output, lse
 
     merge_op = _reference(
-        merge, "attention", "attn_merge_state", "attention_merge_state.v1"
+        merge, "attention", "attn_merge_state", "attention_merge_state"
     )
     out_a = torch.arange(24, dtype=torch.bfloat16).reshape(2, 3, 4)
     out_b = out_a.flip(-1)
@@ -724,7 +722,7 @@ def test_gated_delta_cost_counts_recurrence_and_returned_state():
             outputs.append(torch.einsum("hvk,hk->hv", state, qt))
         return torch.stack(outputs), state.unsqueeze(0)
 
-    delta = _reference(scan, "attention", "delta", "gated_delta_prefill.v1")
+    delta = _reference(scan, "attention", "delta", "gated_delta_prefill")
     q = torch.full((4, 2, 3), 0.1)
     k, g = torch.full_like(q, 0.2), torch.full_like(q, 0.9)
     v = torch.ones(4, 2, 5)
@@ -1322,7 +1320,7 @@ def mla_record(layout, final=136, batch=1, *, width=8):
         mla_attention_tp_size=8,
         window_left=-1,
         noncausal_block_size=1,
-        mla_cache_policy="logical_request_once.v2",
+        mla_cache_policy="logical_request_once",
         mla_layout=layout,
         mla_row_request_ids=ids,
         mla_row_query_positions=positions,
@@ -1333,7 +1331,7 @@ def mla_record(layout, final=136, batch=1, *, width=8):
         description((rows, axis, heads, latent)),
         metadata,
         {"cache_seqlens": lengths},
-        "diagnostic_mla_decode.v2",
+        "diagnostic_mla_decode",
     )
 
 
@@ -1348,13 +1346,14 @@ def _check_contract_cost(cost, flops, reads, writes):
 def test_mla_layouts_share_useful_flops_and_request_union_not_metadata_rows():
     # Same 1060 causal pairs and 136 KV rows, but one vs eight metadata rows.
     axis, flat = (
-        mla_decode_cost_v2(mla_record(layout)) for layout in ("query_axis", "flattened")
+        diagnostic_mla_decode_cost(mla_record(layout))
+        for layout in ("query_axis", "flattened")
     )
     for cost, reads in ((axis, 230416), (flat, 230528)):
         _check_contract_cost(cost, 18452480, reads, 65536)
-        assert cost.rule == "diagnostic_mla_decode.v2"
+        assert cost.rule == "diagnostic_mla_decode"
     assert flat.logical_read_bytes - axis.logical_read_bytes == (8 - 1) * (4 + 3 * 4)
-    advanced = mla_decode_cost_v2(mla_record("flattened", final=137))
+    advanced = diagnostic_mla_decode_cost(mla_record("flattened", final=137))
     assert advanced.useful_flops - flat.useful_flops == 2 * 8 * (576 + 512) * 8
 
 
@@ -1378,7 +1377,9 @@ def test_mla_missing_or_incompatible_live_metadata_is_unavailable(scalar_upd, va
         else:
             metadata[k] = v
     with pytest.raises(ValueError):
-        mla_decode_cost_v2(replace(op, scalar_args=metadata, tensor_values=values))
+        diagnostic_mla_decode_cost(
+            replace(op, scalar_args=metadata, tensor_values=values)
+        )
 
 
 def _portable_mla(layout):
@@ -1394,7 +1395,7 @@ def _portable_mla(layout):
 
 def test_mla_only_exact_single_leaf_contract_selects_fp32_simt():
     op = _portable_mla("flattened")
-    assert mla_decode_cost_v2(op).compute_type == "fp32_simt"
+    assert diagnostic_mla_decode_cost(op).compute_type == "fp32_simt"
     for change in (
         {"selected_kernel_names": ("diagnostic_mla_decode",)},
         {"selected_kernel_names": (_MLA_NAME, "torch.bmm")},
@@ -1404,7 +1405,7 @@ def test_mla_only_exact_single_leaf_contract_selects_fp32_simt():
         {"selected_solutions": ("unknown",)},
     ):
         assert (
-            mla_decode_cost_v2(
+            diagnostic_mla_decode_cost(
                 replace(op, scalar_args={**op.scalar_args, **change})
             ).compute_type
             is None
@@ -1412,7 +1413,7 @@ def test_mla_only_exact_single_leaf_contract_selects_fp32_simt():
 
 
 def test_portable_contract_cannot_normalize_an_unsupported_query_axis_width():
-    assert mla_decode_cost_v2(_portable_mla("query_axis")).compute_type is None
+    assert diagnostic_mla_decode_cost(_portable_mla("query_axis")).compute_type is None
 
 
 def _fp8_experts(
@@ -1466,7 +1467,7 @@ def _fp8_experts(
         description((rows, hidden)),
         metadata,
         {"routes": tuple(i for row in routes for i in row)},
-        "diagnostic_grouped_experts.v2",
+        "diagnostic_grouped_experts",
     )
 
 
@@ -1481,7 +1482,7 @@ def test_expert_instances_unique_weights_and_actual_scales_match_known_cost(
     routes, flops, reads
 ):
     op = expert_record(routes)
-    cost = grouped_experts_cost_v2(op)
+    cost = diagnostic_grouped_experts_cost(op)
     # Repeated routes count three products but read each of two local experts
     # once. The empty owner still reads the 48-byte input/route boundary.
     _check_contract_cost(cost, flops, reads, 16)
@@ -1489,8 +1490,8 @@ def test_expert_instances_unique_weights_and_actual_scales_match_known_cost(
 
 def test_missing_scales_leave_useful_flops_known_and_mbu_unavailable():
     op = expert_record()
-    known = grouped_experts_cost_v2(op)
-    missing = grouped_experts_cost_v2(
+    known = diagnostic_grouped_experts_cost(op)
+    missing = diagnostic_grouped_experts_cost(
         replace(op, inputs={k: v for k, v in op.inputs.items() if k != "scale13"})
     )
     assert missing.useful_flops == known.useful_flops == 6 * 3 * 4 * 6
@@ -1516,13 +1517,15 @@ def test_unsupported_expert_policy_or_missing_pre_padding_geometry_is_unavailabl
 ):
     op = expert_record()
     with pytest.raises(ValueError):
-        grouped_experts_cost_v2(replace(op, scalar_args={**op.scalar_args, **change}))
+        diagnostic_grouped_experts_cost(
+            replace(op, scalar_args={**op.scalar_args, **change})
+        )
 
 
 def test_missing_current_routes_are_not_replaced_by_expected_balance():
     op = expert_record()
     with pytest.raises(ValueError, match="Actual per-call routing IDs unavailable"):
-        grouped_experts_cost_v2(replace(op, tensor_values={"routes": None}))
+        diagnostic_grouped_experts_cost(replace(op, tensor_values={"routes": None}))
 
 
 def _analyze_op(op, rule, engine):
@@ -1537,7 +1540,7 @@ def _analyze_op(op, rule, engine):
 
 def test_unknown_expert_engine_keeps_flops_and_io_but_not_mfu():
     op = expert_record()
-    result = _analyze_op(op, grouped_experts_cost_v2, "fp8_e4m3_tensor")
+    result = _analyze_op(op, diagnostic_grouped_experts_cost, "fp8_e4m3_tensor")
     assert result["useful_flops"] == 432
     assert result["estimated_mbu"] is not None
     assert result["mfu"] is None and result["mfu_total"] is None
@@ -1635,7 +1638,7 @@ def _run_diagnostic(fn, name, mode, *, family="test", **kwargs):
 
 
 _MLA_NAME = "triton_mla_decode_with_kvcache"
-_MLA_CONTRACT = "mla.triton_decode.fp32_simt.v1"
+_MLA_CONTRACT = "mla.triton_decode.fp32_simt"
 
 
 @profile_engine_contract(compute_type="fp32_simt", contract_id=_MLA_CONTRACT)
@@ -1693,9 +1696,9 @@ def test_torch_value_projection_retains_flops_and_io_without_engine_proof():
         description((8, 1024)),
         {},
         {},
-        "diagnostic_mla_project_value.v2",
+        "diagnostic_mla_project_value",
     )
-    cost = mla_project_value_cost_v2(op)
+    cost = diagnostic_mla_project_value_cost(op)
     assert cost.useful_flops == 2 * 8 * 8 * 512 * 128
     assert (
         cost.estimated_hbm_bytes
@@ -1717,7 +1720,9 @@ def test_mla_fused_gate_counts_projection_once_without_latent_io():
     # The fused boundary reads the gate and writes projected values, not latents.
     flops = 18452480 + 2 * 8 * 8 * 512 * 128
     reads = 230416 + weight.logical_bytes + output.logical_bytes
-    _check_contract_cost(mla_decode_cost_v2(fused), flops, reads, output.logical_bytes)
+    _check_contract_cost(
+        diagnostic_mla_decode_cost(fused), flops, reads, output.logical_bytes
+    )
 
 
 def test_grouped_expert_group_major_routes_with_ep8():
@@ -1738,7 +1743,7 @@ def test_grouped_expert_group_major_routes_with_ep8():
         groups=groups,
         block=128,
     )
-    cost = grouped_experts_cost_v2(op)
+    cost = diagnostic_grouped_experts_cost(op)
     # This rank owns 96 actual route instances but only 12 unique experts.
     # R=65536 hidden +6144 route metadata +18874368 weights +4608 scales.
     _check_contract_cost(cost, 301989888, 18950656, 65536)
@@ -1754,10 +1759,12 @@ def test_grouped_expert_group_major_routes_with_ep8():
         },
     )
     with pytest.raises(ValueError, match="row geometry"):
-        grouped_experts_cost_v2(empty)
+        diagnostic_grouped_experts_cost(empty)
     bad_routes = tuple(0 for _ in op.tensor_values["routes"])
     with pytest.raises(ValueError, match="group-major row mapping"):
-        grouped_experts_cost_v2(replace(op, tensor_values={"routes": bad_routes}))
+        diagnostic_grouped_experts_cost(
+            replace(op, tensor_values={"routes": bad_routes})
+        )
 
 
 @pytest.mark.parametrize(
@@ -1805,7 +1812,7 @@ def test_mla_engine_proof_belongs_to_selected_callable(variant):
     )
     op = mla_record("flattened")
     op = replace(op, scalar_args={**op.scalar_args, **metadata})
-    result = _analyze_op(op, mla_decode_cost_v2, "fp32_simt")
+    result = _analyze_op(op, diagnostic_mla_decode_cost, "fp32_simt")
     assert (result["mfu"] is not None) == (variant == "builtin")
 
 
@@ -1821,7 +1828,7 @@ def test_output_bank_conv_pad_reads_only_source_index_and_leaves_output_untouche
         description((1, 3072)),
         {"pad_slot_id": -1},
         {"conv_state_indices": (-1,), "output_state_indices": (999,)},
-        "causal_conv1d_update.v3",
+        "causal_conv1d_update",
         op_name="conv.causal_conv1d_update",
         implementation="triton_causal_conv1d_update",
     )
@@ -1867,7 +1874,7 @@ def test_varlen_attention_accepts_json_roundtripped_window_size_list():
         description((4, 2, 64)),
         {"causal": True, "window_size": (-1, -1), "attention_chunk": 0},
         {"cu_seqlens_q": (0, 4), "cu_seqlens_k": (0, 4)},
-        "attention_varlen.v1",
+        "attention_varlen",
     )
     report = json.loads(
         json.dumps(
@@ -1908,7 +1915,7 @@ def test_eager_host_control_input_matches_conv_descriptor():
 
 
 def test_collective_broadcast_allows_non_divisible_tensor():
-    op = record({"tensor": _i32((1,))}, _i32((1,)), {}, {}, "sampling_broadcast.v1")
+    op = record({"tensor": _i32((1,))}, _i32((1,)), {}, {}, "sampling_broadcast")
     cost = CollectiveCost("broadcast", "tensor", "input", 8, "tp")(op)
     assert cost.communication.total_bytes == 4 and cost.communication.bus_bytes == 4.0
 
@@ -1919,18 +1926,18 @@ def test_mla_and_grouped_experts_malformed_inputs_raise_value_error():
         description((2, 32)),
         {},
         {},
-        "mla_project_value.v2",
+        "mla_project_value",
     )
     with pytest.raises(ValueError, match="output boundary unavailable"):
-        mla_project_value_cost_v2(replace(proj, outputs={}))
+        diagnostic_mla_project_value_cost(replace(proj, outputs={}))
     mla = mla_record("flattened")
     with pytest.raises(ValueError, match="dimensions disagree"):
-        mla_decode_cost_v2(
+        diagnostic_mla_decode_cost(
             replace(mla, scalar_args={**mla.scalar_args, "qk_rope_head_dim": None})
         )
     experts = expert_record()
     with pytest.raises(ValueError, match="Invalid contiguous EP ownership"):
-        grouped_experts_cost_v2(
+        diagnostic_grouped_experts_cost(
             replace(
                 experts,
                 scalar_args={
@@ -1948,12 +1955,12 @@ def test_mla_and_grouped_experts_malformed_inputs_raise_value_error():
             "scale_block_shape": (None, 128),
         },
     )
-    assert grouped_experts_cost_v2(bad_scale).estimated_hbm_bytes is None
+    assert diagnostic_grouped_experts_cost(bad_scale).estimated_hbm_bytes is None
 
 
 def test_h200_sxm_hardware_profile_validates_peaks_and_nvlink():
     profile = HardwareProfile.from_file(_PROFILES_DIR / "nvidia-h200-sxm-141gb.yaml")
-    assert profile.schema_version == 2 and profile.name == "NVIDIA H200 SXM 141GB"
+    assert profile.is_structured and profile.name == "NVIDIA H200 SXM 141GB"
     assert profile.hbm_bytes_per_second == 4_800_000_000_000
     for engine, peak in (
         ("bf16_tensor", 989_500_000_000_000),
@@ -1984,24 +1991,24 @@ def test_h200_sxm_hardware_profile_validates_peaks_and_nvlink():
 
 def test_builtin_mainline_gemm_profiles_and_engine_contracts():
     expected_rules = {
-        ("gemm", "mm", "torch_mm"): "torch_mm.v1",
-        ("gemm", "bmm", "torch_bmm"): "torch_bmm.v1",
-        ("gemm", "mm", "deepgemm_mm_fp8_blockscale"): "fp8_block_mm.v1",
-        ("gemm", "mm", "triton_mm_fp8_blockscale"): "fp8_block_mm.v2",
-        ("gemm", "bmm", "triton_bmm_fp8_blockscale"): "fp8_block_mm.v2",
-        ("gemm", "mm", "flashinfer_mm_mxfp8"): "fp8_block_mm.v2",
-        ("gemm", "mm", "trtllm_cutedsl_mm_fp8_blockscale"): "fp8_block_mm.v2",
-        ("gemm", "mm", "torch_mm_fp8_scaled"): "fp8_scaled_mm.v1",
-        ("gemm", "mm", "triton_mm_fp8_scaled"): "fp8_scaled_mm.v1",
-        ("gemm", "mm", "cublaslt_mm_nvfp4"): "nvfp4_mm.v1",
-        ("gemm", "mm", "flashinfer_cute_dsl_mm_nvfp4_a16"): "nvfp4_mm.v1",
-        ("gemm", "mv", "triton_rowcta_gemv"): "dense_mv.v1",
-        ("gemm", "router_projection", "cute_dsl_ll_bf16_router"): "dense_router.v1",
+        ("gemm", "mm", "torch_mm"): "torch_mm",
+        ("gemm", "bmm", "torch_bmm"): "torch_bmm",
+        ("gemm", "mm", "deepgemm_mm_fp8_blockscale"): "fp8_block_mm_128",
+        ("gemm", "mm", "triton_mm_fp8_blockscale"): "fp8_block_mm",
+        ("gemm", "bmm", "triton_bmm_fp8_blockscale"): "fp8_block_mm",
+        ("gemm", "mm", "flashinfer_mm_mxfp8"): "fp8_block_mm",
+        ("gemm", "mm", "trtllm_cutedsl_mm_fp8_blockscale"): "fp8_block_mm",
+        ("gemm", "mm", "torch_mm_fp8_scaled"): "fp8_scaled_mm",
+        ("gemm", "mm", "triton_mm_fp8_scaled"): "fp8_scaled_mm",
+        ("gemm", "mm", "cublaslt_mm_nvfp4"): "nvfp4_mm",
+        ("gemm", "mm", "flashinfer_cute_dsl_mm_nvfp4_a16"): "nvfp4_mm",
+        ("gemm", "mv", "triton_rowcta_gemv"): "dense_mv",
+        ("gemm", "router_projection", "cute_dsl_ll_bf16_router"): "dense_router",
         (
             "gemm",
             "grouped_bf16_projection",
             "grouped_bf16_projection_rowcta",
-        ): "grouped_bf16_projection.v1",
+        ): "grouped_bf16_projection",
     }
     for (family, mode, name), rule in expected_rules.items():
         profile = default_op_profile(KernelSpec(name=name, family=family, mode=mode))
@@ -2025,7 +2032,7 @@ def test_new_gemm_cost_rules_and_selected_engine_contract_resolution():
     costs = default_cost_registry(hbm_policy="logical_io_once")
     cases = [
         (
-            "fp8_block_mm.v2",
+            "fp8_block_mm",
             {
                 "A": _fp8((2, 4, 128)),
                 "B": _fp8((2, 64, 128)),
@@ -2036,13 +2043,13 @@ def test_new_gemm_cost_rules_and_selected_engine_contract_resolution():
             (
                 "triton_bmm_fp8_blockscale",
                 "fp8_e4m3_tensor",
-                "gemm.triton_bmm_fp8_blockscale.fp8_e4m3_tensor.v1",
+                "gemm.triton_bmm_fp8_blockscale.fp8_e4m3_tensor",
             ),
             2 * 2 * 4 * 64 * 128,
             None,
         ),
         (
-            "fp8_scaled_mm.v1",
+            "fp8_scaled_mm",
             {
                 "A": _fp8((8, 64)),
                 "B": _fp8((64, 32)),
@@ -2054,13 +2061,13 @@ def test_new_gemm_cost_rules_and_selected_engine_contract_resolution():
             (
                 "triton_mm_fp8_scaled",
                 "fp8_e4m3_tensor",
-                "gemm.triton_mm_fp8_scaled.fp8_e4m3_tensor.v1",
+                "gemm.triton_mm_fp8_scaled.fp8_e4m3_tensor",
             ),
             2 * 8 * 32 * 64,
             8 * 64 + 64 * 32 + 32 + 128 + 64,
         ),
         (
-            "nvfp4_mm.v1",
+            "nvfp4_mm",
             {
                 "A": _u8((4, 32)),
                 "B": _u8((32, 16)),
@@ -2072,13 +2079,13 @@ def test_new_gemm_cost_rules_and_selected_engine_contract_resolution():
             (
                 "cublaslt_mm_nvfp4",
                 "nvfp4_tensor",
-                "gemm.cublaslt_mm_nvfp4.nvfp4_tensor.v1",
+                "gemm.cublaslt_mm_nvfp4.nvfp4_tensor",
             ),
             2 * 4 * 16 * 64,
             None,
         ),
         (
-            "nvfp4_mm.v1",
+            "nvfp4_mm",
             {
                 "A": description((4, 64)),
                 "B": _u8((16, 32)),
@@ -2088,43 +2095,43 @@ def test_new_gemm_cost_rules_and_selected_engine_contract_resolution():
             (
                 "flashinfer_cute_dsl_mm_nvfp4_a16",
                 "bf16_tensor",
-                "gemm.flashinfer_cute_dsl_mm_nvfp4_a16.bf16_tensor.v1",
+                "gemm.flashinfer_cute_dsl_mm_nvfp4_a16.bf16_tensor",
             ),
             2 * 4 * 16 * 64,
             None,
         ),
         (
-            "dense_mv.v1",
+            "dense_mv",
             {"x": description((1, 128)), "weight": _f32((64, 128))},
             _f32((1, 64)),
             (
                 "triton_rowcta_gemm_fp32",
                 "fp32_simt",
-                "gemm.triton_rowcta_gemm_fp32.fp32_simt.v1",
+                "gemm.triton_rowcta_gemm_fp32.fp32_simt",
             ),
             2 * 1 * 64 * 128,
             None,
         ),
         (
-            "dense_router.v1",
+            "dense_router",
             {"hidden_states": description((2, 128)), "weight": description((32, 128))},
             _f32((2, 32)),
             (
                 "cuda_dsv3_dsv4_linear_fp32",
                 "fp32_simt",
-                "gemm.cuda_dsv3_dsv4_linear_fp32.fp32_simt.v1",
+                "gemm.cuda_dsv3_dsv4_linear_fp32.fp32_simt",
             ),
             2 * 2 * 32 * 128,
             None,
         ),
         (
-            "grouped_bf16_projection.v1",
+            "grouped_bf16_projection",
             {"x": description((1, 2, 128)), "weight": description((2, 64, 128))},
             description((1, 2, 64)),
             (
                 "grouped_bf16_projection_rowcta",
                 "fp32_simt",
-                "gemm.grouped_bf16_projection_rowcta.fp32_simt.v1",
+                "gemm.grouped_bf16_projection_rowcta.fp32_simt",
             ),
             2 * 2 * 1 * 64 * 128,
             None,
@@ -2139,8 +2146,8 @@ def test_new_gemm_cost_rules_and_selected_engine_contract_resolution():
         assert cost.compute_type == contract[1]
         if cost.compute_components is not None:
             assert cost.compute_components[0].contract_id == contract[2]
-        elif rule == "fp8_block_mm.v2":
-            pytest.fail("fp8_block_mm.v2 should populate compute_components")
+        elif rule == "fp8_block_mm":
+            pytest.fail("fp8_block_mm should populate compute_components")
         if expected_reads is not None:
             assert cost.logical_read_bytes == expected_reads
 
@@ -2149,7 +2156,7 @@ def test_new_gemm_cost_rules_and_selected_engine_contract_resolution():
         ops[0][1],
         scalar_args={**ops[0][1].scalar_args, "selected_kernel_names": ["a", "b"]},
     )
-    assert costs._rules["fp8_block_mm.v2"](tampered).compute_type is None
+    assert costs._rules["fp8_block_mm"](tampered).compute_type is None
 
 
 def test_prepare_torch_dense_gemm_and_half_tensor_metadata(monkeypatch):
@@ -2203,7 +2210,7 @@ def test_prepare_torch_dense_gemm_and_half_tensor_metadata(monkeypatch):
         assert (meta.get("compute_type") if expected else meta) == (expected or {})
 
 
-def test_pr2588_review_regressions():
+def test_mha_dsa_and_moe_cost_rule_regressions():
     costs = default_cost_registry(hbm_policy="logical_io_once")
 
     def eval_cost(op):
@@ -2220,7 +2227,7 @@ def test_pr2588_review_regressions():
         description((2, 4, 64)),
         {"max_seqlen_q": 2},
         {"mha_decode_kv_sum": (3, 2)},
-        "mha_decode_with_kvcache.v1",
+        "mha_decode_with_kvcache",
     )
     assert eval_cost(mha).useful_flops == 2 * 3 * 4 * (64 + 64)
 
@@ -2234,7 +2241,7 @@ def test_pr2588_review_regressions():
         description((2, 4, 512)),
         {"kv_lora_rank": 512, "qk_rope_head_dim": 64, "max_seqlen_k": 4},
         {"dsa_kv_summary": (8, -1)},
-        "dsa_prefill.v1",
+        "dsa_prefill",
     )
     dsa_cost = eval_cost(dsa)
     assert dsa_cost.useful_flops == 2 * 8 * 4 * (576 + 512)
@@ -2252,7 +2259,7 @@ def test_pr2588_review_regressions():
         None,
         {},
         {"write_mask_count": (0,)},
-        "mla_cache_scatter.v1",
+        "mla_cache_scatter",
         outputs={},
     )
     sc_cost = eval_cost(scatter)
@@ -2267,7 +2274,7 @@ def test_pr2588_review_regressions():
         None,
         {},
         {"valid_tokens": (2,)},
-        "qkv_split.v1",
+        "qkv_split",
         outputs={"return[0]": description((1, 8, 2, 32))},
     )
     assert eval_cost(qkv).logical_read_bytes == 2 * 64 * 2 + 4
@@ -2297,7 +2304,7 @@ def test_pr2588_review_regressions():
         registration_module="ext_plugin.mod",
     )
     ref = ImportRef("tokenspeed_kernel.op_profile", "OpProfile")
-    p1, p2 = OpProfile("torch_mm.v1"), OpProfile("fp8_block_mm.v1")
+    p1, p2 = OpProfile("torch_mm"), OpProfile("fp8_block_mm_128")
     reg.register(spec, ref, profile=p1)
     snap = reg.snapshot()
     reg.register(spec, ref, profile=p2)
@@ -2397,7 +2404,7 @@ def test_moe_experts_offline_substage_classification_and_intermediate_hbm():
                 "self._quant_kind": "fp8",
             },
             {},
-            "grouped_experts.v2",
+            "grouped_experts",
             layer_id=0,
             occurrence=0,
             op_name="moe.experts",
@@ -2413,7 +2420,7 @@ def test_moe_experts_offline_substage_classification_and_intermediate_hbm():
             logical_read_bytes=base_hbm,
             logical_write_bytes=0,
             estimated_hbm_bytes=base_hbm,
-            rule="grouped_experts.v2",
+            rule="grouped_experts",
             assumptions=(),
             compute_type="fp8_e4m3_tensor",
         )
@@ -2681,7 +2688,7 @@ def test_published_hardware_profiles_roundtrip_and_mig_checks():
     assert paths
     for path in paths:
         profile = HardwareProfile.from_file(path)
-        assert profile.schema_version == 2
+        assert profile.is_structured
         report = json.loads(json.dumps(asdict(profile)))
         assert hardware_for_analysis(report, path) == profile
         assert (
@@ -3174,7 +3181,7 @@ def test_cupti_eager_dropped_records_and_parse_errors_invalidate_metrics(
         description((16, 16)),
         {"compute_type": "bf16_tensor"},
         {},
-        "torch_mm.v1",
+        "torch_mm",
     )
     with sess.eager_record_func(op_rec.trace_label, display_name="op"):
         pass
@@ -3376,7 +3383,7 @@ def test_cupti_stop_and_export_disables_native_cupti_on_error(tmp_path, monkeypa
         saw_active_in_cost_rule.append(fake_ext.active)
         raise RuntimeError("custom cost rule failure")
 
-    costs.register("failing_rule.v1", _failing_cost)
+    costs.register("failing_rule", _failing_cost)
     sess, _ = _cupti_session(monkeypatch, "err-test", ext=fake_ext, costs=costs)
 
     # 1. Custom cost rule raising during eager session.report() must propagate the error
@@ -3384,7 +3391,7 @@ def test_cupti_stop_and_export_disables_native_cupti_on_error(tmp_path, monkeypa
     sess.start()
     assert fake_ext.active is True
 
-    @profile_function("custom", "fail_impl", profile=OpProfile("failing_rule.v1"))
+    @profile_function("custom", "fail_impl", profile=OpProfile("failing_rule"))
     def _custom_op(x):
         return x
 
@@ -3484,10 +3491,10 @@ def test_nccl_all_to_all_cost_and_directional_utilization():
         None,
         {"ranks": tuple(range(8)), "group_name": "ep"},
         {},
-        "nccl_all_to_all.v1",
+        "nccl_all_to_all",
         outputs={},
     )
-    cost = costs.get("nccl_all_to_all.v1")(op)
+    cost = costs.get("nccl_all_to_all")(op)
     assert cost.estimated_hbm_bytes is None
     assert cost.communication is not None
     assert cost.communication.collective == "all_to_all"
@@ -3512,10 +3519,10 @@ def test_nccl_all_to_all_cost_and_directional_utilization():
             "comm_local_rank": 0,
         },
         {},
-        "nccl_all_to_all.v1",
+        "nccl_all_to_all",
         outputs={},
     )
-    cost_r0 = costs.get("nccl_all_to_all.v1")(op_r0)
+    cost_r0 = costs.get("nccl_all_to_all")(op_r0)
     assert cost_r0.communication.bus_bytes == pytest.approx(700 * row_bytes)
 
     op_r1 = record(
@@ -3532,10 +3539,10 @@ def test_nccl_all_to_all_cost_and_directional_utilization():
             "comm_local_rank": 1,
         },
         {},
-        "nccl_all_to_all.v1",
+        "nccl_all_to_all",
         outputs={},
     )
-    cost_r1 = costs.get("nccl_all_to_all.v1")(op_r1)
+    cost_r1 = costs.get("nccl_all_to_all")(op_r1)
     assert cost_r1.communication.bus_bytes == pytest.approx(100 * row_bytes)
 
 
@@ -3573,7 +3580,7 @@ def test_nccl_all_to_all_route_leaves_directional_transport_unavailable(
 
 
 def test_grouped_experts_kernel_routing_divides_by_groups_and_respects_compute_contract():
-    from tokenspeed_kernel.profile_costs import grouped_experts_cost_v2
+    from tokenspeed_kernel.profile_costs import diagnostic_grouped_experts_cost
 
     base_scalars = {
         "route_policy": "kernel_routing",
@@ -3610,21 +3617,21 @@ def test_grouped_experts_kernel_routing_divides_by_groups_and_respects_compute_c
         out,
         {**base_scalars, "compute_type": "bf16_tensor"},
         {},
-        "diagnostic_grouped_experts.v2",
+        "diagnostic_grouped_experts",
     )
-    cost = grouped_experts_cost_v2(op)
+    cost = diagnostic_grouped_experts_cost(op)
     # 64 group-major rows across 8 groups -> 8 local rows * topk=2 -> 16 routes.
     assert cost.useful_flops == 6 * 16 * 64 * 32
     assert cost.compute_type == "bf16_tensor"
 
     # Without an explicit compute contract, compute_type must remain None (no fallback).
-    op_no_ct = record(inputs, out, base_scalars, {}, "diagnostic_grouped_experts.v2")
-    cost_no_ct = grouped_experts_cost_v2(op_no_ct)
+    op_no_ct = record(inputs, out, base_scalars, {}, "diagnostic_grouped_experts")
+    cost_no_ct = diagnostic_grouped_experts_cost(op_no_ct)
     assert cost_no_ct.compute_type is None
 
     # Autocast must also withhold compute_type.
     op_autocast = replace(op, autocast_enabled=True)
-    assert grouped_experts_cost_v2(op_autocast).compute_type is None
+    assert diagnostic_grouped_experts_cost(op_autocast).compute_type is None
 
     # Non-divisible group-major rows must fail fast.
     bad_inputs = {**inputs, "hidden_states": description((65, 64))}
@@ -3633,10 +3640,10 @@ def test_grouped_experts_kernel_routing_divides_by_groups_and_respects_compute_c
         description((65, 64)),
         base_scalars,
         {},
-        "diagnostic_grouped_experts.v2",
+        "diagnostic_grouped_experts",
     )
     with pytest.raises(ValueError, match="divisible"):
-        grouped_experts_cost_v2(op_bad)
+        diagnostic_grouped_experts_cost(op_bad)
 
 
 def test_invariant_decode_cost_window_zero_multiquery_dtype_and_eager_seqlens():
@@ -3658,10 +3665,10 @@ def test_invariant_decode_cost_window_zero_multiquery_dtype_and_eager_seqlens():
         None,
         {"max_seqlen_q": 4, "window_left": 0, "window_sink": 2},
         {"cache_seqlens": (20,)},
-        "invariant_decode.v1",
+        "invariant_decode",
         outputs={},
     )
-    cost_w0 = costs.get("invariant_decode.v1")(op_w0)
+    cost_w0 = costs.get("invariant_decode")(op_w0)
     assert cost_w0.useful_flops == 2 * 8 * 12 * (64 + 64)
     assert cost_w0.logical_read_bytes == q_bf16.logical_bytes + 6 * 2 * (
         64 * 2 + 64 * 2
@@ -3678,12 +3685,12 @@ def test_invariant_decode_cost_window_zero_multiquery_dtype_and_eager_seqlens():
         None,
         {"max_seqlen_q": 1, "window_left": -1, "window_sink": 0},
         {"cache_seqlens": (10,)},
-        "invariant_decode.v1",
+        "invariant_decode",
         outputs={},
     )
-    assert costs.get("invariant_decode.v1")(op_fp16).compute_type == "fp16_tensor"
+    assert costs.get("invariant_decode")(op_fp16).compute_type == "fp16_tensor"
     assert (
-        costs.get("invariant_decode.v1")(
+        costs.get("invariant_decode")(
             replace(op_fp16, autocast_enabled=True)
         ).compute_type
         is None
@@ -3695,10 +3702,10 @@ def test_invariant_decode_cost_window_zero_multiquery_dtype_and_eager_seqlens():
         None,
         {"max_seqlen_q": 1, "window_left": -1, "window_sink": 0},
         {"cache_seqlens": (10,)},
-        "invariant_decode.v1",
+        "invariant_decode",
         outputs={},
     )
-    assert costs.get("invariant_decode.v1")(op_fp32).compute_type is None
+    assert costs.get("invariant_decode")(op_fp32).compute_type is None
 
     # Verify eager profiling records cache_seqlens without needing replay step_seq_lens.
     from tokenspeed_kernel.ops.attention.mha._triton import invariant_decode as inv_mod
@@ -3730,14 +3737,13 @@ def test_invariant_decode_cost_window_zero_multiquery_dtype_and_eager_seqlens():
         inv_mod._invariant_decode_kernel = orig_kernel
 
 
-def test_hardware_profile_v3_validates_comm_cuda_and_rejects_unverified_device(
+def test_hardware_profile_validates_comm_cuda_and_rejects_unverified_device(
     monkeypatch,
 ):
     import subprocess
 
-    v3_base = {
-        "schema_version": 3,
-        "name": "Test CUDA v3",
+    hw_base = {
+        "name": "Test CUDA H200",
         "source": "Test datasheet",
         "device": {
             "vendor": "NVIDIA",
@@ -3773,16 +3779,22 @@ def test_hardware_profile_v3_validates_comm_cuda_and_rejects_unverified_device(
             }
         ],
     }
-    # Malformed communication_capacities must fail validation under schema v3.
-    with pytest.raises(ValueError, match="Communication capacity"):
-        HardwareProfile(**{**v3_base, "communication_capacities": [{"id": "bad"}]})
+    # Structured profile fields without device metadata must be rejected.
+    with pytest.raises(
+        ValueError, match="Structured hardware profile fields require device metadata"
+    ):
+        HardwareProfile(**{k: v for k, v in hw_base.items() if k != "device"})
 
-    hw = HardwareProfile(**v3_base)
+    # Malformed communication_capacities must fail validation on structured profiles.
+    with pytest.raises(ValueError, match="Communication capacity"):
+        HardwareProfile(**{**hw_base, "communication_capacities": [{"id": "bad"}]})
+
+    hw = HardwareProfile(**hw_base)
     # Unsupported non-CUDA/non-NPU runtime device must raise instead of fabricating identity.
     with pytest.raises(ValueError, match="unsupported for device type"):
         hw.validate_runtime_device(torch.device("cpu"))
 
-    # Schema v3 CUDA validation populates partition via nvidia-smi and matches cache.
+    # CUDA validation populates partition via nvidia-smi and matches cache.
     fake_uuid = "11111111-2222-3333-4444-555555555555"
     monkeypatch.setattr(
         torch.cuda,
@@ -3910,7 +3922,7 @@ def test_external_registry_impl_does_not_inherit_builtin_engine_contract():
         return a @ b
 
     _custom_impl.__module__ = "external_plugin.custom_gemm"
-    reg.register(ext_spec, _custom_impl, profile=OpProfile("custom_rule.v1"))
+    reg.register(ext_spec, _custom_impl, profile=OpProfile("custom_rule"))
     wrapped_ext = reg.get_impl("triton_mm_fp8_blockscale")
     assert wrapped_ext is not None
 
@@ -3927,9 +3939,7 @@ def test_external_registry_impl_does_not_inherit_builtin_engine_contract():
         return a @ b
 
     _builtin_impl.__module__ = "tokenspeed_kernel.ops.gemm.triton"
-    builtin_reg.register(
-        builtin_spec, _builtin_impl, profile=OpProfile("custom_rule.v1")
-    )
+    builtin_reg.register(builtin_spec, _builtin_impl, profile=OpProfile("custom_rule"))
     wrapped_builtin = builtin_reg.get_impl("triton_mm_fp8_blockscale")
     assert wrapped_builtin is not None
 
@@ -3940,7 +3950,7 @@ def test_external_registry_impl_does_not_inherit_builtin_engine_contract():
     assert len(session.ops) == 2
     assert session.ops[0].scalar_args["selected_engine_contract_id"] is None
     assert session.ops[1].scalar_args["selected_engine_contract_id"] == (
-        "gemm.triton_mm_fp8_blockscale.fp8_e4m3_tensor.v1"
+        "gemm.triton_mm_fp8_blockscale.fp8_e4m3_tensor"
     )
 
 

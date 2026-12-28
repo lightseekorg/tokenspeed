@@ -27,7 +27,7 @@ try:
         "layernorm",
         "rmsnorm_fused_parallel",
         implementation="cuda_rmsnorm_fused_parallel",
-        profile=OpProfile("rmsnorm_fused_parallel.v1"),
+        profile=OpProfile("rmsnorm_fused_parallel"),
     )(rmsnorm_fused_parallel)
 except ImportError:
     rmsnorm_fused_parallel = error_fn

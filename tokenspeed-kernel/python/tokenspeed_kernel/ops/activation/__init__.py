@@ -43,7 +43,7 @@ from tokenspeed_kernel.registry import error_fn
     family="activation",
     name="silu_and_mul",
     profile=OpProfile(
-        "silu_mul.v1", scalar_args=("limit",), integer_tensor_args=(), tensor_args=()
+        "silu_mul", scalar_args=("limit",), integer_tensor_args=(), tensor_args=()
     ),
 )
 def silu_and_mul(

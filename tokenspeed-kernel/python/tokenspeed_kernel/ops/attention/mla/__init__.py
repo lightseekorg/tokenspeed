@@ -403,7 +403,7 @@ def plan_mla_project_value(
     "attention",
     "mla_project_value",
     implementation="mla_project_value_api",
-    profile=OpProfile("mla_project_value.v2"),
+    profile=OpProfile("mla_project_value"),
 )
 def mla_project_value(
     attention: torch.Tensor,
@@ -1440,7 +1440,7 @@ def supports_mla_decode_query_blocks(
     "mla_decode",
     implementation="mla_decode_api",
     profile=OpProfile(
-        "mla_decode.v2",
+        "mla_decode",
         scalar_args=(
             "kv_lora_rank",
             "qk_rope_head_dim",

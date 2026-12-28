@@ -80,7 +80,7 @@ def padded_sampling_rows(max_bs: int, tp_size: int) -> int:
 @profile_function(
     family="sampling",
     name="broadcast_verify",
-    profile=OpProfile("sampling_broadcast.v1", scalar_args=("src", "ranks")),
+    profile=OpProfile("sampling_broadcast", scalar_args=("src", "ranks")),
 )
 def _profiled_sampling_broadcast(tensor, *, src, group, ranks):
     dist.broadcast(tensor, src=src, group=group)

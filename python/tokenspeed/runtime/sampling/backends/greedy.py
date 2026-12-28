@@ -121,7 +121,7 @@ def _verify_chain_greedy_torch(
 @profile_function(
     family="sampling",
     name="increment_accept_lengths",
-    profile=OpProfile("sampling_support.v1"),
+    profile=OpProfile("sampling_support"),
 )
 def _increment_accept_lengths(accept_length):
     accept_length += 1
@@ -132,7 +132,7 @@ def _increment_accept_lengths(accept_length):
     family="sampling",
     name="verify_chain_greedy",
     profile=OpProfile(
-        "sampling_support.v1", scalar_args=("batch_size", "num_draft_tokens")
+        "sampling_support", scalar_args=("batch_size", "num_draft_tokens")
     ),
 )
 def _verify_chain_greedy(

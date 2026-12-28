@@ -104,7 +104,7 @@ def _update_num_warps() -> int:
     solution="triton",
     signatures=format_signatures("x", "dense", _CONV_DTYPES),
     priority=Priority.PORTABLE,
-    profile=OpProfile(cost_rule="causal_conv1d_prefill.v1"),
+    profile=OpProfile(cost_rule="causal_conv1d_prefill"),
 )
 def triton_causal_conv1d_prefill(
     x: torch.Tensor,
@@ -515,7 +515,7 @@ def triton_causal_conv1d_prefill_qkv_rows(
     signatures=format_signatures("x", "dense", _CONV_DTYPES),
     priority=Priority.PORTABLE,
     profile=OpProfile(
-        cost_rule="causal_conv1d_update.v3",
+        cost_rule="causal_conv1d_update",
         scalar_args=("pad_slot_id",),
         integer_tensor_args=("conv_state_indices", "output_state_indices"),
     ),
@@ -873,7 +873,7 @@ def triton_causal_conv1d_update(
         ENABLE_PDL=enable_pdl,
         **({"launch_pdl": True} if enable_pdl else {}),
     )
-    record_compiled_kernel(compiled, contract_id="causal_conv1d_update.triton.v1")
+    record_compiled_kernel(compiled, contract_id="causal_conv1d_update.triton")
     if unsqueeze:
         out = out.squeeze(-1)
     return out

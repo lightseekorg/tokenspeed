@@ -95,7 +95,7 @@ _POS_EXPERT_KEYS = [
 ]
 
 _ASSUMPTIONS: dict[str, tuple[str, ...]] = {
-    "dense_mm.v1": (
+    "dense_mm": (
         "unquantized dense A@B without padding or fusion",
         "each operand read once; output written once",
         "logical bytes do not measure HBM traffic",
@@ -112,40 +112,40 @@ _ASSUMPTIONS: dict[str, tuple[str, ...]] = {
         _EXPLICIT_PEAK,
         "logical IO counts the 3-plane BF16 split weight read once",
     ),
-    "fp8_block_mm.v1": (
+    "fp8_block_mm_128": (
         *_FP8_BLOCK_HEAD,
         "FP8 storage does not establish the selected matrix engine; a reviewed mainloop/source-universe contract is required",
         *_FP8_BLOCK_TAIL,
     ),
-    "fp8_block_mm.v2": (
+    "fp8_block_mm": (
         *_FP8_BLOCK_HEAD,
         "FP8 storage does not establish the selected matrix engine; explicit contract required",
         *_FP8_BLOCK_TAIL,
     ),
-    "fp8_scaled_mm.v1": (
+    "fp8_scaled_mm": (
         "useful matmul FLOPs; quantization, scale/bias epilogue and padding excluded",
         "FP8 storage does not establish the selected matrix engine; explicit contract required",
         "boundary IO read/write once; reloads and workspace excluded",
         "logical IO does not establish physical HBM traffic",
     ),
-    "nvfp4_mm.v1": (
+    "nvfp4_mm": (
         "useful matmul FLOPs use logical unpacked K (2 elements per packed FP4 byte)",
         "dequantization, block scales and alpha arithmetic excluded from useful FLOPs",
         "packed storage does not establish the selected matrix engine; explicit contract required",
         "boundary IO read/write once; reloads and workspace excluded",
     ),
-    "grouped_bf16_projection.v1": (
+    "grouped_bf16_projection": (
         "useful batched matmul FLOPs 2*G*M*N*K across all groups",
         _EXPLICIT_PEAK,
         "boundary IO read/write once; reloads excluded",
     ),
-    "fp8_token_group_128.v1": (
+    "fp8_token_group_128": (
         "one FP32 rescale per input element; amax, scale formation and FP8 conversion excluded",
         "boundary input read and FP8 values/FP32 scales write once",
         "temporary scale layout copies, padded scale storage and physical reloads excluded",
         "FP8 output does not select a Tensor Core compute peak",
     ),
-    "mla_nope_prologue.v1": (
+    "mla_nope_prologue": (
         "NoPE copies query tail channels and stores one latent row per token",
         "absorbed query prefix and previously cached tokens are not accessed",
         "slot indices included; cache capacity and index arithmetic excluded",
@@ -159,7 +159,7 @@ _ASSUMPTIONS: dict[str, tuple[str, ...]] = {
         "casts, sanitization comparisons and index arithmetic have no model FLOPs",
         _NO_RELOADS,
     ),
-    "flashmla_decode.v1": (
+    "flashmla_decode": (
         "useful QK/PV matmuls with lower-right causal alignment and actual visible lengths",
         "single-token decode uses every visible KV row, without causal halving",
         "softmax, scaling, split/combine arithmetic and padding excluded from useful FLOPs",
@@ -167,13 +167,13 @@ _ASSUMPTIONS: dict[str, tuple[str, ...]] = {
         "HBM estimate excludes split/combine workspace, tile reloads and cross-request cache reuse",
         "cache/table allocation capacity is not traffic; only referenced logical rows/pages counted",
     ),
-    "attention_varlen.v1": (
+    "attention_varlen": (
         "packed native Q/K/V with exact per-request lengths and lower-right causal alignment",
         "useful QK/PV work only; softmax, scaling, softcap and padding excluded",
         "live logical boundary IO counted once, excluding padding; offsets, optional live lengths and returned LSE included",
         "HBM estimate excludes tiling reloads, intermediate workspace and cache effects",
     ),
-    "attention_merge_state.v1": (
+    "attention_merge_state": (
         "two multiplies and one add per output value with normalized row weights",
         "weight formation, normalization division, exp/log and LSE arithmetic excluded",
         "both partial values and LSEs read once; merged values and LSE written once",
@@ -181,7 +181,7 @@ _ASSUMPTIONS: dict[str, tuple[str, ...]] = {
         "FP32 weighted value arithmetic selects the FP32 SIMT reference peak",
         _NO_RELOADS,
     ),
-    "fused_add_rmsnorm.v1": (
+    "fused_add_rmsnorm": (
         "5*N nominal fused residual-add + RMSNorm FLOPs",
         "per-row scalars, rsqrt, dtype conversions and reduction padding excluded",
         "FP32 arithmetic selects the FP32 SIMT reference peak",
@@ -195,12 +195,12 @@ _ASSUMPTIONS: dict[str, tuple[str, ...]] = {
         *_DSA_BASE,
         "unique referenced KV row count unavailable past snapshot threshold; HBM traffic unavailable",
     ),
-    "mha_decode_with_kvcache.v1": (
+    "mha_decode_with_kvcache": (
         "useful GQA QK^T and PV matmuls over attended window+sink KV tokens per request",
         "softmax, scaling, split-KV reduction and sink logits excluded from useful FLOPs",
         "attended KV cache rows read once per request under logical_io_once",
     ),
-    "qkv_split.v1": (
+    "qkv_split": (
         "pure QKV split/pack copy; zero model FLOPs",
         "live mixed_qkv rows read once and full split output buffers written once",
     ),
@@ -211,7 +211,7 @@ _ASSUMPTIONS: dict[str, tuple[str, ...]] = {
         "one input/weight read and output write; in-place output is not an extra input",
         _NO_RELOADS,
     ),
-    "causal_conv1d_prefill.v1": (
+    "causal_conv1d_prefill": (
         "nominal depthwise convolution FLOPs; bias and SiLU excluded",
         "packed channels include all Q/K/V projections",
         "one input/weight read, output write and history read/write per sequence",
@@ -220,7 +220,7 @@ _ASSUMPTIONS: dict[str, tuple[str, ...]] = {
         "FP32 accumulation normalized to the FP32 SIMT FMA reference peak",
         "FP16/BF16 products may round before accumulation; MFU is not instruction-pipeline utilization",
     ),
-    "gated_delta_prefill.v1": (
+    "gated_delta_prefill": (
         "equivalent recurrence FLOPs; chunk factorization and recomputation excluded",
         "per token/head: K*V decay, 2*K*V prediction, V subtraction, 2*K*V update, 2*K*V readout",
         "normalization, nonlinear gates and featurewise beta scaling excluded",
@@ -239,7 +239,7 @@ _ASSUMPTIONS: dict[str, tuple[str, ...]] = {
         "aliased x still has a logical read and write; state-pool capacity and stride gaps excluded",
         "logical IO policy, not physical HBM traffic; operand-product/accumulation instruction precision remains unproven",
     ),
-    "sampling_broadcast.v1": (
+    "sampling_broadcast": (
         "sampling support outside Model; Broadcast normalized payload uses its own NCCL-tests factor1, never AllReduce factor",
         "backend transport/placement unproven; no communication capacity normalization",
     ),
@@ -247,19 +247,19 @@ _ASSUMPTIONS: dict[str, tuple[str, ...]] = {
         "named active sampling support outside Model; no model floating arithmetic",
         "slot-indexed stop-state IO unavailable; recorded bytes only a known index subtotal, never pool capacity",
     ),
-    "nccl_collective.v1": (
+    "nccl_collective": (
         "total bytes already include dtype element size",
         "NCCL-tests per-rank normalized bus bytes, not physical link traffic",
         "equal partitions for ReduceScatter and AllGather",
         "reduction arithmetic excluded from model useful FLOPs",
         "collective work must join the timed stream before scope exit",
     ),
-    "all_reduce_residual_rmsnorm.v1": _AR_NORM_BASE,
-    "all_reduce_residual_rmsnorm_unfused.v1": (
+    "all_reduce_residual_rmsnorm": _AR_NORM_BASE,
+    "all_reduce_residual_rmsnorm_unfused": (
         *_AR_NORM_BASE,
         "unfused NCCL and PyTorch epilogue; intermediate HBM traffic is not modeled",
     ),
-    "nccl_all_gather.v1": (
+    "nccl_all_gather": (
         "NCCL-tests per-rank normalized bus bytes for AllGather",
         "logical boundary input shard read once and gathered output written once",
     ),
@@ -267,20 +267,20 @@ _ASSUMPTIONS: dict[str, tuple[str, ...]] = {
         "Triton multimem RSAG collective normalized bus bytes",
         "logical boundary input read once and output written once; staging buffer copies excluded",
     ),
-    "diagnostic_mla_project_value.v2": (
+    "diagnostic_mla_project_value": (
         "headwise useful value projection matmul; gate nonlinearities excluded",
         "boundary input/weight/gate read and returned output write once",
         "torch.bmm or unproven selected leaf has unknown engine; storage dtype is not instruction evidence",
     ),
-    "diagnostic_mla_decode.v2": (
+    "diagnostic_mla_decode": (
         "full causal DCP1; rank-local heads; useful QK and latent AV products; softmax/exp excluded",
-        "logical_request_once.v2: cache union per original request across heads and query rows; metadata per actual interface row",
+        "logical_request_once: cache union per original request across heads and query rows; metadata per actual interface row",
         "KV prologue writes and absorbed query/value projections outside this boundary are not counted twice",
         "optional enclosed value projection uses boundary IO; internal latent intermediates excluded",
         "actual selected leaf contract only; storage dtype does not identify execution engine",
         "logical IO estimate, not physical HBM traffic",
     ),
-    "diagnostic_grouped_experts.v2": (
+    "diagnostic_grouped_experts": (
         "gate/up/down useful matmul FLOPs count local route instances; selected weights/scales count unique local experts",
         "useful intermediate is saved from constructor before padding; allocated intermediate comes from actual weight geometry",
         "global-ID contiguous EP ownership, Z0, expert TP1, no all-to-all, group-major live rows, finalized output",
@@ -290,16 +290,16 @@ _ASSUMPTIONS: dict[str, tuple[str, ...]] = {
     ),
 }
 _SMALL_EXTRA = {
-    "silu_mul.v1": (
+    "silu_mul": (
         "two useful gate/up products; sigmoid SFU/division implementation excluded; local J from actual x",
     ),
-    "vocab_shard_embedding.v1": (
+    "vocab_shard_embedding": (
         "actual unique local table-row working set; invalid/nonlocal rows write zero; allocated table capacity excluded",
     ),
-    "distributed_argmax.v1": (
+    "distributed_argmax": (
         "comparisons/integer IDs are zero model floating arithmetic; NVLS peer/synchronization IO not inferred from buffer capacity",
     ),
-    "sampling_support.v1": (
+    "sampling_support": (
         "named active sampling support outside Model; integer verification/update contributes zero model FLOPs",
     ),
 }
@@ -564,7 +564,7 @@ class DenseMatmulCost:
         _check(k == rhs_k and out.shape == (m, n), "GEMM shapes do not match")
         flops, r, w = 2 * m * n * k, _bytes(lhs, rhs), out.logical_bytes
         ct = _matmul_compute_type(op, lhs, rhs)
-        return _cost("unavailable", flops, r, w, "dense_mm.v1", ct=ct, executed=flops)
+        return _cost("unavailable", flops, r, w, "dense_mm", ct=ct, executed=flops)
 
 
 def _dense_projection(
@@ -592,21 +592,21 @@ def _dense_projection(
         _fail("Dense projection shapes do not match A @ B.transpose(-1, -2)")
     flops = 2 * (lhs.shape[0] if ndim == 3 else 1) * m * n * k
     r, w = _read_bytes(op, f"{lhs_name} {rhs_name} bias alpha"), out.logical_bytes
-    rname, hbm = rule or f"dense_projection_{ndim}d.v1", hbm_policy
+    rname, hbm = rule or f"dense_projection_{ndim}d", hbm_policy
     ex = _HBM_ONCE_DENSE if hbm == "logical_io_once" else ()
     ct = _matmul_compute_type(op, lhs, rhs)
     return _cost(hbm, flops, r, w, rname, "dense_projection", ct, extra=ex)
 
 
 _DENSE_MV_KW = dict(
-    ndim=2, lhs_name="x", rhs_name="weight", allow_mixed_float=True, rule="dense_mv.v1"
+    ndim=2, lhs_name="x", rhs_name="weight", allow_mixed_float=True, rule="dense_mv"
 )
 _DENSE_ROUTER_KW = dict(
     ndim=2,
     lhs_name="hidden_states",
     rhs_name="weight",
     allow_mixed_float=True,
-    rule="dense_router.v1",
+    rule="dense_router",
 )
 
 
@@ -630,14 +630,14 @@ def _dense_mv(op: OpRecord, *, hbm_policy: str) -> OpCost:
         ex = _HBM_ONCE_DENSE if hbm_policy == "logical_io_once" else ()
         r, w, f = _bytes(lhs, split), out.logical_bytes, 2 * m * n * k
         ct = _matmul_compute_type(op, lhs, split)
-        return _cost(hbm_policy, f, r, w, "dense_mv.v1", "dense_mv_split", ct, extra=ex)
+        return _cost(hbm_policy, f, r, w, "dense_mv", "dense_mv_split", ct, extra=ex)
     return _dense_projection(op, hbm_policy=hbm_policy, **_DENSE_MV_KW)
 
 
 _FP8_SPECS = {
-    "block_v1": (
+    "block_128": (
         "block-scaled GEMM tensor",
-        "fp8_block_mm.v1",
+        "fp8_block_mm_128",
         "FP8 matrix mainloop engine unavailable: reviewed source/fallback universe or matching selected-engine proof required",
         "A B A_scales B_scales",
         frozenset(("torch.float8_e4m3fn",)),
@@ -645,9 +645,9 @@ _FP8_SPECS = {
         frozenset(("torch.float32",)),
         "Expected colocated E4M3 operands, FP32 scales and BF16 output",
     ),
-    "block_v2": (
+    "block": (
         "block-scaled FP8 GEMM tensor",
-        "fp8_block_mm.v2",
+        "fp8_block_mm",
         "FP8 block-scaled mainloop engine unavailable: explicit contract required",
         "A B A_scales B_scales alpha",
         _FP8_DTYPES,
@@ -655,9 +655,9 @@ _FP8_SPECS = {
         _FP8_SCALE_DTYPES,
         "Expected colocated FP8 operands, block scales and floating output",
     ),
-    "scaled_v1": (
+    "scaled": (
         "scaled FP8 GEMM tensor",
-        "fp8_scaled_mm.v1",
+        "fp8_scaled_mm",
         "Scaled FP8 matrix engine unavailable: explicit contract required",
         "A B A_scales B_scales alpha bias",
         _FP8_DTYPES,
@@ -672,7 +672,7 @@ def _fp8_matmul(op: OpRecord, *, hbm_policy: str, variant: str) -> OpCost:
     """Count 2D/3D block-scaled, MXFP8, or per-tensor/channel scaled FP8 GEMMs."""
     role, rule, missing, read_keys, a_dt, o_dt, s_dt, dtype_msg = _FP8_SPECS[variant]
     lhs, rhs, ls, rs, out = _tensors(op, role, "A B A_scales B_scales")
-    if variant == "block_v1":
+    if variant == "block_128":
         if (len(lhs.shape), len(rhs.shape)) != (2, 2):
             _fail("Block-scaled GEMM requires 2D operands")
         bs, (m, k), (n, rhs_k) = (), lhs.shape, rhs.shape
@@ -687,11 +687,11 @@ def _fp8_matmul(op: OpRecord, *, hbm_policy: str, variant: str) -> OpCost:
         )
         _check(not bad, "Block-scaled GEMM shapes or 128-wide scales disagree")
     else:
-        tag = "Block-scaled FP8" if variant == "block_v2" else "Scaled FP8"
+        tag = "Block-scaled FP8" if variant == "block" else "Scaled FP8"
         if len(lhs.shape) not in (2, 3) or len(rhs.shape) != len(lhs.shape):
             _fail(f"{tag} GEMM requires matching 2D or 3D operands")
         bs, (m, k) = lhs.shape[:-2], lhs.shape[-2:]
-        if variant == "block_v2":
+        if variant == "block":
             n, rhs_k = rhs.shape[-2:]
             if (
                 bs != rhs.shape[:-2]
@@ -758,9 +758,7 @@ def _nvfp4_matmul(op: OpRecord, *, hbm_policy: str) -> OpCost:
         _fail("NVFP4 GEMM requires colocated operands and floating output")
     r, f = _read_bytes(op, "A B A_scales B_scales alpha"), 2 * m * n * k
     miss = "NVFP4 matrix engine unavailable: explicit contract required"
-    return _quantized_gemm_cost(
-        op, hbm_policy, f, r, out, "nvfp4_mm.v1", miss, lhs, rhs
-    )
+    return _quantized_gemm_cost(op, hbm_policy, f, r, out, "nvfp4_mm", miss, lhs, rhs)
 
 
 def _grouped_bf16_projection(op: OpRecord):
@@ -1077,7 +1075,7 @@ def _fused_add_rmsnorm(op: OpRecord):
 
 def _dsa_attention(op: OpRecord, *, decode: bool):
     label, rule = (
-        ("DSA decode", "dsa_decode.v1") if decode else ("DSA prefill", "dsa_prefill.v1")
+        ("DSA decode", "dsa_decode") if decode else ("DSA prefill", "dsa_prefill")
     )
     q, topk_slots = _tensors(op, f"{label} tensor", "q topk_slots", outputs=())
     cache = op.inputs.get("sparse_kv_cache") or op.inputs.get("kv_cache")
@@ -1278,7 +1276,7 @@ def _gated_delta_prefill(op: OpRecord):
 def _conv_components(op: OpRecord, flops: int) -> tuple[ComputeComponent, ...]:
     a = op.scalar_args
     proven = (
-        a.get("compiled_contract_id") == "causal_conv1d_update.triton.v1"
+        a.get("compiled_contract_id") == "causal_conv1d_update.triton"
         and a.get("compiled_target") in {"90", "90a"}
         and a.get("compiled_bf16_mul_fp32_add") is True
         and bool(a.get("compiled_kernel_hash"))
@@ -1293,7 +1291,7 @@ def _conv_components(op: OpRecord, flops: int) -> tuple[ComputeComponent, ...]:
         if proven
         else "Conv actual launch-returned SM90 BF16-mul/FP32-add artifact proof unavailable"
     )
-    cid = "causal_conv1d_update.triton.v1" if proven else None
+    cid = "causal_conv1d_update.triton" if proven else None
     return tuple(
         ComputeComponent(flops // 2, k if proven else None, cid, reason)
         for k in ("bf16_simt", "fp32_simt")
@@ -1310,17 +1308,14 @@ class CausalConv1dUpdateCost:
         f: int,
         r: int,
         w: int,
-        rule: str = "causal_conv1d_update.v3",
+        rule: str = "causal_conv1d_update",
         notes: str = "conv_update_bank",
     ) -> OpCost:
         c = _conv_components(op, f)
         return _cost(self.hbm_policy, f, r, w, rule, notes, components=c)
 
     def __call__(self, op: OpRecord) -> OpCost:
-        if (
-            op.cost_rule == "causal_conv1d_update.v3"
-            and "output_state_indices" in op.inputs
-        ):
+        if "output_state_indices" in op.inputs:
             return self._output_bank_cost(op)
         try:
             x, weight, state = (op.inputs[n] for n in ("x", "weight", "conv_state"))
@@ -1342,12 +1337,9 @@ class CausalConv1dUpdateCost:
             hist = b * _history_bytes(state, ch, w)
             r = hist + _read_bytes(op, "x weight bias cache_seqlens conv_state_indices")
             wr = op.outputs["return"].logical_bytes + hist
-            rule = (
-                "causal_conv1d_update.v3"
-                if op.cost_rule == "causal_conv1d_update.v3"
-                else "causal_conv1d_update.v2"
+            return self._finish(
+                op, 2 * b * ch * w, r, wr, "causal_conv1d_update", "conv_update"
             )
-            return self._finish(op, 2 * b * ch * w, r, wr, rule, "conv_update")
         except (KeyError, TypeError, IndexError, ZeroDivisionError) as error:
             raise ValueError(
                 f"Convolution profile metadata unavailable: {error}"
@@ -1452,7 +1444,7 @@ _SAMPLING_SUPPORT_IO = {
 def _small_op_cost(op: OpRecord, hbm: str) -> OpCost:
     rule, a = op.cost_rule, op.scalar_args
     flops, comps, extra = 0, None, _SMALL_EXTRA.get(rule, ())
-    if rule == "silu_mul.v1":
+    if rule == "silu_mul":
         x, y = op.inputs["x"], op.outputs["return"]
         if (
             len(x.shape) != 2
@@ -1468,7 +1460,7 @@ def _small_op_cost(op: OpRecord, hbm: str) -> OpCost:
             _fail("Only unclamped CUDA BF16 SwiGLU with a separate output is modeled")
         flops, r, w = 2 * prod(y.shape), x.logical_bytes, y.logical_bytes
         contract = a.get("activation_engine_contract")
-        proven = contract == "flashinfer.silu.float.b2.v1"
+        proven = contract == "flashinfer.silu.float.b2"
         miss = (
             None
             if proven
@@ -1477,7 +1469,7 @@ def _small_op_cost(op: OpRecord, hbm: str) -> OpCost:
         comps = (
             ComputeComponent(flops, "fp32_simt" if proven else None, contract, miss),
         )
-    elif rule == "vocab_shard_embedding.v1":
+    elif rule == "vocab_shard_embedding":
         weight, ids, y = _tensors(op, "embedding tensor", "weight indices")
         values, summary = (
             op.tensor_values.get("indices"),
@@ -1516,7 +1508,7 @@ def _small_op_cost(op: OpRecord, hbm: str) -> OpCost:
             _fail("Actual vocabulary shard indices/layout unavailable")
         r = ids.logical_bytes + unique_count * weight.shape[1] * _elem_bytes(weight)
         w = y.logical_bytes
-    elif rule == "distributed_argmax.v1":
+    elif rule == "distributed_argmax":
         logits, y, ids = _tensors(op, "argmax tensor", "logits", outputs=_PAIR)
         if (
             not (y.shape == ids.shape == (logits.shape[0],))
@@ -1530,8 +1522,8 @@ def _small_op_cost(op: OpRecord, hbm: str) -> OpCost:
                 "logical_io_once counts only boundary logits and returned values/IDs; NVLS protocol, synchronization workspace and reload physical traffic excluded",
                 "comm_unavailable_reason: distributed argmax NVLS traffic unmodeled; no AllReduce payload inferred",
             )
-    elif rule in {"integer_mask_ids.v1", "integer_special_mask.v1"}:
-        ids, safe_ids = op.inputs["input_ids"], rule == "integer_mask_ids.v1"
+    elif rule in {"integer_mask_ids", "integer_special_mask"}:
+        ids, safe_ids = op.inputs["input_ids"], rule == "integer_mask_ids"
         if safe_ids:
             mask, safe = op.outputs["return[0]"], op.outputs["return[1]"]
             valid = safe.shape == ids.shape and safe.dtype == ids.dtype
@@ -1551,7 +1543,7 @@ def _small_op_cost(op: OpRecord, hbm: str) -> OpCost:
             _fail(
                 f"{'Safe-ID' if safe_ids else 'Special-ID mask'} source tensor geometry/dtype mismatch"
             )
-    elif rule == "mask_word.v1":
+    elif rule == "mask_word":
         word, inv = op.inputs["word"], op.inputs["invalid"]
         if (
             len(word.shape) != 2
@@ -1563,14 +1555,14 @@ def _small_op_cost(op: OpRecord, hbm: str) -> OpCost:
         if "return=word" not in a.get("output_aliases", ()):
             _fail("Mask-word source must return its in-place input")
         r, w = _bytes(word, inv), word.logical_bytes
-    elif rule == "sampling_broadcast.v1":
+    elif rule == "sampling_broadcast":
         tensor, ranks = op.inputs["tensor"], a["ranks"]
         if len(set(ranks)) != len(ranks) or a["src"] not in ranks:
             _fail("Sampling broadcast source/group mismatch")
         sz, grp = tensor.logical_bytes, "ranks=" + ",".join(map(str, ranks))
         comm = CollectiveTraffic("broadcast", sz, len(ranks), grp)
         return _cost("unavailable", 0, sz, sz, rule, comm=comm)
-    elif rule == "sampling_support.v1":
+    elif rule == "sampling_support":
         if op.op_name == "sampling.apply_stop_conditions":
             r = op.inputs["req_pool_indices"].logical_bytes
             return _cost("unavailable", 0, r, 0, rule, "sampling_stop")
@@ -1627,7 +1619,7 @@ def _lamport_a2a_cost(op: OpRecord, *, hbm_policy: str) -> OpCost:
         0,
         reads,
         writes,
-        "lamport_a2a.v1",
+        "lamport_a2a",
         notes=(),
         extra=(
             f"Lamport all-to-all across {tp_size} ranks over NVLink; evaluated by CommAlgBW/CommBusBW/Est.CommBWUtil (not HBM MBU); 64-bit Lamport packets add 2x wire epoch framing",
@@ -1693,7 +1685,7 @@ def _invariant_decode_cost(op: OpRecord, *, hbm_policy: str) -> OpCost:
         flops,
         reads,
         writes,
-        "invariant_decode.v1",
+        "invariant_decode",
         notes=(),
         ct=ct,
         extra=(
@@ -1715,55 +1707,53 @@ def register_compute_costs(registry: CostRegistry, *, hbm_policy: str) -> None:
         "sampling_support",
         "sampling_broadcast",
     ]:
-        registry.register(f"{name}.v1", small)
+        registry.register(name, small)
     for name, rule in (
-        ("mla_decode.v2", mla_decode_cost),
-        ("mla_project_value.v2", mla_projection_cost),
-        ("grouped_experts.v2", grouped_expert_cost),
-        ("torch_mm.v1", partial(_dense_projection, ndim=2)),
-        ("torch_bmm.v1", partial(_dense_projection, ndim=3)),
-        ("fp8_block_mm.v1", partial(_fp8_matmul, variant="block_v1")),
-        ("fp8_block_mm.v2", partial(_fp8_matmul, variant="block_v2")),
-        ("fp8_scaled_mm.v1", partial(_fp8_matmul, variant="scaled_v1")),
-        ("nvfp4_mm.v1", _nvfp4_matmul),
-        ("dense_mv.v1", _dense_mv),
-        ("dense_router.v1", partial(_dense_projection, **_DENSE_ROUTER_KW)),
-        ("lamport_a2a.v1", _lamport_a2a_cost),
-        ("invariant_decode.v1", _invariant_decode_cost),
+        ("mla_decode", mla_decode_cost),
+        ("mla_project_value", mla_projection_cost),
+        ("grouped_experts", grouped_expert_cost),
+        ("torch_mm", partial(_dense_projection, ndim=2)),
+        ("torch_bmm", partial(_dense_projection, ndim=3)),
+        ("fp8_block_mm_128", partial(_fp8_matmul, variant="block_128")),
+        ("fp8_block_mm", partial(_fp8_matmul, variant="block")),
+        ("fp8_scaled_mm", partial(_fp8_matmul, variant="scaled")),
+        ("nvfp4_mm", _nvfp4_matmul),
+        ("dense_mv", _dense_mv),
+        ("dense_router", partial(_dense_projection, **_DENSE_ROUTER_KW)),
+        ("lamport_a2a", _lamport_a2a_cost),
+        ("invariant_decode", _invariant_decode_cost),
     ):
         registry.register(name, partial(rule, hbm_policy=hbm_policy))
     for item in (
-        ("grouped_bf16_projection.v1", _grouped_bf16_projection),
-        ("fp8_token_group_128.v1", _fp8_token_group_quant),
-        ("mla_nope_prologue.v1", _mla_nope_prologue),
+        ("grouped_bf16_projection", _grouped_bf16_projection),
+        ("fp8_token_group_128", _fp8_token_group_quant),
+        ("mla_nope_prologue", _mla_nope_prologue),
         (
-            "mla_cache_scatter.v1",
+            "mla_cache_scatter",
             partial(_mla_cache_copy, scatter=True),
             "mla_cache_copy",
         ),
         (
-            "mla_cache_gather.v1",
+            "mla_cache_gather",
             partial(_mla_cache_copy, scatter=False),
             "mla_cache_copy",
         ),
-        ("flashmla_decode.v1", _flash_mla),
-        ("attention_varlen.v1", _varlen_attention),
-        ("attention_merge_state.v1", _attention_state_merge),
-        ("dsa_prefill.v1", partial(_dsa_attention, decode=False), "dsa_once"),
-        ("dsa_decode.v1", partial(_dsa_attention, decode=True), "dsa_once"),
-        ("mha_decode_with_kvcache.v1", _mha_decode_with_kvcache),
-        ("qkv_split.v1", _qkv_split),
-        ("rmsnorm.v1", partial(_rmsnorm, parallel=False), "rmsnorm"),
-        ("rmsnorm_fused_parallel.v1", partial(_rmsnorm, parallel=True), "rmsnorm"),
-        ("fused_add_rmsnorm.v1", _fused_add_rmsnorm),
-        ("causal_conv1d_prefill.v1", _causal_conv1d_prefill),
-        ("gated_delta_prefill.v1", _gated_delta_prefill),
+        ("flashmla_decode", _flash_mla),
+        ("attention_varlen", _varlen_attention),
+        ("attention_merge_state", _attention_state_merge),
+        ("dsa_prefill", partial(_dsa_attention, decode=False), "dsa_once"),
+        ("dsa_decode", partial(_dsa_attention, decode=True), "dsa_once"),
+        ("mha_decode_with_kvcache", _mha_decode_with_kvcache),
+        ("qkv_split", _qkv_split),
+        ("rmsnorm", partial(_rmsnorm, parallel=False), "rmsnorm"),
+        ("rmsnorm_fused_parallel", partial(_rmsnorm, parallel=True), "rmsnorm"),
+        ("fused_add_rmsnorm", _fused_add_rmsnorm),
+        ("causal_conv1d_prefill", _causal_conv1d_prefill),
+        ("gated_delta_prefill", _gated_delta_prefill),
     ):
         notes = item[2] if len(item) == 3 else None
         registry.register(item[0], _wrap_rule(item[1], hbm_policy, item[0], notes))
-    conv = CausalConv1dUpdateCost(hbm_policy)
-    registry.register("causal_conv1d_update.v2", conv)
-    registry.register("causal_conv1d_update.v3", conv)
+    registry.register("causal_conv1d_update", CausalConv1dUpdateCost(hbm_policy))
 
 
 @dataclass(frozen=True)
@@ -1840,7 +1830,7 @@ class CollectiveCost:
         r = shard if self.collective == "all_gather" else total_bytes
         w = shard if self.collective == "reduce_scatter_sum" else total_bytes
         c = CollectiveTraffic(self.collective, total_bytes, self.world_size, self.group)
-        return _cost(hbm_policy, 0, r, w, "nccl_collective.v1", extra=ex, comm=c)
+        return _cost(hbm_policy, 0, r, w, "nccl_collective", extra=ex, comm=c)
 
 
 def _collective_group(op: OpRecord) -> tuple[tuple[int, ...], str]:
@@ -1950,7 +1940,7 @@ def _nccl_all_to_all(op: OpRecord, *, hbm_policy: str) -> OpCost:
         0,
         in_bytes,
         out_bytes,
-        "nccl_all_to_all.v1",
+        "nccl_all_to_all",
         notes=(),
         extra=(
             f"NCCL all-to-all across {ws} ranks ({split_note}); evaluated by CommAlgBW/CommBusBW (directional transport utilization unavailable without verified NCCL transport)",
@@ -1998,9 +1988,9 @@ class AllReduceRMSNormCost:
             if fused:
                 w = _bytes(res_out, part)
         rule = (
-            "all_reduce_residual_rmsnorm.v1"
+            "all_reduce_residual_rmsnorm"
             if fused
-            else "all_reduce_residual_rmsnorm_unfused.v1"
+            else "all_reduce_residual_rmsnorm_unfused"
         )
         hbm = self.hbm_policy if fused else "unavailable"
         ct = _fp32_simt(op, x) if x.dtype in _FLOAT_DTYPES else None
@@ -2013,7 +2003,7 @@ def _nccl_all_gather(op: OpRecord, *, hbm_policy: str) -> OpCost:
     x, out = _tensors(op, "AllGather tensor", "tensor")
     r, w, n = x.logical_bytes, out.logical_bytes, len(ranks)
     comm = CollectiveTraffic("all_gather", w if n > 1 else 0, n, group)
-    return _cost(hbm_policy, 0, r, w, "nccl_all_gather.v1", comm=comm)
+    return _cost(hbm_policy, 0, r, w, "nccl_all_gather", comm=comm)
 
 
 def _rsag_collective(op: OpRecord, *, hbm_policy: str, mode: str) -> OpCost:
@@ -2023,7 +2013,7 @@ def _rsag_collective(op: OpRecord, *, hbm_policy: str, mode: str) -> OpCost:
     is_rs = mode == "reduce_scatter_sum"
     total = (x.logical_bytes if is_rs else out.logical_bytes) if ws > 1 else 0
     r = x.logical_bytes + (0 if is_rs else _read_bytes(op, "addends[0] addends[1]"))
-    rule = "rsag_reduce_scatter.v1" if is_rs else "rsag_all_gather.v1"
+    rule = "rsag_reduce_scatter" if is_rs else "rsag_all_gather"
     grp = op.scalar_args.get("comm_group") or f"rsag:ws={ws}"
     comm = CollectiveTraffic(mode, total, ws, grp)
     return _cost(hbm_policy, 0, r, out.logical_bytes, rule, "rsag", comm=comm)
@@ -2032,19 +2022,17 @@ def _rsag_collective(op: OpRecord, *, hbm_policy: str, mode: str) -> OpCost:
 def register_collective_costs(registry: CostRegistry, *, hbm_policy: str) -> None:
     _check_hbm_policy(hbm_policy)
     for name, rule in (
-        ("nccl_all_reduce_sum.v1", _nccl_all_reduce),
-        ("nccl_all_gather.v1", _nccl_all_gather),
-        ("nccl_all_to_all.v1", _nccl_all_to_all),
+        ("nccl_all_reduce_sum", _nccl_all_reduce),
+        ("nccl_all_gather", _nccl_all_gather),
+        ("nccl_all_to_all", _nccl_all_to_all),
         (
-            "rsag_reduce_scatter.v1",
+            "rsag_reduce_scatter",
             partial(_rsag_collective, mode="reduce_scatter_sum"),
         ),
-        ("rsag_all_gather.v1", partial(_rsag_collective, mode="all_gather")),
+        ("rsag_all_gather", partial(_rsag_collective, mode="all_gather")),
     ):
         registry.register(name, partial(rule, hbm_policy=hbm_policy))
-    registry.register(
-        "all_reduce_residual_rmsnorm.v1", AllReduceRMSNormCost(hbm_policy)
-    )
+    registry.register("all_reduce_residual_rmsnorm", AllReduceRMSNormCost(hbm_policy))
 
 
 def _attn_flops(qh: int, ql: int, kl: int, qkd: int, vd: int, mask: str) -> int:
@@ -2095,7 +2083,7 @@ class AttentionMatmulCost:
         )
         flops = b * _attn_flops(qh, ql, kl, qkd, vd, self.mask)
         r, w, ct = _bytes(q, k, v), out.logical_bytes, _matmul_compute_type(op, q, k, v)
-        return _cost("unavailable", flops, r, w, "attention_matmuls.v1", notes, ct)
+        return _cost("unavailable", flops, r, w, "attention_matmuls", notes, ct)
 
     @staticmethod
     def _matmul_flops(
@@ -2125,7 +2113,7 @@ def _portable_mla_compute_type(op):
     ok = (
         op.inputs["q"].shape[1] == 1
         and _selected_engine_contract(op)
-        == ("fp32_simt", "mla.triton_decode.fp32_simt.v1")
+        == ("fp32_simt", "mla.triton_decode.fp32_simt")
         and tuple(a.get("selected_kernel_names") or ())
         == ("triton_mla_decode_with_kvcache",)
         and tuple(a.get("selected_solutions") or ()) == ("triton",)
@@ -2146,7 +2134,7 @@ def _projection(op, weight, out, tokens, heads, latent):
     )
 
 
-def mla_project_value_cost_v2(op):
+def diagnostic_mla_project_value_cost(op):
     attn, weight = _require_contract(op, (), ("attention", "weight"))
     if (len(attn.shape), len(weight.shape)) != (3, 3):
         _fail("MLA value projection requires actual headwise geometry")
@@ -2158,7 +2146,7 @@ def mla_project_value_cost_v2(op):
         out.logical_bytes,
         _matmul_compute_type(op, attn, weight),
     )
-    return _cost("logical_io_once", f, r, w, "diagnostic_mla_project_value.v2", ct=ct)
+    return _cost("logical_io_once", f, r, w, "diagnostic_mla_project_value", ct=ct)
 
 
 def _mla_lengths(a, lengths, shape, batch, width, explicit_mapping):
@@ -2187,7 +2175,7 @@ def _mla_lengths(a, lengths, shape, batch, width, explicit_mapping):
     return kv_rows, width * kv_rows - batch * width * (width - 1) // 2
 
 
-def mla_decode_cost_v2(op):
+def diagnostic_mla_decode_cost(op):
     return _mla_decode_cost(op, explicit_mapping=True)
 
 
@@ -2230,8 +2218,8 @@ def _mla_decode_cost(op, *, explicit_mapping):
         _fail("MLA positive static geometry required")
     if dcp != 1 or tp < 1 or a["window_left"] != -1 or a["noncausal_block_size"] != 1:
         _fail("Only rank-local full causal DCP1 MLA is modeled")
-    if explicit_mapping and a["mla_cache_policy"] != "logical_request_once.v2":
-        _fail("Explicit logical_request_once.v2 cache policy required")
+    if explicit_mapping and a["mla_cache_policy"] != "logical_request_once":
+        _fail("Explicit logical_request_once cache policy required")
     if (
         not _nonneg_int(rope_dim)
         or cache.shape[2:] != (1, dim)
@@ -2273,7 +2261,7 @@ def _mla_decode_cost(op, *, explicit_mapping):
             _fail("MLA LSE output boundary unavailable")
         w += lse.logical_bytes
     ct = _portable_mla_compute_type(op) if proj is None else None
-    return _cost("logical_io_once", f, r, w, "diagnostic_mla_decode.v2", ct=ct)
+    return _cost("logical_io_once", f, r, w, "diagnostic_mla_decode", ct=ct)
 
 
 _EXPERT_FIELDS = {
@@ -2334,7 +2322,7 @@ def _scale_bytes(op, experts, hidden, allocated, unique):
     return size, complete
 
 
-def grouped_experts_cost_v2(op):
+def diagnostic_grouped_experts_cost(op):
     fields = (
         *_EXPERT_FIELDS,
         *[
@@ -2437,9 +2425,7 @@ def grouped_experts_cost_v2(op):
         )
         ct = _matmul_compute_type(op, w13, w2)
         w = out.logical_bytes
-        return _cost(
-            hbm, f, r, w, "diagnostic_grouped_experts.v2", ct=ct, extra=(note,)
-        )
+        return _cost(hbm, f, r, w, "diagnostic_grouped_experts", ct=ct, extra=(note,))
     if (len(x.shape), len(weights.shape)) != (2, 2) or x.shape[1] != hidden:
         _fail("Expected grouped rows and rectangular top-k weights")
     rows, topk = weights.shape
@@ -2482,7 +2468,7 @@ def grouped_experts_cost_v2(op):
         6 * local_count * hidden * useful,
     )
     w, ct = out.logical_bytes, _matmul_compute_type(op, w13, w2)
-    return _cost(hbm, f, r, w, "diagnostic_grouped_experts.v2", ct=ct, extra=(note,))
+    return _cost(hbm, f, r, w, "diagnostic_grouped_experts", ct=ct, extra=(note,))
 
 
 def _with_hbm(cost, rule, hbm_policy):
@@ -2492,12 +2478,14 @@ def _with_hbm(cost, rule, hbm_policy):
 
 def mla_decode_cost(op, *, hbm_policy):
     return _with_hbm(
-        _mla_decode_cost(op, explicit_mapping=False), "mla_decode.v2", hbm_policy
+        _mla_decode_cost(op, explicit_mapping=False), "mla_decode", hbm_policy
     )
 
 
 def mla_projection_cost(op, *, hbm_policy):
-    return _with_hbm(mla_project_value_cost_v2(op), "mla_project_value.v2", hbm_policy)
+    return _with_hbm(
+        diagnostic_mla_project_value_cost(op), "mla_project_value", hbm_policy
+    )
 
 
 def _aliased(values, aliases):
@@ -2564,4 +2552,6 @@ def grouped_expert_cost(op, *, hbm_policy):
         "local_route_summary": op.tensor_values.get("local_route_summary"),
     }
     record = replace(op, inputs=inputs, scalar_args=a, tensor_values=vals)
-    return _with_hbm(grouped_experts_cost_v2(record), "grouped_experts.v2", hbm_policy)
+    return _with_hbm(
+        diagnostic_grouped_experts_cost(record), "grouped_experts", hbm_policy
+    )
