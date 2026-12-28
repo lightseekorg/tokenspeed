@@ -338,32 +338,19 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
             )
         return tuple(compressed_fields), tuple(recent_fields)
 
-    @property
-    @override
-    def qsa_prefill_uses_bf16_scratch(self) -> bool:
-        # Decode can export KV received from prefill under the same identity.
-        enabled = self.server_args.enable_qsa_prefill_bf16_scratch
-        if enabled is not None:
-            return enabled
-        return self._qsa_prefill_plan is not None
-
     @cached_property
     @override
     def qsa_bf16_scratch_plan(self) -> QSABf16ScratchPlan | None:
-        """Only workers that run prefill reserve the planned buffers."""
-        if (
-            not self.qsa_prefill_uses_bf16_scratch
-            or self.server_args.disaggregation_mode == "decode"
-        ):
-            return None
-        return self._qsa_prefill_plan
-
-    @cached_property
-    def _qsa_prefill_plan(self) -> QSABf16ScratchPlan | None:
         """Automatic selection permits direct reads only. A KV copy needs opt-in."""
         server_args = self.server_args
         enabled = server_args.enable_qsa_prefill_bf16_scratch
+        if enabled is False or server_args.disaggregation_mode == "decode":
+            return None
         automatic = enabled is None
+        # P/D transfers carry no prefill policy. A decode holder cannot infer
+        # the producer's L3 or peer identity from its own GPU.
+        if automatic and server_args.disaggregation_mode != "null":
+            return None
         config = self.attn_config
         if not self._qsa_target_layers:
             if automatic:

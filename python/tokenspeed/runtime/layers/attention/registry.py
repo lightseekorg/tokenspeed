@@ -1547,9 +1547,8 @@ def create_attn_components(
     # without QSA layers refuses --enable-qsa-prefill-bf16-scratch here.
     qsa_bf16_scratch = recipe.qsa_bf16_scratch_plan
     if server_args.enable_qsa_prefill_bf16_scratch is None:
-        server_args.enable_qsa_prefill_bf16_scratch = (
-            recipe.qsa_prefill_uses_bf16_scratch
-        )
+        # L3 and peer identities use the resolved producer policy.
+        server_args.enable_qsa_prefill_bf16_scratch = qsa_bf16_scratch is not None
     num_draft_cache_layers = recipe.num_draft_layers
     num_target_cache_layers = len(recipe.layer_types) - num_draft_cache_layers
     from tokenspeed.runtime.distributed.pp_stage import pp_target_cache_windows

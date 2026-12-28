@@ -412,24 +412,18 @@ def test_auto_prefill_leaves_other_calls_unreserved(monkeypatch, options):
     assert _recipe(enabled=None, **options).qsa_bf16_scratch_plan is None
 
 
-@pytest.mark.parametrize(
-    "enabled,expected", [(None, True), (True, True), (False, False)]
-)
-def test_disaggregated_workers_agree_on_the_qsa_producer(
-    monkeypatch, enabled, expected
-):
-    platform = replace(
+@pytest.mark.parametrize("enabled", [None, True, False])
+def test_disaggregated_prefill_requires_explicit_opt_in(monkeypatch, enabled):
+    sm107 = replace(
         current_platform(), vendor="nvidia", arch_version=ArchVersion(10, 7)
     )
-    monkeypatch.setattr(qsa_ops, "current_platform", lambda: platform)
+    monkeypatch.setattr(qsa_ops, "current_platform", lambda: sm107)
     prefill = _recipe(enabled=enabled, role="prefill")
+    assert (prefill.qsa_bf16_scratch_plan is not None) is (enabled is True)
+
+    sm100 = replace(sm107, arch_version=ArchVersion(10, 0))
+    monkeypatch.setattr(qsa_ops, "current_platform", lambda: sm100)
     decode = _recipe(enabled=enabled, role="decode")
-    assert (
-        prefill.qsa_prefill_uses_bf16_scratch
-        is decode.qsa_prefill_uses_bf16_scratch
-        is expected
-    )
-    assert (prefill.qsa_bf16_scratch_plan is not None) is expected
     assert decode.qsa_bf16_scratch_plan is None
 
 
@@ -661,12 +655,12 @@ def kernels(monkeypatch):
 
 def test_leaf_allocates_the_reserved_plan_once(kernels):
     root, router = _root(_config())
-    assert not root.uses_logical_qsa_prefill
+    assert not root.uses_logical_qsa_prefill(MIN_ROWS)
     leaf = router.leaves[FULL_ATTENTION]
     plan = _plan(reads_fp8_cache=False)
     # Exactly the reserved bytes: the page map takes none of its own.
     assert root.preallocate_qsa_bf16_scratch(plan) == plan.nbytes
-    assert not root.uses_logical_qsa_prefill
+    assert not root.uses_logical_qsa_prefill(MIN_ROWS)
     scratch = leaf._bf16_scratch
     k_address = scratch.k.data_ptr()
     # Padded slots address scratch page 0, which the copy never writes.
@@ -933,9 +927,13 @@ def test_direct_route_attends_the_fp8_cache_without_a_copy(kernels):
     root, router = _root(_config(heads=heads))
     plan = _plan(reads_fp8_cache=True, heads=heads)
     # Only the output is reserved.
-    assert not root.uses_logical_qsa_prefill
+    assert not root.uses_logical_qsa_prefill(MIN_ROWS)
     assert root.preallocate_qsa_bf16_scratch(plan) == plan.nbytes == 4096 * 24 * 256 * 2
-    assert root.uses_logical_qsa_prefill
+    assert not root.uses_logical_qsa_prefill(256)
+    assert not root.uses_logical_qsa_prefill(MIN_ROWS - 1)
+    assert root.uses_logical_qsa_prefill(MIN_ROWS)
+    assert root.uses_logical_qsa_prefill(plan.max_rows)
+    assert not root.uses_logical_qsa_prefill(plan.max_rows + 1)
     scratch = router.leaves[FULL_ATTENTION]._bf16_scratch
     forward = _Forward(router, [(1000, 1400), (0, 600), (37, 100)], seed=1, heads=heads)
     output = forward.run(root)

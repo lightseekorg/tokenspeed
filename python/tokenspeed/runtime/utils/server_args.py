@@ -5872,8 +5872,9 @@ class ServerArgs:
             dest="enable_qsa_prefill_bf16_scratch",
             default=ServerArgs.enable_qsa_prefill_bf16_scratch,
             help="Enable optimized large target QSA prefills with FP8 E4M3 KV. "
-            "Eligible SM107 layouts read the cache directly by default and "
-            "reserve only the BF16 output. Explicit enable also permits copying "
+            "Eligible SM107 layouts read the cache directly by default on "
+            "unified workers and reserve only the BF16 output. For disaggregated "
+            "serving, enable on both workers. Explicit enable also permits copying "
             "KV to BF16 scratch on other supported SM100 to SM107 layouts. "
             "Requires QSA and a prefill chunk of at least 2048 rows. "
             "The decode role reserves no scratch.",

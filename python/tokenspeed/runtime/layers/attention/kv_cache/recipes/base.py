@@ -771,11 +771,6 @@ class CacheRecipe(ABC):
         itself; the attention backends allocate the rest."""
         return 0
 
-    @property
-    def qsa_prefill_uses_bf16_scratch(self) -> bool:
-        """KV producer policy for L3 and peers, including decode-only holders."""
-        return bool(self.server_args.enable_qsa_prefill_bf16_scratch)
-
     @cached_property
     def qsa_bf16_scratch_plan(self) -> QSABf16ScratchPlan | None:
         """The QSA BF16 prefill scratch this engine reserves, or None.
