@@ -1129,8 +1129,19 @@ def wqb_spread_stage(
     word = (lo.to(gl.bfloat16).to(gl.int16, bitcast=True).to(gl.int32) & 0xFFFF) | (
         hi.to(gl.bfloat16).to(gl.int16, bitcast=True).to(gl.int32) << 16
     )
-    mb.put("qp", mb.row_offset(r) + col // 2, word, mask=keep_rows)
+    if _q_zs(mb.plan):
+        # Zero-sentinel words (core.att_zs): att polls them, atc zeroes them.
+        mb.store_zs("qz", r * (QC // 2) + col // 2, word, mask=keep_rows)
+    else:
+        mb.put("qp", mb.row_offset(r) + col // 2, word, mask=keep_rows)
     mb.stamp(STAGE, trace.END)
+
+
+@gluon.constexpr_function
+def _q_zs(plan):
+    """Whether wqb stores the rotated query as zero-sentinel words in
+    ``qz`` (``layer.layer_plan``'s ATT_ZS knob)."""
+    return "qz" in plan.plan.stage("wqb").writes
 
 
 @gluon.jit

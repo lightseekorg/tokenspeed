@@ -732,21 +732,26 @@ def layer_plan(
         for stage in rest.stages
     )
     if bases and _att_zs(dims) and core.zs_groups(core.tiles(*core_widths)):
-        # att's states as zero-sentinel words (core.att_zs): no flag, and
-        # atc, their one reader, zeroes them.
+        # att's states and wqb's query as zero-sentinel words (core.att_zs):
+        # no flag, and atc zeroes both (it is the states' one reader, and
+        # past att's tasks of its row, the query's readers).
         old = ("atp", "atf")
+
+        def qz(names):
+            return tuple("qz" if r == "qp" else r for r in names)
+
         stages = tuple(
             (
-                replace(stage, writes=("atz",))
+                replace(stage, reads=qz(stage.reads), writes=("atz",))
                 if stage.name == "att"
                 else (
                     replace(
                         stage,
                         reads=tuple(r for r in stage.reads if r not in old) + ("atz",),
-                        clears=("atz",),
+                        clears=("atz", "qz"),
                     )
                     if stage.name == "atc"
-                    else stage
+                    else replace(stage, reads=qz(stage.reads), writes=qz(stage.writes))
                 )
             )
             for stage in stages

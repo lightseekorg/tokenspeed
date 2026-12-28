@@ -120,9 +120,20 @@ def zs_tile_words(world):
 
 
 def fixed(world: int) -> tuple[tuple[str, int], ...]:
-    """The fixed region of att's zero-sentinel states: ``ZS_ROWS`` rows of
-    ``MAX_TILES`` tiles."""
-    return (("atz", int(ZS_ROWS) * MAX_TILES * zs_tile_words(world) // 2),)
+    """The fixed regions of the zero-sentinel hand-offs (:func:`att_zs`):
+    att's states, ``ZS_ROWS`` rows of ``MAX_TILES`` tiles, and the rotated
+    query of ``ZS_ROWS`` rows (BF16 pairs)."""
+    return (
+        ("atz", int(ZS_ROWS) * MAX_TILES * zs_tile_words(world) // 2),
+        ("qz", int(ZS_ROWS) * local_heads(world) * int(HEAD_DIM) // 4),
+    )
+
+
+@gluon.constexpr_function
+def _q_zs(plan):
+    """Whether att polls the rotated query as zero-sentinel words (``qz``,
+    zeroed by atc) rather than tagged pairs (``qp``)."""
+    return "qz" in plan.plan.stage("att").reads
 
 
 @gluon.constexpr_function
@@ -994,8 +1005,16 @@ def _query_pairs(mb, row, HEADS: gl.constexpr, q_dot: gl.constexpr):
     for hb in gl.static_range(HEADS // BLOCK_H):
         if hb > 0:
             gl.barrier()
-        at = mb.row_offset(row) + (hb * BLOCK_H + qh0) * (HEAD_DIM // 2) + qp
-        parts = mb.poll_many(("qp", "qp"), (at, at + HALF))
+        if _q_zs(mb.plan):
+            at = (
+                row * (HEADS * HEAD_DIM // 2)
+                + (hb * BLOCK_H + qh0) * (HEAD_DIM // 2)
+                + qp
+            )
+            parts = mb.poll_mixed(("qz", "qz"), (at, at + HALF))
+        else:
+            at = mb.row_offset(row) + (hb * BLOCK_H + qh0) * (HEAD_DIM // 2) + qp
+            parts = mb.poll_many(("qp", "qp"), (at, at + HALF))
         q_words.slice(0, HALF, 1).store(parts[0])
         q_words.slice(HALF, HALF, 1).store(parts[1])
         gl.barrier()
@@ -1347,6 +1366,18 @@ def atc_stage(mb, task, ops, STAGE: gl.constexpr):
     if ZS:
         for k in gl.static_range(len(zs)):
             mb.rearm_zs("atz", zs[k])
+        if _q_zs(mb.plan):
+            # The row's query words of these heads and dims: att's tasks of
+            # the row polled them before their states.
+            ql: gl.constexpr = gl.BlockedLayout([1, 2], [4, 16], [NW, 1], [1, 0])
+            qh = hb * BLOCK_H + gl.arange(0, BLOCK_H, gl.SliceLayout(1, ql))
+            qw = gl.arange(0, DIM_B // 2, gl.SliceLayout(0, ql))
+            mb.rearm_zs(
+                "qz",
+                row * (HEADS * HEAD_DIM // 2)
+                + (qh * (HEAD_DIM // 2) + db * (DIM_B // 2))[:, None]
+                + qw[None, :],
+            )
     mb.stamp(STAGE, trace.END)
 
 
