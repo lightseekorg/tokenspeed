@@ -21,6 +21,7 @@
 """Exercise the native input window against a local encoder wire peer."""
 
 import asyncio
+import os
 import sys
 import threading
 import time
@@ -45,6 +46,7 @@ from tokenspeed_engine import (
 
 from tokenspeed.runtime.cache.embedding_cache import EmbeddingStorage
 from tokenspeed.runtime.engine.io_struct import MsgpackDecoder
+from tokenspeed.runtime.epd import encode_worker
 from tokenspeed.runtime.epd.encode_host import EncodeDataPlane, SendRing
 from tokenspeed.runtime.epd.encode_worker import (
     EncodeRequest,
@@ -53,6 +55,15 @@ from tokenspeed.runtime.epd.encode_worker import (
 )
 from tokenspeed.runtime.multimodal.embedder import EncoderSpec
 from tokenspeed.runtime.multimodal.inputs import Modality, MultimodalDataItem
+
+LINUX_SHM = pytest.mark.skipif(
+    sys.platform != "linux" or not Path("/dev/shm").is_dir(),
+    reason="requires Linux /dev/shm",
+)
+SUBMISSIONS = [
+    submit_encode_inputs,
+    pytest.param(submit_shm_encode_inputs, marks=LINUX_SHM),
+]
 
 
 def _request(size, room=41):
@@ -118,7 +129,7 @@ def _wait_for_pending(frontend, count):
     assert frontend.pending_inputs()[0] == count
 
 
-@pytest.mark.parametrize("submit", [submit_encode_inputs, submit_shm_encode_inputs])
+@pytest.mark.parametrize("submit", SUBMISSIONS)
 def test_prompt_charges_pixels_and_releases_items_independently(encoder, submit):
     shared = submit is submit_shm_encode_inputs
     if shared and not torch.cuda.is_available():
@@ -151,7 +162,9 @@ def test_prompt_charges_pixels_and_releases_items_independently(encoder, submit)
             received = decoder.decode(msg[2:]).items[0]
             assert received.feature is None
             paths.append(Path("/dev/shm", received.feature_shm.shm_name))
-            assert paths[-1].stat().st_size == original.feature.nbytes
+            info = paths[-1].stat()
+            assert info.st_mode & 0o777 == 0o600
+            assert info.st_size == original.feature.nbytes
             sizes[i] += original.feature.nbytes
             for key, tensor in original.model_specific_data.items():
                 assert torch.equal(received.model_specific_data[key], tensor)
@@ -207,7 +220,7 @@ def test_prompt_charges_pixels_and_releases_items_independently(encoder, submit)
     assert frontend.pending_inputs() == (0, 0)
 
 
-@pytest.mark.parametrize("submit", [submit_encode_inputs, submit_shm_encode_inputs])
+@pytest.mark.parametrize("submit", SUBMISSIONS)
 def test_refusals_do_not_send_a_partial_prompt(encoder, submit):
     frontend, incoming, _ = encoder
     # Raw tensors fit. Headers and auxiliary frames take it over the limit.
@@ -226,7 +239,70 @@ def test_refusals_do_not_send_a_partial_prompt(encoder, submit):
     assert not incoming.poll(50)
 
 
-@pytest.mark.parametrize("submit", [submit_encode_inputs, submit_shm_encode_inputs])
+@LINUX_SHM
+@pytest.mark.parametrize(
+    "blocks,free_blocks,inodes,free_inodes,error",
+    [
+        (1, 1, 100, 99, EncoderInputTooLarge),
+        (2, 1, 100, 99, EncoderOverloaded),
+        (2, 2, 2, 1, EncoderInputTooLarge),
+        (2, 2, 3, 1, EncoderOverloaded),
+    ],
+)
+def test_shm_capacity(
+    encoder, monkeypatch, blocks, free_blocks, inodes, free_inodes, error
+):
+    frontend, incoming, _ = encoder
+    # Model a small mount without changing the mount used by other tests.
+    mount = os.statvfs_result(
+        (
+            4096,
+            4096,
+            blocks,
+            free_blocks,
+            free_blocks,
+            inodes,
+            free_inodes,
+            free_inodes,
+            0,
+            255,
+        )
+    )
+    monkeypatch.setattr(os, "statvfs", lambda _: mount)
+    with pytest.raises(error, match="/dev/shm"):
+        asyncio.run(
+            submit_shm_encode_inputs(frontend, [_request(128), _request(128, 42)])
+        )
+    assert frontend.pending_inputs() == (0, 0)
+    assert not incoming.poll(50)
+
+
+@LINUX_SHM
+def test_full_shm_rolls_back_the_whole_prompt(encoder, monkeypatch):
+    frontend, incoming, _ = encoder
+    paths = []
+
+    def full_on_second_write(fd, mode, *, closefd):
+        paths.append(Path(os.readlink(f"/proc/self/fd/{fd}")))
+        if len(paths) == 2:
+            # Exercise ENOSPC on write without filling the CI worker's mount.
+            with open("/dev/full", "wb") as full:
+                os.dup2(full.fileno(), fd)
+        return os.fdopen(fd, mode, closefd=closefd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(encode_worker, "fdopen", full_on_second_write)
+        with pytest.raises(EncoderOverloaded, match="/dev/shm"):
+            asyncio.run(
+                submit_shm_encode_inputs(frontend, [_request(128), _request(128, 42)])
+            )
+    assert len(paths) == 2
+    assert all(not path.exists() for path in paths)
+    assert frontend.pending_inputs() == (0, 0)
+    assert not incoming.poll(50)
+
+
+@pytest.mark.parametrize("submit", SUBMISSIONS)
 def test_cancel_before_publication(encoder, submit):
     frontend, incoming, _ = encoder
     started, resume = threading.Event(), threading.Event()

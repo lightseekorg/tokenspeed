@@ -196,8 +196,8 @@ configuration as in the PD example.
    If the gateway sends pixels through shared memory, size `/dev/shm` for
    the [pending input limit](#encoder-input-limits) plus inputs being
    published. Queued pixels occupy space until dispatch or cancellation,
-   even after the encoder unlinks the segment names. A full mount can cause
-   `SIGBUS` in the process writing the next input.
+   even after the encoder unlinks the segment names. A publisher that
+   writes through `mmap` can receive `SIGBUS` when the mount fills up.
 
 3. On the prefill and decode hosts, start the engines from steps 2 and 3 in
    [Deploy prefill/decode disaggregation](#prefilldecode).
@@ -229,7 +229,8 @@ Publish each SHM input once. The producer can reuse a name after the
 encoder unlinks it. On refusal the encoder removes single-link tensor
 segments with owner read/write access and optional group or public read
 access, including custom names. The prefixes `tsimg_v1_`, `tsimg_attached_`
-and `sem.` are reserved. For a retry, publish fresh pixels.
+and `sem.` are reserved. The SDK uses `tsenc_` for its own publications.
+For a retry, publish fresh pixels.
 
 Queued shared-memory inputs stay in `/dev/shm`. Each rank copies them into
 pinned memory only when it dispatches a cache miss. Inline inputs need
@@ -251,7 +252,8 @@ reserves the whole prompt before copying tensors, then charges the exact
 size of all frames and shared tensors before sending the first item. It can
 refuse at either step. Return HTTP 429 or another retryable error for
 `EncoderOverloaded`.
-`EncoderInputTooLarge` means the prompt exceeds the worker's total limit.
+`EncoderInputTooLarge` means the prompt exceeds the worker's total limit
+or the capacity of an empty SHM mount.
 Budget separately for preprocessing and transport buffers.
 
 ```python
@@ -277,11 +279,13 @@ When the frontend and all encoder ranks share a Linux `/dev/shm` mount
 and run as the same user, use `submit_shm_encode_inputs` from the same
 module in place of `submit_encode_inputs`. Only the pixel tensor goes
 into shared memory. The socket carries its descriptor and any auxiliary
-tensors. The caller keeps its original tensors in either case.
+tensors. The SDK prepares the segments and checks the final size in a
+worker thread. Keep the input tensors unchanged until submission returns.
 
-Size the mount for queued pixels across all workers sharing it. If space
-runs out while preparing a prompt, the SDK removes its segments and raises
-`EncoderOverloaded` before sending any of its items.
+Size the mount for queued pixels across all workers sharing it. Each
+pixel tensor uses one inode and rounds up to whole filesystem blocks.
+If space runs out during preparation, the SDK removes the prompt's
+segments and raises `EncoderOverloaded` before sending any of its items.
 
 Start prefill alongside the writes so it can publish destinations as items
 arrive. `wait_sent()` waits only for the writes. Set `send_timeout_s` long

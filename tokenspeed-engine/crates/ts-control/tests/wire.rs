@@ -375,7 +375,28 @@ async fn a_refused_prompt_removes_only_its_own_segments() {
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_between_preparation_and_dispatch_refunds_the_unsent_input() {
+    let (client, mut intake) = encoder(Duration::from_secs(10)).await;
+    let mut prompt = client.try_reserve_inputs(&[16]).unwrap();
+    let (request, path) = shared_pixels(&mut prompt, 16);
+    let prepared = prompt
+        .prepare_frames(vec![ts_wire::encode_frames(&request)])
+        .unwrap();
+    thread::spawn(move || intake.shutdown(&mut |_| panic!("unexpected input")))
+        .join()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), client.wait_closed())
+        .await
+        .unwrap();
+    assert!(prepared.submit().wait_sent().await.is_err());
+    assert_eq!(client.pending_inputs(), Some((0, 0)));
+    assert!(!path.exists());
+}
+
+#[cfg(target_os = "linux")]
+// No yield on this single-threaded runtime until after withdrawal.
+#[tokio::test(flavor = "current_thread")]
 async fn withdrawing_before_the_writer_runs_removes_all_segments() {
     let (client, mut intake) = encoder(Duration::from_secs(10)).await;
     let mut prompt = client.try_reserve_inputs(&[16, 16]).unwrap();

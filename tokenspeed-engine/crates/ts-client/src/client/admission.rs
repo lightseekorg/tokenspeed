@@ -243,6 +243,12 @@ impl InputReservation {
             .rand_bytes(24)
             .tempfile_in("/dev/shm")?
             .into_parts();
+        // The encoder must reopen the file even under a restrictive umask.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
         let name = path
             .file_name()
             .expect("temporary file")
@@ -260,12 +266,21 @@ impl InputReservation {
         self.submit_frames(requests.iter().map(ts_wire::encode_frames).collect())
     }
 
-    /// Validate the complete prompt and charge all frames plus shared pixels
-    /// before sending. Frames exclude the request type and ticket.
+    /// Validate and send a prompt. Frames exclude the request type and ticket.
     pub fn submit_frames(
-        mut self,
+        self,
         items: Vec<Vec<Bytes>>,
     ) -> std::result::Result<EncodeSubmission, InputError> {
+        Ok(self.prepare_frames(items)?.submit())
+    }
+
+    /// Check the entire prompt and charge frames plus shared pixels without
+    /// starting a write. Preparation can run on a worker thread, including
+    /// reclaiming all temporary files if the prompt is refused.
+    pub fn prepare_frames(
+        self,
+        items: Vec<Vec<Bytes>>,
+    ) -> std::result::Result<PreparedInputs, InputError> {
         if let Some(reason) = self.shared.closed() {
             return Err(Error::Unavailable(reason).into());
         }
@@ -326,44 +341,95 @@ impl InputReservation {
             }
         }
 
-        let shared = self.shared.clone();
-        let tickets = self.tickets.clone();
-        let (cancel, mut cancelled) = watch::channel(false);
+        Ok(PreparedInputs {
+            reservation: self,
+            items,
+        })
+    }
+}
+
+/// A checked prompt. Drop it to cancel before any descriptor is sent.
+pub struct PreparedInputs {
+    reservation: InputReservation,
+    items: Vec<Vec<Bytes>>,
+}
+
+impl PreparedInputs {
+    /// Start all writes without waiting for the socket.
+    pub fn submit(mut self) -> EncodeSubmission {
+        let shared = self.reservation.shared.clone();
+        let tickets = self.reservation.tickets.clone();
+        let (cancel, cancelled) = watch::channel(false);
         let sent = shared.runtime.spawn(async move {
-            let inputs = self.shared.inputs.as_ref().expect("encoder");
-            for (index, (ticket, mut payload)) in self.tickets.clone().zip(items).enumerate() {
-                // Never interrupt a multipart write. A withdrawal takes the
-                // same lock, so it cannot overtake the corresponding input.
-                let _writer = tokio::select! {
-                    biased;
-                    Ok(_) = cancelled.wait_for(|&stop| stop) => return Err(withdrawn()),
-                    writer = inputs.writer.lock() => writer,
-                };
-                {
-                    // A cancellation can race the writer acquisition. Check
-                    // again under the lock that schedules withdrawals.
-                    let mut state = lock(&inputs.state);
-                    if *cancelled.borrow() {
-                        return Err(withdrawn());
-                    }
-                    state.entries.get_mut(&ticket).expect("reserved").progress =
-                        Progress::Sent(Instant::now());
-                }
-                let mut frames = envelope(REQ_TYPE_ENCODE_TRACKED, ticket);
-                frames.append(&mut payload);
-                self.shared
-                    .send_input(frames, self.segments.get_mut(index))
-                    .await?;
+            let result = self.write(cancelled).await;
+            if result.is_err() && !self.reservation.segments.is_empty() {
+                // Reclaim unsent tmpfs pages off the socket runtime. Wait for
+                // the refund before wait_sent reports the failure.
+                let _ = tokio::task::spawn_blocking(move || drop(self)).await;
             }
-            Ok(())
+            result
         });
-        Ok(EncodeSubmission {
+        EncodeSubmission {
             shared,
             tickets,
             cancel,
             sent: Some(sent),
-        })
+        }
     }
+
+    async fn write(&mut self, mut cancelled: watch::Receiver<bool>) -> Result<()> {
+        let reservation = &mut self.reservation;
+        let inputs = reservation.shared.inputs.as_ref().expect("encoder");
+        for (index, (ticket, mut payload)) in reservation
+            .tickets
+            .clone()
+            .zip(self.items.drain(..))
+            .enumerate()
+        {
+            // Never interrupt a multipart write. A withdrawal takes the
+            // same lock, so it cannot overtake the corresponding input.
+            let _writer = tokio::select! {
+                biased;
+                Ok(_) = cancelled.wait_for(|&stop| stop) => return Err(withdrawn()),
+                writer = inputs.writer.lock() => writer,
+            };
+            {
+                // A cancellation can race the writer acquisition. Check
+                // again under the lock that schedules withdrawals.
+                let mut state = lock(&inputs.state);
+                if *cancelled.borrow() {
+                    return Err(withdrawn());
+                }
+                state.entries.get_mut(&ticket).expect("reserved").progress =
+                    Progress::Sent(Instant::now());
+            }
+            let mut frames = envelope(REQ_TYPE_ENCODE_TRACKED, ticket);
+            frames.append(&mut payload);
+            if let Err(error) = reservation
+                .shared
+                .send_input(frames, reservation.segments.get_mut(index))
+                .await
+            {
+                if unsent(&error) {
+                    // Let the reservation refund this ticket after removing its file.
+                    if let Some(entry) = lock(&inputs.state).entries.get_mut(&ticket) {
+                        entry.progress = Progress::Reserved;
+                    }
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A closed connection refuses before sending. The ROUTER's only Other
+/// error is an unknown peer, before it queues the first frame.
+fn unsent(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Unavailable(_) | Error::Zmq(zeromq::ZmqError::Other(_))
+    )
 }
 
 fn withdrawn() -> Error {
@@ -463,8 +529,7 @@ impl Shared {
         }
         let result = self.send(0, frames).await;
         if let Err(error) = &result {
-            // ROUTER rejects an unknown destination before starting I/O.
-            if let (Some(pixels), Error::Zmq(zeromq::ZmqError::Other(_))) = (segment, error) {
+            if let Some(pixels) = segment.filter(|_| unsent(error)) {
                 pixels.path.disable_cleanup(false);
             }
             self.close(StreamError::Transport(error.to_string()));
@@ -502,6 +567,33 @@ pub(super) async fn watch_inputs(shared: Arc<Shared>, limit: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_missing_router_peer_returns_the_segment_to_the_client() {
+        let inputs = Inputs::new(EncoderCapacity { items: 1, bytes: 8 });
+        let client = EngineClient {
+            shared: Arc::new(crate::client::tests::shared(Some(inputs))),
+            tasks: Vec::new(),
+        };
+        let mut reservation = client.try_reserve_inputs(&[8]).unwrap();
+        let (name, file) = reservation.create_shm(8).unwrap();
+        let path = std::path::Path::new("/dev/shm").join(name);
+        drop(file);
+        let result = client
+            .shared
+            .send_input(
+                envelope(REQ_TYPE_ENCODE_TRACKED, reservation.tickets.start),
+                reservation.segments.first_mut(),
+            )
+            .await;
+        drop(reservation);
+        assert!(matches!(
+            result,
+            Err(Error::Zmq(zeromq::ZmqError::Other(_)))
+        ));
+        assert!(!path.exists());
+    }
 
     #[tokio::test]
     async fn a_withdrawal_waiting_for_the_writer_cannot_time_out() {
