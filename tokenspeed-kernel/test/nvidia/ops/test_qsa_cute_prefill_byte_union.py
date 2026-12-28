@@ -501,6 +501,55 @@ def test_reader_bytes_and_packed_queries(build_union, query_heads):
         )
 
 
+def test_byte_union_tail_order_and_reader_alignment(build_union):
+    from tokenspeed_kernel.thirdparty.cute_dsl.qsa_sparse import (
+        byte_union_fp8_direct_output_kernel,
+    )
+
+    # Rows 0 and 2 share a partial block. Row 2 extends it past the first
+    # reader's tail. Row 3 sees part of row 4's full block. Row 5 hits a hole.
+    q = torch.randn(6, 16, 256, dtype=torch.bfloat16, device="cuda")
+    slots, words, meta, packed = build_union(
+        i32([[-1, -1], [0, 0], [0, 0], [0, 0], [2, 2], [-1, -1]]),
+        i32([4, 12, 6, 9, 15, 17]),
+        i32([[3, 0]]),
+        i32([0, 6]),
+        q,
+        extend_lens=(6,),
+        page_size=16,
+    )
+    assert meta.tolist() == [[0, 6, 12, 1]]
+    expected = [48, 49, 50, 51, 56, 57, 58, 59, 52, 53, 54, 60]
+    masks = [14, 14, 14, 14, 24, 24, 16, 16, 5, 4, 4, 2]
+    assert slots[0, :128].tolist() == expected + [0] * 116
+    assert words[0, :32].view(torch.uint8).tolist() == masks + [0] * 116
+
+    # Reader words only require int32 alignment even when slot loads use 16 B.
+    storage = torch.empty(words.numel() + 1, dtype=torch.int32, device="cuda")
+    shifted = storage[1:].view_as(words).copy_(words)
+    k, v = (
+        torch.randn(65, 2, 256, device="cuda").to(torch.float8_e4m3fn) for _ in range(2)
+    )
+    actual = byte_union_fp8_direct_output_kernel(
+        packed,
+        k,
+        v,
+        slots,
+        shifted,
+        meta,
+        1 / 16,
+        torch.empty_like(q),
+        enable_pdl=False,
+    )
+    visible = [
+        [slot for slot, mask in zip(expected, masks) if mask & (1 << row)]
+        for row in range(6)
+    ]
+    torch.testing.assert_close(
+        actual.double(), oracle(q, k, v, visible), atol=0.012, rtol=0.02
+    )
+
+
 def test_byte_union_rejects_oversized_selection_before_allocation():
     q = torch.empty((1, 24, 256), device="cuda", dtype=torch.bfloat16)
     kv = torch.empty((16, 2, 256), device=q.device, dtype=torch.float8_e4m3fn)

@@ -51,6 +51,7 @@ from tokenspeed_kernel.thirdparty.cute_dsl._qsa_sparse.common import (
     _head_tile_for_geometry,
     _prefetch_private_kv_payload,
     _ScratchArena,
+    copy_gmem_to_smem_u32,
     copy_gmem_to_smem_u128,
     copy_gmem_to_smem_u128_zfill,
     cpy_dice,
@@ -3313,14 +3314,16 @@ class MixedInputFusedMultiHeadAttentionDecode:
                         cutlass.Int64(selected_slots.layout.stride[0]) // 4
                     )
                     if live_tiles > 0:
+                        # Stage reader masks and slot IDs in the same async copy group.
                         for chunk in cutlass.range_constexpr(
                             cute.ceil_div(reader_word_count, self.threads_per_cta)
                         ):
                             mask_word = tidx + chunk * self.threads_per_cta
                             if mask_word < live_tiles * 32:
-                                reader_words[mask_word] = prefix_shared[
-                                    mask_base + mask_word
-                                ]
+                                copy_gmem_to_smem_u32(
+                                    reader_words.iterator + mask_word,
+                                    prefix_shared.iterator + mask_base + mask_word,
+                                )
                         # Each lane copies four consecutive physical slot IDs.
                         slot_base = (
                             selected_slots.iterator
