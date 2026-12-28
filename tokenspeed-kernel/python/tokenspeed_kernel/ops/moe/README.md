@@ -227,9 +227,11 @@ the call and counts the mapped ids into its load counters afterwards.
 With online EPLB, V4.1 MegaMoE stages logical top-k IDs directly into its
 symmetric buffer. The input staging kernel hashes the local token row to a
 replica and increments its physical slot counter for live recording rows.
-Only the first hidden-dimension tile handles routes. Short sampling windows
-use a device flag, and CUDA graph replay reads the current replica tables
-and row mask at stable addresses.
+When staging activations for fewer than 64 rows, the first hidden-dimension
+tile also handles routing. For 64 or more rows, a dedicated column of CTAs
+handles routing so replica lookups can overlap FP8 quantization. Short
+sampling windows use a device flag, and CUDA graph replay reads the current
+replica tables and row mask at stable addresses.
 
 `block_scaled_topk` takes the layer's `ExpertDispatch` and makes the same
 choice inside its own launch: the tables are constant within a forward, so it
@@ -1358,9 +1360,6 @@ replay, under the whole-batch layouts above, and the prefill graph around
 each stage of a narrowed attention-DP prefill replay, as token counts.
 
 ## DeepSeek V4 MegaMoE direct staging (`deep_gemm.py`)
-
-For 64 or more tokens, activation staging reserves a column of CTAs
-for routing so replica lookups can overlap FP8 quantization.
 
 With a fused shared expert, `moe_prepare_mega_moe_staging_buffers` returns the
 symmetric-buffer views of a launch (`MegaMoEStagingBuffers`): the FP8 codes,
