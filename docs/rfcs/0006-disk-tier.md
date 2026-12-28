@@ -128,14 +128,14 @@ explicitly.
 - **io_uring** uses one thread and registers ordinary Host pool and peer push
   ring regions as fixed buffers in pieces of at most 1 GiB. Pieces backed by
   explicit Linux HugeTLB mappings (`VmFlags: ht`, 2 MiB or 1 GiB pages) bypass
-  `IORING_REGISTER_BUFFERS` and use unregistered `O_DIRECT` directly — avoiding
-  Linux 5.10's quadratic $O(N^2)$ kernel CPU stall across HugeTLB iovecs while
-  keeping zero-bounce I/O and 512× fewer pinned pages per request. When the
-  Host pool is HugeTLB-backed, the peer push staging ring also allocates 2 MiB
-  HugeTLB pages when available (falling back to standard anonymous pages with a
-  warning if the HugeTLB pool is exhausted). Each request stays within one
-  piece. If bulk registration of non-HugeTLB pieces fails with a policy or
-  mapping error (`EFAULT`, `ENOMEM`, `EINVAL`, `E2BIG`, `EPERM`, or
+  `IORING_REGISTER_BUFFERS` and start on the unregistered direct `O_DIRECT`
+  path — avoiding Linux 5.10's quadratic kernel CPU stall across HugeTLB iovecs
+  at startup while retaining the bounce fallback if `O_DIRECT` later returns
+  `EFAULT`. When the Host pool is HugeTLB-backed, the peer push staging ring
+  also allocates 2 MiB HugeTLB pages when available (falling back to standard
+  anonymous pages with a warning if the HugeTLB pool is exhausted). Each
+  request stays within one piece. If bulk registration of non-HugeTLB pieces
+  fails with a policy or mapping error (`EFAULT`, `ENOMEM`, `EINVAL`, `E2BIG`, `EPERM`, or
   `EOPNOTSUPP`), the executor probes
   the first 4 KiB of each piece, routes `EFAULT` pieces through a shared
   `memfd`-backed bounce pool (`queue_depth × max_io_bytes`), probes the bounce

@@ -419,23 +419,22 @@ impl DiskTier {
         // ring with 2 MiB HugeTLB avoids normal-RAM pressure and eliminates
         // `IORING_REGISTER_BUFFERS` / RDMA 4K-page overhead, while falling
         // back cleanly to standard pages if the HugeTLB pool is exhausted.
-        // Classify the Host pool at most once and pass the known flags to
-        // `Executor` so `io_uring` startup does not scan `/proc/self/smaps` a
-        // second time.
+        // Classify the Host pieces once (per 1 GiB piece so a mixed Host range
+        // keeps ordinary pieces eligible for fixed registration) and pass the
+        // known flags to `Executor` so `io_uring` startup does not scan
+        // `/proc/self/smaps` a second time.
         let (ring, executor) = if ring_bytes > 0 {
-            let host_is_hugetlb = ts_disk::is_hugetlb_range(host.base, host.len);
+            let mut regions = ts_disk::classify_hugetlb_pieces(host.base, host.len);
+            let host_has_hugetlb = regions.iter().any(|&(_, _, is_huge)| is_huge);
             let ring = Arc::new(
-                if host_is_hugetlb {
+                if host_has_hugetlb {
                     Memory::map_prefer_hugetlb(ring_bytes)
                 } else {
                     Memory::map(ring_bytes)
                 }
                 .map_err(|error| DiskError::Settings(format!("the push staging ring: {error}")))?,
             );
-            let regions = [
-                (host.base, host.len, host_is_hugetlb),
-                (ring.address(), ring.size(), ring.is_hugetlb()),
-            ];
+            regions.push((ring.address(), ring.size(), ring.is_hugetlb()));
             let executor = Arc::new(Executor::start_with_hugetlb_flags(
                 file,
                 &regions,
@@ -1734,11 +1733,13 @@ mod tests {
         let (mut ordinary_tier, _ordinary_file, _ordinary_host) = sharded_tier(ALIGNMENT);
         let (_, _, ordinary_ring, _, _) = ordinary_tier.push_source().unwrap();
         assert!(!ordinary_ring.is_hugetlb());
-        ordinary_tier.close(Duration::from_secs(5));
+        ordinary_tier.close(Duration::from_secs(5)).unwrap();
 
-        // HugeTLB Host pool selects a 2 MiB HugeTLB staging ring whose
-        // underlying mapping (2 MiB) is larger than its logical size
-        // (`2 * ALIGNMENT`) and uses unregistered O_DIRECT on io_uring.
+        // HugeTLB Host pool selects a 2 MiB HugeTLB staging ring when a second
+        // 2 MiB page is available (with underlying 2 MiB mapping larger than
+        // logical size `2 * ALIGNMENT` and unregistered O_DIRECT on io_uring),
+        // or cleanly falls back to standard pages if the Host mapping exhausted
+        // the pool.
         let mut huge_host = match Memory::map_hugetlb(2 * ALIGNMENT) {
             Ok(mem) => mem,
             Err(error) => {
@@ -1752,6 +1753,9 @@ mod tests {
             .collect();
         huge_host.write_at(0, &pattern);
         let huge_host = Arc::new(huge_host);
+        // Probe whether another 2 MiB HugeTLB page is free while `huge_host`
+        // holds its page; drop immediately so `DiskTier::start` can claim it.
+        let second_hugepage_available = Memory::map_hugetlb(ALIGNMENT).is_ok();
 
         static NEXT_HUGE_FILE: AtomicUsize = AtomicUsize::new(0);
         let test_dir = std::env::var_os("TS_DISK_TEST_DIR")
@@ -1799,12 +1803,20 @@ mod tests {
         .unwrap();
 
         let (executor, _, ring, _, _) = tier.push_source().unwrap();
-        assert!(ring.is_hugetlb());
         assert_eq!(ring.size(), 2 * ALIGNMENT);
-        assert_eq!(
-            executor.stats().uring_registration_mode,
-            RegistrationMode::Unregistered
-        );
+        if second_hugepage_available {
+            assert!(ring.is_hugetlb());
+            assert_eq!(
+                executor.stats().uring_registration_mode,
+                RegistrationMode::Unregistered
+            );
+        } else {
+            assert!(!ring.is_hugetlb());
+            assert!(matches!(
+                executor.stats().uring_registration_mode,
+                RegistrationMode::Fixed | RegistrationMode::Unregistered
+            ));
+        }
 
         // Write from the HugeTLB Host pool to disk, then read into the HugeTLB
         // staging ring and verify byte-for-byte.
@@ -1848,6 +1860,6 @@ mod tests {
         ring.read_at(0, &mut got);
         assert_eq!(got, pattern);
         assert_eq!(executor.stats().actual_bounce_io_bytes_total, 0);
-        tier.close(Duration::from_secs(5));
+        tier.close(Duration::from_secs(5)).unwrap();
     }
 }
