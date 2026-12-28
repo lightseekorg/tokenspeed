@@ -407,7 +407,7 @@ fn validate_draft_bootstrap(payload: &[u8], candidates: usize) -> Result<(), Wir
     if payload.first() != Some(&PROBABILITIES)
         || candidates <= 1
         || payload.len() <= 1
-        || (payload.len() - 1) % (4 * (candidates - 1)) != 0
+        || !(payload.len() - 1).is_multiple_of(4 * (candidates - 1))
     {
         return Err(error(
             "draft probabilities do not match the speculative candidates",
@@ -552,8 +552,10 @@ impl StatusMessage {
                 }
                 Some(
                     frame
-                        .chunks_exact(4)
-                        .map(|chunk| i32::from_le_bytes(chunk.try_into().expect("4 bytes")))
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|chunk| i32::from_le_bytes(*chunk))
                         .collect(),
                 )
             }

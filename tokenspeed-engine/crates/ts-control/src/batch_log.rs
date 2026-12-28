@@ -138,7 +138,10 @@ impl BatchLogger {
         let bs = batch.request_ids.len();
         if num_extends > 0 {
             self.log_extend(batch, &stats());
-        } else if self.step % self.config.decode_log_interval.max(1) == 0 {
+        } else if self
+            .step
+            .is_multiple_of(self.config.decode_log_interval.max(1))
+        {
             self.log_decode(batch, bs, &stats(), context_length, group_pages);
         }
     }

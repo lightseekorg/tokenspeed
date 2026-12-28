@@ -41,6 +41,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use omq_tokio::{Message, Options, Socket, SocketType};
 use tokio::{
     runtime::Runtime,
     sync::{OwnedSemaphorePermit, Semaphore},
@@ -56,10 +57,6 @@ use ts_wire::{
     BatchTokenIDOutSlim, ControlOutput, ControlRequest, EngineCoreReadyResponse, EngineOutput,
     EngineRequest, HandshakeInitMessage, ReadyMessage,
 };
-use zeromq::{
-    util::PeerIdentity, DealerSocket, PushSocket, Socket, SocketOptions, SocketRecv, SocketSend,
-    ZmqMessage,
-};
 
 use crate::{
     calls::{self, FLUSH_RETRY_INTERVAL},
@@ -73,7 +70,7 @@ use crate::{
 pub enum TransportError {
     /// A socket operation failed.
     #[error("zmq: {0}")]
-    Zmq(#[from] zeromq::ZmqError),
+    Zmq(#[from] omq_tokio::Error),
     /// A handshake message did not decode.
     #[error("wire: {0}")]
     Wire(#[from] ts_wire::Error),
@@ -83,19 +80,32 @@ pub enum TransportError {
     /// The frontend's INIT named no input or output address.
     #[error("INIT carried no input or output address")]
     NoAddresses,
+    /// The frontend accepted no connection at an address its INIT named
+    /// within the init timeout.
+    #[error("no connection to the frontend at {address} within {timeout:?}")]
+    ConnectTimeout {
+        /// The address the INIT named.
+        address: String,
+        /// How long the engine waited.
+        timeout: Duration,
+    },
     /// The I/O runtime could not start.
     #[error("starting the transport runtime: {0}")]
     Runtime(#[from] std::io::Error),
 }
 
-fn options(identity: [u8; 2]) -> SocketOptions {
-    let mut options = SocketOptions::default();
-    options.peer_identity(PeerIdentity::try_from(identity.to_vec()).expect("two bytes"));
-    options
-}
+/// How long the dropped handshake socket keeps trying to deliver READY.
+const HANDSHAKE_LINGER: Duration = Duration::from_secs(5);
 
-fn message(frames: Vec<Bytes>) -> ZmqMessage {
-    ZmqMessage::try_from(frames).expect("a message has frames")
+/// Options for a socket the frontend routes to by `identity`. Messages
+/// carry one aux frame per tensor, so the part count is not capped. The
+/// frontend is trusted: a size limit lets each large body be allocated
+/// once, at its announced size, instead of grown as it arrives.
+fn options(identity: [u8; 2]) -> Options {
+    Options::default()
+        .identity(identity.to_vec())
+        .max_message_parts(None)
+        .max_message_size(usize::MAX)
 }
 
 fn runtime(name: &str) -> Result<Runtime, TransportError> {
@@ -108,15 +118,21 @@ fn runtime(name: &str) -> Result<Runtime, TransportError> {
 
 /// Complete the handshake as engine `engine_index`, registering with
 /// `ready`, and return the connected input and output sockets.
+/// `init_timeout` bounds the wait for INIT, and then the wait for the
+/// connections to the addresses it names.
 async fn dial(
     handshake_address: &str,
     engine_index: u16,
     ready: &EngineCoreReadyResponse,
     init_timeout: Duration,
     capacity: Option<EncoderCapacity>,
-) -> Result<(DealerSocket, PushSocket, bool), TransportError> {
+    input_options: Options,
+) -> Result<(Input, Socket, bool), TransportError> {
     let identity = ts_wire::engine_identity(engine_index);
-    let mut handshake = DealerSocket::with_options(options(identity));
+    let handshake = Socket::new(
+        SocketType::Dealer,
+        options(identity).linger(HANDSHAKE_LINGER),
+    );
     handshake.connect(handshake_address).await?;
     let hello = ReadyMessage {
         status: Some(STATUS_HELLO.to_owned()),
@@ -125,11 +141,13 @@ async fn dial(
         parallel_config_hash: None,
         engine_count: Some(ready.data_parallel_size),
     };
-    handshake.send(message(encode_frames(&hello))).await?;
+    handshake
+        .send(Message::multipart(encode_frames(&hello)))
+        .await?;
     let init = tokio::time::timeout(init_timeout, handshake.recv())
         .await
-        .map_err(|_| TransportError::InitTimeout(init_timeout))??
-        .into_vec();
+        .map_err(|_| TransportError::InitTimeout(init_timeout))??;
+    let init: Vec<Bytes> = init.iter().collect();
     let payload = &init[init.len() - 1..];
     let (addresses, tracked) = if capacity.is_some() {
         let init: EncoderInit = decode_frames(payload)?;
@@ -151,18 +169,30 @@ async fn dial(
             ..hello
         })
     };
-    handshake.send(message(status)).await?;
+    handshake.send(Message::multipart(status)).await?;
     let (Some(input_address), Some(output_address)) =
         (addresses.inputs.first(), addresses.outputs.first())
     else {
         return Err(TransportError::NoAddresses);
     };
 
-    let mut input = DealerSocket::with_options(options(identity));
-    input.connect(input_address).await?;
-    input.send(message(encode_frames(ready))).await?;
-    let mut output = PushSocket::new();
+    // A socket's connect only starts dialing, and only a connection that
+    // completed its handshake reports its end. Wait for both, so a frontend
+    // gone after its INIT fails the registration instead of leaving the
+    // engine serving no one. Register last: the frontend notices a lost
+    // engine by its output connection, so an engine it accepted needs one.
+    let connected_by = Instant::now() + init_timeout;
+    let output = Socket::new(SocketType::Push, Options::default());
     output.connect(output_address).await?;
+    let input = Socket::new(SocketType::Dealer, input_options);
+    input.connect(input_address).await?;
+    connected(&input, input_address, connected_by, init_timeout).await?;
+    let input = Input::new(input);
+    connected(&output, output_address, connected_by, init_timeout).await?;
+    input
+        .socket
+        .send(Message::multipart(encode_frames(ready)))
+        .await?;
     tracing::info!(
         engine_index,
         input_address,
@@ -170,6 +200,98 @@ async fn dial(
         "connected to the frontend"
     );
     Ok((input, output, tracked))
+}
+
+/// Wait until `socket` completed its handshake with the frontend at
+/// `address`, giving up at `deadline`, `timeout` after INIT.
+async fn connected(
+    socket: &Socket,
+    address: &str,
+    deadline: Instant,
+    timeout: Duration,
+) -> Result<(), TransportError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match socket.wait_connected(1, remaining).await {
+        Ok(_) => Ok(()),
+        Err(omq_tokio::Error::Timeout) => Err(TransportError::ConnectTimeout {
+            address: address.to_owned(),
+            timeout,
+        }),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The engine's input socket. A restarted frontend binds new addresses,
+/// so the input ends with the connection to the frontend.
+struct Input {
+    socket: Socket,
+    /// Finishes once the connection to the frontend is gone.
+    frontend_left: tokio::task::JoinHandle<()>,
+    ended: bool,
+}
+
+impl Input {
+    /// Take over `socket`, which is connected to the frontend. Watching
+    /// starts now, before anything else can delay it past a reconnect.
+    fn new(socket: Socket) -> Self {
+        Self {
+            frontend_left: tokio::spawn(frontend_left(socket.clone())),
+            socket,
+            ended: false,
+        }
+    }
+
+    /// The next message's frames; `None` once the connection to the
+    /// frontend ended and what arrived before it is delivered.
+    async fn recv(&mut self) -> Option<Vec<Bytes>> {
+        if !self.ended {
+            tokio::select! {
+                biased;
+                received = self.socket.recv() => {
+                    return match received {
+                        Ok(message) => Some(message.iter().collect()),
+                        Err(error) => {
+                            tracing::warn!(%error, "input socket closed");
+                            None
+                        }
+                    };
+                }
+                _ = &mut self.frontend_left => {
+                    tracing::warn!("the connection to the frontend ended");
+                    self.ended = true;
+                }
+            }
+        }
+        let message = self.socket.try_recv().ok()?;
+        Some(message.iter().collect())
+    }
+}
+
+impl Drop for Input {
+    /// The task holds the socket too, so it must not outlive the input.
+    fn drop(&mut self) {
+        self.frontend_left.abort();
+    }
+}
+
+/// Wait until a connection `socket` has now is gone. The socket keeps a
+/// connection that ended until every message from it is queued.
+async fn frontend_left(socket: Socket) {
+    let mut connected: Option<Vec<u64>> = None;
+    loop {
+        let seen = socket.connections_generation();
+        let Ok(current) = socket.connections().await else {
+            return;
+        };
+        let current: Vec<u64> = current.iter().map(|now| now.connection_id).collect();
+        let connected = connected.get_or_insert_with(|| current.clone());
+        if connected.is_empty() || connected.iter().any(|id| !current.contains(id)) {
+            return;
+        }
+        if socket.connections_changed(seen).await.is_err() {
+            return;
+        }
+    }
 }
 
 /// A message for the output socket.
@@ -198,15 +320,18 @@ type OutgoingSender = tokio::sync::mpsc::UnboundedSender<Outgoing>;
 
 /// Push every message from the returned channel on `output`, as engine
 /// `engine_index`'s.
-fn spawn_output(runtime: &Runtime, mut output: PushSocket, engine_index: u16) -> OutgoingSender {
+fn spawn_output(runtime: &Runtime, output: Socket, engine_index: u16) -> OutgoingSender {
     let (outputs, mut output_rx) = tokio::sync::mpsc::unbounded_channel::<Outgoing>();
     runtime.spawn(async move {
         while let Some(outgoing) = output_rx.recv().await {
             let frames = outgoing.into_frames(engine_index);
-            if let Err(error) = output.send(message(frames)).await {
+            if let Err(error) = output.send(Message::multipart(frames)).await {
                 tracing::warn!(%error, "output send failed");
                 return;
             }
+            // The socket's driver shares this runtime's one worker: let it
+            // write this batch before the next one is encoded.
+            tokio::task::yield_now().await;
         }
     });
     outputs
@@ -248,8 +373,7 @@ struct Retry {
 pub struct EngineTransport {
     engine_index: u16,
     requests: mpsc::Receiver<EngineRequest>,
-    /// The input socket closed: the frontend is gone, and the socket does
-    /// not reconnect.
+    /// The input ended: the frontend is gone.
     closed: bool,
     outputs: OutgoingSender,
     /// By reply tag, who asked for each operation the loop has of that
@@ -261,7 +385,9 @@ pub struct EngineTransport {
 
 impl EngineTransport {
     /// Connect as engine `engine_index` to the frontend's handshake socket
-    /// and register with `ready`.
+    /// and register with `ready`. `init_timeout` bounds the wait for the
+    /// frontend's INIT, and then the wait for the connections to the
+    /// addresses it names.
     pub fn connect(
         handshake_address: &str,
         engine_index: u16,
@@ -275,18 +401,12 @@ impl EngineTransport {
             &ready,
             init_timeout,
             None,
+            options(ts_wire::engine_identity(engine_index)),
         ))?;
 
         let (request_tx, requests) = mpsc::channel();
         runtime.spawn(async move {
-            loop {
-                let frames = match input.recv().await {
-                    Ok(message) => message.into_vec(),
-                    Err(error) => {
-                        tracing::warn!(%error, "input socket closed");
-                        return;
-                    }
-                };
+            while let Some(frames) = input.recv().await {
                 match EngineRequest::from_frames(&frames) {
                     Ok(request) => {
                         if request_tx.send(request).is_err() {
@@ -606,6 +726,10 @@ impl Drop for EngineTransport {
 const INTAKE_UNITS: usize = 1024;
 const INTAKE_UNIT_BYTES: usize = 64 << 10;
 
+/// Messages the input socket reads ahead of the intake. The units do not
+/// count these, and one inline video can be large.
+const INTAKE_READ_AHEAD: u32 = 1;
+
 fn intake_units(frames: &[Bytes]) -> u32 {
     let bytes = frames.iter().map(Bytes::len).sum::<usize>();
     bytes.div_ceil(INTAKE_UNIT_BYTES).clamp(1, INTAKE_UNITS) as u32
@@ -619,13 +743,17 @@ fn intake_units(frames: &[Bytes]) -> u32 {
 pub struct EncodeIntake {
     engine_index: u16,
     messages: mpsc::Receiver<(Vec<Bytes>, OwnedSemaphorePermit)>,
+    /// The input ended and every message from it is taken.
+    ended: bool,
     outputs: OutgoingSender,
     runtime: Option<Runtime>,
 }
 
 impl EncodeIntake {
     /// Connect as engine `engine_index` to the frontend's handshake socket
-    /// and register with `ready`.
+    /// and register with `ready`. `init_timeout` bounds the wait for the
+    /// frontend's INIT, and then the wait for the connections to the
+    /// addresses it names.
     pub fn connect(
         handshake_address: &str,
         engine_index: u16,
@@ -650,20 +778,14 @@ impl EncodeIntake {
             &ready,
             init_timeout,
             capacity,
+            options(ts_wire::engine_identity(engine_index)).recv_hwm(INTAKE_READ_AHEAD),
         ))?;
         let outputs = spawn_output(&runtime, output, engine_index);
         let (incoming, messages) = mpsc::channel();
         let capacity = std::sync::Arc::new(Semaphore::new(INTAKE_UNITS));
         let replies = outputs.clone();
         runtime.spawn(async move {
-            loop {
-                let mut frames = match input.recv().await {
-                    Ok(message) => message.into_vec(),
-                    Err(error) => {
-                        tracing::warn!(%error, "the encode request socket closed");
-                        return;
-                    }
-                };
+            while let Some(mut frames) = input.recv().await {
                 match frames.first().map(|frame| frame.as_ref()) {
                     Some(
                         [kind @ (REQ_TYPE_ENCODE
@@ -719,6 +841,7 @@ impl EncodeIntake {
         Ok(Self {
             engine_index,
             messages,
+            ended: false,
             outputs,
             runtime: Some(runtime),
         })
@@ -726,6 +849,10 @@ impl EncodeIntake {
 }
 
 impl Intake for EncodeIntake {
+    fn ended(&self) -> bool {
+        self.ended
+    }
+
     fn inputs_released(
         &mut self,
         tickets: Vec<u64>,
@@ -741,10 +868,20 @@ impl Intake for EncodeIntake {
 
     fn receive(&mut self, wait: Duration) -> Vec<Vec<Bytes>> {
         let first = if wait.is_zero() {
-            self.messages.try_recv().ok()
+            self.messages.try_recv().map_err(|error| match error {
+                mpsc::TryRecvError::Empty => mpsc::RecvTimeoutError::Timeout,
+                mpsc::TryRecvError::Disconnected => mpsc::RecvTimeoutError::Disconnected,
+            })
         } else {
-            self.messages.recv_timeout(wait).ok()
+            self.messages.recv_timeout(wait)
         };
+        if matches!(first, Err(mpsc::RecvTimeoutError::Disconnected)) && !self.ended {
+            self.ended = true;
+            tracing::error!(
+                engine_index = self.engine_index,
+                "the frontend's input socket closed; the encode server stops"
+            );
+        }
         // Keep the permits until the entire batch has been selected.
         let batch: Vec<_> = first.into_iter().chain(self.messages.try_iter()).collect();
         batch.into_iter().map(|(frames, _)| frames).collect()
@@ -790,6 +927,7 @@ mod tests {
         let mut intake = EncodeIntake {
             engine_index: 0,
             messages,
+            ended: false,
             outputs,
             runtime: None,
         };

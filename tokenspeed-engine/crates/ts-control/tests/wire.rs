@@ -31,7 +31,8 @@ use std::{
 use ts_client::{ClientConfig, ClientListener, EngineClient, LoadBalance, Routing};
 use ts_control::{
     encode::Intake,
-    transport::{EncodeIntake, EngineTransport},
+    event_loop::Frontend,
+    transport::{EncodeIntake, EngineTransport, TransportError},
 };
 use ts_wire::{
     frames::{REQUEST_CONTROL, REQUEST_ENCODE},
@@ -100,15 +101,43 @@ async fn a_scheduler_registers_its_request_types_and_layouts() {
     thread::spawn(move || drop(transport)).join().unwrap();
 }
 
+/// A frontend that goes away does not come back at the same addresses: the
+/// engine stops instead of waiting for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scheduler_stops_once_its_frontend_is_gone() {
+    let listener = listener().await;
+    let handshake = listener.handshake_address().to_owned();
+    let engine = thread::spawn(move || {
+        let mut ready = ready();
+        ready.declare_scheduler();
+        EngineTransport::connect(&handshake, 0, ready, Duration::from_secs(20)).unwrap()
+    });
+    let client = listener.accept().await.unwrap();
+    let mut transport = engine.join().unwrap();
+    drop(client);
+    thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !transport.closed() {
+            assert!(
+                Instant::now() < deadline,
+                "the engine noticed the frontend is gone"
+            );
+            assert!(transport
+                .receive(Some(Duration::from_millis(100)))
+                .is_empty());
+        }
+    })
+    .join()
+    .unwrap();
+}
+
 /// Each rank of an attention-DP group says the group's size in its HELLO,
 /// so a frontend that was not told how many engines dial it awaits them all.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_ranks_hello_says_how_many_engines_dial_with_it() {
-    use zeromq::{Socket, SocketRecv};
-
     let handshake_address = ipc("hello");
-    let mut handshake = zeromq::RouterSocket::new();
-    handshake.bind(&handshake_address).await.unwrap();
+    let handshake = omq_tokio::Socket::new(omq_tokio::SocketType::Router, Default::default());
+    handshake.bind(handshake_address.as_str()).await.unwrap();
     let engine = thread::spawn(move || {
         let mut ready = ready();
         ready.data_parallel_size = 4;
@@ -116,7 +145,7 @@ async fn a_ranks_hello_says_how_many_engines_dial_with_it() {
         // No INIT comes back: the transport gives up once the HELLO is out.
         EngineTransport::connect(&handshake_address, 1, ready, Duration::from_millis(500))
     });
-    let frames = handshake.recv().await.unwrap().into_vec();
+    let frames: Vec<bytes::Bytes> = handshake.recv().await.unwrap().iter().collect();
     let hello: ts_wire::ReadyMessage = ts_wire::decode_frames(&frames[1..]).unwrap();
     assert_eq!(
         hello.status.as_deref(),
@@ -124,6 +153,149 @@ async fn a_ranks_hello_says_how_many_engines_dial_with_it() {
     );
     assert_eq!(hello.engine_count, Some(4));
     assert!(engine.join().unwrap().is_err());
+}
+
+/// Register as engine 0 with a frontend whose INIT names `input` and
+/// `output`, waiting `init_timeout`; the result and how long it took.
+async fn register_after_init(
+    input: &str,
+    output: &str,
+    init_timeout: Duration,
+) -> (Result<(), TransportError>, Duration) {
+    let handshake_address = ipc("init");
+    let handshake = omq_tokio::Socket::new(omq_tokio::SocketType::Router, Default::default());
+    handshake.bind(handshake_address.as_str()).await.unwrap();
+    let engine = thread::spawn(move || {
+        let mut ready = ready();
+        ready.declare_scheduler();
+        let started = Instant::now();
+        // A transport closes its sockets on its own runtime, so one that
+        // connected is dropped here, off the test's.
+        let result = EngineTransport::connect(&handshake_address, 0, ready, init_timeout).map(drop);
+        (result, started.elapsed())
+    });
+    let hello: Vec<bytes::Bytes> = handshake.recv().await.unwrap().iter().collect();
+    let init = ts_wire::HandshakeInitMessage {
+        addresses: ts_wire::handshake::HandshakeAddresses {
+            inputs: vec![input.to_owned()],
+            outputs: vec![output.to_owned()],
+            ..Default::default()
+        },
+        parallel_config: Default::default(),
+    };
+    let mut reply = vec![hello[0].clone()];
+    reply.extend(ts_wire::encode_frames(&init));
+    handshake
+        .send(omq_tokio::Message::multipart(reply))
+        .await
+        .unwrap();
+    engine.join().unwrap()
+}
+
+/// A frontend can go away after its INIT, or name addresses nothing listens
+/// on. The engine then fails to register within its init timeout instead of
+/// serving a frontend that never connects, whether the input or only the
+/// output finds no one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frontend_that_never_connects_after_init_fails_the_registration() {
+    let input = omq_tokio::Socket::new(omq_tokio::SocketType::Router, Default::default());
+    let live_input = ipc("live-input");
+    input.bind(live_input.as_str()).await.unwrap();
+    let (nobody_input, nobody_output) = (ipc("nobody-input"), ipc("nobody-output"));
+    let init_timeout = Duration::from_millis(500);
+    for (input, missing) in [
+        (&nobody_input, &nobody_input),
+        (&live_input, &nobody_output),
+    ] {
+        let (result, elapsed) = register_after_init(input, &nobody_output, init_timeout).await;
+        assert!(
+            matches!(
+                &result,
+                Err(TransportError::ConnectTimeout { address, .. }) if address == missing
+            ),
+            "{result:?}"
+        );
+        assert!(elapsed < init_timeout * 4, "{elapsed:?}");
+    }
+    // The second engine reached the input but never the output, so it must
+    // not have registered: the frontend could not notice losing it.
+    assert!(input.try_recv().is_err(), "registered without an output");
+}
+
+/// The intake holds a bounded backlog, and so does the socket in front of it:
+/// a frontend that keeps sending waits instead of filling the server's memory.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_encode_server_reads_little_ahead_of_its_intake() {
+    // One intake unit each, of the 1024 the intake holds.
+    const MESSAGE_BYTES: usize = 60 << 10;
+    let options = omq_tokio::Options::default()
+        .router_mandatory(true)
+        .send_hwm(1);
+    let input = omq_tokio::Socket::new(omq_tokio::SocketType::Router, options);
+    let output = omq_tokio::Socket::new(omq_tokio::SocketType::Pull, Default::default());
+    let (input_address, output_address) = (ipc("input"), ipc("output"));
+    input.bind(input_address.as_str()).await.unwrap();
+    output.bind(output_address.as_str()).await.unwrap();
+    let handshake_address = ipc("handshake");
+    let handshake = omq_tokio::Socket::new(omq_tokio::SocketType::Router, Default::default());
+    handshake.bind(handshake_address.as_str()).await.unwrap();
+    let engine = thread::spawn(move || {
+        let mut ready = ready();
+        ready.declare_encoder();
+        EncodeIntake::connect(&handshake_address, 0, ready, Duration::from_secs(20)).unwrap()
+    });
+    let hello: Vec<bytes::Bytes> = handshake.recv().await.unwrap().iter().collect();
+    let init = ts_wire::HandshakeInitMessage {
+        addresses: ts_wire::handshake::HandshakeAddresses {
+            inputs: vec![input_address],
+            outputs: vec![output_address],
+            ..Default::default()
+        },
+        parallel_config: Default::default(),
+    };
+    let mut reply = vec![hello[0].clone()];
+    reply.extend(ts_wire::encode_frames(&init));
+    handshake
+        .send(omq_tokio::Message::multipart(reply))
+        .await
+        .unwrap();
+    let registration: Vec<bytes::Bytes> = input.recv().await.unwrap().iter().collect();
+    let intake = engine.join().unwrap();
+
+    let message = omq_tokio::Message::multipart([
+        registration[0].clone(),
+        bytes::Bytes::from_static(&[ts_wire::frames::REQ_TYPE_ENCODE]),
+        bytes::Bytes::from(vec![0; MESSAGE_BYTES]),
+    ]);
+    let mut sent = 0;
+    while sent < 4096 {
+        let send = input.send(message.clone());
+        match tokio::time::timeout(Duration::from_secs(1), send).await {
+            Ok(result) => result.unwrap(),
+            Err(_) => break,
+        }
+        sent += 1;
+    }
+    // The intake closes its sockets on its own runtime, off the test's.
+    thread::spawn(move || drop(intake)).join().unwrap();
+    assert!((1024..1024 + 128).contains(&sent), "sent {sent}");
+}
+
+/// A frontend that is gone ends the intake, once what it sent is taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_encode_intake_ends_with_its_frontend() {
+    let (client, mut intake) = encoder(Duration::from_secs(10)).await;
+    assert!(intake.receive(Duration::from_millis(50)).is_empty());
+    assert!(!intake.ended(), "an idle frontend is not a lost one");
+    drop(client);
+    let ended = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !intake.ended() && Instant::now() < deadline {
+            intake.receive(Duration::from_millis(50));
+        }
+        intake.ended()
+    });
+    assert!(ended.join().unwrap(), "the intake outlived its frontend");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -242,8 +414,7 @@ async fn tracked_inputs_require_support_at_registration() {
     let engine = thread::spawn(move || {
         let mut ready = ready();
         ready.declare_encoder();
-        // The frontend can reject registration and close its sockets
-        // before the encoder finishes connecting its output socket.
+        // The frontend rejects the registration and closes its sockets.
         let _ = EncodeIntake::connect(&handshake, 0, ready, Duration::from_secs(20));
     });
     assert!(matches!(

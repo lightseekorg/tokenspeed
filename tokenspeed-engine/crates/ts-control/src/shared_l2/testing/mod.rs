@@ -30,10 +30,10 @@ use std::{
 };
 
 use bytes::Bytes;
+use omq_tokio::{Message, Options, Socket, SocketType};
 use pyo3::{prelude::*, types::PyDict};
 use ts_scheduler::{SharedL2LookupView, SharedL2Pool, StorageKeyView};
 use ts_wire::{decode_bytes, encode_frames, Value};
-use zeromq::{DealerSocket, Socket, SocketRecv, SocketSend, ZmqMessage};
 
 use crate::shared_l2::{
     load::SignalWords,
@@ -118,17 +118,15 @@ impl ServedOwner {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let mut socket = DealerSocket::new();
-            socket.connect(&self.address).await.unwrap();
-            socket
-                .send(ZmqMessage::try_from(frames).unwrap())
-                .await
-                .unwrap();
+            let socket = Socket::new(SocketType::Dealer, Options::default());
+            socket.connect(self.address.as_str()).await.unwrap();
+            socket.send(Message::multipart(frames)).await.unwrap();
             tokio::time::timeout(Duration::from_secs(10), socket.recv())
                 .await
                 .expect("the owner answers")
                 .unwrap()
-                .into_vec()
+                .iter()
+                .collect()
         })
     }
 

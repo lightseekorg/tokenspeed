@@ -26,10 +26,10 @@
 
 use std::sync::Arc;
 
+use omq_tokio::{Message, Options, Socket, SocketType};
 use parking_lot::Mutex;
 use tokio::runtime::Runtime;
 use ts_wire::{decode_bytes, encode_frames, msgpack::Integer, Value};
-use zeromq::{RouterSocket, Socket, SocketRecv, SocketSend, ZmqMessage};
 
 /// A reply that says `ok` with `fields`.
 pub(crate) fn ok(fields: Vec<(&str, Value)>) -> Value {
@@ -119,8 +119,8 @@ impl TestOwner {
             .unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let received = requests.clone();
-        let (mut socket, address) = runtime.block_on(async {
-            let mut socket = RouterSocket::new();
+        let (socket, address) = runtime.block_on(async {
+            let socket = Socket::new(SocketType::Router, Options::default());
             let endpoint = socket.bind("tcp://127.0.0.1:0").await.unwrap();
             (socket, endpoint.to_string())
         });
@@ -129,7 +129,7 @@ impl TestOwner {
             while let Ok(message) = socket.recv().await {
                 // The identity and the correlation frame go back
                 // unchanged, as from the owner.
-                let mut frames = message.into_vec();
+                let mut frames: Vec<_> = message.iter().collect();
                 let payload = frames.pop().unwrap();
                 let request: Value = decode_bytes(&payload).unwrap();
                 received.lock().push(request.clone());
@@ -143,10 +143,7 @@ impl TestOwner {
                     continue;
                 }
                 for frames in held.drain(..).chain([frames]) {
-                    socket
-                        .send(ZmqMessage::try_from(frames).unwrap())
-                        .await
-                        .unwrap();
+                    socket.send(Message::multipart(frames)).await.unwrap();
                 }
             }
         });
