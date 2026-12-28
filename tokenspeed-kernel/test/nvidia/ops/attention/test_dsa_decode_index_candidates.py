@@ -51,11 +51,15 @@ if (
 from tokenspeed_kernel.ops.attention.dsa import (  # noqa: E402
     DSAIndexCandidatePages,
     cute_dsl,
+    dsa_decode_index_candidates_take_folded_fp8,
     dsa_index_candidates,
     dsa_quantize_index_query_mxfp4,
     gvr_topk,
     plan_dsa_decode_index_candidates,
     plan_dsa_index_candidates,
+)
+from tokenspeed_kernel.ops.attention.dsa._triton.topk import (  # noqa: E402
+    quantize_index_query_weights,
 )
 from tokenspeed_kernel.ops.attention.dsv41.triton import cache_pack  # noqa: E402
 from tokenspeed_kernel.ops.tuning import kernel_warmup  # noqa: E402
@@ -433,3 +437,61 @@ def test_sharded_decode_uses_each_rows_local_length(group, fmt, logits_dtype):
             **candidate_args,
         )
         _check_rows(positions, scores, *ref, causal.tolist())
+
+
+@pytest.mark.parametrize("group", [1, 8])
+@pytest.mark.parametrize("logits_dtype", [torch.float32, torch.bfloat16])
+def test_folded_fp8_queries_select_the_bf16_queries_candidates(group, logits_dtype):
+    """The decode front's E4M3 queries, scales folded into the weights, score
+    what the same BF16 queries do, bit for bit (``_check_rows``: GVR may
+    resolve ties at the k-th score differently, in equal number)."""
+    lengths = [0, 3, TOPK, TOPK + 1, 257 * PAGE + 3, 40001]
+    plane, table, requests, causal, q, weights = _inputs(
+        len(lengths), group, lengths, 8, 0, seed=group + 41
+    )
+    common = {
+        "index_k_format": "fp8_scaled",
+        "page_size": PAGE,
+        "logits_dtype": logits_dtype,
+    }
+    assert dsa_decode_index_candidates_take_folded_fp8(
+        plane,
+        index_heads=HEADS,
+        head_dim=DIM,
+        page_size=PAGE,
+        topk=TOPK,
+        query_group_size=group,
+        logits_dtype=logits_dtype,
+        index_k_format="fp8_scaled",
+    )
+    pages = plan_dsa_index_candidates(
+        q, weights, plane, table, requests, causal,
+        solution="deep_gemm", query_group_size=group, **common,
+    )  # fmt: skip
+    q_fp8, folded = quantize_index_query_weights(
+        q,
+        weights,
+        SOFTMAX_SCALE,
+        weights_out=torch.empty_like(weights, dtype=logits_dtype),
+    )
+
+    def select(query, query_weights, softmax_scale):
+        plan = plan_dsa_decode_index_candidates(
+            query,
+            query_weights,
+            plane,
+            pages,
+            topk=TOPK,
+            solution="trtllm_cutedsl",
+            **common,
+        )
+        return dsa_index_candidates(
+            query, query_weights, plane, table, requests, causal,
+            plan=plan, topk=TOPK, softmax_scale=softmax_scale, initial_tokens=0,
+            local_tokens=0, solution="trtllm_cutedsl", **common,
+        )  # fmt: skip
+
+    want = select(q, weights, SOFTMAX_SCALE)
+    _check_rows(*select(q_fp8, folded, 1.0), *want, causal.tolist())
+    with pytest.raises(ValueError, match="folded"):
+        select(q_fp8, folded, SOFTMAX_SCALE)

@@ -414,7 +414,12 @@ if _paged_mqa is not None:
         name="trtllm_cutedsl_dsa_decode_index_candidates_fp8",
         solution="trtllm_cutedsl",
         capability=_TRTLLM_CUTEDSL_CAPABILITY,
-        signatures=frozenset({format_signature(q=dense_tensor_format(torch.bfloat16))}),
+        # BF16 queries, or the E4M3 ones of the decode front with their scales folded.
+        signatures=frozenset(
+            format_signature(q=dense_tensor_format(dtype))
+            for dtype in (torch.bfloat16, torch.float8_e4m3fn)
+        ),
+        features=frozenset({"folded_query_weights"}),
         traits={
             **_CANDIDATE_TRAITS,
             "index_k_format": frozenset({"fp8_scaled"}),
