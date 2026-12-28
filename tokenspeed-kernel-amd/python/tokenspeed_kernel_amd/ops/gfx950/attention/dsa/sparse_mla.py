@@ -60,7 +60,8 @@ _ONEBLOCK_DECODE_LONG_MANUAL_CONFIG = (8192, 4)
 _ONEBLOCK_DECODE_SHORT_MANUAL_MAX_COLS = 65536
 # Logits crowd a few exponent prefixes, so pass one spreads each bucket over 4 counters.
 _ONEBLOCK_DECODE_HIST_COPIES = 4
-# Prefill keeps the copies in every pass (see _dsa_oneblock_manual_radix_topk_kernel).
+# Plans for rows of many equal keys keep the copies in every pass (see
+# _TopKLaunchPlan.many_equal_keys).
 _ONEBLOCK_PREFILL_HIST_COPIES = 4
 # 24-bit threshold buckets this small rank in LDS during emit, skipping a third pass.
 _ONEBLOCK_DECODE_TIE_CAP = 64
@@ -4087,6 +4088,7 @@ def _dsa_oneblock_manual_radix_topk_kernel(
     COMPACT_FINAL_BLOCK_N: gl.constexpr,
     USE_COMPACT_FINAL: gl.constexpr,
     ALIGNED_ROWS: gl.constexpr,
+    MANY_EQUAL_KEYS: gl.constexpr,
     HIST_COPIES: gl.constexpr = 1,
     TIE_CAP: gl.constexpr = 0,
 ):
@@ -4255,11 +4257,10 @@ def _dsa_oneblock_manual_radix_topk_kernel(
             radix_bits = RADIX2_BITS
             shift = 0
 
-        # Decode's later passes see one bucket's spread-out digits, so only
-        # its pass one needs copies. A prefill row can hold tens of thousands
-        # of equal keys (exactly-zero relu scores), whose digits crowd one
-        # bucket in every pass.
-        pass_copies = HIST_COPIES if pass_index == 0 or not IS_DECODE else 1
+        # Later passes usually see one bucket's spread-out digits, so only
+        # pass one needs copies. A row of many equal keys (exactly-zero relu
+        # scores) crowds one bucket in every pass.
+        pass_copies = HIST_COPIES if pass_index == 0 or MANY_EQUAL_KEYS else 1
         if pass_index != 0:
             if pass_copies == 1:
                 shared_histogram.slice(0, MAX_BUCKETS).store(histogram_zeros)
@@ -4637,7 +4638,7 @@ def _dsa_oneblock_manual_radix_topk_kernel(
     # More keys equal to the threshold than places: their per-key output
     # reservations would serialize on one LDS counter (see _wave_reservations).
     heavy_ties = False
-    if not IS_DECODE:
+    if MANY_EQUAL_KEYS:
         tied = gl.sum(gl.where(bucket_offsets == selected_bucket, counts, 0), axis=0)
         heavy_ties = tied > _HEAVY_TIE_KEYS
     if heavy_ties:
@@ -5197,6 +5198,10 @@ class _TopKLaunchPlan(NamedTuple):
     block_n: int = 0
     load_elems: int = 0
     use_compact_final: bool = False
+    # A one-block plan for prefill rows, which can hold tens of thousands of
+    # equal keys (exactly-zero relu scores): its kernel keeps histogram copies
+    # in every pass and reserves the output places of heavy ties per wave.
+    many_equal_keys: bool = False
 
 
 def _tuned_prefill_topk2048_groups(
@@ -5238,7 +5243,12 @@ def _oneblock_launch_plan(cols: int, *, is_decode: bool) -> _TopKLaunchPlan:
             if cols <= _ONEBLOCK_DECODE_SHORT_MANUAL_MAX_COLS
             else _ONEBLOCK_DECODE_LONG_MANUAL_CONFIG
         )
-        return _TopKLaunchPlan("oneblock", block_n=block_n, load_elems=load_elems)
+        return _TopKLaunchPlan(
+            "oneblock",
+            block_n=block_n,
+            load_elems=load_elems,
+            many_equal_keys=False,
+        )
 
     if cols <= _ONEBLOCK_RADIX_MAX_COLS:
         block_n = _ONEBLOCK_PREFILL_RADIX_BLOCK_N
@@ -5257,15 +5267,19 @@ def _oneblock_launch_plan(cols: int, *, is_decode: bool) -> _TopKLaunchPlan:
         block_n=block_n,
         load_elems=_load_elems(block_n, 16),
         use_compact_final=use_compact_final,
+        many_equal_keys=True,
     )
 
 
 # Row-bounded selection plans for its rows' lengths, not the buffer's width:
 # a KVP owned row holds a small fraction of a wide buffer's columns, so it
-# takes the short-row tiles rather than the wide ones with the compact final pass.
+# takes the short-row tiles rather than the wide ones with the compact final
+# pass. Its rows are decode and verify candidates, a few short rows per launch
+# whose latency the extra histogram copies and tie count would lengthen, so
+# it keeps the plain histogram.
 _ROW_BOUNDED_ONEBLOCK_PLAN = _oneblock_launch_plan(
     _ONEBLOCK_RADIX_MAX_COLS, is_decode=False
-)
+)._replace(many_equal_keys=False)
 # Every prefill plan, one logits width from each of its ranges.
 _ONEBLOCK_PREFILL_PLANS = tuple(
     dict.fromkeys(
@@ -5845,13 +5859,14 @@ def _dsa_oneblock_topk_indices(
         COMPACT_FINAL_BLOCK_N=_ONEBLOCK_COMPACT_FINAL_BLOCK_N,
         USE_COMPACT_FINAL=plan.use_compact_final,
         ALIGNED_ROWS=aligned_rows,
+        MANY_EQUAL_KEYS=plan.many_equal_keys,
         HIST_COPIES=(
             1
             if plan.use_compact_final
             else (
                 _ONEBLOCK_DECODE_HIST_COPIES
                 if is_decode
-                else _ONEBLOCK_PREFILL_HIST_COPIES
+                else _ONEBLOCK_PREFILL_HIST_COPIES if plan.many_equal_keys else 1
             )
         ),
         TIE_CAP=(

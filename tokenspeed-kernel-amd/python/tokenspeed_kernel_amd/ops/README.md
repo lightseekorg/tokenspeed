@@ -2341,7 +2341,10 @@ one-workgroup emit pass of a row with more than 4096 keys at the cutoff
 reserves output places with one atomic per wave and counter
 (`_wave_reservations`, ranks by a wave scan), and the sampled kernel's
 whole-row fallback counts the two zero keys per wave
-(`_count_zero_score_keys`).
+(`_count_zero_score_keys`). The one-workgroup plan says which rows take this
+(`many_equal_keys`): the row-bounded selection of decode and verify
+candidates keeps the plain histogram, since its few short rows per launch
+would wait on the extra copies and the tie count.
 
 The persistent radix kernel for long homogeneous rows takes its group count
 per row and its row-metadata alignment at run time. Startup warmup
