@@ -27,7 +27,11 @@ import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 from tokenspeed_kernel._triton import tl, triton
-from tokenspeed_kernel.op_profile import OpProfile, profile_function
+from tokenspeed_kernel.op_profile import (
+    OpProfile,
+    current_op_metadata,
+    profile_function,
+)
 from tokenspeed_kernel.ops.communication._triton.vocab_projection import VocabProjection
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 
@@ -1460,7 +1464,11 @@ def nvidia_rsag_reduce_scatter(
     num_blocks = nvidia_rsag_reduce_scatter_num_blocks(
         token_list_in_group, state.hidden_dim
     )
-    if state.group is not None and state.world_size > 1:
+    if (
+        state.group is not None
+        and state.world_size > 1
+        and current_op_metadata() is not None
+    ):
         from tokenspeed_kernel.profile_communication import record_communication_route
 
         record_communication_route(
@@ -1511,7 +1519,11 @@ def nvidia_rsag_all_gather(
     assert (hidden_states.shape[0] == local_num_tokens) and (
         hidden_states.shape[-1] <= state.hidden_dim
     ), f"{hidden_states.shape=}|{local_num_tokens=}|{hidden_states.device=} Mismatched shape"
-    if state.group is not None and state.world_size > 1:
+    if (
+        state.group is not None
+        and state.world_size > 1
+        and current_op_metadata() is not None
+    ):
         from tokenspeed_kernel.profile_communication import record_communication_route
 
         record_communication_route(

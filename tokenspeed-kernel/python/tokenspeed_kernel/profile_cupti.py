@@ -1248,11 +1248,13 @@ class CuptiTimelineSession:
         self.nodes = CuptiGraphNodes()
         self._active = False
         self._next_ext_id = 1
+        self._next_step_ext_id = 1 << 32
         self._replays: list[dict[str, Any]] = []
         self._eager_scopes: list[dict[str, Any]] = []
         self._eager_scope_stack: list[int] = []
         self._observer_ext_ids: set[int] = set()
         self._eager_sessions: list[dict[str, Any]] = []
+        self._selected_step_ext_ids: set[int] = set()
         self._pending_eager: list[tuple[ProfileSession, _CuptiEagerObserver]] = []
         self._discarded_eager: list[tuple[tuple[Any, ...], list[torch.Tensor], int]] = (
             []
@@ -1499,6 +1501,7 @@ class CuptiTimelineSession:
         self._eager_scopes.clear()
         self._eager_scope_stack.clear()
         self._observer_ext_ids.clear()
+        self._selected_step_ext_ids.clear()
         self._eager_sessions.clear()
         with self._metadata_lock:
             self._outstanding_replays.clear()
@@ -1506,6 +1509,25 @@ class CuptiTimelineSession:
             self._outstanding_replay_slots = 0
             if clear_pool:
                 self._pinned_pool.clear()
+
+    def set_hardware(self, hardware: HardwareProfile) -> None:
+        """Update the collector's hardware profile after device validation."""
+        self.hardware = hardware
+
+    @contextmanager
+    def selected_step_scope(self) -> Iterator[None]:
+        """Mark all GPU launches inside one selected step for coverage accounting."""
+        if not self._active:
+            yield
+            return
+        ext_id = self._next_step_ext_id
+        self._next_step_ext_id += 1
+        self._selected_step_ext_ids.add(ext_id)
+        self._ext.push_external_id(ext_id)
+        try:
+            yield
+        finally:
+            self._ext.pop_external_id()
 
     @contextmanager
     def observer_scope(self) -> Iterator[None]:
@@ -1798,6 +1820,7 @@ class CuptiTimelineSession:
                 "eager_sessions": list(self._eager_sessions),
                 "eager_scopes": list(self._eager_scopes),
                 "observer_ext_ids": set(self._observer_ext_ids),
+                "selected_step_ext_ids": set(self._selected_step_ext_ids),
             }
             return snapshot
         finally:
@@ -1822,6 +1845,12 @@ class CuptiTimelineSession:
         eager_sessions = snapshot["eager_sessions"]
         eager_scopes = snapshot["eager_scopes"]
         observer_ext_ids = snapshot["observer_ext_ids"]
+        selected_step_ext_ids = snapshot.get("selected_step_ext_ids") or set()
+        selected_ext_ids = (
+            {r["ext_id"] for r in replays}
+            | {sc["ext_id"] for sc in eager_scopes}
+            | selected_step_ext_ids
+        )
         ext_corr: dict[int, int] = raw["external_corrs"]
         clone_map: dict[int, int] = raw["clone_map"]
         dropped_records = int(raw.get("dropped_records", 0))
@@ -2344,7 +2373,11 @@ class CuptiTimelineSession:
                     observer_overhead=True,
                 )
                 ev_cat = "observer_overhead"
-            elif id(ev) not in covered_event_ids and ev_cat == "kernel":
+            elif (
+                id(ev) not in covered_event_ids
+                and ev_cat == "kernel"
+                and ev["ext_id"] in selected_ext_ids
+            ):
                 uncovered_kernels.append(
                     {
                         "name": ev["name"],

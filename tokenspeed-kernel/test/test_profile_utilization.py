@@ -3862,3 +3862,166 @@ def test_cupti_eager_discard_defers_without_stream_sync_and_replay_bounds_seq_le
         assert sess._outstanding_replay_slots == 0
         assert sess._replays[-1]["geometry"]["step_seq_lens"] == [12, 24]
     sess.abort()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+def test_dsa_prefill_metadata_handles_strided_slots_negative_prefix_and_empty():
+    @profile_function(
+        "attention",
+        "dsa_prefill_test",
+        profile=OpProfile("none", metadata_preparer=_prepare_dsa_prefill_metadata),
+    )
+    def _dsa_op(topk_slots, topk_lens, kv_cache):
+        return topk_slots
+
+    session = ProfileSession(run_id="dsa-meta", model_id="m", rank=0, backend="torch")
+    base = torch.tensor(
+        [[7, -1, 5, 9], [3, 4, -1, 8]], dtype=torch.int32, device="cuda"
+    )
+    strided = base[:, :3]
+    assert not strided.is_contiguous()
+    topk_lens = torch.tensor([2, 5], dtype=torch.int32, device="cuda")
+    kv_cache = torch.empty((16, 4), dtype=torch.bfloat16, device="cuda")
+
+    with session.iteration(iter_id=0):
+        _dsa_op(strided, topk_lens, kv_cache)
+        _dsa_op(
+            torch.empty((0, 4), dtype=torch.int32, device="cuda"),
+            torch.empty((0,), dtype=torch.int32, device="cuda"),
+            kv_cache,
+        )
+    report = session.report(costs=CostRegistry())
+    assert report["ops"][0]["tensor_values"]["dsa_kv_summary"] == (3, 3)
+    assert report["ops"][1]["tensor_values"]["dsa_kv_summary"] == (0, 0)
+
+
+def test_external_registry_impl_does_not_inherit_builtin_engine_contract():
+    reg = KernelRegistry()
+    spec = KernelSpec(
+        family="gemm",
+        mode="mm",
+        name="triton_mm_fp8_blockscale",
+        solution="triton",
+        registration_module="external_plugin.custom_gemm",
+    )
+    assert default_engine_contract(spec) is not None
+
+    def _custom_impl(a, b):
+        return a @ b
+
+    _custom_impl.__module__ = "external_plugin.custom_gemm"
+    reg.register(spec, _custom_impl, profile=OpProfile("custom_rule.v1"))
+    wrapped = reg.get_impl("triton_mm_fp8_blockscale")
+    assert wrapped is not None
+    session = ProfileSession(run_id="ext-eng", model_id="m", rank=0, backend="none")
+    with session.iteration(iter_id=0):
+        wrapped(torch.ones((2, 2)), torch.ones((2, 2)))
+    assert len(session.ops) == 1
+    assert session.ops[0].scalar_args.get("selected_engine_contract") is None
+
+
+def test_cost_registry_analyze_preserves_layer_occurrence_and_model_name():
+    from tokenspeed_kernel.numerics.torch.gemm import torch_mm
+
+    class _MatmulMod(torch.nn.Module):
+        def forward(self, a, b):
+            return torch_mm(a, b, None, None, torch.bfloat16)
+
+    target_layer = _MatmulMod()
+    draft_layer = _MatmulMod()
+    session = ProfileSession(run_id="occ", model_id="m", rank=0, backend="none")
+    a = torch.ones((4, 4), dtype=torch.bfloat16)
+    b = torch.ones((4, 4), dtype=torch.bfloat16)
+    with (
+        session.watch_module(
+            target_layer, layer_id=0, name="model.layers.0", model_name="TargetModel"
+        ),
+        session.watch_module(
+            draft_layer, layer_id=0, name="draft.layers.0", model_name="DraftModel"
+        ),
+        session.iteration(iter_id=0),
+    ):
+        target_layer(a, b)
+        draft_layer(a, b)
+    analysis = default_cost_registry(hbm_policy="logical_io_once").analyze(session)
+    assert len(analysis["layers"]) == 2
+    assert [
+        (ly["layer_id"], ly["occurrence"], ly["model_name"])
+        for ly in analysis["layers"]
+    ] == [
+        (0, 0, "TargetModel"),
+        (0, 1, "DraftModel"),
+    ]
+    assert [op["occurrence"] for op in analysis["ops"]] == [0, 1]
+
+
+def test_cupti_uncovered_kernels_excludes_skipped_steps_and_keeps_selected_step_unattributed(
+    tmp_path, monkeypatch
+):
+    ext = _FakeCuptiExt(
+        kernels=[
+            (
+                "warmup_kernel",
+                0,
+                7,
+                1000,
+                2000,
+                101,
+                0,
+                0,
+                1,
+                1,
+                1,
+                128,
+                1,
+                1,
+                32,
+                0,
+                0,
+            ),
+            (
+                "selected_unattributed_kernel",
+                0,
+                7,
+                3000,
+                4000,
+                102,
+                0,
+                0,
+                1,
+                1,
+                1,
+                128,
+                1,
+                1,
+                32,
+                0,
+                0,
+            ),
+        ],
+        external_corrs={102: 1 << 32},
+    )
+    sess, _ = _cupti_session(monkeypatch, "sel-cov", ext=ext)
+    sess.start()
+    with sess.selected_step_scope():
+        pass
+    summary = sess.stop_and_export(trace_path=tmp_path / "trace.json.gz")
+    assert summary["uncovered_kernel_count"] == 1
+    assert summary["uncovered_kernels"][0]["name"] == "selected_unattributed_kernel"
+
+
+def test_profiling_start_shape_capture_registers_exit_handlers_once(monkeypatch):
+    import atexit
+
+    from tokenspeed_kernel import profiling as prof_mod
+
+    registered: list = []
+    monkeypatch.setattr(prof_mod, "_EXIT_HANDLERS_REGISTERED", False)
+    monkeypatch.setattr(atexit, "register", lambda fn: registered.append(fn))
+    prof_mod.start_shape_capture()
+    prof_mod.start_shape_capture()
+    prof_mod.ShapeCapture.get().enabled = False
+    assert registered == [
+        prof_mod._atexit_stop_profiling,
+        prof_mod._atexit_stop_shape_capture,
+    ]

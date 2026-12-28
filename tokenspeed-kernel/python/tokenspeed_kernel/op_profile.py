@@ -815,7 +815,11 @@ def _profile_argument(arguments: dict[str, Any], path: str) -> Any:
 
 
 def wrap_op_for_profiling(
-    fn: Callable, *, spec: KernelSpec, profile: OpProfile
+    fn: Callable,
+    *,
+    spec: KernelSpec,
+    profile: OpProfile,
+    use_builtin_contract: bool = True,
 ) -> Callable:
     """Collect an existing synchronous function without changing its dispatch."""
     target = _unwrap_partial(fn)
@@ -847,7 +851,7 @@ def wrap_op_for_profiling(
         if len(values) == 1 and type(next(iter(values))) in _SCALAR_TYPES
     }
 
-    fallback_contract = default_engine_contract(spec)
+    fallback_contract = default_engine_contract(spec) if use_builtin_contract else None
 
     @wraps(target)
     def wrapped(*args: Any, **kwargs: Any) -> Any:
@@ -1252,12 +1256,9 @@ def _prepare_dsa_prefill_metadata(arguments: dict[str, Any]) -> None:
 
     def _summarize_dsa_kv() -> torch.Tensor:
         with observer_scope():
-            if isinstance(topk_lens, torch.Tensor) and topk_lens.is_cuda:
-                valid_kv = topk_lens.clamp(min=0).sum(dtype=torch.int64)
-            else:
-                valid_kv = (topk_slots >= 0).sum(dtype=torch.int64)
-            slots = topk_slots.view(-1)
+            slots = topk_slots.reshape(-1)
             if slots.numel() == 0:
+                valid_kv = slots.new_zeros((), dtype=torch.int64)
                 unique_rows = valid_kv.new_zeros(())
             else:
                 if num_kv_rows > 0:
@@ -1274,9 +1275,10 @@ def _prepare_dsa_prefill_metadata(arguments: dict[str, Any]) -> None:
                     cols = torch.arange(
                         topk_slots.shape[1], device=slots.device, dtype=topk_lens.dtype
                     )
-                    valid = valid & (cols.unsqueeze(0) < topk_lens.unsqueeze(1)).view(
-                        -1
-                    )
+                    valid = valid & (
+                        cols.unsqueeze(0) < topk_lens.clamp(min=0).unsqueeze(1)
+                    ).reshape(-1)
+                valid_kv = valid.sum(dtype=torch.int64)
                 unique_rows = count_unique_valid_gpu(
                     slots, valid, max_domain=num_kv_rows
                 )
@@ -1758,7 +1760,11 @@ class CostRegistry:
         self, session: ProfileSession, *, engine_context: dict[str, dict] | None = None
     ) -> dict[str, Any]:
         rows: list[dict[str, Any]] = []
-        groups: dict[tuple[int, int | None], list[dict[str, Any]]] = {}
+        groups: dict[tuple[int, int | None, int | None], list[dict[str, Any]]] = {}
+        layer_models = {
+            (ly.iter_id, ly.layer_id, ly.occurrence): ly.model_name
+            for ly in session.layers
+        }
         for op in session.ops:
             rule = self._rules.get(op.cost_rule) if op.cost_rule is not None else None
             cost = reason = engine_proof = None
@@ -1801,15 +1807,16 @@ class CostRegistry:
             row = {
                 "iter_id": op.iter_id,
                 "layer_id": op.layer_id,
+                "occurrence": op.occurrence,
                 "inner_id": op.inner_id,
                 "cost": asdict(cost) if cost is not None else None,
                 "missing_reason": reason,
                 "engine_proof": engine_proof,
             }
             rows.append(row)
-            groups.setdefault((op.iter_id, op.layer_id), []).append(row)
+            groups.setdefault((op.iter_id, op.layer_id, op.occurrence), []).append(row)
         layers = []
-        for (iter_id, layer_id), entries in groups.items():
+        for (iter_id, layer_id, occurrence), entries in groups.items():
             covered = [e["cost"] for e in entries if e["cost"] is not None]
             sums = {
                 f: (
@@ -1828,6 +1835,8 @@ class CostRegistry:
                 {
                     "iter_id": iter_id,
                     "layer_id": layer_id,
+                    "occurrence": occurrence,
+                    "model_name": layer_models.get((iter_id, layer_id, occurrence)),
                     "op_count": len(entries),
                     "covered_op_count": len(covered),
                     "covered_cost": sums,

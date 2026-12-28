@@ -101,7 +101,12 @@ def _apply_profiling(
         )
     )
     if resolved_profile is not None:
-        impl = wrap_op_for_profiling(impl, spec=spec, profile=resolved_profile)
+        impl = wrap_op_for_profiling(
+            impl,
+            spec=spec,
+            profile=resolved_profile,
+            use_builtin_contract=is_builtin,
+        )
     return impl
 
 
@@ -422,7 +427,12 @@ class KernelRegistry:
             else:
                 from tokenspeed_kernel.op_profile import wrap_op_for_profiling
 
-                impl = wrap_op_for_profiling(impl, spec=spec, profile=profile)
+                impl = wrap_op_for_profiling(
+                    impl,
+                    spec=spec,
+                    profile=profile,
+                    use_builtin_contract=_is_builtin_registration(spec, impl),
+                )
         if not spec.registration_module:
             # Direct registrations can also be made by a module body.
             if owner := _module_body_owner(sys._getframe(1)):

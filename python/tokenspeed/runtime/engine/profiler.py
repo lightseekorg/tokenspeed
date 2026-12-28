@@ -585,10 +585,23 @@ class Profiler:
                 self.profiler_output_dir,
                 f"{self.profile_id}-{self.profile_rank_tag}{stage_suffix}.proton",
             )
+            local_proton_error: Exception | None = None
             try:
                 start_profiling(profile_config_from_env(output=proton_output))
             except Exception as exc:
                 logger.exception("Failed to start Proton profiling")
+                local_proton_error = exc
+            any_proton_error = (
+                self._profile_sync(local_error=local_proton_error is not None)
+                if timeline_window_active
+                else (local_proton_error is not None)
+            )
+            if any_proton_error:
+                if local_proton_error is None:
+                    try:
+                        stop_profiling()
+                    except Exception:
+                        logger.exception("Failed to stop Proton profiling on unwind")
                 if timeline_window_active and self._device is not None:
                     try:
                         self._device.abort_utilization_window()
@@ -598,15 +611,33 @@ class Profiler:
                         )
                     self._timeline_window_started = False
                 if self.torch_profiler is not None:
-                    self.torch_profiler.stop()
-                    self.torch_profiler = None
-                    if self._host_spans is not None:
+                    try:
+                        self.torch_profiler.stop()
+                    except Exception:
+                        logger.exception("Failed to stop torch profiler on unwind")
+                    finally:
+                        self.torch_profiler = None
+                if host_spans_started and self._host_spans is not None:
+                    try:
                         self._host_spans.stop()
+                    except Exception:
+                        logger.exception("Failed to stop host spans on unwind")
+                if "CUDA_PROFILER" in activities:
+                    try:
+                        torch.cuda.cudart().cudaProfilerStop()
+                    except Exception:
+                        logger.exception("Failed to stop CUDA profiler on unwind")
                 if "MEM" in activities:
                     torch.cuda.memory._record_memory_history(enabled=None)
+                self.init_profiler()
+                detail = (
+                    f"{local_proton_error}"
+                    if local_proton_error is not None
+                    else "a peer rank failed to start Proton profiling"
+                )
                 return ProfileReqOutput(
                     success=False,
-                    message=f"Failed to start Proton profiling: {exc}",
+                    message=f"Failed to start Proton profiling: {detail}",
                 )
 
         if "VIZTRACER" in activities:

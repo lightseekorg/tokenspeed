@@ -1375,6 +1375,12 @@ def test_start_window_error_does_not_leak_cupti_and_repeatable_torch_annotate(
         def __init__(self, **_kw):
             self.active = False
 
+        def on_capture_begin(self):
+            pass
+
+        def on_capture_complete(self):
+            pass
+
         def start(self):
             nonlocal start_calls
             start_calls += 1
@@ -1389,6 +1395,17 @@ def test_start_window_error_does_not_leak_cupti_and_repeatable_torch_annotate(
         def stop_and_export(self, **_kw):
             self.active = False
             return {"scopes": []}
+
+        def replay_scope(self, **_kw):
+            from contextlib import nullcontext
+
+            return nullcontext()
+
+        def make_eager_observer(self, **_kw):
+            return object()
+
+        def register_pending_eager(self, _session, _observer):
+            pass
 
     monkeypatch.setattr(profile_cupti, "CuptiTimelineSession", _FakeCupti)
     cupti_out = tmp_path / "cupti_out"
@@ -2149,3 +2166,256 @@ def test_forward_step_runner_packed_replay_passes_drafter_live_query_tokens(
     assert len(replay_kwargs) == 1
     assert replay_kwargs[0]["packed_query_capacity"] == 8
     assert replay_kwargs[0]["live_query_tokens"] == live_from_drafter
+
+
+def test_profiler_proton_peer_failure_syncs_and_unwinds_all_ranks(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.engine import profiler as profiler_mod
+    from tokenspeed.runtime.engine.profiler import Profiler
+
+    cfg_path = tmp_path / "cupti.json"
+    cfg_path.write_text(json.dumps({"backend": "cupti", "ranks": [0, 1]}))
+    monkeypatch.setenv("TOKENSPEED_TIMELINE_CONFIG", str(cfg_path))
+    monkeypatch.setattr(profiler_mod, "proton_available", lambda: True)
+    monkeypatch.setattr(
+        profiler_mod, "profile_config_from_env", lambda *, output: output
+    )
+
+    events: list[str] = []
+    monkeypatch.setattr(
+        profiler_mod, "start_profiling", lambda _cfg: events.append("proton_start")
+    )
+    monkeypatch.setattr(
+        profiler_mod, "stop_profiling", lambda: events.append("proton_stop")
+    )
+
+    class _PeerDevice:
+        def utilization_backend(self):
+            return "cupti"
+
+        def start_utilization_window(self):
+            events.append("util_start")
+
+        def abort_utilization_window(self):
+            events.append("util_abort")
+
+    prof = Profiler(
+        server_args=SimpleNamespace(enable_eplb=False),
+        device=_PeerDevice(),
+        attn_mapping=SimpleNamespace(has_dp=False, tp_rank=1, dp_rank=0),
+        sync_size=2,
+        sync_group=None,
+        host_spans=None,
+    )
+    sync_calls: list[bool] = []
+    # First sync (utilization window start) succeeds; second sync (Proton start) reports a peer failure.
+    sync_results = iter([False, True])
+    monkeypatch.setattr(
+        prof,
+        "_profile_sync",
+        lambda *, local_error=False: (
+            sync_calls.append(local_error),
+            next(sync_results),
+        )[1],
+    )
+    assert prof.init_profile(
+        output_dir=str(tmp_path / "out"),
+        start_step=None,
+        num_steps=None,
+        activities=["PROTON"],
+        with_stack=False,
+        record_shapes=False,
+        profile_by_stage=False,
+        profile_id="p-peer",
+    ).success
+    res = prof.start_profile()
+    assert res is not None and res.success is False
+    assert "peer rank failed" in res.message
+    assert sync_calls == [False, False]
+    assert events == ["util_start", "proton_start", "proton_stop", "util_abort"]
+    assert prof.profile_in_progress is False
+    assert prof._timeline_window_started is False
+
+
+def test_torch_final_step_defers_metrics_export_to_stop_window(tmp_path):
+    class _Toy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = torch.nn.ModuleList([torch.nn.Identity()])
+
+        def forward(self, x):
+            return self.layers[0](x)
+
+    out_dir = tmp_path / "defer"
+    hardware = _hardware(tmp_path, compute={"bf16_tensor": 1e14}, hbm=1e12)
+    cfg = UtilizationProfileConfig(
+        **_profile_config(
+            out_dir,
+            hardware,
+            run_id="defer",
+            window=(1, 1, 16),
+            policy="logical_io_once",
+            backend="torch",
+        )
+    )
+    model = _Toy()
+    prof = RuntimeUtilizationProfile(
+        cfg, model=model, model_id="toy", rank=0, graph_enabled=False
+    )
+    prof.start_window()
+    step = prof.begin_step(step=1, request_ids=("r0",), pool_indices=(0,))
+    with prof.iteration(step=1, identity=step):
+        _ = model(torch.zeros((2, 4)))
+    # Hooks detached after final selected step, but metrics.json must wait for stop_window().
+    assert prof._eager_stack is None
+    assert not (out_dir / "rank-0.metrics.json").exists()
+    prof.stop_window()
+    assert (out_dir / "rank-0.metrics.json").is_file()
+    prof.close()
+
+
+def test_validated_hardware_propagates_to_cupti_backend_and_custom_eager_backend(
+    tmp_path, monkeypatch
+):
+    from contextlib import nullcontext
+    from dataclasses import replace
+
+    from tokenspeed_kernel.timeline_backend import (
+        register_timeline_backend,
+        unregister_timeline_backend,
+    )
+
+    hw_path = _hardware(tmp_path, compute={"bf16_tensor": 1e14}, hbm=1e12)
+    model = torch.nn.Module()
+    model.layers = torch.nn.ModuleList([torch.nn.Identity()])
+
+    # 1. Custom requires_eager=True factory backend missing EagerTimelineBackend must fail fast.
+    class _IncompleteBackend:
+        def __init__(self, **_kw):
+            pass
+
+    register_timeline_backend(
+        "bad_eager_test",
+        supported_devices=("cuda",),
+        supports_graph=False,
+        requires_eager=True,
+        factory=_IncompleteBackend,
+        replace=True,
+    )
+    try:
+        bad_cfg = UtilizationProfileConfig(
+            **_profile_config(
+                tmp_path / "bad-eager",
+                hw_path,
+                run_id="bad-eager",
+                window=(1, 1, 16),
+                policy="logical_io_once",
+                backend="bad_eager_test",
+            )
+        )
+        with pytest.raises(TypeError, match="EagerTimelineBackend"):
+            RuntimeUtilizationProfile(
+                bad_cfg, model=model, model_id="toy", rank=0, graph_enabled=False
+            )
+    finally:
+        unregister_timeline_backend("bad_eager_test")
+
+    # 2. Conforming requires_eager=True factory backend succeeds, receives validated hardware,
+    #    and binds step to its configured backend name.
+    created: list = []
+
+    class _GoodEagerBackend:
+        def __init__(self, *, hardware, **_kw):
+            self.hardware = hardware
+            self.pending: list = []
+            created.append(self)
+
+        def on_capture_begin(self):
+            pass
+
+        def on_capture_complete(self):
+            pass
+
+        def start(self):
+            pass
+
+        def abort(self):
+            pass
+
+        def stop_and_export(self, **_kw):
+            return {"scopes": []}
+
+        def wait_export(self):
+            return None
+
+        def replay_scope(self, **_kw):
+            return nullcontext()
+
+        def make_eager_observer(self, **_kw):
+            class _Obs:
+                def enter_scope(self, *_a, **_kw):
+                    pass
+
+                def exit_scope(self, *_a, **_kw):
+                    pass
+
+                def discard(self):
+                    pass
+
+            return _Obs()
+
+        def register_pending_eager(self, session, observer):
+            self.pending.append((session, observer))
+
+        def set_hardware(self, hardware):
+            self.hardware = hardware
+
+    register_timeline_backend(
+        "good_eager_test",
+        supported_devices=("cuda",),
+        supports_graph=False,
+        requires_eager=True,
+        factory=_GoodEagerBackend,
+        replace=True,
+    )
+    try:
+        good_cfg = UtilizationProfileConfig(
+            **_profile_config(
+                tmp_path / "good-eager",
+                hw_path,
+                run_id="good-eager",
+                window=(1, 1, 16),
+                policy="logical_io_once",
+                backend="good_eager_test",
+            )
+        )
+        prof = RuntimeUtilizationProfile(
+            good_cfg, model=model, model_id="toy", rank=0, graph_enabled=False
+        )
+        validated = replace(
+            prof.hardware,
+            selection={"status": "validated_test", "device_uuid": "GPU-test"},
+        )
+        monkeypatch.setattr(
+            type(prof.hardware), "validate_cuda_device", lambda self, _dev: validated
+        )
+        prof._validated_hardware_for(0)
+        assert created[0].hardware is validated
+        prof.start_window()
+        step = prof.begin_step(step=1, request_ids=("r0",), pool_indices=(0,))
+        with prof.iteration(step=1, identity=step):
+            with prof.eager(
+                batch_size=1,
+                input_tokens=4,
+                decode_query_width=None,
+                query_sharded=False,
+            ):
+                pass
+        assert step.shared_eager_backend == "good_eager_test"
+        assert len(created[0].pending) == 1
+        prof.close()
+    finally:
+        unregister_timeline_backend("good_eager_test")

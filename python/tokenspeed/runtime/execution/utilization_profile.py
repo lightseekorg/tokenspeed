@@ -44,6 +44,7 @@ from tokenspeed_kernel.profile_utilization import (
     annotate_torch_trace,
 )
 from tokenspeed_kernel.timeline_backend import (
+    EagerTimelineBackend,
     get_timeline_backend,
     list_timeline_backends,
 )
@@ -182,6 +183,14 @@ class RuntimeUtilizationProfile:
                 max_metadata_bytes=config.max_metadata_bytes,
                 metadata_slots=config.metadata_slots,
             )
+            if (
+                not graph_enabled or self._backend_spec.requires_eager
+            ) and not isinstance(self._cupti, EagerTimelineBackend):
+                raise TypeError(
+                    f"Timeline backend {config.backend!r} must implement "
+                    "EagerTimelineBackend (make_eager_observer and register_pending_eager) "
+                    "to observe eager execution"
+                )
             self._nodes = getattr(self._cupti, "nodes", None)
         self._replays: GraphReplayCollector | None = None
         self.current_step: ProfileStep | None = None
@@ -194,6 +203,7 @@ class RuntimeUtilizationProfile:
         self._active_window_suffix: str | None = None
         self.session = self._session("eager")
         self._eager_stack: ExitStack | None = None
+        self._eager_report_pending = False
         self._torch_report: dict | None = None
         self._deferred_finish_error: BaseException | None = None
         self._finished = False
@@ -217,6 +227,9 @@ class RuntimeUtilizationProfile:
             )
 
     def _session(self, suffix: str) -> ProfileSession:
+        has_factory_backend = (
+            self._backend_spec is not None and self._backend_spec.factory is not None
+        )
         return ProfileSession(
             run_id=(
                 self.config.run_id
@@ -227,7 +240,7 @@ class RuntimeUtilizationProfile:
             rank=self.rank,
             backend=(
                 "none"
-                if self.graph_enabled or self.config.backend == "cupti"
+                if self.graph_enabled or has_factory_backend
                 else self.config.backend
             ),
             max_metadata_bytes=self.config.max_metadata_bytes,
@@ -252,6 +265,11 @@ class RuntimeUtilizationProfile:
             )
             self._validated_hardware[key] = cached
             self.hardware = cached
+            if self._cupti is not None:
+                if hasattr(self._cupti, "set_hardware"):
+                    self._cupti.set_hardware(cached)
+                elif hasattr(self._cupti, "hardware"):
+                    self._cupti.hardware = cached
         return cached
 
     def on_capture_begin(self) -> None:
@@ -410,6 +428,7 @@ class RuntimeUtilizationProfile:
         try:
             collector.reset_window()
             self._deferred_finish_error = None
+            self._eager_report_pending = False
             self._finished = False
             self._window_seq += 1
             if window_id is not None:
@@ -649,18 +668,22 @@ class RuntimeUtilizationProfile:
         elif batch_size == 1:
             metadata["query_width"] = input_tokens
         if self._cupti is not None:
+            if torch.cuda.is_available() and torch.cuda.is_initialized():
+                self._validated_hardware_for(torch.cuda.current_device())
             session = self._session(f"eager:{step.serving_step}")
             observer = self._cupti.make_eager_observer(
                 max_metadata_bytes=self.config.max_metadata_bytes
             )
             with ExitStack() as stack:
+                if hasattr(self._cupti, "selected_step_scope"):
+                    stack.enter_context(self._cupti.selected_step_scope())
                 self._watch_modules(stack, session)
                 stack.enter_context(session.observe(observer))
                 with session.iteration(iter_id=step.serving_step, metadata=metadata):
                     yield
             if step.unavailable_reason is None:
                 self._cupti.register_pending_eager(session, observer)
-                step.bind_shared_eager("cupti")
+                step.bind_shared_eager(self.config.backend)
             else:
                 observer.discard()
             return
@@ -676,28 +699,34 @@ class RuntimeUtilizationProfile:
         with ExitStack() as stack:
             self._watch_modules(stack, self.session)
             self._eager_stack = stack.pop_all()
+        self._eager_report_pending = True
 
-    def _finish_eager(self, error: BaseException | None, *, suffix: str | None = None):
+    def _detach_eager_hooks(self, error: BaseException | None) -> bool:
         stack, self._eager_stack = self._eager_stack, None
         if stack is None:
-            return
+            return False
         self._finished = True
-        try:
-            self._close_stack(stack, error)
-        finally:
-            if error is None and (self.session.ops or self.session.layers):
-                with allow_host_sync(
-                    "resolve deferred torch utilization metadata after profiling"
-                ):
-                    self._torch_report = self.session.report(costs=self.costs)
-                metrics_path = (
-                    Path(self.config.output_dir)
-                    / f"rank-{self.rank}.{suffix}.metrics.json"
-                    if suffix
-                    else self.output
-                )
-                with metrics_path.open("x") as stream_out:
-                    json.dump(self._torch_report, stream_out, allow_nan=False)
+        self._close_stack(stack, error)
+        return True
+
+    def _finish_eager(self, error: BaseException | None, *, suffix: str | None = None):
+        detached = self._detach_eager_hooks(error)
+        pending = self._eager_report_pending
+        self._eager_report_pending = False
+        if not detached and not pending:
+            return
+        if error is None and (self.session.ops or self.session.layers):
+            with allow_host_sync(
+                "resolve deferred torch utilization metadata after profiling"
+            ):
+                self._torch_report = self.session.report(costs=self.costs)
+            metrics_path = (
+                Path(self.config.output_dir) / f"rank-{self.rank}.{suffix}.metrics.json"
+                if suffix
+                else self.output
+            )
+            with metrics_path.open("x") as stream_out:
+                json.dump(self._torch_report, stream_out, allow_nan=False)
 
     def annotate_torch_trace_file(
         self, trace_path: str | Path, *, suffix: str | None = None
@@ -769,6 +798,15 @@ class RuntimeUtilizationProfile:
                 or self._cupti is not None
                 or self._finished
             ):
+                if (
+                    identity is not None
+                    and self._cupti is not None
+                    and not self._finished
+                    and hasattr(self._cupti, "selected_step_scope")
+                ):
+                    with self._cupti.selected_step_scope():
+                        yield
+                    return
                 yield
                 return
             if self._eager_stack is None:
@@ -778,10 +816,9 @@ class RuntimeUtilizationProfile:
             if identity.unavailable_reason is None:
                 identity.bind_shared_eager(self.config.backend)
             if self._window.selected >= self.config.num_steps:
-                try:
-                    self._finish_eager(None, suffix=self._active_window_suffix)
-                except OSError as exc:
-                    self._deferred_finish_error = exc
+                # Detach module hooks at the selection boundary and defer
+                # metadata synchronization/report export to stop_window().
+                self._detach_eager_hooks(None)
         except BaseException as error:
             try:
                 self._finish_eager(error)

@@ -69,6 +69,15 @@ class TimelineBackend(Protocol):
     ) -> AbstractContextManager[None]: ...
 
 
+@runtime_checkable
+class EagerTimelineBackend(TimelineBackend, Protocol):
+    """Extended protocol for factory-backed backends observing eager execution."""
+
+    def make_eager_observer(self, *, max_metadata_bytes: int | None = None) -> Any: ...
+
+    def register_pending_eager(self, session: Any, observer: Any) -> None: ...
+
+
 @dataclass(frozen=True)
 class TimelineBackendSpec:
     """Registration descriptor for a timeline backend."""
