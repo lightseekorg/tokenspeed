@@ -386,6 +386,11 @@ by their unscaled row maximum before temperature scaling and adding Philox
 Gumbel noise (`gumbel_sample_from_pools(..., row_max=...)`), avoiding FP32
 mantissa swamping at very low temperatures.
 
+The dense and sparse CUDA softmax kernels use the smallest positive normal
+FP32 value when the temperature is zero or fast math flushes its reciprocal
+to zero. This keeps masked logits at `-inf` during scaling so they receive
+zero probability.
+
 For sparse `K`-candidate DFlash2 lattices on NVIDIA CUDA,
 `sparse_softmax_batch_invariant` (`tokenspeed_kernel.ops.sampling.flashinfer`)
 reproduces the exact slice (`DEFAULT_SLICE_SIZE = 8192`, `V >= 24576`) and tile

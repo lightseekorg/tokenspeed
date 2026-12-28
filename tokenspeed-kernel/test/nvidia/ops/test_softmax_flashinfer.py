@@ -355,21 +355,28 @@ def test_softmax_low_temperature_near_tie_shift_invariance(
         assert torch.equal(got_sparse.view(torch.int32), got_dense.view(torch.int32))
         torch.testing.assert_close(got_sparse, ref, rtol=1e-5, atol=1e-5)
 
-    # Zero-temperature fallback must not turn masked -inf lanes into NaN.
-    zero_temp = torch.tensor([0.0], dtype=torch.float32, device=device)
-    dense_zero = torch.full(
-        (1, vocab), float("-inf"), dtype=torch.float32, device=device
+
+@pytest.mark.parametrize("vocab", [4096, 163840])
+def test_softmax_masked_rows_at_extreme_temperatures(vocab: int, device: str) -> None:
+    """A zero or underflowed inverse temperature must leave masked tokens at zero."""
+    temps = torch.tensor([0.0, 1.0, 1e38], dtype=torch.float32, device=device)
+    ids = torch.tensor([[0, 128, vocab - 1]], dtype=torch.int32, device=device).repeat(
+        3, 1
     )
-    dense_zero.scatter_(1, ids.long(), near_tie)
-    got_dense_zero = softmax_batch_invariant(dense_zero, temperature=zero_temp).gather(
-        1, ids.long()
+    scores = torch.tensor([[1.0, 0.0, -torch.inf]], device=device).repeat(3, 1)
+    dense = torch.full((3, vocab), -torch.inf, device=device)
+    dense.scatter_(1, ids.long(), scores)
+
+    got_dense = softmax_batch_invariant(dense, temperature=temps)
+    got_sparse = sparse_softmax_batch_invariant(
+        ids, scores, vocab_size=vocab, temperature=temps
     )
-    got_sparse_zero = sparse_softmax_batch_invariant(
-        ids, near_tie, vocab_size=vocab, temperature=zero_temp
-    )
-    assert torch.isfinite(got_dense_zero).all()
+    expected = torch.zeros_like(dense)
+    expected[:, [0, 128]] = 0.5
+    expected[1] = torch.softmax(dense[1], dim=-1)
+    torch.testing.assert_close(got_dense, expected, rtol=1e-6, atol=0)
     assert torch.equal(
-        got_sparse_zero.view(torch.int32), got_dense_zero.view(torch.int32)
+        got_sparse.view(torch.int32), got_dense.gather(1, ids.long()).view(torch.int32)
     )
 
 

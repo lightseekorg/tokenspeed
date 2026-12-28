@@ -36,11 +36,11 @@ __device__ __forceinline__ float scaled_diff(float x, float max_val, float inv_t
   return __fmul_rn(__fsub_rn(x, max_val), inv_temp);
 }
 
-// Handle T == 0 once per row by using FLT_MIN instead of 0.0f so masked -inf
-// lanes stay -inf ((-inf) * FLT_MIN == -inf, never NaN) without an inner-loop
-// branch, while ordinary finite differences still scale to exp(0) == 1.0f.
 __device__ __forceinline__ float row_inv_temp(float temperature) {
-  return (temperature == 0.f) ? cuda::std::numeric_limits<float>::min() : 1.f / temperature;
+  // Fast math can flush 1 / T to zero for large finite T. Apply the same
+  // floor as for T == 0 so masked logits and the initial -inf max stay -inf.
+  const float inv_temp = temperature == 0.f ? 0.f : 1.f / temperature;
+  return inv_temp == 0.f ? cuda::std::numeric_limits<float>::min() : inv_temp;
 }
 
 struct ScaledFloat2SoftmaxReduceOp {
