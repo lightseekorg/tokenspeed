@@ -379,8 +379,8 @@ class HardwareProfile:
                         "Derived peak disagrees with source throughput ratio"
                     )
                 continue
-            pub_sparsity = meta.get("published_sparsity", "dense")
-            factor = meta.get("dense_conversion_factor", 1)
+            pub_sparsity = meta.get("published_sparsity")
+            factor = meta.get("dense_conversion_factor")
             if (
                 pub_sparsity not in {"dense", "sparse"}
                 or type(factor) not in (int, float)

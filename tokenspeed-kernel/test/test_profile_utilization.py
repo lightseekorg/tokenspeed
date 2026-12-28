@@ -3785,6 +3785,26 @@ def test_hardware_profile_validates_comm_cuda_and_rejects_unverified_device(
     ):
         HardwareProfile(**{k: v for k, v in hw_base.items() if k != "device"})
 
+    # Omitting explicit published_sparsity / dense_conversion_factor must be rejected
+    # so sparse datasheet numbers cannot silently load as dense peaks.
+    missing_sparsity_meta = {
+        k: v
+        for k, v in hw_base["compute_metadata"]["bf16_tensor"].items()
+        if k not in ("published_sparsity", "dense_conversion_factor")
+    }
+    with pytest.raises(
+        ValueError, match="Published sparsity requires an explicit dense conversion"
+    ):
+        HardwareProfile(
+            **{
+                **hw_base,
+                "compute_flops_per_second": {"bf16_tensor": 1979e12},
+                "compute_metadata": {
+                    "bf16_tensor": {**missing_sparsity_meta, "published_value": 1979}
+                },
+            }
+        )
+
     # Malformed communication_capacities must fail validation on structured profiles.
     with pytest.raises(ValueError, match="Communication capacity"):
         HardwareProfile(**{**hw_base, "communication_capacities": [{"id": "bad"}]})
