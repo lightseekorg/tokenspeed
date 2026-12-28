@@ -786,11 +786,10 @@ class PrefillGraph:
         if entries is not None or self._narrowing is not None:
             return self.num_warmup
         # The warmup count is part of the archive layout. Keep existing
-        # archives readable when neither save nor load specifies a count.
-        single = envs.TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP
-        if prefill_archive is not None and not single.is_set():
-            return self.num_warmup
-        return min(1, self.num_warmup) if single.get() else self.num_warmup
+        # archives readable when the setting is unset or invalid.
+        setting = envs.TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP
+        single = setting.get() if prefill_archive is None else setting.get_or(False)
+        return min(1, self.num_warmup) if single else self.num_warmup
 
     def _capture_all_buckets(
         self,

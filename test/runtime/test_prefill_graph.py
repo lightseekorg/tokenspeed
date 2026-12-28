@@ -2055,6 +2055,9 @@ class TestPrefillRoleGraphsTest:
         key = "TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP"
         monkeypatch.delenv(key, raising=False)
         assert owner.capture_warmups(entries=None, prefill_archive=archive) == 3
+        monkeypatch.setenv(key, "")
+        with pytest.warns(UserWarning, match=f"Invalid value for {key}"):
+            assert owner.capture_warmups(entries=None, prefill_archive=archive) == 3
         monkeypatch.setenv(key, "1")
         assert owner.capture_warmups(entries=None, prefill_archive=archive) == 1
 
