@@ -28,6 +28,8 @@ from tokenspeed_kernel.platform import (
 from tokenspeed_kernel.registry import Priority, error_fn, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
+block_speculative_sampling_sparse_q = error_fn
+chain_speculative_sampling_sparse_q = error_fn
 chain_speculative_sampling_target_only = error_fn
 # Prepare is a side-stream registration helper. On non-NVIDIA the fused
 # kernel doesn't exist, so callers should never reach the renorm path —
@@ -43,13 +45,18 @@ verify_chain_greedy = error_fn
 # upstream #683 fixed the kernel's graph-capture addressing without losing
 # float4 throughput.
 fused_topk_topp_available = False
+sparse_speculative_sampling_available = False
 
 if current_platform().is_nvidia:
     try:
         from tokenspeed_kernel.thirdparty.cuda.sampling_chain import (
+            block_speculative_sampling_sparse_q,
+            chain_speculative_sampling_sparse_q,
             chain_speculative_sampling_target_only,
             verify_chain_greedy,
         )
+
+        sparse_speculative_sampling_available = True
     except ImportError:
         pass
 
@@ -125,10 +132,13 @@ if current_platform().is_nvidia:
 
 
 __all__ = [
+    "block_speculative_sampling_sparse_q",
+    "chain_speculative_sampling_sparse_q",
     "chain_speculative_sampling_target_only",
     "fused_topk_topp_available",
     "fused_topk_topp_prepare",
     "fused_topk_topp_renorm",
     "fused_topk_topp_workspace_size",
+    "sparse_speculative_sampling_available",
     "verify_chain_greedy",
 ]

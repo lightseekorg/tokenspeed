@@ -443,6 +443,136 @@ def test_dflash2_sample_path_validates_step_and_score_shape(device: str) -> None
         dflash2_sample_path(ids, row, *args)
 
 
+def test_dflash2_sample_path_canonical_validation_and_reference(device: str) -> None:
+    """Canonical walk validates geometry/contiguity and matches reference on any platform."""
+    from tokenspeed_kernel.ops.sampling.triton import (
+        canonical_sparse_walk_workspace,
+        dflash2_sample_path_canonical,
+    )
+
+    bs, steps, top_k = 3, 3, 4
+    ids, scores, anchors = _lattice(bs, steps, top_k, device, seed=29)
+    pools = _WalkPools(
+        [0.8, 1.0, 0.6],
+        [TOP_K_DISABLED, 1, TOP_K_DISABLED],
+        [1.0, 1.0, 0.9],
+        device=device,
+    )
+    rows = pools.table_size
+    ws = canonical_sparse_walk_workspace(bs * steps, top_k, device)
+    tokens = torch.full((bs, steps + 1), -5, dtype=torch.int32, device=device)
+    q = torch.full((rows, steps, top_k), -1.0, dtype=torch.float32, device=device)
+    q_ids = torch.full((rows, steps, top_k), -5, dtype=torch.int32, device=device)
+    pos = torch.full((rows, steps + 1), -5, dtype=torch.int32, device=device)
+    slot = torch.full((rows, steps + 1), -5, dtype=torch.int32, device=device)
+
+    # Reject non-contiguous scores, non-contiguous pools, and mismatched table rows.
+    with pytest.raises(ValueError, match="contiguous"):
+        dflash2_sample_path_canonical(
+            ids,
+            scores.transpose(2, 3),
+            anchors,
+            pools.req_pool_indices,
+            pools.temperature,
+            pools.top_k,
+            pools.seed,
+            pools.valid_cache_lengths,
+            None,
+            pools.offset_scale,
+            _WALK_VOCAB,
+            tokens,
+            pools.table_rows,
+            q,
+            q_ids,
+            pos,
+            slot,
+            ws,
+        )
+    strided_top_k = torch.stack([pools.top_k, pools.top_k], dim=1)[:, 0]
+    with pytest.raises(ValueError, match="contiguous"):
+        dflash2_sample_path_canonical(
+            ids,
+            scores,
+            anchors,
+            pools.req_pool_indices,
+            pools.temperature,
+            strided_top_k,
+            pools.seed,
+            pools.valid_cache_lengths,
+            None,
+            pools.offset_scale,
+            _WALK_VOCAB,
+            tokens,
+            pools.table_rows,
+            q,
+            q_ids,
+            pos,
+            slot,
+            ws,
+        )
+    with pytest.raises(ValueError, match="q rows"):
+        dflash2_sample_path_canonical(
+            ids,
+            scores,
+            anchors,
+            pools.req_pool_indices,
+            pools.temperature,
+            pools.top_k,
+            pools.seed,
+            pools.valid_cache_lengths,
+            None,
+            pools.offset_scale,
+            _WALK_VOCAB,
+            tokens,
+            pools.table_rows,
+            torch.empty((rows, steps, top_k + 1), dtype=torch.float32, device=device),
+            q_ids,
+            pos,
+            slot,
+            ws,
+        )
+
+    dflash2_sample_path_canonical(
+        ids,
+        scores,
+        anchors,
+        pools.req_pool_indices,
+        pools.temperature,
+        pools.top_k,
+        pools.seed,
+        pools.valid_cache_lengths,
+        None,
+        pools.offset_scale,
+        _WALK_VOCAB,
+        tokens,
+        pools.table_rows,
+        q,
+        q_ids,
+        pos,
+        slot,
+        ws,
+    )
+    # Greedy request 1 records one-hot q with valid slot markers; sampled requests match torch.softmax.
+    for b in range(bs):
+        tr = int(pools.table_rows[b].item())
+        assert slot[tr].tolist() == [-1, *range(steps)]
+        assert torch.equal(q_ids[tr], ids[b])
+        prev = 0
+        for s in range(steps):
+            lane = int(pos[tr, s + 1].item())
+            assert tokens[b, s + 1].item() == ids[b, s, lane].item()
+            if b == 1:
+                expected_q = torch.nn.functional.one_hot(
+                    torch.tensor(lane, device=device), top_k
+                ).float()
+            else:
+                temp = pools.temperature[pools.req_pool_indices[b]]
+                row = scores[b, s, prev]
+                expected_q = torch.softmax((row - row.max()) / temp, dim=-1)
+            torch.testing.assert_close(q[tr, s], expected_q, rtol=1e-6, atol=1e-6)
+            prev = lane
+
+
 def test_dflash2_sample_path_greedy_rows_match_the_old_walk(device: str) -> None:
     candidate_ids, scores, anchors = _lattice(5, 7, 16, device, seed=3)
     # Greedy by top-k 1, and the top-p-only fallback.

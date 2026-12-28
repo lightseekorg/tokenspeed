@@ -86,9 +86,11 @@ class SamplingBatchInfo:
     # RuntimeStates.future_draft_q, read-only reference: the sparse draft q
     # the DFlash2 walk records per pool slot under --enable-speculative-sampling
     # (and EAGLE-Harness sampled trees, whose verify reads it through
-    # TreeVerifyBatch instead). The triton backend's chain verify reads it by
-    # `req_pool_indices` inside the captured graph and runs the rejection rule
-    # on the rows that have a proposal; None selects the target-only rule.
+    # TreeVerifyBatch instead). Chain verifiers that support sparse q (the
+    # Triton backend and, on NVIDIA CUDA, the FlashInfer / FlashInferFull
+    # backends—plus FlashInfer block verify up to width 32) read it by
+    # `req_pool_indices` inside the captured graph; None selects the
+    # target-only rule (or dense draft_probs when set).
     draft_q: DraftTreeQ | None = None
 
     # First batch row this info covers, relative to the step's full batch.

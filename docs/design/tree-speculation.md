@@ -279,7 +279,11 @@ Its random streams stay disjoint: the residual and bonus draws reuse the plain
 stream's position keys, while the walk's draft noise and the accept coins
 use their own salted offsets. Greedy rows, rows without a q (slot `-1`) and
 routes without an exact filtered distribution (top-p only, mixed batches)
-keep the plain-decoding draw.
+keep the plain-decoding draw. On NVIDIA CUDA, the `flashinfer` (chain and
+`N <= 32` block verification) and `flashinfer_full` (chain) backends also read
+`future_draft_q` in the same chain layout through their tiled sparse verifiers;
+on that path `slot == -1` rejects the step and samples from the full target
+distribution, matching the dense sentinel contract.
 
 The `sonic` backend draws every node row the way its `sample` draws
 (`sonic.tree_targets`): Philox noise keyed by the request's offset and the

@@ -92,12 +92,14 @@ _SHORT_PREFILL_AGING_MODES = ("bypass", "wait-rounds", "none")
 SPECULATIVE_SAMPLING_BACKENDS = frozenset(
     {"flashinfer", "flashinfer_full", "sonic", "triton"}
 )
-# The one backend whose standard token-wise verify reads the DFlash2 candidate
-# selector's sparse draft q (RuntimeStates.future_draft_q). With dense
-# verifiers (flashinfer, flashinfer_full, sonic) or under block verification,
-# DFlash2 records dense whole-vocabulary rows through the shared proposal
-# sampler instead. A base DFLASH draft or a v2 Domino corrector always records
-# dense rows (refused under token-wise triton by DFlash.bind_sampling_backend).
+# The portable Triton backend whose standard token-wise verify reads the
+# DFlash2 candidate selector's sparse draft q (RuntimeStates.future_draft_q).
+# On NVIDIA CUDA, ``flashinfer`` (chain and <=32-token block verification) and
+# ``flashinfer_full`` (chain) also read sparse ``future_draft_q`` rows; other
+# dense verifiers (``sonic``, Triton block verification, or wide >32-token
+# FlashInfer block verification) record dense whole-vocabulary rows instead. A
+# base DFLASH draft or a v2 Domino corrector always records dense rows (refused
+# under token-wise triton by DFlash.bind_sampling_backend).
 DFLASH_SPECULATIVE_SAMPLING_BACKEND = "triton"
 
 # Usable range of --spec-reject-draft-prob-threshold. The sentinel rows are
@@ -2632,15 +2634,17 @@ class ServerArgs:
         the draft-prob chain rule:
         ``greedy`` verifies by exact match and ``triton_full`` by a
         target-sampled exact match, so a dense q never enters either. DFLASH
-        is admitted with either ``triton`` (a DFlash2 draft's sparse q, or
-        under block verification the dense q every DFLASH draft then records)
-        or a draft-prob backend (a dense q); only the loaded checkpoint says
-        which, so the drafter refuses the wrong pairing when it binds the
-        verifier. The prefill role accepts these settings but disables
-        verification state in its runtime configs. The sentinel threshold is
-        validated here once for every layer below: at least 1.0 so no real
-        probability reads as the sentinel, and at most 2**20 so the fp32
-        sentinel ``threshold + 1.0`` stays distinguishable from it.
+        is admitted with either ``triton`` (a DFlash2 draft's sparse q under
+        standard verify, or dense q under Triton block verification) or a
+        draft-prob backend (``flashinfer`` / ``flashinfer_full`` read a DFlash2
+        draft's sparse q on NVIDIA CUDA when supported, and dense q otherwise
+        or for base DFLASH); only the loaded checkpoint says which, so the
+        drafter refuses the wrong pairing when it binds the verifier. The
+        prefill role accepts these settings but disables verification state in
+        its runtime configs. The sentinel threshold is validated here once for
+        every layer below: at least 1.0 so no real probability reads as the
+        sentinel, and at most 2**20 so the fp32 sentinel ``threshold + 1.0``
+        stays distinguishable from it.
         """
         if self.speculative_algorithm is None:
             raise ValueError(
@@ -2661,8 +2665,9 @@ class ServerArgs:
                 raise ValueError(
                     "--enable-speculative-sampling with DFLASH needs "
                     f"--sampling-backend {DFLASH_SPECULATIVE_SAMPLING_BACKEND} "
-                    f"(DFlash2) or one of {sorted(SPECULATIVE_SAMPLING_BACKENDS)} "
-                    f"(base draft); got --sampling-backend {self.sampling_backend}"
+                    f"(DFlash2 sparse q) or one of "
+                    f"{sorted(SPECULATIVE_SAMPLING_BACKENDS)}; "
+                    f"got --sampling-backend {self.sampling_backend}"
                 )
         elif self.sampling_backend not in SPECULATIVE_SAMPLING_BACKENDS:
             if self.sampling_backend == "greedy":

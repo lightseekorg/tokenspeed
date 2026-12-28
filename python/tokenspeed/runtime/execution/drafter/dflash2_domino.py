@@ -140,7 +140,7 @@ class DFlash2Domino(DFlash):
         """
         if (
             sampling_backend.config.enable_speculative_sampling
-            and sampling_backend.reads_sparse_draft_q()
+            and not sampling_backend.reads_dense_draft_q()
         ):
             raise ValueError(
                 "DFlash2Domino records a dense draft q: with --sampling-backend "

@@ -327,7 +327,7 @@ class DFlash(BaseDrafter):
             # it, rather than guessed from the draft's config.
             if (
                 self.spec_algorithm == "DFLASH"
-                and sampling_backend.reads_sparse_draft_q()
+                and not sampling_backend.reads_dense_draft_q()
                 and not self.records_sparse_draft_q
             ):
                 raise ValueError(
@@ -2108,6 +2108,12 @@ class DFlash(BaseDrafter):
             )
         return True
 
+    def _prepare_proposal_sampling(
+        self, accept_lengths: torch.Tensor, *, num_extends: int
+    ) -> None:
+        if self.draft_sampler is not None:
+            self.draft_sampler.prepare_round(accept_lengths, num_extends=num_extends)
+
     @nvtx_range("drafter:dflash", color="purple")
     def run(
         self,
@@ -2119,10 +2125,9 @@ class DFlash(BaseDrafter):
         if self.target_model is None:
             raise RuntimeError("DFLASH drafter is not bound to a target model.")
 
-        if self.draft_sampler is not None:
-            self.draft_sampler.prepare_round(
-                accept_lengths, num_extends=base_ctx.num_extends
-            )
+        self._prepare_proposal_sampling(
+            accept_lengths, num_extends=base_ctx.num_extends
+        )
         if base_ctx.target_capture_sink is self and not self._context_written:
             raise RuntimeError(
                 "DFLASH armed the capture sink, but the target never handed "

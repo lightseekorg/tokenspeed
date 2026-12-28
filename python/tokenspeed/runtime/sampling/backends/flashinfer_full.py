@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.sampling.cuda import (
+    chain_speculative_sampling_sparse_q,
     chain_speculative_sampling_target_only,
 )
 from tokenspeed_kernel.ops.sampling.cuda import (
@@ -475,33 +476,66 @@ class FlashInferFullSamplingBackend(FlashInferSamplingBackend):
         )
 
         raw_draft_probs = sampling_info.draft_probs
+        raw_draft_q = sampling_info.draft_q
         use_draft_prob = raw_draft_probs is not None
+        use_sparse_q = raw_draft_q is not None and not use_draft_prob
+        if raw_draft_probs is not None and raw_draft_q is not None:
+            raise RuntimeError(
+                "verify received both dense draft_probs and sparse draft_q"
+            )
         if use_draft_prob:
             assert raw_draft_probs is not None
             self._validate_draft_probs(raw_draft_probs, num_tokens_per_req)
+        elif use_sparse_q:
+            assert raw_draft_q is not None
+            self._validate_draft_q(raw_draft_q, num_tokens_per_req)
         if raw_logits is not None and num_tokens_per_req > 1:
             # The verifier writes the prefix and bonus; seed the unscored tail.
             predict.copy_(target_probs.argmax(dim=-1).reshape(-1))
-        chain_speculative_sampling_target_only(
-            predicts=predict,
-            accept_index=accept_index,
-            accept_token_num=accept_length,
-            candidates=candidates.to(torch.int32),
-            uniform_samples=coins,
-            uniform_samples_for_final_sampling=coins_for_final_sampling,
-            target_probs=target_probs,
-            draft_probs=raw_draft_probs if use_draft_prob else None,
-            threshold_single=SPECULATIVE_ACCEPT_THRESHOLD_SINGLE,
-            threshold_acc=SPECULATIVE_ACCEPT_THRESHOLD_ACC,
-            deterministic=True,
-            use_draft_prob=use_draft_prob,
-            draft_pool_indices=(
-                self._req_pool_indices_for_kernels(sampling_info.req_pool_indices, bs)
-                if use_draft_prob
-                else None
-            ),
-            reject_draft_prob_threshold=self.config.spec_reject_draft_prob_threshold,
-        )
+        if use_sparse_q:
+            assert raw_draft_q is not None
+            chain_speculative_sampling_sparse_q(
+                predicts=predict,
+                accept_index=accept_index,
+                accept_token_num=accept_length,
+                candidates=candidates.to(torch.int32),
+                uniform_samples=coins,
+                uniform_samples_for_final_sampling=coins_for_final_sampling,
+                target_probs=target_probs,
+                draft_q=raw_draft_q.q,
+                draft_q_ids=raw_draft_q.q_ids,
+                draft_q_slot=raw_draft_q.slot,
+                draft_q_pos=raw_draft_q.pos,
+                deterministic=True,
+                draft_pool_indices=self._req_pool_indices_for_kernels(
+                    sampling_info.req_pool_indices, bs
+                ),
+            )
+        else:
+            chain_speculative_sampling_target_only(
+                predicts=predict,
+                accept_index=accept_index,
+                accept_token_num=accept_length,
+                candidates=candidates.to(torch.int32),
+                uniform_samples=coins,
+                uniform_samples_for_final_sampling=coins_for_final_sampling,
+                target_probs=target_probs,
+                draft_probs=raw_draft_probs if use_draft_prob else None,
+                threshold_single=SPECULATIVE_ACCEPT_THRESHOLD_SINGLE,
+                threshold_acc=SPECULATIVE_ACCEPT_THRESHOLD_ACC,
+                deterministic=True,
+                use_draft_prob=use_draft_prob,
+                draft_pool_indices=(
+                    self._req_pool_indices_for_kernels(
+                        sampling_info.req_pool_indices, bs
+                    )
+                    if use_draft_prob
+                    else None
+                ),
+                reject_draft_prob_threshold=(
+                    self.config.spec_reject_draft_prob_threshold
+                ),
+            )
         if global_server_args_dict["numerics"] in BITWISE_ENVELOPES:
             canonical_greedy_verify(
                 logits=logits,

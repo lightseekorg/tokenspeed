@@ -28,6 +28,8 @@ from tokenspeed_kernel.ops.sampling import argmax as sampling_argmax
 from tokenspeed_kernel.ops.sampling import chain_verify_coins
 from tokenspeed_kernel.ops.sampling.block_verify import block_speculative_sampling
 from tokenspeed_kernel.ops.sampling.cuda import (
+    block_speculative_sampling_sparse_q,
+    chain_speculative_sampling_sparse_q,
     chain_speculative_sampling_target_only,
 )
 from tokenspeed_kernel.ops.sampling.cuda import (
@@ -36,6 +38,9 @@ from tokenspeed_kernel.ops.sampling.cuda import (
 from tokenspeed_kernel.ops.sampling.cuda import (
     fused_topk_topp_prepare,
     fused_topk_topp_renorm,
+)
+from tokenspeed_kernel.ops.sampling.cuda import (
+    sparse_speculative_sampling_available as _SPARSE_SPECULATIVE_SAMPLING_AVAILABLE,
 )
 from tokenspeed_kernel.ops.sampling.flashinfer import (
     softmax,
@@ -95,7 +100,7 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
     from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
-    from tokenspeed.runtime.sampling.tree_verify import TreeVerifyBatch
+    from tokenspeed.runtime.sampling.tree_verify import DraftTreeQ, TreeVerifyBatch
 
 
 # Greedy requests normalize to top_k=1 and ride the pool route, whose
@@ -360,6 +365,27 @@ class FlashInferSamplingBackend(SamplingBackend):
             seed=self._seed_pool,
         )
 
+    _SPARSE_BLOCK_MAX_WIDTH = 32
+
+    def reads_sparse_draft_q(self) -> bool:
+        """CUDA FlashInfer chain and <=32-token block verify read sparse ``DraftTreeQ`` rows."""
+        if self._dspark_sampling or not _SPARSE_SPECULATIVE_SAMPLING_AVAILABLE:
+            return False
+        if (
+            self._block_verify
+            and self.config.max_draft_tokens_per_req > self._SPARSE_BLOCK_MAX_WIDTH
+        ):
+            return False
+        return True
+
+    def reads_dense_draft_q(self) -> bool:
+        """FlashInfer also verifies dense ``RuntimeStates.draft_probs`` chains."""
+        return True
+
+    def uses_canonical_sparse_draft_q(self) -> bool:
+        """Match the dense FlashInfer canonical softmax/Gumbel reduction order."""
+        return self.reads_sparse_draft_q()
+
     def _reset_slot(self, pool_idx: int, sp: SamplingParams) -> None:
         self._temperature_pool[pool_idx].fill_(float(sp.temperature))
         self._top_k_pool[pool_idx].fill_(int(sp.top_k))
@@ -474,6 +500,29 @@ class FlashInferSamplingBackend(SamplingBackend):
             raise RuntimeError(
                 f"draft_probs geometry {tuple(draft_probs.shape[1:])} / N="
                 f"{num_tokens_per_req} does not match expected {expected_geometry}"
+            )
+
+    def _validate_draft_q(
+        self,
+        draft_q: DraftTreeQ,
+        num_tokens_per_req: int,
+    ) -> None:
+        """Validate pool-indexed ``RuntimeStates.future_draft_q`` geometry."""
+        if not self.config.enable_speculative_sampling:
+            raise RuntimeError(
+                "verify received draft_q but the sampling backend was built "
+                "without enable_speculative_sampling"
+            )
+        if (
+            draft_q.q.ndim != 3
+            or draft_q.slot.ndim != 2
+            or num_tokens_per_req > self.config.max_draft_tokens_per_req
+            or draft_q.slot.shape[1] < num_tokens_per_req
+        ):
+            raise RuntimeError(
+                f"draft_q geometry q={tuple(draft_q.q.shape)} / "
+                f"slot={tuple(draft_q.slot.shape)} does not match "
+                f"N={num_tokens_per_req}"
             )
 
     @staticmethod
@@ -947,8 +996,16 @@ class FlashInferSamplingBackend(SamplingBackend):
             # Both chain and block verification read the RuntimeStates proposal
             # pool directly via pool_indices.
             raw_draft_probs = sampling_info.draft_probs
+            raw_draft_q = sampling_info.draft_q
             use_draft_prob = raw_draft_probs is not None
-            if (self._block_verify or synthetic) and not use_draft_prob:
+            use_sparse_q = raw_draft_q is not None and not use_draft_prob
+            if raw_draft_probs is not None and raw_draft_q is not None:
+                raise RuntimeError(
+                    "verify received both dense draft_probs and sparse draft_q"
+                )
+            if (self._block_verify or synthetic) and not (
+                use_draft_prob or use_sparse_q
+            ):
                 raise RuntimeError(
                     "block verification and synthetic acceptance on this backend "
                     "require recorded draft probabilities"
@@ -956,13 +1013,51 @@ class FlashInferSamplingBackend(SamplingBackend):
             if use_draft_prob:
                 assert raw_draft_probs is not None
                 self._validate_draft_probs(raw_draft_probs, n)
+            elif use_sparse_q:
+                assert raw_draft_q is not None
+                self._validate_draft_q(raw_draft_q, n)
             # Synthetic acceptance mirrors vLLM's rejection_sample_method
             # "synthetic": the standard draft-probability chain rule below runs
             # for its cost, then the forced lengths replace its outcome. The
             # block verifier is a different rejection method and is not run.
             if self._block_verify and not synthetic:
-                assert raw_draft_probs is not None
-                block_speculative_sampling(
+                if use_sparse_q:
+                    assert raw_draft_q is not None
+                    block_speculative_sampling_sparse_q(
+                        predicts=predict,
+                        accept_index=accept_index,
+                        accept_token_num=accept_length,
+                        candidates=candidates,
+                        uniform_samples=coins,
+                        uniform_samples_for_final_sampling=final_coins,
+                        target_probs=target_probs,
+                        draft_q=raw_draft_q.q,
+                        draft_q_ids=raw_draft_q.q_ids,
+                        draft_q_slot=raw_draft_q.slot,
+                        draft_q_pos=raw_draft_q.pos,
+                        strict_sums=False,
+                        deterministic=per_request_stream or not dp_sampling,
+                        draft_pool_indices=self._req_pool_indices_for_kernels(
+                            pool_indices, bs
+                        ),
+                    )
+                else:
+                    assert raw_draft_probs is not None
+                    block_speculative_sampling(
+                        predicts=predict,
+                        accept_index=accept_index,
+                        accept_token_num=accept_length,
+                        candidates=candidates,
+                        uniform_samples=coins,
+                        uniform_samples_for_final_sampling=final_coins,
+                        target_probs=target_probs,
+                        draft_probs=raw_draft_probs,
+                        draft_pool_indices=pool_indices,
+                        reject_draft_prob_threshold=self.config.spec_reject_draft_prob_threshold,
+                    )
+            elif use_sparse_q:
+                assert raw_draft_q is not None
+                chain_speculative_sampling_sparse_q(
                     predicts=predict,
                     accept_index=accept_index,
                     accept_token_num=accept_length,
@@ -970,9 +1065,14 @@ class FlashInferSamplingBackend(SamplingBackend):
                     uniform_samples=coins,
                     uniform_samples_for_final_sampling=final_coins,
                     target_probs=target_probs,
-                    draft_probs=raw_draft_probs,
-                    draft_pool_indices=pool_indices,
-                    reject_draft_prob_threshold=self.config.spec_reject_draft_prob_threshold,
+                    draft_q=raw_draft_q.q,
+                    draft_q_ids=raw_draft_q.q_ids,
+                    draft_q_slot=raw_draft_q.slot,
+                    draft_q_pos=raw_draft_q.pos,
+                    deterministic=per_request_stream or not dp_sampling,
+                    draft_pool_indices=self._req_pool_indices_for_kernels(
+                        pool_indices, bs
+                    ),
                 )
             else:
                 chain_speculative_sampling_target_only(
