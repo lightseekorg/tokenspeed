@@ -597,6 +597,76 @@ def _swa_tile(
 
 
 @gluon.jit
+def _swa_tile_front(
+    mb,
+    ops,
+    row,
+    tile,
+    kv_shared,
+    RAW: gl.constexpr,
+    SCORE: gl.constexpr,
+    CACHE: gl.constexpr,
+):
+    """:func:`_swa_tile` in a launch whose front writes the step's SWA rows
+    (kv): the tile's rows load at once. The window runs oldest to newest, so
+    the step's rows are among its last ``R`` positions: only a tile that
+    holds one of those waits for every row's kv flag, then loads them
+    again."""
+    R: gl.constexpr = schedule.rows(mb.plan)
+    length = gl.minimum(gl.maximum(gl.load(ops.swa_lens + row), 0), ops.SWA_W)
+    slot_row = row.to(tl.int64) * ops.SWA_W
+    rows_layout: gl.constexpr = gl.SliceLayout(1, gl.SliceLayout(2, RAW))
+    lanes: gl.constexpr = mailbox.lane_layout(gl.num_warps())
+    slot, valid = _tile_slots(
+        ops.swa_slots,
+        slot_row,
+        tile,
+        length,
+        ops.SWA_W,
+        ops.swa_capacity,
+        TILE,
+        rows_layout,
+    )
+    _, score_valid = _tile_slots(
+        ops.swa_slots,
+        slot_row,
+        tile,
+        length,
+        ops.SWA_W,
+        ops.swa_capacity,
+        TILE,
+        SCORE,
+    )
+    lane_slot, lane_valid = _lane_slots(
+        ops.swa_slots, slot_row, tile, length, ops.SWA_W, ops.swa_capacity
+    )
+    values, scales = _load_swa_rows(
+        ops.swa, slot, valid, ops.swa_page_stride, RAW, CACHE, lane_slot, lane_valid
+    )
+    first = length - R
+    if (tile + 1) * TILE > first:
+        RP: gl.constexpr = triton.next_power_of_2(R)
+        mb.poll_flags("kvf", mb.row_offset(gl.minimum(gl.arange(0, RP, lanes), R - 1)))
+        gl.barrier()
+        fresh = valid & (tile * TILE + gl.arange(0, TILE, rows_layout) >= first)
+        lane_fresh = lane_valid & (tile * TILE + gl.arange(0, TILE, lanes) >= first)
+        new, new_scales = _load_swa_rows(
+            ops.swa,
+            slot,
+            fresh,
+            ops.swa_page_stride,
+            RAW,
+            CACHE,
+            lane_slot,
+            lane_fresh,
+        )
+        values = gl.where(fresh[:, None, None], new, values)
+        scales = gl.where(fresh[:, None], new_scales, scales)
+    kv_shared.store(_dequant_swa_rows(values, scales))
+    return score_valid
+
+
+@gluon.jit
 def _swa_raw(
     ops, row, tile, RAW: gl.constexpr, SCORE: gl.constexpr, CACHE: gl.constexpr
 ):
@@ -1119,12 +1189,12 @@ def _att_one_stage(mb, task, ops, STAGE: gl.constexpr, rows, RATIO: gl.constexpr
         qs = _query(ops, row, HEADS, q_dot, Q_CACHE)
     if ops.GLB_W == 0 or tile < ST:
         if FRONT:
-            RP: gl.constexpr = triton.next_power_of_2(R)
-            mb.poll_flags(
-                "kvf", mb.row_offset(gl.minimum(gl.arange(0, RP, lanes), R - 1))
+            # kv's flags gate only the step's rows (_swa_tile_front).
+            valid = _swa_tile_front(
+                mb, ops, row, tile, kv_shared, swa_raw, score_rows, Q_CACHE
             )
-            gl.barrier()
-        valid = _swa_tile(ops, row, tile, kv_shared, swa_raw, score_rows, Q_CACHE)
+        else:
+            valid = _swa_tile(ops, row, tile, kv_shared, swa_raw, score_rows, Q_CACHE)
     else:
         if SELECT:
             mb.poll_flags("imf", mb.row_offset(row + gl.arange(0, 1, lanes)))
