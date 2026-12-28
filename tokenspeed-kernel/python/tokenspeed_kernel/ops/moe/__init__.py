@@ -35,6 +35,7 @@ from tokenspeed_kernel.registry import KernelRegistry, Priority
 from tokenspeed_kernel.selection import (
     KernelPlan,
     NoKernelFoundError,
+    override_candidates,
     resolve_kernel_override,
     select_kernel,
 )
@@ -1211,18 +1212,22 @@ def _gluon_eligible(
 def sigmoid_bias_topk_takes_logit_partials() -> bool:
     """Whether biased sigmoid top-k may be handed ``RouterLogitPartials``.
 
-    A configured ``moe.sigmoid_bias_topk`` override pins one kernel; only a
-    kernel declaring ``logit_partials`` reads them, so callers then project
-    the logits whole.
+    A configured ``moe.sigmoid_bias_topk`` override, a kernel or a solution
+    name, pins what the selection resolves to; only kernels declaring
+    ``logit_partials`` read them, so callers otherwise project the logits whole.
 
     Returns:
-        False when an override names a kernel without ``logit_partials``.
+        False when the override resolves to no kernel declaring ``logit_partials``.
     """
     name = resolve_kernel_override("moe", "sigmoid_bias_topk", None)
     if name is None:
         return True
-    spec = KernelRegistry.get().get_by_name(name)
-    return spec is not None and "logit_partials" in spec.features
+    return any(
+        "logit_partials" in spec.features
+        for spec in override_candidates(
+            KernelRegistry.get(), "moe", "sigmoid_bias_topk", name
+        )
+    )
 
 
 def _moe_sigmoid_bias_topk(

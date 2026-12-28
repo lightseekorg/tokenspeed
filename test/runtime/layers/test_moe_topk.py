@@ -249,6 +249,9 @@ def test_logit_partials_refuse_routes_that_read_whole_logits(overrides: dict) ->
         (None, True),
         ("triton_minimax_sigmoid_bias_topk", True),
         ("torch_sigmoid_bias_topk", False),
+        # A solution name resolves as the selection resolves it.
+        ("triton", True),
+        ("torch", False),
     ],
 )
 def test_logit_partials_follow_the_effective_topk_kernel(
