@@ -46,15 +46,6 @@ pub(crate) enum CacheWait {
     // A page copy is still unconfirmed. Never acquire pins or touch DMA here.
     LookupOnly = 4,
 }
-impl CacheWait {
-    pub(crate) fn completion(copies_pending: bool) -> Self {
-        if copies_pending {
-            Self::LookupOnly
-        } else {
-            Self::Complete
-        }
-    }
-}
 
 type Point = [i64; 3];
 

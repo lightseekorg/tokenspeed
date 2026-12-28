@@ -294,7 +294,7 @@ fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: 
             w.open(
                 1,
                 if matches!(delivery, Delivery::CopyPending) {
-                    super::super::CacheWait::completion(true)
+                    super::super::CacheWait::LookupOnly
                 } else {
                     super::super::CacheWait::Execute
                 },
