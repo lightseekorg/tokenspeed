@@ -35,7 +35,7 @@ use admission::Inputs;
 pub use admission::{EncodeSubmission, InputError, InputReservation};
 
 use bytes::Bytes;
-use omq_tokio::{Message, MonitorEvent, MonitorRecvError, MonitorStream, Socket};
+use omq_tokio::{Message, Socket};
 use tokio::{
     runtime::Handle,
     sync::{mpsc, oneshot, watch},
@@ -739,7 +739,7 @@ impl ClientListener {
             tokio::spawn(receive_outputs(
                 shared.clone(),
                 connected.output,
-                connected.output_events,
+                connected.output_connections,
             )),
             tokio::spawn(drain_input(connected.input)),
         ];
@@ -1245,12 +1245,15 @@ impl Drop for RequestStream {
 /// the socket queues at most its receive high-water mark per engine.
 const OUTPUTS_AFTER_CLOSE: usize = 1024;
 
-async fn receive_outputs(shared: Arc<Shared>, output: Socket, mut events: MonitorStream) {
+async fn receive_outputs(shared: Arc<Shared>, output: Socket, connections: Vec<u64>) {
+    // One future for the whole loop: a new one per message would ask the
+    // socket again each time and, under load, never get to its answer.
+    let mut engine_closed = std::pin::pin!(engine_closed(output.clone(), connections));
     loop {
         let message = tokio::select! {
             biased;
             // First: engines that keep sending must not hide a lost one.
-            () = engine_closed(&mut events) => {
+            () = &mut engine_closed => {
                 // An engine that shut down sent its notice before closing;
                 // one that was killed closes without it.
                 for _ in 0..OUTPUTS_AFTER_CLOSE * shared.engines.len() {
@@ -1323,22 +1326,24 @@ fn deliver(shared: &Shared, message: &Message) -> bool {
     true
 }
 
-/// Wait until an engine's connection to the output socket closes.
-async fn engine_closed(events: &mut MonitorStream) {
+/// Wait until one of `connections` is gone. The socket keeps a connection
+/// that ended until every message from it is queued.
+async fn engine_closed(output: Socket, connections: Vec<u64>) {
     loop {
-        match events.recv().await {
-            Ok(MonitorEvent::Disconnected { .. }) => return,
-            Ok(_) => {}
-            Err(MonitorRecvError::Lagged(missed)) => {
-                warn!(
-                    missed,
-                    "output socket monitor lagged; an engine leaving may go unnoticed"
-                );
-            }
-            // The socket closed; its receive fails next.
-            Err(_) => std::future::pending().await,
+        let seen = output.connections_generation();
+        let Ok(current) = output.connections().await else {
+            break;
+        };
+        let listed = |id: &u64| current.iter().any(|now| now.connection_id == *id);
+        if !connections.iter().all(listed) {
+            return;
+        }
+        if output.connections_changed(seen).await.is_err() {
+            break;
         }
     }
+    // The socket closed; its receive fails next.
+    std::future::pending().await
 }
 
 /// Engines send nothing on the input socket after registering. Receiving
@@ -1415,7 +1420,6 @@ mod tests {
         use omq_tokio::{Options, SocketType};
 
         let output = Socket::new(SocketType::Pull, Options::default());
-        let events = output.monitor();
         let address = output.bind("tcp://127.0.0.1:0").await.unwrap().to_string();
         let push = || async {
             let push = Socket::new(SocketType::Push, Options::default());
@@ -1442,7 +1446,9 @@ mod tests {
         }
         let shared = Arc::new(shared(None));
         let mut closed = shared.closed_tx.subscribe();
-        let receiver = tokio::spawn(receive_outputs(shared, output, events));
+        let connections = output.connections().await.unwrap();
+        let connections = connections.iter().map(|now| now.connection_id).collect();
+        let receiver = tokio::spawn(receive_outputs(shared, output, connections));
         tokio::time::sleep(Duration::from_millis(200)).await;
         drop(lost);
         let noticed =

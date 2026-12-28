@@ -1106,6 +1106,26 @@ async fn dropping_the_client_ends_streams() {
     );
 }
 
+/// The client learns that an engine is gone from its output connection, so
+/// it accepts no engine without one.
+#[tokio::test]
+async fn an_engine_without_an_output_connection_is_not_accepted() {
+    let handshake_address = ipc_address("handshake");
+    let mut config = config(
+        &handshake_address,
+        2,
+        Routing::Aggregated(LoadBalance::RoundRobin),
+    );
+    config.handshake_timeout = Duration::from_millis(500);
+    let client = tokio::spawn(EngineClient::connect(config));
+    let _complete = start(&handshake_address, 0, 0, 2);
+    let _outputless = common::start_as(&handshake_address, 1, 1, 2, Role::OutputlessScheduler);
+    match client.await.unwrap() {
+        Err(Error::Handshake(reason)) => assert!(reason.contains("output"), "{reason}"),
+        other => panic!("expected a refused handshake, got {:?}", other.err()),
+    }
+}
+
 #[tokio::test]
 async fn handshake_times_out_naming_missing_engines() {
     let handshake_address = ipc_address("handshake");

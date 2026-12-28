@@ -26,7 +26,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use omq_tokio::{Message, MonitorStream, Options, Socket, SocketType};
+use omq_tokio::{Message, Options, Socket, SocketType};
 use tokio::time::{timeout_at, Instant};
 use tracing::{debug, info};
 use ts_wire::{
@@ -56,8 +56,6 @@ pub(crate) struct Bound {
     handshake: Socket,
     input: Socket,
     output: Socket,
-    /// The output socket's connection events, from the bind on.
-    output_events: MonitorStream,
     addresses: HandshakeAddresses,
     expected: BTreeSet<u16>,
 }
@@ -68,16 +66,13 @@ pub(crate) struct Connected {
     pub engines: Vec<EngineInfo>,
     pub input: Socket,
     pub output: Socket,
-    pub output_events: MonitorStream,
+    /// The connections of `output`, one per engine.
+    pub output_connections: Vec<u64>,
 }
 
 /// How long the input socket keeps sending the messages it accepted once the
 /// client is dropped.
 const INPUT_LINGER: Duration = Duration::from_secs(5);
-
-/// Monitor events per engine the output socket holds until the client reads
-/// them: every engine connects during the handshake.
-const OUTPUT_EVENTS_PER_ENGINE: usize = 4;
 
 /// Options for the sockets engines connect to. Engine messages carry one aux
 /// frame per tensor, so the part count is not capped. Engines are trusted:
@@ -111,14 +106,7 @@ pub(crate) async fn bind(config: &ClientConfig) -> Result<Bound> {
         engine_options().router_mandatory(true).linger(INPUT_LINGER),
     );
     let input_address = input.bind(config.input_address.as_str()).await?.to_string();
-    let options = engine_options();
-    let capacity = options
-        .monitor_capacity
-        .max(OUTPUT_EVENTS_PER_ENGINE * expected.len());
-    let output = Socket::new(SocketType::Pull, options.monitor_capacity(capacity));
-    // An engine's output connection closing ends every stream; watch from
-    // before the first one.
-    let output_events = output.monitor();
+    let output = Socket::new(SocketType::Pull, engine_options());
     let output_address = output
         .bind(config.output_address.as_str())
         .await?
@@ -143,7 +131,6 @@ pub(crate) async fn bind(config: &ClientConfig) -> Result<Bound> {
         handshake,
         input,
         output,
-        output_events,
         addresses,
         expected,
     })
@@ -160,7 +147,6 @@ pub(crate) async fn accept(
         handshake,
         input,
         output,
-        output_events,
         addresses,
         expected,
         ..
@@ -233,6 +219,14 @@ pub(crate) async fn accept(
             return Err(Error::Handshake(format!("engine {index} registered twice")));
         }
     }
+    // An engine is lost when its output connection ends, so wait for each.
+    let connected = timeout_at(deadline, output_connections(&output, expected.len()));
+    let output_connections = connected.await.map_err(|_| {
+        Error::Handshake(format!(
+            "not every engine connected its output within {:?}",
+            config.handshake_timeout
+        ))
+    })??;
     info!(engines = registered.len(), "all engines registered");
 
     Ok(Connected {
@@ -243,8 +237,25 @@ pub(crate) async fn accept(
             .collect(),
         input,
         output,
-        output_events,
+        output_connections,
     })
+}
+
+/// The ids of the output socket's connections, once `engines` are up.
+async fn output_connections(output: &Socket, engines: usize) -> Result<Vec<u64>> {
+    loop {
+        let seen = output.connections_generation();
+        let connections = output.connections().await?;
+        let live: Vec<u64> = connections
+            .iter()
+            .filter(|connection| !connection.ended)
+            .map(|connection| connection.connection_id)
+            .collect();
+        if live.len() >= engines {
+            return Ok(live);
+        }
+        output.connections_changed(seen).await?;
+    }
 }
 
 async fn recv_before(

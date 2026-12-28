@@ -181,6 +181,8 @@ pub enum Role {
     GatedScheduler,
     /// Receives controls without sending any replies.
     UnansweredScheduler,
+    /// A scheduler that registers but never connects its output.
+    OutputlessScheduler,
     /// An EPD encode server, which takes encode requests only.
     Encoder,
 }
@@ -271,13 +273,17 @@ async fn run(
         Role::Scheduler
         | Role::SilentScheduler
         | Role::GatedScheduler
-        | Role::UnansweredScheduler => registration.declare_scheduler(),
+        | Role::UnansweredScheduler
+        | Role::OutputlessScheduler => registration.declare_scheduler(),
         Role::Encoder => registration.declare_encoder(),
     }
     input
         .send(single(encode_frames(&registration)))
         .await
         .unwrap();
+    if role == Role::OutputlessScheduler {
+        std::future::pending::<()>().await;
+    }
     // The shutdown notice goes out before the socket closes.
     let output = Socket::new(
         SocketType::Push,

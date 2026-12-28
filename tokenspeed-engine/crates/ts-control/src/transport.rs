@@ -41,9 +41,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use omq_tokio::{
-    Message, MonitorEvent, MonitorRecvError, MonitorStream, Options, Socket, SocketType,
-};
+use omq_tokio::{Message, Options, Socket, SocketType};
 use tokio::{
     runtime::Runtime,
     sync::{OwnedSemaphorePermit, Semaphore},
@@ -186,8 +184,10 @@ async fn dial(
     let connected_by = Instant::now() + init_timeout;
     let output = Socket::new(SocketType::Push, Options::default());
     output.connect(output_address).await?;
-    let input = Input::connect(input_address, input_options).await?;
-    connected(&input.socket, input_address, connected_by, init_timeout).await?;
+    let input = Socket::new(SocketType::Dealer, input_options);
+    input.connect(input_address).await?;
+    connected(&input, input_address, connected_by, init_timeout).await?;
+    let input = Input::new(input);
     connected(&output, output_address, connected_by, init_timeout).await?;
     input
         .socket
@@ -225,21 +225,20 @@ async fn connected(
 /// so the input ends with the connection to the frontend.
 struct Input {
     socket: Socket,
-    events: MonitorStream,
+    /// Finishes once the connection to the frontend is gone.
+    frontend_left: tokio::task::JoinHandle<()>,
     ended: bool,
 }
 
 impl Input {
-    async fn connect(address: &str, options: Options) -> Result<Self, TransportError> {
-        let socket = Socket::new(SocketType::Dealer, options);
-        // Watch from before the connection exists, so its end is not missed.
-        let events = socket.monitor();
-        socket.connect(address).await?;
-        Ok(Self {
+    /// Take over `socket`, which is connected to the frontend. Watching
+    /// starts now, before anything else can delay it past a reconnect.
+    fn new(socket: Socket) -> Self {
+        Self {
+            frontend_left: tokio::spawn(frontend_left(socket.clone())),
             socket,
-            events,
             ended: false,
-        })
+        }
     }
 
     /// The next message's frames; `None` once the connection to the
@@ -257,7 +256,7 @@ impl Input {
                         }
                     };
                 }
-                () = frontend_left(&self.socket, &mut self.events) => {
+                _ = &mut self.frontend_left => {
                     tracing::warn!("the connection to the frontend ended");
                     self.ended = true;
                 }
@@ -268,24 +267,29 @@ impl Input {
     }
 }
 
-/// Wait until the connection to the frontend ends.
-async fn frontend_left(socket: &Socket, events: &mut MonitorStream) {
+impl Drop for Input {
+    /// The task holds the socket too, so it must not outlive the input.
+    fn drop(&mut self) {
+        self.frontend_left.abort();
+    }
+}
+
+/// Wait until a connection `socket` has now is gone. The socket keeps a
+/// connection that ended until every message from it is queued.
+async fn frontend_left(socket: Socket) {
+    let mut connected: Option<Vec<u64>> = None;
     loop {
-        match events.recv().await {
-            Ok(MonitorEvent::Disconnected { .. }) => return,
-            Ok(_) => {}
-            Err(MonitorRecvError::Lagged(_)) => {
-                // The end may be among the missed events: ask the socket.
-                let connected = socket.connections().await.is_ok_and(|connections| {
-                    connections
-                        .iter()
-                        .any(|connection| connection.peer_info.is_some())
-                });
-                if !connected {
-                    return;
-                }
-            }
-            Err(_) => return,
+        let seen = socket.connections_generation();
+        let Ok(current) = socket.connections().await else {
+            return;
+        };
+        let current: Vec<u64> = current.iter().map(|now| now.connection_id).collect();
+        let connected = connected.get_or_insert_with(|| current.clone());
+        if connected.is_empty() || connected.iter().any(|id| !current.contains(id)) {
+            return;
+        }
+        if socket.connections_changed(seen).await.is_err() {
+            return;
         }
     }
 }
