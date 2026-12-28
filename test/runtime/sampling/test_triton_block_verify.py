@@ -127,23 +127,14 @@ def test_greedy_rows_are_one_hot_at_the_lowest_index_argmax(route):
     assert torch.equal(got, expected)
 
 
-def test_chunked_row_sort_is_the_whole_sort(monkeypatch):
-    # Rows sort independently: the chunked ranking is the one sort's, ties included.
-    monkeypatch.setattr(tb, "_SORT_ROWS_PER_CALL", 3)
-    gen = torch.Generator().manual_seed(1)
-    probs = torch.randint(0, 4, (8, VOCAB), generator=gen).float()
-    ranked, ids = tb._sort_rows_descending(probs)
-    want_ranked, want_ids = torch.sort(probs, dim=-1, descending=True, stable=True)
-    assert torch.equal(ranked, want_ranked)
-    assert torch.equal(ids, want_ids)
-
-
 @requires_gpu
 def test_whole_row_routes_capture_past_the_segmented_sort_threshold():
-    # rocPRIM's segmented sort synchronizes with the host from 3000 segments on;
-    # 3072 rows is 192 requests at verify window 16. The vocabulary must exceed
-    # 4096, or torch sorts the rows in place and never reaches that sort.
+    # rocPRIM's segmented sort synchronizes with the host from 3000 segments on,
+    # so one sort over 3072 rows (192 requests at verify window 16) would not
+    # capture; the row passes keep each sort below it. The vocabulary must
+    # exceed 4096, or torch sorts the rows in place and never reaches that sort.
     rows, vocab = 3072, 8192
+    assert tb._TARGET_PROBS_CHUNK_ROWS < 3000 < rows
     logits = torch.randn(rows, vocab, device="cuda")
     temperature = torch.ones(rows, device="cuda")
     top_k = torch.full((rows,), TOP_K_DISABLED, dtype=torch.int32, device="cuda")
@@ -208,28 +199,53 @@ def _assert_passes_build_the_single_pass_law(route, rows, vocab, device):
 
 
 @pytest.mark.parametrize("route", list(ROUTES))
-@pytest.mark.parametrize("rows", [100, 256, 600])
-def test_row_passes_build_the_single_pass_law(route, rows):
+@pytest.mark.parametrize("rows", [3, 5, 12])
+def test_row_passes_build_the_single_pass_law(monkeypatch, route, rows):
     # Rows are independent: under one pass, exactly one, and three passes
     # whose last one is short build the law one pass over all rows builds.
-    assert tb._TARGET_PROBS_CHUNK_ROWS == 256
+    monkeypatch.setattr(tb, "_TARGET_PROBS_CHUNK_ROWS", 5)
     _assert_passes_build_the_single_pass_law(route, rows, VOCAB, "cpu")
 
 
+@pytest.mark.parametrize(
+    "out",
+    [
+        torch.empty(7, VOCAB),
+        torch.empty(6, VOCAB + 1),
+        torch.empty(6, VOCAB, dtype=torch.float64),
+        torch.empty(VOCAB, 6).t(),
+    ],
+    ids=["rows", "vocab", "dtype", "strided"],
+)
+def test_out_must_be_a_contiguous_fp32_buffer_of_the_logits_shape(out):
+    logits, temperature, top_k, top_p = _law_inputs("generic", 6, VOCAB)
+    with pytest.raises(ValueError, match="out must be contiguous fp32"):
+        tb.block_target_probs(
+            logits,
+            temperature,
+            top_k,
+            top_p,
+            sample_route=ROUTES["generic"],
+            top_k_pad=32,
+            out=out,
+        )
+
+
 @requires_gpu
-@pytest.mark.parametrize("route", ["top_k_top_p", "generic"])
+@pytest.mark.parametrize("route", ["no_filter", "top_k_top_p", "generic"])
 def test_device_row_passes_build_the_single_pass_law(route):
     _assert_passes_build_the_single_pass_law(route, 600, 32768, "cuda")
 
 
 @requires_gpu
-def test_row_passes_bound_the_temporaries():
+@pytest.mark.parametrize("route", ["no_filter", "generic"])
+def test_row_passes_bound_the_temporaries(route):
     # The temporaries are one pass's: four passes take about a quarter of the
     # memory one pass over the same rows takes.
     rows, vocab = 4 * tb._TARGET_PROBS_CHUNK_ROWS, 16384
-    logits, temperature, top_k, top_p = _law_inputs("generic", rows, vocab, "cuda")
+    logits, temperature, top_k, top_p = _law_inputs(route, rows, vocab, "cuda")
     out = torch.empty(rows, vocab, device="cuda")
-    kwargs = dict(sample_route=ROUTES["generic"], top_k_pad=32, out=out)
+    kwargs = dict(sample_route=ROUTES[route], top_k_pad=32, out=out)
 
     def peak(law) -> int:
         torch.cuda.synchronize()
@@ -240,7 +256,11 @@ def test_row_passes_bound_the_temporaries():
         return torch.cuda.max_memory_allocated() - base
 
     one_pass = peak(tb._target_probs_pass)
-    assert peak(tb.block_target_probs) < one_pass / 2
+    chunked = peak(tb.block_target_probs)
+    assert chunked < one_pass / 2
+    if route == "no_filter":
+        # Only a pass's scaled logits: the softmax goes straight into out.
+        assert chunked < 2 * tb._TARGET_PROBS_CHUNK_ROWS * vocab * 4
 
 
 def _config(device: str) -> SamplingBackendConfig:
