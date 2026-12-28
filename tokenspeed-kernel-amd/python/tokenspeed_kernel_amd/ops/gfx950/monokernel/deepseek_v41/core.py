@@ -952,12 +952,6 @@ def _query_pairs(mb, row, HEADS: gl.constexpr, q_dot: gl.constexpr):
         [[HEAD_DIM, 8]], [BLOCK_H, HEAD_DIM], [1, 0]
     )
     q_words = gl.allocate_shared_memory(gl.int32, [BLOCK_H, HEAD_DIM // 2], wl)
-    # Wave 0 first waits for the last pair of each 64th of the row's query
-    # (one pair a wq_b task of 8 with the spread): the poll below reloads only
-    # its stale pairs, but before wq_b ends every pair is stale.
-    QP: gl.constexpr = HEADS * HEAD_DIM // 2
-    hl = gl.arange(0, 64 * NW, mailbox.lane_layout(NW))
-    mb.pre_poll("qp", mb.row_offset(row) + (hl % 64 + 1) * (QP // 64) - 1)
     qs = ()
     for hb in gl.static_range(HEADS // BLOCK_H):
         if hb > 0:
