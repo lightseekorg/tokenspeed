@@ -97,7 +97,6 @@ void Scheduler::handleEvent(const cache::PeerTick& event) {
     if (!config_.peer_config) throw std::invalid_argument("a peer tick without configured peer sharing");
     if (event.now_us < peer_now_us_) throw std::invalid_argument("the peer clock moved backwards");
     peer_now_us_ = event.now_us;
-    if (!event.expire_reader_waits) return;
     // Registered transfers time offers on the protocol thread. An answer can
     // reach all ranks before its deadline while a long forward owns the scheduler.
     const bool protocol_clock = config_.peer_config->versioned_shards || async_host_peer_;
@@ -123,6 +122,16 @@ void Scheduler::handleEvent(const cache::PeerTick& event) {
             }
         }
     }
+}
+
+void Scheduler::handleEvent(const cache::PeerPublicationTime& event) {
+    if (!config_.peer_config) {
+        throw std::invalid_argument("a peer publication without configured peer sharing");
+    }
+    if (event.now_us < peer_now_us_) {
+        throw std::invalid_argument("the peer clock moved backwards");
+    }
+    peer_now_us_ = event.now_us;
 }
 
 void Scheduler::handleEvent(const cache::PeerLookupAnswered& event) {

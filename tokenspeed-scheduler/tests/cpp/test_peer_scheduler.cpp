@@ -2208,7 +2208,7 @@ TEST(PeerLandingReuseMissTest, ReadyHoldExpiryBaseEvictionCacheClearAndTailDispl
 
         // A publication during a DP wait timestamps new holds but must not
         // expire an unrelated reader's existing hold before the regular tick.
-        Send(reader, cache::PeerTick{.now_us = 100, .expire_reader_waits = false});
+        Send(reader, cache::PeerPublicationTime{.now_us = 100});
         EXPECT_EQ(reader.GetPeerStats().landing_requests, 1u);
 
         // Expire ready hold and evict landed Host blocks while blocker still occupies the slot.

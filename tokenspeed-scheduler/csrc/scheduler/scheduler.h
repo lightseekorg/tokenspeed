@@ -779,6 +779,7 @@ private:
                                                              std::optional<TailPublication>& tail);
     void startPeerHostLanding(Request& request);
     void handleEvent(const cache::PeerTick& event);
+    void handleEvent(const cache::PeerPublicationTime& event);
     void handleEvent(const cache::PeerLookupAnswered& event);
     void handleEvent(const cache::PeerFetchDone& event);
     void handleEvent(const cache::PeerTargetRetired& event);
