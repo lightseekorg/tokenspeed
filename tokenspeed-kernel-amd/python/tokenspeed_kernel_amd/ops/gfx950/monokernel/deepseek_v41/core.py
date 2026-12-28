@@ -935,29 +935,34 @@ def _query(ops, row, HEADS: gl.constexpr, q_dot: gl.constexpr, CACHE: gl.constex
 
 @gluon.jit
 def _query_pairs(mb, row, HEADS: gl.constexpr, q_dot: gl.constexpr):
-    """:func:`_query` from wqb's tagged pairs (``qp``): one poll, no load."""
+    """:func:`_query` from wqb's tagged pairs (``qp``): one poll, no load.
+    A pair's payload is two BF16 dims (the even one low): the payloads go to
+    LDS as words once and come back as BF16 in ``q_dot`` (one LDS pass; a
+    row 16 bytes past a power of two)."""
     NW: gl.constexpr = gl.num_warps()
     HALF: gl.constexpr = HEAD_DIM // 4  # pairs a half head
-    ql: gl.constexpr = gl.BlockedLayout([1, 4], [4, 16], [4, NW // 4], [1, 0])
-    # The poll a pair a lane, 64 consecutive pairs a load (coalesced), then
-    # into ql.
+    # The poll a pair a lane, 64 consecutive pairs a load (coalesced).
     pc: gl.constexpr = gl.BlockedLayout([1, 1], [1, 64], [NW, 1], [1, 0])
     qh0 = gl.arange(0, BLOCK_H, gl.SliceLayout(1, pc))[:, None]
     qp = gl.arange(0, HALF, gl.SliceLayout(0, pc))[None, :]
+    wl: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+        [[HEAD_DIM // 2, 4]], [BLOCK_H, HEAD_DIM // 2], [1, 0]
+    )
+    bl: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+        [[HEAD_DIM, 8]], [BLOCK_H, HEAD_DIM], [1, 0]
+    )
+    q_words = gl.allocate_shared_memory(gl.int32, [BLOCK_H, HEAD_DIM // 2], wl)
     qs = ()
     for hb in gl.static_range(HEADS // BLOCK_H):
+        if hb > 0:
+            gl.barrier()
         at = mb.row_offset(row) + (hb * BLOCK_H + qh0) * (HEAD_DIM // 2) + qp
         parts = mb.poll_many(("qp", "qp"), (at, at + HALF))
-        halves = ()
-        for k in gl.static_range(2):
-            w = gl.convert_layout(parts[k], ql)
-            even = (w << 16).to(gl.float32, bitcast=True)
-            odd = (w & -65536).to(gl.float32, bitcast=True)
-            halves += (gl.reshape(gl.join(even, odd), [BLOCK_H, 2 * HALF]),)
-        q = gl.reshape(
-            gl.permute(gl.join(halves[0], halves[1]), [0, 2, 1]), [BLOCK_H, HEAD_DIM]
-        )
-        qs = qs + (gl.convert_layout(q.to(gl.bfloat16), q_dot),)
+        q_words.slice(0, HALF, 1).store(parts[0])
+        q_words.slice(HALF, HALF, 1).store(parts[1])
+        gl.barrier()
+        q = q_words.reinterpret(gl.bfloat16, [BLOCK_H, HEAD_DIM], bl).load(q_dot)
+        qs = qs + (q,)
     return qs
 
 
