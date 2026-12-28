@@ -739,6 +739,38 @@ def _chain_pairs(a_smem, s_smem, wts):
 
 
 @gluon.jit
+def _chain_one_split(a_smem, s_smem, wts):
+    """:func:`_group_chain` from zero of a task without a K split (``wts``
+    from :func:`_issue_groups` with ``S`` 1), every step's operands read from
+    LDS before the first MFMA: ``[16, N]`` FP32 in the MFMA's layout, a
+    lane 4 consecutive columns of a row (no LDS pass)."""
+    codes, scales = wts
+    gl.static_assert(codes[0].shape[0] == 1, "a task without a K split")
+    N: gl.constexpr = codes[0].shape[2]
+    NW: gl.constexpr = gl.num_warps()
+    m3: gl.constexpr = mx.mfma_layout(1, NW)
+    al: gl.constexpr = mx.a_layout(1, NW)
+    sal: gl.constexpr = mx.scale_layout(1, NW, 0)
+    a_steps = ()
+    s_steps = ()
+    for i in gl.static_range(len(codes)):
+        a_steps += (a_smem.slice(i, 1, 0).load(al),)
+        s_steps += (s_smem.slice(i, 1, 0).load(sal),)
+    chain = gl.zeros([1, 16, N], gl.float32, m3)
+    for i in gl.static_range(len(codes)):
+        chain = cdna4.mfma_scaled(
+            a_steps[i].to(gl.float8e4nv, bitcast=True),
+            s_steps[i],
+            "e4m3",
+            codes[i].to(gl.float8e4nv, bitcast=True),
+            scales[i],
+            "e4m3",
+            chain,
+        )
+    return gl.reshape(chain, [16, N])
+
+
+@gluon.jit
 def pair_sums(wts, T: gl.constexpr):
     """LDS for :func:`chain_pairs_tiles`' K-split chains of ``T`` tiles
     (allocate it before the tiles' rows: it then shares no LDS with them,

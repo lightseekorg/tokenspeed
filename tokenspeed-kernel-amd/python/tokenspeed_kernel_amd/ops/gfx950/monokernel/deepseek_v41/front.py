@@ -1091,7 +1091,15 @@ def wqb_spread_stage(
     NW: gl.constexpr = gl.num_warps()
     N: gl.constexpr = schedule.dims(mb.plan).world
     QC: gl.constexpr = (HEADS // N) * HEAD_DIM
-    pl: gl.constexpr = _pair_layout(NW)
+    # The chain's column pairs where the MFMA leaves them (a lane 4 columns
+    # of a row: shared._chain_one_split), so the epilogue moves no data.
+    pairs = gl.reshape(
+        gl.zeros(
+            [16, SPREAD_SLOTS], gl.float32, gl.SliceLayout(0, mx.mfma_layout(1, NW))
+        ),
+        [16, SPREAD_SLOTS // 2, 2],
+    )
+    pl: gl.constexpr = gl.split(pairs)[0].type.layout
     # Each pair's even column slot, its column and liveness.
     slot = 2 * gl.arange(0, SPREAD_SLOTS // 2, gl.SliceLayout(0, pl))[None, :]
     col, live = _spread_cols(mb.plan, e, keep, slot)
@@ -1106,7 +1114,12 @@ def wqb_spread_stage(
     )
     a_smem, s_smem = shared.poll_steps(mb, "qwp", Q_RANK // 4, Q_RANK // 32, True)
     mb.stamp(STAGE, trace.READY)
-    even, odd = shared._chain_pairs(a_smem, s_smem, wts)
+    chain = shared._chain_one_split(a_smem, s_smem, wts)
+    even, odd = gl.split(
+        gl.reshape(chain.to(gl.bfloat16).to(gl.float32), [16, SPREAD_SLOTS // 2, 2])
+    )
+    even = gl.convert_layout(even, pl)
+    odd = gl.convert_layout(odd, pl)
     lo, hi = _rope_apply(even, odd, table, (d >= HEAD_DIM - ROPE_DIM) & (r < R))
     out = ops.q_out + r.to(gl.int64) * QC + col
     keep_rows = (r < R) & live
