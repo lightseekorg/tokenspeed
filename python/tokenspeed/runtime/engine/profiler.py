@@ -422,6 +422,11 @@ class Profiler:
             profile_by_stage=profile_by_stage,
         )
         if "PROTON" in activities:
+            if validation_error is not None:
+                logger.warning(
+                    f"Rejecting Proton profiling request on "
+                    f"{self.profile_rank_tag}: {validation_error}"
+                )
             # Share validation across attention TP peers before committing
             # profile state or scheduling a start, so a per-rank rejection
             # (e.g. an active TOKENSPEED_KERNEL_PROFILE session) cannot leave
@@ -435,7 +440,10 @@ class Profiler:
                     message=(
                         validation_error
                         if validation_error is not None
-                        else "A peer rank rejected the Proton profiling request."
+                        else (
+                            "A peer rank rejected the Proton profiling request; "
+                            "check the peer ranks' logs for details."
+                        )
                     ),
                 )
         elif validation_error is not None:

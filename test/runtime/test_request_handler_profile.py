@@ -20,6 +20,7 @@
 
 import gzip
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -821,7 +822,7 @@ class TestRequestHandlerProtonProfile:
         [{}, {"start_step": 5}, {"profile_by_stage": True, "num_steps": 2}],
     )
     def test_init_profile_syncs_and_rejects_proton_when_peer_validation_fails(
-        self, schedule
+        self, schedule, caplog
     ):
         rank0 = _make_handler(_attn_mapping(tp_rank=0))
         rank1 = _make_handler(_attn_mapping(tp_rank=1))
@@ -857,6 +858,7 @@ class TestRequestHandlerProtonProfile:
             return handler.profile(_start_req(self.output_dir, **schedule))
 
         with (
+            caplog.at_level(logging.WARNING, logger=profiler_mod.logger.name),
             mock.patch.object(profiler_mod, "proton_available", return_value=True),
             mock.patch.object(
                 profiler_mod.ProfilingState,
@@ -875,8 +877,19 @@ class TestRequestHandlerProtonProfile:
 
         assert not res0.success
         assert "peer rank rejected" in res0.message
+        assert "logs" in res0.message
         assert not res1.success
         assert "already active" in res1.message
+        warning_records = [
+            record
+            for record in caplog.records
+            if record.name == profiler_mod.logger.name
+            and record.levelno == logging.WARNING
+        ]
+        assert len(warning_records) == 1
+        assert "TP1" in warning_records[0].getMessage()
+        assert "already active" in warning_records[0].getMessage()
+        assert "TP0" not in warning_records[0].getMessage()
         start_profiling.assert_not_called()
         stop_profiling.assert_not_called()
         for handler in (rank0, rank1):
