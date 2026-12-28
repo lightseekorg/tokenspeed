@@ -723,6 +723,31 @@ def test_a_padded_two_way_shard_gathers_the_fp8_logits_at_the_16bit_width() -> N
     _assert_candidates_match(candidate_ids, unary_logits, logits, top_k)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="FP8 GEMV runs on the GPU")
+def test_the_fp8_head_view_writes_a_padded_shard_in_one_buffer() -> None:
+    """The copy holds a padded shard's real rows; its logits come back at the
+    16-bit head's padded width with zero padding columns. The GEMV writes the
+    real columns in place, so padding costs no second full-width buffer."""
+    from tokenspeed.runtime.execution.drafter import dflash2
+
+    gen = torch.Generator(device="cuda").manual_seed(9)
+    head = _random_head(300, 64, gen)
+    copy = _fp8_head_drafter(
+        head, head, vocab=300, softcap=0.0, scale=1.0, top_k=4, rows=7
+    ).model.fp8_head
+    view = dflash2._Fp8ShardHeadView(head, copy)
+    hidden = torch.randn(7, 64, device="cuda", generator=gen).bfloat16()
+
+    gemv = dflash2.mv_fp8_weight
+    with mock.patch.object(dflash2, "mv_fp8_weight", side_effect=gemv) as spy:
+        logits = view.quant_method.apply(view, hidden)
+
+    assert logits.shape == (7, int(head.weight.shape[0])) and logits.shape[1] > 300
+    assert torch.equal(logits[:, :300], gemv(hidden, *copy))
+    assert not logits[:, 300:].any()
+    assert spy.call_args.kwargs["out"].data_ptr() == logits.data_ptr()
+
+
 # Registered backends declaring sliding-window support, including QSA's
 # dense MHA path and V4.1's model-specific window.
 _WINDOW_AWARE_BACKENDS = frozenset(

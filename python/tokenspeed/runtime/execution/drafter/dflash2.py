@@ -35,7 +35,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
-import torch.nn.functional as F
 from tokenspeed_kernel.ops.gemm import (
     MV_FP8_WEIGHT_MAX_M,
     mv_fp8_weight,
@@ -89,13 +88,14 @@ class _Fp8ShardHeadMethod:
     ) -> torch.Tensor:
         flat_x = x.reshape(-1, x.shape[-1])
         weight, scale = layer.fp8_head
+        rows, real = flat_x.shape[0], int(weight.shape[0])
         cols = int(layer.num_embeddings_per_partition)
-        if flat_x.shape[0] == 0 or weight.shape[0] == 0:
-            out = flat_x.new_zeros((flat_x.shape[0], cols))
-        else:
-            out = mv_fp8_weight(flat_x, weight, scale)
-            if out.shape[1] < cols:
-                out = F.pad(out, (0, cols - out.shape[1]))
+        # The copy holds the shard's real rows only: the GEMV writes their
+        # columns in place, and the padding columns are zero.
+        out = flat_x.new_empty((rows, cols))
+        out[:, real:].zero_()
+        if rows > 0 and real > 0:
+            mv_fp8_weight(flat_x, weight, scale, out=out[:, :real])
         if bias is not None:
             out = out + bias
         return out.view(*x.shape[:-1], cols)
