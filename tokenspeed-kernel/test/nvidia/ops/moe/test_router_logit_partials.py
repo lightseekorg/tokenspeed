@@ -82,7 +82,7 @@ def _slice_order_sum(parts: torch.Tensor) -> torch.Tensor:
     return logits
 
 
-@pytest.mark.parametrize("slices", [1, 2, 4, 8])
+@pytest.mark.parametrize("slices", [1, 2, 3, 4, 7])
 @pytest.mark.parametrize("rows", [1, 5, 128, 256, 300, 1024])
 def test_partials_route_as_their_slice_order_sum(slices: int, rows: int) -> None:
     parts, bias = _partials(slices, rows, seed=slices * 4099 + rows)
@@ -169,21 +169,22 @@ def test_partials_refuse_an_expert_map() -> None:
         )
 
 
-def test_partials_topk_compiles_once_per_slice_count() -> None:
+@pytest.mark.parametrize("bounded", [False, True])
+def test_partials_reuse_the_kernels_startup_compiled_for_whole_logits(bounded: bool) -> None:
     bias = _partials(1, 1, seed=0)[1]
-    for rows in (128, 300):
-        parts = _partials(4, rows, seed=rows)[0]
-        _route(parts[0], bias)
-        for slices in (2, 4):
-            _route(RouterLogitPartials(parts[:slices]), bias)
-    with assert_no_triton_compile(
-        _kimi3_sigmoid_bias_topk_kernel, _minimax_biased_grouped_topk_kernel
-    ):
-        for rows in (1, 3, 16, 33, 129, 256, 257, 384, 897, 1500):
+
+    def route(logits, rows):
+        live = torch.tensor([rows], dtype=torch.int32, device="cuda")
+        return _route(logits, bias, num_token_non_padded=live if bounded else None)
+
+    # Startup routes whole logits only: a large batch and a small graph-captured one.
+    for rows in (2048, 128):
+        route(_partials(1, rows, seed=rows)[0][0], rows)
+    with assert_no_triton_compile(_kimi3_sigmoid_bias_topk_kernel, _minimax_biased_grouped_topk_kernel):
+        for rows in (33, 129, 256, 257, 384, 896, 897, 1500, 1920):
             parts = _partials(4, rows, seed=rows)[0]
-            _route(parts[0], bias)
-            for slices in (2, 4):
-                _route(RouterLogitPartials(parts[:slices]), bias)
+            for slices in (2, 3, 4):
+                route(RouterLogitPartials(parts[:slices]), rows)
 
 
 def _router(rows: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -212,6 +213,14 @@ def test_projection_slices_follow_the_device_rule(rows: int) -> None:
         columns = slice(index * width, (index + 1) * width)
         want = hidden[:, columns].double() @ weight[:, columns].double().t()
         torch.testing.assert_close(parts[index].double(), want, rtol=0, atol=2e-4)
+
+
+@pytest.mark.parametrize("hidden,experts", [(4096, 896), (_HIDDEN, 1024)])
+def test_k3_router_partials_need_k3_router_shapes(hidden: int, experts: int) -> None:
+    gen = torch.Generator(device="cuda").manual_seed(hidden + experts)
+    states = torch.randn(256, hidden, generator=gen, device="cuda").bfloat16()
+    weight = torch.randn(experts, hidden, generator=gen, device="cuda").bfloat16()
+    assert kimi3_router_logit_partials(states, weight) is None
 
 
 @pytest.mark.parametrize("rows", [1, 4, 128])

@@ -243,6 +243,33 @@ def test_logit_partials_refuse_routes_that_read_whole_logits(overrides: dict) ->
         )
 
 
+@pytest.mark.parametrize(
+    "override,takes",
+    [
+        (None, True),
+        ("triton_minimax_sigmoid_bias_topk", True),
+        ("torch_sigmoid_bias_topk", False),
+    ],
+)
+def test_logit_partials_follow_the_effective_topk_kernel(
+    monkeypatch: pytest.MonkeyPatch, override: str | None, takes: bool
+) -> None:
+    key = "TOKENSPEED_KERNEL_OVERRIDE_MOE_SIGMOID_BIAS_TOPK"
+    if override is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, override)
+    config = _sigmoid_bias_config()
+    assert config.takes_logit_partials is takes
+    if not takes:
+        with pytest.raises(ValueError, match="partials"):
+            select_experts(
+                hidden_states=torch.empty((3, 4), dtype=torch.float32),
+                router_logits=RouterLogitPartials(torch.zeros((4, 3, 8))),
+                topk_config=config,
+            )
+
+
 def test_bypassed_routing_refuses_logit_partials() -> None:
     topk = TopK(
         top_k=2, output_format=TopKOutputFormat.BYPASSED, router_bias_space="score"

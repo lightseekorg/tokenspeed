@@ -5513,10 +5513,10 @@ def router_logit_slices(
 ) -> int:
     """K slices for a router's partial logits: the most whose output tiles fit one wave.
 
-    A slice count qualifies when it is a power of two, splits the hidden width
-    into whole ``_ROUTER_TILE`` tiles, keeps each slice at least
-    ``_ROUTER_MIN_SLICE_K`` wide, and its ``ceil(M / 128) * ceil(N / 128) *
-    slices`` output tiles fit ``num_sms``.
+    A slice count qualifies when it splits the hidden width into whole
+    ``_ROUTER_TILE`` tiles, keeps each slice at least ``_ROUTER_MIN_SLICE_K``
+    wide, and its ``ceil(M / 128) * ceil(N / 128) * slices`` output tiles fit
+    ``num_sms``.
 
     Args:
         num_tokens: Router rows M.
@@ -5528,14 +5528,15 @@ def router_logit_slices(
         The slice count, or 1 when no split fits: the logits are projected whole.
     """
     tiles = -(-num_tokens // _ROUTER_TILE) * -(-num_experts // _ROUTER_TILE)
-    slices = 1
-    while (
-        hidden_size % (_ROUTER_TILE * slices * 2) == 0
-        and hidden_size // (slices * 2) >= _ROUTER_MIN_SLICE_K
-        and tiles * slices * 2 <= num_sms
-    ):
-        slices *= 2
-    return slices
+    return max(
+        (
+            slices
+            for slices in range(2, hidden_size // _ROUTER_MIN_SLICE_K + 1)
+            if hidden_size % (_ROUTER_TILE * slices) == 0
+            and tiles * slices <= num_sms
+        ),
+        default=1,
+    )
 
 
 _ROUTER_PARTIALS_SIGNATURE = format_signature(
@@ -5587,10 +5588,10 @@ def kimi3_router_logit_partials(
 ) -> RouterLogitPartials | None:
     """K3's router logits as FP32 K-slice partials, where they replace its cuBLAS projection.
 
-    That is where ``kimi3_router_projection`` would take ``"cublas"``: the
-    rows its small-batch kernels (``ll_bf16``, ``cuda``) serve keep them, as
-    with the top-k those beat the slice GEMM by 1.6 to 5.4 us at one to eight
-    rows. There this is ``router_logit_partials``.
+    That is where ``kimi3_router_projection``'s ``"auto"`` takes
+    ``"cublas"``: the rows its small-batch kernels (``ll_bf16``, ``cuda``)
+    serve keep them, as with the top-k those beat the slice GEMM by 1.6 to
+    5.4 us at one to eight rows. There this is ``router_logit_partials``.
 
     Args:
         hidden_states: BF16 activation shaped ``[M, 7168]``.
@@ -5599,22 +5600,70 @@ def kimi3_router_logit_partials(
     Returns:
         ``RouterLogitPartials``, or None where the logits are projected whole.
     """
-    m = hidden_states.shape[0]
-    cublas_operands = (
-        Platform.get().is_hopper_plus
-        and hidden_states.is_cuda
-        and hidden_states.dtype == weight.dtype == torch.bfloat16
-        and hidden_states.is_contiguous()
-        and weight.is_contiguous()
-        and _mm_out_dtype_supported()
-    )
-    if (
-        not cublas_operands
-        or m <= _ROUTER_CUDA_MAX_TOKENS
-        or _ll_bf16_usable(hidden_states, weight, m)
-    ):
+    if _kimi3_router_auto_solution(hidden_states, weight) != "cublas":
         return None
     return router_logit_partials(hidden_states, weight)
+
+
+def _kimi3_router_block(hidden_states: torch.Tensor, weight: torch.Tensor) -> bool:
+    """Whether the operands are contiguous BF16 rows of K3's width and a block of the router's experts."""
+    # A contiguous block of the router's experts, as a column-split rank projects.
+    return (
+        hidden_states.is_cuda
+        and hidden_states.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and hidden_states.is_contiguous()
+        and weight.is_contiguous()
+        and hidden_states.shape[1] == KIMI3_HIDDEN_SIZE
+        and KIMI3_ROUTER_SIZE % weight.shape[0] == 0
+    )
+
+
+def _kimi3_router_auto_solution(
+    hidden_states: torch.Tensor, weight: torch.Tensor
+) -> str:
+    """The solution ``kimi3_router_projection`` takes under ``"auto"``.
+
+    Under kernel warmup it also warms the CuTe split-K router, whichever
+    projection the caller then runs.
+    """
+    m, (output_width, input_width) = hidden_states.shape[0], weight.shape
+    block = _kimi3_router_block(hidden_states, weight)
+    specialized = block and output_width == KIMI3_ROUTER_SIZE
+    platform = Platform.get()
+    if platform.is_cdna4 and specialized and m == 1:
+        solution = "triton_gemv"
+    elif (
+        platform.is_cdna4
+        and specialized
+        and supports_gluon_mm_a16w16_decode_gfx950(m, output_width, input_width)
+    ):
+        solution = "gluon_decode"
+    elif platform.is_hopper_plus and specialized:
+        if is_warming_up():
+            warm_ll_bf16_splitk(
+                hidden_states,
+                weight,
+                out_dtype=torch.float32,
+                has_bias=False,
+                enable_pdl=pdl_enabled(),
+            )
+        if _ll_bf16_usable(hidden_states, weight, m):
+            solution = "ll_bf16"
+        elif m > _ROUTER_CUDA_MAX_TOKENS and _mm_out_dtype_supported():
+            solution = "cublas"
+        else:
+            solution = "cuda"
+    elif (
+        platform.is_hopper_plus
+        and block
+        and m > _ROUTER_CUDA_MAX_TOKENS
+        and _mm_out_dtype_supported()
+    ):
+        solution = "cublas"
+    else:
+        solution = "torch"
+    return solution
 
 
 def kimi3_router_projection(
@@ -5662,51 +5711,10 @@ def kimi3_router_projection(
         "torch",
     }:
         raise ValueError(f"unknown Kimi K3 router solution {solution!r}")
-    # A contiguous block of the router's experts, as a column-split rank projects.
-    block = (
-        hidden_states.is_cuda
-        and hidden_states.dtype == torch.bfloat16
-        and weight.dtype == torch.bfloat16
-        and hidden_states.is_contiguous()
-        and weight.is_contiguous()
-        and input_width == KIMI3_HIDDEN_SIZE
-        and KIMI3_ROUTER_SIZE % output_width == 0
-    )
+    block = _kimi3_router_block(hidden_states, weight)
     specialized = block and output_width == KIMI3_ROUTER_SIZE
     if solution == "auto":
-        platform = Platform.get()
-        if platform.is_cdna4 and specialized and m == 1:
-            solution = "triton_gemv"
-        elif (
-            platform.is_cdna4
-            and specialized
-            and supports_gluon_mm_a16w16_decode_gfx950(m, output_width, input_width)
-        ):
-            solution = "gluon_decode"
-        elif platform.is_hopper_plus and specialized:
-            if is_warming_up():
-                warm_ll_bf16_splitk(
-                    hidden_states,
-                    weight,
-                    out_dtype=torch.float32,
-                    has_bias=False,
-                    enable_pdl=pdl_enabled(),
-                )
-            if _ll_bf16_usable(hidden_states, weight, m):
-                solution = "ll_bf16"
-            elif m > _ROUTER_CUDA_MAX_TOKENS and _mm_out_dtype_supported():
-                solution = "cublas"
-            else:
-                solution = "cuda"
-        elif (
-            platform.is_hopper_plus
-            and block
-            and m > _ROUTER_CUDA_MAX_TOKENS
-            and _mm_out_dtype_supported()
-        ):
-            solution = "cublas"
-        else:
-            solution = "torch"
+        solution = _kimi3_router_auto_solution(hidden_states, weight)
     if solution == "ll_bf16":
         return cute_dsl_ll_bf16_router(hidden_states, weight, out)
     if solution == "cublas":

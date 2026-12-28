@@ -44,6 +44,7 @@ def _validate_bias_space(bias_space: str) -> bool:
         "stride_wm",
         "stride_im",
         "stride_gs",
+        "num_partials",
         "routed_scaling_factor",
     ]
 )
@@ -61,8 +62,8 @@ def _minimax_biased_grouped_topk_kernel(
     stride_im,
     stride_ik,
     stride_gs,
+    num_partials,
     routed_scaling_factor,
-    NUM_PARTIALS: tl.constexpr,
     num_experts: tl.constexpr,
     renormalize: tl.constexpr,
     BIAS_ON_LOGITS: tl.constexpr,
@@ -80,9 +81,9 @@ def _minimax_biased_grouped_topk_kernel(
     row = gating_output_ptr + token_id * stride_gm + offs_e * stride_ge
     logits = tl.load(row, mask=expert_mask, other=-float("inf")).to(tl.float32)
     # Logit partials of later K slices, added in slice order.
-    for part in tl.static_range(1, NUM_PARTIALS):
+    for part in range(1, num_partials):
         logits += tl.load(
-            row + part * stride_gs.to(tl.int64), mask=expert_mask, other=0.0
+            row + part.to(tl.int64) * stride_gs, mask=expert_mask, other=0.0
         ).to(tl.float32)
     bias = tl.load(
         correction_bias_ptr + offs_e,
@@ -324,8 +325,8 @@ def minimax_biased_grouped_topk(
         topk_ids.stride(0),
         topk_ids.stride(1),
         partials.stride(0),
+        partials.shape[0],
         float(routed_scaling_factor),
-        NUM_PARTIALS=partials.shape[0],
         num_experts=num_experts,
         renormalize=renormalize,
         BIAS_ON_LOGITS=bias_on_logits,

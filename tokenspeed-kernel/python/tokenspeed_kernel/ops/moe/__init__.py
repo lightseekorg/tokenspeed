@@ -77,6 +77,7 @@ __all__ = [
     "moe_process_weights",
     "moe_warmup",
     "moe_topk",
+    "sigmoid_bias_topk_takes_logit_partials",
     "softmax_bias_topk",
     "plan_softmax_bias_topk",
     "torch_softmax_bias_topk",
@@ -1205,6 +1206,23 @@ def _gluon_eligible(
         and router_logits.stride(1) == 1
         and correction_bias.is_contiguous()
     )
+
+
+def sigmoid_bias_topk_takes_logit_partials() -> bool:
+    """Whether biased sigmoid top-k may be handed ``RouterLogitPartials``.
+
+    A configured ``moe.sigmoid_bias_topk`` override pins one kernel; only a
+    kernel declaring ``logit_partials`` reads them, so callers then project
+    the logits whole.
+
+    Returns:
+        False when an override names a kernel without ``logit_partials``.
+    """
+    name = resolve_kernel_override("moe", "sigmoid_bias_topk", None)
+    if name is None:
+        return True
+    spec = KernelRegistry.get().get_by_name(name)
+    return spec is not None and "logit_partials" in spec.features
 
 
 def _moe_sigmoid_bias_topk(

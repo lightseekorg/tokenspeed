@@ -590,9 +590,11 @@ compiles on the forward thread.
 Each output is the FP32 sum of the same products in another order, rounded once
 to BF16.
 
-The router keeps cuBLASLt: its FP32 logits choose the top-16 experts, and
-another summation order changes the choice on near-ties (7 of 268,800 tokens
-with real router weights).
+Outside the row range of the router logit partials below, the router keeps
+cuBLASLt for its whole projection: its FP32 logits choose the top-16 experts,
+and another summation order changes the choice on near-ties (7 of 268,800
+tokens with real router weights). Within that range the partials deliberately
+take another summation order, for the speed measured there.
 
 ## Router logit partials
 
@@ -605,12 +607,13 @@ partials in slice order as it loads it (see the MoE README), so the router GEMM
 needs no split-K reduce kernel ahead of the top-k.
 
 `router_logit_slices` picks the most slices whose `ceil(M / 128) * ceil(N /
-128) * slices` output tiles fit the device's SMs, among power-of-two splits
-into whole 128-wide K tiles at least 1536 wide. Where none fits it returns 1
-and the caller projects the logits whole. `kimi3_router_logit_partials` applies
-this where K3's router would run cuBLAS; the rows its `ll_bf16` and `cuda`
-kernels serve keep them. For K3's router (7168 to 896) on a 212-SM GPU that is
-four slices from 33 to 896 rows and two from 897 to 1920.
+128) * slices` output tiles fit the device's SMs, among splits into whole
+128-wide K tiles at least 1536 wide. Where none fits it returns 1 and the
+caller projects the logits whole. `kimi3_router_logit_partials` applies this
+where `kimi3_router_projection` would take cuBLAS (the two share that
+decision); the rows its `ll_bf16` and `cuda` kernels serve keep them. For K3's
+router (7168 to 896) on a 212-SM GPU that is four slices from 33 to 896 rows
+and two from 897 to 1920.
 
 Router GEMM plus top-k, us, CUDA-graph replay with L2 flushed between
 iterations, random weights:

@@ -310,7 +310,7 @@ def _build_layer(
             ).to(
                 hs.dtype
             ),
-            topk_config=SimpleNamespace(uses_sigmoid_bias_topk=False),
+            topk_config=SimpleNamespace(takes_logit_partials=False),
         ),
         shared_experts=lambda hs, down_out=None: torch.mm(
             hs[:, :K], shared_down.t(), out=down_out

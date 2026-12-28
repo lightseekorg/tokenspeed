@@ -4379,7 +4379,7 @@ class KimiLinearMoE(nn.Module):
             router_logits = (
                 self.gate.project_partials(hidden_states)
                 if routing_output_format.is_standard()
-                and self.topk.topk_config.uses_sigmoid_bias_topk
+                and self.topk.topk_config.takes_logit_partials
                 else None
             )
             if router_logits is None:

@@ -157,7 +157,7 @@ def _make_moe(fork: _SpyFork, *, num_tokens: int) -> SimpleNamespace:
                 torch.zeros(num_tokens, 1),
             ),
             # Whole logits: the partials path has its own test below.
-            topk_config=SimpleNamespace(uses_sigmoid_bias_topk=False),
+            topk_config=SimpleNamespace(takes_logit_partials=False),
         ),
         # None keeps this on the separate per-module projections, which is the
         # composition whose fork structure these tests pin.
@@ -262,7 +262,7 @@ def test_sigmoid_bias_routing_takes_the_router_partials_on_main(sliced):
         return partials if sliced else None
 
     moe.gate = mock.Mock(side_effect=whole, project_partials=project_partials)
-    moe.topk.topk_config.uses_sigmoid_bias_topk = True
+    moe.topk.topk_config.takes_logit_partials = True
     with (
         mock.patch(
             "tokenspeed.runtime.models.kimi_k3.get_is_cuda_graph_phase",

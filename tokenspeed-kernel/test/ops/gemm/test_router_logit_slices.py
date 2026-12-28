@@ -51,12 +51,11 @@ def test_slice_count_is_the_largest_that_fits(
         if slices > 1:
             assert _fits(rows, experts, slices, sms)
             assert hidden % (128 * slices) == 0
-        assert slices & (slices - 1) == 0
-        # No wider power-of-two split that keeps 1536-wide slices of whole tiles fits too.
+        # No wider split that keeps 1536-wide slices of whole tiles fits too.
         larger = [
             s
-            for s in (2**e for e in range(1, 8))
-            if s > slices and hidden % (128 * s) == 0 and hidden // s >= 1536
+            for s in range(slices + 1, hidden // 128 + 1)
+            if hidden % (128 * s) == 0 and hidden // s >= 1536
         ]
         assert not any(_fits(rows, experts, s, sms) for s in larger)
 
@@ -67,10 +66,15 @@ def test_slice_count_shrinks_as_rows_grow() -> None:
 
 
 @pytest.mark.parametrize(
-    "shape,dtype",
-    [((3, 4, 8), torch.float32), ((4, 8), torch.float32), ((2, 4, 8), torch.bfloat16)],
+    "partials",
+    [
+        torch.zeros((4, 8)),
+        torch.zeros((0, 4, 8)),
+        torch.zeros((2, 4, 8), dtype=torch.bfloat16),
+        torch.zeros((2, 8, 4)).transpose(1, 2),
+    ],
 )
-def test_partials_hold_a_power_of_two_of_fp32_slices(shape, dtype) -> None:
-    with pytest.raises(ValueError, match="power-of-two"):
-        RouterLogitPartials(torch.zeros(shape, dtype=dtype))
-    assert RouterLogitPartials(torch.zeros((4, 4, 8))).partials.shape[0] == 4
+def test_partials_hold_contiguous_fp32_slices(partials: torch.Tensor) -> None:
+    with pytest.raises(ValueError, match="contiguous FP32"):
+        RouterLogitPartials(partials)
+    assert RouterLogitPartials(torch.zeros((3, 4, 8))).partials.shape[0] == 3

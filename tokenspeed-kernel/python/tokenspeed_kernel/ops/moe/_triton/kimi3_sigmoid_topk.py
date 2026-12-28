@@ -35,15 +35,15 @@ def _kimi3_route_row(
     correction_bias,
     logical_to_physical,
     partial_stride,
+    num_partials,
     ROUTED_SCALING_FACTOR: tl.constexpr,
     NORMALIZE_TOPK_WEIGHTS: tl.constexpr,
     HAS_DISPATCH_MAP: tl.constexpr,
-    NUM_PARTIALS: tl.constexpr,
 ):
     """Return the top-16 expert ids and route weights of the row at ``logits``.
 
-    With ``NUM_PARTIALS > 1`` the row's logits are that many FP32 partials,
-    ``partial_stride`` elements apart, added in slice order.
+    The row's logits are ``num_partials`` FP32 partials, ``partial_stride``
+    elements apart, added in slice order.
     """
     num_experts: tl.constexpr = 896
     padded_experts: tl.constexpr = 1024
@@ -56,9 +56,9 @@ def _kimi3_route_row(
         mask=valid,
         other=-float("inf"),
     ).to(tl.float32)
-    for part in tl.static_range(1, NUM_PARTIALS):
+    for part in range(1, num_partials):
         all_logits += tl.load(
-            logits + part * partial_stride.to(tl.int64) + expert,
+            logits + part.to(tl.int64) * partial_stride + expert,
             mask=valid,
             other=0.0,
         ).to(tl.float32)
@@ -83,9 +83,9 @@ def _kimi3_route_row(
 
     # Selection uses score+bias, while route weights use the unbiased sigmoid.
     selected_logits = tl.load(logits + selected_ids).to(tl.float32)
-    for part in tl.static_range(1, NUM_PARTIALS):
+    for part in range(1, num_partials):
         selected_logits += tl.load(
-            logits + part * partial_stride.to(tl.int64) + selected_ids
+            logits + part.to(tl.int64) * partial_stride + selected_ids
         ).to(tl.float32)
     selected_weights = tl.sigmoid(selected_logits)
     if NORMALIZE_TOPK_WEIGHTS:
@@ -101,7 +101,7 @@ def _kimi3_route_row(
     return selected_ids, selected_weights
 
 
-@triton.jit(do_not_specialize=["partial_stride"])
+@triton.jit(do_not_specialize=["partial_stride", "num_partials"])
 def _kimi3_sigmoid_bias_topk_kernel(
     logits,
     correction_bias,
@@ -110,12 +110,12 @@ def _kimi3_sigmoid_bias_topk_kernel(
     logical_to_physical,
     num_token_non_padded,
     partial_stride,
+    num_partials,
     ROUTED_SCALING_FACTOR: tl.constexpr,
     NORMALIZE_TOPK_WEIGHTS: tl.constexpr,
     HAS_DISPATCH_MAP: tl.constexpr,
     HAS_NON_PADDED: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
-    NUM_PARTIALS: tl.constexpr,
 ):
     num_experts: tl.constexpr = 896
     topk: tl.constexpr = 16
@@ -136,10 +136,10 @@ def _kimi3_sigmoid_bias_topk_kernel(
         correction_bias,
         logical_to_physical,
         partial_stride,
+        num_partials,
         ROUTED_SCALING_FACTOR,
         NORMALIZE_TOPK_WEIGHTS,
         HAS_DISPATCH_MAP,
-        NUM_PARTIALS,
     )
     if HAS_NON_PADDED:
         live = row < tl.load(num_token_non_padded)
@@ -252,12 +252,12 @@ def kimi3_sigmoid_bias_topk(
         logical_to_physical_map,
         num_token_non_padded,
         partials.stride(0),
+        partials.shape[0],
         ROUTED_SCALING_FACTOR=float(routed_scaling_factor),
         NORMALIZE_TOPK_WEIGHTS=normalize_topk_weights,
         HAS_DISPATCH_MAP=logical_to_physical_map is not None,
         HAS_NON_PADDED=num_token_non_padded is not None,
         ENABLE_PDL=enable_pdl,
-        NUM_PARTIALS=partials.shape[0],
         num_warps=8,
         num_stages=1,
         **amd_kwargs,
@@ -586,10 +586,10 @@ def _kimi3_sigmoid_bias_topk_sorted_kernel(
             correction_bias,
             correction_bias,
             0,
+            1,
             ROUTED_SCALING_FACTOR,
             NORMALIZE_TOPK_WEIGHTS,
             False,
-            1,
         )
         offset = tl.arange(0, topk)
         # Write through, so the arrival needs no L2 write-back (a release's

@@ -34,8 +34,7 @@ class RouterLogitPartials:
     The logits are the partials added in slice order, ``partials[0] +
     partials[1] + ...`` in FP32. A top-k kernel declaring the
     ``logit_partials`` feature sums each row that way as it loads it, so no
-    separate reduction runs. The slice count is a power of two: those
-    kernels unroll the sum, compiling once per count.
+    separate reduction runs; the slice count is a runtime argument there.
 
     Attributes:
         partials: Contiguous FP32 ``[slices, tokens, experts]``.
@@ -44,17 +43,15 @@ class RouterLogitPartials:
     partials: torch.Tensor
 
     def __post_init__(self) -> None:
-        slices = self.partials.shape[0] if self.partials.dim() == 3 else 0
         if (
-            slices < 1
-            or slices & (slices - 1)
+            self.partials.dim() != 3
+            or self.partials.shape[0] < 1
             or self.partials.dtype != torch.float32
             or not self.partials.is_contiguous()
         ):
             raise ValueError(
-                "router logit partials are contiguous FP32 [slices, tokens, experts] "
-                f"with a power-of-two slice count, got {tuple(self.partials.shape)} "
-                f"{self.partials.dtype}"
+                "router logit partials are contiguous FP32 [slices, tokens, experts], "
+                f"got {tuple(self.partials.shape)} {self.partials.dtype}"
             )
 
 

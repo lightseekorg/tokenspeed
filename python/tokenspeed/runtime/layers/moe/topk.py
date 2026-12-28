@@ -31,6 +31,7 @@ from tokenspeed_kernel.ops.moe import (
     RouterBiasSpace,
     dispatch_topk_ids,
     moe_topk,
+    sigmoid_bias_topk_takes_logit_partials,
 )
 from tokenspeed_kernel.ops.moe import torch_softmax_bias_topk as torch_router_topk
 from tokenspeed_kernel.ops.moe._triton.inkling_topk import inkling_topk
@@ -399,6 +400,12 @@ class TopKConfig:
             and self.routed_scaling_factor is not None
         )
 
+    @property
+    def takes_logit_partials(self) -> bool:
+        """Whether ``select_experts`` takes ``RouterLogitPartials``: the sigmoid-bias
+        top-k routes them, unless an override pins a kernel that reads whole logits."""
+        return self.uses_sigmoid_bias_topk and sigmoid_bias_topk_takes_logit_partials()
+
 
 class StandardTopKOutput(NamedTuple):
     """Precomputed routing; logits may be omitted once IDs and weights suffice."""
@@ -690,7 +697,7 @@ def select_experts(
     partials = router_logits if isinstance(router_logits, RouterLogitPartials) else None
     if partials is not None:
         if (
-            not topk_config.uses_sigmoid_bias_topk
+            not topk_config.takes_logit_partials
             or expert_location_dispatch_info is not None
         ):
             raise ValueError(
