@@ -732,30 +732,27 @@ def layer_plan(
         for stage in rest.stages
     )
     if bases and _att_zs(dims) and core.zs_groups(core.tiles(*core_widths)):
-        # att's states and wqb's query as zero-sentinel words (core.att_zs):
-        # no flag, and atc zeroes both (it is the states' one reader, and
-        # past att's tasks of its row, the query's readers).
-        old = ("atp", "atf")
+        # att's states, wqb's query and atc's output as zero-sentinel words
+        # (core.att_zs): no flags. atc zeroes the states (their one reader)
+        # and the query (past att's tasks of its row, its readers); wob
+        # zeroes atc's output (past every woa task, its readers).
+        names = {"qp": "qz", "xo8p": "xoz"}
 
-        def qz(names):
-            return tuple("qz" if r == "qp" else r for r in names)
+        def zs(stage):
+            reads = tuple(names.get(r, r) for r in stage.reads)
+            writes = tuple(names.get(r, r) for r in stage.writes)
+            if stage.name == "att":
+                return replace(stage, reads=reads, writes=("atz",))
+            if stage.name == "atc":
+                reads = tuple(r for r in reads if r not in ("atp", "atf")) + ("atz",)
+                return replace(stage, reads=reads, writes=writes, clears=("atz", "qz"))
+            if stage.name == "woa":
+                return replace(stage, reads=reads + ("xoz",), writes=writes)
+            if stage.name == "wob":
+                return replace(stage, reads=reads, writes=writes, clears=("xoz",))
+            return replace(stage, reads=reads, writes=writes)
 
-        stages = tuple(
-            (
-                replace(stage, reads=qz(stage.reads), writes=("atz",))
-                if stage.name == "att"
-                else (
-                    replace(
-                        stage,
-                        reads=tuple(r for r in stage.reads if r not in old) + ("atz",),
-                        clears=("atz", "qz"),
-                    )
-                    if stage.name == "atc"
-                    else replace(stage, reads=qz(stage.reads), writes=qz(stage.writes))
-                )
-            )
-            for stage in stages
-        )
+        stages = tuple(zs(stage) for stage in stages)
     return Plan(
         grid=GRID,
         stages=stages,

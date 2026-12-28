@@ -126,7 +126,22 @@ def fixed(world: int) -> tuple[tuple[str, int], ...]:
     return (
         ("atz", int(ZS_ROWS) * MAX_TILES * zs_tile_words(world) // 2),
         ("qz", int(ZS_ROWS) * local_heads(world) * int(HEAD_DIM) // 4),
+        ("xoz", int(ZS_ROWS) * xo_zs_row(world) // 2),
     )
+
+
+@gluon.constexpr_function
+def xo_zs_row(world):
+    """Words of a row in ``xoz``: ``xo8p``'s layout, a wo_a group (8 heads)
+    after another, as zero-sentinel words."""
+    return 64 // world // 8 * int(XO8P_GROUP)
+
+
+@gluon.constexpr_function
+def xo_zs(plan):
+    """Whether atc stores wo_a's input as zero-sentinel words (``xoz``,
+    zeroed by wob) rather than tagged pairs (``xo8p``)."""
+    return "xoz" in plan.plan.stage("atc").writes
 
 
 @gluon.constexpr_function
@@ -1503,20 +1518,27 @@ def _atc_outputs(
         wh = hb * BLOCK_H + wg // G
         wd = db * DIM_B + (wg % G) * 32
         slot = (wh // 8) * XO8P_GROUP + ((wh % 8) * HEAD_DIM + wd) // 4
-        mb.put("xo8p", (mb.row_offset(row) + slot)[:, None] + wj[None, :], words)
+        # With xo_zs zero-sentinel words (att_zs): wo_a polls them, wob
+        # zeroes them.
+        ZR: gl.constexpr = xo_zs_row(schedule.world(mb.plan))
+        if xo_zs(mb.plan):
+            mb.store_zs("xoz", (row * ZR + slot)[:, None] + wj[None, :], words)
+        else:
+            mb.put("xo8p", (mb.row_offset(row) + slot)[:, None] + wj[None, :], words)
         el: gl.constexpr = e.type.layout
         eg = gl.arange(0, G * BLOCK_H, el)
         eh = hb * BLOCK_H + eg // G
         ed = db * DIM_B + (eg % G) * 32
-        mb.put(
-            "xo8p",
-            mb.row_offset(row)
-            + (eh // 8) * XO8P_GROUP
+        eslot = (
+            (eh // 8) * XO8P_GROUP
             + 8 * HEAD_DIM // 4
             + (eh % 8) * (HEAD_DIM // 32)
-            + ed // 32,
-            e,
+            + ed // 32
         )
+        if xo_zs(mb.plan):
+            mb.store_zs("xoz", row * ZR + eslot, e)
+        else:
+            mb.put("xo8p", mb.row_offset(row) + eslot, e)
         fl = gl.arange(0, 64 * NW, lanes)
         mb.put(
             "xof",

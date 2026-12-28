@@ -42,7 +42,7 @@ GEMMs' rounding.
 
 from __future__ import annotations
 
-from tokenspeed_kernel_amd._triton import aggregate, gl, gluon
+from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, mx, schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
     core,
@@ -199,9 +199,21 @@ def woa_stage(mb, task, ops, FROM_CORE: gl.constexpr, STAGE: gl.constexpr):
         hl = gl.arange(0, 64 * NW, mailbox.lane_layout(NW))
         mb.pre_poll("xof", mb.row_offset(R - 1 + hl * 0) + HB * DB - 1)
         mb.stamp(STAGE, trace.READY)
-        a_smem, s_smem = shared.poll_steps(
-            mb, "xo8p", GROUP_K // 4, GROUPS, False, g * core.XO8P_GROUP
-        )
+        if core.xo_zs(mb.plan):
+            # Zero-sentinel words (core.att_zs): wob zeroes them.
+            a_smem, s_smem = shared.poll_steps(
+                mb,
+                "xoz",
+                GROUP_K // 4,
+                GROUPS,
+                False,
+                g * core.XO8P_GROUP,
+                core.xo_zs_row(schedule.world(mb.plan)),
+            )
+        else:
+            a_smem, s_smem = shared.poll_steps(
+                mb, "xo8p", GROUP_K // 4, GROUPS, False, g * core.XO8P_GROUP
+            )
     elif FROM_CORE:
         HEADS: gl.constexpr = 64 // schedule.dims(mb.plan).world
         core.wait_output(mb, R, HEADS)
@@ -331,4 +343,13 @@ def wob_stage(mb, task, ops, H: gl.constexpr, RANK: gl.constexpr, STAGE: gl.cons
                 "aflag",
                 tile * (seam.MAX_WORLD * T) + RANK * T + c * (N // COLUMNS) + j,
             )
+    if core.xo_zs(mb.plan):
+        # wo_a's zero-sentinel input (xoz), a slice a task: this task's poll
+        # saw every woa task's output, which each put past its poll of it.
+        ZW: gl.constexpr = R * core.xo_zs_row(W)
+        TASKS: gl.constexpr = schedule.stage_tasks(mb.plan, "wob")
+        CH: gl.constexpr = (ZW + TASKS - 1) // TASKS
+        zl: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
+        zi = gl.arange(0, triton.next_power_of_2(CH), zl)
+        mb.rearm_zs("xoz", task * CH + zi, mask=(zi < CH) & (task * CH + zi < ZW))
     mb.stamp(STAGE, trace.END)

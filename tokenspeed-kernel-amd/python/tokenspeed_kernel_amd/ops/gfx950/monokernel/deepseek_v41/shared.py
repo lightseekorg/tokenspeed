@@ -304,9 +304,13 @@ def poll_steps(
     GROUPS: gl.constexpr,
     PACKED: gl.constexpr,
     BASE: gl.constexpr = 0,
+    ZS_ROW: gl.constexpr = 0,
 ):
     """Up to 8 rows' E4M3 groups from tagged pairs into the LDS of
-    :func:`step_buffers`, from pair ``BASE`` of each row.
+    :func:`step_buffers`, from pair ``BASE`` of each row. With ``ZS_ROW``
+    the rows are zero-sentinel words of fixed region ``region``, ``ZS_ROW``
+    words apart, in one ``poll_mixed`` (every wave spins: the waves of the
+    rows past ``R`` poll one word of row 0, a request a load).
 
     A row's pairs of ``region``: its ``CODE_WORDS`` code words (4 codes a
     word), then its group exponents (4 a word when ``PACKED``, else one a
@@ -334,7 +338,10 @@ def poll_steps(
     cm = gl.arange(0, 8, gl.SliceLayout(1, gl.SliceLayout(2, cl)))[:, None, None]
     ct = gl.arange(0, HS, gl.SliceLayout(0, gl.SliceLayout(2, cl)))[None, :, None]
     cw = gl.arange(0, 32, gl.SliceLayout(0, gl.SliceLayout(1, cl)))[None, None, :]
-    cat = mb.row_offset(cm) + BASE + gl.minimum(ct, NS - 1) * 32 + cw
+    if ZS_ROW:
+        cat = gl.where(cm < R, cm * ZS_ROW + gl.minimum(ct, NS - 1) * 32 + cw, 0) + BASE
+    else:
+        cat = mb.row_offset(cm) + BASE + gl.minimum(ct, NS - 1) * 32 + cw
     # Exponents [8, SP, J]: a word a step (PACKED), else one a group.
     J: gl.constexpr = 1 if PACKED else 4
     el: gl.constexpr = gl.BlockedLayout([1, 1, 1], [1, 16, 4], [NW, 1, 1], [2, 1, 0])
@@ -343,6 +350,15 @@ def poll_steps(
     ej = gl.arange(0, J, gl.SliceLayout(0, gl.SliceLayout(1, el)))[None, None, :]
     if PACKED:
         eat = mb.row_offset(em) + BASE + CODE_WORDS + gl.minimum(et, NS - 1) + ej
+    elif ZS_ROW:
+        eat = (
+            gl.where(
+                em < R,
+                em * ZS_ROW + CODE_WORDS + gl.minimum(et * 4 + ej, GROUPS - 1),
+                0,
+            )
+            + BASE
+        )
     else:
         eat = (
             mb.row_offset(em) + BASE + CODE_WORDS + gl.minimum(et * 4 + ej, GROUPS - 1)
@@ -351,12 +367,21 @@ def poll_steps(
     spin = (hl // 64 < R).to(gl.int32)
     if TS:
         tt = gl.arange(0, TS, gl.SliceLayout(0, gl.SliceLayout(2, cl)))[None, :, None]
-        tat = mb.row_offset(cm) + BASE + gl.minimum(HS + tt, NS - 1) * 32 + cw
-        codes, exps, tail = mb.poll_many_waves(
-            (region, region, region), (cat, eat, tat), spin
-        )
+        if ZS_ROW:
+            tat = (
+                gl.where(cm < R, cm * ZS_ROW + gl.minimum(HS + tt, NS - 1) * 32 + cw, 0)
+                + BASE
+            )
+            codes, exps, tail = mb.poll_mixed((region, region, region), (cat, eat, tat))
+        else:
+            tat = mb.row_offset(cm) + BASE + gl.minimum(HS + tt, NS - 1) * 32 + cw
+            codes, exps, tail = mb.poll_many_waves(
+                (region, region, region), (cat, eat, tat), spin
+            )
         tail = gl.where((cm < R) & (HS + tt < NS), tail, 0)
         a_words.slice(HS, TS, 0).store(gl.permute(tail, [1, 0, 2]))
+    elif ZS_ROW:
+        codes, exps = mb.poll_mixed((region, region), (cat, eat))
     else:
         codes, exps = mb.poll_many_waves((region, region), (cat, eat), spin)
     codes = gl.where((cm < R) & (ct < NS), codes, 0)
