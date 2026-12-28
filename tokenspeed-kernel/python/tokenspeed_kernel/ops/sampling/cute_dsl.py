@@ -258,6 +258,11 @@ def _invoke_kernel(
     are already validated by :func:`_supports_cute`.
     """
     dtype = torch2cute_dtype_map[logits.dtype]
+    # The kernel takes compact rows. Copy row-strided logits; a one-row view of
+    # a wider buffer counts as contiguous in torch but keeps its padded row
+    # stride, so view it again with compact strides. Compact logits pass
+    # through uncopied.
+    logits = logits.contiguous().view(-1).view(logits.shape)
     x_tensor = _convert_to_cute(logits)
     max_tensor = _convert_to_cute_1d(out_max)
     idx_tensor = _convert_to_cute_1d(out_idx)
