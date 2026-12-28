@@ -97,27 +97,6 @@ def regions(world: int) -> tuple[tuple[str, int], ...]:
     )
 
 
-@gluon.constexpr_function
-def wow_zs_row(world):
-    """Words of a row in ``wowz``: woa's code words, then an exponent a
-    word (``wowp``'s layout)."""
-    width = 8 // world * int(O_RANK)  # groups(world) wo_a groups
-    return width // 4 + width // 32
-
-
-def zs_fixed(world: int) -> tuple[tuple[str, int], ...]:
-    """woa's output as zero-sentinel words of 8 rows (``core.att_zs``)."""
-    return (("wowz", 8 * wow_zs_row(world) // 2),)
-
-
-@gluon.constexpr_function
-def _wow_zs(plan):
-    """Whether woa stores its output as zero-sentinel words (``wowz``,
-    zeroed by router) rather than tagged pairs (``wowp``)."""
-    p = plan.plan
-    return p.has_stage("woa") and "wowz" in p.stage("woa").writes
-
-
 def stages(
     bases: dict[str, int], rows: int, hidden: int, world: int
 ) -> tuple[Stage, ...]:
@@ -269,18 +248,7 @@ def woa_stage(mb, task, ops, FROM_CORE: gl.constexpr, STAGE: gl.constexpr):
     wj = gl.arange(0, 8, gl.SliceLayout(0, wl))
     el: gl.constexpr = e.type.layout
     er = tile * 16 + gl.arange(0, 16, el)
-    if _wow_zs(mb.plan):
-        # Zero-sentinel words (core.att_zs): wob polls them, router zeroes
-        # them.
-        ZW: gl.constexpr = wow_zs_row(schedule.world(mb.plan))
-        mb.store_zs(
-            "wowz",
-            (wr * ZW + c * 8)[:, None] + wj[None, :],
-            words,
-            mask=(wr < R)[:, None],
-        )
-        mb.store_zs("wowz", er * ZW + width // 4 + c, e, mask=er < R)
-    elif R > 1 and R <= 8:
+    if R > 1 and R <= 8:
         # Tagged pairs: wob polls them (shared.poll_steps).
         mb.put(
             "wowp",
@@ -323,16 +291,7 @@ def wob_stage(mb, task, ops, H: gl.constexpr, RANK: gl.constexpr, STAGE: gl.cons
     wts = shared._issue_groups(ops.wob, sbn * K, ops.wob_s, sbn * (K // 32), N, K // 32)
     T: gl.constexpr = H // COLUMNS
     wl: gl.constexpr = gl.BlockedLayout([1, 1], [2, 32], [NW, 1], [1, 0])
-    if _wow_zs(mb.plan):
-        # Zero-sentinel words (core.att_zs): wave 0 polls one task's exponent
-        # word of the last row first, then every woa task's words in one
-        # poll.
-        ZW: gl.constexpr = wow_zs_row(W)
-        hl = gl.arange(0, 64 * NW, mailbox.lane_layout(NW))
-        mb.pre_poll_zs("wowz", (R - 1) * ZW + K // 4 + hl * 0)
-        a_smem, s_smem = shared.poll_steps(mb, "wowz", K // 4, K // 32, False, 0, ZW)
-        mb.stamp(STAGE, trace.READY)
-    elif R > 1 and R <= 8:
+    if R > 1 and R <= 8:
         # Every woa task's pairs in one poll (it spins), after wave 0 saw
         # one task's last pair (its exponent of the last row): the woa tasks
         # end together, and the poll throttles until then.
@@ -387,10 +346,10 @@ def wob_stage(mb, task, ops, H: gl.constexpr, RANK: gl.constexpr, STAGE: gl.cons
     if core.xo_zs(mb.plan):
         # wo_a's zero-sentinel input (xoz), a slice a task: this task's poll
         # saw every woa task's output, which each put past its poll of it.
-        XW: gl.constexpr = R * core.xo_zs_row(W)
+        ZW: gl.constexpr = R * core.xo_zs_row(W)
         TASKS: gl.constexpr = schedule.stage_tasks(mb.plan, "wob")
-        CH: gl.constexpr = (XW + TASKS - 1) // TASKS
+        CH: gl.constexpr = (ZW + TASKS - 1) // TASKS
         zl: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
         zi = gl.arange(0, triton.next_power_of_2(CH), zl)
-        mb.rearm_zs("xoz", task * CH + zi, mask=(zi < CH) & (task * CH + zi < XW))
+        mb.rearm_zs("xoz", task * CH + zi, mask=(zi < CH) & (task * CH + zi < ZW))
     mb.stamp(STAGE, trace.END)

@@ -45,7 +45,6 @@ launch to the next on every rank.
 from __future__ import annotations
 
 import functools
-import os
 from dataclasses import replace
 from typing import NamedTuple
 
@@ -408,30 +407,12 @@ def ffn_plan(
         dims=dims,
         token_parallel=token_parallel,
     )
-    if _att_zs(dims):
+    if dims.world == 4:
         # att's zero-sentinel states past every row count's rows.
         plan = replace(
-            plan,
-            fixed=core.fixed(dims.world) + front.zs_fixed() + head.zs_fixed(dims.world),
-            fixed_base=MAX_ROWS * plan.row_pairs,
+            plan, fixed=core.fixed(dims.world), fixed_base=MAX_ROWS * plan.row_pairs
         )
     return plan
-
-
-def _att_zs(dims: Dims) -> frozenset[str]:
-    """The plain front's hand-offs as zero-sentinel words (``core.att_zs``;
-    a knob while they are measured, with the spread wqb): ATT_ZS 1 for
-    every one, or a comma list of att (att -> atc), q (wqb -> att), xo (atc
-    -> woa), qkv (qkv -> qn / kv), qw (qn -> wqb) and wow (woa -> wob)."""
-    knob = os.environ.get("TOKENSPEED_DSV41_MONOKERNEL_ATT_ZS", "0")
-    if (
-        dims.world != 4
-        or os.environ.get("TOKENSPEED_DSV41_MONOKERNEL_WQB_SPREAD", "0") != "1"
-        or knob in ("", "0")
-    ):
-        return frozenset()
-    hops = ("att", "q", "xo", "qkv", "qw", "wow")
-    return frozenset(hops if knob == "1" else knob.split(","))
 
 
 # The regions a token-parallel launch exchanges in place of the local ones.
@@ -713,14 +694,10 @@ def layer_plan(
         else {}
     )
     front_stages = first.stages
-    # Spread wqb (front.wqb_spread; a knob while it is measured): the plain
-    # front's wqb in 16-column tasks, a few a CTA off the attention core's and
-    # the row tasks' CTAs, every task's weights in before q lands.
-    if (
-        bases
-        and dims.world == 4
-        and os.environ.get("TOKENSPEED_DSV41_MONOKERNEL_WQB_SPREAD", "0") == "1"
-    ):
+    # Spread wqb (front.wqb_spread): the plain front's wqb in 16-column tasks,
+    # a few a CTA off the attention core's and the row tasks' CTAs, every
+    # task's weights in before q lands.
+    if bases and dims.world == 4:
         tasks = front.local_heads(dims.world) * int(front.HEAD_DIM)
         front_stages = tuple(
             (
@@ -738,46 +715,26 @@ def layer_plan(
         )
         for stage in rest.stages
     )
-    hops = _att_zs(dims)
-    if bases and hops and core.zs_groups(core.tiles(*core_widths)):
-        # qkv's partials, qn's q latent, att's states, wqb's query and atc's
-        # output as zero-sentinel words (core.att_zs): no flags. qn and kv
-        # zero their partials (each word's one reader); att zeroes the q
-        # latent (past every wqb task, its readers); atc zeroes the states
-        # (their one reader) and the query (past att's tasks of its row, its
-        # readers); wob zeroes atc's output (past every woa task, its
-        # readers); router zeroes woa's output (past the seam's wait for every
-        # wob task, its readers).
-        renames = {"q": ("qp", "qz"), "xo": ("xo8p", "xoz"), "qw": ("qwp", "qwz")}
-        renames["wow"] = ("wowp", "wowz")
-        names = dict(renames[h] for h in hops if h in renames)
+    if bases and dims.world == 4 and core.zs_groups(core.tiles(*core_widths)):
+        # att's states, wqb's query and atc's output as zero-sentinel words
+        # (core.att_zs): no flags. atc zeroes the states (their one reader)
+        # and the query (past att's tasks of its row, its readers); wob
+        # zeroes atc's output (past every woa task, its readers).
+        names = {"qp": "qz", "xo8p": "xoz"}
 
         def zs(stage):
             reads = tuple(names.get(r, r) for r in stage.reads)
             writes = tuple(names.get(r, r) for r in stage.writes)
             clears = ()
-            if "qkv" in hops and stage.name == "qkv":
-                writes = tuple(r for r in writes if r != "qkvp") + ("qkqz", "qkkz")
-            if "qkv" in hops and stage.name in ("qn", "kv"):
-                z = "qkqz" if stage.name == "qn" else "qkkz"
-                reads = tuple(z if r == "qkvp" else r for r in reads)
-                clears = (z,)
             if stage.name == "att":
-                writes = ("atz",) if "att" in hops else writes
-                clears = ("qwz",) if "qw" in hops else ()
+                writes = ("atz",)
             if stage.name == "atc":
-                if "att" in hops:
-                    reads = tuple(r for r in reads if r not in ("atp", "atf"))
-                    reads += ("atz",)
-                    clears += ("atz",)
-                if "q" in hops:
-                    clears += ("qz",)
-            if "xo" in hops and stage.name == "woa":
+                reads = tuple(r for r in reads if r not in ("atp", "atf")) + ("atz",)
+                clears = ("atz", "qz")
+            if stage.name == "woa":
                 reads += ("xoz",)
-            if "xo" in hops and stage.name == "wob":
+            if stage.name == "wob":
                 clears = ("xoz",)
-            if "wow" in hops and stage.name == "router":
-                clears = ("wowz",)
             return replace(stage, reads=reads, writes=writes, clears=clears)
 
         stages = tuple(zs(stage) for stage in stages)

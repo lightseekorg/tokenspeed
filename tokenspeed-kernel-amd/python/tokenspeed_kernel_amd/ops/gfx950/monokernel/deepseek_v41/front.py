@@ -648,29 +648,12 @@ def _qkv_rows(
         if RSX:
             acc = acc * rsxs[t].to(gl.float32, bitcast=True)[:, None]
         out_rows = ROW0 + t * 16 + cm
-        if _qkv_zs(mb.plan):
-            # Zero-sentinel words (core.att_zs): qn polls and zeroes the q
-            # columns, kv the kv columns.
-            live = out_rows < END
-            mb.store_zs(
-                "qkqz",
-                (out_rows * SPLITS + s) * Q_RANK + cn,
-                acc,
-                mask=live & (cn < Q_RANK),
-            )
-            mb.store_zs(
-                "qkkz",
-                (out_rows * SPLITS + s) * KV_DIM + cn - Q_RANK,
-                acc,
-                mask=live & (cn >= Q_RANK),
-            )
-        else:
-            mb.put(
-                "qkvp",
-                mb.row_offset(out_rows) + s * QKV + cn,
-                acc,
-                mask=out_rows < END,
-            )
+        mb.put(
+            "qkvp",
+            mb.row_offset(out_rows) + s * QKV + cn,
+            acc,
+            mask=out_rows < END,
+        )
 
 
 @gluon.jit
@@ -734,33 +717,17 @@ def _qkv_row(mb, row, col0, N: gl.constexpr, GROUP: gl.constexpr = True):
     pl: gl.constexpr = _poll_layout(GP, gl.num_warps())
     g = gl.arange(0, GP, gl.SliceLayout(1, pl))[:, None]
     j = gl.arange(0, 32, gl.SliceLayout(0, pl))[None, :]
+    at = mb.row_offset(row) + col0 + gl.minimum(g, G - 1) * 32 + j
     SPLITS: gl.constexpr = qkv_splits(qkv_rows(mb.plan))
-    if _qkv_zs(mb.plan):
-        # Zero-sentinel words (_qkv_rows): the waves past G poll group G - 1
-        # (every wave spins), then this row's words are zeroed (each has
-        # this task as its one reader).
-        REGION: gl.constexpr = "qkqz" if col0 == 0 else "qkkz"
-        at = row * (SPLITS * N) + gl.minimum(g, G - 1) * 32 + j
-        indices = ()
-        for k in gl.static_range(SPLITS):
-            indices += (at + k * N,)
-        got = mb.poll_mixed((REGION,) * SPLITS, indices)
-        # The waves past G poll group G - 1 too: every wave has its words
-        # before any zeroes them.
-        gl.barrier()
-        for k in gl.static_range(SPLITS):
-            mb.rearm_zs(REGION, indices[k], mask=(g < G) & (j >= 0))
-    else:
-        at = mb.row_offset(row) + col0 + gl.minimum(g, G - 1) * 32 + j
-        regions: gl.constexpr = ("qkvp",) * SPLITS
-        indices = ()
-        for k in gl.static_range(SPLITS):
-            indices += (at + k * QKV,)
-        NW: gl.constexpr = gl.num_warps()
-        hl = gl.arange(0, 64 * NW, mailbox.lane_layout(NW))
-        got = mb.poll_many_waves(
-            regions, indices, ((hl // 64) * (GP // NW) < G).to(gl.int32)
-        )
+    regions: gl.constexpr = ("qkvp",) * SPLITS
+    indices = ()
+    for k in gl.static_range(SPLITS):
+        indices += (at + k * QKV,)
+    NW: gl.constexpr = gl.num_warps()
+    hl = gl.arange(0, 64 * NW, mailbox.lane_layout(NW))
+    got = mb.poll_many_waves(
+        regions, indices, ((hl // 64) * (GP // NW) < G).to(gl.int32)
+    )
     x = got[0].to(gl.float32, bitcast=True)
     for k in gl.static_range(1, SPLITS):
         x += got[k].to(gl.float32, bitcast=True)
@@ -820,13 +787,7 @@ def qn_stage(
     else:
         mb.store_words("qw", rw + wg * 8 + wj, words, mask=wg < G)
         mb.store_words("qw", rw + Q_RANK // 4 + ei, e, mask=ei < G // 4)
-        if _qw_zs(mb.plan):
-            # Zero-sentinel words too (core.att_zs): wqb polls them, att
-            # zeroes them.
-            zw = row * qw_zs_row()
-            mb.store_zs("qwz", zw + wg * 8 + wj, words, mask=wg < G)
-            mb.store_zs("qwz", zw + Q_RANK // 4 + ei, e, mask=ei < G // 4)
-        elif schedule.rows(mb.plan) <= 8:
+        if schedule.rows(mb.plan) <= 8:
             # Tagged pairs too: wqb polls them (shared.poll_steps).
             mb.put("qwp", mb.row_offset(row) + wg * 8 + wj, words, mask=wg < G)
             mb.put("qwp", mb.row_offset(row) + Q_RANK // 4 + ei, e, mask=ei < G // 4)
@@ -1151,12 +1112,7 @@ def wqb_spread_stage(
         (d - (HEAD_DIM - ROPE_DIM)) // 2,
         (d >= HEAD_DIM - ROPE_DIM) & (r < R) & live,
     )
-    if _qw_zs(mb.plan):
-        a_smem, s_smem = shared.poll_steps(
-            mb, "qwz", Q_RANK // 4, Q_RANK // 32, True, 0, qw_zs_row()
-        )
-    else:
-        a_smem, s_smem = shared.poll_steps(mb, "qwp", Q_RANK // 4, Q_RANK // 32, True)
+    a_smem, s_smem = shared.poll_steps(mb, "qwp", Q_RANK // 4, Q_RANK // 32, True)
     mb.stamp(STAGE, trace.READY)
     chain = shared._chain_one_split(a_smem, s_smem, wts)
     even, odd = gl.split(
@@ -1181,45 +1137,10 @@ def wqb_spread_stage(
     mb.stamp(STAGE, trace.END)
 
 
-def zs_fixed() -> tuple[tuple[str, int], ...]:
-    """The front's fixed regions of zero-sentinel words (``core.att_zs``):
-    qkv's split partials of 8 rows, the q columns (``qkqz``) and the kv
-    columns (``qkkz``), each [row][split][column]."""
-    splits = 2  # qkv_splits up to 8 rows
-    return (
-        ("qkqz", 8 * splits * int(Q_RANK) // 2),
-        ("qkkz", 8 * splits * int(KV_DIM) // 2),
-        ("qwz", 8 * qw_zs_row() // 2),
-    )
-
-
-@gluon.constexpr_function
-def qw_zs_row():
-    """Words of a row in ``qwz``: qn's code words, then its exponents 4 a
-    word (``qwp``'s layout)."""
-    return int(Q_RANK) // 4 + int(Q_RANK) // 128
-
-
-@gluon.constexpr_function
-def _qw_zs(plan):
-    """Whether qn stores wqb's input as zero-sentinel words (``qwz``,
-    zeroed by att) rather than tagged pairs (``qwp``)."""
-    p = plan.plan
-    return p.has_stage("qn") and "qwz" in p.stage("qn").writes
-
-
-@gluon.constexpr_function
-def _qkv_zs(plan):
-    """Whether qkv stores its split partials as zero-sentinel words (qn's
-    in ``qkqz``, kv's in ``qkkz``) rather than tagged pairs (``qkvp``)."""
-    p = plan.plan
-    return p.has_stage("qkv") and "qkqz" in p.stage("qkv").writes
-
-
 @gluon.constexpr_function
 def _q_zs(plan):
     """Whether wqb stores the rotated query as zero-sentinel words in
-    ``qz`` (``layer.layer_plan``'s ATT_ZS knob)."""
+    ``qz`` (``layer.layer_plan``: a plain front up to 8 rows at TP4)."""
     p = plan.plan
     return p.has_stage("wqb") and "qz" in p.stage("wqb").writes
 

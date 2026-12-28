@@ -711,14 +711,13 @@ def zs_dec(e):
 
 
 @gluon.constexpr_function
-def _poll_mixed_constraints(groups, stuck, stage=False, spin=False):
+def _poll_mixed_constraints(groups, stuck, stage=False):
     """Constraints of a :func:`_poll_mixed` of ``groups`` index tensors:
     those of :func:`_poll_constraints` with every wave spinning (no spin
     flag), so the timeout shift's entry names the clobbers. With ``stuck``
     the record buffer's address and the wave's record offset follow the tag,
     and the record's stores clobber EXEC. With ``stage`` (a stuck record of
-    words alone) one more scratch VGPR pair follows the scratch operands.
-    With ``spin`` (:func:`_pre_poll_zs`) the wave's spin flag comes last."""
+    words alone) one more scratch VGPR pair follows the scratch operands."""
     clobbers = "~{vcc},~{scc},~{exec}" if stuck else "~{vcc},~{scc}"
     return (
         ("=&v",) * groups
@@ -726,8 +725,7 @@ def _poll_mixed_constraints(groups, stuck, stage=False, spin=False):
         + (("=&v",) if stage else ())
         + ("v",) * groups
         + (("s", "s", "s") if stuck else ("s",))
-        + ("n",)
-        + _poll_tail(spin, clobbers)
+        + ("n", "n," + clobbers)
     )
 
 
@@ -746,14 +744,13 @@ def _poll_mixed_types(pairs, words, num_warps, stage=False):
 
 
 @gluon.constexpr_function
-def _poll_mixed_asm(outputs, inputs, pair_groups, stuck, spin=False):
+def _poll_mixed_asm(outputs, inputs, pair_groups, stuck):
     """:func:`_poll_loop` over a thread's tagged pairs (the first
     ``pair_groups`` operand groups: ``sc1`` loads, in when the tag half
     matches) and zero-sentinel words (the other groups: ``sc0 sc1`` loads,
     past the L2 that another XCD's store does not update, in when not 0).
 
-    Every wave spins, or with ``spin`` the waves whose spin flag (the last
-    input) is not zero. The wave leaves only after a check, made once every
+    Every wave spins. The wave leaves only after a check, made once every
     load has returned, finds all of its lanes' pairs and words in; the
     caller uses the registers that check read. A retry reloads only the
     late lanes of each operand: a pair or word, once in, keeps its value for
@@ -761,16 +758,6 @@ def _poll_mixed_asm(outputs, inputs, pair_groups, stuck, spin=False):
     word, after its last use), so a value kept from an earlier try is the
     value a reload would read.
     """
-    lines = []
-    if spin:
-        # As _poll_asm's: branch on SCC, not VCCZ.
-        (flag,) = inputs[-1]
-        inputs = inputs[:-1]
-        lines += [
-            f"v_cmp_ne_u32 vcc, 0, {flag}",
-            "s_cmp_eq_u64 vcc, 0",
-            "s_cbranch_scc1 2f",
-        ]
     (poll_check,), (timeout_shift,) = inputs[-2:]
     inputs = inputs[:-2]
     groups = len(inputs) - (3 if stuck else 1)
@@ -800,8 +787,7 @@ def _poll_mixed_asm(outputs, inputs, pair_groups, stuck, spin=False):
         for w, a in zip(words, word_ptrs)
     ]
     return "\n".join(
-        lines
-        + _poll_loop(
+        _poll_loop(
             operands, tmp, acc, retries, save, start, poll_check, timeout_shift, record
         )
     )
@@ -899,60 +885,6 @@ def _poll_mixed_asm_stuck_2(outputs, inputs):
 @gluon.constexpr_function
 def _poll_mixed_asm_stuck_3(outputs, inputs):
     return _poll_mixed_asm(outputs, inputs, 3, True)
-
-
-@gluon.constexpr_function
-def _poll_words_asm_spin(outputs, inputs):
-    return _poll_mixed_asm(outputs, inputs, 0, False, True)
-
-
-@gluon.constexpr_function
-def _poll_words_asm_stuck_spin(outputs, inputs):
-    return _poll_mixed_asm(outputs, inputs, 0, True, True)
-
-
-@gluon.jit
-def _pre_poll_zs(scratch, words, tag, stuck, plan: gl.constexpr):
-    """Wave 0 spins until the zero-sentinel words at ``words`` (word offsets
-    from ``scratch``, in :func:`lane_layout`) are not 0, then the CTA waits
-    at a barrier: :func:`_pre_poll` for words."""
-    lanes = gl.arange(0, 64 * gl.num_warps(), lane_layout(gl.num_warps()))
-    spin = (lanes < 64).to(gl.int32)
-    ptr = scratch.to(gl.pointer_type(gl.int32), bitcast=True) + words
-    tag64 = tag.to(gl.int64) & 0xFFFFFFFF
-    pairs = ()
-    held = (words,)
-    if stuck is None:
-        gl.inline_asm(
-            _poll_words_asm_spin,
-            _poll_mixed_constraints(1, False, False, True),
-            (
-                ptr,
-                tag64,
-                schedule.poll_check(plan),
-                schedule.poll_timeout_shift(plan),
-                spin,
-            ),
-            _poll_mixed_types(pairs.type, held.type, gl.num_warps()),
-            is_pure=False,
-        )
-    else:
-        gl.inline_asm(
-            _poll_words_asm_stuck_spin,
-            _poll_mixed_constraints(1, True, True, True),
-            (
-                ptr,
-                tag64,
-                stuck.to(gl.int64, bitcast=True),
-                _stuck_slot(),
-                schedule.poll_check(plan),
-                schedule.poll_timeout_shift(plan),
-                spin,
-            ),
-            _poll_mixed_types(pairs.type, held.type, gl.num_warps(), True),
-            is_pure=False,
-        )
-    gl.barrier()
 
 
 @gluon.jit
@@ -1835,26 +1767,6 @@ class Mailbox:
         for k in gl.static_range(PAIRS, len(regions)):
             out += (zs_dec(got[k]),)
         return out
-
-    @gluon.jit
-    def pre_poll_zs(self, region: gl.constexpr, hints):
-        """:meth:`pre_poll` for zero-sentinel words: wave 0 spins until the
-        words ``hints`` of fixed region ``region`` (from the region's start,
-        in :func:`lane_layout`; one word a producer) are not 0, then the CTA
-        waits at a barrier. A throttle only: the poll after it checks every
-        word."""
-        gl.static_assert(
-            schedule.is_fixed(self.plan, region),
-            "zero-sentinel words need a fixed region",
-        )
-        self._check_fixed()
-        _pre_poll_zs(
-            self.scratch,
-            hints + 2 * schedule.region(self.plan, region),
-            self.tag,
-            self.stuck,
-            self.plan,
-        )
 
     @gluon.jit
     def rearm_zs(self, region: gl.constexpr, index, mask=None):

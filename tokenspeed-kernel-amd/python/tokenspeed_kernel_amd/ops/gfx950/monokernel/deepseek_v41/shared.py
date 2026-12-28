@@ -348,12 +348,7 @@ def poll_steps(
     em = gl.arange(0, 8, gl.SliceLayout(1, gl.SliceLayout(2, el)))[:, None, None]
     et = gl.arange(0, SP, gl.SliceLayout(0, gl.SliceLayout(2, el)))[None, :, None]
     ej = gl.arange(0, J, gl.SliceLayout(0, gl.SliceLayout(1, el)))[None, None, :]
-    if PACKED and ZS_ROW:
-        eat = (
-            gl.where(em < R, em * ZS_ROW + CODE_WORDS + gl.minimum(et, NS - 1) + ej, 0)
-            + BASE
-        )
-    elif PACKED:
+    if PACKED:
         eat = mb.row_offset(em) + BASE + CODE_WORDS + gl.minimum(et, NS - 1) + ej
     elif ZS_ROW:
         eat = (
