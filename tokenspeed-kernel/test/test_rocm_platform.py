@@ -53,6 +53,7 @@ def detect_amd():
 @pytest.mark.parametrize(
     "arch,version,generation",
     [
+        ("gfx1100", ArchVersion(11, 0), "RDNA3"),
         ("gfx1151", ArchVersion(11, 5), "RDNA 3.5"),
         ("gfx1201", ArchVersion(12, 0), "RDNA4"),
     ],
@@ -72,7 +73,7 @@ def test_rdna_detection(detect_amd, arch, version, generation, suffix):
     assert not platform.is_cdna5_plus
 
 
-@pytest.mark.parametrize("arch", ["gfx1151", "gfx1201"])
+@pytest.mark.parametrize("arch", ["gfx1100", "gfx1151", "gfx1201"])
 def test_rdna_uses_portable_capabilities(detect_amd, arch):
     platform = detect_amd(arch)
     assert CapabilityRequirement(vendors=frozenset({"amd"})).satisfied_by(platform)
@@ -110,6 +111,32 @@ def test_cdna_detection_is_preserved(detect_amd, arch, version, generation, cdna
     assert platform.sm_features == frozenset(
         {"tensor_core:f16", "tensor_core:f8", "tensor_core:f4", "memory:async_copy"}
     )
+
+
+@pytest.mark.parametrize(
+    "arch,own_version,other_version",
+    [
+        ("gfx1100", ArchVersion(11, 0), ArchVersion(11, 5)),
+        ("gfx1151", ArchVersion(11, 5), ArchVersion(11, 0)),
+        ("gfx1151", ArchVersion(11, 5), ArchVersion(12, 0)),
+        ("gfx1201", ArchVersion(12, 0), ArchVersion(11, 5)),
+        ("gfx1100", ArchVersion(11, 0), ArchVersion(12, 0)),
+        ("gfx1201", ArchVersion(12, 0), ArchVersion(11, 0)),
+    ],
+)
+def test_rdna_generation_kernels_stay_separate(
+    detect_amd, arch, own_version, other_version
+):
+    # Kernels pinned to one RDNA generation, such as the gfx120x Gluon GEMMs,
+    # must not be selected on a different generation.
+    platform = detect_amd(arch)
+    amd = frozenset({"amd"})
+    assert CapabilityRequirement(
+        vendors=amd, min_arch_version=own_version, max_arch_version=own_version
+    ).satisfied_by(platform)
+    assert not CapabilityRequirement(
+        vendors=amd, min_arch_version=other_version, max_arch_version=other_version
+    ).satisfied_by(platform)
 
 
 @pytest.mark.parametrize("arch", ["gfx1150", "gfx9999"])

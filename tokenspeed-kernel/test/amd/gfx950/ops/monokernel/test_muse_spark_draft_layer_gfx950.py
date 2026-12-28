@@ -23,7 +23,6 @@
 from __future__ import annotations
 
 import contextlib
-import socket
 from datetime import timedelta
 
 import dflash2_draft_reference as ref
@@ -32,13 +31,14 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from tokenspeed_kernel.benchmark import muse_spark_monokernel_gluon as gluon_inputs
-from utils import assert_no_triton_compile, is_cdna4
+from utils import assert_no_triton_compile, file_rendezvous, is_cdna4
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
 import muse_spark_standins as standins  # noqa: E402
 from monokernel_testing import payloads  # noqa: E402
+from monokernel_testing import words as plain_words  # noqa: E402
 from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
     IrisGroup,
     get_or_create_context,
@@ -46,6 +46,7 @@ from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (  # noqa: E402
     draft_attn,
     draft_layer,
+    draft_mlp,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
     Plan,
@@ -54,6 +55,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (  # noqa: E402
 
 WORLD, HIDDEN, OWNED, HEAD, HALF, Q_HEADS = 8, ref.HIDDEN, 1024, 128, 64, 8
 PAGE = int(draft_attn.PAGE)
+OWNED_COEFS = int(draft_mlp.OWNED_COEFS)
 ALL = tuple(range(WORLD))
 
 
@@ -83,6 +85,11 @@ def _inputs(prefix: int, rank: int, rows: int, device, present):
         part[:, absent] = 0
     host["parts"] = parts
     host["residual"][:, absent] = 0
+    # The coefficients those ranks compute are zero too.
+    absent_coefs = standins.absent_columns(ref.COEFFICIENTS, OWNED_COEFS, present)
+    for name in ("a_coef", "m_coef"):
+        host[name] = host[name].clone()
+        host[name][absent_coefs] = 0
     for name in ("o_w", "down_w"):
         host[name] = host[name].clone()
         host[name][absent] = 0  # the rows that write the absent columns
@@ -105,7 +112,7 @@ def _gather(t: torch.Tensor, present) -> list[torch.Tensor]:
     return whole
 
 
-def _worker(me: int, port: int, prefix: int, present) -> None:
+def _worker(me: int, init_method: str, prefix: int, present) -> None:
     """``present``: None for the whole TP8 group, one process a rank; or the
     two rank programs that run (process ``me`` runs ``present[me]``) in a
     zero-shard model (:func:`_inputs`) whose other ranks' puts (exactly
@@ -114,7 +121,7 @@ def _worker(me: int, port: int, prefix: int, present) -> None:
     torch.cuda.set_device(me)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=me,
         world_size=WORLD if present is None else len(present),
         timeout=timedelta(seconds=300),
@@ -216,7 +223,7 @@ def _check(p, scratch, step, layer, host, rt, rank, rows, present) -> None:
         host["parts"], host["residual"], host["in_gain"], round_tp_sum=True
     )
     h = bf("ahin", HIDDEN // 2, copy=copy)
-    cpart = words("acpart", 2 * ref.COEFFICIENTS).view(torch.float32)
+    cpart = words("acpart", 2 * ref.COEFFICIENTS, copy=copy).view(torch.float32)
     adl = (cpart[:, : ref.COEFFICIENTS] + cpart[:, ref.COEFFICIENTS :]).to(
         torch.bfloat16
     )
@@ -224,6 +231,10 @@ def _check(p, scratch, step, layer, host, rt, rank, rows, present) -> None:
         adl, (h.float() @ host["a_coef"].float().T).to(torch.bfloat16)
     )
     a_delta = adl.view(rows, 2, ref.TAPS, ref.GROUPS)
+    ref.assert_bf16_close(
+        bf("ahc", HIDDEN // 2),
+        ref.grouped_conv(h, a_delta[:, 0], host["a_base"][0]),
+    )
     ao = bf("ao", Q_HEADS * HALF).view(rows, -1)
     attn_part = ref.grouped_conv(
         (ao.float() @ host["o_w"].float().T).to(torch.bfloat16),
@@ -245,7 +256,7 @@ def _check(p, scratch, step, layer, host, rt, rank, rows, present) -> None:
         assert not want_h[:, absent].float().any()
         assert not hin[:, absent].float().any()
     # The MLP half's stages on the kernel's own input.
-    mcp = words("cpart", 2 * ref.COEFFICIENTS).view(torch.float32)
+    mcp = words("cpart", 2 * ref.COEFFICIENTS, copy=copy).view(torch.float32)
     mdl = (mcp[:, : ref.COEFFICIENTS] + mcp[:, ref.COEFFICIENTS :]).to(torch.bfloat16)
     ref.assert_bf16_close(
         mdl, (hin.float() @ host["m_coef"].float().T).to(torch.bfloat16)
@@ -253,6 +264,24 @@ def _check(p, scratch, step, layer, host, rt, rank, rows, present) -> None:
     m_delta = mdl.view(rows, 2, ref.TAPS, ref.GROUPS)
     hc = bf("hc", HIDDEN // 2)
     ref.assert_bf16_close(hc, ref.grouped_conv(hin, m_delta[:, 0], host["m_base"][0]))
+    # Check all K parts before their reduction, including the final
+    # gate/up round that only half of the CTAs execute.
+    width = 2 * ref.INTER_RANK
+    assert torch.all(payloads(scratch, p, "gflag", 16 * width // 128, tag) == 1)
+    parts = (
+        torch.stack(
+            [
+                plain_words(scratch, p, "gpart", 16 * width, row=r).cpu()
+                for r in range(rows)
+            ]
+        )
+        .view(torch.float32)
+        .view(rows, 16, width)
+    )
+    for k in range(16):
+        cols = slice(k * 512, (k + 1) * 512)
+        expected = hc[:, cols].float() @ host["gu_w"][:, cols].float().T
+        torch.testing.assert_close(parts[:, k], expected, atol=2e-5, rtol=2e-5)
     act = bf("act", ref.INTER_RANK // 2)
     gate, up = (
         (hc.float() @ host["gu_w"].float().T)
@@ -261,7 +290,10 @@ def _check(p, scratch, step, layer, host, rt, rank, rows, present) -> None:
         .split(ref.INTER_RANK, dim=-1)
     )
     ref.assert_bf16_close(act, (torch.nn.functional.silu(gate) * up).to(torch.bfloat16))
-    partial = (act.float() @ host["down_w"].float().T).to(torch.bfloat16)
+    dpart = words("dpart", 7 * HIDDEN).view(torch.float32).view(rows, 7, HIDDEN)
+    projected = act.float() @ host["down_w"].float().T
+    torch.testing.assert_close(dpart.sum(dim=1), projected, atol=5e-5, rtol=5e-5)
+    partial = projected.to(torch.bfloat16)
     mlp_part = ref.grouped_conv(partial, m_delta[:, 1], host["m_base"][1])
     if rt["normed"] is None:
         ref.assert_bf16_close(rt["out"].cpu(), mlp_part)
@@ -281,10 +313,8 @@ def test_draft_layer_in_one_launch_hands_the_attention_partial_to_the_mlp(
 ):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_worker, args=(port, prefix, None), nprocs=WORLD, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(_worker, args=(init_method, prefix, None), nprocs=WORLD, join=True)
 
 
 @pytest.mark.parametrize("present", standins.PAIRS, ids=standins.PAIR_IDS)
@@ -302,14 +332,12 @@ def test_draft_layer_in_one_launch_hands_the_attention_partial_to_the_mlp_on_two
     muse_spark_standins)."""
     if torch.cuda.device_count() < 2:
         pytest.skip("requires 2 GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_worker, args=(port, prefix, present), nprocs=2, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(_worker, args=(init_method, prefix, present), nprocs=2, join=True)
 
 
 def _two_requests_worker(
-    me: int, port: int, prefixes: tuple[int, int], present
+    me: int, init_method: str, prefixes: tuple[int, int], present
 ) -> None:
     """``present``: None for the whole TP8 group, one process a rank; or the
     two rank programs that run (process ``me`` runs ``present[me]``) while
@@ -320,7 +348,7 @@ def _two_requests_worker(
     torch.cuda.set_device(me)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=me,
         world_size=WORLD if present is None else len(present),
         timeout=timedelta(seconds=300),
@@ -441,10 +469,13 @@ def test_draft_layer_of_two_requests_matches_a_launch_of_each(
     which runs per request (its own length, pages and keys)."""
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_two_requests_worker, args=(port, prefixes, None), nprocs=WORLD, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _two_requests_worker,
+            args=(init_method, prefixes, None),
+            nprocs=WORLD,
+            join=True,
+        )
 
 
 @pytest.mark.parametrize("present", standins.PAIRS, ids=standins.PAIR_IDS)
@@ -460,10 +491,13 @@ def test_draft_layer_of_two_requests_matches_a_launch_of_each_on_two_gpus(
     ones (see muse_spark_standins)."""
     if torch.cuda.device_count() < 2:
         pytest.skip("requires 2 GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_two_requests_worker, args=(port, prefixes, present), nprocs=2, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _two_requests_worker,
+            args=(init_method, prefixes, present),
+            nprocs=2,
+            join=True,
+        )
 
 
 def test_one_binary_serves_every_layer_step_and_length():

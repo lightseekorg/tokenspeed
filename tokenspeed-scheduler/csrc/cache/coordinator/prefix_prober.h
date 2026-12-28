@@ -37,7 +37,6 @@
 #include <vector>
 
 #include "cache/coordinator/admission_types.h"
-#include "cache/coordinator/cache_evictor.h"
 #include "cache/coordinator/cache_store.h"
 #include "cache/core/cache_types.h"
 #include "cache/prefix/prefix_hasher.h"
@@ -47,7 +46,7 @@ namespace tokenspeed {
 
 class PrefixProber {
 public:
-    PrefixProber(const CacheStore& store, const CacheEvictor& evictor) : store_{store}, evictor_{evictor} {}
+    explicit PrefixProber(const CacheStore& store) : store_{store} {}
     PrefixProber(const PrefixProber&) = delete;
     PrefixProber& operator=(const PrefixProber&) = delete;
 
@@ -178,7 +177,6 @@ private:
                                          std::span<const std::size_t> history_match_order) const;
 
     const CacheStore& store_;
-    const CacheEvictor& evictor_;
 };
 
 template <typename Visit>

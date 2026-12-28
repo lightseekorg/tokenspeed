@@ -32,12 +32,12 @@ from tokenspeed_kernel.ops.attention.prologue import qk_norm_rope
 from tokenspeed_kernel.ops.gemm.cuda import dsv3_router_gemm
 from tokenspeed_kernel.platform import current_platform
 from torch import nn
-from transformers import MiniMaxM3VLTextConfig
 from typing_extensions import override
 
 from tokenspeed.runtime.configs.minimax_m3_config import (
     MiniMaxM3Config,
     MiniMaxM3VisionConfig,
+    MiniMaxM3VLTextConfig,
 )
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.distributed.utils import divide
@@ -75,6 +75,7 @@ from tokenspeed.runtime.layers.rotary_embedding import get_rope
 from tokenspeed.runtime.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
 from tokenspeed.runtime.models.base import (
+    AuxCaptureCausalLMMixin,
     BaseCausalLM,
     BaseDecoderLayer,
     BaseTransformerModel,
@@ -471,7 +472,9 @@ class MiniMaxM3Attention(nn.Module):
         self.head_dim = config.head_dim
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
-        self.is_sparse = config.layer_types[layer_id] == "minimax_m3_sparse"
+        self.is_sparse = (
+            config.layer_types[layer_id] in config.runtime_attention_layer_types
+        )
         if self.is_sparse:
             # Sparse layers fuse the indexer's index_q/index_k into the QKV GEMM:
             # a single projection emits [q | k | v | index_q | index_k].
@@ -572,7 +575,7 @@ class MiniMaxM3Attention(nn.Module):
         return output
 
 
-class MiniMaxM3DecoderLayer(BaseDecoderLayer[MiniMaxM3VLTextConfig]):
+class MiniMaxM3DecoderLayer(BaseDecoderLayer["MiniMaxM3VLTextConfig"]):
     """Decoder layer selected as dense or MoE by ``mlp_layer_types``."""
 
     def __init__(
@@ -677,11 +680,10 @@ class MiniMaxM3Model(BaseTransformerModel):
         return GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
 
-class MiniMaxM3SparseForCausalLM(BaseCausalLM):
+class MiniMaxM3SparseForCausalLM(AuxCaptureCausalLMMixin, BaseCausalLM):
     """MiniMax-M3 text model with checkpoint-compatible weight loading."""
 
     model_cls = MiniMaxM3Model
-    supports_aux_capture = True
 
     # Ordered checkpoint->parameter-dict renames applied by load_weights.
     checkpoint_name_replacements = (

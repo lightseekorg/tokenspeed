@@ -26,6 +26,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from tokenspeed_kernel.ops.activation.triton import rmsnorm_gated_sigmoid
+from tokenspeed_kernel.platform import current_platform
 from torch import nn
 
 from tokenspeed.runtime.configs.glm53_flash_config import (
@@ -487,6 +489,85 @@ def test_kda_checkpoint_input_weights_load_into_one_projection(monkeypatch) -> N
     torch.testing.assert_close(attention.fused_qkvbfg_a_proj.weight, expected)
 
 
+class _FixedCoreBackend:
+    """Stands in for the KDA attention backend, whose caches are model-sized:
+    returns the given core rows."""
+
+    def __init__(self, core: torch.Tensor) -> None:
+        self.core = core
+
+    def forward(self, **_kwargs) -> torch.Tensor:
+        return self.core
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not current_platform().is_cdna4,
+    reason="the one-launch gate projection serves gfx950",
+)
+@pytest.mark.parametrize("rows", [1, 2, 6, 12, 16, 48])
+def test_kda_output_gate_projection_inside_the_gated_norm_keeps_the_bits(rows):
+    """Decode rows (2-16) project the output gate inside the gated norm's
+    launch; every row count gives the bits of ``g_b_proj`` followed by
+    ``rmsnorm_gated_sigmoid``, the output projection after both."""
+    # GLM-5.3-Flash's KDA at TP4: 16 local heads of 128.
+    config = _tiny_text_config()
+    config.hidden_size = 512
+    config.linear_attn_config = dict(
+        config.linear_attn_config, num_heads=16, head_dim=128
+    )
+    attention = Glm53FlashKDA(config, Mapping(rank=0, world_size=1), layer_id=0)
+    attention = attention.to("cuda")
+    generator = torch.Generator(device="cuda").manual_seed(rows)
+    with torch.no_grad():
+        for parameter in attention.parameters():
+            parameter.copy_(
+                torch.randn(parameter.shape, device="cuda", generator=generator).to(
+                    parameter.dtype
+                )
+                * 0.05
+            )
+        attention.o_norm.weight.add_(1)
+    for module in (
+        attention.fused_qkvbfg_a_proj,
+        attention.g_b_proj,
+        attention.o_proj,
+        attention.o_norm,
+    ):
+        module.to(torch.bfloat16)
+    hidden = torch.randn(
+        (rows, config.hidden_size), device="cuda", generator=generator
+    ).to(torch.bfloat16)
+    core = torch.randn((rows, 16 * 128), device="cuda", generator=generator)
+    core = core.to(torch.bfloat16)
+    ctx = ForwardContext(
+        attn_backend=_FixedCoreBackend(core),
+        token_to_kv_pool=None,
+        bs=1,
+        num_extends=0,
+        input_num_tokens=rows,
+        forward_mode=ForwardMode.DECODE,
+        output_layout=ForwardOutputLayout(0, 0, 1, rows),
+    )
+    positions = torch.zeros(rows, dtype=torch.int64, device="cuda")
+
+    actual = attention(positions, hidden, ctx, comm_manager=None, out=None)
+
+    g_a = attention.fused_qkvbfg_a_proj(hidden)[0].split(
+        attention.fused_qkvbfg_a_split_sizes, dim=-1
+    )[3]
+    assert attention._output_norm_projects_gate(g_a) == (2 <= rows <= 16)
+    gated = rmsnorm_gated_sigmoid(
+        core,
+        attention.g_b_proj(g_a)[0],
+        attention.o_norm.weight,
+        attention.o_norm.variance_epsilon,
+        16,
+        128,
+        enable_pdl=False,
+    )
+    assert torch.equal(actual, attention.o_proj(gated)[0])
+
+
 def test_text_and_nextn_model_hierarchies(monkeypatch) -> None:
     mapping = Mapping(rank=0, world_size=1)
     monkeypatch.setitem(global_server_args_dict, "mapping", mapping)
@@ -508,6 +589,69 @@ def test_text_and_nextn_model_hierarchies(monkeypatch) -> None:
         nextn.model.decoder.self_attn.kv_b_proj.prefix
         == "model.layers.4.self_attn.kv_b_proj"
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("rows", [0, 1, 3])
+def test_nextn_projects_normed_embedding_and_hidden(monkeypatch, rows) -> None:
+    """eh_proj of the concatenated enorm(embed(ids)), hnorm(hidden), the
+    draft's own whole token table gathered in the norm's launch (one rank:
+    the whole window)."""
+    mapping = Mapping(rank=0, world_size=1)
+    monkeypatch.setitem(global_server_args_dict, "mapping", mapping)
+    monkeypatch.setitem(global_server_args_dict, "attention_backend", "dsa")
+    monkeypatch.setitem(global_server_args_dict, "ep_num_redundant_experts", 0)
+    model = Glm53FlashForConditionalGenerationNextN(_tiny_config(), mapping).model
+    generator = torch.Generator().manual_seed(rows)
+    for module in (model.embed_tokens, model.enorm, model.hnorm, model.eh_proj):
+        module.to(device="cuda", dtype=torch.bfloat16)
+        for param in module.parameters():
+            param.data.copy_(torch.randn(param.shape, generator=generator) / 4 + 1)
+    vocab, hidden = model.embed_tokens.weight.shape
+    ids = torch.randint(0, vocab, (rows,), generator=generator).cuda()
+    # The captured hidden states as a row-strided view.
+    captured = torch.randn(rows, 3 * hidden, generator=generator).bfloat16().cuda()
+    captured = captured[:, hidden : 2 * hidden]
+
+    got, residual = model.project_embedding_and_hidden(ids, captured, ctx=None)
+    assert residual is None
+
+    embeds = model.embed_tokens.weight[ids]
+    normed = torch.cat((model.enorm(embeds), model.hnorm(captured)), dim=-1)
+    want = torch.nn.functional.linear(normed, model.eh_proj.weight)
+    assert got.shape == (rows, hidden) and got.dtype == torch.bfloat16
+    torch.testing.assert_close(got, want, rtol=2**-6, atol=2**-9)
+
+
+def test_nextn_keeps_its_whole_token_table_and_shares_the_head(monkeypatch) -> None:
+    """The draft loads the checkpoint's token table whole and shares only the
+    target's head."""
+    mapping = Mapping(rank=0, world_size=1)
+    monkeypatch.setitem(global_server_args_dict, "mapping", mapping)
+    monkeypatch.setitem(global_server_args_dict, "attention_backend", "dsa")
+    monkeypatch.setitem(global_server_args_dict, "ep_num_redundant_experts", 0)
+    draft = Glm53FlashForConditionalGenerationNextN(_tiny_config(), mapping)
+    assert draft.checkpoint_weight_name_filter(
+        "model.language_model.embed_tokens.weight"
+    )
+    assert draft.checkpoint_weight_name_filter(
+        "model.language_model.layers.4.eh_proj.weight"
+    )
+    assert not draft.checkpoint_weight_name_filter(
+        "model.language_model.layers.3.mlp.gate.weight"
+    )
+    own_embed = draft.model.embed_tokens.weight
+    vocab = draft.config.vocab_size
+    table = torch.randn(
+        vocab, own_embed.shape[1], generator=torch.Generator().manual_seed(0)
+    )
+    draft.load_weights([("model.language_model.embed_tokens.weight", table)])
+    assert torch.equal(own_embed[:vocab], table.to(own_embed.dtype))
+    target_embed = torch.zeros(2, own_embed.shape[1])
+    target_head = torch.nn.Parameter(torch.zeros_like(draft.lm_head.weight))
+    draft.set_embed_and_head(target_embed, target_head)
+    assert draft.model.embed_tokens.weight is own_embed
+    assert draft.lm_head.weight is target_head
 
 
 @pytest.mark.parametrize(

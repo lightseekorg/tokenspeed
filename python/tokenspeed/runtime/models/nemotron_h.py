@@ -813,7 +813,7 @@ class NemotronHModel(nn.Module):
             NemotronHBlock(
                 config,
                 mapping,
-                config.layers_block_type[i],
+                config.block_types[i],
                 config.cache_layer_ids[i],
                 i,
                 quant_config,

@@ -299,7 +299,11 @@ def test_gdn_retained_history_matches_recurrence_across_rounds(
     if batch_size > 2:
         # Compile the small launch tier before sweeping from the wide tier.
         verify(1, 0, scale=None)
-    with kernel_warmup(enabled=check_gate_alignment):
+    # CuTe tiers depend on the SM count, so one row fewer can select another tier
+    # than the full batch. Warm them all, as serving does, and leave that batch
+    # size unseen until the no-compile check.
+    cute_retained = kernel_supported("cute_dsl_gdn_decode_mtp_retained")
+    with kernel_warmup(enabled=check_gate_alignment or cute_retained):
         verify(batch_size, initial_accept, scale=None)
     platform = current_platform()
     full_wave_batch = 6 * platform.sm_count // value_heads
@@ -320,7 +324,7 @@ def test_gdn_retained_history_matches_recurrence_across_rounds(
                 gdn_retained_commit_kernel,
             )
         )
-        if kernel_supported("cute_dsl_gdn_decode_mtp_retained"):
+        if cute_retained:
             stack.enter_context(assert_no_cute_compile())
         if batch_size > 2:
             verify(batch_size - 1, 0, scale=None)
@@ -421,7 +425,7 @@ def test_retained_verify_takes_explicit_singleton_householder_axes():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
 def test_retained_round_reuses_kernels_for_different_batch_sizes():
     def round_state(batch, *, far_pages):
-        width, capacity, taps, dim, channels = 4, 9, 3, 32, 96
+        width, capacity, taps, dim, channels = 4, 9, 3, 96, 288
         slots = torch.arange(1, batch + 1, device="cuda", dtype=torch.int64)
         slot_state = torch.zeros((batch + 2, 2), device="cuda", dtype=torch.int32)
         slot_state[1 : batch + 1, 0] = 3
@@ -457,6 +461,9 @@ def test_retained_round_reuses_kernels_for_different_batch_sizes():
         states[1].fill_(3)
         conv.zero_()
         records = torch.zeros(1, batch + 2, capacity, 2 * dim + 1, device="cuda")
+        # A zero log decay and keys and corrections of 1/8 give exact sums
+        # even in the partial tiles at the edges of the page.
+        records[..., :-1] = 0.125
         ring = torch.ones(
             1, batch + 2, width + taps, channels, device="cuda", dtype=torch.bfloat16
         )
@@ -494,7 +501,10 @@ def test_retained_round_reuses_kernels_for_different_batch_sizes():
         lengths, slot_state, states, conv = round_state(3, far_pages=True)
     assert lengths.tolist() == [3, 0, 3]
     assert slot_state[1:4].tolist() == [[5, 2], [2, 5], [0, 0]]
-    torch.testing.assert_close(states[2:], torch.full_like(states[2:], 3))
+    # Copy, fold six records on overflow, and fold five on acceptance.
+    for page, folded in ((2, 0), (3, 6), (4, 5)):
+        expected = torch.full_like(states[page], 3 + folded / 64)
+        torch.testing.assert_close(states[page], expected, atol=0, rtol=0)
     torch.testing.assert_close(conv[:4], torch.zeros_like(conv[:4]))
     torch.testing.assert_close(conv[4], torch.ones_like(conv[4]))
 

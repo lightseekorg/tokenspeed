@@ -18,8 +18,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""The projected DSA decode at GLM-5.3's attention-TP shapes (8 or 16 heads
-of 256 values over a 512-wide latent): the split reduction and ``w_vc`` in
+"""The projected DSA decode with 8 or 16 heads
+of 256 values over a 512-wide latent: the split reduction and ``w_vc`` in
 one launch, against the decode then a float projection, and its optional FP8
 group outputs against the standalone token-group quantizer."""
 
@@ -41,6 +41,7 @@ from tokenspeed_kernel.ops.attention.dsa import (  # noqa: E402
     dsa_decode_projected_value_supported,
     dsa_prefill,
 )
+from tokenspeed_kernel.ops.attention.mla import mla_project_value  # noqa: E402
 from tokenspeed_kernel.ops.quantization.triton import (  # noqa: E402
     _fp8_token_group_quantize_kernel,
 )
@@ -71,7 +72,7 @@ def _supported(tokens: int, heads: int) -> bool:
     )
 
 
-def _inputs(tokens: int, heads: int, seed: int):
+def _inputs(tokens: int, heads: int, seed: int, *, dtype=torch.float8_e4m3fn):
     device = "cuda"
     generator = torch.Generator(device=device).manual_seed(seed)
     q = (
@@ -81,11 +82,11 @@ def _inputs(tokens: int, heads: int, seed: int):
             generator=generator,
         )
         * 0.5
-    ).to(torch.float8_e4m3fn)
+    ).to(dtype)
     kv_cache = (
         torch.randn((_SLOTS, _KV_LORA_RANK + _ROPE), device=device, generator=generator)
         * 0.5
-    ).to(torch.float8_e4m3fn)
+    ).to(dtype)
     # Full selections, a short one, a one-tile one and an empty row.
     topk_lens = torch.tensor(
         [(_TOPK, 1500, 33, 0)[row % 4] for row in range(tokens)],
@@ -97,7 +98,7 @@ def _inputs(tokens: int, heads: int, seed: int):
         topk_slots[row, :length] = torch.randperm(
             _SLOTS, device=device, generator=generator
         )[:length].to(torch.int32)
-    # GLM's absorbed w_vc: the K-major [heads, rank, value] view of a
+    # The K-major [heads, rank, value] view of a
     # contiguous [heads, value, rank] weight.
     value_weight = (
         (
@@ -498,6 +499,131 @@ def test_projected_fp8_decode_warmup_covers_every_token_count() -> None:
         run=lambda tokens: launch(tokens, warm=False),
         sweep=(1, 2, 4, 5, 16, 17, 31, 32, 40, 63, 64),
     )
+
+
+def _unsplit_latent(kwargs, *, k_scale):
+    q = kwargs["q"]
+    return gfx950_dsa._launch_dense_kv(
+        q,
+        kwargs["kv_cache"],
+        kwargs["topk_slots"],
+        kwargs["topk_lens"],
+        torch.empty_like(q[..., :_KV_LORA_RANK], memory_format=torch.contiguous_format),
+        num_kv_splits=1,
+        softmax_scale=kwargs["softmax_scale"] * k_scale,
+        kv_lora_rank=_KV_LORA_RANK,
+        qk_rope_head_dim=_ROPE,
+        is_prefill=False,
+        lse=None,
+        records=False,
+        workspace=None,
+        core="dense",
+        kv_stages=1,
+    )
+
+
+@pytest.mark.parametrize("topk", (2048, 2051))
+@pytest.mark.parametrize("rows", (1, 2, 4, 8, 16, 32, 64))
+def test_bf16_projected_decode_parity(rows, topk) -> None:
+    heads = 8
+    kwargs, weight = _inputs(rows, heads, seed=53, dtype=torch.bfloat16)
+    generator = torch.Generator(device="cuda").manual_seed(65)
+    kwargs["topk_slots"] = torch.randint(
+        0, _SLOTS, (rows, topk), dtype=torch.int32, device="cuda", generator=generator
+    )
+    kwargs["topk_lens"].fill_(topk)
+    gate = torch.randn(
+        (rows, heads * _VALUE), device="cuda", dtype=torch.bfloat16, generator=generator
+    )
+    out = torch.empty_like(gate)
+    codes, scales = _fp8_outputs(rows, heads)
+    k_scale = 0.75
+
+    def fused():
+        return dsa_decode_projected_value(
+            **kwargs,
+            value_weight=weight,
+            gate=gate,
+            out=out,
+            k_scale=k_scale,
+            fp8_out=codes,
+            fp8_scales_out=scales,
+        ).clone()
+
+    def separate():
+        latent = dsa_decode(**kwargs, sparse_kv_cache=None, k_scale=k_scale)
+        return mla_project_value(latent, weight, gate=gate, out=torch.empty_like(out))
+
+    expected = mla_project_value(
+        _unsplit_latent(kwargs, k_scale=k_scale),
+        weight,
+        gate=gate,
+        out=torch.empty_like(out),
+    )
+    for name, run in (("fused", fused), ("separate", separate)):
+        actual = run()
+        assert torch.equal(actual.view(torch.int16), run().view(torch.int16))
+        difference = actual.float() - expected.float()
+        max_abs = difference.abs().max().item()
+        rel_l2 = (difference.norm() / expected.float().norm()).item()
+        assert max_abs <= 2**-7 * expected.abs().max().item()
+        assert rel_l2 <= 2**-8
+    expected_codes, expected_scales = _quantize_reciprocal(out)
+    assert torch.equal(codes.view(torch.uint8), expected_codes.view(torch.uint8))
+    assert torch.equal(scales, expected_scales)
+
+
+@pytest.mark.parametrize(
+    ("kv_dtype", "delta", "expected_value"),
+    (
+        (torch.bfloat16, 2**-7, 2**-14),
+        (torch.float8_e4m3fn, 2**-3, 2**-10),
+        (torch.float8_e5m2, 2**-2, 2**-9),
+    ),
+)
+def test_projected_decode_split_cancellation(kv_dtype, delta, expected_value) -> None:
+    heads = 8
+    kwargs, weight = _inputs(1, heads, seed=53, dtype=torch.bfloat16)
+    kwargs["q"].zero_()
+    kv = kwargs["kv_cache"].zero_()
+    kv[:1024, 0] = 1
+    kv[1024:2048, 0] = -1
+    kv[:1024:64, 0] = 1 + delta
+    kwargs["kv_cache"] = kv.to(kv_dtype)
+    kwargs["topk_slots"] = torch.arange(_TOPK, device="cuda", dtype=torch.int32)[None]
+    weight.zero_()
+    weight[:, 0, 0] = 1
+    out = torch.empty((1, heads * _VALUE), device="cuda", dtype=torch.bfloat16)
+    expected = mla_project_value(
+        _unsplit_latent(kwargs, k_scale=1.0),
+        weight,
+        gate=None,
+        out=torch.empty_like(out),
+    )
+    exact = torch.zeros_like(out)
+    exact[:, ::_VALUE] = expected_value
+    assert torch.equal(expected, exact)
+    latent = dsa_decode(**kwargs, sparse_kv_cache=None)
+    separate = mla_project_value(latent, weight, gate=None, out=out)
+    assert torch.equal(separate.view(torch.int16), expected.view(torch.int16))
+    fused = dsa_decode_projected_value_supported(
+        tokens=1,
+        heads=heads,
+        topk=_TOPK,
+        q_dtype=torch.bfloat16,
+        kv_dtype=kv_dtype,
+        kv_lora_rank=_KV_LORA_RANK,
+        qk_rope_head_dim=_ROPE,
+        value_head_dim=_VALUE,
+        q_len_per_req=1,
+        gated=False,
+    )
+    assert fused == (kv_dtype == torch.bfloat16)
+    if fused:
+        actual = dsa_decode_projected_value(
+            **kwargs, value_weight=weight, gate=None, out=out
+        )
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
 
 def test_projected_decode_takes_fp8_codes_and_scales_together() -> None:

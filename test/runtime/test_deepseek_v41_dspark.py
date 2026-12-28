@@ -23,6 +23,7 @@
 DEEPSEEK_V41_REFERENCE_DIR enables JSON-only local checkpoint coverage.
 """
 
+import argparse
 import importlib.util
 import json
 import os
@@ -293,29 +294,42 @@ def dspark_backend_aliases():
 
 @pytest.mark.usefixtures("dspark_backend_aliases")
 @pytest.mark.parametrize(
-    "backend,role,replicated",
+    "backend,role,attn_tp,replicated",
     [
-        ("greedy", "null", False),
-        ("ascend_alias", "null", False),
-        ("flashinfer", "prefill", True),
-        ("flashinfer", "decode", True),
-        ("flashinfer_full", "null", True),
-        ("sonic_alias", "decode", True),
+        ("greedy", "null", 4, False),
+        ("ascend_alias", "null", 4, False),
+        ("flashinfer", "prefill", 4, True),
+        ("flashinfer", "decode", 4, True),
+        ("flashinfer_full", "null", 4, True),
+        ("sonic_alias", "decode", 4, True),
+        ("greedy", "decode", 1, True),
+        ("flashinfer", "decode", 1, True),
     ],
 )
-def test_tp_markov_projection_loading(monkeypatch, backend, role, replicated):
+def test_tp_markov_projection_loading(monkeypatch, backend, role, attn_tp, replicated):
     from test.runtime.test_deepseek_v41_model import _mock_loader_hardware
 
     from tokenspeed.runtime.configs.deepseek_v41_config import DeepseekV41Config
+    from tokenspeed.runtime.distributed.mapping import Mapping
 
     config = _draft_config()
-    mapping = _mapping(2, 4, 4)
+    config.vocab_size = 500 if attn_tp == 1 else 512
+    mapping = Mapping(
+        rank=2,
+        world_size=4,
+        attn_tp_size=attn_tp,
+        attn_dp_size=4 // attn_tp,
+        dense_tp_size=attn_tp,
+        lm_head_tp_size=4,
+        moe_ep_size=4,
+    )
     _mock_loader_hardware(monkeypatch, mapping)
     monkeypatch.setitem(global_server_args_dict, "sampling_backend", backend)
     monkeypatch.setitem(global_server_args_dict, "disaggregation_mode", role)
     model = DeepseekV41ForCausalLMDSpark(
         DeepseekV41Config(text_config=vars(config)), mapping, _quant()
     )
+    assert model.lm_head.weight.shape[0] == 512 // 4
     weights = _draft_checkpoint(model.model)
     projection = weights["mtp.2.markov_head.head.weight"]
     projection[:, 0] = torch.arange(config.vocab_size)
@@ -992,11 +1006,19 @@ def _assert_drafts_follow_their_rows(adapter, windows, pool, *, sampled):
         result = draft().clone()
         if sampled and order == [0, 1, 2] and not packed and state_write_slots is None:
             expected_q = drafter.runtime_states.draft_probs[1:4, :block].clone()
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                draft()
+            torch.cuda.current_stream().wait_stream(stream)
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
+            with torch.cuda.graph(graph, stream=stream):
                 captured = draft()
             drafter.runtime_states.draft_probs[1:4, :block].zero_()
-            graph.replay()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                graph.replay()
+            torch.cuda.current_stream().wait_stream(stream)
             torch.testing.assert_close(captured, result, rtol=0, atol=0)
             torch.testing.assert_close(
                 drafter.runtime_states.draft_probs[1:4, :block],
@@ -1004,6 +1026,7 @@ def _assert_drafts_follow_their_rows(adapter, windows, pool, *, sampled):
                 rtol=0,
                 atol=0,
             )
+            stream.synchronize()
             graph.reset()
         if drafter.confidence_scores is not None:
             expected = adapter.model.confidence_logits(
@@ -1268,6 +1291,95 @@ def test_online_eplb_draft_choice(dspark_checkpoint_dir):
     args.eplb_balance_draft = True
     placement = build_expert_placement(args, draft, draft=True)
     assert placement.num_logical_experts == draft.hf_text_config.dspark_n_routed_experts
+
+
+def test_draft_ep_num_redundant_experts_placement_and_cli(dspark_checkpoint_dir):
+    """Verify draft EP redundancy sizing, CLI parsing, and no-balance-draft."""
+    parser = argparse.ArgumentParser()
+    ServerArgs.add_cli_args(parser)
+    opts = parser.parse_args(
+        ["--model", dspark_checkpoint_dir, "--draft-ep-num-redundant-experts", "64"]
+    )
+    assert opts.draft_ep_num_redundant_experts == 64
+
+    with pytest.raises(ValueError, match="non-negative"):
+        ServerArgs(
+            model=dspark_checkpoint_dir,
+            data_parallel_size=2,
+            ep_size=2,
+            draft_ep_num_redundant_experts=-1,
+        )
+    with pytest.raises(ValueError, match="ep_size=1"):
+        ServerArgs(
+            model=dspark_checkpoint_dir,
+            draft_ep_num_redundant_experts=2,
+            ep_dispatch_algorithm="static",
+        )
+
+    # Draft-only redundancy keeps target unplaced and gives draft static slots.
+    draft_only = ServerArgs(
+        model=dspark_checkpoint_dir,
+        device="cpu",
+        data_parallel_size=2,
+        ep_size=2,
+        speculative_algorithm="DSPARK",
+        draft_ep_num_redundant_experts=4,
+    )
+    draft_only.mapping.rank = 0
+    assert draft_only.ep_dispatch_algorithm == "static"
+    target = ModelConfig(
+        draft_only.model, model_override_args="{}", server_args=draft_only
+    )
+    draft = ModelConfig(
+        draft_only.model,
+        model_override_args="{}",
+        server_args=draft_only,
+        is_draft_worker=True,
+    )
+    assert build_expert_placement(draft_only, target, draft=False) is None
+    draft_pl = build_expert_placement(draft_only, draft, draft=True)
+    assert draft_pl is not None
+    assert (
+        draft_pl.num_physical_experts
+        == draft.hf_text_config.dspark_n_routed_experts + 4
+    )
+    assert draft_pl.physical_load is None
+
+    # Independent target/draft redundancy under online EPLB with draft
+    # rebalancing off keeps draft load counters disabled.
+    no_bal = ServerArgs(
+        model=dspark_checkpoint_dir,
+        device="cpu",
+        data_parallel_size=2,
+        ep_size=2,
+        speculative_algorithm="DSPARK",
+        enable_eplb=True,
+        eplb_balance_draft=False,
+        ep_num_redundant_experts=2,
+        draft_ep_num_redundant_experts=4,
+        ep_dispatch_algorithm="static",
+        expert_distribution_recorder_mode="stat",
+        eplb_rebalance_num_iterations=10,
+    )
+    no_bal.mapping.rank = 0
+    target_pl = build_expert_placement(no_bal, target, draft=False)
+    draft_static = build_expert_placement(no_bal, draft, draft=True)
+    assert target_pl is not None and target_pl.physical_load is not None
+    assert target_pl.num_physical_experts == target.hf_text_config.n_routed_experts + 2
+    assert draft_static is not None and draft_static.physical_load is None
+    assert (
+        draft_static.num_physical_experts
+        == draft.hf_text_config.dspark_n_routed_experts + 4
+    )
+
+    # With --eplb-balance-draft, draft gets its own redundancy and counters.
+    no_bal.eplb_balance_draft = True
+    draft_bal = build_expert_placement(no_bal, draft, draft=True)
+    assert draft_bal is not None and draft_bal.physical_load is not None
+    assert (
+        draft_bal.num_physical_experts
+        == draft.hf_text_config.dspark_n_routed_experts + 4
+    )
 
 
 def test_checkpoint_model_config_and_no_draft_paged_attention(
@@ -1896,6 +2008,7 @@ def test_adaptive_v41_launch_contract(field, value):
     args.disable_prefill_graph = True
     args.grammar_backend = "none"
     args.mapping = _mapping(0, 1, 1)
+    args.normalize_adaptive_verify()
     if field is not None:
         setattr(args, field, value)
         with pytest.raises(ValueError):
@@ -1904,6 +2017,7 @@ def test_adaptive_v41_launch_contract(field, value):
         args.validate_dsv41_adaptive_dspark()
     # With no opt-in, existing launch configurations incur no new restrictions.
     args.enable_dsv41_adaptive_dspark = False
+    args.enable_adaptive_verify = False
     args.validate_dsv41_adaptive_dspark()
     sonic_args = ServerArgs.__new__(ServerArgs)
     sonic_args.enable_dsv41_adaptive_dspark = True
@@ -2024,7 +2138,7 @@ def test_small_or_padded_batches_keep_full_verification(actual, padded):
     drafter.spec_num_tokens = 6
     drafter.block_size = 5
     drafter.adaptive_verify = drafter._new_adaptive_verify(
-        VerifyBudgetPolicy(True, 32, 6, 0.02)
+        VerifyBudgetPolicy(True, 32, 6, 0.02, reserve_padding_anchors=True)
     )
     drafter.draft_model = SimpleNamespace(mapping=_mapping(0, 1, 1))
     ctx = ForwardContext(
@@ -2157,7 +2271,7 @@ def test_budget_allocation_graphs_are_prepared_and_reused(tmp_path, monkeypatch)
     drafter.block_size = 5
     drafter.adaptive_min_batch_size = 4
     drafter.adaptive_verify = drafter._new_adaptive_verify(
-        VerifyBudgetPolicy(True, 4, 6, 0.02)
+        VerifyBudgetPolicy(True, 4, 6, 0.02, reserve_padding_anchors=True)
     )
     drafter.confidence_scores = torch.empty(1, device="cuda")
     drafter.verify_graph_token_step = 4
@@ -2366,6 +2480,69 @@ def test_sonic_dspark_server_args_allow_fixed_width_sampled_verification():
         )
 
 
+@pytest.mark.parametrize(
+    "head_tp,backend,extra,expected",
+    [
+        (1, "flashinfer", [], None),
+        (2, "flashinfer", [], (120, 100)),
+        (4, "flashinfer", [], (120, 100)),
+        (8, "flashinfer", [], (120, 100)),
+        (16, "flashinfer", [], (120, 100)),
+        (4, "greedy", [], (0, 100)),
+        (4, "greedy", ["--enable-output-logprobs"], (120, 100)),
+        (4, "greedy", ["--grammar-backend", "xgrammar"], (120, 100)),
+        (4, "flashinfer", ["--enforce-eager"], None),
+        (4, "flashinfer", ["--disaggregation-mode", "prefill"], None),
+    ],
+)
+def test_only_native_v41_prepares_coordinated_sharded_projections(
+    head_tp, backend, extra, expected
+):
+    from tokenspeed.runtime.models.kimi_k3_dspark import K3DSparkModel
+
+    args = prepare_server_args(
+        [
+            "--model",
+            "x",
+            "--speculative-algorithm",
+            "DSPARK",
+            "--speculative-num-steps",
+            "5",
+            "--speculative-num-draft-tokens",
+            "6",
+            "--lm-head-tp-size",
+            str(head_tp),
+            "--sampling-backend",
+            backend,
+            "--attn-tp-size",
+            "1",
+            "--data-parallel-size",
+            "16",
+            "--ep-size",
+            "16",
+            "--moe-backend",
+            "mega_moe",
+            "--max-num-seqs",
+            "320",
+            "--max-cudagraph-capture-size",
+            "20",
+            "--cudagraph-capture-sizes",
+            "1",
+            "4",
+            "20",
+            *extra,
+        ]
+    )
+    for model_cls, capacities in (
+        (DeepseekV41ForCausalLMDSpark, expected),
+        (K3DSparkModel, None),
+    ):
+        model = model_cls.__new__(model_cls)
+        nn.Module.__init__(model)
+        drafter = get_drafter_impl(args.speculative_algorithm, model)
+        assert drafter.decode_projection_capacities(args) == capacities
+
+
 def _dp_local_sampled_dspark_cli(*extra: str) -> list[str]:
     """A DEP16 sampled DSpark decode launch with DP-local CUDA graphs."""
     return [
@@ -2490,7 +2667,7 @@ def test_dp_local_graphs_accept_flashinfer_synthetic_verification(extra):
                 "per-request",
                 "--disable-prefill-graph",
             ],
-            "adaptive DSpark requires real acceptance",
+            "adaptive verification requires real acceptance",
         ),
     ],
 )
@@ -2536,7 +2713,9 @@ def test_bind_sampling_backend_contracts_for_sonic():
         )
         drafter.block_size = width - 1
         drafter.adaptive_verify = (
-            drafter._new_adaptive_verify(VerifyBudgetPolicy(True, 1, width, 0.02))
+            drafter._new_adaptive_verify(
+                VerifyBudgetPolicy(True, 1, width, 0.02, reserve_padding_anchors=True)
+            )
             if adaptive
             else None
         )
@@ -2938,15 +3117,24 @@ def test_dspark_markov_draws_and_verification_replay(
     assert (proposal_laws.gather(-1, forward[:, 1:, None].long()) > 0).all()
 
     capture_inputs = draft_round.prepare([0, 1, 2])
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        draft_round.run_prepared(capture_inputs)
+    torch.cuda.current_stream().wait_stream(stream)
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    with torch.cuda.graph(graph, stream=stream):
         captured = draft_round.run_prepared(capture_inputs)
     states.draft_probs[1:4, :block].zero_()
-    graph.replay()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        graph.replay()
+    torch.cuda.current_stream().wait_stream(stream)
     torch.testing.assert_close(captured, forward, rtol=0, atol=0)
     torch.testing.assert_close(
         states.draft_probs[1:4, :block], proposal_laws, rtol=0, atol=0
     )
+    stream.synchronize()
     graph.reset()
 
     slots = torch.tensor([1, 2, 3], device="cuda")
@@ -3031,7 +3219,7 @@ def test_dp_local_device_budget_finish_round_replay_and_invalidation():
     drafter.block_size = 5
     drafter.adaptive_min_batch_size = 2
     drafter.adaptive_verify = drafter._new_adaptive_verify(
-        VerifyBudgetPolicy(True, 2, 6, 0.02)
+        VerifyBudgetPolicy(True, 2, 6, 0.02, reserve_padding_anchors=True)
     )
     drafter.confidence_scores = torch.full((8, 5), float("inf"), device="cuda")
     drafter._confidence_admission_ids = [None] * 8

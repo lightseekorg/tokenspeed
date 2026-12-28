@@ -68,6 +68,7 @@ from tokenspeed_kernel.ops.gemm import (
 from tokenspeed_kernel.ops.moe import (
     MEGA_GATE_MIN_TOKENS,
     MegaMoEStagingBuffers,
+    deep_gemm,
     mega_gate_warmup_token_counts,
     moe_topk,
 )
@@ -1013,6 +1014,18 @@ def test_ordinary_dp_ep_rejects_tensor_parallel_layouts(
         (MoeBackend.TRITON, 2, 2, 1, 2, False),
         (MoeBackend.TRITON, 2, 2, 2, 1, False),
         (MoeBackend.MEGA_MOE, 1, 1, 1, 2, False),
+        pytest.param(
+            MoeBackend.GLUON_PETIT,
+            1,
+            1,
+            1,
+            2,
+            False,
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available() or not current_platform().is_cdna4,
+                reason="Gluon Petit's pair lives on an AMD CDNA4 GPU",
+            ),
+        ),
     ],
 )
 def test_model_constructor_accepts_supported_parallel_layouts(
@@ -1059,16 +1072,25 @@ def test_model_constructor_accepts_supported_parallel_layouts(
     config.engram_layer_ids = []
     with torch.device("meta"):
         model = DeepseekV41Model(config, mapping, _quant(), "model", host_table=False)
-    if backend.is_mega_moe():
-        # Isolate the meta-device count pair from other tests' CUDA graphs.
-        monkeypatch.setattr(v41.deep_gemm, "_live_requests", None)
-        counts = v41.deep_gemm.mega_moe_live_requests(model.embed_tokens.weight.device)
-        native_kernel = "deep_gemm_mxfp4_mega_moe_apply"
+    if backend.is_mega_moe() or backend.is_gluon_petit():
+        # Each prefill stage writes the very pair the layers' MegaMoE kernel
+        # reads; a layer running another kernel reads none.
+        if backend.is_mega_moe():
+            # Isolate the meta-device count pair from other tests' CUDA graphs.
+            monkeypatch.setattr(deep_gemm, "_live_requests", None)
+            counts = deep_gemm.mega_moe_live_requests(model.embed_tokens.weight.device)
+            native_kernel = "deep_gemm_mxfp4_mega_moe_apply"
+            other_kernel = "trtllm_nvfp4_mega_moe_apply"
+        else:
+            from tokenspeed_kernel.ops.moe.gluon import gluon_petit_live_requests
+
+            counts = gluon_petit_live_requests(model.embed_tokens.weight.device)
+            native_kernel = "gluon_petit_mxfp4_megamoe_apply"
+            other_kernel = "gluon_mxfp4_a8w4_situ_ep_precomputed_moe_apply"
         for layer in model.layers:
             layer.ffn.experts.plan["apply_kernel_name"] = native_kernel
         assert model.dp_prefill_graph_live_counts() is counts
-        last_plan = model.layers[-1].ffn.experts.plan
-        last_plan["apply_kernel_name"] = "trtllm_nvfp4_mega_moe_apply"
+        model.layers[-1].ffn.experts.plan["apply_kernel_name"] = other_kernel
     assert model.dp_prefill_graph_live_counts() is None
 
 
@@ -2818,16 +2840,36 @@ def test_cross_layer_chain_preserves_engram_taps_and_stage_handoffs(
     monkeypatch.setattr(v41, "v41_hc_mixes", mixes)
     encoded = model.encoder_forward(*args, **kwargs)
     narrowed = model.narrowing_forward(encoded, ctx)
-    # The fixed graph input remains compatible; no optional coefficient cache
-    # leaks through an encoder/narrowing/decoder handoff.
+    carry_20 = mode.is_decode()
+    carry_21 = mode.is_decode() and not narrow
+    # The fixed graph input rejects carried posts and stays zero-padded once
+    # completed; no optional coefficient cache leaks across stage handoffs.
     statics = model.allocate_decoder_state(narrowed.rows + 3)
-    narrowed.land_into(statics)
-    assert not statics.hidden[narrowed.rows :].any()
+    if carry_21:
+        assert isinstance(narrowed.pending, v41.V41HCPost)
+        with pytest.raises(ValueError, match="do not land"):
+            narrowed.land_into(statics)
+        completed = replace(
+            narrowed,
+            hidden=narrowed.pending.finish(narrowed.hidden),
+            pending=None,
+        )
+        completed.land_into(statics)
+        assert not statics.hidden[completed.rows :].any()
+    else:
+        assert narrowed.pending is None
+        narrowed.land_into(statics)
+        assert not statics.hidden[narrowed.rows :].any()
     actual, taps = model.finish_forward(*model.decoder_forward(narrowed, ctx), ctx)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     for got, ref in zip(taps, expected_taps, strict=True):
         torch.testing.assert_close(got, ref, rtol=0, atol=0)
-    expected_layers = set(range(1, 40)) - {1, 14, 20, 21}
+    unfused = {1, 14}
+    if not carry_20:
+        unfused.add(20)
+    if not carry_21:
+        unfused.add(21)
+    expected_layers = set(range(1, 40)) - unfused
     assert [layer for layer, _ in calls] == sorted(expected_layers)
     assert all(rows == (2 if narrow and layer > 20 else 6) for layer, rows in calls)
     regular_layers = [
@@ -2835,7 +2877,7 @@ def test_cross_layer_chain_preserves_engram_taps_and_stage_handoffs(
         for call in mixes.call_args_list
         if call.args[1].data_ptr() in attention_weights
     ]
-    assert regular_layers == [0, 1, 14, 20, 21]
+    assert regular_layers == sorted({0} | unfused)
 
 
 @pytest.mark.parametrize("layer_id", [0, 2, 3, 20, 24])
@@ -3661,6 +3703,40 @@ def test_upstream_rope_and_hc_methods():
         rtol=0,
         atol=0,
     )
+
+
+@pytest.mark.parametrize("ratio", [0, 1, 2])
+@pytest.mark.parametrize(
+    ("max_model_len", "algorithm", "rows"),
+    [
+        (None, None, 64),
+        (64, "DSPARK", 64 + 4 * 6),
+        # A shorter service keeps the checkpoint's rows.
+        (32, "DSPARK", 64 + 4 * 6),
+        (96, "DSPARK", 96 + 4 * 6),
+    ],
+)
+def test_rope_tables_cover_speculation_at_the_context_limit(
+    monkeypatch, ratio, max_model_len, algorithm, rows
+):
+    monkeypatch.setitem(global_server_args_dict, "enable_memory_saver", False)
+    monkeypatch.setitem(global_server_args_dict, "max_model_len", max_model_len)
+    monkeypatch.setitem(global_server_args_dict, "speculative_algorithm", algorithm)
+    monkeypatch.setitem(global_server_args_dict, "speculative_num_draft_tokens", 6)
+    config = _config()
+    config.max_position_embeddings = 64
+    rope = DeepseekV41RotaryEmbedding(config, ratio)
+    device = torch.device("cpu")
+    rope._prepare_cache(device)
+    angles = torch.arange(rows, dtype=torch.float32)[:, None] * rope.inv_freq
+    cosine, sine = angles.cos(), angles.sin()
+    forward = torch.cat((cosine, sine), dim=-1)
+    for table, expected in (
+        (rope.cos_sin_cache, forward),
+        (rope.inverse_cos_sin_cache, torch.cat((cosine, -sine), dim=-1)),
+        (rope.prepare_prefill_table(device), forward),
+    ):
+        torch.testing.assert_close(table, expected, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -5091,20 +5167,61 @@ def _loader_model(monkeypatch, config, rank, device, *, mapping=None):
         )
 
 
-def test_engram_publication_follows_final_dummy_fill(monkeypatch):
+def test_rope_capacity_warning_uses_the_speculative_table(monkeypatch, caplog):
+    import tokenspeed.runtime.execution.model_executor as executor
+
     mapping = _mapping(0, 1, 1)
     monkeypatch.setitem(global_server_args_dict, "mapping", mapping)
     monkeypatch.setitem(global_server_args_dict, "chunked_prefill_size", 32)
+    monkeypatch.setitem(global_server_args_dict, "max_model_len", None)
+    monkeypatch.setitem(global_server_args_dict, "speculative_algorithm", "DSPARK")
+    monkeypatch.setitem(global_server_args_dict, "speculative_num_draft_tokens", 6)
+    monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
+    config = _loader_config()
+    context = config.max_position_embeddings
+    model = DeepseekV41ForCausalLM(
+        SimpleNamespace(text_config=config), mapping, None, False, None
+    )
+    model_config = SimpleNamespace(hf_text_config=config, is_draft_worker=False)
+    monkeypatch.setattr(executor.logger, "propagate", True)
+    with caplog.at_level("WARNING"):
+        # The three verify widths speculation can write past the context fit.
+        executor.warn_past_rope_table(model, model_config, context, context + 3 * 6)
+        assert caplog.text == ""
+        executor.warn_past_rope_table(model, model_config, context, context + 4 * 6 + 1)
+    assert f"{context + 4 * 6} positions" in caplog.text
+
+
+@pytest.mark.parametrize("mxfp8", [False, True], ids=["bf16", "mxfp8"])
+def test_engram_publication_follows_final_dummy_fill(monkeypatch, mxfp8):
+    mapping = _mapping(0, 1, 1)
+    monkeypatch.setitem(global_server_args_dict, "mapping", mapping)
+    monkeypatch.setitem(global_server_args_dict, "chunked_prefill_size", 32)
+    monkeypatch.setitem(global_server_args_dict, "engram_host_table", True)
+    monkeypatch.setitem(global_server_args_dict, "engram_host_table_layout", "shared")
+    monkeypatch.setitem(global_server_args_dict, "engram_host_table_alloc", "mmap")
     monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
     model = DeepseekV41ForCausalLM(
-        SimpleNamespace(text_config=_loader_config()), mapping, None, False, None
+        SimpleNamespace(text_config=_loader_config()),
+        mapping,
+        _quant() if mxfp8 else None,
+        False,
+        None,
     )
     # Snapshot the rows a peer may read at publication.
-    weight = model.model.layers[1].engram.embed.weight
+    engram = model.model.layers[1].engram
+    assert engram.embed.has_full_packed_table
+    weight = engram.embed.weight
     published = []
+
+    def publish(*, mxfp8_tables):
+        expected = [engram.embed] if mxfp8 and not current_platform().is_hopper else []
+        assert list(mxfp8_tables) == expected
+        published.append(weight.view(torch.uint8).clone())
+
     model.model.engram_group = Mock(
         spec=v41.EngramGroup,
-        publish_loaded=lambda: published.append(weight.view(torch.uint8).clone()),
+        publish_loaded=publish,
     )
     monkeypatch.setattr(loader_module, "_initialize_model", lambda *_: model)
     loader = loader_module.DummyModelLoader(LoadConfig(load_format="dummy"))
@@ -7245,3 +7362,211 @@ def test_forward_mega_moe_defers_direct_routing_during_cuda_graph_capture(
         a is b for a, b in zip(experts_kwargs["x_quantized"], staging.x_quantized)
     )
     assert experts_kwargs["routing_staged"] is False
+
+
+class _DecodeBackend(_Backend):
+    """Synthetic V4.1 backend supporting decode index-selection calls."""
+
+    def prepare_global_selection(self, *args, **kwargs):
+        """Return None; synthetic decode attention does not select global KV."""
+        return None
+
+
+def _ced_stage_carry_config(*, engram_layers: list[int]):
+    """Build a small 4-layer V4.1 config with ced_decoder_start == 2."""
+    config = _config()
+    config.num_hidden_layers = 4
+    config.compress_ratios = [0, 0, 1, 1]
+    config.kv_source_layer_ids = [2]
+    config.index_source_layer_ids = [2]
+    config.candidate_source_layer_id = 2
+    config.engram_layer_ids = list(engram_layers)
+    config.engram_num_embeddings = config.engram_num_embeddings[: len(engram_layers)]
+    return config
+
+
+@torch.inference_mode()
+def test_decode_carries_hc_post_across_ced_stage_boundaries(monkeypatch):
+    """Verify decode carries unreduced V41HCPost across CED stage boundaries."""
+    monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
+    torch.manual_seed(7121)
+    config = _ced_stage_carry_config(engram_layers=[])
+    model = DeepseekV41Model(config, _mapping(0, 1, 1), None, "model", host_table=False)
+    _initialize(model)
+
+    rows = 3
+    ids = torch.tensor([1, 2, 3], dtype=torch.int64)
+    positions = torch.tensor([5, 6, 7], dtype=torch.int64)
+    requests = torch.tensor([0, 1, 2], dtype=torch.int64)
+    decode_ctx = _ctx(_DecodeBackend(positions, requests), rows, ForwardMode.DECODE)
+
+    enc_state = model.encoder_forward(
+        ids,
+        positions,
+        decode_ctx,
+        None,
+        None,
+        engram_hash_ids=None,
+        engram_token_mask=None,
+        image_mask=None,
+    )
+    assert isinstance(enc_state.pending, v41.V41HCPost)
+    assert enc_state.pending.reduce_group is None
+    with pytest.raises(ValueError, match="do not land"):
+        enc_state.land_into(model.allocate_decoder_state(rows))
+
+    narrow_state = model.narrowing_forward(enc_state, decode_ctx)
+    assert isinstance(narrow_state.pending, v41.V41HCPost)
+    assert narrow_state.pending.reduce_group is None
+    carried_out, _ = model.decoder_forward(narrow_state, decode_ctx)
+
+    # Compare against eagerly finishing pending posts at both boundaries.
+    materialized_enc = replace(
+        enc_state,
+        hidden=enc_state.pending.finish(enc_state.hidden),
+        pending=None,
+    )
+    ref_narrow = model.narrowing_forward(materialized_enc, decode_ctx)
+    assert isinstance(ref_narrow.pending, v41.V41HCPost)
+    materialized_narrow = replace(
+        ref_narrow,
+        hidden=ref_narrow.pending.finish(ref_narrow.hidden),
+        pending=None,
+    )
+    ref_out, _ = model.decoder_forward(materialized_narrow, decode_ctx)
+    torch.testing.assert_close(carried_out, ref_out, rtol=0, atol=0)
+
+    # Decode-only DP rounds also carry across both stage boundaries.
+    dp_decode_ctx = replace(
+        decode_ctx, global_num_tokens=[rows, 2], all_decode_or_idle=True
+    )
+    dp_decode_enc = model.encoder_forward(
+        ids,
+        positions,
+        dp_decode_ctx,
+        None,
+        None,
+        engram_hash_ids=None,
+        engram_token_mask=None,
+        image_mask=None,
+    )
+    assert isinstance(dp_decode_enc.pending, v41.V41HCPost)
+    dp_decode_narrow = model.narrowing_forward(dp_decode_enc, dp_decode_ctx)
+    assert isinstance(dp_decode_narrow.pending, v41.V41HCPost)
+
+    # A decode rank joining a prefilling DP peer must materialize at both
+    # boundaries so narrowing can land into a captured decoder's fixed state.
+    mixed_dp_ctx = replace(
+        _ctx(_DecodeBackend(positions, requests), rows, ForwardMode.DECODE),
+        global_num_tokens=[rows, 16],
+        all_decode_or_idle=False,
+    )
+    assert not model._decoder_starts_at_source(mixed_dp_ctx)
+    mixed_dp_enc = model.encoder_forward(
+        ids,
+        positions,
+        mixed_dp_ctx,
+        None,
+        None,
+        engram_hash_ids=None,
+        engram_token_mask=None,
+        image_mask=None,
+    )
+    assert mixed_dp_enc.pending is None
+    mixed_dp_narrow = model.narrowing_forward(mixed_dp_enc, mixed_dp_ctx)
+    assert mixed_dp_narrow.pending is None
+    statics = model.allocate_decoder_state(rows + 2)
+    mixed_dp_narrow.land_into(statics)
+    assert not statics.hidden[rows:].any()
+    dp_out, _ = model.decoder_forward(statics.leading(rows), mixed_dp_ctx)
+    torch.testing.assert_close(dp_out, carried_out, rtol=0, atol=0)
+
+    # Prefill completes pending posts at stage boundaries.
+    extend_ctx = _ctx(_DecodeBackend(positions, requests), rows, ForwardMode.EXTEND)
+    extend_enc = model.encoder_forward(
+        ids,
+        positions,
+        extend_ctx,
+        None,
+        None,
+        engram_hash_ids=None,
+        engram_token_mask=None,
+        image_mask=None,
+    )
+    assert extend_enc.pending is None
+    extend_narrow = model.narrowing_forward(extend_enc, extend_ctx)
+    assert extend_narrow.pending is None
+
+    # Engram on ced_decoder_start or ced_decoder_start + 1 materializes first.
+    engram_cfg = _ced_stage_carry_config(engram_layers=[2, 3])
+    engram_model = DeepseekV41Model(
+        engram_cfg, _mapping(0, 1, 1), None, "model", host_table=False
+    )
+    _initialize(engram_model)
+    engram_model.initialize_engram(_Tokenizer())
+    mask = torch.ones(rows, dtype=torch.bool)
+    hashes = engram_model.engram_hash(ids, torch.full((rows, 3), -1), mask)
+    engram_enc = engram_model.encoder_forward(
+        ids,
+        positions,
+        decode_ctx,
+        None,
+        None,
+        engram_hash_ids=hashes,
+        engram_token_mask=mask,
+        image_mask=None,
+    )
+    assert engram_enc.pending is None
+    engram_narrow = engram_model.narrowing_forward(engram_enc, decode_ctx)
+    assert engram_narrow.pending is None
+
+
+@torch.inference_mode()
+def test_packed_mhc_prepares_ced_boundary_layers():
+    """Verify packed decode mHC weights prepare for CED boundary layers."""
+    _require_packed_mhc()
+    config = _config()
+    config.hidden_size = 5120
+    config.hc_sinkhorn_iters = 20
+    config.engram_layer_ids = [1]
+    config.engram_num_embeddings = [72]
+    ced_start = 20
+    with (
+        pytest.MonkeyPatch.context() as patch,
+        torch.device("cuda"),
+        set_default_torch_dtype(torch.bfloat16),
+    ):
+        patch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
+        layers = {
+            layer_id: DeepseekV41DecoderLayer(
+                config,
+                _mapping(0, 1, 1),
+                layer_id,
+                ced_start,
+                None,
+                f"layers.{layer_id}",
+                None,
+                None,
+                None,
+            )
+            for layer_id in (0, 1, ced_start, ced_start + 1)
+        }
+        for layer in layers.values():
+            _initialize(layer)
+            layer.prepare_decode_mhc_weights()
+    assert layers[0].hc_attn_packed_weight is None
+    assert layers[1].hc_attn_packed_weight is None
+    assert layers[ced_start].hc_attn_packed_weight is not None
+    assert layers[ced_start + 1].hc_attn_packed_weight is not None
+
+    # Verify a captured M<=16 decode step on ced_start uses its packed weight.
+    saver = TorchMemorySaverAdapter.create(enable=False, device="cuda")
+    layer, forward = _packed_mhc_layer_case(16, 16, ForwardMode.DECODE, True)
+    assert layer.layer_id == layer.ced_decoder_start
+    layer.prepare_decode_mhc_weights()
+    assert layer.hc_attn_packed_weight is not None
+    graph, output = _capture_mhc_step(forward, saver)
+    reference = output.clone()
+    layer.hc_attn_packed_weight.zero_()
+    graph.replay()
+    assert not torch.equal(output, reference)

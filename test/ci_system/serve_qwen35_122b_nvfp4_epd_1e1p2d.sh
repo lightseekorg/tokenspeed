@@ -62,6 +62,9 @@ DECODE1_DIST_PORT=${DECODE1_DIST_PORT:-31000}
 LB_HOST=${LB_HOST:-0.0.0.0}
 LB_PORT=${LB_PORT:-19345}
 PROMETHEUS_PORT=${PROMETHEUS_PORT:-29080}
+# Set to serve the encode worker's own Prometheus metrics on this port (its
+# embedding-cache counters are not on the gateway's endpoint).
+ENCODE_METRICS_PORT=${ENCODE_METRICS_PORT:-}
 GPU_MEMORY_UTILIZATION=${GPU_MEMORY_UTILIZATION:-}
 MAX_MODEL_LEN=${MAX_MODEL_LEN:-131072}
 MAX_NUM_SEQS=${MAX_NUM_SEQS:-16}
@@ -218,8 +221,11 @@ start_worker() {
   read -r -a dial <<< "$(lane_dial_args 127.0.0.1 "$(lane_handshake_port "$url")")"
   # Speculative decoding is LM-only; keep the encode worker independent.
   local -a role_mtp_args=()
+  local -a role_metrics_args=()
   if [[ "$mode" != "encode" ]]; then
     role_mtp_args=("${MTP_ARGS[@]}")
+  elif [[ -n "$ENCODE_METRICS_PORT" ]]; then
+    role_metrics_args=(--enable-metrics --metrics-port "$ENCODE_METRICS_PORT")
   fi
   echo "[epd-1e1p2d] starting ${label} (mode=$mode): gpus=$gpus ws=$world_size worker=$url dist=$dist_port bootstrap=${bootstrap_port:-none} log=$log"
   (
@@ -227,6 +233,7 @@ start_worker() {
     exec python3 -m tokenspeed.runtime.entrypoints.engine \
       "${COMMON_ARGS[@]}" \
       "${role_mtp_args[@]}" \
+      "${role_metrics_args[@]}" \
       --world-size "$world_size" \
       --disaggregation-mode "$mode" \
       ${bootstrap_port:+--disaggregation-bootstrap-port "$bootstrap_port"} \

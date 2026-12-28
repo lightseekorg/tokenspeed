@@ -26,13 +26,10 @@ Both compute the same values as the TensorRT-LLM ops they replace:
 ``fp8_quantize_1x128`` writes its scales in the layout the caller asks for.
 """
 
-import functools
-
 import torch
 from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
 
-@functools.cache
 def _load_trtllm_fp8_quant_module():
     """Load the pre-compiled trtllm_fp8_quant shared library via TVM FFI."""
     return load_prebuilt_library("trtllm_fp8_quant")

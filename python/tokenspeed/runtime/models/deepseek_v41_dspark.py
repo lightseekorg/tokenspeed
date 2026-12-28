@@ -425,7 +425,8 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
             bias=False,
             params_dtype=torch.bfloat16,
             org_num_embeddings=None,
-            padding_size=64,
+            # DP owners receive only real vocabulary columns, even with a sharded head.
+            padding_size=1 if mapping.attn.has_dp else 64,
             quant_config=None,
             prefix=add_prefix("markov_projection", prefix),
             tp_rank=None if replicated else mapping.attn.tp_rank,

@@ -6,6 +6,15 @@ native Blackwell kernel applies RoPE to Q, packs it as MXFP4 and rounds the
 scaled head weights once to BF16. A Reindex window can use the same rounded
 values for Full or native sparse scoring.
 
+Blackwell paged fused decode (`selected_attention_fp8` with `prefill_kv=None`)
+accepts 16-byte-aligned strided token rows with dense `[H, 512]` heads,
+matching Ascend. This allows a joint main-and-index FP8 query projection to
+split its output without copying either slice. Startup warmup compiles
+`_index_query_rope_quant` for both dense and strided query layouts, while
+`_compressor_pool` and `_compressor_tail_scatter_kernel` keep projection row
+strides as runtime parameters so standalone and joint compressor outputs share
+one compiled kernel.
+
 The native Blackwell DeepGEMM indexer writes BF16 logits and passes BF16 rows
 through masking, alignment, candidate gathering, and DeepSelect. Full dense and
 paged scoring reduce heads in FP32 by default. Set
@@ -18,14 +27,23 @@ This design avoids splitting a decode batch solely because its configured
 history capacity is large. Each score tensor uses 2 bytes per query-by-history
 entry; paged native logits and their cleaned copy can coexist, so peak storage
 includes the score matrices, alignment, and selection scratch.
-Canonical replicated-cache prefill scores densely: the runtime batches request
-windows, and splits a request whose own logits exceed the budget, so one call's
-BF16 logits stay within `TOKENSPEED_PREFILL_INDEX_LOGITS_MB` (10 GiB by default,
-`index_logit_rows`); scoring only checks that bound. DeepSelect reads the MQA
-view's [0, end) using the padded row stride; dense Full, including
-candidate-source Full, does not copy a cleaned matrix and sets invalid pages
-inside [0, end) to -inf in place (`mask_invalid_pages`). The sparse candidate
-scorer already produces BF16 logits.
+
+On Blackwell and Ascend 950, replicated-cache Full prefill batches requests
+by their page-rounded history width. Consecutive tiles owned by one request
+can share a packed history. Each BF16 logits tile still fits
+`TOKENSPEED_PREFILL_INDEX_LOGITS_MB` (10 GiB by default).
+
+On Blackwell, DeepSelect reads only the visible prefix of each row, with
+invalid pages masked in place. The scorer releases each logits matrix before
+allocating the next tile. DeepGEMM distributes work by visible key ranges
+at 16,384 columns for multiple histories or 131,072 columns for one history.
+Shorter histories and shapes that exceed the scheduler's shared memory or
+32-bit cost limits use grid-stride scoring. Warmup compiles both paths.
+Within one forward, Full layers share the visible ranges and schedule
+for each query tile and SM count. Each layer still gathers its own keys.
+Graph capture records the range and schedule producers so replay uses the
+current page table and lengths.
+
 The AMD Gluon gfx950 scorer instead tiles each call's FP32 logits: the same
 `TOKENSPEED_PREFILL_INDEX_LOGITS_MB` bounds one live `[query rows, history]`
 tile (`tiled_index_logit_rows`), with a 512 MiB default when the variable is
@@ -65,8 +83,13 @@ sets invalid table pages inside [0, end) to -inf in DeepGEMM's own rows
 (`mask_invalid_table_pages`) and selects from them at the cleaned copy's
 padded width. It keeps the cleaned copy when DeepGEMM's row stride misses
 DeepSelect's input alignment. The cleaner remains for prepared blocks.
-The mask runs one program per row and 1024-page chunk, so a long row's
-pages are checked in parallel rather than by one looping program.
+Paged DeepGEMM scoring obtains a device-side invalid-page flag from
+`safe_metadata_with_invalid_flag` (which already scans the active table
+prefix across parallel column chunks) and passes it to
+`mask_invalid_table_pages`. When no live page in the batch is out of range, a
+single persistent wave exits immediately without rescanning the block table;
+when any live page is invalid, the wave strides over `(row, 1024-page chunk)`
+tasks in parallel across SMs so a long row's pages do not serialize on one CTA.
 
 On Ascend, paged Full prepares a contiguous int32 page table, bounded row
 lengths and query IDs for DeepGEMM in one launch. Consecutive verified
@@ -303,10 +326,25 @@ the same live row spans. Full index layers gather selection pages and lengths on
 device. The Ascend host page-table upload transfers only the live segments when
 the device reconstructs the complete graph input.
 
+For 4-byte-aligned, 64-row page-planar `global`, `index`, and `swa` caches
+(including LCM pools with strided page offsets), `cache_gather` uses tiled
+32-bit vectorized Triton kernels (`_gather_fp4_u32_kernel` and
+`_gather_swa_u32_kernel`) into contiguous BF16 outputs with exact bitwise E2M1
+decoding, falling back to the general byte-strided `_gather_kernel` for FP32,
+V4, unpack (`slots=None`), or unaligned views.
+On Blackwell, the global KV path handles four rows per CTA and converts
+E2M1 pairs to FP16 in hardware before scaling and packing the BF16 output.
+
+`dspark_workspace` splits the history copy (`_dspark_workspace_kernel`) from
+current-block normalization, RoPE, and SWA encoding
+(`_dspark_workspace_current_kernel`). The history copy issues 128-bit `uint64`
+vector loads and stores at two warps when the window and output strides are
+16-byte aligned, falling back to BF16 row copies for unaligned views.
+
 ### Sixteen-head Blackwell decode
 
 Compressed layers with 16 local heads and two FP8 projection groups use
-CuTe DSL on SM100 and SM103 with PTX 9.2 or newer. The fast path budgets
+CuTe DSL on SM100, SM103 and SM107 with PTX 9.2 or newer. The fast path budgets
 two waves of CTAs at ten tiles per row (128 SWA and up to 512 global
 slots). This covers 30 rows on a 152-SM GB200 and 29 on a 148-SM B300.
 The count includes graph padding and never depends on live KV lengths.

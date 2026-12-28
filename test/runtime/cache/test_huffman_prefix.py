@@ -229,6 +229,7 @@ def _exercise(
         host_size_gb=0,
         host_register_chunk_bytes=1 << 20 if release_host_cache_on_sleep else 0,
         host_register_serialize=False,
+        host_l2_allocator=None,
         release_host_cache_on_sleep=release_host_cache_on_sleep,
         release_snapshot_on_sleep=False,
         host_headroom_bytes=0,

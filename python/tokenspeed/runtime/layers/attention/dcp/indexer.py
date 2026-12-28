@@ -58,6 +58,7 @@ from tokenspeed.runtime.distributed.comm_ops import (
     lends_exchange_input,
     owned_scores,
     prepare_score_gather,
+    score_gather_takes_rider,
     supports_gather_owned_topk,
 )
 from tokenspeed.runtime.layers.attention.dcp.placement import CachePlacement
@@ -218,6 +219,17 @@ def merge_index_candidates(
     valid = selected_scores > -float("inf")
     result = torch.where(valid, result, -1)
     return result, valid.sum(dim=-1, dtype=torch.int32)
+
+
+def warmup_index_candidate_merge(
+    offsets: torch.Tensor, scores: torch.Tensor, *, topk: int, degree: int
+) -> None:
+    """Run :func:`merge_index_candidates`' merge of packed records, without
+    the gather, on ``degree`` copies of one rank's candidates laid out as the
+    gather lands them: its kernels compile for this group and score dtype."""
+    packed = pack_index_candidates(offsets, scores)
+    records = packed.unsqueeze(0).expand(degree, *packed.shape).contiguous()
+    dsa_merge_candidates(records, topk=topk, solution=None)
 
 
 def merge_index_candidates_row_owner(
@@ -706,6 +718,50 @@ def _score_rows(
     )
 
 
+def _score_owned_rows(
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    index_k_cache: torch.Tensor,
+    metadata: DCPIndexMetadata,
+    *,
+    page_size: int,
+    topk: int,
+    softmax_scale: float,
+    initial_tokens: int,
+    local_tokens: int,
+    q_scales: torch.Tensor | None,
+    scores_out: torch.Tensor,
+) -> torch.Tensor:
+    """Local candidates of every row for the owned selections: each prepared
+    tile scores its rows into their rows of ``scores_out``; returns the
+    candidates' int32 ``[rows, topk]`` positions."""
+    rows = q.shape[0]
+    tile = metadata.tile_rows or rows
+
+    def score(start: int, end: int) -> torch.Tensor:
+        return _score_rows(
+            q,
+            weights,
+            index_k_cache,
+            metadata,
+            start,
+            end,
+            page_size=page_size,
+            topk=topk,
+            softmax_scale=softmax_scale,
+            initial_tokens=initial_tokens,
+            local_tokens=local_tokens,
+            q_scales=q_scales,
+            scores_out=scores_out[start:end],
+        )[0]
+
+    if tile >= rows:
+        return score(0, rows)
+    return torch.cat(
+        [score(start, min(rows, start + tile)) for start in range(0, rows, tile)]
+    )
+
+
 def owned_dsa_topk_fits(
     rows: int,
     metadata: DCPIndexMetadata,
@@ -715,16 +771,15 @@ def owned_dsa_topk_fits(
     rider_bytes: int,
 ) -> bool:
     """Whether :func:`select_owned_dsa_topk`, gathering ``rider_bytes`` per
-    rank with the scores, serves ``metadata``'s rows in one tile. Host values
-    only, the same on every rank."""
-    tile_rows = metadata.tile_rows
-    if tile_rows is None:
+    rank with the scores, serves ``metadata``'s rows: over a decode plan's
+    tiles, or else in one tile. Host values only, the same on every rank."""
+    if metadata.tile_rows is None:
         columns = metadata.columns or metadata.local_page_table.shape[1]
         tile_rows = _tile_rows(
             rows, columns, page_size, None, logits_dtype=metadata.logits_dtype
         )
-    if tile_rows < rows:
-        return False
+        if tile_rows < rows:
+            return False
     return dsa_select_owned_candidates_supported(
         ranks=len(metadata.placement.group),
         rows=rows,
@@ -770,6 +825,30 @@ def takes_owned_topm(
         )
         > 0
         and owned_scores(rows * topk * score_dtype.itemsize, group) is not None
+    )
+
+
+def owned_dsa_topk_takes_rider(
+    rows: int,
+    *,
+    topk: int,
+    group: tuple[int, ...],
+    score_dtype: torch.dtype,
+    rider_bytes: int,
+) -> bool:
+    """Whether :func:`select_owned_dsa_topk` over ``rows`` rows should carry a
+    rider of ``rider_bytes`` per row in its exchange, rather than the caller
+    gathering the rider on its own beside the scoring. Host values only, the
+    same on every rank."""
+    if len(group) <= 1 or supports_gather_owned_topk(rows, topk, group, rider_bytes):
+        return True
+    sent = (
+        _owned_topm_sent(topk)
+        if takes_owned_topm(rows, topk, group, score_dtype)
+        else topk
+    )
+    return score_gather_takes_rider(
+        rows, sent * score_dtype.itemsize, rider_bytes, group
     )
 
 
@@ -837,8 +916,6 @@ def select_owned_dsa_topk(
     rows = q.shape[0]
     if metadata.query_requests.shape != (rows,):
         raise ValueError("DCP index metadata was built for other rows")
-    if metadata.tile_rows is not None and metadata.tile_rows < rows:
-        raise ValueError("Owned decode top-k requires one complete tile")
     if rider is not None and (
         rider.dtype != torch.uint8
         or rider.dim() != 2
@@ -891,13 +968,11 @@ def select_owned_dsa_topk(
         local, gather = prepare_score_gather((rows, topk), score_dtype, q, group, rider)
     else:
         local = torch.empty((rows, topk), device=q.device, dtype=score_dtype)
-    positions, _ = _score_rows(
+    positions = _score_owned_rows(
         q,
         weights,
         index_k_cache,
         metadata,
-        0,
-        rows,
         page_size=page_size,
         topk=topk,
         softmax_scale=softmax_scale,
@@ -959,13 +1034,11 @@ def _select_owned_topm(
     region = owned_scores(rows * topk * score_dtype.itemsize, group)
     # Peers read them until the value exchange, which each rank enters after its selection.
     scores = region.local.view(score_dtype).view(rows, topk)
-    positions, _ = _score_rows(
+    positions = _score_owned_rows(
         q,
         weights,
         index_k_cache,
         metadata,
-        0,
-        rows,
         page_size=page_size,
         topk=topk,
         softmax_scale=softmax_scale,
@@ -1023,13 +1096,11 @@ def _merge_owned_dsa_topk(
     every rank's local candidates (:func:`gather_owned_topk`)."""
     group = metadata.placement.group
     scores = torch.empty((q.shape[0], topk), device=q.device, dtype=torch.float32)
-    positions, _ = _score_rows(
+    positions = _score_owned_rows(
         q,
         weights,
         index_k_cache,
         metadata,
-        0,
-        q.shape[0],
         page_size=page_size,
         topk=topk,
         softmax_scale=softmax_scale,

@@ -127,6 +127,7 @@ from tokenspeed.runtime.utils.pinned_host_observation import (
 )
 
 if TYPE_CHECKING:
+    from tokenspeed.runtime.cache.host_storage import HostL2Allocator
     from tokenspeed.runtime.cache.l2.huffman.config import HuffmanConfig
     from tokenspeed.runtime.cache.l2.huffman.storage import HostTailBinding
 
@@ -296,7 +297,7 @@ def _min_over_ranks(value: int, cpu_group) -> int:
 
 
 def _ranks_on_numa_node(numa_node: int | None, nprocs_per_node: int, cpu_group) -> int:
-    """Count ranks bound to this NUMA node on this host only."""
+    """Count local ranks sharing this NUMA node."""
     if cpu_group is None or nprocs_per_node == 1:
         return nprocs_per_node
     # Even ranks without a NUMA binding must join the collective. World
@@ -336,6 +337,7 @@ class HostCacheExecutor:
         host_register_serialize: bool,
         release_host_cache_on_sleep: bool,
         release_snapshot_on_sleep: bool,
+        host_l2_allocator: HostL2Allocator | None,
         host_headroom_bytes: int | None = None,
         snapshot_pool: RetractionPoolRequest,
         slot_state_exporters: Sequence[SlotStateExporter] | None,
@@ -364,8 +366,10 @@ class HostCacheExecutor:
             host_size_gb: L2 size in decimal gigabytes; overrides the ratio
                 when positive. Alignment may reduce whole blocks to avoid a
                 larger pinned bucket; one that exceeds Host memory is refused.
+                An external allocator caps either size mode to its available capacity.
             host_register_chunk_bytes: L2 and snapshot registration chunk bytes.
                 Zero uses PyTorch.
+            host_l2_allocator: External L2 pool, or None for built-in allocation.
             host_register_serialize: Serialize both pools' registrations across workers.
             release_host_cache_on_sleep: Return local L2 pages on weight sleep.
             release_snapshot_on_sleep: Return idle snapshot pages on weight sleep.
@@ -510,6 +514,10 @@ class HostCacheExecutor:
                 )
                 if prefault is not None and prefault[0] < share_bytes:
                     share_bytes, share_source = prefault
+        if host_l2_allocator is not None and (not l2_tier or chunked_registration):
+            raise ValueError(
+                "An external allocator requires local L2 without chunked registration"
+            )
         align_host_buffer = l2_tier and (
             chunked_registration
             or block_alignment > 1
@@ -517,7 +525,9 @@ class HostCacheExecutor:
         )
         alignment_padding = (
             HOST_BUFFER_ALIGNMENT_BYTES - 1
-            if align_host_buffer and not chunked_registration
+            if align_host_buffer
+            and not chunked_registration
+            and host_l2_allocator is None
             else 0
         )
         self.sleep_buffers = HostCacheSleep(host_node) if sleep_enabled else None
@@ -558,7 +568,20 @@ class HostCacheExecutor:
                         host_lcm_blocks = aligned_blocks
         # The L2 blocks every rank's share holds beside the pool. Agreeing on
         # it is also a barrier: no rank pins before every rank read its share.
-        if chunked_registration:
+        if host_l2_allocator is not None:
+            # External pools in this interface are shared by all ranks on the
+            # host. Their placement policy is owned by the plugin.
+            ranks = nprocs_per_node
+            try:
+                fitting_l2_blocks = (
+                    host_l2_allocator.available_bytes(ranks) // host_lcm_block_bytes
+                )
+            except OSError:
+                # A local pool can be missing on just one host. Join the
+                # agreement below before any rank refuses the allocation.
+                logger.exception("Cannot query external Host L2 capacity")
+                fitting_l2_blocks = -1
+        elif chunked_registration:
             room = max(0, share_bytes - pool_pinned_bytes)
             fitting_l2_blocks = (
                 room // mmap.PAGESIZE * mmap.PAGESIZE
@@ -572,30 +595,58 @@ class HostCacheExecutor:
                 )
                 // host_lcm_block_bytes
             )
-        if host_size_gb <= 0:
-            # PP stages can cross different buckets; agree on the ratio's count.
+        if host_size_gb <= 0 or host_l2_allocator is not None:
+            # Keep the agreed capacity within every rank's requested block count.
             fitting_l2_blocks = min(fitting_l2_blocks, aligned_l2_blocks)
         fitting_l2_blocks = _min_over_ranks(fitting_l2_blocks, world_cpu_group)
-        if l2_tier and host_size_gb <= 0 and 0 < fitting_l2_blocks < host_lcm_blocks:
-            # Only the ratio's size shrinks, to one size on every rank: the
-            # mirrored schedulers share one Host page count. An explicit
-            # --kvstore-size that does not fit is refused below instead,
-            # after accounting for alignment within its original reservation.
-            logger.warning(
-                "Capped the compact Host L2 from "
-                f"{host_lcm_blocks * host_lcm_block_bytes / 1e9:.2f} GB to "
-                f"{fitting_l2_blocks * host_lcm_block_bytes / 1e9:.2f} GB per "
-                "rank, fitting alignment padding within the requested pinned "
-                "reservation and every rank's Host memory share: "
-                f"--kvstore-ratio {host_ratio} asks for more. The "
-                f"{nprocs_per_node} ranks of a node pin Host memory together, "
-                "under the pinned allocator settings; this rank's share "
-                f"is {share_bytes / 1e9:.2f} GB after headroom (from {share_source})"
+        if host_l2_allocator is not None and fitting_l2_blocks <= 0:
+            if fitting_l2_blocks < 0:
+                raise MemoryError(
+                    "External Host L2 capacity unavailable on at least one rank"
+                )
+            raise MemoryError(
+                f"Insufficient external Host L2 capacity: need {host_lcm_blocks} "
+                f"blocks per rank, tightest rank fits {fitting_l2_blocks}"
             )
+        if (
+            l2_tier
+            and (host_size_gb <= 0 or host_l2_allocator is not None)
+            and 0 < fitting_l2_blocks < host_lcm_blocks
+        ):
+            # The mirrored schedulers share one Host page count. External
+            # pools cap either size mode. The built-in pool caps only ratios
+            # here, after accounting for alignment in its original reservation.
+            if host_l2_allocator is None:
+                logger.warning(
+                    "Capped the compact Host L2 from "
+                    f"{host_lcm_blocks * host_lcm_block_bytes / 1e9:.2f} GB to "
+                    f"{fitting_l2_blocks * host_lcm_block_bytes / 1e9:.2f} GB per "
+                    "rank, fitting alignment padding within the requested pinned "
+                    "reservation and every rank's Host memory share: "
+                    f"--kvstore-ratio {host_ratio} asks for more. The "
+                    f"{nprocs_per_node} ranks of a node pin Host memory together, "
+                    "under the pinned allocator settings; this rank's share "
+                    f"is {share_bytes / 1e9:.2f} GB after headroom (from {share_source})"
+                )
+            else:
+                requested_option = (
+                    f"--kvstore-size {host_size_gb}"
+                    if host_size_gb > 0
+                    else f"--kvstore-ratio {host_ratio}"
+                )
+                logger.warning(
+                    "Capped the compact Host L2 from "
+                    f"{host_lcm_blocks * host_lcm_block_bytes / 1e9:.2f} GB to "
+                    f"{fitting_l2_blocks * host_lcm_block_bytes / 1e9:.2f} GB per "
+                    "rank to fit every rank's external pool capacity and requested "
+                    f"block count. {requested_option} resolves to {host_lcm_blocks} "
+                    f"blocks on this rank, capped to {fitting_l2_blocks} blocks. "
+                    f"Each node's {nprocs_per_node} ranks share its external Host L2 pool."
+                )
             host_lcm_blocks = fitting_l2_blocks
         # The ranks' mirrored schedulers share one page count per Host tier,
-        # so every rank must resolve the same counts. A size in gigabytes
-        # resolves to different counts where the ranks' Host LCM blocks differ
+        # so every rank must resolve the same counts. Built-in sizes in gigabytes
+        # resolve to different counts where the ranks' Host LCM blocks differ
         # in bytes, as they can on pipeline stages, which store different
         # layers. The comparison is a collective, so it runs before
         # check_host_memory, whose rank-local refusal would otherwise leave
@@ -636,14 +687,20 @@ class HostCacheExecutor:
             cpu_group=world_cpu_group,
         )
         l2_bytes = host_lcm_blocks * host_lcm_block_bytes
-        # Both tiers count against the one check, at the sizes they pin.
-        l2_pinned_bytes = page_pool_reservation(l2_bytes + alignment_padding)
-        check_host_memory(
-            l2_pinned_bytes + pool_pinned_bytes,
-            share_bytes=share_bytes,
-            share_source=share_source,
-            purpose="the compact Host cache",
+        l2_pinned_bytes = (
+            page_pool_reservation(l2_bytes + alignment_padding)
+            if host_l2_allocator is None
+            else 0
         )
+        # An external L2 with no snapshot pool pins no ordinary Host memory,
+        # even when the per-rank share is negative after headroom.
+        if host_l2_allocator is None or pool_pinned_bytes:
+            check_host_memory(
+                l2_pinned_bytes + pool_pinned_bytes,
+                share_bytes=share_bytes,
+                share_source=share_source,
+                purpose="the compact Host cache",
+            )
         if chunked_registration and fitting_l2_blocks < host_lcm_blocks:
             # A peer failed its local budget check. Do not pin on the
             # remaining ranks when even one block or an explicit size fails.
@@ -673,9 +730,10 @@ class HostCacheExecutor:
                     num_host_lcm_blocks=host_lcm_blocks,
                     block_alignment=block_alignment,
                     align_host_buffer=align_host_buffer,
+                    host_l2_allocator=host_l2_allocator,
                     register_chunk_bytes=host_register_chunk_bytes,
                     register_serialize=host_register_serialize,
-                    numa_node=host_node,
+                    numa_node=host_node if host_l2_allocator is None else None,
                     sleep_buffers=(
                         self.sleep_buffers if release_host_cache_on_sleep else None
                     ),
@@ -733,6 +791,7 @@ class HostCacheExecutor:
                     group_specs=contract.group_specs,
                     plan=host_plan,
                     num_host_lcm_blocks=snapshot_lcm_blocks,
+                    host_l2_allocator=None,
                     block_alignment=block_alignment,
                     align_host_buffer=False,
                     register_chunk_bytes=host_register_chunk_bytes,

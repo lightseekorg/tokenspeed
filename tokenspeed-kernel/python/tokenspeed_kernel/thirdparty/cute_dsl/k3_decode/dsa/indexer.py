@@ -977,6 +977,57 @@ class IndexerCandidates:
             )
 
     @cute.jit
+    def emit_staged(self, sm, listed, threshold, take, emit_args, warp, lane):
+        """``emit_list`` for long lists: the ordered rounds stage each selected
+        (index, key) by output position in the vector maxima's shared copy, then
+        every thread emits its positions."""
+        counts, cand_index, cand_key, staged = sm[2], sm[4], sm[5], sm[7]
+        K = self.topk
+        share = (listed + SELECT_WARPS - 1) // SELECT_WARPS
+        first = cutlass.min(warp * share, listed)
+        last = cutlass.min(first + share, listed)
+        n_a = Uint32(0)
+        n_t = Uint32(0)
+        for i in cutlass.range(first + lane, last, 32, unroll=1):
+            key = cand_key[i]
+            if key > threshold:
+                n_a += Uint32(1)
+            elif key == threshold:
+                n_t += Uint32(1)
+        carry_a, carry_t = self.warp_carries(counts, n_a, n_t, warp, lane)
+        for start in cutlass.range(first, last, 32, unroll=1):
+            i = start + lane
+            n_a = Uint32(0)
+            n_t = Uint32(0)
+            key = Uint32(0)
+            if i < last:
+                key = cand_key[i]
+                if key > threshold:
+                    n_a = Uint32(1)
+                elif key == threshold:
+                    n_t = Uint32(1)
+            packed = (n_a << Uint32(16)) | n_t
+            inclusive = warp_inclusive(packed, lane)
+            exclusive = inclusive - packed
+            total = cute.arch.shuffle_sync(inclusive, 31)
+            pos_a = carry_a + (exclusive >> Uint32(16))
+            pos_t = carry_t + (exclusive & Uint32(0xFFFF))
+            pos = Int32(-1)
+            if n_a != Uint32(0):
+                pos = Int32(pos_a + cutlass.min(pos_t, take))
+            if n_t != Uint32(0) and pos_t < take:
+                pos = Int32(pos_a + pos_t)
+            if pos >= 0:
+                staged[pos] = Uint32(cand_index[i])
+                staged[K + pos] = key
+            carry_a += total >> Uint32(16)
+            carry_t += total & Uint32(0xFFFF)
+        cute.arch.sync_threads()
+        tid, _, _ = cute.arch.thread_idx()
+        for p in cutlass.range(tid, K, SELECT_THREADS, unroll=1):
+            self.emit(emit_args, p, Int32(staged[p]), staged[K + p])
+
+    @cute.jit
     def emit_row(
         self, sm, address, length, vectors, threshold, take, emit_args, warp, lane
     ):
@@ -1036,36 +1087,74 @@ class IndexerCandidates:
 
     @cute.jit
     def bound(self, sm, address, tops_address, length, vectors, dense, tid, warp, lane):
-        """A lower bound of the row's K-th largest key: the top 22 bits of the K-th
-        largest vector maximum (``dense``: of the K-th largest key). Fills the
-        vector maxima's shared copy."""
+        """(a lower bound of the row's K-th largest key: the top 22 bits of the K-th
+        largest vector maximum (``dense``: of the K-th largest key), the count of
+        maxima (keys) above those 22 bits). Fills the vector maxima's shared copy."""
         hist, scan, _, info = sm[0], sm[1], sm[2], sm[3]
         tops_s = sm[7]
         K = self.topk
+        # A dense row has under 2K vectors: at most ``held`` per thread, kept in
+        # registers for the second pass while that is at most 4.
+        held: cutlass.Constexpr = (2 * K + SELECT_THREADS - 1) // SELECT_THREADS
+        hold: cutlass.Constexpr = held <= 4
+        keys = cute.make_rmem_tensor((held, 8), Uint32)
         self.clear(hist, info, tid)
-        if dense:
+        if dense and not hold:
             for v in cutlass.range(tid, vectors, SELECT_THREADS, unroll=1):
-                keys = vector_keys(address, v, length)
-                tops_s[v] = vector_max(keys)
+                loaded = vector_keys(address, v, length)
+                tops_s[v] = vector_max(loaded)
                 for e in cutlass.range_constexpr(8):
                     if v * 8 + e < length:
-                        shared_add(hist.iterator + (keys[e] >> Uint32(21)), 1)
+                        shared_add(hist.iterator + (loaded[e] >> Uint32(21)), 1)
+        elif dense:
+            # Every load first, then the adds.
+            for i in cutlass.range_constexpr(held):
+                v = tid + i * SELECT_THREADS
+                for e in cutlass.range_constexpr(8):
+                    keys[i, e] = Uint32(0)
+                if v < vectors:
+                    loaded = vector_keys(address, v, length)
+                    for e in cutlass.range_constexpr(8):
+                        keys[i, e] = loaded[e]
+            for i in cutlass.range_constexpr(held):
+                v = tid + i * SELECT_THREADS
+                if v < vectors:
+                    tops_s[v] = vector_max([keys[i, e] for e in range(8)])
+                    for e in cutlass.range_constexpr(8):
+                        if v * 8 + e < length:
+                            shared_add(hist.iterator + (keys[i, e] >> Uint32(21)), 1)
         else:
-            for v in cutlass.range(tid, vectors, SELECT_THREADS, unroll=1):
-                top = load_u32(tops_address + Int64(v) * 4)
-                if v < TOPS:
-                    tops_s[v] = top
-                shared_add(hist.iterator + (top >> Uint32(21)), 1)
+            tops = cute.make_rmem_tensor(8, Uint32)
+            for v0 in cutlass.range(tid, vectors, 8 * SELECT_THREADS, unroll=1):
+                for i in cutlass.range_constexpr(8):
+                    v = v0 + i * SELECT_THREADS
+                    tops[i] = Uint32(0)
+                    if v < vectors:
+                        tops[i] = load_u32(tops_address + Int64(v) * 4)
+                for i in cutlass.range_constexpr(8):
+                    v = v0 + i * SELECT_THREADS
+                    if v < vectors:
+                        if v < TOPS:
+                            tops_s[v] = tops[i]
+                        shared_add(hist.iterator + (tops[i] >> Uint32(21)), 1)
         cute.arch.sync_threads()
         topdown(hist, BINS, Uint32(K), info, scan, tid, warp, lane)
         b0 = Uint32(info[2])
         above = Uint32(info[3])
         self.clear(hist, info, tid)
-        if dense:
+        if dense and not hold:
             for v in cutlass.range(tid, vectors, SELECT_THREADS, unroll=1):
-                keys = vector_keys(address, v, length)
+                loaded = vector_keys(address, v, length)
                 for e in cutlass.range_constexpr(8):
-                    key = keys[e]
+                    key = loaded[e]
+                    if v * 8 + e < length and (key >> Uint32(21)) == b0:
+                        bin_ = (key >> Uint32(10)) & Uint32(BINS - 1)
+                        shared_add(hist.iterator + bin_, 1)
+        elif dense:
+            for i in cutlass.range_constexpr(held):
+                v = tid + i * SELECT_THREADS
+                for e in cutlass.range_constexpr(8):
+                    key = keys[i, e]
                     if v * 8 + e < length and (key >> Uint32(21)) == b0:
                         bin_ = (key >> Uint32(10)) & Uint32(BINS - 1)
                         shared_add(hist.iterator + bin_, 1)
@@ -1078,13 +1167,17 @@ class IndexerCandidates:
         cute.arch.sync_threads()
         topdown(hist, BINS, Uint32(K) - above, info, scan, tid, warp, lane)
         b1 = Uint32(info[2])
-        return (b0 << Uint32(21)) | (b1 << Uint32(10))
+        return (b0 << Uint32(21)) | (b1 << Uint32(10)), above + Uint32(info[3])
 
     @cute.jit
-    def gather(self, sm, address, tops_address, length, vectors, low, tid, warp, lane):
+    def gather(
+        self, sm, address, tops_address, length, vectors, low, dense, tid, warp, lane
+    ):
         """The candidates (keys >= ``low``) into the shared lists in key order;
-        returns their count (more than CANDIDATES: they did not fit)."""
-        scan, cand_index, cand_key = sm[1], sm[4], sm[5]
+        returns their count (more than CANDIDATES: they did not fit). For a
+        ``dense`` bound it also histograms the low 10 bits of the keys whose top
+        22 bits are the bound's (the caller cleared the histogram)."""
+        hist, scan, cand_index, cand_key = sm[0], sm[1], sm[4], sm[5]
         hot_list, tops_s = sm[6], sm[7]
         # Lane runs (in key order); an odd run spreads the lanes' shared reads
         # over the banks.
@@ -1104,32 +1197,45 @@ class IndexerCandidates:
                     hot_list[slot] = v
                     slot += Uint32(1)
             cute.arch.sync_threads()
-            # Count each run's keys >= low, then reload it to write them (no spill).
+            # Count each run's keys >= low, keeping them to write them.
+            runs: cutlass.Constexpr = HOT // SELECT_THREADS
             hot_count = Int32(hot)
             per = (hot_count + SELECT_THREADS - 1) // SELECT_THREADS
             h0 = cutlass.min(tid * per, hot_count)
             h1 = cutlass.min(h0 + per, hot_count)
-            count = Uint32(0)
-            for u in cutlass.range_constexpr(HOT // SELECT_THREADS):
+            keys = cute.make_rmem_tensor((runs, 8), Uint32)
+            hot_v = cute.make_rmem_tensor(runs, Int32)
+            for u in cutlass.range_constexpr(runs):
+                hot_v[u] = Int32(0)
+                for e in cutlass.range_constexpr(8):
+                    keys[u, e] = Uint32(0)
                 if h0 + u < h1:
-                    v = hot_list[h0 + u]
-                    keys = vector_keys(address, v, length)
+                    hot_v[u] = hot_list[h0 + u]
+                    loaded = vector_keys(address, hot_v[u], length)
                     for e in cutlass.range_constexpr(8):
-                        if keys[e] >= low and v * 8 + e < length:
+                        keys[u, e] = loaded[e]
+            count = Uint32(0)
+            for u in cutlass.range_constexpr(runs):
+                if h0 + u < h1:
+                    for e in cutlass.range_constexpr(8):
+                        if keys[u, e] >= low and hot_v[u] * 8 + e < length:
                             count += Uint32(1)
             slot, total = block_exclusive(count, scan, warp, lane)
             listed = Int32(total)
+            prefix = low >> Uint32(10)
             if total <= Uint32(CANDIDATES):
-                for u in cutlass.range_constexpr(HOT // SELECT_THREADS):
+                for u in cutlass.range_constexpr(runs):
                     if h0 + u < h1:
-                        v = hot_list[h0 + u]
-                        keys = vector_keys(address, v, length)
+                        v = hot_v[u]
                         for e in cutlass.range_constexpr(8):
-                            key = keys[e]
+                            key = keys[u, e]
                             if key >= low and v * 8 + e < length:
                                 cand_index[slot] = v * 8 + e
                                 cand_key[slot] = key
                                 slot += Uint32(1)
+                                if dense and (key >> Uint32(10)) == prefix:
+                                    bin_ = key & Uint32(LOW_BINS - 1)
+                                    shared_add(hist.iterator + bin_, 1)
         cute.arch.sync_threads()
         return listed
 
@@ -1167,6 +1273,34 @@ class IndexerCandidates:
         return address, tops_address
 
     @cute.jit
+    def radix_threshold(
+        self, sm, use_list, listed, address, length, vectors, tid, warp, lane
+    ):
+        """(the K-th largest key, the ties at it to take): three radix digits over
+        the candidates (or every key)."""
+        hist, scan, info = sm[0], sm[1], sm[3]
+        need = Uint32(self.topk)
+        self.digit(
+            sm, use_list, listed, address, length, vectors, 21, 0x7FF, 32, 0, tid
+        )
+        topdown(hist, BINS, need, info, scan, tid, warp, lane)
+        c0 = Uint32(info[2])
+        need -= Uint32(info[3])
+        self.digit(
+            sm, use_list, listed, address, length, vectors, 10, 0x7FF, 21, c0, tid
+        )
+        topdown(hist, BINS, need, info, scan, tid, warp, lane)
+        c1 = Uint32(info[2])
+        need -= Uint32(info[3])
+        prefix = (c0 << Uint32(11)) | c1
+        self.digit(
+            sm, use_list, listed, address, length, vectors, 0, 0x3FF, 10, prefix, tid
+        )
+        topdown(hist, LOW_BINS, need, info, scan, tid, warp, lane)
+        need -= Uint32(info[3])
+        return (prefix << Uint32(10)) | Uint32(info[2]), need
+
+    @cute.jit
     def select_row(
         self, sm, logits, tops, seq_lens, global_ends, emit_args, j, length, cap
     ):
@@ -1185,38 +1319,30 @@ class IndexerCandidates:
         # Under 2K vectors the K-th largest maximum bounds loosely: bound from the
         # keys themselves.
         dense = vectors < 2 * K
-        low = self.bound(
+        low, above = self.bound(
             sm, address, tops_address, length, vectors, dense, tid, warp, lane
         )
+        self.clear(hist, info, tid)
         listed = self.gather(
-            sm, address, tops_address, length, vectors, low, tid, warp, lane
+            sm, address, tops_address, length, vectors, low, dense, tid, warp, lane
         )
         use_list = listed <= Int32(CANDIDATES)
-        # The threshold: three radix digits over the candidates (or every key).
-        need = Uint32(K)
-        self.digit(
-            sm, use_list, listed, address, length, vectors, 21, 0x7FF, 32, 0, tid
-        )
-        topdown(hist, BINS, need, info, scan, tid, warp, lane)
-        c0 = Uint32(info[2])
-        need -= Uint32(info[3])
-        self.digit(
-            sm, use_list, listed, address, length, vectors, 10, 0x7FF, 21, c0, tid
-        )
-        topdown(hist, BINS, need, info, scan, tid, warp, lane)
-        c1 = Uint32(info[2])
-        need -= Uint32(info[3])
-        prefix = (c0 << Uint32(11)) | c1
-        self.digit(
-            sm, use_list, listed, address, length, vectors, 0, 0x3FF, 10, prefix, tid
-        )
-        topdown(hist, LOW_BINS, need, info, scan, tid, warp, lane)
-        c2 = Uint32(info[2])
-        need -= Uint32(info[3])
-        threshold = (prefix << Uint32(10)) | c2
+        need = Uint32(K) - above
+        threshold = Uint32(0)
+        if dense and use_list:
+            # A dense bound is the K-th key's top 22 bits; the gather binned the low 10.
+            topdown(hist, LOW_BINS, need, info, scan, tid, warp, lane)
+            threshold = low | Uint32(info[2])
+            need -= Uint32(info[3])
+        else:
+            threshold, need = self.radix_threshold(
+                sm, use_list, listed, address, length, vectors, tid, warp, lane
+            )
         # The ties at the threshold to take (the lowest keys).
         take = need
-        if use_list:
+        if use_list and listed > Int32(2 * K):
+            self.emit_staged(sm, listed, threshold, take, emit_args, warp, lane)
+        elif use_list:
             self.emit_list(sm, listed, threshold, take, emit_args, warp, lane)
         else:
             self.emit_row(

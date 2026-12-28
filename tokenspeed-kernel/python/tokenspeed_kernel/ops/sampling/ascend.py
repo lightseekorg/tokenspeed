@@ -28,6 +28,7 @@ def has_mega_verify_sampling() -> bool:
     return False
 
 
+resolve_draft_writer = error_fn
 SamplingWorkspace = ErrorClass
 chain_speculative_sampling_target_only = error_fn
 fused_topk_topp_renorm = error_fn
@@ -46,6 +47,7 @@ if current_platform().is_npu:
         mega_verify_sampling,
         min_p_renorm_prob,
         prepare_sampling_scores,
+        resolve_draft_writer,
         sample_from_probs,
         verify_chain_greedy,
     )
@@ -58,6 +60,7 @@ __all__ = [
     "mega_verify_sampling",
     "min_p_renorm_prob",
     "prepare_sampling_scores",
+    "resolve_draft_writer",
     "sample_from_probs",
     "verify_chain_greedy",
 ]

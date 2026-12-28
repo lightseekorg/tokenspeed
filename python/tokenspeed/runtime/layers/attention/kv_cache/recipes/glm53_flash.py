@@ -334,6 +334,10 @@ class Glm53FlashRecipe(CacheRecipe):
     """DSA history plus KDA checkpoints and request-local KPool tails."""
 
     family = "glm53_flash"
+    # Every KDA decode round, a plain decode's one token included, runs the
+    # retained verify and commit: a decode role allocates their
+    # execution-slot workspace when its pool binds.
+    uses_paged_state_verify = True
 
     @cached_property
     def _dsa_config(self) -> DSAConfig:
@@ -410,7 +414,7 @@ class Glm53FlashRecipe(CacheRecipe):
     @override
     def workspace_bytes(self) -> int:
         """Shared KPool tails, execution-slot KDA history and verify staging."""
-        tail_bytes = self.pool_options().workspace_bytes
+        tail_bytes = self.pool_workspace_bytes()
         width = max(int(self.attn_config.speculative_num_draft_tokens or 1), 1)
         if self.server_args.disaggregation_mode == "prefill":
             return tail_bytes
@@ -419,6 +423,11 @@ class Glm53FlashRecipe(CacheRecipe):
             self.groups(),
             draft_token_num=width,
         )
+
+    @override
+    def pool_workspace_bytes(self) -> int:
+        """The KPool tails, which the cache pool allocates."""
+        return self.pool_options().workspace_bytes
 
     @override
     def pool_options(self) -> Glm53FlashPoolOptions:

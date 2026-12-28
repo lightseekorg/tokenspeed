@@ -178,6 +178,28 @@ def test_glm_projects_decode_values_with_its_absorbed_w_vc() -> None:
     assert attention.owned_decode_value_weight() is attention.w_vc
 
 
+@pytest.mark.parametrize(
+    "value_dim, cache_dtype, merged",
+    [
+        (256, torch.bfloat16, True),
+        (128, torch.bfloat16, False),
+        (256, torch.float8_e4m3fn, False),
+    ],
+)
+def test_only_values_the_tail_does_not_take_merge_first(
+    value_dim, cache_dtype, merged
+) -> None:
+    """GLM projects with its absorbed ``w_vc`` too, but the KVP value tail takes
+    128-wide values only: 256-wide ones need the partials merge. Over an FP8
+    cache the attention core writes the records, so there is none."""
+    from tokenspeed.runtime.layers.attention.dcp.comm import partials_merge_shape
+
+    attention = _attention(absorption_kernel_plan=None)
+    attention.w_vc = torch.zeros((_HEADS, _RANK, value_dim), dtype=torch.bfloat16)
+    expected = (_HEADS, _RANK) if merged else None
+    assert partials_merge_shape([attention, attention], cache_dtype) == expected
+
+
 def test_prefill_value_projection_writes_o_proj_fp8_rows() -> None:
     """A prefill chunk's value projection with ``output_fp8`` writes o_proj's
     E4M3 rows: the BF16 projection quantized per 128 columns (the form

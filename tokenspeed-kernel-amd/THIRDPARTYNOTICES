@@ -70,10 +70,11 @@ MIT License
 
 Copyright (C) 2026, Advanced Micro Devices, Inc.
 
-The GFX950 Kimi-K3 MoE layer tail (ops/gfx950/kimi_k3/moe_tail/) adapts code
-from ROCm/ATOM commit 97359d6df46c59736468168b7be8bc50b482a1a9: its peer
-memory directly, and the shared device primitives of its handoffs, waits,
-GEMVs and MXFP4 addressing by way of sgl-amd-mono (below).
+The GFX950 peer memory (ops/gfx950/_peer_memory.py) and the GFX950 Kimi-K3 MoE
+layer tail (ops/gfx950/kimi_k3/moe_tail/) adapt code from ROCm/ATOM commit
+97359d6df46c59736468168b7be8bc50b482a1a9: the peer memory directly, and the
+shared device primitives of the tail's handoffs, waits, GEMVs and MXFP4
+addressing by way of sgl-amd-mono (below).
 Sources:
 https://github.com/ROCm/ATOM/blob/97359d6df46c59736468168b7be8bc50b482a1a9/atom/mono/runtime/peer_memory.py
 https://github.com/ROCm/ATOM/tree/97359d6df46c59736468168b7be8bc50b482a1a9/atom/mono/device

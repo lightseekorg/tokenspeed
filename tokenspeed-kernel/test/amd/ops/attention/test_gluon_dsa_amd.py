@@ -32,7 +32,12 @@ from tokenspeed_kernel.numerics.torch.attention.dsa import (
     torch_dsa_sparse_attention,
     torch_dsa_workspace_index_topk,
 )
-from utils import assert_no_triton_compile, assert_warmup_covers, is_cdna4, is_cdna5
+from utils import (
+    assert_no_triton_compile,
+    assert_warmup_covers,
+    is_cdna4,
+    is_cdna5,
+)
 
 if not (is_cdna4() or is_cdna5()):
     pytest.skip(
@@ -41,12 +46,15 @@ if not (is_cdna4() or is_cdna5()):
     )
 
 from ops.test_attention_dsa import _pack_index_k_cache  # noqa: E402
+from tokenspeed_kernel.ops.attention import attn_merge_state  # noqa: E402
 from tokenspeed_kernel.ops.attention.dsa import (  # noqa: E402
     dsa_decode,
     dsa_decode_projected_value,
     dsa_decode_projected_value_supported,
+    dsa_prefill,
 )
 from tokenspeed_kernel.ops.attention.mla import mla_project_value  # noqa: E402
+from tokenspeed_kernel.ops.tuning import kernel_warmup  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import (  # noqa: E402
     attention as gfx950_dsa_backend,
 )
@@ -978,6 +986,7 @@ def test_dsa_prefill_sampled_topk_selects_largest_values_on_ragged_rows(
         out=out,
         lens_out=lens_out,
         emit_positions=True,
+        flashinfer_ties=False,
         compile_only=False,
     )
 
@@ -1020,6 +1029,7 @@ def test_dsa_prefill_sampled_topk_falls_back_when_the_sample_misjudges_the_row(
         out=out,
         lens_out=lens_out,
         emit_positions=True,
+        flashinfer_ties=False,
         compile_only=False,
     )
 
@@ -1503,6 +1513,7 @@ def test_dsa_decode_topk_multi_cta_selects_the_one_block_set(
         q_len_per_req=q_len_per_req,
         is_decode=True,
         emit_positions=False,
+        flashinfer_ties=False,
         plan=dsa_topk_backend._oneblock_launch_plan(cols, is_decode=True),
         out=oneblock_out,
         lens_out=oneblock_lens,
@@ -1981,6 +1992,7 @@ def test_dsa_persistent_topk_atomics_reach_l2_before_arrival(is_decode) -> None:
         "EMIT_POSITIONS": False,
         "TOPK": 2048,
         "BLOCK_N": 8192,
+        "FLASHINFER_TIES": False,
     }
     signature.update({name: "constexpr" for name in constexprs})
     signature = {name: signature[name] for name in fn.arg_names}
@@ -2578,6 +2590,8 @@ def test_dsa_native_fp8_split_schedule(
             max_seqlen_k=topk,
             is_fp8=True,
             native_fp8=True,
+            split_bf16=False,
+            qk_rope_head_dim=64,
             is_prefill=is_prefill,
         )
         == expected_splits
@@ -2628,11 +2642,10 @@ def test_dsa_decode_core_schedule(
         (64, 2049, 131072, 0, 4),
         (64, 2051, 131072, 0, 4),
         (64, 2051, 1961, 0, 1),
-        (64, 2051, 131072, 64, 1),
         (64, 2052, 131072, 0, 1),
     ),
 )
-def test_dsa_glm53_bf16_split_schedule(
+def test_dsa_bf16_16_head_no_rope_split_schedule(
     tokens: int,
     topk_width: int,
     max_seqlen_k: int,
@@ -2646,7 +2659,10 @@ def test_dsa_glm53_bf16_split_schedule(
             topk_width=topk_width,
             max_seqlen_k=max_seqlen_k,
             is_fp8=False,
+            native_fp8=False,
+            split_bf16=True,
             qk_rope_head_dim=qk_rope_head_dim,
+            is_prefill=False,
         )
         == expected_splits
     )
@@ -2946,6 +2962,7 @@ def _twelve_head_fp8_split_runs():
                 max_seqlen_k=topk,
                 is_fp8=True,
                 native_fp8=True,
+                split_bf16=False,
                 qk_rope_head_dim=qk_rope_head_dim,
                 is_prefill=False,
             ).splits
@@ -2996,6 +3013,186 @@ def test_dsa_dense_split_variants_compile_during_warmup() -> None:
         for tokens in _TILE32_DECODE_ROWS + _TILE128_DECODE_ROWS:
             out, ref = run(tokens)
             torch.testing.assert_close(out.float(), ref.float(), rtol=8e-2, atol=8e-2)
+
+
+_BF16_SPLIT_ROWS = (1, 2, 4, 8, 16, 32, 64)
+
+
+def _bf16_split_inputs(rows: int, topk: int) -> dict:
+    generator = _generator("cuda", 53)
+    return dict(
+        q=_randn_bf16((rows, 8, 576), device="cuda", generator=generator, scale=1.0),
+        kv_cache=_randn_bf16(
+            (8192, 576), device="cuda", generator=generator, scale=1.0
+        ),
+        topk_slots=torch.stack(
+            [
+                torch.randperm(8192, device="cuda", generator=generator)[:topk]
+                for _ in range(rows)
+            ]
+        ).int(),
+        topk_lens=torch.full((rows,), topk, device="cuda", dtype=torch.int32),
+        softmax_scale=256**-0.5,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+    )
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 BF16 split decode")
+@pytest.mark.parametrize("topk", (2048, 2051))
+@pytest.mark.parametrize("rows", _BF16_SPLIT_ROWS)
+def test_dsa_bf16_decode_split_parity(rows: int, topk: int) -> None:
+    inputs = _bf16_split_inputs(rows, topk)
+    decode = dict(
+        **inputs,
+        sparse_kv_cache=None,
+        max_seqlen_k=8192,
+        qk_nope_head_dim=192,
+        page_size=64,
+    )
+    actual = gluon_dsa_decode(**decode)
+    repeated = gluon_dsa_decode(**decode)
+    assert torch.equal(actual.view(torch.int16), repeated.view(torch.int16))
+
+    expected = gfx950_dsa_backend._launch_dense_kv(
+        **inputs,
+        out=torch.empty_like(actual),
+        is_prefill=False,
+        num_kv_splits=1,
+        lse=None,
+        records=False,
+        workspace=None,
+        core="dense",
+        kv_stages=1,
+    )
+    diff = actual.float() - expected.float()
+    max_abs = diff.abs().max().item()
+    rel_l2 = (diff.norm() / expected.float().norm()).item()
+    # Probability rounding shifts with the split maximum. The FP32 merge
+    # preserves the partials until the final BF16 conversion.
+    assert max_abs <= 2**-7 * expected.abs().max().item()
+    assert rel_l2 <= 2**-8
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 BF16 split decode")
+@pytest.mark.parametrize("rows,q_len_per_req", ((4, 1), (16, 4), (64, 4)))
+def test_dsa_bf16_repeat_attention_parity(rows: int, q_len_per_req: int) -> None:
+    history = _bf16_split_inputs(rows, 2048) | dict(
+        sparse_kv_cache=None,
+        max_seqlen_k=2048,
+        qk_nope_head_dim=192,
+        page_size=64,
+        return_lse=True,
+        slot_order="selection",
+    )
+    history["topk_lens"][1::4] = 0
+    history["topk_lens"][2::4] = 33
+    history["topk_slots"].masked_fill_(
+        torch.arange(2048, device="cuda") >= history["topk_lens"][:, None], -1
+    )
+    window = dsa_prefill(
+        **(
+            history
+            | dict(
+                kv_cache=-history["kv_cache"],
+                topk_slots=history["topk_slots"].roll(1, 0)[:, :512].contiguous(),
+                topk_lens=history["topk_lens"].roll(1, 0).clamp(max=128),
+                max_seqlen_k=512,
+            )
+        )
+    )
+    baseline = dsa_prefill(**history)
+    split = dsa_decode(**history, q_len_per_req=q_len_per_req)
+    assert split[0].dtype == torch.bfloat16
+    assert split[1].dtype == torch.float32
+    torch.testing.assert_close(split[1], baseline[1], atol=2e-5, rtol=0)
+    expected, _ = attn_merge_state(*baseline, *window)
+    actual, _ = attn_merge_state(*split, *window)
+    assert (actual.float() - expected.float()).norm() <= 2**-8 * expected.float().norm()
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 BF16 split decode")
+@pytest.mark.parametrize(
+    ("kv_dtype", "delta", "expected_value"),
+    (
+        (torch.bfloat16, 2**-7, 2**-14),
+        (torch.float8_e4m3fn, 2**-3, 2**-10),
+        (torch.float8_e5m2, 2**-2, 2**-9),
+    ),
+)
+def test_dsa_decode_split_cancellation(kv_dtype, delta, expected_value) -> None:
+    inputs = _bf16_split_inputs(1, 2048)
+    inputs["q"].zero_()
+    kv = inputs["kv_cache"].zero_()
+    kv[:1024, 0] = 1
+    kv[1024:2048, 0] = -1
+    kv[:1024:64, 0] = 1 + delta
+    inputs["kv_cache"] = kv.to(kv_dtype)
+    inputs["topk_slots"] = torch.arange(2048, device="cuda", dtype=torch.int32)[None]
+    actual = gluon_dsa_decode(
+        **inputs,
+        sparse_kv_cache=None,
+        max_seqlen_k=2048,
+        qk_nope_head_dim=192,
+        page_size=64,
+    )
+    unsplit = gfx950_dsa_backend._launch_dense_kv(
+        **inputs,
+        out=torch.empty_like(actual),
+        is_prefill=False,
+        num_kv_splits=1,
+        lse=None,
+        records=False,
+        workspace=None,
+        core="dense",
+        kv_stages=1,
+    )
+    assert torch.equal(actual.view(torch.int16), unsplit.view(torch.int16))
+    expected = torch.zeros_like(actual)
+    expected[..., 0] = expected_value
+    assert torch.equal(actual, expected)
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 BF16 split decode")
+@pytest.mark.parametrize("topk", (2048, 2051))
+@pytest.mark.parametrize("return_lse", (False, True))
+def test_dsa_bf16_decode_warmup_covers_split_buckets(
+    topk: int, return_lse: bool
+) -> None:
+    max_rows = 512
+    inputs = _bf16_split_inputs(max_rows, topk)
+    inputs["topk_lens"].fill_(33)
+
+    def run(rows: int, *, warm: bool) -> None:
+        selection_rows = (
+            slice(1, rows + 1) if not warm and rows < max_rows else slice(rows)
+        )
+        with kernel_warmup(enabled=warm):
+            dsa_decode(
+                **{
+                    **inputs,
+                    "q": inputs["q"][:rows],
+                    "topk_slots": inputs["topk_slots"][selection_rows],
+                    "topk_lens": inputs["topk_lens"][selection_rows],
+                },
+                sparse_kv_cache=None,
+                max_seqlen_k=8192,
+                qk_nope_head_dim=192,
+                page_size=64,
+                q_len_per_req=4 if rows % 4 == 0 else 1,
+                return_lse=return_lse,
+                slot_order="selection",
+            )
+
+    assert_warmup_covers(
+        (
+            gfx950_dsa_backend._dsa_dense_mfma_kv_kernel,
+            gfx950_dsa_backend._dsa_dense_mfma_reduce_kernel,
+        ),
+        warm=lambda: run(4 if return_lse else max_rows, warm=True),
+        run=lambda rows: run(rows, warm=False),
+        sweep=range(1, max_rows + 1),
+    )
 
 
 def _projected_value_supported(tokens: int, *, gated: bool) -> bool:
@@ -3558,7 +3755,12 @@ def test_dsa_fp8_reads_cache_rows_past_2gib(
         ) == (tokens == 96)
         low, high = (
             gfx950_dsa_backend.launch_gluon_dsa_decode_dcp_records_gfx950(
-                q=q, kv_cache=kv_cache, topk_slots=slots, topk_lens=lens, **sizes
+                q=q,
+                kv_cache=kv_cache,
+                topk_slots=slots,
+                topk_lens=lens,
+                warm_split_variants=False,
+                **sizes,
             )
             for slots, lens in (
                 selection(0, tokens),

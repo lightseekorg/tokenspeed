@@ -6,6 +6,7 @@ Use this reference to configure draft models, draft trees, rejection sampling, a
 | --- | --- |
 | `--speculative-config` | JSON speculative decoding configuration. |
 | `--speculative-algorithm` | Speculative algorithm, such as `EAGLE3`, `EAGLE4`, `MTP`, `DFLASH`, `DSPARK`, or `DUMMY`. `DUMMY` generates deterministic candidates without a draft checkpoint; it tests target multi-token verification, not draft-model quality. Set `--speculative-num-draft-tokens` above 1 and do not pass a draft model path. |
+| `--enable-adaptive-verify` | Off by default. [Adaptive verification](../design/adaptive-verify.md) uses completed feedback and measured graph costs to choose how many target rows to verify. Requires chain decoding with graphs and no DP sampling. `DFLASH` supports Triton or FlashInfer (no bitwise mode with FlashInfer), with packed MHA limited to Hopper on CUDA. [Ascend DFlash](../design/npu-adaptive-verify.md) requires ACLGraph, `ascend_full` with dense proposals, and a packed-capable target model and attention backend. On Ascend, `--enable-output-logprobs` disables adaptive verification and falls back to full-width verification. DeepSeek-V4.1 `DSPARK` supports greedy, FlashInfer or Sonic on CUDA with `--disable-prefill-graph`. |
 | `--speculative-draft-model-path` | Draft model path or repo ID. |
 | `--speculative-draft-model-revision` | Branch, tag, or commit of a draft in its own repo. Defaults to the repo's default branch. A draft inside the target checkpoint uses `--revision`. |
 | `--speculative-draft-model-quantization` | Draft model quantization. Defaults to `unquant`. |
@@ -178,20 +179,30 @@ request records a point mass. When both the target and the draft are point
 masses, rejection sampling reduces to matching their deterministic picks.
 The greedy backend uses this specialization after proposal validation.
 
-For Eagle, MTP, and DeepSeek V4.1 DSpark chains on the `greedy` backend,
-each request slot stores one int32 token ID per proposal step. This
-identifies the entire point mass and lets the draft head keep its fused
-argmax where available. When Prefill sends proposals across PD, it still
-exports full FP32 one-hot rows. Decode checks that each row has unit mass
-only at the transmitted candidate before publishing its window.
-Greedy requests on a mixed sampling backend retain that backend's q storage.
+For Eagle, MTP, DeepSeek V4.1 DSpark, and DFlash2 selector chains on the
+`greedy` backend, each request slot stores one int32 token ID per proposal step.
+This identifies the entire point mass and lets the draft head keep its fused
+argmax where available. When Prefill sends proposals across PD, it still exports
+full FP32 one-hot rows. Decode checks that each row has unit mass only at the
+transmitted candidate before publishing its window. DFlash2 with
+`--enable-adaptive-verify` keeps dense rows, because the verification budget
+reads each proposal's probabilities. Greedy requests on a mixed sampling backend
+retain that backend's q storage.
 
 | Backend | Verification scope |
 | --- | --- |
 | `flashinfer` and `flashinfer_full` | Pool-indexed FP32 chains. Full also applies penalties, bias and min-p. FlashInfer supports recursive trees. |
 | `triton` and `triton_full` | Dense chain rejection sampling, including top-p-only and mixed batches. Full applies the supported logit processors. Triton also supports sparse selector chains and recursive trees. |
 | `sonic` | Chain rejection against the full target softmax for unfiltered requests. Filtered draws use the top 128 candidates. Recursive tree rejection is unsupported. |
-| `ascend_full` | Single-step sampling. Its current chain operator cannot consume `q`. |
+| `ascend_full` | Single-step sampling and standard chain rejection sampling for stepwise and block proposals with full-vocabulary FP32 proposal rows and matching sampled IDs for PD handoff. The target-only fused operator runs only for single-step sampling. |
+
+On Ascend, disaggregated Decode uses a separate CPU random stream so its
+first acceptance test cannot reuse Prefill's first token draw. Before its
+first verification, Decode counts the token emitted by Prefill once for
+frequency, presence and repetition penalties. A retraction preserves that
+accounting and the random stream.
+Only sampled draft writers draw proposal noise. Deterministic point proposals
+leave the target stream unchanged.
 
 Sonic captures a separate decode graph for batches containing unfiltered
 stochastic requests. It computes full target probabilities for the batch
@@ -254,6 +265,19 @@ verifier reads the recorded dense distribution for every position.
   vocabulary logits to the request owners. Idle ranks participate in the
   exchange whenever another rank in the group has rows.
 
+### DeepSeek V4.1 DSpark with a sharded LM head
+
+For small decode batches on GB200 or GB300, try `--lm-head-tp-size 4` with
+attention DP and TP1 for attention and dense layers. The size sets how many
+consecutive ranks share one LM head. Decode can overlap projection with
+communication within a host or across hosts with NVLink fabric memory
+available on every rank in the group. The default replicated head can be
+faster at high concurrency because it avoids exchanging logits.
+
+Sharding a BF16 head across DP ranks changes draft base logits from FP32
+to BF16, which can affect acceptance length. Markov correction and recorded
+proposal probabilities remain FP32.
+
 ### Dense proposals across PD
 
 Match the model, draft, output vocabulary, numerical mode, sampling parameters
@@ -298,7 +322,9 @@ For the DFlash2 selector with standard rejection, Triton stores `K` FP32
 probabilities and `K` token IDs per step. It expands only the active batch
 for filters requiring a dense target. Dense verifiers
 and block verification use the shared proposal sampler with scores of
-negative infinity outside the candidate set. Across PD, omitted vocabulary
+negative infinity outside the candidate set. The `greedy` backend walks the
+best edges and stores token IDs only; an exact score tie goes to the lowest
+token ID, as on dense rows. Across PD, omitted vocabulary
 columns are zero. Decode reconstructs all nonzero entries or invalidates a
 row whose support exceeds the selector width.
 
@@ -314,7 +340,11 @@ position. The batch stream keeps its pre-round offset.
 Base DFlash, static Markov DSpark, Inkling2 and DFlash2 Domino use the
 shared proposal sampler for both greedy and stochastic requests. A greedy
 draw records unit mass at the selected token. Each drafter requires a bound
-sampler before it can write a candidate block. The sparse DFlash2 selector
+sampler before it can write a candidate block. On the `greedy` backend, static
+Markov DSpark proposes point IDs instead, the tiled sampler's greedy draw
+outside the bitwise envelopes. When equal, unpadded tensor-parallel shards
+tile the vocabulary, each Markov step runs on the rank's own shard and
+exchanges one best key per row, not the logits. The sparse DFlash2 selector
 records its own conditional probabilities and token IDs.
 
 `DFLASH` and `DSPARK` are block drafters: one draft forward proposes a whole
@@ -417,7 +447,10 @@ CUDA graphs. Adaptive DSpark uses token-wise verification. This drafter
 does not support `triton` or `triton_full`.
 
 Compare throughput at the same filter settings. Unfiltered block verification
-on both FlashInfer and Triton normalizes full target rows.
+on both FlashInfer and Triton normalizes full target rows. For dense
+FlashInfer verification with at least 65,536 tokens in the vocabulary and
+fused filtering, unfiltered requests can use the softmax output directly.
+Other requests in the batch still apply their own Top-K and Top-P limits.
 
 Sampled drafts follow the request temperature. Greedy drafts record one-hot
 proposals. Target filtering and grammar masks still apply before

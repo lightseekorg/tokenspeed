@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Block-size constants shared by sampling dispatch and Triton kernels."""
+"""Constants shared by sampling dispatch and Triton kernels."""
 
 from __future__ import annotations
 
@@ -31,7 +31,13 @@ SELECTED_LOGPROBS_BLOCK = 1024
 VOCAB_SHARD_DRAFT_BLOCK = 2048
 VOCAB_SHARD_DRAFT_FIELDS = 8
 
+# Largest top-k the CUDA fused Top-K/Top-P renorm selects (``K_TOPK_MAX`` in
+# fused_topk_topp.h). Its in-place skip mode leaves a row untouched when its
+# top-k is 1, or above this bound with a top-p of at least 1.
+FUSED_TOPK_TOPP_MAX_K = 128
+
 __all__ = [
+    "FUSED_TOPK_TOPP_MAX_K",
     "SELECTED_LOGPROBS_BLOCK",
     "VOCAB_SHARD_DRAFT_BLOCK",
     "VOCAB_SHARD_DRAFT_FIELDS",

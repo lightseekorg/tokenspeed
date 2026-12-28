@@ -819,7 +819,7 @@ def test_mtp_head_refuses_patterns_its_narrowing_cannot_serve(blocks: list[str])
     from tokenspeed.runtime.models.nemotron_h_nextn import NemotronHForCausalLMNextN
 
     config = _config(num_nextn_predict_layers=1, mtp_layers_block_type=blocks)
-    assert list(config.mtp_layers_block_type) == blocks
+    assert config.mtp_block_types == blocks
     with pytest.raises(NotImplementedError, match="opens with its only attention"):
         NemotronHForCausalLMNextN(config, Mapping(rank=0, world_size=1))
 

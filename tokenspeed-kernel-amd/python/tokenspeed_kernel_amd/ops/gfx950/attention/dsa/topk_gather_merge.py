@@ -570,6 +570,8 @@ def _launch_metadata(grid, kernel, args):
         "table_stride",
         "rider_stride",
     ),
+    # A mixed batch hands the decode rows' counts at any row offset.
+    do_not_specialize_on_alignment=("counts",),
 )
 def gluon_dsa_topk_gather_merge_gfx950(
     scores,

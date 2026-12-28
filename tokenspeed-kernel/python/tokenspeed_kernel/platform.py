@@ -29,7 +29,7 @@ import site
 import sys
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
-from functools import cache, lru_cache, wraps
+from functools import cache, cached_property, lru_cache, wraps
 from inspect import signature
 from pathlib import Path
 
@@ -245,9 +245,9 @@ class PlatformInfo:
         """
         return self.is_amd
 
-    @property
+    @cached_property
     def arch(self) -> str:
-        """Short architecture string for cache keys."""
+        """Short architecture string for cache keys (each selection reads it)."""
         return str(self.arch_version)
 
     def register_host_tensor_for_gpu_access(self, tensor: torch.Tensor) -> None:
@@ -327,6 +327,7 @@ class PlatformInfo:
         if self.is_amd:
             names = {
                 (9, 5): "CDNA4",  # MI350
+                (11, 0): "RDNA3",
                 (11, 5): "RDNA 3.5",
                 (12, 0): "RDNA4",
                 (12, 5): "CDNA5",
@@ -686,6 +687,7 @@ def _detect_rocm_platform() -> PlatformInfo:
     # Map supported AMD architectures.
     arch_map = {
         "gfx950": ArchVersion(9, 5),  # MI350
+        "gfx1100": ArchVersion(11, 0),  # RDNA3
         "gfx1151": ArchVersion(11, 5),  # Strix Halo
         "gfx1201": ArchVersion(12, 0),  # RDNA4
         "gfx1250": ArchVersion(12, 5),
@@ -1053,7 +1055,7 @@ def prepare_worker_cpu_affinity(
 ) -> Callable[[int], contextlib.AbstractContextManager[int | None]] | None:
     """Return a spawn context factory for the local visible device IDs, or None to inherit.
 
-    A shutdown request interrupts the NVIDIA topology probe before rank creation.
+    A shutdown request interrupts the GPU topology probe before rank creation.
     The context yields the device's host NUMA node as the worker's device order
     sees it, or None where the platform reports none.
     """
@@ -1067,4 +1069,8 @@ def prepare_worker_cpu_affinity(
         )
 
         return prepare_nvidia_worker_affinity(device_ids, stop_requested=stop_requested)
+    if device == "cuda" and torch.version.hip:
+        from tokenspeed_kernel._amd_worker_affinity import prepare_amd_worker_affinity
+
+        return prepare_amd_worker_affinity(device_ids, stop_requested=stop_requested)
     return None
