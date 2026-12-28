@@ -143,12 +143,9 @@ SPREAD_COLUMNS = gl.constexpr(16)
 # Column slots of a spread CTA's one task (16 a wave of the plain kernel's 8):
 # its tasks' columns, the rest loading and storing nothing.
 SPREAD_SLOTS = gl.constexpr(128)
-# The stages whose CTAs a spread wqb leaves free: none. On every CTA it is two
-# tasks (two of three held the q poll behind the weights' issue past qkv), its
-# weights issued before the CTA's qn / kv task (no qkv there: they land at the
-# start) and its chain before the attention core's task (whose keys land past
-# it before the query: only the window's newest tile waits for kv).
-SPREAD_SKIP = ()
+# The stages whose CTAs a spread wqb leaves free: the attention core's (its keys
+# land before the query) and the front's row tasks (their loads go first).
+SPREAD_SKIP = ("att", "fmx", "qn", "kv")
 
 
 @gluon.constexpr_function
