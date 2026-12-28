@@ -5532,8 +5532,7 @@ def router_logit_slices(
         (
             slices
             for slices in range(2, hidden_size // _ROUTER_MIN_SLICE_K + 1)
-            if hidden_size % (_ROUTER_TILE * slices) == 0
-            and tiles * slices <= num_sms
+            if hidden_size % (_ROUTER_TILE * slices) == 0 and tiles * slices <= num_sms
         ),
         default=1,
     )

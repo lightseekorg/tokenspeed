@@ -170,7 +170,9 @@ def test_partials_refuse_an_expert_map() -> None:
 
 
 @pytest.mark.parametrize("bounded", [False, True])
-def test_partials_reuse_the_kernels_startup_compiled_for_whole_logits(bounded: bool) -> None:
+def test_partials_reuse_the_kernels_startup_compiled_for_whole_logits(
+    bounded: bool,
+) -> None:
     bias = _partials(1, 1, seed=0)[1]
 
     def route(logits, rows):
@@ -180,7 +182,9 @@ def test_partials_reuse_the_kernels_startup_compiled_for_whole_logits(bounded: b
     # Startup routes whole logits only: a large batch and a small graph-captured one.
     for rows in (2048, 128):
         route(_partials(1, rows, seed=rows)[0][0], rows)
-    with assert_no_triton_compile(_kimi3_sigmoid_bias_topk_kernel, _minimax_biased_grouped_topk_kernel):
+    with assert_no_triton_compile(
+        _kimi3_sigmoid_bias_topk_kernel, _minimax_biased_grouped_topk_kernel
+    ):
         for rows in (33, 129, 256, 257, 384, 896, 897, 1500, 1920):
             parts = _partials(4, rows, seed=rows)[0]
             for slices in (2, 3, 4):

@@ -414,7 +414,6 @@ def test_loop_missing_index_key_stops_readers(loop_pool, target):
             page_table=slots[None],
             q_len_per_req=1,
             decode_start=0,
-            num_tokens=1,
             num_decode_tokens=1,
             topk=1,
         )
