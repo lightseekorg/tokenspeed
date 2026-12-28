@@ -58,6 +58,27 @@ impl InputReservation {
 
 #[pymethods]
 impl InputReservation {
+    /// Create the next reserved pixel segment. The caller owns the returned
+    /// file descriptor. The reservation owns the name until dispatch.
+    #[cfg(unix)]
+    fn create_shm(&mut self, nbytes: u64) -> PyResult<(String, i32)> {
+        use std::{io::ErrorKind, os::fd::IntoRawFd};
+
+        let reservation = self
+            .0
+            .as_mut()
+            .ok_or_else(|| engine_error("encoder reservation already consumed"))?;
+        let (name, file) = reservation
+            .create_shm(nbytes)
+            .map_err(|error| match error.kind() {
+                ErrorKind::StorageFull | ErrorKind::QuotaExceeded => {
+                    EncoderOverloaded::new_err("insufficient space in /dev/shm")
+                }
+                _ => PyErr::from(error),
+            })?;
+        Ok((name, file.into_raw_fd()))
+    }
+
     /// Give an unused reservation back, including on a preparation error.
     fn close(&mut self) {
         self.0.take();

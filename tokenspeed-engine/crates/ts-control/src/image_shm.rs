@@ -35,28 +35,6 @@ use ts_wire::{multimodal::IMAGE_SHM_PREFIX, EngineRequest, Modality, ShmTensorHa
 const SHM_DIR: &str = "/dev/shm";
 const ATTACHED_PREFIX: &str = "tsimg_attached_";
 
-/// Count bytes using the torch dtype names carried by ShmTensorHandle.
-/// Reject empty dimensions and products outside the signed tensor size range.
-fn image_bytes(handle: &ShmTensorHandle) -> Option<u64> {
-    let width: i64 = match handle.dtype.as_str() {
-        "bool" | "uint8" | "int8" | "float8_e4m3fn" | "float8_e4m3fnuz" | "float8_e5m2"
-        | "float8_e5m2fnuz" | "float8_e8m0fnu" => 1,
-        "int16" | "uint16" | "float16" | "bfloat16" | "short" | "half" => 2,
-        "int32" | "uint32" | "float32" | "complex32" | "int" | "float" | "chalf" => 4,
-        "int64" | "uint64" | "float64" | "complex64" | "long" | "double" | "cfloat" => 8,
-        "complex128" | "cdouble" => 16,
-        _ => return None,
-    };
-    let size = handle.shape.iter().try_fold(width, |bytes, &dim| {
-        if dim <= 0 {
-            None
-        } else {
-            bytes.checked_mul(dim)
-        }
-    })?;
-    u64::try_from(size).ok()
-}
-
 /// The receiver's links survive sender cancellation. On refusal or a dropped
 /// admission the last owner removes them. After collective attachment Python's
 /// ordinary consume/release path owns unlinking, including prefix-cache hits.
@@ -75,7 +53,7 @@ impl ImageClaim {
 
     fn take(&mut self, handle: &mut ShmTensorHandle) -> io::Result<()> {
         static NEXT_LINK: AtomicU64 = AtomicU64::new(0);
-        let bytes = image_bytes(handle).ok_or_else(|| {
+        let bytes = handle.nbytes().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "invalid image shape or dtype")
         })?;
         let root = Path::new(SHM_DIR);
@@ -137,7 +115,7 @@ impl EncoderSegment {
         if !meta.is_file() {
             return None;
         }
-        let bytes = image_bytes(handle).filter(|&size| meta.len() == size);
+        let bytes = handle.nbytes().filter(|&size| meta.len() == size);
         // Legacy producers may grant read access to peers. Only accept
         // custom names for cleanup when the tensor fills the segment.
         let published = name.strip_prefix("psm_").is_some_and(|suffix| {

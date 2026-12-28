@@ -44,8 +44,13 @@ from tokenspeed_engine import (
 )
 
 from tokenspeed.runtime.cache.embedding_cache import EmbeddingStorage
+from tokenspeed.runtime.engine.io_struct import MsgpackDecoder
 from tokenspeed.runtime.epd.encode_host import EncodeDataPlane, SendRing
-from tokenspeed.runtime.epd.encode_worker import EncodeRequest, submit_encode_inputs
+from tokenspeed.runtime.epd.encode_worker import (
+    EncodeRequest,
+    submit_encode_inputs,
+    submit_shm_encode_inputs,
+)
 from tokenspeed.runtime.multimodal.embedder import EncoderSpec
 from tokenspeed.runtime.multimodal.inputs import Modality, MultimodalDataItem
 
@@ -113,13 +118,19 @@ def _wait_for_pending(frontend, count):
     assert frontend.pending_inputs()[0] == count
 
 
-def test_prompt_charges_wire_bytes_and_releases_items_independently(encoder):
+@pytest.mark.parametrize("submit", [submit_encode_inputs, submit_shm_encode_inputs])
+def test_prompt_charges_pixels_and_releases_items_independently(encoder, submit):
+    shared = submit is submit_shm_encode_inputs
+    if shared and not torch.cuda.is_available():
+        pytest.skip("SHM misses need pinned memory")
     frontend, incoming, outgoing = encoder
     requests = [_request(128, 40), _request(256, 41)]
+    # A strided view must arrive in logical row order.
+    requests[0].items[0].feature = torch.arange(256.0)[::2, None]
     requests[0].items[0].model_specific_data = {"grid": torch.tensor([1, 4, 4])}
 
     async def send():
-        submission = await submit_encode_inputs(frontend, requests)
+        submission = await submit(frontend, requests)
 
         async def send_inputs():
             await submission.wait_sent()
@@ -131,6 +142,19 @@ def test_prompt_charges_wire_bytes_and_releases_items_independently(encoder):
     submission = asyncio.run(send())
     messages = [incoming.recv_multipart() for _ in requests]
     sizes = [sum(map(len, msg[2:])) for msg in messages]
+    paths = []
+    if shared:
+        decoder = MsgpackDecoder(EncodeRequest)
+        for i, msg in enumerate(messages):
+            original = requests[i].items[0]
+            assert original.feature_shm is None
+            received = decoder.decode(msg[2:]).items[0]
+            assert received.feature is None
+            paths.append(Path("/dev/shm", received.feature_shm.shm_name))
+            assert paths[-1].stat().st_size == original.feature.nbytes
+            sizes[i] += original.feature.nbytes
+            for key, tensor in original.model_specific_data.items():
+                assert torch.equal(received.model_specific_data[key], tensor)
     assert frontend.pending_inputs() == (2, sum(sizes))
 
     class Tower:
@@ -154,6 +178,7 @@ def test_prompt_charges_wire_bytes_and_releases_items_independently(encoder):
         tp_cpu_group=None,
     )
     plane.admit([(i, msg[2:]) for i, msg in enumerate(messages)])
+    assert all(not path.exists() for path in paths)
     plane.encode([(0, 0), (1, 1)])
     assert [(row[1], row[2]) for row in plane.encoded()] == [(None, 128), (None, 256)]
     for slot, request in enumerate(requests):
@@ -182,17 +207,18 @@ def test_prompt_charges_wire_bytes_and_releases_items_independently(encoder):
     assert frontend.pending_inputs() == (0, 0)
 
 
-def test_refusals_do_not_send_a_partial_prompt(encoder):
+@pytest.mark.parametrize("submit", [submit_encode_inputs, submit_shm_encode_inputs])
+def test_refusals_do_not_send_a_partial_prompt(encoder, submit):
     frontend, incoming, _ = encoder
     # Raw tensors fit. Headers and auxiliary frames take it over the limit.
     with pytest.raises(EncoderInputTooLarge):
-        asyncio.run(submit_encode_inputs(frontend, [_request(256), _request(256, 42)]))
+        asyncio.run(submit(frontend, [_request(256), _request(256, 42)]))
     with pytest.raises(EncoderInputTooLarge):
-        asyncio.run(submit_encode_inputs(frontend, [_request(513)]))
+        asyncio.run(submit(frontend, [_request(513)]))
     with pytest.raises(EncoderInputTooLarge):
-        asyncio.run(submit_encode_inputs(frontend, [_request(1, i) for i in range(3)]))
+        asyncio.run(submit(frontend, [_request(1, i) for i in range(3)]))
     with pytest.raises(EngineError, match="distinct rooms"):
-        asyncio.run(submit_encode_inputs(frontend, [_request(1), _request(1)]))
+        asyncio.run(submit(frontend, [_request(1), _request(1)]))
     assert frontend.pending_inputs() == (0, 0)
     with pytest.raises(EngineError, match="empty encoder request"):
         frontend.try_reserve_inputs([1]).submit([[]])
@@ -200,7 +226,8 @@ def test_refusals_do_not_send_a_partial_prompt(encoder):
     assert not incoming.poll(50)
 
 
-def test_cancel_before_publication(encoder):
+@pytest.mark.parametrize("submit", [submit_encode_inputs, submit_shm_encode_inputs])
+def test_cancel_before_publication(encoder, submit):
     frontend, incoming, _ = encoder
     started, resume = threading.Event(), threading.Event()
 
@@ -213,7 +240,7 @@ def test_cancel_before_publication(encoder):
     async def cancel():
         request = _request(10)
         request.items[0].feature = request.items[0].feature.as_subclass(PausedTensor)
-        task = asyncio.create_task(submit_encode_inputs(frontend, [request]))
+        task = asyncio.create_task(submit(frontend, [request]))
         try:
             assert await asyncio.to_thread(started.wait, 5)
             task.cancel()

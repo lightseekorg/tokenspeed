@@ -247,9 +247,10 @@ Existing frontends using `accept()` keep their one-way protocol.
 
 Pass one `EncodeRequest` per room with a prepared CPU tensor and token
 `offsets` covering the expected embedding rows. The frontend
-reserves the whole prompt before copying inline tensors, then charges the
-exact frame sizes before sending the first item. It can refuse at either
-step. Return a retryable error such as HTTP 429 for `EncoderOverloaded`.
+reserves the whole prompt before copying tensors, then charges the exact
+size of all frames and shared tensors before sending the first item. It can
+refuse at either step. Return HTTP 429 or another retryable error for
+`EncoderOverloaded`.
 `EncoderInputTooLarge` means the prompt exceeds the worker's total limit.
 Budget separately for preprocessing and transport buffers.
 
@@ -272,10 +273,22 @@ except BaseException:
     raise
 ```
 
+When the frontend and all encoder ranks share a Linux `/dev/shm` mount
+and run as the same user, use `submit_shm_encode_inputs` from the same
+module in place of `submit_encode_inputs`. Only the pixel tensor goes
+into shared memory. The socket carries its descriptor and any auxiliary
+tensors. The caller keeps its original tensors in either case.
+
+Size the mount for queued pixels across all workers sharing it. If space
+runs out while preparing a prompt, the SDK removes its segments and raises
+`EncoderOverloaded` before sending any of its items.
+
 Start prefill alongside the writes so it can publish destinations as items
 arrive. `wait_sent()` waits only for the writes. Set `send_timeout_s` long
 enough for the largest input. A failed or timed-out write closes the
-connection.
+connection. An interrupted write may have reached the encoder. After a
+crash or transport failure, clean up leftover `tsenc_` files only once
+the affected frontend and encoder ranks have stopped.
 
 The frontend recovers space per item once all ranks have released its
 pixels. Choose `release_timeout_s` to cover the upload, prefill rendezvous

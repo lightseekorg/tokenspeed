@@ -23,10 +23,13 @@
 
 use std::{
     collections::HashSet,
+    fs::File,
     hash::{BuildHasher, RandomState},
+    io,
     ops::Range,
 };
 
+use tempfile::TempPath;
 use tokio::sync::{watch, Mutex as AsyncMutex};
 use ts_wire::{
     frames::{EncodeInputsReleased, REQ_TYPE_ENCODE_TRACKED, REQ_TYPE_ENCODE_WITHDRAW},
@@ -118,8 +121,8 @@ impl Inputs {
 
 impl EngineClient {
     /// Reserve all items of a prompt before copying their CPU tensors.
-    /// Each size is a lower bound. Submission charges the exact frame sizes
-    /// atomically before starting the first send.
+    /// Each size includes the item's pixel bytes. Submission charges the
+    /// exact frame and shared tensor sizes before starting the first send.
     pub fn try_reserve_inputs(
         &self,
         sizes: &[u64],
@@ -161,6 +164,7 @@ impl EngineClient {
         Ok(InputReservation {
             shared: self.shared.clone(),
             tickets,
+            segments: Vec::new(),
         })
     }
 
@@ -178,14 +182,33 @@ fn total_bytes(sizes: &[u64]) -> std::result::Result<u64, InputError> {
         .ok_or(InputError::InputTooLarge)
 }
 
+struct PixelSegment {
+    path: TempPath,
+    bytes: u64,
+}
+
+impl PixelSegment {
+    fn matches(&self, handle: &ts_wire::ShmTensorHandle) -> bool {
+        self.path.file_name() == Some(handle.shm_name.as_ref())
+            && handle.nbytes() == Some(self.bytes)
+            && self
+                .path
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && m.len() == self.bytes)
+    }
+}
+
 /// A whole prompt. Unsent items return their capacity when dropped.
 pub struct InputReservation {
     shared: Arc<Shared>,
     tickets: Range<u64>,
+    // In request order. The reservation owns each name until dispatch.
+    segments: Vec<PixelSegment>,
 }
 
 impl Drop for InputReservation {
     fn drop(&mut self) {
+        self.segments.clear();
         let mut state = lock(&self.shared.inputs.as_ref().expect("encoder").state);
         for ticket in self.tickets.clone() {
             if state
@@ -200,6 +223,35 @@ impl Drop for InputReservation {
 }
 
 impl InputReservation {
+    /// Create a private Linux SHM file for the next reserved input, in order.
+    /// Write the tensor bytes and close the file before submitting its name
+    /// in `feature_shm`. Dropping the reservation removes all unsent files.
+    pub fn create_shm(&mut self, bytes: u64) -> io::Result<(String, File)> {
+        let ticket = self.tickets.start + self.segments.len() as u64;
+        let inputs = self.shared.inputs.as_ref().expect("encoder");
+        if !self.tickets.contains(&ticket)
+            || bytes == 0
+            || bytes > lock(&inputs.state).entries[&ticket].bytes
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "pixel tensor exceeds its reservation",
+            ));
+        }
+        let (file, path) = tempfile::Builder::new()
+            .prefix("tsenc_")
+            .rand_bytes(24)
+            .tempfile_in("/dev/shm")?
+            .into_parts();
+        let name = path
+            .file_name()
+            .expect("temporary file")
+            .to_string_lossy()
+            .into_owned();
+        self.segments.push(PixelSegment { path, bytes });
+        Ok((name, file))
+    }
+
     /// Serialize and start sending one request per reserved item.
     pub fn submit(
         self,
@@ -208,10 +260,10 @@ impl InputReservation {
         self.submit_frames(requests.iter().map(ts_wire::encode_frames).collect())
     }
 
-    /// Validate the complete prompt and account for headers and auxiliary
-    /// tensors before sending. Frames exclude the request type and ticket.
+    /// Validate the complete prompt and charge all frames plus shared pixels
+    /// before sending. Frames exclude the request type and ticket.
     pub fn submit_frames(
-        self,
+        mut self,
         items: Vec<Vec<Bytes>>,
     ) -> std::result::Result<EncodeSubmission, InputError> {
         if let Some(reason) = self.shared.closed() {
@@ -224,7 +276,7 @@ impl InputReservation {
         }
         let mut rooms = HashSet::new();
         let mut sizes = Vec::with_capacity(items.len());
-        for frames in &items {
+        for (index, frames) in items.iter().enumerate() {
             if frames.is_empty() {
                 return Err(Error::InvalidRequest("empty encoder request".into()).into());
             }
@@ -234,18 +286,27 @@ impl InputReservation {
                     Error::InvalidRequest("expected one item per encoder input".into()).into(),
                 );
             };
-            if item.feature.is_none()
-                || item.feature_shm.is_some()
-                || item.encoded.is_some()
+            if item.encoded.is_some()
                 || item.encoded_deepstack.is_some()
                 || !rooms.insert(req.bootstrap_room)
             {
                 return Err(Error::InvalidRequest(
-                    "expected inline encoder inputs in distinct rooms".into(),
+                    "expected unencoded inputs in distinct rooms".into(),
                 )
                 .into());
             }
-            sizes.push(frames.iter().map(|frame| frame.len() as u64).sum());
+            let pixels = match (&item.feature, &item.feature_shm, self.segments.get(index)) {
+                (Some(_), None, None) => 0,
+                (None, Some(handle), Some(segment)) if segment.matches(handle) => segment.bytes,
+                _ => {
+                    return Err(Error::InvalidRequest(
+                        "expected inline pixels or this reservation's SHM segment".into(),
+                    )
+                    .into())
+                }
+            };
+            let bytes = frames.iter().map(|frame| frame.len() as u64).sum::<u64>();
+            sizes.push(bytes.checked_add(pixels).ok_or(InputError::InputTooLarge)?);
         }
         let bytes = total_bytes(&sizes)?;
         let inputs = self.shared.inputs.as_ref().expect("encoder");
@@ -270,7 +331,7 @@ impl InputReservation {
         let (cancel, mut cancelled) = watch::channel(false);
         let sent = shared.runtime.spawn(async move {
             let inputs = self.shared.inputs.as_ref().expect("encoder");
-            for (ticket, mut payload) in self.tickets.clone().zip(items) {
+            for (index, (ticket, mut payload)) in self.tickets.clone().zip(items).enumerate() {
                 // Never interrupt a multipart write. A withdrawal takes the
                 // same lock, so it cannot overtake the corresponding input.
                 let _writer = tokio::select! {
@@ -290,7 +351,9 @@ impl InputReservation {
                 }
                 let mut frames = envelope(REQ_TYPE_ENCODE_TRACKED, ticket);
                 frames.append(&mut payload);
-                self.shared.send_input(frames).await?;
+                self.shared
+                    .send_input(frames, self.segments.get_mut(index))
+                    .await?;
             }
             Ok(())
         });
@@ -370,7 +433,7 @@ impl Shared {
                     continue;
                 }
                 if client
-                    .send_input(envelope(REQ_TYPE_ENCODE_WITHDRAW, ticket))
+                    .send_input(envelope(REQ_TYPE_ENCODE_WITHDRAW, ticket), None)
                     .await
                     .is_err()
                 {
@@ -385,14 +448,25 @@ impl Shared {
         });
     }
 
-    async fn send_input(&self, frames: Vec<Bytes>) -> Result<()> {
+    async fn send_input(
+        &self,
+        frames: Vec<Bytes>,
+        mut segment: Option<&mut PixelSegment>,
+    ) -> Result<()> {
         if let Some(reason) = self.closed() {
             return Err(Error::Unavailable(reason));
         }
+        // A timed-out write may have reached the encoder. Once a send
+        // starts, only the encoder knows when every TP rank has mapped it.
+        if let Some(pixels) = &mut segment {
+            pixels.path.disable_cleanup(true);
+        }
         let result = self.send(0, frames).await;
         if let Err(error) = &result {
-            // A failed write may have reached the worker. Never reuse
-            // capacity that the worker could still own.
+            // ROUTER rejects an unknown destination before starting I/O.
+            if let (Some(pixels), Error::Zmq(zeromq::ZmqError::Other(_))) = (segment, error) {
+                pixels.path.disable_cleanup(false);
+            }
             self.close(StreamError::Transport(error.to_string()));
         }
         result
