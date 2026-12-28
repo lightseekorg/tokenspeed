@@ -86,7 +86,7 @@ def attention_kernel(
     pair = attention.paired_lengths(PLAN, seq_len, SPLITS)
     if attention.has_paired_splits(PLAN, SPLITS):
         # Two splits an attn task: one task a CTA, in one round.
-        task, half, active = attention.attn_wide_task(PLAN, gl.load(seq_len))
+        task, half, active = attention.attn_task(PLAN, gl.load(seq_len))
         if active:
             attention.attn_stage(
                 mb,

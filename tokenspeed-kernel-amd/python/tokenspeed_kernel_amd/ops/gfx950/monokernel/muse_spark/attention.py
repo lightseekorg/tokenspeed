@@ -92,6 +92,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel import mx, schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import puts
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.dims import (
     GATE_ROW,
+    GRID,
     HEAD_DIM,
     K_ROW,
     KV,
@@ -121,7 +122,7 @@ LONG_KEYS = gl.constexpr(32768)
 # Cached keys from which a request whose attn tasks take two splits each
 # (stages' paired) is "wide": it cuts its keys into SPLITS contiguous splits,
 # and _group_combine makes one of a split's two key groups. One request then
-# runs one split a CTA on the whole grid (attn_wide_task). Below, the CTAs
+# runs one split a CTA on the whole grid (attn_task). Below, the CTAs
 # that gate and head hold at the launch's start would end their splits last.
 # At least LONG_KEYS: only the long path has the wide splits.
 WIDE_KEYS = gl.constexpr(163840)
@@ -130,7 +131,6 @@ WIDE_KEYS = gl.constexpr(163840)
 # margin covers the later start of the CTAs that run gate and head, and the
 # second round's load of the other request's q.
 SHARE_MARGIN = gl.constexpr(20480)
-GRID = 256  # the launch's CTAs
 WINDOW = 2048  # a sliding layer attends the last 2048 positions, its own included
 # A sliding layer's attention splits: one a task. A full layer has at least
 # twice as many tasks a request (layer.attn_splits), so the attn stage tells
@@ -216,7 +216,7 @@ def stages(
     head, which hand their outputs on as plain words and flags. A launch of
     one request then also has the ``attn_wide`` stage, as many tasks on the
     CTAs past the attn stage's: from ``WIDE_KEYS`` cached keys they take
-    every other split (:func:`attn_wide_task`), below they do nothing."""
+    every other split (:func:`attn_task`), below they do nothing."""
     if merge_heads not in (1, 2) or int(GROUP) % merge_heads:
         raise ValueError(f"a merge task takes 1 or 2 q heads, got {merge_heads}")
     if zs and not (zs_handoff(rows, chain) and merge_heads == 1):
@@ -268,6 +268,14 @@ def has_paired_splits(plan, splits):
     each, one a key group (:func:`stages`' ``paired``)."""
     p = plan.plan
     return 2 * p.stage("attn").tasks == p.rows // p.chain * int(KV_HEADS) * splits
+
+
+@gluon.constexpr_function
+def has_two_paired_requests(plan, splits):
+    """Whether ``plan`` has two requests whose attn tasks take two splits each
+    (:func:`has_paired_splits`)."""
+    p = plan.plan
+    return p.rows == 2 * p.chain and has_paired_splits(plan, splits)
 
 
 @gluon.constexpr_function
@@ -1104,7 +1112,7 @@ def _rope_rows(cos_sin, L0, q_tok, k_tok, qp):
 
 
 @gluon.jit
-def attn_wide_task(plan: gl.constexpr, length):
+def attn_task(plan: gl.constexpr, length):
     """``(task, half, active)`` of attn_stage on this CTA, for a plan with two
     splits a task (:func:`has_paired_splits`). ``length`` is ``seq_len`` of
     the launch's first row. An ``attn_wide`` task (:func:`stages`) is the
@@ -1128,8 +1136,8 @@ def attn_wide_task(plan: gl.constexpr, length):
 def paired_lengths(plan: gl.constexpr, seq_len, SPLITS: gl.constexpr):
     """The cached lengths of a launch's two requests when their attn tasks
     take two splits each (:func:`has_paired_splits`), else ``()``."""
-    C: gl.constexpr = schedule.chain(plan)
-    if has_paired_splits(plan, SPLITS) and schedule.rows(plan) == 2 * C:
+    if has_two_paired_requests(plan, SPLITS):
+        C: gl.constexpr = schedule.chain(plan)
         return gl.load(seq_len) - 1, gl.load(seq_len + C) - 1
     else:
         return ()
@@ -1187,14 +1195,13 @@ def attn_stage(
     of its sums are those of the request's own launch.
 
     Args:
-        half: 1 for an ``attn_wide`` task, else 0 (:func:`attn_wide_task`).
+        half: 1 for an ``attn_wide`` task, else 0 (:func:`attn_task`).
         pair: The two cached lengths, or ``()`` (:func:`paired_lengths`).
 
     :func:`_attn_round` describes the other arguments.
     """
-    C: gl.constexpr = schedule.chain(mb.plan)
     _stamp(mb, half, STAGE, trace.START)
-    if has_paired_splits(mb.plan, SPLITS) and schedule.rows(mb.plan) == 2 * C:
+    if has_two_paired_requests(mb.plan, SPLITS):
         tasks: gl.constexpr = KV_HEADS * (SPLITS // 2)
         gl.static_assert((tasks & (tasks - 1)) == 0, "one bit is the request")
         n0, n1 = pair
@@ -1463,7 +1470,7 @@ def _attn_round(
         )
     # With two requests a task's trace covers both its rounds: the first READY,
     # the last COMPUTED and the last END.
-    if PAIRED and schedule.rows(mb.plan) == 2 * C:
+    if has_two_paired_requests(mb.plan, SPLITS):
         if not trace.disabled(mb.trace):
             if half == 0:
                 mb.stamp(STAGE, trace.READY)
