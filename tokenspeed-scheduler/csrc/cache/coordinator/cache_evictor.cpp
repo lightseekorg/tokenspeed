@@ -454,20 +454,21 @@ std::vector<CacheEvictor::UnevictedVictim> CacheEvictor::EvictPlanned(std::span<
 
 std::vector<CacheEvictor::UnevictedVictim> CacheEvictor::EvictPlanned(const PlannedEviction& plan, bool write_back,
                                                                       const VictimReasons& reasons) {
-    if (!plan.gds) return EvictPlanned(plan.victims, write_back, reasons);
-    const auto& commit = *plan.gds;
-    if (commit.tiered) prepareTieredPlan(*commit.tiered);
-    for (const auto& hash : commit.fresh_rejections) store_.Checkpoints().RejectFreshProduction(hash);
-    auto unevicted = EvictPlanned(plan.victims, write_back && !commit.tiered, reasons);
-    if (commit.tiered) {
-        store_.Checkpoints().CommitWatermark(commit.tiered->stats.watermark);
-        store_.Checkpoints().CommitHostWatermark(commit.tiered->stats.host_watermark);
-        gds_stats_.Add(commit.tiered->stats);
-        CommitGdsTrace(commit.tiered->trace);
+    if (!plan.HasCommit()) return EvictPlanned(plan.victims, write_back, reasons);
+    const GdsEvictionCommit* commit = GdsCommitOf(plan);
+    _assert(commit != nullptr, "EvictPlanned requires a valid GDS commit payload");
+    if (commit->tiered) prepareEvictionCommit(plan);
+    for (const auto& hash : commit->fresh_rejections) store_.Checkpoints().RejectFreshProduction(hash);
+    auto unevicted = EvictPlanned(plan.victims, write_back && !commit->tiered, reasons);
+    if (commit->tiered) {
+        store_.Checkpoints().CommitWatermark(commit->tiered->stats.watermark);
+        store_.Checkpoints().CommitHostWatermark(commit->tiered->stats.host_watermark);
+        gds_stats_.Add(commit->tiered->stats);
+        CommitGdsTrace(commit->tiered->trace);
     } else {
-        store_.Checkpoints().CommitWatermark(commit.stats.watermark);
-        gds_stats_.Add(commit.stats);
-        CommitGdsTrace(commit.trace);
+        store_.Checkpoints().CommitWatermark(commit->stats.watermark);
+        gds_stats_.Add(commit->stats);
+        CommitGdsTrace(commit->trace);
     }
     return unevicted;
 }
@@ -571,7 +572,10 @@ std::optional<CacheKey> CacheEvictor::evictHostEntry(std::uint32_t group_id, Cac
     return removed;
 }
 
-void CacheEvictor::prepareTieredPlan(const TieredGdsPlan& plan) {
+void CacheEvictor::prepareEvictionCommit(const PlannedEviction& eviction) {
+    const TieredGdsPlan* tiered = TieredGdsPlanOf(eviction);
+    _assert(tiered != nullptr, "prepareEvictionCommit requires a tiered GDS plan");
+    const TieredGdsPlan& plan = *tiered;
     // A ready Host dependency is held through the last required ACK. Source
     // Device addresses remain unpinned and follow the eviction stream contract.
     for (const auto& member : plan.host_removals) {

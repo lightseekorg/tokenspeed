@@ -39,20 +39,20 @@ std::optional<PlannedEviction> PlanGdsEviction(const CacheStore& store, GdsRankW
     }
     if (!store.HostPool()) {
         // Without a Host tier, keep the non-tiered commit representation expected by
-        // CacheEvictor::EvictPlanned (and omit GdsEvictionCommit when no victims were needed).
+        // CacheEvictor::EvictPlanned (and omit the GDS commit when no victims were needed).
         PlannedEviction device_only;
-        if (result->gds && result->gds->tiered) {
-            const auto& tiered = *result->gds->tiered;
-            for (const auto& member : tiered.device_removals) {
+        if (const TieredGdsPlan* tiered = TieredGdsPlanOf(*result)) {
+            for (const auto& member : tiered->device_removals) {
                 auto& set = device_only.victims.emplace_back(resource);
                 set.exact_removal = true;
                 set.members.push_back({member.group, member.location, false, member.request_reclaim});
             }
             if (!device_only.victims.empty()) {
-                device_only.gds = std::make_unique<GdsEvictionCommit>();
-                device_only.gds->fresh_rejections = tiered.fresh_rejections;
-                device_only.gds->stats = tiered.stats;
-                device_only.gds->trace = tiered.trace;
+                device_only.commit = MakeGdsEvictionCommit(GdsEvictionCommit{
+                    .stats = tiered->stats,
+                    .trace = tiered->trace,
+                    .fresh_rejections = tiered->fresh_rejections,
+                });
             }
         }
         return device_only;

@@ -21,27 +21,51 @@
 #pragma once
 
 #include <memory>
+#include <type_traits>
 #include <vector>
 
-#include "cache/coordinator/eviction_policy.h"
-#include "cache/coordinator/gds_trace.h"
 #include "cache/coordinator/victim_set.h"
 
 namespace tokenspeed {
-struct TieredGdsPlan;
 
-// Commit data belongs to the whole selection, not to each physical victim.
-// Only GDS plans allocate it; abandoning a plan has no cache side effects.
-struct GdsEvictionCommit {
-    GdsEvictionStats stats;
-    GdsTrace trace;
-    std::vector<ContentHash> fresh_rejections;
-    std::shared_ptr<const TieredGdsPlan> tiered;
+// Opaque policy-specific commit payload owned by a PlannedEviction.
+// Empty (null, zero heap allocation) on ordinary LRU plans; policy internals
+// live in policy-internal headers (such as gds_tiered.h) and are constructed,
+// inspected, and destroyed without exposing them through PlannedEviction.
+struct EvictionCommit;
+
+class EvictionCommitHandle {
+public:
+    EvictionCommitHandle() noexcept;
+    explicit EvictionCommitHandle(std::unique_ptr<EvictionCommit> commit) noexcept;
+    ~EvictionCommitHandle() noexcept;
+    EvictionCommitHandle(const EvictionCommitHandle&) = delete;
+    EvictionCommitHandle& operator=(const EvictionCommitHandle&) = delete;
+    EvictionCommitHandle(EvictionCommitHandle&&) noexcept;
+    EvictionCommitHandle& operator=(EvictionCommitHandle&&) noexcept;
+
+    explicit operator bool() const noexcept { return static_cast<bool>(commit_); }
+    void Reset() noexcept;
+    const EvictionCommit* Get() const noexcept { return commit_.get(); }
+
+private:
+    std::unique_ptr<EvictionCommit> commit_;
 };
+
+static_assert(sizeof(EvictionCommitHandle) == sizeof(void*),
+              "EvictionCommitHandle must remain pointer-sized with zero LRU overhead");
 
 struct PlannedEviction {
     std::vector<VictimSet> victims;
-    std::unique_ptr<GdsEvictionCommit> gds;
+    EvictionCommitHandle commit;
+
+    bool Empty() const noexcept { return victims.empty() && !commit; }
+    bool HasCommit() const noexcept { return static_cast<bool>(commit); }
 };
+
+static_assert(std::is_nothrow_move_constructible_v<PlannedEviction>);
+static_assert(std::is_nothrow_move_assignable_v<PlannedEviction>);
+static_assert(!std::is_copy_constructible_v<PlannedEviction>);
+static_assert(!std::is_copy_assignable_v<PlannedEviction>);
 
 }  // namespace tokenspeed

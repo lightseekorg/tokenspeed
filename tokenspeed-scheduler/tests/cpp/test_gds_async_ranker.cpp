@@ -189,9 +189,10 @@ TEST(GdsAsyncRankerTest, UnifiedReplicaAwareOrderingHostDiskUnbacked) {
     demands[0].any_bucket_blocks = 2;
     auto plan = PlanTieredDeviceEviction(store, cache.Evictor().GdsRanker(), constraints, demands, &arena);
     ASSERT_TRUE(plan.has_value());
-    ASSERT_TRUE(plan->gds && plan->gds->tiered);
-    EXPECT_DOUBLE_EQ(plan->gds->tiered->stats.watermark, 0.0);
-    EXPECT_EQ(plan->gds->tiered->stats.logical_evictions, 0u);
+    const TieredGdsPlan* tiered = TieredGdsPlanOf(*plan);
+    ASSERT_NE(tiered, nullptr);
+    EXPECT_DOUBLE_EQ(tiered->stats.watermark, 0.0);
+    EXPECT_EQ(tiered->stats.logical_evictions, 0u);
     CacheCoordinatorTestAccess::CommitVictims(cache, *plan);
 
     // Host-backed point's Device State was released, while unbacked remains untouched on Device.
@@ -406,13 +407,17 @@ TEST(GdsAsyncRankerTest, MirroredRanksPinExactEpochDeterministically) {
         auto p0 = PlanTieredDeviceEviction(store0, rank0.Evictor().GdsRanker(), c0, d0, &a0);
         auto p1 = PlanTieredDeviceEviction(store1, rank1.Evictor().GdsRanker(), c1, d1, &a1);
         ASSERT_TRUE(p0.has_value() && p1.has_value());
-        ASSERT_EQ(p0->gds->tiered->device_removals.size(), p1->gds->tiered->device_removals.size());
-        for (std::size_t i = 0; i < p0->gds->tiered->device_removals.size(); ++i) {
-            EXPECT_EQ(p0->gds->tiered->device_removals[i].key, p1->gds->tiered->device_removals[i].key);
-            EXPECT_EQ(p0->gds->tiered->device_removals[i].group, p1->gds->tiered->device_removals[i].group);
+        const TieredGdsPlan* t0 = TieredGdsPlanOf(*p0);
+        const TieredGdsPlan* t1 = TieredGdsPlanOf(*p1);
+        ASSERT_NE(t0, nullptr);
+        ASSERT_NE(t1, nullptr);
+        ASSERT_EQ(t0->device_removals.size(), t1->device_removals.size());
+        for (std::size_t i = 0; i < t0->device_removals.size(); ++i) {
+            EXPECT_EQ(t0->device_removals[i].key, t1->device_removals[i].key);
+            EXPECT_EQ(t0->device_removals[i].group, t1->device_removals[i].group);
         }
-        EXPECT_DOUBLE_EQ(p0->gds->tiered->stats.watermark, p1->gds->tiered->stats.watermark);
-        EXPECT_DOUBLE_EQ(p0->gds->tiered->stats.host_watermark, p1->gds->tiered->stats.host_watermark);
+        EXPECT_DOUBLE_EQ(t0->stats.watermark, t1->stats.watermark);
+        EXPECT_DOUBLE_EQ(t0->stats.host_watermark, t1->stats.host_watermark);
         CacheCoordinatorTestAccess::CommitVictims(rank0, *p0);
         CacheCoordinatorTestAccess::CommitVictims(rank1, *p1);
     }
@@ -445,9 +450,10 @@ TEST(GdsAsyncRankerTest, LeafEvictionPromotesParentIntoUnifiedHeap) {
     demands[0].any_bucket_blocks = 4;
     auto plan = PlanTieredDeviceEviction(store, cache.Evictor().GdsRanker(), constraints, demands, &arena);
     ASSERT_TRUE(plan.has_value());
-    ASSERT_TRUE(plan->gds && plan->gds->tiered);
-    EXPECT_EQ(plan->gds->tiered->stats.fallback_blocks, 0u);
-    EXPECT_EQ(plan->gds->tiered->stats.logical_evictions + plan->gds->tiered->stats.logical_rejections, 2u);
+    const TieredGdsPlan* tiered = TieredGdsPlanOf(*plan);
+    ASSERT_NE(tiered, nullptr);
+    EXPECT_EQ(tiered->stats.fallback_blocks, 0u);
+    EXPECT_EQ(tiered->stats.logical_evictions + tiered->stats.logical_rejections, 2u);
     CacheCoordinatorTestAccess::CommitVictims(cache, *plan);
     EXPECT_EQ(device.NumEmptyLcmBlocks(), 6);  // 4 KV + 2 State blocks released
 }
@@ -744,10 +750,11 @@ TEST(GdsAsyncRankerTest, HostRollbackRestoresPromotedHostHeapAndTrace) {
     demands[0].any_bucket_blocks = 6;
     auto plan = PlanTieredDeviceEviction(store, cache.Evictor().GdsRanker(), constraints, demands, &arena);
     ASSERT_TRUE(plan.has_value());
-    ASSERT_TRUE(plan->gds && plan->gds->tiered);
+    const TieredGdsPlan* tiered = TieredGdsPlanOf(*plan);
+    ASSERT_NE(tiered, nullptr);
 
     // Verify rolled-back Host eviction observations for HC and HP did NOT leak into trace_!
-    for (const auto& obs : plan->gds->tiered->trace) {
+    for (const auto& obs : tiered->trace) {
         if (obs.tier == CacheTier::kHost) {
             EXPECT_NE(obs.hash, chain_hc.Hash());
             EXPECT_NE(obs.hash, chain_hp.Hash());
@@ -999,13 +1006,14 @@ TEST(GdsAsyncRankerTest, ParentDevicePagesWriteBackAfterChildMovedToHostInEarlie
         demands[0].any_bucket_blocks = 2;
         auto plan = PlanTieredDeviceEviction(store, cache.Evictor().GdsRanker(), constraints, demands, &arena);
         ASSERT_TRUE(plan.has_value()) << "step=" << step;
-        ASSERT_TRUE(plan->gds && plan->gds->tiered);
-        EXPECT_EQ(plan->gds->tiered->stats.fallback_blocks, 0u) << "step=" << step;
-        EXPECT_TRUE(plan->gds->tiered->losses.empty()) << "step=" << step;
+        const TieredGdsPlan* tiered = TieredGdsPlanOf(*plan);
+        ASSERT_NE(tiered, nullptr);
+        EXPECT_EQ(tiered->stats.fallback_blocks, 0u) << "step=" << step;
+        EXPECT_TRUE(tiered->losses.empty()) << "step=" << step;
         if (step == 2) {
-            EXPECT_EQ(plan->gds->tiered->host_copies.size(), 2u);
+            EXPECT_EQ(tiered->host_copies.size(), 2u);
         }
-        total_host_copies += plan->gds->tiered->host_copies.size();
+        total_host_copies += tiered->host_copies.size();
         CacheCoordinatorTestAccess::CommitVictims(cache, *plan);
         auto newly_freed = DrainEmptyBlocks(device);
         for (auto& b : newly_freed) held_dev.push_back(std::move(b));
@@ -2361,8 +2369,9 @@ TEST(GdsAsyncRankerTest, DeviceAncestorOfPureDiskEndpointIsRankedWithoutFallback
     demands[0].any_bucket_blocks = 1;
     auto plan = PlanTieredDeviceEviction(store, cache.Evictor().GdsRanker(), constraints, demands, &arena);
     ASSERT_TRUE(plan.has_value());
-    ASSERT_TRUE(plan->gds && plan->gds->tiered);
-    EXPECT_EQ(plan->gds->tiered->stats.fallback_blocks, 0u);
+    const TieredGdsPlan* tiered = TieredGdsPlanOf(*plan);
+    ASSERT_NE(tiered, nullptr);
+    EXPECT_EQ(tiered->stats.fallback_blocks, 0u);
     CacheCoordinatorTestAccess::CommitVictims(cache, *plan);
     EXPECT_TRUE(ResolveBoundaryRecovery(store, chain.Hash()).Available());
 }
@@ -2948,12 +2957,12 @@ TEST(GdsAsyncRankerTest, DeviceOnlyPageZeroWithDiskSuffixMigratesWithoutLogicalL
     demands[0].any_bucket_blocks = 1;
     auto plan = PlanTieredDeviceEviction(store, cache.Evictor().GdsRanker(), constraints, demands, &arena);
     ASSERT_TRUE(plan.has_value());
-    ASSERT_TRUE(plan->gds && plan->gds->tiered);
-    EXPECT_EQ(plan->gds->tiered->stats.fallback_blocks, 0u);
-    EXPECT_EQ(plan->gds->tiered->stats.logical_evictions, 0u);
-    ASSERT_EQ(plan->gds->tiered->host_copies.size(), 1u);
-    EXPECT_EQ(plan->gds->tiered->host_copies[0],
-              (CacheKey{.group_id = 0, .content_hash = ContentHash{chain.hashes[0]}}));
+    const TieredGdsPlan* tiered = TieredGdsPlanOf(*plan);
+    ASSERT_NE(tiered, nullptr);
+    EXPECT_EQ(tiered->stats.fallback_blocks, 0u);
+    EXPECT_EQ(tiered->stats.logical_evictions, 0u);
+    ASSERT_EQ(tiered->host_copies.size(), 1u);
+    EXPECT_EQ(tiered->host_copies[0], (CacheKey{.group_id = 0, .content_hash = ContentHash{chain.hashes[0]}}));
 }
 
 TEST(GdsAsyncRankerTest, DiskOnlyTailLogicalAncestorMatchesFullTreeBenefit) {
@@ -4512,10 +4521,11 @@ TEST(GdsAsyncRankerTest, BranchingTreePartialClearPreservesSharedDeviceAncestorU
         demands[0].any_bucket_blocks = 5;
         auto plan = PlanTieredDeviceEviction(store, cache.Evictor().GdsRanker(), constraints, demands, &arena);
         ASSERT_TRUE(plan.has_value());
-        ASSERT_TRUE(plan->gds && plan->gds->tiered);
+        const TieredGdsPlan* tiered = TieredGdsPlanOf(*plan);
+        ASSERT_NE(tiered, nullptr);
         const auto p1_loc = store.LocationOf(device, 0, CacheKey{.group_id = 0, .content_hash = p1->hash});
         ASSERT_TRUE(p1_loc.has_value());
-        for (const auto& m : plan->gds->tiered->device_removals) {
+        for (const auto& m : tiered->device_removals) {
             EXPECT_NE(m.location, *p1_loc) << "shared fork p1 must not be evicted while branch A has pinned a0";
         }
     }
@@ -4529,11 +4539,12 @@ TEST(GdsAsyncRankerTest, BranchingTreePartialClearPreservesSharedDeviceAncestorU
         demands[0].any_bucket_blocks = 7;
         auto plan = PlanTieredDeviceEviction(store, cache.Evictor().GdsRanker(), constraints, demands, &arena);
         ASSERT_TRUE(plan.has_value());
-        ASSERT_TRUE(plan->gds && plan->gds->tiered);
+        const TieredGdsPlan* tiered = TieredGdsPlanOf(*plan);
+        ASSERT_NE(tiered, nullptr);
         const auto p1_loc = store.LocationOf(device, 0, CacheKey{.group_id = 0, .content_hash = p1->hash});
         ASSERT_TRUE(p1_loc.has_value());
-        const bool evicted_p1 = std::ranges::any_of(plan->gds->tiered->device_removals,
-                                                    [&](const auto& m) { return m.location == *p1_loc; });
+        const bool evicted_p1 =
+            std::ranges::any_of(tiered->device_removals, [&](const auto& m) { return m.location == *p1_loc; });
         EXPECT_TRUE(evicted_p1) << "shared fork p1 must be evicted once both child branches clear";
     }
 }
@@ -4605,10 +4616,11 @@ TEST(GdsAsyncRankerTest, BranchingTreeOffDeviceGapAndPartialClearRespectOrReacha
         demands[0].any_bucket_blocks = 5;
         auto plan = PlanTieredDeviceEviction(store, cache.Evictor().GdsRanker(), constraints, demands, &arena);
         ASSERT_TRUE(plan.has_value());
-        ASSERT_TRUE(plan->gds && plan->gds->tiered);
+        const TieredGdsPlan* tiered = TieredGdsPlanOf(*plan);
+        ASSERT_NE(tiered, nullptr);
         const auto p0_kv = store.LocationOf(device, 0, CacheKey{.group_id = 0, .content_hash = p0->hash});
         ASSERT_TRUE(p0_kv.has_value());
-        for (const auto& m : plan->gds->tiered->device_removals) {
+        for (const auto& m : tiered->device_removals) {
             EXPECT_NE(m.location, *p0_kv) << "p0 KV must not be evicted while branch A has pinned a0 under gap p1";
         }
     }
@@ -4623,11 +4635,12 @@ TEST(GdsAsyncRankerTest, BranchingTreeOffDeviceGapAndPartialClearRespectOrReacha
         demands[0].any_bucket_blocks = 8;
         auto plan = PlanTieredDeviceEviction(store, cache.Evictor().GdsRanker(), constraints, demands, &arena);
         ASSERT_TRUE(plan.has_value());
-        ASSERT_TRUE(plan->gds && plan->gds->tiered);
+        const TieredGdsPlan* tiered = TieredGdsPlanOf(*plan);
+        ASSERT_NE(tiered, nullptr);
         const auto p0_kv = store.LocationOf(device, 0, CacheKey{.group_id = 0, .content_hash = p0->hash});
         ASSERT_TRUE(p0_kv.has_value());
-        const bool evicted_p0_kv = std::ranges::any_of(plan->gds->tiered->device_removals,
-                                                       [&](const auto& m) { return m.location == *p0_kv; });
+        const bool evicted_p0_kv =
+            std::ranges::any_of(tiered->device_removals, [&](const auto& m) { return m.location == *p0_kv; });
         EXPECT_TRUE(evicted_p0_kv) << "p0 must become a Device leaf once both branches clear across gap p1";
     }
 }

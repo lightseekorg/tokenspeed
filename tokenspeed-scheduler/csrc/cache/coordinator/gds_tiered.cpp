@@ -2097,14 +2097,41 @@ private:
 
 }  // namespace
 
+struct EvictionCommit {
+    GdsEvictionCommit gds;
+};
+
+EvictionCommitHandle::EvictionCommitHandle() noexcept = default;
+EvictionCommitHandle::EvictionCommitHandle(std::unique_ptr<EvictionCommit> commit) noexcept
+    : commit_{std::move(commit)} {}
+EvictionCommitHandle::~EvictionCommitHandle() noexcept = default;
+EvictionCommitHandle::EvictionCommitHandle(EvictionCommitHandle&&) noexcept = default;
+EvictionCommitHandle& EvictionCommitHandle::operator=(EvictionCommitHandle&&) noexcept = default;
+void EvictionCommitHandle::Reset() noexcept {
+    commit_.reset();
+}
+
+EvictionCommitHandle MakeGdsEvictionCommit(GdsEvictionCommit commit) {
+    return EvictionCommitHandle{std::make_unique<EvictionCommit>(EvictionCommit{.gds = std::move(commit)})};
+}
+
+const GdsEvictionCommit* GdsCommitOf(const PlannedEviction& plan) noexcept {
+    const EvictionCommit* commit = plan.commit.Get();
+    return commit != nullptr ? &commit->gds : nullptr;
+}
+
+const TieredGdsPlan* TieredGdsPlanOf(const PlannedEviction& plan) noexcept {
+    const GdsEvictionCommit* gds = GdsCommitOf(plan);
+    return gds != nullptr ? gds->tiered.get() : nullptr;
+}
+
 PlannedEviction TieredVictims(std::shared_ptr<const TieredGdsPlan> plan, std::pmr::memory_resource* resource) {
     PlannedEviction result;
     auto& set = result.victims.emplace_back(resource);
     set.exact_removal = true;
     for (const auto& member : plan->device_removals)
         set.members.push_back({member.group, member.location, false, member.request_reclaim});
-    result.gds = std::make_unique<GdsEvictionCommit>();
-    result.gds->tiered = std::move(plan);
+    result.commit = MakeGdsEvictionCommit(GdsEvictionCommit{.tiered = std::move(plan)});
     return result;
 }
 

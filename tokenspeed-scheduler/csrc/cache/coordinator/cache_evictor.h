@@ -312,8 +312,8 @@ public:
     // it prefetches for the victims a few places ahead (hints only).
     std::vector<UnevictedVictim> EvictPlanned(std::span<const VictimSet> victims, bool write_back,
                                               const VictimReasons& reasons);
-    // GDS prepares reservations and fresh rejections before Device removal,
-    // then commits the plan's watermarks and diagnostics once afterward.
+    // Prepares any attached policy commit (such as GDS reservations and fresh
+    // rejections) before Device removal, then commits its metadata once afterward.
     std::vector<UnevictedVictim> EvictPlanned(const PlannedEviction& plan, bool write_back,
                                               const VictimReasons& reasons);
     // Device eviction of a planned or flushed victim, with its cascade (its
@@ -418,7 +418,7 @@ private:
                           DeviceEvictionCounts DeviceEvictionStats::*reason, EvictedSegment* write_back_segment);
     // Releases a pending store's key (PendingHostStore).
     void releasePendingKey(const CacheKey& key, bool reserved) noexcept;
-    void prepareTieredPlan(const TieredGdsPlan& plan);
+    void prepareEvictionCommit(const PlannedEviction& plan);
     std::optional<CacheKey> evictHostEntry(std::uint32_t group_id, CacheBlockLocation location,
                                            HostEvictionCounts HostEvictionStats::*reason);
 
