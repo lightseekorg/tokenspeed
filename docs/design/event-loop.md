@@ -1162,8 +1162,11 @@ The Python event-list API and the published wire format remain compatible.
 
 The publisher keeps the existing bounded **batch-count** queue and blocking
 backpressure. A full queue delays its caller; accepted batches are never discarded
-to make room. The PUB socket holds up to 16 encoded batches per subscriber, then
-its send waits for the slowest one. Eliminating that wait would require an explicit
+to make room. The PUB socket's send high-water mark is 16 encoded batches per
+subscriber. A subscriber that stops reading fills that queue, the connection's
+send buffer and the kernel's socket buffers; from then on, sends wait for it.
+Together these can hold far more than 16 batches when batches are small.
+Eliminating that wait would require an explicit
 loss/resynchronization protocol. A disconnected publisher logs the failed send. Its diagnostic progress
 handle counts outstanding snapshots (including a blocked producer and the active
 worker), their logical bytes and high-water marks, and blocking enqueue wait

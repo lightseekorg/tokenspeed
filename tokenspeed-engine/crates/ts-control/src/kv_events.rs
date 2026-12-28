@@ -60,7 +60,8 @@ const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(750);
 /// closes, within [`SHUTDOWN_DRAIN_TIMEOUT`].
 const PUBLISH_LINGER: Duration = Duration::from_millis(500);
 
-/// Encoded batches the PUB socket holds per subscriber before a send waits.
+/// The PUB socket's send high-water mark, in encoded batches per subscriber.
+/// The connection's send buffer and the kernel hold more before a send waits.
 const PUBLISH_READY_BATCHES: u32 = 16;
 
 /// Options for the live PUB socket: a send waits for a subscriber that is
