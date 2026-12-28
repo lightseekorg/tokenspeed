@@ -7195,6 +7195,165 @@ def test_v41_router_warmup_covers_eplb_dispatch_and_load_recording(monkeypatch):
         (torch.int32, torch.int64, True),
         (torch.int64, torch.int64, True),
     ]
+
+
+def test_v41_engram_mhc_post_fusion_and_packed_pre_norm_selection(monkeypatch):
+    """Verify Engram mHC-post fusion, CPU parity, and packed pre-norm."""
+    monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
+    torch.manual_seed(17)
+    config = _ced_stage_carry_config(engram_layers=[1])
+    mapping = _mapping(0, 1, 1)
+    model = DeepseekV41Model(config, mapping, None, "model", host_table=False)
+    _initialize(model)
+    engram_layer = model.layers[1].engram
+    assert engram_layer is not None
+
+    tokens = 5
+    hidden = torch.randn(tokens, 4, config.hidden_size, dtype=torch.bfloat16)
+    x_prev = torch.randn(tokens, config.hidden_size, dtype=torch.bfloat16)
+    post = torch.rand(tokens, 4, dtype=torch.float32)
+    comb = torch.rand(tokens, 4, 4, dtype=torch.float32)
+    hashes = torch.randint(
+        0,
+        config.engram_num_embeddings[0],
+        (tokens, engram_layer.n_hash_cols),
+        dtype=torch.int64,
+    )
+    mask = torch.tensor([True, False, True, False, True], dtype=torch.bool)
+
+    unfused_post = (
+        post.unsqueeze(-1) * x_prev.float().unsqueeze(1)
+        + torch.einsum("tik,tih->tkh", comb, hidden.float())
+    ).to(torch.bfloat16)
+    expected = engram_layer(unfused_post, hashes, mask, query_shard=None)
+    fused_cpu = engram_layer(
+        hidden, hashes, mask, query_shard=None, mhc_post=(x_prev, post, comb)
+    )
+    torch.testing.assert_close(fused_cpu, expected, rtol=0, atol=0)
+
+    with pytest.raises(ValueError, match="cannot be combined with out"):
+        engram_layer(
+            hidden,
+            hashes,
+            mask,
+            query_shard=None,
+            out=hidden,
+            mhc_post=(x_prev, post, comb),
+        )
+
+    # _run_layer hands an unreduced hc=4 CUDA V41HCPost directly into
+    # layer.engram via mhc_post without calling pending_post.finish().
+    engram_calls = []
+    finish_calls = []
+
+    def fake_engram(h, h_ids, tok_mask, **kwargs):
+        engram_calls.append(kwargs)
+        return h
+
+    def fake_layer_call(h, pre_mix, positions, image_mask, ctx, **kwargs):
+        return h, pre_mix, None, None, None
+
+    monkeypatch.setattr(model.layers[1].engram, "forward", fake_engram)
+    monkeypatch.setattr(model.layers[1], "forward", fake_layer_call)
+    monkeypatch.setattr(
+        v41.V41HCPost,
+        "finish",
+        lambda self, res: (finish_calls.append(res), res)[1],
+    )
+    cuda_hidden = hidden.as_subclass(_FakeCudaTensor)
+    cuda_x = x_prev.as_subclass(_FakeCudaTensor)
+    cuda_post = post.as_subclass(_FakeCudaTensor)
+    cuda_comb = comb.as_subclass(_FakeCudaTensor)
+    pending = v41.V41HCPost(cuda_x, cuda_post, cuda_comb, None)
+    state = v41.V41RowState(
+        cuda_hidden,
+        torch.zeros(tokens, 4),
+        torch.arange(tokens, dtype=torch.int64),
+        None,
+        hashes.unsqueeze(1),
+        mask,
+        [],
+    )
+    ctx = _ctx(
+        _DecodeBackend(state.positions, torch.zeros(tokens, dtype=torch.int64)),
+        tokens,
+        ForwardMode.EXTEND,
+    )
+    model._run_layer(
+        model.layers[1],
+        cuda_hidden,
+        state.pre_mix,
+        state,
+        ctx,
+        [],
+        pending,
+        None,
+        stage_end=2,
+    )
+    assert not finish_calls
+    assert len(engram_calls) == 1
+    assert engram_calls[0]["mhc_post"] == (cuda_x, cuda_post, cuda_comb)
+    assert "out" not in engram_calls[0]
+
+    # decoder_forward carries self.layers[start]'s post directly into
+    # self.layers[start + 1] as pending_post instead of finishing eagerly.
+    no_engram_model = DeepseekV41Model(
+        _ced_stage_carry_config(engram_layers=[]),
+        mapping,
+        None,
+        "model",
+        host_table=False,
+    )
+    carried_posts = []
+    source_post = v41.V41HCPost(x_prev, post, comb, None)
+    monkeypatch.setattr(no_engram_model, "_decoder_starts_at_source", lambda _ctx: True)
+    monkeypatch.setattr(
+        no_engram_model.layers[2],
+        "forward",
+        lambda h, pre_mix, *a, **k: (h, pre_mix, source_post, None, None),
+    )
+
+    def capture_next_layer(
+        layer, h, pre_mix, st, c, cap, pending_post, er, *, stage_end, gate_rows=None
+    ):
+        carried_posts.append((layer.layer_id, pending_post))
+        return h, pre_mix, None, None
+
+    monkeypatch.setattr(no_engram_model, "_run_layer", capture_next_layer)
+    dec_state = v41.V41RowState(
+        hidden,
+        torch.zeros(tokens, 4),
+        torch.arange(tokens, dtype=torch.int64),
+        None,
+        None,
+        None,
+        [],
+    )
+    no_engram_model.decoder_forward(dec_state, ctx)
+    assert carried_posts == [(3, source_post)]
+
+    # _v41_hc_input_fp8_scale_layout selects "packed" on Blackwell for int32
+    # DeepGEMM projection weight scales and None without them.
+    method = v41._ReferenceFp8LinearMethod(
+        v41.v41_mxfp8_config(
+            Fp8Config(
+                is_checkpoint_fp8_serialized=True,
+                activation_scheme="dynamic",
+                weight_block_size=[32, 32],
+                scale_fmt="ue8m0",
+            )
+        )
+    )
+    cuda_res = torch.randn(2, 4, 256, dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
+    method.projection_weight_scales = None
+    assert v41._v41_hc_input_fp8_scale_layout(cuda_res, method) is None
+    method.projection_weight_scales = torch.zeros(2, 2, dtype=torch.int32)
+    assert v41._v41_hc_input_fp8_scale_layout(cuda_res, method) == "packed"
+    # Non-128-aligned hidden widths cannot pack 4 group-32 exponents per word.
+    odd_res = torch.randn(2, 4, 64, dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
+    assert v41._v41_hc_input_fp8_scale_layout(odd_res, method) is None
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available()
     or not current_platform().is_nvidia

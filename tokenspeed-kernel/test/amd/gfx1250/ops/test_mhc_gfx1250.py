@@ -191,7 +191,9 @@ def test_mhc_apply_pre_quantize_fp8_matches_unfused(tokens: int) -> None:
     ).bfloat16()
     pre = torch.rand(tokens, 4, device="cuda", generator=generator)
     weight = torch.rand(5120, device="cuda", generator=generator).bfloat16()
-    out, codes, scales = mhc_apply_pre_quantize_fp8(residual, pre, weight, _RMS_EPS)
+    out, codes, scales = mhc_apply_pre_quantize_fp8(
+        residual, pre, weight, _RMS_EPS, scale_layout="canonical"
+    )
     expected = triton_mhc_apply_pre(
         residual, pre, norm_weight=weight, norm_eps=_RMS_EPS
     )
@@ -294,7 +296,11 @@ def test_mhc_apply_pre_fp8_selects_gfx1250_kernel() -> None:
             residual=dense_tensor_format(torch.bfloat16),
             pre=dense_tensor_format(torch.float32),
         ),
-        traits={"buffer_offsets_fit_int32": True, "hc_mult": 4},
+        traits={
+            "buffer_offsets_fit_int32": True,
+            "hc_mult": 4,
+            "scale_layout": "canonical",
+        },
     )
     assert kernel.name == "gluon_mhc_apply_pre_fp8_group32_gfx1250"
 

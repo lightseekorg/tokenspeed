@@ -488,11 +488,19 @@ if current_platform().is_amd:
         traits={
             "buffer_offsets_fit_int32": frozenset({True}),
             "hc_mult": frozenset({4}),
+            "scale_layout": frozenset({"canonical"}),
         },
         priority=Priority.SPECIALIZED,
     )
-    def gluon_mhc_apply_pre_fp8_group32_gfx950(residual, pre, norm_weight, norm_eps):
-        """Collapse four streams with RMSNorm and also emit group-32 E4M3 codes."""
+    def gluon_mhc_apply_pre_fp8_group32_gfx950(
+        residual, pre, norm_weight, norm_eps, *, scale_layout: str
+    ):
+        """Collapse four streams with RMSNorm and emit group-32 E4M3 codes."""
+        if scale_layout != "canonical":
+            raise ValueError(
+                f"gluon_mhc_apply_pre_fp8_group32_gfx950 requires canonical scales, "
+                f"got {scale_layout!r}"
+            )
         return launch_gluon_mhc_apply_pre_gfx950(
             residual, pre, norm_weight=norm_weight, norm_eps=norm_eps, quantize=True
         )
@@ -950,11 +958,19 @@ if current_platform().is_amd:
         traits={
             "buffer_offsets_fit_int32": frozenset({True}),
             "hc_mult": frozenset({4}),
+            "scale_layout": frozenset({"canonical"}),
         },
         priority=Priority.SPECIALIZED,
     )
-    def gluon_mhc_apply_pre_fp8_group32_gfx1250(residual, pre, norm_weight, norm_eps):
-        """Collapse four streams with RMSNorm and also emit group-32 E4M3 codes."""
+    def gluon_mhc_apply_pre_fp8_group32_gfx1250(
+        residual, pre, norm_weight, norm_eps, *, scale_layout: str
+    ):
+        """Collapse four streams with RMSNorm and emit group-32 E4M3 codes."""
+        if scale_layout != "canonical":
+            raise ValueError(
+                f"gluon_mhc_apply_pre_fp8_group32_gfx1250 requires canonical scales, "
+                f"got {scale_layout!r}"
+            )
         return launch_gluon_mhc_apply_pre_gfx1250(
             residual, pre, norm_weight, norm_eps, quantize=True
         )

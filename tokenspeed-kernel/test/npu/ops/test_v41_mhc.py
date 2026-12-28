@@ -164,7 +164,9 @@ def test_ascend_standalone_mhc(rows):
         * norm.float()
     ).bfloat16()
     normalized = mhc_apply_pre(dr, dp, norm_weight=norm.npu(), norm_eps=1e-6)
-    y, codes, scales = mhc_apply_pre_quantize_fp8(dr, dp, norm.npu(), 1e-6)
+    y, codes, scales = mhc_apply_pre_quantize_fp8(
+        dr, dp, norm.npu(), 1e-6, scale_layout="canonical"
+    )
     torch.testing.assert_close(normalized.cpu(), expected, atol=0.016, rtol=0.006)
     torch.testing.assert_close(y.cpu(), normalized.cpu(), rtol=0, atol=0)
     if rows:

@@ -1392,15 +1392,40 @@ def _v41_shared_takes_fp8(ffn: DeepseekV4MoE) -> bool:
 
 
 def _v41_hc_input_fp8(
-    x: torch.Tensor, pre: torch.Tensor, norm: RMSNorm
+    x: torch.Tensor,
+    pre: torch.Tensor,
+    norm: RMSNorm,
+    *,
+    scale_layout: str | None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Return the normalized input and group-32 codes when the backend supplies them."""
-    if not (
-        (x.is_cuda and (current_platform().is_cdna4 or current_platform().is_cdna5))
-        or (x.device.type == "npu" and current_platform().is_ascend_950)
-    ):
+    if scale_layout is None:
         return _v41_hc_input(x, pre, norm), None, None
-    return mhc_apply_pre_quantize_fp8(x, pre, norm.weight, norm.variance_epsilon)
+    return mhc_apply_pre_quantize_fp8(
+        x, pre, norm.weight, norm.variance_epsilon, scale_layout=scale_layout
+    )
+
+
+def _v41_hc_input_fp8_scale_layout(
+    x: torch.Tensor, method: _ReferenceFp8LinearMethod
+) -> str | None:
+    """Return the fused mHC pre-norm FP8 scale layout for ``method``."""
+    platform = current_platform()
+    if x.is_cuda and (platform.is_cdna4 or platform.is_cdna5):
+        return "canonical"
+    if x.device.type == "npu" and platform.is_ascend_950:
+        return "canonical"
+    if (
+        x.is_cuda
+        and platform.is_blackwell
+        and x.dtype == torch.bfloat16
+        and x.shape[-2] == 4
+        and x.shape[-1] % 128 == 0
+        and method.projection_weight_scales is not None
+        and method.projection_weight_scales.dtype == torch.int32
+    ):
+        return "packed"
+    return None
 
 
 class DeepseekV41Compressor(nn.Module):
@@ -5050,7 +5075,9 @@ class DeepseekV41DecoderLayer(nn.Module):
         shared_quantized = None
         if x is None and _v41_shared_takes_fp8(self.ffn):
             # The shared expert's gate/up reads the input's group-32 codes.
-            x, codes, scales = _v41_hc_input_fp8(residual, attn_pre, self.ffn_norm)
+            x, codes, scales = _v41_hc_input_fp8(
+                residual, attn_pre, self.ffn_norm, scale_layout="canonical"
+            )
             if codes is not None:
                 shared_quantized = (codes, scales)
         if x is None:
@@ -5509,7 +5536,12 @@ class DeepseekV41DecoderLayer(nn.Module):
                     self.attn.wq_a_wkv.quant_method, _ReferenceFp8LinearMethod
                 ):
                     x, codes, scales = _v41_hc_input_fp8(
-                        residual, pre_mix, self.attn_norm
+                        residual,
+                        pre_mix,
+                        self.attn_norm,
+                        scale_layout=_v41_hc_input_fp8_scale_layout(
+                            residual, self.attn.wq_a_wkv.quant_method
+                        ),
                     )
                     if codes is not None:
                         attn_quantized = MXFP8Rows(codes, scales, "rowwise")
@@ -6254,13 +6286,31 @@ class DeepseekV41Model(nn.Module):
         layer writes the Engram itself and hands the layer its boundary.
         """
         if layer.engram is not None and not isinstance(pending_post, V41HCJoined):
-            # A finished unreduced V41HCPost just allocated a fresh HC buffer
-            # that nothing aliases, so Engram can update it in place.
-            owned_hidden = (
+            # An unreduced hc=4 V41HCPost on CUDA fuses directly into Engram's
+            # normalized dot-product gate without materializing the post-mapped
+            # streams in HBM; other cases finish the post first and update the
+            # freshly allocated HC buffer in place.
+            fuse_engram_post = (
                 isinstance(pending_post, V41HCPost)
                 and pending_post.reduce_group is None
+                and pending_post.addend is None
+                and hidden.is_cuda
+                and hidden.shape[-2] == 4
             )
-            if pending_post is not None:
+            owned_hidden = (
+                not fuse_engram_post
+                and isinstance(pending_post, V41HCPost)
+                and pending_post.reduce_group is None
+            )
+            engram_mhc_post = None
+            if fuse_engram_post:
+                engram_mhc_post = (
+                    pending_post.x,
+                    pending_post.post,
+                    pending_post.comb,
+                )
+                pending_post = None
+            elif pending_post is not None:
                 hidden = pending_post.finish(hidden)
                 pending_post = None
             hidden = layer.engram(
@@ -6274,6 +6324,9 @@ class DeepseekV41Model(nn.Module):
                 ),
                 prefetched=engram_rows,
                 **({"out": hidden} if owned_hidden else {}),
+                **(
+                    {"mhc_post": engram_mhc_post} if engram_mhc_post is not None else {}
+                ),
             )
             if initial_stream is not None:
                 initial_stream = hidden[:, 0, :]
@@ -6692,6 +6745,7 @@ class DeepseekV41Model(nn.Module):
         gate_rows = self._gate_rows(ctx, state.positions, state.image_mask)
         pending_post = state.pending
         engram_rows = None
+        layers = self.layers[start + 1 :]
         if self._decoder_starts_at_source(ctx):
             # The encoder already wrote global KV and captured the source input tap.
             counts = self.decoder_collective_counts(ctx, state.rows)
@@ -6711,9 +6765,10 @@ class DeepseekV41Model(nn.Module):
                     decoder_view=ctx.attn_backend.decoder_view(),
                     **({"gate_rows": gate_rows} if gate_rows is not None else {}),
                 )
-                if post is not None:
+                if layers:
+                    pending_post = post
+                elif post is not None:
                     h = post.finish(h)
-        layers = self.layers[start + 1 :]
         if layers:
             counts = self.decoder_collective_counts(ctx, state.rows)
             with report_collective_sizing(ctx, state.rows, counts):
