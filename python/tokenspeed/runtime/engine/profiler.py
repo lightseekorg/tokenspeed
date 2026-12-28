@@ -49,6 +49,7 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 from pathlib import Path
 
 import torch
@@ -194,6 +195,83 @@ def _merge_host_spans(
             shutil.copyfileobj(source, sink)
 
 
+def _is_npu_runtime() -> bool:
+    try:
+        from tokenspeed_kernel.platform import current_platform
+
+        return bool(current_platform().is_npu)
+    except Exception:
+        npu_mod = getattr(torch, "npu", None)
+        return bool(npu_mod is not None and npu_mod.is_available())
+
+
+def _npu_profiler_config(
+    *,
+    output_dir: str,
+    worker_name: str,
+    activities: list[str],
+    with_stack: bool | None,
+    record_shapes: bool | None,
+):
+    import torch_npu.profiler as npu_prof
+
+    act_map = {
+        "CPU": npu_prof.ProfilerActivity.CPU,
+        "GPU": npu_prof.ProfilerActivity.NPU,
+        "NPU": npu_prof.ProfilerActivity.NPU,
+    }
+    npu_activities = []
+    for name in activities:
+        act = act_map.get(name)
+        if act is not None and act not in npu_activities:
+            npu_activities.append(act)
+    if not npu_activities:
+        return None
+
+    level_name = os.environ.get("TOKENSPEED_NPU_PROFILER_LEVEL", "Level1")
+    level = getattr(npu_prof.ProfilerLevel, level_name, npu_prof.ProfilerLevel.Level1)
+    metrics_name = os.environ.get("TOKENSPEED_NPU_AIC_METRICS", "AiCoreNone")
+    aic_metrics = getattr(
+        npu_prof.AiCMetrics, metrics_name, npu_prof.AiCMetrics.AiCoreNone
+    )
+    exp_cfg = npu_prof._ExperimentalConfig(
+        profiler_level=level,
+        aic_metrics=aic_metrics,
+    )
+    # Never run NpuProfiler.analyse() synchronously inside /stop_profile:
+    # parsing blocks the serving forward thread for seconds to minutes.
+    handler = npu_prof.tensorboard_trace_handler(
+        output_dir,
+        worker_name=worker_name,
+        analyse_flag=False,
+    )
+    return npu_prof.profile(
+        activities=npu_activities,
+        with_stack=with_stack if with_stack is not None else False,
+        record_shapes=record_shapes if record_shapes is not None else False,
+        on_trace_ready=handler,
+        experimental_config=exp_cfg,
+    )
+
+
+def _spawn_npu_async_analyse(raw_dir: str) -> threading.Thread:
+    def _worker() -> None:
+        try:
+            import torch_npu.profiler as npu_prof
+
+            npu_prof.profiler.analyse(raw_dir)
+        except Exception:
+            logger.exception("Async NPU profiler analyse failed for %s", raw_dir)
+
+    thread = threading.Thread(
+        target=_worker,
+        name=f"tokenspeed-npu-analyse-{os.path.basename(raw_dir)}",
+        daemon=True,
+    )
+    thread.start()
+    return thread
+
+
 def _all_thread_profile_config():
     # The process-global flag also covers workers created before profiling.
     if not isinstance(
@@ -246,6 +324,7 @@ class Profiler:
         self._timeline_window_started = False
         self._timeline_window_count = 0
         self._startup_utilization_backend = self._read_configured_utilization_backend()
+        self._npu_analyse_threads: list[threading.Thread] = []
         self.init_profiler()
 
     def note_forward(self, forward_mode: ForwardMode) -> None:
@@ -271,6 +350,8 @@ class Profiler:
         self._active_utilization_backend: str | None = None
         self._active_utilization_window: bool = False
         self._window_state_bound: bool = False
+        self.npu_profiler = None
+        self._npu_raw_dir: str | None = None
 
     def _read_configured_utilization_backend(self) -> str | None:
         cfg_path = os.environ.get("TOKENSPEED_TIMELINE_CONFIG")
@@ -329,6 +410,13 @@ class Profiler:
         # All validation must precede any state mutation: the event loop runs
         # _profile_batch_predicate on every batch, so a rejected request that
         # left partial profiler state behind would crash the scheduler.
+        is_npu = _is_npu_runtime()
+        if is_npu:
+            unsupported = sorted({"MEM", "CUDA_PROFILER", "PROTON"} & set(activities))
+            if unsupported:
+                return (
+                    f"{', '.join(unsupported)} profiling is not supported on Ascend NPU."
+                )
         if os.environ.get("TOKENSPEED_TIMELINE_CONFIG") and not activities:
             return "Utilization timelines require at least one profiling activity."
         if self._configured_utilization_backend() == "torch" and not (
@@ -391,7 +479,7 @@ class Profiler:
                     "the server with --expert-distribution-recorder-mode stat."
                 )
 
-        if {"CPU", "GPU"} & set(activities):
+        if not is_npu and ({"CPU", "GPU"} & set(activities)):
             try:
                 _all_thread_profile_config()
             except RuntimeError as exc:
@@ -415,7 +503,7 @@ class Profiler:
         if output_dir is None:
             output_dir = envs.TOKENSPEED_PROFILER_DIR.get()
         if activities is None:
-            activities = ["CPU", "GPU"]
+            activities = ["CPU", "NPU"] if _is_npu_runtime() else ["CPU", "GPU"]
 
         validation_error = self._validate_init_profile(
             activities=activities,
@@ -507,18 +595,50 @@ class Profiler:
         with_stack = self.torch_profiler_with_stack
         record_shapes = self.torch_profiler_record_shapes
 
+        is_npu = _is_npu_runtime()
         activity_map = {
             "CPU": torch.profiler.ProfilerActivity.CPU,
             "GPU": torch.profiler.ProfilerActivity.CUDA,
         }
         if utilization_backend is not None and utilization_backend != "torch":
             torchprof_activities = []
+            npu_prof_activities: list[str] = []
+        elif is_npu:
+            torchprof_activities = []
+            npu_prof_activities = [
+                a for a in activities if a in ("CPU", "GPU", "NPU")
+            ]
         else:
             torchprof_activities = [
                 activity_map[a] for a in activities if a in activity_map
             ]
+            npu_prof_activities = []
 
         host_spans_started = False
+        if npu_prof_activities:
+            Path(self.profiler_output_dir).mkdir(parents=True, exist_ok=True)
+            worker_name = f"{self.profile_id}-{self.profile_rank_tag}{stage_suffix}"
+            try:
+                self.npu_profiler = _npu_profiler_config(
+                    output_dir=self.profiler_output_dir,
+                    worker_name=worker_name,
+                    activities=npu_prof_activities,
+                    with_stack=with_stack,
+                    record_shapes=record_shapes,
+                )
+                if self.npu_profiler is not None:
+                    self.npu_profiler.start()
+                    self._npu_raw_dir = getattr(
+                        getattr(self.npu_profiler, "prof_if", None), "prof_path", None
+                    )
+            except Exception as exc:
+                logger.exception("Failed to start Ascend NPU profiler")
+                self.npu_profiler = None
+                self._npu_raw_dir = None
+                return ProfileReqOutput(
+                    success=False,
+                    message=f"Failed to start Ascend NPU profiler: {exc}",
+                )
         if torchprof_activities:
             try:
                 experimental_config = _all_thread_profile_config()
@@ -562,6 +682,14 @@ class Profiler:
                         self._device.abort_utilization_window()
                     except Exception:
                         logger.exception("Failed to unwind utilization window")
+                if self.npu_profiler is not None:
+                    try:
+                        self.npu_profiler.stop()
+                    except Exception:
+                        logger.exception("Failed to stop NPU profiler on unwind")
+                    finally:
+                        self.npu_profiler = None
+                        self._npu_raw_dir = None
                 if self.torch_profiler is not None:
                     try:
                         self.torch_profiler.stop()
@@ -628,6 +756,14 @@ class Profiler:
                             "Failed to unwind utilization window after Proton failure"
                         )
                     self._timeline_window_started = False
+                if self.npu_profiler is not None:
+                    try:
+                        self.npu_profiler.stop()
+                    except Exception:
+                        logger.exception("Failed to stop NPU profiler on unwind")
+                    finally:
+                        self.npu_profiler = None
+                        self._npu_raw_dir = None
                 if self.torch_profiler is not None:
                     try:
                         self.torch_profiler.stop()
@@ -738,6 +874,31 @@ class Profiler:
             peer_torch_util_error = False
             util_error: Exception | None = None
             peer_util_error = False
+
+            if self.npu_profiler is not None:
+                try:
+                    raw_dir = self._npu_raw_dir or getattr(
+                        getattr(self.npu_profiler, "prof_if", None), "prof_path", None
+                    )
+                    self.npu_profiler.stop()
+                    if (
+                        raw_dir
+                        and os.path.isdir(raw_dir)
+                        and os.environ.get(
+                            "TOKENSPEED_NPU_PROFILER_ASYNC_ANALYSE", "1"
+                        )
+                        != "0"
+                    ):
+                        self._npu_analyse_threads = [
+                            t for t in self._npu_analyse_threads if t.is_alive()
+                        ]
+                        self._npu_analyse_threads.append(
+                            _spawn_npu_async_analyse(raw_dir)
+                        )
+                finally:
+                    self.npu_profiler = None
+                    self._npu_raw_dir = None
+                    self._profile_sync()
 
             if self.torch_profiler is not None:
                 try:
@@ -902,6 +1063,8 @@ class Profiler:
             return ProfileReqOutput(success=True, message="Succeeded.")
         finally:
             self.torch_profiler = None
+            self.npu_profiler = None
+            self._npu_raw_dir = None
             self.profile_in_progress = False
             self.profiler_start_forward_ct = None
             self._active_utilization_backend = None

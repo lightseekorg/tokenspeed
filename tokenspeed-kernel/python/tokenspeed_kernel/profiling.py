@@ -32,7 +32,10 @@ from numbers import Real
 from pathlib import Path
 from typing import Any
 
-from tokenspeed_kernel._triton import proton
+try:
+    from tokenspeed_kernel._triton import proton
+except ImportError:
+    proton = None
 
 _HAS_PROTON = proton is not None
 

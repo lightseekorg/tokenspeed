@@ -180,6 +180,12 @@ def _create_cupti_backend(**kwargs: Any):
     return CuptiTimelineSession(**kwargs)
 
 
+def _create_npu_aclprof_backend(**kwargs: Any):
+    from tokenspeed_kernel.profile_npu_aclprof import NpuAclprofTimelineSession
+
+    return NpuAclprofTimelineSession(**kwargs)
+
+
 register_timeline_backend(
     "torch",
     supported_devices=("cuda",),
@@ -195,4 +201,12 @@ register_timeline_backend(
     supports_graph=True,
     requires_eager=False,
     factory=_create_cupti_backend,
+)
+register_timeline_backend(
+    "npu_aclprof",
+    supported_devices=("npu",),
+    attribution_granularity="op_and_layer",
+    supports_graph=True,
+    requires_eager=False,
+    factory=_create_npu_aclprof_backend,
 )
