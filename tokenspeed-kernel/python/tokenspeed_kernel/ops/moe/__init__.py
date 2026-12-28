@@ -2642,7 +2642,9 @@ def _check_bf16_route_destination(
 # still compile once. On NVIDIA the deep-pipeline tile switch sits at 32
 # routes per local expert instead, past these counts, so the first larger
 # prefill batch there compiles once too.
-_BF16_ROUTES_WARMUP_TOKENS = (1, 2, 16, 17, 18, 32)
+# On tuned shapes 17 warms the 32/128-row kernels and 385 warms the
+# 256/128-row kernels. Other Gluon shapes reach the latter at 17.
+_BF16_ROUTES_WARMUP_TOKENS = (1, 2, 16, 17, 18, 32, 385)
 
 
 def bf16_moe_routes_warmup(

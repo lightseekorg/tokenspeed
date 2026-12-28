@@ -132,7 +132,7 @@ def test_bitwise_routes_need_a_batch_invariant_provider() -> None:
         bf16_moe_routes(x, w13, w2, ids, 0, batch_invariant=True)
 
 
-# Decode (<= 16 tokens) and grouped prefill with 128- and 256-row expert tiles.
+# These smaller hidden widths use the standard grouped GEMMs above 16 tokens.
 @pytest.mark.parametrize(
     ("tokens", "experts", "global_experts", "expert_start"),
     [
@@ -140,9 +140,13 @@ def test_bitwise_routes_need_a_batch_invariant_provider() -> None:
         (5, 16, 64, 16),
         (16, 16, 16, 0),
         (17, 16, 32, 0),
-        (300, 16, 64, 32),
+        (24, 16, 32, 0),
         (160, 4, 8, 0),
+        (300, 16, 64, 32),
         (400, 4, 8, 4),
+        (384, 8, 16, 8),
+        (385, 8, 16, 8),
+        (600, 4, 8, 0),
     ],
 )
 def test_routes_match_reference(tokens, experts, global_experts, expert_start) -> None:
@@ -158,6 +162,38 @@ def test_routes_match_reference(tokens, experts, global_experts, expert_start) -
     _assert_routes(routes, expected)
     absent = (ids < expert_start) | (ids >= expert_start + experts)
     assert not routes[absent].any()
+
+
+def test_medium_mixed_expert_buckets_match_reference() -> None:
+    """Exercise 1..32, 33..64, 65..128, and >128 route counts in one launch."""
+    experts, hidden, intermediate = 32, 4096, 4096
+    tokens = 64
+    w13, w2 = _weights(experts, hidden, intermediate, seed=19)
+    x = (torch.randn((tokens, hidden), device="cuda") * 0.5).bfloat16()
+    # Build exact per-expert counts: e0=5 (1xM32), e1=40 (2xM32), e2=70 (1xM128),
+    # e3=135 (1xM128 + 1xM32), e4=170 (1xM128 + 2xM32), rest non-local.
+    flat = torch.full((tokens * TOPK,), 99, device="cuda", dtype=torch.int32)
+    pos = 0
+    for expert, count in ((0, 5), (1, 40), (2, 70), (3, 135), (4, 170)):
+        flat[pos : pos + count] = expert
+        pos += count
+    ids = flat.view(tokens, TOPK)
+    out = torch.full((tokens * TOPK, hidden), float("nan"), device="cuda").bfloat16()
+
+    routes = bf16_moe_routes(x, w13, w2, ids, 0, out, batch_invariant=False)
+
+    _assert_routes(routes, _reference(x, w13, w2, ids, 0))
+    assert not routes[ids == 99].any()
+
+
+@pytest.mark.parametrize("topk", [1, 2, 4])
+def test_grouped_routes_with_no_full_tile(topk: int) -> None:
+    """All 17 to 68 routes fit in a single remainder tile."""
+    w13, w2 = _weights(4, HIDDEN, INTERMEDIATE, seed=31)
+    x = (torch.randn((17, HIDDEN), device="cuda") * 0.5).bfloat16()
+    ids = torch.zeros((17, topk), dtype=torch.int32, device="cuda")
+    routes = bf16_moe_routes(x, w13, w2, ids, 0, batch_invariant=False)
+    _assert_routes(routes, _reference(x, w13, w2, ids, 0))
 
 
 @pytest.mark.parametrize("tokens", [3, 40])
@@ -190,7 +226,7 @@ def test_large_expert_offset_addresses_beyond_int32(tokens: int) -> None:
 def test_graph_replay_follows_fresh_ids() -> None:
     experts = 16
     w13, w2 = _weights(experts, HIDDEN, INTERMEDIATE, seed=11)
-    for tokens in (4, 48):
+    for tokens in (4, 48, 160):
         x = (torch.randn((tokens, HIDDEN), device="cuda") * 0.5).bfloat16()
         ids = _ids(tokens, 2 * experts, seed=tokens)
         out = torch.empty((tokens * TOPK, HIDDEN), device="cuda").bfloat16()
@@ -207,13 +243,18 @@ def test_graph_replay_follows_fresh_ids() -> None:
             assert torch.equal(out.view_as(eager), eager)
 
 
-def test_warmup_covers_token_counts() -> None:
-    experts = 16
-    w13, w2 = _weights(experts, HIDDEN, INTERMEDIATE, seed=5)
+@pytest.mark.parametrize(
+    ("experts", "hidden", "intermediate"),
+    [(16, HIDDEN, INTERMEDIATE), (32, 4096, 4096)],
+)
+def test_warmup_covers_token_counts(experts, hidden, intermediate) -> None:
+    w13, w2 = _weights(experts, hidden, intermediate, seed=5)
     bf16_moe_routes_warmup(w13, w2, TOPK, 0, max_num_tokens=4096, batch_invariant=False)
     kernels = (
         routes_decode.gluon_bf16_moe_routes_decode_stage1_gfx950,
         routes_decode.gluon_bf16_moe_routes_decode_stage2_gfx950,
+        routes_prefill.gluon_bf16_moe_routes_medium_stage1_gfx950,
+        routes_prefill.gluon_bf16_moe_routes_medium_stage2_gfx950,
         routes_prefill.gluon_bf16_moe_routes_prefill_stage1_gfx950,
         routes_prefill.gluon_bf16_moe_routes_prefill_stage2_gfx950,
         routes_prefill.gluon_bf16_moe_routes_zero_gfx950,
@@ -222,8 +263,8 @@ def test_warmup_covers_token_counts() -> None:
         routes_prefill.gluon_bf16_moe_routes_scatter_gfx950,
     )
     with assert_no_triton_compile(*kernels):
-        for tokens in (1, 3, 7, 12, 16, 19, 33, 64, 97, 256, 999, 4096):
-            x = torch.randn((tokens, HIDDEN), device="cuda").bfloat16()
+        for tokens in (1, 3, 7, 12, 16, 17, 19, 33, 64, 97, 256, 384, 385, 999, 4096):
+            x = torch.randn((tokens, hidden), device="cuda").bfloat16()
             bf16_moe_routes(
                 x, w13, w2, _ids(tokens, 2 * experts, tokens), 0, batch_invariant=False
             )
