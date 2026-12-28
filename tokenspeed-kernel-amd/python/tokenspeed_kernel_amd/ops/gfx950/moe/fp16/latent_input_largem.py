@@ -241,6 +241,16 @@ def gluon_latent_input_largem_gfx950(
         BLOCK_K=BLOCK_K,
         WARPS_M=WARPS_M,
         WARPS_N=WARPS_N,
+        # Both halves in tile order, and no store: the regions below route the
+        # accumulators themselves.
+        top_delta=0,
+        left_delta=0,
+        c_ptr=None,
+        stride_cm=0,
+        stride_cn=0,
+        rows_in_c=0,
+        cols_in_c=0,
+        CACHE="",
     )
 
     gStoreLayoutC: gl.constexpr = gl.BlockedLayout(

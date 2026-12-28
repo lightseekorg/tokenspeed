@@ -356,6 +356,37 @@ def test_largem_masks_partial_tiles(shape: tuple[int, int, int]) -> None:
     assert torch.all(backing[:, n:] == 7.0)
 
 
+@pytest.mark.parametrize(
+    "stride_pad, col_offset",
+    [
+        # 6336-column rows (12672 bytes) start on 128-byte lines and take
+        # write-through stores; 6304-column rows and a 16-byte-offset output
+        # take normal stores.
+        pytest.param(48, 0, id="rows-on-128b-lines"),
+        pytest.param(16, 0, id="rows-off-128b-lines"),
+        pytest.param(112, 8, id="output-off-128b-line"),
+    ],
+)
+def test_largem_stores_land_in_place_for_each_c_alignment(
+    stride_pad: int, col_offset: int
+) -> None:
+    # Ragged M and N tiles start their loads on either half; every store,
+    # write-through or not, must land inside the [M, N] window only.
+    torch.manual_seed(0)
+    dtype = torch.bfloat16
+    m, n, k = 300, 6288, 512
+    a = torch.randn((m, k), device="cuda", dtype=dtype) * 0.25
+    b = torch.randn((n, k), device="cuda", dtype=dtype) * 0.25
+    backing = torch.full((m, n + stride_pad), 7.0, device="cuda", dtype=dtype)
+    out = backing[:, col_offset : col_offset + n]
+
+    launch_gluon_mm_a16w16_prefill_gfx950(a, b, dtype, out=out)
+
+    torch.testing.assert_close(out, torch.mm(a, b.T), atol=_ATOL, rtol=_RTOL)
+    assert torch.all(backing[:, :col_offset] == 7.0)
+    assert torch.all(backing[:, col_offset + n :] == 7.0)
+
+
 def test_largem_rows_past_two_to_the_31_elements_land_in_place() -> None:
     # A and C rows interleave in one storage, 4M elements apart: the fourth
     # 256-row tile starts past 2**31 elements (6.1 GB in), while offsets within

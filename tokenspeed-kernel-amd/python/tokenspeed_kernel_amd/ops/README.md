@@ -208,10 +208,25 @@ divide both the global-to-LDS loads and the output quadrants.
 
 Vectorized asynchronous copies stage A and B into padded, double-buffered LDS.
 MFMA work on one buffer overlaps loading the next K tile into the other buffer.
-The epilogue converts each accumulator quadrant to BF16 and stores it with
-vectorized buffer operations. Partial tiles clamp out-of-range rows and
-columns onto the last valid one and mask them out of the stores. XCD-aware
-grouped tile ordering distributes adjacent output tiles across the eight XCDs.
+Workgroups on different XCDs that share A rows or B columns load the two
+halves of the shared block in opposite order (`largem_half_starts`), so they
+do not request the same addresses at the same time. The last two K steps run
+one quadrant at a time, and each quadrant is converted to BF16 and stored
+while the next one computes. B columns load in a permuted order, so each lane
+holds eight consecutive output columns in its accumulator registers and
+stores them as one 16-byte write, with no LDS round trip. Partial tiles clamp
+out-of-range rows and columns onto the last valid one and mask them out of
+the stores. XCD-aware grouped tile ordering distributes adjacent output tiles
+across the eight XCDs. The start halves and this epilogue follow
+ROCm/gfx950-gluon-tutorials#71. On MI355X they take 1-13% off the time of
+the routed projections with K = 512-768 and 16-17% off 4096 x 4096 x 32768.
+
+The stores are write-through (`.wt`) when every C row starts on a 128-byte
+line. On MI355X, write-through stores took 6-7 more percentage points off the
+time at K = 512-768 and cost up to 4% on some reductions of 3584 or longer,
+mostly at 8192 or more rows. On rows that do not start on 128-byte lines,
+they were 3-4% slower at K = 7168 and 22-33% slower at K = 512-768, so those
+rows take normal stores.
 
 Decode GEMMs are weight-bandwidth bound, so the decode kernel uses 16- to
 128-row tiles over one- to three-buffer LDS pipelines and splits K when the
