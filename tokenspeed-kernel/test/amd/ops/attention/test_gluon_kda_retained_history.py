@@ -984,6 +984,412 @@ def test_retained_gfx950_head_verify(case, monkeypatch):
     )
 
 
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 split verify")
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            dict(capacity=16, width=8, initial_length=4, accepted_rounds=(3, 8)),
+            id="eight_tokens",
+        ),
+        pytest.param(
+            dict(
+                capacity=16,
+                width=5,
+                initial_length=9,
+                accepted_rounds=(2, 5),
+                lengths=[5, 2, 0],
+                cross_page=True,
+                null_row=True,
+                lower_bound=None,
+            ),
+            id="partial_windows",
+        ),
+        pytest.param(
+            dict(
+                capacity=16,
+                width=5,
+                initial_length=3,
+                # The next round reads the null row's live page.
+                accepted_rounds=(2,),
+                lengths=[5, 2, 3],
+                null_row=True,
+            ),
+            id="null_row",
+        ),
+        pytest.param(
+            dict(
+                capacity=32,
+                width=6,
+                initial_length=26,
+                accepted_rounds=(3, 2),
+                lengths=[6, 6],
+            ),
+            id="every_record_staged",
+        ),
+        pytest.param(
+            dict(
+                capacity=16,
+                width=6,
+                initial_length=10,
+                accepted_rounds=(2, 4),
+                state_dtype=torch.bfloat16,
+            ),
+            id="bf16_state",
+        ),
+        pytest.param(
+            dict(
+                capacity=16,
+                width=4,
+                initial_length=2,
+                accepted_rounds=(1, 1),
+                graph=True,
+            ),
+            id="graph",
+        ),
+    ],
+)
+def test_retained_gfx950_split_verify(case):
+    """Below four requests, one program per value split of a request head
+    verifies four to eight tokens."""
+    lengths = case.get("lengths", [case["width"]])
+    assert DECODE._kda_split_verify(
+        len(lengths), case["width"], False, case["capacity"], True
+    )
+    _case(
+        **{
+            "cross_page": False,
+            "strided": True,
+            "projected": True,
+            "lower_bound": -5.0,
+            **case,
+        }
+    )
+
+
+def _split_verify_inputs(batch, width, start, heads=2, capacity=16, pages=None):
+    """Kimi-style verify operands: strided projection columns, a record arena
+    with ``start`` accepted records per slot and V-major FP32 pages."""
+    gen = torch.Generator(device="cuda").manual_seed(97 + 13 * batch + width)
+    dim = 128
+    rows = batch * width
+    width_all = heads * dim
+    projection = (
+        torch.randn(rows, 4 * width_all + dim + heads + 4, device="cuda", generator=gen)
+        * 0.5
+    ).bfloat16()
+    slots = batch + 2
+    pages = batch + 2 if pages is None else pages
+    records = torch.zeros(slots, 3, 3, heads, capacity, dim, device="cuda")
+    correction, key, decay = records[:, 1].unbind(1)
+    correction.normal_(std=0.02, generator=gen)
+    key.copy_(
+        torch.nn.functional.normalize(
+            torch.randn(key.shape, device="cuda", generator=gen), dim=-1
+        )
+    )
+    decay.uniform_(0.7, 0.99, generator=gen)
+    slot_state = torch.zeros(slots, 2, device="cuda", dtype=torch.int32)
+    slot_state[1 : batch + 1, 0] = start
+    ring_heads = torch.full((batch,), 3, device="cuda", dtype=torch.int32)
+    ring = (
+        torch.randn(slots, 2, width + 3, 3 * width_all, device="cuda", generator=gen)
+        * 0.5
+    ).bfloat16()[:, 1]
+    live = torch.arange(1, batch + 1, device="cuda", dtype=torch.int32)
+    # Only the pages the batch reads hold data: a test may size the pool far
+    # past them.
+    state = torch.empty(pages, heads, dim, dim, device="cuda")
+    state[: batch + 2] = (
+        torch.randn(batch + 2, heads, dim, dim, device="cuda", generator=gen) * 0.02
+    )
+    return dict(
+        mixed_qkv=projection[:, : 3 * width_all],
+        qkv_ring=ring,
+        qkv_ring_heads=ring_heads,
+        conv_weights=(
+            torch.randn(3 * width_all, 4, device="cuda", generator=gen) * 0.3
+        ).bfloat16(),
+        raw_g=None,
+        f_a_out=projection[:, 4 * width_all : 4 * width_all + dim],
+        f_b_weight=(
+            torch.randn(width_all, dim, device="cuda", generator=gen) * 0.05
+        ).bfloat16(),
+        beta_logits=projection[:, 4 * width_all + dim : 4 * width_all + dim + heads],
+        A_log=torch.randn(heads, device="cuda", generator=gen) * 0.1 - 1.0,
+        dt_bias=torch.randn(width_all, device="cuda", generator=gen) * 0.1,
+        state_pool=state,
+        read_indices=live.clone(),
+        query_start_loc=torch.arange(batch + 1, device="cuda", dtype=torch.int32)
+        * width,
+        correction=correction,
+        retained_key=key,
+        retained_decay=decay,
+        retained_length=slot_state[:, :1],
+        live_indices=live,
+        record_slots=torch.arange(1, batch + 1, device="cuda", dtype=torch.int64),
+        num_heads=heads,
+        head_dim=dim,
+        draft_token_num=width,
+        lower_bound=-5.0,
+    )
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 split verify")
+@pytest.mark.parametrize("batch,width,start", [(1, 8, 4), (2, 8, 8), (3, 6, 10)])
+def test_retained_gfx950_split_verify_matches_panels_bitwise(
+    batch, width, start, monkeypatch
+):
+    """The split kernel keeps the value-split panel kernel's lane order: every
+    output, record and ring row matches it bit for bit."""
+    results = []
+    for split in (True, False):
+        monkeypatch.setattr(DECODE, "_kda_split_verify", lambda *_, s=split: s)
+        inputs = _split_verify_inputs(batch, width, start)
+        output = DECODE._launch_kda_verify_gfx950(**inputs)
+        results.append(
+            (
+                output,
+                inputs["correction"],
+                inputs["retained_key"],
+                inputs["retained_decay"],
+                inputs["qkv_ring"],
+            )
+        )
+    for split_result, panel_result in zip(*results):
+        assert torch.equal(split_result, panel_result)
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 split verify")
+def test_retained_gfx950_split_verify_does_not_recompile():
+    # Batch, page counts, request strides and every retained arena stride
+    # change within one value-split count.
+    options = dict(cross_page=True, strided=True, projected=True, lower_bound=None)
+    _case(8, 6, 2, (1,), lengths=[6], arena_step=2, **options)
+    with assert_no_triton_compile(DECODE.gluon_kda_retained_verify_split_gfx950):
+        _case(8, 6, 2, (1,), lengths=[6, 3], arena_step=3, **options)
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 split verify")
+def test_retained_gfx950_split_verify_reads_past_int32_offsets():
+    """The last state page starts beyond 2^31 float elements."""
+    heads, dim = 1, 128
+    pages = (1 << 31) // (heads * dim * dim) + 2
+    inputs = _split_verify_inputs(1, 4, 3, heads=heads, pages=pages)
+    far = pages - 1
+    inputs["read_indices"].fill_(far)
+    inputs["live_indices"].fill_(far)
+    state = inputs["state_pool"]
+    near = DECODE._launch_kda_verify_gfx950(
+        **{
+            **inputs,
+            "read_indices": torch.ones_like(inputs["read_indices"]),
+            "live_indices": torch.ones_like(inputs["live_indices"]),
+            "correction": inputs["correction"].clone(),
+            "qkv_ring": inputs["qkv_ring"].clone(),
+        }
+    )
+    state[far].copy_(state[1])
+    output = DECODE._launch_kda_verify_gfx950(**inputs)
+    assert torch.equal(output, near)
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 split verify")
+def test_retained_gfx950_split_verify_records_past_int32_offsets():
+    """The last replayed record and the window's records lie beyond 2^31
+    float elements in a record arena with a large position stride."""
+    width, capacity = 4, 36
+    start = capacity - width
+    assert DECODE._kda_split_verify(1, width, False, capacity, True)
+    inputs = _split_verify_inputs(1, width, start, heads=1, capacity=capacity)
+    names = ("correction", "retained_key", "retained_decay")
+    near = [inputs[name] for name in names]
+    slots, heads, _, dim = near[0].shape
+    # One arena holds each slot's three records side by side at every
+    # position; only the positions the batch touches hold data.
+    position_stride = ((1 << 31) // (start - 1) + 16) // 16 * 16
+    slot_stride = 3 * heads * dim
+    assert (start - 1) * position_stride > (1 << 31)
+    arena = torch.empty(
+        (capacity - 1) * position_stride + slots * slot_stride, device="cuda"
+    )
+    far = [
+        arena.as_strided(
+            near[0].shape, (slot_stride, dim, position_stride, 1), part * heads * dim
+        )
+        for part in range(3)
+    ]
+    for far_records, near_records in zip(far, near):
+        far_records.copy_(near_records)
+    ring = inputs["qkv_ring"].clone()
+    expected = DECODE._launch_kda_verify_gfx950(**inputs)
+    output = DECODE._launch_kda_verify_gfx950(
+        **{**inputs, **dict(zip(names, far)), "qkv_ring": ring}
+    )
+    assert torch.equal(output, expected)
+    for far_records, near_records in zip(far, near):
+        assert torch.equal(far_records, near_records)
+    assert torch.equal(ring, inputs["qkv_ring"])
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 split verify")
+def test_retained_gfx950_split_verify_rows_past_int32_offsets():
+    """The window's last projection rows and the ring rows around its head
+    lie beyond 2^31 elements in views with large row strides."""
+    width = 8
+    assert DECODE._kda_split_verify(1, width, False, 16, True)
+    inputs = _split_verify_inputs(1, width, 4, heads=1)
+    # The head at row 9 of 11 reads ring row 8 and writes rows 9 and 10.
+    inputs["qkv_ring_heads"].fill_(9)
+    ring_stride = 1 << 28
+    rows, row_width = inputs["mixed_qkv"].shape[0], inputs["mixed_qkv"].stride(0)
+    row_stride = ((1 << 31) // (rows - 1) + 16) // 16 * 16
+    assert 8 * ring_stride >= 1 << 31 and (rows - 1) * row_stride > 1 << 31
+    projection = inputs["mixed_qkv"].as_strided((rows, row_width), (row_width, 1))
+    far_projection = torch.empty(
+        (rows - 1) * row_stride + row_width, device="cuda", dtype=projection.dtype
+    ).as_strided((rows, row_width), (row_stride, 1))
+    far_projection.copy_(projection)
+    ring = inputs["qkv_ring"]
+    slots, ring_rows, channels = ring.shape
+    far_ring = torch.empty(
+        (ring_rows - 1) * ring_stride + slots * channels,
+        device="cuda",
+        dtype=ring.dtype,
+    ).as_strided(ring.shape, (channels, ring_stride, 1))
+    far_ring.copy_(ring)
+    far = {
+        name: far_projection[:, inputs[name].storage_offset() :][
+            :, : inputs[name].shape[1]
+        ]
+        for name in ("mixed_qkv", "f_a_out", "beta_logits")
+    }
+    names = ("correction", "retained_key", "retained_decay")
+    near_records = [inputs[name].clone() for name in names]
+    expected = DECODE._launch_kda_verify_gfx950(**inputs)
+    output = DECODE._launch_kda_verify_gfx950(
+        **{
+            **inputs,
+            **far,
+            **dict(zip(names, near_records)),
+            "qkv_ring": far_ring,
+        }
+    )
+    assert torch.equal(output, expected)
+    for far_records, name in zip(near_records, names):
+        assert torch.equal(far_records, inputs[name])
+    assert torch.equal(far_ring, ring)
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 split verify")
+@pytest.mark.parametrize("large", ["tap", "channel"])
+def test_retained_gfx950_split_verify_conv_weights_past_int32_offsets(large):
+    """Convolution weights whose last tap (or channel) lies beyond 2^31
+    elements verify as the same weights stored contiguously."""
+    assert DECODE._kda_split_verify(1, 6, False, 16, True)
+    inputs = _split_verify_inputs(1, 6, 4, heads=1)
+    weights = inputs["conv_weights"]
+    channels, taps = weights.shape
+    last = (taps if large == "tap" else channels) - 1
+    stride = ((1 << 31) // last + 16) // 16 * 16
+    assert stride < 1 << 31 < last * stride
+    strides = (1, stride) if large == "tap" else (stride, 1)
+    far = torch.empty(
+        last * stride + (channels if large == "tap" else taps),
+        device="cuda",
+        dtype=weights.dtype,
+    ).as_strided(weights.shape, strides)
+    far.copy_(weights)
+    names = ("correction", "retained_key", "retained_decay", "qkv_ring")
+    near = {name: inputs[name].clone() for name in names}
+    expected = DECODE._launch_kda_verify_gfx950(**{**inputs, **near})
+    output = DECODE._launch_kda_verify_gfx950(**{**inputs, "conv_weights": far})
+    assert torch.equal(output, expected)
+    for name in names:
+        assert torch.equal(inputs[name], near[name])
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 split verify")
+def test_retained_gfx950_split_verify_request_metadata_past_int32_offsets():
+    """The last request's entries in its index vectors lie beyond 2^31
+    elements: strides that fit 32 bits times request index 2 (or 3, the
+    end of query_start_loc) overflow them."""
+    batch, width = 3, 6
+    assert DECODE._kda_split_verify(batch, width, False, 16, True)
+    inputs = _split_verify_inputs(batch, width, 4)
+    index_stride = ((1 << 30) + 16) // 16 * 16
+    start_stride = ((1 << 31) // batch + 16) // 16 * 16
+    assert index_stride < 1 << 31 < 2 * index_stride
+    assert (batch - 1) * start_stride < 1 << 31 < batch * start_stride
+    # One INT32 arena interleaves the vectors; only their entries hold data.
+    arena = torch.empty(
+        (batch - 1) * index_stride + 8, device="cuda", dtype=torch.int32
+    )
+    assert batch * start_stride + 8 <= arena.numel()
+    names = ("read_indices", "live_indices", "qkv_ring_heads", "record_slots")
+    far = {
+        name: arena.as_strided((batch,), (index_stride,), offset)
+        for offset, name in enumerate(names)
+    }
+    far["query_start_loc"] = arena.as_strided((batch + 1,), (start_stride,), len(names))
+    for name, view in far.items():
+        view.copy_(inputs[name])
+    ring = inputs["qkv_ring"].clone()
+    records = ("correction", "retained_key", "retained_decay")
+    near_records = [inputs[name].clone() for name in records]
+    expected = DECODE._launch_kda_verify_gfx950(**inputs)
+    output = DECODE._launch_kda_verify_gfx950(
+        **{**inputs, **far, **dict(zip(records, near_records)), "qkv_ring": ring}
+    )
+    assert torch.equal(output, expected)
+    for far_records, name in zip(near_records, records):
+        assert torch.equal(far_records, inputs[name])
+    assert torch.equal(ring, inputs["qkv_ring"])
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 split verify")
+def test_retained_gfx950_split_verify_fp16_projection_bf16_ring(monkeypatch):
+    """An FP16 projection beside a BF16 ring, which the split kernel cannot
+    read through one pointer, verifies (and warms every request count) on
+    the other plans as beside an FP16 ring holding the same rows."""
+    batch, width = 1, 4
+    assert not DECODE._kda_split_verify(batch, width, False, 16, False)
+    inputs = _split_verify_inputs(batch, width, 3)
+    # Rows both dtypes hold exactly, so the two rings agree.
+    projection = (
+        torch.randint(-8, 9, inputs["mixed_qkv"].shape, device="cuda") * 0.125
+    ).half()
+    ring = torch.randint(-8, 9, inputs["qkv_ring"].shape, device="cuda") * 0.125
+    inputs.update(
+        mixed_qkv=projection,
+        f_a_out=inputs["f_a_out"].half(),
+        f_b_weight=inputs["f_b_weight"].half(),
+        beta_logits=inputs["beta_logits"].half(),
+    )
+    names = ("correction", "retained_key", "retained_decay")
+    results = []
+    for ring_dtype in (torch.float16, torch.bfloat16):
+        run = {
+            **inputs,
+            **{name: inputs[name].clone() for name in names},
+            "qkv_ring": ring.to(ring_dtype),
+        }
+        output = DECODE._launch_kda_verify_gfx950(
+            **run, warm_variants=ring_dtype == torch.bfloat16
+        )
+        results.append(
+            (output, *(run[name] for name in names), run["qkv_ring"].float())
+        )
+    for matching, mixed in zip(*results):
+        assert torch.equal(mixed, matching)
+    # A caller that runs the split kernel on such a pair fails to compile
+    # with the device function's message, which the kernel's error chains.
+    monkeypatch.setattr(DECODE, "_kda_split_verify", lambda *_: True)
+    with pytest.raises(Exception) as failure:
+        DECODE._launch_kda_verify_gfx950(**{**inputs, "qkv_ring": ring.bfloat16()})
+    assert "the ring must hold the projection's dtype" in str(failure.getrepr())
+
+
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 head verify")
 def test_retained_gfx950_head_verify_does_not_recompile():
     # Batch, page counts, request strides and every retained arena stride change.
@@ -994,7 +1400,7 @@ def test_retained_gfx950_head_verify_does_not_recompile():
 
 
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 verify plans")
-@pytest.mark.parametrize("width", [2, 4])
+@pytest.mark.parametrize("width", [2, 4, 8])
 def test_retained_gfx950_warmup_covers_every_request_count(width):
     """Under warmup one verify compiles the plan of every request count a
     mixed batch can verify at."""
@@ -1019,6 +1425,7 @@ def test_retained_gfx950_warmup_covers_every_request_count(width):
         (
             DECODE.gluon_kda_fused_paged_verify_nostore_vmajor_gfx950,
             DECODE.gluon_kda_retained_verify_head_gfx950,
+            DECODE.gluon_kda_retained_verify_split_gfx950,
         ),
         warm,
         run,
