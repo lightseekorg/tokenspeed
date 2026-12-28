@@ -481,6 +481,17 @@ It rechecks the reference count on reuse and clears the path on removal.
 A peer CLOSE releases the offer under the scheduler lock. The next scan
 can evict the subtree once no other owner holds its blocks.
 
+For Host L2 write-back placement on hybrid models (at least one State group),
+`BoundaryTree` maintains an incremental order of Host State checkpoints
+partitioned by victim bucket (demoted, Disk-clean, tail, aligned) and ordered
+by newest State access epoch, boundary tokens, and first State block location,
+alongside intrusive lists for checkpointless Host leaves, dead Host State
+entries, Device/Host shared checkpoints, and active superseded-tail epochs.
+`HostCache::planHostSegments` pulls only the lowest-ranked Host checkpoints it
+needs instead of scanning every Host State entry, and `acquireHostPlacement`
+lazily suspends pinned Host State boundaries out of their bucket until a
+one-shot unique-owner callback restores them without allocating.
+
 Set both parameters to enable proactive eviction or omit both to keep it
 disabled. For example,
 `--kv-cache-proactive-eviction-watermark 0.95` targets 5% free Device KV

@@ -353,6 +353,8 @@ directory and compares them with `test/ci_system/scheduler_perf_guard.py`:
   `PlanGdsEviction` on hybrid caches with partial Host mirroring), write-back
   LRU eviction of a fixed Hybrid suffix across deep prefix chains
   (`RunHybridChainEvictionStep` and inclusive `CacheCoordinator::Admit`),
+  full-pool Hybrid Host L2 write-back LRU segment planning
+  (`RunHybridHostSegmentsStep` and inclusive `HostCache::AcquireHostSegments`),
   compact `ForwardBatch` construction (`BuildForwardBatchStep`), fragmented `BlockPool`
   allocation and release (`RunBlockPoolAcquireStep` and
   `RunBlockPoolReleaseStep`), and sparse `GroupAllocator` steady-state appends
@@ -379,7 +381,9 @@ directory and compares them with `test/ci_system/scheduler_perf_guard.py`:
   and write-through) and hybrid GDS admission planning with partial Host
   mirroring must stay bounded across 4x more checkpoints. Write-back LRU
   eviction of a fixed Hybrid suffix must not scale per evicted page across a
-  10x deeper chain (15K to 150K tokens). `ForwardBatch`
+  10x deeper chain (15K to 150K tokens), and full-pool Hybrid Host L2
+  write-back LRU segment planning (`HostCache::AcquireHostSegments`) must stay
+  bounded across 8x more resident Host sessions (256 to 2,048 sessions). `ForwardBatch`
   construction and steady-state sparse `GroupAllocator` appends must not scale
   with 4x longer released prefixes, and fragmented `BlockPool` acquire/release
   must stay logarithmic across 4x more parents.

@@ -1,0 +1,393 @@
+// Copyright (c) 2026 LightSeek Foundation
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+// Measures Host L2 write-back segment planning (`HostCache::AcquireHostSegments`)
+// on a full Hybrid (Full KV + multi-State) Host pool under LRU. Keeps the number
+// of evicted segments per step fixed while scaling the number of resident Host
+// sessions so any O(N_Host_State) full-pool scan shows up immediately.
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <ctime>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
+
+#include "cache/coordinator/cache_coordinator.h"
+#include "cache/prefix/prefix_hasher.h"
+#include "cache_test_access.h"
+
+namespace tokenspeed {
+namespace {
+
+constexpr std::int32_t kPrefixGranularity = 64;
+constexpr std::int32_t kNumStateGroups = 3;
+constexpr std::int32_t kNumGroups = 1 + kNumStateGroups;
+constexpr std::int32_t kTailTokens = 32;
+
+enum class HostSegmentMode : std::uint8_t {
+    kLru,
+    kLruTailFirst,
+    kLruDemoted,
+    kLruDiskClean,
+};
+
+void Require(bool condition, const char* message) {
+    if (!condition) {
+        std::cerr << "hybrid_host_segments benchmark: " << message << '\n';
+        std::exit(EXIT_FAILURE);
+    }
+}
+
+std::int32_t ParseNonnegative(std::string_view value) {
+    std::int32_t result = 0;
+    const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), result);
+    Require(error == std::errc{} && end == value.data() + value.size() && result >= 0,
+            "expected a non-negative integer");
+    return result;
+}
+
+HostSegmentMode ParseMode(std::string_view mode) {
+    if (mode == "lru") return HostSegmentMode::kLru;
+    if (mode == "lru_tail_first") return HostSegmentMode::kLruTailFirst;
+    if (mode == "lru_demoted") return HostSegmentMode::kLruDemoted;
+    if (mode == "lru_disk_clean") return HostSegmentMode::kLruDiskClean;
+    Require(false, "mode must be lru, lru_tail_first, lru_demoted, or lru_disk_clean");
+    return HostSegmentMode::kLru;
+}
+
+std::int64_t ThreadCpuNs() {
+    timespec now{};
+    Require(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now) == 0, "thread CPU clock unavailable");
+    return static_cast<std::int64_t>(now.tv_sec) * 1000000000 + now.tv_nsec;
+}
+
+struct SessionKeys {
+    std::vector<CacheKey> kv_keys;
+    std::vector<CacheKey> state_keys;
+};
+
+}  // namespace
+
+namespace benchmark {
+
+[[gnu::noinline]] std::uint64_t RunHybridHostSegmentsStep(CacheCoordinator& coordinator,
+                                                          std::span<const std::uint32_t> group_ids,
+                                                          std::span<const std::int32_t> buckets,
+                                                          std::span<const HostCache::HostSegmentRows> segments,
+                                                          HostCache::HostAllocationBatch& batch_out) {
+    batch_out = coordinator.Host().AcquireHostSegments(group_ids, buckets, segments);
+    Require(batch_out.stats.allocated == group_ids.size(), "host segment placement must allocate every requested block");
+    std::uint64_t checksum = batch_out.stats.allocated;
+    for (const CacheBlockRef& block : batch_out.blocks) {
+        const CacheBlockLocation loc = block->Location();
+        checksum += static_cast<std::uint64_t>(loc.lcm_block_id) * 31U + static_cast<std::uint64_t>(loc.slot_index + 1);
+    }
+    return checksum;
+}
+
+}  // namespace benchmark
+
+namespace {
+
+void Run(HostSegmentMode mode, std::string_view mode_name, std::int32_t num_sessions, std::int32_t blocks_per_session,
+         std::int32_t segments_per_step, std::int32_t warmups, std::int32_t repeats) {
+    Require(num_sessions >= 4, "num_sessions must be at least 4");
+    Require(blocks_per_session >= 2, "blocks_per_session must be at least 2");
+    Require(segments_per_step >= 1 && segments_per_step < num_sessions,
+            "segments_per_step must lie in [1, num_sessions - 1]");
+    Require(warmups >= 0 && repeats >= 1, "warmups must be non-negative and repeats positive");
+
+    const std::int32_t full_packing = blocks_per_session;
+    const std::int32_t parents_per_session = 1 + kNumStateGroups;
+    const std::int64_t host_parents_64 = static_cast<std::int64_t>(num_sessions) * parents_per_session;
+    Require(host_parents_64 <= std::numeric_limits<std::int32_t>::max(), "host parents exceed int32");
+    const auto host_parents = static_cast<std::int32_t>(host_parents_64);
+    const std::int32_t device_parents = std::max<std::int32_t>(16, parents_per_session * 4);
+
+    const std::vector<CacheGroupSpec> specs{
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = full_packing, .block_granularity = kPrefixGranularity},
+        {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
+        {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
+        {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
+    };
+    const std::vector<std::int32_t> packing{full_packing, 1, 1, 1};
+    const bool use_disk = mode == HostSegmentMode::kLruDiskClean;
+
+    BlockPool device{device_parents, packing};
+    BlockPool host{host_parents, packing};
+    std::optional<BlockPool> disk;
+    if (use_disk) {
+        disk.emplace(host_parents, packing);
+    }
+    auto coordinator = MakeCoordinator(specs, kPrefixGranularity, device, /*enable_l3_storage=*/false, &host,
+                                       use_disk ? &*disk : nullptr, /*snapshot_pool=*/nullptr,
+                                       /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/true,
+                                       /*checkpoint_retention_requests=*/0);
+    if (mode == HostSegmentMode::kLruTailFirst) {
+        auto cfg = PrefixCacheEvictionConfig::Lru();
+        cfg.evict_host_tail_checkpoints_first = true;
+        coordinator.ConfigureEviction(std::move(cfg));
+    } else if (mode == HostSegmentMode::kLruDemoted) {
+        coordinator.SetCheckpointDemotion(true);
+    }
+
+    std::int64_t next_session_id = 1;
+    std::vector<std::int32_t> token_buf(static_cast<std::size_t>(blocks_per_session) * kPrefixGranularity);
+
+    // Publishes one fresh session on Device, copies every block onto Host
+    // (using pre-allocated Host blocks when provided), optionally mirrors onto
+    // Disk or demotes its State checkpoints, then evicts from Device.
+    const auto install_session = [&](bool as_tail, bool mirror_disk, bool demote_state,
+                                     std::span<CacheBlockRef> preallocated_kv,
+                                     std::span<CacheBlockRef> preallocated_state) {
+        const std::int64_t sid = next_session_id++;
+        const std::int32_t full_pages = as_tail ? blocks_per_session - 1 : blocks_per_session;
+        const std::int32_t total_tokens = full_pages * kPrefixGranularity + (as_tail ? kTailTokens : 0);
+        for (std::int32_t t = 0; t < total_tokens; ++t) {
+            token_buf[static_cast<std::size_t>(t)] = static_cast<std::int32_t>((sid * 1009 + t) & 0x7fffffff);
+        }
+        std::vector<std::string> hashes;
+        hashes.reserve(static_cast<std::size_t>(full_pages));
+        ContentHash prior;
+        for (std::int32_t p = 0; p < full_pages; ++p) {
+            const auto off = static_cast<std::size_t>(p) * static_cast<std::size_t>(kPrefixGranularity);
+            prior = HashPrefixPage(std::span{token_buf}.subspan(off, kPrefixGranularity), prior);
+            hashes.push_back(prior.ToString());
+        }
+        std::optional<TailPublication> tail;
+        if (as_tail) {
+            const auto off = static_cast<std::size_t>(full_pages) * static_cast<std::size_t>(kPrefixGranularity);
+            tail = TailPublication{
+                .tail_tokens = kTailTokens,
+                .hash = HashPrefixPage(std::span{token_buf}.subspan(off, kTailTokens), prior),
+            };
+        }
+
+        std::vector<BlockTable> tables(kNumGroups);
+        std::vector<GroupDemand> demands;
+        demands.reserve(kNumGroups);
+        demands.push_back(GroupDemand{.table = &tables[0], .extent = DenseGrowth{total_tokens}});
+        for (std::int32_t g = 1; g < kNumGroups; ++g) {
+            demands.push_back(GroupDemand{.table = &tables[static_cast<std::size_t>(g)],
+                                          .extent = StateStep{StateStep::Kind::kRotate}});
+        }
+        const auto admit = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{}, {},
+                                             std::nullopt, std::nullopt, {}, {});
+        Require(admit.has_value(), "setup Device admission must fit");
+        const std::uint64_t epoch = admit->access_epoch;
+        coordinator.CacheCompletedBlocks(
+            tables,
+            RequestProgress{
+                .completed_pages =
+                    CompletedPages{
+                        .tokens = std::span{token_buf}.first(static_cast<std::size_t>(total_tokens)),
+                        .prefix_hashes = hashes,
+                        .first_new_prefix_page = 0,
+                        .tail = tail,
+                        .publish_state = true,
+                        .boundary_kind = CacheBoundaryKind::kEndpoint,
+                    },
+                .num_computed_tokens = total_tokens,
+            },
+            epoch);
+        coordinator.Free(tables);
+
+        SessionKeys keys;
+        keys.kv_keys.reserve(static_cast<std::size_t>(blocks_per_session));
+        for (const std::string& h : hashes) {
+            keys.kv_keys.push_back(CacheKey{.group_id = 0, .content_hash = ContentHash{h}, .page_offset = 0});
+        }
+        if (tail) {
+            keys.kv_keys.push_back(CacheKey{.group_id = 0, .content_hash = tail->hash, .page_offset = 0});
+        }
+        const ContentHash ckpt_hash = tail ? tail->hash : ContentHash{hashes.back()};
+        keys.state_keys.reserve(kNumStateGroups);
+        for (std::uint32_t g = 1; g < static_cast<std::uint32_t>(kNumGroups); ++g) {
+            keys.state_keys.push_back(CacheKey{.group_id = g, .content_hash = ckpt_hash, .page_offset = 0});
+        }
+
+        const auto copy_to_host_and_disk = [&](const CacheKey& key, CacheBlockRef* provided_host_block) {
+            const auto dev_loc = CacheCoordinatorTestAccess::DeviceLocationOf(coordinator, key.group_id, key);
+            Require(dev_loc.has_value(), "published Device block must exist");
+            const auto meta = coordinator.GroupPrefixIndex(key.group_id).MetadataFor(device, *dev_loc);
+            Require(meta.has_value(), "published Device block must carry metadata");
+            CacheBlockRef hblock = provided_host_block != nullptr ? std::move(*provided_host_block)
+                                                                  : host.AcquireBlock(key.group_id);
+            Require(static_cast<bool>(hblock), "Host block acquisition must succeed");
+            coordinator.Host().CacheHostBlock(hblock, key, meta);
+            if (mirror_disk) {
+                CacheBlockRef dblock = disk->AcquireBlock(key.group_id);
+                Require(static_cast<bool>(dblock), "Disk block acquisition must succeed");
+                coordinator.Disk().CacheDiskBlock(dblock, key, *meta);
+            }
+        };
+
+        for (std::size_t i = 0; i < keys.kv_keys.size(); ++i) {
+            copy_to_host_and_disk(keys.kv_keys[i], preallocated_kv.empty() ? nullptr : &preallocated_kv[i]);
+        }
+        for (std::size_t i = 0; i < keys.state_keys.size(); ++i) {
+            copy_to_host_and_disk(keys.state_keys[i], preallocated_state.empty() ? nullptr : &preallocated_state[i]);
+        }
+
+        for (const CacheKey& key : keys.kv_keys) {
+            if (const auto loc = CacheCoordinatorTestAccess::DeviceLocationOf(coordinator, key.group_id, key)) {
+                (void)CacheCoordinatorTestAccess::EvictCachedBlock(coordinator, key.group_id, *loc);
+            }
+        }
+        for (const CacheKey& key : keys.state_keys) {
+            if (const auto loc = CacheCoordinatorTestAccess::DeviceLocationOf(coordinator, key.group_id, key)) {
+                (void)CacheCoordinatorTestAccess::EvictCachedBlock(coordinator, key.group_id, *loc);
+            }
+        }
+        (void)coordinator.TakeEvictedSegments();
+
+        if (demote_state) {
+            const std::int32_t demoted = coordinator.DemoteEntries(keys.state_keys);
+            Require(demoted == kNumStateGroups, "every Host State entry of demoted session must demote");
+        }
+    };
+
+    // Populate the full Host L2 pool.
+    for (std::int32_t s = 0; s < num_sessions; ++s) {
+        bool as_tail = (s % 2 == 1);
+        bool mirror_disk = false;
+        bool demote_state = false;
+        if (mode == HostSegmentMode::kLruTailFirst) {
+            // Put aligned sessions at older epochs and tail sessions at newer epochs
+            // so a tail-first scan without bucketing would walk every aligned session.
+            as_tail = (s >= (num_sessions * 3) / 4);
+        } else if (mode == HostSegmentMode::kLruDemoted) {
+            // Put demoted checkpoints at the newest end to stress demoted lookup.
+            demote_state = (s >= (num_sessions * 3) / 4);
+        } else if (mode == HostSegmentMode::kLruDiskClean) {
+            // Mirror the newest quarter on Disk so clean lookup must jump past older dirty sessions.
+            mirror_disk = (s >= (num_sessions * 3) / 4);
+        }
+        install_session(as_tail, mirror_disk, demote_state, {}, {});
+    }
+    Require(host.NumEmptyLcmBlocks() == 0, "Host pool must be completely full before benchmarking");
+    Require(host.NumFreeSlots(0) == 0, "Host KV group must have zero free slots before benchmarking");
+
+    // Build the fixed per-step segment request: `segments_per_step` segments,
+    // each requesting `blocks_per_session` Full KV blocks and `kNumStateGroups` State blocks.
+    const std::size_t rows_per_segment =
+        static_cast<std::size_t>(blocks_per_session) + static_cast<std::size_t>(kNumStateGroups);
+    std::vector<std::uint32_t> group_ids;
+    group_ids.reserve(rows_per_segment * static_cast<std::size_t>(segments_per_step));
+    std::vector<HostCache::HostSegmentRows> segments;
+    segments.reserve(static_cast<std::size_t>(segments_per_step));
+    for (std::int32_t seg = 0; seg < segments_per_step; ++seg) {
+        const std::size_t first = group_ids.size();
+        for (std::int32_t k = 0; k < blocks_per_session; ++k) {
+            group_ids.push_back(0);
+        }
+        for (std::uint32_t g = 1; g < static_cast<std::uint32_t>(kNumGroups); ++g) {
+            group_ids.push_back(g);
+        }
+        segments.push_back(HostCache::HostSegmentRows{.first_row = first, .past_end_row = group_ids.size()});
+    }
+    const std::vector<std::int32_t> buckets(group_ids.size(), 0);
+
+    const auto refill_from_batch = [&](HostCache::HostAllocationBatch& batch, std::int32_t step_index) {
+        for (std::int32_t seg = 0; seg < segments_per_step; ++seg) {
+            const std::size_t base = static_cast<std::size_t>(seg) * rows_per_segment;
+            auto kv_span = std::span{batch.blocks}.subspan(base, static_cast<std::size_t>(blocks_per_session));
+            auto state_span = std::span{batch.blocks}.subspan(
+                base + static_cast<std::size_t>(blocks_per_session), kNumStateGroups);
+            const bool as_tail =
+                mode == HostSegmentMode::kLruTailFirst ? true : ((step_index + seg) % 2 == 1);
+            const bool demote_state = mode == HostSegmentMode::kLruDemoted;
+            // Re-clean Disk if the Disk tier filled during repeated Disk-clean steps.
+            if (use_disk && disk->NumEmptyLcmBlocks() < parents_per_session) {
+                coordinator.Evictor().InvalidateDiskEntries();
+            }
+            const bool mirror_disk = use_disk && disk->NumEmptyLcmBlocks() >= parents_per_session;
+            install_session(as_tail, mirror_disk, demote_state, kv_span, state_span);
+        }
+        batch.blocks.clear();
+        Require(host.NumEmptyLcmBlocks() == 0, "Host pool must stay full across samples");
+    };
+
+    HostCache::HostAllocationBatch batch;
+    for (std::int32_t i = 0; i < warmups; ++i) {
+        (void)benchmark::RunHybridHostSegmentsStep(coordinator, group_ids, buckets, segments, batch);
+        refill_from_batch(batch, i);
+    }
+
+    std::vector<double> wall_us;
+    std::vector<double> cpu_us;
+    wall_us.reserve(static_cast<std::size_t>(repeats));
+    cpu_us.reserve(static_cast<std::size_t>(repeats));
+    std::uint64_t checksum = 0;
+    for (std::int32_t i = 0; i < repeats; ++i) {
+        const auto wall_start = std::chrono::steady_clock::now();
+        const auto cpu_start = ThreadCpuNs();
+        checksum += benchmark::RunHybridHostSegmentsStep(coordinator, group_ids, buckets, segments, batch);
+        const auto cpu_end = ThreadCpuNs();
+        const auto wall_end = std::chrono::steady_clock::now();
+        wall_us.push_back(std::chrono::duration<double, std::micro>(wall_end - wall_start).count());
+        cpu_us.push_back(static_cast<double>(cpu_end - cpu_start) / 1000.0);
+        refill_from_batch(batch, warmups + i);
+    }
+
+    std::ranges::sort(wall_us);
+    std::ranges::sort(cpu_us);
+    const auto quantile = [](const std::vector<double>& values, std::size_t percent) {
+        return values[(values.size() - 1) * percent / 100];
+    };
+    std::cout << std::setprecision(6) << "{\"benchmark\":\"hybrid_host_segments\",\"mode\":\"" << mode_name
+              << "\",\"num_sessions\":" << num_sessions << ",\"host_parents\":" << host_parents
+              << ",\"host_state_entries\":" << static_cast<std::int64_t>(num_sessions) * kNumStateGroups
+              << ",\"blocks_per_session\":" << blocks_per_session << ",\"segments_per_step\":" << segments_per_step
+              << ",\"warmups\":" << warmups << ",\"repeats\":" << repeats
+              << ",\"wall_p50_us\":" << quantile(wall_us, 50) << ",\"wall_p95_us\":" << quantile(wall_us, 95)
+              << ",\"cpu_p50_us\":" << quantile(cpu_us, 50) << ",\"cpu_p95_us\":" << quantile(cpu_us, 95)
+              << ",\"checksum\":" << checksum << "}\n"
+              << std::flush;
+}
+
+}  // namespace
+}  // namespace tokenspeed
+
+int main(int argc, char** argv) {
+    if (argc != 7) {
+        std::cerr << "usage: hybrid_host_segments_benchmark "
+                     "lru|lru_tail_first|lru_demoted|lru_disk_clean "
+                     "NUM_SESSIONS BLOCKS_PER_SESSION SEGMENTS_PER_STEP WARMUPS REPEATS\n";
+        return 2;
+    }
+    const std::string_view mode_name = argv[1];
+    tokenspeed::Run(tokenspeed::ParseMode(mode_name), mode_name, tokenspeed::ParseNonnegative(argv[2]),
+                    tokenspeed::ParseNonnegative(argv[3]), tokenspeed::ParseNonnegative(argv[4]),
+                    tokenspeed::ParseNonnegative(argv[5]), tokenspeed::ParseNonnegative(argv[6]));
+    return 0;
+}

@@ -235,6 +235,124 @@ struct CacheCoordinatorTestAccess {
         if (tracked_checkpoints != checkpoints.Size()) {
             mismatches.push_back("the checkpoint tree tracks a checkpoint without a boundary node");
         }
+        // Verify checkpointless Host leaves and Host State ranking structures
+        // against a brute-force walk of the tree and Host State indexes.
+        {
+            std::unordered_set<const BoundaryTree::Node*> exp_ckptless_leaves;
+            std::unordered_set<const BoundaryTree::Node*> exp_dead_host_states;
+            std::unordered_set<const BoundaryTree::Node*> exp_host_dev_ckpts;
+            std::unordered_map<std::uint64_t, std::unordered_set<const BoundaryTree::Node*>> exp_host_tails_by_epoch;
+            std::unordered_map<std::uint64_t, std::unordered_set<const BoundaryTree::Node*>> exp_dev_ckpts_by_epoch;
+            std::vector<const BoundaryTree::Node*> walk;
+            for (const BoundaryTree::Node* root = tree.FirstRoot(); root != nullptr; root = root->next_sibling) {
+                walk.push_back(root);
+            }
+            while (!walk.empty()) {
+                const BoundaryTree::Node* node = walk.back();
+                walk.pop_back();
+                if (node->OnHost() && node->children_on_host == 0 &&
+                    node->checkpoint_boundaries_in_subtree[BoundaryTree::kHost] == 0) {
+                    exp_ckptless_leaves.insert(node);
+                } else if (node->prev_checkpointless_host_leaf != nullptr ||
+                           node->next_checkpointless_host_leaf != nullptr) {
+                    mismatches.push_back("stale checkpointless_host_leaf pointer on " + node->hash.ToString());
+                }
+                if (tree.RanksHostStateSegments()) {
+                    const std::int32_t expected_host_states =
+                        expected.contains(node->hash) ? expected.at(node->hash).state[BoundaryTree::kHost] : 0;
+                    if (static_cast<std::int32_t>(node->HostStateMembers().size()) != expected_host_states) {
+                        mismatches.push_back("HostStateMembers count mismatch on " + node->hash.ToString());
+                    }
+                    if (expected_host_states > 0) {
+                        if ((node->tail_tokens > 0 && !tree.Tails().Contains(node->hash)) ||
+                            expected_host_states < coordinator.store_.NumStateGroups()) {
+                            exp_dead_host_states.insert(node);
+                        }
+                        if (node->StateEntries(BoundaryTree::kDevice) > 0) {
+                            exp_host_dev_ckpts.insert(node);
+                        }
+                        if (node->tail_tokens > 0 && node->LatestStateAccessEpoch() > 0) {
+                            exp_host_tails_by_epoch[node->LatestStateAccessEpoch()].insert(node);
+                        }
+                    }
+                    if (node->StateEntries(BoundaryTree::kDevice) > 0 && node->LatestStateAccessEpoch() > 0) {
+                        exp_dev_ckpts_by_epoch[node->LatestStateAccessEpoch()].insert(node);
+                    }
+                }
+                for (const BoundaryTree::Node* child = node->first_child; child != nullptr;
+                     child = child->next_sibling) {
+                    walk.push_back(child);
+                }
+            }
+            std::unordered_set<const BoundaryTree::Node*> actual_ckptless;
+            const BoundaryTree::Node* prev = nullptr;
+            for (const BoundaryTree::Node* cur = tree.FirstCheckpointlessHostLeaf(); cur != nullptr;
+                 cur = cur->next_checkpointless_host_leaf) {
+                if (cur->prev_checkpointless_host_leaf != prev) {
+                    mismatches.push_back("broken prev_checkpointless_host_leaf on " + cur->hash.ToString());
+                    break;
+                }
+                if (!actual_ckptless.insert(cur).second || actual_ckptless.size() > tree.Size()) {
+                    mismatches.push_back("cycle in checkpointless_host_leaf list");
+                    break;
+                }
+                prev = cur;
+            }
+            if (actual_ckptless != exp_ckptless_leaves) {
+                mismatches.push_back("checkpointless_host_leaf list disagrees with brute-force set");
+            }
+            if (tree.RanksHostStateSegments()) {
+                std::unordered_set<const BoundaryTree::Node*> actual_dead;
+                for (const BoundaryTree::Node* cur = tree.FirstDeadHostState(); cur != nullptr;
+                     cur = cur->NextDeadHostState()) {
+                    if (!actual_dead.insert(cur).second || actual_dead.size() > tree.Size()) {
+                        mismatches.push_back("cycle in dead_host_state list");
+                        break;
+                    }
+                }
+                if (actual_dead != exp_dead_host_states) {
+                    mismatches.push_back("dead_host_state list disagrees with brute-force set");
+                }
+                std::unordered_set<const BoundaryTree::Node*> actual_hd;
+                for (const BoundaryTree::Node* cur = tree.FirstHostDeviceCheckpoint(); cur != nullptr;
+                     cur = cur->NextHostDeviceCheckpoint()) {
+                    if (!actual_hd.insert(cur).second || actual_hd.size() > tree.Size()) {
+                        mismatches.push_back("cycle in host_device_ckpt list");
+                        break;
+                    }
+                }
+                if (actual_hd != exp_host_dev_ckpts) {
+                    mismatches.push_back("host_device_ckpt list disagrees with brute-force set");
+                }
+                std::unordered_set<std::uint64_t> exp_active_epochs;
+                for (const auto& [ep, tails] : exp_host_tails_by_epoch) {
+                    std::unordered_set<const BoundaryTree::Node*> actual_tails;
+                    for (const BoundaryTree::Node* cur = tree.FirstHostTailAtStateEpoch(ep); cur != nullptr;
+                         cur = cur->NextHostTailInEpoch()) {
+                        actual_tails.insert(cur);
+                    }
+                    if (actual_tails != tails) {
+                        mismatches.push_back("host_tails_by_epoch mismatch at epoch " + std::to_string(ep));
+                    }
+                    if (exp_dev_ckpts_by_epoch.contains(ep)) {
+                        exp_active_epochs.insert(ep);
+                    }
+                }
+                if (tree.ActiveSupersededTailEpochs() != exp_active_epochs) {
+                    mismatches.push_back("active_superseded_epochs disagrees with brute-force set");
+                }
+                if (!exp_host_tails_by_epoch.empty()) {
+                    for (const auto& [ep, devs] : exp_dev_ckpts_by_epoch) {
+                        const auto actual_span = tree.DeviceCheckpointsAtStateEpoch(ep);
+                        std::unordered_set<const BoundaryTree::Node*> actual_devs(actual_span.begin(),
+                                                                                  actual_span.end());
+                        if (actual_devs.size() != actual_span.size() || actual_devs != devs) {
+                            mismatches.push_back("device_ckpts_by_epoch mismatch at epoch " + std::to_string(ep));
+                        }
+                    }
+                }
+            }
+        }
         if (!tree.GdsEnabled()) {
             if (tree.FirstDiskOrphan() != nullptr) {
                 mismatches.push_back("non-null FirstDiskOrphan while GDS is disabled");
