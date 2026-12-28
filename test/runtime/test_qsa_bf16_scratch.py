@@ -42,6 +42,7 @@ from tokenspeed_kernel.registry import KernelRegistry
 from torch.utils._python_dispatch import TorchDispatchMode
 
 import tokenspeed.runtime.layers.attention.backends.paged.qsa as qsa_leaf
+from tokenspeed.runtime.cache.l3.factory import _kv_producer_options
 from tokenspeed.runtime.configs.model_config import AttentionArch
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.attention import registry as attention_registry
@@ -412,19 +413,41 @@ def test_auto_prefill_leaves_other_calls_unreserved(monkeypatch, options):
     assert _recipe(enabled=None, **options).qsa_bf16_scratch_plan is None
 
 
-@pytest.mark.parametrize("enabled", [None, True, False])
-def test_disaggregated_prefill_requires_explicit_opt_in(monkeypatch, enabled):
-    sm107 = replace(
-        current_platform(), vendor="nvidia", arch_version=ArchVersion(10, 7)
+@pytest.mark.parametrize(
+    "role,enabled,expected",
+    [
+        ("null", None, True),
+        ("null", False, False),
+        ("prefill", None, False),
+        ("decode", None, False),
+        ("prefill", True, True),
+        ("decode", True, True),
+    ],
+)
+def test_qsa_prefill_policy_in_kv_identity(monkeypatch, role, enabled, expected):
+    # A decode holder can run on different hardware from the prefill producer.
+    arch = ArchVersion(10, 0) if role == "decode" else ArchVersion(10, 7)
+    platform = replace(current_platform(), vendor="nvidia", arch_version=arch)
+    monkeypatch.setattr(qsa_ops, "current_platform", lambda: platform)
+    args = ServerArgs(
+        model="unused",
+        device="cpu",
+        disaggregation_mode=role,
+        enable_qsa_prefill_bf16_scratch=enabled,
     )
-    monkeypatch.setattr(qsa_ops, "current_platform", lambda: sm107)
-    prefill = _recipe(enabled=enabled, role="prefill")
-    assert (prefill.qsa_bf16_scratch_plan is not None) is (enabled is True)
+    plan = _recipe(enabled=enabled, role=role).qsa_bf16_scratch_plan
+    assert (plan is not None) is (expected and role != "decode")
 
-    sm100 = replace(sm107, arch_version=ArchVersion(10, 0))
-    monkeypatch.setattr(qsa_ops, "current_platform", lambda: sm100)
-    decode = _recipe(enabled=enabled, role="decode")
-    assert decode.qsa_bf16_scratch_plan is None
+    resolved = attention_registry._resolve_qsa_prefill_policy(
+        args.enable_qsa_prefill_bf16_scratch, plan
+    )
+    assert resolved is expected
+    args.enable_qsa_prefill_bf16_scratch = resolved
+    options = _kv_producer_options(args, draft_dtype="", plugin_runtime_config=False)
+    if expected:
+        assert options["enable_qsa_prefill_bf16_scratch"] is True
+    else:
+        assert "enable_qsa_prefill_bf16_scratch" not in options
 
 
 def test_auto_prefill_preserves_sparse_kernel_override(monkeypatch):
