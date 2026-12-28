@@ -182,10 +182,23 @@ def _law_inputs(route: str, rows: int, vocab: int, device: str = "cpu"):
     return tuple(t.to(device) for t in (logits, temperature, top_k, top_p))
 
 
-def _assert_passes_build_the_single_pass_law(route, rows, vocab, device):
+def _assert_passes_build_the_law(route, rows, vocab, device, ref_rows):
+    """block_target_probs, into a new tensor and into a caller's buffer, equals
+    ``_target_probs_pass`` run over consecutive ``ref_rows``-row slices."""
     logits, temperature, top_k, top_p = _law_inputs(route, rows, vocab, device)
     kwargs = dict(sample_route=ROUTES[route], top_k_pad=32)
-    want = tb._target_probs_pass(logits, temperature, top_k, top_p, **kwargs)
+    want = torch.cat(
+        [
+            tb._target_probs_pass(
+                logits[start : start + ref_rows],
+                temperature[start : start + ref_rows],
+                top_k[start : start + ref_rows],
+                top_p[start : start + ref_rows],
+                **kwargs,
+            )
+            for start in range(0, rows, ref_rows)
+        ]
+    )
     got = tb.block_target_probs(logits, temperature, top_k, top_p, **kwargs)
     assert torch.equal(got, want)
     # Into a caller's buffer: written in place, the rows past it untouched.
@@ -204,7 +217,7 @@ def test_row_passes_build_the_single_pass_law(monkeypatch, route, rows):
     # Rows are independent: under one pass, exactly one, and three passes
     # whose last one is short build the law one pass over all rows builds.
     monkeypatch.setattr(tb, "_TARGET_PROBS_CHUNK_ROWS", 5)
-    _assert_passes_build_the_single_pass_law(route, rows, VOCAB, "cpu")
+    _assert_passes_build_the_law(route, rows, VOCAB, "cpu", ref_rows=rows)
 
 
 @pytest.mark.parametrize(
@@ -232,9 +245,22 @@ def test_out_must_be_a_contiguous_fp32_buffer_of_the_logits_shape(out):
 
 
 @requires_gpu
-@pytest.mark.parametrize("route", ["no_filter", "top_k_top_p", "generic"])
+@pytest.mark.parametrize("route", ["no_filter", "top_k_top_p"])
 def test_device_row_passes_build_the_single_pass_law(route):
-    _assert_passes_build_the_single_pass_law(route, 600, 32768, "cuda")
+    _assert_passes_build_the_law(route, 600, 32768, "cuda", ref_rows=600)
+
+
+@requires_gpu
+def test_device_whole_row_passes_build_each_pass_law():
+    # On the GPU, torch.cumsum picks its thread layout from the row count, so
+    # the generic route's whole-row top-p cut can move at fp32 rounding between
+    # one 600-row pass and 256-row passes, as it does between batch sizes. Each
+    # pass's rows, written in place, are still that pass's law bit for bit.
+    rows = 600
+    assert rows > 2 * tb._TARGET_PROBS_CHUNK_ROWS
+    _assert_passes_build_the_law(
+        "generic", rows, 32768, "cuda", ref_rows=tb._TARGET_PROBS_CHUNK_ROWS
+    )
 
 
 @requires_gpu
