@@ -2464,7 +2464,9 @@ all ranks try the next key under the same check ID and deadline.
 The probe reserves its key until every member retires it. A client
 abort for the same key cannot cancel the probe. If the abort arrives
 before the business request, it waits under the usual expiry policy.
-Registration or refusal consumes all matching aborts, including duplicates.
+While the probe owns the key, repeated early aborts for it coalesce into
+one pending cancellation. Ordinary registration or refusal consumes one
+matching abort and leaves other pending cancellations in order.
 After refusing a colliding request, the probe ignores late cancellations
 for that key until retirement. Clients should use a fresh ID for each
 submission, including retries.

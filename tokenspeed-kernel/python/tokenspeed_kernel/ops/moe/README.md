@@ -718,11 +718,12 @@ partial results before the nonlinear activation and conversion. Only FP8 values
 and scales are materialized. The first BF16 input conversion still uses the
 shared quantizer rather than an upstream model operation.
 
-### Unquantized CUTLASS MoE workspace
+### CUTLASS MoE idle ranks and unquantized workspace
 
-For zero input rows, the FP16/BF16 adapter returns the empty input before
-requesting workspace or launching CUTLASS. Idle ranks still participate in
-the surrounding collectives.
+For zero local input rows, the unquantized, FP8 and MXFP4 adapters return
+the empty input. NVFP4 returns empty BF16 output even for FP16 input.
+This avoids passing a null activation pointer to CUTLASS. Idle ranks still
+participate in the surrounding collectives.
 
 `flashinfer_cutlass_unquant_moe_apply` hands `cutlass_fused_moe` one
 persistent scratch buffer per device (`cutlass_unquant_moe_workspace`),

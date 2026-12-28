@@ -220,7 +220,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         // An early abort belongs to the next client Add. A refused Add
         // already owns its terminal reply and cannot cancel a later reuse.
         if !p.refused_client_add {
-            self.outputs.defer_client_abort(rid);
+            self.outputs.defer_reserved_abort(rid);
         }
         true
     }

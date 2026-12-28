@@ -1486,11 +1486,17 @@ impl OutputProcessor {
             state.abort(message, notify_client, None);
             return;
         }
-        self.defer_client_abort(rid);
+        self.queue_client_abort(rid);
     }
 
-    /// Remember an early Abort without touching any registered state for this key.
-    pub(crate) fn defer_client_abort(&mut self, rid: &str) {
+    /// A probe reserves only keys without pending aborts. Keep the latest
+    /// cancellation for the colliding Add without touching the probe itself.
+    pub(crate) fn defer_reserved_abort(&mut self, rid: &str) {
+        self.take_pending_abort(rid);
+        self.queue_client_abort(rid);
+    }
+
+    fn queue_client_abort(&mut self, rid: &str) {
         self.sweep_pending_aborts();
         self.pending_aborts
             .push_back((rid.to_owned(), Instant::now()));
@@ -1500,12 +1506,12 @@ impl OutputProcessor {
         self.pending_aborts.iter().any(|(id, _)| id == rid)
     }
 
-    /// Repeated cancellations before one Add all belong to that submission.
-    /// Consume them together on registration or refusal, leaving other IDs in order.
     fn take_pending_abort(&mut self, rid: &str) -> bool {
-        let before = self.pending_aborts.len();
-        self.pending_aborts.retain(|(id, _)| id != rid);
-        self.pending_aborts.len() != before
+        let Some(index) = self.pending_aborts.iter().position(|(id, _)| id == rid) else {
+            return false;
+        };
+        self.pending_aborts.remove(index);
+        true
     }
 
     /// Drop aborts that waited too long for their request.
@@ -5591,7 +5597,37 @@ mod tests {
         p.mark_abort("early", false);
         register(&mut p, "early", 2, 10, &[]);
         assert!(p.state("early").unwrap().to_abort);
+        assert!(p.has_pending_abort("early"));
+        assert!(p.has_pending_abort("other"));
+        p.reap_unscheduled("early");
+        register(&mut p, "early", 2, 10, &[]);
+        assert!(p.state("early").unwrap().to_abort);
         assert!(!p.has_pending_abort("early"));
+        assert!(p.has_pending_abort("other"));
+    }
+
+    #[test]
+    fn a_refusal_consumes_only_one_early_client_abort() {
+        let mut p = processor(None);
+        p.mark_abort("early", false);
+        p.mark_abort("early", false);
+        let mut state = RequestState::new(vec![1], 1, BTreeSet::new(), true, None, false);
+        state.abort("invalid request", true, Some(400));
+        p.publish_finished_at_admission("early", state);
+        register(&mut p, "early", 2, 10, &[]);
+        assert!(p.state("early").unwrap().to_abort);
+        assert!(!p.has_pending_abort("early"));
+    }
+
+    #[test]
+    fn duplicate_aborts_for_a_reserved_key_cancel_only_the_next_add() {
+        let mut p = processor(None);
+        p.defer_reserved_abort("reserved");
+        p.mark_abort("other", false);
+        p.defer_reserved_abort("reserved");
+        register(&mut p, "reserved", 2, 10, &[]);
+        assert!(p.state("reserved").unwrap().to_abort);
+        assert!(!p.has_pending_abort("reserved"));
         assert!(p.has_pending_abort("other"));
     }
 
