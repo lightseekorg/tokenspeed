@@ -41,6 +41,7 @@ from tokenspeed_kernel.platform import PlatformInfo
 from tokenspeed_kernel.registry import KernelRegistry, KernelSpec, load_builtin_kernels
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+from tokenspeed_kernel.traits import FLASHINFER_TIE_ORDER_FEATURE
 
 __all__ = [
     "prepare_dsa_decode",
@@ -48,6 +49,7 @@ __all__ = [
     "prepare_dsa_decode_projected_value",
     "prepare_dsa_decode_topk",
     "prepare_dsa_index_candidates",
+    "prepare_dsa_prefill_topk",
     "prepare_dsa_prefill",
     "prepare_dsa_select_owned_candidates",
     "prepare_kpool_decode_append",
@@ -69,7 +71,7 @@ _KPOOL_MODEL_PROFILES = frozenset({"glm53_flash_tp4"})
 # Full GLM-5.3 runs the same sparse attention cores over single-token
 # selections (``pool_size`` 1) with a 64-dim RoPE tail, but no KPool kernels.
 _SPARSE_ATTENTION_MODEL_PROFILES = _KPOOL_MODEL_PROFILES | frozenset(
-    {"glm53_tp4", "glm53_tp8"}
+    {"glm53_tp4", "glm53_tp8", "glm54_tp8"}
 )
 _POOL_PERMUTATION_STRIDE = 1_000_003
 _TOKEN_PERMUTATION_STRIDE = 7_919
@@ -1065,6 +1067,7 @@ def _prepare_dsa_attention(
     *,
     prefill: bool,
 ) -> PreparedBenchmark:
+    kvp_size = 1
     if prefill:
         config = _resolve_config(request, _SPARSE_ATTENTION_MODEL_PROFILES)
         batch = request.parameters["batch"]
@@ -1093,7 +1096,21 @@ def _prepare_dsa_attention(
         config = _resolve_config(request, _SPARSE_ATTENTION_MODEL_PROFILES)
         batch = request.parameters["batch"]
         q_len_per_req = request.parameters["q_len_per_req"]
-        sequence_length = request.parameters["sequence_length"]
+        # Under KV parallelism a rank holds its share of the history, and
+        # attends its share of the selected keys for every rank's heads.
+        kvp_size = request.parameters.get("kvp_size", 1)
+        if type(kvp_size) is not int or kvp_size < 1:
+            raise BenchmarkCaseError(
+                BenchmarkStatus.INVALID_CASE,
+                "DSA decode kvp_size must be a positive integer",
+            )
+        sequence_length = request.parameters["sequence_length"] // kvp_size
+        if sequence_length < q_len_per_req:
+            raise BenchmarkCaseError(
+                BenchmarkStatus.INVALID_CASE,
+                "DSA decode sequence_length must give every rank at least "
+                "q_len_per_req tokens",
+            )
         # Decode cases do not take a selection parameter: their rows keep
         # the strided selections.
         selection = "strided"
@@ -1122,8 +1139,9 @@ def _prepare_dsa_attention(
         "has_sparse_kv_cache": False,
         "topk_layout": "global_slots",
         "logit_cap": False,
-        "return_lse": False,
+        "return_lse": kvp_size > 1,
     }
+    heads = config.local_attention_heads * kvp_size
     load_builtin_kernels()
     spec = _select_registration(
         request,
@@ -1136,7 +1154,7 @@ def _prepare_dsa_attention(
     tokens = batch * query_tokens_per_sequence
     # Production casts the query to the cache dtype for FP8 DSA configurations.
     q = _randn(
-        (tokens, config.local_attention_heads, config.qk_head_dim),
+        (tokens, heads, config.qk_head_dim),
         generator=generator,
         dtype=config.dtype,
     ).to(config.kv_cache_dtype)
@@ -1149,13 +1167,18 @@ def _prepare_dsa_attention(
         config=config,
         generator=generator,
     )
+    topk_slots, topk_lens = selected.slots, selected.lens
+    if kvp_size > 1:
+        topk_lens = topk_lens.div(kvp_size, rounding_mode="floor")
+        columns = torch.arange(topk_slots.shape[1], device="cuda")
+        topk_slots = topk_slots.masked_fill(columns >= topk_lens.unsqueeze(1), -1)
     kv_cache = _randn(
         (selected.kv_pool_slots, 1, config.qk_head_dim),
         generator=generator,
         dtype=config.dtype,
     ).to(config.kv_cache_dtype)
     out = torch.empty(
-        (tokens, config.local_attention_heads, config.kv_lora_rank),
+        (tokens, heads, config.kv_lora_rank),
         dtype=config.dtype,
         device="cuda",
     )
@@ -1166,8 +1189,8 @@ def _prepare_dsa_attention(
         "q": q,
         "kv_cache": kv_cache,
         "sparse_kv_cache": None,
-        "topk_slots": selected.slots,
-        "topk_lens": selected.lens,
+        "topk_slots": topk_slots,
+        "topk_lens": topk_lens,
         "max_seqlen_k": sequence_length if prefill else config.max_context,
         "qk_nope_head_dim": config.qk_nope_head_dim,
         "kv_lora_rank": config.kv_lora_rank,
@@ -1194,6 +1217,7 @@ def _prepare_dsa_attention(
             return dsa_ops.dsa_decode(
                 **common_kwargs,
                 q_len_per_req=q_len_per_req,
+                return_lse=kvp_size > 1,
             )
 
     parameters = {
@@ -1209,6 +1233,7 @@ def _prepare_dsa_attention(
         parameters["prefix_tokens"] = prefix_tokens
     else:
         parameters["q_len_per_req"] = q_len_per_req
+        parameters["kvp_size"] = kvp_size
         parameters["max_seqlen_k"] = config.max_context
     return PreparedBenchmark(
         registration=spec,
@@ -1237,7 +1262,7 @@ def prepare_dsa_decode(
 
 
 # ===-----------------------------------------------------------------------===#
-# Indexer DSA (Kimi-K3.1, GLM-5.3)
+# Indexer DSA (Kimi-K3.1, GLM-5.3, GLM-5.4)
 # ===-----------------------------------------------------------------------===#
 #
 # Kimi-K3.1's and GLM-5.3's lightning indexers score every history token (no
@@ -1245,16 +1270,19 @@ def prepare_dsa_decode(
 # mxfp4 Index-K plane and scores it with mxfp4 queries; GLM-5.3 stores FP8
 # keys with one FP32 scale per row (``fp8_scaled``) and scores them with BF16
 # queries. Decode without KV parallelism scores the whole history
-# (``dsa_decode_topk``); Kimi-K3.1 attends it through the projected-value
-# core. Under KV parallelism each rank scores its owned pages
+# (``dsa_decode_topk``), and prefill does too (``dsa_prefill_topk``). GLM-5.4
+# has GLM-5.3's plane and queries, but FP32 head weights and FlashInfer's tie
+# order, which other scorers serve. Kimi-K3.1 attends the history through the
+# projected-value core. Under KV parallelism each rank scores its owned pages
 # (``dsa_index_candidates``), selects its share of the group's top-k from
 # every rank's gathered scores (``dsa_select_owned_candidates``), and attends
 # that share for every rank's heads (``dsa_decode_dcp_records``). The cases
 # time one rank (rank 0).
 
-_INDEXER_MODEL_PROFILES = frozenset({"glm53_tp4", "kimi_k31_tp8"})
+_INDEXER_MODEL_PROFILES = frozenset({"glm53_tp4", "glm54_tp8", "kimi_k31_tp8"})
 _INDEXER_DTYPES = {"bfloat16": torch.bfloat16}
-_INDEXER_KV_CACHE_DTYPES = {"float8_e4m3fn": torch.float8_e4m3fn}
+_INDEXER_WEIGHTS_DTYPES = {"bfloat16": torch.bfloat16, "float32": torch.float32}
+_INDEXER_KV_CACHE_DTYPES = _IMPLEMENTED_KV_CACHE_DTYPES
 _INDEXER_INDEX_K_FORMATS = frozenset({"fp8_scaled", "mxfp4"})
 _MXFP4_GROUP_SIZE = 32
 # UE8M0 exponents [low, high) of the generated key scales (2^-3 to 2^0), so
@@ -1282,10 +1310,18 @@ class _IndexerConfig:
     kv_page_size: int
     topk_tokens: int
     max_context: int
+    index_weights_dtype: torch.dtype
+    flashinfer_tie_order: bool
 
     @property
     def qk_head_dim(self) -> int:
         return self.kv_lora_rank + self.qk_rope_head_dim
+
+    @property
+    def topk_features(self) -> frozenset[str]:
+        """The features the model requires of its top-k scorers."""
+        required = {FLASHINFER_TIE_ORDER_FEATURE} if self.flashinfer_tie_order else ()
+        return frozenset(required)
 
     @property
     def index_row_bytes(self) -> int:
@@ -1345,6 +1381,12 @@ def _resolve_indexer_config(request: BenchmarkRequest) -> _IndexerConfig:
         kv_page_size=parameters["kv_page_size"],
         topk_tokens=parameters["topk_tokens"],
         max_context=parameters["max_context"],
+        index_weights_dtype=_parse_dtype(
+            "index_weights_dtype",
+            parameters.get("index_weights_dtype", "bfloat16"),
+            _INDEXER_WEIGHTS_DTYPES,
+        ),
+        flashinfer_tie_order=parameters.get("flashinfer_tie_order", False),
     )
     if config.index_k_format == "mxfp4" and config.index_head_dim % _MXFP4_GROUP_SIZE:
         raise BenchmarkCaseError(
@@ -1370,6 +1412,8 @@ def _indexer_common_parameters(config: _IndexerConfig) -> dict[str, object]:
         "kv_page_size": config.kv_page_size,
         "topk_tokens": config.topk_tokens,
         "max_context": config.max_context,
+        "index_weights_dtype": str(config.index_weights_dtype).removeprefix("torch."),
+        "flashinfer_tie_order": config.flashinfer_tie_order,
     }
 
 
@@ -1416,7 +1460,7 @@ def _kvp_size(request: BenchmarkRequest) -> int:
     return kvp_size
 
 
-def _verify_rows(
+def verify_rows(
     batch: int,
     q_len_per_req: int,
     sequence_length: int,
@@ -1464,7 +1508,7 @@ def _owned_page_table(
     return torch.where(owned, before // kvp_size + 1, -1).to(torch.int32).contiguous()
 
 
-def _spread_slots(
+def spread_slots(
     causal_lens: torch.Tensor,
     requests: torch.Tensor,
     *,
@@ -1559,10 +1603,10 @@ def _index_queries(
     rows: int, *, config: _IndexerConfig, generator: torch.Generator
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
     """The index queries as the scorers take them, their scales, and the
-    per-head score weights as a strided view of the indexer's ``[wk;
-    weights_proj]`` projection rows. An mxfp4 plane takes mxfp4 query codes
-    and scale words; an fp8_scaled plane takes BF16 queries without scales,
-    as GLM-5.3 hands them over."""
+    per-head score weights: a strided view of the indexer's ``[wk;
+    weights_proj]`` projection rows, or dense rows where they are FP32. An
+    mxfp4 plane takes mxfp4 query codes and scale words; an fp8_scaled plane
+    takes BF16 queries without scales, as GLM-5.3 hands them over."""
     from tokenspeed_kernel.ops.attention import dsa as dsa_ops
 
     q = _randn(
@@ -1573,6 +1617,11 @@ def _index_queries(
     q_scales = None
     if config.index_k_format == "mxfp4":
         q, q_scales = dsa_ops.dsa_quantize_index_query_mxfp4(q)
+    if config.index_weights_dtype == torch.float32:
+        weights = _randn(
+            (rows, config.index_heads), generator=generator, dtype=torch.float32
+        )
+        return q, q_scales, weights
     key_weights = _randn(
         (rows, config.index_head_dim + config.index_heads),
         generator=generator,
@@ -1587,6 +1636,7 @@ def _select_indexer_registration(
     mode: str,
     signature: object,
     traits: dict[str, object],
+    features: frozenset[str] = frozenset(),
 ) -> KernelSpec:
     try:
         selected = select_kernel(
@@ -1595,6 +1645,7 @@ def _select_indexer_registration(
             signature,
             platform=platform,
             traits=traits,
+            features=features or None,
             solution=request.solution,
         )
     except NoKernelFoundError as error:
@@ -1621,7 +1672,7 @@ def _index_scorer_selection(
         else dense_tensor_format(config.dtype)
     )
     signature = format_signature(
-        q=query_format, weights=dense_tensor_format(config.dtype)
+        q=query_format, weights=dense_tensor_format(config.index_weights_dtype)
     )
     return signature, {
         "logits_dtype": torch.float32,
@@ -1647,7 +1698,7 @@ def _owned_candidates(
     per forward for every indexer layer."""
     from tokenspeed_kernel.ops.attention import dsa as dsa_ops
 
-    requests, causal_lens = _verify_rows(
+    requests, causal_lens = verify_rows(
         batch, q_len_per_req, sequence_length, device="cuda"
     )
     local_table = _owned_page_table(
@@ -1838,6 +1889,7 @@ def prepare_dsa_decode_topk(
             "topk": config.topk_tokens,
             "slot_order": _SLOT_ORDER,
         },
+        config.topk_features,
     )
 
     from tokenspeed_kernel.ops.attention import dsa as dsa_ops
@@ -1866,6 +1918,7 @@ def prepare_dsa_decode_topk(
         batch_invariant=False,
         forced_initial_local=False,
         topk_layout="global_slots",
+        required_features=config.topk_features,
     )
     plan = dsa_ops.dsa_plan(
         config=decode_config,
@@ -1899,16 +1952,97 @@ def prepare_dsa_decode_topk(
     )
 
 
+def prepare_dsa_prefill_topk(
+    request: BenchmarkRequest,
+    platform: PlatformInfo,
+) -> PreparedBenchmark:
+    """Prepare one rank's rows of a prefill chunk's indexer top-k: one request,
+    ``rows`` consecutive queries after ``prefix_tokens`` cached tokens."""
+
+    config = _resolve_indexer_config(request)
+    rows, prefix_tokens, max_logits_bytes = (
+        request.parameters[name]
+        for name in ("rows", "prefix_tokens", "max_logits_bytes")
+    )
+    keys = prefix_tokens + rows
+    if rows < 1 or not config.topk_tokens <= prefix_tokens < keys <= config.max_context:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            "Indexer DSA prefill needs rows >= 1 and topk_tokens <= prefix_tokens, "
+            "within max_context",
+        )
+    load_builtin_kernels()
+    signature, traits = _index_scorer_selection(config)
+    spec = _select_indexer_registration(
+        request,
+        platform,
+        "dsa_prefill_topk",
+        signature,
+        {**traits, "topk": config.topk_tokens},
+        config.topk_features,
+    )
+
+    from tokenspeed_kernel.ops.attention import dsa as dsa_ops
+
+    generator = _generator(request.seed)
+    pages = math.ceil(keys / config.kv_page_size)
+    plane = _index_plane(pages, config=config, generator=generator)
+    q, q_scales, weights = _index_queries(rows, config=config, generator=generator)
+    slots = torch.arange(keys, dtype=torch.int64, device="cuda")
+    row_starts = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    candidate_lens_cpu = torch.arange(prefix_tokens + 1, keys + 1, dtype=torch.int32)
+    row_ends = candidate_lens_cpu.cuda()
+    out = torch.empty((rows, config.topk_tokens), dtype=torch.int32, device="cuda")
+    lens_out = torch.empty(rows, dtype=torch.int32, device="cuda")
+
+    def invoke() -> object:
+        return dsa_ops.dsa_prefill_topk(
+            q,
+            weights,
+            slots,
+            row_starts,
+            row_ends,
+            logits_dtype=torch.float32,
+            topk=config.topk_tokens,
+            softmax_scale=config.index_score_scale,
+            batch_invariant=False,
+            index_k_cache=plane,
+            page_size=config.kv_page_size,
+            q_scales=q_scales,
+            max_logits_bytes=max_logits_bytes,
+            candidate_lens_cpu=candidate_lens_cpu,
+            slot_order=_SLOT_ORDER,
+            solution=request.solution,
+            out=out,
+            lens_out=lens_out,
+            index_k_format=config.index_k_format,
+            required_features=config.topk_features,
+        )
+
+    return PreparedBenchmark(
+        registration=spec,
+        invocation=PreparedInvocation(invoke=invoke),
+        parameters={
+            **_indexer_common_parameters(config),
+            "rows": rows,
+            "prefix_tokens": prefix_tokens,
+            "max_logits_bytes": max_logits_bytes,
+        },
+        validation=None,
+    )
+
+
 def prepare_dsa_decode_projected_value(
     request: BenchmarkRequest,
     platform: PlatformInfo,
 ) -> PreparedBenchmark:
-    """Prepare one sparse decode of the attention-TP heads with their gated
-    value projection."""
+    """Prepare one sparse decode of the attention-TP heads with their value
+    projection, sigmoid-gated unless ``gated`` is false."""
 
     config = _resolve_indexer_config(request)
     batch, q_len_per_req, sequence_length = _verify_shape(request, config)
     rows = batch * q_len_per_req
+    gated = request.parameters.get("gated", True)
     load_builtin_kernels()
     spec = _select_indexer_registration(
         request,
@@ -1922,7 +2056,7 @@ def prepare_dsa_decode_projected_value(
             "topk": config.topk_tokens,
             "logit_cap": False,
             "topk_layout": "global_slots",
-            "gate_kind": "sigmoid",
+            "gate_kind": "sigmoid" if gated else "none",
             "tokens": rows,
             "heads": config.local_attention_heads,
             "q_dtype": config.kv_cache_dtype,
@@ -1937,10 +2071,10 @@ def prepare_dsa_decode_projected_value(
     from tokenspeed_kernel.ops.attention import dsa as dsa_ops
 
     generator = _generator(request.seed)
-    requests, causal_lens = _verify_rows(
+    requests, causal_lens = verify_rows(
         batch, q_len_per_req, sequence_length, device="cuda"
     )
-    topk_slots, topk_lens = _spread_slots(
+    topk_slots, topk_lens = spread_slots(
         causal_lens,
         requests,
         topk=config.topk_tokens,
@@ -1985,7 +2119,7 @@ def prepare_dsa_decode_projected_value(
             config.attention_softmax_scale,
             config.kv_page_size,
             value_weight,
-            gate=gate,
+            gate=gate if gated else None,
             out=out,
             q_len_per_req=q_len_per_req,
             solution=request.solution,
@@ -1995,7 +2129,10 @@ def prepare_dsa_decode_projected_value(
     return PreparedBenchmark(
         registration=spec,
         invocation=PreparedInvocation(invoke=invoke),
-        parameters=_verify_parameters(config, batch, q_len_per_req, sequence_length),
+        parameters={
+            **_verify_parameters(config, batch, q_len_per_req, sequence_length),
+            "gated": gated,
+        },
         validation=None,
     )
 

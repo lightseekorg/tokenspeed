@@ -122,10 +122,13 @@ from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaver
 logger = get_colorful_logger(__name__)
 
 if TYPE_CHECKING:
+    from tokenspeed_kernel.graph_archive import GraphArchive
+
     from tokenspeed.runtime.cache.l2.layerwise_load import LayerwiseLoadTracker
     from tokenspeed.runtime.execution.forward_step import ForwardStepRunner
     from tokenspeed.runtime.execution.input_buffer import InputBuffers
     from tokenspeed.runtime.execution.model_executor import ModelExecutorConfig
+    from tokenspeed.runtime.execution.prefill_graph_archive import PrefillArchive
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
@@ -695,6 +698,7 @@ class PrefillGraph:
         *,
         entries: int | None,
         observer: MemoryDeltaObserver,
+        prefill_archive: GraphArchive | None = None,
     ) -> None:
         """Capture ordinary and compatible inline variants per token bucket.
 
@@ -762,7 +766,9 @@ class PrefillGraph:
                 // max(int(self.config.data_parallel_size), 1),
             )
         with maybe_inference_mode():
-            self._capture_all_buckets(decode_wrapper, entries, observer)
+            self._capture_all_buckets(
+                decode_wrapper, entries, observer, prefill_archive
+            )
             if self._narrowing is not None:
                 self._capture_decoders(decode_wrapper, entries, observer)
 
@@ -786,6 +792,7 @@ class PrefillGraph:
         decode_wrapper: ForwardStepRunner | None,
         entries: int | None,
         observer: MemoryDeltaObserver,
+        prefill_archive: GraphArchive | None = None,
     ) -> None:
         rank = self.config.global_rank
         # Off the plan: a bucket it omits is one nothing here can capture.
@@ -794,7 +801,8 @@ class PrefillGraph:
         sampled = {ladder.widths[i] for i in ladder.sampled}
         buckets: list[int] = []
         inline_counts: dict[int, list[int]] = {}
-        for bucket, bs in self.capture_plan[series]:
+        plan = self.capture_plan[series]
+        for bucket, bs in plan:
             if bucket not in sampled:
                 continue
             if bs is None:
@@ -802,6 +810,32 @@ class PrefillGraph:
             else:
                 inline_counts.setdefault(bucket, []).append(bs)
         num_warmup = self._bucket_warmup_count(entries=entries)
+        archive = None
+        if prefill_archive is not None:
+            if self._narrowing is not None:
+                raise ValueError("Cannot archive narrowing prefill graphs")
+            if entries is not None or self._captured_load_tracker is not None:
+                raise ValueError(
+                    "Cannot archive a graph memory probe or layerwise load waits"
+                )
+            from tokenspeed.runtime.execution.prefill_graph_archive import (
+                PrefillArchive,
+            )
+
+            archive = PrefillArchive(
+                prefill_archive,
+                self.inner_model,
+                self._input_embeds_buf,
+                plan,
+                num_warmup,
+                group=(
+                    pg_manager.get_process_group(
+                        "gloo", tuple(range(self.config.world_size))
+                    )
+                    if self.config.world_size > 1
+                    else None
+                ),
+            )
         capture_range = tqdm.tqdm(buckets) if rank == 0 else buckets
         for bucket in capture_range:
             if rank == 0:
@@ -832,6 +866,7 @@ class PrefillGraph:
                             decode_wrapper,
                             observer.measure("prefill"),
                             num_warmup=num_warmup,
+                            archive=archive,
                         )
                 for bs in inline_counts.get(bucket, ()):
                     self._ctx = self.make_dummy_batch(bucket, bs)
@@ -848,9 +883,19 @@ class PrefillGraph:
                             decode_wrapper,
                             observer.measure("prefill"),
                             num_warmup=num_warmup,
+                            archive=archive,
                         )
             finally:
                 self._ctx = None
+        if archive is not None:
+            torch.cuda.synchronize()
+            archive.finish()
+            action = "restored" if archive.loading else "saved"
+            count = archive.variant_index - archive.restore_start
+            logger.info(
+                f"Prefill graph archive {action} {count} variants, "
+                f"recaptured {archive.restore_start}"
+            )
         if self.config.global_rank == 0:
             if self._narrowing is not None:
                 sample = next(iter(self._encoders.values()), None)
@@ -1071,31 +1116,49 @@ class PrefillGraph:
         observer: AbstractContextManager[None],
         *,
         num_warmup: int,
+        archive: PrefillArchive | None,
     ) -> tuple[BreakableCapture, CapturedForward]:
         """Warm up and capture the breakable graph for ``bucket`` from the buffers.
 
         ``observer`` wraps the capture alone: the warmups above it are eager
         forwards, and what they keep is left to the utilization headroom.
         """
-        stream = decode_wrapper.stream if decode_wrapper is not None else None
-        cap = BreakableCapture(
-            pool=self._pool,
-            stream=stream,
-            handoff_storage=self._handoff_storage,
-            memory_saver_adapter=self.memory_saver_adapter,
-        )
+        options = {
+            "pool": self._pool,
+            "stream": decode_wrapper.stream if decode_wrapper is not None else None,
+            "handoff_storage": self._handoff_storage,
+            "memory_saver_adapter": self.memory_saver_adapter,
+        }
+        if archive is None:
+            cap, warmup = BreakableCapture(**options), nullcontext()
+        else:
+            cap, warmup, variant = archive.begin(bucket, self._ctx.bs, **options)
         cap.stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(cap.stream):
             spec = None
-            for _ in range(num_warmup):
-                spec = _output_spec(CapturedForward(*self._run_inner(bucket)))
+            for i in range(num_warmup):
+                with warmup if i == num_warmup - 1 else nullcontext():
+                    spec = _output_spec(CapturedForward(*self._run_inner(bucket)))
             self._reserve_outputs(spec)
         torch.cuda.synchronize()
-        with observer, cap:
-            output = self._land_output(CapturedForward(*self._run_inner(bucket)))
+
+        def record() -> CapturedForward:
+            with cap:
+                return self._land_output(CapturedForward(*self._run_inner(bucket)))
+
+        if archive is None:
+            with observer:
+                output = record()
+        else:
+            tensors, step = archive.capture_or_restore(
+                cap, warmup, variant, self._outputs, record, observer
+            )
+            output = CapturedForward(*tensors)
         if self._pool is None:
             self._pool = cap.pool  # share the pool across all subsequent buckets
         cap.replay()  # capture records kernels without executing; smoke-test replay
+        if archive is not None:
+            archive.complete(step)
         return cap, output
 
     def _capture_encoder(
@@ -2113,10 +2176,18 @@ class PrefillGraph:
         )
 
 
-def _agree_on_prefill_values(server_args: ServerArgs, **values: int) -> None:
+def _agree_on_prefill_values(
+    server_args: ServerArgs, prefill_archive: GraphArchive | None, **values: int
+) -> None:
     if server_args.mapping.world_size == 1:
         return
     group = pg_manager.get_process_group("gloo", server_args.mapping.world_group)
+    values["archive_save"] = int(
+        prefill_archive is not None and not prefill_archive.loading
+    )
+    values["archive_load"] = int(
+        prefill_archive is not None and prefill_archive.loading
+    )
     low = torch.tensor(list(values.values()), dtype=torch.int64, device="cpu")
     high = low.clone()
     torch.distributed.all_reduce(low, op=torch.distributed.ReduceOp.MIN, group=group)
@@ -2125,21 +2196,28 @@ def _agree_on_prefill_values(server_args: ServerArgs, **values: int) -> None:
         raise RuntimeError(
             f"prefill graph plan differs across ranks: ({', '.join(values)}) ranges "
             f"from {low.tolist()} to {high.tolist()}. Check launch arguments and "
-            "TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP on every rank."
+            "TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP, TOKENSPEED_PREFILL_GRAPH_SAVE "
+            "and TOKENSPEED_PREFILL_GRAPH_LOAD on every rank."
         )
 
 
 def check_rank_uniform_prefill_warmups(
-    prefill_graph: PrefillGraph, server_args: ServerArgs
+    prefill_graph: PrefillGraph,
+    server_args: ServerArgs,
+    prefill_archive: GraphArchive | None = None,
 ) -> None:
     """Compare full-capture warmups even on ranks with prefill graphs disabled."""
     _agree_on_prefill_values(
-        server_args, warmups_per_variant=prefill_graph.full_capture_warmups
+        server_args,
+        prefill_archive,
+        warmups_per_variant=prefill_graph.full_capture_warmups,
     )
 
 
 def check_rank_uniform_prefill_plan(
-    prefill_graph: PrefillGraph, server_args: ServerArgs
+    prefill_graph: PrefillGraph,
+    server_args: ServerArgs,
+    prefill_archive: GraphArchive | None = None,
 ) -> None:
     """Fail the boot unless every rank captures the same prefill graphs.
 
@@ -2156,7 +2234,8 @@ def check_rank_uniform_prefill_plan(
 
     Args:
         prefill_graph: This rank's prefill graph owner, before capture.
-        server_args: The launch; supplies the world size and group.
+        server_args: The launch supplies the world size and group.
+        prefill_archive: The archive selected at startup, if configured.
 
     Raises:
         RuntimeError: The ranks' plans differ, or graph mixing is off.
@@ -2176,6 +2255,7 @@ def check_rank_uniform_prefill_plan(
     )
     _agree_on_prefill_values(
         server_args,
+        prefill_archive,
         enabled=int(enabled),
         entries=entries,
         digest=digest,

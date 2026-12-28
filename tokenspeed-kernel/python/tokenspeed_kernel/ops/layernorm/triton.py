@@ -25,7 +25,7 @@ import math
 from dataclasses import dataclass
 
 import torch
-from tokenspeed_kernel._triton import libdevice, tl, triton
+from tokenspeed_kernel._triton import cached_launch, libdevice, tl, triton
 from tokenspeed_kernel.ops._triton_ptx import mul_rn_f32, rcp_approx_ftz_f32
 from tokenspeed_kernel.ops.layernorm._triton.gated_rmsnorm import (
     GATED_RMSNORM_ROW_BLOCKS,
@@ -45,6 +45,7 @@ from tokenspeed_kernel.thirdparty.flashinfer import uses_default_nvfp4_recipe
 from tokenspeed_kernel.warmup import kernel_launcher
 
 
+@cached_launch
 @triton.jit
 def _rmsnorm_kernel(
     x_ptr,
@@ -196,6 +197,7 @@ def reference_rmsnorm(
     return out
 
 
+@cached_launch
 @triton.jit
 def _rmsnorm_fused_parallel_kernel(
     input1_ptr,
@@ -220,7 +222,7 @@ def _rmsnorm_fused_parallel_kernel(
     fp8_max,
     BLOCK1: tl.constexpr,
     BLOCK2: tl.constexpr,
-    QUANT1: tl.constexpr,
+    GROUP1: tl.constexpr,
 ):
     row = tl.program_id(0)
 
@@ -233,17 +235,26 @@ def _rmsnorm_fused_parallel_kernel(
     weight1 = tl.load(weight1_ptr + offsets1, mask=mask1, other=0.0).to(tl.float32)
     output1 = input1 * tl.rsqrt(variance1 + eps) * weight1
     tl.store(output1_ptr + output1_offsets, output1, mask=mask1)
-    if QUANT1:
-        # The token-group quantizer's reciprocal form on the stored (rounded)
-        # rows: one FP32 scale per 128 columns, same operations and order.
-        GROUPS1: tl.constexpr = BLOCK1 // 128
+    if GROUP1 > 0:
+        # The token-group quantizer on the stored (rounded) rows, same
+        # operations and order: one FP32 scale per 128 columns (reciprocal
+        # form), or one UE8M0 exponent per 32.
+        GROUPS1: tl.constexpr = BLOCK1 // GROUP1
         rounded = output1.to(output1_ptr.dtype.element_ty).to(tl.float32)
-        groups = tl.reshape(rounded, (GROUPS1, 128))
-        scale = tl.maximum(tl.max(tl.abs(groups), axis=1), fp8_eps) / fp8_max
-        inverse_scale = 1.0 / scale
-        codes = tl.clamp(groups * inverse_scale[:, None], fp8_min, fp8_max)
+        groups = tl.reshape(rounded, (GROUPS1, GROUP1))
+        if GROUP1 == 32:
+            amax = tl.maximum(tl.max(tl.abs(groups), axis=1), fp8_eps)
+            bits = (amax * (1.0 / 448.0)).to(tl.int32, bitcast=True)
+            exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
+            scale = exponent.to(tl.uint8)
+            inverse_scale = 1.0 / (exponent << 23).to(tl.float32, bitcast=True)
+            codes = groups * inverse_scale[:, None]
+        else:
+            scale = tl.maximum(tl.max(tl.abs(groups), axis=1), fp8_eps) / fp8_max
+            inverse_scale = 1.0 / scale
+            codes = tl.clamp(groups * inverse_scale[:, None], fp8_min, fp8_max)
         group = tl.arange(0, GROUPS1)
-        cols = group[:, None] * 128 + tl.arange(0, 128)[None, :]
+        cols = group[:, None] * GROUP1 + tl.arange(0, GROUP1)[None, :]
         # Row offsets in int64: rows follow the batch.
         tl.store(
             codes1_ptr + row.to(tl.int64) * stride_codes1 + cols,
@@ -253,7 +264,7 @@ def _rmsnorm_fused_parallel_kernel(
         tl.store(
             scales1_ptr + row.to(tl.int64) * stride_scales1 + group,
             scale,
-            mask=group * 128 < n_cols1,
+            mask=group * GROUP1 < n_cols1,
         )
 
     offsets2 = tl.arange(0, BLOCK2)
@@ -860,6 +871,7 @@ def _nextn_input_rmsnorm_kernel(
     eps: tl.constexpr,
     BLOCK: tl.constexpr,
     HAS_POSITIONS: tl.constexpr,
+    HAS_IDS: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     offsets = tl.arange(0, BLOCK)
@@ -867,10 +879,14 @@ def _nextn_input_rmsnorm_kernel(
     out_row_ptr = out_ptr + row * out_row_stride
     # Columns [0, hidden_size) of the concatenation: the embedding's norm.
     if column_start < hidden_size:
-        # Graph-capture warmup may feed out-of-range ids; clamp as the
-        # unsharded embedding lookup does.
-        token = tl.load(ids_ptr + row).to(tl.int64)
-        token = tl.minimum(tl.maximum(token, 0), vocab_rows - 1)
+        if HAS_IDS:
+            # Graph-capture warmup may feed out-of-range ids; clamp as the
+            # unsharded embedding lookup does.
+            token = tl.load(ids_ptr + row).to(tl.int64)
+            token = tl.minimum(tl.maximum(token, 0), vocab_rows - 1)
+        else:
+            # The rows' embeddings already (a vocab-parallel lookup's sum).
+            token = row
         x = tl.load(
             embed_ptr + token * embed_row_stride + offsets, mask=mask, other=0.0
         ).to(tl.float32)
@@ -907,7 +923,7 @@ def _nextn_input_rmsnorm_kernel(
 
 def nextn_input_rmsnorm(
     embed_weight: torch.Tensor,
-    input_ids: torch.Tensor,
+    input_ids: torch.Tensor | None,
     positions: torch.Tensor | None,
     hidden_states: torch.Tensor,
     enorm_weight: torch.Tensor,
@@ -920,8 +936,8 @@ def nextn_input_rmsnorm(
     """A column window of a NextN (MTP) layer's ``eh_proj`` input.
 
     Row ``t`` of the full input is ``[enorm(e_t) | hnorm(hidden_t)]`` with
-    ``e_t = embed_weight[input_ids[t]]``, zeroed where ``positions[t] == 0``
-    when ``positions`` is given. Each norm runs in ``_rmsnorm_kernel``'s
+    ``e_t = embed_weight[input_ids[t]]`` (``embed_weight[t]`` without ids),
+    zeroed where ``positions[t] == 0`` when ``positions`` is given. Each norm runs in ``_rmsnorm_kernel``'s
     arithmetic (FP32 mean of squares, ``rsqrt(mean + eps)``, the weight
     multiply, one rounding to the output dtype), so the columns equal what
     the two ``rmsnorm`` calls and their concatenation produce. One launch
@@ -929,9 +945,11 @@ def nextn_input_rmsnorm(
     concatenation, and computes only the norms whose columns it stores.
 
     Args:
-        embed_weight: The whole ``[vocab, hidden]`` embedding table, unit
-            column stride.
-        input_ids: ``[rows]`` integer token ids.
+        embed_weight: The whole ``[vocab, hidden]`` embedding table, or
+            with ``input_ids`` None the rows' ``[rows, hidden]`` embeddings
+            (such as a vocab-parallel lookup's reduced rows); unit column
+            stride.
+        input_ids: ``[rows]`` integer token ids, or None.
         positions: ``[rows]`` integer positions, or None for no mask.
         hidden_states: ``[rows, hidden]`` target hidden states, unit column
             stride.
@@ -952,10 +970,12 @@ def nextn_input_rmsnorm(
         )
     if embed_weight.stride(1) != 1 or hidden_states.stride(1) != 1:
         raise ValueError("embed_weight and hidden_states need unit column stride")
-    if input_ids.shape != (rows,) or (
+    if (input_ids is not None and input_ids.shape != (rows,)) or (
         positions is not None and positions.shape != (rows,)
     ):
         raise ValueError(f"input_ids and positions must be [{rows}]")
+    if input_ids is None and embed_weight.shape[0] != rows:
+        raise ValueError(f"without input_ids, embed_weight holds the {rows} rows")
     if enorm_weight.shape != (hidden_size,) or hnorm_weight.shape != (hidden_size,):
         raise ValueError(f"the norm weights must be [{hidden_size}]")
     if not (
@@ -974,8 +994,13 @@ def nextn_input_rmsnorm(
         embed_weight,
         embed_weight.stride(0),
         embed_weight.shape[0],
-        input_ids.contiguous(),
-        positions.contiguous() if positions is not None else input_ids,
+        # Unread without ids (or positions): any tensor stands in.
+        input_ids.contiguous() if input_ids is not None else hidden_states,
+        (
+            positions.contiguous()
+            if positions is not None
+            else (input_ids if input_ids is not None else hidden_states)
+        ),
         hidden_states,
         hidden_states.stride(0),
         enorm_weight.contiguous(),
@@ -988,6 +1013,7 @@ def nextn_input_rmsnorm(
         eps=eps,
         BLOCK=triton.next_power_of_2(hidden_size),
         HAS_POSITIONS=positions is not None,
+        HAS_IDS=input_ids is not None,
     )
     return out
 
@@ -1359,11 +1385,12 @@ def rmsnorm_fused_parallel(
     """RMSNorm two row sets in one launch.
 
     Args:
-        group_fp8_out1: Optional E4M3 codes ``[rows, n_cols1]`` and FP32
-            scales ``[rows, n_cols1 / 128]`` (both unit inner stride) to also
-            write ``output1`` quantized per 128-column group, bit for bit as
-            ``quantize_fp8(output1, granularity="token_group",
-            group_size=128)``'s reciprocal form does.
+        group_fp8_out1: Optional E4M3 codes ``[rows, n_cols1]`` and their
+            scales (both unit inner stride) to also write ``output1``
+            quantized, bit for bit as ``quantize_fp8(output1,
+            granularity="token_group")`` does: FP32 ``[rows, n_cols1 / 128]``
+            for ``group_size=128``'s reciprocal form, or uint8 UE8M0
+            ``[rows, n_cols1 / 32]`` for ``group_size=32``.
     """
     del enable_pdl
     if input1.shape[0] == 0:
@@ -1402,22 +1429,24 @@ def rmsnorm_fused_parallel(
     block2 = triton.next_power_of_2(n_cols2)
     if group_fp8_out1 is None:
         # Never written: the launch compiles without the quantization.
-        codes1, scales1 = output1, output1
+        codes1, scales1, group1 = output1, output1, 0
     else:
         codes1, scales1 = group_fp8_out1
+        group1 = 32 if scales1.dtype == torch.uint8 else 128
         if (
-            n_cols1 % 128
+            n_cols1 % group1
             or codes1.dtype != torch.float8_e4m3fn
             or tuple(codes1.shape) != tuple(input1.shape)
-            or scales1.dtype != torch.float32
-            or tuple(scales1.shape) != (input1.shape[0], n_cols1 // 128)
+            or scales1.dtype not in (torch.float32, torch.uint8)
+            or tuple(scales1.shape) != (input1.shape[0], n_cols1 // group1)
             or codes1.stride(-1) != 1
             or scales1.stride(-1) != 1
         ):
             raise ValueError(
                 "group_fp8_out1 must be E4M3 [rows, n_cols1] codes and FP32 "
-                "[rows, n_cols1 / 128] scales with unit inner stride, n_cols1 a "
-                f"multiple of 128; got {codes1.dtype} {tuple(codes1.shape)} and "
+                "[rows, n_cols1 / 128] or uint8 [rows, n_cols1 / 32] scales "
+                "with unit inner stride, n_cols1 a multiple of the group size "
+                f"(multiple of {group1}); got {codes1.dtype} {tuple(codes1.shape)} and "
                 f"{scales1.dtype} {tuple(scales1.shape)}"
             )
     fp8_max = torch.finfo(torch.float8_e4m3fn).max
@@ -1439,12 +1468,12 @@ def rmsnorm_fused_parallel(
         scales1,
         codes1.stride(0),
         scales1.stride(0),
-        1e-10,
+        1e-4 if group1 == 32 else 1e-10,
         -fp8_max,
         fp8_max,
         BLOCK1=block1,
         BLOCK2=block2,
-        QUANT1=group_fp8_out1 is not None,
+        GROUP1=group1,
     )
 
 

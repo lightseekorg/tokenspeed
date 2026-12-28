@@ -495,15 +495,11 @@ def gluon_muse_spark_draft_layer_gfx950(
     ks: gl.constexpr = draft_mlp.GU_KS
     tiles = draft_mlp.proj_issue(gu_task, gu_w, H, nr, ks)
     gu_x = draft_mlp.proj_poll(mb, gu_task, "hc", H, ks, "gu")
-    draft_mlp.proj_compute(
-        mb, gu_task, tiles, gu_x, "gpart", draft_mlp.GU, H, nr, ks, "gu"
-    )
+    draft_mlp.gu_compute(mb, gu_task, tiles, gu_x, "gu")
     for i in range(1, rounds):
         task = gu_task + i * G
         tiles = draft_mlp.proj_issue(task, gu_w, H, nr, ks)
-        draft_mlp.proj_compute(
-            mb, task, tiles, gu_x, "gpart", draft_mlp.GU, H, nr, ks, "gu"
-        )
+        draft_mlp.gu_compute(mb, task, tiles, gu_x, "gu")
     # Rotate the first round by four tasks. The 192 two-round CTAs
     # then start at 4..195 and finish at 256..447, advancing by 252
     # (36 groups of seven K parts). Reuse their activation tile in LDS.

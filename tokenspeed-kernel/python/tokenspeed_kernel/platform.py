@@ -29,7 +29,7 @@ import site
 import sys
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
-from functools import cache, lru_cache, wraps
+from functools import cache, cached_property, lru_cache, wraps
 from inspect import signature
 from pathlib import Path
 
@@ -245,9 +245,9 @@ class PlatformInfo:
         """
         return self.is_amd
 
-    @property
+    @cached_property
     def arch(self) -> str:
-        """Short architecture string for cache keys."""
+        """Short architecture string for cache keys (each selection reads it)."""
         return str(self.arch_version)
 
     def register_host_tensor_for_gpu_access(self, tensor: torch.Tensor) -> None:

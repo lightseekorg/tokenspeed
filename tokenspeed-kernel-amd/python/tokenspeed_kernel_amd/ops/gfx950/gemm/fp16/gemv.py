@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Dense16 decode GEMV ``y = x @ w.T`` (M <= 16) for gfx950.
+"""Dense16 decode GEMV ``y = x @ w.T`` (M <= 64) for gfx950.
 
 One program computes ``rows`` consecutive output columns over the full K, so
 a launch has one program per CU (``rows = cdiv(N, CUs)``) or several: the
@@ -37,6 +37,10 @@ share without split-K or cross-CU reductions:
   iteration (a batched MFMA whose batch dimension is the wave) and reduce
   through LDS once. Weights load in a K-contiguous layout and reach the MFMA
   operand layout through LDS.
+* M = 17..64, ``BLOCK_M`` 32 or 64: the same MFMA tile over every row
+  (``_tall_config``). Every program reads all M activation rows, so selection
+  takes it only on measured shapes: a short-K projection whose row-strided
+  input no other kernel takes as it is.
 
 ``gluon_gemv_a16w8_gfx950`` runs the MFMA tile on weight-only FP8 weights:
 E4M3 rows with one FP32 scale each, read at half the bytes, upcast exactly to
@@ -50,6 +54,11 @@ there only.
 ``rmsnorm_gated_sigmoid``'s output computed in its prologue: with heads as
 wide as the per-wave K step, each wave normalizes and gates its own head,
 which saves the separate norm launch ahead of a decode output projection.
+
+``gluon_gate_gemv_gated_norm_gfx950`` runs the MFMA tile the other way
+round: a gate projection's GEMV (a KDA output gate's up-projection) whose
+128 columns of a head feed that head's ``rmsnorm_gated_sigmoid`` in the same
+program, which saves the separate GEMV launch ahead of the gated norm.
 
 ``gluon_rmsnorm_gemv_a16w16_gfx950`` runs it on a plain RMSNorm over the
 whole row instead (an MLA query latent ahead of its up-projection), returns
@@ -79,9 +88,11 @@ __all__ = [
     "gluon_gated_norm_gemv_a16w16_gfx950",
     "gluon_gated_norm_gemv_a16w16_tiling_gfx950",
     "gluon_gated_norm_gemv_tile_gfx950",
+    "gluon_gate_gemv_gated_norm_gfx950",
     "gluon_gemv_a16w16_gfx950",
     "gluon_gemv_a16w8_gfx950",
     "gluon_rmsnorm_gemv_a16w16_gfx950",
+    "launch_gluon_gate_gemv_gated_norm_gfx950",
     "launch_gluon_gated_norm_gemv_a16w16_gfx950",
     "launch_gluon_gemv_a16w16_gfx950",
     "launch_gluon_gemv_a16w8_gfx950",
@@ -89,6 +100,7 @@ __all__ = [
     "prefers_gluon_gemv_a16w16_gfx950",
     "prefers_gluon_gemv_a16w8_gfx950",
     "prefers_gluon_rmsnorm_gemv_a16w16_gfx950",
+    "supports_gluon_gate_gemv_gated_norm_gfx950",
     "supports_gluon_gated_norm_gemv_a16w16_gfx950",
     "supports_gluon_gemv_a16w16_gfx950",
     "supports_gluon_gemv_a16w8_gfx950",
@@ -121,6 +133,11 @@ _STAGED_MAX_ROWS_PER_WAVE = 4
 _LDS_BYTES = 160 * 1024
 # MFMA tile: weight rows per tile are a multiple of the 16-wide instruction.
 _MFMA_BLOCK_M = 16
+# Most rows of a launch. Past MAX_M rows a launch takes a tall MFMA tile of
+# the next power of two rows (_tall_config).
+TALL_MAX_M = 64
+# Narrowest per-wave K step: one 16x16x32 MFMA.
+_MFMA_MIN_BLOCK_K = 32
 _MFMA_MIN_BLOCK_N = 16
 _MFMA_LONG_K = 8192
 _MFMA_LONG_K_WARPS = 8
@@ -151,6 +168,9 @@ _ROWS_PER_PROGRAM: dict[tuple[int, int], dict[int, int]] = {
     # Qwen4-35B-A3B TP1 GDN in_proj: whole 64-row blocks (193 programs) beat
     # 49 rows a CU in a half-masked block by 9-10% at 5-16 rows.
     (12352, 2048): {8: 64, 16: 64},
+    # GLM-5.3-Flash's MTP eh_proj on one rank at one row: 20-row programs
+    # 13.2 us against 16.6 us for 16 rows on MI355X (even on MI350X).
+    (4096, 8192): {1: 20},
 }
 # Outputs wider than _MFMA_MAX_BLOCK_N columns a CU (N above 8192 on 256 CUs)
 # with no measured tile height in _ROWS_PER_PROGRAM split into 32-column
@@ -510,27 +530,24 @@ def _mfma_load_iter(w_ptr, offs, mask, k, it, K: gl.constexpr, KITER: gl.constex
 
 
 @gluon.jit
-def _mfma_tile(
+def _mfma_tile_sums(
     tile,
     x_ptr,
     w_ptr,
-    s_ptr,
-    y_ptr,
     M,
     N,
     rows,
     stride_xm,
-    stride_ym,
     K: gl.constexpr,
     BLOCK_M: gl.constexpr,
     BLOCK_N: gl.constexpr,
     BLOCK_K: gl.constexpr,
     W_FP8: gl.constexpr,
 ):
-    """``W_FP8``: the weights are E4M3 with one FP32 scale per output column
-    at ``s_ptr`` (unused otherwise). Each weight upcasts exactly to ``x``'s
-    dtype for the 16-bit MFMA, and the column scale multiplies the FP32 sum
-    once before the output rounding."""
+    """The FP32 sums of :func:`_mfma_tile`'s output columns ``[tile * rows,
+    tile * rows + rows)``: ``[BLOCK_M, BLOCK_N]`` in ``SliceLayout(0,
+    _mfma_layout(num_warps))``, before any column scale. Their order depends
+    only on ``K``, ``BLOCK_K``, the warps and ``W_FP8``."""
     KS: gl.constexpr = gl.num_warps()
     # A lane loads 16 B of a weight row: 8 16-bit or 16 FP8 elements.
     VEC: gl.constexpr = 16 if W_FP8 else 8
@@ -568,8 +585,35 @@ def _mfma_tile(
             w = next_w
             a = next_a
     # The waves' K partials, summed through LDS.
-    out = gl.sum(acc, axis=0)
-    out_l: gl.constexpr = gl.SliceLayout(0, mfma)
+    return gl.sum(acc, axis=0)
+
+
+@gluon.jit
+def _mfma_tile(
+    tile,
+    x_ptr,
+    w_ptr,
+    s_ptr,
+    y_ptr,
+    M,
+    N,
+    rows,
+    stride_xm,
+    stride_ym,
+    K: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    W_FP8: gl.constexpr,
+):
+    """``W_FP8``: the weights are E4M3 with one FP32 scale per output column
+    at ``s_ptr`` (unused otherwise). Each weight upcasts exactly to ``x``'s
+    dtype for the 16-bit MFMA, and the column scale multiplies the FP32 sum
+    once before the output rounding."""
+    out = _mfma_tile_sums(
+        tile, x_ptr, w_ptr, M, N, rows, stride_xm, K, BLOCK_M, BLOCK_N, BLOCK_K, W_FP8
+    )
+    out_l: gl.constexpr = gl.SliceLayout(0, _mfma_layout(gl.num_warps()))
     o_m = gl.arange(0, BLOCK_M, gl.SliceLayout(1, out_l))
     o_n = gl.arange(0, BLOCK_N, gl.SliceLayout(0, out_l))
     col = tile * rows + o_n
@@ -849,6 +893,96 @@ def gluon_gated_norm_gemv_a16w16_gfx950(
     )
 
 
+@gluon.constexpr_function
+def _gate_norm_rows_layout(num_warps: int):
+    # [rows, head_dim]: each head row spread as rmsnorm_gated_sigmoid's tile
+    # spreads it (8 values a lane, 16 lanes a row, as _gated_norm_layout), so
+    # every per-head sum runs in that kernel's order.
+    return gl.BlockedLayout([1, 8], [4, 16], [num_warps, 1], [1, 0])
+
+
+@gluon.jit(launch_metadata=_gemv_launch_metadata, do_not_specialize=("M",))
+def gluon_gate_gemv_gated_norm_gfx950(
+    x_ptr,
+    a_ptr,
+    w_ptr,
+    norm_w_ptr,
+    y_ptr,
+    M,
+    N,
+    rows,
+    stride_xm,
+    stride_am,
+    stride_ym,
+    eps,
+    K: gl.constexpr,
+    HEAD_DIM: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+):
+    """``rmsnorm_gated_sigmoid(x, a @ w.T, norm_w)`` on output columns
+    ``[tile * rows, tile * rows + rows)``, which lie in one head.
+
+    The columns' gate is the MFMA tile of ``gluon_gemv_a16w16_gfx950`` over
+    ``a``'s rows (that GEMV's ``rows``, ``BLOCK_K`` and warps for these
+    rows, so the same sums), rounded to ``y``'s dtype as that GEMV stores
+    it. Each head row's inverse RMS comes from all of its ``HEAD_DIM``
+    values of ``x``, summed as ``rmsnorm_gated_sigmoid`` sums them, and
+    scales the columns' values with that kernel's products. Rows past ``M``
+    repeat row ``M - 1`` and are never stored.
+    """
+    tile = gl.program_id(0)
+    head = (tile * rows) // HEAD_DIM
+    norm_l: gl.constexpr = _gate_norm_rows_layout(gl.num_warps())
+    out_l: gl.constexpr = gl.SliceLayout(0, _mfma_layout(gl.num_warps()))
+    h_m = gl.arange(0, BLOCK_M, gl.SliceLayout(1, norm_l))
+    h_d = gl.arange(0, HEAD_DIM, gl.SliceLayout(0, norm_l))
+    o_m = gl.arange(0, BLOCK_M, gl.SliceLayout(1, out_l))
+    o_n = gl.arange(0, BLOCK_N, gl.SliceLayout(0, out_l))
+    col = tile * rows + o_n
+    col_ok = (o_n < rows) & (col < N)
+    o_col = gl.minimum(col, N - 1)
+    # The head's rows (a few KB, L2-resident across the head's programs) and
+    # the columns' own values go out ahead of the gate's weights: buffer
+    # loads retire in order, and the norm needs them all.
+    h_row = gl.minimum(h_m, M - 1)
+    head_x = cdna4.buffer_load(
+        x_ptr, h_row[:, None] * stride_xm + (head * HEAD_DIM + h_d)[None, :]
+    )
+    o_row = gl.minimum(o_m, M - 1)
+    x = cdna4.buffer_load(x_ptr, o_row[:, None] * stride_xm + o_col[None, :])
+    norm_w = cdna4.buffer_load(norm_w_ptr, o_col - head * HEAD_DIM).to(gl.float32)
+    gl.amd.hint.sched_barrier()
+    sums = _mfma_tile_sums(
+        tile,
+        a_ptr,
+        w_ptr,
+        M,
+        N,
+        rows,
+        stride_am,
+        K,
+        BLOCK_M,
+        BLOCK_N,
+        BLOCK_K,
+        False,
+    )
+    head_values = head_x.to(gl.float32)
+    variance = gl.sum(head_values * head_values, axis=1) / HEAD_DIM
+    rsig = gl.convert_layout(gl.rsqrt(variance + eps), gl.SliceLayout(1, out_l))
+    gate = sums.to(y_ptr.dtype.element_ty).to(gl.float32)
+    gated = (
+        x.to(gl.float32) * rsig[:, None] * norm_w[None, :] * (1 / (1 + gl.exp(-gate)))
+    )
+    cdna4.buffer_store(
+        gated.to(y_ptr.dtype.element_ty),
+        y_ptr,
+        o_m[:, None] * stride_ym + col[None, :],
+        mask=(o_m < M)[:, None] & col_ok[None, :],
+    )
+
+
 @gluon.jit
 def _rmsnorm_rows_in_place(
     ptr,
@@ -1016,6 +1150,37 @@ def _mfma_k_step(k: int, num_warps: int | None = None) -> tuple[int, int]:
     return (128 if k >= 128 * num_warps else 64), num_warps
 
 
+def _tall_config(
+    m: int, n: int, k: int, cus: int
+) -> tuple[int, int, int, int, int, int]:
+    """``_config`` past ``MAX_M`` rows: the MFMA tile over ``BLOCK_M`` 32 or
+    64 rows.
+
+    Every program reads all ``m`` activation rows, so a program takes at
+    least one MFMA width of columns (16; at most ``_MFMA_MAX_BLOCK_N``): a
+    half-empty 16-column block would double the activation reads, and 8
+    columns a program measured slower than 16 on the 2048-wide KDA gate at
+    17-64 rows (MI350X). The per-wave K step keeps the wave's activation
+    tile within ``_A16W8_TILE_BYTES_PER_LANE`` a lane, as in the FP8-weight
+    GEMV, and no wave steps past K: a 128-long K over four waves takes 32 a
+    wave, where the 16-row tile's 64 leaves two waves idle and measured
+    slower.
+    """
+    block_m = triton.next_power_of_2(m)
+    rows = min(max(triton.cdiv(n, cus), _MFMA_MIN_BLOCK_N), _MFMA_MAX_BLOCK_N)
+    block_n = triton.next_power_of_2(rows)
+    block_k, num_warps = _mfma_k_step(k)
+    block_k = max(
+        _MFMA_MIN_BLOCK_K,
+        min(
+            block_k,
+            _A16W8_TILE_BYTES_PER_LANE * _WAVE // (2 * block_m),
+            triton.next_power_of_2(triton.cdiv(k, num_warps)),
+        ),
+    )
+    return rows, block_m, block_n, block_k, 0, num_warps
+
+
 def _row_bucket(m: int) -> int:
     """Row bucket of ``_ROWS_PER_PROGRAM``: 1, 2-4, 5-8 or 9-16 rows."""
     return 1 if m == 1 else 4 if m <= 4 else 8 if m <= 8 else MAX_M
@@ -1048,6 +1213,8 @@ def _config(m: int, n: int, k: int, cus: int) -> tuple[int, int, int, int, int, 
             # also beats one register chunk that covers all of K.
             return rows, 1, block_n, _FMA_MIN_CHUNK, stages, NUM_WARPS
         return rows, 1, block_n, chunk, 0, NUM_WARPS
+    if m > MAX_M:
+        return _tall_config(m, n, k, cus)
     block_k, num_warps = _mfma_k_step(k)
     if measured is None and rows > _MFMA_MAX_BLOCK_N:
         # Wide outputs: several narrow programs a CU instead of one tile of
@@ -1107,13 +1274,14 @@ def supports_gluon_gemv_a16w8_gfx950(m: int, n: int, k: int) -> bool:
 
 
 def supports_gluon_gemv_a16w16_gfx950(m: int, n: int, k: int) -> bool:
-    """Shapes the GEMV handles: ``1 <= M <= 16`` and K a multiple of 16."""
-    return 1 <= m <= MAX_M and n >= 1 and k % 16 == 0 and k >= 64
+    """Shapes the GEMV handles: ``1 <= M <= 64`` and K a multiple of 16."""
+    return 1 <= m <= TALL_MAX_M and n >= 1 and k % 16 == 0 and k >= 64
 
 
-# Decode shapes (N, K) and the M buckets (1, 2-4, 5-16) where this GEMV beat
-# the default selection of ``gemm.mm`` (Torch's skinny GEMM at one row, the
-# decode GEMM or hipBLASLt above) in cold-cache standalone sweeps on MI350X.
+# Decode shapes (N, K) and the M buckets (1, 2-4, 5-16, 17-32, 33-64) where
+# this GEMV beat the default selection of ``gemm.mm`` (Torch's skinny GEMM at
+# one row, the decode GEMM or hipBLASLt above) in cold-cache standalone sweeps
+# on MI350X.
 _PREFERRED_BUCKETS: dict[tuple[int, int], frozenset[int]] = {
     # Qwen3.8-Flash-Next, TP2 unless noted.
     (1280, 2560): frozenset({1, 4, 16}),  # shared-expert gate-up (TP1)
@@ -1135,7 +1303,15 @@ _PREFERRED_BUCKETS: dict[tuple[int, int], frozenset[int]] = {
     (7168, 3584): frozenset({4, 16}),
     (7168, 4224): frozenset({4, 16}),
     # GLM 5.3 Flash attention TP4.
-    (160, 4096): frozenset({4}),
+    # The DSA indexer's merged wk | weights_proj (2-16 rows) and the KPool
+    # compression gate (also the MTP layer's; 1-16 rows). MI350X, against
+    # hipBLASLt: 3.3 vs 6.3 us at 1 row, 4.4-5.0 vs 6.2-6.5 at 2-4 rows,
+    # 5.2-7.1 vs 8.4-9.0 at 6-16 rows.
+    (160, 4096): frozenset({4, 16}),
+    (128, 4096): frozenset({1, 4, 16}),
+    # GLM-5.3-Flash's MTP eh_proj on one rank (its TP shards are 4096x2048):
+    # 29%, 35% and 31% faster than hipBLASLt at 1, 2-4 and 8 rows on MI355X.
+    (4096, 8192): frozenset({1, 4, 16}),
     (288, 4096): frozenset({4, 16}),  # MoE router gate
     (4096, 1536): frozenset({4, 16}),
     # KDA o_proj, fused q|k|v|beta|f_a|g_a projection and output-gate up
@@ -1143,7 +1319,10 @@ _PREFERRED_BUCKETS: dict[tuple[int, int], frozenset[int]] = {
     # rows in cold-weight graph replay on MI350X (the o_proj ties it at 5-16).
     (4096, 2048): frozenset({1, 4, 16}),
     (6416, 4096): frozenset({1, 4, 16}),
-    (2048, 128): frozenset({1, 4, 16}),
+    # The gate's input is a column slice of the fused projection's rows, which
+    # only this GEMV takes as it is: at 17-64 rows its tall tiles measured
+    # faster than hipBLASLt on that slice in graph replay.
+    (2048, 128): frozenset({1, 4, 16, 32, 64}),
     # DeepSeek V4.1 Flash TP4.
     (32, 5120): frozenset({1, 4, 16}),
     # Attention QKV with the output gate, 8192-wide hidden.
@@ -1239,10 +1418,14 @@ def prefers_gluon_gemv_a16w16_gfx950(
             the rows where a tuned default measured faster than this GEMV;
             None counts as untuned.
     """
-    bucket = 1 if m == 1 else 4 if m <= 4 else 16 if m <= MAX_M else None
+    bucket = (
+        None
+        if not 1 <= m <= TALL_MAX_M
+        else 1 if m == 1 else 4 if m <= 4 else max(triton.next_power_of_2(m), 16)
+    )
     if bucket not in _PREFERRED_BUCKETS.get(
         (n, k), frozenset()
-    ) or m > _PREFERRED_LAST_M.get((n, k), MAX_M):
+    ) or m > _PREFERRED_LAST_M.get((n, k), TALL_MAX_M):
         return False
     first = _TUNED_DEFAULT_FIRST_M.get((n, k))
     return (
@@ -1261,7 +1444,7 @@ def launch_gluon_gemv_a16w16_gfx950(
     Args:
         x: ``[M, K]`` fp16/bf16 activations with unit inner stride (rows any
             number of elements apart, up to 2^30 elements in all),
-            ``1 <= M <= 16`` and ``K`` a multiple of 16.
+            ``1 <= M <= 64`` and ``K`` a multiple of 16.
         weight: Contiguous ``[N, K]`` weight in ``x``'s dtype.
         out: ``[M, N]`` destination in ``x``'s dtype with unit inner stride.
 
@@ -1390,7 +1573,7 @@ def warm_gluon_gemv_a16w16_gfx950(
     Args:
         n: Output columns of the weight.
         k: Reduction width of the weight.
-        row_counts: Row counts ``1 <= m <= MAX_M`` the caller launches.
+        row_counts: Row counts ``1 <= m <= TALL_MAX_M`` the caller launches.
         dtype: Activation and weight dtype (BF16 or FP16).
         device: The GPU the kernel runs on.
     """
@@ -1616,6 +1799,135 @@ def gluon_gated_norm_gemv_a16w16_tiling_gfx950(
     )
 
 
+def supports_gluon_gate_gemv_gated_norm_gfx950(
+    m: int, n: int, k: int, head_dim: int, cus: int
+) -> bool:
+    """Whether one launch runs ``rmsnorm_gated_sigmoid`` on ``m`` rows of
+    ``n // head_dim`` heads whose gate is the decode GEMV over ``k``.
+
+    Each program takes the GEMV's own MFMA tile for these rows (2 to 16 rows;
+    ``cus`` sets its tiling), whose columns must lie in one head, with the
+    four waves that spread a 128-wide head as the Triton gated norm does.
+    """
+    if not (
+        2 <= m <= MAX_M
+        and supports_gluon_gemv_a16w16_gfx950(m, n, k)
+        and head_dim == 128
+        and n % head_dim == 0
+    ):
+        return False
+    rows, block_m, _, _, _, num_warps = _config(m, n, k, cus)
+    return block_m == _MFMA_BLOCK_M and num_warps == NUM_WARPS and head_dim % rows == 0
+
+
+def launch_gluon_gate_gemv_gated_norm_gfx950(
+    x: torch.Tensor,
+    gate_input: torch.Tensor,
+    gate_weight: torch.Tensor,
+    norm_weight: torch.Tensor,
+    out: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    """Run ``out = rmsnorm_gated_sigmoid(x, gate_input @ gate_weight.T,
+    norm_weight)`` in one launch, with the decode GEMV's tiling.
+
+    Bitwise ``launch_gluon_gemv_a16w16_gfx950`` on ``gate_input`` followed by
+    ``rmsnorm_gated_sigmoid``: the gate takes that GEMV's MFMA tile and
+    rounding, the norm that Triton kernel's per-head order.
+
+    Args:
+        x: BF16 rows ``[M, N]`` to normalize (``N // head_dim`` heads) with
+            unit inner stride.
+        gate_input: BF16 ``[M, K]`` input of the gate projection with unit
+            inner stride (rows any multiple of 16 elements apart).
+        gate_weight: Contiguous BF16 gate projection weight ``[N, K]``.
+        norm_weight: ``[head_dim]`` weight of the per-head RMSNorm.
+        out: ``[M, N]`` BF16 destination with unit inner stride.
+        eps: Epsilon added to each per-head variance.
+
+    Returns:
+        ``out``.
+    """
+    if (
+        x.ndim != 2
+        or gate_input.ndim != 2
+        or gate_weight.ndim != 2
+        or out.ndim != 2
+        or norm_weight.ndim != 1
+    ):
+        raise ValueError("gate-projected gated norm expects 2D rows and a 1D norm")
+    m, n = x.shape
+    k = gate_input.shape[1]
+    head_dim = norm_weight.numel()
+    if (
+        x.dtype != torch.bfloat16
+        or not x.is_cuda
+        or x.stride(1) != 1
+        or gate_input.shape[0] != m
+        or gate_input.dtype != x.dtype
+        or gate_input.stride(1) != 1
+        or gate_weight.dtype != x.dtype
+        or not gate_weight.is_contiguous()
+        or tuple(gate_weight.shape) != (n, k)
+        or not norm_weight.is_contiguous()
+        or tuple(out.shape) != (m, n)
+        or out.dtype != x.dtype
+        or out.stride(1) != 1
+        or len(
+            {
+                x.device,
+                gate_input.device,
+                gate_weight.device,
+                norm_weight.device,
+                out.device,
+            }
+        )
+        != 1
+    ):
+        raise ValueError(
+            "expected BF16 [M, N] rows, a row-major [M, K] gate input, its "
+            "contiguous [N, K] weight, a [head_dim] norm and a row-major [M, N] out"
+        )
+    cus = torch.cuda.get_device_properties(x.device).multi_processor_count
+    if not supports_gluon_gate_gemv_gated_norm_gfx950(m, n, k, head_dim, cus):
+        raise ValueError(
+            f"gate-projected gated norm does not support M={m}, N={n}, K={k}, "
+            f"head_dim={head_dim}"
+        )
+    # Every offset is a 32-bit buffer offset in elements (bytes below 2^31).
+    if (
+        max(
+            (m - 1) * x.stride(0) + n,
+            (m - 1) * out.stride(0) + n,
+            (m - 1) * gate_input.stride(0) + k,
+        )
+        > _X_MAX_ELEMENTS
+    ):
+        raise ValueError("gate-projected gated norm rows overflow 32-bit offsets")
+    rows, _, block_n, block_k, _, num_warps = _config(m, n, k, cus)
+    gluon_gate_gemv_gated_norm_gfx950[(triton.cdiv(n, rows),)](
+        x,
+        gate_input,
+        gate_weight,
+        norm_weight,
+        out,
+        m,
+        n,
+        rows,
+        x.stride(0),
+        gate_input.stride(0),
+        out.stride(0),
+        eps,
+        K=k,
+        HEAD_DIM=head_dim,
+        BLOCK_M=_MFMA_BLOCK_M,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        num_warps=num_warps,
+    )
+    return out
+
+
 def supports_gluon_rmsnorm_gemv_a16w16_gfx950(m: int, n: int, k: int) -> bool:
     """Whether the RMSNorm GEMV runs ``m`` rows of width ``k`` into ``n``.
 
@@ -1623,7 +1935,7 @@ def supports_gluon_rmsnorm_gemv_a16w16_gfx950(m: int, n: int, k: int) -> bool:
     whole K iterations, on the four waves of ``rmsnorm_fused_parallel``'s
     Triton launch (its row layout depends on them).
     """
-    if not (m >= 2 and supports_gluon_gemv_a16w16_gfx950(m, n, k)):
+    if not (2 <= m <= MAX_M and supports_gluon_gemv_a16w16_gfx950(m, n, k)):
         return False
     block_k, num_warps = _mfma_k_step(k)
     k_iter = num_warps * block_k

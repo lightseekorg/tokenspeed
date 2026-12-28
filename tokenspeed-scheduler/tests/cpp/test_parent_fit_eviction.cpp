@@ -90,7 +90,8 @@ TEST(DeviceEvictionPlannerTest, RejectsInt64MaxDemandWithoutRoundingOverflow) {
     const std::array specs{
         CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 4, .block_granularity = kPage}};
     auto cache = MakeCoordinator(specs, kPage, pool, false, nullptr, nullptr, nullptr, false, false, 0);
-    const DeviceEvictionPlanner planner{cache.Store(), CheckpointAging{}, /*evicts_segments=*/false};
+    const DeviceEvictionPlanner planner{cache.Store(), cache.Evictor().GdsRanker(), CheckpointAging{},
+                                        /*evicts_segments=*/false};
     std::array<BlockPlacementDemand, 1> demand{};
     demand[0].any_bucket_blocks = std::numeric_limits<std::int64_t>::max();
     EXPECT_FALSE(planner.CouldFitAfterEviction(demand, [](std::size_t) { return 0; }, nullptr));
@@ -388,11 +389,17 @@ TEST(DeviceSegmentAdmissionTest, IneligibleWriteBackLayoutsStillEvictThroughTheB
         const CacheKey key{.group_id = 0, .content_hash = ContentHash{"old"}};
         auto block = device.AcquireBlock(0);
         cache.CacheDeviceBlock(block, key, 0, CacheBoundaryKind::kChunk, 1);
-        block.reset();
         // A cold request needs one parent per group, including the cached one.
         std::vector<BlockTable> tables(specs.size());
+        // On an unranked layout the walk discovers the pin and sets it aside.
+        const auto& index = cache.GroupPrefixIndex(0);
+        ASSERT_EQ(index.PotentiallyEvictableEntries(device), 1u);
+        ASSERT_FALSE(AdmitForTest(cache, tables, 1));
+        EXPECT_EQ(index.PotentiallyEvictableEntries(device), 0u);
+        block.reset();
+        EXPECT_EQ(index.PotentiallyEvictableEntries(device), 1u);
         ASSERT_TRUE(AdmitForTest(cache, tables, 1));
-        EXPECT_FALSE(cache.GroupPrefixIndex(0).Contains(device, key));
+        EXPECT_FALSE(index.Contains(device, key));
         cache.Free(tables);
     };
     const CacheGroupSpec full{.attn_kind = AttnKind::kFull, .block_granularity = kPage};
@@ -431,7 +438,8 @@ TEST_F(PinnedDeviceSubtreeTest, PlanningReportsPinsWithoutUpdatingTheTree) {
     const std::array demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{PrefixGranularity()}}};
     const auto prefix = cache.Prober().ProbePrefix({});
     const AdmissionPlanner planner{cache.Store(), demands, std::nullopt, std::nullopt, prefix, {}, {}, nullptr};
-    const DeviceEvictionPlanner evictions{cache.Store(), CheckpointAging{}, /*evicts_segments=*/true};
+    const DeviceEvictionPlanner evictions{cache.Store(), cache.Evictor().GdsRanker(), CheckpointAging{},
+                                          /*evicts_segments=*/true};
     std::pmr::monotonic_buffer_resource resource;
     const auto attempt = planner.Plan(evictions, &resource);
     ASSERT_TRUE(attempt.decisions);
@@ -585,8 +593,9 @@ TEST(DeviceSegmentAdmissionTest, AProtectedDescendantBlocksItsPathButLeavesASibl
     std::vector<BlockTable> tables(1);
     const std::array demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{kPage}}};
     const std::array claims{std::pair{0u, tip}};
-    const auto plan = planAdmission(cache.Store(), CheckpointAging{}, cache.Prober().ProbePrefix({}), demands,
-                                    std::nullopt, std::nullopt, {}, claims, /*evicts_segments=*/true);
+    const auto plan =
+        planAdmission(cache.Store(), cache.Evictor().GdsRanker(), CheckpointAging{}, cache.Prober().ProbePrefix({}),
+                      demands, std::nullopt, std::nullopt, {}, claims, /*evicts_segments=*/true);
     ASSERT_TRUE(plan);
     ASSERT_EQ(plan->eviction.victims.size(), 1u);
     ASSERT_EQ(plan->eviction.victims.front().members.size(), 1u);
@@ -705,6 +714,47 @@ std::vector<std::vector<Member>> VictimsOf(const AdmissionPlan& plan) {
     return victims;
 }
 
+TEST(DeviceSegmentAdmissionTest, PinnedChainKeepsAnInterleavedSiblingInVictimOrder) {
+    BlockPool device(6, {1});
+    BlockPool host(6, {1});
+    const std::array specs{CacheGroupSpec{.attn_kind = AttnKind::kFull, .block_granularity = kPage}};
+    auto cache = MakeCoordinator(specs, kPage, device, false, &host, nullptr, nullptr, false, true, 0);
+    auto& tree = cache.Store().Boundaries();
+    const std::vector<std::string> left{"root", "middle", "tip"};
+    const std::vector<std::string> right{"root", "sibling", "tail"};
+    const auto first = tree.LinkPublication(CompletedPages{.prefix_hashes = left, .first_new_prefix_page = 0});
+    const auto second = tree.LinkPublication(CompletedPages{.prefix_hashes = right, .first_new_prefix_page = 1});
+    const auto add = [&](const std::string& hash, int position, std::uint64_t epoch) {
+        auto block = device.AcquireBlock(0);
+        cache.CacheDeviceBlock(block, {.group_id = 0, .content_hash = ContentHash{hash}}, position,
+                               CacheBoundaryKind::kChunk, epoch);
+        return block;
+    };
+    // The pin skips middle immediately. The shared root ranks after the
+    // sibling, so the scan must still remember it is blocked.
+    add("root", 0, 4);
+    add("middle", 1, 2);
+    auto pin = add("tip", 2, 1);
+    add("sibling", 1, 3);
+    add("tail", 2, 6);
+    add("other", 0, 5);
+
+    BlockTable table;
+    const std::array demands{GroupDemand{.table = &table, .extent = DenseGrowth{3 * kPage}}};
+    const auto plan = [&]<typename Planner>() {
+        return planAdmissionWith<Planner>(cache.Store(), cache.Evictor().GdsRanker(), CheckpointAging{},
+                                          cache.Prober().ProbePrefix({}), demands, std::nullopt, std::nullopt, {}, {},
+                                          /*evicts_segments=*/true, nullptr);
+    };
+    const auto expected = plan.template operator()<WalkPlanner>();
+    ASSERT_TRUE(expected);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const auto ranked = plan.template operator()<DeviceEvictionPlanner>();
+        ASSERT_TRUE(ranked);
+        EXPECT_EQ(VictimsOf(*ranked), VictimsOf(*expected));
+    }
+}
+
 struct Request {
     std::vector<std::int32_t> tokens;
     std::vector<std::string> hashes;
@@ -740,11 +790,12 @@ protected:
         const std::vector<GroupDemand> replayed =
             Coordinator().Store().ReplayedDemands(Coordinator().Prober().ProbePrefix(probed), demands);
         const auto plan = [&]<typename Planner>(std::optional<std::int32_t> copy_in_point) {
-            return planAdmissionWith<Planner>(
-                Coordinator().Store(), Coordinator().History().CheckpointAgingFor(CacheTier::kDevice),
-                Coordinator().Prober().ProbePrefix(probed), replayed.empty() ? demands : replayed, computed,
-                copy_in_point, /*shapes=*/{}, /*planned_claim_locations=*/{},
-                /*evicts_segments=*/std::get<1>(GetParam()), nullptr);
+            return planAdmissionWith<Planner>(Coordinator().Store(), Coordinator().Evictor().GdsRanker(),
+                                              Coordinator().History().CheckpointAgingFor(CacheTier::kDevice),
+                                              Coordinator().Prober().ProbePrefix(probed),
+                                              replayed.empty() ? demands : replayed, computed, copy_in_point,
+                                              /*shapes=*/{}, /*planned_claim_locations=*/{},
+                                              /*evicts_segments=*/std::get<1>(GetParam()), nullptr);
         };
         const auto expect_same_plan = [&](std::optional<std::int32_t> copy_in_point) {
             const std::optional<AdmissionPlan> shortcut = plan.template operator()<CountingPlanner>(copy_in_point);
@@ -971,7 +1022,8 @@ protected:
             Coordinator().Store().ReplayedDemands(Coordinator().Prober().ProbePrefix(probed), demands);
         const auto plan = [&]<typename Planner>(std::optional<std::int32_t> copy_in_point) {
             return planAdmissionWith<Planner>(
-                Coordinator().Store(), Coordinator().History().CheckpointAgingFor(CacheTier::kDevice),
+                Coordinator().Store(), Coordinator().Evictor().GdsRanker(),
+                Coordinator().History().CheckpointAgingFor(CacheTier::kDevice),
                 Coordinator().Prober().ProbePrefix(probed), replayed.empty() ? demands : replayed, computed,
                 copy_in_point, /*shapes=*/{}, /*planned_claim_locations=*/{}, /*evicts_segments=*/false, nullptr);
         };

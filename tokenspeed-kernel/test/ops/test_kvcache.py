@@ -20,8 +20,10 @@
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 import torch
+from tokenspeed_kernel.ops.kvcache import zero_page_groups
 from tokenspeed_kernel.ops.kvcache.index_k_scale import (
     decode_index_k_scale,
     encode_index_k_scale,
@@ -126,7 +128,7 @@ def test_virtual_pages_to_local_table_matches_the_slot_translation(
 ) -> None:
     page = 64
 
-    def run(block, degree, dtype, shape, seed):
+    def run(block, degree, dtype, shape, seed, first=0):
         pages_per_block = block // page
         virtual = 1 + degree * 37
         generator = torch.Generator().manual_seed(seed)
@@ -135,6 +137,11 @@ def test_virtual_pages_to_local_table_matches_the_slot_translation(
         table[0, :4] = torch.tensor([-1, 0, pages_per_block - 1, virtual * pages_per_block])  # fmt: skip
         # A column slice: the translation reads any layout.
         table = table[:, : shape[1] - 3]
+        device_table = table.to(device)
+        if first:
+            # A mixed batch's decode rows: a dense table from an odd row on.
+            table = table[first:]
+            device_table = device_table.contiguous()[first:]
         for rank in range(degree):
             slots, owned = virtual_slots_to_local(
                 table.long() * page,
@@ -144,7 +151,7 @@ def test_virtual_pages_to_local_table_matches_the_slot_translation(
                 rank=rank,
             )
             out = virtual_pages_to_local_table(
-                table.to(device),
+                device_table,
                 pages_per_block=pages_per_block,
                 virtual_block_count=virtual,
                 degree=degree,
@@ -157,10 +164,11 @@ def test_virtual_pages_to_local_table_matches_the_slot_translation(
     run(128, 4, torch.int32, (7, 45), 1)
     run(64, 8, torch.int64, (3, 20), 2)
     run(256, 2, torch.int32, (5, 33), 3)
-    # The table's shape is a runtime value.
+    # The table's shape and alignment are runtime values.
     with assert_no_triton_compile(_translate_virtual_slots):
         run(128, 4, torch.int32, (9, 130), 4)
         run(128, 4, torch.int32, (1, 7), 5)
+        run(128, 4, torch.int32, (9, 130), 6, first=3)
 
 
 @pytest.mark.parametrize(
@@ -456,9 +464,6 @@ def test_zero_page_fields_large_admission_preserves_unselected_bytes(
 def test_zero_page_groups_clears_every_group_in_one_launch_without_recompiling(
     device: str,
 ) -> None:
-    import numpy as np
-    from tokenspeed_kernel.ops.kvcache import zero_page_groups
-
     # Mixed page strides and field counts, one field spanning several tiles.
     layouts = [
         [(2500, 42_000, 193), (5000, 42_000, 17_287)],
@@ -489,6 +494,102 @@ def test_zero_page_groups_clears_every_group_in_one_launch_without_recompiling(
         # Group, page and field counts vary per admission.
         run([[0], [1, 2, 3, 4], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]])
         run([[2], [], [7]])
+
+
+def test_zero_page_groups_vectorized_aligned_and_unaligned_paths(
+    device: str,
+) -> None:
+    """Verify vectorized 16-byte stores, mixed fallback, and compile reuse."""
+    # Group 0 uses 16-byte aligned bases, strides and sizes (sub-tile, exact
+    # tile, and multi-tile) to hit the vectorized 32-bit store path; Group 1
+    # mixes unaligned offsets and non-16-byte sizes in the same launch.
+    layouts = [
+        [
+            (64, 16_384, 48),
+            (256, 16_384, 4096),
+            (4608, 16_384, 10_256),
+            (16_384 * 6 + 128, 8192, 8192),
+        ],
+        [
+            (16_384 * 12 + 17, 5000, 49),
+            (16_384 * 12 + 128, 5000, 4113),
+            (16_384 * 12 + 4352, 5000, 68),
+        ],
+    ]
+    tables = [
+        torch.tensor(fields, dtype=torch.int64, device=device) for fields in layouts
+    ]
+    raw = torch.full((400_000,), 173, dtype=torch.uint8, device=device)
+
+    def check(arena: torch.Tensor, pages_by_group: list[list[int]]) -> None:
+        arena.fill_(173)
+        expected = arena.cpu()
+        groups = []
+        for pages, fields, table in zip(pages_by_group, layouts, tables, strict=True):
+            groups.append(
+                (np.array(pages, dtype=np.int32), table, max(x[2] for x in fields))
+            )
+            for page in pages:
+                for base, stride, size in fields:
+                    expected[base + stride * page : base + stride * page + size] = 0
+        zero_page_groups(arena, groups)
+        torch.testing.assert_close(arena.cpu(), expected, rtol=0, atol=0)
+
+    # 16-byte aligned slice (not 64-byte aligned) must share the compiled
+    # vectorized binary without recompiling across admission shapes.
+    assert_warmup_covers(
+        [_zero_page_groups_kernel],
+        lambda: check(raw, [[0, 2], [1]]),
+        lambda case: check(raw[case[0] :], case[1]),
+        [
+            (0, [[1, 3, 4], [0, 2, 5]]),
+            (16, [[0, 5], [3]]),
+            (32, [[2], []]),
+        ],
+    )
+    # Unaligned backing falls back cleanly to byte stores without corrupting
+    # leading or neighboring sentinel bytes.
+    check(raw[1:], [[0, 3], [1, 4]])
+    assert int(raw[0].item()) == 173
+
+
+def test_zero_page_groups_large_offset(device: str) -> None:
+    """Verify 64-bit offsets past 2**31 int32 words (8 GiB) on both paths."""
+    if torch.cuda.mem_get_info()[0] < 9 * 1024**3:
+        pytest.skip("large-offset test requires 9 GiB free")
+    # Exceed 2**31 in int32-word units (> 2**33 bytes) so both the vectorized
+    # int32 word offset and the unaligned byte offset require 64-bit math.
+    base = 2**33 + 64
+    stride = 16_384
+    aligned_size = 4608
+    unaligned_offset = base + 8192 + 3
+    unaligned_size = 4113
+    backing = None
+    try:
+        backing = torch.empty(base + 3 * stride, dtype=torch.uint8, device=device)
+        window_start = base - 64
+        backing[window_start:].fill_(173)
+        expected = backing[window_start:].cpu()
+        fields = [
+            (base, stride, aligned_size),
+            (unaligned_offset, stride, unaligned_size),
+        ]
+        table = torch.tensor(fields, dtype=torch.int64, device=device)
+        pages = [0, 2]
+        for page in pages:
+            for field_base, field_stride, size in fields:
+                rel = field_base + field_stride * page - window_start
+                expected[rel : rel + size] = 0
+        zero_page_groups(
+            backing,
+            [(np.array(pages, dtype=np.int32), table, max(x[2] for x in fields))],
+        )
+        torch.testing.assert_close(
+            backing[window_start:].cpu(), expected, rtol=0, atol=0
+        )
+    finally:
+        del backing
+        torch.cuda.empty_cache()
 
 
 def test_copy_page_fields_matches_host_expansion_without_recompiling(

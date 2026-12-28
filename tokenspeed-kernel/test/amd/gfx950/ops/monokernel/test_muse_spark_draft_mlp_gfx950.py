@@ -82,6 +82,16 @@ def _shared_inputs(launch: int, rows: int, present):
 
 
 @gluon.jit
+def _gu_task(mb, task, w):
+    """A whole gate/up task."""
+    K: gl.constexpr = draft_mlp.HIDDEN
+    KS: gl.constexpr = draft_mlp.GU_KS
+    tiles = draft_mlp.proj_issue(task, w, K, draft_mlp.GU_ROWS, KS)
+    x = draft_mlp.proj_poll(mb, task, "hc", K, KS, "gu")
+    draft_mlp.gu_compute(mb, task, tiles, x, "gu")
+
+
+@gluon.jit
 def draft_mlp_kernel(
     scratch,
     step,
@@ -134,34 +144,12 @@ def draft_mlp_kernel(
     _, has_conv0 = schedule.stage_task(PLAN, "conv0")
     free = not has_conv0
     if free:
-        draft_mlp.proj_task(
-            mb,
-            gu_task,
-            gu_w,
-            "hc",
-            "gpart",
-            draft_mlp.GU,
-            draft_mlp.HIDDEN,
-            draft_mlp.GU_ROWS,
-            draft_mlp.GU_KS,
-            "gu",
-        )
+        _gu_task(mb, gu_task, gu_w)
     task, active = schedule.stage_task(PLAN, "conv0")
     if active:
         draft_mlp.conv0_stage(mb, task, base, "hin", "cpart", "hc", "conv0")
     for i in range(gl.where(free, 1, 0), rounds):
-        draft_mlp.proj_task(
-            mb,
-            gu_task + i * G,
-            gu_w,
-            "hc",
-            "gpart",
-            draft_mlp.GU,
-            draft_mlp.HIDDEN,
-            draft_mlp.GU_ROWS,
-            draft_mlp.GU_KS,
-            "gu",
-        )
+        _gu_task(mb, gu_task + i * G, gu_w)
     # An act host issues its first down task's weight loads before act: act
     # waits for the last gate/up tasks anyway, and the down weights stream
     # meanwhile. (vmcnt counts in order: act's poll returns after them.)

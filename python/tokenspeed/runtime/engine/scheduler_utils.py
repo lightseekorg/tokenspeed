@@ -934,6 +934,22 @@ class CompactWindowTable(NamedTuple):
     columns: int
 
 
+class SlotBlockTable(NamedTuple):
+    """One cache group's incrementally updated slot-indexed GPU page table.
+
+    Attributes:
+        slot_table: Persistent ``[num_slots, max_cols]`` int32 device table.
+        row_slots: ``[rows]`` int32 request slot index per batch row.
+        row_pages: ``[rows]`` int32 valid page count per batch row.
+        columns: Logical absolute column width reported by the scheduler.
+    """
+
+    slot_table: torch.Tensor
+    row_slots: torch.Tensor
+    row_pages: torch.Tensor
+    columns: int
+
+
 class PackedBlockTables(NamedTuple):
     """One batch's per-group block tables, uploaded once.
 
@@ -983,15 +999,18 @@ def packed_block_tables_from_forward_op(
     max_page_id: int | None = None,
     max_page_ids: Mapping[str, int] | None = None,
     compact_group_ids: frozenset[str] = frozenset(),
+    skip_group_ids: frozenset[str] = frozenset(),
 ) -> PackedBlockTables:
     """Bridge the per-group block tables to GPU int32 tensors.
 
     Preserves absolute page indices, null holes (0), and ragged-row padding
     (-1). Groups listed in ``compact_group_ids`` stay in compact window form
     (``CompactWindowTable``) inside the same single H2D upload rather than
-    being expanded to full absolute column widths; all other groups expand
-    into one shared packed storage as before.
+    being expanded to full absolute column widths. All other groups occupy
+    one shared packed storage.
 
+    When every dense group's window covers its absolute width, the upload
+    already contains the final rows and needs no expansion.
     On Ascend 950, decode uploads compact windows when the transfer savings
     amortize expansion. Ascend uses the absolute upload for host mirrors and
     small savings. Other Ascend devices always use the absolute upload.
@@ -1026,6 +1045,9 @@ def packed_block_tables_from_forward_op(
         compact_group_ids: Optional group IDs to return as unexpanded
             ``CompactWindowTable`` views instead of dense expanded tables.
             Cannot be combined with ``host_tables=True``.
+        skip_group_ids: Optional cache group IDs already updated incrementally
+            outside this upload. Cannot overlap ``compact_group_ids`` or be
+            combined with ``host_tables=True``.
 
     Returns:
         Device and (with ``host_tables``) host per-group tensor views in
@@ -1040,6 +1062,10 @@ def packed_block_tables_from_forward_op(
         raise ValueError("pass max_page_id or max_page_ids, not both")
     if compact_group_ids and host_tables:
         raise ValueError("compact_group_ids cannot be combined with host_tables")
+    if skip_group_ids and host_tables:
+        raise ValueError("skip_group_ids cannot be combined with host_tables")
+    if skip_group_ids & compact_group_ids:
+        raise ValueError("skip_group_ids cannot overlap compact_group_ids")
     strict_validation = (
         expected_group_ids is not None
         or max_page_id is not None
@@ -1096,6 +1122,16 @@ def packed_block_tables_from_forward_op(
                 "compact_group_ids contains unknown cache groups: "
                 f"{sorted(unknown_compact)}"
             )
+    if skip_group_ids:
+        unknown_skip = skip_group_ids - {key for key, _, _ in ordered_items}
+        if unknown_skip:
+            raise ValueError(
+                "skip_group_ids contains unknown cache groups: "
+                f"{sorted(unknown_skip)}"
+            )
+        ordered_items = [
+            item for item in ordered_items if item[0] not in skip_group_ids
+        ]
     if strict_validation:
         for group_id, arr, _ in ordered_items:
             if not isinstance(arr, np.ndarray):
@@ -1219,7 +1255,9 @@ def packed_block_tables_from_forward_op(
         staged, compact_offsets = _stage_packed_tables_with_compact(
             packable, compact_items, total, pin_memory=pin_memory
         )
-        packed = staged.to(device, non_blocking=True)
+        # Keep the host mirror independent of in-place state row padding,
+        # even when the destination device is also CPU.
+        packed = staged.to(device, non_blocking=True, copy=host_tables)
         for key, fc_off, win_off, rows, width, columns in compact_offsets:
             compact_out[key] = CompactWindowTable(
                 windows=packed[win_off : win_off + rows * width].view(rows, width),

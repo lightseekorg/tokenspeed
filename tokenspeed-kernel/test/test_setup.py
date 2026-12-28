@@ -42,13 +42,13 @@ SETUP_PY = Path(__file__).parents[1] / "python" / "setup.py"
 REQUIREMENTS_DIR = SETUP_PY.parent / "requirements"
 
 
-def _capture_setup_kwargs(monkeypatch, backend: str) -> dict:
+def _capture_setup_kwargs(monkeypatch, backend: str, setup_py: Path = SETUP_PY) -> dict:
     setup_kwargs = {}
     monkeypatch.setenv("TOKENSPEED_KERNEL_BACKEND", backend)
     monkeypatch.setattr(
         setuptools, "setup", lambda **kwargs: setup_kwargs.update(kwargs)
     )
-    runpy.run_path(str(SETUP_PY))
+    runpy.run_path(str(setup_py))
     return setup_kwargs
 
 
@@ -599,3 +599,31 @@ def test_pep517_wheel_and_editable_builds_skip_nested_pip(
     assert backend.build_wheel(str(tmp_path)) == "tokenspeed_kernel.whl"
     assert backend.build_editable(str(tmp_path)) == "tokenspeed_kernel.whl"
     assert built_ext == ["build_ext", "build_ext"]
+
+
+def test_build_reload_rejects_unknown_groups_or_installed_output(monkeypatch, tmp_path):
+    # Exercise the actual output path even on hosts without a CUDA installation.
+    for name in ("setup.py", "_build_backend.py"):
+        shutil.copyfile(SETUP_PY.parent / name, tmp_path / name)
+    shutil.copytree(REQUIREMENTS_DIR, tmp_path / "requirements")
+    command = _capture_setup_kwargs(monkeypatch, "cuda", tmp_path / "setup.py")[
+        "cmdclass"
+    ]["build_reload"]
+    build = command(setuptools.Distribution())
+    build.groups = "rope,missing"
+    with pytest.raises(ValueError, match="missing"):
+        build.ensure_finalized()
+
+    build.groups = "rope"
+    build.ensure_finalized()
+    monkeypatch.setenv("TOKENSPEED_RELOAD_DIR", "relative")
+    with pytest.raises(ValueError, match="absolute directory"):
+        build.run()
+
+    installed = tmp_path / "tokenspeed_kernel/thirdparty/cuda/objs/rope"
+    installed.mkdir(parents=True)
+    alias = tmp_path / "alias"
+    alias.symlink_to(installed, target_is_directory=True)
+    monkeypatch.setenv("TOKENSPEED_RELOAD_DIR", str(alias))
+    with pytest.raises(ValueError, match="installed CUDA"):
+        build.run()

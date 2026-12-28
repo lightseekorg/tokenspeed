@@ -69,6 +69,7 @@ from tokenspeed_kernel.ops.attention.dsv41.triton import (
     pack_index_inputs,
     quantize_index_queries,
     safe_metadata,
+    safe_metadata_with_invalid_flag,
 )
 from tokenspeed_kernel.platform import (
     ArchVersion,
@@ -405,7 +406,7 @@ def _paged_geometry(
     geometry = index_metadata.paged.get(key) if index_metadata is not None else None
     if geometry is not None:
         return geometry.acquire()
-    table, lengths = safe_metadata(
+    table, lengths, has_invalid = safe_metadata_with_invalid_flag(
         block_table, valid_lengths, cache.shape[0], capacity, page_size
     )
     context_lens = lengths[:, None]
@@ -435,9 +436,9 @@ def _paged_geometry(
     )
     if index_metadata is not None:
         index_metadata.paged[key] = IndexGeometry(
-            (table, lengths, context_lens, schedule, indices)
+            (table, lengths, context_lens, schedule, indices, has_invalid)
         )
-    return table, lengths, context_lens, schedule, indices
+    return table, lengths, context_lens, schedule, indices, has_invalid
 
 
 def _paged_scores(
@@ -464,7 +465,7 @@ def _paged_scores(
             None,
         )
     api = _api(queries)
-    table, lengths, context_lens, schedule, indices = _paged_geometry(
+    table, lengths, context_lens, schedule, indices, has_invalid = _paged_geometry(
         api,
         cache,
         block_table,
@@ -509,7 +510,7 @@ def _paged_scores(
         # rows are unspecified past the context, as the cleaned copy is past
         # its last live tile, so only holes before end need -inf.
         mask_invalid_table_pages(
-            logits, lengths, block_table, cache.shape[0], page_size
+            logits, lengths, block_table, cache.shape[0], page_size, has_invalid
         )
         return _padded_rows(logits, alignment), lengths, None
     return (
@@ -684,7 +685,7 @@ def _dense_scores(
     },
     capability=CapabilityRequirement(
         min_arch_version=ArchVersion(10, 0),
-        max_arch_version=ArchVersion(10, 3),
+        max_arch_version=ArchVersion(10, 7),
         vendors=frozenset({"nvidia"}),
     ),
     priority=Priority.SPECIALIZED,
@@ -924,7 +925,7 @@ def _finish_tile(
     traits={"native_indexer": frozenset({True})},
     capability=CapabilityRequirement(
         min_arch_version=ArchVersion(10, 0),
-        max_arch_version=ArchVersion(10, 3),
+        max_arch_version=ArchVersion(10, 7),
         vendors=frozenset({"nvidia"}),
     ),
     priority=Priority.SPECIALIZED,

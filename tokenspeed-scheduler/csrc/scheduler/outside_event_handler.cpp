@@ -182,7 +182,7 @@ void Scheduler::publishCompletedPages(Request& request) {
         /*preserve_source_blocks=*/false, /*publish_to_cache=*/config_.PublishesCompletedPages());
     auto [first_store_page, pinned_sources] = prepareSharedL2Writes(request, progress, completed);
     if (completed.completed_pages) {
-        registerKvEventPublication(request, progress.prefix_hashes, *completed.completed_pages);
+        kv_events_.RegisterPublication(request, progress.prefix_hashes, *completed.completed_pages);
         coordinator_.CacheCompletedBlocks(request.BlockTablesRef(), completed, progress.access_epoch);
     }
     // The end state this finish publishes supersedes the checkpoint the turn
@@ -529,7 +529,8 @@ void Scheduler::handleEvent(const cache::RestoreDone& event) {
         // again first -- the prefix chain and any tail a State checkpoint of
         // the image sits at -- as a first chunk does for the load-backs it
         // issues.
-        registerKvEventRestore(*request, restoring->resources.cache_progress.prefix_hashes, restoring->kv_event_tails);
+        kv_events_.RegisterRestore(*request, restoring->resources.cache_progress.prefix_hashes,
+                                   restoring->kv_event_tails);
     }
     TierTransferManager::RestoredSlots slots =
         tier_transfers_.CompleteSnapshotRestore(event.op_id, /*publish=*/resumes);

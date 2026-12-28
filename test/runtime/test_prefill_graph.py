@@ -276,6 +276,7 @@ class TestPrefillCaptureStreamTest:
                     wrapper,
                     NULL_MEMORY_DELTA_OBSERVER.measure("prefill"),
                     num_warmup=owner.num_warmup,
+                    archive=None,
                 )
                 assert (owner.warmed_streams) == ({int(capture.stream.cuda_stream)})
                 torch.testing.assert_close(output.hidden_states, owner.values * 2)
@@ -1184,7 +1185,9 @@ class TestCaptureFailureIsLoudTest:
             )
         )
 
-        def _capture_all_buckets(_decode_wrapper, _entries, _observer):
+        def _capture_all_buckets(
+            _decode_wrapper, _entries, _observer, _prefill_archive
+        ):
             if raises is not None:
                 raise raises
 
@@ -1892,6 +1895,7 @@ class TestPrefillRoleGraphsTest:
         peer=None,
         role: str = "prefill",
         padded_replay: bool = False,
+        prefill_archive=None,
         max_logits_mb: int = 512,
     ):
         """Run the boot check with emulated peers holding ``peer(local)``
@@ -1930,7 +1934,10 @@ class TestPrefillRoleGraphsTest:
             deepseek_v4_indexer_prefill_max_logits_mb=max_logits_mb,
         )
         device._check_prefill_graph_startup(
-            owner, server_args, SimpleNamespace(dsa_padded_prefill_replay=padded_replay)
+            owner,
+            server_args,
+            SimpleNamespace(dsa_padded_prefill_replay=padded_replay),
+            prefill_archive,
         )
         return groups
 
@@ -2035,6 +2042,27 @@ class TestPrefillRoleGraphsTest:
                 peer=lambda _: peer,
             )
 
+    @pytest.mark.parametrize("role", ["null", "prefill"])
+    def test_ranks_compare_the_archive_selected_at_boot(
+        self, monkeypatch, tmp_path, role
+    ):
+        from tokenspeed_kernel.graph_archive import GraphArchive
+
+        owner = self._planning_owner(enforce_eager=False)
+        save = GraphArchive(tmp_path, rank=0, loading=False)
+        load = GraphArchive(tmp_path, rank=1, loading=True)
+        peer = self._agreed_tuple(monkeypatch, owner, role=role, prefill_archive=save)
+        for archive in (None, load):
+            with pytest.raises(RuntimeError, match="TOKENSPEED_PREFILL_GRAPH_SAVE"):
+                self._check_plan(
+                    monkeypatch,
+                    owner,
+                    world_size=2,
+                    role=role,
+                    prefill_archive=archive,
+                    peer=lambda _: peer,
+                )
+
     def test_warmup_agreement_preserves_the_role_specific_plan_checks(
         self, monkeypatch
     ):
@@ -2120,7 +2148,7 @@ def test_all_capture_stages_warm_the_execution_stream():
             if stage == "bucket":
                 owner._run_inner = lambda bucket: (forward(), None)
                 cap, result = owner._capture_bucket(
-                    17, wrapper, observer(), num_warmup=owner.num_warmup
+                    17, wrapper, observer(), num_warmup=owner.num_warmup, archive=None
                 )
                 output = result.hidden_states
             elif stage == "encoder":

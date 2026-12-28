@@ -40,11 +40,9 @@ def proposal_features(q_max, q_sel, excl_mass, has_q):
 def observed_labels(has_q, ended, accepted, qlens, width):
     """accepted includes the correction/bonus; shortened boundaries are censored."""
     k = torch.arange(width, device=accepted.device)[None, :]
+    valid = has_q[:, None] if has_q.ndim == 1 else has_q
     observed = (
-        has_q[:, None]
-        & ~ended[:, None]
-        & (k < accepted[:, None])
-        & (k < qlens[:, None] - 1)
+        valid & ~ended[:, None] & (k < accepted[:, None]) & (k < qlens[:, None] - 1)
     )
     return observed, (k < accepted[:, None] - 1).float()
 
@@ -107,6 +105,7 @@ class OnlineVerifyCalibration:
         self.pred_a = torch.zeros_like(self.features)
         self.logits = torch.zeros_like(self.features)
         self.has_q = torch.zeros(max_bs, dtype=torch.bool, device=device)
+        self.position_has_q = torch.zeros((max_bs, k), dtype=torch.bool, device=device)
 
     def observation_state(self):
         """Tensors mutated by observe_step, including a possible refit."""
@@ -122,6 +121,7 @@ class OnlineVerifyCalibration:
     def discard_observations(self):
         """Start a fresh fitting window without replacing captured buffers."""
         self.has_q.zero_()
+        self.position_has_q.zero_()
         self.info.zero_()
         self.grad.zero_()
         self.counts.zero_()
@@ -138,6 +138,7 @@ class OnlineVerifyCalibration:
             row_has_q = has_q
         else:
             pos_valid = has_q
+            # A missing later proposal must not censor earlier observations.
             row_has_q = has_q.all(1)
         # Only positions without a valid proposal law through that step use the
         # conservative 1.0 fallback; earlier valid positions stay strictly causal.
@@ -146,6 +147,9 @@ class OnlineVerifyCalibration:
         self.surprise[:bs].copy_(surprise)
         self.logits[:bs].copy_(logits)
         self.pred_a[:bs].copy_(pred_a)
+        self.position_has_q[:bs].copy_(
+            pos_valid.expand(-1, self.position_has_q.shape[1])
+        )
         self.has_q[:bs].copy_(row_has_q)
         return self.pred_a[:bs]
 
@@ -157,7 +161,7 @@ class OnlineVerifyCalibration:
         bs = accepted.numel()
         f, e, p = self.features[:bs], self.surprise[:bs], self.pred_a[:bs]
         observed, label = observed_labels(
-            self.has_q[:bs], ended, accepted, qlens, f.shape[1]
+            self.position_has_q[:bs], ended, accepted, qlens, f.shape[1]
         )
         obs = observed.float()
         w = obs * p * (1 - p)

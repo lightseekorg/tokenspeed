@@ -432,7 +432,9 @@ def preprocess_mxfp8_mxfp4_weights(
                 )
                 yield f"{module}.weight_scale_inv", mxfp8_scale_exponents(scale)
             else:
-                pending_scales[module] = tensor
+                # The stream owns ``tensor`` only until the next one is
+                # requested: the half of a pair that waits is kept as a copy.
+                pending_scales[module] = tensor.clone()
             continue
 
         if leaf == "weight":
@@ -454,7 +456,7 @@ def preprocess_mxfp8_mxfp4_weights(
                     yield name, qweight
                     yield f"{module}.weight_scale_inv", e8m0
                 else:
-                    pending_bf16[module] = tensor
+                    pending_bf16[module] = tensor.clone()
             continue
 
         yield name, tensor
