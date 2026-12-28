@@ -143,8 +143,9 @@ fn is_range_accessible_in_reader(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HugeTlbKind {
     /// Confirmed not to overlap any `VM_HUGETLB` mapping (either every
-    /// overlapping VMA in `/proc/self/maps` is anonymous with `inode == 0`, or
-    /// `/proc/self/smaps` was read cleanly with no `VmFlags: ht` overlap).
+    /// overlapping VMA in `/proc/self/maps` is anonymous with device `00:00`
+    /// and inode `0`, or `/proc/self/smaps` was read cleanly with no
+    /// `VmFlags: ht` overlap).
     Ordinary,
     /// Confirmed to overlap a `VM_HUGETLB` mapping (`VmFlags: ... ht ...` in
     /// `/proc/self/smaps`).
@@ -184,11 +185,14 @@ pub fn is_hugetlb_range(address: usize, len: usize) -> bool {
 /// the unregistered `O_DIRECT` path (falling back lazily to bounce I/O only on
 /// runtime `-EFAULT`).
 ///
-/// Pre-filters against `/proc/self/maps` first (no page-table walk): because
-/// every Linux HugeTLB mapping — including anonymous `MAP_HUGETLB`
-/// (`/anon_hugepage (deleted)`) — is backed by a `hugetlbfs` inode
-/// (`inode != 0`), queried ranges that overlap only anonymous (`inode == 0`)
-/// VMAs return [`HugeTlbKind::Ordinary`] without opening `/proc/self/smaps`.
+/// Pre-filters against `/proc/self/maps` first (no page-table walk): pure
+/// anonymous mappings carry device `00:00` and inode `0`, whereas Linux
+/// HugeTLB mappings (anonymous `MAP_HUGETLB` `/anon_hugepage (deleted)`,
+/// `hugetlbfs`/`memfd`, and SysV `SHM_HUGETLB` — whose first segment in an IPC
+/// namespace has `shmid`/inode `0` with a non-zero device such as `00:01`)
+/// carry a non-zero device or inode. Queried ranges that overlap only
+/// `dev == 00:00 && inode == 0` VMAs return [`HugeTlbKind::Ordinary`] without
+/// opening `/proc/self/smaps`.
 ///
 /// If `/proc/self/smaps` cannot be opened or read, any valid range not already
 /// ruled out as anonymous by `/proc/self/maps` returns [`HugeTlbKind::Unknown`]
@@ -297,11 +301,15 @@ fn parse_maps_vma_entry(line: &[u8]) -> Option<(usize, usize, bool)> {
         return None;
     }
     let _offset = fields.next();
-    let _dev = fields.next();
-    // Linux HugeTLB VMAs (anonymous MAP_HUGETLB, SysV SHM_HUGETLB, memfd, and
-    // hugetlbfs files) always carry a non-zero inode. Treat a missing or
-    // non-"0" inode conservatively as file-backed so `/proc/self/smaps` runs.
-    let file_backed = fields.next() != Some(b"0");
+    let dev = fields.next();
+    let inode = fields.next();
+    // Pure anonymous VMAs have device `00:00` and inode `0`. Linux HugeTLB
+    // mappings (anonymous MAP_HUGETLB `/anon_hugepage`, hugetlbfs/memfd files,
+    // and SysV SHM_HUGETLB whose first segment in an IPC namespace reports
+    // shmid/inode `0` on a non-zero device such as `00:01`) always carry a
+    // non-zero device or inode. Treat missing or unexpected columns
+    // conservatively as file-backed so `/proc/self/smaps` runs.
+    let file_backed = dev != Some(b"00:00") || inode != Some(b"0");
     Some((vma_start, vma_end, file_backed))
 }
 
@@ -1294,6 +1302,7 @@ mod tests {
               00004000-00008000 rw-p 00000000 00:00 0\n\
               00008000-0000c000 rw-p 00000000 00:00 0 [heap]\n\
               00010000-00012000 rw-s 00000000 00:0e 98765 /anon_hugepage (deleted)\n\
+              00014000-00016000 rw-s 00000000 00:01 0 /SYSV00000000 (deleted)\n\
               00020000-00022000 rw-p 00000000 08:01 55555 /tmp/nonutf8-\xff-file\n\
               00030000-00032000 rw-p\n\
               00040000-00042000 rw-s 00000000 00:0e 77777 /anon_hugepage (deleted)\n",
@@ -1321,8 +1330,11 @@ mod tests {
         // Empty / overflowing ranges skip `smaps`.
         assert!(!check(&[(0x10000, 0), (usize::MAX, 0x1000)]));
 
-        // Anonymous MAP_HUGETLB VMA (`inode != 0`) triggers the `smaps` check.
+        // Anonymous MAP_HUGETLB VMA (`dev != 00:00` and `inode != 0`) triggers `smaps`.
         assert!(check(&[(0x10000, 0x1000)]));
+        // SysV SHM_HUGETLB segment with shmid/inode 0 but non-zero device (`00:01`)
+        // must also trigger `smaps`.
+        assert!(check(&[(0x14000, 0x1000)]));
         // Mixed anonymous + HugeTLB query triggers `smaps` only for the latter.
         assert_eq!(
             super::maps_file_backed_mask(
