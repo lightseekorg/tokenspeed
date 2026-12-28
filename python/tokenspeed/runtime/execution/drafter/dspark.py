@@ -21,8 +21,8 @@ Static Markov head and fixed verify window. Each Markov step uses the shared
 sampler, on this rank's vocabulary shard when the sampled rows stay sharded.
 Greedy point proposals take each step's argmax instead and record no q, over
 this rank's shard when the shards tile the vocabulary: every step in one
-launch where the head's group prepared the one-launch walk and the rows fit
-it, otherwise a launch and a key exchange a step.
+launch where the head's group prepared the one-launch walk (BF16 logits) and
+the rows fit it, otherwise a launch and a key exchange a step.
 No confidence head / SPS-STS / ragged verify.
 """
 
@@ -133,10 +133,11 @@ class DSpark(DFlash):
         """The head group's one-launch greedy walk, or None to keep a launch
         and a key exchange per step.
 
-        Collective over the head's group: the padded shard width, the Markov
-        rank and the group's route decide alike on every rank. Taken where
-        the group's performance route is Iris and its all-reduce is prepared
-        (the word MAX's); the board comes out of that heap's headroom.
+        Collective over the head's group: the logits dtype, the padded shard
+        width, the Markov rank and the group's route decide alike on every
+        rank. Taken where the group's performance route is Iris and its
+        all-reduce is prepared (the word MAX's); the board comes out of that
+        heap's headroom.
         """
         from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
 
@@ -145,7 +146,8 @@ class DSpark(DFlash):
         markov_rank = int(self.markov_head.markov_w1.weight.shape[1])
         backend = get_global_backend()
         if (
-            iris_markov_walk_rows(len(group), columns, markov_rank) == 0
+            not self._projects_bf16_block_logits()
+            or iris_markov_walk_rows(len(group), columns, markov_rank) == 0
             or not isinstance(backend, AutoBackend)
             or not backend.can_prepare_all_reduce_buffers(group, torch.bfloat16)
         ):
@@ -161,6 +163,17 @@ class DSpark(DFlash):
                 global_server_args_dict["distributed_timeout_seconds"]
             ),
         )
+
+    def _projects_bf16_block_logits(self) -> bool:
+        """Whether the greedy walk's block logits are BF16, which the
+        one-launch walk reads.
+
+        They are the processor's shard projection (``sampled_shard_dtype``).
+        A processor that projects the BF16 head into FP32, as Ergo's does,
+        keeps the step loop, which reads FP32 and so keeps that precision.
+        """
+        processor = self.logits_processor
+        return processor.sampled_shard_dtype(self.lm_head) == torch.bfloat16
 
     def _markov_shard_fits(self) -> bool:
         """Whether a Markov step can run on this rank's raw head shard (see ``keep_draft_logits_vocab_sharded``)."""

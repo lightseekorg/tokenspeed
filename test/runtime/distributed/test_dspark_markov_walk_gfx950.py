@@ -25,7 +25,8 @@ as startup does, then a drafter's one-launch walk
 (``DSpark.prepare_communication``). Its walks draw the tokens of a drafter
 that keeps a shard-key launch and a word MAX a step, bit for bit, eagerly
 and under CUDA-graph replay, across shards whose rows tie, hold NaN or
-infinities; rows past the walk's keep the step loop.
+infinities; rows past the walk's keep the step loop, as does a head whose
+processor projects FP32 logits (Ergo's).
 """
 
 import os
@@ -52,7 +53,7 @@ _VOCAB, _RANK, _WIDTH, _HIDDEN = WORLD * 4096, 512, 7, 64
 _ROWS = 17
 
 
-def _drafter(mapping: Mapping, device: torch.device):
+def _drafter(mapping: Mapping, device: torch.device, *, fp32_logits: bool):
     from test.runtime.block_draft_test_utils import bind_greedy_block
 
     from transformers import PretrainedConfig
@@ -61,6 +62,7 @@ def _drafter(mapping: Mapping, device: torch.device):
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessor
     from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
     from tokenspeed.runtime.models.dspark import VanillaMarkov
+    from tokenspeed.runtime.models.ergo import ErgoLogitsProcessor
 
     tp = {
         "tp_rank": mapping.attn.tp_rank,
@@ -68,7 +70,9 @@ def _drafter(mapping: Mapping, device: torch.device):
         "tp_group": mapping.attn.tp_group,
     }
     drafter = DSpark.__new__(DSpark)
-    drafter.logits_processor = LogitsProcessor(
+    drafter.logits_processor = (
+        ErgoLogitsProcessor if fp32_logits else LogitsProcessor
+    )(
         PretrainedConfig(vocab_size=_VOCAB),
         dp_lm_head_tp=False,
         attn_tp_size=mapping.attn.tp_size,
@@ -116,8 +120,8 @@ def _block_logits(seed: int) -> torch.Tensor:
 def _check_walk(mapping: Mapping, device: torch.device) -> None:
     rank = mapping.attn.tp_rank
     torch.manual_seed(11)
-    walker = _drafter(mapping, device)
-    stepper = _drafter(mapping, device)
+    walker = _drafter(mapping, device, fp32_logits=False)
+    stepper = _drafter(mapping, device, fp32_logits=False)
     weight = walker.markov_head.markov_w2.weight
     for column in range(5, _VOCAB, _VOCAB // WORLD):
         weight[column].copy_(weight[5])
@@ -186,6 +190,33 @@ def _check_walk(mapping: Mapping, device: torch.device) -> None:
     assert not walk.slots.any()
 
 
+def _check_fp32_projection(mapping: Mapping, device: torch.device) -> None:
+    """A head projected into FP32 keeps the step loop on a group that
+    prepares the walk, and draws the step loop's tokens."""
+    rank = mapping.attn.tp_rank
+    torch.manual_seed(13)
+    walker = _drafter(mapping, device, fp32_logits=True)
+    stepper = _drafter(mapping, device, fp32_logits=True)
+    stepper.markov_head.load_state_dict(walker.markov_head.state_dict())
+    generator = torch.Generator().manual_seed(17)
+    weight = torch.randn(_VOCAB, _HIDDEN, generator=generator).bfloat16()
+    shard = _VOCAB // WORLD
+    for drafter in (walker, stepper):
+        drafter.lm_head.weight.copy_(weight[rank * shard : (rank + 1) * shard])
+    walker.prepare_communication()
+    assert walker._markov_walk is None
+    hidden = torch.randn(_ROWS, _WIDTH - 1, _HIDDEN, generator=generator)
+    hidden = hidden.bfloat16().to(device)
+    anchors = torch.arange(_ROWS, dtype=torch.int32, device=device) * 577
+    expected = anchors.new_empty(_ROWS, _WIDTH)
+    actual = anchors.new_empty(_ROWS, _WIDTH)
+    for count in (_ROWS - 1, 1):
+        stepper._sample_block(hidden[:count], anchors[:count, None], expected[:count])
+        actual.fill_(-1)
+        walker._sample_block(hidden[:count], anchors[:count, None], actual[:count])
+        assert torch.equal(actual[:count], expected[:count]), count
+
+
 def _worker(rank: int, rendezvous: str) -> None:
     from tokenspeed.runtime.distributed.comm_backend.registry import (
         initialize_comm_backend,
@@ -223,6 +254,7 @@ def _worker(rank: int, rendezvous: str) -> None:
         assert prepare_word_max(mapping.attn.tp_group, _ROWS, backend=None)
         with torch.inference_mode():
             _check_walk(mapping, device)
+            _check_fp32_projection(mapping, device)
     finally:
         dist.barrier()
         dist.destroy_process_group()

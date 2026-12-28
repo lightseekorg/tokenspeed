@@ -4215,8 +4215,9 @@ write back and invalidate L2 in every program.
 step of a vocab-sharded DSpark Markov walk in one launch,
 `gluon_draft_markov_walk_gfx950`, which exchanges each step's keys with the
 head's group itself. The DSpark drafter prepares it on the head's TP group
-(`prepare_iris_markov_walk`) and takes it for the rows it fits; larger batches
-keep one step launch and one word MAX a step.
+(`prepare_iris_markov_walk`) when the head projects BF16 logits and takes it
+for the rows it fits; FP32 projections and larger batches keep one step
+launch and one word MAX a step.
 
 #### Contract
 
