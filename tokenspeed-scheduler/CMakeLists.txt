@@ -53,6 +53,7 @@ add_library(tokenspeed_scheduler_core STATIC
     csrc/scheduler/operations/forward.cpp
     csrc/scheduler/operations/group_demands.cpp
     csrc/scheduler/operations/prefill_chunk.cpp
+    csrc/scheduler/operations/retraction.cpp
 
     csrc/scheduler/capacity_model.cpp
     csrc/scheduler/held_write_backs.cpp
