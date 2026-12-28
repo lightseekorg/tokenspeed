@@ -75,6 +75,15 @@ and run the following with Python 3.11 or later. No GPU or model code is require
 python3 benchmarks/checkpoint_shapes.py "$HF_ID" --output layout.json
 ```
 
+We generated checkpoint layouts with the following `HF_ID` values.
+
+- `deepseek-ai/DeepSeek-V4.1-Flash-1214`
+- `nvidia/DeepSeek-V4.1-Flash-NVFP4`
+- `MiniMaxAI/MiniMax-M3.1-Flash`
+- `thinkingmachines/Inkling-NVFP4`
+- `moonshotai/Kimi-K2.7-Code`
+- `nvidia/Kimi-K3.1-Pro-NVFP4`
+
 The script resolves `--revision` (default `main`) to a commit and records it in
 the JSON. It reads the shard index and requests only the safetensors headers.
 Pass `--ranks 4 8` to record benchmark world sizes instead of the default
