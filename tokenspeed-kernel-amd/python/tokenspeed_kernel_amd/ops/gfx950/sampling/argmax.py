@@ -619,7 +619,7 @@ def launch_gluon_vocab_parallel_argmax_keys_gfx950(
         logits: Logits ``[M, N]`` of the shard: FP16, BF16 or FP32 rows with
             unit column stride and ``N >= 4096``.
         vocab_offset: Global index of column 0.
-        out: Contiguous INT64 destination ``[M]``.
+        out: Contiguous INT64 destination ``[M]`` on the logits' device.
         warm_variants: Also compile, without launching, the launch of every
             other row tier.
 
@@ -636,8 +636,8 @@ def launch_gluon_vocab_parallel_argmax_keys_gfx950(
     M, N = logits.shape
     if not 0 <= vocab_offset <= 0xFFFFFFFF - N:
         raise ValueError("global vocabulary indices must fit in 32 bits")
-    if out.stride(0) != 1:
-        raise ValueError("argmax keys must be contiguous")
+    if out.stride(0) != 1 or out.device != logits.device:
+        raise ValueError("argmax keys must be contiguous on the logits' device")
     if M == 0:
         return out
     if warm_variants:

@@ -146,3 +146,24 @@ def test_selected_keys_match_the_argmax_and_packing(dtype, rows, shard_width) ->
     actual.fill_(3)
     selected_keys(wide[:, :shard_width], vocab_offset=offset, out=actual)
     assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("entry", ["family_op", "portable"])
+def test_strided_or_foreign_key_buffers_are_rejected(entry) -> None:
+    """Every solution writes the keys at unit stride, so a strided ``out``
+    would overwrite the elements between its rows: it raises instead, as does
+    ``out`` on another device, and neither is written."""
+    from tokenspeed_kernel.ops.sampling import (
+        vocab_parallel_argmax_keys as selected_keys,
+    )
+
+    keys = selected_keys if entry == "family_op" else vocab_parallel_argmax_keys
+    logits = torch.randn(4, 8192, device="cuda", dtype=torch.bfloat16)
+    storage = torch.full((8,), 3, dtype=torch.int64, device="cuda")
+    with pytest.raises(ValueError, match="contiguous"):
+        keys(logits, vocab_offset=0, out=storage[::2])
+    assert torch.all(storage == 3)
+    host = torch.full((4,), 3, dtype=torch.int64)
+    with pytest.raises(ValueError, match="device"):
+        keys(logits, vocab_offset=0, out=host)
+    assert torch.all(host == 3)

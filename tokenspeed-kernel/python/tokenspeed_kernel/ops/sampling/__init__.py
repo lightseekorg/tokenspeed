@@ -282,7 +282,8 @@ def vocab_parallel_argmax_keys(
         logits: This rank's ``[M, V_shard]`` logits shard; rows may be strided,
             columns contiguous.
         vocab_offset: Global vocabulary index of the shard's first column.
-        out: ``[M]`` int64 destination for the keys.
+        out: Contiguous ``[M]`` int64 destination for the keys, on the
+            logits' device. Every solution writes it at unit stride.
 
     Returns:
         ``out``. Reduce it with MAX across the vocabulary-parallel group, then
@@ -292,6 +293,8 @@ def vocab_parallel_argmax_keys(
         raise ValueError("logits must be a 2D tensor with unit column stride")
     if out.shape != (logits.shape[0],) or out.dtype != _torch.int64:
         raise ValueError("out must be an int64 tensor with one key per row")
+    if out.stride(0) != 1 or out.device != logits.device:
+        raise ValueError("out must be contiguous on the logits' device")
     if vocab_offset < 0 or vocab_offset + logits.shape[1] > 0xFFFFFFFF:
         raise ValueError("global vocabulary indices must fit in 32 bits")
     if logits.shape[0] == 0:
