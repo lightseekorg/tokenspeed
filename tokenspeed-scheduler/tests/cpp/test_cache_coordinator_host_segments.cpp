@@ -2637,6 +2637,9 @@ struct OracleHostSegmentPlan {
     std::vector<OracleHostSegmentVictim> victims;
 };
 
+// Differential reference oracle mirroring the full-scan Host segment victim
+// ranking; intentional changes to HostCache::planHostSegments ranking must
+// update this oracle alongside the production planner.
 OracleHostSegmentPlan BruteForcePlanHostSegments(const CacheStore& store, const CacheEvictor& evictor,
                                                  const AdmissionHistory& history,
                                                  std::span<const std::uint32_t> group_ids,
@@ -3619,9 +3622,10 @@ TEST(HostSegmentIndexedOracleTest, NonzeroRetentionTailFirstAndDiskCasesMatchOra
                     {.table = &tables[1], .extent = StateStep{StateStep::Kind::kRotate}},
                     {.table = &tables[2], .extent = StateStep{StateStep::Kind::kRotate}},
                 };
-                const auto admit = coordinator.Admit(std::move(probe), demands, RequestProgress{}, {}, std::nullopt,
-                                                     std::nullopt, {}, {});
-                ASSERT_TRUE(admit.has_value());
+                const AdmissionOutcome outcome = coordinator.Admit(std::move(probe), demands, RequestProgress{}, {},
+                                                                   std::nullopt, std::nullopt, {}, {});
+                const auto* admit = std::get_if<AdmissionResult>(&outcome);
+                ASSERT_NE(admit, nullptr);
                 coordinator.CacheCompletedBlocks(
                     tables,
                     RequestProgress{
@@ -3671,9 +3675,11 @@ TEST(HostSegmentIndexedOracleTest, NonzeroRetentionTailFirstAndDiskCasesMatchOra
                     {.table = &tables[1], .extent = StateStep{StateStep::Kind::kRotate}},
                     {.table = &tables[2], .extent = StateStep{StateStep::Kind::kRotate}},
                 };
-                const auto admit = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
-                                                     {}, std::nullopt, std::nullopt, {}, {});
-                ASSERT_TRUE(admit.has_value());
+                const AdmissionOutcome outcome =
+                    coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{}, {},
+                                      std::nullopt, std::nullopt, {}, {});
+                const auto* admit = std::get_if<AdmissionResult>(&outcome);
+                ASSERT_NE(admit, nullptr);
                 coordinator.CacheCompletedBlocks(
                     tables,
                     RequestProgress{.completed_pages = CompletedPages{.tokens = tokens,
@@ -3739,9 +3745,10 @@ TEST(HostSegmentIndexedOracleTest, GdsDisablesHostStateRankingWhileKeepingShared
         {.table = &tables[0], .extent = DenseGrowth{4}},
         {.table = &tables[1], .extent = StateStep{StateStep::Kind::kRotate}},
     };
-    const auto admit = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{}, {},
-                                         std::nullopt, std::nullopt, {}, {});
-    ASSERT_TRUE(admit.has_value());
+    const AdmissionOutcome outcome = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
+                                                       {}, std::nullopt, std::nullopt, {}, {});
+    const auto* admit = std::get_if<AdmissionResult>(&outcome);
+    ASSERT_NE(admit, nullptr);
     coordinator.CacheCompletedBlocks(
         tables,
         RequestProgress{.completed_pages = CompletedPages{.tokens = tokens,
@@ -3793,12 +3800,13 @@ TEST(HostSegmentIndexedOracleTest, SingleHostTailReplacementKeepsDeviceEpochInde
     const ContentHash dev_h0 = HashPrefixPage(dev_tokens, ContentHash{});
     const std::vector<std::string> dev_hashes{dev_h0.ToString()};
     std::vector<BlockTable> dev_tables(2);
-    const auto dev_admit = coordinator.Admit(
+    const AdmissionOutcome dev_outcome = coordinator.Admit(
         coordinator.Prober().ProbePrefix({}),
         std::array<GroupDemand, 2>{{{.table = &dev_tables[0], .extent = DenseGrowth{4}},
                                     {.table = &dev_tables[1], .extent = StateStep{StateStep::Kind::kRotate}}}},
         RequestProgress{}, {}, std::nullopt, std::nullopt, {}, {});
-    ASSERT_TRUE(dev_admit.has_value());
+    const auto* dev_admit = std::get_if<AdmissionResult>(&dev_outcome);
+    ASSERT_NE(dev_admit, nullptr);
     coordinator.CacheCompletedBlocks(
         dev_tables,
         RequestProgress{.completed_pages = CompletedPages{.tokens = dev_tokens,
@@ -3819,12 +3827,13 @@ TEST(HostSegmentIndexedOracleTest, SingleHostTailReplacementKeepsDeviceEpochInde
         const std::vector<std::string> hashes{h0.ToString()};
         const TailPublication tail{.tail_tokens = 2, .hash = ht};
         std::vector<BlockTable> tables(2);
-        const auto admit = coordinator.Admit(
+        const AdmissionOutcome outcome = coordinator.Admit(
             coordinator.Prober().ProbePrefix({}),
             std::array<GroupDemand, 2>{{{.table = &tables[0], .extent = DenseGrowth{6}},
                                         {.table = &tables[1], .extent = StateStep{StateStep::Kind::kRotate}}}},
             RequestProgress{}, {}, std::nullopt, std::nullopt, {}, {});
-        ASSERT_TRUE(admit.has_value());
+        const auto* admit = std::get_if<AdmissionResult>(&outcome);
+        ASSERT_NE(admit, nullptr);
         coordinator.CacheCompletedBlocks(
             tables,
             RequestProgress{.completed_pages = CompletedPages{.tokens = tokens,
@@ -3892,9 +3901,10 @@ TEST(HostSegmentIndexedOracleTest, ZeroRetentionSkipsAgedHostStateBucketsAcrossM
             {.table = &tables[0], .extent = DenseGrowth{turn * 4}},
             {.table = &tables[1], .extent = StateStep{StateStep::Kind::kRotate}},
         }};
-        const auto admit =
+        const AdmissionOutcome outcome =
             coordinator.Admit(std::move(probe), demands, RequestProgress{}, {}, std::nullopt, std::nullopt, {}, {});
-        ASSERT_TRUE(admit.has_value());
+        const auto* admit = std::get_if<AdmissionResult>(&outcome);
+        ASSERT_NE(admit, nullptr);
         coordinator.CacheCompletedBlocks(
             tables,
             RequestProgress{.completed_pages =

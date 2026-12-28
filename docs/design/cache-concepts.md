@@ -493,11 +493,14 @@ reports Host aged-distance transitions via a zero-allocation observer); when
 retention is disabled, aged orders stay empty and the observer is not
 registered. The entire Host State ranking index is disabled while GDS eviction
 is configured (`BoundaryTree::SetGdsEnabled(true)`).
-`HostCache::planHostSegments` pulls only the lowest-ranked Host checkpoints it
-needs across the regular and aged bucket orders instead of scanning every Host
-State entry, and `acquireHostPlacement` lazily suspends pinned Host State
-boundaries out of their bucket (and aged bucket, if present) until a one-shot
-unique-owner callback restores them without allocating.
+`HostCache::planHostSegments` seeds the smaller priority classes (dead Host
+State entries, Device/Host shared checkpoints, and tails at active superseded
+Device epochs) from those bounded lists and lazily pulls only the lowest-ranked
+remaining Host checkpoints it needs across the regular and aged bucket orders
+instead of scanning every Host State entry; `acquireHostPlacement` lazily
+suspends pinned Host State boundaries out of their bucket (and aged bucket, if
+present) until a one-shot unique-owner callback restores them without
+allocating.
 
 Set both parameters to enable proactive eviction or omit both to keep it
 disabled. For example,

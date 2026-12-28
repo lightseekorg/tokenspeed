@@ -232,9 +232,10 @@ void Run(HostSegmentMode mode, std::string_view mode_name, std::int32_t num_sess
                 demands.push_back(GroupDemand{.table = &tables[static_cast<std::size_t>(g)],
                                               .extent = StateStep{StateStep::Kind::kRotate}});
             }
-            const auto admit =
+            const AdmissionOutcome outcome =
                 coordinator.Admit(std::move(probe), demands, RequestProgress{}, {}, std::nullopt, std::nullopt, {}, {});
-            Require(admit.has_value(), "setup Device admission must fit");
+            const auto* admit = std::get_if<AdmissionResult>(&outcome);
+            Require(admit != nullptr, "setup Device admission must fit");
             const std::uint64_t epoch = admit->access_epoch;
             coordinator.CacheCompletedBlocks(
                 tables,

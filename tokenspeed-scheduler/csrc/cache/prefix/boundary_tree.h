@@ -631,6 +631,8 @@ public:
             enableHostStateRanking();
         }
     }
+    // `checkpoints_` (if non-null) must outlive `BoundaryTree` (enforced by
+    // member declaration order in `CacheStore`).
     ~BoundaryTree() {
         if (checkpoints_ != nullptr) {
             checkpoints_->SetHostAgedDistanceObserver(nullptr, nullptr);
@@ -1723,7 +1725,7 @@ private:
         const bool was_in = state.prev_dead_host_state != nullptr || ranking.first_dead_host_state == &node;
         const bool now_in =
             !state.members.empty() && ((node.tail_tokens > 0 && !tails_.Contains(node.hash)) ||
-                                       static_cast<std::int32_t>(state.members.size()) < config_.num_state_groups);
+                                       state.members.size() < static_cast<std::size_t>(config_.num_state_groups));
         if (now_in == was_in) {
             return;
         }
@@ -1778,15 +1780,12 @@ private:
     void removeDeviceCheckpointFromEpoch(const Node& node, std::uint64_t epoch) noexcept {
         auto& ranking = *host_state_ranking_;
         const auto it = ranking.device_ckpts_by_epoch.find(epoch);
-        if (it == ranking.device_ckpts_by_epoch.end()) {
-            return;
-        }
+        FatalCheck(it != ranking.device_ckpts_by_epoch.end(), "a seeded Device checkpoint has an epoch bucket");
         auto& vec = it->second;
         const auto pos = std::ranges::find(vec, &node);
-        if (pos != vec.end()) {
-            *pos = vec.back();
-            vec.pop_back();
-        }
+        FatalCheck(pos != vec.end(), "a seeded Device checkpoint is registered in its epoch bucket");
+        *pos = vec.back();
+        vec.pop_back();
         if (vec.empty()) {
             ranking.device_ckpts_by_epoch.erase(it);
             ranking.active_superseded_epochs.erase(epoch);
@@ -1958,9 +1957,7 @@ private:
     }
 
     void onHostStateBlockWillChange(Node& node, const CacheBlockRef& block) noexcept {
-        if (node.host_state_ == nullptr) {
-            return;
-        }
+        FatalCheck(node.host_state_ != nullptr, "a registered Host State member has boundary Host State state");
         HostStateState& state = *node.host_state_;
         if (state.suspended_pin_block == &block) {
             state.pin_observer.Reset();
@@ -1969,18 +1966,16 @@ private:
     }
 
     void onHostStateMemberChange(Node& node) noexcept {
-        if (node.host_state_ != nullptr) {
-            rekeyHostState(*node.host_state_);
-        }
+        FatalCheck(node.host_state_ != nullptr, "a registered Host State member has boundary Host State state");
+        rekeyHostState(*node.host_state_);
     }
 
     void setHostStateMemberOnDisk(Node& node, std::uint32_t group_id, bool on_disk) noexcept {
-        if (node.host_state_ == nullptr) {
-            return;
-        }
+        FatalCheck(node.host_state_ != nullptr, "a registered Host State member has boundary Host State state");
         HostStateState& state = *node.host_state_;
         const auto it = std::ranges::find(state.members, group_id, &HostStateMember::group_id);
-        if (it == state.members.end() || it->on_disk == on_disk) {
+        FatalCheck(it != state.members.end(), "a Disk-paired Host State block has a boundary member");
+        if (it->on_disk == on_disk) {
             return;
         }
         it->on_disk = on_disk;
