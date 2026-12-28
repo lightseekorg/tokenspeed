@@ -212,6 +212,53 @@ def test_fp4_ties_and_signed_zero():
 
 
 @g.jit
+def _stage2_scale_words(source, out, Input: l.constexpr):
+    tid = l.arange(0, 256, layout=l.BlockedLayout([1], [64], [4], [0]))
+    wave_stride: l.constexpr = 32 * Input.kScaleCols
+    resource = MakeBufferResource(source, 4 * wave_stride)
+    tile = l.program_id(0)
+    word = Input.LoadScaleWord(
+        resource, (tid // 64) * wave_stride, 0, tile, tid % 64, 0
+    )
+    l.store(out + tile * 256 + tid, word)
+
+
+@pytest.mark.parametrize("num_tokens", (479, 480))
+def test_stage2_activation_scale_words(num_tokens):
+    config = petit_kernel.MegaMoeConfig(
+        world_size=4,
+        num_experts=384,
+        topk=6,
+        model_dim=5120,
+        activation=petit_kernel.MegaMoeActivation.mxfp4,
+        activation_function=petit_kernel.MegaMoeActivationFunction.silu_clamped,
+        stages=petit_kernel.MegaMoeStages.two_stage,
+        inter_dim=2560,
+        has_bias=False,
+        max_tokens_per_rank=1024,
+    )
+    mega = importlib.import_module("lib.moe.rocm.mega_moe")
+    adapter = mega._MegaMoESolution(config._solution_id_for_tokens(num_tokens))
+    _, stage2, _ = adapter.Kernels(True, *adapter.Stage1Tile(num_tokens), True)
+    # Give each wave different rows so cross-wave reads are observable.
+    tiles = config.inter_dim // 256
+    source = torch.randint(
+        256,
+        (4, 32, tiles * 8),
+        device="cuda",
+        dtype=torch.uint8,
+        generator=torch.Generator(device="cuda").manual_seed(42),
+    )
+    out = torch.empty((tiles, 4, 4, 16), dtype=torch.int32, device="cuda")
+    _stage2_scale_words[(tiles,)](source, out, stage2.Stage2Input, num_warps=4)
+    # Each lane selects one K column from both halves of the tile and both
+    # 16-row groups. The row group varies fastest in its packed word.
+    expected = source.reshape(4, 2, 16, tiles, 2, 4).permute(3, 0, 5, 2, 4, 1)
+    actual = out.view(torch.uint8).reshape(expected.shape)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@g.jit
 def _scale_load(source, out, Input: l.constexpr):
     THREADS: l.constexpr = Input.kThreads
     WORDS: l.constexpr = Input.kShmStageWords * 2

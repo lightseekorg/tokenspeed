@@ -157,8 +157,9 @@ class MxFp4InputRegs(NamedTuple):
 
 
 class MxFp4Stage2Input(DeviceTemplate):
-    def __init__(self, Config, InputRegs=MxFp4InputRegs):
-        self._key = Config.cache_key
+    def __init__(self, Config, InputRegs=MxFp4InputRegs, *, pair_scales=False):
+        self._key = (Config.cache_key, pair_scales)
+        self.kPairScales = pair_scales
         self.InputRegs = InputRegs
         self.kRowsPerTile, self.kGroupDim = Config.kStage2GroupM, Config.kGroupDim
         self.kVectorsPerRow = (self.kGroupDim // 2) // 16
@@ -245,12 +246,28 @@ class MxFp4Stage2Input(DeviceTemplate):
             scale_soffset,
             kAux,
         )
-        row16 = wtid & 15
-        scale4 = wtid >> 4
-        shift = scale4 * 8
-        return (
-            ((group_gather(loaded, row16, 64) >> shift) & 0xFF)
-            | (((group_gather(loaded, row16 + 16, 64) >> shift) & 0xFF) << 8)
-            | (((group_gather(loaded, row16 + 32, 64) >> shift) & 0xFF) << 16)
-            | (((group_gather(loaded, row16 + 48, 64) >> shift) & 0xFF) << 24)
+        if not self.kPairScales:
+            row16 = wtid & 15
+            scale4 = wtid >> 4
+            shift = scale4 * 8
+            return (
+                ((group_gather(loaded, row16, 64) >> shift) & 0xFF)
+                | (((group_gather(loaded, row16 + 16, 64) >> shift) & 0xFF) << 8)
+                | (((group_gather(loaded, row16 + 32, 64) >> shift) & 0xFF) << 16)
+                | (((group_gather(loaded, row16 + 48, 64) >> shift) & 0xFF) << 24)
+            )
+
+        # For each row modulo 16, transpose four lanes of four scale bytes.
+        # Exchange halfwords across K groups, then bytes across row groups.
+        peer = group_gather(loaded, wtid ^ 32, 64)
+        pairs = l.where(
+            (wtid & 32) == 0,
+            (loaded & 0xFFFF) | (peer << 16),
+            (peer >> 16) | (loaded & 0xFFFF0000),
+        )
+        other = group_gather(pairs, wtid ^ 16, 64)
+        return l.where(
+            (wtid & 16) == 0,
+            (pairs & 0x00FF00FF) | ((other & 0x00FF00FF) << 8),
+            ((other >> 8) & 0x00FF00FF) | (pairs & 0xFF00FF00),
         )

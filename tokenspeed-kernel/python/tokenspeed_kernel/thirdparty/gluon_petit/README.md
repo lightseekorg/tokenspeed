@@ -106,6 +106,14 @@ uses no separate thread compiler or scalar stage ABI.
 Prefix sums, subgroup gathers, quantization maxima, and packed scale-byte
 transposes use Gluon tensor operations. Their group axes fit within a wave,
 so they do not introduce shared-memory communication or cross-wave barriers.
+
+Stage 2 reads four activation scale bytes per lane. With the EP4 Flash M32
+tile, lanes sharing a row modulo 16 exchange halfwords across a distance of
+32 lanes, then bytes across a distance of 16 lanes. Each lane gets one byte
+from each word. The M64 path keeps the four direct gathers because prefill
+timing varies with the distribution of routes. Both paths use the same
+intermediate and weight formats, including when peers choose different tiles.
+
 Ballot and read-first-lane remain explicit in polling and scheduling; instruction
 scheduling, memory completion, and low-precision conversion retain their native
 contracts.

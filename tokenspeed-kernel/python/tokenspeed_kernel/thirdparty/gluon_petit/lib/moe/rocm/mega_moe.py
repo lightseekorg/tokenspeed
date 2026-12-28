@@ -196,7 +196,15 @@ class MegaMoESolutionAdapter:
         )
         return (
             MegaMoETwoStageCommComputeKernel(SelectedStage1, external),
-            MegaMoETwoStageCommComputeKernel(Config, external),
+            # EP4 Flash benefits on M32, but some M64 prefill routes regress.
+            # Reuse the existing tile choice so warmup covers both paths.
+            MegaMoETwoStageCommComputeKernel(
+                Config,
+                external,
+                pair_scales=not m64
+                and Config.kNumRanks == 4
+                and Config.kNumExperts == 384,
+            ),
             MegaMoECombineKernel(Config, reduce_routes),
         )
 
