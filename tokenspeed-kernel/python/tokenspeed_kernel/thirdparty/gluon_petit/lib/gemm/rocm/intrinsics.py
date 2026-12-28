@@ -365,7 +365,7 @@ def _resource_content(resource):
     elif len(resource) == 4:
         content = resource
     else:
-        assert len(resource) == 3
+        l.static_assert(len(resource) == 3)
         ptr = resource[0].to(l.uint64)
         ptr_lo = _native_call(
             "llvm.amdgcn.readfirstlane", "i32", ("i32",), (ptr.to(l.uint32),), True

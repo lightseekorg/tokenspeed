@@ -29,6 +29,13 @@ from tokenspeed_kernel._triton import tl
 
 
 @g.jit
+def low_bits(count):
+    """Return a uint32 mask for 0 through 32 rows, including a full block."""
+    one = l.full((), 1, l.uint32)
+    return l.where(count == 32, 0xFFFFFFFF, (one << (count & 31)) - one)
+
+
+@g.jit
 def group_gather(value, index, width: l.constexpr):
     """Gather within each contiguous width-element group, preserving its layout."""
     l.static_assert(width >= 1 and width <= 64 and 64 % width == 0)
@@ -198,13 +205,3 @@ def store_vector4(ptr, words, mask):
     value = l.convert_layout(value.reshape([ptr.numel, 4]), layout)
     word = l.arange(0, 4, layout=l.SliceLayout(0, layout))
     l.store(ptr[:, None] + word[None, :], value, mask=mask[:, None])
-
-
-@g.jit
-def wave_id():
-    # Wave-uniform control does not require a CTA-wide tensor reduction.
-    thread = _native_call("llvm.amdgcn.workitem.id.x", "i32", (), (), True)
-    return (
-        _native_call("llvm.amdgcn.readfirstlane", "i32", ("i32",), (thread,), True)
-        // 64
-    )
