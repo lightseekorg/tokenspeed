@@ -143,19 +143,17 @@ SPREAD_COLUMNS = gl.constexpr(16)
 # Column slots of a spread CTA's one task (16 a wave of the plain kernel's 8):
 # its tasks' columns, the rest loading and storing nothing.
 SPREAD_SLOTS = gl.constexpr(128)
-# Spread wqb tasks a CTA by its other front task (wqb_spread_runs): the
-# attention core's CTAs run one past their keys' loads (core.att_keys), qkv's
-# two past qkv (a third's issue held the q poll behind it), qn's and kv's three
-# and fmx's four (issued before qn / kv: those run no qkv task; past fmx).
-SPREAD_PER = (("att", 1), ("qkv", 2), ("fmx", 4), ("qn", 3), ("kv", 3))
+# The stages whose CTAs a spread wqb leaves free: the attention core's (its keys
+# land before the query) and the front's row tasks (their loads go first).
+SPREAD_SKIP = ("att", "fmx", "qn", "kv")
 
 
 @gluon.constexpr_function
 def wqb_spread(plan):
     """Whether wqb runs spread (``layer.layer_plan``'s plain front up to 8
-    rows): tasks of :data:`SPREAD_COLUMNS` columns, a few a CTA
-    (:func:`wqb_spread_runs`), every task's weights issued before one poll of
-    q (:func:`wqb_spread_stage`)."""
+    rows): tasks of :data:`SPREAD_COLUMNS` columns, a few a CTA on the CTAs
+    without an :data:`SPREAD_SKIP` task, every task's weights issued before
+    one poll of q (:func:`wqb_spread_stage`)."""
     p = plan.plan
     if not p.has_stage("wqb"):
         return False
@@ -164,81 +162,66 @@ def wqb_spread(plan):
 
 
 @gluon.constexpr_function
-def wqb_spread_runs(plan):
-    """A spread wqb's tasks a CTA, as a flat ``(lo, hi, per, first, ...)``:
-    CTAs ``lo .. hi - 1`` run ``per`` tasks each, CTA ``c`` tasks ``first +
-    (c - lo) per ..``. A CTA runs :data:`SPREAD_PER`'s count of its first
-    listed front task; the CTAs without one share the rest, up to a task a
-    wave, then the qkv CTAs one more each."""
+def wqb_spread_spans(plan):
+    """The CTAs a spread wqb skips as a flat ``(lo, hi, ...)`` of merged
+    spans, and the CTAs left (``(spans, ctas)``)."""
     p = plan.plan
-    G = p.grid
-    T = p.stage("wqb").tasks
-    cap = int(SPREAD_SLOTS) // int(SPREAD_COLUMNS)
-    per = [0] * G
-    for name, count in reversed(SPREAD_PER):
+    skip = set()
+    for name in SPREAD_SKIP:
         if p.has_stage(name):
             stage = p.stage(name)
-            for t in range(stage.tasks):
-                per[(stage.base + t) % G] = count
-    free = [c for c in range(G) if per[c] == 0]
-    qkv = [c for c in range(G) if per[c] == dict(SPREAD_PER)["qkv"]]
-    left = T - sum(per)
-    assert left >= 0, "the spread wqb's tasks are fewer than its CTAs' counts"
-    for pool in (free, qkv):
-        while left > 0 and any(per[c] < cap for c in pool):
-            for c in pool:
-                if left > 0 and per[c] < cap:
-                    per[c] += 1
-                    left -= 1
-    assert left == 0, "the spread wqb's tasks do not fit a task a wave"
-    runs = []
-    first = 0
-    for c in range(G):
-        if runs and runs[-1][1] == c and runs[-1][2] == per[c]:
-            runs[-1][1] = c + 1
+            skip.update((stage.base + t) % p.grid for t in range(stage.tasks))
+    spans = []
+    for c in sorted(skip):
+        if spans and spans[-1][1] == c:
+            spans[-1][1] = c + 1
         else:
-            runs.append([c, c + 1, per[c], first])
-        first += per[c]
-    return tuple(x for run in runs for x in run)
+            spans.append([c, c + 1])
+    return tuple(x for span in spans for x in span), p.grid - len(skip)
 
 
 @gluon.jit
 def wqb_spread_cta(PLAN: gl.constexpr):
-    """``(first, count)``: this CTA's spread wqb tasks
-    (:func:`wqb_spread_runs`)."""
-    RUNS: gl.constexpr = wqb_spread_runs(PLAN)
+    """``(e, keep)``: this CTA's index among the CTAs a spread wqb runs on
+    (:func:`wqb_spread_spans`) and whether it is one of them."""
+    SPANS: gl.constexpr = wqb_spread_spans(PLAN)[0]
     c = gl.program_id(0)
-    first = c * 0
-    count = c * 0
-    for i in gl.static_range(len(RUNS) // 4):
-        inside = ((c >= RUNS[4 * i]) & (c < RUNS[4 * i + 1])).to(gl.int32)
-        first += inside * (RUNS[4 * i + 3] + (c - RUNS[4 * i]) * RUNS[4 * i + 2])
-        count += inside * RUNS[4 * i + 2]
-    return first, count
+    below = c * 0
+    keep = c >= 0
+    for i in gl.static_range(len(SPANS) // 2):
+        below += gl.minimum(
+            gl.maximum(c - SPANS[2 * i], 0), SPANS[2 * i + 1] - SPANS[2 * i]
+        )
+        keep = keep & ((c < SPANS[2 * i]) | (c >= SPANS[2 * i + 1]))
+    return c - below, keep
 
 
 @gluon.jit
-def _spread_cols(PLAN: gl.constexpr, first, count, slot):
+def _spread_cols(PLAN: gl.constexpr, e, keep, slot):
     """The query columns and liveness of a spread CTA's column slots
     ``slot`` (:data:`SPREAD_SLOTS` a CTA, 16 a task: slot ``j`` is column
-    ``j % 16`` of task ``first + j // 16``, live below ``count`` tasks)."""
+    ``j % 16`` of task ``e + (j // 16) E``, ``E`` the CTAs it runs on, live
+    below the stage's tasks)."""
+    E: gl.constexpr = wqb_spread_spans(PLAN)[1]
     T: gl.constexpr = schedule.stage_tasks(PLAN, "wqb")
+    PER: gl.constexpr = (T + E - 1) // E
     k = slot // SPREAD_COLUMNS
-    col = gl.minimum(first + k, T - 1) * SPREAD_COLUMNS + slot % SPREAD_COLUMNS
-    return col, k < count
+    t = e + k * E
+    col = gl.minimum(t, T - 1) * SPREAD_COLUMNS + slot % SPREAD_COLUMNS
+    return col, (k < PER) & (t < T) & keep
 
 
 @gluon.jit
-def wqb_spread_weights(PLAN: gl.constexpr, ops, first, count):
+def wqb_spread_weights(PLAN: gl.constexpr, ops, e, keep):
     """Issue the loads of a spread CTA's tasks' weights (:func:`wqb_spread`):
     one task of :data:`SPREAD_SLOTS` column slots, a wave each 16 over the
-    whole K (no K split), the slots past its ``count`` tasks loading none."""
+    whole K (no K split), the slots past its tasks loading none."""
     gl.static_assert(
         gl.num_warps() * 16 == SPREAD_SLOTS, "a wave owns 16 slots of a spread task"
     )
     mfma: gl.constexpr = shared._mfma_layout(gl.num_warps())
     slot = gl.arange(0, SPREAD_SLOTS, gl.SliceLayout(0, mfma))
-    col, live = _spread_cols(PLAN, first, count, slot)
+    col, live = _spread_cols(PLAN, e, keep, slot)
     return shared._issue_groups(
         ops.wqb,
         col * Q_RANK,
@@ -1135,13 +1118,12 @@ def wqb_stage(mb, task, ops, wts, STAGE: gl.constexpr, PEER: gl.constexpr = Fals
 
 @gluon.jit
 def wqb_spread_stage(
-    mb, first, count, ops, wts, STAGE: gl.constexpr, PEER: gl.constexpr = False
+    mb, e, keep, ops, wts, STAGE: gl.constexpr, PEER: gl.constexpr = False
 ):
-    """Run a spread CTA's ``count`` wqb tasks from ``first``
-    (:func:`wqb_spread_cta`; their weights ``wts`` from
-    :func:`wqb_spread_weights`): one poll of qn's pairs, one chain of every
-    column slot over the whole K, then :func:`wqb_stage`'s RoPE and puts of
-    the live columns."""
+    """Run a spread CTA's wqb tasks (:func:`wqb_spread_cta`, their weights
+    ``wts`` from :func:`wqb_spread_weights`; on a CTA that ``keep``s): one
+    poll of qn's pairs, one chain of every column slot over the whole K,
+    then :func:`wqb_stage`'s RoPE and puts of the live columns."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     gl.static_assert(R <= 8, "a spread wqb serves up to 8 rows")
@@ -1159,7 +1141,7 @@ def wqb_spread_stage(
     pl: gl.constexpr = gl.split(pairs)[0].type.layout
     # Each pair's even column slot, its column and liveness.
     slot = 2 * gl.arange(0, SPREAD_SLOTS // 2, gl.SliceLayout(0, pl))[None, :]
-    col, live = _spread_cols(mb.plan, first, count, slot)
+    col, live = _spread_cols(mb.plan, e, keep, slot)
     d = col % HEAD_DIM
     r = gl.arange(0, 16, gl.SliceLayout(1, pl))[:, None]
     position = gl.maximum(gl.load(ops.positions + gl.minimum(r, R - 1)), 0)
