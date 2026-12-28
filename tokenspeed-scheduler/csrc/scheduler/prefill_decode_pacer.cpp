@@ -27,6 +27,8 @@
 
 namespace tokenspeed {
 
+// Standalone preconditions; SchedulerConfig::Validate() is the user-facing
+// check that reports CLI flag names.
 PrefillDecodePacer::PrefillDecodePacer(Config config) : config_{config} {
     if (config_.prefill_decode_interval < 0) {
         throw std::invalid_argument("PrefillDecodePacer: prefill_decode_interval must be >= 0");

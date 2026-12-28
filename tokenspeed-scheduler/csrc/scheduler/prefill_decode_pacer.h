@@ -37,6 +37,7 @@ public:
     };
 
     struct RoundState {
+        // Read only when max_consecutive_prefill_rounds > 0 (ReadsReadyDecodingCount()).
         std::int32_t ready_decoding_count;
         bool has_overdue_prefill;
     };
@@ -44,6 +45,7 @@ public:
     struct RoundOutcome {
         bool pushed_prefill;
         bool pushed_decode;
+        // Read only when max_consecutive_prefill_rounds > 0 (ReadsReadyDecodingCount()).
         bool decodes_waiting;
     };
 
@@ -52,6 +54,10 @@ public:
     bool Enabled() const noexcept {
         return config_.prefill_decode_interval > 0 || config_.prefill_decode_min_interval > 0;
     }
+
+    // True when OwesDecodeRound / RecordRound read ready_decoding_count and
+    // decodes_waiting (required only with max_consecutive_prefill_rounds > 0).
+    bool ReadsReadyDecodingCount() const noexcept { return config_.max_consecutive_prefill_rounds > 0; }
 
     // With bounded suspension, each prompt's deferred count restarts when one
     // of its chunks runs so the deferral bound applies per chunk.

@@ -368,14 +368,28 @@ TEST(PrefillDecodePacerTest, IdleRoundsAndNoWaitingDecodesBehaveAsSpecified) {
 }
 
 TEST(PrefillDecodePacerTest, CanSuspendWithOverduePrefillMatchesDecisionGate) {
+    const auto assert_gate_matches_decision = [](const PrefillDecodePacer& pacer, bool expected_can_suspend) {
+        EXPECT_EQ(pacer.CanSuspendWithOverduePrefill(), expected_can_suspend);
+        for (const std::int32_t decodes : {0, 1, 4}) {
+            const bool without_overdue = pacer.OwesDecodeRound(State(decodes, /*has_overdue_prefill=*/false));
+            const bool with_overdue = pacer.OwesDecodeRound(State(decodes, /*has_overdue_prefill=*/true));
+            if (!expected_can_suspend) {
+                EXPECT_EQ(with_overdue, without_overdue) << "decodes=" << decodes;
+            } else {
+                EXPECT_TRUE(without_overdue) << "decodes=" << decodes;
+                EXPECT_FALSE(with_overdue) << "decodes=" << decodes;
+            }
+        }
+    };
+
     // Min-interval only: an overdue prompt can never suspend the floor.
     {
         PrefillDecodePacer pacer{PrefillDecodePacer::Config{.prefill_decode_min_interval = 2}};
-        EXPECT_FALSE(pacer.CanSuspendWithOverduePrefill());
+        assert_gate_matches_decision(pacer, false);
         pacer.RecordRound(PrefillOnly(/*decodes_waiting=*/true));
-        EXPECT_FALSE(pacer.CanSuspendWithOverduePrefill());
+        assert_gate_matches_decision(pacer, false);
         pacer.RecordRound(DecodeOnly());
-        EXPECT_FALSE(pacer.CanSuspendWithOverduePrefill());
+        assert_gate_matches_decision(pacer, false);
     }
 
     // Combined interval=3 + min_interval=1 + cap=2: only true once min floor clears and before cap latches.
@@ -385,25 +399,25 @@ TEST(PrefillDecodePacerTest, CanSuspendWithOverduePrefillMatchesDecisionGate) {
             .prefill_decode_min_interval = 1,
             .max_consecutive_prefill_rounds = 2,
         }};
-        EXPECT_FALSE(pacer.CanSuspendWithOverduePrefill());
+        assert_gate_matches_decision(pacer, false);
 
         pacer.RecordRound(PrefillOnly(/*decodes_waiting=*/true));
-        EXPECT_FALSE(pacer.CanSuspendWithOverduePrefill());  // min_interval floor active
+        assert_gate_matches_decision(pacer, false);  // min_interval floor active
 
         pacer.RecordRound(DecodeOnly());
-        EXPECT_TRUE(pacer.CanSuspendWithOverduePrefill());  // floor cleared, debt=2, suspension allowed
+        assert_gate_matches_decision(pacer, true);  // floor cleared, debt=2, suspension allowed
 
         pacer.RecordRound(DecodeOnly());
-        EXPECT_TRUE(pacer.CanSuspendWithOverduePrefill());  // debt=1
+        assert_gate_matches_decision(pacer, true);  // debt=1
 
         pacer.RecordRound(DecodeOnly());
-        EXPECT_FALSE(pacer.CanSuspendWithOverduePrefill());  // debt=0
+        assert_gate_matches_decision(pacer, false);  // debt=0
 
         // Two back-to-back prefills latch prefill_interval_held_, disabling suspension even after floor clears.
         pacer.RecordRound(PrefillOnly(/*decodes_waiting=*/true));
         pacer.RecordRound(PrefillOnly(/*decodes_waiting=*/true));
         pacer.RecordRound(DecodeOnly());
-        EXPECT_FALSE(pacer.CanSuspendWithOverduePrefill());
+        assert_gate_matches_decision(pacer, false);
     }
 }
 
