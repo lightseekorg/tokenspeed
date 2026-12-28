@@ -231,9 +231,4 @@ def test_draft_layer_coefficient_ctas_are_free_of_sum(
 ):
     """Each projection can wait for the norm without blocking its producer."""
     plan = draft_layer.layer_plan(rows, last)
-    hosts = [
-        {(plan.stage(name).base + i) % plan.grid for i in range(plan.stage(name).tasks)}
-        for name in (projection, reduction)
-    ]
-    assert hosts[0].isdisjoint(hosts[1])
     assert not schedule.share_ctas(plan.key, projection, reduction)

@@ -64,10 +64,11 @@ norm, as in ``attn_tail``:
   convolution after the MLP with side 1's coefficients, rounded to BF16:
   this rank's partial, stored in ``out``.
 
-The projections share :func:`proj_issue`, :func:`proj_poll` and
-:func:`proj_compute`; their weights are in ``weights.bf16_tiles`` order. A
-task issues its weight loads before it polls its input, so the weights stream
-while the earlier stages finish.
+The projections share :func:`proj_issue` and :func:`proj_poll`; their weights
+are in ``weights.bf16_tiles`` order. :func:`gu_compute` writes the gate/up
+partials, :func:`proj_compute` those of every other projection. A task issues
+its weight loads before it polls its input, so the weights stream while the
+earlier stages finish.
 """
 
 from __future__ import annotations
@@ -425,6 +426,25 @@ def proj_poll(
 
 
 @gluon.jit
+def _proj_partials(mb, tiles, x_smem, NR: gl.constexpr, STAGE: gl.constexpr):
+    """The FP32 partials of a projection task from its weight tiles
+    (:func:`proj_issue`) and input rows (:func:`proj_poll`).
+
+    Returns:
+        ``(out, r, n)``: the partials ``[row, NR]`` with one element a lane,
+        and their row and column indices. Rows from ``schedule.rows`` on are
+        padding.
+    """
+    out = bf16.gemv(x_smem, tiles, FIRST=0, ROWS=schedule.rows(mb.plan))
+    mb.stamp(STAGE, trace.COMPUTED)
+    bl: gl.constexpr = gl.BlockedLayout([1, 1], [1, 64], [gl.num_warps(), 1], [1, 0])
+    out = gl.convert_layout(out, bl)
+    r = gl.arange(0, out.shape[0], gl.SliceLayout(1, bl))[:, None]
+    n = gl.arange(0, NR, gl.SliceLayout(0, bl))[None, :]
+    return out, r, n
+
+
+@gluon.jit
 def proj_compute(
     mb,
     task,
@@ -439,28 +459,30 @@ def proj_compute(
 ):
     """Task ``task`` of a projection from its weight tiles (:func:`proj_issue`)
     and input rows (:func:`proj_poll`): every row's FP32 partial into
-    ``DST [K part][N]``, as tagged pairs. ``gpart`` holds plain words
-    instead, with one ``gflag`` a task for all rows."""
+    ``DST [K part][N]``, as tagged pairs."""
     R: gl.constexpr = schedule.rows(mb.plan)
     KP: gl.constexpr = K // KS
     kpart = task % KP
     group = task // KP
-    out = bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R)  # FP32 [RP, NR]
-    mb.stamp(STAGE, trace.COMPUTED)
-    RP: gl.constexpr = out.shape[0]
-    bl: gl.constexpr = gl.BlockedLayout([1, 1], [1, 64], [gl.num_warps(), 1], [1, 0])
-    out = gl.convert_layout(out, bl)
-    r = gl.arange(0, RP, gl.SliceLayout(1, bl))[:, None]
-    n = gl.arange(0, NR, gl.SliceLayout(0, bl))[None, :]
-    if DST == "gpart":
-        # One flag covers this task's NR columns of this K part in every
-        # row. Later rounds on the same CTA have distinct task numbers.
-        at = 2 * mb.row_offset(r) + kpart * N + group * NR + n
-        mb.store_words(DST, at, out, mask=(r < R) & (n >= 0))
-        mb.raise_flag("gflag", task)
-    else:
-        at = mb.row_offset(r) + kpart * N + group * NR + n
-        mb.put(DST, at, out.to(gl.int32, bitcast=True), mask=(r < R) & (n >= 0))
+    out, r, n = _proj_partials(mb, tiles, x_smem, NR, STAGE)
+    at = mb.row_offset(r) + kpart * N + group * NR + n
+    mb.put(DST, at, out.to(gl.int32, bitcast=True), mask=(r < R) & (n >= 0))
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def gu_compute(mb, task, tiles, x_smem, STAGE: gl.constexpr):
+    """Gate/up task ``task`` from its weight tiles (:func:`proj_issue`) and
+    input rows (:func:`proj_poll`): every row's FP32 partial into
+    ``gpart [K part][GU]``, as plain words, then the task's ``gflag``. The
+    flag covers the task's ``GU_ROWS`` columns of its K part in every row."""
+    R: gl.constexpr = schedule.rows(mb.plan)
+    kpart = task % GU_KPARTS
+    group = task // GU_KPARTS
+    out, r, n = _proj_partials(mb, tiles, x_smem, GU_ROWS, STAGE)
+    at = 2 * mb.row_offset(r) + kpart * GU + group * GU_ROWS + n
+    mb.store_words("gpart", at, out, mask=(r < R) & (n >= 0))
+    mb.raise_flag("gflag", task)
     mb.stamp(STAGE, trace.END)
 
 
