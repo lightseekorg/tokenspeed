@@ -94,7 +94,7 @@ def head_kernel(
 BASES = {
     "iscat": 0,
     "isum": 128,
-    "acoef": 0,
+    "acoef": 192,
     "aconv0": 128,
     "qkv": 0,
     "head": 160,
@@ -241,7 +241,21 @@ FAR_PAGE = (1 << 31) // (PAGE * HEAD) + 1
 
 
 @pytest.mark.parametrize(
-    "prefix, page_base", [(52000, 0), (900, 0), (0, 0), (52000, FAR_PAGE)]
+    "prefix, page_base",
+    [
+        (52000, 0),
+        (900, 0),
+        # The last split always takes the block, even without cached keys.
+        (0, 0),
+        (1, 0),
+        (15, 0),
+        (16, 0),
+        (17, 0),
+        (2039, 0),
+        (2040, 0),
+        (2041, 0),
+        (52000, FAR_PAGE),
+    ],
 )
 def test_attention_takes_the_window_and_the_whole_block_for_every_row(
     prefix: int, page_base: int
@@ -324,6 +338,7 @@ def _far(cache: torch.Tensor, first: int, device) -> torch.Tensor:
 
 
 WORLD, HIDDEN, OWNED = 8, ref.HIDDEN, 1024
+OWNED_COEFS = int(draft_mlp.OWNED_COEFS)
 ALL = tuple(range(WORLD))
 
 
@@ -338,6 +353,9 @@ def _shared_inputs(prefix: int, rows: int, present):
     for p in parts:
         p[:, absent] = 0
     residual[:, absent] = 0
+    # The coefficients those ranks compute are zero too.
+    coef_w = rest[1]
+    coef_w[standins.absent_columns(ref.COEFFICIENTS, OWNED_COEFS, present)] = 0
     return (parts, residual, *rest)
 
 
@@ -392,18 +410,8 @@ def attn_half_kernel(
         )
     task, active = schedule.stage_task(PLAN, "acoef")
     if active:
-        draft_mlp.proj_task(
-            mb,
-            task,
-            coef_w,
-            "ahin",
-            "acpart",
-            draft_mlp.COEFS,
-            H,
-            draft_mlp.COEF_ROWS,
-            draft_mlp.COEF_KS,
-            "acoef",
-        )
+        tiles = draft_mlp.coef_issue(task, coef_w)
+        draft_mlp.coef_task(mb, task, tiles, "ahin", "acpart", RANK, "acoef")
     task, active = schedule.stage_task(PLAN, "aconv0")
     if active:
         draft_mlp.conv0_stage(mb, task, base, "ahin", "acpart", "ahc", "aconv0")
@@ -500,6 +508,7 @@ def _half_worker(me: int, init_method: str, prefix: int, present) -> None:
             ghost = torch.zeros_like(scratch)
             bases = standins.peer_bases(group.bases, present, me, scratch, ghost)
         own = slice(rank * OWNED, (rank + 1) * OWNED)
+        own_coefs = slice(rank * OWNED_COEFS, (rank + 1) * OWNED_COEFS)
         group.finish_prepare()
         parts, residual, gain, coef_w, base, q_norm, k_norm = _shared_inputs(
             prefix, rows, model
@@ -542,7 +551,7 @@ def _half_worker(me: int, init_method: str, prefix: int, present) -> None:
             residual.to(device),
             residual_out,
             gain[own].float().to(device),
-            bf16_tiles(coef_w).to(device),
+            bf16_tiles(coef_w[own_coefs]).to(device),
             base.to(device),
             bf16_tiles(qkv_w).to(device),
             q_norm.to(device),
@@ -587,7 +596,7 @@ def _half_worker(me: int, init_method: str, prefix: int, present) -> None:
             absent = standins.absent_columns(HIDDEN, OWNED, present)
             assert not want_h[:, absent].float().any()
             assert not h[:, absent].float().any()
-        cpart = words("acpart", 2 * ref.COEFFICIENTS).view(torch.float32)
+        cpart = words("acpart", 2 * ref.COEFFICIENTS, copy=step & 1).view(torch.float32)
         dl = (cpart[:, : ref.COEFFICIENTS] + cpart[:, ref.COEFFICIENTS :]).to(
             torch.bfloat16
         )

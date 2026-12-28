@@ -313,15 +313,15 @@ def test_large_vocab_softmax_propagates_nan_in_masked_and_partial_tiles(
     device: str,
 ) -> None:
     """NaNs alongside -inf in partial or grammar-masked tiles poison the row."""
-    vocab = 151936  # 74 full 2048-token tiles plus a 384-token final tile.
-    tail_start = 74 * 2048
+    vocab = 151936  # 18 full 8192-token tiles plus a 4480-token final tile.
+    tail_start = 18 * 8192
     logits = torch.randn(4, vocab, dtype=torch.bfloat16, device=device)
     # Row 0: NaN inside an otherwise -inf final partial tile.
     logits[0, tail_start:] = float("-inf")
     logits[0, vocab - 1] = float("nan")
     # Row 1: NaN inside an otherwise -inf full middle tile.
-    logits[1, 2048:4096] = float("-inf")
-    logits[1, 3000] = float("nan")
+    logits[1, 8192:16384] = float("-inf")
+    logits[1, 10000] = float("nan")
     # Row 2: grammar-masked -inf final partial tile without NaN stays finite.
     logits[2, tail_start:] = float("-inf")
     # Row 3: all -inf except one NaN in the final partial tile.

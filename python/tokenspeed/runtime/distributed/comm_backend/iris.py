@@ -74,6 +74,9 @@ class IrisBackend(CommBackend):
         self._producer_direct_max_bytes = producer_direct_max_bytes
         # Staged payload bounds a model prepared above the default, per group.
         self._staged_limits: dict[tuple[Group, torch.dtype], int] = {}
+        # Elements of each group's Lamport two-shot that the heap reserves
+        # (reserve_lamport_two_shot), for its later preparation.
+        self._lamport_two_shot_reservations: dict[Group, int] = {}
 
     @property
     def producer_direct_max_bytes(self) -> int:
@@ -370,6 +373,53 @@ class IrisBackend(CommBackend):
         if len(group) <= 1 or not current_platform().is_amd or dtype != torch.bfloat16:
             return False
         self._get_or_create(group, dtype)
+        return True
+
+    def reserve_lamport_two_shot(
+        self, group: Group, max_numel: int, dtype: torch.dtype
+    ) -> None:
+        """Reserve the heap of ``group``'s Lamport two-shot (CDNA4 TP4 BF16)
+        before the heap exists; nothing for other groups."""
+        from tokenspeed_kernel.ops.communication.iris import (
+            IrisAllReduce,
+            reserve_iris_heap,
+        )
+
+        if not IrisAllReduce.lamport_two_shot_supported(len(group), dtype):
+            return
+        reserve_iris_heap(
+            f"lamport_two_shot{group}",
+            IrisAllReduce.lamport_two_shot_heap_bytes(max_numel, len(group)),
+        )
+        self._lamport_two_shot_reservations[group] = max_numel
+
+    def prepare_lamport_two_shot(
+        self, group: Group, max_numel: int, dtype: torch.dtype
+    ) -> bool:
+        """Enable the Lamport two-shot on ``group``'s all-reduce state, which
+        is created here if no earlier preparation did.
+
+        On CDNA4 TP4 it beat the producer pull at every measured decode size,
+        with the mHC post fused or not, and it reads its input locally, so a
+        partial in ordinary memory needs no staging copy. Larger payloads keep
+        the state's other reductions.
+
+        Raises:
+            RuntimeError: ``reserve_lamport_two_shot`` reserved fewer than
+                ``max_numel`` elements for ``group``: the live heap cannot grow.
+        """
+        from tokenspeed_kernel.ops.communication.iris import IrisAllReduce
+
+        if not IrisAllReduce.lamport_two_shot_supported(len(group), dtype):
+            return False
+        reserved = self._lamport_two_shot_reservations.get(group, 0)
+        if reserved < max_numel:
+            raise RuntimeError(
+                f"The Iris heap reserves {reserved} elements of the Lamport "
+                f"two-shot of group {group}, not {max_numel}: reserve them "
+                "before the heap exists"
+            )
+        self._get_or_create(group, dtype).enable_lamport_two_shot(max_numel)
         return True
 
     def prepare_all_reduce_buffers(

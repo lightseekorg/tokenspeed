@@ -354,6 +354,7 @@ def test_capture_segment_uses_thread_local_mode_and_preserves_rng_storage(
         "cache_layout",
         "cache_transfer",
         "workspace",
+        "kernel_state",
     ],
 )
 def test_named_buffers_preserve_contents_and_addresses_across_discard(
@@ -406,6 +407,7 @@ def test_named_buffer_scope_is_restored_after_failure(memory, buffers):
         "cache_layout",
         "cache_transfer",
         "workspace",
+        "kernel_state",
     ],
 )
 def test_disabled_named_region_leaves_allocations_resident(memory, buffers, name):
@@ -422,6 +424,104 @@ def test_unknown_named_region_is_rejected(memory, enabled):
     with pytest.raises(KeyError, match="unknown_owner"):
         with saver.named_region("unknown_owner"):
             pytest.fail("unknown region entered its allocation scope")
+
+
+def _segment_pool(tensor: torch.Tensor) -> tuple[int, int]:
+    address = tensor.data_ptr()
+    for segment in torch.cuda.memory_snapshot():
+        if segment["address"] <= address < segment["address"] + segment["total_size"]:
+            return tuple(segment["segment_pool_id"])
+    raise AssertionError("tensor outside every allocator segment")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA allocator")
+def test_disabled_kernel_state_keeps_out_of_transient_segments():
+    saver = adapter.TorchMemorySaverAdapter.create(enable=False, device="cuda")
+    torch.cuda.empty_cache()
+    reserved = torch.cuda.memory_reserved()
+    transient = torch.empty(64 << 20, dtype=torch.uint8, device="cuda")
+    del transient
+    with saver.named_region("kernel_state"):
+        state = torch.zeros(12 << 20, dtype=torch.uint8, device="cuda")
+        with saver.named_region("kernel_state"):
+            nested = torch.zeros(12 << 20, dtype=torch.uint8, device="cuda")
+    torch.cuda.empty_cache()
+    assert _segment_pool(nested) == _segment_pool(state)
+    assert _segment_pool(state) != (0, 0)
+    # The freed transient segment is released; only the state's stay.
+    assert torch.cuda.memory_reserved() - reserved <= 24 << 20
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA allocator")
+@pytest.mark.parametrize(
+    "name",
+    [
+        "executor_inputs",
+        "runtime_states",
+        "attention_state",
+        "cache_layout",
+        "cache_transfer",
+        "workspace",
+    ],
+)
+def test_disabled_named_regions_keep_the_default_pool_and_its_release(name):
+    saver = adapter.TorchMemorySaverAdapter.create(enable=False, device="cuda")
+    torch.cuda.empty_cache()
+    reserved = torch.cuda.memory_reserved()
+    with saver.named_region(name):
+        buffer = torch.empty(64 << 20, dtype=torch.uint8, device="cuda")
+    assert _segment_pool(buffer) == (0, 0)
+    del buffer
+    torch.cuda.empty_cache()
+    assert torch.cuda.memory_reserved() == reserved
+
+
+def test_disabled_kernel_state_is_unmanaged_without_cuda(monkeypatch):
+    def no_cuda(*args, **kwargs):
+        raise AssertionError("queried CUDA on a build without it")
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    for name in ("is_current_stream_capturing", "current_device", "MemPool"):
+        monkeypatch.setattr(torch.cuda, name, no_cuda)
+    saver = adapter.TorchMemorySaverAdapter.create(enable=False, device="npu")
+    with saver.named_region("kernel_state"):
+        state = torch.zeros(4)
+    assert state.device.type == "cpu"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA allocator")
+def test_disabled_kernel_state_pools_again_after_a_failed_scope():
+    saver = adapter.TorchMemorySaverAdapter.create(enable=False, device="cuda")
+    with pytest.raises(RuntimeError, match="allocation failed"):
+        with saver.named_region("kernel_state"):
+            raise RuntimeError("allocation failed")
+    assert adapter._active_buffer_pool.get() is None
+    with saver.named_region("kernel_state"):
+        state = torch.zeros(12 << 20, dtype=torch.uint8, device="cuda")
+    assert _segment_pool(state) != (0, 0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA allocator")
+def test_disabled_kernel_state_around_graph_capture():
+    saver = adapter.TorchMemorySaverAdapter.create(enable=False, device="cuda")
+    with saver.named_region("kernel_state"):
+        state = torch.zeros(1024, dtype=torch.float32, device="cuda")
+    source = torch.arange(1024, dtype=torch.float32, device="cuda")
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        with saver.named_region("kernel_state"):
+            scratch = source * 2
+        state.add_(scratch)
+    with saver.named_region("kernel_state"):
+        later = torch.zeros(1024, dtype=torch.float32, device="cuda")
+    # The capture owns what it allocates; state before and after it keeps its pool.
+    assert _segment_pool(scratch) == tuple(graph.pool())
+    assert _segment_pool(state) == _segment_pool(later) != (0, 0)
+    graph.replay()
+    graph.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(state, source * 4)
+    assert torch.count_nonzero(later).item() == 0
 
 
 @pytest.mark.parametrize("nccl_suspendable", [False, True])
@@ -1718,6 +1818,82 @@ def test_shifted_mhc_weights_survive_repeated_memory_release():
     if not torch.cuda.is_available() or torch.version.hip is not None:
         pytest.skip("requires CUDA; torch_memory_saver does not detect ROCm")
     _run_with_cuda_memory_saver(_check_shifted_mhc_weights_on_cuda, timeout=180)
+
+
+@torch.inference_mode()
+def _check_dsv41_fused_joint_q_and_compressor_on_cuda():
+    from test.runtime.test_deepseek_v41_fused_decode import (
+        _index_source_attention,
+        _load_decode_projections,
+        _load_indexer_q_projection,
+    )
+
+    from tokenspeed_kernel.platform import pdl_enabled
+
+    previous_pdl = pdl_enabled()
+    pdl_enabled(True)
+    try:
+        saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+        with saver.region(tag="weights", enable_cpu_backup=True):
+            attn = _index_source_attention(seed=4810)
+            _load_decode_projections(attn, seed=4811)
+            _load_indexer_q_projection(attn, seed=4812, scale_exp=123)
+            attn.prepare_fused_decode()
+            attn.prepare_joint_compressor()
+        buffers = (
+            attn.fused_joint_q_weight,
+            attn.fused_joint_q_scales,
+            attn.fused_q_weight,
+            attn.joint_compressor_weight,
+        )
+        assert all(b is not None for b in buffers)
+        assert attn.fused_q_weight.data_ptr() == attn.fused_joint_q_weight.data_ptr()
+        assert {
+            "fused_joint_q_weight",
+            "fused_joint_q_scales",
+            "joint_compressor_weight",
+        }.isdisjoint(attn.state_dict())
+        snapshots = [(b, b.data_ptr(), b.cpu().clone()) for b in buffers]
+        for _ in range(2):
+            attn.prepare_fused_decode()
+            attn.prepare_joint_compressor()
+            torch.cuda.synchronize()
+            saver.pause(tag="weights")
+            torch.cuda.empty_cache()
+            assert _ordinary_cuda_bytes() == 0
+            saver.resume(tag="weights")
+            for tensor, pointer, reference in snapshots:
+                assert tensor.data_ptr() == pointer
+                if tensor.dtype == torch.float8_e4m3fn:
+                    torch.testing.assert_close(
+                        tensor.cpu().view(torch.uint8),
+                        reference.view(torch.uint8),
+                        rtol=0,
+                        atol=0,
+                    )
+                else:
+                    torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
+    finally:
+        pdl_enabled(previous_pdl)
+
+
+def test_dsv41_fused_joint_q_and_compressor_survive_repeated_memory_release():
+    """Verify V4.1 fused joint Q and joint compressor survive weights sleep."""
+    from tokenspeed_kernel.ops.attention.dsv41.flash_mla import (
+        is_flash_mla_fused_decode_available,
+    )
+    from tokenspeed_kernel.platform import current_platform
+
+    if (
+        not torch.cuda.is_available()
+        or torch.version.hip is not None
+        or not current_platform().is_blackwell
+        or not is_flash_mla_fused_decode_available()
+    ):
+        pytest.skip("requires Blackwell CUDA with fused FlashMLA and memory saver")
+    _run_with_cuda_memory_saver(
+        _check_dsv41_fused_joint_q_and_compressor_on_cuda, timeout=180
+    )
 
 
 @torch.inference_mode()

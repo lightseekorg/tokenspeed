@@ -656,7 +656,8 @@ TEST(AdmissionPlanner, RepeatedPlansReturnIndependentDecisionsWithoutChangingThe
     const PrefixProbe prefix = coordinator.Prober().ProbePrefix({});
     const std::vector<GroupDemand> demands{{.table = &request[0], .extent = DenseGrowth{4}}};
     const AdmissionPlanner planner{coordinator.Store(), demands, std::nullopt, std::nullopt, prefix, {}, {}, nullptr};
-    const DeviceEvictionPlanner evictions{coordinator.Store(), CheckpointAging{}, /*evicts_segments=*/false};
+    const DeviceEvictionPlanner evictions{coordinator.Store(), coordinator.Evictor().GdsRanker(), CheckpointAging{},
+                                          /*evicts_segments=*/false};
     std::pmr::monotonic_buffer_resource first_resource;
     std::pmr::monotonic_buffer_resource second_resource;
     auto first = planner.Plan(evictions, &first_resource).decisions;
@@ -1355,9 +1356,9 @@ TEST(BlockTableAccounting, RestoreRebindsTheRebuiltTablesToTheActiveParentsGauge
 
     std::vector<BlockTable> restored(1);
     std::vector<GroupDemand> demands{{.table = &restored[0], .extent = DenseGrowth{0}, .reserve_tokens = 0}};
-    const auto restore = coordinator.Restore(image->image, demands, /*copy_in_point=*/std::nullopt,
-                                             CacheCoordinatorTestAccess::NextAccessEpoch(coordinator));
-    ASSERT_TRUE(restore);
+    const AdmissionOutcome restore = coordinator.Restore(image->image, demands, /*copy_in_point=*/std::nullopt,
+                                                         CacheCoordinatorTestAccess::NextAccessEpoch(coordinator));
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(restore));
     ASSERT_EQ(restored[0].NumBlocks(), 3);
 
     const std::vector<std::span<const BlockTable>> live{restored};

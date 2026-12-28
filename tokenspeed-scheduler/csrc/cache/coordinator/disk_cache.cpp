@@ -24,13 +24,68 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
+#include "cache/coordinator/gds_disk_eviction.h"
 #include "cache/coordinator/tier_eviction_planner.h"
 #include "utils.h"
 
 namespace tokenspeed {
+
+DiskCache::DiskCache(CacheStore& store, CacheEvictor& evictor, AdmissionHistory& history, const PrefixProber& prober)
+    : store_{store}, evictor_{evictor}, history_{history}, prober_{prober} {
+    if (store_.UsesGds()) {
+        ConfigureEviction();
+    }
+}
+
+DiskCache::~DiskCache() {
+    store_.Boundaries().SetDiskGdsObserver({});
+}
+
+void DiskCache::ConfigureEviction() {
+    store_.Boundaries().SetDiskGdsObserver({});
+    gds_eviction_.reset();
+    if (!store_.UsesGds() || store_.DiskPool() == nullptr) {
+        return;
+    }
+    gds_eviction_ = std::make_unique<GdsDiskEvictionIndex>(store_);
+    store_.Boundaries().SetDiskGdsObserver([this](const BoundaryTree::Node& node, bool state_removed) {
+        if (state_removed) {
+            gds_eviction_->OnDiskStateRemoved(node.hash);
+        } else {
+            gds_eviction_->ObserveDiskCheckpoint(node);
+        }
+    });
+    if (store_.NumStateGroups() == 0) {
+        return;
+    }
+    std::vector<const BoundaryTree::Node*> stack;
+    for (const BoundaryTree::Node* root = store_.Boundaries().FirstRoot(); root != nullptr; root = root->next_sibling) {
+        stack.push_back(root);
+    }
+    while (!stack.empty()) {
+        const BoundaryTree::Node* node = stack.back();
+        stack.pop_back();
+        if (node->StateEntries(BoundaryTree::kDisk) > 0) {
+            gds_eviction_->ObserveDiskCheckpoint(*node);
+        }
+        for (const BoundaryTree::Node* child = node->first_child; child != nullptr; child = child->next_sibling) {
+            stack.push_back(child);
+        }
+    }
+}
+
+std::size_t DiskCache::GdsTrackedLeaves() const noexcept {
+    return gds_eviction_ ? gds_eviction_->TrackedLeaves() : 0;
+}
+
+std::size_t DiskCache::GdsHeapSize() const noexcept {
+    return gds_eviction_ ? gds_eviction_->HeapSize() : 0;
+}
 
 DiskCache::DiskAllocationBatch DiskCache::AcquireDiskBlocks(std::span<const std::uint32_t> group_ids,
                                                             std::span<const std::int32_t> buckets) {
@@ -121,9 +176,10 @@ DiskCache::DiskAllocationBatch DiskCache::AcquireDiskBlocksPrefix(std::span<cons
         const bool use_gds_disk =
             store_.UsesGds() && store_.NumStateGroups() > 0 && store_.EvictionConfig().prefill_cost.has_value();
         if (use_gds_disk) {
+            _assert(gds_eviction_ != nullptr, "GDS Disk eviction requires an initialized Disk GDS eviction index");
             std::vector<GdsDiskEvictionIndex::VictimMember> gds_victims;
-            gds_eviction_.PlanPrefix(pool, group_ids, buckets, first_miss, avoid_victim, gds_victims, accepted,
-                                     skipped_any);
+            gds_eviction_->PlanPrefix(pool, group_ids, buckets, first_miss, avoid_victim, gds_victims, accepted,
+                                      skipped_any);
             if (!gds_victims.empty()) {
                 TierEvictionPlanner::VictimSet set;
                 set.members.reserve(gds_victims.size());
@@ -138,10 +194,49 @@ DiskCache::DiskAllocationBatch DiskCache::AcquireDiskBlocksPrefix(std::span<cons
         // kDiskMemBacked -> kDiskUnbacked) produced no victims and were not declined by
         // clean-reserve avoidance (e.g., Disk 100% full of partial cleaning KV writes with no
         // complete Disk State yet), and strictly forbid evicting any shared ancestor
-        // (AnyTierCheckpointsInSubtree() > 1).
+        // (>1 distinct checkpoint in its subtree).
         if (!use_gds_disk || (accepted.empty() && !skipped_any)) {
             TierEvictionPlanner planner{store_, history_, pool, CacheTier::kDisk};
             std::vector<BlockPlacementDemand> block_demands = EmptyBlockDemands(store_);
+            std::unordered_map<const BoundaryTree::Node*, bool> multi_ckpt_memo;
+            const auto has_multiple_any_ckpts = [&](const BoundaryTree::Node* start) -> bool {
+                std::vector<const BoundaryTree::Node*> path;
+                const BoundaryTree::Node* cur = start;
+                bool result = false;
+                while (cur != nullptr) {
+                    if (const auto it = multi_ckpt_memo.find(cur); it != multi_ckpt_memo.end()) {
+                        result = it->second;
+                        break;
+                    }
+                    const std::int32_t ch = cur->ChildrenWithAnyCkpt();
+                    if (cur->HasAnyCheckpoint()) {
+                        result = (ch > 0);
+                        break;
+                    }
+                    if (ch != 1) {
+                        result = (ch >= 2);
+                        break;
+                    }
+                    // Only blind spot of pure {0, 1} OR reachability: non-checkpoint node with
+                    // one active child branch. Follow the unique active child and memoize.
+                    path.push_back(cur);
+                    const BoundaryTree::Node* next = nullptr;
+                    for (const BoundaryTree::Node* c = cur->first_child; c != nullptr; c = c->next_sibling) {
+                        if (c->HasAnyCkptInSubtree()) {
+                            next = c;
+                            break;
+                        }
+                    }
+                    cur = next;
+                }
+                for (const BoundaryTree::Node* n : path) {
+                    multi_ckpt_memo.emplace(n, result);
+                }
+                if (cur != nullptr) {
+                    multi_ckpt_memo.emplace(cur, result);
+                }
+                return result;
+            };
             TierEvictionPlanner::VictimSkipPredicate wrapped;
             if (avoid_victim || use_gds_disk) {
                 wrapped = [&](std::uint32_t gid, CacheBlockLocation loc) {
@@ -153,7 +248,7 @@ DiskCache::DiskAllocationBatch DiskCache::AcquireDiskBlocksPrefix(std::span<cons
                         const auto key_opt = store_.Groups()[gid].Index().KeyOf(pool, loc);
                         if (key_opt) {
                             const auto* node = store_.Boundaries().Find(key_opt->content_hash);
-                            if (node != nullptr && node->AnyTierCheckpointsInSubtree() > 1) {
+                            if (node != nullptr && has_multiple_any_ckpts(node)) {
                                 return true;
                             }
                         }
@@ -214,7 +309,8 @@ void DiskCache::CacheDiskBlock(CacheBlockRef& block_ref, const CacheKey& key,
         node->latest_state_access_epoch =
             std::max({node->latest_state_access_epoch, metadata.eviction.last_access_epoch, metadata.max_access_epoch});
         if (store_.UsesGds()) {
-            gds_eviction_.ObserveDiskCheckpoint(*node);
+            _assert(gds_eviction_ != nullptr, "GDS Disk eviction requires an initialized Disk GDS eviction index");
+            gds_eviction_->ObserveDiskCheckpoint(*node);
         }
     }
 }
@@ -236,7 +332,9 @@ CacheBlockRef DiskCache::AcquireDiskCachedBlock(const CacheKey& key) const {
 }
 
 void DiskCache::InvalidateAll() {
-    gds_eviction_.Clear();
+    if (gds_eviction_ != nullptr) {
+        gds_eviction_->Clear();
+    }
     evictor_.InvalidateDiskEntries();
 }
 
@@ -246,9 +344,10 @@ bool DiskCache::DropUnreadableEntry(const CacheKey& key) {
     }
     const bool dropped = evictor_.InvalidateDiskEntry(key);
     if (dropped && store_.UsesGds() && store_.GroupIsState(key.group_id)) {
+        _assert(gds_eviction_ != nullptr, "GDS Disk eviction requires an initialized Disk GDS eviction index");
         if (const auto rp = store_.Checkpoints().FindRecoveryPoint(key.content_hash); rp && rp->parent) {
             if (const auto* pnode = store_.Boundaries().Find(*rp->parent)) {
-                gds_eviction_.ObserveDiskCheckpoint(*pnode);
+                gds_eviction_->ObserveDiskCheckpoint(*pnode);
             }
         }
     }

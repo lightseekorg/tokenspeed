@@ -128,7 +128,7 @@ def test_virtual_pages_to_local_table_matches_the_slot_translation(
 ) -> None:
     page = 64
 
-    def run(block, degree, dtype, shape, seed):
+    def run(block, degree, dtype, shape, seed, first=0):
         pages_per_block = block // page
         virtual = 1 + degree * 37
         generator = torch.Generator().manual_seed(seed)
@@ -137,6 +137,11 @@ def test_virtual_pages_to_local_table_matches_the_slot_translation(
         table[0, :4] = torch.tensor([-1, 0, pages_per_block - 1, virtual * pages_per_block])  # fmt: skip
         # A column slice: the translation reads any layout.
         table = table[:, : shape[1] - 3]
+        device_table = table.to(device)
+        if first:
+            # A mixed batch's decode rows: a dense table from an odd row on.
+            table = table[first:]
+            device_table = device_table.contiguous()[first:]
         for rank in range(degree):
             slots, owned = virtual_slots_to_local(
                 table.long() * page,
@@ -146,7 +151,7 @@ def test_virtual_pages_to_local_table_matches_the_slot_translation(
                 rank=rank,
             )
             out = virtual_pages_to_local_table(
-                table.to(device),
+                device_table,
                 pages_per_block=pages_per_block,
                 virtual_block_count=virtual,
                 degree=degree,
@@ -159,10 +164,11 @@ def test_virtual_pages_to_local_table_matches_the_slot_translation(
     run(128, 4, torch.int32, (7, 45), 1)
     run(64, 8, torch.int64, (3, 20), 2)
     run(256, 2, torch.int32, (5, 33), 3)
-    # The table's shape is a runtime value.
+    # The table's shape and alignment are runtime values.
     with assert_no_triton_compile(_translate_virtual_slots):
         run(128, 4, torch.int32, (9, 130), 4)
         run(128, 4, torch.int32, (1, 7), 5)
+        run(128, 4, torch.int32, (9, 130), 6, first=3)
 
 
 @pytest.mark.parametrize(

@@ -36,9 +36,6 @@ class _Outputs:
     act_scales: gl.tensor
     act: gl.tensor
     gate_up: gl.tensor
-    mid_codes: gl.tensor
-    mid_scales: gl.tensor
-    mid: gl.tensor
 
 
 @gluon.jit

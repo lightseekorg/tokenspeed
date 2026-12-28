@@ -61,6 +61,10 @@ Typed holders carry each optional step: `HeadNorm` or `RelativeHeadNorm`
 
 In the runtime, a layer states its steps once: `PagedAttention(...,
 rotary_emb=..., qk_norm=...)`, with `None` for a step the layer skips.
+When looking up the RoPE rows takes launches of its own and every layer rotates
+by the same ones, the model gathers them once a forward and hands them down as
+the layers' `positions`, so `as_rotary` launches nothing. GLM-5.4 does this for
+its T/H/W positions (`GlmLoopRopeRows`).
 `PagedAttention.forward` runs a GQA layer's prologue before core attention.
 After core attention, `PagedAttention.attend(..., rmsnorm_output_gate=
 RMSNormOutputGate(gate, eps))` returns `weightless_rmsnorm_gated_sigmoid` of the

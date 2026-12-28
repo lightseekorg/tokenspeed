@@ -215,7 +215,8 @@ HostCache::HostAllocationBatch HostCache::acquireGdsBlocks(std::span<const std::
     std::vector<std::size_t> ends(groups.size());
     std::iota(ends.begin(), ends.end(), 1);
     if (whole && !ends.empty()) ends = {groups.size()};
-    auto selected = PlanTieredHostAllocation(store_, groups, buckets, ends, allow_logical_loss, false);
+    auto selected =
+        PlanTieredHostAllocation(store_, evictor_.GdsRanker(), groups, buckets, ends, allow_logical_loss, false);
     if (whole && !std::ranges::all_of(selected.accepted, [](bool accepted) { return accepted; })) {
         HostAllocationBatch rejected;
         rejected.blocks.resize(groups.size());

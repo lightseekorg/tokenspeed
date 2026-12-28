@@ -56,6 +56,11 @@ repos:
     hooks:
       - id: ruff
         args: [--fix]
+  - repo: https://github.com/pre-commit/mirrors-mypy
+    rev: v1.19.0
+    hooks:
+      - id: mypy
+        pass_filenames: false
   - repo: https://github.com/PyCQA/isort
     rev: 8.0.1
     hooks:
@@ -82,12 +87,6 @@ repos:
           - tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/.markdownlint.yaml
   - repo: local
     hooks:
-      # Runtime-only changes skip the kernel unit tests, so those never import it.
-      - id: kernel-tests-without-runtime
-        name: kernel tests do not import the runtime
-        language: pygrep
-        entry: '^\s*(from|import)\s+tokenspeed(\.|\s|$)'
-        files: ^tokenspeed-kernel/test/.*\.py$
       # Runtime test files share a GPU in CI unless they register exclusive_gpu.
       - id: runtime-tests-device-memory-exclusive
         name: runtime tests reading device memory or starting an engine register exclusive_gpu

@@ -70,6 +70,7 @@ from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 from torch import nn
 
+from tokenspeed.runtime.configs.glm_dsa import glm_dsa_skip_indexer_topk
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.distributed import Mapping
 from tokenspeed.runtime.distributed.comm_manager import CommManager
@@ -94,6 +95,7 @@ from tokenspeed.runtime.layers.attention.dcp.indexer import (
     DCPIndexMetadata,
     build_dcp_index_metadata,
     owned_dsa_topk_fits,
+    owned_dsa_topk_takes_rider,
     owned_topm_score_bytes,
     select_dsa_topk,
     select_owned_dsa_topk,
@@ -319,29 +321,6 @@ class GlmDsaDecodeWindow:
     q_len_per_req: int
 
 
-def _glm_dsa_skip_indexer_topk(config, layer_id: int | None) -> bool:
-    if layer_id is None:
-        return False
-    indexer_types = getattr(config, "indexer_types", None)
-    if indexer_types is not None and layer_id < len(indexer_types):
-        return indexer_types[layer_id] in ("S", "shared")
-    pattern = getattr(config, "index_topk_pattern", None)
-    if pattern is not None and layer_id < len(pattern):
-        return pattern[layer_id] in ("S", "shared")
-    freq = int(getattr(config, "index_topk_freq", 1) or 1)
-    if freq <= 1:
-        return False
-    offset = getattr(config, "index_skip_topk_offset", None)
-    if offset is None:
-        return max(layer_id - 1, 0) % freq != 0
-    if offset <= 0:
-        raise ValueError(
-            "index_skip_topk_offset must be positive; offset <= 0 marks "
-            "layer 0 as shared with no prior top-k to reuse"
-        )
-    return max(layer_id - offset + 1, 0) % freq != 0
-
-
 def _glm_dsa_rope_scaling(
     rope_scaling: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
@@ -443,7 +422,11 @@ class GlmDsaIndexer(nn.Module):
         index_q = apply_on_rows(
             self.wq_b,
             q_lora,
-            (q_lora_fp8 if takes_group_fp8_rows(self.wq_b, q_lora.shape[0]) else None),
+            (
+                q_lora_fp8
+                if q_lora_fp8 is not None and q_lora_fp8.feeds(self.wq_b)
+                else None
+            ),
         )
         index_q = index_q.view(-1, self.index_n_heads, self.index_head_dim)
         if self._wk_weights_proj_loaded:
@@ -562,11 +545,12 @@ class GlmDsaSparseAttentionMixin:
 
     ``group_value_weight`` (default None) holds every KVP rank's
     ``owned_decode_value_weight`` heads (``gather_group_value_weight``), set
-    before graph capture where the group's decode value tail projects before
-    it merges. ``group_value_streams`` (default off) is set with it where that
-    tail serves any row count (``streams_group_value_projection``): decode
-    then hands it the value projection with or without an owned top-k, and
-    the sparse prefill projects through it. A re-derived ``w_vc`` refreshes it
+    before graph capture where the group's decode value tail projects values
+    of this width before it merges. ``group_value_streams`` (default off) is
+    set where that tail serves any row count
+    (``streams_group_value_projection``): decode then hands it the value
+    projection with or without an owned top-k, and the sparse prefill
+    projects through it. A re-derived ``w_vc`` refreshes the weight
     in place (``refresh_group_value_weight``).
     """
 
@@ -706,6 +690,15 @@ class GlmDsaSparseAttentionMixin:
             ranks=degree,
             score_dtype=self.indexer_logits_dtype,
         )
+
+    def prepare_decode_topk_workspaces(
+        self, max_rows: int, device: torch.device
+    ) -> None:
+        """Allocate the decode top-k workspaces for ``max_rows`` rows before any
+        forward. Grown inside a forward, they could land in a freed transient
+        segment (such as an indexer's logits) and keep all of it reserved."""
+        self._get_decode_topk_workspace(max_rows, self.index_topk, device, None)
+        self._get_decode_topk_lens_workspace(max_rows, device, fill=False)
 
     def _get_decode_topk_workspace(
         self,
@@ -947,8 +940,6 @@ class GlmDsaSparseAttentionMixin:
         rider_ready: Callable[[], None] | None = None,
     ) -> GlmDsaDecodeTopK:
         index_k_cache = ctx.token_to_kv_pool.get_index_k_buffer(self.attn_mqa.layer_id)
-        if index_k_cache is None:
-            raise RuntimeError("GLM DSA top-k requires an index-K cache.")
         placement = ctx.attn_backend.cache_placement(self.attn_mqa)
         decode_end = decode_start + num_decode_tokens
         if indexer_output.decode_topk_inputs is None:
@@ -1565,8 +1556,6 @@ class GlmDsaSparseAttentionMixin:
         weights = indexer_output.weights[:num_prefill_tokens]
 
         index_k_cache = ctx.token_to_kv_pool.get_index_k_buffer(self.attn_mqa.layer_id)
-        if index_k_cache is None:
-            raise RuntimeError("GLM DSA top-k requires an index-K cache.")
 
         max_logits_mb = int(global_server_args_dict[_INDEXER_PREFILL_MAX_LOGITS_MB_ARG])
         max_logits_bytes = max(1, max_logits_mb) * 1024 * 1024
@@ -2121,7 +2110,7 @@ class GlmDsaSparseAttentionMixin:
         if valid_rows is not None and valid_rows < num_attn_tokens:
             if written_index_query is not None:
                 raise RuntimeError("a written index query cannot be narrowed")
-            if positions.dim() != 1:
+            if not isinstance(positions, torch.Tensor) or positions.dim() != 1:
                 raise RuntimeError("padded DSA replay expects 1-D positions")
             if comm_manager.needs_pre_attn_all_gather():
                 raise RuntimeError(
@@ -2262,6 +2251,27 @@ class GlmDsaSparseAttentionMixin:
                     query_rider = backend.dcp_decode_query_rider(
                         self.attn_mqa, decode_query
                     )
+                    if (
+                        query_rider is not None
+                        and self.decode_topk_fork.aux_stream is not None
+                        and not owned_dsa_topk_takes_rider(
+                            query_rider.shape[0],
+                            topk=self.index_topk,
+                            group=placement.group,
+                            score_dtype=self.indexer_logits_dtype,
+                            rider_bytes=query_rider.shape[1],
+                        )
+                    ):
+                        # Joined before attention, so before the layer's junction.
+                        gathered_query = query_rider.new_empty(
+                            (len(placement.group), *query_rider.shape)
+                        )
+                        all_gather_single(
+                            gathered_query.view(-1),
+                            query_rider.view(-1),
+                            placement.group,
+                        )
+                        query_rider = None
         if should_compute_indexer:
             if index_key_weights is None:
                 hidden_states = comm_manager.pre_attn_comm(hidden_states, ctx)
@@ -2898,7 +2908,7 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
         self.owned_decode_topk = not is_nextn
         # NextN may reuse the prior draft's top-k; shared layers lack indexer weights.
         self.skip_indexer_topk = (
-            True if is_nextn else _glm_dsa_skip_indexer_topk(config, layer_id)
+            True if is_nextn else glm_dsa_skip_indexer_topk(config, layer_id)
         )
         if self.skip_indexer_topk and not self.is_nextn:
             self.indexer = None
@@ -2977,11 +2987,7 @@ class GlmMoeDsaAttention(GlmDsaSparseAttentionMixin, DeepseekV3AttentionMLA):
         kv_a = latent_cache[..., : self.kv_lora_rank]
         q_norm = torch.empty_like(q_a)
         # The q latent's norm quantizes it once for q_b_proj and wq_b.
-        q_norm_fp8 = (
-            GroupFp8Rows.empty(q_a.shape[0], self.q_lora_rank, q_a.device)
-            if takes_group_fp8_rows(self.q_b_proj, q_a.shape[0])
-            else None
-        )
+        q_norm_fp8 = GroupFp8Rows.for_layer(self.q_b_proj, q_a.shape[0])
         if q_a.size(0) > 0:
             self.fused_qk_layernorm(
                 input_q_a=q_a,
@@ -3197,7 +3203,14 @@ def load_fused_indexer_projection(
         )
         if is_fp8_weight or "weight_scale_inv" in name:
             entry = pending_fp8_wk.setdefault(module_name, {})
-            entry["weight" if is_fp8_weight else "scale"] = loaded_weight
+            # The stream owns ``loaded_weight`` only until the next tensor is
+            # requested: the half of the pair that waits is kept as a copy.
+            paired = ("scale" if is_fp8_weight else "weight") in entry
+            entry["weight" if is_fp8_weight else "scale"] = (
+                loaded_weight
+                if paired and weight_block_size is not None
+                else loaded_weight.clone()
+            )
             if len(entry) < 2 or weight_block_size is None:
                 return
             del pending_fp8_wk[module_name]

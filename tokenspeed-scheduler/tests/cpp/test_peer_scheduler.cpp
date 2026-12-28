@@ -2429,6 +2429,85 @@ TEST(PeerSchedulerLeaseSafetyTest, WriteBackRemembersBlockedSubtreeUntilLastOffe
     EXPECT_TRUE(AdmitForTest(cache, waiting, kP));
 }
 
+TEST(PeerSchedulerLeaseSafetyTest, FailedPeerWriteBackAdmissionRemembersAndReusesBlockedSubtreePin) {
+    auto cfg = PeerConfigFor("holder");
+    cfg.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
+    cfg.device_allocator.total_pages = cfg.cache_groups[0].total_pages = 8;  // 7 usable pages
+    Scheduler holder{cfg};
+    auto& cache = SchedulerTestAccess::Coordinator(holder);
+    const BlockPool& pool = SchedulerTestAccess::Pool(holder);
+    ASSERT_FALSE(cache.Store().UsesDevicePinnedEntryBound());
+    ASSERT_TRUE(cache.Store().Boundaries().RanksDeviceSegments());
+
+    // Branch A (2 aligned pages, oldest) is pinned by a peer offer.
+    const auto a_tokens = MakeAlignedTokens(2, kP, 1);
+    WarmOnHolder(holder, a_tokens);
+    auto a_for_hashes = a_tokens;
+    a_for_hashes.push_back(991);
+    const auto a_hashes = holder.PrefixHashesForTokens(a_for_hashes);
+    ASSERT_EQ(a_hashes.size(), 2u);
+    PeerLookupRequest lookup{
+        .lease = {.reader = "reader", .id = 1}, .prefix_hashes = a_hashes, .tokens = a_tokens, .max_tokens = 2 * kP};
+    const auto offer = MakeOffer(holder, lookup);
+    ASSERT_TRUE(holder.PinPeerOffer(offer.checkpoint, offer.answer, 1));
+
+    // Branch B (3 aligned pages) and Branch C (1 aligned page) are unpinned,
+    // leaving 1 empty parent and 4 unpinned cached pages.
+    const auto b_tokens = MakeAlignedTokens(3, kP, 200);
+    WarmOnHolder(holder, b_tokens);
+    auto b_for_hashes = b_tokens;
+    b_for_hashes.push_back(992);
+    const auto b_hashes = holder.PrefixHashesForTokens(b_for_hashes);
+    ASSERT_EQ(b_hashes.size(), 3u);
+    WarmOnHolder(holder, MakeAlignedTokens(1, kP, 400));
+    ASSERT_EQ(cache.NumEmptyLcmBlocks(), 1);
+    ASSERT_EQ(cache.GroupPrefixIndex(0).NumEntries(pool), 6);
+    ASSERT_EQ(cache.GroupPrefixIndex(0).NumPinnedEntries(pool), 2);
+
+    const auto& tree = cache.Store().Boundaries();
+    const auto* root_a = tree.Find(ContentHash{a_hashes.front()});
+    const auto* root_b = tree.Find(ContentHash{b_hashes.front()});
+    ASSERT_NE(root_a, nullptr);
+    ASSERT_NE(root_b, nullptr);
+    EXPECT_FALSE(tree.IsDeviceSubtreePinned(root_a));
+
+    // Request hits Branch B (3 protected pages) and needs 3 fresh pages.
+    // 4 unpinned entries + 1 empty >= 3 -> reuse_pins is true, so the ranked scan
+    // discovers Branch A's peer pin, skips protected Branch B, evicts only Branch C
+    // (2 < 3), and fails while still recording RememberDevicePin on Branch A.
+    std::vector<BlockTable> tables(1);
+    const std::array demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{3 * kP}}};
+    const AdmissionOutcome failed =
+        cache.Admit(cache.Prober().ProbePrefix(b_hashes), demands, RequestProgress{}, /*copy_in_blocks=*/{},
+                    /*copy_in_point=*/std::nullopt, /*request_access_epoch=*/std::nullopt, /*session_id=*/{},
+                    /*cache_group_id=*/{});
+    const auto* shortfall = std::get_if<AdmissionShortfall>(&failed);
+    ASSERT_NE(shortfall, nullptr);
+    EXPECT_EQ(*shortfall, (AdmissionShortfall{.shared = true, .l1_mapped_host = false}));
+    EXPECT_TRUE(tree.IsDeviceSubtreePinned(root_a))
+        << "failed peer-mode admission must still remember discovered subtree pins";
+    EXPECT_FALSE(tree.IsDeviceSubtreePinned(root_b))
+        << "request-local prefix protection must not be recorded as a shared pin";
+
+    // A later admission reuses the remembered pin on Branch A and succeeds by
+    // evicting Branch C without unblocking Branch A.
+    std::vector<BlockTable> small(1);
+    const AdmissionOutcome reused = AdmitOutcomeForTest(cache, small, 2 * kP);
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(reused));
+    EXPECT_TRUE(tree.IsDeviceSubtreePinned(root_a));
+    cache.Free(small);
+
+    // Closing the peer offer clears the remembered pin so Branch A can be evicted.
+    ASSERT_TRUE(holder.ClosePeerOffer(offer.answer.lease, 2));
+    EXPECT_FALSE(tree.IsDeviceSubtreePinned(root_a));
+    const AdmissionOutcome retried =
+        cache.Admit(cache.Prober().ProbePrefix(b_hashes), demands, RequestProgress{}, /*copy_in_blocks=*/{},
+                    /*copy_in_point=*/std::nullopt, /*request_access_epoch=*/std::nullopt, /*session_id=*/{},
+                    /*cache_group_id=*/{});
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(retried));
+    cache.Free(tables);
+}
+
 TEST(PeerSchedulerLeaseSafetyTest, FusedAbortKeepsHostTargetsUntilFetchCompletion) {
     Scheduler holder{PeerConfigFor("holder")};
     const auto prefix = MakeAlignedTokens(4, kP, 100);

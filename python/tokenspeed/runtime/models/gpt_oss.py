@@ -669,7 +669,9 @@ class GptOssForCausalLM(AuxCaptureCausalLMMixin, BaseCausalLM):
                 if ".experts" in name:
                     yield name, weight
                 else:
-                    normal_weights.append((name, weight))
+                    # Kept past the expert stream, which owns the tensor only
+                    # until the next one is requested.
+                    normal_weights.append((name, weight.clone()))
 
         # Draining the generator is what fills ``normal_weights``.
         mxfp4_loaded_params = self._load_mxfp4_experts_weights(expert_weights())

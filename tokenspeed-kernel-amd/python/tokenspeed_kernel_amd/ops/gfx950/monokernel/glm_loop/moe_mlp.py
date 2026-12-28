@@ -29,7 +29,7 @@ from itertools import accumulate
 
 import torch
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon
-from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, trace
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm_loop import dims, mxfp8
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm_loop.dims import (
     _BM,
@@ -46,9 +46,6 @@ OUTPUT_KEYS = (
     "act_scales",
     "act",
     "gate_up",
-    "mid_codes",
-    "mid_scales",
-    "mid",
     "down",
     "fold",
     "suq",
@@ -81,9 +78,6 @@ def _output_specs(r):
         ((r, h // 32), u8),
         ((r, h), bf),
         ((p, 2 * i), bf),
-        ((p, i), fp),
-        ((p, i // 32), u8),
-        ((p, i), bf),
         ((p, h), bf),
         ((r, h), bf),
         ((r, h), fp),
@@ -143,9 +137,6 @@ def _output_views(storage, offsets: gl.constexpr):
         u8,
         bf,
         bf,
-        fp,
-        u8,
-        bf,
         bf,
         bf,
         fp,
@@ -185,9 +176,18 @@ def _weights(w, scales, n, k0, K: gl.constexpr, TILES: gl.constexpr):
 
 
 @gluon.jit
-def _shared_dot(x, weights, ops, hidden, k0, save, UP: gl.constexpr, R: gl.constexpr):
-    # Reuse just the activation ring. Slot zero of the weight ring
-    # already holds the first routed down tile.
+def _shared_dot(
+    x,
+    weights,
+    ops,
+    hidden,
+    k0,
+    save,
+    SAVE: gl.constexpr,
+    UP: gl.constexpr,
+    R: gl.constexpr,
+):
+    # Reuse just the activation ring: the weight ring belongs to the routed tiles.
     slots = x.reinterpret(
         gl.float8e4nv, [8, _BM, 128], gl.SwizzledSharedLayout(16, 1, 8, [1, 0])
     )
@@ -232,19 +232,20 @@ def _shared_dot(x, weights, ops, hidden, k0, save, UP: gl.constexpr, R: gl.const
             up32 = inputs[j][1].to(gl.float32)
             sigmoid = 1.0 / (1.0 + gl.exp(-gate32))
             values = (gate32 * sigmoid * up32).to(gl.bfloat16)
-        codes, exps = mxfp8.dense_codes(values.to(gl.float32))
+        codes, exps = mxfp8.dense_codes_no_div(values.to(gl.float32))
         slots.index(j).store(gl.reshape(codes, [_BM, 128]))
         scales += (gl.convert_layout(gl.reshape(exps, [_BM, 4]), sa),)
-        if save:
-            idx = row * (width // 32) + k0 // 32 + group % 4 + j * 4
-            at = idx[:, None] * 32 + col[None, :]
-            if UP:
-                gl.store(ops.suq + at, codes, live[:, None])
-                gl.store(ops.suq_scales + idx, exps, live)
-            else:
-                gl.store(ops.silu + at, values, live[:, None])
-                gl.store(ops.sdq + at, codes, live[:, None])
-                gl.store(ops.sdq_scales + idx, exps, live)
+        if SAVE:
+            if save:
+                idx = row * (width // 32) + k0 // 32 + group % 4 + j * 4
+                at = idx[:, None] * 32 + col[None, :]
+                if UP:
+                    gl.store(ops.suq + at, codes, live[:, None])
+                    gl.store(ops.suq_scales + idx, exps, live)
+                else:
+                    gl.store(ops.silu + at, values, live[:, None])
+                    gl.store(ops.sdq + at, codes, live[:, None])
+                    gl.store(ops.sdq_scales + idx, exps, live)
     gl.barrier()
     acc = gl.zeros((_BM, _BN), gl.float32, _MFMA)
     for j in gl.static_range(tiles):
@@ -266,13 +267,14 @@ def _offsets(n, width: gl.constexpr):
 
 @gluon.jit
 def _shared_up(mb, task, ops, hidden, x, R: gl.constexpr):
+    SAVE: gl.constexpr = schedule.has_stage(mb.plan, "act")
     mb.stamp("shared_up", trace.START)
     n = task % _TILES
     s = task // _TILES
     k0 = s * (_H // _SPLITS)
     weights = _weights(ops.w13, ops.w13_scale, n, k0, _H, 6)
     mb.stamp("shared_up", trace.READY)
-    acc = _shared_dot(x, weights, ops, hidden, k0, n == 0, True, R)
+    acc = _shared_dot(x, weights, ops, hidden, k0, n == 0, SAVE, True, R)
     at, row = _offsets(n, 2 * _I)
     gl.amd.cdna4.buffer_store(
         acc, ops.splits, s * (R * 2 * _I) + at, mask=(row < R)[:, None], cache=".wt"
@@ -313,15 +315,17 @@ def _shared_reduce(mb, n, ops, R: gl.constexpr):
 
 @gluon.jit
 def _shared_down(mb, n, ops, x, R: gl.constexpr):
+    SAVE: gl.constexpr = schedule.has_stage(mb.plan, "act")
     mb.stamp("shared_down", trace.START)
     weights = _weights(ops.w2, ops.w2_scale, n, 0, _I, 2)
     lanes: gl.constexpr = mailbox.lane_layout(gl.num_warps())
     mb.poll_flags("su_ready", gl.arange(0, _TILES, lanes))
     gl.barrier()
     mb.stamp("shared_down", trace.READY)
-    sd = _shared_dot(x, weights, ops, None, 0, n == 0, False, R).to(gl.bfloat16)
-    at, row = _offsets(n, _H)
-    gl.store(ops.sd + at, sd, (row < R)[:, None])
+    sd = _shared_dot(x, weights, ops, None, 0, n == 0, SAVE, False, R).to(gl.bfloat16)
+    if SAVE:
+        at, row = _offsets(n, _H)
+        gl.store(ops.sd + at, sd, (row < R)[:, None])
     mb.stamp("shared_down", trace.END)
     return sd
 
@@ -356,7 +360,8 @@ def _fold(mb, ops, n, total, sd, partial, R: gl.constexpr):
 
     at = row[:, None] * _H + col[None, :]
     fold = acc.to(gl.bfloat16)
-    gl.store(ops.fold + at, fold, (row < R)[:, None])
+    if schedule.has_stage(mb.plan, "act"):
+        gl.store(ops.fold + at, fold, (row < R)[:, None])
     combined = fold.to(gl.float32) + sd.to(gl.float32)
     gl.store(partial + at, combined.to(gl.bfloat16), (row < R)[:, None])
     mb.stamp("fold", trace.END)

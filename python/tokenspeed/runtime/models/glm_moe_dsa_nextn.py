@@ -66,6 +66,10 @@ class GlmMoeDsaModelNextN(DeepseekModelNextN):
     # modules by checkpoint name (``model.layers.78.self_attn.*``).
     decoder_named_after_checkpoint_layer = True
 
+    def decoder_positions(self, positions: torch.Tensor, ctx: ForwardContext):
+        """What the decoder layer takes as ``positions``."""
+        return positions
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -93,7 +97,7 @@ class GlmMoeDsaModelNextN(DeepseekModelNextN):
 
         residual = None
         hidden_states, residual = self.decoder(
-            positions,
+            self.decoder_positions(positions, ctx),
             hidden_states,
             ctx,
             residual,
