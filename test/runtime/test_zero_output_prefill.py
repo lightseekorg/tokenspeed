@@ -930,6 +930,7 @@ def test_graph_padding_restores_live_output_layout(live_bs):
         ),
         max_tokens_per_req=width,
         drafter=None,
+        utilization_profile=None,
         deepep_adapter=SimpleNamespace(replay=lambda: None),
         token_to_kv_pool=SimpleNamespace(arena=SimpleNamespace(cache_group_specs=[])),
         input_buffers=SimpleNamespace(

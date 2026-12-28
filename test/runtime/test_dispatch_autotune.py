@@ -905,6 +905,7 @@ class _CaptureExecutor:
         self.prefill_graph = prefill_graph
         self.drafter = drafter
         self.draft_attn_backend = None
+        self.utilization_profile = None
 
 
 @pytest.mark.parametrize("decode_disabled", [False, True])

@@ -21,6 +21,11 @@ import math
 
 import torch
 from tokenspeed_kernel._optional import has_fa4_cute, has_optional_package
+from tokenspeed_kernel.op_profile import (
+    OpProfile,
+    prepare_half_tensor_metadata,
+    profile_function,
+)
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -559,6 +564,23 @@ elif (
                 "kernel selection"
             )
         return {}
+
+    flash_attn_varlen_func = profile_function(
+        "attention",
+        "mha_varlen",
+        implementation="fa3_mha_varlen",
+        profile=OpProfile(
+            "attention_varlen.v1",
+            scalar_args=("causal", "window_size", "attention_chunk"),
+            integer_tensor_args=(
+                "cu_seqlens_q",
+                "cu_seqlens_k",
+                "seqused_q",
+                "seqused_k",
+            ),
+            metadata_preparer=prepare_half_tensor_metadata,
+        ),
+    )(flash_attn_varlen_func)
 
     @register_kernel(
         "attention",

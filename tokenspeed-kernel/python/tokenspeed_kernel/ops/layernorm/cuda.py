@@ -17,10 +17,18 @@
 
 """CUDA layernorm kernels."""
 
+from tokenspeed_kernel.op_profile import OpProfile, profile_function
 from tokenspeed_kernel.registry import error_fn
 
 try:
     from tokenspeed_kernel.thirdparty.cuda.rmsnorm import rmsnorm_fused_parallel
+
+    rmsnorm_fused_parallel = profile_function(
+        "layernorm",
+        "rmsnorm_fused_parallel",
+        implementation="cuda_rmsnorm_fused_parallel",
+        profile=OpProfile("rmsnorm_fused_parallel.v1"),
+    )(rmsnorm_fused_parallel)
 except ImportError:
     rmsnorm_fused_parallel = error_fn
 
