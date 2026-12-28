@@ -64,8 +64,8 @@ pub enum Backend {
 pub enum RegistrationMode {
     /// At least one piece was registered directly as an `io_uring` fixed
     /// buffer (including mixed setups where ordinary pieces are fixed while
-    /// HugeTLB pieces use unregistered `O_DIRECT`; startup logs report
-    /// `skipped_hugetlb` for mixed tables).
+    /// HugeTLB or unverified pieces use unregistered `O_DIRECT`; startup logs
+    /// report `skipped_fixed` for mixed tables).
     Fixed,
     /// A separate anonymous mapping was registered to stage requests.
     BounceFixed,
@@ -350,9 +350,11 @@ pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) struct Pieces {
     /// (start, end) of each piece, sorted and disjoint.
     pieces: Vec<(usize, usize)>,
-    /// Optional pre-classified HugeTLB flag per piece when the caller already
-    /// inspected its regions, avoiding a second `/proc/self/smaps` scan.
-    hugetlb: Option<Vec<bool>>,
+    /// Optional per-piece flag marking pieces that bypass `io_uring`
+    /// fixed-buffer registration (HugeTLB or unverified backing) when the
+    /// caller already inspected its regions, avoiding a second
+    /// `/proc/self/maps` / `/proc/self/smaps` scan.
+    skip_fixed: Option<Vec<bool>>,
 }
 
 impl Pieces {
@@ -361,21 +363,21 @@ impl Pieces {
             .iter()
             .map(|&(address, size)| (address, size, false))
             .collect();
-        let mut pieces = Self::new_with_hugetlb(&tagged)?;
-        pieces.hugetlb = None;
+        let mut pieces = Self::new_with_skip_fixed(&tagged)?;
+        pieces.skip_fixed = None;
         Ok(pieces)
     }
 
-    pub(crate) fn new_with_hugetlb(memory: &[(usize, usize, bool)]) -> Result<Self, StartError> {
+    pub(crate) fn new_with_skip_fixed(memory: &[(usize, usize, bool)]) -> Result<Self, StartError> {
         if memory.is_empty() {
             return Err(StartError::Memory("at least one region is required"));
         }
         let mut regions = memory.to_vec();
         regions.sort_unstable_by_key(|&(address, size, _)| (address, size));
         let mut pieces = Vec::new();
-        let mut hugetlb = Vec::new();
+        let mut skip_fixed = Vec::new();
         let mut previous_end = 0;
-        for (address, size, is_hugetlb) in regions {
+        for (address, size, bypass_fixed) in regions {
             if size == 0 || address % ALIGNMENT != 0 || size % ALIGNMENT != 0 {
                 return Err(StartError::Memory(
                     "every region must be non-empty and aligned",
@@ -395,13 +397,13 @@ impl Pieces {
                 }
                 let piece_end = start + (end - start).min(PIECE_BYTES);
                 pieces.push((start, piece_end));
-                hugetlb.push(is_hugetlb);
+                skip_fixed.push(bypass_fixed);
                 start = piece_end;
             }
         }
         Ok(Self {
             pieces,
-            hugetlb: Some(hugetlb),
+            skip_fixed: Some(skip_fixed),
         })
     }
 
@@ -409,8 +411,8 @@ impl Pieces {
         self.pieces.iter().copied()
     }
 
-    pub(crate) fn hugetlb_flags(&self) -> Option<&[bool]> {
-        self.hugetlb.as_deref()
+    pub(crate) fn skip_fixed_flags(&self) -> Option<&[bool]> {
+        self.skip_fixed.as_deref()
     }
 
     /// The piece holding `address`: its index and end.
@@ -625,12 +627,12 @@ impl Executor {
     /// Each tuple's boolean flag is replicated across every 1 GiB piece split
     /// from that tuple, so regions larger than 1 GiB that may mix HugeTLB and
     /// ordinary VMAs should be pre-split with [`crate::classify_hugetlb_pieces`].
-    pub fn start_with_hugetlb_flags(
+    pub fn start_with_skip_fixed_flags(
         file: DiskFile,
         memory: &[(usize, usize, bool)],
         config: ExecutorConfig,
     ) -> Result<Self, StartError> {
-        Self::start_with_pieces(file, Pieces::new_with_hugetlb(memory)?, config)
+        Self::start_with_pieces(file, Pieces::new_with_skip_fixed(memory)?, config)
     }
 
     fn start_with_pieces(
@@ -1693,10 +1695,10 @@ mod tests {
     }
 
     #[test]
-    fn pieces_new_with_hugetlb_sorts_heterogeneous_flags_and_splits_over_1_gib() {
+    fn pieces_new_with_skip_fixed_sorts_heterogeneous_flags_and_splits_over_1_gib() {
         let low = 1usize << 40;
         let high = low + 4 * PIECE_BYTES;
-        let pieces = Pieces::new_with_hugetlb(&[
+        let pieces = Pieces::new_with_skip_fixed(&[
             (high, 2 * ALIGNMENT, true),
             (low, PIECE_BYTES + 2 * ALIGNMENT, false),
         ])
@@ -1710,11 +1712,11 @@ mod tests {
                 (high, high + 2 * ALIGNMENT),
             ]
         );
-        assert_eq!(pieces.hugetlb_flags(), Some(&[false, false, true][..]));
+        assert_eq!(pieces.skip_fixed_flags(), Some(&[false, false, true][..]));
     }
 
     #[test]
-    fn start_with_hugetlb_flags_round_trips_on_psync_and_io_uring() {
+    fn start_with_skip_fixed_flags_round_trips_on_psync_and_io_uring() {
         struct ScratchFile(std::path::PathBuf);
         impl Drop for ScratchFile {
             fn drop(&mut self) {
@@ -1744,7 +1746,7 @@ mod tests {
             let mut src = crate::Memory::map(ALIGNMENT).unwrap();
             let dst = crate::Memory::map(ALIGNMENT).unwrap();
             src.write_at(0, &pattern);
-            let executor = Executor::start_with_hugetlb_flags(
+            let executor = Executor::start_with_skip_fixed_flags(
                 file,
                 &[
                     (src.address(), src.size(), flag),

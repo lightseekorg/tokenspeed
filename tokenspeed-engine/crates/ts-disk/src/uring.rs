@@ -355,18 +355,18 @@ impl Buffers {
     }
 
     #[cfg(test)]
-    fn register_with_hugetlb(
+    fn register_with_skip_fixed(
         buffers: &[libc::iovec],
-        hugetlb_pieces: &[bool],
+        skip_fixed_pieces: &[bool],
         depth: usize,
         max_io_bytes: usize,
         register: impl FnMut(&[libc::iovec]) -> io::Result<()>,
         unregister: impl FnMut() -> io::Result<()>,
     ) -> io::Result<Self> {
         let mut bounce_pool = None;
-        Self::register_with_pool_and_hugetlb(
+        Self::register_with_pool_and_skip_fixed(
             buffers,
-            hugetlb_pieces,
+            skip_fixed_pieces,
             depth,
             max_io_bytes,
             &mut bounce_pool,
@@ -377,7 +377,7 @@ impl Buffers {
 
     fn register_with_pool(
         buffers: &[libc::iovec],
-        known_hugetlb: Option<&[bool]>,
+        known_skip_fixed: Option<&[bool]>,
         depth: usize,
         max_io_bytes: usize,
         bounce_pool: &mut Option<Arc<BounceMemory>>,
@@ -385,7 +385,7 @@ impl Buffers {
         unregister: impl FnMut() -> io::Result<()>,
     ) -> io::Result<Self> {
         let discovered;
-        let hugetlb_pieces = match known_hugetlb {
+        let skip_fixed_pieces = match known_skip_fixed {
             Some(flags) => flags,
             None => {
                 let ranges: Vec<(usize, usize)> = buffers
@@ -399,9 +399,9 @@ impl Buffers {
                 &discovered
             }
         };
-        Self::register_with_pool_and_hugetlb(
+        Self::register_with_pool_and_skip_fixed(
             buffers,
-            hugetlb_pieces,
+            skip_fixed_pieces,
             depth,
             max_io_bytes,
             bounce_pool,
@@ -410,18 +410,18 @@ impl Buffers {
         )
     }
 
-    fn register_with_pool_and_hugetlb(
+    fn register_with_pool_and_skip_fixed(
         buffers: &[libc::iovec],
-        hugetlb_pieces: &[bool],
+        skip_fixed_pieces: &[bool],
         depth: usize,
         max_io_bytes: usize,
         bounce_pool: &mut Option<Arc<BounceMemory>>,
         register: impl FnMut(&[libc::iovec]) -> io::Result<()>,
         unregister: impl FnMut() -> io::Result<()>,
     ) -> io::Result<Self> {
-        assert_eq!(hugetlb_pieces.len(), buffers.len());
-        let skipped_hugetlb = hugetlb_pieces.iter().filter(|&&is_huge| is_huge).count();
-        if skipped_hugetlb == 0 {
+        assert_eq!(skip_fixed_pieces.len(), buffers.len());
+        let skipped_fixed = skip_fixed_pieces.iter().filter(|&&skip| skip).count();
+        if skipped_fixed == 0 {
             return Self::register_eligible(
                 buffers,
                 0,
@@ -432,13 +432,13 @@ impl Buffers {
                 unregister,
             );
         }
-        if skipped_hugetlb == buffers.len() {
+        if skipped_fixed == buffers.len() {
             tracing::info!(
                 fixed = 0,
                 direct_unfixed = buffers.len(),
                 bounce_fixed = 0,
                 bounce_unfixed = 0,
-                skipped_hugetlb,
+                skipped_fixed,
                 "io_uring buffer routes"
             );
             return Ok(Self {
@@ -449,17 +449,17 @@ impl Buffers {
             });
         }
 
-        let mut eligible_indices = Vec::with_capacity(buffers.len() - skipped_hugetlb);
-        let mut eligible_buffers = Vec::with_capacity(buffers.len() - skipped_hugetlb);
-        for (index, (&buffer, &is_huge)) in buffers.iter().zip(hugetlb_pieces).enumerate() {
-            if !is_huge {
+        let mut eligible_indices = Vec::with_capacity(buffers.len() - skipped_fixed);
+        let mut eligible_buffers = Vec::with_capacity(buffers.len() - skipped_fixed);
+        for (index, (&buffer, &skip)) in buffers.iter().zip(skip_fixed_pieces).enumerate() {
+            if !skip {
                 eligible_indices.push(index);
                 eligible_buffers.push(buffer);
             }
         }
         let eligible = Self::register_eligible(
             &eligible_buffers,
-            skipped_hugetlb,
+            skipped_fixed,
             depth,
             max_io_bytes,
             bounce_pool,
@@ -480,7 +480,7 @@ impl Buffers {
 
     fn register_eligible(
         buffers: &[libc::iovec],
-        skipped_hugetlb: usize,
+        skipped_fixed: usize,
         depth: usize,
         max_io_bytes: usize,
         bounce_pool: &mut Option<Arc<BounceMemory>>,
@@ -500,10 +500,10 @@ impl Buffers {
                     .collect();
                 tracing::info!(
                     fixed = buffers.len(),
-                    direct_unfixed = skipped_hugetlb,
+                    direct_unfixed = skipped_fixed,
                     bounce_fixed = 0,
                     bounce_unfixed = 0,
-                    skipped_hugetlb,
+                    skipped_fixed,
                     "io_uring buffer routes"
                 );
                 Ok(Self {
@@ -519,7 +519,7 @@ impl Buffers {
             {
                 Self::register_per_piece(
                     buffers,
-                    skipped_hugetlb,
+                    skipped_fixed,
                     depth,
                     max_io_bytes,
                     error,
@@ -535,7 +535,7 @@ impl Buffers {
     #[allow(clippy::too_many_arguments)]
     fn register_per_piece(
         buffers: &[libc::iovec],
-        skipped_hugetlb: usize,
+        skipped_fixed: usize,
         depth: usize,
         max_io_bytes: usize,
         error: io::Error,
@@ -681,10 +681,10 @@ impl Buffers {
         tracing::warn!(
             %error,
             fixed = fixed_count,
-            direct_unfixed = buffers.len() - fixed_count - bounce_count + skipped_hugetlb,
+            direct_unfixed = buffers.len() - fixed_count - bounce_count + skipped_fixed,
             bounce_fixed = if bounce_fixed { bounce_count } else { 0 },
             bounce_unfixed = if bounce_fixed { 0 } else { bounce_count },
-            skipped_hugetlb,
+            skipped_fixed,
             "io_uring buffer routes after bulk registration failed"
         );
         Ok(Self {
@@ -1512,7 +1512,7 @@ impl Ring {
         let ring_ref = startup.ring.as_ref().expect("startup ring initialized");
         let buffers = Buffers::register_with_pool(
             &iovecs,
-            pieces.hugetlb_flags(),
+            pieces.skip_fixed_flags(),
             depth,
             max_io_bytes,
             &mut startup.bounce_pool,
@@ -2797,7 +2797,7 @@ mod tests {
             test_iovec(ALIGNMENT, PIECE_LEN),
             test_iovec(8 * ALIGNMENT, PIECE_LEN),
         ];
-        let buffers = Buffers::register_with_hugetlb(
+        let buffers = Buffers::register_with_skip_fixed(
             &input,
             &[true, true],
             DEPTH,
@@ -2823,7 +2823,7 @@ mod tests {
             test_iovec(24 * ALIGNMENT, PIECE_LEN),
         ];
         let mut seen = Vec::new();
-        let buffers = Buffers::register_with_hugetlb(
+        let buffers = Buffers::register_with_skip_fixed(
             &input,
             &[true, false, true, false],
             DEPTH,
@@ -2861,7 +2861,7 @@ mod tests {
             test_iovec(8 * ALIGNMENT, PIECE_LEN),
             test_iovec(16 * ALIGNMENT, PIECE_LEN),
         ];
-        let buffers = Buffers::register_with_hugetlb(
+        let buffers = Buffers::register_with_skip_fixed(
             &input,
             &[true, false, false],
             DEPTH,
@@ -2893,7 +2893,7 @@ mod tests {
             test_iovec(8 * ALIGNMENT, PIECE_LEN),
             test_iovec(16 * ALIGNMENT, 2 * PIECE_LEN),
         ];
-        let buffers = Buffers::register_with_hugetlb(
+        let buffers = Buffers::register_with_skip_fixed(
             &input,
             &[true, false, false],
             DEPTH,
@@ -2927,7 +2927,7 @@ mod tests {
             test_iovec(8 * ALIGNMENT, PIECE_LEN),
         ];
         // Pure HugeTLB: no pre-existing bounce pool -> lazy BounceUnfixed.
-        let mut pure = Buffers::register_with_hugetlb(
+        let mut pure = Buffers::register_with_skip_fixed(
             &input,
             &[true, true],
             DEPTH,
@@ -2942,7 +2942,7 @@ mod tests {
         assert!(pure.bounce_pool.is_some());
 
         // Mixed HugeTLB + ordinary EFAULT: reuses the existing BounceFixed(0) pool.
-        let mut mixed = Buffers::register_with_hugetlb(
+        let mut mixed = Buffers::register_with_skip_fixed(
             &input,
             &[true, false],
             DEPTH,
@@ -3163,7 +3163,7 @@ mod tests {
         } else {
             (1, 0)
         };
-        let pieces = Pieces::new_with_hugetlb(&[
+        let pieces = Pieces::new_with_skip_fixed(&[
             (hinted_huge.address(), hinted_huge.size(), true),
             (hinted_ordinary.address(), hinted_ordinary.size(), false),
         ])
@@ -3193,7 +3193,8 @@ mod tests {
 
         // All-HugeTLB hint skips `register_buffers` completely.
         let all_huge =
-            Pieces::new_with_hugetlb(&[(hinted_huge.address(), hinted_huge.size(), true)]).unwrap();
+            Pieces::new_with_skip_fixed(&[(hinted_huge.address(), hinted_huge.size(), true)])
+                .unwrap();
         let ring = Ring::with_buffer_registration(&file, &all_huge, 4, 1 << 20, |_, _| {
             panic!("pre-classified HugeTLB pieces must not invoke register_buffers")
         })

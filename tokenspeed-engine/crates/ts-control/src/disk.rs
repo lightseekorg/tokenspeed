@@ -441,7 +441,7 @@ impl DiskTier {
                 .map(|(start, len, kind)| (start, len, kind.skip_fixed_registration()))
                 .collect();
             regions.push((ring.address(), ring.size(), ring.is_hugetlb()));
-            let executor = Arc::new(Executor::start_with_hugetlb_flags(
+            let executor = Arc::new(Executor::start_with_skip_fixed_flags(
                 file,
                 &regions,
                 settings.executor,
