@@ -37,7 +37,6 @@ class HeldWriteBacks {
 public:
     struct FlushContext {
         std::int64_t plan_calls;
-        std::size_t held_before_plan;
         bool has_forward;
         bool has_extends;
         bool capacity_blocked;
@@ -62,10 +61,12 @@ public:
     // plan when empty and counting its transfers.
     void Hold(WriteBackOperation store, std::int64_t plan_calls);
 
-    // Returns `stream_ordered` alone while the hold stays active, or flushes
-    // held stores in 3-stage deterministic order (prior held -> stream-ordered
-    // -> newly pinned in this plan) when any flush trigger or limit fires.
+    // Absorbs this plan's optional newly pinned store and returns
+    // `stream_ordered` alone while the hold stays active, or flushes in 3-stage
+    // deterministic order (prior held -> stream-ordered -> newly pinned) when
+    // any flush trigger or limit fires.
     std::vector<WriteBackOperation> FlushIfReady(std::vector<WriteBackOperation> stream_ordered,
+                                                 std::optional<WriteBackOperation> newly_pinned,
                                                  const FlushContext& context);
 
 private:

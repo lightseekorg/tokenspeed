@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -49,8 +50,13 @@ void HeldWriteBacks::Hold(WriteBackOperation store, std::int64_t plan_calls) {
 }
 
 std::vector<WriteBackOperation> HeldWriteBacks::FlushIfReady(std::vector<WriteBackOperation> stream_ordered,
+                                                             std::optional<WriteBackOperation> newly_pinned,
                                                              const FlushContext& context) {
-    _assert(context.held_before_plan <= ops_.size(), "held_before_plan must not exceed currently held write-backs");
+    _assert(context.plan_calls >= 0, "plan count must not be negative");
+    const std::size_t held_before_plan = ops_.size();
+    if (newly_pinned) {
+        Hold(std::move(*newly_pinned), context.plan_calls);
+    }
     if (ops_.empty()) {
         return stream_ordered;
     }
@@ -67,7 +73,7 @@ std::vector<WriteBackOperation> HeldWriteBacks::FlushIfReady(std::vector<WriteBa
         // Prior held stores precede this plan's stream-ordered stores and
         // newly pinned stores follow them, matching the unheld plan order.
         emitted.reserve(ops_.size() + stream_ordered.size());
-        const auto started_in_plan = ops_.begin() + static_cast<std::ptrdiff_t>(context.held_before_plan);
+        const auto started_in_plan = ops_.begin() + static_cast<std::ptrdiff_t>(held_before_plan);
         emitted.insert(emitted.end(), std::make_move_iterator(ops_.begin()), std::make_move_iterator(started_in_plan));
         emitted.insert(emitted.end(), std::make_move_iterator(stream_ordered.begin()),
                        std::make_move_iterator(stream_ordered.end()));
