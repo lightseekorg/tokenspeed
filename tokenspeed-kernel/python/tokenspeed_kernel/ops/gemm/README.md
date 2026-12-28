@@ -621,15 +621,16 @@ iterations, random weights:
 | Rows | 48 | 64 | 128 | 256 | 384 | 512 | 768 | 1024 | 1536 | 1920 |
 |---|---|---|---|---|---|---|---|---|---|---|
 | Whole projection | 10.8 | 10.3 | 10.5 | 14.0 | 19.9 | 21.4 | 20.8 | 22.8 | 26.6 | 27.8 |
-| Partials | 8.8 | 8.9 | 10.3 | 12.5 | 17.0 | 18.0 | 18.8 | 21.7 | 22.3 | 26.0 |
+| Partials | 9.3 | 9.3 | 10.7 | 13.0 | 17.5 | 18.5 | 19.0 | 21.4 | 21.9 | 25.5 |
 
 The GEMM alone drops from 10.3 to 6.0 us at 256 rows and from 11.4 to 7.8 us at
-512; the partials add 0.3 to 0.8 us to the top-k. From 256 to 1024 rows, 1024-
-and 896-wide slices of the 7168 reduction ran no faster than 1792-wide ones,
-which sets the 1536 floor. The slice-order sum is another summation order than
-the whole projection's, so near-tie expert choices can differ from it; against
-an FP64 reference the logits' relative error at 512 rows is 1.8e-6 with four
-slices and 3.8e-6 whole.
+512; the partials add 0.5 to 1.6 us to the top-k, which K3 runs beside the
+next GEMM on another stream. From 256 to 1024 rows, 1024- and 896-wide slices
+of the 7168 reduction ran no faster than 1792-wide ones, which sets the 1536
+floor. The slice-order sum is another summation order than the whole
+projection's, so near-tie expert choices can differ from it; against an FP64
+reference the logits' relative error at 512 rows is 1.8e-6 with four slices
+and 3.8e-6 whole.
 
 ## Weight-only block FP8 with BF16 activations
 
