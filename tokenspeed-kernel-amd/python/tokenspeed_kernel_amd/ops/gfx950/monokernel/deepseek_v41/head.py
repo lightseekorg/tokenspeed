@@ -324,12 +324,12 @@ def wob_stage(mb, task, ops, H: gl.constexpr, RANK: gl.constexpr, STAGE: gl.cons
     T: gl.constexpr = H // COLUMNS
     wl: gl.constexpr = gl.BlockedLayout([1, 1], [2, 32], [NW, 1], [1, 0])
     if _wow_zs(mb.plan):
-        # Zero-sentinel words (core.att_zs): every wave polls one task's
-        # exponent word of the last row first (one request a wave), then
-        # every woa task's words in one poll.
+        # Zero-sentinel words (core.att_zs): wave 0 polls one task's exponent
+        # word of the last row first, then every woa task's words in one
+        # poll.
         ZW: gl.constexpr = wow_zs_row(W)
         hl = gl.arange(0, 64 * NW, mailbox.lane_layout(NW))
-        mb.poll_mixed(("wowz",), ((R - 1) * ZW + K // 4 + hl * 0,))
+        mb.pre_poll_zs("wowz", (R - 1) * ZW + K // 4 + hl * 0)
         a_smem, s_smem = shared.poll_steps(mb, "wowz", K // 4, K // 32, False, 0, ZW)
         mb.stamp(STAGE, trace.READY)
     elif R > 1 and R <= 8:
