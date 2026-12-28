@@ -100,10 +100,17 @@ Its probabilistic acceptance step rejects zero-probability proposals even
 when the coin is zero. The explicit direct-accept threshold is unchanged.
 
 For residual and bonus draws, the CUDA chain kernel, tiled Triton path and
-`chain_verify_draft_probs` accumulate FP32 weights in FP64, including tile
-masses, the scaled draw and the inclusive CDF. This keeps small tail increments
-visible after a large prefix. The first positive weight with `CDF > draw`
-wins. If a tile sum crosses the draw but the scan misses due to rounding,
+`chain_verify_draft_probs` preserve small tail increments after a large prefix.
+They normally use FP64 for tile masses, the scaled draw and the inclusive CDF.
+On SM103, where FP64 throughput is low, they first accumulate normalized
+weights in signed 64-bit integers with 62 fractional bits. Truncation loses
+less than one unit per weight. If the draw is within a vocabulary's worth of
+units of a bin boundary, or the integer mass vanishes, they rescan that row
+in FP64 with the same coin. Deferred targets use FP64 directly because
+the rescan requires a materialized probability row.
+
+The first positive weight with `CDF > draw` wins. If a tile sum crosses
+the draw but the scan misses due to rounding,
 the last positive token in that tile wins. If no tile crosses, the last
 positive token in the row wins. FP32 rounding can leave no positive
 residual after rejecting a recorded proposal. In that

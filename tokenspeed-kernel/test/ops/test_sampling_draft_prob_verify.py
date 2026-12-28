@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from sampling_helpers import chain_tail_draws
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.sampling.triton import (
     TOP_K_DISABLED,
@@ -321,6 +322,25 @@ def test_chain_rule_matches_the_reference_given_the_kernel_coins(device: str) ->
         before = float(row[:token].sum())
         assert before - 1e-5 <= target <= before + float(row[token]) + 1e-5
     assert deep > 0
+
+
+def test_chain_rule_resolves_small_tail_probabilities(device: str) -> None:
+    """Verify exact tail offsets and crossing-tile recovery on the shared path."""
+    case = chain_tail_draws(device, fixed_coin=True, crossing_ids=(4, 5, 8))
+    bs, width, vocab = case.target.shape
+    # Lane 1 uses the slot offset plus the number of accepted drafts.
+    seeds = torch.full((4,), 20261112, dtype=torch.int64, device=device)
+    offsets = 3191729 - torch.tensor([0, width - 1, 0, 0], device=device)
+    keys = offsets[case.slots] + case.positions.to(device)
+    coins = _coins(seeds[case.slots], keys, torch.ones_like(case.slots))
+    torch.testing.assert_close(coins, case.coins, atol=0, rtol=0)
+    predicts, _, accepted = _run_chain(
+        case.target.view(-1, vocab), case.draft, case.candidates, case.slots,
+        seeds, offsets, device,
+    )  # fmt: skip
+    torch.testing.assert_close(accepted, case.positions)
+    drawn = predicts.view(bs, width)[torch.arange(bs), case.positions]
+    torch.testing.assert_close(drawn, case.expected)
 
 
 def test_chain_rule_one_hot_outcomes(device: str) -> None:
