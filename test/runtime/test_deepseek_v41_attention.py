@@ -1563,3 +1563,61 @@ def test_query_warmup_bounds_fused_joint_q_to_decode_rows(
     v41._warmup_query_projections([attn], 128, 0)
     assert tuple(attn.fused_joint_q_weight.shape) not in dict(recorded)
     assert dict(recorded)[tuple(attn.fused_q_weight.shape)] == 128
+
+
+@requires_blackwell
+@pytest.mark.usefixtures("pdl_for_fp8_gemm")
+@torch.inference_mode()
+def test_prefill_stage_uses_joint_compressor_for_ratio2_source(monkeypatch):
+    """Verify staged prefill fuses ratio-2 compressor and index weight GEMM.
+
+    Compares _forward_with_prefill_stage output and dequantized global/index
+    KV with joint_compressor_weight prepared against the unfused baseline, on
+    both a scored full-capacity batch and a short prefill that skips indexing.
+    """
+    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
+    attn, hidden_size = _staged_kv_owner(2, aux_stream=torch.cuda.Stream())
+    ref_backend, tables = _real_backend()
+    joint_backend, _ = _real_backend()
+    capacity = 128
+    hidden = torch.randn(capacity, hidden_size, dtype=torch.bfloat16, device="cuda")
+
+    def run_staged(backend, rows):
+        meta = _extend(backend, tables, [rows], [0], [0], [rows])
+        ctx = _ctx(backend, rows, ForwardMode.EXTEND)
+        ctx.is_prefill_graph_dummy = rows == capacity
+        backend.prepare_prefill_stage(ctx, rows, decoder=False)
+        with active_forward(ctx), backend.prefill_graph_scope():
+            return attn(meta.positions, hidden[:rows], ctx, reduce_output=True)
+
+    # Baseline without joint_compressor_weight.
+    assert attn.joint_compressor_weight is None
+    expected_out = run_staged(ref_backend, capacity)
+    expected_short = run_staged(ref_backend, 3)
+
+    # Prepare joint_compressor_weight and rerun staged prefill.
+    attn.prepare_joint_compressor()
+    assert attn.joint_compressor_weight is not None
+    actual_out = run_staged(joint_backend, capacity)
+    torch.testing.assert_close(actual_out, expected_out, rtol=0.02, atol=0.002)
+    # Dequantized global KV and index K written from the joint projection match.
+    page = int(tables[R2][0, 0].item())
+    slots = torch.arange(page * 64, (page + 1) * 64, device="cuda", dtype=torch.int64)
+    got_global = dsv41.cache_gather(
+        joint_backend.cache_pool.global_kv(2), slots, joint_backend.global_format, None
+    )
+    want_global = dsv41.cache_gather(
+        ref_backend.cache_pool.global_kv(2), slots, ref_backend.global_format, None
+    )
+    torch.testing.assert_close(got_global, want_global, rtol=0.05, atol=0.05)
+    got_index = dsv41.cache_gather(
+        joint_backend.cache_pool.index_k(2), slots, joint_backend.index_format, None
+    )
+    want_index = dsv41.cache_gather(
+        ref_backend.cache_pool.index_k(2), slots, ref_backend.index_format, None
+    )
+    torch.testing.assert_close(got_index, want_index, rtol=0.05, atol=0.05)
+
+    # Short prefill that skips index scoring still matches the unfused baseline.
+    actual_short = run_staged(joint_backend, 3)
+    torch.testing.assert_close(actual_short, expected_short, rtol=0.02, atol=0.002)
