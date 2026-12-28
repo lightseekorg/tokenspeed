@@ -25,9 +25,10 @@ shard starts stay runtime values. Its draws are checked portably in
 
 The one-launch walk draws the step loop's tokens bit for bit, on one rank
 (its own board), under CUDA-graph replay, leaves its slots at zero, keeps
-rows, steps and shard starts runtime values, and aborts the process when a
-peer never posts. Its multi-rank exchange is
-checked in ``test/runtime/distributed/test_dspark_markov_walk_gfx950.py``."""
+rows, steps and shard starts runtime values, addresses anchors and tokens
+past 2**31 elements, and aborts the process when a peer never posts. Its
+multi-rank exchange is checked in
+``test/runtime/distributed/test_dspark_markov_walk_gfx950.py``."""
 
 import resource
 import subprocess
@@ -244,6 +245,44 @@ def test_markov_walk_compiles_once_per_shard():
         for rows, steps, start in ((16, 4, 2048), (3, 1, 77), (9, 6, 4096), (2, 5, 0)):
             run(rows, steps, start)
     assert not walk.slots.view(torch.int64).any()
+
+
+@pytest.mark.parametrize(
+    "rows,steps,row_stride,col_stride",
+    [
+        # The last step's token lies 4 * 2**29 elements into its row.
+        (1, 4, 5, 2**29),
+        # The last row's anchor and tokens lie 2 * 2**30 elements in.
+        (3, 2, 2**30, 1),
+    ],
+)
+def test_markov_walk_addresses_anchors_and_tokens_past_2_31(
+    rows, steps, row_stride, col_stride
+):
+    """Anchor and token offsets past 2**31 elements take 64-bit math; only
+    the addressed words of the large buffers are touched."""
+    columns = 2048
+    walk = _OneRankWalk(columns, proj_rows=columns, start=0)
+    block_logits, anchors = _block(rows, steps, columns, seed=rows + steps)
+    expected = torch.full((rows, steps + 1), -1, dtype=torch.int32, device="cuda")
+    walk.step_loop(block_logits, anchors, expected)
+
+    far_token = (rows - 1) * row_stride + steps * col_stride
+    assert far_token >= 2**31
+    tokens = torch.as_strided(
+        torch.empty(far_token + 1, dtype=torch.int32, device="cuda"),
+        (rows, steps + 1),
+        (row_stride, col_stride),
+    )
+    tokens.fill_(-1)
+    far_anchors = torch.as_strided(
+        torch.empty((rows - 1) * row_stride + 1, dtype=torch.int32, device="cuda"),
+        (rows,),
+        (row_stride,),
+    )
+    far_anchors.copy_(anchors)
+    walk.walk(block_logits, far_anchors, tokens)
+    assert torch.equal(tokens, expected)
 
 
 def test_markov_walk_takes_resident_grids_of_its_ranks():

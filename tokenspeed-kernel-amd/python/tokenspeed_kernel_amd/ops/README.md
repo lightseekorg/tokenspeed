@@ -4226,6 +4226,9 @@ keep one step launch and one word MAX a step.
   `[B, S + 1]` tokens: the anchors (negative padding ids as 0), then each
   step's draw, bit for bit the step kernel's keys reduced with MAX over the
   group and decoded.
+- Offsets: anchor and token rows and token steps take 64-bit offsets, so
+  any stride works; a step's logits rows are 32-bit offsets from the
+  step's 64-bit base, which the launcher bounds.
 - At most 16 rows, a Markov rank of 128, 256 or 512 and at most one program
   per compute unit (one per 128 shard columns); groups of 1 to 8 ranks.
 - State: an int64 `[2, R, 16, 2]` board and an int32 step count on the

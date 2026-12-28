@@ -746,9 +746,15 @@ def gluon_draft_markov_walk_gfx950(
     mask = (o_m < rows)[:, None] & (col < V)[None, :]
     ids = (_INT32_MAX - (vocab_start + col)).to(gl.uint64)
 
-    token = gl.load(anchors_ptr + a_m * anchor_stride, mask=a_ok, other=0).to(gl.int32)
+    # Anchor and token rows, and token steps, lie a runtime stride apart:
+    # their offsets are 64-bit products.
+    a_row = a_m.to(gl.int64)
+    token = gl.load(anchors_ptr + a_row * anchor_stride, mask=a_ok, other=0).to(
+        gl.int32
+    )
+    token_rows = tokens_ptr + a_row * token_row_stride
     if tile == 0:
-        gl.store(tokens_ptr + a_m * token_row_stride, gl.maximum(token, 0), mask=a_ok)
+        gl.store(token_rows, gl.maximum(token, 0), mask=a_ok)
     calls = gl.load(calls_ptr)
     for k in range(steps):
         # A step's base advances in int64; its rows stay 32-bit offsets.
@@ -773,7 +779,7 @@ def gluon_draft_markov_walk_gfx950(
             )
             if tile == 0:
                 gl.store(
-                    tokens_ptr + a_m * token_row_stride + k * token_col_stride,
+                    token_rows + k.to(gl.int64) * token_col_stride,
                     token,
                     mask=a_ok,
                 )
@@ -858,7 +864,7 @@ def gluon_draft_markov_walk_gfx950(
                 tok_l,
             )
             gl.store(
-                tokens_ptr + a_m * token_row_stride + steps * token_col_stride,
+                token_rows + steps.to(gl.int64) * token_col_stride,
                 drawn,
                 mask=a_ok,
             )
