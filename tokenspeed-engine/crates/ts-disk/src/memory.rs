@@ -152,11 +152,11 @@ pub fn is_hugetlb_range(address: usize, len: usize) -> bool {
 /// overlaps a Linux `VM_HUGETLB` mapping (`VmFlags: ... ht ...` in
 /// `/proc/self/smaps`).
 ///
-/// Linux 5.10's `IORING_REGISTER_BUFFERS` spends quadratic O(N^2) kernel CPU
-/// time across HugeTLB iovecs in one ring, stalling multi-10 GiB pools for
-/// minutes, whereas unfixed `O_DIRECT` on 2 MiB/1 GiB HugeTLB pages already
-/// reduces per-I/O page pinning by at least 512x. Routing HugeTLB pieces to
-/// `DirectUnfixed` avoids the stall with zero bounce copy.
+/// Linux 5.10's `IORING_REGISTER_BUFFERS` spends quadratic kernel CPU time
+/// across HugeTLB iovecs in one ring, stalling multi-10 GiB pools for
+/// minutes. Routing HugeTLB pieces to `DirectUnfixed` skips that fixed-buffer
+/// registration stall and starts on the unregistered `O_DIRECT` path (falling
+/// back lazily to bounce I/O only on runtime `-EFAULT`).
 ///
 /// Returns all `false` if `/proc/self/smaps` cannot be read so callers fall
 /// back to the standard registration path.
@@ -838,6 +838,9 @@ impl Drop for Memory {
 }
 
 #[cfg(test)]
+pub(crate) static HUGETLB_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::Memory;
 
@@ -1046,6 +1049,9 @@ mod tests {
 
     #[test]
     fn map_hugetlb_rejects_invalid_sizes_and_prefer_hugetlb_round_trips() {
+        let _hugetlb_lock = super::HUGETLB_TESTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         assert_eq!(
             Memory::map_hugetlb(0).unwrap_err().kind(),
             std::io::ErrorKind::InvalidInput
@@ -1103,5 +1109,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prefault_hugetlb_pages_touches_writable_pages_and_reports_efault() {
+        // Exercises `/dev/zero` `readv` prefaulting and mid-batch `-EFAULT`
+        // error propagation deterministically on hosts with 0 HugePages.
+        let total = 2 * super::HUGEPAGE_2M;
+        let mut mem = Memory::map(total).unwrap();
+        mem.write_at(0, &[0xAB]);
+        mem.write_at(super::HUGEPAGE_2M, &[0xCD]);
+        let base = std::ptr::NonNull::new(mem.address() as *mut u8).unwrap();
+        // SAFETY: `mem` is a freshly mapped, exclusively owned writable region
+        // whose length `2 * HUGEPAGE_2M` is a multiple of `HUGEPAGE_2M`.
+        unsafe { super::prefault_hugetlb_pages(base, total) }.unwrap();
+        let mut check = [0u8; 1];
+        mem.read_at(0, &mut check);
+        assert_eq!(check[0], 0);
+        mem.read_at(super::HUGEPAGE_2M, &mut check);
+        assert_eq!(check[0], 0);
+
+        // Protect the second 2 MiB slice read-only so the second iovec faults
+        // inside kernel `readv` and returns `EFAULT` rather than crashing.
+        assert_eq!(
+            // SAFETY: changing protection on the second half of our owned mapping.
+            unsafe {
+                libc::mprotect(
+                    (mem.address() + super::HUGEPAGE_2M) as *mut libc::c_void,
+                    super::HUGEPAGE_2M,
+                    libc::PROT_READ,
+                )
+            },
+            0
+        );
+        // SAFETY: `base..base + total` remains mapped and exclusively owned by
+        // `mem`; the second slice is intentionally read-only to test `-EFAULT`.
+        let err = unsafe { super::prefault_hugetlb_pages(base, total) }.unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EFAULT));
     }
 }

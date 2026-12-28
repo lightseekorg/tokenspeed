@@ -2962,6 +2962,9 @@ mod tests {
     #[test]
     fn real_hugetlb_mapping_routes_direct_unfixed_and_round_trips() {
         let _fixed = FIXED_BUFFER_TESTS.lock();
+        let _hugetlb = crate::memory::HUGETLB_TESTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         const HUGE_LEN: usize = 4 << 20;
 
         // SAFETY: anonymous MAP_HUGETLB mapping owned by this test and unmapped

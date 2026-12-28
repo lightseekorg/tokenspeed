@@ -607,7 +607,7 @@ impl Executor {
 
     /// Like [`Executor::start`], but accepts pre-classified `(address, size,
     /// is_hugetlb)` tuples so callers that already inspected their backing
-    /// regions (for example, via [`crate::is_hugetlb_range`] and
+    /// regions (for example, via [`crate::classify_hugetlb_pieces`] and
     /// [`crate::Memory::is_hugetlb`]) avoid a redundant `/proc/self/smaps`
     /// scan on `io_uring` startup.
     pub fn start_with_hugetlb_flags(
@@ -1640,6 +1640,115 @@ mod tests {
                 (base + PIECE_BYTES, 2 * ALIGNMENT, true),
             ]
         );
+    }
+
+    #[test]
+    fn pieces_new_with_hugetlb_sorts_heterogeneous_flags_and_splits_over_1_gib() {
+        let low = 1usize << 40;
+        let high = low + 4 * PIECE_BYTES;
+        let pieces = Pieces::new_with_hugetlb(&[
+            (high, 2 * ALIGNMENT, true),
+            (low, PIECE_BYTES + 2 * ALIGNMENT, false),
+        ])
+        .unwrap();
+        let spans: Vec<_> = pieces.iter().collect();
+        assert_eq!(
+            spans,
+            vec![
+                (low, low + PIECE_BYTES),
+                (low + PIECE_BYTES, low + PIECE_BYTES + 2 * ALIGNMENT),
+                (high, high + 2 * ALIGNMENT),
+            ]
+        );
+        assert_eq!(pieces.hugetlb_flags(), Some(&[false, false, true][..]));
+    }
+
+    #[test]
+    fn start_with_hugetlb_flags_round_trips_on_psync_and_io_uring() {
+        let dir = std::env::var_os("TS_DISK_TEST_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let pattern: Vec<u8> = (0..ALIGNMENT)
+            .map(|i| ((i * 41 + 9) & 0xff) as u8)
+            .collect();
+        for (idx, (backend, flag)) in [
+            (Backend::Psync, true),
+            (Backend::Psync, false),
+            (Backend::IoUring, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = dir.join(format!(
+                "ts-disk-start-with-flags-{}-{idx}",
+                std::process::id()
+            ));
+            let file = DiskFile::create(&path, (2 * ALIGNMENT) as u64).unwrap();
+            let mut src = crate::Memory::map(ALIGNMENT).unwrap();
+            let dst = crate::Memory::map(ALIGNMENT).unwrap();
+            src.write_at(0, &pattern);
+            let executor = Executor::start_with_hugetlb_flags(
+                file,
+                &[
+                    (src.address(), src.size(), flag),
+                    (dst.address(), dst.size(), flag),
+                ],
+                ExecutorConfig {
+                    backend,
+                    queue_depth: 2,
+                    write_queue_depth: 1,
+                    max_io_bytes: ALIGNMENT,
+                    write_bytes_per_second: 1 << 30,
+                },
+            )
+            .unwrap();
+            if backend == Backend::IoUring && flag {
+                assert_eq!(
+                    executor.stats().uring_registration_mode,
+                    RegistrationMode::Unregistered
+                );
+            }
+            let (tx, rx) = mpsc::channel();
+            executor
+                .submit(
+                    Job {
+                        direction: Direction::Write,
+                        ios: vec![Io {
+                            file_offset: 0,
+                            address: src.address(),
+                            len: ALIGNMENT,
+                        }],
+                    },
+                    move |report| {
+                        let _ = tx.send(report.outcome);
+                    },
+                )
+                .unwrap();
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(()));
+            let (tx, rx) = mpsc::channel();
+            executor
+                .submit(
+                    Job {
+                        direction: Direction::Read,
+                        ios: vec![Io {
+                            file_offset: 0,
+                            address: dst.address(),
+                            len: ALIGNMENT,
+                        }],
+                    },
+                    move |report| {
+                        let _ = tx.send(report.outcome);
+                    },
+                )
+                .unwrap();
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(()));
+            let mut got = vec![0u8; ALIGNMENT];
+            dst.read_at(0, &mut got);
+            assert_eq!(got, pattern);
+            assert_eq!(executor.stats().actual_bounce_io_bytes_total, 0);
+            executor.close(Duration::from_secs(5)).unwrap();
+            let _ = std::fs::remove_file(&path);
+        }
     }
 
     use std::{
