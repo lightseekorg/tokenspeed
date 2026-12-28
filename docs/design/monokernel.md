@@ -294,8 +294,10 @@ alone does (tests compare them bit for bit):
 
 One launch shape is an exception. In a launch of requests of 8 rows, Muse
 Spark's full layer gives each attention task two of a request's key splits,
-one a key group, so its attention runs in one round of the grid. Each
-request's attention sums there differ in order from those of a launch of
+one a key group, so its attention runs in one round of the grid. At long
+context a split is a contiguous range of keys and uses both key groups, and
+the cached lengths decide which task runs it (the model's gfx950 README).
+Each request's attention sums there differ in order from those of a launch of
 fewer rows. They do not depend on the other request: a request keeps its 128
 splits when two share the launch. At long context with an FP8 cache, a launch
 of one request cuts its keys at other places than a launch of two, and adds in
