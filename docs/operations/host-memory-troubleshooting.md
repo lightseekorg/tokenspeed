@@ -91,6 +91,13 @@ slot state, need more than this rank's share of the available Host memory. All
 ranks on a node divide that memory, less `--kvstore-host-headroom-gib` per rank
 (10 GiB by default), and a container or Slurm memory limit can make it smaller
 than the host's free memory. The message names the source of the limit.
+
+With chunked registration, a NUMA-bound pool or Host sleep adds a second limit,
+which the message calls a `prefault budget`. It divides the free memory of the
+NUMA node, host, or container among its ranks after a fixed reserve of 5% of
+capacity, up to 4 GiB, instead of the per-rank headroom. The smaller limit
+applies, so one NUMA node with little free memory can stop startup.
+
 `cannot safely pin` comes from a later check, just before a pool is pinned, so it
 can also appear when available memory drops after the pools were sized.
 
@@ -105,7 +112,10 @@ reduce what the engine reserves:
     `--retraction-snapshot-ratio`, or `--retraction-snapshot-max-requests`. See
     [Retraction snapshot pool](../configuration/runtime.md#retraction-snapshot-pool)
     for how they combine.
-  - Lower `--kvstore-host-headroom-gib` if the host can spare the memory.
+  - Lower `--kvstore-host-headroom-gib` if the host can spare the memory and the
+    message does not name a `prefault budget`, which ignores this option. For a
+    `prefault budget`, free memory on the NUMA node or host it names, raise the
+    container limit it names, or shrink the pools as above.
 - For `cannot safely pin`, lower the size or ratio of the Host L2 or snapshot
   pool. The headroom in this message is a separate fixed reserve that
   `--kvstore-host-headroom-gib` does not change.
