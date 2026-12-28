@@ -26,11 +26,16 @@ import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.sampling import torch_topk_topp_renorm
 from tokenspeed_kernel.ops.sampling import cuda as cuda_sampling
+from tokenspeed_kernel.ops.sampling._deferred_target import (
+    DEFERRED_TARGET_UNCUT,
+    DeferredTargetProbs,
+)
 from tokenspeed_kernel.ops.sampling.block_verify import torch_block_verify
 from tokenspeed_kernel.ops.sampling.cuda import (
     block_speculative_sampling_sparse_q,
     chain_speculative_sampling_sparse_q,
     chain_speculative_sampling_target_only,
+    deferred_chain_verify_supports,
     fused_topk_topp_prepare,
     fused_topk_topp_renorm,
     fused_topk_topp_workspace_size,
@@ -39,6 +44,13 @@ from tokenspeed_kernel.ops.sampling.flashinfer import (
     softmax,
     softmax_batch_invariant,
     sparse_softmax_batch_invariant,
+    try_verify_softmax,
+    try_verify_softmax_deferred,
+)
+from tokenspeed_kernel.ops.sampling.triton.large_vocab_softmax import (
+    _triton_softmax_pass1,
+    _triton_softmax_pass2_deferred,
+    triton_large_vocab_softmax_deferred,
 )
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.thirdparty.cuda.sampling_chain import (
@@ -2239,3 +2251,439 @@ def test_sparse_verify_accepts_unaligned_contiguous_target_probs(
         assert torch.equal(an_got, an_ref)
         assert torch.equal(ai_got, ai_ref)
         assert torch.equal(p_got, p_ref)
+
+
+@pytest.mark.parametrize("vocab", [65536, 65539])
+@pytest.mark.parametrize("num_draft", [2, 4, 5])
+@pytest.mark.parametrize("has_pool", [False, True])
+@pytest.mark.parametrize("enable_pdl", [False, True])
+def test_chain_verify_deferred_target_matches_materialized(
+    vocab: int, num_draft: int, has_pool: bool, enable_pdl: bool
+) -> None:
+    """Deferred chain verify matches dense materialized target bit-for-bit."""
+    bs = 12
+    gen = torch.Generator(device="cuda").manual_seed(vocab + 17 * num_draft)
+    logits = (
+        torch.randn((bs * num_draft, vocab), device="cuda", generator=gen)
+        .bfloat16()
+        .contiguous()
+    )
+    # Mix greedy (with ties and all-NaN), uncut (normal + grammar-masked),
+    # top-k, and top-p requests inside one batch.
+    top_ks_req = torch.tensor(
+        [1, 1, _TOP_K_DISABLED, _TOP_K_DISABLED, 32, _TOP_K_DISABLED] * 2,
+        dtype=torch.int32,
+        device="cuda",
+    )
+    top_ps_req = torch.tensor(
+        [1.0, 1.0, 1.0, 1.0, 1.0, 0.9] * 2,
+        dtype=torch.float32,
+        device="cuda",
+    )
+    temps_req = torch.linspace(0.6, 1.3, bs, dtype=torch.float32, device="cuda")
+    top_ks = top_ks_req.repeat_interleave(num_draft)
+    top_ps = top_ps_req.repeat_interleave(num_draft)
+    temps = temps_req.repeat_interleave(num_draft)
+
+    # Row 0: greedy tie; Row 1: greedy all-NaN on step 0; Row 3: grammar mask.
+    logits[0:num_draft].fill_(float("-inf"))
+    logits[0:num_draft, [17, 16384, vocab - 1]] = 6.0
+    logits[num_draft].fill_(float("nan"))
+    logits[3 * num_draft : 4 * num_draft, vocab // 2 :] = float("-inf")
+
+    cands, coins, final_coins, _, dp, _, pool_idx = _make_chain_verify_case(
+        bs, num_draft, vocab, has_pool=has_pool, seed=vocab + num_draft + 5
+    )
+    # Ensure greedy row 0 drafts its winning token on step 0 to test accept.
+    cands[0, 1] = 17
+    slot0 = int(pool_idx[0].item()) if pool_idx is not None else 0
+    dp[slot0, 0].zero_()
+    dp[slot0, 0, 17] = 0.5
+
+    # Materialized reference via try_verify_softmax + fused_topk_topp_renorm.
+    dense_tp = try_verify_softmax(logits, temps, top_ks)
+    assert dense_tp is not None
+    dense_tp = fused_topk_topp_renorm(
+        dense_tp, top_ks, top_ps, enable_pdl=enable_pdl, in_place_skip=True
+    ).view(bs, num_draft, vocab)
+
+    # Deferred path with poisoned unmaterialized target_probs rows.
+    def_tp_flat = torch.full(
+        (bs * num_draft, vocab), float("nan"), dtype=torch.float32, device="cuda"
+    )
+    def_tp_flat, deferred = triton_large_vocab_softmax_deferred(
+        logits,
+        def_tp_flat,
+        temp_arr=temps,
+        top_ks=top_ks,
+        top_ps=top_ps,
+        enable_pdl=enable_pdl,
+    )
+    def_tp = fused_topk_topp_renorm(
+        def_tp_flat, top_ks, top_ps, enable_pdl=enable_pdl, in_place_skip=True
+    ).view(bs, num_draft, vocab)
+
+    p_ref = torch.full((bs * num_draft,), -1, dtype=torch.int32, device="cuda")
+    ai_ref = torch.full((bs, num_draft), -1, dtype=torch.int32, device="cuda")
+    an_ref = torch.zeros((bs,), dtype=torch.int32, device="cuda")
+    chain_speculative_sampling_target_only(
+        predicts=p_ref,
+        accept_index=ai_ref,
+        accept_token_num=an_ref,
+        candidates=cands,
+        uniform_samples=coins,
+        uniform_samples_for_final_sampling=final_coins,
+        target_probs=dense_tp,
+        draft_probs=dp,
+        enable_pdl=enable_pdl,
+        use_draft_prob=True,
+        reject_draft_prob_threshold=1.0,
+        draft_pool_indices=pool_idx,
+    )
+
+    p_def = torch.full((bs * num_draft,), -1, dtype=torch.int32, device="cuda")
+    ai_def = torch.full((bs, num_draft), -1, dtype=torch.int32, device="cuda")
+    an_def = torch.zeros((bs,), dtype=torch.int32, device="cuda")
+    assert deferred_chain_verify_supports(
+        predicts=p_def,
+        accept_index=ai_def,
+        accept_token_num=an_def,
+        candidates=cands,
+        uniform_samples=coins,
+        uniform_samples_for_final_sampling=final_coins,
+        logits=logits,
+        draft_probs=dp,
+        threshold_single=1.0,
+        threshold_acc=1.0,
+        use_draft_prob=True,
+        reject_draft_prob_threshold=1.0,
+        draft_pool_indices=pool_idx,
+    )
+    chain_speculative_sampling_target_only(
+        predicts=p_def,
+        accept_index=ai_def,
+        accept_token_num=an_def,
+        candidates=cands,
+        uniform_samples=coins,
+        uniform_samples_for_final_sampling=final_coins,
+        target_probs=def_tp,
+        draft_probs=dp,
+        enable_pdl=enable_pdl,
+        use_draft_prob=True,
+        reject_draft_prob_threshold=1.0,
+        draft_pool_indices=pool_idx,
+        deferred_target=deferred,
+    )
+
+    assert torch.equal(an_def, an_ref)
+    assert torch.equal(ai_def, ai_ref)
+    assert torch.equal(p_def, p_ref)
+
+
+def test_chain_verify_deferred_no_recompile_and_cuda_graph_filter_switches() -> None:
+    """Deferred verify compiles once across batch sizes and filter replays."""
+    vocab, num_draft, max_bs = 65536, 4, 33
+    gen = torch.Generator(device="cuda").manual_seed(211)
+    logits = (
+        torch.randn((max_bs * num_draft, vocab), device="cuda", generator=gen)
+        .bfloat16()
+        .contiguous()
+    )
+    temps = torch.linspace(
+        0.7, 1.3, max_bs * num_draft, dtype=torch.float32, device="cuda"
+    )
+    top_ks = torch.full(
+        (max_bs * num_draft,), _TOP_K_DISABLED, dtype=torch.int32, device="cuda"
+    )
+    top_ps = torch.ones((max_bs * num_draft,), dtype=torch.float32, device="cuda")
+    cands, coins, final_coins, _, dp, _, pool_idx = _make_chain_verify_case(
+        max_bs, num_draft, vocab, has_pool=True, seed=213
+    )
+    fused_topk_topp_prepare(logits.device)
+
+    def run_deferred(bs: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        rows = bs * num_draft
+        res = try_verify_softmax_deferred(
+            logits[:rows], temps[:rows], top_ks[:rows], top_ps[:rows]
+        )
+        assert res is not None
+        tp_flat, deferred = res
+        tp = fused_topk_topp_renorm(
+            tp_flat, top_ks[:rows], top_ps[:rows], in_place_skip=True
+        ).view(bs, num_draft, vocab)
+        p = torch.full((rows,), -1, dtype=torch.int32, device="cuda")
+        ai = torch.full((bs, num_draft), -1, dtype=torch.int32, device="cuda")
+        an = torch.zeros((bs,), dtype=torch.int32, device="cuda")
+        chain_speculative_sampling_target_only(
+            predicts=p,
+            accept_index=ai,
+            accept_token_num=an,
+            candidates=cands[:bs].contiguous(),
+            uniform_samples=coins[:bs].contiguous(),
+            uniform_samples_for_final_sampling=final_coins[:bs].contiguous(),
+            target_probs=tp,
+            draft_probs=dp,
+            enable_pdl=False,
+            use_draft_prob=True,
+            reject_draft_prob_threshold=1.0,
+            draft_pool_indices=pool_idx[:bs].contiguous(),
+            deferred_target=deferred,
+        )
+        return p, ai, an
+
+    warm_p, warm_ai, warm_an = run_deferred(4)
+    kernels = (
+        _triton_softmax_pass1,
+        _triton_softmax_pass2_deferred,
+        cuda_sampling._triton_chain_verify_accept,
+        cuda_sampling._triton_chain_verify_tile_mass,
+        cuda_sampling._triton_chain_verify_sample,
+    )
+    with assert_no_triton_compile(*kernels):
+        full_p, full_ai, full_an = run_deferred(max_bs)
+        assert torch.equal(warm_p, full_p[: 4 * num_draft])
+        assert torch.equal(warm_ai, full_ai[:4])
+        assert torch.equal(warm_an, full_an[:4])
+        for bs in (1, 7, 16, max_bs):
+            p, ai, an = run_deferred(bs)
+            assert torch.equal(p, full_p[: bs * num_draft])
+            assert torch.equal(ai, full_ai[:bs])
+            assert torch.equal(an, full_an[:bs])
+
+        g_bs = 8
+        g_rows = g_bs * num_draft
+        g_logits = logits[:g_rows].clone()
+        g_temps = temps[:g_rows].clone()
+        g_ks = top_ks[:g_rows].clone()
+        g_ps = top_ps[:g_rows].clone()
+        g_cands = cands[:g_bs].clone()
+        g_coins = coins[:g_bs].clone()
+        g_final = final_coins[:g_bs].clone()
+        g_pool = pool_idx[:g_bs].clone()
+        g_p = torch.full((g_rows,), -1, dtype=torch.int32, device="cuda")
+        g_ai = torch.full((g_bs, num_draft), -1, dtype=torch.int32, device="cuda")
+        g_an = torch.zeros((g_bs,), dtype=torch.int32, device="cuda")
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            g_p.fill_(-1)
+            g_ai.fill_(-1)
+            g_res = try_verify_softmax_deferred(g_logits, g_temps, g_ks, g_ps)
+            assert g_res is not None
+            g_tp, g_def = g_res
+            g_tp = fused_topk_topp_renorm(g_tp, g_ks, g_ps, in_place_skip=True).view(
+                g_bs, num_draft, vocab
+            )
+            chain_speculative_sampling_target_only(
+                predicts=g_p,
+                accept_index=g_ai,
+                accept_token_num=g_an,
+                candidates=g_cands,
+                uniform_samples=g_coins,
+                uniform_samples_for_final_sampling=g_final,
+                target_probs=g_tp,
+                draft_probs=dp,
+                enable_pdl=False,
+                use_draft_prob=True,
+                reject_draft_prob_threshold=1.0,
+                draft_pool_indices=g_pool,
+                deferred_target=g_def,
+            )
+
+        for mode in ("open", "mixed", "greedy", "top_p", "top_k", "open"):
+            g_ks.fill_(_TOP_K_DISABLED)
+            g_ps.fill_(1.0)
+            if mode == "mixed":
+                g_ks[0:num_draft] = 1
+                g_ks[num_draft : 2 * num_draft] = 32
+                g_ps[2 * num_draft : 3 * num_draft] = 0.9
+            elif mode == "greedy":
+                g_ks.fill_(1)
+            elif mode == "top_p":
+                g_ps.fill_(0.95)
+            elif mode == "top_k":
+                g_ks.fill_(64)
+            graph.replay()
+
+            dense = try_verify_softmax(g_logits, g_temps, g_ks)
+            assert dense is not None
+            dense = fused_topk_topp_renorm(dense, g_ks, g_ps, in_place_skip=True).view(
+                g_bs, num_draft, vocab
+            )
+            r_p = torch.full((g_rows,), -1, dtype=torch.int32, device="cuda")
+            r_ai = torch.full((g_bs, num_draft), -1, dtype=torch.int32, device="cuda")
+            r_an = torch.zeros((g_bs,), dtype=torch.int32, device="cuda")
+            chain_speculative_sampling_target_only(
+                predicts=r_p,
+                accept_index=r_ai,
+                accept_token_num=r_an,
+                candidates=g_cands,
+                uniform_samples=g_coins,
+                uniform_samples_for_final_sampling=g_final,
+                target_probs=dense,
+                draft_probs=dp,
+                enable_pdl=False,
+                use_draft_prob=True,
+                reject_draft_prob_threshold=1.0,
+                draft_pool_indices=g_pool,
+            )
+            assert torch.equal(g_an, r_an)
+            assert torch.equal(g_ai, r_ai)
+            assert torch.equal(g_p, r_p)
+        graph.reset()
+
+
+def test_chain_verify_deferred_uses_int64_logit_and_pool_offsets() -> None:
+    """Deferred chain verify addresses >2^31-element logit and pool strides."""
+    vocab, num_draft, bs = 32768, 2, 2
+    stride = (1 << 30) + 1024
+    if torch.cuda.mem_get_info()[0] < 16 * (1 << 30):
+        pytest.skip("requires 16 GiB free for >2^31-element logit and pool strides")
+    logits_raw = None
+    draft_probs = None
+    try:
+        rows = bs * num_draft
+        logits_raw = torch.empty(
+            (rows - 1) * stride + vocab, dtype=torch.bfloat16, device="cuda"
+        )
+        logits = logits_raw.as_strided((rows, vocab), (stride, 1))
+        assert 2 * logits.stride(0) > (1 << 31)
+        for r in range(rows):
+            logits[r].fill_(-20.0)
+        # Row 0 (req 0, step 0): accepts tok 10.
+        logits[0, 10] = 10.0
+        # Row 1 (req 0, step 1): bonus draws tok 25.
+        logits[1, 25] = 10.0
+        # Row 2 (req 1, step 0): rejects tok 11 and draws tok 32760.
+        logits[2, 32760] = 10.0
+        # Row 3 (req 1, step 1): unused tail.
+        logits[3, 0] = 10.0
+
+        temps = torch.ones((rows,), dtype=torch.float32, device="cuda")
+        top_ks = torch.full((rows,), _TOP_K_DISABLED, dtype=torch.int32, device="cuda")
+        top_ps = torch.ones((rows,), dtype=torch.float32, device="cuda")
+        tp = torch.empty((bs, num_draft, vocab), dtype=torch.float32, device="cuda")
+        _, deferred = triton_large_vocab_softmax_deferred(
+            logits,
+            tp.view(rows, vocab),
+            temp_arr=temps,
+            top_ks=top_ks,
+            top_ps=top_ps,
+            enable_pdl=False,
+        )
+
+        pool_rows = (1 << 31) // (num_draft * vocab) + 2
+        draft_probs = torch.empty(
+            (pool_rows, num_draft, vocab), dtype=torch.float32, device="cuda"
+        )
+        pool_idx = torch.tensor([1, pool_rows - 1], dtype=torch.int32, device="cuda")
+        draft_probs[pool_idx] = 0.0
+        draft_probs[1, 0, 10] = 0.5
+        draft_probs[pool_rows - 1, 0, 11] = 1.0
+
+        cands = torch.tensor([[0, 10], [0, 11]], dtype=torch.int32, device="cuda")
+        coins = torch.full((bs, num_draft), 0.5, dtype=torch.float32, device="cuda")
+        final_coins = torch.full((bs,), 0.5, dtype=torch.float32, device="cuda")
+        predicts = torch.full((rows,), -1, dtype=torch.int32, device="cuda")
+        accept_index = torch.full((bs, num_draft), -1, dtype=torch.int32, device="cuda")
+        accept_num = torch.zeros((bs,), dtype=torch.int32, device="cuda")
+
+        chain_speculative_sampling_target_only(
+            predicts=predicts,
+            accept_index=accept_index,
+            accept_token_num=accept_num,
+            candidates=cands,
+            uniform_samples=coins,
+            uniform_samples_for_final_sampling=final_coins,
+            target_probs=tp,
+            draft_probs=draft_probs,
+            enable_pdl=False,
+            use_draft_prob=True,
+            reject_draft_prob_threshold=1.0,
+            draft_pool_indices=pool_idx,
+            deferred_target=deferred,
+        )
+        assert accept_num.tolist() == [1, 0]
+        assert predicts.view(bs, num_draft)[0].tolist() == [10, 25]
+        assert predicts.view(bs, num_draft)[1, 0].item() == 32760
+    finally:
+        logits_raw = None
+        draft_probs = None
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+
+
+def test_chain_verify_deferred_rejects_invalid_contract() -> None:
+    """Deferred chain verify raises explicitly instead of falling back."""
+    bs, num_draft, vocab = 2, 4, 32768
+    cands, coins, final_coins, tp, dp, _, _ = _make_chain_verify_case(
+        bs, num_draft, vocab, has_pool=False, seed=41
+    )
+    predicts = torch.full((bs * num_draft,), -1, dtype=torch.int32, device="cuda")
+    accept_index = torch.full((bs, num_draft), -1, dtype=torch.int32, device="cuda")
+    accept_num = torch.zeros((bs,), dtype=torch.int32, device="cuda")
+    deferred = DeferredTargetProbs(
+        logits=torch.randn(
+            (bs * num_draft, vocab), dtype=torch.bfloat16, device="cuda"
+        ),
+        row_state=torch.full(
+            (bs * num_draft,), DEFERRED_TARGET_UNCUT, dtype=torch.int32, device="cuda"
+        ),
+        row_stats=torch.zeros((bs * num_draft, 3), dtype=torch.float32, device="cuda"),
+    )
+    # Invalid threshold must raise ValueError rather than falling back to C++.
+    with pytest.raises(ValueError, match="reject_draft_prob_threshold"):
+        chain_speculative_sampling_target_only(
+            predicts=predicts,
+            accept_index=accept_index,
+            accept_token_num=accept_num,
+            candidates=cands,
+            uniform_samples=coins,
+            uniform_samples_for_final_sampling=final_coins,
+            target_probs=tp,
+            draft_probs=dp,
+            enable_pdl=False,
+            use_draft_prob=True,
+            reject_draft_prob_threshold=0.5,
+            deferred_target=deferred,
+        )
+    # Target-only mode (use_draft_prob=False) must raise ValueError.
+    with pytest.raises(ValueError, match="deferred_target"):
+        chain_speculative_sampling_target_only(
+            predicts=predicts,
+            accept_index=accept_index,
+            accept_token_num=accept_num,
+            candidates=cands,
+            uniform_samples=coins,
+            uniform_samples_for_final_sampling=final_coins,
+            target_probs=tp,
+            draft_probs=None,
+            enable_pdl=False,
+            use_draft_prob=False,
+            reject_draft_prob_threshold=1.0,
+            deferred_target=deferred,
+        )
+    # Small vocab below tiled Triton cutoff must raise ValueError.
+    small_v = 1024
+    small_deferred = DeferredTargetProbs(
+        logits=torch.randn(
+            (bs * num_draft, small_v), dtype=torch.bfloat16, device="cuda"
+        ),
+        row_state=deferred.row_state,
+        row_stats=deferred.row_stats,
+    )
+    with pytest.raises(ValueError, match="deferred_target"):
+        chain_speculative_sampling_target_only(
+            predicts=predicts,
+            accept_index=accept_index,
+            accept_token_num=accept_num,
+            candidates=cands % small_v,
+            uniform_samples=coins,
+            uniform_samples_for_final_sampling=final_coins,
+            target_probs=tp[:, :, :small_v].contiguous(),
+            draft_probs=dp[:, :, :small_v].contiguous(),
+            enable_pdl=False,
+            use_draft_prob=True,
+            reject_draft_prob_threshold=1.0,
+            deferred_target=small_deferred,
+        )
