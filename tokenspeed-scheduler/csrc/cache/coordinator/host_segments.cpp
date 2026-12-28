@@ -1073,21 +1073,21 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
     };
     std::array<BoundaryTree::HostStateOrder::const_iterator, BoundaryTree::kNumHostStateBuckets> bucket_it{};
     std::array<BoundaryTree::HostStateOrder::const_iterator, BoundaryTree::kNumHostStateBuckets> bucket_end{};
+    std::array<BoundaryTree::AgedHostStateOrder::const_iterator, BoundaryTree::kNumHostStateBuckets> aged_it{};
+    std::array<BoundaryTree::AgedHostStateOrder::const_iterator, BoundaryTree::kNumHostStateBuckets> aged_end{};
     if (has_host_state_ranking) {
         for (std::size_t b = 0; b < BoundaryTree::kNumHostStateBuckets; ++b) {
-            const auto& order =
-                store_.Boundaries().RankedHostStateBucket(static_cast<BoundaryTree::HostStateBucket>(b));
+            const auto bucket = static_cast<BoundaryTree::HostStateBucket>(b);
+            const auto& order = store_.Boundaries().RankedHostStateBucket(bucket);
             bucket_it[b] = order.begin();
             bucket_end[b] = order.end();
+            if (aging.tree != nullptr) {
+                const auto& aged_order = store_.Boundaries().RankedAgedHostStateBucket(bucket);
+                aged_it[b] = aged_order.begin();
+                aged_end[b] = aged_order.end();
+            }
         }
     }
-    const std::int32_t aged_floor = aging.tree != nullptr ? aging.tree->LeafDistance() : 0;
-    std::int32_t next_aged_distance = aging.tree != nullptr ? CheckpointTree::kMaxDistance : 0;
-    const VictimClass min_aged_class =
-        (demotes_checkpoints && aging.cutoff_epoch == 0)
-            ? VictimClass::kDemoted
-            : (has_disk ? VictimClass::kClean
-                        : (tail_first ? VictimClass::kHostTailCheckpoint : VictimClass::kHostOnly));
     const auto advance_bucket = [&](std::size_t b) {
         while (bucket_it[b] != bucket_end[b]) {
             BoundaryTree::Node* node = bucket_it[b]->second;
@@ -1103,58 +1103,75 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
             break;
         }
     };
+    const auto advance_aged_bucket = [&](std::size_t b) {
+        while (aged_it[b] != aged_end[b]) {
+            BoundaryTree::Node* node = aged_it[b]->second;
+            if (queued_initial.contains(node)) {
+                ++aged_it[b];
+                continue;
+            }
+            if (const CacheBlockRef* pin = find_pinned_host_state(*node)) {
+                discovered_host_state_pins.push_back({node, pin});
+                ++aged_it[b];
+                continue;
+            }
+            break;
+        }
+    };
     // Ensures `candidates.top()` is globally <= every remaining unmaterialized
-    // Host State candidate (from either the ordered buckets or CheckpointTree
-    // aged sets), materializing at most one bucket entry per victim popped.
+    // Host State candidate across both unaged and per-bucket aged orders,
+    // materializing at most one entry per victim popped.
     const auto ensure_next_candidate = [&] {
         if (!has_host_state_ranking) {
             return;
         }
         while (true) {
             std::size_t best_bucket = BoundaryTree::kNumHostStateBuckets;
+            bool best_is_aged = false;
+            using RankKey = decltype(candidate_rank(candidates.top()));
+            RankKey best_rank{};
+            const auto consider = [&](std::size_t b, bool is_aged, const RankKey& rank) {
+                if (best_bucket == BoundaryTree::kNumHostStateBuckets || rank < best_rank) {
+                    best_bucket = b;
+                    best_is_aged = is_aged;
+                    best_rank = rank;
+                }
+            };
             for (std::size_t b = 0; b < BoundaryTree::kNumHostStateBuckets; ++b) {
                 advance_bucket(b);
-                if (bucket_it[b] == bucket_end[b]) {
-                    continue;
+                if (bucket_it[b] != bucket_end[b]) {
+                    const BoundaryTree::HostStateKey& k = bucket_it[b]->first;
+                    consider(b, /*is_aged=*/false,
+                             rank_tuple(bucket_classes[b], k.state_epoch, /*aged_distance=*/0, /*aged_epoch=*/0,
+                                        k.boundary_tokens, k.first_lcm_block_id, k.first_slot_index));
                 }
-                if (best_bucket == BoundaryTree::kNumHostStateBuckets ||
-                    std::pair{bucket_classes[b], bucket_it[b]->first} <
-                        std::pair{bucket_classes[best_bucket], bucket_it[best_bucket]->first}) {
-                    best_bucket = b;
-                }
-            }
-            const bool has_bucket = best_bucket < BoundaryTree::kNumHostStateBuckets;
-            const auto bucket_rank = [&](std::size_t b) {
-                const BoundaryTree::HostStateKey& k = bucket_it[b]->first;
-                return rank_tuple(bucket_classes[b], k.state_epoch, /*aged_distance=*/0, /*aged_epoch=*/0,
-                                  k.boundary_tokens, k.first_lcm_block_id, k.first_slot_index);
-            };
-            if (next_aged_distance > aged_floor) {
-                const auto aged_bound = rank_tuple(min_aged_class, aging.cutoff_epoch, next_aged_distance, 0, 0, 0, 0);
-                const bool heap_blocks = !candidates.empty() && candidate_rank(candidates.top()) < aged_bound;
-                const bool bucket_blocks = has_bucket && bucket_rank(best_bucket) < aged_bound;
-                if (!heap_blocks && !bucket_blocks) {
-                    const std::int32_t dist = next_aged_distance--;
-                    aging.tree->ForEachAged(CacheTier::kHost, dist, [&](const ContentHash& hash) {
-                        const BoundaryTree::Node* node = store_.Boundaries().Find(hash);
-                        if (node == nullptr || node->HostStateMembers().empty() ||
-                            find_pinned_host_state(*node) != nullptr || !queued_initial.insert(node)) {
-                            return;
-                        }
-                        add_candidate(*node);
-                    });
-                    continue;
+                if (aging.tree != nullptr) {
+                    advance_aged_bucket(b);
+                    if (aged_it[b] != aged_end[b]) {
+                        const BoundaryTree::AgedHostStateKey& k = aged_it[b]->first;
+                        consider(b, /*is_aged=*/true,
+                                 rank_tuple(bucket_classes[b], aging.cutoff_epoch, -k.neg_aged_distance, k.state_epoch,
+                                            k.boundary_tokens, k.first_lcm_block_id, k.first_slot_index));
+                    }
                 }
             }
-            if (has_bucket && (candidates.empty() || bucket_rank(best_bucket) < candidate_rank(candidates.top()))) {
-                const BoundaryTree::Node* node = bucket_it[best_bucket]->second;
+            if (best_bucket == BoundaryTree::kNumHostStateBuckets) {
+                break;
+            }
+            if (!candidates.empty() && !(best_rank < candidate_rank(candidates.top()))) {
+                break;
+            }
+            const BoundaryTree::Node* node = nullptr;
+            if (best_is_aged) {
+                node = aged_it[best_bucket]->second;
+                ++aged_it[best_bucket];
+            } else {
+                node = bucket_it[best_bucket]->second;
                 ++bucket_it[best_bucket];
-                if (queued_initial.insert(node)) {
-                    add_candidate(*node);
-                }
-                continue;
             }
-            break;
+            if (queued_initial.insert(node)) {
+                add_candidate(*node);
+            }
         }
     };
 

@@ -278,6 +278,9 @@ struct CacheCoordinatorTestAccess {
                     if (node->StateEntries(BoundaryTree::kDevice) > 0 && node->LatestStateAccessEpoch() > 0) {
                         exp_dev_ckpts_by_epoch[node->LatestStateAccessEpoch()].insert(node);
                     }
+                } else if (!node->HostStateMembers().empty()) {
+                    mismatches.push_back("HostStateMembers populated while Host State ranking is disabled on " +
+                                         node->hash.ToString());
                 }
                 for (const BoundaryTree::Node* child = node->first_child; child != nullptr;
                      child = child->next_sibling) {
@@ -349,6 +352,37 @@ struct CacheCoordinatorTestAccess {
                         if (actual_devs.size() != actual_span.size() || actual_devs != devs) {
                             mismatches.push_back("device_ckpts_by_epoch mismatch at epoch " + std::to_string(ep));
                         }
+                    }
+                }
+                for (std::size_t b = 0; b < BoundaryTree::kNumHostStateBuckets; ++b) {
+                    const auto bucket = static_cast<BoundaryTree::HostStateBucket>(b);
+                    std::unordered_map<const BoundaryTree::Node*, std::int32_t> expected_aged;
+                    for (const auto& [key, node] : tree.RankedHostStateBucket(bucket)) {
+                        const std::int32_t dist =
+                            coordinator.store_.Checkpoints().AgedDistance(node->hash, CacheTier::kHost);
+                        if (dist > 0) {
+                            expected_aged.emplace(node, dist);
+                        }
+                    }
+                    std::unordered_set<const BoundaryTree::Node*> seen_aged;
+                    for (const auto& [akey, node] : tree.RankedAgedHostStateBucket(bucket)) {
+                        const auto it = expected_aged.find(node);
+                        if (it == expected_aged.end() || -akey.neg_aged_distance != it->second) {
+                            mismatches.push_back("aged_buckets mismatch on " + node->hash.ToString());
+                            break;
+                        }
+                        seen_aged.insert(node);
+                    }
+                    if (seen_aged.size() != expected_aged.size()) {
+                        mismatches.push_back("aged_buckets missing entries in bucket " + std::to_string(b));
+                    }
+                }
+            } else if (tree.GdsEnabled()) {
+                for (std::size_t b = 0; b < BoundaryTree::kNumHostStateBuckets; ++b) {
+                    const auto bucket = static_cast<BoundaryTree::HostStateBucket>(b);
+                    if (!tree.RankedHostStateBucket(bucket).empty() ||
+                        !tree.RankedAgedHostStateBucket(bucket).empty()) {
+                        mismatches.push_back("Host State ranking bucket non-empty while GDS is enabled");
                     }
                 }
             }

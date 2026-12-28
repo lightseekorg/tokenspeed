@@ -58,6 +58,8 @@ enum class HostSegmentMode : std::uint8_t {
     kLruTailFirst,
     kLruDemoted,
     kLruDiskClean,
+    kLruTailFirstAged,
+    kLruDiskCleanAged,
 };
 
 void Require(bool condition, const char* message) {
@@ -80,7 +82,11 @@ HostSegmentMode ParseMode(std::string_view mode) {
     if (mode == "lru_tail_first") return HostSegmentMode::kLruTailFirst;
     if (mode == "lru_demoted") return HostSegmentMode::kLruDemoted;
     if (mode == "lru_disk_clean") return HostSegmentMode::kLruDiskClean;
-    Require(false, "mode must be lru, lru_tail_first, lru_demoted, or lru_disk_clean");
+    if (mode == "lru_tail_first_aged") return HostSegmentMode::kLruTailFirstAged;
+    if (mode == "lru_disk_clean_aged") return HostSegmentMode::kLruDiskCleanAged;
+    Require(false,
+            "mode must be lru, lru_tail_first, lru_demoted, lru_disk_clean, lru_tail_first_aged, or "
+            "lru_disk_clean_aged");
     return HostSegmentMode::kLru;
 }
 
@@ -105,7 +111,8 @@ namespace benchmark {
                                                           std::span<const HostCache::HostSegmentRows> segments,
                                                           HostCache::HostAllocationBatch& batch_out) {
     batch_out = coordinator.Host().AcquireHostSegments(group_ids, buckets, segments);
-    Require(batch_out.stats.allocated == group_ids.size(), "host segment placement must allocate every requested block");
+    Require(batch_out.stats.allocated == group_ids.size(),
+            "host segment placement must allocate every requested block");
     std::uint64_t checksum = batch_out.stats.allocated;
     for (const CacheBlockRef& block : batch_out.blocks) {
         const CacheBlockLocation loc = block->Location();
@@ -120,27 +127,36 @@ namespace {
 
 void Run(HostSegmentMode mode, std::string_view mode_name, std::int32_t num_sessions, std::int32_t blocks_per_session,
          std::int32_t segments_per_step, std::int32_t warmups, std::int32_t repeats) {
+    const bool aged_mode = mode == HostSegmentMode::kLruTailFirstAged || mode == HostSegmentMode::kLruDiskCleanAged;
+    const bool tail_first_mode = mode == HostSegmentMode::kLruTailFirst || mode == HostSegmentMode::kLruTailFirstAged;
+    const bool use_disk = mode == HostSegmentMode::kLruDiskClean || mode == HostSegmentMode::kLruDiskCleanAged;
+    const std::int32_t turns_per_session = aged_mode ? blocks_per_session : 1;
+
     Require(num_sessions >= 4, "num_sessions must be at least 4");
-    Require(blocks_per_session >= 2, "blocks_per_session must be at least 2");
+    Require(blocks_per_session >= (aged_mode ? 4 : 2), aged_mode ? "blocks_per_session must be at least 4 in aged modes"
+                                                                 : "blocks_per_session must be at least 2");
+    Require(blocks_per_session <= std::numeric_limits<std::int32_t>::max() / kPrefixGranularity,
+            "blocks_per_session * kPrefixGranularity exceeds int32");
     Require(segments_per_step >= 1 && segments_per_step < num_sessions,
             "segments_per_step must lie in [1, num_sessions - 1]");
     Require(warmups >= 0 && repeats >= 1, "warmups must be non-negative and repeats positive");
 
     const std::int32_t full_packing = blocks_per_session;
-    const std::int32_t parents_per_session = 1 + kNumStateGroups;
+    const std::int32_t parents_per_session = 1 + turns_per_session * kNumStateGroups;
     const std::int64_t host_parents_64 = static_cast<std::int64_t>(num_sessions) * parents_per_session;
     Require(host_parents_64 <= std::numeric_limits<std::int32_t>::max(), "host parents exceed int32");
     const auto host_parents = static_cast<std::int32_t>(host_parents_64);
     const std::int32_t device_parents = std::max<std::int32_t>(16, parents_per_session * 4);
 
     const std::vector<CacheGroupSpec> specs{
-        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = full_packing, .block_granularity = kPrefixGranularity},
+        {.attn_kind = AttnKind::kFull,
+         .cache_blocks_per_lcm_block = full_packing,
+         .block_granularity = kPrefixGranularity},
         {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
         {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
         {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
     };
     const std::vector<std::int32_t> packing{full_packing, 1, 1, 1};
-    const bool use_disk = mode == HostSegmentMode::kLruDiskClean;
 
     BlockPool device{device_parents, packing};
     BlockPool host{host_parents, packing};
@@ -148,11 +164,13 @@ void Run(HostSegmentMode mode, std::string_view mode_name, std::int32_t num_sess
     if (use_disk) {
         disk.emplace(host_parents, packing);
     }
-    auto coordinator = MakeCoordinator(specs, kPrefixGranularity, device, /*enable_l3_storage=*/false, &host,
-                                       use_disk ? &*disk : nullptr, /*snapshot_pool=*/nullptr,
-                                       /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/true,
-                                       /*checkpoint_retention_requests=*/0);
-    if (mode == HostSegmentMode::kLruTailFirst) {
+    const std::int64_t retention_requests =
+        aged_mode ? std::max<std::int64_t>(4096, std::int64_t{num_sessions} * 8) : 0;
+    auto coordinator =
+        MakeCoordinator(specs, kPrefixGranularity, device, /*enable_l3_storage=*/false, &host,
+                        use_disk ? &*disk : nullptr, /*snapshot_pool=*/nullptr,
+                        /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/true, retention_requests);
+    if (tail_first_mode) {
         auto cfg = PrefixCacheEvictionConfig::Lru();
         cfg.evict_host_tail_checkpoints_first = true;
         coordinator.ConfigureEviction(std::move(cfg));
@@ -163,10 +181,12 @@ void Run(HostSegmentMode mode, std::string_view mode_name, std::int32_t num_sess
     std::int64_t next_session_id = 1;
     std::vector<std::int32_t> token_buf(static_cast<std::size_t>(blocks_per_session) * kPrefixGranularity);
 
-    // Publishes one fresh session on Device, copies every block onto Host
-    // (using pre-allocated Host blocks when provided), optionally mirrors onto
-    // Disk or demotes its State checkpoints, then evicts from Device.
-    const auto install_session = [&](bool as_tail, bool mirror_disk, bool demote_state,
+    // Publishes one fresh session on Device (1 turn in steady modes, or
+    // `turns_per_session` turns in aged modes so earlier aligned turns become
+    // aged Host checkpoints), copies every block onto Host (using pre-allocated
+    // Host blocks when provided), optionally mirrors onto Disk or demotes its
+    // State checkpoints, then evicts from Device.
+    const auto install_session = [&](bool as_tail, bool multi_turn, bool mirror_disk, bool demote_state,
                                      std::span<CacheBlockRef> preallocated_kv,
                                      std::span<CacheBlockRef> preallocated_state) {
         const std::int64_t sid = next_session_id++;
@@ -192,34 +212,41 @@ void Run(HostSegmentMode mode, std::string_view mode_name, std::int32_t num_sess
             };
         }
 
-        std::vector<BlockTable> tables(kNumGroups);
-        std::vector<GroupDemand> demands;
-        demands.reserve(kNumGroups);
-        demands.push_back(GroupDemand{.table = &tables[0], .extent = DenseGrowth{total_tokens}});
-        for (std::int32_t g = 1; g < kNumGroups; ++g) {
-            demands.push_back(GroupDemand{.table = &tables[static_cast<std::size_t>(g)],
-                                          .extent = StateStep{StateStep::Kind::kRotate}});
-        }
-        const auto admit = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{}, {},
-                                             std::nullopt, std::nullopt, {}, {});
-        Require(admit.has_value(), "setup Device admission must fit");
-        const std::uint64_t epoch = admit->access_epoch;
-        coordinator.CacheCompletedBlocks(
-            tables,
-            RequestProgress{
-                .completed_pages =
-                    CompletedPages{
-                        .tokens = std::span{token_buf}.first(static_cast<std::size_t>(total_tokens)),
-                        .prefix_hashes = hashes,
-                        .first_new_prefix_page = 0,
-                        .tail = tail,
-                        .publish_state = true,
-                        .boundary_kind = CacheBoundaryKind::kEndpoint,
-                    },
-                .num_computed_tokens = total_tokens,
-            },
-            epoch);
-        coordinator.Free(tables);
+        const auto publish_turn = [&](std::int32_t turn_full_pages, const std::optional<TailPublication>& turn_tail) {
+            const std::int32_t turn_tokens =
+                turn_full_pages * kPrefixGranularity + (turn_tail ? turn_tail->tail_tokens : 0);
+            std::vector<BlockTable> tables(kNumGroups);
+            std::vector<GroupDemand> demands;
+            demands.reserve(kNumGroups);
+            auto probe =
+                coordinator.Prober().ProbePrefix(std::span{hashes}.first(static_cast<std::size_t>(turn_full_pages)));
+            const std::int32_t matched_pages = probe.device.full_page_tokens / kPrefixGranularity;
+            demands.push_back(GroupDemand{.table = &tables[0], .extent = DenseGrowth{turn_tokens}});
+            for (std::int32_t g = 1; g < kNumGroups; ++g) {
+                demands.push_back(GroupDemand{.table = &tables[static_cast<std::size_t>(g)],
+                                              .extent = StateStep{StateStep::Kind::kRotate}});
+            }
+            const auto admit =
+                coordinator.Admit(std::move(probe), demands, RequestProgress{}, {}, std::nullopt, std::nullopt, {}, {});
+            Require(admit.has_value(), "setup Device admission must fit");
+            const std::uint64_t epoch = admit->access_epoch;
+            coordinator.CacheCompletedBlocks(
+                tables,
+                RequestProgress{
+                    .completed_pages =
+                        CompletedPages{
+                            .tokens = std::span{token_buf}.first(static_cast<std::size_t>(turn_tokens)),
+                            .prefix_hashes = std::span{hashes}.first(static_cast<std::size_t>(turn_full_pages)),
+                            .first_new_prefix_page = matched_pages,
+                            .tail = turn_tail,
+                            .publish_state = true,
+                            .boundary_kind = CacheBoundaryKind::kEndpoint,
+                        },
+                    .num_computed_tokens = turn_tokens,
+                },
+                epoch);
+            coordinator.Free(tables);
+        };
 
         SessionKeys keys;
         keys.kv_keys.reserve(static_cast<std::size_t>(blocks_per_session));
@@ -229,10 +256,23 @@ void Run(HostSegmentMode mode, std::string_view mode_name, std::int32_t num_sess
         if (tail) {
             keys.kv_keys.push_back(CacheKey{.group_id = 0, .content_hash = tail->hash, .page_offset = 0});
         }
-        const ContentHash ckpt_hash = tail ? tail->hash : ContentHash{hashes.back()};
-        keys.state_keys.reserve(kNumStateGroups);
-        for (std::uint32_t g = 1; g < static_cast<std::uint32_t>(kNumGroups); ++g) {
-            keys.state_keys.push_back(CacheKey{.group_id = g, .content_hash = ckpt_hash, .page_offset = 0});
+
+        if (multi_turn) {
+            keys.state_keys.reserve(static_cast<std::size_t>(turns_per_session) * kNumStateGroups);
+            for (std::int32_t turn = 1; turn <= turns_per_session; ++turn) {
+                publish_turn(turn, std::nullopt);
+                const ContentHash ckpt_hash{hashes[static_cast<std::size_t>(turn - 1)]};
+                for (std::uint32_t g = 1; g < static_cast<std::uint32_t>(kNumGroups); ++g) {
+                    keys.state_keys.push_back(CacheKey{.group_id = g, .content_hash = ckpt_hash, .page_offset = 0});
+                }
+            }
+        } else {
+            publish_turn(full_pages, tail);
+            const ContentHash ckpt_hash = tail ? tail->hash : ContentHash{hashes.back()};
+            keys.state_keys.reserve(kNumStateGroups);
+            for (std::uint32_t g = 1; g < static_cast<std::uint32_t>(kNumGroups); ++g) {
+                keys.state_keys.push_back(CacheKey{.group_id = g, .content_hash = ckpt_hash, .page_offset = 0});
+            }
         }
 
         const auto copy_to_host_and_disk = [&](const CacheKey& key, CacheBlockRef* provided_host_block) {
@@ -240,8 +280,8 @@ void Run(HostSegmentMode mode, std::string_view mode_name, std::int32_t num_sess
             Require(dev_loc.has_value(), "published Device block must exist");
             const auto meta = coordinator.GroupPrefixIndex(key.group_id).MetadataFor(device, *dev_loc);
             Require(meta.has_value(), "published Device block must carry metadata");
-            CacheBlockRef hblock = provided_host_block != nullptr ? std::move(*provided_host_block)
-                                                                  : host.AcquireBlock(key.group_id);
+            CacheBlockRef hblock =
+                provided_host_block != nullptr ? std::move(*provided_host_block) : host.AcquireBlock(key.group_id);
             Require(static_cast<bool>(hblock), "Host block acquisition must succeed");
             coordinator.Host().CacheHostBlock(hblock, key, meta);
             if (mirror_disk) {
@@ -277,22 +317,35 @@ void Run(HostSegmentMode mode, std::string_view mode_name, std::int32_t num_sess
     };
 
     // Populate the full Host L2 pool.
+    std::vector<CacheBlockRef> spare_host_blocks;
     for (std::int32_t s = 0; s < num_sessions; ++s) {
         bool as_tail = (s % 2 == 1);
+        bool multi_turn = false;
         bool mirror_disk = false;
         bool demote_state = false;
-        if (mode == HostSegmentMode::kLruTailFirst) {
-            // Put aligned sessions at older epochs and tail sessions at newer epochs
-            // so a tail-first scan without bucketing would walk every aligned session.
+        if (tail_first_mode) {
+            // Put aligned sessions (multi-turn aged in aged mode) at older epochs
+            // and 1-turn tail sessions at newer epochs so tail-first lookup must
+            // jump past all aged aligned checkpoints.
             as_tail = (s >= (num_sessions * 3) / 4);
+            multi_turn = aged_mode && !as_tail;
         } else if (mode == HostSegmentMode::kLruDemoted) {
             // Put demoted checkpoints at the newest end to stress demoted lookup.
             demote_state = (s >= (num_sessions * 3) / 4);
-        } else if (mode == HostSegmentMode::kLruDiskClean) {
-            // Mirror the newest quarter on Disk so clean lookup must jump past older dirty sessions.
+        } else if (use_disk) {
+            // Mirror the newest quarter (1-turn aligned sessions) on Disk so
+            // clean lookup must jump past all older (and multi-turn aged, in
+            // aged mode) dirty sessions.
+            as_tail = false;
             mirror_disk = (s >= (num_sessions * 3) / 4);
+            multi_turn = aged_mode && !mirror_disk;
         }
-        install_session(as_tail, mirror_disk, demote_state, {}, {});
+        install_session(as_tail, multi_turn, mirror_disk, demote_state, {}, {});
+    }
+    if (aged_mode && host.NumEmptyLcmBlocks() > 0) {
+        // Fill the State parents left unused by 1-turn tail sessions so the
+        // Host pool starts completely full.
+        spare_host_blocks = host.AcquireBlocks(1, host.NumEmptyLcmBlocks());
     }
     Require(host.NumEmptyLcmBlocks() == 0, "Host pool must be completely full before benchmarking");
     Require(host.NumFreeSlots(0) == 0, "Host KV group must have zero free slots before benchmarking");
@@ -321,17 +374,17 @@ void Run(HostSegmentMode mode, std::string_view mode_name, std::int32_t num_sess
         for (std::int32_t seg = 0; seg < segments_per_step; ++seg) {
             const std::size_t base = static_cast<std::size_t>(seg) * rows_per_segment;
             auto kv_span = std::span{batch.blocks}.subspan(base, static_cast<std::size_t>(blocks_per_session));
-            auto state_span = std::span{batch.blocks}.subspan(
-                base + static_cast<std::size_t>(blocks_per_session), kNumStateGroups);
-            const bool as_tail =
-                mode == HostSegmentMode::kLruTailFirst ? true : ((step_index + seg) % 2 == 1);
+            auto state_span =
+                std::span{batch.blocks}.subspan(base + static_cast<std::size_t>(blocks_per_session), kNumStateGroups);
+            const bool as_tail = tail_first_mode ? true : (use_disk ? false : ((step_index + seg) % 2 == 1));
             const bool demote_state = mode == HostSegmentMode::kLruDemoted;
             // Re-clean Disk if the Disk tier filled during repeated Disk-clean steps.
-            if (use_disk && disk->NumEmptyLcmBlocks() < parents_per_session) {
+            const std::int32_t single_turn_parents = 1 + kNumStateGroups;
+            if (use_disk && disk->NumEmptyLcmBlocks() < single_turn_parents) {
                 coordinator.Evictor().InvalidateDiskEntries();
             }
-            const bool mirror_disk = use_disk && disk->NumEmptyLcmBlocks() >= parents_per_session;
-            install_session(as_tail, mirror_disk, demote_state, kv_span, state_span);
+            const bool mirror_disk = use_disk && disk->NumEmptyLcmBlocks() >= single_turn_parents;
+            install_session(as_tail, /*multi_turn=*/false, mirror_disk, demote_state, kv_span, state_span);
         }
         batch.blocks.clear();
         Require(host.NumEmptyLcmBlocks() == 0, "Host pool must stay full across samples");
@@ -381,7 +434,7 @@ void Run(HostSegmentMode mode, std::string_view mode_name, std::int32_t num_sess
 int main(int argc, char** argv) {
     if (argc != 7) {
         std::cerr << "usage: hybrid_host_segments_benchmark "
-                     "lru|lru_tail_first|lru_demoted|lru_disk_clean "
+                     "lru|lru_tail_first|lru_demoted|lru_disk_clean|lru_tail_first_aged|lru_disk_clean_aged "
                      "NUM_SESSIONS BLOCKS_PER_SESSION SEGMENTS_PER_STEP WARMUPS REPEATS\n";
         return 2;
     }

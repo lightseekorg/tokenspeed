@@ -95,6 +95,7 @@ def _results(
     hybrid_gds_partial_512_step: float = 205.0,
     hybrid_chain_eviction_lru_150k_admit: float = 115.0,
     hybrid_host_segments_lru_2048_acquire: float = 110.0,
+    hybrid_host_segments_aged_tail_first_1024_acquire: float = 110.0,
     forward_batch_16k_build: float = 102.0,
     block_pool_6144_acquire: float = 110.0,
     block_pool_6144_release: float = 110.0,
@@ -133,6 +134,9 @@ def _results(
     results["hybrid_host_segments_lru_2048"][
         "acquire"
     ] = hybrid_host_segments_lru_2048_acquire
+    results["hybrid_host_segments_aged_tail_first_1024"][
+        "acquire"
+    ] = hybrid_host_segments_aged_tail_first_1024_acquire
     results["forward_batch_16k"]["build"] = forward_batch_16k_build
     results["block_pool_frag_6144"]["acquire"] = block_pool_6144_acquire
     results["block_pool_frag_6144"]["release"] = block_pool_6144_release
@@ -308,6 +312,7 @@ def test_newly_wired_benchmark_scaling_checks_block_on_bootstrap():
         "hybrid_gds_partial_vs_checkpoints",
         "hybrid_chain_eviction_lru_vs_depth",
         "hybrid_host_segments_lru_vs_sessions",
+        "hybrid_host_segments_aged_tail_first_vs_sessions",
         "forward_batch_vs_released_prefix",
         "block_pool_acquire_vs_parents",
         "block_pool_release_vs_parents",
@@ -327,6 +332,10 @@ def test_newly_wired_benchmark_scaling_checks_block_on_bootstrap():
         (
             "hybrid_host_segments_lru_vs_sessions",
             {"hybrid_host_segments_lru_2048_acquire": 450.0},
+        ),
+        (
+            "hybrid_host_segments_aged_tail_first_vs_sessions",
+            {"hybrid_host_segments_aged_tail_first_1024_acquire": 450.0},
         ),
         ("forward_batch_vs_released_prefix", {"forward_batch_16k_build": 350.0}),
         ("block_pool_acquire_vs_parents", {"block_pool_6144_acquire": 350.0}),
