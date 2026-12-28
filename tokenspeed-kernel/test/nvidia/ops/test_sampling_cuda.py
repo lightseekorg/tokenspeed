@@ -881,3 +881,140 @@ def test_block_speculative_sampling_sparse_q_scan_rounding_never_emits_zero_prob
     )
     assert accept_num.tolist() == [0]
     assert predicts[0].item() == 136
+
+    # The sparse chain and dense chain verifiers must apply the same last-valid
+    # fallback instead of emitting zero-probability token 255.
+    predicts.fill_(-1)
+    accept_index.fill_(-1)
+    accept_num.fill_(-1)
+    chain_speculative_sampling_sparse_q(
+        predicts=predicts,
+        accept_index=accept_index,
+        accept_token_num=accept_num,
+        candidates=candidates,
+        uniform_samples=coins,
+        uniform_samples_for_final_sampling=u_final,
+        target_probs=target_probs,
+        draft_q=draft_q,
+        draft_q_ids=draft_q_ids,
+        draft_q_slot=draft_q_slot,
+        draft_q_pos=draft_q_pos,
+        deterministic=True,
+        enable_pdl=False,
+        draft_pool_indices=slots,
+    )
+    assert accept_num.tolist() == [0]
+    assert predicts[0].item() == 136
+
+    dense_draft = torch.full(
+        (pool, width, vocab), 2.0, dtype=torch.float32, device="cuda"
+    )
+    predicts.fill_(-1)
+    accept_index.fill_(-1)
+    accept_num.fill_(-1)
+    chain_speculative_sampling_target_only(
+        predicts=predicts,
+        accept_index=accept_index,
+        accept_token_num=accept_num,
+        candidates=candidates,
+        uniform_samples=coins,
+        uniform_samples_for_final_sampling=u_final,
+        target_probs=target_probs,
+        draft_probs=dense_draft,
+        threshold_single=1.0,
+        threshold_acc=1.0,
+        deterministic=True,
+        enable_pdl=False,
+        use_draft_prob=True,
+        reject_draft_prob_threshold=1.5,
+        draft_pool_indices=slots,
+    )
+    assert accept_num.tolist() == [0]
+    assert predicts[0].item() == 136
+
+
+def test_chain_speculative_sampling_empty_residual_falls_back_to_target() -> None:
+    """When FP32 q slightly exceeds a one-hot target and rejects, sample from target."""
+    from tokenspeed_kernel.ops.sampling.flashinfer import sparse_softmax_batch_invariant
+
+    bs, width, vocab, top_k, pool = 1, 4, 163840, 3, 2
+    slots = torch.tensor([1], dtype=torch.int32, device="cuda")
+    ids = torch.tensor([[0, 128, 132]], dtype=torch.int32, device="cuda")
+    scores = torch.tensor(
+        [[12.0, 1.96875, 1.96875]], dtype=torch.float32, device="cuda"
+    )
+    probs = sparse_softmax_batch_invariant(
+        ids,
+        scores,
+        vocab_size=vocab,
+        temperature=torch.tensor([0.65], dtype=torch.float32, device="cuda"),
+    )
+    assert probs[0, 0].item() > 1.0
+
+    draft_q = torch.zeros((pool, width - 1, top_k), dtype=torch.float32, device="cuda")
+    draft_q_ids = torch.zeros(
+        (pool, width - 1, top_k), dtype=torch.int32, device="cuda"
+    )
+    draft_q_slot = torch.full((pool, width), -1, dtype=torch.int32, device="cuda")
+    draft_q_pos = torch.zeros((pool, width), dtype=torch.int32, device="cuda")
+    draft_q[1, 0] = probs[0]
+    draft_q_ids[1, 0] = ids[0]
+    draft_q_slot[1, 1] = 0
+    candidates = torch.zeros((bs, width), dtype=torch.int32, device="cuda")
+
+    target_probs = torch.zeros((bs, width, vocab), dtype=torch.float32, device="cuda")
+    target_probs[0, :, 0] = 1.0
+    coins = torch.full(
+        (bs, width), 1.0 - (2.0**-24), dtype=torch.float32, device="cuda"
+    )
+    u_final = torch.tensor([0.5], dtype=torch.float32, device="cuda")
+
+    p_sp = torch.full((bs * width,), -1, dtype=torch.int32, device="cuda")
+    ai_sp = torch.full((bs, width), -1, dtype=torch.int32, device="cuda")
+    at_sp = torch.full((bs,), -1, dtype=torch.int32, device="cuda")
+    chain_speculative_sampling_sparse_q(
+        predicts=p_sp,
+        accept_index=ai_sp,
+        accept_token_num=at_sp,
+        candidates=candidates,
+        uniform_samples=coins,
+        uniform_samples_for_final_sampling=u_final,
+        target_probs=target_probs,
+        draft_q=draft_q,
+        draft_q_ids=draft_q_ids,
+        draft_q_slot=draft_q_slot,
+        draft_q_pos=draft_q_pos,
+        deterministic=True,
+        enable_pdl=False,
+        draft_pool_indices=slots,
+    )
+    assert at_sp.tolist() == [0]
+    assert p_sp[0].item() == 0
+
+    dense_draft = torch.full(
+        (pool, width, vocab), 2.0, dtype=torch.float32, device="cuda"
+    )
+    dense_draft[1, 0].zero_()
+    dense_draft[1, 0].scatter_(0, ids[0].long(), probs[0])
+    p_dn = torch.full((bs * width,), -1, dtype=torch.int32, device="cuda")
+    ai_dn = torch.full((bs, width), -1, dtype=torch.int32, device="cuda")
+    at_dn = torch.full((bs,), -1, dtype=torch.int32, device="cuda")
+    chain_speculative_sampling_target_only(
+        predicts=p_dn,
+        accept_index=ai_dn,
+        accept_token_num=at_dn,
+        candidates=candidates,
+        uniform_samples=coins,
+        uniform_samples_for_final_sampling=u_final,
+        target_probs=target_probs,
+        draft_probs=dense_draft,
+        threshold_single=1.0,
+        threshold_acc=1.0,
+        deterministic=True,
+        enable_pdl=False,
+        use_draft_prob=True,
+        reject_draft_prob_threshold=1.5,
+        draft_pool_indices=slots,
+    )
+    assert at_dn.tolist() == [0]
+    assert p_dn[0].item() == 0

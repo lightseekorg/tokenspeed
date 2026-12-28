@@ -35,6 +35,8 @@ same scores draw the same token whatever order their top-k returned.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.sampling.triton.common import TOP_K_DISABLED
@@ -43,7 +45,40 @@ from tokenspeed_kernel.ops.sampling.triton.rejection import (
     TOP_P_ONE_EPS,
 )
 
-__all__ = ["dflash2_sample_path", "dflash2_sample_path_canonical"]
+__all__ = [
+    "CanonicalSparseWalkWorkspace",
+    "canonical_sparse_walk_workspace",
+    "dflash2_sample_path",
+    "dflash2_sample_path_canonical",
+]
+
+
+@dataclass(frozen=True)
+class CanonicalSparseWalkWorkspace:
+    """Reusable staging buffers bridging the Triton walk, CUDA sparse softmax, and Q write-back."""
+
+    scores: torch.Tensor
+    probs: torch.Tensor
+    ids: torch.Tensor
+    temps: torch.Tensor
+    valid: torch.Tensor
+    greedy: torch.Tensor
+    lane: torch.Tensor
+
+
+def canonical_sparse_walk_workspace(
+    max_rows: int, top_k: int, device: torch.device | str
+) -> CanonicalSparseWalkWorkspace:
+    """Allocate reusable scratch for up to ``max_rows`` canonical sparse walk rows."""
+    return CanonicalSparseWalkWorkspace(
+        scores=torch.empty((max_rows, top_k), dtype=torch.float32, device=device),
+        probs=torch.empty((max_rows, top_k), dtype=torch.float32, device=device),
+        ids=torch.empty((max_rows, top_k), dtype=torch.int32, device=device),
+        temps=torch.empty((max_rows,), dtype=torch.float32, device=device),
+        valid=torch.empty((max_rows,), dtype=torch.int32, device=device),
+        greedy=torch.empty((max_rows,), dtype=torch.int32, device=device),
+        lane=torch.empty((max_rows,), dtype=torch.int32, device=device),
+    )
 
 
 @triton.jit(do_not_specialize=["start_step", "anchor_stride"])
@@ -574,20 +609,14 @@ def dflash2_sample_path_canonical(
     q_ids: torch.Tensor,
     pos: torch.Tensor,
     slot: torch.Tensor,
-    stage_scores: torch.Tensor,
-    stage_ids: torch.Tensor,
-    stage_temps: torch.Tensor,
-    stage_valid: torch.Tensor,
-    stage_greedy: torch.Tensor,
-    stage_lane: torch.Tensor,
+    workspace: CanonicalSparseWalkWorkspace,
     *,
-    stage_probs: torch.Tensor | None = None,
     draft_vocab_size: int | None = None,
     step: int | None = None,
 ) -> torch.Tensor:
     """Walk the DFlash2 lattice and record canonical FlashInfer-order sparse ``q``.
 
-    Matches the dense ``DraftProposalSampler`` + ``softmax_batch_invariant``
+    Matches the dense canonical ``DraftProposalSampler`` + ``softmax_batch_invariant``
     proposal path bit-for-bit without materializing ``[bs, vocab_size]`` rows:
     sampled rows draw via the same Philox Gumbel-max stream (ignoring ``top_p``
     so the target verifier owns filtering), greedy rows take the lowest global
@@ -618,16 +647,21 @@ def dflash2_sample_path_canonical(
     if batch_size == 0 or num_steps == 0:
         return tokens
     total_rows = batch_size * num_steps
+    stage_scores = workspace.scores
+    stage_probs = workspace.probs
+    stage_ids = workspace.ids
+    stage_temps = workspace.temps
+    stage_valid = workspace.valid
+    stage_greedy = workspace.greedy
+    stage_lane = workspace.lane
     if stage_scores.shape[0] < total_rows or stage_scores.shape[1] != top_k:
         raise ValueError(
-            f"stage_scores shape {tuple(stage_scores.shape)} too small for "
+            f"workspace.scores shape {tuple(stage_scores.shape)} too small for "
             f"{(total_rows, top_k)}"
         )
-    if stage_probs is not None and (
-        stage_probs.shape[0] < total_rows or stage_probs.shape[1] != top_k
-    ):
+    if stage_probs.shape[0] < total_rows or stage_probs.shape[1] != top_k:
         raise ValueError(
-            f"stage_probs shape {tuple(stage_probs.shape)} too small for "
+            f"workspace.probs shape {tuple(stage_probs.shape)} too small for "
             f"{(total_rows, top_k)}"
         )
     if tokens.stride(1) != 1:
@@ -642,6 +676,7 @@ def dflash2_sample_path_canonical(
             req_pool_indices,
             table_rows,
             stage_scores,
+            stage_probs,
             stage_ids,
             stage_temps,
             stage_valid,
@@ -693,7 +728,7 @@ def dflash2_sample_path_canonical(
             stage_scores[:total_rows],
             vocab_size=vocab_size,
             temperature=stage_temps[:total_rows],
-            out=None if stage_probs is None else stage_probs[:total_rows],
+            out=stage_probs[:total_rows],
         )
         _dflash2_canonical_write_q_kernel[(total_rows,)](
             probs,

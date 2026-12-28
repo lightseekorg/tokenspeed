@@ -89,6 +89,8 @@ from tokenspeed_kernel.ops.sampling.triton.rejection import (
     verify_rows_no_filter_scratch_shape,
 )
 from tokenspeed_kernel.ops.sampling.triton.spec_path import (
+    CanonicalSparseWalkWorkspace,
+    canonical_sparse_walk_workspace,
     dflash2_sample_path,
     dflash2_sample_path_canonical,
 )
@@ -126,8 +128,10 @@ __all__ = [
     "gumbel_sample_top_k_top_p_from_pools",
     "gumbel_sample_top_k_top_p_qrita_from_pools",
     "TOP_K_DISABLED",
+    "CanonicalSparseWalkWorkspace",
     "DRAFT_SAMPLE_OFFSET_SALT",
     "block_verify_coins_from_pools",
+    "canonical_sparse_walk_workspace",
     "dflash2_sample_path",
     "dflash2_sample_path_canonical",
     "domino_context_attention",

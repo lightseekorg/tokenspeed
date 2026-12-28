@@ -760,6 +760,9 @@ def _dflash2(states: RuntimeStates) -> DFlash2:
     constructor leaves them (no draft model here)."""
     drafter = DFlash2.__new__(DFlash2)
     drafter.runtime_states = states
+    drafter.device = states.device
+    drafter.draft_vocab_size = states.vocab_size
+    drafter.input_buffers = InputBuffers(MAX_BS, MAX_BS * N, POOL, states.device)
     drafter.draft_sampler = None
     drafter.spec_num_tokens = N
     drafter.selector_top_k = K
@@ -770,6 +773,9 @@ def _dflash2(states: RuntimeStates) -> DFlash2:
         seed=torch.zeros(1, dtype=torch.int64),
     )
     drafter._draft_q = None
+    drafter._canonical_sparse_q = False
+    drafter._round_offsets = None
+    drafter._canonical_workspace = None
     return drafter
 
 

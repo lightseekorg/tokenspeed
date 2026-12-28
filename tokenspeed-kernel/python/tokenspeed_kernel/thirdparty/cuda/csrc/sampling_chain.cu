@@ -52,7 +52,7 @@ struct SparseChainInputs {
 template <uint32_t BLOCK_THREADS, uint32_t VEC_SIZE>
 __device__ __forceinline__ void sparse_subtract_tile(
     const SparseChainInputs& a, uint32_t b, uint32_t pool_idx, uint32_t r,
-    uint32_t tile, float* map, vec_t<float, VEC_SIZE>& dst) {
+    uint32_t tile, float* map, vec_t<float, VEC_SIZE>& dst, bool subtract_q = true) {
   constexpr uint32_t TILE_SIZE = BLOCK_THREADS * VEC_SIZE;
   const uint32_t tx = threadIdx.x;
   const uint32_t start = tile * TILE_SIZE;
@@ -64,27 +64,38 @@ __device__ __forceinline__ void sparse_subtract_tile(
              col);
   }
 
+  if (!subtract_q || r >= a.num_draft_tokens - 1) {
+#pragma unroll
+    for (uint32_t j = 0; j < VEC_SIZE; ++j) {
+      dst[j] = max(dst[j], 0.0f);
+    }
+    return;
+  }
+
+  int32_t q_slot = a.draft_q_slot[static_cast<uint64_t>(pool_idx) * a.draft_q_nodes + r + 1];
+  if (q_slot < 0 || static_cast<uint32_t>(q_slot) >= a.num_slots) {
+#pragma unroll
+    for (uint32_t j = 0; j < VEC_SIZE; ++j) {
+      dst[j] = max(dst[j], 0.0f);
+    }
+    return;
+  }
+
   vec_t<float, VEC_SIZE> zero_vec;
   zero_vec.fill(0.0f);
   zero_vec.store(map + tx * VEC_SIZE);
   __syncthreads();
 
-  if (r < a.num_draft_tokens - 1) {
-    int32_t q_slot = a.draft_q_slot[static_cast<uint64_t>(pool_idx) * a.draft_q_nodes + r + 1];
-    if (q_slot >= 0 && static_cast<uint32_t>(q_slot) < a.num_slots) {
-      const uint64_t q_base =
-          (static_cast<uint64_t>(pool_idx) * a.num_slots + static_cast<uint32_t>(q_slot)) *
-          a.top_k;
-      for (uint32_t c = tx; c < a.top_k; c += BLOCK_THREADS) {
-        float v = a.draft_q[q_base + c];
-        if (v > 0.0f) {
-          int32_t id = a.draft_q_ids[q_base + c];
-          if (id >= 0 && static_cast<uint32_t>(id) < a.vocab_size) {
-            uint32_t within = static_cast<uint32_t>(id) - start;
-            if (within < TILE_SIZE) {
-              map[within] = v;
-            }
-          }
+  const uint64_t q_base =
+      (static_cast<uint64_t>(pool_idx) * a.num_slots + static_cast<uint32_t>(q_slot)) * a.top_k;
+  for (uint32_t c = tx; c < a.top_k; c += BLOCK_THREADS) {
+    float v = a.draft_q[q_base + c];
+    if (v > 0.0f) {
+      int32_t id = a.draft_q_ids[q_base + c];
+      if (id >= 0 && static_cast<uint32_t>(id) < a.vocab_size) {
+        uint32_t within = static_cast<uint32_t>(id) - start;
+        if (within < TILE_SIZE) {
+          map[within] = v;
         }
       }
     }
@@ -101,9 +112,9 @@ __device__ __forceinline__ void sparse_subtract_tile(
   }
 }
 
+template <typename Inputs>
 __device__ __forceinline__ float lookup_sparse_q(
-    const SparseChainInputs& a, uint32_t pool_idx, uint32_t step, int32_t q_slot,
-    int32_t draft_id) {
+    const Inputs& a, uint32_t pool_idx, uint32_t step, int32_t q_slot, int32_t draft_id) {
   const uint64_t q_base =
       (static_cast<uint64_t>(pool_idx) * a.num_slots + static_cast<uint32_t>(q_slot)) * a.top_k;
   int32_t hint = a.draft_q_pos[static_cast<uint64_t>(pool_idx) * a.draft_q_nodes + step + 1];
@@ -237,24 +248,71 @@ __global__ void SparseChainVerifyDrawKernel(SparseChainInputs a) {
   size_t cdf_off = round_up(map_off + TILE_SIZE * sizeof(float), static_cast<size_t>(16));
   auto* cdf = reinterpret_cast<float*>(smem + cdf_off);
   __shared__ float u;
+  __shared__ int fallback_target;
+  __shared__ int32_t sh_last_pos_tile;
 
   for (uint32_t i = tx; i < a.num_tiles; i += BLOCK_THREADS) {
     cdf[i] = a.partial[static_cast<uint64_t>(b) * a.num_tiles + i];
   }
   __syncthreads();
 
+  const uint32_t r = static_cast<uint32_t>(a.accept_token_num[b]);
   if (tx == 0) {
     float x = 0.0f;
+    int32_t last_pos_tile = -1;
     for (uint32_t i = 0; i < a.num_tiles; ++i) {
-      x = __fadd_rn(x, cdf[i]);
+      float m_i = cdf[i];
+      if (m_i > 0.0f) {
+        last_pos_tile = static_cast<int32_t>(i);
+      }
+      x = __fadd_rn(x, m_i);
       cdf[i] = x;
     }
+    fallback_target = (!(x > 0.0f) || !isfinite(x)) ? 1 : 0;
+    sh_last_pos_tile = last_pos_tile;
     u = __fmul_rn(x, a.uniform_samples_for_final_sampling[b]);
-    work->sampled_id = static_cast<int32_t>(a.vocab_size - 1);
+    work->sampled_id = static_cast<int32_t>(a.vocab_size);
+    work->last_valid_id = -1;
   }
   __syncthreads();
 
-  const uint32_t r = static_cast<uint32_t>(a.accept_token_num[b]);
+  if (fallback_target && r < a.num_draft_tokens - 1) {
+    // Degenerate zero-residual rejection caused by FP32 rounding (e.g. q > 1
+    // slightly above a one-hot target): rebuild CDF from the full target row.
+    for (uint32_t tile = 0; tile < a.num_tiles; ++tile) {
+      vec_t<float, VEC_SIZE> v;
+      sparse_subtract_tile<BLOCK_THREADS, VEC_SIZE>(
+          a, b, pool_idx, r, tile, map, v, /*subtract_q=*/false);
+      float src[VEC_SIZE];
+#pragma unroll
+      for (uint32_t j = 0; j < VEC_SIZE; ++j) {
+        src[j] = v[j];
+      }
+      float mass =
+          sampling::BlockReduce<float, BLOCK_THREADS, sampling::REDUCE_ALGO>(work->block_prim.reduce)
+              .template Sum<VEC_SIZE>(src);
+      if (tx == 0) {
+        cdf[tile] = mass;
+      }
+      __syncthreads();
+    }
+    if (tx == 0) {
+      float x = 0.0f;
+      int32_t last_pos_tile = -1;
+      for (uint32_t i = 0; i < a.num_tiles; ++i) {
+        float m_i = cdf[i];
+        if (m_i > 0.0f) {
+          last_pos_tile = static_cast<int32_t>(i);
+        }
+        x = __fadd_rn(x, m_i);
+        cdf[i] = x;
+      }
+      sh_last_pos_tile = last_pos_tile;
+      u = __fmul_rn(x, a.uniform_samples_for_final_sampling[b]);
+    }
+    __syncthreads();
+  }
+
   uint32_t lo = 0;
   uint32_t hi = a.num_tiles;
   while (lo < hi) {
@@ -265,18 +323,27 @@ __global__ void SparseChainVerifyDrawKernel(SparseChainInputs a) {
       lo = mid + 1;
     }
   }
+  if (lo == a.num_tiles && sh_last_pos_tile >= 0) {
+    lo = static_cast<uint32_t>(sh_last_pos_tile);
+  }
   if (lo < a.num_tiles) {
     float prefix = lo > 0 ? cdf[lo - 1] : 0.0f;
     vec_t<float, VEC_SIZE> v;
-    sparse_subtract_tile<BLOCK_THREADS, VEC_SIZE>(a, b, pool_idx, r, lo, map, v);
+    sparse_subtract_tile<BLOCK_THREADS, VEC_SIZE>(
+        a, b, pool_idx, r, lo, map, v, /*subtract_q=*/!fallback_target);
     sampling::DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, sampling::SCAN_ALGO,
-                                     sampling::REDUCE_ALGO, DETERMINISTIC, false>(
+                                     sampling::REDUCE_ALGO, DETERMINISTIC, true>(
         lo, a.vocab_size, PositiveProb{}, u, v, prefix, work);
   }
   __syncthreads();
 
   if (tx == 0) {
-    a.predicts[static_cast<uint64_t>(b) * a.num_draft_tokens + r] = work->sampled_id;
+    int32_t sampled = work->sampled_id;
+    if (sampled == static_cast<int32_t>(a.vocab_size)) {
+      sampled = (work->last_valid_id >= 0) ? work->last_valid_id
+                                           : static_cast<int32_t>(a.vocab_size - 1);
+    }
+    a.predicts[static_cast<uint64_t>(b) * a.num_draft_tokens + r] = sampled;
   }
 }
 
@@ -356,24 +423,6 @@ struct SparseBlockInputs {
   uint32_t row_stride;
   bool strict_sums;
 };
-
-__device__ __forceinline__ float lookup_sparse_q_block(
-    const SparseBlockInputs& a, uint32_t pool_idx, uint32_t step, int32_t q_slot,
-    int32_t draft_id) {
-  const uint64_t q_base =
-      (static_cast<uint64_t>(pool_idx) * a.num_slots + static_cast<uint32_t>(q_slot)) * a.top_k;
-  int32_t hint = a.draft_q_pos[static_cast<uint64_t>(pool_idx) * a.draft_q_nodes + step + 1];
-  if (hint >= 0 && static_cast<uint32_t>(hint) < a.top_k &&
-      a.draft_q_ids[q_base + hint] == draft_id) {
-    return a.draft_q[q_base + hint];
-  }
-  for (uint32_t c = 0; c < a.top_k; ++c) {
-    if (a.draft_q_ids[q_base + c] == draft_id) {
-      return a.draft_q[q_base + c];
-    }
-  }
-  return 0.0f;
-}
 
 template <uint32_t BLOCK_THREADS, uint32_t VEC_SIZE>
 __device__ __forceinline__ void sparse_block_subtract_tile(
@@ -497,7 +546,7 @@ __global__ void SparseBlockVerifyDecideKernel(SparseBlockInputs a) {
           a.draft_q_slot[static_cast<uint64_t>(pool_idx) * a.draft_q_nodes + 1 + lane];
       if (q_slot >= 0 && static_cast<uint32_t>(q_slot) < a.num_slots && draft_id >= 0 &&
           static_cast<uint32_t>(draft_id) < a.vocab_size) {
-        q = lookup_sparse_q_block(a, pool_idx, lane, q_slot, draft_id);
+        q = lookup_sparse_q(a, pool_idx, lane, q_slot, draft_id);
         p = a.target_probs[(row_base + lane) * a.vocab_size + static_cast<uint32_t>(draft_id)];
         live = (q > 0.0f) && isfinite(q) && (p >= 0.0f) && isfinite(p);
       }
@@ -1058,7 +1107,20 @@ void chain_speculative_sampling_target_only(
       << "ChainSpeculativeSamplingTargetOnly failed with error code " << cudaGetErrorString(status);
 }
 
-void chain_speculative_sampling_sparse_q(
+namespace {
+
+struct ValidatedSparseMeta {
+  uint32_t batch_size;
+  uint32_t num_draft_tokens;
+  uint32_t vocab_size;
+  uint32_t pool_rows;
+  uint32_t num_slots;
+  uint32_t top_k;
+  uint32_t draft_q_nodes;
+  const int32_t* draft_pool_indices_ptr;
+};
+
+ValidatedSparseMeta ValidateSparseVerifyTensors(
     TensorView predicts,
     TensorView accept_index,
     TensorView accept_token_num,
@@ -1072,8 +1134,7 @@ void chain_speculative_sampling_sparse_q(
     TensorView draft_q_pos,
     Optional<TensorView> draft_pool_indices,
     TensorView scratch,
-    bool deterministic,
-    bool enable_pdl) {
+    uint32_t max_draft_tokens) {
   CHECK_INPUT(predicts);
   CHECK_INPUT(accept_index);
   CHECK_INPUT(accept_token_num);
@@ -1134,6 +1195,9 @@ void chain_speculative_sampling_sparse_q(
   const uint32_t draft_q_nodes = static_cast<uint32_t>(draft_q_slot.size(1));
 
   TVM_FFI_ICHECK_GE(num_draft_tokens, 1u);
+  if (max_draft_tokens > 0u) {
+    TVM_FFI_ICHECK_LE(num_draft_tokens, max_draft_tokens);
+  }
   TVM_FFI_ICHECK_GE(vocab_size, 1u);
   TVM_FFI_ICHECK_GE(top_k, 1u);
   TVM_FFI_ICHECK_EQ(predicts.size(0), static_cast<int64_t>(batch_size) * num_draft_tokens);
@@ -1164,15 +1228,42 @@ void chain_speculative_sampling_sparse_q(
   } else {
     TVM_FFI_ICHECK_GE(pool_rows, batch_size);
   }
+  return ValidatedSparseMeta{
+      batch_size, num_draft_tokens, vocab_size, pool_rows,
+      num_slots,  top_k,            draft_q_nodes, draft_pool_indices_ptr,
+  };
+}
 
-  if (batch_size == 0) {
+}  // namespace
+
+void chain_speculative_sampling_sparse_q(
+    TensorView predicts,
+    TensorView accept_index,
+    TensorView accept_token_num,
+    TensorView candidates,
+    TensorView uniform_samples,
+    TensorView uniform_samples_for_final_sampling,
+    TensorView target_probs,
+    TensorView draft_q,
+    TensorView draft_q_ids,
+    TensorView draft_q_slot,
+    TensorView draft_q_pos,
+    Optional<TensorView> draft_pool_indices,
+    TensorView scratch,
+    bool deterministic,
+    bool enable_pdl) {
+  const auto meta = ValidateSparseVerifyTensors(
+      predicts, accept_index, accept_token_num, candidates, uniform_samples,
+      uniform_samples_for_final_sampling, target_probs, draft_q, draft_q_ids, draft_q_slot,
+      draft_q_pos, draft_pool_indices, scratch, /*max_draft_tokens=*/0u);
+  if (meta.batch_size == 0) {
     return;
   }
 
   constexpr uint32_t BLOCK_THREADS = 1024;
-  const uint32_t vec_size = std::gcd(16u / static_cast<uint32_t>(sizeof(float)), vocab_size);
-  const uint32_t num_tiles = ceil_div(vocab_size, BLOCK_THREADS * vec_size);
-  TVM_FFI_ICHECK_EQ(scratch.size(0), batch_size);
+  const uint32_t vec_size = std::gcd(16u / static_cast<uint32_t>(sizeof(float)), meta.vocab_size);
+  const uint32_t num_tiles = ceil_div(meta.vocab_size, BLOCK_THREADS * vec_size);
+  TVM_FFI_ICHECK_EQ(scratch.size(0), meta.batch_size);
   TVM_FFI_ICHECK_GE(scratch.size(1), static_cast<int64_t>(num_tiles));
 
   SparseChainInputs inputs{
@@ -1187,14 +1278,14 @@ void chain_speculative_sampling_sparse_q(
       static_cast<const int32_t*>(draft_q_ids.data_ptr()),
       static_cast<const int32_t*>(draft_q_slot.data_ptr()),
       static_cast<const int32_t*>(draft_q_pos.data_ptr()),
-      draft_pool_indices_ptr,
+      meta.draft_pool_indices_ptr,
       static_cast<float*>(scratch.data_ptr()),
-      batch_size,
-      num_draft_tokens,
-      draft_q_nodes,
-      num_slots,
-      top_k,
-      vocab_size,
+      meta.batch_size,
+      meta.num_draft_tokens,
+      meta.draft_q_nodes,
+      meta.num_slots,
+      meta.top_k,
+      meta.vocab_size,
       num_tiles,
   };
 
@@ -1232,108 +1323,20 @@ void block_speculative_sampling_sparse_q(
     bool deterministic,
     bool strict_sums,
     bool enable_pdl) {
-  CHECK_INPUT(predicts);
-  CHECK_INPUT(accept_index);
-  CHECK_INPUT(accept_token_num);
-  CHECK_INPUT(candidates);
-  CHECK_INPUT(uniform_samples);
-  CHECK_INPUT(uniform_samples_for_final_sampling);
-  CHECK_INPUT(target_probs);
-  CHECK_INPUT(draft_q);
-  CHECK_INPUT(draft_q_ids);
-  CHECK_INPUT(draft_q_slot);
-  CHECK_INPUT(draft_q_pos);
-  CHECK_INPUT(scratch);
-
-  CHECK_DIM(1, predicts);
-  CHECK_DIM(2, accept_index);
-  CHECK_DIM(1, accept_token_num);
-  CHECK_DIM(2, candidates);
-  CHECK_DIM(2, uniform_samples);
-  CHECK_DIM(1, uniform_samples_for_final_sampling);
-  CHECK_DIM(3, target_probs);
-  CHECK_DIM(3, draft_q);
-  CHECK_DIM(3, draft_q_ids);
-  CHECK_DIM(2, draft_q_slot);
-  CHECK_DIM(2, draft_q_pos);
-  CHECK_DIM(2, scratch);
-
-  CHECK_DEVICE(predicts, target_probs);
-  CHECK_DEVICE(accept_index, target_probs);
-  CHECK_DEVICE(accept_token_num, target_probs);
-  CHECK_DEVICE(candidates, target_probs);
-  CHECK_DEVICE(uniform_samples, target_probs);
-  CHECK_DEVICE(uniform_samples_for_final_sampling, target_probs);
-  CHECK_DEVICE(draft_q, target_probs);
-  CHECK_DEVICE(draft_q_ids, target_probs);
-  CHECK_DEVICE(draft_q_slot, target_probs);
-  CHECK_DEVICE(draft_q_pos, target_probs);
-  CHECK_DEVICE(scratch, target_probs);
-
-  TVM_FFI_ICHECK_EQ(predicts.dtype(), dl_int32);
-  TVM_FFI_ICHECK_EQ(accept_index.dtype(), dl_int32);
-  TVM_FFI_ICHECK_EQ(accept_token_num.dtype(), dl_int32);
-  TVM_FFI_ICHECK_EQ(candidates.dtype(), dl_int32);
-  TVM_FFI_ICHECK_EQ(uniform_samples.dtype(), dl_float32);
-  TVM_FFI_ICHECK_EQ(uniform_samples_for_final_sampling.dtype(), dl_float32);
-  TVM_FFI_ICHECK_EQ(target_probs.dtype(), dl_float32);
-  TVM_FFI_ICHECK_EQ(draft_q.dtype(), dl_float32);
-  TVM_FFI_ICHECK_EQ(draft_q_ids.dtype(), dl_int32);
-  TVM_FFI_ICHECK_EQ(draft_q_slot.dtype(), dl_int32);
-  TVM_FFI_ICHECK_EQ(draft_q_pos.dtype(), dl_int32);
-  TVM_FFI_ICHECK_EQ(scratch.dtype(), dl_float32);
-
-  const uint32_t batch_size = static_cast<uint32_t>(candidates.size(0));
-  const uint32_t num_draft_tokens = static_cast<uint32_t>(candidates.size(1));
-  const uint32_t vocab_size = static_cast<uint32_t>(target_probs.size(2));
-  const uint32_t pool_rows = static_cast<uint32_t>(draft_q.size(0));
-  const uint32_t num_slots = static_cast<uint32_t>(draft_q.size(1));
-  const uint32_t top_k = static_cast<uint32_t>(draft_q.size(2));
-  const uint32_t draft_q_nodes = static_cast<uint32_t>(draft_q_slot.size(1));
-
-  TVM_FFI_ICHECK_GE(num_draft_tokens, 1u);
-  TVM_FFI_ICHECK_LE(num_draft_tokens, 32u);
-  TVM_FFI_ICHECK_GE(vocab_size, 1u);
-  TVM_FFI_ICHECK_GE(top_k, 1u);
-  TVM_FFI_ICHECK_EQ(predicts.size(0), static_cast<int64_t>(batch_size) * num_draft_tokens);
-  TVM_FFI_ICHECK_EQ(accept_index.size(0), batch_size);
-  TVM_FFI_ICHECK_EQ(accept_index.size(1), num_draft_tokens);
-  TVM_FFI_ICHECK_EQ(accept_token_num.size(0), batch_size);
-  TVM_FFI_ICHECK_EQ(uniform_samples.size(0), batch_size);
-  TVM_FFI_ICHECK_EQ(uniform_samples.size(1), num_draft_tokens);
-  TVM_FFI_ICHECK_EQ(uniform_samples_for_final_sampling.size(0), batch_size);
-  TVM_FFI_ICHECK_EQ(target_probs.size(0), batch_size);
-  TVM_FFI_ICHECK_EQ(target_probs.size(1), num_draft_tokens);
-  TVM_FFI_ICHECK_EQ(draft_q_ids.size(0), pool_rows);
-  TVM_FFI_ICHECK_EQ(draft_q_ids.size(1), num_slots);
-  TVM_FFI_ICHECK_EQ(draft_q_ids.size(2), top_k);
-  TVM_FFI_ICHECK_EQ(draft_q_slot.size(0), pool_rows);
-  TVM_FFI_ICHECK_GE(draft_q_nodes, num_draft_tokens);
-  TVM_FFI_ICHECK_EQ(draft_q_pos.size(0), pool_rows);
-  TVM_FFI_ICHECK_EQ(draft_q_pos.size(1), draft_q_nodes);
-
-  const int32_t* draft_pool_indices_ptr = nullptr;
-  if (draft_pool_indices.has_value()) {
-    CHECK_INPUT(draft_pool_indices.value());
-    CHECK_DIM(1, draft_pool_indices.value());
-    CHECK_DEVICE(draft_pool_indices.value(), target_probs);
-    TVM_FFI_ICHECK_EQ(draft_pool_indices.value().dtype(), dl_int32);
-    TVM_FFI_ICHECK_EQ(draft_pool_indices.value().size(0), batch_size);
-    draft_pool_indices_ptr = static_cast<const int32_t*>(draft_pool_indices.value().data_ptr());
-  } else {
-    TVM_FFI_ICHECK_GE(pool_rows, batch_size);
-  }
-
-  if (batch_size == 0) {
+  const auto meta = ValidateSparseVerifyTensors(
+      predicts, accept_index, accept_token_num, candidates, uniform_samples,
+      uniform_samples_for_final_sampling, target_probs, draft_q, draft_q_ids, draft_q_slot,
+      draft_q_pos, draft_pool_indices, scratch, /*max_draft_tokens=*/32u);
+  if (meta.batch_size == 0) {
     return;
   }
 
   constexpr uint32_t BLOCK_THREADS = 1024;
-  const uint32_t vec_size = std::gcd(16u / static_cast<uint32_t>(sizeof(float)), vocab_size);
-  const uint32_t num_tiles = ceil_div(vocab_size, BLOCK_THREADS * vec_size);
-  const uint32_t header_size = round_up(num_draft_tokens + 3u, 4u);
-  const uint32_t row_stride = header_size + num_draft_tokens * num_tiles;
-  TVM_FFI_ICHECK_EQ(scratch.size(0), batch_size);
+  const uint32_t vec_size = std::gcd(16u / static_cast<uint32_t>(sizeof(float)), meta.vocab_size);
+  const uint32_t num_tiles = ceil_div(meta.vocab_size, BLOCK_THREADS * vec_size);
+  const uint32_t header_size = round_up(meta.num_draft_tokens + 3u, 4u);
+  const uint32_t row_stride = header_size + meta.num_draft_tokens * num_tiles;
+  TVM_FFI_ICHECK_EQ(scratch.size(0), meta.batch_size);
   TVM_FFI_ICHECK_GE(scratch.size(1), static_cast<int64_t>(row_stride));
 
   SparseBlockInputs inputs{
@@ -1348,14 +1351,14 @@ void block_speculative_sampling_sparse_q(
       static_cast<const int32_t*>(draft_q_ids.data_ptr()),
       static_cast<const int32_t*>(draft_q_slot.data_ptr()),
       static_cast<const int32_t*>(draft_q_pos.data_ptr()),
-      draft_pool_indices_ptr,
+      meta.draft_pool_indices_ptr,
       static_cast<float*>(scratch.data_ptr()),
-      batch_size,
-      num_draft_tokens,
-      draft_q_nodes,
-      num_slots,
-      top_k,
-      vocab_size,
+      meta.batch_size,
+      meta.num_draft_tokens,
+      meta.draft_q_nodes,
+      meta.num_slots,
+      meta.top_k,
+      meta.vocab_size,
       num_tiles,
       header_size,
       row_stride,

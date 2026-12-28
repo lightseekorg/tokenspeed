@@ -2607,9 +2607,11 @@ class ModelExecutor:
         Trees keep their draft q per tree instead (bind_tree), and DFlash2
         records a sparse q over its selector's candidates
         (RuntimeStates.future_draft_q, allocated by its bind_sampling_backend)
-        when paired with a sparse verifier (token-wise triton, or standard CUDA
-        flashinfer / flashinfer_full). With dense-only verifiers (sonic,
-        non-NVIDIA flashinfer) or block verification,
+        when paired with a sparse verifier (token-wise triton, token-wise CUDA
+        flashinfer_full, or CUDA flashinfer under standard or <= 32-token block
+        verification). With dense-only verifiers (sonic, non-NVIDIA flashinfer /
+        flashinfer_full, triton block verification, or CUDA flashinfer block
+        verification wider than 32 tokens),
         DFlash2 allocates whole-vocabulary dense rows like base DFLASH. The
         step drafters, DSpark and base DFLASH sample from full-vocab logits
         and need the dense rows: whole-vocabulary rows, or this rank's columns

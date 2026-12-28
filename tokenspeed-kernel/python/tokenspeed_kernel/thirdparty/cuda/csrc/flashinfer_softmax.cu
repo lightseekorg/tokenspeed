@@ -511,7 +511,19 @@ __global__ void SparseOnlineSoftmaxFusedKernel(const int32_t* ids, const float* 
       float threadlocal_sum = 0.0f;
 #pragma unroll
       for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-        threadlocal_sum += __expf(scaled[j] - block_max);
+        // Match OnlineSoftmaxFusedKernel's #pragma unroll 2 codegen under
+        // -use_fast_math: for VEC_SIZE == 1, paired tiles contract
+        // (in_vec * inv_temp - block_max) into FFMA while an odd trailing tile
+        // (including single-tile rows like V=1023) keeps separate FMUL + FSUB.
+        float diff;
+        if constexpr (VEC_SIZE == 1) {
+          diff = (i < (num_tiles & ~1u))
+                     ? __fmaf_rn(in_vec[j], inv_temp, -block_max)
+                     : __fsub_rn(__fmul_rn(in_vec[j], inv_temp), block_max);
+        } else {
+          diff = __fsub_rn(__fmul_rn(in_vec[j], inv_temp), block_max);
+        }
+        threadlocal_sum += __expf(diff);
       }
       float new_max = max(running_max, block_max);
       threadlocal_running_denominator =

@@ -182,7 +182,7 @@ def test_softmax_skips_greedy_rows(
     assert (actual[~computed] == 7.0).all()
 
 
-@pytest.mark.parametrize("vocab", [128, 4097, 16384, 24576, 40001, 163840])
+@pytest.mark.parametrize("vocab", [128, 1023, 1025, 4097, 16384, 24576, 40001, 163840])
 @pytest.mark.parametrize("enable_pdl", [False, True])
 def test_sparse_softmax_batch_invariant_matches_dense(
     vocab: int, enable_pdl: bool, device: str
@@ -202,6 +202,26 @@ def test_sparse_softmax_batch_invariant_matches_dense(
     scores[1] = scores[1] * 100.0 - 1e4
     temperature = torch.linspace(0.5, 1.5, rows, device=device)
     dense = torch.full((rows, vocab), float("-inf"), device=device, dtype=torch.float32)
+    dense.scatter_(1, ids.long(), scores)
+    expected = softmax_batch_invariant(
+        dense, temperature=temperature, enable_pdl=enable_pdl
+    ).gather(1, ids.long())
+    actual = sparse_softmax_batch_invariant(
+        ids, scores, vocab_size=vocab, temperature=temperature, enable_pdl=enable_pdl
+    )
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
+@pytest.mark.parametrize("vocab", [1023, 1025])
+@pytest.mark.parametrize("enable_pdl", [False, True])
+def test_sparse_softmax_single_tile_scalar_rounding(
+    vocab: int, enable_pdl: bool, device: str
+) -> None:
+    """Single-tile and multi-tile scalar widths match dense softmax_batch_invariant."""
+    ids = torch.tensor([[0, 1, 2]], dtype=torch.int32, device=device)
+    scores = torch.tensor([[3.0, 2.0, 1.0]], dtype=torch.float32, device=device)
+    temperature = torch.tensor([0.65], dtype=torch.float32, device=device)
+    dense = torch.full((1, vocab), float("-inf"), device=device, dtype=torch.float32)
     dense.scatter_(1, ids.long(), scores)
     expected = softmax_batch_invariant(
         dense, temperature=temperature, enable_pdl=enable_pdl

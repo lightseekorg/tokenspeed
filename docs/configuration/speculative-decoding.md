@@ -318,17 +318,22 @@ verifier computes clipped prefix likelihood ratios and positive residuals
 directly from `RuntimeStates.future_draft_q`.
 
 - On `flashinfer` / `flashinfer_full` (NVIDIA), the canonical sparse walk and
-  two-stage tiled sparse chain verifier preserve the exact dense FlashInfer
-  softmax, Philox Gumbel-max, and residual-sampling reduction order (including
-  under `--numerics rl-bitwise`). On CUDA `flashinfer` block verification, the
-  tiled sparse block verifier brackets non-trivial prefix thresholds in FP64
-  with exact FP32 tiled CUB fallback (4096-token tiles when `vocab_size` is
-  divisible by 4) and sequential tile-mass accumulation, which differs in
-  reduction order from the dense Triton 1024-token chunk block verifier near
-  floating-point CDF boundaries. Requests with top-p only (top-k disabled,
-  `top_p < 1`) also sample proposals on this path, greedy requests record a
-  one-hot `q` with canonical lowest-id tie breaking, and fresh admissions or PD
-  landings (`slot = -1`) reject and draw from the full target distribution.
+  two-stage tiled sparse chain verifier match the dense canonical path
+  (`softmax_batch_invariant`, Philox Gumbel-max, and FlashInfer chain residual
+  sampling) bit-for-bit, preserving bitwise parity under `--numerics
+  rl-bitwise` and other bitwise envelopes. Under `--numerics auto`, the
+  previous dense `DraftProposalSampler` used `probability_order="tiled"`, so
+  switching to `softmax_batch_invariant` can change fixed-seed `auto` runs near
+  acceptance thresholds while keeping the exact target distribution. On CUDA
+  `flashinfer` block verification, the tiled sparse block verifier brackets
+  non-trivial prefix thresholds in FP64 with exact FP32 tiled CUB fallback
+  (4096-token tiles when `vocab_size` is divisible by 4) and sequential
+  tile-mass accumulation, which differs in reduction order from the dense
+  Triton 1024-token chunk block verifier near floating-point CDF boundaries.
+  Requests with top-p only (top-k disabled, `top_p < 1`) also sample proposals
+  on this path, greedy requests record a one-hot `q` with canonical lowest-id
+  tie breaking, and fresh admissions or PD landings (`slot = -1`) reject and
+  draw from the full target distribution.
 - On `triton`, greedy requests keep the best edge without recording a proposal,
   as do top-p-only requests (see Routes below) and non-finite rows.
 

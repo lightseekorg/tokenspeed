@@ -2303,11 +2303,38 @@ __global__ void ChainSpeculativeSamplingKernelTargetOnlyFastPath(
   }
   if (tx == 0) {
     temp_storage.block_aggregate.value = sum_relu_q_minus_p;
+    temp_storage.sampled_id = d;
+    temp_storage.last_valid_id = -1;
   }
-  // init the first rejected token to (d - 1)
-  temp_storage.sampled_id = d - 1;
   __syncthreads();
   sum_relu_q_minus_p = temp_storage.block_aggregate.value;
+
+  const bool fallback_target =
+      USE_DRAFT_PROB && use_draft_probs &&
+      (!(sum_relu_q_minus_p > DType(0)) || !isfinite(sum_relu_q_minus_p));
+  if (fallback_target) {
+    sum_relu_q_minus_p = DType(0);
+    for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
+      q_vec.fill(DType(0));
+      if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
+        q_vec.load(target_probs + cur_prob_offset + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
+      }
+#pragma unroll
+      for (uint32_t j = 0; j < VEC_SIZE; ++j) {
+        relu_q_minus_p[j] = max(q_vec[j], DType(0));
+      }
+      sum_relu_q_minus_p +=
+          BlockReduce<DType, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage.block_prim.reduce)
+              .Sum<VEC_SIZE>(relu_q_minus_p);
+      __syncthreads();
+    }
+    if (tx == 0) {
+      temp_storage.block_aggregate.value = sum_relu_q_minus_p;
+    }
+    __syncthreads();
+    sum_relu_q_minus_p = temp_storage.block_aggregate.value;
+  }
+  const bool subtract_draft_probs = use_draft_probs && !fallback_target;
   DType u = coin * sum_relu_q_minus_p;
 
   DType aggregate_relu_q_minus_p(0);
@@ -2316,7 +2343,7 @@ __global__ void ChainSpeculativeSamplingKernelTargetOnlyFastPath(
     p_vec.fill(DType(0));
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
       q_vec.load(target_probs + cur_prob_offset + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
-      if (use_draft_probs) {
+      if (subtract_draft_probs) {
         // there is no draft_probs for the bonus token
         p_vec.load(draft_probs + draft_base + (cur_prob_offset - target_base) + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
       }
@@ -2345,7 +2372,7 @@ __global__ void ChainSpeculativeSamplingKernelTargetOnlyFastPath(
     }
 
     DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM,
-                           DETERMINISTIC, false>(
+                           DETERMINISTIC, true>(
         i, d, [&](DType x) { return x > 0; }, u, relu_q_minus_p_vec, aggregate_relu_q_minus_p, &temp_storage);
     if (aggregate_relu_q_minus_p > u) {
       break;
@@ -2353,8 +2380,16 @@ __global__ void ChainSpeculativeSamplingKernelTargetOnlyFastPath(
   }
   __syncthreads();
 
-  // set the first rejected token
-  predicts[uint64_t(bx) * num_draft_tokens + pos] = temp_storage.sampled_id;
+  // set the first rejected token; fall back to last_valid_id if FP32 scan
+  // rounding leaves no entry strictly above u.
+  if (tx == 0) {
+    int sampled_id = temp_storage.sampled_id;
+    if (sampled_id == static_cast<int>(d)) {
+      sampled_id = (temp_storage.last_valid_id >= 0) ? temp_storage.last_valid_id
+                                                     : static_cast<int>(d - 1);
+    }
+    predicts[uint64_t(bx) * num_draft_tokens + pos] = sampled_id;
+  }
 
   if constexpr (!USE_DRAFT_PROB) {
     // Preserve the observable line-2181 effect for callers that provide a real
