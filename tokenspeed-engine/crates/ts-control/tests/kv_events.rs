@@ -365,7 +365,7 @@ fn replay_endpoint_with_zero_buffer_steps_replies_with_end_marker_only() {
 }
 
 #[test]
-fn stalled_live_subscriber_does_not_stall_pub_and_allows_immediate_rebind() {
+fn stalled_live_subscriber_drop_cancels_pub_send_and_allows_immediate_rebind() {
     let port = free_port();
     let config = KvEventsConfig {
         endpoint: format!("tcp://*:{port}"),
@@ -380,7 +380,7 @@ fn stalled_live_subscriber_does_not_stall_pub_and_allows_immediate_rebind() {
         .build()
         .unwrap();
     let stalled_sub = runtime.block_on(async {
-        let stalled_sub = Socket::new(SocketType::Sub, Options::default());
+        let stalled_sub = Socket::new(SocketType::Sub, Options::default().recv_hwm(1));
         stalled_sub
             .connect(format!("tcp://127.0.0.1:{port}"))
             .await
@@ -401,9 +401,8 @@ fn stalled_live_subscriber_does_not_stall_pub_and_allows_immediate_rebind() {
         }
     }
 
-    // Stop reading from `stalled_sub` and flood large (~160 KB) batches. PUB
-    // queues them for it and drops what does not fit, without holding up the
-    // PUB worker.
+    // Stop reading from `stalled_sub` and flood large (~160 KB) batches until
+    // the PUB worker visibly stalls on the full subscriber.
     let large_tokens: Vec<i32> = (100_000..132_768).collect();
     let large_batch_views = vec![KvEventView {
         stored: true,
@@ -415,22 +414,25 @@ fn stalled_live_subscriber_does_not_stall_pub_and_allows_immediate_rebind() {
         medium: 0,
     }];
     let progress = publisher.progress();
+    let mut stalled = false;
     for _ in 0..256 {
         publisher.publish(KvEventBatch::from_events(&large_batch_views));
+        if progress.snapshot().pending_batches >= 16 {
+            std::thread::sleep(Duration::from_millis(50));
+            if progress.snapshot().pending_batches >= 10 {
+                stalled = true;
+                break;
+            }
+        }
     }
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while progress.snapshot().pending_batches > 0 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "an unread live subscriber must not backpressure the PUB worker"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    assert!(
+        stalled,
+        "expected unread live subscriber to backpressure PUB worker"
+    );
 
-    // Dropping the publisher while `stalled_sub` remains alive with batches
-    // queued for it must drop its socket and Tokio runtime inside the
-    // shutdown budget, and release the TCP listener so an immediate rebind
-    // succeeds.
+    // Dropping the publisher while `stalled_sub` remains alive must cancel the
+    // stalled PUB send, drop its socket and Tokio runtime inside the shutdown
+    // budget, and release the TCP listener so an immediate rebind succeeds.
     let drop_start = std::time::Instant::now();
     drop(publisher);
     assert!(
@@ -464,6 +466,77 @@ fn stalled_live_subscriber_does_not_stall_pub_and_allows_immediate_rebind() {
         delivered,
         "replacement publisher on rebound port must deliver live events"
     );
+}
+
+/// A subscriber that falls behind and then resumes gets every batch.
+#[test]
+fn a_slow_subscriber_receives_contiguous_sequences_after_resuming() {
+    const BATCHES: u64 = 3000;
+    let port = free_port();
+    let publisher = KvEventPublisher::start(
+        &KvEventsConfig {
+            endpoint: format!("tcp://*:{port}"),
+            replay_endpoint: None,
+            buffer_steps: 0,
+            max_queue_size: 64,
+            topic: "kv".to_owned(),
+        },
+        0,
+    )
+    .unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let subscriber = runtime.block_on(async {
+        let subscriber = Socket::new(SocketType::Sub, Options::default().recv_hwm(1));
+        subscriber
+            .connect(format!("tcp://127.0.0.1:{port}"))
+            .await
+            .unwrap();
+        subscriber.subscribe("").await.unwrap();
+        subscriber
+    });
+    let next_seq = |wait| {
+        let message = runtime.block_on(async {
+            tokio::time::timeout(wait, subscriber.recv())
+                .await
+                .ok()
+                .map(Result::unwrap)
+        })?;
+        let frames: Vec<Bytes> = message.iter().collect();
+        Some(u64::from_be_bytes(frames[1].as_ref().try_into().unwrap()))
+    };
+    let mut published = 0;
+    let first = loop {
+        publisher.publish(KvEventBatch::from_events(&fixture_batch()));
+        published += 1;
+        if let Some(seq) = next_seq(Duration::from_millis(200)) {
+            break seq;
+        }
+    };
+    let large = [KvEventView {
+        stored: true,
+        block_hashes: vec![77],
+        has_parent: false,
+        parent_block_hash: 0,
+        token_ids: (100_000..104_096).collect(),
+        block_size: 4096,
+        medium: 0,
+    }];
+    // The publisher returns to this thread, so it outlives the reads.
+    let publishing = std::thread::spawn(move || {
+        for _ in 0..BATCHES {
+            publisher.publish(KvEventBatch::from_events(&large));
+        }
+        publisher
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    for expected in first + 1..published + BATCHES {
+        assert_eq!(next_seq(Duration::from_secs(5)), Some(expected));
+    }
+    drop(publishing.join().unwrap());
 }
 
 #[test]

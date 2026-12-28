@@ -25,7 +25,10 @@
 //! connects, reconnects and writes, and a full queue drops the event and
 //! counts the drop, as `MetricEventSink.emit` promises its callers.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use omq_tokio::{blocking, Context, Message, Options, SocketType, TrySendError};
 
@@ -33,6 +36,9 @@ use crate::MetricsError;
 
 /// Events waiting for the relay before new ones are dropped.
 const QUEUE_CAPACITY: u32 = 16 * 1024;
+
+/// How long dropping the sender waits for the relay to take queued events.
+const CLOSE_LINGER: Duration = Duration::from_secs(1);
 
 /// One metric update, as `MetricEvent` carries it.
 #[derive(Debug, Clone, PartialEq)]
@@ -74,7 +80,8 @@ impl MetricEvent {
 /// The connection to the relay.
 #[derive(Debug)]
 pub(crate) struct RelaySender {
-    socket: blocking::Socket,
+    /// `Some` until dropped.
+    socket: Option<blocking::Socket>,
     dropped: AtomicU64,
 }
 
@@ -88,13 +95,16 @@ impl RelaySender {
         );
         socket.connect(endpoint)?;
         Ok(Self {
-            socket,
+            socket: Some(socket),
             dropped: AtomicU64::new(0),
         })
     }
 
     pub(crate) fn emit(&self, event: &MetricEvent) {
-        match self.socket.try_send(Message::single(event.encode())) {
+        let Some(socket) = &self.socket else {
+            return;
+        };
+        match socket.try_send(Message::single(event.encode())) {
             Ok(()) | Err(TrySendError::Closed) => {}
             Err(TrySendError::Error(error)) => {
                 tracing::warn!(%error, "metrics relay send failed; dropping an event");
@@ -114,10 +124,18 @@ impl RelaySender {
     }
 }
 
+impl Drop for RelaySender {
+    fn drop(&mut self) {
+        if let Some(socket) = self.socket.take() {
+            if let Err(error) = socket.close_with_linger(Some(CLOSE_LINGER)) {
+                tracing::warn!(%error, "closing the metrics relay socket failed");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     fn event(value: f64) -> MetricEvent {
@@ -148,6 +166,27 @@ mod tests {
         }
         assert_eq!(sender.dropped(), 0);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn dropping_the_sender_after_a_burst_delivers_it() {
+        const EVENTS: u32 = 10_000;
+        let relay = Context::new().blocking_socket(
+            SocketType::Pull,
+            Options::default().recv_hwm(2 * QUEUE_CAPACITY),
+        );
+        let endpoint = relay.bind("tcp://127.0.0.1:0").unwrap().to_string();
+        let sender = RelaySender::connect(&endpoint).unwrap();
+        for value in 0..EVENTS {
+            sender.emit(&event(f64::from(value)));
+        }
+        assert_eq!(sender.dropped(), 0);
+        drop(sender);
+        for value in 0..EVENTS {
+            let message = relay.recv_timeout(Duration::from_secs(5)).unwrap();
+            let frames: Vec<Vec<u8>> = message.iter().map(|frame| frame.to_vec()).collect();
+            assert_eq!(frames, [event(f64::from(value)).encode()]);
+        }
     }
 
     #[test]

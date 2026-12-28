@@ -141,6 +141,11 @@ pub trait Intake {
     /// for the first.
     fn receive(&mut self, wait: Duration) -> Vec<Vec<Bytes>>;
 
+    /// No message can arrive any more, and all that did were received.
+    fn ended(&self) -> bool {
+        false
+    }
+
     /// Acknowledge tracked inputs after every rank has released the pixels.
     fn inputs_released(&mut self, _tickets: Vec<u64>) -> Result<(), DataPlaneError> {
         Err(DataPlaneError(
@@ -317,14 +322,16 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
         self
     }
 
-    /// Serve until `stop` is set on the group's first rank.
+    /// Serve until `stop` is set, or the intake ends, on the group's first
+    /// rank.
     pub fn run(&mut self, stop: &AtomicBool) -> Result<(), EncodeError> {
         loop {
             let received = match self.intake.as_mut() {
                 Some(intake) => intake.receive(self.wait),
                 None => Vec::new(),
             };
-            let round = self.exchange(stop.load(Ordering::Relaxed), received)?;
+            let ended = self.intake.as_ref().is_some_and(|intake| intake.ended());
+            let round = self.exchange(stop.load(Ordering::Relaxed) || ended, received)?;
             if round.stop {
                 return Ok(());
             }
@@ -1444,6 +1451,36 @@ mod tests {
             if !run_round(ranks, round + 1 == rounds) {
                 return;
             }
+        }
+    }
+
+    /// An intake whose frontend is gone.
+    struct Ended;
+
+    impl Intake for Ended {
+        fn receive(&mut self, _wait: Duration) -> Vec<Vec<Bytes>> {
+            Vec::new()
+        }
+
+        fn ended(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn an_ended_intake_stops_every_rank() {
+        let mut ranks = ranks(2, &[0, 0], Vec::new());
+        ranks[0].encode.intake = Some(Box::new(Ended));
+        let (send, receive) = std::sync::mpsc::channel();
+        for mut rank in ranks {
+            let send = send.clone();
+            std::thread::spawn(move || {
+                let result = rank.encode.run(&AtomicBool::new(false));
+                let _ = send.send(result.is_ok());
+            });
+        }
+        for _ in 0..2 {
+            assert_eq!(receive.recv_timeout(Duration::from_secs(5)), Ok(true));
         }
     }
 

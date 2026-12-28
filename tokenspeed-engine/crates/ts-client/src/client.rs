@@ -1240,26 +1240,20 @@ impl Drop for RequestStream {
     }
 }
 
-/// Outputs read once an engine's connection closed, before every stream
-/// ends. What the engine sent before it closed is queued by then.
+/// Outputs read per engine once an engine's connection closed, before every
+/// stream ends. What the engine sent before it closed is queued by then, and
+/// the socket queues at most its receive high-water mark per engine.
 const OUTPUTS_AFTER_CLOSE: usize = 1024;
 
 async fn receive_outputs(shared: Arc<Shared>, output: Socket, mut events: MonitorStream) {
     loop {
         let message = tokio::select! {
             biased;
-            received = output.recv() => match received {
-                Ok(message) => message,
-                Err(error) => {
-                    warn!(%error, "output socket failed");
-                    shared.close(StreamError::Transport(error.to_string()));
-                    return;
-                }
-            },
+            // First: engines that keep sending must not hide a lost one.
             () = engine_closed(&mut events) => {
                 // An engine that shut down sent its notice before closing;
                 // one that was killed closes without it.
-                for _ in 0..OUTPUTS_AFTER_CLOSE {
+                for _ in 0..OUTPUTS_AFTER_CLOSE * shared.engines.len() {
                     let Ok(message) = output.try_recv() else {
                         break;
                     };
@@ -1273,6 +1267,14 @@ async fn receive_outputs(shared: Arc<Shared>, output: Socket, mut events: Monito
                 ));
                 return;
             }
+            received = output.recv() => match received {
+                Ok(message) => message,
+                Err(error) => {
+                    warn!(%error, "output socket failed");
+                    shared.close(StreamError::Transport(error.to_string()));
+                    return;
+                }
+            },
         };
         if !deliver(&shared, &message) {
             return;
@@ -1404,6 +1406,52 @@ mod tests {
             round_robin: AtomicUsize::new(0),
             runtime: Handle::current(),
         }
+    }
+
+    /// An engine that is lost ends the client even while the others keep the
+    /// output socket full.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_lost_engine_is_noticed_while_others_keep_sending() {
+        use omq_tokio::{Options, SocketType};
+
+        let output = Socket::new(SocketType::Pull, Options::default());
+        let events = output.monitor();
+        let address = output.bind("tcp://127.0.0.1:0").await.unwrap().to_string();
+        let push = || async {
+            let push = Socket::new(SocketType::Push, Options::default());
+            push.connect(address.as_str()).await.unwrap();
+            push.wait_connected(1, Duration::from_secs(5))
+                .await
+                .unwrap();
+            push
+        };
+        let lost = push().await;
+        let reply = ts_wire::control::ControlReplySlim {
+            call_id: 1,
+            success: true,
+            message: None,
+            engine_index: 7,
+        };
+        let frames = EngineOutput::ControlReply(reply).to_frames();
+        let mut busy = Vec::new();
+        for _ in 0..2 {
+            let (push, frames) = (push().await, frames.clone());
+            busy.push(tokio::spawn(async move {
+                while push.send(Message::multipart(frames.clone())).await.is_ok() {}
+            }));
+        }
+        let shared = Arc::new(shared(None));
+        let mut closed = shared.closed_tx.subscribe();
+        let receiver = tokio::spawn(receive_outputs(shared, output, events));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(lost);
+        let noticed =
+            tokio::time::timeout(Duration::from_secs(5), closed.wait_for(Option::is_some)).await;
+        for task in busy {
+            task.abort();
+        }
+        assert!(noticed.is_ok(), "a busy output socket hid a lost engine");
+        receiver.await.unwrap();
     }
 
     /// A close that drains a stream after another close already published

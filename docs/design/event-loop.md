@@ -724,7 +724,10 @@ The socket thread limits each handoff to 1024 units of 64 KiB, rounding
 each message up to at least one unit. A larger message travels alone.
 The control thread holds the units until it has selected the whole relay
 batch. While the ranks exchange that batch, the socket thread can fill
-the next one and hold one more message while waiting for space.
+the next one and hold one more message while waiting for space. The input
+socket reads one more message ahead; the rest waits at the frontend.
+Once the frontend's connection ends and its messages are taken, the
+intake rank's next exchange stops every rank.
 
 The intake rank checks each shared segment and relays the input size
 or a refusal for missing or invalid pixels. The TP exchange takes the
@@ -1159,8 +1162,9 @@ The Python event-list API and the published wire format remain compatible.
 
 The publisher keeps the existing bounded **batch-count** queue and blocking
 backpressure. A full queue delays its caller; accepted batches are never discarded
-to make room. Eliminating that wait would require an explicit loss/resynchronization
-protocol. A disconnected publisher logs the failed send. Its diagnostic progress
+to make room. The PUB socket holds up to 16 encoded batches per subscriber, then
+its send waits for the slowest one. Eliminating that wait would require an explicit
+loss/resynchronization protocol. A disconnected publisher logs the failed send. Its diagnostic progress
 handle counts outstanding snapshots (including a blocked producer and the active
 worker), their logical bytes and high-water marks, and blocking enqueue wait
 time (fast non-blocking `try_send` enqueues contribute zero). These

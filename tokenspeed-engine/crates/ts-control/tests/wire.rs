@@ -217,6 +217,85 @@ async fn a_frontend_that_never_connects_after_init_fails_the_registration() {
         );
         assert!(elapsed < init_timeout * 4, "{elapsed:?}");
     }
+    // The second engine reached the input but never the output, so it must
+    // not have registered: the frontend could not notice losing it.
+    assert!(input.try_recv().is_err(), "registered without an output");
+}
+
+/// The intake holds a bounded backlog, and so does the socket in front of it:
+/// a frontend that keeps sending waits instead of filling the server's memory.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_encode_server_reads_little_ahead_of_its_intake() {
+    // One intake unit each, of the 1024 the intake holds.
+    const MESSAGE_BYTES: usize = 60 << 10;
+    let options = omq_tokio::Options::default()
+        .router_mandatory(true)
+        .send_hwm(1);
+    let input = omq_tokio::Socket::new(omq_tokio::SocketType::Router, options);
+    let output = omq_tokio::Socket::new(omq_tokio::SocketType::Pull, Default::default());
+    let (input_address, output_address) = (ipc("input"), ipc("output"));
+    input.bind(input_address.as_str()).await.unwrap();
+    output.bind(output_address.as_str()).await.unwrap();
+    let handshake_address = ipc("handshake");
+    let handshake = omq_tokio::Socket::new(omq_tokio::SocketType::Router, Default::default());
+    handshake.bind(handshake_address.as_str()).await.unwrap();
+    let engine = thread::spawn(move || {
+        let mut ready = ready();
+        ready.declare_encoder();
+        EncodeIntake::connect(&handshake_address, 0, ready, Duration::from_secs(20)).unwrap()
+    });
+    let hello: Vec<bytes::Bytes> = handshake.recv().await.unwrap().iter().collect();
+    let init = ts_wire::HandshakeInitMessage {
+        addresses: ts_wire::handshake::HandshakeAddresses {
+            inputs: vec![input_address],
+            outputs: vec![output_address],
+            ..Default::default()
+        },
+        parallel_config: Default::default(),
+    };
+    let mut reply = vec![hello[0].clone()];
+    reply.extend(ts_wire::encode_frames(&init));
+    handshake
+        .send(omq_tokio::Message::multipart(reply))
+        .await
+        .unwrap();
+    let registration: Vec<bytes::Bytes> = input.recv().await.unwrap().iter().collect();
+    let intake = engine.join().unwrap();
+
+    let message = omq_tokio::Message::multipart([
+        registration[0].clone(),
+        bytes::Bytes::from_static(&[ts_wire::frames::REQ_TYPE_ENCODE]),
+        bytes::Bytes::from(vec![0; MESSAGE_BYTES]),
+    ]);
+    let mut sent = 0;
+    while sent < 4096 {
+        let send = input.send(message.clone());
+        match tokio::time::timeout(Duration::from_secs(1), send).await {
+            Ok(result) => result.unwrap(),
+            Err(_) => break,
+        }
+        sent += 1;
+    }
+    // The intake closes its sockets on its own runtime, off the test's.
+    thread::spawn(move || drop(intake)).join().unwrap();
+    assert!((1024..1024 + 128).contains(&sent), "sent {sent}");
+}
+
+/// A frontend that is gone ends the intake, once what it sent is taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_encode_intake_ends_with_its_frontend() {
+    let (client, mut intake) = encoder(Duration::from_secs(10)).await;
+    assert!(intake.receive(Duration::from_millis(50)).is_empty());
+    assert!(!intake.ended(), "an idle frontend is not a lost one");
+    drop(client);
+    let ended = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !intake.ended() && Instant::now() < deadline {
+            intake.receive(Duration::from_millis(50));
+        }
+        intake.ended()
+    });
+    assert!(ended.join().unwrap(), "the intake outlived its frontend");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -335,8 +414,7 @@ async fn tracked_inputs_require_support_at_registration() {
     let engine = thread::spawn(move || {
         let mut ready = ready();
         ready.declare_encoder();
-        // The frontend can reject registration and close its sockets
-        // before the encoder finishes connecting its output socket.
+        // The frontend rejects the registration and closes its sockets.
         let _ = EncodeIntake::connect(&handshake, 0, ready, Duration::from_secs(20));
     });
     assert!(matches!(

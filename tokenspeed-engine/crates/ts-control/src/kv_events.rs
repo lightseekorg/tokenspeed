@@ -60,6 +60,21 @@ const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(750);
 /// closes, within [`SHUTDOWN_DRAIN_TIMEOUT`].
 const PUBLISH_LINGER: Duration = Duration::from_millis(500);
 
+/// Encoded batches the PUB socket holds per subscriber before a send waits.
+const PUBLISH_READY_BATCHES: u32 = 16;
+
+/// Options for the live PUB socket: a send waits for a subscriber that is
+/// behind, so backpressure reaches the bounded batch queue and no accepted
+/// batch is dropped.
+fn publish_options() -> Options {
+    Options {
+        xpub_nodrop: true,
+        ..Options::default()
+            .linger(PUBLISH_LINGER)
+            .send_hwm(PUBLISH_READY_BATCHES)
+    }
+}
+
 /// Minimum grace window given to `ts-kv-replay` teardown during `Drop` even if
 /// a stalled PUB peer consumed the entire [`SHUTDOWN_TIMEOUT`] budget.
 const REPLAY_JOIN_MIN_GRACE: Duration = Duration::from_millis(50);
@@ -990,7 +1005,7 @@ impl KvEventPublisher {
         let binds =
             endpoint.contains('*') || endpoint.contains("::") || endpoint.starts_with("ipc://");
         let publisher = runtime.block_on(async {
-            let publisher = Socket::new(SocketType::Pub, Options::default().linger(PUBLISH_LINGER));
+            let publisher = Socket::new(SocketType::Pub, publish_options());
             if binds {
                 publisher.bind(bind_address(&endpoint)).await?;
             } else {
@@ -2330,16 +2345,8 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            // The publisher's PUB drops for a full subscriber; this one waits
-            // for it instead, so a send can stay pending. Small queues on both
-            // ends make it wait within a few sends.
-            let publisher = Socket::new(
-                SocketType::Pub,
-                Options {
-                    xpub_nodrop: true,
-                    ..Options::default().send_hwm(1)
-                },
-            );
+            // Small queues on both ends make a send wait within a few batches.
+            let publisher = Socket::new(SocketType::Pub, publish_options().send_hwm(1));
             publisher
                 .bind(format!("tcp://127.0.0.1:{port}"))
                 .await

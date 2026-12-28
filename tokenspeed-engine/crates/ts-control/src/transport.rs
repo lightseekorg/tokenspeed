@@ -128,6 +128,7 @@ async fn dial(
     ready: &EngineCoreReadyResponse,
     init_timeout: Duration,
     capacity: Option<EncoderCapacity>,
+    input_options: Options,
 ) -> Result<(Input, Socket, bool), TransportError> {
     let identity = ts_wire::engine_identity(engine_index);
     let handshake = Socket::new(
@@ -180,17 +181,18 @@ async fn dial(
     // A socket's connect only starts dialing, and only a connection that
     // completed its handshake reports its end. Wait for both, so a frontend
     // gone after its INIT fails the registration instead of leaving the
-    // engine serving no one.
+    // engine serving no one. Register last: the frontend notices a lost
+    // engine by its output connection, so an engine it accepted needs one.
     let connected_by = Instant::now() + init_timeout;
-    let input = Input::connect(input_address, identity).await?;
+    let output = Socket::new(SocketType::Push, Options::default());
+    output.connect(output_address).await?;
+    let input = Input::connect(input_address, input_options).await?;
     connected(&input.socket, input_address, connected_by, init_timeout).await?;
+    connected(&output, output_address, connected_by, init_timeout).await?;
     input
         .socket
         .send(Message::multipart(encode_frames(ready)))
         .await?;
-    let output = Socket::new(SocketType::Push, Options::default());
-    output.connect(output_address).await?;
-    connected(&output, output_address, connected_by, init_timeout).await?;
     tracing::info!(
         engine_index,
         input_address,
@@ -228,8 +230,8 @@ struct Input {
 }
 
 impl Input {
-    async fn connect(address: &str, identity: [u8; 2]) -> Result<Self, TransportError> {
-        let socket = Socket::new(SocketType::Dealer, options(identity));
+    async fn connect(address: &str, options: Options) -> Result<Self, TransportError> {
+        let socket = Socket::new(SocketType::Dealer, options);
         // Watch from before the connection exists, so its end is not missed.
         let events = socket.monitor();
         socket.connect(address).await?;
@@ -395,6 +397,7 @@ impl EngineTransport {
             &ready,
             init_timeout,
             None,
+            options(ts_wire::engine_identity(engine_index)),
         ))?;
 
         let (request_tx, requests) = mpsc::channel();
@@ -719,6 +722,10 @@ impl Drop for EngineTransport {
 const INTAKE_UNITS: usize = 1024;
 const INTAKE_UNIT_BYTES: usize = 64 << 10;
 
+/// Messages the input socket reads ahead of the intake. The units do not
+/// count these, and one inline video can be large.
+const INTAKE_READ_AHEAD: u32 = 1;
+
 fn intake_units(frames: &[Bytes]) -> u32 {
     let bytes = frames.iter().map(Bytes::len).sum::<usize>();
     bytes.div_ceil(INTAKE_UNIT_BYTES).clamp(1, INTAKE_UNITS) as u32
@@ -732,6 +739,8 @@ fn intake_units(frames: &[Bytes]) -> u32 {
 pub struct EncodeIntake {
     engine_index: u16,
     messages: mpsc::Receiver<(Vec<Bytes>, OwnedSemaphorePermit)>,
+    /// The input ended and every message from it is taken.
+    ended: bool,
     outputs: OutgoingSender,
     runtime: Option<Runtime>,
 }
@@ -765,6 +774,7 @@ impl EncodeIntake {
             &ready,
             init_timeout,
             capacity,
+            options(ts_wire::engine_identity(engine_index)).recv_hwm(INTAKE_READ_AHEAD),
         ))?;
         let outputs = spawn_output(&runtime, output, engine_index);
         let (incoming, messages) = mpsc::channel();
@@ -827,6 +837,7 @@ impl EncodeIntake {
         Ok(Self {
             engine_index,
             messages,
+            ended: false,
             outputs,
             runtime: Some(runtime),
         })
@@ -834,6 +845,10 @@ impl EncodeIntake {
 }
 
 impl Intake for EncodeIntake {
+    fn ended(&self) -> bool {
+        self.ended
+    }
+
     fn inputs_released(
         &mut self,
         tickets: Vec<u64>,
@@ -849,10 +864,20 @@ impl Intake for EncodeIntake {
 
     fn receive(&mut self, wait: Duration) -> Vec<Vec<Bytes>> {
         let first = if wait.is_zero() {
-            self.messages.try_recv().ok()
+            self.messages.try_recv().map_err(|error| match error {
+                mpsc::TryRecvError::Empty => mpsc::RecvTimeoutError::Timeout,
+                mpsc::TryRecvError::Disconnected => mpsc::RecvTimeoutError::Disconnected,
+            })
         } else {
-            self.messages.recv_timeout(wait).ok()
+            self.messages.recv_timeout(wait)
         };
+        if matches!(first, Err(mpsc::RecvTimeoutError::Disconnected)) && !self.ended {
+            self.ended = true;
+            tracing::error!(
+                engine_index = self.engine_index,
+                "the frontend's input socket closed; the encode server stops"
+            );
+        }
         // Keep the permits until the entire batch has been selected.
         let batch: Vec<_> = first.into_iter().chain(self.messages.try_iter()).collect();
         batch.into_iter().map(|(frames, _)| frames).collect()
@@ -898,6 +923,7 @@ mod tests {
         let mut intake = EncodeIntake {
             engine_index: 0,
             messages,
+            ended: false,
             outputs,
             runtime: None,
         };
