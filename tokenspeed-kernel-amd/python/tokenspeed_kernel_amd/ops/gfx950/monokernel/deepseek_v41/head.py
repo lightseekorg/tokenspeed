@@ -185,42 +185,13 @@ def woa_stage(mb, task, ops, FROM_CORE: gl.constexpr, STAGE: gl.constexpr):
     cb = c % BLOCKS
     g = c // BLOCKS
     mfma: gl.constexpr = shared._mfma_layout(NW)
-    # With the spread wq_b (core.bf16_parts) a K split a wave over 16-column
-    # blocks: the polls go straight to the MFMAs' operands.
-    SPLIT: gl.constexpr = FROM_CORE and R <= 8 and core.bf16_parts(mb.plan)
+    sbn = g * O_RANK + cb * COLUMNS + gl.arange(0, COLUMNS, gl.SliceLayout(0, mfma))
     # The weights issue before the wait on the attention output.
-    if SPLIT:
-        blocks = ()
-        for j in gl.static_range(COLUMNS // 16):
-            sbj = (
-                g * O_RANK
-                + cb * COLUMNS
-                + j * 16
-                + gl.arange(0, 16, gl.SliceLayout(0, mfma))
-            )
-            blocks += (
-                shared._issue_groups(
-                    ops.woa, sbj * GROUP_K, ops.woa_s, sbj * GROUPS, 16, GROUPS
-                ),
-            )
-    else:
-        sbn = g * O_RANK + cb * COLUMNS + gl.arange(0, COLUMNS, gl.SliceLayout(0, mfma))
-        wts = shared._issue_groups(
-            ops.woa, sbn * GROUP_K, ops.woa_s, sbn * GROUPS, COLUMNS, GROUPS
-        )
+    wts = shared._issue_groups(
+        ops.woa, sbn * GROUP_K, ops.woa_s, sbn * GROUPS, COLUMNS, GROUPS
+    )
     width: gl.constexpr = O_RANK * (8 // schedule.dims(mb.plan).world)
-    gl_: gl.constexpr = moe_input._group_layout(NW)
-    if SPLIT:
-        HB: gl.constexpr = 64 // schedule.dims(mb.plan).world // core.BLOCK_H
-        DB: gl.constexpr = schedule.stage_tasks(mb.plan, "atc") // (R * HB)
-        hl = gl.arange(0, 64 * NW, mailbox.lane_layout(NW))
-        mb.pre_poll("xof", mb.row_offset(R - 1 + hl * 0) + HB * DB - 1)
-        mb.stamp(STAGE, trace.READY)
-        chains = shared.poll_split_chains(
-            mb, "xo8p", GROUP_K // 4, g * core.XO8P_GROUP, blocks
-        )
-        acc = shared.sum_split_blocks(chains, gl_)
-    elif FROM_CORE and R <= 8:
+    if FROM_CORE and R <= 8:
         # One atc task's flag throttles the poll; then the group's tagged
         # pairs (core.atc_stage) straight into LDS.
         HB: gl.constexpr = 64 // schedule.dims(mb.plan).world // core.BLOCK_H
@@ -248,9 +219,8 @@ def woa_stage(mb, task, ops, FROM_CORE: gl.constexpr, STAGE: gl.constexpr):
     else:
         mb.stamp(STAGE, trace.READY)
         a_smem, s_smem = _quantize_input(ops, tile, g, R)
-    if SPLIT:
-        pass
-    elif FROM_CORE:
+    gl_: gl.constexpr = moe_input._group_layout(NW)
+    if FROM_CORE:
         # The chains' sum straight into the group layout (one LDS pass).
         acc = gl.convert_layout(shared._chain_sum_groups(a_smem, s_smem, wts), gl_)
     else:
@@ -305,34 +275,11 @@ def wob_stage(mb, task, ops, H: gl.constexpr, RANK: gl.constexpr, STAGE: gl.cons
     C: gl.constexpr = H // N
     tile = task // C
     c = task % C
-    SPLIT: gl.constexpr = R > 1 and R <= 8 and core.bf16_parts(mb.plan)
-    if SPLIT:
-        # A K split a wave over 16-column blocks (woa_stage's SPLIT).
-        blocks = ()
-        for j in gl.static_range(N // 16):
-            sbj = c * N + j * 16 + gl.arange(0, 16, gl.SliceLayout(0, mfma))
-            blocks += (
-                shared._issue_groups(
-                    ops.wob, sbj * K, ops.wob_s, sbj * (K // 32), 16, K // 32
-                ),
-            )
-    else:
-        sbn = c * N + gl.arange(0, N, gl.SliceLayout(0, mfma))
-        wts = shared._issue_groups(
-            ops.wob, sbn * K, ops.wob_s, sbn * (K // 32), N, K // 32
-        )
+    sbn = c * N + gl.arange(0, N, gl.SliceLayout(0, mfma))
+    wts = shared._issue_groups(ops.wob, sbn * K, ops.wob_s, sbn * (K // 32), N, K // 32)
     T: gl.constexpr = H // COLUMNS
     wl: gl.constexpr = gl.BlockedLayout([1, 1], [2, 32], [NW, 1], [1, 0])
-    if SPLIT:
-        hl = gl.arange(0, 64 * NW, mailbox.lane_layout(NW))
-        mb.pre_poll("wowp", mb.row_offset(R - 1 + hl * 0) + K // 4 + hl * 0)
-        mb.stamp(STAGE, trace.READY)
-        chains = shared.poll_split_chains(mb, "wowp", K // 4, 0, blocks)
-        fl: gl.constexpr = gl.BlockedLayout([1, 2], [16, 4], [NW, 1], [1, 0])
-        words = gl.convert_layout(
-            shared.pair_words(shared.sum_split_blocks(chains, fl)), wl
-        )
-    elif R > 1 and R <= 8:
+    if R > 1 and R <= 8:
         # Every woa task's pairs in one poll (it spins), after wave 0 saw
         # one task's last pair (its exponent of the last row): the woa tasks
         # end together, and the poll throttles until then.
@@ -349,9 +296,8 @@ def wob_stage(mb, task, ops, H: gl.constexpr, RANK: gl.constexpr, STAGE: gl.cons
         a_smem, s_smem = shared.stage_tile(
             mb, mb._words("wow"), tile, 0, K, 4, K // 32, ".cv"
         )
-    if not SPLIT:
-        # The chains' sum straight to pair words (one LDS pass).
-        words = shared._chain_pair_words(a_smem, s_smem, wts, wl)  # [16, N / 2]
+    # The chains' sum straight to pair words (one LDS pass).
+    words = shared._chain_pair_words(a_smem, s_smem, wts, wl)  # [16, N / 2]
     mb.stamp(STAGE, trace.COMPUTED)
     wr = tile * 16 + gl.arange(0, 16, gl.SliceLayout(1, wl))
     wc = gl.arange(0, N // 2, gl.SliceLayout(0, wl))
