@@ -356,10 +356,7 @@ fn exercise(delivery: Delivery, budget: Duration, start: impl FnOnce(), finish: 
         w.drain(&mut round).unwrap();
         assert_eq!(
             round.events.len(),
-            usize::from(!matches!(
-                delivery,
-                Delivery::DelayedAgreement
-            )),
+            usize::from(!matches!(delivery, Delivery::DelayedAgreement)),
             "background rank {rank}, {delivery:?}"
         );
         c.lock()
