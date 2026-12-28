@@ -60,4 +60,4 @@ pub use executor::{
     Pressure, RegistrationMode, RowOutcome, StartError, Stats, SubmitError, CLOSE_TIMEOUT,
 };
 pub use file::{DiskFile, FileError, ALIGNMENT};
-pub use memory::Memory;
+pub use memory::{is_hugetlb_range, Memory};

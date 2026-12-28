@@ -137,6 +137,154 @@ fn is_range_accessible_in_reader(
     Some(false)
 }
 
+/// Whether `[address, address + len)` overlaps a Linux `VM_HUGETLB` mapping.
+///
+/// Returns `false` for empty or overflowing ranges, or when `/proc/self/smaps`
+/// cannot be read.
+pub fn is_hugetlb_range(address: usize, len: usize) -> bool {
+    hugetlb_range_mask(&[(address, len)])
+        .first()
+        .copied()
+        .unwrap_or(false)
+}
+
+/// Per-range mask indicating whether each `[address, address + len)` range
+/// overlaps a Linux `VM_HUGETLB` mapping (`VmFlags: ... ht ...` in
+/// `/proc/self/smaps`).
+///
+/// Linux 5.10's `IORING_REGISTER_BUFFERS` spends quadratic O(N^2) kernel CPU
+/// time across HugeTLB iovecs in one ring, stalling multi-10 GiB pools for
+/// minutes, whereas unfixed `O_DIRECT` on 2 MiB/1 GiB HugeTLB pages already
+/// reduces per-I/O page pinning by at least 512x. Routing HugeTLB pieces to
+/// `DirectUnfixed` avoids the stall with zero bounce copy.
+///
+/// Returns all `false` if `/proc/self/smaps` cannot be read so callers fall
+/// back to the standard registration path.
+pub(crate) fn hugetlb_range_mask(ranges: &[(usize, usize)]) -> Vec<bool> {
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    let Some(max_end) = ranges
+        .iter()
+        .filter(|&&(_, len)| len > 0)
+        .filter_map(|&(start, len)| start.checked_add(len))
+        .max()
+    else {
+        return vec![false; ranges.len()];
+    };
+    let smaps = match File::open("/proc/self/smaps") {
+        Ok(file) => file,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "failed to open /proc/self/smaps; treating ranges as non-HugeTLB"
+            );
+            return vec![false; ranges.len()];
+        }
+    };
+    let hugetlb_vmas = match hugetlb_vmas_in_reader(BufReader::new(smaps), Some(max_end)) {
+        Ok(vmas) => vmas,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "failed to read /proc/self/smaps; treating ranges as non-HugeTLB"
+            );
+            return vec![false; ranges.len()];
+        }
+    };
+    mark_overlapping_ranges(ranges, &hugetlb_vmas)
+}
+
+fn parse_vma_header(line: &[u8]) -> Option<(usize, usize)> {
+    let mut fields = line
+        .split(|&b| b.is_ascii_whitespace())
+        .filter(|field| !field.is_empty());
+    let range = fields.next()?;
+    let perms = fields.next()?;
+    if perms.len() != 4
+        || !matches!(perms[0], b'r' | b'-')
+        || !matches!(perms[1], b'w' | b'-')
+        || !matches!(perms[2], b'x' | b'-')
+        || !matches!(perms[3], b'p' | b's')
+    {
+        return None;
+    }
+    let dash = range.iter().position(|&b| b == b'-')?;
+    let vma_start = std::str::from_utf8(&range[..dash]).ok()?;
+    let vma_end = std::str::from_utf8(&range[dash + 1..]).ok()?;
+    let vma_start = usize::from_str_radix(vma_start, 16).ok()?;
+    let vma_end = usize::from_str_radix(vma_end, 16).ok()?;
+    (vma_start < vma_end).then_some((vma_start, vma_end))
+}
+
+fn merge_sorted_intervals(mut intervals: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if intervals.len() <= 1 {
+        return intervals;
+    }
+    intervals.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(intervals.len());
+    for (start, end) in intervals {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+fn hugetlb_vmas_in_reader(
+    mut reader: impl BufRead,
+    max_end: Option<usize>,
+) -> io::Result<Vec<(usize, usize)>> {
+    let mut current_vma = None;
+    let mut hugetlb_vmas = Vec::new();
+    let mut line = Vec::with_capacity(256);
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        if let Some(vma) = parse_vma_header(&line) {
+            if max_end.is_some_and(|limit| vma.0 >= limit) {
+                break;
+            }
+            current_vma = Some(vma);
+        } else if let Some(flags) = line.strip_prefix(b"VmFlags:") {
+            if let Some(vma) = current_vma.take() {
+                if flags
+                    .split(|&b| b.is_ascii_whitespace())
+                    .any(|flag| flag == b"ht")
+                {
+                    hugetlb_vmas.push(vma);
+                }
+            }
+        }
+    }
+    Ok(merge_sorted_intervals(hugetlb_vmas))
+}
+
+fn mark_overlapping_ranges(ranges: &[(usize, usize)], sorted_vmas: &[(usize, usize)]) -> Vec<bool> {
+    if sorted_vmas.is_empty() {
+        return vec![false; ranges.len()];
+    }
+    ranges
+        .iter()
+        .map(|&(start, len)| {
+            if len == 0 {
+                return false;
+            }
+            let Some(end) = start.checked_add(len) else {
+                return false;
+            };
+            let idx = sorted_vmas.partition_point(|&(_, vma_end)| vma_end <= start);
+            idx < sorted_vmas.len() && sorted_vmas[idx].0 < end
+        })
+        .collect()
+}
+
 /// Page-aligned bounce storage backed by a `memfd` `MAP_SHARED` mapping.
 ///
 /// Direct I/O (`O_DIRECT` / `io_uring` fixed buffers) targets the mapped
@@ -355,6 +503,8 @@ impl Drop for BounceMemory {
 pub struct Memory {
     base: NonNull<u8>,
     size: usize,
+    mapped_len: usize,
+    hugetlb: bool,
 }
 
 // SAFETY: the mapping is plain memory owned by this value; the copies below
@@ -362,6 +512,60 @@ pub struct Memory {
 unsafe impl Send for Memory {}
 // SAFETY: as above; shared references only read the address and size.
 unsafe impl Sync for Memory {}
+
+/// Linux 2 MiB explicit HugeTLB page size.
+#[cfg(target_os = "linux")]
+const HUGEPAGE_2M: usize = 2 << 20;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn prefault_hugetlb_pages(base: NonNull<u8>, mapped_len: usize) -> io::Result<()> {
+    debug_assert_eq!(mapped_len % HUGEPAGE_2M, 0);
+    // Fault one byte per 2 MiB page via `readv` from `/dev/zero`. Unlike a
+    // userspace store, a kernel copy returns `EFAULT` (or a short read) if the
+    // cgroup hugetlb quota or NUMA mempolicy rejects the allocation, instead of
+    // terminating the process with `SIGBUS`.
+    const MAX_BATCH_PAGES: usize = 1024;
+    let zeros = File::open("/dev/zero")?;
+    let mut iovs = Vec::with_capacity(MAX_BATCH_PAGES);
+    let mut offset = 0usize;
+    while offset < mapped_len {
+        iovs.clear();
+        while offset < mapped_len && iovs.len() < MAX_BATCH_PAGES {
+            // SAFETY: `offset < mapped_len`, and `base..base + mapped_len` is
+            // the writable mapping just created by `mmap`.
+            let ptr = unsafe { base.as_ptr().add(offset) }.cast::<libc::c_void>();
+            iovs.push(libc::iovec {
+                iov_base: ptr,
+                iov_len: 1,
+            });
+            offset += HUGEPAGE_2M;
+        }
+        let mut done = 0usize;
+        while done < iovs.len() {
+            let remaining = &iovs[done..];
+            let iovcnt = libc::c_int::try_from(remaining.len())
+                .expect("batch capped at MAX_BATCH_PAGES <= IOV_MAX");
+            // SAFETY: `zeros` is an open `/dev/zero` fd and each `iovec`
+            // targets 1 writable byte inside the freshly mapped region.
+            let n = unsafe { libc::readv(zeros.as_raw_fd(), remaining.as_ptr(), iovcnt) };
+            if n < 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(error);
+            }
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "short /dev/zero read while prefaulting 2 MiB HugeTLB pages",
+                ));
+            }
+            done += n as usize;
+        }
+    }
+    Ok(())
+}
 
 impl Memory {
     /// Map `size` bytes of zeroed memory.
@@ -405,7 +609,103 @@ impl Memory {
         Ok(Self {
             base: NonNull::new(base.cast()).expect("mmap returns a non-null mapping"),
             size,
+            mapped_len: size,
+            hugetlb: false,
         })
+    }
+
+    /// Map `size` bytes backed by 2 MiB Linux HugeTLB pages, prefaulted so
+    /// pool/cgroup/NUMA exhaustion surfaces as an error rather than `SIGBUS`.
+    ///
+    /// The underlying mapping is rounded up to a 2 MiB multiple (used for
+    /// `madvise` and `munmap`), while [`Memory::size`] preserves the requested
+    /// logical `size`.
+    pub fn map_hugetlb(size: usize) -> io::Result<Self> {
+        if size == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "an empty mapping",
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mapped_len = size.checked_next_multiple_of(HUGEPAGE_2M).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "HugeTLB mapping size overflows",
+                )
+            })?;
+            // SAFETY: fresh anonymous 2 MiB HugeTLB mapping owned by `mem`.
+            let base = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    mapped_len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE
+                        | libc::MAP_ANONYMOUS
+                        | libc::MAP_HUGETLB
+                        | libc::MAP_HUGE_2MB,
+                    -1,
+                    0,
+                )
+            };
+            if base == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            // Wrap immediately so any error during madvise/prefault unmaps the
+            // full `mapped_len` without leaking HugeTLB pages.
+            let mem = Self {
+                base: NonNull::new(base.cast()).expect("mmap returns a non-null mapping"),
+                size,
+                mapped_len,
+                hugetlb: true,
+            };
+            // SAFETY: `base..base+mapped_len` is the HugeTLB mapping just created.
+            unsafe {
+                if libc::madvise(base, mapped_len, libc::MADV_DONTFORK) != 0 {
+                    tracing::warn!(
+                        error = %io::Error::last_os_error(),
+                        "madvise(MADV_DONTFORK) failed on HugeTLB disk staging memory"
+                    );
+                }
+            }
+            prefault_hugetlb_pages(mem.base, mapped_len)?;
+            Ok(mem)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "2 MiB HugeTLB mapping is only supported on Linux",
+            ))
+        }
+    }
+
+    /// Map `size` bytes backed by 2 MiB HugeTLB pages when available, falling
+    /// back to standard anonymous pages [`Memory::map`] on failure.
+    pub fn map_prefer_hugetlb(size: usize) -> io::Result<Self> {
+        if size == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "an empty mapping",
+            ));
+        }
+        match Self::map_hugetlb(size) {
+            Ok(mem) => Ok(mem),
+            Err(error) => {
+                tracing::warn!(
+                    bytes = size,
+                    %error,
+                    "2 MiB HugeTLB staging allocation unavailable; falling back to standard pages"
+                );
+                Self::map(size)
+            }
+        }
+    }
+
+    /// Whether this mapping is backed by explicit Linux HugeTLB pages.
+    pub fn is_hugetlb(&self) -> bool {
+        self.hugetlb
     }
 
     /// The mapping's first byte.
@@ -515,9 +815,9 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        // SAFETY: unmaps exactly the mapping `map` created.
+        // SAFETY: unmaps the exact `mapped_len` created in `map`/`map_hugetlb`.
         unsafe {
-            libc::munmap(self.base.as_ptr().cast(), self.size);
+            libc::munmap(self.base.as_ptr().cast(), self.mapped_len);
         }
     }
 }
@@ -601,6 +901,82 @@ mod tests {
     }
 
     #[test]
+    fn hugetlb_smaps_parser_detects_ht_flag_and_range_overlaps() {
+        use super::{hugetlb_vmas_in_reader, mark_overlapping_ranges, merge_sorted_intervals};
+        use std::io::Cursor;
+
+        // Include raw non-UTF-8 bytes in both ordinary and HugeTLB pathnames,
+        // a VMA without VmFlags, THP (hg), and adjacent/nested HugeTLB ranges.
+        let mut smaps = Vec::new();
+        smaps.extend_from_slice(
+            b"7f0000000000-7f0000200000 r--p 00000000 00:00 0 /tmp/bad\xffname\n",
+        );
+        smaps.extend_from_slice(b"Size:               2048 kB\n");
+        smaps.extend_from_slice(b"7f0000200000-7f0000400000 rw-p 00000000 00:00 0\n");
+        smaps.extend_from_slice(b"Size:               2048 kB\n");
+        smaps.extend_from_slice(b"VmFlags: rd wr mr mw me ac hg sd\n");
+        smaps.extend_from_slice(
+            b"7f0000400000-7f0000800000 rw-p 00000000 00:0e 12345 /anon_hugepage (deleted)\n",
+        );
+        smaps.extend_from_slice(b"Size:               4096 kB\n");
+        smaps.extend_from_slice(b"KernelPageSize:     2048 kB\n");
+        smaps.extend_from_slice(b"VmFlags: rd wr mr mw me de ht\n");
+        smaps.extend_from_slice(
+            b"7f0000800000-7f0000c00000 rw-s 00000000 00:10 67890 /mnt/huge/\xfe\xffpool\n",
+        );
+        smaps.extend_from_slice(b"Size:               4096 kB\n");
+        smaps.extend_from_slice(b"KernelPageSize:     2048 kB\n");
+        smaps.extend_from_slice(b"VmFlags: rd wr sh mr mw me ms ht\n");
+        smaps.extend_from_slice(
+            b"7f0001000000-7f0041000000 rw-p 00000000 00:0e 99999 /anon_hugepage (deleted)\n",
+        );
+        smaps.extend_from_slice(b"Size:            1048576 kB\n");
+        smaps.extend_from_slice(b"KernelPageSize:  1048576 kB\n");
+        smaps.extend_from_slice(b"VmFlags: rd wr mr mw me de ht\n");
+
+        let vmas = hugetlb_vmas_in_reader(Cursor::new(&smaps), None).unwrap();
+        // Adjacent [0x400000, 0x800000) and [0x800000, 0xc00000) merge cleanly.
+        assert_eq!(
+            vmas,
+            vec![
+                (0x7f00_0040_0000, 0x7f00_00c0_0000),
+                (0x7f00_0100_0000, 0x7f00_4100_0000),
+            ]
+        );
+        // `max_end` stops scanning once VMAs pass the highest queried end.
+        assert_eq!(
+            hugetlb_vmas_in_reader(Cursor::new(&smaps), Some(0x7f00_0100_0000)).unwrap(),
+            vec![(0x7f00_0040_0000, 0x7f00_00c0_0000)]
+        );
+
+        let ranges = [
+            (0x7f00_0000_0000, 0x20_0000), // missing VmFlags + non-UTF-8 path -> false
+            (0x7f00_0020_0000, 0x20_0000), // THP (hg), not HugeTLB -> false
+            (0x7f00_0040_0000, 0x40_0000), // exact anonymous 2 MiB HugeTLB -> true
+            (0x7f00_0030_0000, 0x20_0000), // partial overlap into HugeTLB head -> true
+            (0x7f00_00b0_0000, 0x20_0000), // partial overlap on HugeTLB tail -> true
+            (0x7f00_0030_0000, 0xa0_0000), // strictly enclosing HugeTLB VMA -> true
+            (0x7f00_0080_0000, 0x10_0000), // file-backed hugetlbfs (non-UTF-8 path) -> true
+            (0x7f00_00c0_0000, 0x40_0000), // exact gap between adjacent VMAs -> false
+            (0x7f00_0100_0000, 0x1000),    // 1 GiB HugeTLB -> true
+            (0x7f00_0040_0000, 0),         // zero-length -> false
+            (usize::MAX - 0xfff, 0x2000),  // arithmetic overflow -> false
+        ];
+        assert_eq!(
+            mark_overlapping_ranges(&ranges, &vmas),
+            vec![false, false, true, true, true, true, true, false, true, false, false]
+        );
+
+        // Nested/overlapping intervals merge before binary search.
+        let merged = merge_sorted_intervals(vec![(0x2000, 0x3000), (0x1000, 0x5000)]);
+        assert_eq!(merged, vec![(0x1000, 0x5000)]);
+        assert_eq!(
+            mark_overlapping_ranges(&[(0x3500, 0x500), (0x5000, 0x1000)], &merged),
+            vec![true, false]
+        );
+    }
+
+    #[test]
     fn bounce_memory_copies_roundtrip_and_returns_efault_on_invalid_address() {
         let page_size = crate::memory::page_size().max(4096);
         let total = 2 * page_size;
@@ -651,5 +1027,59 @@ mod tests {
             bounce.copy_to_caller(0, partial.address(), total),
             (page_size, Err(libc::EFAULT))
         );
+    }
+
+    #[test]
+    fn map_hugetlb_rejects_invalid_sizes_and_prefer_hugetlb_round_trips() {
+        assert_eq!(
+            Memory::map_hugetlb(0).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            Memory::map_prefer_hugetlb(0).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            Memory::map_hugetlb(usize::MAX).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+
+        // Non-2 MiB-aligned logical size: succeeds via HugeTLB when 2 MiB pages
+        // are provisioned, or falls back cleanly to standard anonymous pages.
+        let logical = (3 << 20) + 4096;
+        let mut mem = Memory::map_prefer_hugetlb(logical).unwrap();
+        assert_eq!(mem.size(), logical);
+        assert_eq!(
+            mem.is_hugetlb(),
+            super::is_hugetlb_range(mem.address(), mem.size())
+        );
+
+        let pattern: Vec<u8> = (0..4096).map(|i| ((i * 29 + 11) & 0xff) as u8).collect();
+        mem.write_at(0, &pattern);
+        mem.write_at(logical - pattern.len(), &pattern);
+        let mut head = vec![0u8; pattern.len()];
+        let mut tail = vec![0u8; pattern.len()];
+        mem.read_at(0, &mut head);
+        mem.read_at(logical - pattern.len(), &mut tail);
+        assert_eq!(head, pattern);
+        assert_eq!(tail, pattern);
+        drop(mem);
+
+        // On hosts with provisioned 2 MiB HugeTLB pages, verify direct
+        // `map_hugetlb` reports `is_hugetlb() == true`, preserves logical size,
+        // and releases pages cleanly on drop.
+        #[cfg(target_os = "linux")]
+        if let Ok(mut huge) = Memory::map_hugetlb(logical) {
+            assert!(huge.is_hugetlb());
+            assert_eq!(huge.size(), logical);
+            assert!(super::is_hugetlb_range(huge.address(), huge.size()));
+            assert!(huge.mapped_len >= logical);
+            assert_eq!(huge.mapped_len % super::HUGEPAGE_2M, 0);
+            huge.write_at(logical - pattern.len(), &pattern);
+            let mut got = vec![0u8; pattern.len()];
+            huge.read_at(logical - pattern.len(), &mut got);
+            assert_eq!(got, pattern);
+        }
     }
 }

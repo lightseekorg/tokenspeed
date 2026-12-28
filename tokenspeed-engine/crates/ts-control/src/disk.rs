@@ -414,8 +414,19 @@ impl DiskTier {
         let file = DiskFile::create(&settings.file, settings.file_bytes)?;
         let slot_bytes = push_slot_bytes(&settings.host_layout);
         let (ring_bytes, push_pack_slots) = staging_plan(slot_bytes, settings.push_ring_bytes)?;
+        // Match the Host pool's backing page type for the peer-push staging
+        // ring: when Host L2 uses explicit HugeTLB pages, backing the staging
+        // ring with 2 MiB HugeTLB avoids normal-RAM pressure and eliminates
+        // `IORING_REGISTER_BUFFERS` / RDMA 4K-page overhead, while falling
+        // back cleanly to standard pages if the HugeTLB pool is exhausted.
         let ring = (ring_bytes > 0)
-            .then(|| Memory::map(ring_bytes))
+            .then(|| {
+                if ts_disk::is_hugetlb_range(host.base, host.len) {
+                    Memory::map_prefer_hugetlb(ring_bytes)
+                } else {
+                    Memory::map(ring_bytes)
+                }
+            })
             .transpose()
             .map_err(|error| DiskError::Settings(format!("the push staging ring: {error}")))?
             .map(Arc::new);
@@ -433,6 +444,7 @@ impl DiskTier {
             bytes = settings.file_bytes,
             backend = ?settings.executor.backend,
             uring_registration_mode = ?executor.stats().uring_registration_mode,
+            push_ring_hugetlb = ring.as_ref().is_some_and(|ring| ring.is_hugetlb()),
             "Disk tier started"
         );
         Ok(Self {
