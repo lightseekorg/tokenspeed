@@ -103,3 +103,36 @@ DeepSeek Engram tables use `r` and append the byte width of a row.
 
 This describes tensor layout. To use the C++ read-plan simulator, expand
 the runs and assign target ranks to each tensor or row partition first.
+
+## Single-host NVMe reads
+
+Use an idle Linux host with four GPUs, NCCL 2.29 or later with host RMA,
+and fio with io_uring support. Install this checkout with `python -m pip install .`.
+Point each argument at an indexed checkpoint on the same local block device.
+Each GPU needs room for a full replica and the loader buffers.
+
+```sh
+torchrun --standalone --nproc-per-node=4 benchmarks/nvme.py \
+  --bf16 "$BF16" --fp8 "$FP8" --nvfp4 "$NVFP4" --repeats 3
+```
+
+Each repeat starts with a new read-only direct fio measurement on the largest
+BF16 shards. The first JSON line of the repeat reports the rates. Each reader
+uses a distinct shard at queue depth 32. The sweep uses
+1 MiB reads with one, two and four readers, then 8 MiB reads with four readers.
+Each sample runs for five seconds after one second of warmup. The fastest
+sample is a measured reference for this volume. Percentages can exceed 100%.
+
+The next lines cover the nine combinations serially. Each active rank keeps
+all tensors from `safe_open` on its GPU and checks names and total bytes against
+the index. The URING backend uses direct I/O. Timings exclude process group
+setup and start with the first constructor. The last rank to finish each
+stage sets the boundary for planning, opening, iteration and synchronized
+close. Native timers overlap these stages.
+
+- `disk_GBps` and `fio_pct` use the block device's read counter over the full
+  load. Unrelated I/O on the same device affects this measurement.
+- `pipeline_GBps` and `pipeline_fio_pct` use the sum of loader read bytes from
+  first context entry through last delivery. Reads overlap opening and GPU
+  transfers. Alignment can increase reads beyond the single-copy payload.
+  Bytes sent between GPUs are reported separately.
