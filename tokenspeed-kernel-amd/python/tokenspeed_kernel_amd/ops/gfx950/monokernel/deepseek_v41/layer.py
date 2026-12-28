@@ -382,7 +382,7 @@ def ffn_plan(
                 reads=("xdn",),
             ),
         )
-    return Plan(
+    plan = Plan(
         grid=GRID,
         stages=stages,
         regions=regions,
@@ -407,6 +407,23 @@ def ffn_plan(
         + ((("imf", "xdn", "qgf") + moe_input.FLAGS) if dims.world > 1 else ()),
         dims=dims,
         token_parallel=token_parallel,
+    )
+    if _att_zs(dims):
+        # att's zero-sentinel states past every row count's rows.
+        plan = replace(
+            plan, fixed=core.fixed(dims.world), fixed_base=MAX_ROWS * plan.row_pairs
+        )
+    return plan
+
+
+def _att_zs(dims: Dims) -> bool:
+    """Whether a plain front's att hands atc its tiles' states as
+    zero-sentinel words (``core.att_zs``; a knob while it is measured, with
+    the spread wqb)."""
+    return (
+        dims.world == 4
+        and os.environ.get("TOKENSPEED_DSV41_MONOKERNEL_WQB_SPREAD", "0") == "1"
+        and os.environ.get("TOKENSPEED_DSV41_MONOKERNEL_ATT_ZS", "0") == "1"
     )
 
 
@@ -714,6 +731,26 @@ def layer_plan(
         )
         for stage in rest.stages
     )
+    if bases and _att_zs(dims) and core.zs_groups(core.tiles(*core_widths)):
+        # att's states as zero-sentinel words (core.att_zs): no flag, and
+        # atc, their one reader, zeroes them.
+        old = ("atp", "atf")
+        stages = tuple(
+            (
+                replace(stage, writes=("atz",))
+                if stage.name == "att"
+                else (
+                    replace(
+                        stage,
+                        reads=tuple(r for r in stage.reads if r not in old) + ("atz",),
+                        clears=("atz",),
+                    )
+                    if stage.name == "atc"
+                    else stage
+                )
+            )
+            for stage in stages
+        )
     return Plan(
         grid=GRID,
         stages=stages,
@@ -725,6 +762,8 @@ def layer_plan(
         flags=rest.flags,
         dims=dims,
         token_parallel=token_parallel,
+        fixed=rest.fixed,
+        fixed_base=rest.fixed_base,
     )
 
 

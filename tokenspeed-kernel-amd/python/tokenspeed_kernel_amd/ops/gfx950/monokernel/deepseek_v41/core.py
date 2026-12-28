@@ -66,6 +66,8 @@ DIM_BLOCKS = gl.constexpr(8)  # HEAD_DIM / DIM_BLOCK
 XO8P_GROUP = gl.constexpr(8 * 512 // 4 + 8 * 512 // 32)
 # Key tiles a row at most: the 128-row window and the 512 top-k rows.
 MAX_TILES = 10
+# Rows of att's zero-sentinel states (att_zs).
+ZS_ROWS = gl.constexpr(8)
 
 
 def local_heads(world: int) -> int:
@@ -106,6 +108,42 @@ def regions(world: int, nt: int) -> tuple[tuple[str, int], ...]:
         # another: its code words, then an exponent a word (wo_a polls them).
         ("xo8p", heads // 8 * int(XO8P_GROUP)),
     )
+
+
+@gluon.constexpr_function
+def zs_tile_words(world):
+    """Words of one att task's zero-sentinel state (:func:`att_zs`): its
+    ``P V`` as BF16 pairs [heads, 256], then for each atc dim block its own
+    copy of (max, sum) a head."""
+    heads = 64 // world
+    return heads * int(HEAD_DIM) // 2 + int(DIM_BLOCKS) * 2 * heads
+
+
+def fixed(world: int) -> tuple[tuple[str, int], ...]:
+    """The fixed region of att's zero-sentinel states: ``ZS_ROWS`` rows of
+    ``MAX_TILES`` tiles."""
+    return (("atz", int(ZS_ROWS) * MAX_TILES * zs_tile_words(world) // 2),)
+
+
+@gluon.constexpr_function
+def zs_groups(nt):
+    """att's tiles as atc polls their zero-sentinel states: a power of two,
+    then the rest (a power of two or none), each split over two wave rows as
+    atc's merge splits its tiles; None when they do not split so."""
+    first = 1 << (nt.bit_length() - 1)
+    rest = nt - first
+    if first < 2 or (rest and (rest < 2 or rest & (rest - 1))):
+        return None
+    return first, rest
+
+
+@gluon.constexpr_function
+def att_zs(plan):
+    """Whether att stores its tiles' states as zero-sentinel words in
+    ``atz`` (each its own flag: no store wait, no barrier, no flag) and atc
+    polls them with its data (``layer.layer_plan``'s knob)."""
+    p = plan.plan
+    return p.has_stage("att") and "atz" in p.stage("att").writes
 
 
 def paired(rows: int, nt: int) -> bool:
@@ -993,6 +1031,7 @@ def _att_one_stage(mb, task, ops, STAGE: gl.constexpr, rows, RATIO: gl.constexpr
     HEADS: gl.constexpr = 64 // schedule.world(mb.plan)
     UW: gl.constexpr = HEADS * HEAD_DIM + 2 * HEADS
     BF16P: gl.constexpr = bf16_parts(mb.plan)
+    ZS: gl.constexpr = att_zs(mb.plan)
     row = task // NT
     tile = task % NT
     mfma: gl.constexpr = _mfma(NW)
@@ -1072,25 +1111,29 @@ def _att_one_stage(mb, task, ops, STAGE: gl.constexpr, rows, RATIO: gl.constexpr
         p_dot = gl.convert_layout(p.to(gl.bfloat16), q_dot)
         acc = cdna4.mfma(p_dot, v_dot, gl.zeros([BLOCK_H, HEAD_DIM], gl.float32, mfma))
         acc = gl.convert_layout(acc, out_layout)
-        if BF16P:
-            # BF16 at the words' first half (atc's bf16_parts read).
-            cdna4.buffer_store(
-                acc.to(gl.bfloat16),
-                mb._words("atp").to(gl.pointer_type(gl.bfloat16), bitcast=True),
-                2 * base + ((hb * BLOCK_H + oh) * HEAD_DIM)[:, None] + od[None, :],
-                cache=".wt",
-            )
-        else:
-            mb.store_words(
-                "atp",
-                base + ((hb * BLOCK_H + oh) * HEAD_DIM)[:, None] + od[None, :],
-                acc,
-            )
         sh = hb * BLOCK_H + gl.arange(0, BLOCK_H, head_layout)
-        stat = base + HEADS * HEAD_DIM + 2 * sh
-        mb.store_words("atp", stat, m)
-        mb.store_words("atp", stat + 1, total)
-    mb.raise_flag("atf", mb.row_offset(row) + tile)
+        if ZS:
+            _att_zs_put(mb, row, tile, hb, acc, m, total, sh, HEADS)
+        else:
+            if BF16P:
+                # BF16 at the words' first half (atc's bf16_parts read).
+                cdna4.buffer_store(
+                    acc.to(gl.bfloat16),
+                    mb._words("atp").to(gl.pointer_type(gl.bfloat16), bitcast=True),
+                    2 * base + ((hb * BLOCK_H + oh) * HEAD_DIM)[:, None] + od[None, :],
+                    cache=".wt",
+                )
+            else:
+                mb.store_words(
+                    "atp",
+                    base + ((hb * BLOCK_H + oh) * HEAD_DIM)[:, None] + od[None, :],
+                    acc,
+                )
+            stat = base + HEADS * HEAD_DIM + 2 * sh
+            mb.store_words("atp", stat, m)
+            mb.store_words("atp", stat + 1, total)
+    if not ZS:
+        mb.raise_flag("atf", mb.row_offset(row) + tile)
     mb.stamp(STAGE, trace.END)
 
 
@@ -1108,6 +1151,143 @@ def _inverse_rope_apply(values, dims, rows, cosine, sine, rope, dim_base):
     return gl.where(rope[None, :], rotated, value).to(gl.bfloat16)
 
 
+@gluon.constexpr_function
+def _zs_dims(plan):
+    """(words of a tile's state, tiles a row, att's first tile group, the
+    rest) of ``atz`` (:func:`att_zs`, :func:`zs_groups`)."""
+    p = plan.plan
+    words = zs_tile_words(p.dims.world)
+    first, rest = zs_groups(p.stage("att").tasks // p.rows)
+    return (words, dict(p.fixed)["atz"] * 2 // (int(ZS_ROWS) * words), first, rest)
+
+
+@gluon.constexpr_function
+def _zs_layout(num_warps, last):
+    """atc's view of att's zero-sentinel states, [i, w, head, ``last``] for
+    tile ``2 i + w``: the tiles over two wave rows and a thread's registers
+    as atc's merge splits them, ``last`` words or dims a head over 16 lanes
+    (2 or 4 a lane)."""
+    return gl.BlockedLayout(
+        [1, 1, 1, 4 if last == 64 else 2],
+        [1, 1, 4, 16],
+        [1, 2, num_warps // 2, 1],
+        [3, 2, 1, 0],
+    )
+
+
+@gluon.jit
+def _att_zs_put(mb, row, tile, hb, acc, m, total, sh, HEADS: gl.constexpr):
+    """Store att tile ``tile``'s state of heads ``16 hb ..`` (``acc``, a lane
+    4 consecutive dims) as zero-sentinel words in ``atz``: its ``P V`` as
+    BF16 pairs (the even dim low), then (max, sum) a head once for each atc
+    dim block."""
+    ZD: gl.constexpr = _zs_dims(mb.plan)
+    base = (row * ZD[1] + tile) * ZD[0]
+    even, odd = gl.split(gl.reshape(acc, [BLOCK_H, HEAD_DIM // 2, 2]))
+    word = (even.to(gl.bfloat16).to(gl.int16, bitcast=True).to(gl.int32) & 0xFFFF) | (
+        odd.to(gl.bfloat16).to(gl.int16, bitcast=True).to(gl.int32) << 16
+    )
+    wl: gl.constexpr = word.type.layout
+    wh = hb * BLOCK_H + gl.arange(0, BLOCK_H, gl.SliceLayout(1, wl))
+    ww = gl.arange(0, HEAD_DIM // 2, gl.SliceLayout(0, wl))
+    mb.store_zs("atz", base + (wh * (HEAD_DIM // 2))[:, None] + ww[None, :], word)
+    stat = base + HEADS * (HEAD_DIM // 2) + 2 * sh
+    for db in gl.static_range(DIM_BLOCKS):
+        mb.store_zs("atz", stat + db * (2 * HEADS), m)
+        mb.store_zs("atz", stat + db * (2 * HEADS) + 1, total)
+
+
+@gluon.jit
+def _zs_index(row, hb, db, N: gl.constexpr, LO: gl.constexpr, LAST: gl.constexpr, plan):
+    """Word indices in ``atz`` of tiles ``LO .. LO + N - 1`` of row ``row``
+    (:func:`_zs_layout`): with ``LAST`` 32 the ``P V`` words of heads ``16
+    hb ..`` and dims ``64 db ..``; with 2 atc dim block ``db``'s (max, sum)
+    a head."""
+    ZD: gl.constexpr = _zs_dims(plan)
+    HEADS: gl.constexpr = 64 // schedule.world(plan)
+    layout: gl.constexpr = _zs_layout(gl.num_warps(), LAST)
+    tl3: gl.constexpr = gl.SliceLayout(3, layout)
+    i = gl.arange(0, N // 2, gl.SliceLayout(1, gl.SliceLayout(2, tl3)))
+    w = gl.arange(0, 2, gl.SliceLayout(0, gl.SliceLayout(2, tl3)))
+    h = hb * BLOCK_H + gl.arange(0, BLOCK_H, gl.SliceLayout(0, gl.SliceLayout(1, tl3)))
+    k = gl.arange(
+        0, LAST, gl.SliceLayout(0, gl.SliceLayout(1, gl.SliceLayout(2, layout)))
+    )
+    tile = (row * ZD[1] + LO + 2 * i[:, None] + w[None, :]) * ZD[0]
+    if LAST == 2:
+        at = HEADS * (HEAD_DIM // 2) + db * (2 * HEADS) + 2 * h
+    else:
+        at = h * (HEAD_DIM // 2) + db * (DIM_BLOCK // 2)
+    return tile[:, :, None, None] + at[None, None, :, None] + k[None, None, None, :]
+
+
+@gluon.jit
+def _zs_values(words, N: gl.constexpr):
+    """FP32 [N / 2, 2, 16, 64] of polled BF16 pair words [N / 2, 2, 16, 32]."""
+    lo = (words << 16).to(gl.float32, bitcast=True)
+    hi = (words & -65536).to(gl.float32, bitcast=True)
+    return gl.convert_layout(
+        gl.reshape(gl.join(lo, hi), [N // 2, 2, BLOCK_H, DIM_BLOCK]),
+        _zs_layout(gl.num_warps(), 64),
+    )
+
+
+@gluon.jit
+def _zs_split(stats):
+    """(max, sum) [N / 2, 2, 16] of polled stat words [N / 2, 2, 16, 2]."""
+    sl: gl.constexpr = gl.SliceLayout(3, _zs_layout(gl.num_warps(), 64))
+    m, t = gl.split(stats)
+    return (
+        gl.convert_layout(m.to(gl.float32, bitcast=True), sl),
+        gl.convert_layout(t.to(gl.float32, bitcast=True), sl),
+    )
+
+
+@gluon.jit
+def _atc_zs_states(
+    mb, row, hb, db, sink, out_layout: gl.constexpr, STAGE: gl.constexpr
+):
+    """atc task (row, hb, db)'s tiles from att's zero-sentinel words (one
+    poll, :func:`att_zs`), merged as the flag path merges them and in its
+    order: a lane's tiles of a wave row in turn, then the two rows.
+    Returns the unnormalized merge [16, 64] in ``out_layout``, the total and
+    the polled words' indices, which atc zeroes past their last use."""
+    ZD: gl.constexpr = _zs_dims(mb.plan)
+    NA: gl.constexpr = ZD[2]
+    NB: gl.constexpr = ZD[3]
+    sl: gl.constexpr = gl.SliceLayout(3, _zs_layout(gl.num_warps(), 64))
+    hl: gl.constexpr = gl.SliceLayout(0, gl.SliceLayout(1, sl))
+    va = _zs_index(row, hb, db, NA, 0, 32, mb.plan)
+    sa = _zs_index(row, hb, db, NA, 0, 2, mb.plan)
+    if NB > 0:
+        vb = _zs_index(row, hb, db, NB, NA, 32, mb.plan)
+        sb = _zs_index(row, hb, db, NB, NA, 2, mb.plan)
+        got = mb.poll_mixed(("atz", "atz", "atz", "atz"), (va, sa, vb, sb))
+        idx = (va, sa, vb, sb)
+    else:
+        got = mb.poll_mixed(("atz", "atz"), (va, sa))
+        idx = (va, sa)
+    mb.stamp(STAGE, trace.READY)
+    ma, ta = _zs_split(got[1])
+    frame = gl.max(gl.max(ma, axis=1), axis=0)
+    if NB > 0:
+        mx_b, tb = _zs_split(got[3])
+        frame = gl.maximum(frame, gl.max(gl.max(mx_b, axis=1), axis=0))
+    sink = gl.convert_layout(sink, hl)
+    frame = gl.maximum(frame, sink)
+    frame = gl.where(frame > -float("inf"), frame, 0.0)
+    wa = gl.exp(ma - frame[None, None, :])
+    tot = gl.sum(ta * wa, axis=0)
+    acc = gl.sum(_zs_values(got[0], NA) * wa[:, :, :, None], axis=0)
+    if NB > 0:
+        wb = gl.exp(mx_b - frame[None, None, :])
+        tot = tot + gl.sum(tb * wb, axis=0)
+        acc = acc + gl.sum(_zs_values(got[2], NB) * wb[:, :, :, None], axis=0)
+    total = gl.exp(sink - frame) + gl.convert_layout(gl.sum(tot, axis=0), hl)
+    merged = gl.convert_layout(gl.sum(acc, axis=0), out_layout)
+    return merged, total, idx
+
+
 @gluon.jit
 def atc_stage(mb, task, ops, STAGE: gl.constexpr):
     """Run task ``task`` of atc.
@@ -1122,14 +1302,12 @@ def atc_stage(mb, task, ops, STAGE: gl.constexpr):
     NTP: gl.constexpr = 8 if NT <= 8 else 16
     HEADS: gl.constexpr = 64 // schedule.world(mb.plan)
     HB: gl.constexpr = HEADS // BLOCK_H
-    UW: gl.constexpr = HEADS * HEAD_DIM + 2 * HEADS
     # Dim blocks a head block: DIM_BLOCKS, or 4 (paired).
     DB: gl.constexpr = schedule.stage_tasks(mb.plan, "atc") // (R * HB)
     DIM_B: gl.constexpr = HEAD_DIM // DB
     row = task // (HB * DB)
     hb = task // DB % HB
     db = task % DB
-    lanes: gl.constexpr = mailbox.lane_layout(NW)
     layout: gl.constexpr = gl.BlockedLayout(
         [1, 1, 4], [1, 4, 16], [2, NW // 2, 1], [2, 1, 0]
     )
@@ -1149,6 +1327,49 @@ def atc_stage(mb, task, ops, STAGE: gl.constexpr):
     pair = gl.where(rope, (dims - (HEAD_DIM - ROPE_DIM)) // 2, 0)
     cosine = gl.load(rope_row + pair, mask=rope, other=1.0)
     sine = gl.load(rope_row + ROPE_DIM // 2 + pair, mask=rope, other=0.0)
+    ZS: gl.constexpr = att_zs(mb.plan)
+    if ZS:
+        merged, total, zs = _atc_zs_states(mb, row, hb, db, sink, out_layout, STAGE)
+    else:
+        merged, total = _atc_flag_states(
+            mb, row, hb, db, sink, splits, heads, layout, NT, HEADS, DIM_B, STAGE
+        )
+    scale = gl.convert_layout(
+        gl.where(total > 0.0, 1.0 / total, 0.0), gl.SliceLayout(1, out_layout)
+    )
+    result = (merged * scale[:, None]).to(gl.bfloat16)
+    out_heads = hb * BLOCK_H + gl.arange(0, BLOCK_H, gl.SliceLayout(1, out_layout))
+    if db == DB - 1:
+        result = _inverse_rope_apply(
+            result, dims, out_heads, cosine, sine, rope, db * DIM_B
+        )
+    _atc_outputs(mb, row, hb, db, result, dims, out_heads, layout2, R, HEADS, DB, DIM_B)
+    if ZS:
+        for k in gl.static_range(len(zs)):
+            mb.rearm_zs("atz", zs[k])
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def _atc_flag_states(
+    mb,
+    row,
+    hb,
+    db,
+    sink,
+    splits,
+    heads,
+    layout: gl.constexpr,
+    NT: gl.constexpr,
+    HEADS: gl.constexpr,
+    DIM_B: gl.constexpr,
+    STAGE: gl.constexpr,
+):
+    """atc task (row, hb, db)'s tiles after att's flags (``atp``, ``atf``),
+    merged: the unnormalized merge and the total."""
+    NW: gl.constexpr = gl.num_warps()
+    UW: gl.constexpr = HEADS * HEAD_DIM + 2 * HEADS
+    lanes: gl.constexpr = mailbox.lane_layout(NW)
     flags = gl.minimum(gl.arange(0, 64 * NW, lanes), NT - 1)
     mb.poll_flags("atf", mb.row_offset(row) + flags)
     gl.barrier()
@@ -1199,15 +1420,29 @@ def atc_stage(mb, task, ops, STAGE: gl.constexpr):
     weight = gl.exp(smax - frame[None, :])
     total = gl.exp(sink - frame) + gl.sum(ssum * weight, axis=0)
     merged = gl.sum(values.to(gl.float32) * weight[:, :, None], axis=0)
-    scale = gl.convert_layout(
-        gl.where(total > 0.0, 1.0 / total, 0.0), gl.SliceLayout(1, out_layout)
-    )
-    result = (merged * scale[:, None]).to(gl.bfloat16)
-    out_heads = hb * BLOCK_H + gl.arange(0, BLOCK_H, gl.SliceLayout(1, out_layout))
-    if db == DB - 1:
-        result = _inverse_rope_apply(
-            result, dims, out_heads, cosine, sine, rope, db * DIM_B
-        )
+    return merged, total
+
+
+@gluon.jit
+def _atc_outputs(
+    mb,
+    row,
+    hb,
+    db,
+    result,
+    dims,
+    out_heads,
+    layout2: gl.constexpr,
+    R: gl.constexpr,
+    HEADS: gl.constexpr,
+    DB: gl.constexpr,
+    DIM_B: gl.constexpr,
+):
+    """Publish atc task (row, hb, db)'s BF16 output ``result``: ``xo``, then
+    wo_a's input (``xo8p``'s tagged pairs up to 8 rows, else ``xo8`` under
+    the ``xof`` flag)."""
+    NW: gl.constexpr = gl.num_warps()
+    lanes: gl.constexpr = mailbox.lane_layout(NW)
     xo = mb._words("xo").to(gl.pointer_type(gl.bfloat16), bitcast=True)
     cdna4.buffer_store(
         result,
@@ -1274,7 +1509,6 @@ def atc_stage(mb, task, ops, STAGE: gl.constexpr):
             cache=".wt",
         )
         mb.raise_flag("xof", mb.row_offset(row) + hb * DB + db)
-    mb.stamp(STAGE, trace.END)
 
 
 @gluon.jit
