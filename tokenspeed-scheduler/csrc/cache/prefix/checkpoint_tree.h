@@ -40,6 +40,8 @@
 
 namespace tokenspeed {
 
+struct CacheCoordinatorTestAccess;
+
 struct CheckpointUseEvent {
     enum class Cause { kAcquire, kPeerUse, kLastRelease };
     ContentHash hash;
@@ -415,6 +417,8 @@ public:
     bool Contains(const ContentHash& hash) const { return nodes_.contains(hash); }
 
 private:
+    friend struct CacheCoordinatorTestAccess;
+
     // One full page of tokens, shared by every checkpoint whose prefix holds it.
     struct PrefixSegment {
         ContentHash hash;

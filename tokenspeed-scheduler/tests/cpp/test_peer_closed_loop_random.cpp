@@ -108,6 +108,7 @@ struct PeerOffer {
     cache::PeerLookup checkpoint;
     PeerAnswer answer;
     std::uint64_t holder_incarnation{0};
+    std::uint64_t lookup_unfreeze_gen{0};
 };
 
 PeerOffer MakePeerOffer(const Scheduler& holder, const PeerLookupRequest& request, std::size_t pending_new_leases,
@@ -273,6 +274,7 @@ struct ActiveTarget {
     Stage stage{Stage::kPendingPin};
     bool pin_succeeded{false};
     bool holder_restarted{false};
+    std::uint64_t lookup_unfreeze_gen{0};
     std::int32_t due_round{0};
     std::int32_t retire_due_round{0};
 };
@@ -307,6 +309,7 @@ struct NodeDriver {
         std::int32_t due{0};
         std::uint64_t op_id{0};
         AckKind kind{AckKind::kWriteBack};
+        std::vector<std::pair<std::uint32_t, std::int32_t>> host_dst_slots;
     };
 
     struct LiveRequest {
@@ -397,6 +400,24 @@ struct NodeDriver {
         return id;
     }
 
+    void AssertNoInFlightHostWriteAlias(std::uint32_t group_id, std::int32_t host_block_id, std::int32_t round,
+                                        std::uint64_t lease_id) const {
+        for (const Ack& ack : acks) {
+            if (ack.kind != AckKind::kWriteBack && ack.kind != AckKind::kDiskRead) {
+                continue;
+            }
+            for (const auto& [dst_group, dst_block] : ack.host_dst_slots) {
+                if (dst_group == group_id && dst_block == host_block_id) {
+                    const char* op_name = ack.kind == AckKind::kWriteBack ? "WriteBackBatch" : "DiskRead";
+                    throw std::logic_error(label + " round " + std::to_string(round) + ": Isolation violated — " +
+                                           op_name + " op " + std::to_string(ack.op_id) +
+                                           " overlaps active/frozen peer target (" + std::to_string(group_id) + ", " +
+                                           std::to_string(host_block_id) + ") of lease " + std::to_string(lease_id));
+                }
+            }
+        }
+    }
+
     void RecordPlanAcks(const ExecutionPlan& plan, std::int32_t round, std::mt19937& rng,
                         const std::map<std::uint64_t, ActiveTarget>* active_dma_targets) {
         auto rand_delay = [&](int lo, int hi_exclusive) {
@@ -425,13 +446,19 @@ struct NodeDriver {
             }
             if (const auto* wb = std::get_if<WriteBackBatch>(cache_op)) {
                 for (std::size_t i = 0; i < wb->op_ids.size(); ++i) {
+                    std::vector<std::pair<std::uint32_t, std::int32_t>> dst_slots;
+                    dst_slots.reserve(wb->dst_pages[i].size());
                     for (std::size_t row = 0; row < wb->dst_pages[i].size(); ++row) {
-                        assert_no_dma_alias(wb->group_ids[i][row], wb->dst_pages[i][row], "WriteBackBatch");
+                        const std::uint32_t gid = wb->group_ids[i][row];
+                        const std::int32_t bid = wb->dst_pages[i][row];
+                        assert_no_dma_alias(gid, bid, "WriteBackBatch");
+                        dst_slots.emplace_back(gid, bid);
                     }
                     acks.push_back(Ack{
                         .due = round + rand_delay(0, 3),
                         .op_id = wb->op_ids[i],
                         .kind = AckKind::kWriteBack,
+                        .host_dst_slots = std::move(dst_slots),
                     });
                 }
             } else if (const auto* load = std::get_if<LoadBackBatch>(cache_op)) {
@@ -460,14 +487,20 @@ struct NodeDriver {
                 }
             } else if (const auto* disk = std::get_if<DiskOperation>(cache_op)) {
                 if (disk->kind == DiskOpKind::kRead) {
+                    std::vector<std::pair<std::uint32_t, std::int32_t>> dst_slots;
+                    dst_slots.reserve(disk->host_blocks.size());
                     for (std::size_t i = 0; i < disk->host_blocks.size(); ++i) {
-                        assert_no_dma_alias(disk->group_ids[i], disk->host_blocks[i], "DiskRead");
+                        const std::uint32_t gid = disk->group_ids[i];
+                        const std::int32_t bid = disk->host_blocks[i];
+                        assert_no_dma_alias(gid, bid, "DiskRead");
+                        dst_slots.emplace_back(gid, bid);
                     }
                     ++disk_reads;
                     acks.push_back(Ack{
                         .due = round + rand_delay(0, 3),
                         .op_id = disk->op_id,
                         .kind = AckKind::kDiskRead,
+                        .host_dst_slots = std::move(dst_slots),
                     });
                 } else {
                     ++disk_writes;
@@ -717,6 +750,7 @@ struct NodeDriver {
 struct PendingLookup {
     PeerLookupRequest request;
     std::uint64_t holder_incarnation{0};
+    std::uint64_t issued_unfreeze_gen{0};
     std::int32_t answer_due_round{0};
     bool drop_answer{false};
 };
@@ -757,6 +791,7 @@ struct PeerDualLoop {
     std::uint64_t post_unfreeze_recoveries{0};
     std::uint64_t holder_restarts{0};
     std::uint64_t landed_tokens{0};
+    std::uint64_t unfreeze_generation{0};
     bool awaiting_post_freeze_recovery{false};
 
     int Rand(int lo, int hi_exclusive) { return std::uniform_int_distribution<int>(lo, hi_exclusive - 1)(rng); }
@@ -778,11 +813,11 @@ struct PeerDualLoop {
           write_back(ResolveWriteBack(seed, knobs)),
           holder("H", BuildNodeConfig("holder", knobs.holder_role, holder_incarnation, knobs.hybrid, knobs.gds,
                                       write_back, knobs.holder_disk, knobs.versioned_shards,
-                                      /*deferred_decode_state=*/knobs.hybrid && (seed % 2 == 0), knobs.kv_shards,
+                                      /*deferred_decode_state=*/knobs.hybrid && ((seed / 2) % 2 == 0), knobs.kv_shards,
                                       knobs.holder_device_pages, knobs.holder_host_pages, knobs.disk_pages,
                                       /*force_retraction_interval=*/
-                                      knobs.enable_retraction && (seed % 2 == 0) ? 5 : 0,
-                                      /*capacity_retraction=*/knobs.enable_retraction && (seed % 2 == 1))),
+                                      knobs.enable_retraction && (seed % 3 == 0) ? 5 : 0,
+                                      /*capacity_retraction=*/knobs.enable_retraction && (seed % 3 == 1))),
           reader("R", BuildNodeConfig(
                           "reader", knobs.reader_role, /*incarnation=*/11, knobs.hybrid, knobs.gds, write_back,
                           knobs.reader_disk, knobs.versioned_shards,
@@ -824,6 +859,7 @@ struct PeerDualLoop {
                 expected_frozen_blocks += target.slots.size();
             }
             for (const TargetSlot& slot : target.slots) {
+                reader.AssertNoInFlightHostWriteAlias(slot.group_id, slot.block_id, round, lease_id);
                 if (!seen_slots.emplace(slot.group_id, slot.block_id).second) {
                     throw std::logic_error("round " + std::to_string(round) +
                                            ": Isolation violated — duplicate active/frozen target slot (" +
@@ -934,20 +970,7 @@ struct PeerDualLoop {
     void CheckBothOracles() const {
         for (const NodeDriver* node : {&holder, &reader}) {
             const std::vector<std::string> violations = SchedulerInvariantViolations(*node->scheduler);
-            // While GDS has an active PeerHostLanding or Disk prefetch,
-            // CacheCoordinator::TrackRecoveryMetadata legitimately holds a
-            // BoundaryTree::Hold and CheckpointTree::MetadataHold before the
-            // Host entries are published. Those holds must disappear once
-            // StoragePending() clears (checked strictly at drain and on every
-            // idle-storage check).
-            const bool allow_recovery_metadata_holds =
-                node->config.prefix_cache_evict_policy == "gds" && node->scheduler->StoragePending();
             for (const std::string& violation : violations) {
-                if (allow_recovery_metadata_holds &&
-                    (violation.starts_with("nothing holds the node ") ||
-                     violation.starts_with("the checkpoint tree tracks the unheld checkpoint "))) {
-                    continue;
-                }
                 const Scheduler::PeerStats ps = node->scheduler->GetPeerStats();
                 throw std::logic_error(node->label + " round " + std::to_string(round) + ": " + violation +
                                        " (landing_reqs=" + std::to_string(ps.landing_requests) +
@@ -975,20 +998,24 @@ struct PeerDualLoop {
             if (dest.tier != CacheTier::kHost) {
                 throw std::logic_error("round " + std::to_string(round) + ": Reader peer destination is not kHost");
             }
+            reader.AssertNoInFlightHostWriteAlias(dest.group_id, dest.block_id, round, fetch.lease.id);
             const CacheBlockLocation loc = LocationFromBlockId(*host_pool, dest.group_id, dest.block_id);
             slots.push_back(TargetSlot{.group_id = dest.group_id, .block_id = dest.block_id, .location = loc});
         }
+        const std::uint64_t lookup_unfreeze_gen = offer ? offer->lookup_unfreeze_gen : 0;
         const bool defer_pin = Uniform() < 0.4;
-        const auto [_, inserted] = active_targets.emplace(fetch.lease.id, ActiveTarget{
-                                                                              .request_id = fetch.request_id,
-                                                                              .lease = fetch.lease,
-                                                                              .begin_tokens = fetch.begin_tokens,
-                                                                              .end_tokens = fetch.end_tokens,
-                                                                              .slots = std::move(slots),
-                                                                              .offer = std::move(offer),
-                                                                              .stage = ActiveTarget::Stage::kPendingPin,
-                                                                              .due_round = round + (defer_pin ? 1 : 0),
-                                                                          });
+        const auto [_, inserted] =
+            active_targets.emplace(fetch.lease.id, ActiveTarget{
+                                                       .request_id = fetch.request_id,
+                                                       .lease = fetch.lease,
+                                                       .begin_tokens = fetch.begin_tokens,
+                                                       .end_tokens = fetch.end_tokens,
+                                                       .slots = std::move(slots),
+                                                       .offer = std::move(offer),
+                                                       .stage = ActiveTarget::Stage::kPendingPin,
+                                                       .lookup_unfreeze_gen = lookup_unfreeze_gen,
+                                                       .due_round = round + (defer_pin ? 1 : 0),
+                                                   });
         if (!inserted) {
             throw std::logic_error("round " + std::to_string(round) + ": duplicate active target lease id " +
                                    std::to_string(fetch.lease.id));
@@ -1061,6 +1088,7 @@ struct PeerDualLoop {
             pending_lookups.push_back(PendingLookup{
                 .request = req,
                 .holder_incarnation = holder_incarnation,
+                .issued_unfreeze_gen = unfreeze_generation,
                 .answer_due_round = round + Rand(0, 3),
                 .drop_answer = drop,
             });
@@ -1090,6 +1118,7 @@ struct PeerDualLoop {
             }
             PeerOffer offer = MakePeerOffer(*holder.scheduler, item.request, active_pins.size(),
                                             /*include_disk=*/knobs.holder_disk, holder_incarnation);
+            offer.lookup_unfreeze_gen = item.issued_unfreeze_gen;
             const bool synthetic_miss = Uniform() < 0.05;
             const std::int32_t answered_tokens = synthetic_miss ? 0 : offer.answer.num_tokens;
             ExecutionEvent answered;
@@ -1194,6 +1223,7 @@ struct PeerDualLoop {
                     continue;
                 }
                 if (const auto pin_it = active_pins.find(lease_id); pin_it != active_pins.end()) {
+                    VerifyIntegrity();
                     if (pin_it->second.holder_incarnation == holder_incarnation) {
                         if (!holder.scheduler->ClosePeerOffer(target.lease, holder.peer_now_us)) {
                             throw std::logic_error("Holder ClosePeerOffer returned false");
@@ -1244,18 +1274,29 @@ struct PeerDualLoop {
                 const bool succeed =
                     target.pin_succeeded && !target.holder_restarted && (draining || Uniform() >= 0.12);
                 const std::int32_t confirmed = succeed ? target.end_tokens : 0;
+                const std::uint64_t target_lookup_unfreeze_gen = target.lookup_unfreeze_gen;
+                const bool request_alive_before = reader.live.contains(target.request_id) &&
+                                                  reader.scheduler->RequestTokenSize(target.request_id) >= 0;
+                const Scheduler::PeerStats before_stats = reader.scheduler->GetPeerStats();
                 ExecutionEvent done;
                 done.With(cache::PeerFetchDone{
                     .request_id = target.request_id, .num_tokens = confirmed, .lease = target.lease, .frozen = false});
                 reader.scheduler->Advance(done);
-                if (succeed) {
-                    landed_tokens += static_cast<std::uint64_t>(std::max(0, target.end_tokens - target.begin_tokens));
-                    if (awaiting_post_freeze_recovery) {
+                const Scheduler::PeerStats after_stats = reader.scheduler->GetPeerStats();
+                const std::uint64_t delta_landed = after_stats.landed_tokens - before_stats.landed_tokens;
+                const bool accepted = succeed && request_alive_before && delta_landed > 0 &&
+                                      after_stats.unused_host_landings == before_stats.unused_host_landings &&
+                                      after_stats.failed_landings == before_stats.failed_landings &&
+                                      after_stats.landing_requests == before_stats.landing_requests;
+                it = active_targets.erase(it);
+                if (accepted) {
+                    landed_tokens += delta_landed;
+                    if (awaiting_post_freeze_recovery && !HasFrozenTargets() &&
+                        target_lookup_unfreeze_gen == unfreeze_generation) {
                         ++post_unfreeze_recoveries;
                         awaiting_post_freeze_recovery = false;
                     }
                 }
-                it = active_targets.erase(it);
                 continue;
             }
 
@@ -1290,6 +1331,7 @@ struct PeerDualLoop {
                 throw std::logic_error("round " + std::to_string(round) +
                                        ": Finality violated — Reader retained frozen targets after all retired");
             }
+            ++unfreeze_generation;
             awaiting_post_freeze_recovery = true;
         }
     }
@@ -1476,12 +1518,16 @@ struct PeerDualLoop {
         reader.Acknowledge(round, rng, /*everything=*/draining);
     }
 
-    // Guarantees Finality (NoPermanentFreeze) is proven actively whenever any
-    // versioned target froze during the run: after every frozen target retires,
-    // a new peer-hinted request must look up and complete a landing within
-    // bounded rounds.
+    // Guarantees Finality (NoPermanentFreeze) is proven actively for the latest
+    // freeze episode: after the last frozen target retires, require either
+    // verified main-loop evidence (a fresh lookup issued after retirement plus
+    // a confirmed, accepted reader landing for that request) or this bounded
+    // probe confirming its own fresh lookup and accepted Host landing.
     void VerifyPostFreezeRecovery() {
-        if (!knobs.versioned_shards || frozen_events == 0 || post_unfreeze_recoveries > 0) {
+        if (!knobs.versioned_shards || frozen_events == 0) {
+            return;
+        }
+        if (!HasFrozenTargets() && !awaiting_post_freeze_recovery) {
             return;
         }
         // First retire any still-frozen or in-flight targets cleanly.
@@ -1497,14 +1543,15 @@ struct PeerDualLoop {
         // Clear pending lookups/reserves and drain Holder so the recovery warm prefix is never evicted.
         RelayLookups(/*draining=*/true);
         ProcessAsyncReserves(/*draining=*/true);
+        answered_offers.clear();
         for (int step = 0; step < 60 && (!holder.live.empty() || !holder.stopping.empty() || !holder.pending.empty() ||
                                          !holder.acks.empty());
              ++step) {
             ++round;
             StepHolder(/*draining=*/true);
         }
-        // Warm a fresh prefix on Holder (no random aborts or flushes).
-        const std::vector<std::int32_t> probe_prefix = MakeAlignedTokens(3, kP, 50000 + round * 20);
+        // Warm a fresh disjoint prefix on Holder (no random aborts or flushes).
+        const std::vector<std::int32_t> probe_prefix = MakeAlignedTokens(3, kP, 500000 + round * 20);
         const std::string warm_id = holder.SubmitPrompt(probe_prefix, /*max_new=*/1, /*peer_holder=*/"");
         for (int step = 0; step < 20 && (holder.live.contains(warm_id) || !holder.acks.empty()); ++step) {
             ++round;
@@ -1517,11 +1564,12 @@ struct PeerDualLoop {
 
         std::vector<std::int32_t> probe_prompt = probe_prefix;
         probe_prompt.insert(probe_prompt.end(), {99101, 99102});
+        const std::vector<std::string> probe_hashes = reader.scheduler->PrefixHashesForTokens(probe_prompt);
         const std::string probe_id = reader.SubmitPrompt(probe_prompt, /*max_new=*/1, /*peer_holder=*/"holder");
-        const std::uint64_t lookups_before = lookups_issued;
-        const std::uint64_t landed_before = landed_tokens;
+        bool probe_lookup_seen = false;
+        bool probe_landing_accepted = false;
 
-        for (int step = 0; step < kMaxRecoveryRounds && landed_tokens == landed_before; ++step) {
+        for (int step = 0; step < kMaxRecoveryRounds && !probe_landing_accepted; ++step) {
             ++round;
             reader.TickClocks(/*peer_delta_us=*/100, /*storage_delta_us=*/200);
             reader.HandlePdPeers(nullptr, rng, /*draining=*/true);
@@ -1540,15 +1588,17 @@ struct PeerDualLoop {
                     reader.scheduler->Advance(miss);
                     continue;
                 }
+                probe_lookup_seen = true;
                 PeerOffer offer = MakePeerOffer(*holder.scheduler, req, active_pins.size(),
                                                 /*include_disk=*/knobs.holder_disk, holder_incarnation);
+                offer.lookup_unfreeze_gen = unfreeze_generation;
                 ExecutionEvent ans;
                 ans.With(cache::PeerLookupAnswered{.lease = req.lease, .num_tokens = offer.answer.num_tokens});
                 reader.scheduler->Advance(ans);
                 if (offer.answer.num_tokens > 0) {
                     if (knobs.async_host_peer) {
-                        pending_async_reserves.push_back(
-                            PendingAsyncReserve{.request = req, .offer = std::move(offer), .retries_left = 8});
+                        pending_async_reserves.push_back(PendingAsyncReserve{
+                            .request = req, .offer = std::move(offer), .retries_left = kMaxRecoveryRounds});
                     } else {
                         answered_offers.insert_or_assign(req.lease.id, std::move(offer));
                     }
@@ -1585,25 +1635,48 @@ struct PeerDualLoop {
                     }
                 }
                 if (target.stage == ActiveTarget::Stage::kPinnedDma) {
-                    holder.scheduler->ClosePeerOffer(target.lease, holder.peer_now_us);
+                    VerifyIntegrity();
+                    if (!holder.scheduler->ClosePeerOffer(target.lease, holder.peer_now_us)) {
+                        throw std::logic_error("Holder ClosePeerOffer returned false during recovery probe");
+                    }
                     active_pins.erase(lease_id);
                     target.stage = ActiveTarget::Stage::kReadyToFinish;
                 }
                 if (target.stage == ActiveTarget::Stage::kReadyToFinish) {
                     const std::int32_t confirmed = target.pin_succeeded ? target.end_tokens : 0;
+                    const bool request_alive_before = reader.live.contains(target.request_id) &&
+                                                      reader.scheduler->RequestTokenSize(target.request_id) >= 0;
+                    const Scheduler::PeerStats before_stats = reader.scheduler->GetPeerStats();
                     ExecutionEvent done;
                     done.With(cache::PeerFetchDone{.request_id = target.request_id,
                                                    .num_tokens = confirmed,
                                                    .lease = target.lease,
                                                    .frozen = false});
                     reader.scheduler->Advance(done);
-                    if (target.pin_succeeded) {
-                        landed_tokens +=
-                            static_cast<std::uint64_t>(std::max(0, target.end_tokens - target.begin_tokens));
-                        ++post_unfreeze_recoveries;
-                        awaiting_post_freeze_recovery = false;
-                    }
+                    const Scheduler::PeerStats after_stats = reader.scheduler->GetPeerStats();
+                    const std::uint64_t delta_landed = after_stats.landed_tokens - before_stats.landed_tokens;
+                    const bool accepted = target.pin_succeeded && request_alive_before && delta_landed > 0 &&
+                                          after_stats.unused_host_landings == before_stats.unused_host_landings &&
+                                          after_stats.failed_landings == before_stats.failed_landings &&
+                                          after_stats.landing_requests == before_stats.landing_requests;
+                    const bool is_probe = target.request_id == probe_id;
                     it = active_targets.erase(it);
+                    if (accepted) {
+                        landed_tokens += delta_landed;
+                        if (is_probe) {
+                            const std::int32_t host_hit = SchedulerTestAccess::Coordinator(*reader.scheduler)
+                                                              .Prober()
+                                                              .ProbePrefix(probe_hashes)
+                                                              .host.num_common_tokens;
+                            if (delta_landed != static_cast<std::uint64_t>(probe_prefix.size()) ||
+                                host_hit < static_cast<std::int32_t>(probe_prefix.size())) {
+                                throw std::logic_error(
+                                    "Finality violated — recovery probe landing did not publish "
+                                    "its expected prefix on Reader");
+                            }
+                            probe_landing_accepted = true;
+                        }
+                    }
                     continue;
                 }
                 ++it;
@@ -1611,11 +1684,12 @@ struct PeerDualLoop {
             VerifyIsolation();
             VerifyIntegrity();
         }
-        if (lookups_issued == lookups_before || post_unfreeze_recoveries == 0) {
+        if (!probe_lookup_seen || !probe_landing_accepted) {
             const Scheduler::PeerStats rpeer = reader.scheduler->GetPeerStats();
             throw std::logic_error(
-                "Finality violated — Reader failed to recover peer landings after unfreeze (lookups_delta=" +
-                std::to_string(lookups_issued - lookups_before) +
+                "Finality violated — Reader failed to recover peer landings after unfreeze (probe_lookup=" +
+                std::to_string(probe_lookup_seen ? 1 : 0) +
+                ", probe_landed=" + std::to_string(probe_landing_accepted ? 1 : 0) +
                 ", warm_live=" + std::to_string(holder.live.contains(warm_id) ? 1 : 0) + ", R.froz=" +
                 std::to_string(rpeer.frozen_targets) + ", R.look=" + std::to_string(rpeer.looking_requests) +
                 ", R.land=" + std::to_string(rpeer.landing_requests) + ", R.live=" +
@@ -1623,6 +1697,8 @@ struct PeerDualLoop {
                 ", active_targets=" + std::to_string(active_targets.size()) +
                 ", pin_rej=" + std::to_string(pin_rejections) + ")");
         }
+        ++post_unfreeze_recoveries;
+        awaiting_post_freeze_recovery = false;
     }
 
     // Invariant (d) Conservation: drain both schedulers within bounded steps,
@@ -1642,6 +1718,9 @@ struct PeerDualLoop {
             ProcessAsyncReserves(/*draining=*/true);
             AdvanceActiveTargets(/*draining=*/true);
             // Release any remaining Holder pins during drain.
+            if (!active_pins.empty()) {
+                VerifyIntegrity();
+            }
             for (const auto& [lease_id, pin] : active_pins) {
                 if (pin.holder_incarnation == holder_incarnation) {
                     holder.scheduler->ClosePeerOffer(pin.lease, holder.peer_now_us);
@@ -2042,7 +2121,7 @@ TEST(PeerInvariantsTargetedTest, HolderDiskSlotGenAbaRejectsStalePinAndKeepsPinn
         BuildNodeConfig("holder", Role::kFused, /*incarnation=*/1, /*hybrid=*/false, /*gds=*/false,
                         /*write_back=*/true, /*enable_disk=*/true, /*versioned_shards=*/true,
                         /*deferred_decode_state=*/false, /*kv_shards=*/1, /*device_pages=*/9, /*host_pages=*/9,
-                        /*disk_pages=*/24, /*force_retraction_interval=*/0, /*capacity_retraction=*/false);
+                        /*disk_pages=*/8, /*force_retraction_interval=*/0, /*capacity_retraction=*/false);
     SchedulerConfig reader_cfg =
         BuildNodeConfig("reader", Role::kFused, /*incarnation=*/2, /*hybrid=*/false, /*gds=*/false,
                         /*write_back=*/true, /*enable_disk=*/false, /*versioned_shards=*/true,
@@ -2127,27 +2206,64 @@ TEST(PeerInvariantsTargetedTest, HolderDiskSlotGenAbaRejectsStalePinAndKeepsPinn
     EXPECT_FALSE(holder.scheduler->PinPeerOffer(stale_gen.checkpoint, stale_gen.answer, holder.peer_now_us));
     EXPECT_EQ(holder.scheduler->GetPeerStats().leases, 0u);
 
-    // 2. Exact Disk offer pins cleanly, blocks ClearCache, and survives heavy Disk churn.
+    // 2. Exact Disk offer pins cleanly, blocks ClearCache, and survives real Disk LRU eviction pressure.
     ASSERT_TRUE(holder.scheduler->PinPeerOffer(disk_offer.checkpoint, disk_offer.answer, holder.peer_now_us));
     EXPECT_EQ(holder.scheduler->GetPeerStats().leases, 1u);
     EXPECT_FALSE(holder.scheduler->CanClearCache());
     EXPECT_FALSE(holder.scheduler->ClearCache());
 
-    for (int i = 0; i < 6; ++i) {
-        finish_on_holder(MakeAlignedTokens(3, kP, 5000 + i * 100));
-    }
-    const CacheStore& store = SchedulerTestAccess::Coordinator(*holder.scheduler).Store();
+    const CacheCoordinator& holder_coord = SchedulerTestAccess::Coordinator(*holder.scheduler);
+    const CacheStore& store = holder_coord.Store();
+    struct PinnedDiskExpectation {
+        std::uint32_t group_id{0};
+        CacheBlockLocation location{};
+        CacheKey key{};
+        std::uint64_t slot_gen{0};
+    };
+    std::vector<PinnedDiskExpectation> expected_disk_pages;
     for (const PeerPage& page : disk_offer.answer.pages) {
         if (page.tier != CacheTier::kDisk) {
             continue;
         }
         const CacheBlockLocation loc = LocationFromBlockId(*store.DiskPool(), page.group_id, page.block_id);
-        ASSERT_TRUE(store.DiskPool()->IsOccupied(loc));
-        const auto key = store.Groups()[page.group_id].Index().KeyOf(*store.DiskPool(), loc);
+        const std::optional<CacheKey> key = store.Groups()[page.group_id].Index().KeyOf(*store.DiskPool(), loc);
         ASSERT_TRUE(key.has_value());
+        ASSERT_LT(static_cast<std::size_t>(page.slot), target_hashes.size());
+        EXPECT_EQ(key->content_hash, ContentHash{target_hashes[static_cast<std::size_t>(page.slot)]});
         const CacheBlock* block = store.Groups()[page.group_id].Index().PeekBlock(*store.DiskPool(), *key);
         ASSERT_NE(block, nullptr);
-        EXPECT_EQ(block->Generation(), page.slot_gen);
+        ASSERT_EQ(block->Location(), loc);
+        ASSERT_EQ(block->Generation(), page.slot_gen);
+        expected_disk_pages.push_back(PinnedDiskExpectation{
+            .group_id = page.group_id,
+            .location = loc,
+            .key = *key,
+            .slot_gen = page.slot_gen,
+        });
+    }
+    ASSERT_FALSE(expected_disk_pages.empty());
+
+    const std::uint64_t disk_lru_before = holder_coord.Evictor().DiskEvictions().lru.blocks;
+    for (int i = 0; i < 40 && holder_coord.Evictor().DiskEvictions().lru.blocks == disk_lru_before; ++i) {
+        finish_on_holder(MakeAlignedTokens(3, kP, 5000 + i * 100));
+    }
+    ASSERT_GT(holder_coord.Evictor().DiskEvictions().lru.blocks, disk_lru_before)
+        << "Disk churn while offer is pinned must trigger Disk LRU eviction";
+
+    for (const PinnedDiskExpectation& expected : expected_disk_pages) {
+        ASSERT_TRUE(store.DiskPool()->IsOccupied(expected.location));
+        EXPECT_EQ(store.DiskPool()->BoundGroup(expected.location.lcm_block_id), expected.group_id);
+        const PrefixCacheIndex& index = store.Groups()[expected.group_id].Index();
+        const std::optional<CacheKey> key = index.KeyOf(*store.DiskPool(), expected.location);
+        ASSERT_TRUE(key.has_value());
+        EXPECT_EQ(*key, expected.key);
+        const CacheBlock* block = index.PeekBlock(*store.DiskPool(), expected.key);
+        ASSERT_NE(block, nullptr);
+        EXPECT_EQ(block->Location(), expected.location);
+        EXPECT_EQ(block->Generation(), expected.slot_gen);
+        const auto snapshot = index.Inspect(*store.DiskPool(), expected.key);
+        ASSERT_TRUE(snapshot.has_value());
+        EXPECT_TRUE(snapshot->pinned);
     }
     EXPECT_TRUE(SchedulerInvariantViolations(*holder.scheduler).empty());
 

@@ -50,6 +50,8 @@
 
 namespace tokenspeed {
 
+struct CacheCoordinatorTestAccess;
+
 // The tree of published prefix boundaries, shared by every tier: one node per
 // content hash some tier indexes or an eviction write-back is bringing to the
 // Host, linked to the chain hash of the page before it (a tail to its prior;
@@ -366,6 +368,7 @@ public:
     private:
         friend class BoundaryTree;
         friend class Hold;
+        friend struct CacheCoordinatorTestAccess;
 
         void rekeyDeviceSegment() noexcept {
             const auto& members = device_segment_->second.members;
