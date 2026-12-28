@@ -171,8 +171,11 @@ class StorageRuntimeConfig:
         )
 
 
+_KV_EXTRA_CONFIG = "--kvstore-storage-backend-extra-config"
+
+
 def parse_extra_config(
-    raw: str | None, *, option: str = "--kvstore-storage-backend-extra-config"
+    raw: str | None, *, option: str = _KV_EXTRA_CONFIG
 ) -> dict[str, Any]:
     if not raw:
         return {}
@@ -230,7 +233,9 @@ class MooncakeStoreConfig:
     tenant_id: str
 
     @staticmethod
-    def from_mapping(extra_config: dict[str, Any] | None) -> MooncakeStoreConfig:
+    def from_mapping(
+        extra_config: dict[str, Any] | None, *, option: str = _KV_EXTRA_CONFIG
+    ) -> MooncakeStoreConfig:
         extra_config = extra_config or {}
         master = extra_config.get("master_server_address") or os.environ.get(
             "MOONCAKE_MASTER", ""
@@ -243,8 +248,7 @@ class MooncakeStoreConfig:
         if not master:
             raise ValueError(
                 "Mooncake Store requires master_server_address or client_server_address "
-                "in --kvstore-storage-backend-extra-config, or MOONCAKE_MASTER / "
-                "MOONCAKE_CLIENT in the environment"
+                f"in {option}, or MOONCAKE_MASTER / MOONCAKE_CLIENT in the environment"
             )
         device_names = extra_config.get("device_names", [])
         if "device_names" in extra_config and (
@@ -333,13 +337,16 @@ class MooncakeStoreSettings:
         tp_size: int,
         pp_size: int,
         gpu_id: int,
+        extra_config_option: str = _KV_EXTRA_CONFIG,
     ) -> MooncakeStoreSettings:
         """The settings of one of ``tp_size * pp_size`` cache-owning ranks,
         which mount equal shares of the configured segment, loading the
         store through ``library``. The rank on local GPU ``gpu_id`` takes
         that GPU's ``device_names`` entry when the list is given, so each
         rank registers its Host share on its own NICs instead of on all."""
-        config = MooncakeStoreConfig.from_mapping(extra_config)
+        config = MooncakeStoreConfig.from_mapping(
+            extra_config, option=extra_config_option
+        )
         device_name = config.device_name
         if config.device_names:
             if not 0 <= gpu_id < len(config.device_names):

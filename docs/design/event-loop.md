@@ -780,12 +780,16 @@ ready misses. Every rank reads complete objects into its own L2 pages.
 Concurrent requests for the same key can share an in-flight read. After
 a successful vote every rank uses the shared result, replacing any older
 local copy. The readiness exchange includes the leader clock and each rank's
-result. A failed page or deadline sends all ranks to the tower. Reads
-reserve pages after batch selection to preserve the voted local hits.
+result. A failed page or deadline sends all ranks to the tower. If the
+executor rejects a submitted operation, the loop reports the protocol
+error and stops. Reads reserve pages after batch selection to preserve
+the voted local hits.
 Only TP0 mirrors a tower fill to L2 and submits a PUT after its copy event.
 Each transfer keeps its pages until the copy event or storage completion,
 including cancelled reads. Unretired I/O quarantines the affected pages
-and retains the registered arena until process exit.
+and retains the registered arena until process exit. The affected rank
+votes against new shared lookups before TP0 queries the store. Local hits
+still take precedence.
 
 The symmetric rule holds on the data plane: **the forward thread never
 synchronizes with the device on the per-round path.** Every host

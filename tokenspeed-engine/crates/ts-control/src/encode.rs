@@ -204,6 +204,9 @@ pub enum EncodeError {
     /// The data plane failed.
     #[error(transparent)]
     DataPlane(#[from] DataPlaneError),
+    /// The L3 executor rejected an invalid operation.
+    #[error("encoder L3: {0}")]
+    Storage(#[from] ts_l3::ExecutorError),
     /// The ranks could not exchange the round.
     #[error(transparent)]
     Collective(#[from] ts_collective::Error),
@@ -371,7 +374,7 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
             } else {
                 Vec::new()
             };
-            storage.poll(copies);
+            storage.poll(copies)?;
         }
         let mut round = self.exchange(stop, received)?;
         if round.stop {
@@ -380,24 +383,25 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
         let mut moved = !round.messages.is_empty();
         self.admit(round.messages, round.available)?;
         moved |= self.drop_queued(&round.dropped, S::timed_out)?;
-        let work = self.storage.as_mut().map(|storage| {
-            storage.resolve(
+        let (reads, queries) = match &mut self.storage {
+            Some(storage) => storage.resolve(
                 round.now,
                 &round.votes,
                 &mut round.ready,
                 &self.queued,
                 &self.requests,
-            )
-        });
+            )?,
+            None => Default::default(),
+        };
         moved |= self.batch(round.free, &round.ready)?;
-        if let (Some(storage), Some((reads, queries))) = (&mut self.storage, work) {
+        if let Some(storage) = &mut self.storage {
             let mut plan = CachePlan::default();
             for id in reads {
                 let object = self.requests[&id].object.as_ref().expect("L3 read");
-                storage.read(&mut self.cache, id, object, &mut plan);
+                storage.read(&mut self.cache, id, object, &mut plan)?;
                 moved = true;
             }
-            storage.query_misses(queries, &self.requests);
+            storage.query_misses(queries, &self.requests)?;
             if !plan.discard.is_empty() {
                 self.data_plane.apply_cache(plan)?;
             }
@@ -988,7 +992,7 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
         let mut inputs = Vec::with_capacity(dropped.len());
         for admission in &dropped {
             if let Some(storage) = &mut self.storage {
-                storage.detach(*admission);
+                storage.detach(*admission)?;
             }
             let request = self.requests.remove(admission).expect("queued admission");
             // A duplicate never owns its room: the admission that began the
@@ -1053,7 +1057,7 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
             if let Some(entry) = self
                 .storage
                 .as_mut()
-                .and_then(|storage| storage.detach(admission))
+                .map_or(Ok(None), |storage| storage.detach(admission))?
             {
                 if let Some(metrics) = &self.metrics {
                     metrics.l3_hit();
@@ -1688,71 +1692,82 @@ mod tests {
         delays: &[usize],
         wait_us: u64,
     ) -> Vec<Rank> {
+        let mut ranks = ranks(2, delays, vec![vec![request]]);
+        for rank in &mut ranks {
+            attach_storage(rank, Box::new(store.clone()), wait_us);
+        }
+        ranks
+    }
+
+    fn attach_storage(
+        rank: &mut Rank,
+        store: Box<dyn ts_l3::Store>,
+        wait_us: u64,
+    ) -> std::sync::Weak<Vec<u8>> {
         use ts_l3::{
             ExecutorConfig, GroupLayout, HostBuffer, HostLayout, Namespace, StoragePressure,
         };
-        let mut ranks = ranks(2, delays, vec![vec![request]]);
-        for rank in &mut ranks {
-            let mut arena = vec![0u8; 256];
-            let executor = ts_l3::Executor::start(
-                Box::new(store.clone()),
-                HostBuffer {
-                    base: arena.as_mut_ptr() as usize,
-                    len: arena.len(),
-                },
-                HostLayout {
-                    groups: vec![GroupLayout {
-                        packing: 1,
-                        block_bytes: 32,
-                        shard_count: 1,
-                    }],
-                    lcm_block_bytes: 32,
-                    num_lcm_blocks: 8,
-                    owner_rank: 0,
-                    tp_rank: 0,
-                },
-                Namespace {
-                    deployment_id: "vision".into(),
-                    has_draft: false,
-                },
-                "v1",
-                ExecutorConfig {
-                    max_operations: 1,
-                    max_keys_per_operation: 4,
-                    query_workers: 1,
-                    read_workers: 1,
-                    write_workers: 1,
-                    failure_threshold: 1,
-                    recovery_interval: Duration::from_secs(30),
-                    clear_cache_drain_timeout: Duration::ZERO,
-                },
-                ts_l3::monotonic_clock(),
-            );
-            let config = StorageConfig {
-                widths: (8, 0),
-                dtype: "torch.bfloat16".into(),
-                element_bytes: 2,
-                timeouts_us: (wait_us, 5_000_000),
-                max_host_blocks: 4,
-                pressure_high: StoragePressure {
-                    queued_operations: 8,
-                    queued_bytes: 1024,
-                    oldest_operation_us: 5_000_000,
-                },
-                pressure_low: StoragePressure::default(),
-            };
-            rank.encode.cache = EmbeddingCache::new(64, 8, NonZeroU64::new(32).unwrap());
-            rank.encode.cache.shared = true;
-            rank.encode.storage = Some(EmbeddingStorage::new(
-                executor,
-                config,
-                rank.encode.group.index() == 0,
-                NonZeroU64::new(32).unwrap(),
-                64,
-                Box::new(arena),
-            ));
-        }
-        ranks
+        let mut arena = vec![0u8; 256];
+        let executor = ts_l3::Executor::start(
+            store,
+            HostBuffer {
+                base: arena.as_mut_ptr() as usize,
+                len: arena.len(),
+            },
+            HostLayout {
+                groups: vec![GroupLayout {
+                    packing: 1,
+                    block_bytes: 32,
+                    shard_count: 1,
+                }],
+                lcm_block_bytes: 32,
+                num_lcm_blocks: 8,
+                owner_rank: 0,
+                tp_rank: 0,
+            },
+            Namespace {
+                deployment_id: "vision".into(),
+                has_draft: false,
+            },
+            "v1",
+            ExecutorConfig {
+                max_operations: 1,
+                max_keys_per_operation: 4,
+                query_workers: 1,
+                read_workers: 1,
+                write_workers: 1,
+                failure_threshold: 1,
+                recovery_interval: Duration::from_secs(30),
+                clear_cache_drain_timeout: Duration::ZERO,
+            },
+            ts_l3::monotonic_clock(),
+        );
+        let config = StorageConfig {
+            widths: (8, 0),
+            dtype: "torch.bfloat16".into(),
+            element_bytes: 2,
+            timeouts_us: (wait_us, 5_000_000),
+            max_host_blocks: 4,
+            pressure_high: StoragePressure {
+                queued_operations: 8,
+                queued_bytes: 1024,
+                oldest_operation_us: 5_000_000,
+            },
+            pressure_low: StoragePressure::default(),
+        };
+        rank.encode.cache = EmbeddingCache::new(64, 8, NonZeroU64::new(32).unwrap());
+        rank.encode.cache.shared = true;
+        let arena = Arc::new(arena);
+        let owner = Arc::downgrade(&arena);
+        rank.encode.storage = Some(EmbeddingStorage::new(
+            executor,
+            config,
+            rank.encode.group.index() == 0,
+            NonZeroU64::new(32).unwrap(),
+            64,
+            Box::new(arena),
+        ));
+        owner
     }
 
     fn shared_image() -> EncodeRequest {
@@ -1775,6 +1790,126 @@ mod tests {
             }
             assert!(Instant::now() < deadline, "encoder did not drain");
         }
+    }
+
+    #[test]
+    fn invalid_get_and_put_blocks_fail_the_encode_loop() {
+        let frames = ts_wire::encode_frames(&shared_image());
+        for warm in [false, true] {
+            let store = Arc::new(ts_l3::MemoryStore::new());
+            if warm {
+                drain(&mut shared_ranks(&store, frames.clone(), &[0], 5_000_000));
+            }
+            let mut ranks = shared_ranks(&store, frames.clone(), &[0], 5_000_000);
+            let encode = &mut ranks[0].encode;
+            // Only blocks 9 and 10 are free, beyond the executor's eight
+            // blocks. A cold cache submits a PUT, a warm one a GET.
+            encode.cache = EmbeddingCache::new(64, 10, NonZeroU64::new(32).unwrap());
+            encode.cache.shared = true;
+            let _held = encode
+                .cache
+                .reserve(256, &mut CachePlan::default())
+                .unwrap();
+            encode.step(false, vec![frames.clone()]).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let error = loop {
+                if let Err(error) = encode.step(false, vec![]) {
+                    break error;
+                }
+                assert!(encode.busy() && Instant::now() < deadline);
+                std::thread::yield_now();
+            };
+            assert!(matches!(
+                error,
+                EncodeError::Storage(ts_l3::ExecutorError::Layout(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn unretired_read_on_a_peer_stops_shared_lookups_but_preserves_local_hits() {
+        use ts_l3::{HostBuffer, IoResult, Range, Store, StoreError};
+
+        struct UnretiredReader;
+        impl Store for UnretiredReader {
+            fn failures_retire(&self) -> bool {
+                false
+            }
+            fn batch_exists(&self, _: &[String]) -> Result<Vec<bool>, StoreError> {
+                unreachable!("only the leader queries")
+            }
+            fn batch_get_into(
+                &self,
+                keys: &[String],
+                _: HostBuffer,
+                _: &[Range],
+            ) -> Result<IoResult, StoreError> {
+                Ok(IoResult {
+                    success: vec![false; keys.len()],
+                    object_failures: vec![false; keys.len()],
+                    retired: false,
+                })
+            }
+            fn batch_put_from(
+                &self,
+                _: &[String],
+                _: HostBuffer,
+                _: &[Range],
+            ) -> Result<IoResult, StoreError> {
+                unreachable!("only the leader publishes")
+            }
+            fn remove_by_prefix(&self, _: &str) -> bool {
+                unreachable!()
+            }
+            fn close(&self) {}
+        }
+
+        let store = Arc::new(ts_l3::MemoryStore::new());
+        let first = ts_wire::encode_frames(&shared_image());
+        drain(&mut shared_ranks(&store, first.clone(), &[0], 5_000_000));
+        let mut next = shared_image();
+        next.bootstrap_room = 2;
+        next.items[0].hash = Some(2);
+        let second = ts_wire::encode_frames(&next);
+        drain(&mut shared_ranks(&store, second.clone(), &[0], 5_000_000));
+
+        let mut ranks = ranks(2, &[0, 0], vec![vec![first]]);
+        let leader = attach_storage(&mut ranks[0], Box::new(store), 5_000_000);
+        let peer = attach_storage(&mut ranks[1], Box::new(UnretiredReader), 5_000_000);
+        drain(&mut ranks);
+        // Two pages remain owned by the unretired GET.
+        let cache = &mut ranks[1].encode.cache;
+        let mut plan = CachePlan::default();
+        assert!(cache.reserve(7 * 32, &mut plan).is_none());
+        assert!(cache.reserve(6 * 32, &mut plan).is_some());
+
+        next.bootstrap_room = 3;
+        let queue = Arc::new(Mutex::new(VecDeque::from([vec![second]])));
+        ranks[0].encode.intake = Some(Box::new(Queue(queue.clone(), ranks[0].log.clone())));
+        // Hold dispatch so a tower fill cannot start a publication on TP0.
+        let slots = std::mem::take(&mut ranks[0].encode.free);
+        run_round(&mut ranks, false);
+        run_round(&mut ranks, false);
+        for rank in &ranks {
+            assert!(!rank.encode.storage.as_ref().unwrap().busy());
+        }
+        ranks[0].encode.free = slots;
+        run_round(&mut ranks, false);
+        for rank in &ranks {
+            assert_eq!(rank.log.lock().unwrap().batches, [vec![1], vec![2]]);
+        }
+        drain(&mut ranks);
+        queue
+            .lock()
+            .unwrap()
+            .push_back(vec![ts_wire::encode_frames(&next)]);
+        drain(&mut ranks);
+        for rank in &ranks {
+            assert_eq!(rank.log.lock().unwrap().hits, [3]);
+        }
+        drop(ranks);
+        assert!(leader.upgrade().is_none());
+        assert!(peer.upgrade().is_some());
     }
 
     #[test]
@@ -1888,7 +2023,7 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(5);
             while storage.busy() {
                 assert!(Instant::now() < deadline);
-                storage.poll(vec![]);
+                storage.poll(vec![]).unwrap();
                 std::thread::yield_now();
             }
         };

@@ -104,9 +104,10 @@ def embedding_l3(
     tp_group: dist.ProcessGroup | None,
 ) -> EmbeddingL3:
     """Use the existing L2 arena on each rank. All ranks read TP0's objects."""
+    backend_option = "--encoder-storage-backend"
+    extra_config_option = f"{backend_option}-extra-config"
     options = parse_extra_config(
-        args.encoder_storage_backend_extra_config,
-        option="--encoder-storage-backend-extra-config",
+        args.encoder_storage_backend_extra_config, option=extra_config_option
     )
     processor = options.get("processor_id")
     if not isinstance(processor, str) or not processor.strip():
@@ -124,7 +125,8 @@ def embedding_l3(
     if args.encoder_storage_backend == "mooncake":
         mooncake = MooncakeStoreSettings.resolve(
             options,
-            library=mooncake_store_library(),
+            library=mooncake_store_library(option=backend_option),
+            extra_config_option=extra_config_option,
             tp_size=world,
             pp_size=1,
             gpu_id=args.mapping.gpu_id,

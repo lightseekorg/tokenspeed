@@ -341,7 +341,9 @@ Each embedding, including deepstack, must fit in L1 and in a single storage
 operation. Missing pages, pressure and timeouts fall back to the vision
 tower. TP0 publishes completed outputs asynchronously. If the store cannot
 confirm that an I/O has stopped accessing Host memory, the affected rank
-disables L3 until restart. Local caching continues on the remaining pages.
+disables L3 until restart. All ranks then skip shared lookups and serve
+local misses through the vision tower. Local caching continues on the
+remaining pages.
 
 ### Optional: Send RVQ embeddings over HTTP
 

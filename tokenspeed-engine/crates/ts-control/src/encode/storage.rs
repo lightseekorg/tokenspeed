@@ -29,7 +29,7 @@ use std::{
 };
 
 use sha2::{Digest, Sha256};
-use ts_l3::{Executor, Operation, StorageKey, StoragePressure};
+use ts_l3::{Executor, ExecutorError, Operation, StorageKey, StoragePressure};
 use ts_wire::MultimodalDataItem;
 
 use super::{cache::HostEntry, CachePlan, EmbeddingCache, EncodedRows};
@@ -112,12 +112,17 @@ fn identity(item: &MultimodalDataItem, rows: i64) -> Option<[u8; 32]> {
     Some(hash.finalize().into())
 }
 
-fn blocks(entry: &HostEntry) -> Option<Vec<i32>> {
+fn blocks(entry: &HostEntry) -> Result<Vec<i32>, ExecutorError> {
     // ts-l3 reserves block zero. The encoder's page table starts at zero.
     entry
         .pages
         .iter()
-        .map(|&page| i32::try_from(page.checked_add(1)?).ok())
+        .map(|&page| {
+            i32::try_from(page)
+                .ok()
+                .and_then(|index| index.checked_add(1))
+                .ok_or(ExecutorError::Invalid("encoder Host block out of range"))
+        })
         .collect()
 }
 
@@ -257,6 +262,11 @@ impl EmbeddingStorage {
     }
 
     pub(super) fn vote(&self, id: u64) -> Vote {
+        // Vote even before the first lookup so no peer starts work for a
+        // shared miss that this rank can no longer serve.
+        if !self.quarantine.is_empty() {
+            return Vote::Failed;
+        }
         self.lookups.get(&id).map_or(Vote::Success, Lookup::vote)
     }
 
@@ -358,7 +368,7 @@ impl EmbeddingStorage {
         !self.copies.is_empty()
     }
 
-    pub(super) fn poll(&mut self, copies: Vec<u64>) {
+    pub(super) fn poll(&mut self, copies: Vec<u64>) -> Result<(), ExecutorError> {
         let poll = self.executor.poll();
         self.now = poll.now_us as u64;
         let p = poll.pressure;
@@ -431,18 +441,14 @@ impl EmbeddingStorage {
                 continue;
             }
             let op_id = self.id();
-            let Some(host_blocks) = blocks(&entry) else {
-                continue;
-            };
-            let op = Operation::Put {
+            self.executor.submit(&[Operation::Put {
                 op_id,
                 keys: object.keys().collect(),
-                host_blocks,
-            };
-            if self.executor.submit(&[op]).is_ok() {
-                self.jobs.insert(op_id, Job::Put(entry));
-            }
+                host_blocks: blocks(&entry)?,
+            }])?;
+            self.jobs.insert(op_id, Job::Put(entry));
         }
+        Ok(())
     }
 
     /// Resolve only agreed local misses. A round is also the coalescing
@@ -454,7 +460,7 @@ impl EmbeddingStorage {
         ready: &mut HashMap<u64, bool>,
         queued: &std::collections::VecDeque<u64>,
         requests: &HashMap<u64, super::Admitted>,
-    ) -> (Vec<u64>, Vec<u64>) {
+    ) -> Result<(Vec<u64>, Vec<u64>), ExecutorError> {
         let mut queries = Vec::new();
         let mut reads = Vec::new();
         for &id in queued {
@@ -462,14 +468,16 @@ impl EmbeddingStorage {
                 continue;
             };
             if *hit {
-                self.detach(id);
+                self.detach(id)?;
                 continue;
             }
             let Some(object) = &requests[&id].object else {
                 continue;
             };
+            let vote = votes[&id];
             let Some(lookup) = self.lookups.get_mut(&id) else {
-                if object.count > self.config.max_host_blocks
+                if vote == Vote::Failed
+                    || object.count > self.config.max_host_blocks
                     || object.count > self.executor.config().max_keys_per_operation
                 {
                     continue;
@@ -488,10 +496,9 @@ impl EmbeddingStorage {
                 ready.remove(&id);
                 continue;
             };
-            let vote = votes[&id];
             if vote == Vote::Failed || now >= lookup.deadline {
                 let phase = std::mem::replace(&mut lookup.phase, Phase::Miss);
-                self.stop_waiting(id, phase);
+                self.stop_waiting(id, phase)?;
                 continue;
             }
             if vote == Vote::Success {
@@ -510,7 +517,7 @@ impl EmbeddingStorage {
                 ready.remove(&id);
             }
         }
-        (reads, queries)
+        Ok((reads, queries))
     }
 
     /// Issue new existence checks last so they cannot take the last credit
@@ -519,31 +526,32 @@ impl EmbeddingStorage {
         &mut self,
         queries: Vec<u64>,
         requests: &HashMap<u64, super::Admitted>,
-    ) {
+    ) -> Result<(), ExecutorError> {
         let max_keys = self.executor.config().max_keys_per_operation;
         let mut batch = Vec::new();
         let mut keys = Vec::new();
         for id in queries {
             let object = requests[&id].object.as_ref().expect("L3 query");
             if keys.len() + object.count > max_keys {
-                self.query(std::mem::take(&mut batch), std::mem::take(&mut keys));
+                self.query(std::mem::take(&mut batch), std::mem::take(&mut keys))?;
             }
             batch.push((id, object.count));
             keys.extend(object.keys());
         }
         if !batch.is_empty() {
-            self.query(batch, keys);
+            self.query(batch, keys)?;
         }
+        Ok(())
     }
 
-    fn query(&mut self, batch: Vec<(u64, usize)>, keys: Vec<StorageKey>) {
-        let op_id = self.id();
-        if self.can_transfer(0)
-            && self
-                .executor
-                .submit(&[Operation::Query { op_id, keys }])
-                .is_ok()
-        {
+    fn query(
+        &mut self,
+        batch: Vec<(u64, usize)>,
+        keys: Vec<StorageKey>,
+    ) -> Result<(), ExecutorError> {
+        if self.can_transfer(0) {
+            let op_id = self.id();
+            self.executor.submit(&[Operation::Query { op_id, keys }])?;
             let query = Arc::new(op_id);
             for (id, _) in &batch {
                 self.lookups.get_mut(id).unwrap().phase = Phase::Query(query.clone());
@@ -554,6 +562,7 @@ impl EmbeddingStorage {
                 self.lookups.get_mut(&id).unwrap().phase = Phase::Miss;
             }
         }
+        Ok(())
     }
 
     // Reserve only after batch selection. Evicting a local hit between
@@ -564,11 +573,12 @@ impl EmbeddingStorage {
         id: u64,
         object: &Object,
         plan: &mut CachePlan,
-    ) {
+    ) -> Result<(), ExecutorError> {
         let phase = self
-            .get(cache, id, object, plan)
+            .get(cache, id, object, plan)?
             .map_or(Phase::Miss, Phase::Reading);
         self.lookups.get_mut(&id).unwrap().phase = phase;
+        Ok(())
     }
 
     fn get(
@@ -577,29 +587,29 @@ impl EmbeddingStorage {
         id: u64,
         object: &Object,
         plan: &mut CachePlan,
-    ) -> Option<u64> {
+    ) -> Result<Option<u64>, ExecutorError> {
         // Join before checking the budget. A shared read owns one set of pages
         // and remains live until its last admission leaves.
         for (&op_id, job) in &mut self.jobs {
             if let Job::Get { key, waiters, .. } = job {
                 if *key == object.key && !waiters.is_empty() {
                     waiters.insert(id);
-                    return Some(op_id);
+                    return Ok(Some(op_id));
                 }
             }
         }
         if !self.can_transfer(object.count) {
-            return None;
+            return Ok(None);
         }
-        let entry = cache.reserve(object.bytes, plan)?;
+        let Some(entry) = cache.reserve(object.bytes, plan) else {
+            return Ok(None);
+        };
         let op_id = self.id();
-        self.executor
-            .submit(&[Operation::Get {
-                op_id,
-                keys: object.keys().collect(),
-                host_blocks: blocks(&entry)?,
-            }])
-            .ok()?;
+        self.executor.submit(&[Operation::Get {
+            op_id,
+            keys: object.keys().collect(),
+            host_blocks: blocks(&entry)?,
+        }])?;
         self.jobs.insert(
             op_id,
             Job::Get {
@@ -608,10 +618,10 @@ impl EmbeddingStorage {
                 entry,
             },
         );
-        Some(op_id)
+        Ok(Some(op_id))
     }
 
-    fn stop_waiting(&mut self, id: u64, phase: Phase) {
+    fn stop_waiting(&mut self, id: u64, phase: Phase) -> Result<(), ExecutorError> {
         let cancel = match phase {
             Phase::Query(query) => Arc::into_inner(query),
             Phase::Reading(op_id) => {
@@ -626,17 +636,18 @@ impl EmbeddingStorage {
         // A queued job retires at once. A running native call still owns
         // its credit and pages until the executor reports its completion.
         if let Some(op_id) = cancel {
-            let _ = self.executor.submit(&[Operation::Cancel { op_id }]);
+            self.executor.submit(&[Operation::Cancel { op_id }])?;
         }
+        Ok(())
     }
 
-    pub(super) fn detach(&mut self, id: u64) -> Option<Arc<HostEntry>> {
-        match self.lookups.remove(&id)?.phase {
-            Phase::Ready(entry) => Some(entry),
-            phase => {
-                self.stop_waiting(id, phase);
-                None
+    pub(super) fn detach(&mut self, id: u64) -> Result<Option<Arc<HostEntry>>, ExecutorError> {
+        if let Some(lookup) = self.lookups.remove(&id) {
+            if let Phase::Ready(entry) = lookup.phase {
+                return Ok(Some(entry));
             }
+            self.stop_waiting(id, lookup.phase)?;
         }
+        Ok(None)
     }
 }

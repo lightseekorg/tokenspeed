@@ -421,10 +421,28 @@ def test_an_unknown_store_is_refused(construction):
         l3_settings(args, model, None, **factory_kwargs)
 
 
+def check_mooncake_errors(monkeypatch, settings, backend_option):
+    with monkeypatch.context() as patch:
+        patch.delenv("TOKENSPEED_MOONCAKE_STORE_LIBRARY", raising=False)
+        patch.setitem(sys.modules, "mooncake", None)
+        with pytest.raises(ImportError, match=f"{backend_option} mooncake"):
+            settings()
+        patch.setenv("TOKENSPEED_MOONCAKE_STORE_LIBRARY", "/opt/libmooncake_store.so")
+        patch.delenv("MOONCAKE_MASTER", raising=False)
+        patch.delenv("MOONCAKE_CLIENT", raising=False)
+        with pytest.raises(ValueError, match=f"{backend_option}-extra-config"):
+            settings()
+
+
 def test_mooncake_settings_take_this_ranks_segment_share(construction, monkeypatch):
     args, model, _, factory_kwargs = construction
-    monkeypatch.setenv("TOKENSPEED_MOONCAKE_STORE_LIBRARY", "/opt/libmooncake_store.so")
     args.kvstore_storage_backend = "mooncake"
+    check_mooncake_errors(
+        monkeypatch,
+        lambda: l3_settings(args, model, None, **factory_kwargs),
+        "--kvstore-storage-backend",
+    )
+    monkeypatch.setenv("TOKENSPEED_MOONCAKE_STORE_LIBRARY", "/opt/libmooncake_store.so")
     args.kvstore_storage_backend_extra_config = json.dumps(
         {
             "master_server_address": "127.0.0.1:50051",
@@ -522,6 +540,11 @@ def test_encoder_store_reuses_complete_pages_across_replicas(tmp_path, monkeypat
     with pytest.raises(ValueError, match="twice"):
         settings(replica(3), options)
     writer, reader = replica(4), replica(4)
+    with monkeypatch.context() as patch:
+        patch.setattr(args, "encoder_storage_backend", "mooncake")
+        check_mooncake_errors(
+            patch, lambda: settings(writer, options), "--encoder-storage-backend"
+        )
     with pytest.raises(ValueError, match="max_prefetch_tokens"):
         settings(writer, {**options, "async": {"max_prefetch_tokens": 1}})
     tuned = settings(writer, {**options, "async": {"wait_timeout_ms": 17}})
