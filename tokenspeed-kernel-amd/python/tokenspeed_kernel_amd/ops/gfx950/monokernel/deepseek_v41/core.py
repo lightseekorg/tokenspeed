@@ -1405,18 +1405,18 @@ def atc_stage(mb, task, ops, STAGE: gl.constexpr):
     if ZS:
         for k in gl.static_range(len(zs)):
             mb.rearm_zs("atz", zs[k])
-        if _q_zs(mb.plan):
-            # The row's query words of these heads and dims: att's tasks of
-            # the row polled them before their states.
-            ql: gl.constexpr = gl.BlockedLayout([1, 2], [4, 16], [NW, 1], [1, 0])
-            qh = hb * BLOCK_H + gl.arange(0, BLOCK_H, gl.SliceLayout(1, ql))
-            qw = gl.arange(0, DIM_B // 2, gl.SliceLayout(0, ql))
-            mb.rearm_zs(
-                "qz",
-                row * (HEADS * HEAD_DIM // 2)
-                + (qh * (HEAD_DIM // 2) + db * (DIM_B // 2))[:, None]
-                + qw[None, :],
-            )
+    if _q_zs(mb.plan):
+        # The row's query words of these heads and dims: att's tasks of the
+        # row polled them before their states (or flags).
+        ql: gl.constexpr = gl.BlockedLayout([1, 2], [4, 16], [NW, 1], [1, 0])
+        qh = hb * BLOCK_H + gl.arange(0, BLOCK_H, gl.SliceLayout(1, ql))
+        qw = gl.arange(0, DIM_B // 2, gl.SliceLayout(0, ql))
+        mb.rearm_zs(
+            "qz",
+            row * (HEADS * HEAD_DIM // 2)
+            + (qh * (HEAD_DIM // 2) + db * (DIM_B // 2))[:, None]
+            + qw[None, :],
+        )
     mb.stamp(STAGE, trace.END)
 
 

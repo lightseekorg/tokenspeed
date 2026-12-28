@@ -418,15 +418,20 @@ def ffn_plan(
     return plan
 
 
-def _att_zs(dims: Dims) -> bool:
-    """Whether a plain front's att hands atc its tiles' states as
-    zero-sentinel words (``core.att_zs``; a knob while it is measured, with
-    the spread wqb)."""
-    return (
-        dims.world == 4
-        and os.environ.get("TOKENSPEED_DSV41_MONOKERNEL_WQB_SPREAD", "0") == "1"
-        and os.environ.get("TOKENSPEED_DSV41_MONOKERNEL_ATT_ZS", "0") == "1"
-    )
+def _att_zs(dims: Dims) -> frozenset[str]:
+    """The plain front's hand-offs as zero-sentinel words (``core.att_zs``;
+    a knob while they are measured, with the spread wqb): ATT_ZS 1 for
+    every one, or a comma list of att (att -> atc), q (wqb -> att), xo (atc
+    -> woa), qkv (qkv -> qn / kv), qw (qn -> wqb) and wow (woa -> wob)."""
+    knob = os.environ.get("TOKENSPEED_DSV41_MONOKERNEL_ATT_ZS", "0")
+    if (
+        dims.world != 4
+        or os.environ.get("TOKENSPEED_DSV41_MONOKERNEL_WQB_SPREAD", "0") != "1"
+        or knob in ("", "0")
+    ):
+        return frozenset()
+    hops = ("att", "q", "xo", "qkv", "qw", "wow")
+    return frozenset(hops if knob == "1" else knob.split(","))
 
 
 # The regions a token-parallel launch exchanges in place of the local ones.
@@ -733,7 +738,8 @@ def layer_plan(
         )
         for stage in rest.stages
     )
-    if bases and _att_zs(dims) and core.zs_groups(core.tiles(*core_widths)):
+    hops = _att_zs(dims)
+    if bases and hops and core.zs_groups(core.tiles(*core_widths)):
         # qkv's partials, qn's q latent, att's states, wqb's query and atc's
         # output as zero-sentinel words (core.att_zs): no flags. qn and kv
         # zero their partials (each word's one reader); att zeroes the q
@@ -742,30 +748,37 @@ def layer_plan(
         # readers); wob zeroes atc's output (past every woa task, its
         # readers); router zeroes woa's output (past the seam's wait for every
         # wob task, its readers).
-        names = {"qp": "qz", "xo8p": "xoz", "qwp": "qwz", "wowp": "wowz"}
+        renames = {"q": ("qp", "qz"), "xo": ("xo8p", "xoz"), "qw": ("qwp", "qwz")}
+        renames["wow"] = ("wowp", "wowz")
+        names = dict(renames[h] for h in hops if h in renames)
 
         def zs(stage):
             reads = tuple(names.get(r, r) for r in stage.reads)
             writes = tuple(names.get(r, r) for r in stage.writes)
-            if stage.name == "qkv":
+            clears = ()
+            if "qkv" in hops and stage.name == "qkv":
                 writes = tuple(r for r in writes if r != "qkvp") + ("qkqz", "qkkz")
-                return replace(stage, reads=reads, writes=writes)
-            if stage.name in ("qn", "kv"):
+            if "qkv" in hops and stage.name in ("qn", "kv"):
                 z = "qkqz" if stage.name == "qn" else "qkkz"
                 reads = tuple(z if r == "qkvp" else r for r in reads)
-                return replace(stage, reads=reads, writes=writes, clears=(z,))
+                clears = (z,)
             if stage.name == "att":
-                return replace(stage, reads=reads, writes=("atz",), clears=("qwz",))
+                writes = ("atz",) if "att" in hops else writes
+                clears = ("qwz",) if "qw" in hops else ()
             if stage.name == "atc":
-                reads = tuple(r for r in reads if r not in ("atp", "atf")) + ("atz",)
-                return replace(stage, reads=reads, writes=writes, clears=("atz", "qz"))
-            if stage.name == "woa":
-                return replace(stage, reads=reads + ("xoz",), writes=writes)
-            if stage.name == "wob":
-                return replace(stage, reads=reads, writes=writes, clears=("xoz",))
-            if stage.name == "router":
-                return replace(stage, reads=reads, writes=writes, clears=("wowz",))
-            return replace(stage, reads=reads, writes=writes)
+                if "att" in hops:
+                    reads = tuple(r for r in reads if r not in ("atp", "atf"))
+                    reads += ("atz",)
+                    clears += ("atz",)
+                if "q" in hops:
+                    clears += ("qz",)
+            if "xo" in hops and stage.name == "woa":
+                reads += ("xoz",)
+            if "xo" in hops and stage.name == "wob":
+                clears = ("xoz",)
+            if "wow" in hops and stage.name == "router":
+                clears = ("wowz",)
+            return replace(stage, reads=reads, writes=writes, clears=clears)
 
         stages = tuple(zs(stage) for stage in stages)
     return Plan(
