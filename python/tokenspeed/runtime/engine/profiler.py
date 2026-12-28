@@ -314,6 +314,93 @@ class Profiler:
             )
         return None
 
+    def _validate_init_profile(
+        self,
+        *,
+        activities: list[str],
+        profile_by_stage: bool,
+    ) -> str | None:
+        timeline_error = self._timeline_start_error(profile_by_stage=profile_by_stage)
+        if timeline_error is not None:
+            return timeline_error
+        if self.profile_in_progress:
+            return "Profiling is already in progress. Call /stop_profile first."
+
+        # All validation must precede any state mutation: the event loop runs
+        # _profile_batch_predicate on every batch, so a rejected request that
+        # left partial profiler state behind would crash the scheduler.
+        if os.environ.get("TOKENSPEED_TIMELINE_CONFIG") and not activities:
+            return "Utilization timelines require at least one profiling activity."
+        if self._configured_utilization_backend() == "torch" and not (
+            "CPU" in activities and "GPU" in activities
+        ):
+            return (
+                "Torch utilization timelines require both CPU and GPU "
+                "torch.profiler activities."
+            )
+        gpu_activities = sorted({"GPU", "PROTON"} & set(activities))
+        if (
+            gpu_activities
+            and torch.version.hip
+            and os.environ.get("HSA_TOOLS_DISABLE_REGISTER") == "1"
+        ):
+            # set_rocm_tool_registration_default turns registration off.
+            return (
+                f"{', '.join(gpu_activities)} profiling records no "
+                "kernels on ROCm without profiler-tool registration; launch "
+                "the server with HSA_TOOLS_DISABLE_REGISTER=0 to profile the GPU."
+            )
+        if "PROTON" in activities:
+            conflicting = sorted({"GPU", "CUDA_PROFILER"} & set(activities))
+            if conflicting:
+                return (
+                    "PROTON cannot be combined with "
+                    f"{', '.join(conflicting)}: CUPTI/roctracer supports only "
+                    "one GPU profiling client per process."
+                )
+            if not proton_available():
+                return (
+                    "Proton is not available: the installed "
+                    "tokenspeed-triton does not provide a profiler."
+                )
+            if torch.version.hip and "HIP_VISIBLE_DEVICES" in os.environ:
+                return (
+                    "Proton on AMD requires ROCR_VISIBLE_DEVICES; "
+                    "unset HIP_VISIBLE_DEVICES before calling /start_profile."
+                )
+            if ProfilingState.get().active:
+                return (
+                    "A Proton session is already active in this "
+                    "process (e.g. via TOKENSPEED_KERNEL_PROFILE); it cannot "
+                    "be controlled through /start_profile."
+                )
+        if "EXPERT_LOAD" in activities:
+            if self._device is None:
+                return "EXPERT_LOAD needs the device handle."
+            if self.server_args.enable_eplb:
+                # The rebalance owns the counters: its snapshot zeroes them,
+                # so a profile window would be cut at every snapshot.
+                return (
+                    "EXPERT_LOAD cannot run under --enable-eplb: the "
+                    "online rebalance snapshots and resets the same load "
+                    "counters (its log reports the balancedness it saw)."
+                )
+            if not expert_load_recording_enabled():
+                return (
+                    "EXPERT_LOAD needs the routing load counters; start "
+                    "the server with --expert-distribution-recorder-mode stat."
+                )
+
+        if {"CPU", "GPU"} & set(activities):
+            try:
+                _all_thread_profile_config()
+            except RuntimeError as exc:
+                return (
+                    "This PyTorch runtime cannot provide all-thread phase "
+                    f"profiling: {exc}"
+                )
+        return None
+
     def init_profile(
         self,
         output_dir: str | None,
@@ -325,109 +412,34 @@ class Profiler:
         profile_by_stage: bool,
         profile_id: str,
     ) -> ProfileReqOutput:
-        timeline_error = self._timeline_start_error(profile_by_stage=profile_by_stage)
-        if timeline_error is not None:
-            return ProfileReqOutput(success=False, message=timeline_error)
-        if self.profile_in_progress:
-            return ProfileReqOutput(
-                success=False,
-                message="Profiling is already in progress. Call /stop_profile first.",
-            )
-
         if output_dir is None:
             output_dir = envs.TOKENSPEED_PROFILER_DIR.get()
         if activities is None:
             activities = ["CPU", "GPU"]
 
-        # All validation must precede any state mutation: the event loop runs
-        # _profile_batch_predicate on every batch, so a rejected request that
-        # left partial profiler state behind would crash the scheduler.
-        if os.environ.get("TOKENSPEED_TIMELINE_CONFIG") and not activities:
-            return ProfileReqOutput(
-                success=False,
-                message="Utilization timelines require at least one profiling activity.",
-            )
-        if self._configured_utilization_backend() == "torch" and not (
-            "CPU" in activities and "GPU" in activities
-        ):
-            return ProfileReqOutput(
-                success=False,
-                message=(
-                    "Torch utilization timelines require both CPU and GPU "
-                    "torch.profiler activities."
-                ),
-            )
-        gpu_activities = sorted({"GPU", "PROTON"} & set(activities))
-        if (
-            gpu_activities
-            and torch.version.hip
-            and os.environ.get("HSA_TOOLS_DISABLE_REGISTER") == "1"
-        ):
-            # set_rocm_tool_registration_default turns registration off.
-            return ProfileReqOutput(
-                success=False,
-                message=f"{', '.join(gpu_activities)} profiling records no "
-                "kernels on ROCm without profiler-tool registration; launch "
-                "the server with HSA_TOOLS_DISABLE_REGISTER=0 to profile the GPU.",
-            )
+        validation_error = self._validate_init_profile(
+            activities=activities,
+            profile_by_stage=profile_by_stage,
+        )
         if "PROTON" in activities:
-            conflicting = sorted({"GPU", "CUDA_PROFILER"} & set(activities))
-            if conflicting:
+            # Share validation across attention TP peers before committing
+            # profile state or scheduling a start, so a per-rank rejection
+            # (e.g. an active TOKENSPEED_KERNEL_PROFILE session) cannot leave
+            # peers blocked in start_profile's collective.
+            any_validation_error = self._profile_sync(
+                local_error=validation_error is not None
+            )
+            if any_validation_error:
                 return ProfileReqOutput(
                     success=False,
-                    message="PROTON cannot be combined with "
-                    f"{', '.join(conflicting)}: CUPTI/roctracer supports only "
-                    "one GPU profiling client per process.",
+                    message=(
+                        validation_error
+                        if validation_error is not None
+                        else "A peer rank rejected the Proton profiling request."
+                    ),
                 )
-            if not proton_available():
-                return ProfileReqOutput(
-                    success=False,
-                    message="Proton is not available: the installed "
-                    "tokenspeed-triton does not provide a profiler.",
-                )
-            if torch.version.hip and "HIP_VISIBLE_DEVICES" in os.environ:
-                return ProfileReqOutput(
-                    success=False,
-                    message="Proton on AMD requires ROCR_VISIBLE_DEVICES; "
-                    "unset HIP_VISIBLE_DEVICES before calling /start_profile.",
-                )
-            if ProfilingState.get().active:
-                return ProfileReqOutput(
-                    success=False,
-                    message="A Proton session is already active in this "
-                    "process (e.g. via TOKENSPEED_KERNEL_PROFILE); it cannot "
-                    "be controlled through /start_profile.",
-                )
-        if "EXPERT_LOAD" in activities:
-            if self._device is None:
-                return ProfileReqOutput(
-                    success=False,
-                    message="EXPERT_LOAD needs the device handle.",
-                )
-            if self.server_args.enable_eplb:
-                # The rebalance owns the counters: its snapshot zeroes them,
-                # so a profile window would be cut at every snapshot.
-                return ProfileReqOutput(
-                    success=False,
-                    message="EXPERT_LOAD cannot run under --enable-eplb: the "
-                    "online rebalance snapshots and resets the same load "
-                    "counters (its log reports the balancedness it saw).",
-                )
-            if not expert_load_recording_enabled():
-                return ProfileReqOutput(
-                    success=False,
-                    message="EXPERT_LOAD needs the routing load counters; start "
-                    "the server with --expert-distribution-recorder-mode stat.",
-                )
-
-        if {"CPU", "GPU"} & set(activities):
-            try:
-                _all_thread_profile_config()
-            except RuntimeError as exc:
-                return ProfileReqOutput(
-                    success=False,
-                    message=f"This PyTorch runtime cannot provide all-thread phase profiling: {exc}",
-                )
+        elif validation_error is not None:
+            return ProfileReqOutput(success=False, message=validation_error)
 
         self.profile_by_stage = profile_by_stage
         self.profiler_output_dir = output_dir

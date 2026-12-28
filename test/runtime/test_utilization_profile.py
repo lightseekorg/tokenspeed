@@ -2211,8 +2211,9 @@ def test_profiler_proton_peer_failure_syncs_and_unwinds_all_ranks(
         host_spans=None,
     )
     sync_calls: list[bool] = []
-    # First sync (utilization window start) succeeds; second sync (Proton start) reports a peer failure.
-    sync_results = iter([False, True])
+    # Sync 1 (init_profile Proton validation) and sync 2 (utilization window
+    # start) succeed; sync 3 (Proton start) reports a peer failure.
+    sync_results = iter([False, False, True])
     monkeypatch.setattr(
         prof,
         "_profile_sync",
@@ -2234,7 +2235,7 @@ def test_profiler_proton_peer_failure_syncs_and_unwinds_all_ranks(
     res = prof.start_profile()
     assert res is not None and res.success is False
     assert "peer rank failed" in res.message
-    assert sync_calls == [False, False]
+    assert sync_calls == [False, False, False]
     assert events == ["util_start", "proton_start", "proton_stop", "util_abort"]
     assert prof.profile_in_progress is False
     assert prof._timeline_window_started is False
@@ -2574,7 +2575,7 @@ def test_profiler_proton_mkdir_failure_syncs_and_stage_predicate_handles_failure
     # Must return cleanly without TypeError when init_profiler() resets counters to None.
     prof_stage._profile_batch_predicate(ForwardMode.EXTEND)
     assert prof_stage.profiler_prefill_ct is None
-    assert stage_syncs == [True]
+    assert stage_syncs == [False, True]
 
     # 2. mkdir failure during Proton startup must still enter _profile_sync.
     cfg_path = tmp_path / "cupti-mk.json"
@@ -2620,5 +2621,5 @@ def test_profiler_proton_mkdir_failure_syncs_and_stage_predicate_handles_failure
     ).success
     res = prof_mk.start_profile()
     assert res is not None and res.success is False
-    assert sync_calls == [False, True]
+    assert sync_calls == [False, False, True]
     assert events == ["start", "abort"]

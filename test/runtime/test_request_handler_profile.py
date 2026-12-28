@@ -643,12 +643,13 @@ class TestRequestHandlerProtonProfile:
         assert not (self.handler.profile_in_progress)
 
     def test_start_returns_failure_when_proton_cannot_initialize(self):
-        with mock.patch.object(
-            profiler_mod, "proton_available", return_value=True
-        ), mock.patch.object(
-            profiler_mod,
-            "start_profiling",
-            side_effect=RuntimeError("rocprofiler unavailable"),
+        with (
+            mock.patch.object(profiler_mod, "proton_available", return_value=True),
+            mock.patch.object(
+                profiler_mod,
+                "start_profiling",
+                side_effect=RuntimeError("rocprofiler unavailable"),
+            ),
         ):
             result = self.handler.profile(_start_req(self.output_dir))
 
@@ -658,13 +659,11 @@ class TestRequestHandlerProtonProfile:
 
     def test_start_and_stop_drive_proton_session_per_rank(self):
         self.handler = _make_handler(_attn_mapping(tp_rank=3))
-        with mock.patch.object(
-            profiler_mod, "proton_available", return_value=True
-        ), mock.patch.object(
-            profiler_mod, "start_profiling"
-        ) as start_profiling, mock.patch.object(
-            profiler_mod, "stop_profiling"
-        ) as stop_profiling:
+        with (
+            mock.patch.object(profiler_mod, "proton_available", return_value=True),
+            mock.patch.object(profiler_mod, "start_profiling") as start_profiling,
+            mock.patch.object(profiler_mod, "stop_profiling") as stop_profiling,
+        ):
             result = self.handler.profile(_start_req(self.output_dir))
             assert result.success
             assert self.handler.profile_in_progress
@@ -693,12 +692,10 @@ class TestRequestHandlerProtonProfile:
         outputs = []
         for dp_rank in (0, 1):
             handler = _make_handler(_attn_mapping(tp_rank=0, dp_rank=dp_rank))
-            with mock.patch.object(
-                profiler_mod, "proton_available", return_value=True
-            ), mock.patch.object(
-                profiler_mod, "start_profiling"
-            ) as start_profiling, mock.patch.object(
-                profiler_mod, "stop_profiling"
+            with (
+                mock.patch.object(profiler_mod, "proton_available", return_value=True),
+                mock.patch.object(profiler_mod, "start_profiling") as start_profiling,
+                mock.patch.object(profiler_mod, "stop_profiling"),
             ):
                 result = handler.profile(_start_req(self.output_dir))
                 assert result.success
@@ -714,14 +711,15 @@ class TestRequestHandlerProtonProfile:
         # until every TP peer has finalized its Proton file.
         self.handler.attn_tp_cpu_group = object()
 
-        with mock.patch.object(
-            profiler_mod, "proton_available", return_value=True
-        ), mock.patch.object(profiler_mod, "start_profiling"), mock.patch.object(
-            profiler_mod, "stop_profiling"
-        ) as stop_profiling:
+        with (
+            mock.patch.object(profiler_mod, "proton_available", return_value=True),
+            mock.patch.object(profiler_mod, "start_profiling"),
+            mock.patch.object(profiler_mod, "stop_profiling") as stop_profiling,
+        ):
             start_result = self.handler.profile(_start_req(self.output_dir))
             assert start_result.success
-            self.profile_sync.assert_called_once_with(
+            assert self.profile_sync.call_count == 2
+            self.profile_sync.assert_called_with(
                 self.handler._profile_sync_buf, group=self.handler.attn_tp_cpu_group
             )
             self.profile_sync.reset_mock()
@@ -765,16 +763,19 @@ class TestRequestHandlerProtonProfile:
     def test_stop_profile_reports_proton_finalize_failure(self):
         self.handler.attn_tp_cpu_group = object()
 
-        with mock.patch.object(
-            profiler_mod, "proton_available", return_value=True
-        ), mock.patch.object(profiler_mod, "start_profiling"), mock.patch.object(
-            profiler_mod,
-            "stop_profiling",
-            side_effect=RuntimeError("finalize failed"),
+        with (
+            mock.patch.object(profiler_mod, "proton_available", return_value=True),
+            mock.patch.object(profiler_mod, "start_profiling"),
+            mock.patch.object(
+                profiler_mod,
+                "stop_profiling",
+                side_effect=RuntimeError("finalize failed"),
+            ),
         ):
             start_result = self.handler.profile(_start_req(self.output_dir))
             assert start_result.success
-            self.profile_sync.assert_called_once_with(
+            assert self.profile_sync.call_count == 2
+            self.profile_sync.assert_called_with(
                 self.handler._profile_sync_buf, group=self.handler.attn_tp_cpu_group
             )
             self.profile_sync.reset_mock()
@@ -789,33 +790,110 @@ class TestRequestHandlerProtonProfile:
 
     def test_start_profile_syncs_and_unwinds_peer_on_proton_failure(self):
         self.handler.attn_tp_cpu_group = object()
+        sync_round = 0
 
-        def peer_reports_error(tensor, group):
+        def peer_reports_error_on_start(tensor, group):
+            nonlocal sync_round
+            sync_round += 1
             assert int(tensor.item()) == 0
-            tensor.fill_(1)
+            if sync_round == 2:
+                tensor.fill_(1)
 
-        with mock.patch.object(
-            profiler_mod, "proton_available", return_value=True
-        ), mock.patch.object(profiler_mod, "start_profiling"), mock.patch.object(
-            profiler_mod, "stop_profiling"
-        ) as stop_profiling:
-            self.profile_sync.side_effect = peer_reports_error
+        with (
+            mock.patch.object(profiler_mod, "proton_available", return_value=True),
+            mock.patch.object(profiler_mod, "start_profiling"),
+            mock.patch.object(profiler_mod, "stop_profiling") as stop_profiling,
+        ):
+            self.profile_sync.side_effect = peer_reports_error_on_start
             result = self.handler.profile(_start_req(self.output_dir))
 
         assert not result.success
         assert "peer rank failed to start Proton profiling" in result.message
         assert not self.handler.profile_in_progress
         stop_profiling.assert_called_once()
-        self.profile_sync.assert_called_once_with(
+        assert self.profile_sync.call_count == 2
+        self.profile_sync.assert_called_with(
             self.handler._profile_sync_buf, group=self.handler.attn_tp_cpu_group
         )
 
+    @pytest.mark.parametrize(
+        "schedule",
+        [{}, {"start_step": 5}, {"profile_by_stage": True, "num_steps": 2}],
+    )
+    def test_init_profile_syncs_and_rejects_proton_when_peer_validation_fails(
+        self, schedule
+    ):
+        rank0 = _make_handler(_attn_mapping(tp_rank=0))
+        rank1 = _make_handler(_attn_mapping(tp_rank=1))
+        shared_group = object()
+        rank0.attn_tp_cpu_group = shared_group
+        rank1.attn_tp_cpu_group = shared_group
+
+        active_state = profiling.ProfilingState()
+        active_state.enabled = True
+        active_state._session = 7
+        idle_state = profiling.ProfilingState()
+        state_by_tid: dict[int, profiling.ProfilingState] = {}
+
+        barrier = threading.Barrier(2)
+        lock = threading.Lock()
+        pending: list[torch.Tensor] = []
+
+        def fake_all_reduce(tensor, group):
+            assert group is shared_group
+            assert tensor.device.type == "cpu"
+            with lock:
+                pending.append(tensor)
+            barrier.wait(timeout=5)
+            with lock:
+                total = sum(int(t.item()) for t in pending)
+            barrier.wait(timeout=5)
+            tensor.fill_(total)
+            if barrier.wait(timeout=5) == 0:
+                pending.clear()
+
+        def run_rank(handler: Profiler, local_state: profiling.ProfilingState):
+            state_by_tid[threading.get_ident()] = local_state
+            return handler.profile(_start_req(self.output_dir, **schedule))
+
+        with (
+            mock.patch.object(profiler_mod, "proton_available", return_value=True),
+            mock.patch.object(
+                profiler_mod.ProfilingState,
+                "get",
+                side_effect=lambda: state_by_tid[threading.get_ident()],
+            ),
+            mock.patch.object(profiler_mod, "start_profiling") as start_profiling,
+            mock.patch.object(profiler_mod, "stop_profiling") as stop_profiling,
+        ):
+            self.profile_sync.side_effect = fake_all_reduce
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fut0 = pool.submit(run_rank, rank0, idle_state)
+                fut1 = pool.submit(run_rank, rank1, active_state)
+                res0 = fut0.result(timeout=10)
+                res1 = fut1.result(timeout=10)
+
+        assert not res0.success
+        assert "peer rank rejected" in res0.message
+        assert not res1.success
+        assert "already active" in res1.message
+        start_profiling.assert_not_called()
+        stop_profiling.assert_not_called()
+        for handler in (rank0, rank1):
+            assert not handler.profile_in_progress
+            assert not handler.profile_by_stage
+            assert handler.profiler_start_forward_ct is None
+            assert handler.profiler_activities is None
+        # Existing active Proton session on rank 1 remains untouched.
+        assert active_state.active
+        assert active_state._session == 7
+
     def test_num_steps_window_finalizes_proton(self):
-        with mock.patch.object(
-            profiler_mod, "proton_available", return_value=True
-        ), mock.patch.object(profiler_mod, "start_profiling"), mock.patch.object(
-            profiler_mod, "stop_profiling"
-        ) as stop_profiling:
+        with (
+            mock.patch.object(profiler_mod, "proton_available", return_value=True),
+            mock.patch.object(profiler_mod, "start_profiling"),
+            mock.patch.object(profiler_mod, "stop_profiling") as stop_profiling,
+        ):
             result = self.handler.profile(_start_req(self.output_dir, num_steps=2))
             assert result.success
             assert self.handler.profile_in_progress
