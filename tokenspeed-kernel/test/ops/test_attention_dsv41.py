@@ -103,6 +103,7 @@ def test_public_argument_defaults():
             if (name, parameter.name) in {
                 ("decode_rows", "cache_addresses"),
                 ("decode_window", "rope_positions"),
+                ("dspark_block", "rope_positions"),
                 ("index_logit_rows", "budget_bytes"),
                 ("index_topk", "index_metadata"),
                 ("index_topk", "slots"),
@@ -3572,3 +3573,241 @@ def test_normalize_candidate_blocks_warmup_covers_all_block_buckets(device):
             assert torch.equal(normalized[0, :count], expected_row)
             assert torch.all(normalized[0, count:] == -1)
             assert torch.all(ends == count * 8)
+
+
+@pytest.mark.parametrize("num_stages", [1, 3, 5])
+def test_dspark_rows_multi_matches_single_stage(device, num_stages):
+    """Verify dspark_rows_multi matches dspark_rows bit-for-bit."""
+    torch.manual_seed(42 + num_stages)
+    tokens, pages = 13, 6
+    weights = [
+        (torch.rand(512, device=device) + 0.5).to(torch.bfloat16)
+        for _ in range(num_stages)
+    ]
+    table = _rope_table(device)
+    values = torch.randn(tokens, num_stages * 512, device=device, dtype=torch.bfloat16)
+    positions = torch.randint(-2, 4000, (tokens,), device=device, dtype=torch.int64)
+    slots = torch.arange(64, 64 + tokens * 5, 5, device=device, dtype=torch.int64)
+    slots[1] = -1
+    slots[-1] = pages * 64 + 3
+
+    for has_norm, has_rope in ((True, True), (False, True), (True, False)):
+        multi_wins = [
+            torch.zeros(pages, 64, 512, device=device, dtype=torch.bfloat16)
+            for _ in range(num_stages)
+        ]
+        ref_wins = [torch.zeros_like(w) for w in multi_wins]
+        dsv41.dspark_rows_multi(
+            values,
+            weights if has_norm else None,
+            1e-6 if has_norm else None,
+            positions if has_rope else None,
+            table if has_rope else None,
+            multi_wins,
+            slots,
+        )
+        for stage in range(num_stages):
+            dsv41.dspark_rows(
+                values[:, stage * 512 : (stage + 1) * 512],
+                weights[stage] if has_norm else None,
+                1e-6 if has_norm else None,
+                positions if has_rope else None,
+                table if has_rope else None,
+                ref_wins[stage],
+                slots,
+                None,
+            )
+            torch.testing.assert_close(
+                multi_wins[stage], ref_wins[stage], rtol=0, atol=0
+            )
+
+
+def test_dspark_rows_multi_reuses_compilation_and_handles_int64_offsets(device):
+    """Varying strides, pool sizes, and >2^31 slot offsets do not recompile."""
+    torch.manual_seed(43)
+    weights = [
+        (torch.rand(512, device=device) + 0.5).to(torch.bfloat16) for _ in range(3)
+    ]
+    table = _rope_table(device)
+    warm_vals = torch.randn(4, 3 * 512, device=device, dtype=torch.bfloat16)
+    warm_pos = torch.randint(0, 4000, (4,), device=device, dtype=torch.int64)
+    warm_slots = torch.arange(4, device=device, dtype=torch.int64)
+    warm_wins = [
+        torch.zeros(4, 64, 512, device=device, dtype=torch.bfloat16) for _ in range(3)
+    ]
+    dsv41.dspark_rows_multi(
+        warm_vals, weights, 1e-6, warm_pos, table, warm_wins, warm_slots
+    )
+
+    with assert_no_triton_compile(implementation._dspark_rows_multi_kernel):
+        for rows in (11, 16):
+            padded_vals = torch.randn(
+                rows, 3 * 512 + 32, device=device, dtype=torch.bfloat16
+            )
+            strided_vals = padded_vals[:, 16 : 16 + 3 * 512]
+            strided_pos = torch.randint(0, 4000, (rows * 2,), device=device)[::2]
+            strided_slots = torch.arange(
+                64, 64 + rows * 3, 3, device=device, dtype=torch.int64
+            )
+            strided_slots[2] = -1
+            padded_win = torch.zeros(3, 9, 64, 640, device=device, dtype=torch.bfloat16)
+            target_wins = [padded_win[s, :, :, :512] for s in range(3)]
+            ref_wins = [torch.zeros_like(w) for w in target_wins]
+            dsv41.dspark_rows_multi(
+                strided_vals,
+                weights,
+                1e-6,
+                strided_pos,
+                table,
+                target_wins,
+                strided_slots,
+            )
+            for stage in range(3):
+                dsv41.dspark_rows(
+                    strided_vals[:, stage * 512 : (stage + 1) * 512],
+                    weights[stage],
+                    1e-6,
+                    strided_pos,
+                    table,
+                    ref_wins[stage],
+                    strided_slots,
+                    None,
+                )
+                torch.testing.assert_close(
+                    target_wins[stage], ref_wins[stage], rtol=0, atol=0
+                )
+
+    # Guard against i32 wrap of pages * page_rows past 2^31 slots.
+    storages = [
+        torch.zeros(1, 64, 512, device=device, dtype=torch.bfloat16) for _ in range(3)
+    ]
+    large_pages = (1 << 31) // 64 + 2
+    large_wins = [s.as_strided((large_pages, 64, 512), (0, 512, 1)) for s in storages]
+    large_vals = torch.randn(2, 3 * 512, device=device, dtype=torch.bfloat16)
+    large_pos = torch.tensor([0, 1], dtype=torch.int64, device=device)
+    large_slots = torch.tensor([5, large_pages * 64], dtype=torch.int64, device=device)
+    dsv41.dspark_rows_multi(
+        large_vals, weights, 1e-6, large_pos, table, large_wins, large_slots
+    )
+    for stage in range(3):
+        expected = torch.empty(2, 512, device=device, dtype=torch.bfloat16)
+        dsv41.dspark_rows(
+            large_vals[:, stage * 512 : (stage + 1) * 512],
+            weights[stage],
+            1e-6,
+            large_pos,
+            table,
+            None,
+            None,
+            expected,
+        )
+        torch.testing.assert_close(storages[stage][0, 5], expected[0], rtol=0, atol=0)
+        assert storages[stage][0, :5].count_nonzero() == 0
+        assert storages[stage][0, 6:].count_nonzero() == 0
+
+    with pytest.raises(ValueError, match="at least one stage"):
+        dsv41.dspark_rows_multi(
+            warm_vals, weights, 1e-6, warm_pos, table, [], warm_slots
+        )
+    with pytest.raises(ValueError, match="weight count"):
+        dsv41.dspark_rows_multi(
+            warm_vals, weights[:2], 1e-6, warm_pos, table, warm_wins, warm_slots
+        )
+
+
+def test_dspark_rows_multi_offsets_past_int32(device):
+    """Write stage windows at page offsets exceeding 2**31 elements.
+
+    Three pages spaced 2**30 BF16 elements apart place page 2 at offset 2**31
+    elements; a guard before base detects any signed 32-bit wrap.
+    """
+    stride, guard = 2**30, 2**31
+    page_elems = 64 * 512
+    needed = guard + 2 * stride + page_elems
+    if torch.cuda.mem_get_info(device)[0] < needed * 2 + (256 << 20):
+        pytest.skip("requires 9 GiB of free device memory")
+    torch.manual_seed(45)
+    storage = torch.empty(needed, dtype=torch.bfloat16, device=device)
+    sentinel_slice = storage[:page_elems]
+    sentinel_slice.fill_(3.0)
+    win = storage[guard:].as_strided((3, 64, 512), (stride, 512, 1))
+    win[0].zero_()
+    win[2].zero_()
+    weights = [(torch.rand(512, device=device) + 0.5).to(torch.bfloat16)]
+    table = _rope_table(device)
+    vals = torch.randn(2, 512, device=device, dtype=torch.bfloat16)
+    pos = torch.tensor([7, 19], dtype=torch.int64, device=device)
+    slots = torch.tensor([2 * 64 + 3, 5], dtype=torch.int64, device=device)
+
+    dsv41.dspark_rows_multi(vals, weights, 1e-6, pos, table, [win], slots)
+    expected = torch.empty(2, 512, device=device, dtype=torch.bfloat16)
+    dsv41.dspark_rows(vals, weights[0], 1e-6, pos, table, None, None, expected)
+    torch.testing.assert_close(win[2, 3], expected[0], rtol=0, atol=0)
+    torch.testing.assert_close(win[0, 5], expected[1], rtol=0, atol=0)
+    torch.testing.assert_close(sentinel_slice, torch.full_like(sentinel_slice, 3.0))
+
+
+def test_dspark_block_writes_prepared_rope_positions_without_recompile(device):
+    """Verify dspark_block writes clamped rope_positions without recompile."""
+    torch.manual_seed(44)
+    window, block, hc, rows_per_page = 128, 5, 4, 64
+    warm_bonus = torch.tensor([3, 4], device=device, dtype=torch.int32)
+    warm_start = torch.tensor([-3, 12], device=device, dtype=torch.int64)
+    warm_history = torch.randint(-1, 256, (2, window), device=device, dtype=torch.int32)
+    warm_rope = torch.empty(2 * block, dtype=torch.int32, device=device)
+    _, warm_pos, *_ = dsv41.dspark_block(
+        warm_bonus,
+        warm_start,
+        warm_history,
+        77,
+        rows_per_page,
+        hc,
+        block,
+        rope_positions=warm_rope,
+    )
+    assert torch.equal(warm_rope, warm_pos.clamp_min(0).to(torch.int32))
+    cpu_rope = torch.empty(2 * block, dtype=torch.int32)
+    _, cpu_pos, *_ = dsv41.dspark_block(
+        warm_bonus.cpu(),
+        warm_start.cpu(),
+        warm_history.cpu(),
+        77,
+        rows_per_page,
+        hc,
+        block,
+        rope_positions=cpu_rope,
+    )
+    assert torch.equal(cpu_rope, warm_rope.cpu())
+    assert torch.equal(cpu_rope, cpu_pos.clamp_min(0).to(torch.int32))
+
+    with assert_no_triton_compile(implementation._dspark_block_kernel):
+        for n, noise in ((7, 91), (16, 13)):
+            bonus = torch.arange(n * 2, device=device, dtype=torch.int32)[::2]
+            start = torch.arange(-2, n * 2 - 2, 2, device=device, dtype=torch.int64)
+            history = torch.randint(
+                -1, 512, (n, window + 8), device=device, dtype=torch.int32
+            )[:, :window]
+            rope = torch.empty(n * block, dtype=torch.int32, device=device)
+            _, positions, *_ = dsv41.dspark_block(
+                bonus,
+                start,
+                history,
+                noise,
+                rows_per_page,
+                hc,
+                block,
+                rope_positions=rope,
+            )
+            assert torch.equal(rope, positions.clamp_min(0).to(torch.int32))
+
+    with pytest.raises(ValueError, match="RoPE positions"):
+        dsv41.dspark_block(
+            warm_bonus,
+            warm_start,
+            warm_history,
+            77,
+            rows_per_page,
+            hc,
+            block,
+            rope_positions=torch.empty(2 * block, dtype=torch.int64, device=device),
+        )

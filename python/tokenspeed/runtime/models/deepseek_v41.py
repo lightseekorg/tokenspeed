@@ -5836,6 +5836,9 @@ class DeepseekV41Model(nn.Module):
                 if done is not None:
                     torch.cuda.current_stream().wait_event(done)
         backend.end_indexer_forward()
+        if ctx.target_capture_sink is not None and output[1] is not None:
+            for capture_idx, tap in enumerate(output[1]):
+                ctx.target_capture_sink.on_target_capture(capture_idx, tap)
         return output
 
     def _index_geometry_branch(self, build) -> torch.cuda.Event | None:

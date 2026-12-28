@@ -1924,21 +1924,32 @@ def _rotate_interleaved(value, partner, cosine, sine, odd):
 
 
 @triton.jit
-def _rotate_pairs(x, cos_sin, position, row_stride, rope_dim: tl.constexpr, valid):
+def _load_rope_pairs(cos_sin, position, row_stride, rope_dim: tl.constexpr, valid):
+    # Load cosine/sine for the trailing rope_dim pairs once per token.
+    pair = tl.arange(0, 256) - (256 - rope_dim // 2)
+    rope_pair = pair >= 0
+    base = cos_sin + position * row_stride
+    cosine = tl.load(base + pair, rope_pair & valid, 1.0)
+    sine = tl.load(base + rope_dim // 2 + pair, rope_pair & valid, 0.0)
+    return cosine, sine, rope_pair
+
+
+@triton.jit
+def _apply_rope_pairs(x, cosine, sine, rope_pair):
     # Rotate the trailing rope_dim dims in adjacent (even, odd) pairs in
     # registers so callers share one bit-exact sequence without tl.gather.
     even, odd = tl.split(tl.reshape(x, (256, 2)))
-    pair = tl.arange(0, 256) - (256 - rope_dim // 2)
-    rope_pair = pair >= 0
-    cosine = tl.load(cos_sin + position * row_stride + pair, rope_pair & valid, 1.0)
-    sine = tl.load(
-        cos_sin + position * row_stride + rope_dim // 2 + pair,
-        rope_pair & valid,
-        0.0,
-    )
     rot_even = tl.where(rope_pair, even * cosine - odd * sine, even)
     rot_odd = tl.where(rope_pair, odd * cosine + even * sine, odd)
     return tl.reshape(tl.join(rot_even, rot_odd), (512,))
+
+
+@triton.jit
+def _rotate_pairs(x, cos_sin, position, row_stride, rope_dim: tl.constexpr, valid):
+    cosine, sine, rope_pair = _load_rope_pairs(
+        cos_sin, position, row_stride, rope_dim, valid
+    )
+    return _apply_rope_pairs(x, cosine, sine, rope_pair)
 
 
 @triton.jit(do_not_specialize=["NP"], do_not_specialize_on_alignment=["POS", "SLOTS"])
@@ -3335,6 +3346,58 @@ def triton_dsv41_rope_quantize_fp8_grouped(values, positions, cos_sin_cache, gro
 
 
 @triton.jit
+def _dspark_quantize_roundtrip(x):
+    # All-channel 1x32 E4M3/E8M0 round trip, the reference SWA row codec.
+    values = tl.reshape(x, (16, 32))
+    amax = tl.maximum(tl.max(tl.abs(values), 1), 1.0e-4)
+    exponent = _ue8m0_exponent(amax * (1.0 / 448.0))
+    scale = (exponent << 23).to(tl.float32, bitcast=True)
+    if _ASCEND_DSPARK:
+        quantized = tl.div_rn(values, scale[:, None]).to(tl.float8e4nv)
+        # Decode the stored E4M3 bits so the compiler preserves FP8 rounding.
+        bits = quantized.to(tl.uint8, bitcast=True)
+        magnitude = _decode_positive_e4m3(bits & 127)
+        decoded = tl.where((bits & 128) != 0, -magnitude, magnitude)
+    else:
+        quantized = (values * _ue8m0_inverse(exponent)[:, None]).to(tl.float8e4nv)
+        decoded = quantized.to(tl.float32)
+    return tl.reshape(decoded * scale[:, None], (512,)).to(tl.bfloat16)
+
+
+@triton.jit
+def _dspark_stage_row(
+    x_row_ptr,
+    w_ptr,
+    cosine,
+    sine,
+    rope_mask,
+    eps: tl.constexpr,
+    has_norm: tl.constexpr,
+    has_rope: tl.constexpr,
+):
+    d = tl.arange(0, 512)
+    x = tl.load(x_row_ptr + d).to(tl.float32)
+    if has_norm:
+        weight = tl.load(w_ptr + d).to(tl.float32)
+        # The reference rounds the normalized row to BF16 before rotating it.
+        x = reference_rmsnorm_row(x, weight, eps, 512).to(tl.bfloat16).to(tl.float32)
+    if has_rope:
+        if _ASCEND_DSPARK:
+            partner = tl.gather(x, d ^ 1, axis=0)
+            rotated = _rotate_interleaved(x, partner, cosine, sine, (d & 1) != 0)
+            x = tl.where(rope_mask, rotated.to(tl.bfloat16), x.to(tl.bfloat16)).to(
+                tl.float32
+            )
+        else:
+            x = (
+                _apply_rope_pairs(x, cosine, sine, rope_mask)
+                .to(tl.bfloat16)
+                .to(tl.float32)
+            )
+    return _dspark_quantize_roundtrip(x)
+
+
+@triton.jit
 def _dspark_row_value(
     X,
     W,
@@ -3351,49 +3414,31 @@ def _dspark_row_value(
     HAS_ROPE: tl.constexpr,
 ):
     d = tl.arange(0, 512)
-    x = tl.load(X + token * X0 + d).to(tl.float32)
-    if HAS_NORM:
-        weight = tl.load(W + d).to(tl.float32)
-        # The reference rounds the normalized row to BF16 before rotating it.
-        x = reference_rmsnorm_row(x, weight, EPS, 512).to(tl.bfloat16).to(tl.float32)
     if HAS_ROPE:
         position = tl.maximum(tl.load(POS + token * POS0).to(tl.int64), 0)
         valid = position < MAX_POS
         tl.device_assert(valid, "DSpark RoPE position is outside the cosine/sine table")
         if _ASCEND_DSPARK:
-            partner = tl.gather(x, d ^ 1, axis=0)
-            tail = d >= 512 - R
+            rope_mask = d >= 512 - R
             pair = (d - (512 - R)) // 2
-            cosine = tl.load(CS + position * CS0 + pair, tail & valid, 1.0)
-            sine = tl.load(CS + position * CS0 + R // 2 + pair, tail & valid, 0.0)
-            rotated = _rotate_interleaved(x, partner, cosine, sine, (d & 1) != 0)
-            x = tl.where(tail, rotated.to(tl.bfloat16), x.to(tl.bfloat16)).to(
-                tl.float32
-            )
+            cosine = tl.load(CS + position * CS0 + pair, rope_mask & valid, 1.0)
+            sine = tl.load(CS + position * CS0 + R // 2 + pair, rope_mask & valid, 0.0)
         else:
-            x = (
-                _rotate_pairs(x, CS, position, CS0, R, valid)
-                .to(tl.bfloat16)
-                .to(tl.float32)
-            )
-    # All-channel 1x32 E4M3/E8M0 round trip, the reference SWA row codec.
-    values = tl.reshape(x, (16, 32))
-    amax = tl.maximum(tl.max(tl.abs(values), 1), 1.0e-4)
-    exponent = _ue8m0_exponent(amax * (1.0 / 448.0))
-    scale = (exponent << 23).to(tl.float32, bitcast=True)
-    if _ASCEND_DSPARK:
-        quantized = tl.div_rn(values, scale[:, None]).to(tl.float8e4nv)
+            cosine, sine, rope_mask = _load_rope_pairs(CS, position, CS0, R, valid)
     else:
-        quantized = (values * _ue8m0_inverse(exponent)[:, None]).to(tl.float8e4nv)
-    if _ASCEND_DSPARK:
-        # Decode the stored E4M3 bits so the compiler preserves the FP8 rounding.
-        bits = quantized.to(tl.uint8, bitcast=True)
-        magnitude = _decode_positive_e4m3(bits & 127)
-        decoded = tl.where((bits & 128) != 0, -magnitude, magnitude)
-    else:
-        decoded = quantized.to(tl.float32)
-    restored = tl.reshape(decoded * scale[:, None], (512,)).to(tl.bfloat16)
-    return restored
+        cosine = 0.0
+        sine = 0.0
+        rope_mask = False
+    return _dspark_stage_row(
+        X + token * X0,
+        W,
+        cosine,
+        sine,
+        rope_mask,
+        EPS,
+        HAS_NORM,
+        HAS_ROPE,
+    )
 
 
 @triton.jit(
@@ -3598,6 +3643,301 @@ def triton_dsv41_dspark_rows(
         debug=True,
         **({"launch_pdl": True} if enable_pdl else {}),
     )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "x_stride",
+        "pos_stride",
+        "cs_stride",
+        "slot_stride",
+        "win_stride0",
+        "win_stride1",
+        "pages",
+    ],
+    do_not_specialize_on_alignment=[
+        "x_ptr",
+        "w0_ptr",
+        "w1_ptr",
+        "w2_ptr",
+        "w3_ptr",
+        "pos_ptr",
+        "cs_ptr",
+        "slot_ptr",
+        "win0_ptr",
+        "win1_ptr",
+        "win2_ptr",
+        "win3_ptr",
+    ],
+)
+def _dspark_rows_multi_kernel(
+    x_ptr,
+    w0_ptr,
+    w1_ptr,
+    w2_ptr,
+    w3_ptr,
+    pos_ptr,
+    cs_ptr,
+    slot_ptr,
+    win0_ptr,
+    win1_ptr,
+    win2_ptr,
+    win3_ptr,
+    x_stride,
+    pos_stride,
+    cs_stride,
+    slot_stride,
+    win_stride0,
+    win_stride1,
+    pages,
+    page_rows: tl.constexpr,
+    max_pos: tl.constexpr,
+    rotary_dim: tl.constexpr,
+    eps: tl.constexpr,
+    num_stages: tl.constexpr,
+    has_norm: tl.constexpr,
+    has_rope: tl.constexpr,
+    enable_pdl: tl.constexpr,
+):
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
+    token = tl.program_id(0).to(tl.int64)
+    d = tl.arange(0, 512)
+    slot = tl.load(slot_ptr + token * slot_stride).to(tl.int64)
+    live = (slot >= 0) & (slot // page_rows < pages)
+    clamped_slot = tl.maximum(slot, 0)
+    dst_offset = (clamped_slot // page_rows) * win_stride0 + (
+        clamped_slot % page_rows
+    ) * win_stride1
+    if has_rope:
+        position = tl.maximum(tl.load(pos_ptr + token * pos_stride).to(tl.int64), 0)
+        valid_pos = position < max_pos
+        tl.device_assert(
+            valid_pos, "DSpark RoPE position is outside the cosine/sine table"
+        )
+        if _ASCEND_DSPARK:
+            rope_mask = d >= 512 - rotary_dim
+            pair = (d - (512 - rotary_dim)) // 2
+            cs_base = cs_ptr + position * cs_stride
+            cosine = tl.load(cs_base + pair, rope_mask & valid_pos, 1.0)
+            sine = tl.load(cs_base + rotary_dim // 2 + pair, rope_mask & valid_pos, 0.0)
+        else:
+            cosine, sine, rope_mask = _load_rope_pairs(
+                cs_ptr, position, cs_stride, rotary_dim, valid_pos
+            )
+    else:
+        cosine = 0.0
+        sine = 0.0
+        rope_mask = False
+
+    x_base = x_ptr + token * x_stride
+    restored0 = _dspark_stage_row(
+        x_base, w0_ptr, cosine, sine, rope_mask, eps, has_norm, has_rope
+    )
+    tl.store(win0_ptr + dst_offset + d, restored0, live)
+    if num_stages >= 2:
+        restored1 = _dspark_stage_row(
+            x_base + 512, w1_ptr, cosine, sine, rope_mask, eps, has_norm, has_rope
+        )
+        tl.store(win1_ptr + dst_offset + d, restored1, live)
+    if num_stages >= 3:
+        restored2 = _dspark_stage_row(
+            x_base + 1024, w2_ptr, cosine, sine, rope_mask, eps, has_norm, has_rope
+        )
+        tl.store(win2_ptr + dst_offset + d, restored2, live)
+    if num_stages >= 4:
+        restored3 = _dspark_stage_row(
+            x_base + 1536, w3_ptr, cosine, sine, rope_mask, eps, has_norm, has_rope
+        )
+        tl.store(win3_ptr + dst_offset + d, restored3, live)
+    if enable_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+@register_kernel(
+    "attention",
+    "dsv41_dspark_rows_multi",
+    name="triton_dsv41_dspark_rows_multi",
+    solution="triton",
+    capability=_CACHE_CAPABILITY,
+    signatures=frozenset({format_signature(x=dense_tensor_format(torch.bfloat16))}),
+    traits={},
+    priority=Priority.PORTABLE,
+)
+def triton_dsv41_dspark_rows_multi(
+    values, norm_weights, norm_eps, positions, cos_sin_cache, windows, slots
+):
+    """Write multiple DSpark stage windows in a fused multi-stage launch.
+
+    Args:
+        values: BF16 ``[tokens, stages * 512]`` projected rows with unit
+            column stride.
+        norm_weights: Optional sequence of ``stages`` contiguous ``[512]``
+            RMSNorm weights sharing dtype and device, paired with ``norm_eps``.
+        norm_eps: Optional RMSNorm epsilon, supplied iff ``norm_weights`` is.
+        positions: Optional integer ``[tokens]`` positions, supplied iff
+            ``cos_sin_cache`` is.
+        cos_sin_cache: Optional FP32 ``[max_positions, even rotary_dim]`` RoPE
+            table shared by all stages.
+        windows: Non-empty sequence of ``stages`` BF16 ``[pages, rows, 512]``
+            window fields sharing shape, ``stride(0)``, ``stride(1)``, and
+            unit channel stride.
+        slots: Integer ``[tokens]`` physical SWA slots.
+
+    Returns:
+        None; updates each stage window in place.
+    """
+    windows = tuple(windows)
+    num_stages = len(windows)
+    if num_stages < 1:
+        raise ValueError("DSpark multi-stage rows require at least one stage window")
+    if values.ndim != 2 or values.shape[1] != num_stages * 512 or values.stride(1) != 1:
+        raise ValueError(
+            f"DSpark multi-stage rows must be BF16 [tokens,{num_stages * 512}] "
+            "with unit column stride"
+        )
+    tokens = values.shape[0]
+    has_norm = norm_weights is not None
+    if has_norm != (norm_eps is not None):
+        raise ValueError("DSpark kv_norm weights and epsilon come together")
+    weights: tuple[torch.Tensor, ...] = ()
+    if has_norm:
+        weights = tuple(norm_weights)
+        if len(weights) != num_stages:
+            raise ValueError(
+                "DSpark kv_norm weight count must match the number of stages"
+            )
+        weight_dtype = weights[0].dtype
+        for weight in weights:
+            if (
+                weight.shape != (512,)
+                or not weight.is_contiguous()
+                or weight.dtype != weight_dtype
+            ):
+                raise ValueError(
+                    "DSpark kv_norm weights must be contiguous [512] vectors "
+                    "sharing a dtype"
+                )
+    has_rope = cos_sin_cache is not None
+    if has_rope:
+        if positions is None:
+            raise ValueError("DSpark RoPE needs the rows' positions")
+        _integers(positions, (tokens,), "positions")
+        if (
+            cos_sin_cache.ndim != 2
+            or cos_sin_cache.dtype != torch.float32
+            or cos_sin_cache.shape[1] % 2
+            or not 2 <= cos_sin_cache.shape[1] <= 512
+            or cos_sin_cache.stride(1) != 1
+        ):
+            raise ValueError(
+                "DSpark RoPE table must be FP32 [positions,even rotary_dim]"
+            )
+    elif positions is not None:
+        raise ValueError("DSpark rows without a RoPE table take no positions")
+    if slots is None:
+        raise ValueError("DSpark window writes need the rows' slots")
+    _integers(slots, (tokens,), "slots")
+    ref_win = windows[0]
+    for window in windows:
+        if (
+            window.ndim != 3
+            or window.dtype != torch.bfloat16
+            or window.shape[2] != 512
+            or window.stride(2) != 1
+        ):
+            raise ValueError("DSpark window must be a BF16 [pages,rows,512] field")
+        if (
+            window.shape != ref_win.shape
+            or window.stride(0) != ref_win.stride(0)
+            or window.stride(1) != ref_win.stride(1)
+        ):
+            raise ValueError(
+                "DSpark multi-stage windows must share shape and page/row strides"
+            )
+    _same_device(
+        values,
+        (*weights, positions, cos_sin_cache, *windows, slots),
+    )
+    if tokens == 0:
+        return
+    if (
+        values.device.type == "npu"
+        and current_platform().is_ascend_950
+        and has_optional_package("tilelang")
+        and has_optional_package("tile_kernels")
+        and (not has_rope or cos_sin_cache.shape[1] == 64)
+        and ref_win.stride(1) == 512
+    ):
+        for stage, window in enumerate(windows):
+            triton_dsv41_dspark_rows(
+                values[:, stage * 512 : (stage + 1) * 512],
+                weights[stage] if has_norm else None,
+                norm_eps,
+                positions,
+                cos_sin_cache,
+                window,
+                slots,
+                None,
+            )
+        return
+    enable_pdl = pdl_enabled()
+    pos_arg = positions if has_rope else values
+    cs_arg = cos_sin_cache if has_rope else values
+    pos_stride = positions.stride(0) if has_rope else 0
+    cs_stride = cos_sin_cache.stride(0) if has_rope else 0
+    max_pos = cos_sin_cache.shape[0] if has_rope else 1
+    rotary_dim = cos_sin_cache.shape[1] if has_rope else 2
+    eps_val = float(norm_eps) if has_norm else 0.0
+    for offset in range(0, num_stages, 4):
+        chunk = min(4, num_stages - offset)
+        chunk_vals = values[:, offset * 512 : (offset + chunk) * 512]
+        chunk_wins = windows[offset : offset + chunk]
+        win0 = chunk_wins[0]
+        win1 = chunk_wins[1] if chunk >= 2 else win0
+        win2 = chunk_wins[2] if chunk >= 3 else win0
+        win3 = chunk_wins[3] if chunk >= 4 else win0
+        if has_norm:
+            chunk_weights = weights[offset : offset + chunk]
+            w0 = chunk_weights[0]
+            w1 = chunk_weights[1] if chunk >= 2 else w0
+            w2 = chunk_weights[2] if chunk >= 3 else w0
+            w3 = chunk_weights[3] if chunk >= 4 else w0
+        else:
+            w0 = w1 = w2 = w3 = chunk_vals
+        _dspark_rows_multi_kernel[(tokens,)](
+            chunk_vals,
+            w0,
+            w1,
+            w2,
+            w3,
+            pos_arg,
+            cs_arg,
+            slots,
+            win0,
+            win1,
+            win2,
+            win3,
+            chunk_vals.stride(0),
+            pos_stride,
+            cs_stride,
+            slots.stride(0),
+            ref_win.stride(0),
+            ref_win.stride(1),
+            ref_win.shape[0],
+            ref_win.shape[1],
+            max_pos,
+            rotary_dim,
+            eps_val,
+            chunk,
+            has_norm,
+            has_rope,
+            enable_pdl=enable_pdl,
+            num_warps=4,
+            enable_fp_fusion=False,
+            debug=True,
+            **({"launch_pdl": True} if enable_pdl else {}),
+        )
 
 
 @triton.jit(
@@ -4049,7 +4389,10 @@ def triton_dsv41_dspark_anchors(
     )
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["B0", "S0", "H0", "NOISE"],
+    do_not_specialize_on_alignment=["BONUS", "START", "HISTORY"],
+)
 def _dspark_block_kernel(
     BONUS,
     START,
@@ -4061,6 +4404,7 @@ def _dspark_block_kernel(
     PAGE,
     ROW,
     INDICES,
+    rope_positions_ptr,
     B0,
     S0,
     H0,
@@ -4073,6 +4417,7 @@ def _dspark_block_kernel(
     BLOCK_P2: tl.constexpr,
     HC_P2: tl.constexpr,
     WIDTH_P2: tl.constexpr,
+    has_rope_positions: tl.constexpr,
     enable_pdl: tl.constexpr,
 ):
     if enable_pdl:
@@ -4084,7 +4429,10 @@ def _dspark_block_kernel(
     bonus = tl.load(BONUS + request * B0).to(tl.int32)
     tl.store(IDS + token, tl.where(j == 0, bonus, NOISE), in_block)
     start = tl.load(START + request * S0).to(tl.int64)
-    tl.store(POSITIONS + token, start + 1 + j, in_block)
+    pos = start + 1 + j
+    tl.store(POSITIONS + token, pos, in_block)
+    if has_rope_positions:
+        tl.store(rope_positions_ptr + token, tl.maximum(pos, 0).to(tl.int32), in_block)
     tl.store(REQUESTS + token, tl.zeros_like(token) + request, in_block)
     c = tl.arange(0, HC_P2)
     one_hot = tl.where(c == 0, 1.0, 0.0).to(tl.float32)
@@ -4127,8 +4475,33 @@ def _dspark_block_kernel(
     priority=Priority.PORTABLE,
 )
 def triton_dsv41_dspark_block(
-    bonus, start_pos, history_slots, noise_token, rows_per_page, hc_mult, block_size
+    bonus,
+    start_pos,
+    history_slots,
+    noise_token,
+    rows_per_page,
+    hc_mult,
+    block_size,
+    *,
+    rope_positions=None,
 ):
+    """Expand per-request DSpark anchors into block inputs and addressing.
+
+    Args:
+        bonus: Integer ``[requests]`` bonus token IDs.
+        start_pos: Integer ``[requests]`` anchor positions.
+        history_slots: Integer ``[requests, window]`` SWA history slots.
+        noise_token: Fill token ID for non-anchor block positions.
+        rows_per_page: Number of SWA rows per physical page.
+        hc_mult: Hyper-Connection stream count.
+        block_size: Proposal block length per request.
+        rope_positions: Optional contiguous int32 ``[requests * block_size]``
+            destination receiving ``max(position, 0)`` for fused attention.
+
+    Returns:
+        Tuple ``(ids, positions, pre_mix, request_indices, page, row,
+        indices)`` for the draft block.
+    """
     requests, window = history_slots.shape
     device = bonus.device
     ids = torch.empty((requests * block_size,), dtype=torch.int32, device=device)
@@ -4144,6 +4517,7 @@ def triton_dsv41_dspark_block(
     indices = torch.empty(
         (requests * block_size, window + block_size), dtype=torch.int32, device=device
     )
+    has_rope_positions = rope_positions is not None
     if requests:
         enable_pdl = pdl_enabled()
         _dspark_block_kernel[(requests,)](
@@ -4157,6 +4531,7 @@ def triton_dsv41_dspark_block(
             page,
             row,
             indices,
+            rope_positions if has_rope_positions else ids,
             bonus.stride(0),
             start_pos.stride(0),
             history_slots.stride(0),
@@ -4169,6 +4544,7 @@ def triton_dsv41_dspark_block(
             BLOCK_P2=triton.next_power_of_2(block_size),
             HC_P2=triton.next_power_of_2(hc_mult),
             WIDTH_P2=triton.next_power_of_2(window + block_size),
+            has_rope_positions=has_rope_positions,
             enable_pdl=enable_pdl,
             num_warps=4,
             **({"launch_pdl": True} if enable_pdl else {}),
