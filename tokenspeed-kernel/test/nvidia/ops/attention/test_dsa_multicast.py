@@ -78,9 +78,13 @@ def check(group, device):
     lengths = torch.full_like(starts, WIDTH)
     requests = torch.arange(ROWS, device=device, dtype=torch.int32) // 6
     pages = torch.arange(WIDTH // PAGE, device=device, dtype=torch.int32)
-    virtual = (pages * RANKS + rank).expand(ROWS, -1).contiguous()
     table = starts.new_full((ROWS // 6, WIDTH // PAGE * RANKS), -1)
-    table[:, rank::RANKS] = pages + 1
+    # Non-contiguous physical pages, with a distinct mapping per request.
+    table[:, rank::RANKS] = (
+        torch.rand(ROWS // 6, pages.numel(), device=device).argsort(dim=1).int() + 1
+    )
+    physical = table[requests.long(), rank::RANKS].contiguous()
+    inverse = physical.argsort(dim=1)
     gathered = logits.new_empty((RANKS, ROWS, TOPK))
 
     def select(scores, positions):
@@ -99,16 +103,14 @@ def check(group, device):
 
     def fused():
         out, counts = starts.new_empty((ROWS, TOPK)), torch.empty_like(lengths)
-        positions = selection.select(
-            logits, lengths, virtual, starts, table, requests, out, counts
-        )
-        return positions, out, counts
+        candidates = selection.select(logits, lengths, physical, starts, out, counts)
+        return candidates, out, counts
 
-    graph, (pos, out, counts) = capture(fused, group)
+    graph, (candidates, out, counts) = capture(fused, group)
     # GVR may reorder tied candidates between launches. Reconstruct the
     # scores for this exact emission before comparing the ordered slots.
     columns = torch.arange(WIDTH, device=device)
-    for case in ("random", "ties", "zeros", "short"):
+    for case in ("random", "ties", "zeros", "short", "uneven"):
         logits.normal_()
         if case == "ties":
             logits.round_()
@@ -122,16 +124,25 @@ def check(group, device):
                 ).repeat(8)
             )
             logits.masked_fill_(columns[None] >= lengths[:, None], torch.nan)
+        elif case == "uneven":
+            # Rotate the long shard across rows so no sender is always first.
+            lengths.copy_(starts.new_tensor([0, 1, 2048, WIDTH]).roll(rank).repeat(24))
+            logits.masked_fill_(columns[None] >= lengths[:, None], torch.nan)
         for _ in range(3):
             graph.replay()
-        offsets = pos.clamp_min(0) // (RANKS * PAGE) * PAGE + pos % PAGE
-        valid = pos >= 0
+        valid = candidates >= 0
+        assert (
+            (candidates == -1) | ((candidates >= PAGE) & (candidates < WIDTH + PAGE))
+        ).all()
+        local = inverse.gather(1, (candidates // PAGE - 1).clamp_min(0).long())
+        offsets = local * PAGE + candidates % PAGE
+        pos = ((local.int() * RANKS + rank) * PAGE + candidates % PAGE).masked_fill(
+            ~valid, -1
+        )
         ordered = pos.sort().values
         assert not ((ordered[:, 1:] == ordered[:, :-1]) & (ordered[:, 1:] >= 0)).any()
         assert torch.equal(valid.sum(1), lengths.clamp_max(TOPK))
-        assert not (
-            valid & ((pos // PAGE % RANKS != rank) | (offsets >= lengths[:, None]))
-        ).any()
+        assert not (valid & (offsets >= lengths[:, None])).any()
         scores = logits.gather(1, offsets.long()).masked_fill(~valid, -torch.inf)
         expected = logits.masked_fill(columns[None] >= lengths[:, None], -torch.inf)
         assert torch.equal(

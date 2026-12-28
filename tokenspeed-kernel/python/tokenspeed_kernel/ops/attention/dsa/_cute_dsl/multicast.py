@@ -44,7 +44,6 @@ from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.dsa.indexer import (
     block_exclusive,
     order_key,
     shared_add,
-    table_entry,
     topdown,
 )
 
@@ -127,7 +126,7 @@ class MulticastGVR(GvrMainKernel):
         self,
         logits,
         lengths,
-        positions,
+        candidates,
         pages,
         dst: Int64,
         ctrl: Int64,
@@ -139,7 +138,7 @@ class MulticastGVR(GvrMainKernel):
         self.kern(
             logits,
             lengths,
-            (positions, pages, dst, ctrl),
+            (candidates, pages, dst, ctrl),
             workspace,
             Int32(0),
             Int32(logits.shape[1]),
@@ -168,20 +167,20 @@ class MulticastGVR(GvrMainKernel):
 
     @cute.jit
     def _store_staged(self, logits, out, out_row, row, n_row, tidx, k):
-        positions, pages, dst, ctrl = out
+        candidates, pages, dst, ctrl = out
         call = _load_count(ctrl) + Uint64(1)
         pair = []
         for half in cutlass.range_constexpr(2):
             col = 2 * tidx + half
             offset = out_row[col]
-            position = Int32(-1)
+            slot = Int32(-1)
             score = cutlass.Float32(-float("inf"))
             if offset >= 0 and offset < n_row:
                 value = cutlass.Float32(logits[row, offset])
                 if value > cutlass.Float32(-float("inf")):
-                    position = pages[row, offset // PAGE] * PAGE + offset % PAGE
+                    slot = pages[row, offset // PAGE] * PAGE + offset % PAGE
                     score = value
-            positions[row, col] = position
+            candidates[row, col] = slot
             pair.append(score)
         # Short rows must send padding too: peers wait for every word.
         _send_pair(_row_address(dst, call, row, tidx), pair[0], pair[1])
@@ -204,23 +203,17 @@ class ReceiveOwned:
         ctrl: Int64,
         timeout: Int64,
         rank: Int32,
-        positions,
-        table,
-        requests,
+        candidates,
         out,
         counts,
         stream,
     ):
-        self.kernel(
-            base, ctrl, timeout, rank, positions, table, requests, out, counts
-        ).launch(
+        self.kernel(base, ctrl, timeout, rank, candidates, out, counts).launch(
             grid=(ROWS, 1, 1), block=(SELECT_THREADS, 1, 1), stream=stream, use_pdl=True
         )
 
     @cute.kernel
-    def kernel(
-        self, base, ctrl, timeout, rank, positions, table, requests, out, counts
-    ):
+    def kernel(self, base, ctrl, timeout, rank, candidates, out, counts):
         tid, _, _ = cute.arch.thread_idx()
         row, _, _ = cute.arch.block_idx()
         warp, lane = cute.arch.make_warp_uniform(tid // 32), tid % 32
@@ -233,7 +226,7 @@ class ReceiveOwned:
         if tid == 0:
             info[2], info[3] = Int32(0), Int32(0)
         cute.arch.sync_threads()
-        # PDL orders local positions and control state, not remote payloads.
+        # PDL orders local slots and control state, not remote payloads.
         cute.arch.griddepcontrol_wait()
         call = _load_count(ctrl) + Uint64(1)
         addr = _row_address(base, call, row, tid)
@@ -284,16 +277,14 @@ class ReceiveOwned:
         kept = Uint32(0)
         for half in cutlass.range_constexpr(2):
             key = _key(own_word, half)
-            position = positions[row, 2 * tid + half]
+            candidate = candidates[row, 2 * tid + half]
             slot = Int32(-1)
-            if position >= 0 and (
+            if candidate >= 0 and (
                 key > threshold
                 or (key == threshold and key != Uint32(0) and tie < take)
             ):
-                page = table_entry(table, requests[row], position // PAGE)
-                if page >= 0:
-                    slot = page * PAGE + position % PAGE
-                    kept += Uint32(1)
+                slot = candidate
+                kept += Uint32(1)
             if key == threshold and key != Uint32(0):
                 tie += Uint32(1)
             slots.append(slot)
@@ -370,13 +361,6 @@ def compile_kernels(device):
         Int64(0),
         Int32(0),
         tensor(Int32, ROWS, TOPK),
-        cute.runtime.make_fake_tensor(
-            Int32,
-            (cute.sym_int(), cute.sym_int()),
-            stride=(cute.sym_int64(), 1),
-            assumed_align=4,
-        ),
-        tensor(Int32, ROWS),
         tensor(Int32, ROWS, TOPK),
         tensor(Int32, ROWS),
         stream,
@@ -440,8 +424,6 @@ class MulticastSelection:
         index_k_cache,
         softmax_scale,
         plan,
-        table,
-        requests,
         out,
         counts,
     ):
@@ -466,13 +448,14 @@ class MulticastSelection:
         logits = _dcp_gvr_rows(scores)
         if logits is None:
             raise RuntimeError("DeepGEMM must return vector-aligned BF16 rows")
+        # Compaction already resolved the physical pages used for scoring.
+        # Carry local slots through selection instead of translating logical
+        # positions through the request's page table a second time.
         self.select(
             logits,
             pages.lengths,
-            pages.positions,
+            pages.pages,
             _zero_row_starts(ROWS, q.device),
-            table,
-            requests,
             out,
             counts,
         )
@@ -482,17 +465,24 @@ class MulticastSelection:
         heads = query.new_empty((ROWS, RANKS, query.shape[1]))
         if query.data_ptr() % 16:
             query = query.clone()
+        # The M=96 query gather overlaps MQA scoring. Leave room for the
+        # scorer without changing the exchange grid for other collectives.
         self.exchange.launch(
-            query[:0], heads[:0], gather=True, floats=True, query=(query, heads)
+            query[:0],
+            heads[:0],
+            gather=True,
+            floats=True,
+            query=(query, heads),
+            max_ctas=64,
         )
         return heads.transpose(0, 1)
 
-    def select(self, logits, lengths, pages, starts, table, requests, out, counts):
-        positions = torch.empty_like(out)
+    def select(self, logits, lengths, pages, starts, out, counts):
+        candidates = torch.empty_like(out)
         self.send(
             logits,
             lengths.reshape(-1),
-            positions,
+            candidates,
             pages,
             self.dst,
             self.ctrl.data_ptr(),
@@ -504,10 +494,8 @@ class MulticastSelection:
             self.ctrl.data_ptr(),
             self.exchange.timeout_ns,
             self.exchange.rank,
-            positions,
-            table,
-            requests,
+            candidates,
             out,
             counts,
         )
-        return positions
+        return candidates

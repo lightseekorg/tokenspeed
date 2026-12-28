@@ -998,8 +998,6 @@ def select_owned_dsa_topk(
                 index_k_cache,
                 softmax_scale,
                 plan,
-                metadata.local_page_table,
-                metadata.query_requests,
                 out,
                 lens_out,
             )
