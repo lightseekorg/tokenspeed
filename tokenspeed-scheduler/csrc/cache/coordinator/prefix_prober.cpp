@@ -88,11 +88,12 @@ PrefixProbe PrefixProber::ProbePromptPrefix(const PromptPrefix& prompt) const {
 
 bool PrefixProber::EvictionStoresExtendPrefix(const PromptPrefix& prompt, const PrefixProbe& visible) const {
     const std::int32_t hit = std::max(visible.device.num_common_tokens, visible.host.num_common_tokens);
-    if (store_.HostPool() == nullptr || evictor_.PendingKeys().empty() || prompt.max_tokens <= hit) {
+    const auto& pending_keys = store_.PendingHostKeys();
+    if (store_.HostPool() == nullptr || pending_keys.empty() || prompt.max_tokens <= hit) {
         return false;
     }
     const HostSuffixProbe suffix =
-        ProbeHostSuffix(prompt, *visible.group_keys, store_.MatchOrder(), hit, &evictor_.PendingKeys(), visible.device);
+        ProbeHostSuffix(prompt, *visible.group_keys, store_.MatchOrder(), hit, &pending_keys, visible.device);
     return suffix.host.num_common_tokens > hit;
 }
 

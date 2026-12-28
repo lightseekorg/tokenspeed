@@ -876,7 +876,7 @@ def cache_gather(cache, slots, cache_format, out):
     return _gather(cache, slots, cache_format, out)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["CS0", "SS0", "CAPACITY"])
 def _compressor_tail_scatter_kernel(
     Content,
     Scores,
@@ -1720,7 +1720,7 @@ def index_topk(
     return out
 
 
-@triton.jit(do_not_specialize=["N", "PAGES"])
+@triton.jit(do_not_specialize=["N", "PAGES", "C0", "G0"])
 def _compressor_pool(
     CONTENT,
     SCORES,
@@ -1733,11 +1733,12 @@ def _compressor_pool(
     EPS: tl.constexpr,
     HAS_NORM: tl.constexpr,
     # The row count is the forward's token count; a constexpr here would
-    # recompile the kernel for every new prefill length.
+    # recompile the kernel for every new prefill length. Row strides C0 and G0
+    # stay runtime so standalone and joint compressor outputs share one build.
     N,
-    C0: tl.constexpr,
+    C0,
     C1: tl.constexpr,
-    G0: tl.constexpr,
+    G0,
     G1: tl.constexpr,
     P0: tl.constexpr,
     S0: tl.constexpr,
@@ -3564,90 +3565,168 @@ def triton_dsv41_dspark_rows(
 
 @triton.jit(
     do_not_specialize=[
-        "X0",
-        "POS0",
-        "CS0",
-        "P0",
-        "P1",
-        "R0",
-        "R1",
-        "HISTORY",
-        "BLOCK",
-        "PAGES",
-        "PAGE_ROWS",
+        "w0",
+        "w1",
+        "p0",
+        "p1",
+        "r0",
+        "r1",
+        "o0",
+        "history",
+        "history_tiles",
+        "pages",
+        "page_rows",
     ],
+    do_not_specialize_on_alignment=["page_ptr", "row_ptr"],
 )
 def _dspark_workspace_kernel(
-    X,
-    NORM,
-    POS,
-    CS,
-    WINDOW,
-    PAGE,
-    ROW,
-    OUT,
-    X0,
-    POS0,
-    CS0,
-    W0,
-    W1,
-    P0,
-    P1,
-    R0,
-    R1,
-    O0,
-    HISTORY,
-    BLOCK,
-    PAGES,
-    PAGE_ROWS,
-    MAX_POS: tl.constexpr,
-    ROTARY: tl.constexpr,
-    EPS: tl.constexpr,
-    HAS_NORM: tl.constexpr,
-    HAS_ROPE: tl.constexpr,
-    COL_TILE: tl.constexpr,
+    window_ptr,
+    page_ptr,
+    row_ptr,
+    out_ptr,
+    w0,
+    w1,
+    p0,
+    p1,
+    r0,
+    r1,
+    o0,
+    history,
+    history_tiles,
+    pages,
+    page_rows,
+    col_tile: tl.constexpr,
+    vec_u64: tl.constexpr,
     enable_pdl: tl.constexpr,
 ):
+    """Copy DSpark history rows into the workspace with low register pressure.
+
+    Splitting the pure-history copy from the current-block norm/RoPE kernel
+    keeps register usage compact and lets the 16-byte-aligned uint64 path issue
+    128-bit vector loads and stores across history columns.
+    """
     if enable_pdl:
         tl.extra.cuda.gdc_wait()
-    # Each request gets tiled history copies followed by one program per draft token.
-    history_tiles = tl.cdiv(HISTORY, COL_TILE)
-    programs_per_request = history_tiles + BLOCK
-    pid = tl.program_id(0)
-    request = (pid // programs_per_request).to(tl.int64)
-    unit = (pid % programs_per_request).to(tl.int64)
-    dst = OUT + request * O0
-    d = tl.arange(0, 512)
-    if unit < history_tiles:
-        col = unit * COL_TILE + tl.arange(0, COL_TILE)
-        live = col < HISTORY
-        page = tl.load(PAGE + request * P0 + col * P1, live, 0).to(tl.int64)
-        row = tl.load(ROW + request * R0 + col * R1, live, 0).to(tl.int64)
-        valid = (page >= 0) & (page < PAGES) & (row >= 0) & (row < PAGE_ROWS)
-        tl.device_assert(
-            ~live | valid, "DSpark workspace history address is outside its field"
+    pid = tl.program_id(0).to(tl.int64)
+    tiles_64 = history_tiles.to(tl.int64)
+    request = pid // tiles_64
+    col_base = (pid - request * tiles_64) * col_tile
+    p0_64 = p0.to(tl.int64)
+    p1_64 = p1.to(tl.int64)
+    r0_64 = r0.to(tl.int64)
+    r1_64 = r1.to(tl.int64)
+    w0_64 = w0.to(tl.int64)
+    w1_64 = w1.to(tl.int64)
+    o0_64 = o0.to(tl.int64)
+    c = col_base + tl.arange(0, col_tile).to(tl.int64)
+    in_bounds = c < history
+    page_row = page_ptr + request * p0_64
+    row_row = row_ptr + request * r0_64
+    page_ids = tl.load(page_row + c * p1_64, in_bounds, 0).to(tl.int64)
+    row_ids = tl.load(row_row + c * r1_64, in_bounds, 0).to(tl.int64)
+    valid = (~in_bounds) | (
+        (page_ids >= 0) & (page_ids < pages) & (row_ids >= 0) & (row_ids < page_rows)
+    )
+    tl.device_assert(valid, "DSpark workspace history address is outside its field")
+    live = (
+        in_bounds
+        & (page_ids >= 0)
+        & (page_ids < pages)
+        & (row_ids >= 0)
+        & (row_ids < page_rows)
+    )
+    if vec_u64:
+        d64 = tl.arange(0, 128)
+        win_u64 = tl.cast(window_ptr, tl.pointer_type(tl.uint64))
+        out_u64 = tl.cast(out_ptr, tl.pointer_type(tl.uint64))
+        w0_u64 = tl.multiple_of(w0 // 4, 2).to(tl.int64)
+        w1_u64 = tl.multiple_of(w1 // 4, 2).to(tl.int64)
+        o0_u64 = tl.multiple_of(o0 // 4, 2).to(tl.int64)
+        vals = tl.load(
+            win_u64
+            + page_ids[:, None] * w0_u64
+            + row_ids[:, None] * w1_u64
+            + d64[None, :],
+            mask=live[:, None],
+            other=0,
         )
-        src = WINDOW + (page * W0 + row * W1)[:, None] + d[None, :]
-        history = tl.load(src, (live & valid)[:, None], 0)
-        tl.store(dst + col[:, None] * 512 + d[None, :], history, live[:, None])
+        tl.store(
+            out_u64 + request * o0_u64 + c[:, None] * 128 + d64[None, :],
+            vals,
+            mask=in_bounds[:, None],
+        )
     else:
-        cur = unit - history_tiles
-        value = _dspark_row_value(
-            X,
-            NORM,
-            POS,
-            CS,
-            request * BLOCK + cur,
-            X0,
-            POS0,
-            CS0,
-            MAX_POS,
-            ROTARY,
-            EPS,
-            HAS_NORM,
-            HAS_ROPE,
-        )
-        tl.store(dst + (HISTORY + cur) * 512 + d, value)
+        d = tl.arange(0, 512)
+        out_row = out_ptr + request * o0_64
+        for i in range(col_tile):
+            column = col_base + i
+            if column < history:
+                page = tl.load(page_row + column * p1_64).to(tl.int64)
+                row = tl.load(row_row + column * r1_64).to(tl.int64)
+                ok = (page >= 0) & (page < pages) & (row >= 0) & (row < page_rows)
+                value = tl.load(window_ptr + page * w0_64 + row * w1_64 + d, ok, 0)
+                tl.store(out_row + column * 512 + d, value)
+    if enable_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+@triton.jit(
+    do_not_specialize=[
+        "x0",
+        "pos0",
+        "cs0",
+        "o0",
+        "history",
+        "block",
+    ],
+    do_not_specialize_on_alignment=["x_ptr", "pos_ptr"],
+)
+def _dspark_workspace_current_kernel(
+    x_ptr,
+    norm_ptr,
+    pos_ptr,
+    cs_ptr,
+    out_ptr,
+    x0,
+    pos0,
+    cs0,
+    o0,
+    history,
+    block,
+    max_pos: tl.constexpr,
+    rotary: tl.constexpr,
+    eps: tl.constexpr,
+    has_norm: tl.constexpr,
+    has_rope: tl.constexpr,
+    enable_pdl: tl.constexpr,
+):
+    """Encode current DSpark block tokens into the workspace suffix."""
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
+    token = tl.program_id(0).to(tl.int64)
+    block_64 = block.to(tl.int64)
+    request = token // block_64
+    offset = token - request * block_64
+    value = _dspark_row_value(
+        x_ptr,
+        norm_ptr,
+        pos_ptr,
+        cs_ptr,
+        token,
+        x0,
+        pos0,
+        cs0,
+        max_pos,
+        rotary,
+        eps,
+        has_norm,
+        has_rope,
+    )
+    d = tl.arange(0, 512)
+    tl.store(
+        out_ptr + request * o0.to(tl.int64) + (history.to(tl.int64) + offset) * 512 + d,
+        value,
+    )
     if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
@@ -3777,42 +3856,62 @@ def triton_dsv41_dspark_workspace(
             kernel(values, w_arg, pos_arg, cs_arg, window, page, row, out)
             return out
         enable_pdl = pdl_enabled()
-        col_tile = 8
-        programs = triton.cdiv(history, col_tile) + block_size
-        _dspark_workspace_kernel[(batch * programs,)](
+        pdl_kwargs = {"launch_pdl": True} if enable_pdl else {}
+        vec_u64 = (
+            window.data_ptr() % 16 == 0
+            and window.stride(0) % 8 == 0
+            and window.stride(1) % 8 == 0
+            and out.data_ptr() % 16 == 0
+            and out.stride(0) % 8 == 0
+        )
+        col_tile = 2 if vec_u64 else 4
+        if history > 0:
+            history_tiles = triton.cdiv(history, col_tile)
+            _dspark_workspace_kernel[(batch * history_tiles,)](
+                window,
+                page,
+                row,
+                out,
+                window.stride(0),
+                window.stride(1),
+                page.stride(0),
+                page.stride(1),
+                row.stride(0),
+                row.stride(1),
+                out.stride(0),
+                history,
+                history_tiles,
+                window.shape[0],
+                window.shape[1],
+                col_tile=col_tile,
+                vec_u64=vec_u64,
+                enable_pdl=enable_pdl,
+                num_warps=2 if vec_u64 else 4,
+                debug=True,
+                **pdl_kwargs,
+            )
+        _dspark_workspace_current_kernel[(batch * block_size,)](
             values,
             norm_weight if norm_weight is not None else values,
             positions if has_rope else values,
             cos_sin_cache if has_rope else values,
-            window,
-            page,
-            row,
             out,
             values.stride(0),
             positions.stride(0) if has_rope else 0,
             cos_sin_cache.stride(0) if has_rope else 0,
-            window.stride(0),
-            window.stride(1),
-            page.stride(0),
-            page.stride(1),
-            row.stride(0),
-            row.stride(1),
             out.stride(0),
             history,
             block_size,
-            window.shape[0],
-            window.shape[1],
-            MAX_POS=cos_sin_cache.shape[0] if has_rope else 1,
-            ROTARY=cos_sin_cache.shape[1] if has_rope else 2,
-            EPS=norm_eps if norm_weight is not None else 0.0,
-            HAS_NORM=norm_weight is not None,
-            HAS_ROPE=has_rope,
-            COL_TILE=col_tile,
+            max_pos=cos_sin_cache.shape[0] if has_rope else 1,
+            rotary=cos_sin_cache.shape[1] if has_rope else 2,
+            eps=norm_eps if norm_weight is not None else 0.0,
+            has_norm=norm_weight is not None,
+            has_rope=has_rope,
             enable_pdl=enable_pdl,
             num_warps=4,
             enable_fp_fusion=False,
             debug=True,
-            **({"launch_pdl": True} if enable_pdl else {}),
+            **pdl_kwargs,
         )
     return out
 
