@@ -47,6 +47,7 @@ struct WholePrompt {
     Request* request;
     std::int32_t tokens;
     std::int32_t pages;
+    bool aging_priority;
 };
 
 // FIFO selection probes a bounded FIFO list once for carry and fill.
@@ -62,7 +63,8 @@ std::vector<WholePrompt> wholePromptsAfter(PrefillSchedulingContext& context, st
         ++probes;
         const auto tokens = context.WholePromptTokens(*request, resident_holder);
         if (tokens && *tokens <= std::max(config.prefill_chunk_yield_tokens, context.Budget().tokens)) {
-            prompts.push_back({index, request, *tokens, CeilDiv(request->PrefillSize(), config.prefix_granularity)});
+            prompts.push_back(
+                {index, request, *tokens, CeilDiv(request->PrefillSize(), config.prefix_granularity), false});
         }
     }
     return prompts;
@@ -106,15 +108,28 @@ CarryResult carryWholePrompts(PrefillSchedulingContext& context, std::span<const
         const auto budget = context.Budget();
         if (budget.stopped) return {result.admitted, true};
         if (!prompt.request->Is<fsm::Submitted>() || !context.Eligible(*prompt.request) ||
-            prompt.tokens > budget.tokens)
+            prompt.tokens > budget.tokens) {
+            if (prompt.aging_priority) {
+                new_prompts.OnPriorityCarrySkipped(*prompt.request);
+                return {result.admitted, false};
+            }
             continue;
+        }
         const auto admission =
             context.Admit({{prompt.index, prompt.request}, budget.tokens, 0, PrefillCompletion::kRequireComplete});
         if (admission.status == PrefillAdmissionStatus::kScheduled) {
             ++result.admitted;
             new_prompts.OnCarriedAdmitted(context, *prompt.request);
-        } else if (admission.status == PrefillAdmissionStatus::kCapacityBlocked ||
-                   admission.status == PrefillAdmissionStatus::kStopped) {
+        } else if (admission.status == PrefillAdmissionStatus::kStopped) {
+            return {result.admitted, true};
+        } else if (prompt.aging_priority) {
+            // The prompt placed first for aging could not run (evicted,
+            // unavailable, or capacity-blocked). Leave the aging allowance
+            // unspent and yield straight to ranked Fill so the next oldest
+            // eligible prompt can take priority before younger carries run.
+            new_prompts.OnPriorityCarrySkipped(*prompt.request);
+            return {result.admitted, false};
+        } else if (admission.status == PrefillAdmissionStatus::kCapacityBlocked) {
             return {result.admitted, true};
         }
     }
@@ -132,6 +147,7 @@ public:
     }
     void OnAdmitted() {}
     void OnCarriedAdmitted(PrefillSchedulingContext&, const Request&) {}
+    void OnPriorityCarrySkipped(const Request&) {}
     std::vector<WholePrompt> Carry(PrefillSchedulingContext& context, std::size_t from, bool holder_is_new,
                                    Request& holder, std::int32_t holder_max_pages) {
         Request* resident_holder = holder_is_new ? nullptr : &holder;
@@ -212,6 +228,7 @@ public:
             promoted_overdue_ = true;
         }
     }
+    void OnPriorityCarrySkipped(const Request& request) { skipped_priority_carry_ = &request; }
     std::vector<WholePrompt> Carry(PrefillSchedulingContext& context, std::size_t /*from*/, bool holder_is_new,
                                    Request& holder, std::int32_t holder_max_pages) {
         const auto& config = context.Config();
@@ -248,7 +265,7 @@ public:
         std::vector<WholePrompt> carried;
         std::int64_t tokens = 0;
         std::int64_t pages = 0;
-        const auto try_carry = [&](const Candidate& prompt) {
+        const auto try_carry = [&](const Candidate& prompt, bool aging_priority) {
             const auto count = static_cast<std::int64_t>(carried.size()) + 1;
             if (count + 1 > budget.batch_slots || count > slots) return false;
             if (tokens + prompt.remaining_tokens > config.prefill_chunk_yield_tokens) return false;
@@ -259,7 +276,7 @@ public:
             if (!whole_tokens || tokens + *whole_tokens > config.prefill_chunk_yield_tokens) return false;
             tokens += *whole_tokens;
             pages += prompt_pages;
-            carried.push_back({prompt.index, prompt.request, *whole_tokens, prompt_pages});
+            carried.push_back({prompt.index, prompt.request, *whole_tokens, prompt_pages, aging_priority});
             return true;
         };
         const auto aging = config.short_prefill_aging;
@@ -275,7 +292,7 @@ public:
             std::ranges::stable_sort(overdue, {},
                                      [](const Candidate& prompt) { return prompt.request->SubmittedAt(); });
             for (const Candidate& prompt : overdue) {
-                if (try_carry(prompt)) {
+                if (try_carry(prompt, /*aging_priority=*/true)) {
                     priority_carried = prompt.request;
                     break;
                 }
@@ -283,7 +300,7 @@ public:
         } else if (aging == ShortPrefillAging::kBypass) {
             for (const Candidate& prompt : ranked) {
                 if (prompt.request->GetIf<fsm::Submitted>()->admission.short_prefill_age >= kMaxPrefillBypasses) {
-                    if (try_carry(prompt)) {
+                    if (try_carry(prompt, /*aging_priority=*/true)) {
                         priority_carried = prompt.request;
                         break;
                     }
@@ -304,19 +321,20 @@ public:
             const auto count = static_cast<std::int64_t>(carried.size()) + 1;
             if (count + 1 > budget.batch_slots || count > slots) break;
             if (tokens + prompt.remaining_tokens > config.prefill_chunk_yield_tokens) break;
-            try_carry(prompt);
+            try_carry(prompt, /*aging_priority=*/false);
         }
         return carried;
     }
     void Fill(PrefillSchedulingContext& context, std::size_t) {
         Load(context);  // A resident's admission has now published its progress.
         while (!context.Budget().stopped && context.Budget().request_slots > 0) {
-            // The carry may have admitted a ranked prompt. Remove it before
-            // the rank comparison reads its waiting-state bypass count.
+            // The carry may have admitted a ranked prompt or skipped a failed
+            // aging-priority carry. Remove those before ranking reads waiting
+            // state or retries the blocked priority prompt.
             const auto budget = context.Budget();
-            std::erase_if(pending_, [&context, budget](const auto& prompt) {
-                return !prompt.request->template Is<fsm::Submitted>() || !context.Eligible(*prompt.request) ||
-                       prompt.remaining_tokens > budget.tokens;
+            std::erase_if(pending_, [this, &context, budget](const auto& prompt) {
+                return prompt.request == skipped_priority_carry_ || !prompt.request->template Is<fsm::Submitted>() ||
+                       !context.Eligible(*prompt.request) || prompt.remaining_tokens > budget.tokens;
             });
             const auto candidate = Next(context);
             if (!candidate) return;
@@ -369,6 +387,7 @@ private:
     bool promoted_overdue_{false};
     bool pending_overdue_promotion_{false};
     std::int32_t last_selected_remaining_{0};
+    const Request* skipped_priority_carry_{nullptr};
     std::optional<std::chrono::steady_clock::time_point> wait_time_cutoff_;
     std::vector<Candidate> pending_;
 };

@@ -582,7 +582,12 @@ fill). When a fitting prompt is protected under `bypass` aging, or is the
 oldest eligible overdue prompt under `wait-time` aging and the round's
 overdue slot has not been claimed by the holder or an earlier admission, the
 carry places that prompt first and orders the rest by remaining work (ties in
-submission order, or by `wait-rounds` age on equal work). It probes
+submission order, or by `wait-rounds` age on equal work). If that aging-placed
+prompt becomes unavailable or fails on capacity after the holder's chunk, the
+carry leaves the aging allowance unspent and yields immediately to the ranked
+fill (skipping that failed prompt) so the next oldest eligible prompt can take
+priority before younger carries run; capacity failures on non-priority carries
+still end the carry and skip the fill. It probes
 whole-prompt eligibility only while remaining work fits the remaining yield
 budget; for a resident chunk, those pre-admission estimates are not reused by
 the post-admission fill, which re-ranks after publication. A protected prompt
@@ -611,11 +616,14 @@ submission time, ties in submission order); once an overdue prompt is
 admitted — whether directly, through chunk-yield carry, or during a fill —
 subsequent selections in the same round rank strictly by remaining work so a
 backlog of overdue prompts does not collapse the round into FIFO. If a
-selected or carried overdue prompt fails admission (for example on capacity
-or after an eviction), the round's overdue slot is not spent and the next
-overdue prompt remains eligible. A steady stream of shorter prompts can
-therefore delay additional overdue prompts beyond the first promoted each
-round. Waiting starts when the scheduler constructs the request. Resident
+selected overdue prompt in the new-prompt phase fails admission, or a
+priority-carried overdue prompt becomes unavailable or capacity-blocked after
+the holder's chunk, the round's overdue slot is not spent and the next oldest
+eligible overdue prompt remains eligible (a capacity failure on a non-priority
+carry or inside a fill still ends the fill for that round). A steady stream of
+shorter prompts can therefore delay additional overdue prompts beyond the
+first promoted each round. Waiting starts when the scheduler constructs the
+request. Resident
 chunks, prefix availability and capacity limits still apply, so this priority
 does not guarantee a first-token deadline. Each replica must have a single
 scheduler rank. Mirrored ranks could cross the threshold on different rounds

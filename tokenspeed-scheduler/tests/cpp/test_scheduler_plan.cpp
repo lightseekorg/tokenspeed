@@ -2100,10 +2100,13 @@ TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
     SchedulerTestAccess::BackdateSubmission(*scheduler_, "old2", 60);
     CHECK(Round() == (PrefillRows{{"old1", 0, 1, 1}, {"fresh", 0, 2, 2}, {"resident", 32, 60, 100}}));
 
-    // Eviction invalidates the carried overdue prompt: it is skipped without
-    // spending the overdue slot, so Fill promotes old2 ahead of fresh.
+    // Eviction invalidates the priority-carried overdue prompt when yield=3
+    // also preselected a younger overdue 1-token prompt (old3): carry yields
+    // straight to ranked Fill without admitting old3 first, so older old2 (3
+    // tokens) gets the wait-time promotion ahead of fresh (2) and old3 (1)
+    // still fits the remaining 1 token.
     pages_ = 19;
-    Restart(1);
+    Restart(3);
     config_.enable_short_prefill_first = true;
     config_.short_prefill_aging = ShortPrefillAging::kWaitTime;
     config_.short_prefill_wait_seconds = 60;
@@ -2116,9 +2119,66 @@ TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
     SubmitPrompt("old_evicted", Extending(earlier, {7001}));
     SubmitPrompt("old2", MakeTokens(3, 3000));
     SubmitPrompt("fresh", MakeTokens(2, 4000));
+    SubmitPrompt("old3", MakeTokens(1, 7000));
     SchedulerTestAccess::BackdateSubmission(*scheduler_, "old_evicted", 60);
     SchedulerTestAccess::BackdateSubmission(*scheduler_, "old2", 60);
-    CHECK(Round() == (PrefillRows{{"old2", 0, 3, 3}, {"long", 32, 60, 68}}));
+    SchedulerTestAccess::BackdateSubmission(*scheduler_, "old3", 60);
+    CHECK(Round() == (PrefillRows{{"old2", 0, 3, 3}, {"old3", 0, 1, 1}, {"long", 32, 60, 68}}));
+
+    // Priority-carried overdue prompt fails on capacity (28-page pool, 6-token
+    // yield, 3 pages held by an unacknowledged transfer, 10 pages cached by
+    // "earlier", resident holds 14 pages after [32, 56)): old_cached pins
+    // "earlier" and hits kCapacityBlocked. Rather than cancelling the whole
+    // carry and fill, carry skips old_cached, leaves the overdue slot unspent,
+    // and yields to ranked Fill so shorter prompts (or the next oldest overdue
+    // prompt) use the shortened resident's leftover budget. A non-priority
+    // carry capacity failure still stops immediately and skips Fill.
+    const auto setup_tight_pool = [&] {
+        pages_ = 28;
+        Restart(6);
+        config_.enable_short_prefill_first = true;
+        config_.short_prefill_aging = ShortPrefillAging::kWaitTime;
+        config_.short_prefill_wait_seconds = 60;
+        scheduler_ = std::make_unique<Scheduler>(config_);
+        const std::vector<std::int32_t> cached = MakeTokens(40, 5000);
+        Publish("earlier", cached);
+        SubmitPrompt("pin", MakeTokens(10, 500));
+        CHECK(Round(/*ack=*/false) == (PrefillRows{{"pin", 0, 10, 10}}));
+        SubmitPrompt("resident", MakeTokens(100, 1000));
+        CHECK(Round(/*ack=*/false) == (PrefillRows{{"resident", 0, 32, 100}}));
+        CHECK(handed_off_ == std::vector<std::string>{"pin"});
+        return cached;
+    };
+    {
+        const std::vector<std::int32_t> cached = setup_tight_pool();
+        SubmitPrompt("old_cached", Extending(cached, {7001, 7002, 7003}));
+        SubmitPrompt("s1", MakeTokens(1, 2000));
+        SubmitPrompt("s2", MakeTokens(2, 3000));
+        SubmitPrompt("s3", MakeTokens(3, 4000));
+        SchedulerTestAccess::BackdateSubmission(*scheduler_, "old_cached", 60);
+        CHECK(Round(/*ack=*/false) ==
+              (PrefillRows{{"s1", 0, 1, 1}, {"s2", 0, 2, 2}, {"s3", 0, 3, 3}, {"resident", 32, 56, 100}}));
+    }
+    {
+        const std::vector<std::int32_t> cached = setup_tight_pool();
+        SubmitPrompt("old_cached", Extending(cached, {7001, 7002, 7003}));
+        SubmitPrompt("old2", MakeTokens(3, 3000));
+        SubmitPrompt("s2", MakeTokens(2, 4000));
+        SubmitPrompt("old3", MakeTokens(1, 2000));
+        SchedulerTestAccess::BackdateSubmission(*scheduler_, "old_cached", 60);
+        SchedulerTestAccess::BackdateSubmission(*scheduler_, "old2", 60);
+        SchedulerTestAccess::BackdateSubmission(*scheduler_, "old3", 60);
+        CHECK(Round(/*ack=*/false) ==
+              (PrefillRows{{"old2", 0, 3, 3}, {"old3", 0, 1, 1}, {"s2", 0, 2, 2}, {"resident", 32, 56, 100}}));
+    }
+    {
+        // Contrast: non-priority carry capacity failure still stops immediately.
+        const std::vector<std::int32_t> cached = setup_tight_pool();
+        SubmitPrompt("cached_short", Extending(cached, {7001}));
+        SubmitPrompt("s2", MakeTokens(2, 3000));
+        SubmitPrompt("s3", MakeTokens(3, 4000));
+        CHECK(Round(/*ack=*/false) == (PrefillRows{{"resident", 32, 56, 100}}));
+    }
 }
 
 // Long cache hits whose uncached suffix plus replay fits the remaining budget
