@@ -626,6 +626,13 @@ _K31_DSPARK_BUCKETS = [
     ((3584, 7168), (6, 8, 42, 60)),
     ((7168, 1792), (42,)),
     ((7168, 768), (42,)),
+    # 49-96 rows: 8-16 requests of a seven- or five-row draft block, and the
+    # verify rows of their context writes.
+    ((1024, 7168), (65, 80, 96)),
+    ((3584, 7168), (65, 80, 96)),
+    ((7168, 1792), (49, 56, 64, 65, 80, 96)),
+    ((896, 35840), (49, 64, 65, 72, 96)),
+    ((1280, 7168), (65, 72, 96)),
 ]
 
 # Qwen3.8-Flash-Next TP1 GDN out_proj and attention o_proj: verify rows of
