@@ -566,12 +566,19 @@ enum Shutdown {
 pub fn classify_hugetlb_pieces(
     memory: &[(usize, usize)],
 ) -> Result<Vec<(usize, usize, bool)>, StartError> {
+    classify_hugetlb_pieces_with(memory, crate::memory::hugetlb_range_mask)
+}
+
+fn classify_hugetlb_pieces_with(
+    memory: &[(usize, usize)],
+    classify: impl FnOnce(&[(usize, usize)]) -> Vec<bool>,
+) -> Result<Vec<(usize, usize, bool)>, StartError> {
     let pieces = Pieces::new(memory)?;
     let ranges: Vec<(usize, usize)> = pieces
         .iter()
         .map(|(start, end)| (start, end - start))
         .collect();
-    let mask = crate::memory::hugetlb_range_mask(&ranges);
+    let mask = classify(&ranges);
     Ok(ranges
         .into_iter()
         .zip(mask)
@@ -1590,6 +1597,49 @@ mod tests {
         let mem = crate::Memory::map(2 * ALIGNMENT).unwrap();
         let pieces = classify_hugetlb_pieces(&[(mem.address(), mem.size())]).unwrap();
         assert_eq!(pieces, vec![(mem.address(), mem.size(), false)]);
+
+        // Untouched anonymous mapping larger than 1 GiB exercises multi-piece
+        // splitting against `/proc/self/smaps` without committing physical RAM.
+        let multi = crate::Memory::map(PIECE_BYTES + 2 * ALIGNMENT).unwrap();
+        let multi_pieces = classify_hugetlb_pieces(&[(multi.address(), multi.size())]).unwrap();
+        assert_eq!(
+            multi_pieces,
+            vec![
+                (multi.address(), PIECE_BYTES, false),
+                (multi.address() + PIECE_BYTES, 2 * ALIGNMENT, false),
+            ]
+        );
+
+        // Mixed Host range: synthetic HugeTLB VMA covering only one 1 GiB piece
+        // flags that piece while leaving the ordinary sibling eligible for fixed
+        // registration.
+        let base = 1usize << 40;
+        let len = PIECE_BYTES + 2 * ALIGNMENT;
+        let first_huge = classify_hugetlb_pieces_with(&[(base, len)], |ranges| {
+            crate::memory::mark_overlapping_ranges(ranges, &[(base, base + PIECE_BYTES)])
+        })
+        .unwrap();
+        assert_eq!(
+            first_huge,
+            vec![
+                (base, PIECE_BYTES, true),
+                (base + PIECE_BYTES, 2 * ALIGNMENT, false),
+            ]
+        );
+        let second_huge = classify_hugetlb_pieces_with(&[(base, len)], |ranges| {
+            crate::memory::mark_overlapping_ranges(
+                ranges,
+                &[(base + PIECE_BYTES, base + PIECE_BYTES + 2 * ALIGNMENT)],
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            second_huge,
+            vec![
+                (base, PIECE_BYTES, false),
+                (base + PIECE_BYTES, 2 * ALIGNMENT, true),
+            ]
+        );
     }
 
     use std::{

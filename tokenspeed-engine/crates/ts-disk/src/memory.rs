@@ -266,7 +266,10 @@ fn hugetlb_vmas_in_reader(
     Ok(merge_sorted_intervals(hugetlb_vmas))
 }
 
-fn mark_overlapping_ranges(ranges: &[(usize, usize)], sorted_vmas: &[(usize, usize)]) -> Vec<bool> {
+pub(crate) fn mark_overlapping_ranges(
+    ranges: &[(usize, usize)],
+    sorted_vmas: &[(usize, usize)],
+) -> Vec<bool> {
     if sorted_vmas.is_empty() {
         return vec![false; ranges.len()];
     }
