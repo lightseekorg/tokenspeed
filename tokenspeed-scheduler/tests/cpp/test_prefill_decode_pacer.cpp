@@ -367,7 +367,47 @@ TEST(PrefillDecodePacerTest, IdleRoundsAndNoWaitingDecodesBehaveAsSpecified) {
     EXPECT_FALSE(pacer.OwesDecodeRound(State(/*ready_decoding_count=*/1, /*has_overdue_prefill=*/false)));
 }
 
-TEST(PrefillDecodePacerTest, SaturatingRunCountDoesNotOverflowAtMaxInt32Cap) {
+TEST(PrefillDecodePacerTest, CanSuspendWithOverduePrefillMatchesDecisionGate) {
+    // Min-interval only: an overdue prompt can never suspend the floor.
+    {
+        PrefillDecodePacer pacer{PrefillDecodePacer::Config{.prefill_decode_min_interval = 2}};
+        EXPECT_FALSE(pacer.CanSuspendWithOverduePrefill());
+        pacer.RecordRound(PrefillOnly(/*decodes_waiting=*/true));
+        EXPECT_FALSE(pacer.CanSuspendWithOverduePrefill());
+        pacer.RecordRound(DecodeOnly());
+        EXPECT_FALSE(pacer.CanSuspendWithOverduePrefill());
+    }
+
+    // Combined interval=3 + min_interval=1 + cap=2: only true once min floor clears and before cap latches.
+    {
+        PrefillDecodePacer pacer{PrefillDecodePacer::Config{
+            .prefill_decode_interval = 3,
+            .prefill_decode_min_interval = 1,
+            .max_consecutive_prefill_rounds = 2,
+        }};
+        EXPECT_FALSE(pacer.CanSuspendWithOverduePrefill());
+
+        pacer.RecordRound(PrefillOnly(/*decodes_waiting=*/true));
+        EXPECT_FALSE(pacer.CanSuspendWithOverduePrefill());  // min_interval floor active
+
+        pacer.RecordRound(DecodeOnly());
+        EXPECT_TRUE(pacer.CanSuspendWithOverduePrefill());  // floor cleared, debt=2, suspension allowed
+
+        pacer.RecordRound(DecodeOnly());
+        EXPECT_TRUE(pacer.CanSuspendWithOverduePrefill());  // debt=1
+
+        pacer.RecordRound(DecodeOnly());
+        EXPECT_FALSE(pacer.CanSuspendWithOverduePrefill());  // debt=0
+
+        // Two back-to-back prefills latch prefill_interval_held_, disabling suspension even after floor clears.
+        pacer.RecordRound(PrefillOnly(/*decodes_waiting=*/true));
+        pacer.RecordRound(PrefillOnly(/*decodes_waiting=*/true));
+        pacer.RecordRound(DecodeOnly());
+        EXPECT_FALSE(pacer.CanSuspendWithOverduePrefill());
+    }
+}
+
+TEST(PrefillDecodePacerTest, AcceptsMaxInt32CapWithoutPrematureHold) {
     PrefillDecodePacer pacer{PrefillDecodePacer::Config{
         .prefill_decode_interval = 2,
         .max_consecutive_prefill_rounds = std::numeric_limits<std::int32_t>::max(),

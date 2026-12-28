@@ -57,6 +57,10 @@ public:
     // of its chunks runs so the deferral bound applies per chunk.
     bool ResetsDeferredRoundsOnPrefill() const noexcept { return config_.max_consecutive_prefill_rounds > 0; }
 
+    // True only when an overdue waiting prompt could flip OwesDecodeRound from
+    // true to false, allowing callers to skip scanning candidates otherwise.
+    bool CanSuspendWithOverduePrefill() const noexcept;
+
     // True when a waiting prompt has been deferred at least
     // prefill_decode_interval rounds and may suspend the interval.
     bool IsPrefillOverdue(std::int32_t deferred_rounds) const;

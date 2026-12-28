@@ -2556,19 +2556,25 @@ void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, st
     std::vector<Request*> waiting_prefill;
     bool interval_owes_decodes = false;
     if (pacer_.Enabled()) {
+        const bool check_overdue = pacer_.CanSuspendWithOverduePrefill();
         bool has_overdue_prefill = false;
-        const bool track_waiting_prefill = pacer_.ResetsDeferredRoundsOnPrefill();
-        for (Request* request : candidates) {
-            if (request->IsAnyOf<fsm::PrefillDone, fsm::Decoding>()) {
-                ++ready_decoding_count;
-            } else if (request->IsAnyOf<fsm::Submitted, fsm::Prefilling>()) {
-                if (track_waiting_prefill) {
+        if (pacer_.ResetsDeferredRoundsOnPrefill()) {
+            for (Request* request : candidates) {
+                if (request->IsAnyOf<fsm::PrefillDone, fsm::Decoding>()) {
+                    ++ready_decoding_count;
+                } else if (request->IsAnyOf<fsm::Submitted, fsm::Prefilling>()) {
                     waiting_prefill.push_back(request);
-                }
-                if (!has_overdue_prefill && pacer_.IsPrefillOverdue(request->PrefillDeferredRounds())) {
-                    has_overdue_prefill = true;
+                    if (check_overdue && !has_overdue_prefill &&
+                        pacer_.IsPrefillOverdue(request->PrefillDeferredRounds())) {
+                        has_overdue_prefill = true;
+                    }
                 }
             }
+        } else if (check_overdue) {
+            has_overdue_prefill = std::ranges::any_of(candidates, [this](const Request* request) {
+                return request->IsAnyOf<fsm::Submitted, fsm::Prefilling>() &&
+                       pacer_.IsPrefillOverdue(request->PrefillDeferredRounds());
+            });
         }
         interval_owes_decodes = pacer_.OwesDecodeRound(PrefillDecodePacer::RoundState{
             .ready_decoding_count = CheckedInt32(ready_decoding_count),

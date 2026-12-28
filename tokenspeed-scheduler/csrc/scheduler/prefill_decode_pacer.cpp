@@ -50,6 +50,10 @@ PrefillDecodePacer::PrefillDecodePacer(Config config) : config_{config} {
     }
 }
 
+bool PrefillDecodePacer::CanSuspendWithOverduePrefill() const noexcept {
+    return prefill_min_rounds_left_ == 0 && prefill_deferral_rounds_left_ > 0 && prefillSuspensionAllowed();
+}
+
 bool PrefillDecodePacer::IsPrefillOverdue(std::int32_t deferred_rounds) const {
     _assert(deferred_rounds >= 0, "PrefillDecodePacer: deferred_rounds must be >= 0");
     return config_.prefill_decode_interval > 0 && deferred_rounds >= config_.prefill_decode_interval;
@@ -79,6 +83,7 @@ void PrefillDecodePacer::RecordRound(const RoundOutcome& outcome) noexcept {
         if (outcome.pushed_decode || !outcome.decodes_waiting) {
             consecutive_prefill_rounds_ = 0;
         } else if (outcome.pushed_prefill && consecutive_prefill_rounds_ < config_.max_consecutive_prefill_rounds) {
+            // Strict '<' keeps the saturating increment overflow-free even when cap == INT32_MAX.
             ++consecutive_prefill_rounds_;
         }
         if (outcome.pushed_prefill && consecutive_prefill_rounds_ >= config_.max_consecutive_prefill_rounds) {
