@@ -24,7 +24,8 @@
 This is adapted from the a16w16-8wave ``v1_sliceMN_BK64_nS2`` tutorial kernel
 from https://github.com/ROCm/gfx950-gluon-tutorials developed by Lixun Zhang.
 It's an 8-wave, 256x256x64, two-buffer warp-pipelined MFMA/LDS GEMM for
-large-M dense16 projection shapes.
+large-M dense16 projection shapes. The start halves and the
+quadrant-by-quadrant epilogue come from ROCm/gfx950-gluon-tutorials#71.
 """
 
 from __future__ import annotations
@@ -166,6 +167,37 @@ def largem_get_pids(
 
 
 @gluon.jit
+def largem_half_starts(pid_m, pid_n, BLOCK_M: gl.constexpr, BLOCK_N: gl.constexpr):
+    """Offsets of the A row half and the B column half that a tile loads first.
+
+    Bits 0 and 1 of the workgroup id (its XCD) pick the A and the B half, and
+    bit 1 of ``pid_m`` and ``pid_n`` flips them, so the XCDs that share A rows
+    or B columns start on different halves (ROCm/gfx950-gluon-tutorials#71).
+    """
+    pid = gl.program_id(axis=0)
+    top = ((pid ^ (pid_m >> 1)) & 1) * (BLOCK_M // 2)
+    left = (((pid >> 1) ^ (pid_n >> 1)) & 1) * (BLOCK_N // 2)
+    return top, left
+
+
+@gluon.jit
+def _largem_unpermute_n(x, layout: gl.constexpr):
+    """Undo the B column permutation sigma on a 128-column quadrant.
+
+    With ``warps_per_cta=[2, 4]`` the accumulator's only column register bit
+    above n2 is n64, and sigma loads column bits (n32 n16 n8 n4 n64 n2 n1).
+    The bit permute only renames registers, so with the matching ``layout`` it
+    compiles to no instructions.
+    """
+    BM: gl.constexpr = x.shape[0]
+    gl.static_assert(x.shape[1] == 128, "sigma is defined for 128-column quadrants")
+    y = gl.reshape(x, [BM, 2, 2, 2, 2, 2, 2, 2])
+    y = gl.permute(y, [0, 2, 3, 4, 5, 1, 6, 7])
+    y = gl.reshape(y, [BM, 128])
+    return gl.convert_layout(y, layout)
+
+
+@gluon.jit
 def largem_mfma_lds_tile(
     a_ptr,
     b_ptr,
@@ -184,6 +216,14 @@ def largem_mfma_lds_tile(
     BLOCK_K: gl.constexpr,
     WARPS_M: gl.constexpr,
     WARPS_N: gl.constexpr,
+    top_delta,
+    left_delta,
+    c_ptr,
+    stride_cm,
+    stride_cn,
+    rows_in_c,
+    cols_in_c,
+    CACHE: gl.constexpr,
 ):
     """Accumulate one ``BLOCK_M x BLOCK_N`` dense16 tile of ``A @ B.T``.
 
@@ -192,7 +232,8 @@ def largem_mfma_lds_tile(
     drain, and hands back the four quadrant accumulators for the caller to
     write out however its output demands. Keeping the epilogue outside is the
     point: a caller whose outputs differ in dtype or destination reuses this
-    schedule instead of forking it.
+    schedule instead of forking it. A caller with a plain ``[M, N]`` output can
+    pass ``c_ptr`` instead, and the tile stores itself during the drain.
 
     Args:
         a_ptr: Activation base pointer, ``[M, K]`` row major.
@@ -221,10 +262,29 @@ def largem_mfma_lds_tile(
         BLOCK_K: Reduction step.
         WARPS_M: Warps along M.
         WARPS_N: Warps along N.
+        top_delta: Row offset of the A half loaded first ("top"), 0 or
+            ``BLOCK_M // 2``; the other half ("bottom") starts at
+            ``BLOCK_M // 2 - top_delta``.
+        left_delta: Column offset of the B half loaded first ("left"); the
+            other half ("right") is at ``right_delta``.
+        c_ptr: Output base pointer, or ``None`` to only return the
+            accumulators. With a pointer, the tile stores itself with the
+            epilogue of ROCm/gfx950-gluon-tutorials#71: the last two K steps run
+            one quadrant at a time and each quadrant is stored while the next
+            one computes, straight from the accumulator layout (B columns are
+            loaded in the order sigma, see ``_largem_unpermute_n``).
+        stride_cm: Output row stride. Unused without ``c_ptr``, as are the
+            next three arguments.
+        stride_cn: Output column stride.
+        rows_in_c: Output rows from ``row_base`` on; rows past it are masked.
+        cols_in_c: Output columns from ``col_base`` on; columns past it are
+            masked.
+        CACHE: Cache modifier of the output stores.
 
     Returns:
         The top-left, bottom-left, top-right and bottom-right FP32 quadrant
-        accumulators, each ``BLOCK_M // 2`` by ``BLOCK_N // 2``.
+        accumulators, each ``BLOCK_M // 2`` by ``BLOCK_N // 2``; with ``c_ptr``
+        their columns are in the order sigma and the tile is already stored.
     """
     gLoadLayoutA: gl.constexpr = gl.DistributedLinearLayout(
         reg_bases=[[0, 1], [0, 2], [0, 4], [8, 0]],
@@ -312,6 +372,15 @@ def largem_mfma_lds_tile(
     offs_am = gl.arange(0, BLOCK_M // 2, gl.SliceLayout(1, gLoadLayoutA))
     offs_ak = gl.arange(0, BLOCK_K, gl.SliceLayout(0, gLoadLayoutA))
     offs_bn = gl.arange(0, BLOCK_N // 2, gl.SliceLayout(0, gLoadLayoutB))
+    if c_ptr is not None:
+        # Load B's columns in the order sigma(n) = bits (n32 n16 n8 n4 n64 n2 n1)
+        # of n, so after _largem_unpermute_n each lane holds 8 consecutive C
+        # columns (one 16-byte store).
+        offs_bn = (
+            (offs_bn & 0b0000011)
+            | ((offs_bn & 0b0111100) << 1)
+            | ((offs_bn & 0b1000000) >> 4)
+        )
     offs_bk = gl.arange(0, BLOCK_K, gl.SliceLayout(1, gLoadLayoutB))
 
     # The tile's first row offset grows with the token count: widen it before
@@ -319,9 +388,9 @@ def largem_mfma_lds_tile(
     a_base = a_ptr + row_base.to(gl.int64) * stride_am
     b_base = b_ptr + col_base * stride_bn
 
-    rows_top = gl.minimum(offs_am, last_row)
-    rows_bot = gl.minimum(offs_am + BLOCK_M // 2, last_row)
-    cols_left = gl.minimum(offs_bn, last_col)
+    rows_top = gl.minimum(offs_am + top_delta, last_row)
+    rows_bot = gl.minimum(offs_am + (BLOCK_M // 2 - top_delta), last_row)
+    cols_left = gl.minimum(offs_bn + left_delta, last_col)
     cols_right = gl.minimum(offs_bn + right_delta, last_col)
 
     a_top_offsets = rows_top[:, None] * stride_am + offs_ak[None, :] * stride_ak
@@ -447,34 +516,111 @@ def largem_mfma_lds_tile(
             a_base += BLOCK_K * stride_ak * 2
             b_base += BLOCK_K * stride_bk * 2
 
-    acc_tl = cdna4.mfma(a_top, b_left, acc_tl)
-    async_copy.wait_group(5)
     l_idx = (iterMax - 2) % 2
-    a_bot = smemA_bot.index(l_idx).load(dotOpLayoutA)
-
-    acc_bl = cdna4.mfma(a_bot, b_left, acc_bl)
-    async_copy.wait_group(4)
-    b_right = smemB_right.index(l_idx).load(dotOpLayoutB)
-
-    acc_tr = cdna4.mfma(a_top, b_right, acc_tr)
-    async_copy.wait_group(3)
     g_idx = 1 - l_idx
-    b_left = smemB_left.index(g_idx).load(dotOpLayoutB)
+    if c_ptr is not None:
+        # The last two K steps one quadrant at a time (tl, tr, bl, br); each
+        # quadrant is stored before the next one starts, so the stores overlap
+        # the remaining MFMAs. The store layout is the accumulator layout with
+        # its N bits relabeled by sigma, so no LDS round trip.
+        gl.static_assert(
+            BLOCK_M == 256 and BLOCK_N == 256 and WARPS_M == 2 and WARPS_N == 4,
+            "the store layout is for 128x128 quadrants on 2x4 warps",
+        )
+        gStoreLayoutC: gl.constexpr = gl.DistributedLinearLayout(
+            reg_bases=[[0, 1], [0, 2], [0, 4], [32, 0], [64, 0]],
+            lane_bases=[[1, 0], [2, 0], [4, 0], [8, 0], [0, 8], [0, 16]],
+            warp_bases=[[0, 32], [0, 64], [16, 0]],
+            block_bases=[],
+            shape=[BLOCK_M // 2, BLOCK_N // 2],
+        )
+        offs_cm = gl.arange(0, BLOCK_M // 2, gl.SliceLayout(1, gStoreLayoutC))
+        offs_cn = gl.arange(0, BLOCK_N // 2, gl.SliceLayout(0, gStoreLayoutC))
+        c_offsets = stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
+        # As for the A rows: widen the token-scaled row offset, keep tile offsets int32.
+        c_base = c_ptr + row_base.to(gl.int64) * stride_cm + col_base * stride_cn
+        bot_delta = BLOCK_M // 2 - top_delta
+        # Partial row and column tiles computed clamped duplicates; drop them.
+        in_top = (offs_cm < rows_in_c - top_delta)[:, None]
+        in_bot = (offs_cm < rows_in_c - bot_delta)[:, None]
+        in_left = (offs_cn < cols_in_c - left_delta)[None, :]
+        in_right = (offs_cn < cols_in_c - right_delta)[None, :]
+        out_ty = c_ptr.dtype.element_ty
 
-    acc_br = cdna4.mfma(a_bot, b_right, acc_br)
-    async_copy.wait_group(2)
-    a_top = smemA_top.index(g_idx).load(dotOpLayoutA)
+        acc_tl = cdna4.mfma(a_top, b_left, acc_tl)
+        async_copy.wait_group(2)
+        a_top_g = smemA_top.index(g_idx).load(dotOpLayoutA)
+        b_left_g = smemB_left.index(g_idx).load(dotOpLayoutB)
+        acc_tl = cdna4.mfma(a_top_g, b_left_g, acc_tl)
+        b_right = smemB_right.index(l_idx).load(dotOpLayoutB)
+        cdna4.buffer_store(
+            ptr=c_base + top_delta * stride_cm + left_delta * stride_cn,
+            offsets=c_offsets,
+            stored_value=_largem_unpermute_n(acc_tl.to(out_ty), gStoreLayoutC),
+            mask=in_top & in_left,
+            cache=CACHE,
+        )
 
-    acc_tl = cdna4.mfma(a_top, b_left, acc_tl)
-    async_copy.wait_group(1)
-    a_bot = smemA_bot.index(g_idx).load(dotOpLayoutA)
+        acc_tr = cdna4.mfma(a_top, b_right, acc_tr)
+        async_copy.wait_group(0)
+        b_right_g = smemB_right.index(g_idx).load(dotOpLayoutB)
+        acc_tr = cdna4.mfma(a_top_g, b_right_g, acc_tr)
+        a_bot = smemA_bot.index(l_idx).load(dotOpLayoutA)
+        cdna4.buffer_store(
+            ptr=c_base + top_delta * stride_cm + right_delta * stride_cn,
+            offsets=c_offsets,
+            stored_value=_largem_unpermute_n(acc_tr.to(out_ty), gStoreLayoutC),
+            mask=in_top & in_right,
+            cache=CACHE,
+        )
 
-    acc_bl = cdna4.mfma(a_bot, b_left, acc_bl)
-    async_copy.wait_group(0)
-    b_right = smemB_right.index(g_idx).load(dotOpLayoutB)
+        acc_bl = cdna4.mfma(a_bot, b_left, acc_bl)
+        a_bot_g = smemA_bot.index(g_idx).load(dotOpLayoutA)
+        acc_bl = cdna4.mfma(a_bot_g, b_left_g, acc_bl)
+        cdna4.buffer_store(
+            ptr=c_base + bot_delta * stride_cm + left_delta * stride_cn,
+            offsets=c_offsets,
+            stored_value=_largem_unpermute_n(acc_bl.to(out_ty), gStoreLayoutC),
+            mask=in_bot & in_left,
+            cache=CACHE,
+        )
 
-    acc_tr = cdna4.mfma(a_top, b_right, acc_tr)
-    acc_br = cdna4.mfma(a_bot, b_right, acc_br)
+        acc_br = cdna4.mfma(a_bot, b_right, acc_br)
+        acc_br = cdna4.mfma(a_bot_g, b_right_g, acc_br)
+        cdna4.buffer_store(
+            ptr=c_base + bot_delta * stride_cm + right_delta * stride_cn,
+            offsets=c_offsets,
+            stored_value=_largem_unpermute_n(acc_br.to(out_ty), gStoreLayoutC),
+            mask=in_bot & in_right,
+            cache=CACHE,
+        )
+    else:
+        acc_tl = cdna4.mfma(a_top, b_left, acc_tl)
+        async_copy.wait_group(5)
+        a_bot = smemA_bot.index(l_idx).load(dotOpLayoutA)
+
+        acc_bl = cdna4.mfma(a_bot, b_left, acc_bl)
+        async_copy.wait_group(4)
+        b_right = smemB_right.index(l_idx).load(dotOpLayoutB)
+
+        acc_tr = cdna4.mfma(a_top, b_right, acc_tr)
+        async_copy.wait_group(3)
+        b_left = smemB_left.index(g_idx).load(dotOpLayoutB)
+
+        acc_br = cdna4.mfma(a_bot, b_right, acc_br)
+        async_copy.wait_group(2)
+        a_top = smemA_top.index(g_idx).load(dotOpLayoutA)
+
+        acc_tl = cdna4.mfma(a_top, b_left, acc_tl)
+        async_copy.wait_group(1)
+        a_bot = smemA_bot.index(g_idx).load(dotOpLayoutA)
+
+        acc_bl = cdna4.mfma(a_bot, b_left, acc_bl)
+        async_copy.wait_group(0)
+        b_right = smemB_right.index(g_idx).load(dotOpLayoutB)
+
+        acc_tr = cdna4.mfma(a_top, b_right, acc_tr)
+        acc_br = cdna4.mfma(a_bot, b_right, acc_br)
     return acc_tl, acc_bl, acc_tr, acc_br
 
 
@@ -506,21 +652,23 @@ def gluon_mm_a16w16_prefill_gfx950(
     GRID_MN,
     NUM_XCDS: gl.constexpr,
     GROUP_SIZE_M: gl.constexpr,
+    CACHE: gl.constexpr,
 ):
     """8-wave 256x256x64 MFMA/LDS GEMM for large-M dense16 problems."""
     pid_m, pid_n = largem_get_pids(
         M, N, BLOCK_M, BLOCK_N, GRID_MN, NUM_XCDS, GROUP_SIZE_M
     )
+    top, left = largem_half_starts(pid_m, pid_n, BLOCK_M, BLOCK_N)
     row_base = pid_m * BLOCK_M
     col_base = pid_n * BLOCK_N
-    acc_tl, acc_bl, acc_tr, acc_br = largem_mfma_lds_tile(
+    largem_mfma_lds_tile(
         a_ptr,
         b_ptr,
         row_base,
         col_base,
         M - 1 - row_base,
         N - 1 - col_base,
-        BLOCK_N // 2,
+        BLOCK_N // 2 - left,
         stride_am,
         stride_ak,
         stride_bk,
@@ -531,25 +679,14 @@ def gluon_mm_a16w16_prefill_gfx950(
         BLOCK_K=BLOCK_K,
         WARPS_M=WARPS_M,
         WARPS_N=WARPS_N,
-    )
-
-    _largem_store_tile(
-        c_ptr,
-        acc_tl,
-        acc_bl,
-        acc_tr,
-        acc_br,
-        row_base,
-        col_base,
-        M,
-        N,
-        stride_cm,
-        stride_cn,
-        BLOCK_M=BLOCK_M,
-        BLOCK_N=BLOCK_N,
-        WARPS_M=WARPS_M,
-        WARPS_N=WARPS_N,
-        CACHE="",
+        top_delta=top,
+        left_delta=left,
+        c_ptr=c_ptr,
+        stride_cm=stride_cm,
+        stride_cn=stride_cn,
+        rows_in_c=M - row_base,
+        cols_in_c=N - col_base,
+        CACHE=CACHE,
     )
 
 
@@ -581,6 +718,7 @@ def gluon_mm_a16w16_prefill_skip_rows_gfx950(
     GRID_MN,
     NUM_XCDS: gl.constexpr,
     GROUP_SIZE_M: gl.constexpr,
+    CACHE: gl.constexpr,
 ):
     """``gluon_mm_a16w16_prefill_gfx950`` on every row tile but a skipped range.
 
@@ -596,18 +734,19 @@ def gluon_mm_a16w16_prefill_skip_rows_gfx950(
         NUM_XCDS,
         GROUP_SIZE_M,
     )
+    top, left = largem_half_starts(pid_m, pid_n, BLOCK_M, BLOCK_N)
     if pid_m >= SKIP_TILE:
         pid_m += SKIP_TILES
     row_base = pid_m * BLOCK_M
     col_base = pid_n * BLOCK_N
-    acc_tl, acc_bl, acc_tr, acc_br = largem_mfma_lds_tile(
+    largem_mfma_lds_tile(
         a_ptr,
         b_ptr,
         row_base,
         col_base,
         M - 1 - row_base,
         N - 1 - col_base,
-        BLOCK_N // 2,
+        BLOCK_N // 2 - left,
         stride_am,
         stride_ak,
         stride_bk,
@@ -618,24 +757,14 @@ def gluon_mm_a16w16_prefill_skip_rows_gfx950(
         BLOCK_K=BLOCK_K,
         WARPS_M=WARPS_M,
         WARPS_N=WARPS_N,
-    )
-    _largem_store_tile(
-        c_ptr,
-        acc_tl,
-        acc_bl,
-        acc_tr,
-        acc_br,
-        row_base,
-        col_base,
-        M,
-        N,
-        stride_cm,
-        stride_cn,
-        BLOCK_M=BLOCK_M,
-        BLOCK_N=BLOCK_N,
-        WARPS_M=WARPS_M,
-        WARPS_N=WARPS_N,
-        CACHE="",
+        top_delta=top,
+        left_delta=left,
+        c_ptr=c_ptr,
+        stride_cm=stride_cm,
+        stride_cn=stride_cn,
+        rows_in_c=M - row_base,
+        cols_in_c=N - col_base,
+        CACHE=CACHE,
     )
 
 
@@ -695,7 +824,7 @@ def gluon_mm_a16w16_prefill_publish_rows_gfx950(
     # A partial tile stops at its owner's last row, not the next owner's.
     row_end = gl.minimum(row_base + BLOCK_M, (owner + 1) * LOCAL_ROWS)
     col_base = pid_n * BLOCK_N
-    acc_tl, acc_bl, acc_tr, acc_br = largem_mfma_lds_tile(
+    largem_mfma_lds_tile(
         a_ptr,
         b_ptr,
         row_base,
@@ -713,23 +842,15 @@ def gluon_mm_a16w16_prefill_publish_rows_gfx950(
         BLOCK_K=BLOCK_K,
         WARPS_M=WARPS_M,
         WARPS_N=WARPS_N,
-    )
-    _largem_store_tile(
-        c_ptr,
-        acc_tl,
-        acc_bl,
-        acc_tr,
-        acc_br,
-        row_base,
-        col_base,
-        row_end,
-        N,
-        stride_cm,
-        stride_cn,
-        BLOCK_M=BLOCK_M,
-        BLOCK_N=BLOCK_N,
-        WARPS_M=WARPS_M,
-        WARPS_N=WARPS_N,
+        # Both halves in tile order: the start halves were measured on the
+        # plain tile order only, not on this owner-major one.
+        top_delta=0,
+        left_delta=0,
+        c_ptr=c_ptr,
+        stride_cm=stride_cm,
+        stride_cn=stride_cn,
+        rows_in_c=row_end - row_base,
+        cols_in_c=N - col_base,
         CACHE=".wt",
     )
     heaps = (
@@ -754,80 +875,6 @@ def gluon_mm_a16w16_prefill_publish_rows_gfx950(
                 sem="relaxed",
                 scope="sys",
             )
-
-
-@gluon.jit
-def _largem_store_tile(
-    c_ptr,
-    acc_tl,
-    acc_bl,
-    acc_tr,
-    acc_br,
-    row_base,
-    col_base,
-    M,
-    N,
-    stride_cm,
-    stride_cn,
-    BLOCK_M: gl.constexpr,
-    BLOCK_N: gl.constexpr,
-    WARPS_M: gl.constexpr,
-    WARPS_N: gl.constexpr,
-    CACHE: gl.constexpr,
-):
-    """Store the four quadrant accumulators of one tile, masking partial tiles."""
-    # Spread all warps along M so a 128x128 quadrant is covered exactly once;
-    # a [WARPS_M, WARPS_N] split would replicate it across the N warps and
-    # store every element several times.
-    gStoreLayoutC: gl.constexpr = gl.BlockedLayout(
-        [4, 8], [4, 16], [WARPS_M * WARPS_N, 1], [1, 0]
-    )
-    offs_cm = gl.arange(0, BLOCK_M // 2, gl.SliceLayout(1, gStoreLayoutC))
-    offs_cn = gl.arange(0, BLOCK_N // 2, gl.SliceLayout(0, gStoreLayoutC))
-    c_quad_offsets = stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
-    # As for the A rows: widen the token-scaled row offset, keep tile offsets int32.
-    c_tl_base = c_ptr + row_base.to(gl.int64) * stride_cm + col_base * stride_cn
-    c_bl_base = c_tl_base + (BLOCK_M // 2) * stride_cm
-    c_tr_base = c_tl_base + (BLOCK_N // 2) * stride_cn
-    c_br_base = c_bl_base + (BLOCK_N // 2) * stride_cn
-    # Partial row and column tiles computed clamped duplicates; drop them.
-    top_rows = (offs_cm < M - row_base)[:, None]
-    bot_rows = (offs_cm < M - row_base - BLOCK_M // 2)[:, None]
-    left_cols = (offs_cn < N - col_base)[None, :]
-    right_cols = (offs_cn < N - col_base - BLOCK_N // 2)[None, :]
-
-    c_tl = gl.convert_layout(acc_tl.to(c_ptr.dtype.element_ty), layout=gStoreLayoutC)
-    cdna4.buffer_store(
-        ptr=c_tl_base,
-        offsets=c_quad_offsets,
-        stored_value=c_tl,
-        mask=top_rows & left_cols,
-        cache=CACHE,
-    )
-    c_bl = gl.convert_layout(acc_bl.to(c_ptr.dtype.element_ty), layout=gStoreLayoutC)
-    cdna4.buffer_store(
-        ptr=c_bl_base,
-        offsets=c_quad_offsets,
-        stored_value=c_bl,
-        mask=bot_rows & left_cols,
-        cache=CACHE,
-    )
-    c_tr = gl.convert_layout(acc_tr.to(c_ptr.dtype.element_ty), layout=gStoreLayoutC)
-    cdna4.buffer_store(
-        ptr=c_tr_base,
-        offsets=c_quad_offsets,
-        stored_value=c_tr,
-        mask=top_rows & right_cols,
-        cache=CACHE,
-    )
-    c_br = gl.convert_layout(acc_br.to(c_ptr.dtype.element_ty), layout=gStoreLayoutC)
-    cdna4.buffer_store(
-        ptr=c_br_base,
-        offsets=c_quad_offsets,
-        stored_value=c_br,
-        mask=bot_rows & right_cols,
-        cache=CACHE,
-    )
 
 
 def _supports_largem_shape(M: int, N: int, K: int) -> bool:
@@ -866,6 +913,13 @@ def supports_gluon_mm_a16w16_prefill_gfx950(M: int, N: int, K: int) -> bool:
         or rounds <= _QWEN4_PREFILL_LONG_K_MAX_ROUNDS
         or busy >= _QWEN4_PREFILL_LONG_K_MIN_CU_UTILIZATION
     )
+
+
+def _largem_store_cache(C: torch.Tensor) -> str:
+    # Write-through stores leave no dirty C lines in L2; they are faster only
+    # when every C row starts on a 128-byte line.
+    aligned = (C.stride(0) * C.element_size()) % 128 == 0 and C.data_ptr() % 128 == 0
+    return ".wt" if aligned else ""
 
 
 def _resolve_largem_output(
@@ -959,6 +1013,7 @@ def launch_gluon_mm_a16w16_prefill_skip_rows_gfx950(
         GRID_MN=grid_mn,
         NUM_XCDS=LARGEM_NUM_XCDS,
         GROUP_SIZE_M=LARGEM_GROUP_SIZE_M,
+        CACHE=_largem_store_cache(C),
         num_warps=LARGEM_NUM_WARPS,
         llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"),),
     )
@@ -1085,6 +1140,7 @@ def launch_gluon_mm_a16w16_prefill_gfx950(
         GRID_MN=grid_mn,
         NUM_XCDS=LARGEM_NUM_XCDS,
         GROUP_SIZE_M=LARGEM_GROUP_SIZE_M,
+        CACHE=_largem_store_cache(C),
         num_warps=LARGEM_NUM_WARPS,
         llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"),),
     )
