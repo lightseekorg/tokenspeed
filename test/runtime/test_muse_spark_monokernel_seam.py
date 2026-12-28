@@ -69,6 +69,7 @@ from tokenspeed.runtime.models.muse_spark_monokernel import (  # noqa: E402
     projection_hand_off,
     reserve_monokernel_heap,
     row_lengths,
+    takes_fronts,
     takes_monokernels,
 )
 from tokenspeed.runtime.utils.env import global_server_args_dict  # noqa: E402
@@ -439,6 +440,29 @@ def test_the_fronts_launch_together_or_not_at_all(monkeypatch, packed) -> None:
     order = sorted({**fused, **fronts})
     assert sorted(fronts) == ([0, 61] if packed == (0, 61) else [])
     assert all((a + b) % 2 for a, b in zip(order, order[1:] + order[:1]))
+
+
+def test_the_launches_alternate_the_copies_over_steps_of_any_width() -> None:
+    """The front launches run in steps of one request only. Whatever the next
+    step's number of requests, its first launch must not use the mailbox copy
+    of the launch before it."""
+    assert takes_fronts(8, _ctx(ForwardMode.DECODE, 1, 8))
+    assert not takes_fronts(16, _ctx(ForwardMode.DECODE, 2, 16))
+    assert not takes_fronts(8, _ctx(ForwardMode.EXTEND, 1, 8))
+    fused, fronts = dict.fromkeys(range(1, 61)), dict.fromkeys((0, 61))
+    for has_fronts in (True, False):
+        state = MuseSparkMonokernelState.__new__(MuseSparkMonokernelState)
+        state.has_fronts = has_fronts
+        numbers = {}
+        for requests in (1, 2):
+            launching = {**fused, **(fronts if has_fronts and requests == 1 else {})}
+            numbers[requests] = [
+                state.launch_number(i, requests) for i in sorted(launching)
+            ]
+            assert numbers[requests] == list(range(len(launching)))
+        for step in (1, 2):
+            for after in (1, 2):
+                assert (numbers[step][-1] + numbers[after][0]) % 2
 
 
 def test_a_front_launch_never_leaves_a_handed_over_step_to_the_regular_code() -> None:

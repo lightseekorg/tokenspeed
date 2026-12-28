@@ -113,6 +113,10 @@ HIDDEN = 8192
 OWNED = HIDDEN // WORLD
 POOLED = 4096
 TOP_K = 8
+# The front launches serve steps of at most this many requests. With more, the
+# first and last layer keep the regular code: the front's sums run in another
+# order, and its accuracy evidence covers one request.
+FRONT_REQUESTS = 1
 PAGE_SIZE = 64
 WINDOW = 2048
 
@@ -383,6 +387,13 @@ def takes_monokernels(rows: int, ctx: ForwardContext) -> bool:
     )
 
 
+def takes_fronts(rows: int, ctx: ForwardContext) -> bool:
+    """Whether a forward of ``rows`` token rows takes the front launches of the
+    first and last layer: a step that takes the monokernels, of at most
+    ``FRONT_REQUESTS`` requests."""
+    return takes_monokernels(rows, ctx) and ctx.bs <= FRONT_REQUESTS
+
+
 def projection_hand_off(
     index: int, rows: int, fused, proj: torch.Tensor
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
@@ -468,7 +479,14 @@ class MuseSparkMonokernelState(MonokernelState):
             context.zeros(self.scratch_shape(fused, fronts), dtype=torch.int64)
         )
         self.fused = fused
-        self.served = self.served_layers(fused, fronts)
+        # By the step's number of requests.
+        self.served = {
+            requests: self.served_layers(
+                fused, fronts if requests <= FRONT_REQUESTS else {}
+            )
+            for requests in range(1, MAX_REQUESTS + 1)
+        }
+        self.has_fronts = bool(fronts)
         # Every launch that writes the stuck-poll record.
         self.recorded = {**fused, **fronts}
         self.cpu_group = cpu_group
@@ -541,6 +559,15 @@ class MuseSparkMonokernelState(MonokernelState):
         among them: it follows no launch, and the experts and the boundary
         run between it and the second layer's launch."""
         return {**fused, **{i: f for i, f in fronts.items() if i - 1 in fused}}
+
+    def launch_number(self, index: int, requests: int) -> int:
+        """The number of layer ``index``'s launch in a step of ``requests``
+        requests. The launches' tags count it, and it picks their copy of the
+        peer regions. A step has an even number of launches with or without
+        the fronts, so the copies alternate over the end of every step, also
+        when the next step has another number of requests."""
+        first = 0 if self.has_fronts and requests <= FRONT_REQUESTS else 1
+        return index - first
 
     @staticmethod
     def store_tap_slots(
@@ -747,7 +774,7 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
         experts read, and each row's top-k routes. None for a forward that
         keeps the regular code."""
         rows = hidden_states.shape[0]
-        if self.front is None or not takes_monokernels(rows, ctx):
+        if self.front is None or not takes_fronts(rows, ctx):
             return None
         state = self.monokernel_state
         if state is None:
@@ -768,7 +795,8 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
             attention_input = norm(hidden_states, norm.weight.dtype)
         h = self._owned_columns(hidden_states, front.weights.rank)
         state.owned = None
-        proj_in, _ = projection_hand_off(index, rows, state.served, state.proj)
+        served = state.served[ctx.bs]
+        proj_in, _ = projection_hand_off(index, rows, served, state.proj)
         expert_input = attention_input.new_empty(rows, POOLED)
         route_ids = attention_input.new_empty((rows, TOP_K), dtype=torch.int32)
         route_weights = hidden_states.new_empty(rows, TOP_K)
@@ -784,7 +812,7 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
             scratch=state.scratch,
             step=state.step[:1],
             peer_bases=state.bases,
-            layer_index=index,
+            layer_index=state.launch_number(index, ctx.bs),
             chain=chain,
             proj_in=proj_in,
             stuck_rec=state.stuck.tensor,
@@ -829,7 +857,8 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
             )
         state = self.monokernel_state
         index, fused = self.layer_id, self.fused
-        served = state.served
+        requests = rows // chain
+        served = state.served[requests]
         h = self._owned_columns(hidden_states, fused.weights.rank)
         whole_rows = hands_whole_rows(index, served, state.tapped, state.store_taps)
         h_out = h.new_empty(rows, HIDDEN if whole_rows else OWNED)
@@ -844,7 +873,7 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
             step=state.step[:1],
             peer_bases=state.bases,
             stuck_rec=state.stuck.tensor,
-            layer_index=index,
+            layer_index=state.launch_number(index, requests),
             chain=chain,
             whole_rows=whole_rows,
             tap=None,

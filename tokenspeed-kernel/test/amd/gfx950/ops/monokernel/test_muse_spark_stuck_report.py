@@ -86,3 +86,28 @@ def test_the_report_rebuilds_the_fronts_and_the_layers_beside_them():
     assert plan_of(1) == [layer_plan(True, True, True)]
     assert plan_of(60) == [layer_plan(False, False, True)]
     assert plan_of(61) == [front.front_plan(full=True, rows=8, chain=8, own_qkvg=False)]
+
+
+def test_the_report_counts_a_two_request_steps_launches_from_layer_1():
+    """A step of two requests has no front launches, so its first launch, with
+    number 0, is layer 1's, and layer 60 hands no projection on."""
+    kinds = {i: {"full": i in (1, 61), "front": i in (0, 61)} for i in range(62)}
+    plan_of = stuck_report.plans_of(kinds, [(16, 8)], False, None)
+    plans = {
+        number: layer.layer_plan(
+            full=full,
+            rows=16,
+            chain=8,
+            warm_next=False,
+            own_qkvg=own_qkvg,
+            next_qkvg=next_qkvg,
+            check_parity=False,
+        )
+        for number, full, own_qkvg, next_qkvg in (
+            (0, True, True, True),
+            (59, False, False, False),
+        )
+    }
+    assert plan_of(0) == [plans[0]]
+    assert plan_of(59) == [plans[59]]
+    assert plan_of(60) == plan_of(61) == []
