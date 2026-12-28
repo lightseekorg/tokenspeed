@@ -273,12 +273,14 @@ def triton_canonical_draft_sample_and_record(
             logits, temperature=scratch.temperatures[:rows, None]
         )
     else:
-        logits_f = logits.float()
-        row_max_f = logits_f.amax(dim=-1, keepdim=True)
-        centered = torch.where(
-            torch.isfinite(row_max_f), logits_f - row_max_f, logits_f
-        )
-        probabilities = torch.softmax(centered / scratch.temperatures[:rows, None], -1)
+        # Center and scale in place on one private FP32 copy so non-NVIDIA
+        # (ROCm) paths do not hold multiple full [rows, vocab] temporaries.
+        work = logits.to(dtype=torch.float32, copy=True)
+        row_max_f = work.amax(dim=-1, keepdim=True)
+        row_max_f.masked_fill_(~torch.isfinite(row_max_f), 0.0)
+        work.sub_(row_max_f)
+        work.div_(scratch.temperatures[:rows, None])
+        probabilities = torch.softmax(work, -1)
     canonical = argmax(logits)
     row_max = (
         logits.gather(1, canonical.long().clamp_min(0)[:, None])

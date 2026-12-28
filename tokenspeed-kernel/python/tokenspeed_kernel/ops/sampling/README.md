@@ -72,8 +72,11 @@ chains (`draft_q`, `draft_q_ids`, `draft_q_slot`, `draft_q_pos`, optional
 * `chain_speculative_sampling_sparse_q` runs a two-stage tiled residual sum and
   crossing-tile scan (`BLOCK_THREADS = 1024`, `VEC_SIZE = gcd(4, V)`) matching
   the dense `chain_speculative_sampling_target_only(..., use_draft_prob=True)`
-  fast path bit-for-bit, including the zero-residual fallback to the full target
-  row and last-positive-token fallback inside the crossing tile.
+  fast path bit-for-bit whenever `reject_draft_prob_threshold` exceeds every
+  recorded proposal probability (the default `2.0` satisfies this; sparse
+  verification detects missing proposals via `slot < 0` rather than a
+  probability threshold), including the zero-residual fallback to the full
+  target row and last-positive-token fallback inside the crossing tile.
 * `block_speculative_sampling_sparse_q` supports chain widths `N <= 32`
   (wider block windows fall back to dense `block_speculative_sampling`). It
   brackets non-trivial prefix acceptance thresholds in FP64 from the sparse `K`

@@ -250,6 +250,7 @@ def _validate_dflash2_walk_inputs(
     step: int | None,
     fn_name: str,
     extra_cuda_tensors: tuple[torch.Tensor, ...] = (),
+    extra_contiguous_tensors: tuple[torch.Tensor, ...] = (),
 ) -> tuple[int, int, int]:
     if candidate_ids.ndim != 3:
         raise ValueError(f"candidate_ids must be 3D, got {candidate_ids.ndim}D")
@@ -304,11 +305,16 @@ def _validate_dflash2_walk_inputs(
             slot,
             req_pool_indices,
             table_rows,
+            temperature_pool,
+            top_k_pool,
+            seed_pool,
+            valid_cache_lengths,
+            *extra_contiguous_tensors,
         )
     ):
         raise ValueError(
-            "candidate_ids, scores, q, q_ids, pos, slot, req_pool_indices and "
-            "table_rows must be contiguous"
+            "candidate_ids, scores, q, q_ids, pos, slot, req_pool_indices, "
+            "table_rows, and sampling pools must be contiguous"
         )
     if tokens.stride(1) != 1:
         raise ValueError("tokens rows must be contiguous")
@@ -429,6 +435,7 @@ def dflash2_sample_path(
         step=step,
         fn_name="dflash2_sample_path",
         extra_cuda_tensors=(top_p_pool,),
+        extra_contiguous_tensors=(top_p_pool,),
     )
     if batch_size == 0 or num_steps == 0:
         return tokens

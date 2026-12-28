@@ -443,13 +443,8 @@ def test_dflash2_sample_path_validates_step_and_score_shape(device: str) -> None
         dflash2_sample_path(ids, row, *args)
 
 
-def test_dflash2_sample_path_canonical_portable_fallback_and_validation(
-    monkeypatch, device: str
-) -> None:
-    """Canonical walk validates geometry/contiguity and works through the portable softmax branch."""
-    from types import SimpleNamespace
-
-    import tokenspeed_kernel.ops.sampling.triton.spec_path as spec_path_mod
+def test_dflash2_sample_path_canonical_validation_and_reference(device: str) -> None:
+    """Canonical walk validates geometry/contiguity and matches reference on any platform."""
     from tokenspeed_kernel.ops.sampling.triton import (
         canonical_sparse_walk_workspace,
         dflash2_sample_path_canonical,
@@ -471,7 +466,7 @@ def test_dflash2_sample_path_canonical_portable_fallback_and_validation(
     pos = torch.full((rows, steps + 1), -5, dtype=torch.int32, device=device)
     slot = torch.full((rows, steps + 1), -5, dtype=torch.int32, device=device)
 
-    # Reject non-contiguous scores and mismatched table rows just like dflash2_sample_path.
+    # Reject non-contiguous scores, non-contiguous pools, and mismatched table rows.
     with pytest.raises(ValueError, match="contiguous"):
         dflash2_sample_path_canonical(
             ids,
@@ -480,6 +475,28 @@ def test_dflash2_sample_path_canonical_portable_fallback_and_validation(
             pools.req_pool_indices,
             pools.temperature,
             pools.top_k,
+            pools.seed,
+            pools.valid_cache_lengths,
+            None,
+            pools.offset_scale,
+            _WALK_VOCAB,
+            tokens,
+            pools.table_rows,
+            q,
+            q_ids,
+            pos,
+            slot,
+            ws,
+        )
+    strided_top_k = torch.stack([pools.top_k, pools.top_k], dim=1)[:, 0]
+    with pytest.raises(ValueError, match="contiguous"):
+        dflash2_sample_path_canonical(
+            ids,
+            scores,
+            anchors,
+            pools.req_pool_indices,
+            pools.temperature,
+            strided_top_k,
             pools.seed,
             pools.valid_cache_lengths,
             None,
@@ -515,10 +532,6 @@ def test_dflash2_sample_path_canonical_portable_fallback_and_validation(
             ws,
         )
 
-    # Exercise the non-NVIDIA portable torch.softmax fallback explicitly.
-    monkeypatch.setattr(
-        spec_path_mod, "current_platform", lambda: SimpleNamespace(is_nvidia=False)
-    )
     dflash2_sample_path_canonical(
         ids,
         scores,

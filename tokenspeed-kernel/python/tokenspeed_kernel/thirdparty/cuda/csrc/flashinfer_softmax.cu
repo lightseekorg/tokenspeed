@@ -33,12 +33,14 @@ using flashinfer::sampling::PartialSoftmaxResult;
 // Pass 2, dense, and sparse kernels match bit-for-bit across architectures
 // (sm_90, sm_100, sm_103) while keeping max_val in unscaled logit units.
 __device__ __forceinline__ float scaled_diff(float x, float max_val, float inv_temp) {
-  float diff = __fsub_rn(x, max_val);
-  // Guard (-inf - max_val) * 0.0f from turning masked -inf lanes into NaN when T == 0.
-  if (inv_temp == 0.0f && isinf(diff) && diff < 0.0f) {
-    return -cuda::std::numeric_limits<float>::infinity();
-  }
-  return __fmul_rn(diff, inv_temp);
+  return __fmul_rn(__fsub_rn(x, max_val), inv_temp);
+}
+
+// Handle T == 0 once per row by using FLT_MIN instead of 0.0f so masked -inf
+// lanes stay -inf ((-inf) * FLT_MIN == -inf, never NaN) without an inner-loop
+// branch, while ordinary finite differences still scale to exp(0) == 1.0f.
+__device__ __forceinline__ float row_inv_temp(float temperature) {
+  return (temperature == 0.f) ? cuda::std::numeric_limits<float>::min() : 1.f / temperature;
 }
 
 struct ScaledFloat2SoftmaxReduceOp {
@@ -68,7 +70,7 @@ __global__ void OnlineSoftmaxFusedKernel(DTypeIn* logits, DTypeOut* output,
   // Greedy rows (top-k 1) leave their output row unwritten; read after the wait.
   if (skip_top_ks != nullptr && skip_top_ks[bx] == 1) return;
   float temperature = temperature_arr == nullptr ? temperature_val : temperature_arr[bx];
-  const float inv_temp = (temperature == 0.f) ? 0.f : 1.f / temperature;
+  const float inv_temp = row_inv_temp(temperature);
 
   using TempStorage = OnlineSoftmaxTempStorage<BLOCK_THREADS>;
   extern __shared__ __align__(alignof(TempStorage)) uint8_t smem[];
@@ -201,7 +203,7 @@ __global__ void OnlineSoftmaxMapKernel(DTypeIn* logits,
   // Greedy rows (top-k 1) leave their output row unwritten; read after the wait.
   if (skip_top_ks != nullptr && skip_top_ks[bx] == 1) return;
   float temperature = temperature_arr == nullptr ? temperature_val : temperature_arr[bx];
-  const float inv_temp = (temperature == 0.f) ? 0.f : 1.f / temperature;
+  const float inv_temp = row_inv_temp(temperature);
 
   const uint32_t vec_alignment_elems = alignof(vec_t<DTypeIn, VEC_SIZE>) / sizeof(DTypeIn);
   const uint32_t slice_stride = round_up(ceil_div(d, num_slices), vec_alignment_elems);
@@ -283,7 +285,7 @@ __global__ void OnlineSoftmaxReduceKernel(DTypeIn* logits, DTypeOut* output,
   // Greedy rows (top-k 1) leave their output row unwritten; read after the wait.
   if (skip_top_ks != nullptr && skip_top_ks[bx] == 1) return;
   float temperature = temperature_arr == nullptr ? temperature_val : temperature_arr[bx];
-  const float inv_temp = (temperature == 0.f) ? 0.f : 1.f / temperature;
+  const float inv_temp = row_inv_temp(temperature);
 
   using TempStorage = OnlineSoftmaxTempStorage<BLOCK_THREADS>;
   extern __shared__ __align__(alignof(TempStorage)) uint8_t smem[];
@@ -472,7 +474,7 @@ __global__ void SparseOnlineSoftmaxFusedKernel(const int32_t* ids, const float* 
   asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
   const float temperature = temperature_arr == nullptr ? temperature_val : temperature_arr[bx];
-  const float inv_temp = (temperature == 0.f) ? 0.f : 1.f / temperature;
+  const float inv_temp = row_inv_temp(temperature);
 
   constexpr uint32_t TILE_SIZE = BLOCK_THREADS * VEC_SIZE;
   using TempStorage = OnlineSoftmaxTempStorage<BLOCK_THREADS>;
@@ -569,7 +571,7 @@ __global__ void SparseOnlineSoftmaxMapKernel(const int32_t* ids, const float* sc
   asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
   const float temperature = temperature_arr == nullptr ? temperature_val : temperature_arr[bx];
-  const float inv_temp = (temperature == 0.f) ? 0.f : 1.f / temperature;
+  const float inv_temp = row_inv_temp(temperature);
 
   const uint32_t vec_alignment_elems = alignof(vec_t<float, VEC_SIZE>) / sizeof(float);
   const uint32_t slice_stride = round_up(ceil_div(vocab_size, num_slices), vec_alignment_elems);
@@ -673,7 +675,7 @@ __global__ void SparseOnlineSoftmaxReduceKernel(const float* scores, float* outp
   asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
   const float temperature = temperature_arr == nullptr ? temperature_val : temperature_arr[bx];
-  const float inv_temp = (temperature == 0.f) ? 0.f : 1.f / temperature;
+  const float inv_temp = row_inv_temp(temperature);
 
   using PairReduce = cub::BlockReduce<float2, REDUCE_THREADS>;
   __shared__ typename PairReduce::TempStorage reduce_tmp;
