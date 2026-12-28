@@ -4454,9 +4454,9 @@ of `gluon_mxfp4_moe_stage2_reduce_kernel`), stores them write-through, waits
 for its stores and adds 1 (relaxed, system scope) to `counters[c]` on the
 owner's symmetric heap. Each rank therefore adds `routed_publish_counts(rows)[c]`
 (the tile's 8-row groups) to every owner's tile counter per call; counters are
-never reset. Rows must be a multiple of 8. At 8192 rows it runs in 198 us
-against the plain reduction's 173 us, finishing each owner tile about a quarter
-of the way apart.
+never reset. Rows must be a multiple of 8. Walking the tiles in order spreads
+their finishes through the call, so the consumer's pulls overlap the rest of
+the reduction.
 
 ### Wide E2M1 prefill tiles
 
