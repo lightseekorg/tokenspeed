@@ -24,6 +24,7 @@ from typing import Optional
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.gemm.types import RouterLogitPartials
 from tokenspeed_kernel.ops.moe.types import RouterBiasSpace
 
 _VALID_BIAS_SPACES = frozenset({"logit", "score"})
@@ -42,6 +43,7 @@ def _validate_bias_space(bias_space: str) -> bool:
         "stride_gm",
         "stride_wm",
         "stride_im",
+        "stride_gs",
         "routed_scaling_factor",
     ]
 )
@@ -58,7 +60,9 @@ def _minimax_biased_grouped_topk_kernel(
     stride_wk,
     stride_im,
     stride_ik,
+    stride_gs,
     routed_scaling_factor,
+    NUM_PARTIALS: tl.constexpr,
     num_experts: tl.constexpr,
     renormalize: tl.constexpr,
     BIAS_ON_LOGITS: tl.constexpr,
@@ -73,11 +77,13 @@ def _minimax_biased_grouped_topk_kernel(
     if has_non_padded:
         padding = token_id >= tl.load(num_token_non_padded_ptr)
 
-    logits = tl.load(
-        gating_output_ptr + token_id * stride_gm + offs_e * stride_ge,
-        mask=expert_mask,
-        other=-float("inf"),
-    ).to(tl.float32)
+    row = gating_output_ptr + token_id * stride_gm + offs_e * stride_ge
+    logits = tl.load(row, mask=expert_mask, other=-float("inf")).to(tl.float32)
+    # Logit partials of later K slices, added in slice order.
+    for part in tl.static_range(1, NUM_PARTIALS):
+        logits += tl.load(
+            row + part * stride_gs.to(tl.int64), mask=expert_mask, other=0.0
+        ).to(tl.float32)
     bias = tl.load(
         correction_bias_ptr + offs_e,
         mask=expert_mask,
@@ -218,7 +224,7 @@ def _biased_grouped_topk_reference(
 
 def minimax_biased_grouped_topk(
     hidden_states: torch.Tensor,
-    gating_output: torch.Tensor,
+    gating_output: torch.Tensor | RouterLogitPartials,
     correction_bias: torch.Tensor,
     topk: int,
     renormalize: bool,
@@ -233,7 +239,19 @@ def minimax_biased_grouped_topk(
     *,
     bias_space: RouterBiasSpace,
 ):
+    """Biased sigmoid top-k of router logits, or of FP32 partials summed in slice order.
+
+    ``gating_output`` is ``[tokens, experts]`` logits or ``RouterLogitPartials``;
+    the fused kernel adds the partials of a row in slice order as it loads it,
+    and the reference path adds them the same way first.
+    """
     bias_on_logits = _validate_bias_space(bias_space)
+    partials = (
+        gating_output.partials
+        if isinstance(gating_output, RouterLogitPartials)
+        else gating_output.unsqueeze(0)
+    )
+    gating_output = partials[0]
     if (
         gating_output.ndim != 2
         or correction_bias.ndim != 1
@@ -248,9 +266,12 @@ def minimax_biased_grouped_topk(
     ):
         if out is not None:
             raise ValueError("Routing output buffers require fused single-group top-k")
+        logits = partials[0]
+        for part in partials[1:]:
+            logits = logits + part
         ref_w, ref_i = _biased_grouped_topk_reference(
             hidden_states,
-            gating_output,
+            logits,
             correction_bias,
             topk=topk,
             renormalize=renormalize,
@@ -302,7 +323,9 @@ def minimax_biased_grouped_topk(
         topk_weights.stride(1),
         topk_ids.stride(0),
         topk_ids.stride(1),
+        partials.stride(0),
         float(routed_scaling_factor),
+        NUM_PARTIALS=partials.shape[0],
         num_experts=num_experts,
         renormalize=renormalize,
         BIAS_ON_LOGITS=bias_on_logits,

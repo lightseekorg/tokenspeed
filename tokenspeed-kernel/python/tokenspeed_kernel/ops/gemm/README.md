@@ -594,6 +594,40 @@ The router keeps cuBLASLt: its FP32 logits choose the top-16 experts, and
 another summation order changes the choice on near-ties (7 of 268,800 tokens
 with real router weights).
 
+## Router logit partials
+
+`router_logit_partials(hidden_states, weight)` (operation
+`gemm/router_logit_partials`) projects BF16 router logits as
+`RouterLogitPartials`: contiguous FP32 `[slices, M, N]` sums over consecutive
+K slices, from one cuBLAS batched GEMM over strided views of the operands. A
+sigmoid-bias top-k kernel declaring the `logit_partials` feature adds a row's
+partials in slice order as it loads it (see the MoE README), so the router GEMM
+needs no split-K reduce kernel ahead of the top-k.
+
+`router_logit_slices` picks the most slices whose `ceil(M / 128) * ceil(N /
+128) * slices` output tiles fit the device's SMs, among power-of-two splits
+into whole 128-wide K tiles at least 1536 wide. Where none fits it returns 1
+and the caller projects the logits whole. `kimi3_router_logit_partials` applies
+this where K3's router would run cuBLAS; the rows its `ll_bf16` and `cuda`
+kernels serve keep them. For K3's router (7168 to 896) on a 212-SM GPU that is
+four slices from 33 to 896 rows and two from 897 to 1920.
+
+Router GEMM plus top-k, us, CUDA-graph replay with L2 flushed between
+iterations, random weights:
+
+| Rows | 48 | 64 | 128 | 256 | 384 | 512 | 768 | 1024 | 1536 | 1920 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Whole projection | 10.8 | 10.3 | 10.5 | 14.0 | 19.9 | 21.4 | 20.8 | 22.8 | 26.6 | 27.8 |
+| Partials | 8.8 | 8.9 | 10.3 | 12.5 | 17.0 | 18.0 | 18.8 | 21.7 | 22.3 | 26.0 |
+
+The GEMM alone drops from 10.3 to 6.0 us at 256 rows and from 11.4 to 7.8 us at
+512; the partials add 0.3 to 0.8 us to the top-k. From 256 to 1024 rows, 1024-
+and 896-wide slices of the 7168 reduction ran no faster than 1792-wide ones,
+which sets the 1536 floor. The slice-order sum is another summation order than
+the whole projection's, so near-tie expert choices can differ from it; against
+an FP64 reference the logits' relative error at 512 rows is 1.8e-6 with four
+slices and 3.8e-6 whole.
+
 ## Weight-only block FP8 with BF16 activations
 
 `plan_w8a16_fp8_block_mm` binds the `gemm/w8a16_fp8_block_mm` operation
