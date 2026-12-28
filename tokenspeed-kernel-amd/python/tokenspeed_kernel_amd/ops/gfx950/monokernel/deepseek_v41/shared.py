@@ -692,12 +692,21 @@ def _chain_pairs(a_smem, s_smem, wts):
     elif S == 2:
         s0, s1 = gl.split(p)
         total = s0 + s1
-    else:
-        gl.static_assert(S == 4, "1, 2 or 4 K splits")
+    elif S == 4:
         even, odd = gl.split(gl.reshape(p, [16, N // 2, 2, 2, 2]))
         s0, s2 = gl.split(even)
         s1, s3 = gl.split(odd)
         total = ((s0 + s1) + s2) + s3
+    else:
+        gl.static_assert(S == 8, "1, 2, 4 or 8 K splits")
+        x0, x1 = gl.split(gl.reshape(p, [16, N // 2, 2, 2, 2, 2]))
+        x00, x01 = gl.split(x0)
+        x10, x11 = gl.split(x1)
+        s0, s4 = gl.split(x00)
+        s2, s6 = gl.split(x01)
+        s1, s5 = gl.split(x10)
+        s3, s7 = gl.split(x11)
+        total = ((((((s0 + s1) + s2) + s3) + s4) + s5) + s6) + s7
     even, odd = gl.split(total.to(gl.bfloat16).to(gl.float32))
     # The same placement as front._pair_layout (no data movement).
     ol: gl.constexpr = gl.SliceLayout(

@@ -176,15 +176,27 @@ def _front(
     # CTAs run qkv and wqb tasks past 8 rows), their issue held those tasks
     # ~2.5 us. A CTA without a wqb task loads none (up to 8 rows half the
     # CTAs).
-    if not WQB_EARLY:
-        wqb_wts = front.wqb_weights(
-            gl.minimum(wqb_task, WQB - 1),
-            ops,
-            front.wqb_columns(schedule.rows(PLAN)),
-            wqb_rounds > 0,
-        )
-    if wqb_rounds > 0:
-        front.wqb_stage(mb, wqb_task, ops, wqb_wts, "wqb", OWN > 0)
+    SPREAD: gl.constexpr = front.wqb_spread(PLAN)
+    if SPREAD:
+        # Every spread task's weights (front.wqb_spread_tasks) before the poll.
+        sp_tasks, sp_live = front.wqb_spread_tasks(PLAN)
+        sp_wts = ()
+        for k in gl.static_range(len(sp_tasks)):
+            sp_wts += (
+                front.wqb_weights(sp_tasks[k], ops, front.SPREAD_COLUMNS, sp_live[k]),
+            )
+        if sp_live[0]:
+            front.wqb_spread_stage(mb, sp_tasks, sp_live, ops, sp_wts, "wqb", OWN > 0)
+    else:
+        if not WQB_EARLY:
+            wqb_wts = front.wqb_weights(
+                gl.minimum(wqb_task, WQB - 1),
+                ops,
+                front.wqb_columns(schedule.rows(PLAN)),
+                wqb_rounds > 0,
+            )
+        if wqb_rounds > 0:
+            front.wqb_stage(mb, wqb_task, ops, wqb_wts, "wqb", OWN > 0)
     if kv_active:
         mb.raise_flag("kvf", mb.row_offset(kv_row))
     gl.amd.hint.sched_barrier()
@@ -202,7 +214,7 @@ def _front(
                 "kvc",
             )
         gl.amd.hint.sched_barrier()
-    if WQB > G:
+    if WQB > G and not SPREAD:
         for i in range(1, wqb_rounds):
             gl.amd.hint.sched_barrier()
             task = wqb_task + i * G

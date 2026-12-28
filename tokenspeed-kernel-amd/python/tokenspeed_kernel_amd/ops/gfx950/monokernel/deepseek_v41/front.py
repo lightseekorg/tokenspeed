@@ -138,6 +138,73 @@ def wqb_columns(rows):
     return 64 if int(rows) <= 8 else 32
 
 
+# Columns of a spread wqb task (:func:`wqb_spread`).
+SPREAD_COLUMNS = gl.constexpr(16)
+# The stages whose CTAs a spread wqb leaves free: the attention core's (its keys
+# land before the query) and the front's row tasks (their loads go first).
+SPREAD_SKIP = ("att", "fmx", "qn", "kv")
+
+
+@gluon.constexpr_function
+def wqb_spread(plan):
+    """Whether wqb runs spread (``layer.layer_plan``'s plain front up to 8
+    rows): tasks of :data:`SPREAD_COLUMNS` columns, a few a CTA on the CTAs
+    without an :data:`SPREAD_SKIP` task, every task's weights issued before
+    one poll of q (:func:`wqb_spread_stage`)."""
+    p = plan.plan
+    if not p.has_stage("wqb"):
+        return False
+    columns = 64 // p.dims.world * 512  # the rank's heads x HEAD_DIM
+    return p.stage("wqb").tasks * int(SPREAD_COLUMNS) == columns
+
+
+@gluon.constexpr_function
+def wqb_spread_spans(plan):
+    """The CTAs a spread wqb skips as a flat ``(lo, hi, ...)`` of merged
+    spans, and the CTAs left (``(spans, ctas)``)."""
+    p = plan.plan
+    skip = set()
+    for name in SPREAD_SKIP:
+        if p.has_stage(name):
+            stage = p.stage(name)
+            skip.update((stage.base + t) % p.grid for t in range(stage.tasks))
+    spans = []
+    for c in sorted(skip):
+        if spans and spans[-1][1] == c:
+            spans[-1][1] = c + 1
+        else:
+            spans.append([c, c + 1])
+    return tuple(x for span in spans for x in span), p.grid - len(skip)
+
+
+@gluon.jit
+def wqb_spread_tasks(PLAN: gl.constexpr):
+    """This CTA's spread wqb tasks (:func:`wqb_spread`): ``(tasks, live)``,
+    a tuple each of :func:`wqb_spread_per` entries. CTA ``c``, the
+    ``e``-th CTA left (:func:`wqb_spread_spans`), runs tasks ``e + k E``
+    below the stage's tasks (``E`` the CTAs left)."""
+    SPANS: gl.constexpr = wqb_spread_spans(PLAN)[0]
+    E: gl.constexpr = wqb_spread_spans(PLAN)[1]
+    T: gl.constexpr = schedule.stage_tasks(PLAN, "wqb")
+    PER: gl.constexpr = (T + E - 1) // E
+    c = gl.program_id(0)
+    below = c * 0
+    keep = c >= 0
+    for i in gl.static_range(len(SPANS) // 2):
+        below += gl.minimum(
+            gl.maximum(c - SPANS[2 * i], 0), SPANS[2 * i + 1] - SPANS[2 * i]
+        )
+        keep = keep & ((c < SPANS[2 * i]) | (c >= SPANS[2 * i + 1]))
+    e = c - below
+    tasks = ()
+    live = ()
+    for k in gl.static_range(PER):
+        t = e + k * E
+        tasks += (gl.minimum(t, T - 1),)
+        live += ((t < T) & keep,)
+    return tasks, live
+
+
 IQ_HEADS = gl.constexpr(32)  # the indexer's heads (replicated on every rank)
 IQ_DIM = gl.constexpr(128)
 IQ_K = gl.constexpr(512)  # values of an iqw sum step
@@ -978,6 +1045,62 @@ def wqb_stage(mb, task, ops, wts, STAGE: gl.constexpr, PEER: gl.constexpr = Fals
             hi.to(gl.bfloat16).to(gl.int16, bitcast=True).to(gl.int32) << 16
         )
         mb.put("qp", mb.row_offset(r) + col // 2, word, mask=r < R)
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def wqb_spread_stage(
+    mb, tasks, live, ops, wts, STAGE: gl.constexpr, PEER: gl.constexpr = False
+):
+    """Run this CTA's spread wqb tasks (:func:`wqb_spread_tasks`, their
+    weights ``wts`` from :func:`wqb_weights`; call it on a CTA whose first
+    task is live): one poll of qn's pairs, then each task's columns as
+    :func:`wqb_stage` computes them, stored where the task is live."""
+    mb.stamp(STAGE, trace.START)
+    R: gl.constexpr = schedule.rows(mb.plan)
+    gl.static_assert(R <= 8, "a spread wqb serves up to 8 rows")
+    COLUMNS: gl.constexpr = SPREAD_COLUMNS
+    NW: gl.constexpr = gl.num_warps()
+    N: gl.constexpr = schedule.dims(mb.plan).world
+    QC: gl.constexpr = (HEADS // N) * HEAD_DIM
+    pl: gl.constexpr = _pair_layout(NW)
+    r = gl.arange(0, 16, gl.SliceLayout(1, pl))[:, None]
+    position = gl.maximum(gl.load(ops.positions + gl.minimum(r, R - 1)), 0)
+    # Every task's RoPE table loads before the poll (they do not wait for it).
+    cols = ()
+    tables = ()
+    for k in gl.static_range(len(tasks)):
+        col = (
+            tasks[k] * COLUMNS
+            + 2 * gl.arange(0, COLUMNS // 2, gl.SliceLayout(0, pl))[None, :]
+        )
+        d = col % HEAD_DIM
+        cols += (col,)
+        tables += (
+            _rope_table(
+                ops.cos_sin + position * ROPE_DIM,
+                (d - (HEAD_DIM - ROPE_DIM)) // 2,
+                (d >= HEAD_DIM - ROPE_DIM) & (r < R) & live[k],
+            ),
+        )
+    a_smem, s_smem = shared.poll_steps(mb, "qwp", Q_RANK // 4, Q_RANK // 32, True)
+    mb.stamp(STAGE, trace.READY)
+    # Every task's chain runs (a task past the stage's reads zero weights and
+    # stores nothing): no branch around the chains' LDS and barriers.
+    for k in gl.static_range(len(tasks)):
+        col = cols[k]
+        d = col % HEAD_DIM
+        even, odd = shared._chain_pairs(a_smem, s_smem, wts[k])
+        lo, hi = _rope_apply(even, odd, tables[k], (d >= HEAD_DIM - ROPE_DIM) & (r < R))
+        out = ops.q_out + r.to(gl.int64) * QC + col
+        keep = (r < R) & live[k]
+        gl.store(out, lo.to(gl.bfloat16), mask=keep)
+        gl.store(out + 1, hi.to(gl.bfloat16), mask=keep)
+        # The launch's attention core polls the pairs themselves.
+        word = (lo.to(gl.bfloat16).to(gl.int16, bitcast=True).to(gl.int32) & 0xFFFF) | (
+            hi.to(gl.bfloat16).to(gl.int16, bitcast=True).to(gl.int32) << 16
+        )
+        mb.put("qp", mb.row_offset(r) + col // 2, word, mask=keep)
     mb.stamp(STAGE, trace.END)
 
 

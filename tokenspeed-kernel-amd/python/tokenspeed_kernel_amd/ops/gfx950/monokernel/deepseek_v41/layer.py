@@ -45,6 +45,7 @@ launch to the next on every rank.
 from __future__ import annotations
 
 import functools
+import os
 from dataclasses import replace
 from typing import NamedTuple
 
@@ -687,7 +688,25 @@ def layer_plan(
         if plain and not engram_tail and rows <= 8
         else {}
     )
-    stages = first.stages + tuple(
+    front_stages = first.stages
+    # Spread wqb (front.wqb_spread; a knob while it is measured): the plain
+    # front's wqb in 16-column tasks, a few a CTA off the attention core's and
+    # the row tasks' CTAs, every task's weights in before q lands.
+    if (
+        bases
+        and dims.world == 4
+        and os.environ.get("TOKENSPEED_DSV41_MONOKERNEL_WQB_SPREAD", "0") == "1"
+    ):
+        tasks = front.local_heads(dims.world) * int(front.HEAD_DIM)
+        front_stages = tuple(
+            (
+                replace(stage, tasks=tasks // int(front.SPREAD_COLUMNS), base=0)
+                if stage.name == "wqb"
+                else stage
+            )
+            for stage in front_stages
+        )
+    stages = front_stages + tuple(
         replace(
             stage,
             reads=stage.reads + reads.get(stage.name, ()),
@@ -1028,7 +1047,16 @@ def _front_part(
                 RANK,
             )
     gl.amd.hint.sched_barrier()
-    if WQB_ON and not WQB_EARLY:
+    SPREAD: gl.constexpr = front.wqb_spread(PLAN)
+    if SPREAD:
+        # Every spread task's weights (front.wqb_spread_tasks) before the poll.
+        sp_tasks, sp_live = front.wqb_spread_tasks(PLAN)
+        sp_wts = ()
+        for k in gl.static_range(len(sp_tasks)):
+            sp_wts += (
+                front.wqb_weights(sp_tasks[k], ops, front.SPREAD_COLUMNS, sp_live[k]),
+            )
+    elif WQB_ON and not WQB_EARLY:
         # Past the qn / kv tasks (their issue held those tasks ~2.5 us past
         # 8 rows, where their CTAs have wqb tasks). A CTA without a wqb task
         # loads none.
@@ -1118,7 +1146,12 @@ def _front_part(
                     )
         gl.amd.hint.sched_barrier()
     if WQB_ON:
-        if wqb_rounds > 0:
+        if SPREAD:
+            if sp_live[0]:
+                front.wqb_spread_stage(
+                    mb, sp_tasks, sp_live, ops, sp_wts, "wqb", OWN > 0
+                )
+        elif wqb_rounds > 0:
             front.wqb_stage(mb, wqb_task, ops, wqb_wts, "wqb", OWN > 0)
         gl.amd.hint.sched_barrier()
         if schedule.has_stage(PLAN, "kvc"):
@@ -1135,7 +1168,7 @@ def _front_part(
                     "kvc",
                 )
             gl.amd.hint.sched_barrier()
-        if WQB > G:
+        if WQB > G and not SPREAD:
             for i in range(1, wqb_rounds):
                 gl.amd.hint.sched_barrier()
                 task = wqb_task + i * G
