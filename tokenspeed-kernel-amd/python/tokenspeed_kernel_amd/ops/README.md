@@ -4258,9 +4258,7 @@ two tagged 32-bit halves, and re-arms the bank with write-through zeros, which
 land before the next step's posts into it since banks alternate by step.
 Every program polls its own board for every rank's pairs of the step, takes
 the MAX through LDS and gathers the drawn tokens' embedding rows for the next
-step. On one MI355X (a one-rank board) a walk took 33 us at 1 and 2 rows x 6
-steps and 42 us at 16 rows x 4 steps, against 63 us, 65 us and 59 us for the
-step loop; a step costs about 3.5 us in the launch at one row.
+step.
 
 ## MoE
 
