@@ -143,9 +143,8 @@ def test_stage_matches_reference(tokens, size):
         assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
 
 
-@pytest.mark.parametrize("windowed", [False, True])
-def test_staging_replays_with_current_replicas_and_recording_mask(windowed):
-    tokens = 72
+@pytest.mark.parametrize("tokens,windowed", [(63, False), (64, True), (513, True)])
+def test_staging_replays_with_current_replicas_and_recording_mask(tokens, windowed):
     hidden = torch.randn(tokens, 512, device="cuda", dtype=torch.bfloat16)
     weights = torch.rand(tokens, 3, device="cuda")
     rows = torch.arange(tokens, device="cuda")
@@ -256,7 +255,9 @@ def _shared_scales(size):
     return torch.full((size // 128, 1024), -1, device="cuda", dtype=torch.int32).t()
 
 
-@pytest.mark.parametrize("tokens,block_m", [(1, 16), (37, 16), (200, 64), (300, 192)])
+@pytest.mark.parametrize(
+    "tokens,block_m", [(1, 16), (37, 16), (200, 64), (300, 192), (513, 192)]
+)
 def test_shared_scales_land_in_block_m_rows(tokens, block_m):
     torch.manual_seed(tokens + block_m)
     hidden = torch.randn(tokens, 512, device="cuda", dtype=torch.bfloat16)

@@ -698,6 +698,7 @@ The following table lists the peer prefix sharing flags and their defaults:
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--peer-prefix-port` | off | One public peer control port per node, shared by its attention-DP ranks. |
+| `--peer-prefix-preconnect` | off | Warm reader links within one memory domain on KV resume before publishing the restored layout. Cross-engine links remain cold. Decode-only workers and workers without peer sharing or Memory Saver log a warning and skip warmup. |
 | `--peer-prefix-host` | detected | The host others reach the endpoint at. Rank zero is named `host:PORT` and rank `r > 0` is named `host:PORT/r`, and a holder hint must name it exactly so. |
 | `--peer-prefix-answer-timeout-ms` | 50 | How long a request waits for each of the holder's answers (lookup, pin, release). |
 | `--peer-prefix-min-fetch-tokens` | 256 | Minimum possible gain over the local prefix needed to issue a lookup. A valid reply can extend the prefix by fewer tokens. |
@@ -722,7 +723,24 @@ Peer sharing is refused with
 `--kvstore-storage-backend`, `--pipeline-parallel-size > 1`,
 `--query-context-parallel-size > 1`. KV-page sharding
 requires the [sharded peer protocol](../rfcs/0004-peer-prefix-sharing.md).
-RDMA devices come from `--disaggregation-ib-device`. Replicas read
+RDMA devices come from `--disaggregation-ib-device`.
+
+Each RDMA device registers the whole Host L2 pool and Device cache, with one
+translation entry for every page of memory. A large pool of 4 KiB pages can use
+up a NIC's entries, on virtual functions most of all. The engine then stops at
+startup with `peer prefix sharing: registering N bytes at ADDRESS failed (-202)`,
+and the kernel log shows `CREATE_MKEY` and `no resources`. Back the pool with
+2 MiB pages instead: before you start the engine, set
+`PYTORCH_ALLOC_CONF=pinned_use_cuda_host_register:True,pinned_num_register_threads:8`
+([Pinned-memory registration](scheduler-memory.md#pinned-memory-registration))
+and `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`. The host's transparent huge page
+policy must be `always` or `madvise`. The two settings act on the default Host
+L2 allocator only: leave `--kvstore-host-register-chunk-size` at 0, because a
+positive size maps the pool past both of them, and drop
+`--kvstore-host-register-serialize` when switching back to 0 (startup rejects
+serialization without a positive chunk size).
+
+Replicas read
 each other within one namespace when their configured model and draft revisions,
 cache layout, and numerical settings are compatible. Deploy the same weights on
 all peers and identify each generation with the same `--weight-version`. At

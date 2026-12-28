@@ -59,8 +59,9 @@ TEST(SwaSink, SinkIsPublishedWhenTheTrailingWindowIsEmpty) {
     auto coordinator = MakeCoordinator(specs, 1, pool, false, nullptr, /*disk_pool=*/nullptr, nullptr, false, false, 0);
     std::vector<BlockTable> tables(1);
     const std::array demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{6}}};
-    ASSERT_TRUE(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, {}, {}, std::nullopt, std::nullopt, {},
-                                  /*cache_group_id=*/{}));
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands,
+                                                                          {}, {}, std::nullopt, std::nullopt, {},
+                                                                          /*cache_group_id=*/{})));
     coordinator.CacheCompletedBlocks(
         tables, RequestProgress{.completed_pages = CompletedPages{.prefix_hashes = kHashes}, .num_computed_tokens = 6},
         1);
@@ -83,9 +84,9 @@ TEST(SwaSink, DeviceMatchNeedsHeadAndWindow) {
     EXPECT_EQ(probe.device.per_group[0].hits, (std::vector<std::uint8_t>{1, 0, 0, 0, 1, 1}));
     std::vector<BlockTable> tables(1);
     const std::array demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{4}}};
-    auto admitted = coordinator.Admit(std::move(probe), demands, {}, {}, std::nullopt, std::nullopt, {},
-                                      /*cache_group_id=*/{});
-    ASSERT_TRUE(admitted);
+    auto outcome = coordinator.Admit(std::move(probe), demands, {}, {}, std::nullopt, std::nullopt, {},
+                                     /*cache_group_id=*/{});
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(outcome));
     ASSERT_TRUE(tables[0].Blocks()[0]);
     EXPECT_FALSE(tables[0].Blocks()[1]);
     coordinator.Free(tables);
@@ -130,9 +131,9 @@ TEST(SwaSink, MatchedHeadFitsTheExactLandingCapacity) {
                     const std::array demands{GroupDemand{
                         .table = &tables[0],
                         .extent = SparseSuffix{.extent_tokens = 24, .first_block = 4, .head_blocks = head_blocks}}};
-                    auto admitted = coordinator.Admit(std::move(probe), demands, {}, {}, std::nullopt, std::nullopt, {},
-                                                      /*cache_group_id=*/{});
-                    ASSERT_TRUE(admitted);
+                    auto outcome = coordinator.Admit(std::move(probe), demands, {}, {}, std::nullopt, std::nullopt, {},
+                                                     /*cache_group_id=*/{});
+                    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(outcome));
                     for (auto slot = 0; slot < head_blocks; ++slot) EXPECT_TRUE(tables[0].Blocks()[slot]);
                     EXPECT_TRUE(tables[0].Blocks()[4]);
                     EXPECT_TRUE(tables[0].Blocks()[5]);
@@ -162,8 +163,9 @@ TEST(SwaSink, PartialSinkTailCopiesFitTheExactLandingCapacity) {
         const std::array keys{CacheKey{.content_hash = ContentHash{hashes[0]}}, CacheKey{.content_hash = tail.hash}};
         std::vector<BlockTable> published(1);
         const std::array publish_demands{GroupDemand{.table = &published[0], .extent = DenseGrowth{6}}};
-        ASSERT_TRUE(coordinator.Admit(coordinator.Prober().ProbePrefix({}), publish_demands, {}, {}, std::nullopt,
-                                      std::nullopt, {}, /*cache_group_id=*/{}));
+        ASSERT_TRUE(std::holds_alternative<AdmissionResult>(coordinator.Admit(
+            coordinator.Prober().ProbePrefix({}), publish_demands, {}, {}, std::nullopt, std::nullopt, {},
+            /*cache_group_id=*/{})));
         coordinator.CacheCompletedBlocks(
             published,
             RequestProgress{
@@ -190,9 +192,10 @@ TEST(SwaSink, PartialSinkTailCopiesFitTheExactLandingCapacity) {
         std::vector<BlockTable> tables(1);
         const std::array demands{GroupDemand{
             .table = &tables[0], .extent = SparseSuffix{.extent_tokens = 24, .first_block = 4, .head_blocks = 2}}};
-        auto admitted = coordinator.Admit(std::move(probe), demands, {}, {}, std::nullopt, std::nullopt, {},
-                                          /*cache_group_id=*/{});
-        ASSERT_TRUE(admitted);
+        auto outcome = coordinator.Admit(std::move(probe), demands, {}, {}, std::nullopt, std::nullopt, {},
+                                         /*cache_group_id=*/{});
+        const auto* admitted = std::get_if<AdmissionResult>(&outcome);
+        ASSERT_NE(admitted, nullptr);
         EXPECT_EQ(admitted->load_pairs.size(), host_hit ? 2 : 0);
         EXPECT_EQ(admitted->pages_to_copy[0].size(), host_hit ? 0 : 1);
         const auto ids = coordinator.Allocator(0).BlockTablePageIds(tables[0]);
@@ -220,9 +223,10 @@ TEST(SwaSink, HostOnlyMatchLoadsHeadAndWindow) {
     EXPECT_EQ(probe.host.num_common_tokens, 24);
     std::vector<BlockTable> tables(1);
     const std::array demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{4}}};
-    auto admitted = coordinator.Admit(std::move(probe), demands, {}, {}, std::nullopt, std::nullopt, {},
-                                      /*cache_group_id=*/{});
-    ASSERT_TRUE(admitted);
+    auto outcome = coordinator.Admit(std::move(probe), demands, {}, {}, std::nullopt, std::nullopt, {},
+                                     /*cache_group_id=*/{});
+    const auto* admitted = std::get_if<AdmissionResult>(&outcome);
+    ASSERT_NE(admitted, nullptr);
     EXPECT_EQ(admitted->load_pairs.size(), 3);
     ASSERT_TRUE(tables[0].Blocks()[0]);
     EXPECT_FALSE(tables[0].Blocks()[1]);
@@ -265,9 +269,10 @@ TEST(SwaSink, MixedHostHitUsesTheOrdinarySuffixSplit) {
         std::vector<BlockTable> tables(2);
         const std::array demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{4}},
                                  GroupDemand{.table = &tables[1], .extent = DenseGrowth{4}}};
-        auto admitted = coordinator.Admit(std::move(probe), demands, {}, {}, std::nullopt, std::nullopt, {},
-                                          /*cache_group_id=*/{});
-        ASSERT_TRUE(admitted);
+        auto outcome = coordinator.Admit(std::move(probe), demands, {}, {}, std::nullopt, std::nullopt, {},
+                                         /*cache_group_id=*/{});
+        const auto* admitted = std::get_if<AdmissionResult>(&outcome);
+        ASSERT_NE(admitted, nullptr);
         EXPECT_EQ(admitted->load_pairs.size(), sink_on_device ? 4 : 9);
         EXPECT_TRUE(tables[1].Blocks()[0]);
         EXPECT_FALSE(tables[1].Blocks()[1]);
@@ -282,8 +287,9 @@ TEST(SwaSink, ReclaimExportAndRestorePreserveHead) {
         MakeCoordinator(kSpecs, 4, pool, false, nullptr, /*disk_pool=*/nullptr, &snapshot, false, false, 0);
     std::vector<BlockTable> tables(1);
     const std::array demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{24}}};
-    ASSERT_TRUE(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, {}, {}, std::nullopt, std::nullopt, {},
-                                  /*cache_group_id=*/{}));
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands,
+                                                                          {}, {}, std::nullopt, std::nullopt, {},
+                                                                          /*cache_group_id=*/{})));
     coordinator.ReclaimExpired(tables, 24);
     const auto ids = coordinator.Allocator(0).BlockTablePageIds(tables[0]);
     ASSERT_EQ(ids.size(), 6);
@@ -312,7 +318,8 @@ TEST(SwaSink, ReclaimExportAndRestorePreserveHead) {
     coordinator.Free(tables);
     std::vector<BlockTable> restored(1);
     const std::array restore_demands{GroupDemand{.table = &restored[0], .extent = DenseGrowth{0}}};
-    ASSERT_TRUE(coordinator.Restore(image->image, restore_demands, std::nullopt, 1));
+    ASSERT_TRUE(
+        std::holds_alternative<AdmissionResult>(coordinator.Restore(image->image, restore_demands, std::nullopt, 1)));
     const auto restored_ids = coordinator.Allocator(0).BlockTablePageIds(restored[0]);
     ASSERT_EQ(restored_ids.size(), ids.size());
     for (std::size_t i = 0; i < ids.size(); ++i) EXPECT_EQ(restored_ids[i] > 0, ids[i] > 0);
@@ -332,8 +339,9 @@ TEST(SwaSink, DemotedChainStillEvictsItsSinkLast) {
     EXPECT_EQ(coordinator.DemoteEntries(keys), 6);
     std::vector<BlockTable> tables(1);
     const std::array demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{20}}};
-    ASSERT_TRUE(lone.Admit(coordinator.Prober().ProbePrefix({}), demands, {}, {}, std::nullopt, std::nullopt, {},
-                           /*cache_group_id=*/{}));
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(lone.Admit(coordinator.Prober().ProbePrefix({}), demands, {},
+                                                                   {}, std::nullopt, std::nullopt, {},
+                                                                   /*cache_group_id=*/{})));
     EXPECT_TRUE(coordinator.GroupPrefixIndex(0).Contains(pool, keys[0]));
     for (std::size_t i = 1; i < keys.size(); ++i) {
         EXPECT_FALSE(coordinator.GroupPrefixIndex(0).Contains(pool, keys[i]));
@@ -348,8 +356,9 @@ TEST(SwaSink, PublicationRefreshesHeadAndEvictionKeepsBothEnds) {
     LoneRequestAdmission lone{coordinator};
     std::vector<BlockTable> tables(1);
     const std::array demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{24}}};
-    ASSERT_TRUE(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, {}, {}, std::nullopt, std::nullopt, {},
-                                  /*cache_group_id=*/{}));
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands,
+                                                                          {}, {}, std::nullopt, std::nullopt, {},
+                                                                          /*cache_group_id=*/{})));
     // Publish each boundary while the whole request is resident, at one epoch.
     for (std::size_t count = 1; count <= kHashes.size(); ++count) {
         coordinator.CacheCompletedBlocks(
@@ -369,8 +378,9 @@ TEST(SwaSink, PublicationRefreshesHeadAndEvictionKeepsBothEnds) {
     // Evict three pages: the endpoint's sink and newest window outlive middle history.
     std::vector<BlockTable> other(1);
     const std::array other_demands{GroupDemand{.table = &other[0], .extent = DenseGrowth{12}}};
-    ASSERT_TRUE(lone.Admit(coordinator.Prober().ProbePrefix({}), other_demands, {}, {}, std::nullopt, std::nullopt, {},
-                           /*cache_group_id=*/{}));
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(lone.Admit(coordinator.Prober().ProbePrefix({}), other_demands,
+                                                                   {}, {}, std::nullopt, std::nullopt, {},
+                                                                   /*cache_group_id=*/{})));
     EXPECT_TRUE(coordinator.GroupPrefixIndex(0).Contains(pool, CacheKey{.content_hash = ContentHash{kHashes[0]}}));
     EXPECT_TRUE(coordinator.GroupPrefixIndex(0).Contains(pool, CacheKey{.content_hash = ContentHash{kHashes[5]}}));
     EXPECT_FALSE(coordinator.GroupPrefixIndex(0).Contains(pool, CacheKey{.content_hash = ContentHash{kHashes[1]}}));

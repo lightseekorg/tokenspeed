@@ -32,6 +32,7 @@ from tokenspeed_kernel.ops.sampling import (
     DsparkMarkovSampleWorkspace,
     dspark_markov_sample_workspace,
     dspark_markov_softmax,
+    dspark_markov_softmax_inplace,
     dspark_probs_scatter_and_sample,
 )
 from tokenspeed_kernel.ops.sampling.packed_verify import (
@@ -285,7 +286,7 @@ def dspark_sampled_workspace(
     )
 
 
-def sample_dspark_block_sampled(
+def _sample_dspark_block_sampled_impl(
     base_logits: torch.Tensor,
     bonus_token_ids: torch.Tensor,
     markov_head: DSparkVanillaMarkov,
@@ -296,20 +297,23 @@ def sample_dspark_block_sampled(
     workspace: DsparkSampledWorkspace,
     vocab_size: int,
     output: torch.Tensor,
+    *,
+    mutate_logits: bool,
 ) -> torch.Tensor:
-    """Sample a block of DSpark proposals and record normalized draft laws in ``draft_probs``.
+    """Run sampled DSpark Markov proposal generation across a block.
 
     Args:
-        base_logits: ``[rows, block, padded_vocab]`` FP32 or BF16 logits for the full vocabulary.
+        base_logits: ``[rows, block, padded_vocab]`` FP32 or BF16 logits.
         bonus_token_ids: ``[rows]`` anchor tokens preceding step 0.
         markov_head: Replicated bigram table and projection.
-        slots: ``[rows]`` request pool indices reading scalars and Philox seeds.
+        slots: ``[rows]`` request pool indices reading scalars and seeds.
         write_slots: ``[rows]`` destination pool rows in ``draft_probs``.
         start_pos: ``[rows]`` base token positions for Philox proposal keying.
         draft_probs: ``[pool_rows, width, vocab_size]`` verifier proposal table.
-        workspace: Static sampled workspace from :func:`dspark_sampled_workspace`.
+        workspace: Static sampled workspace from ``dspark_sampled_workspace``.
         vocab_size: Real vocabulary width clipped from ``base_logits``.
         output: ``[rows, block]`` int32 destination filled in place.
+        mutate_logits: Dispatch to ``dspark_markov_softmax_inplace`` when True.
 
     Returns:
         ``output``, filled in place.
@@ -323,8 +327,11 @@ def sample_dspark_block_sampled(
     kernel_ws = workspace.kernel_ws
     base_positions = start_pos.to(torch.int64)
     direct = kernel_ws.draw_stats is not None
+    softmax_op = (
+        dspark_markov_softmax_inplace if mutate_logits else dspark_markov_softmax
+    )
     for step in range(block):
-        probs = dspark_markov_softmax(
+        probs = softmax_op(
             base_logits,
             step,
             bonus_token_ids,
@@ -363,3 +370,99 @@ def sample_dspark_block_sampled(
             gather_next_embed=(step + 1 < block),
         )
     return output
+
+
+def sample_dspark_block_sampled(
+    base_logits: torch.Tensor,
+    bonus_token_ids: torch.Tensor,
+    markov_head: DSparkVanillaMarkov,
+    slots: torch.Tensor,
+    write_slots: torch.Tensor,
+    start_pos: torch.Tensor,
+    draft_probs: torch.Tensor,
+    workspace: DsparkSampledWorkspace,
+    vocab_size: int,
+    output: torch.Tensor,
+) -> torch.Tensor:
+    """Sample a block of DSpark proposals into ``draft_probs`` and ``output``.
+
+    Leaves ``base_logits`` unmodified.
+
+    Args:
+        base_logits: ``[rows, block, padded_vocab]`` read-only FP32 or BF16
+            logits for the full vocabulary.
+        bonus_token_ids: ``[rows]`` anchor tokens preceding step 0.
+        markov_head: Replicated bigram table and projection.
+        slots: ``[rows]`` request pool indices reading scalars and seeds.
+        write_slots: ``[rows]`` destination pool rows in ``draft_probs``.
+        start_pos: ``[rows]`` base token positions for Philox proposal keying.
+        draft_probs: ``[pool_rows, width, vocab_size]`` verifier proposal table.
+        workspace: Static sampled workspace from ``dspark_sampled_workspace``.
+        vocab_size: Real vocabulary width clipped from ``base_logits``.
+        output: ``[rows, block]`` int32 destination filled in place.
+
+    Returns:
+        ``output``, filled in place.
+    """
+    return _sample_dspark_block_sampled_impl(
+        base_logits,
+        bonus_token_ids,
+        markov_head,
+        slots,
+        write_slots,
+        start_pos,
+        draft_probs,
+        workspace,
+        vocab_size,
+        output,
+        mutate_logits=False,
+    )
+
+
+def sample_dspark_block_sampled_inplace(
+    base_logits: torch.Tensor,
+    bonus_token_ids: torch.Tensor,
+    markov_head: DSparkVanillaMarkov,
+    slots: torch.Tensor,
+    write_slots: torch.Tensor,
+    start_pos: torch.Tensor,
+    draft_probs: torch.Tensor,
+    workspace: DsparkSampledWorkspace,
+    vocab_size: int,
+    output: torch.Tensor,
+) -> torch.Tensor:
+    """Sample DSpark proposals, accumulating Markov bias in ``base_logits``.
+
+    When direct recording is enabled and step slices in ``base_logits`` are
+    disjoint and aligned, accumulates the bigram bias into ``base_logits`` in
+    place to skip writing intermediate logits through ``workspace.probs``.
+
+    Args:
+        base_logits: ``[rows, block, padded_vocab]`` FP32 or BF16 logits whose
+            step slices may be overwritten in place.
+        bonus_token_ids: ``[rows]`` anchor tokens preceding step 0.
+        markov_head: Replicated bigram table and projection.
+        slots: ``[rows]`` request pool indices reading scalars and seeds.
+        write_slots: ``[rows]`` destination pool rows in ``draft_probs``.
+        start_pos: ``[rows]`` base token positions for Philox proposal keying.
+        draft_probs: ``[pool_rows, width, vocab_size]`` verifier proposal table.
+        workspace: Static sampled workspace from ``dspark_sampled_workspace``.
+        vocab_size: Real vocabulary width clipped from ``base_logits``.
+        output: ``[rows, block]`` int32 destination filled in place.
+
+    Returns:
+        ``output``, filled in place.
+    """
+    return _sample_dspark_block_sampled_impl(
+        base_logits,
+        bonus_token_ids,
+        markov_head,
+        slots,
+        write_slots,
+        start_pos,
+        draft_probs,
+        workspace,
+        vocab_size,
+        output,
+        mutate_logits=True,
+    )

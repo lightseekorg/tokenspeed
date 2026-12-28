@@ -134,6 +134,20 @@ def test_word_max_is_not_prepared_for_a_group_its_kernel_does_not_serve():
     assert not backend.try_word_max(torch.zeros(4, dtype=torch.int64), (0, 1))
 
 
+def test_broadcast_past_one_round_keeps_rccl():
+    """A rank-zero broadcast that the Lamport mailboxes cannot send in one
+    round keeps RCCL, and nothing is allocated for it."""
+    from tokenspeed_kernel.ops.communication.iris import IRIS_BROADCAST_MAX_BYTES
+
+    backend = IrisBackend(Mock())
+    group = tuple(range(8))
+    assert not backend.prepare_broadcast(group, IRIS_BROADCAST_MAX_BYTES + 16)
+    assert not backend.prepare_broadcast((0, 1), 16)
+    assert not backend.broadcast_from_first_rank(
+        torch.zeros(4, dtype=torch.int32), group
+    )
+
+
 def test_iris_ordinary_all_reduce_serves_the_group_window(monkeypatch):
     backend = IrisBackend(Mock(), producer_direct_max_bytes=1024 * 1024)
     group = tuple(range(8))

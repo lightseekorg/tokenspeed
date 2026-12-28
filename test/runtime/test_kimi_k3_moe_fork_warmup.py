@@ -1134,7 +1134,7 @@ def test_row_junction_residual_is_injected_in_the_shared_branch(monkeypatch):
         "up_proj_inject_ar",
     ]
     # More than an eighth of the rows, rounded up, is not this rank's share.
-    with pytest.raises(ValueError, match="an eighth of the token rows"):
+    with pytest.raises(ValueError, match="its share of the token rows"):
         KimiLinearMoE.forward(
             moe, hidden, torch.empty((257, 4)), rows, rows, prefix_is_sharded=True
         )

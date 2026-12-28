@@ -28,7 +28,7 @@ from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
 _LOG2E = tl.constexpr(1.4426950408889634)
-_SOFTMAX_BLOCK = 2048
+_SOFTMAX_BLOCK = 8192
 
 
 @triton.jit(
@@ -65,6 +65,7 @@ def _triton_softmax_pass1(
                     logits_ptr + row * logits_row_stride + cols.to(tl.int64),
                     mask=cols < vocab_size,
                     other=float("nan"),
+                    eviction_policy="evict_first",
                 ).to(tl.float32)
                 maximum = tl.max(tl.where(x == x, x, -float("inf")), axis=0)
                 first = tl.min(tl.where(x == maximum, cols, vocab_size), axis=0)
@@ -86,6 +87,7 @@ def _triton_softmax_pass1(
         logits_ptr + row * logits_row_stride + cols.to(tl.int64),
         mask=mask,
         other=-float("inf"),
+        eviction_policy="evict_first",
     ).to(tl.float32)
     blk_max = tl.max(x, axis=0)
     shift = tl.where(zero_inv_t, 0.0, blk_max)
@@ -147,6 +149,7 @@ def _triton_softmax_pass2(
                     out_ptr + row * out_row_stride + cols.to(tl.int64),
                     (cols == token).to(tl.float32),
                     mask=cols < vocab_size,
+                    eviction_policy="evict_first",
                 )
             if enable_pdl:
                 tl.extra.cuda.gdc_launch_dependents()
@@ -182,6 +185,7 @@ def _triton_softmax_pass2(
         logits_ptr + row * logits_row_stride + cols.to(tl.int64),
         mask=mask,
         other=-float("inf"),
+        eviction_policy="evict_first",
     ).to(tl.float32)
     probs = tl.where(
         has_mass,
@@ -192,7 +196,12 @@ def _triton_softmax_pass2(
         ),
         float("nan"),
     )
-    tl.store(out_ptr + row * out_row_stride + cols.to(tl.int64), probs, mask=mask)
+    tl.store(
+        out_ptr + row * out_row_stride + cols.to(tl.int64),
+        probs,
+        mask=mask,
+        eviction_policy="evict_first",
+    )
     if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
@@ -322,7 +331,7 @@ def triton_large_vocab_softmax(
             write_greedy=verify_top_ks is not None,
             block_size=_SOFTMAX_BLOCK,
             enable_pdl=enable_pdl,
-            num_warps=4,
+            num_warps=8,
             **launch_options,
         )
         _triton_softmax_pass2[(rows, tiles)](
@@ -343,7 +352,7 @@ def triton_large_vocab_softmax(
             pad_tiles=pad_tiles,
             block_size=_SOFTMAX_BLOCK,
             enable_pdl=enable_pdl,
-            num_warps=4,
+            num_warps=8,
             **launch_options,
         )
     return output

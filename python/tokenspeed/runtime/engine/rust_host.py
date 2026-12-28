@@ -113,13 +113,16 @@ from tokenspeed.runtime.engine.logprobs import LogprobServability
 from tokenspeed.runtime.engine.memory_occupation import memory_regions
 from tokenspeed.runtime.engine.profiler import Profiler
 from tokenspeed.runtime.engine.rank_setup import (
+    configured_archive,
     init_distributed,
+    initialize_archive,
     load_model_config,
     maybe_warm_cupti_for_graph_capture,
     rank_process_title,
     request_length_limits,
     resolve_chunked_prefill_size,
     scheduler_config_from_args,
+    uses_draft_position_hash,
 )
 from tokenspeed.runtime.engine.result_buffers import (
     completed_result,
@@ -197,6 +200,7 @@ from tokenspeed.runtime.utils import (
 from tokenspeed.runtime.utils.env import envs
 from tokenspeed.runtime.utils.hf_transformers_utils import (
     get_tokenizer_dir,
+    resolve_architecture,
 )
 from tokenspeed.runtime.utils.host_sync import allow_host_sync
 from tokenspeed.runtime.utils.jit_compile_check import (
@@ -1677,6 +1681,7 @@ def _peer_sharing_settings(
         incarnation=incarnation[0],
         deployment_id=deployment_id,
         weight_version=str(server_args.weight_version),
+        preconnect=server_args.peer_prefix_preconnect,
         answer_timeout_s=server_args.peer_prefix_answer_timeout_ms / 1000,
         quarantine_s=QUARANTINE_S,
         push_timeout_s=PUSH_TIMEOUT_S,
@@ -1816,12 +1821,21 @@ class HostBootstrap:
                         )
 
                 before_memory_profile = prepare_npu_memory
+            # Only this boot owns the archive. A forward reload records fresh graphs.
+            prefill_archive = configured_archive(
+                rank=global_rank if mapping.world_size > 1 else None
+            )
             min_per_gpu_mem = init_distributed(
                 server_args,
                 port_args,
                 gpu_id=gpu_id,
                 global_rank=global_rank,
                 hidden_size=model_config.hidden_size,
+                before_process_group=(
+                    functools.partial(initialize_archive, prefill_archive, server_args)
+                    if prefill_archive is not None
+                    else None
+                ),
                 before_memory_profile=before_memory_profile,
             )
             overlap_schedule_depth = int(
@@ -1850,6 +1864,7 @@ class HostBootstrap:
             )
             device = build_device_side(
                 server_args=server_args,
+                prefill_archive=prefill_archive,
                 model_config=model_config,
                 draft_model_config=draft_model_config,
                 gpu_id=gpu_id,
@@ -1991,6 +2006,17 @@ class HostBootstrap:
                 context_len=model_config.context_len,
                 max_single_request_tokens=self._max_single_request_tokens,
                 decode_input_tokens=decode_input_tokens,
+                use_draft_position_hash=uses_draft_position_hash(
+                    speculative_algorithm=spec_algorithm,
+                    sampling_backend=server_args.sampling_backend,
+                    enable_adaptive_verify=server_args.enable_adaptive_verify,
+                    enable_dsv41_adaptive_dspark=server_args.enable_dsv41_adaptive_dspark,
+                    draft_architecture=(
+                        resolve_architecture(draft_model_config.hf_config)
+                        if draft_model_config is not None
+                        else None
+                    ),
+                ),
                 max_kv_page_num=scheduler_config.max_kv_page_num,
                 prefix_granularity=geometry.prefix_granularity,
             )
