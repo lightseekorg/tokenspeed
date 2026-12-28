@@ -2334,16 +2334,14 @@ A relu indexer scores exactly 0 for every key whose head dot products are all
 non-positive, so a row can hold tens of thousands of equal keys, all in one
 histogram bucket of every radix pass and tied at the cutoff when fewer than
 `topk` keys score above 0. One LDS atomic per key on that bucket, and on the
-output counter of the tied keys, serializes: such rows took 4-5 times as long
-as others (529-883 us against 108-164 us for 1024 rows of 30K-57K keys at 97%
-zeros). Prefill rows therefore keep four copies of each one-workgroup
+output counter of the tied keys, serializes, so such rows fall far behind
+others. Prefill rows therefore keep four copies of each one-workgroup
 histogram bucket in every pass (decode keeps them in pass one only), the
 one-workgroup emit pass of a row with more than 4096 keys at the cutoff
 reserves output places with one atomic per wave and counter
 (`_wave_reservations`, ranks by a wave scan), and the sampled kernel's
 whole-row fallback counts the two zero keys per wave
-(`_count_zero_score_keys`). Those rows now take 174-253 us; other rows are
-unchanged.
+(`_count_zero_score_keys`).
 
 The persistent radix kernel for long homogeneous rows takes its group count
 per row and its row-metadata alignment at run time. Startup warmup
