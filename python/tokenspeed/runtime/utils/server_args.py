@@ -933,6 +933,7 @@ class ServerArgs:
     speculative_rejection_sample_method: Literal["standard", "block", "synthetic"] = (
         "standard"
     )
+    speculative_greedy_drafts: bool = False
     enable_replay_ssm: bool = True
     gdn_verify_backend: str = "triton"
     enable_deferred_gdn_state: bool = False
@@ -2729,6 +2730,17 @@ class ServerArgs:
                     "and recorded, but the accepted length is forced and the "
                     "verify outcome is discarded."
                 )
+        if self.speculative_greedy_drafts and (
+            self.speculative_algorithm != "MTP"
+            or self.speculative_eagle_topk != 1
+            or self.speculative_draft_tree
+            or self.sampling_backend == "ascend_full"
+        ):
+            raise ValueError(
+                "--speculative-greedy-drafts requires an MTP chain "
+                "(--speculative-eagle-topk 1) and does not support the "
+                "ascend_full sampling backend"
+            )
         if self.speculative_algorithm is not None:
             self._validate_speculative_sampling()
 
@@ -6036,8 +6048,9 @@ class ServerArgs:
             type=int,
             default=ServerArgs.deepseek_v4_indexer_prefill_max_logits_mb,
             help=(
-                "Sparse indexer prefill workspace cap (MiB) for the "
-                "softplus_sqrt logits buffer."
+                "Sparse indexer workspace cap (MiB) for one logits tile of a "
+                "prefill or mixed forward: its extend rows, and under KV "
+                "parallelism a mixed forward's decode rows."
             ),
         )
         parser.add_argument(
@@ -6411,6 +6424,14 @@ class ServerArgs:
             "existing token-wise rule. 'block': block verification of a sampled "
             "DSPARK or EAGLE3 chain (--speculative-eagle-topk 1); requires "
             "flashinfer or triton. Synthetic forces acceptance lengths for benchmarking.",
+        )
+        parser.add_argument(
+            "--speculative-greedy-drafts",
+            action="store_true",
+            default=ServerArgs.speculative_greedy_drafts,
+            help="Propose each MTP draft step's most likely token instead of a sample "
+            "from the draft distribution. The target still samples, so the output "
+            "distribution is unchanged; sampled requests usually accept fewer drafts.",
         )
         parser.add_argument(
             "--gdn-verify-backend",

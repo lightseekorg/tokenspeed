@@ -23,8 +23,9 @@
 The first indexer layer of a forward builds the local page table, the row
 geometry and the compact owned pages; later layers of the same forward reuse
 them through the shared decode top-k record. Drafts, other tables, other
-verify widths and other row counts rebuild. The decode top-k scores in one
-tile.
+verify widths, other row counts and other logits budgets rebuild. The decode
+top-k scores in one tile; a mixed round's decode rows tile by the extend
+top-k's logits budget.
 
 A KVP prefill does the same through the shared prefill record, at the owned width the DSA leaf plans from the
 host page table; the owned-width pages are planned once per forward only
@@ -58,6 +59,7 @@ from tokenspeed.runtime.layers.attention.dcp.placement import (  # noqa: E402
     CachePlacement,
 )
 from tokenspeed.runtime.models import glm5  # noqa: E402
+from tokenspeed.runtime.utils.env import global_server_args_dict  # noqa: E402
 
 _TOPK = 16
 _PLACEMENT = CachePlacement(128, 64, (0, 1, 2, 3), 2)
@@ -97,14 +99,20 @@ def recorded(monkeypatch):
     return builds, selects
 
 
+# Decode rows every test layer reserves its top-k selections for, as startup
+# does for the scheduler's batch bound times the decode input tokens.
+_RESERVED_DECODE_ROWS = 288
+
+
 def _layer():
     layer = object.__new__(glm5.GlmDsaSparseAttentionMixin)
+    layer.index_topk = _TOPK
     layer.indexer_logits_dtype = torch.float32
     layer.attn_mqa = SimpleNamespace(layer_id=3)
     layer.indexer = SimpleNamespace(weights_softmax_scale=0.25)
     layer._decode_topk_indices_buffer = None
     layer._decode_topk_lens_buffer = None
-    layer._retired_decode_workspaces = []
+    layer.reserve_decode_topk_workspace(_RESERVED_DECODE_ROWS, torch.device("cpu"))
     return layer
 
 
@@ -144,7 +152,6 @@ def _decode_layer(layer, ctx, page_table, seq_lens, q_len, *, output=None):
         page_table=page_table,
         q_len_per_req=q_len,
         decode_start=0,
-        num_tokens=rows,
         num_decode_tokens=rows,
         topk=_TOPK,
     )
@@ -304,6 +311,7 @@ def test_consecutive_indexer_layers_build_once(recorded):
         "decode_metadata",
         "q_len",
         "rows",
+        "logits_budget",
         "placement",
         "no_placement_record",
         "capture_state",
@@ -338,6 +346,11 @@ def test_other_forward_inputs_rebuild(recorded, change):
                 causal_lens=index.causal_lens[:-1],
             ),
         )
+    elif change == "logits_budget":
+        # A mixed round's decode tiles take a logits budget; a decode round's do not.
+        share.decode = replace(
+            record, dcp_index=replace(record.dcp_index, max_logits_bytes=1 << 20)
+        )
     elif change == "placement":
         ctx.attn_backend.cache_placement = lambda layer: replace(_PLACEMENT, rank=1)
     elif change == "no_placement_record":
@@ -358,6 +371,152 @@ def test_decode_scores_every_row_in_one_tile(recorded):
 
     [(_, max_logits_bytes)] = selects
     assert max_logits_bytes is None
+
+
+# Kimi K3.1's c48 point: 48 requests verifying 6 rows each over a page table
+# as wide as a 1048560-token context plus the speculative pad, 64-token pages.
+_C48_REQUESTS, _C48_Q_LEN, _C48_TABLE_PAGES = 48, 6, 16385
+_LOGITS_BUDGET_MB = 512
+
+
+@pytest.fixture
+def host_decode_planning(monkeypatch):
+    """The real KVP decode planning on the host. Page compaction and the
+    scorer's plan are GPU kernels, so they return zero pages; the candidate
+    selection needs the KVP group, so it returns empty rows."""
+
+    def for_decode(cls, local_page_table, requests, causal_lens, **kw):
+        pages = torch.zeros(
+            (requests.numel(), local_page_table.shape[1]), dtype=torch.int32
+        )
+        return cls(
+            None, pages, pages.clone(), causal_lens.view(-1, 1), kw["query_group_size"]
+        )
+
+    def select(q, weights, index_k_cache, metadata, **kw):
+        rows = q.shape[0]
+        return (
+            torch.zeros((rows, _TOPK), dtype=torch.int32),
+            torch.zeros(rows, dtype=torch.int32),
+        )
+
+    monkeypatch.setattr(DSAIndexCandidatePages, "for_decode", classmethod(for_decode))
+    monkeypatch.setattr(
+        indexer, "plan_dsa_decode_index_candidates", lambda *a, **kw: a[3]
+    )
+    monkeypatch.setattr(glm5, "select_dsa_topk", select)
+    monkeypatch.setattr(glm5, "local_topk_to_global_slots", lambda **kw: None)
+    monkeypatch.setitem(
+        global_server_args_dict,
+        "deepseek_v4_indexer_prefill_max_logits_mb",
+        _LOGITS_BUDGET_MB,
+    )
+
+
+@pytest.mark.parametrize("extend_rows", [0, 40])
+def test_mixed_round_decode_tiles_fit_the_extend_logits_budget(
+    host_decode_planning, extend_rows
+):
+    """A tile's FP32 logits span the whole page table. A decode round scores
+    its rows in one tile, which its graph's pool holds; a mixed round's
+    decode rows score eagerly beside its extend rows, so each of their tiles
+    fits the extend top-k's logits budget, in whole verify windows."""
+    q_len, decode_rows = _C48_Q_LEN, _C48_REQUESTS * _C48_Q_LEN
+    seq_lens = torch.full((_C48_REQUESTS,), 100_000, dtype=torch.int32)
+    page_table = torch.zeros((_C48_REQUESTS, _C48_TABLE_PAGES), dtype=torch.int32)
+    ctx = _ctx(seq_lens, q_len, placement=CachePlacement(128, 64, tuple(range(8)), 0))
+    ctx.num_extends = 1 if extend_rows else 0
+    rows = extend_rows + decode_rows
+    output = glm5.GlmDsaIndexerOutput(
+        query=torch.zeros(rows, 4, 128, dtype=torch.bfloat16),
+        key=torch.empty(0),
+        weights=torch.zeros(rows, 4),
+    )
+    record = _layer()._compute_decode_topk_indices_portable(
+        indexer_output=output,
+        ctx=ctx,
+        seq_lens=seq_lens,
+        page_table=page_table,
+        q_len_per_req=q_len,
+        decode_start=extend_rows,
+        num_decode_tokens=decode_rows,
+        topk=_TOPK,
+    )
+
+    index = record.dcp_index
+    tile_rows = index.tile_rows
+    assert len(index.candidate_plans) == -(-decode_rows // tile_rows)
+    if not extend_rows:
+        assert tile_rows == decode_rows
+        return
+    page_size = ctx.token_to_kv_pool.index_k_page_size
+    tile_logits_bytes = tile_rows * _C48_TABLE_PAGES * page_size * 4
+    assert tile_logits_bytes <= _LOGITS_BUDGET_MB << 20
+    assert tile_rows % q_len == 0
+
+
+def _mixed_round(layer, extend_rows, requests, q_len):
+    """One mixed round's decode top-k: ``extend_rows`` extend rows, then
+    ``requests`` decode requests of ``q_len`` rows."""
+    seq_lens = torch.full((requests,), 1000, dtype=torch.int32)
+    page_table = torch.zeros((requests, 20), dtype=torch.int32)
+    ctx = _ctx(seq_lens, q_len)
+    ctx.num_extends = 1 if extend_rows else 0
+    rows = extend_rows + requests * q_len
+    output = glm5.GlmDsaIndexerOutput(
+        query=torch.zeros(rows, 4, 128, dtype=torch.bfloat16),
+        key=torch.empty(0),
+        weights=torch.zeros(rows, 4),
+    )
+    return layer._compute_decode_topk_indices_portable(
+        indexer_output=output,
+        ctx=ctx,
+        seq_lens=seq_lens,
+        page_table=page_table,
+        q_len_per_req=q_len,
+        decode_start=extend_rows,
+        num_decode_tokens=requests * q_len,
+        topk=_TOPK,
+    )
+
+
+def test_every_round_selects_into_the_reserved_decode_rows(host_decode_planning):
+    """The decode top-k's selections cover a round's decode rows only, in the
+    rows reserved at startup: a mixed round's chunk of extend rows takes
+    none, so no round allocates or grows them, and forward rows address them
+    past the extend rows."""
+    layer = _layer()
+    reserved = layer._decode_topk_indices_buffer
+    q_len = 6
+    for extend_rows, requests in ((0, 48), (8192, 2), (40, 47), (8192, 47)):
+        record = _mixed_round(layer, extend_rows, requests, q_len)
+        rows = requests * q_len
+        assert record.row_start == extend_rows
+        assert record.topk_indices.shape == (rows, _TOPK)
+        assert record.topk_indices.data_ptr() == reserved.data_ptr()
+        assert layer._decode_topk_indices_buffer is reserved
+        indices, lens = glm5.GlmDsaSparseAttentionMixin._slice_decode_topk(
+            record, extend_rows + q_len, extend_rows + rows
+        )
+        assert indices.data_ptr() == reserved[q_len].data_ptr()
+        assert lens.shape == (rows - q_len,)
+        if extend_rows:
+            with pytest.raises(RuntimeError, match="outside the decode top-k"):
+                glm5.GlmDsaSparseAttentionMixin._slice_decode_topk(
+                    record, extend_rows - 1, extend_rows + rows
+                )
+    # More decode rows than the scheduler admits is a broken contract.
+    with pytest.raises(RuntimeError, match="exceeds the 288 rows reserved"):
+        _mixed_round(layer, 64, 49, q_len)
+
+
+def test_a_layer_without_an_indexer_reserves_nothing():
+    layer = _layer()
+    layer.indexer = None
+    layer._decode_topk_indices_buffer = None
+    layer._decode_topk_lens_buffer = None
+    assert layer.reserve_decode_topk_workspace(64, torch.device("cpu")) == 0
+    assert layer._decode_topk_indices_buffer is None
 
 
 def _replicated_decode_plan(monkeypatch, ctx, score, *, invariant, fmt):
@@ -482,6 +641,7 @@ def test_an_owned_decode_topk_refuses_readers_of_another_placement():
     record = glm5.GlmDsaDecodeTopK(
         topk_indices=torch.arange(8, dtype=torch.int32).view(4, 2),
         topk_lens=torch.arange(4, dtype=torch.int32),
+        row_start=0,
         owned_placement=_PLACEMENT,
     )
     for other in (None, replace(_PLACEMENT, rank=1)):

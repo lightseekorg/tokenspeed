@@ -3,6 +3,19 @@
 Use the CPU benchmarks in `benchmarks/cpp/` for changes to indexing, load
 planning, read scheduling, buffer management, transfer routing and control frames.
 
+## Pull requests
+
+Pull requests touching `tokenspeed-futuretensor/` run lint, Catch2 with ASan + UBSan
+and TSan in separate jobs, and a CPU comparison of the PR base and head.
+The benchmark summary reports a simulated four-rank read plan and the median
+of ten Google Benchmark samples per revision. Positive time deltas mean slower
+execution. Timings on shared runners are informational. A failed benchmark or
+incomplete sample set fails the job.
+
+To reproduce the summary, pass the two Release build directories to
+`python3 benchmarks/compare.py build-base build-head`. Build both
+`futuretensor_benchmarks` and `futuretensor_read_plan_simulation` in each.
+
 ## Compare two revisions
 
 Use the same benchmark sources, compiler and Release flags in both worktrees.
@@ -52,3 +65,41 @@ Investigate reproducible slowdowns before merging.
 - `ControlPortPut` measures one put request and reply through two in-memory
   channels on one thread. A promise stands in for transfer completion. The
   measurement excludes TCP, GPU work, reactor polling and thread contention.
+
+## Extract checkpoint layouts
+
+From `tokenspeed-futuretensor/`, set `HF_ID` to a public Hugging Face model ID
+and run the following with Python 3.11 or later. No GPU or model code is required.
+
+```sh
+python3 benchmarks/checkpoint_shapes.py "$HF_ID" --output layout.json
+```
+
+We generated checkpoint layouts with the following `HF_ID` values.
+
+- `deepseek-ai/DeepSeek-V4.1-Flash-1214`
+- `nvidia/DeepSeek-V4.1-Flash-NVFP4`
+- `MiniMaxAI/MiniMax-M3.1-Flash`
+- `thinkingmachines/Inkling-NVFP4`
+- `moonshotai/Kimi-K2.7-Code`
+- `nvidia/Kimi-K3.1-Pro-NVFP4`
+
+The script resolves `--revision` (default `main`) to a commit and records it in
+the JSON. It reads the shard index and requests only the safetensors headers.
+Pass `--ranks 4 8` to record benchmark world sizes instead of the default
+single rank. Repeat `--attention-tp WORLD TP` for each attention group size.
+
+A file's `loads` lists the benchmark passes that receive the shard before
+tensor filtering. For DeepSeek V4.1 and Inkling both passes receive every
+main shard, even if the drafter selects no tensors from it. This field
+does not predict which shards the runtime opens after index pruning.
+
+Each file lists runs in storage order as `[bytes, dtype, count, roles]`.
+Adjacent repeated blocks use `{"repeat": N, "runs": [...]}`. Standard model
+shards are target inputs (`t`). Bundled DSpark shards, including the root
+`mtp.safetensors` of Inkling 2, use `d` for drafter inputs. DeepSeek V4.1 and Inkling
+also mark shared MTP inputs with `td`.
+DeepSeek Engram tables use `r` and append the byte width of a row.
+
+This describes tensor layout. To use the C++ read-plan simulator, expand
+the runs and assign target ranks to each tensor or row partition first.

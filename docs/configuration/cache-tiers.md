@@ -723,7 +723,15 @@ Peer sharing is refused with
 `--kvstore-storage-backend`, `--pipeline-parallel-size > 1`,
 `--query-context-parallel-size > 1`. KV-page sharding
 requires the [sharded peer protocol](../rfcs/0004-peer-prefix-sharing.md).
-RDMA devices come from `--disaggregation-ib-device`. Replicas read
+RDMA devices come from `--disaggregation-ib-device`.
+
+Each RDMA device registers the whole Host L2 pool and Device cache. If a large
+pool stops startup with
+`peer prefix sharing: registering N bytes at ADDRESS failed (-202)`, back it with
+2 MiB pages as described in
+[RDMA registration of the Host pool fails](../operations/host-memory-troubleshooting.md#rdma-registration-of-the-host-pool-fails).
+
+Replicas read
 each other within one namespace when their configured model and draft revisions,
 cache layout, and numerical settings are compatible. Deploy the same weights on
 all peers and identify each generation with the same `--weight-version`. At

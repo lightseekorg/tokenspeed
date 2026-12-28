@@ -2738,12 +2738,23 @@ class DeepseekV41Attention(nn.Module):
         with self.stream_fork.scope(enable=overlap, overlap=True) as fork:
             with fork.branch():
                 weights = None
-                if indexer is not None:
-                    weights, _ = indexer.weights_proj(
-                        hidden, block_scale=None, output_dtype=None
+                if (
+                    self.joint_compressor_weight is not None
+                    and indexer is not None
+                    and write_kv
+                    and hidden.shape[0] > 0
+                ):
+                    compressor_projection, weights = self._project_joint_compressor(
+                        hidden
                     )
-                if write_kv:
-                    self.write_prefill_kv(hidden, ctx)
+                    self.write_prefill_kv(hidden, ctx, projected=compressor_projection)
+                else:
+                    if indexer is not None:
+                        weights, _ = indexer.weights_proj(
+                            hidden, block_scale=None, output_dtype=None
+                        )
+                    if write_kv:
+                        self.write_prefill_kv(hidden, ctx)
             q, index_q, swa = self._prefill_queries(
                 self._project_qkv(hidden, hidden_fp8), indexer
             )
@@ -3033,14 +3044,24 @@ class DeepseekV41Attention(nn.Module):
             )
         return out
 
-    def write_prefill_kv(self, hidden, ctx):
+    def write_prefill_kv(self, hidden, ctx, *, projected: torch.Tensor | None = None):
         """Publish live global and index K for the CED source.
 
         Uses the encoder stage's write slots, or the source-KV break when no
         fused stage exists (attention TP).
+
+        Args:
+            hidden: Normalized attention input ``[T, hidden_size]``.
+            ctx: Current forward context.
+            projected: Optional precomputed ratio-2 compressor projection
+                ``[T, 1024]`` from ``_project_joint_compressor``.
         """
         stage = ctx.attn_backend.prefill_stage
         if stage is None:
+            if projected is not None:
+                raise ValueError(
+                    "V4.1 write_prefill_kv projected requires a prefill stage"
+                )
             self._write_source_kv(hidden, ctx)
             return
         self._write_global_kv(
@@ -3052,6 +3073,7 @@ class DeepseekV41Attention(nn.Module):
             key_rows=None,
             precomputed_latent=None,
             stage=stage,
+            projected=projected,
         )
 
     @break_point
@@ -5814,6 +5836,9 @@ class DeepseekV41Model(nn.Module):
                 if done is not None:
                     torch.cuda.current_stream().wait_event(done)
         backend.end_indexer_forward()
+        if ctx.target_capture_sink is not None and output[1] is not None:
+            for capture_idx, tap in enumerate(output[1]):
+                ctx.target_capture_sink.on_target_capture(capture_idx, tap)
         return output
 
     def _index_geometry_branch(self, build) -> torch.cuda.Event | None:
@@ -5898,6 +5923,12 @@ class DeepseekV41Model(nn.Module):
         layer writes the Engram itself and hands the layer its boundary.
         """
         if layer.engram is not None and not isinstance(pending_post, V41HCJoined):
+            # A finished unreduced V41HCPost just allocated a fresh HC buffer
+            # that nothing aliases, so Engram can update it in place.
+            owned_hidden = (
+                isinstance(pending_post, V41HCPost)
+                and pending_post.reduce_group is None
+            )
             if pending_post is not None:
                 hidden = pending_post.finish(hidden)
                 pending_post = None
@@ -5911,6 +5942,7 @@ class DeepseekV41Model(nn.Module):
                     else None
                 ),
                 prefetched=engram_rows,
+                **({"out": hidden} if owned_hidden else {}),
             )
             if initial_stream is not None:
                 initial_stream = hidden[:, 0, :]
