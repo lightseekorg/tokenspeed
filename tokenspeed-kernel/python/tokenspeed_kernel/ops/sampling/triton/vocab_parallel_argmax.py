@@ -39,6 +39,21 @@ from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 _LOW_WORD = 0xFFFFFFFF
+# Logits dtypes the portable keys take: every dtype ``argmax`` takes on the
+# GPU (through a kernel or its ``torch.argmax`` fallback) and the packing
+# loads as FP32. Other solutions take FP16, BF16 and FP32 only; the logits
+# processor sends logits of any other dtype here too.
+_KEY_LOGITS_DTYPES = (
+    torch.float16,
+    torch.bfloat16,
+    torch.float32,
+    torch.float64,
+    torch.uint8,
+    torch.int8,
+    torch.int16,
+    torch.int32,
+    torch.int64,
+)
 
 
 @triton.jit
@@ -187,7 +202,7 @@ def vocab_parallel_argmax_keys(
     priority=Priority.PORTABLE,
     signatures=frozenset(
         format_signature(logits=dense_tensor_format(dtype))
-        for dtype in (torch.float16, torch.bfloat16, torch.float32)
+        for dtype in _KEY_LOGITS_DTYPES
     ),
 )
 def triton_vocab_parallel_argmax_keys(

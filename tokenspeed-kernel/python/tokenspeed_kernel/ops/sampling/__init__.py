@@ -275,8 +275,9 @@ def vocab_parallel_argmax_keys(
     """Pack each row's argmax over a vocabulary shard into an all-reduce-MAX-able key.
 
     The int64 MAX of every shard's keys orders like ``(value, -global
-    index)``: the largest value, ties toward the lowest index. Rows that are
-    NaN on the shard key below every value.
+    index)``: the largest value, ties toward the lowest index. NaN follows
+    the shard's :func:`argmax`: where it skips NaN, a row without a non-NaN
+    value keys below every value.
 
     Args:
         logits: This rank's ``[M, V_shard]`` logits shard; rows may be strided,

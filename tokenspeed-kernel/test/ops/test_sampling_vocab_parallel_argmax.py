@@ -148,6 +148,31 @@ def test_selected_keys_match_the_argmax_and_packing(dtype, rows, shard_width) ->
     assert torch.equal(actual, expected)
 
 
+@pytest.mark.parametrize(
+    "dtype", [torch.float64, torch.int32, torch.uint8], ids=["fp64", "int32", "uint8"]
+)
+def test_selected_keys_take_every_dtype_the_argmax_takes(dtype) -> None:
+    """Logits in a dtype no kernel takes key through the argmax's
+    ``torch.argmax`` fallback and the packing, so the sharded argmax still
+    matches the argmax of the gathered row."""
+    from tokenspeed_kernel.ops.sampling import (
+        vocab_parallel_argmax_keys as selected_keys,
+    )
+
+    torch.manual_seed(0)
+    shard_width = 4096
+    logits = (100 * torch.randn(8, 2 * shard_width, device="cuda")).clamp(0, 255)
+    logits = logits.to(dtype)
+    keys = []
+    for shard in range(2):
+        out = torch.empty(logits.shape[0], dtype=torch.int64, device="cuda")
+        columns = logits[:, shard * shard_width : (shard + 1) * shard_width]
+        keys.append(selected_keys(columns, vocab_offset=shard * shard_width, out=out))
+    reduced = torch.stack(keys).amax(dim=0)
+    actual = argmax_key_index(reduced, out=torch.empty_like(reduced))
+    torch.testing.assert_close(actual, logits.argmax(dim=-1), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("entry", ["family_op", "portable"])
 def test_strided_or_foreign_key_buffers_are_rejected(entry) -> None:
     """Every solution writes the keys at unit stride, so a strided ``out``
