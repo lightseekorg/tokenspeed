@@ -261,6 +261,11 @@ class CachePoolBinding:
                 stopped, frontier, allow_defer=allow_defer
             )
 
+    def set_verify_query_width(self, rows_per_request: int | None) -> None:
+        """Rows per request this round's verify forwards (None: full window)."""
+        for backend in self.child_backends():
+            backend.set_verify_query_width(rows_per_request)
+
     def materialize_recurrent_state(self, slots: torch.Tensor | None) -> None:
         """Replay unique device slots, or all rows when slots is None."""
         for backend in self.child_backends():

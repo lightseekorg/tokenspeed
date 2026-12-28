@@ -100,6 +100,7 @@ def _mamba_config_pair(
     device="cpu",
     replay_ssm=False,
     draft_tree=False,
+    packed_tree_verify=None,
 ):
     """(AttnConfig, softmax spec) for MambaAttnBackend: model-wide facts live on
     the config, softmax geometry on the softmax spec, and the GDN geometry plus
@@ -128,6 +129,9 @@ def _mamba_config_pair(
         draft_tree=draft_tree,
         num_householder=1,
         decay_lower_bound=None,
+        packed_tree_verify=(
+            draft_tree if packed_tree_verify is None else packed_tree_verify
+        ),
     )
     config = AttnConfig(
         device=device,

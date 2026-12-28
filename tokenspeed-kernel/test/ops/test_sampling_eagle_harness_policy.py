@@ -42,7 +42,7 @@ _MAX_COLS = 64
 # The scores one ranking scans (128 threads x 16 items).
 _SCAN_TILE = 2048
 # Indices of the policy state scalars a ranking uses; all others zero make a first unsampled round.
-_RANKED_COUNT, _BATCH_SIZE, _VERIFY_COUNT, _FLAT, _NUM_STATE = 6, 7, 17, 18, 21
+_RANKED_COUNT, _BATCH_SIZE, _VERIFY_COUNT, _FLAT, _NUM_STATE = 6, 7, 17, 18, 22
 _VERIFY_NUM = 19
 
 

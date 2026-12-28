@@ -35,6 +35,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
     max_batch_size,
     measured_batch_sizes,
 )
+from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import target_key
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.configs.model_config import ModelConfig
@@ -50,6 +51,7 @@ __all__ = [
     "decode_graph_floors",
     "first_rank_value",
     "load_run_config",
+    "uses_sampled_trees",
     "validate_server_args",
 ]
 
@@ -167,7 +169,7 @@ def check_cost_tp_size(data_path: str, tp_size: int) -> None:
 class EagleHarnessConfig:
     """``--speculative-exec-mode``, ``--speculative-data-path``,
     ``--speculative-compute-intensity`` and ``--speculative-chain-width-table``;
-    ``sampled_trees`` is active outside cost measurement."""
+    ``sampled_trees``: :func:`uses_sampled_trees`."""
 
     exec_mode: int
     data_path: str
@@ -185,6 +187,10 @@ class EagleHarnessConfig:
     max_requests: int
     # (padded batch, floor) per decode graph: it serves floor + 1 to padded batch live requests.
     decode_graph_floors: tuple[tuple[int, int], ...]
+    # The target's (model_type, hidden size, layers), keying its default verify caps.
+    target: tuple
+    # --dp-sampling: the target's decode logits come in the DP sampling layout.
+    dp_sampling: bool
 
     @classmethod
     def from_server_args(
@@ -198,12 +204,14 @@ class EagleHarnessConfig:
             data_path=server_args.speculative_data_path,
             compute_intensity=server_args.speculative_compute_intensity,
             is_moe_target=_routes_experts(model_config.hf_text_config),
-            sampled_trees=server_args.speculative_exec_mode != 2,
+            sampled_trees=uses_sampled_trees(server_args),
             seed=server_args.seed,
             eos_token_id=min(eos_token_ids) if eos_token_ids else None,
             chain_width_table=chain_width_table(server_args),
             max_requests=server_args.max_num_seqs,
             decode_graph_floors=decode_graph_floors(server_args),
+            target=target_key(model_config.hf_text_config),
+            dp_sampling=server_args.dp_sampling,
         )
 
 
@@ -270,6 +278,13 @@ _T = TypeVar("_T")
 # The sampling backends that verify a sampled draft tree by tree rejection
 # sampling (TreeRejectionSampler) against their own target p'.
 TREE_REJECTION_SAMPLING_BACKENDS = ("flashinfer", "triton")
+
+
+def uses_sampled_trees(server_args: ServerArgs) -> bool:
+    return (
+        server_args.speculative_exec_mode != 2
+        or server_args.sampling_backend in TREE_REJECTION_SAMPLING_BACKENDS
+    )
 
 
 def first_rank_value(load: Callable[[], _T], group: dist.ProcessGroup | None) -> _T:
@@ -398,14 +413,14 @@ def validate_server_args(server_args: ServerArgs) -> None:
             f"requests per rank{' in exec mode 2' if mode == 2 else ''}; got "
             f"--max-num-seqs {server_args.max_num_seqs}"
         )
-    if mode != 2 and not chain:
+    if uses_sampled_trees(server_args) and not chain:
         # Imported here: the kernel package needs a device at import; ServerArgs does not.
         from tokenspeed_kernel.ops.sampling.eagle_harness import (
             eagle_harness_sampled_max_rows,
         )
 
-        # Serving rounds sample: each depth draws children for requests * topk
-        # rows (a chain's 512 requests always fit).
+        # Sampled rounds: each depth draws children for requests * topk rows
+        # (a chain's 512 requests always fit).
         sampled_rows = eagle_harness_sampled_max_rows()
         if server_args.max_num_seqs * topk > sampled_rows:
             raise ValueError(
@@ -413,6 +428,11 @@ def validate_server_args(server_args: ServerArgs) -> None:
                 "depth (the draft noise key's row bits): --max-num-seqs * "
                 f"--speculative-eagle-topk must be <= {sampled_rows}, got "
                 f"{server_args.max_num_seqs} * {topk}"
+                + (
+                    " (exec mode 2 measures more under --sampling-backend greedy)"
+                    if mode == 2
+                    else ""
+                )
             )
     if chain and mode != 2:
         _validate_chain_rule_domain(server_args)

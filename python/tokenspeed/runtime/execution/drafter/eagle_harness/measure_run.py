@@ -31,9 +31,11 @@ serves that many identical greedy requests on an exec-mode-2 engine (whose
 rounds record the draft and verify stage samples, see :mod:`measurement`),
 then times one attention layer of the target's verify and of the draft's
 lanes over the context range with the kernels serving runs
-(:func:`attention_samples`), and processes everything into
-``cost/bs_<n>/model_{slm,llm}`` (:mod:`cost`). A batch whose averages do not
-converge is measured again (three retries).
+(:func:`attention_samples`, at the rows the engine's verifies forwarded per its
+full-window record), and processes everything into
+``cost/bs_<n>/model_{slm,llm}`` (:mod:`cost`), keeping the record there for
+``offline_w``. A batch whose averages do not converge is measured again (three
+retries).
 
 Serving reads the run directory as its ``--speculative-data-path``, with the
 same draft shape, TP size, attention backends, KV-cache dtype and state dtype.
@@ -57,8 +59,12 @@ from tokenspeed_kernel.ops.attention.tree import (
     tree_decode_query_dtype,
     tree_window_attention,
 )
+from tokenspeed_kernel.ops.sampling.eagle_harness import (
+    eagle_harness_sampled_max_rows,
+)
 
 from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
+    TREE_REJECTION_SAMPLING_BACKENDS,
     check_chain_measure_shape,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
@@ -74,6 +80,11 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
 from tokenspeed.runtime.execution.drafter.eagle_harness.measurement import (
     draft_widths,
     verify_widths,
+)
+from tokenspeed.runtime.execution.drafter.eagle_harness.verify_graphs import (
+    read_full_window,
+    verify_graph_width,
+    write_full_window,
 )
 from tokenspeed.runtime.layers.attention.backends.paged.trtllm import (
     canonicalize_stride,
@@ -122,8 +133,8 @@ def attention_samples(
     kernel serves the cache (``mha`` on gfx950), serving and this timing run
     it instead: one pass over the prefix and the window.
 
-    Serving forwards all ``rows`` whatever the round's width, so one timing
-    per context stands for every swept width.
+    Each sample stands for every width in ``widths``: the caller times each
+    verify graph's rows once (``verify_graph_width``).
 
     Returns:
         A sample per (context, width): microseconds over ``repeat`` layers.
@@ -363,9 +374,21 @@ def measure_batch(args, engine, input_ids, batch_size, target_cfg, draft_cfg) ->
     repeat = 8 if args.fast else 16
     if args.context_stop >= 16384:
         repeat = max(repeat // 2, 1)
+    # The engine's full-window record, kept with the cost for offline_w.
+    full_window = read_full_window(test)
+    if full_window is None:
+        raise RuntimeError(f"{test}: the engine wrote no full-window record")
+    write_full_window(cost, full_window)
+    # Each verify graph's rows per request, timed once for the widths it serves.
+    verify_rows: dict[int, list[int]] = {}
+    for w in verifies:
+        rows = verify_graph_width(
+            batch_size, w, args.num_draft_tokens, full_only=full_window
+        )
+        verify_rows.setdefault(rows, []).append(w)
     for kind, widths, rows, window, shape, sliding in (
-        ("llm", verifies, args.num_draft_tokens, args.num_draft_tokens,
-         (heads, kv_heads, head_dim), 0),
+        *(("llm", widths, rows, args.num_draft_tokens, (heads, kv_heads, head_dim), 0)
+          for rows, widths in sorted(verify_rows.items())),
         ("slm", drafts, args.topk, (args.num_steps - 1) * args.topk,
          (d_heads, d_kv_heads, d_head_dim), d_window),
     ):  # fmt: skip
@@ -450,9 +473,26 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--gpu-memory-utilization",
         type=float,
-        default=0.85,
+        default=0.80,
         help="the engine's share of each GPU; the rest leaves room for the "
-        "attention microbenchmark on rank 0's GPU",
+        "attention microbenchmark on rank 0's GPU (a tree rejection "
+        "sampling engine holds more than a greedy one)",
+    )
+    parser.add_argument(
+        "--max-cudagraph-capture-size",
+        type=int,
+        default=None,
+        help="largest batch run in a CUDA graph, as serving runs it (the "
+        "server default otherwise; larger batches measure eager rounds)",
+    )
+    parser.add_argument(
+        "--sampling-backend",
+        default="triton",
+        choices=["triton", "flashinfer", "greedy"],
+        help="the engine's sampling backend, as serving runs it: under triton "
+        "or flashinfer the measured (greedy) requests' rounds verify by tree "
+        "rejection sampling, as serving's greedy requests' do; greedy times "
+        "argmax verifies",
     )
     parser.add_argument("--context-step", type=int, default=64)
     parser.add_argument("--context-stop", type=int, default=8192)
@@ -472,6 +512,18 @@ def main(argv: list[str] | None = None) -> None:
             check_chain_measure_shape(args.num_steps, args.num_draft_tokens)
         except ValueError as e:
             raise SystemExit(str(e)) from None
+    sampled_rows = eagle_harness_sampled_max_rows()
+    if (
+        args.sampling_backend in TREE_REJECTION_SAMPLING_BACKENDS
+        and args.max_bs * args.topk > sampled_rows
+    ):
+        # The engine refuses it too, but only once the driver has loaded.
+        raise SystemExit(
+            f"--max-bs * --topk must be <= {sampled_rows} under --sampling-backend "
+            f"{args.sampling_backend} (the rows a sampled round draws per depth), "
+            f"got {args.max_bs} * {args.topk}: lower --max-bs or measure argmax "
+            "rounds with --sampling-backend greedy"
+        )
 
     from tokenspeed.runtime.configs.model_config import get_hf_text_config
     from tokenspeed.runtime.entrypoints.wire_driver import WireDriver
@@ -488,13 +540,19 @@ def main(argv: list[str] | None = None) -> None:
     max_model_len = max(
         4096, len(input_ids) + _MAX_NEW_TOKENS + 2 * args.num_draft_tokens
     )
+    capture_size = []
+    if args.max_cudagraph_capture_size is not None:
+        capture_size = [
+            "--max-cudagraph-capture-size",
+            str(args.max_cudagraph_capture_size),
+        ]
     engine = WireDriver(
         [
             "--model", args.model, "--attn-tp-size", str(args.tp_size),
             "--dtype", "bfloat16", "--max-model-len", str(max_model_len),
             "--max-num-seqs", str(args.max_bs), "--attention-backend", args.attention_backend,
             "--kv-cache-dtype", args.kv_cache_dtype,
-            "--sampling-backend", "greedy", "--disable-kvstore",
+            "--sampling-backend", args.sampling_backend, "--disable-kvstore",
             "--speculative-algorithm", "EAGLE4",
             "--speculative-draft-model-path", args.draft_model,
             "--speculative-eagle-topk", str(args.topk),
@@ -504,6 +562,7 @@ def main(argv: list[str] | None = None) -> None:
             "--speculative-compute-intensity", args.compute_intensity,
             "--log-level", "warning", "--mamba-ssm-dtype", args.mamba_ssm_dtype,
             "--gpu-memory-utilization", str(args.gpu_memory_utilization),
+            *capture_size,
         ],
         num_engines=1,
         routing="round_robin",

@@ -32,12 +32,58 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import ClassVar
 
+import torch
+
 from tokenspeed.runtime.configs.model_config import ModelConfig
+from tokenspeed.runtime.execution.drafter.eagle_harness.verify_graphs import (
+    BATCH_MIN_VERIFY_WIDTH,
+)
 from tokenspeed.runtime.layers.attention.configs.base import AttnComponentSpec
 from tokenspeed.runtime.utils.server_args import (
     FLASHINFER_GDN_VERIFY_BACKENDS,
     ServerArgs,
 )
+
+
+def packed_tree_verify(server_args: ServerArgs) -> bool:
+    """Whether a batch's tree verify may run packed at narrower widths (graph and
+    eager alike): EAGLE-Harness trees other than ``chain_intensity``, without
+    attention DP. The executor resolves the other full-window cases later
+    (vocabulary-sharded or DP-sampled decode logits): those still reserve the
+    packed widths' node states."""
+    return (
+        server_args.eagle_harness
+        and server_args.speculative_compute_intensity != "chain_intensity"
+        and not server_args.mapping.has_attn_dp
+    )
+
+
+def tree_node_state_nodes(
+    num_nodes: int,
+    packed_verify: bool,
+    *,
+    state_dtype: torch.dtype,
+    q_dtype: torch.dtype,
+) -> int:
+    """Node states per request: the widest verify width that runs step by step,
+    else 0; the packed width counts only with ``packed_verify`` and where rounds
+    do not chain on the device."""
+    from tokenspeed_kernel.ops.attention.gdn import gdn_tree_verify_needs_node_states
+    from tokenspeed_kernel.ops.sampling.eagle_harness import (
+        eagle_harness_device_chain_available,
+    )
+
+    dtypes = dict(state_dtype=state_dtype, q_dtype=q_dtype)
+    if gdn_tree_verify_needs_node_states(num_nodes, **dtypes):
+        return num_nodes
+    if (
+        packed_verify
+        and num_nodes > BATCH_MIN_VERIFY_WIDTH
+        and gdn_tree_verify_needs_node_states(BATCH_MIN_VERIFY_WIDTH, **dtypes)
+        and not eagle_harness_device_chain_available()
+    ):
+        return BATCH_MIN_VERIFY_WIDTH
+    return 0
 
 
 @dataclass(kw_only=True)
@@ -76,6 +122,8 @@ class LinearAttnConfig(AttnComponentSpec):
     replay_ssm: bool = False
     # Draft-tree verify windows (topk > 1); a ReplaySSM tree keeps node states in one shared workspace.
     draft_tree: bool = False
+    # ``packed_tree_verify``, resolved only where a node-state workspace exists.
+    packed_tree_verify: bool = False
     # Explicit records per history slot and layer, including the verify window.
     # None lets the backend use its default replay behavior.
     history_capacity: int | None = None

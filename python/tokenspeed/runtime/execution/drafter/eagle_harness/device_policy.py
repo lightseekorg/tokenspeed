@@ -40,8 +40,8 @@ verify every drafted node.
 
 A round, on one stream (every launch graph-capturable, sizes on the device):
 
-0. On the host, eagerly: ``next_round`` (the round count, and exec mode 1's
-   benchmark batch size).
+0. On the host, eagerly: ``next_round`` (the round count, its verify cap,
+   and exec mode 1's benchmark batch size).
 1. ``begin_round``: depth 0's decision, depth 1's slots (a width table
    round: every depth's slots and go flags and the round's counts, which its
    decisions leave as they are; its slots queue no work deltas).
@@ -97,11 +97,17 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
     IntervalCost,
     max_batch_size,
 )
+from tokenspeed.runtime.execution.drafter.eagle_harness.verify_caps import (
+    WTable,
+    w_table_caps,
+)
 
 __all__ = ["DevicePolicy", "write_round_slots"]
 
 
-# Scalars of the int32 state tensor (``State`` in eagle_harness_policy.cu).
+# Scalars of the int32 state tensor (``State`` in eagle_harness_policy.cu, up to
+# ``_TABLE_WIDTH``). ``_VERIFY_CAP`` is Triton-only, unknown to the .cu enum: a
+# scalar added there must take a placeholder ``kVerifyCap`` first.
 (
     _TINY,
     _TIER,
@@ -124,8 +130,9 @@ __all__ = ["DevicePolicy", "write_round_slots"]
     _FLAT,
     _VERIFY_NUM,
     _TABLE_WIDTH,
+    _VERIFY_CAP,
     _NUM_STATE,
-) = range(22)
+) = range(23)
 # Rows of the slot tensor (``SlotRow``).
 _WIDTH_ROW, _CUMU_START_ROW, _WORK_SIZE_ROW, _GO_ROW, _NUM_SLOT_ROWS = range(5)
 # Columns of the batch table (``BatchCol``).
@@ -655,7 +662,8 @@ class DevicePolicy:
     Raises:
         ValueError: No cost data, or cost data the tables cannot hold or that
             EAGLE-4's decisions reject in some round, or a width
-            table a round cannot run (``_build_tables``).
+            table a round cannot run (``_build_tables``), or a verify width
+            table for rounds that publish no ``verify_num``.
 
     Per-round outputs (device int32, valid once the step writing them ran):
     ``past_verify_num``; per depth ``widths``, ``cumu_starts``,
@@ -677,6 +685,7 @@ class DevicePolicy:
         file_group: dist.ProcessGroup | None,
         chain_width_table: ChainWidthTable,
         device: torch.device,
+        w_table: WTable | None = None,
     ) -> None:
         self.chain = compute_intensity == "chain_intensity"
         self.node_top_k = node_top_k
@@ -694,8 +703,24 @@ class DevicePolicy:
         self._benchmark_pending = exec_mode == 1
         # Rounds begun (next_round), which tags the go mirror's flags.
         self._rounds = 0
-        max_bs = max_batch_size(compute_intensity)
-        self._tables = _build_tables(self, cost_data, max_bs)
+        self.max_bs = max_batch_size(compute_intensity)
+        # A tree round's verify_num, tagged as go_host (select_verify stores
+        # it). Only where the host launches each depth: device-chained rounds
+        # (CUDA) never read it, so their select_verify stores nothing.
+        self.publishes_verify_num = (
+            not self.chain and not eagle_harness_device_chain_available()
+        )
+        self.cost_batch_sizes = tuple(sorted(cost_data))
+        # Caps per live batch size (0..max_bs) and context bucket (next_round).
+        self._w_caps = self._verify_caps(
+            w_table, verify_num, self.max_bs, self.publishes_verify_num, self.chain
+        )
+        self.w_table_buckets = len(self._w_caps[0]) if len(self._w_caps[0]) > 1 else 0
+        self.w_table_step = w_table.step if self.w_table_buckets else 1
+        self.verify_cap = [max(row) for row in self._w_caps]
+        # ``_VERIFY_CAP`` as last written (0: none), written on change only.
+        self._verify_cap_host = 0
+        self._tables = _build_tables(self, cost_data, self.max_bs)
         # Loaded here: the first launch may be inside a graph capture.
         eagle_harness_policy_load()
 
@@ -705,18 +730,19 @@ class DevicePolicy:
         state[_SAMPLED_NEXT] = self.tree_depth - 1
         if self.chain:
             # Chains keep no verify history.
-            hist = torch.zeros((max_bs, 0), dtype=torch.int32)
+            hist = torch.zeros((self.max_bs, 0), dtype=torch.int32)
             recent = torch.zeros((0,), dtype=torch.int32)
         else:
-            # Trees start at tier small (zero) with a full-width verify history.
-            hist = torch.full((max_bs, _PAST_VERIFY_ROUNDS), verify_num)
+            # Trees start at tier small (zero) with a history at their widest cap.
+            hist = torch.tensor(self.verify_cap[1:]).unsqueeze(1)
+            hist = hist.repeat(1, _PAST_VERIFY_ROUNDS)
             recent = torch.arange(-_RECENT_VERIFY_ROUNDS, 0)
         self._state = torch.tensor(state, dtype=torch.int32, device=device)
         self._hist = hist.to(device=device, dtype=torch.int32)
         self._recent = recent.to(device=device, dtype=torch.int32)
         # The ranked scores the next round sizes its verify on (none before the first).
         self._ranked = torch.zeros(
-            (max_bs * verify_num,), dtype=torch.float32, device=device
+            (self.max_bs * verify_num,), dtype=torch.float32, device=device
         )
         self._slots = torch.zeros(
             (_NUM_SLOT_ROWS, self.tree_depth + 1), dtype=torch.int32, device=device
@@ -734,12 +760,6 @@ class DevicePolicy:
             (self.tree_depth + 1,), dtype=torch.int64, pin_memory=True
         )
         self._go_host_view = self.go_host.numpy()
-        # A tree round's verify_num, tagged as go_host (select_verify stores
-        # it). Only where the host launches each depth: device-chained rounds
-        # (CUDA) never read it, so their select_verify stores nothing.
-        self.publishes_verify_num = (
-            not self.chain and not eagle_harness_device_chain_available()
-        )
         self.verify_host = torch.zeros((1,), dtype=torch.int64, pin_memory=True)
         self._verify_host_view = self.verify_host.numpy()
 
@@ -751,17 +771,57 @@ class DevicePolicy:
         self.cumu_count = self._state[_CUMU_COUNT : _CUMU_COUNT + 1]
         self.verify_count = self._state[_VERIFY_COUNT : _VERIFY_COUNT + 1]
         self.verify_num = self._state[_VERIFY_NUM : _VERIFY_NUM + 1]
+        # For the acceptance curves: the last round's ranked prefix sums and flat.
+        self.ranked = self._ranked
+        self.flat = self._state[_FLAT : _FLAT + 1]
 
-    def next_round(self, batch_size: int) -> None:
+    @staticmethod
+    def _verify_caps(
+        w_table: WTable | None,
+        verify_num: int,
+        max_bs: int,
+        publishes_verify_num: bool,
+        chain: bool,
+    ) -> list[list[int]]:
+        if w_table is not None and not publishes_verify_num:
+            rounds = "chains" if chain else "device-chained tree rounds"
+            raise ValueError(
+                f"EAGLE-Harness: {rounds} verify the full window: no verify "
+                "width table caps them"
+            )
+        if w_table is None:
+            return [[verify_num]] * (max_bs + 1)
+        w_caps = w_table_caps(w_table, max_bs, verify_num)
+        if all(min(row) == max(row) for row in w_caps):
+            return [row[:1] for row in w_caps]
+        return w_caps
+
+    def next_round(
+        self,
+        batch_size: int,
+        cap_batch_size: int | None = None,
+        context_len: int | None = None,
+    ) -> None:
         """On the host before each round (its ``begin_round``) of
         ``batch_size`` requests (0: none): counts it, and in exec mode 1 reads
         the benchmark's batch size at its first round past one request, which
-        a batch cut may read. A load is enqueued on the current stream, the
-        rounds' stream.
+        a batch cut may read. Its verify cap (which bounds its verify floor and
+        verify_num) is the entry of ``cap_batch_size`` requests (None: its own)
+        at ``context_len``'s bucket (None: the first). A load or cap write (on
+        change) is enqueued on the current stream, which each later
+        ``begin_round`` follows.
 
         Raises:
             FileNotFoundError: Exec mode 1's benchmark config is missing then.
         """
+        caps = self._w_caps[min(cap_batch_size or batch_size, self.max_bs)]
+        bucket = 0
+        if context_len is not None:
+            bucket = min(context_len // self.w_table_step, len(caps) - 1)
+        cap = caps[bucket] if caps[bucket] < self.verify_num_limit else 0
+        if cap != self._verify_cap_host:
+            self._state[_VERIFY_CAP].fill_(cap)
+            self._verify_cap_host = cap
         if self._benchmark_pending and batch_size > 1:
             benchmark_batch_size = first_rank_value(
                 self._benchmark_batch_size, self.file_group
