@@ -61,6 +61,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.dims import (
     EXPERTS,
     GATE_ROW,
+    GRID,
     HIDDEN,
     OWNED,
     QKVG,
@@ -337,8 +338,7 @@ CODE_TASKS = 64
 HANDED_ON_FULL_CODE = (64, 192)
 
 
-# The launch's grid (CTAs) and waves a CTA (num_warps).
-GRID = 256
+# Waves a CTA (num_warps).
 WAVES = 8
 # Rows of a launch's stuck-poll record buffer: a record per wave of the
 # layer's CTAs, then the header.
@@ -737,7 +737,7 @@ def gluon_muse_spark_layer_gfx950(
         # Two splits an attn task (_paired_splits): one task a CTA, in one
         # round. attn_stage divides the splits of two requests by length.
         FP8: gl.constexpr = k_cache.dtype.element_ty.primitive_bitwidth == 8
-        task, half, active = attention.attn_wide_task(PLAN, length, FP8)
+        task, half, active = attention.attn_task(PLAN, length, FP8)
         if active:
             attention.attn_stage(
                 mb,
