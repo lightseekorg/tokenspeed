@@ -411,6 +411,7 @@ class RuntimeUtilizationProfile:
         collector = self._collector()
         self._window.start()
         try:
+            collector.reset_window()
             self._deferred_finish_error = None
             self._finished = False
             self._window_seq += 1
@@ -568,6 +569,8 @@ class RuntimeUtilizationProfile:
         query_width,
         query_shard,
         seq_lens=None,
+        packed_query_capacity: int | None = None,
+        live_query_tokens: int | None = None,
     ):
         if self.current_step is None or self._cupti is None:
             return nullcontext()
@@ -577,6 +580,10 @@ class RuntimeUtilizationProfile:
             "query_width": query_width,
             "query_shard": query_shard is not None,
         }
+        if packed_query_capacity is not None:
+            geometry["packed_verify"] = True
+            geometry["packed_query_capacity"] = packed_query_capacity
+            geometry["live_query_tokens"] = live_query_tokens
         capture = self._captures.get(graph_key)
         self.current_step.capture = capture
         self.current_step.geometry = geometry
@@ -775,7 +782,7 @@ class RuntimeUtilizationProfile:
                 identity.bind_shared_eager(self.config.backend)
             if self._window.selected >= self.config.num_steps:
                 try:
-                    self._finish_eager(None)
+                    self._finish_eager(None, suffix=self._active_window_suffix)
                 except OSError as exc:
                     self._deferred_finish_error = exc
         except BaseException as error:

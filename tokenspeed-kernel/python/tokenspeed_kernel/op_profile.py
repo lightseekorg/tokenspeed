@@ -960,9 +960,7 @@ def prepare_torch_dense_gemm_metadata(
         compute_type = (
             "tf32_tensor"
             if allow_tf32 is True or prec in {"high", "medium"}
-            else "fp32_simt"
-            if allow_tf32 is False and prec == "highest"
-            else None
+            else "fp32_simt" if allow_tf32 is False and prec == "highest" else None
         )
     if compute_type is not None:
         metadata["compute_type"] = compute_type

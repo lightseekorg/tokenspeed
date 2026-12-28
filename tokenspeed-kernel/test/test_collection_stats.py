@@ -1355,3 +1355,129 @@ def test_cli_main_builds_collection_stats_once(
     assert calls == 1
     assert out_html.is_file()
     assert out_json.is_file()
+
+
+def test_discover_runs_and_server_expose_all_ranks_and_windows(tmp_path: Path) -> None:
+    run_dir = tmp_path / "multi_rank_run"
+    util_dir = run_dir / "utilization"
+    util_dir.mkdir(parents=True)
+
+    def _write_summary(prefix: str, rank: int, dur_ns: float, with_trace: bool) -> None:
+        step_id = f"{prefix}:s0"
+        l0_lbl = f"layer=0 | model.layers.0 | rank={rank} iter=0 call=0 | ts.profile/l0"
+        op_lbl = (
+            f"layer=0 | op=gemm.linear_proj | rank={rank} iter=0 call=0 | ts.profile/op"
+        )
+        payload = {
+            "schema": "tokenspeed.cupti_utilization/v1",
+            "run_id": f"run-{prefix}",
+            "rank": rank,
+            "hardware": {
+                "name": "Test GPU",
+                "hbm_bytes_per_second": 4.0e12,
+                "compute_flops_per_second": {"bf16_tensor": 800.0e12},
+            },
+            "scopes": [
+                {
+                    "kind": "layer",
+                    "trace_label": l0_lbl,
+                    "layer_id": 0,
+                    "occurrence": 0,
+                    "iter_id": 0,
+                    "step_id": step_id,
+                    "gpu_duration_ns": dur_ns,
+                    "op_count": 1,
+                    "covered_op_count": 1,
+                },
+                {
+                    "kind": "op",
+                    "trace_label": op_lbl,
+                    "layer_id": 0,
+                    "occurrence": 0,
+                    "iter_id": 0,
+                    "step_id": step_id,
+                    "gpu_duration_ns": dur_ns,
+                    "op_count": 1,
+                    "covered_op_count": 1,
+                    "useful_flops": 2.0e10,
+                    "estimated_hbm_bytes": 1.0e8,
+                },
+            ],
+        }
+        (util_dir / f"{prefix}.cupti-utilization.json").write_text(
+            json.dumps(payload), encoding="utf-8"
+        )
+        if with_trace:
+            trace = {
+                "traceEvents": [
+                    {
+                        "ph": "X",
+                        "cat": "tokenspeed",
+                        "tid": "Layer",
+                        "ts": 100.0,
+                        "dur": dur_ns / 1e3,
+                        "name": "L0",
+                        "args": {"scope": l0_lbl, "step_id": step_id},
+                    }
+                ]
+            }
+            with gzip.open(
+                util_dir / f"{prefix}.cupti.trace.json.gz", "wt", encoding="utf-8"
+            ) as fp:
+                json.dump(trace, fp)
+
+    _write_summary("rank-0", rank=0, dur_ns=100_000.0, with_trace=True)
+    _write_summary("rank-0.w2", rank=0, dur_ns=200_000.0, with_trace=True)
+    _write_summary("rank-1", rank=1, dur_ns=300_000.0, with_trace=False)
+
+    # Multi-run discovery exposes every rank & window summary under root
+    discovered = discover_runs(tmp_path)
+    by_id = {r["id"]: r for r in discovered}
+    assert set(by_id) == {
+        "multi_rank_run:rank-0",
+        "multi_rank_run:rank-0.w2",
+        "multi_rank_run:rank-1",
+    }
+    assert by_id["multi_rank_run:rank-0"]["trace_path"] is not None
+    assert by_id["multi_rank_run:rank-0.w2"]["trace_path"] is not None
+    assert by_id["multi_rank_run:rank-1"]["trace_path"] is None
+
+    # Directory-level single build reports selected & omitted summaries explicitly
+    dir_rep = build_collection_stats(run_dir)
+    assert dir_rep["selected_summary"] == "rank-0.cupti-utilization.json"
+    assert dir_rep["omitted_summaries"] == [
+        "rank-0.w2.cupti-utilization.json",
+        "rank-1.cupti-utilization.json",
+    ]
+
+    # HTTP server serves each rank/window independently via /api/report and /api/export
+    server = make_http_server(tmp_path, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        with urllib.request.urlopen(f"{base}/api/runs", timeout=5) as resp:
+            runs_api = json.loads(resp.read().decode("utf-8"))
+        assert len(runs_api) == 3
+
+        with urllib.request.urlopen(
+            f"{base}/api/report?run=multi_rank_run:rank-1", timeout=5
+        ) as resp:
+            r1_rep = json.loads(resp.read().decode("utf-8"))
+        assert r1_rep["rank"] == 1
+        assert r1_rep["run_id"] == "run-rank-1"
+        assert r1_rep["has_trace"] is False
+        assert r1_rep["omitted_summaries"] == []
+
+        with urllib.request.urlopen(
+            f"{base}/api/report?run=multi_rank_run:rank-0.w2", timeout=5
+        ) as resp:
+            w2_rep = json.loads(resp.read().decode("utf-8"))
+        assert w2_rep["rank"] == 0
+        assert w2_rep["run_id"] == "run-rank-0.w2"
+        assert w2_rep["has_trace"] is True
+        assert w2_rep["views"]["all"]["layers"][0]["dur_us"] == pytest.approx(200.0)
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -23,7 +23,6 @@ from __future__ import annotations
 import bisect
 import dataclasses
 import functools
-import inspect
 import os
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -1942,6 +1941,15 @@ class ForwardStepRunner:
                 and self.utilization_profile.current_step is not None
                 else None
             )
+            live_query_tokens = (
+                None
+                if packed
+                and (
+                    self.drafter is not None
+                    and self.drafter.publishes_verify_rows_in_graph
+                )
+                else (ctx.input_num_tokens if packed else None)
+            )
             profile_replay = (
                 active_profile.replay(
                     graph_key=graph_key,
@@ -1950,6 +1958,8 @@ class ForwardStepRunner:
                     query_width=self.max_tokens_per_req,
                     query_shard=ctx.query_shard,
                     seq_lens=seq_lens[:bs],
+                    packed_query_capacity=query_tokens if packed else None,
+                    live_query_tokens=live_query_tokens,
                 )
                 if active_profile is not None
                 else None
@@ -1972,39 +1982,12 @@ class ForwardStepRunner:
                                 graph_bs=padded_bs,
                             )
                         else:
-                            replay_fn = self.drafter.replay_decode_graph
-                            accepts_profile_replay = getattr(
-                                self, "_drafter_accepts_profile_replay", None
+                            self.drafter.replay_decode_graph(
+                                graph,
+                                bs=bs,
+                                graph_bs=padded_bs,
+                                profile_replay=profile_replay,
                             )
-                            if accepts_profile_replay is None:
-                                try:
-                                    params = inspect.signature(replay_fn).parameters
-                                    accepts_profile_replay = (
-                                        "profile_replay" in params
-                                        or any(
-                                            p.kind is inspect.Parameter.VAR_KEYWORD
-                                            for p in params.values()
-                                        )
-                                    )
-                                except (TypeError, ValueError):
-                                    accepts_profile_replay = False
-                                self._drafter_accepts_profile_replay = (
-                                    accepts_profile_replay
-                                )
-                            if accepts_profile_replay:
-                                replay_fn(
-                                    graph,
-                                    bs=bs,
-                                    graph_bs=padded_bs,
-                                    profile_replay=profile_replay,
-                                )
-                            else:
-                                with profile_replay:
-                                    replay_fn(
-                                        graph,
-                                        bs=bs,
-                                        graph_bs=padded_bs,
-                                    )
                     elif profile_replay is None:
                         graph.replay()
                     else:

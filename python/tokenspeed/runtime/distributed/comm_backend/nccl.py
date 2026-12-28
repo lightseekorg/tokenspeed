@@ -341,9 +341,9 @@ class NcclBackend(CommBackend):
                 ranks=tuple(group),
                 group_name=self._group_name,
                 backend="nccl",
-                workspace="nccl",
+                workspace=None,
                 algorithm="all_to_all",
-                protocol="sendrecv" if symmetric else None,
+                protocol=None,
             )
         # PyNccl has no all_to_all wrapper
         torch.distributed.all_to_all_single(

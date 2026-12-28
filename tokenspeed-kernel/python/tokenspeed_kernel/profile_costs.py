@@ -711,9 +711,7 @@ def _fp8_matmul(op: OpRecord, *, hbm_policy: str, variant: str) -> OpCost:
             valid_b = (
                 {(n, k)}
                 if layout == "NK"
-                else {(k, n)}
-                if layout == "KN"
-                else {(k, n), (n, k)}
+                else {(k, n)} if layout == "KN" else {(k, n), (n, k)}
             )
             if (
                 bs != rhs.shape[:-2]
@@ -1955,7 +1953,7 @@ def _nccl_all_to_all(op: OpRecord, *, hbm_policy: str) -> OpCost:
         "nccl_all_to_all.v1",
         notes=(),
         extra=(
-            f"NCCL all-to-all across {ws} ranks ({split_note}); evaluated by CommAlgBW/CommBusBW/Est.CommBWUtil (not HBM MBU)",
+            f"NCCL all-to-all across {ws} ranks ({split_note}); evaluated by CommAlgBW/CommBusBW (directional transport utilization unavailable without verified NCCL transport)",
         ),
         comm=comm,
     )

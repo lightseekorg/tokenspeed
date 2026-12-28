@@ -104,6 +104,9 @@ struct CuptiApi {
     cudaError_t (*streamGetCaptureInfo_v2)(
         cudaStream_t, cudaStreamCaptureStatus*, unsigned long long*,
         cudaGraph_t*, const cudaGraphNode_t**, size_t*) = nullptr;
+    cudaError_t (*streamGetCaptureInfo_v3)(
+        cudaStream_t, cudaStreamCaptureStatus*, unsigned long long*,
+        cudaGraph_t*, const cudaGraphNode_t**, const void**, size_t*) = nullptr;
     cudaError_t (*graphGetNodes)(cudaGraph_t, cudaGraphNode_t*, size_t*) = nullptr;
     cudaError_t (*graphNodeGetType)(cudaGraphNode_t, cudaGraphNodeType*) = nullptr;
 };
@@ -216,7 +219,15 @@ bool ensure_api_loaded(const char* cupti_path, const char* cudart_path, std::str
     if (!load_sym(ch, "cuptiActivityPopExternalCorrelationId", g_api.actPopExtCorr, err)) return false;
     if (!load_sym(ch, "cuptiGetResultString", g_api.getResultString, err)) return false;
 
-    if (!load_sym(rh, "cudaStreamGetCaptureInfo_v2", g_api.streamGetCaptureInfo_v2, err)) return false;
+    std::string cap_v2_err;
+    if (!load_sym(rh, "cudaStreamGetCaptureInfo_v2", g_api.streamGetCaptureInfo_v2, cap_v2_err)) {
+        std::string cap_v3_err;
+        if (!load_sym(rh, "cudaStreamGetCaptureInfo", g_api.streamGetCaptureInfo_v3, cap_v3_err) &&
+            !load_sym(rh, "cudaStreamGetCaptureInfo_ptsz", g_api.streamGetCaptureInfo_v3, cap_v3_err)) {
+            err = cap_v2_err + "; " + cap_v3_err;
+            return false;
+        }
+    }
     if (!load_sym(rh, "cudaGraphGetNodes", g_api.graphGetNodes, err)) return false;
     if (!load_sym(rh, "cudaGraphNodeGetType", g_api.graphNodeGetType, err)) return false;
 
@@ -567,8 +578,11 @@ static PyObject* py_capture_snapshot(PyObject* /*self*/, PyObject* args) {
     cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
     unsigned long long seq = 0;
     cudaGraph_t graph = nullptr;
-    cudaError_t ce = g_api.streamGetCaptureInfo_v2(
-        reinterpret_cast<cudaStream_t>(stream_ptr), &status, &seq, &graph, nullptr, nullptr);
+    cudaError_t ce = g_api.streamGetCaptureInfo_v2
+        ? g_api.streamGetCaptureInfo_v2(
+            reinterpret_cast<cudaStream_t>(stream_ptr), &status, &seq, &graph, nullptr, nullptr)
+        : g_api.streamGetCaptureInfo_v3(
+            reinterpret_cast<cudaStream_t>(stream_ptr), &status, &seq, &graph, nullptr, nullptr, nullptr);
     if (ce != cudaSuccess || status != cudaStreamCaptureStatusActive || !graph) {
         return set_err("Graph capture is not active on this stream");
     }
@@ -1249,9 +1263,9 @@ class CuptiTimelineSession:
         self._observer_ext_ids: set[int] = set()
         self._eager_sessions: list[dict[str, Any]] = []
         self._pending_eager: list[tuple[ProfileSession, _CuptiEagerObserver]] = []
-        self._discarded_eager: list[
-            tuple[tuple[Any, ...], list[torch.Tensor], int]
-        ] = []
+        self._discarded_eager: list[tuple[tuple[Any, ...], list[torch.Tensor], int]] = (
+            []
+        )
         self._metadata_lock = threading.Lock()
         self._outstanding_replays: dict[str, dict[str, Any]] = {}
         self._inflight_decodes: dict[str, threading.Event] = {}
@@ -2111,16 +2125,19 @@ class CuptiTimelineSession:
                     overflow_by_lbl[snap["trace_label"]].append(snap["name"])
 
             replay_geom = replay.get("geometry") or {}
-            seq_lens_host = replay.get("seq_lens_host")
-            if seq_lens_host is not None and "step_seq_lens" not in replay_geom:
-                replay_geom["step_seq_lens"] = [int(v) for v in seq_lens_host.tolist()]
-                replay["seq_lens_host"] = None
             padded_batch = replay_geom.get("padded_batch_size")
             if type(padded_batch) is not int:
                 padded_batch = (cap.get("graph_capture") or {}).get("batch_size")
             if type(padded_batch) is not int:
                 padded_batch = (cap.get("static_metadata") or {}).get("logical_batch")
             live_batch = replay_geom.get("batch_size")
+            packed_cap = replay_geom.get("packed_query_capacity")
+            live_queries = replay_geom.get("live_query_tokens")
+            packed_padded = bool(replay_geom.get("packed_verify")) and (
+                type(packed_cap) is not int
+                or type(live_queries) is not int
+                or live_queries != packed_cap
+            )
             padded_replay = (
                 (
                     type(padded_batch) is int
@@ -2129,6 +2146,7 @@ class CuptiTimelineSession:
                 )
                 or bool(replay_geom.get("query_shard"))
                 or bool(replay_geom.get("query_sharded"))
+                or packed_padded
             )
             step_ops = []
             for op in cap["ops"]:

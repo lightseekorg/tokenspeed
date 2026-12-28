@@ -394,20 +394,8 @@ def diagnose_bottleneck(
     return {"code": "latency", "label": "Latency / Overhead", "tone": "amber"}
 
 
-def detect_run_files(run_dir: Path) -> dict[str, Path | None]:
-    """Locate ``*.cupti-utilization.json`` and its matching trace file."""
-    if run_dir.is_file() and run_dir.name.endswith(".cupti-utilization.json"):
-        util_path = run_dir
-        util_dir = run_dir.parent
-    else:
-        util_dir = (
-            run_dir / "utilization" if (run_dir / "utilization").is_dir() else run_dir
-        )
-        util_files = sorted(util_dir.glob("*.cupti-utilization.json"))
-        if not util_files:
-            return {"util": None, "trace": None, "window": None, "config": None}
-        util_path = util_files[0]
-
+def _detect_run_files_for_util(util_path: Path) -> dict[str, Path | None]:
+    util_dir = util_path.parent
     prefix = util_path.name.removesuffix(".cupti-utilization.json")
     trace_candidates = [
         util_dir / f"{prefix}.cupti.trace.json.gz",
@@ -430,34 +418,60 @@ def detect_run_files(run_dir: Path) -> dict[str, Path | None]:
     }
 
 
+def _list_util_files(run_dir: Path) -> list[Path]:
+    if run_dir.is_file() and run_dir.name.endswith(".cupti-utilization.json"):
+        return [run_dir]
+    util_dir = (
+        run_dir / "utilization" if (run_dir / "utilization").is_dir() else run_dir
+    )
+    if not util_dir.is_dir():
+        return []
+    return sorted(util_dir.glob("*.cupti-utilization.json"))
+
+
+def detect_run_files(run_dir: Path) -> dict[str, Path | None]:
+    """Locate ``*.cupti-utilization.json`` and its matching trace file."""
+    util_files = _list_util_files(run_dir)
+    if not util_files:
+        return {"util": None, "trace": None, "window": None, "config": None}
+    return _detect_run_files_for_util(util_files[0])
+
+
 def discover_runs(root_dir: Path) -> list[dict[str, Any]]:
-    """Discover profiling run directories under ``root_dir``."""
+    """Discover profiling runs under ``root_dir``, exposing every rank/window summary."""
     runs: list[dict[str, Any]] = []
     if not root_dir.exists():
         return runs
-    direct = detect_run_files(root_dir)
+    direct_utils = _list_util_files(root_dir)
     candidates = (
         [root_dir]
-        if direct["util"] is not None
+        if direct_utils
         else sorted(p for p in root_dir.iterdir() if p.is_dir())
     )
     for cand in candidates:
-        files = detect_run_files(cand)
-        if files["util"] is None:
+        util_files = _list_util_files(cand)
+        if not util_files:
             continue
-        stat = files["util"].stat()
-        runs.append(
-            {
-                "id": cand.name,
-                "name": cand.name,
-                "dir": str(cand),
-                "util_path": str(files["util"]),
-                "trace_path": str(files["trace"]) if files["trace"] else None,
-                "mtime": stat.st_mtime,
-                "size_mb": round(stat.st_size / (1024 * 1024), 2),
-            }
-        )
-    runs.sort(key=lambda r: r["mtime"], reverse=True)
+        multi = len(util_files) > 1
+        for util_path in util_files:
+            files = _detect_run_files_for_util(util_path)
+            prefix = util_path.name.removesuffix(".cupti-utilization.json")
+            stat = util_path.stat()
+            run_entry_id = f"{cand.name}:{prefix}" if multi else cand.name
+            run_entry_name = f"{cand.name} ({prefix})" if multi else cand.name
+            runs.append(
+                {
+                    "id": run_entry_id,
+                    "name": run_entry_name,
+                    "summary_prefix": prefix,
+                    "dir": str(cand),
+                    "util_path": str(util_path),
+                    "trace_path": str(files["trace"]) if files["trace"] else None,
+                    "mtime": stat.st_mtime,
+                    "size_mb": round(stat.st_size / (1024 * 1024), 2),
+                }
+            )
+    runs.sort(key=lambda r: (r["mtime"], r["id"]), reverse=True)
     return runs
 
 
@@ -569,9 +583,11 @@ def build_collection_stats(
 ) -> dict[str, Any]:
     """Parse ``cupti-utilization.json`` and optional trace into a structured report."""
     run_path = Path(run_dir)
-    files = detect_run_files(run_path)
-    if files["util"] is None:
+    all_util_files = _list_util_files(run_path)
+    if not all_util_files:
         raise FileNotFoundError(f"No *.cupti-utilization.json found in {run_path}")
+    files = _detect_run_files_for_util(all_util_files[0])
+    omitted_summaries = [p.name for p in all_util_files[1:]]
 
     active_semantics = _resolve_semantics(semantics)
     merged_module_meta = dict(MODULE_META)
@@ -1022,9 +1038,9 @@ def build_collection_stats(
             ops_by_layer_pair[(lid, occ)].append(
                 {
                     "seq_idx": idx,
-                    "call_idx": parsed["call_idx"]
-                    if parsed["call_idx"] is not None
-                    else idx,
+                    "call_idx": (
+                        parsed["call_idx"] if parsed["call_idx"] is not None else idx
+                    ),
                     "op_name": op_name,
                     "friendly_name": friendly_op_name_generic(op_name),
                     "trace_label": oscope["trace_label"],
@@ -1917,9 +1933,11 @@ def build_collection_stats(
                             "cat": kk["cat"],
                             "calls": round(kk["count"] / divisor, 2),
                             "dur_us": round(k_dur_us, 3),
-                            "pct_of_op": round((k_dur_us / (d_ns / 1e3) * 100.0), 2)
-                            if d_ns > 0
-                            else 0.0,
+                            "pct_of_op": (
+                                round((k_dur_us / (d_ns / 1e3) * 100.0), 2)
+                                if d_ns > 0
+                                else 0.0
+                            ),
                             "stream": kk["stream"],
                             "grid": kk["grid"],
                             "block": kk["block"],
@@ -1933,15 +1951,15 @@ def build_collection_stats(
                     "op_name": acc["op_name"],
                     "friendly_name": acc["friendly_name"],
                     "module": acc["module"],
-                    "calls": round(acc["calls_total"] / divisor, 2)
-                    if is_grouped
-                    else 1,
+                    "calls": (
+                        round(acc["calls_total"] / divisor, 2) if is_grouped else 1
+                    ),
                     "call_idx": acc.get("first_call_idx", acc.get("call_idx", 0)),
                     "slot": acc.get("slot", 0),
                     "dur_us": round(d_ns / 1e3, 3),
-                    "layer_ratio_pct": round((d_ns / dur_ns * 100.0), 2)
-                    if dur_ns > 0
-                    else 0.0,
+                    "layer_ratio_pct": (
+                        round((d_ns / dur_ns * 100.0), 2) if dur_ns > 0 else 0.0
+                    ),
                     "e2e_ratio_pct": round((d_ns / e2e_denom_ns * 100.0), 3),
                     "flops": fl,
                     "hbm_bytes": hb,
@@ -1953,13 +1971,15 @@ def build_collection_stats(
                     "unavailable_reasons": list(acc["unavailable_reasons"]),
                     "mfu": round(mfu_v * 100.0, 2) if mfu_v is not None else None,
                     "mbu": round(mbu_v * 100.0, 2) if mbu_v is not None else None,
-                    "comm_util": round(comm_v * 100.0, 2)
-                    if comm_v is not None
-                    else None,
+                    "comm_util": (
+                        round(comm_v * 100.0, 2) if comm_v is not None else None
+                    ),
                     "compute_type": dom_ct,
-                    "peak_tflops": round(peak_for_op / 1e12, 1)
-                    if peak_for_op is not None
-                    else None,
+                    "peak_tflops": (
+                        round(peak_for_op / 1e12, 1)
+                        if peak_for_op is not None
+                        else None
+                    ),
                     "bottleneck": diag,
                     "kernel_sum_us": round(total_k_us, 3),
                     "kernels": klist[:16],
@@ -1990,15 +2010,15 @@ def build_collection_stats(
                     "dur_us": round(dur_ns / 1e3, 2),
                     "active_us": round(active_ns / 1e3, 2),
                     "bubble_us": round(bubble_ns / 1e3, 2),
-                    "bubble_pct": round((bubble_ns / dur_ns * 100.0), 2)
-                    if dur_ns > 0
-                    else 0.0,
+                    "bubble_pct": (
+                        round((bubble_ns / dur_ns * 100.0), 2) if dur_ns > 0 else 0.0
+                    ),
                     "e2e_ratio_pct": round((dur_ns / e2e_denom_ns * 100.0), 3),
                     "mfu": round(l_mfu * 100.0, 2) if l_mfu is not None else None,
                     "mbu": round(l_mbu * 100.0, 2) if l_mbu is not None else None,
-                    "comm_util": round(l_comm * 100.0, 2)
-                    if l_comm is not None
-                    else None,
+                    "comm_util": (
+                        round(l_comm * 100.0, 2) if l_comm is not None else None
+                    ),
                     "flops": flops,
                     "hbm_bytes": hbm,
                     "ai": l_ai,
@@ -2010,20 +2030,26 @@ def build_collection_stats(
                     "op_count": first["op_count"],
                     "covered_op_count": first["covered_op_count"],
                     "bottleneck_resource": first["bottleneck_resource"],
-                    "roofline_efficiency": round(
-                        first["roofline_efficiency"] * 100.0, 2
-                    )
-                    if first["roofline_efficiency"] is not None
-                    else None,
-                    "io_amplification": round(first["io_amplification"], 2)
-                    if first["io_amplification"] is not None
-                    else None,
-                    "layer_min_mbu": round(first["layer_min_mbu"] * 100.0, 2)
-                    if first["layer_min_mbu"] is not None
-                    else None,
-                    "comm_time_fraction": round(first["comm_time_fraction"] * 100.0, 2)
-                    if first["comm_time_fraction"] is not None
-                    else None,
+                    "roofline_efficiency": (
+                        round(first["roofline_efficiency"] * 100.0, 2)
+                        if first["roofline_efficiency"] is not None
+                        else None
+                    ),
+                    "io_amplification": (
+                        round(first["io_amplification"], 2)
+                        if first["io_amplification"] is not None
+                        else None
+                    ),
+                    "layer_min_mbu": (
+                        round(first["layer_min_mbu"] * 100.0, 2)
+                        if first["layer_min_mbu"] is not None
+                        else None
+                    ),
+                    "comm_time_fraction": (
+                        round(first["comm_time_fraction"] * 100.0, 2)
+                        if first["comm_time_fraction"] is not None
+                        else None
+                    ),
                     "module_breakdown_us": {
                         k: round(v / 1e3, 2) for k, v in mod_acc.items()
                     },
@@ -2214,9 +2240,9 @@ def build_collection_stats(
                             "cat": kk["cat"],
                             "calls": round(kk["calls"] / cnt, 2),
                             "dur_us": round(kd, 3),
-                            "pct_of_op": round((kd / d_avg * 100.0), 2)
-                            if d_avg > 0
-                            else 0.0,
+                            "pct_of_op": (
+                                round((kd / d_avg * 100.0), 2) if d_avg > 0 else 0.0
+                            ),
                             "stream": kk["stream"],
                             "grid": kk["grid"],
                             "block": kk["block"],
@@ -2233,9 +2259,11 @@ def build_collection_stats(
                         "calls": round(a["calls_sum"] / cnt, 2),
                         "dur_us": round(d_avg, 3),
                         "total_group_dur_us": round(d_total, 2),
-                        "layer_ratio_pct": round((d_avg / avg_dur_us * 100.0), 2)
-                        if avg_dur_us > 0
-                        else 0.0,
+                        "layer_ratio_pct": (
+                            round((d_avg / avg_dur_us * 100.0), 2)
+                            if avg_dur_us > 0
+                            else 0.0
+                        ),
                         "e2e_ratio_pct": round((d_avg * 1e3 / e2e_denom_ns * 100.0), 3),
                         "group_e2e_ratio_pct": round(
                             (d_total * 1e3 / e2e_denom_ns * 100.0), 2
@@ -2243,12 +2271,12 @@ def build_collection_stats(
                         "flops": fl_avg,
                         "hbm_bytes": hb_avg,
                         "ai": round(ai, 2) if ai is not None else None,
-                        "achieved_tflops": round(tflops, 2)
-                        if tflops is not None
-                        else None,
-                        "achieved_bw_tbs": round(bw_tbs, 3)
-                        if bw_tbs is not None
-                        else None,
+                        "achieved_tflops": (
+                            round(tflops, 2) if tflops is not None else None
+                        ),
+                        "achieved_bw_tbs": (
+                            round(bw_tbs, 3) if bw_tbs is not None else None
+                        ),
                         "has_unavailable_cost": has_unavail,
                         "cost_coverage_partial": partial,
                         "unavailable_reasons": list(a["unavailable_reasons"]),
@@ -2256,9 +2284,11 @@ def build_collection_stats(
                         "mbu": round(mbu_v, 2) if mbu_v is not None else None,
                         "comm_util": round(comm_v, 2) if comm_v is not None else None,
                         "compute_type": dom_ct,
-                        "peak_tflops": round(peak_for_op / 1e12, 1)
-                        if peak_for_op is not None
-                        else None,
+                        "peak_tflops": (
+                            round(peak_for_op / 1e12, 1)
+                            if peak_for_op is not None
+                            else None
+                        ),
                         "bottleneck": a["bottleneck"],
                         "kernels": klist,
                     }
@@ -2280,9 +2310,9 @@ def build_collection_stats(
                     "module": m,
                     "color": merged_module_meta.get(m, {"color": "#64748B"})["color"],
                     "dur_us": round(us, 2),
-                    "pct": round((us / avg_dur_us * 100.0), 1)
-                    if avg_dur_us > 0
-                    else 0.0,
+                    "pct": (
+                        round((us / avg_dur_us * 100.0), 1) if avg_dur_us > 0 else 0.0
+                    ),
                 }
                 for m, us in sorted(lt_mod_sum.items(), key=lambda z: -z[1])
                 if us > 0.01
@@ -2299,9 +2329,11 @@ def build_collection_stats(
                     "total_dur_ms": round(total_dur_us / 1e3, 3),
                     "avg_active_us": round(avg_active_us, 2),
                     "avg_bubble_us": round(avg_bubble_us, 2),
-                    "bubble_pct": round((avg_bubble_us / avg_dur_us * 100.0), 2)
-                    if avg_dur_us > 0
-                    else 0.0,
+                    "bubble_pct": (
+                        round((avg_bubble_us / avg_dur_us * 100.0), 2)
+                        if avg_dur_us > 0
+                        else 0.0
+                    ),
                     "single_e2e_ratio_pct": round(
                         (avg_dur_us * 1e3 / e2e_denom_ns * 100.0), 2
                     ),
@@ -2511,9 +2543,9 @@ def build_collection_stats(
                         "cat": kk["cat"],
                         "calls": round(kk["count"] / n_s, 1),
                         "dur_us": round(kd, 2),
-                        "pct_of_op": round((kd / (d_ns / 1e3) * 100.0), 2)
-                        if d_ns > 0
-                        else 0.0,
+                        "pct_of_op": (
+                            round((kd / (d_ns / 1e3) * 100.0), 2) if d_ns > 0 else 0.0
+                        ),
                         "stream": kk["stream"],
                         "grid": kk["grid"],
                         "block": kk["block"],
@@ -2529,9 +2561,9 @@ def build_collection_stats(
                     "module": a["module"],
                     "primary_layer_type": primary_ltype,
                     "layer_count": len(a["layer_keys"]),
-                    "sample_layer_key": sorted(a["layer_keys"])[0]
-                    if a["layer_keys"]
-                    else None,
+                    "sample_layer_key": (
+                        sorted(a["layer_keys"])[0] if a["layer_keys"] else None
+                    ),
                     "calls_per_step": round(calls_per_step, 1),
                     "total_dur_us": round(d_ns / 1e3, 2),
                     "avg_call_dur_us": round(
@@ -2548,13 +2580,15 @@ def build_collection_stats(
                     "unavailable_reasons": list(a["unavailable_reasons"]),
                     "mfu": round(mfu_v * 100.0, 2) if mfu_v is not None else None,
                     "mbu": round(mbu_v * 100.0, 2) if mbu_v is not None else None,
-                    "comm_util": round(comm_v * 100.0, 2)
-                    if comm_v is not None
-                    else None,
+                    "comm_util": (
+                        round(comm_v * 100.0, 2) if comm_v is not None else None
+                    ),
                     "compute_type": dom_ct,
-                    "peak_tflops": round(peak_for_op / 1e12, 1)
-                    if peak_for_op is not None
-                    else None,
+                    "peak_tflops": (
+                        round(peak_for_op / 1e12, 1)
+                        if peak_for_op is not None
+                        else None
+                    ),
                     "bottleneck": diag,
                     "kernels": klist,
                 }
@@ -2679,12 +2713,12 @@ def build_collection_stats(
                 "draft_e2e_ms": round(avg_draft_e2e_ns / 1e6, 3),
                 "total_step_e2e_ms": round(avg_total_e2e_ns / 1e6, 3),
                 "mfu_total": round(avg_mfu * 100.0, 2) if avg_mfu is not None else None,
-                "estimated_mbu": round(avg_mbu * 100.0, 2)
-                if avg_mbu is not None
-                else None,
-                "estimated_comm_util": round(avg_comm * 100.0, 3)
-                if avg_comm is not None
-                else None,
+                "estimated_mbu": (
+                    round(avg_mbu * 100.0, 2) if avg_mbu is not None else None
+                ),
+                "estimated_comm_util": (
+                    round(avg_comm * 100.0, 3) if avg_comm is not None else None
+                ),
                 "useful_tflops": summary_useful_tflops,
                 "hbm_bw_tbs": summary_hbm_bw_tbs,
                 "ai": summary_ai,
@@ -2711,12 +2745,16 @@ def build_collection_stats(
             "iter_id": per_step_data[skey]["meta"]["iter_id"],
             "main_e2e_ms": round(per_step_data[skey]["main_e2e_ns"] / 1e6, 3),
             "draft_e2e_ms": round(per_step_data[skey]["draft_e2e_ns"] / 1e6, 3),
-            "mfu": round(per_step_data[skey]["main_mfu"] * 100.0, 2)
-            if per_step_data[skey]["main_mfu"] is not None
-            else None,
-            "mbu": round(per_step_data[skey]["main_mbu"] * 100.0, 2)
-            if per_step_data[skey]["main_mbu"] is not None
-            else None,
+            "mfu": (
+                round(per_step_data[skey]["main_mfu"] * 100.0, 2)
+                if per_step_data[skey]["main_mfu"] is not None
+                else None
+            ),
+            "mbu": (
+                round(per_step_data[skey]["main_mbu"] * 100.0, 2)
+                if per_step_data[skey]["main_mbu"] is not None
+                else None
+            ),
         }
         for skey in step_keys_order
     ]
@@ -2772,6 +2810,8 @@ def build_collection_stats(
         "schema": "tokenspeed.collection_stats/v1",
         "run_id": run_id,
         "run_dir_name": run_path.name,
+        "selected_summary": files["util"].name,
+        "omitted_summaries": omitted_summaries,
         "phase": phase,
         "rank": util.get("rank", 0),
         "replays": util.get("replays", 0),
@@ -2787,16 +2827,16 @@ def build_collection_stats(
         "hardware": {
             "name": hw.get("name", "GPU"),
             "hbm_tbs": round(hbm_peak / 1e12, 2) if hbm_peak is not None else None,
-            "bf16_tflops": round(bf16_peak / 1e12, 1)
-            if bf16_peak is not None
-            else None,
+            "bf16_tflops": (
+                round(bf16_peak / 1e12, 1) if bf16_peak is not None else None
+            ),
             "fp8_tflops": round(fp8_peak / 1e12, 1) if fp8_peak is not None else None,
-            "tf32_tflops": round(tf32_peak / 1e12, 1)
-            if tf32_peak is not None
-            else None,
-            "fp32_tflops": round(fp32_peak / 1e12, 1)
-            if fp32_peak is not None
-            else None,
+            "tf32_tflops": (
+                round(tf32_peak / 1e12, 1) if tf32_peak is not None else None
+            ),
+            "fp32_tflops": (
+                round(fp32_peak / 1e12, 1) if fp32_peak is not None else None
+            ),
             "ridge_bf16": round(ridge_bf16, 2) if ridge_bf16 is not None else None,
             "ridge_fp8": round(ridge_fp8, 2) if ridge_fp8 is not None else None,
             "compute_peaks_tflops": {
@@ -2927,7 +2967,7 @@ class _ReportCache:
         cached = self._cache.get(run_id)
         if cached is not None and cached[0] == meta["mtime"]:
             return cached[1]
-        rep = build_collection_stats(meta["dir"], semantics=self.semantics)
+        rep = build_collection_stats(meta["util_path"], semantics=self.semantics)
         self._cache[run_id] = (meta["mtime"], rep)
         return rep
 
@@ -3043,7 +3083,8 @@ def make_http_server(
                 html_doc = render_html_report(
                     rep, available_runs=[], inline_assets=True
                 )
-                fname = f"{run_id}.cupti-report.html"
+                safe_run_id = re.sub(r"[^A-Za-z0-9._-]+", "_", run_id)
+                fname = f"{safe_run_id}.cupti-report.html"
                 self._send_bytes(
                     html_doc.encode("utf-8"),
                     "text/html; charset=utf-8",
@@ -3139,6 +3180,14 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     rep = build_collection_stats(args.target, semantics=args.semantics)
+    omitted = rep.get("omitted_summaries") or []
+    if omitted:
+        print(
+            f"[collection_stats] Selected {rep.get('selected_summary')}; "
+            f"omitted {len(omitted)} additional summary file(s): {', '.join(omitted)} "
+            "(pass a specific *.cupti-utilization.json path or use --serve to view all).",
+            flush=True,
+        )
     if args.json is not None:
         args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(

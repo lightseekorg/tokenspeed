@@ -697,12 +697,9 @@ class Profiler:
                                         self.profile_id
                                         or f"w{self._timeline_window_count}"
                                     )
-                                    try:
-                                        self._device.stop_utilization_window(
-                                            suffix=win_suffix
-                                        )
-                                    except TypeError:
-                                        self._device.stop_utilization_window()
+                                    self._device.stop_utilization_window(
+                                        suffix=win_suffix
+                                    )
                                 else:
                                     self._device.stop_utilization_window()
                             except Exception as exc:
@@ -769,10 +766,7 @@ class Profiler:
                             win_suffix = (
                                 self.profile_id or f"w{self._timeline_window_count}"
                             )
-                            try:
-                                self._device.stop_utilization_window(suffix=win_suffix)
-                            except TypeError:
-                                self._device.stop_utilization_window()
+                            self._device.stop_utilization_window(suffix=win_suffix)
                         else:
                             self._device.stop_utilization_window()
                 except Exception as exc:

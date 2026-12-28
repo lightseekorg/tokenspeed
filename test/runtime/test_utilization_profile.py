@@ -24,18 +24,28 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 
-import pytest
-import torch
-from tokenspeed.runtime.execution.types import ModelExecutionResult
-from tokenspeed.runtime.execution.utilization_profile import (
+# Executed as a script by run_ci_suite: the test dir must be importable.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import pytest  # noqa: E402
+import torch  # noqa: E402
+from ci_system.ci_register import register_cuda_ci  # noqa: E402
+from tokenspeed_kernel.profile_utilization import (  # noqa: E402
+    GraphReplayCollector,
+    ProfileStep,
+)
+
+register_cuda_ci(est_time=60, suite="runtime-1gpu")
+
+from tokenspeed.runtime.execution.types import ModelExecutionResult  # noqa: E402
+from tokenspeed.runtime.execution.utilization_profile import (  # noqa: E402
     RuntimeUtilizationProfile,
     UtilizationProfileConfig,
 )
-from tokenspeed_kernel.profile_utilization import GraphReplayCollector, ProfileStep
 
 
 def _from_env(model, model_id, device, *, eager):
@@ -1554,3 +1564,312 @@ def test_nccl_all_to_all_single_ws1_and_uneven_split_route(monkeypatch):
     assert meta_uneven["input_split_sizes"] == (3, 1)
     assert meta_uneven["output_split_sizes"] == (4, 2)
     assert len(route_calls) == 1 and route_calls[0]["protocol"] is None
+
+
+def test_repeatable_torch_step_limit_suffix_and_reset_collector_counters(tmp_path):
+    hw_path = tmp_path / "hw.json"
+    hw_path.write_text(
+        json.dumps(
+            {
+                "name": "Test GPU",
+                "compute_flops_per_second": {"bf16_tensor": 1e14},
+                "hbm_bytes_per_second": 1e12,
+                "source": "fixture",
+            }
+        )
+    )
+
+    class _Toy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = torch.nn.ModuleList([torch.nn.Linear(4, 4)])
+
+        def forward(self, x):
+            return self.layers[0](x)
+
+    out_dir = tmp_path / "repeat_out"
+    out_dir.mkdir()
+    cfg = UtilizationProfileConfig(
+        run_id="r-limit",
+        output_dir=str(out_dir),
+        hardware=str(hw_path),
+        layers="layers",
+        start_step=1,
+        num_steps=2,
+        max_scopes=64,
+        hbm_policy="logical_io_once",
+        backend="torch",
+        allow_repeatable_windows=True,
+    )
+    model = _Toy()
+    prof = RuntimeUtilizationProfile(
+        cfg, model=model, model_id="toy", rank=0, graph_enabled=False
+    )
+    x = torch.zeros((2, 4))
+    stale_step = None
+    reports = []
+    for win_idx in range(2):
+        prof.start_window()
+        for step_idx in range(1, 3):
+            step = prof.begin_step(
+                step=win_idx * 10 + step_idx,
+                request_ids=(f"req-{win_idx}-{step_idx}",),
+                pool_indices=(0,),
+            )
+            assert step is not None
+            with prof.iteration(step=win_idx * 10 + step_idx, identity=step):
+                _ = model(x)
+            ev = object()
+            step.bind_result_event(ev)
+            if win_idx == 0 and step_idx == 2:
+                # Hold one completion until after window 2 starts to verify epoch fencing.
+                stale_step = (step, ev)
+            else:
+                step.device_results_ready(ev)
+        if win_idx == 1 and stale_step is not None:
+            stale_step[0].device_results_ready(stale_step[1])
+        reports.append(prof.stop_window())
+
+    assert (out_dir / "rank-0.metrics.json").is_file()
+    assert (out_dir / "rank-0.w2.metrics.json").is_file()
+    # Window 2 counters must be reset (2 selected, 2 ready) and unaffected by window 1's late event.
+    assert reports[1]["selected_steps"] == 2
+    assert reports[1]["device_results_ready"] == 2
+    assert reports[1]["dropped_metadata"] == 0
+
+
+@pytest.mark.parametrize(
+    ("packed_cap", "live_q", "expect_invalidated"),
+    [
+        (12, 9, True),
+        (12, None, True),
+        (12, 12, False),
+    ],
+)
+def test_packed_adaptive_verify_replay_invalidates_costs_when_padded_or_unknown(
+    tmp_path, monkeypatch, packed_cap, live_q, expect_invalidated
+):
+    from dataclasses import asdict
+    from types import SimpleNamespace
+
+    from tokenspeed_kernel import profile_cupti
+    from tokenspeed_kernel.op_profile import OpRecord, TensorDescription
+
+    class _FakeExt:
+        def __init__(self):
+            self._ts = 1_000_000
+
+        def start_activity(self):
+            pass
+
+        def get_timestamp(self):
+            self._ts += 1000
+            return self._ts
+
+        def push_external_id(self, _eid):
+            pass
+
+        def pop_external_id(self):
+            return 0
+
+        def stop_and_flush(self):
+            return {
+                "kernels": [
+                    (
+                        "gemm_k",
+                        0,
+                        7,
+                        10_000,
+                        20_000,
+                        101,
+                        1,
+                        77,
+                        1,
+                        1,
+                        1,
+                        128,
+                        1,
+                        1,
+                        32,
+                        0,
+                        0,
+                    )
+                ],
+                "memcpys": [],
+                "memsets": [],
+                "external_corrs": {101: 1},
+                "clone_map": {77: 77},
+                "dropped_records": 0,
+                "parse_errors": 0,
+            }
+
+    monkeypatch.setattr(
+        profile_cupti,
+        "load_cupti_extension",
+        lambda: (_FakeExt(), "cupti.so", "cudart.so"),
+    )
+    hw_path = tmp_path / "hw.json"
+    hw_path.write_text(
+        json.dumps(
+            {
+                "name": "Test GPU",
+                "compute_flops_per_second": {"bf16_tensor": 1e14},
+                "hbm_bytes_per_second": 1e12,
+                "source": "fixture",
+            }
+        )
+    )
+
+    class _Toy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = torch.nn.ModuleList([torch.nn.Linear(16, 16)])
+
+        def forward(self, x):
+            return self.layers[0](x)
+
+    out_dir = tmp_path / "packed_out"
+    out_dir.mkdir()
+    cfg = UtilizationProfileConfig(
+        run_id="r-packed",
+        output_dir=str(out_dir),
+        hardware=str(hw_path),
+        layers="layers",
+        start_step=1,
+        num_steps=1,
+        max_scopes=64,
+        hbm_policy="logical_io_once",
+        backend="cupti",
+    )
+    prof = RuntimeUtilizationProfile(
+        cfg, model=_Toy(), model_id="toy", rank=0, graph_enabled=True
+    )
+    op_rec = OpRecord(
+        iter_id=0,
+        layer_id=0,
+        occurrence=0,
+        inner_id=0,
+        op_name="gemm.mm",
+        implementation="torch_mm",
+        cost_rule="torch_mm.v1",
+        trace_label="op0",
+        cpu_start_ns=0,
+        cpu_duration_ns=100,
+        error=None,
+        inputs={
+            "A": TensorDescription(
+                (packed_cap, 16),
+                "torch.bfloat16",
+                (16, 1),
+                "cuda:0",
+                2 * packed_cap * 16,
+            ),
+            "B": TensorDescription((16, 16), "torch.bfloat16", (16, 1), "cuda:0", 512),
+        },
+        outputs={
+            "return": TensorDescription(
+                (packed_cap, 16),
+                "torch.bfloat16",
+                (16, 1),
+                "cuda:0",
+                2 * packed_cap * 16,
+            ),
+        },
+        scalar_args={"compute_type": "bf16_tensor"},
+        tensor_values={},
+        autocast_enabled=False,
+    )
+    prof._captures[("packed", 4)] = SimpleNamespace(
+        capture_id="r-packed:r0:c1",
+        used=0,
+        storage=torch.empty(0, dtype=torch.uint8),
+        report={
+            "run_id": "r-packed",
+            "model_id": "toy",
+            "rank": 0,
+            "ops": [asdict(op_rec)],
+            "layers": [],
+            "graph_scopes": [
+                {
+                    "scope_id": 0,
+                    "parent_scope_id": None,
+                    "trace_label": "op0",
+                    "display_name": "op0",
+                    "graph_id": 1,
+                    "graph_node_ids": [77],
+                }
+            ],
+            "graph_node_types": [
+                {
+                    "graph_node_id": 77,
+                    "graph_id": 1,
+                    "cuda_graph_node_type": 0,
+                    "unavailable_reason": None,
+                }
+            ],
+            "observer_graph_node_ids": [],
+            "integer_snapshots": [],
+        },
+    )
+    prof.start_window()
+    step = prof.begin_step(
+        step=1, request_ids=("r0", "r1", "r2", "r3"), pool_indices=(0, 1, 2, 3)
+    )
+    with prof.iteration(step=1, identity=step):
+        with prof.replay(
+            graph_key=("packed", 4),
+            batch_size=4,
+            padded_batch_size=4,
+            query_width=4,
+            query_shard=None,
+            packed_query_capacity=packed_cap,
+            live_query_tokens=live_q,
+        ):
+            pass
+    prof.stop_window()
+    summary = json.loads((out_dir / "rank-0.cupti-utilization.json").read_text())
+    row = summary["scopes"][0]
+    if expect_invalidated:
+        assert row["mfu_total"] is None
+        assert "padded" in (row["mfu_missing_reason"] or "")
+    else:
+        assert row["mfu_total"] is not None and row["mfu_total"] > 0
+
+
+def test_profiler_stop_profile_does_not_retry_type_error(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.engine.profiler import Profiler
+
+    cfg_path = tmp_path / "cupti.json"
+    cfg_path.write_text(json.dumps({"backend": "cupti"}))
+    monkeypatch.setenv("TOKENSPEED_TIMELINE_CONFIG", str(cfg_path))
+    calls: list[str | None] = []
+
+    class _DeviceTypeError:
+        def utilization_backend(self):
+            return "cupti"
+
+        def stop_utilization_window(self, *, suffix=None):
+            calls.append(suffix)
+            raise TypeError("Object of type set is not JSON serializable")
+
+    prof = Profiler(
+        server_args=SimpleNamespace(enable_eplb=False),
+        device=_DeviceTypeError(),
+        attn_mapping=SimpleNamespace(has_dp=False, tp_rank=0, dp_rank=0),
+        sync_size=1,
+        sync_group=None,
+        host_spans=None,
+    )
+    prof.profiler_output_dir = str(tmp_path)
+    prof.profiler_activities = ["CPU", "GPU"]
+    prof.profile_id = "p2"
+    prof.profile_in_progress = True
+    prof.profiler_start_forward_ct = 1
+    prof._timeline_window_count = 2
+    monkeypatch.setattr(prof, "_profile_sync", lambda *, local_error=False: local_error)
+    out = prof.stop_profile()
+    assert out is not None and out.success is False
+    assert "not JSON serializable" in out.message
+    assert calls == ["p2"]

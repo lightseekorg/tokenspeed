@@ -33,9 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-VALID_ATTRIBUTION_GRANULARITIES = frozenset(
-    {"op_and_layer", "layer_only", "step_only"}
-)
+VALID_ATTRIBUTION_GRANULARITIES = frozenset({"op_and_layer", "layer_only", "step_only"})
 
 
 @runtime_checkable

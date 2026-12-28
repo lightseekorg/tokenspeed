@@ -32,12 +32,12 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm
+from tokenspeed_kernel.op_profile import OpProfile, profile_function
 from tokenspeed_kernel.ops.communication._cuda.symmetric_memory import (
     empty_owned_symmetric,
 )
 from tokenspeed_kernel.ops.communication.fabric import group_has_fabric, host_identity
 from tokenspeed_kernel.platform import pdl_enabled
-from tokenspeed_kernel.op_profile import OpProfile, profile_function
 from tokenspeed_kernel.profile_communication import record_communication_route
 from tokenspeed_kernel.registry import register_kernel
 from tokenspeed_kernel.signature import format_signatures

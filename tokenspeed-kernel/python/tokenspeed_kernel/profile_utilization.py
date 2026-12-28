@@ -111,7 +111,6 @@ _ROUTE = ("transport", "topology", "backend", "algorithm", "protocol")
 _ONE_SHOT = "trtllm_mnnvl_oneshot_remote_payload"
 _TWO_SHOT = "trtllm_mnnvl_twoshot_remote_payload"
 _LAMPORT_A2A = "tokenspeed_lamport_a2a_remote_payload"
-_NCCL_A2A = "nccl_all_to_all_remote_payload"
 _NVLINK_VERSIONS = (None, "1.0", "2.0", "2.2", "3.0", "3.1", "4.0", "5.0", "6.0")
 _PLACEHOLDER_TEXT = frozenset(
     ("", "unknown", "unavailable", "n/a", "auto", "not_recorded", "*")
@@ -518,7 +517,7 @@ class HardwareProfile:
                 cap.get("scope") != "per_rank"
                 or cap.get("direction") != "one_direction"
                 or cap.get("normalization")
-                not in {"nccl_tests_bus_bytes", _ONE_SHOT, _LAMPORT_A2A, _NCCL_A2A}
+                not in {"nccl_tests_bus_bytes", _ONE_SHOT, _LAMPORT_A2A}
                 or self.device["partition"] != "full_device"
             ):
                 raise ValueError(
@@ -536,19 +535,6 @@ class HardwareProfile:
             ):
                 raise ValueError(
                     "Lamport all-to-all directional payload model requires a single-node NVLink tokenspeed lamport route"
-                )
-            if cap["normalization"] == _NCCL_A2A and (
-                (
-                    cap["backend"],
-                    cap["algorithm"],
-                    cap["protocol"],
-                    cap["transport"],
-                    cap.get("placement"),
-                )
-                != ("nccl", "all_to_all", "sendrecv", "nvlink", "single_node")
-            ):
-                raise ValueError(
-                    "NCCL all-to-all directional payload model requires a single-node NVLink nccl sendrecv route"
                 )
             if cap["normalization"] == _ONE_SHOT and (
                 (
@@ -1674,16 +1660,11 @@ def _communication_utilization(
             "only NCCL-equivalent reference efficiency is available; selected route has no reviewed directional payload model"
         )
 
-    if capacity["normalization"] in (_LAMPORT_A2A, _NCCL_A2A):
-        is_nccl = capacity["normalization"] == _NCCL_A2A
-        expected_addr = (
-            "nvlink_peer_unicast_sendrecv" if is_nccl else "nvlink_peer_unicast_lamport"
-        )
-        expected_ws = "nccl" if is_nccl else "symm_mem"
+    if capacity["normalization"] == _LAMPORT_A2A:
         if (
-            obs.get("comm_payload_model") != capacity["normalization"]
-            or obs.get("comm_addressing") != expected_addr
-            or obs.get("comm_workspace") != expected_ws
+            obs.get("comm_payload_model") != _LAMPORT_A2A
+            or obs.get("comm_addressing") != "nvlink_peer_unicast_lamport"
+            or obs.get("comm_workspace") != "symm_mem"
             or metrics["communication_collectives"] != ["all_to_all"]
         ):
             return unavailable(
@@ -1693,29 +1674,16 @@ def _communication_utilization(
         remote_rate = metrics["busbw_bytes_per_second"]
         if not _positive(remote_bytes) or not _positive(remote_rate):
             return unavailable("all-to-all payload traffic unavailable")
-        result["communication_payload_model"] = (
-            {
-                "id": _NCCL_A2A,
-                "tx_definition": "(P-1)/P * S remote useful payload bytes sent to peer ranks via NCCL NVLink SendRecv",
-                "rx_definition": "(P-1)/P * S remote useful payload bytes received from peer ranks via NCCL NVLink SendRecv",
-                "unmodeled": [
-                    "cross-rank arrival skew / barrier wait",
-                    "NCCL channel control headers",
-                ],
-                "source": "nccl_all_to_all",
-            }
-            if is_nccl
-            else {
-                "id": _LAMPORT_A2A,
-                "tx_definition": "(P-1)/P * S remote useful payload bytes sent to peer ranks via NVLink P2P",
-                "rx_definition": "(P-1)/P * S remote useful payload bytes received from peer ranks via NVLink P2P",
-                "unmodeled": [
-                    "64-bit Lamport packet framing (32-bit epoch per 32-bit payload, 2x physical wire bytes)",
-                    "epoch polling and protocol control traffic",
-                ],
-                "source": "tokenspeed_lamport_a2a",
-            }
-        )
+        result["communication_payload_model"] = {
+            "id": _LAMPORT_A2A,
+            "tx_definition": "(P-1)/P * S remote useful payload bytes sent to peer ranks via NVLink P2P",
+            "rx_definition": "(P-1)/P * S remote useful payload bytes received from peer ranks via NVLink P2P",
+            "unmodeled": [
+                "64-bit Lamport packet framing (32-bit epoch per 32-bit payload, 2x physical wire bytes)",
+                "epoch polling and protocol control traffic",
+            ],
+            "source": "tokenspeed_lamport_a2a",
+        }
         _directional_metrics(
             result,
             capacity,
@@ -2502,6 +2470,7 @@ class ProfileStep:
         self.step_id = f"{run_id}:r{rank}:s{serving_step}"
         self.request_ids, self.pool_indices = request_ids, pool_indices
         self._on_ready = on_ready
+        self.window_epoch: int | None = getattr(owner, "window_epoch", None)
         self.capture = self.shared_eager_backend = self.unavailable_reason = None
         self._event = self.device_ready_sequence = None
         self._ready, self.geometry = False, {}
@@ -2568,10 +2537,20 @@ class GraphReplayCollector:
     def __init__(self, *, profile_config_sha256: str | None = None):
         self._profile_config_sha256 = profile_config_sha256
         self._lock = threading.Lock()
+        self.window_epoch = 0
         self.records: list[dict[str, Any]] = []
         self.selected_steps = self.device_ready_steps = self.shared_eager_steps = (
             self.dropped_metadata
         ) = 0
+
+    def reset_window(self) -> int:
+        with self._lock:
+            self.window_epoch += 1
+            self.records.clear()
+            self.selected_steps = self.device_ready_steps = self.shared_eager_steps = (
+                self.dropped_metadata
+            ) = 0
+            return self.window_epoch
 
     def record_selected_step(self) -> None:
         with self._lock:
@@ -2579,6 +2558,8 @@ class GraphReplayCollector:
 
     def persist_ready(self, step: ProfileStep) -> None:
         with self._lock:
+            if step.window_epoch is not None and step.window_epoch != self.window_epoch:
+                return
             self.device_ready_steps += 1
             step.device_ready_sequence = self.device_ready_steps
             row = step.ready_record()

@@ -51,6 +51,19 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 # runtime and kernel modules requires a detected device platform.
 register_cuda_ci(est_time=60, suite="runtime-1gpu")
 
+from tokenspeed_kernel.ops import gemm as gemm_module  # noqa: E402
+from tokenspeed_kernel.ops import moe as moe_module  # noqa: E402
+from tokenspeed_kernel.ops import tuning as tuning_module  # noqa: E402
+from tokenspeed_kernel.ops.gemm import flashinfer as fi_gemm_module  # noqa: E402
+from tokenspeed_kernel.ops.gemm import triton as gemm_triton_module  # noqa: E402
+from tokenspeed_kernel.ops.moe import flashinfer as mxfp4_module  # noqa: E402
+from tokenspeed_kernel.platform import current_platform  # noqa: E402
+from tokenspeed_kernel.registry import KernelRegistry, KernelSpec  # noqa: E402
+from tokenspeed_kernel.selection import (  # noqa: E402
+    SelectedKernel,
+    kernel_override,
+)
+
 from tokenspeed.runtime.configs.model_config import ModelConfig  # noqa: E402
 from tokenspeed.runtime.execution import model_executor as executor_module  # noqa: E402
 from tokenspeed.runtime.execution.model_executor import (  # noqa: E402
@@ -74,18 +87,6 @@ from tokenspeed.runtime.utils import server_args as server_args_module  # noqa: 
 from tokenspeed.runtime.utils.server_args import ServerArgs  # noqa: E402
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import (  # noqa: E402
     TorchMemorySaverAdapter,
-)
-from tokenspeed_kernel.ops import gemm as gemm_module  # noqa: E402
-from tokenspeed_kernel.ops import moe as moe_module  # noqa: E402
-from tokenspeed_kernel.ops import tuning as tuning_module  # noqa: E402
-from tokenspeed_kernel.ops.gemm import flashinfer as fi_gemm_module  # noqa: E402
-from tokenspeed_kernel.ops.gemm import triton as gemm_triton_module  # noqa: E402
-from tokenspeed_kernel.ops.moe import flashinfer as mxfp4_module  # noqa: E402
-from tokenspeed_kernel.platform import current_platform  # noqa: E402
-from tokenspeed_kernel.registry import KernelRegistry, KernelSpec  # noqa: E402
-from tokenspeed_kernel.selection import (  # noqa: E402
-    SelectedKernel,
-    kernel_override,
 )
 
 
@@ -2417,8 +2418,9 @@ def test_startup_warmup_runs_on_the_serving_stream_only_on_npu(monkeypatch, is_n
 def test_extend_warmup_scores_full_vocab_before_serving(
     prefill_only, enabled, invalid_vocab
 ):
-    from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
     from tokenspeed_kernel.ops.sampling import FullVocabTopK
+
+    from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
 
     class WarmupScorer(FullVocabTopK):
         def __init__(self):

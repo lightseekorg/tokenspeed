@@ -1975,7 +1975,7 @@ def test_h200_sxm_hardware_profile_validates_peaks_and_nvlink():
         }
     )
     assert validated.selection["status"] == "explicit_selection_checked"
-    assert len(profile.communication_capacities) == 6
+    assert len(profile.communication_capacities) == 5
     assert all(
         c["bytes_per_second"] == 450_000_000_000 and c["active_link_count"] == 18
         for c in profile.communication_capacities
@@ -2284,9 +2284,8 @@ def test_pr2588_review_regressions():
         len(rsag) == 1
         and rsag[0]["nvlink_board"]["pci_device_id"] == 0x233510DE
         and rsag[0]["link_generation"] == "4.0"
-        and set(a2a) == {"lamport", "sendrecv"}
+        and set(a2a) == {"lamport"}
         and a2a["lamport"]["normalization"] == "tokenspeed_lamport_a2a_remote_payload"
-        and a2a["sendrecv"]["normalization"] == "nccl_all_to_all_remote_payload"
     )
 
     # 6. Registry deferred profile re-registration & snapshot/restore
@@ -3540,7 +3539,7 @@ def test_nccl_all_to_all_cost_and_directional_utilization():
     assert cost_r1.communication.bus_bytes == pytest.approx(100 * row_bytes)
 
 
-def test_nccl_all_to_all_route_requires_transport_evidence_and_honors_p2p_disable(
+def test_nccl_all_to_all_route_leaves_directional_transport_unavailable(
     monkeypatch,
 ):
     from tokenspeed_kernel import profile_communication as comm
@@ -3557,38 +3556,20 @@ def test_nccl_all_to_all_route_requires_transport_evidence_and_honors_p2p_disabl
             "comm_placement": "single_node",
         },
     )
-
-    def _capture_route(**kwargs):
-        meta: dict[str, object] = {}
-        monkeypatch.setattr(comm, "current_op_metadata", lambda: meta)
-        comm.record_communication_route(
-            ranks=(0, 1),
-            group_name="ep",
-            backend="nccl",
-            workspace="nccl",
-            algorithm="all_to_all",
-            protocol="sendrecv",
-            **kwargs,
-        )
-        return meta
-
-    monkeypatch.delenv("NCCL_P2P_DISABLE", raising=False)
-    monkeypatch.delenv("NCCL_P2P_LEVEL", raising=False)
-    # Without explicit transport evidence, do not claim NVLink peer transport.
-    meta_no_evidence = _capture_route()
-    assert "comm_transport" not in meta_no_evidence
-    assert "comm_payload_model" not in meta_no_evidence
-
-    # With explicit transport evidence and P2P enabled, NVLink peer model attaches.
-    meta_verified = _capture_route(transport_evidence="nvlink_p2p")
-    assert meta_verified["comm_transport"] == "nvlink"
-    assert meta_verified["comm_payload_model"] == "nccl_all_to_all_remote_payload"
-
-    # With NCCL_P2P_DISABLE=1, NVLink peer transport must be withheld.
-    monkeypatch.setenv("NCCL_P2P_DISABLE", "1")
-    meta_disabled = _capture_route(transport_evidence="nvlink_p2p")
-    assert "comm_transport" not in meta_disabled
-    assert "comm_payload_model" not in meta_disabled
+    meta: dict[str, object] = {}
+    monkeypatch.setattr(comm, "current_op_metadata", lambda: meta)
+    comm.record_communication_route(
+        ranks=(0, 1),
+        group_name="ep",
+        backend="nccl",
+        workspace=None,
+        algorithm="all_to_all",
+        protocol=None,
+    )
+    assert meta["comm_backend"] == "nccl"
+    assert meta["comm_algorithm"] == "all_to_all"
+    assert "comm_transport" not in meta
+    assert "comm_payload_model" not in meta
 
 
 def test_grouped_experts_kernel_routing_divides_by_groups_and_respects_compute_contract():

@@ -24,13 +24,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import socket
 import uuid
 
 import torch
 import torch.distributed as dist
-
 from tokenspeed_kernel.op_profile import (
     OpProfile,
     current_op_metadata,
@@ -296,16 +294,6 @@ def _group_observation(ranks: tuple[int, ...], group_name) -> dict:
     return obs
 
 
-def _nccl_p2p_disabled() -> bool:
-    disable = os.environ.get("NCCL_P2P_DISABLE", "").strip().lower()
-    if disable in {"1", "true", "yes"}:
-        return True
-    level = os.environ.get("NCCL_P2P_LEVEL", "").strip().upper()
-    if level and level not in {"NVL", "5"}:
-        return True
-    return False
-
-
 def record_communication_route(
     *,
     ranks: tuple[int, ...],
@@ -314,7 +302,6 @@ def record_communication_route(
     workspace: str | None,
     algorithm: str | None,
     protocol: str | None,
-    transport_evidence: str | None = None,
 ) -> None:
     """Attach cached in-memory rank/topology info and this op's selected route."""
     if (metadata := current_op_metadata()) is None:
@@ -351,24 +338,6 @@ def record_communication_route(
             comm_addressing="nvlink_peer_unicast_lamport",
             comm_normalization="tokenspeed_lamport_a2a_remote_payload",
             comm_payload_model="tokenspeed_lamport_a2a_remote_payload",
-        )
-    elif (
-        (backend, workspace, algorithm, protocol, topo)
-        == (
-            "nccl",
-            "nccl",
-            "all_to_all",
-            "sendrecv",
-            "single_node_nvswitch",
-        )
-        and transport_evidence == "nvlink_p2p"
-        and not _nccl_p2p_disabled()
-    ):
-        metadata.update(
-            comm_transport="nvlink",
-            comm_addressing="nvlink_peer_unicast_sendrecv",
-            comm_normalization="nccl_all_to_all_remote_payload",
-            comm_payload_model="nccl_all_to_all_remote_payload",
         )
     elif (
         (backend, workspace, protocol) == ("trtllm", "mnnvl", "mnnvl")
