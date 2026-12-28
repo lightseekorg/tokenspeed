@@ -86,20 +86,30 @@ arithmetic and residual scan, replacing the batch gather with 64-bit row
 addressing so every sampling backend (chain, block, synthetic, and full) reads
 the proposal pool directly without a gather buffer.
 
-For draft-probability chain verification at large vocabularies
-(`vocab_size >= 32768` and `2 <= num_draft <= 8`),
+For draft-probability chain verification with `vocab_size >= 32768`,
+`2 <= num_draft <= 8` and at most 65535 vocabulary tiles,
 `tokenspeed_kernel.ops.sampling.cuda.chain_speculative_sampling_target_only`
-dispatches to a three-launch tiled Triton path (`BLOCK_V = 4096`) with PDL
-synchronization and `evict_first` streaming loads instead of FlashInfer's
-single-CTA-per-row loop. Launch 1 evaluates per-row prefix acceptance; launch 2
-parallelizes per-tile `max(q - p, 0)` (or bonus `q`) mass reductions across
-`(batch_size, tiles)` CTAs; launch 3 locates the winning tile and draws the
-final token with 64-bit row/slot offsets and fresh per-call `tile_mass`
-scratch, reserving `vocab_size - 1` for genuinely zero residual mass and
-falling back on FP32 scan misses to the last positive tile and token. Because
-every row reduces over fixed tiles independently of batch size, the path is
-batch-invariant across all row counts. Smaller vocabularies and target-only
-verification stay on the FlashInfer CUDA kernel.
+dispatches three Triton kernels with optional PDL synchronization. The first
+evaluates prefix acceptance per row. The second uses `evict_first` loads to
+sum `max(target - draft, 0)` or bonus target probabilities per tile. The third
+reads the per-call `tile_mass` scratch, locates the winning tile and draws the
+final token. The last two kernels use 4 warps and fixed 2048-token tiles to
+limit FP64 scan cost and keep reductions independent of batch size.
+Other geometries and target-only verification use the FlashInfer CUDA kernel.
+Its probabilistic acceptance step rejects zero-probability proposals even
+when the coin is zero. The explicit direct-accept threshold is unchanged.
+
+For residual and bonus draws, the CUDA chain kernel, tiled Triton path and
+`chain_verify_draft_probs` accumulate FP32 weights in FP64, including tile
+masses, the scaled draw and the inclusive CDF. This keeps small tail increments
+visible after a large prefix. The first positive weight with `CDF > draw`
+wins. If a tile sum crosses the draw but the scan misses due to rounding,
+the last positive token in that tile wins. If no tile crosses, the last
+positive token in the row wins. FP32 rounding can leave no positive
+residual after rejecting a recorded proposal. In that
+case all three paths select the lowest token ID maximizing the target
+probability. Empty FlashInfer rows without a valid proposal or positive
+target retain `vocab_size - 1`.
 
 When a `DeferredTargetProbs` descriptor accompanies `target_probs` (via
 `try_verify_softmax_deferred` and `triton_large_vocab_softmax_deferred`),

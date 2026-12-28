@@ -220,6 +220,22 @@ def _row_coin(seed, offset, lane, COIN_SALT: tl.constexpr):
     return tl.rand(tl.randint(seed, COIN_SALT + offset), lane)
 
 
+@triton.jit
+def _empty_residual_target_mode(p_row, vocab_size, BLOCK: tl.constexpr):
+    """Find the target maximum and its lowest token ID on a rounded-away residual."""
+    best = tl.full((), float("-inf"), tl.float32)
+    best_id = tl.full((), 0, tl.int32)
+    for start in range(0, vocab_size, BLOCK):
+        cols = start + tl.arange(0, BLOCK)
+        p = tl.load(p_row + cols, mask=cols < vocab_size, other=float("-inf"))
+        block_best = tl.max(p, axis=0)
+        block_id = tl.min(tl.where(p == block_best, cols, 2147483647), axis=0)
+        better = block_best > best
+        best_id = tl.where(better, block_id, best_id)
+        best = tl.where(better, block_best, best)
+    return best, best_id
+
+
 @triton.jit(
     do_not_specialize=[
         "num_tokens",
@@ -293,52 +309,44 @@ def _chain_verify_draft_probs_kernel(
     q_cols = tl.where(pos < num_tokens - 1, vocab_size, 0)
     coin = _row_coin(seed, offset + pos, tl.full((), 1, tl.int32), COIN_SALT)
     cols = tl.arange(0, BLOCK)
-    total = tl.zeros((BLOCK,), tl.float32)
+    # A single FP32 step near the mode can span hundreds of tail tokens.
+    # Widen before the reductions so the threshold and the scan agree.
+    total = tl.zeros((BLOCK,), tl.float64)
     for start in range(0, vocab_size, BLOCK):
         mask = start + cols < vocab_size
         p = tl.load(p_row + start + cols, mask=mask, other=0.0)
         q = tl.load(q_row + start + cols, mask=start + cols < q_cols, other=0.0)
         q = tl.where(q > reject_threshold, 0.0, q)
-        total += tl.maximum(p - q, 0.0)
-    target = coin * tl.sum(total, axis=0)
+        total += tl.maximum(p - q, 0.0).to(tl.float64)
+    target = coin.to(tl.float64) * tl.sum(total, axis=0)
 
     # Inverse CDF: the first token whose running sum passes the target; the
     # last positive token when rounding leaves the target unreached.
     token = tl.full((), -1, tl.int32)
     last_positive = tl.full((), -1, tl.int32)
-    running = tl.zeros((), tl.float32)
+    running = tl.zeros((), tl.float64)
     start = tl.full((), 0, tl.int32)
     while (token < 0) & (start < vocab_size):
         mask = start + cols < vocab_size
         p = tl.load(p_row + start + cols, mask=mask, other=0.0)
         q = tl.load(q_row + start + cols, mask=start + cols < q_cols, other=0.0)
         q = tl.where(q > reject_threshold, 0.0, q)
-        r = tl.maximum(p - q, 0.0)
-        cum = running + tl.cumsum(r, axis=0)
-        hit = (r > 0.0) & (cum > target)
-        first_hit = tl.min(tl.where(hit, start + cols, 2147483647), axis=0)
-        token = tl.where(first_hit < 2147483647, first_hit, token)
+        r = tl.maximum(p - q, 0.0).to(tl.float64)
+        end = running + tl.sum(r, axis=0)
         last_positive = tl.maximum(
             last_positive, tl.max(tl.where(r > 0.0, start + cols, -1), axis=0)
         )
-        running += tl.sum(r, axis=0)
+        if end > target:
+            # Do not advance past the crossing tile on a rounded scan miss.
+            cum = running + tl.cumsum(r, axis=0)
+            hit = (r > 0.0) & (cum > target)
+            first_hit = tl.min(tl.where(hit, start + cols, 2147483647), axis=0)
+            token = tl.where(first_hit < 2147483647, first_hit, last_positive)
+        running = end
         start += BLOCK
     token = tl.where(token < 0, last_positive, token)
     if token < 0:
-        # p <= q everywhere only through rounding: take the target's mode.
-        best = tl.full((), float("-inf"), tl.float32)
-        best_id = tl.full((), 0, tl.int32)
-        for start2 in range(0, vocab_size, BLOCK):
-            mask = start2 + cols < vocab_size
-            p = tl.load(p_row + start2 + cols, mask=mask, other=float("-inf"))
-            block_best = tl.max(p, axis=0)
-            block_id = tl.min(
-                tl.where(p == block_best, start2 + cols, 2147483647), axis=0
-            )
-            better = block_best > best
-            best_id = tl.where(better, block_id, best_id)
-            best = tl.where(better, block_best, best)
-        token = best_id
+        _, token = _empty_residual_target_mode(p_row, vocab_size, BLOCK)
     tl.store(predicts_ptr + row0 + pos, token)
 
 

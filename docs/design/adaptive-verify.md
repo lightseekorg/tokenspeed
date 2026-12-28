@@ -165,9 +165,9 @@ retain copy storage but have no references back to the drafter.
 
 The NVIDIA CuTe packed verifier uses the exact `max(p - q, 0)` residual and
 falls back to the target row's lowest-index argmax when its residual mass is
-zero. Native FlashInfer keeps its existing `d - 1` zero-residual boundary
-handling, while Ascend packed verification samples from the complete target
-distribution `p` in that case.
+zero. Native FlashInfer does the same for a rejected proposal with positive
+draft probability and a nonempty target. Ascend packed verification samples
+from the complete target distribution `p` in that case.
 
 Initial DFlash packed MHA admission is restricted to SM90 (Hopper) GPUs
 (`current_platform().is_hopper`); SM100 (Blackwell) and other GPU architectures

@@ -47,6 +47,7 @@ from tokenspeed_kernel.ops.sampling.flashinfer import (
     try_verify_softmax,
     try_verify_softmax_deferred,
 )
+from tokenspeed_kernel.ops.sampling.triton import chain_verify_draft_probs
 from tokenspeed_kernel.ops.sampling.triton.large_vocab_softmax import (
     _triton_softmax_pass1,
     _triton_softmax_pass2_deferred,
@@ -654,6 +655,8 @@ def test_chain_verify_tiled_triton_matches_flashinfer(
             diff = q_row
         if diff.sum().item() > 0.0:
             assert diff[tok].item() > 0.0
+        elif acc < num_draft - 1 and d_row[cands[row, acc + 1]] > 0 and q_row.max() > 0:
+            assert tok == q_row.argmax().item()
         else:
             assert tok == vocab - 1
 
@@ -768,6 +771,30 @@ def test_chain_verify_tiled_triton_batch_invariant_and_no_recompile() -> None:
         graph.reset()
 
 
+def test_chain_verify_vocab_exceeds_tile_grid() -> None:
+    """At 2048 tokens per tile, 2**27 tokens would require 65536 CTAs in grid.y."""
+    if torch.cuda.mem_get_info()[0] < 2 * (1 << 30):
+        pytest.skip("requires 1 GiB for two large vocabulary rows")
+    vocab = 1 << 27
+    probs = torch.zeros((1, 2, vocab), dtype=torch.float32, device="cuda")
+    probs[0, 0, 1] = 1.0
+    probs[0, 1, -2] = 1.0
+    predicts = torch.full((2,), -1, dtype=torch.int32, device="cuda")
+    chain_speculative_sampling_target_only(
+        predicts=predicts,
+        accept_index=torch.full((1, 2), -1, dtype=torch.int32, device="cuda"),
+        accept_token_num=torch.empty(1, dtype=torch.int32, device="cuda"),
+        candidates=torch.tensor([[0, 1]], dtype=torch.int32, device="cuda"),
+        uniform_samples=torch.full((1, 2), 0.5, device="cuda"),
+        uniform_samples_for_final_sampling=torch.full((1,), 0.5, device="cuda"),
+        target_probs=probs,
+        draft_probs=probs,
+        use_draft_prob=True,
+        reject_draft_prob_threshold=1.0,
+    )
+    assert predicts.tolist() == [1, vocab - 2]
+
+
 def test_chain_verify_tiled_triton_uses_int64_pool_offsets() -> None:
     """Slot offsets exceeding 2^31 FP32 elements address the far end safely."""
     vocab, num_draft, bs = 32768, 4, 2
@@ -856,13 +883,219 @@ def test_chain_verify_tiled_triton_rejects_invalid_threshold(
         )
 
 
+def _crossing_tile_weights():
+    # Exactly normalized FP32 inputs. The first five weights sum to 0.5
+    # exactly. The sixth crosses the draw, but its increment is below one
+    # FP64 ULP. The tile reduction and scan can round in opposite directions.
+    return torch.tensor(
+        [
+            0.5 - 2.0**-25,
+            2.0**-25 - 2.0**-49,
+            2.0**-49 - 2.0**-54,
+            2.0**-55,
+            2.0**-55,
+            3 * 2.0**-56,
+            0.5 - 2.0**-25,
+            2.0**-25 - 2.0**-49,
+            2.0**-49 - 3 * 2.0**-56,
+        ],
+        dtype=torch.float32,
+        device="cuda",
+    )
+
+
+@pytest.mark.parametrize("deterministic", [True, False])
+@pytest.mark.parametrize("use_draft_prob", [True, False])
+def test_chain_verify_cuda_rounding_never_emits_masked_token(
+    deterministic: bool,
+    use_draft_prob: bool,
+) -> None:
+    """A rounded prefix must not leave the output at the masked last ID."""
+    bs, width, vocab = 6, 8, 163840
+    draft = torch.zeros((bs, width, vocab), dtype=torch.float32, device="cuda")
+    draft[:, :, 3] = 1.0
+    target = draft.clone()
+    # Alternate immediate rejection and a full chain followed by a bonus draw.
+    rows = torch.arange(bs, device="cuda")
+    pos = (rows % 2) * (width - 1)
+    target[rows, pos, 3] = 0.0
+    # Separate the four weights across vector lanes. In FP32 the block sum
+    # reaches 1, but the deterministic scan can round all four prefixes to u.
+    u = 1.0 - 2.0**-24
+    target[rows[:4], pos[:4], :16:4] = torch.tensor(
+        [u, 3 * 2.0**-27, 3 * 2.0**-27, 2.0**-26], device="cuda"
+    )
+    # On a scan miss in the crossing tile, do not jump ahead to ID 5002.
+    ids = torch.tensor([0, 1, 2, 4, 8, 12, 5000, 5001, 5002], device="cuda")
+    target[rows[4:, None], pos[4:, None], ids] = _crossing_tile_weights()
+    candidates = torch.full((bs, width), 3, dtype=torch.int32, device="cuda")
+    predicts = torch.full_like(candidates, -1)
+    accepted = torch.empty(bs, dtype=torch.int32, device="cuda")
+    # Call the CUDA binding directly, bypassing the large-vocabulary Triton path.
+    flashinfer_chain_verify(
+        predicts=predicts.view(-1),
+        accept_index=torch.full_like(candidates, -1),
+        accept_token_num=accepted,
+        candidates=candidates,
+        # A zero coin must still reject a masked candidate in target-only mode.
+        uniform_samples=torch.full(
+            (bs, width), 0.5 if use_draft_prob else 0.0, device="cuda"
+        ),
+        uniform_samples_for_final_sampling=torch.tensor(
+            [u, u, 1.0, 1.0, 0.5, 0.5], device="cuda"
+        ),
+        target_probs=target,
+        draft_probs=draft if use_draft_prob else None,
+        deterministic=deterministic,
+        use_draft_prob=use_draft_prob,
+        reject_draft_prob_threshold=1.0,
+    )
+    torch.testing.assert_close(accepted, pos.int())
+    assert predicts[rows, pos].tolist() == [4, 4, 12, 12, 12, 12]
+
+
+@pytest.mark.parametrize("backend", ["cuda", "tiled"])
+def test_chain_verify_empty_residual_uses_target_mode(backend: str) -> None:
+    """FP32 rounding can leave a real rejected proposal with no positive residual."""
+    bs, width, vocab = 4, 8, 32772
+    step = 4
+    ulp = 2.0**-24
+    target = torch.zeros((bs, width, vocab), dtype=torch.float32, device="cuda")
+    target[:, :step, 2] = 1.0
+    candidates = torch.full((bs, width), 2, dtype=torch.int32, device="cuda")
+    candidates[:, step + 1] = 1
+    # A mode before the rejected token, a tie across tiles, and a mode in
+    # the partial final tile. The last row has no proposal at token 1.
+    low, high = 4099, vocab - 2
+    target[0, step, 0] = target[2, step, high] = 0.5 + ulp
+    target[0, step, 1] = target[2, step, 1] = 0.5 - ulp
+    target[1, step, [low, high]] = 0.5
+    candidates[1, step + 1] = high
+    target[3, step, 50] = 1.0
+    draft = target.clone()
+    draft[0, step, 1] = draft[2, step, 1] = 0.5
+    draft[1, step, high] = 0.5 + ulp
+
+    predicts = torch.full_like(candidates, -1)
+    accepted = torch.empty(bs, dtype=torch.int32, device="cuda")
+    verify = (
+        flashinfer_chain_verify
+        if backend == "cuda"
+        else chain_speculative_sampling_target_only
+    )
+    with recorded_triton_launches() as launched:
+        verify(
+            predicts=predicts.view(-1),
+            accept_index=torch.full_like(candidates, -1),
+            accept_token_num=accepted,
+            candidates=candidates,
+            uniform_samples=torch.full((bs, width), 1.0 - ulp, device="cuda"),
+            uniform_samples_for_final_sampling=torch.full((bs,), 0.5, device="cuda"),
+            target_probs=target,
+            draft_probs=draft.flip(0),
+            draft_pool_indices=torch.arange(
+                bs - 1, -1, -1, dtype=torch.int32, device="cuda"
+            ),
+            use_draft_prob=True,
+            reject_draft_prob_threshold=2.0,
+        )
+    if backend == "tiled":
+        assert "_triton_chain_verify_sample" in launched
+    assert accepted.tolist() == [step] * bs
+    assert predicts[:, :step].eq(2).all()
+    assert predicts[:, step].tolist() == [0, low, high, vocab - 1]
+
+
+@pytest.mark.parametrize("backend", ["flashinfer", "triton_full"])
+def test_chain_verify_resolves_small_tail_probabilities(backend: str) -> None:
+    """Resolve tiny weights both within the head tile and in distant tiles."""
+    tail_rows, width, vocab = 128, 8, 163840
+    bs = tail_rows + 4
+    rows = torch.arange(bs, device="cuda")
+    slots = (rows % 2).int()
+    pos = slots.long() * (width - 1)
+    # A one-hot proposal outside the sampled row forces rejection at row 0
+    # or acceptance of all seven drafts before a bonus draw.
+    draft = torch.zeros((2, width, vocab), dtype=torch.float32, device="cuda")
+    draft[:, :, 6] = 1.0
+    target = torch.zeros((bs, width, vocab), dtype=torch.float32, device="cuda")
+    target[:, :, 6] = 1.0
+    target[rows, pos, 6] = 0.0
+
+    # At the top of the FP32 range below 1, one ULP spans about 1,016
+    # tail tokens. All probabilities and coins are exactly representable.
+    step = 2.0**-24
+    start, size = 16384, 131072
+    mass = (tail_rows + 1) * step
+    tail = rows[:tail_rows]
+    inside = (tail + 1).float() * step
+    # Triton draws internally. Hold the lane-1 coin at 0.5 and shift
+    # the head mass to sweep the same positions in the uniform tail.
+    coins = torch.full((bs,), 0.5, device="cuda")
+    if backend == "flashinfer":
+        coins[:tail_rows] = 1.0 - mass + inside
+    head = coins[:tail_rows] - inside
+    target[tail, pos[:tail_rows], 0] = head
+    target[tail, pos[:tail_rows], start : start + size] = mass / size
+    target[tail, pos[:tail_rows], -1] = 1.0 - head - mass
+    # In FP32, 0.5 + 2^-26 rounds to 0.5, skipping token 1 in the local scan.
+    target[rows[-4:-2], pos[-4:-2], :4] = torch.tensor(
+        [0.5, 2.0**-26, 0.5 - 2.0**-25, 2.0**-26], device="cuda"
+    )
+    # Put the tiny weights in different reduction lanes for Triton's layout.
+    ids = torch.tensor([0, 1, 2, 4, 5, 8, 5000, 5001, 5002], device="cuda")
+    target[rows[-2:, None], pos[-2:, None], ids] = _crossing_tile_weights()
+
+    candidates = torch.full((bs, width), 6, dtype=torch.int32, device="cuda")
+    predicts = torch.full_like(candidates, -1)
+    accept_index = torch.full_like(candidates, -1)
+    accepted = torch.empty(bs, dtype=torch.int32, device="cuda")
+    if backend == "flashinfer":
+        with recorded_triton_launches() as launched:
+            chain_speculative_sampling_target_only(
+                predicts=predicts.view(-1),
+                accept_index=accept_index,
+                accept_token_num=accepted,
+                candidates=candidates,
+                uniform_samples=torch.full((bs, width), 0.5, device="cuda"),
+                uniform_samples_for_final_sampling=coins,
+                target_probs=target,
+                draft_probs=draft,
+                use_draft_prob=True,
+                reject_draft_prob_threshold=1.0,
+                draft_pool_indices=slots,
+            )
+        assert "_triton_chain_verify_sample" in launched
+    else:
+        # The residual/bonus key is the request offset plus the accepted count.
+        seeds = torch.full((2,), 20261112, dtype=torch.int64, device="cuda")
+        offsets = torch.tensor([3191729, 3191729 - (width - 1)], device="cuda")
+        chain_verify_draft_probs(
+            target.view(-1, vocab),
+            draft,
+            candidates,
+            slots,
+            seeds,
+            offsets,
+            predicts.view(-1),
+            accept_index,
+            accepted,
+            reject_threshold=1.0,
+        )
+    torch.testing.assert_close(accepted, pos.int())
+    cdf = torch.arange(1, size + 1, dtype=torch.float64) * (mass / size)
+    expected = start + torch.searchsorted(cdf, inside.cpu().double(), right=True)
+    drawn = predicts[rows, pos].cpu()
+    torch.testing.assert_close(drawn[:tail_rows], expected.int())
+    assert drawn[tail_rows:].tolist() == [1, 1, 8, 8]
+
+
 def test_chain_verify_tiled_triton_boundary_draw_never_emits_masked_token() -> None:
-    """Scan-miss boundary coins emit positive tokens; zero mass emits V - 1."""
+    """Boundary draws select exact tokens and preserve the missing-proposal sentinel."""
     vocab, num_draft, bs = 32768, 2, 4
     tp = torch.zeros((bs, num_draft, vocab), dtype=torch.float32, device="cuda")
     dp = torch.zeros((bs, num_draft, vocab), dtype=torch.float32, device="cuda")
-    # Row 0: four tiles with masses [0.5, 2^-25, 2^-25, 0.5 - 2^-24], coin 0.5,
-    # and masked vocab - 1. Rounding inside tile 2 must never emit vocab - 1.
+    # Row 0: the first nonempty tile after the 0.5 prefix must win.
     tile_tokens = [10, 8192 + 10, 16384 + 10, 24576 + 10]
     tp[0, 0, tile_tokens] = torch.tensor(
         [0.5, 2.0**-25, 2.0**-25, 0.5 - 2.0**-24],
@@ -872,7 +1105,7 @@ def test_chain_verify_tiled_triton_boundary_draw_never_emits_masked_token() -> N
     # Row 1 and Row 2: near-1.0 and 1.0 coins with masked vocab - 1.
     tp[1, 0, [100, 16400]] = torch.tensor([0.25, 0.75], device="cuda")
     tp[2, 0, [200, 24600]] = torch.tensor([0.4, 0.6], device="cuda")
-    # Row 3: genuinely zero residual mass (q == p) must fall back to vocab - 1.
+    # Row 3: both laws assign zero to the proposed ID, so keep the sentinel.
     tp[3, 0, 50] = 1.0
     dp[3, 0, 50] = 1.0
     # Force rejection at step 0 on every row by drafting a zero-target token.
@@ -902,8 +1135,7 @@ def test_chain_verify_tiled_triton_boundary_draw_never_emits_masked_token() -> N
     )
     assert accept_num.tolist() == [0, 0, 0, 0]
     drawn = predicts.view(bs, num_draft)[:, 0].tolist()
-    assert drawn[0] in tile_tokens
-    assert tp[0, 0, drawn[0]].item() > 0.0
+    assert drawn[0] == tile_tokens[1]
     assert drawn[1] == 16400
     assert drawn[2] == 24600
     assert drawn[3] == vocab - 1
@@ -912,7 +1144,7 @@ def test_chain_verify_tiled_triton_boundary_draw_never_emits_masked_token() -> N
 def test_chain_verify_tiled_triton_coin_selects_expected_token_across_tiles() -> None:
     """Zero and nonzero coins select the exact CDF token across all tiles."""
     vocab, num_draft = 32768, 2
-    # Exact dyadic residual weights across four 8192-wide tiles (total = 0.5).
+    # Exact dyadic residual weights in separated tiles (total = 0.5).
     residual_tokens = [17, 4099, 8192 + 31, 16384 + 5, 16384 + 5000, 24576 + 9]
     residual_weights = [0.0625, 0.0625, 0.125, 0.0625, 0.0625, 0.125]
     # Coins sit strictly inside each token's CDF interval, off boundaries.
@@ -2777,6 +3009,6 @@ def test_chain_verify_deferred_zero_residual_falls_back_to_target_support() -> N
     )
     assert accept_num.tolist() == [0, 0, 0]
     drawn = predicts.view(bs, num_draft)[:, 0].tolist()
-    assert drawn[0] in allowed
+    assert drawn[0] == min(allowed)  # Match the materialized path on tied maxima.
     assert drawn[1] == 17
     assert drawn[2] == vocab - 1
