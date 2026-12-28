@@ -192,12 +192,18 @@ def woa_stage(mb, task, ops, FROM_CORE: gl.constexpr, STAGE: gl.constexpr):
     )
     width: gl.constexpr = O_RANK * (8 // schedule.dims(mb.plan).world)
     if FROM_CORE and R <= 8:
-        # One atc task's flag throttles the poll; then the group's tagged
-        # pairs (core.atc_stage) straight into LDS.
+        # Wave w (row w of shared.poll_steps) waits for its row's atc tasks
+        # (a flag pair each), then polls the row's tagged pairs
+        # (core.atc_stage) straight into LDS: a row's pull starts when its
+        # own atc tasks end, not past the last row's.
         HB: gl.constexpr = 64 // schedule.dims(mb.plan).world // core.BLOCK_H
         DB: gl.constexpr = schedule.stage_tasks(mb.plan, "atc") // (R * HB)
         hl = gl.arange(0, 64 * NW, mailbox.lane_layout(NW))
-        mb.pre_poll("xof", mb.row_offset(R - 1 + hl * 0) + HB * DB - 1)
+        mb.poll_many_waves(
+            ("xof",),
+            (mb.row_offset(gl.minimum(hl // 64, R - 1)) + hl % (HB * DB),),
+            (hl // 64 < R).to(gl.int32),
+        )
         mb.stamp(STAGE, trace.READY)
         a_smem, s_smem = shared.poll_steps(
             mb, "xo8p", GROUP_K // 4, GROUPS, False, g * core.XO8P_GROUP
@@ -280,11 +286,16 @@ def wob_stage(mb, task, ops, H: gl.constexpr, RANK: gl.constexpr, STAGE: gl.cons
     T: gl.constexpr = H // COLUMNS
     wl: gl.constexpr = gl.BlockedLayout([1, 1], [2, 32], [NW, 1], [1, 0])
     if R > 1 and R <= 8:
-        # Every woa task's pairs in one poll (it spins), after wave 0 saw
-        # one task's last pair (its exponent of the last row): the woa tasks
-        # end together, and the poll throttles until then.
+        # Wave w (row w of shared.poll_steps) waits for its row's exponent
+        # of every woa task (a lane each), then polls the row's pairs: the
+        # wait throttles the poll, and a row's pull starts with its own.
+        gl.static_assert(K // 32 == 64, "a lane a woa task's exponent")
         hl = gl.arange(0, 64 * NW, mailbox.lane_layout(NW))
-        mb.pre_poll("wowp", mb.row_offset(R - 1 + hl * 0) + K // 4 + hl * 0)
+        mb.poll_many_waves(
+            ("wowp",),
+            (mb.row_offset(gl.minimum(hl // 64, R - 1)) + K // 4 + hl % 64,),
+            (hl // 64 < R).to(gl.int32),
+        )
         a_smem, s_smem = shared.poll_steps(mb, "wowp", K // 4, K // 32, False)
         mb.stamp(STAGE, trace.READY)
     else:
