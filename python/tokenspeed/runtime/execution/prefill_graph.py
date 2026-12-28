@@ -774,18 +774,23 @@ class PrefillGraph:
 
     @property
     def full_capture_warmups(self) -> int:
-        """Number of eager forwards per variant that this rank will run."""
-        return 0 if self.disable else self._bucket_warmup_count(entries=None)
+        """Number of eager forwards per variant for a full in-memory capture."""
+        return self.capture_warmups(entries=None, prefill_archive=None)
 
-    def _bucket_warmup_count(self, *, entries: int | None) -> int:
-        """Only full, non-narrowing captures can opt out of repeated warmups."""
-        if (
-            entries is None
-            and self._narrowing is None
-            and envs.TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP.get()
-        ):
-            return min(1, self.num_warmup)
-        return self.num_warmup
+    def capture_warmups(
+        self, *, entries: int | None, prefill_archive: GraphArchive | None
+    ) -> int:
+        """Eager forwards per variant for this probe or serving capture."""
+        if self.disable:
+            return 0
+        if entries is not None or self._narrowing is not None:
+            return self.num_warmup
+        # The warmup count is part of the archive layout. Keep existing
+        # archives readable when neither save nor load specifies a count.
+        single = envs.TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP
+        if prefill_archive is not None and not single.is_set():
+            return self.num_warmup
+        return min(1, self.num_warmup) if single.get() else self.num_warmup
 
     def _capture_all_buckets(
         self,
@@ -809,7 +814,9 @@ class PrefillGraph:
                 buckets.append(bucket)
             else:
                 inline_counts.setdefault(bucket, []).append(bs)
-        num_warmup = self._bucket_warmup_count(entries=entries)
+        num_warmup = self.capture_warmups(
+            entries=entries, prefill_archive=prefill_archive
+        )
         archive = None
         if prefill_archive is not None:
             if self._narrowing is not None:
@@ -2177,11 +2184,21 @@ class PrefillGraph:
 
 
 def _agree_on_prefill_values(
-    server_args: ServerArgs, prefill_archive: GraphArchive | None, **values: int
+    prefill_graph: PrefillGraph,
+    server_args: ServerArgs,
+    prefill_archive: GraphArchive | None,
+    **values: int,
 ) -> None:
     if server_args.mapping.world_size == 1:
         return
     group = pg_manager.get_process_group("gloo", server_args.mapping.world_group)
+    # Reload and rollback recapture without the startup archive. Compare both
+    # counts before any rank can enter a different number of collectives.
+    values["reload_warmups_per_variant"] = (
+        prefill_graph.full_capture_warmups
+        if prefill_archive is not None and server_args.allow_reload_forward
+        else 0
+    )
     values["archive_save"] = int(
         prefill_archive is not None and not prefill_archive.loading
     )
@@ -2208,9 +2225,12 @@ def check_rank_uniform_prefill_warmups(
 ) -> None:
     """Compare full-capture warmups even on ranks with prefill graphs disabled."""
     _agree_on_prefill_values(
+        prefill_graph,
         server_args,
         prefill_archive,
-        warmups_per_variant=prefill_graph.full_capture_warmups,
+        warmups_per_variant=prefill_graph.capture_warmups(
+            entries=None, prefill_archive=prefill_archive
+        ),
     )
 
 
@@ -2243,7 +2263,9 @@ def check_rank_uniform_prefill_plan(
     enabled = not prefill_graph.disable
     plan = prefill_graph.capture_plan
     max_logits_mb = server_args.deepseek_v4_indexer_prefill_max_logits_mb
-    num_warmup = prefill_graph.full_capture_warmups
+    num_warmup = prefill_graph.capture_warmups(
+        entries=None, prefill_archive=prefill_archive
+    )
     key = repr((sorted(plan.items()), max_logits_mb)).encode()
     digest = zlib.crc32(key) & 0x7FFFFFFF
     mixing_off = os.environ.get("NCCL_GRAPH_MIXING_SUPPORT", "1") == "0"
@@ -2254,6 +2276,7 @@ def check_rank_uniform_prefill_plan(
         f"warmups_per_variant={num_warmup:d}"
     )
     _agree_on_prefill_values(
+        prefill_graph,
         server_args,
         prefill_archive,
         enabled=int(enabled),

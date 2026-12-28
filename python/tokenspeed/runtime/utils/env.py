@@ -347,7 +347,7 @@ class Envs:
     TOKENSPEED_USE_MODELSCOPE = EnvBool(False)
 
     # Breakable prefill capture
-    TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP = EnvBool(False)
+    TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP = EnvBool(True)
     TOKENSPEED_PREFILL_GRAPH_SAVE = EnvStr(None)
     TOKENSPEED_PREFILL_GRAPH_LOAD = EnvStr(None)
 

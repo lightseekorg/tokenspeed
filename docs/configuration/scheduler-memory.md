@@ -204,14 +204,14 @@ issue budget, while `--max-total-tokens` controls the global token pool.
 
 ### Prefill graph warmup
 
-Set `TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP=1` on every node to run one
-eager forward instead of the default three before capturing each ordinary
-and inline target prefill graph. All ranks must use the same setting because
-warmup forwards can issue collectives.
+By default, each ordinary and inline target prefill graph runs one eager
+forward before capture. Set `TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP=0` to
+restore three forwards if a model or backend needs more lazy initialization.
+Use the same setting on every rank because warmup forwards can issue collectives.
 
-Before enabling this option in production, verify that one forward completes
-lazy initialization for each shape on your model and backend. Check graph
-replay, first-request latency and serving throughput. See
+Archive save and load still default to three forwards. The warmup count is
+part of the archive layout. To use one forward, set
+`TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP=1` for both save and load. See
 [Graded CUDA-graph support](../design/unified_path.md#graded-cuda-graph-support)
 for the capture and rank agreement rules.
 
