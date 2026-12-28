@@ -612,11 +612,20 @@ def _swa_tile_front(
     the step's rows are among its last ``R`` positions: only a tile that
     holds one of those waits for every row's kv flag, then loads them
     again."""
-    R: gl.constexpr = schedule.rows(mb.plan)
+    raw = _swa_front_raw(ops, row, tile, RAW, SCORE, CACHE)
+    return _swa_front_finish(mb, ops, tile, kv_shared, raw, RAW, CACHE)
+
+
+@gluon.jit
+def _swa_front_raw(
+    ops, row, tile, RAW: gl.constexpr, SCORE: gl.constexpr, CACHE: gl.constexpr
+):
+    """:func:`_swa_tile_front`'s loads: the tile's rows as loaded, the keys'
+    validity in the score layout, and what :func:`_swa_front_finish` needs
+    to load the step's rows again. A tile past the window loads nothing."""
     length = gl.minimum(gl.maximum(gl.load(ops.swa_lens + row), 0), ops.SWA_W)
     slot_row = row.to(tl.int64) * ops.SWA_W
     rows_layout: gl.constexpr = gl.SliceLayout(1, gl.SliceLayout(2, RAW))
-    lanes: gl.constexpr = mailbox.lane_layout(gl.num_warps())
     slot, valid = _tile_slots(
         ops.swa_slots,
         slot_row,
@@ -643,6 +652,21 @@ def _swa_tile_front(
     values, scales = _load_swa_rows(
         ops.swa, slot, valid, ops.swa_page_stride, RAW, CACHE, lane_slot, lane_valid
     )
+    return values, scales, slot, valid, score_valid, lane_slot, lane_valid, length
+
+
+@gluon.jit
+def _swa_front_finish(
+    mb, ops, tile, kv_shared, raw, RAW: gl.constexpr, CACHE: gl.constexpr
+):
+    """:func:`_swa_tile_front` past its loads (``raw``, from
+    :func:`_swa_front_raw`): the step's rows again past kv's flags if the
+    tile holds one, then the rows dequantized into ``kv_shared``. Returns
+    the keys' validity in the score layout."""
+    values, scales, slot, valid, score_valid, lane_slot, lane_valid, length = raw
+    R: gl.constexpr = schedule.rows(mb.plan)
+    rows_layout: gl.constexpr = gl.SliceLayout(1, gl.SliceLayout(2, RAW))
+    lanes: gl.constexpr = mailbox.lane_layout(gl.num_warps())
     first = length - R
     if (tile + 1) * TILE > first:
         RP: gl.constexpr = triton.next_power_of_2(R)
@@ -664,6 +688,47 @@ def _swa_tile_front(
         scales = gl.where(fresh[:, None], new_scales, scales)
     kv_shared.store(_dequant_swa_rows(values, scales))
     return score_valid
+
+
+@gluon.constexpr_function
+def _att_raw_layouts(num_warps):
+    """The layouts of an att task's key rows as loaded: the window's and the
+    global rows' (:func:`_att_one_stage`'s)."""
+    nw = int(num_warps)
+    return (
+        gl.BlockedLayout([1, 1, 16], [2, 32, 1], [nw, 1, 1], [2, 1, 0]),
+        gl.BlockedLayout([1, 1, 2, 2], [4, 16, 1, 1], [nw, 1, 1, 1], [3, 2, 1, 0]),
+    )
+
+
+@gluon.jit
+def att_keys(mb, task, ops):
+    """The key loads of att task ``task`` (one tile: :func:`_att_one_stage`'s)
+    in a launch with the front and no selection or compressor, issued now
+    for :func:`att_stage`'s ``keys``: a CTA of the attention core with a
+    spread wqb task (``front.wqb_spread_runs``) issues them before that task,
+    so that they land before the query. A window tile's global loads and a
+    global tile's window loads are masked off (positions past their width)."""
+    gl.static_assert(
+        not schedule.has_stage(mb.plan, "imr")
+        and not schedule.has_stage(mb.plan, "cwr"),
+        "the keys load early without a selection or compressor in the launch",
+    )
+    R: gl.constexpr = schedule.rows(mb.plan)
+    NT: gl.constexpr = schedule.stage_tasks(mb.plan, "att") // R
+    ST: gl.constexpr = (ops.SWA_W + TILE - 1) // TILE
+    NW: gl.constexpr = gl.num_warps()
+    swa_raw: gl.constexpr = _att_raw_layouts(NW)[0]
+    glb_raw: gl.constexpr = _att_raw_layouts(NW)[1]
+    score_rows: gl.constexpr = gl.SliceLayout(0, _mfma(NW))
+    row = task // NT
+    tile = task % NT
+    swa = _swa_front_raw(ops, row, tile, swa_raw, score_rows, ".cv")
+    if ops.GLB_W == 0:
+        return (swa,)
+    GT: gl.constexpr = (ops.GLB_W + TILE - 1) // TILE
+    gt = gl.maximum(tile - ST, 0) + (tile < ST).to(gl.int32) * GT
+    return swa, _glb_raw(ops, row, gt, glb_raw, score_rows, "", "")
 
 
 @gluon.jit
@@ -1124,24 +1189,31 @@ def _query_pairs(mb, row, HEADS: gl.constexpr, q_dot: gl.constexpr):
 
 
 @gluon.jit
-def att_stage(mb, task, ops, STAGE: gl.constexpr, rows=None, RATIO: gl.constexpr = 0):
+def att_stage(
+    mb, task, ops, STAGE: gl.constexpr, rows=None, RATIO: gl.constexpr = 0, keys=None
+):
     """Task ``task`` of att: a key tile a task, or two (:func:`paired`).
 
     In a KV source's launch ``rows`` and ``RATIO`` are its selection's
-    logical rows and raw tokens a row (:func:`_fresh_rows`).
+    logical rows and raw tokens a row (:func:`_fresh_rows`). ``keys``: the
+    task's keys as :func:`att_keys` loaded them, or None.
     """
     TILES: gl.constexpr = (ops.SWA_W + TILE - 1) // TILE + (
         ops.GLB_W + TILE - 1
     ) // TILE
     if schedule.stage_tasks(mb.plan, "att") // schedule.rows(mb.plan) < TILES:
+        gl.static_assert(keys is None, "att_keys loads a tile a task")
         _att_pair_stage(mb, task, ops, STAGE, rows, RATIO)
     else:
-        _att_one_stage(mb, task, ops, STAGE, rows, RATIO)
+        _att_one_stage(mb, task, ops, STAGE, rows, RATIO, keys)
 
 
 @gluon.jit
-def _att_one_stage(mb, task, ops, STAGE: gl.constexpr, rows, RATIO: gl.constexpr):
-    """Task ``task`` of att: tile ``task % tiles`` of row ``task // tiles``."""
+def _att_one_stage(
+    mb, task, ops, STAGE: gl.constexpr, rows, RATIO: gl.constexpr, keys=None
+):
+    """Task ``task`` of att: tile ``task % tiles`` of row ``task // tiles``
+    (its keys as :func:`att_keys` loaded them, or None)."""
     mb.stamp(STAGE, trace.START)
     NW: gl.constexpr = gl.num_warps()
     R: gl.constexpr = schedule.rows(mb.plan)
@@ -1158,12 +1230,8 @@ def _att_one_stage(mb, task, ops, STAGE: gl.constexpr, rows, RATIO: gl.constexpr
     k_dot: gl.constexpr = gl.DotOperandLayout(operand_index=1, parent=mfma, k_width=8)
     score_rows: gl.constexpr = gl.SliceLayout(0, mfma)
     head_layout: gl.constexpr = gl.SliceLayout(1, mfma)
-    swa_raw: gl.constexpr = gl.BlockedLayout(
-        [1, 1, 16], [2, 32, 1], [NW, 1, 1], [2, 1, 0]
-    )
-    glb_raw: gl.constexpr = gl.BlockedLayout(
-        [1, 1, 2, 2], [4, 16, 1, 1], [NW, 1, 1, 1], [3, 2, 1, 0]
-    )
+    swa_raw: gl.constexpr = _att_raw_layouts(NW)[0]
+    glb_raw: gl.constexpr = _att_raw_layouts(NW)[1]
     shared_layout: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
         [[512, 16]], [TILE, HEAD_DIM], [1, 0]
     )
@@ -1188,13 +1256,18 @@ def _att_one_stage(mb, task, ops, STAGE: gl.constexpr, rows, RATIO: gl.constexpr
     if not FRONT:
         qs = _query(ops, row, HEADS, q_dot, Q_CACHE)
     if ops.GLB_W == 0 or tile < ST:
-        if FRONT:
+        if keys is not None:
+            valid = _swa_front_finish(mb, ops, tile, kv_shared, keys[0], swa_raw, ".cv")
+        elif FRONT:
             # kv's flags gate only the step's rows (_swa_tile_front).
             valid = _swa_tile_front(
                 mb, ops, row, tile, kv_shared, swa_raw, score_rows, Q_CACHE
             )
         else:
             valid = _swa_tile(ops, row, tile, kv_shared, swa_raw, score_rows, Q_CACHE)
+    elif keys is not None:
+        values, scales, valid = keys[1]
+        kv_shared.store(_dequant_global_rows(values, scales))
     else:
         if SELECT:
             mb.poll_flags("imf", mb.row_offset(row + gl.arange(0, 1, lanes)))

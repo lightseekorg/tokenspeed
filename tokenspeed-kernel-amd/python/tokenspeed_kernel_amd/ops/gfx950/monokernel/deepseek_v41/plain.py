@@ -148,6 +148,16 @@ def _front(
             front.wqb_columns(schedule.rows(PLAN)),
             wqb_rounds > 0,
         )
+    SPREAD: gl.constexpr = front.wqb_spread(PLAN)
+    if SPREAD:
+        # The spread tasks' weights (front.wqb_spread_weights) past the CTA's
+        # qkv task and before its qn / kv task (up to 8 rows those CTAs run no
+        # qkv task: their weights land before their polls). An attention core
+        # CTA runs its task in _ffn, past its keys' loads (core.att_keys).
+        sp_first, sp_count = front.wqb_spread_cta(PLAN)
+        _, att_here = schedule.stage_task(PLAN, "att")
+        sp_count = sp_count * (1 - att_here.to(gl.int32))
+        sp_wts = front.wqb_spread_weights(PLAN, ops, sp_first, sp_count)
     task, active = schedule.stage_task(PLAN, "qn")
     if active:
         front.qn_stage(mb, RANK * OWN + task, ops, Q_EPS, "qn", OWN > 0)
@@ -176,13 +186,9 @@ def _front(
     # CTAs run qkv and wqb tasks past 8 rows), their issue held those tasks
     # ~2.5 us. A CTA without a wqb task loads none (up to 8 rows half the
     # CTAs).
-    SPREAD: gl.constexpr = front.wqb_spread(PLAN)
     if SPREAD:
-        # The spread task's weights (front.wqb_spread_weights) before the poll.
-        sp_e, sp_keep = front.wqb_spread_cta(PLAN)
-        sp_wts = front.wqb_spread_weights(PLAN, ops, sp_e, sp_keep)
-        if sp_keep:
-            front.wqb_spread_stage(mb, sp_e, sp_keep, ops, sp_wts, "wqb", OWN > 0)
+        if sp_count > 0:
+            front.wqb_spread_stage(mb, sp_first, sp_count, ops, sp_wts, "wqb", OWN > 0)
     else:
         if not WQB_EARLY:
             wqb_wts = front.wqb_weights(
@@ -240,6 +246,7 @@ def _ffn(
     head_ops,
     core_ops,
     CORE_DIMS: gl.constexpr,
+    front_ops,
 ):
     D: gl.constexpr = schedule.dims(PLAN)
     H: gl.constexpr = D.hidden
@@ -255,9 +262,27 @@ def _ffn(
     cops = core.CoreOps(
         *layer._args(core_ops, OPS[13]), CORE_DIMS[0], CORE_DIMS[1], CORE_DIMS[2]
     )
-    task, rounds = schedule.stage_rounds(PLAN, "att")
-    for i in range(rounds):
-        core.att_stage(mb, task + i * G, cops, "att")
+    if front.wqb_spread(PLAN):
+        # An attention core CTA's task: its keys' loads first, then its spread
+        # wqb task (front.wqb_spread_runs: one), then att: the keys land before
+        # the query.
+        gl.static_assert(
+            schedule.stage_tasks(PLAN, "att") <= G, "an att task a CTA up to 8 rows"
+        )
+        task, active = schedule.stage_task(PLAN, "att")
+        if active:
+            keys = core.att_keys(mb, task, cops)
+            fops = front.FrontOps(*layer._args(front_ops, OPS[0]))
+            sp_first, sp_count = front.wqb_spread_cta(PLAN)
+            sp_wts = front.wqb_spread_weights(PLAN, fops, sp_first, sp_count)
+            front.wqb_spread_stage(
+                mb, sp_first, sp_count, fops, sp_wts, "wqb", front.own_rows(PLAN) > 0
+            )
+            core.att_stage(mb, task, cops, "att", keys=keys)
+    else:
+        task, rounds = schedule.stage_rounds(PLAN, "att")
+        for i in range(rounds):
+            core.att_stage(mb, task + i * G, cops, "att")
     gl.amd.hint.sched_barrier()
     task, rounds = schedule.stage_rounds(PLAN, "atc")
     for i in range(rounds):
@@ -518,6 +543,7 @@ def gluon_deepseek_v41_plain_gfx950(
         head_ops,
         core_ops,
         CORE_DIMS,
+        front_ops,
     )
     trace.flush(table, trace_buf)
     if schedule.has_stage(PLAN, "adv"):

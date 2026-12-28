@@ -1095,6 +1095,15 @@ def _front_part(
             front.wqb_columns(schedule.rows(PLAN)),
             wqb_rounds > 0,
         )
+    SPREAD: gl.constexpr = front.wqb_spread(PLAN)
+    if SPREAD:
+        # The spread tasks' weights (front.wqb_spread_weights) past the CTA's
+        # qkv task and before its qn / kv task (up to 8 rows those CTAs run no
+        # qkv task: their weights land before their polls). An attention core
+        # CTA runs its task here too (the plain kernel runs it past its keys'
+        # loads: core.att_keys).
+        sp_first, sp_count = front.wqb_spread_cta(PLAN)
+        sp_wts = front.wqb_spread_weights(PLAN, ops, sp_first, sp_count)
     if schedule.has_stage(PLAN, "qn"):
         task, active = schedule.stage_task(PLAN, "qn")
         if active:
@@ -1116,12 +1125,7 @@ def _front_part(
                 RANK,
             )
     gl.amd.hint.sched_barrier()
-    SPREAD: gl.constexpr = front.wqb_spread(PLAN)
-    if SPREAD:
-        # The spread task's weights (front.wqb_spread_weights) before the poll.
-        sp_e, sp_keep = front.wqb_spread_cta(PLAN)
-        sp_wts = front.wqb_spread_weights(PLAN, ops, sp_e, sp_keep)
-    elif WQB_ON and not WQB_EARLY:
+    if not SPREAD and WQB_ON and not WQB_EARLY:
         # Past the qn / kv tasks (their issue held those tasks ~2.5 us past
         # 8 rows, where their CTAs have wqb tasks). A CTA without a wqb task
         # loads none.
@@ -1212,8 +1216,10 @@ def _front_part(
         gl.amd.hint.sched_barrier()
     if WQB_ON:
         if SPREAD:
-            if sp_keep:
-                front.wqb_spread_stage(mb, sp_e, sp_keep, ops, sp_wts, "wqb", OWN > 0)
+            if sp_count > 0:
+                front.wqb_spread_stage(
+                    mb, sp_first, sp_count, ops, sp_wts, "wqb", OWN > 0
+                )
         elif wqb_rounds > 0:
             front.wqb_stage(mb, wqb_task, ops, wqb_wts, "wqb", OWN > 0)
         gl.amd.hint.sched_barrier()
