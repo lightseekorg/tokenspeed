@@ -1130,6 +1130,10 @@ setup(
     install_requires=_selected_install_requires(),
     packages=find_packages(),
     package_data={
+        "tokenspeed_kernel": [
+            "_profile_report_assets/*.css",
+            "_profile_report_assets/*.js",
+        ],
         "tokenspeed_kernel.ops.communication": [
             "_cuda/*.cu",
             "_cuda/*.cuh",
