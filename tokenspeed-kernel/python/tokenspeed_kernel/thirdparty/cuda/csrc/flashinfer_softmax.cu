@@ -209,7 +209,10 @@ __global__ void OnlineSoftmaxMapKernel(DTypeIn* logits,
     float thread_max = -cuda::std::numeric_limits<float>::infinity();
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-      scaled[j] = static_cast<float>(in_vec[j]) * inv_temp;
+      // Pin non-FMA multiply + subtract so Pass 1 and Pass 2 never disagree on
+      // large x * inv_temp products and match SparseOnlineSoftmaxMapKernel across
+      // architectures (sm_90, sm_100, sm_103).
+      scaled[j] = __fmul_rn(static_cast<float>(in_vec[j]), inv_temp);
       thread_max = max(thread_max, scaled[j]);
     }
 
@@ -225,7 +228,7 @@ __global__ void OnlineSoftmaxMapKernel(DTypeIn* logits,
       float threadlocal_sum = 0.0f;
 #pragma unroll
       for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-        threadlocal_sum += __expf(scaled[j] - block_max);
+        threadlocal_sum += __expf(__fsub_rn(scaled[j], block_max));
       }
       float new_max = max(running_max, block_max);
       threadlocal_running_denominator =
@@ -309,8 +312,8 @@ __global__ void OnlineSoftmaxReduceKernel(DTypeIn* logits, DTypeOut* output,
 
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-      scaled[j] = static_cast<float>(in_vec[j]) * inv_temp;
-      float p = __expf(scaled[j] - final_max) * inv_denominator;
+      scaled[j] = __fmul_rn(static_cast<float>(in_vec[j]), inv_temp);
+      float p = __expf(__fsub_rn(scaled[j], final_max)) * inv_denominator;
       prob_vec[j] = static_cast<DTypeOut>(p);
     }
 
@@ -615,7 +618,7 @@ __global__ void SparseOnlineSoftmaxMapKernel(const int32_t* ids, const float* sc
     float thread_max = ninf;
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-      scaled[j] = in_vec[j] * inv_temp;
+      scaled[j] = __fmul_rn(in_vec[j], inv_temp);
       thread_max = max(thread_max, scaled[j]);
     }
 
@@ -631,7 +634,7 @@ __global__ void SparseOnlineSoftmaxMapKernel(const int32_t* ids, const float* sc
       float threadlocal_sum = 0.0f;
 #pragma unroll
       for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-        threadlocal_sum += __expf(scaled[j] - block_max);
+        threadlocal_sum += __expf(__fsub_rn(scaled[j], block_max));
       }
       float new_max = max(running_max, block_max);
       threadlocal_running_denominator =
@@ -688,10 +691,10 @@ __global__ void SparseOnlineSoftmaxReduceKernel(const float* scores, float* outp
   const float inv_denominator = final_norm.y;
   const uint64_t row_base = static_cast<uint64_t>(bx) * top_k;
   for (uint32_t c = tx; c < top_k; c += REDUCE_THREADS) {
-    // Mirror OnlineSoftmaxReduceKernel's Pass 2 expression directly so both
-    // compile identically under -use_fast_math.
-    float s = scores[row_base + c] * inv_temp;
-    output[row_base + c] = __expf(s - final_max) * inv_denominator;
+    // Explicit non-FMA multiply + subtract matches OnlineSoftmaxReduceKernel
+    // identically across architectures and keeps scaled[j] == final_max exact.
+    float s = __fmul_rn(scores[row_base + c], inv_temp);
+    output[row_base + c] = __expf(__fsub_rn(s, final_max)) * inv_denominator;
   }
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   asm volatile("griddepcontrol.launch_dependents;");

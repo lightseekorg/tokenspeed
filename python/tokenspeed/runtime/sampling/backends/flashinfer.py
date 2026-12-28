@@ -39,6 +39,9 @@ from tokenspeed_kernel.ops.sampling.cuda import (
     fused_topk_topp_prepare,
     fused_topk_topp_renorm,
 )
+from tokenspeed_kernel.ops.sampling.cuda import (
+    sparse_speculative_sampling_available as _SPARSE_SPECULATIVE_SAMPLING_AVAILABLE,
+)
 from tokenspeed_kernel.ops.sampling.flashinfer import (
     softmax,
     softmax_batch_invariant,
@@ -50,7 +53,7 @@ from tokenspeed_kernel.ops.sampling.triton import (
     gather_and_expand_scalars,
     gumbel_sample_from_pools_generic,
 )
-from tokenspeed_kernel.platform import current_platform, pdl_enabled
+from tokenspeed_kernel.platform import pdl_enabled
 
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.distributed.dp_sampling_comm import DpSamplingComm
@@ -366,7 +369,7 @@ class FlashInferSamplingBackend(SamplingBackend):
 
     def reads_sparse_draft_q(self) -> bool:
         """CUDA FlashInfer chain and <=32-token block verify read sparse ``DraftTreeQ`` rows."""
-        if self._dspark_sampling or not current_platform().is_nvidia:
+        if self._dspark_sampling or not _SPARSE_SPECULATIVE_SAMPLING_AVAILABLE:
             return False
         if (
             self._block_verify
@@ -1032,6 +1035,7 @@ class FlashInferSamplingBackend(SamplingBackend):
                         draft_q_ids=raw_draft_q.q_ids,
                         draft_q_slot=raw_draft_q.slot,
                         draft_q_pos=raw_draft_q.pos,
+                        strict_sums=False,
                         deterministic=per_request_stream or not dp_sampling,
                         draft_pool_indices=self._req_pool_indices_for_kernels(
                             pool_indices, bs

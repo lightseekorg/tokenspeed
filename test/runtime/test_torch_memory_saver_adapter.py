@@ -2799,7 +2799,10 @@ def _check_sampled_drafting_on_cuda(
         )
         # Persistent contents, not just addresses: a recorded row must come back.
         states.draft_probs[3, 1, :] = torch.arange(vocab, device="cuda") / vocab
-    snapshots = [(t, t.data_ptr(), t.cpu()) for t in retained]
+    snapshots = [
+        (t, t.data_ptr(), t.cpu().contiguous().reshape(-1).view(torch.uint8))
+        for t in retained
+    ]
     for _ in range(3):
         torch.cuda.synchronize()
         saver.pause(tag="weights")
@@ -2815,7 +2818,9 @@ def _check_sampled_drafting_on_cuda(
         saver.resume(tag="weights")
         for tensor, pointer, reference in snapshots:
             assert tensor.data_ptr() == pointer
-            torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
+            assert torch.equal(
+                tensor.cpu().contiguous().reshape(-1).view(torch.uint8), reference
+            )
         if canonical:
             assert walk_inputs is not None and walk_ref is not None
             accept_lengths, candidate_ids, scores, anchors, walk_out, slots = (

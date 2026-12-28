@@ -44,6 +44,7 @@ from tokenspeed_kernel.ops.sampling.triton.rejection import (
     DRAFT_SAMPLE_OFFSET_SALT,
     TOP_P_ONE_EPS,
 )
+from tokenspeed_kernel.platform import current_platform
 
 __all__ = [
     "CanonicalSparseWalkWorkspace",
@@ -69,7 +70,17 @@ class CanonicalSparseWalkWorkspace:
 def canonical_sparse_walk_workspace(
     max_rows: int, top_k: int, device: torch.device | str
 ) -> CanonicalSparseWalkWorkspace:
-    """Allocate reusable scratch for up to ``max_rows`` canonical sparse walk rows."""
+    """Allocate reusable scratch for up to ``max_rows`` canonical sparse walk rows.
+
+    Args:
+        max_rows: Maximum flattened ``batch_size * num_steps`` staging rows.
+        top_k: Candidate count per step (second dimension of ``scores`` / ``probs`` / ``ids``).
+        device: Target CUDA device for the workspace tensors.
+
+    Returns:
+        A :class:`CanonicalSparseWalkWorkspace` holding contiguous preallocated
+        staging tensors for :func:`dflash2_sample_path_canonical`.
+    """
     return CanonicalSparseWalkWorkspace(
         scores=torch.empty((max_rows, top_k), dtype=torch.float32, device=device),
         probs=torch.empty((max_rows, top_k), dtype=torch.float32, device=device),
@@ -410,7 +421,20 @@ def dflash2_sample_path(
     return tokens
 
 
-@triton.jit(do_not_specialize=["start_step", "anchor_stride"])
+# Kept separate from _dflash2_sample_path_kernel because the canonical path
+# stages scores/ids/flags for an external FlashInfer-order softmax pass, breaks
+# greedy ties by lowest global token ID, never folds top-p-only into greedy,
+# records one-hot q with a valid slot on greedy rows, and supports per-request
+# offset streams—diverging in both pointer layout and per-step slot semantics.
+@triton.jit(
+    do_not_specialize=[
+        "start_step",
+        "anchor_stride",
+        "tokens_row_stride",
+        "offset_scale",
+        "max_token_id",
+    ]
+)
 def _dflash2_canonical_walk_kernel(
     candidate_ids_ptr,
     scores_ptr,
@@ -625,11 +649,41 @@ def dflash2_sample_path_canonical(
 
     When ``step`` is provided (incremental prefix-conditioned walk), each step
     draws its token and stages its scores; on ``step == num_steps - 1`` (or when
-    ``step is None``) one batched ``sparse_softmax_batch_invariant`` normalizes
-    all ``bs * num_steps`` rows and writes ``q`` and ``slot``.
-    """
-    from tokenspeed_kernel.ops.sampling.flashinfer import sparse_softmax_batch_invariant
+    ``step is None``) one batched sparse softmax normalizes all
+    ``bs * num_steps`` rows (using FlashInfer's ``sparse_softmax_batch_invariant``
+    on NVIDIA and a portable ``torch.softmax`` fallback elsewhere) and writes
+    ``q`` and ``slot``.
 
+    Args:
+        candidate_ids: ``[bs, L, K]`` int32/int64 candidate global token IDs.
+        scores: ``[bs, L, K, K]`` edge weights (full walk) or ``[bs, K]``
+            step-``step`` scores (incremental walk).
+        anchor_token_ids: ``[bs]`` anchor token ID for each request.
+        req_pool_indices: ``[bs]`` int64 pool indices for sampling scalars.
+        temperature_pool: ``[pool]`` fp32 temperatures.
+        top_k_pool: ``[pool]`` int32 top-k values (``1`` marks greedy rows).
+        seed_pool: ``[pool]`` int64 RNG seeds.
+        valid_cache_lengths: ``[pool]`` int32 cache lengths for batch-stream offsets.
+        round_offsets: Optional ``[bs]`` int64 per-request RNG offset bases;
+            ``None`` uses the ``valid_cache_lengths`` batch stream.
+        offset_scale: Verify-window width multiplying ``valid_cache_lengths``.
+        vocab_size: Full target vocabulary width ``V`` whose FlashInfer slice
+            topology the sparse softmax reproduces.
+        tokens: ``[bs, L + 1]`` int32 output chain, filled in place.
+        table_rows: ``[bs]`` int64 destination rows in the sparse ``DraftTreeQ``
+            tables.
+        q: ``[rows, L, K]`` fp32 recorded candidate probabilities.
+        q_ids: ``[rows, L, K]`` int32 recorded candidate token IDs.
+        pos: ``[rows, L + 1]`` int32 recorded chosen candidate lanes.
+        slot: ``[rows, L + 1]`` int32 recorded slot indices (``-1`` when invalid).
+        workspace: Preallocated :class:`CanonicalSparseWalkWorkspace`.
+        draft_vocab_size: Optional draft vocabulary upper bound for clamping
+            emitted tokens; defaults to ``vocab_size``.
+        step: Optional step index in ``[0, L)`` for incremental walks.
+
+    Returns:
+        ``tokens``, filled in place.
+    """
     if candidate_ids.ndim != 3:
         raise ValueError(f"candidate_ids must be 3D, got {candidate_ids.ndim}D")
     batch_size, num_steps, top_k = candidate_ids.shape
@@ -723,13 +777,24 @@ def dflash2_sample_path_canonical(
         num_warps=1 if k_pad <= 32 else 4,
     )
     if step is None or step == num_steps - 1:
-        probs = sparse_softmax_batch_invariant(
-            stage_ids[:total_rows],
-            stage_scores[:total_rows],
-            vocab_size=vocab_size,
-            temperature=stage_temps[:total_rows],
-            out=stage_probs[:total_rows],
-        )
+        if current_platform().is_nvidia:
+            from tokenspeed_kernel.ops.sampling.flashinfer import (
+                sparse_softmax_batch_invariant,
+            )
+
+            probs = sparse_softmax_batch_invariant(
+                stage_ids[:total_rows],
+                stage_scores[:total_rows],
+                vocab_size=vocab_size,
+                temperature=stage_temps[:total_rows],
+                out=stage_probs[:total_rows],
+            )
+        else:
+            probs = torch.softmax(
+                stage_scores[:total_rows] / stage_temps[:total_rows, None],
+                dim=-1,
+                out=stage_probs[:total_rows],
+            )
         _dflash2_canonical_write_q_kernel[(total_rows,)](
             probs,
             table_rows,

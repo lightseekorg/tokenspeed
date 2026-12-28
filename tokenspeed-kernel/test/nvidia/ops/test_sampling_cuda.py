@@ -938,21 +938,14 @@ def test_block_speculative_sampling_sparse_q_scan_rounding_never_emits_zero_prob
 
 def test_chain_speculative_sampling_empty_residual_falls_back_to_target() -> None:
     """When FP32 q slightly exceeds a one-hot target and rejects, sample from target."""
-    from tokenspeed_kernel.ops.sampling.flashinfer import sparse_softmax_batch_invariant
-
     bs, width, vocab, top_k, pool = 1, 4, 163840, 3, 2
     slots = torch.tensor([1], dtype=torch.int32, device="cuda")
     ids = torch.tensor([[0, 128, 132]], dtype=torch.int32, device="cuda")
-    scores = torch.tensor(
-        [[12.0, 1.96875, 1.96875]], dtype=torch.float32, device="cuda"
+    # Inject a slightly >1.0 fp32 probability directly so the fallback test does
+    # not depend on softmax rounding producing an unnormalized row.
+    probs = torch.tensor(
+        [[1.0 + (2.0**-23), 0.0, 0.0]], dtype=torch.float32, device="cuda"
     )
-    probs = sparse_softmax_batch_invariant(
-        ids,
-        scores,
-        vocab_size=vocab,
-        temperature=torch.tensor([0.65], dtype=torch.float32, device="cuda"),
-    )
-    assert probs[0, 0].item() > 1.0
 
     draft_q = torch.zeros((pool, width - 1, top_k), dtype=torch.float32, device="cuda")
     draft_q_ids = torch.zeros(
@@ -1021,3 +1014,180 @@ def test_chain_speculative_sampling_empty_residual_falls_back_to_target() -> Non
     )
     assert at_dn.tolist() == [0]
     assert p_dn[0].item() == 0
+
+
+def test_dflash2_sample_path_canonical_and_no_recompile() -> None:
+    """Canonical sparse walk matches dense softmax_batch_invariant and avoids scalar recompiles."""
+    from tokenspeed_kernel.ops.sampling.triton import (
+        canonical_sparse_walk_workspace,
+        dflash2_sample_path_canonical,
+    )
+    from tokenspeed_kernel.ops.sampling.triton.spec_path import (
+        _dflash2_canonical_walk_kernel,
+        _dflash2_canonical_write_q_kernel,
+    )
+    from utils import assert_no_triton_compile
+
+    device = "cuda"
+    bs, steps, top_k, pool, vocab = 3, 3, 4, 6, 4096
+    gen = torch.Generator(device=device).manual_seed(17)
+    candidate_ids = torch.stack(
+        [
+            torch.stack(
+                [
+                    torch.randperm(vocab, generator=gen, device=device)[:top_k]
+                    for _ in range(steps)
+                ]
+            )
+            for _ in range(bs)
+        ]
+    ).to(torch.int32)
+    scores = torch.randn(bs, steps, top_k, top_k, generator=gen, device=device) * 2.0
+    # Exercise lowest-global-ID greedy tie-break on request 1, step 0.
+    scores[1, 0, :, :] = 1.5
+    anchors = torch.tensor([10, 20, 30], dtype=torch.int64, device=device)
+    req_pool = torch.tensor([2, 4, 1], dtype=torch.int64, device=device)
+    table_rows = torch.tensor([5, 3, 1], dtype=torch.int64, device=device)
+    temp_pool = torch.tensor([1.0, 0.8, 0.7, 1.0, 0.0, 1.2], device=device)
+    top_k_pool = torch.tensor(
+        [1, _TOP_K_DISABLED, _TOP_K_DISABLED, 1, 1, _TOP_K_DISABLED],
+        dtype=torch.int32,
+        device=device,
+    )
+    seed_pool = torch.tensor([0, 11, 22, 33, 44, 55], dtype=torch.int64, device=device)
+    valid_lens = torch.tensor([0, 12, 24, 36, 48, 60], dtype=torch.int32, device=device)
+    round_offsets = torch.tensor([100, 200, 300], dtype=torch.int64, device=device)
+    ws = canonical_sparse_walk_workspace(bs * steps, top_k, device)
+
+    def _run_walk(
+        *,
+        incremental: bool,
+        offset_scale: int,
+        draft_vocab: int,
+        anchor_in: torch.Tensor,
+        tokens_out: torch.Tensor,
+    ):
+        q = torch.full((pool, steps, top_k), -1.0, dtype=torch.float32, device=device)
+        q_ids = torch.full((pool, steps, top_k), -1, dtype=torch.int32, device=device)
+        pos = torch.full((pool, steps + 1), -1, dtype=torch.int32, device=device)
+        slot = torch.full((pool, steps + 1), -1, dtype=torch.int32, device=device)
+        if incremental:
+            rows = torch.arange(bs, device=device)
+            prev = torch.zeros(bs, dtype=torch.long, device=device)
+            for s in range(steps):
+                dflash2_sample_path_canonical(
+                    candidate_ids,
+                    scores[rows, s, prev],
+                    anchor_in,
+                    req_pool,
+                    temp_pool,
+                    top_k_pool,
+                    seed_pool,
+                    valid_lens,
+                    round_offsets,
+                    offset_scale,
+                    vocab,
+                    tokens_out,
+                    table_rows,
+                    q,
+                    q_ids,
+                    pos,
+                    slot,
+                    ws,
+                    draft_vocab_size=draft_vocab,
+                    step=s,
+                )
+                prev = pos[table_rows, s + 1].long()
+        else:
+            dflash2_sample_path_canonical(
+                candidate_ids,
+                scores,
+                anchor_in,
+                req_pool,
+                temp_pool,
+                top_k_pool,
+                seed_pool,
+                valid_lens,
+                round_offsets,
+                offset_scale,
+                vocab,
+                tokens_out,
+                table_rows,
+                q,
+                q_ids,
+                pos,
+                slot,
+                ws,
+                draft_vocab_size=draft_vocab,
+            )
+        return q, q_ids, pos, slot
+
+    tokens_full = torch.empty((bs, steps + 1), dtype=torch.int32, device=device)
+    q_full, q_ids_full, pos_full, slot_full = _run_walk(
+        incremental=False,
+        offset_scale=steps + 1,
+        draft_vocab=vocab,
+        anchor_in=anchors,
+        tokens_out=tokens_full,
+    )
+    tokens_inc = torch.empty((bs, steps + 1), dtype=torch.int32, device=device)
+    q_inc, q_ids_inc, pos_inc, slot_inc = _run_walk(
+        incremental=True,
+        offset_scale=steps + 1,
+        draft_vocab=vocab,
+        anchor_in=anchors,
+        tokens_out=tokens_inc,
+    )
+    assert torch.equal(tokens_full, tokens_inc)
+    assert torch.equal(q_full.view(torch.int32), q_inc.view(torch.int32))
+    assert torch.equal(q_ids_full, q_ids_inc)
+    assert torch.equal(pos_full, pos_inc)
+    assert torch.equal(slot_full, slot_inc)
+
+    # Greedy request 1 picks the lowest global token ID on exact score ties and
+    # records a one-hot q with valid slot markers.
+    min_id_lane = int(torch.argmin(candidate_ids[1, 0]).item())
+    assert pos_full[table_rows[1], 1].item() == min_id_lane
+    assert tokens_full[1, 1].item() == candidate_ids[1, 0, min_id_lane].item()
+    assert slot_full[table_rows[1]].tolist() == [-1, 0, 1, 2]
+    assert q_full[table_rows[1], 0, min_id_lane].item() == 1.0
+
+    # Sampled request 0 matches dense softmax_batch_invariant bit-for-bit.
+    dense = torch.full(
+        (steps, vocab), float("-inf"), dtype=torch.float32, device=device
+    )
+    prev_lane = 0
+    for s in range(steps):
+        dense[s].scatter_(0, candidate_ids[0, s].long(), scores[0, s, prev_lane])
+        prev_lane = int(pos_full[table_rows[0], s + 1].item())
+    ref_probs = softmax_batch_invariant(
+        dense,
+        temperature=torch.full((steps, 1), 0.7, dtype=torch.float32, device=device),
+    ).gather(1, candidate_ids[0].long())
+    assert torch.equal(
+        q_full[table_rows[0]].view(torch.int32), ref_probs.view(torch.int32)
+    )
+
+    # Varying runtime scalars (start_step, anchor_stride, tokens_row_stride,
+    # offset_scale, max_token_id) must not recompile either Triton kernel.
+    strided_anchors = torch.stack([anchors, anchors], dim=1)[:, 0]
+    padded_tokens = torch.empty((bs, steps + 4), dtype=torch.int32, device=device)[
+        :, : steps + 1
+    ]
+    with assert_no_triton_compile(
+        _dflash2_canonical_walk_kernel, _dflash2_canonical_write_q_kernel
+    ):
+        _run_walk(
+            incremental=False,
+            offset_scale=steps + 5,
+            draft_vocab=vocab - 16,
+            anchor_in=strided_anchors,
+            tokens_out=padded_tokens,
+        )
+        _run_walk(
+            incremental=True,
+            offset_scale=steps + 5,
+            draft_vocab=vocab - 16,
+            anchor_in=strided_anchors,
+            tokens_out=padded_tokens,
+        )

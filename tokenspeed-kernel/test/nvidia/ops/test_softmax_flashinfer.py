@@ -286,3 +286,73 @@ def test_sparse_softmax_batch_invariant_graph_replay(device: str) -> None:
             dense, temperature=temperature, enable_pdl=True
         ).gather(1, ids.long())
         assert torch.equal(out.view(torch.int32), expected.view(torch.int32))
+
+
+@pytest.mark.parametrize("vocab", [4096, 163840])
+@pytest.mark.parametrize("peak", [20.0, 18.75])
+def test_softmax_low_temperature_normalization(
+    vocab: int, peak: float, device: str
+) -> None:
+    """Pass 1 and Pass 2 use identical non-FMA rounding so low-T softmax stays normalized."""
+    ids = torch.tensor([[0, 128, 132]], dtype=torch.int32, device=device)
+    scores = torch.tensor([[peak, 0.0, 0.0]], dtype=torch.float32, device=device)
+    temperature = torch.tensor([1.1e-6], dtype=torch.float32, device=device)
+
+    dense = torch.full((1, vocab), float("-inf"), dtype=torch.float32, device=device)
+    dense.scatter_(1, ids.long(), scores)
+    dense_probs = softmax_batch_invariant(dense, temperature=temperature).gather(
+        1, ids.long()
+    )
+    sparse_probs = sparse_softmax_batch_invariant(
+        ids, scores, vocab_size=vocab, temperature=temperature
+    )
+    expected = torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float32, device=device)
+    assert torch.equal(dense_probs.view(torch.int32), expected.view(torch.int32))
+    assert torch.equal(sparse_probs.view(torch.int32), expected.view(torch.int32))
+
+    # Also verify a non-degenerate known distribution against FP64 reference.
+    known_scores = torch.tensor([[2.0, 1.0, 0.0]], dtype=torch.float32, device=device)
+    known_temp = torch.tensor([0.5], dtype=torch.float32, device=device)
+    dense_known = torch.full(
+        (1, vocab), float("-inf"), dtype=torch.float32, device=device
+    )
+    dense_known.scatter_(1, ids.long(), known_scores)
+    ref = torch.softmax(known_scores.double() / 0.5, dim=-1).float()
+    got_dense = softmax_batch_invariant(dense_known, temperature=known_temp).gather(
+        1, ids.long()
+    )
+    got_sparse = sparse_softmax_batch_invariant(
+        ids, known_scores, vocab_size=vocab, temperature=known_temp
+    )
+    assert torch.equal(got_sparse.view(torch.int32), got_dense.view(torch.int32))
+    torch.testing.assert_close(got_sparse, ref, rtol=1e-6, atol=1e-6)
+
+
+def test_sparse_softmax_tiles_large_batch_within_persistent_workspace(
+    device: str,
+) -> None:
+    """Batches larger than the 1 MiB workspace tile rows cleanly with bit-exact parity."""
+    vocab, rows, top_k = 163840, 7000, 8
+    gen = torch.Generator(device=device).manual_seed(123)
+    # Stride 4097 is coprime to 163840, so every row has distinct IDs across slices.
+    base = (torch.arange(rows, dtype=torch.int32, device=device) * 31)[:, None]
+    offsets = (torch.arange(top_k, dtype=torch.int32, device=device) * 4097)[None, :]
+    ids = (base + offsets) % vocab
+    scores = torch.randn(rows, top_k, generator=gen, device=device) * 2.0
+    temps = torch.linspace(0.5, 1.5, rows, device=device)
+    out = torch.empty_like(scores)
+
+    got = sparse_softmax_batch_invariant(
+        ids, scores, vocab_size=vocab, temperature=temps, out=out
+    )
+    assert got.data_ptr() == out.data_ptr()
+
+    # Check head, workspace-tile boundary, and tail rows against single-chunk runs.
+    for sl in (slice(0, 8), slice(6548, 6560), slice(rows - 8, rows)):
+        expected = sparse_softmax_batch_invariant(
+            ids[sl].contiguous(),
+            scores[sl].contiguous(),
+            vocab_size=vocab,
+            temperature=temps[sl].contiguous(),
+        )
+        assert torch.equal(got[sl].view(torch.int32), expected.view(torch.int32))

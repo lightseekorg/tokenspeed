@@ -175,6 +175,7 @@ def sparse_softmax_batch_invariant(
     if isinstance(temperature, torch.Tensor):
         assert temperature.is_contiguous() and temperature.dtype == torch.float32
         temp_arr: Optional[torch.Tensor] = temperature.view(-1)
+        assert temp_arr.numel() == scores.shape[0]
         temp_val = 0.0
     else:
         temp_arr = None
@@ -192,21 +193,51 @@ def sparse_softmax_batch_invariant(
     rows = scores.shape[0]
     if rows == 0 or scores.shape[1] == 0:
         return output
-    num_slices = (vocab_size + 8191) // 8192 if vocab_size >= 24576 else 1
-    needed = rows * num_slices * 8 + 64
-    workspace = (
-        _get_workspace(scores.device)
-        if needed <= _WORKSPACE_BYTES
-        else torch.empty(needed, dtype=torch.uint8, device=scores.device)
-    )
-    _load_module().sparse_softmax(
-        workspace,
-        ids,
-        scores,
-        output,
-        temp_arr,
-        float(temp_val),
-        int(vocab_size),
-        enable_pdl,
-    )
+    workspace = _get_workspace(scores.device)
+    mod = _load_module()
+    if vocab_size < 24576:
+        mod.sparse_softmax(
+            workspace,
+            ids,
+            scores,
+            output,
+            temp_arr,
+            float(temp_val),
+            int(vocab_size),
+            enable_pdl,
+        )
+        return output
+    # Rows are independent; tile large batches to fit the persistent workspace
+    # instead of allocating transient device buffers on the hot path.
+    num_slices = (vocab_size + 8191) // 8192
+    max_rows = (_WORKSPACE_BYTES - 64) // (num_slices * 8)
+    if max_rows < 1:
+        raise ValueError(
+            f"vocab_size={vocab_size} ({num_slices} slices) exceeds persistent "
+            f"sparse softmax workspace ({_WORKSPACE_BYTES} bytes)"
+        )
+    if rows <= max_rows:
+        mod.sparse_softmax(
+            workspace,
+            ids,
+            scores,
+            output,
+            temp_arr,
+            float(temp_val),
+            int(vocab_size),
+            enable_pdl,
+        )
+        return output
+    for start in range(0, rows, max_rows):
+        tile = slice(start, start + max_rows)
+        mod.sparse_softmax(
+            workspace,
+            ids[tile],
+            scores[tile],
+            output[tile],
+            None if temp_arr is None else temp_arr[tile],
+            float(temp_val),
+            int(vocab_size),
+            enable_pdl,
+        )
     return output

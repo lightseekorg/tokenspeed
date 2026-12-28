@@ -45,6 +45,7 @@ verify_chain_greedy = error_fn
 # upstream #683 fixed the kernel's graph-capture addressing without losing
 # float4 throughput.
 fused_topk_topp_available = False
+sparse_speculative_sampling_available = False
 
 if current_platform().is_nvidia:
     try:
@@ -54,6 +55,8 @@ if current_platform().is_nvidia:
             chain_speculative_sampling_target_only,
             verify_chain_greedy,
         )
+
+        sparse_speculative_sampling_available = True
     except ImportError:
         pass
 
@@ -136,5 +139,6 @@ __all__ = [
     "fused_topk_topp_prepare",
     "fused_topk_topp_renorm",
     "fused_topk_topp_workspace_size",
+    "sparse_speculative_sampling_available",
     "verify_chain_greedy",
 ]
