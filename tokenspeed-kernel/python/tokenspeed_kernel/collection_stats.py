@@ -2803,6 +2803,7 @@ def build_collection_stats(
                 },
                 "module_composition": [],
                 "composition": [],
+                "roofline_e2e_cutoff_unavailable": False,
                 "layer_types": [],
                 "layers": [],
                 "global_ops": [],
@@ -3975,6 +3976,24 @@ def build_collection_stats(
                 calls_digits=1,
                 dur_digits=2,
             )
+            total_dur_us = round(d_ns / 1e3, 2) if d_ns is not None else None
+            e2e_ratio_pct = (
+                round((d_ns / e2e_denom_ns * 100.0), 2)
+                if d_ns is not None and e2e_denom_ns is not None
+                else None
+            )
+            ai_val = round(m["ai"], 2) if m["ai"] is not None else None
+            achieved_tflops = round(m["tflops"], 2) if m["tflops"] is not None else None
+            is_roofline_core = bool(
+                ai_val is not None
+                and ai_val >= 2.0
+                and achieved_tflops is not None
+                and achieved_tflops > 0.0
+                and total_dur_us is not None
+                and total_dur_us > 0.0
+                and a["module"] != "Norm / Quant"
+                and (e2e_ratio_pct is None or e2e_ratio_pct >= 0.25)
+            )
             global_ops_out.append(
                 {
                     "semantic_key": a["semantic_key"],
@@ -3987,26 +4006,19 @@ def build_collection_stats(
                         sorted(a["layer_keys"])[0] if a["layer_keys"] else None
                     ),
                     "calls_per_step": round(calls_per_step, 1),
-                    "total_dur_us": (
-                        round(d_ns / 1e3, 2) if d_ns is not None else None
-                    ),
+                    "total_dur_us": total_dur_us,
                     "avg_call_dur_us": (
                         round(avg_call_ns / 1e3, 2) if avg_call_ns is not None else None
                     ),
-                    "e2e_ratio_pct": (
-                        round((d_ns / e2e_denom_ns * 100.0), 2)
-                        if d_ns is not None and e2e_denom_ns is not None
-                        else None
-                    ),
+                    "e2e_ratio_pct": e2e_ratio_pct,
                     "flops": m["flops"],
                     "hbm_bytes": m["hbm_bytes"],
-                    "ai": round(m["ai"], 2) if m["ai"] is not None else None,
-                    "achieved_tflops": (
-                        round(m["tflops"], 2) if m["tflops"] is not None else None
-                    ),
+                    "ai": ai_val,
+                    "achieved_tflops": achieved_tflops,
                     "achieved_bw_tbs": (
                         round(m["bw_tbs"], 3) if m["bw_tbs"] is not None else None
                     ),
+                    "is_roofline_core": is_roofline_core,
                     "has_unavailable_cost": m["has_unavail"],
                     "cost_coverage_partial": m["partial"],
                     "has_unavailable_timing": timing_unavail,
@@ -4167,6 +4179,9 @@ def build_collection_stats(
                     }
                 )
 
+        roofline_e2e_cutoff_unavailable = any(
+            o["is_roofline_core"] and o["e2e_ratio_pct"] is None for o in global_ops_out
+        )
         main_bubble_ns = (
             max(0.0, avg_main_e2e_ns - avg_main_active_ns)
             if avg_main_e2e_ns is not None and avg_main_active_ns is not None
@@ -4228,6 +4243,7 @@ def build_collection_stats(
             },
             "module_composition": module_comp,
             "composition": comp,
+            "roofline_e2e_cutoff_unavailable": roofline_e2e_cutoff_unavailable,
             "layer_types": layer_types_out,
             "layers": layers_out,
             "global_ops": global_ops_out,

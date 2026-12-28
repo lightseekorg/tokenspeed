@@ -5179,6 +5179,10 @@ def test_containment_priority_partial_kernels_null_e2e_and_id_validation(
     pt_l0 = "layer=0 | model.layers.0 | rank=0 iter=0 call=0 | ts.profile/pt/0/layer/0/0/0/None"
     pt_c0 = "layer=0 | op=gemm.part | rank=0 iter=0 call=0 | ts.profile/pt/0/op/0/0/0/0"
     pt_c1 = "layer=0 | op=gemm.part | rank=0 iter=0 call=1 | ts.profile/pt/0/op/0/0/0/1"
+    pt_norm = "layer=0 | op=layernorm.rmsnorm | rank=0 iter=0 call=2 | ts.profile/pt/0/op/0/0/0/2"
+    pt_low_ai = (
+        "layer=0 | op=gemm.low_ai | rank=0 iter=0 call=3 | ts.profile/pt/0/op/0/0/0/3"
+    )
     (pt_dir / "rank-0.cupti-utilization.json").write_text(
         json.dumps(
             {
@@ -5206,6 +5210,8 @@ def test_containment_priority_partial_kernels_null_e2e_and_id_validation(
                         "step_id": "s0",
                         "module_path": "mlp.up_proj",
                         "gpu_duration_ns": 100_000.0,
+                        "useful_flops": 2.0e10,
+                        "estimated_hbm_bytes": 1.0e8,
                     },
                     {
                         "kind": "op",
@@ -5217,6 +5223,30 @@ def test_containment_priority_partial_kernels_null_e2e_and_id_validation(
                         "module_path": "mlp.up_proj",
                         "gpu_duration_ns": 0.0,
                         "unavailable_reason": "cupti_dropped",
+                    },
+                    {
+                        "kind": "op",
+                        "trace_label": pt_norm,
+                        "layer_id": 0,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "step_id": "s0",
+                        "module_path": "input_layernorm",
+                        "gpu_duration_ns": 20_000.0,
+                        "useful_flops": 5.0e8,
+                        "estimated_hbm_bytes": 1.0e8,
+                    },
+                    {
+                        "kind": "op",
+                        "trace_label": pt_low_ai,
+                        "layer_id": 0,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "step_id": "s0",
+                        "module_path": "mlp.down_proj",
+                        "gpu_duration_ns": 10_000.0,
+                        "useful_flops": 1.0e7,
+                        "estimated_hbm_bytes": 1.0e7,
                     },
                 ],
             }
@@ -5252,9 +5282,10 @@ def test_containment_priority_partial_kernels_null_e2e_and_id_validation(
     v_pt = rep_pt["views"]["all"]
     pt_layer = v_pt["layers"][0]
     pt_lt = v_pt["layer_types"][0]
-    pt_lg = pt_layer["ops_grouped"][0]
-    pt_ltop = pt_lt["ops_grouped"][0]
-    pt_gl = v_pt["global_ops"][0]
+    pt_lg = next(o for o in pt_layer["ops_grouped"] if o["op_name"] == "gemm.part")
+    pt_ltop = next(o for o in pt_lt["ops_grouped"] if o["op_name"] == "gemm.part")
+    pt_gl_by_name = {o["op_name"]: o for o in v_pt["global_ops"]}
+    pt_gl = pt_gl_by_name["gemm.part"]
 
     assert pt_lg["dur_us"] == pytest.approx(100.0)
     assert pt_lg["timing_coverage_partial"] is True
@@ -5268,12 +5299,16 @@ def test_containment_priority_partial_kernels_null_e2e_and_id_validation(
         ("k_timed_call", 100.0)
     ]
     # Untimed call slot in ordered view still preserves its kernel with None % of op.
-    assert [
-        (k["name"], k["pct_of_op"]) for k in pt_layer["ops_ordered"][1]["kernels"]
-    ] == [("k_untimed_call", None)]
+    pt_ordered_part = [
+        o for o in pt_layer["ops_ordered"] if o["op_name"] == "gemm.part"
+    ]
+    assert [(k["name"], k["pct_of_op"]) for k in pt_ordered_part[1]["kernels"]] == [
+        ("k_untimed_call", None)
+    ]
 
-    # Without any measured model/layer E2E denominator, all E2E shares are None and
-    # percentage-based compositions are omitted.
+    # Without any measured model/layer E2E denominator, all E2E shares are None,
+    # percentage-based compositions are omitted, and roofline core eligibility keeps
+    # high-AI non-norm ops while flagging that the E2E cutoff could not be evaluated.
     assert pt_layer["e2e_ratio_pct"] is None
     assert pt_lg["e2e_ratio_pct"] is None
     assert pt_lt["single_e2e_ratio_pct"] is None
@@ -5282,6 +5317,10 @@ def test_containment_priority_partial_kernels_null_e2e_and_id_validation(
     assert pt_ltop["group_e2e_ratio_pct"] is None
     assert pt_gl["e2e_ratio_pct"] is None
     assert pt_gl["cum_e2e_pct"] is None
+    assert pt_gl["is_roofline_core"] is True
+    assert pt_gl_by_name["layernorm.rmsnorm"]["is_roofline_core"] is False
+    assert pt_gl_by_name["gemm.low_ai"]["is_roofline_core"] is False
+    assert v_pt["roofline_e2e_cutoff_unavailable"] is True
     assert v_pt["module_composition"] == []
     assert v_pt["composition"] == []
 
@@ -5689,8 +5728,60 @@ def test_containment_priority_partial_kernels_null_e2e_and_id_validation(
     assert [k["name"] for k in sp_ops["gemm.ov1"]["kernels"]] == ["ov1_k"]
     assert [k["name"] for k in sp_ops["gemm.ov2"]["kernels"]] == ["ov2_k"]
 
-    # 6. Roofline Core Ops Only filter must keep eligible ops when e2e_ratio_pct is null
-    #    and explain that the E2E share cutoff was skipped.
-    app_js = REPORT_ASSETS["app.js"][1]
-    assert "(o.e2e_ratio_pct ?? 0) >= 0.25" not in app_js
-    assert "E2E share cutoff" in app_js
+    # 6. When measured E2E timing exists, roofline core eligibility enforces the 0.25%
+    #    E2E share cutoff and leaves roofline_e2e_cutoff_unavailable False.
+    rf_dir = tmp_path / "roofline_cutoff_timed" / "utilization"
+    rf_dir.mkdir(parents=True)
+    (rf_dir / "rank-0.cupti-utilization.json").write_text(
+        json.dumps(
+            {
+                "schema": "tokenspeed.cupti_utilization/v1",
+                "run_id": "roofline-cutoff-timed",
+                "rank": 0,
+                "hardware": {"name": "Test GPU"},
+                "scopes": [
+                    {
+                        "kind": "layer",
+                        "trace_label": "layer=0 | model.layers.0 | rank=0 iter=0 call=0 | ts.profile/rf/0/l0",
+                        "layer_id": 0,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "step_id": "s0",
+                        "gpu_duration_ns": 1_000_000.0,
+                    },
+                    {
+                        "kind": "op",
+                        "trace_label": "layer=0 | op=gemm.major | rank=0 iter=0 call=0 | ts.profile/rf/0/op0",
+                        "layer_id": 0,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "step_id": "s0",
+                        "module_path": "mlp.up_proj",
+                        "gpu_duration_ns": 500_000.0,
+                        "useful_flops": 5.0e10,
+                        "estimated_hbm_bytes": 1.0e8,
+                    },
+                    {
+                        "kind": "op",
+                        "trace_label": "layer=0 | op=gemm.tiny | rank=0 iter=0 call=1 | ts.profile/rf/0/op1",
+                        "layer_id": 0,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "step_id": "s0",
+                        "module_path": "mlp.down_proj",
+                        "gpu_duration_ns": 1_000.0,
+                        "useful_flops": 2.0e8,
+                        "estimated_hbm_bytes": 1.0e6,
+                    },
+                ],
+            }
+        )
+    )
+    rep_rf = build_collection_stats(tmp_path / "roofline_cutoff_timed")
+    v_rf = rep_rf["views"]["all"]
+    rf_ops = {o["op_name"]: o for o in v_rf["global_ops"]}
+    assert rf_ops["gemm.major"]["e2e_ratio_pct"] == pytest.approx(50.0)
+    assert rf_ops["gemm.major"]["is_roofline_core"] is True
+    assert rf_ops["gemm.tiny"]["e2e_ratio_pct"] == pytest.approx(0.1)
+    assert rf_ops["gemm.tiny"]["is_roofline_core"] is False
+    assert v_rf["roofline_e2e_cutoff_unavailable"] is False

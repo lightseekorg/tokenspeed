@@ -3285,16 +3285,7 @@ APP_JS = """
     const bf16BtnLabel = rep.hardware.bf16_tflops !== null && rep.hardware.bf16_tflops !== undefined ? `BF16 (${rep.hardware.bf16_tflops}T)` : "BF16 (N/A)";
     const fp8BtnLabel = rep.hardware.fp8_tflops !== null && rep.hardware.fp8_tflops !== undefined ? `FP8 (${rep.hardware.fp8_tflops}T)` : "FP8 (N/A)";
     const rfCutoffUnavailable =
-      state.rooflineCoreOnly &&
-      vd.global_ops.some(
-        (o) =>
-          o.ai !== null &&
-          o.ai >= 2.0 &&
-          o.achieved_tflops !== null &&
-          o.achieved_tflops > 0 &&
-          o.module !== "Norm / Quant" &&
-          (o.e2e_ratio_pct === null || o.e2e_ratio_pct === undefined)
-      );
+      state.rooflineCoreOnly && Boolean(vd.roofline_e2e_cutoff_unavailable);
     const rfSubtitle =
       "Vertical dashed lines show headroom to physical ceiling · Labels show MFU/MBU at each op's native precision · Click a bubble to inspect its layer" +
       (rfCutoffUnavailable
@@ -3445,11 +3436,7 @@ APP_JS = """
       .filter((o) => {
         if (o.ai === null || o.ai <= 0 || o.achieved_tflops === null || o.achieved_tflops <= 0) return false;
         if (state.rooflineCoreOnly) {
-          const passesE2e =
-            o.e2e_ratio_pct === null || o.e2e_ratio_pct === undefined
-              ? true
-              : o.e2e_ratio_pct >= 0.25;
-          return o.ai >= 2.0 && passesE2e && o.module !== "Norm / Quant";
+          return Boolean(o.is_roofline_core);
         }
         return true;
       })
