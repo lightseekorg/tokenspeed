@@ -1348,7 +1348,6 @@ _BUILTIN_OP_PROFILES: dict[tuple[str, str, str], OpProfile] = {
     ),
     ("gemm", "mm", "flashinfer_mm_bf16_small_n_splitk"): OpProfile("torch_mm"),
     ("gemm", "mm", "deepgemm_mm_fp8_blockscale"): OpProfile("fp8_block_mm_128"),
-    ("gemm", "mm", "hopper_mm_fp8_blockscale"): OpProfile("fp8_block_mm_128"),
     **{
         ("gemm", mode, name): _FP8_BLOCK_MM
         for mode, name in (
@@ -1498,7 +1497,6 @@ _BUILTIN_ENGINE_CONTRACTS: dict[tuple[str, str, str], tuple[str, str]] = {
         ("gemm", mode, name): ("fp8_e4m3_tensor", f"gemm.{name}.fp8_e4m3_tensor")
         for mode, name in (
             ("mm", "deepgemm_mm_fp8_blockscale"),
-            ("mm", "hopper_mm_fp8_blockscale"),
             ("mm", "deepgemm_mm_fp8_blockscale_packed"),
             ("mm", "triton_mm_fp8_blockscale"),
             ("bmm", "triton_bmm_fp8_blockscale"),
