@@ -3315,7 +3315,11 @@ class _ReportCache:
         return runs
 
     def _resolve_meta(
-        self, run_id: str, runs_list: list[dict[str, Any]]
+        self,
+        run_id: str,
+        runs_list: list[dict[str, Any]],
+        *,
+        allow_raw: bool = False,
     ) -> dict[str, Any]:
         for meta in runs_list:
             if meta["id"] == run_id:
@@ -3325,25 +3329,30 @@ class _ReportCache:
         if dir_matches:
             dir_matches.sort(key=lambda m: Path(m["util_path"]).name)
             return dir_matches[0]
-        # Backward-compatible raw '<dir>:<summary_prefix>' lookup when unambiguous
-        # (e.g. --default-run 2026-12-28T05:12:rank-1).
-        raw_matches = [
-            meta
-            for meta in runs_list
-            if f"{Path(meta['dir']).name}:{meta['summary_prefix']}" == run_id
-        ]
-        if len(raw_matches) == 1:
-            return raw_matches[0]
+        # Backward-compatible raw '<dir>:<summary_prefix>' lookup for --default-run
+        # (e.g. --default-run 2026-12-28T05:12:rank-1) when unambiguous.
+        if allow_raw:
+            raw_matches = [
+                meta
+                for meta in runs_list
+                if f"{Path(meta['dir']).name}:{meta['summary_prefix']}" == run_id
+            ]
+            if len(raw_matches) == 1:
+                return raw_matches[0]
         raise KeyError(f"Unknown run: {run_id}")
 
     def get_report(
-        self, run_id: str, *, runs: list[dict[str, Any]] | None = None
+        self,
+        run_id: str,
+        *,
+        runs: list[dict[str, Any]] | None = None,
+        allow_raw: bool = False,
     ) -> dict[str, Any]:
         meta: dict[str, Any] | None = None
         if runs is not None:
-            meta = self._resolve_meta(run_id, runs)
+            meta = self._resolve_meta(run_id, runs, allow_raw=allow_raw)
         elif run_id in self._ambiguous_ids:
-            meta = self._resolve_meta(run_id, self.list_runs())
+            meta = self._resolve_meta(run_id, self.list_runs(), allow_raw=allow_raw)
         elif run_id in self._canonical_meta:
             cand = self._canonical_meta[run_id]
             util_path = Path(cand["util_path"])
@@ -3374,7 +3383,7 @@ class _ReportCache:
             else:
                 self._dir_by_name.pop(run_id, None)
         if meta is None:
-            meta = self._resolve_meta(run_id, self.list_runs())
+            meta = self._resolve_meta(run_id, self.list_runs(), allow_raw=allow_raw)
 
         canonical_id = meta["id"]
         util_path = Path(meta["util_path"])
@@ -3433,14 +3442,16 @@ def make_http_server(
             if path in ("/", "/index.html"):
                 runs = cache.list_runs()
                 initial = None
+                query_run = (qs.get("run") or [None])[0]
                 chosen_id = (
-                    (qs.get("run") or [None])[0]
-                    or default_run
-                    or (runs[0]["id"] if runs else None)
+                    query_run or default_run or (runs[0]["id"] if runs else None)
                 )
+                allow_raw = query_run is None and default_run is not None
                 if chosen_id:
                     try:
-                        initial = cache.get_report(chosen_id, runs=runs)
+                        initial = cache.get_report(
+                            chosen_id, runs=runs, allow_raw=allow_raw
+                        )
                     except KeyError as exc:
                         self._send_bytes(
                             f"Not Found: {exc}".encode("utf-8"),
