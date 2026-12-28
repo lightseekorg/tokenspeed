@@ -392,7 +392,7 @@ def classify_op_module_generic(
                 return "Indexer / Sparse"
             if any(tok in path_low for tok in ("moe", "expert", "router")):
                 return "MoE"
-            if any(seg in _ATTENTION_PROJ_NAMES for seg in path_segs) or any(
+            if (len(path_segs) == 1 and path_segs[0] in _ATTENTION_PROJ_NAMES) or any(
                 tok in path_low
                 for tok in (
                     "attn",
@@ -752,7 +752,7 @@ def discover_runs(root_dir: Path) -> list[dict[str, Any]]:
             trace_path = _find_exact_trace(util_path)
             prefix = util_path.name.removesuffix(".cupti-utilization.json")
             stat = util_path.stat()
-            run_entry_id = f"{cand.name}:{prefix}" if multi else cand.name
+            run_entry_id = f"{cand.name}:{prefix}"
             run_entry_name = f"{cand.name} ({prefix})" if multi else cand.name
             runs.append(
                 {
@@ -3278,13 +3278,29 @@ class _ReportCache:
         self.root_dir = root_dir
         self.semantics = semantics
         self._by_util: dict[Path, tuple[float, dict[str, Any]]] = {}
-        self._qualified_meta: dict[str, dict[str, Any]] = {}
+        self._canonical_meta: dict[str, dict[str, Any]] = {}
+        self._dir_by_name: dict[str, Path] = {}
+        self._ambiguous_ids: set[str] = set()
 
     def list_runs(self) -> list[dict[str, Any]]:
         runs = discover_runs(self.root_dir)
-        self._qualified_meta = {
-            r["id"]: r for r in runs if r["id"] != Path(r["dir"]).name
-        }
+        dir_names = {Path(r["dir"]).name for r in runs}
+        canonical_ids = {r["id"] for r in runs}
+        ambiguous = canonical_ids & dir_names
+        canonical: dict[str, dict[str, Any]] = {}
+        dirs: dict[str, Path] = {}
+        for r in runs:
+            rid = r["id"]
+            dpath = Path(r["dir"])
+            if dpath.name not in dirs and dpath.name not in ambiguous:
+                dirs[dpath.name] = dpath
+            # Keep first match in discovery order; skip caching any ID that also
+            # names a bare run directory so ambiguous IDs always revalidate.
+            if rid not in canonical and rid not in ambiguous:
+                canonical[rid] = r
+        self._canonical_meta = canonical
+        self._dir_by_name = dirs
+        self._ambiguous_ids = ambiguous
         return runs
 
     def _resolve_meta(
@@ -3293,8 +3309,7 @@ class _ReportCache:
         for meta in runs_list:
             if meta["id"] == run_id:
                 return meta
-        # Backward-compatible bare directory name lookup when a directory holds
-        # multiple summaries (e.g. --default-run myrun -> myrun:rank-0).
+        # Backward-compatible bare directory name lookup (e.g. --default-run myrun).
         dir_matches = [meta for meta in runs_list if Path(meta["dir"]).name == run_id]
         if dir_matches:
             dir_matches.sort(key=lambda m: Path(m["util_path"]).name)
@@ -3307,15 +3322,37 @@ class _ReportCache:
         meta: dict[str, Any] | None = None
         if runs is not None:
             meta = self._resolve_meta(run_id, runs)
-        elif ":" in run_id and run_id in self._qualified_meta:
-            cand = self._qualified_meta[run_id]
+        elif run_id in self._ambiguous_ids:
+            meta = self._resolve_meta(run_id, self.list_runs())
+        elif run_id in self._canonical_meta:
+            cand = self._canonical_meta[run_id]
             util_path = Path(cand["util_path"])
             try:
                 cur_mtime = util_path.stat().st_mtime
             except OSError:
-                self._qualified_meta.pop(run_id, None)
+                self._canonical_meta.pop(run_id, None)
             else:
                 meta = {**cand, "mtime": cur_mtime}
+        elif run_id in self._dir_by_name:
+            # Recheck only this single directory's sorted utilization files on cache hit.
+            cand_dir = self._dir_by_name[run_id]
+            util_files = _list_util_files(cand_dir)
+            if util_files:
+                first_util = util_files[0]
+                try:
+                    cur_mtime = first_util.stat().st_mtime
+                except OSError:
+                    self._dir_by_name.pop(run_id, None)
+                else:
+                    prefix = first_util.name.removesuffix(".cupti-utilization.json")
+                    meta = {
+                        "id": f"{cand_dir.name}:{prefix}",
+                        "dir": str(cand_dir),
+                        "util_path": str(first_util),
+                        "mtime": cur_mtime,
+                    }
+            else:
+                self._dir_by_name.pop(run_id, None)
         if meta is None:
             meta = self._resolve_meta(run_id, self.list_runs())
 

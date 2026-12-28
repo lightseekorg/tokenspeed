@@ -1523,7 +1523,11 @@ def test_discover_runs_and_server_expose_all_ranks_and_windows(tmp_path: Path) -
         s_base = f"http://127.0.0.1:{s_port}"
         with urllib.request.urlopen(f"{s_base}/", timeout=5) as resp:
             s_html = resp.read().decode("utf-8")
-        assert 'window.__INITIAL_RUN_ID__ = "only_run";' in s_html
+        assert 'window.__INITIAL_RUN_ID__ = "only_run:rank-0";' in s_html
+        with urllib.request.urlopen(
+            f"{s_base}/api/export?run=only_run%3Arank-0", timeout=5
+        ) as resp:
+            assert resp.status == 200
         with urllib.request.urlopen(
             f"{s_base}/api/export?run=only_run", timeout=5
         ) as resp:
@@ -1818,6 +1822,34 @@ def test_generic_structural_module_path_classification_and_fallbacks(
         )
         == "Linear / GEMM"
     )
+    # Nested c_proj / out_proj / q_proj under MLP or custom mixers must stay in their parent module.
+    assert (
+        collection_stats.classify_op_module_generic(
+            "gemm.mm",
+            module_path="mlp.c_proj",
+            module_type="DenseMLP/RowParallelLinear",
+            layer_id=0,
+        )
+        == "MLP / FFN"
+    )
+    assert (
+        collection_stats.classify_op_module_generic(
+            "gemm.mm",
+            module_path="foo_mixer.out_proj",
+            module_type="FooMixer/RowParallelLinear",
+            layer_id=0,
+        )
+        == "Foo Mixer"
+    )
+    assert (
+        collection_stats.classify_op_module_generic(
+            "gemm.mm",
+            module_path="foo_mixer.q_proj",
+            module_type="FooMixer/ColumnParallelLinear",
+            layer_id=0,
+        )
+        == "Foo Mixer"
+    )
 
 
 def test_server_revalidates_bare_dir_cache_and_rejects_colon_prefix_alias(
@@ -1866,18 +1898,48 @@ def test_server_revalidates_bare_dir_cache_and_rejects_colon_prefix_alias(
         ) as resp:
             first_rep = json.loads(resp.read().decode("utf-8"))
         assert first_rep["rank"] == 1
-        assert first_rep["server_run_id"] == "growing"
+        assert first_rep["server_run_id"] == "growing:rank-1"
 
-        # Now rank-0 finishes in the same directory; bare "growing" must switch to rank-0.
+        # Now rank-0 finishes in the same directory; bare "growing" switches to rank-0,
+        # while exporting the first page's canonical ID ("growing:rank-1") still exports rank-1.
         (util_dir / "rank-0.cupti-utilization.json").write_text(
             _minimal_util(0), encoding="utf-8"
         )
+        with urllib.request.urlopen(
+            f"{base}/api/export?run={urllib.parse.quote(first_rep['server_run_id'], safe='')}",
+            timeout=5,
+        ) as resp:
+            assert resp.status == 200
+            exported_html = resp.read().decode("utf-8")
+        assert '"run_id":"grow-r1"' in exported_html
+
         with urllib.request.urlopen(
             f"{base}/api/report?run=growing", timeout=5
         ) as resp:
             second_rep = json.loads(resp.read().decode("utf-8"))
         assert second_rep["rank"] == 0
         assert second_rep["server_run_id"] == "growing:rank-0"
+
+        # 3. Ambiguous directory literally named "growing:rank-0" (holding rank-2)
+        # must resolve identically across page (/), /api/report, and /api/export.
+        ambig_dir = tmp_path / "growing:rank-0" / "utilization"
+        ambig_dir.mkdir(parents=True)
+        (ambig_dir / "rank-2.cupti-utilization.json").write_text(
+            _minimal_util(2), encoding="utf-8"
+        )
+        with urllib.request.urlopen(f"{base}/?run=growing%3Arank-0", timeout=5) as resp:
+            page_html = resp.read().decode("utf-8")
+        with urllib.request.urlopen(
+            f"{base}/api/report?run=growing%3Arank-0", timeout=5
+        ) as resp:
+            rep_ambig = json.loads(resp.read().decode("utf-8"))
+        with urllib.request.urlopen(
+            f"{base}/api/export?run=growing%3Arank-0", timeout=5
+        ) as resp:
+            exp_html = resp.read().decode("utf-8")
+        assert rep_ambig["run_id"] == "grow-r0"
+        assert '"run_id":"grow-r0"' in page_html
+        assert '"run_id":"grow-r0"' in exp_html
     finally:
         server.shutdown()
         server.server_close()
