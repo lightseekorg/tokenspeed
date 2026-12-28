@@ -24,7 +24,12 @@ import functools
 
 import pytest
 import torch
-from utils import assert_warmup_covers, is_cdna4, is_cdna5
+from utils import (
+    assert_warmup_covers,
+    is_cdna4,
+    is_cdna5,
+    recorded_triton_launches,
+)
 
 MODEL_VOCABS = {
     "dsv4": 129280,  # V4 Pro/Flash and V4.1 Flash share the output vocabulary.
@@ -408,6 +413,122 @@ def test_warmup_covers_every_row_tier_and_output_dtype(vocab: int, out_stride: i
         ),
         run,
         (1, 2, 3, 4, 5, 8, 17, 32, 33, 48, 64, 65, 100, 128, 129, 256),
+    )
+
+
+# Shard widths that reach every tier of the key launch: one TP8 shard of
+# Kimi K3's vocabulary, a TP2 shard (a fixed split count for one to four rows)
+# and a shard wide enough to double the split width at 33 to 128 rows.
+_KEY_SHARD_VOCABS = {
+    "kimi_k3_tp8": MODEL_VOCABS["kimi_k3"] // 8,
+    "kimi_k3_tp2": MODEL_VOCABS["kimi_k3"] // 2,
+    "wide": 248320,
+}
+
+
+def _gfx950_argmax_kernels():
+    return (
+        argmax_impl.gluon_argmax_gfx950,
+        argmax_impl.gluon_argmax_split_fixed_block_gfx950,
+        argmax_impl.gluon_argmax_split_fixed_count_gfx950,
+    )
+
+
+def _portable_keys(logits: torch.Tensor, vocab_offset: int) -> torch.Tensor:
+    """The argmax followed by the packing launch, which the key launch
+    replaces bit for bit."""
+    from tokenspeed_kernel.ops.sampling.triton.vocab_parallel_argmax import (
+        vocab_parallel_argmax_keys,
+    )
+
+    out = torch.empty(logits.shape[0], dtype=torch.int64, device=logits.device)
+    return vocab_parallel_argmax_keys(logits, vocab_offset=vocab_offset, out=out)
+
+
+@pytest.mark.skipif(_ARCH != "gfx950", reason="gfx950 key launch")
+@pytest.mark.parametrize(
+    "M,N",
+    [
+        (1, _KEY_SHARD_VOCABS["kimi_k3_tp8"]),
+        (4, _KEY_SHARD_VOCABS["kimi_k3_tp2"]),
+        (48, _KEY_SHARD_VOCABS["kimi_k3_tp8"]),
+        (288, _KEY_SHARD_VOCABS["kimi_k3_tp8"]),
+    ],
+    ids=["fixed_split_block", "fixed_split_count", "split_48_rows", "row_per_program"],
+)
+def test_vocab_parallel_argmax_keys_dispatch_one_launch_and_graph_calls(M, N):
+    """The family op selects the Gluon key launch, which keys a shard in one
+    argmax launch without the packing launch, eagerly and under graph replay."""
+    from tokenspeed_kernel.ops.sampling import vocab_parallel_argmax_keys
+    from tokenspeed_kernel.selection import select_kernel
+    from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+
+    x = torch.randn(M, N, device="cuda", dtype=torch.bfloat16)
+    offset = 3 * N
+    outputs = [torch.empty(M, device="cuda", dtype=torch.int64) for _ in range(3)]
+    selected = select_kernel(
+        "sampling",
+        "vocab_parallel_argmax_keys",
+        format_signature(logits=dense_tensor_format(x.dtype)),
+    )
+    assert selected.name == "gluon_vocab_parallel_argmax_keys_gfx950"
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        vocab_parallel_argmax_keys(x, vocab_offset=offset, out=outputs[0])
+        with recorded_triton_launches() as launches:
+            vocab_parallel_argmax_keys(x, vocab_offset=offset, out=outputs[0])
+    stream.synchronize()
+    argmax_kernels = {kernel.fn.__name__ for kernel in _gfx950_argmax_kernels()}
+    assert len(launches) == 1 and launches[0] in argmax_kernels, launches
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        for out in outputs:
+            returned = vocab_parallel_argmax_keys(x, vocab_offset=offset, out=out)
+            assert returned is out
+    for _ in range(10):
+        x.normal_()
+        graph.replay()
+        expected = _portable_keys(x, offset)
+        for out in outputs:
+            assert torch.equal(out, expected)
+
+
+@pytest.mark.skipif(_ARCH != "gfx950", reason="gfx950 warmup variants")
+@pytest.mark.parametrize(
+    "vocab", list(_KEY_SHARD_VOCABS.values()), ids=list(_KEY_SHARD_VOCABS)
+)
+def test_key_warmup_covers_every_row_tier_and_vocab_offset(vocab: int):
+    """Warmup covers the key launch of every row tier, and the global
+    vocabulary offset never compiles another binary.
+
+    The key launch is its own binary of each kernel. The offset is a runtime
+    argument kept out of Triton's integer specialization, so 0, 1, multiples
+    of 16 and other offsets share the warmed binaries.
+    """
+    logits = torch.randn(256, vocab, device="cuda", dtype=torch.bfloat16)
+    # Every shard width here is a multiple of 16.
+    offsets = (0, 1, 2 * vocab, 2 * vocab + 5)
+    expected = {offset: _portable_keys(logits, offset) for offset in offsets}
+
+    def run(rows: int) -> None:
+        for offset in offsets:
+            out = torch.empty(rows, dtype=torch.int64, device="cuda")
+            argmax_impl.launch_gluon_vocab_parallel_argmax_keys_gfx950(
+                logits[:rows], vocab_offset=offset, out=out, warm_variants=False
+            )
+            assert torch.equal(out, expected[offset][:rows])
+
+    assert_warmup_covers(
+        _gfx950_argmax_kernels(),
+        lambda: argmax_impl.launch_gluon_vocab_parallel_argmax_keys_gfx950(
+            logits[:4],
+            vocab_offset=vocab,
+            out=torch.empty(4, dtype=torch.int64, device="cuda"),
+            warm_variants=True,
+        ),
+        run,
+        (1, 2, 4, 5, 32, 33, 64, 65, 128, 129, 256),
     )
 
 
