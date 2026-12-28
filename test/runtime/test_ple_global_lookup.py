@@ -21,8 +21,14 @@
 """Lookup layout and CUDA stream handoff tests."""
 
 import importlib.util
+import sys
 from datetime import timedelta
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=60, suite="runtime-1gpu", exclusive_group="process-groups")
 
 import pytest
 import torch
