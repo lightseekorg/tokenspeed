@@ -454,10 +454,9 @@ std::vector<CacheEvictor::UnevictedVictim> CacheEvictor::EvictPlanned(std::span<
 
 std::vector<CacheEvictor::UnevictedVictim> CacheEvictor::EvictPlanned(const PlannedEviction& plan, bool write_back,
                                                                       const VictimReasons& reasons) {
-    if (!plan.HasCommit()) return EvictPlanned(plan.victims, write_back, reasons);
-    const GdsEvictionCommit* commit = GdsCommitOf(plan);
-    _assert(commit != nullptr, "EvictPlanned requires a valid GDS commit payload");
-    if (commit->tiered) prepareEvictionCommit(plan);
+    const GdsEvictionCommit* commit = plan.HasCommit() ? GdsCommitOf(plan) : nullptr;
+    if (commit == nullptr) return EvictPlanned(plan.victims, write_back, reasons);
+    if (commit->tiered) prepareTieredPlan(*commit->tiered);
     for (const auto& hash : commit->fresh_rejections) store_.Checkpoints().RejectFreshProduction(hash);
     auto unevicted = EvictPlanned(plan.victims, write_back && !commit->tiered, reasons);
     if (commit->tiered) {
@@ -572,10 +571,7 @@ std::optional<CacheKey> CacheEvictor::evictHostEntry(std::uint32_t group_id, Cac
     return removed;
 }
 
-void CacheEvictor::prepareEvictionCommit(const PlannedEviction& eviction) {
-    const TieredGdsPlan* tiered = TieredGdsPlanOf(eviction);
-    _assert(tiered != nullptr, "prepareEvictionCommit requires a tiered GDS plan");
-    const TieredGdsPlan& plan = *tiered;
+void CacheEvictor::prepareTieredPlan(const TieredGdsPlan& plan) {
     // A ready Host dependency is held through the last required ACK. Source
     // Device addresses remain unpinned and follow the eviction stream contract.
     for (const auto& member : plan.host_removals) {

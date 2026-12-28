@@ -48,8 +48,6 @@
 
 namespace tokenspeed {
 
-struct TieredGdsPlan;
-
 class HostCache {
 public:
     // write_back_evictions: the Host write-back policy (CacheCoordinator).

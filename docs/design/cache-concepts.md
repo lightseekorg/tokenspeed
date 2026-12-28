@@ -4234,7 +4234,7 @@ per-prefix Prometheus labels or a permanent decision journal.
 
 Physical victim sets carry only their members and removal semantics.
 `PlannedEviction` owns policy commit metadata behind an opaque handle
-(`EvictionCommit`) once per plan so GDS plan internals stay out of
+(`EvictionCommitHandle`) once per plan so GDS plan internals stay out of
 `planned_eviction.h` and generic coordinator headers; LRU selections
 allocate none. Moving or abandoning a selection has no cache side effects.
 Commit prepares required Host reservations and records fresh rejection before

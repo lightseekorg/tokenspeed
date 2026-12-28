@@ -32,7 +32,6 @@
 #include "cache/coordinator/admission_candidates.h"
 #include "cache/coordinator/cache_store.h"
 #include "cache/coordinator/eviction_policy.h"
-#include "cache/coordinator/gds_planner.h"
 #include "cache/coordinator/gds_trace.h"
 #include "cache/coordinator/planned_eviction.h"
 

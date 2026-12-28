@@ -50,6 +50,7 @@
 namespace tokenspeed {
 
 class GdsRankWorker;
+struct TieredGdsPlan;
 
 class CacheEvictor {
 public:
@@ -418,7 +419,7 @@ private:
                           DeviceEvictionCounts DeviceEvictionStats::*reason, EvictedSegment* write_back_segment);
     // Releases a pending store's key (PendingHostStore).
     void releasePendingKey(const CacheKey& key, bool reserved) noexcept;
-    void prepareEvictionCommit(const PlannedEviction& plan);
+    void prepareTieredPlan(const TieredGdsPlan& plan);
     std::optional<CacheKey> evictHostEntry(std::uint32_t group_id, CacheBlockLocation location,
                                            HostEvictionCounts HostEvictionStats::*reason);
 
