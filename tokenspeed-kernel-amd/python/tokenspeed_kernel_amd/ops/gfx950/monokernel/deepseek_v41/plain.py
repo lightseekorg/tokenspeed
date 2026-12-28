@@ -148,6 +148,13 @@ def _front(
             front.wqb_columns(schedule.rows(PLAN)),
             wqb_rounds > 0,
         )
+    SPREAD: gl.constexpr = front.wqb_spread(PLAN)
+    if SPREAD:
+        # The spread task's weights (front.wqb_spread_weights) past the CTA's
+        # qkv task and before its qn / kv task (up to 8 rows those CTAs run no
+        # qkv task: their weights land long before their polls).
+        sp_e, sp_keep = front.wqb_spread_cta(PLAN)
+        sp_wts = front.wqb_spread_weights(PLAN, ops, sp_e, sp_keep)
     task, active = schedule.stage_task(PLAN, "qn")
     if active:
         front.qn_stage(mb, RANK * OWN + task, ops, Q_EPS, "qn", OWN > 0)
@@ -171,16 +178,11 @@ def _front(
             RANK,
         )
     gl.amd.hint.sched_barrier()
-    # The wqb weights of the CTA's first wqb task load past its qkv, qn and
-    # kv tasks, under the wait on every row's q: issued before qn / kv (their
-    # CTAs run qkv and wqb tasks past 8 rows), their issue held those tasks
-    # ~2.5 us. A CTA without a wqb task loads none (up to 8 rows half the
-    # CTAs).
-    SPREAD: gl.constexpr = front.wqb_spread(PLAN)
+    # Past 8 rows the wqb weights of the CTA's first wqb task load past its
+    # qkv, qn and kv tasks, under the wait on every row's q: issued before qn
+    # / kv (their CTAs run qkv and wqb tasks there), their issue held those
+    # tasks ~2.5 us. A CTA without a wqb task loads none.
     if SPREAD:
-        # The spread task's weights (front.wqb_spread_weights) before the poll.
-        sp_e, sp_keep = front.wqb_spread_cta(PLAN)
-        sp_wts = front.wqb_spread_weights(PLAN, ops, sp_e, sp_keep)
         if sp_keep:
             front.wqb_spread_stage(mb, sp_e, sp_keep, ops, sp_wts, "wqb", OWN > 0)
     else:
