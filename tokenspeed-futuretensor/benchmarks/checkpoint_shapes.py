@@ -32,6 +32,7 @@ from urllib.request import Request, urlopen
 
 HUB = "https://huggingface.co"
 SHARED_MTP = {"deepseek_v41", "inkling_mm_model"}
+ROOT_MTP = {"inkling2", "inkling2_loop"}  # The draft is mtp.safetensors, outside the target index.
 MAX_HEADER_BYTES = 100_000_000  # Same limit as the safetensors loader.
 
 
@@ -53,23 +54,26 @@ def read_range(url, start, size):
     end = start + size - 1
     request = Request(url, headers={"Range": f"bytes={start}-{end}"})
     with fetch(request) as response:
-        match = re.fullmatch(rf"bytes {start}-{end}/(\d+)", response.headers.get("Content-Range", ""))
+        content_range = response.headers.get("Content-Range", "")
+        match = re.fullmatch(rf"bytes {start}-{end}/(\d+)", content_range)
         if response.status != 206 or not match:
-            raise ValueError(f"Expected bytes {start}-{end} from {url}")
+            raise ValueError(f"Fail to read bytes={start}-{end} from '{url}': got status={response.status} "
+                             f"content_range='{content_range}'")
         data = response.read(size)
         if len(data) != size:
-            raise ValueError(f"Short read from {url}")
+            raise ValueError(f"Fail to read bytes={start}-{end} from '{url}': got {len(data)} of {size} bytes")
         return data, int(match[1])
 
 
 def header(url):
     prefix, total = read_range(url, 0, 8)
     size = int.from_bytes(prefix, "little")
-    if not 0 < size <= min(MAX_HEADER_BYTES, total - 8):
-        raise ValueError(f"Invalid header size={size} in {url}")
+    limit = min(MAX_HEADER_BYTES, total - 8)
+    if not 0 < size <= limit:
+        raise ValueError(f"Invalid header_size={size} in '{url}', must be between 1 and {limit}")
     data, length = read_range(url, 8, size)
     if length != total:
-        raise ValueError(f"Inconsistent file length for {url}")
+        raise ValueError(f"Invalid file_size={length} for '{url}', must match the first response's file_size={total}")
     entries = json.loads(data)
     entries.pop("__metadata__", None)
     return entries, total - size - 8
@@ -82,8 +86,10 @@ def shards(root, paths, prefix):
             names = {prefix + name for name in json.load(response)["weight_map"].values()}
     else:
         names = {prefix + "model.safetensors"}
-    if not names or not names.issubset(paths) or any(not name.endswith(".safetensors") for name in names):
-        raise ValueError(f"Missing safetensors shards in {root}/{prefix}")
+    invalid = sorted(name for name in names if name not in paths or not name.endswith(".safetensors"))
+    if not names or invalid:
+        raise ValueError(f"Invalid shards={invalid} for '{root}/{prefix}', must be a nonempty list of "
+                         "safetensors files in the repository")
     return names
 
 
@@ -92,7 +98,8 @@ def tensor_runs(entries, payload_size, model_type, drafter):
     for name, entry in sorted(entries.items(), key=lambda item: item[1]["data_offsets"]):
         start, end = entry["data_offsets"]
         if start != offset or end < start:
-            raise ValueError(f"Invalid offsets for {name}: expected {offset}, got {start}..{end}")
+            raise ValueError(
+                f"Invalid data_offsets=[{start}, {end}] for '{name}', must start at {offset} and not decrease")
         offset = end
         size = end - start
         key = name.removeprefix("model.")
@@ -102,14 +109,14 @@ def tensor_runs(entries, payload_size, model_type, drafter):
             (".engram.embed.weight", ".engram.embed.scale")):
             rows = entry["shape"][0]
             if rows <= 0 or size % rows:
-                raise ValueError(f"Invalid row layout for {name}")
+                raise ValueError(f"Invalid rows={rows} for '{name}', must be positive and divide size={size}")
             tag, width = "r", (size // rows,)
         if not drafter and model_type in SHARED_MTP:
             if key.startswith("mtp.") or (model_type == "inkling_mm_model" and key == "llm.embed_norm.weight"):
                 tag += "d"
         yield size, entry["dtype"], tag, *width
     if offset != payload_size:
-        raise ValueError(f"Expected {payload_size} payload bytes, found {offset}")
+        raise ValueError(f"Invalid tensor_bytes={offset}, must match payload_size={payload_size}")
 
 
 def compact(runs):
@@ -145,6 +152,8 @@ def layout(repo, revision, ranks, attention_tp):
     target = shards(root, paths, "")
     has_draft = paths.intersection({"dspark/model.safetensors.index.json", "dspark/model.safetensors"})
     draft = shards(root, paths, "dspark/") if has_draft else set()
+    if model_type in ROOT_MTP:
+        draft |= paths.intersection({"mtp.safetensors"})
     shared = model_type in SHARED_MTP
 
     def describe(path):
@@ -172,11 +181,13 @@ def main():
     parser.add_argument("--attention-tp", type=int, nargs=2, action="append", metavar=("WORLD", "TP"))
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if any(n <= 0 for n in args.ranks):
-        parser.error("World sizes must be positive")
+    invalid_ranks = [n for n in args.ranks if n <= 0]
+    if invalid_ranks:
+        parser.error(f"Invalid ranks={invalid_ranks}, must be positive")
     for world, tp in args.attention_tp or []:
         if world not in args.ranks or tp <= 0 or world % tp:
-            parser.error("Attention TP must divide a listed world size")
+            parser.error(f"Invalid attention TP world={world} tp={tp}, "
+                         f"world must be in ranks={args.ranks} and tp must be a positive divisor of world")
     result = layout(args.repo, args.revision, args.ranks, args.attention_tp)
     args.output.write_text(json.dumps(result, separators=(",", ":")) + "\n", encoding="utf-8")
 

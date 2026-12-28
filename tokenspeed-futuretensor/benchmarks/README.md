@@ -96,8 +96,9 @@ does not predict which shards the runtime opens after index pruning.
 
 Each file lists runs in storage order as `[bytes, dtype, count, roles]`.
 Adjacent repeated blocks use `{"repeat": N, "runs": [...]}`. Standard model
-shards are target inputs (`t`). Bundled DSpark shards use `d` for drafter
-inputs. DeepSeek V4.1 and Inkling also mark shared MTP inputs with `td`.
+shards are target inputs (`t`). Bundled DSpark shards, including the root
+`mtp.safetensors` of Inkling 2, use `d` for drafter inputs. DeepSeek V4.1 and Inkling
+also mark shared MTP inputs with `td`.
 DeepSeek Engram tables use `r` and append the byte width of a row.
 
 This describes tensor layout. To use the C++ read-plan simulator, expand
