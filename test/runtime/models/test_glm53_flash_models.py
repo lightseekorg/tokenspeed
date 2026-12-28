@@ -26,6 +26,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from tokenspeed_kernel.ops.activation.triton import rmsnorm_gated_sigmoid
+from tokenspeed_kernel.platform import current_platform
 from torch import nn
 
 from tokenspeed.runtime.configs.glm53_flash_config import (
@@ -485,6 +487,85 @@ def test_kda_checkpoint_input_weights_load_into_one_projection(monkeypatch) -> N
         dim=0,
     )
     torch.testing.assert_close(attention.fused_qkvbfg_a_proj.weight, expected)
+
+
+class _FixedCoreBackend:
+    """Stands in for the KDA attention backend, whose caches are model-sized:
+    returns the given core rows."""
+
+    def __init__(self, core: torch.Tensor) -> None:
+        self.core = core
+
+    def forward(self, **_kwargs) -> torch.Tensor:
+        return self.core
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not current_platform().is_cdna4,
+    reason="the one-launch gate projection serves gfx950",
+)
+@pytest.mark.parametrize("rows", [1, 2, 6, 12, 16, 48])
+def test_kda_output_gate_projection_inside_the_gated_norm_keeps_the_bits(rows):
+    """Decode rows (2-16) project the output gate inside the gated norm's
+    launch; every row count gives the bits of ``g_b_proj`` followed by
+    ``rmsnorm_gated_sigmoid``, the output projection after both."""
+    # GLM-5.3-Flash's KDA at TP4: 16 local heads of 128.
+    config = _tiny_text_config()
+    config.hidden_size = 512
+    config.linear_attn_config = dict(
+        config.linear_attn_config, num_heads=16, head_dim=128
+    )
+    attention = Glm53FlashKDA(config, Mapping(rank=0, world_size=1), layer_id=0)
+    attention = attention.to("cuda")
+    generator = torch.Generator(device="cuda").manual_seed(rows)
+    with torch.no_grad():
+        for parameter in attention.parameters():
+            parameter.copy_(
+                torch.randn(parameter.shape, device="cuda", generator=generator).to(
+                    parameter.dtype
+                )
+                * 0.05
+            )
+        attention.o_norm.weight.add_(1)
+    for module in (
+        attention.fused_qkvbfg_a_proj,
+        attention.g_b_proj,
+        attention.o_proj,
+        attention.o_norm,
+    ):
+        module.to(torch.bfloat16)
+    hidden = torch.randn(
+        (rows, config.hidden_size), device="cuda", generator=generator
+    ).to(torch.bfloat16)
+    core = torch.randn((rows, 16 * 128), device="cuda", generator=generator)
+    core = core.to(torch.bfloat16)
+    ctx = ForwardContext(
+        attn_backend=_FixedCoreBackend(core),
+        token_to_kv_pool=None,
+        bs=1,
+        num_extends=0,
+        input_num_tokens=rows,
+        forward_mode=ForwardMode.DECODE,
+        output_layout=ForwardOutputLayout(0, 0, 1, rows),
+    )
+    positions = torch.zeros(rows, dtype=torch.int64, device="cuda")
+
+    actual = attention(positions, hidden, ctx, comm_manager=None, out=None)
+
+    g_a = attention.fused_qkvbfg_a_proj(hidden)[0].split(
+        attention.fused_qkvbfg_a_split_sizes, dim=-1
+    )[3]
+    assert attention._output_norm_projects_gate(g_a) == (2 <= rows <= 16)
+    gated = rmsnorm_gated_sigmoid(
+        core,
+        attention.g_b_proj(g_a)[0],
+        attention.o_norm.weight,
+        attention.o_norm.variance_epsilon,
+        16,
+        128,
+        enable_pdl=False,
+    )
+    assert torch.equal(actual, attention.o_proj(gated)[0])
 
 
 def test_text_and_nextn_model_hierarchies(monkeypatch) -> None:

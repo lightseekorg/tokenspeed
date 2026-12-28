@@ -27,6 +27,8 @@ uses both must return what it returns when FlashInfer routes the same routes.
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import pytest
 import torch
 
@@ -184,10 +186,12 @@ def test_quantize_matches_flashinfer_byte_for_byte(rows, hidden, strided):
         (300, 16, 896, 0, 896, 16),
         (512, 16, 896, 0, 896, 32),
         (512, 16, 896, 0, 896, 8),
-        # Past one histogram pass: two and four passes of 8192 routes.
+        # Two passes in one launch, then the count launch: whole slices, a part slice, a local half.
         (1024, 16, 896, 0, 896, 32),
         (2048, 16, 896, 0, 896, 64),
+        (1100, 16, 896, 0, 896, 32),
         (2048, 16, 896, 448, 448, 32),
+        (1500, 16, 896, 448, 448, 64),
         # A route tile that is not a power of two, in one pass and in two.
         (512, 16, 896, 0, 896, 192),
         (1024, 16, 896, 0, 896, 192),
@@ -286,9 +290,47 @@ def test_routing_compiles_once_per_route_bucket(first, rest, repeated):
         )
 
     plan(first)
-    with assert_no_triton_compile(mxfp8_routing._mxfp8_quantize_routing_kernel):
+    with assert_no_triton_compile(
+        mxfp8_routing._mxfp8_quantize_routing_kernel, mxfp8_routing._route_count_kernel
+    ):
         for rows in rest:
             plan(rows)
+
+
+def test_row_stride_compiles_once_per_alignment_class():
+    """The row stride specializes on its 16-element alignment alone.
+
+    Contiguous rows, as the warm-up quantizes, take the class every 16-aligned
+    stride does; an unaligned stride adds one compile, which its other rows and
+    strides reuse.
+    """
+    kernel = mxfp8_routing._mxfp8_quantize_routing_kernel
+
+    def quantize(rows, pad):
+        wide = _activations(rows, 3584 + pad, seed=rows + pad)
+        ids, weights = _routes(rows, 16, 896, seed=rows)
+        triton_mxfp8_quantize_routing(
+            wide[:, :3584],
+            ids,
+            num_experts=896,
+            local_expert_offset=0,
+            num_local_experts=896,
+            routing=_slot(rows, 16, 896, 8, weights),
+            enable_pdl=False,
+        )
+
+    assert_warmup_covers(
+        [kernel],
+        lambda: quantize(65, 0),
+        lambda case: quantize(*case),
+        [(100, 0), (128, 32), (77, 64)],
+    )
+    with patch.object(kernel, "_do_compile", wraps=kernel._do_compile) as compiles:
+        quantize(65, 8)
+    assert compiles.call_count == 1
+    with assert_no_triton_compile(kernel):
+        for rows, pad in ((66, 24), (128, 8), (90, 40)):
+            quantize(rows, pad)
 
 
 class _Experts(torch.nn.Module):

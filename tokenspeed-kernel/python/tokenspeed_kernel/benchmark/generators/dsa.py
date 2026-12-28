@@ -49,6 +49,7 @@ __all__ = [
     "prepare_dsa_decode_projected_value",
     "prepare_dsa_decode_topk",
     "prepare_dsa_index_candidates",
+    "prepare_dsa_prefill_topk",
     "prepare_dsa_prefill",
     "prepare_dsa_select_owned_candidates",
     "prepare_kpool_decode_append",
@@ -1269,10 +1270,10 @@ def prepare_dsa_decode(
 # mxfp4 Index-K plane and scores it with mxfp4 queries; GLM-5.3 stores FP8
 # keys with one FP32 scale per row (``fp8_scaled``) and scores them with BF16
 # queries. Decode without KV parallelism scores the whole history
-# (``dsa_decode_topk``). GLM-5.4 has GLM-5.3's plane and queries, but FP32
-# head weights and FlashInfer's tie order, which other scorers serve. Kimi-K3.1
-# attends the history through the projected-value core. Under KV parallelism
-# each rank scores its owned pages
+# (``dsa_decode_topk``), and prefill does too (``dsa_prefill_topk``). GLM-5.4
+# has GLM-5.3's plane and queries, but FP32 head weights and FlashInfer's tie
+# order, which other scorers serve. Kimi-K3.1 attends the history through the
+# projected-value core. Under KV parallelism each rank scores its owned pages
 # (``dsa_index_candidates``), selects its share of the group's top-k from
 # every rank's gathered scores (``dsa_select_owned_candidates``), and attends
 # that share for every rank's heads (``dsa_decode_dcp_records``). The cases
@@ -1947,6 +1948,86 @@ def prepare_dsa_decode_topk(
         registration=spec,
         invocation=PreparedInvocation(invoke=invoke),
         parameters=_verify_parameters(config, batch, q_len_per_req, sequence_length),
+        validation=None,
+    )
+
+
+def prepare_dsa_prefill_topk(
+    request: BenchmarkRequest,
+    platform: PlatformInfo,
+) -> PreparedBenchmark:
+    """Prepare one rank's rows of a prefill chunk's indexer top-k: one request,
+    ``rows`` consecutive queries after ``prefix_tokens`` cached tokens."""
+
+    config = _resolve_indexer_config(request)
+    rows, prefix_tokens, max_logits_bytes = (
+        request.parameters[name]
+        for name in ("rows", "prefix_tokens", "max_logits_bytes")
+    )
+    keys = prefix_tokens + rows
+    if rows < 1 or not config.topk_tokens <= prefix_tokens < keys <= config.max_context:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            "Indexer DSA prefill needs rows >= 1 and topk_tokens <= prefix_tokens, "
+            "within max_context",
+        )
+    load_builtin_kernels()
+    signature, traits = _index_scorer_selection(config)
+    spec = _select_indexer_registration(
+        request,
+        platform,
+        "dsa_prefill_topk",
+        signature,
+        {**traits, "topk": config.topk_tokens},
+        config.topk_features,
+    )
+
+    from tokenspeed_kernel.ops.attention import dsa as dsa_ops
+
+    generator = _generator(request.seed)
+    pages = math.ceil(keys / config.kv_page_size)
+    plane = _index_plane(pages, config=config, generator=generator)
+    q, q_scales, weights = _index_queries(rows, config=config, generator=generator)
+    slots = torch.arange(keys, dtype=torch.int64, device="cuda")
+    row_starts = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    candidate_lens_cpu = torch.arange(prefix_tokens + 1, keys + 1, dtype=torch.int32)
+    row_ends = candidate_lens_cpu.cuda()
+    out = torch.empty((rows, config.topk_tokens), dtype=torch.int32, device="cuda")
+    lens_out = torch.empty(rows, dtype=torch.int32, device="cuda")
+
+    def invoke() -> object:
+        return dsa_ops.dsa_prefill_topk(
+            q,
+            weights,
+            slots,
+            row_starts,
+            row_ends,
+            logits_dtype=torch.float32,
+            topk=config.topk_tokens,
+            softmax_scale=config.index_score_scale,
+            batch_invariant=False,
+            index_k_cache=plane,
+            page_size=config.kv_page_size,
+            q_scales=q_scales,
+            max_logits_bytes=max_logits_bytes,
+            candidate_lens_cpu=candidate_lens_cpu,
+            slot_order=_SLOT_ORDER,
+            solution=request.solution,
+            out=out,
+            lens_out=lens_out,
+            index_k_format=config.index_k_format,
+            required_features=config.topk_features,
+        )
+
+    return PreparedBenchmark(
+        registration=spec,
+        invocation=PreparedInvocation(invoke=invoke),
+        parameters={
+            **_indexer_common_parameters(config),
+            "rows": rows,
+            "prefix_tokens": prefix_tokens,
+            "max_logits_bytes": max_logits_bytes,
+        },
         validation=None,
     )
 

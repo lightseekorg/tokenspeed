@@ -27,6 +27,8 @@ NCCL. Both must move every bit unchanged, eager and under CUDA graph replay
 with new inputs; the NCCL-only switch keeps NCCL. A score gather with its
 query rider past the float capacity takes one-hop calls of the rows that fit
 when its score rows are whole 16-byte units, and keeps NCCL otherwise.
+Past 1.75 times the capacity the scores alone take one call and the rider
+its own gather, with the same bits.
 """
 
 import gc
@@ -72,6 +74,7 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
         all_to_all_single,
         prepare_score_gather,
         prepare_small_exchange,
+        score_gather_takes_rider,
     )
     from tokenspeed.runtime.distributed.process_group_manager import (
         process_group_manager,
@@ -260,6 +263,43 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
             expect_gathered(local, rider, scores, heads)
         dist.barrier()
         graph.reset()
+
+        # Past the joint bound: scores in one call, the rider in its own gather.
+        score_width, rider_bytes = 16, 448
+        joint_bound = 7 * _CAP // 4 // (score_width * 4 + rider_bytes)
+        for rows, rides in (
+            (joint_bound, True),
+            (joint_bound + 1, False),
+            # The scores alone past the capacity too: one NCCL gather carries both.
+            (_CAP // (score_width * 4) + 16, True),
+        ):
+            assert (
+                score_gather_takes_rider(rows, score_width * 4, rider_bytes, group)
+                == rides
+            )
+        rows = joint_bound + 1
+        rider = torch.randint(
+            0, 255, (rows, rider_bytes), dtype=torch.uint8, device=device
+        )
+        local, joint = prepare_score_gather(
+            (rows, score_width), torch.float32, rider, group, rider
+        )
+        generator = torch.Generator(device=device).manual_seed(210 + rank)
+        local.copy_(torch.randn(local.shape, device=device, generator=generator))
+        alone, scores_only = prepare_score_gather(
+            (rows, score_width), torch.float32, rider, group, None
+        )
+        alone.copy_(local)
+        heads = torch.empty(
+            (degree, rows, rider_bytes), dtype=torch.uint8, device=device
+        )
+        before, before_ll = float_calls(), calls()
+        scores, _ = scores_only()
+        all_gather_single(heads.view(-1), rider.view(-1), group)
+        assert float_calls() == before + 1 and calls() == before_ll
+        joint_scores, joint_heads = joint()
+        assert torch.equal(scores, joint_scores) and torch.equal(heads, joint_heads)
+        expect_gathered(local, rider, scores, heads)
 
         # Graph replays of the exchange with new inputs.
         payload = _bits(1024, 80 + rank, device)

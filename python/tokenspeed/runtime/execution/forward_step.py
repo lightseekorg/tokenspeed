@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import bisect
 import dataclasses
-import gc
 import os
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -33,6 +32,7 @@ import torch.distributed as dist
 import tqdm
 from tokenspeed_kernel.workspace import capture_session
 
+from tokenspeed.runtime.engine.gc_hooks import freeze_gc as freeze_gc
 from tokenspeed.runtime.execution._draft_overlap import (
     DRAFT_GRAPH_OVERLAP_ENV,
     DecodeGraphOverlap,
@@ -106,25 +106,6 @@ def get_is_capture_mode() -> bool:
 
 def get_is_cuda_graph_phase() -> bool:
     return _is_cuda_graph_phase
-
-
-@contextmanager
-def freeze_gc(enable_cudagraph_gc: bool):
-    """
-    Optimize garbage collection during CUDA graph capture.
-    Clean up, then freeze all remaining objects from being included
-    in future collections if GC is disabled during capture.
-    """
-    gc.collect()
-    should_freeze = not enable_cudagraph_gc
-    if should_freeze:
-        gc.freeze()
-    try:
-        yield
-    finally:
-        if should_freeze:
-            gc.unfreeze()
-            gc.collect()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -487,6 +468,8 @@ class ForwardStepRunner:
         runtime_states: RuntimeStates | None = None,
         decode_graph_supported: bool = True,
         moe_source_rows: tuple[MoESourceRows, ...] = (),
+        *,
+        capture_stream: torch.Stream | None = None,
     ):
         self.config = config
         self.moe_source_rows: tuple[MoESourceRows, ...] = moe_source_rows
@@ -565,6 +548,12 @@ class ForwardStepRunner:
                 max_tokens_per_req=self.max_tokens_per_req,
                 overlap_schedule_depth=self.overlap_schedule_depth,
                 max_extend_tokens=config.prefill_graph_max_tokens,
+                incremental_slot_count=(
+                    config.max_req_pool_size + 1
+                    if not config.prefill_only
+                    and draft_attn_backend in (None, attn_backend)
+                    else 0
+                ),
             )
             if draft_attn_backend is not None:
                 draft_attn_backend.init_cuda_graph_state(
@@ -649,12 +638,13 @@ class ForwardStepRunner:
             live = moe_live_requests(get_moe_backend(), self.device)
             if live is not None:
                 self._mega_moe_live_requests = live.pair
-        # The capture side stream. Created here, not in capture(): the
-        # prefill graph shares it (PrefillGraph._capture_bucket reads
-        # decode_wrapper.stream), and a backend may declare
-        # decode_graph=False while leaving the prefill graph on — decode
-        # capture never runs then, but the attribute must still exist.
-        self.stream = self.device_module.Stream()
+        # Prefill borrows this stream even when decode capture is disabled.
+        # Standalone runners without an executor own their capture stream.
+        self.stream = (
+            capture_stream
+            if capture_stream is not None
+            else self.device_module.Stream()
+        )
         self.draft_overlap: DecodeGraphOverlap | None = None
         if resolve_draft_overlap(
             os.environ.get(DRAFT_GRAPH_OVERLAP_ENV),
@@ -1741,7 +1731,9 @@ class ForwardStepRunner:
                 )
                 delivered = set(block_tables or {})
                 if isinstance(block_tables, BatchBlockTables):
-                    delivered |= set(block_tables.compact_windows)
+                    delivered |= set(block_tables.compact_windows) | set(
+                        block_tables.slot_tables
+                    )
                 missing = set(published) - delivered
                 if missing:
                     raise RuntimeError(

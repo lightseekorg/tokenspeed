@@ -35,8 +35,10 @@ from tokenspeed_kernel_amd._extern import (
     extern_compile_options,
     wait_vmem,
     wave_inclusive_sum_i32,
+    wave_uniform_i32,
 )
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.launch_cache import cached_launch
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.indexing import (
     _check_packed_fp8_inputs,
     gluon_dsa_decode_topk_fp8_gfx950,
@@ -2402,11 +2404,6 @@ def _multi_cta_sample_bound(
 
 
 @gluon.jit
-def _min_max_combine(low_a, high_a, low_b, high_b):
-    return gl.minimum(low_a, low_b), gl.maximum(high_a, high_b)
-
-
-@gluon.jit
 def _select_in_small_bucket(
     keys,
     in_bucket,
@@ -2467,6 +2464,7 @@ def _radix_select_candidates(
     keys,
     valid,
     rank,
+    upper,
     shared_histogram,
     histogram_zeros,
     key_layout: gl.constexpr,
@@ -2474,23 +2472,28 @@ def _radix_select_candidates(
     MAX_BUCKETS: gl.constexpr,
 ):
     # The rank-th smallest valid key (1-based), the valid keys below it and
-    # those equal to it. The 12-bit digits start at the keys' highest
-    # differing bit, so crowded top-k candidates spread over the histogram.
+    # those equal to it; upper is at least every valid key. The 12-bit digits
+    # start at the highest bit where the least valid key and upper differ, so
+    # crowded top-k candidates spread over the histogram.
     gl.static_assert(MAX_BUCKETS == 4096, "the passes take 12-bit digits")
     ones = gl.full([KEY_COUNT], 1, gl.int32, layout=key_layout)
-    low, threshold = gl.reduce(
-        (gl.where(valid, keys, 0xFFFFFFFF), gl.where(valid, keys, 0)),
-        0,
-        _min_max_combine,
-    )
+    low = gl.min(gl.where(valid, keys, 0xFFFFFFFF), axis=0)
+    # Keys between low and upper share their bits above the highest one
+    # where those differ; threshold takes them.
+    threshold = upper
     differ = low ^ threshold
-    hi_bit = gl.full([], -1, gl.int32)
-    for bit in gl.static_range(32):
-        hi_bit += ((differ >> bit) != 0).to(gl.int32)
+    # Its highest set bit (-1 for none), by binary search.
+    hi_bit = gl.full([], 0, gl.int32)
+    for level in gl.static_range(5):
+        hi_bit += gl.where((differ >> (hi_bit + (16 >> level))) != 0, 16 >> level, 0)
+    hi_bit = gl.where(differ != 0, hi_bit, -1)
     remaining = rank
     below = gl.full([], 0, gl.int32)
-    # All valid keys tie when no bit differs.
-    count = gl.sum(valid.to(gl.int32), axis=0)
+    # Each pass counts its bucket's keys; all valid keys tie when no bit
+    # differs.
+    count = gl.full([], 0, gl.int32)
+    if hi_bit < 0:
+        count = gl.sum(valid.to(gl.int32), axis=0)
     for pass_index in gl.static_range(3):
         if (pass_index > 0) & (hi_bit >= 0) & (count <= 64):
             # Few keys share the bits found so far: rank them directly.
@@ -2886,6 +2889,7 @@ def _emit_ties_in_listing_order(
             orders,
             listed,
             need,
+            gl.max(gl.where(listed, orders, 0), axis=0),
             shared_histogram,
             histogram_zeros,
             tie_layout,
@@ -3070,7 +3074,9 @@ def _dsa_sampled_multi_cta_topk_kernel(
     # row takes CTAs in proportion to its tiles (one for a row of at most
     # topk keys), and CTA i takes the row its index falls in, so the CTAs of
     # long and short rows end together.
-    batch_layout: gl.constexpr = gl.BlockedLayout([1], [64], [W], [0])
+    # Every wave holds the whole batch, so its sums stay in the wave.
+    gl.static_assert(ROWS_PAD % 64 == 0, "a wave's lanes split the batch")
+    batch_layout: gl.constexpr = gl.BlockedLayout([ROWS_PAD // 64], [64], [W], [0])
     batch_rows = gl.arange(0, ROWS_PAD, layout=batch_layout)
     batch_reqs = batch_rows // q_len_per_req
     batch_lens = gl.load(row_ends + batch_reqs, mask=batch_rows < rows, other=0).to(
@@ -3086,18 +3092,23 @@ def _dsa_sampled_multi_cta_topk_kernel(
     ctas_through = gl.cumsum(batch_ctas, 0)
     # Hardware gives program i to XCD i % NUM_XCDS. Each XCD takes an equal,
     # contiguous range of the batch's CTAs, so a row's CTAs share an L2 and
-    # every XCD works whatever the batch's share of the grid.
+    # every XCD works whatever the batch's share of the grid. The block sums
+    # below are uniform, but the compiler cannot tell: marked so, the row's
+    # buffer descriptors live in SGPRs instead of wrapping every buffer
+    # access in a readfirstlane loop.
     pid = gl.program_id(0)
-    xcd_ctas = gl.cdiv(gl.sum(batch_ctas, axis=0), NUM_XCDS)
+    xcd_ctas = wave_uniform_i32(gl.cdiv(gl.sum(batch_ctas, axis=0), NUM_XCDS))
     if pid // NUM_XCDS >= xcd_ctas:
         return
     program = (pid % NUM_XCDS) * xcd_ctas + pid // NUM_XCDS
-    row = gl.sum((ctas_through <= program).to(gl.int32), axis=0)
+    row = wave_uniform_i32(gl.sum((ctas_through <= program).to(gl.int32), axis=0))
     if row >= rows:
         return
     in_row = batch_rows == row
-    participants = gl.sum(gl.where(in_row, batch_ctas, 0), axis=0)
-    cta = program - gl.sum(gl.where(in_row, ctas_through, 0), axis=0) + participants
+    participants = wave_uniform_i32(gl.sum(gl.where(in_row, batch_ctas, 0), axis=0))
+    cta = wave_uniform_i32(
+        program - gl.sum(gl.where(in_row, ctas_through, 0), axis=0) + participants
+    )
     req, candidate_len = _multi_cta_decode_row(row, row_ends, q_len_per_req)
     row_out = out + row.to(gl.int64) * out_stride
     output_layout: gl.constexpr = _vector_layout(W, triton.cdiv(topk, 64 * W))
@@ -3263,10 +3274,12 @@ def _dsa_sampled_multi_cta_topk_kernel(
         list_slots = gl.amd.cdna4.buffer_load(
             ptr=row_slots, offsets=ids, mask=in_list, other=0, cache=".cv"
         )
+        # Every listed key is at most the bound.
         threshold, below, tied = _radix_select_candidates(
             list_keys,
             in_list,
             gl.full([], topk, gl.int32),
+            bound,
             shared_histogram,
             histogram_zeros,
             list_layout,
@@ -4666,6 +4679,7 @@ def _sampled_topk_launch_metadata(grid, kernel, args):
     }
 
 
+@cached_launch
 @gluon.jit(
     launch_metadata=_sampled_topk_launch_metadata,
     do_not_specialize=("row_starts", "row_ends", "lens_out", "logits_stride"),

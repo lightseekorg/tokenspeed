@@ -190,6 +190,43 @@ def recorded_triton_launches() -> Iterator[list[str]]:
         hooks.remove(record)
 
 
+@contextmanager
+def recorded_kernel_launches(*kernels: Any) -> Iterator[list[list[Any]]]:
+    """Collect, per kernel, the compiled kernels it launches in the block, in
+    launch order.
+
+    Every launch passes Triton's launch hook, whether ``kernel[grid](...)``
+    goes through ``JITFunction.run`` or a ``cached_launch`` hit that skips it,
+    so this observes both alike; the hook names the loaded binary by its
+    function handle. A compiled kernel records what the launch selected: its
+    constexpr values (``launched_constexpr``) and launch options
+    (``compiled.metadata``, such as ``num_stages`` or ``waves_per_eu``).
+    """
+    launches: list[list[Any]] = [[] for _ in kernels]
+
+    def record(metadata: Any) -> None:
+        function = metadata.data["function"]
+        for kernel, launched in zip(kernels, launches, strict=True):
+            for cache in kernel.device_caches.values():
+                for compiled in cache[0].values():
+                    if compiled.function == function:
+                        launched.append(compiled)
+                        return
+
+    hooks = triton.knobs.runtime.launch_enter_hook
+    hooks.add(record)
+    try:
+        yield launches
+    finally:
+        hooks.remove(record)
+
+
+def launched_constexpr(kernel: Any, compiled: Any, name: str) -> Any:
+    """The value of ``kernel``'s constexpr parameter ``name`` that the
+    compiled kernel ``compiled`` was specialized for."""
+    return compiled.src.constants[(kernel.arg_names.index(name),)]
+
+
 def assert_warmup_covers(
     kernels: Iterable[Any],
     warm: Callable[[], Any],

@@ -775,6 +775,43 @@ def prepare_all_reduce_runtime(
     return prepared
 
 
+def reserve_lamport_two_shot(
+    group: Group, max_numel: int, dtype: torch.dtype, backend: CommBackend | None
+) -> None:
+    """Reserve what :func:`prepare_lamport_two_shot` takes for ``group``; call
+    before the backend's shared buffers exist (the first communication
+    preparation creates them)."""
+    if backend is None:
+        backend = get_global_backend()
+    backend.reserve_lamport_two_shot(group, max_numel, dtype)
+
+
+def prepare_lamport_two_shot(
+    group: Group, max_numel: int, dtype: torch.dtype, backend: CommBackend | None
+) -> bool:
+    """Prepare ``group``'s Lamport two-shot all-reduce before graph capture.
+
+    Payloads of up to ``max_numel`` elements then take it: producer-direct
+    outputs (:func:`all_reduce`) and :func:`all_reduce_mhc_post`, whose
+    partial may then be in ordinary memory too. Collective: every rank of
+    ``group`` calls it in the same order with the same arguments, after
+    :func:`reserve_lamport_two_shot`.
+
+    Args:
+        group: Global ranks of the reductions.
+        max_numel: Most elements one reduction carries.
+        dtype: Element type of the reductions.
+        backend: Backend to prepare, or None for the configured global backend.
+
+    Returns:
+        Whether the group's Lamport two-shot serves ``max_numel`` elements;
+        False keeps the group's other reductions.
+    """
+    if backend is None:
+        backend = get_global_backend()
+    return backend.prepare_lamport_two_shot(group, max_numel, dtype)
+
+
 def prepare_word_max(group: Group, max_rows: int, backend: CommBackend | None) -> bool:
     """Prepare ``group``'s all-reduce MAX of int64 words before graph capture.
 
@@ -961,6 +998,23 @@ def try_combine_records(
         head_dim=head_dim,
         partial_dtype=partial_dtype,
         output_dtype=output_dtype,
+    )
+
+
+def score_gather_takes_rider(
+    rows: int,
+    score_row_bytes: int,
+    rider_row_bytes: int,
+    group: Group,
+    backend: CommBackend | None = None,
+) -> bool:
+    """Whether :func:`prepare_score_gather` should carry a rider of
+    ``rider_row_bytes`` per row, as ``CommBackend.score_gather_takes_rider``.
+    Host values only."""
+    if backend is None:
+        backend = get_global_backend()
+    return backend.score_gather_takes_rider(
+        rows, score_row_bytes, rider_row_bytes, group
     )
 
 
