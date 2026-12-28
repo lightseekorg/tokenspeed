@@ -25,6 +25,7 @@ mod common;
 use std::time::Duration;
 
 use common::{ipc_address, start, FakeEngine, Role};
+use omq_tokio::{Options, Socket, SocketType};
 use ts_client::{
     ClientConfig, ClientListener, EngineClient, Error, LoadBalance, OutputChunk, RequestStream,
     Routing, StreamError,
@@ -1121,6 +1122,43 @@ async fn an_engine_without_an_output_connection_is_not_accepted() {
     let _complete = start(&handshake_address, 0, 0, 2);
     let _outputless = common::start_as(&handshake_address, 1, 1, 2, Role::OutputlessScheduler);
     match client.await.unwrap() {
+        Err(Error::HandshakeTimeout {
+            stage,
+            pending,
+            timeout,
+        }) => {
+            assert_eq!((stage, pending), ("output connection", vec![]));
+            assert_eq!(timeout, Duration::from_millis(500));
+        }
+        other => panic!("expected a handshake timeout, got {:?}", other.err()),
+    }
+}
+
+/// The remaining engines may take up to the handshake timeout to start.
+#[tokio::test]
+async fn an_engine_that_leaves_while_others_start_fails_the_handshake_at_once() {
+    let handshake_address = ipc_address("handshake");
+    let mut config = config(
+        &handshake_address,
+        2,
+        Routing::Aggregated(LoadBalance::RoundRobin),
+    );
+    config.handshake_timeout = Duration::from_secs(600);
+    config.output_address = ipc_address("output");
+    let output_address = config.output_address.clone();
+    let client = tokio::spawn(EngineClient::connect(config));
+    let output = Socket::new(SocketType::Push, Options::default());
+    output.connect(output_address.as_str()).await.unwrap();
+    output
+        .wait_connected(1, Duration::from_secs(30))
+        .await
+        .unwrap();
+    // Until the client has seen the connection too.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!client.is_finished());
+    output.close().await.unwrap();
+    let refused = tokio::time::timeout(Duration::from_secs(30), client).await;
+    match refused.expect("the client noticed").unwrap() {
         Err(Error::Handshake(reason)) => assert!(reason.contains("output"), "{reason}"),
         other => panic!("expected a refused handshake, got {:?}", other.err()),
     }

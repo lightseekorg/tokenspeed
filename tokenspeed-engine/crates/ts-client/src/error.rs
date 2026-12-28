@@ -36,7 +36,8 @@ pub enum Error {
     HandshakeTimeout {
         /// The stage that did not complete.
         stage: &'static str,
-        /// Engine indices that had not completed it.
+        /// Engine indices that had not completed it. Empty for the output
+        /// connection: that socket does not tell which engine a peer is.
         pending: Vec<u16>,
         /// The configured handshake timeout.
         timeout: Duration,

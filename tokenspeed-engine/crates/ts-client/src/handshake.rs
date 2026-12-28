@@ -27,7 +27,10 @@ use std::{
 
 use bytes::Bytes;
 use omq_tokio::{Message, Options, Socket, SocketType};
-use tokio::time::{timeout_at, Instant};
+use tokio::{
+    sync::watch,
+    time::{timeout_at, Instant},
+};
 use tracing::{debug, info};
 use ts_wire::{
     decode_bytes, encode_frames,
@@ -136,11 +139,29 @@ pub(crate) async fn bind(config: &ClientConfig) -> Result<Bound> {
     })
 }
 
-/// Complete the handshake with every expected engine.
+/// Complete the handshake with every expected engine. An engine that leaves
+/// meanwhile fails it at once: the others may take long to start.
 pub(crate) async fn accept(
     bound: Bound,
     config: &ClientConfig,
     reserve_inputs: bool,
+) -> Result<Connected> {
+    let output = bound.output.clone();
+    let (live, output_connections) = watch::channel(Vec::new());
+    tokio::select! {
+        biased;
+        error = output_lost(&output, live) => Err(error),
+        connected = register(bound, config, reserve_inputs, output_connections) => connected,
+    }
+}
+
+/// The handshake itself. `output_connections` follows the live connections
+/// of the output socket.
+async fn register(
+    bound: Bound,
+    config: &ClientConfig,
+    reserve_inputs: bool,
+    mut output_connections: watch::Receiver<Vec<u64>>,
 ) -> Result<Connected> {
     let deadline = Instant::now() + config.handshake_timeout;
     let Bound {
@@ -220,13 +241,19 @@ pub(crate) async fn accept(
         }
     }
     // An engine is lost when its output connection ends, so wait for each.
-    let connected = timeout_at(deadline, output_connections(&output, expected.len()));
-    let output_connections = connected.await.map_err(|_| {
-        Error::Handshake(format!(
-            "not every engine connected its output within {:?}",
-            config.handshake_timeout
-        ))
-    })??;
+    let every_output = output_connections.wait_for(|live| live.len() >= expected.len());
+    let output_connections = match timeout_at(deadline, every_output).await {
+        Ok(Ok(live)) => live.clone(),
+        // The other side ends only with the handshake.
+        Ok(Err(_)) => return Err(Error::Handshake("the output socket closed".to_owned())),
+        Err(_) => {
+            return Err(Error::HandshakeTimeout {
+                stage: "output connection",
+                pending: Vec::new(),
+                timeout: config.handshake_timeout,
+            })
+        }
+    };
     info!(engines = registered.len(), "all engines registered");
 
     Ok(Connected {
@@ -241,20 +268,30 @@ pub(crate) async fn accept(
     })
 }
 
-/// The ids of the output socket's connections, once `engines` are up.
-async fn output_connections(output: &Socket, engines: usize) -> Result<Vec<u64>> {
+/// Keep `live` at the ids of the output socket's connections. Returns once
+/// one of them ends, or the socket fails.
+async fn output_lost(output: &Socket, live: watch::Sender<Vec<u64>>) -> Error {
     loop {
         let seen = output.connections_generation();
-        let connections = output.connections().await?;
-        let live: Vec<u64> = connections
+        let connections = match output.connections().await {
+            Ok(connections) => connections,
+            Err(error) => return error.into(),
+        };
+        let now: Vec<u64> = connections
             .iter()
             .filter(|connection| !connection.ended)
             .map(|connection| connection.connection_id)
             .collect();
-        if live.len() >= engines {
-            return Ok(live);
+        if live.borrow().iter().any(|id| !now.contains(id)) {
+            return Error::Handshake(
+                "an engine closed its output connection before the handshake was complete"
+                    .to_owned(),
+            );
         }
-        output.connections_changed(seen).await?;
+        live.send_replace(now);
+        if let Err(error) = output.connections_changed(seen).await {
+            return error.into();
+        }
     }
 }
 
