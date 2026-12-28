@@ -90,7 +90,7 @@ int main(int argc, char** argv) {
         std::array<BlockPlacementDemand, 2> demands{};
         for (auto& demand : demands) demand.blocks_by_bucket = {0};
         demands[1].any_bucket_blocks = demand_count;
-        auto plan = PlanGdsEviction(store, constraints, demands, capacity, &arena);
+        auto plan = PlanGdsEviction(store, cache.Evictor().GdsRanker(), constraints, demands, capacity, &arena);
         FatalCheck(plan.has_value(), "benchmark pressure plan fits");
         for (const auto& victim : plan->victims)
             for (const auto& member : victim.members)
@@ -102,6 +102,6 @@ int main(int argc, char** argv) {
         << "points,demand,iterations,publication_us,plan_p50_us,plan_p95_us,ranges,pressure_route_updates,checksum\n";
     std::cout << points << ',' << demand_count << ',' << iterations << ',' << publication_us << ','
               << timings[timings.size() / 2] << ',' << timings[(timings.size() - 1) * 95 / 100] << ',';
-    std::cout << store.GdsStats().dependency_ranges << ",NA";
+    std::cout << cache.GdsStats().dependency_ranges << ",NA";
     std::cout << ',' << checksum << '\n';
 }

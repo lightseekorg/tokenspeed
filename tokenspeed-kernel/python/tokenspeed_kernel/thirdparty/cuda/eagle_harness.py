@@ -21,8 +21,6 @@
 """EAGLE-Harness draft-tree bookkeeping kernels (EAGLE-4); see
 ``csrc/eagle_harness_tree.cu`` for the node pool layout."""
 
-import functools
-
 import torch
 from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
@@ -39,7 +37,6 @@ __all__ = [
 ]
 
 
-@functools.cache
 def _module():
     return load_prebuilt_library("eagle_harness_tree")
 

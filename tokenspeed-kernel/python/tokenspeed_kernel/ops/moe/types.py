@@ -20,10 +20,25 @@
 
 """Types shared by the MoE operators and their callers."""
 
-from typing import Literal
+from collections.abc import Callable
+from typing import Literal, NamedTuple
+
+import torch
 
 # Where a router's correction bias is added: to the raw logits before the
 # sigmoid ("logit") or to the sigmoid scores ("score").
 RouterBiasSpace = Literal["logit", "score"]
 
-__all__ = ["RouterBiasSpace"]
+
+class MoEInputQuantizer(NamedTuple):
+    """A kernel's own input quantize, for callers that move the rows first.
+
+    ``quantize`` returns the pair the kernel takes for its BF16 input, in any
+    row order; ``format`` names the pair's FlashInfer ``QuantFormat``.
+    """
+
+    format: str
+    quantize: Callable[..., tuple[torch.Tensor, torch.Tensor]]
+
+
+__all__ = ["MoEInputQuantizer", "RouterBiasSpace"]

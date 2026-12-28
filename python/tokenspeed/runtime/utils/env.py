@@ -280,6 +280,7 @@ class EnvField:
         self.set(value)
         yield
         if backup_present:
+            assert backup_value is not None
             os.environ[self.name] = backup_value
         else:
             os.environ.pop(self.name, None)

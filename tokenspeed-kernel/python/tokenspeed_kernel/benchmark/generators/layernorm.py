@@ -34,11 +34,18 @@ from tokenspeed_kernel.benchmark.harness import (
     PreparedBenchmark,
 )
 from tokenspeed_kernel.platform import PlatformInfo
-from tokenspeed_kernel.registry import KernelRegistry, load_builtin_kernels
+from tokenspeed_kernel.registry import (
+    KernelRegistry,
+    KernelSpec,
+    load_builtin_kernels,
+)
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_format_signature
 
-__all__ = ["prepare_weightless_rmsnorm_gated_sigmoid"]
+__all__ = [
+    "prepare_rmsnorm_fused_parallel_fp8",
+    "prepare_weightless_rmsnorm_gated_sigmoid",
+]
 
 
 def _invalid(message: str) -> BenchmarkCaseError:
@@ -128,6 +135,92 @@ def prepare_weightless_rmsnorm_gated_sigmoid(
             "num_heads": num_heads,
             "head_dim": head_dim,
             "gate_row_stride": gate_row_stride,
+            "eps": eps,
+            "dtype": "bfloat16",
+        },
+        validation=None,
+    )
+
+
+def prepare_rmsnorm_fused_parallel_fp8(
+    request: BenchmarkRequest,
+    platform: PlatformInfo,
+) -> PreparedBenchmark:
+    """Prepare MLA's q/kv latent norms in one launch with FP8 q rows.
+
+    The latents are the leading columns of a packed projection of
+    ``row_stride`` columns: ``q_cols``, then ``kv_cols``. The q norm goes to
+    rows of its own, also quantized to E4M3 with one UE8M0 scale per 32
+    columns, and the kv norm replaces its input.
+    """
+
+    if request.registration is not None or request.solution is not None:
+        raise _invalid("rmsnorm_fused_parallel_fp8 has one implementation")
+    parameters = request.parameters
+    names = ("tokens", "q_cols", "kv_cols", "row_stride")
+    unknown = sorted(set(parameters) - {*names, "eps"})
+    if unknown:
+        raise _invalid(
+            f"Unknown rmsnorm_fused_parallel_fp8 parameters: {', '.join(unknown)}"
+        )
+    tokens, q_cols, kv_cols, row_stride = (
+        _positive(parameters, name) for name in names
+    )
+    eps = parameters["eps"]
+    if not isinstance(eps, float) or not math.isfinite(eps) or eps <= 0.0:
+        raise _invalid("rmsnorm_fused_parallel_fp8 eps must be a positive float")
+    if q_cols % 32 or row_stride < q_cols + kv_cols:
+        raise _invalid(
+            "rmsnorm_fused_parallel_fp8 needs q_cols divisible by 32 and a "
+            "row_stride that holds both latents"
+        )
+    if platform.vendor != "amd":
+        raise BenchmarkCaseError(
+            BenchmarkStatus.NOT_APPLICABLE,
+            "the q/kv norm writes FP8 rows on AMD only",
+        )
+
+    from tokenspeed_kernel.ops.layernorm.triton import rmsnorm_fused_parallel
+
+    generator = torch.Generator(device="cuda").manual_seed(request.seed)
+    packed = torch.randn(
+        (tokens, row_stride), device="cuda", dtype=torch.bfloat16, generator=generator
+    )
+    q = packed[:, :q_cols]
+    kv = packed[:, q_cols : q_cols + kv_cols]
+    q_weight = torch.ones(q_cols, device="cuda", dtype=torch.bfloat16)
+    kv_weight = torch.ones(kv_cols, device="cuda", dtype=torch.bfloat16)
+
+    def invoke() -> object:
+        q_norm = torch.empty_like(q)
+        codes = torch.empty((tokens, q_cols), device="cuda", dtype=torch.float8_e4m3fn)
+        scales = torch.empty((tokens, q_cols // 32), device="cuda", dtype=torch.uint8)
+        rmsnorm_fused_parallel(
+            input1=q,
+            weight1=q_weight,
+            output1=q_norm,
+            input2=kv,
+            weight2=kv_weight,
+            output2=kv,
+            eps=eps,
+            group_fp8_out1=(codes, scales),
+        )
+        return q_norm, kv, codes, scales
+
+    return PreparedBenchmark(
+        # The model calls this kernel directly; it has no registry entry.
+        registration=KernelSpec(
+            name="triton_rmsnorm_fused_parallel",
+            family="layernorm",
+            mode="rmsnorm_fused_parallel_fp8",
+            solution="triton",
+        ),
+        invocation=PreparedInvocation(invoke=invoke),
+        parameters={
+            "tokens": tokens,
+            "q_cols": q_cols,
+            "kv_cols": kv_cols,
+            "row_stride": row_stride,
             "eps": eps,
             "dtype": "bfloat16",
         },

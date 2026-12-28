@@ -22,6 +22,7 @@ from dataclasses import dataclass
 
 from tokenspeed_kernel.ops.attention.dsa import dsa_topk_tie_order_features
 
+from tokenspeed.runtime.configs.glm_dsa import glm_dsa_skip_indexer_topk
 from tokenspeed.runtime.layers.attention.configs.dsa import DSAConfig
 
 
@@ -32,9 +33,18 @@ class GlmLoopDSAConfig(DSAConfig):
 
     @classmethod
     def _spec_kwargs(cls, server_args, model_config, is_draft: bool) -> dict:
+        text = model_config.hf_text_config
+        index_layer_ids = None
+        if not is_draft:
+            index_layer_ids = frozenset(
+                layer_id
+                for layer_id in range(text.num_hidden_layers)
+                if not glm_dsa_skip_indexer_topk(text, layer_id)
+            )
         return dict(
             **super()._spec_kwargs(server_args, model_config, is_draft),
             indexer_topk_features=dsa_topk_tie_order_features(),
+            index_layer_ids=index_layer_ids,
         )
 
 
