@@ -74,7 +74,9 @@ __global__ void OnlineSoftmaxFusedKernel(DTypeIn* logits, DTypeOut* output,
 
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-      scaled[j] = static_cast<float>(in_vec[j]) * inv_temp;
+      // Pin non-FMA multiply + subtract so Pass 1 matches SparseOnlineSoftmaxFusedKernel
+      // identically across architectures (sm_90, sm_100, sm_103).
+      scaled[j] = __fmul_rn(static_cast<float>(in_vec[j]), inv_temp);
     }
 
     if constexpr (CACHE_INPUT) {
@@ -104,7 +106,7 @@ __global__ void OnlineSoftmaxFusedKernel(DTypeIn* logits, DTypeOut* output,
       float threadlocal_sum = 0.0f;
 #pragma unroll
       for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-        threadlocal_sum += __expf(scaled[j] - block_max);
+        threadlocal_sum += __expf(__fsub_rn(scaled[j], block_max));
       }
       float new_max = max(running_max, block_max);
       threadlocal_running_denominator =
@@ -144,14 +146,14 @@ __global__ void OnlineSoftmaxFusedKernel(DTypeIn* logits, DTypeOut* output,
         in_vec.cast_load(logits + bx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
 #pragma unroll
         for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-          scaled[j] = static_cast<float>(in_vec[j]) * inv_temp;
+          scaled[j] = __fmul_rn(static_cast<float>(in_vec[j]), inv_temp);
         }
       }
     }
 
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-      float p = __expf(scaled[j] - final_max) * inv_denominator;
+      float p = __expf(__fsub_rn(scaled[j], final_max)) * inv_denominator;
       prob_vec[j] = static_cast<DTypeOut>(p);
     }
 
@@ -497,7 +499,7 @@ __global__ void SparseOnlineSoftmaxFusedKernel(const int32_t* ids, const float* 
     float thread_max = ninf;
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-      scaled[j] = in_vec[j] * inv_temp;
+      scaled[j] = __fmul_rn(in_vec[j], inv_temp);
       thread_max = max(thread_max, scaled[j]);
     }
     float block_max = cub::BlockReduce<float, BLOCK_THREADS>(temp_storage.block_prim.reduce)
@@ -511,19 +513,9 @@ __global__ void SparseOnlineSoftmaxFusedKernel(const int32_t* ids, const float* 
       float threadlocal_sum = 0.0f;
 #pragma unroll
       for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-        // Match OnlineSoftmaxFusedKernel's #pragma unroll 2 codegen under
-        // -use_fast_math: for VEC_SIZE == 1, paired tiles contract
-        // (in_vec * inv_temp - block_max) into FFMA while an odd trailing tile
-        // (including single-tile rows like V=1023) keeps separate FMUL + FSUB.
-        float diff;
-        if constexpr (VEC_SIZE == 1) {
-          diff = (i < (num_tiles & ~1u))
-                     ? __fmaf_rn(in_vec[j], inv_temp, -block_max)
-                     : __fsub_rn(__fmul_rn(in_vec[j], inv_temp), block_max);
-        } else {
-          diff = __fsub_rn(__fmul_rn(in_vec[j], inv_temp), block_max);
-        }
-        threadlocal_sum += __expf(diff);
+        // Explicit non-FMA multiply + subtract matches OnlineSoftmaxFusedKernel
+        // identically across sm_90, sm_100, and sm_103.
+        threadlocal_sum += __expf(__fsub_rn(scaled[j], block_max));
       }
       float new_max = max(running_max, block_max);
       threadlocal_running_denominator =

@@ -320,7 +320,11 @@ directly from `RuntimeStates.future_draft_q`.
 - On `flashinfer` / `flashinfer_full` (NVIDIA), the canonical sparse walk and
   two-stage tiled sparse chain verifier match the dense canonical path
   (`softmax_batch_invariant`, Philox Gumbel-max, and FlashInfer chain residual
-  sampling) bit-for-bit, preserving bitwise parity under `--numerics
+  sampling) bit-for-bit whenever `--spec-reject-draft-prob-threshold` exceeds
+  every recorded probability (the default `2.0` satisfies this; setting the
+  threshold to `1.0` can cause the dense verifier to misclassify a rounded
+  probability slightly above `1.0` as a sentinel, whereas the sparse verifier
+  uses the `slot = -1` marker), preserving bitwise parity under `--numerics
   rl-bitwise` and other bitwise envelopes. Under `--numerics auto`, the
   previous dense `DraftProposalSampler` used `probability_order="tiled"`, so
   switching to `softmax_batch_invariant` can change fixed-seed `auto` runs near
