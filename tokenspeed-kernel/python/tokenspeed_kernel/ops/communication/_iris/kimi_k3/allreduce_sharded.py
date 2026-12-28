@@ -764,7 +764,7 @@ def iris_k3_pull_gather_rows(
         output_p[q * LOCAL_ROWS + u] = output_q[q * LOCAL_ROWS + u]
     With ``COPY_OWN`` this rank's rows are first copied there from ``own_ptr``.
     Peers' rows are read, not written: remote stores into a GPU's memory slow
-    the GEMMs running on it about 3x, remote loads do not.
+    the GEMMs running on it, remote loads do not.
 
     Rows land in ``TILE_ROWS``-row tiles counted from each owner's first row,
     tile ``c`` of every owner before tile ``c + 1``. With ``T`` tiles an owner,

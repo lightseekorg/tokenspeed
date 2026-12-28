@@ -125,8 +125,8 @@ A row-sharded Kimi K3 prefill MoE tail that projects its gathered AttnRes mix
 by the next layer's column-sharded weight (the KDA input projection) gathers
 the mix on a side stream by pulling (`iris_k3_pull_gather_rows`): the mix lands
 in this rank's rows of the symmetric output, and every rank reads the other
-owners' rows. Remote stores into a GPU slow the GEMMs running on it about 3x,
-remote loads do not. Rows land in 256-row tiles counted from each owner's
+owners' rows. Remote stores into a GPU slow the GEMMs running on it; remote
+loads do not. Rows land in 256-row tiles counted from each owner's
 first row, tile ``c`` of every owner before tile ``c + 1``, each with a local
 arrival counter, and `gluon_mm_a16w16_prefill_wait_rows_gfx950` projects each
 tile as it lands instead of after the whole gather. The calling stream zeroes
