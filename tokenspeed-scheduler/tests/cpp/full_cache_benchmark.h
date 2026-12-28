@@ -174,7 +174,7 @@ public:
         if (layout == CacheLayout::kShuffled) {
             // Exercise noncontiguous physical placement without changing
             // registration order, tokens, epochs, or the amount of free space.
-            auto& pool = const_cast<BlockPool&>(Pool());
+            BlockPool& pool = SchedulerTestAccess::Pool(scheduler_);
             auto blocks = pool.AcquireBlocks(0, config_.pool_pages);
             std::mt19937 random(8731);
             std::shuffle(blocks.begin(), blocks.end(), random);
