@@ -42,7 +42,7 @@ use crate::{
     dispatch::{self, Chunk, Finished, Queues, RingWork, Shared},
     executor::{Direction, IoError, Pieces, RegistrationMode, PIECE_BYTES},
     file::{short_io, DiskFile, ALIGNMENT},
-    memory::{hugetlb_range_mask, is_range_accessible, BounceMemory},
+    memory::{hugetlb_range_kinds, is_range_accessible, BounceMemory, HugeTlbKind},
 };
 
 /// The user data of the eventfd poll; data requests use their slot index.
@@ -392,7 +392,10 @@ impl Buffers {
                     .iter()
                     .map(|iov| (iov.iov_base as usize, iov.iov_len))
                     .collect();
-                discovered = hugetlb_range_mask(&ranges);
+                discovered = hugetlb_range_kinds(&ranges)
+                    .into_iter()
+                    .map(HugeTlbKind::skip_fixed_registration)
+                    .collect::<Vec<_>>();
                 &discovered
             }
         };
@@ -3002,8 +3005,8 @@ mod tests {
 
         // Unprefaulted HugeTLB VMA must already report VmFlags `ht`.
         assert_eq!(
-            crate::memory::hugetlb_range_mask(&[(huge_base, HUGE_LEN)]),
-            vec![true]
+            crate::memory::hugetlb_range_kinds(&[(huge_base, HUGE_LEN)]),
+            vec![HugeTlbKind::HugeTlb]
         );
 
         // Prefault both 2 MiB pages via `/dev/zero` `readv` so cgroup/NUMA
@@ -3019,8 +3022,8 @@ mod tests {
             return;
         }
         assert_eq!(
-            crate::memory::hugetlb_range_mask(&[(huge_base, HUGE_LEN)]),
-            vec![true]
+            crate::memory::hugetlb_range_kinds(&[(huge_base, HUGE_LEN)]),
+            vec![HugeTlbKind::HugeTlb]
         );
 
         let scratch = ScratchFile::new("real-hugetlb-unfixed");
@@ -3039,11 +3042,11 @@ mod tests {
         // while ordinary memory still registers Fixed (when memlock permits).
         let ordinary = Memory::map(2 * ALIGNMENT).unwrap();
         assert_eq!(
-            crate::memory::hugetlb_range_mask(&[
+            crate::memory::hugetlb_range_kinds(&[
                 (huge_base, HUGE_LEN),
                 (ordinary.address(), ordinary.size()),
             ]),
-            vec![true, false]
+            vec![HugeTlbKind::HugeTlb, HugeTlbKind::Ordinary]
         );
         let mixed_pieces =
             Pieces::new(&[(huge_base, HUGE_LEN), (ordinary.address(), ordinary.size())]).unwrap();

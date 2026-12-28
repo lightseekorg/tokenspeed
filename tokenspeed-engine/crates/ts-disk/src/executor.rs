@@ -567,27 +567,32 @@ enum Shutdown {
 /// executor pieces (at most 1 GiB each), and classify each piece's
 /// `VM_HUGETLB` overlap (pre-filtering via `/proc/self/maps` and falling back
 /// to a single `/proc/self/smaps` scan only when a file-backed VMA overlaps).
+///
+/// Unverified pieces (when `/proc/self/smaps` cannot be opened or read) are
+/// returned as [`crate::HugeTlbKind::Unknown`] so callers can keep ring
+/// allocations on ordinary pages while still bypassing `io_uring` fixed-buffer
+/// registration via [`crate::HugeTlbKind::skip_fixed_registration`].
 pub fn classify_hugetlb_pieces(
     memory: &[(usize, usize)],
-) -> Result<Vec<(usize, usize, bool)>, StartError> {
-    classify_hugetlb_pieces_with(memory, crate::memory::hugetlb_range_mask)
+) -> Result<Vec<(usize, usize, crate::memory::HugeTlbKind)>, StartError> {
+    classify_hugetlb_pieces_with(memory, crate::memory::hugetlb_range_kinds)
 }
 
 fn classify_hugetlb_pieces_with(
     memory: &[(usize, usize)],
-    classify: impl FnOnce(&[(usize, usize)]) -> Vec<bool>,
-) -> Result<Vec<(usize, usize, bool)>, StartError> {
+    classify: impl FnOnce(&[(usize, usize)]) -> Vec<crate::memory::HugeTlbKind>,
+) -> Result<Vec<(usize, usize, crate::memory::HugeTlbKind)>, StartError> {
     let pieces = Pieces::new(memory)?;
     let ranges: Vec<(usize, usize)> = pieces
         .iter()
         .map(|(start, end)| (start, end - start))
         .collect();
-    let mask = classify(&ranges);
-    assert_eq!(mask.len(), ranges.len());
+    let kinds = classify(&ranges);
+    assert_eq!(kinds.len(), ranges.len());
     Ok(ranges
         .into_iter()
-        .zip(mask)
-        .map(|((start, len), is_huge)| (start, len, is_huge))
+        .zip(kinds)
+        .map(|((start, len), kind)| (start, len, kind))
         .collect())
 }
 
@@ -611,15 +616,15 @@ impl Executor {
     }
 
     /// Like [`Executor::start`], but accepts pre-classified `(address, size,
-    /// is_hugetlb)` tuples so callers that already inspected their backing
+    /// skip_fixed)` tuples so callers that already inspected their backing
     /// regions (for example, via [`crate::classify_hugetlb_pieces`] and
+    /// [`crate::HugeTlbKind::skip_fixed_registration`], plus
     /// [`crate::Memory::is_hugetlb`]) avoid a redundant `/proc/self/maps` /
     /// `/proc/self/smaps` scan on `io_uring` startup.
     ///
-    /// Each tuple's `is_hugetlb` flag is replicated across every 1 GiB piece
-    /// split from that tuple, so regions larger than 1 GiB that may mix
-    /// HugeTLB and ordinary VMAs should be pre-split with
-    /// [`crate::classify_hugetlb_pieces`].
+    /// Each tuple's boolean flag is replicated across every 1 GiB piece split
+    /// from that tuple, so regions larger than 1 GiB that may mix HugeTLB and
+    /// ordinary VMAs should be pre-split with [`crate::classify_hugetlb_pieces`].
     pub fn start_with_hugetlb_flags(
         file: DiskFile,
         memory: &[(usize, usize, bool)],
@@ -1605,19 +1610,28 @@ mod tests {
         assert!(classify_hugetlb_pieces(&too_many).is_err());
         assert!(classify_hugetlb_pieces(&[(ALIGNMENT, (MAX_PIECES + 1) * PIECE_BYTES)]).is_err());
 
+        use crate::memory::HugeTlbKind;
+
         let mem = crate::Memory::map(2 * ALIGNMENT).unwrap();
         let pieces = classify_hugetlb_pieces(&[(mem.address(), mem.size())]).unwrap();
-        assert_eq!(pieces, vec![(mem.address(), mem.size(), false)]);
+        assert_eq!(
+            pieces,
+            vec![(mem.address(), mem.size(), HugeTlbKind::Ordinary)]
+        );
 
         // Untouched anonymous mapping larger than 1 GiB exercises multi-piece
-        // splitting against `/proc/self/smaps` without committing physical RAM.
+        // splitting against `/proc/self/maps` without committing physical RAM.
         let multi = crate::Memory::map(PIECE_BYTES + 2 * ALIGNMENT).unwrap();
         let multi_pieces = classify_hugetlb_pieces(&[(multi.address(), multi.size())]).unwrap();
         assert_eq!(
             multi_pieces,
             vec![
-                (multi.address(), PIECE_BYTES, false),
-                (multi.address() + PIECE_BYTES, 2 * ALIGNMENT, false),
+                (multi.address(), PIECE_BYTES, HugeTlbKind::Ordinary),
+                (
+                    multi.address() + PIECE_BYTES,
+                    2 * ALIGNMENT,
+                    HugeTlbKind::Ordinary
+                ),
             ]
         );
 
@@ -1626,29 +1640,54 @@ mod tests {
         // registration.
         let base = 1usize << 40;
         let len = PIECE_BYTES + 2 * ALIGNMENT;
+        let to_kinds = |mask: Vec<bool>| {
+            mask.into_iter()
+                .map(|is_huge| {
+                    if is_huge {
+                        HugeTlbKind::HugeTlb
+                    } else {
+                        HugeTlbKind::Ordinary
+                    }
+                })
+                .collect()
+        };
         let first_huge = classify_hugetlb_pieces_with(&[(base, len)], |ranges| {
-            crate::memory::mark_overlapping_ranges(ranges, &[(base, base + PIECE_BYTES)])
+            to_kinds(crate::memory::mark_overlapping_ranges(
+                ranges,
+                &[(base, base + PIECE_BYTES)],
+            ))
         })
         .unwrap();
         assert_eq!(
             first_huge,
             vec![
-                (base, PIECE_BYTES, true),
-                (base + PIECE_BYTES, 2 * ALIGNMENT, false),
+                (base, PIECE_BYTES, HugeTlbKind::HugeTlb),
+                (base + PIECE_BYTES, 2 * ALIGNMENT, HugeTlbKind::Ordinary),
             ]
         );
         let second_huge = classify_hugetlb_pieces_with(&[(base, len)], |ranges| {
-            crate::memory::mark_overlapping_ranges(
+            to_kinds(crate::memory::mark_overlapping_ranges(
                 ranges,
                 &[(base + PIECE_BYTES, base + PIECE_BYTES + 2 * ALIGNMENT)],
-            )
+            ))
         })
         .unwrap();
         assert_eq!(
             second_huge,
             vec![
-                (base, PIECE_BYTES, false),
-                (base + PIECE_BYTES, 2 * ALIGNMENT, true),
+                (base, PIECE_BYTES, HugeTlbKind::Ordinary),
+                (base + PIECE_BYTES, 2 * ALIGNMENT, HugeTlbKind::HugeTlb),
+            ]
+        );
+        let unknown_second = classify_hugetlb_pieces_with(&[(base, len)], |_| {
+            vec![HugeTlbKind::Ordinary, HugeTlbKind::Unknown]
+        })
+        .unwrap();
+        assert_eq!(
+            unknown_second,
+            vec![
+                (base, PIECE_BYTES, HugeTlbKind::Ordinary),
+                (base + PIECE_BYTES, 2 * ALIGNMENT, HugeTlbKind::Unknown),
             ]
         );
     }

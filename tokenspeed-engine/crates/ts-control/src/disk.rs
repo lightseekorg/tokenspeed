@@ -424,8 +424,10 @@ impl DiskTier {
         // known flags to `Executor` so `io_uring` startup does not scan
         // `/proc/self/smaps` a second time.
         let (ring, executor) = if ring_bytes > 0 {
-            let mut regions = ts_disk::classify_hugetlb_pieces(&[(host.base, host.len)])?;
-            let host_has_hugetlb = regions.iter().any(|&(_, _, is_huge)| is_huge);
+            let host_pieces = ts_disk::classify_hugetlb_pieces(&[(host.base, host.len)])?;
+            let host_has_hugetlb = host_pieces
+                .iter()
+                .any(|&(_, _, kind)| kind == ts_disk::HugeTlbKind::HugeTlb);
             let ring = Arc::new(
                 if host_has_hugetlb {
                     Memory::map_prefer_hugetlb(ring_bytes)
@@ -434,6 +436,10 @@ impl DiskTier {
                 }
                 .map_err(|error| DiskError::Settings(format!("the push staging ring: {error}")))?,
             );
+            let mut regions: Vec<(usize, usize, bool)> = host_pieces
+                .into_iter()
+                .map(|(start, len, kind)| (start, len, kind.skip_fixed_registration()))
+                .collect();
             regions.push((ring.address(), ring.size(), ring.is_hugetlb()));
             let executor = Arc::new(Executor::start_with_hugetlb_flags(
                 file,

@@ -25,6 +25,7 @@ use std::{
     fs::File,
     io::{self, BufRead, BufReader},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    path::Path,
     ptr::NonNull,
 };
 
@@ -137,36 +138,75 @@ fn is_range_accessible_in_reader(
     Some(false)
 }
 
-/// Whether `[address, address + len)` overlaps a Linux `VM_HUGETLB` mapping.
+/// Classification of whether a virtual-memory range overlaps Linux `VM_HUGETLB`
+/// pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HugeTlbKind {
+    /// Confirmed not to overlap any `VM_HUGETLB` mapping (either every
+    /// overlapping VMA in `/proc/self/maps` is anonymous with `inode == 0`, or
+    /// `/proc/self/smaps` was read cleanly with no `VmFlags: ht` overlap).
+    Ordinary,
+    /// Confirmed to overlap a `VM_HUGETLB` mapping (`VmFlags: ... ht ...` in
+    /// `/proc/self/smaps`).
+    HugeTlb,
+    /// Could not be determined because `/proc/self/smaps` could not be opened
+    /// or read after `/proc/self/maps` did not rule out file-backed overlap.
+    /// Callers skip `IORING_REGISTER_BUFFERS` (routing to `DirectUnfixed`) to
+    /// avoid risking a Linux 5.10 HugeTLB registration stall, while keeping
+    /// staging-ring allocation on ordinary pages.
+    Unknown,
+}
+
+impl HugeTlbKind {
+    /// Whether this range should bypass `io_uring` fixed-buffer registration.
+    pub const fn skip_fixed_registration(self) -> bool {
+        matches!(self, Self::HugeTlb | Self::Unknown)
+    }
+}
+
+/// Whether `[address, address + len)` is confirmed to overlap a Linux
+/// `VM_HUGETLB` mapping.
 ///
 /// Returns `false` for empty or overflowing ranges, or when `/proc/self/smaps`
 /// cannot be read.
 pub fn is_hugetlb_range(address: usize, len: usize) -> bool {
-    hugetlb_range_mask(&[(address, len)])
-        .first()
-        .copied()
-        .unwrap_or(false)
+    hugetlb_range_kinds(&[(address, len)]).first() == Some(&HugeTlbKind::HugeTlb)
 }
 
-/// Per-range mask indicating whether each `[address, address + len)` range
-/// overlaps a Linux `VM_HUGETLB` mapping (`VmFlags: ... ht ...` in
+/// Per-range classification indicating whether each `[address, address + len)`
+/// range overlaps a Linux `VM_HUGETLB` mapping (`VmFlags: ... ht ...` in
 /// `/proc/self/smaps`).
 ///
 /// Linux 5.10's `IORING_REGISTER_BUFFERS` spends quadratic kernel CPU time
 /// across HugeTLB iovecs in one ring, stalling multi-10 GiB pools for
-/// minutes. Routing HugeTLB pieces to `DirectUnfixed` skips that fixed-buffer
-/// registration stall and starts on the unregistered `O_DIRECT` path (falling
-/// back lazily to bounce I/O only on runtime `-EFAULT`).
+/// minutes. Routing HugeTLB (and unverified [`HugeTlbKind::Unknown`]) pieces
+/// to `DirectUnfixed` skips that fixed-buffer registration stall and starts on
+/// the unregistered `O_DIRECT` path (falling back lazily to bounce I/O only on
+/// runtime `-EFAULT`).
 ///
 /// Pre-filters against `/proc/self/maps` first (no page-table walk): because
 /// every Linux HugeTLB mapping — including anonymous `MAP_HUGETLB`
 /// (`/anon_hugepage (deleted)`) — is backed by a `hugetlbfs` inode
 /// (`inode != 0`), queried ranges that overlap only anonymous (`inode == 0`)
-/// VMAs return all `false` without opening `/proc/self/smaps`.
+/// VMAs return [`HugeTlbKind::Ordinary`] without opening `/proc/self/smaps`.
 ///
-/// Returns all `false` if `/proc/self/smaps` cannot be read so callers fall
-/// back to the standard registration path.
-pub(crate) fn hugetlb_range_mask(ranges: &[(usize, usize)]) -> Vec<bool> {
+/// If `/proc/self/smaps` cannot be opened or read, any valid range not already
+/// ruled out as anonymous by `/proc/self/maps` returns [`HugeTlbKind::Unknown`]
+/// with a warning so `io_uring` safely bypasses fixed registration instead of
+/// risking a Linux 5.10 stall.
+pub(crate) fn hugetlb_range_kinds(ranges: &[(usize, usize)]) -> Vec<HugeTlbKind> {
+    hugetlb_range_kinds_from_paths(
+        ranges,
+        Path::new("/proc/self/maps"),
+        Path::new("/proc/self/smaps"),
+    )
+}
+
+fn hugetlb_range_kinds_from_paths(
+    ranges: &[(usize, usize)],
+    maps_path: &Path,
+    smaps_path: &Path,
+) -> Vec<HugeTlbKind> {
     if ranges.is_empty() {
         return Vec::new();
     }
@@ -176,21 +216,40 @@ pub(crate) fn hugetlb_range_mask(ranges: &[(usize, usize)]) -> Vec<bool> {
         .filter_map(|&(start, len)| start.checked_add(len))
         .max()
     else {
-        return vec![false; ranges.len()];
+        return vec![HugeTlbKind::Ordinary; ranges.len()];
     };
-    if let Ok(maps) = File::open("/proc/self/maps") {
-        if let Ok(false) = maps_has_file_backed_overlap(BufReader::new(maps), ranges, max_end) {
-            return vec![false; ranges.len()];
+    let maps_file_backed = File::open(maps_path)
+        .and_then(|maps| maps_file_backed_mask(BufReader::new(maps), ranges, max_end))
+        .ok();
+    if let Some(mask) = &maps_file_backed {
+        if !mask.iter().any(|&file_backed| file_backed) {
+            return vec![HugeTlbKind::Ordinary; ranges.len()];
         }
     }
-    let smaps = match File::open("/proc/self/smaps") {
+    let fallback_unknown = || -> Vec<HugeTlbKind> {
+        ranges
+            .iter()
+            .enumerate()
+            .map(|(idx, &(start, len))| {
+                if len == 0
+                    || start.checked_add(len).is_none()
+                    || maps_file_backed.as_ref().is_some_and(|mask| !mask[idx])
+                {
+                    HugeTlbKind::Ordinary
+                } else {
+                    HugeTlbKind::Unknown
+                }
+            })
+            .collect()
+    };
+    let smaps = match File::open(smaps_path) {
         Ok(file) => file,
         Err(error) => {
             tracing::warn!(
                 %error,
-                "failed to open /proc/self/smaps; treating ranges as non-HugeTLB"
+                "failed to open /proc/self/smaps; treating unverified ranges as unknown HugeTLB backing"
             );
-            return vec![false; ranges.len()];
+            return fallback_unknown();
         }
     };
     let hugetlb_vmas = match hugetlb_vmas_in_reader(BufReader::new(smaps), Some(max_end)) {
@@ -198,12 +257,21 @@ pub(crate) fn hugetlb_range_mask(ranges: &[(usize, usize)]) -> Vec<bool> {
         Err(error) => {
             tracing::warn!(
                 %error,
-                "failed to read /proc/self/smaps; treating ranges as non-HugeTLB"
+                "failed to read /proc/self/smaps; treating unverified ranges as unknown HugeTLB backing"
             );
-            return vec![false; ranges.len()];
+            return fallback_unknown();
         }
     };
     mark_overlapping_ranges(ranges, &hugetlb_vmas)
+        .into_iter()
+        .map(|is_huge| {
+            if is_huge {
+                HugeTlbKind::HugeTlb
+            } else {
+                HugeTlbKind::Ordinary
+            }
+        })
+        .collect()
 }
 
 fn parse_maps_vma_entry(line: &[u8]) -> Option<(usize, usize, bool)> {
@@ -241,18 +309,18 @@ fn parse_vma_header(line: &[u8]) -> Option<(usize, usize)> {
     parse_maps_vma_entry(line).map(|(start, end, _)| (start, end))
 }
 
-fn maps_has_file_backed_overlap(
+fn maps_file_backed_mask(
     mut reader: impl BufRead,
     ranges: &[(usize, usize)],
     max_end: usize,
-) -> io::Result<bool> {
+) -> io::Result<Vec<bool>> {
     let Some(min_start) = ranges
         .iter()
         .filter(|&&(start, len)| len > 0 && start.checked_add(len).is_some())
         .map(|&(start, _)| start)
         .min()
     else {
-        return Ok(false);
+        return Ok(vec![false; ranges.len()]);
     };
     let mut file_backed_vmas = Vec::new();
     let mut line = Vec::with_capacity(256);
@@ -272,12 +340,10 @@ fn maps_has_file_backed_overlap(
         }
     }
     if file_backed_vmas.is_empty() {
-        return Ok(false);
+        return Ok(vec![false; ranges.len()]);
     }
     let merged = merge_sorted_intervals(file_backed_vmas);
-    Ok(mark_overlapping_ranges(ranges, &merged)
-        .into_iter()
-        .any(|hit| hit))
+    Ok(mark_overlapping_ranges(ranges, &merged))
 }
 
 fn merge_sorted_intervals(mut intervals: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
@@ -1240,7 +1306,10 @@ mod tests {
                 .filter_map(|&(s, l)| s.checked_add(l))
                 .max()
                 .unwrap_or(0);
-            super::maps_has_file_backed_overlap(Cursor::new(&maps), ranges, max_end).unwrap()
+            super::maps_file_backed_mask(Cursor::new(&maps), ranges, max_end)
+                .unwrap()
+                .into_iter()
+                .any(|hit| hit)
         };
 
         // Pure anonymous ranges (inode 0) skip `/proc/self/smaps`, even when
@@ -1254,13 +1323,68 @@ mod tests {
 
         // Anonymous MAP_HUGETLB VMA (`inode != 0`) triggers the `smaps` check.
         assert!(check(&[(0x10000, 0x1000)]));
-        // Mixed anonymous + HugeTLB query triggers `smaps`.
-        assert!(check(&[(0x4000, 0x4000), (0x11000, 0x1000)]));
+        // Mixed anonymous + HugeTLB query triggers `smaps` only for the latter.
+        assert_eq!(
+            super::maps_file_backed_mask(
+                Cursor::new(&maps),
+                &[(0x4000, 0x4000), (0x11000, 0x1000)],
+                0x12000,
+            )
+            .unwrap(),
+            vec![false, true]
+        );
         // Non-UTF-8 file-backed path parses safely and triggers `smaps`.
         assert!(check(&[(0x20000, 0x1000)]));
         // Missing inode column is treated conservatively as file-backed.
         assert!(check(&[(0x30000, 0x1000)]));
         // Early stop does not mistake a later file-backed VMA past `max_end`.
         assert!(!check(&[(0x00004000, 0x4000), (0x00022000, 0x2000)]));
+    }
+
+    #[test]
+    fn smaps_failure_marks_unverified_ranges_unknown_to_skip_fixed_registration() {
+        use super::HugeTlbKind;
+        use std::path::Path;
+
+        let anon = Memory::map(4096).unwrap();
+        let file_backed = super::BounceMemory::map(4096).unwrap();
+        let missing = Path::new("/proc/self/nonexistent-ts-disk-test-path");
+        let real_maps = Path::new("/proc/self/maps");
+
+        // When `/proc/self/maps` succeeds and `/proc/self/smaps` fails:
+        // anonymous range is proven Ordinary, while file-backed (memfd) range
+        // cannot be verified and becomes Unknown (skipping fixed registration).
+        let mixed = super::hugetlb_range_kinds_from_paths(
+            &[
+                (anon.address(), anon.size()),
+                (file_backed.address(), file_backed.size()),
+                (0x1000, 0),
+            ],
+            real_maps,
+            missing,
+        );
+        assert_eq!(
+            mixed,
+            vec![
+                HugeTlbKind::Ordinary,
+                HugeTlbKind::Unknown,
+                HugeTlbKind::Ordinary
+            ]
+        );
+        assert!(!mixed[0].skip_fixed_registration());
+        assert!(mixed[1].skip_fixed_registration());
+
+        // When both `/proc/self/maps` and `/proc/self/smaps` fail, every valid
+        // range becomes Unknown so `io_uring` never risks registering HugeTLB.
+        let both_missing = super::hugetlb_range_kinds_from_paths(
+            &[(anon.address(), anon.size()), (usize::MAX, 4096)],
+            missing,
+            missing,
+        );
+        assert_eq!(
+            both_missing,
+            vec![HugeTlbKind::Unknown, HugeTlbKind::Ordinary]
+        );
+        assert!(both_missing[0].skip_fixed_registration());
     }
 }

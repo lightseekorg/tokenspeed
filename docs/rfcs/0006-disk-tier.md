@@ -135,7 +135,10 @@ explicitly.
   single execution path without kernel-version gating, and `/proc/self/smaps` is
   consulted only after `/proc/self/maps` shows a file-backed (`inode != 0`) VMA
   overlapping the queried ranges so ordinary anonymous Host pools skip
-  page-table walks at startup. When the Host pool is HugeTLB-backed, the peer
+  page-table walks at startup. If `/proc/self/smaps` cannot be opened or read,
+  unverified pieces also route to unregistered `O_DIRECT` with a warning rather
+  than risking a fixed-buffer registration stall, while the staging ring stays
+  on ordinary pages. When the Host pool is HugeTLB-backed, the peer
   push staging ring also allocates 2 MiB HugeTLB pages when available (falling
   back to standard anonymous pages with a warning if the HugeTLB pool is
   exhausted). Each

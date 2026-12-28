@@ -61,4 +61,4 @@ pub use executor::{
     CLOSE_TIMEOUT,
 };
 pub use file::{DiskFile, FileError, ALIGNMENT};
-pub use memory::{is_hugetlb_range, Memory};
+pub use memory::{is_hugetlb_range, HugeTlbKind, Memory};
