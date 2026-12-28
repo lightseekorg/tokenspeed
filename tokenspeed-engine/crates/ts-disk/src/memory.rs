@@ -148,34 +148,6 @@ pub fn is_hugetlb_range(address: usize, len: usize) -> bool {
         .unwrap_or(false)
 }
 
-/// Cut `[address, address + len)` into executor piece chunks (at most 1 GiB
-/// each) and classify each chunk's `VM_HUGETLB` overlap in a single
-/// `/proc/self/smaps` scan.
-///
-/// Returns an empty vector if `len == 0` or `address + len` overflows.
-pub fn classify_hugetlb_pieces(address: usize, len: usize) -> Vec<(usize, usize, bool)> {
-    const PIECE_BYTES: usize = 1 << 30;
-    if len == 0 {
-        return Vec::new();
-    }
-    let Some(end) = address.checked_add(len) else {
-        return Vec::new();
-    };
-    let mut chunks = Vec::new();
-    let mut start = address;
-    while start < end {
-        let chunk_len = (end - start).min(PIECE_BYTES);
-        chunks.push((start, chunk_len));
-        start += chunk_len;
-    }
-    let mask = hugetlb_range_mask(&chunks);
-    chunks
-        .into_iter()
-        .zip(mask)
-        .map(|((chunk_start, chunk_len), is_huge)| (chunk_start, chunk_len, is_huge))
-        .collect()
-}
-
 /// Per-range mask indicating whether each `[address, address + len)` range
 /// overlaps a Linux `VM_HUGETLB` mapping (`VmFlags: ... ht ...` in
 /// `/proc/self/smaps`).

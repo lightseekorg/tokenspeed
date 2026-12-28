@@ -559,6 +559,26 @@ enum Shutdown {
     ReaperFailed,
 }
 
+/// Validate `(address, size)` regions with the same alignment, overflow,
+/// overlap, and piece-count rules as [`Executor::start`], cut them into
+/// executor pieces (at most 1 GiB each), and classify each piece's
+/// `VM_HUGETLB` overlap in a single `/proc/self/smaps` scan.
+pub fn classify_hugetlb_pieces(
+    memory: &[(usize, usize)],
+) -> Result<Vec<(usize, usize, bool)>, StartError> {
+    let pieces = Pieces::new(memory)?;
+    let ranges: Vec<(usize, usize)> = pieces
+        .iter()
+        .map(|(start, end)| (start, end - start))
+        .collect();
+    let mask = crate::memory::hugetlb_range_mask(&ranges);
+    Ok(ranges
+        .into_iter()
+        .zip(mask)
+        .map(|((start, len), is_huge)| (start, len, is_huge))
+        .collect())
+}
+
 impl Executor {
     /// Start running jobs between `file` and `memory`, a list of `(address,
     /// size)` regions. Keep the registered regions valid and mapped until
@@ -1550,6 +1570,26 @@ mod tests {
             Pieces::new(&regions[..MAX_PIECES]).unwrap().iter().count(),
             MAX_PIECES
         );
+    }
+
+    #[test]
+    fn classify_hugetlb_pieces_validates_regions_like_pieces() {
+        assert!(classify_hugetlb_pieces(&[]).is_err());
+        assert!(classify_hugetlb_pieces(&[(ALIGNMENT, 0)]).is_err());
+        assert!(classify_hugetlb_pieces(&[(ALIGNMENT + 1, ALIGNMENT)]).is_err());
+        assert!(classify_hugetlb_pieces(&[(usize::MAX - ALIGNMENT + 1, 2 * ALIGNMENT)]).is_err());
+        assert!(
+            classify_hugetlb_pieces(&[(ALIGNMENT, 2 * ALIGNMENT), (2 * ALIGNMENT, ALIGNMENT)])
+                .is_err()
+        );
+        let too_many: Vec<_> = (1..=MAX_PIECES + 1)
+            .map(|piece| (piece * ALIGNMENT, ALIGNMENT))
+            .collect();
+        assert!(classify_hugetlb_pieces(&too_many).is_err());
+
+        let mem = crate::Memory::map(2 * ALIGNMENT).unwrap();
+        let pieces = classify_hugetlb_pieces(&[(mem.address(), mem.size())]).unwrap();
+        assert_eq!(pieces, vec![(mem.address(), mem.size(), false)]);
     }
 
     use std::{

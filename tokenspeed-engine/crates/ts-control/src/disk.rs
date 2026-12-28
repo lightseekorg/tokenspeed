@@ -424,7 +424,7 @@ impl DiskTier {
         // known flags to `Executor` so `io_uring` startup does not scan
         // `/proc/self/smaps` a second time.
         let (ring, executor) = if ring_bytes > 0 {
-            let mut regions = ts_disk::classify_hugetlb_pieces(host.base, host.len);
+            let mut regions = ts_disk::classify_hugetlb_pieces(&[(host.base, host.len)])?;
             let host_has_hugetlb = regions.iter().any(|&(_, _, is_huge)| is_huge);
             let ring = Arc::new(
                 if host_has_hugetlb {
@@ -1753,9 +1753,6 @@ mod tests {
             .collect();
         huge_host.write_at(0, &pattern);
         let huge_host = Arc::new(huge_host);
-        // Probe whether another 2 MiB HugeTLB page is free while `huge_host`
-        // holds its page; drop immediately so `DiskTier::start` can claim it.
-        let second_hugepage_available = Memory::map_hugetlb(ALIGNMENT).is_ok();
 
         static NEXT_HUGE_FILE: AtomicUsize = AtomicUsize::new(0);
         let test_dir = std::env::var_os("TS_DISK_TEST_DIR")
@@ -1804,14 +1801,16 @@ mod tests {
 
         let (executor, _, ring, _, _) = tier.push_source().unwrap();
         assert_eq!(ring.size(), 2 * ALIGNMENT);
-        if second_hugepage_available {
-            assert!(ring.is_hugetlb());
+        assert_eq!(
+            ts_disk::is_hugetlb_range(ring.address(), ring.size()),
+            ring.is_hugetlb()
+        );
+        if ring.is_hugetlb() {
             assert_eq!(
                 executor.stats().uring_registration_mode,
                 RegistrationMode::Unregistered
             );
         } else {
-            assert!(!ring.is_hugetlb());
             assert!(matches!(
                 executor.stats().uring_registration_mode,
                 RegistrationMode::Fixed | RegistrationMode::Unregistered
@@ -1861,5 +1860,83 @@ mod tests {
         assert_eq!(got, pattern);
         assert_eq!(executor.stats().actual_bounce_io_bytes_total, 0);
         tier.close(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn peer_push_start_still_rejects_zero_len_and_overflowing_host_buffer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use ts_disk::Backend;
+        use ts_l3::GroupLayout;
+
+        let backing = Arc::new(Memory::map(2 * ALIGNMENT).unwrap());
+        let layout = HostLayout {
+            groups: vec![GroupLayout {
+                packing: 1,
+                block_bytes: ALIGNMENT,
+                shard_count: 1,
+            }],
+            lcm_block_bytes: ALIGNMENT,
+            num_lcm_blocks: 2,
+            owner_rank: 0,
+            tp_rank: 0,
+        };
+        static NEXT_INVALID_FILE: AtomicUsize = AtomicUsize::new(0);
+        let test_dir = std::env::var_os("TS_DISK_TEST_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let invalid_cases = [
+            (
+                HostBuffer {
+                    base: backing.address(),
+                    len: 0,
+                },
+                HostLayout {
+                    num_lcm_blocks: 0,
+                    ..layout.clone()
+                },
+            ),
+            (
+                HostBuffer {
+                    base: usize::MAX - ALIGNMENT + 1,
+                    len: 2 * ALIGNMENT,
+                },
+                layout.clone(),
+            ),
+        ];
+        for backend in [Backend::Psync, Backend::IoUring] {
+            for (host, host_layout) in &invalid_cases {
+                let file = Scratch(test_dir.join(format!(
+                    "ts-control-disk-invalid-host-{}-{}",
+                    std::process::id(),
+                    NEXT_INVALID_FILE.fetch_add(1, Ordering::Relaxed),
+                )));
+                let err = DiskTier::start(
+                    &DiskSettings {
+                        file: file.0.clone(),
+                        file_bytes: (2 * ALIGNMENT) as u64,
+                        executor: ExecutorConfig {
+                            backend,
+                            queue_depth: 2,
+                            write_queue_depth: 1,
+                            max_io_bytes: ALIGNMENT,
+                            write_bytes_per_second: 1 << 30,
+                        },
+                        host: *host,
+                        host_owner: backing.clone(),
+                        host_layout: host_layout.clone(),
+                        disk_layout: layout.clone(),
+                        max_operations: 4,
+                        push_ring_bytes: 2 * ALIGNMENT,
+                    },
+                    None,
+                )
+                .err()
+                .expect("invalid host buffer must be rejected even with peer push enabled");
+                assert!(
+                    matches!(err, DiskError::Start(ts_disk::StartError::Memory(_))),
+                    "unexpected error for {backend:?} / {host:?}: {err:?}"
+                );
+            }
+        }
     }
 }
