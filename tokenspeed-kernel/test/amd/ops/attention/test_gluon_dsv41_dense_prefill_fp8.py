@@ -181,6 +181,56 @@ def test_fp8_prefill_serving_layout_through_selected_attention(
     assert cos.min().item() >= 0.995, cos.min().item()
 
 
+_OVERRIDES = {
+    "none": {},
+    "triton-attention": {"dsv41_selected_attention": "triton_dsv41_selected_attention"},
+    "bf16-prefill": {"dsv41_dense_prefill": "gluon_dsv41_dense_prefill_gfx950"},
+    "fp8-prefill": {"dsv41_dense_prefill": "gluon_dsv41_dense_prefill_fp8_gfx950"},
+    "triton-attention+fp8-prefill": {
+        "dsv41_selected_attention": "triton_dsv41_selected_attention",
+        "dsv41_dense_prefill": "gluon_dsv41_dense_prefill_fp8_gfx950",
+    },
+    "triton-attention+bf16-prefill": {
+        "dsv41_selected_attention": "triton_dsv41_selected_attention",
+        "dsv41_dense_prefill": "gluon_dsv41_dense_prefill_gfx950",
+    },
+}
+
+
+@needs_gfx950
+@pytest.mark.parametrize("case", list(_OVERRIDES))
+def test_fp8_prefill_workspace_probe_matches_the_kernels_that_run(case: str) -> None:
+    """Under each mix of kernel overrides, the workspace dtype the probe picks
+    runs through the selected-attention call the backend makes."""
+    from contextlib import ExitStack
+
+    from tokenspeed_kernel.selection import kernel_override
+
+    device = torch.device("cuda:0")
+    g = torch.Generator(device=device).manual_seed(11)
+    layout = prefill_batch_layout([(4000, 64), (100, 37)], 128, 512, 2, device)
+    indices = layout["indices"]
+    tokens, width = indices.shape
+    q = torch.randn((tokens, 64, 512), dtype=torch.bfloat16, device=device, generator=g)
+    kv8 = _fp8_rows((layout["workspace_rows"], 512), g, device)
+    sink = torch.randn(64, dtype=torch.float32, device=device, generator=g)
+    lens = torch.full((tokens,), width, dtype=torch.int32, device=device)
+    scale = 512**-0.5
+    with ExitStack() as stack:
+        for mode, kernel in _OVERRIDES[case].items():
+            stack.enter_context(kernel_override("attention", mode, kernel))
+        e4m3 = dsv41.supports_e4m3_prefill_workspace(64)
+        kv = kv8 if e4m3 else kv8.to(torch.bfloat16)
+        actual = dsv41.selected_attention(
+            q, None, None, None, None, None, None, sink, scale, None, tokens, None,
+            kv[:, None, :], indices, lse=None,
+        )  # fmt: skip
+    exact, _ = _attend(q.float(), kv8, indices, lens, sink, scale)
+    live = exact.abs().amax(dim=-1) > 0
+    cos = torch.nn.functional.cosine_similarity(actual.float(), exact, dim=-1)
+    assert cos[live].min().item() >= 0.995, cos[live].min().item()
+
+
 @needs_gfx950
 def test_fp8_prefill_large_q_rows() -> None:
     """A 32,769-token step at 128 heads: q's last rows lie past 2**31
@@ -283,6 +333,23 @@ def test_fp8_prefill_rejects_a_short_or_mistyped_sink() -> None:
         launch(q, kv8, indices, lens, sink.half(), 1.0)
     with pytest.raises(ValueError, match="same device"):
         launch(q, kv8, indices, lens, sink.cpu(), 1.0)
+
+
+@needs_gfx950
+@pytest.mark.parametrize("scale", [0.0, -0.5, float("inf"), float("nan")])
+def test_fp8_prefill_rejects_a_nonpositive_scale(scale: float) -> None:
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import (
+        launch_gluon_dsv41_dense_prefill_fp8_gfx950 as launch,
+    )
+
+    device = torch.device("cuda:0")
+    q = torch.zeros((2, 64, 512), dtype=torch.bfloat16, device=device)
+    kv8 = torch.zeros((8, 512), dtype=torch.float8_e4m3fn, device=device)
+    indices = torch.zeros((2, 128), dtype=torch.int32, device=device)
+    lens = torch.full((2,), 128, dtype=torch.int32, device=device)
+    sink = torch.zeros(64, dtype=torch.float32, device=device)
+    with pytest.raises(ValueError, match="softmax_scale must be positive"):
+        launch(q, kv8, indices, lens, sink, scale)
 
 
 # E4M3 rows past 2 GiB, the reach of 32-bit buffer byte offsets.

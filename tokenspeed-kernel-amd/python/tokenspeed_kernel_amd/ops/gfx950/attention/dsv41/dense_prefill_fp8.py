@@ -445,7 +445,7 @@ def launch_gluon_dsv41_dense_prefill_fp8_gfx950(
             the workspace are holes.
         lens: Int32 ``[tokens]`` active width of each query row.
         attn_sink: FP32 or BF16 sink logits, at least one per head.
-        softmax_scale: Scale of the QK scores.
+        softmax_scale: Positive, finite scale of the QK scores.
         out: Optional contiguous BF16 output shaped like q.
 
     Returns:
@@ -471,6 +471,11 @@ def launch_gluon_dsv41_dense_prefill_fp8_gfx950(
         raise ValueError("attn_sink must be contiguous and on the same device as q")
     if attn_sink.numel() < heads:
         raise ValueError("attn_sink must provide at least one value per query head")
+    # Holes are masked to -inf before the scale multiplies them.
+    if not 0.0 < softmax_scale < math.inf:
+        raise ValueError(
+            f"softmax_scale must be positive and finite, got {softmax_scale}"
+        )
     q = q.contiguous()
     indices = indices.contiguous()
     lens = lens.contiguous()

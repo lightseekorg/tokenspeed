@@ -69,7 +69,11 @@ from tokenspeed_kernel.ops.attention.mla._triton.page_table import bounded_group
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.registry import KernelRegistry
-from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
+from tokenspeed_kernel.selection import (
+    NoKernelFoundError,
+    select_kernel,
+    spec_matches_traits,
+)
 from tokenspeed_kernel.signature import dense_format_signature
 
 VERIFY_LAYOUT_MAX_TOKENS = 4096
@@ -761,19 +765,53 @@ def supports_e4m3_prefill_workspace(num_q_heads: int) -> bool:
         num_q_heads: Query heads of one prefill call, after any padding.
 
     Returns:
-        True when a registered ``dsv41_dense_prefill`` kernel takes BF16 q with
-        ``num_q_heads`` heads over an E4M3 workspace at unit scale.
+        True when plain prefill, under any kernel overrides in force, takes BF16
+        q with ``num_q_heads`` heads over an E4M3 workspace at unit scale. The
+        ``dsv41_selected_attention`` kernel the facade selects declares the
+        solution its prefill passes to ``dsv41_dense_prefill``
+        (``dense_prefill_solution``), and the dense prefill kernel selected
+        within it must take that signature and head count. A kernel without
+        the declaration keeps the BF16 workspace.
     """
+    from tokenspeed_kernel.ops.attention.dsv41.flash_mla import (
+        is_flash_mla_v41_available,
+    )
+
+    registry = KernelRegistry.get()
+    signature = dense_format_signature(
+        ("q", "kv"), (torch.bfloat16, torch.float8_e4m3fn)
+    )
+    traits = {"head_dim": 512, "num_q_heads": num_q_heads}
     try:
-        select_kernel(
+        # The workspace reaches selected_attention as prefill_kv, directly or
+        # through the RoPE facade, whose gfx950 kernel declines E4M3 rows.
+        attention = _select_selected_attention(
+            torch.bfloat16, is_flash_mla_v41_available()
+        )
+        attention_spec = registry.get_by_name(attention.name)
+        if attention_spec is None:
+            return False
+        solutions = attention_spec.traits.get("dense_prefill_solution")
+        if not solutions:
+            return False
+        (solution,) = solutions
+        # The selection that kernel's prefill makes; an override still wins.
+        selected = select_kernel(
             "attention",
             "dsv41_dense_prefill",
-            dense_format_signature(("q", "kv"), (torch.bfloat16, torch.float8_e4m3fn)),
-            traits={"head_dim": 512, "num_q_heads": num_q_heads},
+            signature,
+            traits=traits,
+            solution=solution,
         )
     except NoKernelFoundError:
         return False
-    return True
+    # An override returns its kernel without matching the signature or traits.
+    spec = registry.get_by_name(selected.name)
+    return (
+        spec is not None
+        and spec.supports_format_signature(signature)
+        and spec_matches_traits(spec, traits)
+    )
 
 
 def can_use_h16_decode(q: torch.Tensor, groups: int, selection_width: int) -> bool:
@@ -885,6 +923,21 @@ def h16_decode(
     )
 
 
+def _select_selected_attention(q_dtype: torch.dtype, native: bool):
+    """The selected-attention kernel the facade runs, which the workspace probe
+    also asks for."""
+    return select_kernel(
+        "attention",
+        "dsv41_selected_attention",
+        dense_format_signature(("x",), (q_dtype,)),
+        features=None,
+        platform=None,
+        traits={"flashmla_eligible": native},
+        solution=None,
+        override=None,
+    )
+
+
 def selected_attention(
     q: torch.Tensor,
     swa_cache: torch.Tensor,
@@ -960,16 +1013,7 @@ def selected_attention(
     native = (
         schedule is not None or prefill_kv is not None
     ) and is_flash_mla_v41_available()
-    kernel = select_kernel(
-        "attention",
-        "dsv41_selected_attention",
-        dense_format_signature(("x",), (q.dtype,)),
-        features=None,
-        platform=None,
-        traits={"flashmla_eligible": native},
-        solution=None,
-        override=None,
-    )
+    kernel = _select_selected_attention(q.dtype, native)
     return kernel(
         q,
         swa_cache,

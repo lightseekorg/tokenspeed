@@ -194,6 +194,9 @@ if current_platform().is_amd:
             vendors=frozenset({"amd"}),
         ),
         signatures=_SIGNATURES,
+        # Its prefill selects dsv41_dense_prefill from any solution
+        # (supports_e4m3_prefill_workspace).
+        traits={"dense_prefill_solution": frozenset({None})},
         priority=Priority.SPECIALIZED,
     )
     def gluon_dsv41_selected_attention_gfx950(*args, **kwargs):
@@ -440,6 +443,9 @@ if current_platform().is_amd:
             vendors=frozenset({"amd"}),
         ),
         signatures=_SIGNATURES,
+        # Its prefill selects dsv41_dense_prefill from any solution
+        # (supports_e4m3_prefill_workspace).
+        traits={"dense_prefill_solution": frozenset({None})},
         priority=Priority.SPECIALIZED,
     )
     def gluon_dsv41_selected_attention_gfx1250(*args, **kwargs):

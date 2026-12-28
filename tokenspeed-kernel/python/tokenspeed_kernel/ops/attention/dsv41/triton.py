@@ -1050,6 +1050,11 @@ def index_q_quantize(q, cache_format, out):
     return out
 
 
+# The solution _triton_compact_attention selects dsv41_dense_prefill from,
+# declared for supports_e4m3_prefill_workspace.
+_DENSE_PREFILL_SOLUTION = "triton"
+
+
 @register_kernel(
     "attention",
     "dsv41_selected_attention",
@@ -1057,6 +1062,7 @@ def index_q_quantize(q, cache_format, out):
     solution="triton",
     capability=_CAPABILITY,
     signatures=_QUERY_SIGNATURES,
+    traits={"dense_prefill_solution": frozenset({_DENSE_PREFILL_SOLUTION})},
     priority=Priority.PORTABLE,
 )
 def selected_attention(
@@ -1123,7 +1129,7 @@ def _triton_compact_attention(q, kv, indices, attn_sink, softmax_scale, out, lse
         out=out,
         lse=lse,
         override=None,
-        solution="triton",
+        solution=_DENSE_PREFILL_SOLUTION,
     )
 
 
@@ -9428,6 +9434,7 @@ def _snapshot_swa_prefix(
             SCALE_BYTES,
             FORMAT,
             True,
+            False,
         )
         row += tl.num_programs(0)
 

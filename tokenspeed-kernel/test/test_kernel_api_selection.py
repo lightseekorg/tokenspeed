@@ -9047,6 +9047,62 @@ def test_dsv41_e4m3_prefill_workspace_needs_a_registered_kernel(
         registry.clear_cache()
 
 
+_DSV41_OVERRIDES = {
+    "gluon-attention": {
+        "dsv41_selected_attention": "gluon_dsv41_selected_attention_gfx950"
+    },
+    "fp8-prefill": {"dsv41_dense_prefill": "gluon_dsv41_dense_prefill_fp8_gfx950"},
+    "bf16-prefill": {"dsv41_dense_prefill": "gluon_dsv41_dense_prefill_gfx950"},
+    "triton-attention": {"dsv41_selected_attention": "triton_dsv41_selected_attention"},
+    "triton-attention+fp8-prefill": {
+        "dsv41_selected_attention": "triton_dsv41_selected_attention",
+        "dsv41_dense_prefill": "gluon_dsv41_dense_prefill_fp8_gfx950",
+    },
+    "triton-attention+bf16-prefill": {
+        "dsv41_selected_attention": "triton_dsv41_selected_attention",
+        "dsv41_dense_prefill": "gluon_dsv41_dense_prefill_gfx950",
+    },
+}
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("gluon-attention", True),
+        ("fp8-prefill", True),
+        ("bf16-prefill", False),
+        ("triton-attention", False),
+        ("triton-attention+fp8-prefill", True),
+        ("triton-attention+bf16-prefill", False),
+    ],
+)
+def test_dsv41_e4m3_prefill_workspace_follows_kernel_overrides(
+    case, expected, mi350_platform
+):
+    """An override skips signature matching, so the probe makes the dense
+    prefill selection of the selected-attention kernel that runs: Triton's
+    keeps to the Triton solution unless dense prefill is forced as well."""
+    from contextlib import ExitStack
+
+    from tokenspeed_kernel.selection import kernel_override
+
+    overrides = _DSV41_OVERRIDES[case]
+    registry = KernelRegistry.get()
+    if any(registry.get_by_name(kernel) is None for kernel in overrides.values()):
+        pytest.skip("the AMD kernel package registers the gfx950 kernels")
+    host_platform = Platform.get()
+    try:
+        Platform.override(mi350_platform)
+        registry.clear_cache()
+        with ExitStack() as stack:
+            for mode, kernel in overrides.items():
+                stack.enter_context(kernel_override("attention", mode, kernel))
+            assert _attention_dsv41_pkg.supports_e4m3_prefill_workspace(64) is expected
+    finally:
+        Platform.override(host_platform)
+        registry.clear_cache()
+
+
 def test_dsv41_select_verify_budget_selects_triton(
     b300_platform, mi350_platform, selected_kernel_spy
 ):
