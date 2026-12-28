@@ -2840,6 +2840,9 @@ APP_JS = """
         const rawDurUs = r.total_dur_us !== undefined ? r.total_dur_us : r.dur_us;
         const durUs = rawDurUs ?? 0;
         const durPctOfMax = rawDurUs !== null && rawDurUs !== undefined ? Math.min(100, (durUs / maxDur) * 100) : 0;
+        const partialDurBadge = r.timing_coverage_partial
+          ? `<span style="margin-left:4px; font-size:10px; color:#b45309; background:#fef3c7; padding:0 4px; border-radius:4px; font-weight:600;" title="Partial lower bound: some calls lacked valid GPU timing">≥ partial</span>`
+          : "";
         const mbuVal = r.mbu;
         const mfuVal = r.mfu;
         const commVal = r.comm_util;
@@ -2886,7 +2889,7 @@ APP_JS = """
               <td class="num-col num">${r.calls ?? 1}</td>
               <td class="num-col">
                 <div class="metric-cell">
-                  <span class="metric-val">${fmtUs(rawDurUs)}</span>
+                  <span class="metric-val">${fmtUs(rawDurUs)}${partialDurBadge}</span>
                   <div class="mini-bar"><div class="mini-bar-fill" style="width:${durPctOfMax}%; background:${mm.color};"></div></div>
                 </div>
               </td>
@@ -2926,7 +2929,7 @@ APP_JS = """
               <td class="num-col num">${r.calls_per_step}</td>
               <td class="num-col">
                 <div class="metric-cell">
-                  <span class="metric-val">${fmtUs(rawDurUs)}</span>
+                  <span class="metric-val">${fmtUs(rawDurUs)}${partialDurBadge}</span>
                   <div class="mini-bar"><div class="mini-bar-fill" style="width:${durPctOfMax}%; background:${mm.color};"></div></div>
                 </div>
               </td>
@@ -3424,7 +3427,7 @@ APP_JS = """
       .filter((o) => {
         if (o.ai === null || o.ai <= 0 || o.achieved_tflops === null || o.achieved_tflops <= 0) return false;
         if (state.rooflineCoreOnly) {
-          return o.ai >= 2.0 && o.e2e_ratio_pct >= 0.25 && o.module !== "Norm / Quant";
+          return o.ai >= 2.0 && (o.e2e_ratio_pct ?? 0) >= 0.25 && o.module !== "Norm / Quant";
         }
         return true;
       })
@@ -3437,6 +3440,7 @@ APP_JS = """
         ai: o.ai,
         achieved_tflops: o.achieved_tflops,
         dur_us: o.total_dur_us,
+        timing_partial: !!o.timing_coverage_partial,
         e2e_pct: o.e2e_ratio_pct,
         mfu: o.mfu,
         mbu: o.mbu,
@@ -3479,7 +3483,7 @@ APP_JS = """
           <div class="tooltip-title">${escHtml(p.label)}</div>
           <div class="tooltip-sub">${escHtml(p.op_name)} · ${escHtml(p.module)} · ${p.calls} calls/step</div>
           <div class="tooltip-grid">
-            <span class="tooltip-k">Total / Step</span><span class="tooltip-v">${fmtUs(p.dur_us)} (${fmtPct(p.e2e_pct, 2)} E2E)</span>
+            <span class="tooltip-k">Total / Step</span><span class="tooltip-v">${p.timing_partial ? "≥ " : ""}${fmtUs(p.dur_us)}${p.timing_partial ? " (partial)" : ""} (${fmtPct(p.e2e_pct, 2)} E2E)</span>
             <span class="tooltip-k">Arithmetic Intensity</span><span class="tooltip-v">${p.ai.toFixed(2)} FLOP/B</span>
             <span class="tooltip-k">Achieved Compute</span><span class="tooltip-v">${p.achieved_tflops.toFixed(1)} TFLOP/s</span>
             <span class="tooltip-k">Est.MBU (HBM)</span><span class="tooltip-v">${fmtPct(p.mbu)}</span>
@@ -3764,6 +3768,7 @@ APP_JS = """
         ai: o.ai,
         achieved_tflops: o.achieved_tflops,
         dur_us: o.dur_us,
+        timing_partial: !!o.timing_coverage_partial,
         e2e_pct: o.e2e_ratio_pct,
         layer_pct: o.layer_ratio_pct,
         mfu: o.mfu,
@@ -3785,7 +3790,7 @@ APP_JS = """
           <div class="tooltip-title">${escHtml(p.label)}</div>
           <div class="tooltip-sub">${escHtml(p.op_name)}</div>
           <div class="tooltip-grid">
-            <span class="tooltip-k">Layer Duration</span><span class="tooltip-v">${fmtUs(p.dur_us)} (${fmtPct(p.layer_pct, 1)})</span>
+            <span class="tooltip-k">Layer Duration</span><span class="tooltip-v">${p.timing_partial ? "≥ " : ""}${fmtUs(p.dur_us)}${p.timing_partial ? " (partial)" : ""} (${fmtPct(p.layer_pct, 1)})</span>
             <span class="tooltip-k">Model E2E %</span><span class="tooltip-v">${fmtPct(p.e2e_pct, 2)}</span>
             <span class="tooltip-k">AI / Compute</span><span class="tooltip-v">${p.ai.toFixed(1)} F/B · ${p.achieved_tflops.toFixed(1)} TF/s</span>
             <span class="tooltip-k">MBU / MFU</span><span class="tooltip-v">${fmtPct(p.mbu)} / ${fmtPct(p.mfu)}</span>

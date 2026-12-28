@@ -3702,6 +3702,8 @@ def test_partly_timed_step_and_layer_call_exclude_incomplete_units(
                 "iter_id": 0,
                 "step_id": "s0",
                 "module_path": "self_attn",
+                "useful_flops": 1.0e10,
+                "estimated_hbm_bytes": 1.0e8,
                 "gpu_duration_ns": 100_000.0 if timed else 0.0,
                 **({} if timed else {"unavailable_reason": "cupti_dropped"}),
             }
@@ -3725,12 +3727,104 @@ def test_partly_timed_step_and_layer_call_exclude_incomplete_units(
         for o in v1["layer_types"][0]["ops_grouped"]
         if o["op_name"] == "attention.fwd"
     )
-    assert g1["total_dur_us"] is None
+    # No complete step exists: fall back to the known partial lower bound (300 us),
+    # expose timing availability separately, and keep cost flags clean.
+    assert g1["total_dur_us"] == pytest.approx(300.0)
     assert g1["avg_call_dur_us"] == pytest.approx(100.0)
-    assert g1["has_unavailable_cost"] is True
-    assert g1["cost_coverage_partial"] is True
+    assert g1["has_unavailable_timing"] is True
+    assert g1["timing_coverage_partial"] is True
+    assert g1["has_unavailable_cost"] is False
+    assert g1["cost_coverage_partial"] is False
     assert lt1["total_group_dur_us"] == pytest.approx(400.0)
-    assert all(c["module"] != "Bubble / Unscoped" for c in v1["module_composition"])
+    assert lt1["has_unavailable_timing"] is True
+    assert lt1["timing_coverage_partial"] is False
+    assert lt1["has_unavailable_cost"] is False
+    assert lt1["cost_coverage_partial"] is False
+    v1_comp = {c["module"]: c for c in v1["module_composition"]}
+    assert v1_comp["Attention"]["dur_ms"] == pytest.approx(0.3, abs=1e-4)
+    assert "Bubble / Unscoped" not in v1_comp
+    assert "Untimed / Unscoped" in v1_comp
+    assert "timing_coverage_partial" in REPORT_ASSETS["app.js"][1]
+
+    # 4. All calls untimed with measured kernel attached -> None duration and None shares (not 0%).
+    ut_dir = tmp_path / "all_untimed_with_kernel" / "utilization"
+    ut_dir.mkdir(parents=True)
+    ut_l0 = "layer=0 | model.layers.0 | rank=0 iter=0 call=0 | ts.profile/ut/0/layer/0/0/0/None"
+    ut_op = (
+        "layer=0 | op=gemm.untimed | rank=0 iter=0 call=0 | ts.profile/ut/0/op/0/0/0/0"
+    )
+    (ut_dir / "rank-0.cupti-utilization.json").write_text(
+        json.dumps(
+            {
+                "schema": "tokenspeed.cupti_utilization/v1",
+                "run_id": "all-untimed",
+                "rank": 0,
+                "hardware": {"name": "Test GPU"},
+                "scopes": [
+                    {
+                        "kind": "layer",
+                        "trace_label": ut_l0,
+                        "layer_id": 0,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "step_id": "s0",
+                        "gpu_duration_ns": 200_000.0,
+                    },
+                    {
+                        "kind": "op",
+                        "trace_label": ut_op,
+                        "layer_id": 0,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "step_id": "s0",
+                        "module_path": "mlp.gate_proj",
+                        "gpu_duration_ns": 0.0,
+                        "unavailable_reason": "cupti_dropped",
+                    },
+                ],
+            }
+        )
+    )
+    with gzip.open(ut_dir / "rank-0.cupti.trace.json.gz", "wt") as gz:
+        json.dump(
+            {
+                "traceEvents": [
+                    {
+                        "ph": "X",
+                        "cat": "kernel",
+                        "tid": "stream 1",
+                        "ts": 10.0,
+                        "dur": 100.0,
+                        "name": "untimed_op_kernel",
+                        "args": {"stream": 1, "scope": ut_op, "step_id": "s0"},
+                    }
+                ]
+            },
+            gz,
+        )
+    rep_ut = build_collection_stats(tmp_path / "all_untimed_with_kernel")
+    v_ut = rep_ut["views"]["all"]
+    ut_lg = v_ut["layers"][0]["ops_grouped"][0]
+    ut_lt = v_ut["layer_types"][0]["ops_grouped"][0]
+    ut_gl = v_ut["global_ops"][0]
+    assert ut_lg["dur_us"] is None
+    assert ut_lg["layer_ratio_pct"] is None
+    assert ut_lg["e2e_ratio_pct"] is None
+    assert ut_lg["cum_layer_pct"] is None
+    assert ut_lg["has_unavailable_timing"] is True
+    assert ut_lg["timing_coverage_partial"] is False
+    assert ut_lg["kernels"][0]["dur_us"] == pytest.approx(100.0)
+    assert ut_lg["kernels"][0]["pct_of_op"] is None
+    assert ut_lt["dur_us"] is None
+    assert ut_lt["layer_ratio_pct"] is None
+    assert ut_lt["e2e_ratio_pct"] is None
+    assert ut_lt["group_e2e_ratio_pct"] is None
+    assert ut_lt["kernels"][0]["pct_of_op"] is None
+    assert ut_gl["total_dur_us"] is None
+    assert ut_gl["e2e_ratio_pct"] is None
+    assert ut_gl["cum_e2e_pct"] is None
+    assert ut_gl["kernels"][0]["dur_us"] == pytest.approx(100.0)
+    assert ut_gl["kernels"][0]["pct_of_op"] is None
 
     # 3. Partly-timed layer call (2x100 us calls/layer; step 0 has 2/2 timed, step 1 has 1/2 timed).
     lc_dir = tmp_path / "partly_timed_layer_call" / "utilization"
@@ -4361,3 +4455,448 @@ def test_report_cache_logs_load_traceback_and_propagates_internal_bugs(
     ):
         with pytest.raises(TypeError, match="simulated aggregator bug"):
             cache.get_report("run_bug")
+
+    # Malformed trace entries (null event object, null timestamp) must raise ValueError
+    # at the input boundary and convert to ReportLoadError (not uncaught AttributeError/TypeError).
+    for case_name, bad_trace in (
+        ("null_event", {"traceEvents": [None]}),
+        ("null_ts", {"traceEvents": [{"cat": "kernel", "name": "k", "ts": None}]}),
+    ):
+        run_d = _write_synthetic_run(tmp_path / f"run_{case_name}", include_trace=False)
+        with gzip.open(
+            run_d / "utilization" / "rank-0.cupti.trace.json.gz", "wt"
+        ) as gz:
+            json.dump(bad_trace, gz)
+        with pytest.raises(ValueError):
+            build_collection_stats(run_d)
+        with pytest.raises(ReportLoadError):
+            cache.get_report(f"run_{case_name}")
+
+
+def test_same_stream_overlap_explicit_stream_priority_and_iter_only_stepped_events(
+    tmp_path: Path,
+) -> None:
+    # 1. Same-stream overlap & same-stream PDL overlap (ops with no inferred stream stay neutral).
+    ss_dir = tmp_path / "same_stream_overlap" / "utilization"
+    ss_dir.mkdir(parents=True)
+    l0 = "layer=0 | model.layers.0 | rank=0 iter=0 call=0 | ts.profile/ss/0/layer/0/0/0/None"
+    op_a = "layer=0 | op=moe.outer | rank=0 iter=0 call=0 | ts.profile/ss/0/op/0/0/0/0"
+    op_b = "layer=0 | op=gemm.inner | rank=0 iter=0 call=1 | ts.profile/ss/0/op/0/0/0/1"
+    pdl_a = (
+        "layer=0 | op=gemm.pdl_a | rank=0 iter=0 call=2 | ts.profile/ss/0/op/0/0/0/2"
+    )
+    pdl_b = (
+        "layer=0 | op=gemm.pdl_b | rank=0 iter=0 call=3 | ts.profile/ss/0/op/0/0/0/3"
+    )
+    pdl_c = (
+        "layer=0 | op=gemm.pdl_c | rank=0 iter=0 call=4 | ts.profile/ss/0/op/0/0/0/4"
+    )
+    (ss_dir / "rank-0.cupti-utilization.json").write_text(
+        json.dumps(
+            {
+                "schema": "tokenspeed.cupti_utilization/v1",
+                "run_id": "same-stream-overlap",
+                "rank": 0,
+                "hardware": {"name": "Test GPU"},
+                "scopes": [
+                    {
+                        "kind": "layer",
+                        "trace_label": l0,
+                        "layer_id": 0,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "step_id": "s0",
+                        "gpu_duration_ns": 300_000.0,
+                    },
+                    {
+                        "kind": "op",
+                        "trace_label": op_a,
+                        "layer_id": 0,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "step_id": "s0",
+                        "gpu_duration_ns": 100_000.0,
+                    },
+                    {
+                        "kind": "op",
+                        "trace_label": op_b,
+                        "layer_id": 0,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "step_id": "s0",
+                        "gpu_duration_ns": 20_000.0,
+                    },
+                    {
+                        "kind": "op",
+                        "trace_label": pdl_a,
+                        "layer_id": 0,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "step_id": "s0",
+                        "gpu_duration_ns": 50_000.0,
+                    },
+                    {
+                        "kind": "op",
+                        "trace_label": pdl_b,
+                        "layer_id": 0,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "step_id": "s0",
+                        "gpu_duration_ns": 40_000.0,
+                    },
+                    {
+                        "kind": "op",
+                        "trace_label": pdl_c,
+                        "layer_id": 0,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "step_id": "s0",
+                        "gpu_duration_ns": 50_000.0,
+                    },
+                ],
+            }
+        )
+    )
+    with gzip.open(ss_dir / "rank-0.cupti.trace.json.gz", "wt") as gz:
+        json.dump(
+            {
+                "traceEvents": [
+                    # Outer op A [0, 100] with stream 1 + stream 2 kernels; inner op B [40, 60] on stream 1.
+                    {
+                        "ph": "X",
+                        "cat": "tokenspeed",
+                        "tid": "Op",
+                        "ts": 0.0,
+                        "dur": 100.0,
+                        "name": "outer",
+                        "args": {"scope": op_a, "step_id": "s0"},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "tokenspeed",
+                        "tid": "Op",
+                        "ts": 40.0,
+                        "dur": 20.0,
+                        "name": "inner",
+                        "args": {"scope": op_b, "step_id": "s0"},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "kernel",
+                        "tid": "stream 1",
+                        "ts": 0.0,
+                        "dur": 20.0,
+                        "name": "outer_s1",
+                        "args": {"device": 0, "stream": 1},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "kernel",
+                        "tid": "stream 2",
+                        "ts": 0.0,
+                        "dur": 100.0,
+                        "name": "outer_s2",
+                        "args": {"device": 0, "stream": 2},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "kernel",
+                        "tid": "stream 1",
+                        "ts": 40.0,
+                        "dur": 8.0,
+                        "name": "inner_k1",
+                        "args": {"device": 0, "stream": 1},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "kernel",
+                        "tid": "stream 1",
+                        "ts": 52.0,
+                        "dur": 8.0,
+                        "name": "inner_k2",
+                        "args": {"device": 0, "stream": 1},
+                    },
+                    # Same-stream PDL overlap: pdl_a [200, 250], pdl_b [240, 280], pdl_c [270, 320].
+                    {
+                        "ph": "X",
+                        "cat": "tokenspeed",
+                        "tid": "Op",
+                        "ts": 200.0,
+                        "dur": 50.0,
+                        "name": "pdl_a",
+                        "args": {"scope": pdl_a, "step_id": "s0"},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "tokenspeed",
+                        "tid": "Op",
+                        "ts": 240.0,
+                        "dur": 40.0,
+                        "name": "pdl_b",
+                        "args": {"scope": pdl_b, "step_id": "s0"},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "tokenspeed",
+                        "tid": "Op",
+                        "ts": 270.0,
+                        "dur": 50.0,
+                        "name": "pdl_c",
+                        "args": {"scope": pdl_c, "step_id": "s0"},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "kernel",
+                        "tid": "stream 1",
+                        "ts": 200.0,
+                        "dur": 35.0,
+                        "name": "pdl_a_k",
+                        "args": {"device": 0, "stream": 1},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "kernel",
+                        "tid": "stream 1",
+                        "ts": 240.0,
+                        "dur": 20.0,
+                        "name": "pdl_b_k1",
+                        "args": {"device": 0, "stream": 1},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "kernel",
+                        "tid": "stream 1",
+                        "ts": 260.0,
+                        "dur": 20.0,
+                        "name": "pdl_b_k2",
+                        "args": {"device": 0, "stream": 1},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "kernel",
+                        "tid": "stream 1",
+                        "ts": 285.0,
+                        "dur": 35.0,
+                        "name": "pdl_c_k",
+                        "args": {"device": 0, "stream": 1},
+                    },
+                ]
+            },
+            gz,
+        )
+    rep_ss = build_collection_stats(tmp_path / "same_stream_overlap")
+    ss_ops = {
+        o["op_name"]: o for o in rep_ss["views"]["s0"]["layers"][0]["ops_grouped"]
+    }
+    assert {k["name"] for k in ss_ops["moe.outer"]["kernels"]} == {
+        "outer_s1",
+        "outer_s2",
+    }
+    assert {k["name"] for k in ss_ops["gemm.inner"]["kernels"]} == {
+        "inner_k1",
+        "inner_k2",
+    }
+    assert {k["name"] for k in ss_ops["gemm.pdl_b"]["kernels"]} == {
+        "pdl_b_k1",
+        "pdl_b_k2",
+    }
+
+    # 2. Explicit stream match beats timing-only boundary shortcut.
+    es_dir = tmp_path / "explicit_stream_boundary" / "utilization"
+    es_dir.mkdir(parents=True)
+    es_l0 = "layer=0 | model.layers.0 | rank=0 iter=0 call=0 | ts.profile/es/0/layer/0/0/0/None"
+    es_a = "layer=0 | op=moe.s1 | rank=0 iter=0 call=0 | ts.profile/es/0/op/0/0/0/0"
+    es_b = "layer=0 | op=comm.s2 | rank=0 iter=0 call=1 | ts.profile/es/0/op/0/0/0/1"
+    (es_dir / "rank-0.cupti-utilization.json").write_text(
+        json.dumps(
+            {
+                "schema": "tokenspeed.cupti_utilization/v1",
+                "run_id": "explicit-stream-boundary",
+                "rank": 0,
+                "hardware": {"name": "Test GPU"},
+                "scopes": [
+                    {
+                        "kind": "layer",
+                        "trace_label": es_l0,
+                        "layer_id": 0,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "step_id": "s0",
+                        "gpu_duration_ns": 100_000.0,
+                    },
+                    {
+                        "kind": "op",
+                        "trace_label": es_a,
+                        "layer_id": 0,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "step_id": "s0",
+                        "gpu_duration_ns": 100_000.0,
+                    },
+                    {
+                        "kind": "op",
+                        "trace_label": es_b,
+                        "layer_id": 0,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "step_id": "s0",
+                        "gpu_duration_ns": 20_000.0,
+                    },
+                ],
+            }
+        )
+    )
+    with gzip.open(es_dir / "rank-0.cupti.trace.json.gz", "wt") as gz:
+        json.dump(
+            {
+                "traceEvents": [
+                    {
+                        "ph": "X",
+                        "cat": "tokenspeed",
+                        "tid": "Op",
+                        "ts": 0.0,
+                        "dur": 100.0,
+                        "name": "moe.s1",
+                        "args": {
+                            "scope": es_a,
+                            "step_id": "s0",
+                            "stream": 1,
+                            "device": 0,
+                        },
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "tokenspeed",
+                        "tid": "Op",
+                        "ts": 40.0,
+                        "dur": 20.0,
+                        "name": "comm.s2",
+                        "args": {"scope": es_b, "step_id": "s0"},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "kernel",
+                        "tid": "stream 2",
+                        "ts": 40.0,
+                        "dur": 20.0,
+                        "name": "s2_k",
+                        "args": {"device": 0, "stream": 2},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "kernel",
+                        "tid": "stream 1",
+                        "ts": 40.05,
+                        "dur": 19.9,
+                        "name": "s1_k_near_boundary",
+                        "args": {"device": 0, "stream": 1},
+                    },
+                ]
+            },
+            gz,
+        )
+    rep_es = build_collection_stats(tmp_path / "explicit_stream_boundary")
+    es_ops = {
+        o["op_name"]: o for o in rep_es["views"]["s0"]["layers"][0]["ops_grouped"]
+    }
+    assert [k["name"] for k in es_ops["moe.s1"]["kernels"]] == ["s1_k_near_boundary"]
+    assert [k["name"] for k in es_ops["comm.s2"]["kernels"]] == ["s2_k"]
+    assert es_ops["comm.s2"]["kernel_sum_us"] == pytest.approx(20.0)
+
+    # 3. iter_id-only summary without step_id or trace spans recovers uniquely owned stepped GPU events
+    #    while refusing ambiguous repeated scopes across iterations.
+    it_dir = tmp_path / "iter_only_stepped" / "utilization"
+    it_dir.mkdir(parents=True)
+    it_l0 = "layer=0 | model.layers.0 | rank=0 iter=0 call=0 | ts.profile/it/0/layer/0/0/0/None"
+    it_uniq = (
+        "layer=0 | op=gemm.unique | rank=0 iter=0 call=0 | ts.profile/it/0/op/0/0/0/0"
+    )
+    it_rep = (
+        "layer=0 | op=gemm.repeated | rank=0 iter=0 call=1 | ts.profile/it/0/op/0/0/0/1"
+    )
+    (it_dir / "rank-0.cupti-utilization.json").write_text(
+        json.dumps(
+            {
+                "schema": "tokenspeed.cupti_utilization/v1",
+                "run_id": "iter-only",
+                "rank": 0,
+                "hardware": {"name": "Test GPU"},
+                "scopes": [
+                    {
+                        "kind": "layer",
+                        "trace_label": it_l0,
+                        "layer_id": 0,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "gpu_duration_ns": 100_000.0,
+                    },
+                    {
+                        "kind": "op",
+                        "trace_label": it_uniq,
+                        "layer_id": 0,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "gpu_duration_ns": 50_000.0,
+                    },
+                    {
+                        "kind": "op",
+                        "trace_label": it_rep,
+                        "layer_id": 0,
+                        "occurrence": 0,
+                        "iter_id": 0,
+                        "gpu_duration_ns": 50_000.0,
+                    },
+                    {
+                        "kind": "layer",
+                        "trace_label": it_l0,
+                        "layer_id": 0,
+                        "occurrence": 0,
+                        "iter_id": 1,
+                        "gpu_duration_ns": 100_000.0,
+                    },
+                    {
+                        "kind": "op",
+                        "trace_label": it_rep,
+                        "layer_id": 0,
+                        "occurrence": 0,
+                        "iter_id": 1,
+                        "gpu_duration_ns": 50_000.0,
+                    },
+                ],
+            }
+        )
+    )
+    with gzip.open(it_dir / "rank-0.cupti.trace.json.gz", "wt") as gz:
+        json.dump(
+            {
+                "traceEvents": [
+                    {
+                        "ph": "X",
+                        "cat": "kernel",
+                        "tid": "stream 1",
+                        "ts": 10.0,
+                        "dur": 20.0,
+                        "name": "k_unique_stepped",
+                        "args": {"stream": 1, "scope": it_uniq, "step_id": "s0"},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "kernel",
+                        "tid": "stream 1",
+                        "ts": 50.0,
+                        "dur": 20.0,
+                        "name": "k_repeated_stepped",
+                        "args": {"stream": 1, "scope": it_rep, "step_id": "s1"},
+                    },
+                ]
+            },
+            gz,
+        )
+    rep_it = build_collection_stats(tmp_path / "iter_only_stepped")
+    iter0_ops = {
+        o["op_name"]: o for o in rep_it["views"]["iter-0"]["layers"][0]["ops_grouped"]
+    }
+    assert [k["name"] for k in iter0_ops["gemm.unique"]["kernels"]] == [
+        "k_unique_stepped"
+    ]
+    assert iter0_ops["gemm.repeated"]["kernels"] == []
