@@ -745,6 +745,9 @@ def _qkv_row(mb, row, col0, N: gl.constexpr, GROUP: gl.constexpr = True):
         for k in gl.static_range(SPLITS):
             indices += (at + k * N,)
         got = mb.poll_mixed((REGION,) * SPLITS, indices)
+        # The waves past G poll group G - 1 too: every wave has its words
+        # before any zeroes them.
+        gl.barrier()
         for k in gl.static_range(SPLITS):
             mb.rearm_zs(REGION, indices[k], mask=(g < G) & (j >= 0))
     else:
