@@ -702,13 +702,21 @@ def _att_raw_layouts(num_warps):
 
 
 @gluon.jit
-def att_keys(mb, task, ops):
-    """The key loads of att task ``task`` (one tile: :func:`_att_one_stage`'s)
-    in a launch with the front and no selection or compressor, issued now
-    for :func:`att_stage`'s ``keys``: a CTA of the attention core with a
-    spread wqb task (``front.wqb_spread_runs``) issues them before that task,
-    so that they land before the query. A window tile's global loads and a
-    global tile's window loads are masked off (positions past their width)."""
+def _mask_slots(loaded, tile, length, LAYOUT: gl.constexpr):
+    """A tile's slots that :func:`_tile_slots` loaded over the table's whole
+    width (``loaded``), masked to the first ``length`` positions."""
+    slot, ok = loaded
+    valid = ok & (tile * TILE + gl.arange(0, TILE, LAYOUT) < length)
+    return gl.where(valid, slot, 0), valid
+
+
+@gluon.jit
+def att_keys_index(mb, task, ops):
+    """The first loads of :func:`att_keys` (att task ``task``, one tile, in a
+    launch with the front and no selection or compressor): the rows'
+    lengths and the tile's slots, each slot table over its whole width, so
+    none waits for another. A window tile's global loads and a global
+    tile's window loads are masked off (positions past their width)."""
     gl.static_assert(
         not schedule.has_stage(mb.plan, "imr")
         and not schedule.has_stage(mb.plan, "cwr"),
@@ -718,17 +726,90 @@ def att_keys(mb, task, ops):
     NT: gl.constexpr = schedule.stage_tasks(mb.plan, "att") // R
     ST: gl.constexpr = (ops.SWA_W + TILE - 1) // TILE
     NW: gl.constexpr = gl.num_warps()
-    swa_raw: gl.constexpr = _att_raw_layouts(NW)[0]
-    glb_raw: gl.constexpr = _att_raw_layouts(NW)[1]
+    s_rows: gl.constexpr = gl.SliceLayout(1, gl.SliceLayout(2, _att_raw_layouts(NW)[0]))
+    g_rows: gl.constexpr = gl.SliceLayout(
+        1, gl.SliceLayout(2, gl.SliceLayout(3, _att_raw_layouts(NW)[1]))
+    )
     score_rows: gl.constexpr = gl.SliceLayout(0, _mfma(NW))
+    lanes: gl.constexpr = mailbox.lane_layout(NW)
     row = task // NT
     tile = task % NT
-    swa = _swa_front_raw(ops, row, tile, swa_raw, score_rows, ".cv")
+    srow = row.to(tl.int64) * ops.SWA_W
+    W: gl.constexpr = ops.SWA_W
+    swa = (
+        gl.load(ops.swa_lens + row),
+        _tile_slots(ops.swa_slots, srow, tile, W, W, ops.swa_capacity, TILE, s_rows),
+        _tile_slots(
+            ops.swa_slots, srow, tile, W, W, ops.swa_capacity, TILE, score_rows
+        ),
+        _tile_slots(ops.swa_slots, srow, tile, W, W, ops.swa_capacity, TILE, lanes),
+    )
+    if ops.GLB_W == 0:
+        return (swa,)
+    GW: gl.constexpr = ops.GLB_W
+    GT: gl.constexpr = (GW + TILE - 1) // TILE
+    gt = gl.maximum(tile - ST, 0) + (tile < ST).to(gl.int32) * GT
+    grow = row.to(tl.int64) * GW
+    glb = (
+        gl.load(ops.glb_lens + row),
+        _tile_slots(ops.glb_slots, grow, gt, GW, GW, ops.glb_capacity, TILE, g_rows),
+        _tile_slots(
+            ops.glb_slots, grow, gt, GW, GW, ops.glb_capacity, TILE, score_rows
+        ),
+        _tile_slots(ops.glb_slots, grow, gt, GW, GW, ops.glb_capacity, TILE, lanes),
+    )
+    return swa, glb
+
+
+@gluon.jit
+def att_keys(mb, task, ops, index):
+    """The key loads of att task ``task`` (one tile: :func:`_att_one_stage`'s)
+    from its lengths and slots (``index``, :func:`att_keys_index`), issued
+    now for :func:`att_stage`'s ``keys``: a CTA of the attention core with a
+    spread wqb task (``front.wqb_spread_runs``) issues them before that
+    task's poll, so that they land before the query."""
+    R: gl.constexpr = schedule.rows(mb.plan)
+    NT: gl.constexpr = schedule.stage_tasks(mb.plan, "att") // R
+    ST: gl.constexpr = (ops.SWA_W + TILE - 1) // TILE
+    NW: gl.constexpr = gl.num_warps()
+    swa_raw: gl.constexpr = _att_raw_layouts(NW)[0]
+    glb_raw: gl.constexpr = _att_raw_layouts(NW)[1]
+    s_rows: gl.constexpr = gl.SliceLayout(1, gl.SliceLayout(2, swa_raw))
+    g_rows: gl.constexpr = gl.SliceLayout(
+        1, gl.SliceLayout(2, gl.SliceLayout(3, glb_raw))
+    )
+    score_rows: gl.constexpr = gl.SliceLayout(0, _mfma(NW))
+    lanes: gl.constexpr = mailbox.lane_layout(NW)
+    tile = task % NT
+    s_len, s_r, s_s, s_l = index[0]
+    length = gl.minimum(gl.maximum(s_len, 0), ops.SWA_W)
+    slot, valid = _mask_slots(s_r, tile, length, s_rows)
+    _, score_valid = _mask_slots(s_s, tile, length, score_rows)
+    lane_slot, lane_valid = _mask_slots(s_l, tile, length, lanes)
+    values, scales = _load_swa_rows(
+        ops.swa, slot, valid, ops.swa_page_stride, swa_raw, ".cv", lane_slot, lane_valid
+    )
+    swa = (values, scales, slot, valid, score_valid, lane_slot, lane_valid, length)
     if ops.GLB_W == 0:
         return (swa,)
     GT: gl.constexpr = (ops.GLB_W + TILE - 1) // TILE
     gt = gl.maximum(tile - ST, 0) + (tile < ST).to(gl.int32) * GT
-    return swa, _glb_raw(ops, row, gt, glb_raw, score_rows, "", "")
+    g_len, g_r, g_s, g_l = index[1]
+    glen = gl.minimum(gl.maximum(g_len, 0), ops.GLB_W)
+    gslot, gvalid = _mask_slots(g_r, gt, glen, g_rows)
+    _, gscore = _mask_slots(g_s, gt, glen, score_rows)
+    glane_slot, glane_valid = _mask_slots(g_l, gt, glen, lanes)
+    gvalues, gscales = _load_global_rows(
+        ops.glb,
+        gslot,
+        gvalid,
+        ops.glb_page_stride,
+        glb_raw,
+        "",
+        glane_slot,
+        glane_valid,
+    )
+    return swa, (gvalues, gscales, gscore)
 
 
 @gluon.jit

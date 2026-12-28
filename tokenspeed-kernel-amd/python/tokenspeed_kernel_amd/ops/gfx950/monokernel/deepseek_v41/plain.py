@@ -272,12 +272,17 @@ def _ffn(
         )
         task, active = schedule.stage_task(PLAN, "att")
         if active:
-            # The wq_b weights first: the keys' loads wait on each other (their
-            # lengths, slots, then rows), and the weights land meanwhile.
+            # The keys' lengths and slots (one round trip), the wq_b weights,
+            # then the keys' rows: in that order the rows' wait on the slots
+            # does not wait for the weights (loads return in order).
+            index = core.att_keys_index(mb, task, cops)
+            gl.amd.hint.sched_barrier()
             fops = front.FrontOps(*layer._args(front_ops, OPS[0]))
             sp_first, sp_count = front.wqb_spread_cta(PLAN)
             sp_wts = front.wqb_spread_weights(PLAN, fops, sp_first, sp_count)
-            keys = core.att_keys(mb, task, cops)
+            gl.amd.hint.sched_barrier()
+            keys = core.att_keys(mb, task, cops, index)
+            gl.amd.hint.sched_barrier()
             front.wqb_spread_stage(
                 mb, sp_first, sp_count, fops, sp_wts, "wqb", front.own_rows(PLAN) > 0
             )
