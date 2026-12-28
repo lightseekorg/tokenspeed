@@ -1030,16 +1030,7 @@ class GraphCapture:
         self._capture_token = _current_graph_capture.set(self)
         try:
             with ExitStack() as ctxs:
-                for entry in self.modules:
-                    mod, lid, name, *rest = entry
-                    ctxs.enter_context(
-                        self.session.watch_module(
-                            mod,
-                            layer_id=lid,
-                            name=name,
-                            model_name=rest[0] if rest else None,
-                        )
-                    )
+                ctxs.enter_context(self.session.watch_module_hierarchy(self.modules))
                 ctxs.enter_context(self.session.observe(self))
                 ctxs.enter_context(
                     self.session.iteration(iter_id=0, metadata=self.metadata)

@@ -314,12 +314,9 @@ class RuntimeUtilizationProfile:
         ]
 
     def _watch_modules(self, stack: ExitStack, session: ProfileSession) -> None:
-        for module, layer_id, name, model_name in self._modules_with_model_names():
-            stack.enter_context(
-                session.watch_module(
-                    module, layer_id=layer_id, name=name, model_name=model_name
-                )
-            )
+        stack.enter_context(
+            session.watch_module_hierarchy(self._modules_with_model_names())
+        )
 
     @staticmethod
     def _close_stack(stack: ExitStack, error: BaseException | None) -> None:

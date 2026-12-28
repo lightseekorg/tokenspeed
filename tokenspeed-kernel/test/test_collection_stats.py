@@ -24,8 +24,10 @@ from __future__ import annotations
 
 import gzip
 import json
+import re
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -1478,6 +1480,274 @@ def test_discover_runs_and_server_expose_all_ranks_and_windows(tmp_path: Path) -
         assert w2_rep["run_id"] == "run-rank-0.w2"
         assert w2_rep["has_trace"] is True
         assert w2_rep["views"]["all"]["layers"][0]["dur_us"] == pytest.approx(200.0)
+
+        # Initial page embeds a valid __INITIAL_RUN_ID__ and its /api/export returns 200
+        with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
+            index_html = resp.read().decode("utf-8")
+        init_match = re.search(
+            r'window\.__INITIAL_RUN_ID__\s*=\s*"([^"]+)"', index_html
+        )
+        assert init_match is not None
+        embedded_id = init_match.group(1)
+        assert embedded_id in by_id
+        with urllib.request.urlopen(
+            f"{base}/api/export?run={urllib.parse.quote(embedded_id, safe='')}",
+            timeout=5,
+        ) as resp:
+            assert resp.status == 200
+            assert b"<!DOCTYPE html>" in resp.read()
+
+        # Bare directory name resolves to its first sorted summary (rank-0)
+        with urllib.request.urlopen(f"{base}/?run=multi_rank_run", timeout=5) as resp:
+            assert resp.status == 200
+            bare_html = resp.read().decode("utf-8")
+        assert '"multi_rank_run:rank-0"' in bare_html
+        with urllib.request.urlopen(
+            f"{base}/api/report?run=multi_rank_run", timeout=5
+        ) as resp:
+            bare_rep = json.loads(resp.read().decode("utf-8"))
+        assert bare_rep["server_run_id"] == "multi_rank_run:rank-0"
+        assert bare_rep["run_dir_name"] == "multi_rank_run"
     finally:
         server.shutdown()
         server.server_close()
+
+    # Single-summary directory initial page export must also return 200 (never filename 404)
+    single_root = tmp_path / "single_root"
+    _write_synthetic_run(single_root / "only_run")
+    s_srv = make_http_server(single_root, host="127.0.0.1", port=0)
+    s_port = s_srv.server_address[1]
+    s_thr = threading.Thread(target=s_srv.serve_forever, daemon=True)
+    s_thr.start()
+    try:
+        s_base = f"http://127.0.0.1:{s_port}"
+        with urllib.request.urlopen(f"{s_base}/", timeout=5) as resp:
+            s_html = resp.read().decode("utf-8")
+        assert 'window.__INITIAL_RUN_ID__ = "only_run";' in s_html
+        with urllib.request.urlopen(
+            f"{s_base}/api/export?run=only_run", timeout=5
+        ) as resp:
+            assert resp.status == 200
+    finally:
+        s_srv.shutdown()
+        s_srv.server_close()
+
+
+def test_generic_structural_module_path_classification_and_fallbacks(
+    tmp_path: Path,
+) -> None:
+    # 1. Verify legacy op_name fallback fixes (no module_path)
+    assert collection_stats.classify_op_module_generic("custom.moe_tail") == "MoE"
+    assert (
+        collection_stats.classify_op_module_generic("sampling.full_vocab_topk")
+        == "LM Head / Emb"
+    )
+    assert (
+        collection_stats.classify_op_module_generic("gemm.mv_rmsnorm")
+        == "Linear / GEMM"
+    )
+    assert collection_stats.classify_op_module_generic("conv.short_conv") == "Attention"
+    assert (
+        collection_stats.classify_op_module_generic(
+            "residual.post_norm_residual_pre_norm"
+        )
+        == "Norm / Quant"
+    )
+
+    # 2. Verify structural PyTorch hierarchy distinguishes identical gemm.mm ops
+    # across Dense MLP, MoE (even when attr is named "mlp"), Attention, LM Head,
+    # and a brand-new unknown hybrid mixer ("foo_mixer") with zero hardcoding.
+    util_dir = tmp_path / "hybrid_generic" / "utilization"
+    util_dir.mkdir(parents=True)
+    step_id = "h:r0:s0"
+    scopes = [
+        {
+            "kind": "layer",
+            "trace_label": "layer=None | HybridModel.forward | rank=0 iter=0 call=0 | ts.profile/m",
+            "model_name": "HybridModel",
+            "layer_id": None,
+            "occurrence": 0,
+            "iter_id": 0,
+            "step_id": step_id,
+            "gpu_duration_ns": 900_000.0,
+            "op_count": 7,
+            "covered_op_count": 7,
+        },
+        # Layer 0: Custom sequence mixer ("foo_mixer") + MoE (attr named "mlp", class SparseMoEBlock)
+        {
+            "kind": "layer",
+            "trace_label": "layer=0 | model.layers.0 | rank=0 iter=0 call=0 | ts.profile/l0",
+            "model_name": "HybridModel",
+            "layer_id": 0,
+            "occurrence": 0,
+            "iter_id": 0,
+            "step_id": step_id,
+            "gpu_duration_ns": 400_000.0,
+            "op_count": 3,
+            "covered_op_count": 3,
+        },
+        {
+            "kind": "op",
+            "trace_label": "layer=0 | op=gemm.mm | rank=0 iter=0 call=0 | ts.profile/l0_mix",
+            "layer_id": 0,
+            "occurrence": 0,
+            "iter_id": 0,
+            "step_id": step_id,
+            "module_path": "foo_mixer.in_proj",
+            "module_type": "FooMixer/Linear",
+            "gpu_duration_ns": 150_000.0,
+            "op_count": 1,
+            "covered_op_count": 1,
+            "useful_flops": 2.0e10,
+            "estimated_hbm_bytes": 1.0e8,
+        },
+        {
+            "kind": "op",
+            "trace_label": "layer=0 | op=gemm.mm | rank=0 iter=0 call=1 | ts.profile/l0_sh",
+            "layer_id": 0,
+            "occurrence": 0,
+            "iter_id": 0,
+            "step_id": step_id,
+            "module_path": "mlp.shared_experts.down_proj",
+            "module_type": "SparseMoEBlock/SharedMLP/RowLinear",
+            "gpu_duration_ns": 120_000.0,
+            "op_count": 1,
+            "covered_op_count": 1,
+            "useful_flops": 2.0e10,
+            "estimated_hbm_bytes": 1.0e8,
+        },
+        {
+            "kind": "op",
+            "trace_label": "layer=0 | op=communication.all_to_all | rank=0 iter=0 call=2 | ts.profile/l0_comm",
+            "layer_id": 0,
+            "occurrence": 0,
+            "iter_id": 0,
+            "step_id": step_id,
+            "module_path": "mlp",
+            "module_type": "SparseMoEBlock",
+            "gpu_duration_ns": 100_000.0,
+            "op_count": 1,
+            "covered_op_count": 1,
+            "collective_count": 1,
+            "bus_bytes": 1.0e7,
+        },
+        # Layer 1: Standard Dense Transformer layer (self_attn + dense mlp)
+        {
+            "kind": "layer",
+            "trace_label": "layer=1 | model.layers.1 | rank=0 iter=0 call=0 | ts.profile/l1",
+            "model_name": "HybridModel",
+            "layer_id": 1,
+            "occurrence": 0,
+            "iter_id": 0,
+            "step_id": step_id,
+            "gpu_duration_ns": 350_000.0,
+            "op_count": 3,
+            "covered_op_count": 3,
+        },
+        {
+            "kind": "op",
+            "trace_label": "layer=1 | op=gemm.mm | rank=0 iter=0 call=0 | ts.profile/l1_qkv",
+            "layer_id": 1,
+            "occurrence": 0,
+            "iter_id": 0,
+            "step_id": step_id,
+            "module_path": "self_attn.qkv_proj",
+            "module_type": "StandardAttention/QKVLinear",
+            "gpu_duration_ns": 140_000.0,
+            "op_count": 1,
+            "covered_op_count": 1,
+            "useful_flops": 2.0e10,
+            "estimated_hbm_bytes": 1.0e8,
+        },
+        {
+            "kind": "op",
+            "trace_label": "layer=1 | op=gemm.mm | rank=0 iter=0 call=1 | ts.profile/l1_mlp",
+            "layer_id": 1,
+            "occurrence": 0,
+            "iter_id": 0,
+            "step_id": step_id,
+            "module_path": "mlp.down_proj",
+            "module_type": "DenseMLP/RowLinear",
+            "gpu_duration_ns": 130_000.0,
+            "op_count": 1,
+            "covered_op_count": 1,
+            "useful_flops": 2.0e10,
+            "estimated_hbm_bytes": 1.0e8,
+        },
+        {
+            "kind": "op",
+            "trace_label": "layer=1 | op=layernorm.rmsnorm | rank=0 iter=0 call=2 | ts.profile/l1_ln",
+            "layer_id": 1,
+            "occurrence": 0,
+            "iter_id": 0,
+            "step_id": step_id,
+            "module_path": "input_layernorm",
+            "module_type": "RMSNorm",
+            "gpu_duration_ns": 30_000.0,
+            "op_count": 1,
+            "covered_op_count": 1,
+            "useful_flops": 0.0,
+            "estimated_hbm_bytes": 1.0e6,
+        },
+        # Non-layer LM Head identified purely via module_path (no trace timestamps needed)
+        {
+            "kind": "op",
+            "trace_label": "layer=None | op=gemm.mm | rank=0 iter=0 call=0 | ts.profile/lmh",
+            "layer_id": None,
+            "occurrence": 0,
+            "iter_id": 0,
+            "step_id": step_id,
+            "module_path": "lm_head",
+            "module_type": "ParallelLMHead",
+            "gpu_duration_ns": 150_000.0,
+            "op_count": 1,
+            "covered_op_count": 1,
+            "useful_flops": 3.0e10,
+            "estimated_hbm_bytes": 2.0e8,
+        },
+    ]
+    (util_dir / "rank-0.cupti-utilization.json").write_text(
+        json.dumps(
+            {
+                "schema": "tokenspeed.cupti_utilization/v1",
+                "run_id": "hybrid-generic",
+                "rank": 0,
+                "hardware": {
+                    "name": "Test GPU",
+                    "hbm_bytes_per_second": 4.0e12,
+                    "compute_flops_per_second": {"bf16_tensor": 800.0e12},
+                },
+                "scopes": scopes,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rep = build_collection_stats(tmp_path / "hybrid_generic")
+    v = rep["views"]["all"]
+    layers_by_id = {layer["layer_id"]: layer for layer in v["layers"]}
+
+    # Layer 0 auto-classifies as "Foo Mixer + MoE"; its shared_experts GEMM is MoE,
+    # its comm op remains Comm, and "Foo Mixer" receives dynamic module_meta color.
+    assert layers_by_id[0]["layer_type"] == "Foo Mixer + MoE"
+    assert "Foo Mixer" in rep["module_meta"]
+    l0_ops = {o["friendly_name"]: o["module"] for o in layers_by_id[0]["ops_grouped"]}
+    assert l0_ops["foo_mixer.in_proj (mm)"] == "Foo Mixer"
+    assert l0_ops["shared_experts.down_proj (mm)"] == "MoE"
+    assert any(m == "Comm" for m in l0_ops.values())
+
+    # Layer 1 auto-classifies as "Attn + MLP" with distinct projection friendly names.
+    assert layers_by_id[1]["layer_type"] == "Attn + MLP"
+    l1_ops = {o["friendly_name"]: o["module"] for o in layers_by_id[1]["ops_grouped"]}
+    assert l1_ops["qkv_proj (mm)"] == "Attention"
+    assert l1_ops["down_proj (mm)"] == "MLP / FFN"
+    assert l1_ops["input_layernorm"] == "Norm / Quant"
+
+    # LM Head classified via module_path without trace timestamps; zero Other bucket.
+    mod_map = {m["module"]: m for m in v["module_composition"]}
+    assert "MoE" in mod_map
+    assert "MLP / FFN" in mod_map
+    assert "Attention" in mod_map
+    assert "Foo Mixer" in mod_map
+    assert "LM Head / Emb" in mod_map
+    assert "Other" not in mod_map

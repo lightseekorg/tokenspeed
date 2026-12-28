@@ -1941,17 +1941,16 @@ class ForwardStepRunner:
                 and self.utilization_profile.current_step is not None
                 else None
             )
-            live_query_tokens = (
-                None
-                if packed
-                and (
-                    self.drafter is not None
-                    and self.drafter.publishes_verify_rows_in_graph
+            profile_replay = None
+            if active_profile is not None:
+                live_query_tokens = (
+                    self.drafter.packed_verify_live_query_tokens(
+                        bs=bs, query_capacity=query_tokens
+                    )
+                    if packed and self.drafter is not None
+                    else None
                 )
-                else (ctx.input_num_tokens if packed else None)
-            )
-            profile_replay = (
-                active_profile.replay(
+                profile_replay = active_profile.replay(
                     graph_key=graph_key,
                     batch_size=bs,
                     padded_batch_size=padded_bs,
@@ -1961,9 +1960,6 @@ class ForwardStepRunner:
                     packed_query_capacity=query_tokens if packed else None,
                     live_query_tokens=live_query_tokens,
                 )
-                if active_profile is not None
-                else None
-            )
             if live_requests is not None:
                 live_requests[0].fill_(bs)
                 live_requests[1].fill_(padded_bs)

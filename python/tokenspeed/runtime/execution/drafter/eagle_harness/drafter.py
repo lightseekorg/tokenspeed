@@ -909,6 +909,12 @@ class EagleHarness(Eagle4):
         mask.fill_(True)
 
     @override
+    def packed_verify_live_query_tokens(
+        self, *, bs: int, query_capacity: int
+    ) -> int | None:
+        return query_capacity if bs == 1 else None
+
+    @override
     def target_forward_context(self, ctx: ForwardContext) -> AbstractContextManager:
         """A narrower verify graph forwards the window's first rows only."""
         rows = self._graph_query_tokens

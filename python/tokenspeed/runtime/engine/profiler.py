@@ -524,7 +524,12 @@ class Profiler:
             local_util_error: Exception | None = None
             if self._device is not None:
                 try:
-                    self._device.start_utilization_window()
+                    next_window_count = self._timeline_window_count + 1
+                    if next_window_count > 1:
+                        win_suffix = self.profile_id or f"w{next_window_count}"
+                        self._device.start_utilization_window(window_id=win_suffix)
+                    else:
+                        self._device.start_utilization_window()
                 except Exception as exc:
                     logger.exception("Failed to start utilization window")
                     local_util_error = exc

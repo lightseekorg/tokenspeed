@@ -28,8 +28,8 @@ import json
 import re
 import sys
 import time
-from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 from functools import partial, wraps
@@ -49,7 +49,7 @@ _SCALAR_TYPES = (type(None), bool, int, float, str)
 
 def is_profile_observer_hook(fn: Any) -> bool:
     """Return True if ``fn`` is a read-only forward hook installed by ``watch_module``."""
-    return bool(getattr(fn, "_tokenspeed_profile_observer", False))
+    return getattr(fn, "_tokenspeed_profile_observer", False) is True
 
 
 @dataclass
@@ -194,6 +194,8 @@ class OpRecord:
     scalar_args: dict[str, Any] = field(default_factory=dict)
     tensor_values: dict[str, tuple[int, ...] | None] = field(default_factory=dict)
     static_traits: dict[str, Any] = field(default_factory=dict)
+    module_path: str | None = None
+    module_type: str | None = None
 
 
 @dataclass(frozen=True)
@@ -223,6 +225,9 @@ _recording_inputs: ContextVar[dict | None] = ContextVar("profile_inputs", defaul
 _recording_values: ContextVar[dict | None] = ContextVar("profile_values", default=None)
 _recording_op: ContextVar[dict[str, Any] | None] = ContextVar(
     "op_profile_recording_op", default=None
+)
+_module_stack: ContextVar[tuple[tuple[str, str], ...]] = ContextVar(
+    "op_profile_module_stack", default=()
 )
 
 
@@ -527,6 +532,7 @@ class ProfileSession:
                 self, ctx.iter_id, layer_id, occ, ctx.metadata, resolved_model_name
             )
         )
+        mod_stack_token = _module_stack.set(())
         label = self.trace_label(
             level="layer",
             name=name,
@@ -543,6 +549,7 @@ class ProfileSession:
             error = type(exc).__name__
             raise
         finally:
+            _module_stack.reset(mod_stack_token)
             _current.reset(token)
             self.layers.append(
                 LayerRecord(
@@ -605,6 +612,94 @@ class ProfileSession:
                     raise RuntimeError("Unclosed module profiling scopes")
 
     @contextmanager
+    def watch_module_hierarchy(
+        self,
+        modules: Sequence[tuple[Any, ...]],
+        *,
+        max_depth: int = 3,
+        max_list_len: int = 8,
+    ) -> Iterator[None]:
+        """Watch target model/layer roots plus lightweight submodule path hooks."""
+        watched_ids = {id(entry[0]) for entry in modules}
+        skip_containers: set[int] = set()
+        for entry in modules:
+            mod = entry[0]
+            if not isinstance(mod, torch.nn.Module):
+                continue
+            for sub in mod.modules():
+                if isinstance(sub, (torch.nn.ModuleList, torch.nn.ModuleDict)):
+                    children = (
+                        sub.values() if isinstance(sub, torch.nn.ModuleDict) else sub
+                    )
+                    if any(id(c) in watched_ids for c in children):
+                        skip_containers.add(id(sub))
+
+        hooked_submodules: set[int] = set()
+        handles: list[Any] = []
+
+        def _make_hooks(bound_entry: tuple[str, str]):
+            def _before(_instance, _args):
+                ctx = _current.get()
+                if ctx is not None and ctx.session is self:
+                    _module_stack.set(_module_stack.get() + (bound_entry,))
+
+            def _after(_instance, _args, _output):
+                ctx = _current.get()
+                if ctx is not None and ctx.session is self:
+                    cur = _module_stack.get()
+                    if cur and cur[-1] == bound_entry:
+                        _module_stack.set(cur[:-1])
+
+            _before._tokenspeed_profile_observer = True
+            _after._tokenspeed_profile_observer = True
+            return _before, _after
+
+        def _register_subtree(root: torch.nn.Module, prefix: str, depth: int) -> None:
+            if depth > max_depth:
+                return
+            for child_name, child in root.named_children():
+                if child is None:
+                    continue
+                cid = id(child)
+                if cid in watched_ids or cid in skip_containers:
+                    continue
+                rel_path = f"{prefix}.{child_name}" if prefix else child_name
+                if cid not in hooked_submodules:
+                    hooked_submodules.add(cid)
+                    before_fn, after_fn = _make_hooks((rel_path, type(child).__name__))
+                    handles.append(child.register_forward_pre_hook(before_fn))
+                    handles.append(
+                        child.register_forward_hook(after_fn, always_call=True)
+                    )
+                if (
+                    isinstance(child, (torch.nn.ModuleList, torch.nn.ModuleDict))
+                    and len(child) > max_list_len
+                ):
+                    continue
+                _register_subtree(child, rel_path, depth + 1)
+
+        with ExitStack() as stack:
+            try:
+                for entry in modules:
+                    mod, lid, name, *rest = entry
+                    stack.enter_context(
+                        self.watch_module(
+                            mod,
+                            layer_id=lid,
+                            name=name,
+                            model_name=rest[0] if rest else None,
+                        )
+                    )
+                for entry in sorted(modules, key=lambda e: e[1] is None):
+                    mod = entry[0]
+                    if isinstance(mod, torch.nn.Module):
+                        _register_subtree(mod, "", 1)
+                yield
+            finally:
+                for handle in handles:
+                    handle.remove()
+
+    @contextmanager
     def iteration(
         self, *, iter_id: int, metadata: dict[str, Any] | None = None
     ) -> Iterator[None]:
@@ -615,9 +710,11 @@ class ProfileSession:
         self._iterations.add(iter_id)
         self._active = True
         token = _current.set(_Context(self, iter_id, None, None, metadata))
+        mod_stack_token = _module_stack.set(())
         try:
             yield
         finally:
+            _module_stack.reset(mod_stack_token)
             _current.reset(token)
             self._active = False
 
@@ -786,6 +883,9 @@ def wrap_op_for_profiling(
         inner_id = session._counts.get(ckey, 0)
         session._counts[ckey] = inner_id + 1
         outputs: dict[str, TensorDescription] = {}
+        mod_stack = _module_stack.get()
+        op_module_path = mod_stack[-1][0] if mod_stack else None
+        op_module_type = "/".join(cls for _, cls in mod_stack) if mod_stack else None
         autocast = torch.is_autocast_enabled("cuda") or torch.is_autocast_enabled("cpu")
         error, start = None, time.perf_counter_ns()
         label = session.trace_label(
@@ -862,6 +962,8 @@ def wrap_op_for_profiling(
                     scalar_args,
                     tensor_values,
                     static_traits,
+                    op_module_path,
+                    op_module_type,
                 )
             )
 

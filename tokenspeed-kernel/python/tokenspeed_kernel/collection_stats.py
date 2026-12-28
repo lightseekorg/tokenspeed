@@ -53,6 +53,7 @@ ASSETS_DIR = Path(__file__).resolve().parent / "_profile_report_assets"
 
 MODULE_META: dict[str, dict[str, str]] = {
     "MoE": {"label": "MoE", "color": "#D97706", "bg": "#FFFBEB"},
+    "MLP / FFN": {"label": "MLP / FFN", "color": "#16A34A", "bg": "#F0FDF4"},
     "Attention": {"label": "Attention", "color": "#2563EB", "bg": "#EFF6FF"},
     "Indexer / Sparse": {
         "label": "Indexer / Sparse",
@@ -66,6 +67,46 @@ MODULE_META: dict[str, dict[str, str]] = {
     "Draft": {"label": "Draft", "color": "#0891B2", "bg": "#ECFEFF"},
     "Other": {"label": "Other", "color": "#64748B", "bg": "#F8FAFC"},
 }
+
+_DYNAMIC_MODULE_PALETTE: tuple[tuple[str, str], ...] = (
+    ("#0EA5E9", "#F0F9FF"),
+    ("#9333EA", "#FAF5FF"),
+    ("#0D9488", "#F0FDFA"),
+    ("#EA580C", "#FFF7ED"),
+    ("#4F46E5", "#EEF2FF"),
+    ("#BE185D", "#FDF2F8"),
+)
+
+_GENERIC_CONTAINER_NAMES = frozenset(
+    {"model", "layers", "blocks", "module", "modules", "forward", "net", "body"}
+)
+_INFRA_MODULES = frozenset(
+    {"Comm", "Norm / Quant", "LM Head / Emb", "Linear / GEMM", "Other", "Draft"}
+)
+_GENERIC_PROJECTION_FAMILIES = frozenset(
+    {"gemm", "linear", "layernorm", "quant", "activation", "residual"}
+)
+
+
+def _format_dynamic_module_name(raw_segment: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9_]+", " ", raw_segment).strip("_ ")
+    if not clean:
+        return "Other"
+    if "_" not in clean and " " not in clean and len(clean) <= 4:
+        return clean.upper()
+    parts = [p for p in re.split(r"[_\s]+", clean) if p]
+    return " ".join(p.capitalize() for p in parts)
+
+
+def _ensure_module_meta(
+    module_name: str, module_meta: dict[str, dict[str, str]]
+) -> None:
+    if module_name in module_meta:
+        return
+    idx = sum(1 for k in module_meta if k not in MODULE_META)
+    color, bg = _DYNAMIC_MODULE_PALETTE[idx % len(_DYNAMIC_MODULE_PALETTE)]
+    module_meta[module_name] = {"label": module_name, "color": color, "bg": bg}
+
 
 LAYER_TYPE_PALETTE: tuple[str, ...] = (
     "#2563EB",
@@ -235,16 +276,30 @@ def shorten_kernel_name(raw: str) -> str:
     return base or name[:76]
 
 
-def classify_op_module_generic(op_name: str, is_draft: bool = False) -> str:
-    """Classify an operator into a model-agnostic functional module."""
+def classify_op_module_generic(
+    op_name: str,
+    is_draft: bool = False,
+    *,
+    module_path: str | None = None,
+    module_type: str | None = None,
+    layer_id: int | None = None,
+) -> str:
+    """Classify an operator into a model-agnostic functional module.
+
+    Uses cross-cutting op semantics first (communication, embeddings/sampling,
+    explicit norms/quants), then PyTorch ``module_path`` / ``module_type``
+    hierarchy when captured, and finally generic ``op_name`` patterns.
+    """
     if is_draft:
         return "Draft"
     low = op_name.lower()
+    # 1. Cross-cutting communication collectives always stay Comm.
     if any(
         tok in low
         for tok in (
             "communication.",
             "all_to_all",
+            "alltoall",
             "allreduce",
             "all_reduce",
             "all_gather",
@@ -253,92 +308,224 @@ def classify_op_module_generic(op_name: str, is_draft: bool = False) -> str:
         )
     ):
         return "Comm"
+    # 2. Explicit LM Head / Embedding / Sampling ops (evaluated before generic "topk").
     if any(
-        tok in low
-        for tok in ("moe.", "experts", "shared_expert", "router", "route_gemm")
+        tok in low for tok in ("embedding.", "sampling.", "lm_head", "logits", "vocab_")
+    ):
+        return "LM Head / Emb"
+    # 3. Explicit norm / quant / activation / residual families (keeps gemm.mv_* out).
+    if low.startswith(("layernorm.", "quant.", "activation.", "residual.")):
+        return "Norm / Quant"
+    # 4. Explicit op-level MoE & sparse indexer overrides.
+    if any(
+        tok in low for tok in ("moe.", "moe_", "_moe", "expert", "router", "route_gemm")
     ):
         return "MoE"
-    if any(tok in low for tok in ("indexer", "topk", "sparse_mla", "sparse_attn")):
+    if any(
+        tok in low
+        for tok in ("indexer", "topk", "sparse_mla", "sparse_attn", "sparse_attention")
+    ):
         return "Indexer / Sparse"
+    # 5. Structural PyTorch submodule hierarchy (distinguishes generic GEMMs & mixers).
+    if module_path or module_type:
+        ctx = f"{module_path or ''} {module_type or ''}".lower()
+        if any(
+            tok in ctx
+            for tok in ("lm_head", "embed", "vocab", "logits", "sampler", "sampling")
+        ):
+            return "LM Head / Emb"
+        if any(tok in ctx for tok in ("moe", "expert", "router")):
+            return "MoE"
+        if any(tok in ctx for tok in ("indexer", "sparse", "selector")):
+            return "Indexer / Sparse"
+        if any(
+            tok in ctx
+            for tok in (
+                "mlp",
+                "ffn",
+                "feed_forward",
+                "feedforward",
+                "swiglu",
+                "gate_proj",
+                "up_proj",
+                "down_proj",
+                "gate_up_proj",
+            )
+        ):
+            return "MLP / FFN"
+        if any(
+            tok in ctx
+            for tok in (
+                "attn",
+                "attention",
+                "mla",
+                "mha",
+                "gqa",
+                "mamba",
+                "ssm",
+                "deltanet",
+                "gdn",
+                "conv",
+                "kv_cache",
+                "kvcache",
+                "rotary",
+                "rope",
+            )
+        ):
+            return "Attention"
+        if any(
+            tok in ctx
+            for tok in ("layernorm", "rmsnorm", "norm", "quant", "residual", "act_fn")
+        ):
+            return "Norm / Quant"
+        # Unknown top-level decoder-layer submodule (e.g. a custom hybrid sequence mixer):
+        # derive a readable bucket name directly from the layer attribute instead of Other.
+        if layer_id is not None and module_path:
+            top_seg = module_path.split(".", 1)[0]
+            if (
+                top_seg
+                and top_seg.lower() not in _GENERIC_CONTAINER_NAMES
+                and not top_seg.isdigit()
+            ):
+                return _format_dynamic_module_name(top_seg)
+    # 6. Generic op_name fallbacks when submodule context is absent or unrecognized.
     if any(
         tok in low
         for tok in (
             "attention.",
             "kvcache.",
+            "conv.",
             "flash_attn",
             "mla",
+            "mamba",
             "recurrent",
             "conv1d",
         )
     ):
         return "Attention"
-    if any(
-        tok in low
-        for tok in (
-            "layernorm.",
-            "rmsnorm",
-            "quant.",
-            "fp8_quant",
-            "activation.",
-            "silu",
-            "gelu",
-        )
-    ):
-        return "Norm / Quant"
-    if any(
-        tok in low for tok in ("embedding.", "lm_head", "logits", "sampling.", "vocab_")
-    ):
-        return "LM Head / Emb"
     if any(tok in low for tok in ("gemm.", "linear.", "matmul", "bmm")):
         return "Linear / GEMM"
+    if any(tok in low for tok in ("rmsnorm", "fp8_quant", "silu", "gelu", "swiglu")):
+        return "Norm / Quant"
     return "Other"
 
 
-def friendly_op_name_generic(op_name: str) -> str:
-    """Create a concise readable label from a qualified ``family.op`` name."""
+def _short_module_path(module_path: str) -> str:
+    parts = [p for p in module_path.split(".") if p]
+    while len(parts) > 1 and parts[0].lower() in _GENERIC_CONTAINER_NAMES:
+        parts = parts[1:]
+    if len(parts) >= 2 and parts[0].lower() in (
+        "self_attn",
+        "attn",
+        "attention",
+        "mlp",
+        "ffn",
+        "moe",
+    ):
+        parts = parts[1:]
+    return ".".join(parts[-2:]) if len(parts) > 2 else ".".join(parts)
+
+
+def friendly_op_name_generic(op_name: str, *, module_path: str | None = None) -> str:
+    """Create a concise readable label from ``family.op`` and optional ``module_path``."""
+    family = op_name.split(".", 1)[0].lower() if "." in op_name else ""
     if "." in op_name:
-        family, leaf = op_name.split(".", 1)
-        if family in (
-            "communication",
-            "moe",
-            "attention",
-            "layernorm",
-            "quant",
-            "embedding",
-        ):
-            return leaf.replace("_", " ")
-        return leaf
-    return op_name
+        _, leaf = op_name.split(".", 1)
+        base = (
+            leaf.replace("_", " ")
+            if family
+            in (
+                "communication",
+                "moe",
+                "attention",
+                "layernorm",
+                "quant",
+                "embedding",
+            )
+            else leaf
+        )
+    else:
+        base = op_name
+    if module_path and family in _GENERIC_PROJECTION_FAMILIES:
+        short_path = _short_module_path(module_path)
+        if short_path:
+            if family in ("layernorm", "quant", "activation", "residual"):
+                return short_path
+            return f"{short_path} ({base})"
+    return base
 
 
 def _generic_classify_layer(
-    lops: list[dict[str, Any]], is_draft: bool
+    lops: list[dict[str, Any]],
+    is_draft: bool,
+    module_meta: dict[str, dict[str, str]] | None = None,
 ) -> tuple[str, str, str]:
     if is_draft:
         return ("Draft", "Draft Layer", "#0891B2")
     mods = {o["module"] for o in lops}
     has_moe = "MoE" in mods
+    has_mlp = "MLP / FFN" in mods
     has_sparse = "Indexer / Sparse" in mods
     has_attn = "Attention" in mods
+    custom_mixers = sorted(
+        m
+        for m in mods
+        if m not in _INFRA_MODULES
+        and m not in ("MoE", "MLP / FFN", "Indexer / Sparse", "Attention")
+    )
+    if custom_mixers:
+        mixer = custom_mixers[0]
+        color = (
+            (module_meta or {}).get(mixer, {}).get("color")
+            or MODULE_META.get(mixer, {}).get("color")
+            or LAYER_TYPE_PALETTE[0]
+        )
+        if has_moe:
+            return (f"{mixer} + MoE", f"{mixer} + MoE Layer", color)
+        if has_mlp:
+            return (f"{mixer} + MLP", f"{mixer} + MLP Layer", color)
+        return (mixer, f"{mixer} Layer", color)
     if has_sparse and has_moe:
         return ("Sparse + MoE", "Sparse Attn + MoE Layer", "#7C3AED")
     if has_attn and has_moe:
         return ("Attn + MoE", "Attention + MoE Layer", "#2563EB")
+    if has_sparse and has_mlp:
+        return ("Sparse + MLP", "Sparse Attn + MLP Layer", "#7C3AED")
+    if has_attn and has_mlp:
+        return ("Attn + MLP", "Attention + MLP Layer", "#2563EB")
     if has_sparse:
         return ("Sparse Attn", "Sparse Attention Layer", "#7C3AED")
     if has_moe:
         return ("MoE", "MoE Layer", "#D97706")
+    if has_mlp:
+        return ("MLP", "MLP Layer", "#16A34A")
+    if has_attn:
+        return ("Attention", "Attention Layer", "#2563EB")
     return ("Transformer", "Transformer Layer", "#2563EB")
 
 
-def _generic_label_layer_ops(lops: list[dict[str, Any]], is_draft: bool) -> None:
+def _generic_label_layer_ops(
+    lops: list[dict[str, Any]],
+    is_draft: bool,
+    module_meta: dict[str, dict[str, str]] | None = None,
+) -> None:
     moe_idx = next(
         (i for i, o in enumerate(lops) if "moe.experts" in o["op_name"]), None
     )
     for i, o in enumerate(lops):
         raw = o["op_name"]
-        mod = classify_op_module_generic(raw, is_draft=is_draft)
-        fname = friendly_op_name_generic(raw)
+        mpath = o.get("module_path")
+        mtype = o.get("module_type")
+        mod = classify_op_module_generic(
+            raw,
+            is_draft=is_draft,
+            module_path=mpath,
+            module_type=mtype,
+            layer_id=o.get("layer_id"),
+        )
+        if module_meta is not None:
+            _ensure_module_meta(mod, module_meta)
+        fname = friendly_op_name_generic(raw, module_path=mpath)
         if not is_draft and mod == "Comm" and moe_idx is not None:
             if i < moe_idx:
                 fname = f"{fname} (Dispatch)"
@@ -394,14 +581,20 @@ def diagnose_bottleneck(
     return {"code": "latency", "label": "Latency / Overhead", "tone": "amber"}
 
 
+def _find_exact_trace(util_path: Path) -> Path | None:
+    util_dir = util_path.parent
+    prefix = util_path.name.removesuffix(".cupti-utilization.json")
+    for name in (f"{prefix}.cupti.trace.json.gz", f"{prefix}.cupti.trace.json"):
+        candidate = util_dir / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def _detect_run_files_for_util(util_path: Path) -> dict[str, Path | None]:
     util_dir = util_path.parent
     prefix = util_path.name.removesuffix(".cupti-utilization.json")
-    trace_candidates = [
-        util_dir / f"{prefix}.cupti.trace.json.gz",
-        util_dir / f"{prefix}.cupti.trace.json",
-    ]
-    trace_path = next((p for p in trace_candidates if p.is_file()), None)
+    trace_path = _find_exact_trace(util_path)
     win_exact = util_dir / f"{prefix}.window.json"
     cfg_exact = util_dir / f"{prefix}.config.json"
     win_candidates = (
@@ -454,7 +647,7 @@ def discover_runs(root_dir: Path) -> list[dict[str, Any]]:
             continue
         multi = len(util_files) > 1
         for util_path in util_files:
-            files = _detect_run_files_for_util(util_path)
+            trace_path = _find_exact_trace(util_path)
             prefix = util_path.name.removesuffix(".cupti-utilization.json")
             stat = util_path.stat()
             run_entry_id = f"{cand.name}:{prefix}" if multi else cand.name
@@ -466,7 +659,7 @@ def discover_runs(root_dir: Path) -> list[dict[str, Any]]:
                     "summary_prefix": prefix,
                     "dir": str(cand),
                     "util_path": str(util_path),
-                    "trace_path": str(files["trace"]) if files["trace"] else None,
+                    "trace_path": str(trace_path) if trace_path else None,
                     "mtime": stat.st_mtime,
                     "size_mb": round(stat.st_size / (1024 * 1024), 2),
                 }
@@ -1035,6 +1228,8 @@ def build_collection_stats(
             ts_us = info["ts_us"]
             dur_trace_us = info["dur_us_trace"]
             op_model_name = oscope.get("model_name") or targs.get("model_name")
+            op_module_path = oscope.get("module_path") or targs.get("module_path")
+            op_module_type = oscope.get("module_type") or targs.get("module_type")
             ops_by_layer_pair[(lid, occ)].append(
                 {
                     "seq_idx": idx,
@@ -1042,9 +1237,14 @@ def build_collection_stats(
                         parsed["call_idx"] if parsed["call_idx"] is not None else idx
                     ),
                     "op_name": op_name,
-                    "friendly_name": friendly_op_name_generic(op_name),
+                    "friendly_name": friendly_op_name_generic(
+                        op_name,
+                        module_path=str(op_module_path) if op_module_path else None,
+                    ),
                     "trace_label": oscope["trace_label"],
                     "model_name": str(op_model_name) if op_model_name else None,
+                    "module_path": str(op_module_path) if op_module_path else None,
+                    "module_type": str(op_module_type) if op_module_type else None,
                     "layer_id": lid,
                     "occurrence": occ,
                     "gpu_duration_ns": float(oscope.get("gpu_duration_ns") or 0.0),
@@ -1215,7 +1415,9 @@ def build_collection_stats(
                 ),
             )
             # First run generic labeling so plugins have baseline module fields
-            _generic_label_layer_ops(lops, is_draft=lrec["is_draft"])
+            _generic_label_layer_ops(
+                lops, is_draft=lrec["is_draft"], module_meta=merged_module_meta
+            )
 
             # Layer classification (plugins first, else generic)
             ltype_res = None
@@ -1227,7 +1429,9 @@ def build_collection_stats(
                     if ltype_res is not None:
                         break
             if ltype_res is None:
-                ltype_res = _generic_classify_layer(lops, lrec["is_draft"])
+                ltype_res = _generic_classify_layer(
+                    lops, lrec["is_draft"], module_meta=merged_module_meta
+                )
             ltype, ltype_label, ltype_color = ltype_res
             if ltype not in layer_type_meta:
                 layer_type_meta[ltype] = {
@@ -1382,8 +1586,13 @@ def build_collection_stats(
                     in_draft = True
                 o["is_draft_non_layer"] = in_draft
                 o["module"] = classify_op_module_generic(
-                    o["op_name"], is_draft=in_draft
+                    o["op_name"],
+                    is_draft=in_draft,
+                    module_path=o.get("module_path"),
+                    module_type=o.get("module_type"),
+                    layer_id=None,
                 )
+                _ensure_module_meta(o["module"], merged_module_meta)
                 if in_draft:
                     if not o["friendly_name"].lower().startswith("draft"):
                         o["friendly_name"] = f"Draft {o['friendly_name']}"
@@ -2870,6 +3079,7 @@ def render_html_report(
     *,
     available_runs: list[dict[str, Any]] | None = None,
     inline_assets: bool = True,
+    initial_run_id: str | None = None,
 ) -> str:
     """Render the interactive report HTML (zero external CDN dependencies)."""
     title = (
@@ -2898,6 +3108,16 @@ def render_html_report(
 
     init_report_js = _safe_json_for_script(report) if report is not None else "null"
     runs_js = _safe_json_for_script(available_runs or [])
+    resolved_init_id = (
+        initial_run_id
+        if initial_run_id is not None
+        else (report.get("server_run_id") if report is not None else None)
+    )
+    init_run_id_js = (
+        _safe_json_for_script(resolved_init_id)
+        if resolved_init_id is not None
+        else "null"
+    )
     return (
         "<!DOCTYPE html>\n"
         '<html lang="zh-CN">\n'
@@ -2912,6 +3132,7 @@ def render_html_report(
         '  <main id="app-main" class="container"></main>\n'
         "  <script>\n"
         f"    window.__AVAILABLE_RUNS__ = {runs_js};\n"
+        f"    window.__INITIAL_RUN_ID__ = {init_run_id_js};\n"
         f"    window.__INITIAL_REPORT__ = {init_report_js};\n"
         "  </script>\n"
         f"  {body_scripts}\n"
@@ -2954,21 +3175,57 @@ class _ReportCache:
     ) -> None:
         self.root_dir = root_dir
         self.semantics = semantics
-        self._cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._cache: dict[str, tuple[Path, float, dict[str, Any]]] = {}
 
     def list_runs(self) -> list[dict[str, Any]]:
         return discover_runs(self.root_dir)
 
+    def _resolve_meta(
+        self, run_id: str, runs_list: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        for meta in runs_list:
+            if meta["id"] == run_id:
+                return meta
+        # Backward-compatible bare directory name lookup when a directory holds
+        # multiple summaries (e.g. --default-run myrun -> myrun:rank-0).
+        dir_matches = [
+            meta
+            for meta in runs_list
+            if Path(meta["dir"]).name == run_id or meta["id"].startswith(f"{run_id}:")
+        ]
+        if dir_matches:
+            dir_matches.sort(key=lambda m: Path(m["util_path"]).name)
+            return dir_matches[0]
+        raise KeyError(f"Unknown run: {run_id}")
+
     def get_report(self, run_id: str) -> dict[str, Any]:
-        runs = {r["id"]: r for r in self.list_runs()}
-        if run_id not in runs:
-            raise KeyError(f"Unknown run: {run_id}")
-        meta = runs[run_id]
         cached = self._cache.get(run_id)
-        if cached is not None and cached[0] == meta["mtime"]:
-            return cached[1]
-        rep = build_collection_stats(meta["util_path"], semantics=self.semantics)
-        self._cache[run_id] = (meta["mtime"], rep)
+        if cached is not None:
+            cached_path, cached_mtime, cached_rep = cached
+            try:
+                if cached_path.stat().st_mtime == cached_mtime:
+                    return cached_rep
+            except OSError:
+                self._cache.pop(run_id, None)
+        runs_list = self.list_runs()
+        meta = self._resolve_meta(run_id, runs_list)
+        canonical_id = meta["id"]
+        util_path = Path(meta["util_path"])
+        cached_canonical = self._cache.get(canonical_id)
+        if (
+            cached_canonical is not None
+            and cached_canonical[0] == util_path
+            and cached_canonical[1] == meta["mtime"]
+        ):
+            self._cache[run_id] = cached_canonical
+            return cached_canonical[2]
+        rep = build_collection_stats(util_path, semantics=self.semantics)
+        rep["server_run_id"] = canonical_id
+        rep["run_dir_name"] = Path(meta["dir"]).name
+        entry = (util_path, meta["mtime"], rep)
+        self._cache[canonical_id] = entry
+        if run_id != canonical_id:
+            self._cache[run_id] = entry
         return rep
 
 
@@ -3030,7 +3287,12 @@ def make_http_server(
                         )
                         return
                 html_doc = render_html_report(
-                    initial, available_runs=runs, inline_assets=False
+                    initial,
+                    available_runs=runs,
+                    inline_assets=False,
+                    initial_run_id=(
+                        initial.get("server_run_id") if initial is not None else None
+                    ),
                 )
                 self._send_bytes(html_doc.encode("utf-8"), "text/html; charset=utf-8")
                 return
@@ -3157,7 +3419,7 @@ def main(argv: list[str] | None = None) -> None:
         "--default-run",
         type=str,
         default=None,
-        help="Default run directory name to open when --serve is used.",
+        help="Default run ID ('<dir>' or '<dir>:<summary_prefix>') to open when --serve is used.",
     )
     args = ap.parse_args(argv)
 

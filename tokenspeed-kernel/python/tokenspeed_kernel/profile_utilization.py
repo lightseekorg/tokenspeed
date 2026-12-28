@@ -1904,7 +1904,7 @@ def _percentage(value: float | None) -> str:
 
 
 def scope_row(kind, record, entries, duration, hardware):
-    return {
+    row = {
         "kind": kind,
         "trace_label": record["trace_label"],
         "layer_id": record["layer_id"],
@@ -1921,6 +1921,12 @@ def scope_row(kind, record, entries, duration, hardware):
             ),
         ),
     }
+    if kind == "op":
+        if record.get("module_path"):
+            row["module_path"] = record["module_path"]
+        if record.get("module_type"):
+            row["module_type"] = record["module_type"]
+    return row
 
 
 def format_scope_nvtx_label(
@@ -2235,6 +2241,8 @@ def _torch_trace_args(row: dict[str, Any]) -> dict[str, Any]:
     }
     for key in (
         "model_name",
+        "module_path",
+        "module_type",
         "pdl_wait_ns",
         "exclusive_gpu_duration_ns",
         "exclusive_mfu",
@@ -2470,7 +2478,7 @@ class ProfileStep:
         self.step_id = f"{run_id}:r{rank}:s{serving_step}"
         self.request_ids, self.pool_indices = request_ids, pool_indices
         self._on_ready = on_ready
-        self.window_epoch: int | None = getattr(owner, "window_epoch", None)
+        self.window_epoch: int = owner.window_epoch
         self.capture = self.shared_eager_backend = self.unavailable_reason = None
         self._event = self.device_ready_sequence = None
         self._ready, self.geometry = False, {}
@@ -2558,7 +2566,7 @@ class GraphReplayCollector:
 
     def persist_ready(self, step: ProfileStep) -> None:
         with self._lock:
-            if step.window_epoch is not None and step.window_epoch != self.window_epoch:
+            if step.window_epoch != self.window_epoch:
                 return
             self.device_ready_steps += 1
             step.device_ready_sequence = self.device_ready_steps

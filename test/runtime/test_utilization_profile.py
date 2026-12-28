@@ -321,13 +321,17 @@ def test_torch_backend_validation_rejects_graph_mode_and_unknown_backend(
         )
     )
     monkeypatch.setenv("TOKENSPEED_TIMELINE_CONFIG", str(cfg_path))
+    monkeypatch.setattr(torch.version, "hip", None)
     model = torch.nn.Module()
     model.layers = torch.nn.ModuleList([torch.nn.Identity()])
     with pytest.raises(ValueError, match="require --enforce-eager"):
         _from_env(model, "fixture", "cuda", eager=False)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="Requires NVIDIA CUDA",
+)
 def test_torch_backend_annotates_profiler_trace_with_op_and_layer_mfu_mbu(
     tmp_path, monkeypatch
 ):
@@ -1873,3 +1877,275 @@ def test_profiler_stop_profile_does_not_retry_type_error(tmp_path, monkeypatch):
     assert out is not None and out.success is False
     assert "not JSON serializable" in out.message
     assert calls == ["p2"]
+
+
+def test_watch_module_hierarchy_records_submodule_paths_and_cleans_up():
+    from tokenspeed_kernel.numerics.torch.gemm import torch_mm
+    from tokenspeed_kernel.op_profile import (
+        ProfileSession,
+        is_profile_observer_hook,
+    )
+    from tokenspeed_kernel.profile_costs import default_cost_registry
+    from tokenspeed_kernel.profile_utilization import (
+        HardwareProfile,
+        ScopeTiming,
+        analyze_utilization,
+    )
+
+    class _Proj(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.ones((4, 4)))
+
+        def forward(self, x):
+            return torch_mm(x, self.w, None, None, None)
+
+    class _SharedMLP(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.down_proj = _Proj()
+
+        def forward(self, x):
+            return self.down_proj(x)
+
+    class _SparseMoEBlock(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.shared_experts = _SharedMLP()
+            # >8 expert modules must NOT each get hooked individually.
+            self.experts = torch.nn.ModuleList([torch.nn.Identity() for _ in range(16)])
+
+        def forward(self, x):
+            return self.shared_experts(x)
+
+    class _StandardAttention(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.qkv_proj = _Proj()
+
+        def forward(self, x):
+            return self.qkv_proj(x)
+
+    class _Layer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = _StandardAttention()
+            self.mlp = _SparseMoEBlock()
+
+        def forward(self, x):
+            return self.mlp(self.self_attn(x))
+
+    class _InnerModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = torch.nn.ModuleList([_Layer()])
+
+        def forward(self, x):
+            for layer in self.layers:
+                x = layer(x)
+            return x
+
+    class _RootModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = _InnerModel()
+            self.lm_head = _Proj()
+
+        def forward(self, x):
+            return self.lm_head(self.model(x))
+
+    root = _RootModel()
+    modules = [
+        (root, None, "_RootModel", "_RootModel"),
+        (root.model.layers[0], 0, "model.layers.0", "_RootModel"),
+    ]
+    sess = ProfileSession(run_id="hier", model_id="m", rank=0, backend="none")
+    x = torch.ones((2, 4))
+    with sess.watch_module_hierarchy(modules):
+        # Every installed submodule hook is marked as an observer hook, and large expert lists are skipped.
+        attn_hooks = list(root.model.layers[0].self_attn._forward_pre_hooks.values())
+        assert attn_hooks and all(is_profile_observer_hook(h) for h in attn_hooks)
+        assert all(
+            not e._forward_pre_hooks and not e._forward_hooks
+            for e in root.model.layers[0].mlp.experts
+        )
+        with sess.iteration(iter_id=0):
+            _ = root(x)
+
+    # All hooks are cleanly removed on context exit.
+    for mod in root.modules():
+        assert not mod._forward_pre_hooks and not mod._forward_hooks
+
+    assert len(sess.ops) == 3
+    by_path = {op.module_path: op for op in sess.ops}
+    assert set(by_path) == {
+        "self_attn.qkv_proj",
+        "mlp.shared_experts.down_proj",
+        "lm_head",
+    }
+    assert by_path["self_attn.qkv_proj"].layer_id == 0
+    assert by_path["self_attn.qkv_proj"].module_type == "_StandardAttention/_Proj"
+    assert by_path["mlp.shared_experts.down_proj"].layer_id == 0
+    assert (
+        by_path["mlp.shared_experts.down_proj"].module_type
+        == "_SparseMoEBlock/_SharedMLP/_Proj"
+    )
+    assert by_path["lm_head"].layer_id is None
+    assert by_path["lm_head"].module_type == "_Proj"
+
+    # Verify analyze_utilization propagates module_path & module_type into scope rows.
+    rep = sess.report(costs=default_cost_registry(hbm_policy="logical_io_once"))
+    hw = HardwareProfile(
+        name="Test GPU",
+        compute_flops_per_second={"bf16_tensor": 1e14},
+        hbm_bytes_per_second=1e12,
+        source="fixture",
+    )
+    timings = [
+        ScopeTiming(rec["trace_label"], i * 1000, (i + 1) * 1000, 1000.0)
+        for i, rec in enumerate(rep["layers"] + rep["ops"])
+    ]
+    rows = analyze_utilization(rep, timings, hw)
+    op_rows = {r["module_path"]: r for r in rows if r["kind"] == "op"}
+    assert set(op_rows) == {
+        "self_attn.qkv_proj",
+        "mlp.shared_experts.down_proj",
+        "lm_head",
+    }
+    assert op_rows["mlp.shared_experts.down_proj"]["module_type"] == (
+        "_SparseMoEBlock/_SharedMLP/_Proj"
+    )
+
+
+def test_profiler_repeat_window_passes_consistent_window_id_on_start_and_stop(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.engine.profiler import Profiler
+
+    cfg_path = tmp_path / "cupti.json"
+    cfg_path.write_text(json.dumps({"backend": "cupti"}))
+    monkeypatch.setenv("TOKENSPEED_TIMELINE_CONFIG", str(cfg_path))
+    events: list[tuple[str, str | None]] = []
+
+    class _Device:
+        def utilization_backend(self):
+            return "cupti"
+
+        def start_utilization_window(self, *, window_id=None):
+            events.append(("start", window_id))
+
+        def stop_utilization_window(self, *, suffix=None):
+            events.append(("stop", suffix))
+            return {}
+
+    prof = Profiler(
+        server_args=SimpleNamespace(enable_eplb=False),
+        device=_Device(),
+        attn_mapping=SimpleNamespace(has_dp=False, tp_rank=0, dp_rank=0),
+        sync_size=1,
+        sync_group=None,
+        host_spans=None,
+    )
+    monkeypatch.setattr(prof, "_profile_sync", lambda *, local_error=False: local_error)
+    for pid in ("first_win", "second_win"):
+        init_out = prof.init_profile(
+            output_dir=str(tmp_path / "traces"),
+            start_step=None,
+            num_steps=None,
+            activities=["CPU", "GPU"],
+            with_stack=False,
+            record_shapes=False,
+            profile_by_stage=False,
+            profile_id=pid,
+        )
+        assert init_out.success is True
+        start_out = prof.start_profile()
+        assert start_out is not None and start_out.success is True
+        stop_out = prof.stop_profile()
+        assert stop_out is not None and stop_out.success is True
+
+    assert events == [
+        ("start", None),
+        ("stop", None),
+        ("start", "second_win"),
+        ("stop", "second_win"),
+    ]
+
+
+def test_drafter_packed_verify_live_query_tokens_contract():
+    from tokenspeed.runtime.execution.drafter.base import BaseDrafter
+    from tokenspeed.runtime.execution.drafter.deepseek_v41_dspark import (
+        DeepseekV41DSpark,
+    )
+    from tokenspeed.runtime.execution.drafter.eagle_harness.drafter import (
+        EagleHarness,
+    )
+
+    base = object.__new__(BaseDrafter)
+    assert base.packed_verify_live_query_tokens(bs=2, query_capacity=8) is None
+
+    eagle = object.__new__(EagleHarness)
+    assert eagle.packed_verify_live_query_tokens(bs=1, query_capacity=6) == 6
+    assert eagle.packed_verify_live_query_tokens(bs=2, query_capacity=12) is None
+
+    dspark = object.__new__(DeepseekV41DSpark)
+    dspark._verify_layout_counts = (3, 4, 2)
+    assert dspark.packed_verify_live_query_tokens(bs=2, query_capacity=8) == 7
+    assert dspark.packed_verify_live_query_tokens(bs=3, query_capacity=9) == 9
+    dspark._verify_layout_counts = None
+    assert dspark.packed_verify_live_query_tokens(bs=2, query_capacity=8) is None
+
+
+@pytest.mark.parametrize("live_from_drafter", [8, 6, None])
+def test_forward_step_runner_packed_replay_passes_drafter_live_query_tokens(
+    live_from_drafter,
+):
+    from contextlib import nullcontext
+    from test.runtime.test_qsa_verify_lifecycle import _run, _runner
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.execution.adaptive_verify_layout import AdaptiveVerifyLayout
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+
+    runner, _, _ = _runner(
+        use_graph=True, has_drafter=False, consumers=("recurrent",), fail_forward=False
+    )
+    layout = AdaptiveVerifyLayout(
+        query_capacity=8,
+        candidate_width=4,
+        query_start_loc=torch.tensor([0, 4, 8, 8, 8]),
+        source_rows=torch.arange(8),
+        owns_recurrent_state_commit=True,
+    )
+    replay_kwargs: list[dict] = []
+
+    class _FakeProfile:
+        current_step = object()
+
+        def replay(self, **kwargs):
+            replay_kwargs.append(kwargs)
+            return nullcontext()
+
+    def _replay_decode_graph(graph, *, profile_replay=None, **_kw):
+        with profile_replay or nullcontext():
+            graph.replay()
+
+    runner.utilization_profile = _FakeProfile()
+    runner.drafter = SimpleNamespace(
+        select_layout_before_metadata=True,
+        overlap_decode_graph_token_layout=lambda *a, **kw: nullcontext(None),
+        prepare_decode_graph_token_layout=lambda *a, **kw: 8,
+        decode_verify_layout=lambda **kw: layout,
+        decode_graph_query_capacities=lambda bs: (8,),
+        packed_verify_live_query_tokens=lambda *, bs, query_capacity: live_from_drafter,
+        replay_decode_graph=_replay_decode_graph,
+    )
+    runner.runtime_states = SimpleNamespace(
+        stopped=torch.zeros(4), valid_cache_lengths=torch.zeros(4)
+    )
+    _run(runner, ForwardMode.DECODE)
+    assert len(replay_kwargs) == 1
+    assert replay_kwargs[0]["packed_query_capacity"] == 8
+    assert replay_kwargs[0]["live_query_tokens"] == live_from_drafter

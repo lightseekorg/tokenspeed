@@ -229,8 +229,9 @@
 
     let runSelectHtml = "";
     if (isServerMode) {
+      const selectedId = state.currentRunId || rep.server_run_id || rep.run_dir_name;
       const opts = state.runs
-        .map((r) => `<option value="${escHtml(r.id)}" ${r.id === (state.currentRunId || rep.run_dir_name) ? "selected" : ""}>${escHtml(r.name)}</option>`)
+        .map((r) => `<option value="${escHtml(r.id)}" ${r.id === selectedId ? "selected" : ""}>${escHtml(r.name)}</option>`)
         .join("");
       runSelectHtml = `<label class="sr-only" for="ctrl-run">切换实验 Run</label><select id="ctrl-run" class="ctrl-select" title="切换实验 Run">${opts}</select>`;
     }
@@ -242,8 +243,9 @@
       ),
     ].join("");
 
+    const exportRunId = state.currentRunId || rep.server_run_id || rep.run_dir_name;
     const exportBtnHtml = isServerMode
-      ? `<a class="btn btn-primary" href="/api/export?run=${encodeURIComponent(state.currentRunId || rep.run_dir_name)}" download="${escHtml(rep.run_dir_name)}.report.html">导出离线 HTML</a>`
+      ? `<a class="btn btn-primary" href="/api/export?run=${encodeURIComponent(exportRunId)}" download="${escHtml(rep.run_dir_name)}.report.html">导出离线 HTML</a>`
       : `<button type="button" class="btn" id="btn-print">打印 / PDF</button>`;
 
     const hwParts = [escHtml(hw.name || "GPU")];
@@ -1635,7 +1637,10 @@
 
   window.addEventListener("DOMContentLoaded", () => {
     if (state.report) {
-      state.currentRunId = state.report.run_dir_name;
+      state.currentRunId =
+        window.__INITIAL_RUN_ID__ ||
+        state.report.server_run_id ||
+        state.report.run_dir_name;
       state.ceilingMode = state.report.phase === "Prefill" ? "fp8" : "bf16";
       render();
     } else if (state.runs.length > 0) {

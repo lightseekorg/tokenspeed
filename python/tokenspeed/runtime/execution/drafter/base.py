@@ -506,6 +506,13 @@ class BaseDrafter:
         """Mark live target rows for ``bs`` requests in the packed graph."""
         raise ValueError(f"{type(self).__name__} does not support packed verification")
 
+    def packed_verify_live_query_tokens(
+        self, *, bs: int, query_capacity: int
+    ) -> int | None:
+        """Return the host-known live query row count for a packed verify replay, or None."""
+        del bs, query_capacity
+        return None
+
     def target_forward_context(self, ctx: ForwardContext) -> AbstractContextManager:
         """Lend temporary input storage; restore it before sampling and commit.
 
