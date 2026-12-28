@@ -1067,6 +1067,133 @@ def test_retained_gfx950_split_verify(case):
     )
 
 
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 closed-form verify")
+def test_retained_gfx950_chunk_verify_selection():
+    chunk = DECODE._kda_chunk_verify
+    # The closed form engages once the per-head programs outnumber the CUs.
+    for heads, first in ((12, 22), (6, 43), (24, 11)):
+        assert not chunk(first - 1, heads, 256, 6, False, 16, -5.0, True)
+        assert chunk(first, heads, 256, 6, False, 16, -5.0, True)
+    # Below four requests the split kernel keeps every head count.
+    assert not chunk(3, 96, 256, 6, False, 16, -5.0, True)
+    assert not chunk(24, 12, 256, 6, False, 16, None, True)
+    assert not chunk(24, 12, 256, 8, False, 16, -7.0, True)
+    assert not chunk(24, 12, 256, 6, True, 16, -5.0, True)
+    assert not chunk(24, 12, 256, 6, False, 16, -5.0, False)
+    # Past 32 records to replay the window stays on the per-head kernel.
+    assert not chunk(24, 12, 256, 6, False, 40, -5.0, True)
+
+
+def _force_chunk(monkeypatch):
+    """Take the closed form at any request and head count, whose selection has
+    its own test; the window itself must still qualify."""
+    chunk = DECODE._kda_chunk_verify
+
+    def forced(batch, heads, cus, *window):
+        assert chunk(max(batch, DECODE._HEAD_VERIFY_MIN_BATCH), heads, 0, *window)
+        return True
+
+    monkeypatch.setattr(DECODE, "_kda_chunk_verify", forced)
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 closed-form verify")
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            dict(
+                capacity=16,
+                width=6,
+                initial_length=4,
+                accepted_rounds=(3, 6),
+                cross_page=True,
+            ),
+            id="six_tokens",
+        ),
+        # A short window right before a full-width null row (always the last
+        # request), at three requests (the closed form stores the output and
+        # the norm runs separately) and at four (its epilogue applies the
+        # norm). Live rows replay eight records and the null row none, so the
+        # null row's program finishes first: rows the short window stored
+        # past its tokens would land on its zeros, inside the output.
+        *(
+            pytest.param(
+                dict(
+                    capacity=16,
+                    width=8,
+                    initial_length=8,
+                    accepted_rounds=(8,),
+                    lengths=lengths,
+                    null_row=True,
+                    output_norm=True,
+                    fused=fused,
+                ),
+                id=f"null_row_norm_{'fused' if fused else 'unfused'}",
+            )
+            for lengths, fused in (([8, 3, 8], False), ([8, 8, 3, 8], True))
+        ),
+        pytest.param(
+            dict(
+                capacity=32,
+                width=6,
+                initial_length=26,
+                accepted_rounds=(3, 2),
+                lengths=[6, 6],
+            ),
+            id="every_record",
+        ),
+        pytest.param(
+            dict(
+                capacity=8,
+                width=4,
+                initial_length=2,
+                accepted_rounds=(2, 4),
+                lengths=[4, 2, 4, 4],
+                state_dtype=torch.bfloat16,
+                output_norm=True,
+                fused=True,
+            ),
+            id="bf16_state",
+        ),
+        pytest.param(
+            dict(
+                capacity=16,
+                width=6,
+                initial_length=2,
+                accepted_rounds=(1, 1),
+                graph=True,
+            ),
+            id="graph",
+        ),
+    ],
+)
+def test_retained_gfx950_chunk_verify(case, monkeypatch):
+    """The closed-form window matches the sequential reference to FP32
+    rounding, with and without the fused output norm."""
+    _force_chunk(monkeypatch)
+    case = dict(case)
+    fused = case.pop("fused", False)
+    if case.get("output_norm"):
+        # Verify fuses the norm into the closed form's epilogue once one
+        # program owns each head: from four requests with a projected gate.
+        lengths = case["lengths"]
+        assert (
+            DECODE.kda_retained_verify_fuses_output_norm_gfx950(
+                len(lengths), sum(lengths), case["width"], False
+            )
+            == fused
+        )
+    _case(
+        **{
+            "cross_page": False,
+            "strided": True,
+            "projected": True,
+            "lower_bound": -5.0,
+            **case,
+        }
+    )
+
+
 def _split_verify_inputs(batch, width, start, heads=2, capacity=16, pages=None):
     """Kimi-style verify operands: strided projection columns, a record arena
     with ``start`` accepted records per slot and V-major FP32 pages."""
@@ -1160,6 +1287,60 @@ def test_retained_gfx950_split_verify_matches_panels_bitwise(
         assert torch.equal(split_result, panel_result)
 
 
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 closed-form verify")
+@pytest.mark.parametrize("batch,width,start", [(4, 6, 4), (5, 8, 8)])
+def test_retained_gfx950_chunk_verify_matches_head_records_bitwise(
+    batch, width, start, monkeypatch
+):
+    """The closed form keeps the per-head kernel's convolution, norms, key
+    and decay records and ring rows bit for bit."""
+    results = []
+    for chunked in (False, True):
+        if chunked:
+            _force_chunk(monkeypatch)
+        inputs = _split_verify_inputs(batch, width, start)
+        DECODE._launch_kda_verify_gfx950(**inputs)
+        results.append(
+            (inputs["retained_key"], inputs["retained_decay"], inputs["qkv_ring"])
+        )
+    for head_result, chunk_result in zip(*results):
+        assert torch.equal(chunk_result, head_result)
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="gfx950 closed-form verify")
+def test_retained_gfx950_chunk_verify_ignores_padded_fp16_overflow(monkeypatch):
+    """One live token in a four-token FP16 window: the padded rows repeat its
+    input, whose doubled key channel overflows FP16 and normalizes to NaN.
+    The closed form matches the token loop, which never reads those rows."""
+    width, channel = 4, 128  # The first K channel of the only head.
+    inputs = _split_verify_inputs(1, width, 0, heads=1)
+    for name in ("mixed_qkv", "f_a_out", "beta_logits"):
+        inputs[name] = inputs[name][:1].half()
+    inputs["f_b_weight"] = inputs["f_b_weight"].half()
+    inputs["qkv_ring"] = inputs["qkv_ring"].half()
+    inputs["query_start_loc"] = torch.tensor([0, 1], device="cuda", dtype=torch.int32)
+    # The live key convolves to 32768; a padded row's to 65536, past FP16.
+    inputs["mixed_qkv"][0, channel] = 32768
+    inputs["qkv_ring"][:, :, channel] = 0
+    inputs["conv_weights"][channel] = torch.tensor([0.0, 0.0, 1.0, 1.0])
+    names = ("correction", "retained_key", "retained_decay")
+    results = []
+    for chunked in (False, True):
+        if chunked:
+            _force_chunk(monkeypatch)
+        run = {
+            **inputs,
+            **{name: inputs[name].clone() for name in (*names, "qkv_ring")},
+        }
+        output = DECODE._launch_kda_verify_gfx950(**run)
+        results.append((output, *(run[name][1, :, 0] for name in names)))
+    loop, chunk = results
+    assert torch.isfinite(chunk[0]).all()
+    torch.testing.assert_close(chunk[0], loop[0], atol=1e-3, rtol=1e-3)
+    for chunk_record, loop_record in zip(chunk[1:], loop[1:]):
+        torch.testing.assert_close(chunk_record, loop_record, atol=3e-6, rtol=3e-5)
+
+
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 split verify")
 def test_retained_gfx950_split_verify_does_not_recompile():
     # Batch, page counts, request strides and every retained arena stride
@@ -1195,12 +1376,16 @@ def test_retained_gfx950_split_verify_reads_past_int32_offsets():
 
 
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 split verify")
-def test_retained_gfx950_split_verify_records_past_int32_offsets():
+@pytest.mark.parametrize("chunked", [False, True], ids=["split", "chunk"])
+def test_retained_gfx950_split_verify_records_past_int32_offsets(chunked, monkeypatch):
     """The last replayed record and the window's records lie beyond 2^31
     float elements in a record arena with a large position stride."""
     width, capacity = 4, 36
     start = capacity - width
-    assert DECODE._kda_split_verify(1, width, False, capacity, True)
+    if chunked:
+        _force_chunk(monkeypatch)
+    else:
+        assert DECODE._kda_split_verify(1, width, False, capacity, True)
     inputs = _split_verify_inputs(1, width, start, heads=1, capacity=capacity)
     names = ("correction", "retained_key", "retained_decay")
     near = [inputs[name] for name in names]
@@ -1233,11 +1418,15 @@ def test_retained_gfx950_split_verify_records_past_int32_offsets():
 
 
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 split verify")
-def test_retained_gfx950_split_verify_rows_past_int32_offsets():
+@pytest.mark.parametrize("chunked", [False, True], ids=["split", "chunk"])
+def test_retained_gfx950_split_verify_rows_past_int32_offsets(chunked, monkeypatch):
     """The window's last projection rows and the ring rows around its head
     lie beyond 2^31 elements in views with large row strides."""
     width = 8
-    assert DECODE._kda_split_verify(1, width, False, 16, True)
+    if chunked:
+        _force_chunk(monkeypatch)
+    else:
+        assert DECODE._kda_split_verify(1, width, False, 16, True)
     inputs = _split_verify_inputs(1, width, 4, heads=1)
     # The head at row 9 of 11 reads ring row 8 and writes rows 9 and 10.
     inputs["qkv_ring_heads"].fill_(9)
@@ -1282,11 +1471,17 @@ def test_retained_gfx950_split_verify_rows_past_int32_offsets():
 
 
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 split verify")
+@pytest.mark.parametrize("chunked", [False, True], ids=["split", "chunk"])
 @pytest.mark.parametrize("large", ["tap", "channel"])
-def test_retained_gfx950_split_verify_conv_weights_past_int32_offsets(large):
+def test_retained_gfx950_split_verify_conv_weights_past_int32_offsets(
+    large, chunked, monkeypatch
+):
     """Convolution weights whose last tap (or channel) lies beyond 2^31
     elements verify as the same weights stored contiguously."""
-    assert DECODE._kda_split_verify(1, 6, False, 16, True)
+    if chunked:
+        _force_chunk(monkeypatch)
+    else:
+        assert DECODE._kda_split_verify(1, 6, False, 16, True)
     inputs = _split_verify_inputs(1, 6, 4, heads=1)
     weights = inputs["conv_weights"]
     channels, taps = weights.shape
@@ -1310,12 +1505,18 @@ def test_retained_gfx950_split_verify_conv_weights_past_int32_offsets(large):
 
 
 @pytest.mark.skipif(not is_cdna4(), reason="gfx950 split verify")
-def test_retained_gfx950_split_verify_request_metadata_past_int32_offsets():
+@pytest.mark.parametrize("chunked", [False, True], ids=["split", "chunk"])
+def test_retained_gfx950_split_verify_request_metadata_past_int32_offsets(
+    chunked, monkeypatch
+):
     """The last request's entries in its index vectors lie beyond 2^31
     elements: strides that fit 32 bits times request index 2 (or 3, the
     end of query_start_loc) overflow them."""
     batch, width = 3, 6
-    assert DECODE._kda_split_verify(batch, width, False, 16, True)
+    if chunked:
+        _force_chunk(monkeypatch)
+    else:
+        assert DECODE._kda_split_verify(batch, width, False, 16, True)
     inputs = _split_verify_inputs(batch, width, 4)
     index_stride = ((1 << 30) + 16) // 16 * 16
     start_stride = ((1 << 31) // batch + 16) // 16 * 16

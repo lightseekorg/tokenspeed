@@ -3904,11 +3904,26 @@ branch whose join waits for every load in flight and an early return lets the
 compiler sink loads to their first use. The records reach the state rows
 through LDS, and all stores follow the last token. The kernel keeps the panel
 kernel's lane order (`HEAD_LANES` selects the per-head kernel's instead), so
-its results match bit for bit. Its body is the device function
-`kda_retained_verify_split_program`, which a persistent launch may call for one
-(request, value split) item after another on a fixed set of workgroups with
-`WARPS` waves; it statically asserts that the ring and projection dtypes
-match. Other windows walk state panels. They batch gate projection and
+its results match bit for bit. It runs the token loop through the device
+function `kda_retained_verify_split_program`, which a persistent launch may
+call for one (request, value split) item after another on a fixed set of
+workgroups with `WARPS` waves; both it and the closed form below share the
+body `_kda_retained_verify_window`, which statically asserts that the ring and
+projection dtypes match. Once the per-head kernel's programs (request heads,
+eight waves, one per CU) outnumber the CUs, which would take it a second
+round, windows of four to eight tokens with a projected gate whose lower bound
+keeps every window decay product above exp(-48), at most 32 accepted records
+to replay and a ring in the projection's dtype run the same kernel on whole
+heads in closed form (`CHUNKED`, four-wave programs that pair up on a CU
+for less than a second round; from 22 requests at 12 heads on 256 CUs): with
+Gamma_t the window's decay product through token t, one FP32 MFMA forms
+S0 @ [k_t * Gamma_t | q_t * Gamma_t] over the replayed state S0, the token
+pairs (k_t * Gamma_t) . (k_s / Gamma_s) and (q_t * Gamma_t) . (k_s / Gamma_s)
+complete every prediction and output, and each value row solves its
+corrections by forward substitution. It keeps the per-head kernel's
+convolution, norms, records and ring rows bit for bit and applies the output
+norm; corrections and outputs differ from the token loop only by FP32
+rounding. Other windows walk state panels. They batch gate projection and
 Q/K normalization for
 windows of 4–16 tokens, and project the gate in the kernel up to 64 rows and
 from six tokens per request; a whole-head launch with an in-kernel gate also
