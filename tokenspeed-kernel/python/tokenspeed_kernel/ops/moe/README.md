@@ -227,9 +227,11 @@ the call and counts the mapped ids into its load counters afterwards.
 With online EPLB, V4.1 MegaMoE stages logical top-k IDs directly into its
 symmetric buffer. The input staging kernel hashes the local token row to a
 replica and increments its physical slot counter for live recording rows.
-Only the first hidden-dimension tile handles routes. Short sampling windows
-use a device flag, and CUDA graph replay reads the current replica tables
-and row mask at stable addresses.
+When staging activations for fewer than 64 rows, the first hidden-dimension
+tile also handles routing. For 64 or more rows, a dedicated column of CTAs
+handles routing so replica lookups can overlap FP8 quantization. Short
+sampling windows use a device flag, and CUDA graph replay reads the current
+replica tables and row mask at stable addresses.
 
 `block_scaled_topk` takes the layer's `ExpertDispatch` and makes the same
 choice inside its own launch: the tables are constant within a forward, so it
