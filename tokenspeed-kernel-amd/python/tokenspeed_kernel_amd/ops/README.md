@@ -4166,17 +4166,14 @@ CDNA4-swizzled scales into the caller's (gather) buffers. Row counts and the
 split count are runtime values, so one binary serves every row count. Where the
 rows already fill the CUs with one part a tile (2048 owned rows on 256 CUs),
 the unsplit projection and the activation quantizer run instead, with their
-bits: the FP32 parts would only add a round trip (230 vs 241 us alone, 331 vs
-365 us beside the attention gather).
+bits: the FP32 parts would only add a round trip.
 
 Contract: BF16 `[M, 7168]` rows and the packed `[6016, 7168]` weight; the
 latent destinations are contiguous uint8 `[M, 1792]` and a swizzled scale view
 `[112 * 32, ceil(M / 32)]`; returns FP32 `[M, 896]` logits. The split sums
 round differently from the unsplit projection at FP32 level, so logits and the
 BF16 latent can differ from `launch_gluon_latent_input_largem_routed_gfx950` by
-one rounding (rarely flipping an E2M1 code or a near-tie route). MI355X, owned
-rows per TP rank: 1024 rows 148 -> 68 us, 384 rows 140 -> 44 us, 128 rows 137 ->
-32 us (old: large-M routed projection plus the separate quantize).
+one rounding (rarely flipping an E2M1 code or a near-tie route).
 
 ### gfx1250 latent input projection
 

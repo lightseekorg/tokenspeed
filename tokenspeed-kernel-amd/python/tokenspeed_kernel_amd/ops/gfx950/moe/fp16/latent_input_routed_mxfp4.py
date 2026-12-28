@@ -395,8 +395,8 @@ def launch_gluon_latent_input_routed_mxfp4_gfx950(
     num_cus = torch.cuda.get_device_properties(device).multi_processor_count
     splits = routed_mxfp4_split_count(tokens, num_cus)
     if splits == 1:
-        # One part a tile: the unsplit projection wins (MI355X, 2048 rows:
-        # 230 vs 241 us alone, 331 vs 365 us beside the attention gather).
+        # One part a tile: the unsplit projection wins, since the FP32 parts
+        # would only add a round trip.
         from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.quantize import (
             _quantize_mxfp4_activation,
         )
