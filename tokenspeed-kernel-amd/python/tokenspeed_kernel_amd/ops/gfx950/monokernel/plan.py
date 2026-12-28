@@ -684,6 +684,12 @@ def launch_tag(step: int, layer: int) -> int:
     return (step * LAYER_SLOTS + layer + 1) & 0xFFFFFFFF
 
 
+def count_tag(count: int) -> int:
+    """Host copy of the device tag of a kernel's launch number ``count``, for a
+    kernel that counts its own launches (``mailbox.count_tag``)."""
+    return count % 0xFFFFFFFF + 1
+
+
 __all__ = [
     "DEFAULT_POLL_CHECK",
     "DEFAULT_POLL_TIMEOUT_SHIFT",
@@ -694,6 +700,7 @@ __all__ = [
     "PlanKey",
     "REGION_ALIGN_PAIRS",
     "Stage",
+    "count_tag",
     "launch_tag",
     "placement",
 ]

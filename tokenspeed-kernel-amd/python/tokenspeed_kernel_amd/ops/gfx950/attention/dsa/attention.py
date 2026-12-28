@@ -2057,7 +2057,9 @@ def _dsa_dense_mfma_reduce_kernel(
         "topk_width",
         "tile_k",
         "split_tiles",
-    )
+    ),
+    # A mixed batch hands the decode rows' lengths at any row offset.
+    do_not_specialize_on_alignment=("topk_lens",),
 )
 def _dsa_dense_mfma_records_reduce_kernel(
     records,
@@ -2990,6 +2992,8 @@ def _row_records_metadata(grid, kernel, args):
 @gluon.jit(
     launch_metadata=_row_records_metadata,
     do_not_specialize=("stride_o_r", "stride_lse_r"),
+    # A mixed batch hands the decode rows' lengths at any row offset.
+    do_not_specialize_on_alignment=("topk_lens",),
 )
 def gluon_dsa_decode_dcp_records_row_gfx950(
     q,

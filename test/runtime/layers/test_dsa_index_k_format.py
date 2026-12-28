@@ -45,7 +45,6 @@ from tokenspeed.runtime.layers.attention.configs.dsa import (
 from tokenspeed.runtime.layers.attention.kv_cache.dsa import DSATokenToKVPool
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.ordinary import (
     _config_layer_fields,
-    index_k_field,
 )
 from tokenspeed.runtime.utils.server_args import ServerArgs
 
@@ -113,10 +112,18 @@ def test_formats_map_to_one_plane_dtype_and_row_width_each():
 )
 def test_recipe_plans_the_declared_plane(index_k_format, dtype_name, width):
     spec = _dsa_spec(index_k_format)
-    field = index_k_field(_attn_config(spec), PREFIX, layer_id=3)
-    assert field.field_id == "layer.3.index_k"
-    assert field.shape == (PREFIX, width)
-    assert field.dtype == dtype_name
+    config = _attn_config(spec)
+    for layer_id in range(4):
+        _, field = _config_layer_fields(
+            config,
+            prefix_granularity=PREFIX,
+            layer_id=layer_id,
+            local_layer_id=layer_id,
+            occurrence=layer_id,
+        )
+        assert field.field_id == f"layer.{layer_id}.index_k"
+        assert field.shape == (PREFIX, width)
+        assert field.dtype == dtype_name
 
 
 def test_the_configure_attention_hook_names_the_plane():

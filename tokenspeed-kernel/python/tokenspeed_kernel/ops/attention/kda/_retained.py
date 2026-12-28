@@ -507,7 +507,8 @@ def batched_prepare(
     conv_state_dtype,
     recurrent_state_dtype,
 ):
-    """Validate descriptors/operands and launch ``retained_batched_prepare_kernel``."""
+    """Validate descriptors/operands and launch the prepare: the Gluon kernel on
+    AMD, CuteDSL or ``retained_batched_prepare_kernel`` on NVIDIA."""
     if num_heads <= 0 or head_dim <= 0 or history_capacity <= 0:
         raise ValueError(
             "retained preparation requires positive heads, head_dim and capacity"
@@ -562,6 +563,31 @@ def batched_prepare(
     if platform.is_nvidia:
         splits *= 4
     splits = min(num_heads, splits)
+    if platform.is_amd:
+        kernels, options = _kernels()
+        kernels.launch_gluon_kda_batched_retained_prepare(
+            descriptors=descriptors,
+            group_indices=group_indices,
+            source_indices=source_indices,
+            live_indices=live_indices,
+            query_start_loc=query_start_loc,
+            record_slots=record_slots,
+            record_slot_count=record_slot_count,
+            retained_correction=retained_correction,
+            retained_key=retained_key,
+            retained_decay=retained_decay,
+            retained_slot_state=retained_slot_state,
+            prepared_round_state=prepared_round_state,
+            history_capacity=history_capacity,
+            draft_token_num=draft_token_num,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            conv_state_dtype=conv_state_dtype,
+            recurrent_state_dtype=recurrent_state_dtype,
+            splits=splits,
+            wave=options["WAVE"],
+        )
+        return
     if _cutedsl_fold_supported():
         from tokenspeed_kernel.ops.attention.kda._cute_dsl.retained_fold import (
             cutedsl_batched_prepare,
@@ -601,7 +627,6 @@ def batched_prepare(
                 ),
             )
             return
-    # Both vendors share this Triton kernel.
     from tokenspeed_kernel.ops.attention.kda._triton import retained
 
     keys = triton.next_power_of_2(head_dim)

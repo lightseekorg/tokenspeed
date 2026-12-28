@@ -417,7 +417,11 @@ order on every rank, so overlapping groups retain symmetric heap offsets.
 With `--allreduce-quantization`, the quantized fused all-reduce of the
 attention TP group reserves its Iris heap bytes at the start of this phase,
 before any preparation creates the heap, and allocates its mailboxes after
-the ordinary reductions, sized by the largest forward.
+the ordinary reductions, sized by the largest forward. The groups a model
+declares for the Lamport two-shot all-reduce (`lamport_two_shot_capacities`,
+sized by the largest decode forward) follow the same pattern: their heap is
+reserved at the start of the phase and the two-shot is prepared right after
+the ordinary reductions, before graph capture.
 Pipeline, weight-sharing and named groups keep their separate communication
 lifecycles.
 
@@ -875,6 +879,10 @@ entry and keeps automatic collection off until it exits. Decode captures
 those collections, and any automatic one during a decode capture, walk only
 what the captures created; an enforce-eager boot runs none of this.
 `--enable-cudagraph-gc` keeps the heap unfrozen.
+
+Forward reload unfreezes the heap before releasing old graphs. The final
+capture can keep the heap frozen through the transition back to serving.
+A veto on any rank unfreezes it before rollback releases the failed capture.
 
 ### Issuing-thread profiling
 
@@ -1413,6 +1421,12 @@ replays without zeroing. The executor registers the region before warmup and
 capture; it keeps both their addresses and their zeros across a release.
 Kernel packages' own per-stream caches (the AMD split-K partials and gfx950
 DSA top-k workspaces) join it through `add_state_region_setter`.
+
+The executor allocates persistent M-RoPE decode deltas in `executor_inputs`.
+The registered workspace region owns cached attention buffers, KV counters,
+GDN decode indices and cuBLASLt FP4 buffers, including those created after
+warmup. Both regions preserve addresses and contents across weights release
+and resume.
 
 The default generator's graph seed and offset join the CPU-backed region when
 registered, before CUDA capture begins. They keep their addresses and values

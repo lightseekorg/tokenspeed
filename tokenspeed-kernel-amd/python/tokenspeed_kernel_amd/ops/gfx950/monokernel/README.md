@@ -198,7 +198,9 @@ empty tuple says that no region holds plain words. None, the default, means
 "not checked": nothing refuses a mix then. The key holds `words` only when it
 is set.
 
-A tag comes back only after 2^26 steps.
+A tag comes back only after 2^26 steps. A kernel that counts its own launches
+(`mailbox.count_tag`) has no layer in its tag, which comes back only after
+2^32 - 1 launches.
 
 The launch's tag is `launch_tag(step, layer) = step * 64 + layer + 1`, modulo 2^32
 (`plan.py`), from a device step counter. The counter moves on once per
@@ -344,6 +346,7 @@ record buffer; both default to none):
 | `put_peer(region, peer, index, payload, mask)` | Publishes into another rank's copy of a peer region. |
 | `store_words(region, index, values, mask)` | Stores untagged 32-bit words write-through, for `raise_flag` to publish. |
 | `raise_flag(region, index)` | Waits for the CTA's `store_words`, then puts one flag pair. |
+| `raise_flags(region, indices, mask)`, `raise_flags_at(region, indices, mask)` | `raise_flag` for several flags: a tuple of scalars, or a tensor with one flag a thread (one put for all of them). |
 | `store_words_peer(region, peer, index, values, mask)` | `store_words` into another rank's copy of a peer region. |
 | `raise_flag_peers(region, index)` | Waits for the CTA's `store_words_peer`, then puts the flag on every rank. |
 | `poll_flags(region, indices)` | Waits for flag pairs; traps on timeout. It waits in one atomic poll instruction, or in the tagged polls' loop with `Plan(flag_poll_loop=True)`. |
@@ -513,6 +516,12 @@ Rules:
 - The backend schedule depends on the order of address arithmetic. A change
   of that order alone moved a layer by 0.2 to 0.4 us. Compare the timing of
   each change, also of a refactor.
+- The compiler loads a kernel argument where it is first used, so a stage
+  after a poll can wait out a scalar cache miss for each argument. To load
+  arguments while a poll waits, read them before it in an asm that returns
+  none of them (`glm53_flash/experts.py`'s `_touch`). An asm that returns a
+  pointer (through an integer) drops the argument's known alignment, and
+  the loads through it scalarize.
 
 ## ISA checklist
 
@@ -522,6 +531,8 @@ Read the kernel's AMDGCN from the Triton cache. Look for these items:
 - No spills: no `scratch_store` or `scratch_load`, and a private segment size
   of 0.
 - No `s_load_dwordx16` whose values stay live across stages.
+- No `s_load` of kernel arguments waited on between a poll and the loads it
+  gates (see [Gluon notes](#gluon-notes)).
 - The expected count of `v_mfma_scale_f32_16x16x128_f8f6f4`.
 - The weight loads before the first poll of the stage.
 - No `v_readfirstlane` loops around buffer loads (a base for each lane).

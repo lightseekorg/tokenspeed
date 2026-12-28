@@ -560,11 +560,11 @@ std::optional<AdmissionResult> CacheCoordinator::restore(const RetractionImage& 
             }
         }
         last_admission_shortfall_ = {};
-        candidate =
-            planAdmission(store_, history_.CheckpointAgingFor(CacheTier::kDevice), prober_.ProbePrefix({}), demands,
-                          /*num_computed_tokens=*/std::nullopt,
-                          copy_in_point ? std::optional<std::int32_t>{copy_in_point->tokens} : std::nullopt, shapes,
-                          planned_claim_locations, write_back_evictions_, &last_admission_shortfall_);
+        candidate = planAdmission(store_, evictor_.GdsRanker(), history_.CheckpointAgingFor(CacheTier::kDevice),
+                                  prober_.ProbePrefix({}), demands,
+                                  /*num_computed_tokens=*/std::nullopt,
+                                  copy_in_point ? std::optional<std::int32_t>{copy_in_point->tokens} : std::nullopt,
+                                  shapes, planned_claim_locations, write_back_evictions_, &last_admission_shortfall_);
         if (candidate || planned_claim_locations.empty() || !plan_without_claims_if_unfit) {
             break;
         }

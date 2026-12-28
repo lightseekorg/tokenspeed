@@ -141,6 +141,12 @@ jobs:
           cmake --build tokenspeed-scheduler/build --target tokenspeed_scheduler_tests --parallel "${{ steps.build-env.outputs.jobs }}"
           ccache --show-stats
 
+      - name: Check scheduler test instrumentation
+        if: matrix.name == 'gcc'
+        run: |
+          time python tokenspeed-scheduler/tests/check_scheduler_instrumentation.py \
+            test tokenspeed-scheduler/build
+
       - name: Check scheduler C++ header self-containment
         if: matrix.name != 'tsan'
         run: |

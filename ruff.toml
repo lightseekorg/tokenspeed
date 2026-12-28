@@ -1,0 +1,22 @@
+target-version = "py311"
+line-length = 88
+
+exclude = [
+    "**/__pycache__",
+    "**/_vendor",
+    "tokenspeed-kernel/python/tokenspeed_kernel/thirdparty",
+    "tokenspeed-kernel/test/nvidia/thirdparty",
+]
+
+[lint]
+select = [
+    "B006",
+    "B904",
+    "G001",
+    "G002",
+    "PGH003",
+    "TID251",
+    "TID252",
+    "UP031",
+    "UP032",
+]

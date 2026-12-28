@@ -102,3 +102,42 @@ def test_fp8_with_scale_rejects_invalid_cases(
 ) -> None:
     with pytest.raises(BenchmarkCaseError, match=message):
         quantization_generator.prepare_fp8_with_scale(_request(None, **updates), None)
+
+
+def _swiglu_request(**updates: object) -> BenchmarkRequest:
+    return BenchmarkRequest(
+        family="quantization",
+        mode="silu_and_mul_fp8_group32_ue8m0",
+        parameters={"M": 5, "K": 256, **updates},
+        solution=None,
+        registration=None,
+        cold_cache=True,
+        seed=43,
+    )
+
+
+@pytest.mark.parametrize(
+    ("updates", "message"),
+    [({"K": 240}, "multiple of 32"), ({"M": 0}, "M must"), ({"rows": 1}, "Unknown")],
+)
+def test_swiglu_fp8_rejects_invalid_cases(
+    updates: dict[str, object], message: str
+) -> None:
+    with pytest.raises(BenchmarkCaseError, match=message):
+        quantization_generator.prepare_silu_and_mul_fp8_group32(
+            _swiglu_request(**updates), None
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+def test_swiglu_fp8_writes_the_down_projection_rows() -> None:
+    from tokenspeed_kernel.platform import current_platform
+
+    prepared = quantization_generator.prepare_silu_and_mul_fp8_group32(
+        _swiglu_request(), current_platform()
+    )
+    codes, scales = prepared.invocation.invoke()
+
+    assert prepared.registration.mode == "silu_and_mul_fp8_group32_ue8m0"
+    assert codes.shape == (5, 256) and codes.dtype == torch.float8_e4m3fn
+    assert scales.shape == (5, 8) and scales.dtype == torch.uint8
