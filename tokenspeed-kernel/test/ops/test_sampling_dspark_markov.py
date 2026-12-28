@@ -521,21 +521,22 @@ def test_dspark_markov_scatter_beyond_2gb_and_matches_sample_probs(record_uncut)
             gather_next_embed=True,
         )
         assert (draft_probs[write_slots, 0] == -1).all()
-        torch.testing.assert_close(
-            draft_probs[write_slots, step], expected, atol=0, rtol=0
-        )
+        recorded = draft_probs[write_slots, step]
+        # Direct recording can change the FP32 reduction order in stage 1.
+        rtol = 2e-6 if record_uncut else 0
+        torch.testing.assert_close(recorded, expected, atol=0, rtol=rtol)
 
-        # Sample tokens must match CuTe DSL packed_verify.sample_probs bit for bit.
+        # Compare the two draws bit for bit on the same recorded probabilities.
         cute_out = torch.empty((rows,), device="cuda", dtype=torch.int32)
         sample_probs(
-            probs=expected,
+            probs=recorded,
             seeds=s_pool.index_select(0, slots),
             positions=start_pos + position_delta,
             output=cute_out,
             rng_tag=RNG_TAG_DRAFT,
         )
         # A failed read could fall back to the argmax stored in the draw stats.
-        assert cute_out[-1] != expected[-1].argmax()
+        assert cute_out[-1] != recorded[-1].argmax()
         assert torch.equal(out[:, step], cute_out)
     finally:
         draft_probs = None

@@ -30,7 +30,11 @@ import torch
 from tokenspeed_kernel._triton import TensorDescriptor, libdevice, tl, triton
 from tokenspeed_kernel.ops.communication.mailbox import MAILBOX_ROWS, MailboxTarget
 from tokenspeed_kernel.ops.gemm.triton_skinny import _prefetch_weight_rows
-from tokenspeed_kernel.ops.moe._triton.common import _route_expert, _routing_block
+from tokenspeed_kernel.ops.moe._triton.common import (
+    _route_expert,
+    _routing_block,
+    _routing_num_routes,
+)
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -771,7 +775,7 @@ def _quantized_buffers(
     return values, scales, amax
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_routes"])
 def _route_and_block_quantize(
     Ids,
     ExpertRoutes,
@@ -836,9 +840,9 @@ def _routed_quantized_input(
     """``_routing(ids, experts, expert_start)`` and the block quantization of
     ``x`` to ``fmt`` in one launch. A BF16 ``dequant`` (``x``'s shape) also
     receives the values the codes encode."""
+    num_routes = _routing_num_routes(ids)
     ids = ids.to(torch.int32).contiguous()
     rows, width = x.shape
-    num_routes = ids.numel()
     routes = torch.empty((experts, num_routes), device=x.device, dtype=torch.int32)
     counts = torch.empty(experts, device=x.device, dtype=torch.int32)
     nvfp4 = fmt == "nvfp4"
@@ -924,19 +928,18 @@ def _expert_mm(
     BN: tl.constexpr,
     BK: tl.constexpr,
 ):
-    tile = tl.program_id(0)
-    problem_start = 0
+    tile = tl.program_id(0).to(tl.int64)
+    problem_start = tl.full((), 0, tl.int64)
     for expert in range(E):
         count = tl.load(Counts + expert)
         tiles_n = tl.cdiv(N, BN)
-        problem_tiles = tl.cdiv(count, BM) * tiles_n
+        problem_tiles = tl.cdiv(count.to(tl.int64), BM) * tiles_n
         while tile >= problem_start and tile < problem_start + problem_tiles:
             local = tile - problem_start
-            m = (local // tiles_n) * BM + tl.arange(0, BM)
-            n = (local % tiles_n) * BN + tl.arange(0, BN)
-            route = tl.load(Routes + expert * route_count + m, m < count, other=0).to(
-                tl.int64
-            )
+            m = (local // tiles_n).to(tl.int32) * BM + tl.arange(0, BM)
+            n = (local % tiles_n).to(tl.int32) * BN + tl.arange(0, BN)
+            expert_routes = Routes + expert.to(tl.int64) * route_count
+            route = tl.load(expert_routes + m, m < count, other=0).to(tl.int64)
             xrow = route // TOP_K if INPUT_PER_TOKEN else route
             wrow = expert.to(tl.int64) * N + n.to(tl.int64)
             acc = tl.zeros((BM, BN), tl.float32)
@@ -1034,23 +1037,23 @@ def _expert_mm_scaled(
         tl.extra.cuda.gdc_launch_dependents()
     experts = tl.arange(0, triton.next_power_of_2(E))
     counts = tl.load(Counts + experts, experts < E, other=0)
-    expert_tiles = tl.cdiv(counts, BT) * tiles_n
+    expert_tiles = tl.cdiv(counts.to(tl.int64), BT) * tiles_n
     ends = tl.cumsum(expert_tiles, 0)
-    tile = tl.program_id(0)
+    tile = tl.program_id(0).to(tl.int64)
     while tile < tl.sum(expert_tiles, 0):
         expert = tl.sum((ends <= tile).to(tl.int32), 0)
         local = tile - tl.sum(tl.where(experts == expert, ends - expert_tiles, 0), 0)
         count = tl.sum(tl.where(experts == expert, counts, 0), 0)
-        m = (local // tiles_n) * BT + tl.arange(0, BT)
-        n = (local % tiles_n) * BW + tl.arange(0, BW)
-        route = tl.load(Routes + expert * route_count + m, m < count, other=0).to(
-            tl.int64
-        )
+        m = (local // tiles_n).to(tl.int32) * BT + tl.arange(0, BT)
+        n0 = (local % tiles_n).to(tl.int32) * BW
+        n = n0 + tl.arange(0, BW)
+        expert_routes = Routes + expert.to(tl.int64) * route_count
+        route = tl.load(expert_routes + m, m < count, other=0).to(tl.int64)
         xrow = route // TOP_K if INPUT_PER_TOKEN else route
         wrow = expert.to(tl.int64) * N + n.to(tl.int64)
         if ENABLE_PDL and ROUTES_BEFORE_WAIT:
             # Later tiles find the wait already passed.
-            first = (expert * N + (local % tiles_n) * BW).to(tl.int64)
+            first = expert.to(tl.int64) * N + n0
             # Bulk L2 prefetches take 16-byte aligned rows.
             if KP % 16 == 0:
                 _prefetch_weight_rows(WRows, first, 0, E * N, KP, BW, KP)
@@ -1068,7 +1071,7 @@ def _expert_mm_scaled(
             xv = tl.load(X + xrow[:, None] * KP + kp[None, :], xmask, other=0.0)
             xs = tl.load(XS + xrow[:, None] * (K // G) + ks[None, :], xsmask)
             if TMA:
-                row = expert * N + (local % tiles_n) * BW
+                row = expert * N + n0
                 wv = W.load([row, start * PK])
                 ws = WS.load([row, start * (BK // G)])
             else:
@@ -1493,6 +1496,7 @@ def _block_scaled_moe_routes(
     tiles: tuple[int, int, int] | None,
     bf16_activations: bool,
     matmul_options: Mapping[str, object],
+    w13_options: Mapping[str, object],
 ) -> torch.Tensor | None:
     """Share quantization and BF16 boundaries across expert GEMM solutions.
 
@@ -1502,7 +1506,8 @@ def _block_scaled_moe_routes(
     ``BF16_X``) the quantizers also store the exact BF16 values of both
     quantized inputs, and ``matmul`` reads those instead of decoding the
     codes for every output tile. ``matmul_options`` are further compile
-    options for ``matmul``'s launches.
+    options for ``matmul``'s launches, ``w13_options`` further constants of
+    its first one.
     """
     if not x.is_cuda:
         raise ValueError("Triton block-scaled experts require GPU tensors")
@@ -1544,7 +1549,7 @@ def _block_scaled_moe_routes(
         formats[0],
         False,
         bf16_activations,
-        matmul_options,
+        {**matmul_options, **w13_options},
     )
     second, second_scale, second_amax = _quantized_buffers(
         route_count, intermediate, formats[1] == "nvfp4", x.device
@@ -1673,6 +1678,7 @@ def triton_block_scaled_moe_routes(
         tiles=(16, 64, 64),
         bf16_activations=False,
         matmul_options={},
+        w13_options={},
     )
 
 
@@ -1737,6 +1743,7 @@ def triton_scaled_dot_block_scaled_moe_routes(
         tiles=None,
         bf16_activations=False,
         matmul_options={},
+        w13_options={},
     )
 
 

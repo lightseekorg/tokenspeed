@@ -140,7 +140,7 @@ def sample_dspark_block_greedy(
     """Apply the trained Markov correction and greedily sample a fixed block.
 
     Args:
-        local_base_logits: ``[rows, block, local_vocab]`` FP32 logits of this
+        local_base_logits: ``[rows, block, local_vocab]`` FP32 or BF16 logits of this
             rank's head shard for every block position.
         bonus_token_ids: ``[rows]`` token each block continues from.
         markov_head: Bigram table and projection shard.
@@ -300,7 +300,7 @@ def sample_dspark_block_sampled(
     """Sample a block of DSpark proposals and record normalized draft laws in ``draft_probs``.
 
     Args:
-        base_logits: ``[rows, block, padded_vocab]`` FP32 logits for the full vocabulary.
+        base_logits: ``[rows, block, padded_vocab]`` FP32 or BF16 logits for the full vocabulary.
         bonus_token_ids: ``[rows]`` anchor tokens preceding step 0.
         markov_head: Replicated bigram table and projection.
         slots: ``[rows]`` request pool indices reading scalars and Philox seeds.

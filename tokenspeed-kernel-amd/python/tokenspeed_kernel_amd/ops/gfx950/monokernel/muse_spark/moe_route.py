@@ -48,6 +48,7 @@ from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mx, schedule, trace
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import puts
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.attn_tail import (
     OWNED,
     norm_scales,
@@ -60,6 +61,9 @@ TOP_K = gl.constexpr(8)
 ROUTER_TASKS = gl.constexpr(16)
 ROUTER_ROWS = gl.constexpr(16)  # experts a router task
 ROW_PAIR = gl.constexpr(2)  # token rows a router task serves past one row
+# The token rows at which a router task puts its alpha h logits after its b
+# poll, not before it (see _router_rows).
+LG2_AFTER_B_ROWS = gl.constexpr(8)
 ROUTER_SCALE = gl.constexpr(0.17677669529663687)  # output_multiplier
 
 PEERS = ("lg", "lg2")
@@ -120,8 +124,9 @@ def router_stage(
 
     ``h' = beta b inv + alpha h`` (see attn_tail), so the logits of ``h' g``
     are ``inv`` times those of ``beta b g`` plus those of ``alpha h g``. The
-    second part needs only the launch's inputs, so it goes out first; the
-    first needs only ``b``, not the norm exchange. Top-8 applies ``inv``.
+    second part needs only the launch's inputs, so it is computed first (at 8
+    rows its puts follow ``b``'s poll, see :func:`_router_rows`); the first
+    needs only ``b``, not the norm exchange. Top-8 applies ``inv``.
 
     Args:
         w: This rank's router columns, FP32 ``[256, 1024]`` (row ``e`` is
@@ -156,7 +161,7 @@ def _router_row(
     bg = gl.load(beta + k) * gain
     word2 = gl.sum(weights * ahg[None, :], axis=1).to(gl.int32, bitcast=True)
     for p in gl.static_range(WORLD):
-        mb.put_peer("lg2", p, RANK * EXPERTS + e, word2)
+        puts.put_peer(mb, "lg2", p, RANK * EXPERTS + e, word2)
     # b of each column in the columns' own layout (wl's): every column polls
     # its pair of red and takes its half, so b needs no layout change.
     src = gl.arange(0, WORLD, gl.SliceLayout(1, wl))[:, None]
@@ -165,7 +170,7 @@ def _router_row(
     v = gl.where(k % 2 == 0, lo, hi) * bg
     word = gl.sum(weights * v[None, :], axis=1).to(gl.int32, bitcast=True)
     for p in gl.static_range(WORLD):
-        mb.put_peer("lg", p, RANK * EXPERTS + e, word)
+        puts.put_peer(mb, "lg", p, RANK * EXPERTS + e, word)
 
 
 @gluon.jit
@@ -201,8 +206,9 @@ def _router_rows(
     at_c = gl.convert_layout(at, cl)
     put_c = gl.convert_layout(put, cl)
     word2 = gl.convert_layout(lg2.to(gl.int32, bitcast=True), cl)
-    for p in gl.static_range(WORLD):
-        mb.put_peer("lg2", p, at_c, word2, mask=put_c)
+    if R != LG2_AFTER_B_ROWS:
+        for p in gl.static_range(WORLD):
+            puts.put_peer(mb, "lg2", p, at_c, word2, mask=put_c)
     # Every row's b, summed here from the ranks' partials (one poll), through
     # LDS into the column layout.
     bl: gl.constexpr = gl.BlockedLayout([1, 1, 1], [1, 1, 64], [1, 1, nw], [2, 1, 0])
@@ -213,6 +219,12 @@ def _router_rows(
     ]
     lo, hi = _owned_b(mb, first + br, bs, bj)
     mb.stamp(STAGE, trace.READY)
+    if R == LG2_AFTER_B_ROWS:
+        # The alpha h puts after the b poll: a poll waits for every earlier
+        # store of its wave (vmcnt counts in order), so a poll after the puts
+        # would also wait for their acknowledgements from the 7 peers.
+        for p in gl.static_range(WORLD):
+            puts.put_peer(mb, "lg2", p, at_c, word2, mask=put_c)
     flat: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
     b_smem = gl.allocate_shared_memory(gl.float32, [RP * OWNED], flat)
     b_smem.store(gl.reshape(gl.join(lo, hi), [RP * OWNED]))
@@ -223,7 +235,7 @@ def _router_rows(
         lg = gl.where(col == r, gl.sum(weights * v[None, :], axis=1)[:, None], lg)
     word = gl.convert_layout(lg.to(gl.int32, bitcast=True), cl)
     for p in gl.static_range(WORLD):
-        mb.put_peer("lg", p, at_c, word, mask=put_c)
+        puts.put_peer(mb, "lg", p, at_c, word, mask=put_c)
 
 
 # The top-8 asm operands: the ids and the picked scores (lane k holds pass
@@ -363,7 +375,7 @@ def topk_stage(mb, task, bias, STAGE: gl.constexpr):
     ew = gl.arange(0, EXPERTS, wl)
     bias_w = gl.load(bias + ew)  # before the poll, not after it
     at = src[:, None] * EXPERTS + e[None, :]
-    # The alpha h part goes out at the router's start: poll it first, alone.
+    # The alpha h part goes out before the b part: poll it first, alone.
     (got2,) = mb.poll_many(("lg2",), (at,))
     # Its per-source rows, while the rest is in flight: this code runs
     # once a launch, so its fetch is off the critical path here.
@@ -421,8 +433,8 @@ def topk_stage(mb, task, bias, STAGE: gl.constexpr):
     ids, picked, total = res[0], res[1], res[3]
     first = slot < TOP_K
     # The experts stages read only the ids: publish them first.
-    mb.put("route", slot, ids, mask=first)
+    puts.put(mb, "route", slot, ids, mask=first)
     weight = picked / gl.where(total == 0.0, 1.0, total)
     mb.stamp(STAGE, trace.COMPUTED)
-    mb.put("route", TOP_K + slot, weight.to(gl.int32, bitcast=True), mask=first)
+    puts.put(mb, "route", TOP_K + slot, weight.to(gl.int32, bitcast=True), mask=first)
     mb.stamp(STAGE, trace.END)

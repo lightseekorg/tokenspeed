@@ -25,7 +25,9 @@ A record is ``mailbox.STUCK_WORDS`` int64 words a wave: the expected tag, the
 stale pair as observed, the pair's address, the realtime clock at the
 poll's first check and at the trap, the stale operand's index in the poll,
 and its wave's record offset. A record whose tag word is zero is empty
-(a tag is never zero).
+(a tag is never zero). A zero-sentinel word's record (``Mailbox.poll_mixed``)
+holds the word as observed (0, not yet stored) in both halves of the pair
+and the word's address, which may be the pair's second half.
 
 The buffer is pinned host memory, or a file mapped and registered as host
 memory (``path``): the GPU's system-scope stores land in the file's pages,
@@ -167,8 +169,17 @@ def tag_launch(tag: int) -> tuple[int, int]:
 
 def locate(plan: Plan, pair: int) -> tuple[str, int, int, int] | None:
     """``(region, row, index, copy)`` of scratch pair ``pair`` in ``plan``'s
-    layout, or None outside it."""
+    layout, or None outside it. A fixed region's pairs are on row 0, from
+    the region's start."""
     if not 0 <= pair < plan.scratch_pairs:
+        return None
+    for name, pairs in plan.fixed:
+        start = plan.offset(name)
+        if start <= pair < start + pairs:
+            return name, 0, pair - start, 0
+    # Past the rows' regions (and a plan with only fixed regions has no
+    # row pairs): padding or a gap before the fixed regions.
+    if pair >= plan.rows * plan.row_pairs:
         return None
     row, at = divmod(pair, plan.row_pairs)
     for name, _ in plan.regions:
@@ -205,9 +216,16 @@ def tasks_on(plan: Plan, cta: int) -> list[str]:
 
 def _where(rec: dict, plan: Plan | None, scratch_ptr: int):
     """``(region, row, index, copy)`` of the pair record ``rec`` waited
-    for, or None outside ``plan``'s scratch (or with no plan)."""
+    for, or None outside ``plan``'s scratch (or with no plan). In a fixed
+    region the record waited for a zero-sentinel word: ``index`` is the
+    word's, from the region's start."""
+    if plan is None:
+        return None
     pair, rem = divmod(rec["address"] - scratch_ptr, 8)
-    return None if rem or plan is None else locate(plan, pair)
+    where = None if rem % 4 else locate(plan, pair)
+    if where is None or not plan.is_fixed(where[0]):
+        return None if rem else where
+    return where[0], 0, 2 * where[2] + rem // 4, 0
 
 
 def describe(rec: dict, plan: Plan | None, scratch_ptr: int, rank: int) -> str:
@@ -223,9 +241,12 @@ def describe(rec: dict, plan: Plan | None, scratch_ptr: int, rank: int) -> str:
         stage = "?"
     else:
         region, row, index, copy = where
-        place = f"region {region} row {row} pair {index}" + (
-            f" (copy {copy})" if plan.is_peer(region) else ""
-        )
+        if plan.is_fixed(region):
+            place = f"region {region} word {index}"
+        else:
+            place = f"region {region} row {row} pair {index}" + (
+                f" (copy {copy})" if plan.is_peer(region) else ""
+            )
         stage = "/".join(stages_at(plan, rec["cta"], region)) or (
             f"? (no stage that reads {region} runs on CTA {rec['cta']}; its "
             f"tasks under the plan of {plan.rows} rows, chain {plan.chain}, "
@@ -233,11 +254,15 @@ def describe(rec: dict, plan: Plan | None, scratch_ptr: int, rank: int) -> str:
             f"{', '.join(tasks_on(plan, rec['cta'])) or 'none'})"
         )
     waited = (rec["trap"] - rec["start"]) / TICKS_PER_SECOND
-    seen = (
-        "never written"
-        if rec["observed"] == 0
-        else f"tag {rec['observed']} (step {ostep} layer {olayer}), payload {rec['payload']:#x}"
-    )
+    if where is not None and plan.is_fixed(where[0]):
+        seen = "0 (not stored in this launch)"
+    elif rec["observed"] == 0:
+        seen = "never written"
+    else:
+        seen = (
+            f"tag {rec['observed']} (step {ostep} layer {olayer}), "
+            f"payload {rec['payload']:#x}"
+        )
     return (
         f"rank {rank} CTA {rec['cta']} wave {rec['wave']}: stage {stage} waited for "
         f"{place}: expected tag {rec['expected']} (step {step} layer {layer}), "
@@ -318,14 +343,19 @@ def summarize(t: torch.Tensor, plan_of) -> list[str]:
             ctas = _ranges([m[0]["cta"] for m in members])
             located = [m[2] for m in members if m[2] is not None]
             span = (members[-1][0]["start"] - rec["start"]) / TICKS_PER_SECOND * 1e6
+            words = bool(located) and plan.is_fixed(located[0][0])
             lines.append(
                 f"  {len(members)} waves on {len(set(m[0]['cta'] for m in members))} "
                 f"CTAs in all ({ctas})"
                 + (
-                    f" on rows {_ranges([w[1] for w in located])}, pairs "
-                    f"{_ranges([w[2] for w in located])}"
-                    if located
-                    else ""
+                    f" on words {_ranges([w[2] for w in located])}"
+                    if words
+                    else (
+                        f" on rows {_ranges([w[1] for w in located])}, pairs "
+                        f"{_ranges([w[2] for w in located])}"
+                        if located
+                        else ""
+                    )
                 )
                 + f", first checks within {span:.1f} us"
             )
@@ -333,8 +363,10 @@ def summarize(t: torch.Tensor, plan_of) -> list[str]:
 
 
 __all__ = [
+    "MAGIC",
     "StuckBuffer",
     "TICKS_PER_SECOND",
+    "buffer_rows",
     "close",
     "decode",
     "describe",

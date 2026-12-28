@@ -916,6 +916,292 @@ TEST(PeerStateCommitTest, ARetractedDecodeEndpointIsPinnedOnlyAfterItsCommit) {
     }
 }
 
+namespace {
+
+constexpr std::int32_t kCompactionPage = 8;
+constexpr std::int32_t kCompactionParents = 29;
+
+SchedulerConfig CompactionPeerConfig(const std::string& name, bool with_peer) {
+    SchedulerConfig cfg{};
+    cfg.prefix_granularity = kCompactionPage;
+    cfg.device_allocator.total_pages = kCompactionParents + 1;
+    cfg.host_allocator.total_pages = 33;
+    cfg.disable_l2_cache = false;
+    cfg.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
+    cfg.enable_l3_storage = false;
+    cfg.snapshot_allocator.total_pages = 1;
+    cfg.max_retracted_requests = 0;
+    cfg.max_scheduled_tokens = 64;
+    cfg.max_batch_size = 64;
+    cfg.max_resident_requests = cfg.max_batch_size;
+    cfg.decode_input_tokens = 1;
+    cfg.overlap_schedule_depth = 0;
+    cfg.disable_prefix_cache = false;
+    cfg.role = Role::kFused;
+    cfg.cache_groups.push_back(CacheGroupConfig{.group_id = "full_attention",
+                                                .block_granularity = kCompactionPage,
+                                                .total_pages = (kCompactionParents + 1) * 2,
+                                                .cache_blocks_per_lcm_block = 2,
+                                                .attn_kind = AttnKind::kFull,
+                                                .transfer_policy = CacheTransferPolicy::FullSuffix});
+    cfg.cache_groups.push_back(CacheGroupConfig{.group_id = "sliding",
+                                                .block_granularity = kCompactionPage,
+                                                .total_pages = kCompactionParents + 1,
+                                                .attn_kind = AttnKind::kSlidingWindow,
+                                                .sliding_window_tokens = 64,
+                                                .transfer_policy = CacheTransferPolicy::FullSuffix});
+    if (with_peer) {
+        cfg.peer_config = PeerConfig{.name = name,
+                                     .incarnation = 7,
+                                     .max_leases = 16,
+                                     .lookup_timeout_us = kLookupTimeoutUs,
+                                     .min_fetch_tokens = kCompactionPage,
+                                     .landing_tier = PeerLandingTier::kHost,
+                                     .max_host_landing_bytes = 64,
+                                     .host_ready_timeout_us = 1000,
+                                     .versioned_shards = true,
+                                     .host_block_bytes = {1, 1},
+                                     .host_rank_count = 1};
+    }
+    return WithHostPackingFromDevice(cfg);
+}
+
+void AckWriteBacks(Scheduler& scheduler, const ExecutionPlan& plan) {
+    for (const std::uint32_t id : CacheOpIds<WriteBackBatch>(plan)) {
+        Send(scheduler, cache::WriteBackDone{.op_id = id});
+    }
+}
+
+void LandCompactionPlan(Scheduler& scheduler, const ExecutionPlan& plan, std::int32_t& next_token) {
+    AckWriteBacks(scheduler, plan);
+    const ForwardBatch* batch = FindForwardBatch(plan);
+    if (batch == nullptr || batch->request_ids.empty()) {
+        return;
+    }
+    ExecutionEvent results;
+    std::vector<std::string> finishes;
+    for (std::size_t i = 0; i < batch->request_ids.size(); ++i) {
+        const bool mid_chunk = i < batch->NumExtends() &&
+                               batch->extend_prefix_lens[i] + batch->input_lengths[i] < batch->prefill_lengths[i];
+        results.With(forward::ExtendResult{
+            .request_id = batch->request_ids[i],
+            .tokens = mid_chunk ? std::vector<std::int32_t>{} : std::vector<std::int32_t>{++next_token}});
+        if (!mid_chunk) {
+            finishes.push_back(batch->request_ids[i]);
+        }
+    }
+    for (const std::string& id : finishes) {
+        results.With(forward::Finish{.request_id = id});
+    }
+    scheduler.Advance(std::move(results));
+}
+
+Offer MakeCompactionOffer(const Scheduler& holder, Scheduler& reader, const std::string& req_id,
+                          const std::vector<std::int32_t>& prefix) {
+    std::vector<std::int32_t> prompt = prefix;
+    prompt.push_back(999'999);
+    reader.SubmitRequests(
+        {RequestSpec{.request_id = req_id, .peer_holder = "holder", .tokens = std::move(prompt), .max_new_tokens = 1}});
+    Plan(reader);
+    auto lookups = reader.TakePeerLookups();
+    EXPECT_EQ(lookups.size(), 1u);
+    const PeerLookupRequest& lookup = lookups.front();
+    auto answer = AnswerLookup(holder, lookup);
+    const auto end = answer.num_tokens;
+    Offer offer{
+        .checkpoint = {.lease = lookup.lease,
+                       .prefix_hashes = {lookup.prefix_hashes.begin(),
+                                         lookup.prefix_hashes.begin() + end / kCompactionPage},
+                       .tokens = {lookup.tokens.begin(), lookup.tokens.begin() + end},
+                       .max_tokens = end},
+        .answer = std::move(answer),
+    };
+    Send(reader, forward::Abort{.request_id = req_id});
+    Plan(reader);
+    return offer;
+}
+
+std::vector<std::int32_t> MakeSeqTokens(std::int32_t count, std::int32_t start) {
+    std::vector<std::int32_t> tokens(static_cast<std::size_t>(count));
+    for (std::int32_t i = 0; i < count; ++i) {
+        tokens[static_cast<std::size_t>(i)] = start + i;
+    }
+    return tokens;
+}
+
+}  // namespace
+
+// Lone-request compaction relocates published Device pages by copy; until the
+// plan's state_commit_fence is acknowledged, peer PINs referencing any
+// relocated destination page are refused while unrelated settled Device pages
+// remain pinnable. Covers both a successful retry and a copies-only plan with
+// no forward.
+TEST(PeerStateCommitTest, ACompactionRelocatedPageIsPinnedOnlyAfterItsCommitFence) {
+    for (const bool copies_only : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "copies_only=" << copies_only);
+        Scheduler holder{CompactionPeerConfig("holder", /*with_peer=*/true)};
+        Scheduler reader{CompactionPeerConfig("reader", /*with_peer=*/true)};
+        std::int32_t next_token = 5000;
+
+        // Fragment the pool with eight one-page prompts: eight [cached | hole]
+        // history parents and eight cached sliding parents.
+        std::vector<RequestSpec> seeds;
+        for (std::int32_t k = 0; k < 8; ++k) {
+            seeds.push_back(RequestSpec{.request_id = "a" + std::to_string(k),
+                                        .tokens = MakeSeqTokens(kCompactionPage, 100 + 50 * k),
+                                        .max_new_tokens = 1});
+        }
+        holder.SubmitRequests(std::move(seeds));
+        for (int round = 0; round < 4 && holder.RequestTokenSize("a7") != -1; ++round) {
+            LandCompactionPlan(holder, Plan(holder), next_token);
+        }
+        ASSERT_EQ(holder.RequestTokenSize("a7"), -1);
+
+        // Pin all eight seed prefixes via real peer leases so R's chunk 1 fills
+        // the eight history holes and chunk 2 triggers publish-first.
+        std::vector<PeerLeaseId> seed_leases;
+        for (std::int32_t k = 0; k < 8; ++k) {
+            const Offer offer = MakeCompactionOffer(holder, reader, "pin-a" + std::to_string(k),
+                                                    MakeSeqTokens(kCompactionPage, 100 + 50 * k));
+            ASSERT_EQ(offer.answer.num_tokens, kCompactionPage);
+            ASSERT_TRUE(holder.PinPeerOffer(offer.checkpoint, offer.answer, 1));
+            seed_leases.push_back(offer.answer.lease);
+        }
+
+        const std::vector<std::int32_t> prompt = MakeSeqTokens(126, 3000);
+        holder.SubmitRequests({RequestSpec{.request_id = "R", .tokens = prompt, .max_new_tokens = 1}});
+        LandCompactionPlan(holder, Plan(holder), next_token);
+        const ExecutionPlan publishes = Plan(holder);
+        ASSERT_TRUE(FindForwardBatch(publishes)->request_ids.empty());
+        ASSERT_FALSE(publishes.state_commit_fence.has_value());
+
+        // Release enough seed leases for compaction to relocate R's published
+        // history page into a cleared slot. Keeping three seeds pinned (a0, a6,
+        // a7) leaves the retry short of sliding parents, yielding a copies-only
+        // plan with no forward; keeping only a0 lets the retry run.
+        const std::size_t keep_end = copies_only ? 6u : 8u;
+        for (std::size_t k = 1; k < keep_end; ++k) {
+            ASSERT_TRUE(holder.ClosePeerOffer(seed_leases[k], 2));
+        }
+
+        const ExecutionPlan compaction = Plan(holder);
+        const auto& copies = compaction.pages_to_copy.at("full_attention");
+        ASSERT_FALSE(copies.empty());
+        EXPECT_EQ(holder.GetHostCacheStats().lone_compactions, 1u);
+        EXPECT_EQ(FindForwardBatch(compaction)->request_ids.empty(), copies_only);
+        ASSERT_TRUE(compaction.state_commit_fence.has_value());
+        const std::uint32_t fence_id = *compaction.state_commit_fence;
+        AckWriteBacks(holder, compaction);
+
+        if (copies_only) {
+            // Abort R so no request and no forward ever runs after the
+            // copies-only compaction plan.
+            Send(holder, forward::Abort{.request_id = "R"});
+            const ExecutionPlan drained = Plan(holder);
+            ASSERT_TRUE(FindForwardBatch(drained)->request_ids.empty());
+            AckWriteBacks(holder, drained);
+        }
+
+        const std::vector<std::int32_t> relocated_prefix(prompt.begin(), prompt.begin() + 64);
+        const Offer relocated_offer = MakeCompactionOffer(holder, reader, "relocated", relocated_prefix);
+        ASSERT_EQ(relocated_offer.answer.num_tokens, 64);
+        const bool includes_copy_dest = std::ranges::any_of(relocated_offer.answer.pages, [&](const PeerPage& page) {
+            return page.group_id == 0 && page.tier == CacheTier::kDevice &&
+                   std::ranges::any_of(copies, [&](const auto& pair) { return pair.second == page.block_id; });
+        });
+        ASSERT_TRUE(includes_copy_dest);
+        EXPECT_FALSE(holder.PinPeerOffer(relocated_offer.checkpoint, relocated_offer.answer, 3));
+
+        // Unrelated settled Device pages remain pinnable while the fence is open.
+        const Offer unrelated_offer =
+            MakeCompactionOffer(holder, reader, "unrelated", MakeSeqTokens(kCompactionPage, 100));
+        ASSERT_EQ(unrelated_offer.answer.num_tokens, kCompactionPage);
+        EXPECT_TRUE(holder.PinPeerOffer(unrelated_offer.checkpoint, unrelated_offer.answer, 3));
+        EXPECT_TRUE(holder.ClosePeerOffer(unrelated_offer.answer.lease, 4));
+
+        // Acknowledging the device-ordered commit fence makes the relocated
+        // pages pinnable immediately, even with no following forward.
+        Send(holder, cache::StateCommitDone{.op_id = fence_id});
+        EXPECT_TRUE(holder.PinPeerOffer(relocated_offer.checkpoint, relocated_offer.answer, 5));
+        EXPECT_TRUE(holder.ClosePeerOffer(relocated_offer.answer.lease, 6));
+
+        EXPECT_TRUE(holder.ClosePeerOffer(seed_leases[0], 7));
+        if (copies_only) {
+            EXPECT_TRUE(holder.ClosePeerOffer(seed_leases[6], 7));
+            EXPECT_TRUE(holder.ClosePeerOffer(seed_leases[7], 7));
+        }
+    }
+}
+
+// Request-private copies (such as prompt-end copy-in on first decode) never
+// put their destination into the prefix index, so they emit no commit fence
+// and do not block unrelated Device PINs.
+TEST(PeerStateCommitTest, APrivateTailCopyEmitsNoCommitFenceAndDoesNotBlockDevicePins) {
+    Scheduler holder{PeerConfigFor("holder")};
+    Scheduler reader{PeerConfigFor("reader")};
+
+    holder.SubmitRequests({RequestSpec{.request_id = "settled", .tokens = {1, 2, 3, 4}, .max_new_tokens = 1}});
+    ASSERT_EQ(PrefillRows(Plan(holder)).size(), 1u);
+    Send(holder, forward::ExtendResult{.request_id = "settled", .tokens = {5}});
+    Send(holder, forward::Finish{.request_id = "settled"});
+    const ExecutionPlan finish = Plan(holder);
+    AckWriteBacks(holder, finish);
+
+    // Unaligned prompt with max_new_tokens=2: first decode publishes the
+    // partial prompt-end block and copies it into a request-private block.
+    holder.SubmitRequests({RequestSpec{.request_id = "copy-owner", .tokens = {11, 12, 13}, .max_new_tokens = 2}});
+    ASSERT_EQ(PrefillRows(Plan(holder)).size(), 1u);
+    Send(holder, forward::ExtendResult{.request_id = "copy-owner", .tokens = {14}});
+    const ExecutionPlan first_decode = Plan(holder);
+    ASSERT_FALSE(first_decode.pages_to_copy.at("full_attention").empty());
+    EXPECT_FALSE(first_decode.state_commit_fence.has_value());
+
+    reader.SubmitRequests({RequestSpec{.request_id = "hit", .peer_holder = "holder", .tokens = {1, 2, 3, 4, 90}}});
+    Plan(reader);
+    const auto lookups = reader.TakePeerLookups();
+    ASSERT_EQ(lookups.size(), 1u);
+    const auto [checkpoint, answer] = MakeOffer(holder, lookups.front());
+    ASSERT_EQ(answer.num_tokens, 4);
+    EXPECT_TRUE(holder.PinPeerOffer(checkpoint, answer, 1));
+    EXPECT_TRUE(holder.ClosePeerOffer(answer.lease, 2));
+}
+
+// Without peer sharing configured, compaction moves emit no state_commit_fence.
+TEST(PeerStateCommitTest, CompactionWithoutPeerConfigEmitsNoCommitFence) {
+    Scheduler holder{CompactionPeerConfig("holder", /*with_peer=*/false)};
+    std::int32_t next_token = 5000;
+
+    std::vector<RequestSpec> seeds;
+    for (std::int32_t k = 0; k < 8; ++k) {
+        seeds.push_back(RequestSpec{.request_id = "a" + std::to_string(k),
+                                    .tokens = MakeSeqTokens(kCompactionPage, 100 + 50 * k),
+                                    .max_new_tokens = 1});
+    }
+    holder.SubmitRequests(std::move(seeds));
+    for (int round = 0; round < 4 && holder.RequestTokenSize("a7") != -1; ++round) {
+        LandCompactionPlan(holder, Plan(holder), next_token);
+    }
+    CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(holder);
+    const BlockPool& pool = SchedulerTestAccess::Pool(holder);
+    std::vector<CacheBlockRef> held;
+    for (std::int32_t k = 0; k < 8; ++k) {
+        for (const CacheKey& key :
+             holder.ExpandPrefixKeys(holder.PrefixHashesForTokens(MakeSeqTokens(kCompactionPage + 1, 100 + 50 * k)))) {
+            held.push_back(coordinator.GroupPrefixIndex(static_cast<std::int32_t>(key.group_id)).Find(pool, key));
+        }
+    }
+    const std::vector<std::int32_t> prompt = MakeSeqTokens(126, 3000);
+    holder.SubmitRequests({RequestSpec{.request_id = "R", .tokens = prompt, .max_new_tokens = 1}});
+    LandCompactionPlan(holder, Plan(holder), next_token);
+    ASSERT_TRUE(FindForwardBatch(Plan(holder))->request_ids.empty());
+    held.erase(held.begin() + 2, held.end());
+
+    const ExecutionPlan compaction = Plan(holder);
+    ASSERT_FALSE(compaction.pages_to_copy.at("full_attention").empty());
+    EXPECT_EQ(holder.GetHostCacheStats().lone_compactions, 1u);
+    EXPECT_FALSE(compaction.state_commit_fence.has_value());
+}
+
 // A local hit that ends inside a page (a tail) ends inside a block, which a
 // landing would fill as well as the hit's copy: the landing starts at the
 // page boundary below instead.
@@ -2098,6 +2384,49 @@ TEST(PeerSchedulerLeaseSafetyTest, PinnedOffersBlockClearUntilCloseAndStaleOffer
     ASSERT_TRUE(holder.ClearCache());
     EXPECT_FALSE(holder.PinPeerOffer(first.checkpoint, first.answer, 6));
     EXPECT_EQ(holder.GetPeerStats().leases, 0u);
+}
+
+TEST(PeerSchedulerLeaseSafetyTest, WriteBackRemembersBlockedSubtreeUntilLastOfferCloses) {
+    auto cfg = PeerConfigFor("holder");
+    cfg.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
+    cfg.device_allocator.total_pages = cfg.cache_groups[0].total_pages = 9;
+    Scheduler holder{cfg};
+    const auto tokens = MakeAlignedTokens(4, kP);
+    auto warm = tokens;
+    warm.push_back(999);
+    WarmOnHolder(holder, warm);
+
+    PeerLookupRequest lookup{.lease = {.reader = "reader", .id = 1},
+                             .prefix_hashes = holder.PrefixHashesForTokens(warm),
+                             .tokens = tokens,
+                             .max_tokens = 4 * kP};
+    const auto first = MakeOffer(holder, lookup);
+    ASSERT_TRUE(holder.PinPeerOffer(first.checkpoint, first.answer, 1));
+    ++lookup.lease.id;
+    const auto second = MakeOffer(holder, lookup);
+    ASSERT_TRUE(holder.PinPeerOffer(second.checkpoint, second.answer, 2));
+
+    WarmOnHolder(holder, MakeAlignedTokens(2, kP, 100));
+    auto& cache = SchedulerTestAccess::Coordinator(holder);
+    const auto& tree = cache.Store().Boundaries();
+    const auto* root = tree.Find(ContentHash{lookup.prefix_hashes.front()});
+    ASSERT_NE(root, nullptr);
+
+    // Four of eight pages are pinned. An impossible request keeps the peer
+    // scan, while a smaller one can skip the pins and evict newer pages.
+    std::vector<BlockTable> tables(1);
+    EXPECT_FALSE(AdmitForTest(cache, tables, 5 * kP));
+    EXPECT_FALSE(tree.IsDeviceSubtreePinned(root));
+    ASSERT_TRUE(AdmitForTest(cache, tables, 4 * kP));
+    EXPECT_TRUE(tree.IsDeviceSubtreePinned(root));
+
+    std::vector<BlockTable> waiting(1);
+    ASSERT_TRUE(holder.ClosePeerOffer(first.answer.lease, 3));
+    EXPECT_FALSE(AdmitForTest(cache, waiting, kP));
+    EXPECT_TRUE(tree.IsDeviceSubtreePinned(root));
+    ASSERT_TRUE(holder.ClosePeerOffer(second.answer.lease, 4));
+    EXPECT_FALSE(tree.IsDeviceSubtreePinned(root));
+    EXPECT_TRUE(AdmitForTest(cache, waiting, kP));
 }
 
 TEST(PeerSchedulerLeaseSafetyTest, FusedAbortKeepsHostTargetsUntilFetchCompletion) {

@@ -1294,6 +1294,70 @@ def combine_topk_weights(
     return out
 
 
+@triton.jit
+def _fp8_key_tile_scores(
+    q,
+    index_k_fp8,
+    index_k_scale,
+    weights,
+    token,
+    page,
+    block_offset,
+    valid,
+    page_size: tl.constexpr,
+    page_stride_bytes: tl.constexpr,
+    num_heads: tl.constexpr,
+    head_dim: tl.constexpr,
+    UE8M0: tl.constexpr,
+    num_groups: tl.constexpr,
+    softmax_scale: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Scores of query row ``token`` against the ``valid`` keys at
+    ``block_offset`` of ``page``. Every caller shares this arithmetic, so a
+    key's score has the same bits in each of them."""
+    fp8_base = page * page_stride_bytes + block_offset * head_dim
+    scale_base = (
+        page * (page_stride_bytes // 4)
+        + (page_size * head_dim) // 4
+        + block_offset * num_groups
+    )
+    scores = tl.zeros((BLOCK_N,), tl.float32)
+
+    dim_offsets = tl.arange(0, BLOCK_D)
+    for head in tl.static_range(0, num_heads):
+        head_weight = tl.load(weights + token * num_heads + head).to(tl.float32)
+        head_score = tl.zeros((BLOCK_N,), tl.float32)
+        for dim_start in tl.static_range(0, head_dim, BLOCK_D):
+            dims = dim_start + dim_offsets
+            q_vals = tl.load(
+                q + (token * num_heads + head) * head_dim + dims,
+                mask=dims < head_dim,
+                other=0.0,
+            ).to(tl.float32)
+            k_vals = tl.load(
+                index_k_fp8 + fp8_base[:, None] + dims[None, :],
+                mask=valid[:, None] & (dims[None, :] < head_dim),
+                other=0.0,
+            ).to(tl.float32)
+            k_scale = index_k_scale_value(
+                tl.load(
+                    index_k_scale + scale_base + dim_start // 128,
+                    mask=valid,
+                    other=0,
+                ),
+                UE8M0,
+            )
+            head_score += tl.sum(k_vals * k_scale[:, None] * q_vals[None, :], axis=1)
+        scores += (
+            tl.maximum(head_score, 0.0, propagate_nan=tl.PropagateNan.ALL) * head_weight
+        )
+
+    scores *= softmax_scale
+    return scores
+
+
 @triton.jit(do_not_specialize=["block_table_stride", "logits_stride", "max_seq_len"])
 def _dsa_decode_logits_fp8_kernel(
     q,
@@ -1363,47 +1427,25 @@ def _dsa_decode_logits_fp8_kernel(
     # tile empty. Skip Q/K scoring, but still overwrite its logits for Top-K.
     scores = tl.full((BLOCK_N,), -float("inf"), tl.float32)
     if has_valid:
-        fp8_base = page * page_stride_bytes + block_offset * head_dim
-        scale_base = (
-            page * (page_stride_bytes // 4)
-            + (page_size * head_dim) // 4
-            + block_offset * num_groups
+        scores = _fp8_key_tile_scores(
+            q,
+            index_k_fp8,
+            index_k_scale,
+            weights,
+            token,
+            page,
+            block_offset,
+            valid,
+            page_size,
+            page_stride_bytes,
+            num_heads,
+            head_dim,
+            UE8M0,
+            num_groups,
+            softmax_scale,
+            BLOCK_N,
+            BLOCK_D,
         )
-        scores = tl.zeros((BLOCK_N,), tl.float32)
-
-        dim_offsets = tl.arange(0, BLOCK_D)
-        for head in tl.static_range(0, num_heads):
-            head_weight = tl.load(weights + token * num_heads + head).to(tl.float32)
-            head_score = tl.zeros((BLOCK_N,), tl.float32)
-            for dim_start in tl.static_range(0, head_dim, BLOCK_D):
-                dims = dim_start + dim_offsets
-                q_vals = tl.load(
-                    q + (token * num_heads + head) * head_dim + dims,
-                    mask=dims < head_dim,
-                    other=0.0,
-                ).to(tl.float32)
-                k_vals = tl.load(
-                    index_k_fp8 + fp8_base[:, None] + dims[None, :],
-                    mask=valid[:, None] & (dims[None, :] < head_dim),
-                    other=0.0,
-                ).to(tl.float32)
-                k_scale = index_k_scale_value(
-                    tl.load(
-                        index_k_scale + scale_base + dim_start // 128,
-                        mask=valid,
-                        other=0,
-                    ),
-                    UE8M0,
-                )
-                head_score += tl.sum(
-                    k_vals * k_scale[:, None] * q_vals[None, :], axis=1
-                )
-            scores += (
-                tl.maximum(head_score, 0.0, propagate_nan=tl.PropagateNan.ALL)
-                * head_weight
-            )
-
-        scores *= softmax_scale
         forced = (offsets < INITIAL_TOKENS) | (offsets >= seq_len - LOCAL_TOKENS)
         scores = tl.where(forced, float("inf"), scores)
         scores = tl.where(valid & (scores == scores), scores, -float("inf"))
@@ -1412,6 +1454,145 @@ def _dsa_decode_logits_fp8_kernel(
         scores,
         mask=offsets < max_seq_len,
     )
+
+
+@triton.jit(
+    do_not_specialize=["pages_stride", "logits_stride"],
+    # A row tile passes slices of the planned pages at any row offset.
+    do_not_specialize_on_alignment=["lengths", "causal_lens", "pages", "positions"],
+)
+def _dsa_compact_logits_fp8_kernel(
+    q,
+    index_k_fp8,
+    index_k_scale,
+    weights,
+    lengths,
+    causal_lens,
+    pages,
+    positions,
+    logits,
+    pages_stride,
+    logits_stride,
+    INITIAL_TOKENS: tl.constexpr,
+    LOCAL_TOKENS: tl.constexpr,
+    page_size: tl.constexpr,
+    page_stride_bytes: tl.constexpr,
+    num_heads: tl.constexpr,
+    head_dim: tl.constexpr,
+    UE8M0: tl.constexpr,
+    num_groups: tl.constexpr,
+    softmax_scale: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    # Programs stride the row's owned length, so the grid follows the GPU and
+    # the cost the live keys, not the page table's width.
+    tl.static_assert(page_size % BLOCK_N == 0, "a tile lies within one page")
+    token = tl.program_id(0)
+    length = tl.load(lengths + token)
+    row_pages = token.to(tl.int64) * pages_stride
+    for start in range(
+        tl.program_id(1) * BLOCK_N, length, tl.num_programs(1) * BLOCK_N
+    ):
+        offsets = start + tl.arange(0, BLOCK_N)
+        valid = offsets < length
+        column = start // page_size
+        page = tl.load(pages + row_pages + column).to(tl.int64)
+        block_offset = offsets - column * page_size
+        scores = _fp8_key_tile_scores(
+            q,
+            index_k_fp8,
+            index_k_scale,
+            weights,
+            token,
+            page,
+            block_offset,
+            valid,
+            page_size,
+            page_stride_bytes,
+            num_heads,
+            head_dim,
+            UE8M0,
+            num_groups,
+            softmax_scale,
+            BLOCK_N,
+            BLOCK_D,
+        )
+        logical = tl.load(positions + row_pages + column) * page_size + block_offset
+        forced = (logical < INITIAL_TOKENS) | (
+            logical >= tl.load(causal_lens + token) - LOCAL_TOKENS
+        )
+        scores = tl.where(forced, float("inf"), scores)
+        tl.store(
+            logits + token.to(tl.int64) * logits_stride + offsets,
+            tl.where(scores == scores, scores, -float("inf")),
+            mask=valid,
+        )
+
+
+# Scoring programs per compute unit, over all rows of a launch.
+_COMPACT_PROGRAMS_PER_CU = 8
+
+
+def compact_page_logits(
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    index_k_cache: torch.Tensor,
+    pages: torch.Tensor,
+    positions: torch.Tensor,
+    lengths: torch.Tensor,
+    causal_lens: torch.Tensor,
+    *,
+    page_size: int,
+    softmax_scale: float,
+    initial_tokens: int,
+    local_tokens: int,
+) -> torch.Tensor:
+    """Score BF16 queries against each row's compact owned pages
+    (``compact_index_pages``), with the score bits of
+    ``triton_dsa_index_candidates``.
+
+    Returns FP32 ``[rows, columns * page_size]`` logits. Only a row's first
+    ``lengths`` entries are written: NaN scores as -inf, the keys of the
+    mandatory windows as +inf.
+    """
+    q, weights = q.contiguous(), weights.float().contiguous()
+    _, page_stride_bytes = _check_packed_fp8_inputs(
+        q, index_k_cache, weights, page_size
+    )
+    rows, width = q.shape[0], pages.shape[1] * page_size
+    logits = torch.empty((rows, width), device=q.device, dtype=torch.float32)
+    block = 64
+    programs = triton.cdiv(
+        _COMPACT_PROGRAMS_PER_CU * current_platform().sm_count, max(rows, 1)
+    )
+    _dsa_compact_logits_fp8_kernel[(rows, min(programs, triton.cdiv(width, block)))](
+        q,
+        index_k_cache.view(torch.float8_e4m3fn),
+        index_k_cache.view(torch.int32),
+        weights,
+        lengths,
+        causal_lens,
+        pages,
+        positions,
+        logits,
+        pages.stride(0),
+        logits.stride(0),
+        INITIAL_TOKENS=initial_tokens,
+        LOCAL_TOKENS=local_tokens,
+        page_size=page_size,
+        page_stride_bytes=page_stride_bytes,
+        num_heads=q.shape[1],
+        head_dim=q.shape[2],
+        UE8M0=index_k_scale_ue8m0(),
+        num_groups=q.shape[2] // 128,
+        softmax_scale=softmax_scale,
+        BLOCK_N=block,
+        BLOCK_D=64,
+        num_warps=4,
+        num_stages=1,
+    )
+    return logits
 
 
 @triton.jit

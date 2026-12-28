@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel.ops.communication.allreduce_fusion import (
@@ -170,6 +172,57 @@ def _iris_ar_rmsnorm_state(
         )
         iris_ops.IRIS_AR_RMSNORM_STATES[key] = state
     return state
+
+
+def prepare_iris_prefill_all_reduce(
+    group: dist.ProcessGroup,
+    hidden_dim: int,
+    max_prefill_rows: int,
+    max_fused_rows: int,
+) -> Callable[[torch.Tensor], torch.Tensor] | None:
+    """Prepare an exact BF16 pull two-shot beside the row-owned norm.
+
+    Args:
+        group: The group that owns the replicated rows.
+        hidden_dim: Number of columns in a BF16 activation row.
+        max_prefill_rows: Maximum rows in a staged prefill reduction.
+        max_fused_rows: Row limit of the existing fused norm.
+
+    Returns:
+        A callable that reduces a BF16 tensor into local storage. Its buffers
+        come from the shared Iris heap. Returns None if the group or row
+        width does not support both kernels.
+    """
+    if not current_platform().is_cdna4:
+        return None
+    from tokenspeed_kernel.ops.communication._iris import MIN_HEAP_BYTES
+    from tokenspeed_kernel.ops.communication._iris.all_reduce import StagedPullTwoShot
+    from tokenspeed_kernel.ops.communication.iris import (
+        IRIS_AR_RMSNORM_STATES,
+        _use_two_stage_plain,
+        create_iris_heap,
+        iris_lamport_residual_rmsnorm_supported,
+        reserve_iris_heap,
+    )
+
+    if not (
+        _use_two_stage_plain(group.size(), hidden_dim, torch.bfloat16)
+        and iris_lamport_residual_rmsnorm_supported(
+            group.size(), hidden_dim, torch.bfloat16
+        )
+    ):
+        return None
+    staged_bytes = StagedPullTwoShot.heap_bytes(
+        max_prefill_rows * hidden_dim, group.size(), torch.bfloat16
+    )
+    key = (id(group), max_fused_rows, hidden_dim, torch.bfloat16)
+    # The minimum heap keeps half of its room for the other users. A draft
+    # model reuses the state of its target, whose heap no longer grows.
+    if key not in IRIS_AR_RMSNORM_STATES and staged_bytes > MIN_HEAP_BYTES // 2:
+        reserve_iris_heap(f"prefill_two_shot{key[:3]}", staged_bytes)
+    create_iris_heap()
+    state = _iris_ar_rmsnorm_state(group, group.rank(), max_fused_rows, hidden_dim)
+    return state.prepare_prefill_all_reduce(max_prefill_rows).reduce_rank_ordered
 
 
 def quantized_allreduce_residual_rmsnorm_heap_bytes(

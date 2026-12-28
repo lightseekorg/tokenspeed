@@ -38,10 +38,14 @@ from time import sleep
 HOST_BUFFER_ALIGNMENT_BYTES = 4096
 logger = logging.getLogger(__name__)
 
+_KV_MEMORY_HINT = "lower host_gb in --kv-offload-config (remember host_gb is per rank)"
 _MPOL_BIND = 2
 _MADV_COLLAPSE = 25
 # MADV_COLLAPSE fails with EAGAIN or ENOMEM while no free huge page can be
-# made; the reclaim it starts can free one for a later attempt.
+# made; the reclaim it starts can free one for a later attempt. It fails with
+# EINVAL when it meets a page that is not present, which a page being migrated
+# is until its migration ends.
+_RETRYABLE_COLLAPSE_ERRORS = (errno.EAGAIN, errno.ENOMEM, errno.EINVAL)
 _COLLAPSE_ATTEMPTS = 10
 _COLLAPSE_RETRY_SECONDS = 1.0
 # x86-64's PMD page, the transparent huge page the launcher's glibc tunable maps.
@@ -228,8 +232,9 @@ def check_host_memory_available(
     required_bytes: int,
     *,
     numa_node: int | None,
+    config_hint: str = _KV_MEMORY_HINT,
 ) -> None:
-    """Reject a Host KV allocation before prefaulting can trigger Linux OOM.
+    """Reject a Host allocation before prefaulting can trigger Linux OOM.
 
     When ``numa_node`` is set, checks that node's local reclaimable memory
     (matching ``MPOL_BIND`` semantics) rather than aggregate cross-NUMA RAM.
@@ -250,8 +255,7 @@ def check_host_memory_available(
                 f"{scope} has {available_bytes / (1 << 30):.2f} GiB available "
                 f"(total {total_bytes / (1 << 30):.2f} GiB), which cannot safely "
                 f"pin {required_bytes / (1 << 30):.2f} GiB while keeping "
-                f"{reserve_bytes / (1 << 30):.2f} GiB headroom; lower host_gb in "
-                "--kv-offload-config (remember host_gb is per rank)"
+                f"{reserve_bytes / (1 << 30):.2f} GiB headroom; {config_hint}"
             )
 
 
@@ -356,9 +360,10 @@ def collapse_to_huge_pages(buffer, *, purpose: str) -> None:
     cache. The launcher already has glibc map such buffers with huge pages;
     the pages faulted while the host had no free huge page stay 4 KiB, and
     ``MADV_COLLAPSE`` (Linux 6.1+) replaces them now. It fails while no free
-    huge page can be made, which the reclaim it starts can change, so it is
-    retried a few times a second apart; a few hundred MiB left in 4 KiB pages
-    still cost their rank a multi-second stall each time compaction moves one.
+    huge page can be made or while one of the pages is being migrated, and
+    both can pass, so it is retried a few times a second apart; a few hundred
+    MiB left in 4 KiB pages still cost their rank a multi-second stall each
+    time compaction moves one.
 
     Args:
         buffer: A pinned CPU tensor from the PyTorch allocator, whose pages
@@ -370,9 +375,11 @@ def collapse_to_huge_pages(buffer, *, purpose: str) -> None:
     registration gets here, and its 4 KiB pages stay movable.
 
     Raises:
-        OSError: ``MADV_COLLAPSE`` failed for a reason other than finding no
-            free huge page (``EAGAIN``, ``ENOMEM``), which is logged instead
-            with the coverage reached.
+        OSError: ``MADV_COLLAPSE`` failed for a reason that a retry cannot
+            change, including an ``EINVAL`` that outlasts the retries in a
+            mapping with no huge page. The other errors in
+            ``_RETRYABLE_COLLAPSE_ERRORS`` that outlast them are logged
+            instead, with the coverage reached.
     """
     import time
 
@@ -400,7 +407,7 @@ def collapse_to_huge_pages(buffer, *, purpose: str) -> None:
             ctypes.c_void_p(begin), ctypes.c_size_t(end - begin), _MADV_COLLAPSE
         )
         error = ctypes.get_errno() if failed else 0
-        if error not in (errno.EAGAIN, errno.ENOMEM) or attempt == _COLLAPSE_ATTEMPTS:
+        if error not in _RETRYABLE_COLLAPSE_ERRORS or attempt == _COLLAPSE_ATTEMPTS:
             break
         time.sleep(_COLLAPSE_RETRY_SECONDS)
     size, huge = _mapping_huge_page_bytes(start)
@@ -408,10 +415,12 @@ def collapse_to_huge_pages(buffer, *, purpose: str) -> None:
         f"{huge / (1 << 30):.1f} of {size / (1 << 30):.1f} GiB in huge pages "
         f"after {attempt} MADV_COLLAPSE calls in {time.monotonic() - began:.1f} s"
     )
-    if error in (errno.EAGAIN, errno.ENOMEM):
+    # The kernel also returns EINVAL for a mapping that cannot take huge pages.
+    # One that already holds some can, so there EINVAL only means pages left over.
+    if error in (errno.EAGAIN, errno.ENOMEM) or (error == errno.EINVAL and huge):
         logger.warning(
-            f"{purpose}: {coverage}; MADV_COLLAPSE found no free huge page for the "
-            f"rest ({os.strerror(error)}), whose migrations will stall this rank"
+            f"{purpose}: {coverage}; MADV_COLLAPSE left the rest in 4 KiB pages "
+            f"({os.strerror(error)}), whose migrations will stall this rank"
         )
     elif error:
         raise OSError(error, f"MADV_COLLAPSE of {purpose} failed: {os.strerror(error)}")
@@ -518,6 +527,7 @@ def allocate_registered_host_buffer(
     chunk_alignment_bytes: int,
     min_chunk_bytes: int | None = None,
     prefault: bool = False,
+    config_hint: str = _KV_MEMORY_HINT,
 ) -> _RegisteredHostBuffer:
     """Allocate the page-aligned mapping retained by a registered Host tensor.
 
@@ -553,7 +563,9 @@ def allocate_registered_host_buffer(
         with lock:
             mapped_bytes = registered_host_bytes(nbytes)
             if prefault:
-                check_host_memory_available(mapped_bytes, numa_node=numa_node)
+                check_host_memory_available(
+                    mapped_bytes, numa_node=numa_node, config_hint=config_hint
+                )
             backing = _RegisteredHostBuffer(mapped_bytes)
             if prefault:
                 try:
@@ -888,8 +900,16 @@ def numa_binding_available() -> bool:
     the memory-policy calls are permitted, which a container's default seccomp
     profile denies without ``CAP_SYS_NICE``."""
     numa = _load_libnuma()
-    if numa is None:
-        return False
+    return numa is not None and _memory_policy_permitted(numa)
+
+
+def memory_policy_denied() -> bool:
+    """Whether libnuma is present but the memory-policy calls are not permitted."""
+    numa = _load_libnuma()
+    return numa is not None and not _memory_policy_permitted(numa)
+
+
+def _memory_policy_permitted(numa: ctypes.CDLL) -> bool:
     mode = ctypes.c_int()
     return numa.get_mempolicy(ctypes.byref(mode), None, 0, None, 0) == 0
 

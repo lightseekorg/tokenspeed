@@ -395,7 +395,7 @@ struct Retracted {
     CacheProgress cache_progress;
     RetractionImage image;
     // The tails (boundaries in tokens) the image's published slots sit at,
-    // from their KV-event descriptors (Scheduler::kvEventTailsOf): the
+    // from their KV-event descriptors (KvEventReconciler::TailsOf): the
     // restore registers them again before its ACK republishes the slots.
     std::vector<std::int32_t> kv_event_tails;
     // The slot-state blob's slot in the runtime's arena. Shared with the

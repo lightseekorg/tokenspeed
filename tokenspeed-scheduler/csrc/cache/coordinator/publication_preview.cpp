@@ -32,7 +32,7 @@ PublicationPreview::PublicationPreview(const CacheStore& store, std::span<const 
     const auto add = [&](const CacheKey& key, const CacheBlockRef& block) {
         if (!block) return;  // A sliding window can already contain holes.
         produced.insert(key);
-        publications_.push_back({key, CacheTier::kDevice, true});
+        produced_device_keys_.push_back(key);
         protected_.emplace_back(CacheTier::kDevice, block->Location());
         // Publication deduplicates onto this canonical copy during commit.
         if (auto canonical = store.LocationOf(store.DevicePool(), key.group_id, key))

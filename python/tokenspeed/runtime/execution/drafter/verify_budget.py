@@ -31,6 +31,21 @@ from dataclasses import dataclass, field
 import numpy as np
 
 
+def _order_gains_protect_first_draft(
+    cum: np.ndarray, valid_mask: np.ndarray
+) -> np.ndarray:
+    """Rank live position-0 first-draft gains ahead of deeper drafts, padded last."""
+    ranks = cum.shape[0]
+    is_first = np.arange(cum.shape[2])[None, None, :] == 0
+    prio = np.where(
+        valid_mask[:, :, None] & is_first,
+        cum + 2.0,
+        np.where(valid_mask[:, :, None], cum, -1.0),
+    )
+    order = np.argsort(-prio.reshape(ranks, -1), axis=1, kind="stable")
+    return np.take_along_axis(cum.reshape(ranks, -1), order, axis=1)
+
+
 @dataclass(frozen=True)
 class VerifyBudgetPolicy:
     enabled: bool
@@ -38,10 +53,15 @@ class VerifyBudgetPolicy:
     verify_width: int
     min_gain: float
     reserve_padding_anchors: bool = field(kw_only=True)
+    # Kept optional solely so unmodified GPU/DSpark callers retain
+    # unconstrained top-M ranking; Ascend factory callers pass it explicitly.
+    protect_first_draft: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         if type(self.enabled) is not bool:
             raise ValueError("enabled must be a boolean")
+        if type(self.protect_first_draft) is not bool:
+            raise ValueError("protect_first_draft must be a boolean")
         if type(self.min_batch_size) is not int or self.min_batch_size < 1:
             raise ValueError("min_batch_size must be a positive integer")
         if type(self.verify_width) is not int or self.verify_width < 2:
@@ -163,11 +183,155 @@ class VerifyBudgetPolicy:
                 values[i, : len(scores)] = scores
         exp = np.exp(-np.abs(values))
         probabilities = np.where(values >= 0, 1 / (1 + exp), exp / (1 + exp))
-        gains = np.sort(
-            np.cumprod(probabilities, axis=2).reshape(len(rank_scores), -1), axis=1
-        )[:, ::-1]
+        cum = np.cumprod(probabilities, axis=2)
+        if self.protect_first_draft:
+            gains = _order_gains_protect_first_draft(cum, np.isfinite(values[:, :, 0]))
+        else:
+            gains = np.sort(cum.reshape(len(rank_scores), -1), axis=1)[:, ::-1]
         prefix = np.concatenate(
             (np.zeros((len(rank_scores), 1)), np.cumsum(gains, axis=1)), axis=1
+        )
+        # Sum in rank order, preserving the scalar policy's association.
+        indices = np.minimum(budgets, gains.shape[1])
+        for row, rank_indices in zip(prefix, indices, strict=True):
+            rewards += row[rank_indices]
+        native_rate = rewards[-1] / native_step_ms
+        best_q = full
+        best_rate = native_rate * (1 + self.min_gain)
+        for q, reward in zip(capacities, rewards[:-1], strict=True):
+            rate = reward / (adaptive_step_ms[q] + policy_ms)
+            if rate > best_rate:
+                best_q, best_rate = q, rate
+        return best_q
+
+    def select_array(
+        self,
+        scores: np.ndarray,
+        sizes: np.ndarray,
+        *,
+        graph_batch_size: int,
+        native_step_ms: float,
+        adaptive_step_ms: Mapping[int, float],
+        policy_ms: float,
+    ) -> int:
+        """Consume validated FP32 wire scores directly with zero-reward padding."""
+        bs = int(sizes.max())
+        full = graph_batch_size * self.verify_width
+        if not self.enabled or bs < self.min_batch_size:
+            return full
+        if bs > graph_batch_size:
+            raise ValueError("graph batch must cover every rank")
+        # Match the generic FP64 reward arithmetic after FP32 wire quantization.
+        values = scores[:, :bs].astype(np.float64)
+        values[np.arange(bs)[None, :] >= sizes[:, None]] = -np.inf
+        return self._select_array(
+            values,
+            sizes,
+            graph_batch_size,
+            native_step_ms,
+            adaptive_step_ms,
+            policy_ms,
+        )
+
+    def select_partial(
+        self,
+        scores,
+        sizes,
+        *,
+        graph_batch_size,
+        native_step_ms,
+        adaptive_step_ms,
+        policy_ms,
+        force_full_width,
+    ):
+        if not self.enabled or int(sizes.max()) < self.min_batch_size:
+            return graph_batch_size * self.verify_width
+        full = graph_batch_size * self.verify_width
+        force = np.asarray(force_full_width)
+        if force.shape != scores.shape[:2] or force.dtype != np.bool_:
+            return full
+        if not np.any(force):
+            return self.select_array(
+                scores,
+                sizes,
+                graph_batch_size=graph_batch_size,
+                native_step_ms=native_step_ms,
+                adaptive_step_ms=adaptive_step_ms,
+                policy_ms=policy_ms,
+            )
+        live = np.arange(scores.shape[1])[None, :] < sizes[:, None]
+        if (
+            force.shape != live.shape
+            or force.dtype != np.bool_
+            or np.any(force & ~live)
+            or not np.isfinite(scores).all()
+            or np.any(scores[force] != 0)
+            or not math.isfinite(native_step_ms)
+            or native_step_ms <= 0
+            or not math.isfinite(policy_ms)
+            or policy_ms < 0
+            or np.any(sizes > graph_batch_size)
+        ):
+            return full
+        unknown = force.sum(1)
+        anchors = (
+            np.full(len(sizes), graph_batch_size)
+            if self.reserve_padding_anchors
+            else sizes
+        )
+        minimum = anchors + unknown * (self.verify_width - 1)
+        known = live & ~force
+        values = scores.astype(np.float64)
+        exp = np.exp(-np.abs(values))
+        probabilities = np.where(values >= 0, 1 / (1 + exp), exp / (1 + exp))
+        gains = np.cumprod(probabilities, axis=2)
+        gains[~known] = 0.0
+        if self.protect_first_draft:
+            ordered = _order_gains_protect_first_draft(gains, known)
+        else:
+            ordered = np.sort(gains.reshape(len(sizes), -1), axis=1)[:, ::-1]
+        prefix = np.concatenate(
+            (np.zeros((len(sizes), 1)), np.cumsum(ordered, axis=1)), axis=1
+        )
+        # Every unknown row has identical full width in both graphs. Use only
+        # its guaranteed anchor reward=1, a conservative bound on the ratio.
+        base = int(sizes.sum())
+        native_reward = base + sum(row[-1] for row in prefix)
+        best_q = full
+        best_rate = native_reward / native_step_ms * (1 + self.min_gain)
+        for q in sorted(adaptive_step_ms, reverse=True):
+            if q == full or np.any(minimum > q):
+                continue
+            cost = adaptive_step_ms[q]
+            if not (graph_batch_size <= q < full and math.isfinite(cost) and cost > 0):
+                continue
+            budgets = np.minimum(q - minimum, ordered.shape[1]).astype(np.int64)
+            reward = base + sum(prefix[r, int(b)] for r, b in enumerate(budgets))
+            rate = reward / (cost + policy_ms)
+            if rate > best_rate:
+                best_q, best_rate = q, rate
+        return best_q
+
+    def _select_array(
+        self, values, sizes, padded, native_step_ms, adaptive_step_ms, policy_ms
+    ):
+        full = padded * self.verify_width
+        capacities = sorted((q for q in adaptive_step_ms if q != full), reverse=True)
+        if not capacities:
+            return full
+        queries = np.asarray([*capacities, full])
+        anchors = np.full(len(sizes), padded) if self.reserve_padding_anchors else sizes
+        budgets = queries[None, :] - anchors[:, None]
+        rewards = np.full(len(queries), sizes.sum(), dtype=np.float64)
+        exp = np.exp(-np.abs(values))
+        probabilities = np.where(values >= 0, 1 / (1 + exp), exp / (1 + exp))
+        cum = np.cumprod(probabilities, axis=2)
+        if self.protect_first_draft:
+            gains = _order_gains_protect_first_draft(cum, np.isfinite(values[:, :, 0]))
+        else:
+            gains = np.sort(cum.reshape(len(values), -1), axis=1)[:, ::-1]
+        prefix = np.concatenate(
+            (np.zeros((len(values), 1)), np.cumsum(gains, axis=1)), axis=1
         )
         # Sum in rank order, preserving the scalar policy's association.
         indices = np.minimum(budgets, gains.shape[1])

@@ -450,6 +450,7 @@ def combine_attention_records(
     partial_dtype: torch.dtype,
     output_dtype: torch.dtype,
     sink: torch.Tensor | None,
+    local_partial: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Send packed partial records to their head owners and combine them there.
 
@@ -465,11 +466,15 @@ def combine_attention_records(
         partial_dtype: The dtype the records pack (FP16, BF16 or FP32).
         output_dtype: Desired output dtype; weighting and summation use FP32.
         sink: Required keyword: TP-local sink logits, or explicitly None.
+        local_partial: Output ``[tokens, local_heads, head_dim]`` in
+            ``partial_dtype`` and FP32 LSE of this rank's heads over keys no
+            shard holds. It joins the combine as one more source, unexchanged,
+            so its keys count once.
 
     Returns:
         Contiguous ``[tokens, local_heads, head_dim]`` of this rank's heads.
     """
-    if sink is None:
+    if sink is None and local_partial is None:
         combined = try_combine_records(
             records,
             group,
@@ -479,8 +484,17 @@ def combine_attention_records(
         )
         if combined is not None:
             return combined
-    received = torch.empty_like(records)
-    all_to_all_single(received.flatten(), records.flatten(), group)
+    degree = len(group)
+    sources = degree + (local_partial is not None)
+    received = records.new_empty((sources, *records.shape[1:]))
+    all_to_all_single(received[:degree].flatten(), records.flatten(), group)
+    if local_partial is not None:
+        output, lse = local_partial
+        if output.dtype != partial_dtype:
+            raise TypeError(
+                f"the local partial is {output.dtype}, the records {partial_dtype}"
+            )
+        dispatch_dcp_attention_partials(output, lse, degree=1, out=received[degree:])
     return combine_dcp_attention_partials(
         received,
         head_dim=head_dim,
@@ -516,6 +530,7 @@ def combine_attention_partials(
     sink: torch.Tensor | None,
     keep_all_heads: bool,
     lend_records: bool = False,
+    local_partial: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Combine partials across context shards, returning the requested heads.
 
@@ -542,6 +557,8 @@ def combine_attention_partials(
             pulls it in place exchanges and combines them in one step
             (``try_combine_records``). Only for callers whose inputs do not
             live in that storage and who start no other exchange in between.
+        local_partial: As for :func:`combine_attention_records`; the
+            head-sharded record exchange only.
 
     Returns:
         Original-dtype output [tokens, heads, head_dim] -- the TP-local heads,
@@ -562,6 +579,7 @@ def combine_attention_partials(
     if (
         not keep_all_heads
         and sink is None
+        and local_partial is None
         and isinstance(tail, DcpValueTail)
         and tail.serves_merge(local_output, local_lse)
     ):
@@ -586,7 +604,10 @@ def combine_attention_partials(
             partial_dtype=local_output.dtype,
             output_dtype=local_output.dtype,
             sink=sink,
+            local_partial=local_partial,
         )
+    if local_partial is not None:
+        raise ValueError("a local partial joins the head-sharded record exchange only")
     # Gather FP32 bits as 16-bit rows so the shared backend can use its
     # low-latency inner gather. This is a view, never a BF16 conversion:
     # infinities and NaN payloads retain their bits. Other backends fall back.

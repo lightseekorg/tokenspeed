@@ -294,7 +294,13 @@ class LLExchange:
     """One call: push this rank's units, then receive every rank's."""
 
     def __init__(
-        self, ranks: int, gather: bool, multicast: bool, floats: bool, enable_pdl: bool
+        self,
+        ranks: int,
+        gather: bool,
+        multicast: bool,
+        floats: bool,
+        enable_pdl: bool,
+        with_query: bool,
     ):
         self.ranks = ranks
         self.gather = gather
@@ -303,9 +309,14 @@ class LLExchange:
         # Float words travel as themselves (see SENTINEL), else as LL elements.
         self.floats = floats
         self.slot = UNIT if floats else 2 * UNIT
+        self.with_query = with_query
 
     @cute.jit
-    def __call__(self, src: Int64, out: Int64, peers: cute.Tensor, ctrl: Int64, units: Int32, cap: Int32, rank: Int32, grid: Int32, multicast: Int64, timeout: Int64, query, stream: cuda.CUstream):  # fmt: skip
+    def __call__(self, src: Int64, out: Int64, peers: cute.Tensor, ctrl: Int64, units: Int32, cap: Int32, rank: Int32, grid: Int32, multicast: Int64, timeout: Int64, query_in: Int64, query_out: Int64, score_units: Int32, row_units: Int32, stream: cuda.CUstream):  # fmt: skip
+        # Scalar launch arguments keep the TVM-FFI call free of Python marshalling.
+        query = None
+        if cutlass.const_expr(self.with_query):
+            query = (query_in, query_out, score_units, row_units)
         self.kernel(
             src, out, peers, ctrl, units, cap, rank, grid, multicast, timeout, query
         ).launch(  # fmt: skip
@@ -405,10 +416,13 @@ def _compiled(
     with torch.cuda.device(device_index):
         peers = make_fake_compact_tensor(cutlass.Int64, (ranks,), assumed_align=8)
         args = (Int64(0), Int64(0), peers, Int64(0), Int32(1), Int32(1), Int32(0))
-        query = (Int64(0), Int64(0), Int32(1), Int32(1)) if with_query else None
-        args += (Int32(1), Int64(0), Int64(1), query, make_fake_stream())
+        args += (Int32(1), Int64(0), Int64(1), Int64(0), Int64(0), Int32(1), Int32(1))
+        stream = make_fake_stream(use_tvm_ffi_env_stream=False)
         return cute.compile(
-            LLExchange(ranks, gather, multicast, floats, enable_pdl), *args
+            LLExchange(ranks, gather, multicast, floats, enable_pdl, with_query),
+            *args,
+            stream,
+            options="--enable-tvm-ffi",
         )
 
 
@@ -447,7 +461,6 @@ class LLExchangeState:
             # Each workspace's call count, then the CTA ticket in the low half
             # of word 1.
             self.ctrl = torch.zeros(2, dtype=torch.int64, device=device)
-            self.peers_view = from_dlpack(self.peers, assumed_align=8)
             self.sms = torch.cuda.get_device_properties(device).multi_processor_count
             for gather in (True, False):
                 _compiled(
@@ -463,7 +476,6 @@ class LLExchangeState:
             self.float_workspace: torch.Tensor | None = None
             self.float_handle = None
             self.float_peers: torch.Tensor | None = None
-            self.float_peers_view = None
             self.float_multicast_ptr = 0
             self.float_ctrl: torch.Tensor | None = None
             # The owned-score region trails the float workspace: one mapping.
@@ -474,7 +486,6 @@ class LLExchangeState:
                         group, self.float_cap_units * UNIT, 0xFF, device, score_tail
                     )
                 )
-                self.float_peers_view = from_dlpack(self.float_peers, assumed_align=8)
                 self.float_multicast_ptr = (
                     int(self.float_handle.multicast_ptr or 0) if multicast else 0
                 )
@@ -561,14 +572,14 @@ class LLExchangeState:
         ``floats`` (gathers only) sends float words as themselves.
         """
         payload = src.numel() * src.element_size() // (1 if gather else self.ranks)
-        query_args = None
+        query_args = (0, 0, 1, 1)
         if query is not None:
             query_in, query_out = query
             query_args = (
-                Int64(query_in.data_ptr()),
-                Int64(query_out.data_ptr()),
-                Int32(payload // UNIT),
-                Int32(query_in.shape[1] // UNIT),
+                query_in.data_ptr(),
+                query_out.data_ptr(),
+                payload // UNIT,
+                query_in.shape[1] // UNIT,
             )
             payload += query_in.nbytes
         units = payload // UNIT
@@ -576,7 +587,7 @@ class LLExchangeState:
         # use; smaller calls leave SMs to the kernels they overlap.
         cap = self.sms if floats and payload >= WIDE_FLOAT_BYTES else MAX_CTAS
         grid = max(1, min(cap, -(-self.ranks * units // THREADS)))
-        stream = cuda.CUstream(torch.cuda.current_stream(self.device).cuda_stream)
+        stream = torch.cuda.current_stream(self.device).cuda_stream
         multicast_ptr = self.float_multicast_ptr if floats else self.multicast_ptr
         multicast = gather and multicast_ptr != 0
         _compiled(
@@ -588,17 +599,17 @@ class LLExchangeState:
             with_query=query is not None,
             enable_pdl=pdl_enabled(),
         )(
-            Int64(src.data_ptr()),
-            Int64(out.data_ptr()),
-            self.float_peers_view if floats else self.peers_view,
-            Int64((self.float_ctrl if floats else self.ctrl).data_ptr()),
-            Int32(units),
-            Int32(self.float_cap_units if floats else self.cap_units),
-            Int32(self.rank),
-            Int32(grid),
-            Int64(multicast_ptr),
-            Int64(self.timeout_ns),
-            query_args,
+            src.data_ptr(),
+            out.data_ptr(),
+            self.float_peers if floats else self.peers,
+            (self.float_ctrl if floats else self.ctrl).data_ptr(),
+            units,
+            self.float_cap_units if floats else self.cap_units,
+            self.rank,
+            grid,
+            multicast_ptr,
+            self.timeout_ns,
+            *query_args,
             stream,
         )
 

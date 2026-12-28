@@ -48,17 +48,20 @@ def fi_history_extra_bytes(
     k: int,
     v: int,
     width: int,
+    *,
+    paged: bool,
 ) -> int:
     """Byte difference from the FP32 retained arena, including the shared output."""
     records = layers * slots * capacity * (h * k + hv * (v + 1)) * 4
-    private = layers * slots * (2 * hv * v * k + 32 * (2 * h * k + 2 * hv * v + 4 * hv))
+    matrix = 0 if paged else 2 * hv * v * k
+    private = layers * slots * (matrix + 32 * (2 * h * k + 2 * hv * v + 4 * hv))
     return private - records + 4 * (slots + batch) + 2 * batch * width * hv * v
 
 
 class GdnFlashInferHistory(_GdnHistoryWorkspace):
     """Each execution slot imports its public page once and publishes on handoff."""
 
-    def __init__(self, states, group_indices, group_count, **geometry):
+    def __init__(self, states, group_indices, group_count, *, paged: bool, **geometry):
         h_v, v, k = states[0][1].shape[1:]
         h = (states[0][0].size(1) - h_v * v) // (2 * k)
         validate_fp16_history(
@@ -74,7 +77,14 @@ class GdnFlashInferHistory(_GdnHistoryWorkspace):
         l, s = self.ring.shape[:2]
         batch = self.decode_slots.numel()
         alloc = self.ring.new_empty
-        self.state = alloc((l, s, h_v, v, k), dtype=torch.float16)
+        # Only a request's exclusive, unpublished SSM field may contain
+        # FP16 bits. The graph-stable page table is owned by the backend.
+        self.paged = paged
+        self.layer_groups = tuple(group_indices)
+        self.page_views = (
+            tuple(state.view(torch.float16) for _, state in states) if paged else ()
+        )
+        self.state = None if paged else alloc((l, s, h_v, v, k), dtype=torch.float16)
         self.keys = alloc((l, s, h, 32, k), dtype=torch.bfloat16)
         self.updates = alloc((l, s, h_v, 32, v), dtype=torch.float16)
         self.gates = alloc((l, s, h_v, 32), dtype=torch.float32)
@@ -83,6 +93,18 @@ class GdnFlashInferHistory(_GdnHistoryWorkspace):
         )
         self.bases = self.slot_state.new_zeros(s)
         self.fi_slots = self.rows.new_full((batch,), -1)
+        # A single word can only name one group's destination. Reserve the
+        # sign for padding and enough high bits for the largest live slot.
+        # Wider shapes and multiple groups keep independent page indices.
+        page_bits = 31 - (s - 2).bit_length()
+        self.packed_page_bits: int | None = None
+        if (
+            paged
+            and group_count == 1
+            and page_bits > 0
+            and all(x.size(0) <= 1 << page_bits for x in self.page_views)
+        ):
+            self.packed_page_bits = page_bits
         self.flush_min = self.history_capacity - self.verify_width + 1
 
     @property
@@ -98,19 +120,27 @@ class GdnFlashInferHistory(_GdnHistoryWorkspace):
                 self.bases,
                 self.fi_slots,
             )
+            if x is not None
         )
 
-    def descriptor(self, layer, batch):
+    def descriptor(self, layer, batch, write_pages):
+        packed = self.packed_page_bits is not None
         return GdnFlashInferReplay(
-            self.state[layer],
+            self.page_views[layer] if self.paged else self.state[layer],
             self.keys[layer],
             self.updates[layer],
             self.gates[layer],
-            self.fi_slots[:batch],
+            (self.rows if packed else self.fi_slots)[:batch],
             self.lengths[0, :batch],
             self.lengths[1, :batch],
             self.output[:batch],
             self.flush_min,
+            state_pages=(
+                write_pages[self.layer_groups[layer], :batch]
+                if self.paged and not packed
+                else None
+            ),
+            packed_page_bits=self.packed_page_bits,
         )
 
     def prepare(self, slots, request_slots, read_pages, write_pages, *, actual_bs):
@@ -121,8 +151,20 @@ class GdnFlashInferHistory(_GdnHistoryWorkspace):
         # FI skips negative rows. Clear them once before any layer consumes the
         # output, including when a smaller live cohort reuses a captured graph.
         self.output[actual_bs:batch].zero_()
-        # The graph-stable copy keeps the pointer alignment of a mixed-forward
-        # slice out of the kernel's specialization.
+        if self.paged:
+            # The captured forward sees the padded batch size.
+            self.decode_slots[actual_bs:batch].zero_()
+        else:
+            self._prepare_bases(read_pages, write_pages, actual_bs)
+
+    def begin_verify(self, read_pages, write_pages):
+        # Metadata can be refreshed more than once without a forward. In-place
+        # BF16 -> FP16 conversion must happen exactly once, at first use.
+        if self.paged:
+            self._prepare_bases(read_pages, write_pages, write_pages.size(1))
+
+    def _prepare_bases(self, read_pages, write_pages, actual_bs):
+        batch = write_pages.size(1)
         prepare_fp16_history(
             self.decode_slots[:batch],
             self.slot_state,
@@ -139,17 +181,29 @@ class GdnFlashInferHistory(_GdnHistoryWorkspace):
             self.group_indices,
             self.state,
             actual_bs,
+            paged_shape=self.geometry[1:] if self.paged else None,
+            # FI does not need the Triton replay row map. Keep fi_slots
+            # unchanged for the acceptance and publication kernels.
+            packed_rows=(
+                (self.rows, self.packed_page_bits)
+                if self.packed_page_bits is not None
+                else None
+            ),
         )
 
     def skip_round(self, batch):
         # FI selects rows by these slots rather than by the padded state pages,
         # so slots left by an earlier round would be verified and flushed again.
+        if self.paged:
+            self.decode_slots[:batch].zero_()
         self.fi_slots[:batch].fill_(-1)
         self.output[:batch].zero_()
 
-    def _publish(self, layers, slots, pages, heads, *, gathered=None):
+    def _publish(
+        self, layers, slots, pages, heads, *, source_pages=None, gathered=None
+    ):
         publish_fp16_history(
-            self.state[layers],
+            None if self.paged else self.state[layers],
             self.keys[layers],
             self.updates[layers],
             self.gates[layers],
@@ -157,6 +211,7 @@ class GdnFlashInferHistory(_GdnHistoryWorkspace):
             bases=self.bases,
             slots=slots,
             pages=pages,
+            source_pages=source_pages if self.paged else None,
             state_addresses=self.state_addresses[layers],
             state_row_strides=self.state_strides[layers],
             group_indices=self.group_indices[layers],
@@ -203,18 +258,23 @@ class GdnFlashInferHistory(_GdnHistoryWorkspace):
     def materialize(self, read_pages, write_pages, slots):
         heads = self.slot_state[:, 1].index_select(0, slots)
         select_history_rows(heads > 0, self.selected)
-        self._publish(slice(None), slots, write_pages, heads)
+        self._publish(slice(None), slots, write_pages, heads, source_pages=read_pages)
         self.slot_state.index_fill_(0, slots, 0)
 
-    def prepare_prefill(self, layer, initial, has_history, conv, live_pages, slots):
+    def prepare_prefill(
+        self, layer, initial, has_history, conv, live_pages, slots, *, source_pages
+    ):
         heads = self.slot_state[:, 1].index_select(0, slots)
         active = (heads > 0) & (live_pages > 0)
+        if self.paged:
+            active &= source_pages > 0
         select_history_rows(active, self.selected)
         self._publish(
             slice(layer, layer + 1),
             slots,
             live_pages.expand(self.group_count, -1),
             heads,
+            source_pages=source_pages.expand(self.group_count, -1),
             gathered=initial,
         )
         has_history.logical_or_(active)

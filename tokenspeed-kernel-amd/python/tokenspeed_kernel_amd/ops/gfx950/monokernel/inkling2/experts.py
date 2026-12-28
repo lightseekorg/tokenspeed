@@ -324,7 +324,14 @@ def _operands(
         _region_values(mb, x), starts, ok, MAX_ROWS, BK
     )
     w_at, s_at = block_scaled.ring_weights(
-        bank.w, bank.ws, expert.to(gl.int64) * N + column * BN, K, COLUMNS, BK, NVFP4
+        bank.w,
+        bank.ws,
+        expert.to(gl.int64) * N + column * BN,
+        K,
+        COLUMNS,
+        BK,
+        NVFP4,
+        TILED=False,
     )
     return w_at, s_at, x_at, x_mask, expert, pair0, ok, amax
 
@@ -338,7 +345,9 @@ def _issue(ring, slot, block, ops, K: gl.constexpr, NVFP4: gl.constexpr):
     slot keeps stale bytes, which :func:`_tail_block` replaces with +0.0
     after its LDS reads."""
     if K % BK == 0:
-        block_scaled.ring_issue_weights(ring, slot, block, ops[0], ops[1], BK, NVFP4)
+        block_scaled.ring_issue_weights(
+            ring, slot, block, ops[0], ops[1], BK, NVFP4, TILED=False
+        )
         block_scaled.ring_issue_activations(
             ring, slot, block, ops[2], ops[3], BK, ".cv"
         )

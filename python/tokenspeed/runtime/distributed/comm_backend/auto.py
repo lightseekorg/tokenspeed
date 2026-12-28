@@ -286,14 +286,18 @@ class AutoBackend(CommBackend):
     def _iris_reaches(self, group: Group) -> bool:
         """Whether Iris may run over ``group``.
 
-        A world the heap cannot map keeps every group on NCCL. Groups spanning
-        nodes also need gfx1250 and a world known to be mapped; before that is
-        decided, only node-local groups qualify.
+        An AMD GPU without Iris kernels and a world the heap cannot map keep
+        every group on NCCL. Groups spanning nodes also need gfx1250 and a world
+        known to be mapped; before that is decided, only node-local groups
+        qualify.
         """
+        platform = current_platform()
+        if platform.is_amd and not iris_kernels_supported(platform):
+            return False
         maps_world = self._iris_maps_world()
         if not self._group_spans_nodes(group):
             return maps_world is not False
-        return current_platform().is_cdna5 and maps_world is True
+        return platform.is_cdna5 and maps_world is True
 
     @staticmethod
     def _multicast_reachable(group: Group) -> bool:

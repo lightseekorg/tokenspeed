@@ -250,10 +250,22 @@ def _dspark_markov_stage1_kernel(
     )
     probs_row_ptr = probs_ptr + row * (zero64 + probs_row_stride)
 
-    base = tl.load(base_row_ptr + offs, mask=mask, other=float("-inf")).to(tl.float32)
-    bias = tl.load(probs_row_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    # Stream read-once base logits with evict_first and keep workspace.probs
+    # hot in L2 (evict_last) for the immediately following stage2_norm pass.
+    base = tl.load(
+        base_row_ptr + offs,
+        mask=mask,
+        other=float("-inf"),
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    bias = tl.load(
+        probs_row_ptr + offs,
+        mask=mask,
+        other=0.0,
+        eviction_policy="evict_last",
+    ).to(tl.float32)
     logits = base + bias
-    tl.store(probs_row_ptr + offs, logits, mask=mask)
+    tl.store(probs_row_ptr + offs, logits, mask=mask, eviction_policy="evict_last")
 
     valid_logits = tl.where(mask, logits, float("-inf"))
     blk_max = tl.max(valid_logits, axis=0)
@@ -271,6 +283,48 @@ def _dspark_markov_stage1_kernel(
     tl.store(partial_max_ptr + out_off, blk_max)
     tl.store(partial_sum_ptr + out_off, blk_sum)
     tl.store(partial_idx_ptr + out_off, blk_idx)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "rows",
+        "step",
+        "partial_stride",
+    ],
+)
+def _dspark_markov_stage1_vector_kernel(
+    base_ptr,
+    probs_ptr,
+    temps_ptr,
+    partial_max_ptr,
+    partial_sum_ptr,
+    partial_idx_ptr,
+    rows,
+    step,
+    vocab_size,
+    base_row_stride,
+    base_step_stride,
+    probs_row_stride,
+    partial_stride,
+    BLOCK_V: tl.constexpr,
+):
+    """Specialize on storage and tail-mask alignment for direct recording."""
+    _dspark_markov_stage1_kernel(
+        base_ptr,
+        probs_ptr,
+        temps_ptr,
+        partial_max_ptr,
+        partial_sum_ptr,
+        partial_idx_ptr,
+        rows,
+        step,
+        vocab_size,
+        base_row_stride,
+        base_step_stride,
+        probs_row_stride,
+        partial_stride,
+        BLOCK_V,
+    )
 
 
 @triton.jit(
@@ -374,12 +428,14 @@ def _dspark_markov_stage1_triton_dot_kernel(
                 row_base_ptr + col_offs[None, :],
                 mask=row_mask[:, None] & col_mask[None, :],
                 other=float("-inf"),
+                eviction_policy="evict_first",
             ).to(tl.float32)
             logits = base + acc
             tl.store(
                 probs_base + col_offs[None, :],
                 logits,
                 mask=row_mask[:, None] & col_mask[None, :],
+                eviction_policy="evict_last",
             )
 
             sub_logits = tl.where(col_mask[None, :], logits, float("-inf"))
@@ -494,7 +550,9 @@ def _dspark_markov_stage2_norm_kernel(
             0.0,
         )
         total_sum = tl.sum(p_sum * exp_diff, axis=0)
-        logits = tl.load(src, mask=n_mask, other=float("-inf")).to(tl.float32)
+        logits = tl.load(
+            src, mask=n_mask, other=float("-inf"), eviction_policy="evict_first"
+        ).to(tl.float32)
         valid = (
             n_mask
             & (logits != float("-inf"))
@@ -529,9 +587,9 @@ def _dspark_markov_stage2_norm_kernel(
                 row * (zero64 + partial_stride) + block_id,
             )
         else:
-            tl.store(src, p_out, mask=n_mask)
+            tl.store(src, p_out, mask=n_mask, eviction_policy="evict_last")
     else:
-        tl.store(src, p_out, mask=n_mask)
+        tl.store(src, p_out, mask=n_mask, eviction_policy="evict_last")
 
 
 @triton.jit(
@@ -582,8 +640,10 @@ def _dspark_scatter_and_mass_kernel(
         + (zero64 + step) * (zero64 + draft_probs_step_stride)
         + offs
     )
-    p = tl.load(src, mask=n_mask, other=0.0).to(tl.float32)
-    tl.store(dst, p, mask=n_mask)
+    p = tl.load(src, mask=n_mask, other=0.0, eviction_policy="evict_last").to(
+        tl.float32
+    )
+    tl.store(dst, p, mask=n_mask, eviction_policy="evict_first")
     _store_block_mass(
         p,
         offs,
@@ -888,7 +948,14 @@ def triton_dspark_markov_softmax(
             out_dtype=torch.float32,
             out=workspace.probs[:rows],
         )
-        _dspark_markov_stage1_kernel[(num_blocks, rows)](
+        # Vectorization can change the FP32 block-sum reduction order.
+        # Preserve the original layout for bitwise and non-fused callers.
+        stage1 = (
+            _dspark_markov_stage1_vector_kernel
+            if workspace.draw_stats is not None
+            else _dspark_markov_stage1_kernel
+        )
+        stage1[(num_blocks, rows)](
             base_logits,
             workspace.probs,
             workspace.temperatures,

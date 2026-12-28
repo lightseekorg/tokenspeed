@@ -51,6 +51,11 @@ repos:
         files: ^tokenspeed-engine/.*\.rs$
         # rustfmt also formats the modules a file declares.
         require_serial: true
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.0
+    hooks:
+      - id: ruff
+        args: [--fix]
   - repo: https://github.com/PyCQA/isort
     rev: 8.0.1
     hooks:
@@ -110,3 +115,9 @@ repos:
         entry: python3 tokenspeed-scheduler/tests/check_cpp_architecture.py
         pass_filenames: false
         files: ^tokenspeed-scheduler/(csrc/.*\.(h|hpp|cc|cpp)|tests/(check_cpp_architecture\.py|cpp_architecture_baseline\.json))$
+      - id: repository-invariants
+        name: repository invariants
+        language: system
+        entry: python3 .github/scripts/check_repository_invariants.py
+        pass_filenames: false
+        always_run: true

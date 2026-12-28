@@ -154,7 +154,9 @@ class AttnResJunction:
     kernel's, so both keep their bits. Each of two parities holds receive slots
     ``[8, ceil(max_rows / 8), H]`` and reduced rows ``[max_rows, H]``; a junction
     and the next one on its parity must be separated by another collective of
-    the group. Built collectively before graph capture; calls are sequential.
+    the group. :meth:`mix_owned` keeps each rank's residual rows instead, and
+    :meth:`gather_owned` collects such rows on two parities of their own. Built
+    collectively before graph capture; calls are sequential.
 
     Args:
         group: The 8-rank process group; every rank constructs with equal arguments.
@@ -179,10 +181,23 @@ class AttnResJunction:
         # From the plain BT all-reduce's threshold on, so the sums keep its bits.
         self.min_rows = -(-PLAIN_ALL_REDUCE_MIN_BYTES // (2 * hidden_size))
         recv_rows = -(-max_rows // self.RANKS)
+        width = hidden_size // self.RANKS
         bf16 = dict(dtype=torch.bfloat16, device=device)
-        self.recv = symm_mem.empty((2, self.RANKS, recv_rows, hidden_size), **bf16)
-        self.gather = symm_mem.empty((2, max_rows, hidden_size), **bf16)
-        recv_handle = symm_mem.rendezvous(self.recv, group)
+        # One allocation holds the receive slots and mix_owned's Lamport rows of this rank's residual column block.
+        recv_numel = 2 * self.RANKS * recv_rows * hidden_size
+        mailboxes = symm_mem.empty((recv_numel + max_rows * width,), **bf16)
+        self.recv = mailboxes[:recv_numel].view(2, self.RANKS, recv_rows, hidden_size)
+        self.column_rows = mailboxes[recv_numel:].view(max_rows, width)
+        # Parities 0 and 1 hold the junctions' rows, 2 and 3 gather_owned's.
+        self.gather = symm_mem.empty((4, max_rows, hidden_size), **bf16)
+        # mix_owned's Lamport rows of the owned sums, and where the column block lands.
+        self.reduced = torch.empty((2, recv_rows, hidden_size), **bf16)
+        self.columns = torch.empty((max_rows, width), **bf16)
+        # mix_owned's output rows, which every call overwrites: callers stream-order each output's readers before the next call.
+        self.mixed = torch.empty((max_rows, hidden_size), **bf16)
+        # A share of residual rows for mix_owned's callers to keep.
+        self.residual = torch.empty((recv_rows, hidden_size), **bf16)
+        recv_handle = symm_mem.rendezvous(mailboxes, group)
         gather_handle = symm_mem.rendezvous(self.gather, group)
         if not gather_handle.multicast_ptr:
             raise RuntimeError("the AttnRes junction needs NVLink multicast memory")
@@ -195,11 +210,19 @@ class AttnResJunction:
             dtype=torch.int64,
             device=device,
         )
+        self.column_peers = torch.tensor(
+            [
+                int(b) + recv_numel * mailboxes.element_size()
+                for b in recv_handle.buffer_ptrs
+            ],
+            dtype=torch.int64,
+            device=device,
+        )
         gather_bytes = self.gather[0].numel() * self.gather.element_size()
         self.gather_multicast = [
-            int(gather_handle.multicast_ptr) + p * gather_bytes for p in range(2)
+            int(gather_handle.multicast_ptr) + p * gather_bytes for p in range(4)
         ]
-        for buffer in (self.recv, self.gather):
+        for buffer in (mailboxes, self.gather, self.reduced):
             buffer.view(torch.int32).fill_(-0x7FFF8000)  # -0.0 in both halves
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
@@ -273,6 +296,89 @@ class AttnResJunction:
             output,
             int(num_blocks),
             float(rms_eps),
+            pdl_enabled(),
+        )
+        return output
+
+    @classmethod
+    def owned_rows(cls, rows: int, rank: int) -> tuple[int, int]:
+        """The first row and the count of the consecutive rows ``rank`` owns in :meth:`mix_owned`."""
+        share = -(-rows // cls.RANKS)
+        first = min(rank * share, rows)
+        return first, min(share, rows - first)
+
+    def mix_owned(
+        self,
+        partial: torch.Tensor,
+        parity: int,
+        layer_residual: torch.Tensor,
+        has_delta: bool,
+        block_residual: torch.Tensor,
+        num_blocks: int,
+        res_weight: torch.Tensor,
+        rms_weight: torch.Tensor,
+        out_norm_weight: torch.Tensor,
+        rms_eps: float,
+        scatter_columns: bool,
+    ) -> torch.Tensor:
+        """:meth:`__call__` with row owners: each rank mixes only its :meth:`owned_rows`.
+
+        The sums and the mix keep :meth:`__call__`'s bits; ``layer_residual``
+        holds and updates this rank's rows only, and ``block_residual`` is
+        read at those rows. ``scatter_columns`` also leaves every rank its
+        column block of the residual in ``columns``, for it to inject.
+
+        Returns:
+            BF16 ``[T, H]`` normed mix of every row, as :meth:`__call__`
+            returns, but with ``-0.0`` as ``+0.0``: a view of ``mixed`` that
+            the next call overwrites.
+        """
+        output = self.mixed[: partial.shape[0]]
+        _load_attn_res_module().attn_res_junction_owned(
+            partial,
+            self.recv[parity],
+            self.recv_peers[parity],
+            self.gather[parity],
+            self.gather_multicast[parity],
+            self.rank,
+            layer_residual,
+            has_delta,
+            block_residual,
+            res_weight,
+            rms_weight,
+            out_norm_weight,
+            output,
+            int(num_blocks),
+            float(rms_eps),
+            self.reduced[parity],
+            self.column_peers,
+            self.column_rows,
+            self.columns if scatter_columns else None,
+            pdl_enabled(),
+        )
+        return output
+
+    def gather_owned(self, owned: torch.Tensor, rows: int, parity: int) -> torch.Tensor:
+        """Every row of a tensor of which each rank holds its :meth:`owned_rows`.
+
+        Args:
+            owned: BF16 ``[count, H]`` rows this rank owns of ``rows``.
+            rows: Rows of the whole tensor, at most ``max_rows``.
+            parity: 0 or 1, alternating between consecutive gathers; a gather
+                and the next one on its parity must be separated by another
+                collective of the group.
+
+        Returns:
+            BF16 ``[rows, H]``, with ``-0.0`` as ``+0.0``.
+        """
+        output = owned.new_empty(rows, owned.shape[1])
+        _load_attn_res_module().attn_res_owned_gather(
+            owned.contiguous(),
+            self.gather[2 + parity],
+            self.gather_multicast[2 + parity],
+            self.rank,
+            int(rows),
+            output,
             pdl_enabled(),
         )
         return output

@@ -59,7 +59,7 @@ struct SchedulerTestAccess {
     // publication before the coordinator notifies the event sink.
     static void RegisterKvEventPages(Scheduler& scheduler, Request& request, std::span<const std::string> hashes,
                                      std::int32_t first_page) {
-        scheduler.registerKvEventPrefixPages(request, hashes, first_page, static_cast<std::int32_t>(hashes.size()));
+        scheduler.kv_events_.RegisterPrefixPages(request, hashes, first_page, static_cast<std::int32_t>(hashes.size()));
     }
     static void RecordAdmittedPages(Scheduler& scheduler, ExecutionPlan& plan, const AdmissionResult& result) {
         scheduler.recordAdmittedPages(plan, result);

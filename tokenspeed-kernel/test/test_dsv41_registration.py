@@ -171,16 +171,14 @@ os._exit(0)
     [
         ("moe", "apply", "flashinfer_trtllm_mxfp4_moe_apply", True),
         ("gemm", "grouped_fp8_projection", "deepgemm_grouped_fp8_projection", True),
-        # The pinned tokenspeed-deepselect wheel has no SM107 cubins. Raise these
-        # caps together with the wheel.
-        ("attention", "dsv41_select_topk", "deepselect_dsv41_select_topk", False),
-        ("attention", "dsv41_index_topk", "deep_gemm_dsv41_index_topk", False),
+        ("attention", "dsv41_select_topk", "deepselect_dsv41_select_topk", True),
+        ("attention", "dsv41_index_topk", "deep_gemm_dsv41_index_topk", True),
     ],
 )
 def test_dsv41_kernels_on_sm107(
     b300_platform, family: str, mode: str, kernel_name: str, served: bool
 ) -> None:
-    """SM107 serves the raised DeepSeek-V4.1 kernels, not the DeepSelect ones."""
+    """SM107 serves the raised DeepSeek-V4.1 kernels."""
     load_builtin_kernels()
     registry = KernelRegistry.get()
     if registry.get_by_name(kernel_name) is None:

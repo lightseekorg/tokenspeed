@@ -119,6 +119,15 @@ def _group_fp8_buffers(rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     )
 
 
+def quantize_norm_group_fp8(rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return E4M3 codes and FP32 scales for each 128-column group of BF16 rows."""
+    from tokenspeed_kernel.ops.communication.iris import fp8_group_quantize_into
+
+    codes, scales = _group_fp8_buffers(rows)
+    fp8_group_quantize_into(rows, codes, scales)
+    return codes, scales
+
+
 class LayerNorm(nn.Module):
     def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
         super().__init__()

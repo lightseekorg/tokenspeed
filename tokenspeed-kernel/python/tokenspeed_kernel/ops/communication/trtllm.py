@@ -96,6 +96,8 @@ __all__ = [
     "group_spans_nodes",
     "armed_workspace_hidden_dim",
     "ensure_workspace_initialized",
+    "mnnvl_graph_workspace",
+    "pin_mnnvl_graph_workspace",
     "MNNVL_TWOSHOT_MAX_TOKEN",
 ]
 
@@ -118,6 +120,8 @@ trtllm_workspace_all_gather_serves = error_fn
 trtllm_workspace_allreduce = error_fn
 armed_workspace_hidden_dim = error_fn
 ensure_workspace_initialized = error_fn
+mnnvl_graph_workspace = error_fn
+pin_mnnvl_graph_workspace = error_fn
 group_spans_nodes = error_fn
 allreduce_residual_attnres_combine = error_fn
 allreduce_lane_latent_norm = error_fn
@@ -481,6 +485,25 @@ if current_platform().is_nvidia:
                     self.group = None
 
     _workspace_managers: dict[tuple[int, ...], TrtllmFusionWorkspaceManager] = {}
+
+    def mnnvl_graph_workspace() -> list[int] | None:
+        """Return the current world group MnnvlCommArgs, if a workspace exists."""
+        manager = _workspace_managers.get(tuple(range(dist.get_world_size())))
+        if manager is None or manager.mnnvl_workspace is None:
+            return None
+        ws = manager.mnnvl_workspace
+        return [
+            ws.multicast_ptr,
+            ws.local_ptr,
+            ws.buffer_flags.data_ptr(),
+            ws.peer_ptrs.data_ptr(),
+        ]
+
+    def pin_mnnvl_graph_workspace(pointers: list[int]) -> None:
+        """Prevent growth after verifying the addresses referenced by restored graphs."""
+        if mnnvl_graph_workspace() != pointers:
+            raise ValueError("MNNVL workspace changed before prefill graph restore")
+        _workspace_managers[tuple(range(dist.get_world_size()))].graph_consumed = True
 
     def _manager_for_group(group: dist.ProcessGroup) -> TrtllmFusionWorkspaceManager:
         """One fusion-workspace manager per distinct rank set.
