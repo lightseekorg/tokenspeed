@@ -139,6 +139,28 @@ def router_stage(mb, task, ops, nops, H: gl.constexpr, STAGE: gl.constexpr):
         _router_split(mb, task, ops, nops, H, STAGE)
     else:
         _router_rows(mb, task, ops, nops, H, STAGE)
+    if _wow_cleared(mb.plan):
+        # woa's zero-sentinel output (wowz), a slice a task: the seam's y
+        # that this task polled waited for every wob task, and each wob task
+        # polled wowz first.
+        ZW: gl.constexpr = schedule.rows(mb.plan) * _wow_row_words(mb.plan)
+        TASKS: gl.constexpr = schedule.stage_tasks(mb.plan, "router")
+        CH: gl.constexpr = (ZW + TASKS - 1) // TASKS
+        zl: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
+        zi = gl.arange(0, triton.next_power_of_2(CH), zl)
+        mb.rearm_zs("wowz", task * CH + zi, mask=(zi < CH) & (task * CH + zi < ZW))
+
+
+@gluon.constexpr_function
+def _wow_cleared(plan):
+    """Whether router zeroes woa's zero-sentinel output (``wowz``)."""
+    return plan.plan.has_stage("router") and "wowz" in plan.plan.stage("router").clears
+
+
+@gluon.constexpr_function
+def _wow_row_words(plan):
+    """Words of a row in ``wowz`` (8 rows, ``head.zs_fixed``)."""
+    return dict(plan.plan.fixed)["wowz"] * 2 // 8
 
 
 @gluon.jit

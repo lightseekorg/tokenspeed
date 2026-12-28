@@ -412,7 +412,7 @@ def ffn_plan(
         # att's zero-sentinel states past every row count's rows.
         plan = replace(
             plan,
-            fixed=core.fixed(dims.world) + front.zs_fixed(),
+            fixed=core.fixed(dims.world) + front.zs_fixed() + head.zs_fixed(dims.world),
             fixed_base=MAX_ROWS * plan.row_pairs,
         )
     return plan
@@ -740,8 +740,9 @@ def layer_plan(
         # latent (past every wqb task, its readers); atc zeroes the states
         # (their one reader) and the query (past att's tasks of its row, its
         # readers); wob zeroes atc's output (past every woa task, its
-        # readers).
-        names = {"qp": "qz", "xo8p": "xoz", "qwp": "qwz"}
+        # readers); router zeroes woa's output (past the seam's wait for every
+        # wob task, its readers).
+        names = {"qp": "qz", "xo8p": "xoz", "qwp": "qwz", "wowp": "wowz"}
 
         def zs(stage):
             reads = tuple(names.get(r, r) for r in stage.reads)
@@ -762,6 +763,8 @@ def layer_plan(
                 return replace(stage, reads=reads + ("xoz",), writes=writes)
             if stage.name == "wob":
                 return replace(stage, reads=reads, writes=writes, clears=("xoz",))
+            if stage.name == "router":
+                return replace(stage, reads=reads, writes=writes, clears=("wowz",))
             return replace(stage, reads=reads, writes=writes)
 
         stages = tuple(zs(stage) for stage in stages)
