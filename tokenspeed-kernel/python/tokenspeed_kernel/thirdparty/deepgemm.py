@@ -21,9 +21,10 @@
 from __future__ import annotations
 
 import threading
-from functools import lru_cache
+from functools import cache, lru_cache
 
 import torch
+from tokenspeed_kernel._optional import has_optional_package
 from tokenspeed_kernel.workspace import persistent_workspace_region
 
 # DeepGEMM caches its per-(device, stream, num_m_blocks) ready buffer inside
@@ -254,5 +255,56 @@ def fp8_mm(
 
     deep_gemm.fp8_gemm_nt(
         (x, x_scales), (weight, weight_scales), out, recipe=(1, 1, 32)
+    )
+    return out
+
+
+@cache
+def has_cublaslt_gemm_nt() -> bool:
+    """Return whether DeepGEMM provides ``cublaslt_gemm_nt``."""
+    if not has_optional_package("deep_gemm"):
+        return False
+    try:
+        from deep_gemm import cublaslt_gemm_nt
+    except ImportError:
+        return False
+    return callable(cublaslt_gemm_nt)
+
+
+@cache
+def _cublaslt_stream_workspace():
+    """Return the per-stream workspace guard for ``cublaslt_gemm_nt``."""
+    from tokenspeed_kernel.thirdparty.cuda._deep_gemm_workspace import (
+        DeepGemmStreamWorkspace,
+    )
+
+    return DeepGemmStreamWorkspace("cublaslt_gemm_nt")
+
+
+def cublaslt_gemm_nt_add_inplace(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """Accumulate ``a @ b.T`` into ``out`` in place via DeepGEMM cuBLASLt.
+
+    DeepGEMM lazily caches one persistent cuBLASLt workspace per CUDA stream.
+    The stream's first launch must run uncaptured so that workspace is
+    allocated inside ``persistent_workspace_region()`` rather than pinning an
+    ordinary or graph-private allocator segment.
+
+    Args:
+        a: ``[m, k]`` row-major BF16 left operand.
+        b: ``[n, k]`` row-major BF16 right operand.
+        out: ``[m, n]`` FP32 accumulator updated in place (``out += a @ b.T``).
+
+    Returns:
+        ``out``, updated in place.
+    """
+    import deep_gemm
+
+    _cublaslt_stream_workspace().launch(
+        out.device,
+        lambda: deep_gemm.cublaslt_gemm_nt(a, b, out, c=out),
     )
     return out

@@ -1006,11 +1006,19 @@ def _assert_drafts_follow_their_rows(adapter, windows, pool, *, sampled):
         result = draft().clone()
         if sampled and order == [0, 1, 2] and not packed and state_write_slots is None:
             expected_q = drafter.runtime_states.draft_probs[1:4, :block].clone()
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                draft()
+            torch.cuda.current_stream().wait_stream(stream)
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
+            with torch.cuda.graph(graph, stream=stream):
                 captured = draft()
             drafter.runtime_states.draft_probs[1:4, :block].zero_()
-            graph.replay()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                graph.replay()
+            torch.cuda.current_stream().wait_stream(stream)
             torch.testing.assert_close(captured, result, rtol=0, atol=0)
             torch.testing.assert_close(
                 drafter.runtime_states.draft_probs[1:4, :block],
@@ -1018,6 +1026,7 @@ def _assert_drafts_follow_their_rows(adapter, windows, pool, *, sampled):
                 rtol=0,
                 atol=0,
             )
+            stream.synchronize()
             graph.reset()
         if drafter.confidence_scores is not None:
             expected = adapter.model.confidence_logits(
@@ -3108,15 +3117,24 @@ def test_dspark_markov_draws_and_verification_replay(
     assert (proposal_laws.gather(-1, forward[:, 1:, None].long()) > 0).all()
 
     capture_inputs = draft_round.prepare([0, 1, 2])
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        draft_round.run_prepared(capture_inputs)
+    torch.cuda.current_stream().wait_stream(stream)
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    with torch.cuda.graph(graph, stream=stream):
         captured = draft_round.run_prepared(capture_inputs)
     states.draft_probs[1:4, :block].zero_()
-    graph.replay()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        graph.replay()
+    torch.cuda.current_stream().wait_stream(stream)
     torch.testing.assert_close(captured, forward, rtol=0, atol=0)
     torch.testing.assert_close(
         states.draft_probs[1:4, :block], proposal_laws, rtol=0, atol=0
     )
+    stream.synchronize()
     graph.reset()
 
     slots = torch.tensor([1, 2, 3], device="cuda")

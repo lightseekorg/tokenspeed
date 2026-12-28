@@ -94,7 +94,7 @@ from tokenspeed.runtime.models.deepseek_v41_dspark_heads import (
     dspark_greedy_workspace,
     dspark_sampled_workspace,
     sample_dspark_block_greedy,
-    sample_dspark_block_sampled,
+    sample_dspark_block_sampled_inplace,
     uses_sampled_dspark_proposals,
 )
 from tokenspeed.runtime.utils import get_colorful_logger
@@ -1764,7 +1764,7 @@ class DeepseekV41DSpark(BaseDrafter):
                 self.runtime_states is not None
                 and self.runtime_states.draft_probs is not None
             )
-            sample_dspark_block_sampled(
+            sample_dspark_block_sampled_inplace(
                 base_logits,
                 bonus,
                 self.model.markov_head,
