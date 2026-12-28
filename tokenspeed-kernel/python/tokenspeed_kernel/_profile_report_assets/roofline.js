@@ -48,7 +48,7 @@ window.TSRoofline = (function () {
     );
 
     if (!valid.length) {
-      container.innerHTML = `<div class="empty-state">当前视图中没有同时包含有效 FLOPs 与 HBM Bytes 的算子（可能全为纯访存或通信算子）。</div>`;
+      container.innerHTML = `<div class="empty-state">No operators with both valid FLOPs and HBM bytes in this view (operators may be purely memory- or communication-bound).</div>`;
       return null;
     }
 
@@ -94,7 +94,7 @@ window.TSRoofline = (function () {
     const svg = el("svg", {
       viewBox: `0 0 ${W} ${H}`,
       xmlns: SVG_NS,
-      style: "background:#ffffff; font-family: Inter, -apple-system, 'PingFang SC', 'Noto Sans SC', sans-serif;",
+      style: "background:#ffffff; font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;",
     });
 
     const clipId = "rf-clip-" + Math.random().toString(36).slice(2, 8);
@@ -212,23 +212,23 @@ window.TSRoofline = (function () {
 
       if (!compact) {
         svg.appendChild(
-          el("text", { x: margin.left + 14, y: margin.top + 22, "font-size": 12.5, "font-weight": 700, fill: "#1e40af" }, "访存受限区 (Memory-Bound)")
+          el("text", { x: margin.left + 14, y: margin.top + 22, "font-size": 12.5, "font-weight": 700, fill: "#1e40af" }, "Memory-Bound Regime")
         );
         svg.appendChild(
-          el("text", { x: margin.left + 14, y: margin.top + 39, "font-size": 11.5, fill: "#2563eb" }, "优化方向：提升 HBM 带宽利用率 MBU")
+          el("text", { x: margin.left + 14, y: margin.top + 39, "font-size": 11.5, fill: "#2563eb" }, "Optimization focus: improve HBM bandwidth utilization (MBU)")
         );
         svg.appendChild(
-          el("text", { x: ridgeX + 16, y: margin.top + 22, "font-size": 12.5, "font-weight": 700, fill: "#92400e" }, "算力受限区 (Compute-Bound)")
+          el("text", { x: ridgeX + 16, y: margin.top + 22, "font-size": 12.5, "font-weight": 700, fill: "#92400e" }, "Compute-Bound Regime")
         );
         svg.appendChild(
-          el("text", { x: ridgeX + 16, y: margin.top + 39, "font-size": 11.5, fill: "#b45309" }, "优化方向：提升 Tensor 算力利用率 MFU")
+          el("text", { x: ridgeX + 16, y: margin.top + 39, "font-size": 11.5, fill: "#b45309" }, "Optimization focus: improve Tensor Core utilization (MFU)")
         );
       } else {
         svg.appendChild(
-          el("text", { x: margin.left + 10, y: margin.top + 18, "font-size": 11, "font-weight": 700, fill: "#1e40af" }, "Memory-Bound (提升 MBU)")
+          el("text", { x: margin.left + 10, y: margin.top + 18, "font-size": 11, "font-weight": 700, fill: "#1e40af" }, "Memory-Bound (MBU)")
         );
         svg.appendChild(
-          el("text", { x: Math.min(ridgeX + 10, margin.left + plotW - 150), y: margin.top + 18, "font-size": 11, "font-weight": 700, fill: "#92400e" }, "Compute-Bound (提升 MFU)")
+          el("text", { x: Math.min(ridgeX + 10, margin.left + plotW - 150), y: margin.top + 18, "font-size": 11, "font-weight": 700, fill: "#92400e" }, "Compute-Bound (MFU)")
         );
       }
     } else {
@@ -285,7 +285,7 @@ window.TSRoofline = (function () {
             opacity: 0.7,
           })
         );
-        const altLabel = ceilingMode === "fp8" ? `BF16 参考线 (${altPeak}T)` : `FP8 参考线 (${altPeak}T)`;
+        const altLabel = ceilingMode === "fp8" ? `BF16 Reference (${altPeak}T)` : `FP8 Reference (${altPeak}T)`;
         gRoof.appendChild(
           el(
             "text",
@@ -397,7 +397,7 @@ window.TSRoofline = (function () {
         })
       );
       svg.appendChild(
-        el("text", { x: annBoxX + 7, y: annBoxY + 14, "font-size": 11, "font-weight": 700, fill: "#0f172a" }, `拐点 ${ridgeAI.toFixed(1)} FLOP/B`)
+        el("text", { x: annBoxX + 7, y: annBoxY + 14, "font-size": 11, "font-weight": 700, fill: "#0f172a" }, `Ridge ${ridgeAI.toFixed(1)} FLOP/B`)
       );
       svg.appendChild(
         el("text", { x: annBoxX + 7, y: annBoxY + 29, "font-size": 11, fill: "#334155", "font-family": "JetBrains Mono, monospace" }, `${peakTflops} TFLOP/s`)
@@ -625,7 +625,7 @@ window.TSRoofline = (function () {
           "font-weight": 600,
           fill: "#1e293b",
         },
-        "算术强度 Arithmetic Intensity (OI = FLOPs / 理论最小字节, FLOP/Byte)"
+        "Arithmetic Intensity (OI = FLOPs / Theoretical Min Bytes, FLOP/Byte)"
       )
     );
     gAxes.appendChild(
@@ -640,7 +640,7 @@ window.TSRoofline = (function () {
           "font-weight": 600,
           fill: "#1e293b",
         },
-        "实测算力 Achieved Performance (TFLOP/s)"
+        "Achieved Performance (TFLOP/s)"
       )
     );
     svg.appendChild(gAxes);
@@ -678,7 +678,7 @@ window.TSRoofline = (function () {
         el(
           "text",
           { x: bx + 38, y: actualBy + 22, "font-size": 11, "font-weight": 600, fill: hasFullCeiling ? "#0f172a" : "#b45309" },
-          hasFullCeiling ? `物理天花板 (${hbmLegendStr} · ${peakLabel})` : `Peak unavailable (${hbmLegendStr} · ${peakLabel})`
+          hasFullCeiling ? `Physical Ceiling (${hbmLegendStr} · ${peakLabel})` : `Peak unavailable (${hbmLegendStr} · ${peakLabel})`
         )
       );
 
@@ -687,7 +687,7 @@ window.TSRoofline = (function () {
         el(
           "text",
           { x: bx + 38, y: actualBy + 41, "font-size": 11, fill: "#475569" },
-          hasFullCeiling ? "工程上限 (85% HBM · 80% Tensor)" : "硬件峰值缺失，已隐藏未定义天花板"
+          hasFullCeiling ? "Engineering Target (85% HBM · 80% Tensor)" : "Hardware peak missing; undefined ceiling hidden"
         )
       );
 

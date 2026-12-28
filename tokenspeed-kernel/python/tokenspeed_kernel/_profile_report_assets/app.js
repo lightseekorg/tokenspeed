@@ -11,6 +11,7 @@
     runs: window.__AVAILABLE_RUNS__ || [],
     currentRunId: null,
     report: window.__INITIAL_REPORT__ || null,
+    initialError: window.__INITIAL_ERROR__ || null,
     stepKey: "all",
     ceilingMode: "bf16",
     compMode: "module",
@@ -192,15 +193,25 @@
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
     state.loadRunAbort = controller;
     const main = document.getElementById("app-main");
-    if (main) main.innerHTML = `<div class="card"><div class="empty-state">正在加载并解析 <strong>${escHtml(runId)}</strong> 的 CUPTI 利用率与时间轴数据...</div></div>`;
+    if (main) main.innerHTML = `<div class="card"><div class="empty-state">Loading and parsing CUPTI utilization &amp; timeline data for <strong>${escHtml(runId)}</strong>...</div></div>`;
     try {
       const fetchOpts = controller ? { signal: controller.signal } : {};
       const resp = await fetch(`/api/report?run=${encodeURIComponent(runId)}`, fetchOpts);
       if (gen !== state.loadRunGen) return;
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      if (!resp.ok) {
+        let detail = `HTTP ${resp.status}`;
+        try {
+          const errBody = await resp.json();
+          if (errBody && errBody.error) detail = `${detail}: ${errBody.error}`;
+        } catch (_e) {
+          // ignore non-JSON error body
+        }
+        throw new Error(detail);
+      }
       const data = await resp.json();
       if (gen !== state.loadRunGen) return;
       state.report = data;
+      state.initialError = null;
       state.currentRunId = runId;
       state.stepKey = "all";
       state.view = "overview";
@@ -211,21 +222,37 @@
     } catch (err) {
       if (gen !== state.loadRunGen) return;
       if (err && err.name === "AbortError") return;
-      if (main) main.innerHTML = `<div class="card"><div class="empty-state" style="color:#dc2626;">加载失败：${escHtml(err.message)}</div></div>`;
+      state.report = null;
+      state.currentRunId = runId;
+      state.initialError = `Failed to load run "${runId}": ${err.message}`;
+      render();
     }
   }
 
   function renderTopbar() {
     const bar = document.getElementById("app-topbar");
     const rep = state.report;
+    const isServerMode = state.runs.length > 0;
     if (!rep) {
-      bar.innerHTML = `<div class="topbar-left"><div class="brand-mark">TS</div><div class="brand-title">TokenSpeed CUPTI Profiler</div></div>`;
+      let runSelectHtml = "";
+      if (isServerMode) {
+        const selectedId = state.currentRunId || window.__INITIAL_RUN_ID__ || state.runs[0].id;
+        const opts = state.runs
+          .map((r) => `<option value="${escHtml(r.id)}" ${r.id === selectedId ? "selected" : ""}>${escHtml(r.name)}</option>`)
+          .join("");
+        runSelectHtml = `<label class="sr-only" for="ctrl-run">Switch profiling run</label><select id="ctrl-run" class="ctrl-select" title="Switch profiling run">${opts}</select>`;
+      }
+      bar.innerHTML = `
+        <div class="topbar-left"><div class="brand-mark">TS</div><div class="brand-title">TokenSpeed CUPTI Profiler</div></div>
+        <div class="topbar-controls">${runSelectHtml}</div>
+      `;
+      const runSel = document.getElementById("ctrl-run");
+      if (runSel) runSel.addEventListener("change", (e) => loadRun(e.target.value));
       return;
     }
 
     const phaseCls = rep.phase === "Prefill" ? "pill-phase-prefill" : "pill-phase-decode";
     const hw = rep.hardware || {};
-    const isServerMode = state.runs.length > 0;
 
     let runSelectHtml = "";
     if (isServerMode) {
@@ -233,20 +260,20 @@
       const opts = state.runs
         .map((r) => `<option value="${escHtml(r.id)}" ${r.id === selectedId ? "selected" : ""}>${escHtml(r.name)}</option>`)
         .join("");
-      runSelectHtml = `<label class="sr-only" for="ctrl-run">切换实验 Run</label><select id="ctrl-run" class="ctrl-select" title="切换实验 Run">${opts}</select>`;
+      runSelectHtml = `<label class="sr-only" for="ctrl-run">Switch profiling run</label><select id="ctrl-run" class="ctrl-select" title="Switch profiling run">${opts}</select>`;
     }
 
     const stepOpts = [
-      `<option value="all" ${state.stepKey === "all" ? "selected" : ""}>全部 Step 均值 (${rep.steps.length} steps)</option>`,
+      `<option value="all" ${state.stepKey === "all" ? "selected" : ""}>All Steps Average (${rep.steps.length} steps)</option>`,
       ...rep.steps.map(
-        (s) => `<option value="${escHtml(s.key)}" ${state.stepKey === s.key ? "selected" : ""}>${escHtml(s.label)} · ${fmtMs(s.main_e2e_ms)}</option>`
+        (s) => `<option value="${escHtml(s.key)}" ${state.stepKey === s.key ? "selected" : ""}>${escHtml(s.label)} · ${s.main_e2e_ms !== null && s.main_e2e_ms !== undefined ? fmtMs(s.main_e2e_ms) : "Unavailable"}</option>`
       ),
     ].join("");
 
     const exportRunId = state.currentRunId || rep.server_run_id || rep.run_dir_name;
     const exportBtnHtml = isServerMode
-      ? `<a class="btn btn-primary" href="/api/export?run=${encodeURIComponent(exportRunId)}" download="${escHtml(rep.run_dir_name)}.report.html">导出离线 HTML</a>`
-      : `<button type="button" class="btn" id="btn-print">打印 / PDF</button>`;
+      ? `<a class="btn btn-primary" href="/api/export?run=${encodeURIComponent(exportRunId)}" download="${escHtml(rep.run_dir_name)}.report.html">Export Offline HTML</a>`
+      : `<button type="button" class="btn" id="btn-print">Print / PDF</button>`;
 
     const hwParts = [escHtml(hw.name || "GPU")];
     if (hw.hbm_tbs !== null && hw.hbm_tbs !== undefined) hwParts.push(`HBM ${hw.hbm_tbs} TB/s`);
@@ -257,9 +284,9 @@
 
     bar.innerHTML = `
       <div class="topbar-left">
-        <button type="button" class="brand-mark brand-btn" id="brand-home" title="返回首页" aria-label="返回首页">TS</button>
+        <button type="button" class="brand-mark brand-btn" id="brand-home" title="Back to Overview" aria-label="Back to Overview">TS</button>
         <div style="min-width:0;">
-          <button type="button" class="brand-title brand-btn" id="brand-title-home" title="返回首页">${escHtml(rep.run_id)}</button>
+          <button type="button" class="brand-title brand-btn" id="brand-title-home" title="Back to Overview">${escHtml(rep.run_id)}</button>
           <div class="brand-sub">
             <span class="pill ${phaseCls}">${escHtml(rep.phase)}</span>
             <span class="pill pill-hw">${hwParts.join(" · ")}</span>
@@ -269,8 +296,8 @@
       </div>
       <div class="topbar-controls">
         ${runSelectHtml}
-        <label class="sr-only" for="ctrl-step">选择跨步均值或单步</label>
-        <select id="ctrl-step" class="ctrl-select" style="max-width:210px;" title="选择跨步均值或单步">${stepOpts}</select>
+        <label class="sr-only" for="ctrl-step">Select step average or single step</label>
+        <select id="ctrl-step" class="ctrl-select" style="max-width:210px;" title="Select step average or single step">${stepOpts}</select>
         ${exportBtnHtml}
       </div>
     `;
@@ -293,7 +320,7 @@
   function renderLayerBarChart(container, layers) {
     container.innerHTML = "";
     if (!layers || !layers.length) {
-      container.innerHTML = `<div class="empty-state">无逐层数据</div>`;
+      container.innerHTML = `<div class="empty-state">No per-layer data available.</div>`;
       return;
     }
 
@@ -303,7 +330,7 @@
     const plotW = W - margin.left - margin.right;
     const plotH = H - margin.top - margin.bottom;
 
-    const maxDur = Math.max(...layers.map((l) => l.dur_us), 1) * 1.12;
+    const maxDur = Math.max(...layers.map((l) => l.dur_us || 0), 1) * 1.12;
     const n = layers.length;
     const slotW = plotW / n;
     const barW = Math.max(4, Math.min(26, slotW * 0.72));
@@ -368,9 +395,10 @@
       gBar.appendChild(el("rect", { x: margin.left + i * slotW, y: margin.top, width: slotW, height: plotH, fill: "transparent" }));
 
       let accUs = 0;
+      const layerDurUs = l.dur_us || 0;
       const bd = l.module_breakdown_us || {};
       const sumBd = Object.values(bd).reduce((a, b) => a + b, 0);
-      const scaleFix = sumBd > l.dur_us && sumBd > 0 ? l.dur_us / sumBd : 1;
+      const scaleFix = sumBd > layerDurUs && sumBd > 0 ? layerDurUs / sumBd : 1;
 
       usedMods.forEach((mod) => {
         const v = (bd[mod] || 0) * scaleFix;
@@ -382,8 +410,8 @@
         accUs += v;
       });
 
-      if (l.dur_us > accUs + 0.2) {
-        const yTop = yDur(l.dur_us);
+      if (layerDurUs > accUs + 0.2) {
+        const yTop = yDur(layerDurUs);
         const yBot = yDur(accUs);
         gBar.appendChild(el("rect", { x, y: yTop, width: barW, height: Math.max(0.5, yBot - yTop), fill: "#cbd5e1", opacity: 0.75 }));
       }
@@ -413,9 +441,9 @@
 
       const highlightRect = el("rect", {
         x: x - 1.5,
-        y: yDur(l.dur_us) - 1.5,
+        y: yDur(layerDurUs) - 1.5,
         width: barW + 3,
-        height: plotH - (yDur(l.dur_us) - margin.top) + 1.5,
+        height: plotH - (yDur(layerDurUs) - margin.top) + 1.5,
         fill: "none",
         stroke: "#0f172a",
         "stroke-width": 1.6,
@@ -426,18 +454,18 @@
       gBar.addEventListener("mouseenter", (evt) => {
         highlightRect.setAttribute("opacity", "1");
         const top3 = (l.ops_grouped || []).slice(0, 3)
-          .map((o) => `<span class="tooltip-k">${escHtml(o.friendly_name)}</span><span class="tooltip-v">${fmtUs(o.dur_us)} (${o.layer_ratio_pct}%)</span>`)
+          .map((o) => `<span class="tooltip-k">${escHtml(o.friendly_name)}</span><span class="tooltip-v">${fmtUs(o.dur_us)} (${fmtPct(o.layer_ratio_pct, 1)})</span>`)
           .join("");
         showTooltip(evt, `
           <div class="tooltip-title">${escHtml(l.module_name)} · ${escHtml(l.layer_type)}</div>
           <div class="tooltip-grid">
-            <span class="tooltip-k">平均耗时</span><span class="tooltip-v">${fmtUs(l.dur_us)}</span>
-            <span class="tooltip-k">占 Model E2E</span><span class="tooltip-v">${fmtPct(l.e2e_ratio_pct, 2)}</span>
+            <span class="tooltip-k">Avg Duration</span><span class="tooltip-v">${fmtUs(l.dur_us)}</span>
+            <span class="tooltip-k">Model E2E %</span><span class="tooltip-v">${fmtPct(l.e2e_ratio_pct, 2)}</span>
             <span class="tooltip-k">Est.MBU (HBM)</span><span class="tooltip-v">${fmtPct(l.mbu)}</span>
             <span class="tooltip-k">MFU Total</span><span class="tooltip-v">${fmtPct(l.mfu)}</span>
             <span class="tooltip-k">Bubble / Gap</span><span class="tooltip-v">${fmtUs(l.bubble_us)} (${fmtPct(l.bubble_pct)})</span>
           </div>
-          <div style="margin-top:6px; padding-top:5px; border-top:1px solid #334155; font-size:11px; color:#94a3b8;">层内 Top 3 算子（点击下钻）</div>
+          <div style="margin-top:6px; padding-top:5px; border-top:1px solid #334155; font-size:11px; color:#94a3b8;">Top 3 Ops in Layer (click to drill down)</div>
           <div class="tooltip-grid" style="margin-top:3px;">${top3}</div>
         `);
       });
@@ -490,7 +518,7 @@
       svg.appendChild(el("text", { x: rx + 118, y: 16, "font-size": 11, fill: "#059669", "font-weight": 600 }, "MFU %"));
     }
 
-    svg.appendChild(el("text", { x: margin.left + plotW / 2, y: H - 10, "text-anchor": "middle", "font-size": 11, fill: "#64748b" }, "点击任意 Layer 柱子下钻查看该层内部 Sorted 算子耗时、MBU/MFU、层内/整网占比与聚焦时间轴"));
+    svg.appendChild(el("text", { x: margin.left + plotW / 2, y: H - 10, "text-anchor": "middle", "font-size": 11, fill: "#64748b" }, "Click any layer bar to drill down into sorted operator latency, MBU/MFU, ratios, and focused timeline"));
     container.appendChild(svg);
   }
 
@@ -547,7 +575,7 @@
       ? `
       <div class="table-toolbar">
         <div class="chip-row">
-          <button type="button" class="chip ${state.moduleFilter === "ALL" ? "active" : ""}" data-mod="ALL">全部 (${rows.length})</button>
+          <button type="button" class="chip ${state.moduleFilter === "ALL" ? "active" : ""}" data-mod="ALL">All (${rows.length})</button>
           ${modulesInRows
             .map((m) => {
               const cnt = rows.filter((r) => r.module === m).length;
@@ -556,8 +584,8 @@
             .join("")}
         </div>
         <div style="display:flex; align-items:center; gap:8px;">
-          <label class="sr-only" for="ctrl-op-search">搜索算子名或 op_name</label>
-          <input id="ctrl-op-search" class="search-input" type="text" placeholder="搜索算子名 / op_name..." value="${escHtml(state.searchQuery)}" data-role="op-search" />
+          <label class="sr-only" for="ctrl-op-search">Search operator or op_name</label>
+          <input id="ctrl-op-search" class="search-input" type="text" placeholder="Search operator / op_name..." value="${escHtml(state.searchQuery)}" data-role="op-search" />
         </div>
       </div>
     `
@@ -565,31 +593,51 @@
 
     const theadCols = isLayerView
       ? `
-        <th style="width:36px;">${state.layerOpMode === "ordered" && !isLayerTypeView ? "序" : "#"}</th>
-        <th>算子 (Op · 点击展开 CUDA Kernel)</th>
-        <th>模块</th>
-        ${sortableTh("calls", "次数")}
-        ${sortableTh("dur", isLayerTypeView ? "单层均值耗时" : "耗时")}
-        ${sortableTh("layer_pct", "Layerwise 占比")}
-        ${sortableTh("e2e_pct", isLayerTypeView ? "Model-E2E (单层 / 同类合计)" : "Model-E2E 占比")}
+        <th style="width:36px;">${state.layerOpMode === "ordered" && !isLayerTypeView ? "Seq" : "#"}</th>
+        <th>Operator (Click to expand GPU Kernels)</th>
+        <th>Module</th>
+        ${sortableTh("calls", "Calls")}
+        ${sortableTh("dur", isLayerTypeView ? "Avg / Layer" : "Duration")}
+        ${sortableTh("layer_pct", "Layer %")}
+        ${sortableTh("e2e_pct", isLayerTypeView ? "Model-E2E (Single / Group)" : "Model-E2E %")}
         ${sortableTh("mbu", "Est.MBU (HBM)")}
         ${sortableTh("mfu", "MFU")}
         ${sortableTh("ai", "AI (F/B)")}
-        <th>瓶颈状态</th>
+        <th>Bottleneck</th>
       `
       : `
         <th style="width:36px;">#</th>
-        <th>核心算子 (点击展开底层 CUDA Kernels)</th>
-        <th>模块</th>
-        ${sortableTh("calls", "调用/步")}
-        ${sortableTh("dur", "单步累计耗时")}
+        <th>Core Operator (Click to expand GPU Kernels)</th>
+        <th>Module</th>
+        ${sortableTh("calls", "Calls/Step")}
+        ${sortableTh("dur", "Total / Step")}
         ${sortableTh("e2e_pct", escHtml(totalE2eLabel))}
-        <th class="num-col">单次均值</th>
+        <th class="num-col">Avg / Call</th>
         ${sortableTh("mbu", "Est.MBU (HBM)")}
         ${sortableTh("mfu", "MFU")}
         ${sortableTh("ai", "AI (F/B)")}
-        <th>瓶颈状态</th>
+        <th>Bottleneck</th>
       `;
+
+    // Recompute running cumulative percentages in the displayed (filtered & sorted) order.
+    let runningLayerPct = 0;
+    let runningE2ePct = 0;
+    const displayCumLayer = [];
+    const displayCumE2e = [];
+    displayRows.forEach((r) => {
+      if (r.layer_ratio_pct !== null && r.layer_ratio_pct !== undefined) {
+        runningLayerPct += Number(r.layer_ratio_pct) || 0;
+        displayCumLayer.push(Math.min(100, runningLayerPct));
+      } else {
+        displayCumLayer.push(null);
+      }
+      if (r.e2e_ratio_pct !== null && r.e2e_ratio_pct !== undefined) {
+        runningE2ePct += Number(r.e2e_ratio_pct) || 0;
+        displayCumE2e.push(Math.min(100, runningE2ePct));
+      } else {
+        displayCumE2e.push(null);
+      }
+    });
 
     const tbodyHtml = displayRows
       .map((r, idx) => {
@@ -597,14 +645,17 @@
         const isExpanded = state.expandedOps.has(rowId);
         const isHi = state.highlightedOpName === r.op_name;
         const mm = moduleMeta(r.module);
-        const durUs = r.total_dur_us ?? r.dur_us ?? 0;
-        const durPctOfMax = Math.min(100, (durUs / maxDur) * 100);
+        const rawDurUs = r.total_dur_us !== undefined ? r.total_dur_us : r.dur_us;
+        const durUs = rawDurUs ?? 0;
+        const durPctOfMax = rawDurUs !== null && rawDurUs !== undefined ? Math.min(100, (durUs / maxDur) * 100) : 0;
         const mbuVal = r.mbu;
         const mfuVal = r.mfu;
         const commVal = r.comm_util;
         const prec = shortPrec(r.compute_type);
         const diag = r.bottleneck || { label: "—", tone: "slate" };
         const kernels = r.kernels || [];
+        const cumLayerVal = displayCumLayer[idx];
+        const cumE2eVal = displayCumE2e[idx];
 
         const mbuCell =
           mbuVal !== null && mbuVal !== undefined
@@ -643,20 +694,20 @@
               <td class="num-col num">${r.calls ?? 1}</td>
               <td class="num-col">
                 <div class="metric-cell">
-                  <span class="metric-val">${fmtUs(durUs)}</span>
+                  <span class="metric-val">${fmtUs(rawDurUs)}</span>
                   <div class="mini-bar"><div class="mini-bar-fill" style="width:${durPctOfMax}%; background:${mm.color};"></div></div>
                 </div>
               </td>
               <td class="num-col ratio-cell">
                 <div class="metric-cell">
                   <span class="metric-val" style="color:#0f172a;">${fmtPct(r.layer_ratio_pct, 1)}</span>
-                  ${r.cum_layer_pct !== undefined ? `<span style="font-size:10.5px; color:#94a3b8;" class="num">累计 ${r.cum_layer_pct.toFixed(1)}%</span>` : ""}
+                  ${cumLayerVal !== null && !(state.layerOpMode === "ordered" && !isLayerTypeView) ? `<span style="font-size:10.5px; color:#94a3b8;" class="num">Cum ${cumLayerVal.toFixed(1)}%</span>` : ""}
                 </div>
               </td>
               <td class="num-col">
                 <div class="metric-cell">
                   <span class="metric-val">${fmtPct(r.e2e_ratio_pct, 2)}</span>
-                  ${isLayerTypeView && r.group_e2e_ratio_pct !== undefined ? `<span style="font-size:10.5px; color:#2563eb; font-weight:600;" class="num">全类合计 ${r.group_e2e_ratio_pct.toFixed(2)}%</span>` : ""}
+                  ${isLayerTypeView && r.group_e2e_ratio_pct !== null && r.group_e2e_ratio_pct !== undefined ? `<span style="font-size:10.5px; color:#2563eb; font-weight:600;" class="num">Group ${r.group_e2e_ratio_pct.toFixed(2)}%</span>` : ""}
                 </div>
               </td>
               <td class="num-col">${mbuCell}</td>
@@ -683,14 +734,14 @@
               <td class="num-col num">${r.calls_per_step}</td>
               <td class="num-col">
                 <div class="metric-cell">
-                  <span class="metric-val">${fmtUs(durUs)}</span>
+                  <span class="metric-val">${fmtUs(rawDurUs)}</span>
                   <div class="mini-bar"><div class="mini-bar-fill" style="width:${durPctOfMax}%; background:${mm.color};"></div></div>
                 </div>
               </td>
               <td class="num-col ratio-cell">
                 <div class="metric-cell">
                   <span class="metric-val" style="color:#0f172a;">${fmtPct(r.e2e_ratio_pct, 2)}</span>
-                  <span style="font-size:10.5px; color:#94a3b8;" class="num">累计 ${r.cum_e2e_pct.toFixed(1)}%</span>
+                  ${cumE2eVal !== null ? `<span style="font-size:10.5px; color:#94a3b8;" class="num">Cum ${cumE2eVal.toFixed(1)}%</span>` : ""}
                 </div>
               </td>
               <td class="num-col num" style="color:#64748b;">${fmtUs(r.avg_call_dur_us)}</td>
@@ -705,7 +756,7 @@
         if (isExpanded) {
           const jumpBtn =
             allowLayerJump && r.sample_layer_key
-              ? `<button type="button" class="btn btn-sm" data-jump-layer="${escHtml(r.sample_layer_key)}">进入示例层 ${escHtml(r.sample_layer_key)} →</button>`
+              ? `<button type="button" class="btn btn-sm" data-jump-layer="${escHtml(r.sample_layer_key)}">Open sample layer ${escHtml(r.sample_layer_key)} →</button>`
               : "";
           const kRows = kernels.length
             ? kernels
@@ -713,7 +764,7 @@
                   (k) => `
                   <tr>
                     <td><div class="kernel-name-mono" title="${escHtml(k.full_name || k.name)}">${escHtml(k.short_name)}</div></td>
-                    <td class="num">${k.cat === "gpu_memcpy" ? "Memcpy" : "Stream " + (k.stream ?? "—")}</td>
+                    <td class="num">${k.cat === "gpu_memcpy" ? `Memcpy (S${k.stream ?? "—"})` : k.cat === "gpu_memset" ? `Memset (S${k.stream ?? "—"})` : "Stream " + (k.stream ?? "—")}</td>
                     <td class="num-col num">${k.calls}</td>
                     <td class="num-col num" style="font-weight:600;">${fmtUs(k.dur_us)}</td>
                     <td class="num-col num">${fmtPct(k.pct_of_op, 1)}</td>
@@ -724,7 +775,7 @@
                   </tr>`
                 )
                 .join("")
-            : `<tr><td colspan="9" style="text-align:center; color:#64748b; padding:12px;">该 Op 未匹配到独立底层 CUDA Kernel 事件（可能耗时极短或无 Trace 文件）。</td></tr>`;
+            : `<tr><td colspan="9" style="text-align:center; color:#64748b; padding:12px;">No underlying GPU kernel/memory event matched this operator (duration may be negligible or trace file absent).</td></tr>`;
 
           const tflopsStr = r.achieved_tflops !== null && r.achieved_tflops !== undefined ? `${r.achieved_tflops} TFLOP/s` : "—";
           const bwStr = r.achieved_bw_tbs !== null && r.achieved_bw_tbs !== undefined ? `${r.achieved_bw_tbs} TB/s` : "—";
@@ -734,9 +785,9 @@
                 <div class="kernel-drawer">
                   <div class="kernel-drawer-header">
                     <div>
-                      <strong>Level 3 · 底层 CUDA Kernels 拆解</strong>
+                      <strong>Level 3 · Underlying GPU Events</strong>
                       <span style="margin-left:10px; color:#64748b;" class="num">
-                        FLOPs: ${fmtFlops(r.flops)} · HBM: ${fmtBytes(r.hbm_bytes)} · 实测算力: ${tflopsStr} · 实测带宽: ${bwStr}
+                        FLOPs: ${fmtFlops(r.flops)} · HBM: ${fmtBytes(r.hbm_bytes)} · Achieved Compute: ${tflopsStr} · Achieved BW: ${bwStr}
                       </span>
                     </div>
                     ${jumpBtn}
@@ -744,11 +795,11 @@
                   <table class="kernel-subtable">
                     <thead>
                       <tr>
-                        <th>CUDA Kernel (悬停查看完整符号)</th>
-                        <th>Stream</th>
-                        <th class="num-col">次数</th>
-                        <th class="num-col">累计耗时</th>
-                        <th class="num-col">占本 Op %</th>
+                        <th>GPU Kernel / Op (hover for full symbol)</th>
+                        <th>Stream / Type</th>
+                        <th class="num-col">Calls</th>
+                        <th class="num-col">Total Dur</th>
+                        <th class="num-col">% of Op</th>
                         <th>Grid</th>
                         <th>Block</th>
                         <th class="num-col">Regs</th>
@@ -771,8 +822,8 @@
       ? `<div style="padding:10px 16px; text-align:center; border-top:1px solid #f1f5f9; background:#fcfdff;">
            <button type="button" class="btn btn-sm" data-role="toggle-all-ops">${
              state.overviewShowAllOps
-               ? "收起至 Top 15 核心算子"
-               : `展开全部 ${totalFiltered} 个算子并开启筛选 / 搜索`
+               ? "Collapse to Top 15 Core Operators"
+               : `Show all ${totalFiltered} operators with filter & search`
            }</button>
          </div>`
       : "";
@@ -782,7 +833,7 @@
       <div class="table-scroll">
         <table class="data-table">
           <thead><tr>${theadCols}</tr></thead>
-          <tbody>${tbodyHtml || `<tr><td colspan="11" class="empty-state">无匹配的算子</td></tr>`}</tbody>
+          <tbody>${tbodyHtml || `<tr><td colspan="11" class="empty-state">No matching operators</td></tr>`}</tbody>
         </table>
       </div>
       ${footerToggleHtml}
@@ -893,16 +944,16 @@
     const sum = vd.summary;
 
     let anomalyHtml = "";
-    const primaryLt = vd.layer_types.find((t) => t.layer_type !== "Draft" && t.count >= 4);
+    const primaryLt = vd.layer_types.find((t) => t.layer_type !== "Draft" && t.count >= 4 && t.avg_dur_us > 0 && t.max_layer && t.max_layer.dur_us !== null);
     if (primaryLt && primaryLt.max_layer.dur_us > primaryLt.avg_dur_us * 1.35) {
       const ratio = (primaryLt.max_layer.dur_us / primaryLt.avg_dur_us).toFixed(2);
       anomalyHtml = `
         <div class="callout">
-          <span>⚡ <strong>跨层异常提示：</strong></span>
+          <span>⚡ <strong>Cross-Layer Outlier:</strong></span>
           <span>
-            <strong>${escHtml(primaryLt.max_layer.label)}</strong> 耗时 <strong>${fmtUs(primaryLt.max_layer.dur_us)}</strong>，
-            是同类 ${escHtml(primaryLt.label)} 均值 (${fmtUs(primaryLt.avg_dur_us)}) 的 <strong>${ratio}×</strong>。
-            <button type="button" class="link-btn" id="btn-jump-anomaly">立即下钻 ${escHtml(primaryLt.max_layer.label)} 定位原因 →</button>
+            <strong>${escHtml(primaryLt.max_layer.label)}</strong> took <strong>${fmtUs(primaryLt.max_layer.dur_us)}</strong>,
+            which is <strong>${ratio}×</strong> the ${escHtml(primaryLt.label)} mean (${fmtUs(primaryLt.avg_dur_us)}).
+            <button type="button" class="link-btn" id="btn-jump-anomaly">Inspect ${escHtml(primaryLt.max_layer.label)} →</button>
           </span>
         </div>
       `;
@@ -915,31 +966,31 @@
     const kpiHtml = `
       <div class="kpi-grid">
         <div class="kpi-card">
-          <div class="kpi-label">Model E2E 单步耗时</div>
-          <div class="kpi-value">${fmtMs(sum.main_e2e_ms)}</div>
+          <div class="kpi-label">Model E2E / Step</div>
+          <div class="kpi-value">${sum.main_e2e_ms !== null && sum.main_e2e_ms !== undefined ? fmtMs(sum.main_e2e_ms) : "Unavailable"}</div>
           <div class="kpi-sub">Active ${fmtMs(sum.main_active_ms)} · Bubble ${fmtMs(sum.main_bubble_ms)} (${fmtPct(sum.main_bubble_pct)})</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-label">整网 MFU Total</div>
+          <div class="kpi-label">Model MFU Total</div>
           <div class="kpi-value" style="color:#059669;">${fmtPct(sum.mfu_total, 2)}</div>
-          <div class="kpi-sub">实测有效算力 ${usefulTfStr} · AI ${sum.ai ?? "—"} F/B</div>
+          <div class="kpi-sub">Achieved Compute ${usefulTfStr} · AI ${sum.ai ?? "—"} F/B</div>
           <div class="kpi-bar"><div class="kpi-bar-fill" style="width:${Math.min(100, sum.mfu_total || 0)}%; background:#059669;"></div></div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-label">整网 Est.MBU (HBM)</div>
+          <div class="kpi-label">Model Est.MBU (HBM)</div>
           <div class="kpi-value" style="color:#2563eb;">${fmtPct(sum.estimated_mbu, 2)}</div>
-          <div class="kpi-sub">实测 HBM 流量 ${hbmBwStr}${hbmCapStr}</div>
+          <div class="kpi-sub">Achieved HBM BW ${hbmBwStr}${hbmCapStr}</div>
           <div class="kpi-bar"><div class="kpi-bar-fill" style="width:${Math.min(100, sum.estimated_mbu || 0)}%; background:#2563eb;"></div></div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-label">通信带宽利用率</div>
+          <div class="kpi-label">Comm Utilization</div>
           <div class="kpi-value" style="color:#dc2626;">${sum.estimated_comm_util !== null ? fmtPct(sum.estimated_comm_util, 2) : "—"}</div>
-          <div class="kpi-sub">${sum.draft_e2e_ms > 0 ? `Draft 模型额外耗时 ${fmtMs(sum.draft_e2e_ms)}` : "单步无额外 Draft 模型"}</div>
+          <div class="kpi-sub">${sum.draft_e2e_ms > 0 ? `Draft model overhead ${fmtMs(sum.draft_e2e_ms)}` : "No draft model in step"}</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-label">算子模型覆盖率</div>
+          <div class="kpi-label">Op Cost Coverage</div>
           <div class="kpi-value">${fmtPct(sum.coverage_pct, 1)}</div>
-          <div class="kpi-sub">${sum.covered_op_count} / ${sum.op_count} Ops · ${vd.step_count} step(s) 统计</div>
+          <div class="kpi-sub">${sum.covered_op_count} / ${sum.op_count} Ops · ${vd.step_count} step(s)</div>
           <div class="kpi-bar"><div class="kpi-bar-fill" style="width:${Math.min(100, sum.coverage_pct)}%; background:#0f172a;"></div></div>
         </div>
       </div>
@@ -983,11 +1034,11 @@
 
     const stepPills = rep.steps.length > 1
       ? `<div class="step-strip">
-          <button type="button" class="step-pill ${state.stepKey === "all" ? "active" : ""}" aria-pressed="${state.stepKey === "all" ? "true" : "false"}" data-step="all">跨步均值 (${rep.steps.length} steps)</button>
+          <button type="button" class="step-pill ${state.stepKey === "all" ? "active" : ""}" aria-pressed="${state.stepKey === "all" ? "true" : "false"}" data-step="all">All Steps Avg (${rep.steps.length} steps)</button>
           ${rep.steps.map((s) => `
             <button type="button" class="step-pill ${state.stepKey === s.key ? "active" : ""}" aria-pressed="${state.stepKey === s.key ? "true" : "false"}" data-step="${escHtml(s.key)}">
               <span>${escHtml(s.label)}</span>
-              <span class="num" style="color:#64748b;">${fmtMs(s.main_e2e_ms)}</span>
+              <span class="num" style="color:#64748b;">${s.main_e2e_ms !== null && s.main_e2e_ms !== undefined ? fmtMs(s.main_e2e_ms) : "N/A"}</span>
             </button>`).join("")}
          </div>`
       : "";
@@ -1007,16 +1058,16 @@
         <button type="button" class="lt-card" style="border-left-color:${lt.color};" data-drill="${escHtml(lt.key)}">
           <div class="lt-header">
             <span class="lt-name">${escHtml(lt.label)}</span>
-            <span class="lt-count">×${lt.count} 层</span>
+            <span class="lt-count">×${lt.count} layers</span>
           </div>
           <div class="lt-metrics">
             <div>
-              <div class="lt-metric-label">单层平均耗时</div>
+              <div class="lt-metric-label">Avg / Layer</div>
               <div class="lt-metric-val">${fmtUs(lt.avg_dur_us)}</div>
             </div>
             <div>
-              <div class="lt-metric-label">${lt.layer_type === "Draft" ? "相对主网占比" : "全类占 E2E"}</div>
-              <div class="lt-metric-val" style="color:${lt.color};">${lt.total_e2e_ratio_pct.toFixed(1)}%</div>
+              <div class="lt-metric-label">${lt.layer_type === "Draft" ? "Rel. to Main E2E" : "Group E2E %"}</div>
+              <div class="lt-metric-val" style="color:${lt.color};">${fmtPct(lt.total_e2e_ratio_pct, 1)}</div>
             </div>
             <div>
               <div class="lt-metric-label">MBU / MFU</div>
@@ -1029,8 +1080,8 @@
               <div style="font-size:11px; color:#475569; line-height:1.4;">${miniSummary}</div>
             </div>` : ""}
           <div class="lt-footer">
-            <span class="num">区间 ${fmtUs(lt.min_layer.dur_us)} (${escHtml(lt.min_layer.label)}) ~ ${fmtUs(lt.max_layer.dur_us)} (${escHtml(lt.max_layer.label)})</span>
-            <span class="lt-drill-cta">层内拆解 →</span>
+            <span class="num">Range ${fmtUs(lt.min_layer.dur_us)} (${escHtml(lt.min_layer.label)}) ~ ${fmtUs(lt.max_layer.dur_us)} (${escHtml(lt.max_layer.label)})</span>
+            <span class="lt-drill-cta">Inspect →</span>
           </div>
         </button>`;
       })
@@ -1046,18 +1097,18 @@
       <div class="card">
         <div class="card-header">
           <div class="card-title-group">
-            <div class="card-title">1. Model E2E 耗时结构</div>
-            <div class="card-subtitle">主模型 ${escHtml(sum.main_model_name)} 单步均值 ${fmtMs(sum.main_e2e_ms)} · ${
+            <div class="card-title">1. Model E2E Latency Composition</div>
+            <div class="card-subtitle">Main model ${escHtml(sum.main_model_name)} avg/step ${sum.main_e2e_ms !== null && sum.main_e2e_ms !== undefined ? fmtMs(sum.main_e2e_ms) : "Unavailable"} · ${
               state.compMode === "module"
-                ? "按功能模块汇总整网占比（点击任意模块色块筛选下方核心算子）"
-                : "按层类型汇总（点击色块下钻对应层类型）"
+                ? "Grouped by functional module (click a segment to filter core operators below)"
+                : "Grouped by layer type (click a segment to drill down into that layer type)"
             }</div>
           </div>
           <div class="card-actions">
             ${sum.draft_e2e_ms > 0 ? `<span class="pill pill-hw">Draft: ${fmtMs(sum.draft_e2e_ms)}</span>` : ""}
             <div class="seg-group">
-              <button type="button" class="seg-btn ${state.compMode === "module" ? "active" : ""}" data-compmode="module">按功能模块</button>
-              <button type="button" class="seg-btn ${state.compMode === "layer_type" ? "active" : ""}" data-compmode="layer_type">按层类型</button>
+              <button type="button" class="seg-btn ${state.compMode === "module" ? "active" : ""}" data-compmode="module">By Module</button>
+              <button type="button" class="seg-btn ${state.compMode === "layer_type" ? "active" : ""}" data-compmode="layer_type">By Layer Type</button>
             </div>
           </div>
         </div>
@@ -1073,13 +1124,13 @@
       <div class="card">
         <div class="card-header">
           <div class="card-title-group">
-            <div class="card-title">2. Layerwise 耗时平均占比（点击任意层类型或单层柱子下钻）</div>
-            <div class="card-subtitle">先看各类 Layer 平均占比与跨层分布，点击进入层内 Sorted 算子明细与聚焦时间轴</div>
+            <div class="card-title">2. Layerwise Average Latency Breakdown (click any layer type or bar to drill down)</div>
+            <div class="card-subtitle">Inspect average layer-type shares and cross-layer distribution, then drill into sorted ops and focused timelines</div>
           </div>
           <div class="card-actions">
             <div class="seg-group">
-              <button type="button" class="seg-btn ${state.layerBarOverlay === "both" ? "active" : ""}" data-overlay="both">叠加 MBU/MFU</button>
-              <button type="button" class="seg-btn ${state.layerBarOverlay === "none" ? "active" : ""}" data-overlay="none">仅耗时堆叠</button>
+              <button type="button" class="seg-btn ${state.layerBarOverlay === "both" ? "active" : ""}" data-overlay="both">Overlay MBU/MFU</button>
+              <button type="button" class="seg-btn ${state.layerBarOverlay === "none" ? "active" : ""}" data-overlay="none">Duration Only</button>
             </div>
           </div>
         </div>
@@ -1092,19 +1143,19 @@
       <div class="card">
         <div class="card-header">
           <div class="card-title-group">
-            <div class="card-title">3. 核心算子 Roofline 分布图（点大小 ∝ 单步累计耗时）</div>
-            <div class="card-subtitle">虚线投影表示离物理天花板的优化空间 · 标签按各算子原生精度拐点展示 MFU/MBU · 点击气泡下钻对应层</div>
+            <div class="card-title">3. Core Operator Roofline (bubble area ∝ per-step cumulative duration)</div>
+            <div class="card-subtitle">Vertical dashed lines show headroom to physical ceiling · Labels show MFU/MBU at each op's native precision · Click a bubble to inspect its layer</div>
           </div>
           <div class="card-actions">
             <div class="seg-group">
-              <button type="button" class="seg-btn ${state.rooflineCoreOnly ? "active" : ""}" data-rfscope="core">仅核心算子</button>
-              <button type="button" class="seg-btn ${!state.rooflineCoreOnly ? "active" : ""}" data-rfscope="all">全部算子</button>
+              <button type="button" class="seg-btn ${state.rooflineCoreOnly ? "active" : ""}" data-rfscope="core">Core Ops Only</button>
+              <button type="button" class="seg-btn ${!state.rooflineCoreOnly ? "active" : ""}" data-rfscope="all">All Ops</button>
             </div>
             <div class="seg-group">
               <button type="button" class="seg-btn ${state.ceilingMode === "bf16" ? "active" : ""}" data-ceil="bf16">${bf16BtnLabel}</button>
               <button type="button" class="seg-btn ${state.ceilingMode === "fp8" ? "active" : ""}" data-ceil="fp8">${fp8BtnLabel}</button>
             </div>
-            <button type="button" class="btn btn-sm" id="btn-export-roofline">导出 SVG</button>
+            <button type="button" class="btn btn-sm" id="btn-export-roofline">Export SVG</button>
           </div>
         </div>
         <div class="card-body" style="padding:12px 16px;">
@@ -1115,8 +1166,8 @@
       <div class="card">
         <div class="card-header">
           <div class="card-title-group">
-            <div class="card-title">4. 重点核心算子排行（按 Model-E2E 耗时占比）</div>
-            <div class="card-subtitle">默认展示 Top 15 核心算子 · 点击任意行展开 Level 3 底层 CUDA Kernels 或跳转示例层</div>
+            <div class="card-title">4. Top Core Operators (ranked by Model-E2E %)</div>
+            <div class="card-subtitle">Showing Top 15 core operators by default · Click any row to expand Level 3 GPU events or jump to a sample layer</div>
           </div>
         </div>
         <div class="card-body-flush" id="overview-op-table"></div>
@@ -1136,7 +1187,7 @@
           isLayerView: false,
           allowLayerJump: true,
           compactOverview: true,
-          totalE2eLabel: "Model-E2E 占比",
+          totalE2eLabel: "Model-E2E %",
         });
         if (tbl) tbl.scrollIntoView({ behavior: "smooth", block: "start" });
       });
@@ -1211,7 +1262,7 @@
       color: moduleMeta(m).color,
     }));
 
-    const rfTitle = `${rep.run_dir_name} · ${rep.phase} · ${rep.hardware.name} Roofline 算子分布图（点大小 ∝ 单步累计耗时）`;
+    const rfTitle = `${rep.run_dir_name} · ${rep.phase} · ${rep.hardware.name} Operator Roofline (bubble area ∝ per-step duration)`;
     const rfSvg = window.TSRoofline.render(document.getElementById("overview-roofline"), {
       points: rfPoints,
       hardware: rep.hardware,
@@ -1225,14 +1276,14 @@
           <div class="tooltip-title">${escHtml(p.label)}</div>
           <div class="tooltip-sub">${escHtml(p.op_name)} · ${escHtml(p.module)} · ${p.calls} calls/step</div>
           <div class="tooltip-grid">
-            <span class="tooltip-k">单步累计耗时</span><span class="tooltip-v">${fmtUs(p.dur_us)} (${p.e2e_pct.toFixed(2)}% E2E)</span>
-            <span class="tooltip-k">算术强度 AI</span><span class="tooltip-v">${p.ai.toFixed(2)} FLOP/B</span>
-            <span class="tooltip-k">实测算力</span><span class="tooltip-v">${p.achieved_tflops.toFixed(1)} TFLOP/s</span>
+            <span class="tooltip-k">Total / Step</span><span class="tooltip-v">${fmtUs(p.dur_us)} (${fmtPct(p.e2e_pct, 2)} E2E)</span>
+            <span class="tooltip-k">Arithmetic Intensity</span><span class="tooltip-v">${p.ai.toFixed(2)} FLOP/B</span>
+            <span class="tooltip-k">Achieved Compute</span><span class="tooltip-v">${p.achieved_tflops.toFixed(1)} TFLOP/s</span>
             <span class="tooltip-k">Est.MBU (HBM)</span><span class="tooltip-v">${fmtPct(p.mbu)}</span>
             <span class="tooltip-k">MFU (${shortPrec(p.compute_type) || "Total"})</span><span class="tooltip-v">${fmtPct(p.mfu)}</span>
-            <span class="tooltip-k">诊断</span><span class="tooltip-v">${escHtml(p.bottleneck ? p.bottleneck.label : "—")}</span>
+            <span class="tooltip-k">Diagnosis</span><span class="tooltip-v">${escHtml(p.bottleneck ? p.bottleneck.label : "—")}</span>
           </div>
-          <div style="margin-top:6px; font-size:11px; color:#93c5fd;">点击下钻到 ${p.primary_layer_type && p.primary_layer_type !== "Non-Layer" ? escHtml(p.primary_layer_type) + " 层视图" : "详情"} →</div>
+          <div style="margin-top:6px; font-size:11px; color:#93c5fd;">Click to inspect ${p.primary_layer_type && p.primary_layer_type !== "Non-Layer" ? escHtml(p.primary_layer_type) + " layers" : "details"} →</div>
         `);
       },
       onPointClick: (p) => {
@@ -1255,7 +1306,7 @@
       isLayerView: false,
       allowLayerJump: true,
       compactOverview: true,
-      totalE2eLabel: "Model-E2E 占比",
+      totalE2eLabel: "Model-E2E %",
     });
   }
 
@@ -1276,12 +1327,12 @@
       if (!typeObj) { openOverview(); return; }
       const repLayer = vd.layers.find((l) => l.key === typeObj.median_layer_key);
       timelineData = repLayer ? repLayer.timeline : null;
-      timelineLabel = repLayer ? `代表中位层 ${repLayer.module_name}` : typeObj.label;
+      timelineLabel = repLayer ? `Median Layer ${repLayer.module_name}` : typeObj.label;
       if (!timelineData && repLayer && rep.views["all"]) {
         const fallbackL = rep.views["all"].layers.find((l) => l.key === repLayer.key);
         if (fallbackL && fallbackL.timeline) {
           timelineData = fallbackL.timeline;
-          timelineLabel = `代表中位层 ${repLayer.module_name} (代表 Step 时间轴)`;
+          timelineLabel = `Median Layer ${repLayer.module_name} (Representative Step)`;
         }
       }
     } else {
@@ -1292,7 +1343,7 @@
         const fallbackL = rep.views["all"].layers.find((l) => l.key === layerObj.key);
         if (fallbackL && fallbackL.timeline) {
           timelineData = fallbackL.timeline;
-          timelineLabel = `${layerObj.module_name} (代表 Step 时间轴)`;
+          timelineLabel = `${layerObj.module_name} (Representative Step)`;
         }
       } else {
         timelineLabel = layerObj.module_name;
@@ -1300,10 +1351,10 @@
     }
 
     const jumpOpts = [
-      `<optgroup label="按层类型聚合（跨同类型层求均值）">`,
-      ...vd.layer_types.map((t) => `<option value="${escHtml(t.key)}" ${t.key === key ? "selected" : ""}>${escHtml(t.label)} (×${t.count} · 均值 ${fmtUs(t.avg_dur_us)})</option>`),
+      `<optgroup label="Layer Types (averaged across matching layers)">`,
+      ...vd.layer_types.map((t) => `<option value="${escHtml(t.key)}" ${t.key === key ? "selected" : ""}>${escHtml(t.label)} (×${t.count} · avg ${fmtUs(t.avg_dur_us)})</option>`),
       `</optgroup>`,
-      `<optgroup label="逐层精确视图">`,
+      `<optgroup label="Individual Layers">`,
       ...vd.layers.map((l) => `<option value="${escHtml(l.key)}" ${l.key === key ? "selected" : ""}>${escHtml(l.label)} · ${escHtml(l.layer_type)} · ${fmtUs(l.dur_us)} (${fmtPct(l.e2e_ratio_pct, 2)})</option>`),
       `</optgroup>`,
     ].join("");
@@ -1317,7 +1368,7 @@
     }
 
     const titleText = isTypeView
-      ? `${typeObj.label} · 典型单层均值 (×${typeObj.count} 层)`
+      ? `${typeObj.label} · Typical Layer Average (×${typeObj.count} layers)`
       : `${layerObj.module_name} (${layerObj.layer_type})`;
     const badgeColor = isTypeView ? typeObj.color : (rep.layer_type_meta[layerObj.layer_type] || { color: "#475569" }).color;
 
@@ -1331,29 +1382,29 @@
 
     const extraKpi = isTypeView
       ? `<div class="kpi-card">
-           <div class="kpi-label">同类全部层合计 E2E</div>
-           <div class="kpi-value" style="color:${badgeColor};">${typeObj.total_e2e_ratio_pct.toFixed(2)}%</div>
-           <div class="kpi-sub">×${typeObj.count} 层合计 ${fmtMs(typeObj.total_dur_ms)} · 最慢 ${typeObj.max_layer.label} (${fmtUs(typeObj.max_layer.dur_us)})</div>
+           <div class="kpi-label">Group Total E2E %</div>
+           <div class="kpi-value" style="color:${badgeColor};">${fmtPct(typeObj.total_e2e_ratio_pct, 2)}</div>
+           <div class="kpi-sub">×${typeObj.count} layers total ${fmtMs(typeObj.total_dur_ms)} · Slowest ${escHtml(typeObj.max_layer.label)} (${fmtUs(typeObj.max_layer.dur_us)})</div>
          </div>`
       : `<div class="kpi-card">
-           <div class="kpi-label">层内效率诊断</div>
+           <div class="kpi-label">Layer Efficiency Diagnosis</div>
            <div class="kpi-value" style="font-size:17px;">${escHtml(layerObj.bottleneck_resource || "—")}</div>
            <div class="kpi-sub">
              Roofline Eff: ${layerObj.roofline_efficiency !== null ? layerObj.roofline_efficiency + "%" : "—"}
-             · IO 放大: ${layerObj.io_amplification !== null ? layerObj.io_amplification + "×" : "—"}
+             · IO Amp: ${layerObj.io_amplification !== null ? layerObj.io_amplification + "×" : "—"}
            </div>
          </div>`;
 
     const memberLinksHtml = isTypeView
       ? `<div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-bottom:14px;">
-           <span style="font-size:12px; color:#64748b; font-weight:600;">下钻具体单层：</span>
+           <span style="font-size:12px; color:#64748b; font-weight:600;">Inspect individual layer:</span>
            ${typeObj.layer_keys.slice(0, 24).map((lk) => {
              const l = vd.layers.find((x) => x.key === lk);
              if (!l) return "";
              const isMax = lk === typeObj.max_layer.key;
              return `<button type="button" class="chip" style="${isMax ? "border-color:#f59e0b; background:#fffbeb; color:#b45309;" : ""}" data-open-layer="${escHtml(lk)}">${escHtml(l.label)} (${fmtUs(l.dur_us)})</button>`;
            }).join("")}
-           ${typeObj.layer_keys.length > 24 ? `<span style="font-size:11.5px; color:#94a3b8;">... 共 ${typeObj.layer_keys.length} 层（可从顶部下拉框直达）</span>` : ""}
+           ${typeObj.layer_keys.length > 24 ? `<span style="font-size:11.5px; color:#94a3b8;">... ${typeObj.layer_keys.length} layers total (use top selector to jump)</span>` : ""}
          </div>`
       : "";
 
@@ -1374,10 +1425,10 @@
           </span>
         </div>
         <div class="breadcrumb-nav">
-          ${prevKey ? `<button type="button" class="btn btn-sm" id="btn-prev-layer">‹ 上一层</button>` : ""}
-          <label class="sr-only" for="ctrl-layer-jump">跳转到层或层类型</label>
+          ${prevKey ? `<button type="button" class="btn btn-sm" id="btn-prev-layer">‹ Prev Layer</button>` : ""}
+          <label class="sr-only" for="ctrl-layer-jump">Jump to layer or layer type</label>
           <select id="ctrl-layer-jump" class="ctrl-select" style="max-width:290px;">${jumpOpts}</select>
-          ${nextKey ? `<button type="button" class="btn btn-sm" id="btn-next-layer">下一层 ›</button>` : ""}
+          ${nextKey ? `<button type="button" class="btn btn-sm" id="btn-next-layer">Next Layer ›</button>` : ""}
         </div>
       </div>
 
@@ -1385,22 +1436,22 @@
 
       <div class="kpi-grid">
         <div class="kpi-card">
-          <div class="kpi-label">${isTypeView ? "单层平均耗时" : "本层耗时"}</div>
+          <div class="kpi-label">${isTypeView ? "Avg Layer Duration" : "Layer Duration"}</div>
           <div class="kpi-value">${fmtUs(durUs)}</div>
           <div class="kpi-sub">Active ${fmtUs(activeUs)} · Bubble ${fmtUs(bubbleUs)} (${fmtPct(bubblePct)})</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-label">单层占 Model-E2E</div>
+          <div class="kpi-label">Share of Model-E2E</div>
           <div class="kpi-value" style="color:#0f172a;">${fmtPct(e2ePct, 2)}</div>
-          <div class="kpi-sub">主网 E2E ${fmtMs(vd.summary.main_e2e_ms)}</div>
+          <div class="kpi-sub">Main Model E2E ${vd.summary.main_e2e_ms !== null && vd.summary.main_e2e_ms !== undefined ? fmtMs(vd.summary.main_e2e_ms) : "Unavailable"}</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-label">本层 Est.MBU (HBM)</div>
+          <div class="kpi-label">Layer Est.MBU (HBM)</div>
           <div class="kpi-value" style="color:#2563eb;">${fmtPct(mbu, 2)}</div>
           <div class="kpi-bar"><div class="kpi-bar-fill" style="width:${Math.min(100, mbu || 0)}%; background:#2563eb;"></div></div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-label">本层 MFU Total</div>
+          <div class="kpi-label">Layer MFU Total</div>
           <div class="kpi-value" style="color:#059669;">${fmtPct(mfu, 2)}</div>
           <div class="kpi-bar"><div class="kpi-bar-fill" style="width:${Math.min(100, mfu || 0)}%; background:#059669;"></div></div>
         </div>
@@ -1410,14 +1461,14 @@
       <div class="card">
         <div class="card-header">
           <div class="card-title-group">
-            <div class="card-title">Layer 内算子 Sorted 耗时统计 · MBU / MFU · Layerwise & Model-E2E 占比</div>
-            <div class="card-subtitle">点击任意算子行展开 Level 3 底层 CUDA Kernel（含 Grid / Block / Regs / SMem）并与下方时间轴同步高亮</div>
+            <div class="card-title">Sorted Layer Operators · MBU / MFU · Layerwise &amp; Model-E2E Share</div>
+            <div class="card-subtitle">Click any operator row to expand Level 3 GPU events (Grid / Block / Regs / SMem) and highlight the timeline below</div>
           </div>
           ${!isTypeView ? `
             <div class="card-actions">
               <div class="seg-group">
-                <button type="button" class="seg-btn ${state.layerOpMode === "sorted" ? "active" : ""}" data-opmode="sorted">按 Op 合并排序 (Sorted)</button>
-                <button type="button" class="seg-btn ${state.layerOpMode === "ordered" ? "active" : ""}" data-opmode="ordered">按调用顺序 (Execution Order)</button>
+                <button type="button" class="seg-btn ${state.layerOpMode === "sorted" ? "active" : ""}" data-opmode="sorted">Grouped &amp; Sorted</button>
+                <button type="button" class="seg-btn ${state.layerOpMode === "ordered" ? "active" : ""}" data-opmode="ordered">Execution Order</button>
               </div>
             </div>` : ""}
         </div>
@@ -1428,8 +1479,8 @@
         <div class="card" style="margin-bottom:0;">
           <div class="card-header">
             <div class="card-title-group">
-              <div class="card-title">本层算子 Roofline 分布</div>
-              <div class="card-subtitle">仅展示本层含计算量的算子 · 点大小 ∝ 层内耗时</div>
+              <div class="card-title">Layer Operator Roofline</div>
+              <div class="card-subtitle">Operators with valid FLOPs &amp; HBM bytes · Bubble area ∝ layer duration</div>
             </div>
             <div class="seg-group">
               <button type="button" class="seg-btn ${state.ceilingMode === "bf16" ? "active" : ""}" data-ceil="bf16">BF16</button>
@@ -1444,8 +1495,8 @@
         <div class="card" style="margin-bottom:0;">
           <div class="card-header">
             <div class="card-title-group">
-              <div class="card-title">本层模块耗时拆解</div>
-              <div class="card-subtitle">按子模块汇总层内耗时与占比</div>
+              <div class="card-title">Layer Module Breakdown</div>
+              <div class="card-subtitle">Aggregated latency and share by submodule</div>
             </div>
           </div>
           <div class="card-body" id="layer-mod-breakdown"></div>
@@ -1455,8 +1506,8 @@
       <div class="card" style="margin-top:18px;">
         <div class="card-header">
           <div class="card-title-group">
-            <div class="card-title">Layer 聚焦时间轴（Layer → Op → GPU Stream CUDA Kernels）</div>
-            <div class="card-subtitle">直观看清底层 Kernel 串并行、多流 Overlap 与 Kernel 间空泡 Gap</div>
+            <div class="card-title">Focused Layer Timeline (Layer → Op → GPU Stream Events)</div>
+            <div class="card-subtitle">Inspect kernel serialization, multi-stream overlap, and inter-kernel bubbles</div>
           </div>
         </div>
         <div class="card-body-flush" id="layer-timeline"></div>
@@ -1526,9 +1577,9 @@
           <div class="tooltip-title">${escHtml(p.label)}</div>
           <div class="tooltip-sub">${escHtml(p.op_name)}</div>
           <div class="tooltip-grid">
-            <span class="tooltip-k">层内耗时</span><span class="tooltip-v">${fmtUs(p.dur_us)} (${p.layer_pct.toFixed(1)}%)</span>
-            <span class="tooltip-k">占 Model E2E</span><span class="tooltip-v">${p.e2e_pct.toFixed(2)}%</span>
-            <span class="tooltip-k">AI / 算力</span><span class="tooltip-v">${p.ai.toFixed(1)} F/B · ${p.achieved_tflops.toFixed(1)} TF/s</span>
+            <span class="tooltip-k">Layer Duration</span><span class="tooltip-v">${fmtUs(p.dur_us)} (${fmtPct(p.layer_pct, 1)})</span>
+            <span class="tooltip-k">Model E2E %</span><span class="tooltip-v">${fmtPct(p.e2e_pct, 2)}</span>
+            <span class="tooltip-k">AI / Compute</span><span class="tooltip-v">${p.ai.toFixed(1)} F/B · ${p.achieved_tflops.toFixed(1)} TF/s</span>
             <span class="tooltip-k">MBU / MFU</span><span class="tooltip-v">${fmtPct(p.mbu)} / ${fmtPct(p.mfu)}</span>
           </div>
         `);
@@ -1546,13 +1597,16 @@
 
     const modSums = {};
     groupedForRf.forEach((o) => {
-      modSums[o.module] = (modSums[o.module] || 0) + o.dur_us;
+      if (o.dur_us !== null && o.dur_us !== undefined) {
+        modSums[o.module] = (modSums[o.module] || 0) + o.dur_us;
+      }
     });
     const modEntries = Object.entries(modSums).sort((a, b) => b[1] - a[1]);
-    const totalModUs = Math.max(durUs, modEntries.reduce((a, b) => a + b[1], 0), 1e-6);
+    const durDenom = durUs || 0;
+    const totalModUs = Math.max(durDenom, modEntries.reduce((a, b) => a + b[1], 0), 1e-6);
     const modHtml = modEntries
       .map(([m, us]) => {
-        const pct = (us / durUs) * 100;
+        const pct = durDenom > 0 ? (us / durDenom) * 100 : 0;
         const mm = moduleMeta(m);
         return `
           <div style="margin-bottom:12px;">
@@ -1570,7 +1624,7 @@
       .join("");
     const bubbleRow = `
       <div style="margin-top:16px; padding-top:12px; border-top:1px dashed #e2e8f0; display:flex; justify-content:space-between; font-size:12px; color:#64748b;">
-        <span>Kernel 间空泡 / Bubble (Span − Active)</span>
+        <span>Inter-Kernel Bubble (Span − Active)</span>
         <span class="num"><strong>${fmtUs(bubbleUs)}</strong> (${fmtPct(bubblePct)})</span>
       </div>
     `;
@@ -1598,21 +1652,22 @@
             <div class="tooltip-title">${escHtml(o.friendly_name)}</div>
             <div class="tooltip-sub">${escHtml(o.op_name)} · ${escHtml(o.module)}</div>
             <div class="tooltip-grid">
-              <span class="tooltip-k">相对起始</span><span class="tooltip-v">+${fmtUs(o.rel_ts_us)}</span>
-              <span class="tooltip-k">耗时</span><span class="tooltip-v">${fmtUs(o.dur_us)}</span>
+              <span class="tooltip-k">Rel. Start</span><span class="tooltip-v">+${fmtUs(o.rel_ts_us)}</span>
+              <span class="tooltip-k">Duration</span><span class="tooltip-v">${fmtUs(o.dur_us)}</span>
               <span class="tooltip-k">Est.MBU</span><span class="tooltip-v">${o.mbu !== null && o.mbu !== undefined ? (o.mbu * 100).toFixed(1) + "%" : "—"}</span>
               <span class="tooltip-k">MFU</span><span class="tooltip-v">${o.mfu !== null && o.mfu !== undefined ? (o.mfu * 100).toFixed(1) + "%" : "—"}</span>
             </div>
           `);
         } else {
           const k = hit.data;
+          const kindLabel = k.cat === "gpu_memcpy" ? "GPU Memcpy" : k.cat === "gpu_memset" ? "GPU Memset" : "CUDA Kernel";
           showTooltip(evt, `
             <div class="tooltip-title">${escHtml(k.short_name)}</div>
-            <div class="tooltip-sub">${escHtml(k.full_name || k.name || "")}</div>
+            <div class="tooltip-sub">${escHtml(kindLabel)} · ${escHtml(k.full_name || k.name || "")}</div>
             <div class="tooltip-grid">
               <span class="tooltip-k">Stream</span><span class="tooltip-v">${k.stream}</span>
-              <span class="tooltip-k">相对起始</span><span class="tooltip-v">+${fmtUs(k.rel_ts_us)}</span>
-              <span class="tooltip-k">耗时</span><span class="tooltip-v">${fmtUs(k.dur_us)}</span>
+              <span class="tooltip-k">Rel. Start</span><span class="tooltip-v">+${fmtUs(k.rel_ts_us)}</span>
+              <span class="tooltip-k">Duration</span><span class="tooltip-v">${fmtUs(k.dur_us)}</span>
               <span class="tooltip-k">Grid / Block</span><span class="tooltip-v">${k.grid ? `[${k.grid.join(",")}]` : "—"} / ${k.block ? `[${k.block.join(",")}]` : "—"}</span>
             </div>
           `);
@@ -1625,7 +1680,14 @@
     renderTopbar();
     const mainEl = document.getElementById("app-main");
     if (!state.report) {
-      mainEl.innerHTML = `<div class="card"><div class="empty-state">未加载任何 Profiling 数据。</div></div>`;
+      if (state.initialError) {
+        const hint = state.runs.length > 1
+          ? " Use the run selector in the top bar to switch to another available run."
+          : "";
+        mainEl.innerHTML = `<div class="card"><div class="empty-state" style="color:#dc2626;"><strong>Error loading report:</strong> ${escHtml(state.initialError)}${hint}</div></div>`;
+      } else {
+        mainEl.innerHTML = `<div class="card"><div class="empty-state">No profiling data loaded.</div></div>`;
+      }
       return;
     }
     if (state.view === "layer" && state.targetLayerKey) {
@@ -1642,6 +1704,9 @@
         state.report.server_run_id ||
         state.report.run_dir_name;
       state.ceilingMode = state.report.phase === "Prefill" ? "fp8" : "bf16";
+      render();
+    } else if (state.initialError) {
+      state.currentRunId = window.__INITIAL_RUN_ID__ || (state.runs[0] ? state.runs[0].id : null);
       render();
     } else if (state.runs.length > 0) {
       loadRun(state.runs[0].id);

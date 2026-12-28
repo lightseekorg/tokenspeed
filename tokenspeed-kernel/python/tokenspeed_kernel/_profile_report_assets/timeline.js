@@ -2,11 +2,12 @@
  * Tracks:
  *   1. Layer Span (wall time)
  *   2. TokenSpeed Op Track (colored by module, shows MFU/MBU on hover)
- *   3. GPU Stream CUDA Kernels / Memcpy (one lane per CUDA stream)
+ *   3. GPU Stream CUDA Kernels / Memcpy / Memset (one lane per CUDA stream)
  */
 
 window.TSTimeline = (function () {
   function fmtUs(us) {
+    if (us === null || us === undefined || isNaN(us)) return "—";
     if (us >= 1000) return (us / 1000).toFixed(2) + " ms";
     if (us >= 10) return us.toFixed(1) + " µs";
     return us.toFixed(2) + " µs";
@@ -21,6 +22,12 @@ window.TSTimeline = (function () {
       .replace(/'/g, "&#39;");
   }
 
+  function kernelKindLabel(cat) {
+    if (cat === "gpu_memcpy") return "GPU Memcpy";
+    if (cat === "gpu_memset") return "GPU Memset";
+    return "CUDA Kernel";
+  }
+
   function create(container, options) {
     const {
       timeline,
@@ -32,7 +39,7 @@ window.TSTimeline = (function () {
 
     container.innerHTML = "";
     if (!timeline || !timeline.dur_us || timeline.dur_us <= 0) {
-      container.innerHTML = `<div class="empty-state">当前视图无时间轴明细（未检测到对应的 <code>cupti.trace.json.gz</code> 事件）。</div>`;
+      container.innerHTML = `<div class="empty-state">No timeline details are available for this view (no matching <code>cupti.trace.json.gz</code> events were found).</div>`;
       return null;
     }
 
@@ -42,27 +49,59 @@ window.TSTimeline = (function () {
     const streams = Array.from(new Set(kernels.map((k) => k.stream ?? 0))).sort((a, b) => a - b);
     if (!streams.length) streams.push(0);
 
+    // Chronological event index for keyboard navigation across ops and GPU launches.
+    const navItems = [
+      ...ops.map((o, idx) => ({
+        kind: "op",
+        data: o,
+        t0: o.rel_ts_us ?? 0,
+        dur: o.dur_us ?? 0,
+        label: `[Op] ${o.friendly_name} (+${fmtUs(o.rel_ts_us)}, ${fmtUs(o.dur_us)})`,
+        order: 0,
+        idx,
+      })),
+      ...kernels.map((k, idx) => ({
+        kind: "kernel",
+        data: k,
+        t0: k.rel_ts_us ?? 0,
+        dur: k.dur_us ?? 0,
+        label: `[${kernelKindLabel(k.cat)} S${k.stream ?? 0}] ${k.short_name} (+${fmtUs(k.rel_ts_us)}, ${fmtUs(k.dur_us)})`,
+        order: 1,
+        idx,
+      })),
+    ].sort((a, b) => a.t0 - b.t0 || a.order - b.order || a.idx - b.idx);
+
     let viewStart = 0;
     let viewEnd = totalDur;
     let highlightOpName = null;
     let selectedItem = null;
+    let selectedNavIdx = -1;
     let isDragging = false;
     let dragStartX = 0;
     let dragStartView0 = 0;
     let dragStartView1 = 0;
 
+    const eventSelectOpts = [
+      `<option value="-1">Select timeline event (${navItems.length})...</option>`,
+      ...navItems.map((it, i) => `<option value="${i}">${escHtml(it.label)}</option>`),
+    ].join("");
+
     const toolbar = document.createElement("div");
     toolbar.className = "timeline-toolbar";
     toolbar.innerHTML = `
       <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
-        <span style="font-weight:700; font-size:12.5px; color:#0f172a;">聚焦时间轴 · ${escHtml(layerLabel)}</span>
+        <span style="font-weight:700; font-size:12.5px; color:#0f172a;">Focused Timeline · ${escHtml(layerLabel)}</span>
         <span class="num" style="font-size:11.5px; color:#64748b;" data-role="span-info"></span>
       </div>
-      <div style="display:flex; align-items:center; gap:6px;">
-        <span style="font-size:11px; color:#64748b;">滚轮缩放 · 拖拽平移 · 点击块联动表格</span>
-        <button type="button" class="btn btn-sm" data-act="zoom-in">放大 +</button>
-        <button type="button" class="btn btn-sm" data-act="zoom-out">缩小 −</button>
-        <button type="button" class="btn btn-sm" data-act="reset">重置视图</button>
+      <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+        <span style="font-size:11px; color:#64748b;">Scroll to zoom · Drag to pan · Arrow keys or list to inspect</span>
+        <button type="button" class="btn btn-sm" data-act="prev-event" title="Previous event (Left Arrow)">‹ Prev</button>
+        <label class="sr-only" for="tl-event-select">Inspect timeline event</label>
+        <select id="tl-event-select" class="ctrl-select" style="max-width:250px; height:26px; font-size:11.5px;" data-role="event-select">${eventSelectOpts}</select>
+        <button type="button" class="btn btn-sm" data-act="next-event" title="Next event (Right Arrow)">Next ›</button>
+        <button type="button" class="btn btn-sm" data-act="zoom-in">Zoom In +</button>
+        <button type="button" class="btn btn-sm" data-act="zoom-out">Zoom Out −</button>
+        <button type="button" class="btn btn-sm" data-act="reset">Reset View</button>
       </div>
     `;
 
@@ -70,17 +109,26 @@ window.TSTimeline = (function () {
     canvasWrap.className = "timeline-canvas-wrap";
     const canvas = document.createElement("canvas");
     canvas.className = "timeline-canvas";
+    canvas.tabIndex = 0;
+    canvas.setAttribute("role", "application");
+    canvas.setAttribute(
+      "aria-label",
+      `Focused timeline for ${layerLabel}. Use Left and Right arrows to step through events, plus and minus to zoom, 0 to reset.`
+    );
     canvasWrap.appendChild(canvas);
 
     const inspector = document.createElement("div");
     inspector.className = "timeline-inspector";
-    inspector.innerHTML = `<span>点击时间轴上的任意 <strong>Op</strong> 或 <strong>CUDA Kernel</strong> 查看参数详情与同步高亮。</span>`;
+    inspector.setAttribute("aria-live", "polite");
+    const defaultInspectorHtml = `<span>Click any <strong>Op</strong> or <strong>GPU Event</strong> on the timeline (or use the event selector / Left and Right arrow keys) to inspect details and highlight the table.</span>`;
+    inspector.innerHTML = defaultInspectorHtml;
 
     container.appendChild(toolbar);
     container.appendChild(canvasWrap);
     container.appendChild(inspector);
 
     const spanInfoEl = toolbar.querySelector('[data-role="span-info"]');
+    const eventSelectEl = toolbar.querySelector('[data-role="event-select"]');
 
     const LABEL_W = 112;
     const RULER_H = 26;
@@ -116,6 +164,79 @@ window.TSTimeline = (function () {
       };
     }
 
+    function ensureVisible(t0, dur) {
+      const t1 = t0 + dur;
+      if (t0 >= viewStart && t1 <= viewEnd) return;
+      const span = Math.max(1e-3, viewEnd - viewStart);
+      if (dur > span) {
+        viewStart = Math.max(0, t0);
+        viewEnd = Math.min(totalDur, t1);
+        return;
+      }
+      const mid = t0 + 0.5 * dur;
+      viewStart = Math.max(0, mid - 0.5 * span);
+      viewEnd = Math.min(totalDur, viewStart + span);
+      if (viewEnd - viewStart < span) {
+        viewStart = Math.max(0, viewEnd - span);
+      }
+    }
+
+    function applySelection(hit, { panIntoView = false } = {}) {
+      selectedItem = hit;
+      if (hit) {
+        selectedNavIdx = navItems.findIndex(
+          (it) => it.kind === hit.kind && it.data === hit.data
+        );
+      } else {
+        selectedNavIdx = -1;
+      }
+      if (eventSelectEl) {
+        eventSelectEl.value = String(selectedNavIdx);
+      }
+      if (hit && hit.kind === "op") {
+        const o = hit.data;
+        highlightOpName = o.op_name;
+        if (panIntoView) ensureVisible(o.rel_ts_us ?? 0, o.dur_us ?? 0);
+        const mfuStr = o.mfu !== null && o.mfu !== undefined ? (o.mfu * 100).toFixed(2) + "%" : "—";
+        const mbuStr = o.mbu !== null && o.mbu !== undefined ? (o.mbu * 100).toFixed(2) + "%" : "—";
+        inspector.innerHTML = `
+          <div><strong>Op:</strong> ${escHtml(o.friendly_name)} <span class="op-raw">(${escHtml(o.op_name)})</span> · <strong>Module:</strong> ${escHtml(o.module)}</div>
+          <div class="num">Start +${fmtUs(o.rel_ts_us)} · Duration <strong>${fmtUs(o.dur_us)}</strong> · MFU <strong>${mfuStr}</strong> · Est.MBU <strong>${mbuStr}</strong></div>
+        `;
+        if (onSelectOp) onSelectOp(o.op_name);
+      } else if (hit && hit.kind === "kernel") {
+        const k = hit.data;
+        if (panIntoView) ensureVisible(k.rel_ts_us ?? 0, k.dur_us ?? 0);
+        const gridStr = k.grid ? `[${k.grid.join(",")}]` : "—";
+        const blkStr = k.block ? `[${k.block.join(",")}]` : "—";
+        const fullName = k.full_name || k.name || k.short_name || "";
+        const kindLabel = kernelKindLabel(k.cat);
+        inspector.innerHTML = `
+          <div><strong>${escHtml(kindLabel)}:</strong> <span class="kernel-name-mono" title="${escHtml(fullName)}">${escHtml(k.short_name)}</span></div>
+          <div class="num">Stream ${escHtml(k.stream)} · Start +${fmtUs(k.rel_ts_us)} · Duration <strong>${fmtUs(k.dur_us)}</strong> · Grid ${escHtml(gridStr)} · Block ${escHtml(blkStr)} · Regs ${escHtml(k.regs ?? "—")} · SMem ${escHtml(k.smem ?? "—")}B</div>
+        `;
+      } else {
+        highlightOpName = null;
+        inspector.innerHTML = defaultInspectorHtml;
+        if (onSelectOp) onSelectOp(null);
+      }
+      draw();
+    }
+
+    function stepSelection(delta) {
+      if (!navItems.length) return;
+      let nextIdx = selectedNavIdx + delta;
+      if (selectedNavIdx < 0) {
+        nextIdx = delta > 0 ? 0 : navItems.length - 1;
+      } else if (nextIdx < 0) {
+        nextIdx = navItems.length - 1;
+      } else if (nextIdx >= navItems.length) {
+        nextIdx = 0;
+      }
+      const item = navItems[nextIdx];
+      applySelection({ kind: item.kind, data: item.data }, { panIntoView: true });
+    }
+
     function draw() {
       const dpr = window.devicePixelRatio || 1;
       const wrapRect = canvasWrap.getBoundingClientRect();
@@ -136,7 +257,7 @@ window.TSTimeline = (function () {
       const span = Math.max(1e-3, viewEnd - viewStart);
       const tToX = (t) => plotX + ((t - viewStart) / span) * plotW;
 
-      spanInfoEl.textContent = `窗口 [${fmtUs(viewStart)} .. ${fmtUs(viewEnd)}] · 跨度 ${fmtUs(span)} · ${ops.length} Ops / ${kernels.length} Kernels`;
+      spanInfoEl.textContent = `Window [${fmtUs(viewStart)} .. ${fmtUs(viewEnd)}] · Span ${fmtUs(span)} · ${ops.length} Ops / ${kernels.length} GPU Events`;
 
       ctx.fillStyle = "#ffffff";
       ctx.fillRect(0, 0, width, totalH);
@@ -271,9 +392,10 @@ window.TSTimeline = (function () {
         const x1 = Math.min(plotX + plotW, tToX(t1));
         const w = Math.max(1.4, x1 - x0);
         const isMemcpy = k.cat === "gpu_memcpy";
+        const isMemset = k.cat === "gpu_memset";
         const isSel = selectedItem && selectedItem.kind === "kernel" && selectedItem.data === k;
 
-        ctx.fillStyle = isMemcpy ? "#f59e0b" : "#334155";
+        ctx.fillStyle = isMemcpy ? "#f59e0b" : isMemset ? "#0891b2" : "#334155";
         ctx.globalAlpha = isSel ? 1.0 : 0.82;
         ctx.fillRect(x0, tr.y + 3, w, tr.h - 6);
         ctx.globalAlpha = 1;
@@ -373,42 +495,55 @@ window.TSTimeline = (function () {
 
     canvas.addEventListener("click", (evt) => {
       if (Math.abs(evt.clientX - dragStartX) > 4) return;
+      canvas.focus();
       const hit = hitTest(evt);
-      selectedItem = hit;
-      if (hit && hit.kind === "op") {
-        const o = hit.data;
-        highlightOpName = o.op_name;
-        const mfuStr = o.mfu !== null && o.mfu !== undefined ? (o.mfu * 100).toFixed(2) + "%" : "—";
-        const mbuStr = o.mbu !== null && o.mbu !== undefined ? (o.mbu * 100).toFixed(2) + "%" : "—";
-        inspector.innerHTML = `
-          <div><strong>Op:</strong> ${escHtml(o.friendly_name)} <span class="op-raw">(${escHtml(o.op_name)})</span> · <strong>模块:</strong> ${escHtml(o.module)}</div>
-          <div class="num">起始 +${fmtUs(o.rel_ts_us)} · 耗时 <strong>${fmtUs(o.dur_us)}</strong> · MFU <strong>${mfuStr}</strong> · Est.MBU <strong>${mbuStr}</strong></div>
-        `;
-        if (onSelectOp) onSelectOp(o.op_name);
-      } else if (hit && hit.kind === "kernel") {
-        const k = hit.data;
-        const gridStr = k.grid ? `[${k.grid.join(",")}]` : "—";
-        const blkStr = k.block ? `[${k.block.join(",")}]` : "—";
-        const fullName = k.full_name || k.name || k.short_name || "";
-        inspector.innerHTML = `
-          <div><strong>CUDA Kernel:</strong> <span class="kernel-name-mono" title="${escHtml(fullName)}">${escHtml(k.short_name)}</span></div>
-          <div class="num">Stream ${escHtml(k.stream)} · 起始 +${fmtUs(k.rel_ts_us)} · 耗时 <strong>${fmtUs(k.dur_us)}</strong> · Grid ${escHtml(gridStr)} · Block ${escHtml(blkStr)} · Regs ${escHtml(k.regs ?? "—")} · SMem ${escHtml(k.smem ?? "—")}B</div>
-        `;
-      } else {
-        highlightOpName = null;
-        if (onSelectOp) onSelectOp(null);
-      }
-      draw();
+      applySelection(hit);
     });
+
+    canvas.addEventListener("keydown", (evt) => {
+      if (evt.key === "ArrowRight") {
+        evt.preventDefault();
+        stepSelection(1);
+      } else if (evt.key === "ArrowLeft") {
+        evt.preventDefault();
+        stepSelection(-1);
+      } else if (evt.key === "+" || evt.key === "=") {
+        evt.preventDefault();
+        zoomAt(0.65, 0.5);
+      } else if (evt.key === "-" || evt.key === "_") {
+        evt.preventDefault();
+        zoomAt(1.5, 0.5);
+      } else if (evt.key === "0") {
+        evt.preventDefault();
+        viewStart = 0;
+        viewEnd = totalDur;
+        applySelection(null);
+      } else if (evt.key === "Escape") {
+        evt.preventDefault();
+        applySelection(null);
+      }
+    });
+
+    toolbar.querySelector('[data-act="prev-event"]').addEventListener("click", () => stepSelection(-1));
+    toolbar.querySelector('[data-act="next-event"]').addEventListener("click", () => stepSelection(1));
+    if (eventSelectEl) {
+      eventSelectEl.addEventListener("change", (evt) => {
+        const idx = parseInt(evt.target.value, 10);
+        if (!isNaN(idx) && idx >= 0 && idx < navItems.length) {
+          const item = navItems[idx];
+          applySelection({ kind: item.kind, data: item.data }, { panIntoView: true });
+        } else {
+          applySelection(null);
+        }
+      });
+    }
 
     toolbar.querySelector('[data-act="zoom-in"]').addEventListener("click", () => zoomAt(0.65, 0.5));
     toolbar.querySelector('[data-act="zoom-out"]').addEventListener("click", () => zoomAt(1.5, 0.5));
     toolbar.querySelector('[data-act="reset"]').addEventListener("click", () => {
       viewStart = 0;
       viewEnd = totalDur;
-      highlightOpName = null;
-      selectedItem = null;
-      draw();
+      applySelection(null);
     });
 
     const ro = new ResizeObserver(() => draw());

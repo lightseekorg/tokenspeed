@@ -2153,3 +2153,668 @@ def test_python_m_cli_loads_external_semantics_without_double_import(
     )
     assert l0["layer_type"] == "CustomBlock"
     assert l0["ops_grouped"][0]["friendly_name"] == "Plugin MoE Experts"
+
+
+def test_unavailable_timings_excluded_from_averages_and_denominators(
+    tmp_path: Path,
+) -> None:
+    util_dir = tmp_path / "unavail_time" / "utilization"
+    util_dir.mkdir(parents=True)
+    model_lbl = "layer=None | DemoModel.forward | rank=0 iter=0 call=0 | ts.profile/u/0/layer/0/None/0/None"
+    l0_lbl = "layer=0 | model.layers.0 | rank=0 iter=0 call=0 | ts.profile/u/0/layer/0/0/0/None"
+    op_lbl = "layer=0 | op=gemm.mm | rank=0 iter=0 call=0 | ts.profile/u/0/op/0/0/0/0"
+    payload = {
+        "schema": "tokenspeed.cupti_utilization/v1",
+        "run_id": "unavail-time",
+        "rank": 0,
+        "hardware": {
+            "name": "Test GPU",
+            "hbm_bytes_per_second": 4.0e12,
+            "compute_flops_per_second": {"bf16_tensor": 800.0e12},
+        },
+        "scopes": [
+            # Step 0: valid model (610 us) and valid layer (510 us)
+            {
+                "kind": "layer",
+                "trace_label": model_lbl,
+                "layer_id": None,
+                "occurrence": 0,
+                "iter_id": 0,
+                "step_id": "s0",
+                "gpu_duration_ns": 610_000.0,
+                "gpu_active_ns": 600_000.0,
+                "useful_flops": 2.0e10,
+                "estimated_hbm_bytes": 1.0e8,
+                "mfu_total": 0.25,
+                "estimated_mbu": 0.40,
+            },
+            {
+                "kind": "layer",
+                "trace_label": l0_lbl,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 0,
+                "step_id": "s0",
+                "gpu_duration_ns": 510_000.0,
+                "gpu_active_ns": 500_000.0,
+                "useful_flops": 2.0e10,
+                "estimated_hbm_bytes": 1.0e8,
+                "mfu_total": 0.25,
+                "estimated_mbu": 0.40,
+            },
+            {
+                "kind": "op",
+                "trace_label": op_lbl,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 0,
+                "step_id": "s0",
+                "gpu_duration_ns": 500_000.0,
+                "gpu_active_ns": 500_000.0,
+                "useful_flops": 2.0e10,
+                "estimated_hbm_bytes": 1.0e8,
+                "mfu_total": 0.25,
+                "estimated_mbu": 0.40,
+            },
+            # Step 1: model & layer timing unavailable (0 ns + reason)
+            {
+                "kind": "layer",
+                "trace_label": model_lbl,
+                "layer_id": None,
+                "occurrence": 0,
+                "iter_id": 1,
+                "step_id": "s1",
+                "gpu_duration_ns": 0.0,
+                "gpu_active_ns": 0.0,
+                "unavailable_reason": "missing_graph_node_activity",
+            },
+            {
+                "kind": "layer",
+                "trace_label": l0_lbl,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 1,
+                "step_id": "s1",
+                "gpu_duration_ns": 0.0,
+                "gpu_active_ns": 0.0,
+                "unavailable_reason": "missing_graph_node_activity",
+            },
+            {
+                "kind": "op",
+                "trace_label": op_lbl,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 1,
+                "step_id": "s1",
+                "gpu_duration_ns": 0.0,
+                "gpu_active_ns": 0.0,
+                "unavailable_reason": "missing_graph_node_activity",
+            },
+        ],
+    }
+    (util_dir / "rank-0.cupti-utilization.json").write_text(json.dumps(payload))
+    rep = build_collection_stats(tmp_path / "unavail_time")
+    all_v = rep["views"]["all"]
+    assert all_v["summary"]["main_e2e_ms"] == pytest.approx(0.61, abs=1e-3)
+    assert all_v["layers"][0]["dur_us"] == pytest.approx(510.0, abs=0.1)
+    assert all_v["layers"][0]["e2e_ratio_pct"] == pytest.approx(
+        510.0 / 610.0 * 100.0, abs=0.2
+    )
+    assert all_v["layers"][0]["ops_grouped"][0]["dur_us"] == pytest.approx(500.0)
+    # Unavailable step must report None E2E instead of 0 ms.
+    assert rep["views"]["s1"]["summary"]["main_e2e_ms"] is None
+
+
+def test_gpu_memset_included_in_op_kernels_and_timeline(tmp_path: Path) -> None:
+    util_dir = tmp_path / "memset_run" / "utilization"
+    util_dir.mkdir(parents=True)
+    l0_lbl = "layer=0 | model.layers.0 | rank=0 iter=0 call=0 | ts.profile/m/0/layer/0/0/0/None"
+    op_lbl = "layer=0 | op=memory.zero_buf | rank=0 iter=0 call=0 | ts.profile/m/0/op/0/0/0/0"
+    util_payload = {
+        "schema": "tokenspeed.cupti_utilization/v1",
+        "run_id": "memset-run",
+        "rank": 0,
+        "hardware": {"name": "Test GPU", "hbm_bytes_per_second": 4.0e12},
+        "scopes": [
+            {
+                "kind": "layer",
+                "trace_label": l0_lbl,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 0,
+                "step_id": "s0",
+                "gpu_duration_ns": 250_000.0,
+                "gpu_active_ns": 210_000.0,
+            },
+            {
+                "kind": "op",
+                "trace_label": op_lbl,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 0,
+                "step_id": "s0",
+                "gpu_duration_ns": 210_000.0,
+                "gpu_active_ns": 210_000.0,
+            },
+        ],
+    }
+    trace_payload = {
+        "traceEvents": [
+            {
+                "ph": "X",
+                "cat": "tokenspeed",
+                "tid": "Layer",
+                "ts": 1000.0,
+                "dur": 250.0,
+                "name": "L0",
+                "args": {"scope": l0_lbl, "step_id": "s0"},
+            },
+            {
+                "ph": "X",
+                "cat": "tokenspeed",
+                "tid": "Op",
+                "ts": 1010.0,
+                "dur": 210.0,
+                "name": "zero_buf",
+                "args": {"scope": op_lbl, "step_id": "s0"},
+            },
+            {
+                "ph": "X",
+                "cat": "gpu_memset",
+                "tid": "stream 7",
+                "ts": 1010.0,
+                "dur": 210.0,
+                "name": "cudaMemsetAsync",
+                "args": {"stream": 7, "bytes": 4096},
+            },
+        ]
+    }
+    (util_dir / "rank-0.cupti-utilization.json").write_text(json.dumps(util_payload))
+    with gzip.open(util_dir / "rank-0.cupti.trace.json.gz", "wt") as gz:
+        json.dump(trace_payload, gz)
+
+    rep = build_collection_stats(tmp_path / "memset_run")
+    l0 = rep["views"]["all"]["layers"][0]
+    op = l0["ops_grouped"][0]
+    assert len(op["kernels"]) == 1
+    assert op["kernels"][0]["cat"] == "gpu_memset"
+    assert op["kernel_sum_us"] == pytest.approx(210.0, abs=0.1)
+    assert len(l0["timeline"]["kernels"]) == 1
+    assert l0["timeline"]["kernels"][0]["cat"] == "gpu_memset"
+
+
+def test_repeated_scope_without_step_id_assigned_once_in_interval_and_fast_sweep(
+    tmp_path: Path,
+) -> None:
+    util_dir = tmp_path / "replay_owner" / "utilization"
+    util_dir.mkdir(parents=True)
+    l0_lbl = "layer=0 | model.layers.0 | rank=0 iter=0 call=0 | ts.profile/r/0/layer/0/0/0/None"
+    op_lbl = "layer=0 | op=gemm.mm | rank=0 iter=0 call=0 | ts.profile/r/0/op/0/0/0/0"
+    util_payload = {
+        "schema": "tokenspeed.cupti_utilization/v1",
+        "run_id": "replay-owner",
+        "rank": 0,
+        "hardware": {"name": "Test GPU"},
+        "scopes": [
+            {
+                "kind": "layer",
+                "trace_label": l0_lbl,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 0,
+                "step_id": "s0",
+                "gpu_duration_ns": 100_000.0,
+            },
+            {
+                "kind": "op",
+                "trace_label": op_lbl,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 0,
+                "step_id": "s0",
+                "gpu_duration_ns": 80_000.0,
+            },
+            {
+                "kind": "layer",
+                "trace_label": l0_lbl,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 1,
+                "step_id": "s1",
+                "gpu_duration_ns": 100_000.0,
+            },
+            {
+                "kind": "op",
+                "trace_label": op_lbl,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 1,
+                "step_id": "s1",
+                "gpu_duration_ns": 80_000.0,
+            },
+        ],
+    }
+    trace_payload = {
+        "traceEvents": [
+            {
+                "ph": "X",
+                "cat": "tokenspeed",
+                "tid": "Op",
+                "ts": 100.0,
+                "dur": 80.0,
+                "name": "mm",
+                "args": {"scope": op_lbl, "step_id": "s0"},
+            },
+            {
+                "ph": "X",
+                "cat": "kernel",
+                "tid": "stream 7",
+                "ts": 105.0,
+                "dur": 70.0,
+                "name": "gemm_k",
+                "args": {"stream": 7, "scope": op_lbl},
+            },
+            {
+                "ph": "X",
+                "cat": "tokenspeed",
+                "tid": "Op",
+                "ts": 500.0,
+                "dur": 80.0,
+                "name": "mm",
+                "args": {"scope": op_lbl, "step_id": "s1"},
+            },
+            {
+                "ph": "X",
+                "cat": "kernel",
+                "tid": "stream 7",
+                "ts": 505.0,
+                "dur": 70.0,
+                "name": "gemm_k",
+                "args": {"stream": 7, "scope": op_lbl},
+            },
+        ]
+    }
+    (util_dir / "rank-0.cupti-utilization.json").write_text(json.dumps(util_payload))
+    with gzip.open(util_dir / "rank-0.cupti.trace.json.gz", "wt") as gz:
+        json.dump(trace_payload, gz)
+
+    rep = build_collection_stats(tmp_path / "replay_owner")
+    # Each replay must get exactly 1 kernel launch, never 2.
+    assert (
+        rep["views"]["s0"]["layers"][0]["ops_grouped"][0]["kernels"][0]["calls"] == 1.0
+    )
+    assert (
+        rep["views"]["s1"]["layers"][0]["ops_grouped"][0]["kernels"][0]["calls"] == 1.0
+    )
+    assert (
+        rep["views"]["all"]["layers"][0]["ops_grouped"][0]["kernels"][0]["calls"] == 1.0
+    )
+
+
+def test_multimodel_same_layer_occ_no_duplication_and_module_path_distinction(
+    tmp_path: Path,
+) -> None:
+    util_dir = tmp_path / "mm_occ" / "utilization"
+    util_dir.mkdir(parents=True)
+    main_l0 = "layer=0 | model.layers.0 | rank=0 iter=0 call=0 | ts.profile/m/0/layer/0/0/0/None"
+    draft_l0 = "layer=0 | draft.layers.0 | rank=0 iter=0 call=0 | ts.profile/m/0/layer/0/0/0/None"
+    op_attn_out = (
+        "layer=0 | op=gemm.mm | rank=0 iter=0 call=0 | ts.profile/m/0/op/0/0/0/0"
+    )
+    op_mlp_out = (
+        "layer=0 | op=gemm.mm | rank=0 iter=0 call=1 | ts.profile/m/0/op/0/0/0/1"
+    )
+    op_draft = "layer=0 | op=gemm.mm | rank=0 iter=0 call=2 | ts.profile/m/0/op/0/0/0/2"
+    op_ambig = "layer=0 | op=gemm.mm | rank=0 iter=0 call=3 | ts.profile/m/0/op/0/0/0/3"
+    payload = {
+        "schema": "tokenspeed.cupti_utilization/v1",
+        "run_id": "mm-occ",
+        "rank": 0,
+        "hardware": {"name": "Test GPU"},
+        "scopes": [
+            {
+                "kind": "layer",
+                "trace_label": main_l0,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 0,
+                "step_id": "s0",
+                "model_name": "MainModel",
+                "gpu_duration_ns": 300_000.0,
+            },
+            {
+                "kind": "layer",
+                "trace_label": draft_l0,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 0,
+                "step_id": "s0",
+                "model_name": "DraftModel",
+                "gpu_duration_ns": 100_000.0,
+            },
+            {
+                "kind": "op",
+                "trace_label": op_attn_out,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 0,
+                "step_id": "s0",
+                "model_name": "MainModel",
+                "module_path": "self_attn.out_proj",
+                "gpu_duration_ns": 120_000.0,
+            },
+            {
+                "kind": "op",
+                "trace_label": op_mlp_out,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 0,
+                "step_id": "s0",
+                "model_name": "MainModel",
+                "module_path": "mlp.out_proj",
+                "gpu_duration_ns": 150_000.0,
+            },
+            {
+                "kind": "op",
+                "trace_label": op_draft,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 0,
+                "step_id": "s0",
+                "model_name": "DraftModel",
+                "module_path": "self_attn.out_proj",
+                "gpu_duration_ns": 90_000.0,
+            },
+            # Ambiguous op (no model_name, no trace): must not be copied into both layers.
+            {
+                "kind": "op",
+                "trace_label": op_ambig,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 0,
+                "step_id": "s0",
+                "gpu_duration_ns": 50_000.0,
+            },
+        ],
+    }
+    (util_dir / "rank-0.cupti-utilization.json").write_text(json.dumps(payload))
+    rep = build_collection_stats(tmp_path / "mm_occ")
+    layers = {ly["key"]: ly for ly in rep["views"]["all"]["layers"]}
+    main_ops = layers["model.layers.0"]["ops_grouped"]
+    draft_ops = layers["draft.layers.0"]["ops_grouped"]
+    # self_attn.out_proj (Attention) and mlp.out_proj (MLP / FFN) must remain distinct.
+    assert len(main_ops) == 2
+    assert {o["module"] for o in main_ops} == {"Attention", "MLP / FFN"}
+    assert len(draft_ops) == 1
+    assert draft_ops[0]["dur_us"] == pytest.approx(90.0)
+    # Ambiguous op appears exactly once globally (50 us), not duplicated across both layers.
+    ambig_global = [
+        o
+        for o in rep["views"]["all"]["global_ops"]
+        if o["primary_layer_type"] == "Ambiguous"
+    ]
+    assert len(ambig_global) == 1
+    assert ambig_global[0]["total_dur_us"] == pytest.approx(50.0)
+
+
+def test_partial_cost_no_extrapolation_layer_type_throughput_and_frequency_weighting(
+    tmp_path: Path,
+) -> None:
+    util_dir = tmp_path / "metrics_acc" / "utilization"
+    util_dir.mkdir(parents=True)
+    main_l0 = "layer=0 | model.layers.0 | rank=0 iter=0 call=0 | ts.profile/a/0/layer/0/0/0/None"
+    op_a = "layer=0 | op=gemm.mm | rank=0 iter=0 call=0 | ts.profile/a/0/op/0/0/0/0"
+    op_b = "layer=0 | op=gemm.mm | rank=0 iter=0 call=1 | ts.profile/a/0/op/0/0/0/1"
+    draft_l0_a = "layer=0 | draft.layers.0 | rank=0 iter=0 call=0 | ts.profile/a/0/layer/0/0/1/None"
+    draft_l0_b = "layer=0 | draft.layers.0 | rank=0 iter=0 call=1 | ts.profile/a/0/layer/0/0/2/None"
+    payload = {
+        "schema": "tokenspeed.cupti_utilization/v1",
+        "run_id": "metrics-acc",
+        "rank": 0,
+        "hardware": {
+            "name": "Test GPU",
+            "hbm_bytes_per_second": 4.0e12,
+            "compute_flops_per_second": {"bf16_tensor": 800.0e12},
+        },
+        "scopes": [
+            # Step 0: main layer has 2 calls to gemm.mm: 20 GF in 100 us + unknown in 300 us
+            # Draft layer runs once (60 us).
+            {
+                "kind": "layer",
+                "trace_label": main_l0,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 0,
+                "step_id": "s0",
+                "gpu_duration_ns": 400_000.0,
+            },
+            {
+                "kind": "op",
+                "trace_label": op_a,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 0,
+                "step_id": "s0",
+                "gpu_duration_ns": 100_000.0,
+                "useful_flops": 2.0e10,
+                "estimated_hbm_bytes": 1.0e8,
+                "mfu_total": 0.25,
+                "estimated_mbu": 0.25,
+            },
+            {
+                "kind": "op",
+                "trace_label": op_b,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 0,
+                "step_id": "s0",
+                "gpu_duration_ns": 300_000.0,
+                "useful_flops": None,
+                "estimated_hbm_bytes": None,
+                "unavailable_reason": "padded",
+            },
+            {
+                "kind": "layer",
+                "trace_label": draft_l0_a,
+                "layer_id": 0,
+                "occurrence": 1,
+                "iter_id": 0,
+                "step_id": "s0",
+                "gpu_duration_ns": 60_000.0,
+            },
+            # Step 1: main layer (same 400 us), Draft layer runs TWICE (60 us each).
+            {
+                "kind": "layer",
+                "trace_label": main_l0,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 1,
+                "step_id": "s1",
+                "gpu_duration_ns": 400_000.0,
+            },
+            {
+                "kind": "op",
+                "trace_label": op_a,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 1,
+                "step_id": "s1",
+                "gpu_duration_ns": 100_000.0,
+                "useful_flops": 2.0e10,
+                "estimated_hbm_bytes": 1.0e8,
+                "mfu_total": 0.25,
+                "estimated_mbu": 0.25,
+            },
+            {
+                "kind": "op",
+                "trace_label": op_b,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 1,
+                "step_id": "s1",
+                "gpu_duration_ns": 300_000.0,
+                "useful_flops": None,
+                "estimated_hbm_bytes": None,
+                "unavailable_reason": "padded",
+            },
+            {
+                "kind": "layer",
+                "trace_label": draft_l0_a,
+                "layer_id": 0,
+                "occurrence": 1,
+                "iter_id": 1,
+                "step_id": "s1",
+                "gpu_duration_ns": 60_000.0,
+            },
+            {
+                "kind": "layer",
+                "trace_label": draft_l0_b,
+                "layer_id": 0,
+                "occurrence": 2,
+                "iter_id": 1,
+                "step_id": "s1",
+                "gpu_duration_ns": 60_000.0,
+            },
+        ],
+    }
+    (util_dir / "rank-0.cupti-utilization.json").write_text(json.dumps(payload))
+    rep = build_collection_stats(tmp_path / "metrics_acc")
+    v = rep["views"]["all"]
+
+    # Finding #8: must NOT extrapolate unknown call (20 GF known, NOT 40 GF).
+    l0 = next(ly for ly in v["layers"] if ly["key"] == "model.layers.0")
+    op_l0 = l0["ops_grouped"][0]
+    assert op_l0["flops"] == pytest.approx(2.0e10)
+    assert op_l0["hbm_bytes"] == pytest.approx(1.0e8)
+    assert op_l0["cost_coverage_partial"] is True
+    assert op_l0["achieved_tflops"] == pytest.approx(200.0, abs=0.1)
+
+    g_op = v["global_ops"][0]
+    assert g_op["flops"] == pytest.approx(2.0e10)
+    assert g_op["hbm_bytes"] == pytest.approx(1.0e8)
+    assert g_op["cost_coverage_partial"] is True
+
+    # Finding #7: layer-type throughput must preserve valid-sample duration (200 TFLOP/s, not 100).
+    main_lt = next(lt for lt in v["layer_types"] if lt["layer_type"] != "Draft")
+    assert main_lt["ops_grouped"][0]["achieved_tflops"] == pytest.approx(200.0, abs=0.1)
+    assert main_lt["ops_grouped"][0]["flops"] == pytest.approx(2.0e10)
+
+    # Finding #9: Draft layer runs 1x in s0 and 2x in s1 -> 90 us/step total, 60 us per invocation.
+    draft_lt = next(lt for lt in v["layer_types"] if lt["layer_type"] == "Draft")
+    assert draft_lt["avg_dur_us"] == pytest.approx(60.0)
+    assert draft_lt["total_dur_ms"] == pytest.approx(0.09, abs=1e-4)
+
+
+def test_server_handles_corrupt_newest_run_and_cache_invalidates_on_trace_change(
+    tmp_path: Path,
+) -> None:
+    import os
+    import time
+
+    valid_dir = _write_synthetic_run(tmp_path / "run_good", include_trace=False)
+    bad_dir = tmp_path / "run_corrupt" / "utilization"
+    bad_dir.mkdir(parents=True)
+    bad_util = bad_dir / "rank-0.cupti-utilization.json"
+    bad_util.write_text("{truncated json", encoding="utf-8")
+    # Ensure bad_util is newer so "/" tries it first.
+    now = time.time()
+    os.utime(
+        valid_dir / "utilization" / "rank-0.cupti-utilization.json",
+        (now - 10, now - 10),
+    )
+    os.utime(bad_util, (now, now))
+
+    server = make_http_server(tmp_path, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # 1. Default index page must still return HTTP 200 with run selector and error message.
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/") as resp:
+            assert resp.status == 200
+            body = resp.read().decode("utf-8")
+        assert '<html lang="en">' in body
+        assert "window.__INITIAL_ERROR__" in body
+        assert "run_good" in body
+        assert "run_corrupt" in body
+
+        # 2. /api/report and /api/export on corrupt run return explicit HTTP 422.
+        for endpoint in ("/api/report?run=run_corrupt", "/api/export?run=run_corrupt"):
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}{endpoint}")
+            assert exc_info.value.code == 422
+
+        # 3. Valid run initially has no trace (has_trace=False); after trace arrives,
+        #    cache must invalidate automatically (Finding #11).
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/api/report?run=run_good"
+        ) as resp:
+            rep1 = json.loads(resp.read().decode("utf-8"))
+        assert rep1["has_trace"] is False
+
+        trace_path = valid_dir / "utilization" / "rank-0.cupti.trace.json.gz"
+        with gzip.open(trace_path, "wt", encoding="utf-8") as gz:
+            json.dump(
+                {
+                    "traceEvents": [
+                        {
+                            "ph": "X",
+                            "cat": "kernel",
+                            "tid": "stream 7",
+                            "ts": 1004.0,
+                            "dur": 50.0,
+                            "name": "late_arriving_kernel",
+                            "args": {"stream": 7},
+                        }
+                    ]
+                },
+                gz,
+            )
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/api/report?run=run_good"
+        ) as resp:
+            rep2 = json.loads(resp.read().decode("utf-8"))
+        assert rep2["has_trace"] is True
+
+        # Deleting the trace must also invalidate the cache.
+        trace_path.unlink()
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/api/report?run=run_good"
+        ) as resp:
+            rep3 = json.loads(resp.read().decode("utf-8"))
+        assert rep3["has_trace"] is False
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_english_only_report_and_viewer_assets(tmp_path: Path) -> None:
+    run_dir = _write_synthetic_run(tmp_path / "run_en")
+    out_html = export_html_report(run_dir)
+    html_text = out_html.read_text(encoding="utf-8")
+    assert '<html lang="en">' in html_text
+    assert re.search(r"[\u4e00-\u9fff]", html_text) is None
+    # Verify keyboard navigation controls & dynamic cumulative recomputation exist in assets.
+    assert "event-select" in html_text
+    assert "ArrowRight" in html_text
+    assert "displayCumLayer" in html_text
+    assert "displayCumE2e" in html_text
+
+
+def test_profiling_start_shape_capture_registers_exit_handlers_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import atexit
+
+    from tokenspeed_kernel import profiling as prof_mod
+
+    registered: list = []
+    monkeypatch.setattr(prof_mod, "_EXIT_HANDLERS_REGISTERED", False)
+    monkeypatch.setattr(atexit, "register", lambda fn: registered.append(fn))
+    prof_mod.start_shape_capture()
+    prof_mod.start_shape_capture()
+    prof_mod.ShapeCapture.get().enabled = False
+    assert registered == [
+        prof_mod._atexit_stop_profiling,
+        prof_mod._atexit_stop_shape_capture,
+    ]
