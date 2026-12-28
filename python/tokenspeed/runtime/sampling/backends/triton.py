@@ -143,6 +143,9 @@ _CUDA_GRAPH_VARIANT_SAMPLE_ROUTES = {
 # which is carved out of the KV cache. Rows are independent, so 256-row passes
 # build the same law with ~2 GB of temporaries, and a verify of at most 256
 # rows (one row per request, or 16 requests at window 16) still takes one pass.
+# On the GPU a whole-row top-p cut is the same only up to fp32 rounding:
+# torch.cumsum picks its thread layout from the row count, so the cut can move
+# with the pass size, as it already does with the batch size.
 # A pass must also stay below 3000 rows: on ROCm, torch.sort over [rows, V]
 # runs rocPRIM's segmented radix sort, which from 3000 segments on reads
 # partition counts back on the host (a stream synchronization), so a CUDA graph
