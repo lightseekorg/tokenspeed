@@ -27,6 +27,7 @@ from unittest.mock import patch
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.attention.dsv41 import (
+    dsv41_clean_logits,
     dsv41_clean_logits_for_selection,
     dsv41_mask_table_pages,
     torch_dsv41_cache_quantize,
@@ -278,25 +279,24 @@ def test_cache_gather_vectorized_matches_strided_fallback(device, fmt, slot_dtyp
         dtype=slot_dtype,
         device=device,
     )
-    assert dsv41_triton._can_use_vectorized_gather(
-        vec_cache,
-        slots,
-        fmt,
-        torch.empty(
-            (slots.numel(), _LAYOUTS[fmt][0]), dtype=torch.bfloat16, device=device
-        ),
+    out_probe = torch.empty(
+        (slots.numel(), _LAYOUTS[fmt][0]), dtype=torch.bfloat16, device=device
     )
-    assert not dsv41_triton._can_use_vectorized_gather(
-        ref_cache,
-        slots,
-        fmt,
-        torch.empty(
-            (slots.numel(), _LAYOUTS[fmt][0]), dtype=torch.bfloat16, device=device
-        ),
+    assert dsv41_triton._can_use_vectorized_gather(vec_cache, slots, fmt, out_probe)
+    assert not dsv41_triton._can_use_vectorized_gather(ref_cache, slots, fmt, out_probe)
+    # 4-byte-aligned but not 16-byte-aligned pointers must fall back.
+    raw_4b = torch.empty(pages * lcm_page_stride + 4, dtype=torch.uint8, device=device)
+    raw_4b[4:] = raw[:-3]
+    cache_4b = raw_4b[4:].as_strided(
+        (pages, 64, row_bytes), (lcm_page_stride, row_bytes, 1)
     )
+    assert cache_4b.data_ptr() % 4 == 0 and cache_4b.data_ptr() % 16 != 0
+    assert not dsv41_triton._can_use_vectorized_gather(cache_4b, slots, fmt, out_probe)
     got = dsv41.cache_gather(vec_cache, slots, fmt, None)
     want = dsv41.cache_gather(ref_cache, slots, fmt, None)
+    got_4b = dsv41.cache_gather(cache_4b, slots, fmt, None)
     assert torch.equal(got.view(torch.uint16), want.view(torch.uint16))
+    assert torch.equal(got_4b.view(torch.uint16), want.view(torch.uint16))
 
 
 def test_cache_scatter_input_rows_past_int32(device):
@@ -2330,6 +2330,123 @@ def test_padded_rows_view_only_within_the_native_row():
     assert native._padded_rows(narrow, 128) is narrow
 
 
+@pytest.mark.parametrize("alignment_bytes", [256, 2048])
+def test_paged_scores_prepare_blocks_zero_copy_and_fallback(
+    monkeypatch, alignment_bytes
+):
+    """Candidate-source paged scoring reuses aligned native rows read-only.
+
+    When DeepGEMM's row stride satisfies DeepSelect's alignment, paged scoring
+    with prepare_blocks masks holes in place and computes block maxima without
+    copying logits. Unaligned strides keep clean_logits_and_block_max.
+    """
+    from tokenspeed_kernel.ops.attention.dsv41 import deep_gemm as native
+
+    rows, pages, capacity = 3, 9, 5 * 64
+    table = torch.tensor(
+        [[1, -1, 2, 3, 99], [4, 5, 6, 7, 8], [-1, 0, 1, 2, 3]], dtype=torch.int32
+    )
+    lengths = torch.tensor([200, 400, 0], dtype=torch.int32)
+    torch.manual_seed(7)
+    storage = torch.randn(rows, 512).to(torch.bfloat16)
+    storage[:, capacity:] = torch.nan
+    original = storage.clone()
+
+    class Api:
+        """Minimal DeepGEMM stub returning strided native rows."""
+
+        def get_num_sms(self):
+            return 4
+
+        def get_paged_mqa_logits_metadata(self, context_lens, size, sms, indices):
+            return torch.zeros(sms + 1, 2, dtype=torch.int32)
+
+        def fp8_fp4_paged_mqa_logits(self, **kwargs):
+            return storage[:, : kwargs["max_context_len"]]
+
+    def ref_block_max(values, lens, cap, input_align):
+        align_elems = input_align // values.element_size()
+        stride = ((cap + 7) // 8 + align_elems - 1) // align_elems * align_elems
+        blocks = torch.full((rows, stride), -torch.inf, dtype=values.dtype)
+        ends = torch.empty(rows, dtype=torch.int32)
+        for r in range(rows):
+            end = max(0, min(int(lens[r].item()), cap))
+            ends[r] = (end + 7) // 8
+            if end:
+                row_vals = values[r, :end].clone()
+                pad = (-end) % 8
+                if pad:
+                    row_vals = torch.cat(
+                        (row_vals, torch.full((pad,), -torch.inf, dtype=values.dtype))
+                    )
+                maxima = row_vals.view(-1, 8).amax(dim=-1)
+                if maxima[-1] > -torch.inf:
+                    maxima[-1] = torch.inf
+                blocks[r, : maxima.numel()] = maxima
+        return blocks, ends
+
+    def ref_clean_and_block(values, lens, tbl, p, cap, page_size, input_align):
+        cleaned = dsv41_clean_logits(values, lens, tbl, p, cap, cap, page_size)
+        b_scores, b_ends = ref_block_max(cleaned, lens, cap, input_align)
+        return cleaned, b_scores, b_ends
+
+    def ref_mask(values, lens, tbl, p, page_size, invalid_flag):
+        assert invalid_flag.ndim == 0 and invalid_flag.dtype == torch.int32
+        return dsv41_mask_table_pages(values, lens, tbl, p, page_size)
+
+    monkeypatch.setattr(native, "_api", lambda queries: Api())
+    monkeypatch.setattr(
+        native,
+        "safe_metadata_with_invalid_flag",
+        lambda t, lens, p, cap, size: (
+            t.masked_fill((t < 0) | (t >= p), 0),
+            lens.clamp(0, cap).to(torch.int32),
+            torch.tensor(1, dtype=torch.int32, device=t.device),
+        ),
+    )
+    monkeypatch.setattr(native, "mask_invalid_table_pages", ref_mask)
+    monkeypatch.setattr(native, "block_max_from_logits", ref_block_max)
+    monkeypatch.setattr(native, "clean_logits_and_block_max", ref_clean_and_block)
+    monkeypatch.setattr(native, "deep_select_alignment", lambda: (alignment_bytes, 32))
+
+    scores, ends, blocks = native._paged_scores(
+        (
+            torch.zeros(rows, 32, 64, dtype=torch.uint8),
+            torch.zeros(rows, 32, dtype=torch.int32),
+        ),
+        torch.zeros(pages, 64 * 68, dtype=torch.uint8),
+        torch.zeros(rows, 32),
+        table,
+        lengths,
+        capacity,
+        64,
+        None,
+        0,
+        rows,
+        True,
+    )
+    native_rows = 512 * 2 % alignment_bytes == 0
+    expected_clean, expected_blocks, expected_block_ends = ref_clean_and_block(
+        original, ends, table, pages, capacity, 64, alignment_bytes
+    )
+    assert ends.tolist() == [200, 320, 0]
+    assert blocks is not None
+    torch.testing.assert_close(blocks[0], expected_blocks, rtol=0, atol=0)
+    torch.testing.assert_close(blocks[1], expected_block_ends, rtol=0, atol=0)
+    for row, end in enumerate(ends.tolist()):
+        torch.testing.assert_close(
+            scores[row, :end], expected_clean[row, :end], rtol=0, atol=0
+        )
+    if native_rows:
+        assert scores.data_ptr() == storage.data_ptr()
+        assert scores.stride(0) == 512
+        for row, end in enumerate(ends.tolist()):
+            assert torch.equal(storage[row, end:].isnan(), original[row, end:].isnan())
+    else:
+        assert scores.data_ptr() != storage.data_ptr()
+        torch.testing.assert_close(scores, expected_clean, rtol=0, atol=0)
+
+
 @pytest.fixture
 def triton_device():
     """A GPU, or the CPU when TRITON_INTERPRET=1 runs the Triton kernels there."""
@@ -2633,6 +2750,112 @@ def test_mask_invalid_table_pages_rows_past_int32(triton_device):
     assert int(has_invalid.item()) == 1
     implementation.mask_invalid_table_pages(
         values, lengths, table_dev, 8, 64, has_invalid
+    )
+    assert torch.equal(_bits(values).cpu(), _bits(reference))
+    assert torch.isneginf(values[2, 64:128]).all()
+    sentinel = storage[:capacity]
+    torch.testing.assert_close(sentinel, torch.full_like(sentinel, 3.0))
+
+
+def test_mask_invalid_pages_chunks_and_fast_skip_match_reference(triton_device):
+    """Verify flagged dense page masking matches reference across chunks.
+
+    Covers both the invalid_flag=0 fast-exit (clean history pages) and the
+    invalid_flag=1 chunk-parallel scan across multiple packed histories with
+    live holes past chunk 1024 and untouched tails past each row's length.
+    """
+    device = triton_device
+    torch.manual_seed(64)
+    pages, width = 70, 2050
+    capacity = width * 64
+    ends = [0, 1, 65, 1024 * 64 + 7, capacity - 3, capacity]
+    rows = len(ends)
+    histories = torch.randint(0, pages, (2, width), dtype=torch.int32)
+    starts = torch.tensor(
+        [0, 0, 0, capacity, capacity, capacity], dtype=torch.int32, device=device
+    )
+    lengths = torch.tensor(ends, dtype=torch.int32, device=device)
+
+    # Clean histories: invalid_flag=0 exits without modifying logits.
+    clean_storage = torch.randn(
+        (rows, capacity + 64), dtype=torch.bfloat16, device=device
+    )
+    clean_storage[:, capacity:] = torch.nan
+    clean_ref = clean_storage.to("cpu", copy=True)
+    flag_zero = torch.zeros((), dtype=torch.int32, device=device)
+    out_clean = implementation.mask_invalid_pages(
+        clean_storage[:, :capacity],
+        lengths,
+        histories.reshape(-1).to(device),
+        starts,
+        pages,
+        64,
+        flag_zero,
+    )
+    assert out_clean.data_ptr() == clean_storage.data_ptr()
+    assert torch.equal(_bits(clean_storage).cpu(), _bits(clean_ref))
+
+    # Introduce holes in both histories (including past page 1024).
+    histories[0, 0] = -1
+    histories[1, 1024] = pages + 5
+    histories[1, width - 1] = -2
+    expanded_table = torch.cat(
+        (histories[0:1].expand(3, -1), histories[1:2].expand(3, -1))
+    )
+    hole_storage = torch.randn(
+        (rows, capacity + 64), dtype=torch.bfloat16, device=device
+    )
+    hole_storage[:, capacity:] = torch.nan
+    reference = hole_storage.to("cpu", copy=True)
+    dsv41_mask_table_pages(
+        reference[:, :capacity], lengths.cpu(), expanded_table, pages, 64
+    )
+    flag_one = torch.ones((), dtype=torch.int32, device=device)
+    out_hole = implementation.mask_invalid_pages(
+        hole_storage[:, :capacity],
+        lengths,
+        histories.reshape(-1).to(device),
+        starts,
+        pages,
+        64,
+        flag_one,
+    )
+    assert out_hole.data_ptr() == hole_storage.data_ptr()
+    assert torch.equal(_bits(hole_storage).cpu(), _bits(reference))
+
+
+def test_mask_invalid_pages_rows_past_int32(triton_device):
+    """Dense page mask addresses score rows whose offsets pass 2**31 elements.
+
+    Three rows a 2**30 stride apart place the last row at 2**31 elements, and
+    a guard before the base holds a sentinel that a wrapped write would hit.
+    """
+    device = triton_device
+    if device.type != "cuda":
+        pytest.skip("requires CUDA")
+    stride, guard, capacity = 2**30, 2**31, 4 * 64
+    needed = guard + 2 * stride + capacity
+    if torch.cuda.mem_get_info(device)[0] < needed * 2 + (256 << 20):
+        pytest.skip("requires 9 GiB of free device memory")
+    torch.manual_seed(65)
+    storage = torch.empty(needed, dtype=torch.bfloat16, device=device)
+    storage[:capacity].fill_(3.0)
+    values = storage[guard:].as_strided((3, capacity), (stride, 1))
+    values.copy_(torch.randn((3, capacity), dtype=torch.bfloat16, device=device))
+    history_pages = torch.tensor(
+        [0, 1, 2, 3, 1, -1, 3, 9], dtype=torch.int32, device=device
+    )
+    starts = torch.tensor([0, 0, capacity], dtype=torch.int32, device=device)
+    lengths = torch.full((3,), capacity, dtype=torch.int32, device=device)
+    expanded = torch.tensor(
+        [[0, 1, 2, 3], [0, 1, 2, 3], [1, -1, 3, 9]], dtype=torch.int32
+    )
+    reference = values.to("cpu", copy=True)
+    dsv41_mask_table_pages(reference, lengths.cpu(), expanded, 8, 64)
+
+    flag_one = torch.ones((), dtype=torch.int32, device=device)
+    implementation.mask_invalid_pages(
+        values, lengths, history_pages, starts, 8, 64, flag_one
     )
     assert torch.equal(_bits(values).cpu(), _bits(reference))
     assert torch.isneginf(values[2, 64:128]).all()
