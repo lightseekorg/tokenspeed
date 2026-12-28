@@ -244,20 +244,20 @@ def _worker(rank: int, rendezvous: str) -> None:
     )
     pg_manager.init_process_group(tuple(range(WORLD)))
     global_server_args_dict["mapping"] = mapping
-    try:
-        initialize_comm_backend()
-        # Startup's order: the ordinary reductions (which create the heap),
-        # then the head group's word MAX.
-        assert prepare_all_reduce_runtime(
-            mapping.all_reduce_groups, torch.bfloat16, backend=None
-        )
-        assert prepare_word_max(mapping.attn.tp_group, _ROWS, backend=None)
-        with torch.inference_mode():
-            _check_walk(mapping, device)
-            _check_fp32_projection(mapping, device)
-    finally:
-        dist.barrier()
-        dist.destroy_process_group()
+    initialize_comm_backend()
+    # Startup's order: the ordinary reductions (which create the heap), then
+    # the head group's word MAX.
+    assert prepare_all_reduce_runtime(
+        mapping.all_reduce_groups, torch.bfloat16, backend=None
+    )
+    assert prepare_word_max(mapping.attn.tp_group, _ROWS, backend=None)
+    with torch.inference_mode():
+        _check_walk(mapping, device)
+        _check_fp32_projection(mapping, device)
+    # Clean runs only: a rank that failed a check exits at once, so mp.spawn
+    # stops the peers that wait in a walk's exchange for its keys.
+    dist.barrier()
+    dist.destroy_process_group()
 
 
 @pytest.mark.skipif(torch.version.hip is None, reason="Iris runs on AMD")
