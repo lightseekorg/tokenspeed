@@ -116,6 +116,7 @@ from tokenspeed_kernel.ops.gemm import (
 )
 from tokenspeed_kernel.ops.moe import (
     MEGA_GATE_MIN_TOKENS,
+    EplbDispatch,
     MegaMoEStagingBuffers,
     mega_gate_warmup_token_counts,
     moe_topk,
@@ -4175,6 +4176,9 @@ class DeepseekV41MoE(DeepseekV4MoE):
         if out is not None:
             kwargs["out"] = out
             kwargs["topk_indices_dtype"] = out[1].dtype
+            if self.eplb_routing is not None:
+                dispatch, _ = self.eplb_routing
+                kwargs["expert_dispatch"] = (dispatch, dispatch.source_rank)
         elif self.use_mega_moe:
             # DeepGEMM's bf16_mega_gate produces int64 IDs and MegaMoE's
             # routing-staging kernel reads int64 directly, so keeping int64
@@ -4221,8 +4225,17 @@ class DeepseekV41MoE(DeepseekV4MoE):
         weight = self.gate.weight
         config = self.topk.topk_config
 
-        def route(hidden: torch.Tensor, image_mask: torch.Tensor | None) -> bool:
+        def route(
+            hidden: torch.Tensor,
+            image_mask: torch.Tensor | None,
+            expert_dispatch: tuple[EplbDispatch, int] | None,
+        ) -> bool:
             """Launch the fused router once and report whether a kernel ran."""
+            extra = (
+                {"expert_dispatch": expert_dispatch}
+                if expert_dispatch is not None
+                else {}
+            )
             try:
                 moe_topk(
                     None,
@@ -4233,6 +4246,7 @@ class DeepseekV41MoE(DeepseekV4MoE):
                     config.routed_scaling_factor,
                     hidden_states=hidden,
                     **self._fused_router_kwargs(image_mask),
+                    **extra,
                 )
             except NoKernelFoundError:
                 return False
@@ -4253,9 +4267,17 @@ class DeepseekV41MoE(DeepseekV4MoE):
             (token_counts[0], weight.shape[1]), dtype=weight.dtype, device=weight.device
         )
         # A platform without a fused router skips the full sweep allocation.
-        if not route(probe, None):
+        if not route(probe, None, None):
             return
-        if len(token_counts) == 1 and self.gate.bias_vl is None:
+        dispatch_modes: tuple[tuple[EplbDispatch, int] | None, ...] = (None,)
+        if self.eplb_routing is not None:
+            dispatch, _ = self.eplb_routing
+            dispatch_modes = (None, (dispatch, dispatch.source_rank))
+        if (
+            len(token_counts) == 1
+            and self.gate.bias_vl is None
+            and len(dispatch_modes) == 1
+        ):
             return
         hidden = (
             probe
@@ -4265,15 +4287,23 @@ class DeepseekV41MoE(DeepseekV4MoE):
         image_mask = torch.zeros(
             hidden.shape[0], dtype=torch.bool, device=weight.device
         )
-        for with_image in (False,) if self.gate.bias_vl is None else (False, True):
-            counts = token_counts[1:] if not with_image else token_counts
-            for tokens in counts:
-                # Ascending counts: once no fused router serves a batch,
-                # larger batches take the unfused router too.
-                if not route(
-                    hidden[:tokens], image_mask[:tokens] if with_image else None
-                ):
-                    break
+        image_modes = (False,) if self.gate.bias_vl is None else (False, True)
+        for expert_dispatch in dispatch_modes:
+            for with_image in image_modes:
+                counts = (
+                    token_counts[1:]
+                    if expert_dispatch is None and not with_image
+                    else token_counts
+                )
+                for tokens in counts:
+                    # Ascending counts: once no fused router serves a batch,
+                    # larger batches take the unfused router too.
+                    if not route(
+                        hidden[:tokens],
+                        image_mask[:tokens] if with_image else None,
+                        expert_dispatch,
+                    ):
+                        break
 
 
 @dataclass(frozen=True)
@@ -7797,16 +7827,23 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         for module in self.modules():
             if isinstance(module, DeepseekV4MoE):
                 module.warmup()
-                load = (
-                    None
-                    if module.static_dispatch is None
-                    else module.static_dispatch.load
-                )
-                if load is not None and load.physical_load.is_cuda:
+                physical_load = None
+                has_toggle = False
+                if module.eplb_routing is not None:
+                    dispatch, _ = module.eplb_routing
+                    physical_load = dispatch.physical_load
+                    has_toggle = dispatch.recording_enabled is not None
+                elif (
+                    module.static_dispatch is not None
+                    and module.static_dispatch.load is not None
+                ):
+                    load = module.static_dispatch.load
+                    physical_load = load.physical_load
                     has_toggle = load.rows.recording_enabled is not None
+                if physical_load is not None and physical_load.is_cuda:
                     load_key = (
-                        load.physical_load.device,
-                        load.physical_load.dtype,
+                        physical_load.device,
+                        physical_load.dtype,
                         has_toggle,
                     )
                     if load_key not in warmed_loads:
@@ -7846,6 +7883,11 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
             for module in routers:
                 if module._fused_router_kwargs(None) is None:
                     continue
+                eplb_dispatch_shape = (
+                    None
+                    if module.eplb_routing is None
+                    else tuple(module.eplb_routing[0].replicas.shape)
+                )
                 router_key = (
                     module.gate.weight.device,
                     tuple(module.gate.weight.shape),
@@ -7854,6 +7896,7 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
                     module.topk.topk_config.top_k,
                     module.topk.topk_config.renormalize,
                     module.topk.topk_config.routed_scaling_factor,
+                    eplb_dispatch_shape,
                 )
                 if router_key not in warmed_routers:
                     module.warmup_router(max_tokens)

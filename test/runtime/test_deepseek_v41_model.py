@@ -6718,6 +6718,13 @@ def _fake_moe_topk(calls, *, max_fused_rows=None):
             raise NoKernelFoundError("no fused router serves this batch")
         weights = torch.full((rows, top_k), 0.5)
         ids = torch.arange(rows * top_k).view(rows, top_k) % 4
+        expert_dispatch = kwargs.get("expert_dispatch")
+        if expert_dispatch is not None:
+            dispatch, ep_rank = expert_dispatch
+            row_idx = torch.arange(rows, dtype=torch.int64)[:, None]
+            counts = dispatch.num_replicas.long()[ids]
+            col = (ep_rank + row_idx * 23333) % counts
+            ids = dispatch.replicas.long()[ids, col]
         out = kwargs.get("out")
         if out is not None:
             out[0].copy_(weights)
@@ -6782,11 +6789,12 @@ def test_v41_fused_router_takes_image_bias_and_fills_staging_views(monkeypatch):
 
 @pytest.mark.parametrize("placement", ["none", "eplb", "static"])
 def test_v41_mega_moe_stages_routing_only_without_placement(monkeypatch, placement):
-    """Verify MegaMoE direct staging defers routing when placement is active.
+    """Verify MegaMoE direct staging across none, EPLB, and static modes.
 
-    MegaMHC's staged activations always reach MegaMoE; the fused router writes
-    its routing directly unless an expert placement maps the router's ids,
-    which EPLB staging or static dispatch then maps and counts.
+    MegaMHC's staged activations always reach MegaMoE. Uncaptured forwards
+    write routing directly into staging buffers both without placement and
+    under online EPLB (via fused ``expert_dispatch`` replica mapping), while
+    static dispatch and CUDA-graph capture keep routing unstaged.
     """
     from test.runtime.moe.test_expert_location_updater import _placement
 
@@ -6798,14 +6806,18 @@ def test_v41_mega_moe_stages_routing_only_without_placement(monkeypatch, placeme
     monkeypatch.setattr(v41, "moe_topk", _fake_moe_topk(calls))
     monkeypatch.setattr(v4, "moe_topk", _fake_moe_topk(calls))
     moe = _router_moe()
-    placed = _placement(torch.tensor([[0, 1, 2, 3, 0, 1]]), 0, (0, 0), local_rows=True)
+    placed = _placement(
+        torch.tensor([[0, 1, 2, 3, 0, 1]]), 0, (0, 0), local_rows=True, windowed=True
+    )
     placed.reserve_load_rows(16)
+    placed.load_rows.set_recording_enabled(True)
     if placement == "eplb":
         dispatch = EplbDispatch(
             placed.logical_to_all_physical_map[0],
             placed.logical_to_all_physical_map_num_valid[0],
             placed.physical_load[0],
             placed.load_rows.recording_enabled,
+            source_rank=2,
         )
         moe.eplb_routing = dispatch, placed.load_rows
     elif placement == "static":
@@ -6831,29 +6843,71 @@ def test_v41_mega_moe_stages_routing_only_without_placement(monkeypatch, placeme
     if placement == "none":
         assert router_kwargs["out"][0] is staging.topk_weights
         assert router_kwargs["out"][1] is staging.topk_idx
+        assert "expert_dispatch" not in router_kwargs
         assert experts_kwargs["routing_staged"] is True
         assert experts_kwargs["routing_prepared"] is None
         assert topk.topk_ids is staging.topk_idx
         assert topk.topk_weights is staging.topk_weights
+    elif placement == "eplb":
+        assert router_kwargs["out"][0] is staging.topk_weights
+        assert router_kwargs["out"][1] is staging.topk_idx
+        assert router_kwargs["expert_dispatch"] == (dispatch, 2)
+        assert experts_kwargs["routing_staged"] is True
+        assert experts_kwargs["routing_prepared"] is None
+        assert topk.topk_ids is staging.topk_idx
+        assert topk.topk_weights is staging.topk_weights
+        row_idx = torch.arange(rows, dtype=torch.int64)[:, None]
+        expected_phys = dispatch.replicas.long()[
+            logical, (2 + row_idx * 23333) % dispatch.num_replicas.long()[logical]
+        ]
+        assert torch.equal(topk.topk_ids.long(), expected_phys)
+        counts = torch.bincount(expected_phys.flatten(), minlength=6)
+        assert torch.equal(placed.physical_load[0], counts)
+
+        # Closing the sampling window skips load recording while staying staged.
+        placed.load_rows.set_recording_enabled(False)
+        load_calls = []
+        monkeypatch.setattr(
+            v4, "kernel_record_expert_load", lambda *a, **k: load_calls.append(a)
+        )
+        calls.clear()
+        moe.experts.calls.clear()
+        moe.forward_mega_moe(x, None, rows, rows, None, None, staging)
+        assert not load_calls
+        assert moe.experts.calls[-1]["routing_staged"] is True
+        assert moe.experts.calls[-1]["routing_prepared"] is None
+
+        # Under CUDA graph capture, EPLB keeps routing unstaged so filler rows
+        # are masked on device via mega_moe_live_requests.
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+        calls.clear()
+        moe.experts.calls.clear()
+        moe.forward_mega_moe(x, None, rows, rows, None, None, staging)
+        assert "out" not in calls[-1][1]
+        assert "expert_dispatch" not in calls[-1][1]
+        assert moe.experts.calls[-1]["routing_staged"] is False
+        routing_dispatch, record_rows = moe.experts.calls[-1]["routing_prepared"]
+        assert routing_dispatch is dispatch
+        assert record_rows.shape == (rows,) and bool(record_rows.all())
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+        # When no fused router serves the batch, EPLB falls back to staging.
+        monkeypatch.setattr(v41, "moe_topk", _fake_moe_topk(calls, max_fused_rows=0))
+        calls.clear()
+        moe.experts.calls.clear()
+        moe.forward_mega_moe(x, None, rows, rows, None, None, staging)
+        assert moe.experts.calls[-1]["routing_staged"] is False
+        assert moe.experts.calls[-1]["routing_prepared"][0] is dispatch
     else:
         assert "out" not in router_kwargs
         assert experts_kwargs["routing_staged"] is False
-        if placement == "eplb":
-            # Staging maps the logical ids and counts the routes.
-            routing_dispatch, record_rows = experts_kwargs["routing_prepared"]
-            assert routing_dispatch is dispatch
-            assert record_rows.shape == (rows,) and bool(record_rows.all())
-            assert torch.equal(topk.topk_ids.long(), logical)
-        else:
-            assert experts_kwargs["routing_prepared"] is None
-            physical = (
-                moe.static_dispatch.partial_logical_to_rank_dispatch_physical_map[
-                    logical
-                ].long()
-            )
-            assert torch.equal(topk.topk_ids.long(), physical)
-            counts = torch.bincount(physical.flatten(), minlength=6)
-            assert torch.equal(placed.physical_load[0], counts)
+        assert experts_kwargs["routing_prepared"] is None
+        physical = moe.static_dispatch.partial_logical_to_rank_dispatch_physical_map[
+            logical
+        ].long()
+        assert torch.equal(topk.topk_ids.long(), physical)
+        counts = torch.bincount(physical.flatten(), minlength=6)
+        assert torch.equal(placed.physical_load[0], counts)
 
     moe.shared_expert_fused = False
     with pytest.raises(ValueError, match="fused shared expert"):
@@ -7037,6 +7091,110 @@ def test_v41_router_warmup_sweeps_mega_gate_configurations(monkeypatch):
     ]
 
 
+def test_v41_router_warmup_covers_eplb_dispatch_and_load_recording(monkeypatch):
+    """Verify router and post-quant warmup cover EPLB dispatch variants."""
+    from tokenspeed_kernel.ops.moe import EplbDispatch
+
+    from tokenspeed.runtime.moe.expert_load_rows import ExpertLoadRowMask
+
+    calls = []
+    monkeypatch.setattr(v41, "moe_topk", _fake_moe_topk(calls))
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(multi_processor_count=148),
+    )
+    moe = _router_moe(experts=256, hidden=1024)
+    replicas = torch.arange(256, dtype=torch.int32).unsqueeze(1).repeat(1, 2)
+    num_replicas = torch.ones(256, dtype=torch.int32)
+    phys_load = torch.zeros(260, dtype=torch.int64).as_subclass(_FakeCudaTensor)
+    toggle = torch.zeros((), dtype=torch.bool).as_subclass(_FakeCudaTensor)
+    row_mask = ExpertLoadRowMask(_mapping(0, 1, 1), local_rows=True)
+    row_mask.recording_enabled = toggle
+    dispatch = EplbDispatch(
+        replicas.as_subclass(_FakeCudaTensor),
+        num_replicas.as_subclass(_FakeCudaTensor),
+        phys_load,
+        toggle,
+        source_rank=1,
+    )
+    moe.eplb_routing = dispatch, row_mask
+
+    moe.warmup_router(4096)
+    counts = mega_gate_warmup_token_counts(
+        4096,
+        hidden=1024,
+        num_experts=256,
+        num_sms=148,
+        min_tokens=MEGA_GATE_MIN_TOKENS,
+    )
+    launched = [
+        (kwargs["hidden_states"].shape[0], "expert_dispatch" in kwargs)
+        for _, kwargs in calls
+    ]
+    assert launched == [
+        *((tokens, False) for tokens in counts),
+        *((tokens, True) for tokens in counts),
+    ]
+    assert calls[-1][1]["expert_dispatch"] == (dispatch, 1)
+
+    # post_quant_warmup warms record_expert_load for eplb_routing and keeps
+    # distinct replica widths separate in router_key deduplication.
+    warm_calls = []
+    load_warm_calls = []
+    monkeypatch.setattr(
+        v41,
+        "kernel_record_expert_load",
+        lambda ids, mask, phys, *, recording_enabled=None, override, solution: (
+            load_warm_calls.append(
+                (ids.dtype, phys.dtype, recording_enabled is not None)
+            )
+        ),
+    )
+    wider_dispatch = EplbDispatch(
+        torch.arange(256, dtype=torch.int32)
+        .unsqueeze(1)
+        .repeat(1, 3)
+        .as_subclass(_FakeCudaTensor),
+        num_replicas.as_subclass(_FakeCudaTensor),
+        phys_load,
+        toggle,
+        source_rank=1,
+    )
+
+    class _EplbWarmupHost(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = None
+            first = _router_moe(experts=256, hidden=1024)
+            dup = _router_moe(experts=256, hidden=1024)
+            wider = _router_moe(experts=256, hidden=1024)
+            first.eplb_routing = dispatch, row_mask
+            dup.eplb_routing = dispatch, row_mask
+            wider.eplb_routing = wider_dispatch, row_mask
+            for layer in (first, dup, wider):
+                layer.warmup = lambda: None
+                layer.warmup_router = lambda tokens, layer=layer: warm_calls.append(
+                    (layer, tokens)
+                )
+            self.layers = nn.ModuleList([first, dup, wider])
+
+        def post_load_weights(self):
+            return None
+
+    host = _EplbWarmupHost()
+    monkeypatch.setitem(global_server_args_dict, "chunked_prefill_size", None)
+    monkeypatch.setitem(global_server_args_dict, "max_prefill_tokens", 1024)
+    monkeypatch.setitem(global_server_args_dict, "max_model_len", 2048)
+    monkeypatch.setitem(global_server_args_dict, "max_cudagraph_capture_size", 16)
+    monkeypatch.setitem(global_server_args_dict, "max_num_seqs", 16)
+    monkeypatch.setitem(global_server_args_dict, "speculative_algorithm", None)
+    v41.DeepseekV41ForCausalLM.post_quant_warmup(host)
+    assert warm_calls == [(host.layers[0], 3072), (host.layers[2], 3072)]
+    assert load_warm_calls == [
+        (torch.int32, torch.int64, True),
+        (torch.int64, torch.int64, True),
+    ]
 @pytest.mark.skipif(
     not torch.cuda.is_available()
     or not current_platform().is_nvidia

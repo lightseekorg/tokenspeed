@@ -187,6 +187,50 @@ def test_bf16_mega_gate_image_bias_and_out_buffers() -> None:
     torch.testing.assert_close(got_weights, ref_weights, atol=2e-3, rtol=2e-3)
 
 
+def test_bf16_mega_gate_expert_dispatch_and_out_buffers() -> None:
+    """Verify fused in-kernel replica mapping and in-place out staging."""
+    from tokenspeed_kernel.ops.moe import ExpertDispatch
+
+    tokens, hidden, experts, top_k = 64, 512, 32, 2
+    gate_weight = torch.zeros(experts, hidden, device="cuda", dtype=torch.bfloat16)
+    gate_weight[0, 0] = 2.0
+    gate_weight[1, 1] = 1.5
+    hidden_states = torch.zeros(tokens, hidden, device="cuda", dtype=torch.bfloat16)
+    hidden_states[:, 0] = 2.0
+    hidden_states[:, 1] = 1.5
+
+    to_physical = torch.full((experts, 3), -1, device="cuda", dtype=torch.int32)
+    logical_count = torch.ones(experts, device="cuda", dtype=torch.int32)
+    for expert in range(experts):
+        to_physical[expert, 0] = expert
+    to_physical[0, :3] = torch.tensor([0, 32, 33], device="cuda", dtype=torch.int32)
+    logical_count[0] = 3
+    to_physical[1, :2] = torch.tensor([1, 34], device="cuda", dtype=torch.int32)
+    logical_count[1] = 2
+    dispatch = ExpertDispatch(to_physical, logical_count)
+
+    for ep_rank in (0, 2):
+        out_weights = torch.empty(tokens, top_k, device="cuda", dtype=torch.float32)
+        out_ids = torch.empty(tokens, top_k, device="cuda", dtype=torch.int64)
+        got_weights, got_ids = _route(
+            hidden_states,
+            gate_weight,
+            top_k,
+            1.0,
+            expert_dispatch=(dispatch, ep_rank),
+            out=(out_weights, out_ids),
+        )
+        assert got_weights is out_weights and got_ids is out_ids
+        expected = torch.empty(tokens, top_k, device="cuda", dtype=torch.int64)
+        for token_idx in range(tokens):
+            expected[token_idx, 0] = to_physical[0, (ep_rank + token_idx * 23333) % 3]
+            expected[token_idx, 1] = to_physical[1, (ep_rank + token_idx * 23333) % 2]
+        got_cw, got_ci = _canonicalize_routes(got_weights, got_ids)
+        exp_ci = torch.sort(expected, dim=-1).values
+        torch.testing.assert_close(got_ci, exp_ci, atol=0, rtol=0)
+        assert got_cw.shape == (tokens, top_k)
+
+
 def test_bf16_mega_gate_unpadded_exact_out() -> None:
     """Exact token counts write the caller's buffers and match the reference."""
     hidden, experts, top_k = 512, 64, 4

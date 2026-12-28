@@ -36,6 +36,7 @@ from tokenspeed_kernel.ops.moe import (
     MegaMoEStagingBuffers,
     moe_topk,
 )
+from tokenspeed_kernel.ops.moe import record_expert_load as kernel_record_expert_load
 from tokenspeed_kernel.ops.moe.cuda import moe_finalize_fuse_shared
 from tokenspeed_kernel.ops.quantization import quantize_fp8
 from tokenspeed_kernel.platform import pdl_enabled
@@ -619,7 +620,23 @@ class DeepseekV4MoE(nn.Module):
         routing_prepared = None
         if self.eplb_routing is not None:
             dispatch, row_mask = self.eplb_routing
-            routing_prepared = dispatch, row_mask.rows(topk_output.topk_ids.shape[0])
+            if routing_staged:
+                # The fused router already wrote physical slots directly into
+                # MegaMoE's symmetric buffer on this uncaptured forward. Skip
+                # load counting when the sampling window is closed on host.
+                if not row_mask.is_recording_window_closed:
+                    kernel_record_expert_load(
+                        topk_output.topk_ids,
+                        row_mask.rows(topk_output.topk_ids.shape[0]),
+                        dispatch.physical_load,
+                        recording_enabled=dispatch.recording_enabled,
+                        override=None,
+                        solution=None,
+                    )
+            else:
+                routing_prepared = dispatch, row_mask.rows(
+                    topk_output.topk_ids.shape[0]
+                )
         elif self.static_dispatch is not None:
             if not routing_staged:
                 ids = topk_ids_logical_to_physical(
@@ -747,9 +764,11 @@ class DeepseekV4MoE(nn.Module):
 
         ``staging`` holds this forward's ``mega_moe_staging_buffers`` when
         the producer of ``hidden_states`` already wrote their FP8 codes and
-        scales there. The masked gate can write physical IDs directly into
-        the routing buffers for static placement. EPLB handles its own
-        replica selection and load counts.
+        scales there. On uncaptured forwards, the fused router can write
+        routing weights and physical IDs directly into ``staging.routing_out``
+        (including under online EPLB via in-kernel replica mapping); under
+        CUDA-graph capture, routing stays unstaged so the staging kernel masks
+        padded filler rows via ``mega_moe_live_requests``.
         """
         if staging is not None and not self.shared_expert_fused:
             raise ValueError("Pre-staged MegaMoE inputs require a fused shared expert")
@@ -758,10 +777,7 @@ class DeepseekV4MoE(nn.Module):
         capturing = hidden_states.is_cuda and torch.cuda.is_current_stream_capturing()
         routing_out = (
             staging.routing_out
-            if staging is not None
-            and not capturing
-            and self.eplb_routing is None
-            and self.static_dispatch is None
+            if staging is not None and not capturing and self.static_dispatch is None
             else None
         )
         with nvtx_range("moe_select_experts"):

@@ -1603,6 +1603,7 @@ def moe_topk(
     image_bias: torch.Tensor | None = None,
     image_token_mask: torch.Tensor | None = None,
     random_routing: tuple[torch.Tensor, int] | None = None,
+    expert_dispatch: tuple[ExpertDispatch, int] | None = None,
     bias_space: Literal["logit", "score"] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Produce expert weights and ids using a registered MoE TopK kernel.
@@ -1647,6 +1648,9 @@ def moe_topk(
         random_routing: Optional (valid rows, EP rank) for fused random routing.
             Active rows receive distinct random expert IDs and raw random weights.
             Other rows receive no experts. The rank selects the random stream.
+        expert_dispatch: Optional ``(ExpertDispatch, ep_rank)`` pair for fused
+            sqrt-softplus routing to map selected logical experts directly to
+            physical replica slots inside the router launch.
         prepared_routing: The experts' routing buffers (``moe_plan``'s
             ``prepare_routing``) for a fused router kernel to fill in the
             same launch. Only forwarded when given; kernels that cannot fill
@@ -1714,6 +1718,39 @@ def moe_topk(
             )
     if isinstance(router_logits, RouterLogitPartials) and score_function != "sigmoid":
         raise ValueError("Only biased sigmoid routing takes router logit partials")
+    if expert_dispatch is not None:
+        if not isinstance(expert_dispatch, tuple) or len(expert_dispatch) != 2:
+            raise ValueError(
+                "expert_dispatch must be an (ExpertDispatch, ep_rank) pair"
+            )
+        dispatch, ep_rank = expert_dispatch
+        if (
+            score_function != "sqrt_softplus"
+            or selection_method != "topk"
+            or router_logits is not None
+            or hidden_states is None
+            or gate_weight is None
+            or prepared_routing is not None
+            or random_routing is not None
+            or logical_to_physical_map is not None
+            or not isinstance(dispatch, ExpertDispatch)
+            or isinstance(ep_rank, bool)
+            or not isinstance(ep_rank, int)
+            or ep_rank < 0
+        ):
+            raise ValueError(
+                "expert_dispatch requires fused sqrt-softplus routing with an "
+                "ExpertDispatch and a non-negative EP rank"
+            )
+        if (
+            dispatch.replicas.shape[0] != gate_weight.shape[0]
+            or dispatch.max_replicas == 0
+            or dispatch.replicas.device != hidden_states.device
+            or dispatch.num_replicas.device != hidden_states.device
+        ):
+            raise ValueError(
+                "expert_dispatch requires colocated replica tables for every expert"
+            )
     if selection_method not in {"topk", "hash"}:
         raise ValueError(f"unsupported MoE selection method: {selection_method!r}")
     if selection_method == "hash":
@@ -1830,6 +1867,7 @@ def moe_topk(
                 None,
                 None,
                 None,
+                None,
             )
         topk_weights, topk_ids = _moe_sigmoid_bias_topk(
             router_logits,
@@ -1925,6 +1963,7 @@ def moe_topk(
             image_token_mask,
             out,
             random_routing,
+            expert_dispatch,
         )
     traits = {
         "tokens": int(tokens),
@@ -2024,6 +2063,7 @@ def _fused_router_topk(
     image_token_mask: torch.Tensor | None,
     out: tuple[torch.Tensor, torch.Tensor] | None,
     random_routing: tuple[torch.Tensor, int] | None,
+    expert_dispatch: tuple[ExpertDispatch, int] | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Route ``hidden_states`` with a fused router GEMM and top-k kernel."""
     routing_kind = _routing_kind(correction_bias, hash_indices_table)
@@ -2032,6 +2072,8 @@ def _fused_router_topk(
         features = frozenset({"masked_routing"})
     elif random_routing is not None:
         features = frozenset({"random_routing"})
+    elif expert_dispatch is not None:
+        features = frozenset({"expert_dispatch"})
     kernel, fused_traits = _router_topk_kernel(
         hidden_states,
         gate_weight,
@@ -2055,8 +2097,8 @@ def _fused_router_topk(
         kernel_name=kernel.name,
         **fused_traits,
     ):
-        # Kernels see the optional arguments only when given; the traits
-        # above select kernels that take them.
+        # Kernels see the optional arguments only when given; the traits and
+        # features above select kernels that take them.
         prepared_kwargs = (
             {"prepared_routing": prepared_routing}
             if prepared_routing is not None
@@ -2065,6 +2107,8 @@ def _fused_router_topk(
         if image_bias is not None:
             prepared_kwargs["image_bias"] = image_bias
             prepared_kwargs["image_token_mask"] = image_token_mask
+        if expert_dispatch is not None:
+            prepared_kwargs["expert_dispatch"] = expert_dispatch
         if out is not None:
             prepared_kwargs["out"] = out
         topk_weights, topk_ids = kernel(

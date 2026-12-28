@@ -1371,11 +1371,16 @@ y_shared_sf_out=..., shared_sf_block_m=...)`, when the installed DeepGEMM
 `mega_mhc` takes these targets) and the fused router (`moe_topk(..., out=...)`
 with `deep_gemm_bf16_mega_gate`). The apply then takes `x_quantized` and stages
 only the routing (`stage_mega_moe_routing_inputs`, the staging kernel without
-its activation tiles), or nothing with `routing_staged=True`. Routing staging
-still maps EPLB's logical ids and counts their loads (`routing_prepared`), so
-staged routing excludes EPLB. Only uncaptured forwards stage directly: a padded
-graph replay needs the staging kernel to mask its filler rows. Warmup compiles
-the routing-only staging at every tile size.
+its activation tiles), or nothing with `routing_staged=True`. On uncaptured
+forwards under online EPLB, `deep_gemm_bf16_mega_gate` accepts
+`expert_dispatch=(dispatch, ep_rank)` and writes physical replica slots
+directly into `out`, skipping `stage_mega_moe_routing_inputs`; load recording
+then runs via `record_expert_load` only while the sampling window is open on
+host. Under CUDA graph capture, routing stays unstaged so
+`stage_mega_moe_routing_inputs` masks padded filler rows via
+`mega_moe_live_requests` and checks `recording_enabled` on device. Warmup
+compiles the routing-only staging at every tile size and compiles both logical
+and `expert_dispatch` variants of `deep_gemm_bf16_mega_gate`.
 
 A plan can advertise `routed_fp8_input_buffers` to let the producer write
 quantized activations directly to the expert buffers. Plans that omit the
@@ -1390,8 +1395,12 @@ for contiguous BF16 inputs with `hidden % 256 == 0`, up to 512 experts in
 multiples of four, `top_k <= 32` and normalized weights. One DeepGEMM launch
 computes the router GEMM, selects with the correction bias (or `image_bias` on
 the rows `image_token_mask` marks), and normalizes and scales the unbiased
-`sqrt(softplus(logit))` scores. It writes FP32 weights and INT64 logical ids,
-into `out` when given; expert placement maps the ids afterwards.
+`sqrt(softplus(logit))` scores. It writes FP32 weights and INT64 ids, into
+`out` when given. When `expert_dispatch=(dispatch, ep_rank)` is supplied
+(feature `expert_dispatch`), it maps each selected logical expert `e` for token
+`t` to `dispatch.replicas[e, (ep_rank + t * 23333) % dispatch.num_replicas[e]]`
+directly inside the launch; otherwise it emits logical ids for downstream
+placement mapping.
 
 DeepGEMM caches one zeroed barrier per CUDA stream at the stream's first
 launch. That launch runs inside the runtime's persistent workspace region
