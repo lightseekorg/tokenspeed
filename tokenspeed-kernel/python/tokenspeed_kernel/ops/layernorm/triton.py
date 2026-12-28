@@ -25,7 +25,7 @@ import math
 from dataclasses import dataclass
 
 import torch
-from tokenspeed_kernel._triton import libdevice, tl, triton
+from tokenspeed_kernel._triton import cached_launch, libdevice, tl, triton
 from tokenspeed_kernel.ops._triton_ptx import mul_rn_f32, rcp_approx_ftz_f32
 from tokenspeed_kernel.ops.layernorm._triton.gated_rmsnorm import (
     GATED_RMSNORM_ROW_BLOCKS,
@@ -45,6 +45,7 @@ from tokenspeed_kernel.thirdparty.flashinfer import uses_default_nvfp4_recipe
 from tokenspeed_kernel.warmup import kernel_launcher
 
 
+@cached_launch
 @triton.jit
 def _rmsnorm_kernel(
     x_ptr,
@@ -196,6 +197,7 @@ def reference_rmsnorm(
     return out
 
 
+@cached_launch
 @triton.jit
 def _rmsnorm_fused_parallel_kernel(
     input1_ptr,

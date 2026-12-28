@@ -37,6 +37,7 @@ from tokenspeed_kernel_amd._extern import (
     wave_inclusive_sum_i32,
 )
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.launch_cache import cached_launch
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.indexing import (
     _check_packed_fp8_inputs,
     gluon_dsa_decode_topk_fp8_gfx950,
@@ -4666,6 +4667,7 @@ def _sampled_topk_launch_metadata(grid, kernel, args):
     }
 
 
+@cached_launch
 @gluon.jit(
     launch_metadata=_sampled_topk_launch_metadata,
     do_not_specialize=("row_starts", "row_ends", "lens_out", "logits_stride"),

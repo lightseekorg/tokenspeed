@@ -70,6 +70,7 @@ from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon
+from tokenspeed_kernel_amd.launch_cache import cached_launch
 
 _CHUNK_SIZE = 64
 _SUBCHUNK_SIZE = 16
@@ -383,6 +384,7 @@ def _program_chunk(cu_seqlens, num_sequences, chunk, BT: gl.constexpr):
     return sequence, local_chunk
 
 
+@cached_launch
 @gluon.jit(
     launch_metadata=_prefill_launch_metadata, do_not_specialize=("num_sequences",)
 )
@@ -1185,6 +1187,7 @@ def _last_group(num_chunks, num_groups):
     return gl.maximum(gl.minimum(num_groups, num_chunks), 1) - 1
 
 
+@cached_launch
 @gluon.jit(
     launch_metadata=_prefill_launch_metadata,
     do_not_specialize=("num_groups", "checkpoint_every"),
@@ -1281,6 +1284,7 @@ def gluon_kda_paged_prefill_state_walk_gfx950(
         cdna4.buffer_store(state, final_state + plane, offsets, mask=mask)
 
 
+@cached_launch
 @gluon.jit(launch_metadata=_prefill_launch_metadata, do_not_specialize=("num_groups",))
 def gluon_kda_paged_prefill_group_summary_gfx950(
     w,
@@ -1374,6 +1378,7 @@ def gluon_kda_paged_prefill_group_summary_gfx950(
         )
 
 
+@cached_launch
 @gluon.jit(launch_metadata=_prefill_launch_metadata, do_not_specialize=("num_groups",))
 def gluon_kda_paged_prefill_chain_groups_gfx950(
     group_entry,
