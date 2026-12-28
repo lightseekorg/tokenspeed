@@ -39,8 +39,10 @@ import heapq
 import html
 import importlib
 import json
+import logging
 import re
 import sys
+import zlib
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -51,6 +53,8 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from tokenspeed_kernel._profile_report_assets import REPORT_ASSETS
+
+logger = logging.getLogger(__name__)
 
 MODULE_META: dict[str, dict[str, str]] = {
     "MoE": {"label": "MoE", "color": "#D97706", "bg": "#FFFBEB"},
@@ -808,7 +812,12 @@ def _load_trace(trace_path: Path | None) -> list[dict[str, Any]]:
         with trace_path.open("r", encoding="utf-8") as fp:
             data = json.load(fp)
     if isinstance(data, dict):
-        return data.get("traceEvents", [])
+        events = data.get("traceEvents", [])
+        if not isinstance(events, list):
+            raise ValueError(
+                f"Invalid trace JSON in {trace_path}: 'traceEvents' must be a list"
+            )
+        return events
     return data if isinstance(data, list) else []
 
 
@@ -1160,9 +1169,13 @@ def build_collection_stats(
 
     with files["util"].open("r", encoding="utf-8") as fp:
         util = json.load(fp)
-    if not isinstance(util, dict) or "scopes" not in util:
+    if not isinstance(util, dict) or not isinstance(util.get("scopes"), list):
         raise ValueError(
-            f"Invalid cupti-utilization JSON in {files['util']}: missing 'scopes'"
+            f"Invalid cupti-utilization JSON in {files['util']}: missing 'scopes' list"
+        )
+    if any(not isinstance(s, dict) for s in util["scopes"]):
+        raise ValueError(
+            f"Invalid cupti-utilization JSON in {files['util']}: scope entries must be JSON objects"
         )
 
     hw = util.get("hardware") or {}
@@ -1201,40 +1214,48 @@ def build_collection_stats(
     gpu_ts = [float(e.get("ts", 0.0)) for e in gpu_events]
     gpu_max_end: list[float] = []
     cur_max = -1.0
-    gpu_by_scope_label: dict[str, list[int]] = defaultdict(list)
-    gpu_by_scope_id: dict[Any, list[int]] = defaultdict(list)
-    gpu_by_ext_id: dict[Any, list[int]] = defaultdict(list)
-    gpu_by_corr_id: dict[Any, list[int]] = defaultdict(list)
-    gpu_by_graph_node_id: dict[Any, list[int]] = defaultdict(list)
+    gpu_by_step_id: dict[Any, list[int]] = defaultdict(list)
+    # Fallback indices for events without a step_id, queried only when a step
+    # has no trace spans (eff_span is None) so multi-replay traces never scan
+    # recurring graph_node_ids across replays in O(R^2).
+    gpu_unstepped_by_scope_label: dict[str, list[int]] = defaultdict(list)
+    gpu_unstepped_by_scope_id: dict[Any, list[int]] = defaultdict(list)
+    gpu_unstepped_by_ext_id: dict[Any, list[int]] = defaultdict(list)
+    gpu_unstepped_by_corr_id: dict[Any, list[int]] = defaultdict(list)
+    gpu_unstepped_by_graph_node_id: dict[Any, list[int]] = defaultdict(list)
     for g_idx, ev in enumerate(gpu_events):
         end = float(ev.get("ts", 0.0)) + float(ev.get("dur", 0.0))
         if end > cur_max:
             cur_max = end
         gpu_max_end.append(cur_max)
         kargs = ev.get("args") or {}
+        kstep = kargs.get("step_id")
+        if kstep is not None:
+            gpu_by_step_id[kstep].append(g_idx)
+            continue
         ks = kargs.get("scope") or kargs.get("op_scope")
         if ks is not None:
-            gpu_by_scope_label[ks].append(g_idx)
+            gpu_unstepped_by_scope_label[ks].append(g_idx)
         ksid = kargs.get("scope_id")
         if ksid is None:
             ksid = kargs.get("op_id")
         if ksid is not None:
-            gpu_by_scope_id[ksid].append(g_idx)
+            gpu_unstepped_by_scope_id[ksid].append(g_idx)
         kext = kargs.get("external_id")
         if kext is None:
             kext = kargs.get("ext_id")
         if kext is not None:
-            gpu_by_ext_id[kext].append(g_idx)
+            gpu_unstepped_by_ext_id[kext].append(g_idx)
         kcorr = kargs.get("correlation")
         if kcorr is None:
             kcorr = kargs.get("corr_id")
         if kcorr is not None:
-            gpu_by_corr_id[kcorr].append(g_idx)
+            gpu_unstepped_by_corr_id[kcorr].append(g_idx)
         kgnid = kargs.get("orig_graph_node_id")
         if kgnid is None:
             kgnid = kargs.get("graph_node_id")
         if kgnid is not None:
-            gpu_by_graph_node_id[kgnid].append(g_idx)
+            gpu_unstepped_by_graph_node_id[kgnid].append(g_idx)
 
     global_assigned_gpu: set[int] = set()
 
@@ -1264,11 +1285,19 @@ def build_collection_stats(
     ) -> dict[int, list[dict[str, Any]]]:
         """Attribute GPU kernel/memory events to ops in one step without double-charging.
 
-        Uses explicit ownership metadata (scope, scope_id/op_id, external_id,
-        correlation, graph_node_id) bounded to the step/replay interval first,
-        then falls back to an O((N + M) log N) time-ordered interval sweep
-        assigning each remaining event to at most one enclosing op across the
-        entire trace.
+        Two-pass attribution:
+
+        1. Optional explicit-ownership join (for Kineto or custom exporters that
+           emit ``scope``/``scope_id``/``external_id``/``graph_node_ids``/
+           ``correlation`` on op scopes or trace args), bounded strictly to the
+           step/replay interval or matching ``step_id``.
+        2. O((N + M) log N) time-ordered interval sweep used for standard
+           ``tokenspeed.cupti_utilization/v1`` traces (where GPU events carry
+           ``device``, ``stream``, ``correlation``, ``graph_id``,
+           ``graph_node_id``, ``orig_graph_node_id`` and op spans carry
+           ``scope`` and ``step_id``). Unambiguous single-op and exact-boundary
+           anchor events infer each op's GPU stream(s) before resolving
+           concurrent multi-stream overlaps.
         """
         assigned_by_op: dict[int, list[dict[str, Any]]] = defaultdict(list)
         if not gpu_events or not op_infos:
@@ -1279,17 +1308,17 @@ def build_collection_stats(
         by_ext_id: dict[Any, list[int]] = defaultdict(list)
         by_corr_id: dict[Any, list[int]] = defaultdict(list)
         by_graph_node_id: dict[Any, list[int]] = defaultdict(list)
-        op_graph_nodes: dict[int, set[Any]] = defaultdict(set)
         op_span_info: dict[int, tuple[float, float, set[Any], Any, Any]] = {}
         span_ops: list[tuple[int, float, float, set[Any], Any, Any]] = []
+        inferred_op_streams: dict[int, set[Any]] = defaultdict(set)
         min_ts = float("inf")
         max_end = float("-inf")
 
         def _add_index(mapping: dict[Any, list[int]], key: Any, op_idx: int) -> None:
+            # op_idx is added monotonically, so checking the last entry is O(1).
             bucket = mapping[key]
             if not bucket or bucket[-1] != op_idx:
-                if op_idx not in bucket:
-                    bucket.append(op_idx)
+                bucket.append(op_idx)
 
         for op_idx, info in enumerate(op_infos):
             oscope = info["scope"]
@@ -1298,6 +1327,7 @@ def build_collection_stats(
             lbl = oscope["trace_label"]
             _add_index(by_scope_label, lbl, op_idx)
 
+            # Optional explicit ownership keys (when emitted by custom/Kineto exporters).
             for sid_key in ("scope_id", "op_id"):
                 sid_val = oscope.get(sid_key)
                 if sid_val is None:
@@ -1325,7 +1355,6 @@ def build_collection_stats(
                 targs.get("graph_node_ids") or oscope.get("graph_node_ids") or ()
             ):
                 _add_index(by_graph_node_id, gnid, op_idx)
-                op_graph_nodes[op_idx].add(gnid)
 
             ts_us = info["ts_us"]
             dur_us = info["dur_us_trace"]
@@ -1362,18 +1391,75 @@ def build_collection_stats(
             candidate_indices.update(
                 find_gpu_event_indices_in_span(eff_span[0] - 1.0, eff_span[1] + 1.0)
             )
-        for lbl in by_scope_label:
-            candidate_indices.update(gpu_by_scope_label.get(lbl, ()))
-        for sid_val in by_scope_id:
-            candidate_indices.update(gpu_by_scope_id.get(sid_val, ()))
-        for ext_val in by_ext_id:
-            candidate_indices.update(gpu_by_ext_id.get(ext_val, ()))
-        for cval in by_corr_id:
-            candidate_indices.update(gpu_by_corr_id.get(cval, ()))
-        for gnid in by_graph_node_id:
-            candidate_indices.update(gpu_by_graph_node_id.get(gnid, ()))
+            if step_id is not None:
+                candidate_indices.update(gpu_by_step_id.get(step_id, ()))
+        else:
+            if step_id is not None:
+                candidate_indices.update(gpu_by_step_id.get(step_id, ()))
+            for lbl in by_scope_label:
+                candidate_indices.update(gpu_unstepped_by_scope_label.get(lbl, ()))
+            for sid_val in by_scope_id:
+                candidate_indices.update(gpu_unstepped_by_scope_id.get(sid_val, ()))
+            for ext_val in by_ext_id:
+                candidate_indices.update(gpu_unstepped_by_ext_id.get(ext_val, ()))
+            for cval in by_corr_id:
+                candidate_indices.update(gpu_unstepped_by_corr_id.get(cval, ()))
+            for gnid in by_graph_node_id:
+                candidate_indices.update(gpu_unstepped_by_graph_node_id.get(gnid, ()))
 
         eps = 0.1
+        bucket_sets: dict[int, set[int]] = {}
+        intersect_cache: dict[tuple[int, int], list[int]] = {}
+        bucket_spans: dict[int, tuple[list[int], list[float], list[float]]] = {}
+
+        def _get_bucket_set(bucket: list[int]) -> set[int]:
+            bid = id(bucket)
+            cached = bucket_sets.get(bid)
+            if cached is None:
+                cached = set(bucket)
+                bucket_sets[bid] = cached
+            return cached
+
+        def _intersect_buckets(primary: list[int], secondary: list[int]) -> list[int]:
+            ckey = (id(primary), id(secondary))
+            cached = intersect_cache.get(ckey)
+            if cached is not None:
+                return cached
+            if len(primary) <= len(secondary):
+                sec_set = _get_bucket_set(secondary)
+                out = [i for i in primary if i in sec_set]
+            else:
+                pri_set = _get_bucket_set(primary)
+                out = [i for i in secondary if i in pri_set]
+            intersect_cache[ckey] = out
+            return out
+
+        def _get_span_index(
+            bucket: list[int],
+        ) -> tuple[list[int], list[float], list[float]]:
+            bid = id(bucket)
+            cached = bucket_spans.get(bid)
+            if cached is not None:
+                return cached
+            with_spans = [
+                (op_span_info[i][0], op_span_info[i][1], i)
+                for i in bucket
+                if i in op_span_info
+            ]
+            with_spans.sort(key=lambda item: (item[0], item[2]))
+            op_ids: list[int] = []
+            starts: list[float] = []
+            max_ends: list[float] = []
+            cur_max_end = float("-inf")
+            for t0, t1, op_idx in with_spans:
+                op_ids.append(op_idx)
+                starts.append(t0)
+                if t1 > cur_max_end:
+                    cur_max_end = t1
+                max_ends.append(cur_max_end)
+            cached = (op_ids, starts, max_ends)
+            bucket_spans[bid] = cached
+            return cached
 
         def _pick_best_owner(
             cands: list[int],
@@ -1387,28 +1473,46 @@ def build_collection_stats(
                 return None
             if len(cands) == 1:
                 return cands[0]
+            narrowed = cands
             k_gnid = kargs.get("orig_graph_node_id")
             if k_gnid is None:
                 k_gnid = kargs.get("graph_node_id")
-            narrowed = cands
             if k_gnid is not None:
-                gn_matches = [
-                    i for i in narrowed if k_gnid in op_graph_nodes.get(i, ())
-                ]
-                if len(gn_matches) == 1:
-                    return gn_matches[0]
-                if gn_matches:
-                    narrowed = gn_matches
+                gn_bucket = by_graph_node_id.get(k_gnid)
+                if gn_bucket and gn_bucket is not narrowed:
+                    gn_matches = _intersect_buckets(narrowed, gn_bucket)
+                    if len(gn_matches) == 1:
+                        return gn_matches[0]
+                    if gn_matches:
+                        narrowed = gn_matches
+            k_corr = kargs.get("correlation")
+            if k_corr is None:
+                k_corr = kargs.get("corr_id")
+            if k_corr is not None:
+                corr_bucket = by_corr_id.get(k_corr)
+                if corr_bucket and corr_bucket is not narrowed:
+                    corr_matches = _intersect_buckets(narrowed, corr_bucket)
+                    if len(corr_matches) == 1:
+                        return corr_matches[0]
+                    if corr_matches:
+                        narrowed = corr_matches
+
+            span_ids, span_starts, span_max_ends = _get_span_index(narrowed)
+            if not span_ids:
+                return None
+            lo = bisect.bisect_left(span_max_ends, mid - eps)
+            hi = bisect.bisect_right(span_starts, mid + eps)
+            if lo >= hi:
+                return None
+
             k_stream = kargs.get("stream")
             k_dev = kargs.get("device")
             k_pid = ev.get("pid")
             best_key: tuple[int, int, int, float, float, int] | None = None
             best_op: int | None = None
-            for op_idx in narrowed:
-                sinfo = op_span_info.get(op_idx)
-                if sinfo is None:
-                    continue
-                t0, t1, op_streams, op_dev, op_pid = sinfo
+            for pos in range(lo, hi):
+                op_idx = span_ids[pos]
+                t0, t1, op_streams, op_dev, op_pid = op_span_info[op_idx]
                 if not ((t0 - eps) <= mid <= (t1 + eps)):
                     continue
                 stream_rank = (
@@ -1440,7 +1544,7 @@ def build_collection_stats(
                     best_op = op_idx
             return best_op
 
-        # Pass 1: exact ownership join bounded to this step/replay interval
+        # Pass 1: explicit ownership join bounded to this step/replay interval
         for g_idx in sorted(candidate_indices):
             if g_idx in global_assigned_gpu:
                 continue
@@ -1512,6 +1616,9 @@ def build_collection_stats(
             if owner is not None:
                 assigned_by_op[owner].append(_to_kernel_record(ev))
                 global_assigned_gpu.add(g_idx)
+                k_stream = kargs.get("stream")
+                if k_stream is not None:
+                    inferred_op_streams[owner].add(k_stream)
 
         # Pass 2: time-ordered interval sweep — at most one owning op per GPU event
         if not span_ops:
@@ -1543,6 +1650,16 @@ def build_collection_stats(
         active_heap: list[tuple[float, int, float, float, set[Any], Any, Any]] = []
         op_ptr = 0
         n_spans = len(span_ops)
+        ambiguous_events: list[
+            tuple[
+                int,
+                dict[str, Any],
+                float,
+                float,
+                float,
+                list[tuple[int, float, float, set[Any], Any, Any]],
+            ]
+        ] = []
 
         for mid, g_idx, ev in fallback_events:
             while op_ptr < n_spans and (span_ops[op_ptr][1] - eps) <= mid:
@@ -1558,19 +1675,98 @@ def build_collection_stats(
             if not active_heap:
                 continue
 
-            kargs = ev.get("args") or {}
             ets = float(ev.get("ts", 0.0))
             eend = ets + float(ev.get("dur", 0.0))
+            if len(active_heap) == 1:
+                _, op_idx, t0, t1, _, _, _ = active_heap[0]
+                assigned_by_op[op_idx].append(_to_kernel_record(ev))
+                global_assigned_gpu.add(g_idx)
+                k_stream = (ev.get("args") or {}).get("stream")
+                if k_stream is not None and (t0 - eps) <= ets and eend <= (t1 + eps):
+                    inferred_op_streams[op_idx].add(k_stream)
+                continue
+
+            enclosing = [
+                (op_idx, t0, t1, op_streams, op_dev, op_pid)
+                for _, op_idx, t0, t1, op_streams, op_dev, op_pid in active_heap
+            ]
+            ambiguous_events.append((g_idx, ev, ets, eend, mid, enclosing))
+
+        # Micro-pass 2a-1: exact both-boundary anchors (single-kernel overlapped ops)
+        still_ambiguous = []
+        for item in ambiguous_events:
+            g_idx, ev, ets, eend, mid, enclosing = item
+            k_stream = (ev.get("args") or {}).get("stream")
+            exact_ops = [
+                cand
+                for cand in enclosing
+                if abs(ets - cand[1]) <= eps and abs(eend - cand[2]) <= eps
+            ]
+            if len(exact_ops) == 1:
+                cand_op = exact_ops[0][0]
+                cand_explicit = exact_ops[0][3]
+                if not (
+                    cand_explicit
+                    and k_stream is not None
+                    and k_stream not in cand_explicit
+                ):
+                    assigned_by_op[cand_op].append(_to_kernel_record(ev))
+                    global_assigned_gpu.add(g_idx)
+                    if k_stream is not None:
+                        inferred_op_streams[cand_op].add(k_stream)
+                    continue
+            still_ambiguous.append(item)
+
+        # Micro-pass 2a-2: unique single-boundary anchors (multi-kernel overlapped ops)
+        remaining_ambiguous = []
+        for item in still_ambiguous:
+            g_idx, ev, ets, eend, mid, enclosing = item
+            k_stream = (ev.get("args") or {}).get("stream")
+            edge_ops = [
+                cand
+                for cand in enclosing
+                if (cand[1] - eps) <= ets
+                and eend <= (cand[2] + eps)
+                and (abs(ets - cand[1]) <= eps or abs(eend - cand[2]) <= eps)
+            ]
+            if len(edge_ops) == 1:
+                cand_op = edge_ops[0][0]
+                cand_explicit = edge_ops[0][3]
+                explicit_conflict = (
+                    cand_explicit
+                    and k_stream is not None
+                    and k_stream not in cand_explicit
+                )
+                claimed_by_other = k_stream is not None and any(
+                    other_op != cand_op
+                    and k_stream in (other_streams | inferred_op_streams[other_op])
+                    for other_op, _, _, other_streams, _, _ in enclosing
+                )
+                if not explicit_conflict and not claimed_by_other:
+                    assigned_by_op[cand_op].append(_to_kernel_record(ev))
+                    global_assigned_gpu.add(g_idx)
+                    if k_stream is not None:
+                        inferred_op_streams[cand_op].add(k_stream)
+                    continue
+            remaining_ambiguous.append(item)
+
+        # Micro-pass 2b: disambiguate remaining overlapped kernels using known/inferred streams
+        for g_idx, ev, ets, eend, mid, enclosing in remaining_ambiguous:
+            kargs = ev.get("args") or {}
             k_stream = kargs.get("stream")
             k_dev = kargs.get("device")
             k_pid = ev.get("pid")
 
             best_key: tuple[int, int, int, float, float, int] | None = None
             best_op: int | None = None
-            for _, op_idx, t0, t1, op_streams, op_dev, op_pid in active_heap:
-                stream_rank = (
-                    0 if (k_stream is not None and k_stream in op_streams) else 1
-                )
+            for op_idx, t0, t1, op_streams, op_dev, op_pid in enclosing:
+                eff_streams = op_streams | inferred_op_streams[op_idx]
+                if k_stream is not None and k_stream in eff_streams:
+                    stream_rank = 0
+                elif k_stream is None or not eff_streams:
+                    stream_rank = 1
+                else:
+                    stream_rank = 2
                 dev_rank = (
                     0
                     if (
@@ -2601,6 +2797,8 @@ def build_collection_stats(
                             "calls_total": 0,
                             "dur_ns": 0.0,
                             "dur_valid_count": 0,
+                            "dur_by_unit": defaultdict(float),
+                            "kernels_by_unit": defaultdict(list),
                             "dur_valid_invocations": set(),
                             "dur_unavail_invocations": set(),
                             "active_ns": 0.0,
@@ -2617,9 +2815,12 @@ def build_collection_stats(
                     if o["gpu_duration_ns"] is not None:
                         g["dur_ns"] += o["gpu_duration_ns"]
                         g["dur_valid_count"] += 1
+                        g["dur_by_unit"][b_idx] += o["gpu_duration_ns"]
                         g["dur_valid_invocations"].add(b_idx)
                     else:
                         g["dur_unavail_invocations"].add(b_idx)
+                    if o["kernels"]:
+                        g["kernels_by_unit"][b_idx].extend(o["kernels"])
                     if o["gpu_active_ns"] is not None:
                         g["active_ns"] += o["gpu_active_ns"]
                     g["bus_bytes"] += o["bus_bytes"]
@@ -2652,6 +2853,8 @@ def build_collection_stats(
                             "module": o["module"],
                             "dur_ns": 0.0,
                             "dur_valid_count": 0,
+                            "dur_unavail_count": 0,
+                            "timed_kernel_acc": _new_kernel_acc(),
                             "no_compute": o["no_model_float_compute"],
                             "is_comm": o["collective_count"] > 0
                             or o["module"] == "Comm",
@@ -2664,6 +2867,10 @@ def build_collection_stats(
                     if o["gpu_duration_ns"] is not None:
                         c["dur_ns"] += o["gpu_duration_ns"]
                         c["dur_valid_count"] += 1
+                        for k in o["kernels"]:
+                            _add_kernel_record(c["timed_kernel_acc"], k)
+                    else:
+                        c["dur_unavail_count"] += 1
                     c["op_count"] += o["op_count"]
                     c["cov_count"] += o["covered_op_count"]
                     _add_op_metric_sample(
@@ -2683,27 +2890,45 @@ def build_collection_stats(
                 acc: dict[str, Any], divisor: int, is_grouped: bool
             ) -> dict[str, Any]:
                 if is_grouped:
-                    untimed_invocations = len(
-                        acc["dur_unavail_invocations"] - acc["dur_valid_invocations"]
+                    complete_valid = (
+                        acc["dur_valid_invocations"] - acc["dur_unavail_invocations"]
                     )
-                    dur_denom = divisor - untimed_invocations
-                    d_ns: float | None = (
-                        (acc["dur_ns"] / dur_denom)
-                        if acc["dur_valid_count"] > 0 and dur_denom > 0
-                        else None
-                    )
+                    dur_denom = divisor - len(acc["dur_unavail_invocations"])
+                    if complete_valid and dur_denom > 0:
+                        d_ns: float | None = (
+                            sum(acc["dur_by_unit"][u] for u in complete_valid)
+                            / dur_denom
+                        )
+                        k_acc = _new_kernel_acc()
+                        for u in complete_valid:
+                            for k in acc["kernels_by_unit"].get(u, ()):
+                                _add_kernel_record(k_acc, k)
+                        k_denom = dur_denom
+                    else:
+                        d_ns = None
+                        k_acc = acc["kernel_acc"]
+                        k_denom = divisor
+                    timing_unavail = bool(acc["dur_unavail_invocations"])
+                    timing_has_valid = bool(acc["dur_valid_invocations"])
                 else:
-                    d_ns = (
-                        (acc["dur_ns"] / acc["dur_valid_count"])
-                        if acc["dur_valid_count"] > 0
-                        else None
-                    )
+                    if acc["dur_valid_count"] > 0:
+                        d_ns = acc["dur_ns"] / acc["dur_valid_count"]
+                        k_acc = acc["timed_kernel_acc"]
+                        k_denom = acc["dur_valid_count"]
+                    else:
+                        d_ns = None
+                        k_acc = acc["kernel_acc"]
+                        k_denom = divisor
+                    timing_unavail = acc["dur_unavail_count"] > 0
+                    timing_has_valid = acc["dur_valid_count"] > 0
                 m = _compute_op_metrics(
                     acc,
                     dur_unit_to_sec=1e-9,
                     compute_peaks=compute_peaks,
                     per_unit_divisor=float(divisor),
                 )
+                has_unavail = m["has_unavail"] or timing_unavail
+                partial = m["partial"] or (timing_unavail and timing_has_valid)
                 cov_r = (
                     (acc["cov_count"] / acc["op_count"]) if acc["op_count"] > 0 else 1.0
                 )
@@ -2724,8 +2949,8 @@ def build_collection_stats(
                     cov_r,
                 )
                 klist, total_k_us = _finalize_kernels(
-                    acc["kernel_acc"],
-                    divisor,
+                    k_acc,
+                    k_denom,
                     (d_ns / 1e3) if d_ns is not None else 0.0,
                     limit=16,
                 )
@@ -2761,8 +2986,8 @@ def build_collection_stats(
                     "achieved_bw_tbs": (
                         round(m["bw_tbs"], 3) if m["bw_tbs"] is not None else None
                     ),
-                    "has_unavailable_cost": m["has_unavail"],
-                    "cost_coverage_partial": m["partial"],
+                    "has_unavailable_cost": has_unavail,
+                    "cost_coverage_partial": partial,
                     "unavailable_reasons": list(acc["unavailable_reasons"]),
                     "mfu": (
                         round(m["mfu_v"] * 100.0, 2) if m["mfu_v"] is not None else None
@@ -2983,6 +3208,8 @@ def build_collection_stats(
                             "friendly_name": o["friendly_name"],
                             "module": o["module"],
                             "dur_ns_sum": 0.0,
+                            "dur_by_inst": defaultdict(float),
+                            "kernels_by_inst": defaultdict(list),
                             "dur_valid_insts": set(),
                             "dur_unavail_insts": set(),
                             "calls_total": 0,
@@ -2998,9 +3225,12 @@ def build_collection_stats(
                     a["cov_count"] += o["covered_op_count"]
                     if o["gpu_duration_ns"] is not None:
                         a["dur_ns_sum"] += o["gpu_duration_ns"]
+                        a["dur_by_inst"][inst_idx] += o["gpu_duration_ns"]
                         a["dur_valid_insts"].add(inst_idx)
                     else:
                         a["dur_unavail_insts"].add(inst_idx)
+                    if o["kernels"]:
+                        a["kernels_by_inst"][inst_idx].extend(o["kernels"])
                     _add_op_metric_sample(
                         a,
                         dur=o["gpu_duration_ns"],
@@ -3016,13 +3246,22 @@ def build_collection_stats(
 
             typical_ops = []
             for a in op_type_acc.values():
-                untimed_insts = len(a["dur_unavail_insts"] - a["dur_valid_insts"])
-                dur_denom = total_invocations - untimed_insts
-                d_avg_ns: float | None = (
-                    (a["dur_ns_sum"] / dur_denom)
-                    if a["dur_valid_insts"] and dur_denom > 0
-                    else None
-                )
+                complete_valid_insts = a["dur_valid_insts"] - a["dur_unavail_insts"]
+                dur_denom = total_invocations - len(a["dur_unavail_insts"])
+                if complete_valid_insts and dur_denom > 0:
+                    d_avg_ns: float | None = (
+                        sum(a["dur_by_inst"][u] for u in complete_valid_insts)
+                        / dur_denom
+                    )
+                    k_acc = _new_kernel_acc()
+                    for u in complete_valid_insts:
+                        for k in a["kernels_by_inst"].get(u, ()):
+                            _add_kernel_record(k_acc, k)
+                    k_denom = dur_denom
+                else:
+                    d_avg_ns = None
+                    k_acc = a["kernel_acc"]
+                    k_denom = max(1, total_invocations)
                 d_avg = (d_avg_ns / 1e3) if d_avg_ns is not None else None
                 # Frequency-weighted group per-step duration
                 d_total = (
@@ -3035,6 +3274,11 @@ def build_collection_stats(
                     dur_unit_to_sec=1e-9,
                     compute_peaks=compute_peaks,
                     per_unit_divisor=float(max(1, total_invocations)),
+                )
+                timing_unavail = bool(a["dur_unavail_insts"])
+                has_unavail = m["has_unavail"] or timing_unavail
+                partial = m["partial"] or (
+                    timing_unavail and bool(a["dur_valid_insts"])
                 )
                 cov_r = (a["cov_count"] / a["op_count"]) if a["op_count"] > 0 else 1.0
                 peak_for_op = m["peak_for_op"]
@@ -3054,8 +3298,8 @@ def build_collection_stats(
                     cov_r,
                 )
                 klist, _ = _finalize_kernels(
-                    a["kernel_acc"],
-                    max(1, total_invocations),
+                    k_acc,
+                    k_denom,
                     d_avg if d_avg is not None else 0.0,
                     limit=12,
                     calls_digits=2,
@@ -3098,8 +3342,8 @@ def build_collection_stats(
                         "achieved_bw_tbs": (
                             round(m["bw_tbs"], 3) if m["bw_tbs"] is not None else None
                         ),
-                        "has_unavailable_cost": m["has_unavail"],
-                        "cost_coverage_partial": m["partial"],
+                        "has_unavailable_cost": has_unavail,
+                        "cost_coverage_partial": partial,
                         "unavailable_reasons": list(a["unavailable_reasons"]),
                         "mfu": (
                             round(m["mfu_v"] * 100.0, 2)
@@ -3270,6 +3514,8 @@ def build_collection_stats(
                         "calls": 0,
                         "dur_ns": 0.0,
                         "dur_valid_count": 0,
+                        "dur_by_step": defaultdict(float),
+                        "kernels_by_step": defaultdict(list),
                         "dur_valid_steps": set(),
                         "dur_unavail_steps": set(),
                         "no_compute": o["no_model_float_compute"],
@@ -3282,9 +3528,12 @@ def build_collection_stats(
                 if o["gpu_duration_ns"] is not None:
                     a["dur_ns"] += o["gpu_duration_ns"]
                     a["dur_valid_count"] += 1
+                    a["dur_by_step"][s_idx] += o["gpu_duration_ns"]
                     a["dur_valid_steps"].add(s_idx)
                 else:
                     a["dur_unavail_steps"].add(s_idx)
+                if o["kernels"]:
+                    a["kernels_by_step"][s_idx].extend(o["kernels"])
                 a["op_count"] += o["op_count"]
                 a["cov_count"] += o["covered_op_count"]
                 a["layer_types"][ltype] += 1
@@ -3305,13 +3554,21 @@ def build_collection_stats(
 
         global_ops_out: list[dict[str, Any]] = []
         for a in global_op_acc.values():
-            untimed_steps = len(a["dur_unavail_steps"] - a["dur_valid_steps"])
-            dur_denom = n_s - untimed_steps
-            d_ns: float | None = (
-                (a["dur_ns"] / dur_denom)
-                if a["dur_valid_count"] > 0 and dur_denom > 0
-                else None
-            )
+            complete_valid_steps = a["dur_valid_steps"] - a["dur_unavail_steps"]
+            dur_denom = n_s - len(a["dur_unavail_steps"])
+            if complete_valid_steps and dur_denom > 0:
+                d_ns: float | None = (
+                    sum(a["dur_by_step"][u] for u in complete_valid_steps) / dur_denom
+                )
+                k_acc = _new_kernel_acc()
+                for u in complete_valid_steps:
+                    for k in a["kernels_by_step"].get(u, ()):
+                        _add_kernel_record(k_acc, k)
+                k_denom = dur_denom
+            else:
+                d_ns = None
+                k_acc = a["kernel_acc"]
+                k_denom = n_s
             calls_per_step = a["calls"] / n_s
             avg_call_ns: float | None = (
                 (a["dur_ns"] / a["dur_valid_count"])
@@ -3324,6 +3581,9 @@ def build_collection_stats(
                 compute_peaks=compute_peaks,
                 per_unit_divisor=float(n_s),
             )
+            timing_unavail = bool(a["dur_unavail_steps"])
+            has_unavail = m["has_unavail"] or timing_unavail
+            partial = m["partial"] or (timing_unavail and bool(a["dur_valid_steps"]))
             cov_r = (a["cov_count"] / a["op_count"]) if a["op_count"] > 0 else 1.0
             peak_for_op = m["peak_for_op"]
             ridge_for_op: float | None = (
@@ -3345,8 +3605,8 @@ def build_collection_stats(
                 a["layer_types"].most_common(1)[0][0] if a["layer_types"] else "Other"
             )
             klist, _ = _finalize_kernels(
-                a["kernel_acc"],
-                n_s,
+                k_acc,
+                k_denom,
                 (d_ns / 1e3) if d_ns is not None else 0.0,
                 limit=10,
                 calls_digits=1,
@@ -3384,8 +3644,8 @@ def build_collection_stats(
                     "achieved_bw_tbs": (
                         round(m["bw_tbs"], 3) if m["bw_tbs"] is not None else None
                     ),
-                    "has_unavailable_cost": m["has_unavail"],
-                    "cost_coverage_partial": m["partial"],
+                    "has_unavailable_cost": has_unavail,
+                    "cost_coverage_partial": partial,
                     "unavailable_reasons": list(a["unavailable_reasons"]),
                     "mfu": (
                         round(m["mfu_v"] * 100.0, 2) if m["mfu_v"] is not None else None
@@ -3454,6 +3714,12 @@ def build_collection_stats(
                     "filter_module": m,
                 }
             )
+        has_untimed_main_op = any(
+            o["module"] not in ("Draft", "Unresolved")
+            and o["primary_layer_type"] != "Ambiguous"
+            and o["total_dur_us"] is None
+            for o in global_ops_out
+        )
         ref_e2e_us = (
             (avg_main_e2e_ns / 1e3)
             if avg_main_e2e_ns is not None
@@ -3464,8 +3730,16 @@ def build_collection_stats(
             module_comp.append(
                 {
                     "key": "mod::gap",
-                    "module": "Bubble / Unscoped",
-                    "label": "Bubble / Unclassified",
+                    "module": (
+                        "Untimed / Unscoped"
+                        if has_untimed_main_op
+                        else "Bubble / Unscoped"
+                    ),
+                    "label": (
+                        "Untimed / Unclassified"
+                        if has_untimed_main_op
+                        else "Bubble / Unclassified"
+                    ),
                     "color": "#CBD5E1",
                     "dur_ms": round(mod_gap_us / 1e3, 3),
                     "pct": round(mod_gap_us * 1e3 / e2e_denom_ns * 100.0, 2),
@@ -3958,7 +4232,11 @@ class _ReportCache:
         else:
             try:
                 base_rep = build_collection_stats(util_path, semantics=self.semantics)
-            except Exception as exc:
+            except (OSError, EOFError, zlib.error, ValueError, KeyError) as exc:
+                logger.warning(
+                    f"Failed to load report from {util_path}: {exc}",
+                    exc_info=True,
+                )
                 raise ReportLoadError(str(exc) or exc.__class__.__name__) from exc
             self._by_util[util_path] = (fingerprint, base_rep)
         return {

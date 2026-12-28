@@ -3464,6 +3464,17 @@ APP_JS = """
       legendItems,
       onHover: (evt, p) => {
         if (!evt || !p) { showTooltip(null, null); return; }
+        const hasLayerType = !!(
+          p.primary_layer_type &&
+          p.primary_layer_type !== "Non-Layer" &&
+          p.primary_layer_type !== "Ambiguous" &&
+          vd.layer_types.some((lt) => lt.layer_type === p.primary_layer_type)
+        );
+        const clickPrompt = hasLayerType
+          ? `<div style="margin-top:6px; font-size:11px; color:#93c5fd;">Click to inspect ${escHtml(p.primary_layer_type)} layers →</div>`
+          : p.sample_layer_key
+            ? `<div style="margin-top:6px; font-size:11px; color:#93c5fd;">Click to inspect details →</div>`
+            : "";
         showTooltip(evt, `
           <div class="tooltip-title">${escHtml(p.label)}</div>
           <div class="tooltip-sub">${escHtml(p.op_name)} · ${escHtml(p.module)} · ${p.calls} calls/step</div>
@@ -3475,12 +3486,17 @@ APP_JS = """
             <span class="tooltip-k">MFU (${shortPrec(p.compute_type) || "Total"})</span><span class="tooltip-v">${fmtPct(p.mfu)}</span>
             <span class="tooltip-k">Diagnosis</span><span class="tooltip-v">${escHtml(p.bottleneck ? p.bottleneck.label : "—")}</span>
           </div>
-          <div style="margin-top:6px; font-size:11px; color:#93c5fd;">Click to inspect ${p.primary_layer_type && p.primary_layer_type !== "Non-Layer" ? escHtml(p.primary_layer_type) + " layers" : "details"} →</div>
+          ${clickPrompt}
         `);
       },
       onPointClick: (p) => {
         showTooltip(null, null);
-        if (p.primary_layer_type && vd.layer_types.some((lt) => lt.layer_type === p.primary_layer_type)) {
+        if (
+          p.primary_layer_type &&
+          p.primary_layer_type !== "Non-Layer" &&
+          p.primary_layer_type !== "Ambiguous" &&
+          vd.layer_types.some((lt) => lt.layer_type === p.primary_layer_type)
+        ) {
           openLayer(`type::${p.primary_layer_type}`);
         } else if (p.sample_layer_key) {
           openLayer(p.sample_layer_key);
