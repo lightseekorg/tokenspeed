@@ -46,15 +46,20 @@ class DecodeGraphMetrics:
         )
         self._by_graph: dict[tuple[str, int], Metric] = {}
 
+    def bind(self, key: tuple[str, int]) -> Metric:
+        """Bind the replay counter for a captured (variant, padded batch size)."""
+        variant, padded_bs = key
+        counter = self._replays.labels(
+            **self._labels, padded_bs=str(padded_bs), variant=variant
+        )
+        self._by_graph[key] = counter
+        return counter
+
     def record(self, key: tuple[str, int]) -> None:
-        """Count one replay of a (variant, padded batch size) pair."""
+        """Count one replay, including new keys introduced by recapture."""
         counter = self._by_graph.get(key)
         if counter is None:
-            variant, padded_bs = key
-            counter = self._replays.labels(
-                **self._labels, padded_bs=str(padded_bs), variant=variant
-            )
-            self._by_graph[key] = counter
+            counter = self.bind(key)
         counter.inc()
 
 

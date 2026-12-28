@@ -714,9 +714,17 @@ def test_profile_and_metrics_follow_the_replayed_decode_graph():
     plan = PlannedForward(batch, (1, 2), [], None, None, None, None, None, None, 0, ())
     handle._launch_forward(plan)  # startup
     registry = CollectorRegistry()
-    handle.decode_graph_metrics = DecodeGraphMetrics(
-        model_name="test", app_key="", dp_rank=1, registry=registry
+    handle.attach_decode_graph_metrics(
+        DecodeGraphMetrics(model_name="test", app_key="", dp_rank=1, registry=registry)
     )
+    labels = dict(model_name="test", app_key="", dp_rank="1", padded_bs="4")
+
+    def replays(variant):
+        return registry.get_sample_value(
+            "tokenspeed:decode_graph_replays_total", dict(labels, variant=variant)
+        )
+
+    assert replays("default") == replays("default:query6") == 0
     with torch.profiler.profile(
         activities=[torch.profiler.ProfilerActivity.CPU]
     ) as profile:
@@ -740,12 +748,8 @@ def test_profile_and_metrics_follow_the_replayed_decode_graph():
         "tokenspeed.decode_graph.v1:padded_bs=4,variant=default:query6",
     ]
     assert all(e.cpu_parent.name.startswith("tokenspeed.forward.v1:") for e in markers)
-    labels = dict(model_name="test", app_key="", dp_rank="1", padded_bs="4")
-    for variant, count in [("default", 2), ("default:query6", 1)]:
-        value = registry.get_sample_value(
-            "tokenspeed:decode_graph_replays_total", dict(labels, variant=variant)
-        )
-        assert value == count
+    assert replays("default") == 2
+    assert replays("default:query6") == 1
 
 
 def test_startup_profile_cannot_bypass_state_commit_preparation():

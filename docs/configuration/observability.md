@@ -148,8 +148,8 @@ Where the endpoint lives depends on the launch mode:
 With `--enable-metrics` and the Prometheus reporter, each attention DP rank
 counts successful host forwards that replay a target decode graph. The counter
 excludes startup, capture, idle padding and eager forwards. It does not wait
-for GPU completion. Recapturing the same `padded_bs` and `variant` continues
-the same series.
+for GPU completion. Captured graphs start at zero when serving begins.
+Recapturing the same `padded_bs` and `variant` continues the same series.
 
 For the replay distribution over five minutes, filter to the desired model
 and sum the per-series increases. Divide each count by their sum for its

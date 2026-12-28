@@ -2389,10 +2389,12 @@ class HostBootstrap:
             and self.config.metrics_prometheus_dir is not None
             and self._server_args.mapping.pp_rank == 0
         ):
-            self._device.decode_graph_metrics = DecodeGraphMetrics(
-                model_name=self.config.metrics_model_name,
-                app_key=self.config.metrics_app_key,
-                dp_rank=self.config.dp_rank,
+            self._device.attach_decode_graph_metrics(
+                DecodeGraphMetrics(
+                    model_name=self.config.metrics_model_name,
+                    app_key=self.config.metrics_app_key,
+                    dp_rank=self.config.dp_rank,
+                )
             )
 
     def close(self) -> None:
