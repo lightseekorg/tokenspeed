@@ -32,6 +32,7 @@ CPU reference.
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from copy import copy
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
@@ -39,14 +40,20 @@ from types import SimpleNamespace
 import torch
 from tokenspeed_kernel.ops.attention import dsv41
 from tokenspeed_kernel.ops.attention.dsv41 import rope_inplace
-from tokenspeed_kernel.ops.gemm import dsv4_linear_fp32
+from tokenspeed_kernel.ops.gemm import dsv4_linear_fp32, warmup_fp8_projection
+from tokenspeed_kernel.ops.quantization import (
+    plan_rmsnorm_quantize_fp8_group32,
+    rmsnorm_quantize_fp8_group32,
+)
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.selection import KernelPlan
 from torch import nn
 from typing_extensions import override
 
 from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
     V41_PREFILL_QUERY_TILE,
 )
+from tokenspeed.runtime.layers.dense.fp8 import fp8_activation_scale_layouts
 from tokenspeed.runtime.layers.layernorm import RMSNorm
 from tokenspeed.runtime.layers.logits_processor import LogitsProcessor
 from tokenspeed.runtime.layers.vocab_parallel_embedding import (
@@ -56,8 +63,10 @@ from tokenspeed.runtime.layers.vocab_parallel_embedding import (
 from tokenspeed.runtime.models.deepseek_v41 import (
     DeepseekV41ForCausalLM,
     DeepseekV41Model,
+    _max_forward_tokens,
     _merged,
     _norm,
+    _ReferenceFp8LinearMethod,
     _replicated,
     _use_ascend_fp32_vocab_projection,
     _v41_hc_input,
@@ -92,13 +101,22 @@ class _WindowSelection:
     through ``indices``). ``indices`` is the int32 ``[batch * block, width]``
     selection into the compact per-request workspace ``[history rows, block
     rows]``: history columns are -1 where the slot is invalid, the block's own
-    rows are always visible. All three come from ``dsv41.dspark_block`` and
-    are shared by every stage.
+    rows are always visible. Optional ``rope_positions`` holds pre-clamped
+    contiguous int32 positions reused by fused attention across every stage.
+    All fields come from ``dsv41.dspark_block`` and are shared by every stage.
+
+    Attributes:
+        page: Int64 ``[batch, history_width]`` SWA history page indices.
+        row: Int64 ``[batch, history_width]`` SWA history row offsets.
+        indices: Int32 ``[batch * block, width]`` workspace selection indices.
+        rope_positions: Optional prepared int32 RoPE positions for fused
+            decode attention.
     """
 
     page: torch.Tensor
     row: torch.Tensor
     indices: torch.Tensor
+    rope_positions: dsv41.PreparedRoPEPositions | None = None
 
 
 def _write_window_rows(
@@ -260,7 +278,12 @@ class _WindowAttention:
                 None,
                 attn_sink,
                 softmax_scale,
-                positions,
+                (
+                    self.selection.rope_positions
+                    if positions is self.meta.positions
+                    and self.selection.rope_positions is not None
+                    else positions
+                ),
                 swa_rope_cache,
                 fused_decode_groups,
                 kv.view(-1, 1, kv.shape[-1]),
@@ -394,6 +417,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
             add_prefix("main_proj", prefix),
         )
         self.main_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self._main_norm_quant_plan: KernelPlan | None = None
         # Every stage's wkv shard side by side: the context write needs only
         # the KV columns of each stage's wq_a_wkv, so one GEMM serves all
         # stages without computing their wq_a columns.
@@ -446,6 +470,92 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
             dtype=torch.float32,
         )
 
+    @torch.no_grad()
+    def prepare_context_projection(self) -> None:
+        """Plan fused ``main_norm`` FP8 quantization after weights are final."""
+        if (
+            self.context_wkv.weight.is_cuda
+            and isinstance(self.context_wkv.quant_method, _ReferenceFp8LinearMethod)
+            and self.context_wkv.weight.dtype == torch.float8_e4m3fn
+            and self.main_norm.weight.dtype == torch.bfloat16
+            and (
+                current_platform().is_nvidia
+                or current_platform().is_cdna4
+                or current_platform().is_cdna5
+            )
+        ):
+            self._main_norm_quant_plan = plan_rmsnorm_quantize_fp8_group32(
+                torch.bfloat16, solution="triton"
+            )
+        else:
+            self._main_norm_quant_plan = None
+
+    def _context_wkv_scale_layout(self) -> str:
+        """Return the group-32 activation scale layout ``context_wkv`` reads."""
+        method = self.context_wkv.quant_method
+        if (
+            isinstance(method, _ReferenceFp8LinearMethod)
+            and method.projection_weight_scales is not None
+            and method.projection_weight_scales.dtype == torch.int16
+            and self.hidden_size % 64 == 0
+        ):
+            return "packed_int16"
+        layouts = fp8_activation_scale_layouts(self.context_wkv)
+        if "packed" in layouts and self.hidden_size % 128 == 0:
+            return "packed"
+        return "swizzled" if "swizzled" in layouts else "canonical"
+
+    def _uses_fused_main_norm_fp8(self, projected: torch.Tensor) -> bool:
+        """Whether ``main_norm`` fuses with ``context_wkv`` FP8 quantization."""
+        return (
+            projected.device.type in ("cuda", "npu")
+            and projected.dtype == torch.bfloat16
+            and projected.stride(-1) == 1
+            and projected.shape[-1] > 0
+            and projected.shape[-1] % 32 == 0
+            and self.main_norm.weight.dtype == torch.bfloat16
+            and self.main_norm.weight.is_contiguous()
+            and isinstance(self.context_wkv.quant_method, _ReferenceFp8LinearMethod)
+            and self.context_wkv.weight.dtype == torch.float8_e4m3fn
+        )
+
+    def _context_kv(self, captured: torch.Tensor) -> torch.Tensor:
+        """Project captured target taps into concatenated per-stage KV rows.
+
+        Args:
+            captured: Captured target hidden taps ``[..., taps * hidden_size]``.
+
+        Returns:
+            Projected context KV tensor ``[tokens, stages * head_dim]``.
+        """
+        if captured.shape[-1] != len(self.target_layer_ids) * self.hidden_size:
+            raise ValueError("V4.1 DSpark capture width does not match target taps")
+        projected, _ = self.main_proj(
+            captured.reshape(-1, captured.shape[-1]),
+            block_scale=None,
+            output_dtype=None,
+        )
+        if self._uses_fused_main_norm_fp8(projected):
+            _, codes, scales = rmsnorm_quantize_fp8_group32(
+                projected,
+                self.main_norm.weight,
+                self.main_norm.variance_epsilon,
+                scale_layout=self._context_wkv_scale_layout(),
+                return_normalized=False,
+                override=None,
+                solution="triton" if projected.is_cuda else None,
+                plan=self._main_norm_quant_plan,
+            )
+            kv, _ = self.context_wkv(
+                codes,
+                block_scale=scales,
+                output_dtype=projected.dtype,
+            )
+            return kv
+        main_x = _norm(projected, self.main_norm)
+        kv, _ = self.context_wkv(main_x, block_scale=None, output_dtype=None)
+        return kv
+
     def _main_input(self, captured):
         if captured.shape[-1] != len(self.target_layer_ids) * self.hidden_size:
             raise ValueError("V4.1 DSpark capture width does not match target taps")
@@ -462,44 +572,110 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
             attention.rotary_emb(_norm(kv, attention.kv_norm), positions, False)
         )
 
-    def write_context_kv(self, captured_hidden_states, positions, slots, cache_pool):
+    def prepare_context_rope_tables(
+        self, device: torch.device
+    ) -> tuple[torch.Tensor, ...]:
+        """Prepare and return each stage's RoPE cosine/sine table on ``device``.
+
+        Args:
+            device: Target CUDA or NPU device for the context-write tables.
+
+        Returns:
+            Tuple of FP32 RoPE tables, one per draft stage.
+        """
+        tables = []
+        for layer in self.layers:
+            rotary = layer.attn.rotary_emb
+            if device.type == "npu":
+                tables.append(rotary.prepare_prefill_table(device))
+            else:
+                rotary._prepare_cache(device)
+                tables.append(rotary.cos_sin_cache)
+        return tuple(tables)
+
+    def write_context_kv(
+        self,
+        captured_hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        slots: torch.Tensor,
+        cache_pool,
+        *,
+        windows: Sequence[torch.Tensor] | None = None,
+        rope_tables: Sequence[torch.Tensor] | None = None,
+    ) -> None:
         """Write every stage's window row for the target rows at ``slots``.
 
         Rows are position-pure functions of the captured hidden state, so the
         same call seeds prefill chunks and refreshes verify rows; the target's
         SWA slots address them.
+
+        Args:
+            captured_hidden_states: Target tap rows ``[tokens, taps * hidden]``.
+            positions: Token positions ``[tokens]``.
+            slots: Physical SWA write slots ``[tokens]``.
+            cache_pool: Cache pool exposing ``dspark_kv(stage)`` views.
+            windows: Optional pre-resolved per-stage window views from
+                ``cache_pool`` (resolved on the main stream before side-stream
+                execution so layerwise load waits stay on the main stream).
+            rope_tables: Optional pre-resolved per-stage RoPE tables.
+
+        Returns:
+            None; updates each stage's context window in place.
         """
         if captured_hidden_states.numel() == 0:
             return
-        main_x = self._main_input(captured_hidden_states)
-        kv, _ = self.context_wkv(main_x, block_scale=None, output_dtype=None)
+        kv = self._context_kv(captured_hidden_states)
         positions = positions.reshape(-1)
         slots = slots.reshape(-1)
         head_dim = self.attention_params["head_dim"]
-        for stage, layer in enumerate(self.layers):
-            window = cache_pool.dspark_kv(stage)
+        stage_windows = (
+            tuple(cache_pool.dspark_kv(stage) for stage in range(len(self.layers)))
+            if windows is None
+            else tuple(windows)
+        )
+        if len(stage_windows) != len(self.layers):
+            raise ValueError("DSpark window count must match draft stage count")
+        if kv.device.type in ("cuda", "npu") and head_dim == 512:
+            tables = (
+                self.prepare_context_rope_tables(kv.device)
+                if rope_tables is None
+                else tuple(rope_tables)
+            )
+            if len(tables) != len(self.layers):
+                raise ValueError("DSpark RoPE table count must match draft stage count")
+            norm_weights = tuple(layer.attn.kv_norm.weight for layer in self.layers)
+            norm_eps = self.layers[0].attn.kv_norm.variance_epsilon
+            if any(
+                layer.attn.kv_norm.variance_epsilon != norm_eps for layer in self.layers
+            ):
+                raise ValueError("DSpark stages must share kv_norm epsilon")
+            rope_table = tables[0]
+            if any(
+                table.data_ptr() != rope_table.data_ptr()
+                or table.shape != rope_table.shape
+                or table.stride() != rope_table.stride()
+                or table.dtype != rope_table.dtype
+                or table.device != rope_table.device
+                for table in tables[1:]
+            ):
+                raise ValueError("DSpark stages must share one RoPE table")
+            dsv41.dspark_rows_multi(
+                kv,
+                norm_weights,
+                norm_eps,
+                positions,
+                rope_table,
+                stage_windows,
+                slots,
+            )
+            return
+        for stage, (layer, window) in enumerate(
+            zip(self.layers, stage_windows, strict=True)
+        ):
             stage_kv = kv[:, stage * head_dim : (stage + 1) * head_dim]
-            if kv.device.type in ("cuda", "npu") and head_dim == 512:
-                rotary = layer.attn.rotary_emb
-                if kv.device.type == "npu":
-                    rope_table = rotary.prepare_prefill_table(kv.device)
-                else:
-                    rotary._prepare_cache(kv.device)
-                    rope_table = rotary.cos_sin_cache
-                dsv41.dspark_rows(
-                    stage_kv,
-                    layer.attn.kv_norm.weight,
-                    layer.attn.kv_norm.variance_epsilon,
-                    positions,
-                    rope_table,
-                    window,
-                    slots,
-                    None,
-                )
-            else:
-                _write_window_rows(
-                    window, slots, self._main_kv(layer.attn, stage_kv, positions)
-                )
+            _write_window_rows(
+                window, slots, self._main_kv(layer.attn, stage_kv, positions)
+            )
 
     def forward_backbone(
         self,
@@ -524,7 +700,11 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         if not 1 <= block_size <= self.block_size:
             raise ValueError("DSpark proposal count exceeds the trained block")
         # Every stage's window field shares the SWA page geometry, so the
-        # history addressing and the workspace selection are built once.
+        # history addressing, prepared RoPE positions, and workspace selection
+        # are built once and shared across all stages.
+        rope_positions = torch.empty(
+            (batch * block_size,), dtype=torch.int32, device=bonus_token_ids.device
+        )
         ids, positions, pre_mix, request_indices, page, row, indices = (
             dsv41.dspark_block(
                 bonus_token_ids,
@@ -534,9 +714,12 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
                 cache_pool.dspark_kv(0).shape[1],
                 self.config.hc_mult,
                 block_size,
+                rope_positions=rope_positions,
             )
         )
-        selection = _WindowSelection(page, row, indices)
+        selection = _WindowSelection(
+            page, row, indices, dsv41.PreparedRoPEPositions(rope_positions)
+        )
         gate_rows = None
         if self.random_decode_gate:
             # Short windows have trailing padding. A live window contains its
@@ -722,6 +905,29 @@ class DeepseekV41ForCausalLMDSpark(DeepseekV41ForCausalLM, TargetCaptureConfigur
                 yield name, tensor
 
         super().load_weights(mapped(), **kwargs)
+
+    @override
+    def post_load_weights(self) -> None:
+        """Prepare DSpark linear scales and the fused ``main_norm`` plan."""
+        super().post_load_weights()
+        self.model.prepare_context_projection()
+
+    @override
+    def post_quant_warmup(self) -> None:
+        """Warm base V4.1 projections and DSpark's packed context projection."""
+        super().post_quant_warmup()
+        wkv = self.model.context_wkv
+        if (
+            wkv.weight.is_cuda
+            and isinstance(wkv.quant_method, _ReferenceFp8LinearMethod)
+            and wkv.weight.dtype == torch.float8_e4m3fn
+            and self.model._context_wkv_scale_layout() == "packed"
+        ):
+            warmup_fp8_projection(
+                wkv.weight,
+                wkv.quant_method.projection_weight_scales,
+                _max_forward_tokens(),
+            )
 
 
 EntryClass = DeepseekV41ForCausalLMDSpark

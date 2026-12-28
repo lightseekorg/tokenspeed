@@ -325,6 +325,94 @@ async fn encoder_credit_returns_on_receipt_even_if_the_send_waiter_is_dropped() 
     thread::spawn(move || drop(intake)).join().unwrap();
 }
 
+#[cfg(target_os = "linux")]
+fn shared_pixels(
+    reservation: &mut ts_client::InputReservation,
+    size: usize,
+) -> (EncodeRequest, std::path::PathBuf) {
+    use std::{io::Write, path::Path};
+
+    let mut request = pixels(size);
+    let tensor = request.items[0].feature.take().unwrap();
+    let (name, mut file) = reservation.create_shm(size as u64).unwrap();
+    file.write_all(&tensor.data).unwrap();
+    let path = Path::new("/dev/shm").join(&name);
+    request.items[0].feature_shm = Some(ts_wire::ShmTensorHandle {
+        shm_name: name,
+        shape: tensor.shape,
+        dtype: tensor.dtype,
+    });
+    (request, path)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_prompt_removes_only_its_own_segments() {
+    let (client, mut intake) = encoder(Duration::from_secs(10)).await;
+    let mut prompt = client.try_reserve_inputs(&[16]).unwrap();
+    let mut other = client.try_reserve_inputs(&[16]).unwrap();
+    let (_, own) = shared_pixels(&mut prompt, 16);
+    let (foreign, path) = shared_pixels(&mut other, 16);
+    assert!(prompt.submit(&[foreign]).is_err());
+    assert!(!own.exists());
+    assert!(path.exists());
+    drop(other);
+    assert!(!path.exists());
+
+    let mut prompt = client.try_reserve_inputs(&[512, 512]).unwrap();
+    let (first, a) = shared_pixels(&mut prompt, 512);
+    let (mut second, b) = shared_pixels(&mut prompt, 512);
+    second.bootstrap_room = 42;
+    // The pixels fit, but the two descriptors push the prompt over budget.
+    assert!(matches!(
+        prompt.submit(&[first, second]),
+        Err(ts_client::InputError::InputTooLarge)
+    ));
+    assert!(!a.exists() && !b.exists());
+    assert_eq!(client.pending_inputs(), Some((0, 0)));
+    assert!(intake.receive(Duration::from_millis(20)).is_empty());
+    thread::spawn(move || drop(intake)).join().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_between_preparation_and_dispatch_refunds_the_unsent_input() {
+    let (client, mut intake) = encoder(Duration::from_secs(10)).await;
+    let mut prompt = client.try_reserve_inputs(&[16]).unwrap();
+    let (request, path) = shared_pixels(&mut prompt, 16);
+    let prepared = prompt
+        .prepare_frames(vec![ts_wire::encode_frames(&request)])
+        .unwrap();
+    thread::spawn(move || intake.shutdown(&mut |_| panic!("unexpected input")))
+        .join()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), client.wait_closed())
+        .await
+        .unwrap();
+    assert!(prepared.submit().wait_sent().await.is_err());
+    assert_eq!(client.pending_inputs(), Some((0, 0)));
+    assert!(!path.exists());
+}
+
+#[cfg(target_os = "linux")]
+// No yield on this single-threaded runtime until after withdrawal.
+#[tokio::test(flavor = "current_thread")]
+async fn withdrawing_before_the_writer_runs_removes_all_segments() {
+    let (client, mut intake) = encoder(Duration::from_secs(10)).await;
+    let mut prompt = client.try_reserve_inputs(&[16, 16]).unwrap();
+    let (first, a) = shared_pixels(&mut prompt, 16);
+    let (mut second, b) = shared_pixels(&mut prompt, 16);
+    second.bootstrap_room = 42;
+    let mut submission = prompt.submit(&[first, second]).unwrap();
+    let sent = submission.wait_sent();
+    submission.withdraw();
+    assert!(sent.await.is_err());
+    assert!(!a.exists() && !b.exists());
+    assert_eq!(client.pending_inputs(), Some((0, 0)));
+    assert!(intake.receive(Duration::from_millis(20)).is_empty());
+    thread::spawn(move || drop(intake)).join().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn immediate_withdrawal_refunds_unsent_items_and_cancels_every_write() {
     let (client, mut intake) = encoder(Duration::from_secs(10)).await;

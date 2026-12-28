@@ -231,6 +231,7 @@ fn loop_config(in_flight_depth: usize) -> LoopConfig {
 
 #[derive(Default)]
 struct FrontendState {
+    hold_input: StdMutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     inbox: StdMutex<VecDeque<EngineRequest>>,
     finished: StdMutex<HashMap<String, StreamedOutput>>,
     replies: StdMutex<Vec<ControlOutput>>,
@@ -268,6 +269,10 @@ struct ChannelFrontend {
 }
 impl Frontend for ChannelFrontend {
     fn receive(&mut self, wait: Option<Duration>) -> Vec<EngineRequest> {
+        if let Some((entered, resume)) = self.state.hold_input.lock().unwrap().take() {
+            entered.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(8)).unwrap();
+        }
         let mut items: Vec<_> = self.state.inbox.lock().unwrap().drain(..).collect();
         if items.is_empty() {
             if let Some(w) = wait {
@@ -309,11 +314,32 @@ impl MemoryProbe {
 struct TestRegistration {
     probe: Arc<MemoryProbe>,
     layouts: VecDeque<Arc<Replica>>,
-    fail: bool,
+    case: ResumeCase,
     wait_for: Option<mpsc::Receiver<()>>,
 }
 
+impl TestRegistration {
+    fn wait_if_delayed(&mut self) {
+        if let Some(wait) = self.wait_for.take() {
+            wait.recv_timeout(Duration::from_secs(5))
+                .expect("registration test never released the delayed rank");
+        }
+    }
+}
+
 impl Registration for TestRegistration {
+    fn preconnect(&mut self, mesh: &mut Mesh, domain: &Group) -> Result<(), String> {
+        if self.case != ResumeCase::PreconnectFailure {
+            return Ok(());
+        }
+        self.probe.mark("preconnect");
+        self.wait_if_delayed();
+        // Keep both members in the transport hook during the discovery probe.
+        mesh.all_gather_i64(domain, &[0])
+            .map_err(|e| e.to_string())?;
+        Err("induced preconnect failure".into())
+    }
+
     fn release(&mut self) -> Result<(), String> {
         self.probe.mark("unregister");
         Ok(())
@@ -321,11 +347,10 @@ impl Registration for TestRegistration {
 
     fn prepare(&mut self, _: RegistrationGeometry) -> Result<Arc<Replica>, String> {
         self.probe.mark("register");
-        if let Some(wait) = self.wait_for.take() {
-            wait.recv_timeout(Duration::from_secs(5))
-                .expect("registration test never released the delayed rank");
+        if self.case != ResumeCase::PreconnectFailure {
+            self.wait_if_delayed();
         }
-        if self.fail {
+        if self.case == ResumeCase::RegistrationFailure {
             return Err("induced peer registration failure".into());
         }
         self.layouts
@@ -859,7 +884,7 @@ fn blocked_peer_read_case(remappable: bool) {
             peer.enable_memory_transitions(Box::new(TestRegistration {
                 probe: probe.clone(),
                 layouts: [layout].into(),
-                fail: false,
+                case: ResumeCase::Success,
                 wait_for: None,
             }));
         }
@@ -1046,12 +1071,24 @@ fn blocked_peer_read_case(remappable: bool) {
 
 #[test]
 fn one_rank_registration_failure_rolls_back_all_restored_peers() {
-    peer_registration_case(true);
+    peer_registration_case(ResumeCase::RegistrationFailure);
 }
 
 #[test]
 fn successful_remap_publishes_every_new_generation_but_holds_dispatch() {
-    peer_registration_case(false);
+    peer_registration_case(ResumeCase::Success);
+}
+
+#[test]
+fn failed_preconnect_keeps_restored_layouts_private_and_fails_resume() {
+    peer_registration_case(ResumeCase::PreconnectFailure);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResumeCase {
+    Success,
+    RegistrationFailure,
+    PreconnectFailure,
 }
 
 struct MemoryRank {
@@ -1131,7 +1168,7 @@ fn paired_memory_ranks(
         .collect()
 }
 
-fn peer_registration_case(registration_fails: bool) {
+fn peer_registration_case(case: ResumeCase) {
     use ts_control::peer::{
         net::PeerNet,
         v1::{Generation, Key, Message, Offer},
@@ -1139,17 +1176,23 @@ fn peer_registration_case(registration_fails: bool) {
 
     let stop = Arc::new(AtomicBool::new(false));
     let (continue_registration, delayed_rank) = mpsc::channel();
-    let registration = |wait_for, fail| TestRegistration {
+    let registration = |wait_for, case| TestRegistration {
         probe: Arc::new(MemoryProbe::default()),
         layouts: [test_layout(8192, "new")].into(),
-        fail,
+        case,
         wait_for,
+    };
+    // Registration can fail on just one member. The transport hook reports
+    // preconnect failure to every member after a collective decision.
+    let first = match case {
+        ResumeCase::RegistrationFailure => ResumeCase::Success,
+        _ => case,
     };
     let ranks = paired_memory_ranks(
         &stop,
         [
-            Some(registration(None, false)),
-            Some(registration(Some(delayed_rank), registration_fails)),
+            Some(registration(None, first)),
+            Some(registration(Some(delayed_rank), case)),
         ],
     );
     for rank in &ranks {
@@ -1165,13 +1208,18 @@ fn peer_registration_case(registration_fails: bool) {
         rank.frontend.push(resume_kv());
     }
     let deadline = Instant::now() + Duration::from_secs(5);
+    let stage = if case == ResumeCase::PreconnectFailure {
+        "preconnect"
+    } else {
+        "register"
+    };
     while !ranks
         .iter()
-        .all(|rank| rank.probe.events().contains(&"register"))
+        .all(|rank| rank.probe.events().contains(&stage))
     {
         assert!(
             Instant::now() < deadline,
-            "both ranks did not begin registration"
+            "both ranks did not reach {stage}"
         );
         thread::sleep(Duration::from_millis(2));
     }
@@ -1191,7 +1239,20 @@ fn peer_registration_case(registration_fails: bool) {
         Err(mpsc::RecvTimeoutError::Timeout)
     );
     continue_registration.send(()).unwrap();
-    if registration_fails {
+    if case == ResumeCase::PreconnectFailure {
+        let limit = Instant::now() + Duration::from_secs(5);
+        while !ranks.iter().all(|rank| rank.thread.is_finished()) {
+            assert!(Instant::now() < limit, "resume did not fail on both ranks");
+            thread::sleep(Duration::from_millis(2));
+        }
+        for rank in ranks {
+            let error = rank.thread.join().unwrap().unwrap_err();
+            assert!(error.to_string().contains("induced preconnect failure"));
+            assert_eq!(rank.frontend.replies.lock().unwrap().len(), 1);
+        }
+        return;
+    }
+    if case == ResumeCase::RegistrationFailure {
         for rank in ranks {
             assert!(rank
                 .thread
@@ -1306,21 +1367,92 @@ fn peer_registration_case(registration_fails: bool) {
     }
 }
 
-#[test]
-fn mixed_remappable_participation_refuses_memory_and_weight_calls() {
-    let stop = Arc::new(AtomicBool::new(false));
-    let ranks = paired_memory_ranks(
-        &stop,
-        [
+fn registered_ranks(stop: &Arc<AtomicBool>, enabled: [bool; 2]) -> Vec<MemoryRank> {
+    paired_memory_ranks(
+        stop,
+        enabled.map(|registered| {
+            if !registered {
+                return None;
+            }
             Some(TestRegistration {
                 probe: Arc::new(MemoryProbe::default()),
                 layouts: [test_layout(8192, "new")].into(),
-                fail: false,
+                case: ResumeCase::Success,
                 wait_for: None,
-            }),
-            None,
-        ],
-    );
+            })
+        }),
+    )
+}
+
+#[test]
+fn dp_control_wait_keeps_peer_votes_moving() {
+    use ts_control::peer::{
+        net::PeerNet,
+        v1::{Generation, Key, Message, Offer},
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let ranks = registered_ranks(&stop, [true, true]);
+    let (incoming, replies) = mpsc::channel();
+    let probe = PeerNet::start("127.0.0.1", 0, incoming).unwrap();
+    let endpoint = &ranks[0].endpoint;
+    let reader = Generation {
+        name: format!("127.0.0.1:{}", probe.port()),
+        incarnation: 7,
+        epoch: 1,
+    };
+    probe
+        .versioned(endpoint, &Message::LayoutReq(1, reader.name.clone()))
+        .unwrap();
+    let reply = replies.recv_timeout(Duration::from_secs(3)).unwrap();
+    let Some(Message::LayoutReply(_, holder, ..)) = Message::decode(&reply[1], true) else {
+        panic!("expected layout");
+    };
+
+    // Hold one rank before its next DP control vote. The other rank can
+    // process at most one foreground report before reaching that vote.
+    let (entered, blocked) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    *ranks[1].frontend.hold_input.lock().unwrap() = Some((entered, resume));
+    blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+    for lease in [2, 3] {
+        let key = Key {
+            holder: holder.clone(),
+            reader: reader.clone(),
+            lease,
+        };
+        // Neither offer was issued. The holder must promptly refuse both
+        // pins without waiting for the slow rank or allocating cache pages.
+        let offer = Offer {
+            id: lease,
+            end: PAGE,
+            manifest: [0; 32],
+            submit_ms: Offer::window_ms(0),
+        };
+        probe
+            .versioned(endpoint, &Message::Pin(key.clone(), offer.clone()))
+            .unwrap();
+        let reply = replies.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            Message::decode(&reply[1], true),
+            Some(Message::Expired(key, offer))
+        );
+    }
+    release.send(()).unwrap();
+    ranks[0]
+        .frontend
+        .push(add_req("after-wait", vec![1, 2, 3], 1));
+    assert_eq!(ranks[0].frontend.wait_finished("after-wait"), "length");
+    stop.store(true, Ordering::Relaxed);
+    for rank in ranks {
+        rank.thread.join().unwrap().unwrap();
+    }
+}
+
+#[test]
+fn mixed_remappable_participation_refuses_memory_and_weight_calls() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let ranks = registered_ranks(&stop, [true, false]);
     for rank in &ranks {
         rank.frontend.push(release_kv());
         rank.frontend.push(EngineRequest::Control(Box::new(
@@ -1434,7 +1566,7 @@ fn reused_transport_address_case(remappable: bool) {
             peer.enable_memory_transitions(Box::new(TestRegistration {
                 probe: probe.clone(),
                 layouts,
-                fail: false,
+                case: ResumeCase::Success,
                 wait_for: None,
             }));
             probe.clone()
@@ -2735,7 +2867,7 @@ fn late_release_during_kv_sleep_does_not_panic_install_layout_on_resume() {
     peer.enable_memory_transitions(Box::new(TestRegistration {
         probe: memory.clone(),
         layouts: [restored].into(),
-        fail: false,
+        case: ResumeCase::Success,
         wait_for: None,
     }));
 

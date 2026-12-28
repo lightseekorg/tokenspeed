@@ -3900,6 +3900,7 @@ def _build_dspark_adaptive_budget_drafter(saver):
             block_size=steps,
             target_layer_ids=(0,),
             hidden_size=128,
+            aux_stream=None,
             markov_projection=SimpleNamespace(num_embeddings_per_partition=vocab),
             embed_tokens=SimpleNamespace(weight=torch.empty(0, dtype=torch.bfloat16)),
         ),

@@ -4160,6 +4160,55 @@ by xor butterfly, written as repeated half folds of a reshaped vector, with
 libdevice `exp` and round-to-nearest division. The draft top-k repeats an
 argmax that breaks ties toward the lower slot.
 
+### DSpark Markov walk step
+
+`tokenspeed_kernel.ops.sampling.draft_markov_shard_keys` runs one greedy step
+of a DSpark Markov walk over a vocabulary shard. On gfx950 BF16 logits with a
+Markov rank that is a multiple of 32 select
+`gluon_draft_markov_shard_keys_gfx950`; the portable solution runs the
+unfused steps (embedding gather or pick, the bias GEMM, the shard keys).
+
+#### Contract
+
+- Inputs: the step's `[B, V]` BF16 base logits of the shard (any row stride,
+  unit column stride), the previous tokens as an int32/int64 `[B]` anchor
+  column in any stride or as int64 `[R, B]` keys of every shard (rows
+  contiguous; `R = 1` after the group's word MAX), the contiguous BF16
+  `[VOCAB, RANK]` Markov table, the contiguous BF16 `[P, RANK]` projection
+  rows of the shard's first `P <= V` columns (later columns take no bias) and
+  the shard's global start id.
+- Program 0 records the previous tokens (`max(anchor, 0)`, or the decoded
+  token of the largest key, 0 for a row without one). The bias is the FP32
+  MFMA sum of `table[clamp(token)] @ projection.T`, rounded to BF16, added to
+  the logits in FP32 and rounded to BF16 again, as the unfused hipBLASLt GEMM
+  and add round. Only the bias's summation order differs from that path.
+- Output: one int64 key a row, `ordered32(value) << 32 | (INT32_MAX - id)`
+  over the row's largest non-NaN value (signed zeros tie, lowest id wins),
+  with its top bit flipped so that int64 MAX (`try_word_max`, an all-reduce
+  MAX) picks the greedy draw over shards. A row without a non-NaN value keys
+  below every value's key and decodes to token 0. `keys_out` may alias the
+  previous keys.
+- Row counts, strides and the shard start are runtime arguments; launches
+  take 64 rows at most (larger batches launch per 64 rows), and the row
+  bucket (16, 32, 64), the previous-token form and the model dimensions are
+  compile-time. The anchor and token pointers do not specialize on
+  alignment. The `[B]` uint64 key workspace and the int32 arrival counter
+  start and end at zero.
+
+#### Algorithm
+
+Every load issues before the first wait: the previous keys (the one dependent
+round trip, since they pick the embedding rows), the step's logits tile, then
+the shard's projection rows. A program takes 64 shard columns (320 programs
+over a 20480-column shard), and its four waves split the rank: a batched
+`16x16x32` MFMA whose batch dimension is the wave, as in the decode GEMV, then
+one LDS sum. Each program raises its rows' keys with device-scope
+`atomic_max`, waits for its raises (`s_waitcnt vmcnt(0)` and a barrier) and
+arrives on one relaxed counter; the last arriver exchanges the keys back to
+zero and writes them out. Device-scope atomics are performed at the memory
+side, so the arrival needs no acquire/release: an `acq_rel` arrival would
+write back and invalidate L2 in every program.
+
 ## MoE
 
 ### Packed FP8 routed experts on gfx950
@@ -5188,12 +5237,14 @@ one-request buffer regions; a wider launch uses its own regions past them,
 so one-request launches keep their layout. A reduction across ranks adds the
 eight ranks' words in rank order, so every rank computes the same sums. One
 group of workgroups projects the attention output while another reduces it
-slice by slice, mixes the residual blocks and normalizes. The router, latent
-and shared-expert projections then read the tagged rows. Every workgroup
-takes routed gate/up tasks over the sorted union of the rows' experts, then
-down tasks, and the shared-expert and latent up projections add into the
-exchanged layer output. Each task issues its weight loads before it waits on
-its inputs. The kernel is modified from sgl-amd-mono (Apache License 2.0);
+slice by slice, mixes the residual blocks and normalizes; the completed
+blocks' partials of the mix go out before the attention output's reduction
+arrives. The router, latent and shared-expert projections then read the
+tagged rows. Every workgroup takes routed gate/up tasks over the sorted union
+of the rows' experts, then down tasks, and the shared-expert and latent up
+projections add into the exchanged layer output. Each task issues its weight
+loads before it waits on its inputs, and a gate/up task past the union reads
+nothing. The kernel is modified from sgl-amd-mono (Apache License 2.0);
 see `THIRDPARTYNOTICES`.
 
 ## Residual

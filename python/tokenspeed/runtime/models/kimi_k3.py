@@ -84,8 +84,10 @@ from tokenspeed_kernel.ops.communication.peer_weights import (
     create_peer_weight_store,
 )
 from tokenspeed_kernel.ops.gemm import (
+    RouterLogitPartials,
     kimi3_mla_qkv_gate_projection,
     kimi3_qkvfab_projection,
+    kimi3_router_logit_partials,
     kimi3_router_projection,
     kimi3_shared_down_projection,
     kimi3_shared_situ_projection,
@@ -2261,6 +2263,13 @@ class KimiLinearMoEGate(nn.Module):
             self.weight,
         )
 
+    def project_partials(
+        self, hidden_states: torch.Tensor
+    ) -> RouterLogitPartials | None:
+        """The logits as FP32 K-slice partials for a top-k that adds them, or
+        None where they are projected whole (``kimi3_router_logit_partials``)."""
+        return kimi3_router_logit_partials(hidden_states, self.weight)
+
     def project_columns(
         self, hidden_states: torch.Tensor, rank: int, ranks: int
     ) -> torch.Tensor:
@@ -4366,7 +4375,15 @@ class KimiLinearMoE(nn.Module):
             # under concurrent GEMMs). When the selected experts need
             # precomputed TopK runs on the fork branch beside down_proj;
             # routing bypasses it.
-            router_logits = self.gate(hidden_states)
+            # The sigmoid-bias TopK adds K-slice partials itself, saving the GEMM's split-K reduce.
+            router_logits = (
+                self.gate.project_partials(hidden_states)
+                if routing_output_format.is_standard()
+                and self.topk.topk_config.takes_logit_partials
+                else None
+            )
+            if router_logits is None:
+                router_logits = self.gate(hidden_states)
             routed_in = shared_partial = None
 
         # Eager, prefill-graph and decode-graph forwards overlap the shared branch alike.
@@ -5787,10 +5804,18 @@ class KimiLinearModel(nn.Module):
         layer_idx: int,
         prefix_sum: torch.Tensor,
         block_residual: torch.Tensor,
+        *,
+        owned: bool,
     ) -> torch.Tensor:
-        """Capture the configured target stream after layer_idx."""
+        """Capture the configured target stream after layer_idx.
+
+        Args:
+            owned: Whether the capture must own its rows, which later layers
+                rewrite in place; otherwise the prefix stream is handed over
+                as is, to a consumer that reads it at once.
+        """
         if self.dflash_aux_stream != "attn_res":
-            return prefix_sum.clone()
+            return prefix_sum.clone() if owned else prefix_sum
 
         if layer_idx + 1 < len(self.layers):
             return self.layers[layer_idx + 1].capture_attnres(
@@ -5803,7 +5828,7 @@ class KimiLinearModel(nn.Module):
         )
 
         mixed = _apply_attn_res(prefix_sum, block_residual, proj, norm, num_blocks)
-        return prefix_sum.clone() if mixed is prefix_sum else mixed
+        return prefix_sum.clone() if owned and mixed is prefix_sum else mixed
 
     def _sharded_residual_stream(
         self, hidden_states: torch.Tensor
@@ -6068,16 +6093,26 @@ class KimiLinearModel(nn.Module):
     ) -> None:
         """Hand the drafter's capture of ``layer_idx``'s output to its consumer.
 
-        ``block_residual`` is block-major.
+        ``block_residual`` is block-major. A capture sink copies what it keeps
+        at the hand-off and the logits processor then reads no capture
+        (``LogitsMetadata.from_forward_context``), so the sink takes the
+        stream itself; the context producer and the returned captures own
+        their rows.
         """
-        captured = self._dspark_capture_stream(layer_idx, prefix_sum, block_residual)
         capture_idx = self._dflash_capture_idx_map[layer_idx]
         dspark_context = ctx.dspark_context_producer
+        sink = ctx.target_capture_sink
+        captured = self._dspark_capture_stream(
+            layer_idx,
+            prefix_sum,
+            block_residual,
+            owned=dspark_context is not None or sink is None,
+        )
         if dspark_context is not None:
             dspark_context.add_capture(projected_context, capture_idx, captured)
+        elif sink is not None:
+            sink.on_target_capture(capture_idx, captured)
         else:
-            if ctx.target_capture_sink is not None:
-                ctx.target_capture_sink.on_target_capture(capture_idx, captured)
             assert aux_hidden_states is not None
             aux_hidden_states.append(captured)
 

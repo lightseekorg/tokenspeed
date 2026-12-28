@@ -41,7 +41,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from importlib import metadata
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from tokenspeed_kernel.ops.attention import dsv41
@@ -49,6 +49,7 @@ from tokenspeed_kernel.ops.sampling.triton import (
     dspark_block_greedy_ascend_prefers_step_major,
 )
 from tokenspeed_kernel.ops.tuning import autotune
+from typing_extensions import override
 
 from tokenspeed.runtime.distributed.comm_ops import all_gather
 from tokenspeed.runtime.distributed.process_group_manager import (
@@ -98,6 +99,7 @@ from tokenspeed.runtime.models.deepseek_v41_dspark_heads import (
     uses_sampled_dspark_proposals,
 )
 from tokenspeed.runtime.utils import get_colorful_logger
+from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 from tokenspeed.runtime.utils.spec_block_geometry import validate_block_widths
@@ -223,6 +225,38 @@ class _PendingVerifyFeedback:
         return result
 
 
+@dataclass(frozen=True)
+class _ContextSinkState:
+    """Per-round inputs captured before forking ``write_context_kv``.
+
+    Attributes:
+        rows: Number of live decoder rows written into the context windows.
+        positions: Decoder-view token positions ``[rows]``.
+        slots: Decoder-view physical SWA write slots ``[rows]``.
+        pool: Cache pool holding per-stage DSpark window fields.
+    """
+
+    rows: int
+    positions: torch.Tensor
+    slots: torch.Tensor
+    pool: Any
+
+
+@dataclass(frozen=True)
+class _PendingContextWrite:
+    """In-flight auxiliary-stream ``write_context_kv`` awaiting stream join.
+
+    Attributes:
+        event: Stream event recorded after ``write_context_kv`` completes on
+            ``aux_stream``.
+        keep_alive: Main-stream tensors read by ``aux_stream``, retained until
+            after the main stream waits on ``event``.
+    """
+
+    event: Any
+    keep_alive: tuple[torch.Tensor, ...]
+
+
 class _ScratchWindows:
     """One scratch page standing in for every stage's window during warmup.
 
@@ -297,6 +331,25 @@ class DeepseekV41DSpark(BaseDrafter):
         self.candidates: torch.Tensor | None = None
         self.partials: torch.Tensor | None = None
         self._sampled_workspace: DsparkSampledWorkspace | None = None
+        self._context_aux_stream: Any | None = self.model.aux_stream
+        self._context_device_module: Any | None = (
+            torch.get_device_module(self._context_aux_stream.device)
+            if self._context_aux_stream is not None
+            else None
+        )
+        self._context_fork_event: Any | None = (
+            self._context_device_module.Event()
+            if self._context_device_module is not None
+            else None
+        )
+        self._context_join_event: Any | None = (
+            self._context_device_module.Event()
+            if self._context_device_module is not None
+            else None
+        )
+        self._context_sink_state: _ContextSinkState | None = None
+        self._captured_taps: list[torch.Tensor] = []
+        self._pending_context_write: _PendingContextWrite | None = None
 
         self.adaptive_min_batch_size = global_server_args_dict[
             "dsv41_dspark_min_batch_size"
@@ -1781,6 +1834,154 @@ class DeepseekV41DSpark(BaseDrafter):
             scores = self.model.confidence_logits(capture, tokens[:, :-1])
             self.confidence_scores.index_copy_(0, write_slots, scores)
 
+    def _decoder_context_rows(self, ctx: ForwardContext, view) -> int:
+        """Return the decoder-view row count written into context windows."""
+        prefill_tokens = 0 if view.prefill is None else view.prefill.positions.numel()
+        num_decodes = ctx.bs - ctx.num_extends
+        decode_tokens = (
+            num_decodes * self.spec_num_tokens
+            if ctx.decode_query_indptr is None
+            else view.metadata.positions.numel() - prefill_tokens
+        )
+        return prefill_tokens + decode_tokens
+
+    def _join_context_write(self) -> None:
+        """Order the current stream after a pending context write."""
+        pending = self._pending_context_write
+        if pending is None:
+            return
+        assert self._context_device_module is not None
+        try:
+            self._context_device_module.current_stream().wait_event(pending.event)
+        finally:
+            self._pending_context_write = None
+
+    @override
+    def prepare_target_forward(self, ctx: ForwardContext) -> None:
+        """Arm the capture sink on decode rounds to overlap context writes.
+
+        On decode rounds with an auxiliary stream and live rows, the target
+        hands its captured taps to :meth:`on_target_capture`, which forks
+        ``write_context_kv`` onto ``aux_stream`` before the target's LM head,
+        verification, and ``dspark_anchors`` run. Extend/mixed rounds and
+        globally mixed DP rounds (where another DP rank prefills and
+        ``PrefillGraph`` can run staged replay bypassing
+        ``DeepseekV41Model.forward``) keep the inline write in :meth:`run`.
+        """
+        # Drain any orphaned branch from an aborted prior forward.
+        self._join_context_write()
+        self._captured_taps.clear()
+        self._context_sink_state = None
+        if (
+            self._context_aux_stream is None
+            or ctx.capture_hidden_mode is None
+            or not ctx.capture_hidden_mode.need_capture()
+            or ctx.dspark_context_producer is not None
+            or ctx.num_extends != 0
+            or (ctx.global_num_tokens is not None and not ctx.all_decode_or_idle)
+            or ctx.bs <= 0
+            or ctx.input_num_tokens <= 0
+            or ctx.forward_mode is None
+            or ctx.forward_mode.is_idle()
+            or ctx.attn_backend is None
+            or ctx.token_to_kv_pool is None
+        ):
+            return
+        view = ctx.attn_backend.decoder_view()
+        if view.metadata.positions.device != self._context_aux_stream.device:
+            return
+        rows = self._decoder_context_rows(ctx, view)
+        if rows <= 0 or rows > view.metadata.positions.numel():
+            return
+        self._context_sink_state = _ContextSinkState(
+            rows=rows,
+            positions=view.metadata.positions[:rows],
+            slots=view.metadata.swa_write_slots[:rows],
+            pool=ctx.token_to_kv_pool,
+        )
+        ctx.target_capture_sink = self
+
+    def on_target_capture(self, capture_idx: int, hidden: torch.Tensor) -> None:
+        """Collect target taps and fork ``write_context_kv`` on the last tap.
+
+        Args:
+            capture_idx: Zero-based positional index of the target tap.
+            hidden: Captured tap tensor ``[tokens, hidden_size]`` from the
+                target backbone.
+        """
+        sink = self._context_sink_state
+        if sink is None:
+            raise RuntimeError("DSPARK received a target tap without an armed sink.")
+        if capture_idx != len(self._captured_taps):
+            raise RuntimeError(
+                f"DSPARK expected target tap {len(self._captured_taps)}, "
+                f"got {capture_idx}."
+            )
+        if hidden.ndim != 2 or hidden.shape[1] != self.model.hidden_size:
+            raise RuntimeError(
+                "DSPARK target tap shape mismatch: "
+                f"expected [tokens, {self.model.hidden_size}], got "
+                f"{tuple(hidden.shape)}."
+            )
+        if sink.rows > hidden.shape[0]:
+            raise RuntimeError(
+                "DSPARK token rows exceed captured target tap rows: "
+                f"{sink.rows} > {hidden.shape[0]}."
+            )
+        self._captured_taps.append(hidden)
+        if capture_idx != len(self.target_layer_ids) - 1:
+            return
+        taps = tuple(self._captured_taps)
+        self._captured_taps.clear()
+        self._context_sink_state = None
+
+        aux_stream = self._context_aux_stream
+        device_module = self._context_device_module
+        fork_event = self._context_fork_event
+        join_event = self._context_join_event
+        assert aux_stream is not None
+        assert device_module is not None
+        assert fork_event is not None
+        assert join_event is not None
+
+        # Resolve pool views (and any layerwise load waits) plus RoPE tables
+        # on the main stream before forking so aux_stream touches no host
+        # caches or load-tracker state.
+        windows = tuple(
+            sink.pool.dspark_kv(stage) for stage in range(self.model.num_stages)
+        )
+        rope_tables = (
+            self.model.prepare_context_rope_tables(taps[0].device)
+            if taps[0].device.type in ("cuda", "npu")
+            and self.model.attention_params["head_dim"] == 512
+            else None
+        )
+        main_stream = device_module.current_stream()
+        fork_event.record(main_stream)
+        if is_current_stream_capturing(taps[0].device):
+            for tap in taps:
+                tap.record_stream(aux_stream)
+            sink.positions.record_stream(aux_stream)
+            sink.slots.record_stream(aux_stream)
+        rows = sink.rows
+        with device_module.stream(aux_stream):
+            aux_stream.wait_event(fork_event)
+            sliced = [tap[:rows] for tap in taps]
+            packed = sliced[0] if len(sliced) == 1 else torch.cat(sliced, dim=-1)
+            self.model.write_context_kv(
+                packed,
+                sink.positions,
+                sink.slots,
+                sink.pool,
+                windows=windows,
+                rope_tables=rope_tables,
+            )
+            join_event.record(aux_stream)
+        self._pending_context_write = _PendingContextWrite(
+            event=join_event,
+            keep_alive=(*taps, sink.positions, sink.slots),
+        )
+
     @nvtx_range("drafter:dspark", color="purple")
     def run(
         self,
@@ -1791,15 +1992,24 @@ class DeepseekV41DSpark(BaseDrafter):
     ) -> torch.Tensor:
         if self.target_model is None:
             raise RuntimeError("DSPARK drafter is not bound to the target model.")
-        hidden_states = logits_output.hidden_states
-        if hidden_states is None:
-            raise RuntimeError("DSPARK requires target hidden-state captures.")
-        if hidden_states.ndim != 2 or hidden_states.shape[1] != self.hidden_width:
-            raise RuntimeError(
-                "DSPARK target hidden-state shape mismatch: "
-                f"expected [tokens, {self.hidden_width}], got "
-                f"{tuple(hidden_states.shape)}."
-            )
+        sink_armed = base_ctx.target_capture_sink is self
+        if sink_armed:
+            if self._pending_context_write is None:
+                raise RuntimeError(
+                    "DSPARK armed the capture sink, but the target never handed "
+                    "over its last tap."
+                )
+            hidden_states = None
+        else:
+            hidden_states = logits_output.hidden_states
+            if hidden_states is None:
+                raise RuntimeError("DSPARK requires target hidden-state captures.")
+            if hidden_states.ndim != 2 or hidden_states.shape[1] != self.hidden_width:
+                raise RuntimeError(
+                    "DSPARK target hidden-state shape mismatch: "
+                    f"expected [tokens, {self.hidden_width}], got "
+                    f"{tuple(hidden_states.shape)}."
+                )
         backend = base_ctx.attn_backend
         pool = base_ctx.token_to_kv_pool
         num_extends = base_ctx.num_extends
@@ -1808,53 +2018,62 @@ class DeepseekV41DSpark(BaseDrafter):
         view = backend.decoder_view()
         prefill_tokens = 0 if view.prefill is None else view.prefill.positions.numel()
         num_decodes = base_ctx.bs - num_extends
-        decode_tokens = (
-            num_decodes * self.spec_num_tokens
-            if base_ctx.decode_query_indptr is None
-            else view.metadata.positions.numel() - prefill_tokens
-        )
-        rows = prefill_tokens + decode_tokens
-        if rows > hidden_states.shape[0] or rows > view.metadata.positions.numel():
+        rows = self._decoder_context_rows(base_ctx, view)
+        if (
+            hidden_states is not None and rows > hidden_states.shape[0]
+        ) or rows > view.metadata.positions.numel():
+            actual_rows = (
+                hidden_states.shape[0]
+                if hidden_states is not None
+                else view.metadata.positions.numel()
+            )
             raise RuntimeError(
                 "DSPARK token rows exceed captured hidden-state rows: "
-                f"{rows} > {hidden_states.shape[0]}."
+                f"{rows} > {actual_rows}."
             )
 
         next_tokens = self.next_tokens_buf[: base_ctx.bs]
         num_prefill_outputs = base_ctx.output_layout.num_prefill_outputs
         start_pos = self.start_pos_buf[: num_prefill_outputs + num_decodes]
         if rows == 0:
+            self._join_context_write()
             self._draft_blocks(base_ctx, start_pos, next_tokens)
             return next_tokens
 
-        # The bonus follows the last target input: the prompt tail for prefill,
-        # the last accepted verify row for decode. Both end the SWA history.
-        if num_prefill_outputs:
-            torch.sub(
-                view.metadata.seq_lens[:num_prefill_outputs],
-                1,
-                out=start_pos[:num_prefill_outputs],
+        try:
+            # The bonus follows the last target input: the prompt tail for
+            # prefill, the last accepted verify row for decode. Both end the
+            # SWA history.
+            if num_prefill_outputs:
+                torch.sub(
+                    view.metadata.seq_lens[:num_prefill_outputs],
+                    1,
+                    out=start_pos[:num_prefill_outputs],
+                )
+            dsv41.dspark_anchors(
+                output_tokens,
+                accept_lengths,
+                view.metadata.positions[prefill_tokens:rows],
+                num_extends,
+                self.spec_num_tokens,
+                next_tokens,
+                start_pos[num_prefill_outputs:],
+                num_prefill_outputs=num_prefill_outputs,
+                decode_query_indptr=base_ctx.decode_query_indptr,
             )
-        dsv41.dspark_anchors(
-            output_tokens,
-            accept_lengths,
-            view.metadata.positions[prefill_tokens:rows],
-            num_extends,
-            self.spec_num_tokens,
-            next_tokens,
-            start_pos[num_prefill_outputs:],
-            num_prefill_outputs=num_prefill_outputs,
-            decode_query_indptr=base_ctx.decode_query_indptr,
-        )
 
-        # The first block reads the just-written prompt tail. Rejected verify
-        # rows sit past the anchor and are rewritten when accepted.
-        self.model.write_context_kv(
-            hidden_states[:rows],
-            view.metadata.positions[:rows],
-            view.metadata.swa_write_slots[:rows],
-            pool,
-        )
+            # The first block reads the just-written prompt tail. Rejected
+            # verify rows sit past the anchor and are rewritten when accepted.
+            if not sink_armed:
+                assert hidden_states is not None
+                self.model.write_context_kv(
+                    hidden_states[:rows],
+                    view.metadata.positions[:rows],
+                    view.metadata.swa_write_slots[:rows],
+                    pool,
+                )
+        finally:
+            self._join_context_write()
         self._draft_blocks(base_ctx, start_pos, next_tokens)
         self._clamp_output_ids(next_tokens[:num_prefill_outputs])
         self._clamp_output_ids(next_tokens[num_extends:])

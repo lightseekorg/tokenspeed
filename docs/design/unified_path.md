@@ -273,6 +273,13 @@ unconditionally at wrapper construction, `enforce_eager` included. A decode
 above the ladder runs the same refresh with no graph; it is a first-class
 path, not a fallback.
 
+The DSA layers' decode top-k selections follow the same bound: startup
+reserves each layer's, before cache planning, for the scheduler's batch bound
+times a request's decode input tokens, and every round fills a prefix of
+them, captured or eager. A mixed round's extend rows take none: its selection
+starts at its first decode row (`GlmDsaDecodeTopK.row_start`), so a long
+prefill chunk beside the decodes neither grows nor reallocates it.
+
 State paging finalizes immutable metadata tapes for every supported decode
 batch size when the buffers are built. Finalization uploads CPU descriptions,
 so it belongs to startup, including sizes outside the capture ladder. Refresh

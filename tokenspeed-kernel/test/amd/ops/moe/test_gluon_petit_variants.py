@@ -85,3 +85,33 @@ def test_routes_beyond_2gb_are_compiled() -> None:
     counts = (0, 1, 2, 480, 481, 512, 513, 1008, 1009)
     assert config.variant_token_counts(reduce_routes=True) == counts
     assert config.variant_token_counts(reduce_routes=False) == (*counts, 34953, 34960)
+
+
+def test_device_views_name_callees_by_configuration() -> None:
+    # A device-method call hands the compiler its configuration as a view,
+    # l.constexpr(_CompileTimeView(obj)), and the compiler names the callee by
+    # that argument's type. Views are made per call, so the name must follow
+    # the configuration, not the view object: two live views of one
+    # configuration share a name, and two configurations never do.
+    from lib.moe.rocm.mega_moe import _MegaMoESolution
+    from lib.tal.device import _CompileTimeView
+    from tokenspeed_kernel._triton import gl as l
+
+    def name(view):
+        return l.constexpr(view).type.mangle()
+
+    config = _config(8, 384, 6, 4096)
+    adapter = _MegaMoESolution(config._solution_id_for_tokens(466))
+    m32, _, _ = adapter.Kernels(True, False, False, True)
+    w8, _, _ = adapter.Kernels(True, True, True, True)
+    first, second = _CompileTimeView(m32.Stage1Tiles), _CompileTimeView(m32.Stage1Tiles)
+    assert name(first) == name(second)
+    assert name(_CompileTimeView(m32.Stage1Tiles)) != name(
+        _CompileTimeView(w8.Stage1Tiles)
+    )
+    # Stage two's tiles do not depend on stage one's: separate objects with
+    # one configuration, so one name.
+    assert m32.Stage2Tiles is not w8.Stage2Tiles
+    assert name(_CompileTimeView(m32.Stage2Tiles)) == name(
+        _CompileTimeView(w8.Stage2Tiles)
+    )

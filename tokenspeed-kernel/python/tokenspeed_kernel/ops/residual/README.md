@@ -88,9 +88,23 @@ batches spanning more than `2**31` elements never wrap.
 ## Engram gate
 
 `normalized_dot_gate` uses a shared Triton kernel on NVIDIA, AMD and Ascend.
-Each program computes one normalized query–key dot product in FP32, applies
-the signed square root and sigmoid, and adds the gated value to its BF16
-residual stream. A false token mask sets the gate to zero.
+Each program owns one token row (with `int64` row base offsets) and runs a
+two-pass tiled sweep over the hidden dimension (`block_d` up to 1,024 with
+eight warps for wide rows) to avoid register spills: pass one accumulates the
+normalized query–key dot product, signed square root, and sigmoid gate in FP32
+per stream while streaming keys with `evict_first`, and pass two loads the
+shared value once across all four streams (`hc=4`) and writes the gated update
+with `evict_first`.
+
+A false token mask exits early without loading keys, weights, or values. An
+optional `out` buffer must either alias `residual` at the exact same address
+for an in-place update (skipping the residual copy on masked rows as well) or
+be memory-disjoint from all inputs; `DeepseekV41Model._run_layer` uses the
+in-place path when finishing an unreduced `V41HCPost` produces an exclusively
+owned HC buffer. Tiling the FP32 variance and dot-product sums across
+`block_d` changes the FP32 reduction order relative to a single full-width
+reduction while preserving tight FP32/BF16 accuracy. Startup warmup
+precompiles both out-of-place and in-place specializations.
 
 On Ascend 950, a V4.1 layer with Engram materializes the four-stream BF16
 residual with TileKernels mHC post before the lookup and gate. After the gate,
