@@ -62,7 +62,10 @@ pub enum Backend {
 /// How the ring registered its buffers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RegistrationMode {
-    /// The caller's buffers were registered directly.
+    /// At least one piece was registered directly as an `io_uring` fixed
+    /// buffer (including mixed setups where ordinary pieces are fixed while
+    /// HugeTLB pieces use unregistered `O_DIRECT`; startup logs report
+    /// `skipped_hugetlb` for mixed tables).
     Fixed,
     /// A separate anonymous mapping was registered to stage requests.
     BounceFixed,
@@ -562,7 +565,8 @@ enum Shutdown {
 /// Validate `(address, size)` regions with the same alignment, overflow,
 /// overlap, and piece-count rules as [`Executor::start`], cut them into
 /// executor pieces (at most 1 GiB each), and classify each piece's
-/// `VM_HUGETLB` overlap in a single `/proc/self/smaps` scan.
+/// `VM_HUGETLB` overlap (pre-filtering via `/proc/self/maps` and falling back
+/// to a single `/proc/self/smaps` scan only when a file-backed VMA overlaps).
 pub fn classify_hugetlb_pieces(
     memory: &[(usize, usize)],
 ) -> Result<Vec<(usize, usize, bool)>, StartError> {
@@ -579,6 +583,7 @@ fn classify_hugetlb_pieces_with(
         .map(|(start, end)| (start, end - start))
         .collect();
     let mask = classify(&ranges);
+    assert_eq!(mask.len(), ranges.len());
     Ok(ranges
         .into_iter()
         .zip(mask)
@@ -608,8 +613,13 @@ impl Executor {
     /// Like [`Executor::start`], but accepts pre-classified `(address, size,
     /// is_hugetlb)` tuples so callers that already inspected their backing
     /// regions (for example, via [`crate::classify_hugetlb_pieces`] and
-    /// [`crate::Memory::is_hugetlb`]) avoid a redundant `/proc/self/smaps`
-    /// scan on `io_uring` startup.
+    /// [`crate::Memory::is_hugetlb`]) avoid a redundant `/proc/self/maps` /
+    /// `/proc/self/smaps` scan on `io_uring` startup.
+    ///
+    /// Each tuple's `is_hugetlb` flag is replicated across every 1 GiB piece
+    /// split from that tuple, so regions larger than 1 GiB that may mix
+    /// HugeTLB and ordinary VMAs should be pre-split with
+    /// [`crate::classify_hugetlb_pieces`].
     pub fn start_with_hugetlb_flags(
         file: DiskFile,
         memory: &[(usize, usize, bool)],
@@ -1593,6 +1603,7 @@ mod tests {
             .map(|piece| (piece * ALIGNMENT, ALIGNMENT))
             .collect();
         assert!(classify_hugetlb_pieces(&too_many).is_err());
+        assert!(classify_hugetlb_pieces(&[(ALIGNMENT, (MAX_PIECES + 1) * PIECE_BYTES)]).is_err());
 
         let mem = crate::Memory::map(2 * ALIGNMENT).unwrap();
         let pieces = classify_hugetlb_pieces(&[(mem.address(), mem.size())]).unwrap();
@@ -1665,6 +1676,13 @@ mod tests {
 
     #[test]
     fn start_with_hugetlb_flags_round_trips_on_psync_and_io_uring() {
+        struct ScratchFile(std::path::PathBuf);
+        impl Drop for ScratchFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
         let dir = std::env::var_os("TS_DISK_TEST_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
@@ -1679,11 +1697,11 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let path = dir.join(format!(
+            let scratch = ScratchFile(dir.join(format!(
                 "ts-disk-start-with-flags-{}-{idx}",
                 std::process::id()
-            ));
-            let file = DiskFile::create(&path, (2 * ALIGNMENT) as u64).unwrap();
+            )));
+            let file = DiskFile::create(&scratch.0, (2 * ALIGNMENT) as u64).unwrap();
             let mut src = crate::Memory::map(ALIGNMENT).unwrap();
             let dst = crate::Memory::map(ALIGNMENT).unwrap();
             src.write_at(0, &pattern);
@@ -1747,7 +1765,6 @@ mod tests {
             assert_eq!(got, pattern);
             assert_eq!(executor.stats().actual_bounce_io_bytes_total, 0);
             executor.close(Duration::from_secs(5)).unwrap();
-            let _ = std::fs::remove_file(&path);
         }
     }
 

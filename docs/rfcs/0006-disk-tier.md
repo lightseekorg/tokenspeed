@@ -131,9 +131,14 @@ explicitly.
   `IORING_REGISTER_BUFFERS` and start on the unregistered direct `O_DIRECT`
   path — avoiding Linux 5.10's quadratic kernel CPU stall across HugeTLB iovecs
   at startup while retaining the bounce fallback if `O_DIRECT` later returns
-  `EFAULT`. When the Host pool is HugeTLB-backed, the peer push staging ring
-  also allocates 2 MiB HugeTLB pages when available (falling back to standard
-  anonymous pages with a warning if the HugeTLB pool is exhausted). Each
+  `EFAULT`. This routing applies unconditionally across Linux kernels to keep a
+  single execution path without kernel-version gating, and `/proc/self/smaps` is
+  consulted only after `/proc/self/maps` shows a file-backed (`inode != 0`) VMA
+  overlapping the queried ranges so ordinary anonymous Host pools skip
+  page-table walks at startup. When the Host pool is HugeTLB-backed, the peer
+  push staging ring also allocates 2 MiB HugeTLB pages when available (falling
+  back to standard anonymous pages with a warning if the HugeTLB pool is
+  exhausted). Each
   request stays within one piece. If bulk registration of non-HugeTLB pieces
   fails with a policy or mapping error (`EFAULT`, `ENOMEM`, `EINVAL`, `E2BIG`, `EPERM`, or
   `EOPNOTSUPP`), the executor probes

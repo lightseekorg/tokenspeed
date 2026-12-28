@@ -158,6 +158,12 @@ pub fn is_hugetlb_range(address: usize, len: usize) -> bool {
 /// registration stall and starts on the unregistered `O_DIRECT` path (falling
 /// back lazily to bounce I/O only on runtime `-EFAULT`).
 ///
+/// Pre-filters against `/proc/self/maps` first (no page-table walk): because
+/// every Linux HugeTLB mapping — including anonymous `MAP_HUGETLB`
+/// (`/anon_hugepage (deleted)`) — is backed by a `hugetlbfs` inode
+/// (`inode != 0`), queried ranges that overlap only anonymous (`inode == 0`)
+/// VMAs return all `false` without opening `/proc/self/smaps`.
+///
 /// Returns all `false` if `/proc/self/smaps` cannot be read so callers fall
 /// back to the standard registration path.
 pub(crate) fn hugetlb_range_mask(ranges: &[(usize, usize)]) -> Vec<bool> {
@@ -172,6 +178,11 @@ pub(crate) fn hugetlb_range_mask(ranges: &[(usize, usize)]) -> Vec<bool> {
     else {
         return vec![false; ranges.len()];
     };
+    if let Ok(maps) = File::open("/proc/self/maps") {
+        if let Ok(false) = maps_has_file_backed_overlap(BufReader::new(maps), ranges, max_end) {
+            return vec![false; ranges.len()];
+        }
+    }
     let smaps = match File::open("/proc/self/smaps") {
         Ok(file) => file,
         Err(error) => {
@@ -195,7 +206,7 @@ pub(crate) fn hugetlb_range_mask(ranges: &[(usize, usize)]) -> Vec<bool> {
     mark_overlapping_ranges(ranges, &hugetlb_vmas)
 }
 
-fn parse_vma_header(line: &[u8]) -> Option<(usize, usize)> {
+fn parse_maps_vma_entry(line: &[u8]) -> Option<(usize, usize, bool)> {
     let mut fields = line
         .split(|&b| b.is_ascii_whitespace())
         .filter(|field| !field.is_empty());
@@ -214,7 +225,59 @@ fn parse_vma_header(line: &[u8]) -> Option<(usize, usize)> {
     let vma_end = std::str::from_utf8(&range[dash + 1..]).ok()?;
     let vma_start = usize::from_str_radix(vma_start, 16).ok()?;
     let vma_end = usize::from_str_radix(vma_end, 16).ok()?;
-    (vma_start < vma_end).then_some((vma_start, vma_end))
+    if vma_start >= vma_end {
+        return None;
+    }
+    let _offset = fields.next();
+    let _dev = fields.next();
+    // Linux HugeTLB VMAs (anonymous MAP_HUGETLB, SysV SHM_HUGETLB, memfd, and
+    // hugetlbfs files) always carry a non-zero inode. Treat a missing or
+    // non-"0" inode conservatively as file-backed so `/proc/self/smaps` runs.
+    let file_backed = fields.next() != Some(b"0");
+    Some((vma_start, vma_end, file_backed))
+}
+
+fn parse_vma_header(line: &[u8]) -> Option<(usize, usize)> {
+    parse_maps_vma_entry(line).map(|(start, end, _)| (start, end))
+}
+
+fn maps_has_file_backed_overlap(
+    mut reader: impl BufRead,
+    ranges: &[(usize, usize)],
+    max_end: usize,
+) -> io::Result<bool> {
+    let Some(min_start) = ranges
+        .iter()
+        .filter(|&&(start, len)| len > 0 && start.checked_add(len).is_some())
+        .map(|&(start, _)| start)
+        .min()
+    else {
+        return Ok(false);
+    };
+    let mut file_backed_vmas = Vec::new();
+    let mut line = Vec::with_capacity(256);
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        let Some((vma_start, vma_end, file_backed)) = parse_maps_vma_entry(&line) else {
+            continue;
+        };
+        if vma_start >= max_end {
+            break;
+        }
+        if file_backed && vma_end > min_start {
+            file_backed_vmas.push((vma_start, vma_end));
+        }
+    }
+    if file_backed_vmas.is_empty() {
+        return Ok(false);
+    }
+    let merged = merge_sorted_intervals(file_backed_vmas);
+    Ok(mark_overlapping_ranges(ranges, &merged)
+        .into_iter()
+        .any(|hit| hit))
 }
 
 fn merge_sorted_intervals(mut intervals: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
@@ -546,8 +609,8 @@ pub(crate) unsafe fn prefault_hugetlb_pages(
     while offset < mapped_len {
         iovs.clear();
         while offset < mapped_len && iovs.len() < MAX_BATCH_PAGES {
-            // SAFETY: `offset < mapped_len`, and `base..base + mapped_len` is
-            // the writable mapping just created by `mmap`.
+            // SAFETY: `offset < mapped_len` within the caller-owned mapped
+            // region `base..base + mapped_len`.
             let ptr = unsafe { base.as_ptr().add(offset) }.cast::<libc::c_void>();
             iovs.push(libc::iovec {
                 iov_base: ptr,
@@ -561,7 +624,9 @@ pub(crate) unsafe fn prefault_hugetlb_pages(
             let iovcnt = libc::c_int::try_from(remaining.len())
                 .expect("batch capped at MAX_BATCH_PAGES <= IOV_MAX");
             // SAFETY: `zeros` is an open `/dev/zero` fd and each `iovec`
-            // targets 1 writable byte inside the freshly mapped region.
+            // targets 1 byte inside the caller's exclusively owned mapping;
+            // kernel `readv` returns an error (such as `EFAULT`) on any
+            // non-writable or unbacked page.
             let n = unsafe { libc::readv(zeros.as_raw_fd(), remaining.as_ptr(), iovcnt) };
             if n < 0 {
                 let error = io::Error::last_os_error();
@@ -1151,5 +1216,51 @@ mod tests {
         // reports non-writable pages as `EFAULT`.
         let err = unsafe { super::prefault_hugetlb_pages(base, total) }.unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EFAULT));
+    }
+
+    #[test]
+    fn maps_prefilter_skips_anonymous_vmas_and_flags_file_backed_overlaps() {
+        use std::io::Cursor;
+
+        let mut maps = Vec::new();
+        maps.extend_from_slice(
+            b"00001000-00002000 r-xp 00000000 08:01 12345 /usr/lib/libfoo.so\n\
+              00004000-00008000 rw-p 00000000 00:00 0\n\
+              00008000-0000c000 rw-p 00000000 00:00 0 [heap]\n\
+              00010000-00012000 rw-s 00000000 00:0e 98765 /anon_hugepage (deleted)\n\
+              00020000-00022000 rw-p 00000000 08:01 55555 /tmp/nonutf8-\xff-file\n\
+              00030000-00032000 rw-p\n\
+              00040000-00042000 rw-s 00000000 00:0e 77777 /anon_hugepage (deleted)\n",
+        );
+
+        let check = |ranges: &[(usize, usize)]| {
+            let max_end = ranges
+                .iter()
+                .filter(|&&(_, len)| len > 0)
+                .filter_map(|&(s, l)| s.checked_add(l))
+                .max()
+                .unwrap_or(0);
+            super::maps_has_file_backed_overlap(Cursor::new(&maps), ranges, max_end).unwrap()
+        };
+
+        // Pure anonymous ranges (inode 0) skip `/proc/self/smaps`, even when
+        // unrelated file-backed VMAs exist before and after them.
+        assert!(!check(&[(0x4000, 0x4000)]));
+        assert!(!check(&[(0x4000, 0x8000)]));
+        // Unmapped gap between VMAs also skips `smaps`.
+        assert!(!check(&[(0x0000c000, 0x4000)]));
+        // Empty / overflowing ranges skip `smaps`.
+        assert!(!check(&[(0x10000, 0), (usize::MAX, 0x1000)]));
+
+        // Anonymous MAP_HUGETLB VMA (`inode != 0`) triggers the `smaps` check.
+        assert!(check(&[(0x10000, 0x1000)]));
+        // Mixed anonymous + HugeTLB query triggers `smaps`.
+        assert!(check(&[(0x4000, 0x4000), (0x11000, 0x1000)]));
+        // Non-UTF-8 file-backed path parses safely and triggers `smaps`.
+        assert!(check(&[(0x20000, 0x1000)]));
+        // Missing inode column is treated conservatively as file-backed.
+        assert!(check(&[(0x30000, 0x1000)]));
+        // Early stop does not mistake a later file-backed VMA past `max_end`.
+        assert!(!check(&[(0x00004000, 0x4000), (0x00022000, 0x2000)]));
     }
 }
