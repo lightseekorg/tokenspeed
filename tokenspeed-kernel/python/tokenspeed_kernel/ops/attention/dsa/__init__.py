@@ -3041,7 +3041,7 @@ def dsa_prefill_topk(
                 kernel,
                 signature,
                 traits,
-                frozenset(required_features),
+                frozenset(features),
                 solution=solution,
                 override=override,
             )
