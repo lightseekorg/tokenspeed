@@ -73,6 +73,15 @@ pub(crate) struct Connected {
     pub output_connections: Vec<u64>,
 }
 
+/// The live connections of the output socket at one point.
+#[derive(Debug, Default)]
+struct Outputs {
+    /// The socket's connection generation, read before `live`.
+    generation: u64,
+    /// Connection ids, one per engine that connected.
+    live: Vec<u64>,
+}
+
 /// How long the input socket keeps sending the messages it accepted once the
 /// client is dropped.
 const INPUT_LINGER: Duration = Duration::from_secs(5);
@@ -147,21 +156,21 @@ pub(crate) async fn accept(
     reserve_inputs: bool,
 ) -> Result<Connected> {
     let output = bound.output.clone();
-    let (live, output_connections) = watch::channel(Vec::new());
+    let (publish, outputs) = watch::channel(Outputs::default());
     tokio::select! {
         biased;
-        error = output_lost(&output, live) => Err(error),
-        connected = register(bound, config, reserve_inputs, output_connections) => connected,
+        error = output_lost(&output, publish) => Err(error),
+        connected = register(bound, config, reserve_inputs, outputs) => connected,
     }
 }
 
-/// The handshake itself. `output_connections` follows the live connections
-/// of the output socket.
+/// The handshake itself. `outputs` follows the connections of the output
+/// socket.
 async fn register(
     bound: Bound,
     config: &ClientConfig,
     reserve_inputs: bool,
-    mut output_connections: watch::Receiver<Vec<u64>>,
+    mut outputs: watch::Receiver<Outputs>,
 ) -> Result<Connected> {
     let deadline = Instant::now() + config.handshake_timeout;
     let Bound {
@@ -241,11 +250,9 @@ async fn register(
         }
     }
     // An engine is lost when its output connection ends, so wait for each.
-    let every_output = output_connections.wait_for(|live| live.len() >= expected.len());
+    let every_output = every_output(&output, &mut outputs, expected.len());
     let output_connections = match timeout_at(deadline, every_output).await {
-        Ok(Ok(live)) => live.clone(),
-        // The other side ends only with the handshake.
-        Ok(Err(_)) => return Err(Error::Handshake("the output socket closed".to_owned())),
+        Ok(connections) => connections?,
         Err(_) => {
             return Err(Error::HandshakeTimeout {
                 stage: "output connection",
@@ -268,28 +275,51 @@ async fn register(
     })
 }
 
-/// Keep `live` at the ids of the output socket's connections. Returns once
-/// one of them ends, or the socket fails.
-async fn output_lost(output: &Socket, live: watch::Sender<Vec<u64>>) -> Error {
+/// Wait for `engines` live output connections and return their ids. A snapshot
+/// the socket has moved on from does not count: a connection may have ended.
+async fn every_output(
+    output: &Socket,
+    outputs: &mut watch::Receiver<Outputs>,
+    engines: usize,
+) -> Result<Vec<u64>> {
+    let complete = outputs
+        .wait_for(|outputs| {
+            outputs.live.len() >= engines && outputs.generation == output.connections_generation()
+        })
+        .await;
+    match complete {
+        Ok(outputs) => Ok(outputs.live.clone()),
+        // The other side ends only with the handshake.
+        Err(_) => Err(Error::Handshake("the output socket closed".to_owned())),
+    }
+}
+
+/// Publish the output socket's connections whenever they change. Returns once
+/// one of them ended, or the socket fails.
+///
+/// The generation of a new socket advances once per connection, and again when
+/// one ends. So it exceeds the live count once any connection was lost, even
+/// one that came and went between two snapshots.
+async fn output_lost(output: &Socket, publish: watch::Sender<Outputs>) -> Error {
     loop {
-        let seen = output.connections_generation();
+        let generation = output.connections_generation();
         let connections = match output.connections().await {
             Ok(connections) => connections,
             Err(error) => return error.into(),
         };
-        let now: Vec<u64> = connections
+        let live: Vec<u64> = connections
             .iter()
             .filter(|connection| !connection.ended)
             .map(|connection| connection.connection_id)
             .collect();
-        if live.borrow().iter().any(|id| !now.contains(id)) {
+        if generation > live.len() as u64 {
             return Error::Handshake(
                 "an engine closed its output connection before the handshake was complete"
                     .to_owned(),
             );
         }
-        live.send_replace(now);
-        if let Err(error) = output.connections_changed(seen).await {
+        publish.send_replace(Outputs { generation, live });
+        if let Err(error) = output.connections_changed(generation).await {
             return error.into();
         }
     }
@@ -348,4 +378,61 @@ fn check_rank(config: &ClientConfig, index: u16, ready: &EngineCoreReadyResponse
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::time::timeout;
+
+    use super::*;
+
+    /// A bound output socket and an engine's connection to it.
+    async fn connected_output() -> (Socket, Socket) {
+        let output = Socket::new(SocketType::Pull, engine_options());
+        let address = output.bind("tcp://127.0.0.1:0").await.unwrap().to_string();
+        let engine = Socket::new(SocketType::Push, Options::default());
+        engine.connect(address.as_str()).await.unwrap();
+        output
+            .wait_connected(1, Duration::from_secs(30))
+            .await
+            .unwrap();
+        (output, engine)
+    }
+
+    /// Close the engine's socket and wait until `output` has noticed.
+    async fn leave(output: &Socket, engine: Socket) {
+        let seen = output.connections_generation();
+        engine.close().await.unwrap();
+        timeout(Duration::from_secs(30), output.connections_changed(seen))
+            .await
+            .expect("the output socket noticed")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_left_before_the_first_look_is_lost() {
+        let (output, engine) = connected_output().await;
+        leave(&output, engine).await;
+        let (publish, _outputs) = watch::channel(Outputs::default());
+        let error = timeout(Duration::from_secs(30), output_lost(&output, publish))
+            .await
+            .expect("the loss is noticed");
+        assert!(matches!(error, Error::Handshake(_)), "{error}");
+    }
+
+    #[tokio::test]
+    async fn an_outdated_snapshot_does_not_complete_the_handshake() {
+        let (output, engine) = connected_output().await;
+        let current = Outputs {
+            generation: output.connections_generation(),
+            live: vec![output.connections().await.unwrap()[0].connection_id],
+        };
+        let (_publish, mut outputs) = watch::channel(current);
+        // A zero timeout still polls once.
+        let ids = timeout(Duration::ZERO, every_output(&output, &mut outputs, 1)).await;
+        assert_eq!(ids.expect("the snapshot is current").unwrap().len(), 1);
+        leave(&output, engine).await;
+        let ids = timeout(Duration::ZERO, every_output(&output, &mut outputs, 1)).await;
+        assert!(ids.is_err(), "accepted {ids:?}");
+    }
 }
