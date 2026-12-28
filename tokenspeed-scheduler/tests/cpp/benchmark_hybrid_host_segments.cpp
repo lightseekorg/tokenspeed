@@ -137,7 +137,8 @@ void Run(HostSegmentMode mode, std::string_view mode_name, std::int32_t num_sess
                                                                  : "blocks_per_session must be at least 2");
     Require(blocks_per_session <= std::numeric_limits<std::int32_t>::max() / kPrefixGranularity,
             "blocks_per_session * kPrefixGranularity exceeds int32");
-    const std::int32_t priority_victims = num_sessions - (num_sessions * 3) / 4;
+    const std::int32_t priority_victims = num_sessions / 4 + (num_sessions % 4 != 0 ? 1 : 0);
+    const std::int32_t priority_start = num_sessions - priority_victims;
     Require(segments_per_step >= 1 && segments_per_step < num_sessions,
             "segments_per_step must lie in [1, num_sessions - 1]");
     Require(!aged_mode || segments_per_step <= priority_victims,
@@ -332,17 +333,17 @@ void Run(HostSegmentMode mode, std::string_view mode_name, std::int32_t num_sess
             // Put aligned sessions (multi-turn aged in aged mode) at older epochs
             // and 1-turn tail sessions at newer epochs so tail-first lookup must
             // jump past all aged aligned checkpoints.
-            as_tail = (s >= (num_sessions * 3) / 4);
+            as_tail = (s >= priority_start);
             multi_turn = aged_mode && !as_tail;
         } else if (mode == HostSegmentMode::kLruDemoted) {
             // Put demoted checkpoints at the newest end to stress demoted lookup.
-            demote_state = (s >= (num_sessions * 3) / 4);
+            demote_state = (s >= priority_start);
         } else if (use_disk) {
             // Mirror the newest quarter (1-turn aligned sessions) on Disk so
             // clean lookup must jump past all older (and multi-turn aged, in
             // aged mode) dirty sessions.
             as_tail = false;
-            mirror_disk = (s >= (num_sessions * 3) / 4);
+            mirror_disk = (s >= priority_start);
             multi_turn = aged_mode && !mirror_disk;
         }
         install_session(as_tail, multi_turn, mirror_disk, demote_state, {}, {});
@@ -380,6 +381,13 @@ void Run(HostSegmentMode mode, std::string_view mode_name, std::int32_t num_sess
     const std::vector<std::int32_t> buckets(group_ids.size(), 0);
 
     const auto refill_from_batch = [&](HostCache::HostAllocationBatch& batch, std::int32_t step_index) {
+        // Re-clean Disk once up front if it lacks room for the whole batch so
+        // invalidation never dirties sessions already refilled in this batch.
+        const std::int64_t batch_disk_parents = std::int64_t{segments_per_step} * (1 + kNumStateGroups);
+        if (use_disk && disk->NumEmptyLcmBlocks() < batch_disk_parents) {
+            coordinator.Evictor().InvalidateDiskEntries();
+        }
+        const bool mirror_disk = use_disk && disk->NumEmptyLcmBlocks() >= batch_disk_parents;
         for (std::int32_t seg = 0; seg < segments_per_step; ++seg) {
             const std::size_t base = static_cast<std::size_t>(seg) * rows_per_segment;
             auto kv_span = std::span{batch.blocks}.subspan(base, static_cast<std::size_t>(blocks_per_session));
@@ -387,12 +395,6 @@ void Run(HostSegmentMode mode, std::string_view mode_name, std::int32_t num_sess
                 std::span{batch.blocks}.subspan(base + static_cast<std::size_t>(blocks_per_session), kNumStateGroups);
             const bool as_tail = tail_first_mode ? true : (use_disk ? false : ((step_index + seg) % 2 == 1));
             const bool demote_state = mode == HostSegmentMode::kLruDemoted;
-            // Re-clean Disk if the Disk tier filled during repeated Disk-clean steps.
-            const std::int32_t single_turn_parents = 1 + kNumStateGroups;
-            if (use_disk && disk->NumEmptyLcmBlocks() < single_turn_parents) {
-                coordinator.Evictor().InvalidateDiskEntries();
-            }
-            const bool mirror_disk = use_disk && disk->NumEmptyLcmBlocks() >= single_turn_parents;
             install_session(as_tail, /*multi_turn=*/false, mirror_disk, demote_state, kv_span, state_span);
         }
         batch.blocks.clear();
