@@ -817,7 +817,13 @@ def qn_stage(
     else:
         mb.store_words("qw", rw + wg * 8 + wj, words, mask=wg < G)
         mb.store_words("qw", rw + Q_RANK // 4 + ei, e, mask=ei < G // 4)
-        if schedule.rows(mb.plan) <= 8:
+        if _qw_zs(mb.plan):
+            # Zero-sentinel words too (core.att_zs): wqb polls them, att
+            # zeroes them.
+            zw = row * qw_zs_row()
+            mb.store_zs("qwz", zw + wg * 8 + wj, words, mask=wg < G)
+            mb.store_zs("qwz", zw + Q_RANK // 4 + ei, e, mask=ei < G // 4)
+        elif schedule.rows(mb.plan) <= 8:
             # Tagged pairs too: wqb polls them (shared.poll_steps).
             mb.put("qwp", mb.row_offset(row) + wg * 8 + wj, words, mask=wg < G)
             mb.put("qwp", mb.row_offset(row) + Q_RANK // 4 + ei, e, mask=ei < G // 4)
@@ -1142,7 +1148,12 @@ def wqb_spread_stage(
         (d - (HEAD_DIM - ROPE_DIM)) // 2,
         (d >= HEAD_DIM - ROPE_DIM) & (r < R) & live,
     )
-    a_smem, s_smem = shared.poll_steps(mb, "qwp", Q_RANK // 4, Q_RANK // 32, True)
+    if _qw_zs(mb.plan):
+        a_smem, s_smem = shared.poll_steps(
+            mb, "qwz", Q_RANK // 4, Q_RANK // 32, True, 0, qw_zs_row()
+        )
+    else:
+        a_smem, s_smem = shared.poll_steps(mb, "qwp", Q_RANK // 4, Q_RANK // 32, True)
     mb.stamp(STAGE, trace.READY)
     chain = shared._chain_one_split(a_smem, s_smem, wts)
     even, odd = gl.split(
@@ -1175,7 +1186,22 @@ def zs_fixed() -> tuple[tuple[str, int], ...]:
     return (
         ("qkqz", 8 * splits * int(Q_RANK) // 2),
         ("qkkz", 8 * splits * int(KV_DIM) // 2),
+        ("qwz", 8 * qw_zs_row() // 2),
     )
+
+
+@gluon.constexpr_function
+def qw_zs_row():
+    """Words of a row in ``qwz``: qn's code words, then its exponents 4 a
+    word (``qwp``'s layout)."""
+    return int(Q_RANK) // 4 + int(Q_RANK) // 128
+
+
+@gluon.constexpr_function
+def _qw_zs(plan):
+    """Whether qn stores wqb's input as zero-sentinel words (``qwz``,
+    zeroed by att) rather than tagged pairs (``qwp``)."""
+    return "qwz" in plan.plan.stage("qn").writes
 
 
 @gluon.constexpr_function

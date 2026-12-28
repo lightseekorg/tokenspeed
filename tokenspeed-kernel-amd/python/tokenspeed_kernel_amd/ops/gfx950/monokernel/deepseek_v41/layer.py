@@ -734,12 +734,14 @@ def layer_plan(
         for stage in rest.stages
     )
     if bases and _att_zs(dims) and core.zs_groups(core.tiles(*core_widths)):
-        # qkv's partials, att's states, wqb's query and atc's output as
-        # zero-sentinel words (core.att_zs): no flags. qn and kv zero their
-        # partials (each word's one reader); atc zeroes the states (their one
-        # reader) and the query (past att's tasks of its row, its readers);
-        # wob zeroes atc's output (past every woa task, its readers).
-        names = {"qp": "qz", "xo8p": "xoz"}
+        # qkv's partials, qn's q latent, att's states, wqb's query and atc's
+        # output as zero-sentinel words (core.att_zs): no flags. qn and kv
+        # zero their partials (each word's one reader); att zeroes the q
+        # latent (past every wqb task, its readers); atc zeroes the states
+        # (their one reader) and the query (past att's tasks of its row, its
+        # readers); wob zeroes atc's output (past every woa task, its
+        # readers).
+        names = {"qp": "qz", "xo8p": "xoz", "qwp": "qwz"}
 
         def zs(stage):
             reads = tuple(names.get(r, r) for r in stage.reads)
@@ -752,7 +754,7 @@ def layer_plan(
                 reads = tuple(z if r == "qkvp" else r for r in reads)
                 return replace(stage, reads=reads, writes=writes, clears=(z,))
             if stage.name == "att":
-                return replace(stage, reads=reads, writes=("atz",))
+                return replace(stage, reads=reads, writes=("atz",), clears=("qwz",))
             if stage.name == "atc":
                 reads = tuple(r for r in reads if r not in ("atp", "atf")) + ("atz",)
                 return replace(stage, reads=reads, writes=writes, clears=("atz", "qz"))

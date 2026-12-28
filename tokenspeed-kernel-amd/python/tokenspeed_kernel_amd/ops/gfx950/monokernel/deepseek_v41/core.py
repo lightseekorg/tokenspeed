@@ -145,6 +145,18 @@ def xo_zs(plan):
 
 
 @gluon.constexpr_function
+def _qw_cleared(plan):
+    """Whether att zeroes wqb's zero-sentinel input (``qwz``)."""
+    return "qwz" in plan.plan.stage("att").clears
+
+
+@gluon.constexpr_function
+def _qw_row_words(plan):
+    """Words of a row in ``qwz`` (``ZS_ROWS`` rows, ``front.zs_fixed``)."""
+    return dict(plan.plan.fixed)["qwz"] * 2 // int(ZS_ROWS)
+
+
+@gluon.constexpr_function
 def _q_zs(plan):
     """Whether att polls the rotated query as zero-sentinel words (``qz``,
     zeroed by atc) rather than tagged pairs (``qp``)."""
@@ -1168,6 +1180,15 @@ def _att_one_stage(mb, task, ops, STAGE: gl.constexpr, rows, RATIO: gl.constexpr
             mb.store_words("atp", stat + 1, total)
     if not ZS:
         mb.raise_flag("atf", mb.row_offset(row) + tile)
+    if _qw_cleared(mb.plan):
+        # wqb's zero-sentinel input (qwz), a slice a task: this task's query
+        # poll saw every wqb task's output, which each put past its poll of
+        # qwz.
+        QW: gl.constexpr = R * _qw_row_words(mb.plan)
+        CH: gl.constexpr = (QW + R * NT - 1) // (R * NT)
+        zl: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
+        zi = gl.arange(0, triton.next_power_of_2(CH), zl)
+        mb.rearm_zs("qwz", task * CH + zi, mask=(zi < CH) & (task * CH + zi < QW))
     mb.stamp(STAGE, trace.END)
 
 
