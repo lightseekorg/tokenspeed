@@ -69,6 +69,7 @@ global_server_args_dict: dict = {
     "speculative_rejection_sample_method": (
         ServerArgs.speculative_rejection_sample_method
     ),
+    "speculative_greedy_drafts": ServerArgs.speculative_greedy_drafts,
     "yarn_ramp_mask_device": ServerArgs.yarn_ramp_mask_device,
     "yarn_frequency_device": ServerArgs.yarn_frequency_device,
     "mla_lora_scale": ServerArgs.mla_lora_scale,
@@ -169,6 +170,7 @@ def global_server_args_dict_update(server_args: ServerArgs):
             "speculative_rejection_sample_method": (
                 server_args.speculative_rejection_sample_method
             ),
+            "speculative_greedy_drafts": server_args.speculative_greedy_drafts,
             "yarn_ramp_mask_device": server_args.yarn_ramp_mask_device,
             "yarn_frequency_device": server_args.yarn_frequency_device,
             "mla_lora_scale": server_args.mla_lora_scale,
