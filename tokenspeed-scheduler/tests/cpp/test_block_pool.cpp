@@ -918,5 +918,57 @@ TEST(BlockPoolBucketAcquireTest, OneBucketIsOrdinaryPlacement) {
         << "the hole in the bound parent first, then the next FIFO parent";
 }
 
+TEST(BlockPoolParentReleaseHookTest, NotifiesNonEmptyParentReleasesAndUnbindsOnDestruction) {
+    using ReleaseEvent = std::pair<std::int32_t, std::int32_t>;
+    std::vector<ReleaseEvent> notified;
+    const auto on_release = [](void* context, std::int32_t parent_id, std::int32_t remaining_occupied) noexcept {
+        static_cast<std::vector<ReleaseEvent>*>(context)->emplace_back(parent_id, remaining_occupied);
+    };
+
+    // Hook destroyed before pool: RAII Reset disconnects cleanly.
+    {
+        BlockPool pool(2, {4, 2});
+        {
+            BlockPool::ParentReleaseHook hook;
+            hook.Bind(pool, /*group_id=*/0, on_release, &notified);
+
+            std::vector<CacheBlockRef> g0 = pool.AcquireBlocks(/*group_id=*/0, 3);
+            std::vector<CacheBlockRef> g1 = pool.AcquireBlocks(/*group_id=*/1, 2);
+            ASSERT_EQ(g0.size(), 3u);
+            ASSERT_EQ(g1.size(), 2u);
+            const std::int32_t parent_id = g0[0]->Location().lcm_block_id;
+
+            // Group 1 has no hook bound; releasing its child notifies nothing.
+            g1[0].reset();
+            EXPECT_TRUE(notified.empty());
+
+            // Group 0 parent still has occupants after releasing 2 of 3 children.
+            g0[0].reset();
+            g0[1].reset();
+            EXPECT_EQ(notified, (std::vector<ReleaseEvent>{{parent_id, 2}, {parent_id, 1}}));
+
+            // Releasing the last occupant empties the parent -> no notification.
+            g0[2].reset();
+            EXPECT_EQ(notified, (std::vector<ReleaseEvent>{{parent_id, 2}, {parent_id, 1}}));
+            g1[1].reset();
+        }
+        // After hook destruction, further releases must not invoke the callback.
+        notified.clear();
+        std::vector<CacheBlockRef> after = pool.AcquireBlocks(/*group_id=*/0, 2);
+        after[0].reset();
+        after[1].reset();
+        EXPECT_TRUE(notified.empty());
+    }
+
+    // Pool destroyed before hook: ~BlockPool() unbinds the hook so ~ParentReleaseHook() is a safe no-op.
+    {
+        BlockPool::ParentReleaseHook outliving_hook;
+        {
+            BlockPool pool(1, {2});
+            outliving_hook.Bind(pool, /*group_id=*/0, on_release, &notified);
+        }
+    }
+}
+
 }  // namespace
 }  // namespace tokenspeed::test
