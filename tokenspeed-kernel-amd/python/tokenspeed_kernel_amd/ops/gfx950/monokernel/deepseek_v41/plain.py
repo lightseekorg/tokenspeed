@@ -263,18 +263,21 @@ def _ffn(
         *layer._args(core_ops, OPS[13]), CORE_DIMS[0], CORE_DIMS[1], CORE_DIMS[2]
     )
     if front.wqb_spread(PLAN):
-        # An attention core CTA's task: its keys' loads first, then its spread
-        # wqb task (front.wqb_spread_runs: one), then att: the keys land before
-        # the query.
+        # An attention core CTA's spread wqb task (front.wqb_spread_runs: one)
+        # with its att task's keys' loads issued before the query's poll
+        # (core.att_keys), then att with those keys: they land before the
+        # query.
         gl.static_assert(
             schedule.stage_tasks(PLAN, "att") <= G, "an att task a CTA up to 8 rows"
         )
         task, active = schedule.stage_task(PLAN, "att")
         if active:
-            keys = core.att_keys(mb, task, cops)
+            # The wq_b weights first: the keys' loads wait on each other (their
+            # lengths, slots, then rows), and the weights land meanwhile.
             fops = front.FrontOps(*layer._args(front_ops, OPS[0]))
             sp_first, sp_count = front.wqb_spread_cta(PLAN)
             sp_wts = front.wqb_spread_weights(PLAN, fops, sp_first, sp_count)
+            keys = core.att_keys(mb, task, cops)
             front.wqb_spread_stage(
                 mb, sp_first, sp_count, fops, sp_wts, "wqb", front.own_rows(PLAN) > 0
             )
