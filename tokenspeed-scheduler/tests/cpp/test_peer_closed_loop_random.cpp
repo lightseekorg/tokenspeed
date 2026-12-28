@@ -262,6 +262,13 @@ struct TargetSlot {
     CacheBlockLocation location{};
 };
 
+bool HostSlotsOverlap(const TargetSlot& a, const TargetSlot& b) {
+    if (a.location.lcm_block_id != b.location.lcm_block_id) {
+        return false;
+    }
+    return a.group_id != b.group_id || a.location.slot_index == b.location.slot_index;
+}
+
 struct ActiveTarget {
     enum class Stage : std::uint8_t { kPendingPin, kPinnedDma, kReadyToFinish, kFrozen };
 
@@ -309,7 +316,7 @@ struct NodeDriver {
         std::int32_t due{0};
         std::uint64_t op_id{0};
         AckKind kind{AckKind::kWriteBack};
-        std::vector<std::pair<std::uint32_t, std::int32_t>> host_dst_slots;
+        std::vector<TargetSlot> host_dst_slots;
     };
 
     struct LiveRequest {
@@ -400,19 +407,23 @@ struct NodeDriver {
         return id;
     }
 
-    void AssertNoInFlightHostWriteAlias(std::uint32_t group_id, std::int32_t host_block_id, std::int32_t round,
+    void AssertNoInFlightHostWriteAlias(const TargetSlot& target_slot, std::int32_t round,
                                         std::uint64_t lease_id) const {
         for (const Ack& ack : acks) {
             if (ack.kind != AckKind::kWriteBack && ack.kind != AckKind::kDiskRead) {
                 continue;
             }
-            for (const auto& [dst_group, dst_block] : ack.host_dst_slots) {
-                if (dst_group == group_id && dst_block == host_block_id) {
+            for (const TargetSlot& dst : ack.host_dst_slots) {
+                if (HostSlotsOverlap(target_slot, dst)) {
                     const char* op_name = ack.kind == AckKind::kWriteBack ? "WriteBackBatch" : "DiskRead";
-                    throw std::logic_error(label + " round " + std::to_string(round) + ": Isolation violated — " +
-                                           op_name + " op " + std::to_string(ack.op_id) +
-                                           " overlaps active/frozen peer target (" + std::to_string(group_id) + ", " +
-                                           std::to_string(host_block_id) + ") of lease " + std::to_string(lease_id));
+                    throw std::logic_error(
+                        label + " round " + std::to_string(round) + ": Isolation violated — " + op_name + " op " +
+                        std::to_string(ack.op_id) + " destination (" + std::to_string(dst.group_id) + ", " +
+                        std::to_string(dst.block_id) + ", parent=" + std::to_string(dst.location.lcm_block_id) +
+                        ", slot=" + std::to_string(dst.location.slot_index) + ") overlaps active/frozen peer target (" +
+                        std::to_string(target_slot.group_id) + ", " + std::to_string(target_slot.block_id) +
+                        ", parent=" + std::to_string(target_slot.location.lcm_block_id) + ", slot=" +
+                        std::to_string(target_slot.location.slot_index) + ") of lease " + std::to_string(lease_id));
                 }
             }
         }
@@ -423,17 +434,34 @@ struct NodeDriver {
         auto rand_delay = [&](int lo, int hi_exclusive) {
             return std::uniform_int_distribution<int>(lo, hi_exclusive - 1)(rng);
         };
-        const auto assert_no_dma_alias = [&](std::uint32_t group_id, std::int32_t host_block_id, const char* op_name) {
+        const BlockPool* host_pool = SchedulerTestAccess::Coordinator(*scheduler).Store().HostPool();
+        const auto resolve_host_slot = [&](std::uint32_t group_id, std::int32_t host_block_id) {
+            if (host_pool == nullptr) {
+                throw std::logic_error(label + " round " + std::to_string(round) +
+                                       ": missing Host pool for Host write destination");
+            }
+            return TargetSlot{
+                .group_id = group_id,
+                .block_id = host_block_id,
+                .location = LocationFromBlockId(*host_pool, group_id, host_block_id),
+            };
+        };
+        const auto assert_no_dma_alias = [&](const TargetSlot& dst, const char* op_name) {
             if (active_dma_targets == nullptr) {
                 return;
             }
             for (const auto& [lease_id, target] : *active_dma_targets) {
                 for (const TargetSlot& slot : target.slots) {
-                    if (slot.group_id == group_id && slot.block_id == host_block_id) {
-                        throw std::logic_error(label + " round " + std::to_string(round) + ": Isolation violated — " +
-                                               op_name + " reused active/frozen peer target (" +
-                                               std::to_string(group_id) + ", " + std::to_string(host_block_id) +
-                                               ") of lease " + std::to_string(lease_id));
+                    if (HostSlotsOverlap(slot, dst)) {
+                        throw std::logic_error(
+                            label + " round " + std::to_string(round) + ": Isolation violated — " + op_name +
+                            " destination (" + std::to_string(dst.group_id) + ", " + std::to_string(dst.block_id) +
+                            ", parent=" + std::to_string(dst.location.lcm_block_id) +
+                            ", slot=" + std::to_string(dst.location.slot_index) +
+                            ") reused active/frozen peer target (" + std::to_string(slot.group_id) + ", " +
+                            std::to_string(slot.block_id) + ", parent=" + std::to_string(slot.location.lcm_block_id) +
+                            ", slot=" + std::to_string(slot.location.slot_index) + ") of lease " +
+                            std::to_string(lease_id));
                     }
                 }
             }
@@ -446,13 +474,12 @@ struct NodeDriver {
             }
             if (const auto* wb = std::get_if<WriteBackBatch>(cache_op)) {
                 for (std::size_t i = 0; i < wb->op_ids.size(); ++i) {
-                    std::vector<std::pair<std::uint32_t, std::int32_t>> dst_slots;
+                    std::vector<TargetSlot> dst_slots;
                     dst_slots.reserve(wb->dst_pages[i].size());
                     for (std::size_t row = 0; row < wb->dst_pages[i].size(); ++row) {
-                        const std::uint32_t gid = wb->group_ids[i][row];
-                        const std::int32_t bid = wb->dst_pages[i][row];
-                        assert_no_dma_alias(gid, bid, "WriteBackBatch");
-                        dst_slots.emplace_back(gid, bid);
+                        const TargetSlot dst = resolve_host_slot(wb->group_ids[i][row], wb->dst_pages[i][row]);
+                        assert_no_dma_alias(dst, "WriteBackBatch");
+                        dst_slots.push_back(dst);
                     }
                     acks.push_back(Ack{
                         .due = round + rand_delay(0, 3),
@@ -487,13 +514,12 @@ struct NodeDriver {
                 }
             } else if (const auto* disk = std::get_if<DiskOperation>(cache_op)) {
                 if (disk->kind == DiskOpKind::kRead) {
-                    std::vector<std::pair<std::uint32_t, std::int32_t>> dst_slots;
+                    std::vector<TargetSlot> dst_slots;
                     dst_slots.reserve(disk->host_blocks.size());
                     for (std::size_t i = 0; i < disk->host_blocks.size(); ++i) {
-                        const std::uint32_t gid = disk->group_ids[i];
-                        const std::int32_t bid = disk->host_blocks[i];
-                        assert_no_dma_alias(gid, bid, "DiskRead");
-                        dst_slots.emplace_back(gid, bid);
+                        const TargetSlot dst = resolve_host_slot(disk->group_ids[i], disk->host_blocks[i]);
+                        assert_no_dma_alias(dst, "DiskRead");
+                        dst_slots.push_back(dst);
                     }
                     ++disk_reads;
                     acks.push_back(Ack{
@@ -816,8 +842,8 @@ struct PeerDualLoop {
                                       /*deferred_decode_state=*/knobs.hybrid && ((seed / 2) % 2 == 0), knobs.kv_shards,
                                       knobs.holder_device_pages, knobs.holder_host_pages, knobs.disk_pages,
                                       /*force_retraction_interval=*/
-                                      knobs.enable_retraction && (seed % 3 == 0) ? 5 : 0,
-                                      /*capacity_retraction=*/knobs.enable_retraction && (seed % 3 == 1))),
+                                      knobs.enable_retraction && ((seed / 4) % 2 == 0) ? 5 : 0,
+                                      /*capacity_retraction=*/knobs.enable_retraction && ((seed / 4) % 2 == 1))),
           reader("R", BuildNodeConfig(
                           "reader", knobs.reader_role, /*incarnation=*/11, knobs.hybrid, knobs.gds, write_back,
                           knobs.reader_disk, knobs.versioned_shards,
@@ -859,7 +885,7 @@ struct PeerDualLoop {
                 expected_frozen_blocks += target.slots.size();
             }
             for (const TargetSlot& slot : target.slots) {
-                reader.AssertNoInFlightHostWriteAlias(slot.group_id, slot.block_id, round, lease_id);
+                reader.AssertNoInFlightHostWriteAlias(slot, round, lease_id);
                 if (!seen_slots.emplace(slot.group_id, slot.block_id).second) {
                     throw std::logic_error("round " + std::to_string(round) +
                                            ": Isolation violated — duplicate active/frozen target slot (" +
@@ -998,9 +1024,13 @@ struct PeerDualLoop {
             if (dest.tier != CacheTier::kHost) {
                 throw std::logic_error("round " + std::to_string(round) + ": Reader peer destination is not kHost");
             }
-            reader.AssertNoInFlightHostWriteAlias(dest.group_id, dest.block_id, round, fetch.lease.id);
-            const CacheBlockLocation loc = LocationFromBlockId(*host_pool, dest.group_id, dest.block_id);
-            slots.push_back(TargetSlot{.group_id = dest.group_id, .block_id = dest.block_id, .location = loc});
+            const TargetSlot slot{
+                .group_id = dest.group_id,
+                .block_id = dest.block_id,
+                .location = LocationFromBlockId(*host_pool, dest.group_id, dest.block_id),
+            };
+            reader.AssertNoInFlightHostWriteAlias(slot, round, fetch.lease.id);
+            slots.push_back(slot);
         }
         const std::uint64_t lookup_unfreeze_gen = offer ? offer->lookup_unfreeze_gen : 0;
         const bool defer_pin = Uniform() < 0.4;
@@ -1540,16 +1570,35 @@ struct PeerDualLoop {
         if (HasFrozenTargets()) {
             throw std::logic_error("Finality violated — frozen targets did not retire");
         }
-        // Clear pending lookups/reserves and drain Holder so the recovery warm prefix is never evicted.
+        // Clear pending lookups/reserves and drain both Holder and Reader before
+        // warming the probe prefix so leftover Host/Disk/batch pressure cannot
+        // starve or evict the recovery probe.
         RelayLookups(/*draining=*/true);
         ProcessAsyncReserves(/*draining=*/true);
         answered_offers.clear();
-        for (int step = 0; step < 60 && (!holder.live.empty() || !holder.stopping.empty() || !holder.pending.empty() ||
-                                         !holder.acks.empty());
+        for (int step = 0;
+             step < kMaxDrainRounds &&
+             (!holder.live.empty() || !holder.stopping.empty() || !holder.pending.empty() || !holder.acks.empty() ||
+              holder.scheduler->StoragePending() || holder.scheduler->HasUnplannedWriteBacks());
              ++step) {
             ++round;
             StepHolder(/*draining=*/true);
         }
+        for (int step = 0;
+             step < kMaxDrainRounds &&
+             (!reader.live.empty() || !reader.stopping.empty() || !reader.pending.empty() || !reader.acks.empty() ||
+              !pending_lookups.empty() || !pending_async_reserves.empty() || !active_targets.empty() ||
+              reader.scheduler->StoragePending() || reader.scheduler->HasUnplannedWriteBacks());
+             ++step) {
+            ++round;
+            RelayLookups(/*draining=*/true);
+            ProcessAsyncReserves(/*draining=*/true);
+            AdvanceActiveTargets(/*draining=*/true);
+            StepReader(/*draining=*/true);
+            VerifyIsolation();
+            VerifyIntegrity();
+        }
+        answered_offers.clear();
         // Warm a fresh disjoint prefix on Holder (no random aborts or flushes).
         const std::vector<std::int32_t> probe_prefix = MakeAlignedTokens(3, kP, 500000 + round * 20);
         const std::string warm_id = holder.SubmitPrompt(probe_prefix, /*max_new=*/1, /*peer_holder=*/"");
@@ -2355,9 +2404,14 @@ TEST(PeerInvariantsTargetedTest, FrozenTargetSurvivesClearCacheAbortAndSpuriousR
                     if (const auto* wb = std::get_if<WriteBackBatch>(cache_op)) {
                         for (std::size_t b = 0; b < wb->op_ids.size(); ++b) {
                             for (std::size_t row = 0; row < wb->dst_pages[b].size(); ++row) {
+                                const TargetSlot dst{
+                                    .group_id = wb->group_ids[b][row],
+                                    .block_id = wb->dst_pages[b][row],
+                                    .location = LocationFromBlockId(*store.HostPool(), wb->group_ids[b][row],
+                                                                    wb->dst_pages[b][row]),
+                                };
                                 for (const TargetSlot& slot : frozen_slots) {
-                                    EXPECT_FALSE(slot.group_id == wb->group_ids[b][row] &&
-                                                 slot.block_id == wb->dst_pages[b][row])
+                                    EXPECT_FALSE(HostSlotsOverlap(slot, dst))
                                         << "WriteBackBatch aliased frozen peer target slot";
                                 }
                             }
