@@ -411,7 +411,9 @@ def ffn_plan(
     if _att_zs(dims):
         # att's zero-sentinel states past every row count's rows.
         plan = replace(
-            plan, fixed=core.fixed(dims.world), fixed_base=MAX_ROWS * plan.row_pairs
+            plan,
+            fixed=core.fixed(dims.world) + front.zs_fixed(),
+            fixed_base=MAX_ROWS * plan.row_pairs,
         )
     return plan
 
@@ -732,15 +734,23 @@ def layer_plan(
         for stage in rest.stages
     )
     if bases and _att_zs(dims) and core.zs_groups(core.tiles(*core_widths)):
-        # att's states, wqb's query and atc's output as zero-sentinel words
-        # (core.att_zs): no flags. atc zeroes the states (their one reader)
-        # and the query (past att's tasks of its row, its readers); wob
-        # zeroes atc's output (past every woa task, its readers).
+        # qkv's partials, att's states, wqb's query and atc's output as
+        # zero-sentinel words (core.att_zs): no flags. qn and kv zero their
+        # partials (each word's one reader); atc zeroes the states (their one
+        # reader) and the query (past att's tasks of its row, its readers);
+        # wob zeroes atc's output (past every woa task, its readers).
         names = {"qp": "qz", "xo8p": "xoz"}
 
         def zs(stage):
             reads = tuple(names.get(r, r) for r in stage.reads)
             writes = tuple(names.get(r, r) for r in stage.writes)
+            if stage.name == "qkv":
+                writes = tuple(r for r in writes if r != "qkvp") + ("qkqz", "qkkz")
+                return replace(stage, reads=reads, writes=writes)
+            if stage.name in ("qn", "kv"):
+                z = "qkqz" if stage.name == "qn" else "qkkz"
+                reads = tuple(z if r == "qkvp" else r for r in reads)
+                return replace(stage, reads=reads, writes=writes, clears=(z,))
             if stage.name == "att":
                 return replace(stage, reads=reads, writes=("atz",))
             if stage.name == "atc":

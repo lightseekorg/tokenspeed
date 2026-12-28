@@ -648,12 +648,29 @@ def _qkv_rows(
         if RSX:
             acc = acc * rsxs[t].to(gl.float32, bitcast=True)[:, None]
         out_rows = ROW0 + t * 16 + cm
-        mb.put(
-            "qkvp",
-            mb.row_offset(out_rows) + s * QKV + cn,
-            acc,
-            mask=out_rows < END,
-        )
+        if _qkv_zs(mb.plan):
+            # Zero-sentinel words (core.att_zs): qn polls and zeroes the q
+            # columns, kv the kv columns.
+            live = out_rows < END
+            mb.store_zs(
+                "qkqz",
+                (out_rows * SPLITS + s) * Q_RANK + cn,
+                acc,
+                mask=live & (cn < Q_RANK),
+            )
+            mb.store_zs(
+                "qkkz",
+                (out_rows * SPLITS + s) * KV_DIM + cn - Q_RANK,
+                acc,
+                mask=live & (cn >= Q_RANK),
+            )
+        else:
+            mb.put(
+                "qkvp",
+                mb.row_offset(out_rows) + s * QKV + cn,
+                acc,
+                mask=out_rows < END,
+            )
 
 
 @gluon.jit
@@ -717,17 +734,30 @@ def _qkv_row(mb, row, col0, N: gl.constexpr, GROUP: gl.constexpr = True):
     pl: gl.constexpr = _poll_layout(GP, gl.num_warps())
     g = gl.arange(0, GP, gl.SliceLayout(1, pl))[:, None]
     j = gl.arange(0, 32, gl.SliceLayout(0, pl))[None, :]
-    at = mb.row_offset(row) + col0 + gl.minimum(g, G - 1) * 32 + j
     SPLITS: gl.constexpr = qkv_splits(qkv_rows(mb.plan))
-    regions: gl.constexpr = ("qkvp",) * SPLITS
-    indices = ()
-    for k in gl.static_range(SPLITS):
-        indices += (at + k * QKV,)
-    NW: gl.constexpr = gl.num_warps()
-    hl = gl.arange(0, 64 * NW, mailbox.lane_layout(NW))
-    got = mb.poll_many_waves(
-        regions, indices, ((hl // 64) * (GP // NW) < G).to(gl.int32)
-    )
+    if _qkv_zs(mb.plan):
+        # Zero-sentinel words (_qkv_rows): the waves past G poll group G - 1
+        # (every wave spins), then this row's words are zeroed (each has
+        # this task as its one reader).
+        REGION: gl.constexpr = "qkqz" if col0 == 0 else "qkkz"
+        at = row * (SPLITS * N) + gl.minimum(g, G - 1) * 32 + j
+        indices = ()
+        for k in gl.static_range(SPLITS):
+            indices += (at + k * N,)
+        got = mb.poll_mixed((REGION,) * SPLITS, indices)
+        for k in gl.static_range(SPLITS):
+            mb.rearm_zs(REGION, indices[k], mask=(g < G) & (j >= 0))
+    else:
+        at = mb.row_offset(row) + col0 + gl.minimum(g, G - 1) * 32 + j
+        regions: gl.constexpr = ("qkvp",) * SPLITS
+        indices = ()
+        for k in gl.static_range(SPLITS):
+            indices += (at + k * QKV,)
+        NW: gl.constexpr = gl.num_warps()
+        hl = gl.arange(0, 64 * NW, mailbox.lane_layout(NW))
+        got = mb.poll_many_waves(
+            regions, indices, ((hl // 64) * (GP // NW) < G).to(gl.int32)
+        )
     x = got[0].to(gl.float32, bitcast=True)
     for k in gl.static_range(1, SPLITS):
         x += got[k].to(gl.float32, bitcast=True)
@@ -1135,6 +1165,24 @@ def wqb_spread_stage(
     else:
         mb.put("qp", mb.row_offset(r) + col // 2, word, mask=keep_rows)
     mb.stamp(STAGE, trace.END)
+
+
+def zs_fixed() -> tuple[tuple[str, int], ...]:
+    """The front's fixed regions of zero-sentinel words (``core.att_zs``):
+    qkv's split partials of 8 rows, the q columns (``qkqz``) and the kv
+    columns (``qkkz``), each [row][split][column]."""
+    splits = 2  # qkv_splits up to 8 rows
+    return (
+        ("qkqz", 8 * splits * int(Q_RANK) // 2),
+        ("qkkz", 8 * splits * int(KV_DIM) // 2),
+    )
+
+
+@gluon.constexpr_function
+def _qkv_zs(plan):
+    """Whether qkv stores its split partials as zero-sentinel words (qn's
+    in ``qkqz``, kv's in ``qkkz``) rather than tagged pairs (``qkvp``)."""
+    return "qkqz" in plan.plan.stage("qkv").writes
 
 
 @gluon.constexpr_function
