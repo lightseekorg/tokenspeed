@@ -856,10 +856,19 @@ class KPoolRuntime:
     ) -> None:
         """Select decode history slots into caller-owned reusable workspaces.
 
+        ``query`` and ``weights`` hold the forward's rows, of which the
+        ``num_decode_tokens`` from ``decode_start`` decode; ``out`` and
+        ``lens_out`` hold those decode rows' selections only.
+
         Long enough decode rounds split every row's pages over the
         attention-TP group (:func:`select_kpool_decode_pools_split`); the
         rest select each row whole on every rank.
         """
+        if out.shape[0] != num_decode_tokens or lens_out.shape != (num_decode_tokens,):
+            raise ValueError(
+                f"decode selections of {num_decode_tokens} rows take "
+                f"{tuple(out.shape)} and {tuple(lens_out.shape)} outputs"
+            )
         history_table = page_table[: seq_lens.numel()]
         index_cache = ctx.token_to_kv_pool.get_kpool_buffers(layer_id)[0]
         rows = slice(decode_start, decode_start + num_decode_tokens)
@@ -886,8 +895,8 @@ class KPoolRuntime:
                 pool_size=self.pool_size,
                 kv_page_size=ctx.token_to_kv_pool.arena.kv_page_size,
                 append_tail=True,
-                out=out[rows],
-                lens_out=lens_out[rows],
+                out=out,
+                lens_out=lens_out,
             )
             return
         kpool_decode_topk(
@@ -904,8 +913,8 @@ class KPoolRuntime:
             softmax_scale=softmax_scale,
             q_len_per_req=q_len_per_req,
             max_seq_len=ctx.attn_backend.max_context_len,
-            out=out[decode_start : decode_start + num_decode_tokens],
-            lens_out=lens_out[decode_start : decode_start + num_decode_tokens],
+            out=out,
+            lens_out=lens_out,
         )
 
     def select_prefill(

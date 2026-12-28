@@ -317,8 +317,24 @@ keep the Device block's owner bucket. Every empty parent returns to the shared
 pool; no capacity is reserved for State or history. Peer Host landing admission
 charges each block's aligned local bytes to its owning ranks. Replicated
 blocks count on every rank. The entire boundary must fit on each rank before
-eviction or transfer. Warm dependencies count during allocation, and new
-destinations stay charged until their transfer and Ready holds release them.
+eviction or transfer. Each peer reservation charges both its destinations
+and the warm Host entries it depends on. Concurrent reservations share the
+charge for the same physical block. Separate destinations for the same key
+still count separately. The reader holds these existing entries through I/O
+and the Ready interval so eviction cannot open a hole in the fetched prefix.
+Cancellation drops warm references immediately. In-flight destinations remain
+charged until they retire.
+
+Device pages remain evictable while the reader fetches a Host suffix.
+Admission probes both tiers again. A missing full page can invalidate a
+later State checkpoint and force the reader to recompute the entire prompt.
+If a live landing has such a gap and enough tokens remain for a peer read,
+the reader releases the landing and asks the holder once more under a fresh
+lease. The usual matcher skips usable Host pages. A second gap, a missed
+lookup, an expired hold, a cleared cache or a displaced partial tail takes
+the ordinary local path. The repair can read several blocks if one missing
+page breaks contiguous Device coverage.
+
 Mirrored ranks must agree on Host packing as well as parent counts. Startup
 compares both before allocating pinned memory and refuses incompatible local
 payload geometry rather than giving the same block ID different meanings.
@@ -3219,6 +3235,11 @@ drafter's seq_lens hooks) and FlashMLA runs one kernel row per query against
 its local length. Known cost: a width-`w` FlashMLA verify under KVP issues
 `bs * w` single-query rows and reads each request's owned pages `w` times
 instead of once. GPU DSA selects causal Top-K before mapping cache slots.
+Its KVP decode scores a tile of rows into FP32 logits as wide as the page
+table, the physical context length: a decode round scores every row in one
+tile, which its graph's memory pool holds, while a mixed round runs eagerly
+and tiles its decode rows by the extend rows' logits budget
+(`--deepseek-v4-indexer-prefill-max-logits-mb`).
 Non-causal DSA block drafts remain unsupported (`AttnConfig` rejects
 `draft_block_decode` under GPU DSA KVP).
 
