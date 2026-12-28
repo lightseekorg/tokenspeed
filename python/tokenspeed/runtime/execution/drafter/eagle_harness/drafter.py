@@ -631,14 +631,21 @@ class EagleHarness(Eagle4):
 
     @override
     def replay_decode_graph(
-        self, graph: torch.cuda.CUDAGraph, *, bs: int, graph_bs: int
+        self,
+        graph: torch.cuda.CUDAGraph,
+        *,
+        bs: int,
+        graph_bs: int,
+        profile_replay: AbstractContextManager[None] | None = None,
     ) -> None:
         """With device-chained rounds, replay the decode graph on the round
         stream and launch its round's depth 1 behind it: the forward's stream
         waits for the decode graph alone, so the verified-state commit, the
         outputs and the next forward's staging run beside the round."""
+        replay_ctx = profile_replay if profile_replay is not None else nullcontext()
         if self._chain is None or bs == 0:
-            graph.replay()
+            with replay_ctx:
+                graph.replay()
             return
         if self._launched_rows is not None:
             raise RuntimeError(
@@ -649,7 +656,8 @@ class EagleHarness(Eagle4):
         stream, round_stream = torch.cuda.current_stream(), self._round_stream
         round_stream.wait_stream(stream)
         with torch.cuda.stream(round_stream):
-            graph.replay()
+            with replay_ctx:
+                graph.replay()
             self._target_done.record()
             # Its graph launches the rest of the round.
             self._depth_graphs[(graph_bs, 1)].replay()

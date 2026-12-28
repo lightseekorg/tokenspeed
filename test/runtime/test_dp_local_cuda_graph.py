@@ -80,6 +80,7 @@ def _runner(
     runner.max_capture_bs = max(capture_bs)
     runner.graphs = {("default", bs) for bs in capture_bs}
     runner.max_tokens_per_req = verify_width
+    runner.utilization_profile = None
     return runner
 
 

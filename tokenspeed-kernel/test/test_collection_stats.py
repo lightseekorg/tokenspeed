@@ -1,0 +1,1357 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""Behavioral unit tests for tokenspeed_kernel.collection_stats."""
+
+from __future__ import annotations
+
+import gzip
+import json
+import threading
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+import tokenspeed_kernel.collection_stats as collection_stats
+from tokenspeed_kernel.collection_stats import (
+    ReportSemantics,
+    build_collection_stats,
+    detect_run_files,
+    diagnose_bottleneck,
+    discover_runs,
+    export_html_report,
+    main,
+    make_http_server,
+    register_report_semantics,
+    render_html_report,
+    unregister_report_semantics,
+)
+
+
+def _write_synthetic_run(
+    run_dir: Path,
+    *,
+    run_id: str = "demo-decode-bs8",
+    include_trace: bool = True,
+) -> Path:
+    util_dir = run_dir / "utilization"
+    util_dir.mkdir(parents=True, exist_ok=True)
+    trace_path = util_dir / "rank-0.cupti.trace.json.gz"
+    util_path = util_dir / "rank-0.cupti-utilization.json"
+
+    scopes = []
+    trace_events = []
+
+    for step_idx, (step_id, l0_dur_ns, moe_dur_ns) in enumerate(
+        [
+            (f"{run_id}:r0:s10", 500_000.0, 200_000.0),
+            (f"{run_id}:r0:s11", 520_000.0, 220_000.0),
+        ]
+    ):
+        iter_id = 10 + step_idx
+        base_ts_us = 1000.0 + step_idx * 2000.0
+        attn_dur_ns = 180_000.0
+        a2a_dur_ns = 60_000.0
+        lm_head_dur_ns = 100_000.0
+        model_dur_ns = l0_dur_ns + lm_head_dur_ns
+
+        model_lbl = "layer=None | DemoCausalLM.forward | rank=0 iter=0 call=0 | ts.profile/demo/0/layer/0/None/0/None"
+        l0_lbl = "layer=0 | model.layers.0 | rank=0 iter=0 call=0 | ts.profile/demo/0/layer/0/0/0/None"
+        attn_lbl = "layer=0 | op=attention.flash_attn | rank=0 iter=0 call=0 | ts.profile/demo/0/op/0/0/0/0"
+        a2a1_lbl = "layer=0 | op=communication.all_to_all | rank=0 iter=0 call=1 | ts.profile/demo/0/op/0/0/0/1"
+        moe_lbl = "layer=0 | op=moe.experts | rank=0 iter=0 call=2 | ts.profile/demo/0/op/0/0/0/2"
+        a2a2_lbl = "layer=0 | op=communication.all_to_all | rank=0 iter=0 call=3 | ts.profile/demo/0/op/0/0/0/3"
+        lm_lbl = "layer=None | op=gemm.linear_proj | rank=0 iter=0 call=4 | ts.profile/demo/0/op/0/None/0/4"
+        draft_model_lbl = "layer=None | DemoDraftModel.forward | rank=0 iter=0 call=1 | ts.profile/demo/0/layer/0/None/1/None"
+        draft_l0_lbl = "layer=0 | draft.layers.0 | rank=0 iter=0 call=1 | ts.profile/demo/0/layer/0/0/1/None"
+        draft_op_lbl = "layer=0 | op=gemm.linear_proj | rank=0 iter=0 call=0 | ts.profile/demo/0/op/0/0/1/0"
+
+        scopes.extend(
+            [
+                {
+                    "kind": "layer",
+                    "trace_label": model_lbl,
+                    "layer_id": None,
+                    "occurrence": 0,
+                    "iter_id": iter_id,
+                    "step_id": step_id,
+                    "gpu_duration_ns": model_dur_ns,
+                    "gpu_active_ns": model_dur_ns - 20_000.0,
+                    "op_count": 5,
+                    "covered_op_count": 5,
+                    "useful_flops": 6.0e10,
+                    "estimated_hbm_bytes": 4.0e8,
+                    "mfu_total": 0.12,
+                    "estimated_mbu": 0.45,
+                    "estimated_comm_utilization": 0.02,
+                },
+                {
+                    "kind": "layer",
+                    "trace_label": l0_lbl,
+                    "layer_id": 0,
+                    "occurrence": 0,
+                    "iter_id": iter_id,
+                    "step_id": step_id,
+                    "gpu_duration_ns": l0_dur_ns,
+                    "gpu_active_ns": l0_dur_ns - 15_000.0,
+                    "op_count": 4,
+                    "covered_op_count": 4,
+                    "useful_flops": 5.0e10,
+                    "estimated_hbm_bytes": 3.5e8,
+                    "mfu_total": 0.11,
+                    "estimated_mbu": 0.44,
+                    "estimated_comm_utilization": 0.02,
+                },
+                {
+                    "kind": "op",
+                    "trace_label": attn_lbl,
+                    "layer_id": 0,
+                    "occurrence": 0,
+                    "iter_id": iter_id,
+                    "step_id": step_id,
+                    "gpu_duration_ns": attn_dur_ns,
+                    "gpu_active_ns": attn_dur_ns,
+                    "op_count": 1,
+                    "covered_op_count": 1,
+                    "useful_flops": 2.0e10,
+                    "estimated_hbm_bytes": 1.0e8,
+                    "mfu_total": 0.25,
+                    "mfu_by_compute_type": {"bf16_tensor": 0.25},
+                    "estimated_mbu": 0.12,
+                    "no_model_float_compute": False,
+                },
+                {
+                    "kind": "op",
+                    "trace_label": a2a1_lbl,
+                    "layer_id": 0,
+                    "occurrence": 0,
+                    "iter_id": iter_id,
+                    "step_id": step_id,
+                    "gpu_duration_ns": a2a_dur_ns,
+                    "gpu_active_ns": a2a_dur_ns,
+                    "op_count": 1,
+                    "covered_op_count": 1,
+                    "useful_flops": 0,
+                    "estimated_hbm_bytes": 0,
+                    "mfu_total": 0.0,
+                    "estimated_mbu": None,
+                    "estimated_comm_utilization": 0.05,
+                    "collective_count": 1,
+                    "no_model_float_compute": True,
+                },
+                {
+                    "kind": "op",
+                    "trace_label": moe_lbl,
+                    "layer_id": 0,
+                    "occurrence": 0,
+                    "iter_id": iter_id,
+                    "step_id": step_id,
+                    "gpu_duration_ns": moe_dur_ns,
+                    "gpu_active_ns": moe_dur_ns,
+                    "op_count": 1,
+                    "covered_op_count": 1,
+                    "useful_flops": 3.0e10,
+                    "estimated_hbm_bytes": 2.5e8,
+                    "mfu_total": 0.08,
+                    "mfu_by_compute_type": {"fp8_e4m3_tensor": 0.08},
+                    "estimated_mbu": 0.72,
+                    "no_model_float_compute": False,
+                },
+                {
+                    "kind": "op",
+                    "trace_label": a2a2_lbl,
+                    "layer_id": 0,
+                    "occurrence": 0,
+                    "iter_id": iter_id,
+                    "step_id": step_id,
+                    "gpu_duration_ns": a2a_dur_ns,
+                    "gpu_active_ns": a2a_dur_ns,
+                    "op_count": 1,
+                    "covered_op_count": 1,
+                    "useful_flops": 0,
+                    "estimated_hbm_bytes": 0,
+                    "mfu_total": 0.0,
+                    "estimated_mbu": None,
+                    "estimated_comm_utilization": 0.04,
+                    "collective_count": 1,
+                    "no_model_float_compute": True,
+                },
+                {
+                    "kind": "op",
+                    "trace_label": lm_lbl,
+                    "layer_id": None,
+                    "occurrence": 0,
+                    "iter_id": iter_id,
+                    "step_id": step_id,
+                    "gpu_duration_ns": lm_head_dur_ns,
+                    "gpu_active_ns": lm_head_dur_ns,
+                    "op_count": 1,
+                    "covered_op_count": 1,
+                    "useful_flops": 1.0e10,
+                    "estimated_hbm_bytes": 5.0e7,
+                    "mfu_total": 0.15,
+                    "mfu_by_compute_type": {"bf16_tensor": 0.15},
+                    "estimated_mbu": 0.80,
+                    "no_model_float_compute": False,
+                },
+                {
+                    "kind": "layer",
+                    "trace_label": draft_model_lbl,
+                    "layer_id": None,
+                    "occurrence": 1,
+                    "iter_id": iter_id,
+                    "step_id": step_id,
+                    "gpu_duration_ns": 80_000.0,
+                    "gpu_active_ns": 78_000.0,
+                    "op_count": 1,
+                    "covered_op_count": 1,
+                },
+                {
+                    "kind": "layer",
+                    "trace_label": draft_l0_lbl,
+                    "layer_id": 0,
+                    "occurrence": 1,
+                    "iter_id": iter_id,
+                    "step_id": step_id,
+                    "gpu_duration_ns": 75_000.0,
+                    "gpu_active_ns": 73_000.0,
+                    "op_count": 1,
+                    "covered_op_count": 1,
+                },
+                {
+                    "kind": "op",
+                    "trace_label": draft_op_lbl,
+                    "layer_id": 0,
+                    "occurrence": 1,
+                    "iter_id": iter_id,
+                    "step_id": step_id,
+                    "gpu_duration_ns": 70_000.0,
+                    "gpu_active_ns": 70_000.0,
+                    "op_count": 1,
+                    "covered_op_count": 1,
+                    "useful_flops": 4.0e9,
+                    "estimated_hbm_bytes": 6.0e7,
+                    "mfu_total": 0.06,
+                    "mfu_by_compute_type": {"bf16_tensor": 0.06},
+                    "estimated_mbu": 0.65,
+                    "no_model_float_compute": False,
+                },
+            ]
+        )
+
+        if include_trace:
+            trace_events.extend(
+                [
+                    {
+                        "ph": "X",
+                        "cat": "tokenspeed",
+                        "tid": "Model",
+                        "ts": base_ts_us,
+                        "dur": model_dur_ns / 1e3,
+                        "name": "Model",
+                        "args": {"scope": model_lbl, "step_id": step_id},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "tokenspeed",
+                        "tid": "Layer",
+                        "ts": base_ts_us,
+                        "dur": l0_dur_ns / 1e3,
+                        "name": "L0",
+                        "args": {
+                            "scope": l0_lbl,
+                            "step_id": step_id,
+                            "bottleneck_resource": "hbm",
+                            "roofline_efficiency": 0.52,
+                            "io_amplification": 1.15,
+                        },
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "tokenspeed",
+                        "tid": "Op",
+                        "ts": base_ts_us + 2.0,
+                        "dur": attn_dur_ns / 1e3,
+                        "name": "attention.flash_attn",
+                        "args": {"scope": attn_lbl, "step_id": step_id},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "kernel",
+                        "tid": "stream 7",
+                        "ts": base_ts_us + 4.0,
+                        "dur": 170.0,
+                        "name": "flash_attn_fwd_kernel",
+                        "args": {
+                            "stream": 7,
+                            "grid": [64, 1, 1],
+                            "block": [128, 1, 1],
+                            "registers per thread": 96,
+                            "shared memory": 32768,
+                        },
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "tokenspeed",
+                        "tid": "Op",
+                        "ts": base_ts_us + 185.0,
+                        "dur": a2a_dur_ns / 1e3,
+                        "name": "a2a1",
+                        "args": {"scope": a2a1_lbl, "step_id": step_id},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "tokenspeed",
+                        "tid": "Op",
+                        "ts": base_ts_us + 250.0,
+                        "dur": moe_dur_ns / 1e3,
+                        "name": "moe.experts",
+                        "args": {"scope": moe_lbl, "step_id": step_id},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "kernel",
+                        "tid": "stream 7",
+                        "ts": base_ts_us + 255.0,
+                        "dur": (moe_dur_ns / 1e3) - 10.0,
+                        "name": "grouped_moe_gemm_kernel",
+                        "args": {
+                            "stream": 7,
+                            "grid": [128, 1, 1],
+                            "block": [256, 1, 1],
+                            "registers per thread": 128,
+                            "shared memory": 65536,
+                        },
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "tokenspeed",
+                        "tid": "Op",
+                        "ts": base_ts_us + 475.0,
+                        "dur": a2a_dur_ns / 1e3,
+                        "name": "a2a2",
+                        "args": {"scope": a2a2_lbl, "step_id": step_id},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "tokenspeed",
+                        "tid": "Op",
+                        "ts": base_ts_us + l0_dur_ns / 1e3 + 2.0,
+                        "dur": lm_head_dur_ns / 1e3,
+                        "name": "gemm.linear_proj",
+                        "args": {"scope": lm_lbl, "step_id": step_id},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "tokenspeed",
+                        "tid": "Model",
+                        "ts": base_ts_us + model_dur_ns / 1e3 + 20.0,
+                        "dur": 80.0,
+                        "name": "DraftModel",
+                        "args": {"scope": draft_model_lbl, "step_id": step_id},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "tokenspeed",
+                        "tid": "Layer",
+                        "ts": base_ts_us + model_dur_ns / 1e3 + 22.0,
+                        "dur": 75.0,
+                        "name": "DraftL0",
+                        "args": {"scope": draft_l0_lbl, "step_id": step_id},
+                    },
+                    {
+                        "ph": "X",
+                        "cat": "tokenspeed",
+                        "tid": "Op",
+                        "ts": base_ts_us + model_dur_ns / 1e3 + 24.0,
+                        "dur": 70.0,
+                        "name": "draft_gemm",
+                        "args": {"scope": draft_op_lbl, "step_id": step_id},
+                    },
+                ]
+            )
+
+    util_payload = {
+        "schema": "tokenspeed.cupti_utilization/v1",
+        "run_id": run_id,
+        "rank": 0,
+        "hardware": {
+            "name": "NVIDIA H200 SXM 141GB",
+            "hbm_bytes_per_second": 4_800_000_000_000,
+            "compute_flops_per_second": {
+                "bf16_tensor": 989_500_000_000_000,
+                "fp8_e4m3_tensor": 1_979_000_000_000_000,
+                "tf32_tensor": 494_500_000_000_000,
+                "fp32_simt": 67_000_000_000_000,
+            },
+        },
+        "replays": 2,
+        "dropped_records": 0,
+        "parse_errors": 0,
+        "observer_overhead_ns": 10_000,
+        "uncovered_gpu_duration_ns": 5_000,
+        "uncovered_kernels": [{"name": "misc_helper_kernel", "gpu_duration_ns": 5_000}],
+        "scopes": scopes,
+    }
+    util_path.write_text(json.dumps(util_payload), encoding="utf-8")
+    if include_trace:
+        with gzip.open(trace_path, "wt", encoding="utf-8") as fp:
+            json.dump({"traceEvents": trace_events}, fp)
+    return run_dir
+
+
+def test_build_collection_stats_averages_steps_and_links_kernels(
+    tmp_path: Path,
+) -> None:
+    run_dir = _write_synthetic_run(tmp_path / "run_a")
+    rep = build_collection_stats(run_dir)
+
+    assert rep["schema"] == "tokenspeed.collection_stats/v1"
+    assert rep["phase"] == "Decode / Verify"
+    assert rep["has_trace"] is True
+    assert len(rep["steps"]) == 2
+
+    all_view = rep["views"]["all"]
+    assert all_view["step_count"] == 2
+    # Main E2E average: (600 us + 620 us) / 2 = 610 us = 0.61 ms
+    assert all_view["summary"]["main_e2e_ms"] == pytest.approx(0.61, abs=1e-3)
+    assert all_view["summary"]["draft_e2e_ms"] == pytest.approx(0.08, abs=1e-3)
+
+    # Functional module breakdown separates MoE, Attention, Comm, LM Head and excludes Draft
+    mod_map = {c["module"]: c for c in all_view["module_composition"]}
+    assert set(["MoE", "Attention", "Comm", "LM Head / Emb"]).issubset(mod_map.keys())
+    assert "Draft" not in mod_map
+    assert mod_map["MoE"]["dur_ms"] == pytest.approx(0.21, abs=1e-3)
+
+    # Layer 0 ops are sorted by duration, preserve Dispatch vs Combine, and link CUDA kernels
+    l0 = next(layer for layer in all_view["layers"] if layer["key"] == "model.layers.0")
+    assert l0["dur_us"] == pytest.approx(510.0, abs=0.1)
+    assert l0["bottleneck_resource"] == "hbm"
+    assert l0["timeline"] is not None
+    assert len(l0["timeline"]["kernels"]) == 2
+
+    op_names = [o["friendly_name"] for o in l0["ops_grouped"]]
+    assert op_names[0] == "experts"
+    assert "all to all (Dispatch)" in op_names
+    assert "all to all (Combine)" in op_names
+
+    moe_op = l0["ops_grouped"][0]
+    assert moe_op["dur_us"] == pytest.approx(210.0, abs=0.1)
+    assert moe_op["layer_ratio_pct"] == pytest.approx(210.0 / 510.0 * 100.0, abs=0.2)
+    assert moe_op["e2e_ratio_pct"] == pytest.approx(210.0 / 610.0 * 100.0, abs=0.2)
+    assert moe_op["kernels"][0]["short_name"] == "grouped_moe_gemm_kernel"
+    assert moe_op["kernels"][0]["grid"] == [128, 1, 1]
+
+
+def test_export_standalone_html_has_no_cdn_and_escapes_script_tags(
+    tmp_path: Path,
+) -> None:
+    run_dir = _write_synthetic_run(
+        tmp_path / "run_escape", run_id="decode-</script><img-test>"
+    )
+    out_html = export_html_report(run_dir, tmp_path / "out.html")
+    html = out_html.read_text(encoding="utf-8")
+
+    assert "<!DOCTYPE html>" in html
+    assert "window.TSRoofline" in html
+    assert "window.TSTimeline" in html
+    assert 'href="http' not in html
+    assert 'src="http' not in html
+    # Raw </script> inside JSON must be escaped as <\/script>
+    assert "decode-<\\/script>" in html
+
+
+def test_pluggable_report_semantics_hook_refines_layer_and_ops(tmp_path: Path) -> None:
+    run_dir = _write_synthetic_run(tmp_path / "run_plugin")
+
+    def custom_layer(ops, module_name, is_draft):
+        if is_draft:
+            return ("Draft", "Custom Draft", "#0891B2")
+        return ("HybridBlock", "Custom Hybrid Layer", "#7C3AED")
+
+    def custom_ops(ops, layer_type, is_draft):
+        if is_draft:
+            return
+        for o in ops:
+            if o["op_name"] == "moe.experts":
+                o["friendly_name"] = "Custom Routed MoE"
+                o["semantic_key"] = "Custom Routed MoE::moe.experts"
+
+    plugin = ReportSemantics(
+        name="unit_test_custom",
+        classify_layer=custom_layer,
+        label_layer_ops=custom_ops,
+    )
+    register_report_semantics(plugin)
+    try:
+        rep = build_collection_stats(run_dir, semantics="unit_test_custom")
+        v = rep["views"]["all"]
+        l0 = next(layer for layer in v["layers"] if layer["key"] == "model.layers.0")
+        assert l0["layer_type"] == "HybridBlock"
+        assert l0["ops_grouped"][0]["friendly_name"] == "Custom Routed MoE"
+        assert any(lt["label"] == "Custom Hybrid Layer" for lt in v["layer_types"])
+    finally:
+        unregister_report_semantics("unit_test_custom")
+
+    with pytest.raises(KeyError):
+        build_collection_stats(run_dir, semantics="nonexistent_plugin")
+
+
+def test_missing_or_invalid_input_fails_explicitly(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError):
+        build_collection_stats(tmp_path / "empty_dir")
+
+    bad_dir = tmp_path / "bad_run" / "utilization"
+    bad_dir.mkdir(parents=True)
+    (bad_dir / "rank-0.cupti-utilization.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="missing 'scopes'"):
+        build_collection_stats(tmp_path / "bad_run")
+
+
+def test_cli_and_http_server_endpoints(tmp_path: Path) -> None:
+    _write_synthetic_run(tmp_path / "run_one", run_id="prefill-run-one")
+    _write_synthetic_run(
+        tmp_path / "run_two", run_id="decode-run-two", include_trace=False
+    )
+
+    runs = discover_runs(tmp_path)
+    assert len(runs) == 2
+
+    out_html = tmp_path / "cli_report.html"
+    out_json = tmp_path / "cli_report.json"
+    main([str(tmp_path / "run_one"), "-o", str(out_html), "--json", str(out_json)])
+    assert out_html.is_file()
+    assert json.loads(out_json.read_text(encoding="utf-8"))["phase"] == "Prefill"
+
+    server = make_http_server(tmp_path, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
+            assert resp.status == 200
+            assert b"__INITIAL_REPORT__" in resp.read()
+        with urllib.request.urlopen(f"{base}/api/runs", timeout=5) as resp:
+            assert resp.status == 200
+            assert len(json.loads(resp.read())) == 2
+        with urllib.request.urlopen(
+            f"{base}/api/report?run=run_two", timeout=5
+        ) as resp:
+            assert resp.status == 200
+            data = json.loads(resp.read())
+            assert data["has_trace"] is False
+        with urllib.request.urlopen(
+            f"{base}/api/export?run=run_one", timeout=5
+        ) as resp:
+            assert resp.status == 200
+            assert b"window.TSRoofline" in resp.read()
+        with urllib.request.urlopen(f"{base}/static/style.css", timeout=5) as resp:
+            assert resp.status == 200
+            assert b"--bg-page" in resp.read()
+        with pytest.raises(urllib.error.HTTPError) as exc_nf:
+            urllib.request.urlopen(f"{base}/api/report?run=missing", timeout=5)
+        assert exc_nf.value.code == 404
+        with pytest.raises(urllib.error.HTTPError) as exc_forb:
+            urllib.request.urlopen(f"{base}/static/..%2Fcollection_stats.py", timeout=5)
+        assert exc_forb.value.code in (403, 404)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_render_html_report_escapes_title_xss(tmp_path: Path) -> None:
+    run_dir = _write_synthetic_run(tmp_path / "run_xss")
+    rep = build_collection_stats(run_dir)
+    rep["run_dir_name"] = "</title><script>alert(1)</script>"
+    doc = render_html_report(rep, available_runs=[], inline_assets=True)
+    assert "</title><script>alert(1)</script>" not in doc
+    assert "&lt;/title&gt;&lt;script&gt;alert(1)&lt;/script&gt;" in doc
+
+
+def test_missing_hardware_peaks_stay_none_without_h200_fallback(tmp_path: Path) -> None:
+    util_dir = tmp_path / "hw_partial" / "utilization"
+    util_dir.mkdir(parents=True)
+    step_id = "run:r0:s0"
+    model_lbl = (
+        "layer=None | DemoCausalLM.forward | rank=0 iter=0 call=0 | ts.profile/m"
+    )
+    l0_lbl = "layer=0 | model.layers.0 | rank=0 iter=0 call=0 | ts.profile/l0"
+    op_lbl = "layer=0 | op=gemm.linear_proj | rank=0 iter=0 call=0 | ts.profile/op0"
+    payload = {
+        "schema": "tokenspeed.cupti_utilization/v1",
+        "run_id": "partial-hw-decode",
+        "rank": 0,
+        "hardware": {
+            "name": "Custom Accelerator",
+            "hbm_bytes_per_second": None,
+            "compute_flops_per_second": {"bf16_tensor": 250_000_000_000_000},
+        },
+        "scopes": [
+            {
+                "kind": "layer",
+                "trace_label": model_lbl,
+                "layer_id": None,
+                "occurrence": 0,
+                "iter_id": 0,
+                "step_id": step_id,
+                "gpu_duration_ns": 100_000.0,
+                "op_count": 1,
+                "covered_op_count": 1,
+                "useful_flops": 1.0e10,
+                "estimated_hbm_bytes": 1.0e8,
+            },
+            {
+                "kind": "layer",
+                "trace_label": l0_lbl,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 0,
+                "step_id": step_id,
+                "gpu_duration_ns": 100_000.0,
+                "op_count": 1,
+                "covered_op_count": 1,
+                "useful_flops": 1.0e10,
+                "estimated_hbm_bytes": 1.0e8,
+            },
+            {
+                "kind": "op",
+                "trace_label": op_lbl,
+                "layer_id": 0,
+                "occurrence": 0,
+                "iter_id": 0,
+                "step_id": step_id,
+                "gpu_duration_ns": 100_000.0,
+                "op_count": 1,
+                "covered_op_count": 1,
+                "useful_flops": 1.0e10,
+                "estimated_hbm_bytes": 1.0e8,
+                "mfu_total": None,
+                "mfu_by_compute_type": {},
+                "estimated_mbu": None,
+                "no_model_float_compute": False,
+            },
+        ],
+    }
+    (util_dir / "rank-0.cupti-utilization.json").write_text(
+        json.dumps(payload), encoding="utf-8"
+    )
+    rep = build_collection_stats(tmp_path / "hw_partial")
+    hw = rep["hardware"]
+    assert hw["hbm_tbs"] is None
+    assert hw["bf16_tflops"] == pytest.approx(250.0)
+    assert hw["fp8_tflops"] is None
+    assert hw["tf32_tflops"] is None
+    assert hw["fp32_tflops"] is None
+    assert hw["ridge_bf16"] is None
+    assert hw["ridge_fp8"] is None
+
+    op = rep["views"]["all"]["layers"][0]["ops_grouped"][0]
+    assert op["peak_tflops"] is None
+    assert op["bottleneck"]["code"] == "unknown"
+
+    # Direct check of diagnose_bottleneck with missing ridge / mbu
+    assert (
+        diagnose_bottleneck(0.2, None, None, 100.0, None, False, False, 1.0)["code"]
+        == "unknown"
+    )
+    assert (
+        diagnose_bottleneck(None, None, None, None, None, False, True, 1.0)["code"]
+        == "unknown"
+    )
+
+
+def test_detect_run_files_enforces_strict_trace_pairing(tmp_path: Path) -> None:
+    util_dir = tmp_path / "multi_rank" / "utilization"
+    util_dir.mkdir(parents=True)
+    util_r0 = util_dir / "rank-0.cupti-utilization.json"
+    util_r0_w2 = util_dir / "rank-0.w2.cupti-utilization.json"
+    trace_r1 = util_dir / "rank-1.cupti.trace.json.gz"
+    trace_r0_w2 = util_dir / "rank-0.w2.cupti.trace.json.gz"
+
+    minimal = json.dumps({"schema": "v1", "scopes": []})
+    util_r0.write_text(minimal, encoding="utf-8")
+    util_r0_w2.write_text(minimal, encoding="utf-8")
+    with gzip.open(trace_r1, "wt", encoding="utf-8") as fp:
+        json.dump({"traceEvents": []}, fp)
+    with gzip.open(trace_r0_w2, "wt", encoding="utf-8") as fp:
+        json.dump({"traceEvents": []}, fp)
+
+    # rank-0 summary must NOT pick up rank-1 or rank-0.w2 trace
+    files_r0 = detect_run_files(util_r0)
+    assert files_r0["util"] == util_r0
+    assert files_r0["trace"] is None
+
+    # rank-0.w2 summary must pair strictly with rank-0.w2 trace
+    files_w2 = detect_run_files(util_r0_w2)
+    assert files_w2["util"] == util_r0_w2
+    assert files_w2["trace"] == trace_r0_w2
+
+
+def test_nondraft_named_draft_model_and_multistep_draft_aggregation(
+    tmp_path: Path,
+) -> None:
+    util_dir = tmp_path / "multistep_draft" / "utilization"
+    util_dir.mkdir(parents=True)
+    step_id = "eagle:r0:s1"
+    scopes = [
+        {
+            "kind": "layer",
+            "trace_label": "layer=None | TargetCausalLM.forward | rank=0 iter=1 call=0 | ts.profile/main",
+            "model_name": "TargetCausalLM",
+            "layer_id": None,
+            "occurrence": 0,
+            "iter_id": 1,
+            "step_id": step_id,
+            "gpu_duration_ns": 500_000.0,
+            "op_count": 1,
+            "covered_op_count": 1,
+            "useful_flops": 2.0e10,
+            "estimated_hbm_bytes": 1.0e8,
+        },
+        {
+            "kind": "layer",
+            "trace_label": "layer=0 | model.layers.0 | rank=0 iter=1 call=0 | ts.profile/m0",
+            "model_name": "TargetCausalLM",
+            "layer_id": 0,
+            "occurrence": 0,
+            "iter_id": 1,
+            "step_id": step_id,
+            "gpu_duration_ns": 400_000.0,
+            "op_count": 1,
+            "covered_op_count": 1,
+            "useful_flops": 2.0e10,
+            "estimated_hbm_bytes": 1.0e8,
+        },
+        {
+            "kind": "op",
+            "trace_label": "layer=0 | op=attention.flash_attn | rank=0 iter=1 call=0 | ts.profile/m0_op",
+            "layer_id": 0,
+            "occurrence": 0,
+            "iter_id": 1,
+            "step_id": step_id,
+            "gpu_duration_ns": 380_000.0,
+            "op_count": 1,
+            "covered_op_count": 1,
+            "useful_flops": 2.0e10,
+            "estimated_hbm_bytes": 1.0e8,
+            "mfu_total": 0.2,
+            "mfu_by_compute_type": {"bf16_tensor": 0.2},
+            "estimated_mbu": 0.3,
+        },
+    ]
+    trace_events = [
+        {
+            "ph": "X",
+            "cat": "tokenspeed",
+            "tid": "Model",
+            "ts": 100.0,
+            "dur": 500.0,
+            "name": "Model",
+            "args": {
+                "scope": scopes[0]["trace_label"],
+                "step_id": step_id,
+                "model_name": "TargetCausalLM",
+            },
+        },
+        {
+            "ph": "X",
+            "cat": "tokenspeed",
+            "tid": "Layer",
+            "ts": 105.0,
+            "dur": 400.0,
+            "name": "L0",
+            "args": {
+                "scope": scopes[1]["trace_label"],
+                "step_id": step_id,
+                "model_name": "TargetCausalLM",
+            },
+        },
+        {
+            "ph": "X",
+            "cat": "tokenspeed",
+            "tid": "Op",
+            "ts": 110.0,
+            "dur": 380.0,
+            "name": "attention.flash_attn",
+            "args": {"scope": scopes[2]["trace_label"], "step_id": step_id},
+        },
+    ]
+
+    # Add 4 Eagle3 draft passes per step without "draft" in root class name
+    for p in range(1, 5):
+        t_base = 700.0 + (p - 1) * 120.0
+        dm_lbl = f"layer=None | Eagle3DeepseekV2ForCausalLM.forward | rank=0 iter=1 call={p} | ts.profile/dm/{p}"
+        dl_lbl = (
+            f"layer=0 | draft.layers.0 | rank=0 iter=1 call={p} | ts.profile/dl/{p}"
+        )
+        do_lbl = f"layer=0 | op=gemm.linear_proj | rank=0 iter=1 call={p} | ts.profile/do/{p}"
+        dnl_lbl = f"layer=None | op=gemm.linear_proj | rank=0 iter=1 call={10 + p} | ts.profile/dnl/{p}"
+        scopes.extend(
+            [
+                {
+                    "kind": "layer",
+                    "trace_label": dm_lbl,
+                    "model_name": "Eagle3DeepseekV2ForCausalLM",
+                    "layer_id": None,
+                    "occurrence": p,
+                    "iter_id": 1,
+                    "step_id": step_id,
+                    "gpu_duration_ns": 80_000.0,
+                    "op_count": 2,
+                    "covered_op_count": 2,
+                },
+                {
+                    "kind": "layer",
+                    "trace_label": dl_lbl,
+                    "model_name": "Eagle3DeepseekV2ForCausalLM",
+                    "layer_id": 0,
+                    "occurrence": p,
+                    "iter_id": 1,
+                    "step_id": step_id,
+                    "gpu_duration_ns": 60_000.0,
+                    "op_count": 1,
+                    "covered_op_count": 1,
+                },
+                {
+                    "kind": "op",
+                    "trace_label": do_lbl,
+                    "layer_id": 0,
+                    "occurrence": p,
+                    "iter_id": 1,
+                    "step_id": step_id,
+                    "gpu_duration_ns": 55_000.0,
+                    "op_count": 1,
+                    "covered_op_count": 1,
+                    "useful_flops": 2.0e9,
+                    "estimated_hbm_bytes": 2.0e7,
+                },
+                {
+                    "kind": "op",
+                    "trace_label": dnl_lbl,
+                    "layer_id": None,
+                    "occurrence": p,
+                    "iter_id": 1,
+                    "step_id": step_id,
+                    "gpu_duration_ns": 15_000.0,
+                    "op_count": 1,
+                    "covered_op_count": 1,
+                    "useful_flops": 1.0e9,
+                    "estimated_hbm_bytes": 1.0e7,
+                },
+            ]
+        )
+        trace_events.extend(
+            [
+                {
+                    "ph": "X",
+                    "cat": "tokenspeed",
+                    "tid": "Model",
+                    "ts": t_base,
+                    "dur": 80.0,
+                    "name": "Eagle3",
+                    "args": {
+                        "scope": dm_lbl,
+                        "step_id": step_id,
+                        "model_name": "Eagle3DeepseekV2ForCausalLM",
+                    },
+                },
+                {
+                    "ph": "X",
+                    "cat": "tokenspeed",
+                    "tid": "Layer",
+                    "ts": t_base + 2.0,
+                    "dur": 60.0,
+                    "name": "Draft.L0",
+                    "args": {
+                        "scope": dl_lbl,
+                        "step_id": step_id,
+                        "model_name": "Eagle3DeepseekV2ForCausalLM",
+                    },
+                },
+                {
+                    "ph": "X",
+                    "cat": "tokenspeed",
+                    "tid": "Op",
+                    "ts": t_base + 4.0,
+                    "dur": 55.0,
+                    "name": "draft_op",
+                    "args": {"scope": do_lbl, "step_id": step_id},
+                },
+                {
+                    "ph": "X",
+                    "cat": "tokenspeed",
+                    "tid": "Op",
+                    "ts": t_base + 63.0,
+                    "dur": 15.0,
+                    "name": "draft_head",
+                    "args": {"scope": dnl_lbl, "step_id": step_id},
+                },
+            ]
+        )
+
+    (util_dir / "rank-0.cupti-utilization.json").write_text(
+        json.dumps(
+            {
+                "schema": "tokenspeed.cupti_utilization/v1",
+                "run_id": "eagle3-decode",
+                "rank": 0,
+                "hardware": {
+                    "name": "Test GPU",
+                    "hbm_bytes_per_second": 4.0e12,
+                    "compute_flops_per_second": {"bf16_tensor": 800.0e12},
+                },
+                "scopes": scopes,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with gzip.open(
+        util_dir / "rank-0.cupti.trace.json.gz", "wt", encoding="utf-8"
+    ) as fp:
+        json.dump({"traceEvents": trace_events}, fp)
+
+    rep = build_collection_stats(tmp_path / "multistep_draft")
+    v = rep["views"]["all"]
+    # All 4 draft model passes summed: 4 * 80 us = 0.32 ms
+    assert v["summary"]["draft_e2e_ms"] == pytest.approx(0.32, abs=1e-3)
+    assert v["summary"]["draft_model_name"] == "Eagle3DeepseekV2ForCausalLM.forward"
+
+    # All 4 draft.layers.0 calls preserved without collapsing
+    draft_layers = [layer for layer in v["layers"] if layer["is_draft"]]
+    assert len(draft_layers) == 4
+    assert sum(layer["dur_us"] for layer in draft_layers) == pytest.approx(240.0)
+    assert all(layer["timeline"] is not None for layer in draft_layers)
+
+    draft_lt = next(lt for lt in v["layer_types"] if lt["layer_type"] == "Draft")
+    assert draft_lt["count"] == 4
+    assert draft_lt["total_dur_ms"] == pytest.approx(0.24, abs=1e-3)
+
+    # Draft non-layer ops from all 4 passes must NOT leak into main Linear / GEMM
+    main_gemms = [
+        o for o in v["global_ops"] if o["module"] in ("Linear / GEMM", "LM Head / Emb")
+    ]
+    assert main_gemms == []
+    draft_global = [o for o in v["global_ops"] if o["module"] == "Draft"]
+    assert sum(o["calls_per_step"] for o in draft_global) == pytest.approx(8.0)
+
+
+def test_null_cost_preservation_does_not_dilute_throughput(tmp_path: Path) -> None:
+    util_dir = tmp_path / "null_costs" / "utilization"
+    util_dir.mkdir(parents=True)
+    model_lbl = "layer=None | Model.forward | rank=0 iter=0 call=0 | ts.profile/m"
+    l0_lbl = "layer=0 | model.layers.0 | rank=0 iter=0 call=0 | ts.profile/l0"
+    op_lbl = "layer=0 | op=gemm.linear_proj | rank=0 iter=0 call=0 | ts.profile/op"
+    scopes = [
+        # Step 0: covered with 2e10 FLOPs & 1e8 HBM bytes over 100 us => 200 TF/s, 1.0 TB/s
+        {
+            "kind": "layer",
+            "trace_label": model_lbl,
+            "layer_id": None,
+            "occurrence": 0,
+            "iter_id": 0,
+            "step_id": "s0",
+            "gpu_duration_ns": 100_000.0,
+            "op_count": 1,
+            "covered_op_count": 1,
+            "useful_flops": 2.0e10,
+            "estimated_hbm_bytes": 1.0e8,
+        },
+        {
+            "kind": "layer",
+            "trace_label": l0_lbl,
+            "layer_id": 0,
+            "occurrence": 0,
+            "iter_id": 0,
+            "step_id": "s0",
+            "gpu_duration_ns": 100_000.0,
+            "op_count": 1,
+            "covered_op_count": 1,
+            "useful_flops": 2.0e10,
+            "estimated_hbm_bytes": 1.0e8,
+        },
+        {
+            "kind": "op",
+            "trace_label": op_lbl,
+            "layer_id": 0,
+            "occurrence": 0,
+            "iter_id": 0,
+            "step_id": "s0",
+            "gpu_duration_ns": 100_000.0,
+            "op_count": 1,
+            "covered_op_count": 1,
+            "useful_flops": 2.0e10,
+            "estimated_hbm_bytes": 1.0e8,
+            "mfu_total": 0.25,
+            "mfu_by_compute_type": {"bf16_tensor": 0.25},
+            "estimated_mbu": 0.25,
+        },
+        # Step 1: padded replay with null costs over 100 us
+        {
+            "kind": "layer",
+            "trace_label": model_lbl,
+            "layer_id": None,
+            "occurrence": 0,
+            "iter_id": 1,
+            "step_id": "s1",
+            "gpu_duration_ns": 100_000.0,
+            "op_count": 1,
+            "covered_op_count": 0,
+            "useful_flops": None,
+            "estimated_hbm_bytes": None,
+            "mfu_missing_reason": "padded graph replay",
+        },
+        {
+            "kind": "layer",
+            "trace_label": l0_lbl,
+            "layer_id": 0,
+            "occurrence": 0,
+            "iter_id": 1,
+            "step_id": "s1",
+            "gpu_duration_ns": 100_000.0,
+            "op_count": 1,
+            "covered_op_count": 0,
+            "useful_flops": None,
+            "estimated_hbm_bytes": None,
+            "mfu_missing_reason": "padded graph replay",
+        },
+        {
+            "kind": "op",
+            "trace_label": op_lbl,
+            "layer_id": 0,
+            "occurrence": 0,
+            "iter_id": 1,
+            "step_id": "s1",
+            "gpu_duration_ns": 100_000.0,
+            "op_count": 1,
+            "covered_op_count": 0,
+            "useful_flops": None,
+            "estimated_hbm_bytes": None,
+            "mfu_missing_reason": "padded graph replay",
+        },
+    ]
+    (util_dir / "rank-0.cupti-utilization.json").write_text(
+        json.dumps(
+            {
+                "schema": "tokenspeed.cupti_utilization/v1",
+                "run_id": "null-cost-test",
+                "rank": 0,
+                "hardware": {
+                    "name": "Test GPU",
+                    "hbm_bytes_per_second": 4.0e12,
+                    "compute_flops_per_second": {"bf16_tensor": 800.0e12},
+                },
+                "scopes": scopes,
+            }
+        ),
+        encoding="utf-8",
+    )
+    rep = build_collection_stats(tmp_path / "null_costs")
+
+    # Step 1 alone must preserve None rather than 0.0
+    s1_sum = rep["views"]["s1"]["summary"]
+    assert s1_sum["useful_tflops"] is None
+    assert s1_sum["hbm_bw_tbs"] is None
+    assert s1_sum["has_unavailable_cost"] is True
+    assert s1_sum["cost_coverage_partial"] is False
+    assert "padded graph replay" in s1_sum["unavailable_reasons"]
+
+    # Combined view must NOT dilute step 0 throughput by step 1 duration
+    all_sum = rep["views"]["all"]["summary"]
+    assert all_sum["useful_tflops"] == pytest.approx(200.0, abs=0.1)
+    assert all_sum["hbm_bw_tbs"] == pytest.approx(1.0, abs=1e-3)
+    assert all_sum["has_unavailable_cost"] is True
+    assert all_sum["cost_coverage_partial"] is True
+    assert "padded graph replay" in all_sum["unavailable_reasons"]
+
+    # Coverage % must be computed before rounding (1 covered / 2 total = 50.0%, not 0%)
+    assert all_sum["total_ops"] == 2
+    assert all_sum["total_covered_ops"] == 1
+    assert all_sum["covered_op_count"] == pytest.approx(0.5)
+    assert all_sum["coverage_pct"] == pytest.approx(50.0)
+
+    op = rep["views"]["all"]["layers"][0]["ops_grouped"][0]
+    assert op["achieved_tflops"] == pytest.approx(200.0, abs=0.1)
+    assert op["achieved_bw_tbs"] == pytest.approx(1.0, abs=1e-3)
+    assert op["has_unavailable_cost"] is True
+    assert op["cost_coverage_partial"] is True
+
+
+def test_full_kernel_symbol_aggregation_and_single_owner_attribution(
+    tmp_path: Path,
+) -> None:
+    util_dir = tmp_path / "kernel_attr" / "utilization"
+    util_dir.mkdir(parents=True)
+    step_id = "k:r0:s0"
+    l0_lbl = "layer=0 | model.layers.0 | rank=0 iter=0 call=0 | ts.profile/l0"
+    op_a_lbl = (
+        "layer=0 | op=attention.flash_attn | rank=0 iter=0 call=0 | ts.profile/opA"
+    )
+    op_b_lbl = "layer=0 | op=gemm.linear_proj | rank=0 iter=0 call=1 | ts.profile/opB"
+    op_c_lbl = "layer=0 | op=layernorm.rmsnorm | rank=0 iter=0 call=2 | ts.profile/opC"
+    op_d_lbl = "layer=0 | op=quant.fp8_quant | rank=0 iter=0 call=3 | ts.profile/opD"
+
+    shared_prefix = (
+        "void cutlass::Kernel<cutlass::gemm::device::GemmUniversalAdapter<"
+        + ("TemplateArg," * 16)
+    )
+    assert len(shared_prefix) > 160
+    k_long_1 = f"{shared_prefix}VariantAlpha>>(int)"
+    k_long_2 = f"{shared_prefix}VariantBeta>>(int)"
+
+    scopes = [
+        {
+            "kind": "layer",
+            "trace_label": l0_lbl,
+            "layer_id": 0,
+            "occurrence": 0,
+            "iter_id": 0,
+            "step_id": step_id,
+            "gpu_duration_ns": 300_000.0,
+            "op_count": 4,
+            "covered_op_count": 4,
+        },
+        # opA [100, 300] encloses opB [150, 200] (no explicit ownership)
+        {
+            "kind": "op",
+            "trace_label": op_a_lbl,
+            "layer_id": 0,
+            "occurrence": 0,
+            "iter_id": 0,
+            "step_id": step_id,
+            "gpu_duration_ns": 200_000.0,
+            "op_count": 1,
+            "covered_op_count": 1,
+        },
+        {
+            "kind": "op",
+            "trace_label": op_b_lbl,
+            "layer_id": 0,
+            "occurrence": 0,
+            "iter_id": 0,
+            "step_id": step_id,
+            "gpu_duration_ns": 50_000.0,
+            "op_count": 1,
+            "covered_op_count": 1,
+        },
+        # opC and opD have identical spans [310, 360] but explicit scope_id ownership
+        {
+            "kind": "op",
+            "trace_label": op_c_lbl,
+            "layer_id": 0,
+            "occurrence": 0,
+            "iter_id": 0,
+            "step_id": step_id,
+            "scope_id": 101,
+            "gpu_duration_ns": 50_000.0,
+            "op_count": 1,
+            "covered_op_count": 1,
+        },
+        {
+            "kind": "op",
+            "trace_label": op_d_lbl,
+            "layer_id": 0,
+            "occurrence": 0,
+            "iter_id": 0,
+            "step_id": step_id,
+            "scope_id": 102,
+            "gpu_duration_ns": 50_000.0,
+            "op_count": 1,
+            "covered_op_count": 1,
+        },
+    ]
+    trace_events = [
+        {
+            "ph": "X",
+            "cat": "tokenspeed",
+            "tid": "Layer",
+            "ts": 100.0,
+            "dur": 260.0,
+            "name": "L0",
+            "args": {"scope": l0_lbl, "step_id": step_id},
+        },
+        {
+            "ph": "X",
+            "cat": "tokenspeed",
+            "tid": "Op",
+            "ts": 100.0,
+            "dur": 200.0,
+            "name": "opA",
+            "args": {"scope": op_a_lbl, "step_id": step_id, "stream": 7},
+        },
+        {
+            "ph": "X",
+            "cat": "tokenspeed",
+            "tid": "Op",
+            "ts": 150.0,
+            "dur": 50.0,
+            "name": "opB",
+            "args": {"scope": op_b_lbl, "step_id": step_id, "stream": 8},
+        },
+        # Concurrent-stream kernel inside both opA and opB spans -> must belong ONLY to opB
+        {
+            "ph": "X",
+            "cat": "kernel",
+            "tid": "stream 8",
+            "ts": 160.0,
+            "dur": 30.0,
+            "name": "concurrent_stream_kernel",
+            "args": {"stream": 8},
+        },
+        # Two long-symbol kernels inside opA only [105, 140]
+        {
+            "ph": "X",
+            "cat": "kernel",
+            "tid": "stream 7",
+            "ts": 105.0,
+            "dur": 15.0,
+            "name": k_long_1,
+            "args": {"stream": 7},
+        },
+        {
+            "ph": "X",
+            "cat": "kernel",
+            "tid": "stream 7",
+            "ts": 122.0,
+            "dur": 15.0,
+            "name": k_long_2,
+            "args": {"stream": 7},
+        },
+        # Identical-span ops with explicit scope_id ownership
+        {
+            "ph": "X",
+            "cat": "tokenspeed",
+            "tid": "Op",
+            "ts": 310.0,
+            "dur": 50.0,
+            "name": "opC",
+            "args": {"scope": op_c_lbl, "step_id": step_id, "scope_id": 101},
+        },
+        {
+            "ph": "X",
+            "cat": "tokenspeed",
+            "tid": "Op",
+            "ts": 310.0,
+            "dur": 50.0,
+            "name": "opD",
+            "args": {"scope": op_d_lbl, "step_id": step_id, "scope_id": 102},
+        },
+        {
+            "ph": "X",
+            "cat": "kernel",
+            "tid": "stream 7",
+            "ts": 315.0,
+            "dur": 20.0,
+            "name": "kernel_for_opC",
+            "args": {"stream": 7, "scope_id": 101},
+        },
+        {
+            "ph": "X",
+            "cat": "kernel",
+            "tid": "stream 8",
+            "ts": 315.0,
+            "dur": 20.0,
+            "name": "kernel_for_opD",
+            "args": {"stream": 8, "scope_id": 102},
+        },
+    ]
+    (util_dir / "rank-0.cupti-utilization.json").write_text(
+        json.dumps(
+            {
+                "schema": "tokenspeed.cupti_utilization/v1",
+                "run_id": "kernel-attr-test",
+                "rank": 0,
+                "hardware": {
+                    "name": "Test GPU",
+                    "hbm_bytes_per_second": 4.0e12,
+                    "compute_flops_per_second": {"bf16_tensor": 800.0e12},
+                },
+                "scopes": scopes,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with gzip.open(
+        util_dir / "rank-0.cupti.trace.json.gz", "wt", encoding="utf-8"
+    ) as fp:
+        json.dump({"traceEvents": trace_events}, fp)
+
+    rep = build_collection_stats(tmp_path / "kernel_attr")
+    ops_by_name = {
+        o["op_name"]: o for o in rep["views"]["all"]["layers"][0]["ops_grouped"]
+    }
+
+    # Two >160-char kernels with identical prefix remain separate and retain full names
+    op_a_knames = {
+        k["full_name"] for k in ops_by_name["attention.flash_attn"]["kernels"]
+    }
+    assert op_a_knames == {k_long_1, k_long_2}
+    assert "concurrent_stream_kernel" not in op_a_knames
+
+    # Concurrent kernel attributed strictly to opB (no double-charging)
+    op_b_knames = {k["full_name"] for k in ops_by_name["gemm.linear_proj"]["kernels"]}
+    assert op_b_knames == {"concurrent_stream_kernel"}
+
+    # Explicit scope_id ownership separates identical-span concurrent ops
+    assert {k["full_name"] for k in ops_by_name["layernorm.rmsnorm"]["kernels"]} == {
+        "kernel_for_opC"
+    }
+    assert {k["full_name"] for k in ops_by_name["quant.fp8_quant"]["kernels"]} == {
+        "kernel_for_opD"
+    }
+
+
+def test_http_root_unknown_run_returns_404(tmp_path: Path) -> None:
+    _write_synthetic_run(tmp_path / "run_valid")
+    server = make_http_server(tmp_path, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        for endpoint in ("/?run=unknown_run", "/index.html?run=unknown_run"):
+            with pytest.raises(urllib.error.HTTPError) as exc:
+                urllib.request.urlopen(f"{base}{endpoint}", timeout=5)
+            assert exc.value.code == 404
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_cli_main_builds_collection_stats_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_dir = _write_synthetic_run(tmp_path / "run_once")
+    calls = 0
+    real_build = collection_stats.build_collection_stats
+
+    def counting_build(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_build(*args, **kwargs)
+
+    monkeypatch.setattr(collection_stats, "build_collection_stats", counting_build)
+    out_html = tmp_path / "once.html"
+    out_json = tmp_path / "once.json"
+    main([str(run_dir), "-o", str(out_html), "--json", str(out_json)])
+    assert calls == 1
+    assert out_html.is_file()
+    assert out_json.is_file()

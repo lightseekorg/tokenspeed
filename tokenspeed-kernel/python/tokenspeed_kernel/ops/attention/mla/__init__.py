@@ -24,6 +24,12 @@ import math
 from typing import TYPE_CHECKING
 
 import torch
+from tokenspeed_kernel.op_profile import (
+    OpProfile,
+    current_op_metadata,
+    profile_function,
+    record_selected_kernel,
+)
 from tokenspeed_kernel.ops.attention._signature import (
     attention_format_signature,
     mxfp8_attention_format_signature,
@@ -81,6 +87,16 @@ def prepare_mla_prolog(layer, *, group):
         format_signature(query=dense_tensor_format(torch.bfloat16)),
     )
     return kernel, spec.weight_preprocessor(layer, group=group), attention, merge
+
+
+def _record_selected_mla_leaf(kernel) -> None:
+    if current_op_metadata() is None:
+        return
+    registry = KernelRegistry.get()
+    spec = registry.get_by_name(kernel.name)
+    bound = spec is not None and registry.get_impl(kernel.name) is kernel.impl
+    solution = spec.solution if bound else "unregistered"
+    record_selected_kernel(kernel.name, solution, implementation=kernel.impl)
 
 
 def mla_prolog_available() -> bool:
@@ -383,6 +399,12 @@ def plan_mla_project_value(
     )
 
 
+@profile_function(
+    "attention",
+    "mla_project_value",
+    implementation="mla_project_value_api",
+    profile=OpProfile("mla_project_value.v2"),
+)
 def mla_project_value(
     attention: torch.Tensor,
     weight: torch.Tensor,
@@ -501,6 +523,7 @@ def mla_project_value(
             kernel = candidate
 
     if kernel is not None:
+        _record_selected_mla_leaf(kernel)
         shape_params = {
             "batch_size": batch,
             "num_heads": heads,
@@ -524,6 +547,7 @@ def mla_project_value(
         ):
             return kernel(attention=attention, weight=weight, gate=gate, out=out)
 
+    record_selected_kernel("torch.bmm", "torch", implementation=torch.bmm)
     output_view = out.view(batch, heads, value_dim)
     if current_platform().is_nvidia:
         torch.bmm(
@@ -1411,6 +1435,22 @@ def supports_mla_decode_query_blocks(
     ) and noncausal_block_size in spec.traits.get("noncausal_block_size", ())
 
 
+@profile_function(
+    "attention",
+    "mla_decode",
+    implementation="mla_decode_api",
+    profile=OpProfile(
+        "mla_decode.v2",
+        scalar_args=(
+            "kv_lora_rank",
+            "qk_rope_head_dim",
+            "window_left",
+            "noncausal_block_size",
+            "return_lse",
+        ),
+        integer_tensor_args=("cache_seqlens",),
+    ),
+)
 def mla_decode_with_kvcache(
     # attention inputs
     q: torch.Tensor,
@@ -1666,6 +1706,7 @@ def mla_decode_with_kvcache(
                 override=override,
             )
 
+    _record_selected_mla_leaf(kernel)
     shape_params = {
         "batch_size": q.shape[0],
         "q_len": q.shape[1],

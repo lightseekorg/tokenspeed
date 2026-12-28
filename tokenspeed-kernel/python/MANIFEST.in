@@ -1,2 +1,3 @@
 include _build_backend.py
 recursive-include requirements *.txt
+recursive-include tokenspeed_kernel/_profile_report_assets *.css *.js
