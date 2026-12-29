@@ -611,12 +611,15 @@ input's FP8 codes and scales straight into MegaMoE's buffer
 routes directly across unplaced, static-placement, and online-EPLB forwards
 (mapping physical replicas with `expert_dispatch` and recording EPLB loads via
 `record_expert_load`) as well as captured decode graphs that pass a live-row
-`token_mask`. Captures without `token_mask` (prefill graph segments and small
-decode batches) keep staging routing through `stage_mega_moe_routing_inputs` so
-padded replays mask filler rows via `mega_moe_live_requests`. The fused router
-allocates its per-stream barrier at its first uncaptured launch on a stream,
-inside the persistent workspace region, so a capture must follow a warmup on its
-stream.
+`token_mask` (derived from `metadata.request_indices >= 0` for unpacked graphs,
+or from the persistent CSR-bounded `decode_live_rows` /
+`AdaptiveVerifyLayout.live_rows` mask for packed graphs so padded request
+anchors stay masked). Captures without `token_mask` (prefill graph segments and
+small decode batches) keep staging routing through
+`stage_mega_moe_routing_inputs` so padded replays mask filler rows via
+`mega_moe_live_requests`. The fused router allocates its per-stream barrier at
+its first uncaptured launch on a stream, inside the persistent workspace
+region, so a capture must follow a warmup on its stream.
 
 FlashInfer MXFP4 MegaMoE uses the same pair in its route-tail clear, masking
 graph filler and unused workspace rows together without additional storage.

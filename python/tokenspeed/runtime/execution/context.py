@@ -212,6 +212,10 @@ class ForwardContext:
     # means the fixed output_layout.decode_width stride. Proposal/output
     # storage stays fixed-width even when the target queries are packed.
     decode_query_indptr: torch.Tensor | None = None
+    # Persistent bool [num_tokens] mask marking live packed decode rows (True
+    # before decode_query_indptr[actual_bs], False on padded request anchors
+    # and trailing graph padding); None when no packed live mask is bound.
+    decode_live_rows: torch.Tensor | None = None
     # Borrowed stable views: W describes candidate/state capacity, T input rows.
     adaptive_verify_layout: AdaptiveVerifyLayout | None = None
     adaptive_verify_native_required: bool = False

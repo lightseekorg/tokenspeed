@@ -6511,12 +6511,14 @@ class DeepseekV41Model(nn.Module):
         hidden: torch.Tensor,
         image_mask: torch.Tensor | None,
     ) -> torch.Tensor | None:
-        """Build one per-step live-row mask for captured decode MegaGate.
+        """Build or return one per-step live-row mask for captured MegaGate.
 
-        Computed once per decode CUDA-graph capture from persistent
-        ``metadata.request_indices`` (``-1`` on padded and packed-verify filler
-        rows) and shared across all target layers, avoiding per-layer
-        ``stage_mega_moe_routing_inputs`` launches.
+        Unpacked decode captures derive the mask from persistent
+        ``metadata.request_indices >= 0`` (``-1`` on padded filler rows).
+        Packed captures (``ctx.decode_query_indptr is not None``) use the
+        persistent CSR-bounded live-row mask (``ctx.decode_live_rows`` or
+        ``ctx.adaptive_verify_layout.live_rows``) because packed refreshes
+        assign nonnegative request indices to padded request anchors.
 
         Args:
             ctx: Current forward context.
@@ -6548,6 +6550,19 @@ class DeepseekV41Model(nn.Module):
             or first_layer.ffn._fused_router_kwargs(image_mask) is None
         ):
             return None
+        if ctx.decode_query_indptr is not None:
+            live_rows = ctx.decode_live_rows
+            if live_rows is None and ctx.adaptive_verify_layout is not None:
+                live_rows = ctx.adaptive_verify_layout.live_rows
+            if (
+                live_rows is None
+                or live_rows.shape != (rows,)
+                or live_rows.dtype != torch.bool
+                or live_rows.device != device
+                or not live_rows.is_contiguous()
+            ):
+                return None
+            return live_rows
         metadata = ctx.attn_backend.query_metadata(ctx.forward_mode)
         if (
             metadata.request_indices.shape != (rows,)

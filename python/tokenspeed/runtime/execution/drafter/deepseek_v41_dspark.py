@@ -281,6 +281,7 @@ class DeepseekV41DSpark(BaseDrafter):
     supports_block_vocab_projection = True
     shares_target_embed_head = True
     supports_speculative_sampling = True
+    _verify_live_rows: torch.Tensor | None = None
 
     def __init__(
         self,
@@ -382,6 +383,7 @@ class DeepseekV41DSpark(BaseDrafter):
         self._verify_layout_counts: tuple[int, ...] | None = None
         self._verify_rows: torch.Tensor | None = None
         self._verify_indptr: torch.Tensor | None = None
+        self._verify_live_rows: torch.Tensor | None = None
         if self.adaptive_verify is not None:
             if runtime_states is None:
                 raise ValueError("adaptive V4.1 DSpark requires runtime request state")
@@ -400,6 +402,9 @@ class DeepseekV41DSpark(BaseDrafter):
             )
             self._verify_indptr = torch.empty(
                 max_bs + 1, dtype=torch.int64, device=self.device
+            )
+            self._verify_live_rows = torch.empty(
+                max_bs * self.spec_num_tokens, dtype=torch.bool, device=self.device
             )
             self.confidence_features = torch.empty(
                 max_bs,
@@ -623,10 +628,10 @@ class DeepseekV41DSpark(BaseDrafter):
         if self.adaptive_verify is None:
             return full
         if self.dp_local_graph:
-            return self._prepare_calibrated_budget(
+            selected = self._prepare_calibrated_budget(
                 actual_bs=actual_bs, padded_bs=padded_bs
             )
-        if self.draft_model.mapping.attn.dp_size > 1:
+        elif self.draft_model.mapping.attn.dp_size > 1:
             # Admission must use global metadata before entering collectives.
             # Pure decode peers share physical capacity, not actual occupancy.
             if (
@@ -638,14 +643,22 @@ class DeepseekV41DSpark(BaseDrafter):
             ):
                 return full
             self._poll_verify_feedback()
-            return self._prepare_dp_verify_budget(
+            selected = self._prepare_dp_verify_budget(
                 batch_size=padded_bs, actual_bs=actual_bs, rank_sizes=rank_sizes
             )
-        if not self.adaptive_verify.policy.admits(
+        elif not self.adaptive_verify.policy.admits(
             batch_size=actual_bs, graph_batch_size=padded_bs
         ):
             return full
-        return self._prepare_calibrated_budget(actual_bs=actual_bs, padded_bs=padded_bs)
+        else:
+            selected = self._prepare_calibrated_budget(
+                actual_bs=actual_bs, padded_bs=padded_bs
+            )
+        if selected != full and self._verify_live_rows is not None:
+            self.mark_packed_verify_rows(
+                self._verify_live_rows[:selected], bs=actual_bs
+            )
+        return selected
 
     def set_decode_graph_query_extent(self, num_tokens: int | None) -> None:
         self._graph_query_tokens = (
@@ -681,6 +694,12 @@ class DeepseekV41DSpark(BaseDrafter):
                 torch.tensor(starts, dtype=torch.int64, device=self.device)
             )
             self._verify_layout_counts = counts
+        if self._verify_live_rows is not None:
+            mark_verify_live_rows(
+                self._verify_live_rows[:num_tokens],
+                self._verify_indptr,
+                actual_bs=len(counts),
+            )
 
     @contextmanager
     def packed_target_forward_context(self, ctx: ForwardContext, *, num_tokens: int):
@@ -691,7 +710,13 @@ class DeepseekV41DSpark(BaseDrafter):
         original = ctx.bs * self.spec_num_tokens
         snapshots = []
         original_global_num_tokens = ctx.global_num_tokens
+        original_decode_live_rows = ctx.decode_live_rows
         ctx.decode_query_indptr = self._verify_indptr[: ctx.bs + 1]
+        ctx.decode_live_rows = (
+            None
+            if self._verify_live_rows is None
+            else self._verify_live_rows[:num_tokens]
+        )
         try:
             for view in (
                 ib.input_ids_buf[:original],
@@ -732,6 +757,7 @@ class DeepseekV41DSpark(BaseDrafter):
             # Sampling and NaN checks still consume packed target rows; keep
             # input_num_tokens packed while restoring borrowed input storage.
             ctx.global_num_tokens = original_global_num_tokens
+            ctx.decode_live_rows = original_decode_live_rows
             for view, saved in snapshots:
                 view.copy_(saved)
 
@@ -1520,6 +1546,12 @@ class DeepseekV41DSpark(BaseDrafter):
         buffers.last_active_bs = None
         graph.replay()
         self._verify_layout_counts = None
+        if self._verify_live_rows is not None:
+            mark_verify_live_rows(
+                self._verify_live_rows[:query_capacity],
+                self._verify_indptr,
+                actual_bs=batch_size,
+            )
 
     def _poll_verify_feedback(self) -> None:
         if self.adaptive_verify is None:

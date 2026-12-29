@@ -7330,13 +7330,8 @@ def test_v41_decode_capture_threads_live_token_mask_target(monkeypatch):
         ),
         prefill_stage=None,
     )
-    ctx = SimpleNamespace(
-        forward_mode=ForwardMode.DECODE,
-        attn_backend=backend,
-        query_shard=None,
-        global_num_tokens=None,
-        all_decode_or_idle=True,
-    )
+    ctx = _ctx(backend, rows, ForwardMode.DECODE)
+    ctx.all_decode_or_idle = True
     cuda_hidden = torch.zeros(rows, 4, 256, dtype=torch.bfloat16).as_subclass(
         _FakeCudaTensor
     )
@@ -7411,6 +7406,262 @@ def test_v41_decode_capture_threads_live_token_mask_target(monkeypatch):
     assert seen_target_masks[1][1] is seen_target_masks[0][1]
     assert seen_target_masks[2][1] is seen_target_masks[0][1]
     assert torch.equal(seen_target_masks[0][1], req_indices >= 0)
+
+
+def test_v41_packed_replay_live_token_mask_and_moe_forward_abi(monkeypatch):
+    """Verify packed replay masks padded anchors and preserves MoE ABI."""
+    from tokenspeed.runtime.execution.adaptive_verify_layout import (
+        AdaptiveVerifyLayout,
+    )
+    from tokenspeed.runtime.execution.drafter.deepseek_v41_dspark import (
+        DeepseekV41DSpark,
+    )
+
+    # Non-MegaMoE positional shared_x_quantized slot stays intact; live mask is
+    # keyword-only and rejected on non-MegaMoE.
+    normal_moe = _router_moe()
+    normal_moe.use_mega_moe = False
+    normal_seen = []
+    monkeypatch.setattr(
+        normal_moe,
+        "forward_normal",
+        lambda *args: (normal_seen.append(args), args[0])[1],
+    )
+    x_small = torch.zeros(2, 256, dtype=torch.bfloat16)
+    shared_pair = (
+        torch.zeros(2, 256, dtype=torch.float8_e4m3fn),
+        torch.zeros(2, 8, dtype=torch.uint8),
+    )
+    normal_moe(x_small, None, 2, 2, None, None, None, None, None, None, shared_pair)
+    assert normal_seen[-1][5] is shared_pair
+    with pytest.raises(ValueError, match="require MegaMoE"):
+        normal_moe(
+            x_small,
+            None,
+            2,
+            2,
+            live_token_mask=torch.ones(2, dtype=torch.bool),
+        )
+
+    # Packed replay assigns nonnegative request_indices to padded request
+    # anchors; _decode_live_token_mask must read the persistent CSR-bounded
+    # mask instead of request_indices >= 0.
+    rows = MEGA_GATE_MIN_TOKENS
+    model = DeepseekV41Model.__new__(DeepseekV41Model)
+    nn.Module.__init__(model)
+    model.monokernel = None
+    model.ced_decoder_start = 1
+    model.dspark_capture_layers = ()
+    model.decoder_uses_engram = False
+    model.config = SimpleNamespace(
+        hc_mult=4, hidden_size=256, engram_layer_ids=[], num_hidden_layers=1
+    )
+    model.mapping = _mapping(0, 1, 1)
+    layer = _MaskRecordingLayer(0, [])
+    model.layers = nn.ModuleList([layer])
+
+    # 12 padded requests: 4 live (6 rows each = 24) + 8 padded anchors (8 rows)
+    # + 16 trailing padding rows = 48. request_indices is nonnegative on 0..31.
+    req_indices = torch.full((rows,), -1, dtype=torch.int32)
+    req_indices[:24] = torch.arange(4, dtype=torch.int32).repeat_interleave(6)
+    req_indices[24:32] = torch.arange(4, 12, dtype=torch.int32)
+    meta = SimpleNamespace(request_indices=req_indices, positions=torch.zeros(rows))
+    backend = SimpleNamespace(query_metadata=lambda mode: meta)
+    ctx = _ctx(backend, rows, ForwardMode.DECODE)
+    ctx.all_decode_or_idle = True
+    indptr = torch.tensor(
+        [0, 6, 12, 18, 24, 25, 26, 27, 28, 29, 30, 31, 32], dtype=torch.int64
+    )
+    ctx.decode_query_indptr = indptr
+    cuda_hidden = torch.zeros(rows, 4, 256, dtype=torch.bfloat16).as_subclass(
+        _FakeCudaTensor
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+
+    # Without a persistent packed live mask, refuse direct staging.
+    assert model._decode_live_token_mask(ctx, cuda_hidden, None) is None
+
+    # AdaptiveVerifyLayout.live_rows serves packed non-DSpark drafters.
+    layout_mask = torch.zeros(rows, dtype=torch.bool)
+    layout_mask[:24] = True
+    ctx.adaptive_verify_layout = AdaptiveVerifyLayout(
+        query_capacity=rows,
+        candidate_width=6,
+        query_start_loc=indptr,
+        source_rows=torch.arange(rows, dtype=torch.int64),
+        live_rows=layout_mask,
+    )
+    assert model._decode_live_token_mask(ctx, cuda_hidden, None) is layout_mask
+    ctx.adaptive_verify_layout = None
+
+    # DSpark persistent _verify_live_rows updates in place for padded anchors
+    # and idle ranks (actual_bs=0), masking them to -1 IDs and 0.0 weights.
+    drafter = object.__new__(DeepseekV41DSpark)
+    drafter._verify_indptr = indptr.clone()
+    drafter._verify_live_rows = torch.empty(rows, dtype=torch.bool)
+    mask_ptr = drafter._verify_live_rows.data_ptr()
+    ctx.decode_live_rows = drafter._verify_live_rows[:rows]
+    mask = model._decode_live_token_mask(ctx, cuda_hidden, None)
+    assert mask is drafter._verify_live_rows[:rows]
+
+    calls = []
+    monkeypatch.setattr(v41, "moe_topk", _fake_moe_topk(calls))
+    monkeypatch.setattr(v4, "moe_topk", _fake_moe_topk(calls))
+    moe = layer.ffn
+    moe.mapping = _mapping(0, 1, 1)
+    staging = _cpu_staging(rows, 256, 2)
+    x_cuda = cuda_hidden[:, 0, :]
+
+    drafter.mark_packed_verify_rows(drafter._verify_live_rows[:rows], bs=4)
+    assert drafter._verify_live_rows.data_ptr() == mask_ptr
+    moe.forward_mega_moe(
+        x_cuda, None, rows, rows, ctx, None, staging, live_token_mask=mask
+    )
+    assert (staging.topk_idx[:24] >= 0).all()
+    assert (staging.topk_weights[:24] > 0.0).all()
+    assert (staging.topk_idx[24:] == -1).all()
+    assert (staging.topk_weights[24:] == 0.0).all()
+
+    # Idle rank: all 12 anchors have nonnegative request_indices, yet all mask.
+    drafter._verify_indptr.copy_(torch.arange(13, dtype=torch.int64))
+    drafter.mark_packed_verify_rows(drafter._verify_live_rows[:rows], bs=0)
+    assert drafter._verify_live_rows.data_ptr() == mask_ptr
+    moe.forward_mega_moe(
+        x_cuda, None, rows, rows, ctx, None, staging, live_token_mask=mask
+    )
+    assert (staging.topk_idx == -1).all()
+    assert (staging.topk_weights == 0.0).all()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not current_platform().is_nvidia
+    or current_platform().arch_version.major != 10,
+    reason="requires an SM100-family GPU",
+)
+@torch.inference_mode()
+def test_v41_packed_replay_cuda_graph_masks_padded_anchors():
+    """Verify captured MegaGate replay masks packed padded anchors on GPU."""
+    from tokenspeed_kernel.thirdparty.cuda.mega_gate import (
+        is_bf16_mega_gate_available,
+    )
+
+    from tokenspeed.runtime.execution.drafter.deepseek_v41_dspark import (
+        DeepseekV41DSpark,
+    )
+
+    if not is_bf16_mega_gate_available():
+        pytest.skip("requires deep_gemm.bf16_mega_gate")
+
+    torch.manual_seed(43)
+    rows, hidden, experts, top_k = MEGA_GATE_MIN_TOKENS, 512, 64, 8
+    model = DeepseekV41Model.__new__(DeepseekV41Model)
+    nn.Module.__init__(model)
+    model.monokernel = None
+    model.ced_decoder_start = 1
+    model.dspark_capture_layers = ()
+    model.decoder_uses_engram = False
+    model.config = SimpleNamespace(
+        hc_mult=4, hidden_size=hidden, engram_layer_ids=[], num_hidden_layers=1
+    )
+    model.mapping = _mapping(0, 1, 1)
+    layer = _MaskRecordingLayer(0, [])
+    moe = _router_moe(experts=experts, hidden=hidden, top_k=top_k)
+    moe.mapping = _mapping(0, 1, 1)
+    moe.gate.weight = nn.Parameter(
+        (torch.randn(experts, hidden, device="cuda") * 0.1).bfloat16()
+    )
+    moe.gate.e_score_correction_bias = nn.Parameter(
+        torch.randn(experts, device="cuda") * 0.05
+    )
+    moe.topk.topk_config.correction_bias = moe.gate.e_score_correction_bias
+    layer.ffn = moe
+    model.layers = nn.ModuleList([layer])
+
+    drafter = object.__new__(DeepseekV41DSpark)
+    drafter._verify_indptr = torch.arange(
+        0, rows + 1, 4, dtype=torch.int64, device="cuda"
+    )
+    drafter._verify_live_rows = torch.empty(rows, dtype=torch.bool, device="cuda")
+    drafter.mark_packed_verify_rows(drafter._verify_live_rows, bs=12)
+
+    meta = SimpleNamespace(
+        request_indices=torch.zeros(rows, dtype=torch.int32, device="cuda"),
+        positions=torch.zeros(rows, dtype=torch.int64, device="cuda"),
+    )
+    ctx = _ctx(
+        SimpleNamespace(query_metadata=lambda mode: meta), rows, ForwardMode.DECODE
+    )
+    ctx.all_decode_or_idle = True
+    ctx.decode_query_indptr = drafter._verify_indptr
+    ctx.decode_live_rows = drafter._verify_live_rows
+
+    hidden_bf16 = (torch.randn(rows, 4, hidden, device="cuda") * 0.1).bfloat16()
+    x = hidden_bf16[:, 0, :].contiguous()
+    staging = MegaMoEStagingBuffers(
+        x=torch.empty(rows, hidden, dtype=torch.float8_e4m3fn, device="cuda"),
+        x_sf=torch.empty(rows, hidden // 128, dtype=torch.int32, device="cuda"),
+        shared_x_sf=torch.empty(rows, hidden // 128, dtype=torch.int32, device="cuda"),
+        shared_block_m=64,
+        topk_weights=torch.empty(rows, top_k, dtype=torch.float32, device="cuda"),
+        topk_idx=torch.empty(rows, top_k, dtype=torch.int64, device="cuda"),
+    )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        moe.forward_mega_moe(
+            x,
+            None,
+            rows,
+            rows,
+            ctx,
+            None,
+            staging,
+            live_token_mask=drafter._verify_live_rows,
+        )
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            live_mask = model._decode_live_token_mask(ctx, hidden_bf16, None)
+            assert live_mask is drafter._verify_live_rows
+            moe.forward_mega_moe(
+                x, None, rows, rows, ctx, None, staging, live_token_mask=live_mask
+            )
+    stream.synchronize()
+    assert moe.experts.calls[-1]["routing_staged"] is True
+
+    # Replay 1: 4 live requests (rows 0..23) + 8 padded anchors (24..31).
+    drafter._verify_indptr.copy_(
+        torch.tensor(
+            [0, 6, 12, 18, 24, 25, 26, 27, 28, 29, 30, 31, 32],
+            dtype=torch.int64,
+            device="cuda",
+        )
+    )
+    drafter.mark_packed_verify_rows(drafter._verify_live_rows, bs=4)
+    staging.topk_weights.fill_(-2.0)
+    staging.topk_idx.fill_(-2)
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        graph.replay()
+    stream.synchronize()
+    assert (staging.topk_idx[:24] >= 0).all()
+    assert (staging.topk_weights[:24] > 0.0).all()
+    assert (staging.topk_idx[24:] == -1).all()
+    assert (staging.topk_weights[24:] == 0.0).all()
+
+    # Replay 2: idle rank (bs=0), all 12 padded anchors masked to -1 / 0.0.
+    drafter._verify_indptr.copy_(torch.arange(13, dtype=torch.int64, device="cuda"))
+    drafter.mark_packed_verify_rows(drafter._verify_live_rows, bs=0)
+    staging.topk_weights.fill_(-2.0)
+    staging.topk_idx.fill_(-2)
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        graph.replay()
+    stream.synchronize()
+    assert (staging.topk_idx == -1).all()
+    assert (staging.topk_weights == 0.0).all()
+    graph.reset()
 
 
 def test_v41_decode_capture_threads_live_token_mask_dspark(monkeypatch):

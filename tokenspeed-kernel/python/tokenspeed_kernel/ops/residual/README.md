@@ -84,8 +84,8 @@ CTA scheduling and repeated `post`/`comb` coefficient loads while preserving
 the exact FP32 FMA accumulation order. `_mhc_pre_layer_norm_hc4_kernel` and
 `triton_mhc_apply_pre_fp8_group32` (`_mhc_pre_layer_norm_fp8_group32_hc4_kernel`)
 run a single pass with four warps up to `hidden_size = 8192` (avoiding a
-second read of the four residual streams with zero register spills) and fall
-back to two tiled `block_d = 1024` passes for wider hidden sizes.
+second read of the four residual streams) and fall back to two tiled
+`block_d = 1024` passes for wider hidden sizes to bound register pressure.
 `triton_mhc_apply_pre_fp8_group32` emits group-32 UE8M0 scales in either
 `"canonical"` uint8 `[T, H / 32]` or `"packed"` MN-major int32 `[T, H / 128]`
 (`stride=(1, (T + 3) // 4 * 4)`) for DeepGEMM `fp8_projection`, keeping
@@ -107,12 +107,12 @@ with `evict_first`.
 `mhc_post_normalized_dot_gate` (`triton_mhc_post_normalized_dot_gate`) fuses an
 unreduced `hc=4` mHC post-mapping with Engram's normalized dot-product gate in
 one two-pass tiled kernel (`block_d` up to 1,024 with two warps and scalar
-gate accumulators to preserve 128-bit vector loads and L1 residency with zero
-register spills) on NVIDIA and AMD GPUs. Pass one forms the BF16-rounded
-post-mapped streams on the fly using the exact FP32 FMA order of
-`_mhc_post_hc4_triton_kernel` while pinning the input residual and previous
-output in L1 (`evict_last`) and streaming keys with `evict_first`; pass two
-recomputes the post-mapped tile from L1 (`evict_first`), applies the shared
+gate accumulators to keep vectorized loads and limit register pressure) on
+NVIDIA and AMD GPUs. Pass one forms the BF16-rounded post-mapped streams on
+the fly using the exact FP32 FMA order of `_mhc_post_hc4_triton_kernel`,
+requesting `evict_last` on the input residual and previous output to encourage
+cache reuse while streaming keys with `evict_first`; pass two reloads those
+tiles with `evict_first` to recompute the post-mapped tile, applies the shared
 value once, and writes the updated streams without materializing the
 intermediate post-mapped residual in HBM. False mask rows complete in a single
 pass writing only the post-mapped streams.

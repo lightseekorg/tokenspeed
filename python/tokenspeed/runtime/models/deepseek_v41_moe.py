@@ -1159,8 +1159,9 @@ class DeepseekV4MoE(nn.Module):
         staging: MegaMoEStagingBuffers | None = None,
         x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
         gate_rows: V41GateRows | None = None,
-        live_token_mask: torch.Tensor | None = None,
         shared_x_quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
+        *,
+        live_token_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Return the MoE output.
 
