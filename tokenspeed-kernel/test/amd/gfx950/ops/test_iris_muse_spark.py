@@ -2658,57 +2658,60 @@ def _muse_routed_lamport_worker(rank, world_size, device):
             dist.barrier()
 
 
-def _muse_routed_lamport_small_heap_worker(rank, world_size, device):
-    """Verify warmup_reduce_outputs() warms both TP4 routed two-shot variants on a
-    small state (max_rows=256) where can_skip_owned_exit_waits(192) is False and
-    other collectives push the shared Iris heap past 2 GiB."""
+def _muse_routed_twoshot_warmup_worker(
+    rank, world_size, device, *, max_rows, other_heap_bytes, owned_rows
+):
+    """warmup_reduce_outputs() compiles the TP4 routed two-shot as serving launches
+    it: on a state too small for owned rows, and with the shared Iris heap past
+    2 GiB, where Triton keys the kernel's outputs differently."""
     from tokenspeed_kernel.ops.communication._iris.muse_spark.routed_moe import (
-        iris_fused_lamport_twoshot_routed_rmsnorm_sum,
+        iris_fused_lamport_twoshot_routed_rmsnorm_sum as twoshot,
     )
     from tokenspeed_kernel.ops.communication.iris import reserve_iris_heap
-    from utils import assert_no_triton_compile
+    from utils import assert_no_triton_compile, recorded_triton_launches
 
-    reserve_iris_heap("other_collectives", 2 << 30)
-    small_state = _muse_state(rank, device, 256, True)
-    scratch = small_state.all_reduce.producer_pull.scratch
-    assert scratch.untyped_storage().nbytes() > 2**31 - 1
-    assert not small_state.can_skip_owned_exit_waits(192)
-    assert small_state.routed_twoshot_max_rows == 256
-    small_state.warmup_reduce_outputs()
-    warm_rows = 48
-    w_routes = torch.randn((warm_rows * 8, 4096), dtype=torch.bfloat16, device=device)
-    w_map = torch.arange(warm_rows * 8, dtype=torch.int32, device=device)
-    w_weights = torch.full((warm_rows, 8), 0.125, dtype=torch.float32, device=device)
-    w_norm = torch.ones(4096, dtype=torch.bfloat16, device=device)
-    with assert_no_triton_compile(iris_fused_lamport_twoshot_routed_rmsnorm_sum):
-        w_out = small_state.all_reduce_routed_rmsnorm_sum(
-            w_routes, w_map, warm_rows, 8, w_weights, w_norm, 1e-5, 1.0
-        )
-    assert w_out.shape == (warm_rows, 4096)
-    torch.cuda.synchronize()
-    dist.barrier()
+    if other_heap_bytes:
+        reserve_iris_heap("other_collectives", other_heap_bytes)
+    state = _muse_state(rank, device, max_rows, True)
+    scratch = state.all_reduce.producer_pull.scratch
+    assert (scratch.untyped_storage().nbytes() > 2**31 - 1) == bool(other_heap_bytes)
+    assert state.can_use_owned_rows(192) == (owned_rows is not None)
+    assert state.routed_twoshot_max_rows == 256
+    state.warmup_reduce_outputs()
+    norm_weight = torch.ones(4096, dtype=torch.bfloat16, device=device)
 
-    # The owned-row variant writes into the pull scratch on the Iris heap.
-    rows = 192
-    routes = torch.randn((rows * 8, 4096), dtype=torch.bfloat16, device=device)
-    route_map = torch.arange(rows * 8, dtype=torch.int32, device=device)
-    weights = torch.full((rows, 8), 0.125, dtype=torch.float32, device=device)
-    with assert_no_triton_compile(iris_fused_lamport_twoshot_routed_rmsnorm_sum):
-        owned = small_state.reduce_scatter_owned_routed_rmsnorm_sum(
-            routes,
-            route_map,
+    def inputs(rows):
+        return (
+            torch.randn((rows * 8, 4096), dtype=torch.bfloat16, device=device),
+            torch.arange(rows * 8, dtype=torch.int32, device=device),
             rows,
             8,
-            weights,
-            w_norm,
+            torch.full((rows, 8), 0.125, dtype=torch.float32, device=device),
+            norm_weight,
             1e-5,
             1.0,
-            payload="bf16",
-            exit_wait=True,
         )
-    assert owned is not None and owned.shape == (rows // world_size, 4096)
-    torch.cuda.synchronize()
-    dist.barrier()
+
+    def check(launch, rows, output_rows):
+        args = inputs(rows)
+        with assert_no_triton_compile(twoshot), recorded_triton_launches() as launched:
+            output = launch(*args)
+        assert launched == [twoshot.fn.__name__]
+        assert output.shape == (output_rows, 4096)
+        torch.cuda.synchronize()
+        dist.barrier()
+
+    check(state.all_reduce_routed_rmsnorm_sum, 48, 48)
+    if owned_rows is not None:
+        check(
+            partial(
+                state.reduce_scatter_owned_routed_rmsnorm_sum,
+                payload="bf16",
+                exit_wait=True,
+            ),
+            owned_rows,
+            owned_rows // world_size,
+        )
 
 
 def _muse_moetail_reference(x, weight, stream, post, alpha, beta, pre):
@@ -4891,16 +4894,31 @@ _MUSE_REPLAY_CHECKS = (
         _muse_intermediate_exchange_worker, "nccl", id="intermediate_exchange"
     ),
     pytest.param(
-        _muse_routed_lamport_small_heap_worker,
+        partial(
+            _muse_routed_twoshot_warmup_worker,
+            max_rows=256,
+            other_heap_bytes=0,
+            owned_rows=None,
+        ),
         "nccl",
         id="routed_lamport_small_heap",
+    ),
+    pytest.param(
+        partial(
+            _muse_routed_twoshot_warmup_worker,
+            max_rows=512,
+            other_heap_bytes=2 << 30,
+            owned_rows=192,
+        ),
+        "nccl",
+        id="routed_lamport_shared_heap",
     ),
 )
 # At TP4 these checks only build the state, as every other TP4 check does: the
 # route scatter returns, and the sliding tail's one TP4 assertion (no tail
 # region) does not depend on its first epoch.
 _MUSE_TP8_ONLY_CHECKS = {"tp_route_scatter", "sliding_attention_tail_epoch_wrap"}
-_MUSE_TP4_ONLY_CHECKS = {"routed_lamport_small_heap"}
+_MUSE_TP4_ONLY_CHECKS = {"routed_lamport_small_heap", "routed_lamport_shared_heap"}
 
 
 @pytest.mark.parametrize(
