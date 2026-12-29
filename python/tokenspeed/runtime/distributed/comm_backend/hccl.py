@@ -22,6 +22,15 @@
 
 import torch
 import torch.distributed as dist
+from tokenspeed_kernel.op_profile import (
+    OpProfile,
+    current_op_metadata,
+    profile_function,
+)
+from tokenspeed_kernel.profile_communication import (
+    profile_all_reduce,
+    profile_all_to_all,
+)
 
 from tokenspeed.runtime.distributed.comm_backend.base import CommBackend, Group
 from tokenspeed.runtime.distributed.process_group_manager import (
@@ -36,6 +45,12 @@ class HcclBackend(CommBackend):
     def _process_group(group: Group):
         return pg_manager.get_process_group("hccl", group)
 
+    @staticmethod
+    def _record_group(group: Group) -> None:
+        if (metadata := current_op_metadata()) is not None:
+            metadata.update(ranks=tuple(group), group_name=f"hccl:{len(group)}")
+
+    @profile_all_reduce("hccl_all_reduce")
     def all_reduce(
         self,
         tensor: torch.Tensor | tuple[torch.Tensor, ...],
@@ -44,6 +59,12 @@ class HcclBackend(CommBackend):
     ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         if not isinstance(tensor, torch.Tensor):
             return super().all_reduce(tensor, group, op=op)
+        if (metadata := current_op_metadata()) is not None:
+            metadata.update(
+                ranks=tuple(group),
+                group_name=f"hccl:{len(group)}",
+                is_sum=(op is None or op == dist.ReduceOp.SUM),
+            )
         if len(group) > 1:
             if (
                 tensor.dtype == torch.int64
@@ -74,9 +95,16 @@ class HcclBackend(CommBackend):
             )
         return tensor
 
+    @profile_function(
+        "communication",
+        "all_gather",
+        implementation="hccl_all_gather",
+        profile=OpProfile("nccl_all_gather.v1", scalar_args=("dim",)),
+    )
     def all_gather(
         self, tensor: torch.Tensor, group: Group, dim: int = 0
     ) -> torch.Tensor:
+        self._record_group(group)
         if len(group) == 1:
             return tensor
         if dim < 0:
@@ -108,7 +136,7 @@ class HcclBackend(CommBackend):
         # These names work before and after PyTorch 2.13's *_single renames.
         dist.all_gather_into_tensor(output, input, group=self._process_group(group))
 
-    def reduce_scatter(self, tensor: torch.Tensor, group: Group) -> torch.Tensor:
+    def _reduce_scatter_even(self, tensor: torch.Tensor, group: Group) -> torch.Tensor:
         if len(group) == 1:
             return tensor
         output = torch.empty(
@@ -119,6 +147,17 @@ class HcclBackend(CommBackend):
         dist.reduce_scatter_tensor(output, tensor, group=self._process_group(group))
         return output
 
+    @profile_function(
+        "communication",
+        "reduce_scatter",
+        implementation="hccl_reduce_scatter",
+        profile=OpProfile("nccl_reduce_scatter.v1"),
+    )
+    def reduce_scatter(self, tensor: torch.Tensor, group: Group) -> torch.Tensor:
+        self._record_group(group)
+        return self._reduce_scatter_even(tensor, group)
+
+    @profile_all_to_all("hccl_all_to_all")
     def all_to_all_single(
         self,
         output: torch.Tensor,
@@ -127,6 +166,17 @@ class HcclBackend(CommBackend):
         output_split_sizes: list[int] | None = None,
         input_split_sizes: list[int] | None = None,
     ) -> None:
+        if (metadata := current_op_metadata()) is not None:
+            metadata.update(
+                ranks=tuple(group),
+                group_name=f"hccl:{len(group)}",
+                input_split_sizes=input_split_sizes,
+                output_split_sizes=output_split_sizes,
+            )
+            if len(group) > 1 and dist.is_initialized():
+                rank = dist.get_rank()
+                if rank in group:
+                    metadata["comm_local_rank"] = group.index(rank)
         if len(group) == 1:
             output.copy_(input)
             return
@@ -138,12 +188,19 @@ class HcclBackend(CommBackend):
             group=self._process_group(group),
         )
 
+    @profile_function(
+        "communication",
+        "token_all_gather",
+        implementation="hccl_token_all_gather",
+        profile=OpProfile("nccl_all_gather.v1"),
+    )
     def token_all_gather(
         self,
         tensor: torch.Tensor,
         group: Group,
         scattered_num_tokens: list[int],
     ) -> torch.Tensor:
+        self._record_group(group)
         max_tokens = max(scattered_num_tokens)
         if tensor.shape[0] < max_tokens:
             tensor = torch.cat(
@@ -165,6 +222,12 @@ class HcclBackend(CommBackend):
             ]
         )
 
+    @profile_function(
+        "communication",
+        "token_reduce_scatter",
+        implementation="hccl_token_reduce_scatter",
+        profile=OpProfile("nccl_reduce_scatter.v1"),
+    )
     def token_reduce_scatter(
         self,
         tensor: torch.Tensor,
@@ -172,10 +235,11 @@ class HcclBackend(CommBackend):
         scattered_num_tokens: list[int],
     ) -> torch.Tensor:
         """Reduce rank-major rows, padding only unequal token counts."""
+        self._record_group(group)
         max_tokens = max(scattered_num_tokens)
         # Equal rank-major slices already have the collective's input layout.
         if all(tokens == max_tokens for tokens in scattered_num_tokens):
-            return self.reduce_scatter(tensor.contiguous(), group)
+            return self._reduce_scatter_even(tensor.contiguous(), group)
         padded = tensor.new_zeros(
             len(group) * max_tokens,
             tensor.shape[-1],

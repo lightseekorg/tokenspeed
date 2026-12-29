@@ -263,6 +263,10 @@ _ASSUMPTIONS: dict[str, tuple[str, ...]] = {
         "NCCL-tests per-rank normalized bus bytes for AllGather",
         "logical boundary input shard read once and gathered output written once",
     ),
+    "nccl_reduce_scatter.v1": (
+        "NCCL-tests per-rank normalized bus bytes for ReduceScatter",
+        "logical boundary full input read once and scattered shard written once",
+    ),
     "rsag": (
         "Triton multimem RSAG collective normalized bus bytes",
         "logical boundary input read once and output written once; staging buffer copies excluded",
@@ -2066,6 +2070,14 @@ def _nccl_all_gather(op: OpRecord, *, hbm_policy: str) -> OpCost:
     return _cost(hbm_policy, 0, r, w, "nccl_all_gather.v1", comm=comm)
 
 
+def _nccl_reduce_scatter(op: OpRecord, *, hbm_policy: str) -> OpCost:
+    ranks, group = _collective_group(op)
+    x, out = _tensors(op, "ReduceScatter tensor", "tensor")
+    r, w, n = x.logical_bytes, out.logical_bytes, len(ranks)
+    comm = CollectiveTraffic("reduce_scatter_sum", r if n > 1 else 0, n, group)
+    return _cost(hbm_policy, 0, r, w, "nccl_reduce_scatter.v1", comm=comm)
+
+
 def _rsag_collective(op: OpRecord, *, hbm_policy: str, mode: str) -> OpCost:
     x, out = _tensors(op, "RSAG collective tensor", "hidden_states")
     ws = op.scalar_args.get("state.world_size")
@@ -2084,6 +2096,7 @@ def register_collective_costs(registry: CostRegistry, *, hbm_policy: str) -> Non
     for name, rule in (
         ("nccl_all_reduce_sum.v1", _nccl_all_reduce),
         ("nccl_all_gather.v1", _nccl_all_gather),
+        ("nccl_reduce_scatter.v1", _nccl_reduce_scatter),
         ("nccl_all_to_all.v1", _nccl_all_to_all),
         (
             "rsag_reduce_scatter.v1",

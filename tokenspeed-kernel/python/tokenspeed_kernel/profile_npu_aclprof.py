@@ -161,6 +161,37 @@ def _merged_span(intervals: list[tuple[int, int]]) -> tuple[int, int, int] | Non
     return ordered[0][0], max(e for _, e in ordered), total + (hi - lo)
 
 
+_COMPUTE_CORE_TYPES = frozenset({"AI_CORE", "AI_VECTOR_CORE", "MIX_AIC", "MIX_AIV"})
+
+
+def _filter_aux_aicpu_coordinators(
+    events: list[NpuKernelEvent],
+) -> list[NpuKernelEvent]:
+    """Exclude off-stream AI_CPU coordinator kernels when the same op ran compute kernels.
+
+    CANN MC2 ops (e.g. ``AllGatherMatmul``) enqueue an auxiliary ``AI_CPU``
+    coordinator on a separate stream that stays blocked waiting for earlier
+    layers on the compute stream. Standalone or same-stream ``AI_CPU`` kernels
+    are preserved.
+    """
+    compute_streams = {
+        e.stream_id
+        for e in events
+        if e.accelerator_core.upper() in _COMPUTE_CORE_TYPES
+    }
+    if not compute_streams:
+        return events
+    filtered = [
+        e
+        for e in events
+        if not (
+            e.accelerator_core.upper() == "AI_CPU"
+            and e.stream_id not in compute_streams
+        )
+    ]
+    return filtered or events
+
+
 @dataclass(frozen=True)
 class NpuKernelEvent:
     """Normalized NPU device task parsed from Ascend profiler outputs."""
@@ -1881,6 +1912,7 @@ class NpuAclprofTimelineSession:
         replay_cpu_events: list[dict[str, Any]] = []
         covered_event_ids: set[int] = set()
         uncovered_kernels: list[dict[str, Any]] = []
+        reported_uncovered_ids: set[int] = set()
 
         all_ts = [k.start_ns for k in parsed.kernels] + [
             r["cpu_start_ns"] for r in replays
@@ -2080,6 +2112,7 @@ class NpuAclprofTimelineSession:
             )
             covered_event_ids.update(cov_ids)
             for uk in rem_unmatched:
+                reported_uncovered_ids.add(id(uk))
                 uncovered_kernels.append(
                     {
                         "name": uk.name,
@@ -2111,11 +2144,15 @@ class NpuAclprofTimelineSession:
                 if "scope_id" in s
             }
 
+            op_evs_eff = {
+                lbl: _filter_aux_aicpu_coordinators(evs)
+                for lbl, evs in op_evs.items()
+            }
             timings: list[ScopeTiming] = []
             scope_spans: dict[str, tuple[int, int, int]] = {}
             for op in step_ops:
                 lbl = op["trace_label"]
-                evs_for_scope = op_evs.get(lbl, [])
+                evs_for_scope = op_evs_eff.get(lbl, [])
                 timings.append(
                     _make_scope_timing(
                         lbl,
@@ -2131,7 +2168,7 @@ class NpuAclprofTimelineSession:
                 evs_for_scope: list[NpuKernelEvent] = []
                 seen_ev: set[int] = set()
                 for op_lbl in desc:
-                    for ev in op_evs.get(op_lbl, ()):
+                    for ev in op_evs_eff.get(op_lbl, ()):
                         if id(ev) not in seen_ev:
                             seen_ev.add(id(ev))
                             evs_for_scope.append(ev)
@@ -2156,11 +2193,26 @@ class NpuAclprofTimelineSession:
             )
 
         # 2. Attribute eager sessions recorded in the same aclprof window.
+        eager_spans: list[tuple[int, int]] = []
         for erep in eager_sessions:
             e_op_labels = {op["trace_label"] for op in erep["ops"]}
             eager_op_evs = attribute_eager_kernels(parsed, e_op_labels)
             for ev_list in eager_op_evs.values():
                 covered_event_ids.update(id(e) for e in ev_list)
+            eager_op_evs_eff = {
+                lbl: _filter_aux_aicpu_coordinators(evs)
+                for lbl, evs in eager_op_evs.items()
+            }
+            session_evs: list[NpuKernelEvent] = [
+                e for ev_list in eager_op_evs_eff.values() for e in ev_list
+            ]
+            if session_evs:
+                eager_spans.append(
+                    (
+                        min(e.start_ns for e in session_evs),
+                        max(e.end_ns for e in session_evs),
+                    )
+                )
 
             # Map layer/model -> descendant ops using the recorded eager scope tree
             # (separating target vs draft models cleanly); fall back to
@@ -2209,7 +2261,7 @@ class NpuAclprofTimelineSession:
                 timings.append(
                     _make_scope_timing(
                         lbl,
-                        eager_op_evs.get(lbl, []),
+                        eager_op_evs_eff.get(lbl, []),
                         scope_spans,
                         granularity="op_and_layer",
                         empty_reason="no NPU eager task matched record_function scope",
@@ -2220,7 +2272,7 @@ class NpuAclprofTimelineSession:
                 evs_for_scope = [
                     ev
                     for op_lbl in layer_desc.get(lbl, ())
-                    for ev in eager_op_evs.get(op_lbl, ())
+                    for ev in eager_op_evs_eff.get(op_lbl, ())
                 ]
                 timings.append(
                     _make_scope_timing(
@@ -2235,6 +2287,29 @@ class NpuAclprofTimelineSession:
                 erep, timings, self.hardware, descendant_ops=layer_desc
             )
             _emit_scope_rows(rows, scope_spans, mode="eager")
+
+        # Report eager kernels that executed inside recorded eager step spans
+        # but were not attributed to any OpProfile scope (exposes uninstrumented ops).
+        if eager_spans:
+            for k in parsed.kernels:
+                if (
+                    k.model_id != EAGER_MODEL_ID
+                    or id(k) in covered_event_ids
+                    or id(k) in reported_uncovered_ids
+                ):
+                    continue
+                if any(s_ns <= k.start_ns and k.end_ns <= e_ns for s_ns, e_ns in eager_spans):
+                    reported_uncovered_ids.add(id(k))
+                    uncovered_kernels.append(
+                        {
+                            "name": k.name,
+                            "device": k.device_id,
+                            "stream": k.stream_id,
+                            "model_id": k.model_id,
+                            "task_id": k.task_id,
+                            "gpu_duration_ns": k.duration_ns,
+                        }
+                    )
 
         # 3. Export Perfetto Chrome trace + utilization summary JSON.
         trace_events: list[dict[str, Any]] = []

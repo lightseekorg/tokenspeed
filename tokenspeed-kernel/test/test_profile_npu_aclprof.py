@@ -1784,3 +1784,471 @@ def test_eager_hccl_collectives_and_multi_model_scope_isolation(tmp_path):
     assert by_lbl["model:draft"]["mfu"] is not None and by_lbl["model:draft"]["mfu"] > 0
 
 
+def test_eager_uncovered_kernels_and_nccl_reduce_scatter_cost(tmp_path):
+    """Uninstrumented eager kernels inside step spans must surface in uncovered_kernels."""
+    from tokenspeed_kernel.op_profile import OpRecord, TensorDescription
+    from tokenspeed_kernel.profile_costs import default_cost_registry
+    from tokenspeed_kernel.profile_npu_aclprof import (
+        EAGER_MODEL_ID,
+        NpuAclprofTimelineSession,
+        parse_ascend_profiler_output,
+    )
+
+    t0 = 20000
+    kcsv_rows = [
+        {
+            "Device_id": "0",
+            "Model ID": str(EAGER_MODEL_ID),
+            "Task ID": "1",
+            "Stream ID": "5",
+            "Name": "aclnnAddRmsNorm_AddRmsNorm",
+            "Type": "AddRmsNorm",
+            "OP State": "dynamic",
+            "Accelerator Core": "AI_VECTOR_CORE",
+            "Start Time(us)": f"{t0 + 10}.0",
+            "Duration(us)": "20.0",
+        },
+        # Uninstrumented MatMulV3 sitting strictly inside the eager step window
+        {
+            "Device_id": "0",
+            "Model ID": str(EAGER_MODEL_ID),
+            "Task ID": "2",
+            "Stream ID": "5",
+            "Name": "aclnnMatmul_MatMulV3Common_MatMulV3",
+            "Type": "MatMulV3",
+            "OP State": "dynamic",
+            "Accelerator Core": "AI_CORE",
+            "Start Time(us)": f"{t0 + 40}.0",
+            "Duration(us)": "150.0",
+        },
+        {
+            "Device_id": "0",
+            "Model ID": str(EAGER_MODEL_ID),
+            "Task ID": "3",
+            "Stream ID": "5",
+            "Name": "aclnnAddRmsNorm_AddRmsNorm",
+            "Type": "AddRmsNorm",
+            "OP State": "dynamic",
+            "Accelerator Core": "AI_VECTOR_CORE",
+            "Start Time(us)": f"{t0 + 200}.0",
+            "Duration(us)": "20.0",
+        },
+    ]
+    tevs = [
+        {
+            "ph": "X",
+            "cat": "cpu_op",
+            "name": "op:norm1",
+            "pid": 1,
+            "tid": 10,
+            "ts": f"{t0}.0",
+            "dur": 20.0,
+        },
+        {
+            "ph": "X",
+            "name": "AscendCL@aclrtLaunchKernel",
+            "pid": 1,
+            "tid": 10,
+            "ts": f"{t0 + 5}.0",
+            "dur": 2.0,
+            "args": {"Thread Id": 10, "connection_id": 201},
+        },
+        {
+            "ph": "X",
+            "name": "aclnnAddRmsNorm_AddRmsNorm",
+            "pid": 0,
+            "tid": 5,
+            "ts": f"{t0 + 10}.0",
+            "dur": 20.0,
+            "args": {
+                "Model Id": EAGER_MODEL_ID,
+                "Task Type": "AI_VECTOR_CORE",
+                "Physic Stream Id": 5,
+                "Task Id": 1,
+                "connection_id": 201,
+            },
+        },
+        # Uninstrumented launch (no enclosing op:* cpu_op)
+        {
+            "ph": "X",
+            "name": "AscendCL@aclrtLaunchKernel",
+            "pid": 1,
+            "tid": 10,
+            "ts": f"{t0 + 30}.0",
+            "dur": 2.0,
+            "args": {"Thread Id": 10, "connection_id": 202},
+        },
+        {
+            "ph": "X",
+            "name": "aclnnMatmul_MatMulV3Common_MatMulV3",
+            "pid": 0,
+            "tid": 5,
+            "ts": f"{t0 + 40}.0",
+            "dur": 150.0,
+            "args": {
+                "Model Id": EAGER_MODEL_ID,
+                "Task Type": "AI_CORE",
+                "Physic Stream Id": 5,
+                "Task Id": 2,
+                "connection_id": 202,
+            },
+        },
+        {
+            "ph": "X",
+            "cat": "cpu_op",
+            "name": "op:norm2",
+            "pid": 1,
+            "tid": 10,
+            "ts": f"{t0 + 190}.0",
+            "dur": 20.0,
+        },
+        {
+            "ph": "X",
+            "name": "AscendCL@aclrtLaunchKernel",
+            "pid": 1,
+            "tid": 10,
+            "ts": f"{t0 + 195}.0",
+            "dur": 2.0,
+            "args": {"Thread Id": 10, "connection_id": 203},
+        },
+        {
+            "ph": "X",
+            "name": "aclnnAddRmsNorm_AddRmsNorm",
+            "pid": 0,
+            "tid": 5,
+            "ts": f"{t0 + 200}.0",
+            "dur": 20.0,
+            "args": {
+                "Model Id": EAGER_MODEL_ID,
+                "Task Type": "AI_VECTOR_CORE",
+                "Physic Stream Id": 5,
+                "Task Id": 3,
+                "connection_id": 203,
+            },
+        },
+    ]
+    out_dir = _write_ascend_output(tmp_path, kernel_rows=kcsv_rows, trace_events=tevs)
+    parsed = parse_ascend_profiler_output(out_dir)
+
+    hw = _ascend_hardware()
+    costs = default_cost_registry(hbm_policy="logical_io_once")
+    sess = NpuAclprofTimelineSession(
+        run_id="eager-uncovered",
+        rank=0,
+        hardware=hw,
+        costs=costs,
+        output_dir=tmp_path,
+    )
+    erep = {
+        "ops": [
+            {
+                "trace_label": "op:norm1",
+                "op_name": "layernorm.rmsnorm",
+                "implementation": "ascend_rmsnorm",
+                "cost_rule": "rmsnorm.v1",
+                "iter_id": 1,
+                "layer_id": 0,
+                "occurrence": 0,
+                "error": None,
+            },
+            {
+                "trace_label": "op:norm2",
+                "op_name": "layernorm.rmsnorm",
+                "implementation": "ascend_rmsnorm",
+                "cost_rule": "rmsnorm.v1",
+                "iter_id": 1,
+                "layer_id": 0,
+                "occurrence": 0,
+                "error": None,
+            },
+        ],
+        "layers": [],
+        "analysis": {
+            "ops": [
+                {"trace_label": "op:norm1", "cost": {"useful_flops": 1000, "compute_type": "fp32_vector", "estimated_hbm_bytes": 4096}},
+                {"trace_label": "op:norm2", "cost": {"useful_flops": 1000, "compute_type": "fp32_vector", "estimated_hbm_bytes": 4096}},
+            ]
+        },
+    }
+    summary = sess.export_from_parsed(
+        parsed,
+        replays=[],
+        eager_sessions=[erep],
+        trace_path=tmp_path / "uncovered.trace.json.gz",
+        summary_path=tmp_path / "uncovered.summary.json",
+    )
+    assert summary["uncovered_kernel_count"] == 1
+    assert summary["uncovered_gpu_duration_ns"] == pytest.approx(150_000.0)
+    assert summary["uncovered_kernels"][0]["name"] == "aclnnMatmul_MatMulV3Common_MatMulV3"
+
+    # Also verify nccl_reduce_scatter.v1 collective rule used by HcclBackend
+    rs_op = OpRecord(
+        op_name="communication.token_reduce_scatter",
+        implementation="hccl_token_reduce_scatter",
+        cost_rule="nccl_reduce_scatter.v1",
+        iter_id=0,
+        layer_id=1,
+        occurrence=0,
+        inner_id=0,
+        trace_label="op:rs",
+        cpu_start_ns=0,
+        cpu_duration_ns=0,
+        error=None,
+        inputs={
+            "tensor": TensorDescription(
+                shape=(4096, 4096),
+                dtype="torch.bfloat16",
+                stride=(4096, 1),
+                device="npu:0",
+                logical_bytes=4096 * 4096 * 2,
+            )
+        },
+        outputs={
+            "return": TensorDescription(
+                shape=(512, 4096),
+                dtype="torch.bfloat16",
+                stride=(4096, 1),
+                device="npu:0",
+                logical_bytes=512 * 4096 * 2,
+            )
+        },
+        scalar_args={"ranks": (0, 1, 2, 3, 4, 5, 6, 7), "group_name": "hccl:8"},
+    )
+    rs_cost = costs.get("nccl_reduce_scatter.v1")(rs_op)
+    assert rs_cost.useful_flops == 0
+    assert rs_cost.communication is not None
+    assert rs_cost.communication.collective == "reduce_scatter_sum"
+    assert rs_cost.communication.total_bytes == 4096 * 4096 * 2
+    assert rs_cost.communication.world_size == 8
+    assert rs_cost.estimated_hbm_bytes == (4096 + 512) * 4096 * 2
+
+
+def test_mc2_aux_aicpu_coordinator_excluded_from_op_and_layer_span(tmp_path):
+    """Off-stream AI_CPU coordinator kernels (e.g. CANN MC2 AllGatherMatmulMc2AicpuKernel)
+    must not inflate op/layer duration or leak into uncovered_kernels, while standalone
+    AI_CPU ops remain intact."""
+    from tokenspeed_kernel.profile_costs import default_cost_registry
+
+    t0 = 3_000_000
+    kcsv_rows = [
+        # Aux AI_CPU coordinator on stream 5 waiting 4000 us before compute runs
+        {
+            "Device_id": "0",
+            "Model ID": str(EAGER_MODEL_ID),
+            "Task ID": "10",
+            "Stream ID": "5",
+            "Name": "AllGatherMatmulMc2AicpuKernel",
+            "Type": "AllGatherMatmulMc2AicpuKernel",
+            "OP State": "dynamic",
+            "Accelerator Core": "AI_CPU",
+            "Start Time(us)": f"{t0}.0",
+            "Duration(us)": "6000.0",
+        },
+        # Real MC2 compute kernel on stream 40 (1950 us)
+        {
+            "Device_id": "0",
+            "Model ID": str(EAGER_MODEL_ID),
+            "Task ID": "11",
+            "Stream ID": "40",
+            "Name": "AllGatherMatmul",
+            "Type": "AllGatherMatmul",
+            "OP State": "dynamic",
+            "Accelerator Core": "MIX_AIC",
+            "Start Time(us)": f"{t0 + 4000}.0",
+            "Duration(us)": "1950.0",
+            "aic_mac_ratio": "0.85",
+        },
+        # Standalone AI_CPU op on stream 40 (must be preserved)
+        {
+            "Device_id": "0",
+            "Model ID": str(EAGER_MODEL_ID),
+            "Task ID": "12",
+            "Stream ID": "40",
+            "Name": "aclnnIndex_IndexAiCpu_Index",
+            "Type": "Index",
+            "OP State": "dynamic",
+            "Accelerator Core": "AI_CPU",
+            "Start Time(us)": f"{t0 + 6100}.0",
+            "Duration(us)": "120.0",
+        },
+    ]
+    tevs = [
+        {
+            "ph": "X",
+            "cat": "cpu_op",
+            "name": "op:mc2",
+            "pid": 1,
+            "tid": 10,
+            "ts": f"{t0 - 10}.0",
+            "dur": 20.0,
+        },
+        {
+            "ph": "X",
+            "name": "AscendCL@aclrtLaunchKernel",
+            "pid": 1,
+            "tid": 10,
+            "ts": f"{t0 - 5}.0",
+            "dur": 1.0,
+            "args": {"Thread Id": 10, "connection_id": 301},
+        },
+        {
+            "ph": "X",
+            "name": "AscendCL@aclrtLaunchKernel",
+            "pid": 1,
+            "tid": 10,
+            "ts": f"{t0 - 2}.0",
+            "dur": 1.0,
+            "args": {"Thread Id": 10, "connection_id": 302},
+        },
+        {
+            "ph": "X",
+            "name": "AllGatherMatmulMc2AicpuKernel",
+            "pid": 0,
+            "tid": 5,
+            "ts": f"{t0}.0",
+            "dur": 6000.0,
+            "args": {
+                "Model Id": EAGER_MODEL_ID,
+                "Task Type": "AI_CPU",
+                "Physic Stream Id": 5,
+                "Task Id": 10,
+                "connection_id": 301,
+            },
+        },
+        {
+            "ph": "X",
+            "name": "AllGatherMatmul",
+            "pid": 0,
+            "tid": 40,
+            "ts": f"{t0 + 4000}.0",
+            "dur": 1950.0,
+            "args": {
+                "Model Id": EAGER_MODEL_ID,
+                "Task Type": "MIX_AIC",
+                "Physic Stream Id": 40,
+                "Task Id": 11,
+                "connection_id": 302,
+            },
+        },
+        {
+            "ph": "X",
+            "cat": "cpu_op",
+            "name": "op:aicpu_only",
+            "pid": 1,
+            "tid": 10,
+            "ts": f"{t0 + 20}.0",
+            "dur": 20.0,
+        },
+        {
+            "ph": "X",
+            "name": "AscendCL@aclrtLaunchKernel",
+            "pid": 1,
+            "tid": 10,
+            "ts": f"{t0 + 25}.0",
+            "dur": 1.0,
+            "args": {"Thread Id": 10, "connection_id": 303},
+        },
+        {
+            "ph": "X",
+            "name": "aclnnIndex_IndexAiCpu_Index",
+            "pid": 0,
+            "tid": 40,
+            "ts": f"{t0 + 6100}.0",
+            "dur": 120.0,
+            "args": {
+                "Model Id": EAGER_MODEL_ID,
+                "Task Type": "AI_CPU",
+                "Physic Stream Id": 40,
+                "Task Id": 12,
+                "connection_id": 303,
+            },
+        },
+    ]
+    out_dir = _write_ascend_output(tmp_path, kernel_rows=kcsv_rows, trace_events=tevs)
+    parsed = parse_ascend_profiler_output(out_dir)
+
+    hw = _ascend_hardware()
+    costs = default_cost_registry(hbm_policy="logical_io_once")
+    sess = NpuAclprofTimelineSession(
+        run_id="mc2-aicpu",
+        rank=0,
+        hardware=hw,
+        costs=costs,
+        output_dir=tmp_path,
+    )
+    erep = {
+        "ops": [
+            {
+                "trace_label": "op:mc2",
+                "op_name": "longcat.kda_input_mc2",
+                "implementation": "kda_input_mc2",
+                "cost_rule": "ascend_kda_mc2.v1",
+                "iter_id": 1,
+                "layer_id": 2,
+                "occurrence": 0,
+                "error": None,
+            },
+            {
+                "trace_label": "op:aicpu_only",
+                "op_name": "longcat.oe_append_lookup",
+                "implementation": "oe_append_lookup",
+                "cost_rule": "ascend_oe_lookup.v1",
+                "iter_id": 1,
+                "layer_id": 2,
+                "occurrence": 0,
+                "error": None,
+            },
+        ],
+        "layers": [
+            {
+                "trace_label": "layer:2",
+                "iter_id": 1,
+                "layer_id": 2,
+                "occurrence": 0,
+                "module_path": "model.layers.2",
+                "module_type": "Layer",
+                "error": None,
+            }
+        ],
+        "analysis": {
+            "ops": [
+                {
+                    "trace_label": "op:mc2",
+                    "cost": {
+                        "useful_flops": 584_115_552_256,
+                        "compute_type": "bf16_cube",
+                        "estimated_hbm_bytes": 195_035_136,
+                    },
+                },
+                {
+                    "trace_label": "op:aicpu_only",
+                    "cost": {
+                        "useful_flops": 0,
+                        "compute_type": None,
+                        "estimated_hbm_bytes": 4096,
+                    },
+                },
+            ]
+        },
+    }
+    summary = sess.export_from_parsed(
+        parsed,
+        replays=[],
+        eager_sessions=[erep],
+        trace_path=tmp_path / "mc2.trace.json.gz",
+        summary_path=tmp_path / "mc2.summary.json",
+    )
+    by_lbl = {row["trace_label"]: row for row in summary["scopes"]}
+    assert by_lbl["op:mc2"]["gpu_duration_ns"] == pytest.approx(1_950_000.0)
+    assert by_lbl["op:mc2"]["mfu_total"] == pytest.approx(
+        584_115_552_256 / (hw.compute_flops_per_second["bf16_cube"] * 1.95e-3),
+        rel=1e-4,
+    )
+    assert by_lbl["op:aicpu_only"]["gpu_duration_ns"] == pytest.approx(120_000.0)
+    # Layer span starts at t0+4000 (not t0 where aux AI_CPU waiter began)
+    assert by_lbl["layer:2"]["gpu_duration_ns"] == pytest.approx(2_220_000.0)
+    # Aux AI_CPU coordinator stays covered (not falsely reported as uncovered)
+    assert summary["uncovered_kernel_count"] == 0
+
+
+
