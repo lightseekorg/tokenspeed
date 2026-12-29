@@ -318,7 +318,10 @@ native embedding cache support, even when caching is disabled.
 Each rank allocates and pins its entire host buffer at startup. On NVIDIA,
 the encoder binds the buffer to the GPU's local NUMA node when the GPU
 reports one. On other accelerators, pinned allocator rounding can reduce
-the number of pages that fit in the budget.
+the number of pages that fit in the budget. On ROCm, a Host cache keeps
+`--host-pinned-memory auto` registering pinned memory instead of taking it
+from the GTT pool (see
+[pinned-memory registration](../configuration/scheduler-memory.md#pinned-memory-registration)).
 
 ### Optional: Send RVQ embeddings over HTTP
 
@@ -352,7 +355,11 @@ each Encoder send slot are capped at 1 MiB. The configured slot counts
 still bound the in-flight items; an item uses a slot until its copy completes.
 Host staging uses pinned memory on accelerators. This replaces the EPD
 receive-pool reservation in device memory. An A/B run that compares latency
-should pin the same logical KV cache capacity in both modes.
+should pin the same logical KV cache capacity in both modes. On ROCm, an
+Encoder's send ring and a Prefill's receive pools, which each rank pins
+whole at startup, keep `--host-pinned-memory auto` registering pinned memory
+instead of taking it from the GTT pool (see
+[pinned-memory registration](../configuration/scheduler-memory.md#pinned-memory-registration)).
 
 During HTTP-mode Prefill startup, all ranks initialize their KV peers before
 starting the EPD listeners. This allows the transfer library to finish

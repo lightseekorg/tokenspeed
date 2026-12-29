@@ -48,15 +48,21 @@ def use_http_rvq() -> bool:
     return True
 
 
+def receives_epd_embeddings(
+    disaggregation_mode: str, enable_external_encoder: bool
+) -> bool:
+    """Whether a server receives encoder embeddings: a prefill server, or an
+    aggregated one with an external encoder."""
+    return disaggregation_mode == "prefill" or (
+        disaggregation_mode == "null" and enable_external_encoder
+    )
+
+
 def is_epd_receive_node(server_args: ServerArgs, is_multimodal_active: bool) -> bool:
     """Only the embedding stage receives encoder payloads and owns their pool."""
     return (
-        (
-            server_args.disaggregation_mode == "prefill"
-            or (
-                server_args.disaggregation_mode == "null"
-                and server_args.enable_external_encoder
-            )
+        receives_epd_embeddings(
+            server_args.disaggregation_mode, server_args.enable_external_encoder
         )
         and is_multimodal_active
         and server_args.mapping.is_first_pp_rank
@@ -72,6 +78,33 @@ def recv_pool_geometry() -> tuple[int, int]:
     if n_slots <= 0 or slot_mb <= 0:
         return 0, 0
     return n_slots, slot_mb
+
+
+def receive_pools_on_host(
+    disaggregation_mode: str, enable_external_encoder: bool
+) -> bool:
+    """Whether a server's ranks may keep their receive pools
+    (``ReceivePools``) in pinned Host memory, which each pins whole at
+    startup: with the HTTP RVQ transport (``use_http_rvq``), as
+    ``TOKENSPEED_EPD_RECV_POOL_SLOTS`` slots of at most
+    ``RVQ_HTTP_MAX_SHARD_BYTES``. Otherwise the pools live in device memory or
+    are disabled. Only a multimodal model's first pipeline stage builds them
+    (``is_epd_receive_node``), which the launcher cannot tell before loading
+    the model, so this counts every rank of a receiving server.
+
+    Args:
+        disaggregation_mode: ``--disaggregation-mode``.
+        enable_external_encoder: ``--enable-external-encoder``.
+
+    Returns:
+        True on a server that receives RVQ embeddings over HTTP into enabled
+        receive pools.
+    """
+    return (
+        receives_epd_embeddings(disaggregation_mode, enable_external_encoder)
+        and recv_pool_geometry()[0] > 0
+        and use_http_rvq()
+    )
 
 
 def split_slot(slot_bytes: int, num_deepstack: int) -> tuple[int, int]:

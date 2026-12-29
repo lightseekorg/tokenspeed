@@ -81,6 +81,7 @@ from tokenspeed.runtime.execution.slot_state import (  # noqa: E402
     slot_state_image_bytes,
     unpack_slot_rows,
 )
+from tokenspeed.runtime.utils.launcher import HostPoolPinning  # noqa: E402
 
 # ----------------------------------------------------------------------
 # Fakes
@@ -344,6 +345,7 @@ def _build(
             l2_tier=l2_tier,
             host_ratio=1.5,  # 3 L2 LCM blocks over a 2-block device layout
             host_size_gb=0,
+            host_pool_pinning=HostPoolPinning.ALLOCATOR,
             snapshot_pool=(
                 _pool(snapshot_host_gb, max_retracted)
                 if snapshot_host_gb > 0
@@ -529,6 +531,7 @@ def test_constructor_requires_a_tier_and_resolves_the_pool_against_the_layout():
             l2_tier=True,
             host_ratio=1.0,
             host_size_gb=0,
+            host_pool_pinning=HostPoolPinning.ALLOCATOR,
             snapshot_pool=_pool(1e-3, 3),
             slot_state_exporters=None,
             io_backend="direct",
@@ -550,6 +553,7 @@ def test_constructor_requires_a_tier_and_resolves_the_pool_against_the_layout():
             l2_tier=True,
             host_ratio=1.0,
             host_size_gb=0,
+            host_pool_pinning=HostPoolPinning.ALLOCATOR,
             snapshot_pool=_pool(1e-3, 0),
             slot_state_exporters=(_SlotState(),),
             io_backend="direct",
@@ -1241,6 +1245,7 @@ def _round_trip_two_ranks(io_backend, executors):
                 l2_tier=True,
                 host_ratio=1.5,  # 3 L2 LCM blocks
                 host_size_gb=0,
+                host_pool_pinning=HostPoolPinning.ALLOCATOR,
                 snapshot_pool=_pool(3 * 8 / 1e9, 2),  # 3 compact Host parents of 8 B
                 slot_state_exporters=(slot_states[rank],),
                 io_backend=io_backend,

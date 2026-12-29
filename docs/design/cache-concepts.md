@@ -355,15 +355,15 @@ pages share parents by their group's packing.
 By default, Host allocations follow PyTorch's existing allocator configuration, including
 `PYTORCH_ALLOC_CONF` and its legacy `PYTORCH_CUDA_ALLOC_CONF` name. TokenSpeed
 never overrides an explicit registration method or thread count. Without one,
-NVIDIA keeps the original serial allocation policy, and ROCm defaults to
-parallel registration because it page-locks a large Host L2 faster than serial
-`hipHostMalloc`, most of all on hosts behind a virtualizing IOMMU. Every
+NVIDIA keeps the original serial allocation policy. On ROCm,
+`--host-pinned-memory` chooses how pinned memory is page-locked. Every
 migration of a registered page suspends the process's GPU queues while the
-driver revalidates the registration, so the registered buffers get transparent
-huge pages, which compaction does not move, and ROCm keeps `hipHostMalloc`
-where they cannot, where kernel NUMA balancing migrates them anyway, and where
-`HSA_USERPTR_FOR_PAGED_MEM=0` gives it GTT memory that never moves (see the
-server configuration's "Scheduler and memory" section).
+driver revalidates the registration, so by default ROCm takes pinned memory
+from the amdgpu GTT pool, which the kernel never moves, and registers the Host
+L2 and snapshot pools on transparent huge pages, which compaction does not
+move, only when the node's pools do not fit in that pool. The ranks make that
+choice together once the pools are sized and before any of them allocates
+one (see the server configuration's "Scheduler and memory" section).
 
 With the PyTorch allocator, L2 retains a 4 KiB-aligned tensor view when
 the Disk tier requires direct I/O alignment or when NVIDIA CUDA uses the

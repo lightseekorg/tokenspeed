@@ -68,6 +68,7 @@ if __name__ == "__main__":
     from tokenspeed.runtime.entrypoints import engine
 
     engine.configure_logger = engine._set_envs_and_config = lambda args: None
+    engine._set_pinned_host_default = lambda args: None
     engine.prepare_model_and_tokenizer = lambda *names: names
     engine.host_binary = lambda: os.environ["FAKE_HOST"]
     engine.launch_metrics_server = lambda args: None

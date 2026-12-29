@@ -215,6 +215,34 @@ def _parse_global_segment_size(value: Any) -> int:
     return int(value)
 
 
+def mooncake_store_protocol(extra_config: dict[str, Any]) -> str:
+    """The Mooncake Store's transport, ``tcp`` or ``rdma``: ``protocol`` in
+    ``--kvstore-storage-backend-extra-config``, else ``MOONCAKE_PROTOCOL``,
+    else ``tcp``."""
+    return str(extra_config.get("protocol", os.environ.get("MOONCAKE_PROTOCOL", "tcp")))
+
+
+def l3_registers_host_pool_over_rdma(
+    storage_backend: str | None, extra_config: str | None
+) -> bool:
+    """Whether the L3 tier registers the Host pool for RDMA: a Mooncake Store
+    over ``rdma``, whose client registers the whole pool with its transfer
+    engine when it connects (``l3_settings``).
+
+    Args:
+        storage_backend: ``--kvstore-storage-backend``.
+        extra_config: ``--kvstore-storage-backend-extra-config``.
+
+    Returns:
+        True for a Mooncake Store L3 over RDMA.
+    """
+    return (
+        storage_backend is not None
+        and storage_backend.strip().lower() == "mooncake"
+        and mooncake_store_protocol(parse_extra_config(extra_config)) == "rdma"
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class MooncakeStoreConfig:
     local_hostname: str
@@ -282,9 +310,7 @@ class MooncakeStoreConfig:
                     ),
                 )
             ),
-            protocol=str(
-                extra_config.get("protocol", os.environ.get("MOONCAKE_PROTOCOL", "tcp"))
-            ),
+            protocol=mooncake_store_protocol(extra_config),
             device_name=str(
                 extra_config.get("device_name", os.environ.get("MOONCAKE_DEVICE", ""))
             ),

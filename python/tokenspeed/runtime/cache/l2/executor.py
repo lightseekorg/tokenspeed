@@ -55,6 +55,7 @@ import os
 import threading
 import time
 from collections.abc import Callable, Iterable, Sequence
+from contextlib import nullcontext
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -78,6 +79,7 @@ from tokenspeed.runtime.cache.host_allocation import (
     host_register_enabled,
     pages_on_node,
     registered_host_bytes,
+    registered_pinned_allocations,
 )
 from tokenspeed.runtime.cache.host_storage import (
     HostCachePlan,
@@ -121,7 +123,8 @@ from tokenspeed.runtime.cache.transfer.ops import (
 from tokenspeed.runtime.cache.transfer.ownership import BlockOwnerTranslation
 from tokenspeed.runtime.execution.forward_step import get_is_capture_mode
 from tokenspeed.runtime.execution.slot_state import SlotStateExporter, SlotStateLayout
-from tokenspeed.runtime.utils import get_colorful_logger, get_device_module
+from tokenspeed.runtime.utils import get_colorful_logger, get_device_module, launcher
+from tokenspeed.runtime.utils.launcher import HostPoolPinning
 from tokenspeed.runtime.utils.pinned_host_observation import (
     trace_pinned_host_allocation,
 )
@@ -135,6 +138,8 @@ logger = get_colorful_logger(__name__)
 device_module = get_device_module()
 
 _HOST_MEM_HEADROOM_BYTES = 10 * (1024**3)
+# A GTT capacity no pool reaches: what a rank whose pools skip GTT reports.
+_UNBOUNDED_BYTES = 1 << 62
 
 
 def release_checkpoint_file_cache(
@@ -312,6 +317,77 @@ def _ranks_on_numa_node(numa_node: int | None, nprocs_per_node: int, cpu_group) 
     return int((nodes[start : start + nprocs_per_node] == local).sum().item())
 
 
+def _register_host_pools(
+    pinning: HostPoolPinning,
+    *,
+    pool_bytes: int,
+    headroom_bytes: int,
+    nprocs_per_node: int,
+    cpu_group,
+    log: bool,
+) -> bool:
+    """Whether this rank registers its Host pools instead of taking them with
+    its pinned allocator's own policy (``HostPoolPinning``).
+
+    Every rank joins both collectives before any allocates a pool, whatever
+    its node's launcher resolved, so the ranks decide alike: as if each node
+    pinned as much as the rank that pins the most, in the GTT pool with the
+    least room. A GTT pool whose capacity a rank cannot read has no room.
+
+    Args:
+        pinning: How the launcher left the choice.
+        pool_bytes: This rank's Host L2 and snapshot reservations.
+        headroom_bytes: Host memory each rank leaves free besides them.
+        nprocs_per_node: The ranks on this node.
+        cpu_group: The gloo group of every rank; None with a single rank.
+        log: Whether this rank logs the choice.
+
+    Raises:
+        ValueError: Under ``HostPoolPinning.GTT``, the node's pools do not fit
+            in the GTT pool; every rank raises it.
+    """
+    gtt_free = (
+        _UNBOUNDED_BYTES
+        if pinning is HostPoolPinning.ALLOCATOR
+        else launcher.gtt_free_bytes(launcher.DRM_CLASS_ROOT, launcher.TTM_PAGES_LIMIT)
+        or 0
+    )
+    largest_pool_bytes = -_min_over_ranks(-pool_bytes, cpu_group)
+    gtt_free = _min_over_ranks(gtt_free, cpu_group)
+    if pinning is HostPoolPinning.ALLOCATOR:
+        return False
+    node_pool_bytes = largest_pool_bytes * nprocs_per_node
+    node_headroom_bytes = headroom_bytes * nprocs_per_node
+    fits = launcher.host_pools_fit_gtt(
+        node_pool_bytes=node_pool_bytes,
+        node_headroom_bytes=node_headroom_bytes,
+        gtt_free_bytes=gtt_free,
+    )
+    pools = (
+        f"Host pools of a node's {nprocs_per_node} ranks "
+        f"({node_pool_bytes / (1 << 30):.1f} GiB, plus "
+        f"{node_headroom_bytes / (1 << 30):.1f} GiB headroom)"
+    )
+    gtt = f"the GTT pool's {gtt_free / (1 << 30):.1f} GiB free"
+    if pinning is HostPoolPinning.GTT and not fits:
+        raise ValueError(
+            f"--host-pinned-memory gtt: the {pools} do not fit in {gtt}. "
+            "Shrink the Host L2 (--kvstore-size, --kvstore-ratio), the "
+            "retraction snapshot pool (--retraction-snapshot-host-gb, "
+            "--retraction-snapshot-ratio) or --kvstore-host-headroom-gib, or "
+            "choose --host-pinned-memory auto, which registers pools that do "
+            "not fit, or register"
+        )
+    if log:
+        verdict = (
+            "so they come from the GTT pool"
+            if fits
+            else "so the ranks register them in parallel on huge pages"
+        )
+        logger.info(f"{pools} {'fit' if fits else 'do not fit'} in {gtt}, {verdict}")
+    return not fits
+
+
 def allocate_blob_arena(
     rows: int, nbytes: int, *, numa_node: int | None
 ) -> torch.Tensor:
@@ -339,6 +415,7 @@ class HostCacheExecutor:
         release_snapshot_on_sleep: bool,
         host_l2_allocator: HostL2Allocator | None,
         host_headroom_bytes: int | None = None,
+        host_pool_pinning: HostPoolPinning,
         snapshot_pool: RetractionPoolRequest,
         slot_state_exporters: Sequence[SlotStateExporter] | None,
         io_backend: str,
@@ -373,6 +450,8 @@ class HostCacheExecutor:
             host_register_serialize: Serialize both pools' registrations across workers.
             release_host_cache_on_sleep: Return local L2 pages on weight sleep.
             release_snapshot_on_sleep: Return idle snapshot pages on weight sleep.
+            host_pool_pinning: How the pools are page-locked, as the launcher
+                resolved it (``ServerArgs.host_pool_pinning``).
             snapshot_pool: The retraction snapshot pool's knobs as
                 ``ServerArgs`` resolved them, sized here against this
                 rank's layout (``resolve_retraction_pool``); a disabled
@@ -692,6 +771,19 @@ class HostCacheExecutor:
             if host_l2_allocator is None
             else 0
         )
+        # Collectives too, so they also run before check_host_memory.
+        register_pools = _register_host_pools(
+            host_pool_pinning,
+            pool_bytes=l2_pinned_bytes + pool_pinned_bytes,
+            headroom_bytes=host_headroom_bytes,
+            nprocs_per_node=nprocs_per_node,
+            cpu_group=world_cpu_group,
+            log=attn_tp_rank == 0,
+        )
+        pool_page_locking = (
+            registered_pinned_allocations if register_pools else nullcontext
+        )
+
         # An external L2 with no snapshot pool pins no ordinary Host memory,
         # even when the per-rank share is negative after headroom.
         if host_l2_allocator is None or pool_pinned_bytes:
@@ -722,7 +814,10 @@ class HostCacheExecutor:
             # Validate the shared packing before allocating either pinned pool.
             capacity = huffman_config.capacity(host_plan, total_parents=host_lcm_blocks)
         if l2_tier:
-            with trace_pinned_host_allocation("prefix_l2", l2_bytes):
+            with (
+                trace_pinned_host_allocation("prefix_l2", l2_bytes),
+                pool_page_locking(),
+            ):
                 self.host_storage = HostCacheStorage(
                     self.layout,
                     group_specs=contract.group_specs,
@@ -785,7 +880,10 @@ class HostCacheExecutor:
         self._snapshot_geometry = None
         self.blob_arena: torch.Tensor | None = None
         if snapshot_lcm_blocks:
-            with trace_pinned_host_allocation("retraction_snapshot", snapshot_bytes):
+            with (
+                trace_pinned_host_allocation("retraction_snapshot", snapshot_bytes),
+                pool_page_locking(),
+            ):
                 self.snapshot_storage = HostCacheStorage(
                     self.layout,
                     group_specs=contract.group_specs,
@@ -810,7 +908,10 @@ class HostCacheExecutor:
             )
             # One row per retracted request, indexed by the op's snapshot_slot.
             # The scheduler numbers slots from 1, like request-pool indices.
-            with trace_pinned_host_allocation("snapshot_slot_state", arena_bytes):
+            with (
+                trace_pinned_host_allocation("snapshot_slot_state", arena_bytes),
+                pool_page_locking(),
+            ):
                 self.blob_arena = allocate_blob_arena(
                     self.max_retracted_requests + 1,
                     self.blob_bytes,

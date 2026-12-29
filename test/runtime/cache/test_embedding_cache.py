@@ -26,9 +26,13 @@ from pathlib import Path
 import pytest
 import torch
 
-from tokenspeed.runtime.cache.embedding_cache import EmbeddingStorage
+from tokenspeed.runtime.cache.embedding_cache import (
+    EmbeddingStorage,
+    encoder_host_cache_enabled,
+)
 from tokenspeed.runtime.cache.l2 import embedding
 from tokenspeed.runtime.cache.l2.embedding import PAGE_BYTES
+from tokenspeed.runtime.utils.env import envs
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from ci_system.ci_register import register_cuda_ci
@@ -60,6 +64,23 @@ def test_capacity_is_whole_pages():
         storage = EmbeddingStorage(128, mib << 20, cpu)
         assert storage.host.page_count == pages
         assert storage.host.buffer.nbytes == pages * PAGE_BYTES
+
+
+@pytest.mark.parametrize("device_mb, host_mb", [(8, 2), (8, 0), (0, 2)])
+@pytest.mark.parametrize("mode", ["encode", "prefill", "null"])
+def test_encoder_host_cache_enabled_matches_the_encode_ranks_storage(
+    monkeypatch, device_mb, host_mb, mode
+):
+    # The launcher reads it to choose how ROCm pins Host memory, before any
+    # encode rank builds its storage from the same budgets.
+    monkeypatch.setenv(envs.TOKENSPEED_EPD_ENCODE_EMBED_CACHE_MB.name, str(device_mb))
+    monkeypatch.setenv(
+        envs.TOKENSPEED_EPD_ENCODE_EMBED_CACHE_DRAM_MB.name, str(host_mb)
+    )
+    storage = EmbeddingStorage(device_mb << 20, host_mb << 20, torch.device("cpu"))
+    assert encoder_host_cache_enabled(mode) == (
+        mode == "encode" and storage.host is not None
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires pinned memory")

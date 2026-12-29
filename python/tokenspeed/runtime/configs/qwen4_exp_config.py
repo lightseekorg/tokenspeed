@@ -22,6 +22,9 @@
 
 from __future__ import annotations
 
+import json
+from typing import TYPE_CHECKING
+
 import torch
 from transformers import PretrainedConfig
 
@@ -32,6 +35,9 @@ from tokenspeed.runtime.configs.qwen3_5_config import (
 )
 from tokenspeed.runtime.configs.qwen3_vision_config import Qwen3VLVisionConfig
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import FULL_ATTENTION
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.utils.server_args import ServerArgs
 
 QWEN4_MULTIMODAL_ARCHITECTURES = frozenset(
     {"Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration"}
@@ -368,6 +374,45 @@ def qwen4_moe_runtime_config(
         ):
             values["text_config"]["split_ngram_parts"] = raw_config["split_ngram_parts"]
     return config_class.from_dict(values)
+
+
+def ple_offload_enabled(server_args: ServerArgs) -> bool:
+    """Whether the served model keeps its PLE tables in pinned Host memory,
+    which each rank pins whole while it builds the model
+    (``materialize_ngram_table_on_host``).
+
+    The checkpoint's config and ``--hf-overrides`` can each set
+    ``ple_offload_embedding``; without either it is on only on NVIDIA
+    (``Qwen4ExpTextConfig``). So this loads the config as the ranks do
+    (``get_config``), which reads the checkpoint's metadata.
+
+    Args:
+        server_args: The launch arguments, with ``--model`` a local directory
+            or a hub id the ranks would load as is.
+
+    Returns:
+        True when the model's text config is a Qwen4-Exp one that offloads
+        its PLE tables.
+    """
+    # Imported here: hf_transformers_utils imports this module.
+    from tokenspeed.runtime.utils.hf_transformers_utils import (
+        get_config,
+        get_hf_text_config,
+    )
+
+    text_config = get_hf_text_config(
+        get_config(
+            server_args.model,
+            trust_remote_code=server_args.trust_remote_code,
+            revision=server_args.revision,
+            # `null` overrides nothing, as for the ranks.
+            model_override_args=json.loads(server_args.hf_overrides),
+            download_dir=server_args.download_dir,
+        )
+    )
+    return isinstance(text_config, Qwen4ExpTextConfig) and bool(
+        text_config.ple_offload_embedding
+    )
 
 
 __all__ = [

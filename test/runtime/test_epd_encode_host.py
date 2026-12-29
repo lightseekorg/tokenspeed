@@ -62,8 +62,10 @@ from tokenspeed.runtime.epd.encode_host import (  # noqa: E402
     SendRing,
     assign_encoded_embeddings,
     embedding_cache_bytes,
+    encode_send_ring_on_host,
 )
 from tokenspeed.runtime.epd.encode_worker import EncodeRequest  # noqa: E402
+from tokenspeed.runtime.epd.recv_pool import use_http_rvq  # noqa: E402
 from tokenspeed.runtime.multimodal.embedder import EncoderSpec  # noqa: E402
 from tokenspeed.runtime.multimodal.inputs import (  # noqa: E402
     Modality,
@@ -581,6 +583,32 @@ def test_the_cache_capacity_knobs(monkeypatch):
     monkeypatch.setenv(field.name, "-5")
     with pytest.raises(ValueError, match=field.name):
         embedding_cache_bytes(field)
+
+
+@pytest.mark.parametrize("transport", [None, "rdma", "http"])
+@pytest.mark.parametrize("mode", ["encode", "prefill", "null"])
+def test_encode_send_ring_on_host_matches_the_encode_ranks_ring(
+    monkeypatch, transport, mode
+):
+    # The launcher reads it to choose how ROCm pins Host memory, before any
+    # encode rank builds its ring for the same transport. The meta device
+    # stands in for the accelerator, which the ring leaves only for Host
+    # memory.
+    field = envs.TOKENSPEED_EPD_RVQ_TRANSPORT
+    if transport is None:
+        monkeypatch.delenv(field.name, raising=False)
+    else:
+        monkeypatch.setenv(field.name, transport)
+    ring = SendRing(
+        slots=2,
+        slot_bytes=1024,
+        deepstack=False,
+        device="meta",
+        http_rvq=use_http_rvq(),
+    )
+    assert encode_send_ring_on_host(mode) == (
+        mode == "encode" and ring.buffer.device.type == "cpu"
+    )
 
 
 def test_mixed_batch_publishes_hits_even_if_the_tower_fails():

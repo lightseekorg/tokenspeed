@@ -199,6 +199,7 @@ class TestL3FlatKvRoundTripTest:
                     l2_tier=True,
                     host_ratio=1.0,
                     host_size_gb=0,
+                    host_pool_pinning=self.executor_module.HostPoolPinning.ALLOCATOR,
                     snapshot_pool=RetractionPoolRequest(
                         host_gb=0,
                         ratio=0,
@@ -360,6 +361,7 @@ class TestL3FlatKvRoundTripTest:
             release_snapshot_on_sleep=False,
             draft_pool=draft_pool,
             l2_tier=True,
+            host_pool_pinning=self.executor_module.HostPoolPinning.ALLOCATOR,
             snapshot_pool=RetractionPoolRequest(
                 host_gb=0.0,
                 ratio=0.0,

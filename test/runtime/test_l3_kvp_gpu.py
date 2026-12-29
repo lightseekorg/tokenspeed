@@ -66,6 +66,7 @@ def exercise_owner(*, phase: str, rank: int, namespace: str) -> None:
         CacheRuntimeContract,
     )
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
+    from tokenspeed.runtime.utils.launcher import HostPoolPinning
 
     torch.cuda.set_device(rank)
     size = 4096
@@ -121,6 +122,7 @@ def exercise_owner(*, phase: str, rank: int, namespace: str) -> None:
         l2_tier=True,
         host_ratio=1,
         host_size_gb=0,
+        host_pool_pinning=HostPoolPinning.ALLOCATOR,
         snapshot_pool=RetractionPoolRequest(
             host_gb=0, ratio=0, max_retracted_requests=0, tail_lcm_blocks_per_request=0
         ),

@@ -123,6 +123,7 @@ def _exercise(
         CacheRuntimeContract,
     )
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
+    from tokenspeed.runtime.utils.launcher import HostPoolPinning
     from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
         TorchMemorySaverAdapter,
     )
@@ -233,6 +234,7 @@ def _exercise(
         release_host_cache_on_sleep=release_host_cache_on_sleep,
         release_snapshot_on_sleep=False,
         host_headroom_bytes=0,
+        host_pool_pinning=HostPoolPinning.ALLOCATOR,
         snapshot_pool=RetractionPoolRequest(
             host_gb=0,
             ratio=0.75,

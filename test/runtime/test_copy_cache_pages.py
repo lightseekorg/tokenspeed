@@ -432,6 +432,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
         from tokenspeed.runtime.layers.attention.kv_cache.hybrid_mha import (
             HybridMHATokenToKVPool,
         )
+        from tokenspeed.runtime.utils.launcher import HostPoolPinning
 
         # Six usable pages: the two prompts fill the Device. The hybrid MHA
         # pool over full-attention layers alone zeroes the pages a plan
@@ -474,6 +475,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
             l2_tier=True,
             host_ratio=1.0,
             host_size_gb=0,
+            host_pool_pinning=HostPoolPinning.ALLOCATOR,
             snapshot_pool=RetractionPoolRequest(
                 host_gb=0.0,
                 ratio=0.0,
@@ -778,6 +780,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
         from tokenspeed.runtime.layers.attention.kv_cache.hybrid_mha import (
             HybridMHATokenToKVPool,
         )
+        from tokenspeed.runtime.utils.launcher import HostPoolPinning
 
         group = "full_attention"
         layer_types = ("full_attention",) * 2
@@ -816,6 +819,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
             host_ratio=1.0,
             host_size_gb=0,
             # A pool as large as the Device; no slot state beside the pages.
+            host_pool_pinning=HostPoolPinning.ALLOCATOR,
             snapshot_pool=RetractionPoolRequest(
                 host_gb=0.0,
                 ratio=1.0,
@@ -1005,6 +1009,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
         from tokenspeed.runtime.layers.attention.kv_cache.hybrid_mha import (
             HybridMHATokenToKVPool,
         )
+        from tokenspeed.runtime.utils.launcher import HostPoolPinning
 
         group = "full_attention"
         layer_types = ("full_attention",) * 2
@@ -1043,6 +1048,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
             host_ratio=1.0,
             host_size_gb=0,
             # The restore below reads Host L2 back into a page.
+            host_pool_pinning=HostPoolPinning.ALLOCATOR,
             snapshot_pool=RetractionPoolRequest(
                 host_gb=0.0,
                 ratio=1.0,

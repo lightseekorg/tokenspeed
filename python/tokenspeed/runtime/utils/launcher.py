@@ -24,7 +24,9 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import enum
 import logging
+import mmap
 import os
 import re
 import socket
@@ -99,7 +101,7 @@ _HOST_REGISTRATION_OPTIONS = (
     "pinned_use_hip_host_register",
     "pinned_num_register_threads",
 )
-# hipHostMalloc page-locks a large buffer serially; malloc plus parallel
+# Paged hipHostMalloc page-locks a large buffer serially; malloc plus parallel
 # hipHostRegister is faster, most of all on cloud VMs behind a virtualizing
 # IOMMU, where serial allocation of a large Host L2 can hold startup for a long
 # time.
@@ -109,13 +111,47 @@ ROCM_HOST_REGISTRATION_DEFAULT = (
 )
 # ROCr's HSA_USERPTR_FOR_PAGED_MEM=0 makes hipHostMalloc take pinned memory
 # from the amdgpu GTT pool: pages the driver allocates itself, which the kernel
-# never moves. Registered buffers (malloc plus hipHostRegister) are private
-# anonymous pages that the GPU driver tracks without pinning them; whenever the
-# kernel moves one, by NUMA balancing or compaction, it suspends all of the
-# process's queues while it revalidates the registered range. Registration
-# ignores the variable, so setting it is a choice of hipHostMalloc. The pool
-# is about half the host's memory.
+# never moves. Registered buffers (malloc plus hipHostRegister), and paged
+# hipHostMalloc without the variable, are private anonymous pages that the GPU
+# driver tracks without pinning them; whenever the kernel moves one, by NUMA
+# balancing or compaction, it suspends all of the process's queues while it
+# revalidates the registered range. Registration ignores the variable, so
+# setting it explicitly is a choice of hipHostMalloc. The pool is about half
+# the host's memory (ttm's pages_limit), shared by all of its GPUs and
+# processes.
 ROCM_GTT_HOST_MEMORY = ("HSA_USERPTR_FOR_PAGED_MEM", "0")
+DRM_CLASS_ROOT = Path("/sys/class/drm")
+TTM_PAGES_LIMIT = Path("/sys/module/ttm/parameters/pages_limit")
+
+
+# --host-pinned-memory: how ROCm page-locks pinned Host memory
+# (set_pinned_allocator_default).
+HOST_PINNED_MEMORY_CHOICES = ("auto", "gtt", "register")
+
+
+class HostPoolPinning(enum.Enum):
+    """How a rank page-locks its Host L2 and retraction snapshot pools.
+
+    ``ALLOCATOR``: with the pinned allocator's policy as the launcher left it,
+    like every other pinned block.
+
+    ``GTT_WHEN_FITS`` (``--host-pinned-memory auto`` where it chooses GTT):
+    every pinned block comes from the GTT pool, which the kernel never moves,
+    and the pools do too when all of a node's ranks' pools fit in its free
+    capacity. Otherwise the ranks register their pools in parallel on huge
+    pages. They choose once the pools are sized, before any rank allocates
+    one (``host_pools_fit_gtt``).
+
+    ``GTT`` (``--host-pinned-memory gtt``): every pinned block, the pools
+    included, comes from the GTT pool; the ranks refuse to start, before any
+    allocates a pool, when the node's pools do not fit in it.
+    """
+
+    ALLOCATOR = "allocator"
+    GTT_WHEN_FITS = "gtt_when_fits"
+    GTT = "gtt"
+
+
 # Registered pinned buffers (malloc plus hipHostRegister) are private anonymous
 # pages that the GPU driver tracks without pinning them. Whenever the kernel
 # moves one of them, it suspends all of the process's queues while it
@@ -255,6 +291,69 @@ def kernel_supports_madv_collapse(osrelease_path: str) -> bool:
     )
 
 
+def gtt_free_bytes(drm_root: Path, pages_limit_path: Path) -> int | None:
+    """Return how much more memory the amdgpu GTT pool can give.
+
+    GTT ``hipHostMalloc`` (``ROCM_GTT_HOST_MEMORY``) draws from this pool. Each
+    amdgpu device reports the pool's size and its own use; one ttm page limit
+    caps the devices together, and the driver refuses a GPU process's GTT
+    allocation past it. So the free capacity is the smaller of that limit and
+    the devices' sizes, less what all of them use.
+
+    Args:
+        drm_root: The ``/sys/class/drm`` directory.
+        pages_limit_path: ttm's ``pages_limit`` module parameter, in pages; a
+            kernel without it leaves the devices' sizes as the limit.
+
+    Returns:
+        The free bytes, or None when no amdgpu device reports a GTT pool or
+        a counter of one that does, or the page limit, cannot be read. The
+        ranks then all count no room rather than some failing alone.
+    """
+    totals, used = [], 0
+    devices = {path.resolve() for path in drm_root.glob("card*/device")}
+    try:
+        for device in sorted(devices):
+            try:
+                total = int((device / "mem_info_gtt_total").read_text())
+            except FileNotFoundError:
+                # Not an amdgpu device with a GTT pool.
+                continue
+            totals.append(total)
+            used += int((device / "mem_info_gtt_used").read_text())
+        if not totals:
+            return None
+        limit = min(totals)
+        try:
+            limit = min(limit, int(pages_limit_path.read_text()) * mmap.PAGESIZE)
+        except FileNotFoundError:
+            pass
+    except (OSError, ValueError):
+        return None
+    return max(0, limit - used)
+
+
+def host_pools_fit_gtt(
+    *, node_pool_bytes: int, node_headroom_bytes: int, gtt_free_bytes: int
+) -> bool:
+    """Return whether a node's Host pools fit in the GTT pool.
+
+    They fit when the GTT pool's free capacity holds them with the ranks'
+    headroom to spare for the other pinned blocks, which come from it too.
+
+    Args:
+        node_pool_bytes: The Host L2 and snapshot pools of all the node's
+            ranks, as the pinned allocator reserves them.
+        node_headroom_bytes: The Host memory the node's ranks leave free for
+            everything else (``--kvstore-host-headroom-gib`` each).
+        gtt_free_bytes: ``gtt_free_bytes`` before any rank allocated a pool.
+
+    Returns:
+        True when the pools and the headroom fit.
+    """
+    return node_pool_bytes + node_headroom_bytes <= gtt_free_bytes
+
+
 def _with_rocm_registration_tunable(tunables: str) -> str | None:
     """``tunables`` (a ``GLIBC_TUNABLES`` value) backing malloc with huge pages,
     or None when it sets ``glibc.malloc.hugetlb`` to keep 4 KiB pages. A set
@@ -269,26 +368,328 @@ def _with_rocm_registration_tunable(tunables: str) -> str | None:
     return ":".join([*entries, f"{name}={value}"])
 
 
-def set_pinned_allocator_default() -> None:
+def _explicit_host_register(config: str) -> bool | None:
+    """The registration switch ``config`` (a PyTorch allocator configuration)
+    sets in either spelling, the last one winning, or None when it sets none."""
+    values = re.findall(r"pinned_use_(?:cuda|hip)_host_register\s*:\s*(\w+)", config)
+    return values[-1] == "True" if values else None
+
+
+def _native_allocator_backend(config: str) -> bool:
+    """Whether ``config`` (a PyTorch allocator configuration) keeps the native
+    caching allocator, the last ``backend`` setting winning."""
+    backends = re.findall(r"(?:^|,)\s*backend\s*:\s*(\w+)", config)
+    return not backends or backends[-1] == "native"
+
+
+def _pinned_outside_pool_fit(
+    config: str,
+    *,
+    encoder_host_cache: bool,
+    encode_send_ring: bool,
+    receive_pools: bool,
+    kv_offload: bool,
+    memory_saver: bool,
+    ple_offload: Callable[[], bool],
+) -> bool:
+    """Whether a rank pins a large buffer whole that the Host pools' GTT fit
+    check (``host_pools_fit_gtt``) does not count: an encode rank's Host
+    embedding cache or HTTP RVQ send ring, the HTTP RVQ receive pools of a
+    rank that receives encoder embeddings, the Host regions of KV offloading,
+    offloaded PLE tables, all pinned at startup; the memory saver's Host
+    backups of the weights (per policy) and of persistent runtime buffers,
+    which it allocates with ``hipHostMalloc`` at a release; or a pinned
+    reserve segment that ``config`` (a PyTorch allocator configuration)
+    sets, the last setting winning, which the allocator takes on its first
+    pinned allocation. Any of them could overrun the GTT pool with no
+    registration to fall back on. ``ple_offload`` loads the model's config,
+    so it is asked last."""
+    reserves = re.findall(r"pinned_reserve_segment_size_mb\s*:\s*(\d+)", config)
+    return (
+        encoder_host_cache
+        or encode_send_ring
+        or receive_pools
+        or kv_offload
+        or memory_saver
+        or (bool(reserves) and int(reserves[-1]) > 0)
+        or ple_offload()
+    )
+
+
+def _gtt_covers(node_headroom_bytes: int) -> bool:
+    """Whether the GTT pool has room, and at least the node's ranks' headroom
+    for the pinned blocks outside the Host pools (staging buffers and the
+    like), which ``auto`` takes from it without any other check."""
+    free = gtt_free_bytes(DRM_CLASS_ROOT, TTM_PAGES_LIMIT) or 0
+    return free > 0 and free >= node_headroom_bytes
+
+
+@dataclasses.dataclass(frozen=True)
+class RocmPinnedHost:
+    """What the launcher sets up for a ROCm engine's pinned Host memory.
+
+    Attributes:
+        pinning: How the ranks page-lock their Host pools.
+        registration_options: Pinned-allocator options to append to the
+            allocator configuration.
+        glibc_tunables: The ranks' ``GLIBC_TUNABLES``, or None to keep it.
+        gtt: Whether hipHostMalloc takes GTT memory
+            (``ROCM_GTT_HOST_MEMORY``).
+    """
+
+    pinning: HostPoolPinning
+    registration_options: tuple[str, ...]
+    glibc_tunables: str | None
+    gtt: bool
+
+
+def resolve_rocm_pinned_host(
+    host_pinned_memory: str,
+    *,
+    config: str,
+    environ: EnvironmentMapping[str, str],
+    encoder_host_cache: bool,
+    encode_send_ring: bool,
+    receive_pools: bool,
+    kv_offload: bool,
+    memory_saver: bool,
+    host_pool_external_dma: bool,
+    ple_offload: Callable[[], bool],
+    node_headroom_bytes: int,
+) -> RocmPinnedHost:
+    """Resolve ``--host-pinned-memory`` against the explicit environment.
+
+    ``auto``, where this host can back registered buffers with transparent
+    huge pages and no setting below is explicit, takes every pinned block from
+    the GTT pool and lets the ranks register their Host pools when the node's
+    pools do not fit in it (``HostPoolPinning.GTT_WHEN_FITS``); with no GTT pool
+    to take or one too small for the node's headroom (``_gtt_covers``), an
+    allocator backend other than the native one, Host pools that a NIC or a
+    disk reads and writes directly (``host_pool_external_dma``), or a large
+    buffer pinned whole that the fit check does not count
+    (``_pinned_outside_pool_fit``), it registers every buffer in parallel
+    (``ROCM_HOST_REGISTRATION_DEFAULT``) on huge pages
+    (``ROCM_HOST_REGISTRATION_TUNABLE``). Huge pages need a THP policy of
+    ``always`` or ``madvise``, glibc 2.35 or later and a kernel with
+    ``MADV_COLLAPSE``, with kernel NUMA balancing off, since it migrates huge
+    pages too (see ``NUMA_BALANCING_SYSCTL``). ``auto`` keeps PyTorch's
+    ``hipHostMalloc`` elsewhere, and the user's choice when the allocator
+    configuration sets a registration option, ``HSA_USERPTR_FOR_PAGED_MEM`` is
+    set (``0`` takes GTT memory, any other value registers every buffer as
+    above), or ``GLIBC_TUNABLES`` sets ``glibc.malloc.hugetlb=0``.
+
+    ``gtt`` takes every pinned block, the pools included, from the GTT pool
+    (``HostPoolPinning.GTT``), where another driver's RDMA registration of the
+    pools can fail and the Disk tier copies through bounce buffers.
+    ``register`` registers every buffer in parallel, on huge pages where the
+    THP policy and glibc allow.
+
+    Args:
+        host_pinned_memory: One of ``HOST_PINNED_MEMORY_CHOICES``.
+        config: The PyTorch allocator configuration the ranks start with.
+        environ: The launcher's environment.
+        encoder_host_cache: Whether the ranks are encode ranks that keep a
+            Host embedding cache (``encoder_host_cache_enabled``).
+        encode_send_ring: Whether the ranks are encode ranks that keep their
+            send ring in pinned Host memory (``encode_send_ring_on_host``).
+        receive_pools: Whether the ranks receive encoder embeddings into
+            receive pools in pinned Host memory (``receive_pools_on_host``).
+        kv_offload: Whether the ranks offload KV to pinned Host regions
+            (``--kv-offload-config``).
+        memory_saver: Whether the ranks run the memory saver
+            (``--enable-memory-saver``), which backs up weights (per
+            ``--weight-memory-policy``) and persistent runtime buffers in
+            Host memory with ``hipHostMalloc`` on ROCm when it releases them.
+        host_pool_external_dma: Whether a NIC or a disk reads and writes the
+            Host pools directly: peer prefix sharing and a Mooncake L3 over
+            RDMA register them for RDMA, and the Disk tier moves their pages
+            with direct I/O. Both pin the pages, which the kernel refuses for
+            GTT mappings (``VM_PFNMAP | VM_IO``).
+        ple_offload: Returns whether the model keeps its PLE tables in
+            pinned Host memory (``ple_offload_enabled``). It loads the
+            model's config, so only ``auto`` calls it, and only when nothing
+            else has decided.
+        node_headroom_bytes: The Host memory the node's ranks leave free for
+            everything else (``--kvstore-host-headroom-gib`` each).
+
+    Returns:
+        What to set up.
+
+    Raises:
+        ValueError: An explicit setting in ``config`` or ``environ``
+            contradicts an explicit ``gtt`` or ``register``, ``gtt`` finds no
+            GTT pool, or ``register`` finds an allocator without the
+            registration option.
+    """
+    gtt_name, gtt_value = ROCM_GTT_HOST_MEMORY
+    paged_mem = environ.get(gtt_name)
+    register = _explicit_host_register(config)
+    tunables = _with_rocm_registration_tunable(environ.get("GLIBC_TUNABLES", ""))
+    if host_pinned_memory == "gtt":
+        if paged_mem not in (None, gtt_value):
+            raise ValueError(
+                f"--host-pinned-memory gtt takes GTT memory, which "
+                f"{gtt_name}={paged_mem} turns off: unset it or set it to "
+                f"{gtt_value}, or choose --host-pinned-memory register"
+            )
+        if register:
+            raise ValueError(
+                "--host-pinned-memory gtt takes GTT memory, but the PyTorch "
+                f"allocator configuration registers pinned memory ({config}): "
+                "remove the registration option, or choose "
+                "--host-pinned-memory register"
+            )
+        if gtt_free_bytes(DRM_CLASS_ROOT, TTM_PAGES_LIMIT) is None:
+            raise ValueError(
+                "--host-pinned-memory gtt takes GTT memory, but no amdgpu "
+                f"device under {DRM_CLASS_ROOT} reports a readable GTT pool: "
+                "choose --host-pinned-memory auto or register"
+            )
+        return RocmPinnedHost(HostPoolPinning.GTT, (), None, gtt=True)
+    if host_pinned_memory == "register":
+        if paged_mem == gtt_value:
+            raise ValueError(
+                f"--host-pinned-memory register registers pinned memory, but "
+                f"{gtt_name}={gtt_value} asks for GTT memory: unset it, or "
+                "choose --host-pinned-memory gtt"
+            )
+        if register is False:
+            raise ValueError(
+                "--host-pinned-memory register registers pinned memory, but "
+                f"the PyTorch allocator configuration turns it off ({config}): "
+                "remove that option, or choose --host-pinned-memory gtt"
+            )
+        if not _supports_allocator_setting(ROCM_HOST_REGISTRATION_DEFAULT[0]):
+            raise ValueError(
+                "--host-pinned-memory register needs a PyTorch allocator that "
+                f"parses {ROCM_HOST_REGISTRATION_DEFAULT[0]}"
+            )
+        # Keep the user's own registration switch and thread count.
+        options = tuple(
+            option
+            for option, explicit in zip(
+                ROCM_HOST_REGISTRATION_DEFAULT,
+                (register is not None, "pinned_num_register_threads" in config),
+            )
+            if not explicit
+        )
+        huge_pages = transparent_huge_pages_enabled(
+            THP_SYSFS_ROOT
+        ) and glibc_supports_hugetlb_tunable(os.confstr("CS_GNU_LIBC_VERSION") or "")
+        return RocmPinnedHost(
+            HostPoolPinning.ALLOCATOR,
+            options,
+            tunables if huge_pages else None,
+            gtt=False,
+        )
+    if host_pinned_memory != "auto":
+        raise ValueError(
+            f"--host-pinned-memory must be one of {HOST_PINNED_MEMORY_CHOICES}, "
+            f"not {host_pinned_memory!r}"
+        )
+    keep = RocmPinnedHost(HostPoolPinning.ALLOCATOR, (), None, gtt=False)
+    if (
+        any(option in config for option in _HOST_REGISTRATION_OPTIONS)
+        or paged_mem == gtt_value
+        or tunables is None
+        or numa_balancing_enabled(NUMA_BALANCING_SYSCTL)
+        or not transparent_huge_pages_enabled(THP_SYSFS_ROOT)
+        or not glibc_supports_hugetlb_tunable(os.confstr("CS_GNU_LIBC_VERSION") or "")
+        or not kernel_supports_madv_collapse(KERNEL_OSRELEASE)
+        or not _supports_allocator_setting(ROCM_HOST_REGISTRATION_DEFAULT[0])
+    ):
+        return keep
+    # A GTT pool with no room left (or none reported) keeps registration, and
+    # so does another allocator backend: the ranks' registration scope
+    # (registered_pinned_allocations) reads the native allocator's settings.
+    # So do Host pools that a NIC or a disk reads and writes directly, since
+    # the kernel cannot pin GTT pages for them, and a buffer that the pools'
+    # fit check cannot cover, asked last since the PLE check loads the
+    # model's config.
+    if (
+        paged_mem is None
+        and _native_allocator_backend(config)
+        and not host_pool_external_dma
+        and _gtt_covers(node_headroom_bytes)
+        and not _pinned_outside_pool_fit(
+            config,
+            encoder_host_cache=encoder_host_cache,
+            encode_send_ring=encode_send_ring,
+            receive_pools=receive_pools,
+            kv_offload=kv_offload,
+            memory_saver=memory_saver,
+            ple_offload=ple_offload,
+        )
+    ):
+        return RocmPinnedHost(HostPoolPinning.GTT_WHEN_FITS, (), tunables, gtt=True)
+    return RocmPinnedHost(
+        HostPoolPinning.ALLOCATOR, ROCM_HOST_REGISTRATION_DEFAULT, tunables, gtt=False
+    )
+
+
+def set_pinned_allocator_default(
+    host_pinned_memory: str,
+    *,
+    encoder_host_cache: bool,
+    encode_send_ring: bool,
+    receive_pools: bool,
+    kv_offload: bool,
+    memory_saver: bool,
+    host_pool_external_dma: bool,
+    ple_offload: Callable[[], bool],
+    node_headroom_bytes: int,
+) -> HostPoolPinning:
     """Default the pinned host allocator for fresh worker processes.
 
     Large pinned buffers take exact sizes. A helper thread checks freed
     blocks' events: when the forward thread checks them itself, for its
     per-step staging copies, a CUDA host function in flight (the captured
     grammar fill) can hold its ``cudaEventQuery`` for tens of milliseconds.
-    On ROCm, buffers are also page-locked by parallel registration
-    (``ROCM_HOST_REGISTRATION_DEFAULT``) backed by transparent huge pages
-    (``ROCM_HOST_REGISTRATION_TUNABLE`` in ``GLIBC_TUNABLES``), unless any
-    registration option is set, hipHostMalloc is asked for GTT memory
-    (``ROCM_GTT_HOST_MEMORY``), kernel NUMA balancing is on,
-    ``GLIBC_TUNABLES`` already sets ``glibc.malloc.hugetlb=0``, or this host
-    cannot give the buffers huge pages: a THP policy other than ``always`` or
-    ``madvise``, glibc before 2.35, or a kernel without ``MADV_COLLAPSE`` (see
-    ``NUMA_BALANCING_SYSCTL`` and ``KERNEL_OSRELEASE``). Each setting applies
-    only where the native allocator parses it.
+    On ROCm, ``host_pinned_memory`` chooses how pinned memory is page-locked
+    (``resolve_rocm_pinned_host``). Each setting applies only where the
+    native allocator parses it.
+
+    Args:
+        host_pinned_memory: ``--host-pinned-memory``, one of
+            ``HOST_PINNED_MEMORY_CHOICES``; NVIDIA takes only ``auto``.
+        encoder_host_cache: Whether the ranks are encode ranks that keep a
+            Host embedding cache (``encoder_host_cache_enabled``).
+        encode_send_ring: Whether the ranks are encode ranks that keep their
+            send ring in pinned Host memory (``encode_send_ring_on_host``).
+        receive_pools: Whether the ranks receive encoder embeddings into
+            receive pools in pinned Host memory (``receive_pools_on_host``).
+        kv_offload: Whether the ranks offload KV to pinned Host regions
+            (``--kv-offload-config``).
+        memory_saver: Whether the ranks run the memory saver
+            (``--enable-memory-saver``), which backs up weights (per
+            ``--weight-memory-policy``) and persistent runtime buffers in
+            Host memory with ``hipHostMalloc`` on ROCm when it releases them.
+        host_pool_external_dma: Whether a NIC or a disk reads and writes the
+            Host pools directly: peer prefix sharing and a Mooncake L3 over
+            RDMA register them for RDMA, and the Disk tier moves their pages
+            with direct I/O. Both pin the pages, which the kernel refuses for
+            GTT mappings (``VM_PFNMAP | VM_IO``).
+        ple_offload: Returns whether the model keeps its PLE tables in
+            pinned Host memory (``ple_offload_enabled``); only ROCm's
+            ``auto`` calls it (``resolve_rocm_pinned_host``).
+        node_headroom_bytes: The Host memory the node's ranks leave free for
+            everything else (``--kvstore-host-headroom-gib`` each).
+
+    Returns:
+        How the ranks page-lock their Host pools.
+
+    Raises:
+        ValueError: The choice does not apply to this platform or contradicts
+            an explicit setting (``resolve_rocm_pinned_host``).
     """
     import torch
 
+    if not torch.version.hip and host_pinned_memory != "auto":
+        raise ValueError(
+            f"--host-pinned-memory {host_pinned_memory} chooses how ROCm "
+            "page-locks Host memory; on NVIDIA leave it at auto and set the "
+            "PyTorch allocator configuration instead"
+        )
     # PyTorch reads the first defined variable in this order.
     key = next(
         (
@@ -303,6 +704,23 @@ def set_pinned_allocator_default() -> None:
         "PYTORCH_ALLOC_CONF",
     )
     config = os.environ.get(key, "").strip().rstrip(",")
+    rocm = (
+        resolve_rocm_pinned_host(
+            host_pinned_memory,
+            config=config,
+            environ=os.environ,
+            encoder_host_cache=encoder_host_cache,
+            encode_send_ring=encode_send_ring,
+            receive_pools=receive_pools,
+            kv_offload=kv_offload,
+            memory_saver=memory_saver,
+            host_pool_external_dma=host_pool_external_dma,
+            ple_offload=ple_offload,
+            node_headroom_bytes=node_headroom_bytes,
+        )
+        if torch.version.hip
+        else None
+    )
     added = False
     for default in (
         "pinned_max_round_threshold_mb:1024",
@@ -313,26 +731,40 @@ def set_pinned_allocator_default() -> None:
         ):
             config = f"{config},{default}" if config else default
             added = True
-    tunables = None
-    if (
-        torch.version.hip
-        and not any(option in config for option in _HOST_REGISTRATION_OPTIONS)
-        and os.environ.get(ROCM_GTT_HOST_MEMORY[0]) != ROCM_GTT_HOST_MEMORY[1]
-        and not numa_balancing_enabled(NUMA_BALANCING_SYSCTL)
-        and transparent_huge_pages_enabled(THP_SYSFS_ROOT)
-        and glibc_supports_hugetlb_tunable(os.confstr("CS_GNU_LIBC_VERSION") or "")
-        and kernel_supports_madv_collapse(KERNEL_OSRELEASE)
-    ):
-        tunables = _with_rocm_registration_tunable(os.environ.get("GLIBC_TUNABLES", ""))
-    if tunables is not None and _supports_allocator_setting(
-        ROCM_HOST_REGISTRATION_DEFAULT[0]
-    ):
-        config = ",".join(filter(None, (config, *ROCM_HOST_REGISTRATION_DEFAULT)))
+    if rocm is None:
+        if added:
+            os.environ[key] = config
+        return HostPoolPinning.ALLOCATOR
+    if rocm.registration_options:
+        config = ",".join(filter(None, (config, *rocm.registration_options)))
         added = True
-        # Workers read it when they start; this process's malloc keeps its own.
-        os.environ["GLIBC_TUNABLES"] = tunables
     if added:
         os.environ[key] = config
+    if rocm.glibc_tunables is not None:
+        # Workers read it when they start; this process's malloc keeps its own.
+        os.environ["GLIBC_TUNABLES"] = rocm.glibc_tunables
+    gtt_name, gtt_value = ROCM_GTT_HOST_MEMORY
+    if rocm.gtt:
+        os.environ.setdefault(gtt_name, gtt_value)
+    if rocm.pinning is HostPoolPinning.GTT_WHEN_FITS:
+        logger.info(
+            f"Pinned Host memory comes from the GTT pool ({gtt_name}={gtt_value}); "
+            "the ranks register their Host L2 and snapshot pools in parallel "
+            "instead when the node's pools do not fit in it"
+        )
+    elif rocm.pinning is HostPoolPinning.GTT:
+        logger.info(
+            f"Pinned Host memory comes from the GTT pool ({gtt_name}={gtt_value}), "
+            "the Host L2 and snapshot pools included"
+        )
+    elif host_pinned_memory == "register" and numa_balancing_enabled(
+        NUMA_BALANCING_SYSCTL
+    ):
+        logger.warning(
+            "--host-pinned-memory register with kernel NUMA balancing on: "
+            "migrations of registered pages suspend the GPU queues"
+        )
+    return rocm.pinning
 
 
 def warn_rocm_numa_balancing() -> None:

@@ -312,10 +312,10 @@ def host_register_enabled() -> bool:
 def pinned_pages_movable() -> bool:
     """Whether the PyTorch pinned allocator's buffers are movable host pages.
 
-    True when the allocator page-locks by registration (the ROCm launcher's
-    default, ``ROCM_HOST_REGISTRATION_DEFAULT`` in
-    ``tokenspeed.runtime.utils.launcher``) on a platform whose registered
-    pages the kernel can still migrate.
+    True when the allocator page-locks by registration
+    (``ROCM_HOST_REGISTRATION_DEFAULT`` in ``tokenspeed.runtime.utils.launcher``,
+    or ``registered_pinned_allocations``) on a platform whose registered pages
+    the kernel can still migrate.
     """
     import torch
     from tokenspeed_kernel.platform import current_platform
@@ -332,6 +332,63 @@ def pinned_pages_movable() -> bool:
             settings.get("pinned_use_hip_host_register", False),
         )
     )
+
+
+@contextmanager
+def registered_pinned_allocations() -> Iterator[None]:
+    """Page-lock the pinned allocator's new blocks by parallel registration
+    inside the block, then restore the process's registration settings.
+
+    The ROCm ranks choose this for their Host pools when the node's pools do
+    not fit in the GTT pool (``HostPoolPinning.GTT_WHEN_FITS`` in
+    ``tokenspeed.runtime.utils.launcher``, which needs the native allocator);
+    every other pinned block keeps coming from it. The settings are
+    process-wide, so the caller allocates nothing else pinned meanwhile;
+    PyTorch records how it page-locked each block and frees it the same way.
+    A cached block reused inside the scope keeps its own backing
+    (``allocate_host_buffer`` checks it).
+    """
+    import torch
+
+    # Imported here: tokenspeed.runtime.utils imports this module.
+    from tokenspeed.runtime.utils import launcher
+
+    settings = torch.cuda.memory._snapshot()["allocator_settings"]
+    config = settings.get("PYTORCH_CUDA_ALLOC_CONF")
+    if config is None:
+        config = settings["PYTORCH_HIP_ALLOC_CONF"]
+    # PyTorch keeps a trailing comma it accepted, but refuses an empty entry.
+    config = (config or "").strip().rstrip(",")
+    registered = settings.get(
+        "pinned_use_cuda_host_register",
+        settings.get("pinned_use_hip_host_register", False),
+    )
+    threads = settings["pinned_num_register_threads"]
+    # Each update parses a whole configuration, so both carry the live one to
+    # keep its other settings (as the memory saver's scopes do).
+    prefix = f"{config}," if config else ""
+    torch.cuda.memory._set_allocator_settings(
+        prefix + ",".join(launcher.ROCM_HOST_REGISTRATION_DEFAULT)
+    )
+    try:
+        yield
+    finally:
+        torch.cuda.memory._set_allocator_settings(
+            f"{prefix}pinned_use_hip_host_register:{bool(registered)},"
+            f"pinned_num_register_threads:{threads}"
+        )
+
+
+def _anonymous_mapping(address: int) -> bool:
+    """Whether the mapping that holds ``address`` is anonymous memory, as a
+    registered buffer is; GTT memory maps the GPU driver's device file."""
+    with open("/proc/self/maps") as maps:
+        for line in maps:
+            fields = line.split(maxsplit=5)
+            low, high = (int(bound, 16) for bound in fields[0].split("-"))
+            if low <= address < high:
+                return len(fields) < 6 or not fields[5].startswith("/")
+    raise LookupError(f"no mapping holds {address:#x}")
 
 
 def _mapping_huge_page_bytes(address: int) -> tuple[int, int]:
@@ -508,7 +565,11 @@ def allocate_host_buffer(
     padding = HOST_BUFFER_ALIGNMENT_BYTES - 1 if align else 0
     with pages_on_node(numa_node):
         backing = torch.empty(nbytes + padding, dtype=torch.uint8, pin_memory=True)
-        if pinned_pages_movable():
+        # A block reused from the allocator's cache keeps the backing it was
+        # made with: inside registered_pinned_allocations, a cached GTT block
+        # maps the driver's device file, which never moves and takes no huge
+        # pages.
+        if pinned_pages_movable() and _anonymous_mapping(backing.data_ptr()):
             collapse_to_huge_pages(
                 backing, purpose=f"{nbytes / 1e9:.2f} GB pinned Host buffer"
             )

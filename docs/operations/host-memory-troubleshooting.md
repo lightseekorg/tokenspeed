@@ -12,6 +12,9 @@ setting does, see
 | `Not enough Host memory for the compact Host cache` or `cannot safely pin` | [The pools exceed the memory budget](#the-pools-exceed-the-host-memory-budget) |
 | `cudaHostRegister failed on device` | [Chunked CUDA registration fails](#chunked-cuda-registration-fails) |
 | `MADV_COLLAPSE left the rest in 4 KiB pages`, or multi-second stalls on ROCm | [Registered pages move on ROCm](#registered-pages-move-on-rocm) |
+| `--host-pinned-memory gtt: the Host pools ... do not fit in the GTT pool` | [The pools do not fit in the GTT pool](#the-pools-do-not-fit-in-the-gtt-pool) |
+| `--host-pinned-memory gtt takes GTT memory, which ...`, `--host-pinned-memory gtt takes GTT memory, but the PyTorch allocator configuration ...`, or `--host-pinned-memory register registers pinned memory, but ...` | [An explicit setting contradicts the option](#an-explicit-setting-contradicts-the-option) |
+| `--host-pinned-memory gtt takes GTT memory, but no amdgpu device ...`, `--host-pinned-memory register needs a PyTorch allocator ...`, or `... chooses how ROCm page-locks Host memory` | [The option does not apply to this host](#the-option-does-not-apply-to-this-host) |
 
 ## RDMA registration of the Host pool fails
 
@@ -150,11 +153,24 @@ concurrently, add `--kvstore-host-register-serialize`. See
 
 **Cause:** The kernel migrates pages of a registered buffer, through compaction
 or NUMA balancing, and the driver suspends the process's GPU queues while it
-revalidates the buffer.
+revalidates the buffer. Under the default `--host-pinned-memory auto`, the
+startup log says whether the Host pools fit in the GTT pool, whose pages never
+move, or were registered.
 
 **Fix:** Follow the compaction and NUMA balancing guidance in
 [Pinned-memory registration](../configuration/scheduler-memory.md#pinned-memory-registration).
-Check the NUMA balancing setting, which should be 0 when registration is on:
+If the pools were registered because they do not fit in the GTT pool, shrink
+them until they fit. An encode server's Host embedding cache or HTTP RVQ send
+ring, HTTP RVQ receive pools, KV offloading's Host regions, the memory
+saver (`--enable-memory-saver`, whose Host backups are allocated at a
+release), offloaded PLE tables, a pinned reserve segment, or a GTT pool
+smaller than the node's headroom also keeps `auto` registering every
+buffer; choose `--host-pinned-memory gtt` if the GTT pool holds them. Peer
+prefix sharing, a Mooncake L3 over RDMA and the Disk tier keep `auto`
+registering too, since they need Host L2 pages the kernel can pin; under
+`gtt`, their RDMA registration can fail at startup and the Disk tier copies
+through bounce buffers. Check the NUMA balancing setting, which should be 0
+when registration is on:
 
 ```bash
 cat /proc/sys/kernel/numa_balancing
@@ -164,5 +180,73 @@ cat /proc/sys/kernel/numa_balancing
 
 - With registration on Linux 6.1 or later, the startup log reports each pinned
   Host buffer's huge page coverage without the warning.
-- With `hipHostMalloc`, the engine logs no coverage. Run the same workload again
-  and confirm that the forward passes no longer stall.
+- With `hipHostMalloc`, including the GTT pool, the engine logs no coverage.
+  Run the same workload again and confirm that the forward passes no longer
+  stall.
+
+## The pools do not fit in the GTT pool
+
+**Symptom:** With `--host-pinned-memory gtt`, every rank stops at startup with
+`--host-pinned-memory gtt: the Host pools of a node's N ranks (...) do not fit
+in the GTT pool's ... free`.
+
+**Cause:** The node's Host L2 and retraction snapshot pools, plus each rank's
+`--kvstore-host-headroom-gib`, exceed the free capacity of the amdgpu GTT
+pool, about half the node's memory. The ranks check before any allocates a
+pool, as if every rank pinned as much as the largest one.
+
+**Fix:** Shrink the Host L2 (`--kvstore-size` or `--kvstore-ratio`), the
+snapshot pool (`--retraction-snapshot-host-gb` or
+`--retraction-snapshot-ratio`) or the headroom until they fit, or choose
+`--host-pinned-memory auto`, which registers the pools that do not fit. GTT
+memory that another process held is freed lazily after it exits, so a GTT
+pool can look full right after a previous engine stops:
+
+```bash
+cat /sys/class/drm/card*/device/mem_info_gtt_used
+```
+
+**Verify:** The startup log states that the Host pools fit in the GTT pool.
+
+## An explicit setting contradicts the option
+
+**Symptom:** The launcher stops with `--host-pinned-memory gtt takes GTT
+memory, which HSA_USERPTR_FOR_PAGED_MEM=... turns off`, `--host-pinned-memory
+gtt takes GTT memory, but the PyTorch allocator configuration registers pinned
+memory`, or `--host-pinned-memory register registers pinned memory, but ...`.
+
+**Cause:** An explicit environment setting asks for the other page-locking
+method: `HSA_USERPTR_FOR_PAGED_MEM` set to anything but `0`, or a registration
+switch set to `True`, under `gtt`; `HSA_USERPTR_FOR_PAGED_MEM=0` or a
+registration switch set to `False` under `register`. The launcher refuses
+rather than silently overriding either.
+
+**Fix:** Remove the setting the message names, or choose the option value
+that matches it. `--host-pinned-memory auto` keeps explicit settings as they
+are.
+
+**Verify:** The launcher logs where pinned Host memory comes from and startup
+continues.
+
+## The option does not apply to this host
+
+**Symptom:** The launcher stops with `--host-pinned-memory gtt takes GTT
+memory, but no amdgpu device under /sys/class/drm reports a readable GTT
+pool`, `--host-pinned-memory register needs a PyTorch allocator that parses
+pinned_use_hip_host_register:True`, or `--host-pinned-memory ... chooses how
+ROCm page-locks Host memory`.
+
+**Cause:** `gtt` needs the amdgpu GTT pool, and the process could not find
+one or read its `mem_info_gtt_total`, `mem_info_gtt_used` or ttm
+`pages_limit` counters. `register` needs a ROCm PyTorch build whose pinned
+allocator registers memory. NVIDIA and NPU accept only `auto`.
+
+**Fix:** Choose `--host-pinned-memory auto`, or the other ROCm value. If the
+host has amdgpu GPUs, check that the container can read the counters:
+
+```bash
+cat /sys/class/drm/card*/device/mem_info_gtt_total
+```
+
+**Verify:** The launcher logs where pinned Host memory comes from and startup
+continues.

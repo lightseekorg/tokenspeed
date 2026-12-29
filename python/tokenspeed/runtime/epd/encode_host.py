@@ -139,6 +139,22 @@ def embedding_cache_bytes(env_field) -> int:
     return mb * 1024 * 1024
 
 
+def encode_send_ring_on_host(disaggregation_mode: str) -> bool:
+    """Whether a server's encode ranks keep their send ring (``SendRing``) in
+    pinned Host memory, which each pins whole at startup: with the HTTP RVQ
+    transport (``use_http_rvq``), as ``TOKENSPEED_EPD_ENCODE_RING_SLOTS``
+    slots of at most ``RVQ_HTTP_MAX_SHARD_BYTES``. Otherwise the ring lives in
+    device memory.
+
+    Args:
+        disaggregation_mode: ``--disaggregation-mode``.
+
+    Returns:
+        True on an encode server whose ranks send RVQ embeddings over HTTP.
+    """
+    return disaggregation_mode == "encode" and use_http_rvq()
+
+
 class SendRing:
     """The send ring: equal slots the transfer engine reads each item's rows
     (and deepstack rows) from, registered by the host's sender once.

@@ -34,6 +34,7 @@ from tokenspeed.runtime.cache.l3.config import (
     MooncakeStoreConfig,
     MooncakeStoreSettings,
     StorageRuntimeConfig,
+    l3_registers_host_pool_over_rdma,
     parse_extra_config,
 )
 from tokenspeed.runtime.cache.l3.identity import (
@@ -1635,6 +1636,33 @@ class TestMooncakeConfigTest:
                 parse_extra_config("[]")
         finally:
             os.environ.update(saved)
+
+    @pytest.mark.parametrize(
+        "backend, extra, env, expected",
+        [
+            (None, None, None, False),
+            ("memory", '{"protocol": "rdma"}', None, False),
+            ("mooncake", None, None, False),
+            ("mooncake", '{"protocol": "tcp"}', "rdma", False),
+            ("mooncake", None, "rdma", True),
+            (" Mooncake ", '{"protocol": "rdma"}', None, True),
+        ],
+    )
+    def test_l3_registers_host_pool_over_rdma_follows_the_store_protocol(
+        self, monkeypatch, backend, extra, env, expected
+    ):
+        # The launcher reads it to choose how ROCm pins the Host pool, before
+        # any rank connects the store with the protocol resolved here.
+        if env is None:
+            monkeypatch.delenv("MOONCAKE_PROTOCOL", raising=False)
+        else:
+            monkeypatch.setenv("MOONCAKE_PROTOCOL", env)
+        assert l3_registers_host_pool_over_rdma(backend, extra) is expected
+        if backend is not None and backend.strip().lower() == "mooncake":
+            config = MooncakeStoreConfig.from_mapping(
+                {"master_server_address": "host:1", **parse_extra_config(extra)}
+            )
+            assert (config.protocol == "rdma") is expected
 
     def test_from_mapping_none_uses_mooncake_master_env(self):
         saved = {

@@ -29,6 +29,7 @@ import threading
 from contextlib import ExitStack, nullcontext
 from datetime import timedelta
 from importlib import import_module, util
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
 
@@ -46,6 +47,10 @@ from tokenspeed.runtime.cache.host_storage import (  # noqa: E402
 
 # Pure Python, no runtime dependencies: the knobs of an L2-only executor.
 from tokenspeed.runtime.cache.l2.sizing import RetractionPoolRequest  # noqa: E402
+
+# Imported before any test swaps tokenspeed.runtime.utils in sys.modules: the
+# isolated executor load hands this real module to the executor.
+from tokenspeed.runtime.utils import launcher  # noqa: E402
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import (  # noqa: E402
     TorchMemorySaverAdapter,
 )
@@ -124,6 +129,7 @@ def _external_l2_rank(rank, rendezvous):
         CacheGroupLayout,
         CacheTransferLayout,
     )
+    from tokenspeed.runtime.utils.launcher import HostPoolPinning
 
     size = 32 << rank
     field = CacheField("k", 0, 0, size, size)
@@ -162,6 +168,7 @@ def _external_l2_rank(rank, rendezvous):
             host_register_serialize=False,
             release_host_cache_on_sleep=False,
             release_snapshot_on_sleep=False,
+            host_pool_pinning=HostPoolPinning.ALLOCATOR,
             snapshot_pool=NO_POOL,
             slot_state_exporters=None,
             io_backend="direct",
@@ -243,6 +250,159 @@ def test_external_l2_ranks_agree_on_capacity(tmp_path):
     )
 
 
+def _mapping_path(address):
+    """The file a mapping holding ``address`` maps: empty for anonymous memory."""
+    with open("/proc/self/maps") as maps:
+        for line in maps:
+            fields = line.split()
+            low, high = (int(x, 16) for x in fields[0].split("-"))
+            if low <= address < high:
+                return fields[5] if len(fields) > 5 else ""
+    raise LookupError(f"no mapping holds {address:#x}")
+
+
+def _gtt_pool_rank(rank, rendezvous, drm_roots, pinning, expect):
+    import torch
+    import torch.distributed as dist
+
+    from tokenspeed.runtime.cache.l2.executor import HostCacheExecutor
+    from tokenspeed.runtime.cache.transfer.layout import (
+        CacheField,
+        CacheGroupLayout,
+        CacheTransferLayout,
+    )
+
+    # Each rank reads its own GTT pool's capacity; the pools still come from
+    # the host's real one.
+    launcher.DRM_CLASS_ROOT = Path(drm_roots[rank])
+    launcher.TTM_PAGES_LIMIT = Path(drm_roots[rank]) / "no-pages-limit"
+    size = 4096
+    pool_bytes = 64 << 20
+    layout = CacheTransferLayout(
+        5,
+        (CacheGroupLayout("kv", 1, (CacheField("k", 0, 0, size, size),)),),
+        (torch.empty(6 * size, dtype=torch.uint8),),
+        (("k",),),
+    )
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=60),
+    )
+
+    def build():
+        return HostCacheExecutor(
+            _SyntheticPool(layout),
+            l2_tier=True,
+            host_ratio=2,
+            host_size_gb=pool_bytes / 1e9,
+            host_l2_allocator=None,
+            host_register_chunk_bytes=0,
+            host_register_serialize=False,
+            release_host_cache_on_sleep=False,
+            release_snapshot_on_sleep=False,
+            host_headroom_bytes=1 << 30,
+            host_pool_pinning=launcher.HostPoolPinning[pinning],
+            snapshot_pool=NO_POOL,
+            slot_state_exporters=None,
+            io_backend="direct",
+            huffman_config=None,
+            block_alignment=1,
+            attn_tp_rank=rank,
+            kvp_rank=0,
+            nprocs_per_node=2,
+            world_cpu_group=dist.group.WORLD,
+        )
+
+    try:
+        if expect == "refused":
+            # The pinned allocator reports nothing before CUDA initializes.
+            torch.cuda.init()
+            torch.empty(1, pin_memory=True)
+            pinned_bytes = torch.cuda.host_memory_stats()["allocated_bytes.current"]
+            with pytest.raises(
+                ValueError, match="do not fit in the GTT pool's 2.0 GiB"
+            ):
+                build()
+            # Both ranks refuse before either allocates its pool.
+            grown = (
+                torch.cuda.host_memory_stats()["allocated_bytes.current"] - pinned_bytes
+            )
+            assert grown < pool_bytes, grown
+            dist.barrier()
+            return
+        executor = build()
+        try:
+            buffer = executor.host_storage.host_buffer
+            # A registered pool is malloc's anonymous memory; a GTT pool is
+            # the driver's mapping of pages it allocated itself.
+            assert (not _mapping_path(buffer.data_ptr())) is (expect == "register")
+            settings = torch.cuda.memory._snapshot()["allocator_settings"]
+            assert not settings.get(
+                "pinned_use_hip_host_register",
+                settings.get("pinned_use_cuda_host_register"),
+            )
+            staging = torch.empty(4096, dtype=torch.uint8, pin_memory=True)
+            assert _mapping_path(staging.data_ptr()).startswith("/dev/")
+            buffer.fill_(rank + 7)
+            assert torch.all(buffer.to("cuda") == rank + 7).item()
+        finally:
+            executor.shutdown()
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    "pinning, free_gib, expect",
+    [
+        ("GTT_WHEN_FITS", (1024, 1024), "gtt"),
+        ("GTT_WHEN_FITS", (2, 2), "register"),
+        # The ranks agree on the GTT pool with the least room.
+        ("GTT_WHEN_FITS", (1024, 2), "register"),
+        ("GTT", (1024, 1024), "gtt"),
+        ("GTT", (1024, 2), "refused"),
+    ],
+)
+def test_host_pools_take_gtt_only_when_the_node_fits(
+    monkeypatch, tmp_path, pinning, free_gib, expect
+):
+    # Two ranks of a node pin 64 MiB each, plus 1 GiB headroom each: they fit
+    # in a GTT pool with 1 TiB free and take their pools from it, but not in
+    # one with 2 GiB free, where auto registers them and gtt refuses to start
+    # on every rank. Every other pinned block stays in GTT.
+    import torch
+
+    if not torch.cuda.is_available() or torch.version.hip is None:
+        pytest.skip("requires ROCm")
+    if (
+        launcher.gtt_free_bytes(launcher.DRM_CLASS_ROOT, launcher.TTM_PAGES_LIMIT)
+        is None
+    ):
+        pytest.skip("requires an amdgpu GTT pool")
+    drm_roots = []
+    for rank, gib in enumerate(free_gib):
+        device = tmp_path / f"drm{rank}" / "card0" / "device"
+        device.mkdir(parents=True)
+        (device / "mem_info_gtt_total").write_text(f"{gib << 30}\n")
+        (device / "mem_info_gtt_used").write_text("0\n")
+        drm_roots.append(str(device.parent.parent))
+    monkeypatch.setenv(
+        launcher.ROCM_GTT_HOST_MEMORY[0], launcher.ROCM_GTT_HOST_MEMORY[1]
+    )
+    monkeypatch.setenv("GLIBC_TUNABLES", "glibc.malloc.hugetlb=1")
+    monkeypatch.setenv("PYTORCH_HIP_ALLOC_CONF", "pinned_max_round_threshold_mb:1024")
+    for key in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF"):
+        monkeypatch.delenv(key, raising=False)
+    torch.multiprocessing.spawn(
+        _gtt_pool_rank,
+        args=(str(tmp_path / "rendezvous"), drm_roots, pinning, expect),
+        nprocs=2,
+    )
+
+
 @pytest.mark.parametrize("external", [False, True])
 @pytest.mark.parametrize("snapshot", [False, True])
 @pytest.mark.parametrize("free_gib", [8, 64])
@@ -264,6 +424,7 @@ def test_external_l2_ordinary_memory_budget(
         CacheGroupLayout,
         CacheTransferLayout,
     )
+    from tokenspeed.runtime.utils.launcher import HostPoolPinning
 
     # Model low ordinary RAM without consuming the test host's memory.
     memory = lanes.psutil.virtual_memory()._replace(available=free_gib << 30)
@@ -316,6 +477,7 @@ def test_external_l2_ordinary_memory_budget(
             host_register_serialize=False,
             release_host_cache_on_sleep=False,
             release_snapshot_on_sleep=False,
+            host_pool_pinning=HostPoolPinning.ALLOCATOR,
             snapshot_pool=snapshot_pool,
             slot_state_exporters=() if snapshot else None,
             io_backend="direct",
@@ -556,6 +718,7 @@ def _load_executor_module_without_triton(*, force_isolated=False):
     runtime_utils = ModuleType("tokenspeed.runtime.utils")
     runtime_utils.get_colorful_logger = Mock(return_value=Mock())
     runtime_utils.get_device_module = Mock(return_value=Mock())
+    runtime_utils.launcher = launcher
     fake_modules = {
         "tokenspeed_kernel.platform": platform,
         "tokenspeed_kernel.ops.kvcache.host_transfer": host_transfer,
@@ -1444,6 +1607,7 @@ class TestGroupAwareWireTest:
                 l2_tier=True,
                 host_ratio=1.0,
                 host_size_gb=0,
+                host_pool_pinning=executor_module.HostPoolPinning.ALLOCATOR,
                 snapshot_pool=NO_POOL,
                 slot_state_exporters=None,
                 io_backend="kernel",
@@ -1575,6 +1739,7 @@ class TestGroupAwareWireTest:
                         l2_tier=True,
                         host_ratio=1.0,
                         host_size_gb=0,
+                        host_pool_pinning=executor_module.HostPoolPinning.ALLOCATOR,
                         snapshot_pool=NO_POOL,
                         slot_state_exporters=None,
                         io_backend=io_backend,
@@ -1945,6 +2110,7 @@ class TestHostMemoryShareTest:
                 l2_tier=l2_tier,
                 host_ratio=2.0,
                 host_size_gb=host_size_gb,
+                host_pool_pinning=executor_module.HostPoolPinning.ALLOCATOR,
                 snapshot_pool=snapshot_pool,
                 slot_state_exporters=None if snapshot_pool.disabled else (),
                 io_backend="direct",
@@ -2798,6 +2964,7 @@ class TestCompactHostParentTest:
                 # Byte budgets count whole parents: 0.245 GB holds 7 and 0.06 GB
                 # one, where parents of the largest payload alone fit 8 and 2.
                 host_size_gb=0.245,
+                host_pool_pinning=executor_module.HostPoolPinning.ALLOCATOR,
                 snapshot_pool=RetractionPoolRequest(
                     host_gb=0.06,
                     ratio=None,
@@ -3008,6 +3175,7 @@ class TestCompactLayoutRoundTripTest:
                 l2_tier=True,
                 host_ratio=1.0,
                 host_size_gb=0,
+                host_pool_pinning=self.executor_module.HostPoolPinning.ALLOCATOR,
                 snapshot_pool=snapshot_pool,
                 slot_state_exporters=slot_state_exporters,
                 io_backend=io_backend,

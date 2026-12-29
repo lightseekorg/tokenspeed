@@ -384,6 +384,161 @@ print(json.dumps({"movable": pinned_pages_movable(), "huge": huge, "interior": i
     assert report["huge"] >= report["interior"] > 0
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.version.hip is None
+    or launcher.gtt_free_bytes(launcher.DRM_CLASS_ROOT, launcher.TTM_PAGES_LIMIT)
+    is None,
+    reason="requires ROCm and an amdgpu GTT pool",
+)
+def test_registered_pinned_allocations_register_only_their_own_blocks():
+    # Under the ROCm launcher's GTT default every pinned block is the driver's
+    # GTT mapping, which the kernel never moves; a rank registers only the
+    # pools it allocates inside registered_pinned_allocations, after which
+    # the process takes GTT memory again. Each block is freed the way it was
+    # page-locked.
+    code = """
+import json, torch
+from tokenspeed.runtime.cache.host_allocation import (
+    pinned_pages_movable, registered_pinned_allocations,
+)
+
+def mapping(buffer):
+    with open("/proc/self/maps") as maps:
+        for line in maps:
+            fields = line.split()
+            low, high = (int(x, 16) for x in fields[0].split("-"))
+            if low <= buffer.data_ptr() < high:
+                return fields[5] if len(fields) > 5 else ""
+
+def roundtrip(buffer, value):
+    buffer.fill_(value)
+    return bool(torch.all(buffer.to("cuda") == value).item())
+
+def registers():
+    settings = torch.cuda.memory._snapshot()["allocator_settings"]
+    return bool(settings.get("pinned_use_hip_host_register",
+                             settings.get("pinned_use_cuda_host_register")))
+
+torch.cuda.init()
+threads = torch.cuda.memory._snapshot()["allocator_settings"]["pinned_num_register_threads"]
+before = torch.empty(32 << 20, dtype=torch.uint8, pin_memory=True)
+with registered_pinned_allocations():
+    pool = torch.empty((64 << 20) + 4096, dtype=torch.uint8, pin_memory=True)
+    inside = pinned_pages_movable()
+after = torch.empty(48 << 20, dtype=torch.uint8, pin_memory=True)
+report = {
+    "mappings": [mapping(b) for b in (before, pool, after)],
+    "inside": inside, "outside": pinned_pages_movable(), "registers": registers(),
+    "threads": torch.cuda.memory._snapshot()["allocator_settings"]["pinned_num_register_threads"] == threads,
+    "ok": all(roundtrip(b, v) for b, v in ((before, 3), (pool, 4), (after, 5))),
+}
+del before, pool, after
+torch.cuda.synchronize()
+torch._C._host_emptyCache()
+print(json.dumps(report))
+"""
+    env = dict(
+        os.environ,
+        HSA_USERPTR_FOR_PAGED_MEM="0",
+        GLIBC_TUNABLES="glibc.malloc.hugetlb=1",
+        PYTORCH_HIP_ALLOC_CONF="pinned_max_round_threshold_mb:1024",
+    )
+    for key in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF"):
+        env.pop(key, None)
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = json.loads(result.stdout.strip().splitlines()[-1])
+    gtt_before, registered, gtt_after = report["mappings"]
+    assert gtt_before.startswith("/dev/") and gtt_after.startswith("/dev/")
+    assert not registered.startswith("/dev/")
+    assert report["inside"] and not report["outside"] and not report["registers"]
+    assert report["threads"] and report["ok"]
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.version.hip is None
+    or launcher.gtt_free_bytes(launcher.DRM_CLASS_ROOT, launcher.TTM_PAGES_LIMIT)
+    is None,
+    reason="requires ROCm and an amdgpu GTT pool",
+)
+def test_registered_pinned_allocations_keep_settings_and_reused_gtt_blocks():
+    # The scope keeps the rest of the live allocator configuration, during
+    # and after it. A cached GTT block of the requested size is reused inside
+    # it and keeps its device mapping, which allocate_host_buffer must not
+    # try to collapse into huge pages.
+    code = """
+import json, torch
+from tokenspeed.runtime.cache.host_allocation import (
+    allocate_host_buffer, registered_pinned_allocations,
+)
+
+def mapping(buffer):
+    with open("/proc/self/maps") as maps:
+        for line in maps:
+            fields = line.split()
+            low, high = (int(x, 16) for x in fields[0].split("-"))
+            if low <= buffer.data_ptr() < high:
+                return fields[5] if len(fields) > 5 else ""
+
+def settings():
+    return torch.cuda.memory._snapshot()["allocator_settings"]
+
+torch.cuda.init()
+config_keys = ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF")
+before = {k: v for k, v in settings().items() if k not in config_keys}
+cached = torch.empty(64 << 20, dtype=torch.uint8, pin_memory=True)
+address = cached.data_ptr()
+del cached
+with registered_pinned_allocations():
+    inside = settings()
+    reused = allocate_host_buffer(
+        64 << 20, align=False, register_chunk_bytes=0, serialize=False,
+        numa_node=None,
+    )
+after = {k: v for k, v in settings().items() if k not in config_keys}
+print(json.dumps({
+    "split": inside["max_split_size"], "gc": inside["garbage_collection_threshold"],
+    "registers": inside.get("pinned_use_cuda_host_register",
+                            inside.get("pinned_use_hip_host_register")),
+    "reused": reused.data_ptr() == address, "mapping": mapping(reused),
+    "restored": before == after,
+}))
+"""
+    env = dict(
+        os.environ,
+        HSA_USERPTR_FOR_PAGED_MEM="0",
+        GLIBC_TUNABLES="glibc.malloc.hugetlb=1",
+        # PyTorch keeps the trailing comma in the live configuration, which
+        # the scope carries through its updates.
+        PYTORCH_HIP_ALLOC_CONF=(
+            "pinned_max_round_threshold_mb:1024,max_split_size_mb:64,"
+            "garbage_collection_threshold:0.6,"
+        ),
+    )
+    for key in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF"):
+        env.pop(key, None)
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = json.loads(result.stdout.strip().splitlines()[-1])
+    assert report["split"] == 64 << 20 and report["gc"] == pytest.approx(0.6)
+    assert report["registers"] and report["restored"]
+    assert report["reused"] and report["mapping"].startswith("/dev/")
+
+
 def test_l2_alignment_padding_fits_the_pinned_reservation():
     assert largest_pinned_fit(8192, block_bytes=1024) == 8192
     payload = largest_pinned_fit(8192, block_bytes=1024, padding_bytes=4095)

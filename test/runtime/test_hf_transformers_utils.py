@@ -27,12 +27,17 @@ import pytest
 from tokenizers import Tokenizer, models
 from transformers import PretrainedConfig, PreTrainedTokenizerFast
 
-from tokenspeed.runtime.configs.qwen4_exp_config import qwen4_moe_runtime_config
+from tokenspeed.runtime.configs.qwen4_exp_config import (
+    Qwen4ExpTextConfig,
+    ple_offload_enabled,
+    qwen4_moe_runtime_config,
+)
 from tokenspeed.runtime.utils.hf_transformers_utils import (
     get_config,
     get_hf_text_config,
     reconcile_special_tokens,
 )
+from tokenspeed.runtime.utils.server_args import prepare_server_args
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
@@ -251,6 +256,58 @@ def test_qwen4_moe_runtime_config_preserves_hf_values(nested_split):
     assert config.vision_config.model_type == "qwen4_moe_vision"
     assert config.vision_config.deepstack_visual_indexes == []
     assert config.quantization_config == {"quant_method": "fp8"}
+
+
+@pytest.mark.parametrize(
+    "checkpoint, hf_overrides, expected",
+    [
+        (True, None, True),
+        (False, None, False),
+        (True, '{"ple_offload_embedding": false}', False),
+        (False, '{"ple_offload_embedding": true}', True),
+        # null overrides nothing, as for the ranks.
+        (True, "null", True),
+        # Only a model with PLE tables offloads them.
+        ("llama", '{"ple_offload_embedding": true}', False),
+    ],
+    ids=[
+        "checkpoint-on",
+        "checkpoint-off",
+        "override-off",
+        "override-on",
+        "null-overrides",
+        "no-ple-model",
+    ],
+)
+def test_ple_offload_enabled_reads_the_checkpoint_with_its_overrides(
+    tmp_path, checkpoint, hf_overrides, expected
+):
+    # The ROCm launcher reads it to choose how to pin Host memory; the ranks
+    # offload the PLE tables from the same resolved config.
+    if checkpoint == "llama":
+        from transformers import LlamaConfig
+
+        LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(tmp_path)
+    else:
+        Qwen4ExpTextConfig(
+            architectures=["Qwen4ExpForCausalLM"],
+            vocab_size=128,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=16,
+            layer_types=["linear_attention", "full_attention"],
+            ple_layer_ids=[2],
+            hc_count=2,
+            num_experts=None,
+            ple_offload_embedding=checkpoint,
+        ).save_pretrained(tmp_path)
+    argv = ["--model", str(tmp_path)]
+    if hf_overrides is not None:
+        argv += ["--hf-overrides", hf_overrides]
+    assert ple_offload_enabled(prepare_server_args(argv)) is expected
 
 
 def test_reconcile_registers_missing_specials_without_replacing_tokens():

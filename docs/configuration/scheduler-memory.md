@@ -24,55 +24,144 @@ defaults. Set `MIMALLOC_ALLOW_THP=1` before launch to opt out.
 By default, Host L2 allocation honors PyTorch's original allocator environment variables;
 TokenSpeed does not temporarily override your registration or thread
 settings. With no registration option set, NVIDIA uses the original serial
-path. On ROCm the launcher instead defaults to parallel registration
-(`pinned_use_hip_host_register:True,pinned_num_register_threads:64`), which
-page-locks large buffers faster than serial `hipHostMalloc`, most of all on
-cloud VMs behind a virtualizing IOMMU, where serial allocation of a large Host
-L2 can hold startup for a long time. Setting any registration
-option, in either the `cuda` or `hip` spelling, keeps your choice.
+path.
 
-Registered buffers are private anonymous memory that the GPU driver tracks
-without pinning it. Whenever the kernel moves one of their pages, the driver
-suspends all of the process's GPU queues while it revalidates the whole
-registered range, which stalls the forward pass. Two kernel mechanisms move
-such pages:
+On ROCm, `--host-pinned-memory` chooses how pinned Host memory is page-locked.
+NVIDIA and NPU accept only the default, `auto`.
+
+| Value | Where it applies | Pinned buffers | Host L2 and snapshot pools |
+| --- | --- | --- | --- |
+| `auto` (default) | The host can give registered buffers huge pages and runs no NUMA balancing (below); neither `HSA_USERPTR_FOR_PAGED_MEM` nor a registration option is set; PyTorch's native allocator backend; no other large buffer pinned whole outside the pools' check, and no NIC or disk that reads and writes the Host L2 directly (below); the GTT pool's free capacity holds at least the node's ranks' `--kvstore-host-headroom-gib` | GTT pool | GTT pool when the node's pools fit in it; otherwise registered in parallel on huge pages |
+| `auto` | As above, with no GTT pool or less free capacity than that headroom, another allocator backend (such as `backend:hipMallocAsync`), another large buffer pinned whole outside that check, a NIC or disk that reads and writes the Host L2 directly, or `HSA_USERPTR_FOR_PAGED_MEM` set to anything but `0` | Registered in parallel on huge pages | Same |
+| `auto` | Anywhere else | Your settings; without any, PyTorch's `hipHostMalloc` of paged memory | Same |
+| `gtt` | Any ROCm host with a GTT pool | GTT pool | GTT pool; startup fails before any rank allocates them when they do not fit |
+| `register` | Any ROCm host | Registered in parallel, on huge pages where the host allows | Same |
+
+The amdgpu GTT pool (`HSA_USERPTR_FOR_PAGED_MEM=0`, which `auto` and `gtt`
+set for the engine's processes) holds pages the driver allocates itself and
+the kernel never moves. That includes the small staging buffers that
+PyTorch's pinned allocator adds while the engine serves. The pool is about
+half the node's memory (ttm's `pages_limit`; `mem_info_gtt_total` and
+`mem_info_gtt_used` under each GPU's sysfs device), shared by every GPU and
+process on the node. Once the ranks have sized their Host L2 and snapshot
+pools, and before any rank allocates them, they check whether the node's
+pools, plus each rank's `--kvstore-host-headroom-gib`, fit in its free
+capacity. Every rank decides alike, as if each rank pinned as much as the
+largest and the node had the least room any rank reads; a rank that cannot
+read the counters counts no room. The startup log states the sizes and the
+outcome. Under `gtt`, pools that do not fit stop
+startup on every rank with the sizes: shrink the Host L2 or the snapshot pool,
+lower the headroom, or choose `auto` or `register`.
+
+The check counts only the Host L2 and snapshot pools. The other pinned
+blocks come from the GTT pool unchecked: runtime-sized buffers, such as
+staging blocks and structured output's token masks, whose budget is each
+rank's `--kvstore-host-headroom-gib` (0 leaves them none). So `auto` takes
+the GTT pool only when its free capacity holds at least the node's ranks'
+headroom. Other large buffers are pinned whole outside the check, most at
+startup:
+
+- An encode server's Host embedding cache
+  (`TOKENSPEED_EPD_ENCODE_EMBED_CACHE_DRAM_MB`, see
+  [disaggregation](../serving/disaggregation.md#encoder-embedding-cache)).
+- With `TOKENSPEED_EPD_RVQ_TRANSPORT=http` (see
+  [disaggregation](../serving/disaggregation.md#optional-send-rvq-embeddings-over-http)),
+  an encode server's send ring (`TOKENSPEED_EPD_ENCODE_RING_SLOTS` slots of
+  up to 1 MiB) and the receive pools of a prefill server, or of an
+  aggregated one with `--enable-external-encoder`
+  (`TOKENSPEED_EPD_RECV_POOL_SLOTS` slots of up to 1 MiB).
+- The Host regions of sparse KV offloading (`host_gb` in
+  `--kv-offload-config`, see [KV offloading](kv-offloading.md)).
+- With `--enable-memory-saver`, the Host backups that a release keeps: of
+  the weights, per `--weight-memory-policy`, and of persistent runtime
+  buffers (see
+  [GPU memory release](weight-updates.md#releasing-gpu-memory---enable-memory-saver)).
+  ROCm's memory saver allocates them with `hipHostMalloc` at a release, not
+  at startup.
+- Offloaded PLE tables (`ple_offload_embedding`, set by the checkpoint's
+  config or by `--hf-overrides`; the launcher reads the model's config, with
+  the overrides applied, to tell).
+- A pinned reserve segment (`pinned_reserve_segment_size_mb` in the PyTorch
+  allocator configuration), which the allocator takes on its first pinned
+  allocation.
+
+With any of them, `auto` registers every buffer, as before, since nothing
+would catch them overrunning the GTT pool; `gtt` takes them from the GTT
+pool too.
+
+`auto` also registers every buffer when a NIC or a disk reads and writes the
+Host L2 directly: peer prefix sharing (`--peer-prefix-port`) and a Mooncake
+L3 over RDMA (`"protocol": "rdma"` in
+`--kvstore-storage-backend-extra-config`, or `MOONCAKE_PROTOCOL=rdma`)
+register it for RDMA, and the Disk tier (`--disk-tier-paths`) moves its pages
+with direct I/O. Both need pages the kernel can pin, which GTT pages are not.
+Under `gtt`, their RDMA registration of the Host L2 can fail at startup, and
+the Disk tier copies through bounce buffers.
+
+ROCm takes all GTT memory from the NUMA node of the host's first GPU,
+whichever GPU a rank drives. On a host with more than one NUMA node, every
+rank's GTT memory, its Host pools included, sits on that one node, and the
+GPUs attached to other nodes reach it across the inter-socket link. Choose
+`register` if that placement costs more than pages that never move.
+
+Parallel registration
+(`pinned_use_hip_host_register:True,pinned_num_register_threads:64`, with the
+huge pages below) page-locks large buffers faster than `hipHostMalloc` of
+paged memory, most of all on cloud VMs behind a virtualizing IOMMU, where
+serial allocation of a large Host L2 can hold startup for a long time. It was
+the ROCm default before `--host-pinned-memory`; `register` gives exactly that
+setup on the hosts where it applied, and registers on any other host too.
+
+Explicit settings keep working, and settings that contradict an explicit
+choice stop startup with a message naming both, instead of one silently
+overriding the other:
+
+- `auto` keeps your settings as they are. `HSA_USERPTR_FOR_PAGED_MEM=0` takes
+  every pinned buffer, the pools included, from the GTT pool without the fit
+  check; use `gtt` for the check. Any other value registers every buffer in
+  parallel, as before. Any registration option, in either the `cuda` or `hip`
+  spelling, keeps your choice and gets no defaults.
+- `gtt` accepts `HSA_USERPTR_FOR_PAGED_MEM` unset or `0`, and refuses a
+  registration switch set to `True`.
+- `register` accepts `HSA_USERPTR_FOR_PAGED_MEM` unset or set to anything but
+  `0`, and refuses a registration switch set to `False`. It keeps your
+  `pinned_num_register_threads` and `glibc.malloc.hugetlb`.
+
+Registered buffers, like `hipHostMalloc` of paged memory, are private
+anonymous memory that the GPU driver tracks without pinning it. Whenever the
+kernel moves one of their pages, the driver suspends all of the process's GPU
+queues while it revalidates the whole registered range, which stalls the
+forward pass. Two kernel mechanisms move such pages:
 
 - **Compaction** migrates movable 4 KiB pages whenever an allocation needs
   contiguous memory the host lacks, which happens routinely on a host whose
   memory the page cache fills. Compaction does not move transparent huge
-  pages, so the registration default backs the buffers with them where the
-  host allows it: it also sets `glibc.malloc.hugetlb=1` in `GLIBC_TUNABLES`
-  for the engine's processes, so glibc maps the buffers PyTorch registers
-  with transparent huge pages. This needs glibc 2.35 or later, a PMD-sized
-  THP policy of `always` or `madvise`, and Linux 6.1 or later (for
-  `MADV_COLLAPSE`, below); elsewhere ROCm keeps `hipHostMalloc`. Other glibc tunables are kept. An explicit
-  `glibc.malloc.hugetlb` is kept too; `0` keeps 4 KiB pages, so ROCm then
-  keeps `hipHostMalloc`. Registration options set explicitly get no tunable
-  from the launcher: add `GLIBC_TUNABLES=glibc.malloc.hugetlb=1` yourself to
-  keep the huge pages. Pages faulted while the host had no free huge page
-  stay 4 KiB, so after allocating a Host L2 or snapshot pool the engine
-  collapses them into huge pages (`MADV_COLLAPSE`) and logs the coverage; it
-  warns about pages left in 4 KiB, which compaction can still move, and
-  about explicitly chosen registration on an older kernel, which cannot
-  collapse them.
+  pages, so the launcher backs registered buffers with them where the host
+  allows it: it sets `glibc.malloc.hugetlb=1` in `GLIBC_TUNABLES` for the
+  engine's processes, so glibc maps the buffers PyTorch registers with
+  transparent huge pages. This needs glibc 2.35 or later and a PMD-sized THP
+  policy of `always` or `madvise`; `auto` also needs Linux 6.1 or later (for
+  `MADV_COLLAPSE`, below) and keeps `hipHostMalloc` elsewhere. Other glibc
+  tunables are kept. An explicit `glibc.malloc.hugetlb` is kept too; `0`
+  keeps 4 KiB pages, so `auto` then keeps `hipHostMalloc`. Registration
+  options set explicitly under `auto` get no tunable from the launcher: add
+  `GLIBC_TUNABLES=glibc.malloc.hugetlb=1` yourself to keep the huge pages.
+  Pages faulted while the host had no free huge page stay 4 KiB, so after
+  registering a Host L2 or snapshot pool the engine collapses them into huge
+  pages (`MADV_COLLAPSE`) and logs the coverage; it warns about pages left in
+  4 KiB, which compaction can still move, and about registration on an older
+  kernel, which cannot collapse them.
 - **Kernel NUMA balancing** (`/proc/sys/kernel/numa_balancing` nonzero)
-  migrates pages between NUMA nodes, huge pages included, so ROCm keeps the
-  serial `hipHostMalloc` default on such hosts; ROCm binds `hipHostMalloc`
-  memory to the GPU's node with `mbind`, and NUMA balancing skips bound pages.
-  In a container, add `--cap-add SYS_NICE` to `docker run` (`--privileged`
+  migrates pages between NUMA nodes, huge pages included, so `auto` keeps
+  `hipHostMalloc` on such hosts; ROCm binds `hipHostMalloc` memory to the
+  GPU's node with `mbind`, and NUMA balancing skips bound pages. In a
+  container, add `--cap-add SYS_NICE` to `docker run` (`--privileged`
   includes it): Docker otherwise denies `mbind`, and the stalls can occur with
-  `hipHostMalloc` too. The launcher warns then. To keep parallel registration on
-  such a host, disable NUMA balancing (`sysctl kernel.numa_balancing=0`);
-  setting the registration options explicitly on a host that keeps NUMA
-  balancing brings the stalls back.
-
-Setting `HSA_USERPTR_FOR_PAGED_MEM=0` keeps `hipHostMalloc` as well: it then
-takes pinned memory from the amdgpu GTT pool, pages the driver allocates itself
-and the kernel never moves; registration would ignore the variable. The pool is
-about half the node's memory (`mem_info_gtt_total` under the GPU's sysfs
-device), shared by every process on the node, so keep the sum of the ranks'
-Host L2 and snapshot pools below it; for larger ones, unset the variable and
-keep the registration default.
+  `hipHostMalloc` too. The launcher warns then. GTT memory needs no `mbind`.
+  To get `auto`'s choice on such a host, disable NUMA balancing
+  (`sysctl kernel.numa_balancing=0`), or choose `gtt`. `register`, or
+  registration options set explicitly, on a host that keeps NUMA balancing
+  bring the stalls back; the launcher warns about `register` there.
 
 To opt into parallel page touching and `cudaHostRegister` on NVIDIA, set before
 startup:
@@ -152,6 +241,7 @@ The following table describes the parameters that control scheduling, prefix reu
 | `--prefill-graph-capture-token-sizes` | Total input-token capacities per forward, summed across the batch. Shorter inputs are padded. |
 | `--prefill-graph-decoder-capture-token-sizes` | CED decoder graph capacities in retained token rows. By default, sizes follow the decoder window. Explicit sizes may exceed the largest encoder bucket within the forward token budget and per-rank request capacity. |
 | `--prefill-graph-capture-batch-sizes` | Request capacities for inline recurrent prefill capture. Indexed GDN captures one capacity per bucket, capped by the bucket's token count. It uses the largest configured count or defaults to `--max-num-seqs` per attention-DP rank. Empty slots take zero tokens. Other recurrent scans capture each compatible count and default to `4` within the bucket's valid range. They reserve one token per empty slot. Batches exceeding the captured capacity run their recurrent layers at eager breaks. |
+| `--host-pinned-memory {auto,gtt,register}` | ROCm: how pinned Host memory is page-locked. `auto` (default) takes it from the amdgpu GTT pool, whose pages never move, and registers the Host L2 and snapshot pools in parallel on huge pages only when the node's pools do not fit there, on hosts where parallel registration was the default; elsewhere it keeps your allocator settings. `gtt` takes every pinned buffer from the GTT pool and stops startup when the pools do not fit; `register` registers every buffer in parallel, the earlier default. Explicit `HSA_USERPTR_FOR_PAGED_MEM` or registration options that contradict `gtt` or `register` stop startup. NVIDIA and NPU accept only `auto`. See [pinned-memory registration](#pinned-memory-registration). |
 | `--retraction-snapshot-host-gb` | Explicit size, in gigabytes, of the per-rank pinned Host pool that holds a retraction image's tail (a retracted request's blocks of groups Host L2 never holds, a state group's unpublished input block, and its slot state; the published blocks, the partial last page and the live state block included, go to Host L2 and stay pinned there until the request is restored; with `--disable-kvstore` the pool holds whole images). Wins over `--retraction-snapshot-ratio` when set; `0` (the default) means not set, like `--kvstore-size` against `--kvstore-ratio`. A request a capacity retraction suspends is imaged here and resumes exactly where it stopped once the image is copied back; nothing is recomputed. When no resident's image fits -- the pool or its rows are exhausted -- the scheduler aborts the newest resident instead (finish `err_type` 524, see [Retraction snapshot pool](runtime.md#retraction-snapshot-pool)), so the pool bounds how much can be suspended at once, never how long an admission waits. Fused and decode roles only; the prefill and encode roles never retract and ignore it with a log. Allowed under `--kv-parallel-size > 1`. |
 | `--retraction-snapshot-ratio` | Size of the retraction snapshot pool as a multiple of this rank's Device KV capacity (the base `--kvstore-ratio` scales too), used when `--retraction-snapshot-host-gb` is not set. Unset (the default) derives the pool at device build: 0.1 of the Device KV without the Host KVStore (whole images, kept cheap to pin; `1` uses the Device KV pool's usable LCM-block count, with request rows limited separately), else the image tails of `--retraction-snapshot-max-requests` requests (see the [snapshot sizing table](runtime.md#retraction-snapshot-pool)). An explicit `0` is the one way to run **without a pool**: nothing can be imaged, so every capacity block aborts its victim (the newest resident). |
 | `--retraction-snapshot-max-requests` | Slot-state image rows of the retraction snapshot pool, that is, the most requests suspended at once, and the request count the derived pool size is multiplied by. `0` (the default) derives to the rank-local resident capacity C: B+E on decode and B on fused, where B is max-num-seqs divided by attention-DP size. An explicit positive cap is preserved. Refused with `--retraction-snapshot-ratio 0`, which has no rows to size. When no row is free the scheduler aborts a resident rather than waiting. |

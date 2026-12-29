@@ -68,7 +68,12 @@ from tokenspeed.runtime.utils import (
     maybe_model_redirect,
     nullable_str,
 )
-from tokenspeed.runtime.utils.launcher import check_dist_init_port, detect_topology
+from tokenspeed.runtime.utils.launcher import (
+    HOST_PINNED_MEMORY_CHOICES,
+    HostPoolPinning,
+    check_dist_init_port,
+    detect_topology,
+)
 from tokenspeed.runtime.utils.network import (
     is_port_available,
     join_host_port,
@@ -747,6 +752,9 @@ class ServerArgs:
     release_host_cache_on_sleep: bool = False
     release_snapshot_on_sleep: bool = False
     kvstore_host_headroom_gib: int = 10
+    # How ROCm page-locks pinned Host memory: auto, gtt or register
+    # (launcher.resolve_rocm_pinned_host).
+    host_pinned_memory: str = "auto"
     kvstore_release_checkpoint_cache: bool = False
     kvstore_io_backend: str = "kernel"
     kvstore_huffman_config: str | None = None
@@ -1144,6 +1152,12 @@ class ServerArgs:
     _speculative_widths_explicit: bool = dataclasses.field(
         default=False, init=False, repr=False
     )
+    # How the ranks page-lock their Host L2 and snapshot pools. Not an
+    # option: the launcher resolves it from --host-pinned-memory and the
+    # pinned allocator's environment (launcher.set_pinned_allocator_default).
+    host_pool_pinning: HostPoolPinning = dataclasses.field(
+        default=HostPoolPinning.ALLOCATOR, init=False, repr=False
+    )
 
     @property
     def spec_context_pad(self) -> int:
@@ -1274,6 +1288,7 @@ class ServerArgs:
         self.validate_decode_extra_slots()
         self.validate_weight_memory_policy()
         self.validate_forward_reload()
+        self.validate_host_pinned_memory()
         self.resolve_basic_defaults()
         self.resolve_model_defaults()
         self.resolve_launcher_topology()
@@ -3710,6 +3725,17 @@ class ServerArgs:
             and self.weight_memory_policy == "cpu_backup"
         )
 
+    def validate_host_pinned_memory(self):
+        """Only ROCm chooses how pinned Host memory is page-locked."""
+        _require_choice(
+            "--host-pinned-memory", self.host_pinned_memory, HOST_PINNED_MEMORY_CHOICES
+        )
+        if self.device != "cuda" and self.host_pinned_memory != "auto":
+            raise ValueError(
+                f"--host-pinned-memory {self.host_pinned_memory} chooses how ROCm "
+                f"page-locks Host memory; --device {self.device} takes only auto"
+            )
+
     def validate_weight_memory_policy(self):
         """Memory saving chooses its weight semantics explicitly."""
         if self.weight_memory_policy not in (None, "cpu_backup", "discard"):
@@ -5096,6 +5122,21 @@ class ServerArgs:
             type=int,
             default=ServerArgs.kvstore_host_headroom_gib,
             help="GiB of available Host memory per local rank to reserve outside the pinned cache and retraction pools.",
+        )
+        parser.add_argument(
+            "--host-pinned-memory",
+            type=str,
+            choices=HOST_PINNED_MEMORY_CHOICES,
+            default=ServerArgs.host_pinned_memory,
+            help="How ROCm page-locks pinned Host memory. 'gtt' takes it from "
+            "the amdgpu GTT pool, whose pages the kernel never moves, and "
+            "refuses to start when the node's Host L2 and snapshot pools do "
+            "not fit there. 'register' registers it in parallel, the earlier "
+            "default. 'auto' (the default), where registration was the "
+            "default and nothing explicit is set, takes GTT memory and "
+            "registers the Host pools only when they do not fit there; "
+            "elsewhere it keeps the allocator settings as they are. NVIDIA "
+            "and NPU take only 'auto'.",
         )
         parser.add_argument(
             "--kvstore-write-policy",
