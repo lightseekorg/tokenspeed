@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from dataclasses import dataclass
 
 import torch
 from tokenspeed_kernel.ops.attention._signature import (
@@ -317,6 +318,22 @@ def mha_prefill(
         )
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class OwnerHeads:
+    """One eager paged extend's optional collective output.
+
+    A sender writes its head columns at addresses[i] in row owner i's
+    buffer. All ranks must offer disjoint columns, matching schedules and
+    storage live through consumption. The preceding exchange retires the
+    previous reads. If selected, wait() joins every sender on the launch
+    stream before the owner's contiguous output is returned.
+    """
+
+    addresses: tuple[int, ...]
+    output: torch.Tensor
+    wait: Callable[[], None]
+
+
 def mha_extend_with_kvcache(
     # attention inputs
     q: torch.Tensor,
@@ -342,6 +359,7 @@ def mha_extend_with_kvcache(
     # dispatch options
     override: str | None = None,
     solution: str | None = None,
+    owner_heads: OwnerHeads | None = None,
 ) -> AttentionResult:
     """MHA extend with paged KV cache.
 
@@ -377,6 +395,11 @@ def mha_extend_with_kvcache(
             ``None`` for a unit-scale cache.
         override: Optional kernel override name.
         solution: Optional kernel solution to force through normal selection.
+
+        owner_heads: Optional placement on the token owners. Returns its
+            output tensor by identity if the selected kernel and schedule
+            support the placement in eager execution. Capture and all
+            other schedules retain ordinary local heads.
 
     Each request's query tokens attend all visible cached KV tokens.
     """
@@ -424,6 +447,11 @@ def mha_extend_with_kvcache(
         shape_params,
     )
 
+    if owner_heads is not None and not torch.cuda.is_current_stream_capturing():
+        spec = KernelRegistry.get().get_by_name(kernel.name)
+        if spec is not None and "owner_heads" in spec.features:
+            scale_kwargs["owner_heads"] = owner_heads.addresses, owner_heads.output
+
     # Enter profiling scope
     with kernel_scope(
         "attention",
@@ -432,7 +460,7 @@ def mha_extend_with_kvcache(
         kernel_name=kernel.name,
         **shape_params,
     ):
-        return kernel(
+        output = kernel(
             q=q,
             cu_seqlens_q=cu_seqlens_q,
             cu_seqlens_kv=cu_seqlens_kv,
@@ -451,6 +479,9 @@ def mha_extend_with_kvcache(
             enable_pdl=pdl_enabled(),
             **scale_kwargs,
         )
+        if owner_heads is not None and output is owner_heads.output:
+            owner_heads.wait()
+        return output
 
 
 # Feature of decode kernels that take a split schedule (mha_decode_schedule).
@@ -1038,6 +1069,7 @@ import tokenspeed_kernel.ops.attention.mha.gluon  # noqa: E402,F401
 # isort: on
 
 __all__ = [
+    "OwnerHeads",
     "mha_plan",
     "mha_prefill",
     "mha_extend_with_kvcache",

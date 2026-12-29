@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.attention.mha import (
+    OwnerHeads,
     mha_decode_schedule,
     mha_decode_takes_schedule,
     mha_decode_with_kvcache,
@@ -970,9 +971,23 @@ class MHAAttnBackend(PagedAttentionBackend):
                 # cached-prefix kernel a later prefix-cache hit runs. Run that
                 # too, on the same rows, so it compiles its variants now; its
                 # output is not used.
-                self._forward_extend(q, layer, token_to_kv_pool, metadata, sinks)
+                self._forward_extend(
+                    q,
+                    layer,
+                    token_to_kv_pool,
+                    metadata,
+                    sinks,
+                    owner_heads=kwargs.get("owner_heads"),
+                )
             return self._forward_prefill(q, k, v, layer, metadata, sinks)
-        return self._forward_extend(q, layer, token_to_kv_pool, metadata, sinks)
+        return self._forward_extend(
+            q,
+            layer,
+            token_to_kv_pool,
+            metadata,
+            sinks,
+            owner_heads=None if metadata.is_mixed else kwargs.get("owner_heads"),
+        )
 
     def _forward_mixed(
         self,
@@ -1056,6 +1071,8 @@ class MHAAttnBackend(PagedAttentionBackend):
         token_to_kv_pool,
         metadata: MHAExtendMetadata,
         sinks: torch.Tensor | None,
+        *,
+        owner_heads: OwnerHeads | None = None,
     ) -> torch.Tensor:
         (q,) = _slice_extend_inputs(metadata, q)
 
@@ -1084,8 +1101,11 @@ class MHAAttnBackend(PagedAttentionBackend):
             logit_cap=layer.logit_cap,
             sinks=sinks,
             solution=self.kernel_solution,
+            owner_heads=owner_heads,
             **scale_kwargs,
         )
+        if owner_heads is not None and output is owner_heads.output:
+            return output
         return output.reshape(-1, layer.tp_q_head_num * layer.v_head_dim)
 
     # ------------------------------------------------------------------

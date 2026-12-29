@@ -9,6 +9,8 @@ MIB = 1 << 20
 MAX_ENTRY_SIZE = 64 * MIB
 ENTRIES_PER_BUFFER = 8
 DEFAULT_STAGING_BYTES_PER_HOST = 40 << 30
+# Limit automatic growth to two rounds of 1 GiB reads from 16 ranks.
+MAX_MOONCAKE_WINDOW = 32 << 30
 
 
 class BufferSizes(NamedTuple):
@@ -56,8 +58,8 @@ def _check(name, size, unit, smallest, budget, purpose=""):
         raise ValueError(f"Invalid {name}={size}, must be a multiple of {unit}")
 
 
-def resolve_buffer_sizes(sizes, largest_span, *, page_size, chunk_size, io_depth, max_local_world_size, staging_budget,
-                         device_budget, staging_buffer_size, device_buffer_size):
+def resolve_buffer_sizes(sizes, largest_span, *, page_size, chunk_size, io_depth, max_local_world_size, mooncake_ranks,
+                         memory_fraction, staging_budget, device_budget, staging_buffer_size, device_buffer_size):
     """Return the sizes to load tensors with; a size passed as None gets its default.
 
     ``sizes`` are the bytes of each non-empty tensor some rank selected, and ``largest_span`` the most bytes from
@@ -78,7 +80,17 @@ def resolve_buffer_sizes(sizes, largest_span, *, page_size, chunk_size, io_depth
             raise ValueError(f"Device resource budget={device_budget} is smaller than the minimum "
                              f"device_buffer_size={smallest_device}")
         spare = ENTRIES_PER_BUFFER * MAX_ENTRY_SIZE if sizes else 0
-        device_buffer_size = align_down(min(smallest_device + spare, device_budget), TENSOR_ALIGNMENT)
+        desired_device = smallest_device + spare
+        if mooncake_ranks > 1:
+            # Receive the next round while forwarding the last, up to one rank's share of the checkpoint.
+            per_reader = min(staging_buffer_size, io_depth * chunk_size)
+            total = sum(sizes)
+            window = min(2 * mooncake_ranks * per_reader, total // mooncake_ranks, MAX_MOONCAKE_WINDOW)
+            # If the checkpoint fits on each device, the caller may retain all copies until close.
+            if int(total * memory_fraction) <= device_budget:
+                window = min(window, device_budget - total)
+            desired_device = max(desired_device, window)
+        device_buffer_size = align_down(min(desired_device, device_budget), TENSOR_ALIGNMENT)
     _check("device_buffer_size", device_buffer_size, TENSOR_ALIGNMENT, smallest_device, device_budget,
            ": room for the largest tensor in each of its two regions")
     return BufferSizes(staging_buffer_size, device_buffer_size, largest_tensor)
