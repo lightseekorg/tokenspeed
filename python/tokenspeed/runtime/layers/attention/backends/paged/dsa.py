@@ -141,9 +141,11 @@ _LOGGED_SPARSE_LEAVES: set[tuple] = set()
 _OWNED_INDEX_COLUMN_ALIGN = 16
 
 # Sparse prefills of at least this many rows attend every head on a row shard;
-# at TP8 the exchanges cost less than the core saves above ~3k rows on GB300
-# and above ~3.3k rows of a fresh prompt on gfx950.
+# at TP8 the exchanges cost less than the core saves above ~3k rows on GB300.
 _ROW_SHARD_MIN_ROWS = 4096
+# A lower minimum on gfx950, measured at TP8. A shorter prefill without cached
+# history can lose more in the exchanges than its core saves.
+_GFX950_ROW_SHARD_MIN_ROWS = 3072
 # Measured crossover (short-extend A/B on K3.1): 128-512 rows on 32k-64k keep the sharded arm, 2000 on 64k does not.
 _ROW_SHARD_HISTORY_TOKENS_PER_ROW = 48
 
@@ -2913,7 +2915,7 @@ class DSABackend(PagedAttentionBackend):
         return (
             self._gfx950_row_shard
             and self._row_shard_prefill
-            and q.shape[0] >= _ROW_SHARD_MIN_ROWS
+            and q.shape[0] >= _GFX950_ROW_SHARD_MIN_ROWS
             and q.dtype == torch.bfloat16
         )
 

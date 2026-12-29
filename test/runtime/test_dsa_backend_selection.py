@@ -1127,7 +1127,7 @@ def test_kvp_history_rows_split_over_the_owners(monkeypatch, is_draft):
 
 
 @pytest.mark.parametrize(
-    "vendor,minimum,core_heads", [("amd", 4096, 96), ("nvidia", 4096, 128)]
+    "vendor,minimum,core_heads", [("amd", 3072, 96), ("nvidia", 4096, 128)]
 )
 def test_row_shard_prefill_cutoff_and_heads(monkeypatch, vendor, minimum, core_heads):
     from tokenspeed.runtime.layers.paged_attention import PagedAttention
@@ -1236,7 +1236,7 @@ def test_gfx950_gathered_history_splits_long_groups_only(monkeypatch):
     )
     monkeypatch.setattr(dsa, "dsa_prefill", lambda **kw: "local")
     monkeypatch.setattr(dsa, "_with_local_partial", lambda state, partial: state)
-    minimum = dsa._ROW_SHARD_MIN_ROWS
+    minimum = dsa._GFX950_ROW_SHARD_MIN_ROWS
 
     def run(rows, partial=None):
         slots = torch.zeros(1, 2048, dtype=torch.int32).expand(rows, -1)
@@ -1277,7 +1277,7 @@ def test_gfx950_prefill_pair_matches_local_heads(monkeypatch, kvp):
     from tokenspeed.runtime.layers.attention import prefill_head_exchange as exchange
 
     rows, world, heads = 9, 8, 2
-    monkeypatch.setattr(dsa, "_ROW_SHARD_MIN_ROWS", rows)
+    monkeypatch.setattr(dsa, "_GFX950_ROW_SHARD_MIN_ROWS", rows)
     monkeypatch.setitem(dsa.global_server_args_dict, "numerics", "auto")
     platform = replace(current_platform(), vendor="amd", arch_version=ArchVersion(9, 5))
     gen = torch.Generator().manual_seed(19)
