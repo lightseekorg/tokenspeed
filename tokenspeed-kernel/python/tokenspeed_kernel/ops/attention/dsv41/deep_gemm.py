@@ -773,13 +773,13 @@ def index_topk(
     # Prefill callers declare which rows share a history (new_index_metadata
     # history_rows); those gather each history once and score densely.
     # Without that declaration (decode/verify) every row scores paged.
-    # Sharded KV decode requires consistent cross-rank tie breaking before
-    # local page-ownership filtering, so GVR BF16 stays on replicated KV.
+    # Only callers that explicitly declare replicated_kv=True enable GVR BF16;
+    # sharded KV and unspecified callers keep DeepSelect tie breaking.
     history_rows = None if index_metadata is None else index_metadata.history_rows
-    sharded_kv = False if index_metadata is None else index_metadata.sharded_kv
+    replicated_kv = False if index_metadata is None else index_metadata.replicated_kv
     is_decode = history_rows is None
     dense = not sparse and not is_decode
-    use_gvr_decode = is_decode and not sharded_kv
+    use_gvr_decode = is_decode and replicated_kv
     # Dense selects block candidates from the MQA logits in place, keeping one
     # score matrix inside the index_logit_rows budget; paged prepares a copy.
     prepare_blocks = candidate_topk > 0 and capacity <= 65536 and not dense

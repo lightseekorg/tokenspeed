@@ -353,7 +353,6 @@ def test_index_topk_gluon_packed_windows_match_tiles(
             visible,
             request_ids,
             history_rows=None,
-            sharded_kv=False,
             visible_total=visible_total,
         )
         return dsv41.index_topk(
@@ -389,12 +388,7 @@ def test_index_topk_gluon_packed_windows_match_tiles(
             torch.testing.assert_close(got, want, rtol=0, atol=0)
     with pytest.raises(ValueError, match="visible_total"):
         dsv41.new_index_metadata(
-            table,
-            visible,
-            request_ids,
-            history_rows=None,
-            sharded_kv=False,
-            visible_total=-1,
+            table, visible, request_ids, history_rows=None, visible_total=-1
         )
 
 

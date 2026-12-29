@@ -2887,7 +2887,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                         visible,
                         kvp_requests[start:stop],
                         history_rows=None if kvp_decode else (stop - start,),
-                        sharded_kv=True,
+                        replicated_kv=False,
                     ),
                 )
             else:
@@ -5487,7 +5487,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                         visible,
                         (requests[start:stop].contiguous() if ordered else None),
                         history_rows=history_rows,
-                        sharded_kv=False,
+                        replicated_kv=True,
                     )
                     if cacheable
                     else None
@@ -5564,13 +5564,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             (
                 None,
                 self.spec.candidate_topk,
-                dsv41.new_index_metadata(
-                    table,
-                    visible_lens,
-                    None,
-                    history_rows=(1,),
-                    sharded_kv=False,
-                ),
+                dsv41.new_index_metadata(table, visible_lens, None, history_rows=(1,)),
                 None,
             ),
             (None, self.spec.candidate_topk, None, slots),

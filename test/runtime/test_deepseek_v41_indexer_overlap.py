@@ -484,6 +484,9 @@ def _check_v41_gvr_and_deferred_candidates_release() -> None:
         slots = dsv41.SelectionSlots(
             slots_buf, positions, requests, table, 1, num_pages
         )
+        metadata = dsv41.new_index_metadata(
+            table, visible, None, history_rows=None, replicated_kv=True
+        )
         collector = DeferredCandidateExtraction()
         with defer_candidate_extraction(collector):
             _, lengths, _, block_lengths = dsv41.index_topk(
@@ -501,6 +504,7 @@ def _check_v41_gvr_and_deferred_candidates_release() -> None:
                 None,
                 None,
                 solution="deep_gemm",
+                index_metadata=metadata,
                 slots=slots,
             )
         collector.run()

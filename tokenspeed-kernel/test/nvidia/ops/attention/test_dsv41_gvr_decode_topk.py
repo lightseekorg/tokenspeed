@@ -235,6 +235,9 @@ def test_dsv41_gvr_decode_topk_full_and_candidates_match_reference(
         1,
         cache.shape[0],
     )
+    metadata = dsv41.new_index_metadata(
+        table, visible, None, history_rows=None, replicated_kv=True
+    )
     rows, lengths, blocks, block_lengths = dsv41.index_topk(
         q,
         weights,
@@ -250,6 +253,7 @@ def test_dsv41_gvr_decode_topk_full_and_candidates_match_reference(
         None,
         None,
         solution="deep_gemm",
+        index_metadata=metadata,
         slots=slots,
     )
     queries = pack_index_queries(q)
@@ -307,6 +311,9 @@ def test_dsv41_gvr_decode_sparse_reindex_matches_reference() -> None:
         1,
         cache.shape[0],
     )
+    metadata = dsv41.new_index_metadata(
+        table, visible, None, history_rows=None, replicated_kv=True
+    )
     rows, lengths, blocks, block_lengths = dsv41.index_topk(
         q,
         weights,
@@ -322,6 +329,7 @@ def test_dsv41_gvr_decode_sparse_reindex_matches_reference() -> None:
         None,
         None,
         solution="deep_gemm",
+        index_metadata=metadata,
         slots=slots,
     )
     flat_cache = cache.as_strided((cache.shape[0], 64 * 68), (cache.stride(0), 1))
@@ -378,6 +386,13 @@ def test_dsv41_gvr_decode_zero_serving_compile_and_graph_replay(
             1,
             cache.shape[0],
         )
+        metadata = dsv41.new_index_metadata(
+            table[:rows_n],
+            visible[:rows_n],
+            None,
+            history_rows=None,
+            replicated_kv=True,
+        )
         out = dsv41.index_topk(
             q[:rows_n],
             weights[:rows_n],
@@ -393,6 +408,7 @@ def test_dsv41_gvr_decode_zero_serving_compile_and_graph_replay(
             None,
             None,
             solution="deep_gemm",
+            index_metadata=metadata,
             slots=slots,
         )
         return (*out, slots.out)
@@ -463,6 +479,9 @@ def test_dsv41_deferred_candidate_extraction_matches_sync_in_graph(
             1,
             cache.shape[0],
         )
+        metadata = dsv41.new_index_metadata(
+            table, visible, None, history_rows=None, replicated_kv=True
+        )
         out = dsv41.index_topk(
             q,
             weights,
@@ -478,6 +497,7 @@ def test_dsv41_deferred_candidate_extraction_matches_sync_in_graph(
             None,
             None,
             solution="deep_gemm",
+            index_metadata=metadata,
             slots=slots,
         )
         return (*out, slots.out)
@@ -490,6 +510,9 @@ def test_dsv41_deferred_candidate_extraction_matches_sync_in_graph(
             owner_table,
             1,
             cache.shape[0],
+        )
+        metadata = dsv41.new_index_metadata(
+            table, visible, None, history_rows=None, replicated_kv=True
         )
         collector = DeferredCandidateExtraction()
         with defer_candidate_extraction(collector):
@@ -508,6 +531,7 @@ def test_dsv41_deferred_candidate_extraction_matches_sync_in_graph(
                 None,
                 None,
                 solution="deep_gemm",
+                index_metadata=metadata,
                 slots=slots,
             )
         assert collector.has_tasks
@@ -613,7 +637,7 @@ def test_finish_write_candidates_no_recompile_and_int64_offsets() -> None:
 
 
 def test_dsv41_sharded_kv_decode_uses_consistent_deepselect_tie_break() -> None:
-    """Verify sharded_kv=True keeps consistent DeepSelect tie breaking."""
+    """Verify sharded and unspecified KV keep consistent DeepSelect ties."""
     tokens, pages_per_row = 2, 16
     (
         q,
@@ -636,12 +660,10 @@ def test_dsv41_sharded_kv_decode_uses_consistent_deepselect_tie_break() -> None:
     visible = torch.full(
         (tokens,), pages_per_row * 64, dtype=torch.int32, device="cuda"
     )
-    meta_a = dsv41.new_index_metadata(
-        table, visible, None, history_rows=None, sharded_kv=True
+    meta_sharded = dsv41.new_index_metadata(
+        table, visible, None, history_rows=None, replicated_kv=False
     )
-    meta_b = dsv41.new_index_metadata(
-        table, visible, None, history_rows=None, sharded_kv=True
-    )
+    meta_unspecified = dsv41.new_index_metadata(table, visible, None, history_rows=None)
     rows_a, lens_a, _, _ = dsv41.index_topk(
         q,
         weights,
@@ -657,7 +679,7 @@ def test_dsv41_sharded_kv_decode_uses_consistent_deepselect_tie_break() -> None:
         None,
         None,
         solution="deep_gemm",
-        index_metadata=meta_a,
+        index_metadata=meta_sharded,
     )
     rows_b, lens_b, _, _ = dsv41.index_topk(
         q,
@@ -674,10 +696,10 @@ def test_dsv41_sharded_kv_decode_uses_consistent_deepselect_tie_break() -> None:
         None,
         None,
         solution="deep_gemm",
-        index_metadata=meta_b,
+        index_metadata=meta_unspecified,
     )
-    # Compare against DeepSelect directly (decode=False) to confirm sharded
-    # decode bypassed atomic-order GVR radix selection.
+    # Compare against DeepSelect directly (decode=False) to confirm sharded and
+    # unspecified metadata bypassed atomic-order GVR radix selection.
     flat_cache = cache.as_strided((cache.shape[0], 64 * 68), (cache.stride(0), 1))
     raw_scores, ref_ends, _ = native._paged_scores(
         pack_index_queries(q),
@@ -700,7 +722,7 @@ def test_dsv41_sharded_kv_decode_uses_consistent_deepselect_tie_break() -> None:
     native.finish_write_selection(
         (ref_indices, raw_scores, ref_ends, None, pages_per_row * 64, 1),
         None,
-        (ref_rows, ref_lens, ref_rows[:, :0], ref_lens),
+        (ref_rows, ref_lens, ref_rows[:, :0], torch.empty_like(ref_lens)),
         None,
         False,
     )

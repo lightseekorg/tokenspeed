@@ -106,7 +106,7 @@ class IndexMetadata:
         immutable_index_k,
         visible_total=None,
         *,
-        sharded_kv: bool = False,
+        replicated_kv: bool,
     ):
         if request_indices is not None and (
             request_indices.shape != lengths.shape
@@ -134,9 +134,9 @@ class IndexMetadata:
         # Query rows per run that shares one request history, in table order.
         # None means every row may address its own history (decode/verify).
         self.history_rows = history_rows
-        # Whether KV pages are sharded across KVP ranks and require a selector
-        # with consistent cross-rank tie breaking instead of atomic-order GVR.
-        self.sharded_kv = bool(sharded_kv)
+        # Whether KV pages are replicated on this rank (False for sharded KVP
+        # or unspecified callers, which keep consistent DeepSelect tie breaks).
+        self.replicated_kv = bool(replicated_kv)
         # A host bound on the rows' summed visible counts (see new_index_metadata).
         self.visible_total = visible_total
         self.paged = {}

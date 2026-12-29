@@ -3163,9 +3163,9 @@ def new_index_metadata(
     request_indices: torch.Tensor | None,
     *,
     history_rows: tuple[int, ...] | None,
-    sharded_kv: bool,
     immutable_index_k: torch.Tensor | None = None,
     visible_total: int | None = None,
+    replicated_kv: bool | None = None,
 ) -> object:
     """Create invocation-owned reusable index geometry for these exact inputs.
 
@@ -3195,10 +3195,11 @@ def new_index_metadata(
     paged page table (decode and verify). request_indices only groups paged
     scoring; dense scoring ignores it.
 
-    sharded_kv states whether KV pages are sharded across KV-parallel ranks.
-    When True, decode selection keeps a selector with consistent cross-rank tie
-    breaking (DeepSelect) instead of atomic-order GVR radix selection so every
-    rank selects identical global keys before local page-ownership filtering.
+    replicated_kv optionally declares KV page ownership. Pass True when KV
+    pages are replicated on this rank to permit eligible Blackwell GVR BF16
+    decode selection. Pass False for sharded KV pages, or omit (None) when
+    ownership is unspecified, to keep DeepSelect's consistent cross-rank tie
+    breaking.
 
     visible_total is None or a host bound, valid for every replay of a captured
     graph, on the rows' summed visible lengths, each clamped to the table's
@@ -3216,6 +3217,8 @@ def new_index_metadata(
         raise ValueError("history_rows must be positive and cover every query row")
     if visible_total is not None and visible_total < 0:
         raise ValueError("visible_total must be nonnegative")
+    if replicated_kv is not None and not isinstance(replicated_kv, bool):
+        raise TypeError("replicated_kv must be a bool or None")
     return IndexMetadata(
         page_table,
         visible_lens,
@@ -3223,7 +3226,7 @@ def new_index_metadata(
         history_rows,
         immutable_index_k,
         visible_total,
-        sharded_kv=sharded_kv,
+        replicated_kv=bool(replicated_kv),
     )
 
 

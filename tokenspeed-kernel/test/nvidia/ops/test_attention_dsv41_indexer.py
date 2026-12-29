@@ -945,7 +945,7 @@ def test_packed_dense_histories_match_paged_scoring(history_rows):
             None,
             solution="deep_gemm",
             index_metadata=dsv41.new_index_metadata(
-                table, lengths, None, history_rows=rows, sharded_kv=False
+                table, lengths, None, history_rows=rows
             ),
         )[:2]
 
@@ -987,9 +987,7 @@ def test_full_prefill_shares_only_geometry_across_layers_and_tiles():
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream), recorded_triton_launches() as launches:
-        shared = dsv41.new_index_metadata(
-            table, lengths, None, history_rows=(3, 4), sharded_kv=False
-        )
+        shared = dsv41.new_index_metadata(table, lengths, None, history_rows=(3, 4))
         first = select(layer_a, 3, shared)
     assert launches.count("_dense_ranges") == 3
     with recorded_triton_launches() as launches:
@@ -999,9 +997,7 @@ def test_full_prefill_shares_only_geometry_across_layers_and_tiles():
     assert not torch.equal(first[0], second[0])
     for chunk in (3, 4):
         actual = second if chunk == 3 else select(layer_b, chunk, shared)
-        fresh = dsv41.new_index_metadata(
-            table, lengths, None, history_rows=(3, 4), sharded_kv=False
-        )
+        fresh = dsv41.new_index_metadata(table, lengths, None, history_rows=(3, 4))
         expected = select(layer_b, chunk, fresh)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
@@ -1013,9 +1009,7 @@ def test_full_prefill_shares_only_geometry_across_layers_and_tiles():
     lengths.copy_(torch.tensor([0, 0, 23, 1, 128, 4096, 32768], device="cuda"))
     table[:, 0] = -1
     graph.replay()
-    refreshed = dsv41.new_index_metadata(
-        table, lengths, None, history_rows=(3, 4), sharded_kv=False
-    )
+    refreshed = dsv41.new_index_metadata(table, lengths, None, history_rows=(3, 4))
     expected = select(layer_b, 3, refreshed)
     torch.testing.assert_close(replayed, expected, rtol=0, atol=0)
 
@@ -1047,7 +1041,7 @@ def test_dense_scoring_rejects_windows_over_the_logits_budget(monkeypatch):
             None,
             solution="deep_gemm",
             index_metadata=dsv41.new_index_metadata(
-                table, lengths, None, history_rows=(4,), sharded_kv=False
+                table, lengths, None, history_rows=(4,)
             ),
         )
 
@@ -1096,7 +1090,7 @@ def test_packed_dense_batch_beyond_int32_logit_offsets(candidate_topk):
             None,
             solution="deep_gemm",
             index_metadata=dsv41.new_index_metadata(
-                table, lengths, None, history_rows=rows, sharded_kv=False
+                table, lengths, None, history_rows=rows
             ),
         )
 
@@ -1620,9 +1614,7 @@ def test_sparse_metadata_reuses_only_matching_input_geometry(monkeypatch, change
     api = args[-1]
     schedule = Mock(wraps=api.get_paged_sparse_mqa_logits_metadata)
     monkeypatch.setattr(api, "get_paged_sparse_mqa_logits_metadata", schedule)
-    metadata = dsv41.new_index_metadata(
-        args[3], args[4], None, history_rows=None, sharded_kv=False
-    )
+    metadata = dsv41.new_index_metadata(args[3], args[4], None, history_rows=None)
     baseline = _sparse_candidate_scores(
         *args, skip_score_topk=0, index_metadata=metadata
     )
@@ -1664,9 +1656,7 @@ def test_sparse_metadata_reuse_across_streams_and_graph_replay(monkeypatch):
     consumer.wait_stream(current)
 
     def run():
-        metadata = dsv41.new_index_metadata(
-            table, lengths, None, history_rows=None, sharded_kv=False
-        )
+        metadata = dsv41.new_index_metadata(table, lengths, None, history_rows=None)
         first = _sparse_candidate_scores(
             *args, skip_score_topk=0, index_metadata=metadata
         )
@@ -1717,9 +1707,7 @@ def test_full_metadata_reuses_schedule_and_refreshes_live_inputs(monkeypatch):
 
     def run(shared):
         metadata = (
-            dsv41.new_index_metadata(
-                table, lengths, None, history_rows=None, sharded_kv=False
-            )
+            dsv41.new_index_metadata(table, lengths, None, history_rows=None)
             if shared
             else None
         )
@@ -1947,7 +1935,7 @@ def test_full_grouped_scores_match_independent_native_rows():
         queries, weights, cache, table, lengths, capacity, page_size, None
     )
     metadata = dsv41.new_index_metadata(
-        table, lengths, request_indices, history_rows=None, sharded_kv=False
+        table, lengths, request_indices, history_rows=None
     )
     actual = _run_full_scores(
         queries, weights, cache, table, lengths, capacity, page_size, metadata
@@ -1970,7 +1958,7 @@ def test_full_grouped_metadata_graph_replay_changes_ids_lengths_and_weights():
 
     def run():
         metadata = dsv41.new_index_metadata(
-            table, lengths, request_indices, history_rows=None, sharded_kv=False
+            table, lengths, request_indices, history_rows=None
         )
         return _run_full_scores(
             queries, weights, cache, table, lengths, capacity, page_size, metadata
@@ -2037,7 +2025,7 @@ def test_full_grouped_metadata_slices_ids_across_request_boundaries():
         [5, 5, 5, 5, 7, 7, 7, 7], device="cuda", dtype=torch.int32
     )
     metadata = dsv41.new_index_metadata(
-        table, lengths, request_indices, history_rows=None, sharded_kv=False
+        table, lengths, request_indices, history_rows=None
     )
     begin, end = 2, 6
     packed = tuple(tensor[begin:end] for tensor in queries)
@@ -2069,9 +2057,7 @@ def test_index_metadata_rejects_incompatible_request_indices(bad_indices):
     else:
         indices = indices.cpu()
     with pytest.raises(ValueError, match="request_indices"):
-        dsv41.new_index_metadata(
-            table, lengths, indices, history_rows=None, sharded_kv=False
-        )
+        dsv41.new_index_metadata(table, lengths, indices, history_rows=None)
 
 
 def _fused_selection_inputs(case, tokens):
@@ -2326,9 +2312,7 @@ def test_prepared_index_query_replays_for_dense_and_sparse_scoring():
     rows = slice(0, len(q) - 1, 2)
     visible = lengths[rows].contiguous()
     pages = table[-1:].expand(len(visible), -1)
-    dense = dsv41.new_index_metadata(
-        pages, visible, None, history_rows=(len(visible),), sharded_kv=False
-    )
+    dense = dsv41.new_index_metadata(pages, visible, None, history_rows=(len(visible),))
 
     def select(query, head_weights, blocks, solution):
         return dsv41.index_topk(
