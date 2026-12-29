@@ -457,9 +457,24 @@ def test_verify_on_shards_meets_the_cuda_verifier_contract(
         calls.append(bound["target_predict"].clone())
 
     def finisher(
-        predicts, accept_index, accept_length, candidates, target_predict, *rest
+        predicts,
+        accept_index,
+        accept_length,
+        candidates,
+        target_predict,
+        force_single=None,
     ):
-        # Without the CUDA kernel (AMD) one launch verifies and finishes.
+        # Without the CUDA kernel (AMD) one launch verifies and finishes; it
+        # takes the same inputs.
+        _check_cuda_chain_inputs(
+            predicts=predicts,
+            accept_index=accept_index,
+            accept_token_num=accept_length,
+            candidates=candidates,
+            target_predict=target_predict,
+            batch_size=BS,
+            num_draft_tokens=width,
+        )
         calls.append(target_predict.clone())
 
     monkeypatch.setattr(greedy_module, "_verify_chain_greedy", verifier)

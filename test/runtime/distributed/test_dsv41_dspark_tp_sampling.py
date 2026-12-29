@@ -83,7 +83,7 @@ def _build_drafter(rank, world_size, device, group, backend, *, memory_saver: bo
         markov_embedding=embedding,
         markov_head=DSparkVanillaMarkov(embedding, projection),
         forward_backbone=lambda *args, **kwargs: base,
-        local_base_logits=lambda hidden, weight: hidden,
+        local_base_logits=lambda hidden, weight, fp8=None: hidden,
     )
     draft = SimpleNamespace(
         model=model,
