@@ -539,6 +539,20 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
             nscols,
             soff,
         )
+        loop_config: gl.constexpr = (
+            1,
+            XS0,
+            XS1,
+            SS0,
+            SS1,
+            TWO_I,
+            D,
+            TWO_I,
+            K_PACKED,
+            KP,
+            KS,
+            PREFETCH_TILES,
+        )
         # Pregrouped descriptors are in expert order. Adjacent groups
         # for the same expert read the same gate/up tiles, so let those
         # loads stay in cache. A full group can still be the only group.
@@ -553,39 +567,9 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
         else:
             reuse = False
         if reuse:
-            acc = _direct_mxfp4_k_loop(
-                *loop_args,
-                1,
-                XS0,
-                XS1,
-                SS0,
-                SS1,
-                TWO_I,
-                D,
-                TWO_I,
-                K_PACKED,
-                KP,
-                KS,
-                PREFETCH_TILES,
-                False,
-            )
+            acc = _direct_mxfp4_k_loop(*loop_args, *loop_config, False)
         else:
-            acc = _direct_mxfp4_k_loop(
-                *loop_args,
-                1,
-                XS0,
-                XS1,
-                SS0,
-                SS1,
-                TWO_I,
-                D,
-                TWO_I,
-                K_PACKED,
-                KP,
-                KS,
-                PREFETCH_TILES,
-                True,
-            )
+            acc = _direct_mxfp4_k_loop(*loop_args, *loop_config, True)
         tile = _direct_swiglu_reduce(acc, 1.0, 0.0, 0.0, BLOCK_N // 2)
         packed, scale = _mxfp4_quantize_tile(tile)
         pr = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, packed.type.layout))
