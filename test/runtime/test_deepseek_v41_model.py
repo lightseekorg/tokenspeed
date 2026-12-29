@@ -7502,7 +7502,8 @@ def test_v41_packed_replay_live_token_mask_and_moe_forward_abi(monkeypatch):
     mask_ptr = drafter._verify_live_rows.data_ptr()
     ctx.decode_live_rows = drafter._verify_live_rows[:rows]
     mask = model._decode_live_token_mask(ctx, cuda_hidden, None)
-    assert mask is drafter._verify_live_rows[:rows]
+    assert mask is ctx.decode_live_rows
+    assert mask.data_ptr() == mask_ptr
 
     calls = []
     monkeypatch.setattr(v41, "moe_topk", _fake_moe_topk(calls))

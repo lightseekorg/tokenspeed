@@ -281,7 +281,6 @@ class DeepseekV41DSpark(BaseDrafter):
     supports_block_vocab_projection = True
     shares_target_embed_head = True
     supports_speculative_sampling = True
-    _verify_live_rows: torch.Tensor | None = None
 
     def __init__(
         self,
@@ -424,8 +423,8 @@ class DeepseekV41DSpark(BaseDrafter):
             costs=VerifyCostTable(),
         )
 
-    def _allocate_verify_budget(self, packet, *, graph_bs, query_capacity):
-        """Upload the host decision and publish the drafter-owned device layout."""
+    def _allocate_verify_budget(self, packet, *, graph_bs, query_capacity, actual_bs):
+        """Upload the host decision and publish the device verify layout."""
         buffers = self._verify_budget_buffers[graph_bs]
         buffers.packet.copy_(packet, non_blocking=True)
         for slot, host in enumerate(buffers.packet_hosts):
@@ -438,6 +437,7 @@ class DeepseekV41DSpark(BaseDrafter):
             buffers.packet[3:].view(graph_bs, self.block_size),
             batch_size=graph_bs,
             query_capacity=query_capacity,
+            actual_bs=actual_bs,
         )
 
     def slot_state_rows(self, slot: int) -> list[torch.Tensor]:
@@ -653,10 +653,6 @@ class DeepseekV41DSpark(BaseDrafter):
         else:
             selected = self._prepare_calibrated_budget(
                 actual_bs=actual_bs, padded_bs=padded_bs
-            )
-        if selected != full and self._verify_live_rows is not None:
-            self.mark_packed_verify_rows(
-                self._verify_live_rows[:selected], bs=actual_bs
             )
         return selected
 
@@ -1062,7 +1058,10 @@ class DeepseekV41DSpark(BaseDrafter):
                     torch.tensor(scores, dtype=torch.float32).flatten()
                 )
             self._allocate_verify_budget(
-                packet, graph_bs=batch_size, query_capacity=selected
+                packet,
+                graph_bs=batch_size,
+                query_capacity=selected,
+                actual_bs=actual_bs,
             )
         self._record_verify_budget(
             batch_size=batch_size,
@@ -1115,6 +1114,10 @@ class DeepseekV41DSpark(BaseDrafter):
                         )
                     graph.replay()
                     self._verify_layout_counts = None
+                    if self._verify_live_rows is not None:
+                        self.mark_packed_verify_rows(
+                            self._verify_live_rows[:selected], bs=actual_bs
+                        )
                 elif bounds[1] <= 2 * self.spec_num_tokens:
                     reason = "feedback_unavailable"
                 elif any(
@@ -1176,6 +1179,7 @@ class DeepseekV41DSpark(BaseDrafter):
                 packet,
                 graph_bs=padded_bs,
                 query_capacity=selected,
+                actual_bs=actual_bs,
             )
         self._record_verify_budget(
             batch_size=padded_bs,
@@ -1524,14 +1528,29 @@ class DeepseekV41DSpark(BaseDrafter):
         self._verify_budget_buffers.clear()
 
     def prepare_verify_budget_layout(
-        self, scores: torch.Tensor, *, batch_size: int, query_capacity: int
+        self,
+        scores: torch.Tensor,
+        *,
+        batch_size: int,
+        query_capacity: int,
+        actual_bs: int | None = None,
     ) -> None:
         """Replay a startup-prepared verify layout allocation graph.
 
         Never captures on the serving path. The budget owner must have
         validated the feedback and agreed on capacity across ranks. The
         validity flag remains available for diagnostics.
+
+        Args:
+            scores: Confidence score matrix shaped ``[batch_size, block_size]``.
+            batch_size: Padded CUDA-graph batch size.
+            query_capacity: Packed token capacity for the allocation graph.
+            actual_bs: Live request count within ``batch_size``; defaults to
+                ``batch_size`` when all requests in the batch are live.
         """
+        live_bs = batch_size if actual_bs is None else actual_bs
+        if not 0 <= live_bs <= batch_size:
+            raise ValueError("invalid live verification batch size")
         graph = self._verify_budget_graphs.get((batch_size, query_capacity))
         if graph is None:
             raise ValueError("verification allocation graph was not prepared")
@@ -1550,7 +1569,7 @@ class DeepseekV41DSpark(BaseDrafter):
             mark_verify_live_rows(
                 self._verify_live_rows[:query_capacity],
                 self._verify_indptr,
-                actual_bs=batch_size,
+                actual_bs=live_bs,
             )
 
     def _poll_verify_feedback(self) -> None:
