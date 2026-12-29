@@ -347,13 +347,14 @@ def test_prefill_rows_of_at_most_k_keys_take_the_identity(deterministic) -> None
     [(torch.float32, False), (torch.float32, True), (torch.bfloat16, False)],
 )
 @pytest.mark.parametrize("rows", [8, 64])
+@pytest.mark.parametrize("envelope", [WIDTH, 16384], ids=["tier0", "tier1"])
 def test_prefill_rows_near_the_sample_capacity_select_exactly(
-    dtype, deterministic, rows
+    dtype, deterministic, rows, envelope
 ) -> None:
-    # A tier-0 plan around the small-dense bounds (2K, 4K keys) and the 16K capacity.
+    # Around the small-dense bounds (2K, 4K keys) and the 16K capacity, both plans.
     topk = 2048
     lengths = [2 * topk + 1, 4 * topk - 1, 4 * topk, 4 * topk + 1, 16384, 16385]
-    lengths = (lengths + [topk, 3 * topk]) * (rows // 8)
+    lengths = [min(n, envelope) for n in lengths + [topk, 3 * topk]] * (rows // 8)
     starts = [(31 * row) % 97 for row in range(rows)]
     logits, row_starts, row_ends = _prefill_case(starts, lengths, dtype, seed=rows)
     out = torch.full((rows, topk), 0x5A5A5A5A, dtype=torch.int32, device="cuda")
@@ -361,7 +362,7 @@ def test_prefill_rows_near_the_sample_capacity_select_exactly(
         logits,
         row_starts,
         row_ends,
-        max_row_keys=WIDTH,
+        max_row_keys=envelope,
         out=out,
         deterministic=deterministic,
     )
