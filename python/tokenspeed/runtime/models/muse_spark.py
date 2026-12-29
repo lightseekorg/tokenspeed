@@ -4152,6 +4152,22 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
             pre_norm.eps,
             pre_norm.weight_offset,
         )
+        # Warm the TP8 column-sharded MLP boundary (intermediate and last-layer
+        # forms) using post_feedforward_layernorm and the next input_layernorm;
+        # post_attention_layernorm above has no weight (has_weight=False).
+        mlp_post_norm = self.model.layers[0].post_feedforward_layernorm
+        next_input_norm = (
+            self.model.layers[1].input_layernorm if len(self.model.layers) > 1 else None
+        )
+        if mlp_post_norm.weight is not None:
+            state.warmup_moetail_boundary(
+                mlp_post_norm.weight,
+                None if next_input_norm is None else next_input_norm.weight,
+                mlp_post_norm.eps,
+                mlp_post_norm.weight_offset,
+                0.0 if next_input_norm is None else next_input_norm.eps,
+                0.0 if next_input_norm is None else next_input_norm.weight_offset,
+            )
         # A gathered projection takes the column gather only past what its
         # fused paths serve (rows past _GATHER_MXFP4_MAX_ROWS when the
         # owned-row layout is not taken, such as a mixed round), which startup

@@ -112,6 +112,15 @@ the all-gather slots and applies the boundary, avoiding a separate write
 and read of the reduced tensor. The fused kernel has its own mailboxes
 and per-sender and per-row stage counters.
 
+For Muse's MLP boundary at TP8 (`gemv_all_gather_boundary`), each rank projects
+only its 1,024-column shard of the replicated `[8192, 4096]` post-expert weight
+and gathers the columns through the one-shot Lamport mailbox (sized by
+`lamport_capacity`) fused with the residual update and normalization for up to
+64 rows: 1-8 rows fuse the column GEMV into the senders, 9-32 rows run the
+bitwise column-shard decode GEMM first, and 33-64 rows run `gemm.mm` on the
+column shard (changing the GEMM summation order relative to the replicated
+full-width projection).
+
 Kimi K3 decode layers past the 32-row fused AttnRes path reduce the attention
 output and mix AttnRes in one launch (`iris_k3attn_bank_twoshot`): the
 partials reduce into the bank's own Lamport mailbox, and per-row finishers

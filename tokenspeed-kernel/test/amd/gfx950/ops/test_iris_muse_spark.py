@@ -2900,13 +2900,15 @@ def _muse_moetail_worker(rank, world_size, device):
     """The fused tail matches the replicated projection plus the boundary.
 
     Up to 8 rows the senders project (column GEMV) and match per-row
-    single-row GEMVs; 9-16 rows take a column-shard decode GEMM first and match
-    the replicated decode GEMM. Row counts cover every power-of-two bucket at
-    TP8 and odd counts inside them (TP4 takes one row). Two layers alternate weights and next norms, one
-    rank lags, row counts interleave in one graph, and the stage counters start
-    at the last stage so eager calls and replays wrap them.
+    single-row GEMVs; 9-32 rows take a column-shard decode GEMM first and match
+    the replicated decode GEMM; 33-64 rows project each rank's column shard via
+    ``gemm.mm`` before the fused gather and boundary. Row counts cover every
+    power-of-two bucket at TP8 and odd counts inside them (TP4 takes one row).
+    Two layers alternate weights and next norms, one rank lags, row counts
+    interleave in one graph, and the stage counters start at the last stage so
+    eager calls and replays wrap them.
     """
-    state = _muse_state(rank, device, 2, True)
+    state = _muse_state(rank, device, 64, True)
     reduction = state.reduction
     reduction.lamport_epochs.fill_(2)
     generator = torch.Generator(device=device).manual_seed(2610)
@@ -2923,7 +2925,20 @@ def _muse_moetail_worker(rank, world_size, device):
     ]
     beta = torch.sigmoid(torch.randn(8192, device=device, generator=generator))
     alpha = torch.sqrt(1 - beta.square())
-    counts = (1, 2, 3, 4, 5, 8, 9, 13, 16) if world_size == 8 else (1,)
+    counts = (
+        (1, 2, 3, 4, 5, 8, 9, 13, 16, 17, 24, 32, 33, 40, 48, 56, 64)
+        if world_size == 8
+        else (1,)
+    )
+    assert not state.can_gemv_all_gather_boundary(
+        65 if world_size == 8 else 2,
+        weights[0],
+        torch.empty((65 if world_size == 8 else 2, 8192), device=device),
+        post,
+        alpha,
+        beta,
+        pres[0],
+    )
     xs = {
         rows: [
             torch.empty(rows, 4096, dtype=torch.bfloat16, device=device)
@@ -2958,6 +2973,8 @@ def _muse_moetail_worker(rank, world_size, device):
             )
             if rank == layer:
                 torch.cuda._sleep(20000)
+            pre_eps = 1e-6 if pres[layer] is not None else 0.0
+            pre_off = 1.0 if pres[layer] is not None else 0.0
             outputs.append(
                 state.gemv_all_gather_boundary(
                     xs[rows][layer],
@@ -2969,35 +2986,138 @@ def _muse_moetail_worker(rank, world_size, device):
                     pres[layer],
                     1e-5,
                     1.0,
-                    1e-6,
-                    1.0,
+                    pre_eps,
+                    pre_off,
                 )
             )
         return outputs
 
+    from tokenspeed_kernel.ops.gemm import mm
+    from tokenspeed_kernel.ops.residual.gated_boundary import (
+        post_norm_residual_pre_norm_bf16,
+    )
+
+    local_w = 8192 // world_size
+    full_proj_max_err: dict[int, list[float]] = {}
+
     def check(rows, outputs):
         for layer, (out_stream, pre_bf16) in enumerate(outputs):
-            expected = _muse_moetail_reference(
-                xs[rows][layer],
-                weights[layer],
-                streams[rows][layer],
-                post,
-                alpha,
-                beta,
-                pres[layer],
-            )
+            if rows <= 32:
+                expected = _muse_moetail_reference(
+                    xs[rows][layer],
+                    weights[layer],
+                    streams[rows][layer],
+                    post,
+                    alpha,
+                    beta,
+                    pres[layer],
+                )
+            else:
+                branch_ref = torch.cat(
+                    [
+                        mm(
+                            xs[rows][layer],
+                            weights[layer][p * local_w : (p + 1) * local_w],
+                        )
+                        for p in range(world_size)
+                    ],
+                    dim=-1,
+                )
+                ref_s, ref_b = post_norm_residual_pre_norm_bf16(
+                    streams[rows][layer],
+                    branch_ref,
+                    post,
+                    1e-5,
+                    1.0,
+                    alpha,
+                    beta,
+                    pres[layer],
+                    1e-6 if pres[layer] is not None else 0.0,
+                    1.0 if pres[layer] is not None else 0.0,
+                    False,
+                    None,
+                    1,
+                )
+                expected = (ref_s, ref_b if pres[layer] is not None else None)
+                # Also bound and record error vs the original replicated full
+                # [8192, 4096] projection (summation-order change only).
+                full_branch = mm(xs[rows][layer], weights[layer])
+                full_s, full_b = post_norm_residual_pre_norm_bf16(
+                    streams[rows][layer],
+                    full_branch,
+                    post,
+                    1e-5,
+                    1.0,
+                    alpha,
+                    beta,
+                    pres[layer],
+                    1e-6 if pres[layer] is not None else 0.0,
+                    1.0 if pres[layer] is not None else 0.0,
+                    False,
+                    None,
+                    1,
+                )
+                torch.testing.assert_close(out_stream, full_s, rtol=1e-2, atol=2e-2)
+                s_err = float((out_stream - full_s).abs().max().item())
+                b_err = 0.0
+                if pre_bf16 is not None:
+                    torch.testing.assert_close(pre_bf16, full_b, rtol=2e-2, atol=5e-2)
+                    b_err = float(
+                        (pre_bf16.float() - full_b.float()).abs().max().item()
+                    )
+                prev = full_proj_max_err.setdefault(rows, [0.0, 0.0])
+                prev[0] = max(prev[0], s_err)
+                prev[1] = max(prev[1], b_err)
             assert torch.equal(out_stream, expected[0])
             assert (pre_bf16 is None) == (expected[1] is None)
             if pre_bf16 is not None:
                 assert torch.equal(pre_bf16, expected[1])
 
+    from unittest.mock import patch
+
+    from tokenspeed_kernel.ops.communication._iris.muse_spark.moetail import (
+        iris_columns_lamport_allgather_muse_moetail,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
+        gluon_mm_a16w16_medium_gfx950,
+    )
+    from tokenspeed_triton.compiler import compiler as triton_compiler
+    from utils import assert_no_triton_compile
+
+    # Mirror production startup (muse_spark.py:4115): attention boundary has
+    # post_weight=None, while warmup_moetail_boundary warms the MLP boundary
+    # (both intermediate and last-layer PRE_EPS=PRE_WEIGHT_OFFSET=0.0 forms)
+    # and the column-shard projections.
+    state.warmup_symmetric_boundary(None, pres[0], 1e-5, 1.0, 1e-6, 1.0)
+    state.warmup_moetail_boundary(post, pres[0], 1e-5, 1.0, 1e-6, 1.0)
+    dist.barrier()
+
+    # Production-equivalent first eager calls across all column-shard widths
+    # (9..64, including 16, 17, 24, 33, and 64) must trigger zero Triton/Gluon
+    # compilations across both the gather and the projection GEMMs.
     tiles = torch.arange(reduction.lamport_epochs.numel(), device=device)
     for phase in range(4):
         update(phase)
         for rows in counts:
             advanced = (tiles < rows * 8192 // world_size // 512).int() * 2
             before = reduction.lamport_epochs.clone()
-            check(rows, step(rows))
+            if phase == 0 and world_size == 8 and rows > 8:
+                with (
+                    assert_no_triton_compile(
+                        iris_columns_lamport_allgather_muse_moetail,
+                        gluon_mm_a16w16_medium_gfx950,
+                    ),
+                    patch.object(
+                        triton_compiler, "compile", wraps=triton_compiler.compile
+                    ) as any_compile,
+                ):
+                    outputs = step(rows)
+                assert (
+                    any_compile.call_count == 0
+                ), f"Unexpected Triton compile on first eager call at rows={rows}"
+            else:
+                outputs = step(rows)
+            check(rows, outputs)
             torch.cuda.synchronize()
             assert torch.equal(reduction.lamport_epochs, (before + advanced) % 3)
     dist.barrier()
@@ -3015,6 +3135,12 @@ def _muse_moetail_worker(rank, world_size, device):
     epochs = [torch.empty_like(reduction.lamport_epochs) for _ in range(world_size)]
     dist.all_gather(epochs, reduction.lamport_epochs)
     assert all(torch.equal(e, reduction.lamport_epochs) for e in epochs)
+    if rank == 0 and full_proj_max_err:
+        summary = ", ".join(
+            f"M={r}: stream={errs[0]:.6f} pre={errs[1]:.6f}"
+            for r, errs in sorted(full_proj_max_err.items())
+        )
+        print(f"[moetail >32 vs full projection max abs err] {summary}")
 
 
 def _muse_sliding_attention_tail_worker(rank, world_size, device, first_epoch):

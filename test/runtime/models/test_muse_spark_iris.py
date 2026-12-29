@@ -158,7 +158,9 @@ def _prepare_muse_backend(
             post_expert_proj=None,
             down_columns=None,
         )
-    # Preparation warms the attention boundary with the first layer's norms.
+    # Preparation warms the attention boundary with the first layer's norms and
+    # the MLP boundary with its post-feedforward norm and the next layer's input
+    # norm. Both have a weight, like the pre-feedforward norm.
     post_norm, pre_norm = _muse_boundary_norms(
         torch.device("cuda", torch.cuda.current_device())
     )
@@ -170,6 +172,8 @@ def _prepare_muse_backend(
         mlp=moe,
         post_attention_layernorm=post_norm,
         pre_feedforward_layernorm=pre_norm,
+        post_feedforward_layernorm=pre_norm,
+        input_layernorm=pre_norm,
     )
     owner = SimpleNamespace(
         mapping=SimpleNamespace(
@@ -186,7 +190,7 @@ def _prepare_muse_backend(
         # The model's config says whether its monokernels share the heap.
         model=SimpleNamespace(
             iris_state=None,
-            layers=[layer],
+            layers=[layer, SimpleNamespace(**vars(layer))],
             config=SimpleNamespace(decode_monokernel=False),
             owned_projections=None,
         ),
@@ -1808,6 +1812,9 @@ def _muse_boundary_warmup_worker(rank, world_size, device):
     from tokenspeed_kernel.ops.communication._iris.muse_spark.attntail import (
         iris_fused_lamport_allreduce_muse_attntail,
     )
+    from tokenspeed_kernel.ops.communication._iris.muse_spark.moetail import (
+        iris_columns_lamport_allgather_muse_moetail,
+    )
     from tokenspeed_kernel.ops.residual._triton.gated_boundary import (
         triton_post_norm_residual_pre_norm,
     )
@@ -1875,6 +1882,38 @@ def _muse_boundary_warmup_worker(rank, world_size, device):
                 atol=1e-5 if got.dtype == torch.float32 else 0.015625,
                 rtol=2e-5 if got.dtype == torch.float32 else 0.008,
             )
+    if world_size == 8:
+        # Preparation also compiles the column-sharded MLP boundary, with the
+        # next layer's input norm and in the last layer's form without one.
+        weight = torch.randn(8192, 4096, device=device).bfloat16()
+        torch.cuda.synchronize()
+        dist.barrier()
+        with assert_no_triton_compile(iris_columns_lamport_allgather_muse_moetail):
+            for rows in (9, 24, 33, 64):
+                x = torch.randn(rows, 4096, device=device).bfloat16()
+                stream = torch.randn(rows, 8192, device=device)
+                for next_norm in (pre_norm, None):
+                    args = (
+                        pre_norm.weight,
+                        alpha,
+                        beta,
+                        None if next_norm is None else next_norm.weight,
+                    )
+                    assert state.can_gemv_all_gather_boundary(
+                        rows, weight, stream, *args
+                    )
+                    state.gemv_all_gather_boundary(
+                        x,
+                        weight,
+                        stream,
+                        *args,
+                        pre_norm.eps,
+                        pre_norm.weight_offset,
+                        0.0 if next_norm is None else next_norm.eps,
+                        0.0 if next_norm is None else next_norm.weight_offset,
+                    )
+        torch.cuda.synchronize()
+        dist.barrier()
     # Exit-free decode layers write their next input into the row gather's
     # source, a boundary variant no warm forward reaches; preparation compiles
     # it from each layer's norms, so owned decode rows compile nothing.
