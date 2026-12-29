@@ -2659,14 +2659,19 @@ def _muse_routed_lamport_worker(rank, world_size, device):
 
 
 def _muse_routed_lamport_small_heap_worker(rank, world_size, device):
-    """Verify warmup_reduce_outputs() warms the TP4 routed two-shot on a small
-    heap (max_rows=256) where can_skip_owned_exit_waits(192) is False."""
+    """Verify warmup_reduce_outputs() warms both TP4 routed two-shot variants on a
+    small state (max_rows=256) where can_skip_owned_exit_waits(192) is False and
+    other collectives push the shared Iris heap past 2 GiB."""
     from tokenspeed_kernel.ops.communication._iris.muse_spark.routed_moe import (
         iris_fused_lamport_twoshot_routed_rmsnorm_sum,
     )
+    from tokenspeed_kernel.ops.communication.iris import reserve_iris_heap
     from utils import assert_no_triton_compile
 
+    reserve_iris_heap("other_collectives", 2 << 30)
     small_state = _muse_state(rank, device, 256, True)
+    scratch = small_state.all_reduce.producer_pull.scratch
+    assert scratch.untyped_storage().nbytes() > 2**31 - 1
     assert not small_state.can_skip_owned_exit_waits(192)
     assert small_state.routed_twoshot_max_rows == 256
     small_state.warmup_reduce_outputs()
@@ -2680,6 +2685,28 @@ def _muse_routed_lamport_small_heap_worker(rank, world_size, device):
             w_routes, w_map, warm_rows, 8, w_weights, w_norm, 1e-5, 1.0
         )
     assert w_out.shape == (warm_rows, 4096)
+    torch.cuda.synchronize()
+    dist.barrier()
+
+    # The owned-row variant writes into the pull scratch on the Iris heap.
+    rows = 192
+    routes = torch.randn((rows * 8, 4096), dtype=torch.bfloat16, device=device)
+    route_map = torch.arange(rows * 8, dtype=torch.int32, device=device)
+    weights = torch.full((rows, 8), 0.125, dtype=torch.float32, device=device)
+    with assert_no_triton_compile(iris_fused_lamport_twoshot_routed_rmsnorm_sum):
+        owned = small_state.reduce_scatter_owned_routed_rmsnorm_sum(
+            routes,
+            route_map,
+            rows,
+            8,
+            weights,
+            w_norm,
+            1e-5,
+            1.0,
+            payload="bf16",
+            exit_wait=True,
+        )
+    assert owned is not None and owned.shape == (rows // world_size, 4096)
     torch.cuda.synchronize()
     dist.barrier()
 

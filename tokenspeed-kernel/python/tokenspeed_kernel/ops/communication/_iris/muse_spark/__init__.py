@@ -3297,17 +3297,24 @@ class MuseIrisState:
         dummy_norm = torch.empty(
             (_MUSE_ROUTE_WIDTH,), dtype=torch.bfloat16, device=device
         )
-        for reduce_scatter_only in (False, True):
-            out_rows = (
-                routed_rows // self.world_size if reduce_scatter_only else routed_rows
-            )
+        # Use the outputs of the served launches: Triton keys on whether a
+        # tensor's storage fits a 2 GiB buffer, and the Iris heap may not.
+        for reduce_scatter_only, out_rows, buffer in (
+            (False, routed_rows, self.gather.output),
+            (
+                True,
+                routed_rows // self.world_size,
+                self.all_reduce.producer_pull.scratch,
+            ),
+        ):
+            assert buffer is not None
             self._launch_routed_twoshot(
                 dummy_routes,
                 dummy_map,
                 dummy_weights,
                 dummy_norm,
-                torch.empty(
-                    (out_rows, _MUSE_ROUTE_WIDTH), dtype=torch.bfloat16, device=device
+                buffer[: out_rows * _MUSE_ROUTE_WIDTH].view(
+                    out_rows, _MUSE_ROUTE_WIDTH
                 ),
                 routed_rows,
                 1e-6,
