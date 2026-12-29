@@ -2532,15 +2532,11 @@ class MuseSparkMoE(nn.Module):
             bias_space="score",
         )
 
-    def _owned_packet_norm(
-        self, state: MuseIrisState, rows: int, *, exit_wait: bool
-    ) -> tuple[torch.Tensor, float, float] | None:
-        """Select the same direct packet producer for startup and owned decode."""
+    def _owned_packet_norm(self) -> tuple[torch.Tensor, float, float] | None:
+        """Select the same packet producer for startup and owned forwards."""
         if (
-            not exit_wait
-            and self.expert_quant_kind == "mxfp4"
+            self.expert_quant_kind == "mxfp4"
             and self.experts.supports_prequantized_input
-            and state.can_pack_owned_mxfp4(rows)
         ):
             norm = self.pre_expert_norm
             return norm.weight, norm.eps, norm.weight_offset
@@ -2602,26 +2598,11 @@ class MuseSparkMoE(nn.Module):
                     compressed = self.pre_expert_proj.forward_owned_rows(
                         hidden_states, output
                     )
-                    packet_norm = self._owned_packet_norm(
-                        self.iris_state, owned_global_rows, exit_wait=exit_wait
-                    )
-                    if packet_norm is not None:
-                        # Quantize after routing so the producer can include IDs
-                        # and scores in the same packet.
-                        compressed_quantized = None
-                    elif (
-                        self.expert_quant_kind == "mxfp4"
-                        and self.experts.supports_prequantized_input
-                    ):
-                        compressed_quantized = rmsnorm_mxfp4_quant(
-                            compressed,
-                            norm_weight,
-                            self.pre_expert_norm.eps,
-                            self.pre_expert_norm.weight_offset,
-                        )
-                    else:
+                    # MXFP4 normalizes after routing to include IDs and scores.
+                    packet_norm = self._owned_packet_norm()
+                    if packet_norm is None:
                         compressed = self.pre_expert_norm(compressed, compressed.dtype)
-                        compressed_quantized = None
+                    compressed_quantized = None
                 elif (
                     self.expert_quant_kind == "mxfp4"
                     and self.experts.supports_prequantized_input
@@ -2674,11 +2655,8 @@ class MuseSparkMoE(nn.Module):
         if owned_global_rows is not None:
             iris = self.iris_state
             assert iris is not None
-            expert_input = (
-                compressed_quantized if compressed_quantized is not None else compressed
-            )
             compressed, topk_ids, topk_weights = iris.gather_owned_moe_inputs(
-                expert_input,
+                compressed,
                 topk_ids,
                 topk_weights,
                 owned_global_rows,
@@ -2692,7 +2670,6 @@ class MuseSparkMoE(nn.Module):
                 exit_wait=exit_wait,
                 packet_norm=packet_norm,
             )
-            compressed_quantized = None
             router_logits = None
         combined = self._experts_combined(
             (
@@ -4193,9 +4170,7 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
             ):
                 continue
             if packet_norm is None:
-                packet_norm = mlp._owned_packet_norm(
-                    state, MUSE_OWNED_ROWS_MIN_TOKENS, exit_wait=False
-                )
+                packet_norm = mlp._owned_packet_norm()
             weight = projection._local_weight()
             shape = (tuple(mlp.gate.weight.shape), tuple(weight.shape))
             if shape not in router_mm_shapes:
@@ -4209,10 +4184,10 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
             for projection in (layer.mlp.pre_expert_proj, layer.mlp.post_expert_proj):
                 if isinstance(projection, _MuseGatheredLinear):
                     projection.iris_state = state
+        state.warmup_owned_rows(packet_norm=packet_norm)
         if state.can_skip_owned_exit_waits(MUSE_OWNED_ROWS_MIN_TOKENS):
             # Only decode layers in the owned-row window skip their exit
             # waits, and decode capture may not reach that window.
-            state.warmup_owned_exit_free(packet_norm=packet_norm)
             layers = self.model.layers
             _warm_exit_free_boundaries(
                 [

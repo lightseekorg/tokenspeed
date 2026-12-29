@@ -950,7 +950,7 @@ def _muse_tp_owned_forward_worker(
         max_num_tokens=capacity,
     )
     if quantized:
-        from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.quantize_gluon import (
+        from tokenspeed_kernel.ops.communication._iris.muse_spark.all_gather import (
             gluon_rmsnorm_mxfp4_packet_gfx950,
         )
 
@@ -1013,7 +1013,11 @@ def _muse_tp_owned_forward_worker(
             if rows > 8192:
                 # Large prefills wait at exit and exchange sorted intermediates.
                 flags = state.intermediate_gather_flags.clone()
-                actual = run_owned(exit_wait=True)
+                with assert_no_triton_compile(
+                    packet
+                ), _utils.recorded_triton_launches() as launches:
+                    actual = run_owned(exit_wait=True)
+                assert launches.count(packet.fn.__name__) == 1
                 assert not torch.equal(flags, state.intermediate_gather_flags)
                 torch.testing.assert_close(
                     actual[:valid], expected, atol=2**-7, rtol=2**-7
@@ -1042,7 +1046,7 @@ def _muse_tp_owned_forward_worker(
             if expert_ep_size > 1 or torch.equal(
                 repeat.view(torch.int16), actual.view(torch.int16)
             ):
-                # Changing the packet producer must preserve every bit.
+                # Changing the exit wait must preserve every bit.
                 assert torch.equal(
                     exit_free.view(torch.int16), actual.view(torch.int16)
                 )

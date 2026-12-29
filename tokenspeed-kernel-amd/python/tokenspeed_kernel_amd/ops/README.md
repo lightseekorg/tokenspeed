@@ -4541,7 +4541,7 @@ not each wait on a scalar load.
 
 ### Muse Spark owner packets
 
-For owned-row decode and verify on gfx950, when the gather skips its exit wait,
+For owned rows with prequantized MXFP4 experts on gfx950,
 `gluon_rmsnorm_mxfp4_packet_gfx950` normalizes each owner's 4096 BF16
 features and quantizes them directly into the Iris packet. One workgroup
 writes 2048 E2M1 bytes, 128 E8M0 scales in group order, eight int32
@@ -4550,9 +4550,9 @@ The gather restores the CDNA4 scale layout at the destination.
 
 One write-through producer saves a packing launch and a round trip
 through local quantized tensors.
-The gather still waits at entry. The following expert collective closes
-the packet before the post-expert projection reuses its storage.
-Waiting gathers and unquantized BF16 inputs keep the separate packer.
+The gather waits at entry. Its exit wait or the following expert
+collective closes the packet before the post-expert projection reuses
+its storage. Unquantized BF16 inputs keep the separate packer.
 
 ### MXFP4 sorted experts
 

@@ -962,13 +962,11 @@ def _muse_pull_warmup_worker(rank, world_size, device):
 
 def _muse_owned_packet_worker(rank, world_size, device):
     from tokenspeed_kernel.ops.communication._iris.muse_spark.all_gather import (
+        gluon_rmsnorm_mxfp4_packet_gfx950,
         iris_pack_moe_inputs,
         iris_pull_allgather_moe_inputs,
     )
     from tokenspeed_kernel.ops.quantization import rmsnorm_mxfp4_quant
-    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.quantize_gluon import (
-        gluon_rmsnorm_mxfp4_packet_gfx950,
-    )
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.scale_layout import (
         swizzle_cdna4_mxfp4_scale,
     )
@@ -978,7 +976,7 @@ def _muse_owned_packet_worker(rank, world_size, device):
     norm_weight = torch.linspace(-0.25, 0.25, 4096, device=device).bfloat16()
 
     norm = (norm_weight, 1e-8, 1.0)
-    state.warmup_owned_exit_free(packet_norm=norm)
+    state.warmup_owned_rows(packet_norm=norm)
 
     def make_inputs(rows):
         local_rows = (rows + world_size - 1) // world_size
@@ -1020,19 +1018,18 @@ def _muse_owned_packet_worker(rank, world_size, device):
             branch, payload="bf16", exit_wait=True
         )
         retained = state.all_gather_owned_rows(reduced, rows, True, exit_wait=True)
-        quantized = rmsnorm_mxfp4_quant(local, norm_weight, 1e-8, 1.0)
         # Pull peers may still read scratch when this rank starts packet packing.
         generic = state.all_reduce.acquire_outputs(((129, 8192),))[0]
         generic.copy_(branch[:1])
         generic_output = state.reduce_outputs((generic,))[0]
         packed_result = state.gather_owned_moe_inputs(
-            quantized,
+            local,
             ids,
             weights,
             rows,
             valid_rows,
             exit_wait=True,
-            packet_norm=None,
+            packet_norm=norm,
         )
         bf16_result = state.gather_owned_moe_inputs(
             local,
@@ -4115,7 +4112,7 @@ def _muse_owned_exit_free_layer_worker(rank, world_size, device, *, routing):
     assert not state.can_skip_owned_exit_waits(640)
     # As serving startup does: the eager exit-free layers below then compile
     # no collective variant on the forward thread.
-    state.warmup_owned_exit_free(packet_norm=None)
+    state.warmup_owned_rows(packet_norm=None)
     nan = float("nan")
     generator = torch.Generator(device=device).manual_seed(11)
     post_weight = torch.randn(8192, device=device, generator=generator).bfloat16() * 0.1

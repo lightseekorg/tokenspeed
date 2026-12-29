@@ -32,10 +32,18 @@ from tokenspeed_kernel.ops.communication._iris.all_reduce import (
 from tokenspeed_kernel.platform import current_platform
 
 if current_platform().is_cdna4:
+    from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.quantize_gluon import (
+        _rmsnorm_mxfp4_row,
+    )
+
     # Route programs run the gfx950 top-k kernel's per-token body.
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.routing import (
         sigmoid_bias_topk_row_gfx950,
     )
+
+_MXFP4_DATA_BYTES = gl.constexpr(2048)
+_MXFP4_SCALE_BYTES = gl.constexpr(128)
+_BF16_DATA_BYTES = gl.constexpr(8192)
 
 
 @gluon.jit
@@ -47,29 +55,68 @@ def _mxfp4_scale_offset(row, group):
     return row // 32 * 4096 + swizzled
 
 
+def _packet_metadata(grid, kernel, args):
+    return {"name": f"{kernel.name} (rows={grid[0]})"}
+
+
+@gluon.jit(launch_metadata=_packet_metadata, do_not_specialize=["valid_rows"])
+def gluon_rmsnorm_mxfp4_packet_gfx950(
+    x_ptr,
+    weight_ptr,
+    ids,
+    scores,
+    packet,
+    valid_rows,
+    width: gl.constexpr,
+    eps: gl.constexpr,
+    weight_offset: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+):
+    """Write one Muse Spark packet per owner row, including zero padding."""
+    gl.static_assert(width == 4096 and BLOCK_K == 4096)
+    gl.static_assert(gl.num_warps() == 8)
+    row, packed, scale_byte, packed_rows, packed_offsets = _rmsnorm_mxfp4_row(
+        x_ptr, weight_ptr, width, eps, weight_offset, BLOCK_K
+    )
+    # The gather restores the global swizzle from each rank's linear scales.
+    DATA_BYTES: gl.constexpr = _MXFP4_DATA_BYTES
+    SCALE_BYTES: gl.constexpr = _MXFP4_SCALE_BYTES
+    PACKET_BYTES: gl.constexpr = DATA_BYTES + SCALE_BYTES + 64
+    base = row * PACKET_BYTES
+    live = row < valid_rows
+    byte = base + packed_rows[:, None] * PACKET_BYTES + packed_offsets[None, :]
+    gl.amd.cdna4.buffer_store(
+        gl.where(live, packed, 0).to(gl.uint8), packet, byte, cache=".wt"
+    )
+    groups = gl.arange(0, SCALE_BYTES, layout=gl.SliceLayout(0, scale_byte.type.layout))
+    srow = gl.arange(0, 1, layout=gl.SliceLayout(1, scale_byte.type.layout))
+    sb = base + DATA_BYTES + srow[:, None] * SCALE_BYTES + groups[None, :]
+    gl.amd.cdna4.buffer_store(
+        gl.where(live, scale_byte, 0).to(gl.uint8), packet, sb, cache=".wt"
+    )
+    # Half a subgroup copies the eight int32 IDs and eight FP32 weights.
+    i = gl.arange(0, 512, layout=gl.BlockedLayout([1], [64], [8], [0]))
+    id_bytes = gl.amd.cdna4.buffer_load(ids, row * 32 + i, (i < 32) & live, 0)
+    score_bytes = gl.amd.cdna4.buffer_load(scores, row * 32 + i, (i < 32) & live, 0)
+    routes = base + DATA_BYTES + SCALE_BYTES
+    gl.amd.cdna4.buffer_store(id_bytes, packet, routes + i, i < 32, cache=".wt")
+    gl.amd.cdna4.buffer_store(score_bytes, packet, routes + 32 + i, i < 32, cache=".wt")
+
+
 @gluon.jit(do_not_specialize=["rows", "valid_rows"])
 def iris_pack_moe_inputs(
     data,
-    scales,
     ids,
     weights,
     packet,
     rows,
     valid_rows,
-    QUANTIZED: gl.constexpr,
     BLOCK: gl.constexpr,
     NUM_WARPS: gl.constexpr,
 ):
-    """Pack 4096-feature token rows and eight expert IDs/weights per row.
-
-    data, scales, ids and weights are byte views of the owned input tensors.
-    QUANTIZED selects MXFP4 with CDNA4 scales; otherwise activations are BF16.
-    packet holds rows entries, zeroing entries beyond valid_rows. Write-through
-    stores let the following all-gather read packet without a staging copy.
-    """
-    DATA_BYTES: gl.constexpr = 2048 if QUANTIZED else 8192
-    SCALE_BYTES: gl.constexpr = 128 if QUANTIZED else 0
-    PACKET_BYTES: gl.constexpr = DATA_BYTES + SCALE_BYTES + 64
+    """Pack BF16 rows and eight expert IDs/weights, zeroing padded rows."""
+    DATA_BYTES: gl.constexpr = _BF16_DATA_BYTES
+    PACKET_BYTES: gl.constexpr = DATA_BYTES + 64
     offsets = gl.program_id(0) * BLOCK + gl.arange(
         0, BLOCK, layout=gl.BlockedLayout([16], [64], [NUM_WARPS], [0])
     )
@@ -79,18 +126,7 @@ def iris_pack_moe_inputs(
     values = gl.amd.cdna4.buffer_load(
         data, row * DATA_BYTES + field, valid & (field < DATA_BYTES), 0
     )
-    if QUANTIZED:
-        group = field - DATA_BYTES
-        scale = gl.amd.cdna4.buffer_load(
-            scales,
-            _mxfp4_scale_offset(row, group),
-            valid & (group >= 0) & (group < 128),
-            0,
-        )
-        values = gl.where(
-            (field >= DATA_BYTES) & (field < DATA_BYTES + 128), scale, values
-        )
-    route_byte = field - DATA_BYTES - SCALE_BYTES
+    route_byte = field - DATA_BYTES
     id_byte = gl.amd.cdna4.buffer_load(
         ids, row * 32 + route_byte, valid & (route_byte >= 0) & (route_byte < 32), 0
     )
@@ -136,8 +172,8 @@ def iris_pull_allgather_moe_inputs(
     group's next collective has passed its entry wait.
     """
     WORLD_SIZE: gl.constexpr = len(heaps)
-    DATA_BYTES: gl.constexpr = 2048 if QUANTIZED else 8192
-    SCALE_BYTES: gl.constexpr = 128 if QUANTIZED else 0
+    DATA_BYTES: gl.constexpr = _MXFP4_DATA_BYTES if QUANTIZED else _BF16_DATA_BYTES
+    SCALE_BYTES: gl.constexpr = _MXFP4_SCALE_BYTES if QUANTIZED else 0
     PACKET_BYTES: gl.constexpr = DATA_BYTES + SCALE_BYTES + 64
     program = gl.program_id(0)
     peers = _iris_peer_pointers(packet, heaps, RANK)
@@ -180,7 +216,7 @@ def iris_pull_allgather_moe_inputs(
                     values,
                     scales,
                     _mxfp4_scale_offset(row, group),
-                    valid & (group >= 0) & (group < 128),
+                    valid & (group >= 0) & (group < SCALE_BYTES),
                 )
             route_byte = field - DATA_BYTES - SCALE_BYTES
             gl.amd.cdna4.buffer_store(
