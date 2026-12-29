@@ -61,8 +61,11 @@ _PAGE, _TOPK = 64, 2048
 _SENT = _TOPK // 4
 
 
-def _scores(case: str, degree: int, rows: int, seed: int) -> torch.Tensor:
-    """Every rank's FP32 ``[degree, rows, topk]`` candidate scores."""
+def _scores(
+    case: str, degree: int, rows: int, seed: int, sent: int = _SENT
+) -> torch.Tensor:
+    """Every rank's FP32 ``[degree, rows, topk]`` candidate scores; ``sent`` is how
+    many best scores each rank sends."""
     g = torch.Generator(device="cuda").manual_seed(seed)
     base = torch.randn((degree, rows, _TOPK), device="cuda", generator=g)
     live = torch.full_like(base, -torch.inf)
@@ -90,7 +93,7 @@ def _scores(case: str, degree: int, rows: int, seed: int) -> torch.Tensor:
         live[:, -1] = -torch.inf
         return live
     if case == "sent live each":
-        live[:, :, :_SENT] = base[:, :, :_SENT]
+        live[:, :, :sent] = base[:, :, :sent]
         return live
     if case == "one full rank":
         live[:, :, :300] = base[:, :, :300]
@@ -192,7 +195,7 @@ def _assert_each_rank_matches(scores, best, peers, positions, table, requests):
 )
 def test_best_scores_select_each_ranks_share_bit_for_bit(degree, case, sent):
     rows = 48
-    scores = _scores(case, degree, rows, seed=sum(map(ord, case)) + degree)
+    scores = _scores(case, degree, rows, seed=sum(map(ord, case)) + degree, sent=sent)
     positions, table, requests = _tables(rows, seed=degree)
     best, peers = _gather_best(scores, sent)
     _assert_each_rank_matches(scores, best, peers, positions, table, requests)
