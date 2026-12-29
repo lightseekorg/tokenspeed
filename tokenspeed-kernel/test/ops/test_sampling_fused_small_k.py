@@ -197,8 +197,14 @@ def test_fused_small_k_sample_preserves_global_joint_denominator():
     device = torch.device("cuda")
     vocab = 32768
     rows = 8192
+    # Leader logit 10.0, four runner-ups at 8.5, tail 32763 tokens at 0.0:
+    # - Candidate-only denominator gives leader prob ~0.5284 >= 0.50, dropping
+    #   tokens 1..4 so 100% of draws hit token 0.
+    # - True full-vocab denominator gives leader prob ~0.2959 < 0.50, keeping
+    #   all 5 tokens (leader ~52.8%, each runner-up ~11.8% after renorm).
     base = torch.zeros((1, vocab), dtype=torch.bfloat16, device=device)
-    base[0, :5] = 4.0
+    base[0, 0] = 10.0
+    base[0, 1:5] = 8.5
     logits = base.expand(rows, vocab).contiguous()
     temps = torch.ones((rows,), dtype=torch.float32, device=device)
     top_ks = torch.full((rows,), 5, dtype=torch.int32, device=device)
@@ -218,9 +224,233 @@ def test_fused_small_k_sample_preserves_global_joint_denominator():
         enable_pdl=False,
     )
     counts = torch.bincount(out, minlength=10)[:10].cpu().tolist()
-    # With true Z_full, all 5 tokens survive uniformly (~1638 each); candidate-only would cut to 3.
-    assert all(1350 <= counts[i] <= 1950 for i in range(5)), counts
+    assert 3800 <= counts[0] <= 4800, counts
+    assert all(750 <= counts[i] <= 1200 for i in range(1, 5)), counts
     assert sum(counts[5:]) == 0, counts
+
+
+def test_fused_small_k_sample_fallback_small_tie_mass():
+    """Verify 31-step uint32 bisection preserves small-probability tail ties."""
+    device = torch.device("cuda")
+    vocab = 32768
+    rows = 4096
+    # p_0 ~= 0.4021, 32767 ties at p_tail ~= 1.825e-5 (total tail mass ~= 0.5979).
+    # With top_p=0.95 and top_k=-1, all tail ties satisfy gt_mass=0.4021 < 0.95.
+    base = torch.full((1, vocab), -10.0, dtype=torch.float32, device=device)
+    base[0, 0] = 0.0
+    logits = base.expand(rows, vocab).contiguous()
+    temps = torch.ones((rows,), dtype=torch.float32, device=device)
+    top_ks = torch.full((rows,), -1, dtype=torch.int32, device=device)
+    top_ps = torch.full((rows,), 0.95, dtype=torch.float32, device=device)
+    seeds = torch.arange(1, rows + 1, dtype=torch.int64, device=device)
+    offsets = torch.zeros((rows,), dtype=torch.int64, device=device)
+    out = torch.empty((rows,), dtype=torch.int32, device=device)
+    fused_small_k_sample(
+        logits,
+        temps,
+        top_ks,
+        top_ps,
+        seeds,
+        offsets,
+        out,
+        max_k=FUSED_SMALL_K_MAX_K,
+        enable_pdl=False,
+    )
+    leader_frac = (out == 0).float().mean().item()
+    tail_draws = int((out > 0).sum().item())
+    assert 0.34 <= leader_frac <= 0.47, (leader_frac, tail_draws)
+    assert tail_draws >= 2000, (leader_frac, tail_draws)
+
+
+def test_fused_small_k_verify_fallback_tie_overflow_ascending_id():
+    """Verify fallback verify preserves ascending token-ID Top-K tie-breaking."""
+    device = torch.device("cuda")
+    vocab = 131072
+    bs, n = 3, 4
+    logits = torch.full((bs * n, vocab), -20.0, dtype=torch.bfloat16, device=device)
+    # 3000 equal maxima overflow the 2048-entry candidate buffer into fallback verify.
+    logits[:, 1024:4024] = 10.0
+    temps = torch.ones((bs * n,), dtype=torch.float32, device=device)
+    # Req 0 & 1: K=1 (only ID 1024 has prob 1.0). Req 2: K=3 (IDs 1024..1026 only).
+    top_ks = torch.tensor(
+        [1, 1, 3], dtype=torch.int32, device=device
+    ).repeat_interleave(n)
+    top_ps = torch.ones((bs * n,), dtype=torch.float32, device=device)
+    candidates = torch.tensor(
+        [
+            [0, 1024, 1024, 1024],
+            [0, 2000, 1024, 1024],
+            [0, 2000, 1025, 1026],
+        ],
+        dtype=torch.int32,
+        device=device,
+    )
+    draft_probs = torch.zeros((bs, n, vocab), dtype=torch.float32, device=device)
+    draft_probs[0, :, 1024] = 0.5
+    draft_probs[1, 0, 2000] = 0.5
+    draft_probs[2, 0, 2000] = 0.5
+    coins = torch.full((bs, n), 1e-5, dtype=torch.float32, device=device)
+    final_coins = torch.full((bs,), 0.5, dtype=torch.float32, device=device)
+    pred = torch.zeros(bs * n, dtype=torch.int32, device=device)
+    acc_idx = torch.full((bs, n), -1, dtype=torch.int32, device=device)
+    acc_len = torch.zeros(bs, dtype=torch.int32, device=device)
+
+    fused_small_k_chain_verify(
+        logits=logits,
+        temperatures=temps,
+        top_ks=top_ks,
+        top_ps=top_ps,
+        candidates=candidates,
+        coins=coins,
+        final_coins=final_coins,
+        draft_probs=draft_probs,
+        draft_pool_indices=None,
+        predicts=pred,
+        accept_index=acc_idx,
+        accept_token_num=acc_len,
+        max_k=FUSED_SMALL_K_MAX_K,
+        reject_draft_prob_threshold=1.01,
+        seed_unscored_argmax=False,
+        enable_pdl=False,
+    )
+    assert acc_len.tolist() == [3, 0, 0]
+    assert pred[0:4].tolist() == [1024, 1024, 1024, 1024]
+    assert pred[4].item() == 1024
+    assert pred[8].item() in (1024, 1025, 1026)
+
+
+@pytest.mark.parametrize("top_k", [2, 256])
+def test_fused_small_k_verify_top_p_one_keeps_tiny_weight(top_k):
+    """Verify top_p=1.0 does not drop tiny positive Top-K weights due to FP32 rounding."""
+    device = torch.device("cuda")
+    vocab = 32768
+    bs, n = 1, 4
+    logits = torch.full((n, vocab), -float("inf"), dtype=torch.float32, device=device)
+    logits[:, 10] = 0.0
+    logits[:, 20] = -20.0
+    temps = torch.ones((n,), dtype=torch.float32, device=device)
+    top_ks = torch.full((n,), top_k, dtype=torch.int32, device=device)
+    top_ps = torch.ones((n,), dtype=torch.float32, device=device)
+    candidates = torch.tensor([[0, 20, 10, 10]], dtype=torch.int32, device=device)
+    draft_probs = torch.zeros((bs, n, vocab), dtype=torch.float32, device=device)
+    # exp(-20) ~= 2.06e-9 > 0.5 * 1e-9 = 5e-10, so token 20 must be accepted.
+    draft_probs[0, 0, 20] = 1e-9
+    draft_probs[0, 1, 10] = 0.5
+    draft_probs[0, 2, 10] = 0.5
+    coins = torch.full((bs, n), 0.5, dtype=torch.float32, device=device)
+    final_coins = torch.full((bs,), 0.5, dtype=torch.float32, device=device)
+    pred = torch.zeros(n, dtype=torch.int32, device=device)
+    acc_idx = torch.full((bs, n), -1, dtype=torch.int32, device=device)
+    acc_len = torch.zeros(bs, dtype=torch.int32, device=device)
+
+    fused_small_k_chain_verify(
+        logits=logits,
+        temperatures=temps,
+        top_ks=top_ks,
+        top_ps=top_ps,
+        candidates=candidates,
+        coins=coins,
+        final_coins=final_coins,
+        draft_probs=draft_probs,
+        draft_pool_indices=None,
+        predicts=pred,
+        accept_index=acc_idx,
+        accept_token_num=acc_len,
+        max_k=FUSED_SMALL_K_MAX_K,
+        reject_draft_prob_threshold=1.01,
+        seed_unscored_argmax=False,
+        enable_pdl=False,
+    )
+    assert acc_len[0].item() == 3
+    assert pred[0].item() == 20
+
+
+def test_fused_small_k_verify_fallback_seed_unscored_argmax():
+    """Verify fallback verify seeds rejected suffix predicts when seed_unscored_argmax=True."""
+    device = torch.device("cuda")
+    vocab = 32768
+    bs, n = 1, 4
+    logits = torch.full((n, vocab), -10.0, dtype=torch.bfloat16, device=device)
+    logits[0, 111] = 10.0
+    logits[1, 222] = 10.0
+    logits[2, 333] = 10.0
+    logits[3, 444] = 10.0
+    logits[3, 555] = 10.0  # Tie broken by lowest token ID (444).
+    temps = torch.full((n,), 0.7, dtype=torch.float32, device=device)
+    top_ks = torch.full((n,), TOP_K_DISABLED, dtype=torch.int32, device=device)
+    top_ps = torch.full((n,), 0.95, dtype=torch.float32, device=device)
+    candidates = torch.tensor([[0, 777, 777, 777]], dtype=torch.int32, device=device)
+    draft_probs = torch.zeros((bs, n, vocab), dtype=torch.float32, device=device)
+    draft_probs[0, 0, 777] = 1.0
+    coins = torch.full((bs, n), 0.999999, dtype=torch.float32, device=device)
+    final_coins = torch.full((bs,), 0.5, dtype=torch.float32, device=device)
+    pred = torch.full((n,), -999, dtype=torch.int32, device=device)
+    acc_idx = torch.full((bs, n), -1, dtype=torch.int32, device=device)
+    acc_len = torch.zeros(bs, dtype=torch.int32, device=device)
+
+    fused_small_k_chain_verify(
+        logits=logits,
+        temperatures=temps,
+        top_ks=top_ks,
+        top_ps=top_ps,
+        candidates=candidates,
+        coins=coins,
+        final_coins=final_coins,
+        draft_probs=draft_probs,
+        draft_pool_indices=None,
+        predicts=pred,
+        accept_index=acc_idx,
+        accept_token_num=acc_len,
+        max_k=FUSED_SMALL_K_MAX_K,
+        reject_draft_prob_threshold=1.01,
+        seed_unscored_argmax=True,
+        enable_pdl=False,
+    )
+    assert acc_len[0].item() == 0
+    assert pred[0].item() == 111
+    assert pred[1:4].tolist() == [222, 333, 444]
+
+
+def test_fused_small_k_chain_verify_validates_draft_probs_batch_size():
+    """Verify draft_probs.shape[0] == batch_size is enforced when draft_pool_indices is None."""
+    device = torch.device("cuda")
+    vocab = 32768
+    bs, n = 2, 4
+    rows = bs * n
+    logits = torch.zeros((rows, vocab), dtype=torch.bfloat16, device=device)
+    temps = torch.ones((rows,), dtype=torch.float32, device=device)
+    top_ks = torch.full((rows,), 20, dtype=torch.int32, device=device)
+    top_ps = torch.full((rows,), 0.95, dtype=torch.float32, device=device)
+    candidates = torch.zeros((bs, n), dtype=torch.int32, device=device)
+    coins = torch.full((bs, n), 0.5, dtype=torch.float32, device=device)
+    final_coins = torch.full((bs,), 0.5, dtype=torch.float32, device=device)
+    pred = torch.zeros(rows, dtype=torch.int32, device=device)
+    acc_idx = torch.full((bs, n), -1, dtype=torch.int32, device=device)
+    acc_len = torch.zeros(bs, dtype=torch.int32, device=device)
+
+    for bad_slots in (bs - 1, bs + 1):
+        draft_probs = torch.zeros(
+            (bad_slots, n, vocab), dtype=torch.float32, device=device
+        )
+        with pytest.raises(ValueError, match=r"draft_probs\.shape\[0\]"):
+            fused_small_k_chain_verify(
+                logits=logits,
+                temperatures=temps,
+                top_ks=top_ks,
+                top_ps=top_ps,
+                candidates=candidates,
+                coins=coins,
+                final_coins=final_coins,
+                draft_probs=draft_probs,
+                draft_pool_indices=None,
+                predicts=pred,
+                accept_index=acc_idx,
+                accept_token_num=acc_len,
+                max_k=FUSED_SMALL_K_MAX_K,
+                reject_draft_prob_threshold=1.01,
+                seed_unscored_argmax=False,
+                enable_pdl=False,
+            )
 
 
 def test_fused_small_k_no_recompile_across_runtime_shapes():

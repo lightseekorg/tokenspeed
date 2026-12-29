@@ -257,6 +257,11 @@ def fused_small_k_chain_verify(
             f"fused_small_k_chain_verify: draft_probs must be contiguous fp32 "
             f"[*, {num_draft}, {vocab_size}] on {device}"
         )
+    if draft_pool_indices is None and draft_probs.shape[0] != batch_size:
+        raise ValueError(
+            f"fused_small_k_chain_verify: draft_probs.shape[0] ({draft_probs.shape[0]}) "
+            f"must equal batch_size ({batch_size}) when draft_pool_indices is None"
+        )
     if draft_pool_indices is not None and (
         draft_pool_indices.shape != (batch_size,)
         or draft_pool_indices.dtype != torch.int32

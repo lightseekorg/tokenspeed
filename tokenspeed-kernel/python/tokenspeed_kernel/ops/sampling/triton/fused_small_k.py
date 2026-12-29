@@ -481,15 +481,21 @@ def _small_k_fallback_sample_kernel(
     gshift = tl.where(zero_inv_t, 0.0, gmax)
     p_max = tl.where(zero_inv_t, inv_z, inv_z)
 
-    # Determine joint cutoff probability pivot in [0, p_max] via binary search.
+    # Determine joint cutoff probability pivot in [0, p_max] via 31-step uint32
+    # ordered-bit bisection (non-negative FP32 values are strictly monotonic as
+    # uint32, giving exact 1-ULP convergence across all exponents).
     # For unfiltered rows (k >= vocab_size or k <= 0) and top_p >= 1.0, pivot = 0.0.
     eff_k = tl.where((k <= 0) | (k > vocab_size), vocab_size, k)
     need_filter = (eff_k < vocab_size) | (top_p < 1.0)
-    lo = tl.full((), 0.0, tl.float32)
-    hi = p_max
     if need_filter:
-        for _ in tl.range(0, 24):
-            mid = 0.5 * (lo + hi)
+        u_lo = tl.full((), 0, tl.uint32)
+        u_hi = tl.minimum(
+            tl.maximum(p_max, 0.0).to(tl.uint32, bitcast=True),
+            tl.full((), 0x40000000, tl.uint32),
+        )
+        for _ in tl.range(0, 31):
+            u_mid = (u_lo + u_hi) >> 1
+            mid = u_mid.to(tl.float32, bitcast=True)
             gt_cnt = tl.full((), 0, tl.int32)
             gt_mass = tl.full((), 0.0, tl.float32)
             for t in tl.range(0, tiles):
@@ -506,11 +512,11 @@ def _small_k_fallback_sample_kernel(
                 gt = valid & (p > mid)
                 gt_cnt += tl.sum(gt.to(tl.int32), axis=0)
                 gt_mass += tl.sum(tl.where(gt, p, 0.0), axis=0)
-            # Keep tokens with gt_cnt < eff_k and gt_mass < top_p -> search smallest mid satisfying both.
-            ok = (gt_cnt < eff_k) & (gt_mass < top_p)
-            hi = tl.where(ok, mid, hi)
-            lo = tl.where(ok, lo, mid)
-        pivot = hi
+            # Keep tokens with gt_cnt < eff_k and (top_p >= 1.0 or gt_mass < top_p).
+            ok = (gt_cnt < eff_k) & ((top_p >= 1.0) | (gt_mass < top_p))
+            u_hi = tl.where(ok, u_mid, u_hi)
+            u_lo = tl.where(ok, u_lo, u_mid)
+        pivot = u_hi.to(tl.float32, bitcast=True)
     else:
         pivot = tl.full((), 0.0, tl.float32)
 
@@ -660,10 +666,14 @@ def _small_k_verify_merge_renorm_kernel(
             return
         # Top-P applied strictly AFTER Top-K (matching fused_topk_topp.cu):
         # keep prefix up to first rank where cumsum >= top_p * sum_k (inclusive).
+        # Bypass Top-P when top_p >= 1.0 so tiny positive weights are not dropped
+        # when cum_before rounds to sum_k in FP32.
         cum = tl.cumsum(w, axis=0)
         cum_before = cum - w
         budget = top_p * sum_k
-        keep = valid & (w > 0.0) & ((ranks == 0) | (cum_before < budget))
+        keep = (
+            valid & (w > 0.0) & ((top_p >= 1.0) | (ranks == 0) | (cum_before < budget))
+        )
         w_kept = tl.where(keep, w, 0.0)
         sum_kept = tl.sum(w_kept, axis=0)
         inv_kept = tl.where(sum_kept > 0.0, 1.0 / sum_kept, 0.0)
@@ -816,6 +826,304 @@ def _small_k_sparse_chain_verify_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
 
+@triton.jit
+def _fallback_row_argmax(
+    row_base,
+    vocab_size: tl.constexpr,
+    tiles: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+):
+    """Find lowest-index argmax token ID for one logits row."""
+    best_val = tl.full((), -float("inf"), tl.float32)
+    best_col = tl.full((), 0, tl.int32)
+    for t in tl.range(0, tiles):
+        cols = t * BLOCK_V + tl.arange(0, BLOCK_V)
+        valid = cols < vocab_size
+        x = tl.load(row_base + cols.to(tl.int64), mask=valid, other=-float("inf")).to(
+            tl.float32
+        )
+        t_max = tl.max(x, axis=0)
+        t_col = tl.min(tl.where(valid & (x == t_max), cols, vocab_size), axis=0)
+        better = (t_max > best_val) & (t_col < vocab_size)
+        best_val = tl.where(better, t_max, best_val)
+        best_col = tl.where(better, t_col, best_col)
+    return best_col
+
+
+@triton.jit
+def _fallback_verify_row_filter(
+    row_base,
+    temp,
+    k,
+    top_p,
+    vocab_size: tl.constexpr,
+    tiles: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+):
+    """Compute exact Top-K (ascending-ID tie-broken) then Top-P filter parameters."""
+    inv_t = tl.where(temp == 0.0, 0.0, _LOG2E / temp)
+    zero_inv_t = inv_t == 0.0
+    eff_k = tl.where((k <= 0) | (k > vocab_size), vocab_size, k)
+
+    # Exact canonical one-hot for K == 1 (lowest-index argmax, independent of ties).
+    if eff_k == 1:
+        argmax_col = _fallback_row_argmax(row_base, vocab_size, tiles, BLOCK_V)
+        return (
+            tl.full((), 0.0, tl.float32),
+            inv_t,
+            zero_inv_t,
+            tl.full((), 1.0, tl.float32),
+            tl.full((), 0.0, tl.float32),
+            tl.full((), vocab_size, tl.int32),
+            tl.full((), 0.0, tl.float32),
+            tl.full((), vocab_size, tl.int32),
+            tl.full((), 1.0, tl.float32),
+            argmax_col,
+        )
+
+    # Online softmax statistics for the row.
+    gmax = tl.full((), -float("inf"), tl.float32)
+    gsum = tl.full((), 0.0, tl.float32)
+    for t in tl.range(0, tiles):
+        cols = t * BLOCK_V + tl.arange(0, BLOCK_V)
+        valid = cols < vocab_size
+        x = tl.load(row_base + cols.to(tl.int64), mask=valid, other=-float("inf")).to(
+            tl.float32
+        )
+        bmax = tl.max(x, axis=0)
+        new_max = tl.maximum(gmax, bmax)
+        if zero_inv_t:
+            gsum += tl.sum(valid.to(tl.float32), axis=0)
+        else:
+            sc = tl.where(
+                gmax == -float("inf"),
+                0.0,
+                tl.exp2((gmax - new_max) * inv_t),
+            )
+            bexp = tl.where(
+                valid & (x != -float("inf")),
+                tl.exp2((x - new_max) * inv_t),
+                0.0,
+            )
+            gsum = gsum * sc + tl.sum(bexp, axis=0)
+        gmax = new_max
+
+    inv_z = tl.where((gmax != -float("inf")) & (gsum > 0.0), 1.0 / gsum, 0.0)
+    gshift = tl.where(zero_inv_t, 0.0, gmax)
+    u_inv_z = tl.minimum(
+        tl.maximum(inv_z, 0.0).to(tl.uint32, bitcast=True),
+        tl.full((), 0x40000000, tl.uint32),
+    )
+
+    # Step A: Exact Top-K cutoff with ascending token-ID tie-breaking.
+    k_pivot = tl.full((), 0.0, tl.float32)
+    k_max_col = tl.full((), vocab_size, tl.int32)
+    if eff_k < vocab_size:
+        u_lo = tl.full((), 0, tl.uint32)
+        u_hi = u_inv_z
+        for _ in tl.range(0, 31):
+            u_mid = (u_lo + u_hi) >> 1
+            mid = u_mid.to(tl.float32, bitcast=True)
+            gt_cnt = tl.full((), 0, tl.int32)
+            for t in tl.range(0, tiles):
+                cols = t * BLOCK_V + tl.arange(0, BLOCK_V)
+                valid = cols < vocab_size
+                x = tl.load(
+                    row_base + cols.to(tl.int64), mask=valid, other=-float("inf")
+                ).to(tl.float32)
+                p = tl.where(
+                    valid & ((x != -float("inf")) | zero_inv_t),
+                    tl.exp2((x - gshift) * inv_t) * inv_z,
+                    0.0,
+                )
+                gt_cnt += tl.sum((valid & (p > mid)).to(tl.int32), axis=0)
+            ok = gt_cnt < eff_k
+            u_hi = tl.where(ok, u_mid, u_hi)
+            u_lo = tl.where(ok, u_lo, u_mid)
+        k_pivot = u_hi.to(tl.float32, bitcast=True)
+
+        # Count tokens strictly above k_pivot, then pick the lowest-ID ties at k_pivot.
+        gt_cnt_k = tl.full((), 0, tl.int32)
+        for t in tl.range(0, tiles):
+            cols = t * BLOCK_V + tl.arange(0, BLOCK_V)
+            valid = cols < vocab_size
+            x = tl.load(
+                row_base + cols.to(tl.int64), mask=valid, other=-float("inf")
+            ).to(tl.float32)
+            p = tl.where(
+                valid & ((x != -float("inf")) | zero_inv_t),
+                tl.exp2((x - gshift) * inv_t) * inv_z,
+                0.0,
+            )
+            gt_cnt_k += tl.sum((valid & (p > k_pivot)).to(tl.int32), axis=0)
+        rem_k = eff_k - gt_cnt_k
+        if rem_k > 0:
+            eq_seen = tl.full((), 0, tl.int32)
+            for t in tl.range(0, tiles):
+                if k_max_col == vocab_size:
+                    cols = t * BLOCK_V + tl.arange(0, BLOCK_V)
+                    valid = cols < vocab_size
+                    x = tl.load(
+                        row_base + cols.to(tl.int64), mask=valid, other=-float("inf")
+                    ).to(tl.float32)
+                    p = tl.where(
+                        valid & ((x != -float("inf")) | zero_inv_t),
+                        tl.exp2((x - gshift) * inv_t) * inv_z,
+                        0.0,
+                    )
+                    eq = valid & (p == k_pivot)
+                    tile_eq = tl.sum(eq.to(tl.int32), axis=0)
+                    if eq_seen + tile_eq >= rem_k:
+                        cum_eq = eq_seen + tl.cumsum(eq.to(tl.int32), axis=0)
+                        hit = eq & (cum_eq == rem_k)
+                        k_max_col = tl.min(tl.where(hit, cols, vocab_size), axis=0)
+                    eq_seen += tile_eq
+
+    # Step B: Exact Top-P cutoff over the Top-K set (bypassed when top_p >= 1.0).
+    p_pivot = k_pivot
+    p_max_col = k_max_col
+    surv_mass = tl.full((), 0.0, tl.float32)
+    if top_p < 1.0:
+        topk_mass = tl.full((), 1.0, tl.float32)
+        if eff_k < vocab_size:
+            topk_mass = tl.full((), 0.0, tl.float32)
+            for t in tl.range(0, tiles):
+                cols = t * BLOCK_V + tl.arange(0, BLOCK_V)
+                valid = cols < vocab_size
+                x = tl.load(
+                    row_base + cols.to(tl.int64), mask=valid, other=-float("inf")
+                ).to(tl.float32)
+                p = tl.where(
+                    valid & ((x != -float("inf")) | zero_inv_t),
+                    tl.exp2((x - gshift) * inv_t) * inv_z,
+                    0.0,
+                )
+                in_topk = valid & (
+                    (p > k_pivot) | ((p == k_pivot) & (cols <= k_max_col))
+                )
+                topk_mass += tl.sum(tl.where(in_topk & (p > 0.0), p, 0.0), axis=0)
+
+        budget = top_p * topk_mass
+        u_lo = tl.maximum(k_pivot, 0.0).to(tl.uint32, bitcast=True)
+        u_hi = u_inv_z
+        for _ in tl.range(0, 31):
+            u_mid = (u_lo + u_hi) >> 1
+            mid = u_mid.to(tl.float32, bitcast=True)
+            gt_m = tl.full((), 0.0, tl.float32)
+            for t in tl.range(0, tiles):
+                cols = t * BLOCK_V + tl.arange(0, BLOCK_V)
+                valid = cols < vocab_size
+                x = tl.load(
+                    row_base + cols.to(tl.int64), mask=valid, other=-float("inf")
+                ).to(tl.float32)
+                p = tl.where(
+                    valid & ((x != -float("inf")) | zero_inv_t),
+                    tl.exp2((x - gshift) * inv_t) * inv_z,
+                    0.0,
+                )
+                in_topk = valid & (
+                    (p > k_pivot) | ((p == k_pivot) & (cols <= k_max_col))
+                )
+                gt_m += tl.sum(tl.where(in_topk & (p > mid), p, 0.0), axis=0)
+            ok = gt_m < budget
+            u_hi = tl.where(ok, u_mid, u_hi)
+            u_lo = tl.where(ok, u_lo, u_mid)
+        p_pivot = u_hi.to(tl.float32, bitcast=True)
+
+        # For finite Top-K, break Top-P boundary ties by ascending token ID to
+        # match fused_topk_topp_renorm; pure Top-P keeps all ties at p_pivot.
+        p_max_col = tl.full((), vocab_size, tl.int32)
+        if eff_k < vocab_size:
+            gt_p_mass = tl.full((), 0.0, tl.float32)
+            for t in tl.range(0, tiles):
+                cols = t * BLOCK_V + tl.arange(0, BLOCK_V)
+                valid = cols < vocab_size
+                x = tl.load(
+                    row_base + cols.to(tl.int64), mask=valid, other=-float("inf")
+                ).to(tl.float32)
+                p = tl.where(
+                    valid & ((x != -float("inf")) | zero_inv_t),
+                    tl.exp2((x - gshift) * inv_t) * inv_z,
+                    0.0,
+                )
+                in_topk = valid & (
+                    (p > k_pivot) | ((p == k_pivot) & (cols <= k_max_col))
+                )
+                gt_p_mass += tl.sum(tl.where(in_topk & (p > p_pivot), p, 0.0), axis=0)
+            running_p = gt_p_mass
+            for t in tl.range(0, tiles):
+                if p_max_col == vocab_size:
+                    cols = t * BLOCK_V + tl.arange(0, BLOCK_V)
+                    valid = cols < vocab_size
+                    x = tl.load(
+                        row_base + cols.to(tl.int64), mask=valid, other=-float("inf")
+                    ).to(tl.float32)
+                    p = tl.where(
+                        valid & ((x != -float("inf")) | zero_inv_t),
+                        tl.exp2((x - gshift) * inv_t) * inv_z,
+                        0.0,
+                    )
+                    in_topk = valid & (
+                        (p > k_pivot) | ((p == k_pivot) & (cols <= k_max_col))
+                    )
+                    eq_p = in_topk & (p == p_pivot) & (p > 0.0)
+                    eq_w = tl.where(eq_p, p, 0.0)
+                    tile_eq_m = tl.sum(eq_w, axis=0)
+                    if running_p + tile_eq_m >= budget:
+                        cum_p = running_p + tl.cumsum(eq_w, axis=0)
+                        hit = eq_p & (cum_p >= budget)
+                        p_max_col = tl.min(tl.where(hit, cols, vocab_size), axis=0)
+                    running_p += tile_eq_m
+
+        for t in tl.range(0, tiles):
+            cols = t * BLOCK_V + tl.arange(0, BLOCK_V)
+            valid = cols < vocab_size
+            x = tl.load(
+                row_base + cols.to(tl.int64), mask=valid, other=-float("inf")
+            ).to(tl.float32)
+            p = tl.where(
+                valid & ((x != -float("inf")) | zero_inv_t),
+                tl.exp2((x - gshift) * inv_t) * inv_z,
+                0.0,
+            )
+            in_topk = valid & ((p > k_pivot) | ((p == k_pivot) & (cols <= k_max_col)))
+            keep = (
+                in_topk
+                & (p > 0.0)
+                & ((p > p_pivot) | ((p == p_pivot) & (cols <= p_max_col)))
+            )
+            surv_mass += tl.sum(tl.where(keep, p, 0.0), axis=0)
+    elif eff_k < vocab_size:
+        for t in tl.range(0, tiles):
+            cols = t * BLOCK_V + tl.arange(0, BLOCK_V)
+            valid = cols < vocab_size
+            x = tl.load(
+                row_base + cols.to(tl.int64), mask=valid, other=-float("inf")
+            ).to(tl.float32)
+            p = tl.where(
+                valid & ((x != -float("inf")) | zero_inv_t),
+                tl.exp2((x - gshift) * inv_t) * inv_z,
+                0.0,
+            )
+            in_topk = valid & ((p > k_pivot) | ((p == k_pivot) & (cols <= k_max_col)))
+            surv_mass += tl.sum(tl.where(in_topk & (p > 0.0), p, 0.0), axis=0)
+    else:
+        surv_mass = tl.full((), 1.0, tl.float32)
+
+    return (
+        gshift,
+        inv_t,
+        zero_inv_t,
+        inv_z,
+        k_pivot,
+        k_max_col,
+        p_pivot,
+        p_max_col,
+        surv_mass,
+        tl.full((), -1, tl.int32),
+    )
+
+
 @triton.jit(
     do_not_specialize=[
         "dp_slot_stride",
@@ -854,10 +1162,11 @@ def _small_k_fallback_verify_kernel(
     logits_row_stride: tl.constexpr,
     NUM_DRAFT: tl.constexpr,
     HAS_POOL_IDX: tl.constexpr,
+    SEED_UNSCORED_ARGMAX: tl.constexpr,
     BLOCK_V: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
-    """Zero-sync fallback verify for requests outside finite small-K (pure Top-P / unfiltered / large-K)."""
+    """Zero-sync fallback verify for requests outside finite small-K or on candidate overflow."""
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
     req = tl.program_id(0).to(tl.int64)
@@ -878,7 +1187,7 @@ def _small_k_fallback_verify_kernel(
     acc = tl.zeros((), dtype=tl.int32)
     rejected = tl.zeros((), dtype=tl.int32)
 
-    # Helper inline per-step: evaluate acceptance for steps 0 .. NUM_DRAFT - 2.
+    # Evaluate acceptance for draft steps 0 .. NUM_DRAFT - 2.
     for i in tl.static_range(1, NUM_DRAFT):
         if rejected == 0:
             step = i - 1
@@ -887,8 +1196,6 @@ def _small_k_fallback_verify_kernel(
             temp = tl.load(temp_ptr + row).to(tl.float32)
             k = tl.load(top_ks_ptr + row)
             top_p = tl.load(top_ps_ptr + row).to(tl.float32)
-            inv_t = tl.where(temp == 0.0, 0.0, _LOG2E / temp)
-            zero_inv_t = inv_t == 0.0
 
             draft_id = tl.load(candidates_ptr + base_idx + i).to(tl.int64)
             coin = tl.load(coins_ptr + base_idx + step).to(tl.float32)
@@ -902,141 +1209,42 @@ def _small_k_fallback_verify_kernel(
             if d_prob > reject_thresh:
                 rejected = rejected + 1
             else:
-                # Online softmax stats for row.
-                gmax = tl.full((), -float("inf"), tl.float32)
-                gsum = tl.full((), 0.0, tl.float32)
-                for t in tl.range(0, tiles):
-                    cols = t * BLOCK_V + tl.arange(0, BLOCK_V)
-                    valid = cols < vocab_size
-                    x = tl.load(
-                        row_base + cols.to(tl.int64), mask=valid, other=-float("inf")
-                    ).to(tl.float32)
-                    bmax = tl.max(x, axis=0)
-                    new_max = tl.maximum(gmax, bmax)
-                    if zero_inv_t:
-                        gsum += tl.sum(valid.to(tl.float32), axis=0)
-                    else:
-                        sc = tl.where(
-                            gmax == -float("inf"),
-                            0.0,
-                            tl.exp2((gmax - new_max) * inv_t),
-                        )
-                        bexp = tl.where(
-                            valid & (x != -float("inf")),
-                            tl.exp2((x - new_max) * inv_t),
-                            0.0,
-                        )
-                        gsum = gsum * sc + tl.sum(bexp, axis=0)
-                    gmax = new_max
-
-                inv_z = tl.where(
-                    (gmax != -float("inf")) & (gsum > 0.0), 1.0 / gsum, 0.0
+                (
+                    gshift,
+                    inv_t,
+                    zero_inv_t,
+                    inv_z,
+                    k_pivot,
+                    k_max_col,
+                    p_pivot,
+                    p_max_col,
+                    surv_mass,
+                    only_col,
+                ) = _fallback_verify_row_filter(
+                    row_base, temp, k, top_p, vocab_size, tiles, BLOCK_V
                 )
-                gshift = tl.where(zero_inv_t, 0.0, gmax)
-
-                eff_k = tl.where((k <= 0) | (k > vocab_size), vocab_size, k)
-                # Step A: Top-K cutoff if eff_k < vocab_size.
-                k_pivot = tl.full((), 0.0, tl.float32)
-                if eff_k < vocab_size:
-                    lo = tl.full((), 0.0, tl.float32)
-                    hi = inv_z
-                    for _ in tl.range(0, 24):
-                        mid = 0.5 * (lo + hi)
-                        gt_cnt = tl.full((), 0, tl.int32)
-                        for t in tl.range(0, tiles):
-                            cols = t * BLOCK_V + tl.arange(0, BLOCK_V)
-                            valid = cols < vocab_size
-                            x = tl.load(
-                                row_base + cols.to(tl.int64),
-                                mask=valid,
-                                other=-float("inf"),
-                            ).to(tl.float32)
-                            p = tl.where(
-                                valid & ((x != -float("inf")) | zero_inv_t),
-                                tl.exp2((x - gshift) * inv_t) * inv_z,
-                                0.0,
-                            )
-                            gt_cnt += tl.sum((valid & (p > mid)).to(tl.int32), axis=0)
-                        hi = tl.where(gt_cnt < eff_k, mid, hi)
-                        lo = tl.where(gt_cnt < eff_k, lo, mid)
-                    k_pivot = hi
-
-                # Step B: Top-P cutoff over tokens >= k_pivot.
-                p_pivot = k_pivot
-                surv_mass = tl.full((), 0.0, tl.float32)
-                if (top_p < 1.0) | (eff_k < vocab_size):
-                    # Compute mass of tokens >= k_pivot.
-                    topk_mass = tl.full((), 0.0, tl.float32)
-                    for t in tl.range(0, tiles):
-                        cols = t * BLOCK_V + tl.arange(0, BLOCK_V)
-                        valid = cols < vocab_size
-                        x = tl.load(
-                            row_base + cols.to(tl.int64),
-                            mask=valid,
-                            other=-float("inf"),
-                        ).to(tl.float32)
-                        p = tl.where(
-                            valid & ((x != -float("inf")) | zero_inv_t),
-                            tl.exp2((x - gshift) * inv_t) * inv_z,
-                            0.0,
-                        )
-                        topk_mass += tl.sum(
-                            tl.where(valid & (p >= k_pivot), p, 0.0), axis=0
-                        )
-                    if top_p < 1.0:
-                        budget = top_p * topk_mass
-                        lo = k_pivot
-                        hi = inv_z
-                        for _ in tl.range(0, 24):
-                            mid = 0.5 * (lo + hi)
-                            gt_m = tl.full((), 0.0, tl.float32)
-                            for t in tl.range(0, tiles):
-                                cols = t * BLOCK_V + tl.arange(0, BLOCK_V)
-                                valid = cols < vocab_size
-                                x = tl.load(
-                                    row_base + cols.to(tl.int64),
-                                    mask=valid,
-                                    other=-float("inf"),
-                                ).to(tl.float32)
-                                p = tl.where(
-                                    valid & ((x != -float("inf")) | zero_inv_t),
-                                    tl.exp2((x - gshift) * inv_t) * inv_z,
-                                    0.0,
-                                )
-                                gt_m += tl.sum(
-                                    tl.where(valid & (p > mid), p, 0.0), axis=0
-                                )
-                            hi = tl.where(gt_m < budget, mid, hi)
-                            lo = tl.where(gt_m < budget, lo, mid)
-                        p_pivot = hi
-                    for t in tl.range(0, tiles):
-                        cols = t * BLOCK_V + tl.arange(0, BLOCK_V)
-                        valid = cols < vocab_size
-                        x = tl.load(
-                            row_base + cols.to(tl.int64),
-                            mask=valid,
-                            other=-float("inf"),
-                        ).to(tl.float32)
-                        p = tl.where(
-                            valid & ((x != -float("inf")) | zero_inv_t),
-                            tl.exp2((x - gshift) * inv_t) * inv_z,
-                            0.0,
-                        )
-                        surv_mass += tl.sum(
-                            tl.where(valid & (p > 0.0) & (p >= p_pivot), p, 0.0), axis=0
-                        )
+                if only_col >= 0:
+                    t_prob = tl.where(draft_id == only_col.to(tl.int64), 1.0, 0.0)
                 else:
-                    surv_mass = tl.full((), 1.0, tl.float32)
-
-                xd = tl.load(row_base + draft_id).to(tl.float32)
-                pd = tl.where(
-                    (xd != -float("inf")) | zero_inv_t,
-                    tl.exp2((xd - gshift) * inv_t) * inv_z,
-                    0.0,
-                )
-                t_prob = tl.where(
-                    (pd >= p_pivot) & (surv_mass > 0.0), pd / surv_mass, 0.0
-                )
+                    xd = tl.load(row_base + draft_id).to(tl.float32)
+                    pd = tl.where(
+                        (xd != -float("inf")) | zero_inv_t,
+                        tl.exp2((xd - gshift) * inv_t) * inv_z,
+                        0.0,
+                    )
+                    draft_col = draft_id.to(tl.int32)
+                    in_topk_d = (pd > k_pivot) | (
+                        (pd == k_pivot) & (draft_col <= k_max_col)
+                    )
+                    keep_d = (
+                        in_topk_d
+                        & (pd > 0.0)
+                        & (
+                            (pd > p_pivot)
+                            | ((pd == p_pivot) & (draft_col <= p_max_col))
+                        )
+                    )
+                    t_prob = tl.where(keep_d & (surv_mass > 0.0), pd / surv_mass, 0.0)
                 if coin * d_prob < t_prob:
                     tl.store(predicts_ptr + base_idx + step, draft_id.to(tl.int32))
                     acc = acc + 1
@@ -1055,60 +1263,38 @@ def _small_k_fallback_verify_kernel(
     temp = tl.load(temp_ptr + row).to(tl.float32)
     k = tl.load(top_ks_ptr + row)
     top_p = tl.load(top_ps_ptr + row).to(tl.float32)
-    inv_t = tl.where(temp == 0.0, 0.0, _LOG2E / temp)
-    zero_inv_t = inv_t == 0.0
 
-    gmax = tl.full((), -float("inf"), tl.float32)
-    gsum = tl.full((), 0.0, tl.float32)
-    for t in tl.range(0, tiles):
-        cols = t * BLOCK_V + tl.arange(0, BLOCK_V)
-        valid = cols < vocab_size
-        x = tl.load(row_base + cols.to(tl.int64), mask=valid, other=-float("inf")).to(
-            tl.float32
-        )
-        bmax = tl.max(x, axis=0)
-        new_max = tl.maximum(gmax, bmax)
-        if zero_inv_t:
-            gsum += tl.sum(valid.to(tl.float32), axis=0)
-        else:
-            sc = tl.where(gmax == -float("inf"), 0.0, tl.exp2((gmax - new_max) * inv_t))
-            bexp = tl.where(
-                valid & (x != -float("inf")), tl.exp2((x - new_max) * inv_t), 0.0
+    (
+        gshift,
+        inv_t,
+        zero_inv_t,
+        inv_z,
+        k_pivot,
+        k_max_col,
+        p_pivot,
+        p_max_col,
+        surv_mass,
+        only_col,
+    ) = _fallback_verify_row_filter(
+        row_base, temp, k, top_p, vocab_size, tiles, BLOCK_V
+    )
+
+    inv_surv = tl.where(surv_mass > 0.0, 1.0 / surv_mass, 0.0)
+    is_residual = acc < NUM_DRAFT - 1
+    draft_base = draft_probs_ptr + slot * dp_slot_stride + acc64 * dp_step_stride
+
+    if only_col >= 0:
+        if is_residual:
+            dp_only = tl.load(draft_base + only_col.to(tl.int64)).to(tl.float32)
+            dp_only = tl.where(dp_only > reject_thresh, 0.0, dp_only)
+            sampled = tl.where(
+                1.0 - dp_only > 0.0, only_col, tl.full((), vocab_size - 1, tl.int32)
             )
-            gsum = gsum * sc + tl.sum(bexp, axis=0)
-        gmax = new_max
-
-    inv_z = tl.where((gmax != -float("inf")) & (gsum > 0.0), 1.0 / gsum, 0.0)
-    gshift = tl.where(zero_inv_t, 0.0, gmax)
-    eff_k = tl.where((k <= 0) | (k > vocab_size), vocab_size, k)
-
-    k_pivot = tl.full((), 0.0, tl.float32)
-    if eff_k < vocab_size:
-        lo = tl.full((), 0.0, tl.float32)
-        hi = inv_z
-        for _ in tl.range(0, 24):
-            mid = 0.5 * (lo + hi)
-            gt_cnt = tl.full((), 0, tl.int32)
-            for t in tl.range(0, tiles):
-                cols = t * BLOCK_V + tl.arange(0, BLOCK_V)
-                valid = cols < vocab_size
-                x = tl.load(
-                    row_base + cols.to(tl.int64), mask=valid, other=-float("inf")
-                ).to(tl.float32)
-                p = tl.where(
-                    valid & ((x != -float("inf")) | zero_inv_t),
-                    tl.exp2((x - gshift) * inv_t) * inv_z,
-                    0.0,
-                )
-                gt_cnt += tl.sum((valid & (p > mid)).to(tl.int32), axis=0)
-            hi = tl.where(gt_cnt < eff_k, mid, hi)
-            lo = tl.where(gt_cnt < eff_k, lo, mid)
-        k_pivot = hi
-
-    p_pivot = k_pivot
-    surv_mass = tl.full((), 0.0, tl.float32)
-    if (top_p < 1.0) | (eff_k < vocab_size):
-        topk_mass = tl.full((), 0.0, tl.float32)
+        else:
+            sampled = only_col
+    else:
+        # Total residual/bonus mass.
+        total = tl.full((), 0.0, tl.float32)
         for t in tl.range(0, tiles):
             cols = t * BLOCK_V + tl.arange(0, BLOCK_V)
             valid = cols < vocab_size
@@ -1120,15 +1306,31 @@ def _small_k_fallback_verify_kernel(
                 tl.exp2((x - gshift) * inv_t) * inv_z,
                 0.0,
             )
-            topk_mass += tl.sum(tl.where(valid & (p >= k_pivot), p, 0.0), axis=0)
-        if top_p < 1.0:
-            budget = top_p * topk_mass
-            lo = k_pivot
-            hi = inv_z
-            for _ in tl.range(0, 24):
-                mid = 0.5 * (lo + hi)
-                gt_m = tl.full((), 0.0, tl.float32)
-                for t in tl.range(0, tiles):
+            in_topk = valid & ((p > k_pivot) | ((p == k_pivot) & (cols <= k_max_col)))
+            keep = (
+                in_topk
+                & (p > 0.0)
+                & ((p > p_pivot) | ((p == p_pivot) & (cols <= p_max_col)))
+            )
+            q = tl.where(keep, p * inv_surv, 0.0)
+            if is_residual:
+                dp = tl.load(draft_base + cols.to(tl.int64), mask=valid, other=0.0).to(
+                    tl.float32
+                )
+                dp = tl.where(dp > reject_thresh, 0.0, dp)
+                diff = tl.maximum(q - dp, 0.0)
+            else:
+                diff = q
+            total += tl.sum(diff, axis=0)
+
+        sampled = tl.full((), vocab_size - 1, tl.int32)
+        if total > 0.0:
+            u = tl.load(final_coins_ptr + req).to(tl.float32) * total
+            running = tl.full((), 0.0, tl.float32)
+            picked = tl.full((), -1, tl.int32)
+            last_tok = tl.full((), -1, tl.int32)
+            for t in tl.range(0, tiles):
+                if picked < 0:
                     cols = t * BLOCK_V + tl.arange(0, BLOCK_V)
                     valid = cols < vocab_size
                     x = tl.load(
@@ -1139,95 +1341,50 @@ def _small_k_fallback_verify_kernel(
                         tl.exp2((x - gshift) * inv_t) * inv_z,
                         0.0,
                     )
-                    gt_m += tl.sum(tl.where(valid & (p > mid), p, 0.0), axis=0)
-                hi = tl.where(gt_m < budget, mid, hi)
-                lo = tl.where(gt_m < budget, lo, mid)
-            p_pivot = hi
-        for t in tl.range(0, tiles):
-            cols = t * BLOCK_V + tl.arange(0, BLOCK_V)
-            valid = cols < vocab_size
-            x = tl.load(
-                row_base + cols.to(tl.int64), mask=valid, other=-float("inf")
-            ).to(tl.float32)
-            p = tl.where(
-                valid & ((x != -float("inf")) | zero_inv_t),
-                tl.exp2((x - gshift) * inv_t) * inv_z,
-                0.0,
+                    in_topk = valid & (
+                        (p > k_pivot) | ((p == k_pivot) & (cols <= k_max_col))
+                    )
+                    keep = (
+                        in_topk
+                        & (p > 0.0)
+                        & ((p > p_pivot) | ((p == p_pivot) & (cols <= p_max_col)))
+                    )
+                    q = tl.where(keep, p * inv_surv, 0.0)
+                    if is_residual:
+                        dp = tl.load(
+                            draft_base + cols.to(tl.int64), mask=valid, other=0.0
+                        ).to(tl.float32)
+                        dp = tl.where(dp > reject_thresh, 0.0, dp)
+                        diff = tl.maximum(q - dp, 0.0)
+                    else:
+                        diff = q
+                    pos_m = valid & (diff > 0.0)
+                    tile_sum = tl.sum(diff, axis=0)
+                    t_last = tl.max(tl.where(pos_m, cols, -1), axis=0)
+                    last_tok = tl.where(t_last >= 0, t_last, last_tok)
+                    if running + tile_sum > u:
+                        cum = running + tl.cumsum(diff, axis=0)
+                        cand = tl.min(
+                            tl.where(pos_m & (cum > u), cols, vocab_size), axis=0
+                        )
+                        picked = tl.where(cand < vocab_size, cand, picked)
+                    running += tile_sum
+            sampled = tl.where(
+                picked >= 0, picked, tl.where(last_tok >= 0, last_tok, vocab_size - 1)
             )
-            surv_mass += tl.sum(
-                tl.where(valid & (p > 0.0) & (p >= p_pivot), p, 0.0), axis=0
-            )
-    else:
-        surv_mass = tl.full((), 1.0, tl.float32)
-
-    inv_surv = tl.where(surv_mass > 0.0, 1.0 / surv_mass, 0.0)
-    is_residual = acc < NUM_DRAFT - 1
-    draft_base = draft_probs_ptr + slot * dp_slot_stride + acc64 * dp_step_stride
-
-    # Total residual/bonus mass.
-    total = tl.full((), 0.0, tl.float32)
-    for t in tl.range(0, tiles):
-        cols = t * BLOCK_V + tl.arange(0, BLOCK_V)
-        valid = cols < vocab_size
-        x = tl.load(row_base + cols.to(tl.int64), mask=valid, other=-float("inf")).to(
-            tl.float32
-        )
-        p = tl.where(
-            valid & ((x != -float("inf")) | zero_inv_t),
-            tl.exp2((x - gshift) * inv_t) * inv_z,
-            0.0,
-        )
-        q = tl.where(valid & (p > 0.0) & (p >= p_pivot), p * inv_surv, 0.0)
-        if is_residual:
-            dp = tl.load(draft_base + cols.to(tl.int64), mask=valid, other=0.0).to(
-                tl.float32
-            )
-            dp = tl.where(dp > reject_thresh, 0.0, dp)
-            diff = tl.maximum(q - dp, 0.0)
-        else:
-            diff = q
-        total += tl.sum(diff, axis=0)
-
-    sampled = tl.full((), vocab_size - 1, tl.int32)
-    if total > 0.0:
-        u = tl.load(final_coins_ptr + req).to(tl.float32) * total
-        running = tl.full((), 0.0, tl.float32)
-        picked = tl.full((), -1, tl.int32)
-        last_tok = tl.full((), -1, tl.int32)
-        for t in tl.range(0, tiles):
-            if picked < 0:
-                cols = t * BLOCK_V + tl.arange(0, BLOCK_V)
-                valid = cols < vocab_size
-                x = tl.load(
-                    row_base + cols.to(tl.int64), mask=valid, other=-float("inf")
-                ).to(tl.float32)
-                p = tl.where(
-                    valid & ((x != -float("inf")) | zero_inv_t),
-                    tl.exp2((x - gshift) * inv_t) * inv_z,
-                    0.0,
-                )
-                q = tl.where(valid & (p > 0.0) & (p >= p_pivot), p * inv_surv, 0.0)
-                if is_residual:
-                    dp = tl.load(
-                        draft_base + cols.to(tl.int64), mask=valid, other=0.0
-                    ).to(tl.float32)
-                    dp = tl.where(dp > reject_thresh, 0.0, dp)
-                    diff = tl.maximum(q - dp, 0.0)
-                else:
-                    diff = q
-                pos_m = valid & (diff > 0.0)
-                tile_sum = tl.sum(diff, axis=0)
-                t_last = tl.max(tl.where(pos_m, cols, -1), axis=0)
-                last_tok = tl.where(t_last >= 0, t_last, last_tok)
-                if running + tile_sum > u:
-                    cum = running + tl.cumsum(diff, axis=0)
-                    cand = tl.min(tl.where(pos_m & (cum > u), cols, vocab_size), axis=0)
-                    picked = tl.where(cand < vocab_size, cand, picked)
-                running += tile_sum
-        sampled = tl.where(
-            picked >= 0, picked, tl.where(last_tok >= 0, last_tok, vocab_size - 1)
-        )
     tl.store(predicts_ptr + base_idx + acc64, sampled.to(tl.int32))
+
+    # Populate rejected suffix rows with current-step argmax when logprobs gather
+    # reads unscored prediction slots (matching _small_k_sparse_chain_verify_kernel).
+    if SEED_UNSCORED_ARGMAX:
+        for j in tl.static_range(1, NUM_DRAFT):
+            if j > acc:
+                unscored_base = logits_ptr + (base_idx + j) * logits_row_stride
+                best_col = _fallback_row_argmax(
+                    unscored_base, vocab_size, tiles, BLOCK_V
+                )
+                tl.store(predicts_ptr + base_idx + j, best_col)
+
     if ENABLE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
 
@@ -1526,6 +1683,7 @@ def triton_fused_small_k_chain_verify(
             logits_row_stride=logits.stride(0),
             NUM_DRAFT=num_draft,
             HAS_POOL_IDX=has_pool,
+            SEED_UNSCORED_ARGMAX=seed_unscored_argmax,
             BLOCK_V=_FUSED_SMALL_K_FALLBACK_BLOCK,
             ENABLE_PDL=enable_pdl,
             num_warps=4,

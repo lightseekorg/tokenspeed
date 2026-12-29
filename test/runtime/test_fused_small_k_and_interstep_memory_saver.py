@@ -98,9 +98,12 @@ def _check_on_cuda():
             candidates_small = torch.zeros((2, width), dtype=torch.int32, device="cuda")
             req_slots_small = torch.arange(1, 3, dtype=torch.int32, device="cuda")
             sample_logits = torch.randn(bs, vocab, device="cuda", dtype=torch.bfloat16)
+            sample_logits[:, 17] = 20.0
             verify_logits = torch.randn(
                 bs * width, vocab, device="cuda", dtype=torch.bfloat16
             )
+            verify_logits[:, 42] = 20.0
+            sample_snapshot = torch.empty((bs,), dtype=torch.int32, device="cuda")
             candidates = torch.zeros((bs, width), dtype=torch.int32, device="cuda")
             req_slots = torch.arange(1, bs + 1, dtype=torch.int32, device="cuda")
             # GDN retained-round buffers (B1)
@@ -217,13 +220,16 @@ def _check_on_cuda():
                 LogitsProcessorOutput(next_token_logits=sample_logits),
                 sampling_info,
             )
+            # sample() and verify() share backend._predict_buf; copy sample output
+            # before verify() overwrites it so both outputs are validated.
+            sample_snapshot.copy_(s_out)
             v_pred, v_len = backend.verify(
                 LogitsProcessorOutput(next_token_logits=verify_logits),
                 sampling_info,
                 candidates,
                 tree=None,
             )
-            return s_out, v_pred, v_len
+            return sample_snapshot, v_pred, v_len
 
         def run_interstep_work(n: int = bs):
             slot_state[1 : n + 1, 0] = cap - width + 1
@@ -265,6 +271,8 @@ def _check_on_cuda():
         expected_s = g_s_out.cpu().clone()
         expected_vp = g_v_pred.cpu().clone()
         expected_vl = g_v_len.cpu().clone()
+        assert expected_s.tolist() == [17] * bs
+        assert expected_vp[0].item() == 42
         retained = [
             backend._temperature_pool,
             backend._top_k_pool,
@@ -275,6 +283,7 @@ def _check_on_cuda():
             states.draft_probs,
             sample_logits,
             verify_logits,
+            sample_snapshot,
             records,
             ring,
             slot_state,
