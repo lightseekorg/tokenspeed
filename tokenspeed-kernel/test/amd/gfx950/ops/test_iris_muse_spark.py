@@ -632,10 +632,10 @@ def _muse_collective_policy_worker(rank, world_size, device):
 
 
 def _muse_twoshot_boundary_worker(rank, world_size, device):
-    """The fused TP4 two-shot boundary equals the unfused path bit for bit.
+    """The fused TP4/TP8 two-shot boundary equals the unfused path bit for bit.
 
-    At 27-172 rows, the unfused path is reduce_outputs (the Lamport
-    two-shot) and then the Triton boundary.
+    Compare against reduce_outputs (Lamport two-shot) followed by the Triton
+    boundary on the same producer buffer.
 
     Checks the row window, eager calls over a mixed row-count sequence with the
     plain two-shot interleaved on the shared state, graph replays with fresh
@@ -644,15 +644,19 @@ def _muse_twoshot_boundary_worker(rank, world_size, device):
     """
     from tokenspeed_kernel.ops.communication._iris.all_reduce import (
         ProducerAllReduce,
+        iris_lamport_twoshot_bf16_allreduce,
     )
     from tokenspeed_kernel.ops.communication._iris.muse_spark.attntail import (
         iris_fused_lamport_twoshot_muse_attntail,
     )
-    from utils import assert_no_triton_compile
+    from tokenspeed_kernel.ops.residual._triton.gated_boundary import (
+        _post_norm_residual_pre_norm_kernel,
+    )
+    from utils import assert_no_triton_compile, recorded_triton_launches
 
     state = _muse_state(rank, device, 8192, True)
-    # The two-shot's last row count, a multiple of the world size.
-    last = ProducerAllReduce.LAMPORT_TWO_SHOT_MAX_ELEMENTS // 8192
+    capacity = ProducerAllReduce.LAMPORT_TWO_SHOT_MAX_ELEMENTS // 8192
+    last = capacity if world_size == 4 else 80
     assert last % world_size == 0 and state.twoshot_boundary_max_rows == last
     torch.manual_seed(215)
     pre = torch.randn(8192, device=device).bfloat16()
@@ -669,15 +673,14 @@ def _muse_twoshot_boundary_worker(rank, world_size, device):
         )
 
     # The one-shot push keeps its rows; the two-shot fusion takes whole rows a
-    # rank up to the two-shot's last row, and no post-norm weight.
+    # rank within its tuned window, and no post-norm weight.
     first = state.boundary_max_rows + 1
     for rows, post_weight, expected in (
         (first - 1, None, True),
         (first, None, first % world_size == 0),
         (first + 1, None, (first + 1) % world_size == 0),
-        (28, None, True),
-        (28, post, False),
-        (96, None, True),
+        (32, None, True),
+        (32, post, False),
         (last - 2, None, False),
         (last, None, True),
         (last + world_size, None, False),
@@ -704,11 +707,9 @@ def _muse_twoshot_boundary_worker(rank, world_size, device):
         reduced = state.reduce_outputs((branch,))[0]
         return _boundary_reference(stream, reduced, None, alpha, beta, pre)
 
-    def check_rows(rows, stream):
-        got = [t.clone() for t in fused(rows, stream)]
-        want = unfused(rows, stream)
+    def check_outputs(rows, got, want):
         for index, (actual, expected) in enumerate(zip(got, want)):
-            assert torch.equal(actual, expected), (
+            assert torch.equal(actual.view(torch.int16), expected.view(torch.int16)), (
                 rows,
                 index,
                 (actual != expected).sum().item(),
@@ -719,13 +720,19 @@ def _muse_twoshot_boundary_worker(rank, world_size, device):
     dist.barrier()
     # Startup's warmup compiled the one binary every row count takes.
     with assert_no_triton_compile(iris_fused_lamport_twoshot_muse_attntail):
-        for rows in (28, last, 96, 32, 128, 160, 168, 104, 64, last, 28, 36):
+        sizes = (
+            (28, last, 96, 32, 128, 160, 168, 104, 64, last, 28, 36)
+            if world_size == 4
+            else (32, last, 40, 56, 64, 48, last, 72, 32, 40)
+        )
+        for rows in sizes:
             state.all_reduce.acquire_outputs(((rows, 8192),))[0].copy_(
                 partial_rows(rows)
             )
             stream = torch.randn((rows, 8192), device=device)
             dist.barrier()
-            check_rows(rows, stream)
+            got = [t.clone() for t in fused(rows, stream)]
+            check_outputs(rows, got, unfused(rows, stream))
             # The plain two-shot on the shared state, next to the fusion.
             plain = state.all_reduce.acquire_outputs(((rows, 4096),))[0]
             plain.fill_(rank + 1)
@@ -738,8 +745,43 @@ def _muse_twoshot_boundary_worker(rank, world_size, device):
             torch.cuda.synchronize()
             dist.barrier()
 
+    if world_size == 8:
+        # Cross the mailbox limit on the same producer buffer. Only a fused
+        # launch should advance its sender and finisher slots.
+        def epochs():
+            return torch.cat(
+                (
+                    state.twoshot_boundary_sender_epochs,
+                    state.twoshot_boundary_finisher_epochs,
+                )
+            )
+
+        fused_kernel = iris_fused_lamport_twoshot_muse_attntail
+        fallback = (
+            iris_lamport_twoshot_bf16_allreduce,
+            _post_norm_residual_pre_norm_kernel,
+        )
+        expected_epochs = epochs()
+        with assert_no_triton_compile(fused_kernel, *fallback):
+            for rows in (last, last + world_size, last):
+                branch = state.all_reduce.acquire_outputs(((rows, 8192),))[0]
+                branch.fill_(rank + 1)
+                stream = torch.randn((rows, 8192), device=device)
+                with recorded_triton_launches() as launches:
+                    run = fused if admitted(rows, None) else unfused
+                    got = run(rows, stream)
+                expected_kernels = fallback
+                if rows == last:
+                    expected_kernels = (fused_kernel,)
+                    expected_epochs = (expected_epochs + 1) % 3
+                assert launches == [k.fn.__name__ for k in expected_kernels], launches
+                assert torch.equal(epochs(), expected_epochs)
+                reduced = torch.full_like(branch, world_size * (world_size + 1) // 2)
+                want = _boundary_reference(stream, reduced, None, alpha, beta, pre)
+                check_outputs(rows, got, want)
+
     graphs = []
-    for rows in (28, 96, last):
+    for rows in (sizes[0], sizes[2], last):
         stream = torch.randn((rows, 8192), device=device)
         state.all_reduce.acquire_outputs(((rows, 8192),))[0].copy_(partial_rows(rows))
         torch.cuda.synchronize()
@@ -774,7 +816,9 @@ def _muse_twoshot_boundary_worker(rank, world_size, device):
             second.replay()
             torch.cuda.synchronize()
             for index, (actual, expected) in enumerate(zip(fused_out, unfused_out)):
-                assert torch.equal(actual, expected), (
+                assert torch.equal(
+                    actual.view(torch.int16), expected.view(torch.int16)
+                ), (
                     step,
                     rows,
                     index,
@@ -785,20 +829,18 @@ def _muse_twoshot_boundary_worker(rank, world_size, device):
     dist.barrier()
 
 
-def test_muse_twoshot_boundary_matches_unfused():
-    skip_if_unsupported(4, "Muse fused two-shot boundary")
+@pytest.mark.parametrize("world_size", [4, 8])
+def test_muse_twoshot_boundary_matches_unfused(world_size):
+    skip_if_unsupported(world_size, "Muse fused two-shot boundary")
     spawn_and_collect(
         _communication_worker,
-        (4, get_open_port(), _muse_twoshot_boundary_worker, "nccl"),
-        4,
+        (world_size, get_open_port(), _muse_twoshot_boundary_worker, "nccl"),
+        world_size,
     )
 
 
-def _twoshot_boundary_assembly() -> str:
-    """gfx950 assembly of the fused TP4 two-shot boundary on rank 1.
-
-    The region is sized at the two-shot's capacity.
-    """
+def _twoshot_boundary_assembly(world_size: int) -> str:
+    """gfx950 assembly of the fused two-shot boundary on rank 1."""
     from tokenspeed_kernel.ops.communication._iris.all_reduce import (
         ProducerAllReduce,
         iris_arch_policy,
@@ -807,7 +849,8 @@ def _twoshot_boundary_assembly() -> str:
         iris_fused_lamport_twoshot_muse_attntail as fn,
     )
 
-    local_rows = ProducerAllReduce.LAMPORT_TWO_SHOT_MAX_ELEMENTS // 8192 // 4
+    capacity = ProducerAllReduce.LAMPORT_TWO_SHOT_MAX_ELEMENTS // 8192
+    local_rows = (capacity if world_size == 4 else 80) // world_size
 
     pointers = {
         "input_ptr": "*bf16",
@@ -821,7 +864,7 @@ def _twoshot_boundary_assembly() -> str:
         "pre_bf16_ptr": "*bf16",
         "sender_epochs": "*i32",
         "finisher_epochs": "*i32",
-        "regions": ("i64",) * 4,
+        "regions": ("i64",) * world_size,
         "rows": "i32",
     }
     kernel = _compile_gfx950(
@@ -829,7 +872,7 @@ def _twoshot_boundary_assembly() -> str:
         pointers,
         {
             "RANK": 1,
-            "WORLD_SIZE": 4,
+            "WORLD_SIZE": world_size,
             "WIDTH": 8192,
             "MAX_SHARD_ELEMENTS": local_rows * 8192,
             "MAX_LOCAL_ROWS": local_rows,
@@ -848,13 +891,14 @@ def _twoshot_boundary_assembly() -> str:
     return kernel.asm["amdgcn"]
 
 
-def test_twoshot_boundary_codegen():
+@pytest.mark.parametrize("world_size", [4, 8])
+def test_twoshot_boundary_codegen(world_size):
     """No scratch, and both roles' stage stores follow a workgroup barrier.
 
     Sender and finisher each load their stage and store the next one; a wave
     that loaded after the store would use the next stage's mailbox slot.
     """
-    assembly = _twoshot_boundary_assembly()
+    assembly = _twoshot_boundary_assembly(world_size)
     assert re.search(r"\.amdhsa_private_segment_fixed_size\s+0\b", assembly)
     lines = assembly.splitlines()
     stores = [i for i, line in enumerate(lines) if "global_store_dword " in line]
@@ -867,7 +911,8 @@ def test_twoshot_boundary_codegen():
         assert "s_barrier" in lines[index], "a stage store does not follow a barrier"
 
 
-def test_twoshot_boundary_polling_codegen():
+@pytest.mark.parametrize("world_size", [4, 8])
+def test_twoshot_boundary_polling_codegen(world_size):
     """Every poll rereads its words on each retry, with no barrier in the loop.
 
     The polls are the senders' reduce-scatter wait and the finishers' row
@@ -877,7 +922,7 @@ def test_twoshot_boundary_polling_codegen():
     # Polls: loops that read with system scope and store nothing.
     polls = [
         cycle
-        for cycle in polling_cycles(_twoshot_boundary_assembly())
+        for cycle in polling_cycles(_twoshot_boundary_assembly(world_size))
         if any("_load" in line and "sc0 sc1" in line for line in cycle)
         and not any("_store" in line for line in cycle)
     ]
@@ -885,7 +930,8 @@ def test_twoshot_boundary_polling_codegen():
     assert any(_batched_peer_reads(cycle, 1) for cycle in polls)
     # The senders' reduce-scatter wait: every peer's word on each retry.
     assert any(
-        sum("buffer_load_dword " in line and "sc0 sc1" in line for line in cycle) == 3
+        sum("buffer_load_dword " in line and "sc0 sc1" in line for line in cycle)
+        == world_size - 1
         for cycle in polls
     )
     assert all(votes_with_subgroup_mask(cycle) for cycle in polls)
