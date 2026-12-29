@@ -45,6 +45,7 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 import torch
 
@@ -166,6 +167,7 @@ def _input_buffers() -> SimpleNamespace:
         state_write_padding_pool_index=MAX_REQ_POOL_SIZE,
         seq_lens_buf=torch.zeros(MAX_BS, dtype=torch.int32),
         req_pool_indices_buf=torch.zeros(MAX_BS, dtype=torch.int64),
+        state_write_req_pool_indices_buf=torch.zeros(MAX_BS, dtype=torch.int64),
         extend_prefix_lens_cpu=torch.zeros(MAX_BS, dtype=torch.int64),
     )
 
@@ -693,12 +695,15 @@ def _is_runtime_component(value) -> bool:
 
 
 def _tensor_attributes(obj) -> dict[str, torch.Tensor]:
-    """``name -> tensor`` over the object's own attributes and, one level down,
-    the runtime components it holds (``component.tensor``)."""
+    """Collect ``name -> tensor`` over attributes, dicts, and components."""
     found: dict[str, torch.Tensor] = {}
     for name, value in vars(obj).items():
         if isinstance(value, torch.Tensor):
             found[name] = value
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                if isinstance(item, torch.Tensor):
+                    found[f"{name}[{key}]"] = item
         elif _is_runtime_component(value):
             for sub_name, sub_value in vars(value).items():
                 if isinstance(sub_value, torch.Tensor):
@@ -744,7 +749,9 @@ def _assert_slot_state_complete(
     uncovered = sorted(
         name
         for name, tensor in per_slot.items()
-        if tensor.untyped_storage().data_ptr() not in exported and name not in declared
+        if tensor.untyped_storage().data_ptr() not in exported
+        and name not in declared
+        and name.split("[", 1)[0] not in declared
     )
     assert not uncovered, (
         f"{type(owner).__name__} keeps per-slot state with no exporter: {uncovered}. "
@@ -786,6 +793,29 @@ def test_drafter_slot_state_is_complete():
     _assert_slot_state_complete(mtp, exporter=mtp, slot_domains={POOL_ROWS})
     eagle = _eagle(states)
     _assert_slot_state_complete(eagle, exporter=eagle, slot_domains={POOL_ROWS})
+
+
+@pytest.mark.parametrize("build", [_mtp, _eagle])
+def test_greedy_draft_top_k_is_declared_constant(build, monkeypatch):
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    monkeypatch.setitem(global_server_args_dict, "speculative_greedy_drafts", True)
+    states = _runtime_states(draft_probs=True, trees=False, history=True)
+    backend = _sampling_backend(TritonSamplingBackend)
+    drafter = build(states)
+    drafter.draft_sampler = backend.create_draft_sampler(
+        runtime_states=states,
+        input_buffers=drafter.input_buffers,
+        spec_num_tokens=SPEC_TOKENS,
+        vocab_map=None,
+    )
+    _assert_slot_state_complete(
+        drafter,
+        exporter=drafter,
+        slot_domains={POOL_ROWS},
+        shared_exporters=(states, backend),
+    )
+    assert (drafter.draft_sampler._draft_top_k == 1).all()
 
 
 def test_dflash2_sparse_walk_rebuilds_positions_after_slot_relocation(monkeypatch):
@@ -1177,3 +1207,65 @@ def test_gdn_pending_metadata_is_complete_and_snapshots_require_materialization(
     owner.records[3, 1] = 0
     with pytest.raises(RuntimeError, match="must be materialized"):
         layout.export(3, image, None, admission_id=1)
+
+
+class _V41SlotOp:
+    """Minimal forward-op stand-in exposing scheduler block-table views."""
+
+    def __init__(self, slots, windows, spans) -> None:
+        self.request_pool_indices = slots
+        self._windows = windows
+        self._spans = spans
+
+    def block_table_windows(self):
+        return self._windows
+
+    def block_table_spans(self):
+        return self._spans
+
+
+def test_deepseek_v41_slot_tables_slot_state_is_complete_and_invalidates_on_import():
+    """Verify V4.1 slot tables pass completeness and invalidate on import."""
+    from test.runtime.test_deepseek_v41_cache import R1, R2, _backend
+
+    backend = _backend("cpu", MAX_BS)
+    backend.init_incremental_slot_tables(POOL_ROWS)
+    discovered = _per_slot_tensors(backend, {POOL_ROWS})
+    assert f"_slot_block_tables[{R1}]" in discovered
+    assert f"_slot_block_tables[{R2}]" in discovered
+    _assert_slot_state_complete(backend, exporter=backend, slot_domains={POOL_ROWS})
+    assert backend.slot_state_bytes() == 0
+
+    op1 = _V41SlotOp(
+        slots=[3],
+        windows={
+            R1: (np.array([[10, 11, 12]], dtype=np.int32), 3),
+            R2: (np.array([[20, 21]], dtype=np.int32), 2),
+        },
+        spans={
+            R1: np.array([[0, 3]], dtype=np.int32),
+            R2: np.array([[0, 2]], dtype=np.int32),
+        },
+    )
+    st1 = backend.prepare_incremental_decode_tables(op1, [77])
+    assert st1[R1].slot_table[3, :3].tolist() == [10, 11, 12]
+    assert st1[R2].slot_table[3, :2].tolist() == [20, 21]
+
+    # Retraction restore into the same slot with the same admission_id must
+    # invalidate cached host mirrors so replaced interior pages re-upload.
+    empty_image = torch.empty((0,), dtype=torch.uint8)
+    backend.import_slot_state(3, empty_image, None, admission_id=77)
+    op2 = _V41SlotOp(
+        slots=[3],
+        windows={
+            R1: (np.array([[10, 99, 12]], dtype=np.int32), 3),
+            R2: (np.array([[20, 88]], dtype=np.int32), 2),
+        },
+        spans={
+            R1: np.array([[0, 3]], dtype=np.int32),
+            R2: np.array([[0, 2]], dtype=np.int32),
+        },
+    )
+    st2 = backend.prepare_incremental_decode_tables(op2, [77])
+    assert st2[R1].slot_table[3, :3].tolist() == [10, 99, 12]
+    assert st2[R2].slot_table[3, :2].tolist() == [20, 88]

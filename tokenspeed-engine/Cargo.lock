@@ -1561,6 +1561,7 @@ name = "tokenspeed-client"
 version = "0.2.0"
 dependencies = [
  "bytes",
+ "tempfile",
  "thiserror 2.0.21",
  "tokenspeed-wire",
  "tokio",

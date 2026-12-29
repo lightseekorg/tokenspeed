@@ -278,7 +278,7 @@ def test_startup_warmup_covers_every_row_count(columns: int) -> None:
 def test_registered_router_warms_its_variants_under_kernel_warmup() -> None:
     """The registered op passes warm_variants during kernel warmup: one
     planned call there covers every served row count."""
-    plan = _router_plan()
+    plan = _router_plan(256)
     x, weight = _problem(max(SPLITK_ROWS), 8192, 256, 29)
     prepared = fp32_router_gemv_process_weight(plan, weight)
     counters = fp32_router_gemv_counters(256, x.device)
@@ -303,7 +303,7 @@ def test_registered_router_warms_its_variants_under_kernel_warmup() -> None:
 def test_registered_router_with_mm_warms_every_decode_bucket() -> None:
     """The router + decode GEMM launch compiles every decode GEMM bucket from
     one call under kernel warmup."""
-    plan = _router_plan()
+    plan = _router_plan(256)
     x, weight = _problem(64, 8192, 256, 31)
     prepared = fp32_router_gemv_process_weight(plan, weight)
     mm_b = torch.randn(512, 8192, device="cuda").bfloat16()
@@ -326,12 +326,54 @@ def test_registered_router_with_mm_warms_every_decode_bucket() -> None:
     )
 
 
+def test_router_with_mm_skips_decode_gemm_buckets_with_a_row_tail() -> None:
+    """A decode GEMM bucket whose config has a row tail keeps separate launches.
+
+    The 6288 x 7168 GEMM takes a 48-row tile (32 rows and a 16-row tail) at
+    33-48 rows, at which the 8192 x 256 router's plan still takes the shared
+    launch's tile; the shared launch has no row tail, so those rows decline it
+    (dispatch and warmup raised on that config before), while the 32- and
+    64-row buckets keep it."""
+    plan = _router_plan(256)
+    x, weight = _problem(64, 8192, 256, 37)
+    prepared = fp32_router_gemv_process_weight(plan, weight)
+    mm_b = (torch.randn(6288, 7168, device="cuda") * 0.02).bfloat16()
+
+    def supported(rows: int) -> bool:
+        mm_a = torch.zeros((rows, 7168), device="cuda", dtype=torch.bfloat16)
+        return fp32_router_gemv_with_mm_supported(
+            plan, x[:rows].contiguous(), mm_a, mm_b
+        )
+
+    assert supported(32) and supported(64)
+    assert not any(supported(rows) for rows in (33, 40, 48))
+
+    def run(rows: int) -> None:
+        generator = torch.Generator(device="cuda").manual_seed(rows)
+        mm_a = torch.randn(rows, 7168, device="cuda", generator=generator).bfloat16()
+        mm_out = torch.empty((rows, 6288), dtype=torch.bfloat16, device="cuda")
+        router_rows = x[:rows].contiguous()
+        if fp32_router_gemv_with_mm_supported(plan, router_rows, mm_a, mm_b):
+            fp32_router_gemv_execute_with_mm(
+                plan, router_rows, prepared, MULTIPLIER, mm_a, mm_b, mm_out
+            )
+            assert torch.equal(mm_out, mm(mm_a, mm_b))
+
+    def warm() -> None:
+        with kernel_warmup(enabled=True):
+            run(32)
+
+    assert_warmup_covers(
+        (gluon_fp32_router_gemv_mm_a16w16_gfx950,), warm, run, (32, 33, 48, 50, 64)
+    )
+
+
 def test_tp4_router_with_mm_warms_two_binaries_and_reuses_them() -> None:
     """Warmup compiles one shared launch binary per decode GEMM bucket served.
 
     For TP4's 1024 x 8192 pre-expert projection those buckets are 16 and 32
     rows, and row counts inside them reuse the binaries."""
-    plan = _router_plan()
+    plan = _router_plan(256)
     x, weight = _problem(32, 8192, 256, 7)
     prepared = fp32_router_gemv_process_weight(plan, weight)
     mm_b = torch.randn(1024, 8192, device="cuda").bfloat16()
@@ -404,8 +446,8 @@ def _compile_splitk(**config):
 )
 def test_splitk_partials_bypass_l2_and_weights_stream(config) -> None:
     # The programs of a tile can run on different XCDs, so every partial store
-    # and load must be system scope (SC0 SC1). Each weight element is read
-    # once, so its loads are non-temporal (NT); x loads keep the defaults.
+    # and load must be system scope (SC0 SC1). Each program streams its
+    # weight slice once per row tile. Loads of x keep the defaults.
     lines = _compile_splitk(**config).asm["amdgcn"].splitlines()
 
     def cache_bits(op):
@@ -439,10 +481,10 @@ def test_splitk_partials_reach_l2_before_arrival() -> None:
     assert all(waited for _, waited, _ in arrivals), arrivals
 
 
-def _router_plan():
+def _router_plan(columns: int):
     return fp32_router_gemv_plan(
         hidden_size=8192,
-        output_size=256,
+        output_size=columns,
         dtype=torch.float32,
         solution=None,
         batch_invariant=False,
@@ -460,7 +502,7 @@ def _router_plan():
 )
 def test_router_with_mm_matches_the_split_k_router_and_mm(rows: int, mm_n: int) -> None:
     """One launch writes mm's bits and the split-K router's logits."""
-    plan = _router_plan()
+    plan = _router_plan(256)
     x, weight = _problem(64, 8192, 256, 20261103)
     weight *= 0.02
     prepared = fp32_router_gemv_process_weight(plan, weight)
@@ -484,11 +526,33 @@ def test_router_with_mm_matches_the_split_k_router_and_mm(rows: int, mm_n: int) 
         assert torch.equal(logits, _execute_plan(plan, router_rows, prepared))
 
 
+def test_shared_router_with_64_lanes_per_row_matches_fp64() -> None:
+    # The 128-output router uses 64 lanes per row in the shared launch.
+    # Its standalone plan uses GEMV, so compare the logits directly to FP64.
+    plan = _router_plan(128)
+    x, weight = _problem(16, 8192, 128, 20261224)
+    weight *= 0.02
+    prepared = fp32_router_gemv_process_weight(plan, weight)
+    mm_a = x.bfloat16()
+    generator = torch.Generator(device="cuda").manual_seed(128)
+    mm_b = torch.randn(512, 8192, device="cuda", generator=generator).bfloat16()
+    mm_out = torch.full((16, 512), float("nan"), dtype=torch.bfloat16, device="cuda")
+    assert fp32_router_gemv_with_mm_supported(plan, x, mm_a, mm_b)
+    logits = fp32_router_gemv_execute_with_mm(
+        plan, x, prepared, MULTIPLIER, mm_a, mm_b, mm_out
+    )
+    expected = (x.double() @ weight.double()) * MULTIPLIER
+    torch.testing.assert_close(
+        logits.double(), expected, rtol=0, atol=2e-6 * 0.02 * 8192**0.5
+    )
+    assert torch.equal(mm_out, mm(mm_a, mm_b))
+
+
 # One row has no decode GEMM config, mm sends 2-4 rows of this shape to the
 # rowcta GEMV, and past 64 rows the standalone router plan changes tile.
 @pytest.mark.parametrize("rows", [1, 2, 65])
 def test_router_with_mm_declines_outside_its_contract(rows: int) -> None:
-    plan = _router_plan()
+    plan = _router_plan(256)
     x = torch.randn(rows, 8192, device="cuda")
     mm_a = torch.randn(rows, 8192, device="cuda").bfloat16()
     mm_b = torch.randn(512, 8192, device="cuda").bfloat16()
@@ -496,13 +560,7 @@ def test_router_with_mm_declines_outside_its_contract(rows: int) -> None:
 
 
 def _shares_launch(output_size: int, rows: int, mm_n: int) -> bool:
-    plan = fp32_router_gemv_plan(
-        hidden_size=8192,
-        output_size=output_size,
-        dtype=torch.float32,
-        solution=None,
-        batch_invariant=False,
-    )
+    plan = _router_plan(output_size)
     x = torch.zeros((rows, 8192), device="cuda")
     mm_a = torch.zeros((rows, 8192), device="cuda", dtype=torch.bfloat16)
     mm_b = torch.zeros((mm_n, 8192), device="cuda", dtype=torch.bfloat16)
@@ -537,7 +595,7 @@ def test_router_with_mm_takes_larger_rows_only_where_the_plan_takes_its_tile() -
 def test_router_with_mm_compiles_once_per_row_bucket() -> None:
     """Row counts inside a warmed bucket reuse its binary: the row count is a
     runtime argument, and only the GEMM's row bucket is compiled in."""
-    plan = _router_plan()
+    plan = _router_plan(256)
     x, weight = _problem(64, 8192, 256, 20261104)
     prepared = fp32_router_gemv_process_weight(plan, weight)
     mm_b = torch.randn(512, 8192, device="cuda").bfloat16()

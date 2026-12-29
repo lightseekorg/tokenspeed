@@ -1132,14 +1132,16 @@ class AutoBackend(CommBackend):
         # Pure data movement over symmetric memory; the NCCL-only switch keeps NCCL.
         if group in self._broadcasts:
             return self._broadcasts[group].cap_bytes >= cap_bytes
+        from tokenspeed_kernel.ops.communication.iris import iris_broadcast_supported
+
         if (
-            current_platform().is_cdna4
-            and len(group) in (4, 8)
+            iris_broadcast_supported(len(group), cap_bytes)
             and not self._group_spans_nodes(group)
-            and not self._force_deterministic_rsag()
+            and self.can_prepare_all_reduce_buffers(group, torch.bfloat16)
         ):
-            # One launch on the group's prepared Iris heap
-            # (broadcast_from_first_rank takes it).
+            # broadcast_from_first_rank's Iris arm (Lamport mailboxes) instead
+            # of the RCCL broadcast inside every decode graph, for calls it
+            # sends in one round; larger ones keep RCCL.
             return self._iris.prepare_broadcast(group, cap_bytes)
         if len(group) < 2 or not current_platform().is_nvidia:
             return False

@@ -548,6 +548,12 @@ class ForwardStepRunner:
                 max_tokens_per_req=self.max_tokens_per_req,
                 overlap_schedule_depth=self.overlap_schedule_depth,
                 max_extend_tokens=config.prefill_graph_max_tokens,
+                incremental_slot_count=(
+                    config.max_req_pool_size + 1
+                    if not config.prefill_only
+                    and draft_attn_backend in (None, attn_backend)
+                    else 0
+                ),
             )
             if draft_attn_backend is not None:
                 draft_attn_backend.init_cuda_graph_state(
@@ -590,8 +596,7 @@ class ForwardStepRunner:
             }
 
         self.graphs: dict[tuple[str, int], CapturedDecodeGraph] = {}
-        # The padded batch the last call replayed a decode graph at (None: eager).
-        self.last_graph_bs: int | None = None
+        self.last_graph_key: tuple[str, int] | None = None
         self._reported_query_graphs: set[tuple[str, int, int | None]] = set()
         self._decode_query_tokens: int | None = None
         # TOKENSPEED_GRAPH_DEBUG=1: capture-time tensor-identity snapshots,
@@ -648,6 +653,11 @@ class ForwardStepRunner:
             self.draft_overlap = DecodeGraphOverlap()
         if self.drafter is not None:
             self.drafter.decode_overlap = self.draft_overlap
+
+    @property
+    def last_graph_bs(self) -> int | None:
+        """Padded batch size of the last decode replay, or None after eager."""
+        return self.last_graph_key[1] if self.last_graph_key is not None else None
 
     def _draft_overlap_ineligibility(self) -> str | None:
         """This runner's first unmet draft-overlap condition (stream and state ownership)."""
@@ -1725,7 +1735,9 @@ class ForwardStepRunner:
                 )
                 delivered = set(block_tables or {})
                 if isinstance(block_tables, BatchBlockTables):
-                    delivered |= set(block_tables.compact_windows)
+                    delivered |= set(block_tables.compact_windows) | set(
+                        block_tables.slot_tables
+                    )
                 missing = set(published) - delivered
                 if missing:
                     raise RuntimeError(
@@ -1922,6 +1934,14 @@ class ForwardStepRunner:
                         )
                     else:
                         graph.replay()
+                # Match the process-wide guard on the enclosing forward range.
+                if bs and getattr(
+                    torch.autograd.profiler, "_is_profiler_enabled", False
+                ):
+                    with torch.profiler.record_function(
+                        f"tokenspeed.decode_graph.v1:padded_bs={padded_bs},variant={graph_key[0]}"
+                    ):
+                        pass
             finally:
                 # Even after a failed replay: later eager forwards must not
                 # skip live rows, in MegaMoE or in the expert load counters.
@@ -1968,5 +1988,5 @@ class ForwardStepRunner:
                 ),
             )
 
-        self.last_graph_bs = padded_bs if use_graph else None
+        self.last_graph_key = graph_key if use_graph else None
         return result

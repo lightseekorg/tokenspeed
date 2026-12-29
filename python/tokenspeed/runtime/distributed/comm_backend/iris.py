@@ -122,23 +122,6 @@ class IrisBackend(CommBackend):
             raise RuntimeError("cannot replace a prepared Iris all-gather")
         self._gathers[key] = state
 
-    def prepare_broadcast(self, group: Group, cap_bytes: int) -> bool:
-        """Install a broadcast from group rank zero on ``group``'s prepared
-        heap, with a tile a 64 words of payloads up to ``cap_bytes`` (larger
-        ones stream through the tiles). Collective over ``group``, before
-        graph capture; False where the group has no prepared all-reduce (the
-        caller keeps its collective)."""
-        if group in self._broadcasts:
-            return True
-        state = self.state(group, torch.bfloat16)
-        if state is None or len(group) not in (4, 8):
-            return False
-        from tokenspeed_kernel.ops.communication._iris.broadcast import IrisBroadcast
-
-        self._broadcasts[group] = IrisBroadcast(state.peers, max(1, cap_bytes // 4))
-        state.peers.finish_prepare()
-        return True
-
     def install_broadcast(self, group: Group, state: "IrisBroadcast") -> None:
         """Bind a prepared broadcast without replacing captured mailboxes."""
         previous = self._broadcasts.get(group)
@@ -347,6 +330,31 @@ class IrisBackend(CommBackend):
             return None
         out = torch.empty(logits.shape[0], dtype=torch.int64, device=logits.device)
         return state.argmax(logits, vocab_offset, out)
+
+    def prepare_broadcast(self, group: Group, cap_bytes: int) -> bool:
+        """Prepare ``group``'s rank-zero broadcast of int32 words, unless one is
+        installed already; its mailboxes come from the group's shared heap.
+
+        Collective, before graph capture. Only calls that fit one round of
+        the mailboxes take it (``iris_broadcast_supported``); larger ones keep
+        RCCL. Returns whether calls of up to ``cap_bytes`` take one round of
+        the group's broadcast.
+        """
+        from tokenspeed_kernel.ops.communication.iris import (
+            iris_broadcast_capacity_bytes,
+            iris_broadcast_supported,
+            prepare_iris_broadcast,
+        )
+
+        if not iris_broadcast_supported(len(group), cap_bytes):
+            return False
+        state = self._broadcasts.get(group)
+        if state is None:
+            state = prepare_iris_broadcast(
+                self._get_or_create(group, torch.bfloat16), -(-cap_bytes // 4)
+            )
+            self.install_broadcast(group, state)
+        return iris_broadcast_capacity_bytes(state) >= cap_bytes
 
     def try_word_max(self, words: torch.Tensor, group: Group) -> bool:
         state = self._word_maxes.get(group)

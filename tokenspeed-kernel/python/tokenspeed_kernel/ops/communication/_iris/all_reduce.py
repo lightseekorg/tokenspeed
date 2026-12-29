@@ -25,7 +25,7 @@ import math
 from collections.abc import Callable
 
 import torch
-from tokenspeed_kernel._triton import gl, gluon, tl, triton
+from tokenspeed_kernel._triton import cached_launch, gl, gluon, tl, triton
 from tokenspeed_kernel.ops.communication._iris import IrisGroup, allocation_bytes, iris
 from tokenspeed_kernel.ops.communication._iris.synchronization import (
     wait_loads_stores,
@@ -1608,6 +1608,7 @@ def _rank_ordered_bf16_sum(
     )
 
 
+@cached_launch
 @gluon.jit(do_not_specialize=["PARTITION_WORDS", "NUM_PROGRAMS", "NUM_TILES"])
 def iris_pull_twoshot(
     input_sym_ptr,

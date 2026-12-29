@@ -685,6 +685,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<FrontendListener>()?;
     module.add_class::<PendingFrontend>()?;
     module.add_class::<encode::InputReservation>()?;
+    module.add_class::<encode::PreparedInputs>()?;
     module.add_class::<encode::EncodeSubmission>()?;
     module.add(
         "EncoderOverloaded",

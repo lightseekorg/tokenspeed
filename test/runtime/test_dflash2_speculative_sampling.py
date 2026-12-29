@@ -414,67 +414,237 @@ def test_triton_reads_the_sparse_q_except_under_block_verification(
     assert backend.reads_sparse_draft_q() is reads_sparse
 
 
+@pytest.mark.parametrize(
+    ("rejection_method", "width", "adaptive", "expected_fi", "expected_full"),
+    [
+        ("standard", 8, False, True, True),
+        ("block", 8, False, True, False),
+        ("block", 32, False, True, False),
+        ("block", 33, False, False, False),
+        ("standard", 8, True, False, True),
+    ],
+)
+def test_flashinfer_reads_sparse_q_capability(
+    monkeypatch,
+    rejection_method: str,
+    width: int,
+    adaptive: bool,
+    expected_fi: bool,
+    expected_full: bool,
+):
+    from tokenspeed_kernel.ops.sampling.cuda import (
+        sparse_speculative_sampling_available,
+    )
+
+    from tokenspeed.runtime.sampling.backends.flashinfer_full import (
+        FlashInferFullSamplingBackend,
+    )
+
+    monkeypatch.setitem(
+        global_server_args_dict, "speculative_rejection_sample_method", rejection_method
+    )
+    monkeypatch.setitem(global_server_args_dict, "enable_adaptive_verify", adaptive)
+    monkeypatch.setitem(global_server_args_dict, "enable_dsv41_adaptive_dspark", False)
+    cfg = SamplingBackendConfig(
+        synthetic_acceptance_length=None,
+        sampling_stream="per-request",
+        logprob_order="torch",
+        max_bs=MAX_BS,
+        max_draft_tokens_per_req=width,
+        max_req_pool_size=POOL,
+        vocab_size=VOCAB,
+        device="cpu",
+        enable_packed_verify=False,
+    )
+    fi = FlashInferSamplingBackend(cfg)
+    fi_full = FlashInferFullSamplingBackend(cfg)
+    want_fi = expected_fi and sparse_speculative_sampling_available
+    want_full = expected_full and sparse_speculative_sampling_available
+    assert fi.reads_sparse_draft_q() is want_fi
+    assert fi.uses_canonical_sparse_draft_q() is want_fi
+    assert fi_full.reads_sparse_draft_q() is want_full
+    assert fi_full.uses_canonical_sparse_draft_q() is want_full
+
+
 @pytest.mark.skipif(
     not (torch.cuda.is_available() and current_platform().is_nvidia),
-    reason="FlashInfer verification requires an NVIDIA GPU",
+    reason="FlashInfer canonical sparse verification requires an NVIDIA GPU",
 )
-def test_dflash2_standard_flashinfer_uses_dense_conditional_proposals(monkeypatch):
-    monkeypatch.setitem(
-        global_server_args_dict, "speculative_rejection_sample_method", "standard"
+@pytest.mark.parametrize("vocab", [256, 32768])
+@pytest.mark.parametrize(
+    ("backend_kind", "rejection_method"),
+    [
+        ("flashinfer", "standard"),
+        ("flashinfer", "block"),
+        ("flashinfer_full", "standard"),
+    ],
+)
+def test_dflash2_flashinfer_canonical_sparse_matches_dense_rl_bitwise(
+    monkeypatch, vocab: int, backend_kind: str, rejection_method: str
+):
+    from tokenspeed.runtime.sampling.backends.flashinfer_full import (
+        FlashInferFullSamplingBackend,
     )
+
+    monkeypatch.setitem(
+        global_server_args_dict, "speculative_rejection_sample_method", rejection_method
+    )
+    monkeypatch.setitem(global_server_args_dict, "numerics", "rl-bitwise")
+    monkeypatch.setitem(global_server_args_dict, "enable_adaptive_verify", False)
+    monkeypatch.setitem(global_server_args_dict, "enable_dsv41_adaptive_dspark", False)
+
+    backend_cls = (
+        FlashInferFullSamplingBackend
+        if backend_kind == "flashinfer_full"
+        else FlashInferSamplingBackend
+    )
+    cfg = SamplingBackendConfig(
+        synthetic_acceptance_length=None,
+        sampling_stream="per-request",
+        logprob_order="torch",
+        max_bs=MAX_BS,
+        max_draft_tokens_per_req=N,
+        max_req_pool_size=POOL,
+        vocab_size=vocab,
+        device="cuda",
+        enable_packed_verify=False,
+    )
+
+    # 1. Sparse canonical path via ModelExecutor allocation.
     executor = ModelExecutor.__new__(ModelExecutor)
-    states = RuntimeStates(POOL, VOCAB, VOCAB, N, "cuda")
-    executor.runtime_states = states
+    states_sp = RuntimeStates(POOL, vocab, vocab, N, "cuda")
+    executor.runtime_states = states_sp
     executor._samples_from_vocab_shard = False
-    drafter = executor.drafter = _dflash2(states)
-    drafter.device, drafter.draft_vocab_size = "cuda", VOCAB
-    drafter.input_buffers = InputBuffers(MAX_BS, MAX_BS * N, POOL, "cuda")
-    drafter._shares_dp_head = False
-    drafter.logits_processor = LogitsProcessor(
-        SimpleNamespace(vocab_size=VOCAB),
+    drafter_sp = executor.drafter = _dflash2(states_sp)
+    drafter_sp.device, drafter_sp.draft_vocab_size = "cuda", vocab
+    drafter_sp.input_buffers = InputBuffers(MAX_BS, MAX_BS * N, POOL, "cuda")
+    drafter_sp._shares_dp_head = False
+    drafter_sp.logits_processor = LogitsProcessor(
+        SimpleNamespace(vocab_size=vocab),
         do_argmax=True,
         dp_lm_head_tp=False,
         attn_tp_size=1,
     )
-    backend = executor.sampling_backend = FlashInferSamplingBackend(
-        _triton_backend(device="cuda").config
-    )
+    backend_sp = executor.sampling_backend = backend_cls(cfg)
     executor._init_draft_probs(_executor_config("DFLASH"), N)
-    drafter.bind_sampling_backend(backend)
-    assert states.future_draft_q is None
-    slots = torch.tensor([2, 1], device="cuda")
-    drafter.input_buffers.req_pool_indices_buf[:2] = slots
-    drafter.input_buffers.state_write_req_pool_indices_buf[:2] = slots
+    drafter_sp.bind_sampling_backend(backend_sp)
+    assert states_sp.draft_probs is None
+    assert states_sp.future_draft_q is not None
+    assert states_sp.draft_sample_ids is not None
+    assert drafter_sp._canonical_sparse_q is True
+
+    # Reject draft_vocab_size > target vocab_size on canonical sparse bind.
+    bad_states = RuntimeStates(POOL, vocab, vocab, N, "cuda")
+    bad_drafter = _dflash2(bad_states)
+    bad_drafter.device, bad_drafter.draft_vocab_size = "cuda", vocab + 8
+    bad_drafter.input_buffers = InputBuffers(MAX_BS, MAX_BS * N, POOL, "cuda")
+    with pytest.raises(ValueError, match="draft_vocab_size"):
+        bad_drafter.bind_sampling_backend(backend_sp)
+
+    # 2. Dense canonical reference path (explicitly allocate draft_probs).
+    states_dn = RuntimeStates(POOL, vocab, vocab, N, "cuda")
+    states_dn.init_draft_probs(spec_num_tokens=N, reject_threshold=2.0)
+    drafter_dn = _dflash2(states_dn)
+    drafter_dn.device, drafter_dn.draft_vocab_size = "cuda", vocab
+    drafter_dn.input_buffers = InputBuffers(MAX_BS, MAX_BS * N, POOL, "cuda")
+    drafter_dn._shares_dp_head = False
+    drafter_dn.logits_processor = LogitsProcessor(
+        SimpleNamespace(vocab_size=vocab),
+        do_argmax=True,
+        dp_lm_head_tp=False,
+        attn_tp_size=1,
+    )
+    backend_dn = backend_cls(cfg)
+    drafter_dn.bind_sampling_backend(backend_dn)
+    assert states_dn.future_draft_q is None
+
+    slots = torch.tensor([2, 1], dtype=torch.int64, device="cuda")
+    for dr, st in ((drafter_sp, states_sp), (drafter_dn, states_dn)):
+        dr.input_buffers.req_pool_indices_buf[:2] = slots
+        dr.input_buffers.state_write_req_pool_indices_buf[:2] = slots
+        dr.input_buffers.seq_lens_buf[:2] = torch.tensor(
+            [16, 24], dtype=torch.int32, device="cuda"
+        )
+        st.valid_cache_lengths[slots] = torch.tensor(
+            [10, 20], dtype=torch.int32, device="cuda"
+        )
     params = [
         SamplingParams(temperature=0.7, top_p=0.9, seed=7),
-        SamplingParams(temperature=0),
+        SamplingParams(temperature=0.0, seed=11),
     ]
     for sp in params:
         sp.normalize(None)
-    backend.prepare_step([2, 1], [2, 1], params, N)
-    ids, scores, anchors = _lattice()
-    out = torch.empty((2, N), dtype=torch.int32, device="cuda")
-    drafter._sample_dense(ids, scores, anchors, out)
-    assert not states.invalid_draft_rows(slots, out[:, 1:]).any()
-    assert (states.draft_probs[2, :-1].count_nonzero(dim=-1) == K).all()
-    assert (states.draft_probs[1, :-1].count_nonzero(dim=-1) == 1).all()
-    info = SamplingBatchInfo(
-        req_pool_indices=slots,
-        valid_cache_lengths=states.valid_cache_lengths,
-        draft_probs=states.draft_probs,
-        vocab_size=VOCAB,
+    backend_sp.prepare_step([2, 1], [2, 1], params, N)
+    backend_dn.prepare_step([2, 1], [2, 1], params, N)
+    accept_in = torch.tensor([2, 1], dtype=torch.int32, device="cuda")
+    drafter_sp._prepare_proposal_sampling(accept_in, num_extends=0)
+    drafter_dn._prepare_proposal_sampling(accept_in, num_extends=0)
+
+    gen = torch.Generator().manual_seed(vocab + 13)
+    ids = (
+        torch.stack(
+            [torch.randperm(vocab, generator=gen)[:K] for _ in range(2 * STEPS)]
+        )
+        .view(2, STEPS, K)
+        .cuda()
     )
-    logits = torch.full((2, N, VOCAB), -100.0, device="cuda")
-    logits[:, :-1].scatter_(2, out[:, 1:, None].long(), 100.0)
-    logits[:, -1, 0] = 100.0
-    tokens, lengths = backend.verify(
-        LogitsProcessorOutput(next_token_logits=logits.flatten(0, 1)),
-        info,
-        out,
+    scores = (torch.randn(2, STEPS, K, K, generator=gen) * 2.0).cuda()
+    scores[:, 0] = scores[:, 0, :1]
+    anchors = torch.tensor([5, 9], dtype=torch.int64, device="cuda")
+
+    out_sp = torch.empty((2, N), dtype=torch.int32, device="cuda")
+    out_dn = torch.empty((2, N), dtype=torch.int32, device="cuda")
+    drafter_sp._walk(ids, scores, anchors, out_sp, step=None)
+    drafter_dn._sample_dense(ids, scores, anchors, out_dn)
+
+    assert torch.equal(out_sp, out_dn)
+    assert not states_sp.invalid_draft_rows(slots, out_sp[:, 1:]).any()
+    assert not states_dn.invalid_draft_rows(slots, out_dn[:, 1:]).any()
+    dq = states_sp.future_draft_q
+    expected_q = states_dn.draft_probs[slots, :-1].gather(2, dq.q_ids[slots].long())
+    assert torch.equal(dq.q[slots].view(torch.int32), expected_q.view(torch.int32))
+
+    # Batch invariance (bs=1 vs bs=2) on the canonical sparse walk.
+    out_solo = torch.empty((1, N), dtype=torch.int32, device="cuda")
+    drafter_sp.input_buffers.req_pool_indices_buf[:1] = slots[:1]
+    drafter_sp.input_buffers.state_write_req_pool_indices_buf[:1] = torch.tensor(
+        [3], dtype=torch.int64, device="cuda"
+    )
+    drafter_sp._prepare_proposal_sampling(accept_in[:1], num_extends=0)
+    drafter_sp._walk(ids[:1], scores[:1], anchors[:1], out_solo, step=None)
+    assert torch.equal(out_solo[0], out_sp[0])
+    assert torch.equal(dq.q[3].view(torch.int32), dq.q[2].view(torch.int32))
+
+    # Restore slots and verify sparse vs dense end-to-end.
+    logits = torch.full((2, N, vocab), -4.0, device="cuda")
+    logits[:, :-1].scatter_(2, out_sp[:, 1:, None].long(), 4.0)
+    logits[:, -1, 0] = 5.0
+    tok_sp, len_sp = backend_sp.verify(
+        LogitsProcessorOutput(next_token_logits=logits.flatten(0, 1).clone()),
+        SamplingBatchInfo(
+            req_pool_indices=slots,
+            valid_cache_lengths=states_sp.valid_cache_lengths,
+            draft_q=dq,
+            vocab_size=vocab,
+        ),
+        out_sp,
         tree=None,
     )
-    assert lengths.tolist() == [N, N]
-    assert torch.equal(tokens.view(2, N)[:, :-1], out[:, 1:])
+    tok_dn, len_dn = backend_dn.verify(
+        LogitsProcessorOutput(next_token_logits=logits.flatten(0, 1).clone()),
+        SamplingBatchInfo(
+            req_pool_indices=slots,
+            valid_cache_lengths=states_dn.valid_cache_lengths,
+            draft_probs=states_dn.draft_probs,
+            vocab_size=vocab,
+        ),
+        out_dn,
+        tree=None,
+    )
+    assert torch.equal(len_sp, len_dn)
+    assert torch.equal(tok_sp, tok_dn)
+    assert len_sp.tolist() == [N, N]
+    assert torch.equal(tok_sp.view(2, N)[:, :-1], out_sp[:, 1:])
 
 
 def _dense_dflash2(monkeypatch, device: str) -> tuple[DFlash2, RuntimeStates]:

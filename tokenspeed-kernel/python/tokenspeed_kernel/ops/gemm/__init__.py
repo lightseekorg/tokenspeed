@@ -50,6 +50,7 @@ from tokenspeed_kernel.ops.gemm._triton.kimi3 import (
     kimi3_shared_situ_projection_gemv,
 )
 from tokenspeed_kernel.ops.gemm.triton_router_gemv import fp32_router_gemv_counters
+from tokenspeed_kernel.ops.gemm.types import RouterLogitPartials
 from tokenspeed_kernel.ops.quantization import mxfp8_swizzled_scale_count, quantize_fp8
 from tokenspeed_kernel.ops.quantization.triton import _quantize_fp8_group32_swizzled
 from tokenspeed_kernel.ops.tuning import is_warming_up
@@ -113,6 +114,10 @@ __all__ = [
     "swiglu_mm_fp8_blockscale",
     "plan_fp8_projection",
     "plan_grouped_fp8_output_projection",
+    "GROUPED_FP8_OUTPUT_PROJECTION_MAX_TOKENS",
+    "grouped_fp8_output_projection_eligible",
+    "grouped_fp8_output_projection_eligible_rows",
+    "warmup_grouped_fp8_output_projection",
     "fp8_projection",
     "grouped_fp8_projection",
     "grouped_fp8_projection_quantize_fp8",
@@ -157,9 +162,14 @@ __all__ = [
     "kimi3_latent_projection_add3",
     "kimi3_mla_qkv_gate_projection",
     "kimi3_qkvfab_projection",
+    "kimi3_router_logit_partials",
     "kimi3_router_projection",
     "kimi3_shared_down_projection",
     "kimi3_shared_situ_projection",
+    # Router logits as FP32 K-slice partials
+    "RouterLogitPartials",
+    "router_logit_partials",
+    "router_logit_slices",
     # MXFP4 linear with dynamic MXFP4 activations
     "Mxfp4LinearWeight",
     "mxfp4_linear",
@@ -2533,6 +2543,109 @@ def warmup_fp8_projections(
     torch.cuda.synchronize(device)
 
 
+GROUPED_FP8_OUTPUT_PROJECTION_MAX_TOKENS = 2048
+
+
+# The fused Blackwell output projection compiles per 256-token M bucket and is
+# dispatched for row counts up to GROUPED_FP8_OUTPUT_PROJECTION_MAX_TOKENS.
+def grouped_fp8_output_projection_eligible_rows(num_tokens: int) -> bool:
+    """Returns whether ``num_tokens`` uses the fused output projection."""
+    return 0 < num_tokens <= GROUPED_FP8_OUTPUT_PROJECTION_MAX_TOKENS
+
+
+def grouped_fp8_output_projection_eligible(
+    codes: torch.Tensor, scales: torch.Tensor
+) -> bool:
+    """Returns whether ``codes`` and ``scales`` satisfy the fused layout."""
+    if (
+        codes.ndim != 3
+        or codes.dtype != _fp8_dtype
+        or not codes.is_contiguous()
+        or not grouped_fp8_output_projection_eligible_rows(codes.shape[0])
+    ):
+        return False
+    tokens, groups, width = codes.shape
+    if width % 128 != 0:
+        return False
+    words = width // 128
+    if (
+        scales.ndim != 3
+        or scales.dtype != torch.int32
+        or scales.shape != (tokens, groups, words)
+    ):
+        return False
+    aligned = (tokens + 3) // 4 * 4
+    return (
+        (scales.stride(0) == 1 or tokens == 1)
+        and scales.stride(2) >= aligned
+        and scales.stride(2) % 4 == 0
+        and scales.stride(1) == scales.stride(2) * words
+    )
+
+
+def warmup_grouped_fp8_output_projection(
+    grouped_weight: torch.Tensor,
+    grouped_weight_scales: torch.Tensor,
+    output_weight: torch.Tensor,
+    output_weight_scales: torch.Tensor,
+    max_tokens: int,
+    *,
+    plan: KernelPlan | None = None,
+) -> None:
+    """Compile the fused output projection for each reachable M bucket.
+
+    Args:
+        grouped_weight: E4M3 ``[groups, rank, input_dim]`` permuted ``wo_a``
+            codes.
+        grouped_weight_scales: Packed int32 scales for ``grouped_weight``.
+        output_weight: E4M3 ``[hidden_size, groups * rank]`` ``wo_b`` codes.
+        output_weight_scales: Packed int32 scales for ``output_weight``.
+        max_tokens: Largest token count a forward can carry.
+        plan: Optional plan from ``plan_grouped_fp8_output_projection``.
+    """
+    if max_tokens < 1 or grouped_weight_scales.dtype != torch.int32:
+        return
+    selected = (
+        plan.kernel
+        if plan is not None
+        else plan_grouped_fp8_output_projection(grouped_weight, output_weight).kernel
+    )
+    groups, _rank, input_dim = grouped_weight.shape
+    device = grouped_weight.device
+    upper = min(max_tokens, GROUPED_FP8_OUTPUT_PROJECTION_MAX_TOKENS)
+    bucket_rows = sorted(
+        {
+            min(m, upper)
+            for m in range(256, upper + 256, 256)
+            if grouped_fp8_output_projection_eligible_rows(min(m, upper))
+        },
+        reverse=True,
+    )
+    if not bucket_rows:
+        return
+    largest = bucket_rows[0]
+    padded = (largest + 3) // 4 * 4
+    codes = torch.zeros((largest, groups, input_dim), dtype=_fp8_dtype, device=device)
+    words = input_dim // 128
+    scale_storage = torch.full(
+        (groups * words * padded,), 0x7F7F7F7F, dtype=torch.int32, device=device
+    )
+    for tokens in bucket_rows:
+        aligned = (tokens + 3) // 4 * 4
+        x_scales = scale_storage.as_strided(
+            (tokens, groups, words), (1, words * aligned, aligned)
+        )
+        selected(
+            codes[:tokens],
+            x_scales,
+            grouped_weight,
+            grouped_weight_scales,
+            output_weight,
+            output_weight_scales,
+        )
+    torch.cuda.synchronize(device)
+
+
 def warmup_fp8_projection(
     weight: torch.Tensor, weight_scales: torch.Tensor, max_tokens: int
 ) -> None:
@@ -4498,10 +4611,13 @@ def kimi3_mla_qkv_gate_projection(
 def kimi3_mla_gate_projection(
     hidden_states: torch.Tensor, weight: torch.Tensor, qkv_width: int
 ) -> torch.Tensor:
-    """The gate rows of ``kimi3_mla_qkv_gate_projection``'s split schedule alone.
+    """``weight``'s rows past ``qkv_width`` projected: the gate rows of
+    ``kimi3_mla_qkv_gate_projection``'s split schedule, alone or followed by
+    the rows packed after them (K3.1's indexer key and head-weight rows).
 
-    For callers that already hold the QKV-a rows; the gate keeps the split
-    schedule's kernel, so its bits do not change.
+    For callers that already hold the QKV-a rows. The large-M kernel, where it
+    serves, gives each output column the same bits whatever rows follow; the
+    gate alone keeps the split schedule's kernel.
     """
     gate_weight = weight[qkv_width:]
     gate = _try_gluon_largem_gfx950(hidden_states, gate_weight)
@@ -5386,6 +5502,169 @@ def _mm_out_dtype_supported() -> bool:
         return False
 
 
+# Output tile edge of the router GEMMs that the slice rule counts in.
+_ROUTER_TILE = 128
+# Narrowest K slice kept: at 256 to 1024 rows, 1024- and 896-wide slices of 7168 ran no faster than 1792-wide ones.
+_ROUTER_MIN_SLICE_K = 1536
+
+
+def router_logit_slices(
+    num_tokens: int, num_experts: int, hidden_size: int, num_sms: int
+) -> int:
+    """K slices for a router's partial logits: the most whose output tiles fit one wave.
+
+    A slice count qualifies when it splits the hidden width into whole
+    ``_ROUTER_TILE`` tiles, keeps each slice at least ``_ROUTER_MIN_SLICE_K``
+    wide, and its ``ceil(M / 128) * ceil(N / 128) * slices`` output tiles fit
+    ``num_sms``.
+
+    Args:
+        num_tokens: Router rows M.
+        num_experts: Router output width N.
+        hidden_size: Reduction width K.
+        num_sms: Streaming multiprocessors of the device.
+
+    Returns:
+        The slice count, or 1 when no split fits: the logits are projected whole.
+    """
+    tiles = -(-num_tokens // _ROUTER_TILE) * -(-num_experts // _ROUTER_TILE)
+    return max(
+        (
+            slices
+            for slices in range(2, hidden_size // _ROUTER_MIN_SLICE_K + 1)
+            if hidden_size % (_ROUTER_TILE * slices) == 0 and tiles * slices <= num_sms
+        ),
+        default=1,
+    )
+
+
+_ROUTER_PARTIALS_SIGNATURE = format_signature(
+    hidden_states=dense_tensor_format(torch.bfloat16)
+)
+
+
+def router_logit_partials(
+    hidden_states: torch.Tensor, weight: torch.Tensor
+) -> RouterLogitPartials | None:
+    """Project BF16 router logits as FP32 partials over K slices, where that is faster.
+
+    The slice count follows ``router_logit_slices`` for this device. Each
+    slice's GEMM accumulates in FP32; the caller's top-k adds the partials
+    in slice order, instead of a split-K reduce kernel before it.
+
+    Args:
+        hidden_states: Contiguous CUDA BF16 ``[M, K]`` activations.
+        weight: Contiguous BF16 ``[N, K]`` router weight.
+
+    Returns:
+        ``RouterLogitPartials`` of ``[slices, M, N]``, or None where one slice
+        fits best: the caller then projects the logits whole.
+    """
+    if not (
+        hidden_states.is_cuda
+        and hidden_states.ndim == weight.ndim == 2
+        and hidden_states.shape[1] == weight.shape[1]
+        and hidden_states.dtype == weight.dtype == torch.bfloat16
+        and hidden_states.is_contiguous()
+        and weight.is_contiguous()
+    ):
+        raise ValueError(
+            "router logit partials take contiguous CUDA BF16 [M, K] activations and [N, K] weight"
+        )
+    (num_tokens, hidden_size), num_experts = hidden_states.shape, weight.shape[0]
+    num_sms = torch.cuda.get_device_properties(
+        hidden_states.device
+    ).multi_processor_count
+    slices = router_logit_slices(num_tokens, num_experts, hidden_size, num_sms)
+    if slices == 1:
+        return None
+    kernel = select_kernel("gemm", "router_logit_partials", _ROUTER_PARTIALS_SIGNATURE)
+    return kernel(hidden_states, weight, slices=slices)
+
+
+def kimi3_router_logit_partials(
+    hidden_states: torch.Tensor, weight: torch.Tensor
+) -> RouterLogitPartials | None:
+    """K3's router logits as FP32 K-slice partials, where they replace its cuBLAS projection.
+
+    That is where ``kimi3_router_projection``'s ``"auto"`` takes
+    ``"cublas"``: the rows its small-batch kernels (``ll_bf16``, ``cuda``)
+    serve keep them, as with the top-k those beat the slice GEMM by 1.6 to
+    5.4 us at one to eight rows. There this is ``router_logit_partials``.
+
+    Args:
+        hidden_states: BF16 activation shaped ``[M, 7168]``.
+        weight: BF16 router weight shaped ``[896, 7168]``.
+
+    Returns:
+        ``RouterLogitPartials``, or None where the logits are projected whole.
+    """
+    if _kimi3_router_auto_solution(hidden_states, weight) != "cublas":
+        return None
+    return router_logit_partials(hidden_states, weight)
+
+
+def _kimi3_router_block(hidden_states: torch.Tensor, weight: torch.Tensor) -> bool:
+    """Whether the operands are contiguous BF16 rows of K3's width and a block of the router's experts."""
+    # A contiguous block of the router's experts, as a column-split rank projects.
+    return (
+        hidden_states.is_cuda
+        and hidden_states.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and hidden_states.is_contiguous()
+        and weight.is_contiguous()
+        and hidden_states.shape[1] == KIMI3_HIDDEN_SIZE
+        and KIMI3_ROUTER_SIZE % weight.shape[0] == 0
+    )
+
+
+def _kimi3_router_auto_solution(
+    hidden_states: torch.Tensor, weight: torch.Tensor
+) -> str:
+    """The solution ``kimi3_router_projection`` takes under ``"auto"``.
+
+    Under kernel warmup it also warms the CuTe split-K router, whichever
+    projection the caller then runs.
+    """
+    m, (output_width, input_width) = hidden_states.shape[0], weight.shape
+    block = _kimi3_router_block(hidden_states, weight)
+    specialized = block and output_width == KIMI3_ROUTER_SIZE
+    platform = Platform.get()
+    if platform.is_cdna4 and specialized and m == 1:
+        solution = "triton_gemv"
+    elif (
+        platform.is_cdna4
+        and specialized
+        and supports_gluon_mm_a16w16_decode_gfx950(m, output_width, input_width)
+    ):
+        solution = "gluon_decode"
+    elif platform.is_hopper_plus and specialized:
+        if is_warming_up():
+            warm_ll_bf16_splitk(
+                hidden_states,
+                weight,
+                out_dtype=torch.float32,
+                has_bias=False,
+                enable_pdl=pdl_enabled(),
+            )
+        if _ll_bf16_usable(hidden_states, weight, m):
+            solution = "ll_bf16"
+        elif m > _ROUTER_CUDA_MAX_TOKENS and _mm_out_dtype_supported():
+            solution = "cublas"
+        else:
+            solution = "cuda"
+    elif (
+        platform.is_hopper_plus
+        and block
+        and m > _ROUTER_CUDA_MAX_TOKENS
+        and _mm_out_dtype_supported()
+    ):
+        solution = "cublas"
+    else:
+        solution = "torch"
+    return solution
+
+
 def kimi3_router_projection(
     hidden_states: torch.Tensor,
     weight: torch.Tensor,
@@ -5431,51 +5710,10 @@ def kimi3_router_projection(
         "torch",
     }:
         raise ValueError(f"unknown Kimi K3 router solution {solution!r}")
-    # A contiguous block of the router's experts, as a column-split rank projects.
-    block = (
-        hidden_states.is_cuda
-        and hidden_states.dtype == torch.bfloat16
-        and weight.dtype == torch.bfloat16
-        and hidden_states.is_contiguous()
-        and weight.is_contiguous()
-        and input_width == KIMI3_HIDDEN_SIZE
-        and KIMI3_ROUTER_SIZE % output_width == 0
-    )
+    block = _kimi3_router_block(hidden_states, weight)
     specialized = block and output_width == KIMI3_ROUTER_SIZE
     if solution == "auto":
-        platform = Platform.get()
-        if platform.is_cdna4 and specialized and m == 1:
-            solution = "triton_gemv"
-        elif (
-            platform.is_cdna4
-            and specialized
-            and supports_gluon_mm_a16w16_decode_gfx950(m, output_width, input_width)
-        ):
-            solution = "gluon_decode"
-        elif platform.is_hopper_plus and specialized:
-            if is_warming_up():
-                warm_ll_bf16_splitk(
-                    hidden_states,
-                    weight,
-                    out_dtype=torch.float32,
-                    has_bias=False,
-                    enable_pdl=pdl_enabled(),
-                )
-            if _ll_bf16_usable(hidden_states, weight, m):
-                solution = "ll_bf16"
-            elif m > _ROUTER_CUDA_MAX_TOKENS and _mm_out_dtype_supported():
-                solution = "cublas"
-            else:
-                solution = "cuda"
-        elif (
-            platform.is_hopper_plus
-            and block
-            and m > _ROUTER_CUDA_MAX_TOKENS
-            and _mm_out_dtype_supported()
-        ):
-            solution = "cublas"
-        else:
-            solution = "torch"
+        solution = _kimi3_router_auto_solution(hidden_states, weight)
     if solution == "ll_bf16":
         return cute_dsl_ll_bf16_router(hidden_states, weight, out)
     if solution == "cublas":

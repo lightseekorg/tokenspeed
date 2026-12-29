@@ -155,6 +155,62 @@ def test_cpu_windowed_update_sequence():
     _run_windowed_sequence("cpu")
 
 
+def _run_slot_scatter_and_gather_sequence(device: str) -> None:
+    """Verify slot scatter and batch gather match a dense reference."""
+    num_slots, max_cols, bs = 10, 64, 4
+    slot_table = torch.zeros((num_slots, max_cols), dtype=torch.int32, device=device)
+    out = torch.full((bs, max_cols), _STALE, dtype=torch.int32, device=device)
+
+    # Step 1: initial multi-run scatter into non-contiguous slots.
+    run_slots = torch.tensor([2, 7, 4], dtype=torch.int32, device=device)
+    run_starts = torch.tensor([0, 0, 0], dtype=torch.int32, device=device)
+    run_counts = torch.tensor([3, 5, 2], dtype=torch.int32, device=device)
+    run_offsets = torch.tensor([0, 3, 8], dtype=torch.int32, device=device)
+    values = torch.tensor(
+        [10, 11, 12, 20, 21, 22, 23, 24, 30, 31], dtype=torch.int32, device=device
+    )
+    page_table.scatter_slot_block_table_runs(
+        slot_table, run_slots, run_starts, run_counts, run_offsets, values
+    )
+    row_slots = torch.tensor([7, 2, 4, 0], dtype=torch.int32, device=device)
+    row_pages = torch.tensor([5, 3, 2, 0], dtype=torch.int32, device=device)
+    page_table.gather_slot_page_table(
+        slot_table, row_slots, row_pages, out, live_rows=3, source_cols=6
+    )
+    if device == "cuda":
+        torch.cuda.synchronize()
+    expected = torch.zeros((bs, max_cols), dtype=torch.int32)
+    expected[0, :6] = torch.tensor([20, 21, 22, 23, 24, -1], dtype=torch.int32)
+    expected[1, :6] = torch.tensor([10, 11, 12, -1, -1, -1], dtype=torch.int32)
+    expected[2, :6] = torch.tensor([30, 31, -1, -1, -1, -1], dtype=torch.int32)
+    assert torch.equal(out.cpu(), expected)
+
+    # Step 2: incremental CoW rewrite of last page + append on slot 2.
+    upd_slots = torch.tensor([2], dtype=torch.int32, device=device)
+    upd_starts = torch.tensor([2], dtype=torch.int32, device=device)
+    upd_counts = torch.tensor([3], dtype=torch.int32, device=device)
+    upd_offsets = torch.tensor([0], dtype=torch.int32, device=device)
+    upd_vals = torch.tensor([112, 113, 114], dtype=torch.int32, device=device)
+    page_table.scatter_slot_block_table_runs(
+        slot_table, upd_slots, upd_starts, upd_counts, upd_offsets, upd_vals
+    )
+    row_pages_2 = torch.tensor([5, 5, 2, 0], dtype=torch.int32, device=device)
+    page_table.gather_slot_page_table(
+        slot_table, row_slots, row_pages_2, out, live_rows=2, source_cols=5
+    )
+    if device == "cuda":
+        torch.cuda.synchronize()
+    expected2 = torch.zeros((bs, max_cols), dtype=torch.int32)
+    expected2[0, :5] = torch.tensor([20, 21, 22, 23, 24], dtype=torch.int32)
+    expected2[1, :5] = torch.tensor([10, 11, 112, 113, 114], dtype=torch.int32)
+    assert torch.equal(out.cpu(), expected2)
+
+
+def test_cpu_slot_scatter_and_gather_parity():
+    """CPU slot-table scatter and gather match dense reference semantics."""
+    _run_slot_scatter_and_gather_sequence("cpu")
+
+
 if not torch.cuda.is_available():
     pytest.skip("CUDA required for the remaining cases", allow_module_level=True)
 
@@ -398,3 +454,148 @@ class TestWindowedValidation:
         wide = torch.ones((2, 10), dtype=torch.int32, device=out.device)
         with pytest.raises(ValueError, match="capacity"):
             page_table.update_windowed_page_table(wide, first_cols, out, prev_spans, 2)
+
+
+def test_cuda_slot_scatter_and_gather_parity():
+    """CUDA slot-table scatter and gather match dense reference semantics."""
+    _run_slot_scatter_and_gather_sequence("cuda")
+
+
+def test_cuda_slot_scatter_and_gather_no_recompile_and_unaligned_views():
+    """Slot scatter and gather reuse one binary across shapes and offsets."""
+    slot_table = torch.zeros((16, 4096), dtype=torch.int32, device="cuda")
+    out = torch.zeros((8, 4096), dtype=torch.int32, device="cuda")
+    idx = torch.tensor([1, 2], dtype=torch.int32, device="cuda")
+    starts = torch.tensor([0, 0], dtype=torch.int32, device="cuda")
+    counts = torch.tensor([2, 3], dtype=torch.int32, device="cuda")
+    offsets = torch.tensor([0, 2], dtype=torch.int32, device="cuda")
+    vals = torch.tensor([5, 6, 7, 8, 9], dtype=torch.int32, device="cuda")
+    page_table.scatter_slot_block_table_runs(
+        slot_table, idx, starts, counts, offsets, vals
+    )
+    page_table.gather_slot_page_table(slot_table, idx, counts, out, 2, 4)
+    torch.cuda.synchronize()
+
+    upload = torch.randint(1, 1000, (4096,), dtype=torch.int32, device="cuda")
+    with assert_no_triton_compile(
+        page_table._scatter_slot_block_table_runs_kernel,
+        page_table._gather_slot_page_table_kernel,
+    ):
+        for num_runs, live_rows, out_rows, out_cols, src_cols, off in (
+            (1, 1, 2, 32, 8, 1),
+            (3, 3, 4, 513, 17, 3),
+            (5, 0, 8, 2048, 64, 5),
+            (7, 7, 8, 4096, 300, 7),
+        ):
+            r_slots = torch.arange(num_runs, dtype=torch.int32, device="cuda")
+            r_starts = torch.zeros((num_runs,), dtype=torch.int32, device="cuda")
+            r_counts = torch.full((num_runs,), 4, dtype=torch.int32, device="cuda")
+            r_offsets = torch.arange(num_runs, dtype=torch.int32, device="cuda") * 4
+            vals_view = upload[off : off + num_runs * 4]
+            page_table.scatter_slot_block_table_runs(
+                slot_table[:, :out_cols],
+                r_slots,
+                r_starts,
+                r_counts,
+                r_offsets,
+                vals_view,
+            )
+            row_slots = torch.arange(out_rows, dtype=torch.int32, device="cuda")
+            row_pages = torch.full((out_rows,), 4, dtype=torch.int32, device="cuda")
+            dst = torch.zeros((out_rows, out_cols), dtype=torch.int32, device="cuda")
+            page_table.gather_slot_page_table(
+                slot_table[:, :out_cols],
+                row_slots,
+                row_pages,
+                dst,
+                live_rows,
+                src_cols,
+            )
+        torch.cuda.synchronize()
+
+
+def test_cuda_slot_scatter_and_gather_int64_offset_above_int32():
+    """Slot offsets exceeding 2^31 int32 elements scatter and gather cleanly."""
+    # 132000 * 16384 = 2,162,688,000 > 2^31 int32 elements (~8.65 GB).
+    num_slots, cols = 132000, 16384
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < num_slots * cols * 4 + (1 << 30):
+        pytest.skip("Insufficient free GPU memory for >2^31 int32 slot table")
+    slot_table = torch.zeros((num_slots, cols), dtype=torch.int32, device="cuda")
+    far_slot = num_slots - 1
+    assert far_slot * cols >= (1 << 31)
+    run_slots = torch.tensor([far_slot], dtype=torch.int32, device="cuda")
+    run_starts = torch.tensor([cols - 4], dtype=torch.int32, device="cuda")
+    run_counts = torch.tensor([4], dtype=torch.int32, device="cuda")
+    run_offsets = torch.tensor([0], dtype=torch.int32, device="cuda")
+    vals = torch.tensor([101, 102, 103, 104], dtype=torch.int32, device="cuda")
+    page_table.scatter_slot_block_table_runs(
+        slot_table, run_slots, run_starts, run_counts, run_offsets, vals
+    )
+    out = torch.zeros((2, cols), dtype=torch.int32, device="cuda")
+    row_slots = torch.tensor([far_slot, 0], dtype=torch.int32, device="cuda")
+    row_pages = torch.tensor([cols, 0], dtype=torch.int32, device="cuda")
+    page_table.gather_slot_page_table(slot_table, row_slots, row_pages, out, 1, cols)
+    torch.cuda.synchronize()
+    assert out[0, cols - 4 :].tolist() == [101, 102, 103, 104]
+    assert not out[1].any()
+
+
+class TestSlotTableValidation:
+    """Validation guards for slot-table scatter and gather launchers."""
+
+    def test_scatter_validation_raises(self):
+        """Wrong dtype or non-contiguous slot table or vectors raise."""
+        slot_table = torch.zeros((4, 8), dtype=torch.int32, device="cuda")
+        one = torch.zeros((1,), dtype=torch.int32, device="cuda")
+        two = torch.zeros((2,), dtype=torch.int32, device="cuda")
+        strided = torch.zeros((4,), dtype=torch.int32, device="cuda")[::2]
+        with pytest.raises(ValueError, match="int32"):
+            page_table.scatter_slot_block_table_runs(
+                slot_table.long(), one, one, one, one, one
+            )
+        with pytest.raises(ValueError, match="contiguous"):
+            page_table.scatter_slot_block_table_runs(
+                slot_table[:, ::2], one, one, one, one, one
+            )
+        with pytest.raises(ValueError, match="contiguous"):
+            page_table.scatter_slot_block_table_runs(
+                slot_table, strided, two, two, two, two
+            )
+        with pytest.raises(ValueError, match="contiguous"):
+            page_table.scatter_slot_block_table_runs(
+                slot_table, two, two, two, two, strided
+            )
+        with pytest.raises(ValueError, match="disagree"):
+            page_table.scatter_slot_block_table_runs(
+                slot_table,
+                one,
+                torch.zeros((2,), dtype=torch.int32, device="cuda"),
+                one,
+                one,
+                one,
+            )
+
+    def test_gather_validation_raises(self):
+        """Wrong dtype, stride, or out-of-bounds gather raises ValueError."""
+        slot_table = torch.zeros((4, 8), dtype=torch.int32, device="cuda")
+        out = torch.zeros((2, 8), dtype=torch.int32, device="cuda")
+        slots = torch.zeros((2,), dtype=torch.int32, device="cuda")
+        pages = torch.ones((2,), dtype=torch.int32, device="cuda")
+        strided = torch.zeros((4,), dtype=torch.int32, device="cuda")[::2]
+        with pytest.raises(ValueError, match="int32"):
+            page_table.gather_slot_page_table(
+                slot_table, slots.long(), pages, out, 1, 4
+            )
+        with pytest.raises(ValueError, match="contiguous"):
+            page_table.gather_slot_page_table(
+                slot_table[:, ::2], slots, pages, out, 1, 4
+            )
+        with pytest.raises(ValueError, match="contiguous"):
+            page_table.gather_slot_page_table(slot_table, strided, pages, out, 1, 4)
+        with pytest.raises(ValueError, match="contiguous"):
+            page_table.gather_slot_page_table(slot_table, slots, strided, out, 1, 4)
+        with pytest.raises(ValueError, match="capacity"):
+            page_table.gather_slot_page_table(slot_table, slots, pages, out, 3, 4)
+        with pytest.raises(ValueError, match="capacity"):
+            page_table.gather_slot_page_table(slot_table, slots, pages, out, 1, 9)

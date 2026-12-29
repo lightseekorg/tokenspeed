@@ -37,6 +37,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <variant>
 #include <vector>
 
 #include "cache/coordinator/cache_coordinator.h"
@@ -106,9 +107,10 @@ namespace benchmark {
         });
     }
     const std::uint64_t evicted_before = coordinator.DeviceEvictions().admission.blocks;
-    const auto result = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{}, {},
-                                          std::nullopt, std::nullopt, /*session_id=*/{}, /*cache_group_id=*/{});
-    Require(result.has_value(), "eviction admission must fit");
+    const AdmissionOutcome outcome =
+        coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{}, {}, std::nullopt,
+                          std::nullopt, /*session_id=*/{}, /*cache_group_id=*/{});
+    Require(std::holds_alternative<AdmissionResult>(outcome), "eviction admission must fit");
     const std::uint64_t evicted = coordinator.DeviceEvictions().admission.blocks - evicted_before;
     const std::uint64_t expected_evicted = static_cast<std::uint64_t>(evict_pages) + (has_state ? 1U : 0U);
     Require(evicted == expected_evicted, "admission must evict exactly the trailing segment");
@@ -182,9 +184,9 @@ void Run(ChainEvictionMode mode, std::string_view mode_name, std::int32_t chain_
         if (has_state) {
             demands.push_back(GroupDemand{.table = &prefix_tables[1], .extent = StateStep{StateStep::Kind::kRotate}});
         }
-        const auto admit = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{}, {},
-                                             std::nullopt, std::nullopt, {}, {});
-        Require(admit.has_value(), "initial prefix admission must fit");
+        const AdmissionOutcome admit = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands,
+                                                         RequestProgress{}, {}, std::nullopt, std::nullopt, {}, {});
+        Require(std::holds_alternative<AdmissionResult>(admit), "initial prefix admission must fit");
         coordinator.CacheCompletedBlocks(
             prefix_tables,
             RequestProgress{
@@ -215,9 +217,9 @@ void Run(ChainEvictionMode mode, std::string_view mode_name, std::int32_t chain_
         if (has_state) {
             demands.push_back(GroupDemand{.table = &suffix_tables[1], .extent = StateStep{StateStep::Kind::kRotate}});
         }
-        const auto admit = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{}, {},
-                                             std::nullopt, std::nullopt, {}, {});
-        Require(admit.has_value(), "suffix restore admission must fit without eviction");
+        const AdmissionOutcome admit = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands,
+                                                         RequestProgress{}, {}, std::nullopt, std::nullopt, {}, {});
+        Require(std::holds_alternative<AdmissionResult>(admit), "suffix restore admission must fit without eviction");
         coordinator.CacheCompletedBlocks(suffix_tables,
                                          RequestProgress{
                                              .completed_pages =
@@ -251,9 +253,10 @@ void Run(ChainEvictionMode mode, std::string_view mode_name, std::int32_t chain_
             demands.push_back(GroupDemand{.table = &hit_tables[1], .extent = StateStep{StateStep::Kind::kKeep}});
         }
         auto probe = coordinator.Prober().ProbePrefix(std::span{hashes}.first(static_cast<std::size_t>(prefix_pages)));
-        const auto hit =
+        const AdmissionOutcome hit_outcome =
             coordinator.Admit(std::move(probe), demands, RequestProgress{}, {}, std::nullopt, std::nullopt, {}, {});
-        Require(hit.has_value() && hit->device_prefix_tokens == prefix_tokens,
+        const auto* hit = std::get_if<AdmissionResult>(&hit_outcome);
+        Require(hit != nullptr && hit->device_prefix_tokens == prefix_tokens,
                 "prefix touch must hit every leading page");
         coordinator.Free(hit_tables);
     }

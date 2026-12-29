@@ -57,10 +57,11 @@ TEST(CacheCoordinatorAdmissionBuckets, HostHitDestinationsPreserveSourceOwnershi
         }
         std::vector<BlockTable> tables(1);
         const std::array demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{4}}};
-        auto admitted = coordinator.Admit(coordinator.Prober().ProbePrefix(hashes), demands, RequestProgress{},
-                                          /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                                          /*session_id=*/{}, /*cache_group_id=*/{});
-        ASSERT_TRUE(admitted);
+        auto outcome = coordinator.Admit(coordinator.Prober().ProbePrefix(hashes), demands, RequestProgress{},
+                                         /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
+                                         /*session_id=*/{}, /*cache_group_id=*/{});
+        const auto* admitted = std::get_if<AdmissionResult>(&outcome);
+        ASSERT_NE(admitted, nullptr);
         EXPECT_EQ(admitted->host_prefix_tokens, 16);
         ASSERT_EQ(admitted->load_pairs.size(), hashes.size());
         for (std::size_t i = 0; i < admitted->load_pairs.size(); ++i) {
@@ -96,10 +97,11 @@ TEST(CacheCoordinatorPreparedKeysTest, ProbeOwnsKeysAfterRequestIsReleased) {
     }
     std::vector<BlockTable> tables(1);
     const std::array demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{1}}};
-    const auto admitted = coordinator.Admit(std::move(probe), demands, RequestProgress{}, /*copy_in_blocks=*/{},
-                                            /*copy_in_point=*/std::nullopt, std::nullopt, /*session_id=*/{},
-                                            /*cache_group_id=*/{});
-    ASSERT_TRUE(admitted);
+    const AdmissionOutcome outcome = coordinator.Admit(std::move(probe), demands, RequestProgress{},
+                                                       /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt,
+                                                       std::nullopt, /*session_id=*/{}, /*cache_group_id=*/{});
+    const auto* admitted = std::get_if<AdmissionResult>(&outcome);
+    ASSERT_NE(admitted, nullptr);
     EXPECT_EQ(admitted->device_prefix_tokens, 6);
     EXPECT_EQ(tables[0].NumBlocks(), 4);
 }
@@ -154,10 +156,11 @@ TEST(CacheCoordinatorPreparedKeysTest, ReplayableGroupsExpandNoKeysAndHoldNoHits
     std::vector<BlockTable> tables(2);
     const std::array demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{4}},
                              GroupDemand{.table = &tables[1], .extent = DenseGrowth{4}}};
-    auto admitted = coordinator.Admit(std::move(probe), demands, RequestProgress{}, /*copy_in_blocks=*/{},
-                                      /*copy_in_point=*/std::nullopt, std::nullopt, /*session_id=*/{},
-                                      /*cache_group_id=*/{});
-    ASSERT_TRUE(admitted);
+    auto outcome = coordinator.Admit(std::move(probe), demands, RequestProgress{}, /*copy_in_blocks=*/{},
+                                     /*copy_in_point=*/std::nullopt, std::nullopt, /*session_id=*/{},
+                                     /*cache_group_id=*/{});
+    const auto* admitted = std::get_if<AdmissionResult>(&outcome);
+    ASSERT_NE(admitted, nullptr);
     EXPECT_EQ(admitted->device_prefix_tokens, 8);
     EXPECT_EQ(admitted->host_prefix_tokens, 16);
     ASSERT_EQ(admitted->load_pairs.size(), 4u);
@@ -784,12 +787,12 @@ TEST(CacheCoordinatorAdmissionTest, ReportsOnlyFreshlyAllocatedKernelPageIds) {
         GroupDemand{.table = &tables[0], .extent = DenseGrowth{5}},
         GroupDemand{.table = &tables[1], .extent = StateStep{StateStep::Kind::kRotate}},
     };
-    const std::optional<AdmissionResult> first =
+    const AdmissionOutcome first_outcome =
         coordinator.Admit(coordinator.Prober().ProbePrefix({}), first_demands, RequestProgress{},
                           /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
                           /*session_id=*/{}, /*cache_group_id=*/{});
-
-    ASSERT_TRUE(first);
+    const auto* first = std::get_if<AdmissionResult>(&first_outcome);
+    ASSERT_NE(first, nullptr);
     ASSERT_EQ(first->new_page_ids.size(), 2u);
     EXPECT_EQ(first->new_page_ids[0], coordinator.Allocator(0).BlockTablePageIds(tables[0]));
     ASSERT_EQ(tables[1].NumBlocks(), 2);
@@ -804,12 +807,12 @@ TEST(CacheCoordinatorAdmissionTest, ReportsOnlyFreshlyAllocatedKernelPageIds) {
         GroupDemand{.table = &tables[0], .extent = DenseGrowth{1}},
         GroupDemand{.table = &tables[1], .extent = StateStep{StateStep::Kind::kRelease}},
     };
-    const std::optional<AdmissionResult> tail =
+    const AdmissionOutcome tail_outcome =
         coordinator.Admit(coordinator.Prober().ProbePrefix({}), tail_demands, RequestProgress{},
                           /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, first->access_epoch,
                           /*session_id=*/{}, /*cache_group_id=*/{});
-
-    ASSERT_TRUE(tail);
+    const auto* tail = std::get_if<AdmissionResult>(&tail_outcome);
+    ASSERT_NE(tail, nullptr);
     ASSERT_EQ(tail->new_page_ids.size(), 2u);
     EXPECT_TRUE(tail->new_page_ids[0].empty());
     EXPECT_TRUE(tail->new_page_ids[1].empty());
@@ -838,9 +841,10 @@ TEST(CacheCoordinatorAdmissionTest, AcquireMatchedFullPrefixUsesOneAccessEpoch) 
     std::vector<BlockTable> hit_tables(coordinator.NumGroups());
     const std::array<std::int32_t, 1> no_new_tokens{0};
     std::vector<GroupDemand> hit_demands = FreshDemands(hit_tables, no_new_tokens);
-    ASSERT_TRUE(coordinator.Admit(coordinator.Prober().ProbePrefix(hashes), hit_demands, RequestProgress{},
-                                  /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                                  /*session_id=*/{}, /*cache_group_id=*/{}));
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(
+        coordinator.Admit(coordinator.Prober().ProbePrefix(hashes), hit_demands, RequestProgress{},
+                          /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
+                          /*session_id=*/{}, /*cache_group_id=*/{})));
 
     std::vector<std::uint64_t> access_epochs;
     for (CacheBlockLocation location : locations) {
@@ -879,11 +883,12 @@ TEST(CacheCoordinatorAdmissionTest, LaterChunksReuseRequestAccessEpoch) {
             },
         .num_computed_tokens = 8,
     };
-    const std::optional<AdmissionResult> second =
+    const AdmissionOutcome second_outcome =
         coordinator.Admit(coordinator.Prober().ProbePrefix({}), second_demands, second_progress,
                           /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, first->access_epoch,
                           /*session_id=*/{}, /*cache_group_id=*/{});
-    ASSERT_TRUE(second);
+    const auto* second = std::get_if<AdmissionResult>(&second_outcome);
+    ASSERT_NE(second, nullptr);
     EXPECT_EQ(second->access_epoch, first->access_epoch);
 
     std::vector<GroupDemand> final_publication{GroupDemand{.table = &tables[0]}};
@@ -896,11 +901,11 @@ TEST(CacheCoordinatorAdmissionTest, LaterChunksReuseRequestAccessEpoch) {
             },
         .num_computed_tokens = 16,
     };
-    const std::optional<AdmissionResult> final =
+    const AdmissionOutcome final_outcome =
         coordinator.Admit(coordinator.Prober().ProbePrefix({}), final_publication, final_progress,
                           /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, first->access_epoch,
                           /*session_id=*/{}, /*cache_group_id=*/{});
-    ASSERT_TRUE(final);
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(final_outcome));
 
     for (const CacheBlockRef& block_ref : tables[0].Blocks()) {
         const std::optional<PrefixCacheIndex::CachedBlockMetadata> metadata =
@@ -938,9 +943,10 @@ TEST(CacheCoordinatorAdmissionTest, ProbeAndRejectedAdmissionDoNotAdvanceAccessE
     std::vector<GroupDemand> rejected_demands{
         GroupDemand{.table = &rejected_tables[0], .extent = DenseGrowth{4}},
     };
-    EXPECT_FALSE(coordinator.Admit(std::move(probe), rejected_demands, RequestProgress{},
-                                   /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                                   /*session_id=*/{}, /*cache_group_id=*/{}));
+    EXPECT_TRUE(std::holds_alternative<AdmissionShortfall>(
+        coordinator.Admit(std::move(probe), rejected_demands, RequestProgress{},
+                          /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
+                          /*session_id=*/{}, /*cache_group_id=*/{})));
     metadata = coordinator.GroupPrefixIndex(0).MetadataFor(pool, location);
     ASSERT_TRUE(metadata);
     EXPECT_EQ(metadata->eviction.last_access_epoch, owner->access_epoch);
@@ -950,11 +956,12 @@ TEST(CacheCoordinatorAdmissionTest, ProbeAndRejectedAdmissionDoNotAdvanceAccessE
     std::vector<GroupDemand> hit_demands{
         GroupDemand{.table = &hit_tables[0]},
     };
-    const std::optional<AdmissionResult> hit =
+    const AdmissionOutcome hit_outcome =
         coordinator.Admit(coordinator.Prober().ProbePrefix(hashes), hit_demands, RequestProgress{},
                           /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
                           /*session_id=*/{}, /*cache_group_id=*/{});
-    ASSERT_TRUE(hit);
+    const auto* hit = std::get_if<AdmissionResult>(&hit_outcome);
+    ASSERT_NE(hit, nullptr);
     EXPECT_EQ(hit->access_epoch, owner->access_epoch + 1);
 }
 
@@ -1042,9 +1049,10 @@ TEST(CacheCoordinatorAdmissionTest, RejectedCachedHitDoesNotRefreshAccessEpoch) 
     std::vector<GroupDemand> demands = FreshDemands(tables, tokens);
     for (int retry = 0; retry < 2; ++retry) {
         PrefixProbe prefix = coordinator.Prober().ProbePrefix(std::span<const std::string>{hashes}.first(1));
-        EXPECT_FALSE(coordinator.Admit(std::move(prefix), demands, RequestProgress{},
-                                       /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                                       /*session_id=*/{}, /*cache_group_id=*/{}));
+        EXPECT_TRUE(std::holds_alternative<AdmissionShortfall>(
+            coordinator.Admit(std::move(prefix), demands, RequestProgress{},
+                              /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
+                              /*session_id=*/{}, /*cache_group_id=*/{})));
         EXPECT_TRUE(tables[0].Blocks().empty());
         EXPECT_TRUE(coordinator.GroupPrefixIndex(0).Contains(pool, cached_location));
         const std::optional<PrefixCacheIndex::CachedBlockMetadata> metadata =
@@ -1119,9 +1127,10 @@ TEST(CacheCoordinatorAdmissionTest, FreeCachedHitCostsNoAdditionalPlacement) {
     std::vector<BlockTable> tables(coordinator.NumGroups());
     const std::array<std::int32_t, 1> tokens{4};
     std::vector<GroupDemand> demands = FreshDemands(tables, tokens);
-    ASSERT_TRUE(coordinator.Admit(coordinator.Prober().ProbePrefix(hashes), demands, RequestProgress{},
-                                  /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                                  /*session_id=*/{}, /*cache_group_id=*/{}));
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(
+        coordinator.Admit(coordinator.Prober().ProbePrefix(hashes), demands, RequestProgress{},
+                          /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
+                          /*session_id=*/{}, /*cache_group_id=*/{})));
 
     ASSERT_EQ(tables[0].NumBlocks(), 2);
     EXPECT_EQ(tables[0].Blocks()[0]->Location().lcm_block_id, hit_parent);
@@ -1142,11 +1151,12 @@ TEST(CacheCoordinatorAdmissionTest, ReservedCapacityLivesInBlockTableUntilConsum
     std::vector<GroupDemand> demands = FreshDemands(tables, tokens);
     demands[0].reserve_tokens = 8;
 
-    const std::optional<AdmissionResult> result =
+    const AdmissionOutcome outcome =
         coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{}, /*copy_in_blocks=*/{},
                           /*copy_in_point=*/std::nullopt, std::nullopt,
                           /*session_id=*/{}, /*cache_group_id=*/{});
-    ASSERT_TRUE(result);
+    const auto* result = std::get_if<AdmissionResult>(&outcome);
+    ASSERT_NE(result, nullptr);
 
     EXPECT_TRUE(result->load_pairs.empty());
     EXPECT_EQ(tables[0].NumBlocks(), 3);
@@ -1175,9 +1185,10 @@ TEST(CacheCoordinatorAdmissionTest, HeterogeneousGroupsSharePartialAndEmptyParen
     std::vector<BlockTable> tables(coordinator.NumGroups());
     const std::array<std::int32_t, 2> tokens{4, 4};
     std::vector<GroupDemand> demands = FreshDemands(tables, tokens);
-    ASSERT_TRUE(coordinator.Admit(coordinator.Prober().ProbePrefix(hashes), demands, RequestProgress{},
-                                  /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                                  /*session_id=*/{}, /*cache_group_id=*/{}));
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(
+        coordinator.Admit(coordinator.Prober().ProbePrefix(hashes), demands, RequestProgress{},
+                          /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
+                          /*session_id=*/{}, /*cache_group_id=*/{})));
 
     ASSERT_EQ(tables[0].NumBlocks(), 1);
     EXPECT_EQ(tables[0].Blocks()[0]->Location(), (CacheBlockLocation{.lcm_block_id = hit_parent, .slot_index = 1}));
@@ -1202,9 +1213,10 @@ TEST(CacheCoordinatorAdmissionTest, PacksDemandBeforeConsumingAnotherGroupsOnlyP
     std::vector<BlockTable> tables(coordinator.NumGroups());
     const std::array<std::int32_t, 2> tokens{8, 4};
     std::vector<GroupDemand> demands = FreshDemands(tables, tokens);
-    ASSERT_TRUE(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
-                                  /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                                  /*session_id=*/{}, /*cache_group_id=*/{}));
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(
+        coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
+                          /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
+                          /*session_id=*/{}, /*cache_group_id=*/{})));
 
     ASSERT_EQ(tables[0].NumBlocks(), 2);
     const std::int32_t packed_parent = tables[0].Blocks()[0]->Location().lcm_block_id;
@@ -1235,9 +1247,10 @@ TEST(CacheCoordinatorAdmissionTest, RetriesWithCompactPackingWhenGreedyFreeSlots
     std::vector<BlockTable> tables(coordinator.NumGroups());
     const std::array<std::int32_t, 2> tokens{8, 8};
     std::vector<GroupDemand> demands = FreshDemands(tables, tokens);
-    ASSERT_TRUE(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
-                                  /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                                  /*session_id=*/{}, /*cache_group_id=*/{}));
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(
+        coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
+                          /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
+                          /*session_id=*/{}, /*cache_group_id=*/{})));
 
     ASSERT_EQ(tables[0].NumBlocks(), 2);
     EXPECT_EQ(tables[0].Blocks()[0]->Location().lcm_block_id, tables[0].Blocks()[1]->Location().lcm_block_id);
@@ -1265,9 +1278,10 @@ TEST(CacheCoordinatorAdmissionTest, KeepsCachedChildrenWhenUnpackedPlacementFits
     std::vector<BlockTable> tables(coordinator.NumGroups());
     const std::array<std::int32_t, 2> tokens{8, 0};
     std::vector<GroupDemand> demands = FreshDemands(tables, tokens);
-    ASSERT_TRUE(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
-                                  /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                                  /*session_id=*/{}, /*cache_group_id=*/{}));
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(
+        coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
+                          /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
+                          /*session_id=*/{}, /*cache_group_id=*/{})));
 
     EXPECT_EQ(coordinator.GroupPrefixIndex(0).NumEntries(pool), 2);
 }
@@ -1310,9 +1324,10 @@ TEST(CacheCoordinatorAdmissionTest, DoesNotShareFreeSlotsFromBoundForeignParent)
     std::vector<BlockTable> tables(coordinator.NumGroups());
     const std::array<std::int32_t, 2> tokens{0, 4};
     std::vector<GroupDemand> demands = FreshDemands(tables, tokens);
-    EXPECT_FALSE(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
-                                   /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                                   /*session_id=*/{}, /*cache_group_id=*/{}));
+    EXPECT_TRUE(std::holds_alternative<AdmissionShortfall>(
+        coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
+                          /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
+                          /*session_id=*/{}, /*cache_group_id=*/{})));
 
     EXPECT_EQ(pool.BoundGroup(1), std::optional<std::uint32_t>{0});
     EXPECT_TRUE(tables[0].Blocks().empty());
@@ -1365,16 +1380,18 @@ TEST(CacheCoordinatorAdmissionTest, ScatteredAvailableSlotsWaitForAWholeParentTo
     std::vector<BlockTable> tables(2);
     const auto demands = FreshDemands(tables, std::array<std::int32_t, 2>{0, 4});
     for (int attempt = 0; attempt < 2; ++attempt) {
-        EXPECT_FALSE(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
-                                       /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                                       /*session_id=*/{}, /*cache_group_id=*/{}));
+        EXPECT_TRUE(std::holds_alternative<AdmissionShortfall>(
+            coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
+                              /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
+                              /*session_id=*/{}, /*cache_group_id=*/{})));
         EXPECT_EQ(coordinator.GroupPrefixIndex(0).NumEntries(pool), 8);
         EXPECT_TRUE(tables[1].Blocks().empty());
     }
     first.reset();
-    ASSERT_TRUE(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
-                                  /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                                  /*session_id=*/{}, /*cache_group_id=*/{}));
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(
+        coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
+                          /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
+                          /*session_id=*/{}, /*cache_group_id=*/{})));
     EXPECT_EQ(coordinator.GroupPrefixIndex(0).NumEntries(pool), 4);
     EXPECT_EQ(tables[1].NumBlocks(), 1);
     EXPECT_TRUE(coordinator.GroupPrefixIndex(0).Contains(pool, Key(hashes[4], 0)));
@@ -1402,10 +1419,10 @@ TEST(CacheCoordinatorAdmissionTest, FullEvictionUsesAccessEpochInsteadOfPermanen
     std::vector<BlockTable> hit_tables(coordinator.NumGroups());
     const std::array<std::int32_t, 1> no_new_tokens{0};
     std::vector<GroupDemand> hit_demands = FreshDemands(hit_tables, no_new_tokens);
-    ASSERT_TRUE(coordinator.Admit(coordinator.Prober().ProbePrefix(std::span{hashes}.first(1)), hit_demands,
-                                  RequestProgress{},
-                                  /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                                  /*session_id=*/{}, /*cache_group_id=*/{}));
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(
+        coordinator.Admit(coordinator.Prober().ProbePrefix(std::span{hashes}.first(1)), hit_demands, RequestProgress{},
+                          /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
+                          /*session_id=*/{}, /*cache_group_id=*/{})));
     coordinator.Free(hit_tables);
 
     std::vector<BlockTable> second_tables(coordinator.NumGroups());
@@ -1479,9 +1496,10 @@ TEST(CacheCoordinatorAdmissionTest, MixedGroupTieEvictsNonClosedBeforeFullHistor
         {.table = &tables[1], .extent = StateStep{StateStep::Kind::kKeep}},
         {.table = &tables[2]},
     };
-    ASSERT_TRUE(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
-                                  /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                                  /*session_id=*/{}, /*cache_group_id=*/{}));
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(
+        coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
+                          /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
+                          /*session_id=*/{}, /*cache_group_id=*/{})));
 
     EXPECT_TRUE(coordinator.GroupPrefixIndex(0).Contains(pool, Key(hashes[0], 0)));
     EXPECT_FALSE(coordinator.GroupPrefixIndex(1).Contains(pool, Key(hashes[1], 1)));
@@ -1509,9 +1527,10 @@ TEST(CacheCoordinatorAdmissionTest, MergesGroupEpochsWithPinnedEntriesInEitherGr
         std::vector<GroupDemand> demands(2);
         demands[state_group] = GroupDemand{.table = &tables[state_group], .extent = StateStep{StateStep::Kind::kKeep}};
         demands[full_group] = GroupDemand{.table = &tables[full_group], .extent = DenseGrowth{4}};
-        ASSERT_TRUE(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
-                                      /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                                      /*session_id=*/{}, /*cache_group_id=*/{}));
+        ASSERT_TRUE(std::holds_alternative<AdmissionResult>(
+            coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
+                              /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
+                              /*session_id=*/{}, /*cache_group_id=*/{})));
         EXPECT_TRUE(coordinator.GroupPrefixIndex(full_group).Contains(pool, Key(hashes[0], full_group)));
         EXPECT_FALSE(coordinator.GroupPrefixIndex(state_group).Contains(pool, Key(hashes[1], state_group)));
         EXPECT_TRUE(coordinator.GroupPrefixIndex(full_group).Contains(pool, Key(hashes[2], full_group)));
@@ -1551,9 +1570,10 @@ TEST(CacheCoordinatorAdmissionTest, RetriesWithFreshCursorsAfterPinnedAdmissionF
         ASSERT_TRUE(pins.back());
     }
     for (int attempt = 0; attempt < 3; ++attempt) {
-        EXPECT_FALSE(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
-                                       /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                                       /*session_id=*/{}, /*cache_group_id=*/{}));
+        EXPECT_TRUE(std::holds_alternative<AdmissionShortfall>(
+            coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
+                              /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
+                              /*session_id=*/{}, /*cache_group_id=*/{})));
         for (const BlockTable& table : tables) {
             EXPECT_EQ(table.NumBlocks(), 0);
         }
@@ -1562,9 +1582,10 @@ TEST(CacheCoordinatorAdmissionTest, RetriesWithFreshCursorsAfterPinnedAdmissionF
     // The oldest epoch stays pinned; the unpinned tie still favors state.
     pins[0].reset();
     pins[1].reset();
-    ASSERT_TRUE(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
-                                  /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                                  /*session_id=*/{}, /*cache_group_id=*/{}));
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(
+        coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
+                          /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
+                          /*session_id=*/{}, /*cache_group_id=*/{})));
 
     EXPECT_TRUE(coordinator.GroupPrefixIndex(0).Contains(pool, Key(hashes[0], 0, 0)));
     EXPECT_FALSE(coordinator.GroupPrefixIndex(1).Contains(pool, Key(hashes[1], 1, 0)));
@@ -1690,8 +1711,9 @@ TEST(CacheCoordinatorAdmissionTest, AReleasedCheckpointCanLeaveWithItsCanonicalP
                 older_demands.push_back(
                     {.table = &older[group], .extent = StateStep{.kind = StateStep::Kind::kRotate}});
             }
-            auto admission = admit(older_demands, RequestProgress{});
-            ASSERT_TRUE(admission);
+            auto admission_outcome = admit(older_demands, RequestProgress{});
+            const auto* admission = std::get_if<AdmissionResult>(&admission_outcome);
+            ASSERT_NE(admission, nullptr);
             older_epoch = admission->access_epoch;
         }
 
@@ -1702,7 +1724,7 @@ TEST(CacheCoordinatorAdmissionTest, AReleasedCheckpointCanLeaveWithItsCanonicalP
             publish_demands.push_back(
                 {.table = &publisher[group], .extent = StateStep{.kind = StateStep::Kind::kKeep}});
         }
-        ASSERT_TRUE(admit(publish_demands, RequestProgress{}));
+        ASSERT_TRUE(std::holds_alternative<AdmissionResult>(admit(publish_demands, RequestProgress{})));
         coordinator.CacheCompletedBlocks(
             publisher,
             RequestProgress{.completed_pages = CompletedPages{.prefix_hashes = prefix}, .num_computed_tokens = 8},
@@ -1715,14 +1737,14 @@ TEST(CacheCoordinatorAdmissionTest, AReleasedCheckpointCanLeaveWithItsCanonicalP
         for (std::size_t group = 1; group < num_groups; ++group) {
             demands.push_back({.table = &tables[group], .extent = StateStep{.kind = StateStep::Kind::kRotate}});
         }
-        ASSERT_TRUE(admit(demands, RequestProgress{}));
+        ASSERT_TRUE(std::holds_alternative<AdmissionResult>(admit(demands, RequestProgress{})));
         demands[0].extent = DenseGrowth{4};
         const RequestProgress junction{.completed_pages = CompletedPages{.prefix_hashes = prefix,
                                                                          .preserve_source_blocks = true,
                                                                          .publish_state = true,
                                                                          .boundary_kind = CacheBoundaryKind::kEndpoint},
                                        .num_computed_tokens = 8};
-        ASSERT_TRUE(admit(demands, junction));
+        ASSERT_TRUE(std::holds_alternative<AdmissionResult>(admit(demands, junction)));
         ASSERT_EQ(pool.NumEmptyLcmBlocks(), 0);
         if (older_epoch) {
             coordinator.CacheCompletedBlocks(
@@ -1744,7 +1766,7 @@ TEST(CacheCoordinatorAdmissionTest, AReleasedCheckpointCanLeaveWithItsCanonicalP
         // its canonical prefix. A failed plan must leave the tables intact.
         CacheBlockRef outside_reader = tables[1].Blocks()[0];
         for (int attempt = 0; attempt < 2; ++attempt) {
-            EXPECT_FALSE(admit(demands, next_chunk));
+            EXPECT_TRUE(std::holds_alternative<AdmissionShortfall>(admit(demands, next_chunk)));
             EXPECT_EQ(BlockTableLcmBlockIds(tables[0]), sources);
             EXPECT_EQ(tables[1].Blocks()[0], outside_reader);
             EXPECT_EQ(pool.NumEmptyLcmBlocks(), 0);
@@ -1755,7 +1777,7 @@ TEST(CacheCoordinatorAdmissionTest, AReleasedCheckpointCanLeaveWithItsCanonicalP
         // also needs the canonical prefix to leave. Its subtree must absorb
         // the input selected for reclaim, including when this segment was
         // already rejected before that selection.
-        ASSERT_TRUE(admit(demands, next_chunk));
+        ASSERT_TRUE(std::holds_alternative<AdmissionResult>(admit(demands, next_chunk)));
         const auto after = BlockTableLcmBlockIds(tables[0]);
         ASSERT_EQ(after.size(), sources.size() + 1);
         EXPECT_TRUE(std::equal(sources.begin(), sources.end(), after.begin()));
@@ -1832,20 +1854,22 @@ TEST(CacheCoordinatorAdmissionTest, LoneAdmitAfterAFailedAdmitAdmitsAsIfCalledAl
         const std::array demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{16}},
                                  GroupDemand{.table = &tables[1], .extent = StateStep{.kind = StateStep::Kind::kKeep}}};
         if (admit_first) {
-            EXPECT_FALSE(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
-                                           /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt,
-                                           /*request_access_epoch=*/std::nullopt, /*session_id=*/{},
-                                           /*cache_group_id=*/{}));
+            EXPECT_TRUE(std::holds_alternative<AdmissionShortfall>(
+                coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
+                                  /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt,
+                                  /*request_access_epoch=*/std::nullopt, /*session_id=*/{},
+                                  /*cache_group_id=*/{})));
             EXPECT_TRUE(coordinator.GroupPrefixIndex(1).Contains(pool, checkpoint));
             EXPECT_EQ(pool.NumEmptyLcmBlocks(), 3);
         }
-        const std::optional<AdmissionResult> admitted =
+        const AdmissionOutcome admitted_outcome =
             lone.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{}, /*copy_in_blocks=*/{},
                        /*copy_in_point=*/std::nullopt, /*request_access_epoch=*/std::nullopt, /*session_id=*/{},
                        /*cache_group_id=*/{});
         Outcome outcome;
-        EXPECT_TRUE(admitted);
-        if (admitted) {
+        const auto* admitted = std::get_if<AdmissionResult>(&admitted_outcome);
+        EXPECT_NE(admitted, nullptr);
+        if (admitted != nullptr) {
             outcome.new_page_ids = admitted->new_page_ids;
             outcome.access_epoch = admitted->access_epoch;
         }
@@ -1880,14 +1904,16 @@ TEST(CacheCoordinatorAdmissionTest, LiveHistoryCannotFundRotationButAReleasedInp
             {.table = &tables[0], .extent = DenseGrowth{64}},
             {.table = &tables[1], .extent = StateStep{.kind = StateStep::Kind::kRotate}},
         };
-        ASSERT_TRUE(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
-                                      /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                                      /*session_id=*/{}, /*cache_group_id=*/{}));
+        ASSERT_TRUE(std::holds_alternative<AdmissionResult>(
+            coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
+                              /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
+                              /*session_id=*/{}, /*cache_group_id=*/{})));
         // Rotate once so slot 0 holds a real block while slot 1 is live (18 blocks total).
         demands[0].extent = DenseGrowth{0};
-        ASSERT_TRUE(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
-                                      /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                                      /*session_id=*/{}, /*cache_group_id=*/{}));
+        ASSERT_TRUE(std::holds_alternative<AdmissionResult>(
+            coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
+                              /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
+                              /*session_id=*/{}, /*cache_group_id=*/{})));
         ASSERT_EQ(pool.NumEmptyLcmBlocks(), capacity - 18);
         const auto history = BlockTableLcmBlockIds(tables[0]);
         CacheBlockRef retained_input = tables[1].Blocks()[0];
@@ -1897,26 +1923,29 @@ TEST(CacheCoordinatorAdmissionTest, LiveHistoryCannotFundRotationButAReleasedInp
         if (capacity == 19) {
             // A spare parent funds the rotation even while an outside reader
             // retains the input. The live history is never released.
-            ASSERT_TRUE(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, progress,
-                                          /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                                          /*session_id=*/{}, /*cache_group_id=*/{}));
+            ASSERT_TRUE(std::holds_alternative<AdmissionResult>(
+                coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, progress,
+                                  /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
+                                  /*session_id=*/{}, /*cache_group_id=*/{})));
             EXPECT_EQ(BlockTableLcmBlockIds(tables[0]), history);
             EXPECT_EQ(pool.NumEmptyLcmBlocks(), 0);
             continue;
         }
         const CacheBlockLocation output = tables[1].Blocks()[1]->Location();
         for (int attempt = 0; attempt < 2; ++attempt) {
-            EXPECT_FALSE(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, progress,
-                                           /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                                           /*session_id=*/{}, /*cache_group_id=*/{}));
+            EXPECT_TRUE(std::holds_alternative<AdmissionShortfall>(
+                coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, progress,
+                                  /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
+                                  /*session_id=*/{}, /*cache_group_id=*/{})));
             EXPECT_EQ(BlockTableLcmBlockIds(tables[0]), history);
             EXPECT_EQ(tables[1].Blocks()[0], retained_input);
             EXPECT_EQ(tables[1].Blocks()[1]->Location(), output);
         }
         retained_input.reset();
-        ASSERT_TRUE(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, progress,
-                                      /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                                      /*session_id=*/{}, /*cache_group_id=*/{}));
+        ASSERT_TRUE(std::holds_alternative<AdmissionResult>(
+            coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, progress,
+                              /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
+                              /*session_id=*/{}, /*cache_group_id=*/{})));
         EXPECT_EQ(BlockTableLcmBlockIds(tables[0]), history);
         EXPECT_EQ(tables[1].NumBlocks(), 2);
         EXPECT_TRUE(tables[1].Blocks()[0]);
@@ -1937,10 +1966,10 @@ TEST(CacheCoordinatorAdmissionTest, OnlyNewlyExpiredWindowSlotsCanFundGrowth) {
     const auto original = BlockTableLcmBlockIds(tables[0]);
     std::vector<GroupDemand> demands = {{.table = &tables[0], .extent = DenseGrowth{4}}};
     const auto advance = [&](std::int32_t computed) {
-        return coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands,
-                                 RequestProgress{.num_computed_tokens = computed},
-                                 /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt, /*session_id=*/{},
-                                 /*cache_group_id=*/{});
+        return std::holds_alternative<AdmissionResult>(coordinator.Admit(
+            coordinator.Prober().ProbePrefix({}), demands, RequestProgress{.num_computed_tokens = computed},
+            /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt, /*session_id=*/{},
+            /*cache_group_id=*/{}));
     };
     EXPECT_FALSE(advance(7));
     EXPECT_EQ(BlockTableLcmBlockIds(tables[0]), original);
@@ -1978,18 +2007,20 @@ TEST(CacheCoordinatorAdmissionTest, ExpiredWindowPinsAndHolesDoNotFundGrowthUnti
     const auto before = BlockTableLcmBlockIds(tables[0]);
     const std::vector<GroupDemand> demands = {{.table = &tables[0], .extent = DenseGrowth{8}}};
     const RequestProgress progress{.num_computed_tokens = 16};
-    EXPECT_FALSE(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, progress, /*copy_in_blocks=*/{},
-                                   /*copy_in_point=*/std::nullopt, std::nullopt, /*session_id=*/{},
-                                   /*cache_group_id=*/{}));
+    EXPECT_TRUE(std::holds_alternative<AdmissionShortfall>(
+        coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, progress, /*copy_in_blocks=*/{},
+                          /*copy_in_point=*/std::nullopt, std::nullopt, /*session_id=*/{},
+                          /*cache_group_id=*/{})));
     EXPECT_EQ(BlockTableLcmBlockIds(tables[0]), before);
     EXPECT_EQ(tables[0].ReclaimedPrefixBlocks(), 0);
 
     // The cached block and the uncached expired block now fund two new
     // slots. Neither the hole nor the still-live window supplies capacity.
     retained.reset();
-    ASSERT_TRUE(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, progress, /*copy_in_blocks=*/{},
-                                  /*copy_in_point=*/std::nullopt, std::nullopt, /*session_id=*/{},
-                                  /*cache_group_id=*/{}));
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(
+        coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, progress, /*copy_in_blocks=*/{},
+                          /*copy_in_point=*/std::nullopt, std::nullopt, /*session_id=*/{},
+                          /*cache_group_id=*/{})));
     EXPECT_EQ(tables[0].ReclaimedPrefixBlocks(), 3);
     ASSERT_EQ(tables[0].NumBlocks(), 6);
     for (std::int32_t slot = 0; slot < 6; ++slot) {
@@ -2024,10 +2055,10 @@ TEST(CacheCoordinatorAdmissionTest, SkipsProtectedOldestEpochAndEvictsLaterEpoch
     std::vector<GroupDemand> demands = {
         {.table = &tables[0], .extent = DenseGrowth{8}},
     };
-    ASSERT_TRUE(coordinator.Admit(coordinator.Prober().ProbePrefix(std::span{hashes}.first(1)), demands,
-                                  RequestProgress{},
-                                  /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                                  /*session_id=*/{}, /*cache_group_id=*/{}));
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(
+        coordinator.Admit(coordinator.Prober().ProbePrefix(std::span{hashes}.first(1)), demands, RequestProgress{},
+                          /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
+                          /*session_id=*/{}, /*cache_group_id=*/{})));
 
     EXPECT_TRUE(coordinator.GroupPrefixIndex(0).Contains(pool, Key(hashes[0], /*group_id=*/0, /*page_offset=*/0)));
     EXPECT_FALSE(coordinator.GroupPrefixIndex(0).Contains(pool, Key(hashes[1], /*group_id=*/0, /*page_offset=*/0)));
@@ -2055,17 +2086,18 @@ TEST(CacheCoordinatorAdmissionTest, ProspectiveUncachedReclaimDoesNotEvictCached
     ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/4));
     std::vector<GroupDemand> demands = {{.table = &tables[0], .extent = StateStep{StateStep::Kind::kRotate}}};
     const RequestProgress progress{.num_computed_tokens = 4};
-    ASSERT_TRUE(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, progress, /*copy_in_blocks=*/{},
-                                  /*copy_in_point=*/std::nullopt, std::nullopt,
-                                  /*session_id=*/{}, /*cache_group_id=*/{}));
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands,
+                                                                          progress, /*copy_in_blocks=*/{},
+                                                                          /*copy_in_point=*/std::nullopt, std::nullopt,
+                                                                          /*session_id=*/{}, /*cache_group_id=*/{})));
     ASSERT_EQ(pool.NumEmptyLcmBlocks(), 0);
 
     // The third step's rotation releases the request's own unpublished input
     // block, which funds its fresh live slot: the cached checkpoint stays.
-    ASSERT_TRUE(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands,
-                                  RequestProgress{.num_computed_tokens = 8},
-                                  /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                                  /*session_id=*/{}, /*cache_group_id=*/{}));
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(
+        coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{.num_computed_tokens = 8},
+                          /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
+                          /*session_id=*/{}, /*cache_group_id=*/{})));
     EXPECT_TRUE(coordinator.GroupPrefixIndex(0).Contains(pool, Key(cached_hash, 0)));
     EXPECT_EQ(pool.NumEmptyLcmBlocks(), 0);
 }
@@ -2089,9 +2121,10 @@ TEST(CacheCoordinatorAdmissionTest, RebindsOnlyAfterEvictingWholeForeignParent) 
     std::vector<BlockTable> tables(coordinator.NumGroups());
     const std::array<std::int32_t, 2> tokens{0, 4};
     std::vector<GroupDemand> demands = FreshDemands(tables, tokens);
-    ASSERT_TRUE(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
-                                  /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                                  /*session_id=*/{}, /*cache_group_id=*/{}));
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(
+        coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
+                          /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
+                          /*session_id=*/{}, /*cache_group_id=*/{})));
 
     EXPECT_EQ(pool.BoundGroup(1), std::optional<std::uint32_t>{1});
     EXPECT_EQ(tables[1].NumBlocks(), 1);
@@ -2156,9 +2189,10 @@ TEST(CacheCoordinatorAdmissionTest, RestoresOlderSiblingWhenMiddleCandidateFrees
     std::vector<BlockTable> tables(coordinator.NumGroups());
     const std::array<std::int32_t, 2> tokens{0, 4};
     std::vector<GroupDemand> demands = FreshDemands(tables, tokens);
-    ASSERT_TRUE(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
-                                  /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                                  /*session_id=*/{}, /*cache_group_id=*/{}));
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(
+        coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
+                          /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
+                          /*session_id=*/{}, /*cache_group_id=*/{})));
 
     EXPECT_TRUE(coordinator.GroupPrefixIndex(0).Contains(pool, Key(hashes[0], 0)));
     EXPECT_TRUE(coordinator.GroupPrefixIndex(0).Contains(pool, Key(hashes[1], 0)));
@@ -2188,9 +2222,10 @@ TEST(CacheCoordinatorAdmissionTest, ProspectiveHitParentCannotBecomeVictim) {
     std::vector<GroupDemand> demands = FreshDemands(tables, tokens);
     PrefixProbe prefix = coordinator.Prober().ProbePrefix(std::span<const std::string>{hashes}.first(1));
 
-    EXPECT_FALSE(coordinator.Admit(std::move(prefix), demands, RequestProgress{}, /*copy_in_blocks=*/{},
-                                   /*copy_in_point=*/std::nullopt, std::nullopt,
-                                   /*session_id=*/{}, /*cache_group_id=*/{}));
+    EXPECT_TRUE(std::holds_alternative<AdmissionShortfall>(
+        coordinator.Admit(std::move(prefix), demands, RequestProgress{}, /*copy_in_blocks=*/{},
+                          /*copy_in_point=*/std::nullopt, std::nullopt,
+                          /*session_id=*/{}, /*cache_group_id=*/{})));
     EXPECT_EQ(pool.BoundGroup(protected_parent), std::optional<std::uint32_t>{0});
     EXPECT_EQ(coordinator.GroupPrefixIndex(0).NumEntries(pool), 2);
     EXPECT_TRUE(tables[0].Blocks().empty());
@@ -2216,9 +2251,10 @@ TEST(CacheCoordinatorAdmissionTest, ReclaimsTableOwnerBeforeEvictingProspectiveV
 
     std::vector<GroupDemand> demands = {{.table = &tables[0], .extent = DenseGrowth{4}}};
     const RequestProgress progress{.num_computed_tokens = 8};
-    ASSERT_TRUE(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, progress, /*copy_in_blocks=*/{},
-                                  /*copy_in_point=*/std::nullopt, std::nullopt,
-                                  /*session_id=*/{}, /*cache_group_id=*/{}));
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands,
+                                                                          progress, /*copy_in_blocks=*/{},
+                                                                          /*copy_in_point=*/std::nullopt, std::nullopt,
+                                                                          /*session_id=*/{}, /*cache_group_id=*/{})));
 
     ASSERT_EQ(tables[0].NumBlocks(), 3);
     EXPECT_FALSE(tables[0].Blocks()[0]);
@@ -2252,9 +2288,10 @@ TEST(CacheCoordinatorAdmissionTest, EvictsProspectiveVictimCachedDuringCommit) {
             },
         .num_computed_tokens = 8,
     };
-    ASSERT_TRUE(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, progress, /*copy_in_blocks=*/{},
-                                  /*copy_in_point=*/std::nullopt, std::nullopt,
-                                  /*session_id=*/{}, /*cache_group_id=*/{}));
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands,
+                                                                          progress, /*copy_in_blocks=*/{},
+                                                                          /*copy_in_point=*/std::nullopt, std::nullopt,
+                                                                          /*session_id=*/{}, /*cache_group_id=*/{})));
 
     EXPECT_FALSE(coordinator.GroupPrefixIndex(0).Contains(pool, Key(hashes[0], 0)));
     EXPECT_TRUE(coordinator.GroupPrefixIndex(0).Contains(pool, Key(hashes[1], 0)));
@@ -2288,9 +2325,10 @@ TEST(CacheCoordinatorAdmissionTest, RejectsProspectiveVictimWithAnExtraOwner) {
 
     std::vector<GroupDemand> demands = {{.table = &tables[0], .extent = DenseGrowth{4}}};
     const RequestProgress progress{.num_computed_tokens = 8};
-    EXPECT_FALSE(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, progress, /*copy_in_blocks=*/{},
-                                   /*copy_in_point=*/std::nullopt, std::nullopt,
-                                   /*session_id=*/{}, /*cache_group_id=*/{}));
+    EXPECT_TRUE(std::holds_alternative<AdmissionShortfall>(
+        coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, progress, /*copy_in_blocks=*/{},
+                          /*copy_in_point=*/std::nullopt, std::nullopt,
+                          /*session_id=*/{}, /*cache_group_id=*/{})));
     EXPECT_EQ(tables[0].NumBlocks(), 2);
     EXPECT_TRUE(tables[0].Blocks()[0]);
 }
@@ -3394,10 +3432,11 @@ TEST(CacheCoordinatorStoreCandidates, EndedSessionSuppressesQueuedStoresWithoutF
                             /*checkpoint_retention_requests=*/0);
         std::vector<BlockTable> tables(1);
         const std::vector<GroupDemand> demands{{.table = &tables[0], .extent = DenseGrowth{4}}};
-        auto admitted = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
-                                          /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                                          "session", /*cache_group_id=*/{});
-        ASSERT_TRUE(admitted);
+        auto outcome = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
+                                         /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt, "session",
+                                         /*cache_group_id=*/{});
+        auto* admitted = std::get_if<AdmissionResult>(&outcome);
+        ASSERT_NE(admitted, nullptr);
         const auto hashes = ContentHashes({{1, 2}, {3, 4}});
         coordinator.CacheFullBlocks(tables, hashes, admitted->access_epoch, 0, CacheBoundaryKind::kChunk);
         const auto free_before = pool.NumEmptyLcmBlocks();
@@ -3422,10 +3461,11 @@ TEST(CacheCoordinatorSessionAccess, TheRegistrationLivesAsLongAsItsHandle) {
                                        /*checkpoint_retention_requests=*/0);
     std::vector<BlockTable> tables(1);
     const std::array demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{2}}};
-    auto first = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
-                                   /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt, "session",
-                                   /*cache_group_id=*/{});
-    ASSERT_TRUE(first);
+    auto first_outcome = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
+                                           /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
+                                           "session", /*cache_group_id=*/{});
+    auto* first = std::get_if<AdmissionResult>(&first_outcome);
+    ASSERT_NE(first, nullptr);
     const std::uint64_t epoch = first->access_epoch;
     ASSERT_NE(coordinator.SessionForAccess(epoch), nullptr);
     EXPECT_EQ(coordinator.SessionForAccess(epoch)->id, "session");
@@ -3433,22 +3473,24 @@ TEST(CacheCoordinatorSessionAccess, TheRegistrationLivesAsLongAsItsHandle) {
     auto continued = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
                                        /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, epoch, "session",
                                        /*cache_group_id=*/{});
-    ASSERT_TRUE(continued);
-    continued.reset();
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(continued));
+    continued = AdmissionShortfall{};
     EXPECT_NE(coordinator.SessionForAccess(epoch), nullptr) << "only the first admission's handle registers";
 
     SessionAccess held = std::move(first->session_access);
-    first.reset();
+    first_outcome = AdmissionShortfall{};
     EXPECT_NE(coordinator.SessionForAccess(epoch), nullptr) << "the move handed the registration on";
     held = {};
     EXPECT_EQ(coordinator.SessionForAccess(epoch), nullptr);
 
     std::vector<BlockTable> untagged_tables(1);
     const std::array untagged_demands{GroupDemand{.table = &untagged_tables[0], .extent = DenseGrowth{2}}};
-    const auto untagged = coordinator.Admit(coordinator.Prober().ProbePrefix({}), untagged_demands, RequestProgress{},
-                                            /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt, {},
-                                            /*cache_group_id=*/{});
-    ASSERT_TRUE(untagged);
+    const AdmissionOutcome untagged_outcome =
+        coordinator.Admit(coordinator.Prober().ProbePrefix({}), untagged_demands, RequestProgress{},
+                          /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt, {},
+                          /*cache_group_id=*/{});
+    const auto* untagged = std::get_if<AdmissionResult>(&untagged_outcome);
+    ASSERT_NE(untagged, nullptr);
     EXPECT_EQ(coordinator.SessionForAccess(untagged->access_epoch), nullptr);
     coordinator.Free(tables);
     coordinator.Free(untagged_tables);
@@ -3465,9 +3507,10 @@ TEST(CacheCoordinatorCacheGroups, EndingACutPreservesItsGroupCacheAndStores) {
                                        /*checkpoint_retention_requests=*/0);
     std::vector<BlockTable> tables(1);
     const std::array demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{4}}};
-    auto admitted = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{}, {},
-                                      std::nullopt, std::nullopt, "cut", "teacher-group");
-    ASSERT_TRUE(admitted);
+    auto outcome = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{}, {}, std::nullopt,
+                                     std::nullopt, "cut", "teacher-group");
+    auto* admitted = std::get_if<AdmissionResult>(&outcome);
+    ASSERT_NE(admitted, nullptr);
     const auto owner = coordinator.SessionForAccess(admitted->access_epoch);
     ASSERT_NE(owner, nullptr);
     EXPECT_EQ(owner->id, "teacher-group");
@@ -3481,7 +3524,7 @@ TEST(CacheCoordinatorCacheGroups, EndingACutPreservesItsGroupCacheAndStores) {
     EXPECT_EQ(coordinator.DemoteCacheGroups({"teacher-group"}, false), 0u);
     EXPECT_EQ(tables[0].NumBlocks(), 2);
     coordinator.Free(tables);
-    admitted.reset();
+    outcome = AdmissionShortfall{};
     EXPECT_EQ(coordinator.DemoteCacheGroups({"teacher-group"}, true), 2u);
     EXPECT_TRUE(owner->ended);
     EXPECT_EQ(coordinator.Prober().ProbePrefix(hashes).device.num_common_tokens, 4);
@@ -3497,9 +3540,10 @@ TEST(CacheCoordinatorCacheGroups, SharedPrefixesStayMatchableAcrossGroupsAndIndi
     for (const std::string group : {"one", "two", ""}) {
         std::vector<BlockTable> tables(1);
         const std::array demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{2}}};
-        auto admitted = coordinator.Admit(coordinator.Prober().ProbePrefix(hashes), demands, RequestProgress{}, {},
-                                          std::nullopt, std::nullopt, "cut-" + group, group);
-        ASSERT_TRUE(admitted);
+        auto outcome = coordinator.Admit(coordinator.Prober().ProbePrefix(hashes), demands, RequestProgress{}, {},
+                                         std::nullopt, std::nullopt, "cut-" + group, group);
+        const auto* admitted = std::get_if<AdmissionResult>(&outcome);
+        ASSERT_NE(admitted, nullptr);
         EXPECT_EQ(admitted->device_prefix_tokens, group == "one" ? 0 : 2);
         coordinator.CacheFullBlocks(tables, hashes, admitted->access_epoch, 0, CacheBoundaryKind::kChunk);
         coordinator.Free(tables);
@@ -3519,9 +3563,10 @@ TEST(CacheCoordinatorCacheGroups, OrdinaryEvictionReclaimsGroupsAndTheirOwnerMet
     for (int i = 0; i < 10000; ++i) {
         std::vector<BlockTable> tables(1);
         const std::array demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{2}}};
-        auto admitted = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{}, {},
-                                          std::nullopt, std::nullopt, "cut", "group-" + std::to_string(i));
-        ASSERT_TRUE(admitted) << "a group owner must not pin cached blocks";
+        auto outcome = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{}, {},
+                                         std::nullopt, std::nullopt, "cut", "group-" + std::to_string(i));
+        const auto* admitted = std::get_if<AdmissionResult>(&outcome);
+        ASSERT_NE(admitted, nullptr) << "a group owner must not pin cached blocks";
         if (i > 0) {
             EXPECT_TRUE(previous.expired()) << "eviction must release the old group's last strong owner";
             EXPECT_EQ(coordinator.Prober().ProbePrefix(previous_hashes).device.num_common_tokens, 0);

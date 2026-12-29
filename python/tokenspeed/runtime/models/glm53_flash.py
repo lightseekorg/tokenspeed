@@ -1000,8 +1000,11 @@ class Glm53FlashAttention(GlmMoeDsaAttention):
         )
         self._decode_topk_indices_buffer: torch.Tensor | None = None
         self._decode_topk_lens_buffer: torch.Tensor | None = None
-        self._retired_decode_workspaces: list[torch.Tensor] = []
         self._absorbed_kv_b_version = -1
+
+    def decode_topk_columns(self) -> int:
+        """A KPool selection's ``index_topk`` entries plus its pool's spill."""
+        return self.index_topk + self.index_kpool - 1
 
     def warmup_prefill_index_topk(
         self,
@@ -1461,7 +1464,6 @@ class Glm53FlashAttention(GlmMoeDsaAttention):
         page_table: torch.Tensor,
         q_len_per_req: int,
         decode_start: int,
-        num_tokens: int,
         num_decode_tokens: int,
         topk: int,
         query_rider: torch.Tensor | None = None,
@@ -1470,18 +1472,8 @@ class Glm53FlashAttention(GlmMoeDsaAttention):
         del topk
         if query_rider is not None or rider_ready is not None:
             raise ValueError("GLM-5.3-Flash selects no owned decode top-k")
-        writes_full_workspace = decode_start == 0 and num_decode_tokens == num_tokens
-        topk_indices = self._get_decode_topk_workspace(
-            num_tokens,
-            self.index_topk + self.index_kpool - 1,
-            indexer_output.query.device,
-            fill_value=None if writes_full_workspace else -1,
-        )
-        topk_lens = self._get_decode_topk_lens_workspace(
-            num_tokens,
-            indexer_output.query.device,
-            fill=not writes_full_workspace,
-        )
+        # The decode rows' selections, which the KPool selection writes whole.
+        topk_indices, topk_lens = self._decode_topk_workspace(num_decode_tokens)
         ctx.attn_backend.require_kpool_runtime().select_decode(
             query=indexer_output.query,
             weights=indexer_output.weights,
@@ -1499,6 +1491,7 @@ class Glm53FlashAttention(GlmMoeDsaAttention):
         return GlmDsaDecodeTopK(
             topk_indices=topk_indices,
             topk_lens=topk_lens,
+            row_start=decode_start,
         )
 
     def _compute_prefill_topk_indices(
