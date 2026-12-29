@@ -1467,6 +1467,78 @@ TEST_P(HostParentFitEvictionTest, TierPlannerMatchesWalkOnHybridHostPool) {
 
 INSTANTIATE_TEST_SUITE_P(HostShards, HostParentFitEvictionTest, ::testing::Values(1, 2));
 
+// Only parent-fit eviction reads the per-parent entry counts and order. A
+// write-back Device evicts by segments, a Host pool with spill tails is never
+// eligible, and GDS plans both tiers by itself, so none of them pays for the
+// tracking; asking for a plan there must send the caller to the candidate
+// walk, not report that nothing can be evicted.
+TEST(ParentFitEvictionPackedTest, TracksParentsOnlyWhereParentFitCanPlan) {
+    constexpr std::int32_t kParents = 4;
+    constexpr std::int32_t kPacking = 2;
+    struct Case {
+        const char* name;
+        bool write_back;
+        bool gds;
+        std::optional<HostTailConfig> host_tails;
+        ParentFitStatus device_status;
+        ParentFitStatus host_status;
+    };
+    const HostTailConfig tails{.group = 0, .parts = 2, .tail_slots_per_parent = 2};
+    const std::array cases{
+        Case{"write_through", false, false, std::nullopt, ParentFitStatus::kFit, ParentFitStatus::kFit},
+        Case{"write_back", true, false, std::nullopt, ParentFitStatus::kIneligible, ParentFitStatus::kFit},
+        Case{"host_tails", true, false, tails, ParentFitStatus::kIneligible, ParentFitStatus::kIneligible},
+        Case{"gds", false, true, std::nullopt, ParentFitStatus::kIneligible, ParentFitStatus::kIneligible},
+    };
+    for (const Case& c : cases) {
+        SCOPED_TRACE(c.name);
+        BlockPool pool(kParents, {kPacking, 1, 1});
+        BlockPool host_pool(kParents, {kPacking, 1, 1}, c.host_tails);
+        const std::array specs{
+            CacheGroupSpec{
+                .attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = kPacking, .block_granularity = 4},
+            CacheGroupSpec{.attn_kind = AttnKind::kSlidingWindow,
+                           .sliding_window = 4,
+                           .replayable = true,
+                           .cache_blocks_per_lcm_block = 1,
+                           .block_granularity = 4},
+            // GDS needs a State group.
+            CacheGroupSpec{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1},
+        };
+        CacheCoordinator coordinator =
+            MakeCoordinator(specs, /*prefix_granularity=*/4, pool, /*enable_l3_storage=*/false, &host_pool,
+                            /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
+                            /*write_back_evictions=*/c.write_back, /*checkpoint_retention_requests=*/0);
+        if (c.gds) coordinator.ConfigureEviction(PrefixCacheEvictionConfig::Gds(PrefillCost{1.0, 0.0}));
+        const CacheStore& store = CacheCoordinatorTestAccess::Store(coordinator);
+        PrefixCacheIndex& index = coordinator.GroupPrefixIndex(0);
+
+        const auto plan = [&](BlockPool& tier) {
+            for (std::int32_t p = 0; p < kParents; ++p) {
+                for (std::int32_t s = 0; s < kPacking; ++s) {
+                    CacheBlockRef block = tier.AcquireBlock(/*group_id=*/0);
+                    if (!block) break;  // spill slots leave fewer whole parents
+                    const std::string hash = std::to_string(p) + "-" + std::to_string(s);
+                    index.Register(tier, block, CacheKey{.group_id = 0, .content_hash = ContentHash{hash}},
+                                   /*access_epoch=*/static_cast<std::uint64_t>(p) + 1, p * kPacking + s,
+                                   CacheBoundaryKind::kEndpoint, nullptr, nullptr);
+                }
+            }
+            std::vector<BlockPlacementDemand> demands = EmptyBlockDemands(store);
+            demands[1].any_bucket_blocks = tier.NumEmptyLcmBlocks() + 1;
+            std::pmr::monotonic_buffer_resource arena;
+            const CacheEvictionCandidates::LocationSet empty{&arena};
+            return PlanParentFitEviction(store, tier, demands, CheckpointAging{}, empty, {}, empty,
+                                         /*expand_state_siblings=*/false)
+                .status;
+        };
+        EXPECT_EQ(plan(pool), c.device_status);
+        EXPECT_EQ(plan(host_pool), c.host_status);
+        EXPECT_EQ(index.EntriesByParent(pool).empty(), c.device_status != ParentFitStatus::kFit);
+        EXPECT_EQ(index.EntriesByParent(host_pool).empty(), c.host_status != ParentFitStatus::kFit);
+    }
+}
+
 // Verifies that EmptiableParents skips 90%+ oldest pinned parents in O(1) on
 // steady-state admissions, restores newly unpinned parents at their current
 // epoch, handles all-pinned kImpossible without leaking pins, and matches

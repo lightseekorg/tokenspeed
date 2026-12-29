@@ -326,6 +326,25 @@ TEST(SegmentedLocationIndex, SparseLargeLocationsAndEmptySegmentsCanBeReused) {
     EXPECT_EQ(index.Find(high), &first);
 }
 
+TEST(SegmentedLocationIndex, FindLiveUpdatesAnEntryInPlaceAndIsNullForAbsentOnes) {
+    SegmentedLocationIndex<int> index(/*packing=*/1, /*parents=*/10000000, /*empty=*/0, /*first_parent=*/1);
+    const CacheBlockLocation low{1, 0}, high{9000000, 0};
+    EXPECT_EQ(index.FindLive(high), nullptr);
+    EXPECT_EQ(index.DirectoryCount(), 0u);
+    index.Set(high, 5);
+    ASSERT_NE(index.FindLive(high), nullptr);
+    *index.FindLive(high) = 6;
+    EXPECT_EQ(index.Find(high), 6);
+    // An absent neighbour in the same segment, an untouched segment, and
+    // locations outside the index.
+    EXPECT_EQ(index.FindLive({9000001, 0}), nullptr);
+    EXPECT_EQ(index.FindLive(low), nullptr);
+    EXPECT_EQ(index.FindLive({0, 0}), nullptr);
+    EXPECT_EQ(index.FindLive({10000001, 0}), nullptr);
+    index.Erase(high);
+    EXPECT_EQ(index.FindLive(high), nullptr);
+}
+
 TEST(ContentHash, PreservesOpaqueBytesAndEmptyIdentity) {
     const std::vector<std::string> text{"",      std::string(64, '0'),   std::string(64, 'a'), std::string(64, 'A'),
                                         "entry", std::string("a\0b", 3), std::string(63, 'f'), std::string(64, 'x')};

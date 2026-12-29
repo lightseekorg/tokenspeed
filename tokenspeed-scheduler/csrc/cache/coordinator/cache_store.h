@@ -410,6 +410,13 @@ private:
         _assert(config.policy != PrefixCacheEvictionConfig::Policy::kGds || NumStateGroups() > 0,
                 "GDS requires at least one State cache group");
         eviction_config_ = std::move(config);
+        if (UsesGds()) {
+            // GDS plans Device and Host evictions itself, never by parent fit.
+            for (CacheGroup& group : groups_) {
+                group.Index().UntrackParentEntries(pool_);
+                if (host_pool_ != nullptr) group.Index().UntrackParentEntries(*host_pool_);
+            }
+        }
         checkpoints_.SetGdsEnabled(UsesGds());
         boundary_tree_.SetGdsEnabled(UsesGds());
     }

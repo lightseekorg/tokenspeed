@@ -468,7 +468,9 @@ reallocation on Host) cannot finish until some parent loses its last occupant,
 and a parent of a cached group empties only once the walk reaches its newest
 entry: when placement has mixed access epochs inside parents, that is most of
 the cache, and `Minimize` hands nearly all of it back. Each non-State cached
-group's Device and Host indexes therefore keep, per LCM parent, its entry count
+group's Device and Host indexes therefore keep (on the tiers parent fit can
+plan: not a write-back Device, a Host pool with spill tails, or either tier
+under GDS), per LCM parent, its entry count
 and newest access epoch (`PrefixCacheIndex::ParentEntries`) — and, for packed
 groups (`packing > 1`), an ordered parent index keyed by `(newest_access_epoch,
 lcm_block_id)` with lazy suspension of pinned or partially-unpublished parents

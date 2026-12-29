@@ -729,8 +729,7 @@ private:
         return false;
     }
 
-    // Stateless comparator functors so std::ranges algorithms inline Before()
-    // instead of dispatching through a function pointer.
+    // Before() and its reverse as comparators for std::ranges algorithms.
     struct BeforeOrder {
         bool operator()(const Candidate& lhs, const Candidate& rhs) const noexcept { return Before(lhs, rhs); }
     };

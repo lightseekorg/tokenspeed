@@ -172,11 +172,14 @@ CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granu
         // Parent-fit eviction reads per-parent entry counts for non-State
         // cached groups on Device and Host; State groups stay on the
         // checkpoint-aging traversal, and replayable groups publish nothing.
+        // Write-back Device evictions leave by segment and a Host pool with
+        // spill tails is never eligible, so neither is tracked; nor is any
+        // tier under GDS (ConfigureEviction).
         if (spec.attn_kind != AttnKind::kState && !spec.replayable) {
-            if (!spec.l1_mapped_host_blocks) {
+            if (!spec.l1_mapped_host_blocks && !write_back_evictions_) {
                 group.Index().TrackParentEntries(pool_);
             }
-            if (host_pool_ != nullptr) {
+            if (host_pool_ != nullptr && !host_pool_->HostTails()) {
                 group.Index().TrackParentEntries(*host_pool_);
             }
         }
