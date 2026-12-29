@@ -1683,12 +1683,12 @@ def create_attn_components(
             device_pool=arena_device_pool,
         )
     else:
-        use_unified_host_storage = (
+        host_kwargs: dict[str, object] = {}
+        if (
             spec.storage_plan is not None
             and spec.storage_plan.offload is not None
-            and bool(spec.storage_plan.offload.independent_group_ids)
-        )
-        if use_unified_host_storage:
+            and spec.storage_plan.offload.independent_group_ids
+        ):
             from tokenspeed.runtime.cache.disk import host_block_alignment
             from tokenspeed.runtime.distributed.process_group_manager import (
                 process_group_manager as pg_manager,
@@ -1699,13 +1699,7 @@ def create_attn_components(
                 if server_args.mapping.world_size > 1
                 else None
             )
-            arena = create_cache_arena(
-                spec,
-                device=config.device,
-                enable_memory_saver=enable_memory_saver,
-                backup_device_kv=server_args.backup_device_kv,
-                device_pool=arena_device_pool,
-                use_unified_host_storage=True,
+            host_kwargs = dict(
                 host_block_alignment=host_block_alignment(server_args),
                 host_register_chunk_bytes=int(
                     server_args.kvstore_host_register_chunk_size * 1024**3
@@ -1715,15 +1709,14 @@ def create_attn_components(
                 nprocs_per_node=server_args.mapping.nprocs_per_node,
                 world_cpu_group=cpu_group,
             )
-        else:
-            arena = create_cache_arena(
-                spec,
-                device=config.device,
-                enable_memory_saver=enable_memory_saver,
-                backup_device_kv=server_args.backup_device_kv,
-                device_pool=arena_device_pool,
-                use_unified_host_storage=False,
-            )
+        arena = create_cache_arena(
+            spec,
+            device=config.device,
+            enable_memory_saver=enable_memory_saver,
+            backup_device_kv=server_args.backup_device_kv,
+            device_pool=arena_device_pool,
+            **host_kwargs,
+        )
     backend, pool = _create_target_components(
         backend=reuse_target_backend,
         server_args=server_args,

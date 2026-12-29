@@ -184,7 +184,6 @@ def make_case(
         "cuda",
         cache_group_specs=(group[0],),
         enable_memory_saver=enable_memory_saver,
-        use_unified_host_storage=False,
     )
     pool = HybridMHATokenToKVPool(
         arena=arena,

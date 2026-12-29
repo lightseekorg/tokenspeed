@@ -258,12 +258,7 @@ def host_cache(request, io_backend):
     recipe.cache_budget_bytes = 0
     recipe.probe_batch_rows = 4
     setup = recipe.setup()
-    arena = create_cache_arena(
-        setup.spec,
-        device="cuda",
-        enable_memory_saver=False,
-        use_unified_host_storage=False,
-    )
+    arena = create_cache_arena(setup.spec, device="cuda", enable_memory_saver=False)
     num_target_layers = setup.num_target_layers
     pool = create_cache_pool(
         setup.spec.layer_view(first_layer=0, num_layers=num_target_layers),

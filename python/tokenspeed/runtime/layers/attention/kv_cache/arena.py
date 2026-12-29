@@ -180,13 +180,6 @@ def _host_registration_chunks(page_stride_bytes: int) -> tuple[int, int]:
     return chunk_bytes, alignment
 
 
-class _ProbeHostStorage:
-    """Private marker used only by ``CacheArena.for_probe``."""
-
-
-_PROBE_HOST_STORAGE = _ProbeHostStorage()
-
-
 class CacheArena:
     """Own the cache allocation, its typed field views, and its contract.
 
@@ -209,6 +202,7 @@ class CacheArena:
 
     unified_host_storage: Any = None
     _owns_unified_host_storage: bool = False
+    _unified_host_group_ids: frozenset[str] = frozenset()
     _host_cache_executor_ref: weakref.ReferenceType[Any] | None = None
 
     def __init__(
@@ -223,16 +217,14 @@ class CacheArena:
         storage_plan: CacheStoragePlan | None = None,
         device_pool: torch.cuda.MemPool | None = None,
         unified_host_storage=None,
-        use_unified_host_storage: bool | _ProbeHostStorage,
         host_block_alignment: int = 1,
         host_register_chunk_bytes: int = 0,
         host_register_serialize: bool = False,
         host_headroom_bytes: int | None = None,
         nprocs_per_node: int = 1,
         world_cpu_group=None,
+        _probe: bool = False,
     ):
-        is_probe = use_unified_host_storage is _PROBE_HOST_STORAGE
-        use_unified_host = False if is_probe else bool(use_unified_host_storage)
         if not cache_group_specs:
             raise ValueError(
                 "cache arena requires at least one cache group spec to publish"
@@ -375,19 +367,11 @@ class CacheArena:
         has_independent_host_groups = self.offload_config is not None and bool(
             self.offload_config.independent_group_ids
         )
-        if use_unified_host and not has_independent_host_groups:
-            raise ValueError(
-                "use_unified_host_storage=True requires independent Host offload groups"
-            )
-        use_unified = unified_host_storage is not None or use_unified_host
-        if has_independent_host_groups and not use_unified and not is_probe:
-            raise ValueError(
-                "independent Host offload groups require unified Host storage "
-                "(pass use_unified_host_storage=True or unified_host_storage, "
-                "or construct a probe arena via CacheArena.for_probe)"
-            )
         if unified_host_storage is not None and self.offload_config is None:
             raise ValueError("unified_host_storage requires an active offload_config")
+        use_unified = (not _probe) and (
+            unified_host_storage is not None or has_independent_host_groups
+        )
         allocated_regions: dict[str, torch.Tensor] = {}
         try:
             if not use_unified and host_regions and register_host:
@@ -682,7 +666,7 @@ class CacheArena:
             backup_device_kv=backup_device_kv,
             storage_plan=storage_plan,
             device_pool=device_pool,
-            use_unified_host_storage=_PROBE_HOST_STORAGE,
+            _probe=True,
         )
 
     @property

@@ -443,7 +443,8 @@ class HostCacheSleep:
         self._buffers: list[_RegisteredHostBuffer] = []
 
     def track(self, backing: _RegisteredHostBuffer) -> None:
-        self._buffers.append(backing)
+        if backing not in self._buffers:
+            self._buffers.append(backing)
 
     def release(self) -> None:
         """The caller must fence the device and all transfers first."""
@@ -473,6 +474,7 @@ def allocate_host_buffer_with_backing(
     min_chunk_bytes: int | None = None,
     prefault: bool = False,
     sleep_buffers: HostCacheSleep | None = None,
+    device: str | torch.device | None = None,
 ) -> tuple[torch.Tensor, _RegisteredHostBuffer | None]:
     """Allocate pinned uint8 storage and return ``(tensor, registered_backing)``.
 
@@ -492,21 +494,29 @@ def allocate_host_buffer_with_backing(
             "Serialized or prefaulted registration requires a positive chunk size"
         )
     if register_chunk_bytes:
-        backing = allocate_registered_host_buffer(
-            nbytes,
-            register_chunk_bytes=register_chunk_bytes,
-            serialize=serialize,
-            numa_node=numa_node,
-            chunk_alignment_bytes=chunk_alignment_bytes,
-            min_chunk_bytes=min_chunk_bytes,
-            prefault=prefault or sleep_buffers is not None,
+        device_ctx = (
+            torch.cuda.device(device)
+            if device is not None and torch.device(device).type == "cuda"
+            else nullcontext()
         )
+        with device_ctx:
+            backing = allocate_registered_host_buffer(
+                nbytes,
+                register_chunk_bytes=register_chunk_bytes,
+                serialize=serialize,
+                numa_node=numa_node,
+                chunk_alignment_bytes=chunk_alignment_bytes,
+                min_chunk_bytes=min_chunk_bytes,
+                prefault=prefault or sleep_buffers is not None,
+            )
         if sleep_buffers is not None:
             sleep_buffers.track(backing)
         tensor = torch.frombuffer(backing, dtype=torch.uint8, count=nbytes)
         return tensor, backing
     if sleep_buffers is not None:
         raise ValueError("Host cache sleep requires registered buffers")
+    if device is not None and torch.device(device).type == "cpu":
+        return torch.zeros(nbytes, dtype=torch.uint8, device="cpu"), None
     padding = HOST_BUFFER_ALIGNMENT_BYTES - 1 if align else 0
     with pages_on_node(numa_node):
         backing = torch.empty(nbytes + padding, dtype=torch.uint8, pin_memory=True)
@@ -1176,6 +1186,7 @@ class HostDramAllocator:
         self,
         nbytes: int,
         *,
+        align: bool = False,
         chunk_alignment_bytes: int = mmap.PAGESIZE,
         prefault: bool = True,
         sleep_buffers: HostCacheSleep | None = None,
@@ -1183,53 +1194,34 @@ class HostDramAllocator:
         """Allocate one contiguous pinned ``uint8`` Host buffer."""
         import torch
 
-        if nbytes <= 0:
-            raise ValueError("Host buffer size must be positive")
         target = torch.device(self.device)
-        if (
+        use_registered = (
             self.register_chunk_bytes > 0
             and target.type == "cuda"
             and torch.version.cuda is not None
-        ):
-            alignment = math.lcm(chunk_alignment_bytes, mmap.PAGESIZE)
-            chunk = max(1, self.register_chunk_bytes // alignment) * alignment
-            with torch.cuda.device(target):
-                backing = allocate_registered_host_buffer(
-                    nbytes,
-                    register_chunk_bytes=chunk,
-                    serialize=self.register_serialize,
-                    numa_node=self.numa_node,
-                    chunk_alignment_bytes=alignment,
-                    min_chunk_bytes=alignment,
-                    prefault=prefault or sleep_buffers is not None,
-                )
-            tensor = torch.frombuffer(backing, dtype=torch.uint8, count=nbytes)
-            if tensor.data_ptr() == 0 or not tensor.is_pinned():
-                backing.discard()
-                raise RuntimeError(
-                    f"Failed to register {nbytes} pinned CPU bytes for Host buffer"
-                )
-            if sleep_buffers is not None:
-                sleep_buffers.track(backing)
-            return tensor, backing
-
-        if sleep_buffers is not None:
-            raise ValueError("Host cache sleep requires registered buffers")
-        if target.type == "cpu":
-            return torch.zeros(nbytes, dtype=torch.uint8, device="cpu"), None
-        with pages_on_node(self.numa_node):
-            tensor = torch.zeros(
-                nbytes, dtype=torch.uint8, device="cpu", pin_memory=True
-            )
-            if pinned_pages_movable():
-                collapse_to_huge_pages(
-                    tensor, purpose=f"{nbytes / 1e9:.2f} GB pinned Host buffer"
-                )
-        if tensor.data_ptr() == 0 or not tensor.is_pinned():
-            raise RuntimeError(
-                f"Failed to allocate {nbytes} pinned CPU bytes for Host buffer"
-            )
-        return tensor, None
+        )
+        alignment = (
+            math.lcm(chunk_alignment_bytes, mmap.PAGESIZE)
+            if use_registered
+            else mmap.PAGESIZE
+        )
+        chunk = (
+            max(1, self.register_chunk_bytes // alignment) * alignment
+            if use_registered
+            else 0
+        )
+        return allocate_host_buffer_with_backing(
+            nbytes,
+            align=align,
+            register_chunk_bytes=chunk,
+            serialize=self.register_serialize if use_registered else False,
+            numa_node=self.numa_node,
+            chunk_alignment_bytes=alignment,
+            min_chunk_bytes=alignment if use_registered else None,
+            prefault=prefault if use_registered else False,
+            sleep_buffers=sleep_buffers,
+            device=target,
+        )
 
 
 def registered_host_bytes(nbytes: int) -> int:

@@ -375,7 +375,6 @@ def _hybrid_arena():
         storage_plan=st_mod.plan_cache_storage(
             plan, specs, offload=bound, device="cuda:0"
         ),
-        use_unified_host_storage=True,
     )
     try:
         yield arena
@@ -896,56 +895,17 @@ def test_device_ordering_copy_partition_zero_restore_reset_and_warmup() -> None:
         ),
     )
     h = _stub_handle(trace, device="cuda:0", l2=l2, offload=off)
-    drain = [
-        "execution_stream.synchronize",
-        "arena.synchronize",
-        "l2.write_stream.synchronize",
-        "l2.load_stream.synchronize",
-    ]
     pz = _stub_plan(pages_to_zero={"full_attention": np.array([1, 2], dtype=np.int32)})
 
-    with (
-        _no_host_sync(),
-        patch.object(dev_mod, "can_use_cute_host_byte_ops", return_value=True),
-        patch.object(
-            dev_mod,
-            "zero_byte_ranges",
-            side_effect=lambda b, r, *, device: trace.append(
-                ("zero_byte_ranges", r, device)
-            ),
-        ),
-    ):
-        h.execute(pz, planned=None, cache_ops=())
+    # Zeroing delegates uniformly through executor.zero_cache_pages -> CacheArena.zero_blocks.
+    h.execute(pz, planned=None, cache_ops=())
     assert trace == [
-        ("block_byte_ranges", ["full_attention"]),
-        "default_stream.wait_stream(execution_stream)",
-        "default_stream.wait_stream(offload.write_stream)",
-        "default_stream.wait_stream(offload.prefetch_stream)",
-        "with_stream(default_stream)",
-        ("zero_byte_ranges", [(16, 32)], "cuda:0"),
-        "execution_stream.wait_stream(default_stream)",
+        ("zero_cache_pages", ["full_attention"]),
         "l2.submit_load_backs",
     ]
 
+    # Without cache_ops, mixed Host-primary and Device copies/zeroes delegate in one call each.
     trace.clear()
-    with (
-        patch.object(dev_mod, "can_use_cute_host_byte_ops", return_value=False),
-        patch.object(
-            dev_mod, "zero_byte_ranges", side_effect=AssertionError("no CuTeDSL")
-        ),
-    ):
-        h.execute(pz, planned=None, cache_ops=())
-    assert trace == [
-        *drain,
-        ("zero_blocks", ["full_attention"]),
-        "l2.submit_load_backs",
-    ]
-
-    # Ordering: Host copies precede write-backs so L2 stores cannot overwrite a copy source.
-    trace.clear()
-    restore = RestoreOp(
-        102, "r", 2, 3, 2, (CacheTransfer(0, 2, 2, "", 0),), (HostTier.SNAPSHOT_POOL,)
-    )
     pmix = _stub_plan(
         pages_to_copy={
             "kda": np.array([[1, 2]], dtype=np.int32),
@@ -957,15 +917,27 @@ def test_device_ordering_copy_partition_zero_restore_reset_and_warmup() -> None:
         },
         state_commit_fence=99,
     )
+    h.execute(pmix, planned=None, cache_ops=())
+    assert trace == [
+        ("copy_cache_pages", ["full_attention", "kda"]),
+        "event.record(execution_stream)",
+        ("zero_cache_pages", ["full_attention", "kda"]),
+        "l2.submit_load_backs",
+    ]
+
+    # With cache_ops: Host-primary copies precede write-backs so L2 stores cannot overwrite a copy source.
+    trace.clear()
+    restore = RestoreOp(
+        102, "r", 2, 3, 2, (CacheTransfer(0, 2, 2, "", 0),), (HostTier.SNAPSHOT_POOL,)
+    )
     h_cpu = _stub_handle(trace, device="cpu", l2=l2, offload=off)
     h_cpu.execute(pmix, planned=None, cache_ops=(restore,))
     assert trace == [
-        ("copy_blocks", ["full_attention"]),
+        ("copy_cache_pages", ["full_attention"]),
         "l2.submit_write_backs",
         ("copy_cache_pages", ["kda"]),
         "event.record(execution_stream)",
-        ("zero_cache_pages", ["kda"]),
-        ("zero_blocks", ["full_attention"]),
+        ("zero_cache_pages", ["full_attention", "kda"]),
         ("offload.reset_requests", "cpu"),
         "default_stream.wait_stream(execution_stream)",
         "l2.submit_load_backs",
@@ -988,8 +960,7 @@ def test_device_ordering_copy_partition_zero_restore_reset_and_warmup() -> None:
         cache_ops=(snap,),
     )
     assert trace == [
-        *drain,
-        ("copy_blocks", ["full_attention"]),
+        ("copy_cache_pages", ["full_attention"]),
         "l2.submit_write_backs",
         ("copy_cache_pages", ["kda"]),
         "event.record(execution_stream)",
@@ -1141,16 +1112,22 @@ def test_cuda_real_async_host_zero_and_arena_block_partition() -> None:
             submit_write_backs=lambda *a, **k: None,
             submit_load_backs=lambda *a, **k: None,
         )
+        arena.bind_host_cache_executor(l2)
+        es = torch.cuda.Stream()
         ex = SimpleNamespace(
             device="cuda:0",
             device_module=torch.cuda,
-            execution_stream=torch.cuda.Stream(),
+            execution_stream=es,
             default_stream=ds,
             token_to_kv_pool=SimpleNamespace(arena=arena),
             attn_backend=None,
             complete_pending_drafting=lambda: None,
-            copy_cache_pages=lambda _c: None,
-            zero_cache_pages=lambda _p: None,
+            copy_cache_pages=lambda c: (
+                ds.wait_stream(es),
+                arena.copy_blocks(c),
+                es.wait_stream(ds),
+            ),
+            zero_cache_pages=lambda p: (ds.wait_stream(es), arena.zero_blocks(p)),
         )
         dh = dev_mod.DeviceHandle(
             ex, host_cache_executor=l2, fence_l2_transfers_before_forward=False
@@ -1204,19 +1181,50 @@ def test_unified_host_sleep_wake_ownership_and_memory_saver_guard() -> None:
     def _harness(*, l2_on: bool, rel_sleep: bool):
         tr, st = [], {"rel": False}
 
+        class _FakeBacking:
+            def __init__(self) -> None:
+                self._state = "pinned"
+
+            def release(self, *, synchronized=False) -> bool:
+                if st["rel"]:
+                    return False
+                st["rel"] = True
+                self._state = "released"
+                tr.append(("backing.release", synchronized))
+                return True
+
+            def restore(self) -> bool:
+                if not st["rel"]:
+                    return False
+                st["rel"] = False
+                self._state = "pinned"
+                tr.append("backing.restore")
+                return True
+
+        backing = _FakeBacking()
+
+        class _FakeSleep:
+            def release(self) -> None:
+                backing.release(synchronized=True)
+
+            def restore(self) -> None:
+                backing.restore()
+
         def _rel(*, synchronized=False):
             st["rel"] = True
+            backing._state = "released"
             tr.append(("arena.release_host_storage", synchronized))
 
         def _res():
             if st["rel"]:
                 st["rel"] = False
+                backing._state = "pinned"
                 return {"unified_host_storage"}
             return set()
 
         ar = _stub_arena(
             offload=None,
-            unified_host_storage=SimpleNamespace(),
+            unified_host_storage=SimpleNamespace(_registered_backing=backing),
             synchronize=lambda: tr.append("arena.synchronize"),
             release_host_storage=_rel,
             restore_host_storage=_res,
@@ -1236,6 +1244,7 @@ def test_unified_host_sleep_wake_ownership_and_memory_saver_guard() -> None:
         h = _stub_handle(
             tr,
             l2=l2,
+            host_cache_sleep=_FakeSleep() if rel_sleep else None,
             kv_transfer=_StubPeer(tr),
             pool=pl,
         )
@@ -1266,18 +1275,44 @@ def test_unified_host_sleep_wake_ownership_and_memory_saver_guard() -> None:
     h.prepare_kv_release()
     h.release_weights(ad)
     assert st["rel"] and tr.index("peer.deregister") < tr.index(
-        ("arena.release_host_storage", True)
+        ("backing.release", True)
     ) < tr.index(("wc.release", True))
     h.resume_weights(ad)
-    assert h.before_kv_resume() == {"unified_host_storage"} and not st["rel"]
-    h.rollback_kv_resume_host()
-    assert st["rel"] and h.before_kv_resume() == {"unified_host_storage"}
+    assert not st["rel"] and tr.index(("wc.resume", True)) < tr.index("backing.restore")
+    assert h.before_kv_resume() == set()
+    h.finish_kv_resume(
+        synchronize_before_registration=False, freshly_restored_host_regions=set()
+    )
+    assert ("pool.clear", ["unified_host_storage"]) in tr
 
     h, st, _, tr = _harness(l2_on=False, rel_sleep=False)
     h.prepare_kv_release()
     assert st["rel"] and tr.index("l2.write_stream.synchronize") < tr.index(
         "peer.deregister"
     ) < tr.index(("arena.release_host_storage", True))
+    assert h.before_kv_resume() == {"unified_host_storage"} and not st["rel"]
+    h.rollback_kv_resume_host()
+    assert st["rel"] and h.before_kv_resume() == {"unified_host_storage"}
+
+    # HostCacheExecutor tracks pre-allocated registered host_storage in sleep_buffers.
+    lay, sp = (
+        _tlayout([("kda", [("l0.kda", 0, 4096)])], n=4),
+        (_spec("kda", "state", 16),),
+    )
+    ust = _mock_st(lay, sp, num_host_lcm_blocks=3, reserve_null_parent=True)
+    sentinel_backing = SimpleNamespace(_state="pinned")
+    ust._registered_backing = sentinel_backing
+    with _fake_exec_env():
+        ex_sleep = _make_ex(
+            _stub_pool(lay, sp),
+            l2_tier=True,
+            host_storage=ust,
+            release_host_cache_on_sleep=True,
+            unified_snapshot_storage=False,
+        )
+    assert ex_sleep.sleep_buffers is not None and ex_sleep.sleep_buffers._buffers == [
+        sentinel_backing
+    ]
 
     common = dict(
         model="x",
@@ -1441,7 +1476,6 @@ def test_arena_cross_stream_sync_numa_ranks_and_int32_clamping() -> None:
             storage_plan=st_mod.plan_cache_storage(
                 plan, specs, offload=off, device="cpu"
             ),
-            use_unified_host_storage=True,
             host_headroom_bytes=0,
             nprocs_per_node=8,
         )
@@ -1575,7 +1609,6 @@ def test_layout_combine_coupled_rejection_and_all_independent_zero_reserve() -> 
             "cpu",
             cache_group_specs=(isp,),
             storage_plan=isp_plan,
-            use_unified_host_storage=True,
             host_headroom_bytes=0,
         )
     assert ar.regions == {} and ar.unified_host_storage.num_host_lcm_blocks == 4
@@ -1723,6 +1756,7 @@ def test_cuda_real_unified_sleep_wake_repeated_cycles() -> None:
             dh = dev_mod.DeviceHandle(
                 model_ex,
                 host_cache_executor=ex,
+                host_cache_sleep=ex.sleep_buffers,
                 fence_l2_transfers_before_forward=False,
             )
             noop_adapter = SimpleNamespace(
@@ -1773,13 +1807,15 @@ def test_cuda_real_unified_sleep_wake_repeated_cycles() -> None:
                                 and len(st.cuda_registration_chunks()) == orig_chunks
                             )
                         dh.resume_weights(noop_adapter)
+                        if l2_on and rel_sleep:
+                            assert (
+                                st.host_buffer.is_pinned()
+                                and len(st.cuda_registration_chunks()) == orig_chunks
+                            )
 
                     restored = dh.before_kv_resume()
-                    expect_restored = expect_released_in_kv or (
-                        full_sleep and l2_on and rel_sleep
-                    )
                     assert restored == (
-                        {"unified_host_storage"} if expect_restored else set()
+                        {"unified_host_storage"} if expect_released_in_kv else set()
                     )
                     assert (
                         st._full_buffer.data_ptr(),
@@ -2495,7 +2531,7 @@ def test_sparse_kv_offload_e2e_on_strided_aos_host_storage() -> None:
 
 
 def test_explicit_unified_host_storage_and_fail_closed_guards(monkeypatch) -> None:
-    """Non-probe independent Host offload requires unified storage; unified requires independent Host groups."""
+    """Non-probe independent Host offload allocates unified storage; probe skips it."""
     from tokenspeed.runtime.layers.attention.kv_cache import offload as offload_mod
 
     host_spec = CacheGroupSpec("full_attention", "full_history", 8, 1, replayable=False)
@@ -2525,14 +2561,6 @@ def test_explicit_unified_host_storage_and_fail_closed_guards(monkeypatch) -> No
     ).bind(request_slots=3, device_rows=128, require_registered_host=False)
     plan = layout.bind(4, independent_group_page_counts={"full_attention": 4})
     storage = st_mod.plan_cache_storage(plan, specs, offload=cfg, device="cpu")
-    with pytest.raises(ValueError, match="require unified Host storage"):
-        arena_mod.CacheArena(
-            plan,
-            "cpu",
-            cache_group_specs=specs,
-            storage_plan=storage,
-            use_unified_host_storage=False,
-        )
     plain_group = CacheGroupSpec("kv", "full_history", 8, 1, replayable=False)
     plain_layout = plan_mod.pack(
         ((plain_group, (plan_mod.CacheFieldSpec("k", "k", (8, 4), "bfloat16"),)),),
@@ -2542,13 +2570,17 @@ def test_explicit_unified_host_storage_and_fail_closed_guards(monkeypatch) -> No
         max_padding_fraction=float("inf"),
     )
     plain_plan = plain_layout.bind(2)
-    with pytest.raises(ValueError, match="requires independent Host offload groups"):
+    with pytest.raises(ValueError, match="requires an active offload_config"):
         arena_mod.CacheArena(
             plain_plan,
             "cpu",
             cache_group_specs=(plain_group,),
-            use_unified_host_storage=True,
+            unified_host_storage=object(),
         )
+    plain_arena = arena_mod.CacheArena(
+        plain_plan, "cpu", cache_group_specs=(plain_group,)
+    )
+    assert plain_arena.unified_host_storage is None
 
     zeros = torch.zeros
     monkeypatch.setattr(torch.version, "cuda", None)
@@ -2569,6 +2601,14 @@ def test_explicit_unified_host_storage_and_fail_closed_guards(monkeypatch) -> No
         storage_plan=storage,
     )
     assert probe.unified_host_storage is None
+    with _mock_alloc(zero=True):
+        live = arena_mod.CacheArena(
+            plan,
+            "cpu",
+            cache_group_specs=specs,
+            storage_plan=storage,
+        )
+    assert live.unified_host_storage is not None
 
 
 if __name__ == "__main__":

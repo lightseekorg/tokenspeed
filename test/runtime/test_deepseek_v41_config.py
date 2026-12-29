@@ -477,10 +477,7 @@ def test_real_server_args_prepare_cache_pool_and_backend(runtime_config, overlap
     assert 0 < plan.arena_bytes < 64 << 20
     assert plan.arena_bytes + setup.fixed_workspace_bytes <= setup.cache_budget_bytes
     arena = create_cache_arena(
-        setup.spec,
-        device=attn.device,
-        enable_memory_saver=False,
-        use_unified_host_storage=False,
+        setup.spec, device=attn.device, enable_memory_saver=False
     )
     pool = create_cache_pool(
         setup.spec,

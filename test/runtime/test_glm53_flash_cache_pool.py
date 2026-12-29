@@ -165,7 +165,6 @@ def test_glm53_flash_pool_binds_paged_cache_and_request_local_tail() -> None:
         "cuda",
         cache_group_specs=tuple(spec for spec, _ in groups),
         token_capacity=1024,
-        use_unified_host_storage=False,
     )
     pool_options = Glm53FlashPoolOptions(
         index_kpool=text_config.index_kpool,

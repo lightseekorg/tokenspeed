@@ -859,10 +859,7 @@ def _transfer_kda_pool(usable_pages: int, recurrent_dtype: torch.dtype):
         max_padding_fraction=float("inf"),
     ).bind(usable_pages)
     arena = CacheArena(
-        plan,
-        "cuda",
-        cache_group_specs=tuple(spec for spec, _ in groups),
-        use_unified_host_storage=False,
+        plan, "cuda", cache_group_specs=tuple(spec for spec, _ in groups)
     )
     return HybridKDATokenToKVPool(
         arena=arena,

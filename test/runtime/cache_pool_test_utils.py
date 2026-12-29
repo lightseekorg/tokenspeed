@@ -158,7 +158,6 @@ def make_arena(plan, device: str = "cuda", **kwargs) -> CacheArena:
     """Allocate the arena the pool(s) under test are compute views onto."""
     if "cache_group_specs" not in kwargs:
         kwargs["cache_group_specs"] = plan_group_specs(plan)
-    kwargs.setdefault("use_unified_host_storage", False)
     return CacheArena(plan, device, **kwargs)
 
 
@@ -227,12 +226,7 @@ def make_mha_pool_for_groups(
         alignment=1,
         max_padding_fraction=float("inf"),
     )
-    arena = CacheArena(
-        layout.bind(32),
-        device,
-        cache_group_specs=cache_group_specs,
-        use_unified_host_storage=False,
-    )
+    arena = CacheArena(layout.bind(32), device, cache_group_specs=cache_group_specs)
     return MHATokenToKVPool(arena, torch.float16, 1, 1, len(cache_group_specs), 0)
 
 
@@ -300,7 +294,6 @@ def make_qsa_pool_for_layers(
         device,
         cache_group_specs=specs,
         enable_memory_saver=enable_memory_saver,
-        use_unified_host_storage=False,
     )
     return MHATokenToKVPool(
         arena,
@@ -452,12 +445,7 @@ def make_mla_pool_at_read_limit(degree: int, *, overflow: bool) -> MLATokenToKVP
     )
     # The last token of a real block is at block_id * 2 * grain + grain - 1.
     parents = ((1 << 31) - grain) // (2 * grain * degree) + int(overflow)
-    arena = CacheArena(
-        layout.bind(parents),
-        "meta",
-        cache_group_specs=(group, state),
-        use_unified_host_storage=False,
-    )
+    arena = CacheArena(layout.bind(parents), "meta", cache_group_specs=(group, state))
     return MLATokenToKVPool(
         arena, torch.bfloat16, torch.bfloat16, "none", 512, 64, 1, 0
     )

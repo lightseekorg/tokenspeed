@@ -178,7 +178,6 @@ def _pool():
         pack([(spec, fields)], prefix_granularity=16).bind(4),
         "cuda",
         cache_group_specs=(spec,),
-        use_unified_host_storage=False,
     )
     return MHATokenToKVPool(arena, torch.float32, 1, 8, 1, 0)
 

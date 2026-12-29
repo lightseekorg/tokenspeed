@@ -555,19 +555,16 @@ class HostCacheStorage:
             ):
                 raise ValueError("Invalid external Host L2 buffer layout or alignment")
             self._full_buffer = buffer
-        elif allocator is not None:
-            full_buffer, backing = allocator.allocate_contiguous(
-                self.total_allocation_bytes,
-                chunk_alignment_bytes=self.host_lcm_block_bytes,
-                sleep_buffers=sleep_buffers,
-            )
-            self._registered_backing = backing
-            self._full_buffer = full_buffer
-            if backing is not None and backing._restore_spec is not None:
-                self.register_chunk_bytes = backing._restore_spec[0]
         else:
             self._full_buffer, self._registered_backing = (
-                allocate_host_buffer_with_backing(
+                allocator.allocate_contiguous(
+                    self.total_allocation_bytes,
+                    align=align_host_buffer,
+                    chunk_alignment_bytes=self.host_lcm_block_bytes,
+                    sleep_buffers=sleep_buffers,
+                )
+                if allocator is not None
+                else allocate_host_buffer_with_backing(
                     self.total_allocation_bytes,
                     align=align_host_buffer,
                     register_chunk_bytes=self.register_chunk_bytes,
@@ -577,7 +574,14 @@ class HostCacheStorage:
                     sleep_buffers=sleep_buffers,
                 )
             )
+            if (
+                self._registered_backing is not None
+                and self._registered_backing._restore_spec is not None
+            ):
+                self.register_chunk_bytes = self._registered_backing._restore_spec[0]
         if self._full_buffer.data_ptr() == 0 or not self._full_buffer.is_pinned():
+            if self._registered_backing is not None:
+                self._registered_backing.discard()
             raise RuntimeError(
                 f"Failed to allocate {self.total_allocation_bytes} pinned CPU bytes "
                 f"for Host cache (address={self._full_buffer.data_ptr()})"

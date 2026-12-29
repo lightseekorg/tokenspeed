@@ -275,7 +275,6 @@ def test_offload_probe_budget_includes_hot_storage(monkeypatch) -> None:
         attn_config.device,
         cache_group_specs=setup.spec.cache_group_specs,
         storage_plan=setup.spec.storage_plan,
-        use_unified_host_storage=False,
     )
     report = registry._cache_storage_report(
         configured_cache_bytes=setup.cache_budget_bytes,
@@ -305,7 +304,6 @@ def test_offload_probe_budget_includes_hot_storage(monkeypatch) -> None:
         attn_config.device,
         cache_group_specs=serving.spec.cache_group_specs,
         storage_plan=serving.spec.storage_plan,
-        use_unified_host_storage=False,
     )
     assert serving_arena.compute_field("layer.0.latent_kv").shape[0] == rows
 

@@ -310,6 +310,139 @@ def allocate_blob_arena(
         return torch.empty((rows, nbytes), dtype=torch.uint8, pin_memory=nbytes > 0)
 
 
+def _resolve_l2_lcm_blocks(
+    *,
+    l2_tier: bool,
+    device_lcm_blocks: int,
+    host_lcm_block_bytes: int,
+    host_ratio: float,
+    host_size_gb: float,
+    host_l2_allocator: HostL2Allocator | None,
+    chunked_registration: bool,
+    alignment_padding: int,
+    share_bytes: int,
+    share_source: str,
+    pool_pinned_bytes: int,
+    nprocs_per_node: int,
+    world_cpu_group,
+) -> tuple[int, int]:
+    """Resolve requested and cluster-agreed Host L2 LCM block counts."""
+    host_lcm_blocks = (
+        _num_host_lcm_blocks(
+            host_lcm_block_bytes=host_lcm_block_bytes,
+            device_lcm_blocks=device_lcm_blocks,
+            host_ratio=host_ratio,
+            host_size_gb=host_size_gb,
+        )
+        if l2_tier
+        else 0
+    )
+    aligned_l2_blocks = host_lcm_blocks
+    if l2_tier and alignment_padding:
+        requested_l2_bytes = host_lcm_blocks * host_lcm_block_bytes
+        reservation = pinned_host_bytes(requested_l2_bytes)
+        padded_reservation = pinned_host_bytes(requested_l2_bytes + alignment_padding)
+        if padded_reservation > max(
+            reservation, requested_l2_bytes + alignment_padding
+        ):
+            aligned_blocks = (
+                largest_pinned_fit(
+                    reservation,
+                    block_bytes=host_lcm_block_bytes,
+                    padding_bytes=alignment_padding,
+                )
+                // host_lcm_block_bytes
+            )
+            if 0 < aligned_blocks < host_lcm_blocks:
+                aligned_l2_blocks = aligned_blocks
+                if host_size_gb > 0:
+                    logger.warning(
+                        f"Reduced Host L2 from {host_lcm_blocks} to "
+                        f"{aligned_blocks} LCM blocks to keep alignment padding "
+                        f"within its {reservation / 1e9:.2f} GB pinned reservation"
+                    )
+                    host_lcm_blocks = aligned_blocks
+    # The L2 blocks every rank's share holds beside the pool. Agreeing on
+    # it is also a barrier: no rank pins before every rank read its share.
+    if host_l2_allocator is not None:
+        # External pools in this interface are shared by all ranks on the
+        # host. Their placement policy is owned by the plugin.
+        try:
+            fitting_l2_blocks = (
+                host_l2_allocator.available_bytes(nprocs_per_node)
+                // host_lcm_block_bytes
+            )
+        except OSError:
+            # A local pool can be missing on just one host. Join the
+            # agreement below before any rank refuses the allocation.
+            logger.exception("Cannot query external Host L2 capacity")
+            fitting_l2_blocks = -1
+    elif chunked_registration:
+        room = max(0, share_bytes - pool_pinned_bytes)
+        fitting_l2_blocks = (
+            room // mmap.PAGESIZE * mmap.PAGESIZE
+        ) // host_lcm_block_bytes
+    else:
+        fitting_l2_blocks = (
+            largest_pinned_fit(
+                share_bytes - pool_pinned_bytes,
+                block_bytes=host_lcm_block_bytes,
+                padding_bytes=alignment_padding,
+            )
+            // host_lcm_block_bytes
+        )
+    if host_size_gb <= 0 or host_l2_allocator is not None:
+        # Keep the agreed capacity within every rank's requested block count.
+        fitting_l2_blocks = min(fitting_l2_blocks, aligned_l2_blocks)
+    fitting_l2_blocks = _min_over_ranks(fitting_l2_blocks, world_cpu_group)
+    if host_l2_allocator is not None and fitting_l2_blocks <= 0:
+        if fitting_l2_blocks < 0:
+            raise MemoryError(
+                "External Host L2 capacity unavailable on at least one rank"
+            )
+        raise MemoryError(
+            f"Insufficient external Host L2 capacity: need {host_lcm_blocks} "
+            f"blocks per rank, tightest rank fits {fitting_l2_blocks}"
+        )
+    if (
+        l2_tier
+        and (host_size_gb <= 0 or host_l2_allocator is not None)
+        and 0 < fitting_l2_blocks < host_lcm_blocks
+    ):
+        # The mirrored schedulers share one Host page count. External
+        # pools cap either size mode. The built-in pool caps only ratios
+        # here, after accounting for alignment in its original reservation.
+        if host_l2_allocator is None:
+            logger.warning(
+                "Capped the compact Host L2 from "
+                f"{host_lcm_blocks * host_lcm_block_bytes / 1e9:.2f} GB to "
+                f"{fitting_l2_blocks * host_lcm_block_bytes / 1e9:.2f} GB per "
+                "rank, fitting alignment padding within the requested pinned "
+                "reservation and every rank's Host memory share: "
+                f"--kvstore-ratio {host_ratio} asks for more. The "
+                f"{nprocs_per_node} ranks of a node pin Host memory together, "
+                "under the pinned allocator settings; this rank's share "
+                f"is {share_bytes / 1e9:.2f} GB after headroom (from {share_source})"
+            )
+        else:
+            requested_option = (
+                f"--kvstore-size {host_size_gb}"
+                if host_size_gb > 0
+                else f"--kvstore-ratio {host_ratio}"
+            )
+            logger.warning(
+                "Capped the compact Host L2 from "
+                f"{host_lcm_blocks * host_lcm_block_bytes / 1e9:.2f} GB to "
+                f"{fitting_l2_blocks * host_lcm_block_bytes / 1e9:.2f} GB per "
+                "rank to fit every rank's external pool capacity and requested "
+                f"block count. {requested_option} resolves to {host_lcm_blocks} "
+                f"blocks on this rank, capped to {fitting_l2_blocks} blocks. "
+                f"Each node's {nprocs_per_node} ranks share its external Host L2 pool."
+            )
+        host_lcm_blocks = fitting_l2_blocks
+    return host_lcm_blocks, fitting_l2_blocks
+
+
 class HostCacheExecutor:
     """Execute group-aware D2H/H2D operations against the two compact Host tiers."""
 
@@ -531,17 +664,6 @@ class HostCacheExecutor:
             host_lcm_block_bytes = host_plan.parent_bytes
             self.host_group_packing = host_plan.virtual_packing
 
-        # --- L2 prefix tier -------------------------------------------------
-        host_lcm_blocks = 0
-        if host_storage is not None:
-            host_lcm_blocks = host_storage.num_host_lcm_blocks
-        elif l2_tier:
-            host_lcm_blocks = _num_host_lcm_blocks(
-                host_lcm_block_bytes=host_lcm_block_bytes,
-                device_lcm_blocks=self.layout.num_lcm_blocks,
-                host_ratio=host_ratio,
-                host_size_gb=host_size_gb,
-            )
         # --- retraction snapshot pool -----------------------------------------
         unified_retract_active = (
             self.unified_snapshot_storage and not snapshot_pool.disabled
@@ -590,17 +712,13 @@ class HostCacheExecutor:
         share_bytes, share_source = host_memory_share(
             nprocs_per_node=nprocs_per_node, headroom_bytes=host_headroom_bytes
         )
+        if host_register_chunk_bytes < 0:
+            raise ValueError("Host registration chunk size must be nonnegative")
         chunked_registration = host_storage is None and host_register_chunk_bytes > 0
         has_registered_host_storage = (
             host_storage is not None and host_storage._registered_backing is not None
         )
-        if host_register_chunk_bytes < 0:
-            raise ValueError("Host registration chunk size must be nonnegative")
-        if (
-            host_storage is None
-            and chunked_registration
-            and (not l2_tier or not current_platform().is_nvidia)
-        ):
+        if chunked_registration and (not l2_tier or not current_platform().is_nvidia):
             raise ValueError("Chunked Host registration requires NVIDIA CUDA L2")
         if release_snapshot_on_sleep and not (
             snapshot_lcm_blocks or unified_retract_active
@@ -615,47 +733,20 @@ class HostCacheExecutor:
             and not chunked_registration
         ):
             raise ValueError("Serialized registration requires a positive chunk size")
+        if host_l2_allocator is not None and (not l2_tier or chunked_registration):
+            raise ValueError(
+                "An external allocator requires local L2 without chunked registration"
+            )
         # A GPU's stores to the other node's pages are several times slower and stall its kernels.
         host_node = (
             host_memory.host_numa_node(torch.cuda.current_device())
             if device.type == "cuda"
             else None
         )
-        if chunked_registration:
-            numa_ranks = _ranks_on_numa_node(
-                host_node, nprocs_per_node, world_cpu_group
-            )
-            # Sleepable mappings also prefault under the default memory policy.
-            # Budget both pools before either is pinned.
-            if host_node is not None or sleep_enabled:
-                prefault = host_prefault_share(
-                    numa_node=host_node,
-                    ranks_on_numa_node=numa_ranks,
-                    nprocs_per_node=nprocs_per_node,
-                )
-                if prefault is not None and prefault[0] < share_bytes:
-                    share_bytes, share_source = prefault
-        if host_l2_allocator is not None and (not l2_tier or chunked_registration):
-            raise ValueError(
-                "An external allocator requires local L2 without chunked registration"
-            )
-        align_host_buffer = (
-            host_storage is None
-            and l2_tier
-            and (
-                chunked_registration
-                or block_alignment > 1
-                or (current_platform().is_nvidia and host_register_enabled())
-            )
-        )
-        alignment_padding = (
-            HOST_BUFFER_ALIGNMENT_BYTES - 1
-            if align_host_buffer
-            and not chunked_registration
-            and host_l2_allocator is None
-            else 0
-        )
         self.sleep_buffers = HostCacheSleep(host_node) if sleep_enabled else None
+        track_host_in_sleep = release_host_cache_on_sleep or (
+            release_snapshot_on_sleep and unified_retract_active
+        )
         # Only the page pools use registered mappings. The slot-state arena
         # stays allocated on the PyTorch pinned allocator across sleep.
         page_pool_reservation = (
@@ -664,120 +755,53 @@ class HostCacheExecutor:
         pool_pinned_bytes = page_pool_reservation(snapshot_bytes) + pinned_host_bytes(
             arena_bytes
         )
-        aligned_l2_blocks = host_lcm_blocks
-        if host_storage is None and l2_tier and alignment_padding:
-            requested_l2_bytes = host_lcm_blocks * host_lcm_block_bytes
-            reservation = pinned_host_bytes(requested_l2_bytes)
-            padded_reservation = pinned_host_bytes(
-                requested_l2_bytes + alignment_padding
-            )
-            if padded_reservation > max(
-                reservation, requested_l2_bytes + alignment_padding
-            ):
-                aligned_blocks = (
-                    largest_pinned_fit(
-                        reservation,
-                        block_bytes=host_lcm_block_bytes,
-                        padding_bytes=alignment_padding,
-                    )
-                    // host_lcm_block_bytes
-                )
-                if 0 < aligned_blocks < host_lcm_blocks:
-                    aligned_l2_blocks = aligned_blocks
-                    if host_size_gb > 0:
-                        logger.warning(
-                            f"Reduced Host L2 from {host_lcm_blocks} to "
-                            f"{aligned_blocks} LCM blocks to keep alignment padding "
-                            f"within its {reservation / 1e9:.2f} GB pinned reservation"
-                        )
-                        host_lcm_blocks = aligned_blocks
-        fitting_l2_blocks = host_lcm_blocks
+        allocates_l2 = host_storage is None and l2_tier
+        align_host_buffer = allocates_l2 and (
+            chunked_registration
+            or block_alignment > 1
+            or (current_platform().is_nvidia and host_register_enabled())
+        )
+        alignment_padding = (
+            HOST_BUFFER_ALIGNMENT_BYTES - 1
+            if align_host_buffer
+            and not chunked_registration
+            and host_l2_allocator is None
+            else 0
+        )
         if host_storage is None:
-            # The L2 blocks every rank's share holds beside the pool. Agreeing on
-            # it is also a barrier: no rank pins before every rank read its share.
-            if host_l2_allocator is not None:
-                # External pools in this interface are shared by all ranks on the
-                # host. Their placement policy is owned by the plugin.
-                ranks = nprocs_per_node
-                try:
-                    fitting_l2_blocks = (
-                        host_l2_allocator.available_bytes(ranks) // host_lcm_block_bytes
-                    )
-                except OSError:
-                    # A local pool can be missing on just one host. Join the
-                    # agreement below before any rank refuses the allocation.
-                    logger.exception("Cannot query external Host L2 capacity")
-                    fitting_l2_blocks = -1
-            elif chunked_registration:
-                room = max(0, share_bytes - pool_pinned_bytes)
-                fitting_l2_blocks = (
-                    room // mmap.PAGESIZE * mmap.PAGESIZE
-                ) // host_lcm_block_bytes
-            else:
-                fitting_l2_blocks = (
-                    largest_pinned_fit(
-                        share_bytes - pool_pinned_bytes,
-                        block_bytes=host_lcm_block_bytes,
-                        padding_bytes=alignment_padding,
-                    )
-                    // host_lcm_block_bytes
+            if chunked_registration and (host_node is not None or sleep_enabled):
+                numa_ranks = _ranks_on_numa_node(
+                    host_node, nprocs_per_node, world_cpu_group
                 )
-            if host_size_gb <= 0 or host_l2_allocator is not None:
-                # Keep the agreed capacity within every rank's requested block count.
-                fitting_l2_blocks = min(fitting_l2_blocks, aligned_l2_blocks)
-            fitting_l2_blocks = _min_over_ranks(fitting_l2_blocks, world_cpu_group)
-            if host_l2_allocator is not None and fitting_l2_blocks <= 0:
-                if fitting_l2_blocks < 0:
-                    raise MemoryError(
-                        "External Host L2 capacity unavailable on at least one rank"
-                    )
-                raise MemoryError(
-                    f"Insufficient external Host L2 capacity: need {host_lcm_blocks} "
-                    f"blocks per rank, tightest rank fits {fitting_l2_blocks}"
+                # Sleepable mappings also prefault under the default memory policy.
+                # Budget both pools before either is pinned.
+                prefault = host_prefault_share(
+                    numa_node=host_node,
+                    ranks_on_numa_node=numa_ranks,
+                    nprocs_per_node=nprocs_per_node,
                 )
-            if (
-                l2_tier
-                and (host_size_gb <= 0 or host_l2_allocator is not None)
-                and 0 < fitting_l2_blocks < host_lcm_blocks
-            ):
-                # The mirrored schedulers share one Host page count. External
-                # pools cap either size mode. The built-in pool caps only ratios
-                # here, after accounting for alignment in its original reservation.
-                if host_l2_allocator is None:
-                    logger.warning(
-                        "Capped the compact Host L2 from "
-                        f"{host_lcm_blocks * host_lcm_block_bytes / 1e9:.2f} GB to "
-                        f"{fitting_l2_blocks * host_lcm_block_bytes / 1e9:.2f} GB per "
-                        "rank, fitting alignment padding within the requested pinned "
-                        "reservation and every rank's Host memory share: "
-                        f"--kvstore-ratio {host_ratio} asks for more. The "
-                        f"{nprocs_per_node} ranks of a node pin Host memory together, "
-                        "under the pinned allocator settings; this rank's share "
-                        f"is {share_bytes / 1e9:.2f} GB after headroom (from {share_source})"
-                    )
-                else:
-                    requested_option = (
-                        f"--kvstore-size {host_size_gb}"
-                        if host_size_gb > 0
-                        else f"--kvstore-ratio {host_ratio}"
-                    )
-                    logger.warning(
-                        "Capped the compact Host L2 from "
-                        f"{host_lcm_blocks * host_lcm_block_bytes / 1e9:.2f} GB to "
-                        f"{fitting_l2_blocks * host_lcm_block_bytes / 1e9:.2f} GB per "
-                        "rank to fit every rank's external pool capacity and requested "
-                        f"block count. {requested_option} resolves to {host_lcm_blocks} "
-                        f"blocks on this rank, capped to {fitting_l2_blocks} blocks. "
-                        f"Each node's {nprocs_per_node} ranks share its external Host L2 pool."
-                    )
-                host_lcm_blocks = fitting_l2_blocks
+                if prefault is not None and prefault[0] < share_bytes:
+                    share_bytes, share_source = prefault
+            host_lcm_blocks, fitting_l2_blocks = _resolve_l2_lcm_blocks(
+                l2_tier=l2_tier,
+                device_lcm_blocks=self.layout.num_lcm_blocks,
+                host_lcm_block_bytes=host_lcm_block_bytes,
+                host_ratio=host_ratio,
+                host_size_gb=host_size_gb,
+                host_l2_allocator=host_l2_allocator,
+                chunked_registration=chunked_registration,
+                alignment_padding=alignment_padding,
+                share_bytes=share_bytes,
+                share_source=share_source,
+                pool_pinned_bytes=pool_pinned_bytes,
+                nprocs_per_node=nprocs_per_node,
+                world_cpu_group=world_cpu_group,
+            )
+        else:
+            host_lcm_blocks = fitting_l2_blocks = host_storage.num_host_lcm_blocks
         # The ranks' mirrored schedulers share one page count per Host tier,
-        # so every rank must resolve the same counts. Built-in sizes in gigabytes
-        # resolve to different counts where the ranks' Host LCM blocks differ
-        # in bytes, as they can on pipeline stages, which store different
-        # layers. The comparison is a collective, so it runs before
-        # check_host_memory, whose rank-local refusal would otherwise leave
-        # the other ranks waiting in it; every rank raises together.
+        # so every rank must resolve the same counts before any rank refuses
+        # local Host memory.
         for name, count in (
             ("Host L2 LCM blocks", host_lcm_blocks),
             ("snapshot pool LCM blocks", snapshot_lcm_blocks),
@@ -809,22 +833,15 @@ class HostCacheExecutor:
                     f"this rank requires at least {unit} bytes"
                 )
             host_register_chunk_bytes = effective_chunk_bytes
-        validate_host_group_packing(
-            self.host_group_packing,
-            cpu_group=world_cpu_group,
-        )
+        validate_host_group_packing(self.host_group_packing, cpu_group=world_cpu_group)
         l2_bytes = host_lcm_blocks * host_lcm_block_bytes
-        # A pre-allocated HostCacheStorage is already resident, so only check
-        # additional snapshot/blob allocations against remaining headroom.
+        needs_builtin_l2_mem = host_l2_allocator is None and host_storage is None
         l2_pinned_bytes = (
             page_pool_reservation(l2_bytes + alignment_padding)
-            if host_l2_allocator is None and host_storage is None
+            if needs_builtin_l2_mem
             else 0
         )
-        # An external L2 or pre-allocated storage with no snapshot pool pins no
-        # additional ordinary Host memory, even when the per-rank share is
-        # negative after headroom.
-        if (host_l2_allocator is None and host_storage is None) or pool_pinned_bytes:
+        if needs_builtin_l2_mem or pool_pinned_bytes:
             check_host_memory(
                 l2_pinned_bytes + pool_pinned_bytes,
                 share_bytes=share_bytes,
@@ -832,8 +849,6 @@ class HostCacheExecutor:
                 purpose="the compact Host cache",
             )
         if chunked_registration and fitting_l2_blocks < host_lcm_blocks:
-            # A peer failed its local budget check. Do not pin on the
-            # remaining ranks when even one block or an explicit size fails.
             raise ValueError(
                 f"Not enough Host memory on every rank for {host_lcm_blocks} "
                 f"Host L2 blocks. The tightest rank fits {fitting_l2_blocks}."
@@ -844,34 +859,14 @@ class HostCacheExecutor:
             f"snapshot reservation={pool_pinned_bytes / 1e9:.2f} GB, "
             f"rank share={share_bytes / 1e9:.2f} GB"
         )
-
-        self.host_storage: HostCacheStorage | None = None
-        self.block_owners: BlockOwnerTranslation | None = None
-        self._transfer_geometry = None
-        if huffman_config is not None:
-            # Validate the shared packing before allocating either pinned pool.
-            capacity = huffman_config.capacity(host_plan, total_parents=host_lcm_blocks)
-        if host_storage is not None:
-            # Externally injected host_storage is owned by CacheArena, which is
-            # the sole sleep/wake owner for its registered backing; never track
-            # it again in HostCacheExecutor.sleep_buffers.
-            self.host_storage = host_storage
-            if has_device_transfer_groups and (l2_tier or unified_retract_active):
-                with self._memory_saver_adapter.named_region("cache_transfer"):
-                    self._transfer_geometry = build_transfer_geometry(
-                        self.layout, self.host_storage, io_backend=io_backend
-                    )
-            prefix_packing = self.host_storage.group_packing
-            self.block_owners = BlockOwnerTranslation.for_host_pool(
-                self.layout,
-                contract,
-                num_host_lcm_blocks=host_lcm_blocks,
-                host_group_packing=prefix_packing,
-                rank=kvp_rank,
-            )
-        elif l2_tier:
+        huffman_capacity = (
+            huffman_config.capacity(host_plan, total_parents=host_lcm_blocks)
+            if huffman_config is not None
+            else None
+        )
+        if allocates_l2:
             with trace_pinned_host_allocation("prefix_l2", l2_bytes):
-                self.host_storage = HostCacheStorage(
+                host_storage = HostCacheStorage(
                     self.layout,
                     group_specs=contract.group_specs,
                     plan=host_plan,
@@ -882,16 +877,20 @@ class HostCacheExecutor:
                     register_chunk_bytes=host_register_chunk_bytes,
                     register_serialize=host_register_serialize,
                     numa_node=host_node if host_l2_allocator is None else None,
-                    sleep_buffers=(
-                        self.sleep_buffers
-                        if (
-                            release_host_cache_on_sleep
-                            or (release_snapshot_on_sleep and unified_retract_active)
-                        )
-                        else None
-                    ),
+                    sleep_buffers=self.sleep_buffers if track_host_in_sleep else None,
                 )
-            if has_device_transfer_groups:
+        elif (
+            host_storage is not None
+            and track_host_in_sleep
+            and self.sleep_buffers is not None
+            and host_storage._registered_backing is not None
+        ):
+            self.sleep_buffers.track(host_storage._registered_backing)
+        self.host_storage: HostCacheStorage | None = host_storage
+        self.block_owners: BlockOwnerTranslation | None = None
+        self._transfer_geometry = None
+        if self.host_storage is not None:
+            if has_device_transfer_groups and (l2_tier or unified_retract_active):
                 with self._memory_saver_adapter.named_region("cache_transfer"):
                     self._transfer_geometry = build_transfer_geometry(
                         self.layout, self.host_storage, io_backend=io_backend
@@ -904,7 +903,7 @@ class HostCacheExecutor:
                     self.layout,
                     self.host_storage,
                     config=huffman_config,
-                    capacity=capacity,
+                    capacity=huffman_capacity,
                     geometry=self._transfer_geometry,
                     backend=self.transfer_backend,
                     memory_saver=self._memory_saver_adapter,
@@ -934,9 +933,7 @@ class HostCacheExecutor:
         # (unified HostPool backs snapshots when max_retracted_requests > 0 and
         # Host-primary groups exist; otherwise capacity blocks abort victims).
         self.num_host_pages = (
-            host_lcm_blocks + 1
-            if (l2_tier or self.unified_snapshot_storage or host_storage is not None)
-            else 0
+            host_lcm_blocks + 1 if self.host_storage is not None else 0
         )
         self.num_snapshot_pages = snapshot_lcm_blocks + 1
         self.snapshot_storage: HostCacheStorage | None = None
@@ -949,12 +946,6 @@ class HostCacheExecutor:
             self.snapshot_storage = self.host_storage
             self.snapshot_block_owners = self.block_owners
             self._snapshot_geometry = self._transfer_geometry
-            with trace_pinned_host_allocation("snapshot_slot_state", arena_bytes):
-                self.blob_arena = allocate_blob_arena(
-                    self.max_retracted_requests + 1,
-                    self.blob_bytes,
-                    numa_node=host_node,
-                )
         elif snapshot_lcm_blocks:
             with trace_pinned_host_allocation("retraction_snapshot", snapshot_bytes):
                 self.snapshot_storage = HostCacheStorage(
@@ -979,6 +970,7 @@ class HostCacheExecutor:
                 host_group_packing=self.snapshot_storage.group_packing,
                 rank=kvp_rank,
             )
+        if unified_retract_active or snapshot_lcm_blocks:
             # One row per retracted request, indexed by the op's snapshot_slot.
             # The scheduler numbers slots from 1, like request-pool indices.
             with trace_pinned_host_allocation("snapshot_slot_state", arena_bytes):
@@ -1049,9 +1041,9 @@ class HostCacheExecutor:
 
         arena = device_pool.arena
         if (
-            host_storage is not None
+            self.host_storage is not None
             and isinstance(arena, CacheArena)
-            and arena.unified_host_storage is host_storage
+            and arena.unified_host_storage is self.host_storage
         ):
             arena.bind_host_cache_executor(self)
         if snapshot_lcm_blocks and has_device_transfer_groups:

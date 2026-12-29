@@ -197,12 +197,7 @@ class _RuntimeMixedAttention:
             cache_blocks_per_lcm_block={gid: 1 for gid in self.groups},
             max_padding_fraction=float("inf"),
         )
-        arena = CacheArena(
-            layout.bind(192),
-            device,
-            cache_group_specs=groups,
-            use_unified_host_storage=False,
-        )
+        arena = CacheArena(layout.bind(192), device, cache_group_specs=groups)
         arena.buffer.zero_()
         self.cache = MHATokenToKVPool(
             arena, torch.bfloat16, KV_HEADS, HEAD_DIM, len(groups), 0

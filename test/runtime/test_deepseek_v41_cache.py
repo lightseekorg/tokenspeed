@@ -202,7 +202,6 @@ def _pool(recipe, device, *, enable_memory_saver=False):
         token_capacity=1024,
         enable_memory_saver=enable_memory_saver,
         backup_device_kv=False,
-        use_unified_host_storage=False,
     )
     return DeepseekV41CachePool(arena, layer_num=40, rank=0, field_layer_offset=0)
 
@@ -2016,7 +2015,6 @@ def test_recipe_declares_the_private_groups_replayable():
         cache_group_specs=cached_swa,
         token_capacity=1024,
         enable_memory_saver=False,
-        use_unified_host_storage=False,
     )
     pool = DeepseekV41CachePool(arena, layer_num=40, rank=0, field_layer_offset=0)
     with pytest.raises(ValueError, match="must be a replayable group"):
@@ -6369,7 +6367,6 @@ def _meta_read_capacity_pool(recipe, parents, *, packing_overrides=None):
         layout.bind(parents),
         "meta",
         cache_group_specs=tuple(group for group, _ in declarations),
-        use_unified_host_storage=False,
     )
     return DeepseekV41CachePool(arena, layer_num=40, rank=0, field_layer_offset=0)
 

@@ -132,12 +132,7 @@ def test_legacy_flatkv_plane_keeps_native_padded_pages():
         alignment=1,
         max_padding_fraction=float("inf"),
     )
-    arena = CacheArena(
-        layout.bind(2),
-        "cpu",
-        cache_group_specs=(group,),
-        use_unified_host_storage=False,
-    )
+    arena = CacheArena(layout.bind(2), "cpu", cache_group_specs=(group,))
     field = arena.plan.field("layer.0.global_kv")
     assert field.page_stride_bytes == 40
     arena.buffer.fill_(238)
@@ -196,12 +191,7 @@ def test_flat_kv_pool_validates_atom_capacity_without_allocating(
         cache_blocks_per_lcm_block={"history": 1, "state": 1},
         max_padding_fraction=float("inf"),
     )
-    arena = CacheArena(
-        layout.bind(parents),
-        "meta",
-        cache_group_specs=(history, state),
-        use_unified_host_storage=False,
-    )
+    arena = CacheArena(layout.bind(parents), "meta", cache_group_specs=(history, state))
     pool = MHATokenToKVPool(
         arena=arena,
         dtype=torch.bfloat16,
@@ -322,12 +312,7 @@ def test_flat_kv_gpu_store_reaches_original_field(dtype, kernel_page_size, graph
         cache_blocks_per_lcm_block={spec.group_id: 1},
         max_padding_fraction=float("inf"),
     )
-    arena = CacheArena(
-        layout.bind(8),
-        "cuda",
-        cache_group_specs=(spec,),
-        use_unified_host_storage=False,
-    )
+    arena = CacheArena(layout.bind(8), "cuda", cache_group_specs=(spec,))
     pool = MHATokenToKVPool(arena, dtype, heads, dim, 2, 0)
     multiplier = pool.atom_pages_per_block(
         spec.group_id, kernel_page_size, write_slot_dtype=torch.int32
@@ -422,12 +407,7 @@ def test_flat_kv_rejects_each_misaligned_page_even_when_the_span_aligns():
     # Three pages make the complete span row-aligned despite a half-row gap
     # between each page; checking only that span would miss the bad stride.
     with pytest.raises(ValueError, match="whole number of atom rows"):
-        CacheArena(
-            layout.bind(2),
-            "cpu",
-            cache_group_specs=(group,),
-            use_unified_host_storage=False,
-        )
+        CacheArena(layout.bind(2), "cpu", cache_group_specs=(group,))
 
 
 @pytest.mark.parametrize("target_packing", [4, 5])
@@ -475,9 +455,7 @@ def test_ordinary_sink_router_keeps_raw_page_addresses(
         cache_blocks_per_lcm_block={"target": target_packing, "draft_swa": 2},
         max_padding_fraction=float("inf"),
     )
-    arena = CacheArena(
-        layout.bind(3), "cpu", cache_group_specs=specs, use_unified_host_storage=False
-    )
+    arena = CacheArena(layout.bind(3), "cpu", cache_group_specs=specs)
     pool = MHATokenToKVPool(
         arena,
         torch.bfloat16,
@@ -686,12 +664,7 @@ def test_flat_kv_capacity_fits_every_target_and_draft_history_view(
     layout = recipe.pack_groups(recipe.groups())
 
     def validate_views(plan, owns_draft):
-        arena = CacheArena(
-            plan,
-            "meta",
-            cache_group_specs=setup.spec.cache_group_specs,
-            use_unified_host_storage=False,
-        )
+        arena = CacheArena(plan, "meta", cache_group_specs=setup.spec.cache_group_specs)
         sides = [(0, setup.num_target_layers, recipe.attn_config)]
         if owns_draft:
             sides.append(
@@ -790,7 +763,6 @@ def test_flat_kv_non_qsa_draft_keeps_int64_write_capacity():
         ordinary_draft_setup.spec.memory_plan,
         "meta",
         cache_group_specs=ordinary_draft_setup.spec.cache_group_specs,
-        use_unified_host_storage=False,
     )
     target = create_cache_pool(
         ordinary_draft_setup.spec.layer_view(first_layer=0, num_layers=9),
@@ -836,12 +808,7 @@ def _qwen4_exp_pool(*, flat, device, kv_dtype, draft_num_kv_heads):
         draft_num_kv_heads=draft_num_kv_heads,
     )
     setup = recipe.setup()
-    arena = create_cache_arena(
-        setup.spec,
-        device=device,
-        enable_memory_saver=False,
-        use_unified_host_storage=False,
-    )
+    arena = create_cache_arena(setup.spec, device=device, enable_memory_saver=False)
     pools = tuple(
         create_cache_pool(
             setup.spec.layer_view(first_layer=offset, num_layers=count),
@@ -941,12 +908,7 @@ def test_flat_kv_pipeline_stages_pack_local_fields(partition, device):
             // plan.resident_block_bytes
             - 1
         )
-        arena = create_cache_arena(
-            spec,
-            device=device,
-            enable_memory_saver=False,
-            use_unified_host_storage=False,
-        )
+        arena = create_cache_arena(spec, device=device, enable_memory_saver=False)
         assert arena.allocated_device_bytes == (agreed + 1) * plan.resident_block_bytes
         assert arena.runtime_contract.group_packing == {
             group.group_id: group.cache_blocks_per_lcm_block for group in logical.groups
@@ -1396,10 +1358,7 @@ def test_one_gdn_group_keeps_each_layers_input_and_output_states(state_layers):
     )
     setup = recipe.setup()
     arena = CacheArena(
-        setup.spec.memory_plan,
-        "cpu",
-        cache_group_specs=setup.spec.cache_group_specs,
-        use_unified_host_storage=False,
+        setup.spec.memory_plan, "cpu", cache_group_specs=setup.spec.cache_group_specs
     )
     pool = create_cache_pool(
         setup.spec.layer_view(first_layer=0, num_layers=setup.num_target_layers),

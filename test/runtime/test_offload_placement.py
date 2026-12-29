@@ -96,7 +96,6 @@ def _mixed_arena(prefix_granularity):
         "cuda",
         cache_group_specs=(group,),
         storage_plan=plan_cache_storage(layout.bind(16), (group,), offload=config),
-        use_unified_host_storage=False,
     )
     return arena, names
 
@@ -338,7 +337,6 @@ def _check_offload_memory_saver_release_resume(independent: bool) -> None:
         cache_group_specs=groups,
         enable_memory_saver=True,
         storage_plan=storage,
-        use_unified_host_storage=independent,
     )
     # With enable_memory_saver=True, coupled offload registers its Host region
     # directly while independent offload pins its unified HostCacheStorage.
@@ -621,7 +619,6 @@ def _check_offload_cudagraph_replay_across_sleep_wake(
         cache_group_specs=groups,
         enable_memory_saver=True,
         storage_plan=storage,
-        use_unified_host_storage=independent,
     )
     if independent:
         assert arena.unified_host_storage is not None
@@ -853,5 +850,4 @@ def test_memory_saver_rejects_unregistrable_coupled_host_budget():
             cache_group_specs=groups,
             enable_memory_saver=True,
             storage_plan=storage,
-            use_unified_host_storage=False,
         )

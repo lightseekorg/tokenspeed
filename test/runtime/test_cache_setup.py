@@ -113,7 +113,6 @@ def _pool_over_new_arena(spec, config, *, num_layers: int, rank: int = 0):
         spec,
         device=config.device,
         enable_memory_saver=False,
-        use_unified_host_storage=False,
     )
     return create_cache_pool(
         spec,
@@ -164,7 +163,6 @@ def test_glm_workspace_budget_includes_kda_and_shared_kpool_tails(width):
         setup.spec,
         device=config.device,
         enable_memory_saver=False,
-        use_unified_host_storage=False,
     )
     backend, pool = registry._create_target_components(
         server_args=recipe.server_args,
@@ -318,7 +316,6 @@ def test_recipe_sizes_an_all_independent_layout(
             spec,
             device="cpu",
             enable_memory_saver=False,
-            use_unified_host_storage=True,
         )
     )
     assert arena.runtime_contract.token_capacity == expected_parents * 64
@@ -1065,7 +1062,6 @@ def _wide_draft_ple_backend(device: str) -> Qwen4ExpPLEBackend:
         setup.spec,
         device=device,
         enable_memory_saver=False,
-        use_unified_host_storage=False,
     )
     num_layers = setup.num_target_layers
     pool = create_cache_pool(
@@ -1527,7 +1523,6 @@ def test_ordinary_recipe_uses_the_draft_attention_family(
         setup.spec,
         device=target_attn_config.device,
         enable_memory_saver=False,
-        use_unified_host_storage=False,
     )
     target_pool = create_cache_pool(
         target_spec,
@@ -1791,7 +1786,6 @@ def test_union_contract_flows_draft_groups_to_scheduler_config() -> None:
             "cpu",
             cache_group_specs=setup.spec.cache_group_specs,
             token_capacity=setup.spec.token_capacity,
-            use_unified_host_storage=False,
         ),
         torch.uint8,
         rank=0,

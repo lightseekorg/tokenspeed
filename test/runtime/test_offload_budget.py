@@ -894,7 +894,6 @@ def test_host_region_binds_to_gpu_numa_node(monkeypatch):
         device="cuda:0",
         cache_group_specs=groups,
         storage_plan=storage,
-        use_unified_host_storage=False,
     )
     assert queried_devices == [0]
     host_regions = sum(1 for r in storage.regions if r.placement == "host")
@@ -905,12 +904,7 @@ def test_host_region_binds_to_gpu_numa_node(monkeypatch):
     seen_nodes.clear()
     queried_devices.clear()
     # Device-only arenas must not query GPU NUMA topology or bind Host pages.
-    CacheArena(
-        memory_plan,
-        device="cuda:0",
-        cache_group_specs=groups,
-        use_unified_host_storage=False,
-    )
+    CacheArena(memory_plan, device="cuda:0", cache_group_specs=groups)
     assert queried_devices == []
     assert all(node is None for node in seen_nodes)
 

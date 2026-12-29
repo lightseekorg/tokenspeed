@@ -417,12 +417,7 @@ class TestL3FlatKvRoundTripTest:
             )
         else:
             spec = _qwen_gdn_setup(2).spec
-            arena = create_cache_arena(
-                spec,
-                device="cuda",
-                enable_memory_saver=False,
-                use_unified_host_storage=False,
-            )
+            arena = create_cache_arena(spec, device="cuda", enable_memory_saver=False)
             pool = HybridMHATokenToKVPool(
                 arena=arena,
                 dtype=torch.bfloat16,

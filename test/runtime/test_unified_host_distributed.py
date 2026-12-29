@@ -264,7 +264,6 @@ def _hybrid_arena():
         cache_group_specs=specs,
         enable_memory_saver=False,
         storage_plan=plan_cache_storage(plan, specs, offload=bound, device="cuda:0"),
-        use_unified_host_storage=True,
     )
     try:
         yield arena

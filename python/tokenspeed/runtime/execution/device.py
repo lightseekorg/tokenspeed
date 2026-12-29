@@ -163,7 +163,6 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 import torch
 from tokenspeed_engine.scheduler import Cache
-from tokenspeed_kernel.ops.kvcache import zero_byte_ranges
 from tokenspeed_kernel.platform import current_platform
 from torch.utils._python_dispatch import TorchDispatchMode
 
@@ -200,10 +199,7 @@ from tokenspeed.runtime.execution.types import (
     PlannedForward,
 )
 from tokenspeed.runtime.execution.weight_memory import WeightMemoryState
-from tokenspeed.runtime.layers.attention.kv_cache.arena import (
-    CacheArena,
-    can_use_cute_host_byte_ops,
-)
+from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
 from tokenspeed.runtime.moe.expert_location import (
     ExpertLoadSnapshot,
     get_global_expert_location_metadata,
@@ -599,12 +595,15 @@ class DeviceHandle:
         pool = getattr(self._executor, "token_to_kv_pool", None)
         return None if pool is None else pool.arena
 
-    def _unified_host_arena(self) -> CacheArena | None:
+    def _preserves_unified_host_on_kv_pause(self) -> bool:
+        """Whether Host L2 owns the unified Host pool's sleep lifecycle."""
+        host_l2 = self._host_cache_executor()
         arena = self._arena()
         return (
-            arena
-            if isinstance(arena, CacheArena) and arena.unified_host_storage is not None
-            else None
+            host_l2 is not None
+            and host_l2.l2_tier_enabled
+            and isinstance(arena, CacheArena)
+            and arena.unified_host_storage is not None
         )
 
     def bind_device_thread(self) -> None:
@@ -794,25 +793,11 @@ class DeviceHandle:
 
         executor = self._executor
         l2 = self._l2
-        host_l2 = self._host_cache_executor()
-        host_primary_ids = (
-            host_l2.host_primary_group_ids if host_l2 is not None else frozenset()
-        )
         copies = {
             group_id: pairs
             for group_id, pairs in execution_plan.pages_to_copy_arrays().items()
             if len(pairs)
         }
-        host_copies = (
-            {gid: pairs for gid, pairs in copies.items() if gid in host_primary_ids}
-            if host_primary_ids
-            else {}
-        )
-        device_copies = (
-            {gid: pairs for gid, pairs in copies.items() if gid not in host_primary_ids}
-            if host_primary_ids
-            else copies
-        )
         # The plan lists every group, empty or not; only groups with pages
         # are work, so an idle round launches no zeroing.
         pages = {
@@ -820,16 +805,6 @@ class DeviceHandle:
             for group_id, page_ids in execution_plan.pages_to_zero.items()
             if len(page_ids)
         }
-        host_zero_pages = (
-            {gid: ids for gid, ids in pages.items() if gid in host_primary_ids}
-            if host_primary_ids
-            else {}
-        )
-        device_zero_pages = (
-            {gid: ids for gid, ids in pages.items() if gid not in host_primary_ids}
-            if host_primary_ids
-            else pages
-        )
         # A retraction victim's live blocks in groups that defer their decode
         # state, as (n, 2) rows of (page, execution_slot),
         # ordered ahead of any fresh-slot reset on the execution stream.
@@ -863,20 +838,34 @@ class DeviceHandle:
                 folds, stream=executor.execution_stream
             )
         arena = self._arena()
-        if host_copies:
-            if host_l2 is None or host_l2.host_storage is None:
-                raise RuntimeError(
-                    "Host-primary block copies require a unified HostCacheStorage"
-                )
-            if torch.device(executor.device).type != "cpu":
-                _drain_gpu_for_cpu_host_ops(
-                    executor,
-                    arena,
-                    host_l2,
-                    reason="drain GPU writers before CPU HostCacheStorage block copies",
-                )
-            host_l2.host_storage.copy_blocks(host_copies)
         if l2 is not None and cache_ops:
+            # Host-primary block copies must read their Host sources before
+            # stream-ordered L2/snapshot write-backs can overwrite an evicted
+            # Host parent in the unified pool; Device copies wait behind the
+            # write-backs so D2H reads evicted Device sources first.
+            host_l2 = self._host_cache_executor()
+            host_primary_ids = (
+                host_l2.host_primary_group_ids
+                if host_l2 is not None
+                else (
+                    arena._unified_host_group_ids
+                    if isinstance(arena, CacheArena)
+                    else frozenset()
+                )
+            )
+            if host_primary_ids and copies:
+                host_copies = {
+                    gid: pairs
+                    for gid, pairs in copies.items()
+                    if gid in host_primary_ids
+                }
+                if host_copies:
+                    executor.copy_cache_pages(host_copies)
+                    copies = {
+                        gid: pairs
+                        for gid, pairs in copies.items()
+                        if gid not in host_primary_ids
+                    }
             # Ahead of the zeroing: a stream-ordered store's sources may be
             # this very plan's pages_to_zero, and its fence lands on the
             # default stream the zeroing runs on, before the zeroing is
@@ -891,8 +880,8 @@ class DeviceHandle:
         # this plan re-grants (and zeroes); its destination is already in the
         # hitter's table and is never zeroed. Stream order on the default
         # stream, behind the execution stream, is the whole argument.
-        if device_copies:
-            executor.copy_cache_pages(device_copies)
+        if copies:
+            executor.copy_cache_pages(copies)
         if fence is not None:
             # A peer reads from outside the streams: the scheduler lets it pin
             # the pages this plan's folds or compaction copies made visible
@@ -916,40 +905,8 @@ class DeviceHandle:
                 done = Cache.StateCommitDoneEvent()
                 done.op_id = fence
                 self._state_commits.push(committed, done)
-        if device_zero_pages:
-            executor.zero_cache_pages(device_zero_pages)
-        if host_zero_pages:
-            if host_l2 is None or host_l2.host_storage is None:
-                raise RuntimeError(
-                    "Host-primary block zeroing requires a unified HostCacheStorage"
-                )
-            if torch.device(executor.device).type == "cpu":
-                host_l2.host_storage.zero_blocks(host_zero_pages)
-            elif can_use_cute_host_byte_ops(executor.device):
-                # Wait on execution and offload streams only; l2 streams touch
-                # pinned Device-primary Host blocks disjoint from new pages.
-                ranges = host_l2.host_storage.block_byte_ranges(host_zero_pages)
-                if ranges:
-                    executor.default_stream.wait_stream(executor.execution_stream)
-                    offload = arena.offload if isinstance(arena, CacheArena) else None
-                    if offload is not None:
-                        executor.default_stream.wait_stream(offload.write_stream)
-                        executor.default_stream.wait_stream(offload.prefetch_stream)
-                    with executor.device_module.stream(executor.default_stream):
-                        zero_byte_ranges(
-                            host_l2.host_storage.host_buffer,
-                            ranges,
-                            device=executor.device,
-                        )
-                    executor.execution_stream.wait_stream(executor.default_stream)
-            else:
-                _drain_gpu_for_cpu_host_ops(
-                    executor,
-                    arena,
-                    host_l2,
-                    reason="drain GPU writers before CPU HostCacheStorage safe-point block zeroing",
-                )
-                host_l2.host_storage.zero_blocks(host_zero_pages)
+        if pages:
+            executor.zero_cache_pages(pages)
         offload_reset_slots = sorted(
             {
                 int(op.request_pool_index)
@@ -1310,14 +1267,9 @@ class DeviceHandle:
         if self._kv_transfer is not None:
             self._kv_transfer.release_cache_registration()
         # Preserve Host L2 across KV-only pauses; full sleep with
-        # release_host_cache_on_sleep releases unified_host_storage in release_weights().
-        preserve_unified_l2 = (
-            host_l2 is not None
-            and host_l2.l2_tier_enabled
-            and self._unified_host_arena() is not None
-        )
+        # release_host_cache_on_sleep releases unified_host_storage via HostCacheSleep.
         release_host = getattr(arena, "release_host_storage", None)
-        if release_host is not None and not preserve_unified_l2:
+        if release_host is not None and not self._preserves_unified_host_on_kv_pause():
             release_host(synchronized=True)
         if self._weight_memory is not None:
             self._weight_memory.mark_kv_released()
@@ -1412,17 +1364,6 @@ class DeviceHandle:
             # External weight backups may need the RAM occupied by Host KV.
             if self._host_cache_sleep is not None:
                 self._host_cache_sleep.release()
-            host_l2 = self._host_cache_executor()
-            unified_arena = self._unified_host_arena()
-            if (
-                host_l2 is not None
-                and host_l2.l2_tier_enabled
-                and host_l2.release_host_cache_on_sleep
-                and unified_arena is not None
-            ):
-                host_l2.write_stream.synchronize()
-                host_l2.load_stream.synchronize()
-                unified_arena.release_host_storage(synchronized=True)
             for controller in controllers:
                 controller.release_storage(backup=backup)
             adapter.pause(tag="weights")
@@ -1458,13 +1399,8 @@ class DeviceHandle:
         freshly_restored_host_regions: AbstractSet[str] = frozenset(),
     ) -> None:
         skip_host = set(freshly_restored_host_regions)
-        host_l2 = self._host_cache_executor()
-        if (
-            host_l2 is not None
-            and host_l2.l2_tier_enabled
-            and self._unified_host_arena() is not None
-        ):
-            # Already zeroed on restore if released; keep live L2 entries otherwise.
+        if self._preserves_unified_host_on_kv_pause():
+            # Already zeroed on restore if released in weights sleep; keep live L2 entries otherwise.
             skip_host.add("unified_host_storage")
         if skip_host:
             self._executor.token_to_kv_pool.clear_kv_buffers(
@@ -2323,17 +2259,6 @@ def probe_arena_floor(
             else 0
         ),
     )
-
-
-def _drain_gpu_for_cpu_host_ops(executor, arena, l2, *, reason: str) -> None:
-    """Drain GPU writers/readers before mutating HostCacheStorage on CPU."""
-    with allow_host_sync(reason):
-        executor.execution_stream.synchronize()
-        if arena is not None:
-            arena.synchronize()
-        if l2 is not None:
-            l2.write_stream.synchronize()
-            l2.load_stream.synchronize()
 
 
 def _use_unified_snapshot_storage(
@@ -3315,8 +3240,6 @@ def build_device_side(
             host_primary_group_ids=tuple(contract.independent_group_ids),
         )
         host_tails = host_cache_executor.host_tails
-        if unified_host_storage is not None and isinstance(arena, CacheArena):
-            arena.bind_host_cache_executor(host_cache_executor)
     elif attn_tp_rank == 0:
         # With an executor the line comes from its resolved sizing.
         logger.info(

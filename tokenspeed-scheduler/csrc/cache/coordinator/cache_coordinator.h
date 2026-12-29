@@ -698,6 +698,11 @@ private:
         std::span<const BlockTable> tables, std::int32_t num_tokens,
         std::span<const std::vector<ImageSlot>> host_served_slots,
         std::span<const BlockPlacementDemand> extra_host_demands = {}) const;
+    std::optional<UnifiedImageTaken> takeImageImpl(std::span<const BlockTable> tables, std::int32_t num_tokens,
+                                                   std::span<const std::vector<ImageSlot>> already_host_cached_slots,
+                                                   std::span<const std::uint32_t> l2_group_ids,
+                                                   std::span<const std::int32_t> l2_buckets,
+                                                   std::span<const ImageSlot> l2_slots);
     // What every AdmitWith shares around its plan: checking
     // the request (and binding its tables to the active-parent gauge), the
     // demands it plans with when a replayable group regenerates its window

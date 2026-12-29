@@ -376,9 +376,7 @@ def test_builtin_latent_pool_requires_packed_aware_factory(family, packed):
     recipe.cache_budget_bytes = 1 << 20
     setup = recipe.setup()
     spec = replace(setup.spec, family=family)
-    arena = create_cache_arena(
-        spec, device="cpu", enable_memory_saver=False, use_unified_host_storage=False
-    )
+    arena = create_cache_arena(spec, device="cpu", enable_memory_saver=False)
     if packed:
         with pytest.raises(ValueError, match="packed MXFP8-aware pool"):
             create_cache_pool(spec, config, arena, num_layers=2, rank=0)
