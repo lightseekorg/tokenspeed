@@ -53,3 +53,8 @@ for nodes in 2 4 6 8 12; do
     --kill-on-bad-exit=1 test/weight_loading_benchmark/kimi_k31.sh || exit 1
 done
 ```
+
+For slower storage, set `TIMEOUT_SECONDS` on all nodes to override the
+default 1,200-second benchmark timeout. This sets the local weight loading
+deadline and the timeout for each Gloo collective. The server has its own
+startup timeout.
