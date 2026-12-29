@@ -441,7 +441,7 @@ class MulticastSelection:
             softmax_scale=softmax_scale,
             logits_dtype=torch.bfloat16,
             q_scales=scales,
-            schedule=plan.multicast_trt_schedule if query_overlap else plan.schedule,
+            schedule=plan.trt_schedule_for_overlap if query_overlap else plan.schedule,
         )
         # Compaction already resolved the physical pages used for scoring.
         # Carry local slots through selection instead of translating logical

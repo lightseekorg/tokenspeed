@@ -1437,7 +1437,7 @@ class DSAIndexCandidatePlan:
     schedule: object | None
 
     @functools.cached_property
-    def multicast_trt_schedule(self) -> torch.Tensor:
+    def trt_schedule_for_overlap(self) -> torch.Tensor:
         """Leave room for the concurrent query gather without changing the shared grid."""
         from tokenspeed_kernel.ops.attention.dsa.trtllm_cutedsl import _paged_schedule
 
