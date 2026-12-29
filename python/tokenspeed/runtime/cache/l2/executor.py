@@ -769,19 +769,20 @@ class HostCacheExecutor:
             else 0
         )
         if host_storage is None:
-            if chunked_registration and (host_node is not None or sleep_enabled):
+            if chunked_registration:
                 numa_ranks = _ranks_on_numa_node(
                     host_node, nprocs_per_node, world_cpu_group
                 )
                 # Sleepable mappings also prefault under the default memory policy.
                 # Budget both pools before either is pinned.
-                prefault = host_prefault_share(
-                    numa_node=host_node,
-                    ranks_on_numa_node=numa_ranks,
-                    nprocs_per_node=nprocs_per_node,
-                )
-                if prefault is not None and prefault[0] < share_bytes:
-                    share_bytes, share_source = prefault
+                if host_node is not None or sleep_enabled:
+                    prefault = host_prefault_share(
+                        numa_node=host_node,
+                        ranks_on_numa_node=numa_ranks,
+                        nprocs_per_node=nprocs_per_node,
+                    )
+                    if prefault is not None and prefault[0] < share_bytes:
+                        share_bytes, share_source = prefault
             host_lcm_blocks, fitting_l2_blocks = _resolve_l2_lcm_blocks(
                 l2_tier=l2_tier,
                 device_lcm_blocks=self.layout.num_lcm_blocks,

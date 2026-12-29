@@ -3240,6 +3240,8 @@ def build_device_side(
             host_primary_group_ids=tuple(contract.independent_group_ids),
         )
         host_tails = host_cache_executor.host_tails
+        if unified_host_storage is not None and isinstance(arena, CacheArena):
+            arena.bind_host_cache_executor(host_cache_executor)
     elif attn_tp_rank == 0:
         # With an executor the line comes from its resolved sizing.
         logger.info(
