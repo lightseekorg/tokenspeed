@@ -40,6 +40,7 @@ from tokenspeed_kernel.numerics.torch.attention.gdn import (
 )
 from tokenspeed_kernel.ops.attention.gdn import (
     GdnStateCheckpoints,
+    flashinfer,
     gdn_chunk_prefill,
     gdn_decode_mtp,
     gdn_decode_step,
@@ -50,6 +51,7 @@ from tokenspeed_kernel.ops.attention.gdn.flashinfer import (
 )
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.selection import NoKernelFoundError
+from utils import assert_no_cute_compile
 
 pytestmark = pytest.mark.skipif(
     not is_available(), reason="SM107 and FlashInfer PR6604 are required"
@@ -304,7 +306,7 @@ def test_bf16_verify_auto_keeps_null_state(pdl):
     torch.testing.assert_close(pool[untouched], before[untouched], atol=0, rtol=0)
 
 
-def test_prefill_varlen_checkpoints_and_graph(pdl):
+def test_prefill_varlen_checkpoints_and_graph(pdl, monkeypatch):
     torch.manual_seed(107)
     heads, value_heads, dim, tokens = 4, 12, 128, 196
     q, k = [
@@ -353,20 +355,30 @@ def test_prefill_varlen_checkpoints_and_graph(pdl):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
         captured = call()
-    for split in (67, 128):
+    for split in (67, 128, 0, tokens):
         bounds[1] = split
         checkpoint_offsets[1] = split // 64
         v.add_(0.01)
         initial.mul_(0.9)
+        before = initial.clone()
+        # Each scan must write its own checkpoints, including graph replay.
+        checkpoints.fill_(float("nan"))
         expected = call()
         eager_out, eager_state = expected.out.clone(), expected.final_state.clone()
         eager_checkpoints = checkpoints.clone()
+        checkpoints.fill_(float("nan"))
         graph.replay()
+        torch.testing.assert_close(initial, before, atol=0, rtol=0)
         torch.testing.assert_close(captured.out, eager_out, atol=0, rtol=0)
         torch.testing.assert_close(captured.final_state, eager_state, atol=0, rtol=0)
         torch.testing.assert_close(checkpoints, eager_checkpoints, atol=0, rtol=0)
         ckpt_start = 0
         for seq, (start, end) in enumerate(((0, split), (split, tokens))):
+            if start == end:
+                torch.testing.assert_close(
+                    captured.final_state[seq], before[seq], atol=0, rtol=0
+                )
+                continue
             # Prefill's public contract normalizes into BF16 before the scan.
             ref_out, ref_states = torch_gdn_recurrence(
                 gdn_l2norm_clamped(q[:, start:end], 1e-6),
@@ -396,3 +408,60 @@ def test_prefill_varlen_checkpoints_and_graph(pdl):
                     rtol=0.02,
                 )
                 ckpt_start += 1
+
+    # Both paths can be warm and produce identical results. Check the read
+    # and write indices passed to FlashInfer during each measured scan.
+    scan = flashinfer._chunk_gated_delta_rule
+
+    def checked_call(expected_indices):
+        observed = []
+
+        def record_indices(*args, **kwargs):
+            observed.append(kwargs.get("state_indices"))
+            observed.append(kwargs.get("output_state_indices"))
+            return scan(*args, **kwargs)
+
+        spec.states.fill_(float("nan"))
+        with monkeypatch.context() as patch, assert_no_cute_compile():
+            patch.setattr(flashinfer, "_chunk_gated_delta_rule", record_indices)
+            result = call()
+        assert observed, "expected a FlashInfer scan"
+        for indices in observed:
+            torch.testing.assert_close(indices, expected_indices, atol=0, rtol=0)
+        return result
+
+    # At 4096 tokens two physical rows meet the copy budget exactly.
+    # A third empty row keeps the same input on the dense path.
+    indices = torch.arange(4096, device=q.device) % tokens
+    q, k, v, g, beta = (x.index_select(1, indices) for x in (q, k, v, g, beta))
+    initial = torch.cat((initial, initial[:1]))
+    before = initial.clone()
+    bounds = bounds.new_tensor([0, 4096, 4096, 4096])
+    reference = initial.new_empty((16, value_heads, dim, dim))
+    spec = GdnStateCheckpoints(256, reference, bounds // 256)
+    dense = checked_call(expected_indices=None)
+
+    for rows, interval in ((2, 256), (1, 512)):
+        initial = initial[:rows]
+        bounds = bounds[: rows + 1]
+        stride = interval // 256
+        expected = reference[stride - 1 :: stride]
+        spec = GdnStateCheckpoints(
+            interval, torch.empty_like(expected), bounds // interval
+        )
+        if pdl and rows == 2:
+            call()  # Warm the indexed specialization once.
+        identity = (
+            torch.arange(rows, device=q.device, dtype=torch.int32) if pdl else None
+        )
+        actual = checked_call(identity)
+        assert actual.final_state.dtype == torch.float32
+        assert actual.final_state.is_contiguous()
+        torch.testing.assert_close(initial, before[:rows], atol=0, rtol=0)
+        torch.testing.assert_close(actual.out, dense.out, atol=0, rtol=0)
+        torch.testing.assert_close(
+            actual.final_state, dense.final_state[:rows], atol=0, rtol=0
+        )
+        torch.testing.assert_close(spec.states, expected, atol=0, rtol=0)
+        if rows == 2:
+            torch.testing.assert_close(actual.final_state[1], before[1], atol=0, rtol=0)

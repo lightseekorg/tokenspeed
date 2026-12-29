@@ -262,6 +262,13 @@ checkpoint contracts are unchanged. The PDL adapter wraps the upstream
 variant table and reapplies the public API decorator, retaining logging, tensor
 dumps, trace generation and the input validation inside the API body.
 
+With PDL on SM107, dense FP32 scans that return a final state and write
+caller-supplied checkpoints use identity read and write indices when the
+state fits in one eighth of V's bytes. The comparison includes graph padding.
+This selects FlashInfer's checkpoint cursor without changing row order or
+checkpoint layout. The final state starts as a copy of the restored input
+because indexed writes skip empty rows.
+
 `flashinfer_rubin_gdn_decode_step` (`flashinfer_rubin`) calls the installed
 PR6604 T=1 kernel for BF16 input/state and K=V=128. It reads aligned projection
 and page-strided state views directly. Unaligned input views are copied to

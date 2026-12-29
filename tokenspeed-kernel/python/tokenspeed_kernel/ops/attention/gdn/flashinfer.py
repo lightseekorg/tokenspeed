@@ -128,6 +128,28 @@ def is_decode_available() -> bool:
     return platform.is_hopper_plus
 
 
+def _use_indexed_checkpoints(
+    initial_state: torch.Tensor | GdnPrefillStatePages,
+    cu_seqlens: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    enable_pdl: bool,
+    output_final_state: bool,
+) -> bool:
+    if not enable_pdl or platform.arch_version != ArchVersion(10, 7):
+        return False
+    if not output_final_state or not isinstance(initial_state, torch.Tensor):
+        return False
+
+    # Count every physical row, including graph padding. Bound the state
+    # copy to 1/8 of the traffic to read V and write the output.
+    return (
+        initial_state.dtype == torch.float32
+        and initial_state.shape[0] == cu_seqlens.shape[0] - 1
+        and 8 * initial_state.nbytes <= v.nbytes
+    )
+
+
 CHUNK_SIZE = 64
 
 flashinfer_gdn_chunk_prefill = error_fn
@@ -234,6 +256,7 @@ if is_available():
         if scale is None:
             scale = head_dim**-0.5
 
+        enable_pdl = pdl_enabled()
         state_page_args = {}
         if isinstance(initial_state, GdnPrefillStatePages):
             fi_initial_state = initial_state.pool
@@ -266,6 +289,23 @@ if is_available():
             checkpoint_every_n_tokens = state_checkpoints.every_n_tokens
             checkpoint_states = state_checkpoints.states
             checkpoint_cu_starts = state_checkpoints.cu_starts
+            if _use_indexed_checkpoints(
+                initial_state,
+                cu_seqlens,
+                v3,
+                enable_pdl=enable_pdl,
+                output_final_state=output_final_state,
+            ):
+                # Explicit write indices select FlashInfer's checkpoint cursor.
+                # Indexed writes skip empty rows, so seed them with their input.
+                rows = torch.arange(
+                    fi_initial_state.shape[0], dtype=torch.int32, device=q.device
+                )
+                state_page_args = {
+                    "state_indices": rows,
+                    "output_state": fi_initial_state.clone(),
+                    "output_state_indices": rows,
+                }
         if output_h:
             per_seq_lens = (cu_seqlens[1:] - cu_seqlens[:-1]).to(torch.int64)
             # flashinfer-native checkpoint count: only full chunks emit a checkpoint.
@@ -311,7 +351,7 @@ if is_available():
             # Keep the CuTe implementation wrapped by our PDL adapter; 0.7.0's
             # default auto backend may otherwise bypass it through Cake GDN.
             backend="flashinfer",
-            enable_pdl=pdl_enabled(),
+            enable_pdl=enable_pdl,
             **state_page_args,
         )
 

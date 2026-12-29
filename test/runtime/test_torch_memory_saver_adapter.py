@@ -1898,11 +1898,18 @@ def test_dsv41_fused_joint_q_and_compressor_survive_repeated_memory_release():
 
 @torch.inference_mode()
 def _check_gdn_prefill_state_pages_on_cuda():
-    from tokenspeed_kernel.ops.attention.gdn import gdn_chunk_prefill
+    from tokenspeed_kernel.ops.attention.gdn import (
+        GdnStateCheckpoints,
+        gdn_chunk_prefill,
+    )
     from tokenspeed_kernel.ops.attention.gdn.triton import prepare_prefill_state_inputs
 
     saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
-    heads, dim, tokens = 2, 128, 192
+    rubin = torch.cuda.get_device_capability() == (10, 7)
+    heads, dim = 2, 128
+    # On Rubin 4224 tokens fit the indexed copy budget for up to two rows
+    # and split into three equal sequences aligned to 64-token checkpoints.
+    tokens = 4224 if rubin else 192
     with saver.region(tag="kv_cache"):
         conv = torch.zeros(4, 3 * heads * dim, 3, device="cuda", dtype=torch.bfloat16)
         states = torch.zeros(4, heads, dim, dim, device="cuda", dtype=torch.bfloat16)
@@ -1914,7 +1921,7 @@ def _check_gdn_prefill_state_pages_on_cuda():
         beta = torch.full_like(gate, 0.5)
 
     stream = torch.cuda.Stream()
-    for live_rows, rows in ((1, 1), (3, 3), (1, 3)):
+    for live_rows, rows in ((1, 1), (3, 3), (1, 2 if rubin else 3)):
         with saver.named_region("attention_state"):
             source = torch.full((rows,), -1, dtype=torch.int32, device="cuda")
             source[:live_rows].zero_()
@@ -1923,10 +1930,17 @@ def _check_gdn_prefill_state_pages_on_cuda():
             offsets = torch.arange(rows + 1, dtype=torch.int32, device="cuda")
             offsets.clamp_max_(live_rows).mul_(tokens // live_rows)
 
-        def scan():
-            pages, _ = prepare_prefill_state_inputs(
-                conv, states, source, destination, dtype=None
+        def scan(dtype):
+            initial, _ = prepare_prefill_state_inputs(
+                conv, states, source, destination, dtype=dtype
             )
+            checkpoints = None
+            if dtype is not None:
+                checkpoints = GdnStateCheckpoints(
+                    64,
+                    initial.new_empty((tokens // 64, heads, dim, dim)),
+                    offsets // 64,
+                )
             return gdn_chunk_prefill(
                 q,
                 q,
@@ -1934,20 +1948,28 @@ def _check_gdn_prefill_state_pages_on_cuda():
                 gate,
                 beta,
                 scale=dim**-0.5,
-                initial_state=pages,
+                initial_state=initial,
                 cu_seqlens=offsets,
                 qk_l2norm=True,
                 output_final_state=True,
                 output_h=False,
-                state_checkpoints=None,
+                state_checkpoints=checkpoints,
+                solution="flashinfer" if dtype is not None else None,
                 num_householder=1,
                 decay_lower_bound=None,
-            ).out
+            )
 
-        expected_out, expected_states = scan().cpu(), states.cpu()
+        def run_scans():
+            paged = scan(None)
+            if not rubin:
+                return paged.out, states
+            dense = scan(torch.float32)
+            return paged.out, states, dense.out, dense.final_state
+
+        expected = tuple(t.cpu() for t in run_scans())
         graph = torch.cuda.CUDAGraph()
         with saver.cuda_graph(graph, pool=None, stream=stream, tag="cuda_graph"):
-            output = scan()
+            outputs = run_scans()
         tensors = (source, destination, offsets)
         references = [(tensor.data_ptr(), tensor.cpu()) for tensor in tensors]
         for _ in range(2):
@@ -1962,8 +1984,9 @@ def _check_gdn_prefill_state_pages_on_cuda():
                 assert tensor.data_ptr() == address
                 torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
             graph.replay()
-            torch.testing.assert_close(output.cpu(), expected_out, rtol=0, atol=0)
-            torch.testing.assert_close(states.cpu(), expected_states, rtol=0, atol=0)
+            torch.testing.assert_close(
+                tuple(t.cpu() for t in outputs), expected, rtol=0, atol=0
+            )
 
 
 @pytest.mark.skipif(
