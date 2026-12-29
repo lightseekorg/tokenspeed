@@ -5317,6 +5317,63 @@ loads before it waits on its inputs, and a gate/up task past the union reads
 nothing. The kernel is modified from sgl-amd-mono (Apache License 2.0);
 see `THIRDPARTYNOTICES`.
 
+### gfx950 Kimi-K3 KDA front
+
+`gfx950/kimi_k3/kda_front/` runs a Kimi-K3 (and K3.1) KDA layer's merged
+input projection, the next layer's two AttnRes block partials, and the
+layer's retained speculative verify as one persistent launch.
+`tokenspeed_kernel/ops/model/kimi_k3/` registers it as the `kimi_k3` family's
+`kda_front`, `kda_front_prepare` and `kda_front_serves` ops; its README
+describes the API.
+
+The launch uses the decode monokernels' plan, mailbox and trace building
+blocks (`gfx950/monokernel/`) and keeps their deadlock and tag rules: one
+workgroup per compute unit, all resident, a wait only on flags that an earlier
+stage raises, and each workgroup's own launch count as the tag. It is not a
+decode monokernel: it needs no server flag, and the layer's other launches
+stay as they are.
+
+#### Contract
+
+- Scope: one KDA layer of hidden size 7168 and head dimension 128, at 5 to 16
+  verify rows (the decode GEMV's MFMA tile; at 1 to 4 rows the partials
+  launch sums the projection in a different order), where the split verify
+  plan serves the step (fewer than four requests, windows of four to eight
+  tokens, record capacity at most 32 past the window, no raw gate, a ring in
+  the projection's dtype) and one wave of workgroups covers the projection's
+  tiles, none wider than the decode GEMV's widest MFMA tile (two requests of
+  eight tokens leave too few workgroups for that). `kda_front_serves` checks
+  these per step; elsewhere the caller runs the projection on its own and then
+  the regular verify. The caller hands over only a projection the partials
+  launch takes.
+- Numerics: the projection, both partials, the verify's output, its records
+  and its ring rows equal the partials GEMV launch
+  (`linear_attnres_partials`) followed by the gfx950 retained verify
+  (`kda_fused_paged_verify`, gate projected inside, no output norm), bit for
+  bit. The launch also writes the output-gate columns for the next launch
+  (the MoE tail's gated norm); no verify task waits on them.
+- Buffers: `kda_front_prepare` allocates one rank's flag pairs and one launch
+  count per workgroup, zeroed, under the persistent workspace region. Every
+  KDA layer's launch shares them, and launches run one after another on one
+  stream.
+- A wait that outlasts the monokernels' production poll bound stops the
+  launch with a GPU trap.
+
+#### Algorithm
+
+Workgroups `[0, rows)` compute one row's two AttnRes partials each, with the
+partials launch's device function. The others each project one tile of the
+columns the verify reads (q, k, v, then f_a, beta and padding), with the
+decode GEMV's MFMA chain and K order, store it past the caches and raise its
+flag. The verify tasks, one per (request, head, value split), run on the first
+projection workgroups: each issues its own loads (gate weights, records,
+state, ring rows) before its projection tile, replays the accepted records,
+then waits for the flags of the tiles that hold its columns and reads them
+past the caches. Those workgroups take a few columns less than an even split.
+A head's value splits run on the workgroups of one or two XCDs, so they share
+those loads through the XCD's L2. The workgroups that host no verify task
+then project the output-gate columns.
+
 ## Residual
 
 ### gfx950 Kimi K3 AttnRes
