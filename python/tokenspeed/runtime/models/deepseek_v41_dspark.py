@@ -998,9 +998,14 @@ class DeepseekV41ForCausalLMDSpark(DeepseekV41ForCausalLM, TargetCaptureConfigur
             raise ValueError("Draft model requires the target's lm_head weight.")
         self.set_embed_and_head(embed, lm_head.weight)
         # The block logits read the target head's E4M3 copy when it keeps one
-        # (local_base_logits); the target refreshes it in place.
-        self.lm_head.fp8_weight = lm_head.fp8_weight
-        self.lm_head.fp8_scale = lm_head.fp8_scale
+        # (local_base_logits); the target refreshes it in place. Only a
+        # vocabulary-parallel head keeps one (an attention-DP head is a
+        # ReplicatedLinear).
+        if isinstance(lm_head, ParallelLMHead) and isinstance(
+            self.lm_head, ParallelLMHead
+        ):
+            self.lm_head.fp8_weight = lm_head.fp8_weight
+            self.lm_head.fp8_scale = lm_head.fp8_scale
 
     def checkpoint_weight_name_filter(self, name: str) -> bool:
         return name.removeprefix("model.").startswith("mtp.")

@@ -90,6 +90,7 @@ from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
     V41_WINDOW_SIZE,
 )
 from tokenspeed.runtime.layers.logits_processor import LogitsMetadata
+from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
 from tokenspeed.runtime.models.deepseek_v41_dspark_heads import (
     DsparkSampledWorkspace,
     dspark_greedy_workspace,
@@ -1754,7 +1755,13 @@ class DeepseekV41DSpark(BaseDrafter):
         logits_input = (
             draft_hidden.transpose(0, 1).contiguous() if step_major else draft_hidden
         )
-        fp8 = self.lm_head.fp8_weight
+        # Only a vocabulary-parallel head keeps an E4M3 copy (an attention-DP
+        # head is a ReplicatedLinear).
+        fp8 = (
+            self.lm_head.fp8_weight
+            if isinstance(self.lm_head, ParallelLMHead)
+            else None
+        )
         base_logits = self.model.local_base_logits(
             logits_input,
             self.lm_head.weight,
