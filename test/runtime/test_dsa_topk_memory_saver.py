@@ -20,6 +20,7 @@
 
 """GPU release/resume checks for the DSA top-k persistent buffers."""
 
+import gc
 import subprocess
 import sys
 from functools import partial
@@ -396,32 +397,96 @@ def test_topk_workspace_survives_release() -> None:
         )
 
 
+_DECODE_ROWS, _DECODE_TOPK, _DECODE_Q_LEN = 288, 2048, 6
+
+
+def _decode_round(layer, extend_rows: int, requests: int):
+    """One decode (no extend rows) or mixed round's decode top-k."""
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.models import glm5
+
+    seq_lens = torch.full((requests,), 4096, dtype=torch.int32, device="cuda")
+    rows = extend_rows + requests * _DECODE_Q_LEN
+    metadata = SimpleNamespace(
+        _dsa_seq_lens_2d=seq_lens.repeat_interleave(_DECODE_Q_LEN).unsqueeze(1),
+        _dsa_plan=None,
+    )
+    ctx = SimpleNamespace(
+        attn_backend=SimpleNamespace(
+            forward_decode_metadata=metadata, cache_placement=lambda layer: None
+        ),
+        token_to_kv_pool=SimpleNamespace(
+            get_index_k_buffer=lambda layer_id: torch.zeros(
+                64, 132, dtype=torch.uint8, device="cuda"
+            )
+        ),
+        num_extends=int(extend_rows > 0),
+    )
+    output = glm5.GlmDsaIndexerOutput(
+        query=torch.zeros(rows, 4, 128, dtype=torch.bfloat16, device="cuda"),
+        key=torch.empty(0, device="cuda"),
+        weights=torch.zeros(rows, 4, device="cuda"),
+    )
+    return layer._compute_decode_topk_indices_portable(
+        indexer_output=output,
+        ctx=ctx,
+        seq_lens=seq_lens,
+        page_table=torch.zeros((requests, 64), dtype=torch.int32, device="cuda"),
+        q_len_per_req=_DECODE_Q_LEN,
+        decode_start=extend_rows,
+        num_decode_tokens=requests * _DECODE_Q_LEN,
+        topk=_DECODE_TOPK,
+    )
+
+
 def _check_decode_topk_workspaces_survive_release() -> None:
-    """Release and resume the decode top-k workspaces a DSA layer prepares
-    before its first forward: no ordinary segment, the same storage, and a
-    full decode batch reuses it."""
-    from tokenspeed.runtime.models.glm5 import GlmDsaSparseAttentionMixin
+    """Release and resume the decode top-k selections a DSA layer reserves
+    before its first forward. Decode rounds and mixed rounds whose extend and
+    decode rows grow all select into the reserved rows: no ordinary segment,
+    the same storage, and the selections restored."""
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.models import glm5
     from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
         TorchMemorySaverAdapter,
     )
 
-    class Layer(GlmDsaSparseAttentionMixin):
-        def __init__(self) -> None:
-            self.index_topk = 2048
-            self._decode_topk_indices_buffer = None
-            self._decode_topk_lens_buffer = None
-            self._retired_decode_workspaces = []
+    written = [0]
 
+    def select(q, weights, seq_lens, page_table, *, out, lens_out, **kwargs):
+        out.fill_(written[0])
+        lens_out.fill_(written[0])
+
+    # The selection kernel, which needs a real plan; the test is about storage.
+    glm5.dsa_decode_topk = select
     saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    layer = object.__new__(glm5.GlmDsaSparseAttentionMixin)
+    layer.index_topk = _DECODE_TOPK
+    layer.indexer_logits_dtype = torch.float32
+    layer.attn_mqa = SimpleNamespace(layer_id=3)
+    layer.indexer = SimpleNamespace(weights_softmax_scale=0.25)
+    layer._decode_topk_indices_buffer = None
+    layer._decode_topk_lens_buffer = None
     device = torch.device("cuda", torch.cuda.current_device())
-    layer = Layer()
+    # As startup reserves it, before cache planning.
     with saver.named_region("runtime_states"):
-        layer.prepare_decode_topk_workspaces(2048, device)
-    indices = layer._get_decode_topk_workspace(2048, 2048, device, None)
-    lens = layer._get_decode_topk_lens_workspace(2048, device, fill=False)
-    pointers = (indices.data_ptr(), lens.data_ptr())
-    for _ in range(3):
+        nbytes = layer.reserve_decode_topk_workspace(_DECODE_ROWS, device)
+    assert nbytes == _DECODE_ROWS * (_DECODE_TOPK + 1) * 4
+    reserved = (layer._decode_topk_indices_buffer, layer._decode_topk_lens_buffer)
+    pointers = tuple(tensor.data_ptr() for tensor in reserved)
+    # A decode round, then mixed rounds whose extend and decode rows grow.
+    rounds = ((0, 8), (8192, 2), (4096, 47), (8192, 48))
+    for cycle, (extend_rows, requests) in enumerate(rounds, start=1):
+        written[0] = cycle
+        record = _decode_round(layer, extend_rows, requests)
+        rows = requests * _DECODE_Q_LEN
+        assert record.row_start == extend_rows
+        assert record.topk_indices.data_ptr() == pointers[0]
+        assert record.topk_lens.data_ptr() == pointers[1]
+        del record
         torch.cuda.synchronize()
+        gc.collect()
         torch.cuda.empty_cache()
         saver.pause()
         torch.cuda.synchronize()
@@ -429,12 +494,9 @@ def _check_decode_topk_workspaces_survive_release() -> None:
         ordinary_bytes = _ordinary_bytes()
         assert ordinary_bytes == 0, ordinary_bytes
         saver.resume()
-        for rows in (8, 2048):
-            assert (
-                layer._get_decode_topk_workspace(rows, 2048, device, -1).data_ptr(),
-                layer._get_decode_topk_lens_workspace(rows, device).data_ptr(),
-            ) == pointers
-    assert not layer._retired_decode_workspaces
+        assert tuple(tensor.data_ptr() for tensor in reserved) == pointers
+        assert bool((reserved[0][:rows] == cycle).all())
+        assert bool((reserved[1][:rows] == cycle).all())
 
 
 @pytest.mark.skipif(

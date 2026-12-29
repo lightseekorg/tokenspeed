@@ -770,6 +770,7 @@ class ServerArgs:
     # the node's replica leaders share for external control messages;
     # None turns it off.
     peer_prefix_port: int | None = None
+    peer_prefix_preconnect: bool = False
     # The host other replicas and the router reach this replica's endpoint at;
     # its name is host:port. None takes this host's detected address.
     peer_prefix_host: str | None = None
@@ -928,6 +929,7 @@ class ServerArgs:
     speculative_rejection_sample_method: Literal["standard", "block", "synthetic"] = (
         "standard"
     )
+    speculative_greedy_drafts: bool = False
     enable_replay_ssm: bool = True
     gdn_verify_backend: str = "triton"
     enable_deferred_gdn_state: bool = False
@@ -2724,6 +2726,17 @@ class ServerArgs:
                     "and recorded, but the accepted length is forced and the "
                     "verify outcome is discarded."
                 )
+        if self.speculative_greedy_drafts and (
+            self.speculative_algorithm != "MTP"
+            or self.speculative_eagle_topk != 1
+            or self.speculative_draft_tree
+            or self.sampling_backend == "ascend_full"
+        ):
+            raise ValueError(
+                "--speculative-greedy-drafts requires an MTP chain "
+                "(--speculative-eagle-topk 1) and does not support the "
+                "ascend_full sampling backend"
+            )
         if self.speculative_algorithm is not None:
             self._validate_speculative_sampling()
 
@@ -3285,6 +3298,14 @@ class ServerArgs:
     def validate_peer_prefix_options(self):
         """``--peer-prefix-port`` and its settings: what peer prefix sharing
         runs with (``docs/rfcs/0004-peer-prefix-sharing.md``)."""
+        decode_only = self.disaggregation_mode == "decode"
+        if self.peer_prefix_preconnect and (
+            self.peer_prefix_port is None or not self.enable_memory_saver or decode_only
+        ):
+            logger.warning(
+                "Skipping --peer-prefix-preconnect because there are no peer links "
+                "to warm on KV resume"
+            )
         if self.peer_prefix_port is None:
             if self.peer_prefix_max_host_landing_size is not None:
                 raise ValueError(
@@ -3295,7 +3316,6 @@ class ServerArgs:
                     "--peer-prefix-landing-tier requires --peer-prefix-port"
                 )
             return
-        decode_only = self.disaggregation_mode == "decode"
         # Decode only exports cached prefixes. Accept tier values from older launchers.
         if not decode_only or self.peer_prefix_landing_tier is not None:
             _require_choice(
@@ -5129,6 +5149,11 @@ class ServerArgs:
             "global_segment_size, protocol, device_name, tenant_id.",
         )
         parser.add_argument(
+            "--peer-prefix-preconnect",
+            action="store_true",
+            help="Warm reader links within the memory domain on KV resume. Skipped for decode-only workers.",
+        )
+        parser.add_argument(
             "--peer-prefix-port",
             type=int,
             default=ServerArgs.peer_prefix_port,
@@ -5994,8 +6019,9 @@ class ServerArgs:
             type=int,
             default=ServerArgs.deepseek_v4_indexer_prefill_max_logits_mb,
             help=(
-                "Sparse indexer prefill workspace cap (MiB) for the "
-                "softplus_sqrt logits buffer."
+                "Sparse indexer workspace cap (MiB) for one logits tile of a "
+                "prefill or mixed forward: its extend rows, and under KV "
+                "parallelism a mixed forward's decode rows."
             ),
         )
         parser.add_argument(
@@ -6369,6 +6395,14 @@ class ServerArgs:
             "existing token-wise rule. 'block': block verification of a sampled "
             "DSPARK or EAGLE3 chain (--speculative-eagle-topk 1); requires "
             "flashinfer or triton. Synthetic forces acceptance lengths for benchmarking.",
+        )
+        parser.add_argument(
+            "--speculative-greedy-drafts",
+            action="store_true",
+            default=ServerArgs.speculative_greedy_drafts,
+            help="Propose each MTP draft step's most likely token instead of a sample "
+            "from the draft distribution. The target still samples, so the output "
+            "distribution is unchanged; sampled requests usually accept fewer drafts.",
         )
         parser.add_argument(
             "--gdn-verify-backend",

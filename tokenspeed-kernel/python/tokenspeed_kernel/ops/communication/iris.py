@@ -40,6 +40,7 @@ if TYPE_CHECKING:
         ProducerLamportTwoShot,
         StagedPullTwoShot,
     )
+    from tokenspeed_kernel.ops.communication._iris.broadcast import IrisBroadcast
     from tokenspeed_kernel.ops.communication._iris.quantized_residual_rmsnorm import (
         QuantizedResidualRMSNorm,
     )
@@ -872,6 +873,55 @@ def prepare_iris_lamport_word_max(
     from tokenspeed_kernel.ops.communication._iris.word_max import LamportWordMax
 
     state = LamportWordMax(all_reduce.peers, max_rows)
+    all_reduce.peers.finish_prepare()
+    return state
+
+
+# The largest call, in bytes, that the Lamport broadcast sends in one round:
+# every 64-word tile of the call has its own mailbox tile (IrisBroadcast takes
+# at most 128), so its programs publish in parallel, each after one peer
+# round trip. A larger call, or one past the mailboxes a group prepared,
+# streams through them in rounds and each round waits a peer round trip, so
+# on MI355X TP8 only one-round calls beat RCCL's broadcast.
+IRIS_BROADCAST_MAX_BYTES = 128 * 64 * 4
+
+
+def iris_broadcast_supported(world_size: int, nbytes: int) -> bool:
+    """Whether the Lamport broadcast from group rank zero serves calls of up
+    to ``nbytes`` on ``world_size`` ranks in one round
+    (``IRIS_BROADCAST_MAX_BYTES``); RCCL's broadcast serves the rest."""
+    return (
+        _platform.is_cdna4
+        and world_size in (4, 8)
+        and 0 < nbytes <= IRIS_BROADCAST_MAX_BYTES
+    )
+
+
+def iris_broadcast_capacity_bytes(state: "IrisBroadcast") -> int:
+    """Bytes a prepared broadcast sends in one round: one word tile a mailbox."""
+    return state.tiles * state.WORDS_PER_TILE * 4
+
+
+def prepare_iris_broadcast(
+    all_reduce: IrisAllReduce, max_words: int
+) -> "IrisBroadcast":
+    """Allocate a group-rank-zero broadcast's mailboxes on a prepared group's heap.
+
+    Collective: every rank of the group calls it in the same order, before
+    graph capture. The mailboxes come from the shared heap that the group's
+    first preparation sized; Iris's allocator enforces its capacity.
+
+    Args:
+        all_reduce: The group's prepared all-reduce, which supplies the peers.
+        max_words: Most int32 words one call is expected to send; larger
+            calls stream through the same mailboxes.
+
+    Returns:
+        The prepared broadcast (``IrisBroadcast.run``).
+    """
+    from tokenspeed_kernel.ops.communication._iris.broadcast import IrisBroadcast
+
+    state = IrisBroadcast(all_reduce.peers, max_words)
     all_reduce.peers.finish_prepare()
     return state
 

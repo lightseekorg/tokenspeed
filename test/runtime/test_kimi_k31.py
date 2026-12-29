@@ -756,6 +756,8 @@ def _indexer_attention(*, index_topk: int):
             )
     finally:
         torch.set_default_dtype(default_dtype)
+    # As startup reserves it for the scheduler's decode rows.
+    attention.reserve_decode_topk_workspace(64, torch.device("cuda"))
     return attention
 
 
@@ -1157,13 +1159,6 @@ def test_k31_layers_take_the_attention_iris_state(
         "prepare_communication_runtime",
         lambda self, max_num_tokens: True,
     )
-    # The decode top-k workspaces are sized on the device; this test binds state only.
-    sized = []
-    monkeypatch.setattr(
-        kimi_k31.KimiK31ForConditionalGeneration,
-        "_prepare_decode_topk_workspaces",
-        lambda self, max_num_tokens: sized.append(max_num_tokens),
-    )
     attention = object.__new__(kimi_k31.KimiK31SparseMLAAttention)
     other = SimpleNamespace()
     state = object()
@@ -1185,7 +1180,6 @@ def test_k31_layers_take_the_attention_iris_state(
     assert model.prepare_communication_runtime(8192) is True
     assert attention.topk_iris_state is state
     assert not hasattr(other, "topk_iris_state")
-    assert sized == [8192]
 
 
 @requires_gpu
@@ -1857,7 +1851,6 @@ def test_decode_topk_selects_every_visible_key_below_topk(
         page_table=page_table,
         q_len_per_req=q_len_per_req,
         decode_start=0,
-        num_tokens=q_len_per_req,
         num_decode_tokens=q_len_per_req,
         topk=2048,
     )
@@ -1921,7 +1914,6 @@ def test_decode_topk_keeps_the_best_topk_of_a_longer_history(
         page_table=_kernel_page_table(block_ids, "cuda"),
         q_len_per_req=1,
         decode_start=0,
-        num_tokens=1,
         num_decode_tokens=1,
         topk=2048,
     )
@@ -1997,13 +1989,13 @@ def test_decode_topk_scores_the_query_the_index_k_write_quantized(
             page_table=table,
             q_len_per_req=q_len_per_req,
             decode_start=start,
-            num_tokens=start + q_len_per_req,
             num_decode_tokens=q_len_per_req,
             topk=2048,
         )
-        assert (selected.topk_indices[:start] == -1).all()
-        assert (selected.topk_lens[:start] == 0).all()
-        return selected.topk_indices[start:].clone(), selected.topk_lens[start:].clone()
+        # The selections cover the decode rows only, from the first of them.
+        assert selected.row_start == start
+        assert selected.topk_indices.shape[0] == q_len_per_req
+        return selected.topk_indices.clone(), selected.topk_lens.clone()
 
     # The prefill prefix must never enter the query pack or the schedule.
     prefix = 3
@@ -2873,6 +2865,10 @@ def _k31_attention_stack(
     if dsa_kvp_history_prefill(config):
         router.preallocate_history_gather_workspace(context_len)
     router.init_cuda_graph_state(4, max_extend_tokens=256)
+    # As startup reserves it: the batch bound times the decode rows a request feeds.
+    attention.reserve_decode_topk_workspace(
+        config.max_bs * spec_width, torch.device("cuda")
+    )
     return attention, comm, router, pool
 
 
@@ -4043,6 +4039,7 @@ def test_kvp_mxfp4_decode_fuses_index_k_write_and_query_pack(monkeypatch) -> Non
         return GlmDsaDecodeTopK(
             topk_indices=torch.zeros((rows, 64), dtype=torch.int32, device="cuda"),
             topk_lens=torch.ones(rows, dtype=torch.int32, device="cuda"),
+            row_start=0,
         )
 
     monkeypatch.setattr(pool, "set_index_k_buffer_and_pack_query", spy_pack)
