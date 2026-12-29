@@ -253,8 +253,8 @@ class FlashInferSamplingBackend(SamplingBackend):
         # membership changes in prepare_step().
         self._all_small_k_batch: bool = False
         self._small_k_epoch: int = -1
-        self._fused_small_k_sample_warmed: bool = False
-        self._fused_small_k_verify_warmed: bool = False
+        self._fused_small_k_sample_warmed_dtypes: set[torch.dtype] = set()
+        self._fused_small_k_verify_warmed_dtypes: set[torch.dtype] = set()
         # Reusable 4-slot contiguous CPU pinned ring buffers for legacy coin H2D
         # refills (eliminates 2x per-step cudaHostAlloc/cudaFreeHost on
         # ts-forward; resides strictly in host pinned RAM with 0 B GPU memory).
@@ -610,13 +610,21 @@ class FlashInferSamplingBackend(SamplingBackend):
             and self.config.synthetic_acceptance_length is None
         )
 
+    @property
+    def _fused_small_k_sample_warmed(self) -> bool:
+        return bool(self._fused_small_k_sample_warmed_dtypes)
+
+    @property
+    def _fused_small_k_verify_warmed(self) -> bool:
+        return bool(self._fused_small_k_verify_warmed_dtypes)
+
     def warmup_prefill_sampling(self, logits: torch.Tensor | None) -> None:
         """Compile fused small-K prefill sampling kernels on a 1-row scratch call."""
         if (
-            self._fused_small_k_sample_warmed
-            or logits is None
+            logits is None
             or logits.ndim != 2
             or logits.shape[0] == 0
+            or logits.dtype in self._fused_small_k_sample_warmed_dtypes
             or not self._can_use_fused_small_k_sample()
         ):
             return
@@ -647,7 +655,7 @@ class FlashInferSamplingBackend(SamplingBackend):
             max_k=FUSED_SMALL_K_MAX_K,
             enable_pdl=None,
         )
-        self._fused_small_k_sample_warmed = True
+        self._fused_small_k_sample_warmed_dtypes.add(row_logits.dtype)
 
     def warmup_verify_sampling(
         self,
@@ -665,10 +673,10 @@ class FlashInferSamplingBackend(SamplingBackend):
         )
         if (
             CUDA_GRAPH_VARIANT_FLASHINFER_SMALL_K not in active_variants
-            or self._fused_small_k_verify_warmed
             or logits is None
             or logits.ndim != 2
             or logits.shape[0] < num_tokens_per_req
+            or logits.dtype in self._fused_small_k_verify_warmed_dtypes
             or draft_probs is None
             or not self._can_use_fused_small_k_verify(num_tokens_per_req)
         ):
@@ -718,7 +726,7 @@ class FlashInferSamplingBackend(SamplingBackend):
             seed_unscored_argmax=self.config.enable_output_logprobs,
             enable_pdl=None,
         )
-        self._fused_small_k_verify_warmed = True
+        self._fused_small_k_verify_warmed_dtypes.add(verify_logits.dtype)
 
     def _set_small_k_mode(self, enabled: bool) -> None:
         if enabled == self._all_small_k_batch:
@@ -1253,7 +1261,7 @@ class FlashInferSamplingBackend(SamplingBackend):
                     seed_unscored_argmax=self.config.enable_output_logprobs,
                     enable_pdl=None,
                 )
-                self._fused_small_k_verify_warmed = True
+                self._fused_small_k_verify_warmed_dtypes.add(logits.dtype)
             else:
                 target_probs = self._native_verify_probabilities(
                     logits, temperatures, top_ks, top_ps

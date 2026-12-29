@@ -1256,3 +1256,116 @@ def test_fused_small_k_verify_profile_params_avoid_fallback():
     assert (
         req_fallback.tolist() == [0] * bs
     ), f"small-K profile parameters unexpectedly fell back: {req_fallback.tolist()}"
+
+
+def test_fused_small_k_sample_zero_mass_tail_does_not_fallback():
+    """Low-temperature rows whose K-th probability underflows to 0 must not fall back."""
+    from tokenspeed_kernel._triton import triton
+    from tokenspeed_kernel.ops.sampling.triton.fused_small_k import (
+        _FUSED_SMALL_K_CAP,
+        _FUSED_SMALL_K_COUNT_STRIDE,
+        _FUSED_SMALL_K_LANES,
+        _FUSED_SMALL_K_MERGE_BLOCK,
+        _FUSED_SMALL_K_SAMPLE_SCAN_BLOCK,
+        _FUSED_SMALL_K_STRIPES,
+        _small_k_bounds_kernel,
+        _small_k_merge_joint_sample_kernel,
+        _small_k_scan_kernel,
+    )
+
+    device = torch.device("cuda")
+    vocab = 65536
+    max_k = FUSED_SMALL_K_MAX_K
+    k = 20
+    sample_k_pad = triton.next_power_of_2(max_k + 1)
+    logits = torch.full((1, vocab), float("-inf"), dtype=torch.float32, device=device)
+    logits[0, 0] = 0.0
+    logits[0, 1:20] = -10.0
+    logits[0, 1024:1124] = -2.0
+    logits[0, 1124:1324] = -4.0
+
+    temps = torch.full((1,), 0.01, dtype=torch.float32, device=device)
+    top_ks = torch.full((1,), k, dtype=torch.int32, device=device)
+    top_ps = torch.ones((1,), dtype=torch.float32, device=device)
+    seeds = torch.tensor([77], dtype=torch.int64, device=device)
+    offsets = torch.tensor([0], dtype=torch.int64, device=device)
+
+    tiles = triton.cdiv(vocab, _FUSED_SMALL_K_SAMPLE_SCAN_BLOCK)
+    pad_tiles = triton.next_power_of_2(tiles)
+    safe_bounds = torch.empty((1,), dtype=torch.int64, device=device)
+    row_counts = torch.empty(
+        (_FUSED_SMALL_K_COUNT_STRIDE.value,), dtype=torch.int32, device=device
+    )
+    fallback_flags = torch.empty((1,), dtype=torch.int32, device=device)
+    cand_keys = torch.empty((1, _FUSED_SMALL_K_CAP), dtype=torch.int64, device=device)
+    pmax = torch.empty((1, tiles), dtype=torch.float32, device=device)
+    psum = torch.empty((1, tiles), dtype=torch.float32, device=device)
+    out = torch.empty((1,), dtype=torch.int32, device=device)
+
+    _small_k_bounds_kernel[(1,)](
+        logits,
+        top_ks,
+        safe_bounds,
+        row_counts,
+        fallback_flags,
+        vocab_size=vocab,
+        logits_row_stride=logits.stride(0),
+        MAX_K=max_k,
+        K_PAD=triton.next_power_of_2(max_k),
+        NUM_LANES=_FUSED_SMALL_K_LANES,
+        STRIPES=_FUSED_SMALL_K_STRIPES,
+        NUM_DRAFT=1,
+        IS_16BIT=False,
+        ENABLE_PDL=False,
+        num_warps=4,
+    )
+    _small_k_scan_kernel[(1, tiles)](
+        logits,
+        safe_bounds,
+        cand_keys,
+        row_counts,
+        pmax,
+        psum,
+        temps,
+        vocab_size=vocab,
+        tiles=tiles,
+        logits_row_stride=logits.stride(0),
+        CAP=_FUSED_SMALL_K_CAP,
+        BLOCK_V=_FUSED_SMALL_K_SAMPLE_SCAN_BLOCK,
+        COMPUTE_STATS=True,
+        INCLUSIVE_TIES=True,
+        IS_16BIT=False,
+        IS_BF16=False,
+        ENABLE_PDL=False,
+        num_warps=4,
+    )
+    _small_k_merge_joint_sample_kernel[(1,)](
+        cand_keys,
+        row_counts,
+        safe_bounds,
+        fallback_flags,
+        pmax,
+        psum,
+        temps,
+        top_ks,
+        top_ps,
+        seeds,
+        offsets,
+        out,
+        vocab_size=vocab,
+        tiles=tiles,
+        PAD_TILES=pad_tiles,
+        CAP=_FUSED_SMALL_K_CAP,
+        K_PAD=sample_k_pad,
+        MERGE_BLOCK=max(_FUSED_SMALL_K_MERGE_BLOCK, sample_k_pad),
+        IS_16BIT=False,
+        IS_BF16=False,
+        ENABLE_PDL=False,
+        num_warps=4,
+    )
+    torch.cuda.synchronize()
+    assert row_counts[0].item() > sample_k_pad
+    assert (
+        fallback_flags[0].item() == 0
+    ), "zero-mass underflowed tail must stay on the fused fast path"
+    assert out[0].item() == 0

@@ -372,12 +372,14 @@ def _small_k_merge_joint_sample_kernel(
         0.0,
     )
 
-    # Check if ties at the k-th normalized FP32 probability extend past K_PAD
-    # when cnt > K_PAD (covers both exact logit ties and distinct logits that
-    # quantize to the same FP32 probability).
+    # Check if positive-probability ties at the k-th normalized FP32 probability
+    # extend past K_PAD when cnt > K_PAD (covers both exact logit ties and
+    # distinct logits that quantize to the same FP32 probability). Zero-mass
+    # candidates are already excluded by (p_full > 0.0), so underflowed tails
+    # at kth_p == 0.0 cannot affect the draw.
     kth_p = tl.sum(tl.where(ranks == (k - 1), p_full, 0.0), axis=0)
     last_p = tl.sum(tl.where(ranks == (K_PAD - 1), p_full, 0.0), axis=0)
-    if (cnt > K_PAD) & (last_p == kth_p):
+    if (cnt > K_PAD) & (kth_p > 0.0) & (last_p == kth_p):
         tl.store(fallback_flags_ptr + row, 1)
         if ENABLE_PDL:
             tl.extra.cuda.gdc_launch_dependents()

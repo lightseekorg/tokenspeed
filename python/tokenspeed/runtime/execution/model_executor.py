@@ -929,6 +929,7 @@ class ModelExecutor:
                 self.sampling_backend.supports_vocab_shard,
             )
         )
+        self._sampled_logits_dtype: torch.dtype | None = None
         if self._samples_from_vocab_shard:
             logger.info(
                 f"Sampled rows stay vocab-sharded: the sampler selects "
@@ -1658,6 +1659,8 @@ class ModelExecutor:
             # scratch row so the first live prefill incurs no JIT stall.
             if self.full_vocab_topk is not None:
                 self.full_vocab_topk.prepare(logits_output.next_token_logits)
+            if logits_output.next_token_logits is not None:
+                self._sampled_logits_dtype = logits_output.next_token_logits.dtype
             self.sampling_backend.warmup_prefill_sampling(
                 logits_output.next_token_logits
             )
@@ -1791,6 +1794,16 @@ class ModelExecutor:
                 padding_index,
             )
 
+    def _sampling_warmup_logits_dtype(self) -> torch.dtype:
+        """Resolve the actual sampled logits dtype emitted by the target head."""
+        if self._sampled_logits_dtype is not None:
+            return self._sampled_logits_dtype
+        model = self.model_runner.model
+        dtype = model.logits_processor.sampled_shard_dtype(model.lm_head)
+        if dtype in (torch.bfloat16, torch.float16, torch.float32):
+            return dtype
+        return self.model_runner.model_config.dtype
+
     def _warmup_sampling_with_scratch(
         self, *, warm_prefill: bool, warm_verify: bool
     ) -> None:
@@ -1810,7 +1823,7 @@ class ModelExecutor:
                 self.runtime_states.valid_cache_lengths
             )
         rows = max(1, self.forward_step.max_tokens_per_req if warm_verify else 1)
-        dtype = self.model_runner.model_config.dtype
+        dtype = self._sampling_warmup_logits_dtype()
         vocab_size = self.sampling_backend.config.vocab_size
         scratch_logits = torch.zeros(
             (rows, vocab_size), dtype=dtype, device=self.device

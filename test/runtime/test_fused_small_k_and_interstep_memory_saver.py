@@ -703,10 +703,16 @@ def test_flashinfer_small_k_auto_routing():
             stack.enter_context(patch.object(k, "_do_compile", wraps=k._do_compile))
             for k in all_small_k_kernels
         ]
+        # Clobber shared _accept_length_buf before sample() and snapshot its
+        # result immediately so verify() cannot mask a missing sample write.
+        backend._accept_length_buf[:bs].fill_(-1)
         sampled, lengths = backend.sample(
             LogitsProcessorOutput(next_token_logits=prefill_logits),
             sampling_info,
         )
+        sampled_snapshot = sampled.clone()
+        lengths_snapshot = lengths.clone()
+        backend._accept_length_buf[:bs].fill_(-1)
         v_pred, v_len = backend.verify(
             LogitsProcessorOutput(next_token_logits=verify_logits),
             sampling_info,
@@ -718,14 +724,20 @@ def test_flashinfer_small_k_auto_routing():
         assert (
             mock.call_count == 0
         ), f"{k.fn.__name__} compiled {mock.call_count} time(s) after startup warmup"
-    assert sampled.shape == (bs,)
-    assert lengths.tolist() == [1] * bs
+    assert sampled_snapshot.shape == (bs,)
+    assert lengths_snapshot.tolist() == [1] * bs
     assert v_pred.shape == (bs * width,)
     assert v_len.shape == (bs,)
+    assert ((v_len >= 0) & (v_len <= width)).all()
 
     # ForwardStepRunner.warmup_eager_sampling_variants skips work when CUDA
     # graphs are enabled (capture warms all variants) and warms when disabled.
+    # Also verify ModelExecutor._warmup_sampling_with_scratch uses the actual
+    # sampled logits dtype (e.g. BF16 model emitting FP32 logits like Ergo).
+    from types import SimpleNamespace
+
     from tokenspeed.runtime.execution.forward_step import ForwardStepRunner
+    from tokenspeed.runtime.execution.model_executor import ModelExecutor
 
     fresh_backend = FlashInferSamplingBackend(base_cfg)
     runner_graph = object.__new__(ForwardStepRunner)
@@ -742,7 +754,62 @@ def test_flashinfer_small_k_auto_routing():
     runner_eager.runtime_states = states
     runner_eager.max_tokens_per_req = width
     runner_eager.warmup_eager_sampling_variants(verify_logits)
-    assert fresh_backend._fused_small_k_verify_warmed
+    assert torch.bfloat16 in fresh_backend._fused_small_k_verify_warmed_dtypes
+
+    # BF16 model with an FP32 logits processor (like ErgoLogitsProcessor):
+    # _warmup_sampling_with_scratch must compile FP32 sample + verify kernels
+    # so the first live FP32 forward does not compile on the serving thread.
+    fp32_backend = FlashInferSamplingBackend(base_cfg)
+    fp32_backend.prepare_step([911, 912, 913, 914], [1, 2, 3, 4], small_k_params, width)
+    fp32_runner = object.__new__(ForwardStepRunner)
+    fp32_runner.disable = True
+    fp32_runner.sampling_backend = fp32_backend
+    fp32_runner.runtime_states = states
+    fp32_runner.max_tokens_per_req = width
+    fp32_exec = object.__new__(ModelExecutor)
+    fp32_exec.device = "cuda"
+    fp32_exec._sampled_logits_dtype = None
+    fp32_exec.sampling_backend = fp32_backend
+    fp32_exec.runtime_states = states
+    fp32_exec.forward_step = fp32_runner
+    fp32_exec.model_runner = SimpleNamespace(
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+        model=SimpleNamespace(
+            lm_head=SimpleNamespace(weight=torch.empty((1,), dtype=torch.bfloat16)),
+            logits_processor=SimpleNamespace(
+                sampled_shard_dtype=lambda _lm_head: torch.float32
+            ),
+        ),
+    )
+    fp32_exec._warmup_sampling_with_scratch(warm_prefill=True, warm_verify=True)
+    assert torch.float32 in fp32_backend._fused_small_k_sample_warmed_dtypes
+    assert torch.float32 in fp32_backend._fused_small_k_verify_warmed_dtypes
+
+    fp32_sample_logits = torch.randn((bs, vocab), dtype=torch.float32, device="cuda")
+    fp32_verify_logits = torch.randn(
+        (bs * width, vocab), dtype=torch.float32, device="cuda"
+    )
+    torch.cuda.synchronize()
+    with ExitStack() as stack:
+        fp32_mocks = [
+            stack.enter_context(patch.object(k, "_do_compile", wraps=k._do_compile))
+            for k in all_small_k_kernels
+        ]
+        fp32_backend.sample(
+            LogitsProcessorOutput(next_token_logits=fp32_sample_logits),
+            sampling_info,
+        )
+        fp32_backend.verify(
+            LogitsProcessorOutput(next_token_logits=fp32_verify_logits),
+            sampling_info,
+            candidates,
+            tree=None,
+        )
+        torch.cuda.synchronize()
+    for k, mock in zip(all_small_k_kernels, fp32_mocks, strict=True):
+        assert (
+            mock.call_count == 0
+        ), f"{k.fn.__name__} compiled {mock.call_count} time(s) on first live FP32 forward"
 
 
 def test_interstep_decode_prep_kernels_and_legacy_coins():
