@@ -60,6 +60,8 @@ namespace tokenspeed {
 struct CacheCoordinatorTestAccess;
 // What the admission planner hands the commit (admission_planner.h).
 struct AdmissionPlan;
+// Device victim selection rules passed to AdmitWith (device_eviction_planner.h).
+class DeviceEvictionPlanner;
 
 // num_common_tokens is in tokens, a multiple of the shared prefix
 // granularity. per_group[i] is group i's PrefixMatch at exactly that length.
@@ -102,14 +104,18 @@ public:
                      bool enable_l3_storage, BlockPool* host_pool, BlockPool* disk_pool, BlockPool* snapshot_pool,
                      bool stream_device_cache_to_host, bool write_back_evictions,
                      std::int64_t checkpoint_retention_requests, std::int32_t checkpoint_retention_leaf_distance,
-                     bool reuse_device_pins);
+                     bool use_pinned_entry_bound);
     // Index entries and recorded write-backs point at the store's boundary
     // tree and at the evictor, so the coordinator stays where it was built,
     // and its destructor drops them before those members go.
     ~CacheCoordinator();
     bool UsesGds() const { return store_.UsesGds(); }
     std::size_t NumStateGroups() const { return store_.NumStateGroups(); }
-    void ConfigureEviction(PrefixCacheEvictionConfig config) { store_.ConfigureEviction(std::move(config)); }
+    void ConfigureEviction(PrefixCacheEvictionConfig config) {
+        store_.ConfigureEviction(std::move(config));
+        evictor_.ConfigureEviction();
+        disk_.ConfigureEviction();
+    }
     // The reference is one concurrent working set, in child blocks per group.
     // Maintenance grants no pages and leaves request shortfall reporting alone.
     void ConfigureEvictionWatermark(std::span<const std::int64_t> reference, double watermark, double fraction);
@@ -119,8 +125,11 @@ public:
         CheckpointTree::MetadataHold checkpoint;
     };
     RecoveryMetadata TrackRecoveryMetadata(const PromptPrefix& prompt, std::int32_t boundary_tokens);
-    GdsEvictionStats GdsStats() const { return store_.GdsStats(); }
-    GdsEvictionStats LatestGdsStats() const { return store_.LatestGdsStats(); }
+    GdsEvictionStats GdsStats() const { return evictor_.GdsStats(); }
+    GdsEvictionStats LatestGdsStats() const { return evictor_.LatestGdsStats(); }
+    CacheEvictor::PlanningRoundGuard BeginPlanningRound(bool flush_on_end) noexcept {
+        return evictor_.BeginPlanningRound(flush_on_end);
+    }
     std::vector<CacheReleaseStats> ReleaseStats() const { return store_.ReleaseStats(); }
     double GdsWatermark() const { return store_.Checkpoints().Watermark(); }
     CacheCoordinator(const CacheCoordinator&) = delete;
@@ -261,22 +270,18 @@ public:
     // of cache victims is recorded
     // for the plan's drain (TakeEvictedSegments); each call erases the records
     // it added that ended up empty.
-    std::optional<AdmissionResult> Admit(PrefixProbe&& prefix, std::span<const GroupDemand> demands,
-                                         const RequestProgress& progress,
-                                         std::span<std::vector<CacheBlockRef>> copy_in_blocks,
-                                         std::optional<CopyInPoint> copy_in_point,
-                                         std::optional<std::uint64_t> request_access_epoch,
-                                         const std::string& session_id, const std::string& cache_group_id);
+    AdmissionOutcome Admit(PrefixProbe&& prefix, std::span<const GroupDemand> demands, const RequestProgress& progress,
+                           std::span<std::vector<CacheBlockRef>> copy_in_blocks,
+                           std::optional<CopyInPoint> copy_in_point, std::optional<std::uint64_t> request_access_epoch,
+                           const std::string& session_id, const std::string& cache_group_id);
     // The eviction planner supplies the victim selection rules for this
     // admission. Lone-request recovery can continue past whole segments.
-    // Defined in admission_planner.h.
-    template <typename EvictionPlanner>
-    std::optional<AdmissionResult> AdmitWith(PrefixProbe&& prefix, std::span<const GroupDemand> demands,
-                                             const RequestProgress& progress,
-                                             std::span<std::vector<CacheBlockRef>> copy_in_blocks,
-                                             std::optional<CopyInPoint> copy_in_point,
-                                             std::optional<std::uint64_t> request_access_epoch,
-                                             const std::string& session_id, const std::string& cache_group_id);
+    AdmissionOutcome AdmitWith(const DeviceEvictionPlanner& evictions, PrefixProbe&& prefix,
+                               std::span<const GroupDemand> demands, const RequestProgress& progress,
+                               std::span<std::vector<CacheBlockRef>> copy_in_blocks,
+                               std::optional<CopyInPoint> copy_in_point,
+                               std::optional<std::uint64_t> request_access_epoch, const std::string& session_id,
+                               const std::string& cache_group_id);
 
     // The data slots of a retracted request are the non-null slots covering
     // [0, num_tokens) in every group -- the unaligned tail block included;
@@ -352,16 +357,14 @@ public:
     // holds is claimed instead of copied; when the claims leave no plan, the
     // restore plans once more claiming nothing under write_back_evictions
     // (docs/design/scheduler.md §4).
-    std::optional<AdmissionResult> Restore(const RetractionImage& snapshot, std::span<const GroupDemand> demands,
-                                           std::optional<CopyInPoint> copy_in_point,
-                                           std::uint64_t request_access_epoch);
+    AdmissionOutcome Restore(const RetractionImage& snapshot, std::span<const GroupDemand> demands,
+                             std::optional<CopyInPoint> copy_in_point, std::uint64_t request_access_epoch);
     // Restore that, whatever the eviction policy, plans once more claiming
     // nothing when the claims leave no plan: every imaged slot then a copy.
     // After a failed Restore it is the same as having called it instead.
-    std::optional<AdmissionResult> RestoreWithoutClaimsIfUnfit(const RetractionImage& snapshot,
-                                                               std::span<const GroupDemand> demands,
-                                                               std::optional<CopyInPoint> copy_in_point,
-                                                               std::uint64_t request_access_epoch);
+    AdmissionOutcome RestoreWithoutClaimsIfUnfit(const RetractionImage& snapshot, std::span<const GroupDemand> demands,
+                                                 std::optional<CopyInPoint> copy_in_point,
+                                                 std::uint64_t request_access_epoch);
     // The coordinator's components, for what works on the cache beside it
     // through their own interfaces (the scheduler, the tier managers,
     // LoneRequestAdmission).
@@ -384,16 +387,6 @@ public:
     std::int32_t NumFreeSnapshotLcmBlocks() const {
         return store_.SnapshotPool() == nullptr ? 0 : store_.SnapshotPool()->NumEmptyLcmBlocks();
     }
-    // Which physical pools lacked capacity on the most recent failed Admit /
-    // AdmitWith / Restore attempt (both false after a successful admission).
-    struct AdmissionShortfall {
-        bool shared{false};
-        bool l1_mapped_host{false};
-
-        bool L1MappedHostOnly() const noexcept { return l1_mapped_host && !shared; }
-    };
-    AdmissionShortfall LastAdmissionShortfall() const noexcept { return last_admission_shortfall_; }
-    void RestoreLastAdmissionShortfall(AdmissionShortfall shortfall) noexcept { last_admission_shortfall_ = shortfall; }
 
     // Capacity views for scheduling code. The counts are opaque capacity units
     // to the scheduler: all packing/geometry arithmetic stays behind these
@@ -685,9 +678,9 @@ private:
     std::size_t demoteOwners(const SessionRegistry::DemotedOwners& demoted);
     // Restore and RestoreWithoutClaimsIfUnfit: whether claims that leave no plan are
     // dropped for a second plan claiming nothing.
-    std::optional<AdmissionResult> restore(const RetractionImage& snapshot, std::span<const GroupDemand> demands,
-                                           std::optional<CopyInPoint> copy_in_point, std::uint64_t request_access_epoch,
-                                           bool plan_without_claims_if_unfit);
+    AdmissionOutcome restore(const RetractionImage& snapshot, std::span<const GroupDemand> demands,
+                             std::optional<CopyInPoint> copy_in_point, std::uint64_t request_access_epoch,
+                             bool plan_without_claims_if_unfit);
     template <CacheTier Tier>
     CoordinatorMatch acquireTierWithKeys(std::span<const std::vector<CacheKey>> group_keys, std::int32_t floor_tokens,
                                          PrefixProbe::Tier&& probe, std::uint64_t access_epoch);
@@ -741,7 +734,7 @@ private:
     // Device eviction and the write-back records it leaves.
     CacheEvictor evictor_{store_};
     // Read-only prefix matching over both tiers.
-    PrefixProber prober_{store_, evictor_};
+    PrefixProber prober_{store_};
     bool stream_device_cache_to_host_{false};
     // An admission or a restore evicts Device cache by segments: a checkpoint
     // boundary with the pages only it depends on and everything under them, so
@@ -765,7 +758,6 @@ private:
     // SetDeviceHitCollection.
     bool collects_device_hits_{false};
     std::vector<CacheKey> device_hits_;
-    AdmissionShortfall last_admission_shortfall_{};
 
     struct EvictionWatermark {
         struct Backoff {
@@ -794,9 +786,9 @@ CacheCoordinator MakeCoordinator(std::span<const CacheGroupSpec> specs, std::int
                                  BlockPool& pool, bool enable_l3_storage, BlockPool* host_pool, BlockPool* disk_pool,
                                  BlockPool* snapshot_pool, bool stream_device_cache_to_host, bool write_back_evictions,
                                  std::int64_t checkpoint_retention_requests,
-                                 std::int32_t checkpoint_retention_leaf_distance, bool reuse_device_pins);
+                                 std::int32_t checkpoint_retention_leaf_distance, bool use_pinned_entry_bound);
 
-// Standalone coordinators use the ranked planner's pin reuse.
+// Standalone coordinators use the pinned-entry bound for ranked Device segments.
 inline CacheCoordinator MakeCoordinator(std::span<const CacheGroupSpec> specs, std::int32_t prefix_granularity,
                                         BlockPool& pool, bool enable_l3_storage, BlockPool* host_pool,
                                         BlockPool* disk_pool, BlockPool* snapshot_pool,
@@ -805,6 +797,6 @@ inline CacheCoordinator MakeCoordinator(std::span<const CacheGroupSpec> specs, s
                                         std::int32_t checkpoint_retention_leaf_distance = 0) {
     return MakeCoordinator(specs, prefix_granularity, pool, enable_l3_storage, host_pool, disk_pool, snapshot_pool,
                            stream_device_cache_to_host, write_back_evictions, checkpoint_retention_requests,
-                           checkpoint_retention_leaf_distance, /*reuse_device_pins=*/true);
+                           checkpoint_retention_leaf_distance, /*use_pinned_entry_bound=*/true);
 }
 }  // namespace tokenspeed

@@ -248,8 +248,8 @@ mod ffi {
         SnapshotStore,
         /// A retracted request's restore (`SnapshotRestoreBatch`).
         SnapshotRestore,
-        /// The commit of the deferred decode state a plan's retractions
-        /// published (`ExecutionPlan::state_commit_fence`).
+        /// The commit of deferred decode state published by retractions and/or
+        /// lone-request compaction copy destinations (`ExecutionPlan::state_commit_fence`).
         StateCommit,
     }
 
@@ -312,8 +312,8 @@ mod ffi {
         SnapshotDone,
         /// A restore finished (`cache::RestoreDone`).
         RestoreDone,
-        /// The runtime committed a plan's retracted decode state
-        /// (`cache::StateCommitDone`).
+        /// The runtime committed a plan's deferred decode state and device
+        /// copies (`cache::StateCommitDone`).
         StateCommitDone,
         /// A shared L2 pool write finished (`cache::SharedL2WriteDone`).
         SharedL2WriteDone,
@@ -1030,6 +1030,11 @@ mod ffi {
             disk_quarantined: &[u64],
             cache_events: &[CacheEvent],
         ) -> Result<()>;
+        fn publish_peer_landings(
+            scheduler: Pin<&mut Scheduler>,
+            now_us: i64,
+            events: &[PeerEventView],
+        ) -> Result<()>;
         fn advance_peer(
             scheduler: Pin<&mut Scheduler>,
             now_us: i64,
@@ -1457,6 +1462,15 @@ impl Scheduler {
     ) -> Result<(), cxx::Exception> {
         let _span = profile::span("Scheduler::advance_peer");
         ffi::advance_peer(self.pinned(), now_us, events)
+    }
+
+    /// Stamp successful ACKs at publication without expiring unrelated leases.
+    pub fn publish_peer_landings(
+        &mut self,
+        now_us: i64,
+        events: &[PeerEventView],
+    ) -> Result<(), cxx::Exception> {
+        ffi::publish_peer_landings(self.pinned(), now_us, events)
     }
 
     /// Enable independent reservations into the Host landing tier.
@@ -2055,9 +2069,10 @@ impl ExecutionPlan {
         ffi::plan_needs_device(&self.0)
     }
 
-    /// Whether the plan relocates or copies any Device cache blocks
-    /// (`pages_to_copy`), whose destinations enter `PrefixCacheIndex` during
-    /// `next_execution_plan` before `copy_cache_pages` runs on the device.
+    /// Whether the plan includes any Device-to-Device block copies
+    /// (`pages_to_copy`), such as private tail copies or lone-request
+    /// compaction moves. Compaction destinations that peers can observe are
+    /// withheld per page behind `ExecutionPlan::state_commit_fence`.
     pub fn has_pages_to_copy(&self) -> bool {
         ffi::plan_has_pages_to_copy(&self.0)
     }

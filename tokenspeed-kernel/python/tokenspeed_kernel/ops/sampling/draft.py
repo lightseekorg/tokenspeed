@@ -262,6 +262,134 @@ def draft_greedy_pick(
     )(keys, out=out, next_embedding=next_embedding)
 
 
+def draft_markov_shard_keys(
+    logits: torch.Tensor,
+    previous: torch.Tensor,
+    embedding: torch.Tensor,
+    projection: torch.Tensor,
+    workspace: DraftGreedyWorkspace,
+    *,
+    vocab_start: int,
+    tokens_out: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """One greedy step of a Markov walk over one vocabulary shard.
+
+    The step continues from ``previous``: the anchor ids (a negative padding
+    id records as 0), or the keys every shard emitted for the step before,
+    whose greedy draw :func:`draft_greedy_pick` would take. It records those
+    tokens in ``tokens_out``, adds the Markov bias ``embedding[token] @
+    projection.T`` (the token clamped to the table, the bias rounded to the
+    projection's dtype; columns past ``projection`` take none) to ``logits``,
+    and writes each row's :func:`draft_greedy_shard_keys` key of the biased
+    logits to ``out`` with its top bit flipped: the int64 MAX of the keys
+    over every shard (an all-reduce MAX) is their greedy draw, which
+    :func:`draft_markov_pick` and the next step decode. This is
+    ``prepare_draft_anchor`` (or the pick with its next embedding), the bias
+    GEMM and the shard keys of one step; fused implementations differ only in
+    the bias's FP32 summation order.
+
+    Args:
+        logits: ``[B, V]`` base logits of the shard, unit column stride.
+        previous: Int32/int64 ``[B]`` anchor ids in any stride, or int64
+            ``[R, B]`` keys of this op from every shard (or their MAX, R = 1)
+            with contiguous rows.
+        embedding: ``[vocab, rank]`` contiguous Markov table.
+        projection: ``[P, rank]`` contiguous projection rows of the shard's
+            first ``P <= V`` columns, in ``embedding``'s dtype.
+        workspace: From :func:`draft_greedy_workspace`, with at least ``B`` rows.
+        vocab_start: Global id of the shard's column 0.
+        tokens_out: ``[B]`` int32/int64 destination of the previous tokens;
+            may be strided.
+        out: Contiguous int64 ``[B]`` destination of the keys. It may be
+            ``previous`` itself (``[1, B]`` keys).
+
+    Returns:
+        ``out``.
+    """
+    if logits.ndim != 2 or logits.stride(1) != 1:
+        raise ValueError("Markov walk logits must be [B, V] with unit column stride")
+    bs, columns = logits.shape
+    if embedding.ndim != 2 or projection.ndim != 2:
+        raise ValueError("Markov embedding and projection must be 2D")
+    rank = embedding.shape[1]
+    if (
+        projection.shape[1] != rank
+        or not 0 < projection.shape[0] <= columns
+        or projection.dtype != embedding.dtype
+        or not (embedding.is_contiguous() and projection.is_contiguous())
+    ):
+        raise ValueError(
+            f"Markov projection must be contiguous [P <= {columns}, {rank}] rows "
+            "in the embedding's dtype"
+        )
+    if previous.ndim == 1:
+        if previous.shape != (bs,) or previous.dtype not in (torch.int32, torch.int64):
+            raise ValueError("Markov walk anchors must be int32/int64 [B]")
+    elif (
+        previous.ndim != 2
+        or previous.shape[1] != bs
+        or previous.dtype != torch.int64
+        or previous.stride(1) != 1
+    ):
+        raise ValueError("Markov walk keys must be int64 [R, B] rows")
+    if tokens_out.shape != (bs,) or tokens_out.dtype not in (torch.int32, torch.int64):
+        raise ValueError("Markov walk tokens must be int32/int64 [B]")
+    if (
+        tuple(out.shape) != (bs,)
+        or out.dtype != torch.int64
+        or not out.is_contiguous()
+        or bs > workspace.arrivals.shape[0]
+    ):
+        raise ValueError(
+            "Markov walk keys must be contiguous int64 [B] within the workspace rows"
+        )
+    if not 0 <= vocab_start <= 2**31 - 1 - columns:
+        raise ValueError("Markov walk ids must fit in int32")
+    if bs == 0:
+        return out
+    return select_kernel(
+        "sampling",
+        "draft_markov_shard_keys",
+        format_signature(logits=dense_tensor_format(logits.dtype)),
+        traits={"rank_multiple_of_32": rank % 32 == 0},
+    )(
+        logits,
+        previous,
+        embedding,
+        projection,
+        workspace,
+        vocab_start=vocab_start,
+        tokens_out=tokens_out,
+        out=out,
+    )
+
+
+def draft_markov_pick(keys: torch.Tensor, *, out: torch.Tensor) -> torch.Tensor:
+    """The greedy draw of :func:`draft_markov_shard_keys` keys over every shard.
+
+    Args:
+        keys: Int64 ``[R, B]`` keys, one row per shard (or their MAX, R = 1),
+            each contiguous.
+        out: Int32 or int64 ``[B]`` destination; may be strided. A row no shard
+            has a non-NaN logit for gets 0.
+
+    Returns:
+        ``out``.
+    """
+    if keys.ndim != 2 or keys.dtype != torch.int64 or keys.stride(1) != 1:
+        raise ValueError("Markov walk keys must be int64 [R, B] rows")
+    if tuple(out.shape) != (keys.shape[1],):
+        raise ValueError("Markov walk output must be [B]")
+    if keys.shape[1] == 0:
+        return out
+    return select_kernel(
+        "sampling",
+        "draft_markov_pick",
+        format_signature(keys=dense_tensor_format(keys.dtype)),
+    )(keys, out=out)
+
+
 def prepare_draft_anchor(
     table: torch.Tensor, anchors: torch.Tensor, out: torch.Tensor
 ) -> torch.Tensor:

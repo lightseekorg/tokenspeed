@@ -23,7 +23,7 @@ from __future__ import annotations
 import math
 
 import torch
-from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel._triton import cached_launch, tl, triton
 from tokenspeed_kernel.ops.kvcache.index_k_scale import (
     index_k_scale_ue8m0,
     index_k_scale_value,
@@ -361,6 +361,7 @@ def _prefill_topk_to_global_slots_kernel(
     tl.store(out_ptr + offsets, slots, mask=col < topk)
 
 
+@cached_launch
 @triton.jit(
     do_not_specialize=["page_table_stride"],
     do_not_specialize_on_alignment=["row_requests_ptr"],

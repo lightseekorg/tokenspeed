@@ -110,6 +110,16 @@ class _CompileTimeView:
     def cache_key(self):
         return self._object.cache_key
 
+    def mangle(self):
+        """Name this argument in the compiler's names for called functions.
+
+        Without it the compiler uses repr, the view's address, which another
+        configuration's view can reuse within one compile. A digest of the
+        wrapped object's cache_key gives equal configurations one name and
+        different ones different names.
+        """
+        return sha256(self._object.cache_key.encode()).hexdigest()[:24]
+
     def __getattr__(self, name):
         value = getattr(self._object, name)
         if isinstance(value, (int, float, bool)):

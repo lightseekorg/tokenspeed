@@ -255,7 +255,7 @@ class _Qwen4ExpDecoderMixin:
         if self.is_moe:
             deferred_reduce = (
                 not self.mlp.use_deepep
-                and self.mlp.comm_manager.should_fuse(mixed.shape[0])
+                and self.mlp.comm_manager.should_fuse(mixed.shape[0], ctx=None)
             )
             output = self.mlp(mixed, num_global_tokens, max_tokens_per_gpu, ctx)
             if deferred_reduce:

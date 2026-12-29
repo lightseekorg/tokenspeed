@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.launch_cache import cached_launch
 
 # Warp count for the vectorized (prefix-sum) stages. Must match the hardcoded
 # ``warps_per_cta`` (the ``4`` in ``gl.BlockedLayout([1], [64], [4], [0])``)
@@ -98,6 +99,7 @@ def _max_padded_route_capacity(
     return upper_bound // block_size * block_size
 
 
+@cached_launch
 @gluon.jit(do_not_specialize=("numel", "tokens_per_program"))
 def _moe_sorting_stage1_kernel(
     topk_ids_ptr,  # (numel,) int32, row-major (M, TOPK)
@@ -215,6 +217,7 @@ def gluon_mxfp4_moe_sort_histogram_prefix_gfx950(
     gl.store(num_valid_ids_ptr + 1, m_total)
 
 
+@cached_launch
 @gluon.jit(do_not_specialize=("num_programs",))
 def _moe_sorting_stage2_kernel(
     tokens_cnts_ptr,  # (num_programs + 1, E) int32
@@ -240,6 +243,7 @@ def _moe_sorting_stage2_kernel(
     gl.store(tokens_cnts_ptr + offs, inclusive, mask=mask)
 
 
+@cached_launch
 @gluon.jit(do_not_specialize=("m_total", "num_programs", "block_shift"))
 def _moe_sorting_stage3_kernel(
     num_valid_ids_ptr,  # (2,) int32
@@ -310,6 +314,7 @@ def _earlier_same_expert_routes(
     return gl.convert_layout(count, route_layout)
 
 
+@cached_launch
 @gluon.jit(
     do_not_specialize=("num_programs", "block_shift", "numel", "tokens_per_program")
 )
@@ -335,6 +340,7 @@ def _moe_sorting_stage4_kernel(
     DETERMINISTIC: gl.constexpr,
     SINGLE_CHUNK: gl.constexpr,
     WRITE_RANKS: gl.constexpr,
+    WRITE_LOCAL_MAP: gl.constexpr,
 ):
     """Fill ``expert_ids`` block map and scatter routed rows + weights.
 
@@ -347,7 +353,8 @@ def _moe_sorting_stage4_kernel(
     With ``SINGLE_CHUNK`` every route belongs to one chunk, counted by the
     one-program histogram, and the route programs scatter slices of it. With
     ``WRITE_RANKS`` each route also records its sorted slot (-1 when not
-    local) in ``route_rank``.
+    local) in ``route_rank``. With ``WRITE_LOCAL_MAP`` that destination holds
+    the input index for local routes instead.
     """
     pid = gl.program_id(0)
 
@@ -429,7 +436,7 @@ def _moe_sorting_stage4_kernel(
             if WRITE_RANKS:
                 gl.store(
                     route_rank_ptr + idx,
-                    gl.where(valid, rank, -1),
+                    gl.where(valid, idx if WRITE_LOCAL_MAP else rank, -1),
                     mask=(start + route < tokens_per_program) & (idx < numel),
                 )
 
@@ -484,6 +491,7 @@ def gluon_moe_sorting(
     expert_start: int = 0,
     out: torch.Tensor | None = None,
     route_rank: torch.Tensor | None = None,
+    local_route_map: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Block-aligned expert sort producing sorted routing metadata.
 
@@ -517,6 +525,9 @@ def gluon_moe_sorting(
             route counts, where the histogram is short.
         route_rank: optional contiguous int32 ``(M * TOPK,)`` destination for
             each route's sorted slot, -1 for routes outside the local experts.
+        local_route_map: alternative destination of the same shape and type
+            for each local route's input index, -1 for nonlocal routes. The
+            destination must be disjoint from the sort inputs.
 
     Returns:
         ``(sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, out)``
@@ -572,6 +583,10 @@ def gluon_moe_sorting(
             "MoE output must be a row-major, colocated (M, model_dim) tensor"
         )
 
+    if local_route_map is not None:
+        if route_rank is not None:
+            raise ValueError("Choose one of route_rank and local_route_map")
+        route_rank = local_route_map
     if route_rank is not None and (
         route_rank.shape != (numel,)
         or route_rank.dtype != torch.int32
@@ -678,6 +693,7 @@ def gluon_moe_sorting(
         DETERMINISTIC=deterministic_order,
         SINGLE_CHUNK=single_chunk,
         WRITE_RANKS=route_rank is not None,
+        WRITE_LOCAL_MAP=local_route_map is not None,
         num_warps=_SCAN_NUM_WARPS,
     )
 

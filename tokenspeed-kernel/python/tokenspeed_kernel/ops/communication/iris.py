@@ -38,7 +38,9 @@ if TYPE_CHECKING:
     from tokenspeed_kernel.ops.communication._iris import IrisGroup
     from tokenspeed_kernel.ops.communication._iris.all_reduce import (
         ProducerLamportTwoShot,
+        StagedPullTwoShot,
     )
+    from tokenspeed_kernel.ops.communication._iris.broadcast import IrisBroadcast
     from tokenspeed_kernel.ops.communication._iris.quantized_residual_rmsnorm import (
         QuantizedResidualRMSNorm,
     )
@@ -440,7 +442,7 @@ class IrisAllReduce:
         elif self.staged_two_shot is not None and self.staged_two_shot.can_run(
             tensor.numel()
         ):
-            self.staged_two_shot.run(tensor, tensor)
+            self.staged_two_shot.run(tensor, tensor, rank_ordered=False)
         else:
             assert self.staged is not None
             self.staged.run(tensor, tensor)
@@ -875,6 +877,55 @@ def prepare_iris_lamport_word_max(
     return state
 
 
+# The largest call, in bytes, that the Lamport broadcast sends in one round:
+# every 64-word tile of the call has its own mailbox tile (IrisBroadcast takes
+# at most 128), so its programs publish in parallel, each after one peer
+# round trip. A larger call, or one past the mailboxes a group prepared,
+# streams through them in rounds and each round waits a peer round trip, so
+# on MI355X TP8 only one-round calls beat RCCL's broadcast.
+IRIS_BROADCAST_MAX_BYTES = 128 * 64 * 4
+
+
+def iris_broadcast_supported(world_size: int, nbytes: int) -> bool:
+    """Whether the Lamport broadcast from group rank zero serves calls of up
+    to ``nbytes`` on ``world_size`` ranks in one round
+    (``IRIS_BROADCAST_MAX_BYTES``); RCCL's broadcast serves the rest."""
+    return (
+        _platform.is_cdna4
+        and world_size in (4, 8)
+        and 0 < nbytes <= IRIS_BROADCAST_MAX_BYTES
+    )
+
+
+def iris_broadcast_capacity_bytes(state: "IrisBroadcast") -> int:
+    """Bytes a prepared broadcast sends in one round: one word tile a mailbox."""
+    return state.tiles * state.WORDS_PER_TILE * 4
+
+
+def prepare_iris_broadcast(
+    all_reduce: IrisAllReduce, max_words: int
+) -> "IrisBroadcast":
+    """Allocate a group-rank-zero broadcast's mailboxes on a prepared group's heap.
+
+    Collective: every rank of the group calls it in the same order, before
+    graph capture. The mailboxes come from the shared heap that the group's
+    first preparation sized; Iris's allocator enforces its capacity.
+
+    Args:
+        all_reduce: The group's prepared all-reduce, which supplies the peers.
+        max_words: Most int32 words one call is expected to send; larger
+            calls stream through the same mailboxes.
+
+    Returns:
+        The prepared broadcast (``IrisBroadcast.run``).
+    """
+    from tokenspeed_kernel.ops.communication._iris.broadcast import IrisBroadcast
+
+    state = IrisBroadcast(all_reduce.peers, max_words)
+    all_reduce.peers.finish_prepare()
+    return state
+
+
 def iris_lamport_word_max(
     state: "LamportWordMax", words: torch.Tensor, out: torch.Tensor | None = None
 ) -> torch.Tensor:
@@ -893,9 +944,11 @@ def iris_lamport_word_max(
     return state.run(words, out)
 
 
-# Columns per FP8 scale group of the optional quantized norm output, and the
-# token-group quantizer's constants that the fused epilogue reproduces.
+# Columns per scale of the optional quantized norm output, by the scales'
+# type, and the constants of the token-group quantizer's 128-column form that
+# the fused epilogue reproduces.
 FP8_GROUP_SIZE = 128
+FP8_UE8M0_GROUP_SIZE = 32
 FP8_E4M3_MAX = 448.0
 FP8_SCALE_EPS = 1e-10
 
@@ -910,12 +963,14 @@ def check_fp8_group_outputs(
 
     Args:
         rows: Rows of the norm output.
-        width: Columns of the norm output, a multiple of ``FP8_GROUP_SIZE``
-            when the outputs are requested.
+        width: Columns of the norm output, a multiple of the scales' group
+            size when the outputs are requested.
         fp8_out: Contiguous ``torch.float8_e4m3fn [rows, width]`` codes, or
             None.
-        fp8_scales_out: Contiguous FP32 ``[rows, width // FP8_GROUP_SIZE]``
-            scales, or None; given exactly when ``fp8_out`` is.
+        fp8_scales_out: Contiguous scales, FP32 ``[rows, width //
+            FP8_GROUP_SIZE]`` or UE8M0 uint8 ``[rows, width //
+            FP8_UE8M0_GROUP_SIZE]``, or None; given exactly when ``fp8_out``
+            is.
 
     Returns:
         Whether the FP8 outputs are requested.
@@ -927,15 +982,17 @@ def check_fp8_group_outputs(
         return False
     if fp8_out is None or fp8_scales_out is None:
         raise ValueError("fp8_out and fp8_scales_out must be given together")
-    if width % FP8_GROUP_SIZE:
+    ue8m0 = fp8_scales_out.dtype == torch.uint8
+    group_size = FP8_UE8M0_GROUP_SIZE if ue8m0 else FP8_GROUP_SIZE
+    if width % group_size:
         raise ValueError(
-            f"FP8 group outputs need a width divisible by {FP8_GROUP_SIZE}, "
-            f"got {width}"
+            f"FP8 group outputs need a width divisible by {group_size}, " f"got {width}"
         )
-    groups = width // FP8_GROUP_SIZE
+    groups = width // group_size
+    scales_dtype = torch.uint8 if ue8m0 else torch.float32
     for name, tensor, shape, dtype in (
         ("fp8_out", fp8_out, (rows, width), torch.float8_e4m3fn),
-        ("fp8_scales_out", fp8_scales_out, (rows, groups), torch.float32),
+        ("fp8_scales_out", fp8_scales_out, (rows, groups), scales_dtype),
     ):
         if (
             tuple(tensor.shape) != shape
@@ -953,11 +1010,12 @@ def check_fp8_group_outputs(
 def fp8_group_quantize_into(
     values: torch.Tensor, fp8_out: torch.Tensor, fp8_scales_out: torch.Tensor
 ) -> None:
-    """Quantize BF16 rows per 128-column group into the given FP8 outputs.
+    """Quantize BF16 rows per column group into the given FP8 outputs.
 
-    The standalone token-group quantizer in its reciprocal form: per group,
-    ``scale = max(amax, 1e-10) / 448`` and ``code = e4m3(clamp(y * (1 /
-    scale), -448, 448))``, all in FP32. The row-owned kernel's epilogue
+    The standalone token-group quantizer. FP32 scales take its reciprocal
+    form: per 128 columns, ``scale = max(amax, 1e-10) / 448`` and ``code =
+    e4m3(clamp(y * (1 / scale), -448, 448))``, all in FP32. uint8 scales take
+    its UE8M0 form per 32 columns. The row-owned kernel's epilogue
     (``_iris_fp8_group_quantize``) reproduces it bit for bit; routes without
     that epilogue run this on their norm output.
 
@@ -968,12 +1026,25 @@ def fp8_group_quantize_into(
             requires.
     """
     from tokenspeed_kernel.ops.quantization.triton import (
+        _fp8_group32_ue8m0_quantize,
         _fp8_token_group_quantize_kernel,
     )
 
     rows, width = values.shape
     assert values.dtype == torch.bfloat16 and values.is_contiguous()
     check_fp8_group_outputs(rows, width, fp8_out, fp8_scales_out)
+    if fp8_scales_out.dtype == torch.uint8:
+        if values.numel():
+            _fp8_group32_ue8m0_quantize[(values.numel() // FP8_UE8M0_GROUP_SIZE,)](
+                values,
+                fp8_out,
+                fp8_scales_out,
+                K=width,
+                X0=width,
+                num_warps=1,
+                num_stages=1,
+            )
+        return
     groups = rows * (width // FP8_GROUP_SIZE)
     if groups == 0:
         return
@@ -1046,6 +1117,7 @@ class IrisAllReduceResidualRMSNorm(object):
 
         self._ctx = get_or_create_context(heap_size=heap_size)
         self._row_owned: "LamportResidualRMSNorm | None" = self._prepare_row_owned()
+        self._prefill_all_reduce: "StagedPullTwoShot | None" = None
         self._input_buf: torch.Tensor | None = None
         self._lamport = None
         if self._row_owned is None:
@@ -1154,6 +1226,23 @@ class IrisAllReduceResidualRMSNorm(object):
         """Whether ``fused_moe_combine`` serves this group and width."""
         return self._row_owned is not None
 
+    def prepare_prefill_all_reduce(self, max_rows: int) -> "StagedPullTwoShot":
+        """Carve staging and scratch from this group's existing Iris heap."""
+        from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+            StagedPullTwoShot,
+        )
+
+        if self._row_owned is None or max_rows <= 0:
+            raise ValueError("Prefill two-shot requires a prepared row-owned group")
+        peers = self._row_owned.peers
+        numel = max_rows * self.hidden_dim
+        if self._prefill_all_reduce is None:
+            self._prefill_all_reduce = StagedPullTwoShot(peers, numel, self.dtype)
+            peers.finish_prepare()
+        elif not self._prefill_all_reduce.can_run(numel):
+            raise ValueError("The prepared prefill two-shot capacity is too small")
+        return self._prefill_all_reduce
+
     def fused_moe_combine(
         self,
         route_outputs: torch.Tensor,
@@ -1217,10 +1306,10 @@ class IrisAllReduceResidualRMSNorm(object):
         """Return ``(rmsnorm(all_reduce(input) + residual), the new residual)``.
 
         ``fp8_out`` (FP8 E4M3 ``[tokens, hidden]``) and ``fp8_scales_out``
-        (FP32 ``[tokens, hidden // 128]``), both contiguous and given
-        together, also receive the BF16 norm output quantized per 128-column
-        group, bitwise as the reciprocal-form token-group quantizer
-        (``fp8_group_quantize_into``) would write it. The row-owned kernel
+        (FP32 ``[tokens, hidden // 128]`` or UE8M0 uint8 ``[tokens, hidden //
+        32]``), both contiguous and given together, also receive the BF16 norm
+        output quantized per column group, bitwise as the token-group
+        quantizer (``fp8_group_quantize_into``) would write it. The row-owned kernel
         writes them in its own launches; the sentinel-mailbox and staged-pull
         routes have no such epilogue and run that quantizer after their
         launches. None means no FP8 output.

@@ -30,6 +30,7 @@ from tokenspeed_kernel.ops.embedding.triton import (
     MLARopeSetKVBufferLaunch,
     launch_mla_rope_set_kv_buffer,
 )
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -47,6 +48,9 @@ from tokenspeed_kernel.workspace import zeroed_state
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from tokenspeed_kernel_amd.ops.gfx950.attention.mla.dcp_merge import (
+        GluonDcpPartialsMerge,
+    )
     from tokenspeed_kernel_amd.ops.gfx950.attention.mla.dcp_value import (
         GluonDcpValueTail,
     )
@@ -101,6 +105,9 @@ if current_platform().is_amd:
         launch_gluon_bmm_a16w16_heads_gfx950 as _heads_bmm_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
+        compile_gluon_grouped_mm_a16w16_decode_gfx950 as _grouped_decode_compile,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
         gluon_grouped_mm_a16w16_decode_num_counters_gfx950 as _grouped_decode_counters,
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
@@ -108,6 +115,9 @@ if current_platform().is_amd:
     )
     from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
         supports_gluon_grouped_mm_a16w16_decode_gfx950 as _supports_grouped_decode,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (
+        supports_gluon_grouped_mm_a16w16_decode_weight_gfx950 as _supports_grouped_decode_weight,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.attention.mla.decode import (
         launch_gluon_mla_decode_gfx1250 as _mla_decode_gfx1250_impl,
@@ -607,13 +617,30 @@ if current_platform().is_amd:
         batch, heads, latent = attention.shape
         value = weight.shape[2]
         out_view = out.view(batch, heads, value)
-        if (
-            _supports_grouped_decode(batch, heads, value, latent)
-            and attention.stride(2) == 1
+        gate_view = None if gate is None else gate.view(batch, heads, value)
+        aligned = (
+            attention.stride(2) == 1
             and attention.stride(0) % 8 == 0
             and attention.stride(1) % 8 == 0
             and attention.data_ptr() % 16 == 0
+        )
+        if (
+            is_warming_up()
+            and not torch.cuda.is_current_stream_capturing()
+            and aligned
+            and _supports_grouped_decode_weight(heads, value, latent)
         ):
+            # Every row bucket's binary, whatever rows the startup forward
+            # has: a prefill's value projection may take any row count while
+            # serving (a short chunk, a mixed batch's extend rows).
+            _grouped_decode_compile(
+                attention,
+                weight.transpose(1, 2),
+                False,
+                out=out_view,
+                gate=gate_view,
+            )
+        if _supports_grouped_decode(batch, heads, value, latent) and aligned:
             counters = zeroed_state(
                 _grouped_decode_counters(batch, heads, value, latent),
                 dtype=torch.int32,
@@ -625,7 +652,7 @@ if current_platform().is_amd:
                 counters,
                 False,
                 out=out_view,
-                gate=None if gate is None else gate.view(batch, heads, value),
+                gate=gate_view,
             )
             return out
         torch.bmm(attention.transpose(0, 1), weight, out=out_view.transpose(0, 1))
@@ -1156,6 +1183,24 @@ if current_platform().is_amd:
         return _mla_prefill_gfx1250_impl(*args, **kwargs)
 
 
+def _agree_on_shape(
+    name: str, group: torch.distributed.ProcessGroup, ok: bool, heads: int, rows: int
+) -> bool:
+    """Whether every rank of ``group`` votes ``ok``, once they agree on
+    ``heads`` and ``rows``; collective."""
+    import torch.distributed as dist
+
+    votes = torch.tensor([int(ok), heads, -heads, rows, -rows], dtype=torch.int64)
+    dist.all_reduce(votes, op=dist.ReduceOp.MIN, group=group)
+    all_ok, low_heads, high_heads, low_rows, high_rows = votes.tolist()
+    if all_ok and (low_heads != -high_heads or low_rows != -high_rows):
+        raise ValueError(
+            f"{name}: heads or rows differ across ranks "
+            f"{dist.get_process_group_ranks(group)}"
+        )
+    return bool(all_ok)
+
+
 def create_gluon_dcp_value_tail(
     group: torch.distributed.ProcessGroup,
     device: torch.device,
@@ -1207,15 +1252,7 @@ def create_gluon_dcp_value_tail(
             local_ok = False
         else:
             local_ok = dcp_value_tail_supported(heads, rows)
-    votes = torch.tensor([int(local_ok), heads, -heads, rows, -rows], dtype=torch.int64)
-    dist.all_reduce(votes, op=dist.ReduceOp.MIN, group=group)
-    ok, low_heads, high_heads, low_rows, high_rows = votes.tolist()
-    if ok and (low_heads != -high_heads or low_rows != -high_rows):
-        raise ValueError(
-            "gluon dcp value tail: heads or rows differ across ranks "
-            f"{dist.get_process_group_ranks(group)}"
-        )
-    if not ok:
+    if not _agree_on_shape("gluon dcp value tail", group, local_ok, heads, rows):
         return None
     return GluonDcpValueTail(
         group,
@@ -1223,4 +1260,60 @@ def create_gluon_dcp_value_tail(
         device,
         heads=heads,
         max_rows=rows,
+    )
+
+
+def create_dcp_partials_merge(
+    group: torch.distributed.ProcessGroup,
+    device: torch.device,
+    *,
+    heads: int,
+    latent: int,
+    rows: int,
+    timeout_ns: int,
+) -> GluonDcpPartialsMerge | None:
+    """Collectively build a KVP group's one-launch partials merge, or None.
+
+    The merge (``GluonDcpPartialsMerge``) exchanges the eight ranks' BF16
+    partials and merges those of this rank's ``heads`` heads, with the bits of
+    ``dispatch_dcp_attention_partials``, an all-to-all and
+    ``combine_dcp_attention_partials``. Every rank of the group calls this at
+    the same program point, before graph capture and before the KV cache is
+    sized; all ranks get a merge or None.
+
+    Args:
+        group: CPU (gloo) process group of the KVP ranks.
+        device: This rank's device, with its index.
+        heads: Local query heads per rank, equal on every rank.
+        latent: Width of a head's partial, equal on every rank.
+        rows: Most rows of one call, equal on every rank.
+        timeout_ns: Bound of a call's wait for its peers, in nanoseconds.
+
+    Returns:
+        The merge, or None on every rank where the platform, the group's size,
+        the width or the peer buffer's size has none.
+    """
+    if not current_platform().is_cdna4 or group.size() != 8:
+        return None
+    local_ok = device.type == "cuda"
+    # Imported before the vote: a rank failing after it would strand its peers.
+    try:
+        from tokenspeed_kernel_amd.ops.gfx950.attention.mla.dcp_merge import (
+            GluonDcpPartialsMerge,
+            dcp_partials_merge_supported,
+        )
+    except Exception as exc:  # noqa: BLE001 - local failure is voted on
+        logger.warning(f"dcp partials merge: kernel module import failed: {exc!r}")
+        local_ok = False
+    else:
+        local_ok = local_ok and dcp_partials_merge_supported(heads, latent, rows)
+    if not _agree_on_shape("dcp partials merge", group, local_ok, heads, rows):
+        return None
+    return GluonDcpPartialsMerge(
+        group,
+        torch.distributed.get_group_rank(group, torch.distributed.get_rank()),
+        device,
+        heads=heads,
+        max_rows=rows,
+        timeout_ns=timeout_ns,
     )

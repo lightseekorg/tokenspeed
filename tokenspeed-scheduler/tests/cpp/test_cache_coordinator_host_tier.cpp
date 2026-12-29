@@ -250,10 +250,11 @@ TEST(CacheCoordinatorHostReplacement, DeviceUseMergesSessionOwnershipOfExistingH
                 const std::array demands{GroupDemand{
                     .table = &tables[0],
                     .extent = state ? GroupExtent{StateStep{StateStep::Kind::kRotate}} : GroupExtent{DenseGrowth{4}}}};
-                auto first = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
-                                               /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                                               "first", /*cache_group_id=*/{});
-                ASSERT_TRUE(first);
+                auto first_outcome = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{},
+                                                       /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt,
+                                                       std::nullopt, "first", /*cache_group_id=*/{});
+                auto* first = std::get_if<AdmissionResult>(&first_outcome);
+                ASSERT_NE(first, nullptr);
                 coordinator.CacheCompletedBlocks(tables, completed, first->access_epoch);
                 const auto published = coordinator.GroupPrefixIndex(0).Inspect(device, key);
                 ASSERT_TRUE(published);
@@ -278,10 +279,11 @@ TEST(CacheCoordinatorHostReplacement, DeviceUseMergesSessionOwnershipOfExistingH
                 if (use == Use::kDecodeStateHit) {
                     ASSERT_TRUE(probe.state_at_prompt_end);
                 }
-                auto reused = coordinator.Admit(std::move(probe), demands, RequestProgress{},
-                                                /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                                                visitor, /*cache_group_id=*/{});
-                ASSERT_TRUE(reused);
+                auto reused_outcome = coordinator.Admit(std::move(probe), demands, RequestProgress{},
+                                                        /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt,
+                                                        std::nullopt, visitor, /*cache_group_id=*/{});
+                auto* reused = std::get_if<AdmissionResult>(&reused_outcome);
+                ASSERT_NE(reused, nullptr);
                 if (use == Use::kPublication) {
                     coordinator.CacheCompletedBlocks(tables, completed, reused->access_epoch);
                 } else if (use != Use::kDecodeStateHit) {
@@ -1475,12 +1477,12 @@ TEST(CacheCoordinatorHostExtension, PreservesAllNullWindowExtensionSlots) {
     std::vector<BlockTable> tables(coordinator.NumGroups());
     const std::array<std::int32_t, 2> tokens{0, 0};
     std::vector<GroupDemand> demands = FreshDemands(tables, tokens);
-    const std::optional<AdmissionResult> result =
+    const AdmissionOutcome outcome =
         coordinator.Admit(coordinator.Prober().ProbePrefix(hashes), demands, RequestProgress{}, /*copy_in_blocks=*/{},
                           /*copy_in_point=*/std::nullopt, std::nullopt,
                           /*session_id=*/{}, /*cache_group_id=*/{});
-
-    ASSERT_TRUE(result);
+    const auto* result = std::get_if<AdmissionResult>(&outcome);
+    ASSERT_NE(result, nullptr);
     EXPECT_EQ(result->host_prefix_tokens, 6);
     EXPECT_EQ(result->load_pairs.size(), 3u);
     ASSERT_EQ(tables[0].NumBlocks(), 3);
@@ -2637,10 +2639,10 @@ TEST(CompletedBoundaryTest, HistoricalHashesWithoutBoundaryAreNotPublished) {
 
     // Retention progress alone names no completed page: nothing is published,
     // however many pages the table has filled.
-    ASSERT_TRUE(coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands,
-                                  RequestProgress{.num_computed_tokens = 4},
-                                  /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                                  /*session_id=*/{}, /*cache_group_id=*/{}));
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(
+        coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, RequestProgress{.num_computed_tokens = 4},
+                          /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
+                          /*session_id=*/{}, /*cache_group_id=*/{})));
     EXPECT_EQ(coordinator.GroupPrefixIndex(0).NumEntries(pool), 0);
     coordinator.Free(tables);
 }
@@ -2748,9 +2750,10 @@ TEST(SwaRegistrationTest, SwaBoundaryRequiresTrailingWindow) {
             },
         .num_computed_tokens = 16,
     };
-    ASSERT_TRUE(coord.Admit(coord.Prober().ProbePrefix({}), demands, progress, /*copy_in_blocks=*/{},
-                            /*copy_in_point=*/std::nullopt, std::nullopt,
-                            /*session_id=*/{}, /*cache_group_id=*/{}));
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(coord.Admit(coord.Prober().ProbePrefix({}), demands, progress,
+                                                                    /*copy_in_blocks=*/{},
+                                                                    /*copy_in_point=*/std::nullopt, std::nullopt,
+                                                                    /*session_id=*/{}, /*cache_group_id=*/{})));
     EXPECT_FALSE(coord.GroupPrefixIndex(0).Contains(pool, Key(ch[0], 0)));
     EXPECT_FALSE(coord.GroupPrefixIndex(0).Contains(pool, Key(ch[1], 0)));
     EXPECT_TRUE(coord.GroupPrefixIndex(0).Contains(pool, Key(ch[2], 0)));
@@ -2783,9 +2786,10 @@ TEST(SwaRegistrationTest, UnalignedEndpointPublishesTrailingFullPages) {
         .num_computed_tokens = 14,
     };
 
-    ASSERT_TRUE(coord.Admit(coord.Prober().ProbePrefix({}), demands, progress, /*copy_in_blocks=*/{},
-                            /*copy_in_point=*/std::nullopt, std::nullopt,
-                            /*session_id=*/{}, /*cache_group_id=*/{}));
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(coord.Admit(coord.Prober().ProbePrefix({}), demands, progress,
+                                                                    /*copy_in_blocks=*/{},
+                                                                    /*copy_in_point=*/std::nullopt, std::nullopt,
+                                                                    /*session_id=*/{}, /*cache_group_id=*/{})));
     EXPECT_FALSE(coord.GroupPrefixIndex(0).Contains(pool, Key(hashes[0], 0)));
     EXPECT_TRUE(coord.GroupPrefixIndex(0).Contains(pool, Key(hashes[1], 0)));
     EXPECT_TRUE(coord.GroupPrefixIndex(0).Contains(pool, Key(hashes[2], 0)));
@@ -2819,11 +2823,12 @@ TEST(SwaRegistrationTest, TheWindowBehindAnInForwardStateCheckpointIsPublishedAs
             {.table = &tables[0], .extent = DenseGrowth{10}},
             {.table = &tables[1], .extent = StateStep{.kind = StateStep::Kind::kRotate, .checkpoint = checkpoint}},
         };
-        std::optional<AdmissionResult> admission =
+        AdmissionOutcome outcome =
             coord.Admit(coord.Prober().ProbePrefix({}), demands, RequestProgress{}, /*copy_in_blocks=*/{},
                         /*copy_in_point=*/std::nullopt, std::nullopt,
                         /*session_id=*/{}, /*cache_group_id=*/{});
-        ASSERT_TRUE(admission);
+        auto* admission = std::get_if<AdmissionResult>(&outcome);
+        ASSERT_NE(admission, nullptr);
         const RequestProgress chunk_end{
             .completed_pages =
                 CompletedPages{
@@ -2991,11 +2996,12 @@ TEST(BoundedReplayCoordinator, AdmitMaterializesReplayableSuffixFromWindowBegin)
         GroupDemand{.table = &tables[0], .extent = DenseGrowth{6}},
         GroupDemand{.table = &tables[1], .extent = DenseGrowth{6}},
     };
-    const std::optional<AdmissionResult> admitted =
+    const AdmissionOutcome outcome =
         coord.Admit(coord.Prober().ProbePrefix(hashes), demands, RequestProgress{}, /*copy_in_blocks=*/{},
                     /*copy_in_point=*/std::nullopt, std::nullopt,
                     /*session_id=*/{}, /*cache_group_id=*/{});
-    ASSERT_TRUE(admitted.has_value());
+    const auto* admitted = std::get_if<AdmissionResult>(&outcome);
+    ASSERT_NE(admitted, nullptr);
     EXPECT_EQ(admitted->device_prefix_tokens, 16);
     EXPECT_EQ(admitted->junction_tokens, 0);
 

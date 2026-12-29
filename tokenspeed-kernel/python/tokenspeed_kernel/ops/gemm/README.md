@@ -64,9 +64,9 @@ measured faster. For more information, see the
 [AMD operations documentation](../../../../../tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/README.md).
 
 Output and scale constraints differ by backend. CuTe DSL and DeepGEMM require
-a contiguous output; CuTe DSL also requires 16-byte alignment. Triton writes
-using output strides; FlashInfer can copy a temporary result into a strided or
-unaligned output. The common `mm` API still requires
+a contiguous output. CuTe DSL also requires 16-byte alignment. Triton writes
+with 64-bit output row offsets. FlashInfer can copy a temporary result into a
+strided or unaligned output. The common `mm` API still requires
 the output's innermost stride to be one. DeepGEMM also requires contiguous
 weight scales; FlashInfer normalizes its scale layouts internally.
 For 128x128 block FP8, both CuTe DSL and FlashInfer require 16-byte-aligned A/B
@@ -75,6 +75,9 @@ Triton. CuTe DSL selection also requires aligned scale pointers; an unaligned
 scale view falls back to FlashInfer where its M range permits, or Triton.
 This scale check is conservative even when a layout copy would align the view.
 Online quantization supplies freshly allocated, aligned activations and scales.
+
+The portable Triton block-scale GEMM and the gfx950 skinny MXFP8 GEMM require
+`alpha` to be absent. The Torch block-scale reference supports `alpha`.
 
 Activation-scale storage is part of selection. CuTe DSL reads MN-major scales
 (`stride(0) == 1`) in place and FlashInfer reads K-major ones; each registration
@@ -143,6 +146,13 @@ unless it runs a row count that selects them. For the kernel's contract, see the
 Callers that publish directly into a collective buffer pass that buffer as
 `out` to the same `mv` operation.
 
+After weight loading, the runtime warms the gfx950 MXFP8 decode GEMM for
+each canonical dense linear layout. It runs the linear's normal dispatch at
+one row count per configuration in each decode bucket, including split-K
+changes within a bucket. BF16 and FP16 calls also warm activation quantization.
+The warmup also covers prequantized row slices when they can change scale
+alignment. It uses temporary split-K scratch outside the weights region.
+
 `mv_fp8_weight` projects 16-bit rows through a weight-only FP8 weight: E4M3
 with one FP32 scale per output channel, as a 16-bit checkpoint quantizes at
 load. Activations stay 16-bit, so the only roundings past the weight's are
@@ -161,6 +171,16 @@ per-head `rmsnorm_gated_sigmoid` on 2 to 8 rows, each wave's K step one whole
 head. It stands in only where `mm` selects the GEMV it reproduces bit for bit
 on the normed rows; `mv_rmsnorm_gated_sigmoid_supported` tells callers when to
 keep the gated norm and `mm` as two calls.
+
+`mv_gate_rmsnorm_gated_sigmoid` is the other way round: the gate of
+`rmsnorm_gated_sigmoid` is itself a projection (a KDA output gate's
+up-projection), and the `("gemm", "mv_gate_rmsnorm_gated_sigmoid")` operation
+projects it and normalizes and gates the rows in one launch. Each program takes
+the decode GEMV's own MFMA tile of 2 to 16 rows for its gate columns, inside
+one 128-wide head, and the head's inverse RMS in the Triton gated norm's order,
+so it stands in bit for bit only where `mm` selects that GEMV for the gate
+input; `mv_gate_rmsnorm_gated_sigmoid_supported` tells callers when to keep
+`mm` and the gated norm as two calls.
 
 On SM107, BF16 projections run FlashInfer's CuTe DSL low-latency GEMM at
 M <= 32, as on SM100 and SM103, when `_sm107_cute_dsl_bf16_admits` admits the
@@ -570,9 +590,47 @@ compiles on the forward thread.
 Each output is the FP32 sum of the same products in another order, rounded once
 to BF16.
 
-The router keeps cuBLASLt: its FP32 logits choose the top-16 experts, and
-another summation order changes the choice on near-ties (7 of 268,800 tokens
-with real router weights).
+Outside the row range of the router logit partials below, the router keeps
+cuBLASLt for its whole projection: its FP32 logits choose the top-16 experts,
+and another summation order changes the choice on near-ties (7 of 268,800
+tokens with real router weights). Within that range the partials deliberately
+take another summation order, for the speed measured there.
+
+## Router logit partials
+
+`router_logit_partials(hidden_states, weight)` (operation
+`gemm/router_logit_partials`) projects BF16 router logits as
+`RouterLogitPartials`: contiguous FP32 `[slices, M, N]` sums over consecutive
+K slices, from one cuBLAS batched GEMM over strided views of the operands. A
+sigmoid-bias top-k kernel declaring the `logit_partials` feature adds a row's
+partials in slice order as it loads it (see the MoE README), so the router GEMM
+needs no split-K reduce kernel ahead of the top-k.
+
+`router_logit_slices` picks the most slices whose `ceil(M / 128) * ceil(N /
+128) * slices` output tiles fit the device's SMs, among splits into whole
+128-wide K tiles at least 1536 wide. Where none fits it returns 1 and the
+caller projects the logits whole. `kimi3_router_logit_partials` applies this
+where `kimi3_router_projection` would take cuBLAS (the two share that
+decision); the rows its `ll_bf16` and `cuda` kernels serve keep them. For K3's
+router (7168 to 896) on a 212-SM GPU that is four slices from 33 to 896 rows
+and two from 897 to 1920.
+
+Router GEMM plus top-k, us, CUDA-graph replay with L2 flushed between
+iterations, random weights:
+
+| Rows | 48 | 64 | 128 | 256 | 384 | 512 | 768 | 1024 | 1536 | 1920 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Whole projection | 10.8 | 10.3 | 10.5 | 14.0 | 19.9 | 21.4 | 20.8 | 22.8 | 26.6 | 27.8 |
+| Partials | 9.3 | 9.3 | 10.7 | 13.0 | 17.5 | 18.5 | 19.0 | 21.4 | 21.9 | 25.5 |
+
+The GEMM alone drops from 10.3 to 6.0 us at 256 rows and from 11.4 to 7.8 us at
+512; the partials add 0.5 to 1.6 us to the top-k, which K3 runs beside the
+next GEMM on another stream. From 256 to 1024 rows, 1024- and 896-wide slices
+of the 7168 reduction ran no faster than 1792-wide ones, which sets the 1536
+floor. The slice-order sum is another summation order than the whole
+projection's, so near-tie expert choices can differ from it; against an FP64
+reference the logits' relative error at 512 rows is 1.8e-6 with four slices
+and 3.8e-6 whole.
 
 ## Weight-only block FP8 with BF16 activations
 
@@ -631,3 +689,32 @@ of partials rounded to BF16. The FP8 epilogue quantizes that BF16 result
 and packs its UE8M0 scales. The per-call temporary
 has one FP32 entry per split and output in the rounded row bucket.
 The different FP32 addition order can change rounding near an FP8 boundary.
+
+### Fused Blackwell MXFP8 grouped output projection
+
+On SM100/SM103 GPUs with an even SM count and sufficient opt-in shared memory,
+`deepgemm_grouped_fp8_output_projection` registers DeepGEMM's experimental
+`v41f_wv_o_proj` kernel under `("gemm", "grouped_fp8_output_projection")` for
+the DeepSeek V4.1 output geometry (`groups=8`, `rank=1024`, `width=4096`,
+`hidden=5120`). The kernel fuses `wo_a`, the per-32 UE8M0 FP8 cast, and `wo_b`
+into a single launch, avoiding the intermediate FP8 global-memory round-trip.
+
+`grouped_fp8_output_projection_eligible_rows` and
+`grouped_fp8_output_projection_eligible` gate dispatch to contiguous E4M3
+activations and MN-major int32 scales for row counts in `1..2048`
+(`0 < num_tokens <= GROUPED_FP8_OUTPUT_PROJECTION_MAX_TOKENS`), and the
+registered wrapper validates the same contract. On GB300 across 40 DeepSeek
+V4.1 layers, measured latencies beat separate `wo_a + wo_b` across 1,024 to
+2,048 rows (56.8&nbsp;microseconds vs. 137.4&nbsp;microseconds per layer at
+1,024 rows; 70.3&nbsp;microseconds vs. 119.6&nbsp;microseconds at 1,152 rows;
+71.0&nbsp;microseconds vs. 113.4&nbsp;microseconds at 1,280 rows). Above
+2,048 rows, callers fall back to the separate two-kernel sequence.
+
+`v41f_wv_o_proj` compiles per 256-token `num_m_blocks` bucket and allocates a
+per-`(device, stream, num_m_blocks)` ready buffer on its first launch.
+`warmup_grouped_fp8_output_projection` runs every reachable 256-token bucket
+up to `GROUPED_FP8_OUTPUT_PROJECTION_MAX_TOKENS` at startup so serving never
+JIT-compiles, and the wrapper allocates the ready buffer under
+`persistent_workspace_region()` so memory release leaves zero bytes in
+ordinary CUDA allocator segments. Exact-numerics (bitwise) envelopes retain
+the separate path.

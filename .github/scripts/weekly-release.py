@@ -49,6 +49,8 @@ IDENTITY = "243258330+lightseek-bot@users.noreply.github.com"
 STAGES = ("plan", "amd", "kernel", "engine", "tokenspeed", "index", "docker", "release")
 SCHEDULER_STAGES = ("scheduler-version", "scheduler-publish")
 MLA_STAGES = ("mla-version", "mla-publish", "mla-dependency")
+FUTURETENSOR_STAGES = ("futuretensor-version", "futuretensor-publish")
+FUTURETENSOR_DISTRIBUTIONS = ("futuretensor", "tokenspeed-futuretensor")
 PACKAGES = {
     "amd": "tokenspeed-kernel-amd",
     "kernel": "tokenspeed-kernel",
@@ -60,6 +62,8 @@ PROJECTS = {
     "tokenspeed-mla": "tokenspeed-mla/pyproject.toml",
     "tokenspeed-scheduler": "tokenspeed-scheduler/pyproject.toml",
     "tokenspeed-kernel-amd": "tokenspeed-kernel-amd/pyproject.toml",
+    "tokenspeed-futuretensor": "tokenspeed-futuretensor/pyproject.toml",
+    "futuretensor": "tokenspeed-futuretensor/pyproject.toml",
     "tokenspeed": "python/pyproject.toml",
 }
 PR_FILES = {
@@ -252,11 +256,14 @@ def source_sha(package, version, workflow):
 
 def read_version(package):
     if package == "tokenspeed-kernel":
-        return re.search(
+        match = re.search(
             r'^BASE_VERSION = "([^"]+)"$',
             Path("tokenspeed-kernel/python/setup.py").read_text(),
             re.M,
-        )[1]
+        )
+        if match is None:
+            raise RuntimeError("tokenspeed-kernel BASE_VERSION not found")
+        return match[1]
     return tomllib.loads(Path(PROJECTS[package]).read_text())["project"]["version"]
 
 
@@ -607,7 +614,7 @@ class Release:
                             REPO,
                             "--failed",
                         )
-                    except subprocess.CalledProcessError:
+                    except subprocess.CalledProcessError as error:
                         current = api(f"actions/runs/{record['id']}")
                         if (
                             current["run_attempt"] <= retry["attempt"]
@@ -615,7 +622,7 @@ class Release:
                         ):
                             raise RuntimeError(
                                 "CI retry outcome is unknown; inspect the recorded run"
-                            )
+                            ) from error
                     retry["requested"] = True
                     self.save()
                 elif not retry["requested"]:
@@ -790,6 +797,7 @@ class Release:
         package = self.packages_by_stage[stage]
         version = self.state["versions"][package]
         branch = self.pr_branch(stage, version)
+        # Ignore closed PRs from earlier attempts so this run can create a fresh one.
         prs = json.loads(
             command(
                 "gh",
@@ -800,7 +808,7 @@ class Release:
                 "--head",
                 branch,
                 "--state",
-                "all",
+                "open",
                 "--json",
                 "number",
             )
@@ -883,7 +891,7 @@ class Release:
                     "--head",
                     branch,
                     "--state",
-                    "all",
+                    "open",
                     "--json",
                     "number",
                 )
@@ -1631,8 +1639,17 @@ class ComponentRelease(Release):
     package: str
     stages: tuple[str, ...]
 
-    def branch(self, stage, version):
+    def branch(self, stage, version):  # type: ignore[override]
         return f"bot/{self.package.removeprefix('tokenspeed-')}-release-{version}"
+
+    def available(self, version):
+        raise NotImplementedError
+
+    def files(self):
+        raise NotImplementedError
+
+    def publish(self):
+        raise NotImplementedError
 
     def pr_branch(self, stage, version):
         return f"bot/{stage}-{version}"
@@ -1653,12 +1670,15 @@ class ComponentRelease(Release):
             f'version = "{version}"',
         )
 
+    def published_version(self):
+        return latest_version(self.package)
+
     def reserve(self, requested):
         if self.state["versions"]:
             return
         self.checkout_main()
         current = read_version(self.package)
-        version = next_version(current, latest_version(self.package), requested)
+        version = next_version(current, self.published_version(), requested)
         self.available(version)
         if command(
             "git",
@@ -1835,6 +1855,137 @@ class SchedulerRelease(ComponentRelease):
         self.save()
 
 
+class FutureTensorRelease(ComponentRelease):
+    package = "futuretensor"
+    distributions = FUTURETENSOR_DISTRIBUTIONS
+    stages = FUTURETENSOR_STAGES
+    packages_by_stage = {"futuretensor-version": "futuretensor"}
+    pr_files = {"futuretensor-version": [PROJECTS["futuretensor"]]}
+    pr_body = "Set the FutureTensor version to publish under both distribution names.\n"
+
+    def published_version(self):
+        return str(max(Version(latest_version(name)) for name in self.distributions))
+
+    def available(self, version):
+        tag = f"futuretensor-v{version}"
+        for name in self.distributions:
+            if pypi(name, version) is not None:
+                raise RuntimeError(
+                    f"Reserved FutureTensor version already published for {name}; inspect manually"
+                )
+        if self.release_exists(WHL, tag):
+            raise RuntimeError(
+                "Reserved FutureTensor wheelhouse release already exists; inspect manually"
+            )
+        try:
+            request(
+                f"https://api.github.com/repos/{WHL}/git/ref/tags/{tag}", github=True
+            )
+        except urllib.error.HTTPError as error:
+            if error.code != 404:
+                raise
+        else:
+            raise RuntimeError(
+                "Reserved FutureTensor tag already exists; inspect manually"
+            )
+
+    def _distribution_files(self, name, version):
+        release = pypi(name, version)
+        if (
+            not release
+            or not release["urls"]
+            or any(f["yanked"] for f in release["urls"])
+        ):
+            raise RuntimeError(f"{name} publication is missing or yanked")
+        files = {f["filename"]: f["digests"]["sha256"] for f in release["urls"]}
+        if (
+            len(files) != 5
+            or sum(filename.endswith(".whl") for filename in files) != 4
+            or sum(filename.endswith(".tar.gz") for filename in files) != 1
+        ):
+            raise RuntimeError(
+                f"{name} publication requires four wheels and one source distribution"
+            )
+        return files
+
+    def files(self):
+        version = self.state["versions"][self.package]
+        files: dict[str, str] = {}
+        for name in self.distributions:
+            distribution_files = self._distribution_files(name, version)
+            if files.keys() & distribution_files.keys():
+                raise RuntimeError(
+                    "FutureTensor distributions contain colliding file names"
+                )
+            files.update(distribution_files)
+        return files
+
+    def wait_index(self, files):
+        for name in self.distributions:
+            prefix = f"{name.replace('-', '_')}-"
+            package_files = {
+                filename: digest
+                for filename, digest in files.items()
+                if filename.startswith(prefix)
+            }
+            if not package_files:
+                raise RuntimeError(
+                    f"FutureTensor publication for {name} has no artifacts"
+                )
+            while True:
+                index = request(
+                    f"https://pypi.org/simple/{name}/",
+                    github=False,
+                    accept="application/vnd.pypi.simple.v1+json",
+                )
+                indexed = {f["filename"]: f for f in index["files"]}
+                for filename, digest in package_files.items():
+                    if filename in indexed and (
+                        indexed[filename]["yanked"]
+                        or indexed[filename]["hashes"].get("sha256") != digest
+                    ):
+                        raise RuntimeError(
+                            f"{name} index files differ from the verified publication"
+                        )
+                if package_files.keys() <= indexed.keys():
+                    break
+                self.pause()
+
+    def publish(self):
+        workflow = "release-tokenspeed-futuretensor.yml"
+        version = self.state["versions"][self.package]
+        sha = self.state["stages"]["futuretensor-version"]["sha"]
+        ref = self.immutable_ref("futuretensor-version", sha)
+        if not self.state["runs"].get(workflow, {}).get("dispatch_started"):
+            self.available(version)
+        self.child(
+            workflow,
+            sha,
+            ref,
+            {"tag_name": f"futuretensor-v{version}", "prerelease": False},
+            event="workflow_dispatch",
+        )
+        for name in self.distributions:
+            self.published(name, workflow, sha)
+        files = self.files()
+        release = request(
+            f"https://api.github.com/repos/{WHL}/releases/tags/futuretensor-v{version}",
+            github=True,
+        )
+        if (
+            release["draft"]
+            or release["prerelease"]
+            or {a["name"]: a["digest"] for a in release["assets"]}
+            != {name: f"sha256:{digest}" for name, digest in files.items()}
+        ):
+            raise RuntimeError(
+                "FutureTensor wheelhouse files differ from the verified PyPI publication"
+            )
+        self.wait_index(files)
+        self.state["publication_files"] = files
+        self.save()
+
+
 class MLARelease(ComponentRelease):
     package = "tokenspeed-mla"
     stages = MLA_STAGES
@@ -1918,7 +2069,9 @@ class MLARelease(ComponentRelease):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--stage", choices=(*STAGES, *SCHEDULER_STAGES, *MLA_STAGES), required=True
+        "--stage",
+        choices=(*STAGES, *SCHEDULER_STAGES, *MLA_STAGES, *FUTURETENSOR_STAGES),
+        required=True,
     )
     parser.add_argument("--state", type=Path, required=True)
     parser.add_argument("--version", default="")
@@ -1928,10 +2081,13 @@ def main():
     if args.check_only:
         print(json.dumps(preflight(), indent=2))
         return
+    controller: type[Release]
     if args.stage in SCHEDULER_STAGES:
         controller = SchedulerRelease
     elif args.stage in MLA_STAGES:
         controller = MLARelease
+    elif args.stage in FUTURETENSOR_STAGES:
+        controller = FutureTensorRelease
     else:
         controller = Release
     release = controller(args.state, args.stage, resume_run_id=args.resume_run_id)

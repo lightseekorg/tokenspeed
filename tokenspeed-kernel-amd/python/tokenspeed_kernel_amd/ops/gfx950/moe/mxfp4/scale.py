@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import tl, triton
+from tokenspeed_kernel_amd.launch_cache import cached_launch
 
 # MXFP4 microblock size and the CDNA4 scale-swizzle alignment are defined once in
 # mxfp4_cdna4_scale_layout, shared with the weight-scale (B) preshuffle in the
@@ -53,6 +54,7 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.scale_layout import (
 # The source row count follows the batch and only bounds the validity mask;
 # without do_not_specialize, Triton compiles separate binaries for counts that
 # are and are not multiples of 16.
+@cached_launch
 @triton.jit(do_not_specialize=["source_rows"])
 def _gather_package_cdna4_scale_kernel(
     src_scale,

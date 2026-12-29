@@ -1,0 +1,8 @@
+build/
+build-*/
+dist/
+.cache/
+
+__pycache__/
+*.so
+.pytest_cache/

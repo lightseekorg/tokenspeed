@@ -57,8 +57,11 @@ such pages:
   collapse them.
 - **Kernel NUMA balancing** (`/proc/sys/kernel/numa_balancing` nonzero)
   migrates pages between NUMA nodes, huge pages included, so ROCm keeps the
-  serial `hipHostMalloc` default on such hosts; `hipHostMalloc` memory is a
-  shared mapping that NUMA balancing skips. To keep parallel registration on
+  serial `hipHostMalloc` default on such hosts; ROCm binds `hipHostMalloc`
+  memory to the GPU's node with `mbind`, and NUMA balancing skips bound pages.
+  In a container, add `--cap-add SYS_NICE` to `docker run` (`--privileged`
+  includes it): Docker otherwise denies `mbind`, and the stalls can occur with
+  `hipHostMalloc` too. The launcher warns then. To keep parallel registration on
   such a host, disable NUMA balancing (`sysctl kernel.numa_balancing=0`);
   setting the registration options explicitly on a host that keeps NUMA
   balancing brings the stalls back.
@@ -117,7 +120,7 @@ The following table describes the parameters that control scheduling, prefix reu
 | `--gpu-memory-utilization` | Fraction of the minimum free GPU memory across ranks at distributed initialization to use for weights and cache. The remaining fraction provides runtime headroom. |
 | `--gpu-memory-reserve-gib` | Extra GiB per GPU to subtract from the cache budget for other processes. Accepts non-negative fractional values. Defaults to `0`. See [sharing GPUs with a trainer](weight-updates.md#sharing-gpus-with-a-trainer). |
 | `--max-num-seqs` | Maximum number of active sequences the scheduler may process concurrently. |
-| `--chunked-prefill-size` | Token budget the scheduler may issue in one iteration; it also bounds the multimodal placeholder tokens one encoder call produces (an item larger than that runs alone). Defaults to `8192`; with `--all2all-backend gluon_petit` the default is capped at the most tokens per rank Gluon Petit fits for the model and EP size, and a larger explicit value is refused. Set `-1` to disable chunked prefill. On Muse Spark with Iris owned-row prefill (gfx950, attention TP 4 or 8), chunks above 8192 tokens stay on the owned-row layout instead of replicated rows: their attention-output and expert sums are then taken in another order, and the owned-row buffers grow with the chunk size (three per-rank buffers of that many 8192-wide BF16 rows), up to 24576 rows: larger chunks replicate their rows; `--numerics rl-bitwise` keeps 8192. |
+| `--chunked-prefill-size` | Token budget the scheduler may issue in one iteration; it also bounds the multimodal placeholder tokens one encoder call produces (an item larger than that runs alone). Defaults to `8192`; with `--all2all-backend gluon_petit` the default is capped at the most tokens per rank Gluon Petit fits for the model and EP size, and a larger explicit value is refused. Set `-1` to disable chunked prefill. On Muse Spark with Iris (gfx950, attention TP4 or TP8), increasing the chunk size past 8192 raises the owned-row limit to the chunk size, up to 24576 rows. With `--numerics rl-bitwise` the limit stays at 8192. Expert tensor parallelism also keeps 8192 unless expert TP8 uses column-split down projections. Batches replicate rows if they exceed the limit or a padded shard exceeds its scratch space. Larger owned batches change the order of attention and expert sums and use more memory per GPU for row buffers. At expert TP8 with column-split weights, the route and intermediate buffers also grow with the chunk size. Changing the effective limit, `--owned-attention-output`, or `--prefill-collective-payload` selects a different shared KV cache namespace. It starts cold unless already populated. Peer replicas need matching settings to share pages. |
 | `--prefill-chunk-yield-tokens` | Prefill servers: the room, in tokens, a prefill chunk that cannot finish its prompt makes for bootstrapped prompts waiting behind it that fit whole (counted past their prefix hit), so they run complete in the same forward instead of waiting for the long prompt's chunk to pass. The chunk ends on an earlier page and gives up fewer than N plus one page, only while such prompts wait and only what they take, so the long prompt keeps about half of every round or more. `0` (default) is off: no chunk gives way; at most half of `--chunked-prefill-size`; a decode server ignores it. Whatever N, a prefill server fills the budget a chunk leaves on its own with bootstrapped prompts that fit whole in it; [scheduler §1.1](../design/scheduler.md#11-head-of-line-an-incomplete-prefill-holds-the-queue) describes both. |
 | `--max-prefill-tokens` | Prefill token budget used when chunked prefill is disabled. Defaults to `8192`. |
 | `--prefill-scheduling-policy` | Select local engine prefill admission order: fifo preserves submission order; short-prefill-first ranks remaining work after reusable Device/Host prefixes, including replay work, with stable ties and, by default, oldest-request protection after eight successful bypasses. Both policies keep resident chunks first. Unset preserves the default or the legacy short-prefill flag; cannot be combined with `--enable-short-prefill-first` ([scheduler §1.1](../design/scheduler.md#11-head-of-line-an-incomplete-prefill-holds-the-queue)). |
@@ -201,16 +204,82 @@ issue budget, while `--max-total-tokens` controls the global token pool.
 
 ### Prefill graph warmup
 
-Set `TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP=1` on every node to run one
-eager forward instead of the default three before capturing each ordinary
-and inline target prefill graph. All ranks must use the same setting because
-warmup forwards can issue collectives.
+By default, each ordinary and inline target prefill graph runs one eager
+forward before capture. Set `TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP=0` to
+restore three forwards if a model or backend needs more lazy initialization.
+Use the same setting on every rank because warmup forwards can issue collectives.
 
-Before enabling this option in production, verify that one forward completes
-lazy initialization for each shape on your model and backend. Check graph
-replay, first-request latency and serving throughput. See
+Archive save and load still default to three forwards. The warmup count is
+part of the archive layout. To use one forward, set
+`TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP=1` for both save and load. See
 [Graded CUDA-graph support](../design/unified_path.md#graded-cuda-graph-support)
 for the capture and rank agreement rules.
+
+### Experimental prefill graph archives
+
+NVIDIA workers can save ordinary and inline target prefill graphs and
+restore them in fresh processes. Leave both environment variables unset
+for normal capture. On AMD and Ascend, leave both unset. Requesting an
+archive on an unsupported device stops startup. Decode and draft graphs
+always use their usual capture.
+The archive includes executable CUDA code. Use a private, trusted directory
+and keep it immutable while loading. Checksums detect file damage but do
+not authenticate the writer.
+
+Install the matching `tokenspeed-kernel[foundry]` package in the worker
+environment. Standard images omit the extra. For SM107 workloads with
+oversized shared memory, follow the [Foundry build instructions](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-kernel/python/tokenspeed_kernel/thirdparty/foundry/README.md).
+
+Use Linux, the same GPU type, driver, software build, model snapshot, kernel
+settings and launch arguments for both runs. Use a fixed KV budget and disable
+the graph memory probe and autotuning. Memory saver, layerwise load waits
+and narrowing prefill graphs are unsupported.
+
+For an existing single-rank launch, set `MODEL` and `MAX_TOTAL_TOKENS` to
+the model and its tested token budget. Choose a new archive directory.
+
+```bash
+hook=$(python -c 'from importlib.util import find_spec; from pathlib import Path; print(Path(find_spec("foundry").origin).with_name("libcuda_hook.so"))')
+archive="$HOME/.cache/prefill-graphs/my-run"
+args=(--model "$MODEL" --max-total-tokens "$MAX_TOTAL_TOKENS"
+      --disable-cudagraph-memory-reserve --disable-autotune)
+
+LD_PRELOAD="$hook${LD_PRELOAD:+:$LD_PRELOAD}" TOKENSPEED_PREFILL_GRAPH_SAVE="$archive" \
+    python -m tokenspeed.cli serve "${args[@]}"
+
+# Stop the first server before starting a new worker.
+LD_PRELOAD="$hook${LD_PRELOAD:+:$LD_PRELOAD}" TOKENSPEED_PREFILL_GRAPH_LOAD="$archive" \
+    python -m tokenspeed.cli serve "${args[@]}"
+```
+
+Check the restored and recaptured counts in the startup log. Every variant
+still runs warmup and a smoke replay. A missing archive or incompatible
+layout stops startup. The worker checks selected settings and addresses
+but does not hash weights. Save to a new directory after changing code,
+weights or configuration. Forward reloads recapture in memory and leave
+the archive untouched.
+
+#### Tensor-parallel workers
+
+Use the same commands with your TP arguments. Each rank writes a
+`rank-<global rank>` subdirectory. Load the parent on every rank, using
+the same mode, rank mapping and capture plan. All shards must come from
+one save. Only a single TP group is supported.
+
+Use verified MNNVL one-shot or two-shot all-reduce kernels or shared-group
+NCCL sums. New archives run those sums eagerly with the live communicator,
+which adds CPU work during replay. Save again to benefit from this on
+older archives. All ranks recapture through the last incompatible variant.
+If none can be restored, startup fails.
+
+#### Multiple single-rank layouts
+
+Temporary allocations during warmup can change later addresses. To cover
+multiple layouts, save each to a separate child directory under a trusted
+parent. Keep one published archive per `layout_key` in the child manifests.
+Point `TOKENSPEED_PREFILL_GRAPH_LOAD` at the parent to select the one
+matching child. Zero or multiple matches stop startup. Point directly at
+a child to select it explicitly or to load an older archive without a key.
 
 ### KDA prefill graphs
 

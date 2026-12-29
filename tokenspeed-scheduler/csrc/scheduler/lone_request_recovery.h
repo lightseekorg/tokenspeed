@@ -38,6 +38,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "cache/coordinator/cache_coordinator.h"
@@ -76,12 +77,21 @@ public:
     LoneRequestRecovery& operator=(const LoneRequestRecovery&) = delete;
 
     // A plan build starts: nothing has acted in it yet.
-    void StartPlan() { acted_in_plan_ = false; }
+    void StartPlan() {
+        acted_in_plan_ = false;
+        compacted_copy_destinations_.clear();
+    }
     // Whether a compaction ran, or a request's completed pages were published
     // first, in this plan build: the plan then admits nothing more, retracts
     // no request whose blocks its copies fill, and is never the no-progress
     // abort's. At most one compaction runs per plan.
     bool ActedInPlan() const { return acted_in_plan_; }
+    // (group_id, block_id) destinations of this plan's compaction copies,
+    // populated when peer sharing is configured so peers wait behind the plan's
+    // commit fence.
+    std::span<const std::pair<std::uint32_t, std::int32_t>> CompactedCopyDestinations() const {
+        return compacted_copy_destinations_;
+    }
     // Whether no Device-pinning transfer or compaction is in flight against a
     // lone first chunk's pages: a failed admission then cannot become
     // admissible merely by waiting for an in-flight transfer ACK or compaction.
@@ -93,35 +103,35 @@ public:
 
     // A first chunk whose last Admit just failed with `prefix` and `demands`:
     // LoneRequestAdmission::Admit, then the compaction and its retry.
-    std::optional<AdmissionResult> AdmitFirstChunk(ExecutionPlan& plan, const Request& request, PrefixProbe prefix,
-                                                   std::span<const GroupDemand> demands,
-                                                   std::optional<CopyInPoint> copy_in_point);
+    std::optional<AdmissionOutcome> AdmitFirstChunk(ExecutionPlan& plan, const Request& request, PrefixProbe prefix,
+                                                    std::span<const GroupDemand> demands,
+                                                    std::optional<CopyInPoint> copy_in_point);
     // A later chunk or a decode whose ordinary admission just failed:
     // LoneRequestAdmission::Admit, then the compaction and its retry, and when nothing
     // admits, the completed pages published first (committing `staged`).
-    std::optional<AdmissionResult> AdmitStep(ExecutionPlan& plan, Request& request, StagedCacheProgress& staged,
-                                             std::span<const GroupDemand> demands, const RequestProgress& progress,
-                                             std::optional<CopyInPoint> copy_in_point);
+    std::optional<AdmissionOutcome> AdmitStep(ExecutionPlan& plan, Request& request, StagedCacheProgress& staged,
+                                              std::span<const GroupDemand> demands, const RequestProgress& progress,
+                                              std::optional<CopyInPoint> copy_in_point);
     // A restore whose CacheCoordinator::Restore just failed:
     // LoneRequestAdmission::Restore.
-    std::optional<AdmissionResult> Restore(const Request& request, const RetractionImage& image,
-                                           std::span<const GroupDemand> demands,
-                                           std::optional<CopyInPoint> copy_in_point,
-                                           std::uint64_t request_access_epoch);
+    std::optional<AdmissionOutcome> Restore(const Request& request, const RetractionImage& image,
+                                            std::span<const GroupDemand> demands,
+                                            std::optional<CopyInPoint> copy_in_point,
+                                            std::uint64_t request_access_epoch);
 
 private:
     bool alone(const Request& request) const;
     bool hasPendingSharedL2Stores() const;
-    // Records an admission's pages on the plan; returns it.
-    std::optional<AdmissionResult> record(ExecutionPlan& plan, std::optional<AdmissionResult> admission);
+    // Records an admission's pages on the plan when it succeeded; returns the outcome.
+    AdmissionOutcome record(ExecutionPlan& plan, AdmissionOutcome outcome);
     // The compaction for the admission `retry` repeats: gathers the request's
     // blocks, records the moves on the plan, marks the plan and retries once.
     template <typename Retry>
-    std::optional<AdmissionResult> compactAndRetry(ExecutionPlan& plan, const Request& request, PrefixProbe&& prefix,
-                                                   std::span<const GroupDemand> demands,
-                                                   const RequestProgress& progress,
-                                                   std::span<std::vector<CacheBlockRef>> copy_in_blocks,
-                                                   std::optional<CopyInPoint> copy_in_point, const Retry& retry);
+    std::optional<AdmissionOutcome> compactAndRetry(ExecutionPlan& plan, const Request& request, PrefixProbe&& prefix,
+                                                    std::span<const GroupDemand> demands,
+                                                    const RequestProgress& progress,
+                                                    std::span<std::vector<CacheBlockRef>> copy_in_blocks,
+                                                    std::optional<CopyInPoint> copy_in_point, const Retry& retry);
     // Publishes the request's completed pages ahead of a step that does not
     // fit, so the next plan's compaction can move them, and commits `staged`.
     void publishCompletedPagesFirst(ExecutionPlan& plan, Request& request, StagedCacheProgress& staged,
@@ -135,6 +145,7 @@ private:
     // The coordinator's side of it.
     LoneRequestAdmission admission_;
     bool acted_in_plan_{false};
+    std::vector<std::pair<std::uint32_t, std::int32_t>> compacted_copy_destinations_;
 };
 
 }  // namespace tokenspeed

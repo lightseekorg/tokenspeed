@@ -21,6 +21,7 @@
 """Gluon helpers for request-owned KDA records and their accepted counts."""
 
 from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.launch_cache import cached_launch
 
 # The retained commit descriptor ABI (KDA_RETAINED_COMMIT_DESCRIPTOR_COLUMNS):
 # one UINT64 row per layer, these columns.
@@ -309,6 +310,7 @@ def retained_materialize_conv(
         gl.store(ptr + 2 * tap_stride, x2, mask=mask)
 
 
+@cached_launch
 @gluon.jit(
     launch_metadata=kda_records_launch_metadata,
     do_not_specialize=[
@@ -1144,3 +1146,451 @@ def retained_batched_materialize_kernel(
                     )
                     running = running * dv + uv * kv
             gl.store(ptr, running.to(STATE), mask=mask)
+
+
+# Readying retained history for a verify forward, every layer in one launch.
+# As for the commit, the page tables' strides are runtime scalars, since a
+# table's row stride follows the padded batch size; the record stride tuples
+# are fixed by the records' storage.
+# Four waves fold a head in [PANEL, KEYS] panels of 16 values a lane.
+_PREPARE_WARPS = 4
+_PREPARE_RUNTIME_ARGUMENTS = [
+    "group_count",
+    "source_group_stride",
+    "source_row_stride",
+    "live_group_stride",
+    "live_row_stride",
+    "query_stride",
+    "record_slot_stride",
+    "record_slot_count",
+    "state_stride",
+]
+
+
+@gluon.jit
+def retained_prepare_fold_panel(
+    source,
+    live,
+    offsets,
+    mask,
+    records_u,
+    records_k,
+    records_d,
+    count,
+    FIRST_ROW: gl.constexpr,
+    STATE: gl.constexpr,
+    PANEL: gl.constexpr,
+    KEYS: gl.constexpr,
+    layout: gl.constexpr,
+):
+    """Fold ``count`` staged records into one ``[PANEL, KEYS]`` state panel, ``source`` to ``live``."""
+    value_layout: gl.constexpr = gl.SliceLayout(1, layout)
+    key_layout: gl.constexpr = gl.SliceLayout(0, layout)
+    if mask is None:
+        running = gl.load(source + offsets, cache_modifier=".cg").to(gl.float32)
+    else:
+        running = gl.load(
+            source + offsets, mask=mask, other=0, cache_modifier=".cg"
+        ).to(gl.float32)
+    if FIRST_ROW == 0:
+        # The head's first panel load is in flight before waiting for the
+        # records the other waves staged.
+        gl.barrier()
+    for position in range(count):
+        if PANEL == KEYS:
+            uv = records_u.index(position).load(value_layout)
+        else:
+            uv = (
+                records_u.index(position)
+                .slice(FIRST_ROW, PANEL, dim=0)
+                .load(value_layout)
+            )
+        kv = records_k.index(position).load(key_layout)
+        dv = records_d.index(position).load(key_layout)
+        # The Triton prepare's contraction: decay, then add u k^T.
+        running = gl.fma(uv[:, None], kv[None, :], running * dv[None, :])
+    gl.store(live + offsets, running.to(STATE), mask=mask)
+
+
+@gluon.jit
+def retained_prepare_fold_head(
+    source_page,
+    live_page,
+    u,
+    k,
+    d,
+    head,
+    count,
+    head_stride,
+    value_stride,
+    key_stride,
+    correction_strides,
+    key_strides,
+    decay_strides,
+    CAPACITY: gl.constexpr,
+    STAGE: gl.constexpr,
+    STATE: gl.constexpr,
+    DIM: gl.constexpr,
+    KEYS: gl.constexpr,
+    PANEL: gl.constexpr,
+    WAVE: gl.constexpr,
+    WARPS: gl.constexpr,
+    CONTIGUOUS: gl.constexpr,
+):
+    """Fold a head's first ``count`` records from its source page into its live page.
+
+    Every panel of the head applies the same records, so the head's
+    corrections, keys and decays stage in LDS once. Read from global memory
+    per panel instead, each wave would re-read the head's keys and decays and
+    the fold would be bound by L1 traffic rather than the state's HBM traffic.
+    ``CONTIGUOUS`` heads (unit key stride, ``DIM`` value stride) take vector
+    loads and stores.
+    """
+    layout: gl.constexpr = gl.BlockedLayout(
+        [1, 4], [WAVE // 32, 32], [WARPS, 1], [1, 0]
+    )
+    value_layout: gl.constexpr = gl.SliceLayout(1, layout)
+    key_layout: gl.constexpr = gl.SliceLayout(0, layout)
+    head64 = head.to(gl.int64)
+    keys = gl.arange(0, KEYS, layout=key_layout)
+    key_mask = keys < DIM
+    keys64 = keys.to(gl.int64)
+    # Positions past the capacity stage the last record and are never
+    # applied.
+    positions = gl.minimum(gl.arange(0, STAGE, layout=value_layout), CAPACITY - 1)
+    positions64 = positions.to(gl.int64)[:, None]
+    channels = keys64[None, :]
+    staged_mask = key_mask[None, :]
+    # Buffers index as rows; the staging stores view them in two dims.
+    flat1: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[0])
+    flat2: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[1, 0])
+    records_u = gl.allocate_shared_memory(gl.float32, [STAGE, KEYS], flat1)
+    records_k = gl.allocate_shared_memory(gl.float32, [STAGE, KEYS], flat1)
+    records_d = gl.allocate_shared_memory(gl.float32, [STAGE, KEYS], flat1)
+    if count > 0:
+        records_u.reinterpret(gl.float32, [STAGE, KEYS], flat2).store(
+            gl.load(
+                u
+                + head64 * correction_strides[2]
+                + positions64 * correction_strides[3]
+                + channels * correction_strides[4],
+                mask=staged_mask,
+                other=0.0,
+            )
+        )
+        records_k.reinterpret(gl.float32, [STAGE, KEYS], flat2).store(
+            gl.load(
+                k
+                + head64 * key_strides[2]
+                + positions64 * key_strides[3]
+                + channels * key_strides[4],
+                mask=staged_mask,
+                other=0.0,
+            )
+        )
+        records_d.reinterpret(gl.float32, [STAGE, KEYS], flat2).store(
+            gl.load(
+                d
+                + head64 * decay_strides[2]
+                + positions64 * decay_strides[3]
+                + channels * decay_strides[4],
+                mask=staged_mask,
+                other=1.0,
+            )
+        )
+    source = source_page + head64 * head_stride
+    live = live_page + head64 * head_stride
+    panel_rows = gl.arange(0, PANEL, layout=value_layout)
+    for panel in gl.static_range((DIM + PANEL - 1) // PANEL):
+        values64 = (panel * PANEL + panel_rows).to(gl.int64)
+        # Unmasked whole panels keep their accesses vectorized.
+        if (KEYS == DIM) and (DIM % PANEL == 0):
+            mask = None
+        else:
+            mask = (values64 < DIM)[:, None] & key_mask[None, :]
+        if CONTIGUOUS:
+            offsets = values64[:, None] * DIM + keys64[None, :]
+        else:
+            offsets = values64[:, None] * value_stride + keys64[None, :] * key_stride
+        retained_prepare_fold_panel(
+            source,
+            live,
+            offsets,
+            mask,
+            records_u,
+            records_k,
+            records_d,
+            count,
+            panel * PANEL,
+            STATE,
+            PANEL,
+            KEYS,
+            layout,
+        )
+    # Every wave has read the records before the next head restages them.
+    gl.barrier()
+
+
+@gluon.jit(
+    launch_metadata=kda_records_launch_metadata,
+    do_not_specialize=_PREPARE_RUNTIME_ARGUMENTS,
+)
+def gluon_kda_batched_retained_prepare(
+    descriptors,
+    groups,
+    sources,
+    lives,
+    starts,
+    record_slots,
+    retained_slot_state,
+    snapshot,
+    correction,
+    retained_key,
+    retained_decay,
+    group_count,
+    source_group_stride,
+    source_row_stride,
+    live_group_stride,
+    live_row_stride,
+    query_stride,
+    record_slot_stride,
+    record_slot_count,
+    state_stride,
+    correction_strides,
+    key_strides,
+    decay_strides,
+    CAPACITY: gl.constexpr,
+    WINDOW: gl.constexpr,
+    CHANNELS: gl.constexpr,
+    CONV: gl.constexpr,
+    STATE: gl.constexpr,
+    HEADS: gl.constexpr,
+    DIM: gl.constexpr,
+    KEYS: gl.constexpr,
+    STAGE: gl.constexpr,
+    PANEL: gl.constexpr,
+    WAVE: gl.constexpr,
+    WARPS: gl.constexpr,
+):
+    """Prepare retained verify: snapshot ``(eff, head)``, seed unseeded rings, copy moved bases, and fold overflows.
+
+    Program ``(layer, row, split)`` seeds its share of the row's ring and
+    readies heads ``split, split + splits, ...`` of the row's live page.
+    """
+    layer, row = gl.program_id(0).to(gl.int64), gl.program_id(1).to(gl.int64)
+    base = descriptors + layer * _DESCRIPTOR_COLUMNS
+    pages = gl.load(base + _PAGES).to(gl.int64)
+    group = gl.load(groups + layer).to(gl.int64)
+    listed = (group >= 0) & (group < group_count)
+    source = gl.load(
+        sources + group * source_group_stride + row * source_row_stride,
+        mask=listed,
+        other=0,
+    ).to(gl.int64)
+    live = gl.load(
+        lives + group * live_group_stride + row * live_row_stride,
+        mask=listed,
+        other=0,
+    ).to(gl.int64)
+    begin = gl.load(starts + row * query_stride).to(gl.int64)
+    tokens = gl.load(starts + (row + 1) * query_stride).to(gl.int64) - begin
+    slot = gl.load(record_slots + row * record_slot_stride).to(gl.int64)
+    resident = (slot >= 0) & (slot < record_slot_count)
+    active = (
+        listed
+        & (source > 0)
+        & (source < pages)
+        & (live > 0)
+        & (live < pages)
+        & (tokens != 0)
+        & resident
+    )
+    # The accepted count and the ring state belong to the record slot, not
+    # to either page.
+    count = gl.load(retained_slot_state + slot * state_stride, mask=resident, other=0)
+    qkv_ring_state = gl.load(
+        retained_slot_state + slot * state_stride + 1, mask=resident, other=0
+    )
+    overflow = (count < 0) | (count > CAPACITY - WINDOW)
+    if (layer == 0) & (gl.program_id(2) == 0):
+        gl.store(snapshot + row * 2, gl.where(overflow, 0, count))
+        gl.store(
+            snapshot + row * 2 + 1,
+            gl.where(qkv_ring_state > 0, qkv_ring_state - 1, _QKV_RING_HISTORY),
+        )
+    if active & (qkv_ring_state == 0):
+        # Seed ring rows 0..2 with the taps the verify read from the page
+        # before the ring held them, oldest first.
+        qkv_ring = gl.load(base + _QKV_RING).to(gl.pointer_type(CONV))
+        conv = gl.load(base + _CONV).to(gl.pointer_type(CONV))
+        qkv_ring_row_stride = gl.load(base + _QKV_RING_ROW_STRIDE).to(gl.int64)
+        qkv_ring_slot_stride = gl.load(base + _QKV_RING_SLOT_STRIDE).to(gl.int64)
+        conv_stride = gl.load(base + _CONV_PAGE_STRIDE).to(gl.int64)
+        channel_stride = gl.load(base + _CONV_CHANNEL_STRIDE).to(gl.int64)
+        tap_stride = gl.load(base + _CONV_TAP_STRIDE).to(gl.int64)
+        taps = conv + source * conv_stride
+        ring_rows = qkv_ring + slot * qkv_ring_slot_stride
+        SEED_BLOCK: gl.constexpr = WAVE * WARPS
+        lanes = gl.arange(
+            0, SEED_BLOCK, layout=gl.BlockedLayout([1], [WAVE], [WARPS], [0])
+        )
+        first = gl.program_id(2) * SEED_BLOCK
+        for start in range(first, CHANNELS, gl.num_programs(2) * SEED_BLOCK):
+            channel = (start + lanes).to(gl.int64)
+            seed_mask = channel < CHANNELS
+            for tap in gl.static_range(_QKV_RING_HISTORY):
+                value = gl.load(
+                    taps + channel * channel_stride + tap * tap_stride,
+                    mask=seed_mask,
+                    other=0,
+                )
+                gl.store(
+                    ring_rows + tap * qkv_ring_row_stride + channel,
+                    value,
+                    mask=seed_mask,
+                )
+    if not (active & (overflow | (source != live))):
+        return
+    # A count outside [0, CAPACITY] folds nothing: a moved row copies its
+    # source. The bound keeps the fold loop's trip count known to the compiler.
+    count = gl.minimum(
+        gl.where(overflow & (count > 0) & (count <= CAPACITY), count, 0), CAPACITY
+    )
+    state = gl.load(base + _STATE).to(gl.pointer_type(STATE))
+    page_stride = gl.load(base + _STATE_PAGE_STRIDE).to(gl.int64)
+    source_page = state + source * page_stride
+    live_page = state + live * page_stride
+    head_stride = gl.load(base + _STATE_HEAD_STRIDE).to(gl.int64)
+    value_stride = gl.load(base + _STATE_VALUE_STRIDE).to(gl.int64)
+    key_stride = gl.load(base + _STATE_KEY_STRIDE).to(gl.int64)
+    u = correction + slot * correction_strides[0] + layer * correction_strides[1]
+    k = retained_key + slot * key_strides[0] + layer * key_strides[1]
+    d = retained_decay + slot * decay_strides[0] + layer * decay_strides[1]
+    # Each stride case keeps its own head loop: under one loop LLVM merges
+    # the two cases' stores into element stores.
+    if (key_stride == 1) & (value_stride == DIM):
+        for head in range(gl.program_id(2), HEADS, gl.num_programs(2)):
+            retained_prepare_fold_head(
+                source_page,
+                live_page,
+                u,
+                k,
+                d,
+                head,
+                count,
+                head_stride,
+                value_stride,
+                key_stride,
+                correction_strides,
+                key_strides,
+                decay_strides,
+                CAPACITY,
+                STAGE,
+                STATE,
+                DIM,
+                KEYS,
+                PANEL,
+                WAVE,
+                WARPS,
+                True,
+            )
+    else:
+        for head in range(gl.program_id(2), HEADS, gl.num_programs(2)):
+            retained_prepare_fold_head(
+                source_page,
+                live_page,
+                u,
+                k,
+                d,
+                head,
+                count,
+                head_stride,
+                value_stride,
+                key_stride,
+                correction_strides,
+                key_strides,
+                decay_strides,
+                CAPACITY,
+                STAGE,
+                STATE,
+                DIM,
+                KEYS,
+                PANEL,
+                WAVE,
+                WARPS,
+                False,
+            )
+
+
+def launch_gluon_kda_batched_retained_prepare(
+    *,
+    descriptors,
+    group_indices,
+    source_indices,
+    live_indices,
+    query_start_loc,
+    record_slots,
+    record_slot_count,
+    retained_correction,
+    retained_key,
+    retained_decay,
+    retained_slot_state,
+    prepared_round_state,
+    history_capacity,
+    draft_token_num,
+    num_heads,
+    head_dim,
+    conv_state_dtype,
+    recurrent_state_dtype,
+    splits,
+    wave,
+):
+    """Launch ``gluon_kda_batched_retained_prepare`` over ``(layers, batch, splits)`` programs.
+
+    The caller validates the operands. ``splits`` programs share each row's
+    heads and ring seeding; ``wave`` is the hardware wave size.
+    """
+    import torch
+    from tokenspeed_kernel_amd._triton import triton
+
+    types = {
+        torch.bfloat16: gl.bfloat16,
+        torch.float16: gl.float16,
+        torch.float32: gl.float32,
+    }
+    records = (retained_correction, retained_key, retained_decay)
+    keys = triton.next_power_of_2(head_dim)
+    gluon_kda_batched_retained_prepare[
+        (descriptors.shape[0], record_slots.numel(), splits)
+    ](
+        descriptors,
+        group_indices,
+        source_indices,
+        live_indices,
+        query_start_loc,
+        record_slots,
+        retained_slot_state,
+        prepared_round_state,
+        *records,
+        source_indices.shape[0],
+        *source_indices.stride(),
+        *live_indices.stride(),
+        query_start_loc.stride(0),
+        record_slots.stride(0),
+        record_slot_count,
+        retained_slot_state.stride(0),
+        *(x.stride() for x in records),
+        CAPACITY=history_capacity,
+        WINDOW=draft_token_num,
+        CHANNELS=3 * num_heads * head_dim,
+        CONV=types[conv_state_dtype],
+        STATE=types[recurrent_state_dtype],
+        HEADS=num_heads,
+        DIM=head_dim,
+        KEYS=keys,
+        STAGE=triton.next_power_of_2(history_capacity),
+        PANEL=min(keys, max(1, 16 * wave * _PREPARE_WARPS // keys)),
+        WAVE=wave,
+        WARPS=_PREPARE_WARPS,
+        num_warps=_PREPARE_WARPS,
+    )
