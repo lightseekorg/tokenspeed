@@ -423,6 +423,8 @@ class MulticastSelection:
         plan,
         out,
         counts,
+        *,
+        query_overlap: bool,
     ):
         from tokenspeed_kernel.ops.attention.dsa.trtllm_cutedsl import (
             _trtllm_candidate_logits,
@@ -439,7 +441,7 @@ class MulticastSelection:
             softmax_scale=softmax_scale,
             logits_dtype=torch.bfloat16,
             q_scales=scales,
-            schedule=plan.multicast_trt_schedule,
+            schedule=plan.multicast_trt_schedule if query_overlap else plan.schedule,
         )
         # Compaction already resolved the physical pages used for scoring.
         # Carry local slots through selection instead of translating logical

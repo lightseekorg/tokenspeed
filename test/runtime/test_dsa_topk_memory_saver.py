@@ -216,12 +216,11 @@ def _check_workspace_survives_release() -> None:
             _, dcp_schedule = dcp_plan.schedule
             decode_schedule = decode_plan.schedule
             if current_platform().arch_version == ArchVersion(10, 3):
+                sm_count = current_platform().sm_count
                 plan = decode_plan.multicast_trt_schedule
-                if decode_schedule.shape == (153, 2):
-                    assert plan.shape == (151, 2)
-                    assert plan.data_ptr() != decode_schedule.data_ptr()
-                else:
-                    assert plan is decode_schedule
+                assert decode_schedule.shape == (sm_count + 1, 2)
+                assert plan.shape == (sm_count - 2 + 1, 2)
+                assert plan.data_ptr() != decode_schedule.data_ptr()
                 multicast_ptr = plan.data_ptr()
                 expected_multicast = plan.cpu()
 

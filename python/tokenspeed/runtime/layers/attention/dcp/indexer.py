@@ -20,7 +20,6 @@
 
 """Distributed sparse selection over sharded Index-K storage."""
 
-from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -866,11 +865,11 @@ def select_owned_dsa_topk(
     initial_tokens: int,
     local_tokens: int,
     rider: torch.Tensor | None,
-    rider_ready: Callable[[], None] | None,
+    rider_fork: StreamFork | None,
     q_scales: torch.Tensor | None,
     out: torch.Tensor,
     lens_out: torch.Tensor,
-    rider_fork: StreamFork | None = None,
+    full_decode_window: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """This rank's share of :func:`select_dsa_topk`'s selection over
     ``metadata``'s rows, as local cache slots, for rows that
@@ -878,10 +877,10 @@ def select_owned_dsa_topk(
 
     Only the candidates' scores are gathered: every rank derives the same
     k-th score from all of them and keeps its own candidates through it, so
-    positions never leave their rank. ``rider`` bytes of every row ride the
-    same all-gather, saving a later gather of the same rows. Where the group's
-    backend merges the candidates itself (:func:`supports_gather_owned_topk`),
-    the rider rides that exchange, which moves only the scores near the k-th.
+    positions never leave their rank. The same all-gather normally carries
+    the ``rider`` bytes. Multicast gathers them separately alongside scoring.
+    If the backend merges candidates itself (:func:`supports_gather_owned_topk`),
+    its exchange carries the rider and only the scores near the k-th.
 
     Args:
         q: Index queries ``[rows, index_heads, head_dim]``, BF16, or FP8 E4M3
@@ -900,15 +899,15 @@ def select_owned_dsa_topk(
         local_tokens: Trailing tokens of each row's window always selected.
         rider: Contiguous uint8 ``[rows, width]`` of this rank, ``width`` a
             multiple of 4, or None.
-        rider_ready: Called once the scores are enqueued and before
-            ``rider`` is read, to order the current stream after the
-            rider's producer; None when ``rider`` is already ordered.
+        rider_fork: Open fork producing the rider, or None if already ordered.
+            Multicast continues the query gather on this fork. Other paths
+            join it before reading the rider.
         q_scales: FP32 ``[rows, index_heads]`` scales of FP8 queries, int32
             UE8M0 scale words of mxfp4 ones, or None.
         out: Preallocated int32 ``[rows, topk]`` local slots.
         lens_out: Preallocated int32 ``[rows]`` counts.
-        rider_fork: The open fork producing the rider. A multicast selection
-            can continue the query exchange there beside scoring.
+        full_decode_window: Whether the decode rows span the entire input,
+            as required for multicast.
 
     Returns:
         ``out``: int32 ``[rows, topk]`` local slots, this rank's selected
@@ -946,7 +945,7 @@ def select_owned_dsa_topk(
             initial_tokens=initial_tokens,
             local_tokens=local_tokens,
             rider=rider,
-            rider_ready=rider_ready,
+            rider_fork=rider_fork,
             q_scales=q_scales,
             out=out,
             lens_out=lens_out,
@@ -963,14 +962,15 @@ def select_owned_dsa_topk(
             initial_tokens=initial_tokens,
             local_tokens=local_tokens,
             rider=rider,
-            rider_ready=rider_ready,
+            rider_fork=rider_fork,
             q_scales=q_scales,
             out=out,
             lens_out=lens_out,
         )
     score_dtype = metadata.logits_dtype
     if (
-        rider_fork is not None
+        full_decode_window
+        and rider_fork is not None
         and rider is not None
         and len(metadata.candidate_plans) == 1
         and not (initial_tokens or local_tokens)
@@ -1000,6 +1000,7 @@ def select_owned_dsa_topk(
                 plan,
                 out,
                 lens_out,
+                query_overlap=rider_fork.overlap_enabled,
             )
             rider_fork.join()
             return out, lens_out, gathered_rider
@@ -1021,8 +1022,8 @@ def select_owned_dsa_topk(
         scores_out=local,
     )
     # The rider's producer may run beside the scoring until here.
-    if rider_ready is not None:
-        rider_ready()
+    if rider_fork is not None:
+        rider_fork.join()
     if len(group) > 1:
         scores, gathered_rider = gather()
     else:
@@ -1055,7 +1056,7 @@ def _select_owned_topm(
     initial_tokens: int,
     local_tokens: int,
     rider: torch.Tensor | None,
-    rider_ready: Callable[[], None] | None,
+    rider_fork: StreamFork | None,
     q_scales: torch.Tensor | None,
     out: torch.Tensor,
     lens_out: torch.Tensor,
@@ -1095,8 +1096,8 @@ def _select_owned_topm(
         solution=None,
     )
     # The rider's producer may run beside the scoring until here.
-    if rider_ready is not None:
-        rider_ready()
+    if rider_fork is not None:
+        rider_fork.join()
     gathered_scores, gathered_rider = gather()
     out, lens_out = dsa_select_owned_topm(
         gathered_scores,
@@ -1126,7 +1127,7 @@ def _merge_owned_dsa_topk(
     initial_tokens: int,
     local_tokens: int,
     rider: torch.Tensor | None,
-    rider_ready: Callable[[], None] | None,
+    rider_fork: StreamFork | None,
     q_scales: torch.Tensor | None,
     out: torch.Tensor,
     lens_out: torch.Tensor,
@@ -1151,8 +1152,8 @@ def _merge_owned_dsa_topk(
     gathered_rider = None
     if rider is not None:
         # The rider's producer may run beside the scoring until here.
-        if rider_ready is not None:
-            rider_ready()
+        if rider_fork is not None:
+            rider_fork.join()
         gathered_rider = torch.empty(
             (len(group), *rider.shape), device=q.device, dtype=torch.uint8
         )
@@ -1168,8 +1169,8 @@ def _merge_owned_dsa_topk(
         rider=rider,
         gathered_rider=gathered_rider,
     )
-    if rider is None and rider_ready is not None:
-        rider_ready()
+    if rider is None and rider_fork is not None:
+        rider_fork.join()
     return out, lens_out, gathered_rider
 
 

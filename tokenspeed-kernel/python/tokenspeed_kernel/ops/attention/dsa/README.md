@@ -330,11 +330,11 @@ partial tile. Prefill builds its schedule when scoring each tile.
 
 On SM103 DCP4, the TRT-LLM CuTe DSL scorer automatically uses multicast
 when all ranks support it and the decode geometry matches. For single-tile
-96-row MXFP4 verification with six queries per request and top-k 2048,
-scoring runs alongside a 64-CTA query gather. On a 152-SM grid, the tile
-caches a separate 150-CTA MQA schedule for multicast. Other SM budgets
-are unchanged. DeepGEMM, split tiles and explicit kernel overrides use
-the ordinary score and query exchange.
+96-row MXFP4 verification with six queries per request and top-k 2048, the
+query gather uses up to 64 CTAs. When the auxiliary stream can overlap that
+gather with scoring, the tile caches a separate `sm_count - 2` CTA schedule
+for MQA. Without overlap, scoring reuses the full schedule. DeepGEMM, split
+tiles and explicit kernel overrides use the ordinary score and query exchange.
 
 A prefill runs eagerly, so it can plan narrower pages instead:
 `plan_dsa_index_candidates(columns=)` compacts each row into its first

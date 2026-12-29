@@ -60,6 +60,11 @@ class StreamFork:
         # Whether main is ordered after every branch so far in this scope.
         self._joined = True
 
+    @property
+    def overlap_enabled(self) -> bool:
+        """Whether this scope lets a branch run concurrently with main."""
+        return self._active and self._overlap and self.aux_stream != self._current
+
     @contextmanager
     def scope(
         self, *, enable: bool, overlap: bool = True, fork_in_hip_graph: bool = False

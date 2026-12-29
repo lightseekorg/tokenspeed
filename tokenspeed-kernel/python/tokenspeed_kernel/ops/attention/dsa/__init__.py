@@ -1438,18 +1438,19 @@ class DSAIndexCandidatePlan:
 
     @functools.cached_property
     def multicast_trt_schedule(self) -> torch.Tensor:
-        """Reserve two SMs for query exchange on the measured 152-SM grid."""
+        """Leave room for the concurrent query gather without changing the shared grid."""
         from tokenspeed_kernel.ops.attention.dsa.trtllm_cutedsl import _paged_schedule
 
         assert isinstance(self.schedule, torch.Tensor)
-        if self.schedule.shape != (153, 2):
+        # The ordinary schedule has one boundary per SM plus the end sentinel.
+        sm_count = self.schedule.shape[0] - 1
+        if sm_count <= 2:
             return self.schedule
-        # Other layers may use this tile without multicast. Keep their grid intact.
         return _paged_schedule(
             self.pages.lengths.view(-1, self.pages.query_group_size),
             skip_scoring_up_to=0,
             out=None,
-            num_sms=150,
+            num_sms=sm_count - 2,
         )
 
 

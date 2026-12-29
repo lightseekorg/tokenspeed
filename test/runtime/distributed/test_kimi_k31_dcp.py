@@ -370,7 +370,7 @@ def _overlap_case(rank: int, kv_cache_dtype, spec_width: int, fraction: float):
 
     def record_select(*args, **kwargs):
         rider = kwargs["query_rider"] is not None
-        selected.append((torch.cuda.current_stream(), rider, kwargs["rider_ready"]))
+        selected.append((torch.cuda.current_stream(), rider, kwargs["rider_fork"]))
         return select(*args, **kwargs)
 
     # The prefill rewrites what the first round's decode read.
@@ -383,9 +383,9 @@ def _overlap_case(rank: int, kv_cache_dtype, spec_width: int, fraction: float):
     # The eager step and the capture each absorb on the fork's stream.
     assert absorbed.count(aux) == 2
     assert len(selected) == 2
-    for stream, rider, ready in selected:
+    for stream, rider, rider_fork in selected:
         assert stream != aux
-        assert ready == (fork.join if rider else None)
+        assert rider_fork is (fork if rider else None)
     *expected, (expected_slots, expected_counts) = expected
     # The KVP selection's order, and with it the rounding, varies run to run.
     assert torch.equal(counts, expected_counts)

@@ -65,6 +65,7 @@ def test_staged_branch_event_generations(monkeypatch, enable, overlap):
     fork = cuda_stream.StreamFork("aux")
     for _ in range(2):
         with fork.scope(enable=enable, overlap=overlap):
+            assert fork.overlap_enabled == (enable and overlap)
             with fork.branch():
                 fork.record_checkpoint()
             fork.join_checkpoint()
@@ -72,6 +73,7 @@ def test_staged_branch_event_generations(monkeypatch, enable, overlap):
             with fork.branch_after_main():
                 pass
             fork.join()
+    assert not fork.overlap_enabled
     assert not fork._active
     if not enable:
         assert calls == []
@@ -163,9 +165,11 @@ def test_hip_graph_capture_keeps_branches_on_main_unless_asked(
     )
     fork = cuda_stream.StreamFork("aux")
     with fork.scope(enable=True, fork_in_hip_graph=fork_in_hip_graph):
+        overlap = fork.overlap_enabled
         with fork.branch():
             branch_streams.append(streams[-1])
     folded = hip is not None and capturing and not fork_in_hip_graph
+    assert overlap == (not folded)
     assert branch_streams == ["main" if folded else "aux"]
 
 
