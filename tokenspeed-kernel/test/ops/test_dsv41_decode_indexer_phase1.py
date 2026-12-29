@@ -438,7 +438,6 @@ def test_deferred_index_topk_matches_synchronous_on_cpu_interpreter(
     from ops.test_attention_dsv41 import (
         _deep_select_reference,
         _FakeDeepGemm,
-        _native_index_topk,
         _native_selection_inputs,
     )
 
@@ -482,16 +481,52 @@ def test_deferred_index_topk_matches_synchronous_on_cpu_interpreter(
     monkeypatch.setattr(deep_select, "eligible", lambda *args: True)
     monkeypatch.setattr(dsv41_triton, "_same_device", lambda x, tensors: None)
 
-    sync_out = _native_index_topk(native, inputs, None, topk, candidate_topk, chunk, 1)
+    q, weights, cache, table, visible, positions, requests, owner, pages, _ = inputs
+    rows = q.shape[0]
+    metadata = dsv41.new_index_metadata(
+        table, visible, None, history_rows=None, replicated_kv=True
+    )
+
+    def _run_native() -> tuple[torch.Tensor, ...]:
+        out = tuple(
+            torch.full(shape, 12345, dtype=torch.int32)
+            for shape in ((rows, topk), (rows,), (rows, candidate_topk), (rows,))
+        )
+        slots = dsv41.SelectionSlots(
+            torch.full((rows, topk), 4444, dtype=torch.int32),
+            positions,
+            requests,
+            owner,
+            1,
+            pages,
+        )
+        native.index_topk(
+            q,
+            weights,
+            cache,
+            table,
+            visible,
+            None,
+            topk,
+            candidate_topk,
+            8,
+            chunk,
+            256,
+            None,
+            out,
+            metadata,
+            slots,
+        )
+        return (*out, slots.out)
+
+    sync_out = _run_native()
     assert (sync_out[1] > 0).sum() >= 3
     assert (sync_out[3] > 0).sum() >= 3
     assert (sync_out[4][sync_out[0] >= 0] >= 0).any()
 
     collector = DeferredCandidateExtraction()
     with defer_candidate_extraction(collector):
-        deferred_out = _native_index_topk(
-            native, inputs, None, topk, candidate_topk, chunk, 1
-        )
+        deferred_out = _run_native()
 
     assert collector.has_tasks
     # Rows, row lengths, and physical slots are published before candidate work.
@@ -509,7 +544,7 @@ def test_deferred_index_topk_matches_synchronous_on_cpu_interpreter(
 
 
 def test_new_index_metadata_records_replicated_kv_flag() -> None:
-    """Verify new_index_metadata defaults and required IndexMetadata flag."""
+    """Verify new_index_metadata defaults and replicated_kv validation."""
     table = torch.zeros((2, 4), dtype=torch.int32)
     visible = torch.tensor([64, 128], dtype=torch.int32)
     unspecified = dsv41.new_index_metadata(table, visible, None, history_rows=None)
@@ -523,4 +558,6 @@ def test_new_index_metadata_records_replicated_kv_flag() -> None:
     assert sharded.replicated_kv is False
     assert replicated.replicated_kv is True
     with pytest.raises(TypeError, match="replicated_kv"):
-        dsv41_metadata.IndexMetadata(table, visible, None, None, None)
+        dsv41.new_index_metadata(
+            table, visible, None, history_rows=None, replicated_kv=1
+        )

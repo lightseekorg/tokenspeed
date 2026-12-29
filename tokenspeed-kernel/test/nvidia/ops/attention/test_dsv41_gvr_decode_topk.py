@@ -378,6 +378,8 @@ def test_dsv41_gvr_decode_zero_serving_compile_and_graph_replay(
     assert candidates is not None
 
     def _run_step(rows_n: int, *, use_candidates: bool, candidate_k: int):
+        step_table = table[:rows_n]
+        step_visible = visible[:rows_n]
         slots = dsv41.SelectionSlots(
             torch.empty((rows_n, 512), dtype=torch.int32, device="cuda"),
             positions[:rows_n],
@@ -387,8 +389,8 @@ def test_dsv41_gvr_decode_zero_serving_compile_and_graph_replay(
             cache.shape[0],
         )
         metadata = dsv41.new_index_metadata(
-            table[:rows_n],
-            visible[:rows_n],
+            step_table,
+            step_visible,
             None,
             history_rows=None,
             replicated_kv=True,
@@ -397,8 +399,8 @@ def test_dsv41_gvr_decode_zero_serving_compile_and_graph_replay(
             q[:rows_n],
             weights[:rows_n],
             cache,
-            table[:rows_n],
-            visible[:rows_n],
+            step_table,
+            step_visible,
             candidates[:rows_n] if use_candidates else None,
             512,
             candidate_k,
