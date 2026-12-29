@@ -408,9 +408,9 @@ class KimiK3KdaInputProjection:
             outputs, ``([rows], [rows], [rows, hidden])``.
         scratch_b: The second partial's outputs, as ``scratch_a``.
         eps: The partials' RMSNorm epsilon.
-        out: The projection's output, ``[rows, projection rows]`` BF16. Its
-            column views are the verify's inputs and the gated norm's gate,
-            written once the verify returns.
+        out: The projection's output, contiguous ``[rows, projection rows]``
+            BF16. Its column views are the verify's inputs and the gated
+            norm's gate, written once the verify returns.
     """
 
     front: KimiK3KdaFront

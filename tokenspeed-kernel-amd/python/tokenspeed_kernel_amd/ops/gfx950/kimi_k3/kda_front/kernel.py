@@ -1363,7 +1363,8 @@ def launch_gluon_kimi_k3_kda_front_gfx950(
     Args:
         hidden_states: The layer's normed input, BF16 [rows, hidden].
         weight: The merged input projection, BF16 [projection rows, hidden]: q|k|v|g|f_a|beta|padding.
-        projection: Receives the projection, BF16 [rows, projection rows]; the g columns are for the next launch.
+        projection: Receives the projection, contiguous BF16 [rows, projection rows], as the partials launch's
+            output; the g columns are for the next launch.
         blocks, score_weight_a, score_weight_b, scratch_a, scratch_b, eps: The AttnRes partials' operands, as
             ``launch_gluon_linear_attnres_partials_gfx950`` takes them.
         qkv_ring ... record_slots, num_heads, head_dim, draft_token_num, lower_bound: The retained verify's
@@ -1377,10 +1378,10 @@ def launch_gluon_kimi_k3_kda_front_gfx950(
     rows = hidden_states.shape[0]
     batch = read_indices.shape[0]
     proj_local = num_heads * head_dim
-    if projection.shape != (rows, weight.shape[0]) or projection.stride(-1) != 1:
-        raise ValueError(
-            "projection must be [rows, projection rows] with unit column stride"
-        )
+    # Correctness: the projection tiles store each row at the projection width,
+    # so the verify can read the rows back only from a contiguous projection.
+    if projection.shape != (rows, weight.shape[0]) or not projection.is_contiguous():
+        raise ValueError("projection must be contiguous [rows, projection rows]")
     mixed_qkv = projection[:, : 3 * proj_local]
     f_a_out = projection[:, 4 * proj_local : 4 * proj_local + head_dim]
     beta_logits = projection[

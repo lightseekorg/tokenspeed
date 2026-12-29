@@ -242,6 +242,29 @@ def test_unsupported_steps():
     assert not _supported(4, 4)
 
 
+def test_padded_projection_is_refused():
+    # The projection tiles store rows at the projection width, so a view
+    # whose rows are padded is refused rather than written past each row.
+    case = _inputs(1, 8, 4, 4, seed=7)
+    padded = torch.zeros(8, _PROJECTION_ROWS + 16, device="cuda", dtype=torch.bfloat16)
+    scratch = _scratch(8)
+    with pytest.raises(ValueError, match="projection must be contiguous"):
+        launch_gluon_kimi_k3_kda_front_gfx950(
+            hidden_states=case["hidden_states"],
+            weight=case["weight"],
+            projection=padded[:, :_PROJECTION_ROWS],
+            blocks=case["blocks"],
+            score_weight_a=case["score_weight_a"],
+            score_weight_b=case["score_weight_b"],
+            scratch_a=scratch[0],
+            scratch_b=scratch[1],
+            eps=_EPS,
+            workspace=_workspace(),
+            **case["verify"],
+        )
+    assert not padded.any()
+
+
 def test_no_recompile_across_steps():
     workspace = _workspace()
     # One request of eight tokens and two of four.
