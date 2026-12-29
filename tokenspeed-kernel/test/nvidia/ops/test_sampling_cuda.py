@@ -2282,8 +2282,8 @@ def test_chain_verify_deferred_target_matches_materialized(
         device="cuda",
     )
     temps_req = torch.linspace(0.6, 1.3, bs, dtype=torch.float32, device="cuda")
-    # Row 8: uncut zero-temperature with a masked -inf token.
-    temps_req[8] = 0.0
+    # Rows 8 and 9: uncut zero-temperature with a masked -inf token.
+    temps_req[8:10] = 0.0
     top_ks = top_ks_req.repeat_interleave(num_draft)
     top_ps = top_ps_req.repeat_interleave(num_draft)
     temps = temps_req.repeat_interleave(num_draft)
@@ -2293,13 +2293,13 @@ def test_chain_verify_deferred_target_matches_materialized(
     logits[0:num_draft, [17, 16384, vocab - 1]] = 6.0
     logits[num_draft].fill_(float("nan"))
     logits[3 * num_draft : 4 * num_draft, vocab // 2 :] = float("-inf")
-    logits[8 * num_draft : 9 * num_draft, vocab - 1] = float("-inf")
+    logits[8 * num_draft : 10 * num_draft, vocab - 1] = float("-inf")
 
     cands, coins, final_coins, _, dp, _, pool_idx = _make_chain_verify_case(
         bs, num_draft, vocab, has_pool=has_pool, seed=vocab + num_draft + 5
     )
-    # Ensure greedy row 0 drafts its winning token on step 0 to test accept,
-    # and zero-temp row 8 drafts its masked -inf token to test rejection + scan.
+    # Row 0 drafts its greedy winner; row 8 rejects at the masked -inf token;
+    # row 9 accepts all drafts so its bonus draw scans the masked -inf lane.
     cands[0, 1] = 17
     slot0 = int(pool_idx[0].item()) if pool_idx is not None else 0
     dp[slot0, 0].zero_()
@@ -2308,6 +2308,9 @@ def test_chain_verify_deferred_target_matches_materialized(
     slot8 = int(pool_idx[8].item()) if pool_idx is not None else 8
     dp[slot8, 0].zero_()
     dp[slot8, 0, vocab - 1] = 0.5
+    cands[9, 1:] = 17
+    slot9 = int(pool_idx[9].item()) if pool_idx is not None else 9
+    dp[slot9, : num_draft - 1].zero_()
 
     # Materialized reference via try_verify_softmax + fused_topk_topp_renorm.
     dense_tp = try_verify_softmax(logits, temps, top_ks)
@@ -2387,6 +2390,8 @@ def test_chain_verify_deferred_target_matches_materialized(
     assert torch.equal(an_def, an_ref)
     assert torch.equal(ai_def, ai_ref)
     assert torch.equal(p_def, p_ref)
+    assert an_def[9].item() == num_draft - 1
+    assert p_def[9 * num_draft + num_draft - 1].item() != vocab - 1
 
 
 def test_chain_verify_deferred_no_recompile_and_cuda_graph_filter_switches() -> None:
