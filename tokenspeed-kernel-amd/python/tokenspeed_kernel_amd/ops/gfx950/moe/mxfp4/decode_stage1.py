@@ -408,25 +408,14 @@ def _store_group(plan_routes, plan_descriptors, group, expert, count, members, B
 
 
 @gluon.constexpr_function
-def _single_job_layouts():
-    mfma = gl.amd.AMDMFMALayout(
-        version=4,
-        instr_shape=[16, 16, 128],
-        transposed=True,
-        warps_per_cta=[1, 4],
-        tiles_per_warp=[1, 4],
-    )
-    dot_a = gl.DotOperandLayout(operand_index=0, parent=mfma, k_width=16)
-    dot_b = gl.DotOperandLayout(operand_index=1, parent=mfma, k_width=16)
-    a_scale = gl.amd.cdna4.get_mfma_scale_layout(dot_a, [32, 8])
-    b_scale = gl.DistributedLinearLayout(
+def _single_job_scale_layout():
+    return gl.DistributedLinearLayout(
         [[16, 0]],
         [[1, 0], [2, 0], [4, 0], [8, 0], [0, 1], [0, 2]],
         [[32, 0], [64, 0]],
         [],
         [128, 4],
     )
-    return mfma, dot_a, dot_b, a_scale, b_scale
 
 
 def _route_tile_launch_metadata(grid, kernel, args):
@@ -503,16 +492,20 @@ def gluon_mxfp4_moe_stage1_route_tiles_gfx950(
         gl.static_assert(PACK_MEMBERS and PAIR_SCALES and not PREGROUPED)
         gl.static_assert(BLOCK_M == 32 and BLOCK_N == 256 and BLOCK_K == 256)
         gl.static_assert(gl.num_warps() == 4)
-        layouts: gl.constexpr = _single_job_layouts()
-    else:
-        layouts: gl.constexpr = _direct_mxfp4_mfma_layouts(
-            BLOCK_M, BLOCK_N, KS, gl.num_warps()
-        )
+    # Four neighboring MFMA tiles give each subgroup 64 columns, keeping
+    # SwiGLU and 32-value quantization groups within that subgroup.
+    layouts: gl.constexpr = _direct_mxfp4_mfma_layouts(
+        BLOCK_M,
+        BLOCK_N,
+        KS,
+        gl.num_warps(),
+        tiles_per_warp=[1, 4] if SINGLE_JOB else None,
+    )
     mfma: gl.constexpr = layouts[0]
     la: gl.constexpr = layouts[1]
     lb: gl.constexpr = layouts[2]
     lsa: gl.constexpr = layouts[3]
-    lsb: gl.constexpr = layouts[4]
+    lsb: gl.constexpr = _single_job_scale_layout() if SINGLE_JOB else layouts[4]
     am = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, la))[:, None]
     ak = gl.arange(0, KP, layout=gl.SliceLayout(0, la))[None, :]
     bk = gl.arange(0, KP, layout=gl.SliceLayout(1, lb))[:, None]

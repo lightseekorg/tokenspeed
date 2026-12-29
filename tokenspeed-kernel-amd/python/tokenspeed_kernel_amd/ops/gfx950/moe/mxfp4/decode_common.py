@@ -142,12 +142,15 @@ def _compact_mxfp4_scale_tile(expanded_layout, axis):
 
 
 @gluon.constexpr_function
-def _direct_mxfp4_mfma_layouts(m_dup, block_n, block_k_scale, num_warps):
+def _direct_mxfp4_mfma_layouts(
+    m_dup, block_n, block_k_scale, num_warps, tiles_per_warp=None
+):
     mfma = gl.amd.AMDMFMALayout(
         version=4,
         instr_shape=[16, 16, 128],
         transposed=True,
         warps_per_cta=[1, num_warps],
+        tiles_per_warp=tiles_per_warp,
     )
     dot_a = gl.DotOperandLayout(operand_index=0, parent=mfma, k_width=16)
     dot_b = gl.DotOperandLayout(operand_index=1, parent=mfma, k_width=16)
@@ -288,6 +291,8 @@ def _direct_mxfp4_load_weight_tile(
     """
     k_pack_b = kt * BLOCK_K_PACKED + bk
     if PAIR_N:
+        # Start the scale load before the weight load so their latency can
+        # overlap. Delaying it until the unpack slows the single-job tile.
         words = _direct_scale_words(
             w_scale_ptr, s_expert_off, n_cols_s, kt, bsk, stride_snb
         )

@@ -1334,13 +1334,16 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
             for panel, paired in ((s2, True), (offset, False)):
                 with patch.object(module.w2_precision_config, "b_mx_scale", panel):
                     warmup(128)
+                    destination.fill_(torch.nan)
                     with (
                         assert_no_triton_compile(*kernels),
                         patch.object(up, "run", wraps=up.run) as gate,
                         patch.object(down, "run", wraps=down.run) as proj,
                     ):
                         output, _, mapping = run_actual(destination)
+                    assert output.data_ptr() == destination.data_ptr()
                     if paired:
+                        assert torch.isfinite(output).all()
                         baseline = output.clone(), mapping.clone()
                     else:
                         assert torch.equal(
@@ -1357,11 +1360,13 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
                 unaligned = storage[1:].as_strided(s13.shape, s13.stride()).copy_(s13)
                 with patch.object(module.w13_precision_config, "b_mx_scale", unaligned):
                     warmup(128)
+                    destination.fill_(torch.nan)
                     with (
                         assert_no_triton_compile(*kernels),
                         patch.object(up, "run", wraps=up.run) as gate,
                     ):
                         output, _, mapping = run_actual(destination)
+                    assert output.data_ptr() == destination.data_ptr()
                     assert gate.call_count == 1
                     assert not gate.call_args.kwargs["SINGLE_JOB"]
                     assert not gate.call_args.kwargs["PAIR_SCALES"]
