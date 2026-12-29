@@ -257,6 +257,17 @@ std::int64_t CapacityModel::LcmBlocksNeededFor(std::span<const std::int64_t> gro
     return lcm_blocks;
 }
 
+std::int64_t CapacityModel::CarriedPromptLcmBlocks(std::int64_t token_limit) const {
+    const std::int64_t extent = token_limit + protectedTokens() + DraftWindowTokens(config_);
+    std::int64_t lcm_blocks = 0;
+    for (std::size_t i = 0; i < groups_.size(); ++i) {
+        const std::int64_t block_granularity = groups_[i].block_granularity;
+        lcm_blocks += ceilDiv(extent, block_granularity) + tailHandoverBlocks(i) + copyInReserveBlocks(i) +
+                      ceilDiv(config_.max_scheduled_tokens, block_granularity);
+    }
+    return lcm_blocks;
+}
+
 std::int32_t CapacityModel::MaxRequestTokenLimit(const SchedulerConfig& config) {
     // A request's token positions and the reservations past them are int32,
     // and they run past its token limit L (the prompt plus the generation

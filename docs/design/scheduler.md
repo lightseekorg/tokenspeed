@@ -553,12 +553,13 @@ carried prompt, the scheduler checks the 90% active-parent watermark with
 room for that prompt's full input (including cached pages it could pin),
 its generation or decode slot, whichever is larger, and another full chunk
 for the resident. The estimate includes overlap and draft windows, tail copy
-sources and destinations, and one parent per group page even for sliding
-windows. The estimate restricts sharing to ordinary Device KV groups and
-excludes replayable, State and L1 mapped Host groups. It reserves no pages
-itself. If the prefix hit changes or admission fails, a shortened chunk
-still counts against the round limit even when the space goes unused.
-Later capacity pressure can still cause retraction.
+sources and destinations (for a sliding window at most its lookback pages
+each), and one parent per group page even for sliding windows. The estimate
+restricts sharing to ordinary Device KV groups and excludes replayable, State
+and L1 mapped Host groups. It reserves no pages itself. If the prefix hit
+changes or admission fails, a shortened chunk still counts against the round
+limit even when the space goes unused. Later capacity pressure can still cause
+retraction.
 
 
 **New prompts retain submission order by default.**

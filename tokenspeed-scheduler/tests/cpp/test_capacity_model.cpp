@@ -219,6 +219,28 @@ TEST(CapacityModelTest, ConcurrentDemandCoversEveryAdmissibleSingleRequest) {
     }
 }
 
+TEST(CapacityModelTest, ACarriedPromptIsChargedItsWorkingSetAndAChunk) {
+    // The working set that the startup bound charges, plus a full chunk.
+    for (const bool disable_prefix_cache : {false, true}) {
+        const CapacityModel model{SizingConfig(Role::kFused, 64, /*chunk_tokens=*/128, /*decode_width=*/4,
+                                               /*overlap_depth=*/1, disable_prefix_cache, {Full("full", 64, 1)})};
+        for (const std::int32_t token_limit : {1, 64, 120, 121, 4096}) {
+            EXPECT_EQ(model.CarriedPromptLcmBlocks(token_limit),
+                      model.LcmBlocksNeededFor(model.SingleRequestGroupPages(token_limit)) + 2)
+                << "prefix_cache_off=" << disable_prefix_cache << " token_limit=" << token_limit;
+        }
+    }
+    // Every page counts as an LCM block of its own. A sliding group hands
+    // over its two lookback pages, not the four of a whole tail: 17 pages
+    // hold 1024 + 4 + 4 tokens and 2 the chunk.
+    const auto charge = [](CacheGroupConfig group) {
+        return CapacityModel{SizingConfig(Role::kFused, 256, 128, 4, 1, false, {std::move(group)})}
+            .CarriedPromptLcmBlocks(1024);
+    };
+    EXPECT_EQ(charge(Full("full", 64, 12)), 17 + 2 * 4 + 2);
+    EXPECT_EQ(charge(Sliding("swa", 64, 64, 12)), 17 + 2 * 2 + 2);
+}
+
 TEST(CapacityModelTest, ConcurrentDemandByKind) {
     SchedulerConfig cfg = SizingConfig(Role::kFused, 64, 8192, /*decode_width=*/4, /*overlap_depth=*/1, false,
                                        {Full("full", 64, 12), State("state", 1), Sliding("swa", 64, 128, 3)});

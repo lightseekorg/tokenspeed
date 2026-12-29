@@ -49,6 +49,7 @@
 #include "fsm/pd_events.h"
 #include "fsm/peer_events.h"
 #include "resource/allocator/req_pool_allocator.h"
+#include "scheduler/capacity_model.h"
 #include "scheduler/checkpoint_lineage.h"
 #include "scheduler/cache_event_sink.h"
 #include "scheduler/execution_event.h"
@@ -1055,6 +1056,7 @@ private:
     void scheduleDecodeBatch(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates);
 
     SchedulerConfig config_;
+    const CapacityModel capacity_model_;
     const CheckpointConfig checkpoints_;
     const std::shared_ptr<CheckpointProductionStats> checkpoint_stats_{std::make_shared<CheckpointProductionStats>()};
     std::unique_ptr<PrefillPolicy> prefill_policy_;

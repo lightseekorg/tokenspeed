@@ -97,6 +97,7 @@ Scheduler::Scheduler(const SchedulerConfig& config) : Scheduler(config, makeConf
 
 Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> prefill_policy)
     : config_{validated(std::move(config))},
+      capacity_model_{config_},
       checkpoints_{config_.ResolveCheckpoints()},
       prefill_policy_{std::move(prefill_policy)},
       req_pool_allocator_{config_.max_resident_requests},
@@ -134,11 +135,11 @@ Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> pref
     for (const CacheGroupConfig& group : config_.cache_groups) {
         cache_group_ids_.push_back(group.group_id);
     }
-    const CapacityModel capacity{config_};
-    max_single_request_tokens_ = capacity.MaxSingleRequestTokens(coordinator_.TotalLcmBlocks());
-    max_unbudgeted_request_tokens_ = capacity.MaxUnbudgetedRequestTokens(coordinator_.TotalLcmBlocks());
+    max_single_request_tokens_ = capacity_model_.MaxSingleRequestTokens(coordinator_.TotalLcmBlocks());
+    max_unbudgeted_request_tokens_ = capacity_model_.MaxUnbudgetedRequestTokens(coordinator_.TotalLcmBlocks());
     if (config_.kv_cache_proactive_eviction_watermark) {
-        const auto reference = capacity.ConcurrentGroupPages(max_single_request_tokens_, max_single_request_tokens_);
+        const auto reference =
+            capacity_model_.ConcurrentGroupPages(max_single_request_tokens_, max_single_request_tokens_);
         coordinator_.ConfigureEvictionWatermark(reference, *config_.kv_cache_proactive_eviction_watermark,
                                                 *config_.kv_cache_proactive_eviction_fraction);
     }
@@ -1001,15 +1002,14 @@ bool Scheduler::CanAbortBeforeAdmission(const std::string& id) const {
 
 std::vector<std::int64_t> Scheduler::AdmissionCapacityCurve(std::int32_t token_step) const {
     _assert(token_step > 0, "capacity curve step must be positive");
-    CapacityModel model(config_);
     const BlockPool& pool = coordinator_.Store().DevicePool();
     const std::int64_t total = coordinator_.TotalLcmBlocks();
     std::vector<std::int64_t> curve;
     for (std::int64_t tokens = 0; tokens < MaxSingleRequestTokens(); tokens += token_step) {
         const auto upper =
             static_cast<std::int32_t>(std::min<std::int64_t>(tokens + token_step, MaxSingleRequestTokens()));
-        const std::vector<std::int64_t> pages = model.SingleRequestGroupPages(upper);
-        std::int64_t needed = model.LcmBlocksNeededFor(pages);
+        const std::vector<std::int64_t> pages = capacity_model_.SingleRequestGroupPages(upper);
+        std::int64_t needed = capacity_model_.LcmBlocksNeededFor(pages);
         if (pool.HasL1MappedHostGroups() && total > 0) {
             for (const std::uint32_t group_id : pool.L1MappedHostGroups()) {
                 const std::int64_t group_total = pool.L1MappedHostBlockCount(group_id);
