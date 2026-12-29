@@ -276,9 +276,10 @@ and CUDA Graph replay.
 
 ## DCP local candidate selection
 
-`trtllm_cutedsl_dsa_decode_index_candidates_fp8` scores BF16 queries or the
-fused decode front's E4M3 ones, whose scales are folded into the weights
-(no `q_scales`, softmax scale 1), and declares `folded_query_weights`.
+`trtllm_cutedsl_dsa_decode_index_candidates_fp8` scores BF16 queries, E4M3
+ones with per-head scales (it folds them and the softmax scale into the
+weights), or the fused decode front's E4M3 ones, whose scales are already
+folded (no `q_scales`, softmax scale 1); it declares `folded_query_weights`.
 `dsa_decode_index_candidates_take_folded_fp8` tells a KVP decode whether the
 selected candidates take that written query, so it skips quantizing again.
 
