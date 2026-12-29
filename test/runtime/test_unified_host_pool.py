@@ -3065,7 +3065,7 @@ def test_all_independent_serving_arena_respects_max_total_tokens_cap() -> None:
         reserved_tokens=8,
         topk=16,
         queries=1,
-        host_budget_bytes=8192,
+        host_budget_bytes=max(8192, 2 * mmap.PAGESIZE),
         overlap=False,
         cyclic_tokens=0,
         selection_consumers=(),
