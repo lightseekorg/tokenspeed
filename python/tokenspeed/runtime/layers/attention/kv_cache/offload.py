@@ -134,9 +134,9 @@ def _is_contiguous_strides(shape: tuple[int, ...], strides: tuple[int, ...]) -> 
 
 
 def _validate_offload_host_tensor(
-    host: torch.Tensor, row_shape: tuple[int, ...]
+    host: torch.Tensor, row_shape: tuple[int, ...], *, require_pinned: bool = True
 ) -> None:
-    if host.device.type != "cpu" or not host.is_pinned():
+    if host.device.type != "cpu" or (require_pinned and not host.is_pinned()):
         raise ValueError("offloaded fields require contiguous pinned host rows")
     if tuple(host.shape[1:]) == row_shape:
         if not host.is_contiguous():
@@ -144,9 +144,9 @@ def _validate_offload_host_tensor(
         return
     if host.ndim == len(row_shape) + 2 and tuple(host.shape[2:]) == row_shape:
         page_tokens = int(host.shape[1])
-        if page_tokens <= 0 or (page_tokens & (page_tokens - 1)) != 0:
+        if page_tokens <= 0:
             raise ValueError(
-                "paged offloaded host tensor requires power-of-two page_tokens, "
+                "paged offloaded host tensor requires positive page_tokens, "
                 f"got {page_tokens}"
             )
         page_elems = page_tokens * math.prod(row_shape)
@@ -181,11 +181,14 @@ class SparseKVOffload:
         self.execution_stream: torch.cuda.Stream | None = None
 
         host_owner = arena if host_storage is None else host_storage
+        require_pinned = torch.device(arena.device).type != "cpu"
         validated = []
         for workspace in workspaces:
             name = workspace.field_id
             host = host_owner.field(name)
-            _validate_offload_host_tensor(host, tuple(workspace.row_shape))
+            _validate_offload_host_tensor(
+                host, tuple(workspace.row_shape), require_pinned=require_pinned
+            )
             validated.append((name, workspace, host))
 
         # Persistent hot KV and residency metadata belong to the kv_cache

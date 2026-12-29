@@ -30,8 +30,11 @@ import json
 import math
 import mmap
 import os
+import subprocess
+import sys
 from contextlib import contextmanager
 from dataclasses import replace
+from pathlib import Path
 from test.ci_system.ci_register import register_cuda_ci
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -297,7 +300,7 @@ def _fake_exec_env():
 
 
 @contextmanager
-def _hybrid_arena():
+def _hybrid_arena(*, enable_memory_saver: bool = False):
     P, D = 64, 576
     kda, full, swa = (
         _spec("kda_state", "state"),
@@ -371,7 +374,7 @@ def _hybrid_arena():
         plan,
         "cuda:0",
         cache_group_specs=specs,
-        enable_memory_saver=False,
+        enable_memory_saver=enable_memory_saver,
         storage_plan=st_mod.plan_cache_storage(
             plan, specs, offload=bound, device="cuda:0"
         ),
@@ -413,6 +416,9 @@ class _CpuOffStub:
     def __init__(self, arena, _cfg, *, workspaces, host_storage=None):
         self.device_nbytes = arena.storage_plan.persistent_workspace_bytes
         self.write_stream = self.prefetch_stream = None
+
+    def synchronize(self) -> None:
+        pass
 
 
 class _FakeWOp:
@@ -1084,6 +1090,19 @@ def test_device_ordering_copy_partition_zero_restore_reset_and_warmup() -> None:
         ("zero", ["dsa_index"]),
         ("zero_byte_ranges", [(0, 16384)], "cuda:0"),
     ]
+    calls.clear()
+    with (
+        patch.object(arena_mod, "can_use_cute_host_byte_ops", return_value=True),
+        patch.object(
+            kvcache_ops,
+            "zero_byte_ranges",
+            side_effect=lambda _b, r, *, device: calls.append(
+                ("zero_byte_ranges", r, device)
+            ),
+        ),
+    ):
+        me_mod.ModelExecutor.warm_unified_host_zero_kernel(st_ex)
+    assert calls == [("zero_byte_ranges", [(0, 16384)], "cuda:0")]
 
 
 @pytest.mark.skipif(not _is_hopper_plus(), reason="requires NVIDIA SM90+ CUDA")
@@ -1328,6 +1347,114 @@ def test_unified_host_sleep_wake_ownership_and_memory_saver_guard() -> None:
         ServerArgs(**common, kvstore_storage_backend="mooncake")
     assert ServerArgs(**common).enable_memory_saver
 
+    # Weights-only sleep fails closed when PD transfer is live and unified HostPool
+    # is tracked in HostCacheSleep before KV release.
+    class _WeightMemStub:
+        policy = "cpu_backup"
+
+        def __init__(self, *, kv_released: bool) -> None:
+            self.kv_released = kv_released
+
+        def mark_kv_released(self) -> None:
+            self.kv_released = True
+
+        def release(self, op) -> None:
+            op()
+
+    class _TrackedBacking:
+        def __init__(self) -> None:
+            self._state = "pinned"
+            self.released = False
+
+        def release(self, *, synchronized: bool = False) -> bool:
+            del synchronized
+            self.released = True
+            self._state = "released"
+            return True
+
+    class _UnifiedStorageHolder:
+        def __init__(self, backing) -> None:
+            self._registered_backing = backing
+
+    class _AdapterStub:
+        def pause(self, *, tag: str) -> None:
+            del tag
+
+        def resume(self, *, tag: str) -> None:
+            del tag
+
+    class _PoolHolder:
+        def __init__(self, arena) -> None:
+            self.arena = arena
+
+    pd_trace: list = []
+    tracked_backing = _TrackedBacking()
+    sleep_mgr = ha_mod.HostCacheSleep(None)
+    sleep_mgr.track(tracked_backing)
+    assert sleep_mgr.tracks(tracked_backing)
+    guard_arena = _stub_arena(
+        unified_host_storage=_UnifiedStorageHolder(tracked_backing),
+        synchronize=lambda: None,
+        release_host_storage=lambda *, synchronized=False: None,
+    )
+    weight_mem = _WeightMemStub(kv_released=False)
+    pd_handle = _stub_handle(
+        pd_trace,
+        l2=_stub_l2(
+            l2_tier_enabled=True,
+            release_host_cache_on_sleep=True,
+            write_stream=_TraceStream("l2.w", pd_trace),
+            load_stream=_TraceStream("l2.l", pd_trace),
+        ),
+        host_cache_sleep=sleep_mgr,
+        kv_transfer=_StubPeer(pd_trace),
+        pool=_PoolHolder(guard_arena),
+        weight_memory=weight_mem,
+    )
+    with pytest.raises(RuntimeError, match="Release KV before releasing weights"):
+        pd_handle.release_weights(_AdapterStub())
+    assert not tracked_backing.released
+    pd_handle.prepare_kv_release()
+    assert weight_mem.kv_released
+    pd_handle.release_weights(_AdapterStub())
+    assert tracked_backing.released
+
+    # ServerArgs exclusivity for unified HostPool and non-retracting role reset.
+    uhp_base = dict(
+        model="x",
+        enable_kvstore=True,
+        kv_offload_config=dict(
+            layers=[1],
+            hot_tokens=64,
+            host_gb=1.0,
+            overlap=False,
+            independent_host_groups=True,
+        ),
+    )
+    with pytest.raises(ValueError, match="--kvstore-huffman-config"):
+        ServerArgs(**uhp_base, kvstore_huffman_config="{}")
+    with pytest.raises(ValueError, match="--prefix-cache-evict-policy gds"):
+        ServerArgs(
+            **uhp_base,
+            prefix_cache_evict_policy="gds",
+            prefix_cache_gds_prefill_cost=[1.0, 0.0],
+        )
+    with pytest.raises(ValueError, match="--kvstore-evict-tail-checkpoints-first"):
+        ServerArgs(
+            **uhp_base,
+            kvstore_write_policy="write_back",
+            kvstore_evict_tail_checkpoints_first=True,
+        )
+    prefill_args = ServerArgs(
+        model="x",
+        disaggregation_mode="prefill",
+        retraction_snapshot_max_requests=4,
+    )
+    assert (
+        prefill_args.retraction_snapshot_max_requests == 0
+        and prefill_args._retraction_snapshot_max_requests_explicit is False
+    )
+
 
 def test_arena_cross_stream_sync_numa_ranks_and_int32_clamping() -> None:
     tr = []
@@ -1379,6 +1506,18 @@ def test_arena_cross_stream_sync_numa_ranks_and_int32_clamping() -> None:
             *[f"{s}.wait_stream(cur)" for s in streams],
         ]
         tr.clear()
+        ar._zero_unified_host_blocks(
+            st, {"full": np.array([2], dtype=np.int32)}, sync_l2_streams=False
+        )
+        assert tr == [
+            "cur.wait_stream(off.w)",
+            "cur.wait_stream(off.p)",
+            ("cute.zero", [(64, 64)], "cuda:0"),
+            "off.w.wait_stream(cur)",
+            "off.p.wait_stream(cur)",
+            "l2.w.wait_stream(cur)",
+        ]
+        tr.clear()
         ar._copy_unified_host_blocks(st, {"full": np.array([[1, 2]], dtype=np.int32)})
         assert tr == [*drains, ("cpu.copy", ["full"])]
     with (
@@ -1388,9 +1527,107 @@ def test_arena_cross_stream_sync_numa_ranks_and_int32_clamping() -> None:
         tr.clear()
         ar._zero_unified_host_blocks(st, {"full": np.array([2], dtype=np.int32)})
         assert tr == [*drains, ("cpu.zero", ["full"])]
+        tr.clear()
+        ar._zero_unified_host_blocks(
+            st, {"full": np.array([2], dtype=np.int32)}, sync_l2_streams=False
+        )
+        assert tr == [
+            "cur.synchronize",
+            "off.w.synchronize",
+            "off.p.synchronize",
+            ("cpu.zero", ["full"]),
+        ]
     del l2
     gc.collect()
     assert ar._bound_host_cache_executor() is None
+
+    # ModelExecutor.zero_cache_pages forwards sync_l2_streams=False to real CachePool.
+    from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
+
+    recorded_zero: list[tuple[dict[str, list[int]], bool]] = []
+
+    class _RecordingCachePool(CachePool):
+        requires_page_zeroing = True
+
+        def __init__(self) -> None:
+            self.arena = ar
+
+        def zero_new_blocks(
+            self,
+            new_page_ids,
+            *,
+            sync_l2_streams: bool = True,
+        ) -> None:
+            recorded_zero.append(
+                (
+                    {k: [int(x) for x in v] for k, v in new_page_ids.items()},
+                    sync_l2_streams,
+                )
+            )
+
+        def get_key_buffer(self, layer_id: int) -> torch.Tensor:
+            raise NotImplementedError
+
+        def get_value_buffer(self, layer_id: int) -> torch.Tensor:
+            raise NotImplementedError
+
+        def get_kv_buffer(self, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]:
+            raise NotImplementedError
+
+        def set_kv_buffer(self, layer, loc, cache_k, cache_v) -> None:
+            raise NotImplementedError
+
+    class _GroupSpecStub:
+        def __init__(self, group_id: str) -> None:
+            self.group_id = group_id
+            self.shard_count = 1
+
+    class _ContractStub:
+        def __init__(self) -> None:
+            self.group_specs = (_GroupSpecStub("full"),)
+            self.virtual_block_counts = {"full": 16}
+
+    class _NullStream:
+        def wait_stream(self, _other) -> None:
+            pass
+
+    class _ZeroExecutorStub:
+        def __init__(self) -> None:
+            self.token_to_kv_pool = _RecordingCachePool()
+            self.draft_token_to_kv_pool = None
+            self.device = "cpu"
+            self.default_stream = _NullStream()
+            self.execution_stream = _NullStream()
+            self._cache_runtime_contract = _ContractStub()
+            self._cache_kvp_rank = 0
+
+    me_mod.ModelExecutor.zero_cache_pages(_ZeroExecutorStub(), {"full": [2, 5]})
+    assert recorded_zero == [({"full": [2, 5]}, False)]
+
+    # Non-CPU HostDramAllocator with register_chunk_bytes=0 accounts for pinned_host_bytes.
+    gpu_alloc = ha_mod.HostDramAllocator(
+        device="cuda:0",
+        numa_node=None,
+        register_chunk_bytes=0,
+        register_serialize=False,
+    )
+    with (
+        patch.object(
+            gpu_alloc, "available_rank_bytes", return_value=(16 << 20, "host")
+        ),
+        patch.object(lanes_mod, "_pinned_rounding_limit_bytes", return_value=None),
+    ):
+        # 6 MiB budget with 512 KiB blocks: power-of-two pinned rounding caps total
+        # (including 4095 B alignment padding) at 4 MiB -> 7 total = 6 live parents.
+        pinned_budget = gpu_alloc.resolve_num_lcm_blocks(
+            lcm_block_bytes=512 << 10,
+            explicit_budget_bytes=6 << 20,
+            headroom_bytes=0,
+            reserve_null_parent=True,
+            max_packing=1,
+        )
+        assert pinned_budget.num_host_lcm_blocks == 6
+        assert pinned_budget.allocated_bytes == 4 << 20
 
     # int32 max_packing cap + shard_count packing + ranks_per_numa + token_capacity clamp.
     alloc = ha_mod.HostDramAllocator(
@@ -1702,18 +1939,60 @@ def test_layout_combine_coupled_rejection_and_all_independent_zero_reserve() -> 
         dev_mod._retraction_pool_request(derived_args, coupled_contract, **coupled_kw)
 
 
-@pytest.mark.skipif(not CUDA_AVAILABLE, reason="requires CUDA")
-def test_cuda_real_unified_sleep_wake_repeated_cycles() -> None:
-    """Real CacheArena + HostCacheExecutor + DeviceHandle repeated KV-only and full sleep/wake."""
-    if not _is_hopper_plus():
-        pytest.skip("requires NVIDIA SM90+ CUDA")
+def _cuda_address_mapped(address: int) -> bool:
+    from cuda.bindings import driver
+
+    location = driver.CUmemLocation()
+    location.type = driver.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
+    location.id = torch.cuda.current_device()
+    status, flags = driver.cuMemGetAccess(location, address)
+    if status == driver.CUresult.CUDA_ERROR_INVALID_VALUE:
+        return False
+    assert status == driver.CUresult.CUDA_SUCCESS, (status, flags)
+    return flags == driver.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+
+
+def _check_cuda_real_unified_sleep_wake_repeated_cycles() -> None:
+    class _EmptyModel:
+        def modules(self):
+            return ()
+
+    class _ModelRunnerStub:
+        def __init__(self) -> None:
+            self.model = _EmptyModel()
+
+    class _ModelExecStub:
+        def __init__(self, *, pool, arena, default_stream, execution_stream) -> None:
+            self.device = "cuda:0"
+            self.device_module = torch.cuda
+            self.execution_stream = execution_stream
+            self.default_stream = default_stream
+            self.token_to_kv_pool = pool
+            self.draft_token_to_kv_pool = None
+            self.attn_backend = None
+            self.model_runner = _ModelRunnerStub()
+            self.draft_model_runner = None
+            self._arena = arena
+
+        def complete_pending_drafting(self) -> None:
+            pass
+
+        def release_attention_forward_caches(self) -> None:
+            pass
+
+        def synchronize(self) -> None:
+            self.execution_stream.synchronize()
+            self.default_stream.synchronize()
+            self._arena.synchronize()
 
     def _run_cycles(*, l2_on: bool, rel_sleep: bool, full_sleep: bool) -> None:
+        gc.collect()
         torch.cuda.empty_cache()
         torch.cuda.synchronize()
-        with _hybrid_arena() as arena:
+        with _hybrid_arena(enable_memory_saver=True) as arena:
             st = arena.unified_host_storage
             assert st is not None and st._registered_backing is not None
+            saver = arena.memory_saver_adapter
             pool = _ArenaPoolView(arena)
             pool.clear_kv_buffers = (
                 lambda *, freshly_restored_host_regions=frozenset(): arena.clear(
@@ -1732,26 +2011,14 @@ def test_cuda_real_unified_sleep_wake_repeated_cycles() -> None:
                 unified_snapshot_storage=True,
                 host_primary_group_ids=("full_attention",),
             )
-            arena.bind_host_cache_executor(ex)
+            assert arena._bound_host_cache_executor() is ex
             ds = torch.cuda.default_stream("cuda:0")
             exec_stream = torch.cuda.Stream()
-            model_ex = SimpleNamespace(
-                device="cuda:0",
-                device_module=torch.cuda,
-                execution_stream=exec_stream,
+            model_ex = _ModelExecStub(
+                pool=pool,
+                arena=arena,
                 default_stream=ds,
-                token_to_kv_pool=pool,
-                draft_token_to_kv_pool=None,
-                attn_backend=None,
-                model_runner=SimpleNamespace(model=SimpleNamespace(modules=lambda: ())),
-                draft_model_runner=None,
-                complete_pending_drafting=lambda: None,
-                release_attention_forward_caches=lambda: None,
-                synchronize=lambda: (
-                    exec_stream.synchronize(),
-                    ds.synchronize(),
-                    arena.synchronize(),
-                ),
+                execution_stream=exec_stream,
             )
             dh = dev_mod.DeviceHandle(
                 model_ex,
@@ -1759,11 +2026,21 @@ def test_cuda_real_unified_sleep_wake_repeated_cycles() -> None:
                 host_cache_sleep=ex.sleep_buffers,
                 fence_l2_transfers_before_forward=False,
             )
-            noop_adapter = SimpleNamespace(
-                pause=lambda *, tag: None, resume=lambda *, tag: None
-            )
             kf = arena.field("layer.0.recurrent_state")
             f1 = st.field("layer.1.latent_kv")
+            device_tensors = [
+                *arena.regions.values(),
+                *(
+                    buf
+                    for state in arena.offload.fields.values()
+                    for buf in state.device_buffers
+                    if buf.numel() > 0
+                ),
+            ]
+            device_addresses = [t.data_ptr() for t in device_tensors]
+            assert device_addresses and all(
+                _cuda_address_mapped(addr) for addr in device_addresses
+            )
             orig_ptrs = (
                 st._full_buffer.data_ptr(),
                 st.host_buffer.data_ptr(),
@@ -1771,6 +2048,7 @@ def test_cuda_real_unified_sleep_wake_repeated_cycles() -> None:
             )
             orig_chunks = len(st.cuda_registration_chunks())
             assert orig_chunks > 0 and st.host_buffer.is_pinned()
+            gc.collect()
             torch.cuda.empty_cache()
             base_alloc = torch.cuda.memory_allocated("cuda:0")
 
@@ -1794,38 +2072,69 @@ def test_cuda_real_unified_sleep_wake_repeated_cycles() -> None:
                             and len(st.cuda_registration_chunks()) == orig_chunks
                         )
 
-                    if full_sleep:
-                        dh.release_weights(noop_adapter)
-                        if l2_on and rel_sleep:
-                            assert (
-                                not st.host_buffer.is_pinned()
-                                and st.cuda_registration_chunks() == ()
-                            )
-                        elif l2_on and not rel_sleep:
-                            assert (
-                                st.host_buffer.is_pinned()
-                                and len(st.cuda_registration_chunks()) == orig_chunks
-                            )
-                        dh.resume_weights(noop_adapter)
-                        if l2_on and rel_sleep:
-                            assert (
-                                st.host_buffer.is_pinned()
-                                and len(st.cuda_registration_chunks()) == orig_chunks
-                            )
+                    weights_paused = False
+                    saver.pause(tag="kv_cache")
+                    try:
+                        if full_sleep:
+                            dh.release_weights(saver)
+                            weights_paused = True
+                            if l2_on and rel_sleep:
+                                assert (
+                                    not st.host_buffer.is_pinned()
+                                    and st.cuda_registration_chunks() == ()
+                                )
+                            elif l2_on and not rel_sleep:
+                                assert (
+                                    st.host_buffer.is_pinned()
+                                    and len(st.cuda_registration_chunks())
+                                    == orig_chunks
+                                )
 
-                    restored = dh.before_kv_resume()
-                    assert restored == (
-                        {"unified_host_storage"} if expect_released_in_kv else set()
-                    )
-                    assert (
-                        st._full_buffer.data_ptr(),
-                        st.host_buffer.data_ptr(),
-                        f1.data_ptr(),
-                    ) == orig_ptrs
-                    assert (
-                        st.host_buffer.is_pinned()
-                        and len(st.cuda_registration_chunks()) == orig_chunks
-                    )
+                        gc.collect()
+                        torch.cuda.empty_cache()
+                        ordinary_bytes = sum(
+                            seg["total_size"]
+                            for seg in torch.cuda.memory_snapshot()
+                            if seg["device"] == torch.cuda.current_device()
+                            and tuple(seg["segment_pool_id"]) == (0, 0)
+                        )
+                        assert (
+                            ordinary_bytes == 0
+                        ), f"cycle {cycle}: ordinary bytes={ordinary_bytes}"
+                        assert not any(
+                            _cuda_address_mapped(addr) for addr in device_addresses
+                        ), f"cycle {cycle}: kv_cache device region remained mapped"
+
+                        if full_sleep:
+                            dh.resume_weights(saver)
+                            weights_paused = False
+                            if l2_on and rel_sleep:
+                                assert (
+                                    st.host_buffer.is_pinned()
+                                    and len(st.cuda_registration_chunks())
+                                    == orig_chunks
+                                )
+
+                        restored = dh.before_kv_resume()
+                        assert restored == (
+                            {"unified_host_storage"} if expect_released_in_kv else set()
+                        )
+                        assert (
+                            st._full_buffer.data_ptr(),
+                            st.host_buffer.data_ptr(),
+                            f1.data_ptr(),
+                        ) == orig_ptrs
+                        assert (
+                            st.host_buffer.is_pinned()
+                            and len(st.cuda_registration_chunks()) == orig_chunks
+                        )
+                    finally:
+                        if weights_paused:
+                            dh.resume_weights(saver)
+                        saver.resume(tag="kv_cache")
+
+                    assert [t.data_ptr() for t in device_tensors] == device_addresses
+                    assert all(_cuda_address_mapped(addr) for addr in device_addresses)
 
                     dh.finish_kv_resume(
                         synchronize_before_registration=True,
@@ -1837,6 +2146,7 @@ def test_cuda_real_unified_sleep_wake_repeated_cycles() -> None:
                         assert f1[1].eq(sentinel).all()
                     else:
                         assert f1[1].eq(0).all()
+                    gc.collect()
                     torch.cuda.empty_cache()
                     assert torch.cuda.memory_allocated("cuda:0") == base_alloc
             finally:
@@ -1845,6 +2155,25 @@ def test_cuda_real_unified_sleep_wake_repeated_cycles() -> None:
     _run_cycles(l2_on=False, rel_sleep=False, full_sleep=False)
     _run_cycles(l2_on=True, rel_sleep=False, full_sleep=False)
     _run_cycles(l2_on=True, rel_sleep=True, full_sleep=True)
+
+
+@pytest.mark.skipif(not _is_hopper_plus(), reason="requires NVIDIA SM90+ CUDA")
+def test_cuda_real_unified_sleep_wake_repeated_cycles() -> None:
+    """Real CacheArena + HostCacheExecutor + DeviceHandle repeated KV-only and full sleep/wake."""
+    memory_saver = pytest.importorskip("torch_memory_saver")
+    with memory_saver.configure_subprocess():
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from test.runtime.test_unified_host_pool import "
+                "_check_cuda_real_unified_sleep_wake_repeated_cycles; "
+                "_check_cuda_real_unified_sleep_wake_repeated_cycles()",
+            ],
+            cwd=Path(__file__).resolve().parents[2],
+            check=True,
+            timeout=180,
+        )
 
 
 def test_unified_snapshots_decode_reserve_and_pure_dma_fencing() -> None:
@@ -1857,16 +2186,27 @@ def test_unified_snapshots_decode_reserve_and_pure_dma_fencing() -> None:
         shared_l2_config=None,
         release_snapshot_on_sleep=False,
         release_host_cache_on_sleep=False,
+        prefix_cache_evict_policy="lru",
+        evict_host_tail_checkpoints_first=False,
     )
     assert dev_mod._use_unified_snapshot_storage(**bkw)
-    for ov in (
-        dict(snapshot_pool=RetractionPoolRequest(2.0, None, 8, 0)),
+    shared_rejects = (
         dict(snapshot_pool=NO_SNAP),
         dict(huffman_config=object()),
         dict(shared_l2_config="{}"),
         dict(release_snapshot_on_sleep=True, release_host_cache_on_sleep=False),
+        dict(prefix_cache_evict_policy="gds"),
+        dict(evict_host_tail_checkpoints_first=True),
+    )
+    for ov in (
+        dict(snapshot_pool=RetractionPoolRequest(2.0, None, 8, 0)),
+        *shared_rejects,
     ):
         assert not dev_mod._use_unified_snapshot_storage(**{**bkw, **ov})
+    uhp_bkw = {**bkw, "unified_host_storage": object(), "enable_kvstore": False}
+    assert dev_mod._use_unified_snapshot_storage(**uhp_bkw)
+    for ov in shared_rejects:
+        assert not dev_mod._use_unified_snapshot_storage(**{**uhp_bkw, **ov})
     assert (
         dev_mod._compute_retraction_parent_reserve(
             host_cache_executor=_stub_l2(
@@ -2609,6 +2949,567 @@ def test_explicit_unified_host_storage_and_fail_closed_guards(monkeypatch) -> No
             storage_plan=storage,
         )
     assert live.unified_host_storage is not None
+
+
+@pytest.mark.skipif(not _is_hopper_plus(), reason="requires NVIDIA SM90+ CUDA")
+def test_cuda_admission_host_zero_does_not_wait_on_unrelated_l2_write() -> None:
+    """Admission zeroing (sync_l2_streams=False) overlaps unrelated pinned L2 writes."""
+    with _hybrid_arena() as arena:
+        st = arena.unified_host_storage
+        assert st is not None
+        pool = _ArenaPoolView(arena)
+        ex = _make_ex(
+            pool,
+            l2_tier=True,
+            release_host_cache_on_sleep=False,
+            release_snapshot_on_sleep=False,
+            snapshot_pool=NO_SNAP,
+            slot_state_exporters=None,
+            block_alignment=1,
+            host_storage=st,
+            unified_snapshot_storage=False,
+            host_primary_group_ids=("full_attention",),
+        )
+        try:
+            assert arena._bound_host_cache_executor() is ex
+            f1 = st.field("layer.1.latent_kv")
+            f2 = st.field("layer.2.latent_kv")
+            f1[2].fill_(6.25)
+            f2[2].fill_(7.25)
+            ds = torch.cuda.default_stream("cuda:0")
+            with patch.object(l2_mod.Cache, "WriteBackOp", _FakeWOp):
+                # Warm both the pinned write lane and CuTeDSL zero kernel so
+                # neither triggers a device sync during the overlap window.
+                ex.submit_write_backs(
+                    [_FakeWOp(1, [0], [1], [1], pinned=True)],
+                    prerequisite_stream=ds,
+                    fence_stream=ds,
+                )
+                with torch.cuda.stream(ds):
+                    arena.zero_blocks(
+                        {"full_attention": np.asarray([3], dtype=np.int32)},
+                        sync_l2_streams=False,
+                    )
+                torch.cuda.synchronize()
+                assert [int(e.op_id) for e in ex.poll_results()] == [1]
+
+                l2_sleep_done = torch.cuda.Event()
+                with torch.cuda.stream(ex.write_stream):
+                    torch.cuda._sleep(400_000_000)
+                ex.submit_write_backs(
+                    [_FakeWOp(2, [0], [1], [1], pinned=True)],
+                    prerequisite_stream=ds,
+                    fence_stream=ds,
+                )
+                l2_sleep_done.record(ex.write_stream)
+
+                zero_done = torch.cuda.Event()
+                with torch.cuda.stream(ds):
+                    arena.zero_blocks(
+                        {"full_attention": np.asarray([2], dtype=np.int32)},
+                        sync_l2_streams=False,
+                    )
+                    zero_done.record(ds)
+                zero_done.synchronize()
+                assert l2_sleep_done.query() is False
+                assert f1[2].eq(0).all() and f2[2].eq(0).all()
+                ex.write_stream.synchronize()
+                assert l2_sleep_done.query() is True
+                assert [int(e.op_id) for e in ex.poll_results()] == [2]
+        finally:
+            ex.shutdown()
+
+
+def test_all_independent_serving_arena_respects_max_total_tokens_cap() -> None:
+    """All-Host unified pool honors recipe --max-total-tokens across arena, L2 & C++ Scheduler."""
+    from tokenspeed_engine.scheduler import (
+        ExecutionEvent,
+        ForwardEvent,
+        RequestSpec,
+        Scheduler,
+    )
+
+    from tokenspeed.runtime.engine.scheduler_utils import (
+        pool_to_cache_groups,
+        scheduler_cache_geometry_from_pool,
+    )
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.base import CacheRecipe
+
+    class _MappingStub:
+        has_pp = False
+        pp_size = 1
+
+    class _ServerArgsStub:
+        def __init__(self, *, max_total_tokens: int) -> None:
+            self.disaggregation_mode = "null"
+            self.chunked_prefill_size = 512
+            self.enable_prefix_caching = True
+            self.enable_qsa_prefill_bf16_scratch = False
+            self.max_total_tokens = max_total_tokens
+            self.enable_memory_saver = False
+            self.mapping = _MappingStub()
+
+    class _ModelConfigStub:
+        num_attention_layers = 1
+
+    class _AttnConfigStub:
+        device = "cpu"
+        max_bs = 4
+        max_resident_requests = 4
+        context_len = 512
+
+    group = _spec("full_attention", "full_history", 64)
+    policy = KVOffloadPolicy(
+        field_ids=("layer.0.kv",),
+        hot_tokens=64,
+        reserved_tokens=8,
+        topk=16,
+        queries=1,
+        host_budget_bytes=8192,
+        overlap=False,
+        cyclic_tokens=0,
+        selection_consumers=(),
+        independent_group_ids=("full_attention",),
+        require_registered_host=False,
+    )
+
+    class _AllIndependentRecipe(CacheRecipe):
+        family = "all_indep_cap"
+        max_padding_fraction = 1.0
+
+        @property
+        def layer_types(self) -> tuple[str, ...]:
+            return ("full_attention",)
+
+        @property
+        def prefix_granularity(self) -> int:
+            return 64
+
+        def groups(self):
+            return (
+                (
+                    group,
+                    (
+                        plan_mod.CacheFieldSpec(
+                            "layer.0.kv",
+                            "host.layer.0.kv",
+                            (64, 4),
+                            "bfloat16",
+                            exact_page_stride=True,
+                        ),
+                    ),
+                ),
+            )
+
+        def packing(self, groups):
+            del groups
+            return {"full_attention": 1}
+
+        def offload_policy(self):
+            return policy
+
+    setup = _AllIndependentRecipe(
+        server_args=_ServerArgsStub(max_total_tokens=256),
+        model_config=_ModelConfigStub(),
+        attn_config=_AttnConfigStub(),
+        draft_model_config=None,
+        draft_attn_config=None,
+        cache_budget_bytes=1 << 24,
+        decode_input_tokens=1,
+        overlap_schedule_depth=0,
+        probe_batch_rows=None,
+    ).setup()
+    spec = setup.spec
+    assert spec.memory_plan.group("full_attention").page_count == 5
+
+    with patch.object(arena_mod, "SparseKVOffload", _CpuOffStub):
+        arena = arena_mod.CacheArena(
+            spec.memory_plan,
+            "cpu",
+            cache_group_specs=spec.cache_group_specs,
+            token_capacity=spec.token_capacity,
+            storage_plan=spec.storage_plan,
+            host_headroom_bytes=0,
+        )
+    assert arena.unified_host_storage is not None
+    assert arena.unified_host_storage.num_host_lcm_blocks == 4
+    assert arena.runtime_contract.group_page_counts["full_attention"] == 5
+    assert arena.runtime_contract.token_capacity == 256
+
+    pool = _ArenaPoolView(arena)
+    with _fake_exec_env():
+        ex = _make_ex(
+            pool,
+            l2_tier=False,
+            snapshot_pool=NO_SNAP,
+            slot_state_exporters=None,
+            block_alignment=1,
+            host_storage=arena.unified_host_storage,
+            unified_snapshot_storage=False,
+            host_primary_group_ids=("full_attention",),
+        )
+    assert ex.num_host_pages == 5
+
+    geom = scheduler_cache_geometry_from_pool(pool)
+    sched_cfg = make_config(
+        **_sched_kw(
+            num_device_pages=geom.num_device_pages,
+            max_scheduled_tokens=512,
+            max_batch_size=4,
+            max_resident_requests=4,
+            prefix_granularity=64,
+            num_host_pages=ex.num_host_pages,
+            disable_l2_cache=True,
+            num_snapshot_pages=1,
+            max_retracted_requests=0,
+            host_group_packing=ex.host_group_packing,
+            cache_groups=pool_to_cache_groups(pool),
+        )
+    )
+    scheduler = Scheduler(sched_cfg)
+    assert scheduler.host_pool_total_blocks() == 4
+    assert scheduler.cache_group_total_pages("full_attention") == 5
+    assert scheduler.cache_group_available_pages("full_attention") == 4
+    assert scheduler.max_single_request_tokens() == 128
+
+    req_over = RequestSpec()
+    req_over.request_id = "r_over"
+    req_over.tokens = list(range(1, 192))
+    req_over.max_new_tokens = 1
+    with pytest.raises(ValueError, match="exceeds cache capacity"):
+        scheduler.submit_requests([req_over])
+
+    reqs = []
+    for idx, base in enumerate((1, 1001, 2001), start=1):
+        req = RequestSpec()
+        req.request_id = f"r{idx}"
+        req.tokens = list(range(base, base + 127))  # 2 pages each; 3 reqs = 6 > 4 live
+        req.max_new_tokens = 1
+        reqs.append(req)
+    scheduler.submit_requests(reqs)
+
+    first = scheduler.next_execution_plan()
+    first_ids = list(first.forward[0].request_ids)
+    assert 1 <= len(first_ids) <= 2
+    assert "r3" not in first_ids
+    ev = ExecutionEvent()
+    for rid in first_ids:
+        done = ForwardEvent.ExtendResult()
+        done.request_id = rid
+        done.tokens = [999]
+        ev.add_event(done)
+        fin = ForwardEvent.Finish()
+        fin.request_id = rid
+        ev.add_event(fin)
+    scheduler.advance(ev)
+
+    seen = set(first_ids)
+    for _ in range(3):
+        plan = scheduler.next_execution_plan()
+        if not plan.forward:
+            break
+        batch_ids = list(plan.forward[0].request_ids)
+        seen.update(batch_ids)
+        ev = ExecutionEvent()
+        for rid in batch_ids:
+            done = ForwardEvent.ExtendResult()
+            done.request_id = rid
+            done.tokens = [999]
+            ev.add_event(done)
+            fin = ForwardEvent.Finish()
+            fin.request_id = rid
+            ev.add_event(fin)
+        scheduler.advance(ev)
+    assert seen == {"r1", "r2", "r3"}
+
+
+def test_cpu_unpinned_storage_blob_arena_and_init_rollback_guards() -> None:
+    """CPU backend allocates unpinned Host storage/blobs cleanly; init failures roll back."""
+    spec = _spec("full_attention", "full_history", 16)
+    layout = _tlayout([("full_attention", [("l0", 16 * 32 * 2)])], n=2)
+    cpu_storage = hs_mod.HostCacheStorage(
+        layout,
+        group_specs=(spec,),
+        num_host_lcm_blocks=2,
+        block_alignment=1,
+        align_host_buffer=True,
+        register_chunk_bytes=0,
+        register_serialize=False,
+        numa_node=None,
+        host_primary_group_ids=("full_attention",),
+        device="cpu",
+    )
+    assert cpu_storage.host_buffer.device.type == "cpu"
+    assert not cpu_storage.host_buffer.is_pinned()
+    blob = l2_mod.allocate_blob_arena(3, 64, numa_node=None, device="cpu")
+    assert blob.shape == (3, 64) and blob.device.type == "cpu" and not blob.is_pinned()
+
+    # CacheArena.__init__ discards owned unified_host_storage if contract setup raises.
+    plan = plan_mod.pack(
+        (
+            (
+                spec,
+                (
+                    plan_mod.CacheFieldSpec(
+                        "l0", "host.l0", (16, 32), "bfloat16", exact_page_stride=True
+                    ),
+                ),
+            ),
+        ),
+        prefix_granularity=16,
+    ).bind(2, independent_group_page_counts={"full_attention": 3})
+    off = KVOffloadPolicy(
+        field_ids=("l0",),
+        hot_tokens=32,
+        reserved_tokens=8,
+        topk=8,
+        queries=1,
+        host_budget_bytes=4096,
+        overlap=False,
+        cyclic_tokens=0,
+        selection_consumers=(),
+        independent_group_ids=("full_attention",),
+        require_registered_host=False,
+    ).bind(request_slots=3, device_rows=128, require_registered_host=False)
+    sp = st_mod.plan_cache_storage(plan, (spec,), offload=off, device="cpu")
+    discarded: list[bool] = []
+    orig_discard = hs_mod.HostCacheStorage.discard
+
+    def _track_discard(self, *, synchronized: bool = False) -> None:
+        discarded.append(True)
+        orig_discard(self, synchronized=synchronized)
+
+    with (
+        patch.object(arena_mod, "SparseKVOffload", _CpuOffStub),
+        patch.object(hs_mod.HostCacheStorage, "discard", _track_discard),
+        patch.object(
+            arena_mod, "CacheRuntimeContract", side_effect=RuntimeError("boom")
+        ),
+        pytest.raises(RuntimeError, match="boom"),
+    ):
+        arena_mod.CacheArena(plan, "cpu", cache_group_specs=(spec,), storage_plan=sp)
+    assert discarded == [True]
+
+    # HostCacheExecutor defers arena.bind_host_cache_executor until init succeeds.
+    dev_spec = _spec("kda", "state")
+    mix_specs = (dev_spec, spec)
+    mix_plan = plan_mod.pack(
+        (
+            (
+                dev_spec,
+                (plan_mod.CacheFieldSpec("k0", "shared", (1, 16, 16), "bfloat16"),),
+            ),
+            (
+                spec,
+                (
+                    plan_mod.CacheFieldSpec(
+                        "l0", "host.l0", (16, 32), "bfloat16", exact_page_stride=True
+                    ),
+                ),
+            ),
+        ),
+        prefix_granularity=16,
+        cache_blocks_per_lcm_block={"kda": 1, "full_attention": 1},
+        max_padding_fraction=2.0,
+    ).bind(2, independent_group_page_counts={"full_attention": 3})
+    mix_sp = st_mod.plan_cache_storage(mix_plan, mix_specs, offload=off, device="cpu")
+    with patch.object(arena_mod, "SparseKVOffload", _CpuOffStub):
+        mix_arena = arena_mod.CacheArena(
+            mix_plan, "cpu", cache_group_specs=mix_specs, storage_plan=mix_sp
+        )
+    assert mix_arena._bound_host_cache_executor() is None
+    with (
+        _fake_exec_env(),
+        patch.object(l2_mod, "HostTransferLane", side_effect=RuntimeError("lane fail")),
+        pytest.raises(RuntimeError, match="lane fail"),
+    ):
+        _make_ex(
+            _ArenaPoolView(mix_arena),
+            l2_tier=True,
+            block_alignment=1,
+            host_storage=mix_arena.unified_host_storage,
+            host_primary_group_ids=("full_attention",),
+        )
+    assert mix_arena._bound_host_cache_executor() is None
+
+
+def test_non_power_of_two_rows_per_page_cpu_views_arena_and_layout() -> None:
+    """rows_per_page=96 works on CPU for both single-field contiguous and multi-field strided."""
+    from tokenspeed_kernel.ops.kvcache.cute_dsl import _host_row_layout
+
+    from tokenspeed.runtime.layers.attention.kv_cache.offload import (
+        _validate_offload_host_tensor,
+    )
+
+    page_tokens = 96
+    row_shape = (1, 64)
+    row_bytes = 64 * 2
+    field_bytes = page_tokens * row_bytes
+    spec = _spec("full_attention", "full_history", page_tokens)
+
+    for num_fields in (1, 2):
+        fids = tuple(f"layer.{i}.kv" for i in range(num_fields))
+        plan = plan_mod.pack(
+            (
+                (
+                    spec,
+                    tuple(
+                        plan_mod.CacheFieldSpec(
+                            fid,
+                            f"host.{fid}",
+                            (page_tokens, *row_shape),
+                            "bfloat16",
+                            exact_page_stride=True,
+                        )
+                        for fid in fids
+                    ),
+                ),
+            ),
+            prefix_granularity=page_tokens,
+        ).bind(3, independent_group_page_counts={"full_attention": 4})
+        off = KVOffloadPolicy(
+            field_ids=fids,
+            hot_tokens=64,
+            reserved_tokens=8,
+            topk=16,
+            queries=1,
+            host_budget_bytes=4 * num_fields * field_bytes,
+            overlap=False,
+            cyclic_tokens=0,
+            selection_consumers=(),
+            independent_group_ids=("full_attention",),
+            require_registered_host=False,
+        ).bind(request_slots=3, device_rows=256, require_registered_host=False)
+        sp = st_mod.plan_cache_storage(plan, (spec,), offload=off, device="cpu")
+        with patch.object(arena_mod, "SparseKVOffload", _CpuOffStub):
+            arena = arena_mod.CacheArena(
+                plan, "cpu", cache_group_specs=(spec,), storage_plan=sp
+            )
+        st = arena.unified_host_storage
+        assert st is not None and st.num_host_lcm_blocks == 3
+        dev_ref = torch.empty((8, *row_shape), dtype=torch.bfloat16)
+        bp = st.host_buffer.data_ptr()
+        for fi, fid in enumerate(fids):
+            view = arena.field(fid)
+            assert view.shape == (4, page_tokens, *row_shape)
+            assert view[0].eq(0).all()
+            assert all(
+                view[b].data_ptr() == bp + st.host_field_offset(0, b, fi)
+                for b in range(1, 4)
+            )
+            _validate_offload_host_tensor(view, row_shape, require_pinned=False)
+            layout_info = _host_row_layout(view, dev_ref)
+            if num_fields == 1:
+                assert layout_info == (row_bytes, 1, 0, 0, row_bytes)
+            else:
+                assert layout_info == (
+                    row_bytes,
+                    page_tokens,
+                    0,
+                    0,
+                    num_fields * field_bytes,
+                )
+
+
+@pytest.mark.skipif(not _is_hopper_plus(), reason="requires NVIDIA SM90+ CUDA")
+@pytest.mark.parametrize("num_fields", [1, 2], ids=["contiguous", "strided"])
+def test_cuda_non_power_of_two_rows_per_page_round_trip(num_fields: int) -> None:
+    """Bit-exact seed_rows and copy_rows H2D/D2H round-trip across rows_per_page=96 boundaries."""
+    from tokenspeed_kernel.ops.kvcache.offload import copy_rows, seed_rows
+
+    dev = torch.device("cuda:0")
+    page_tokens = 96
+    row_shape = (1, 64)
+    row_elems = 64
+    field_bytes = page_tokens * row_elems * 2
+    fids = tuple(f"layer.{i}.kv" for i in range(num_fields))
+    lay = _tlayout([("full_attention", [(fid, field_bytes) for fid in fids])], n=4)
+    specs = (_spec("full_attention", "full_history", page_tokens),)
+    block_bytes = num_fields * field_bytes
+    with _cuda_st(
+        lay,
+        specs,
+        device=dev,
+        num_parents=4,
+        chunk_bytes=max(2 * block_bytes, math.lcm(block_bytes, mmap.PAGESIZE)),
+        host_primary_group_ids=("full_attention",),
+    ) as st:
+        views = [
+            st.bind_field_pages_view(
+                "full_attention",
+                fid,
+                page_tokens=page_tokens,
+                row_shape=row_shape,
+                dtype=torch.bfloat16,
+            )
+            for fid in fids
+        ]
+        for fi, view in enumerate(views):
+            for p in range(5):
+                view[p].copy_(
+                    torch.arange(page_tokens * row_elems, dtype=torch.int32)
+                    .add(fi * 500 + p * 23)
+                    .remainder(251)
+                    .to(torch.bfloat16)
+                    .view(page_tokens, *row_shape)
+                )
+        sibling_before = views[1].clone() if num_fields > 1 else None
+        host = views[0]
+        device = torch.zeros((32, *row_shape), dtype=torch.bfloat16, device=dev)
+        boundary_rows = [95, 96, 191, 192, 287, 288]
+        full_ids = torch.tensor(boundary_rows, dtype=torch.int64, device=dev)
+        hot_ids = torch.tensor([1, 3, 5, 7, 9, 11], dtype=torch.int64, device=dev)
+
+        # H2D via seed_rows
+        keys = torch.full((32,), -1, dtype=torch.int64, device=dev)
+        seeded = torch.zeros((2,), dtype=torch.int32, device=dev)
+        rids = torch.tensor([1], dtype=torch.int32, device=dev)
+        seed_rows(
+            host,
+            device,
+            keys,
+            seeded,
+            rids,
+            full_ids.view(1, -1),
+            hot_ids.view(1, -1),
+        )
+        torch.cuda.synchronize()
+        for g, h in zip(boundary_rows, hot_ids.tolist(), strict=True):
+            p, t = divmod(g, page_tokens)
+            assert torch.equal(device[h].cpu(), host[p, t])
+        assert torch.equal(keys[hot_ids].cpu(), full_ids.cpu())
+
+        # H2D via copy_rows
+        device.zero_()
+        copy_rows(host, device, full_ids, hot_ids, writeback=False)
+        torch.cuda.synchronize()
+        for g, h in zip(boundary_rows, hot_ids.tolist(), strict=True):
+            p, t = divmod(g, page_tokens)
+            assert torch.equal(device[h].cpu(), host[p, t])
+
+        # D2H writeback via copy_rows without corrupting neighbors or sibling fields
+        untouched_neighbors = {
+            g: host[g // page_tokens, g % page_tokens].clone()
+            for g in (94, 97, 190, 193, 286, 289)
+        }
+        updated = (
+            torch.arange(len(boundary_rows) * row_elems, dtype=torch.int32)
+            .add(101)
+            .remainder(251)
+            .to(torch.bfloat16)
+            .view(len(boundary_rows), *row_shape)
+            .to(dev)
+        )
+        device[hot_ids] = updated
+        copy_rows(host, device, full_ids, hot_ids, writeback=True)
+        torch.cuda.synchronize()
+        for idx, g in enumerate(boundary_rows):
+            p, t = divmod(g, page_tokens)
+            assert torch.equal(host[p, t], updated[idx].cpu())
+        for g, expected in untouched_neighbors.items():
+            assert torch.equal(host[g // page_tokens, g % page_tokens], expected)
+        if sibling_before is not None:
+            assert torch.equal(views[1], sibling_before)
 
 
 if __name__ == "__main__":

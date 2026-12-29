@@ -502,6 +502,104 @@ class CacheArena:
                         self.offload_config,
                         workspaces=self.storage_plan.workspaces,
                     )
+            expected_device = (
+                self.storage_plan.device_history_bytes
+                + self.storage_plan.persistent_workspace_bytes
+            )
+            if self.allocated_device_bytes != expected_device:
+                raise RuntimeError(
+                    "cache allocation differs from its physical workspace plan"
+                )
+            plan_groups = {group.group_id: group for group in plan.groups}
+            # The contract joins the recipe's logical specs with the plan's
+            # physical facts for the same groups. The plan owns page counts and
+            # packing; the contract carries them beside the specs rather than
+            # copying them in, and the recipe packs the plan from the same
+            # (spec, fields) pairs these specs come from, so both name one group
+            # set by construction.
+            group_page_counts = {
+                spec.group_id: plan_groups[spec.group_id].page_count
+                for spec in cache_group_specs
+            }
+            group_packing = {
+                spec.group_id: plan_groups[spec.group_id].cache_blocks_per_lcm_block
+                for spec in cache_group_specs
+            }
+            if self.unified_host_storage is not None:
+                self._unified_host_group_ids = frozenset(
+                    self.unified_host_storage.host_primary_group_ids
+                )
+                unified_packing = dict(
+                    zip(
+                        self.unified_host_storage.group_ids,
+                        self.unified_host_storage.group_packing,
+                        strict=True,
+                    )
+                )
+                for gid in self.unified_host_storage.host_primary_group_ids:
+                    if gid in unified_packing:
+                        group_packing[gid] = unified_packing[gid]
+                        group_page_counts[gid] = (
+                            self.unified_host_storage.num_host_lcm_blocks
+                            * unified_packing[gid]
+                            + 1
+                        )
+                        if gid in self._zero_field_tables:
+                            _, fields_tensor, max_field_bytes = self._zero_field_tables[
+                                gid
+                            ]
+                            self._zero_field_tables[gid] = (
+                                group_page_counts[gid],
+                                fields_tensor,
+                                max_field_bytes,
+                            )
+            resolved_token_capacity = (
+                token_capacity
+                if token_capacity is not None
+                else (max(group_page_counts.values()) - 1) * plan.prefix_granularity
+            )
+            if self.unified_host_storage is not None:
+                max_virtual_child_pages = max(
+                    virtual_block_count(
+                        group_page_counts[spec.group_id], spec.shard_count
+                    )
+                    - 1
+                    for spec in cache_group_specs
+                )
+                resolved_token_capacity = min(
+                    resolved_token_capacity,
+                    max_virtual_child_pages * plan.prefix_granularity,
+                )
+                for gid in self._unified_host_group_ids:
+                    spec = self._cache_group_specs_by_id.get(gid)
+                    if (
+                        spec is not None
+                        and gid in unified_packing
+                        and spec.attn_kind == "full_history"
+                    ):
+                        host_group_token_capacity = (
+                            self.unified_host_storage.num_host_lcm_blocks
+                            * unified_packing[gid]
+                            * spec.shard_count
+                            * spec.block_granularity
+                        )
+                        resolved_token_capacity = min(
+                            resolved_token_capacity, host_group_token_capacity
+                        )
+            self.runtime_contract = CacheRuntimeContract(
+                # The identity axis comes from the plan, never read back out of
+                # view state. Per-group CacheBlock spans live in the group specs
+                # as block_granularity.
+                prefix_granularity=plan.prefix_granularity,
+                num_lcm_blocks=plan.num_lcm_blocks,
+                token_capacity=resolved_token_capacity,
+                group_specs=tuple(cache_group_specs),
+                group_page_counts=group_page_counts,
+                group_packing=group_packing,
+                independent_group_ids=frozenset(
+                    group.group_id for group in plan.groups if group.independent
+                ),
+            )
         except BaseException:
             if (
                 self._owns_unified_host_storage
@@ -524,100 +622,6 @@ class CacheArena:
                     )
             self._registered_host_regions.clear()
             raise
-        expected_device = (
-            self.storage_plan.device_history_bytes
-            + self.storage_plan.persistent_workspace_bytes
-        )
-        if self.allocated_device_bytes != expected_device:
-            raise RuntimeError(
-                "cache allocation differs from its physical workspace plan"
-            )
-        plan_groups = {group.group_id: group for group in plan.groups}
-        # The contract joins the recipe's logical specs with the plan's
-        # physical facts for the same groups. The plan owns page counts and
-        # packing; the contract carries them beside the specs rather than
-        # copying them in, and the recipe packs the plan from the same
-        # (spec, fields) pairs these specs come from, so both name one group
-        # set by construction.
-        group_page_counts = {
-            spec.group_id: plan_groups[spec.group_id].page_count
-            for spec in cache_group_specs
-        }
-        group_packing = {
-            spec.group_id: plan_groups[spec.group_id].cache_blocks_per_lcm_block
-            for spec in cache_group_specs
-        }
-        if self.unified_host_storage is not None:
-            self._unified_host_group_ids = frozenset(
-                self.unified_host_storage.host_primary_group_ids
-            )
-            unified_packing = dict(
-                zip(
-                    self.unified_host_storage.group_ids,
-                    self.unified_host_storage.group_packing,
-                    strict=True,
-                )
-            )
-            for gid in self.unified_host_storage.host_primary_group_ids:
-                if gid in unified_packing:
-                    group_packing[gid] = unified_packing[gid]
-                    group_page_counts[gid] = (
-                        self.unified_host_storage.num_host_lcm_blocks
-                        * unified_packing[gid]
-                        + 1
-                    )
-                    if gid in self._zero_field_tables:
-                        _, fields_tensor, max_field_bytes = self._zero_field_tables[gid]
-                        self._zero_field_tables[gid] = (
-                            group_page_counts[gid],
-                            fields_tensor,
-                            max_field_bytes,
-                        )
-        resolved_token_capacity = (
-            token_capacity
-            if token_capacity is not None
-            else (max(group_page_counts.values()) - 1) * plan.prefix_granularity
-        )
-        if self.unified_host_storage is not None:
-            max_virtual_child_pages = max(
-                virtual_block_count(group_page_counts[spec.group_id], spec.shard_count)
-                - 1
-                for spec in cache_group_specs
-            )
-            resolved_token_capacity = min(
-                resolved_token_capacity,
-                max_virtual_child_pages * plan.prefix_granularity,
-            )
-            for gid in self._unified_host_group_ids:
-                spec = self._cache_group_specs_by_id.get(gid)
-                if (
-                    spec is not None
-                    and gid in unified_packing
-                    and spec.attn_kind == "full_history"
-                ):
-                    host_group_token_capacity = (
-                        self.unified_host_storage.num_host_lcm_blocks
-                        * unified_packing[gid]
-                        * spec.shard_count
-                        * spec.block_granularity
-                    )
-                    resolved_token_capacity = min(
-                        resolved_token_capacity, host_group_token_capacity
-                    )
-        self.runtime_contract = CacheRuntimeContract(
-            # The identity axis comes from the plan, never read back out of
-            # view state. Per-group CacheBlock spans live in the group specs
-            # as block_granularity.
-            prefix_granularity=plan.prefix_granularity,
-            num_lcm_blocks=plan.num_lcm_blocks,
-            token_capacity=resolved_token_capacity,
-            group_specs=tuple(cache_group_specs),
-            group_page_counts=group_page_counts,
-            group_packing=group_packing,
-            independent_group_ids=frozenset(
-                group.group_id for group in plan.groups if group.independent
-            ),
-        )
         logger.info(
             f"Allocated cache arena: device_bytes={self.allocated_device_bytes:d}, "
             f"host_bytes={self.allocated_host_bytes:d}, logical_plan_bytes={plan.arena_bytes:d}, prefix_granularity="
@@ -1012,6 +1016,29 @@ class CacheArena:
             ),
             default=1,
         )
+        host_primary_set = frozenset(host_primary_ids)
+        all_host_primary = bool(cache_group_specs) and all(
+            spec.group_id in host_primary_set for spec in cache_group_specs
+        )
+        planned_max_parents = (
+            min(
+                self.plan.num_lcm_blocks,
+                max(
+                    1,
+                    max(
+                        math.ceil(
+                            (self.plan.group(spec.group_id).page_count - 1) / packing
+                        )
+                        for spec, packing in zip(
+                            cache_group_specs, physical_packing, strict=True
+                        )
+                        if spec.group_id in host_primary_set
+                    ),
+                ),
+            )
+            if all_host_primary
+            else None
+        )
         if (
             world_cpu_group is not None
             or host_headroom_bytes is not None
@@ -1025,6 +1052,7 @@ class CacheArena:
                 ),
                 reserve_null_parent=True,
                 max_packing=max_packing,
+                max_lcm_blocks=planned_max_parents,
                 world_cpu_group=world_cpu_group,
             )
             num_host_lcm_blocks = resolved.num_host_lcm_blocks
@@ -1033,6 +1061,8 @@ class CacheArena:
                 budget // host_lcm_block_bytes - 1,
                 ((1 << 31) - 2) // max_packing,
             )
+            if planned_max_parents is not None:
+                num_host_lcm_blocks = min(num_host_lcm_blocks, planned_max_parents)
             if num_host_lcm_blocks < 1:
                 raise ValueError(
                     f"unified Host budget ({budget} bytes) cannot hold the "
@@ -1050,6 +1080,7 @@ class CacheArena:
             allocator=allocator if register_host else None,
             host_primary_group_ids=host_primary_ids,
             reserve_null_parent=True,
+            device=self.device,
         )
 
     @property
@@ -1129,40 +1160,58 @@ class CacheArena:
         ref = self._host_cache_executor_ref
         return None if ref is None else ref()
 
-    def _companion_host_streams(self) -> list[Any]:
-        """Return active offload and bound L2 streams touching unified Host storage."""
+    def _companion_host_streams(self, *, include_l2: bool) -> list[Any]:
+        """Return active offload and optionally bound L2 streams touching unified Host storage."""
         streams: list[Any] = []
         if self.offload is not None:
             for stream in (self.offload.write_stream, self.offload.prefetch_stream):
                 if stream is not None:
                     streams.append(stream)
-        l2 = self._bound_host_cache_executor()
-        if l2 is not None:
-            for stream in (l2.write_stream, l2.load_stream):
-                if stream is not None:
-                    streams.append(stream)
+        if include_l2:
+            l2 = self._bound_host_cache_executor()
+            if l2 is not None:
+                for stream in (l2.write_stream, l2.load_stream):
+                    if stream is not None:
+                        streams.append(stream)
         return streams
 
     @contextmanager
-    def _order_cute_unified_host_op(self):
-        """Bidirectionally order a CuTe GPU Host byte op across offload & L2 streams."""
-        companion_streams = self._companion_host_streams()
-        if not companion_streams or torch.device(self.device).type != "cuda":
+    def _order_cute_unified_host_op(self, *, sync_l2_streams: bool = True):
+        """Order a CuTe GPU Host byte op across offload and bound L2 streams.
+
+        Standalone callers keep ``sync_l2_streams=True`` for bidirectional
+        ordering against both L2 streams. Scheduler admission clears pass
+        ``sync_l2_streams=False`` so they never wait behind unrelated pinned L2
+        writes while still fencing ``l2.write_stream`` behind the clear
+        (non-blocking for ``cur_stream``) to close any abort-without-forward
+        Host block reuse race.
+        """
+        pre_streams = self._companion_host_streams(include_l2=sync_l2_streams)
+        post_streams = list(pre_streams)
+        if not sync_l2_streams:
+            l2 = self._bound_host_cache_executor()
+            if l2 is not None and l2.write_stream is not None:
+                post_streams.append(l2.write_stream)
+        if (not pre_streams and not post_streams) or torch.device(
+            self.device
+        ).type != "cuda":
             yield
             return
         cur_stream = torch.cuda.current_stream(self.device)
-        for stream in companion_streams:
+        for stream in pre_streams:
             if stream is not cur_stream:
                 cur_stream.wait_stream(stream)
         yield
-        for stream in companion_streams:
+        for stream in post_streams:
             if stream is not cur_stream:
                 stream.wait_stream(cur_stream)
 
-    def _drain_for_cpu_host_ops(self, reason: str) -> None:
+    def _drain_for_cpu_host_ops(
+        self, reason: str, *, sync_l2_streams: bool = True
+    ) -> None:
         """Drain GPU writers/readers before mutating pinned Host storage from the CPU."""
         device_type = torch.device(self.device).type
-        if device_type == "cpu":
+        if device_type == "cpu" and self.offload is None:
             return
         with allow_host_sync(reason):
             if device_type in ("cuda", "npu"):
@@ -1170,14 +1219,19 @@ class CacheArena:
                     self.device
                 ).synchronize()
             self.synchronize()
-            l2 = self._bound_host_cache_executor()
-            if l2 is not None:
-                for stream in (l2.write_stream, l2.load_stream):
-                    if stream is not None:
-                        stream.synchronize()
+            if sync_l2_streams:
+                l2 = self._bound_host_cache_executor()
+                if l2 is not None:
+                    for stream in (l2.write_stream, l2.load_stream):
+                        if stream is not None:
+                            stream.synchronize()
 
     def _zero_unified_host_blocks(
-        self, storage, host_primary_blocks: Mapping[str, np.ndarray]
+        self,
+        storage,
+        host_primary_blocks: Mapping[str, np.ndarray],
+        *,
+        sync_l2_streams: bool = True,
     ) -> None:
         """Zero Host-primary blocks inside ``unified_host_storage``."""
         live_blocks: dict[str, np.ndarray] = {}
@@ -1205,7 +1259,7 @@ class CacheArena:
         if use_cute:
             live_ranges = storage.block_byte_ranges(live_blocks) if live_blocks else []
             if live_ranges or null_ranges:
-                with self._order_cute_unified_host_op():
+                with self._order_cute_unified_host_op(sync_l2_streams=sync_l2_streams):
                     if live_ranges:
                         zero_byte_ranges(
                             storage.host_buffer, live_ranges, device=self.device
@@ -1218,7 +1272,8 @@ class CacheArena:
 
         if live_blocks or null_ranges:
             self._drain_for_cpu_host_ops(
-                "drain GPU writers before zeroing host-primary KV blocks on CPU"
+                "drain GPU writers before zeroing host-primary KV blocks on CPU",
+                sync_l2_streams=sync_l2_streams,
             )
             if live_blocks:
                 storage.zero_blocks(live_blocks)
@@ -1273,7 +1328,12 @@ class CacheArena:
         for dst_off, size, payload in staged:
             full_buf[dst_off : dst_off + size].copy_(payload)
 
-    def zero_blocks(self, block_ids_by_group: Mapping[str, np.ndarray]) -> None:
+    def zero_blocks(
+        self,
+        block_ids_by_group: Mapping[str, np.ndarray],
+        *,
+        sync_l2_streams: bool = True,
+    ) -> None:
         """Clear local physical blocks after validating every group's IDs.
 
         Host work stays O(pages) with no per-page Python object: the ids are
@@ -1285,6 +1345,10 @@ class CacheArena:
         Args:
             block_ids_by_group: Local block IDs per group as 1-D integer
                 arrays, each in [0, group.page_count).
+            sync_l2_streams: Whether unified Host-primary clears wait on bound
+                L2 transfer streams beforehand. Standalone callers keep True;
+                scheduler admission clears pass False to overlap unrelated
+                pinned L2 writes.
 
         Raises:
             IndexError: A block ID is outside its group's physical range.
@@ -1307,7 +1371,9 @@ class CacheArena:
                     groups.append(group_id)
                     arrays.append(ids)
         if host_primary_blocks:
-            self._zero_unified_host_blocks(storage, host_primary_blocks)
+            self._zero_unified_host_blocks(
+                storage, host_primary_blocks, sync_l2_streams=sync_l2_streams
+            )
         if not arrays:
             return
         if not self.storage_plan.monolithic:
@@ -1330,7 +1396,8 @@ class CacheArena:
                 ):
                     if not drained_for_cpu:
                         self._drain_for_cpu_host_ops(
-                            "drain GPU writers before zeroing host-backed KV blocks"
+                            "drain GPU writers before zeroing host-backed KV blocks",
+                            sync_l2_streams=sync_l2_streams,
                         )
                         drained_for_cpu = True
                     zero_byte_ranges(region, ranges, device="cpu")

@@ -285,6 +285,17 @@ class CacheRecipe(ABC):
         )
         if not 1 <= num_lcm_blocks <= capacity:
             raise ValueError("recipe capacity must fit the agreed parent limit")
+        if (
+            self.probe_batch_rows is None
+            and self.token_limit is not None
+            and independent_counts
+            and len(independent_counts) == len(specs)
+        ):
+            packing_by_id = dict(layout.group_packing)
+            independent_counts = {
+                group_id: min(pages, 1 + num_lcm_blocks * packing_by_id[group_id])
+                for group_id, pages in independent_counts.items()
+            }
         memory_plan = layout.bind(
             num_lcm_blocks, independent_group_page_counts=independent_counts
         )

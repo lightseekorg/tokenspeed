@@ -424,6 +424,7 @@ class HostCacheStorage:
         host_primary_group_ids: Collection[str] = (),
         reserve_null_parent: bool | None = None,
         allocator: HostDramAllocator | None = None,
+        device: str | torch.device | None = None,
     ):
         """
         Args:
@@ -452,6 +453,8 @@ class HostCacheStorage:
                 ``host_primary_group_ids`` is non-empty.
             allocator: Optional :class:`HostDramAllocator` providing unified
                 NUMA-bound chunked registration and VA-invariant sleep/wake.
+            device: Target execution device; CPU devices allocate unpinned Host
+                storage cleanly without CUDA pinning.
         """
         if num_host_lcm_blocks <= 0:
             raise ValueError("num_host_lcm_blocks must be > 0")
@@ -538,10 +541,10 @@ class HostCacheStorage:
                     f"(one page-aligned group of LCM blocks)"
                 )
 
+        import torch
+
         self._registered_backing: _RegisteredHostBuffer | None = None
         if host_l2_allocator is not None:
-            import torch
-
             buffer = host_l2_allocator.allocate(self.total_allocation_bytes)
             if (
                 buffer.device.type != "cpu"
@@ -572,6 +575,7 @@ class HostCacheStorage:
                     numa_node=numa_node,
                     chunk_alignment_bytes=unit,
                     sleep_buffers=sleep_buffers,
+                    device=device,
                 )
             )
             if (
@@ -579,7 +583,18 @@ class HostCacheStorage:
                 and self._registered_backing._restore_spec is not None
             ):
                 self.register_chunk_bytes = self._registered_backing._restore_spec[0]
-        if self._full_buffer.data_ptr() == 0 or not self._full_buffer.is_pinned():
+        effective_device = (
+            device
+            if device is not None
+            else (allocator.device if allocator is not None else None)
+        )
+        is_cpu = (
+            effective_device is not None
+            and torch.device(effective_device).type == "cpu"
+        )
+        if self._full_buffer.data_ptr() == 0 or (
+            not is_cpu and not self._full_buffer.is_pinned()
+        ):
             if self._registered_backing is not None:
                 self._registered_backing.discard()
             raise RuntimeError(
@@ -628,10 +643,8 @@ class HostCacheStorage:
                 f"divide host_lcm_block_bytes {self.host_lcm_block_bytes}; "
                 "include it in host_primary_group_ids for linear page stride"
             )
-        if page_tokens <= 0 or (page_tokens & (page_tokens - 1)) != 0:
-            raise ValueError(
-                f"page_tokens must be a positive power of two, got {page_tokens}"
-            )
+        if page_tokens <= 0:
+            raise ValueError(f"page_tokens must be positive, got {page_tokens}")
         row_shape_tuple = tuple(int(dim) for dim in row_shape)
         if not row_shape_tuple or any(dim <= 0 for dim in row_shape_tuple):
             raise ValueError(f"row_shape must contain positive ints, got {row_shape}")

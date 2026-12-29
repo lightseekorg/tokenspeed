@@ -114,9 +114,14 @@ class DeepseekV41CachePool(CachePool):
         """Return the bytes of the arena every V4.1 cache group lives in."""
         return int(self.arena.buffer.nbytes)
 
-    def zero_new_blocks(self, new_page_ids: Mapping[str, np.ndarray]) -> None:
+    def zero_new_blocks(
+        self,
+        new_page_ids: Mapping[str, np.ndarray],
+        *,
+        sync_l2_streams: bool = True,
+    ) -> None:
         """Clear freshly admitted local pages of every group before reuse."""
-        self.arena.zero_blocks(new_page_ids)
+        self.arena.zero_blocks(new_page_ids, sync_l2_streams=sync_l2_streams)
 
     def dspark_kv(self, stage: int) -> torch.Tensor:
         """Return one DSpark stage's BF16 [pages, 64, 512] context-window rows.

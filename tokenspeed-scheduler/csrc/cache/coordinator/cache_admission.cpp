@@ -88,6 +88,24 @@ PairedBlocks acquireCopyIns(BlockPool& pool, std::uint32_t group_id, const Group
     return paired;
 }
 
+void evictPlannedHostVictims(CacheStore& store, CacheEvictor& evictor, std::span<const VictimSet> host_victims,
+                             const char* error_message) {
+    if (host_victims.empty()) [[likely]] {
+        return;
+    }
+    const BlockPool* host_pool = store.HostPool();
+    _assert(host_pool != nullptr, "planned Host victims require a Host pool");
+    for (const VictimSet& set : host_victims) {
+        for (const VictimSet::Member& member : set.members) {
+            if (store.Groups()[member.group_id].Index().Contains(*host_pool, member.location)) {
+                FatalCheck(evictor.EvictHostCachedBlock(member.group_id, member.location,
+                                                        &CacheEvictor::HostEvictionStats::lru),
+                           error_message);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 bool CacheCoordinator::writableImageSlot(std::size_t group_index, const ImageTable& shape,
@@ -315,6 +333,57 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
             result.new_page_ids[i].push_back(destination);
         }
     };
+    // Phase A: Evict planned HostPool victims before Device write-back or
+    // publication can pin them (a Device victim's Host L2 peer or a duplicate
+    // Host-primary key published below).
+    evictPlannedHostVictims(store_, evictor_, plan.eviction.host_victims, "a planned Host victim became pinned");
+
+    // Phase B: Acquire Host-primary blocks before publication and unused
+    // copy-in release so freeing a lone block on a packed parent under a
+    // depleted retraction reserve cannot collapse a planned hole into a
+    // reserved empty parent before acquisition.
+    for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
+        if (!store_.IsHostPrimary(i)) {
+            continue;
+        }
+        _assert(!GroupIsState(i), "Host-primary groups cannot be State groups");
+        const GroupDemand& demand = demands[i];
+        BlockTable& table = *demand.table;
+        BlockPool& primary_pool = store_.PrimaryPool(i);
+        if (device_tail_tokens > 0 && !group_has_device_tail.empty() && group_has_device_tail[i] != 0 &&
+            table.NumBlocks() > 0) {
+            const TailSlots slots = tailSlots(store_.Geometry()[i], store_.PrefixGranularity(), admitted_tokens);
+            _assert(slots.past_end == table.NumBlocks(), "the Device tail's blocks end the claimed table");
+            const std::int32_t first =
+                slots.first + store_.FirstTailBlockNeeded(static_cast<std::int32_t>(i), device_tail_tokens);
+            for (std::int32_t slot = first; slot < slots.past_end; ++slot) {
+                privatize_slot(i, table, slot, slots.available_tokens);
+            }
+        }
+        PairedBlocks paired{.first_slot = table.NumBlocks()};
+        if (copy_in_point) {
+            const CacheStore::BlockRange slots = store_.CopyInSlots(i, copy_in_point->tokens);
+            result.copy_in_blocks[i].resize(static_cast<std::size_t>(slots.past_end - slots.first));
+            paired = acquireCopyIns(primary_pool, store_.Groups()[i].Id(), store_.Groups()[i].Allocator(), table,
+                                    plan.copy_ins[i], slots.first, result.copy_in_blocks[i]);
+        }
+        const std::int32_t first_new_block = table.NumBlocks();
+        const bool acquired =
+            store_.Groups()[i].Allocator().Acquire(primary_pool, table, store_.Geometry()[i].PlanAcquire(table, demand),
+                                                   paired.first_slot, std::move(paired.blocks));
+        FatalCheck(acquired, "admission plan no longer fits the block pool");
+        _assert(demand.landed_tokens == 0 || std::holds_alternative<DenseGrowth>(demand.extent),
+                "a remote landing's extent is a dense growth");
+        const std::span<const CacheBlockRef> blocks = table.Blocks();
+        for (std::int32_t block = first_new_block; block < table.NumBlocks(); ++block) {
+            if (!blocks[static_cast<std::size_t>(block)] || landed_whole(i, block)) {
+                continue;
+            }
+            result.new_page_ids[i].push_back(
+                store_.Groups()[i].Allocator().ResolveCacheBlockId(*blocks[static_cast<std::size_t>(block)]));
+        }
+    }
+
     // Record cached victims for write-back even when this request releases
     // them: a published input can still resume another request. Uncached
     // slots and explicitly superseded inputs contribute no store records.
@@ -394,21 +463,6 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
     // empty records go, and an earlier call left none.
     evictor_.DropEmptySegments();
 
-    // Evict planned HostPool victims for host-primary groups.
-    if (!plan.eviction.host_victims.empty()) [[unlikely]] {
-        const BlockPool* host_pool = store_.HostPool();
-        _assert(host_pool != nullptr, "planned Host victims require a Host pool");
-        for (const VictimSet& set : plan.eviction.host_victims) {
-            for (const VictimSet::Member& member : set.members) {
-                if (store_.Groups()[member.group_id].Index().Contains(*host_pool, member.location)) {
-                    FatalCheck(evictor_.EvictHostCachedBlock(member.group_id, member.location,
-                                                             &CacheEvictor::HostEvictionStats::lru),
-                               "a planned Host victim became pinned");
-                }
-            }
-        }
-    }
-
     for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
         // A group's bucket-exact blocks (a hitter's tail copies, the Host
         // extension, the copy-in blocks reserved below) are acquired before
@@ -440,13 +494,15 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
             }
             held.clear();  // the unused ones go back
         }
+        if (store_.IsHostPrimary(i)) {
+            continue;  // Host-primary blocks were acquired before publication above.
+        }
         // A first admission's table ends in the tail's blocks: shared full
         // pages, then this request's own copies.
         if (!GroupIsState(i) && device_tail_tokens > 0 && !group_has_device_tail.empty() &&
             group_has_device_tail[i] != 0 && table.NumBlocks() > 0) {
-            const std::int32_t tail_boundary =
-                store_.IsHostPrimary(i) ? admitted_tokens : acquired_prefix.device.num_common_tokens;
-            const TailSlots slots = tailSlots(store_.Geometry()[i], store_.PrefixGranularity(), tail_boundary);
+            const TailSlots slots =
+                tailSlots(store_.Geometry()[i], store_.PrefixGranularity(), acquired_prefix.device.num_common_tokens);
             _assert(slots.past_end == table.NumBlocks(), "the Device tail's blocks end the claimed table");
             // A sliding group's tail blocks below its window stay holes.
             const std::int32_t first =
@@ -503,8 +559,7 @@ AdmissionResult CacheCoordinator::commitAdmission(AdmissionPlan&& plan, std::spa
             }
             continue;
         }
-        if (!store_.IsHostPrimary(i) && !acquired_prefix.host.per_group.empty() &&
-            !acquired_prefix.host.per_group[i].blocks.empty()) {
+        if (!acquired_prefix.host.per_group.empty() && !acquired_prefix.host.per_group[i].blocks.empty()) {
             const std::int32_t available = host_tail_tokens > 0
                                                ? tailSlots(store_.Geometry()[i], store_.PrefixGranularity(),
                                                            acquired_prefix.host.num_common_tokens)
@@ -654,8 +709,8 @@ AdmissionOutcome CacheCoordinator::restore(const RetractionImage& image, std::sp
                                   /*num_computed_tokens=*/std::nullopt,
                                   copy_in_point ? std::optional<std::int32_t>{copy_in_point->tokens} : std::nullopt,
                                   shapes, planned_claim_locations, write_back_evictions_);
-        if (std::holds_alternative<AdmissionPlan>(candidate) || planned_claim_locations.empty() ||
-            !plan_without_claims_if_unfit) {
+        const auto* shortfall = std::get_if<AdmissionShortfall>(&candidate);
+        if (!shortfall || !shortfall->device || planned_claim_locations.empty() || !plan_without_claims_if_unfit) {
             break;
         }
     }
@@ -690,6 +745,10 @@ AdmissionOutcome CacheCoordinator::restore(const RetractionImage& image, std::sp
             claimed[i][j] = std::move(hit.blocks.front());
         }
     }
+    // Evict planned HostPool victims before Device write-back can pin a
+    // Device victim's Host L2 peer in an evicted segment.
+    evictPlannedHostVictims(store_, evictor_, plan.eviction.host_victims,
+                            "a planned Host restore victim became pinned");
     // Nothing is published here and the tables start empty, so no set is the
     // request's own reclaim: every planned victim is a cache-only block the
     // planner saw as evictable (or a tail companion or same-hash State
@@ -710,19 +769,6 @@ AdmissionOutcome CacheCoordinator::restore(const RetractionImage& image, std::sp
     // A set whose every block was dropped records nothing: this restore's
     // empty records go, and an earlier call left none.
     evictor_.DropEmptySegments();
-    if (!plan.eviction.host_victims.empty()) {
-        const BlockPool* host_pool = store_.HostPool();
-        _assert(host_pool != nullptr, "planned Host restore victims require a Host pool");
-        for (const VictimSet& set : plan.eviction.host_victims) {
-            for (const VictimSet::Member& member : set.members) {
-                if (store_.Groups()[member.group_id].Index().Contains(*host_pool, member.location)) {
-                    FatalCheck(evictor_.EvictHostCachedBlock(member.group_id, member.location,
-                                                             &CacheEvictor::HostEvictionStats::lru),
-                               "a planned Host restore victim became pinned");
-                }
-            }
-        }
-    }
 
     AdmissionResult result{
         .access_epoch = request_access_epoch,

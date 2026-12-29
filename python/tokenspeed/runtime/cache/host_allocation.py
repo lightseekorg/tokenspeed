@@ -446,6 +446,9 @@ class HostCacheSleep:
         if backing not in self._buffers:
             self._buffers.append(backing)
 
+    def tracks(self, backing: _RegisteredHostBuffer) -> bool:
+        return backing in self._buffers
+
     def release(self) -> None:
         """The caller must fence the device and all transfers first."""
         for backing in self._buffers:
@@ -1121,6 +1124,27 @@ class HostDramAllocator:
             effective_budget = rank_available
             limiting_scope = scope
 
+        import torch
+
+        use_pinned_allocator = (
+            self.register_chunk_bytes == 0 and torch.device(self.device).type != "cpu"
+        )
+        if use_pinned_allocator:
+            from tokenspeed.runtime.cache.transfer.lanes import (
+                largest_pinned_fit,
+                pinned_host_bytes,
+            )
+
+            def _actual_bytes(payload_bytes: int) -> int:
+                return pinned_host_bytes(
+                    payload_bytes + HOST_BUFFER_ALIGNMENT_BYTES - 1
+                )
+
+        else:
+
+            def _actual_bytes(payload_bytes: int) -> int:
+                return registered_host_bytes(payload_bytes)
+
         null_parents = 1 if reserve_null_parent else 0
         if local_over_budget:
             local_parents = -1
@@ -1130,9 +1154,16 @@ class HostDramAllocator:
             upper = min(upper, ((1 << 31) - 2) // max_packing)
             if max_lcm_blocks is not None:
                 upper = min(upper, int(max_lcm_blocks))
+            if use_pinned_allocator and upper > 0:
+                fit_bytes = largest_pinned_fit(
+                    effective_budget,
+                    block_bytes=lcm_block_bytes,
+                    padding_bytes=HOST_BUFFER_ALIGNMENT_BYTES - 1,
+                )
+                upper = min(upper, fit_bytes // lcm_block_bytes - null_parents)
             while (
                 upper > 0
-                and registered_host_bytes((upper + null_parents) * lcm_block_bytes)
+                and _actual_bytes((upper + null_parents) * lcm_block_bytes)
                 > effective_budget
             ):
                 upper -= 1
@@ -1140,7 +1171,6 @@ class HostDramAllocator:
 
         agreed_parents = local_parents
         if world_cpu_group is not None:
-            import torch
             import torch.distributed as dist
 
             tensor = torch.tensor(local_parents, dtype=torch.int64)
@@ -1170,7 +1200,7 @@ class HostDramAllocator:
                 f"({lcm_block_bytes} bytes/parent, reserve_null_parent={reserve_null_parent})"
             )
 
-        allocated_bytes = registered_host_bytes(
+        allocated_bytes = _actual_bytes(
             (agreed_parents + null_parents) * lcm_block_bytes
         )
         return HostDramBudget(

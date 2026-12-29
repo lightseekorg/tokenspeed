@@ -259,7 +259,8 @@ void CacheCoordinator::reclaimHostPrimaryCapacity() {
             parents_needed +=
                 excess > 0 ? CeilDiv(excess, packing) : -std::min((-excess) / packing, parents_reclaimable);
         }
-        return parents_needed <= host_pool->NumEffectiveEmptyLcmBlocks();
+        return parents_needed <= static_cast<std::int64_t>(host_pool->NumEmptyLcmBlocks()) -
+                                     static_cast<std::int64_t>(host_pool->RetractionParentReserve());
     };
     if (!reclaimable()) {
         goal = largest_fit(free, goal, reclaimable);

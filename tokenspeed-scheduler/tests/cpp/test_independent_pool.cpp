@@ -417,6 +417,32 @@ TEST(UnifiedHostPoolTest, RejectsInvalidHostPrimaryAndReserveConfigs) {
     shared_cfg.host_store_hold_max_blocks = 0;
     shared_cfg.shared_l2_config = SharedL2Config{.max_writes_in_flight = 2, .max_keys_per_write = 8};
     EXPECT_THROW(shared_cfg.Validate(), std::invalid_argument);
+
+    SchedulerConfig unified_gds;
+    unified_gds.role = Role::kFused;
+    unified_gds.prefix_granularity = 2;
+    unified_gds.max_scheduled_tokens = 32;
+    unified_gds.max_batch_size = 4;
+    unified_gds.max_resident_requests = 4;
+    unified_gds.device_allocator.total_pages = 9;
+    unified_gds.host_allocator.total_pages = 9;
+    unified_gds.snapshot_allocator.total_pages = 1;
+    unified_gds.max_retracted_requests = 2;
+    unified_gds.disable_l2_cache = false;
+    unified_gds.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
+    unified_gds.cache_groups = {DeviceFullGroupCfg("full_attention", 2, 9), StateGroupCfg("linear_attention", 9)};
+    unified_gds.host_group_packing = {1, 1};
+    unified_gds.prefix_cache_evict_policy = "gds";
+    unified_gds.prefix_cache_gds_prefill_cost = std::array<double, 2>{1.0, 1.0};
+    ASSERT_TRUE(unified_gds.UsesUnifiedHostSnapshotPool());
+    expect_invalid_msg(unified_gds, "unified Host snapshot pool is not supported with GDS eviction");
+
+    SchedulerConfig unified_tail_first = unified_gds;
+    unified_tail_first.prefix_cache_evict_policy = "lru";
+    unified_tail_first.prefix_cache_gds_prefill_cost.reset();
+    unified_tail_first.evict_host_tail_checkpoints_first = true;
+    expect_invalid_msg(unified_tail_first,
+                       "unified Host snapshot pool is not supported with --kvstore-evict-tail-checkpoints-first");
 }
 
 TEST(UnifiedHostPoolTest, HybridHostPrimaryDuplicateAndPublishabilityAccounting) {
@@ -2561,6 +2587,416 @@ TEST(UnifiedHostPoolTest, NumAvailableHostLcmBlocksTracksCachedPinnedUncachedRel
     host_index.Invalidate(host_pool);
     EXPECT_EQ(host_pool.NumEmptyLcmBlocks(), 5);
     EXPECT_EQ(coordinator.NumAvailableHostLcmBlocks(), 4);
+}
+
+TEST(UnifiedHostPoolTest, CommitAdmissionEvictsPlannedHostVictimBeforeDuplicatePublication) {
+    constexpr std::int32_t kP = 2;
+    const std::vector<CacheGroupSpec> specs{HostFullSpec(kP), DeviceFullSpec(kP)};
+    BlockPool device_pool{8, {1, 1}};
+    BlockPool host_pool{2, {1, 1}};
+    CacheCoordinator coordinator = MakeTestCoordinator(specs, kP, device_pool, &host_pool, /*write_back=*/false,
+                                                       /*host_l2=*/false, /*snapshot_pool=*/&host_pool);
+
+    std::vector<BlockTable> req_a(specs.size());
+    const auto a_res = AdmitForTest(coordinator, req_a, /*num_tokens=*/2);
+    ASSERT_TRUE(a_res.has_value());
+
+    // Admit req_b before req_a publishes so req_b holds an unpublished duplicate block.
+    std::vector<BlockTable> req_b(specs.size());
+    const auto b_res = AdmitForTest(coordinator, req_b, /*num_tokens=*/2);
+    ASSERT_TRUE(b_res.has_value());
+    ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
+
+    // req_a publishes "k0" and releases its tables, leaving cold "k0" as the sole evictable Host block.
+    const std::vector<std::string> hashes{"k0"};
+    CacheCompletedBlocksForTest(coordinator, req_a, hashes, a_res->access_epoch, /*first_new_prefix_page=*/0,
+                                /*num_computed_tokens=*/2, CacheBoundaryKind::kEndpoint,
+                                /*stream_completed_to_host=*/false, /*publish_state=*/false);
+    coordinator.Free(req_a);
+    ASSERT_TRUE(coordinator.GroupPrefixIndex(0).Contains(host_pool, KeyOf(0, "k0")));
+
+    // req_b publishes duplicate "k0" while requesting 1 new Host-primary page, forcing cold "k0" into host_victims.
+    const RequestProgress progress{
+        .completed_pages = CompletedPages{.prefix_hashes = hashes,
+                                          .first_new_prefix_page = 0,
+                                          .publish_state = false,
+                                          .boundary_kind = CacheBoundaryKind::kChunk},
+        .num_computed_tokens = 2,
+    };
+    std::vector<GroupDemand> demands{
+        GroupDemand{.table = &req_b[0], .extent = DenseGrowth{.num_tokens = 2}},
+        GroupDemand{.table = &req_b[1], .extent = DenseGrowth{.num_tokens = 2}},
+    };
+    const AdmissionOutcome outcome = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, progress, {},
+                                                       std::nullopt, b_res->access_epoch, {}, {});
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(outcome));
+    EXPECT_EQ(req_b[0].NumBlocks(), 2);
+    EXPECT_EQ(req_b[1].NumBlocks(), 2);
+    {
+        const CacheBlockRef indexed = coordinator.GroupPrefixIndex(0).Find(host_pool, KeyOf(0, "k0"));
+        ASSERT_TRUE(indexed);
+        EXPECT_EQ(indexed, req_b[0].Blocks()[0]);
+    }
+    EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
+
+    coordinator.Free(req_b);
+    EXPECT_TRUE(coordinator.ClearCache());
+}
+
+TEST(UnifiedHostPoolTest, CommitAdmissionAndRestoreEvictPlannedHostVictimBeforeDeviceWriteBack) {
+    constexpr std::int32_t kP = 2;
+    const std::vector<CacheGroupSpec> specs{HostFullSpec(kP), DeviceFullSpec(kP)};
+
+    // Part 1: Admit with tight Device and Host pools forces both cold Device block D and its
+    // cold Host L2 peer H into the plan's victims under write-back.
+    {
+        BlockPool device_pool{1, {1, 1}};
+        BlockPool host_pool{2, {1, 1}};
+        CacheCoordinator coordinator = MakeTestCoordinator(specs, kP, device_pool, &host_pool, /*write_back=*/true,
+                                                           /*host_l2=*/true, /*snapshot_pool=*/&host_pool);
+
+        const std::uint64_t epoch_pub = CacheCoordinatorTestAccess::NextAccessEpoch(coordinator) + 1;
+        PublishPrompt(coordinator, {"d0"}, 2, epoch_pub, /*publish_state=*/false);
+        // Make the Host L2 peer H strictly older than the Host-primary block so Host eviction picks H.
+        StoreHostL2(coordinator, host_pool, /*group_id=*/1, "d0", /*epoch=*/1);
+        ASSERT_EQ(device_pool.NumEmptyLcmBlocks(), 0);
+        ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
+        ASSERT_TRUE(coordinator.Host().ContainsHostCachedBlock(KeyOf(1, "d0")));
+
+        std::vector<BlockTable> req(specs.size());
+        const AdmissionOutcome outcome = AdmitOutcomeForTest(coordinator, req, /*num_tokens=*/2);
+        ASSERT_TRUE(std::holds_alternative<AdmissionResult>(outcome));
+        EXPECT_EQ(req[0].NumBlocks(), 1);
+        EXPECT_EQ(req[1].NumBlocks(), 1);
+        EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(KeyOf(1, "d0")));
+
+        auto segments = coordinator.TakeEvictedSegments();
+        EXPECT_FALSE(segments.empty());
+        for (auto& seg : segments) {
+            coordinator.Host().SettleEvictedSegment(std::move(seg), /*placed_on_host=*/false);
+        }
+        coordinator.Free(req);
+        EXPECT_TRUE(coordinator.ClearCache());
+    }
+
+    // Part 2: Restore under the same write-back contention evicts H before Device write-back can pin it.
+    {
+        BlockPool device_pool{1, {1, 1}};
+        BlockPool host_pool{4, {1, 1}};
+        CacheCoordinator coordinator = MakeTestCoordinator(specs, kP, device_pool, &host_pool, /*write_back=*/true,
+                                                           /*host_l2=*/true, /*snapshot_pool=*/&host_pool);
+
+        std::vector<BlockTable> victim(specs.size());
+        const auto victim_res = AdmitForTest(coordinator, victim, /*num_tokens=*/2);
+        ASSERT_TRUE(victim_res.has_value());
+
+        const std::vector<std::vector<ImageSlot>> no_host_slots(specs.size());
+        auto taken = coordinator.TakeImage(victim, /*num_tokens=*/2, no_host_slots);
+        ASSERT_TRUE(taken.has_value());
+        RetractionImage image = std::move(taken->image);
+        // Simulate snapshot D2H completion releasing source Device block refs.
+        taken.reset();
+        coordinator.Free(victim);
+        ASSERT_EQ(device_pool.NumEmptyLcmBlocks(), 1);
+        ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 2);
+
+        const std::uint64_t epoch_pub = CacheCoordinatorTestAccess::NextAccessEpoch(coordinator);
+        PublishPrompt(coordinator, {"d0"}, 2, epoch_pub, /*publish_state=*/false);
+        StoreHostL2(coordinator, host_pool, /*group_id=*/1, "d0", /*epoch=*/1);
+        ASSERT_EQ(device_pool.NumEmptyLcmBlocks(), 0);
+        ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
+        ASSERT_TRUE(coordinator.Host().ContainsHostCachedBlock(KeyOf(1, "d0")));
+
+        std::vector<BlockTable> restored(specs.size());
+        std::vector<GroupDemand> restore_demands{
+            GroupDemand{.table = &restored[0], .extent = DenseGrowth{.num_tokens = 0}, .reserve_tokens = 2},
+            GroupDemand{.table = &restored[1], .extent = DenseGrowth{.num_tokens = 0}, .reserve_tokens = 0},
+        };
+        const AdmissionOutcome outcome =
+            coordinator.Restore(image, restore_demands, /*copy_in_point=*/std::nullopt, victim_res->access_epoch);
+        ASSERT_TRUE(std::holds_alternative<AdmissionResult>(outcome));
+        EXPECT_EQ(restored[0].NumBlocks(), 2);
+        EXPECT_EQ(restored[1].NumBlocks(), 1);
+        EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(KeyOf(1, "d0")));
+
+        auto segments = coordinator.TakeEvictedSegments();
+        EXPECT_FALSE(segments.empty());
+        for (auto& seg : segments) {
+            coordinator.Host().SettleEvictedSegment(std::move(seg), /*placed_on_host=*/false);
+        }
+        coordinator.Free(restored);
+    }
+}
+
+TEST(UnifiedHostPoolTest, CommitAdmissionDepletedReserveDuplicatePublicationDoesNotFailAcquire) {
+    constexpr std::int32_t kP = 2;
+    const std::vector<CacheGroupSpec> specs{HostFullSpec(kP), DeviceFullSpec(kP)};
+    BlockPool device_pool{8, {1, 1}};
+    BlockPool host_pool{3, {2, 1}};
+    host_pool.SetRetractionParentReserve(1);
+    CacheCoordinator coordinator = MakeTestCoordinator(specs, kP, device_pool, &host_pool, /*write_back=*/false,
+                                                       /*host_l2=*/false, /*snapshot_pool=*/&host_pool);
+
+    // Parent 1 (packing=2): filled by req_x, which publishes and pins canonical "k0".
+    std::vector<BlockTable> req_x(specs.size());
+    const auto x_res = AdmitForTest(coordinator, req_x, /*num_tokens=*/4);
+    ASSERT_TRUE(x_res.has_value());
+    const std::vector<std::string> x_hashes{"k0", "k1"};
+    CacheCompletedBlocksForTest(coordinator, req_x, x_hashes, x_res->access_epoch, /*first_new_prefix_page=*/0,
+                                /*num_computed_tokens=*/4, CacheBoundaryKind::kEndpoint,
+                                /*stream_completed_to_host=*/false, /*publish_state=*/false);
+
+    // Parent 2 (packing=2): holds req_y's lone unpublished duplicate block + 1 free hole.
+    std::vector<BlockTable> req_y(specs.size());
+    const auto y_res = AdmitForTest(coordinator, req_y, /*num_tokens=*/2);
+    ASSERT_TRUE(y_res.has_value());
+    ASSERT_EQ(req_y[0].Blocks()[0]->Location().lcm_block_id, 2);
+    ASSERT_EQ(host_pool.OccupiedCount(2), 1);
+
+    // Deplete Parent 3 (the retraction reserve) so raw_empty == 0 < reserve == 1.
+    CacheBlockRef retract_pin = host_pool.AcquireBlock(/*group_id=*/1, /*allow_reserved_parents=*/true);
+    ASSERT_TRUE(retract_pin);
+    ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
+    ASSERT_EQ(host_pool.NumEffectiveEmptyLcmBlocks(), 0);
+    ASSERT_EQ(host_pool.NumFreeSlots(0), 1);
+
+    // req_y publishes duplicate "k0" while requesting 1 new Host-primary block.
+    const std::vector<std::string> y_hashes{"k0"};
+    const RequestProgress progress{
+        .completed_pages = CompletedPages{.prefix_hashes = y_hashes,
+                                          .first_new_prefix_page = 0,
+                                          .publish_state = false,
+                                          .boundary_kind = CacheBoundaryKind::kChunk},
+        .num_computed_tokens = 2,
+    };
+    std::vector<GroupDemand> demands{
+        GroupDemand{.table = &req_y[0], .extent = DenseGrowth{.num_tokens = 2}},
+        GroupDemand{.table = &req_y[1], .extent = DenseGrowth{.num_tokens = 2}},
+    };
+    const AdmissionOutcome outcome = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, progress, {},
+                                                       std::nullopt, y_res->access_epoch, {}, {});
+    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(outcome));
+    EXPECT_EQ(req_y[0].NumBlocks(), 2);
+    EXPECT_EQ(req_y[0].Blocks()[0], req_x[0].Blocks()[0]);
+    EXPECT_EQ(req_y[0].Blocks()[1]->Location().lcm_block_id, 2);
+    EXPECT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
+    EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
+
+    coordinator.Free(req_y);
+    coordinator.Free(req_x);
+    retract_pin.reset();
+    EXPECT_TRUE(coordinator.ClearCache());
+}
+
+TEST(UnifiedHostPoolTest, CommitAdmissionDepletedReserveUnusedCopyInReleaseDoesNotFailAcquire) {
+    constexpr std::int32_t kP = 4;
+    const std::vector<CacheGroupSpec> specs{HostFullSpec(kP), DeviceFullSpec(kP)};
+    BlockPool device_pool{8, {1, 1}};
+    BlockPool host_pool{3, {2, 1}};
+    host_pool.SetRetractionParentReserve(1);
+    CacheCoordinator coordinator = MakeTestCoordinator(specs, kP, device_pool, &host_pool, /*write_back=*/false,
+                                                       /*host_l2=*/false, /*snapshot_pool=*/&host_pool);
+
+    // req_x occupies Parent 1 slot 0 and publishes partial tail "tail0" (2 tokens inside page 0).
+    std::vector<BlockTable> req_x(specs.size());
+    const auto x_res = AdmitForTest(coordinator, req_x, /*num_tokens=*/2);
+    ASSERT_TRUE(x_res.has_value());
+    const TailPublication tail{.tail_tokens = 2, .hash = ContentHash{"tail0"}};
+    const RequestProgress x_prog{
+        .completed_pages = CompletedPages{.first_new_prefix_page = 0,
+                                          .tail = tail,
+                                          .owner_tail = OwnerTail::kFinal,
+                                          .publish_state = false,
+                                          .boundary_kind = CacheBoundaryKind::kEndpoint},
+        .num_computed_tokens = 2,
+    };
+    coordinator.CacheCompletedBlocks(req_x, x_prog, x_res->access_epoch);
+
+    // req_y places its live slot 0 in Parent 1 slot 1 and its reserved copy-in block as the
+    // lone occupant of Parent 2 (leaving 1 hole on Parent 2).
+    std::vector<BlockTable> req_y(specs.size());
+    auto y_res = AdmitForTest(coordinator, req_y, coordinator.Prober().ProbePrefix({}),
+                              GroupDemand{.extent = DenseGrowth{.num_tokens = 2}}, RequestProgress{},
+                              StateStep{StateStep::Kind::kRotate}, {}, CopyInPoint{.tokens = 2});
+    ASSERT_TRUE(y_res.has_value());
+    ASSERT_EQ(y_res->copy_in_blocks.size(), specs.size());
+    ASSERT_EQ(y_res->copy_in_blocks[0].size(), 1u);
+    ASSERT_EQ(req_y[0].Blocks()[0]->Location().lcm_block_id, 1);
+    ASSERT_EQ(y_res->copy_in_blocks[0][0]->Location().lcm_block_id, 2);
+    ASSERT_EQ(host_pool.OccupiedCount(2), 1);
+
+    // Deplete Parent 3 (the retraction reserve) so raw_empty == 0 < reserve == 1.
+    CacheBlockRef retract_pin = host_pool.AcquireBlock(/*group_id=*/1, /*allow_reserved_parents=*/true);
+    ASSERT_TRUE(retract_pin);
+    ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
+    ASSERT_EQ(host_pool.NumEffectiveEmptyLcmBlocks(), 0);
+    ASSERT_EQ(host_pool.NumFreeSlots(0), 1);
+
+    // req_y publishes the already-canonical tail "tail0" with kCopiedIn while growing by 4 tokens
+    // (+1 new Host-primary block). Because req_x already published "tail0", req_y's copy-in block
+    // on Parent 2 is released unused; Phase B must acquire into Parent 2 before that release.
+    const RequestProgress y_prog{
+        .completed_pages = CompletedPages{.first_new_prefix_page = 0,
+                                          .tail = tail,
+                                          .owner_tail = OwnerTail::kCopiedIn,
+                                          .publish_state = false,
+                                          .boundary_kind = CacheBoundaryKind::kEndpoint},
+        .num_computed_tokens = 2,
+    };
+    std::vector<GroupDemand> demands{
+        GroupDemand{.table = &req_y[0], .extent = DenseGrowth{.num_tokens = 4}},
+        GroupDemand{.table = &req_y[1], .extent = DenseGrowth{.num_tokens = 4}},
+    };
+    const AdmissionOutcome outcome =
+        coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands, y_prog, y_res->copy_in_blocks, std::nullopt,
+                          y_res->access_epoch, {}, {});
+    const auto* admitted = std::get_if<AdmissionResult>(&outcome);
+    ASSERT_NE(admitted, nullptr);
+    EXPECT_EQ(req_y[0].NumBlocks(), 2);
+    EXPECT_EQ(req_y[0].Blocks()[1]->Location().lcm_block_id, 2);
+    EXPECT_TRUE(y_res->copy_in_blocks[0].empty());
+    EXPECT_TRUE(admitted->pages_to_copy[0].empty());
+    EXPECT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
+    EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator).empty());
+
+    coordinator.Free(req_y);
+    coordinator.Free(req_x);
+    retract_pin.reset();
+    EXPECT_TRUE(coordinator.ClearCache());
+}
+
+TEST(UnifiedHostPoolTest, HostWatermarkClearCacheResetsBackoffAndRestoreHostOnlyShortfallKeepsClaims) {
+    constexpr std::int32_t kP = 2;
+    const std::vector<CacheGroupSpec> specs{HostFullSpec(kP), DeviceFullSpec(kP)};
+
+    // Part 1a: Under a depleted retraction reserve, reclaimHostPrimaryCapacity accounts for
+    // the signed reserve deficit (raw_empty - reserve) so it does not falsely back off.
+    {
+        BlockPool device_pool{8, {1, 1}};
+        BlockPool host_pool{4, {1, 1}};
+        host_pool.SetRetractionParentReserve(2);
+        CacheCoordinator coordinator = MakeTestCoordinator(specs, kP, device_pool, &host_pool, /*write_back=*/false,
+                                                           /*host_l2=*/true, /*snapshot_pool=*/&host_pool);
+        const std::array<std::int64_t, 2> reference{1, 1};
+        coordinator.ConfigureEvictionWatermark(reference, /*watermark=*/0.5, /*fraction=*/1.0);
+
+        std::vector<CacheBlockRef> pins;
+        for (int i = 0; i < 3; ++i) {
+            pins.push_back(host_pool.AcquireBlock(/*group_id=*/1, /*allow_reserved_parents=*/true));
+            ASSERT_TRUE(pins.back());
+        }
+        StoreHostL2(coordinator, host_pool, /*group_id=*/1, "h_only", /*epoch=*/1, /*allow_reserved=*/true);
+        ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
+
+        // With raw_empty == 0 < reserve == 2, evicting 1 parent cannot meet the reserve;
+        // reclaimable() must decline without entering backoff.
+        coordinator.ReclaimDeviceCapacity();
+        EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(KeyOf(1, "h_only")));
+
+        // Release 2 pins so raw_empty == reserve == 2; the very next call must reclaim immediately.
+        pins.resize(1);
+        ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 2);
+        coordinator.ReclaimDeviceCapacity();
+        EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(KeyOf(1, "h_only")));
+        EXPECT_EQ(host_pool.NumEmptyLcmBlocks(), 3);
+        EXPECT_EQ(host_pool.NumEffectiveEmptyLcmBlocks(), 1);
+    }
+
+    // Part 1b: ClearCache() resets host_shared watermark backoff so the next reclaim runs immediately.
+    {
+        BlockPool device_pool{8, {1, 1}};
+        BlockPool host_pool{4, {2, 2}};
+        CacheCoordinator coordinator = MakeTestCoordinator(specs, kP, device_pool, &host_pool, /*write_back=*/false,
+                                                           /*host_l2=*/true, /*snapshot_pool=*/&host_pool);
+        const std::array<std::int64_t, 2> reference{2, 2};
+        coordinator.ConfigureEvictionWatermark(reference, /*watermark=*/0.5, /*fraction=*/1.0);
+
+        // Each of the 4 Host parents holds 1 pinned + 1 cold Host L2 block of group 1:
+        // reclaimable() is optimistic (4 unpinned / packing 2 == 2 parents), while FitWhole() fails
+        // because every parent stays pinned, driving host_shared backoff to skip_rounds == 3.
+        std::vector<CacheBlockRef> pins;
+        for (int i = 0; i < 4; ++i) {
+            pins.push_back(host_pool.AcquireBlock(/*group_id=*/1));
+            ASSERT_TRUE(pins.back());
+            StoreHostL2(coordinator, host_pool, /*group_id=*/1, "l2_" + std::to_string(i),
+                        static_cast<std::uint64_t>(i + 1));
+        }
+        ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
+        coordinator.ReclaimDeviceCapacity();  // failure 1 -> skip_rounds = 1
+        coordinator.ReclaimDeviceCapacity();  // skipped -> skip_rounds = 0
+        coordinator.ReclaimDeviceCapacity();  // failure 2 -> skip_rounds = 3
+
+        pins.clear();
+        ASSERT_TRUE(coordinator.ClearCache());
+        ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 4);
+
+        // Fill all 4 Host parents with cold Host-primary entries; ClearCache() must have cleared
+        // host_shared backoff so a single ReclaimDeviceCapacity() reclaims down to target immediately.
+        for (int i = 0; i < 8; ++i) {
+            CacheBlockRef b = host_pool.AcquireBlock(/*group_id=*/0);
+            ASSERT_TRUE(b);
+            coordinator.GroupPrefixIndex(0).Register(host_pool, b, KeyOf(0, "hp_" + std::to_string(i)),
+                                                     static_cast<std::uint64_t>(i + 1), /*logical_block_index=*/0,
+                                                     CacheBoundaryKind::kEndpoint, /*newly_cached=*/nullptr,
+                                                     /*session=*/nullptr);
+        }
+        ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
+        coordinator.ReclaimDeviceCapacity();
+        EXPECT_GE(host_pool.NumEmptyLcmBlocks(), 2);
+        EXPECT_LE(coordinator.GroupPrefixIndex(0).NumEntries(host_pool), 4);
+    }
+
+    // Part 2: Restore() with a HostOnly() shortfall breaks before dropping Device claims,
+    // preserving HostOnly() instead of overwriting to {device=true, host=true}.
+    {
+        BlockPool device_pool{1, {1, 1}};
+        BlockPool host_pool{3, {1, 1}};
+        CacheCoordinator coordinator = MakeTestCoordinator(specs, kP, device_pool, &host_pool, /*write_back=*/true,
+                                                           /*host_l2=*/true, /*snapshot_pool=*/&host_pool);
+
+        std::vector<BlockTable> req(specs.size());
+        const auto res = AdmitForTest(coordinator, req, /*num_tokens=*/2);
+        ASSERT_TRUE(res.has_value());
+        const std::vector<std::string> hashes{"p0"};
+        CacheCompletedBlocksForTest(coordinator, req, hashes, res->access_epoch, /*first_new_prefix_page=*/0,
+                                    /*num_computed_tokens=*/2, CacheBoundaryKind::kEndpoint,
+                                    /*stream_completed_to_host=*/false, /*publish_state=*/false);
+        StoreHostL2(coordinator, host_pool, /*group_id=*/1, "p0", res->access_epoch);
+
+        CacheBlockRef host_l2_pin = coordinator.GroupPrefixIndex(1).Find(host_pool, KeyOf(1, "p0"));
+        ASSERT_TRUE(host_l2_pin);
+        std::vector<std::vector<ImageSlot>> host_cached_slots(specs.size());
+        host_cached_slots[1].push_back(ImageSlot{.slot_index = 0,
+                                                 .block = std::move(host_l2_pin),
+                                                 .key = KeyOf(1, "p0"),
+                                                 .logical_block_index = 0,
+                                                 .boundary_kind = CacheBoundaryKind::kEndpoint});
+        const auto taken = coordinator.TakeImage(req, /*num_tokens=*/2, host_cached_slots);
+        ASSERT_TRUE(taken.has_value());
+        coordinator.Free(req);
+
+        // Pin Device "p0" so claiming it succeeds (0 Device blocks needed) while dropping claims fails on Device.
+        CacheBlockRef device_pin = coordinator.AcquireDeviceCachedBlock(KeyOf(1, "p0"));
+        ASSERT_TRUE(device_pin);
+        // Pin the last remaining Host parent so Host reserve demand fails.
+        CacheBlockRef host_pin = host_pool.AcquireBlock(/*group_id=*/0);
+        ASSERT_TRUE(host_pin);
+        ASSERT_EQ(device_pool.NumEmptyLcmBlocks(), 0);
+        ASSERT_EQ(host_pool.NumEmptyLcmBlocks(), 0);
+
+        std::vector<BlockTable> restored(specs.size());
+        std::vector<GroupDemand> restore_demands{
+            GroupDemand{.table = &restored[0], .extent = DenseGrowth{.num_tokens = 0}, .reserve_tokens = 2},
+            GroupDemand{.table = &restored[1], .extent = DenseGrowth{.num_tokens = 0}, .reserve_tokens = 0},
+        };
+        const AdmissionOutcome outcome =
+            coordinator.Restore(taken->image, restore_demands, /*copy_in_point=*/std::nullopt, res->access_epoch);
+        const auto* shortfall = std::get_if<AdmissionShortfall>(&outcome);
+        ASSERT_NE(shortfall, nullptr);
+        EXPECT_FALSE(shortfall->device);
+        EXPECT_TRUE(shortfall->host);
+        EXPECT_TRUE(shortfall->HostOnly());
+    }
 }
 
 }  // namespace

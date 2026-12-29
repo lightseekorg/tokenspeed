@@ -409,6 +409,11 @@ def _registration_limit_rank(rank, rendezvous):
         for node, free, expected in (
             (0, 2, 1),  # Both ranks split a single NUMA node's spare GiB.
             (rank, 2, 3),  # Each rank has its own spare GiB.
+            (
+                0 if rank == 0 else None,
+                2,
+                3,
+            ),  # Mixed NUMA/unbound ranks join all_gather without deadlock.
             (rank, 4 if rank == 0 else 1, 0),
         ):
             with (
@@ -440,6 +445,8 @@ def _registration_limit_rank(rank, rendezvous):
                     ),
                     is_nvidia=True,
                     host_register_chunk_bytes=gib,
+                    release_host_cache_on_sleep=False,
+                    release_snapshot_on_sleep=False,
                     world_cpu_group=torch.distributed.group.WORLD,
                 )
             if expected:

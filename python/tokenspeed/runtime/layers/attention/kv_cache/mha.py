@@ -70,18 +70,25 @@ class MHATokenToKVPool(CachePool):
     # tails finite.
     requires_page_zeroing = True
 
-    def zero_new_blocks(self, new_page_ids: Mapping[str, np.ndarray]) -> None:
+    def zero_new_blocks(
+        self,
+        new_page_ids: Mapping[str, np.ndarray],
+        *,
+        sync_l2_streams: bool = True,
+    ) -> None:
         """Zero every arena field of newly granted pages.
 
         Args:
             new_page_ids: Cache group id to this rank's local page ids. An
                 empty mapping does nothing.
+            sync_l2_streams: Whether unified Host-primary clears wait on bound
+                L2 transfer streams beforehand.
 
         The arena is shared by every view over it, so this also clears those
         pages for a draft view of the same arena.
         """
         if new_page_ids:
-            self.arena.zero_blocks(new_page_ids)
+            self.arena.zero_blocks(new_page_ids, sync_l2_streams=sync_l2_streams)
 
     def __init__(
         self,

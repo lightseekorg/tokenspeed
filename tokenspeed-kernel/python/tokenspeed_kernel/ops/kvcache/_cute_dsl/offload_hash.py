@@ -473,9 +473,25 @@ class HashResolve:
                 lru[r * self.h + j] = order[b * self.h + source]
 
 
+@cute.jit
+def _host_page_and_row(
+    g: Int64,
+    page_tokens: cutlass.Constexpr,
+    page_shift: Int32,
+    page_mask: Int32,
+):
+    if cutlass.const_expr((page_tokens & (page_tokens - 1)) == 0):
+        return g >> Int64(page_shift), g & Int64(page_mask)
+    else:
+        return g // Int64(page_tokens), g % Int64(page_tokens)
+
+
 class CopyRows:
-    def __init__(self, row_units, writeback, bypass_16b):
-        self.row, self.writeback, self.bypass_16b = row_units, writeback, bypass_16b
+    def __init__(self, row_units, writeback, bypass_16b, page_tokens):
+        self.row = row_units
+        self.writeback = writeback
+        self.bypass_16b = bypass_16b
+        self.page_tokens = page_tokens
 
     @cute.jit
     def __call__(
@@ -528,8 +544,9 @@ class CopyRows:
         g, d = Int64(src[row]), Int64(dst[row])
         if (g > 0) and (d >= 0):
             row_bytes = Int64(self.row) * 16
-            page_id = g >> Int64(page_shift)
-            row_in_page = g & Int64(page_mask)
+            page_id, row_in_page = _host_page_and_row(
+                g, self.page_tokens, page_shift, page_mask
+            )
             h_row = (
                 host_base + page_id * host_page_stride_bytes + row_in_page * row_bytes
             )
@@ -554,8 +571,9 @@ class CopyRows:
         tid = cute.arch.thread_idx()[0]
         g, d = Int64(src[row]), Int64(dst[row])
         if (g > 0) and (d >= 0):
-            page_id = g >> Int64(page_shift)
-            row_in_page = g & Int64(page_mask)
+            page_id, row_in_page = _host_page_and_row(
+                g, self.page_tokens, page_shift, page_mask
+            )
             h_base = page_id * host_page_stride_units + row_in_page * Int64(self.row)
             d_base = d * Int64(self.row)
             for col in range(tid, self.row, 128):
@@ -575,8 +593,11 @@ _PERSISTENT_WARPS_PER_REQ = _PERSISTENT_CTAS_PER_REQ * _WARPS_PER_CTA
 class CopyRowsCompacted:
     """Persistent-grid Host->GPU copy over compacted per-request miss lists."""
 
-    def __init__(self, row_units, width, bypass_16b):
-        self.row, self.width, self.bypass_16b = row_units, width, bypass_16b
+    def __init__(self, row_units, width, bypass_16b, page_tokens):
+        self.row = row_units
+        self.width = width
+        self.bypass_16b = bypass_16b
+        self.page_tokens = page_tokens
 
     @cute.jit
     def __call__(
@@ -645,8 +666,9 @@ class CopyRowsCompacted:
             for k in range(cta * _WARPS_PER_CTA + warp, cnt, _PERSISTENT_WARPS_PER_REQ):
                 g, d = Int64(src[base + k]), Int64(dst[base + k])
                 if (g > 0) and (d >= 0):
-                    page_id = g >> Int64(page_shift)
-                    row_in_page = g & Int64(page_mask)
+                    page_id, row_in_page = _host_page_and_row(
+                        g, self.page_tokens, page_shift, page_mask
+                    )
                     h_row = (
                         host_base
                         + page_id * host_page_stride_bytes
@@ -677,8 +699,9 @@ class CopyRowsCompacted:
             for k in range(cta * _WARPS_PER_CTA + warp, cnt, _PERSISTENT_WARPS_PER_REQ):
                 g, d = Int64(src[base + k]), Int64(dst[base + k])
                 if (g > 0) and (d >= 0):
-                    page_id = g >> Int64(page_shift)
-                    row_in_page = g & Int64(page_mask)
+                    page_id, row_in_page = _host_page_and_row(
+                        g, self.page_tokens, page_shift, page_mask
+                    )
                     h_base = page_id * host_page_stride_units + row_in_page * Int64(
                         self.row
                     )
@@ -771,8 +794,10 @@ class RowMetadata:
 class SeedRows:
     """Persistent-grid seed copy with immediate early exit for seeded requests."""
 
-    def __init__(self, row_units, bypass_16b):
-        self.row, self.bypass_16b = row_units, bypass_16b
+    def __init__(self, row_units, bypass_16b, page_tokens):
+        self.row = row_units
+        self.bypass_16b = bypass_16b
+        self.page_tokens = page_tokens
 
     @cute.jit
     def __call__(
@@ -843,8 +868,9 @@ class SeedRows:
             ):
                 g, d = Int64(full[base + s]), Int64(hot[base + s])
                 if (g > 0) and (d >= 0):
-                    page_id = g >> Int64(page_shift)
-                    row_in_page = g & Int64(page_mask)
+                    page_id, row_in_page = _host_page_and_row(
+                        g, self.page_tokens, page_shift, page_mask
+                    )
                     h_row = (
                         host_base
                         + page_id * host_page_stride_bytes
@@ -880,8 +906,9 @@ class SeedRows:
             ):
                 g, d = Int64(full[base + s]), Int64(hot[base + s])
                 if (g > 0) and (d >= 0):
-                    page_id = g >> Int64(page_shift)
-                    row_in_page = g & Int64(page_mask)
+                    page_id, row_in_page = _host_page_and_row(
+                        g, self.page_tokens, page_shift, page_mask
+                    )
                     h_base = page_id * host_page_stride_units + row_in_page * Int64(
                         self.row
                     )

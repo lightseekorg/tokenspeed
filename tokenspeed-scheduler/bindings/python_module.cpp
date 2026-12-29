@@ -259,13 +259,19 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
                tokenspeed::CacheTransferPolicy transfer_policy, std::int32_t shard_count, bool replayable,
                std::int32_t checkpoint_granularity, std::int32_t sink_tokens, std::optional<bool> l1_mapped_host_pool,
                std::optional<tokenspeed::CacheTier> primary_tier) {
-                if (l1_mapped_host_pool.has_value()) {
-                    throw std::invalid_argument(
-                        "CacheGroupConfig: l1_mapped_host_pool was removed; configure "
-                        "primary_tier=CacheTier.Host with SchedulerConfig.num_host_pages and "
-                        "host_group_packing");
-                }
                 const tokenspeed::CacheTier resolved_tier = primary_tier.value_or(tokenspeed::CacheTier::kDevice);
+                if (l1_mapped_host_pool.has_value()) {
+                    if (*l1_mapped_host_pool) {
+                        throw std::invalid_argument(
+                            "CacheGroupConfig: l1_mapped_host_pool was removed; configure "
+                            "primary_tier=CacheTier.Host with SchedulerConfig.num_host_pages and "
+                            "host_group_packing");
+                    }
+                    if (resolved_tier != tokenspeed::CacheTier::kDevice) {
+                        throw std::invalid_argument(
+                            "CacheGroupConfig: l1_mapped_host_pool=False conflicts with non-Device primary_tier");
+                    }
+                }
                 new (self) tokenspeed::CacheGroupConfig{
                     .group_id = std::move(group_id),
                     .block_granularity = block_granularity,

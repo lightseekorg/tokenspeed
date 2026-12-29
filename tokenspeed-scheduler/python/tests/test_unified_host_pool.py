@@ -270,13 +270,36 @@ def test_legacy_l1_mapped_host_pool_rejected_with_migration_message():
         1,
         0,
     )
-    for legacy_val in (True, False):
-        with pytest.raises(ValueError, match="l1_mapped_host_pool was removed"):
-            CacheGroupConfig(*base_pos, legacy_val)
-        with pytest.raises(ValueError, match="l1_mapped_host_pool was removed"):
-            CacheGroupConfig(
-                "full_attention", 64, 17, AttnKind.Full, l1_mapped_host_pool=legacy_val
-            )
+    with pytest.raises(ValueError, match="l1_mapped_host_pool was removed"):
+        CacheGroupConfig(*base_pos, True)
+    with pytest.raises(ValueError, match="l1_mapped_host_pool was removed"):
+        CacheGroupConfig(
+            "full_attention", 64, 17, AttnKind.Full, l1_mapped_host_pool=True
+        )
+    g_false_pos = CacheGroupConfig(*base_pos, False)
+    assert g_false_pos.primary_tier == CacheTier.Device
+    g_false_kw = CacheGroupConfig(
+        "full_attention", 64, 17, AttnKind.Full, l1_mapped_host_pool=False
+    )
+    assert g_false_kw.primary_tier == CacheTier.Device
+    g_false_dev = CacheGroupConfig(
+        "full_attention",
+        64,
+        17,
+        AttnKind.Full,
+        l1_mapped_host_pool=False,
+        primary_tier=CacheTier.Device,
+    )
+    assert g_false_dev.primary_tier == CacheTier.Device
+    with pytest.raises(ValueError, match="conflicts with non-Device primary_tier"):
+        CacheGroupConfig(
+            "full_attention",
+            64,
+            17,
+            AttnKind.Full,
+            l1_mapped_host_pool=False,
+            primary_tier=CacheTier.Host,
+        )
 
     g_none = CacheGroupConfig(*base_pos, None)
     assert g_none.primary_tier == CacheTier.Device

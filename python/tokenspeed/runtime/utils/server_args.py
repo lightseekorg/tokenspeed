@@ -2466,6 +2466,7 @@ class ServerArgs:
             self.retraction_snapshot_host_gb = 0.0
             self.retraction_snapshot_ratio = 0.0
             self.retraction_snapshot_max_requests = 0
+            self._retraction_snapshot_max_requests_explicit = False
             # The scheduler refuses the knob on a pool-less engine.
             self.debug_force_retraction_interval = 0
             return
@@ -2610,6 +2611,15 @@ class ServerArgs:
                     or self.kvstore_storage_backend_extra_config is not None,
                 ),
                 ("--disk-tier-paths", self.disk_tier_paths is not None),
+                ("--kvstore-huffman-config", self.kvstore_huffman_config is not None),
+                (
+                    "--prefix-cache-evict-policy gds",
+                    self.prefix_cache_evict_policy == "gds",
+                ),
+                (
+                    "--kvstore-evict-tail-checkpoints-first",
+                    bool(self.kvstore_evict_tail_checkpoints_first),
+                ),
             )
             if active
         ]

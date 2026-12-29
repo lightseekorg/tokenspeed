@@ -110,6 +110,13 @@ void SchedulerConfig::Validate() const {
                     ? "Scheduler: primary_tier=Host is not supported with --kvstore-evict-tail-checkpoints-first"
                     : "Scheduler: primary_tier=Host is not supported with GDS eviction");
         }
+        if (UsesUnifiedHostSnapshotPool()) {
+            throw std::invalid_argument(
+                evict_host_tail_checkpoints_first
+                    ? "Scheduler: unified Host snapshot pool is not supported with "
+                      "--kvstore-evict-tail-checkpoints-first"
+                    : "Scheduler: unified Host snapshot pool is not supported with GDS eviction");
+        }
         const std::string policy = evict_host_tail_checkpoints_first ? "--kvstore-evict-tail-checkpoints-first" : "gds";
         if (disable_prefix_cache) throw std::invalid_argument("Scheduler: " + policy + " requires prefix caching");
         if (std::ranges::none_of(cache_groups, [](const auto& group) {

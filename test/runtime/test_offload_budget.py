@@ -620,22 +620,16 @@ def test_arena_copy_syncs_offload_and_clear_zeroes_host_on_cpu(monkeypatch):
     layout, groups, cfg = independent_geometry()
     plan = layout.bind(2, independent_group_page_counts={"history": 5})
     storage = plan_cache_storage(plan, groups, offload=cfg, device="cpu")
-    zeros = torch.zeros
     monkeypatch.setattr(torch.version, "cuda", None)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(
-        torch,
-        "zeros",
-        lambda *size, pin_memory=False, **kwargs: zeros(*size, **kwargs),
-    )
-    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
     monkeypatch.setattr(torch.cuda, "Stream", lambda **kwargs: object())
     monkeypatch.setattr(torch.cuda, "Event", object)
     monkeypatch.setattr(offload_mod, "reset_lru", lambda *args, **kwargs: None)
 
-    arena = CacheArena.for_probe(
+    arena = CacheArena(
         plan, device="cpu", cache_group_specs=groups, storage_plan=storage
     )
+    assert arena.unified_host_storage is not None
     sync_calls = 0
     zero_device_calls = []
 
@@ -654,10 +648,12 @@ def test_arena_copy_syncs_offload_and_clear_zeroes_host_on_cpu(monkeypatch):
     import numpy as np
 
     host_field = arena.field("host")
-    host_field[8:16].fill_(7)
+    expected_pages = cfg.host_budget_bytes // 512
+    assert host_field.shape == (expected_pages, 8, 32)
+    host_field[1].fill_(7)
     arena.copy_blocks({"history": np.asarray([[1, 2]], dtype=np.int32)})
     assert sync_calls == 1
-    assert torch.equal(host_field[16:24], host_field[8:16])
+    assert torch.equal(host_field[2], host_field[1])
 
     arena.clear()
     assert sync_calls == 2
@@ -676,23 +672,19 @@ def test_independent_host_arena_on_cpu_skips_cuda_registration_on_cuda_build(
     plan = layout.bind(2, independent_group_page_counts={"history": 5})
     storage = plan_cache_storage(plan, groups, offload=cfg, device="cpu")
     assert storage.register_host
-    zeros = torch.zeros
     monkeypatch.setattr(torch.version, "cuda", "12.8")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(
-        torch,
-        "zeros",
-        lambda *size, pin_memory=False, **kwargs: zeros(*size, **kwargs),
-    )
-    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
     monkeypatch.setattr(torch.cuda, "Stream", lambda **kwargs: object())
     monkeypatch.setattr(torch.cuda, "Event", object)
     monkeypatch.setattr(offload_mod, "reset_lru", lambda *args, **kwargs: None)
 
-    arena = CacheArena.for_probe(
+    arena = CacheArena(
         plan, device="cpu", cache_group_specs=groups, storage_plan=storage
     )
-    assert arena.field("host").shape == (5 * 8, 32)
+    assert arena.unified_host_storage is not None
+    assert arena.unified_host_storage._registered_backing is None
+    expected_pages = cfg.host_budget_bytes // 512
+    assert arena.field("host").shape == (expected_pages, 8, 32)
 
 
 def test_layout_from_lcm_plan_uses_nonnegative_offset_for_independent_plane():
@@ -715,6 +707,10 @@ def test_layout_from_lcm_plan_uses_nonnegative_offset_for_independent_plane():
 
 
 def test_independent_host_arena_uses_pinned_allocator_without_nvidia_cuda(monkeypatch):
+    from tokenspeed.runtime.cache.host_allocation import (
+        HOST_BUFFER_ALIGNMENT_BYTES,
+        HostDramAllocator,
+    )
     from tokenspeed.runtime.layers.attention.kv_cache import offload as offload_mod
     from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
 
@@ -722,28 +718,43 @@ def test_independent_host_arena_uses_pinned_allocator_without_nvidia_cuda(monkey
     plan = layout.bind(2, independent_group_page_counts={"history": 5})
     storage = plan_cache_storage(plan, groups, offload=cfg, device="cpu")
     assert storage.register_host
-    zeros = torch.zeros
-    pinned_allocations = []
-
-    def zeros_without_pinning(*size, pin_memory=False, **kwargs):
-        if pin_memory:
-            assert kwargs["device"] == "cpu"
-            pinned_allocations.append(size)
-        return zeros(*size, **kwargs)
-
     monkeypatch.setattr(torch.version, "cuda", None)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch, "zeros", zeros_without_pinning)
-    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
     monkeypatch.setattr(torch.cuda, "Stream", lambda **kwargs: object())
     monkeypatch.setattr(torch.cuda, "Event", object)
     monkeypatch.setattr(offload_mod, "reset_lru", lambda *args, **kwargs: None)
 
-    arena = CacheArena.for_probe(
+    arena = CacheArena(
         plan, device="cpu", cache_group_specs=groups, storage_plan=storage
     )
-    assert pinned_allocations == [(storage.host_bytes,)]
-    assert arena.field("host").shape == (5 * 8, 32)
+    assert arena.unified_host_storage is not None
+    assert arena.unified_host_storage._registered_backing is None
+    assert arena.unified_host_storage.register_chunk_bytes == 0
+    expected_pages = cfg.host_budget_bytes // 512
+    assert arena.field("host").shape == (expected_pages, 8, 32)
+    assert arena.allocated_host_bytes == expected_pages * 512
+
+    empty = torch.empty
+    pinned_allocations = []
+
+    def empty_without_pinning(*size, pin_memory=False, **kwargs):
+        if pin_memory:
+            pinned_allocations.append(size)
+        return empty(*size, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", empty_without_pinning)
+    allocator = HostDramAllocator(
+        device="cuda:0",
+        numa_node=None,
+        register_chunk_bytes=128 << 20,
+        register_serialize=False,
+    )
+    buf, backing = allocator.allocate_contiguous(arena.allocated_host_bytes, align=True)
+    assert backing is None
+    assert buf.data_ptr() % HOST_BUFFER_ALIGNMENT_BYTES == 0
+    assert pinned_allocations == [
+        (arena.allocated_host_bytes + HOST_BUFFER_ALIGNMENT_BYTES - 1,)
+    ]
 
 
 def test_independent_host_arena_binds_sparse_rows():
@@ -756,34 +767,47 @@ def test_independent_host_arena_binds_sparse_rows():
     cfg = replace(cfg, host_budget_bytes=mmap.PAGESIZE)
     plan = layout.bind(2, independent_group_page_counts={"history": 5})
     storage = plan_cache_storage(plan, groups, offload=cfg, device="cuda:0")
-    arena = CacheArena.for_probe(
+    arena = CacheArena(
         plan, device="cuda:0", cache_group_specs=groups, storage_plan=storage
     )
-    history = arena.field("host")
-    assert history.is_pinned() and history.is_contiguous()
-    assert arena.runtime_contract.virtual_block_counts == {"history": 5, "device": 3}
-    assert arena.allocated_host_bytes == storage.host_bytes
-    assert (
-        arena.allocated_device_bytes
-        == storage.device_history_bytes + storage.persistent_workspace_bytes
-    )
-    assert history.shape == (5 * 8, 32)
-    history[-1].fill_(3)
-    offload = arena.offload
-    offload.begin(
-        torch.tensor([1], device="cuda:0", dtype=torch.int32),
-        num_extends=0,
-        stream=torch.cuda.current_stream(),
-    )
-    hot_row = cfg.buffer_tokens
-    offload.seed(
-        "host",
-        torch.tensor([[history.shape[0] - 1]], device="cuda:0", dtype=torch.int64),
-        torch.tensor([[hot_row]], device="cuda:0", dtype=torch.int64),
-    )
-    torch.testing.assert_close(
-        offload.fields["host"].device[hot_row].cpu(), history[-1]
-    )
+    try:
+        expected_pages = mmap.PAGESIZE // 512
+        history = arena.field("host")
+        assert arena.unified_host_storage is not None
+        assert history.is_pinned() and history.is_contiguous()
+        assert arena.runtime_contract.virtual_block_counts == {
+            "history": expected_pages,
+            "device": 3,
+        }
+        assert (
+            arena.allocated_host_bytes
+            == expected_pages * 512
+            == arena.unified_host_storage.total_allocation_bytes
+        )
+        assert (
+            arena.allocated_device_bytes
+            == storage.device_history_bytes + storage.persistent_workspace_bytes
+        )
+        assert history.shape == (expected_pages, 8, 32)
+        history[-1, -1].fill_(3)
+        offload = arena.offload
+        offload.begin(
+            torch.tensor([1], device="cuda:0", dtype=torch.int32),
+            num_extends=0,
+            stream=torch.cuda.current_stream(),
+        )
+        hot_row = cfg.buffer_tokens
+        last_row = history.shape[0] * history.shape[1] - 1
+        offload.seed(
+            "host",
+            torch.tensor([[last_row]], device="cuda:0", dtype=torch.int64),
+            torch.tensor([[hot_row]], device="cuda:0", dtype=torch.int64),
+        )
+        torch.testing.assert_close(
+            offload.fields["host"].device[hot_row].cpu(), history[-1, -1]
+        )
+    finally:
+        arena.release_probe_storage()
 
 
 def test_large_query_hash_scratch_is_prepaid():

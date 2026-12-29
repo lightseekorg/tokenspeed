@@ -1352,6 +1352,22 @@ class DeviceHandle:
 
     def release_weights(self, adapter) -> None:
         """Discard or back up weights only after device and KV work drained."""
+        if (
+            self._kv_transfer is not None
+            and self._host_cache_sleep is not None
+            and self._weight_memory is not None
+            and not self._weight_memory.kv_released
+        ):
+            arena = self._arena()
+            storage = (
+                arena.unified_host_storage if isinstance(arena, CacheArena) else None
+            )
+            backing = storage._registered_backing if storage is not None else None
+            if backing is not None and self._host_cache_sleep.tracks(backing):
+                raise RuntimeError(
+                    "Release KV before releasing weights when unified HostPool "
+                    "is registered with PD transfer"
+                )
         self.synchronize()
         # A weights-only sleep skips prepare_kv_release.
         self._release_attention_forward_caches()
@@ -2270,19 +2286,22 @@ def _use_unified_snapshot_storage(
     shared_l2_config,
     release_snapshot_on_sleep: bool,
     release_host_cache_on_sleep: bool,
+    prefix_cache_evict_policy: str,
+    evict_host_tail_checkpoints_first: bool,
 ) -> bool:
     """Whether retraction snapshots share the unified HostPool instead of a separate pool."""
+    if (
+        snapshot_pool.disabled
+        or huffman_config is not None
+        or shared_l2_config is not None
+        or (release_snapshot_on_sleep and not release_host_cache_on_sleep)
+        or prefix_cache_evict_policy == "gds"
+        or evict_host_tail_checkpoints_first
+    ):
+        return False
     if unified_host_storage is not None:
         return True
-    return (
-        enable_kvstore
-        and not snapshot_pool.disabled
-        and snapshot_pool.host_gb == 0
-        and snapshot_pool.ratio is None
-        and huffman_config is None
-        and shared_l2_config is None
-        and not (release_snapshot_on_sleep and not release_host_cache_on_sleep)
-    )
+    return enable_kvstore and snapshot_pool.host_gb == 0 and snapshot_pool.ratio is None
 
 
 def _compute_retraction_parent_reserve(
@@ -3016,6 +3035,13 @@ def build_device_side(
                 startup_resident_bytes=sum(startup_memory.samples.get("startup", ())),
             )
         _warm_rebound_draft(executor, server_args, has_draft=draft is not None)
+        if current_platform().is_nvidia:
+            serving_arena = views.token_to_kv_pool.arena
+            if (
+                isinstance(serving_arena, CacheArena)
+                and serving_arena.unified_host_storage is not None
+            ):
+                executor.warm_unified_host_zero_kernel()
         if current_platform().is_amd:
             # Kernels warmed above read the probe's small KV arena. On AMD,
             # Triton keys a compilation on whether each tensor's storage fits
@@ -3068,6 +3094,18 @@ def build_device_side(
                     server_args.kvstore_storage_backend is not None,
                 ),
                 ("--disk-tier-paths", server_args.disk_tier_paths is not None),
+                (
+                    "--kvstore-huffman-config",
+                    server_args.kvstore_huffman_config is not None,
+                ),
+                (
+                    "--prefix-cache-evict-policy gds",
+                    server_args.prefix_cache_evict_policy == "gds",
+                ),
+                (
+                    "--kvstore-evict-tail-checkpoints-first",
+                    bool(server_args.kvstore_evict_tail_checkpoints_first),
+                ),
             )
             if active
         ]
@@ -3209,6 +3247,8 @@ def build_device_side(
             shared_l2_config=server_args.shared_l2_config,
             release_snapshot_on_sleep=server_args.release_snapshot_on_sleep,
             release_host_cache_on_sleep=server_args.release_host_cache_on_sleep,
+            prefix_cache_evict_policy=server_args.prefix_cache_evict_policy,
+            evict_host_tail_checkpoints_first=server_args.kvstore_evict_tail_checkpoints_first,
         )
         host_cache_executor = HostCacheExecutor(
             views.token_to_kv_pool,
@@ -3240,8 +3280,6 @@ def build_device_side(
             host_primary_group_ids=tuple(contract.independent_group_ids),
         )
         host_tails = host_cache_executor.host_tails
-        if unified_host_storage is not None and isinstance(arena, CacheArena):
-            arena.bind_host_cache_executor(host_cache_executor)
     elif attn_tp_rank == 0:
         # With an executor the line comes from its resolved sizing.
         logger.info(

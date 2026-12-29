@@ -252,6 +252,9 @@ void CacheCoordinator::ClearCacheRetainingStorage() {
     store_.Boundaries().ClearAfterCacheClear();
     boundary_routes_disk_enabled_.reset();
     store_.Checkpoints().Clear();
+    if (eviction_watermark_) {
+        eviction_watermark_->host_shared = {};
+    }
 }
 
 bool CacheCoordinator::ClearDeviceCache() {
@@ -325,6 +328,9 @@ bool CacheCoordinator::clearDeviceCache(bool include_host_primary) {
     }
     if (eviction_watermark_) {
         eviction_watermark_->shared = {};
+        if (include_host_primary) {
+            eviction_watermark_->host_shared = {};
+        }
     }
     return true;
 }
@@ -381,6 +387,9 @@ bool CacheCoordinator::ClearCache() {
     store_.Boundaries().ClearAfterCacheClear();
     boundary_routes_disk_enabled_.reset();
     store_.Checkpoints().Clear();
+    if (eviction_watermark_) {
+        eviction_watermark_->host_shared = {};
+    }
     return true;
 }
 
@@ -1583,10 +1592,10 @@ void CacheCoordinator::MarkSupersededStateInput(const ContentHash& resumed_tail_
     bool touched_since = false;
     store_.ForEachBoundaryKey(
         CacheKey{.content_hash = resumed_tail_hash}, *tail_tokens, [&](std::size_t i, const CacheKey& key) {
-            if (CacheBlockRef block = store_.Groups()[i].Index().Find(store_.DevicePool(), key)) {
+            const BlockPool& pool = store_.PrimaryPool(i);
+            if (CacheBlockRef block = store_.Groups()[i].Index().Find(pool, key)) {
                 touched_since |=
-                    store_.Groups()[i].Index().MetadataFor(store_.DevicePool(), block->Location())->max_access_epoch >
-                    access_epoch;
+                    store_.Groups()[i].Index().MetadataFor(pool, block->Location())->max_access_epoch > access_epoch;
             }
         });
     if (touched_since) {
@@ -1597,8 +1606,9 @@ void CacheCoordinator::MarkSupersededStateInput(const ContentHash& resumed_tail_
     // leave the eviction order's newest end for its oldest.
     store_.ForEachBoundaryKey(
         CacheKey{.content_hash = resumed_tail_hash}, *tail_tokens, [&](std::size_t i, const CacheKey& key) {
-            if (CacheBlockRef block = store_.Groups()[i].Index().Find(store_.DevicePool(), key)) {
-                store_.Groups()[i].Index().Register(store_.DevicePool(), block, key, CacheStore::kSupersededAccessEpoch,
+            const BlockPool& pool = store_.PrimaryPool(i);
+            if (CacheBlockRef block = store_.Groups()[i].Index().Find(pool, key)) {
+                store_.Groups()[i].Index().Register(pool, block, key, CacheStore::kSupersededAccessEpoch,
                                                     /*logical_block_index=*/-1, CacheBoundaryKind::kChunk,
                                                     /*newly_cached=*/nullptr, SessionForAccess(access_epoch));
             }
@@ -2037,10 +2047,12 @@ std::optional<CacheCoordinator::SnapshotPoolPlan> CacheCoordinator::planSnapshot
     alignas(std::max_align_t) std::byte scratch_buf[4096];
     std::pmr::monotonic_buffer_resource scratch{scratch_buf, sizeof(scratch_buf)};
     CacheEvictionCandidates::LocationSet protected_locations{&scratch};
-    for (const std::vector<ImageSlot>& slots : host_served_slots) {
-        for (const ImageSlot& slot : slots) {
+    for (std::size_t g = 0; g < host_served_slots.size(); ++g) {
+        for (const ImageSlot& slot : host_served_slots[g]) {
             if (slot.block && slot.block.IsOwnedBy(snapshot_pool)) {
                 protected_locations.insert(slot.block->Location());
+            } else if (const auto loc = store_.Groups()[g].Index().LocationOf(snapshot_pool, slot.key)) {
+                protected_locations.insert(*loc);
             }
         }
     }

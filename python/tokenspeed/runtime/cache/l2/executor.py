@@ -303,11 +303,25 @@ _ranks_on_numa_node = ranks_on_numa_node
 
 
 def allocate_blob_arena(
-    rows: int, nbytes: int, *, numa_node: int | None
+    rows: int,
+    nbytes: int,
+    *,
+    numa_node: int | None,
+    device: str | torch.device | Any | None = None,
 ) -> torch.Tensor:
     """The pinned ``[rows, nbytes]`` uint8 slot-state arena, its pages on ``numa_node``."""
+    device_type = (
+        None
+        if device is None
+        else (
+            torch.device(device).type
+            if isinstance(device, (str, torch.device))
+            else device.type
+        )
+    )
+    pin_memory = nbytes > 0 and device_type != "cpu"
     with pages_on_node(numa_node):
-        return torch.empty((rows, nbytes), dtype=torch.uint8, pin_memory=nbytes > 0)
+        return torch.empty((rows, nbytes), dtype=torch.uint8, pin_memory=pin_memory)
 
 
 def _resolve_l2_lcm_blocks(
@@ -739,7 +753,11 @@ class HostCacheExecutor:
             )
         # A GPU's stores to the other node's pages are several times slower and stall its kernels.
         host_node = (
-            host_memory.host_numa_node(torch.cuda.current_device())
+            host_memory.host_numa_node(
+                device.index
+                if isinstance(device, torch.device) and device.index is not None
+                else torch.cuda.current_device()
+            )
             if device.type == "cuda"
             else None
         )
@@ -979,6 +997,7 @@ class HostCacheExecutor:
                     self.max_retracted_requests + 1,
                     self.blob_bytes,
                     numa_node=host_node,
+                    device=device,
                 )
         if l2_tier:
             logger.info(
@@ -1038,15 +1057,6 @@ class HostCacheExecutor:
         # launch; pure DMA transfers use copy engines only and stay overlapped.
         self.write_stream = new_cache_stream(None)
         self.load_stream = new_cache_stream(load_stream_priority())
-        from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
-
-        arena = device_pool.arena
-        if (
-            self.host_storage is not None
-            and isinstance(arena, CacheArena)
-            and arena.unified_host_storage is self.host_storage
-        ):
-            arena.bind_host_cache_executor(self)
         if snapshot_lcm_blocks and has_device_transfer_groups:
             with self._memory_saver_adapter.named_region("cache_transfer"):
                 self._snapshot_geometry = build_transfer_geometry(
@@ -1212,6 +1222,16 @@ class HostCacheExecutor:
             self._warmup_restore_transfers()
             if self._prefix is not None:
                 self._prefix.warmup()
+
+        from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
+
+        arena = device_pool.arena
+        if (
+            self.host_storage is not None
+            and isinstance(arena, CacheArena)
+            and arena.unified_host_storage is self.host_storage
+        ):
+            arena.bind_host_cache_executor(self)
 
     def _warmup_restore_transfers(self) -> None:
         """Warm each Host tier's unflagged and layer-ready transfers cleanly."""

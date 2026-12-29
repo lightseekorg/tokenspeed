@@ -438,7 +438,37 @@ def test_primary_tier_host_config_binding():
     )
     assert host_group.primary_tier == CacheTier.Host
 
-    # Legacy l1_mapped_host_pool kwarg and property are rejected with a migration message.
+    # Legacy l1_mapped_host_pool=False is accepted only for Device-primary groups.
+    legacy_false_default = CacheGroupConfig(
+        group_id="legacy_device_default",
+        block_granularity=64,
+        total_pages=17,
+        attn_kind=AttnKind.Full,
+        l1_mapped_host_pool=False,
+    )
+    assert legacy_false_default.primary_tier == CacheTier.Device
+
+    legacy_false_device = CacheGroupConfig(
+        group_id="legacy_device_explicit",
+        block_granularity=64,
+        total_pages=17,
+        attn_kind=AttnKind.Full,
+        l1_mapped_host_pool=False,
+        primary_tier=CacheTier.Device,
+    )
+    assert legacy_false_device.primary_tier == CacheTier.Device
+
+    with pytest.raises(ValueError, match="conflicts with non-Device primary_tier"):
+        CacheGroupConfig(
+            group_id="legacy_conflict",
+            block_granularity=64,
+            total_pages=17,
+            attn_kind=AttnKind.Full,
+            l1_mapped_host_pool=False,
+            primary_tier=CacheTier.Host,
+        )
+
+    # Legacy l1_mapped_host_pool=True kwarg and property access are rejected with a migration message.
     with pytest.raises(ValueError, match="l1_mapped_host_pool was removed"):
         CacheGroupConfig(
             group_id="legacy_host",
