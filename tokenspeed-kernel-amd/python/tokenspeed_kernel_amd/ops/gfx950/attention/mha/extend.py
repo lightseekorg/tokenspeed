@@ -73,6 +73,33 @@ _SPLIT_CHUNK = gl.constexpr(8)
 
 
 @gluon.jit
+def _order_by_cache_length(
+    pid_q, cu_seqlens_q, cache_seqlens, num_seqs, BLOCK_Q: gl.constexpr
+):
+    # The dispatch visits blocks in descending order. Give the requests with
+    # the longest contexts the highest ranges, breaking ties by request index.
+    # Use the same block boundaries as _find_seq_idx, including padding.
+    layout: gl.constexpr = gl.BlockedLayout([1], [64], [8], [0])
+    lane = gl.arange(0, 64, layout=layout)
+    active = lane < num_seqs
+    lengths = gl.load(cache_seqlens + lane, mask=active, other=0)
+    start = gl.load(cu_seqlens_q + lane, mask=active, other=0) // BLOCK_Q + lane
+    end = gl.load(cu_seqlens_q + lane + 1, mask=active, other=0) // BLOCK_Q + lane + 1
+    width = end - start
+    base = gl.zeros([64], gl.int32, layout=layout)
+    for i in range(num_seqs):
+        idx = lane * 0 + i
+        length = gl.gather(lengths, idx, axis=0)
+        n = gl.gather(width, idx, axis=0)
+        precedes = (length < lengths) | ((length == lengths) & (i < lane))
+        base += gl.where(precedes, n, 0)
+    selected = active & (pid_q >= base) & (pid_q < base + width)
+    mapped = gl.sum(gl.where(selected, start + (pid_q - base) + 1, 0), axis=0)
+    # A padded graph can have extra blocks after the last active request.
+    return gl.where(mapped == 0, pid_q, mapped - 1)
+
+
+@gluon.jit
 def _find_seq_idx(cu_seqlens_q_ptr, target_block, num_seqs, BLOCK_Q: gl.constexpr):
     # Map a ragged global q-block index to its request via binary search.
     left = 0
@@ -93,6 +120,7 @@ def _resolve_grid(
     cu_seqlens_q_ptr,
     num_seqs,
     RAGGED: gl.constexpr,
+    order_lengths,
     BLOCK_Q: gl.constexpr,
     pid_qblock,
     pid_batch,
@@ -103,6 +131,11 @@ def _resolve_grid(
     #   * ragged ``(total_num_q_blocks, ...)``: ``pid_qblock`` is a global q-block
     #     that binary-searches ``cu_seqlens_q`` to find its request.
     if RAGGED:
+        if order_lengths is not None:
+            if num_seqs <= 16:
+                pid_qblock = _order_by_cache_length(
+                    pid_qblock, cu_seqlens_q_ptr, order_lengths, num_seqs, BLOCK_Q
+                )
         batch = _find_seq_idx(cu_seqlens_q_ptr, pid_qblock, num_seqs, BLOCK_Q)
         seq_base = gl.load(cu_seqlens_q_ptr + batch)
         q_block_start = seq_base // BLOCK_Q + batch
@@ -1408,6 +1441,14 @@ def gluon_mha_extend_gfx950(
         cu_seqlens_q_ptr,
         num_seqs,
         RAGGED,
+        (
+            cache_seqlens_ptr
+            if NUM_WARPS == 8
+            and IS_FP8
+            and WINDOW_LEFT < 0
+            and _NUM_XCDS % N_KV_HEADS == 0
+            else None
+        ),
         cfg.BLOCK_Q,
         pid_q,
         pid_batch,
@@ -1551,6 +1592,7 @@ def gluon_mha_extend_split_gfx950(
         cu_seqlens_q_ptr,
         num_seqs,
         RAGGED,
+        None,
         cfg.BLOCK_Q,
         pid_qblock,
         gl.program_id(1),

@@ -3515,9 +3515,15 @@ The unsplit kernel places its workgroups by KV head when the head count
 divides the eight XCDs: workgroup `i` lands on XCD `i % 8`, each head gets its own
 `8 / heads` XCDs, and a head's blocks alternate over them, so the workgroups
 sharing an XCD's L2 stream one head's pages. Workgroups left over when the
-launch is not a multiple of eight take each head's last blocks. Blocks then run
-last to first, so the shortest work ends the launch. Every (query block, KV
-head) pair still runs once, so placement does not change the output.
+launch is not a multiple of eight take each head's last blocks.
+
+For these head counts, blocks run in reverse order within each request. For
+ragged full attention on the 8-wave FP8 tile, longer contexts come first
+for batches of up to 16 requests. To bound the cost per workgroup, larger
+batches keep the original launch order. Each participating lane counts the
+blocks of requests with shorter cache lengths and breaks ties by request
+index. A workgroup still computes the same rows in the same order over KV
+pages. Only the assignment of blocks to workgroups changes.
 
 ### gfx950 MLA extend
 
