@@ -145,6 +145,10 @@ class DeepseekV41Monokernel:
         self._front_mixes: set[int] = set()
         self._engram_joining: set[int] = set()
         self._folded: set[int] = set()
+        # Whether a draft captures the confidence features (adaptive DSpark):
+        # its last launch may then end without the join, so it does not run
+        # token parallel.
+        self._capture = False
         # The next layer's Engram hash ids and row mask of an engram-joining
         # launch: the model sets them before the layer runs (run reads them).
         self.engram_inputs: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -276,6 +280,7 @@ class DeepseekV41Monokernel:
         capture = self.draft_block and global_server_args_dict.get(
             "enable_dsv41_adaptive_dspark", False
         )
+        self._capture = bool(capture)
         # A launch folds out when it ends with the next boundary (no Engram
         # write) and the next launch folds in (an entered front or one past
         # an Engram tail folds out too).
@@ -519,12 +524,14 @@ class DeepseekV41Monokernel:
         (its entry), its FFN half on the rank's rows."""
         layers = len(self.layers)
         following = layer_id + 1
-        # The last layer's join is the final norm (the LM head's input). A
-        # decode step's launches join across the CED stages (the decoder view
-        # is every row), so they run token parallel on both sides.
+        # The last layer's join is the final norm (the LM head's input),
+        # which a draft's confidence capture skips. A decode step's launches
+        # join across the CED stages (the decoder view is every row), so they
+        # run token parallel on both sides.
         last = following == layers
         return (
             self._token_parallel()
+            and not (last and self._capture)
             and rows >= 12
             and rows % self.world == 0
             and rows // self.world <= 24
