@@ -91,6 +91,7 @@ def _reference(logits, bias, scale, normalize):
         use_minimum_route_chunks=True,
         runtime_rows=False,
         deterministic_order=True,
+        single_chunk=False,
     )
     return weights, ids, sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids
 
@@ -373,7 +374,13 @@ def test_a8w4_moe_takes_the_fused_sort_bitwise(
     def apply(routes):
         module._situ_sorted_routes = routes
         return moe_apply(
-            plan, hidden, module, logits, topk_weights=weights, topk_ids=ids
+            plan,
+            hidden,
+            module,
+            logits,
+            topk_weights=weights,
+            topk_ids=ids,
+            routing_staged=False,
         )
 
     expected = apply(None).clone()

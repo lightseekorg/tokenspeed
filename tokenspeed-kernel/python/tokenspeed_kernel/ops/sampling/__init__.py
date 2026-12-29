@@ -28,6 +28,10 @@ from __future__ import annotations
 import functools
 
 import torch as _torch
+from tokenspeed_kernel.ops.sampling._argmax_mask import (
+    _mask_argmax_result,
+    _validate_argmax_mask,
+)
 from tokenspeed_kernel.ops.sampling._constants import (
     SELECTED_LOGPROBS_BLOCK,
     VOCAB_SHARD_DRAFT_BLOCK,
@@ -37,21 +41,34 @@ from tokenspeed_kernel.ops.sampling._dspark_markov import (
     DsparkMarkovSampleWorkspace,
     dspark_markov_sample_workspace,
 )
+from tokenspeed_kernel.ops.sampling.draft import (
+    DraftSampleWorkspace,
+    draft_sample_and_record,
+    draft_sample_workspace,
+)
 from tokenspeed_kernel.ops.sampling.full_vocab import FullVocabTopK
 from tokenspeed_kernel.ops.sampling.logprob import blockwise_logprobs
 from tokenspeed_kernel.ops.sampling.positions import prepare_sampling_offsets
-from tokenspeed_kernel.ops.sampling.synthetic import write_synthetic_verify_outputs
+from tokenspeed_kernel.ops.sampling.synthetic import (
+    sample_synthetic_targets,
+    write_synthetic_verify_outputs,
+)
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
+from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 __all__ = [
+    "DraftSampleWorkspace",
+    "draft_sample_and_record",
+    "draft_sample_workspace",
     "DsparkMarkovSampleWorkspace",
     "SELECTED_LOGPROBS_BLOCK",
     "apply_vocab_mask",
     "argmax",
     "dspark_markov_sample_workspace",
     "dspark_markov_softmax",
+    "dspark_markov_softmax_inplace",
     "dspark_probs_scatter_and_sample",
     "eagle4_candidate_supports",
     "eagle4_candidate_tail",
@@ -60,6 +77,7 @@ __all__ = [
     "chain_verify_coins",
     "FullVocabTopK",
     "prepare_sampling_offsets",
+    "sample_synthetic_targets",
     "VOCAB_SHARD_DRAFT_BLOCK",
     "VOCAB_SHARD_DRAFT_FIELDS",
     "vocab_shard_draft_record",
@@ -178,6 +196,7 @@ def _argmax_torch_fallback(
 def argmax(
     logits: _torch.Tensor,
     *,
+    active_mask: _torch.Tensor | None = None,
     out: _torch.Tensor | None = None,
     solution: str | None = None,
     override: str | None = None,
@@ -185,6 +204,9 @@ def argmax(
     """Return row-wise argmax indices over the last logits dimension.
 
     Args:
+        active_mask: Optional bool ``[M]`` mask on the logits device. Inactive rows return
+            zero; active rows retain the selected leaf's exact result. Omission
+            computes every row. Unsupported leaves compute then mask their result.
         logits: Input logits with shape ``(M, N)``. The argmax is taken
             over the last dimension.
         out: Optional output buffer with shape ``(M,)`` and dtype int32 or
@@ -202,13 +224,15 @@ def argmax(
     Returns:
         A tensor containing argmax indices for each row of ``logits``.
     """
+    if active_mask is not None:
+        _validate_argmax_mask(logits, active_mask)
     if (
         logits.dim() != 2
         or logits.shape[0] == 0
         or not logits.is_cuda
         or logits.dtype not in _SUPPORTED_DTYPES
     ):
-        return _argmax_torch_fallback(logits, out=out)
+        return _mask_argmax_result(_argmax_torch_fallback(logits, out=out), active_mask)
 
     signature = format_signature(logits=dense_tensor_format(logits.dtype))
     try:
@@ -220,7 +244,7 @@ def argmax(
             override=override,
         )
     except NoKernelFoundError:
-        return _argmax_torch_fallback(logits, out=out)
+        return _mask_argmax_result(_argmax_torch_fallback(logits, out=out), active_mask)
 
     shape_params = {
         "M": logits.shape[0],
@@ -233,7 +257,11 @@ def argmax(
     with kernel_scope(
         "sampling", "argmax", logits.dtype, kernel_name=kernel.name, **shape_params
     ):
-        return kernel(logits, out=out)
+        if active_mask is not None:
+            spec = KernelRegistry.get().get_by_name(kernel.name)
+            if spec is not None and "active_mask" in spec.features:
+                return kernel(logits, out=out, active_mask=active_mask)
+        return _mask_argmax_result(kernel(logits, out=out), active_mask)
 
 
 # The CUDA shard top-k's widest launch: 8-CTA clusters of 1024 threads x 32
@@ -400,6 +428,7 @@ def vocab_shard_topk(
     vocab_mask: _torch.Tensor | None,
     values_out: _torch.Tensor | None,
     halo_out: _torch.Tensor | None,
+    skip_nan: bool = False,
 ) -> None:
     """One vocab shard's ``k`` best logits and their global ids, packed for
     the all-gather ``vocab_topk_merge`` reads.
@@ -434,6 +463,10 @@ def vocab_shard_topk(
             logits of the shard's first ``H`` columns (the halo of
             :func:`vocab_shard_logprob_layout`), or None. Given with
             ``values_out``.
+        skip_nan: Select as :func:`argmax` documents: NaNs (after the mask) are no
+            candidates and -0.0 ties with +0.0. A slot without a candidate
+            gets value NaN and id -1. By default a NaN ranks largest, as in
+            ``torch.topk``.
     """
     signature = format_signature(logits=dense_tensor_format(logits.dtype))
     traits = {
@@ -444,6 +477,7 @@ def vocab_shard_topk(
         "vocab_mask": vocab_mask is not None,
         "values_out": values_out is not None,
         "halo_out": halo_out is not None,
+        "skip_nan": skip_nan,
     }
     kernel = select_kernel("sampling", "vocab_shard_topk", signature, traits=traits)
     kernel(
@@ -457,6 +491,7 @@ def vocab_shard_topk(
         vocab_mask=vocab_mask,
         values_out=values_out,
         halo_out=halo_out,
+        skip_nan=skip_nan,
     )
 
 
@@ -466,6 +501,7 @@ def vocab_topk_merge(
     softcap: float | None,
     ids_out: _torch.Tensor,
     values_out: _torch.Tensor,
+    skip_nan: bool = False,
 ) -> None:
     """Every rank's ``vocab_shard_topk`` pairs to each row's sorted ``k`` best.
 
@@ -478,13 +514,16 @@ def vocab_topk_merge(
         ids_out: Contiguous ``[M, k]`` int64 or int32 global ids, descending
             value order, lowest rank-major slot first among equal values.
         values_out: Contiguous ``[M, k]`` fp32 values, in the same order.
+        skip_nan: The pairs come from a ``skip_nan`` selection: those whose
+            value is NaN are no candidates, and a slot without a candidate
+            gets value NaN and id -1.
     """
     kernel = select_kernel(
         "sampling",
         "vocab_topk_merge",
         format_signature(pairs=dense_tensor_format(pairs.dtype)),
     )
-    kernel(pairs, k, softcap, ids_out, values_out)
+    kernel(pairs, k, softcap, ids_out, values_out, skip_nan=skip_nan)
 
 
 def vocab_shard_draft_stats_width(shard_columns: int) -> int:
@@ -739,6 +778,75 @@ def vocab_shard_logprobs(
     kernel(partials, rows, tokens, row_max, shard_columns, vocab_size, out)
 
 
+def _dispatch_dspark_markov_softmax(
+    op_name: str,
+    base_logits: _torch.Tensor,
+    step: int,
+    anchor_ids: _torch.Tensor,
+    embedding: _torch.Tensor,
+    projection: _torch.Tensor,
+    slots: _torch.Tensor,
+    temperature_pool: _torch.Tensor,
+    top_k_pool: _torch.Tensor,
+    top_p_pool: _torch.Tensor,
+    seed_pool: _torch.Tensor,
+    workspace: DsparkMarkovSampleWorkspace,
+    vocab_size: int,
+    *,
+    prepare_step_inputs: bool,
+    write_slots: _torch.Tensor | None = None,
+    draft_probs: _torch.Tensor | None = None,
+) -> _torch.Tensor:
+    """Select and invoke a registered DSpark Markov softmax op.
+
+    Args:
+        op_name: Registered sampling op name (``dspark_markov_softmax`` or
+            ``dspark_markov_softmax_inplace``).
+        base_logits: ``[rows, block, local_vocab]`` precomputed step logits.
+        step: Block step in ``[0, block)``.
+        anchor_ids: ``[rows]`` anchor tokens preceding ``step == 0``.
+        embedding: ``[embed_vocab, rank]`` bigram embedding weights.
+        projection: ``[proj_vocab, rank]`` bigram projection weights.
+        slots: ``[rows]`` request pool indices selecting sampling metadata.
+        temperature_pool: Pool-indexed FP32 sampling temperatures.
+        top_k_pool: Pool-indexed int32 Top-K cutoffs (``1`` denotes greedy).
+        top_p_pool: Pool-indexed FP32 Top-P cutoffs.
+        seed_pool: Pool-indexed int64 Philox seeds.
+        workspace: Static batch-sized workspace.
+        vocab_size: Valid vocabulary width (``<= local_vocab``).
+        prepare_step_inputs: Gather per-row scalars and anchor embeddings.
+        write_slots: Destination slot per row for direct recording.
+        draft_probs: FP32 proposal table for direct recording.
+
+    Returns:
+        FP32 ``workspace.probs[:rows]`` from the selected kernel.
+    """
+    kernel = select_kernel(
+        "sampling",
+        op_name,
+        format_signature(base_logits=dense_tensor_format(base_logits.dtype)),
+    )
+    recording = {}
+    if write_slots is not None or draft_probs is not None:
+        recording = {"write_slots": write_slots, "draft_probs": draft_probs}
+    return kernel(
+        base_logits,
+        step,
+        anchor_ids,
+        embedding,
+        projection,
+        slots,
+        temperature_pool,
+        top_k_pool,
+        top_p_pool,
+        seed_pool,
+        workspace,
+        vocab_size,
+        prepare_step_inputs=prepare_step_inputs,
+        **recording,
+    )
+
+
 def dspark_markov_softmax(
     base_logits: _torch.Tensor,
     step: int,
@@ -754,11 +862,13 @@ def dspark_markov_softmax(
     vocab_size: int,
     *,
     prepare_step_inputs: bool,
+    write_slots: _torch.Tensor | None = None,
+    draft_probs: _torch.Tensor | None = None,
 ) -> _torch.Tensor:
     """Compute normalized probabilities for one sampled DSpark Markov step.
 
     Args:
-        base_logits: ``[rows, block, local_vocab]`` precomputed step logits.
+        base_logits: ``[rows, block, local_vocab]`` read-only step logits.
         step: Block step in ``[0, block)``.
         anchor_ids: ``[rows]`` anchor tokens preceding ``step == 0``.
         embedding: ``[embed_vocab, rank]`` bigram embedding weights.
@@ -773,17 +883,18 @@ def dspark_markov_softmax(
         vocab_size: Valid vocabulary width (``<= local_vocab``).
         prepare_step_inputs: Whether to gather per-row scalars and anchor
             embeddings before running the step (required on ``step == 0``).
+        write_slots: Destination slot per row for direct recording.
+        draft_probs: FP32 proposal table for direct recording. Supply both
+            outputs only with a workspace prepared for a fused filter that
+            leaves greedy and unfiltered rows untouched.
 
     Returns:
-        Normalized ``[rows, vocab_size]`` FP32 probabilities inside
-        ``workspace.probs[:rows]``.
+        FP32 ``workspace.probs[:rows]``. In direct recording mode only rows
+        requiring filtering are valid here. Other rows are already written
+        to ``draft_probs[write_slots, step]``.
     """
-    kernel = select_kernel(
-        "sampling",
+    return _dispatch_dspark_markov_softmax(
         "dspark_markov_softmax",
-        format_signature(base_logits=dense_tensor_format(base_logits.dtype)),
-    )
-    return kernel(
         base_logits,
         step,
         anchor_ids,
@@ -797,6 +908,78 @@ def dspark_markov_softmax(
         workspace,
         vocab_size,
         prepare_step_inputs=prepare_step_inputs,
+        write_slots=write_slots,
+        draft_probs=draft_probs,
+    )
+
+
+def dspark_markov_softmax_inplace(
+    base_logits: _torch.Tensor,
+    step: int,
+    anchor_ids: _torch.Tensor,
+    embedding: _torch.Tensor,
+    projection: _torch.Tensor,
+    slots: _torch.Tensor,
+    temperature_pool: _torch.Tensor,
+    top_k_pool: _torch.Tensor,
+    top_p_pool: _torch.Tensor,
+    seed_pool: _torch.Tensor,
+    workspace: DsparkMarkovSampleWorkspace,
+    vocab_size: int,
+    *,
+    prepare_step_inputs: bool,
+    write_slots: _torch.Tensor | None = None,
+    draft_probs: _torch.Tensor | None = None,
+) -> _torch.Tensor:
+    """Compute DSpark Markov probabilities, mutating ``base_logits`` in place.
+
+    Allows the CUDA direct-recording path to accumulate the bigram bias into
+    ``base_logits[:rows, step, :vocab_size]`` in place when step slices are
+    disjoint and aligned, skipping the intermediate logit write to
+    ``workspace.probs``.
+
+    Args:
+        base_logits: ``[rows, block, local_vocab]`` precomputed step logits
+            whose ``step`` slice may be overwritten in place.
+        step: Block step in ``[0, block)``.
+        anchor_ids: ``[rows]`` anchor tokens preceding ``step == 0``.
+        embedding: ``[embed_vocab, rank]`` bigram embedding weights.
+        projection: ``[proj_vocab, rank]`` bigram projection weights.
+        slots: ``[rows]`` request pool indices selecting sampling metadata.
+        temperature_pool: Pool-indexed FP32 sampling temperatures.
+        top_k_pool: Pool-indexed int32 Top-K cutoffs (``1`` denotes greedy).
+        top_p_pool: Pool-indexed FP32 Top-P cutoffs.
+        seed_pool: Pool-indexed int64 Philox seeds.
+        workspace: Static batch-sized workspace from
+            :func:`dspark_markov_sample_workspace`.
+        vocab_size: Valid vocabulary width (``<= local_vocab``).
+        prepare_step_inputs: Whether to gather per-row scalars and anchor
+            embeddings before running the step (required on ``step == 0``).
+        write_slots: Destination slot per row for direct recording.
+        draft_probs: FP32 proposal table for direct recording.
+
+    Returns:
+        FP32 ``workspace.probs[:rows]``. In direct recording mode only rows
+        requiring filtering are valid here. Other rows are already written
+        to ``draft_probs[write_slots, step]``.
+    """
+    return _dispatch_dspark_markov_softmax(
+        "dspark_markov_softmax_inplace",
+        base_logits,
+        step,
+        anchor_ids,
+        embedding,
+        projection,
+        slots,
+        temperature_pool,
+        top_k_pool,
+        top_p_pool,
+        seed_pool,
+        workspace,
+        vocab_size,
+        prepare_step_inputs=prepare_step_inputs,
+        write_slots=write_slots,
+        draft_probs=draft_probs,
     )
 
 
@@ -819,8 +1002,10 @@ def dspark_probs_scatter_and_sample(
     """Record proposal laws in ``draft_probs`` and draw one DSpark Markov token.
 
     Args:
-        probs: ``[rows, vocab_size]`` normalized FP32 probabilities.
-        write_slots: ``[rows]`` target pool rows in ``draft_probs``.
+        probs: ``[rows, vocab_size]`` normalized FP32 probabilities. With direct
+            recording, only rows requiring a cut are read from this buffer.
+        write_slots: ``[rows]`` target pool rows in ``draft_probs``. With direct
+            recording these must match the preceding softmax call.
         draft_probs: ``[pool_rows, width, >= vocab_size]`` verifier proposal table.
         step: Block step column written in ``draft_probs`` and ``next_tokens_out``.
         seeds: ``[rows]`` int64 Philox seeds.
@@ -829,8 +1014,8 @@ def dspark_probs_scatter_and_sample(
         rng_tag: Philox counter namespace tag.
         embedding: ``[embed_vocab, rank]`` bigram embedding weights.
         next_tokens_out: ``[rows, > step]`` int32 destination token table.
-        workspace: Static batch-sized workspace holding partial buffers and
-            ``markov_embed``.
+        workspace: Standalone scatter requires enough rows and vocabulary
+            tiles. Direct recording also requires the exact softmax width.
         vocab_size: Normalized distribution width.
         gather_next_embed: Whether to prefetch sampled tokens' embeddings into
             ``workspace.markov_embed`` for ``step + 1``.
@@ -869,8 +1054,13 @@ import tokenspeed_kernel.ops.sampling.cuda_full_vocab  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.cute_dsl  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.torch  # noqa: E402,F401
+import tokenspeed_kernel.ops.sampling.triton.ascend  # noqa: E402,F401
+import tokenspeed_kernel.ops.sampling.triton.canonical_draft  # noqa: E402,F401
+import tokenspeed_kernel.ops.sampling.triton.draft  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.dspark_markov  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.full_vocab  # noqa: E402,F401
+import tokenspeed_kernel.ops.sampling.triton.packed_chain  # noqa: E402,F401
+import tokenspeed_kernel.ops.sampling.triton.synthetic  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.verify_coins  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.vocab_logprobs  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.vocab_shard_draft  # noqa: E402,F401

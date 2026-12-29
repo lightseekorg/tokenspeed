@@ -50,6 +50,7 @@ from tokenspeed_kernel.ops.moe._triton.common import _routing  # noqa: E402
 from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
 from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.moe.block_scaled import (  # noqa: E402
+    GLUON_BLOCK_SCALED_ROUTES_MM_OPTIONS,
     gluon_block_scaled_moe_routes_mm_gfx950,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule  # noqa: E402
@@ -75,10 +76,14 @@ H = DIMS.hidden
 INTER = DIMS.inter
 # (geometry, rows, chain) of the expert stage tests: Inkling 2 Small's verify
 # blocks of 8 tokens, the half-width geometry's of 4 (w2's K 1152 ends in a
-# partial ring block).
-EXPERT_CASES = [(ip.GEOMETRIES[0], rows, chain) for rows, chain in ROWS] + [
+# partial ring block). Each geometry runs one row, a row count whose swiglu
+# tasks (8 a row from CTA 128) fit the grid, and 64 rows (two rounds); the
+# half width also runs 32 rows, whose swiglu tasks wrap around the grid.
+EXPERT_CASES = [
+    (ip.GEOMETRIES[0], rows, chain) for rows, chain in ROWS if rows != 32
+] + [
     (ip.GEOMETRIES[1], rows, chain)
-    for rows, chain in [(1, 1), (4, 4), (8, 4), (16, 4), (32, 4), (64, 4)]
+    for rows, chain in [(1, 1), (4, 4), (32, 4), (64, 4)]
 ]
 EXPERT_IDS = [f"h{d.hidden}-r{rows}-c{chain}" for d, rows, chain in EXPERT_CASES]
 
@@ -104,11 +109,18 @@ def _quant_kernel(scratch, step, PLAN: gl.constexpr, N: gl.constexpr):
         quant.mxfp8_quant_stage(mb.row(task), "x_mlp", "xq", "xq_flag", N, "quant")
 
 
+# The stage takes a task a row from CTA 240, the same at both geometries:
+# one row, rows within the grid (up to 16) and rows that wrap around it.
 @pytest.mark.parametrize(
-    "dims", ip.GEOMETRIES, ids=[f"h{d.hidden}" for d in ip.GEOMETRIES]
-)
-@pytest.mark.parametrize(
-    "rows,chain", [(1, 1), (4, 4), (8, 8), (16, 8), (32, 8), (64, 8)]
+    "dims,rows,chain",
+    [
+        pytest.param(d, rows, chain, id=f"{rows}-{chain}-h{d.hidden}")
+        for d, cases in (
+            (ip.GEOMETRIES[0], [(1, 1), (16, 8), (64, 8)]),
+            (ip.GEOMETRIES[1], [(4, 4), (8, 8), (32, 8)]),
+        )
+        for rows, chain in cases
+    ],
 )
 def test_mxfp8_quant_equals_regular_quantizer(dims, rows, chain):
     """``quant`` publishes the BF16 values of the regular MXFP8 quantizer's
@@ -258,6 +270,7 @@ def _regular_expert_mm(local, x, bank, ids, per_token):
         num_warps=4,
         num_stages=2,
         enable_fp_fusion=False,
+        **GLUON_BLOCK_SCALED_ROUTES_MM_OPTIONS,
     )
     return y.float().cpu()
 

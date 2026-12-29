@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import torch
@@ -39,6 +40,8 @@ try:
 except ImportError:
     _qwen4_exp_layer = None
 
+logger = logging.getLogger(__name__)
+
 
 if _qwen4_exp_layer is not None:
     _GFX950 = CapabilityRequirement(
@@ -48,10 +51,11 @@ if _qwen4_exp_layer is not None:
     )
     _SIGNATURES = format_signatures("h", "dense", {torch.bfloat16})
 
-    def _pack_moe(t: dict[str, Any], dense_tiled: bool) -> Any:
+    def _pack_moe(t: dict[str, Any], dense_tiled: bool, dims: Any) -> Any:
         """Pop the MoE block's tensors from ``t`` and pack them, in the
         format that ``t["experts"]`` names (``layer.EXPERTS``)."""
         experts = t.pop("experts")
+        del t["top_k"]  # in dims
         if experts == "bf16":
             return _qwen4_exp_weights.pack_moe_bf16(
                 router_w=t.pop("router_w"),
@@ -60,6 +64,7 @@ if _qwen4_exp_layer is not None:
                 w2=t.pop("w2"),
                 shared_gu=t.pop("shared_gu"),
                 shared_dn=t.pop("shared_dn"),
+                dims=dims,
             )
         if experts != "mxfp4":
             raise ValueError(f"unknown experts format {experts!r}")
@@ -70,7 +75,16 @@ if _qwen4_exp_layer is not None:
             shared_gu=t.pop("shared_gu"),
             shared_dn=t.pop("shared_dn"),
             dense_tiled=dense_tiled,
+            dims=dims,
         )
+
+    def _served(kind: str, dims: Any, reasons: list[str]) -> bool:
+        """Whether the stages serve a layer of ``dims``; logs why not."""
+        if reasons:
+            logger.warning(
+                f"No Qwen4-Exp {kind} monokernel for {dims}: {'; '.join(reasons)}"
+            )
+        return not reasons
 
     _TRAITS = {"rows": frozenset(range(1, _qwen4_exp_layer.MAX_ROWS + 1))}
 
@@ -86,19 +100,25 @@ if _qwen4_exp_layer is not None:
     )
     def gluon_qwen4_exp_delta_layer_prepare_gfx950(
         *, tensors: dict[str, Any], dense_tiled: bool, max_rows: int
-    ) -> tuple[Any, int, torch.Tensor]:
+    ) -> tuple[Any, int, torch.Tensor | None] | None:
+        dims, reasons = _qwen4_exp_weights.delta_dims(tensors)
+        if not _served("Gated DeltaNet layer", dims, reasons):
+            return None
         t = dict(tensors)
         ple = t.pop("ple", None)
         weights = _qwen4_exp_weights.pack_delta_layer(
-            attn_mixer=_qwen4_exp_weights.pack_mixer(*t.pop("attn_mixer")),
-            mlp_mixer=_qwen4_exp_weights.pack_mixer(*t.pop("mlp_mixer")),
-            moe=_pack_moe(t, dense_tiled),
-            ple=(None if ple is None else _qwen4_exp_weights.pack_ple(**ple)),
+            dims=dims,
+            attn_mixer=_qwen4_exp_weights.pack_mixer(*t.pop("attn_mixer"), dims),
+            mlp_mixer=_qwen4_exp_weights.pack_mixer(*t.pop("mlp_mixer"), dims),
+            moe=_pack_moe(t, dense_tiled, dims),
+            ple=(
+                None if ple is None else _qwen4_exp_weights.pack_ple(**ple, dims=dims)
+            ),
             **t,
         )
         # Size the scratch for the widest launch. Fewer rows use a prefix of it.
         plan = _qwen4_exp_layer.delta_plan(
-            ple is not None, max_rows, 1, _qwen4_exp_layer.experts_format(weights)
+            dims, ple is not None, max_rows, 1, _qwen4_exp_layer.experts_format(weights)
         )
         return weights, plan.scratch_pairs, _qwen4_exp_layer.late_weights(weights)
 
@@ -149,21 +169,28 @@ if _qwen4_exp_layer is not None:
     )
     def gluon_qwen4_exp_qsa_layer_prepare_gfx950(
         *, tensors: dict[str, Any], dense_tiled: bool, max_rows: int
-    ) -> tuple[Any, int, torch.Tensor]:
+    ) -> tuple[Any, int, torch.Tensor | None] | None:
+        dims, reasons = _qwen4_exp_weights.qsa_dims(tensors)
+        if not _served("QSA layer", dims, reasons):
+            return None
         t = dict(tensors)
+        # Checked or read by qsa_dims.
+        del t["index_compress"], t["index_topk_blocks"], t["index_max_positions"]
         final_mixer = t.pop("final_mixer", None)
         weights = _qwen4_exp_weights.pack_qsa_layer(
-            attn_mixer=_qwen4_exp_weights.pack_mixer(*t.pop("attn_mixer")),
-            mlp_mixer=_qwen4_exp_weights.pack_mixer(*t.pop("mlp_mixer")),
-            moe=_pack_moe(t, dense_tiled),
+            dims=dims,
+            attn_mixer=_qwen4_exp_weights.pack_mixer(*t.pop("attn_mixer"), dims),
+            mlp_mixer=_qwen4_exp_weights.pack_mixer(*t.pop("mlp_mixer"), dims),
+            moe=_pack_moe(t, dense_tiled, dims),
             final_mixer=(
                 None
                 if final_mixer is None
-                else _qwen4_exp_weights.pack_mixer(*final_mixer)
+                else _qwen4_exp_weights.pack_mixer(*final_mixer, dims)
             ),
             **t,
         )
         plan = _qwen4_exp_layer.qsa_plan(
+            dims,
             final_mixer is not None,
             max_rows,
             1,

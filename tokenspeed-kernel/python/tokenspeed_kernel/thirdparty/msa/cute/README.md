@@ -1,15 +1,13 @@
-# MiniMax Sparse Attention (MSA) — CuTe-DSL kernel
+# MiniMax Sparse Attention (MSA) — CuTe DSL kernel
 
-This is the **CuTe-DSL** implementation of MSA, shipped inside the
-`fmha_sm100` Python package. For the package overview, install steps, and
-the dense csrc JIT path, see the
-[top-level README](../../../../README.md).
+The CuTe DSL implementation of MSA ships in the `fmha_sm100` Python package.
+For the package overview, installation steps, and dense csrc
+JIT path, see the [package overview](../README.md).
 
-The rest of this file documents the **sparse (CuTe-DSL)** surface only: CSR
-metadata, schedules, sparse page attention, FP8 / NVFP4 / FP4 quantization,
-the paged FP8 decode wrapper, and the FP4 indexer.
-
----
+Topics include CSR metadata, schedules, sparse page attention, FP8, NVFP4, and
+FP4 quantization, the paged FP8 decode wrapper, and the FP4 indexer. The
+example and test scripts referenced in this document live in the standalone
+source repository, not in this vendored tree.
 
 The public entrypoint is [`sparse_atten_func`](./interface.py), which accepts
 CSR-style sparse metadata plus an optional prepared schedule and supports:
@@ -23,12 +21,12 @@ For production sparse attention, the recommended flow is to build CSR metadata
 and the schedule together with [`build_k2q_csr(..., return_schedule=True)`](./sparse_index_utils.py),
 then pass the returned schedule into [`sparse_atten_func`](./interface.py).
 
-## Current Support
+## Support contract
 
-The current public support contract is intentionally narrow:
+The public support contract includes the following configurations:
 
-| Feature | Current support |
-|---|---|
+| Feature | Support |
+| --- | --- |
 | Head dimension | `D=128` |
 | Input dtype | `torch.bfloat16`, `torch.float16` |
 | Sparse attention forward | `qhead_per_kv` in `{1, 2, 4, 8, 16}` |
@@ -50,15 +48,16 @@ install the repo-side Python requirements:
 make setup
 ```
 
-## Quick Start
+## Quickstart
 
 The runtime API expects CUDA tensors for Q/K/V, `cu_seqlens_*`, CSR metadata,
-and the sparse attention schedule. The simplest production flow is:
+and the sparse attention schedule. To run sparse attention, follow these steps:
 
-1. Build `q`, `k`, `v`
-2. Build CUDA `q2k_indices` with shape `[Hkv, total_q, topK]`
-3. Build CSR and schedule with [`build_k2q_csr`](./sparse_index_utils.py)
-4. Call `sparse_atten_func(..., schedule=schedule)`
+1. Build `q`, `k`, and `v`.
+2. Build CUDA `q2k_indices` with shape `[Hkv, total_q, topK]`.
+3. Build CSR metadata and a schedule with
+   [`build_k2q_csr`](./sparse_index_utils.py).
+4. Call `sparse_atten_func(..., schedule=schedule)`.
 
 Example:
 
@@ -130,9 +129,9 @@ out, lse, lse_temperature_out = sparse_atten_func(
 ```
 
 For a complete customer-scale example with NVTX ranges around CSR build and
-FWD, see [`example.py`](./example.py).
+FWD, see `example.py`.
 
-## Input Metadata
+## Input metadata
 
 ### Sparse Attention
 
@@ -189,7 +188,7 @@ paths through the public sparse attention interface:
   stages packed K/V with TMA and converts through the NVFP4 scale path before
   MMA.
 
-Both paths support flat varlen K/V and paged K/V. Paged K/V uses the same
+These paths support flat varlen K/V and paged K/V. Paged K/V uses the same
 logical layout contract as sparse page attention. For packed NVFP4 K/V,
 `k.shape[-1] == v.shape[-1] == D // 2` because two E2M1 values are packed per
 byte; `D` is still taken from `q.shape[-1]`.
@@ -231,7 +230,7 @@ out, lse = sparse_atten_func(
 )
 ```
 
-### CSR And Schedule Preprocessing
+### CSR and schedule preprocessing
 
 [`sparse_index_utils.py`](./sparse_index_utils.py) exposes the public CSR build
 helper:
@@ -247,7 +246,8 @@ and can fuse schedule generation when `return_schedule=True`. Pass:
 - `total_rows=sum(ceil_div(k_len, blk_kv) for k_len in k_lens)`
 - `qhead_per_kv=head_q // head_kv`
 
-The reference helpers below are for tests, validation, and offline debugging;
+The following reference helpers are for tests, validation, and offline
+debugging;
 do not use them in the latency-sensitive runtime path:
 
 - `q2k_to_k2q(...)`
@@ -285,7 +285,7 @@ scores = fp4_indexer_block_scores(
 )
 ```
 
-### FP4 Input And Output Contract
+### FP4 input and output contract
 
 - `q_fp4`: `[total_q, Hq, 64]` packed FP4 bytes. Logical head dimension is
   `D=128`, packed as two FP4 values per byte.
@@ -305,7 +305,7 @@ scores = fp4_indexer_block_scores(
 Packed FP4 tensors must be CUDA tensors, contiguous in the expected layout, and
 128-byte aligned for the TMA paths.
 
-### FP4 Scale Layouts
+### FP4 scale layouts
 
 Scale dtype is format-specific: MXFP4 uses `torch.float8_e8m0fnu`, while NVFP4
 uses `torch.float8_e4m3fn`.
@@ -325,7 +325,7 @@ It accepts public scale tensors:
 This layout is easier to construct, but the interface must launch the
 standalone scale reorder kernel before the score kernel.
 
-### FP4 Score Computation
+### FP4 score computation
 
 For each batch item, query token, query head, and 128-token KV block, the
 kernel computes:
@@ -346,9 +346,9 @@ The steady-state `preordered_mma` prefill path launches the score kernel. The
 decode score kernel. Compact causal scheduling can also initialize scores with
 `scores.fill_(-inf)`.
 
-### FP4 Indexer Benchmark
+### FP4 indexer benchmark
 
-[`test_fp4_indexer.py`](./test_fp4_indexer.py) provides the correctness tests
+`test_fp4_indexer.py` provides the correctness tests
 and benchmark CLI for the FP4 indexer.
 
 List the built-in benchmark cases:
@@ -381,7 +381,7 @@ python test_fp4_indexer.py benchmark \
   --scale-layout preordered_mma
 ```
 
-The CLI reports `Time ms` and `Eff TFLOPS`. The reference table below records
+The CLI reports `Time ms` and `Eff TFLOPS`. The following reference table records
 `Eff TFLOPS`; for causal cases, this counts only visible causal work. Capture
 numbers on the target SM100 system after JIT warmup; they depend on GPU clocks,
 driver, CUDA/PyTorch versions, and whether the measured path includes
@@ -410,31 +410,31 @@ mapping is intentionally not recorded in the open-source tree. Command:
 | `decode_1x3x` | NVFP4 | `preordered_mma` | `B=30, q=30x8, k=202752 + 29x62923, Hq=64, Hkv=4, D=128, blk_kv=128, causal=True` | 967.486 | 908.008 |
 | `decode_1x4x` | NVFP4 | `preordered_mma` | `B=30, q=30x8, k=270336 + 29x60592, Hq=64, Hkv=4, D=128, blk_kv=128, causal=True` | 959.060 | 905.458 |
 
-## Testing
+## Run tests
 
 Run the full interface-level test file:
 
 ```bash
-pytest -q test_sparse_atten.py
+python -m pytest -q test_sparse_atten.py
 ```
 
-Or through `make`:
+You can also use `make`:
 
 ```bash
 make tt
 make vt
 ```
 
-Useful focused runs:
+Run focused test cases with the following commands:
 
 ```bash
-pytest -q test_sparse_atten.py -k test_sparse_atten
-pytest -q test_sparse_atten.py -k test_sparse_page_atten
+python -m pytest -q test_sparse_atten.py -k test_sparse_atten
+python -m pytest -q test_sparse_atten.py -k test_sparse_page_atten
 ```
 
-## Benchmark
+## Run benchmarks
 
-[`test_sparse_atten.py`](./test_sparse_atten.py) is the benchmark and profile
+`test_sparse_atten.py` is the benchmark and profile
 entrypoint for this repo. It uses the public interface only.
 
 Default sparse attention benchmark:
@@ -553,17 +553,15 @@ nsys profile --force-overwrite=true --sample=none --cpuctxsw=none \
 This captures only the measured profiler range, after warmup/compile. The NVTX
 ranges from `example.py` separate CSR build and FWD.
 
-## Sparse Page Attention Notes
+## Sparse page attention constraints
 
-Sparse page attention is intended for inference-style flows.
+Sparse page attention supports inference flows with the following constraints:
 
-Important constraints:
+- Only forward execution is supported.
+- `page_size` must divide `blk_kv` or be divisible by it.
+- `test_sparse_atten.py benchmark --paged` supports only `--b 1`.
 
-- sparse page attention is forward-only today
-- `page_size` must divide `blk_kv` or be divisible by it
-- `test_sparse_atten.py benchmark --paged` currently supports `--b 1`
-
-## Paged FP8 Decode
+## Paged FP8 decode
 
 The paged FP8 decode wrapper provides a low-latency forward path for the
 decode step (small `seqlen_q`, large `seqlen_k`).  It is exposed through
@@ -594,10 +592,12 @@ when the kv-length distribution is imbalanced (max/avg ≥ 1.5) — see the
 inline comment in [`build_decode_schedule.cu`](./src/sm100/fwd_decode/build_decode_schedule/build_decode_schedule.cu)
 for the exact formula.
 
-### Usage
+### Decode example
 
 ```python
-import math, torch
+import math
+import torch
+
 from interface import SparseDecodePagedAttentionWrapper
 
 device = "cuda"
@@ -644,9 +644,8 @@ for _ in range(num_decode_steps):
 
 ### Compile-time logging
 
-CUTE DSL kernels JIT-compile on first call; subsequent calls hit the
-compile cache.  To distinguish a slow first compile (a few seconds)
-from a kernel hang (>30s, treated as deadlock per `CLAUDE.md`):
+CuTe DSL kernels JIT-compile on first call; subsequent calls use the compile
+cache. To distinguish a slow first compilation from a kernel deadlock:
 
 ```bash
 MINIMAX_LOG_COMPILE=1 python your_script.py
@@ -660,30 +659,38 @@ import logging
 logging.getLogger("minimax").setLevel(logging.DEBUG)
 ```
 
-## Repo Layout
+## Repository layout
 
-High-signal files:
+Key files:
 
 - [`interface.py`](./interface.py): public sparse attention interface
 - [`fp4_indexer_interface.py`](./fp4_indexer_interface.py): public FP4 indexer block-score interface
-- [`example.py`](./example.py): customer-facing e2e CSR schedule + attention example with NVTX
+- `example.py`: customer-facing e2e CSR schedule + attention example with NVTX
 - [`sparse_index_utils.py`](./sparse_index_utils.py): public CSR build wrapper and reference helpers
 - [`src/sm100/prepare_k2q_csr.py`](./src/sm100/prepare_k2q_csr.py): SM100 CUDA CSR builder dispatcher
 - [`src/sm100/fp4_indexer.py`](./src/sm100/fp4_indexer.py): SM100 FP4 indexer kernel classes
-- [`test_sparse_atten.py`](./test_sparse_atten.py): interface-level tests, benchmark CLI, and profile entrypoint
-- [`test_fp4_indexer.py`](./test_fp4_indexer.py): FP4 indexer correctness tests and benchmark CLI
-- [`Makefile`](./Makefile): setup, test, benchmark, and profiling shortcuts
+- `test_sparse_atten.py`: interface-level tests, benchmark CLI, and profile entrypoint
+- `test_fp4_indexer.py`: FP4 indexer correctness tests and benchmark CLI
+- `Makefile`: setup, test, benchmark, and profiling shortcuts
 - [`src/sm100/fwd`](./src/sm100/fwd): forward kernels (prefill)
 - [`src/sm100/fwd_decode`](./src/sm100/fwd_decode): forward kernels (paged FP8 decode)
 
-## Known Limitations
+## Limitations
 
-- The first run is often compile-dominated because CuTe DSL kernels are specialized and JIT-compiled.
-- `D=128` is the only documented and tested head dimension in the current contract.
-- The FP4 indexer currently returns block max scores only; topK selection and
-  CSR construction remain caller-owned downstream steps.
-- This repo is not packaged as a pip module yet; it is used directly from the source tree.
-- Paged FP8 decode currently requires `qhead_per_kv=16`, `page_size=128`, and SM100. Other configurations are not supported by the schedule kernel.
-- Paged FP8 decode `batch <= 1024`. The single-CTA schedule kernel stores per-batch state in shared memory; larger batches need a multi-CTA cooperative redesign (planned but not yet implemented).
-- Paged FP8 decode requires `seqused_k[b] >= seqlen_q` for every batch (i.e. context must include the q-tokens being emitted — a batched-decode invariant), AND `seqused_k[b] % page_size ∈ {0, seqlen_q, 2·seqlen_q, ..., page_size − seqlen_q}` (the last partial page must hold a whole packed-GQA q-group, which is `seqlen_q` columns). Violations are caught at `plan()` with a clear `ValueError`. The same constraint exists in FA-style packgqa kernels in principle but never fires there because FA's typical use satisfies `seqlen_k ≥ seqlen_q` (decode emits 1 token; prefill is self-attention). Tracked as a kernel-level TODO (saturate `causal_col_limit ≥ 1` in mask.py).
-- Combine kernel caps `max_splits ≤ 256` (LDGSTS path's sLSE smem + per-thread register pressure). The schedule kernel auto-caps `chunk_pages ≥ ceil(max_pages / 256)` so this is never hit in auto mode, but at very large kv (> 512K) the cap reduces parallelism slightly. Tracked as a follow-up: rewrite combine with multi-pass tree reduction to remove the cap.
+- The first run is often dominated by specialization and JIT compilation.
+- `D=128` is the only documented and tested head dimension.
+- The FP4 indexer returns block maximum scores only. Top-k selection and CSR
+  construction remain caller-owned downstream steps.
+- Use the sources directly from the source tree.
+- Paged FP8 decode requires `qhead_per_kv=16`, `page_size=128`, and SM100. The
+  schedule kernel doesn't support other configurations.
+- Paged FP8 decode requires `batch <= 1024` because the single-CTA schedule
+  kernel stores per-batch state in shared memory.
+- Paged FP8 decode requires `seqused_k[b] >= seqlen_q` for every batch, so the
+  context includes the Q tokens being emitted. It also requires
+  `seqused_k[b] % page_size ∈ {0, seqlen_q, 2·seqlen_q, ..., page_size − seqlen_q}`
+  so the last partial page holds a whole packed-GQA Q group. `plan()` raises
+  `ValueError` when these constraints are violated.
+- The combine kernel caps `max_splits` at 256. The schedule kernel enforces
+  `chunk_pages >= ceil(max_pages / 256)` in automatic mode. At KV sizes greater
+  than 512K, this cap reduces parallelism.

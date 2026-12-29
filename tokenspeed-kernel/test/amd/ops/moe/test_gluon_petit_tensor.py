@@ -22,7 +22,13 @@ import importlib
 
 import pytest
 import torch
+from tokenspeed_kernel import compile_monitor
 from tokenspeed_kernel._triton import gluon as g
+from tokenspeed_kernel.ops.moe.gluon import (
+    _DSV41_FLASH_PROFILE,
+    _megamoe_config,
+    gluon_petit_capacity,
+)
 from tokenspeed_kernel.thirdparty.gluon_petit import load_petit_kernel
 
 petit_kernel = load_petit_kernel()
@@ -34,8 +40,8 @@ from lib.gemm.rocm.intrinsics import (
     lds_load_masked,
     lds_store_masked,
 )
-from lib.moe.rocm.mem.input_mxfp4_packed import PackedInputState
 from lib.moe.rocm.memory_ops import MakeBufferResource
+from lib.tal.device import source_key
 from lib.tal.tensor_ops import (
     atomic_add,
     atomic_or,
@@ -226,7 +232,7 @@ def _scale_load(source, out, Input: l.constexpr):
         lds_store_masked(shm + index, 0xDEADBEEF, index < Input.kShmStageWords * 2)
     l.barrier()
     resource = MakeBufferResource(source, Input.kGroupM * Input.kRowStride)
-    state = PackedInputState(resource, 0, Input.kGroupM, 0, 0)
+    state = Input.Initialize(resource, Input.kGroupM)
     Input.LoadScalesAsync(state, shm, tid // 64, tid % 64)
     amdgcn_s_waitcnt_barrier(0)
     for start in l.static_range(0, WORDS, THREADS):
@@ -234,6 +240,11 @@ def _scale_load(source, out, Input: l.constexpr):
         value = lds_load_masked(shm + index, index < Input.kShmStageWords * 2)
         l.store(out + index, value, index < Input.kShmStageWords * 2)
     storage._keep_alive()
+
+
+def _gpt_oss_capacity() -> int:
+    """GPT-OSS-120B's per-rank capacity at EP8, as a server sizes its workspace."""
+    return gluon_petit_capacity(128, 4, 2880, 2880, 8).max_tokens_per_rank
 
 
 @pytest.mark.parametrize("num_tokens", (1, 256, 1024))
@@ -248,17 +259,26 @@ def test_partial_scale_load_preserves_lds(num_tokens):
         stages=petit_kernel.MegaMoeStages.two_stage,
         inter_dim=3072,
         has_bias=True,
+        max_tokens_per_rank=_gpt_oss_capacity(),
     )
     mega = importlib.import_module("lib.moe.rocm.mega_moe")
-    stage1, _, _ = mega._MegaMoESolutions()[
+    stage1, _, _ = mega._MegaMoESolution(
         config._solution_id_for_tokens(num_tokens)
-    ].Kernels(True, num_tokens >= 256, num_tokens >= 1024, True)
+    ).Kernels(True, num_tokens >= 256, num_tokens >= 1024, True)
     policy = stage1.Input
     source = torch.arange(
         policy.kGroupM * policy.kRowStride // 4, dtype=torch.int32, device="cuda"
     )
     out = torch.empty(policy.kShmStageWords * 2, dtype=torch.int32, device="cuda")
-    _scale_load[(1,)](source, out, policy, num_warps=policy.kNumWarps)
+    # The kernel addresses its LDS through raw addresses; reserve the storage.
+    words = policy.kShmStageWords * 2
+    _scale_load[(1,)](
+        source,
+        out,
+        policy,
+        num_warps=policy.kNumWarps,
+        llvm_fn_attrs=(("amdgpu-lds-size", str((words + 3) // 4 * 16)),),
+    )
     expected = torch.full_like(out, -559038737)
     scales = source.reshape(policy.kGroupM, policy.kRowStride // 4)[
         :, policy.kValueBytes // 4 :
@@ -321,6 +341,55 @@ def test_tensor_quantization_padding_and_zero_groups(groups):
     torch.testing.assert_close(out, expected, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("mode", ("warn", "error"))
+def test_petit_compile_monitor(mode):
+    """The server installs the monitor before its first Petit warmup."""
+    mega = importlib.import_module("lib.moe.rocm.mega_moe")
+    config = _megamoe_config(
+        _DSV41_FLASH_PROFILE, world_size=4, max_tokens_per_rank=1024
+    )
+    # These counts share the producer geometry and integer specialization.
+    # Only Stage 1 changes tiles at 480. Only Combine changes for route copies.
+    adapter = mega._MegaMoESolution(config._solution_id_for_tokens(16))
+    # Compile only. The pointers provide types and alignment for one rank.
+    buf = torch.empty(16, dtype=torch.uint8, device="cuda")
+
+    def warm(rows, reduce):
+        params = mega.MegaMoEParams(
+            out=buf.view(torch.bfloat16),
+            output_row_stride=config.model_dim,
+            w13=buf,
+            w2=buf,
+            scales_w13=buf,
+            scales_w2=buf,
+            input_tokens=buf,
+            input_topk_ids=buf.view(torch.int32),
+            input_topk_weights=buf.view(torch.float32),
+            num_tokens=rows,
+            hidden_size=config.compute_model_dim,
+            inter_dim=config.inter_dim,
+            w13_bias=None,
+            w2_bias=None,
+            workspace=buf,
+            rank=0,
+            reduce_routes=reduce,
+        )
+        assert adapter.Invoke(params, compile_only=True) == 0
+        return compile_monitor.compile_stats().startup_compiles
+
+    for kernel in (mega.MegaMoEStage1, mega.MegaMoEStage2, mega.MegaMoECombine):
+        kernel.device_caches.clear()
+    compile_monitor.install_compile_monitor(mode)
+    try:
+        assert warm(16, True) == 3
+        assert warm(480, True) == 4
+        assert warm(480, False) == 5
+        assert warm(496, False) == 5
+        assert warm(16, True) == 5
+    finally:
+        compile_monitor.uninstall_compile_monitor()
+
+
 # The route-copy combine body must keep num_tokens a runtime argument too.
 @pytest.mark.parametrize("reduce_routes", (True, False))
 def test_token_counts_do_not_recompile(reduce_routes: bool) -> None:
@@ -341,8 +410,10 @@ def test_token_counts_do_not_recompile(reduce_routes: bool) -> None:
         stages=petit_kernel.MegaMoeStages.two_stage,
         inter_dim=3072,
         has_bias=True,
+        max_tokens_per_rank=_gpt_oss_capacity(),
     )
-    adapter = mega_moe._MegaMoESolutions()[config._solution_id_for_tokens(1)]
+    solution_id = config._solution_id_for_tokens(1)
+    adapter = mega_moe._MegaMoESolution(solution_id)
     stage1, _, combine = adapter.Kernels(True, False, False, reduce_routes)
     device = torch.device("cuda", 0)
     uint8 = torch.empty(1, dtype=torch.uint8, device=device)
@@ -362,10 +433,16 @@ def test_token_counts_do_not_recompile(reduce_routes: bool) -> None:
             uint8,
             int32,
             float32,
-            stage1,
+            int32,  # live_rows: the launch's live-row pair
+            SOLUTION_ID=solution_id,
+            SOURCES=source_key(),
+            EXTERNAL=True,
+            M64=False,
+            W8=False,
             grid=(stage1.kNumSMs,),
             num_warps=stage1.kNumWarps,
             enable_fp_fusion=False,
+            llvm_fn_attrs=mega_moe.raw_lds_attrs(stage1),
         )
         mega_moe.MegaMoECombine.warmup(
             bfloat16,
@@ -374,7 +451,10 @@ def test_token_counts_do_not_recompile(reduce_routes: bool) -> None:
             config.compute_model_dim if reduce_routes else config.model_dim,
             uint8,
             0,
-            combine,
+            int32,  # live_rows
+            SOLUTION_ID=solution_id,
+            SOURCES=source_key(),
+            REDUCE_ROUTES=reduce_routes,
             grid=(combine.kNumSMs,),
             num_warps=combine.kNumWarps,
             enable_fp_fusion=False,

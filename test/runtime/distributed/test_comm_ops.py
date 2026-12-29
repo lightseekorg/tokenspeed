@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """Tests for comm_ops and comm_backend.
 
 Spawns real distributed workers to test all_reduce, all_gather, reduce_scatter,
@@ -8,8 +28,8 @@ Usage:
 """
 
 import importlib.util
-import socket
 from functools import partial
+from test.runtime.rank_workers_test_utils import file_rendezvous
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -17,6 +37,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from tokenspeed_kernel.platform import ArchVersion, current_platform
 
 from tokenspeed.runtime.distributed.comm_ops import all_to_all_single
 from tokenspeed.runtime.distributed.mapping import Mapping
@@ -55,8 +76,9 @@ class TestAutoBackendTopology:
 
     @pytest.mark.parametrize("deterministic", [False, True])
     @pytest.mark.parametrize("batch_invariant", [False, True])
+    @pytest.mark.parametrize("routed_top_k", [None, 6])
     def test_mhc_fusion_honors_deterministic_backend(
-        self, backend, monkeypatch, deterministic, batch_invariant
+        self, backend, monkeypatch, deterministic, batch_invariant, routed_top_k
     ):
         from tokenspeed.runtime.utils.env import global_server_args_dict
 
@@ -68,7 +90,9 @@ class TestAutoBackendTopology:
         )
         args = (Mock(),) * 6 + (1e-6, (0, 1, 2, 3))
         norm_weight = torch.empty(5120, dtype=torch.bfloat16)
-        supported = backend.supports_all_reduce_mhc_norm(args[0], norm_weight, args[7])
+        supported = backend.supports_all_reduce_mhc_norm(
+            args[0], norm_weight, args[7], routed_top_k=routed_top_k
+        )
         if deterministic or batch_invariant:
             assert supported is False
             backend._trtllm_ar.supports_all_reduce_mhc_norm.assert_not_called()
@@ -79,11 +103,13 @@ class TestAutoBackendTopology:
                 is backend._trtllm_ar.supports_all_reduce_mhc_norm.return_value
             )
             backend._trtllm_ar.supports_all_reduce_mhc_norm.assert_called_once_with(
-                args[0], norm_weight, args[7]
+                args[0], norm_weight, args[7], routed_top_k=routed_top_k
             )
             result = backend.all_reduce_mhc_norm(*args)
             assert result is backend._trtllm_ar.all_reduce_mhc_norm.return_value
-            backend._trtllm_ar.all_reduce_mhc_norm.assert_called_once_with(*args)
+            backend._trtllm_ar.all_reduce_mhc_norm.assert_called_once_with(
+                *args, fp8_out=None
+            )
 
     def test_mhc_execution_error_propagates_without_fallback(self, backend):
         backend._trtllm_ar.all_reduce_mhc_norm.side_effect = RuntimeError(
@@ -95,6 +121,60 @@ class TestAutoBackendTopology:
         backend._nccl.all_reduce.assert_not_called()
         backend._rsag.all_reduce.assert_not_called()
         backend._iris.all_reduce.assert_not_called()
+
+    class _IrisPost:
+        """A one-rank Iris stand-in: its fused result is the mHC post itself."""
+
+        def supports_all_reduce_mhc_post(self, x, group):
+            return x.shape[-1] % 128 == 0
+
+        def all_reduce_mhc_post(self, tensor, residual, post, comb, group, addend):
+            partial = tensor if addend is None else tensor + addend
+            mixed = torch.einsum("tij,tih->tjh", comb, residual)
+            return post.unsqueeze(-1) * partial.unsqueeze(-2) + mixed
+
+    @pytest.mark.parametrize("amd", [False, True])
+    @pytest.mark.parametrize("deterministic", [False, True])
+    def test_mhc_post_fusion_follows_the_iris_route(
+        self, backend, monkeypatch, amd, deterministic
+    ):
+        import tokenspeed.runtime.distributed.comm_backend.auto as auto
+        from tokenspeed.runtime.utils.env import global_server_args_dict
+
+        monkeypatch.setattr(
+            auto,
+            "current_platform",
+            lambda: SimpleNamespace(
+                is_amd=amd, is_cdna5=False, arch_version=ArchVersion(9, 5)
+            ),
+        )
+        monkeypatch.setitem(
+            global_server_args_dict, "force_deterministic_rsag", deterministic
+        )
+        monkeypatch.setattr(backend, "route", lambda *args: auto.Route.TIERED)
+        monkeypatch.setattr(backend, "_iris_maps_world", lambda: True)
+        backend._iris = self._IrisPost()
+        group = (0, 1, 2, 3)
+        assert backend.defers_all_reduce_to_mhc_post() is amd
+        admitted = amd and not deterministic
+        assert backend.supports_all_reduce_mhc_post(torch.empty(3, 256), group) is (
+            admitted
+        )
+        # Iris's own answer stands where routing admits it.
+        assert backend.supports_all_reduce_mhc_post(torch.empty(3, 200), group) is False
+        generator = torch.Generator().manual_seed(0)
+        x, addend = torch.randn(2, 3, 256, generator=generator)
+        residual = torch.randn(3, 4, 256, generator=generator)
+        post = torch.rand(3, 4, generator=generator)
+        comb = torch.rand(3, 4, 4, generator=generator)
+        result = backend.all_reduce_mhc_post(x, residual, post, comb, group, addend)
+        if amd:
+            expected = post.unsqueeze(-1) * (x + addend).unsqueeze(-2) + (
+                comb.unsqueeze(-1) * residual.unsqueeze(-2)
+            ).sum(-3)
+            torch.testing.assert_close(result, expected)
+        else:
+            assert result is None
 
     def test_group_spans_nodes(self, backend):
         assert not backend._group_spans_nodes((0, 1, 2, 3))
@@ -160,6 +240,120 @@ class TestAutoBackendTopology:
         assert groups == [(0, 8)]
         assert result == "nccl-result"
         getattr(backend._rsag, method).assert_not_called()
+
+    @pytest.mark.parametrize("deterministic", [False, True])
+    @pytest.mark.parametrize("rows", [4, 5])
+    @pytest.mark.parametrize(
+        "method, addends",
+        [
+            ("token_add3_all_gather", "pair"),
+            # Eager decode and serial captures gather the fused add3 output.
+            ("token_add3_all_gather", "none"),
+            ("token_reduce_scatter", "omitted"),
+            ("token_all_gather", "omitted"),
+        ],
+    )
+    def test_prepared_one_shot_token_ops_serve_up_to_their_capacity(
+        self, backend, monkeypatch, method, addends, rows, deterministic
+    ):
+        from tokenspeed.runtime.distributed.comm_backend.auto import (
+            AutoBackend,
+            _OneShotTokenStates,
+        )
+        from tokenspeed.runtime.utils.env import global_server_args_dict
+
+        monkeypatch.setitem(
+            global_server_args_dict, "force_deterministic_rsag", deterministic
+        )
+        group = (0, 1, 2, 3)
+        backend._token_rsag[(group, 256)] = _OneShotTokenStates(
+            Mock(max_rows=4), Mock(max_rows=4)
+        )
+        one_shot = Mock(return_value="one-shot-result")
+        for kernel in ("_one_shot_token_all_gather", "_one_shot_token_reduce_scatter"):
+            monkeypatch.setattr(AutoBackend, kernel, staticmethod(one_shot))
+        backend._rsag.token_state.return_value = None
+        tensor = torch.empty(rows, 256, dtype=torch.bfloat16)
+        args = {"pair": ((tensor, tensor),), "none": (None,), "omitted": ()}[addends]
+
+        result = getattr(backend, method)(tensor, group, [rows] * 4, *args)
+
+        # Plain gathers move bytes, and the one-shot gather may send -0.0 as +0.0.
+        expected = method != "token_all_gather" and rows <= 4 and not deterministic
+        assert one_shot.called == expected
+        if addends == "none" and not expected:
+            assert result is backend.token_all_gather(tensor, group, [rows] * 4)
+
+    @pytest.mark.parametrize(
+        "flag", ["force_deterministic_rsag", "batch_invariant_collectives"]
+    )
+    def test_prepare_token_rsag_builds_nothing_for_routes_that_never_take_it(
+        self, backend, monkeypatch, flag
+    ):
+        import tokenspeed_kernel.ops.communication.trtllm as trtllm
+
+        import tokenspeed.runtime.distributed.comm_backend.auto as auto
+        from tokenspeed.runtime.utils.env import global_server_args_dict
+
+        monkeypatch.setitem(global_server_args_dict, flag, True)
+        monkeypatch.setattr(
+            auto, "current_platform", lambda: SimpleNamespace(is_nvidia=True)
+        )
+        built = Mock(side_effect=AssertionError("IPC workspace built"))
+        monkeypatch.setattr(trtllm, "TrtllmReduceScatterState", built, raising=False)
+        monkeypatch.setattr(trtllm, "TrtllmAllGatherState", built, raising=False)
+
+        assert not backend.prepare_token_rsag((0, 1, 2, 3), 256, 4)
+        assert backend._token_rsag == {}
+        built.assert_not_called()
+
+    @pytest.mark.skipif(
+        not current_platform().is_nvidia, reason="the one-shot states are NVIDIA's"
+    )
+    @pytest.mark.parametrize(
+        "world_size, width, requested, capped",
+        [
+            (4, 7168, 256, 256),
+            (8, 7168, 2000, 1170),
+            (16, 7168, 300, 292),
+            (16, 2**22, 1, None),
+        ],
+    )
+    def test_prepare_token_rsag_caps_rows_where_the_kernel_offsets_stay_int32(
+        self, backend, monkeypatch, world_size, width, requested, capped
+    ):
+        import tokenspeed_kernel.ops.communication.trtllm as trtllm
+
+        import tokenspeed.runtime.distributed.comm_backend.auto as auto
+
+        bound = trtllm.TrtllmReduceScatterState.max_rows_for
+        built: list[int] = []
+
+        class States:
+            max_rows_for = staticmethod(bound)
+
+            def __init__(self, group, max_rows, *args):
+                self.max_rows = max_rows
+                built.append(max_rows)
+
+        monkeypatch.setattr(
+            auto, "current_platform", lambda: SimpleNamespace(is_nvidia=True)
+        )
+        monkeypatch.setattr(backend, "_multicast_reachable", lambda group: True)
+        monkeypatch.setattr(
+            auto.pg_manager, "get_device_process_group", lambda group: group
+        )
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        monkeypatch.setattr(trtllm, "TrtllmReduceScatterState", States)
+        monkeypatch.setattr(trtllm, "TrtllmAllGatherState", States)
+
+        group = tuple(range(world_size))
+        assert backend.prepare_token_rsag(group, width, requested) is bool(capped)
+        assert built == ([capped, capped] if capped else [])
+        # Each prepared Lamport slot stays below 2**30 bytes.
+        for rows in built:
+            assert world_size**2 * rows * width * 2 < 2**30
+            assert world_size**2 * (bound(world_size, width) + 1) * width * 2 >= 2**30
 
     @pytest.mark.parametrize("method", ["token_all_gather", "token_reduce_scatter"])
     def test_node_local_token_ops_use_rsag(self, backend, method):
@@ -264,14 +458,17 @@ class TestAutoBackendTopology:
         backend._iris.can_run.assert_not_called()
 
     @pytest.mark.parametrize(
-        ("cdna5", "maps_world", "group", "expected"),
+        ("arch", "maps_world", "group", "expected"),
         [
-            (True, True, tuple(range(8)), "iris"),
-            (True, False, tuple(range(8)), "nccl"),
-            (True, None, tuple(range(8)), "nccl"),
-            (False, True, tuple(range(8)), "nccl"),
-            (False, False, (0, 1, 2, 3), "nccl"),
-            (False, None, (0, 1, 2, 3), "iris"),
+            (ArchVersion(12, 5), True, tuple(range(8)), "iris"),
+            (ArchVersion(12, 5), False, tuple(range(8)), "nccl"),
+            (ArchVersion(12, 5), None, tuple(range(8)), "nccl"),
+            (ArchVersion(9, 5), True, tuple(range(8)), "nccl"),
+            (ArchVersion(9, 5), False, (0, 1, 2, 3), "nccl"),
+            (ArchVersion(9, 5), None, (0, 1, 2, 3), "iris"),
+            # Iris builds no kernels for gfx1201, whatever the heap maps.
+            (ArchVersion(12, 0), True, (0, 1, 2, 3), "nccl"),
+            (ArchVersion(12, 0), None, (0, 1, 2, 3), "nccl"),
         ],
         ids=[
             "gfx1250-mapped-world",
@@ -280,17 +477,21 @@ class TestAutoBackendTopology:
             "gfx950-across-nodes",
             "unmapped-world-node-local",
             "undecided-node-local",
+            "gfx1201-mapped-world",
+            "gfx1201-undecided",
         ],
     )
     def test_all_reduce_uses_iris_only_where_the_heap_maps_the_group(
-        self, backend, monkeypatch, cdna5, maps_world, group, expected
+        self, backend, monkeypatch, arch, maps_world, group, expected
     ):
         import tokenspeed.runtime.distributed.comm_backend.auto as auto
 
         monkeypatch.setattr(
             auto,
             "current_platform",
-            lambda: SimpleNamespace(is_amd=True, is_cdna5=cdna5),
+            lambda: SimpleNamespace(
+                is_amd=True, is_cdna5=arch == ArchVersion(12, 5), arch_version=arch
+            ),
         )
         # The verdict needs a process group spanning real hosts.
         monkeypatch.setattr(backend, "_iris_maps_world", lambda: maps_world)
@@ -415,9 +616,6 @@ def test_distributed_initializer_gathers_fabric_after_groups(monkeypatch, amd):
         initializer, "get_available_gpu_memory", lambda *args, **kwargs: 1.0
     )
     monkeypatch.setattr(
-        initializer, "maybe_set_numa_aware_cpu_affinity", lambda gpu: None
-    )
-    monkeypatch.setattr(
         initializer.pg_manager,
         "init_distributed",
         lambda *args, **kwargs: events.append("distributed"),
@@ -453,33 +651,27 @@ def test_distributed_initializer_gathers_fabric_after_groups(monkeypatch, amd):
         assert kernel_iris.__name__ not in sys.modules
 
 
-def get_open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("", 0))
-        return s.getsockname()[1]
-
-
 # ---------------------------------------------------------------------------
 # Worker
 # ---------------------------------------------------------------------------
 
 
-def worker_fn(rank, world_size, port, test_fn, error_dict):
+def worker_fn(rank, world_size, rendezvous, test_fn, error_dict):
     try:
-        _worker_main(rank, world_size, port, test_fn)
+        _worker_main(rank, world_size, rendezvous, test_fn)
     except Exception:
         import traceback
 
         error_dict[rank] = traceback.format_exc()
 
 
-def _worker_main(rank, world_size, port, test_fn):
+def _worker_main(rank, world_size, rendezvous, test_fn):
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
 
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://localhost:{port}",
+        init_method=rendezvous,
         rank=rank,
         world_size=world_size,
     )
@@ -526,12 +718,12 @@ def _run(world_size, test_fn):
     if world_size > torch.cuda.device_count():
         pytest.skip(f"Need {world_size} GPUs, have {torch.cuda.device_count()}")
 
-    port = get_open_port()
+    rendezvous = file_rendezvous()
     error_dict = mp.Manager().dict()
 
     mp.spawn(
         worker_fn,
-        args=(world_size, port, test_fn, error_dict),
+        args=(world_size, rendezvous, test_fn, error_dict),
         nprocs=world_size,
         join=True,
     )
@@ -939,8 +1131,22 @@ def _test_token_ops(rank, world_size, device, group, ref_group):
     tokens_per_rank = 64
     scattered = [tokens_per_rank] * world_size
     inp = torch.randn(tokens_per_rank, hidden_size, dtype=torch.bfloat16, device=device)
+    expected = torch.empty(
+        tokens_per_rank * world_size, hidden_size, dtype=inp.dtype, device=device
+    )
+    dist.all_gather_into_tensor(expected, inp, group=ref_group)
     result = token_all_gather(inp, group, scattered_num_tokens=scattered)
-    assert result.shape[0] == tokens_per_rank * world_size
+    assert torch.equal(result.view(torch.int16), expected.view(torch.int16))
+    # The gathered rows own their storage after the caller reuses its input.
+    inp.zero_()
+    assert torch.equal(result.view(torch.int16), expected.view(torch.int16))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replayed = token_all_gather(inp, group, scattered_num_tokens=scattered)
+    inp.fill_(rank + 1)
+    dist.all_gather_into_tensor(expected, inp, group=ref_group)
+    graph.replay()
+    assert torch.equal(replayed.view(torch.int16), expected.view(torch.int16))
 
     # Even reduce_scatter
     total_tokens = tokens_per_rank * world_size
@@ -969,6 +1175,127 @@ def _test_token_ops(rank, world_size, device, group, ref_group):
     assert scattered_out.shape[0] == my_tokens
     gathered = token_all_gather(scattered_out, group, scattered_num_tokens=scattered)
     assert gathered.shape[0] == total_tokens
+
+
+def _test_decode_rsag(rank, world_size, device, group, ref_group, *, one_shot=False):
+    from tokenspeed_kernel.workspace import register_workspace_region
+
+    from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
+    from tokenspeed.runtime.distributed.comm_ops import (
+        acquire_token_reduce_scatter_input,
+        prepare_token_rsag,
+        token_add3_all_gather,
+        token_all_gather_rows,
+        token_reduce_scatter,
+    )
+    from tokenspeed.runtime.distributed.process_group_manager import (
+        process_group_manager,
+    )
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    backend = AutoBackend()
+    saver = TorchMemorySaverAdapter.create(enable=True, device=str(device))
+    register_workspace_region(partial(saver.named_region, "workspace"))
+    counts = [4, 3]
+    start, rows = sum(counts[:rank]), counts[rank]
+    with saver.named_region("runtime_states"):
+        prefix = torch.ones(sum(counts), 256, device=device, dtype=torch.bfloat16)
+        projected = torch.ones_like(prefix[:rows])
+    assert acquire_token_reduce_scatter_input(prefix, group, backend) is None
+    global_server_args_dict.update(
+        force_deterministic_rsag=False, max_num_seqs=2, chunked_prefill_size=8
+    )
+    if one_shot:
+        # The decode tail's uneven slices pad into the one-shot states' rows.
+        assert prepare_token_rsag(group, 256, max(counts), backend)
+        assert not prepare_token_rsag(group, 256, max(counts) + 1, backend)
+        with saver.named_region("runtime_states"):
+            even = torch.ones(2 * world_size, 256, device=device, dtype=torch.bfloat16)
+        borrowed = acquire_token_reduce_scatter_input(even, group, backend)
+        borrowed.fill_(rank + 1)
+        owned = token_reduce_scatter(borrowed, group, [2] * world_size, backend)
+        assert (owned == world_size * (world_size + 1) // 2).all()
+        # Uneven counts that still divide evenly re-lay the borrowed rows out.
+        uneven = [1] + [2 * world_size - 1] + [0] * (world_size - 2)
+        borrowed = acquire_token_reduce_scatter_input(even, group, backend)
+        borrowed.copy_(torch.arange(2 * world_size, device=device)[:, None] + rank)
+        reduced = token_reduce_scatter(borrowed, group, uneven, backend)
+        first = sum(uneven[:rank])
+        rows_sum = torch.arange(first, first + uneven[rank], device=device)
+        expected = world_size * rows_sum + world_size * (world_size - 1) // 2
+        assert torch.equal(
+            reduced.float(), expected[:, None].float().expand_as(reduced)
+        )
+        # Plain gathers stay byte-preserving: -0.0 arrives as -0.0.
+        with saver.named_region("runtime_states"):
+            negative = torch.full((2, 256), -0.0, device=device, dtype=torch.bfloat16)
+        gathered = token_all_gather_rows(negative, group, [2] * world_size, backend)
+        assert (gathered.view(torch.int16) == -32768).all()
+        # Eager decode's fused add3 output takes the one-shot gather, which sends +0.0.
+        activations = token_add3_all_gather(
+            negative, group, [2] * world_size, None, backend
+        )
+        assert (activations.view(torch.int16) == 0).all()
+        del owned, reduced, gathered, activations, rows_sum, expected
+    # Hidden-dimension gather and token RS can first select RSAG while serving.
+    previous = torch.cuda.get_sync_debug_mode()
+    try:
+        torch.cuda.set_sync_debug_mode("error")
+        gathered = backend.all_gather(prefix, group, dim=-1)
+        token_reduce_scatter(prefix, group, counts, backend)
+    finally:
+        torch.cuda.set_sync_debug_mode(previous)
+    assert torch.equal(gathered, torch.cat([prefix] * world_size, dim=1))
+    # An ordinary RS stages its input in the same buffer the projection borrows.
+    rs_input = acquire_token_reduce_scatter_input(prefix, group, backend)
+    if not one_shot:
+        assert torch.equal(rs_input, prefix)
+    larger = prefix[:1].expand(9, -1)
+    assert acquire_token_reduce_scatter_input(larger, group, backend) is None
+
+    def run():
+        residual = prefix
+        for _ in range(4):
+            rs_input = acquire_token_reduce_scatter_input(residual, group, backend)
+            rs_input.fill_(rank + 1)
+            shared = token_reduce_scatter(rs_input, group, counts, backend)
+            residual = token_add3_all_gather(
+                residual.narrow(0, start, rows),
+                group,
+                counts,
+                (projected, shared),
+                backend,
+            )
+            residual.add_(1)  # The next AttnRes updates the gathered rows in place.
+        return residual
+
+    original = rs_input.data_ptr()
+    for cycle in range(3):
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            result = run()
+        prefix.fill_(cycle)
+        graph.replay()
+        # Each layer adds 1 projected, 1 + 2 reduced, and 1 residual update.
+        assert (result == cycle + 4 * 5).all()
+        graph.reset()
+        del graph, result
+        dist.barrier(group=process_group_manager.get_process_group("gloo", group))
+        saver.pause(tag="weights")
+        torch.cuda.empty_cache()
+        assert not any(
+            segment["device"] == rank and tuple(segment["segment_pool_id"]) == (0, 0)
+            for segment in torch.cuda.memory_snapshot()
+        )
+        saver.resume(tag="weights")
+        rs_input = acquire_token_reduce_scatter_input(prefix, group, backend)
+        assert rs_input.data_ptr() == original
+        assert (prefix == cycle).all()
+    register_workspace_region(None)
 
 
 def _test_fused_ops(rank, world_size, device, group, ref_group):
@@ -1075,6 +1402,77 @@ def test_token_all_gather_rows_leaves_aligned_bf16_rows_alone():
     gathered = token_all_gather_rows(rows, (0,), [3], backend=backend)
     assert torch.equal(gathered, rows)
     assert backend.payloads[0].data_ptr() == rows.data_ptr()
+
+
+def test_all_to_all_transpose_return_untransposed_contracts(monkeypatch):
+    """Pin both return contracts of ``all_to_all_transpose(..., return_untransposed=True)``:
+
+    1. When ``backend.try_shard_exchange`` serves the collective (chosen from
+       group-wide facts only), its 2-D tensor is returned directly without
+       bypassing the collective.
+    2. When ``try_shard_exchange`` returns ``None``, ``all_to_all_single`` runs
+       and the returned ``[T_own, W, F_local]`` view aliases the receive buffer.
+    """
+    from tokenspeed.runtime.distributed import comm_ops
+
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    group = (0, 1)
+    x = torch.arange(24, dtype=torch.float32).view(6, 4)
+
+    # Contract 1: backend.try_shard_exchange returns a 2-D sentinel tensor.
+    sentinel_2d = torch.full((3, 8), 42.0, dtype=torch.float32)
+
+    class _ExchangeBackend:
+        def __init__(self):
+            self.called_exchange = False
+
+        def try_shard_exchange(self, tensor, grp, *, inverse):
+            self.called_exchange = True
+            assert grp == group and inverse is True
+            return sentinel_2d
+
+        def all_to_all_single(self, *args, **kwargs):
+            raise AssertionError("all_to_all_single must not run when exchanged")
+
+    ex_backend = _ExchangeBackend()
+    out_ex = comm_ops.all_to_all_transpose(
+        x,
+        group,
+        input_split_sizes=[3, 3],
+        backend=ex_backend,
+        return_untransposed=True,
+    )
+    assert ex_backend.called_exchange
+    assert out_ex is sentinel_2d
+    assert out_ex.ndim == 2
+
+    # Contract 2: try_shard_exchange returns None -> zero-copy 3-D view over received.
+    captured: dict[str, torch.Tensor] = {}
+
+    class _A2ABackend:
+        def try_shard_exchange(self, tensor, grp, *, inverse):
+            return None
+
+    def _fake_a2a(
+        received, send, grp, *, backend, output_split_sizes, input_split_sizes
+    ):
+        assert grp == group
+        assert output_split_sizes == [3, 3] and input_split_sizes == [3, 3]
+        received.copy_(send)
+        captured["received"] = received
+
+    monkeypatch.setattr(comm_ops, "all_to_all_single", _fake_a2a)
+    out_3d = comm_ops.all_to_all_transpose(
+        x,
+        group,
+        input_split_sizes=[3, 3],
+        backend=_A2ABackend(),
+        return_untransposed=True,
+    )
+    assert out_3d.shape == (3, 2, 4)
+    assert out_3d.data_ptr() == captured["received"].data_ptr()
+    expected = captured["received"].view(2, 3, 4).transpose(0, 1)
+    assert torch.equal(out_3d, expected)
 
 
 class TestFusionParams:
@@ -1198,6 +1596,20 @@ class TestCommOps:
     @pytest.mark.parametrize("world_size", WORLD_SIZES)
     def test_token_ops(self, world_size):
         _run(world_size, _test_token_ops)
+
+    def test_decode_rsag_replay_and_release(self):
+        if torch.cuda.device_count() < 2 or torch.version.hip is not None:
+            pytest.skip("requires NVIDIA multicast and CUDA memory saver")
+        memory_saver = pytest.importorskip("torch_memory_saver")
+        with memory_saver.configure_subprocess():
+            _run(2, _test_decode_rsag)
+
+    def test_decode_one_shot_rsag_replay_and_release(self):
+        if torch.cuda.device_count() < 2 or torch.version.hip is not None:
+            pytest.skip("requires NVIDIA peer access and CUDA memory saver")
+        memory_saver = pytest.importorskip("torch_memory_saver")
+        with memory_saver.configure_subprocess():
+            _run(2, partial(_test_decode_rsag, one_shot=True))
 
     @pytest.mark.parametrize("world_size", WORLD_SIZES)
     def test_fused_ops(self, world_size):

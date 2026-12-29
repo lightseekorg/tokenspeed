@@ -20,9 +20,11 @@
 
 from __future__ import annotations
 
+import functools
+
 import pytest
 import torch
-from utils import is_cdna4, is_cdna5
+from utils import assert_warmup_covers, is_cdna4, is_cdna5
 
 MODEL_VOCABS = {
     "dsv4": 129280,  # V4 Pro/Flash and V4.1 Flash share the output vocabulary.
@@ -34,7 +36,9 @@ if is_cdna4():
     from tokenspeed_kernel_amd.ops.gfx950.sampling import argmax as argmax_impl
 
     _ARCH = "gfx950"
-    _argmax = argmax_impl.launch_gluon_argmax_gfx950
+    _argmax = functools.partial(
+        argmax_impl.launch_gluon_argmax_gfx950, warm_variants=False
+    )
 elif is_cdna5():
     from tokenspeed_kernel_amd.ops.gfx1250.sampling import argmax as argmax_impl
 
@@ -45,6 +49,8 @@ else:
         "AMD CDNA4 or CDNA5 is required for Gluon argmax tests",
         allow_module_level=True,
     )
+
+from tokenspeed_kernel_amd import _scratch  # noqa: E402
 
 
 @pytest.mark.parametrize(
@@ -295,9 +301,16 @@ def test_argmax_public_dispatch_and_repeated_graph_calls():
             torch.testing.assert_close(out.long(), expected, atol=0, rtol=0)
 
 
-def _scratch_cache_keys_for(logits, stream):
-    prefix = (logits.device.index, stream.cuda_stream, logits.shape[0])
-    return [key for key in argmax_impl._scratch_cache if key[:3] == prefix]
+def _cached_scratch(logits, stream):
+    """The buffers ``stream`` keeps for launches of ``logits``' row count."""
+    prefix = (logits.device.index, stream.cuda_stream, "warmed")
+    return {
+        key: buffer
+        for key, buffer in _scratch._buffers.items()
+        if key[:3] == prefix
+        and key[3].startswith("argmax_")
+        and key[4] == logits.shape[0]
+    }
 
 
 def test_argmax_concurrent_streams_use_independent_scratch():
@@ -309,15 +322,9 @@ def test_argmax_concurrent_streams_use_independent_scratch():
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             _argmax(x, out=out)
-        keys = _scratch_cache_keys_for(x, stream)
-        assert keys
-        scratch_pointers.append(
-            {
-                tensor.data_ptr()
-                for key in keys
-                for tensor in argmax_impl._scratch_cache[key]
-            }
-        )
+        cached = _cached_scratch(x, stream)
+        assert cached
+        scratch_pointers.append({buffer.data_ptr() for buffer in cached.values()})
     # Check ownership directly even if short kernels happen to run serially.
     assert scratch_pointers[0].isdisjoint(scratch_pointers[1])
     for _ in range(20):
@@ -337,12 +344,12 @@ def test_argmax_first_capture_does_not_cache_graph_pool_scratch():
     _argmax(x, out=out)
     torch.cuda.synchronize()
     stream = torch.cuda.Stream()
-    for key in _scratch_cache_keys_for(x, stream):
-        argmax_impl._scratch_cache.pop(key)
+    for key in _cached_scratch(x, stream):
+        _scratch._buffers.pop(key)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
         _argmax(x, out=out)
-    assert not _scratch_cache_keys_for(x, stream)
+    assert not _cached_scratch(x, stream)
     for _ in range(3):
         x.normal_()
         graph.replay()
@@ -351,5 +358,79 @@ def test_argmax_first_capture_does_not_cache_graph_pool_scratch():
         stream.wait_stream(torch.cuda.current_stream())
         _argmax(x, out=out)
     stream.synchronize()
-    assert _scratch_cache_keys_for(x, stream)
+    assert _cached_scratch(x, stream)
     torch.testing.assert_close(out, torch.argmax(x, dim=-1), atol=0, rtol=0)
+
+
+# Qwen4-35B-A3B's 248320 columns also split the vocabulary at 65-128 rows.
+_WARMUP_VOCABS = {**MODEL_VOCABS, "qwen4": 248320}
+
+
+@pytest.mark.skipif(_ARCH != "gfx950", reason="gfx950 warmup variants")
+@pytest.mark.parametrize(
+    "vocab", list(_WARMUP_VOCABS.values()), ids=list(_WARMUP_VOCABS)
+)
+@pytest.mark.parametrize("out_stride", [1, 3], ids=["contiguous_out", "strided_out"])
+def test_warmup_covers_every_row_tier_and_output_dtype(vocab: int, out_stride: int):
+    """Warmup covers every row tier and both output dtypes.
+
+    Startup warms one launch. The sampler then launches any row count with
+    its int32 buffer or the default int64 output, and each is its own binary.
+    The buffer keeps the stride of the warmed launch, which is a compile-time
+    value of the kernels.
+    """
+    logits = torch.randn(256, vocab, device="cuda", dtype=torch.bfloat16)
+
+    def buffer(rows: int, dtype: torch.dtype) -> torch.Tensor:
+        return torch.empty(rows * out_stride, dtype=dtype, device="cuda")[::out_stride]
+
+    kernels = (
+        argmax_impl.gluon_argmax_gfx950,
+        argmax_impl.gluon_argmax_split_fixed_block_gfx950,
+        argmax_impl.gluon_argmax_split_fixed_count_gfx950,
+    )
+
+    def run(rows: int) -> None:
+        for out in (None, buffer(rows, torch.int32), buffer(rows, torch.int64)):
+            result = argmax_impl.launch_gluon_argmax_gfx950(
+                logits[:rows], out=out, warm_variants=False
+            )
+            torch.testing.assert_close(
+                result.long(), torch.argmax(logits[:rows], dim=-1), atol=0, rtol=0
+            )
+
+    assert_warmup_covers(
+        kernels,
+        lambda: argmax_impl.launch_gluon_argmax_gfx950(
+            logits[:4],
+            out=buffer(4, torch.int64),
+            warm_variants=True,
+        ),
+        run,
+        (1, 2, 3, 4, 5, 8, 17, 32, 33, 48, 64, 65, 100, 128, 129, 256),
+    )
+
+
+@pytest.mark.skipif(_ARCH != "gfx950", reason="gfx950 int64 row base")
+@pytest.mark.parametrize(
+    "M,N",
+    [(3, 65536), (32, 4096), (129, 4096)],
+    ids=["fixed_split_count", "fixed_split_block", "row_per_program"],
+)
+def test_argmax_row_offsets_past_int32(M: int, N: int):
+    """Every kernel tier reads a last row that starts past 2^31 elements.
+
+    The row starts past 2^31 elements (2^32 bytes) of its base. A strided
+    view touches only the M rows.
+    """
+    stride = ((2**31 + 2**20) // (M - 1) + 63) // 64 * 64
+    pool = torch.empty((M - 1) * stride + N, device="cuda", dtype=torch.bfloat16)
+    logits = pool.as_strided((M, N), (stride, 1))
+    assert (M - 1) * logits.stride(0) > 2**31
+    torch.manual_seed(0xA950)
+    logits.copy_(torch.randn(M, N, device="cuda", dtype=torch.bfloat16))
+    rows = torch.arange(M, device="cuda")
+    want = (rows * 977 + 13) % N
+    logits[rows, want] = 100.0
+    out = _argmax(logits, out=torch.empty(M, dtype=torch.int32, device="cuda"))
+    torch.testing.assert_close(out.long(), want, atol=0, rtol=0)

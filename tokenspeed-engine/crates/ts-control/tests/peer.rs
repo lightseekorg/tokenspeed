@@ -78,14 +78,7 @@ fn interpreter() {
     });
 }
 
-fn scheduler(
-    name: &str,
-    incarnation: u64,
-    role: &str,
-    timeout_us: i64,
-    pages: u64,
-    soft_pin_us: i64,
-) -> Scheduler {
+fn scheduler(name: &str, incarnation: u64, role: &str, timeout_us: i64, pages: u64) -> Scheduler {
     interpreter();
     let host = format!(
         "cfg.disable_l2_cache = False\ncfg.num_host_pages = {pages}\ncfg.host_group_packing = [1]\ncfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack"
@@ -108,7 +101,6 @@ cfg.cache_groups = [ts.CacheGroupConfig(group_id="full_attention", block_granula
                                         total_pages={pages}, attn_kind=ts.AttnKind.Full,
                                         transfer_policy=ts.CacheTransferPolicy.FullSuffix)]
 cfg.peer_config = ts.PeerConfig(name="{name}", incarnation={incarnation}, max_leases=8,
-                                soft_pin_us={soft_pin_us}, hard_pin_us=1_000_000,
                                 lookup_timeout_us={timeout_us}, min_fetch_tokens={PAGE},
                                 landing_tier=ts.PeerLandingTier.Host, max_host_landing_bytes={credits} * {PAGE_BYTES}, host_block_bytes=[{PAGE_BYTES}], host_rank_count=1,
                                 host_ready_timeout_us=1_000_000, versioned_shards=True)
@@ -160,7 +152,7 @@ struct NoPushes;
 impl PagePusher for NoPushes {
     fn push(
         &self,
-        _: (u64, u64),
+        _: (u64, u64, u64),
         _: &str,
         _: &str,
         _: Duration,
@@ -172,7 +164,6 @@ impl PagePusher for NoPushes {
 
 struct FixtureSettings {
     pages: u64,
-    soft_pin_us: i64,
     peer: PeerSettings,
 }
 
@@ -181,7 +172,6 @@ fn settings(name: &str, weight_version: &str) -> FixtureSettings {
     static NEXT_INCARNATION: AtomicU64 = AtomicU64::new(1);
     FixtureSettings {
         pages: PAGES,
-        soft_pin_us: 1_000_000,
         peer: PeerSettings {
             name: name.to_owned(),
             incarnation: NEXT_INCARNATION.fetch_add(1, Ordering::Relaxed),
@@ -269,7 +259,6 @@ impl Replica {
             role,
             settings.peer.timeouts.answer_us,
             settings.pages,
-            settings.soft_pin_us,
         )));
         let name = settings.peer.name.clone();
         let contract = serde_json::json!({
@@ -515,8 +504,13 @@ fn a_reader_landing_into_host_admits_the_prefix_as_a_host_hit() {
         .unwrap();
     let (prefix, landings) = rounds_until_prefill(&mut reader, Some(&mut holder), "r");
 
-    // Host destinations are reserved before admission, outside the Device plan.
+    // Host destinations are reserved outside the Device plan. Feedback must
+    // close the admission clock once even though no plan dispatches this fetch.
     assert!(landings.is_empty());
+    assert_eq!(
+        reader.decisions,
+        vec![("r".into(), "admission"), ("r".into(), "landing")]
+    );
     assert!(prefix >= 5 * PAGE);
     assert_eq!(reader.landed, vec![("r".into(), 0, prefix)]);
     let copied = (0..PAGES)

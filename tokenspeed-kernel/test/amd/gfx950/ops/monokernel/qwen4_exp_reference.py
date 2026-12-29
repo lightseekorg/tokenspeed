@@ -18,12 +18,92 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Reference math of TokenSpeed's Qwen3.8-Flash-Next attention prologue and
-QSA indexer, shared by the monokernel tests."""
+"""Reference math of TokenSpeed's Qwen4-Exp attention prologue and QSA
+indexer, and the geometries the monokernel tests run (Qwen3.8-Flash-Next and
+Qwen4-35B-A3B), shared by the monokernel tests."""
 
 from __future__ import annotations
 
+import dataclasses
+
+import pytest
 import torch
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.qwen4_exp import dims as _dims
+
+
+@dataclasses.dataclass(frozen=True)
+class Geometry:
+    """A checkpoint's Qwen4-Exp layer dimensions (``dims.DeltaDims`` and
+    ``dims.QsaDims``)."""
+
+    name: str
+    hidden: int
+    lowrank: int
+    experts: int
+    top_k: int
+    inter: int
+    key_heads: int  # Gated DeltaNet heads of 128
+    value_heads: int
+    heads: int  # attention heads of 256
+    kv_heads: int
+    # The longest context the QSA layer serves (``QsaDims.blocks_of``).
+    max_positions: int = 262144
+
+    @property
+    def width(self) -> int:
+        return 4 * self.hidden
+
+    @property
+    def qkv(self) -> int:
+        """Gated DeltaNet conv channels."""
+        return (2 * self.key_heads + self.value_heads) * 128
+
+    @property
+    def value(self) -> int:
+        """Gated DeltaNet value width."""
+        return self.value_heads * 128
+
+    @property
+    def qkv_n(self) -> int:
+        """Attention ``qkv_proj`` rows."""
+        return (2 * self.heads + 2 * self.kv_heads) * 256
+
+    @property
+    def group(self) -> int:
+        return self.heads // self.kv_heads
+
+    def _shared(self) -> dict:
+        return {
+            "hidden": self.hidden,
+            "lowrank": self.lowrank,
+            "experts": self.experts,
+            "top_k": self.top_k,
+            "inter": self.inter,
+        }
+
+    def delta_dims(self) -> _dims.DeltaDims:
+        return _dims.DeltaDims(
+            **self._shared(), key_heads=self.key_heads, value_heads=self.value_heads
+        )
+
+    def qsa_dims(self) -> _dims.QsaDims:
+        return _dims.QsaDims(
+            **self._shared(),
+            heads=self.heads,
+            kv_heads=self.kv_heads,
+            max_blocks=_dims.QsaDims.blocks_of(self.max_positions),
+        )
+
+
+FLASH_NEXT = Geometry("flash-next", 2560, 320, 512, 10, 640, 16, 48, 24, 2)
+QWEN4_35B = Geometry("qwen4-35b", 2048, 256, 256, 8, 512, 16, 32, 16, 2)
+# The Qwen4-35B-A3B checkpoint's own context: 1048576 positions, whose index
+# blocks are 32 chunks of the selection (Q4).
+QWEN4_35B_1M = dataclasses.replace(
+    QWEN4_35B, name="qwen4-35b-1m", max_positions=1048576
+)
+# Both geometries, as pytest parameters named after the checkpoint.
+GEOMETRIES = [pytest.param(g, id=g.name) for g in (FLASH_NEXT, QWEN4_35B)]
 
 
 def bf(x: torch.Tensor) -> torch.Tensor:

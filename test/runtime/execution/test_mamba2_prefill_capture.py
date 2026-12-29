@@ -74,6 +74,8 @@ def _backend():
         head_k_dim=D_STATE,
         head_v_dim=HEAD_DIM,
         conv_kernel_size=4,
+        num_householder=1,
+        decay_lower_bound=None,
         layer_ids=(0,),
         tp_size=1,
         chunk_size=CHUNK,
@@ -289,6 +291,7 @@ def test_outer_graph_replays_mamba2_lengths_pages_and_states(batch_size):
         max_num_seqs=4,
         data_parallel_size=1,
         prefill_graph_capture_batch_sizes=[batch_size],
+        prefill_graph_ordinary_only=False,
     )
     owner.disable = False
     owner.dp_size, owner.num_warmup, owner._pool = 1, 1, None

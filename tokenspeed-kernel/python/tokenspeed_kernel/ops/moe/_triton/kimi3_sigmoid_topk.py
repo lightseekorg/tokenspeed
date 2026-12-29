@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.gemm.types import RouterLogitPartials
 from tokenspeed_kernel.ops.moe._triton.common import _float32_to_ordered_key
 from tokenspeed_kernel.platform import Platform, current_platform
 
@@ -33,11 +34,17 @@ def _kimi3_route_row(
     logits,
     correction_bias,
     logical_to_physical,
+    partial_stride,
+    num_partials,
     ROUTED_SCALING_FACTOR: tl.constexpr,
     NORMALIZE_TOPK_WEIGHTS: tl.constexpr,
     HAS_DISPATCH_MAP: tl.constexpr,
 ):
-    """Return the top-16 expert ids and route weights of the row at ``logits``."""
+    """Return the top-16 expert ids and route weights of the row at ``logits``.
+
+    The row's logits are ``num_partials`` FP32 partials, ``partial_stride``
+    elements apart, added in slice order.
+    """
     num_experts: tl.constexpr = 896
     padded_experts: tl.constexpr = 1024
     topk: tl.constexpr = 16
@@ -49,6 +56,12 @@ def _kimi3_route_row(
         mask=valid,
         other=-float("inf"),
     ).to(tl.float32)
+    for part in range(1, num_partials):
+        all_logits += tl.load(
+            logits + part.to(tl.int64) * partial_stride + expert,
+            mask=valid,
+            other=0.0,
+        ).to(tl.float32)
     scores = tl.sigmoid(all_logits)
     bias = tl.load(
         correction_bias + expert,
@@ -70,6 +83,10 @@ def _kimi3_route_row(
 
     # Selection uses score+bias, while route weights use the unbiased sigmoid.
     selected_logits = tl.load(logits + selected_ids).to(tl.float32)
+    for part in range(1, num_partials):
+        selected_logits += tl.load(
+            logits + part.to(tl.int64) * partial_stride + selected_ids
+        ).to(tl.float32)
     selected_weights = tl.sigmoid(selected_logits)
     if NORMALIZE_TOPK_WEIGHTS:
         denominator = tl.sum(selected_weights, axis=0)
@@ -84,16 +101,20 @@ def _kimi3_route_row(
     return selected_ids, selected_weights
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["partial_stride", "num_partials"])
 def _kimi3_sigmoid_bias_topk_kernel(
     logits,
     correction_bias,
     topk_ids,
     topk_weights,
     logical_to_physical,
+    num_token_non_padded,
+    partial_stride,
+    num_partials,
     ROUTED_SCALING_FACTOR: tl.constexpr,
     NORMALIZE_TOPK_WEIGHTS: tl.constexpr,
     HAS_DISPATCH_MAP: tl.constexpr,
+    HAS_NON_PADDED: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
     num_experts: tl.constexpr = 896
@@ -114,10 +135,16 @@ def _kimi3_sigmoid_bias_topk_kernel(
         logits,
         correction_bias,
         logical_to_physical,
+        partial_stride,
+        num_partials,
         ROUTED_SCALING_FACTOR,
         NORMALIZE_TOPK_WEIGHTS,
         HAS_DISPATCH_MAP,
     )
+    if HAS_NON_PADDED:
+        live = row < tl.load(num_token_non_padded)
+        selected_ids = tl.where(live, selected_ids, -1)
+        selected_weights = tl.where(live, selected_weights, 0.0)
     offset = tl.arange(0, topk)
     tl.store(topk_ids + offset, selected_ids)
     tl.store(topk_weights + offset, selected_weights)
@@ -126,7 +153,7 @@ def _kimi3_sigmoid_bias_topk_kernel(
 
 
 def kimi3_sigmoid_bias_topk(
-    router_logits: torch.Tensor,
+    router_logits: torch.Tensor | RouterLogitPartials,
     correction_bias: torch.Tensor,
     *,
     routed_scaling_factor: float,
@@ -135,11 +162,14 @@ def kimi3_sigmoid_bias_topk(
     weights_dtype: torch.dtype = torch.float32,
     enable_pdl: bool = False,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    num_token_non_padded: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Route Kimi K3 tokens to their top 16 of 896 experts, one row per CTA.
 
     Args:
-        router_logits: Contiguous FP32 logits shaped ``[tokens, 896]``.
+        router_logits: Contiguous FP32 logits shaped ``[tokens, 896]``, or
+            ``RouterLogitPartials`` of ``[slices, tokens, 896]``, added in
+            slice order.
         correction_bias: Contiguous FP32 selection bias shaped ``[896]``.
         routed_scaling_factor: Scale applied to selected route weights.
         normalize_topk_weights: Normalize selected sigmoid scores when true.
@@ -155,11 +185,20 @@ def kimi3_sigmoid_bias_topk(
         out: Optional contiguous weight and expert-ID output buffers. Weights
             use the supplied buffer's precision. Omission allocates weights in
             ``weights_dtype`` and IDs in INT32.
+        num_token_non_padded: Optional [1] INT32 device count of leading rows
+            to route; every later row (a padded graph's filler) gets ids -1 and
+            weights 0, so the experts skip it.
 
     Returns:
         ``(topk_weights, topk_ids)`` shaped ``[tokens, 16]``. Supplied output
         buffers are returned in place. A dispatch map produces physical IDs.
     """
+    partials = (
+        router_logits.partials
+        if isinstance(router_logits, RouterLogitPartials)
+        else router_logits.unsqueeze(0)
+    )
+    router_logits = partials[0]
     if (
         router_logits.dim() != 2
         or router_logits.shape[1] != 896
@@ -211,9 +250,13 @@ def kimi3_sigmoid_bias_topk(
         topk_ids,
         topk_weights,
         logical_to_physical_map,
+        num_token_non_padded,
+        partials.stride(0),
+        partials.shape[0],
         ROUTED_SCALING_FACTOR=float(routed_scaling_factor),
         NORMALIZE_TOPK_WEIGHTS=normalize_topk_weights,
         HAS_DISPATCH_MAP=logical_to_physical_map is not None,
+        HAS_NON_PADDED=num_token_non_padded is not None,
         ENABLE_PDL=enable_pdl,
         num_warps=8,
         num_stages=1,
@@ -542,6 +585,8 @@ def _kimi3_sigmoid_bias_topk_sorted_kernel(
             logits + pid * num_experts,
             correction_bias,
             correction_bias,
+            0,
+            1,
             ROUTED_SCALING_FACTOR,
             NORMALIZE_TOPK_WEIGHTS,
             False,

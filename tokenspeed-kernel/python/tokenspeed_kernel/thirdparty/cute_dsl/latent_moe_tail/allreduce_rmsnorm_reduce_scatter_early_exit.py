@@ -15,8 +15,7 @@ import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 from cutlass import BFloat16, Float32, Int32, Int64, Uint32
-
-from .primitives import (
+from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.primitives import (
     NEG_ZERO_F32_BITS,
     NUM_LAMPORT_BUFFERS,
     PACKED_BYTES,

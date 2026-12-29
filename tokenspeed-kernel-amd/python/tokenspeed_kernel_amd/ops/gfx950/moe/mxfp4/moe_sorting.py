@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.launch_cache import cached_launch
 
 # Warp count for the vectorized (prefix-sum) stages. Must match the hardcoded
 # ``warps_per_cta`` (the ``4`` in ``gl.BlockedLayout([1], [64], [4], [0])``)
@@ -65,6 +66,8 @@ from tokenspeed_kernel_amd._triton import gl, gluon, triton
 _SCAN_NUM_WARPS = 4
 # Routes per vector step (4-warp layout width), fixed so one binary serves every chunk.
 _ROUTE_TILE = 256
+# Route tile of the one-chunk histogram program.
+_SINGLE_CHUNK_HIST_TILE = 1024
 
 
 def _small_sort_launch_metadata(grid, kernel, args):
@@ -96,6 +99,7 @@ def _max_padded_route_capacity(
     return upper_bound // block_size * block_size
 
 
+@cached_launch
 @gluon.jit(do_not_specialize=("numel", "tokens_per_program"))
 def _moe_sorting_stage1_kernel(
     topk_ids_ptr,  # (numel,) int32, row-major (M, TOPK)
@@ -213,6 +217,7 @@ def gluon_mxfp4_moe_sort_histogram_prefix_gfx950(
     gl.store(num_valid_ids_ptr + 1, m_total)
 
 
+@cached_launch
 @gluon.jit(do_not_specialize=("num_programs",))
 def _moe_sorting_stage2_kernel(
     tokens_cnts_ptr,  # (num_programs + 1, E) int32
@@ -238,6 +243,7 @@ def _moe_sorting_stage2_kernel(
     gl.store(tokens_cnts_ptr + offs, inclusive, mask=mask)
 
 
+@cached_launch
 @gluon.jit(do_not_specialize=("m_total", "num_programs", "block_shift"))
 def _moe_sorting_stage3_kernel(
     num_valid_ids_ptr,  # (2,) int32
@@ -308,6 +314,7 @@ def _earlier_same_expert_routes(
     return gl.convert_layout(count, route_layout)
 
 
+@cached_launch
 @gluon.jit(
     do_not_specialize=("num_programs", "block_shift", "numel", "tokens_per_program")
 )
@@ -319,6 +326,7 @@ def _moe_sorting_stage4_kernel(
     expert_ids_ptr,  # (max_num_m_blocks,) int32
     tokens_cnts_ptr,  # (num_programs + 1, E) int32
     cumsum_ptr,  # (E + 1,) int32
+    route_rank_ptr,  # (numel,) int32 when WRITE_RANKS
     num_experts: gl.constexpr,
     # Route and program counts follow the batch; runtime so shapes share one binary.
     num_programs,
@@ -330,6 +338,9 @@ def _moe_sorting_stage4_kernel(
     ROUTE_TILE: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     DETERMINISTIC: gl.constexpr,
+    SINGLE_CHUNK: gl.constexpr,
+    WRITE_RANKS: gl.constexpr,
+    WRITE_LOCAL_MAP: gl.constexpr,
 ):
     """Fill ``expert_ids`` block map and scatter routed rows + weights.
 
@@ -338,6 +349,12 @@ def _moe_sorting_stage4_kernel(
     every expert. Within a chunk, atomics assign ranks in arrival order, or,
     with ``DETERMINISTIC``, each route takes the count of earlier routes in the
     chunk with the same expert, so the sorted order depends only on the IDs.
+
+    With ``SINGLE_CHUNK`` every route belongs to one chunk, counted by the
+    one-program histogram, and the route programs scatter slices of it. With
+    ``WRITE_RANKS`` each route also records its sorted slot (-1 when not
+    local) in ``route_rank``. With ``WRITE_LOCAL_MAP`` that destination holds
+    the input index for local routes instead.
     """
     pid = gl.program_id(0)
 
@@ -350,7 +367,10 @@ def _moe_sorting_stage4_kernel(
         padding_id = (TOPK << 24) | (numel // TOPK)
         for slot in range(start_slot, end_slot, 1 << block_shift):
             gl.store(expert_ids_ptr + (slot >> block_shift), pid)
-        total_count = gl.load(tokens_cnts_ptr + num_programs * num_experts + pid)
+        if SINGLE_CHUNK:
+            total_count = gl.load(tokens_cnts_ptr + num_experts + pid)
+        else:
+            total_count = gl.load(tokens_cnts_ptr + num_programs * num_experts + pid)
         for padding_start in range(start_slot + total_count, end_slot, ROUTE_TILE):
             padding_slots = padding_start + tile_offsets
             gl.store(
@@ -370,16 +390,29 @@ def _moe_sorting_stage4_kernel(
             expert_id -= EXPERT_START
             valid &= (expert_id >= 0) & (expert_id < num_experts)
             safe_expert = gl.where(valid, expert_id, 0)
+            # The chunk's cursor row in tokens_cnts and its route range.
+            if SINGLE_CHUNK:
+                chunk = 0
+                chunk_start = 0
+                chunk_routes = numel
+                first_route = pid * tokens_per_program + start
+            else:
+                chunk = pid
+                chunk_start = pid * tokens_per_program
+                chunk_routes = gl.minimum(
+                    tokens_per_program, numel - pid * tokens_per_program
+                )
+                first_route = start
             if DETERMINISTIC:
                 cursor = gl.load(
-                    tokens_cnts_ptr + pid * num_experts + safe_expert,
+                    tokens_cnts_ptr + chunk * num_experts + safe_expert,
                     mask=valid,
                     other=0,
                 ) + _earlier_same_expert_routes(
                     topk_ids_ptr,
-                    pid * tokens_per_program,
-                    gl.minimum(tokens_per_program, numel - pid * tokens_per_program),
-                    start,
+                    chunk_start,
+                    chunk_routes,
+                    first_route,
                     expert_id + EXPERT_START,
                     ROUTE_TILE,
                     NUM_WARPS,
@@ -387,7 +420,7 @@ def _moe_sorting_stage4_kernel(
                 )
             else:
                 cursor = gl.atomic_add(
-                    tokens_cnts_ptr + pid * num_experts + safe_expert,
+                    tokens_cnts_ptr + chunk * num_experts + safe_expert,
                     one,
                     mask=valid,
                     sem="relaxed",
@@ -400,6 +433,12 @@ def _moe_sorting_stage4_kernel(
             gl.store(sorted_ids_ptr + rank, packed, mask=valid)
             weight = gl.load(topk_weights_ptr + idx, mask=valid, other=0.0)
             gl.store(sorted_weights_ptr + rank, weight, mask=valid)
+            if WRITE_RANKS:
+                gl.store(
+                    route_rank_ptr + idx,
+                    gl.where(valid, idx if WRITE_LOCAL_MAP else rank, -1),
+                    mask=(start + route < tokens_per_program) & (idx < numel),
+                )
 
 
 def route_chunks(
@@ -432,6 +471,11 @@ def route_chunks(
     return num_programs, tokens_per_program, route_tile
 
 
+def single_chunk_histogram_tile(numel: int) -> int:
+    """Route tile of the one-program histogram for a one-chunk sort of numel routes."""
+    return max(_ROUTE_TILE, min(_SINGLE_CHUNK_HIST_TILE, triton.next_power_of_2(numel)))
+
+
 def gluon_moe_sorting(
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
@@ -443,8 +487,11 @@ def gluon_moe_sorting(
     use_minimum_route_chunks: bool,
     runtime_rows: bool,
     deterministic_order: bool,
+    single_chunk: bool,
     expert_start: int = 0,
     out: torch.Tensor | None = None,
+    route_rank: torch.Tensor | None = None,
+    local_route_map: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Block-aligned expert sort producing sorted routing metadata.
 
@@ -472,6 +519,15 @@ def gluon_moe_sorting(
             the cost grows with the chunk length.
         expert_start: global ID of local expert zero.
         out: optional preallocated ``(M, model_dim)`` output buffer.
+        single_chunk: sort every route as one chunk in two launches: the
+            one-program histogram and prefix scan, then the scatter, with
+            route programs sharing the chunk's cursors. For decode-sized
+            route counts, where the histogram is short.
+        route_rank: optional contiguous int32 ``(M * TOPK,)`` destination for
+            each route's sorted slot, -1 for routes outside the local experts.
+        local_route_map: alternative destination of the same shape and type
+            for each local route's input index, -1 for nonlocal routes. The
+            destination must be disjoint from the sort inputs.
 
     Returns:
         ``(sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, out)``
@@ -527,20 +583,47 @@ def gluon_moe_sorting(
             "MoE output must be a row-major, colocated (M, model_dim) tensor"
         )
 
-    num_programs, tokens_per_program, route_tile = route_chunks(
-        numel,
-        E,
-        use_minimum_route_chunks=use_minimum_route_chunks,
-        runtime_rows=runtime_rows,
-    )
+    if local_route_map is not None:
+        if route_rank is not None:
+            raise ValueError("Choose one of route_rank and local_route_map")
+        route_rank = local_route_map
+    if route_rank is not None and (
+        route_rank.shape != (numel,)
+        or route_rank.dtype != torch.int32
+        or route_rank.device != device
+        or not route_rank.is_contiguous()
+    ):
+        raise ValueError("route_rank must be a contiguous int32 (M * TOPK,) tensor")
+    # Stage 4 addresses routes and sorted slots, including route_rank, with
+    # 32-bit offsets; every route and slot index is below this capacity.
+    if max_num_tokens_padded >= 2**31:
+        raise ValueError("MoE sorting supports fewer than 2**31 sorted slots")
+    hist_tile = None
+    if single_chunk:
+        # One histogram program loops over wide route tiles; the scatter
+        # programs take one 256-route tile each.
+        num_programs, tokens_per_program, route_tile = (
+            triton.cdiv(numel, _ROUTE_TILE),
+            _ROUTE_TILE,
+            _ROUTE_TILE,
+        )
+        hist_tile = single_chunk_histogram_tile(numel)
+    else:
+        num_programs, tokens_per_program, route_tile = route_chunks(
+            numel,
+            E,
+            use_minimum_route_chunks=use_minimum_route_chunks,
+            runtime_rows=runtime_rows,
+        )
     expert_pad = triton.next_power_of_2(E + 1)
     program_pad = triton.next_power_of_2(num_programs)
 
     # Scratch: per-chunk histograms + per-expert padded prefix sums.
-    tokens_cnts = torch.empty((num_programs + 1, E), dtype=torch.int32, device=device)
+    chunks = 1 if single_chunk else num_programs
+    tokens_cnts = torch.empty((chunks + 1, E), dtype=torch.int32, device=device)
     cumsum = torch.empty((E + 1,), dtype=torch.int32, device=device)
 
-    if num_programs == 1:
+    if chunks == 1:
         gluon_mxfp4_moe_sort_histogram_prefix_gfx950[(1,)](
             topk_ids,
             tokens_cnts,
@@ -551,7 +634,7 @@ def gluon_moe_sorting(
             numel,
             block_shift,
             EXPERT_START=int(expert_start),
-            ROUTE_TILE=route_tile,
+            ROUTE_TILE=route_tile if hist_tile is None else hist_tile,
             EXPERT_PAD=expert_pad,
             NUM_WARPS=_SCAN_NUM_WARPS,
             num_warps=_SCAN_NUM_WARPS,
@@ -597,6 +680,7 @@ def gluon_moe_sorting(
         sorted_expert_ids,
         tokens_cnts,
         cumsum,
+        sorted_ids if route_rank is None else route_rank,
         E,
         num_programs,
         block_shift,
@@ -607,6 +691,9 @@ def gluon_moe_sorting(
         ROUTE_TILE=route_tile,
         NUM_WARPS=_SCAN_NUM_WARPS,
         DETERMINISTIC=deterministic_order,
+        SINGLE_CHUNK=single_chunk,
+        WRITE_RANKS=route_rank is not None,
+        WRITE_LOCAL_MAP=local_route_map is not None,
         num_warps=_SCAN_NUM_WARPS,
     )
 

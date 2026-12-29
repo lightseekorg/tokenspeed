@@ -25,6 +25,7 @@ import sys
 import uuid
 
 import pytest
+import torch
 
 # CI registration (AST-parsed, runtime no-op).
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -50,6 +51,33 @@ PROMPT = "The capital of France is"
 GREEDY = {"temperature": 0.0, "max_new_tokens": 16}
 
 
+def _reload_serving_buffer(rank):
+    from tokenspeed.runtime.execution.forward_reload import ForwardReloader
+
+    reloader = ForwardReloader(group=None, planner_rank=rank, is_planner=True)
+    with torch.inference_mode():
+        served = torch.zeros(4)
+    captured = []
+
+    def warm():
+        served.copy_(torch.arange(4))
+
+    def capture():
+        captured.append(served.clone())
+
+    success, message = reloader.reload([], warm=warm, recapture=capture)
+    assert success, message
+    # Graph input buffers created during capture are later filled by the owner.
+    captured[0].add_(1)
+    assert captured[0].tolist() == [1, 2, 3, 4]
+
+
+def test_reload_warms_buffers_created_by_serving(monkeypatch):
+    monkeypatch.setenv("TOKENSPEED_ENABLE_TORCH_INFERENCE_MODE", "1")
+    # A real reload freezes the heap and changes the rank's compile monitor.
+    torch.multiprocessing.spawn(_reload_serving_buffer, nprocs=1)
+
+
 class Engine:
     """A headless engine with the forward reload enabled, driven over its wire."""
 
@@ -66,6 +94,9 @@ class Engine:
                 "2048",
                 "--gpu-memory-utilization",
                 "0.3",
+                # The reload does not involve the Host L2; without it the
+                # engine skips pinning a host cache sized from the device KV.
+                "--disable-kvstore",
                 "--cudagraph-capture-sizes",
                 "1",
                 "2",

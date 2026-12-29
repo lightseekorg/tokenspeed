@@ -21,13 +21,44 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <memory>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "cache/core/prefetch.h"
+#include "utils.h"
 
 namespace tokenspeed {
+
+// Hash functors whose output already spreads entropy into the low bits (such
+// as string hashes or explicit finalizers) may define
+// `struct is_avalanching {};` (or specialize `IsAvalanchingHash`) to skip
+// FlatPointerIndex's splitmix64 finalizer before power-of-two slot masking.
+// A nested tag struct is used rather than a type alias so function-local
+// functors work under GCC's -Wunused-local-typedefs. Other functors (including
+// identity integer hashes and boost-style hash_combine over strided page IDs)
+// are mixed automatically so power-of-two strides cannot collapse onto a
+// fraction of slots.
+template <typename Hash>
+struct IsAvalanchingHash : std::false_type {};
+
+template <>
+struct IsAvalanchingHash<std::hash<std::string>> : std::true_type {};
+
+template <>
+struct IsAvalanchingHash<std::hash<std::string_view>> : std::true_type {};
+
+template <typename Hash>
+inline constexpr bool kIsAvalanchingHash = IsAvalanchingHash<Hash>::value || requires {
+    typename Hash::is_avalanching;
+    requires std::is_class_v<typename Hash::is_avalanching>;
+};
 
 // An open-addressed index over stable, externally owned objects. `empty`, given
 // at construction, is the handle of no object: for list iterators, the owning
@@ -44,11 +75,30 @@ template <typename T, typename Key, typename KeyOf, typename Hash>
 class FlatPointerIndex {
 public:
     explicit FlatPointerIndex(T empty) : empty_{empty} {}
+    FlatPointerIndex(const FlatPointerIndex&) = default;
+    FlatPointerIndex& operator=(const FlatPointerIndex&) = default;
+    FlatPointerIndex(FlatPointerIndex&& other) noexcept
+        : empty_{other.empty_}, slots_{std::move(other.slots_)}, size_{std::exchange(other.size_, 0)} {}
+    FlatPointerIndex& operator=(FlatPointerIndex&& other) noexcept {
+        if (this != &other) {
+            empty_ = other.empty_;
+            slots_ = std::move(other.slots_);
+            other.slots_.clear();
+            size_ = std::exchange(other.size_, 0);
+        }
+        return *this;
+    }
+
+    // The slot where the probe for `key` starts in a table of `capacity`
+    // slots, a power of two. Tests use it to check hash distribution.
+    static std::size_t HomeSlot(const Key& key, std::size_t capacity) noexcept(noexcept(computeHash(key))) {
+        return computeHash(key) & (capacity - 1);
+    }
 
     // The object's handle, or the empty handle.
     T Find(const Key& key) const {
         if (slots_.empty()) return empty_;
-        return slots_[probe(key, Hash{}(key))].value;
+        return slots_[probe(key, computeHash(key))].value;
     }
 
     // The handle of key's object and false, or, when none is indexed, the
@@ -58,7 +108,7 @@ public:
     // that throws leaves every handle as it was.
     template <typename Make>
     std::pair<T, bool> FindOrInsert(const Key& key, Make&& make) {
-        const auto hash = Hash{}(key);
+        const auto hash = computeHash(key);
         std::size_t position = 0;
         if (!slots_.empty()) {
             position = probe(key, hash);
@@ -82,7 +132,7 @@ public:
     T ExtractObject(const Key& key, const Object& object) {
         if (slots_.empty()) return empty_;
         const T empty = empty_;
-        const auto hash = Hash{}(key);
+        const auto hash = computeHash(key);
         const auto mask = slots_.size() - 1;
         for (auto position = hash & mask; slots_[position].value != empty; position = (position + 1) & mask) {
             if (slots_[position].hash == hash && std::addressof(*slots_[position].value) == std::addressof(object)) {
@@ -97,7 +147,7 @@ public:
     // erase usually reads too. Reads no slot.
     void Prefetch(const Key& key) const noexcept {
         if (slots_.empty()) return;
-        const auto hash = Hash{}(key);
+        const auto hash = computeHash(key);
         const auto mask = slots_.size() - 1;
         PrefetchObject(slots_[hash & mask]);
         PrefetchObject(slots_[(hash + kSlotsPerCacheLine) & mask]);
@@ -107,12 +157,40 @@ public:
     bool empty() const noexcept { return size_ == 0; }
     bool contains(const Key& key) const { return Find(key) != empty_; }
 
+    // Ensures the table can hold `expected_size` entries without rehashing.
+    void Reserve(std::size_t expected_size) {
+        if (expected_size == 0) return;
+        const std::size_t max_capacity = slots_.max_size();
+        std::size_t capacity = slots_.empty() ? 16 : slots_.size();
+        if (capacity > max_capacity) {
+            throw std::length_error("FlatPointerIndex::Reserve exceeds maximum capacity");
+        }
+        while (expected_size > (capacity / 4) * 3) {
+            if (capacity > max_capacity / 2) {
+                throw std::length_error("FlatPointerIndex::Reserve exceeds maximum capacity");
+            }
+            capacity *= 2;
+        }
+        if (capacity > slots_.size()) {
+            rehash(capacity);
+        }
+    }
+
 private:
     struct Slot {
         std::size_t hash;
         T value;
     };
     static constexpr std::size_t kSlotsPerCacheLine = sizeof(Slot) < 64 ? 64 / sizeof(Slot) : 1;
+    // Mix non-avalanching hashes with detail::MixHashBits (SplitMix64) so
+    // every input bit reaches the low bits used for power-of-two slot masking.
+    static std::size_t computeHash(const Key& key) noexcept(noexcept(Hash{}(key))) {
+        std::size_t h = Hash{}(key);
+        if constexpr (!kIsAvalanchingHash<Hash>) {
+            h = detail::MixHashBits(static_cast<std::uint64_t>(h));
+        }
+        return h;
+    }
     // The slot holding key's handle, or else the empty slot key's probe ends
     // at. The table must not be empty; it always keeps an empty slot.
     std::size_t probe(const Key& key, std::size_t hash) const {
@@ -151,13 +229,14 @@ private:
         while (slots[position].value != empty) position = (position + 1) & mask;
         return position;
     }
-    void grow() {
+    void rehash(std::size_t next_capacity) {
         const T empty = empty_;
-        std::vector<Slot> next(slots_.empty() ? 16 : 2 * slots_.size(), Slot{0, empty});
+        std::vector<Slot> next(next_capacity, Slot{0, empty});
         for (const auto& slot : slots_)
             if (slot.value != empty) next[emptySlot(next, slot.hash)] = slot;
         slots_.swap(next);
     }
+    void grow() { rehash(slots_.empty() ? 16 : 2 * slots_.size()); }
 
     T empty_;
     std::vector<Slot> slots_;

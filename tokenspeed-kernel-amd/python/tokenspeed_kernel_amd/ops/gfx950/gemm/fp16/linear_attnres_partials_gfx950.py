@@ -443,6 +443,7 @@ def gluon_linear_attnres_partials_m4_gfx950(
             ADD3=False,
             SPLIT_K=1,
             NUM_XCDS=1,
+            WEIGHT_NT=False,
             PID_OFFSET=4,
         )
     else:

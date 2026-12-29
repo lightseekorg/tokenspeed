@@ -38,6 +38,4 @@ struct SchedulerConfig;
 // (packing, block granularity, a sliding group's window) well-formed.
 std::vector<CacheGroupSpec> MakeSpecsFromConfig(const SchedulerConfig& config);
 
-void FreeRequest(CacheCoordinator& coordinator, std::vector<BlockTable>& tables);
-
 }  // namespace tokenspeed

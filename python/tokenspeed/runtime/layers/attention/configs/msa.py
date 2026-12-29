@@ -48,6 +48,8 @@ class MSAConfig(SoftmaxAttnConfig):
     """
 
     full_attn_backend_name: str | None = None
+    # Forward the dense leaf's tuning option without applying it to MSA.
+    skip_softmax_threshold: float = 0.0
 
     # Compute-layer labels select dense versus sparse execution. The inherited
     # cache_layer_types stay empty because every MiniMax layer retains full
@@ -70,13 +72,13 @@ class MSAConfig(SoftmaxAttnConfig):
         is_draft: bool = False,
     ) -> AttnConfig:
         text_config = model_config.hf_text_config
-        sparse_layer_type = model_config.hf_config.runtime_attention_layer_type
+        sparse_layer_types = model_config.hf_config.runtime_attention_layer_types
 
         compute_layer_types = tuple(text_config.layer_types)
         sparse_layer_ids = frozenset(
             layer_id
             for layer_id, layer_type in enumerate(compute_layer_types)
-            if layer_type == sparse_layer_type
+            if layer_type in sparse_layer_types
         )
 
         kv_cache_dtype = server_args.kv_cache_dtype
@@ -101,6 +103,7 @@ class MSAConfig(SoftmaxAttnConfig):
                 if not is_draft
                 else server_args.drafter_attention_backend
             ),
+            skip_softmax_threshold=server_args.skip_softmax_threshold,
             num_attention_heads=model_config.num_attention_heads,
             num_kv_heads=model_config.num_key_value_heads,
             head_dim=model_config.head_dim,

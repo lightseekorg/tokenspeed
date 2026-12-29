@@ -24,12 +24,19 @@ from __future__ import annotations
 
 import os
 import sys
+from dataclasses import replace
 from test.runtime.test_deepseek_v41_cache import R1, R2, SWA, _extend
 from test.runtime.test_deepseek_v41_fused_decode import (
+    _assert_bitwise,
+    _index_source_attention,
     _load_decode_projections,
+    _load_indexer_q_projection,
+    _load_q_projection,
     _mixed_context,
+    _random_codes,
     _real_backend,
     _require_fused_cuda,
+    _seed_ratio2_cache,
     _supported_config,
 )
 from test.runtime.test_deepseek_v41_fused_decode import (
@@ -50,6 +57,7 @@ import torch
 import torch.nn.functional as F
 from tokenspeed_kernel.ops.attention import dsv41
 from tokenspeed_kernel.ops.attention.dsv41.triton import pack_index_inputs
+from tokenspeed_kernel.ops.gemm import dsv4_linear_fp32
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from torch import nn
 
@@ -65,10 +73,12 @@ from tokenspeed.runtime.layers.attention.backends.specific.deepseek_v41 import (
 from tokenspeed.runtime.layers.dense.unquant import UnquantizedLinearMethod
 from tokenspeed.runtime.layers.linear import LinearBase
 from tokenspeed.runtime.models import deepseek_v41 as v41
+from tokenspeed.runtime.models.base.causal_lm import BaseCausalLM
 from tokenspeed.runtime.models.deepseek_v41 import (
     DeepseekV41Attention,
     v41_mxfp8_config,
 )
+from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -209,7 +219,9 @@ def test_indexer_fused_forward_and_key(monkeypatch, tokens, compress_ratio):
     expected = _reference_packed_indexer(
         indexer, rotary, x, qr, latent, positions, slots
     )
-    q, weights = indexer(x, qr, None, positions, rotary)
+    q, weights = indexer(
+        x, qr, None, positions, rotary, precomputed_weights=None, defer_rope=True
+    )
     key = indexer.key(latent, positions, rotary)
     assert isinstance(q, dsv41.IndexQueryInput)
     assert isinstance(key, dsv41.IndexKeyInput)
@@ -231,7 +243,9 @@ def test_indexer_fused_graph_refreshes_inputs_and_positions(monkeypatch):
     cache = torch.full((1, 64, 68), 0xA7, device="cuda", dtype=torch.uint8)
 
     def run():
-        q, weights = indexer(x, qr, None, positions, rotary)
+        q, weights = indexer(
+            x, qr, None, positions, rotary, precomputed_weights=None, defer_rope=True
+        )
         key = indexer.key(latent, positions, rotary)
         return _consume_indexer_inputs(q, weights, key, positions, slots, cache)
 
@@ -270,7 +284,9 @@ def test_indexer_cpu_and_small_geometry_keep_portable_path(
     indexer, rotary = _make_indexer(monkeypatch, device, head_dim, heads, 1)
     x, qr, latent, positions = _indexer_inputs(3, device)
     expected = _reference_indexer(indexer, rotary, x, qr, latent, positions)
-    q, weights = indexer(x, qr, None, positions, rotary)
+    q, weights = indexer(
+        x, qr, None, positions, rotary, precomputed_weights=None, defer_rope=True
+    )
     key = indexer.key(latent, positions, rotary)
     _assert_indexer_outputs((q, weights, key), expected)
 
@@ -890,3 +906,718 @@ def test_attention_model_query_shards(monkeypatch, layer, lengths):
         expected.float().norm().clamp_min(1e-12)
     )
     assert relative_rms < 1e-3, relative_rms.item()
+
+
+@pytest.mark.skipif(not current_platform().is_ascend_950, reason="requires Ascend 950")
+@pytest.mark.parametrize("release", [False, True], ids=["reload", "release_resume"])
+def test_dense_projection_scale_reload_replays_gemm(release, monkeypatch):
+    from tokenspeed_kernel.ops.gemm import (
+        fp8_projection,
+        quantize_grouped_fp8_projection_input,
+    )
+
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    if release:
+        if os.environ.get("RUN_NPU_MEMORY_SAVER_TESTS") != "1":
+            pytest.skip("requires an exclusively assigned Ascend memory saver")
+        pytest.importorskip("torch_npu_memory_saver")
+    monkeypatch.setitem(global_server_args_dict, "enable_memory_saver", release)
+    config = _config()
+    # The joint Q/KV projection requires N % 64 == 0 on Ascend.
+    config.q_lora_rank = 64
+    with torch.device("npu"):
+        attn = DeepseekV41Attention(
+            config,
+            _mapping(0, 1, 1),
+            0,
+            20,
+            v41_mxfp8_config(_quant()),
+            "layers.0.attn",
+            aux_stream=None,
+        )
+    layer = attn.wq_a_wkv
+    method = layer.quant_method
+    saver = TorchMemorySaverAdapter.create(release, device="npu")
+    with torch.no_grad():
+        layer.weight.fill_(1)
+        layer.weight_scale_inv.fill_(127)
+        # Mirror WeightLoader's outer region during the initial post-load hook.
+        # A second nested allocation scope fails on NPU memory saver.
+        with saver.region(tag="weights", enable_cpu_backup=True):
+            method.prepare_weight_scales(layer)
+        cached = method.projection_weight_scales
+        rows, width = layer.weight.shape
+        assert cached.stride() == (1, rows)
+        address = cached.data_ptr()
+        x = torch.ones((3, 1, width), dtype=torch.bfloat16, device="npu")
+        codes, sf = quantize_grouped_fp8_projection_input(x)
+        codes, sf = codes.squeeze(1), sf.squeeze(1)
+
+        def project():
+            return fp8_projection(
+                codes, sf, layer.weight, cached, None, plan=method.fp8_projection_plan
+            )
+
+        project()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            result = project()
+        try:
+            for exponent in (126, 128):
+                layer.weight_scale_inv.data = torch.full_like(
+                    layer.weight_scale_inv, exponent
+                )
+                method.prepare_weight_scales(layer)
+                assert method.projection_weight_scales.data_ptr() == address
+                if release:
+                    torch.npu.synchronize()
+                    saver.pause("weights")
+                    (region,) = (
+                        block
+                        for block in saver.stats()["blocks"]
+                        if 0 <= address - int(block["ptr"], 16) < block["aligned_bytes"]
+                    )
+                    assert region["backup_valid"] and not region["physical_live"]
+                    saver.resume("weights")
+                graph.replay()
+                expected = torch.full(
+                    (3, rows), width * 2.0 ** (exponent - 127), dtype=torch.bfloat16
+                )
+                torch.testing.assert_close(result.cpu(), expected, atol=0, rtol=0)
+        finally:
+            if release:
+                saver.resume()
+
+
+@pytest.mark.skipif(not current_platform().is_ascend_950, reason="requires Ascend 950")
+@pytest.mark.parametrize("layer_id", [0, 24])
+def test_standalone_query_refreshes_scales_without_a_joint_projection(layer_id):
+    config = _config()
+    config.q_lora_rank = 128
+    with torch.device("npu"):
+        attn = DeepseekV41Attention(
+            config,
+            _mapping(0, 1, 1),
+            layer_id,
+            20,
+            v41_mxfp8_config(_quant()),
+            f"layers.{layer_id}.attn",
+            aux_stream=None,
+        )
+    # Layer 0 has no indexer. Layer 24's index projection is still unprepared.
+    main = attn.wq_b
+    method = main.quant_method
+    latent = torch.ones((3, config.q_lora_rank), dtype=torch.bfloat16, device="npu")
+    with torch.no_grad():
+        main.weight.copy_(torch.ones(main.weight.shape).to(torch.float8_e4m3fn))
+        main.weight_scale_inv.fill_(127)
+        method.prepare_weight_scales(main)
+        scales = method.projection_weight_scales
+        assert scales.stride() == (1, main.weight.shape[0])
+        attn.prepare_joint_query()
+        assert attn.joint_q_weight is None and attn.joint_q_scales is None
+        for exponent in (125, 128):
+            main.weight_scale_inv.data = torch.full_like(
+                main.weight_scale_inv, exponent
+            )
+            method.prepare_weight_scales(main)
+            assert method.projection_weight_scales.data_ptr() == scales.data_ptr()
+            projected, _ = main(latent, block_scale=None, output_dtype=None)
+            expected = torch.full_like(
+                projected, config.q_lora_rank * 2 ** (exponent - 127)
+            )
+            torch.testing.assert_close(projected.cpu(), expected.cpu(), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not current_platform().is_ascend_950, reason="requires Ascend 950")
+def test_joint_query_matches_independent_projections_after_weight_reload():
+    from tokenspeed_kernel.ops.gemm import quantize_grouped_fp8_projection_input
+
+    config = _config()
+    config.q_lora_rank = 128
+    with torch.device("npu"):
+        attn = DeepseekV41Attention(
+            config,
+            _mapping(0, 1, 1),
+            24,
+            20,
+            v41_mxfp8_config(_quant()),
+            "layers.24.attn",
+            aux_stream=None,
+        )
+    layers = (attn.wq_b, attn.indexer.wq_b)
+    gen = torch.Generator(device="cpu").manual_seed(17)
+    with torch.no_grad():
+        for layer in layers:
+            layer.weight.copy_(
+                torch.randn(layer.weight.shape, generator=gen).to(torch.float8_e4m3fn)
+            )
+            layer.weight_scale_inv.fill_(126)
+            layer.quant_method.prepare_weight_scales(layer)
+        attn.prepare_joint_query()
+        weight_ptr = attn.joint_q_weight.data_ptr()
+        scale_ptr = attn.joint_q_scales.data_ptr()
+        for exponent in (127, 125):
+            # Simulate a loader replacing canonical storage on a later update.
+            layers[0].weight_scale_inv.fill_(exponent + 1)
+            layers[1].weight_scale_inv.data = torch.full_like(
+                layers[1].weight_scale_inv, exponent
+            )
+            for layer in layers:
+                layer.quant_method.prepare_weight_scales(layer)
+            attn.prepare_joint_query()
+            assert attn.joint_q_weight.data_ptr() == weight_ptr
+            assert attn.joint_q_scales.data_ptr() == scale_ptr
+            for rows in (0, 1, 37):
+                latent = (
+                    torch.randn((rows, config.q_lora_rank), generator=gen)
+                    .bfloat16()
+                    .npu()
+                )
+                main, index = attn._project_joint_query(latent)
+                codes, scale = quantize_grouped_fp8_projection_input(
+                    latent.unsqueeze(1)
+                )
+                prequantized = attn._project_joint_query(
+                    codes.squeeze(1), scale.squeeze(1).view(torch.uint8)
+                )
+                for got, expected in zip(prequantized, (main, index), strict=True):
+                    torch.testing.assert_close(
+                        got.cpu(), expected.cpu(), rtol=0, atol=0
+                    )
+                for layer, combined in zip(layers, (main, index), strict=True):
+                    expected, _ = layer(latent, block_scale=None, output_dtype=None)
+                    torch.testing.assert_close(
+                        combined.cpu(), expected.cpu(), rtol=0, atol=0
+                    )
+
+        # A rebuilt indexer with a different method cannot reuse a captured joint GEMM.
+        layers[1].quant_method = UnquantizedLinearMethod()
+        with pytest.raises(ValueError, match="joint Q projection layout changed"):
+            attn.prepare_joint_query()
+
+
+@pytest.mark.skipif(not current_platform().is_ascend_950, reason="requires Ascend 950")
+def test_joint_compressor_matches_separate_bf16_projections():
+    config = _config()
+    config.q_lora_rank = 128
+    config.index_n_heads = 32
+    with torch.device("npu"):
+        attn = DeepseekV41Attention(
+            config,
+            _mapping(0, 1, 1),
+            2,
+            20,
+            v41_mxfp8_config(_quant()),
+            "layers.2.attn",
+            aux_stream=None,
+        )
+    gen = torch.Generator(device="cpu").manual_seed(20)
+    with torch.no_grad():
+        for layer in (attn.wq_b, attn.indexer.wq_b):
+            layer.weight_scale_inv.fill_(127)
+            layer.quant_method.prepare_weight_scales(layer)
+        attn.prepare_joint_query()
+        layers = (attn.compressor.wkv_wgate, attn.indexer.weights_proj)
+        weights = [
+            torch.randn(layer.weight.shape, generator=gen).bfloat16()
+            for layer in layers
+        ]
+        for layer, weight in zip(layers, weights, strict=True):
+            layer.weight.copy_(weight)
+        attn.prepare_joint_compressor()
+        for rows in (0, 1, 37, 512):
+            x = torch.randn((rows, config.hidden_size), generator=gen).bfloat16()
+            content_gate, index_weight = attn._project_joint_compressor(x.npu())
+            torch.testing.assert_close(
+                content_gate.cpu(),
+                x.float() @ weights[0].float().T,
+                rtol=2e-5,
+                atol=2e-5,
+            )
+            torch.testing.assert_close(
+                index_weight.cpu(),
+                (x.float() @ weights[1].float().T).bfloat16(),
+                rtol=0,
+                atol=0,
+            )
+
+
+@requires_blackwell
+@torch.inference_mode()
+def test_fused_grouped_output_projection_model_wiring(monkeypatch):
+    """Verify V4.1 attention plans, warms, and dispatches fused wo_a/wo_b."""
+    from tokenspeed_kernel.ops.gemm import (
+        GROUPED_FP8_OUTPUT_PROJECTION_MAX_TOKENS,
+        fp8_projection,
+        grouped_fp8_output_projection_eligible,
+        grouped_fp8_projection_quantize_fp8,
+    )
+    from tokenspeed_kernel.thirdparty.deepgemm import has_v41f_wv_o_proj
+
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    _require_fused_cuda()
+    if not has_v41f_wv_o_proj():
+        pytest.skip("requires deep_gemm._C.experimental.v41f_wv_o_proj")
+
+    def build_full_geometry_attention(
+        seed: int, *, prepare_fused: bool = True
+    ) -> DeepseekV41Attention:
+        torch.manual_seed(seed)
+        config = _supported_config(groups=8, q_rank=128)
+        config.o_lora_rank = 1024
+        config.hidden_size = 5120
+        with torch.device("cuda"):
+            attn = DeepseekV41Attention(
+                config,
+                _mapping(0, 1, 1),
+                1,
+                config.num_hidden_layers,
+                v41_mxfp8_config(_quant()),
+                "layers.1.attn",
+                aux_stream=None,
+            )
+        _initialize(attn)
+        _load_decode_projections(attn, seed=seed)
+        if prepare_fused:
+            attn.prepare_fused_decode()
+        return attn
+
+    # Non-bitwise numerics plans, warms, and dispatches fused wo_a/wo_b.
+    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
+    attn = build_full_geometry_attention(seed=17)
+    assert attn._fused_output_plan is not None
+
+    fused_calls = 0
+    real_fused_kernel = attn._fused_output_plan.kernel
+
+    def _counting_fused_kernel(*args, **kwargs):
+        nonlocal fused_calls
+        fused_calls += 1
+        return real_fused_kernel(*args, **kwargs)
+
+    attn._fused_output_plan = replace(
+        attn._fused_output_plan, kernel=_counting_fused_kernel
+    )
+    attn.warmup_output_projections(256)
+    assert fused_calls == 1
+
+    width = 4096
+    words = width // 128
+    # Exercise a sliced view with varied UE8M0 scales whose column stride
+    # exceeds the 4-row aligned active length so stride bugs fail parity.
+    backing_rows = 64
+    active_rows = 37
+    codes_backing = _random_codes((backing_rows, 8, width), "cuda")
+    scale_backing = (
+        torch.randint(
+            120,
+            127,
+            (8 * words * backing_rows * 4,),
+            dtype=torch.uint8,
+            device="cuda",
+        )
+        .view(torch.int32)
+        .contiguous()
+    )
+    scales_sliced = scale_backing.as_strided(
+        (active_rows, 8, words), (1, words * backing_rows, backing_rows)
+    )
+    codes_sliced = codes_backing[:active_rows]
+    assert grouped_fp8_output_projection_eligible(codes_sliced, scales_sliced)
+    actual = attn._project_fp8(
+        codes_sliced,
+        scales_sliced,
+        attn.fused_wo_a_weight,
+        attn.fused_wo_a_scales,
+        None,
+    )
+    assert fused_calls == 2
+    inter_codes, inter_scales = grouped_fp8_projection_quantize_fp8(
+        codes_sliced,
+        scales_sliced,
+        attn.fused_wo_a_weight,
+        attn.fused_wo_a_scales,
+        plan=attn._wo_a_grouped_fp8_plan,
+    )
+    expected = fp8_projection(
+        inter_codes,
+        inter_scales,
+        attn.wo_b.weight,
+        attn.wo_b_scales,
+        None,
+        plan=attn._wo_b_fp8_plan,
+    )
+    diff_norm = (actual.float() - expected.float()).norm()
+    assert diff_norm <= 0.003 * expected.float().norm() + 1e-5
+
+    # Above GROUPED_FP8_OUTPUT_PROJECTION_MAX_TOKENS, _project_fp8 falls back
+    # to the separate two-kernel path cleanly.
+    over_rows = GROUPED_FP8_OUTPUT_PROJECTION_MAX_TOKENS + 4
+    over_codes = _random_codes((over_rows, 8, width), "cuda")
+    over_storage = (
+        torch.randint(
+            120,
+            127,
+            (8 * words * over_rows * 4,),
+            dtype=torch.uint8,
+            device="cuda",
+        )
+        .view(torch.int32)
+        .contiguous()
+    )
+    over_scales = over_storage.as_strided(
+        (over_rows, 8, words), (1, words * over_rows, over_rows)
+    )
+    assert not grouped_fp8_output_projection_eligible(over_codes, over_scales)
+    over_out = attn._project_fp8(
+        over_codes,
+        over_scales,
+        attn.fused_wo_a_weight,
+        attn.fused_wo_a_scales,
+        None,
+    )
+    assert over_out.shape == (over_rows, 5120)
+    assert fused_calls == 2
+
+    # Bitwise numerics envelope must not plan the fused output projection.
+    bitwise_attn = build_full_geometry_attention(seed=19, prepare_fused=False)
+    monkeypatch.setitem(global_server_args_dict, "numerics", "rl-bitwise")
+    bitwise_attn.prepare_fused_decode()
+    assert bitwise_attn._fused_output_plan is None
+
+
+@requires_blackwell
+@torch.inference_mode()
+def test_fused_joint_q_matches_separate_and_refreshes_in_place(
+    pdl_for_fp8_gemm, monkeypatch
+):
+    """Verify fused joint Q matches separate projections across refresh."""
+    _require_fused_cuda()
+    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
+
+    attn = _index_source_attention(seed=4510, aux_stream=torch.cuda.Stream())
+    _load_decode_projections(attn, seed=4511)
+    _load_indexer_q_projection(attn, seed=4512, scale_exp=123)
+    attn.prepare_fused_decode()
+    assert attn.fused_joint_q_weight is not None
+    assert attn.fused_joint_q_scales is not None
+    assert attn.fused_q_weight.data_ptr() == attn.fused_joint_q_weight.data_ptr()
+    assert {"fused_joint_q_weight", "fused_joint_q_scales"}.isdisjoint(
+        attn.state_dict()
+    )
+
+    separate = _index_source_attention(seed=4510, aux_stream=None)
+    _load_decode_projections(separate, seed=4511)
+    _load_indexer_q_projection(separate, seed=4512, scale_exp=123)
+    with monkeypatch.context() as patched:
+        patched.setitem(global_server_args_dict, "numerics", "rl-bitwise")
+        separate.prepare_fused_decode()
+    assert separate.fused_joint_q_weight is None
+    assert separate.fused_q_weight is not None
+
+    hidden = torch.randn(2, 512, device="cuda", dtype=torch.bfloat16)
+    backend, tables = _real_backend(max_bs=2, index_topk=4)
+    _seed_ratio2_cache(backend, tables, seed=4515)
+    initial_arena = backend.cache_pool.arena.buffer.clone()
+    ref_backend, ref_tables = _real_backend(max_bs=2, index_topk=4)
+    ref_backend.cache_pool.arena.buffer.copy_(initial_arena)
+    req_indices = torch.arange(2, device="cuda", dtype=torch.int64)
+    seq_lens = torch.tensor([70, 74], device="cuda", dtype=torch.int64)
+    for b, t in ((backend, tables), (ref_backend, ref_tables)):
+        b.refresh_decode_metadata(
+            2,
+            2,
+            req_indices,
+            seq_lens,
+            forward_mode=ForwardMode.DECODE,
+            block_tables=t,
+            for_graph_replay=False,
+        )
+    positions = backend.query_metadata(ForwardMode.DECODE).positions
+    assert backend.indexer_needs_scores(2, positions, req_indices, ForwardMode.DECODE)
+    backend.begin_indexer_forward()
+    joint_out = attn(
+        positions, hidden, _ctx(backend, 2, ForwardMode.DECODE), reduce_output=True
+    )
+    backend.end_indexer_forward()
+    ref_backend.begin_indexer_forward()
+    ref_out = separate(
+        positions, hidden, _ctx(ref_backend, 2, ForwardMode.DECODE), reduce_output=True
+    )
+    ref_backend.end_indexer_forward()
+    delta = (joint_out.float() - ref_out.float()).norm(dim=-1)
+    assert torch.all(delta / ref_out.float().norm(dim=-1) < 0.055)
+
+    # Capture a CUDA graph, reload both main Q and indexer Q, and verify replay.
+    addresses = (
+        attn.fused_joint_q_weight.data_ptr(),
+        attn.fused_joint_q_scales.data_ptr(),
+        attn.fused_q_weight.data_ptr(),
+    )
+    graph_backend, graph_tables = _real_backend(max_bs=2, index_topk=4)
+    graph_backend.cache_pool.arena.buffer.copy_(initial_arena)
+    graph_backend.init_forward_metadata_capture_cuda_graph(
+        2,
+        req_indices,
+        seq_lens.to(torch.int32),
+        ForwardMode.DECODE,
+        block_tables=graph_tables,
+    )
+    graph_pos = graph_backend.query_metadata(ForwardMode.DECODE).positions
+    ctx = _ctx(graph_backend, 2, ForwardMode.DECODE)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        graph_backend.begin_indexer_forward()
+        attn(graph_pos, hidden, ctx, reduce_output=True)
+        graph_backend.end_indexer_forward()
+        graph_backend.cache_pool.arena.buffer.copy_(initial_arena)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            graph_backend.begin_indexer_forward()
+            captured = attn(graph_pos, hidden, ctx, reduce_output=True)
+            graph_backend.end_indexer_forward()
+    torch.cuda.current_stream().wait_stream(stream)
+
+    def replay_live() -> torch.Tensor:
+        """Returns replayed output after restoring cache and live metadata."""
+        graph_backend.cache_pool.arena.buffer.copy_(initial_arena)
+        graph_backend.refresh_decode_metadata(
+            2,
+            2,
+            req_indices,
+            seq_lens,
+            forward_mode=ForwardMode.DECODE,
+            block_tables=graph_tables,
+            for_graph_replay=True,
+        )
+        graph.replay()
+        return captured.clone()
+
+    before = replay_live()
+    _assert_bitwise(before, joint_out)
+
+    _load_q_projection(attn, seed=4520, scale_exponent=124)
+    _load_indexer_q_projection(attn, seed=4521, scale_exp=122)
+    attn.prepare_fused_decode()
+    assert (
+        attn.fused_joint_q_weight.data_ptr(),
+        attn.fused_joint_q_scales.data_ptr(),
+        attn.fused_q_weight.data_ptr(),
+    ) == addresses
+
+    fresh = _index_source_attention(seed=4510, aux_stream=None)
+    _load_decode_projections(fresh, seed=4511)
+    _load_q_projection(fresh, seed=4520, scale_exponent=124)
+    _load_indexer_q_projection(fresh, seed=4521, scale_exp=122)
+    fresh.prepare_fused_decode()
+    _assert_bitwise(attn.fused_joint_q_weight, fresh.fused_joint_q_weight)
+    _assert_bitwise(attn.fused_joint_q_scales, fresh.fused_joint_q_scales)
+
+    after = replay_live()
+    eager_backend, eager_tables = _real_backend(max_bs=2, index_topk=4)
+    eager_backend.cache_pool.arena.buffer.copy_(initial_arena)
+    eager_backend.refresh_decode_metadata(
+        2,
+        2,
+        req_indices,
+        seq_lens,
+        forward_mode=ForwardMode.DECODE,
+        block_tables=eager_tables,
+        for_graph_replay=False,
+    )
+    eager_backend.begin_indexer_forward()
+    eager_out = fresh(
+        eager_backend.query_metadata(ForwardMode.DECODE).positions,
+        hidden,
+        _ctx(eager_backend, 2, ForwardMode.DECODE),
+        reduce_output=True,
+    )
+    eager_backend.end_indexer_forward()
+    _assert_bitwise(after, eager_out)
+    assert not torch.allclose(before, after, rtol=0.01, atol=0.002)
+    graph.reset()
+
+
+@requires_blackwell
+@torch.inference_mode()
+def test_joint_compressor_matches_separate_and_respects_bitwise(monkeypatch):
+    """Verify Blackwell joint compressor matches separate projections."""
+    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
+    bitwise_attn = _index_source_attention(seed=4600)
+    with monkeypatch.context() as patched:
+        patched.setitem(global_server_args_dict, "numerics", "rl-bitwise")
+        bitwise_attn.prepare_joint_compressor()
+    assert bitwise_attn.joint_compressor_weight is None
+
+    attn = _index_source_attention(seed=4600)
+    wkv_before = attn.compressor.wkv_wgate.weight.clone()
+    wp_before = attn.indexer.weights_proj.weight.clone()
+    attn.prepare_joint_compressor()
+    assert attn.joint_compressor_weight is not None
+    assert "joint_compressor_weight" not in attn.state_dict()
+    assert (
+        attn.compressor.wkv_wgate.weight.data_ptr()
+        == attn.joint_compressor_weight.data_ptr()
+    )
+    assert (
+        attn.indexer.weights_proj.weight.data_ptr()
+        == attn.joint_compressor_weight[wkv_before.shape[0] :].data_ptr()
+    )
+
+    hidden = torch.randn(17, 512, device="cuda", dtype=torch.bfloat16)
+    got_comp, got_weights = attn._project_joint_compressor(hidden)
+    want_comp = dsv4_linear_fp32(hidden, wkv_before, override=None, solution=None)
+    want_weights = F.linear(hidden, wp_before)
+    torch.testing.assert_close(got_comp, want_comp, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(got_weights, want_weights, atol=2e-2, rtol=2e-2)
+
+    # Refreshing after replacing parameters preserves the joint address.
+    joint_ptr = attn.joint_compressor_weight.data_ptr()
+    new_wkv = torch.randn_like(wkv_before) * 0.05
+    new_wp = torch.randn_like(wp_before) * 0.05
+    attn.compressor.wkv_wgate.weight.data = new_wkv
+    attn.indexer.weights_proj.weight.data = new_wp
+    attn.prepare_joint_compressor()
+    assert attn.joint_compressor_weight.data_ptr() == joint_ptr
+    got_comp2, got_weights2 = attn._project_joint_compressor(hidden)
+    torch.testing.assert_close(
+        got_comp2,
+        dsv4_linear_fp32(hidden, new_wkv, override=None, solution=None),
+        atol=1e-2,
+        rtol=1e-2,
+    )
+    torch.testing.assert_close(
+        got_weights2, F.linear(hidden, new_wp), atol=2e-2, rtol=2e-2
+    )
+
+
+@requires_blackwell
+@torch.inference_mode()
+def test_query_warmup_bounds_fused_joint_q_to_decode_rows(
+    pdl_for_fp8_gemm, monkeypatch
+):
+    """Verify startup warmup caps fused_joint_q at decode rows, not prefill."""
+    _require_fused_cuda()
+    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
+    monkeypatch.setitem(global_server_args_dict, "chunked_prefill_size", 256)
+    monkeypatch.setitem(global_server_args_dict, "max_num_seqs", 16)
+    monkeypatch.setitem(global_server_args_dict, "max_cudagraph_capture_size", 16)
+    monkeypatch.setitem(global_server_args_dict, "speculative_algorithm", "MTP")
+    monkeypatch.setitem(global_server_args_dict, "speculative_num_draft_tokens", 3)
+
+    attn = _index_source_attention(seed=4530, aux_stream=None)
+    _load_decode_projections(attn, seed=4531)
+    _load_indexer_q_projection(attn, seed=4532, scale_exp=123)
+
+    class _AttentionWarmupModel(BaseCausalLM):
+        """Real V4.1 attention layer behind V4.1 post_quant_warmup."""
+
+        def __init__(self, layer: DeepseekV41Attention):
+            super().__init__(
+                config=_supported_config(q_rank=1280),
+                mapping=layer.mapping,
+                encoder_only=True,
+            )
+            self.attn = layer
+
+        def post_load_weights(self) -> None:
+            v41.DeepseekV41ForCausalLM.post_load_weights(self)
+
+        def post_quant_warmup(self) -> None:
+            v41.DeepseekV41ForCausalLM.post_quant_warmup(self)
+
+    recorded: list[tuple[tuple[int, ...], int]] = []
+    real_warmup = v41.warmup_fp8_projection
+
+    def observe_warmup(weight, weight_scales, max_tokens):
+        recorded.append((tuple(weight.shape), max_tokens))
+        return real_warmup(weight, weight_scales, max_tokens)
+
+    monkeypatch.setattr(v41, "warmup_fp8_projection", observe_warmup)
+    _AttentionWarmupModel(attn).post_quant_warmup()
+
+    assert attn.fused_joint_q_weight is not None
+    by_shape = dict(recorded)
+    assert by_shape[tuple(attn.fused_q_weight.shape)] == 256
+    assert by_shape[tuple(attn.wq_b.weight.shape)] == 256
+    assert by_shape[tuple(attn.indexer.wq_b.weight.shape)] == 256
+    assert by_shape[tuple(attn.fused_joint_q_weight.shape)] == 48
+    assert (
+        sum(shape == tuple(attn.fused_joint_q_weight.shape) for shape, _ in recorded)
+        == 1
+    )
+
+    recorded.clear()
+    v41._warmup_query_projections([attn, attn], 128, 32)
+    assert dict(recorded)[tuple(attn.fused_joint_q_weight.shape)] == 32
+    assert (
+        sum(shape == tuple(attn.fused_joint_q_weight.shape) for shape, _ in recorded)
+        == 1
+    )
+
+    recorded.clear()
+    v41._warmup_query_projections([attn], 128, 0)
+    assert tuple(attn.fused_joint_q_weight.shape) not in dict(recorded)
+    assert dict(recorded)[tuple(attn.fused_q_weight.shape)] == 128
+
+
+@requires_blackwell
+@pytest.mark.usefixtures("pdl_for_fp8_gemm")
+@torch.inference_mode()
+def test_prefill_stage_uses_joint_compressor_for_ratio2_source(monkeypatch):
+    """Verify staged prefill fuses ratio-2 compressor and index weight GEMM.
+
+    Compares _forward_with_prefill_stage output and dequantized global/index
+    KV with joint_compressor_weight prepared against the unfused baseline, on
+    both a scored full-capacity batch and a short prefill that skips indexing.
+    """
+    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
+    attn, hidden_size = _staged_kv_owner(2, aux_stream=torch.cuda.Stream())
+    ref_backend, tables = _real_backend()
+    joint_backend, _ = _real_backend()
+    capacity = 128
+    hidden = torch.randn(capacity, hidden_size, dtype=torch.bfloat16, device="cuda")
+
+    def run_staged(backend, rows):
+        meta = _extend(backend, tables, [rows], [0], [0], [rows])
+        ctx = _ctx(backend, rows, ForwardMode.EXTEND)
+        ctx.is_prefill_graph_dummy = rows == capacity
+        backend.prepare_prefill_stage(ctx, rows, decoder=False)
+        with active_forward(ctx), backend.prefill_graph_scope():
+            return attn(meta.positions, hidden[:rows], ctx, reduce_output=True)
+
+    # Baseline without joint_compressor_weight.
+    assert attn.joint_compressor_weight is None
+    expected_out = run_staged(ref_backend, capacity)
+    expected_short = run_staged(ref_backend, 3)
+
+    # Prepare joint_compressor_weight and rerun staged prefill.
+    attn.prepare_joint_compressor()
+    assert attn.joint_compressor_weight is not None
+    actual_out = run_staged(joint_backend, capacity)
+    torch.testing.assert_close(actual_out, expected_out, rtol=0.02, atol=0.002)
+    # Dequantized global KV and index K written from the joint projection match.
+    page = int(tables[R2][0, 0].item())
+    slots = torch.arange(page * 64, (page + 1) * 64, device="cuda", dtype=torch.int64)
+    got_global = dsv41.cache_gather(
+        joint_backend.cache_pool.global_kv(2), slots, joint_backend.global_format, None
+    )
+    want_global = dsv41.cache_gather(
+        ref_backend.cache_pool.global_kv(2), slots, ref_backend.global_format, None
+    )
+    torch.testing.assert_close(got_global, want_global, rtol=0.05, atol=0.05)
+    got_index = dsv41.cache_gather(
+        joint_backend.cache_pool.index_k(2), slots, joint_backend.index_format, None
+    )
+    want_index = dsv41.cache_gather(
+        ref_backend.cache_pool.index_k(2), slots, ref_backend.index_format, None
+    )
+    torch.testing.assert_close(got_index, want_index, rtol=0.05, atol=0.05)
+
+    # Short prefill that skips index scoring still matches the unfused baseline.
+    actual_short = run_staged(joint_backend, 3)
+    torch.testing.assert_close(actual_short, expected_short, rtol=0.02, atol=0.002)

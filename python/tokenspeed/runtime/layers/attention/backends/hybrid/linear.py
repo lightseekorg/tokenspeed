@@ -38,7 +38,10 @@ from tokenspeed.runtime.execution.breakable_cuda_graph import (
     current_forward_ctx,
 )
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
-from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
+from tokenspeed.runtime.layers.attention.backends.base import (
+    AttentionBackend,
+    GraphStateCommit,
+)
 from tokenspeed.runtime.layers.attention.backends.state.mamba import MambaAttnBackend
 from tokenspeed.runtime.layers.attention.backends.support import TreeSupport
 
@@ -300,6 +303,13 @@ class HybridLinearAttnBackend(AttentionBackend):
         # records readiness. Children do not record a second step here.
         self.linear_attn_backend.register_step_counter(step_counter)
 
+    @property
+    def supports_packed_verify(self):
+        return (
+            self.full_attn_backend.supports_packed_verify
+            and self.linear_attn_backend.supports_packed_verify
+        )
+
     def init_forward_metadata_capture_cuda_graph(self, *args, **kwargs):
         self.full_attn_backend.init_forward_metadata_capture_cuda_graph(*args, **kwargs)
         self.linear_attn_backend.init_forward_metadata_capture_cuda_graph(
@@ -450,6 +460,9 @@ class HybridLinearAttnBackend(AttentionBackend):
 
     def tree_support(self) -> TreeSupport:
         return TreeSupport(verify_blocker=None, draft_blocker=None)
+
+    def prepare_graph_state_commit(self, bs: int) -> GraphStateCommit | None:
+        return self.linear_attn_backend.prepare_graph_state_commit(bs)
 
     def commit_state_after_acceptance(
         self,

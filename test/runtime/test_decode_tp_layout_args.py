@@ -152,7 +152,7 @@ class TestServerArgs:
                 tp_batch_invariant="dense",
             )
 
-    def test_lm_head_tp_excludes_dp_sampling(self):
+    def test_cross_dp_lm_head_excludes_dp_sampling(self):
         with pytest.raises(ValueError, match="dp-sampling"):
             ServerArgs(**DP8, lm_head_tp_size=8, dp_sampling=True)
         args = ServerArgs(**DP8, lm_head_tp_size=8)
@@ -189,6 +189,22 @@ def _causal_lm(mapping: Mapping) -> _StubModel:
 
 
 class TestLmHeadResolution:
+    def test_dp_sampling_with_aligned_lm_head_and_attention_tp(self):
+        args = ServerArgs(
+            model="x",
+            world_size=8,
+            attn_tp_size=4,
+            data_parallel_size=2,
+            lm_head_tp_size=4,
+            dp_sampling=True,
+        )
+        args.mapping.rank = 5
+        model = _causal_lm(args.mapping)
+        assert model.lm_head.tp_group == args.mapping.attn.tp_group == (4, 5, 6, 7)
+        processor = model.logits_processor
+        assert processor.tp_group == model.lm_head.tp_group
+        assert not processor.dp_sampling_replicated_head
+
     def test_dp_default_is_replicated(self):
         model = _causal_lm(
             Mapping(rank=1, world_size=4, attn_tp_size=1, attn_dp_size=4)

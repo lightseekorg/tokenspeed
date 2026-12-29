@@ -44,7 +44,7 @@ from tokenspeed_kernel.ops.sampling.triton.vocab_logprobs import (
     _vocab_shard_logprob_blocks_kernel,
     _vocab_shard_logprobs_kernel,
 )
-from utils import assert_no_triton_compile
+from utils import assert_warmup_covers
 
 K = 128
 CAP = 30.0
@@ -158,13 +158,45 @@ def _case(rows, ranks, columns, vocab, dtype, softcap, masked, seed, device):
     return whole, shards, tokens.to(device, torch.int32)
 
 
-@pytest.mark.parametrize("ranks,columns,vocab", GEOMETRIES)
-@pytest.mark.parametrize("rows", [8, 64])
+_DTYPE_SOFTCAP = [(torch.float32, CAP), (torch.float32, None), (torch.bfloat16, None)]
+
+
+def _logprob_case(geometry: int, rows: int, form: int, masked: bool):
+    ranks, columns, vocab = GEOMETRIES[geometry]
+    dtype, softcap = _DTYPE_SOFTCAP[form]
+    return pytest.param(
+        ranks,
+        columns,
+        vocab,
+        rows,
+        dtype,
+        softcap,
+        masked,
+        id=f"{masked}-dtype{form}-{softcap}-{rows}-{ranks}-{columns}-{vocab}",
+    )
+
+
+# The padded TP4 geometry takes every dtype/softcap form with and without a
+# vocabulary mask; the other two take every form and both mask settings
+# between them. Row counts are runtime arguments (see
+# test_row_counts_and_tokens_never_recompile), so they alternate.
 @pytest.mark.parametrize(
-    "dtype,softcap",
-    [(torch.float32, CAP), (torch.float32, None), (torch.bfloat16, None)],
+    "ranks,columns,vocab,rows,dtype,softcap,masked",
+    [
+        _logprob_case(0, 8, 0, False),
+        _logprob_case(0, 64, 0, True),
+        _logprob_case(0, 64, 1, False),
+        _logprob_case(0, 8, 1, True),
+        _logprob_case(0, 8, 2, False),
+        _logprob_case(0, 64, 2, True),
+        _logprob_case(1, 8, 0, False),
+        _logprob_case(1, 64, 1, True),
+        _logprob_case(1, 64, 2, False),
+        _logprob_case(2, 8, 0, True),
+        _logprob_case(2, 64, 1, False),
+        _logprob_case(2, 64, 2, True),
+    ],
 )
-@pytest.mark.parametrize("masked", [False, True])
 def test_shard_logprobs_equal_whole_row_logprobs(
     ranks, columns, vocab, rows, dtype, softcap, masked, device: str
 ) -> None:
@@ -203,16 +235,17 @@ def test_row_counts_and_tokens_never_recompile(device: str) -> None:
     whole, shards, tokens = _case(
         64, ranks, columns, vocab, torch.float32, CAP, False, 9, device
     )
-    for rows in (16, 7):
-        shards.logprobs(torch.arange(rows, device=device), tokens[:rows])
-    with assert_no_triton_compile(
-        _vocab_shard_logprob_blocks_kernel, _vocab_shard_logprobs_kernel
-    ):
-        for rows in (1, 8, 33, 64):
-            out = shards.logprobs(torch.arange(rows, device=device), tokens[:rows])
-            assert torch.equal(
-                out, selected_token_logprobs(whole[:rows], tokens[:rows])
-            )
+
+    def run(rows: int) -> None:
+        out = shards.logprobs(torch.arange(rows, device=device), tokens[:rows])
+        assert torch.equal(out, selected_token_logprobs(whole[:rows], tokens[:rows]))
+
+    assert_warmup_covers(
+        (_vocab_shard_logprob_blocks_kernel, _vocab_shard_logprobs_kernel),
+        lambda: run(7),
+        run,
+        (1, 8, 16, 33, 64),
+    )
 
 
 def test_far_rows_index_past_int32(device: str) -> None:

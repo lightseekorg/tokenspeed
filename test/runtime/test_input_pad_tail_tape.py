@@ -134,3 +134,20 @@ def test_a_cpu_input_buffer_keeps_the_torch_path():
     GPU there."""
     ib = _make(device="cpu")
     assert ib._pad_tape is None
+
+
+def test_warmup_kernels_scrubs_buffers_and_preserves_cache_lengths():
+    """Warmup resets dirty buffers and preserves valid cache lengths."""
+    ib = _make()
+    expected = _make()
+    _dirty(ib)
+    _torch_scrub(expected, total_tokens=0, batch_size=0)
+    valid_cache_lengths = torch.tensor([0, 7, 13], dtype=torch.int32, device="cuda")
+    before = valid_cache_lengths.clone()
+
+    ib.warmup_kernels(valid_cache_lengths)
+    torch.cuda.synchronize()
+
+    assert torch.equal(valid_cache_lengths, before)
+    for name in BUFS:
+        assert torch.equal(getattr(ib, name), getattr(expected, name)), name

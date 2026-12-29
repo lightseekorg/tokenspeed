@@ -36,7 +36,7 @@ exec python3 -m smg launch --pd-disaggregation --backend tokenspeed \
     --host 0.0.0.0 --port 8002 --prometheus-port 29002 \
     --model-path "$MODEL_PATH" --tokenizer-path "$TOKENIZER_PATH" \
     --model-alias "kimi-k3-agentx-pd=$MODEL_PATH" \
-    --reasoning-parser passthrough --tool-call-parser passthrough \
+    --reasoning-parser plain --tool-call-parser plain \
     --prefill-policy least_load --decode-policy power_of_two --power-of-two-load-metric resident_tokens:62500 \
     --least-load-kv-pressure-weight 0.15 --least-load-default-throughput 2000 \
     --load-monitor-interval 1 --assignment-mode min_load --dp-aware --zmq-engine-count 16 \

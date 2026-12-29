@@ -14,8 +14,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, const_expr
 from quack.cute_dsl_utils import ParamsBase
-
-from .fmha_bias_helper import (
+from tokenspeed_kernel.ops.attention.rmha._cute_dsl.fmha_bias_helper import (
     BlockInfo,
     SeqlenInfoQK,
     SingleTileScheduler,

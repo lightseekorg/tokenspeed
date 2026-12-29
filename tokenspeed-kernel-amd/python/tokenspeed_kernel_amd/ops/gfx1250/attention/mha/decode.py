@@ -1151,7 +1151,9 @@ def get_config(
         gqa_block_h=gqa_block_h,
         num_warps=8,
         cache_modifier=".cs",
-        hot_wait_count=5 if use_direct else 4,
+        # A hot read needs its own tile's load done: only the two loads
+        # issued after it may still be in flight.
+        hot_wait_count=2,
         skip_final_wait=use_direct,
     )
 

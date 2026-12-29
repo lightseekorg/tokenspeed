@@ -199,6 +199,8 @@ class WireEngineCoreReadyResponse(msgspec.Struct):
     video_token_id: int | None = None
     # Effective target output vocabulary, after revision/config overrides.
     output_vocab_size: int | None = None
+    # The native host advertises support for producer-owned image segments.
+    image_shm_claim: bool = False
 
 
 _ENC = msgspec.msgpack.Encoder()

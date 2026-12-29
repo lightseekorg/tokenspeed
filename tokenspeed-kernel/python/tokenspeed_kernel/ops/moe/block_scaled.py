@@ -293,6 +293,20 @@ class _BlockScaledRoutesPlan:
     kernel: Callable
     weight_preprocessor: Callable | None
     formats: tuple[str, str]
+    # The caller stored w13 and its scales as 64-row tiles of 256-column
+    # blocks (ops.moe.gluon.tile_w13), which its kernel must accept.
+    w13_tiled: bool
+
+
+def _validate_mxfp8_widths(
+    formats: tuple[str, str], hidden: int | None, intermediate: int | None
+) -> None:
+    if formats[0] == "mxfp8" and hidden is not None and hidden % 32:
+        raise ValueError(f"MXFP8 hidden width must be a multiple of 32. Got {hidden}.")
+    if formats[1] == "mxfp8" and intermediate is not None and intermediate % 32:
+        raise ValueError(
+            f"MXFP8 intermediate width must be a multiple of 32. Got {intermediate}."
+        )
 
 
 def block_scaled_moe_routes_plan(
@@ -319,6 +333,7 @@ def block_scaled_moe_routes_plan(
     """
     if len(formats) != 2 or hidden <= 0 or intermediate <= 0:
         raise ValueError("Invalid block-scaled expert contract")
+    _validate_mxfp8_widths(formats, hidden, intermediate)
     if device.type == "npu":
         raise NotImplementedError("Block-scaled MoE routes are not supported on NPU")
     kernel = select_kernel(
@@ -334,7 +349,9 @@ def block_scaled_moe_routes_plan(
         solution="torch" if solution is None and device.type != "cuda" else solution,
     )
     spec = KernelRegistry.get().get_by_name(kernel.name)
-    return _BlockScaledRoutesPlan(kernel, spec.weight_preprocessor, tuple(formats))
+    return _BlockScaledRoutesPlan(
+        kernel, spec.weight_preprocessor, tuple(formats), w13_tiled=False
+    )
 
 
 def _require_routes_plan(plan: object) -> _BlockScaledRoutesPlan:
@@ -459,6 +476,7 @@ def block_scaled_moe_routes(
         zero_remote_routes=zero_remote_routes,
         fold_slots=fold_slots,
         fold_into=fold_into,
+        **({"w13_tiled": True} if typed_plan.w13_tiled else {}),
     )
 
 

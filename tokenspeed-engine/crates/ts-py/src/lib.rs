@@ -38,6 +38,7 @@
 //! same way.
 
 mod bootstrap;
+mod encode;
 mod l3;
 mod transfer_engine;
 
@@ -75,6 +76,32 @@ create_exception!(
     "The client cancelled this stream; engine resource retirement may still be in progress."
 );
 
+create_exception!(
+    tokenspeed_engine._native,
+    ControlQueueTimeout,
+    EngineError,
+    "The control operation expired before dispatch; the client remains usable."
+);
+
+create_exception!(
+    tokenspeed_engine._native,
+    ControlTimeout,
+    EngineError,
+    "A dispatched control operation expired; the client is closed and requires recovery."
+);
+
+fn control_error(error: ts_client::Error) -> PyErr {
+    match error {
+        ts_client::Error::ControlQueueTimeout { .. } => {
+            ControlQueueTimeout::new_err(error.to_string())
+        }
+        ts_client::Error::Unavailable(StreamError::ControlTimeout { .. }) => {
+            ControlTimeout::new_err(error.to_string())
+        }
+        _ => engine_error(error),
+    }
+}
+
 fn engine_error(error: impl std::fmt::Display) -> PyErr {
     EngineError::new_err(error.to_string())
 }
@@ -88,6 +115,16 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 struct FrontendListener {
     listener: Mutex<Option<ClientListener>>,
     handshake_address: String,
+}
+
+impl FrontendListener {
+    fn take(&self) -> PyResult<ClientListener> {
+        self.listener
+            .lock()
+            .expect("listener lock")
+            .take()
+            .ok_or_else(|| engine_error("the listener was already accepted"))
+    }
 }
 
 #[pymethods]
@@ -141,7 +178,7 @@ impl FrontendListener {
             other => {
                 return Err(pyo3::exceptions::PyValueError::new_err(format!(
                     "unknown routing {other:?}"
-                )))
+                )));
             }
         };
         let config = ClientConfig {
@@ -173,15 +210,17 @@ impl FrontendListener {
     /// returns the connected frontend. The wait runs in the background, so
     /// a launcher can start the engines and watch them meanwhile.
     fn accept(&self) -> PyResult<PendingFrontend> {
-        let listener = self
-            .listener
-            .lock()
-            .expect("listener lock")
-            .take()
-            .ok_or_else(|| engine_error("the listener was already accepted"))?;
-        Ok(PendingFrontend {
-            accept: Mutex::new(Some(runtime().spawn(listener.accept()))),
-        })
+        let listener = self.take()?;
+        Ok(PendingFrontend::new(runtime().spawn(listener.accept())))
+    }
+
+    /// Require one encoder with input admission and release receipts.
+    fn accept_encoder(&self, release_timeout_s: f64) -> PyResult<PendingFrontend> {
+        let timeout = Duration::try_from_secs_f64(release_timeout_s).map_err(engine_error)?;
+        let listener = self.take()?;
+        Ok(PendingFrontend::new(
+            runtime().spawn(listener.accept_encoder(timeout)),
+        ))
     }
 }
 
@@ -191,10 +230,33 @@ type Accept = tokio::task::JoinHandle<ts_client::Result<EngineClient>>;
 #[pyclass(frozen, module = "tokenspeed_engine._native")]
 struct PendingFrontend {
     accept: Mutex<Option<Accept>>,
+    abort: tokio::task::AbortHandle,
+}
+
+impl PendingFrontend {
+    fn new(accept: Accept) -> Self {
+        Self {
+            abort: accept.abort_handle(),
+            accept: Mutex::new(Some(accept)),
+        }
+    }
+}
+
+impl Drop for PendingFrontend {
+    fn drop(&mut self) {
+        // Dropping a JoinHandle alone detaches the task and its bound sockets.
+        self.abort.abort();
+    }
 }
 
 #[pymethods]
 impl PendingFrontend {
+    /// Stop a pending handshake, even while another thread is in wait().
+    /// A connection already established is unaffected.
+    fn cancel(&self) {
+        self.abort.abort();
+    }
+
     /// Block until every engine registered, without holding the GIL; raise
     /// `EngineError` if the handshake failed or timed out.
     fn wait(&self, py: Python<'_>) -> PyResult<Frontend> {
@@ -316,6 +378,25 @@ impl Frontend {
         self.client.in_flight()
     }
 
+    /// Reserve a prompt before taking an owned copy of its tensors.
+    fn try_reserve_inputs(&self, sizes: Vec<u64>) -> PyResult<encode::InputReservation> {
+        self.client
+            .try_reserve_inputs(&sizes)
+            .map(encode::InputReservation::new)
+            .map_err(encode::input_error)
+    }
+
+    /// Outstanding items and bytes on an encoder connection.
+    fn pending_inputs(&self) -> Option<(usize, u64)> {
+        self.client.pending_inputs()
+    }
+
+    /// Observe release timeouts even when no further request is submitted.
+    fn wait_closed<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let closed = self.client.wait_closed();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move { Ok(closed.await.to_string()) })
+    }
+
     /// Submit a generate request, given as its wire frames (the payload
     /// `zmq_wire` encodes, without the type frame). Its outputs arrive
     /// through `next_outputs`; awaiting this returns once the engine has
@@ -396,7 +477,25 @@ impl Frontend {
     /// Run a control operation, given as its wire frames (`zmq_wire`'s
     /// control encoding, without the type frame), on every engine; resolves
     /// to each engine's reply frames, in arrival order.
-    fn control<'py>(&self, py: Python<'py>, frames: Vec<Vec<u8>>) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (frames, *, timeout_s=None))]
+    fn control<'py>(
+        &self,
+        py: Python<'py>,
+        frames: Vec<Vec<u8>>,
+        timeout_s: Option<f64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let timeout = timeout_s
+            .map(|seconds| {
+                Duration::try_from_secs_f64(seconds)
+                    .ok()
+                    .filter(|value| !value.is_zero())
+                    .ok_or_else(|| {
+                        pyo3::exceptions::PyValueError::new_err(
+                            "control timeout must be finite and positive",
+                        )
+                    })
+            })
+            .transpose()?;
         let request = match EngineRequest::from_frames(&request_frames(
             ts_wire::frames::REQ_TYPE_CONTROL,
             frames,
@@ -408,7 +507,11 @@ impl Frontend {
         };
         let client = self.client.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let replies = client.control(request).await.map_err(engine_error)?;
+            let replies = match timeout {
+                Some(timeout) => client.control_with_timeout(request, timeout).await,
+                None => client.control(request).await,
+            }
+            .map_err(control_error)?;
             Ok(replies
                 .into_iter()
                 .map(|reply| {
@@ -581,8 +684,24 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<transfer_engine::TransferEngine>()?;
     module.add_class::<FrontendListener>()?;
     module.add_class::<PendingFrontend>()?;
+    module.add_class::<encode::InputReservation>()?;
+    module.add_class::<encode::PreparedInputs>()?;
+    module.add_class::<encode::EncodeSubmission>()?;
+    module.add(
+        "EncoderOverloaded",
+        module.py().get_type::<encode::EncoderOverloaded>(),
+    )?;
+    module.add(
+        "EncoderInputTooLarge",
+        module.py().get_type::<encode::EncoderInputTooLarge>(),
+    )?;
     module.add_class::<Frontend>()?;
     module.add("EngineError", module.py().get_type::<EngineError>())?;
+    module.add(
+        "ControlQueueTimeout",
+        module.py().get_type::<ControlQueueTimeout>(),
+    )?;
+    module.add("ControlTimeout", module.py().get_type::<ControlTimeout>())?;
     module.add(
         "RequestCancelled",
         module.py().get_type::<RequestCancelled>(),

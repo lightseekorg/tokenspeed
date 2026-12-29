@@ -23,8 +23,9 @@
 The first indexer layer of a forward builds the local page table, the row
 geometry and the compact owned pages; later layers of the same forward reuse
 them through the shared decode top-k record. Drafts, other tables, other
-verify widths and other row counts rebuild. The decode top-k scores in one
-tile.
+verify widths, other row counts and other logits budgets rebuild. The decode
+top-k scores in one tile; a mixed round's decode rows tile by the extend
+top-k's logits budget.
 
 A KVP prefill does the same through the shared prefill record, at the owned width the DSA leaf plans from the
 host page table; the owned-width pages are planned once per forward only
@@ -58,6 +59,7 @@ from tokenspeed.runtime.layers.attention.dcp.placement import (  # noqa: E402
     CachePlacement,
 )
 from tokenspeed.runtime.models import glm5  # noqa: E402
+from tokenspeed.runtime.utils.env import global_server_args_dict  # noqa: E402
 
 _TOPK = 16
 _PLACEMENT = CachePlacement(128, 64, (0, 1, 2, 3), 2)
@@ -83,10 +85,7 @@ def recorded(monkeypatch):
         builds.append(metadata)
         return metadata
 
-    def select(q, weights, index_k_cache, page_table, requests, causal, **kw):
-        metadata = kw["metadata"]
-        assert requests is metadata.query_requests
-        assert causal is metadata.causal_lens
+    def select(q, weights, index_k_cache, metadata, **kw):
         selects.append((metadata, kw["max_logits_bytes"]))
         rows = q.shape[0]
         return (
@@ -100,14 +99,20 @@ def recorded(monkeypatch):
     return builds, selects
 
 
+# Decode rows every test layer reserves its top-k selections for, as startup
+# does for the scheduler's batch bound times the decode input tokens.
+_RESERVED_DECODE_ROWS = 288
+
+
 def _layer():
     layer = object.__new__(glm5.GlmDsaSparseAttentionMixin)
+    layer.index_topk = _TOPK
     layer.indexer_logits_dtype = torch.float32
     layer.attn_mqa = SimpleNamespace(layer_id=3)
     layer.indexer = SimpleNamespace(weights_softmax_scale=0.25)
     layer._decode_topk_indices_buffer = None
     layer._decode_topk_lens_buffer = None
-    layer._retired_decode_workspaces = []
+    layer.reserve_decode_topk_workspace(_RESERVED_DECODE_ROWS, torch.device("cpu"))
     return layer
 
 
@@ -130,17 +135,16 @@ def _ctx(seq_lens, q_len, *, is_draft=False, placement=_PLACEMENT):
     return SimpleNamespace(attn_backend=backend, token_to_kv_pool=pool, num_extends=0)
 
 
-def _decode_layer(layer, ctx, page_table, seq_lens, q_len):
+def _decode_layer(layer, ctx, page_table, seq_lens, q_len, *, output=None):
     """One indexer layer: compute the decode top-k and publish it, as
     ``forward_dsa_core`` does."""
     rows = seq_lens.numel() * q_len
-    query = torch.zeros(rows, 4, 128, dtype=torch.bfloat16)
-    output = SimpleNamespace(
-        query_rows=lambda start, end: query[start:end],
-        weights=torch.zeros(rows, 4),
-        quantized_query=None,
-        scaled_query=None,
-    )
+    if output is None:
+        output = glm5.GlmDsaIndexerOutput(
+            query=torch.zeros(rows, 4, 128, dtype=torch.bfloat16),
+            key=torch.empty(0),
+            weights=torch.zeros(rows, 4),
+        )
     record = layer._compute_decode_topk_indices_portable(
         indexer_output=output,
         ctx=ctx,
@@ -148,7 +152,6 @@ def _decode_layer(layer, ctx, page_table, seq_lens, q_len):
         page_table=page_table,
         q_len_per_req=q_len,
         decode_start=0,
-        num_tokens=rows,
         num_decode_tokens=rows,
         topk=_TOPK,
     )
@@ -162,6 +165,117 @@ def _batch(requests=3, q_len=8):
         requests, 20
     )
     return seq_lens, page_table, q_len
+
+
+@pytest.mark.parametrize("fmt", ["fp8_scaled", "mxfp4"])
+def test_kvp_decode_reuses_local_schedule_without_deep_gemm(fmt):
+    """Two layers share a schedule and independently score the same owned keys."""
+    from tokenspeed_kernel.ops.attention.dsa import dsa_quantize_index_query_mxfp4
+    from tokenspeed_kernel.platform import current_platform
+    from tokenspeed_kernel.registry import KernelRegistry
+
+    if (
+        not torch.cuda.is_available()
+        or not current_platform().is_blackwell
+        or current_platform().arch_version.minor not in (0, 3, 7)
+    ):
+        pytest.skip("requires the TRT-LLM paged scorer")
+    # Rank zero owns alternating logical pages. Every local key is all ones.
+    page_size, topk, width = 64, 512, 6
+    placement = CachePlacement(page_size, 33, (0, 1), 0)
+    table = torch.arange(1, 33, dtype=torch.int32, device="cuda")[None, :]
+    requests = torch.zeros(width, dtype=torch.int32, device="cuda")
+    lengths = torch.arange(1295, 1301, dtype=torch.int32, device="cuda")
+    q = torch.ones((width, 32, 128), dtype=torch.bfloat16, device="cuda")
+    weights = torch.ones(q.shape[:2], dtype=torch.bfloat16, device="cuda")
+    scales = None
+    if fmt == "mxfp4":
+        q, scales = dsa_quantize_index_query_mxfp4(q)
+    key_bytes, code = (64, 0x22) if fmt == "mxfp4" else (128, 0x38)
+    cache = torch.full(
+        (17 * page_size, key_bytes + 4), code, dtype=torch.uint8, device="cuda"
+    )
+    cache.view(17, -1)[:, page_size * key_bytes :] = 127
+
+    def score(meta, w):
+        parts = [
+            indexer._score_rows(
+                q,
+                w,
+                cache,
+                meta,
+                start,
+                min(start + meta.tile_rows, width),
+                page_size=page_size,
+                topk=topk,
+                softmax_scale=1.0,
+                initial_tokens=0,
+                local_tokens=0,
+                q_scales=scales,
+            )
+            for start in range(0, width, meta.tile_rows)
+        ]
+        return tuple(torch.cat(rows) for rows in zip(*parts, strict=True))
+
+    def prepare(tile_rows):
+        return indexer.build_dcp_index_metadata(
+            q,
+            weights,
+            cache,
+            table,
+            requests,
+            lengths,
+            placement=placement,
+            page_size=page_size,
+            topk=topk,
+            query_group_size=width,
+            index_k_format=fmt,
+            logits_dtype=torch.bfloat16,
+            max_logits_bytes=tile_rows
+            * table.shape[1]
+            * page_size
+            * torch.bfloat16.itemsize,
+        )
+
+    registry = KernelRegistry.get()
+    saved = registry.snapshot()
+    try:
+        for name in (
+            "deep_gemm_dsa_index_candidates",
+            "deep_gemm_dsa_index_candidates_mxfp4",
+        ):
+            if registry.get_by_name(name) is not None:
+                registry._unregister(name)
+        # The last two layouts split the verify group, including a 4+2 tail.
+        batches = [prepare(n) for n in (6, 3, 4)]
+        # Execution must rely on the prepared plans even after the scorer is gone.
+        suffix = "mxfp4" if fmt == "mxfp4" else "fp8"
+        registry._unregister(f"trtllm_cutedsl_dsa_decode_index_candidates_{suffix}")
+        reference = None
+        for meta, sizes in zip(batches, ((6,), (3, 3), (4, 2)), strict=True):
+            assert meta.tile_rows == sizes[0]
+            assert len(meta.candidate_plans) == len(sizes)
+            ids, scores = score(meta, weights)
+            ids2, scores2 = score(meta, -weights)
+            if reference is None:
+                reference = scores
+            torch.testing.assert_close(scores, reference, rtol=0, atol=0)
+            assert (scores > 0).all()
+            torch.testing.assert_close(scores2, -scores, rtol=0, atol=0)
+            for positions in (ids, ids2):
+                assert ((positions >= 0) & (positions < lengths[:, None])).all()
+                assert (positions // page_size % 2 == 0).all()
+                assert (positions.sort(dim=1).values.diff(dim=1) > 0).all()
+        # The owned top-k scores every prepared tile, so tiling does not decide it.
+        fits = [
+            indexer.owned_dsa_topk_fits(
+                width, meta, page_size=page_size, topk=topk, rider_bytes=0
+            )
+            for meta in batches
+        ]
+        assert fits == [fits[0]] * len(batches)
+    finally:
+        registry.restore(saved)
 
 
 def test_consecutive_indexer_layers_build_once(recorded):
@@ -197,6 +311,7 @@ def test_consecutive_indexer_layers_build_once(recorded):
         "decode_metadata",
         "q_len",
         "rows",
+        "logits_budget",
         "placement",
         "no_placement_record",
         "capture_state",
@@ -231,6 +346,11 @@ def test_other_forward_inputs_rebuild(recorded, change):
                 causal_lens=index.causal_lens[:-1],
             ),
         )
+    elif change == "logits_budget":
+        # A mixed round's decode tiles take a logits budget; a decode round's do not.
+        share.decode = replace(
+            record, dcp_index=replace(record.dcp_index, max_logits_bytes=1 << 20)
+        )
     elif change == "placement":
         ctx.attn_backend.cache_placement = lambda layer: replace(_PLACEMENT, rank=1)
     elif change == "no_placement_record":
@@ -253,27 +373,265 @@ def test_decode_scores_every_row_in_one_tile(recorded):
     assert max_logits_bytes is None
 
 
-def test_unsharded_decode_keeps_no_dcp_record(monkeypatch):
-    seq_lens, page_table, q_len = _batch(requests=1, q_len=1)
-    ctx = _ctx(seq_lens, q_len, placement=None)
-    calls = []
+# Kimi K3.1's c48 point: 48 requests verifying 6 rows each over a page table
+# as wide as a 1048560-token context plus the speculative pad, 64-token pages.
+_C48_REQUESTS, _C48_Q_LEN, _C48_TABLE_PAGES = 48, 6, 16385
+_LOGITS_BUDGET_MB = 512
 
-    def decode_topk(q, weights, seq_lens, page_table, **kw):
-        calls.append(kw["q_len_per_req"])
-        return kw["out"], kw["lens_out"]
 
-    monkeypatch.setattr(glm5, "dsa_decode_topk", decode_topk)
+@pytest.fixture
+def host_decode_planning(monkeypatch):
+    """The real KVP decode planning on the host. Page compaction and the
+    scorer's plan are GPU kernels, so they return zero pages; the candidate
+    selection needs the KVP group, so it returns empty rows."""
+
+    def for_decode(cls, local_page_table, requests, causal_lens, **kw):
+        pages = torch.zeros(
+            (requests.numel(), local_page_table.shape[1]), dtype=torch.int32
+        )
+        return cls(
+            None, pages, pages.clone(), causal_lens.view(-1, 1), kw["query_group_size"]
+        )
+
+    def select(q, weights, index_k_cache, metadata, **kw):
+        rows = q.shape[0]
+        return (
+            torch.zeros((rows, _TOPK), dtype=torch.int32),
+            torch.zeros(rows, dtype=torch.int32),
+        )
+
+    monkeypatch.setattr(DSAIndexCandidatePages, "for_decode", classmethod(for_decode))
     monkeypatch.setattr(
-        glm5, "build_dcp_index_metadata", lambda *a, **kw: pytest.fail("built")
+        indexer, "plan_dsa_decode_index_candidates", lambda *a, **kw: a[3]
+    )
+    monkeypatch.setattr(glm5, "select_dsa_topk", select)
+    monkeypatch.setattr(glm5, "local_topk_to_global_slots", lambda **kw: None)
+    monkeypatch.setitem(
+        global_server_args_dict,
+        "deepseek_v4_indexer_prefill_max_logits_mb",
+        _LOGITS_BUDGET_MB,
+    )
+
+
+@pytest.mark.parametrize("extend_rows", [0, 40])
+def test_mixed_round_decode_tiles_fit_the_extend_logits_budget(
+    host_decode_planning, extend_rows
+):
+    """A tile's FP32 logits span the whole page table. A decode round scores
+    its rows in one tile, which its graph's pool holds; a mixed round's
+    decode rows score eagerly beside its extend rows, so each of their tiles
+    fits the extend top-k's logits budget, in whole verify windows."""
+    q_len, decode_rows = _C48_Q_LEN, _C48_REQUESTS * _C48_Q_LEN
+    seq_lens = torch.full((_C48_REQUESTS,), 100_000, dtype=torch.int32)
+    page_table = torch.zeros((_C48_REQUESTS, _C48_TABLE_PAGES), dtype=torch.int32)
+    ctx = _ctx(seq_lens, q_len, placement=CachePlacement(128, 64, tuple(range(8)), 0))
+    ctx.num_extends = 1 if extend_rows else 0
+    rows = extend_rows + decode_rows
+    output = glm5.GlmDsaIndexerOutput(
+        query=torch.zeros(rows, 4, 128, dtype=torch.bfloat16),
+        key=torch.empty(0),
+        weights=torch.zeros(rows, 4),
+    )
+    record = _layer()._compute_decode_topk_indices_portable(
+        indexer_output=output,
+        ctx=ctx,
+        seq_lens=seq_lens,
+        page_table=page_table,
+        q_len_per_req=q_len,
+        decode_start=extend_rows,
+        num_decode_tokens=decode_rows,
+        topk=_TOPK,
+    )
+
+    index = record.dcp_index
+    tile_rows = index.tile_rows
+    assert len(index.candidate_plans) == -(-decode_rows // tile_rows)
+    if not extend_rows:
+        assert tile_rows == decode_rows
+        return
+    page_size = ctx.token_to_kv_pool.index_k_page_size
+    tile_logits_bytes = tile_rows * _C48_TABLE_PAGES * page_size * 4
+    assert tile_logits_bytes <= _LOGITS_BUDGET_MB << 20
+    assert tile_rows % q_len == 0
+
+
+def _mixed_round(layer, extend_rows, requests, q_len):
+    """One mixed round's decode top-k: ``extend_rows`` extend rows, then
+    ``requests`` decode requests of ``q_len`` rows."""
+    seq_lens = torch.full((requests,), 1000, dtype=torch.int32)
+    page_table = torch.zeros((requests, 20), dtype=torch.int32)
+    ctx = _ctx(seq_lens, q_len)
+    ctx.num_extends = 1 if extend_rows else 0
+    rows = extend_rows + requests * q_len
+    output = glm5.GlmDsaIndexerOutput(
+        query=torch.zeros(rows, 4, 128, dtype=torch.bfloat16),
+        key=torch.empty(0),
+        weights=torch.zeros(rows, 4),
+    )
+    return layer._compute_decode_topk_indices_portable(
+        indexer_output=output,
+        ctx=ctx,
+        seq_lens=seq_lens,
+        page_table=page_table,
+        q_len_per_req=q_len,
+        decode_start=extend_rows,
+        num_decode_tokens=requests * q_len,
+        topk=_TOPK,
+    )
+
+
+def test_every_round_selects_into_the_reserved_decode_rows(host_decode_planning):
+    """The decode top-k's selections cover a round's decode rows only, in the
+    rows reserved at startup: a mixed round's chunk of extend rows takes
+    none, so no round allocates or grows them, and forward rows address them
+    past the extend rows."""
+    layer = _layer()
+    reserved = layer._decode_topk_indices_buffer
+    q_len = 6
+    for extend_rows, requests in ((0, 48), (8192, 2), (40, 47), (8192, 47)):
+        record = _mixed_round(layer, extend_rows, requests, q_len)
+        rows = requests * q_len
+        assert record.row_start == extend_rows
+        assert record.topk_indices.shape == (rows, _TOPK)
+        assert record.topk_indices.data_ptr() == reserved.data_ptr()
+        assert layer._decode_topk_indices_buffer is reserved
+        indices, lens = glm5.GlmDsaSparseAttentionMixin._slice_decode_topk(
+            record, extend_rows + q_len, extend_rows + rows
+        )
+        assert indices.data_ptr() == reserved[q_len].data_ptr()
+        assert lens.shape == (rows - q_len,)
+        if extend_rows:
+            with pytest.raises(RuntimeError, match="outside the decode top-k"):
+                glm5.GlmDsaSparseAttentionMixin._slice_decode_topk(
+                    record, extend_rows - 1, extend_rows + rows
+                )
+    # More decode rows than the scheduler admits is a broken contract.
+    with pytest.raises(RuntimeError, match="exceeds the 288 rows reserved"):
+        _mixed_round(layer, 64, 49, q_len)
+
+
+def test_a_layer_without_an_indexer_reserves_nothing():
+    layer = _layer()
+    layer.indexer = None
+    layer._decode_topk_indices_buffer = None
+    layer._decode_topk_lens_buffer = None
+    assert layer.reserve_decode_topk_workspace(64, torch.device("cpu")) == 0
+    assert layer._decode_topk_indices_buffer is None
+
+
+def _replicated_decode_plan(monkeypatch, ctx, score, *, invariant, fmt):
+    from tokenspeed_kernel.ops.attention.dsa import (
+        MXFP4_INDEX_QUERY_FORMAT,
+        DSADecodeTopKConfig,
+        dsa_plan,
+    )
+    from tokenspeed_kernel.registry import KernelRegistry, KernelSpec
+    from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+
+    registry = KernelRegistry()
+    monkeypatch.setattr(KernelRegistry, "_instance", registry)
+    fp4 = fmt == "mxfp4"
+    registry.register(
+        KernelSpec(
+            name="cpu_topk",
+            family="attention",
+            mode="dsa_decode_topk",
+            solution="cpu",
+            format_signatures=frozenset(
+                format_signature(q=query, weights=dense_tensor_format(torch.float32))
+                for query in (
+                    dense_tensor_format(torch.bfloat16),
+                    dense_tensor_format(torch.float8_e4m3fn),
+                    MXFP4_INDEX_QUERY_FORMAT,
+                )
+            ),
+            features=frozenset({"batch_invariant", "folded_query_weights"}),
+            traits={"logits_dtype": frozenset({torch.float32})},
+        ),
+        score,
+    )
+    config = DSADecodeTopKConfig(
+        page_size=64,
+        index_heads=4,
+        head_dim=128,
+        topk=_TOPK,
+        index_k_format=fmt,
+        index_k_layout="packed",
+        q_dtype=torch.uint8 if fp4 else torch.bfloat16,
+        weights_dtype=torch.float32,
+        logits_dtype=torch.float32,
+        slot_order="selection",
+        batch_invariant=invariant,
+        forced_initial_local=False,
+        topk_layout="global_slots",
+    )
+    metadata = ctx.attn_backend.forward_decode_metadata
+    metadata._dsa_plan = dsa_plan(
+        config=config, seq_lens_2d=metadata._dsa_seq_lens_2d.view(1, -1)
+    )
+
+
+@pytest.mark.parametrize("invariant", [False, True])
+def test_unsharded_decode_uses_the_indexer_numerics(monkeypatch, invariant):
+    seq_lens, page_table, q_len = _batch(requests=1, q_len=4)
+    ctx = _ctx(seq_lens, q_len, placement=None)
+
+    def score(*, out, lens_out, q_len_per_req, **kwargs):
+        length = q_len_per_req if kwargs.get("batch_invariant", False) else 1
+        return out, lens_out.fill_(length)
+
+    _replicated_decode_plan(
+        monkeypatch, ctx, score, invariant=invariant, fmt="fp8_scaled"
     )
     layer = _layer()
     layer._scorer_index_query = lambda q, cache: (q, None)
-    ctx.attn_backend.forward_decode_metadata._dsa_plan = None
-    monkeypatch.setitem(glm5.global_server_args_dict, "dsa_slot_order", "selection")
+    # Changing global settings after planning must not alter any layer's policy.
+    monkeypatch.setitem(
+        glm5.global_server_args_dict, "numerics", "auto" if invariant else "rl-bitwise"
+    )
     record = _decode_layer(layer, ctx, page_table, seq_lens, q_len)
-
-    assert calls == [q_len]
+    assert record.topk_lens.tolist() == [q_len if invariant else 1] * q_len
     assert record.dcp_index is None and record.dcp_source is None
+
+
+@pytest.mark.parametrize("fmt", ["fp8_scaled", "mxfp4"])
+def test_decode_topk_reuses_the_written_query_without_projecting_again(
+    monkeypatch, fmt
+):
+    seq_lens, table, width = _batch(requests=1, q_len=4)
+    ctx = _ctx(seq_lens, width, placement=None)
+    ctx.token_to_kv_pool.index_k_format = fmt
+    layer = _layer()
+    layer.index_query_mxfp4 = fmt == "mxfp4"
+    if layer.index_query_mxfp4:
+        ctx.token_to_kv_pool.get_index_k_buffer = lambda layer_id: torch.zeros(
+            128, 68, dtype=torch.uint8
+        )
+        codes = torch.zeros(width, 4, 64, dtype=torch.uint8)
+        scales = torch.ones(width, 4, dtype=torch.int32)
+    else:
+        codes = torch.zeros(width, 4, 128, dtype=torch.float8_e4m3fn)
+        scales = None
+    folded = torch.ones(width, 4)
+    output = glm5.GlmDsaIndexerOutput(
+        query=torch.empty(width, 16),
+        query_proj=lambda rows: pytest.fail("repeated index query projection"),
+        key=torch.empty(0),
+        weights=torch.zeros(width, 4),
+        decode_topk_inputs=glm5.GlmDsaTopKInputs(
+            q=codes, q_scales=scales, weights=folded, softmax_scale=1.0
+        ),
+    )
+
+    def score(*, q, weights, **kwargs):
+        assert q is codes and kwargs.get("q_scales") is scales
+        assert weights is folded and kwargs["softmax_scale"] == 1.0
+        kwargs["lens_out"].fill_(1)
+        return kwargs["out"], kwargs["lens_out"]
+
+    _replicated_decode_plan(monkeypatch, ctx, score, invariant=False, fmt=fmt)
+    record = _decode_layer(layer, ctx, table, seq_lens, width, output=output)
+    assert record.topk_lens.tolist() == [1] * width
 
 
 # --- KVP decode: each rank's share as its local slots -------------------------
@@ -283,6 +641,7 @@ def test_an_owned_decode_topk_refuses_readers_of_another_placement():
     record = glm5.GlmDsaDecodeTopK(
         topk_indices=torch.arange(8, dtype=torch.int32).view(4, 2),
         topk_lens=torch.arange(4, dtype=torch.int32),
+        row_start=0,
         owned_placement=_PLACEMENT,
     )
     for other in (None, replace(_PLACEMENT, rank=1)):
@@ -295,28 +654,28 @@ def test_an_owned_decode_topk_refuses_readers_of_another_placement():
 # --- KVP prefill: owned-width index metadata ----------------------------------
 
 
-def _workspace_slots_on_host(
+def _prefill_slots_on_host(
     *,
-    workspace_indices,
+    positions,
     kv_workspace_slots,
+    row_starts,
     page_table=None,
     page_size=0,
-    row_starts=None,
     row_requests=None,
+    out=None,
 ):
-    """``workspace_topk_to_global_slots``' contract for these host tensors (its
-    kernel needs a GPU): global slots of the selected workspace rows, ``-1``
-    where empty; int16 indices are unsigned, ``-1`` (0xFFFF) empty. The slot
-    map holds the same mapping as the page table the kernel may read instead."""
-    del page_table, page_size, row_starts, row_requests
-    indices = workspace_indices.to(torch.int32)
-    if workspace_indices.dtype == torch.int16:
-        indices = indices & 0xFFFF
-        empty = indices == 0xFFFF
+    """Map request-relative positions to slots for the CPU-only tests."""
+    if positions.dtype == torch.int16:
+        positions = torch.where(positions == -1, -1, positions.int() & 0xFFFF)
+    valid = positions >= 0
+    offsets = positions.clamp_min(0)
+    if page_table is None:
+        slots = kv_workspace_slots[row_starts[:, None] + offsets]
     else:
-        empty = indices < 0
-    slots = kv_workspace_slots[torch.where(empty, 0, indices).long()]
-    return torch.where(empty, -1, slots).to(torch.int32)
+        pages = page_table[row_requests[:, None], offsets // page_size]
+        slots = pages * page_size + offsets % page_size
+    result = torch.where(valid, slots, -1).to(torch.int32)
+    return result if out is None else out.copy_(result)
 
 
 _PREFIX = 100
@@ -333,24 +692,21 @@ def owned_prefill(monkeypatch):
         assert local_table.shape[1] >= kw["columns"]
         plans.append((q.shape[0], kw["columns"]))
         empty = torch.zeros((0, 0), dtype=torch.int32)
-        return DSAIndexCandidatePages("fake", empty, empty, empty, empty)
-
-    def select(q, weights, index_k_cache, page_table, requests, causal, **kw):
-        selects.append((kw["metadata"], requests, causal))
-        rows = q.shape[0]
-        return (
-            torch.zeros((rows, _TOPK), dtype=torch.int32),
-            torch.zeros(rows, dtype=torch.int32),
-        )
+        return DSAIndexCandidatePages("fake", empty, empty, empty, 1, empty)
 
     monkeypatch.setattr(
         indexer, "dsa_index_candidates_accepts_pages", lambda *a, **kw: True
     )
     monkeypatch.setattr(indexer, "plan_dsa_index_candidates", plan)
+
+    def select(q, weights, index_k_cache, metadata, **kw):
+        selects.append((metadata, metadata.query_requests, metadata.causal_lens))
+        return torch.zeros((len(q), _TOPK), dtype=torch.int32), torch.zeros(
+            len(q), dtype=torch.int32
+        )
+
     monkeypatch.setattr(glm5, "select_dsa_topk", select)
-    monkeypatch.setattr(
-        glm5, "workspace_topk_to_global_slots", _workspace_slots_on_host
-    )
+    monkeypatch.setattr(glm5, "prefill_topk_to_global_slots", _prefill_slots_on_host)
     return plans, selects
 
 
@@ -391,7 +747,8 @@ def _first_prefill_layer(ctx, page_table, rows):
     record = layer._compute_prefill_topk_indices_portable(
         indexer_output=output,
         ctx=ctx,
-        seq_lens=torch.tensor([seq_len], dtype=torch.int32),
+        placement=_PLACEMENT,
+        history=None,
         page_table=page_table,
         kv_workspace_slots=torch.arange(seq_len),
         row_starts=row_starts,
@@ -402,7 +759,7 @@ def _first_prefill_layer(ctx, page_table, rows):
         num_prefill_tokens=rows,
         topk=_TOPK,
         dcp_index=None,
-        row_requests=None,
+        row_requests=torch.zeros(rows, dtype=torch.int32),
     )
     ctx.attn_backend.sparse_topk.prefill = record
     return layer, output, record
@@ -467,15 +824,18 @@ def test_prefill_keeps_the_table_width_without_owned_columns(owned_prefill):
     plans, selects = owned_prefill
     rows = 28
     ctx = _prefill_ctx(None)
-    _, _, record = _first_prefill_layer(ctx, _prefill_table(64), rows)
+    layer, output, first = _first_prefill_layer(ctx, _prefill_table(64), rows)
+    second = layer._compute_prefill_topk_indices(output, ctx, rows)
 
-    assert record.dcp_index is None and not plans
-    [(selected, requests, causal)] = selects
-    assert selected is None
-    torch.testing.assert_close(requests, torch.zeros(rows, dtype=torch.int32))
-    torch.testing.assert_close(
-        causal, torch.arange(_PREFIX + 1, _PREFIX + rows + 1, dtype=torch.int32)
-    )
+    assert first.dcp_index is None and second.dcp_index is None
+    assert not plans
+    assert len(selects) == 2
+    for selected, requests, causal in selects:
+        assert selected.columns is None and selected.pages is None
+        torch.testing.assert_close(requests, torch.zeros(rows, dtype=torch.int32))
+        torch.testing.assert_close(
+            causal, torch.arange(_PREFIX + 1, _PREFIX + rows + 1, dtype=torch.int32)
+        )
 
 
 # --- the DSA leaf's owned width ----------------------------------------------
@@ -497,7 +857,7 @@ def _kvp_leaf(rank, *, degree=4):
     backend._prefill_page_table = None
     backend._prefill_index_columns = None
     backend._dense_backend = SimpleNamespace(
-        init_forward_metadata=lambda *args, **kwargs: None,
+        init_forward_metadata_without_prefix_loops=lambda *args, **kwargs: None,
         chunked_prefill_metadata=None,
     )
     return backend
@@ -593,16 +953,30 @@ def test_a_history_prefill_selects_each_group_over_its_gathered_pages(monkeypatc
     gathered for it, with the forward's rows unchanged and no KVP candidate
     merge or owned index. The record carries the selection as global slots
     through the plan's slot map."""
-    monkeypatch.setattr(
-        glm5, "workspace_topk_to_global_slots", _workspace_slots_on_host
-    )
+    monkeypatch.setattr(glm5, "prefill_topk_to_global_slots", _prefill_slots_on_host)
     # Requests of histories [6, 5, 5] continuing [2, 4, 0] cached rows with
     # chunks of [4, 1, 5]: the first two share a group.
-    plan = SimpleNamespace(
+    plan = dsa.HistoryPrefillPlan(
         groups=(
-            SimpleNamespace(query=slice(0, 5)),
-            SimpleNamespace(query=slice(5, 10)),
+            dsa.HistoryPrefillGroup(
+                requests=slice(0, 2),
+                keys=slice(0, 11),
+                query=slice(0, 5),
+                rows=slice(0, 5),
+                row_width=5,
+                fetch_pages=torch.arange(6),
+            ),
+            dsa.HistoryPrefillGroup(
+                requests=slice(2, 3),
+                keys=slice(11, 16),
+                query=slice(5, 10),
+                rows=slice(5, 10),
+                row_width=5,
+                fetch_pages=torch.arange(3),
+            ),
         ),
+        rows_sharded=False,
+        rows=torch.arange(10),
         slots=torch.tensor([*range(11), *range(5)]),
         page_table=torch.tensor(
             [[0, 1, 2, 3, 4, 5], [6, 7, 8, 9, 10, 0], [0, 1, 2, 3, 4, 0]],
@@ -614,7 +988,7 @@ def test_a_history_prefill_selects_each_group_over_its_gathered_pages(monkeypatc
 
     def gather_pages(layer_id, pool, group):
         planes.append((layer_id, group))
-        return torch.full((12, 132), len(planes), dtype=torch.uint8)
+        return torch.full((2 * group.send_pages, 132), len(planes), dtype=torch.uint8)
 
     backend = SimpleNamespace(
         cache_placement=lambda layer: _PLACEMENT,
@@ -636,8 +1010,8 @@ def test_a_history_prefill_selects_each_group_over_its_gathered_pages(monkeypatc
         calls.append(kw)
         rows = kw["q"].shape[0]
         selected = torch.full((rows, _TOPK), -1, dtype=torch.int16)
-        selected[:, 0] = kw["row_starts"].to(torch.int16)
-        return selected, torch.full((rows,), 2, dtype=torch.int32)
+        selected[:, 0] = kw["row_ends"] - kw["row_starts"] - 1
+        return selected, torch.ones(rows, dtype=torch.int32)
 
     layer._select_prefill_topk_rows = select_rows
     row_starts = torch.tensor([0, 0, 0, 0, 6] + [11] * 5, dtype=torch.int32)
@@ -651,9 +1025,10 @@ def test_a_history_prefill_selects_each_group_over_its_gathered_pages(monkeypatc
     record = layer._compute_prefill_topk_indices_portable(
         indexer_output=output,
         ctx=ctx,
-        seq_lens=torch.tensor([6, 5, 5], dtype=torch.int32),
+        placement=_PLACEMENT,
+        history=plan,
         page_table=torch.zeros((3, 4), dtype=torch.int32),
-        kv_workspace_slots=torch.arange(16),
+        kv_workspace_slots=plan.slots,
         row_starts=row_starts,
         row_ends=row_ends,
         candidate_lens_cpu=(row_ends - row_starts).long(),
@@ -669,17 +1044,113 @@ def test_a_history_prefill_selects_each_group_over_its_gathered_pages(monkeypatc
     assert [call["q"].shape[0] for call in calls] == [5, 5]
     for call, group, plane_id in zip(calls, plan.groups, (1, 2)):
         rows = group.query
-        assert torch.equal(call["row_starts"], row_starts[rows])
-        assert torch.equal(call["row_ends"], row_ends[rows])
+        assert torch.equal(call["kv_workspace_slots"], plan.slots[group.keys])
+        assert torch.equal(call["row_starts"], row_starts[rows] - group.keys.start)
+        assert torch.equal(call["row_ends"], row_ends[rows] - group.keys.start)
         assert torch.equal(
             call["candidate_lens_cpu"], (row_ends - row_starts).long()[rows]
         )
         assert int(call["index_k_cache"][0, 0]) == plane_id
-    # The groups' selections in row order, over the plan's slot map.
-    assert record.workspace_indices[:, 0].tolist() == row_starts.tolist()
-    assert record.kv_workspace_slots is plan.slots and record.dcp_index is None
-    # The slot conversion reads the gathered pages' table, not the chunk's.
-    assert record.slot_page_table is plan.page_table and record.slot_page_size == 1
-    assert record.row_requests is row_requests
-    assert record.topk_slots[:, 0].tolist() == plan.slots[row_starts.long()].tolist()
+    # The last visible position of each row, in the gathered pages of its group.
+    assert record.topk_slots[:, 0].tolist() == [2, 3, 4, 5, 10, 0, 1, 2, 3, 4]
     assert (record.topk_slots[:, 1:] == -1).all()
+
+
+@pytest.mark.parametrize("share", [slice(0, 4), slice(4, 7)])
+@pytest.mark.parametrize("first_end", [14, 4])
+def test_a_row_sharded_history_plan_projects_the_widest_share_on_every_rank(
+    monkeypatch, share, first_end
+):
+    """With the rows split over the KVP group, 7 rows over two ranks give
+    shares of 4 and 3: both ranks project 4 rows, so the projection GEMM has
+    one shape across the tuning group, and each scores only its own rows on
+    its own, with no TP row split or gather. A group no row of which has more
+    than top-k candidates skips the projection on every rank."""
+    monkeypatch.setattr(glm5, "prefill_topk_to_global_slots", _prefill_slots_on_host)
+    plan = dsa.HistoryPrefillPlan(
+        groups=(
+            dsa.HistoryPrefillGroup(
+                requests=slice(0, 1),
+                keys=slice(0, 20),
+                query=slice(0, 7),
+                rows=share,
+                row_width=4,
+                fetch_pages=torch.arange(10),
+            ),
+        ),
+        rows_sharded=True,
+        rows=torch.arange(share.start, share.stop),
+        slots=torch.arange(19, -1, -1),
+        page_table=torch.arange(19, -1, -1, dtype=torch.int32).unsqueeze(0),
+        page_size=1,
+    )
+    backend = SimpleNamespace(
+        cache_placement=lambda layer: _PLACEMENT,
+        sparse_topk=SimpleNamespace(prefill=None, decode=None),
+        history_prefill_plan=lambda: plan,
+        gather_history_index_k_pages=lambda layer_id, pool, group: torch.zeros(
+            (20, 132), dtype=torch.uint8
+        ),
+    )
+    pool = SimpleNamespace(
+        get_index_k_buffer=lambda layer_id: torch.zeros(128, 132, dtype=torch.uint8),
+        index_k_page_size=64,
+        index_k_format="fp8_scaled",
+    )
+    ctx = SimpleNamespace(attn_backend=backend, token_to_kv_pool=pool, num_extends=1)
+    layer = _layer()
+    layer.index_topk = _TOPK
+    layer.mapping = SimpleNamespace(attn=SimpleNamespace(tp_size=2, tp_rank=0))
+    projected, scored = [], []
+
+    def project(rows):
+        projected.append(rows.shape[0])
+        return rows
+
+    def score(**kw):
+        scored.append(kw["query"])
+        lens = kw["row_ends"].clamp_max(_TOPK)
+        offsets = torch.arange(_TOPK, dtype=torch.int32)
+        return torch.where(offsets < lens[:, None], offsets, -1), lens
+
+    def gather(*args):
+        raise AssertionError("a row share is selected on its rank alone")
+
+    layer._score_prefill_topk_rows = score
+    layer._gather_prefill_topk_rows = gather
+    q = torch.arange(7 * 8, dtype=torch.bfloat16).view(7, 1, 8)
+    row_ends = torch.arange(first_end, first_end + 7, dtype=torch.int32)
+    output = glm5.GlmDsaIndexerOutput(
+        query=q,
+        key=torch.zeros(7, 8, dtype=torch.bfloat16),
+        weights=torch.zeros(7, 1),
+        query_proj=project,
+    )
+    record = layer._compute_prefill_topk_indices_portable(
+        indexer_output=output,
+        ctx=ctx,
+        placement=_PLACEMENT,
+        history=plan,
+        page_table=torch.zeros((1, 4), dtype=torch.int32),
+        kv_workspace_slots=plan.slots,
+        row_starts=torch.zeros(7, dtype=torch.int32),
+        row_ends=row_ends,
+        candidate_lens_cpu=row_ends.long(),
+        kv_seq_lens=row_ends,
+        max_seq_len=20,
+        num_prefill_tokens=7,
+        topk=_TOPK,
+        dcp_index=None,
+        row_requests=torch.zeros(7, dtype=torch.int32),
+    )
+
+    expected_lens = row_ends[share].clamp_max(_TOPK)
+    assert torch.equal(record.topk_lens, expected_lens)
+    valid = torch.arange(_TOPK) < expected_lens[:, None]
+    assert torch.equal(record.topk_slots, torch.where(valid, plan.slots[:_TOPK], -1))
+    if first_end + 6 <= _TOPK:
+        assert projected == [] and scored == []
+        return
+    assert projected == [4]
+    (query,) = scored
+    assert torch.equal(query, q[share])

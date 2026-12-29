@@ -233,6 +233,7 @@ def test_gdn_chain_pdl_toggle(
             pad_slot_id=-1,
             validate_data=False,
             parent_indices=None,
+            ready_history_row_step=None,
         )
         if steps == 1:
             # Actual decode uses packed, strided Q/K/V views.
@@ -265,7 +266,12 @@ def test_gdn_chain_pdl_toggle(
             override=None,
         )
         if steps == 1:
-            out = gdn_decode_step(**kwargs, output_state_indices=writes[:, 0])
+            out = gdn_decode_step(
+                **kwargs,
+                output_state_indices=writes[:, 0],
+                num_householder=1,
+                decay_lower_bound=None,
+            )
         else:
             out = gdn_decode_mtp(
                 **kwargs,
@@ -274,6 +280,8 @@ def test_gdn_chain_pdl_toggle(
                 intermediate_states_buffer=None,
                 tree_ancestors=None,
                 pending_replay=None,
+                num_householder=1,
+                decay_lower_bound=None,
             )
         return rmsnorm_fn(
             out.reshape(rows, -1),
@@ -348,6 +356,7 @@ def test_tree_conv_waits_for_initial_windows(width, restore_pdl):
             conv_state_indices=base,
             output_state_indices=out_rows,
             parent_indices=parents,
+            ready_history_row_step=None,
         )
 
     pdl_enabled(True)
@@ -370,9 +379,9 @@ def test_tree_conv_waits_for_initial_windows(width, restore_pdl):
 
 
 @pytest.mark.parametrize("target", ["rows", "mask", "reads", "A_log", "dt_bias"])
-@pytest.mark.parametrize("nodes", [7, 14])
+@pytest.mark.parametrize("nodes", [2, 14])
 def test_gdn_tree_verify_waits_for_its_inputs(nodes, target, restore_pdl):
-    # A ReplaySSM tree verify, step by step at 7 nodes and chunked at 14, reads nothing the kernel before it writes until its PDL wait.
+    # A ReplaySSM tree verify, step by step at 2 nodes and chunked at 14, reads nothing the kernel before it writes until its PDL wait.
     torch.manual_seed(nodes)
     bs, heads, value_heads, dim = 2, 4, 12, 128
     qk_width = heads * dim
@@ -386,7 +395,9 @@ def test_gdn_tree_verify_waits_for_its_inputs(nodes, target, restore_pdl):
     reads = torch.arange(bs, device="cuda", dtype=torch.int32)
     chain = torch.tensor([[(2 << t) - 1 for t in range(nodes)]] * bs, device="cuda")
     states = None
-    if gdn_tree_verify_needs_node_states(nodes):
+    if gdn_tree_verify_needs_node_states(
+        nodes, state_dtype=state.dtype, q_dtype=projection.dtype
+    ):
         states = torch.empty(bs, nodes, value_heads, dim, dim, device="cuda")
     written = {
         "rows": projection,
@@ -422,6 +433,8 @@ def test_gdn_tree_verify_waits_for_its_inputs(nodes, target, restore_pdl):
             solution="triton",
             override=None,
             pending_replay=None,
+            num_householder=1,
+            decay_lower_bound=None,
         )
 
     pdl_enabled(True)
@@ -484,6 +497,8 @@ def test_gdn_prefill_pdl_toggle(
             output_h=False,
             solution=solution,
             override=None,
+            num_householder=1,
+            decay_lower_bound=None,
         )
 
     pdl_enabled(False)

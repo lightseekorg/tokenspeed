@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """
 TokenSpeed CI Registration System
 
@@ -37,6 +57,7 @@ _PARAM_ORDER = (
     "disabled_on_runners",
     "disabled_on_runners_reason",
     "exclusive_gpu",
+    "exclusive_group",
 )
 _UNSET = object()
 
@@ -62,6 +83,9 @@ class CIRegistry:
     # Why the file needs its GPUs to itself, e.g. it reads device-wide free
     # memory, starts an engine or asserts on timing. None = it may share them.
     exclusive_gpu: Optional[str] = None
+    # Files naming the same group never run at the same time, though each may
+    # run next to other files, e.g. tests that start multi-process groups.
+    exclusive_group: Optional[str] = None
 
 
 def register_cuda_ci(
@@ -72,6 +96,7 @@ def register_cuda_ci(
     disabled_on_runners: Optional[List[str]] = None,
     disabled_on_runners_reason: Optional[str] = None,
     exclusive_gpu: Optional[str] = None,
+    exclusive_group: Optional[str] = None,
 ):
     """Marker for CUDA CI registration (parsed via AST; runtime no-op)."""
     return None
@@ -108,6 +133,7 @@ class RegistryVisitor(ast.NodeVisitor):
         bool,
         Optional[str],
         Optional[List[str]],
+        Optional[str],
         Optional[str],
         Optional[str],
     ]:
@@ -209,6 +235,20 @@ class RegistryVisitor(ast.NodeVisitor):
                 f"string in {func_call.func.id}()"
             )
 
+        exclusive_group = args["exclusive_group"]
+        if exclusive_group is _UNSET or exclusive_group is None:
+            exclusive_group = None
+        elif not isinstance(exclusive_group, str) or not exclusive_group:
+            raise ValueError(
+                f"{self.filename}: exclusive_group must be a non-empty group "
+                f"name in {func_call.func.id}()"
+            )
+        if exclusive_gpu is not None and exclusive_group is not None:
+            raise ValueError(
+                f"{self.filename}: an exclusive_gpu file already runs alone; "
+                f"drop exclusive_group in {func_call.func.id}()"
+            )
+
         return (
             float(est_time),
             suite,
@@ -217,6 +257,7 @@ class RegistryVisitor(ast.NodeVisitor):
             disabled_on_runners,
             disabled_on_runners_reason,
             exclusive_gpu,
+            exclusive_group,
         )
 
     def _collect_ci_registry(self, func_call: ast.Call):
@@ -235,6 +276,7 @@ class RegistryVisitor(ast.NodeVisitor):
             disabled_on_runners,
             disabled_on_runners_reason,
             exclusive_gpu,
+            exclusive_group,
         ) = self._parse_call_args(func_call)
         return CIRegistry(
             backend=backend,
@@ -246,6 +288,7 @@ class RegistryVisitor(ast.NodeVisitor):
             disabled_on_runners=disabled_on_runners,
             disabled_on_runners_reason=disabled_on_runners_reason,
             exclusive_gpu=exclusive_gpu,
+            exclusive_group=exclusive_group,
         )
 
     def visit_Module(self, node):

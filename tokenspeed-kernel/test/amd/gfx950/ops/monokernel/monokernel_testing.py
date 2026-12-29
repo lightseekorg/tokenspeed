@@ -131,13 +131,50 @@ def words(
     return scratch.view(torch.int32)[start : start + count].clone()
 
 
+# mailbox.ZS_ONES: the zero-sentinel word that carries all ones.
+ZS_ONES = 0x003F003F
+
+
+def zs_enc(values: torch.Tensor) -> torch.Tensor:
+    """32-bit ``values`` as the zero-sentinel words a producer stores
+    (``mailbox.zs_enc``): the complement, never 0 (all ones becomes
+    ``ZS_ONES``)."""
+    e = ~values.reshape(-1).view(torch.int32)
+    return torch.where(e == 0, torch.full_like(e, ZS_ONES), e)
+
+
+def fill_zs(
+    scratch: torch.Tensor, plan: Plan, region: str, payload: torch.Tensor, at: int
+) -> None:
+    """Store ``payload`` (32-bit values) as zero-sentinel words at words
+    ``at ..`` of fixed region ``region`` (the one copy of a fixed peer
+    region), as a producer's ``store_zs`` (or ``store_zs_peer``) would."""
+    start = 2 * plan.offset(region) + at
+    e = zs_enc(payload).to(scratch.device)
+    scratch.view(torch.int32)[start : start + e.numel()] = e
+
+
+def zs_words(
+    scratch: torch.Tensor, plan: Plan, region: str, count: int, at: int
+) -> torch.Tensor:
+    """The ``count`` words at words ``at ..`` of fixed region ``region`` as
+    stored: 0 for a word not written since its re-arm, else the complement
+    of its value (``mailbox.zs_dec`` reads it back)."""
+    start = 2 * plan.offset(region) + at
+    return scratch.view(torch.int32)[start : start + count].clone()
+
+
 __all__ = [
+    "ZS_ONES",
     "fill",
     "fill_words",
+    "fill_zs",
     "words",
     "mxfp4",
     "payloads",
     "random_mxfp4",
     "round_mxfp4",
     "softplus",
+    "zs_enc",
+    "zs_words",
 ]

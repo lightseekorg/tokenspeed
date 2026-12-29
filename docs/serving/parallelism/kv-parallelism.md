@@ -87,6 +87,23 @@ against that query's local causal length, so a width-`w` window reads each
 request's owned pages `w` times instead of once. The full rule set is in the
 [parallelism parameter reference](../../configuration/parallelism.md).
 
+## Exchange decode payloads in one hop
+
+A DCP decode exchanges small payloads in every layer: the gather of the
+query heads, the gather of the index candidates (or of an owned top-k's
+scores), and the exchange of the attention partials. On NVIDIA GPUs the KVP
+group serves payloads of up to 1 MiB per rank with a one-hop exchange. On
+gfx950 GPUs the group instead gets an Iris pull exchange: the decode writes
+these payloads into storage that the exchange lends, and each peer pulls them
+in one hop instead of launching an RCCL kernel. Startup sizes the exchange
+for the largest decode payload of `--max-num-seqs` requests and their verify
+rows, and reserves it in the Iris heap before it sizes the KV cache.
+
+There is no flag. The group's first rank logs the route: `KVP group ...
+exchanges lent inputs of up to N KiB per rank in one hop`, or `... through
+its collectives` where Iris does not reach the group or a batch-invariant
+numerics envelope keeps RCCL.
+
 ## Gather chunked-prefill history
 
 The chunked prefill of an MLA model reads each prefix chunk's history from its

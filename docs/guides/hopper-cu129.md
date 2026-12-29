@@ -4,7 +4,8 @@
 
 This experimental source-install recipe targets H100 and H200 GPUs, CUDA
 Toolkit 12.9, and Python 3.11 on Linux. It installs the kernel package,
-scheduler, and Python runtime from this checkout. Perform GPU build and serving
+`tokenspeed-engine` (which embeds the scheduler), and Python runtime from this
+checkout. Perform GPU build and serving
 validation on the target host.
 
 ## Prerequisites
@@ -17,6 +18,8 @@ Prepare the following resources before installing:
   existing activated Python 3.11 virtual environment.
 - A host C++ compiler, OpenSSL development files, and required runtime
   libraries.
+- A Rust toolchain for the `tokenspeed-engine` build. If `cargo` is missing,
+  the installer downloads `rustup`.
 - A TokenSpeed source checkout. If you maintain CUDA 12 and CUDA 13
   installations concurrently, use separate checkouts as well as separate
   virtual environments because editable installs share the checkout's native
@@ -79,8 +82,8 @@ environment-supplied requirements files, and extra package indexes, so pip
 cannot choose native wheels with identical public versions from a cu130 source.
 The installer process clears environment flags that force reinstallation,
 ignore installed packages, or redirect pip outside the active environment. The
-normal checkout pins remain authoritative, including the `tokenspeed-mla` and
-scheduler versions.
+normal checkout pins remain authoritative, including the `tokenspeed-mla`
+version.
 
 The kernel build uses the adjusted dependency metadata, skips its default
 build-time pip install, and rebuilds the in-tree CUDA kernels for `sm90a`.

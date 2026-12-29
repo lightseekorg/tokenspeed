@@ -46,13 +46,61 @@ from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
 from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
 from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
 from tokenspeed.runtime.layers.attention.kv_cache.mha import MHATokenToKVPool
+from tokenspeed.runtime.layers.attention.kv_cache.recipes.flat_kv import pack_flat_kv
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
     FLAT_KV_PLANE,
     CacheFieldSpec,
+    mxfp8_kv_scale_fields,
     pack,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
 from tokenspeed.runtime.layers.paged_attention import PagedAttention
+
+
+@pytest.mark.parametrize(
+    ("head_dim", "invalid_scale_shape", "error"),
+    [
+        (64, None, "require 128-wide K/V heads"),
+        (128, (1, 1, 32, 3, 4), "cannot match its K/V atoms"),
+    ],
+    ids=["head-width", "scale-payload"],
+)
+def test_flat_kv_rejects_incompatible_mxfp8_geometry(
+    head_dim, invalid_scale_shape, error
+):
+    from dataclasses import replace
+
+    rows_per_page = 128
+    group = CacheGroupSpec(
+        "full_attention", "full_history", rows_per_page, 1, replayable=False
+    )
+    kv_fields = tuple(
+        CacheFieldSpec(
+            f"layer.0.{side}",
+            f"unit.0.{side}",
+            (rows_per_page, 1, head_dim),
+            "float8_e4m3fn",
+        )
+        for side in ("k", "v")
+    )
+    k_scale, v_scale = mxfp8_kv_scale_fields(
+        layer_id=0,
+        occurrence=0,
+        kv_heads=1,
+        head_dim=head_dim,
+        prefix_granularity=rows_per_page,
+    )
+    if invalid_scale_shape is not None:
+        k_scale = replace(k_scale, shape=invalid_scale_shape)
+
+    with pytest.raises(ValueError, match=error):
+        pack_flat_kv(
+            ((group, (*kv_fields, k_scale, v_scale)),),
+            stage_cache_windows=(),
+            prefix_granularity=rows_per_page,
+            alignment=256,
+            packing=None,
+        )
 
 
 def test_legacy_flatkv_plane_keeps_native_padded_pages():
@@ -468,6 +516,7 @@ def _qwen4_exp_recipe(*, flat, device, kv_dtype, state_layers, draft_num_kv_head
     )
 
     recipe = _qwen4_exp_fp8_kv_recipe(
+        flat_kv=flat,
         layer_types=(LINEAR_ATTENTION,) * state_layers + (FULL_ATTENTION,) * 2,
         ple_layer_ids=[2],
         hidden_size=16,
@@ -479,6 +528,8 @@ def _qwen4_exp_recipe(*, flat, device, kv_dtype, state_layers, draft_num_kv_head
             conv_kernel_size=4,
             layer_ids=tuple(range(state_layers)),
             tp_size=1,
+            num_householder=1,
+            decay_lower_bound=None,
         ),
         num_kv_heads=1,
         head_dim=64,
@@ -491,7 +542,6 @@ def _qwen4_exp_recipe(*, flat, device, kv_dtype, state_layers, draft_num_kv_head
         cache_budget_bytes=16 << 20,
         device=device,
     )
-    recipe.server_args.qwen4_exp_flat_kv = flat
     recipe.attn_config = replace(recipe.attn_config, kv_cache_dtype=kv_dtype)
     recipe.draft_attn_config = replace(
         recipe.draft_attn_config, kv_cache_dtype=kv_dtype
@@ -542,6 +592,7 @@ def test_flat_kv_capacity_fits_every_target_and_draft_history_view(
         FULL_ATTENTION,
     ) * 12
     recipe = _qwen4_exp_fp8_kv_recipe(
+        flat_kv=True,
         layer_types=layer_types,
         ple_layer_ids=[2],
         hidden_size=2560,
@@ -555,6 +606,8 @@ def test_flat_kv_capacity_fits_every_target_and_draft_history_view(
                 i for i, kind in enumerate(layer_types) if kind == LINEAR_ATTENTION
             ),
             tp_size=2,
+            num_householder=1,
+            decay_lower_bound=None,
         ),
         num_kv_heads=4,
         head_dim=128,
@@ -568,7 +621,6 @@ def test_flat_kv_capacity_fits_every_target_and_draft_history_view(
         cache_budget_bytes=1 << 60,
         device="meta",
     )
-    recipe.server_args.qwen4_exp_flat_kv = True
     recipe.server_args.mapping = Mapping(
         rank=0, world_size=2 * pp_size, pp_size=pp_size, attn_tp_size=2
     )
@@ -609,14 +661,7 @@ def test_flat_kv_capacity_fits_every_target_and_draft_history_view(
         for owner in owners
     ]
     setup = min(setups, key=lambda item: item.local_parent_limit)
-    groups = recipe.groups()
-    layout = pack(
-        groups,
-        prefix_granularity=recipe.prefix_granularity,
-        cache_blocks_per_lcm_block=recipe.packing(groups),
-        alignment=recipe.alignment,
-        max_padding_fraction=recipe.max_padding_fraction,
-    )
+    layout = recipe.pack_groups(recipe.groups())
 
     def validate_views(plan, owns_draft):
         arena = CacheArena(plan, "meta", cache_group_specs=setup.spec.cache_group_specs)
@@ -993,11 +1038,13 @@ def test_flat_kv_groups_gdn_layers_on_one_plane(kv_dtype):
 
 
 @pytest.mark.parametrize(
-    ("flags", "flat"), [([], True), (["--no-qwen4-exp-flat-kv"], False)]
+    ("flat", "monokernel", "numerics"),
+    [(False, False, None), (True, True, None), (True, False, "rl-bitwise")],
 )
-def test_qwen4_exp_default_cache_layout_respects_cli(flags, flat):
-    from tokenspeed.runtime.utils.server_args import prepare_server_args
-
+def test_fp8_qsa_index_rejects_incompatible_modes(
+    monkeypatch, flat, monokernel, numerics
+):
+    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX", "1")
     recipe = _qwen4_exp_recipe(
         flat=flat,
         device="cpu",
@@ -1005,23 +1052,21 @@ def test_qwen4_exp_default_cache_layout_respects_cli(flags, flat):
         state_layers=7,
         draft_num_kv_heads=1,
     )
-    recipe.server_args = prepare_server_args(["--model", "x", *flags])
-    plan = recipe.setup().spec.memory_plan
-    if flat:
-        assert {plane.plane_id for plane in plan.planes} == {FLAT_KV_PLANE}
-        assert {
-            group.group_id
-            for group in plan.groups
-            if group.group_id.startswith("linear_attention_")
-        } == {"linear_attention_0"}
-    else:
-        assert FLAT_KV_PLANE not in {plane.plane_id for plane in plan.planes}
-        assert len(plan.planes) > 1
+    recipe.server_args.decode_monokernel = monokernel
+    recipe.server_args.numerics = numerics
+    with pytest.raises(ValueError, match="FP8 QSA indexing"):
+        recipe.setup()
 
 
 @requires_cuda
 @pytest.mark.parametrize("graph", [False, True])
-def test_shared_plane_qsa_compression_and_recent_write(graph):
+@pytest.mark.parametrize("fp8", [False, True])
+def test_shared_plane_qsa_compression_and_recent_write(graph, fp8, monkeypatch):
+    if fp8 and (
+        torch.version.hip is not None or torch.cuda.get_device_capability()[0] < 9
+    ):
+        pytest.skip("E4M3 scoring requires SM90+")
+    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX", str(int(fp8)))
     from tokenspeed_kernel.ops.attention.qsa.triton import (
         qwen4_exp_qsa_compress_and_store,
         qwen4_exp_qsa_recent_write,
@@ -1149,8 +1194,14 @@ def test_shared_plane_qsa_compression_and_recent_write(graph):
         compressed_id = qsa_compressed_field(layer)
         block = raw_tables[QWEN4_EXP_QSA_CACHE_GROUP].item()
         offset = arena.plan.field_page_byte_offset(compressed_id, block)
-        actual = arena.buffer[offset : offset + 256].view(torch.bfloat16).view(1, 128)
-        torch.testing.assert_close(actual, expected[1, 0], atol=0, rtol=0)
+        dtype = torch.float8_e4m3fn if fp8 else torch.bfloat16
+        assert arena.field(compressed_id).dtype == dtype
+        size = 128 if fp8 else 256
+        assert arena.plan.field(compressed_id).payload_bytes == 64 * size
+        actual = arena.buffer[offset : offset + size].view(dtype).view(1, 128)
+        torch.testing.assert_close(
+            actual.float(), expected[1, 0].to(dtype).float(), atol=0, rtol=0
+        )
         recent_block = raw_tables[QWEN4_EXP_QSA_RECENT_CACHE_GROUP].item()
         torch.testing.assert_close(
             arena.field(qsa_raw_key_field(layer))[recent_block], keys, atol=0, rtol=0

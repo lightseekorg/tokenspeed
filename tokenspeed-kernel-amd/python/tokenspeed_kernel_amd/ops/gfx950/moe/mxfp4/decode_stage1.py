@@ -43,10 +43,7 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.quantize_gluon import (
 
 
 @gluon.constexpr_function
-def _direct_swiglu_split_layout(
-    block_m: int, block_n_full: int, num_warps: int
-) -> gl.constexpr:
-    del block_m, block_n_full
+def _direct_swiglu_split_layout(num_warps: int) -> gl.constexpr:
     threads_per_warp = 64
     return gl.BlockedLayout(
         size_per_thread=[1, 8],
@@ -65,10 +62,7 @@ def _direct_swiglu_reduce(
     OUT_BLOCK_N: gl.constexpr,
 ):
     BLOCK_M: gl.constexpr = acc.shape[0]
-    BLOCK_N_FULL: gl.constexpr = acc.shape[1]
-    split_layout: gl.constexpr = _direct_swiglu_split_layout(
-        BLOCK_M, BLOCK_N_FULL, gl.num_warps()
-    )
+    split_layout: gl.constexpr = _direct_swiglu_split_layout(gl.num_warps())
     acc = gl.convert_layout(acc, split_layout)
     reshaped = acc.reshape((BLOCK_M, OUT_BLOCK_N, 2))
     gate, linear = gl.split(reshaped)

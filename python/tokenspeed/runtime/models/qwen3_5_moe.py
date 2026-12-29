@@ -53,6 +53,7 @@ from tokenspeed.runtime.layers.moe.utils import (
     RoutingMethodType,
     get_all2all_backend,
     get_moe_backend,
+    mega_moe_capacity,
     use_deepep_low_latency,
 )
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
@@ -192,31 +193,6 @@ class Qwen3_5MoeMLP(GatedMLP):
         )
 
 
-def _mxfp4_mega_moe_capacity(mapping: Mapping) -> int:
-    """Bound prefill and speculative verify rows before allocating workspace."""
-    args = global_server_args_dict
-    prefill = int(args.get("chunked_prefill_size") or 0)
-    if prefill <= 0:
-        max_model_len = args["max_model_len"]
-        if max_model_len is None or max_model_len <= 0:
-            raise ValueError(
-                "MXFP4 MegaMoE requires a positive --max-model-len "
-                "when chunked prefill is disabled"
-            )
-        prefill = args["max_prefill_tokens"] + max_model_len
-    verify_tokens = max(int(args.get("speculative_num_draft_tokens") or 1), 1)
-    per_dp_requests = int(args.get("max_num_seqs") or 0) // mapping.attn.dp_size
-    decode_batch = max(
-        per_dp_requests, int(args.get("max_cudagraph_capture_size") or 0)
-    )
-    return max(
-        prefill,
-        int(args.get("prefill_graph_max_tokens") or 0),
-        decode_batch * verify_tokens,
-        1,
-    )
-
-
 class Qwen3_5MoeSparseMoeBlock(nn.Module):
     def __init__(
         self,
@@ -306,7 +282,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
             },
             routing_mode="precomputed_topk" if self.use_mega_moe else None,
             persistent_max_num_tokens_per_gpu=(
-                _mxfp4_mega_moe_capacity(mapping)
+                mega_moe_capacity(mapping.attn.dp_size)
                 if self.use_mega_moe and isinstance(quant_config, Mxfp4Config)
                 else None
             ),
@@ -316,6 +292,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
             renormalize=config.norm_topk_prob,
             use_grouped_topk=False,
             output_format=self.experts.topk_output_format,
+            router_bias_space="score",
         )
         if getattr(config, "shared_expert_intermediate_size", 0) > 0:
             self.shared_expert = Qwen3_5MoeMLP(
@@ -422,6 +399,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
                 num_global_tokens=num_global_tokens,
                 max_num_tokens_per_gpu=max_num_tokens_per_gpu,
                 do_finalize=True,
+                routing_staged=False,
             )
         if shared_output is not None:
             fused_gate_sigmoid_mul_add(
@@ -448,14 +426,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
             and self.mapping.moe.ep_size == 1
         ):
             return None
-        if not (
-            self.experts.plan.get("weight_dtype") == "nvfp4"
-            and self.experts.plan.get("solution") == "flashinfer_trtllm"
-        ):
-            return None
-        # TRT-LLM NVFP4 consumes x_quantized alongside BF16 routing input.
-        # Padded hidden rows still require its own quantizer.
-        if self.experts.gemm2_weights_fp4_shuffled.shape[1] != hidden_states.shape[1]:
+        if not self.experts.plan["linear_nvfp4_input"]:
             return None
         return try_router_gemm_nvfp4(
             hidden_states, self.gate.weight, self.experts.w13_input_scale_quant
@@ -528,6 +499,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
                 max_num_tokens_per_gpu=max_num_tokens_per_gpu,
                 do_finalize=not fuse_finalize,
                 x_quantized=x_quantized,
+                routing_staged=False,
             )
 
         if shared_output is not None:
@@ -605,6 +577,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
             max_num_tokens_per_gpu=max_num_tokens_per_gpu,
             low_latency=use_deepep_low_latency(ctx, self.mapping.attn.dp_size),
             overlap_fn=overlap_fn,
+            routing_staged=False,
         )
 
         if shared_output is not None:

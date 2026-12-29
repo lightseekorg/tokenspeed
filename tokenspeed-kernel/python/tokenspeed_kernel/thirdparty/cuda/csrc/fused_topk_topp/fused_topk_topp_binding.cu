@@ -13,6 +13,11 @@
 #include "tvm_ffi_utils.h"
 #include "fused_topk_topp.h"
 
+static void check_shape(int64_t rows, int64_t vocab) {
+  TVM_FFI_ICHECK(rows >= 0 && rows <= 65535 && vocab > 0 && vocab <= INT32_MAX)
+      << "fused_topk_topp: invalid batch or vocabulary size";
+}
+
 void fused_topk_topp_renorm(
     TensorView probs,
     TensorView top_ks,
@@ -43,14 +48,23 @@ void fused_topk_topp_renorm(
   CHECK_INPUT_TYPE(out, dl_float32);
   CHECK_INPUT_TYPE(workspace, dl_uint8);
 
+  check_shape(probs.size(0), probs.size(1));
   int bs = static_cast<int>(probs.size(0));
   int V = static_cast<int>(probs.size(1));
   TVM_FFI_ICHECK_EQ(top_ks.size(0), bs);
   TVM_FFI_ICHECK_EQ(top_ps.size(0), bs);
   TVM_FFI_ICHECK_EQ(out.size(0), bs);
   TVM_FFI_ICHECK_EQ(out.size(1), V);
+  if (!bs) return;
   TVM_FFI_ICHECK(!in_place_skip || out.data_ptr() == probs.data_ptr())
       << "fused_topk_topp_renorm: in-place skip mode writes probs itself";
+  if (!in_place_skip) {
+    // The compact grid clears out while other CTAs still read probs.
+    const auto src = reinterpret_cast<uintptr_t>(probs.data_ptr());
+    const auto dst = reinterpret_cast<uintptr_t>(out.data_ptr());
+    TVM_FFI_ICHECK((src < dst ? dst - src : src - dst) >= sizeof(float) * bs * V)
+        << "fused_topk_topp: out and probs must not overlap outside in-place mode";
+  }
 
   size_t needed = fused_topk_topp::getWorkspaceSize(bs, V);
   TVM_FFI_ICHECK_GE(static_cast<size_t>(workspace.size(0)), needed)
@@ -86,6 +100,8 @@ void fused_topk_topp_renorm(
 }
 
 int64_t fused_topk_topp_workspace_size(int64_t bs, int64_t V) {
+  check_shape(bs, V);
+  if (!bs) return 0;
   return static_cast<int64_t>(
       fused_topk_topp::getWorkspaceSize(
           static_cast<int32_t>(bs), static_cast<int32_t>(V)));

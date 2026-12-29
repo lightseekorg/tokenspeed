@@ -37,11 +37,17 @@ regular all-reduce's fold) the stages compute:
 Stages:
 
 * aput, 160 tasks (32 columns each, every row): this rank's partial of its
-  columns as plain words to every rank's copy of ``apart``, one flag a task.
-* seam, 160 tasks (32 columns, every row): polls the four ranks' flags of
-  its columns, folds them, applies the post, stores ``res'`` (an output of
-  the launch), publishes ``y`` as words under one flag, and puts its
-  partial sums of ``y^2``, the 24 mixes and ``res'^2`` (``sp``).
+  columns to every rank's copy of ``apart``: up to ``PAIR_ROWS`` (8) rows as
+  tagged pairs (no flag round trip), past them as plain words under one
+  flag a task (half the bytes).
+* seam, 160 tasks (32 columns, every row): takes the ranks' partials of its
+  columns (up to 8 rows by polling the tagged pairs themselves, past them
+  by polling the ranks' flags and then loading the words), folds them,
+  applies the post, stores ``res'`` (an output of the launch), publishes
+  ``y`` as words under one flag (up to ``YP_ROWS`` rows also as tagged
+  pairs, the router's), and puts its partial sums of ``y^2``, the 24 mixes
+  and ``res'^2`` (``sp``). A launch from the attention output takes the
+  partials of ``wob`` (``head.py``) in place of aput's.
 * mix, a task a row: sums the 160 partials in task order and writes the
   FFN sublayer's pre / post / comb mixes (outputs of the launch, read by the
   next layer only).
@@ -59,7 +65,8 @@ attention starts from its input:
   collapse ``y2`` with the FFN pre, and the partial sums of ``y2^2``, the
   next layer's 24 attention mixes and ``res''^2`` (``sp2``). A join task
   runs on its seam task's CTA and reads back that task's ``res'``.
-* amix, a task a row: the next layer's attention mixes from ``sp2``.
+* fmx (the next layer's front), a task a row: that layer's attention mixes
+  from the join's partial sums, which the join also stores to global memory.
 """
 
 from __future__ import annotations
@@ -79,6 +86,10 @@ COLUMNS = gl.constexpr(32)  # columns of a seam task
 # Partial sums a seam task puts a row: y^2, the 24 mixes, then res'^2.
 SP = gl.constexpr(2 + MIXES)
 SINKHORN_ITERS = gl.constexpr(20)
+# Source ranks the peer regions hold (``layer.ffn_plan`` serves no larger
+# group) and 16-row tiles of a launch at most (48 rows).
+MAX_WORLD = gl.constexpr(4)
+MAX_TILES = gl.constexpr(3)
 
 
 def tasks(hidden: int) -> int:
@@ -89,11 +100,14 @@ def tasks(hidden: int) -> int:
 def regions(hidden: int) -> tuple[tuple[str, int], ...]:
     t = tasks(hidden)
     return (
-        # [source rank][H / 2 words] of BF16 partials a row (words)
-        ("apart", 4 * hidden // 4),
-        ("aflag", 4 * t),  # row 0: flag of rank r's task t at r * tasks + t
+        # [source rank][H / 2] BF16 partial words a row, a tagged pair each
+        ("apart", int(MAX_WORLD) * hidden // 2),
+        # row 0: flag of rank r's task t at r * tasks + t (a launch from the
+        # attention output: of 16-row tile i at i * MAX_WORLD * tasks + ..)
+        ("aflag", int(MAX_WORLD) * t * int(MAX_TILES)),
         ("yw", hidden // 4),  # y as BF16 words a row
         ("yflag", t),  # row 0: a flag a seam task
+        ("yp", hidden // 2),  # y as BF16 words a row, a tagged pair each (the router's)
         ("sp", t * int(SP)),  # [task][SP] FP32 partial sums a row
         # The FFN sublayer's mixes a row (pre, post, comb), for the join.
         ("fmx", int(MIXES)),
@@ -105,6 +119,12 @@ def regions(hidden: int) -> tuple[tuple[str, int], ...]:
 
 PEERS = ("apart", "aflag")
 FLAGS = ("aflag",)
+# Up to PAIR_ROWS rows the attention partials travel as tagged pairs (no
+# flag round trip); past them as words under a flag a task (half the bytes).
+PAIR_ROWS = gl.constexpr(8)
+# Up to YP_ROWS rows (``router.SPLIT_ROWS``) the seam also puts y as tagged
+# pairs for the router.
+YP_ROWS = gl.constexpr(16)
 
 
 def stages(bases: dict[str, int], rows: int, hidden: int) -> tuple[Stage, ...]:
@@ -117,25 +137,44 @@ def stages(bases: dict[str, int], rows: int, hidden: int) -> tuple[Stage, ...]:
             t,
             seam,
             reads=("apart", "aflag"),
-            writes=("yw", "yflag", "sp"),
+            writes=("yw", "yflag", "sp", "yp"),
         ),
         Stage("mix", rows, mix, reads=("sp",), writes=("fmx",)),
     )
 
 
 def tail_stages(bases: dict[str, int], rows: int, hidden: int) -> tuple[Stage, ...]:
-    """The join and amix stages of a launch with the next layer's boundary."""
-    join, amix = placement(bases, ("join", "amix"))
+    """Return the join stage of a launch with the next boundary.
+
+    The join stage of a launch with the next layer's boundary (the next
+    layer's front computes the mixes from its partials: :class:`MixOps`).
+    """
+    (join,) = placement(bases, ("join",))
     return (
         Stage(
             "join",
             tasks(hidden),
             join,
-            reads=("mpart", "mflag", "fmx"),
+            reads=("mpart", "mflag", "spart", "sflag", "fmx"),
             writes=("yw2", "yflag2", "sp2"),
         ),
-        Stage("amix", rows, amix, reads=("sp2",)),
     )
+
+
+@aggregate
+class MixOps:
+    """The operands of a front's mix task (fmx).
+
+    A front's mix task (fmx): the layer's attention mixes from the
+    previous launch's join partials. The field names follow :class:`TailOps`.
+    """
+
+    hc_scale: gl.tensor  # FP32 [3]
+    hc_base: gl.tensor  # FP32 [24]
+    pre_out: gl.tensor  # FP32 [R, 4]
+    post_out: gl.tensor  # FP32 [R, 4]
+    comb_out: gl.tensor  # FP32 [R, 4, 4]
+    mix_part: gl.tensor  # FP32 [R, H / 32, SP]
 
 
 @aggregate
@@ -173,6 +212,9 @@ class TailOps:
     x_out: gl.tensor  # BF16 [R, H] the next layer's attention input
     x8_out: gl.tensor  # E4M3 [R, H] its group-32 codes
     x8s_out: gl.tensor  # uint8 [R, H / 32] their UE8M0 exponents
+    tap_out: gl.tensor  # BF16 [R, H] the joined streams' mean (a DSpark tap)
+    # FP32 [R, H / 32, SP] the join's partial sums: the next front's mixes
+    mix_part: gl.tensor
 
 
 @gluon.constexpr_function
@@ -219,9 +261,13 @@ def _cols_to_words(values):
 
 @gluon.jit
 def aput_stage(mb, task, ops, H: gl.constexpr, RANK: gl.constexpr, STAGE: gl.constexpr):
-    """Task ``task`` of aput: words ``16 task ..`` of every row's partial to
-    every rank's ``apart`` (source ``RANK``), then flag ``RANK * tasks +
-    task`` of ``aflag`` on every rank."""
+    """Run task ``task`` of aput: 32 columns of this rank's partial.
+
+    Words ``16 task ..`` of every row's partial go to every rank's ``apart``
+    (source ``RANK``): up to ``PAIR_ROWS`` rows as tagged pairs, which the
+    seam polls themselves (no flag); past them as plain words, then flag
+    ``RANK * tasks + task`` of ``aflag`` on every rank.
+    """
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     RP: gl.constexpr = triton.next_power_of_2(R)
@@ -234,20 +280,35 @@ def aput_stage(mb, task, ops, H: gl.constexpr, RANK: gl.constexpr, STAGE: gl.con
     words = cdna4.buffer_load(
         ops.attn_part, (r * (H // 2))[:, None] + (task * 16 + c)[None, :], mask=live
     )
-    index = (2 * mb.row_offset(r) + RANK * (H // 2))[:, None] + (task * 16 + c)[None, :]
-    for p in gl.static_range(W):
-        mb.store_words_peer("apart", p, index, words, mask=live)
-    mb.raise_flag_peers("aflag", RANK * T + task)
+    if R <= PAIR_ROWS:
+        at = (mb.row_offset(r) + RANK * (H // 2))[:, None] + (task * 16 + c)[None, :]
+        for p in gl.static_range(W):
+            mb.put_peer("apart", p, at, words, mask=live)
+    else:
+        at = (2 * mb.row_offset(r) + RANK * (H // 2))[:, None] + (task * 16 + c)[
+            None, :
+        ]
+        for p in gl.static_range(W):
+            mb.store_words_peer("apart", p, at, words, mask=live)
+        mb.raise_flag_peers("aflag", RANK * T + task)
     mb.stamp(STAGE, trace.END)
 
 
 @gluon.jit
 def seam_stage(
-    mb, task, ops, H: gl.constexpr, STAGE: gl.constexpr, JOIN: gl.constexpr = False
+    mb,
+    task,
+    ops,
+    H: gl.constexpr,
+    STAGE: gl.constexpr,
+    JOIN: gl.constexpr,
+    RES_CACHE: gl.constexpr,
 ):
     """Task ``task`` of seam: columns ``32 task ..`` of every row. With
     ``JOIN`` (``ops`` a :class:`TailOps`), the task of join: the MoE
-    partials, the FFN sublayer's mixes and the join's regions."""
+    partials, the FFN sublayer's mixes and the join's regions. ``RES_CACHE``
+    is the streams' store policy (``.wt`` when the launch reads them back:
+    an Engram write in its tail)."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     RP: gl.constexpr = triton.next_power_of_2(R)
@@ -291,56 +352,61 @@ def seam_stage(
             pre += (gl.load(ops.pre + rc * HC + s)[:, None],)
         for j in gl.static_range(HC * HC):
             comb += (gl.load(ops.comb + rc * (HC * HC) + j)[:, None],)
-    # The mixes' weights of these columns, [partial, stream, column]:
-    # partial 1 + j is mix j (0 and SP - 1 are the squares).
-    ml: gl.constexpr = _mix_layout(gl.num_warps())
-    wj = gl.arange(0, 32, gl.SliceLayout(1, gl.SliceLayout(0, ml)))
-    wc = task * COLUMNS + gl.arange(
-        0, COLUMNS, gl.SliceLayout(0, gl.SliceLayout(0, ml))
-    )
-    wmix = (wj >= 1) & (wj <= MIXES)
-    fn = ()
-    for s in gl.static_range(HC):
-        fn += (
-            gl.load(
-                ops.fn
-                + (gl.minimum(gl.maximum(wj - 1, 0), MIXES - 1) * (HC * H) + s * H)[
-                    :, None
-                ]
-                + wc[None, :],
-                mask=wmix[:, None],
-                other=0.0,
-            ),
-        )
+    fn = load_fn(ops.fn, task, H)
     PART: gl.constexpr = "mpart" if JOIN else "apart"
     YW: gl.constexpr = "yw2" if JOIN else "yw"
     YFLAG: gl.constexpr = "yflag2" if JOIN else "yflag"
     SPR: gl.constexpr = "sp2" if JOIN else "sp"
     if JOIN:
-        # A down task's flag covers 64 columns (experts.DOWN_N) of one row.
+        # A flag covers 64 columns (experts.DOWN_N) of one row; a down task
+        # raises one for each 64 of its columns.
         jl: gl.constexpr = gl.BlockedLayout(
             [1, 1], [16, 4], [gl.num_warps(), 1], [1, 0]
         )
         fr = gl.arange(0, RP, gl.SliceLayout(1, jl))[:, None]
         fs = gl.arange(0, W, gl.SliceLayout(0, jl))[None, :]
         mb.poll_flags("mflag", mb.row_offset(fr) + fs * (H // 64) + task // 2)
-    else:
+        # A flag a shd task (64 columns).
+        mb.poll_flags("sflag", fs * (H // 64) + task // 2 + fr * 0)
+    elif R > PAIR_ROWS:
+        # Every rank's flag (of every 16-row tile: wob's tasks take a tile).
+        TL: gl.constexpr = (R + 15) // 16 if schedule.has_stage(mb.plan, "wob") else 1
+        TP: gl.constexpr = triton.next_power_of_2(TL * W)
         fl: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
-        src = gl.arange(0, W, fl)
-        mb.poll_flags("aflag", src * T + task)
+        f = gl.minimum(gl.arange(0, TP, fl), TL * W - 1)
+        mb.poll_flags("aflag", f // W * (MAX_WORLD * T) + f % W * T + task)
     gl.barrier()
     mb.stamp(STAGE, trace.READY)
     wl: gl.constexpr = _words_layout(gl.num_warps())
     wr = gl.arange(0, RP, gl.SliceLayout(1, wl))
     wc = gl.arange(0, 16, gl.SliceLayout(0, wl))
     total = gl.zeros([RP, COLUMNS], gl.float32, cl)
+    if not JOIN and R <= PAIR_ROWS:
+        # The ranks' partials as tagged pairs: the poll returns them.
+        indices = ()
+        for p in gl.static_range(W):
+            indices += (
+                (mb.row_offset(wr) + p * (H // 2))[:, None] + (task * 16 + wc)[None, :],
+            )
+        parts = mb.poll_many(("apart",) * W, indices)
+        mb.stamp(STAGE, trace.COMPUTED)
     for p in gl.static_range(W):
-        got = mb.load_words(
-            PART,
-            (2 * mb.row_offset(wr) + p * (H // 2))[:, None] + (task * 16 + wc)[None, :],
-        )
+        if JOIN or R > PAIR_ROWS:
+            at = (2 * mb.row_offset(wr) + p * (H // 2))[:, None] + (task * 16 + wc)[
+                None, :
+            ]
+            got = _words_to_cols(mb.load_words(PART, at))
+        else:
+            got = _words_to_cols(parts[p])
+        if JOIN:
+            # The rank's routed and shared partials added and rounded.
+            got = (
+                (got + _words_to_cols(mb.load_words("spart", at)))
+                .to(gl.bfloat16)
+                .to(gl.float32)
+            )
         # Rank order 0, 1, .. from +0.0, as the regular path's fold.
-        total += _words_to_cols(got)
+        total += got
     a = total.to(gl.bfloat16).to(gl.float32)
     # res'[o] = post[o] * a, then an FMA a input stream (mhc_post).
     outs = ()
@@ -355,20 +421,82 @@ def seam_stage(
             ops.res_out,
             (r * (HC * H) + o * H)[:, None] + c[None, :],
             mask=live,
+            cache=RES_CACHE,
         )
+    if JOIN:
+        # The next layer's input tap: the streams' mean (FP32 sum, rounded).
+        tap = (((outs[0] + outs[1]) + outs[2]) + outs[3]) * 0.25
+        cdna4.buffer_store(
+            tap.to(gl.bfloat16), ops.tap_out, (r * H)[:, None] + c[None, :], mask=live
+        )
+    publish(mb, task, outs, pre, fn, YW, YFLAG, SPR, ops.mix_part if JOIN else None)
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def load_fn(fn_ptr, task, H: gl.constexpr):
+    """Load the mixes' weights of a seam task's columns.
+
+    The mixes' weights of seam task ``task``'s columns, a ``[partial,
+    column]`` tile a stream: partial ``1 + j`` is mix ``j`` (0 and ``SP - 1``
+    are the squares).
+    """
+    ml: gl.constexpr = _mix_layout(gl.num_warps())
+    wj = gl.arange(0, 32, gl.SliceLayout(1, gl.SliceLayout(0, ml)))
+    wc = task * COLUMNS + gl.arange(
+        0, COLUMNS, gl.SliceLayout(0, gl.SliceLayout(0, ml))
+    )
+    wmix = (wj >= 1) & (wj <= MIXES)
+    fn = ()
+    for s in gl.static_range(HC):
+        fn += (
+            gl.load(
+                fn_ptr
+                + (gl.minimum(gl.maximum(wj - 1, 0), MIXES - 1) * (HC * H) + s * H)[
+                    :, None
+                ]
+                + wc[None, :],
+                mask=wmix[:, None],
+                other=0.0,
+            ),
+        )
+    return fn
+
+
+@gluon.jit
+def publish(
+    mb,
+    task,
+    outs,
+    pre,
+    fn,
+    YW: gl.constexpr,
+    YFLAG: gl.constexpr,
+    SPR: gl.constexpr,
+    part_out,
+):
+    """Publish a seam task's collapse and partial sums.
+
+    Seam task ``task``'s collapse of the streams ``outs`` (``[RP, 32]``
+    each in :func:`_cols_layout`) with the mixes ``pre``: ``y`` as words
+    under the task's flag (``YW``, ``YFLAG``), and the partial sums of
+    ``y^2``, the 24 mixes (``fn``, from :func:`load_fn`) and the streams'
+    squares (``SPR``), with ``part_out`` also to FP32 ``[R, T, SP]`` in
+    global memory (the next launch's mixes).
+    """
+    R: gl.constexpr = schedule.rows(mb.plan)
+    RP: gl.constexpr = triton.next_power_of_2(R)
+    cl: gl.constexpr = _cols_layout(gl.num_warps())
+    ml: gl.constexpr = _mix_layout(gl.num_warps())
+    wl: gl.constexpr = _words_layout(gl.num_warps())
+    wr = gl.arange(0, RP, gl.SliceLayout(1, wl))
+    wc = gl.arange(0, 16, gl.SliceLayout(0, wl))
     # y = bf16(sum_s pre[s] res'[s]) (mhc_apply_pre's accumulation).
     acc = gl.zeros([RP, COLUMNS], gl.float32, cl)
     for s in gl.static_range(HC):
         # mhc_apply_pre rounds each product before it adds it.
         acc += arithmetic_fence(pre[s] * outs[s])
     y = acc.to(gl.bfloat16).to(gl.float32)
-    mb.store_words(
-        YW,
-        (2 * mb.row_offset(wr))[:, None] + (task * 16 + wc)[None, :],
-        _cols_to_words(y),
-        mask=(wr < R)[:, None],
-    )
-    mb.raise_flag(YFLAG, task)
     # Partial sums: y^2, the 24 mixes and res'^2, one [RP, 32] tile
     # (partial k of row r), put at once.
     sums = gl.zeros([RP, 32], gl.float32, gl.SliceLayout(2, ml))
@@ -392,7 +520,26 @@ def seam_stage(
         sums,
         mask=(pr < R) & (pk < SP),
     )
-    mb.stamp(STAGE, trace.END)
+    if part_out is not None:
+        T: gl.constexpr = schedule.dims(mb.plan).hidden // COLUMNS
+        gl.store(part_out + (pr * T + task) * SP + pk, sums, mask=(pr < R) & (pk < SP))
+    if (YW == "yw") & (R <= YP_ROWS):
+        # y as tagged pairs too: the router polls them.
+        mb.put(
+            "yp",
+            mb.row_offset(wr)[:, None] + (task * 16 + wc)[None, :],
+            _cols_to_words(y),
+            mask=(wr < R)[:, None],
+        )
+    # y under its flag past the sums' put: the norm's wait on the sums does
+    # not queue behind the flag's release.
+    mb.store_words(
+        YW,
+        (2 * mb.row_offset(wr))[:, None] + (task * 16 + wc)[None, :],
+        _cols_to_words(y),
+        mask=(wr < R)[:, None],
+    )
+    mb.raise_flag(YFLAG, task)
 
 
 @gluon.jit
@@ -411,13 +558,15 @@ def mix_stage(
     RMS_EPS: gl.constexpr,
     HC_EPS: gl.constexpr,
     STAGE: gl.constexpr,
-    SPR: gl.constexpr = "sp",
-    PUBLISH: gl.constexpr = False,
+    SPR: gl.constexpr,
+    PUBLISH: gl.constexpr,
+    GLOBAL: gl.constexpr,
 ):
     """The mix task of row ``row`` (``mb`` is the row's view): the FFN
     sublayer's pre / post / comb mixes of ``res'`` (with ``PUBLISH`` also in
-    ``fmx``, for the join). amix is the same task on ``sp2`` with
-    :class:`TailOps`: the next layer's attention mixes of ``res''``."""
+    ``fmx``, for the join). With ``GLOBAL`` (a front's fmx, :class:`MixOps`)
+    it reads the join's partial sums from global memory: the layer's
+    attention mixes of ``res''``."""
     mb.stamp(STAGE, trace.START)
     T: gl.constexpr = H // COLUMNS
     # [T, 32]: a task's partials a row of the tile, SP of 32 used.
@@ -440,7 +589,11 @@ def mix_stage(
     k = gl.arange(0, 32, gl.SliceLayout(0, pl))
     kk = gl.minimum(k, SP - 1)
     tt = gl.minimum(t, T - 1)
-    got = mb.poll(SPR, tt[:, None] * SP + kk[None, :]).to(gl.float32, bitcast=True)
+    if GLOBAL:
+        # The previous launch's join wrote them (``ops.mix_part``).
+        got = gl.load(ops.mix_part + (row * T + tt[:, None]) * SP + kk[None, :])
+    else:
+        got = mb.poll(SPR, tt[:, None] * SP + kk[None, :]).to(gl.float32, bitcast=True)
     got = gl.where((t < T)[:, None], got, 0.0)
     mb.stamp(STAGE, trace.READY)
     # Task order sums (the plan's partials are summed over tasks).

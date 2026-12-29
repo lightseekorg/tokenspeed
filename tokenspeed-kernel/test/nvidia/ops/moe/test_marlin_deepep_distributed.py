@@ -170,6 +170,7 @@ def test_marlin_deepep_matches_replicated_reference() -> None:
         topk_weights=topk_weights,
         topk_ids=topk_ids,
         low_latency=(mode == "low_latency"),
+        routing_staged=False,
     )
 
     assert DeepEPBuffer._buffer is prepared_buffer

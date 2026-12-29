@@ -33,8 +33,8 @@ HIDDEN, LATENT, EXPERTS = 7168, 3584, 896
 # Kimi-K3.1 DSA q_a|kv_a|gate|wk|weights_proj) and o-projection input width (12
 # heads of 128).
 KDA_ROWS, MLA_ROWS, DSA_ROWS, O_PROJ_WIDTH = 6288, 3648, 3808, 1536
-# Decode batches the chain is compiled for; others take the ordinary MoE.
-BATCHES = (*range(1, 9), 16, 32, 64)
+# Token rows the chain's mailboxes hold; larger decode batches take the ordinary MoE.
+MAX_ROWS = 64
 
 
 def supports(

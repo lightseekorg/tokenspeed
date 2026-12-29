@@ -159,3 +159,115 @@ fn groups_reject_a_foreign_rank_and_repeats() {
         (2, 1, &[4, 6][..])
     );
 }
+
+#[test]
+fn an_alive_stalled_peer_times_out_and_the_mesh_cannot_be_reused() {
+    let results = ranks(2, |rank, mesh| {
+        let world = Group::new(0, vec![0, 1], rank).unwrap();
+        mesh.set_operation_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        if rank == 1 {
+            thread::sleep(Duration::from_millis(200));
+            return;
+        }
+        assert!(matches!(
+            mesh.all_gather(&world, b"x"),
+            Err(Error::OperationTimeout(_))
+        ));
+        assert!(matches!(
+            mesh.broadcast_with_timeout(&world, 1, Vec::new(), None),
+            Err(Error::Unusable)
+        ));
+        // Even a local-only operation cannot revive a poisoned sequence space.
+        let local = Group::new(1, vec![rank], rank).unwrap();
+        assert!(matches!(
+            mesh.all_reduce(&local, &[1], Reduce::Sum),
+            Err(Error::Unusable)
+        ));
+    });
+    assert_eq!(results.len(), 2);
+}
+
+#[test]
+fn all_peers_share_one_collective_budget() {
+    ranks(3, |rank, mesh| {
+        let world = Group::new(0, vec![0, 1, 2], rank).unwrap();
+        if rank != 0 {
+            thread::sleep(Duration::from_millis(150 * rank as u64));
+        }
+        let result =
+            mesh.all_gather_with_timeout(&world, &[rank as u8], Some(Duration::from_millis(250)));
+        if rank == 0 {
+            assert!(matches!(result, Err(Error::OperationTimeout(_))));
+        }
+    });
+}
+
+#[test]
+fn intentional_idle_waits_do_not_consume_the_next_active_budget() {
+    let results = ranks(2, |rank, mesh| {
+        let world = Group::new(0, vec![0, 1], rank).unwrap();
+        mesh.set_operation_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        if rank == 0 {
+            thread::sleep(Duration::from_millis(200));
+        }
+        let payload = mesh
+            .broadcast_with_timeout(&world, 0, b"work".to_vec(), None)
+            .unwrap();
+        assert_eq!(payload, b"work");
+        mesh.all_reduce(&world, &[1], Reduce::Sum).unwrap()
+    });
+    assert_eq!(results, [vec![2], vec![2]]);
+}
+
+#[test]
+fn invalid_budgets_do_not_change_the_mesh() {
+    ranks(1, |rank, mesh| {
+        let world = Group::new(0, vec![rank], rank).unwrap();
+        for timeout in [Duration::ZERO, Duration::MAX] {
+            assert!(matches!(
+                mesh.set_operation_timeout(Some(timeout)),
+                Err(Error::InvalidTimeout)
+            ));
+            assert!(matches!(
+                mesh.all_gather_with_timeout(&world, b"x", Some(timeout)),
+                Err(Error::InvalidTimeout)
+            ));
+        }
+        assert_eq!(mesh.all_gather(&world, b"x").unwrap(), [b"x".to_vec()]);
+    });
+}
+
+#[test]
+fn sending_to_a_peer_that_stops_reading_is_bounded() {
+    use std::{io::Read, net::TcpListener};
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = Listener::bind("127.0.0.1").unwrap();
+    let addresses = [
+        silent.local_addr().unwrap().to_string(),
+        format!("127.0.0.1:{}", listener.port().unwrap()),
+    ];
+    let (stop, stopped) = mpsc::channel();
+    let peer = thread::spawn(move || {
+        let (mut stream, _) = silent.accept().unwrap();
+        let mut hello = [0; 12];
+        stream.read_exact(&mut hello).unwrap();
+        // Keep TCP alive but never drain collective frames.
+        let _ = stopped.recv_timeout(Duration::from_secs(5));
+    });
+    let mut mesh = Mesh::connect(1, listener, &addresses, Duration::from_secs(5)).unwrap();
+    let group = Group::new(0, vec![0, 1], 1).unwrap();
+    let result = mesh.broadcast_with_timeout(
+        &group,
+        1,
+        vec![0; 32 << 20],
+        Some(Duration::from_millis(100)),
+    );
+    let _ = stop.send(());
+    peer.join().unwrap();
+    assert!(
+        matches!(result, Err(Error::OperationTimeout(_))),
+        "{result:?}"
+    );
+}

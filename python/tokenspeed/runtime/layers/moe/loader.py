@@ -136,13 +136,17 @@ def _build_default_expert_plan(
     num_experts: int,
     ep_rank: int,
     ep_size: int,
+    num_storage_slots: int | None = None,
 ) -> list[ExpertWeightPlanEntry]:
     # Contiguous ownership: rank r holds logical experts [r*n, (r+1)*n) of
     # every layer. ``_build_placed_expert_plan`` is the placement-aware twin.
-    num_local_experts = _ep_partition(num_experts, ep_rank, ep_size)
+    slots = num_experts if num_storage_slots is None else num_storage_slots
+    if slots < num_experts:
+        raise ValueError("Expert storage cannot be smaller than the logical expert set")
+    num_local_experts = _ep_partition(slots, ep_rank, ep_size)
     start_expert = num_local_experts * ep_rank
     expert_plan: list[ExpertWeightPlanEntry] = []
-    for local_expert_id in range(num_local_experts):
+    for local_expert_id in range(min(num_local_experts, num_experts - start_expert)):
         expert_id = start_expert + local_expert_id
         expert_plan.extend(
             ExpertWeightPlanEntry(
@@ -615,16 +619,25 @@ def build_moe_checkpoint_loader(
     fused_load_style: str = "per_expert",
     transpose_local_tensor_non_bias: bool = False,
     expert_placement: ExpertLocationMetadata | None = None,
+    num_storage_slots: int | None = None,
 ) -> MoECheckpointLoader:
     """Build the loader for a model's routed experts.
 
     Args:
+        num_storage_slots: Equal-shard storage capacity including any unused
+            trailing slots. Only per-expert tensors use this layout.
         expert_placement: The model's expert placement, or None for contiguous
             ownership of ``num_experts`` logical experts. With a placement
             ``num_experts`` is the physical slot count (routed + redundant)
             and each layer's local slots are filled from the logical experts
             the placement assigns them, replicas included.
     """
+    if num_storage_slots is not None and (
+        expert_schema is None
+        or fused_schema is not None
+        or expert_placement is not None
+    ):
+        raise ValueError("Padded storage requires contiguous per-expert checkpoints")
     if expert_placement is not None:
         if num_experts != expert_placement.num_physical_experts:
             raise ValueError(
@@ -646,6 +659,7 @@ def build_moe_checkpoint_loader(
                 num_experts=num_experts,
                 ep_rank=ep_rank,
                 ep_size=ep_size,
+                num_storage_slots=num_storage_slots,
             )
         else:
             expert_plan = _build_placed_expert_plan(

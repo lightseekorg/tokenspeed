@@ -16,8 +16,7 @@ import cutlass.cute as cute
 import torch
 from cutlass import BFloat16, Float32, Int32, Int64, Uint8
 from cutlass.cute.runtime import make_fake_stream
-
-from ..common.host import (
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.host import (
     OprojMailbox,
     fake,
     prepare_shared_carveout,
@@ -25,9 +24,12 @@ from ..common.host import (
     tensor_maps,
     to_cute,
 )
-from ..common.policy import batch_table
-from ..common.twoshot import TwoShot
-from .tail import MoeTail, WaveMoeTail
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.policy import batch_table
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.twoshot import TwoShot
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.moe.tail import (
+    MoeTail,
+    WaveMoeTail,
+)
 
 # MoE tail mailbox tokens (padded decode batches); small-batch front_poll G/W/S rows per
 # parity.

@@ -22,22 +22,29 @@
 
 #include <algorithm>
 #include <array>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <list>
+#include <map>
+#include <memory>
 #include <memory_resource>
 #include <optional>
 #include <span>
 #include <string>
 #include <utility>
+#include <unordered_set>
+#include <vector>
 
 #include "cache/core/cache_types.h"
 #include "cache/core/fixed_slot_resource.h"
 #include "cache/core/prefetch.h"
 #include "cache/prefix/checkpoint_tree.h"
 #include "cache/prefix/flat_pointer_index.h"
+#include "cache/prefix/prefix_mutation.h"
+#include "cache/prefix/subtree_reachability.h"
 #include "cache/prefix/tail_table.h"
 #include "utils.h"
 
@@ -101,10 +108,88 @@ public:
         bool closed;
     };
 
+    struct GroupRouteSummary {
+        // Residency bits are indexed by CacheTier. Disk recovery also accepts Host.
+        std::vector<std::uint8_t> local_mask;
+        std::int32_t dev_prefix{0};
+        std::array<std::int32_t, kNumCacheTiers> last_missing{-1, -1, -1};
+        std::int32_t sink_last_missing_host{-1};
+        std::int32_t sink_last_missing_disk{-1};
+    };
+
+    // Full-page coverage extends the parent's summaries with the local page.
+    // The child counts carry routes that continue through this boundary.
+    struct RouteSummary {
+        std::vector<GroupRouteSummary> groups;
+        std::int32_t boundary_tokens{0};
+        // Pack the route flags so the segment iterator fits without growing every node.
+        bool full_chain : 1 {false};
+        bool history_on_host_or_disk : 1 {false};
+        bool endpoint_ram : 1 {false};
+        bool endpoint_disk : 1 {false};
+        bool ram_route : 1 {false};
+        bool disk_route : 1 {false};
+        std::size_t ram_children{0};
+        std::size_t disk_children{0};
+
+        void ChangeChildRoutes(bool old_ram, bool old_disk, bool new_ram, bool new_disk) noexcept {
+            FatalCheck(ram_children >= old_ram && disk_children >= old_disk, "a route child was not counted");
+            ram_children = ram_children - old_ram + new_ram;
+            disk_children = disk_children - old_disk + new_disk;
+        }
+    };
+
     class Hold;
 
+    struct Node;
+    // All cached groups are prefix-closed. Without a reclaim, the first
+    // block of a boundary in eviction order decides its entire subtree.
+    // The rank fields common to all such blocks drop out of evictionKey.
+    struct DeviceRank {
+        std::uint64_t last_access_epoch{0};
+        std::int32_t position_rank{0};
+        std::uint32_t group_id{0};
+        std::int32_t lcm_block_id{0};
+        std::int32_t slot_index{0};
+
+        auto operator<=>(const DeviceRank&) const noexcept = default;
+    };
+    struct DeviceMember {
+        const CacheBlockRef* block{nullptr};
+        const std::uint64_t* epoch{nullptr};
+        std::int32_t position_rank{0};
+        std::uint32_t group_id{0};
+        std::int32_t page_offset{0};
+
+        DeviceRank Rank() const noexcept {
+            const auto location = (*block)->Location();
+            return DeviceRank{
+                .last_access_epoch = *epoch,
+                .position_rank = position_rank,
+                .group_id = group_id,
+                .lcm_block_id = location.lcm_block_id,
+                .slot_index = location.slot_index,
+            };
+        }
+    };
+    // Keep the blocking reference with the rank so skipping a pinned root
+    // needs neither a separate allocation nor a lookup through the node.
+    struct DeviceSegment {
+        const Node* node{nullptr};
+        const CacheBlockRef* pinned_block{nullptr};
+        std::pmr::vector<DeviceMember> members;
+
+        const CacheBlockRef* LivePin() const noexcept {
+            return pinned_block && !pinned_block->unique() ? pinned_block : nullptr;
+        }
+    };
+    using DeviceOrder = std::pmr::map<DeviceRank, DeviceSegment>;
+
     struct Node {
-        Node(const ContentHash& hash, BoundaryTree& tree) : hash{hash}, tree_{&tree} {}
+        Node(const ContentHash& hash, BoundaryTree& tree)
+            : hash{hash},
+              device_segment_{tree.device_ranking_ ? tree.device_ranking_->order.end() : DeviceOrder::iterator{}},
+              tree_{&tree} {}
 
         // Some group indexes this hash on the Device tier.
         bool OnDevice() const noexcept { return entries_[kDevice] > 0; }
@@ -122,6 +207,24 @@ public:
         bool HasCheckpointBoundaryInSubtree() const noexcept {
             return std::ranges::any_of(checkpoint_boundaries_in_subtree, [](std::int32_t count) { return count > 0; });
         }
+        // Local checkpoint predicates across tier unions.
+        bool HasAnyCheckpoint() const noexcept {
+            return HasCheckpoint(kDevice) || HasCheckpoint(kHost) || HasCheckpoint(kDisk);
+        }
+        bool HasLowerCheckpoint() const noexcept { return HasCheckpoint(kHost) || HasCheckpoint(kDisk); }
+        bool HasHostCheckpoint() const noexcept { return HasCheckpoint(kHost); }
+        // GDS-only subtree reachability tracked via Boolean OR + direct-child counts
+        // (zeroed and unmaintained when BoundaryTree::GdsEnabled() is false):
+        //   HasXInSubtree(u) = SelfX(u) || ChildrenWithX(u) > 0.
+        std::int32_t ChildrenWithAnyCkpt() const noexcept { return children_with_any_ckpt; }
+        std::int32_t ChildrenWithLowerCkpt() const noexcept { return children_with_lower_ckpt; }
+        std::int32_t ChildrenWithHostCkpt() const noexcept { return children_with_host_ckpt; }
+        std::int32_t ChildrenWithDevCkpt() const noexcept { return children_with_dev_ckpt; }
+        bool HasAnyCkptInSubtree() const noexcept { return HasAnyCheckpoint() || children_with_any_ckpt > 0; }
+        bool HasLowerCkptInSubtree() const noexcept { return HasLowerCheckpoint() || children_with_lower_ckpt > 0; }
+        bool HasHostCkptInSubtree() const noexcept { return HasCheckpoint(kHost) || children_with_host_ckpt > 0; }
+        bool IsDeviceCheckpointNode() const noexcept { return OnDevice() && HasAnyCkptInSubtree(); }
+        bool HasDevCkptInSubtree() const noexcept { return IsDeviceCheckpointNode() || children_with_dev_ckpt > 0; }
         // Whether every State checkpoint in this node's subtree lives only on
         // Disk (none left on Device or Host). Any resume at or under this node
         // therefore requires Disk I/O even if History blocks remain on RAM.
@@ -136,9 +239,7 @@ public:
             const std::int32_t self_ram = (HasCheckpoint(kDevice) ? 1 : 0) + (HasCheckpoint(kHost) ? 1 : 0);
             return checkpoint_boundaries_in_subtree[kDevice] + checkpoint_boundaries_in_subtree[kHost] > self_ram;
         }
-        // Coarse trigger for `GetBoundaryEventStatus`'s `state_disk_only` check
-        // so ancestor notifications fire whenever a descendant RAM checkpoint
-        // appears or leaves above a Disk-only interior checkpoint.
+        // Coarse checkpoint residency notification for observers.
         bool MaybeStateDiskOnly() const noexcept {
             return IsStateDiskOnly() ||
                    (!HasRamCheckpointInProperSubtree() && pending_checkpoint_stores_ == 0 && state_entries_[kDisk] > 0);
@@ -157,10 +258,67 @@ public:
         std::int32_t ClosedEntries(std::size_t tier) const noexcept { return closed_entries_[tier]; }
         // The prefix-closed blocks of this hash indexed on both tiers.
         std::int32_t ClosedPairs() const noexcept { return closed_pairs_; }
+        // Entries of this hash indexed on both Host and Disk.
+        std::int32_t DiskHostPairs() const noexcept { return disk_host_pairs_; }
+        // Host entries of this hash currently held outside the index.
+        std::int32_t PinnedHostEntries() const noexcept { return pinned_host_entries_; }
         // The blocks of this hash an eviction write-back has recorded and not
         // settled yet.
         std::int32_t PendingHostStores() const noexcept { return pending_stores_; }
         std::int32_t PendingCheckpointStores() const noexcept { return pending_checkpoint_stores_; }
+
+        std::span<const DeviceMember> DeviceMembers() const noexcept {
+            if (!tree_->device_ranking_ || device_segment_ == tree_->device_ranking_->order.end()) return {};
+            return device_segment_->second.members;
+        }
+
+        // A ranked index entry owns its membership. It borrows the entry's
+        // block and epoch until that entry detaches, before its hold is dropped.
+        void AttachDeviceMember(DeviceMember member) {
+            auto& ranking = *tree_->device_ranking_;
+            if (device_segment_ == ranking.order.end()) {
+                DeviceSegment segment{.node = this, .members = std::pmr::vector<DeviceMember>{&ranking.memory}};
+                segment.members.reserve(static_cast<std::size_t>(tree_->config_.closed_blocks_per_page));
+                segment.members.push_back(member);
+                auto [it, inserted] = ranking.order.emplace(member.Rank(), std::move(segment));
+                FatalCheck(inserted, "a Device block ranks only one boundary");
+                device_segment_ = it;
+                return;
+            }
+            auto& members = device_segment_->second.members;
+            const auto key = [](const DeviceMember& m) { return std::pair{m.group_id, m.page_offset}; };
+            members.insert(std::ranges::lower_bound(members, key(member), {}, key), member);
+            if (member.Rank() < device_segment_->first) rekeyDeviceSegment();
+        }
+
+        void DetachDeviceMember(const CacheBlockRef& block) noexcept {
+            tree_->forgetDevicePins(this);
+            auto& members = device_segment_->second.members;
+            auto member = std::ranges::find(members, &block, &DeviceMember::block);
+            FatalCheck(member != members.end(), "a registered Device block has a boundary member");
+            const bool was_first = member->Rank() == device_segment_->first;
+            members.erase(member);
+            if (members.empty()) {
+                auto& ranking = *tree_->device_ranking_;
+                if (ranking.hint == device_segment_) ranking.hint = ranking.order.end();
+                ranking.order.erase(device_segment_);
+                device_segment_ = ranking.order.end();
+            } else if (was_first) {
+                rekeyDeviceSegment();
+            }
+        }
+
+        // A non-leading member touched past the current minimum cannot
+        // change it. Relocation keeps the epoch, so a moving leader always
+        // reaches the full check, as do ties and demotions.
+        void OnDeviceMemberChange(std::uint64_t epoch, CacheBlockLocation location) noexcept {
+            const DeviceRank& first = device_segment_->first;
+            if (epoch > first.last_access_epoch &&
+                (location.lcm_block_id != first.lcm_block_id || location.slot_index != first.slot_index)) {
+                return;
+            }
+            rekeyDeviceSegment();
+        }
 
         // The node's key in the tree's index, fixed for its lifetime.
         const ContentHash hash;
@@ -187,20 +345,53 @@ public:
         // included, have a checkpoint on that tier (a boundary counts once,
         // however many State groups hold one there).
         std::array<std::int32_t, kNumCacheTiers> checkpoint_boundaries_in_subtree{};
-        // How many children are on the Host (OnHost). A Host leaf -- on the
-        // Host, no child on the Host -- is in the Host leaf list, in the order
-        // it became one.
+        // Direct-child reachability counts for GDS Boolean-OR subtree trackers.
+        std::int32_t children_with_any_ckpt{0};
+        std::int32_t children_with_lower_ckpt{0};
+        std::int32_t children_with_host_ckpt{0};
+        std::int32_t children_with_dev_ckpt{0};
+        // Host leaf list pointers (OnHost && children_on_host == 0).
         std::int32_t children_on_host{0};
         Node* prev_host_leaf{nullptr};
         Node* next_host_leaf{nullptr};
+        // Disk orphan list pointers (OnDisk && !HasAnyCkptInSubtree()).
+        Node* prev_disk_orphan{nullptr};
+        Node* next_disk_orphan{nullptr};
         // Accounting only, bit i for cache group i: an eviction write-back
         // published this hash's blocks of that group on the Host before, so
         // copying one again is a recopy.
         std::uint64_t written_back_group_bits{0};
+        RouteSummary routes;
 
     private:
         friend class BoundaryTree;
         friend class Hold;
+
+        void rekeyDeviceSegment() noexcept {
+            const auto& members = device_segment_->second.members;
+            // Compare the epoch and position before loading the physical
+            // locations. Usually only the winning member needs that lookup.
+            const DeviceMember* first = &members.front();
+            for (const auto& member : std::span{members}.subspan(1)) {
+                if (*member.epoch > *first->epoch) continue;
+                if (*member.epoch < *first->epoch || member.position_rank < first->position_rank ||
+                    (member.position_rank == first->position_rank && member.Rank() < first->Rank())) {
+                    first = &member;
+                }
+            }
+            const auto rank = first->Rank();
+            if (rank == device_segment_->first) return;
+            auto& order = tree_->device_ranking_->order;
+            auto& hint = tree_->device_ranking_->hint;
+            if (hint == device_segment_) hint = order.end();
+            auto handle = order.extract(device_segment_);
+            handle.key() = rank;
+            hint = order.insert(hint, std::move(handle));
+            FatalCheck(hint->second.node == this, "a Device boundary has a unique eviction rank");
+            device_segment_ = hint;
+        }
+
+        DeviceOrder::iterator device_segment_;
 
         // What holds the node, written only through its holds: index entries
         // by tier, and those of State and of prefix-closed groups among them;
@@ -210,11 +401,56 @@ public:
         std::array<std::int32_t, kNumCacheTiers> state_entries_{};
         std::array<std::int32_t, kNumCacheTiers> closed_entries_{};
         std::int32_t closed_pairs_{0};
+        std::int32_t disk_host_pairs_{0};
+        std::int32_t pinned_host_entries_{0};
         std::int32_t pending_stores_{0};
         std::int32_t pending_checkpoint_stores_{0};
         std::int32_t publications_{0};
+        bool locally_dead_or_gap_{false};
         BoundaryTree* tree_;
     };
+
+    void EnableDeviceSegmentRanking() {
+        _assert(node_storage_.empty(), "Device ranking starts before publication");
+        _assert(config_.closed_blocks_per_page > 0, "a ranked Device page needs prefix-closed blocks");
+        device_ranking_.emplace();
+    }
+    bool RanksDeviceSegments() const noexcept { return device_ranking_.has_value(); }
+    const DeviceOrder& RankedDeviceSegments() const noexcept {
+        if (device_ranking_) return device_ranking_->order;
+        static const DeviceOrder empty;
+        return empty;
+    }
+
+    // Borrow one index entry per blocked subtree. Its external owners can
+    // change between admissions, so check the live reference on every hit.
+    const CacheBlockRef* DeviceSubtreePin(const Node* node) const {
+        if (!node || !device_ranking_ || node->device_segment_ == device_ranking_->order.end()) return nullptr;
+        return node->device_segment_->second.LivePin();
+    }
+    bool IsDeviceSubtreePinned(const Node* node) const { return DeviceSubtreePin(node) != nullptr; }
+
+    struct DevicePin {
+        const Node* node{nullptr};
+        const CacheBlockRef* block{nullptr};
+    };
+
+    void RememberDevicePin(DevicePin pin) {
+        if (!device_ranking_) return;
+        // A sibling's release or removal can leave a live pin below an
+        // expired or missing ancestor. Walk past the initial live entries.
+        bool updated = false;
+        for (const Node* node = pin.node; node && node->device_segment_ != device_ranking_->order.end();
+             node = node->parent) {
+            auto& segment = node->device_segment_->second;
+            if (segment.LivePin()) {
+                if (updated) break;
+                continue;
+            }
+            segment.pinned_block = pin.block;
+            updated = true;
+        }
+    }
 
     // One holder's claim on one node: while it lives the node stays, and what
     // it stands for -- an index entry, an eviction write-back on its way to the
@@ -237,6 +473,15 @@ public:
         // the same key too (PrefixCacheIndex's common entries). Ignored by an
         // empty hold.
         void SetPaired(bool paired) noexcept;
+        // For a Host entry: whether the Disk tier also indexes the same key.
+        void SetDiskPaired(bool paired) noexcept;
+        // For a Host entry: pointer to the node's pinned Host entry counter,
+        // bound to the entry's CacheBlockControl for the entry's lifetime
+        // (null when empty or not a Host entry).
+        std::int32_t* HostPinnedCounter() noexcept {
+            return (node_ != nullptr && kind_ == Kind::kEntry && tier_ == kHost) ? &node_->pinned_host_entries_
+                                                                                 : nullptr;
+        }
         // Drops the claim now and leaves the hold empty.
         void reset() noexcept;
 
@@ -256,24 +501,50 @@ public:
         bool closed_{false};
         // Counted among the node's prefix-closed blocks on both tiers.
         bool paired_{false};
+        // Counted among the node's Host entries also indexed on Disk.
+        bool disk_paired_{false};
     };
 
     // `checkpoints` (null: none) receives every change of a State
     // checkpoint's residency; it must outlive every hold.
     BoundaryTree(Config config, CheckpointTree* checkpoints) : config_{config}, checkpoints_{checkpoints} {}
 
+    void SetGdsEnabled(bool enabled) {
+        _assert(!invalidating_disk_entries_, "cannot toggle GDS tracking during bulk Disk invalidation");
+        if (gds_enabled_ == enabled) {
+            return;
+        }
+        gds_enabled_ = enabled;
+        if (gds_enabled_) {
+            rebuildGdsSubtreeState();
+        } else {
+            clearGdsSubtreeState();
+        }
+    }
+    bool GdsEnabled() const noexcept { return gds_enabled_; }
     CheckpointTree* GdsCheckpoints() const {
         return checkpoints_ && checkpoints_->GdsEnabled() ? checkpoints_ : nullptr;
     }
+    PrefixMutationSink* PrefixMutations() const noexcept {
+        return checkpoints_ ? checkpoints_->PrefixMutations() : nullptr;
+    }
 
-    // Called with a node's hash whenever its closed Host or Disk entries
-    // change, as a block of it is registered on or leaves either tier (the
-    // KV event stream reconciles that boundary's residency there). It runs
-    // inside a hold's release, so it must not throw.
+    // Reports Host and Disk history rows and, with a Disk tier, auxiliary
+    // rows on all three tiers. Ancestor checkpoint notifications carry only
+    // a residency hint. Route coverage tracks direct mutations separately.
+    // The observer runs inside hold release and must not throw.
     using LowerTierEntriesObserver = std::function<void(const ContentHash&)>;
     void SetLowerTierEntriesObserver(LowerTierEntriesObserver observer) {
         lower_tier_entries_observer_ = std::move(observer);
     }
+    // Observer notified whenever a Disk checkpoint's GDS eligibility changes:
+    // state_removed == true when a node loses its last Disk State entry;
+    // state_removed == false when a Disk checkpoint becomes a leaf (any-tier subtree count drops to 1)
+    // or gains/loses a Device/Host State copy.
+    using DiskGdsObserver = std::function<void(const Node&, bool state_removed)>;
+    void SetDiskGdsObserver(DiskGdsObserver observer) { disk_gds_observer_ = std::move(observer); }
+    bool HasDiskGdsObserver() const noexcept { return static_cast<bool>(disk_gds_observer_); }
+    const Node* FirstDiskOrphan() const noexcept { return first_disk_orphan_; }
     // Nodes and holds point at the tree, and nodes and the index at each
     // other's storage: a copy or a move would leave them pointing at the
     // original.
@@ -318,9 +589,11 @@ public:
         auto first_page_to_link = static_cast<std::size_t>(completed.first_new_prefix_page);
         for (; first_page_to_link > 0; --first_page_to_link) {
             parent = Find(ContentHash{page_hashes[first_page_to_link - 1]});
-            if (parent != nullptr && (parent->parent != nullptr || first_page_to_link == 1)) {
+            if (parent != nullptr && parent->boundary_tokens > 0 &&
+                (parent->parent != nullptr || first_page_to_link == 1)) {
                 break;
             }
+            parent = nullptr;
         }
         for (std::size_t page = first_page_to_link; page < page_hashes.size(); ++page) {
             parent = &findOrAdd(ContentHash{page_hashes[page]}, parent,
@@ -357,7 +630,28 @@ public:
     }
 
     // The oldest root; next_sibling walks the rest.
+    Node* FirstRoot() { return first_root_; }
     const Node* FirstRoot() const { return first_root_; }
+
+    struct RouteChanges {
+        std::unordered_set<ContentHash> subtrees;
+        std::unordered_set<ContentHash> endpoints;
+        std::unordered_set<ContentHash> parents;
+    };
+    // The first drain enables tracking for subsequent mutations.
+    void TakeRouteChanges(RouteChanges& out) noexcept {
+        track_routes_ = true;
+        if (!out.subtrees.empty()) out.subtrees.clear();
+        if (!out.endpoints.empty()) out.endpoints.clear();
+        if (!out.parents.empty()) out.parents.clear();
+        using std::swap;
+        swap(out, route_changes_);
+    }
+    RouteChanges TakeRouteChanges() {
+        RouteChanges out;
+        TakeRouteChanges(out);
+        return out;
+    }
     // The oldest Host leaf; next_host_leaf walks the rest.
     const Node* FirstHostLeaf() const { return first_host_leaf_; }
 
@@ -417,6 +711,11 @@ public:
         return false;
     }
 
+    // Whether any node in the tree is locally a gap, an unhinted tail, or
+    // checkpointless (with PendingHostStores() == 0). When false, no node in
+    // the tree can be dead under HostCopiesBeforeDirty.
+    bool HasDeadOrGapNodes() const noexcept { return locally_dead_or_gap_nodes_ > 0; }
+
     std::size_t Size() const { return nodes_.size(); }
 
     // The published tail boundaries. A tail's hint leaves with its node.
@@ -424,7 +723,16 @@ public:
     // TailTable::Add: the tail the per-prior cap dropped, if any.
     std::optional<TailTable::Tail> RecordTail(const ContentHash& prior, std::int32_t tail_tokens,
                                               const ContentHash& hash) {
-        return tails_.Add(prior, tail_tokens, hash);
+        std::optional<TailTable::Tail> dropped = tails_.Add(prior, tail_tokens, hash);
+        if (Node* added = Find(hash)) {
+            refreshDeadFlag(*added);
+        }
+        if (dropped) {
+            if (Node* evicted = Find(dropped->hash)) {
+                refreshDeadFlag(*evicted);
+            }
+        }
+        return dropped;
     }
     bool TouchTail(const ContentHash& hash) { return tails_.Touch(hash); }
 
@@ -451,17 +759,53 @@ public:
     }
     void ClearDeadCandidates() { dead_candidates_.clear(); }
 
+    // Bulk Disk invalidation drops every Disk checkpoint. Clear the subtree
+    // counts once so releasing each hold need not revisit its ancestors.
+    template <typename Invalidate>
+    void InvalidateDiskEntries(const Invalidate& invalidate) {
+        if (config_.num_state_groups == 0) {
+            invalidate();
+            return;
+        }
+        if (gds_enabled_) {
+            clearGdsSubtreeState();
+        }
+        for (auto& node : node_storage_) {
+            node.checkpoint_boundaries_in_subtree[kDisk] = 0;
+            refreshDeadFlag(node);
+        }
+        struct RestoreCounting {
+            bool& invalidating;
+            ~RestoreCounting() { invalidating = false; }
+        };
+        invalidating_disk_entries_ = true;
+        {
+            const RestoreCounting restore{invalidating_disk_entries_};
+            invalidate();
+        }
+        if (gds_enabled_) {
+            rebuildGdsSubtreeState();
+        }
+    }
+
     // After a cache clear dropped every holder: no node is left, and the tail
     // hints no node backs (a tail published with nothing registered under it)
     // and the queued candidates go too.
     void ClearAfterCacheClear() {
         _assert(nodes_.empty(), "a cleared cache leaves no boundary node behind");
+        _assert(locally_dead_or_gap_nodes_ == 0, "a cleared cache leaves no dead/gap boundary count");
+        _assert(first_disk_orphan_ == nullptr && last_disk_orphan_ == nullptr,
+                "a cleared cache leaves no disk orphan behind");
         tails_.Clear();
         dead_candidates_.clear();
+        if (!route_changes_.subtrees.empty()) route_changes_.subtrees.clear();
+        if (!route_changes_.endpoints.empty()) route_changes_.endpoints.clear();
+        if (!route_changes_.parents.empty()) route_changes_.parents.clear();
     }
 
 private:
     static bool isHostLeaf(const Node& node) noexcept { return node.OnHost() && node.children_on_host == 0; }
+    static bool isDiskOrphan(const Node& node) noexcept { return node.OnDisk() && !node.HasAnyCkptInSubtree(); }
     static bool unheld(const Node& node) noexcept {
         return node.entries_[kDevice] == 0 && node.entries_[kHost] == 0 && node.entries_[kDisk] == 0 &&
                node.pending_stores_ == 0 && node.publications_ == 0;
@@ -477,18 +821,35 @@ private:
     // carries every mark that flips on: a checkpoint into each ancestor's
     // count, Host presence into the parent's count and the Host leaf list,
     // duplicate membership into the tree's count. Returns whether a
-    // checkpoint mark flipped.
+    // checkpoint mark flipped. Route hash-table insertions follow the
+    // scheduler's OOM-abort policy.
     bool apply(const Hold& hold, std::int32_t delta) noexcept {
         Node& node = *hold.node_;
+        if (track_routes_ && hold.kind_ != Hold::Kind::kPublication) {
+            if (hold.state_) {
+                route_changes_.endpoints.insert(node.hash);
+            } else {
+                route_changes_.subtrees.insert(node.hash);
+            }
+        }
         if (hold.kind_ == Hold::Kind::kEntry && hold.tier_ == kDevice && !hold.state_ && !hold.paired_) {
             // A Device entry that is no State checkpoint and pairs with no
             // Host copy counts in no checkpoint, Host or duplicate mark: none
-            // flips, and only its own counts change.
+            // flips, and only its own counts (and live-Device child tracking
+            // when GDS is enabled and OnDevice() flips) change.
+            const bool flips_on_device = (delta > 0) ? (node.entries_[kDevice] == 0) : (node.entries_[kDevice] == 1);
+            const bool track_dev_ckpt = gds_enabled_ && !invalidating_disk_entries_ && flips_on_device;
+            const bool had_dev_ckpt = track_dev_ckpt && node.HasDevCkptInSubtree();
             node.entries_[kDevice] += delta;
             node.closed_entries_[kDevice] += hold.closed_ ? delta : 0;
             FatalCheck(node.entries_[kDevice] >= 0 && node.closed_entries_[kDevice] >= 0,
                        "a boundary node lost a holder it did not have");
-            if (config_.has_disk_tier && !hold.closed_ && node.entries_[kDisk] > 0 && lower_tier_entries_observer_) {
+            if (track_dev_ckpt) {
+                auto trait = devCkptTrait();
+                subtree_or::PropagateFlip(trait, &node, had_dev_ckpt);
+            }
+            refreshDeadFlag(node);
+            if (config_.has_disk_tier && !hold.closed_ && lower_tier_entries_observer_) {
                 lower_tier_entries_observer_(node.hash);
             }
             return false;
@@ -500,8 +861,14 @@ private:
             moves_checkpoint ? CheckpointResidency(node) : CheckpointTree::Residency{};
         const std::array<bool, kNumCacheTiers> had_checkpoint{node.HasCheckpoint(kDevice), node.HasCheckpoint(kHost),
                                                               node.HasCheckpoint(kDisk)};
+        const bool track_gds = gds_enabled_ && !invalidating_disk_entries_;
+        const bool old_has_any = track_gds && node.HasAnyCkptInSubtree();
+        const bool old_has_lower = track_gds && node.HasLowerCkptInSubtree();
+        const bool old_has_host = track_gds && node.HasHostCkptInSubtree();
+        const bool old_has_dev = track_gds && node.HasDevCkptInSubtree();
         const bool was_on_host = node.OnHost();
         const bool was_host_leaf = isHostLeaf(node);
+        const bool was_disk_orphan = track_gds && isDiskOrphan(node);
         const bool had_duplicate = node.HasHostKvDuplicate();
         switch (hold.kind_) {
             case Hold::Kind::kEntry:
@@ -509,16 +876,16 @@ private:
                 node.state_entries_[hold.tier_] += hold.state_ ? delta : 0;
                 node.closed_entries_[hold.tier_] += hold.closed_ ? delta : 0;
                 node.closed_pairs_ += hold.paired_ ? delta : 0;
-                if (((hold.tier_ != kDevice && (hold.closed_ || config_.has_disk_tier)) ||
-                     (hold.state_ && config_.has_disk_tier)) &&
-                    lower_tier_entries_observer_) {
+                node.disk_host_pairs_ += hold.disk_paired_ ? delta : 0;
+                if ((hold.tier_ != kDevice || (hold.state_ && config_.has_disk_tier)) && lower_tier_entries_observer_) {
                     lower_tier_entries_observer_(node.hash);
                 }
                 break;
             case Hold::Kind::kPendingStore:
                 node.pending_stores_ += delta;
                 node.pending_checkpoint_stores_ += hold.state_ ? delta : 0;
-                if (config_.has_disk_tier && (hold.state_ || node.entries_[kDisk] > 0) &&
+                if (((config_.has_disk_tier && (hold.state_ || node.entries_[kDisk] > 0)) ||
+                     node.OnHost() != was_on_host) &&
                     lower_tier_entries_observer_) {
                     lower_tier_entries_observer_(node.hash);
                 }
@@ -528,7 +895,8 @@ private:
                 break;
         }
         FatalCheck(node.entries_[hold.tier_] >= 0 && node.state_entries_[hold.tier_] >= 0 &&
-                       node.closed_entries_[hold.tier_] >= 0 && node.closed_pairs_ >= 0 && node.pending_stores_ >= 0 &&
+                       node.closed_entries_[hold.tier_] >= 0 && node.closed_pairs_ >= 0 && node.disk_host_pairs_ >= 0 &&
+                       node.pinned_host_entries_ >= 0 && node.pending_stores_ >= 0 &&
                        node.pending_checkpoint_stores_ >= 0 && node.publications_ >= 0,
                    "a boundary node lost a holder it did not have");
         bool checkpoint_flipped = false;
@@ -538,17 +906,40 @@ private:
                 checkpoint_flipped = true;
             }
         }
+        if (track_gds) {
+            updateDiskOrphanList(node, was_disk_orphan);
+            const std::int32_t any_delta = (node.HasAnyCkptInSubtree() ? 1 : 0) - (old_has_any ? 1 : 0);
+            const std::int32_t lower_delta = (node.HasLowerCkptInSubtree() ? 1 : 0) - (old_has_lower ? 1 : 0);
+            const std::int32_t host_delta = (node.HasHostCkptInSubtree() ? 1 : 0) - (old_has_host ? 1 : 0);
+            const std::int32_t dev_delta = (node.HasDevCkptInSubtree() ? 1 : 0) - (old_has_dev ? 1 : 0);
+            if ((any_delta | lower_delta | host_delta) != 0) {
+                propagateGdsFromParent(node.parent, any_delta, lower_delta, host_delta, dev_delta,
+                                       /*notify_disk_observer=*/true);
+            } else if (dev_delta != 0) {
+                auto trait = devCkptTrait();
+                subtree_or::PropagateFlip(trait, &node, old_has_dev);
+            }
+        }
         if (node.OnHost() != was_on_host) {
             carryHostPresence(node, was_host_leaf);
         }
         if (node.HasHostKvDuplicate() != had_duplicate) {
             host_kv_duplicates_ += had_duplicate ? -1 : 1;
         }
+        refreshDeadFlag(node);
         // A hold's release runs in destructors, so the CheckpointTree's checks
         // on this path are fatal checks, like the ones above.
         if (moves_checkpoint) {
             if (const CheckpointTree::Residency residency = CheckpointResidency(node); residency != had_residency) {
                 checkpoints_->Update(node.hash, residency);
+            }
+        }
+        if (gds_enabled_ && disk_gds_observer_ && !invalidating_disk_entries_) {
+            if (had_checkpoint[kDisk] && !node.HasCheckpoint(kDisk)) {
+                disk_gds_observer_(node, /*state_removed=*/true);
+            } else if (node.HasCheckpoint(kDisk) && (had_checkpoint[kDevice] != node.HasCheckpoint(kDevice) ||
+                                                     had_checkpoint[kHost] != node.HasCheckpoint(kHost))) {
+                disk_gds_observer_(node, /*state_removed=*/false);
             }
         }
         return checkpoint_flipped;
@@ -558,12 +949,14 @@ private:
     // under leaves, then each parent it leaves so. Under queue_dead_candidates
     // it queues the node the walk stops at when a checkpoint mark flipped or a
     // node left and no checkpoint boundary is under it any more, and the
-    // released node when it is a gap.
+    // released node when it is a gap. Route hash-table insertions during
+    // release and erase follow the scheduler's OOM-abort policy.
     void release(Hold& hold) noexcept {
         Node& node = *hold.node_;
         bool checkpoint_flipped_or_node_removed = apply(hold, -1);
         hold.node_ = nullptr;
         hold.paired_ = false;
+        hold.disk_paired_ = false;
         bool is_gap = config_.has_prefix_closed_groups && !node.HasClosedEntries() && node.pending_stores_ == 0;
         Node* current = &node;
         while (unheld(*current) && current->first_child == nullptr) {
@@ -592,6 +985,27 @@ private:
         }
     }
 
+    void changeDiskPairs(Node& node, std::int32_t delta) noexcept {
+        node.disk_host_pairs_ += delta;
+        FatalCheck(node.disk_host_pairs_ >= 0, "a boundary node lost a disk-host pair it did not have");
+    }
+
+    bool isLocallyDeadOrGap(const Node& node) const noexcept {
+        return node.pending_stores_ == 0 && ((config_.has_prefix_closed_groups && !node.HasClosedEntries()) ||
+                                             (node.tail_tokens > 0 && !tails_.Contains(node.hash)) ||
+                                             (config_.num_state_groups > 0 && !node.HasCheckpointBoundaryInSubtree()));
+    }
+
+    void refreshDeadFlag(Node& node) noexcept {
+        const bool now = isLocallyDeadOrGap(node);
+        if (now == node.locally_dead_or_gap_) {
+            return;
+        }
+        node.locally_dead_or_gap_ = now;
+        locally_dead_or_gap_nodes_ += now ? 1 : -1;
+        FatalCheck(locally_dead_or_gap_nodes_ >= 0, "dead/gap boundary node count underflowed");
+    }
+
     // The node of `hash`. A new one is the last child of `parent` (null:
     // none); an existing one keeps its links and boundary, unless it was
     // started without a known parent: a publication through its hash gives
@@ -609,6 +1023,17 @@ private:
             if (node.boundary_tokens == 0 && boundary_tokens > 0) {
                 node.boundary_tokens = boundary_tokens;
                 node.tail_tokens = tail_tokens;
+                refreshDeadFlag(node);
+                if (track_routes_) route_changes_.subtrees.insert(node.hash);
+                if (auto* sink = PrefixMutations()) {
+                    sink->Emit(PrefixMutationEvent{
+                        .kind = PrefixMutationKind::kBoundaryLink,
+                        .hash = node.hash,
+                        .parent = node.parent ? node.parent->hash : ContentHash{},
+                        .tokens = node.boundary_tokens,
+                        .tail_tokens = node.tail_tokens,
+                    });
+                }
             }
             return node;
         }
@@ -622,10 +1047,15 @@ private:
         node.parent = parent;
         node.boundary_tokens = boundary_tokens;
         node.tail_tokens = tail_tokens;
+        if (track_routes_) route_changes_.subtrees.insert(node.hash);
         if (parent != nullptr) {
             node.prev_sibling = parent->last_child;
             (parent->last_child != nullptr ? parent->last_child->next_sibling : parent->first_child) = &node;
             parent->last_child = &node;
+            parent->routes.ChangeChildRoutes(false, false, node.routes.ram_route, node.routes.disk_route);
+            if (track_routes_ && (node.routes.ram_route || node.routes.disk_route)) {
+                route_changes_.parents.insert(parent->hash);
+            }
             // A new node has no checkpoint boundary under it and is not on the
             // Host, so linking it touches its parent alone. A node started
             // without a known parent may have both: its subtree's checkpoint
@@ -642,8 +1072,19 @@ private:
                     for (const std::size_t tier : kTiers) {
                         ancestor->checkpoint_boundaries_in_subtree[tier] += node.checkpoint_boundaries_in_subtree[tier];
                     }
+                    refreshDeadFlag(*ancestor);
                     if (notify && ancestor->MaybeStateDiskOnly() != was_maybe_disk_only) {
                         lower_tier_entries_observer_(ancestor->hash);
+                    }
+                }
+                if (gds_enabled_ && !invalidating_disk_entries_) {
+                    const std::int32_t any_delta = node.HasAnyCkptInSubtree() ? 1 : 0;
+                    const std::int32_t lower_delta = node.HasLowerCkptInSubtree() ? 1 : 0;
+                    const std::int32_t host_delta = node.HasHostCkptInSubtree() ? 1 : 0;
+                    const std::int32_t dev_delta = node.HasDevCkptInSubtree() ? 1 : 0;
+                    if ((any_delta | lower_delta | host_delta | dev_delta) != 0) {
+                        propagateGdsFromParent(parent, any_delta, lower_delta, host_delta, dev_delta,
+                                               /*notify_disk_observer=*/false);
                     }
                 }
                 if (node.OnHost()) {
@@ -657,11 +1098,25 @@ private:
             (last_root_ != nullptr ? last_root_->next_sibling : first_root_) = &node;
             last_root_ = &node;
         }
+        refreshDeadFlag(node);
+        if (auto* sink = PrefixMutations()) {
+            sink->Emit(PrefixMutationEvent{
+                .kind = PrefixMutationKind::kBoundaryLink,
+                .hash = node.hash,
+                .parent = parent ? parent->hash : ContentHash{},
+                .tokens = node.boundary_tokens,
+                .tail_tokens = node.tail_tokens,
+            });
+        }
         return node;
     }
 
     // A checkpoint boundary appeared (+1) or went (-1) at `node` on `tier`.
     void countCheckpointBoundary(Node& node, std::size_t tier, std::int32_t delta) noexcept {
+        if (tier == kDisk && invalidating_disk_entries_) {
+            FatalCheck(delta == -1, "bulk Disk invalidation only removes checkpoints");
+            return;
+        }
         const bool notify =
             config_.num_state_groups > 0 && config_.has_disk_tier && static_cast<bool>(lower_tier_entries_observer_);
         for (Node* ancestor = &node; ancestor != nullptr; ancestor = ancestor->parent) {
@@ -669,6 +1124,7 @@ private:
             ancestor->checkpoint_boundaries_in_subtree[tier] += delta;
             FatalCheck(ancestor->checkpoint_boundaries_in_subtree[tier] >= 0,
                        "a subtree holds a negative number of checkpoint boundaries");
+            refreshDeadFlag(*ancestor);
             if (notify && ancestor->MaybeStateDiskOnly() != was_maybe_disk_only) {
                 lower_tier_entries_observer_(ancestor->hash);
             }
@@ -707,11 +1163,170 @@ private:
         node.next_host_leaf = nullptr;
     }
 
+    void updateDiskOrphanList(Node& node, bool was_disk_orphan) noexcept {
+        const bool now_disk_orphan = isDiskOrphan(node);
+        if (now_disk_orphan == was_disk_orphan) {
+            return;
+        }
+        if (now_disk_orphan) {
+            node.prev_disk_orphan = last_disk_orphan_;
+            (last_disk_orphan_ != nullptr ? last_disk_orphan_->next_disk_orphan : first_disk_orphan_) = &node;
+            last_disk_orphan_ = &node;
+            return;
+        }
+        (node.prev_disk_orphan != nullptr ? node.prev_disk_orphan->next_disk_orphan : first_disk_orphan_) =
+            node.next_disk_orphan;
+        (node.next_disk_orphan != nullptr ? node.next_disk_orphan->prev_disk_orphan : last_disk_orphan_) =
+            node.prev_disk_orphan;
+        node.prev_disk_orphan = nullptr;
+        node.next_disk_orphan = nullptr;
+    }
+
+    void clearGdsSubtreeState() noexcept {
+        first_disk_orphan_ = nullptr;
+        last_disk_orphan_ = nullptr;
+        for (auto& node : node_storage_) {
+            node.children_with_any_ckpt = 0;
+            node.children_with_lower_ckpt = 0;
+            node.children_with_host_ckpt = 0;
+            node.children_with_dev_ckpt = 0;
+            node.prev_disk_orphan = nullptr;
+            node.next_disk_orphan = nullptr;
+        }
+    }
+
+    // Generic field-adapter trait for independent OR reachability fields on BoundaryTree::Node.
+    template <auto SelfMethod, std::int32_t Node::*ChildField>
+    struct NodeOrTrait {
+        const char* underflow_msg;
+
+        Node* Parent(Node* n) const noexcept { return n->parent; }
+        bool Valid(Node* n) const noexcept { return n != nullptr; }
+        bool Self(Node* n) const noexcept { return (n->*SelfMethod)(); }
+        std::int32_t ChildCount(Node* n) const noexcept { return n->*ChildField; }
+        subtree_or::ChildCountChange AddChildDelta(Node* n, std::int32_t delta) const noexcept {
+            const std::int32_t old_count = n->*ChildField;
+            const std::int32_t new_count = old_count + delta;
+            FatalCheck(new_count >= 0, underflow_msg);
+            n->*ChildField = new_count;
+            return {old_count, new_count};
+        }
+    };
+
+    using LowerCkptTrait = NodeOrTrait<&Node::HasLowerCheckpoint, &Node::children_with_lower_ckpt>;
+    using HostCkptTrait = NodeOrTrait<&Node::HasHostCheckpoint, &Node::children_with_host_ckpt>;
+    using DevCkptTrait = NodeOrTrait<&Node::IsDeviceCheckpointNode, &Node::children_with_dev_ckpt>;
+
+    static LowerCkptTrait lowerCkptTrait() noexcept {
+        return LowerCkptTrait{"a boundary node has a negative count of children with lower-tier checkpoints"};
+    }
+    static HostCkptTrait hostCkptTrait() noexcept {
+        return HostCkptTrait{"a boundary node has a negative count of children with host checkpoints"};
+    }
+    static DevCkptTrait devCkptTrait() noexcept {
+        return DevCkptTrait{"a boundary node has a negative count of children with device checkpoints"};
+    }
+
+    // Fused single-pass lockstep upward propagation for all four GDS OR reachability
+    // dimensions (`any`, `lower`, `host`, `dev`). Keeping them in one ancestor walk
+    // handles the coupling `IsDeviceCheckpointNode(u) = OnDevice(u) && HasAnyCkptInSubtree(u)`
+    // while touching each ancestor's cache line once even on unbranched worst-case flips.
+    void propagateGdsFromParent(Node* start_parent, std::int32_t any_delta, std::int32_t lower_delta,
+                                std::int32_t host_delta, std::int32_t dev_delta, bool notify_disk_observer) noexcept {
+        auto lower_trait = lowerCkptTrait();
+        auto host_trait = hostCkptTrait();
+        Node* disk_leaf_promoted = nullptr;
+        for (Node* anc = start_parent; anc != nullptr && (any_delta | lower_delta | host_delta | dev_delta) != 0;
+             anc = anc->parent) {
+            if ((any_delta | dev_delta) != 0) {
+                const bool had_any = anc->HasAnyCkptInSubtree();
+                const bool had_dev = anc->HasDevCkptInSubtree();
+                const bool was_disk_orphan = isDiskOrphan(*anc);
+                if (any_delta != 0) {
+                    const std::int32_t old_any_children = anc->children_with_any_ckpt;
+                    anc->children_with_any_ckpt += any_delta;
+                    FatalCheck(anc->children_with_any_ckpt >= 0,
+                               "a boundary node has a negative count of children with any-tier checkpoints");
+                    if (notify_disk_observer && disk_gds_observer_ && old_any_children == 1 &&
+                        anc->children_with_any_ckpt == 0 && anc->state_entries_[kDisk] > 0) {
+                        disk_leaf_promoted = anc;
+                    }
+                }
+                if (dev_delta != 0) {
+                    anc->children_with_dev_ckpt += dev_delta;
+                    FatalCheck(anc->children_with_dev_ckpt >= 0,
+                               "a boundary node has a negative count of children with device checkpoints");
+                }
+                const bool now_any = anc->HasAnyCkptInSubtree();
+                if (now_any != had_any) {
+                    updateDiskOrphanList(*anc, was_disk_orphan);
+                }
+                const bool now_dev = anc->HasDevCkptInSubtree();
+                any_delta = (now_any ? 1 : 0) - (had_any ? 1 : 0);
+                dev_delta = (now_dev ? 1 : 0) - (had_dev ? 1 : 0);
+            }
+            if (lower_delta != 0) {
+                lower_delta = subtree_or::ApplyParentStep(lower_trait, anc, lower_delta);
+            }
+            if (host_delta != 0) {
+                host_delta = subtree_or::ApplyParentStep(host_trait, anc, host_delta);
+            }
+        }
+        if (disk_leaf_promoted != nullptr) {
+            disk_gds_observer_(*disk_leaf_promoted, /*state_removed=*/false);
+        }
+    }
+
+    // Recomputes all four OR subtree reachability counters and the Disk orphan list
+    // via a stackless O(N) post-order traversal with O(1) extra space.
+    void rebuildGdsSubtreeState() noexcept {
+        clearGdsSubtreeState();
+        for (Node* root = first_root_; root != nullptr; root = root->next_sibling) {
+            Node* cur = root;
+            Node* prev = nullptr;
+            while (cur != nullptr) {
+                if (prev == cur->parent) {
+                    if (cur->first_child != nullptr) {
+                        prev = cur;
+                        cur = cur->first_child;
+                        continue;
+                    }
+                } else if (prev != nullptr && prev->next_sibling != nullptr) {
+                    Node* next = prev->next_sibling;
+                    prev = cur;
+                    cur = next;
+                    continue;
+                }
+                if (isDiskOrphan(*cur)) {
+                    updateDiskOrphanList(*cur, /*was_disk_orphan=*/false);
+                }
+                if (cur->parent != nullptr) {
+                    Node& parent = *cur->parent;
+                    if (cur->HasAnyCkptInSubtree()) ++parent.children_with_any_ckpt;
+                    if (cur->HasLowerCkptInSubtree()) ++parent.children_with_lower_ckpt;
+                    if (cur->HasHostCkptInSubtree()) ++parent.children_with_host_ckpt;
+                    if (cur->HasDevCkptInSubtree()) ++parent.children_with_dev_ckpt;
+                }
+                prev = cur;
+                cur = (cur == root) ? nullptr : cur->parent;
+            }
+        }
+    }
+
     // Takes a childless node nothing holds out of the tree, with its tail hint.
     void erase(Node& node) noexcept {
         FatalCheck(unheld(node) && node.first_child == nullptr && node.closed_pairs_ == 0 &&
-                       !node.HasCheckpointBoundaryInSubtree(),
+                       node.disk_host_pairs_ == 0 && node.pinned_host_entries_ == 0 &&
+                       !node.HasCheckpointBoundaryInSubtree() && node.children_with_any_ckpt == 0 &&
+                       node.children_with_lower_ckpt == 0 && node.children_with_host_ckpt == 0 &&
+                       node.children_with_dev_ckpt == 0 && node.prev_disk_orphan == nullptr &&
+                       node.next_disk_orphan == nullptr && first_disk_orphan_ != &node && last_disk_orphan_ != &node,
                    "only a childless node nothing holds leaves the tree");
+        if (node.locally_dead_or_gap_) {
+            node.locally_dead_or_gap_ = false;
+            --locally_dead_or_gap_nodes_;
+            FatalCheck(locally_dead_or_gap_nodes_ >= 0, "dead/gap boundary node count underflowed");
+        }
         // Nothing hangs under a tail, so a tail hash leaves the tail table
         // exactly when nothing holds its node.
         tails_.Remove(node.hash);
@@ -723,11 +1338,18 @@ private:
         }
         if (node.parent != nullptr) {
             Node& parent = *node.parent;
+            if (node.routes.ram_route || node.routes.disk_route) {
+                parent.routes.ChangeChildRoutes(node.routes.ram_route, node.routes.disk_route, false, false);
+                if (track_routes_) route_changes_.parents.insert(parent.hash);
+            }
             (node.prev_sibling != nullptr ? node.prev_sibling->next_sibling : parent.first_child) = node.next_sibling;
             (node.next_sibling != nullptr ? node.next_sibling->prev_sibling : parent.last_child) = node.prev_sibling;
         } else {
             (node.prev_sibling != nullptr ? node.prev_sibling->next_sibling : first_root_) = node.next_sibling;
             (node.next_sibling != nullptr ? node.next_sibling->prev_sibling : last_root_) = node.prev_sibling;
+        }
+        if (auto* sink = PrefixMutations()) {
+            sink->Emit(PrefixMutationEvent{.kind = PrefixMutationKind::kBoundaryErase, .hash = node.hash});
         }
         // Erase by iterator: the node's own key must not be read after the
         // node is gone.
@@ -742,9 +1364,39 @@ private:
         }
     }
 
+    // Every path to a borrowed pin is contiguous, even after the pin is
+    // released. On detach, clear ancestors up to the first unmarked node
+    // before the path breaks or the index entry goes away.
+    void forgetDevicePins(const Node* node) noexcept {
+        while (node && node->device_segment_ != device_ranking_->order.end() &&
+               node->device_segment_->second.pinned_block) {
+            node->device_segment_->second.pinned_block = nullptr;
+            node = node->parent;
+        }
+    }
+
     Config config_;
+    // One control-thread pool per ranked tree. Each segment reserves the
+    // configured page width, so nodes and member arrays reuse two size classes.
+    // The order and all its segments must die before the backing resource.
+    struct DeviceRanking {
+        // Clang 18 needs a user-provided constructor for optional::emplace
+        // to recognize this nested type while BoundaryTree is incomplete.
+        DeviceRanking() {}
+
+        std::pmr::unsynchronized_pool_resource memory;
+        DeviceOrder order{&memory};
+        // A hit refreshes consecutive boundaries in the same access epoch.
+        DeviceOrder::iterator hint{order.end()};
+    };
+    std::optional<DeviceRanking> device_ranking_;
     CheckpointTree* checkpoints_;
     LowerTierEntriesObserver lower_tier_entries_observer_;
+    DiskGdsObserver disk_gds_observer_;
+    bool gds_enabled_{false};
+    bool invalidating_disk_entries_{false};
+    bool track_routes_{false};
+    RouteChanges route_changes_;
     // Node-based, so nodes, with the keys they own, keep their addresses
     // across rehashes.
     using NodeList = std::pmr::list<Node>;
@@ -763,8 +1415,12 @@ private:
     Node* last_root_{nullptr};
     Node* first_host_leaf_{nullptr};
     Node* last_host_leaf_{nullptr};
+    Node* first_disk_orphan_{nullptr};
+    Node* last_disk_orphan_{nullptr};
     // How many nodes have HasHostKvDuplicate.
     std::int32_t host_kv_duplicates_{0};
+    // How many nodes currently satisfy isLocallyDeadOrGap.
+    std::int32_t locally_dead_or_gap_nodes_{0};
     TailTable tails_;
     std::deque<ContentHash> dead_candidates_;
 };
@@ -775,7 +1431,8 @@ inline BoundaryTree::Hold::Hold(Hold&& other) noexcept
       tier_{other.tier_},
       state_{other.state_},
       closed_{other.closed_},
-      paired_{std::exchange(other.paired_, false)} {}
+      paired_{std::exchange(other.paired_, false)},
+      disk_paired_{std::exchange(other.disk_paired_, false)} {}
 
 inline BoundaryTree::Hold& BoundaryTree::Hold::operator=(Hold&& other) noexcept {
     if (this != &other) {
@@ -786,6 +1443,7 @@ inline BoundaryTree::Hold& BoundaryTree::Hold::operator=(Hold&& other) noexcept 
         state_ = other.state_;
         closed_ = other.closed_;
         paired_ = std::exchange(other.paired_, false);
+        disk_paired_ = std::exchange(other.disk_paired_, false);
     }
     return *this;
 }
@@ -797,6 +1455,15 @@ inline void BoundaryTree::Hold::SetPaired(bool paired) noexcept {
     FatalCheck(kind_ == Kind::kEntry && closed_, "only a prefix-closed group's entry pairs across tiers");
     paired_ = paired;
     node_->tree_->changePairs(*node_, paired ? 1 : -1);
+}
+
+inline void BoundaryTree::Hold::SetDiskPaired(bool paired) noexcept {
+    if (node_ == nullptr || paired == disk_paired_) {
+        return;
+    }
+    FatalCheck(kind_ == Kind::kEntry && tier_ == kHost, "only a Host entry pairs with Disk");
+    disk_paired_ = paired;
+    node_->tree_->changeDiskPairs(*node_, paired ? 1 : -1);
 }
 
 inline void BoundaryTree::Hold::reset() noexcept {

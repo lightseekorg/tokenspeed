@@ -29,7 +29,7 @@
 #include "core/token_container.h"
 #include "fsm/forward_states.h"
 #include "resource/allocator/req_pool_allocator.h"
-#include "scheduler/request_spec.h"
+#include "core/request_spec.h"
 
 // States that exist only under PD disaggregation: a fused engine never
 // enters any of them. The universal lifecycle lives in forward_states.h;

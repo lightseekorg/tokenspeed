@@ -22,7 +22,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <atomic>
 #include <functional>
 
 #include "cache/core/prefetch.h"
@@ -32,6 +31,7 @@ namespace tokenspeed {
 class BlockPool;
 class CacheBlockRef;
 class CacheBlockUniqueObserver;
+class CacheBlockPinnedCounterBinding;
 
 // Stable logical placement of one cache block inside an LCM-sized physical
 // block. LCM block 0 remains reserved as the kernel null page.
@@ -52,11 +52,13 @@ struct CacheBlockLocationHash {
 
 class CacheBlock {
 public:
-    CacheBlock(BlockPool& pool, CacheBlockLocation location) noexcept : pool_{&pool}, location_{location} {}
+    CacheBlock(BlockPool& pool, CacheBlockLocation location, std::uint64_t generation) noexcept
+        : pool_{&pool}, location_{location}, generation_{generation} {}
     CacheBlock(const CacheBlock&) = delete;
     CacheBlock& operator=(const CacheBlock&) = delete;
     ~CacheBlock() noexcept;
 
+    std::uint64_t Generation() const noexcept { return generation_; }
     CacheBlockLocation Location() const noexcept { return location_; }
     const BlockPool& OwnerPool() const noexcept { return *pool_; }
     bool IsOwnedBy(const BlockPool& pool) const noexcept { return pool_ == &pool; }
@@ -64,6 +66,7 @@ public:
 private:
     BlockPool* pool_{nullptr};
     CacheBlockLocation location_{};
+    std::uint64_t generation_;
 };
 
 namespace internal_cache_block_ref {
@@ -72,7 +75,8 @@ namespace internal_cache_block_ref {
 // destroyed together with the control when the last CacheBlockRef releases it.
 class CacheBlockControl {
 public:
-    CacheBlockControl(BlockPool& owner_pool, CacheBlockLocation location) noexcept : object_{owner_pool, location} {}
+    CacheBlockControl(BlockPool& owner_pool, CacheBlockLocation location, std::uint64_t generation) noexcept
+        : object_{owner_pool, location, generation} {}
     CacheBlockControl(const CacheBlockControl&) = delete;
     CacheBlockControl& operator=(const CacheBlockControl&) = delete;
     CacheBlockControl(CacheBlockControl&&) = delete;
@@ -83,26 +87,37 @@ private:
     friend class ::tokenspeed::BlockPool;
     friend class ::tokenspeed::CacheBlockRef;
     friend class ::tokenspeed::CacheBlockUniqueObserver;
+    friend class ::tokenspeed::CacheBlockPinnedCounterBinding;
 
     void retain() noexcept;
     void release() noexcept;
-    // A pending owner callback keeps the control alive without pinning the page.
-    static constexpr std::uint32_t kPending = 1u << 31;
-    std::uint32_t useCount() const noexcept { return strong_count_.load(std::memory_order_acquire) & ~kPending; }
-    void finishRelease(std::uint32_t state) noexcept;
+    std::uint32_t useCount() const noexcept { return strong_count_; }
+    bool hasPinnedCounters() const noexcept {
+        return pinned_counter_ != nullptr || secondary_pinned_counter_ != nullptr ||
+               tertiary_pinned_counter_ != nullptr;
+    }
+    void bindPinnedCounters(std::int32_t* primary, std::int32_t* secondary, std::int32_t* tertiary) noexcept;
+    void unbindPinnedCounters() noexcept;
 
     CacheBlock& object() noexcept { return object_; }
     const CacheBlock& object() const noexcept { return object_; }
     bool isOwnedBy(const BlockPool& pool) const noexcept;
 
     CacheBlock object_;
-    std::atomic<std::uint32_t> strong_count_{1};
+    std::uint32_t strong_count_{1};
     CacheBlockUniqueObserver* unique_observers_{nullptr};
+    // Optional scheduler-thread counters incremented on 1 -> 2 and decremented
+    // on 2 -> 1. A CacheBlock belongs to at most one PrefixCacheIndex entry at a time.
+    std::int32_t* pinned_counter_{nullptr};
+    std::int32_t* secondary_pinned_counter_{nullptr};
+    std::int32_t* tertiary_pinned_counter_{nullptr};
 };
 
 }  // namespace internal_cache_block_ref
 
 // Pool-scoped shared owner. Its BlockPool must outlive every non-empty copy.
+// All handles to the same block require exclusive cache access, including
+// count reads and destruction. A synchronized handoff may change threads.
 class CacheBlockRef {
 public:
     CacheBlockRef() noexcept = default;
@@ -118,6 +133,7 @@ public:
 
     std::uint32_t use_count() const noexcept;
     bool unique() const noexcept { return use_count() == 1; }
+    bool HasPinnedCounterBinding() const noexcept { return control_ != nullptr && control_->hasPinnedCounters(); }
     // A hint for reading or releasing the block: prefetches its shared
     // control (owner count, location, pool) without reading it.
     void Prefetch() const noexcept {
@@ -131,10 +147,8 @@ public:
 
 private:
     friend class BlockPool;
-    friend class PeerPinRelease;
     friend class CacheBlockUniqueObserver;
-    void releaseFromPeer() noexcept;
-    void finishPeerRelease() noexcept;
+    friend class CacheBlockPinnedCounterBinding;
 
     explicit CacheBlockRef(internal_cache_block_ref::CacheBlockControl& control) noexcept : control_{&control} {}
 
@@ -159,7 +173,7 @@ inline void swap(CacheBlockRef& lhs, CacheBlockRef& rhs) noexcept {
 }
 
 // One-shot, non-owning notification when a block has only one owner left.
-// Like CacheBlockRef, this is confined to the scheduler's control thread.
+// Like CacheBlockRef, this requires exclusive access to the cache.
 class CacheBlockUniqueObserver {
 public:
     using Callback = void (*)(void*) noexcept;
@@ -189,6 +203,26 @@ private:
     CacheBlockUniqueObserver* next_{nullptr};
     Callback callback_{nullptr};
     void* context_{nullptr};
+};
+
+// Binds up to three scheduler-thread pinned-entry counters to a CacheBlock's
+// 1 <-> 2 ownership transitions for the lifetime of this handle. Requires
+// exclusive cache access. A CacheBlock may hold at most one active
+// binding at a time, and destruction unbinds before the block or counters go
+// away.
+class CacheBlockPinnedCounterBinding {
+public:
+    CacheBlockPinnedCounterBinding() noexcept = default;
+    CacheBlockPinnedCounterBinding(const CacheBlockPinnedCounterBinding&) = delete;
+    CacheBlockPinnedCounterBinding& operator=(const CacheBlockPinnedCounterBinding&) = delete;
+    ~CacheBlockPinnedCounterBinding() noexcept { Reset(); }
+
+    void Bind(const CacheBlockRef& block, std::int32_t* primary, std::int32_t* secondary = nullptr,
+              std::int32_t* tertiary = nullptr) noexcept;
+    void Reset() noexcept;
+
+private:
+    internal_cache_block_ref::CacheBlockControl* control_{nullptr};
 };
 
 }  // namespace tokenspeed

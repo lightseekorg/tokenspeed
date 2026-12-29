@@ -233,3 +233,132 @@ def test_ascend_memcpy_validates_inputs(monkeypatch):
             device_id=-1,
             stream_ptr=0,
         )
+
+
+def test_batch_async_reuses_thread_local_scratch_and_resets_fail_index(monkeypatch):
+    import threading
+
+    mod = _load_ascend_memcpy_module()
+    observed = []
+
+    def fake_batch(
+        dsts,
+        dest_maxs,
+        srcs,
+        sizes,
+        num_batches,
+        attrs,
+        attrs_indexes,
+        num_attrs,
+        fail_index,
+        stream,
+    ):
+        del dest_maxs, attrs_indexes, num_attrs, stream
+        observed.append(
+            (
+                threading.get_ident(),
+                ctypes.addressof(dsts),
+                ctypes.addressof(srcs),
+                ctypes.addressof(sizes),
+                ctypes.addressof(attrs),
+                [dsts[i] for i in range(num_batches)],
+                [srcs[i] for i in range(num_batches)],
+                [sizes[i] for i in range(num_batches)],
+            )
+        )
+        return 0
+
+    monkeypatch.setattr(mod, "_load_ascendcl", lambda: (object(), fake_batch, None))
+
+    mod.ascend_memcpy_batch_async(
+        dst_addrs=[0x100, 0x200, 0x300],
+        src_addrs=[0x400, 0x500, 0x600],
+        sizes=[16, 32, 48],
+        direction="d2h",
+        device_id=0,
+        stream_ptr=0x1,
+    )
+    mod.ascend_memcpy_batch_async(
+        dst_addrs=(0x700,),
+        src_addrs=(0x800,),
+        sizes=(64,),
+        direction="h2d",
+        device_id=1,
+        stream_ptr=0x2,
+    )
+    assert len(observed) == 2
+    assert observed[0][1:5] == observed[1][1:5]
+    assert observed[0][5:] == (
+        [0x100, 0x200, 0x300],
+        [0x400, 0x500, 0x600],
+        [16, 32, 48],
+    )
+    assert observed[1][5:] == ([0x700], [0x800], [64])
+
+    # A separate thread gets its own scratch buffers without aliasing.
+    worker_errors = []
+
+    def run_in_worker():
+        try:
+            mod.ascend_memcpy_batch_async(
+                dst_addrs=[0x900],
+                src_addrs=[0xA00],
+                sizes=[8],
+                direction="d2h",
+                device_id=0,
+                stream_ptr=0x3,
+            )
+        except Exception as exc:  # noqa: BLE001
+            worker_errors.append(exc)
+
+    thread = threading.Thread(target=run_in_worker)
+    thread.start()
+    thread.join()
+    assert not worker_errors
+    assert len(observed) == 3
+    assert observed[2][1] != observed[0][1]
+    assert observed[2][2] != observed[0][2]
+    assert observed[2][3] != observed[0][3]
+
+    # A stale fail_index from an earlier failure must not leak into later failures.
+    call_count = 0
+
+    def failing_batch(
+        dsts,
+        dest_maxs,
+        srcs,
+        sizes,
+        num_batches,
+        attrs,
+        attrs_indexes,
+        num_attrs,
+        fail_index,
+        stream,
+    ):
+        nonlocal call_count
+        del dsts, dest_maxs, srcs, sizes, num_batches, attrs, attrs_indexes
+        del num_attrs, stream
+        call_count += 1
+        if call_count == 1:
+            ctypes.cast(fail_index, ctypes.POINTER(ctypes.c_size_t))[0] = 3
+        return 42
+
+    monkeypatch.setattr(mod, "_load_ascendcl", lambda: (object(), failing_batch, None))
+    with pytest.raises(RuntimeError, match=r"fail_index=3"):
+        mod.ascend_memcpy_batch_async(
+            dst_addrs=[0x10] * 4,
+            src_addrs=[0x20] * 4,
+            sizes=[8] * 4,
+            direction="d2h",
+            device_id=0,
+            stream_ptr=0x1,
+        )
+    with pytest.raises(RuntimeError, match=rf"fail_index={mod._SIZE_MAX}"):
+        mod.ascend_memcpy_batch_async(
+            dst_addrs=[0x10] * 4,
+            src_addrs=[0x20] * 4,
+            sizes=[8] * 4,
+            direction="d2h",
+            device_id=0,
+            stream_ptr=0x1,
+        )

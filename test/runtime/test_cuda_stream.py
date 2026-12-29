@@ -103,6 +103,50 @@ def test_staged_branch_event_generations(monkeypatch, enable, overlap):
     assert calls == expected
 
 
+@pytest.mark.parametrize("fork_in_hip_graph", [False, True])
+@pytest.mark.parametrize(
+    "hip, capturing",
+    [(None, False), ("7.0", False), (None, True), ("7.0", True)],
+    ids=["eager", "eager-hip", "cuda-graph", "hip-graph"],
+)
+def test_hip_graph_capture_keeps_branches_on_main_unless_asked(
+    monkeypatch, fork_in_hip_graph, hip, capturing
+):
+    """Only a HIP graph capture folds a branch onto the capturing stream, and
+    only when the scope does not ask to fork in HIP graphs too."""
+    streams = ["main"]
+    branch_streams = []
+
+    @contextmanager
+    def stream_context(stream):
+        streams.append(stream)
+        try:
+            yield
+        finally:
+            streams.pop()
+
+    class Event:
+        def record(self, stream):
+            pass
+
+        def wait(self, stream):
+            pass
+
+    monkeypatch.setattr(cuda_stream.torch.cuda, "Event", Event)
+    monkeypatch.setattr(cuda_stream.torch.cuda, "current_stream", lambda: streams[-1])
+    monkeypatch.setattr(cuda_stream.torch.cuda, "stream", stream_context)
+    monkeypatch.setattr(cuda_stream.torch.version, "hip", hip)
+    monkeypatch.setattr(
+        cuda_stream.torch.cuda, "is_current_stream_capturing", lambda: capturing
+    )
+    fork = cuda_stream.StreamFork("aux")
+    with fork.scope(enable=True, fork_in_hip_graph=fork_in_hip_graph):
+        with fork.branch():
+            branch_streams.append(streams[-1])
+    folded = hip is not None and capturing and not fork_in_hip_graph
+    assert branch_streams == ["main" if folded else "aux"]
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 @pytest.mark.parametrize("explicit_join", [False, True])
 def test_captured_join_leaves_main_one_dependency(explicit_join):
@@ -138,11 +182,12 @@ def test_captured_join_leaves_main_one_dependency(explicit_join):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-def test_captured_branch_stream_follows_platform():
+@pytest.mark.parametrize("fork_in_hip_graph", [False, True])
+def test_captured_branch_stream_follows_platform(fork_in_hip_graph):
     """A captured branch runs on the auxiliary stream, except on HIP, whose
     graphs with concurrent branches pay cross-queue synchronization on every
-    launch; there it stays on the capturing stream. Either way the captured
-    work replays in order."""
+    launch; there it stays on the capturing stream unless the scope asks to
+    fork in HIP graphs too. Either way the captured work replays in order."""
     main, aux = torch.cuda.Stream(), torch.cuda.Stream()
     x = torch.zeros(16, device="cuda")
     y = torch.zeros(16, device="cuda")
@@ -150,25 +195,29 @@ def test_captured_branch_stream_follows_platform():
     branch_streams = []
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=main):
-        with fork.scope(enable=True):
+        with fork.scope(enable=True, fork_in_hip_graph=fork_in_hip_graph):
             with fork.branch():
                 branch_streams.append(torch.cuda.current_stream())
                 x.add_(1)
             y.add_(2)
         y.add_(x)
-    expected = main if torch.version.hip is not None else aux
-    assert branch_streams == [expected]
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(x, torch.ones_like(x))
-    assert torch.equal(y, torch.full_like(y, 3))
+    folded = torch.version.hip is not None and not fork_in_hip_graph
+    assert branch_streams == [main if folded else aux]
+    for replays in (1, 2):
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(x, torch.full_like(x, replays))
+        # Each replay adds 2 and then the branch's x.
+        expected = 2 * replays + replays * (replays + 1) // 2
+        assert torch.equal(y, torch.full_like(y, expected))
     # Outside a capture the branch keeps the auxiliary stream on every platform.
-    with fork.scope(enable=True):
+    x.zero_()
+    with fork.scope(enable=True, fork_in_hip_graph=fork_in_hip_graph):
         with fork.branch():
             assert torch.cuda.current_stream() == aux
             x.add_(1)
     torch.cuda.synchronize()
-    assert torch.equal(x, torch.full_like(x, 2))
+    assert torch.equal(x, torch.ones_like(x))
 
 
 if __name__ == "__main__":

@@ -67,9 +67,9 @@ _CONTEXT_KV_WRITERS = {
 }
 # Keys the prologue does not own: sparse indexers'.
 _OTHER_KEY_OWNERS = {
-    "models/dots3_note.py:Dots3NoteIndexer.forward",
     "models/glm5.py:GlmDsaIndexer.forward",
     "models/glm53_flash.py:Glm53FlashIndexer.forward",
+    "models/glm_loop.py:GlmLoopRotaryEmbedding.forward",
 }
 # The norm, RoPE, quantize and KV-write steps the prologue owns: modules and kernel entries.
 _PROLOGUE_STEPS = {

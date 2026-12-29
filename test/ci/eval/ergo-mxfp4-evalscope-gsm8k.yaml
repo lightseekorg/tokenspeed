@@ -1,0 +1,49 @@
+api_version: ci.tokenspeed.io/v1
+name: eval-ergo-mxfp4-gsm8k
+type: eval
+workflow_stage: model-test
+triggers:
+  - manual
+model_sources:
+  - python/tokenspeed/runtime/models/ergo.py
+  - python/tokenspeed/runtime/models/ergo_moe.py
+runner:
+  labels:
+    - b200-8gpu
+env:
+  CI: "true"
+install:
+  - bash test/ci_system/install_deps.sh
+server:
+  command: >-
+    ts serve Amazon-FMR/Ergo
+    --revision 6c3135eb42c8ef2ae46eb693e1a503f57432ff26
+    --served-model-name Ergo
+    --tensor-parallel-size 8 --expert-parallel-size 8
+    --dtype bfloat16 --kv-cache-dtype auto --attention-backend trtllm
+    --max-model-len 65536 --max-total-tokens 262144
+    --max-num-seqs 64 --chunked-prefill-size 2048
+    --host 127.0.0.1 --port 8000
+  ready:
+    url: http://127.0.0.1:8000/readiness
+    timeout: 1800
+    interval: 10
+eval:
+  install:
+    - python3 -m uv venv --seed --clear /tmp/evalscope-perf && python3 -m uv pip install --python /tmp/evalscope-perf/bin/python 'evalscope==1.11.1'
+  command: >-
+    HF_HOME=${RUNNER_TEMP:-/tmp}/hf-eval-cache
+    /tmp/evalscope-perf/bin/evalscope eval
+    --model Ergo
+    --api-url http://127.0.0.1:8000/v1
+    --api-key EMPTY_TOKEN
+    --datasets gsm8k --dataset-hub huggingface
+    --dataset-args '{"gsm8k":{"dataset_id":"openai/gsm8k","dataset_revision":"740312add88f781978c0658806c59bc2815b9866","few_shot_num":4}}'
+    --seed 42 --eval-batch-size 64
+    --generation-config '{"do_sample":false,"temperature":0.0,"max_tokens":1024,"timeout":1200,"extra_body":{"chat_template_kwargs":{"enable_thinking":false}}}'
+    --work-dir .ci-artifacts/published/evalscope-results
+report:
+  github_step_summary: true
+# Same-checkpoint SGLang scored 1,267/1,319. Allow 13 fewer correct.
+# EvalScope displays 1,253 correct as 95.0% and 1,254 as 95.1%.
+score_threshold: 0.9505

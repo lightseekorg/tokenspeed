@@ -46,6 +46,11 @@ from pathlib import Path
 
 from tokenspeed_engine._native import (
     BootstrapServer,
+    ControlQueueTimeout,
+    ControlTimeout,
+    EncoderInputTooLarge,
+    EncoderOverloaded,
+    EncodeSubmission,
     EngineError,
     Frontend,
     FrontendListener,
@@ -57,6 +62,11 @@ from tokenspeed_engine._native import (
 
 __all__ = [
     "BootstrapServer",
+    "ControlQueueTimeout",
+    "ControlTimeout",
+    "EncoderInputTooLarge",
+    "EncoderOverloaded",
+    "EncodeSubmission",
     "EngineError",
     "Frontend",
     "FrontendListener",

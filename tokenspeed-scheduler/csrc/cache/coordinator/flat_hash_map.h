@@ -74,7 +74,9 @@ public:
 
     // The slot where the probe for `key` starts in a table of `capacity`
     // slots, a power of two. Tests use it to pick colliding keys.
-    static std::size_t HomeSlot(const Key& key, std::size_t capacity) noexcept { return hash(key) & (capacity - 1); }
+    static std::size_t HomeSlot(const Key& key, std::size_t capacity) noexcept {
+        return detail::MixHashBits(Traits::Bits(key)) & (capacity - 1);
+    }
 
     // Makes room for `count` keys without growing.
     void reserve(std::size_t count) {
@@ -88,19 +90,32 @@ public:
         rehash(capacity);
     }
 
+    // The empty key is never stored; Find and Erase report it absent without
+    // probing.
     Mapped* Find(const Key& key) {
-        if (size_ == 0) {
+        if (size_ == 0 || Traits::IsEmpty(key)) {
             return nullptr;
         }
         Slot& slot = slots_[position(key)];
         return Traits::IsEmpty(slot.key) ? nullptr : &slot.mapped;
     }
     const Mapped* Find(const Key& key) const {
-        if (size_ == 0) {
+        if (size_ == 0 || Traits::IsEmpty(key)) {
             return nullptr;
         }
         const Slot& slot = slots_[position(key)];
         return Traits::IsEmpty(slot.key) ? nullptr : &slot.mapped;
+    }
+    // The value at `key`, failing explicitly when absent (or empty).
+    Mapped& At(const Key& key) {
+        Mapped* found = Find(key);
+        _assert(found != nullptr, "key not present in FlatHashMap");
+        return *found;
+    }
+    const Mapped& At(const Key& key) const {
+        const Mapped* found = Find(key);
+        _assert(found != nullptr, "key not present in FlatHashMap");
+        return *found;
     }
     bool contains(const Key& key) const { return Find(key) != nullptr; }
 
@@ -127,7 +142,7 @@ public:
     Mapped& operator[](const Key& key) { return *TryEmplace(key, Mapped{}).first; }
 
     bool Erase(const Key& key) {
-        if (size_ == 0) {
+        if (size_ == 0 || Traits::IsEmpty(key)) {
             return false;
         }
         std::size_t hole = position(key);
@@ -163,17 +178,6 @@ private:
         Key key{};
         [[no_unique_address]] Mapped mapped{};
     };
-
-    // The splitmix64 finalizer: every input bit reaches the low bits.
-    static std::size_t hash(const Key& key) noexcept {
-        std::uint64_t bits = Traits::Bits(key);
-        bits ^= bits >> 30U;
-        bits *= 0xbf58476d1ce4e5b9ULL;
-        bits ^= bits >> 27U;
-        bits *= 0x94d049bb133111ebULL;
-        bits ^= bits >> 31U;
-        return static_cast<std::size_t>(bits);
-    }
 
     // The slot holding `key`, else the empty slot that ends its probe.
     std::size_t position(const Key& key) const {

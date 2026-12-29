@@ -24,7 +24,11 @@ import weakref
 import pytest
 import torch
 
-from tokenspeed.runtime.engine.result_buffers import completed_result, result_buffer
+from tokenspeed.runtime.engine.result_buffers import (
+    completed_result,
+    result_buffer,
+    unpack_draft_probs,
+)
 from tokenspeed.runtime.execution.types import ForwardLogprobs, ModelExecutionResult
 
 
@@ -133,7 +137,7 @@ def test_completed_result_exports_every_column_after_the_copy_lands():
     gc.collect()
     assert exported[8].tolist() == [0.875]
     assert exported[9] == [1]
-    assert len(exported) == 10
+    assert exported[10] is None
 
 
 def test_completed_result_keeps_absent_columns_absent():
@@ -144,7 +148,7 @@ def test_completed_result_keeps_absent_columns_absent():
     exported = completed_result(
         result, serving_compiles=None, grammar_terminated_at=None
     )
-    assert exported == ([7], [1], None, None, None, None, None, None, None, None)
+    assert exported == ([7], [1], None, None, None, None, None, None, None, None, None)
 
 
 def test_completed_result_exports_owned_binary_rows_with_their_sampled_scores():
@@ -164,6 +168,35 @@ def test_completed_result_exports_owned_binary_rows_with_their_sampled_scores():
     del result, packed, sampled
     gc.collect()
     assert exported[0].tolist() == [-0.5, -1.25]
+
+
+def test_completed_result_exports_only_the_final_draft_rows():
+    q = torch.arange(12, dtype=torch.float32).reshape(2, 2, 3) / 32
+    expected = [b"\0" + row.numpy().astype("<f4", copy=False).tobytes() for row in q]
+    result = ModelExecutionResult(
+        output_tokens=torch.tensor([0, 1, 2]),
+        output_lengths=torch.tensor([0, 1, 1]),
+        next_input_ids=torch.tensor([[0, 0, 0], [1, 2, 3], [2, 1, 0]]),
+        bootstrap_draft_probs=([1, 2], q),
+    )
+    exported = completed_result(
+        result, serving_compiles=None, grammar_terminated_at=None
+    )
+    q.zero_()
+    assert exported[4] == [[0, 0, 0], [1, 2, 3], [2, 1, 0]]
+    assert exported[10] == dict(enumerate(expected, start=1))
+    for index, payload in exported[10].items():
+        assert unpack_draft_probs(payload) == expected[index - 1][1:]
+
+
+def test_candidate_only_landing_has_no_draft_probabilities():
+    assert unpack_draft_probs(None) is None
+
+
+@pytest.mark.parametrize("payload", [b"", b"\x01" + bytes(4)])
+def test_landing_rejects_unknown_draft_format(payload):
+    with pytest.raises(ValueError, match="unknown draft bootstrap format"):
+        unpack_draft_probs(payload)
 
 
 @pytest.mark.parametrize("score_rows,packed_rows", [(1, 2), (2, 1)])

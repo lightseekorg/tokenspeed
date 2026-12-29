@@ -1,4 +1,24 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 from __future__ import annotations
 
 import argparse
@@ -34,6 +54,10 @@ from ci_system.runtime_suite import (
     plan_suite,
     suite_invocation,
     tests_reached,
+)
+from ci_system.serving_startup import (
+    STARTUP_TIMING_ENV,
+    TaskTimer,
 )
 
 try:
@@ -95,6 +119,7 @@ SUPPORTED_MULTI_NODE_FILTERS = ("all", "only", "exclude")
 _PRIORITY_ORDER = {value: index for index, value in enumerate(SUPPORTED_PRIORITIES)}
 B200_RUNNER_LABEL_ENV = "TOKENSPEED_B200_RUNNER_LABEL"
 EXCLUDED_RUNNER_LABELS_ENV = "TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS"
+STALE_PROCESS_GRACE_S = 5.0
 STALE_PROCESS_PATTERNS = [
     r"ts serve",
     r"python.*-m\s+smg(\s|\.launch|$)",
@@ -604,6 +629,20 @@ def shell_run(
     }
 
 
+def run_stage_command(
+    command: str,
+    *,
+    pgm: ProcessGroupManager | None,
+    env: Dict[str, str],
+    cwd: Path,
+    dry_run: bool,
+) -> Dict[str, Any]:
+    """Run a stage command in the task's process group, if it has one."""
+    if pgm is not None:
+        return pgm.run(command, cwd=cwd, env=env, dry_run=dry_run)
+    return shell_run(command, env=env, cwd=cwd, dry_run=dry_run)
+
+
 def merge_env(task_env: Dict[str, Any]) -> Dict[str, str]:
     env = os.environ.copy()
     env.update({key: str(value) for key, value in task_env.items()})
@@ -765,15 +804,80 @@ def _pkill(
     )
 
 
+def _can_shorten_stale_grace(reused_runner: str | None, env: dict[str, str]) -> bool:
+    return (
+        reused_runner is not None
+        and reused_runner.startswith(("b200-", "b200v2-"))
+        and env.get("GITHUB_ACTIONS") == "true"
+    )
+
+
+def _wait_for_stale_exit(
+    patterns: list[str], env: dict[str, str], cwd: Path, deadline: float
+) -> bool:
+    """Return early only after a clean scan. All probes share the TERM deadline."""
+    pattern = "|".join(patterns)
+    # Reserve the last 50 ms for reaping a timed-out probe.
+    probe_deadline = deadline - 0.05
+
+    def probe(tool: str) -> int:
+        # Run directly so the pattern cannot match a shell wrapping the probe.
+        if time.monotonic() >= probe_deadline:
+            raise TimeoutError
+        proc = subprocess.Popen(
+            [tool, "-f", pattern],
+            env=env,
+            cwd=cwd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        assert proc.stderr is not None
+        try:
+            _, errors = proc.communicate(
+                timeout=max(0.0, probe_deadline - time.monotonic())
+            )
+        except subprocess.TimeoutExpired:
+            # Never block on a stuck helper after the deadline.
+            proc.kill()
+            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            raise
+        finally:
+            proc.stderr.close()
+        if errors or proc.returncode not in (0, 1):
+            raise OSError(f"{tool} could not verify stale processes")
+        return proc.returncode
+
+    try:
+        if probe("pgrep") == 1:
+            return True
+        # pidwait uses pidfds. Targets can disappear before it starts, or new
+        # ones can appear while it waits. Always check the full pattern again.
+        probe("pidwait")
+        return probe("pgrep") == 1
+    except (OSError, subprocess.TimeoutExpired):
+        # Some runner images lack pidwait. An incomplete scan cannot shorten TERM.
+        return False
+
+
 def kill_stale_processes(
     env: Dict[str, str],
     cwd: Path,
     dry_run: bool,
+    *,
+    reused_runner: str | None = None,
 ) -> None:
     for pattern in STALE_PROCESS_PATTERNS:
         _pkill(pattern, "TERM", env, cwd, dry_run)
     if not dry_run:
-        time.sleep(5)
+        deadline = time.monotonic() + STALE_PROCESS_GRACE_S
+        # Keep the full grace on first setup and teardown. A previous pod
+        # may still own GPU resources outside the current PID namespace.
+        if not (
+            sys.platform == "linux"
+            and _can_shorten_stale_grace(reused_runner, env)
+            and _wait_for_stale_exit(STALE_PROCESS_PATTERNS, env, cwd, deadline)
+        ):
+            time.sleep(max(0.0, deadline - time.monotonic()))
     for pattern in STALE_PROCESS_PATTERNS:
         _pkill(pattern, "KILL", env, cwd, dry_run)
 
@@ -931,7 +1035,9 @@ def setup_runner(
         )
         return local_env, pgm
 
-    kill_stale_processes(local_env, cwd, dry_run)
+    kill_stale_processes(
+        local_env, cwd, dry_run, reused_runner=runner if reuse_state else None
+    )
     if should_run_nvidia_gpu_cleanup(runner):
         shell_run(
             "bash test/ci_system/cleanup_nvidia_gpu_state.sh",
@@ -1292,7 +1398,11 @@ def summarize_eval_accept_rate(
             accept_rates.extend(extract_accept_rates(str(result.get("output", ""))))
 
     if server_log_path is not None and server_log_path.exists():
-        accept_rates.extend(extract_accept_rates(server_log_path.read_text()))
+        # An external server's log is still being appended on another node, so
+        # a read can end inside a multibyte character.
+        accept_rates.extend(
+            extract_accept_rates(server_log_path.read_text(errors="replace"))
+        )
 
     if not accept_rates:
         print("[eval-accept-rate] no accept_rate found in eval logs", flush=True)
@@ -1982,6 +2092,9 @@ def execute_task(
         # Not even the task may relax this one (validate_task), and a value
         # inherited from the runner's environment is overridden too.
         env[DATA_PLANE_SYNC_DEBUG_ENV] = "error"
+    # Every server a task starts, including those its tests start, logs its
+    # startup phases so result.json can report its serving startup time.
+    env[STARTUP_TIMING_ENV] = "1"
 
     jit_cache_env = get_jit_cache_env(env) if uses_isolated_jit_cache(runner) else {}
     env.update(jit_cache_env)
@@ -2033,6 +2146,7 @@ def execute_task(
         if dry_run:
             return 0
 
+    timer = TaskTimer()
     runner_env, pgm = setup_runner(
         runner,
         env,
@@ -2061,7 +2175,7 @@ def execute_task(
             stop_server(server_process)
         server_process = None
 
-    def _run_task_stages() -> None:
+    def _run_task_stages(attempt: int) -> None:
         nonlocal server_process, server_log_path
         nonlocal eval_score_check, eval_accept_rate, stages_run, command_results
         for stage_name, stage_payload in stages:
@@ -2077,25 +2191,23 @@ def execute_task(
                 elif not is_amd_runner(runner):
                     ready["timeout"] = max(int(ready.get("timeout", 600)), 3600)
                 if serve_only:
-                    if pgm is not None:
-                        command_result = pgm.run(
-                            server_command,
-                            cwd=repo_root,
-                            env=runner_env,
-                            dry_run=dry_run,
-                        )
-                    else:
-                        command_result = shell_run(
-                            server_command,
-                            env=runner_env,
-                            cwd=repo_root,
-                            dry_run=dry_run,
-                        )
+                    command_result = timer.timed(
+                        run_stage_command,
+                        server_command,
+                        pgm=pgm,
+                        env=runner_env,
+                        cwd=repo_root,
+                        dry_run=dry_run,
+                    )
                     command_result["stage"] = stage_name
                     command_results.append(command_result)
                     continue
                 if external_server:
-                    poll_readiness(ready, dry_run)
+                    # The multi-node Slurm script tees the server step's
+                    # output into the shared artifacts directory.
+                    server_log_path = repo_root / ".ci-artifacts" / "server.log"
+                    with timer.server_wait(attempt):
+                        poll_readiness(ready, dry_run)
                     continue
                 if enable_perf_diagnostics:
                     run_perf_diagnostics(
@@ -2109,30 +2221,32 @@ def execute_task(
                     ensure_ready_port_available(ready, dry_run)
                 else:
                     kill_ready_port_listener(ready, runner_env, repo_root, dry_run)
-                if pgm is not None:
-                    server_process = pgm.start(
-                        wrap_command_with_log(
-                            server_command,
-                            server_log_path,
-                            login_shell=False,
-                        ),
-                        cwd=repo_root,
-                        env=runner_env,
-                        dry_run=dry_run,
-                    )
-                else:
-                    server_process = start_server(
-                        wrap_command_with_log(server_command, server_log_path),
-                        runner_env,
-                        repo_root,
+
+                with timer.server_wait(attempt):
+                    if pgm is not None:
+                        server_process = pgm.start(
+                            wrap_command_with_log(
+                                server_command,
+                                server_log_path,
+                                login_shell=False,
+                            ),
+                            cwd=repo_root,
+                            env=runner_env,
+                            dry_run=dry_run,
+                        )
+                    else:
+                        server_process = start_server(
+                            wrap_command_with_log(server_command, server_log_path),
+                            runner_env,
+                            repo_root,
+                            dry_run,
+                        )
+                    poll_readiness(
+                        ready,
                         dry_run,
+                        process=server_process,
+                        log_path=server_log_path,
                     )
-                poll_readiness(
-                    ready,
-                    dry_run,
-                    process=server_process,
-                    log_path=server_log_path,
-                )
                 if enable_perf_diagnostics:
                     run_perf_diagnostics(
                         "after server ready", runner_env, repo_root, dry_run
@@ -2144,17 +2258,14 @@ def execute_task(
                         "before perf command", runner_env, repo_root, dry_run
                     )
                 command_env = get_stage_command_env(stage_name, runner_env)
-                if pgm is not None:
-                    command_result = pgm.run(
-                        command,
-                        cwd=repo_root,
-                        env=command_env,
-                        dry_run=dry_run,
-                    )
-                else:
-                    command_result = shell_run(
-                        command, env=command_env, cwd=repo_root, dry_run=dry_run
-                    )
+                command_result = timer.timed(
+                    run_stage_command,
+                    command,
+                    pgm=pgm,
+                    env=command_env,
+                    cwd=repo_root,
+                    dry_run=dry_run,
+                )
                 command_result["stage"] = stage_name
                 command_result.update(
                     summarize_command_output(
@@ -2185,10 +2296,13 @@ def execute_task(
         for attempt in range(1, max_attempts + 1):
             stages_run = []
             command_results = []
+            # An attempt that fails before its server stage must not report
+            # the previous attempt's server log.
+            server_log_path = None
             eval_score_check = None
             eval_accept_rate = None
             try:
-                _run_task_stages()
+                _run_task_stages(attempt)
                 error = None
                 break
             except Exception as exc:
@@ -2238,6 +2352,11 @@ def execute_task(
         "executed_stages": stages_run,
         "targets": targets,
         "command_results": command_results,
+        **timer.result_fields(
+            server_log_path,
+            command_results,
+            artifacts_dir=repo_root / ".ci-artifacts",
+        ),
     }
     if error is not None:
         result["error"] = error
@@ -2624,7 +2743,27 @@ def main(argv: Iterable[str] | None = None) -> int:
                         and entry.get("workflow_stage") == "kernel-benchmark"
                     )
                 ]
-            # Pull requests only: pushes to main still run every task.
+            # A kernel benchmark compares a push with its parent, so a push
+            # that the task ignores would measure the same kernels twice and
+            # can only report noise. Pushes to main still run every other task.
+            if args.trigger == "post-submit" and 0 < len(changed) < 300:
+                benchmarks = drop_unaffected_tasks(
+                    [
+                        entry
+                        for entry in matrix["include"]
+                        if entry.get("workflow_stage") == "kernel-benchmark"
+                    ],
+                    changed,
+                    repo_root,
+                    root,
+                )
+                matrix["include"] = [
+                    entry
+                    for entry in matrix["include"]
+                    if entry.get("workflow_stage") != "kernel-benchmark"
+                    or entry in benchmarks
+                ]
+            # Pull requests only.
             if args.trigger == "per-commit" and 0 < len(changed) < 300:
                 matrix["include"] = drop_unaffected_tasks(
                     matrix["include"], changed, repo_root, root

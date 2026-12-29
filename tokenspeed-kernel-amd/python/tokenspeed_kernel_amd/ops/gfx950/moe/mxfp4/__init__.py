@@ -29,7 +29,8 @@ top-k helpers used by decode and package prefill.
 The ``fused/`` subpackage holds the fused single-launch MoE family (pipelined
 ragged GEMM, warp/medium decode, ragged-metadata routing, activation
 quantization, and the model-facing dispatch policy). See ``README.md`` for
-how the staged files here and ``fused/`` relate.
+how the staged files here and ``fused/`` relate. ``relu2_routes.py``, with
+the expert grouping of ``relu2_routes_plan.py``, serves ``relu2_moe_routes``.
 """
 
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.preprocess import (

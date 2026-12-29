@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """Regression test: GPT-OSS MXFP4 weight loading streams the iterator.
 
 A GPU-direct loader yields each checkpoint tensor already resident on the
@@ -26,7 +46,7 @@ from tokenspeed.runtime.models.gpt_oss import GptOssForCausalLM
 
 class TestGptOssMxfp4Streaming:
     def test_load_mxfp4_weights_streams_experts(self):
-        # The "weight" stand-in is the name; the stubs never touch tensor data.
+        # The stubs never read tensor data; only the names are checked.
         items = [
             "model.embed_tokens.weight",
             "model.layers.0.mlp.experts.gate_up_proj_blocks",
@@ -40,7 +60,7 @@ class TestGptOssMxfp4Streaming:
         def source():
             for name in items:
                 pulled.append(name)
-                yield name, name
+                yield name, torch.zeros(1)
 
         seen_experts = []
         received = {}

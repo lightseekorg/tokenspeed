@@ -390,7 +390,9 @@ def test_swiglu_deferred_finalize(num_tokens, precomputed, monkeypatch) -> None:
     # Compare CuTe and CUDA quantization through the expert kernels.
     with monkeypatch.context() as context:
         context.setattr(flashinfer_moe, "is_cute_dsl_available", lambda: False)
-        expected = kernel_moe_apply(plan, x, w, logits, do_finalize=True, **routes)
+        expected = kernel_moe_apply(
+            plan, x, w, logits, do_finalize=True, **routes, routing_staged=False
+        )
     seen = []
     original_quantizer = flashinfer_moe.mxfp8_quantize
 
@@ -401,7 +403,7 @@ def test_swiglu_deferred_finalize(num_tokens, precomputed, monkeypatch) -> None:
     with monkeypatch.context() as context:
         context.setattr(flashinfer_moe, "mxfp8_quantize", observe_quantizer)
         actual_finalized = kernel_moe_apply(
-            plan, x, w, logits, do_finalize=True, **routes
+            plan, x, w, logits, do_finalize=True, **routes, routing_staged=False
         )
     expected_backend = "cute-dsl" if flashinfer_moe.is_cute_dsl_available() else "cuda"
     assert seen == ([expected_backend] if num_tokens else [])
@@ -411,11 +413,11 @@ def test_swiglu_deferred_finalize(num_tokens, precomputed, monkeypatch) -> None:
             topk_weights=routes["topk_weights"].bfloat16(), topk_ids=routes["topk_ids"]
         )
         bf16_result = kernel_moe_apply(
-            plan, x, w, logits, do_finalize=True, **bf16_routes
+            plan, x, w, logits, do_finalize=True, **bf16_routes, routing_staged=False
         )
         torch.testing.assert_close(bf16_result, expected, rtol=0, atol=0)
     gemm, weights, idx = kernel_moe_apply(
-        plan, x, w, logits, do_finalize=False, **routes
+        plan, x, w, logits, do_finalize=False, **routes, routing_staged=False
     )
     assert weights.shape == (num_tokens, TOP_K)
     assert weights.dtype == torch.bfloat16
@@ -456,9 +458,11 @@ def test_swiglu_deferred_finalize(num_tokens, precomputed, monkeypatch) -> None:
     if num_tokens:
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            captured = kernel_moe_apply(plan, x, w, logits, do_finalize=True, **routes)
+            captured = kernel_moe_apply(
+                plan, x, w, logits, do_finalize=True, **routes, routing_staged=False
+            )
             gemm, route_weights, row_map = kernel_moe_apply(
-                plan, x, w, logits, do_finalize=False, **routes
+                plan, x, w, logits, do_finalize=False, **routes, routing_staged=False
             )
             captured_fused = moe_finalize_fuse_shared(
                 gemm,
@@ -473,7 +477,7 @@ def test_swiglu_deferred_finalize(num_tokens, precomputed, monkeypatch) -> None:
         with monkeypatch.context() as context:
             context.setattr(flashinfer_moe, "is_cute_dsl_available", lambda: False)
             expected_replay = kernel_moe_apply(
-                plan, x, w, logits, do_finalize=True, **routes
+                plan, x, w, logits, do_finalize=True, **routes, routing_staged=False
             )
         graph.replay()
         torch.testing.assert_close(captured, expected_replay, atol=0, rtol=0)
@@ -545,6 +549,7 @@ def test_swiglu_quantizer_keeps_native_padding(monkeypatch) -> None:
         topk_weights=weights,
         topk_ids=ids,
         do_finalize=True,
+        routing_staged=False,
     )
     seen = []
     original_quantizer = flashinfer_moe.mxfp8_quantize
@@ -562,6 +567,7 @@ def test_swiglu_quantizer_keeps_native_padding(monkeypatch) -> None:
         topk_weights=weights,
         topk_ids=ids,
         do_finalize=True,
+        routing_staged=False,
     )
     assert seen == ["cuda"]
     assert actual.shape == (4, original_hidden)
@@ -627,6 +633,7 @@ def test_situ_dispatch_autotune_preserves_normal_output(
             shared_weight=None,
             shared_out=None,
             out=out,
+            routing_staged=False,
         )
 
     with torch.no_grad():

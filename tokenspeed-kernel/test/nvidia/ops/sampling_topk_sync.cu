@@ -18,7 +18,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// Exercise the real radix kernel with delayed global histogram atomics.
+// Exercise the real compact kernel with delayed global candidate atomics.
 // The delay changes scheduling only; each update still uses CUDA atomicAdd.
 #include <algorithm>
 #include <cstdio>
@@ -31,31 +31,32 @@
 #include "air_top_p.cuh"
 #include "nv_util.h"
 
-__device__ int* delayed_histogram;
+__device__ int* delayed_count;
+__device__ int delayed_writes;
 
 template <typename T>
 __device__ T delayed_atomic_add(T* address, T value) {
+    const T previous = atomicAdd(address, value);
     if constexpr (std::is_same_v<T, int>) {
         const auto offset = reinterpret_cast<uintptr_t>(address)
-                          - reinterpret_cast<uintptr_t>(delayed_histogram);
-        if (blockIdx.x == 0 && threadIdx.x >= 32 && __isGlobal(address)
-            && offset < 2048 * sizeof(int)) {
+                          - reinterpret_cast<uintptr_t>(delayed_count);
+        if (blockIdx.x == 0 && __isGlobal(address) && offset == 0) {
+            atomicAdd(&delayed_writes, value);
             auto start = clock64();
             while (clock64() - start < 20000000ULL) {
                 __nanosleep(1000);
             }
         }
     }
-    return atomicAdd(address, value);
+    return previous;  // Delay the key store after publishing its reservation.
 }
 
-// Instrument only this header, with no production test hook or source rewriting.
-#define atomicAdd delayed_atomic_add
 #include "air_topk_stable.cuh"
-#undef atomicAdd
+#define atomicAdd delayed_atomic_add
 #include "fused_topk_topp.cu"
+#undef atomicAdd
 
-using TopKCounter = nv::air_topk_stable::Counter<float, int>;
+using TopKCounter = fused_topk_topp::Bounds;
 using TopPCounter = air_top_p::Counter<float>;
 
 void check_cuda(cudaError_t error) {
@@ -71,25 +72,17 @@ struct DeviceBuffer {
     DeviceBuffer& operator=(const DeviceBuffer&) = delete;
 };
 
-__global__ void save_counter(const TopKCounter* source, TopKCounter* dest) {
-    if (threadIdx.x == 0) *dest = *source;
-}
-
 int run(bool boundary, bool graph_mode) {
     constexpr int batch = 96, vocab = 131072, k = fused_topk_topp::K_TOPK_MAX;
     const size_t topk_size = fused_topk_topp::airTopKWorkspaceBytes(batch, vocab);
     DeviceBuffer<unsigned char> workspace(fused_topk_topp::getWorkspaceSize(batch, vocab));
     DeviceBuffer<float> probs(size_t(batch) * vocab), ps(batch);
     DeviceBuffer<int> ks(batch);
-    DeviceBuffer<TopKCounter> pass0(1);
+    DeviceBuffer<float> output(size_t(batch) * vocab);
     auto parts = nv::calc_aligned_pointers(workspace.data, {
         topk_size, sizeof(float) * batch * k, sizeof(int) * batch * k,
         air_top_p::getWorkspaceBytes<float>(batch, vocab)});
-    TopKCounter* counters;
-    int *histograms, *idx1, *idx2;
-    float *buf1, *buf2;
-    fused_topk_topp::airTopKResolveWorkspace<float, int, 11>(
-        parts[0], vocab, batch, counters, histograms, buf1, idx1, buf2, idx2);
+    auto* counters = static_cast<TopKCounter*>(parts[0]);
     TopPCounter* topp_counters;
     air_top_p::HisT<float>* topp_histograms;
     int* topp_counts;
@@ -98,8 +91,8 @@ int run(bool boundary, bool graph_mode) {
         topp_histograms, topp_counts, topp_buf1, topp_buf2);
     auto values = static_cast<float*>(parts[1]);
     auto indices = static_cast<int*>(parts[2]);
-    int* delayed_row = histograms + (batch - 1) * 2048;
-    check_cuda(cudaMemcpyToSymbol(delayed_histogram, &delayed_row, sizeof(delayed_row)));
+    int* delayed_row = &counters[batch - 1].count;
+    check_cuda(cudaMemcpyToSymbol(delayed_count, &delayed_row, sizeof(delayed_row)));
 
     std::vector<int> host_ks(batch, 1 << 30);
     host_ks.back() = k;
@@ -116,21 +109,12 @@ int run(bool boundary, bool graph_mode) {
     check_cuda(cudaMemcpy(ks.data, host_ks.data(), batch * sizeof(int), cudaMemcpyHostToDevice));
     check_cuda(cudaMemcpy(ps.data, host_ps.data(), batch * sizeof(float), cudaMemcpyHostToDevice));
 
-    cudaStream_t stream;
+    cudaStream_t stream, side;
+    check_cuda(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
     check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     auto launch = [&] {
-        fused_topk_topp::unifiedInitKernel<float, int, 2048, 2048><<<batch, 256, 0, stream>>>(
-            counters, histograms, topp_counters, topp_histograms, topp_counts,
-            batch, vocab, probs.data, ps.data, ks.data, k, false);
-        auto radix = nv::air_topk_stable::radix_kernel<float, int, 11, 512, false, true>;
-        radix<<<dim3(2, batch), 512, 0, stream>>>(probs.data, nullptr, probs.data, nullptr,
-            nullptr, nullptr, values, indices, counters, histograms, vocab, k, false, 0);
-        save_counter<<<1, 1, 0, stream>>>(counters + batch - 1, pass0.data);
-        radix<<<dim3(2, batch), 512, 0, stream>>>(probs.data, nullptr, probs.data, nullptr,
-            buf1, idx1, values, indices, counters, histograms, vocab, k, false, 1);
-        nv::air_topk_stable::radix_kernel<float, int, 11, 512, true, true>
-            <<<dim3(1, batch), 512, 0, stream>>>(probs.data, nullptr, buf1, idx1, buf2, idx2,
-                values, indices, counters, histograms, vocab, k, false, 2);
+        fused_topk_topp::invokeFusedTopKTopP(probs.data, ks.data, ps.data, output.data,
+            workspace.data, batch, vocab, stream, side, true, false);
         check_cuda(cudaGetLastError());
     };
     cudaGraph_t graph = nullptr;
@@ -142,26 +126,43 @@ int run(bool boundary, bool graph_mode) {
         check_cuda(cudaGraphInstantiate(&executable, graph, 0));
     }
     for (int iteration = 0; iteration < 4; ++iteration) {
+        const int zero = 0;
+        check_cuda(cudaMemcpyToSymbolAsync(delayed_writes, &zero, sizeof(zero), 0,
+                                           cudaMemcpyHostToDevice, stream));
+        // A zero key outranks every valid probability. An early reader must
+        // not see a correct key left over from the previous identical input.
+        check_cuda(cudaMemsetAsync(counters + batch, 0,
+                                   topk_size - sizeof(TopKCounter) * batch, stream));
+        check_cuda(cudaMemsetAsync(output.data, 0xff, sizeof(float) * batch * vocab, stream));
         if (graph_mode) check_cuda(cudaGraphLaunch(executable, stream));
         else launch();
         check_cuda(cudaStreamSynchronize(stream));
-        TopKCounter first, last;
+        TopKCounter last;
         std::vector<TopPCounter> topp(batch);
         std::vector<int> selected(k);
         std::vector<float> selected_values(k);
-        check_cuda(cudaMemcpy(&first, pass0.data, sizeof(first), cudaMemcpyDeviceToHost));
+        std::vector<float> result(vocab);
+        check_cuda(cudaMemcpy(result.data(), output.data + (batch - 1) * vocab,
+                              sizeof(float) * vocab, cudaMemcpyDeviceToHost));
         check_cuda(cudaMemcpy(&last, counters + batch - 1, sizeof(last), cudaMemcpyDeviceToHost));
         check_cuda(cudaMemcpy(topp.data(), topp_counters, sizeof(TopPCounter) * batch, cudaMemcpyDeviceToHost));
         check_cuda(cudaMemcpy(selected.data(), indices + (batch - 1) * k, k * sizeof(int), cudaMemcpyDeviceToHost));
         check_cuda(cudaMemcpy(selected_values.data(), values + (batch - 1) * k, k * sizeof(float), cudaMemcpyDeviceToHost));
         bool pointers_intact = true;
         for (int b = 0; b < batch; ++b) pointers_intact &= topp[b].in == probs.data + size_t(b) * vocab;
-        if (first.len != (boundary ? 129 : vocab) || first.k != k || last.out_cnt > k || !pointers_intact) {
-            std::fprintf(stderr, "pass0 len=%d expected=%d k=%d out_cnt=%d pointers_intact=%d\n",
-                first.len, boundary ? 129 : vocab, first.k, last.out_cnt, pointers_intact);
+        int delayed = 0;
+        check_cuda(cudaMemcpyFromSymbol(&delayed, delayed_writes, sizeof(delayed)));
+        if (last.k != k || last.count < k || last.count > fused_topk_topp::capacity(vocab) ||
+            delayed <= 0 || delayed > last.count || !pointers_intact) {
+            std::fprintf(stderr, "count=%d delayed=%d pointers_intact=%d\n",
+                last.count, delayed, pointers_intact);
             return 1;
         }
         std::sort(selected.begin(), selected.end());
+        for (int i = 0; i < vocab; ++i) {
+            bool keep = boundary ? (i == 0 || (i >= 2048 && i < 2175)) : i < k;
+            if (result[i] != (keep ? 1.0f / k : 0.0f)) return 1;
+        }
         for (int i = 0; i < k; ++i) {
             int expected = boundary && i > 0 ? 2047 + i : i;
             if (selected[i] != expected || selected_values[i] != (boundary ? 1.0f / 256 : 1.0f / vocab)) {
@@ -173,6 +174,7 @@ int run(bool boundary, bool graph_mode) {
     if (executable) check_cuda(cudaGraphExecDestroy(executable));
     if (graph) check_cuda(cudaGraphDestroy(graph));
     check_cuda(cudaStreamDestroy(stream));
+    check_cuda(cudaStreamDestroy(side));
     return 0;
 }
 

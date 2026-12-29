@@ -199,6 +199,7 @@ def _fake_model_for_post_load():
         kv_a_layernorm=SimpleNamespace(weight=torch.ones(KV_LORA)),
         w_kc=None,
         w_vc=None,
+        group_value_weight=None,
     )
     # post_load_weights only visits the layers this pipeline stage owns, which
     # it tells apart from PPMissingLayer by type.

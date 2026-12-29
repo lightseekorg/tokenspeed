@@ -135,7 +135,7 @@ def _prediction_tile(
     if prediction == 1:
         return 1
     if window_left >= 0:
-        from .flash_fwd_sm100_bias_decode import (
+        from tokenspeed_kernel.ops.attention.rmha._cute_dsl.flash_fwd_sm100_bias_decode import (
             choose_swa_prediction_tile,
         )
 
@@ -168,8 +168,7 @@ def _compile_decode(
 ):
     from cutlass import cute
     from flash_attn.cute.cute_dsl_utils import to_cute_tensor
-
-    from .flash_fwd_sm100_bias_decode import (
+    from tokenspeed_kernel.ops.attention.rmha._cute_dsl.flash_fwd_sm100_bias_decode import (
         FlashAttentionDecodeSm100Bias,
     )
 

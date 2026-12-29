@@ -36,7 +36,7 @@ import itertools
 import math
 
 import torch
-from tokenspeed_kernel_amd._extern import extern_compile_options
+from tokenspeed_kernel_amd._extern import extern_compile_options, release_wait_vmem
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 from tokenspeed_kernel_amd.ops.gfx950.attention._common import (
     _INV_LN2,
@@ -49,9 +49,11 @@ from tokenspeed_kernel_amd.ops.gfx950.attention._common import (
     _mfma_unscaled_fp8,
     _split_columns,
     _wave_maxima_unchanged,
+    async_copy_layout,
     attention_layouts,
     fp8_lse_shift,
     fp8_probability_shift,
+    kv_shared_layout,
     max,
     maximum,
     reject_block_scales,
@@ -196,32 +198,24 @@ def _use_warp_pipeline(
     return prefix >= window_left and 1 <= rounds <= _WARP_PIPELINE_MAX_WINDOW_ROUNDS
 
 
-def _launch_options(
-    num_warps: int, *, element_size: int, window_left: int, share_cus: bool
-) -> dict:
+def _launch_options(num_warps: int, *, element_size: int, share_cus: bool) -> dict:
     """Compile options of an extend launch.
 
-    The launch has num_warps waves a work-group, K/V elements of
-    element_size bytes and window_left (-1: full attention). With share_cus
-    (_shares_cus), the 8-wave tile under full attention with FP8 K/V also
-    takes four waves a SIMD. The warm-up compiles both values of share_cus,
-    so no launch compiles.
+    The launch has num_warps waves a work-group and K/V elements of
+    element_size bytes. With share_cus (_shares_cus), the 8-wave tile with
+    FP8 K/V also takes four waves a SIMD. The warm-up compiles both values of
+    share_cus, so no launch compiles.
     """
     options = dict(num_warps=num_warps, **extern_compile_options())
-    if (
-        num_warps == _WARP_PIPELINE_NUM_WARPS
-        and element_size == 1
-        and window_left < 0
-        and share_cus
-    ):
-        # Left to the compiler, the tile's registers fit one work-group (two
-        # waves a SIMD) on a CU, and little hides its LDS reads and pipeline
-        # waits. Four waves a SIMD cap it at 128 VGPRs, so two work-groups
-        # share a CU (their K/V rings fit in LDS together). The math and its
-        # order are unchanged, so outputs stay bit-identical. The
-        # sliding-window and 16-bit K/V variants keep the compiler's
-        # occupancy: at 128 VGPRs they spill hundreds of bytes a wave.
-        # Which launches take it: see _shares_cus.
+    if num_warps == _WARP_PIPELINE_NUM_WARPS and element_size == 1 and share_cus:
+        # Left to the compiler, the tile's registers (132 VGPRs with a
+        # sliding window) fit one work-group (two waves a SIMD) on a CU, and
+        # little hides its LDS reads and pipeline waits. Four waves a SIMD cap
+        # it at 128 VGPRs, so two work-groups share a CU (their K/V rings fit
+        # in LDS together); the sliding-window variant spills one VGPR outside
+        # its loop. The math and its order are unchanged, so outputs stay
+        # bit-identical. 16-bit K/V keeps the compiler's occupancy: at 128
+        # VGPRs it spills 48 of them. Which launches take it: see _shares_cus.
         options["waves_per_eu"] = 4
     return options
 
@@ -271,6 +265,15 @@ def _select_extend_tile(
         if max_seqlen_q <= block_m:
             break
     return _extend_tile(block_m, num_warps, group_size)
+
+
+@gluon.jit
+def _owner_head_pointer(owner, addresses):
+    # The sender's column offset is already included in every address.
+    address = addresses[0]
+    for peer in gl.static_range(1, len(addresses)):
+        address = gl.where(owner == peer, addresses[peer], address)
+    return gl.multiple_of(address.to(gl.pointer_type(gl.bfloat16)), 16)
 
 
 @gluon.aggregate
@@ -324,6 +327,7 @@ class ExtendConfig:
         IS_FP8,
         KV_DTYPE,
         q_strides,
+        KV_SPLIT,
     ):
         assert HEAD_DIM in (64, 128, 256)
         assert BLOCK_N == PAGE_SIZE
@@ -351,6 +355,19 @@ class ExtendConfig:
             KV_DTYPE,
             num_warps=NUM_WARPS,
             instr_shape=[32, 32, 64] if IS_FP8 else [32, 32, 16],
+            # FP8 PV operands at k_width 4 match the score layout, so P needs
+            # no lane exchange; only the MFMA's sum over keys is reordered.
+            # Measured faster only on the 4-wave unsplit tile at head dim 64
+            # and group 8. The 8-wave and split-K binaries spill at 4, and
+            # head dim 256 runs slower without spilling, so the rest keep 8.
+            fp8_pv_k_width=(
+                4
+                if NUM_WARPS == 4
+                and HEAD_DIM == 64
+                and padded_group_size == 8
+                and not KV_SPLIT
+                else 8
+            ),
         )
 
         self.N_HEADS = gl.constexpr(N_HEADS)
@@ -391,6 +408,39 @@ class ExtendConfig:
                 [NUM_WARPS, 1],
                 [1, 0],
             )
+            # A wave's copy fills 256 bytes, four rows: one pass over the 64
+            # LDS banks. Padding each such group shifts the next four rows by
+            # 16 bytes for K, whose ds_read_b128 serves keys 0-3, 12-15, 20-23
+            # and 24-27 of one 16-byte column together, and by 32 bytes for V,
+            # whose ds_read_b64_tr_b8 serves 32 bytes of eight consecutive
+            # keys together, so each read touches every bank once. The
+            # built-in's paddings, sized for 128-bit copies and its own row
+            # order, leave both reads two-way conflicted under these copies.
+            assert HEAD_DIM == 64
+            copy_elems = 64 * load_vec
+            k_smem_layout = gl.PaddedSharedLayout.with_identity_for(
+                [[copy_elems, 16]], [BLOCK_N, HEAD_DIM], [1, 0]
+            )
+            v_smem_layout = gl.PaddedSharedLayout.with_identity_for(
+                [[copy_elems, 32]], [BLOCK_N, HEAD_DIM], [1, 0]
+            )
+        elif IS_FP8 and v_layout.k_width == 4:
+            # At k_width 4 a transposed V read (ds_read_b64_tr_b8) serves keys
+            # 0-3 and 8-11 together, which row-major V leaves two-way bank
+            # conflicted and the built-in's V layout four-way. K's row order,
+            # with 32 bytes of padding per wave copy for V, keeps both K and V
+            # reads free of conflicts, and one copy layout fills both tiles.
+            k_smem_layout = kv_shared_layout(
+                k_layout, BLOCK_N, HEAD_DIM, KV_DTYPE, is_key=True
+            )
+            load_vec = 128 // KV_DTYPE.primitive_bitwidth
+            v_smem_layout = gl.PaddedSharedLayout(
+                [[64 * load_vec, 32]],
+                k_smem_layout.offset_bases,
+                [],
+                [BLOCK_N, HEAD_DIM],
+            )
+            load_layout = async_copy_layout(k_smem_layout, load_vec, NUM_WARPS)
         self.load_layout = gl.constexpr(load_layout)
         self.store_layout = gl.constexpr(store_layout)
         self.k_smem_layout = gl.constexpr(k_smem_layout)
@@ -708,20 +758,54 @@ class ExtendProgram:
         return l_i
 
     @gluon.jit
-    def store_output(self, output):
+    def store_output(self, output, owner_addresses, rows_per_owner):
         cfg = self.cfg
         offs_m = gl.arange(0, cfg.BLOCK_M, layout=gl.SliceLayout(1, cfg.store_layout))
         offs_d = gl.arange(0, cfg.HEAD_DIM, layout=gl.SliceLayout(0, cfg.store_layout))
         q_pos = self.row_qpos(offs_m)
         q_head = self.row_qhead(offs_m)
-        offsets = (
-            ((self.seq_base + q_pos[:, None]) * cfg.N_HEADS + q_head[:, None])
-            * cfg.HEAD_DIM
-            + offs_d[None, :]
-        ).to(gl.int32)
-        mask = (q_pos[:, None] < self.seq_len) & self.row_has_head(offs_m)[:, None]
-        output = output.to(self.output_ptr.dtype.element_ty)
-        cdna4.buffer_store(output, self.output_ptr, offsets, mask=mask)
+        if owner_addresses is not None:
+            # A tile fits in one shard or straddles a single boundary.
+            gl.static_assert(len(owner_addresses) == 4)
+            gl.static_assert(
+                cfg.N_HEADS == 32 and cfg.N_KV_HEADS == 4 and cfg.HEAD_DIM == 64
+            )
+            gl.static_assert(cfg.IS_FP8 and (cfg.BLOCK_Q == 16 or cfg.BLOCK_Q == 32))
+            width: gl.constexpr = len(owner_addresses) * cfg.N_HEADS * cfg.HEAD_DIM
+            first = self.seq_base + self.q_pos_base
+            owner = first // rows_per_owner
+            boundary = (owner + 1) * rows_per_owner
+            rows = self.seq_base + q_pos
+            target = _owner_head_pointer(owner, owner_addresses)
+            offsets = (
+                (rows[:, None] - owner * rows_per_owner) * width
+                + q_head[:, None] * cfg.HEAD_DIM
+                + offs_d[None, :]
+            ).to(gl.int32)
+            valid = (q_pos[:, None] < self.seq_len) & self.row_has_head(offs_m)[:, None]
+            output = output.to(gl.bfloat16)
+            left = valid & (rows[:, None] < boundary)
+            cdna4.buffer_store(output, target, offsets, mask=left, cache=".wt")
+            if min(first + cfg.BLOCK_Q, self.seq_base + self.seq_len) > boundary:
+                other = _owner_head_pointer(owner + 1, owner_addresses)
+                right = valid & (rows[:, None] >= boundary)
+                cdna4.buffer_store(
+                    output,
+                    other,
+                    offsets - rows_per_owner * width,
+                    mask=right,
+                    cache=".wt",
+                )
+            release_wait_vmem()
+        else:
+            offsets = (
+                ((self.seq_base + q_pos[:, None]) * cfg.N_HEADS + q_head[:, None])
+                * cfg.HEAD_DIM
+                + offs_d[None, :]
+            ).to(gl.int32)
+            mask = (q_pos[:, None] < self.seq_len) & self.row_has_head(offs_m)[:, None]
+            output = output.to(self.output_ptr.dtype.element_ty)
+            cdna4.buffer_store(output, self.output_ptr, offsets, mask=mask)
 
     @gluon.jit
     def store_lse(self, l_i, m_i):
@@ -899,9 +983,14 @@ def _softmax_max(program, scores, m_run, start_n, kv_end, MASKED: gl.constexpr):
         shifted = scores * cfg.SM_SCALE - m_new[:, None]
     first_half, second_half = _split_columns(shifted)
     first, second = _split_columns(first_half)
-    p_first = _keep_in_cluster(gl.exp2(first))
-    second = _keep_in_cluster(second)
-    second_half = _keep_in_cluster(second_half)
+    p_first = gl.exp2(first)
+    if cfg.IS_FP8:
+        # Only FP8 pins the values here: unpinned, its 128-VGPR loop measured
+        # 2-6% slower. 16-bit K/V keeps them in this cluster unpinned, where
+        # the pins' tied registers would cost about 20 v_mov_b32 a page.
+        p_first = _keep_in_cluster(p_first)
+        second = _keep_in_cluster(second)
+        second_half = _keep_in_cluster(second_half)
     return m_new, p_first, second, second_half
 
 
@@ -916,13 +1005,10 @@ def _softmax_sum(program, p_first, second, second_half, l_i, alpha):
         l_i = l_i + gl.sum(p, axis=1)
     # With 16-bit P (k_width 4) the PV operand matches the score layout
     # register for register, so the conversion moves no data; FP8 (k_width 8)
-    # exchanges columns with the lane-32 partner.
+    # exchanges columns with the lane-32 partner. Either way the conversion
+    # stays in this cluster unpinned.
     p = gl.convert_layout(p.to(program.q_ptr.dtype.element_ty), cfg.p_layout)
-    if cfg.IS_FP8:
-        # Pinning packs four FP8 values per asm operand; the lane exchange that
-        # forms p already keeps it in this cluster (as the MLA 8-wave prefill).
-        return p, l_i
-    return _keep_in_cluster(p), l_i
+    return p, l_i
 
 
 @gluon.jit
@@ -1295,7 +1381,7 @@ _PER_CALL_ARGS = ("num_seqs", "k_cache_ptr", "v_cache_ptr")
 # tensor's storage fits in 2 GB, and the arena is sized after startup's warm-up
 # (a small probe arena, then the full one). Pages are addressed from an int64
 # page base, so one binary serves both.
-@gluon.jit(do_not_specialize=_PER_CALL_ARGS)
+@gluon.jit(do_not_specialize=_PER_CALL_ARGS + ("rows_per_owner",))
 def gluon_mha_extend_gfx950(
     q_ptr,
     k_cache_ptr,
@@ -1327,6 +1413,8 @@ def gluon_mha_extend_gfx950(
     IS_FP8: gl.constexpr,
     RAGGED: gl.constexpr,
     NUM_STAGES: gl.constexpr,
+    owner_addresses,
+    rows_per_owner,
 ):
     cfg = ExtendConfig(
         N_HEADS,
@@ -1346,6 +1434,7 @@ def gluon_mha_extend_gfx950(
         IS_FP8,
         k_cache_ptr.dtype.element_ty,
         InputStrides(Q_STRIDE_T, Q_STRIDE_H, Q_STRIDE_D),
+        False,  # KV_SPLIT
     )
     pid_q = gl.program_id(0)
     if RAGGED:
@@ -1360,6 +1449,21 @@ def gluon_mha_extend_gfx950(
         pid_q, pid_batch, kv_head = _remap_extend_program(
             pid_q, pid_batch, kv_head, RAGGED, N_KV_HEADS
         )
+    if owner_addresses is not None and WINDOW_LEFT == 2047:
+        # Stripe pairs of sliding blocks across owners before the request
+        # lookup. Leave padding in place, including surplus ragged blocks.
+        gl.static_assert(BLOCK_Q == 16)
+        width = gl.num_programs(0)
+        flat = pid_q + pid_batch * width
+        owners: gl.constexpr = len(owner_addresses)
+        stripe = rows_per_owner // (2 * BLOCK_Q) * 2
+        mapped = flat // (2 * owners) * 2 + flat % 2 + (flat // 2 % owners) * stripe
+        chosen = gl.where(flat < stripe * owners, mapped, flat)
+        if RAGGED:
+            pid_q = chosen
+        else:
+            pid_q = chosen % width
+            pid_batch = chosen // width
     batch, q_pos_base = _resolve_grid(
         cu_seqlens_q_ptr,
         num_seqs,
@@ -1368,6 +1472,10 @@ def gluon_mha_extend_gfx950(
         pid_q,
         pid_batch,
     )
+    if owner_addresses is not None:
+        # Direct stores use the peer addresses. Do not specialize the unused
+        # local output argument on the size of the caller's symmetric heap.
+        output_ptr = owner_addresses[0].to(gl.pointer_type(gl.bfloat16))
     program = ExtendProgram.create(
         cfg,
         q_ptr,
@@ -1428,7 +1536,7 @@ def gluon_mha_extend_gfx950(
     denom = gl.where(l_i > 0.0, l_i, 1.0)
     output = acc * (1.0 / denom)[:, None]
     output = gl.convert_layout(output, cfg.store_layout)
-    program.store_output(output)
+    program.store_output(output, owner_addresses, rows_per_owner)
     program.store_lse(l_i, m_i)
 
 
@@ -1493,6 +1601,7 @@ def gluon_mha_extend_split_gfx950(
         IS_FP8,
         k_cache_ptr.dtype.element_ty,
         InputStrides(Q_STRIDE_T, Q_STRIDE_H, Q_STRIDE_D),
+        True,  # KV_SPLIT
     )
     if RAGGED:
         kv_head = gl.program_id(1)
@@ -1733,6 +1842,7 @@ def launch_gluon_mha_extend_gfx950(
     q_scale: torch.Tensor | None = None,
     k_scale: torch.Tensor | None = None,
     v_scale: torch.Tensor | None = None,
+    owner_heads=None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     reject_block_scales(
         "gluon_mha_extend_gfx950", q_scale=q_scale, k_scale=k_scale, v_scale=v_scale
@@ -1752,6 +1862,7 @@ def launch_gluon_mha_extend_gfx950(
         max_seqlen_k=max_seqlen_k,
         softmax_scale=softmax_scale,
         compile_all_variants=False,
+        owner_heads=owner_heads,
     )
 
 
@@ -1774,6 +1885,7 @@ def warmup_gluon_mha_extend_gfx950(
     q_scale: torch.Tensor | None = None,
     k_scale: torch.Tensor | None = None,
     v_scale: torch.Tensor | None = None,
+    owner_heads=None,
 ) -> None:
     """Compile every kernel variant the extend launcher can pick, without running.
 
@@ -1782,8 +1894,9 @@ def warmup_gluon_mha_extend_gfx950(
     split count is a multiple of 16 follow the batch; each choice is a
     separate binary. This compiles all of them for the model's heads, dtypes, window,
     sinks and LSE output, and for the tensors' strides and alignment, so a
-    server can compile them at startup. The batch shape of the arguments
-    (lengths, request count) does not matter.
+    server can compile them at startup. For compatible head layouts this
+    includes both grids for direct return, even if the warmup batch has
+    different lengths or supplies no ``owner_heads`` destination.
     """
     reject_block_scales(
         "gluon_mha_extend_gfx950", q_scale=q_scale, k_scale=k_scale, v_scale=v_scale
@@ -1803,6 +1916,7 @@ def warmup_gluon_mha_extend_gfx950(
         max_seqlen_k=max_seqlen_k,
         softmax_scale=softmax_scale,
         compile_all_variants=True,
+        owner_heads=owner_heads,
     )
 
 
@@ -1822,6 +1936,7 @@ def _extend(
     max_seqlen_k: int,
     softmax_scale: float | None,
     compile_all_variants: bool,
+    owner_heads,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
     """Launch the extend variant this batch selects, or compile them all.
 
@@ -1900,7 +2015,6 @@ def _extend(
 
     is_fp8 = q.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
     out_dtype = torch.bfloat16 if is_fp8 else q.dtype
-    output = torch.empty(q.shape, device=q.device, dtype=out_dtype)
     if return_lse:
         lse = torch.empty((q.shape[0], n_heads), device=q.device, dtype=torch.float32)
         lse_arg = lse
@@ -2022,22 +2136,66 @@ def _extend(
             return_lse,
         )
 
-    def unsplit_args(tile, num_stages, ragged):
+    # Keep the warmup independent of the current prefix and row count.
+    # Partials, LSE and short-prefix tiles keep local output.
+    owner_tile = None
+    if (
+        (owner_heads is not None or compile_all_variants)
+        and is_causal
+        and not has_sink
+        and not return_lse
+        and (page_size, n_heads, n_kv_heads, head_dim) == (64, 32, 4, 64)
+        and q.dtype == k_cache.dtype == v_cache.dtype == torch.float8_e4m3fn
+        and (compile_all_variants or q.is_contiguous())
+    ):
+        if window_left == -1:
+            owner_tile = ((256, 32, 64, 8), 4)
+        elif window_left == 2047:
+            owner_tile = ((128, 16, 64, 4), 1)
+    rows_per_owner, remainder = divmod(total_q, 4)
+    direct = (
+        not compile_all_variants
+        and owner_tile == (tile, num_stages)
+        and num_kv_splits == 1
+        and not remainder
+        and rows_per_owner >= block_q
+    )
+    if direct:
+        addresses, output = owner_heads
+        width = len(addresses) * n_heads * head_dim
+        assert len(addresses) == 4 and all(x > 2**32 and x % 32 == 0 for x in addresses)
+        assert output.shape == (rows_per_owner, width) and output.dtype == out_dtype
+        assert output.is_contiguous() and output.device == q.device
+        # Buffer stores use int32 byte offsets, including a tile's masked tail.
+        assert (rows_per_owner + block_q) * width * output.element_size() <= 2**31
+    else:
+        output = torch.empty(q.shape, device=q.device, dtype=out_dtype)
+
+    # Startup may see a strided slice of a packed projection. Compile the
+    # direct variant with its actual contiguous strides and aligned i64 peers.
+    owner_q = q
+    if compile_all_variants and owner_tile is not None:
+        owner_q = q.new_empty((1, n_heads, head_dim))
+        addresses = (1 << 33,) * 4
+
+    def unsplit_args(tile, num_stages, ragged, *, to_owners):
         block_m, block_q, block_n, num_warps = tile
+        query = owner_q if to_owners else q
         return (
-            q,
+            query,
             k_cache,
             v_cache,
             page_table,
-            output,
-            lse_arg,
-            sink_arg,
+            None if to_owners else output,
+            # Owner output skips LSE and sinks. ExtendProgram requires tensor pointers.
+            query if to_owners else lse_arg,
+            query if to_owners else sink_arg,
             cu_q_i32,
             cache_i32,
             batch,
-            q.stride(0),
-            q.stride(1),
-            q.stride(2),
+            query.stride(0),
+            query.stride(1),
+            query.stride(2),
             sm_scale,
             page_table.stride(0),
             page_size,
@@ -2055,6 +2213,8 @@ def _extend(
             is_fp8,
             ragged,
             num_stages,
+            addresses if to_owners else None,
+            rows_per_owner if to_owners else 0,
         )
 
     def split_buffers(rows, num_kv_splits):
@@ -2099,7 +2259,6 @@ def _extend(
                     **_launch_options(
                         tile[3],
                         element_size=k_cache.element_size(),
-                        window_left=window_left,
                         share_cus=share_cus,
                     ),
                 )
@@ -2112,7 +2271,12 @@ def _extend(
             for ragged, options in itertools.product((False, True), option_sets):
                 for stages in stage_choices:
                     gluon_mha_extend_gfx950.warmup(
-                        *unsplit_args(tile, stages, ragged), **options
+                        *unsplit_args(tile, stages, ragged, to_owners=False), **options
+                    )
+                if owner_tile is not None and tile == owner_tile[0]:
+                    gluon_mha_extend_gfx950.warmup(
+                        *unsplit_args(tile, owner_tile[1], ragged, to_owners=True),
+                        **options,
                     )
                 if is_sliding:
                     continue
@@ -2132,7 +2296,6 @@ def _extend(
     launch_options = _launch_options(
         num_warps,
         element_size=k_cache.element_size(),
-        window_left=window_left,
         share_cus=_shares_cus(batch, grid_num_q_blocks * n_kv_heads * num_kv_splits),
     )
     if num_kv_splits > 1:
@@ -2159,7 +2322,7 @@ def _extend(
     else:
         grid = (blocks_per_req, batch, n_kv_heads)
     gluon_mha_extend_gfx950[grid](
-        *unsplit_args(tile, num_stages, use_ragged),
+        *unsplit_args(tile, num_stages, use_ragged, to_owners=direct),
         **launch_options,
     )
     if return_lse:

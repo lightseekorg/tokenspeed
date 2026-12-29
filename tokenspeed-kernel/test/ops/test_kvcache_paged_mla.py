@@ -60,6 +60,52 @@ def test_mla_paged_scatter_gather_preserves_other_fields(rank, page_size, rows):
     assert torch.all(cache[0].float() == 7)
 
 
+def test_mla_kv_write_warmup_prepares_every_row_bucket():
+    """A prefill writes as many latent rows as it commits, and each row
+    count's launch shape keys its own kernel. Under warmup one write
+    compiles them all, so no later write compiles."""
+    from tokenspeed_kernel.ops.kvcache import triton as kvcache_triton
+    from utils import assert_warmup_covers
+
+    rank, page_size, rows = 512, 64, 16384
+    pages = rows // page_size + 1
+    cache = torch.zeros(
+        (pages, page_size, 1, rank + 64), device="cuda", dtype=torch.float8_e4m3fn
+    )
+    src = torch.randn(rows, 1, rank + 64, device="cuda", dtype=torch.bfloat16)
+    slots = torch.arange(rows, device="cuda") + page_size
+
+    def write(count, warm_variants=False):
+        set_mla_kv_buffer_triton(
+            cache,
+            slots[:count],
+            src[:count, ..., :rank],
+            src[:count, ..., rank:],
+            enable_pdl=False,
+            write_mask=None,
+            warm_variants=warm_variants,
+        )
+
+    assert_warmup_covers(
+        (
+            kvcache_triton._set_mla_kv_buffer_kernel,
+            kvcache_triton._set_mla_kv_buffer_per_loc_kernel,
+        ),
+        lambda: write(8191, warm_variants=True),
+        write,
+        (1, 300, 511, 512, 2047, 2048, 8192, 16384),
+    )
+    nope = torch.empty_like(src[..., :rank])
+    rope = torch.empty_like(src[..., rank:])
+    get_mla_kv_buffer_triton(cache, slots, nope, rope, enable_pdl=False)
+    torch.testing.assert_close(
+        torch.cat((nope, rope), dim=-1),
+        src.to(torch.float8_e4m3fn).to(torch.bfloat16),
+        rtol=0,
+        atol=0,
+    )
+
+
 def test_index_scatter_uses_physical_page_stride():
     page_size, head_dim, pages = 64, 128, 4
     width = head_dim + 4

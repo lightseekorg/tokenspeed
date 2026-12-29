@@ -42,20 +42,23 @@ from tokenspeed_kernel_amd.ops.gfx950.attention._common import (
 
 
 @gluon.constexpr_function
-def _klora_shared_layout(D_V, TILE_K):
-    """The staged keys' 512 latent bytes in rows, a 16-byte pad after every
-    two rows, and keys c and c + 16 of each 32 in adjacent rows.
+def _klora_shared_layout(D_V, TILE_K, PAD):
+    """The staged keys' 512 latent bytes in rows, a ``PAD``-byte pad after
+    every two rows, and keys c and c + 16 of each 32 in adjacent rows.
 
     One gather instruction fills two adjacent rows (1 KB) from 64 lanes.
-    The score product reads 16 bytes of 16 consecutive keys at a time and
-    the value product 8 bytes of 8 consecutive keys: 1040 bytes apart, they
-    fall in distinct banks (plain rows 512 bytes apart share banks)."""
+    The 32x32 score product reads 16 bytes of 16 consecutive keys at a time
+    and the value product 8 bytes of 8 consecutive keys: with a 16-byte pad,
+    1040 bytes apart, they fall in distinct banks (plain rows 512 bytes
+    apart share banks). A 16x16 score product's reads take keys n..n + 3
+    and n + 12..n + 15 with keys n + 4..n + 11 16 bytes further, which a
+    32-byte pad spreads instead."""
     assert D_V == 512 and TILE_K % 32 == 0
     key_bases = [[0, 16], [0, 1], [0, 2], [0, 4], [0, 8]]
     key_bases += [[0, 1 << b] for b in range(5, TILE_K.bit_length() - 1)]
     dim_bases = [[1 << b, 0] for b in range(D_V.bit_length() - 1)]
     return gl.PaddedSharedLayout(
-        [[2 * D_V, 16]], dim_bases + key_bases, [], [D_V, TILE_K]
+        [[2 * D_V, PAD]], dim_bases + key_bases, [], [D_V, TILE_K]
     )
 
 

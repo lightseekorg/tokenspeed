@@ -67,7 +67,6 @@ def backend_pair(request):
     def create(*, stream, logprob_order, recorded_proposals):
         config = SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=recorded_proposals,
             sampling_stream=stream,
             logprob_order=logprob_order,
             enable_output_logprobs=True,
@@ -177,9 +176,7 @@ def _reference_target_mass(logits, tokens):
     return left.gather(-1, ranks[:, None]).squeeze(-1)
 
 
-@pytest.mark.parametrize(
-    "recorded_proposals", [False, True], ids=["target_only", "one_hot_q"]
-)
+@pytest.mark.parametrize("recorded_proposals", [True], ids=["one_hot_q"])
 @pytest.mark.parametrize(
     "stream,logprob_order,numerics",
     [

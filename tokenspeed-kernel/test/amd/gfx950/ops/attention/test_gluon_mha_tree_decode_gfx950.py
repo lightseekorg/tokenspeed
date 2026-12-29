@@ -72,12 +72,16 @@ def _problem(
     gen = torch.Generator().manual_seed(seed)
     bs = len(prefixes)
     seq_lens = [0 if p is None else p + window for p in prefixes]
-    max_pages = max(1, (max(seq_lens) + PAGE - 1) // PAGE)
-    table = torch.zeros(bs, max_pages + 3, dtype=torch.int32)
-    num_pages = bs * max_pages + 1
-    table[:, :max_pages] = (torch.randperm(bs * max_pages, generator=gen) + 1).view(
-        bs, max_pages
-    )
+    pages = [(n + PAGE - 1) // PAGE for n in seq_lens]
+    table = torch.zeros(bs, max(1, max(pages)) + 3, dtype=torch.int32)
+    # Each request's pages, shuffled over a pool that holds only those (and
+    # the unused page 0), so the CPU draws no keys that nothing reads.
+    num_pages = sum(pages) + 1
+    shuffled = torch.randperm(num_pages - 1, generator=gen) + 1
+    start = 0
+    for b, count in enumerate(pages):
+        table[b, :count] = shuffled[start : start + count]
+        start += count
     k = torch.randn(num_pages, PAGE, kv_heads, dim, generator=gen).to(kv_dtype)
     v = torch.randn(num_pages, PAGE, kv_heads, dim, generator=gen).to(kv_dtype)
     # Scale the queries so the softmax is far from uniform.
@@ -108,24 +112,25 @@ def _problem(
         if length == 0:
             continue
         pos = torch.arange(length)
-        slots = (table[b, pos // PAGE].long() * PAGE + pos % PAGE).tolist()
+        slots = table[b, pos // PAGE].long() * PAGE + pos % PAGE
         kk = flat_k[slots].float().repeat_interleave(group, 1)
         vv = flat_v[slots].float().repeat_interleave(group, 1)
         prefix = length - window
         first = 0 if window_left < 0 else max(prefix - 1 - window_left, 0)
+        # All of a request's rows at once: each sees the prefix keys from
+        # ``first`` and the window keys its mask bits set.
+        vis = torch.zeros(rows, length, dtype=torch.bool)
+        vis[:, first:prefix] = True
         for r in range(rows):
             bits = row_bits[b * rows + r]
-            vis = torch.tensor(
-                [
-                    first <= j < prefix
-                    or (j >= prefix and bool((bits >> (j - prefix)) & 1))
-                    for j in range(length)
-                ]
+            vis[r, prefix:] = torch.tensor(
+                [bool((bits >> j) & 1) for j in range(window)]
             )
-            s = torch.einsum("hd,xhd->hx", q[b * rows + r].float(), kk) * dim**-0.5
-            s = s.masked_fill(~vis[None], float("-inf"))
-            p = torch.nan_to_num(torch.softmax(s, -1), nan=0.0)
-            ref[b * rows + r] = torch.einsum("hx,xhd->hd", p, vv)
+        req = slice(b * rows, (b + 1) * rows)
+        s = torch.einsum("rhd,xhd->rhx", q[req].float(), kk) * dim**-0.5
+        s = s.masked_fill(~vis[:, None], float("-inf"))
+        p = torch.nan_to_num(torch.softmax(s, -1), nan=0.0)
+        ref[req] = torch.einsum("rhx,xhd->rhd", p, vv)
     if unseen_nan:
         for b, length in enumerate(seq_lens):
             if length == 0:
@@ -160,12 +165,25 @@ def _check(out, ref, q_dtype):
     torch.testing.assert_close(out, ref, atol=tol, rtol=tol)
 
 
-DTYPES = [(BF16, BF16), (BF16, FP8), (FP8, FP8)]
-DTYPE_IDS = ["bf16", "w8a16", "w8a8"]
-
-
-@pytest.mark.parametrize("q_dtype,kv_dtype", DTYPES, ids=DTYPE_IDS)
-@pytest.mark.parametrize("bs", [1, 5, 8, 32])
+# Query and cache dtypes: BF16 (bf16), BF16 over FP8 (w8a16), FP8 (w8a8). One
+# and five requests (4 and 20 requests x KV heads) keep the decode's tiles; 8
+# (at the wide-tile threshold) and 32 requests take the wide tile of their
+# cache dtype. Every dtype pair runs on both sides of the threshold, and both
+# wide tiles at 32 requests.
+@pytest.mark.parametrize(
+    "bs,q_dtype,kv_dtype",
+    [
+        pytest.param(1, BF16, BF16, id="1-bf16"),
+        pytest.param(5, BF16, BF16, id="5-bf16"),
+        pytest.param(5, BF16, FP8, id="5-w8a16"),
+        pytest.param(5, FP8, FP8, id="5-w8a8"),
+        pytest.param(8, BF16, BF16, id="8-bf16"),
+        pytest.param(8, BF16, FP8, id="8-w8a16"),
+        pytest.param(8, FP8, FP8, id="8-w8a8"),
+        pytest.param(32, BF16, BF16, id="32-bf16"),
+        pytest.param(32, FP8, FP8, id="32-w8a8"),
+    ],
+)
 def test_verify_rows(q_dtype, kv_dtype, bs):
     """Target verify: 16 rows over a 16-key window, head dim 256, 24/4 heads.
     From 8 requests (32 requests x KV heads) the launcher takes the wide
@@ -182,9 +200,23 @@ def test_verify_rows(q_dtype, kv_dtype, bs):
     _check(out, ref, q_dtype)
 
 
-@pytest.mark.parametrize("q_dtype,kv_dtype", DTYPES, ids=DTYPE_IDS)
-@pytest.mark.parametrize("window", [16, 44, 80])
-@pytest.mark.parametrize("window_left", [-1, 40, 4095])
+# Each tree window (16 and 44 keys in one mask word, 80 in two) runs with each
+# sliding window (none, 40 keys, 4095 keys); the dtype pairs rotate so that
+# each also meets every tree window and every sliding window once.
+@pytest.mark.parametrize(
+    "window_left,window,q_dtype,kv_dtype",
+    [
+        pytest.param(-1, 16, BF16, BF16, id="-1-16-bf16"),
+        pytest.param(-1, 44, BF16, FP8, id="-1-44-w8a16"),
+        pytest.param(-1, 80, FP8, FP8, id="-1-80-w8a8"),
+        pytest.param(40, 16, BF16, FP8, id="40-16-w8a16"),
+        pytest.param(40, 44, FP8, FP8, id="40-44-w8a8"),
+        pytest.param(40, 80, BF16, BF16, id="40-80-bf16"),
+        pytest.param(4095, 16, FP8, FP8, id="4095-16-w8a8"),
+        pytest.param(4095, 44, BF16, BF16, id="4095-44-bf16"),
+        pytest.param(4095, 80, BF16, FP8, id="4095-80-w8a16"),
+    ],
+)
 def test_lane_rows(q_dtype, kv_dtype, window, window_left):
     """EAGLE-4 lanes: 4 rows over (steps - 1) * 4 window keys; 80 keys take a
     second mask word. A sliding draft layer sees the window ending at the

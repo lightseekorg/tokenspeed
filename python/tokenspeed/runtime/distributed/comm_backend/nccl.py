@@ -36,6 +36,10 @@ from tokenspeed.runtime.distributed.comm_backend.base import (
     CommWork,
     Group,
 )
+from tokenspeed.runtime.execution.breakable_cuda_graph import (
+    BreakableCapture,
+    break_here,
+)
 
 
 def _interleave_rank_chunks(
@@ -84,6 +88,10 @@ class NcclBackend(CommBackend):
         # torch.distributed only: PyNccl builds its communicator at a group's
         # first collective, which on a named group may fall inside a forward.
         return NcclBackend(group_name=name)
+
+    def _sum_in_place(self, tensor: torch.Tensor, group: Group) -> None:
+        res = self._get_or_create_resources(group)
+        torch.distributed.all_reduce(tensor, group=res["device_group"])
 
     def _get_or_create_resources(self, group: Group):
         if group in self._resources:
@@ -140,6 +148,15 @@ class NcclBackend(CommBackend):
         pynccl = res["pynccl_comm"]
         if pynccl is not None and not pynccl.disabled:
             pynccl.all_reduce(tensor, op=op)
+        elif (
+            (cap := BreakableCapture.current()) is not None
+            and cap.eager_nccl_sum
+            and self._group_name is None
+            and op == torch.distributed.ReduceOp.SUM
+        ):
+            # Rebind the in-place input and reuse this worker's communicator.
+            # No output handoff or extra copy is needed.
+            break_here(NcclBackend._sum_in_place, None, self, tensor, group)
         else:
             torch.distributed.all_reduce(tensor, op=op, group=res["device_group"])
         return tensor
@@ -300,6 +317,7 @@ class NcclBackend(CommBackend):
         """NCCL token_all_gather with padding for uneven token distribution.
 
         Pads each rank's slice to max_tokens rows, all-gathers, then strips padding.
+        Equal counts return the gathered allocation directly; no compaction is needed.
         """
         tp_size = len(scattered_num_tokens)
         max_tokens = max(scattered_num_tokens)
@@ -321,6 +339,8 @@ class NcclBackend(CommBackend):
             tp_size * max_tokens, hidden, dtype=tensor.dtype, device=tensor.device
         )
         self.all_gather_single(output, padded.contiguous(), group)
+        if min(scattered_num_tokens) == max_tokens:
+            return output
 
         chunks = []
         for i, n in enumerate(scattered_num_tokens):

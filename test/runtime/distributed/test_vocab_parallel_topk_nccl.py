@@ -31,7 +31,6 @@ Usage:
 """
 
 import os
-import socket
 import sys
 from functools import partial
 from types import SimpleNamespace
@@ -40,23 +39,18 @@ from unittest import mock
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
-sys.path.insert(
-    0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-)
+_TEST_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, _TEST_DIR)  # ``ci_system``
+sys.path.insert(0, os.path.dirname(_TEST_DIR))  # ``test.runtime.*``
+from test.runtime.rank_workers_test_utils import RankWorkers
+
 from ci_system.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=120, suite="runtime-2gpu")
+register_cuda_ci(est_time=120, suite="runtime-2gpu", exclusive_group="process-groups")
 
 VOCAB, HIDDEN, ROWS, TOP_K = 64, 16, 5, 4
 SEED = 3
-
-
-def _get_open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("", 0))
-        return s.getsockname()[1]
 
 
 def _inputs(device):
@@ -182,58 +176,146 @@ def _check_capture_and_replay(rank, world_size, device, group, **_):
     torch.testing.assert_close(captured_logits, got, atol=1e-4, rtol=0)
 
 
-def _worker(rank, world_size, port, test_fn, error_dict):
-    try:
-        device = torch.device(f"cuda:{rank}")
-        torch.cuda.set_device(device)
-        dist.init_process_group(
-            backend="nccl",
-            init_method=f"tcp://localhost:{port}",
-            rank=rank,
-            world_size=world_size,
-        )
-        from tokenspeed.runtime.distributed.process_group_manager import (
-            process_group_manager as pg_manager,
-        )
-
-        group = tuple(range(world_size))
-        pg_manager.init_process_group(group)
-        test_fn(rank=rank, world_size=world_size, device=device, group=group)
-        dist.destroy_process_group()
-    except Exception:
-        import traceback
-
-        error_dict[rank] = traceback.format_exc()
-
-
-def _run(world_size, test_fn):
-    if not torch.cuda.is_available() or world_size > torch.cuda.device_count():
-        pytest.skip(f"need {world_size} GPUs")
-    error_dict = mp.Manager().dict()
-    mp.spawn(
-        _worker,
-        args=(world_size, _get_open_port(), test_fn, error_dict),
-        nprocs=world_size,
-        join=True,
+def _check_greedy_tokens(rank, world_size, device, group, **_):
+    """The greedy sampler's tokens on this rank, eager and replayed, are the
+    lowest ids of each whole row's best allowed logit."""
+    from tokenspeed.runtime.grammar.base_grammar_backend import (
+        get_apply_vocab_mask_func,
     )
-    if error_dict:
-        raise RuntimeError("\n".join(f"rank {r}: {e}" for r, e in error_dict.items()))
+    from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+    from tokenspeed.runtime.layers.sampled_vocab_shard import SampledVocabShard
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+    from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
+    from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
+
+    rows, shard = 8, 4096
+    vocab = world_size * shard
+    generator = torch.Generator().manual_seed(SEED)
+
+    def draw(offset):
+        """Rows full of ties, then rows whose winner is in a shard of its own,
+        with a NaN beside it."""
+        logits = torch.randint(-3, 4, (rows, vocab), generator=generator).float()
+        for row in range(rows // 2, rows):
+            winner = (row + offset) % world_size * shard + row
+            logits[row, winner] = 9.0
+            logits[row, winner + 1] = float("nan")
+        return logits.to(device, torch.bfloat16)
+
+    allowed = torch.rand(rows, vocab, generator=generator) < 0.5
+    allowed[rows // 2 :] = True
+    bits = allowed.view(rows, -1, 32).long() << torch.arange(32)
+    bits = bits.sum(-1)
+    mask = torch.where(bits >= 2**31, bits - 2**32, bits).int().to(device)
+
+    def expected(logits):
+        x = logits.cpu().float().masked_fill(~allowed, float("-inf"))
+        x = x.nan_to_num(nan=float("-inf"), neginf=float("-inf"))
+        return (x == x.max(-1, keepdim=True).values).int().argmax(-1).int()
+
+    logits = draw(0)
+    backend = GreedySamplingBackend(
+        SamplingBackendConfig(
+            synthetic_acceptance_length=None,
+            sampling_stream="batch",
+            logprob_order="torch",
+            enable_packed_verify=False,
+            max_bs=rows,
+            max_draft_tokens_per_req=1,
+            max_req_pool_size=rows,
+            vocab_size=vocab,
+            device=str(device),
+            tp_group=group,
+            # Rank 0's tokens would hide another rank's wrong ones.
+            enable_tp_sync=False,
+        )
+    )
+    output = LogitsProcessorOutput(
+        next_token_logits=None,
+        vocab_shard=SampledVocabShard(
+            logits=logits[:, rank * shard : (rank + 1) * shard],
+            columns=shard,
+            vocab_start=rank * shard,
+            logit_scale=None,
+            softcap=None,
+            softcap_form=None,
+            tp_size=world_size,
+            tp_group=group,
+            gather_full=None,
+        ),
+    )
+    info = SamplingBatchInfo(
+        req_pool_indices=torch.arange(rows, device=device),
+        vocab_mask=mask,
+        apply_vocab_mask=get_apply_vocab_mask_func("xgrammar"),
+        vocab_size=vocab,
+        device=str(device),
+    )
+    tokens, _ = backend.sample(output, info)
+    assert torch.equal(tokens.cpu(), expected(logits))
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        tokens, _ = backend.sample(output, info)
+    logits.copy_(draw(1))
+    tokens.fill_(-2)
+    graph.replay()
+    assert torch.equal(tokens.cpu(), expected(logits))
+
+
+def _setup(rank, world_size, rendezvous):
+    device = torch.device(f"cuda:{rank}")
+    torch.cuda.set_device(device)
+    dist.init_process_group(
+        backend="nccl", init_method=rendezvous, rank=rank, world_size=world_size
+    )
+    from tokenspeed.runtime.distributed.process_group_manager import (
+        process_group_manager as pg_manager,
+    )
+
+    pg_manager.init_process_group(tuple(range(world_size)))
+
+
+def _check(rank, test_fn):
+    world_size = dist.get_world_size()
+    test_fn(
+        rank=rank,
+        world_size=world_size,
+        device=torch.device(f"cuda:{rank}"),
+        group=tuple(range(world_size)),
+    )
+
+
+@pytest.fixture(scope="module")
+def ranks(tmp_path_factory):
+    if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
+        pytest.skip("need 2 GPUs")
+    workers = RankWorkers(_setup, tmp_path_factory.mktemp("ranks"), timeout_s=600)
+    yield workers
+    workers.close()
 
 
 def _check_quantized_candidates(rank, world_size, device, group, **kwargs):
     _check_candidates(rank, world_size, device, group, quantized=True, **kwargs)
 
 
-def test_two_ranks_pick_what_a_whole_vocabulary_topk_would():
-    _run(2, _check_candidates)
+def test_two_ranks_pick_what_a_whole_vocabulary_topk_would(ranks):
+    ranks.run(2, _check, _check_candidates)
 
 
-def test_a_quantized_head_survives_the_real_collective():
-    _run(2, _check_quantized_candidates)
+def test_a_quantized_head_survives_the_real_collective(ranks):
+    ranks.run(2, _check, _check_quantized_candidates)
 
 
-def test_two_ranks_keep_their_candidates_through_a_cuda_graph():
-    _run(2, _check_capture_and_replay)
+def test_two_ranks_keep_their_candidates_through_a_cuda_graph(ranks):
+    ranks.run(2, _check, _check_capture_and_replay)
+
+
+@pytest.mark.parametrize("world_size", [2, 8])
+def test_greedy_tokens_of_shards_are_those_of_whole_rows(ranks, world_size):
+    if torch.cuda.device_count() < world_size:
+        pytest.skip(f"need {world_size} GPUs")
+    ranks.run(world_size, _check, _check_greedy_tokens)
 
 
 def _check_gvr_candidates(rank, world_size, device, group, *, dtype):
@@ -296,6 +378,7 @@ def _check_gvr_candidates(rank, world_size, device, group, *, dtype):
     hidden = torch.zeros(rows, HIDDEN, device=device, dtype=dtype)
     expected_ids = logits.argsort(dim=1, descending=True, stable=True)[:, :top_k]
     expected_values = logits.gather(1, expected_ids).float()
+    pdl_default = pdl_enabled()
     pdl_enabled(True)
     ids, values = selector(hidden)
     assert torch.equal(ids, expected_ids)
@@ -313,17 +396,19 @@ def _check_gvr_candidates(rank, world_size, device, group, *, dtype):
     graph.replay()
     assert torch.equal(ids, expected_ids)
     torch.testing.assert_close(values, expected_values, rtol=0, atol=0)
+    # The ranks run later cases.
+    pdl_enabled(pdl_default)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-def test_two_ranks_merge_gvr_top16_values_and_ids(dtype):
+def test_two_ranks_merge_gvr_top16_values_and_ids(ranks, dtype):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
         (10, 0),
         (10, 3),
         (10, 7),
     ):
         pytest.skip("SM 10.0, 10.3 and 10.7 GVR vocabulary selection")
-    _run(2, partial(_check_gvr_candidates, dtype=dtype))
+    ranks.run(2, _check, partial(_check_gvr_candidates, dtype=dtype))
 
 
 if __name__ == "__main__":

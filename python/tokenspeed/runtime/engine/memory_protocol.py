@@ -25,7 +25,14 @@ those guarantees and also coordinates memory transitions across the replica.
 Ascend ranks must agree before starting saver-specific HCCL collectives.
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import torch.distributed as dist
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.cache.host_storage import HostL2Allocator
 
 # v2 coordinates weight-load prerequisites, outcomes and commits. It retains
 # the mainline memory drain/synchronization behavior.
@@ -33,12 +40,17 @@ WEIGHT_UPDATE_PROTOCOL = 2
 # v3 retains v2 and adds replica-wide release/resume request agreement,
 # preflight/drain checks and device-completion acknowledgements.
 WEIGHT_UPDATE_WITH_MEMORY_TRANSITIONS_PROTOCOL = 3
+# v4 adds a replica-wide Host cache clear before releasing weight storage.
+HOST_CACHE_SLEEP_PROTOCOL = 4
+# v5 guards the snapshot pool independently of the Host L2 prefix index.
+SNAPSHOT_SLEEP_PROTOCOL = 5
 
 
 def check_memory_protocol(
     group: dist.ProcessGroup,
     *,
     replica_memory_transitions: bool,
+    host_l2_allocator: HostL2Allocator | None,
 ) -> None:
     """Reject a mixed Ascend replica before a rank starts saver-specific work."""
     if group.size() == 1:
@@ -48,11 +60,23 @@ def check_memory_protocol(
         if replica_memory_transitions
         else WEIGHT_UPDATE_PROTOCOL
     )
-    versions = [None] * group.size()
-    dist.all_gather_object(versions, protocol, group=group)
+    # Preserve the original integer handshake for built-in allocation. External
+    # pools size and refuse L2 differently, so all ranks must select the same backend.
+    local: int | tuple[int, str] = protocol
+    if host_l2_allocator is not None:
+        cls = type(host_l2_allocator)
+        local = (protocol, f"{cls.__module__}.{cls.__qualname__}")
+    peers = [None] * group.size()
+    dist.all_gather_object(peers, local, group=group)
+    versions = [p if isinstance(p, int) else p[0] for p in peers]
     if any(version != protocol for version in versions):
         raise RuntimeError(
             "Memory protocol mismatch before serving. "
             f"Versions in rank order: {versions}. "
             "Use the same memory protocol on every serving rank."
+        )
+    if any(peer != local for peer in peers):
+        allocators = ["built-in" if isinstance(p, int) else p[1] for p in peers]
+        raise RuntimeError(
+            f"Host L2 allocator mismatch before serving. Allocators in rank order: {allocators}"
         )

@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import os
 import sys
+from test.runtime.sampling.proposal_fixtures import point_proposals
 from types import SimpleNamespace
 
 import pytest
@@ -98,7 +99,6 @@ def test_verify_reads_decode_rows_own_coins():
 
     config = SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        enable_speculative_sampling=False,
         sampling_stream="batch",
         logprob_order="torch",
         max_bs=MAX_BS,
@@ -157,6 +157,9 @@ def test_verify_reads_decode_rows_own_coins():
     candidates = torch.randint(
         0, VOCAB, (num_decodes, n), device="cuda", dtype=torch.int64
     )
+    decode_info.draft_probs = point_proposals(
+        decode_info.req_pool_indices, candidates, POOL, VOCAB
+    )
     fi.chain_speculative_sampling_target_only = probe
     try:
         backend.verify(
@@ -183,7 +186,6 @@ def test_mixed_round_preserves_prefill_outputs():
 
     config = SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        enable_speculative_sampling=False,
         sampling_stream="batch",
         logprob_order="torch",
         max_bs=MAX_BS,
@@ -223,6 +225,10 @@ def test_mixed_round_preserves_prefill_outputs():
     )
     candidates = torch.zeros(num_decodes, n, device="cuda", dtype=torch.int64)
 
+    info.draft_probs = point_proposals(
+        info.req_pool_indices[num_extends:], candidates, POOL, VOCAB
+    )
+
     class _Ctx:
         pass
 
@@ -239,7 +245,7 @@ def test_mixed_round_preserves_prefill_outputs():
     executor.input_buffers = SimpleNamespace(
         input_lengths_buf=torch.ones(MAX_BS, dtype=torch.int32, device="cuda")
     )
-    executor._apply_force_single_token_verify = lambda accept, off, cnt, ids: accept
+    executor._apply_force_single_token_verify = lambda accept, off, cnt: accept
 
     out_tokens, out_accept = ModelExecutor._sample_and_verify(
         executor,
@@ -266,7 +272,6 @@ def test_mixed_round_preserves_prefill_logprobs():
 
     config = SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        enable_speculative_sampling=False,
         sampling_stream="batch",
         logprob_order="torch",
         max_bs=MAX_BS,
@@ -313,6 +318,10 @@ def test_mixed_round_preserves_prefill_logprobs():
     )
     candidates = torch.zeros(num_decodes, n, device="cuda", dtype=torch.int32)
 
+    info.draft_probs = point_proposals(
+        info.req_pool_indices[num_extends:], candidates, POOL, VOCAB
+    )
+
     class _Ctx:
         pass
 
@@ -329,7 +338,7 @@ def test_mixed_round_preserves_prefill_logprobs():
     executor.input_buffers = SimpleNamespace(
         input_lengths_buf=torch.ones(MAX_BS, dtype=torch.int32, device="cuda")
     )
-    executor._apply_force_single_token_verify = lambda accept, off, cnt, ids: accept
+    executor._apply_force_single_token_verify = lambda accept, off, cnt: accept
 
     logits_output = LogitsProcessorOutput(next_token_logits=logits)
     out_tokens, _ = ModelExecutor._sample_and_verify(
@@ -371,7 +380,6 @@ def test_mixed_round_takes_fused_argmax_ids():
 
     config = SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        enable_speculative_sampling=False,
         sampling_stream="batch",
         logprob_order="torch",
         max_bs=MAX_BS,
@@ -397,8 +405,9 @@ def test_mixed_round_takes_fused_argmax_ids():
     # Decode drafts: request 0 proposes the target's first token, request 1
     # misses.
     candidates = torch.tensor([[3, 7], [4, 0]], device="cuda", dtype=torch.int64)
-
+    slots = torch.arange(num_extends, bs, device="cuda")
     info = SamplingBatchInfo(
+        draft_probs=point_proposals(slots, candidates, POOL, VOCAB),
         req_pool_indices=torch.arange(bs, device="cuda"),
         valid_cache_lengths=torch.zeros(POOL + 1, dtype=torch.int32, device="cuda"),
         device="cuda",
@@ -420,7 +429,7 @@ def test_mixed_round_takes_fused_argmax_ids():
     executor.input_buffers = SimpleNamespace(
         input_lengths_buf=torch.ones(MAX_BS, dtype=torch.int32, device="cuda")
     )
-    executor._apply_force_single_token_verify = lambda accept, off, cnt, ids: accept
+    executor._apply_force_single_token_verify = lambda accept, off, cnt: accept
 
     out_tokens, out_accept = ModelExecutor._sample_and_verify(
         executor,

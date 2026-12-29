@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, triton
+from tokenspeed_kernel_amd.launch_cache import cached_launch
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.largem import (
     largem_get_pids,
     largem_mfma_lds_tile,
@@ -177,6 +178,7 @@ def _store_latent_input_half(
     )
 
 
+@cached_launch
 @gluon.jit(launch_metadata=_prefill_launch_metadata, do_not_specialize=("M", "GRID_MN"))
 def gluon_latent_input_largem_gfx950(
     a_ptr,
@@ -290,6 +292,7 @@ def gluon_latent_input_largem_gfx950(
     )
 
 
+@cached_launch
 @gluon.jit(launch_metadata=_situ_launch_metadata, do_not_specialize=("M",))
 def gluon_latent_input_largem_situ_gfx950(
     shared_raw_ptr,

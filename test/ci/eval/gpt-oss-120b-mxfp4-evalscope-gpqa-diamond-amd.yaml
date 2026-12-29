@@ -9,7 +9,7 @@ triggers:
   - manual
 runner:
   labels:
-    - amd-mi35x-2gpu-test
+    - amd-mi350-2gpu
 env:
   CI: "true"
 install:

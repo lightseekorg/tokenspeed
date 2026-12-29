@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """Fused Triton FP8 channel experts and their floating-point boundaries."""
 
 from __future__ import annotations
@@ -206,7 +226,9 @@ def test_fused_experts_beam_hidden_width_and_top8(intermediate, seed):
     ids = torch.arange(8, device="cuda", dtype=torch.int32).expand(2, -1).contiguous()
     weights = torch.rand(2, 8, device="cuda", generator=generator) * 0.37
     plan = _plan(hidden=5120, ispp=intermediate)
-    actual = moe_apply(plan, x, layer, None, topk_weights=weights, topk_ids=ids)
+    actual = moe_apply(
+        plan, x, layer, None, topk_weights=weights, topk_ids=ids, routing_staged=False
+    )
     expected = _reference(x, layer, weights, ids, matmul=_native_fp8_mm)
     # Independent native reduction orders can cross a BF16 midpoint. Final
     # elementwise thresholds below one BF16 step would require identical orders.
@@ -235,7 +257,9 @@ def test_fused_experts_match_rounding_reference(tokens, intermediate, ep_rank, e
     )
     weights = torch.rand(tokens, topk, device="cuda", generator=generator) * 2.5
     plan = _plan(hidden=hidden, ispp=intermediate, ep_size=ep_size)
-    actual = moe_apply(plan, x, layer, None, topk_weights=weights, topk_ids=ids)
+    actual = moe_apply(
+        plan, x, layer, None, topk_weights=weights, topk_ids=ids, routing_staged=False
+    )
     if not tokens:
         assert actual.shape == x.shape
         return
@@ -258,7 +282,15 @@ def test_fused_expert_graph_refreshes_routes_and_inputs():
     plan = _plan(hidden=256, ispp=320)
 
     def run():
-        return moe_apply(plan, x, layer, None, topk_weights=weights, topk_ids=ids)
+        return moe_apply(
+            plan,
+            x,
+            layer,
+            None,
+            topk_weights=weights,
+            topk_ids=ids,
+            routing_staged=False,
+        )
 
     eager = run()
     graph = torch.cuda.CUDAGraph()
@@ -292,7 +324,9 @@ def test_fused_expert_last_ep_rank_owns_only_local_ids(experts, ep_size):
     )
     weights = torch.tensor([[0.1234567, 0.8765432, 0.2345678]] * 4, device="cuda")
     plan = _plan(hidden=256, ispp=320, ep_size=ep_size)
-    actual = moe_apply(plan, x, layer, None, topk_weights=weights, topk_ids=ids)
+    actual = moe_apply(
+        plan, x, layer, None, topk_weights=weights, topk_ids=ids, routing_staged=False
+    )
     expected = _reference(x, layer, weights, ids, matmul=_native_fp8_mm)
     torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-3)
     assert torch.count_nonzero(actual[1]) == 0
@@ -317,6 +351,7 @@ def test_fused_expert_token_count_does_not_recompile():
             None,
             topk_weights=weights[:rows],
             topk_ids=ids[:rows],
+            routing_staged=False,
         )
 
     def key(rows):

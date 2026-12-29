@@ -66,7 +66,7 @@ try:
         create_mla_static_tile_scheduler_params,
         get_mla_decode_arch,
         get_mla_decode_fold_sq_factor,
-        make_compact_split_workspace,
+        make_split_workspace,
         offset_split_workspace,
     )
 except ImportError:
@@ -82,7 +82,7 @@ except ImportError:
         create_mla_static_tile_scheduler_params,
         get_mla_decode_arch,
         get_mla_decode_fold_sq_factor,
-        make_compact_split_workspace,
+        make_split_workspace,
         offset_split_workspace,
     )
 
@@ -4040,8 +4040,16 @@ class BlackwellMultiHeadLatentAttentionForwardFP16:
         acc_o, acc_lse = None, None
         if cutlass.const_expr(workspace is not None):
             if cutlass.const_expr(self.is_var_split_kv):
-                return make_compact_split_workspace(
-                    H, D, S, B, workspace, acc_dtype, acc_dtype
+                return make_split_workspace(
+                    H,
+                    D,
+                    S,
+                    B,
+                    workspace,
+                    acc_dtype,
+                    acc_dtype,
+                    uniform_splits=None,
+                    split_major=False,
                 )
             align = 256 // self.q_dtype.width
             acc_o_layout = cute.make_layout(

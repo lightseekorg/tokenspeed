@@ -31,6 +31,21 @@ if TYPE_CHECKING:
 
 # Slot starts stay aligned for any element type.
 _SLOT_ALIGN = 256
+RVQ_HTTP_MAX_SHARD_BYTES = 1 << 20
+
+
+def use_http_rvq() -> bool:
+    """An explicit startup transport for the native E→P RVQ data plane."""
+    selected = envs.TOKENSPEED_EPD_RVQ_TRANSPORT.get()
+    if selected in (None, "rdma"):
+        return False
+    if selected != "http":
+        raise ValueError("TOKENSPEED_EPD_RVQ_TRANSPORT must be rdma or http")
+    from tokenspeed_engine._host import epd_http_rvq_v1
+
+    if not epd_http_rvq_v1:
+        raise RuntimeError("The native engine lacks EPD RVQ HTTP support")
+    return True
 
 
 def is_epd_receive_node(server_args: ServerArgs, is_multimodal_active: bool) -> bool:
@@ -73,7 +88,7 @@ def recv_pool_bytes(server_args: ServerArgs, is_multimodal_active: bool) -> int:
     The prefill receive allocates the pool after the KV cache is sized, so the
     cache budget leaves these bytes out.
     """
-    if not is_epd_receive_node(server_args, is_multimodal_active):
+    if not is_epd_receive_node(server_args, is_multimodal_active) or use_http_rvq():
         return 0
     n_slots, slot_mb = recv_pool_geometry()
     return n_slots * (slot_mb << 20)

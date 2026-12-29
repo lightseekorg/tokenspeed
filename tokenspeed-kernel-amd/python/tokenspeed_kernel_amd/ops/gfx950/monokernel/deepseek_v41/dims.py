@@ -65,11 +65,6 @@ class Dims:
         """32-value groups of a hidden row (MXFP4 / MXFP8 scale groups)."""
         return self.hidden // 32
 
-    @property
-    def stream_width(self) -> int:
-        """Values of the 4 streams of a row."""
-        return HC * self.hidden
-
 
 # V4.1 Flash at TP4: hidden 5120, expert width 2304 / 4.
 FLASH_TP4 = Dims(hidden=5120, inter=576, world=4)

@@ -85,6 +85,8 @@ def iris_a2a_transpose_qkvg(
         source_offsets = (
             (offsets // WIDTH) * 18432 + RANK * BUNDLE_WIDTH + offsets % WIDTH
         )
+        # All peer loads first, then the stores (see iris_pull_allgather_rows).
+        loaded = ()
         for step in gl.static_range(WORLD_SIZE):
             destination = ((RANK + step) % WORLD_SIZE) * local_elements + offsets
             mask = (offsets < local_elements) & (destination < rows * WIDTH)
@@ -103,7 +105,11 @@ def iris_a2a_transpose_qkvg(
                     0,
                     cache=".cg",
                 )
-            gl.amd.cdna4.buffer_store(values, output, destination, mask)
+            loaded += (values,)
+        for step in gl.static_range(WORLD_SIZE):
+            destination = ((RANK + step) % WORLD_SIZE) * local_elements + offsets
+            mask = (offsets < local_elements) & (destination < rows * WIDTH)
+            gl.amd.cdna4.buffer_store(loaded[step], output, destination, mask)
     # The output projection may immediately overwrite this buffer. Every reader
     # must finish before any rank returns to that producer on the main stream.
     WAIT_VMEM()
@@ -333,4 +339,20 @@ def iris_fused_a2a_transpose_qkvg_norm_rope(
         RANK,
         NUM_WARPS,
         False,
+    )
+
+
+@gluon.jit
+def iris_join_owner_heads(
+    flags, heaps, RANK: gl.constexpr, NUM_WARPS: gl.constexpr, WAIT_VMEM: gl.constexpr
+):
+    """Publish the attention stores with both epochs of the heads exchange."""
+    gl.static_assert(len(heaps) == 4)
+    program = gl.program_id(0)
+    epoch = gl.atomic_add(flags + program * 4 + RANK, 1, sem="relaxed", scope="gpu") + 1
+    _iris_rendezvous(flags, heaps, program, epoch, RANK, NUM_WARPS, True)
+    WAIT_VMEM()
+    gl.barrier()
+    _iris_rendezvous(
+        flags + gl.num_programs(0) * 4, heaps, program, epoch, RANK, NUM_WARPS, False
     )

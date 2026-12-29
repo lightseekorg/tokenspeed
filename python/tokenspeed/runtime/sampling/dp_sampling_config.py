@@ -188,7 +188,7 @@ def setup_dp_sampling(
         tp_rank=processor.tp_rank,
         tp_size=processor.tp_size,
         tp_group=processor.tp_group,
-        skip_all_gather=processor.skip_all_gather,
+        skip_all_gather=processor.dp_sampling_replicated_head,
         tie_word_embeddings=bool(
             getattr(processor.config, "tie_word_embeddings", False)
         ),
@@ -203,13 +203,12 @@ def setup_dp_sampling(
     )
     lm_head_rows = 0
     if support.enabled:
-        lm_head_weight = model.lm_head.weight
-        if lm_head_weight.ndim < 1:
-            raise RuntimeError(
-                "dp_sampling LM head weight must be at least 1D, got "
-                f"{lm_head_weight.ndim}D"
-            )
-        lm_head_rows = int(lm_head_weight.shape[0])
+        # A quantized vocabulary shard can store its weights transposed.
+        lm_head_rows = (
+            model.lm_head.weight.shape[0]
+            if topology.skip_all_gather
+            else model.lm_head.num_embeddings_per_partition
+        )
     runtime = resolve_dp_sampling_runtime(
         support=support,
         lm_head_rows=lm_head_rows,

@@ -1,7 +1,28 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 from __future__ import annotations
 
 import pytest
 import torch
+from tokenspeed_kernel.ops.gemm import RouterLogitPartials
 
 from tokenspeed.runtime.layers.moe import topk as topk_module
 from tokenspeed.runtime.layers.moe.topk import (
@@ -13,7 +34,11 @@ from tokenspeed.runtime.layers.moe.topk import (
 
 
 def test_topk_call_can_override_configured_output_format() -> None:
-    topk = TopK(top_k=2, output_format=TopKOutputFormat.STANDARD)
+    topk = TopK(
+        top_k=2,
+        output_format=TopKOutputFormat.STANDARD,
+        router_bias_space="score",
+    )
     hidden_states = torch.empty((3, 4))
     router_logits = torch.empty((3, 8))
 
@@ -63,6 +88,7 @@ def test_plain_route_uses_kernel_package_topk(
         topk_config=TopKConfig(
             top_k=2,
             router_topk="fused",
+            router_bias_space="score",
             renormalize=True,
             routed_scaling_factor=2.5,
             topk_indices_dtype=torch.int32,
@@ -106,6 +132,7 @@ def test_correction_bias_route_forwards_renormalize(
         topk_config=TopKConfig(
             top_k=2,
             router_topk="fused",
+            router_bias_space="score",
             renormalize=renormalize,
             correction_bias=torch.zeros((8,), dtype=torch.float32),
             routed_scaling_factor=1.0,
@@ -146,6 +173,7 @@ def test_sigmoid_bias_topk_is_routed_exactly_where_the_config_names_it(
         **{
             "top_k": 2,
             "router_topk": "fused",
+            "router_bias_space": "score",
             "use_grouped_topk": True,
             "num_expert_group": 1,
             "topk_group": 1,
@@ -162,6 +190,98 @@ def test_sigmoid_bias_topk_is_routed_exactly_where_the_config_names_it(
 
     assert taken == ["sigmoid_bias" if config.uses_sigmoid_bias_topk else "grouped"]
     assert config.uses_sigmoid_bias_topk is not bool(overrides)
+
+
+def _sigmoid_bias_config(**overrides) -> TopKConfig:
+    return TopKConfig(
+        **{
+            "top_k": 2,
+            "router_topk": "fused",
+            "router_bias_space": "score",
+            "use_grouped_topk": True,
+            "num_expert_group": 1,
+            "topk_group": 1,
+            "correction_bias": torch.zeros((8,), dtype=torch.float32),
+            "routed_scaling_factor": 1.0,
+            **overrides,
+        }
+    )
+
+
+def test_sigmoid_bias_route_hands_logit_partials_to_the_kernel_package(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    partials = RouterLogitPartials(torch.zeros((4, 3, 8), dtype=torch.float32))
+    seen: list[object] = []
+
+    def fake_topk(router_logits, top_k, **kwargs):
+        seen.append(router_logits)
+        return torch.ones((3, top_k)), torch.zeros((3, top_k), dtype=torch.int32)
+
+    monkeypatch.setattr(topk_module, "moe_topk", fake_topk)
+    output = select_experts(
+        hidden_states=torch.empty((3, 4), dtype=torch.float32),
+        router_logits=partials,
+        topk_config=_sigmoid_bias_config(),
+    )
+
+    assert seen == [partials]
+    assert output.router_logits is None
+    assert output.topk_ids.shape == (3, 2)
+
+
+@pytest.mark.parametrize(
+    "overrides", [{"num_expert_group": 2}, {"correction_bias": None}]
+)
+def test_logit_partials_refuse_routes_that_read_whole_logits(overrides: dict) -> None:
+    partials = RouterLogitPartials(torch.zeros((4, 3, 8), dtype=torch.float32))
+    with pytest.raises(ValueError, match="partials"):
+        select_experts(
+            hidden_states=torch.empty((3, 4), dtype=torch.float32),
+            router_logits=partials,
+            topk_config=_sigmoid_bias_config(**overrides),
+        )
+
+
+@pytest.mark.parametrize(
+    "override,takes",
+    [
+        (None, True),
+        ("triton_minimax_sigmoid_bias_topk", True),
+        ("torch_sigmoid_bias_topk", False),
+        # A solution name resolves as the selection resolves it.
+        ("triton", True),
+        ("torch", False),
+    ],
+)
+def test_logit_partials_follow_the_effective_topk_kernel(
+    monkeypatch: pytest.MonkeyPatch, override: str | None, takes: bool
+) -> None:
+    key = "TOKENSPEED_KERNEL_OVERRIDE_MOE_SIGMOID_BIAS_TOPK"
+    if override is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, override)
+    config = _sigmoid_bias_config()
+    assert config.takes_logit_partials is takes
+    if not takes:
+        with pytest.raises(ValueError, match="partials"):
+            select_experts(
+                hidden_states=torch.empty((3, 4), dtype=torch.float32),
+                router_logits=RouterLogitPartials(torch.zeros((4, 3, 8))),
+                topk_config=config,
+            )
+
+
+def test_bypassed_routing_refuses_logit_partials() -> None:
+    topk = TopK(
+        top_k=2, output_format=TopKOutputFormat.BYPASSED, router_bias_space="score"
+    )
+    with pytest.raises(ValueError, match="whole router logits"):
+        topk(
+            torch.empty((3, 4)),
+            RouterLogitPartials(torch.zeros((4, 3, 8), dtype=torch.float32)),
+        )
 
 
 def _reference_torch_router_topk(
@@ -223,6 +343,7 @@ def test_correction_bias_route_can_take_the_torch_order(
     config = TopKConfig(
         top_k=2,
         router_topk="torch",
+        router_bias_space="score",
         renormalize=False,
         correction_bias=bias,
         routed_scaling_factor=1.5,
@@ -242,9 +363,9 @@ def test_topk_reads_the_router_topk_switch(monkeypatch: pytest.MonkeyPatch) -> N
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
     monkeypatch.setitem(global_server_args_dict, "router_topk", "torch")
-    assert TopK(top_k=2).topk_config.router_topk == "torch"
+    assert TopK(top_k=2, router_bias_space="score").topk_config.router_topk == "torch"
     monkeypatch.setitem(global_server_args_dict, "router_topk", "fused")
-    assert TopK(top_k=2).topk_config.router_topk == "fused"
+    assert TopK(top_k=2, router_bias_space="score").topk_config.router_topk == "fused"
 
 
 def test_torch_router_refuses_renormalization_at_construction(
@@ -255,11 +376,16 @@ def test_torch_router_refuses_renormalization_at_construction(
     bias = torch.zeros(8)
     monkeypatch.setitem(global_server_args_dict, "router_topk", "torch")
     with pytest.raises(ValueError, match="--router-topk torch"):
-        TopK(top_k=2, renormalize=True, correction_bias=bias)
+        TopK(
+            top_k=2,
+            renormalize=True,
+            correction_bias=bias,
+            router_bias_space="score",
+        )
     # Only the correction-bias route is the torch order's; other routes keep
     # their own renormalization, and the fused route always may.
-    TopK(top_k=2, renormalize=False, correction_bias=bias)
-    TopK(top_k=2, renormalize=True)
+    TopK(top_k=2, renormalize=False, correction_bias=bias, router_bias_space="score")
+    TopK(top_k=2, renormalize=True, router_bias_space="score")
     TopK(
         top_k=2,
         renormalize=True,
@@ -267,9 +393,10 @@ def test_torch_router_refuses_renormalization_at_construction(
         use_grouped_topk=True,
         num_expert_group=2,
         topk_group=1,
+        router_bias_space="score",
     )
     monkeypatch.setitem(global_server_args_dict, "router_topk", "fused")
-    TopK(top_k=2, renormalize=True, correction_bias=bias)
+    TopK(top_k=2, renormalize=True, correction_bias=bias, router_bias_space="score")
 
 
 def test_simulated_routing_spreads_tokens_over_fixed_experts(
@@ -277,7 +404,11 @@ def test_simulated_routing_spreads_tokens_over_fixed_experts(
 ) -> None:
     monkeypatch.setenv("TOKENSPEED_MOE_ROUTING_SIMULATION", "uniform")
     monkeypatch.setattr(topk_module, "_simulated_logits", {})
-    topk = TopK(top_k=16, output_format=TopKOutputFormat.BYPASSED)
+    topk = TopK(
+        top_k=16,
+        output_format=TopKOutputFormat.BYPASSED,
+        router_bias_space="score",
+    )
     hidden_states = torch.empty((16, 4))
     router_logits = torch.zeros((16, 896))
 

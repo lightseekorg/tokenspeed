@@ -72,7 +72,7 @@ struct Prompt {
     }
     ContentHash End() const { return tail ? tail->hash : ContentHash{hashes.back()}; }
     // The Full group's keys, then the checkpoint's in each of state_groups.
-    std::vector<CacheKey> Keys(std::vector<std::uint32_t> state_groups) const {
+    std::vector<CacheKey> Keys(const std::vector<std::uint32_t>& state_groups) const {
         std::vector<CacheKey> keys;
         for (const std::string& hash : hashes) {
             keys.push_back(CacheKey{.group_id = kFull, .content_hash = ContentHash{hash}});
@@ -107,7 +107,7 @@ std::vector<CacheGroupSpec> TwoStateSpecs() {
 
 // Two Full blocks per pool parent, one State block.
 struct HybridPool : SharedL2Pool {
-    HybridPool(std::int32_t num_lcm_blocks, std::int32_t headroom_lcm_blocks = 0)
+    explicit HybridPool(std::int32_t num_lcm_blocks, std::int32_t headroom_lcm_blocks = 0)
         : SharedL2Pool(HybridSpecs(), kPage, {2, 1}, num_lcm_blocks, headroom_lcm_blocks, kRetention,
                        /*checkpoint_retention_leaf_distance=*/0) {}
 };

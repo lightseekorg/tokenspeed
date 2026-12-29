@@ -18,55 +18,49 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Optional ATen-compatible CUDA scoring library, built before serving."""
+"""ATen-compatible scoring, compiled into Torch's writable extension cache."""
 
 import functools
 import hashlib
-import json
 from pathlib import Path
 
 import torch
-
-
-def _library() -> Path:
-    return (
-        Path(__file__).parent / "objs" / "full_vocab_scoring" / "full_vocab_scoring.so"
-    )
-
-
-def _identity() -> dict:
-    directory = Path(__file__).parent / "csrc"
-    return {
-        "torch": torch.__version__,
-        "cuda": torch.version.cuda,
-        "sources": {
-            name: hashlib.sha256((directory / name).read_bytes()).hexdigest()
-            for name in ("full_vocab_scoring.cu", "full_vocab_scoring_topk.cuh")
-        },
-    }
+from tokenspeed_kernel.platform import prepare_cuda_toolkit_env
 
 
 def available() -> bool:
-    """Select only the validated Torch version and matching prebuilt sources."""
-    if torch.__version__.split("+")[0] != "2.9.0" or not _library().is_file():
-        return False
-    identity = _library().with_suffix(".json")
-    if not identity.is_file():
-        return False
-    try:
-        return json.loads(identity.read_text()) == _identity()
-    except (OSError, ValueError):
-        # An optional artifact must not prevent ordinary sampling from starting.
-        return False
+    """The copied ATen selection and reduction require the Torch 2.9.0 CUDA ABI."""
+    return torch.__version__.split("+")[0] == "2.9.0" and torch.version.cuda is not None
 
 
 @functools.cache
 def _load():
     if not available():
         raise RuntimeError(
-            "Build the optional Torch 2.9.0 full-vocabulary library before serving"
+            "This exact selection implementation requires CUDA Torch 2.9.0"
         )
-    torch.ops.load_library(str(_library()))
+    if torch.cuda.is_initialized() and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("Warm up full-vocabulary scoring before CUDA graph capture")
+    prepare_cuda_toolkit_env()
+    from torch.utils.cpp_extension import load
+
+    directory = Path(__file__).parent / "csrc"
+    # Separate source/ABI variants so concurrent processes never replace each other's library.
+    identity = hashlib.sha256(f"{torch.__version__}:{torch.version.cuda}".encode())
+    for name in ("full_vocab_scoring.cu", "full_vocab_scoring_topk.cuh"):
+        identity.update((directory / name).read_bytes())
+    load(
+        name=f"full_vocab_scoring_{identity.hexdigest()[:16]}",
+        sources=[str(directory / "full_vocab_scoring.cu")],
+        extra_cflags=["-O3"],
+        extra_cuda_cflags=[
+            "-O3",
+            "--fmad=false",
+            "-DCUB_WRAPPED_NAMESPACE=at_cuda_detail",
+            "-gencode=arch=compute_90,code=sm_90",
+        ],
+        is_python_module=False,
+    )
     return torch.ops.tokenspeed_full_vocab
 
 
@@ -83,27 +77,8 @@ def tail(logits, ids, log_z, row_maximum, active):
 
 
 def build() -> None:
-    """Build the optional library for the installed Torch ABI, outside forward."""
-    if torch.__version__.split("+")[0] != "2.9.0":
-        raise RuntimeError("This exact selection implementation requires Torch 2.9.0")
-    from torch.utils.cpp_extension import load
-
-    directory = _library().parent
-    directory.mkdir(parents=True, exist_ok=True)
-    load(
-        name="full_vocab_scoring",
-        sources=[str(Path(__file__).parent / "csrc" / "full_vocab_scoring.cu")],
-        build_directory=str(directory),
-        extra_cflags=["-O3"],
-        extra_cuda_cflags=[
-            "-O3",
-            "--fmad=false",
-            "-DCUB_WRAPPED_NAMESPACE=at_cuda_detail",
-        ],
-        is_python_module=False,
-        verbose=True,
-    )
-    _library().with_suffix(".json").write_text(json.dumps(_identity(), indent=2))
+    """Optionally populate the same cache used by startup's eager scoring warmup."""
+    _load()
 
 
 if __name__ == "__main__":

@@ -59,6 +59,12 @@ if TYPE_CHECKING:
 logger = get_colorful_logger(__name__)
 
 
+MODEL_UPDATER_REQUIRED = (
+    "update_weights_from_mooncake requires the server to start with "
+    "--model-update-config (target runner only)"
+)
+
+
 def model_update_adapter_for(
     server_args: ServerArgs, *, global_rank: int, is_draft_worker: bool
 ) -> ModelUpdateAdapter | None:

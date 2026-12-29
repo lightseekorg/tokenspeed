@@ -74,6 +74,10 @@ def init_gloo(rank: int, rendezvous: str, mapping: Mapping) -> None:
         pg_manager.register_process_group(
             "nccl", group, pg_manager.get_process_group("gloo", group)
         )
+    if mapping.lm_head.tp_size > mapping.attn.tp_size:
+        pg_manager.init_process_group(
+            mapping.lm_head.tp_group, backend="gloo", name="lm_head_rows"
+        )
     # NCCL (here gloo) collectives instead of symmetric-memory kernels.
     global_server_args_dict["force_deterministic_rsag"] = True
     global_server_args_dict["mapping"] = mapping

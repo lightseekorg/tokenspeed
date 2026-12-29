@@ -57,7 +57,6 @@ def backend_pair(request):
     def create(*, stream, logprob_order):
         config = SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=False,
             sampling_stream=stream,
             logprob_order=logprob_order,
             enable_output_logprobs=True,

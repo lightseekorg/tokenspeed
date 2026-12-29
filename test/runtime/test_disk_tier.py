@@ -149,13 +149,76 @@ def test_tuning_refuses_values_the_executor_cannot_run(text, refused):
         DiskTierTuning.from_json(text)
 
 
+@pytest.mark.parametrize("rows", [0, (1 << 20) + 1])
+def test_operation_row_limit_rejects_out_of_range_values(rows):
+    with pytest.raises(ValueError, match="max_blocks_per_operation"):
+        DiskTierTuning.from_json(f'{{"max_blocks_per_operation": {rows}}}')
+
+
+def test_operation_row_limit_accepts_upper_bound():
+    tuning = DiskTierTuning.from_json('{"max_blocks_per_operation": 1048576}')
+    assert tuning.max_blocks_per_operation == 1 << 20
+
+
+@pytest.mark.parametrize("value", [1.5, True, False])
+def test_integer_tuning_rejects_nonintegers(value):
+    for key in (
+        "queue_depth",
+        "write_queue_depth",
+        "max_io_bytes",
+        "max_operations",
+        "max_blocks_per_operation",
+        "max_queued_cleanings",
+        "min_prefetch_tokens",
+        "wait_timeout_ms",
+        "ready_timeout_ms",
+        "push_ring_mb",
+        "min_clean_tokens",
+    ):
+        with pytest.raises(ValueError, match=rf"{key} must be an integer"):
+            DiskTierTuning(**{key: value})
+
+
+@pytest.mark.parametrize("key", ["host_blocks_fraction", "write_host_blocks_fraction"])
+@pytest.mark.parametrize(
+    "value", [True, False, "0.5", None, 0, -0.1, 1.5, float("nan")]
+)
+def test_fraction_tuning_rejects_invalid_values(key, value):
+    with pytest.raises(ValueError, match=key):
+        DiskTierTuning(**{key: value})
+
+
+@pytest.mark.parametrize("value", [True, False, "0.5", 0, -0.1, 1.5, float("nan")])
+def test_clean_reserve_fraction_rejects_invalid_values(value):
+    with pytest.raises(ValueError, match="clean_reserve_fraction"):
+        DiskTierTuning(clean_reserve_fraction=value)
+
+
+@pytest.mark.parametrize("value", ["false", 1, 0, None])
+def test_require_reuse_for_cleaning_rejects_non_booleans(value):
+    with pytest.raises(
+        ValueError, match="require_reuse_for_cleaning must be a boolean"
+    ):
+        DiskTierTuning(require_reuse_for_cleaning=value)
+
+
 def test_the_scheduler_limits_take_their_shares_of_the_host_pool():
     config = disk_scheduler_config(
         DiskTierTuning(host_blocks_fraction=0.25, write_host_blocks_fraction=0.5),
         num_host_blocks=100,
     )
     assert (config.max_host_blocks, config.max_write_host_blocks) == (25, 12)
+    assert config.clean_reserve_host_blocks == 0
     assert (config.wait_timeout_us, config.ready_timeout_us) == (10_000_000, 5_000_000)
+    explicit_reserve = disk_scheduler_config(
+        DiskTierTuning(
+            host_blocks_fraction=0.25,
+            write_host_blocks_fraction=0.5,
+            clean_reserve_fraction=0.5,
+        ),
+        num_host_blocks=100,
+    )
+    assert explicit_reserve.clean_reserve_host_blocks == 50
     # A tiny pool still lends one block to each.
     config = disk_scheduler_config(DiskTierTuning(), num_host_blocks=2)
     assert (config.max_host_blocks, config.max_write_host_blocks) == (1, 1)
@@ -206,6 +269,7 @@ def _host_storage(monkeypatch) -> HostCacheStorage:
         num_host_lcm_blocks=8,
         block_alignment=DIRECT_IO_ALIGNMENT,
         align_host_buffer=True,
+        host_l2_allocator=None,
     )
 
 
@@ -310,6 +374,8 @@ def _disk_scheduler(
                 num_host_blocks=num_host_pages - 1,
             ),
             host_write_policy="write_back",
+            host_store_hold_max_plans=None,
+            host_store_hold_max_blocks=None,
             prefill_decode_interval=0,
             prefill_decode_min_interval=0,
             max_consecutive_prefill_rounds=0,

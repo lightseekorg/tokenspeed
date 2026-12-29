@@ -55,6 +55,15 @@ pub enum Error {
     /// The peers did not all connect in time.
     #[error("the mesh did not connect within {0:?}")]
     Timeout(Duration),
+    /// An active collective exceeded its total send/receive budget.
+    #[error("collective did not complete within {0:?}")]
+    OperationTimeout(Duration),
+    /// A timed-out mesh must be rebuilt, not reused with late frames.
+    #[error("collective mesh is unusable after an operation timeout")]
+    Unusable,
+    /// The operation budget is zero or cannot be represented.
+    #[error("collective timeout must be positive and representable")]
+    InvalidTimeout,
     /// A connection did not introduce itself as a rank of this mesh.
     #[error("bad mesh handshake: {0}")]
     Handshake(String),
@@ -181,6 +190,8 @@ pub struct Mesh {
     rank: usize,
     peers: Vec<Option<Peer>>,
     sequences: HashMap<u32, u64>,
+    operation_timeout: Option<Duration>,
+    unusable: bool,
 }
 
 fn write_u32(out: &mut Vec<u8>, value: u32) {
@@ -240,6 +251,30 @@ fn remaining(deadline: Instant, timeout: Duration) -> Result<Duration, Error> {
         .ok_or(Error::Timeout(timeout))
 }
 
+type Deadline = Option<(Instant, Duration)>;
+
+fn operation_deadline(timeout: Option<Duration>) -> Result<Deadline, Error> {
+    timeout
+        .map(|budget| {
+            if budget.is_zero() {
+                return Err(Error::InvalidTimeout);
+            }
+            Instant::now()
+                .checked_add(budget)
+                .map(|end| (end, budget))
+                .ok_or(Error::InvalidTimeout)
+        })
+        .transpose()
+}
+
+fn operation_remaining(deadline: (Instant, Duration)) -> Result<Duration, Error> {
+    deadline
+        .0
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or(Error::OperationTimeout(deadline.1))
+}
+
 /// Wakes a worker waiting in a blocking collective during shutdown.
 pub struct Interrupt(Vec<TcpStream>);
 impl Interrupt {
@@ -252,6 +287,24 @@ impl Interrupt {
 }
 
 impl Mesh {
+    /// Set a per-collective budget for active operations. None preserves unbounded
+    /// waits. Use the explicit per-call override for intentional idle ingress waits.
+    pub fn set_operation_timeout(&mut self, timeout: Option<Duration>) -> Result<(), Error> {
+        operation_deadline(timeout)?;
+        self.operation_timeout = timeout;
+        Ok(())
+    }
+
+    fn finish_operation<T>(&mut self, result: Result<T, Error>) -> Result<T, Error> {
+        if matches!(result, Err(Error::OperationTimeout(_))) {
+            self.unusable = true;
+            for peer in self.peers.iter().flatten() {
+                let _ = peer.stream.shutdown(Shutdown::Both);
+            }
+        }
+        result
+    }
+
     /// Obtain a shutdown handle without sharing the mesh's sequence space.
     pub fn interrupt_handle(&self) -> io::Result<Interrupt> {
         self.peers
@@ -350,6 +403,8 @@ impl Mesh {
             rank,
             peers,
             sequences: HashMap::new(),
+            operation_timeout: None,
+            unusable: false,
         })
     }
 
@@ -392,26 +447,55 @@ impl Mesh {
             .expect("a member other than this rank")
     }
 
-    fn send(&mut self, rank: usize, tag: Tag, payload: &[u8]) -> Result<(), Error> {
+    fn send(
+        &mut self,
+        rank: usize,
+        tag: Tag,
+        payload: &[u8],
+        deadline: Deadline,
+    ) -> Result<(), Error> {
         let header = frame_header(tag, payload.len());
         let stream = &mut self.peer(rank).stream;
-        stream
-            .write_all(&header)
-            .and_then(|()| stream.write_all(payload))
-            .map_err(|error| match error.kind() {
-                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => {
-                    Error::PeerClosed(rank)
+        for mut part in [header.as_slice(), payload] {
+            while !part.is_empty() {
+                stream.set_write_timeout(deadline.map(operation_remaining).transpose()?)?;
+                match stream.write(part) {
+                    Ok(0) => return Err(Error::PeerClosed(rank)),
+                    Ok(written) => part = &part[written..],
+                    Err(error) => match error.kind() {
+                        io::ErrorKind::Interrupted => continue,
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                            if deadline.is_some() =>
+                        {
+                            return Err(Error::OperationTimeout(deadline.unwrap().1));
+                        }
+                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => {
+                            return Err(Error::PeerClosed(rank))
+                        }
+                        _ => return Err(Error::Io(error)),
+                    },
                 }
-                _ => Error::Io(error),
-            })
+            }
+        }
+        Ok(())
     }
 
-    fn receive(&mut self, rank: usize, expected: Tag) -> Result<Vec<u8>, Error> {
-        let frame = self
-            .peer(rank)
-            .frames
-            .recv()
-            .map_err(|_| Error::PeerClosed(rank))?;
+    fn receive(
+        &mut self,
+        rank: usize,
+        expected: Tag,
+        deadline: Deadline,
+    ) -> Result<Vec<u8>, Error> {
+        let frames = &self.peer(rank).frames;
+        let frame = match deadline {
+            Some(deadline) => frames
+                .recv_timeout(operation_remaining(deadline)?)
+                .map_err(|error| match error {
+                    mpsc::RecvTimeoutError::Timeout => Error::OperationTimeout(deadline.1),
+                    mpsc::RecvTimeoutError::Disconnected => Error::PeerClosed(rank),
+                })?,
+            None => frames.recv().map_err(|_| Error::PeerClosed(rank))?,
+        };
         let (received, payload) = frame.map_err(|error| match error.kind() {
             io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => {
                 Error::PeerClosed(rank)
@@ -437,6 +521,33 @@ impl Mesh {
         root: usize,
         payload: Vec<u8>,
     ) -> Result<Vec<u8>, Error> {
+        self.broadcast_with_timeout(group, root, payload, self.operation_timeout)
+    }
+
+    /// Override the budget for this call. None allows an idle follower to wait
+    /// for frontend work; it must still be interrupted during launcher shutdown.
+    pub fn broadcast_with_timeout(
+        &mut self,
+        group: &Group,
+        root: usize,
+        payload: Vec<u8>,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<u8>, Error> {
+        if self.unusable {
+            return Err(Error::Unusable);
+        }
+        let deadline = operation_deadline(timeout)?;
+        let result = self.broadcast_inner(group, root, payload, deadline);
+        self.finish_operation(result)
+    }
+
+    fn broadcast_inner(
+        &mut self,
+        group: &Group,
+        root: usize,
+        payload: Vec<u8>,
+        deadline: Deadline,
+    ) -> Result<Vec<u8>, Error> {
         if group.size() == 1 {
             return Ok(payload);
         }
@@ -444,24 +555,48 @@ impl Mesh {
         if group.index() == root {
             for (index, &member) in group.ranks().iter().enumerate() {
                 if index != root {
-                    self.send(member, tag, &payload)?;
+                    self.send(member, tag, &payload, deadline)?;
                 }
             }
             Ok(payload)
         } else {
-            self.receive(group.ranks()[root], tag)
+            self.receive(group.ranks()[root], tag, deadline)
         }
     }
 
     /// Every member's payload, in member order.
     pub fn all_gather(&mut self, group: &Group, payload: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
+        self.all_gather_with_timeout(group, payload, self.operation_timeout)
+    }
+
+    /// Override the budget for this call, including intentional idle relay rounds.
+    pub fn all_gather_with_timeout(
+        &mut self,
+        group: &Group,
+        payload: &[u8],
+        timeout: Option<Duration>,
+    ) -> Result<Vec<Vec<u8>>, Error> {
+        if self.unusable {
+            return Err(Error::Unusable);
+        }
+        let deadline = operation_deadline(timeout)?;
+        let result = self.all_gather_inner(group, payload, deadline);
+        self.finish_operation(result)
+    }
+
+    fn all_gather_inner(
+        &mut self,
+        group: &Group,
+        payload: &[u8],
+        deadline: Deadline,
+    ) -> Result<Vec<Vec<u8>>, Error> {
         if group.size() == 1 {
             return Ok(vec![payload.to_vec()]);
         }
         let tag = self.next_tag(ALL_GATHER, group);
         for (index, &member) in group.ranks().iter().enumerate() {
             if index != group.index() {
-                self.send(member, tag, payload)?;
+                self.send(member, tag, payload, deadline)?;
             }
         }
         let mut gathered = Vec::with_capacity(group.size());
@@ -469,7 +604,7 @@ impl Mesh {
             if index == group.index() {
                 gathered.push(payload.to_vec());
             } else {
-                gathered.push(self.receive(member, tag)?);
+                gathered.push(self.receive(member, tag, deadline)?);
             }
         }
         Ok(gathered)

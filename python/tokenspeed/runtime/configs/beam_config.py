@@ -28,6 +28,8 @@ from typing import Any
 
 from transformers.configuration_utils import PretrainedConfig
 
+from tokenspeed.runtime.configs.attention import balanced_sliding_cache_groups
+
 BEAM_REQUIRED_CONFIG_FIELDS = (
     "vocab_size",
     "hidden_size",
@@ -180,20 +182,7 @@ class BeamConfig(PretrainedConfig):
         window, so what each layer keeps and evicts is unchanged. A stack
         whose sliding layers already fit one group keeps its labels.
         """
-        sliding = self.layer_types.count("sliding_attention")
-        full = len(self.layer_types) - sliding
-        subgroups = -(-sliding // full) if full else 1
-        if subgroups <= 1:
-            return list(self.layer_types)
-        labels: list[str] = []
-        rank = 0
-        for kind in self.layer_types:
-            if kind == "sliding_attention":
-                labels.append(f"sliding_attention_{rank % subgroups}")
-                rank += 1
-            else:
-                labels.append(kind)
-        return labels
+        return balanced_sliding_cache_groups(self.layer_types)
 
     @property
     def mlp_only_layers(self) -> list[int]:

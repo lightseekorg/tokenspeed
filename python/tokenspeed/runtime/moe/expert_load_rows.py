@@ -43,6 +43,7 @@ from collections.abc import Sequence
 from contextlib import contextmanager
 
 import torch
+from tokenspeed_kernel.ops.moe import record_expert_load
 
 from tokenspeed.runtime.distributed.comm_manager import moe_input_row_segments
 from tokenspeed.runtime.distributed.mapping import Mapping
@@ -100,6 +101,25 @@ class ExpertLoadRowMask:
                 f"{self.mask.shape[0]}"
             )
         return self.mask[:num_rows]
+
+    def validate_packed(self) -> None:
+        """Reject layouts needing peer masks or reduce-scatter shard offsets.
+
+        Device CSR publication has only this attention rank's live rows;
+        unlike ``mark_padded``, it cannot reconstruct peer segments on the host.
+        """
+        if not self.local_rows and (
+            self._mapping.attn.tp_size != self._mapping.moe.tp_ep_size
+        ):
+            raise ValueError(
+                "packed expert-load rows require rank-local routing or equal "
+                "attention TP and MoE TP-EP sizes"
+            )
+
+    def mark_packed(self, live_rows: torch.Tensor) -> None:
+        """Publish device live rows when attention and MoE row order agree."""
+        self.validate_packed()
+        self.rows(live_rows.numel()).copy_(live_rows)
 
     def mark_local(self, capacity: int, live: int) -> None:
         """Mark the live prefix of a rank-local batch before graph replay."""
@@ -181,17 +201,18 @@ class LayerExpertLoad:
         """Count every real route of ``topk_ids`` into the counters.
 
         ``-1`` marks zero-expert and masked routes; filler rows are not
-        routes either. One ``scatter_add_`` with a zero weight for those keeps
-        this graph-capturable.
+        routes either. A single fused kernel update honors both the live-row
+        mask and optional ``recording_enabled`` gate while staying
+        graph-capturable.
 
         Args:
             topk_ids: ``[rows, top_k]`` physical ids of this layer's routing.
         """
-        valid = (topk_ids >= 0) & self.rows.rows(topk_ids.shape[0]).unsqueeze(1)
-        if self.rows.recording_enabled is not None:
-            valid = valid & self.rows.recording_enabled
-        self.physical_load.scatter_add_(
-            0,
-            topk_ids.masked_fill(~valid, 0).reshape(-1).long(),
-            valid.reshape(-1).to(self.physical_load.dtype),
+        record_expert_load(
+            topk_ids,
+            self.rows.rows(topk_ids.shape[0]),
+            self.physical_load,
+            recording_enabled=self.rows.recording_enabled,
+            override=None,
+            solution=None,
         )

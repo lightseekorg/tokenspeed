@@ -18,27 +18,19 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Speculative decoding chain sampling ops: verify_chain_greedy, chain_speculative_sampling_target_only."""
+"""Speculative decoding chain sampling ops: verify_chain_greedy,
+chain_speculative_sampling_target_only, chain_speculative_sampling_sparse_q,
+block_speculative_sampling_sparse_q."""
 
-import functools
-from pathlib import Path
+import math
 
 import torch
 from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
 
-@functools.cache
 def _load_sampling_chain_module():
-    import tvm_ffi
-
-    objs_dir = Path(__file__).parent / "objs" / "sampling_chain"
-    so_path = objs_dir / "sampling_chain.so"
-    if not so_path.exists():
-        raise RuntimeError(
-            f"tokenspeed_kernel sampling_chain library not found at {so_path}. "
-            "Run: pip install -e tokenspeed_kernel/python/"
-        )
-    return tvm_ffi.load_module(str(so_path))
+    return load_prebuilt_library("sampling_chain")
 
 
 def verify_chain_greedy(
@@ -80,6 +72,7 @@ def chain_speculative_sampling_target_only(
     *,
     use_draft_prob: bool,
     reject_draft_prob_threshold: float,
+    draft_pool_indices: torch.Tensor | None = None,
 ) -> None:
     """Chain speculative verification with one of two accept rules.
 
@@ -98,6 +91,10 @@ def chain_speculative_sampling_target_only(
             ``use_draft_prob`` row ``i`` is the distribution candidate
             ``i + 1`` was sampled from (required); otherwise it is an optional
             residual subtrahend and ``None`` means all zeros (no GMEM traffic).
+        draft_pool_indices: Optional contiguous int32 ``[bs]`` slot indices
+            into ``draft_probs[pool_rows, N, V]``. Each index must be in range.
+            Only supported with ``use_draft_prob=True``; the pool is read-only.
+            ``None`` means draft probabilities are already in batch order.
         threshold_single: Target-only rule: accept outright at or above this
             target probability.
         threshold_acc: Target-only rule: accept with probability
@@ -133,5 +130,156 @@ def chain_speculative_sampling_target_only(
         bool(deterministic),
         bool(use_draft_prob),
         float(reject_draft_prob_threshold),
+        enable_pdl,
+        draft_pool_indices,
+    )
+
+
+# Matches BLOCK_THREADS = 1024 in sampling_chain.cu.
+_SPARSE_VERIFY_BLOCK_THREADS = 1024
+
+
+def _sparse_verify_num_tiles(vocab_size: int) -> int:
+    vec_size = math.gcd(4, vocab_size)
+    tile_size = _SPARSE_VERIFY_BLOCK_THREADS * vec_size
+    return (vocab_size + tile_size - 1) // tile_size
+
+
+def chain_speculative_sampling_sparse_q(
+    predicts: torch.Tensor,
+    accept_index: torch.Tensor,
+    accept_token_num: torch.Tensor,
+    candidates: torch.Tensor,
+    uniform_samples: torch.Tensor,
+    uniform_samples_for_final_sampling: torch.Tensor,
+    target_probs: torch.Tensor,
+    draft_q: torch.Tensor,
+    draft_q_ids: torch.Tensor,
+    draft_q_slot: torch.Tensor,
+    draft_q_pos: torch.Tensor,
+    *,
+    deterministic: bool,
+    enable_pdl: bool | None = None,
+    draft_pool_indices: torch.Tensor | None = None,
+) -> None:
+    """Two-stage tiled chain speculative verify reading sparse ``DraftTreeQ`` rows.
+
+    Matches :func:`chain_speculative_sampling_target_only` with
+    ``use_draft_prob=True`` bit-for-bit without reading or storing dense
+    ``[pool, N, V]`` draft probability rows.
+
+    Args:
+        predicts: ``[bs * N]`` int32 output tokens.
+        accept_index: ``[bs, N]`` int32 output positions, ``-1`` where unused.
+        accept_token_num: ``[bs]`` int32 accepted draft counts (bonus excluded).
+        candidates: ``[bs, N]`` int32 candidate chains.
+        uniform_samples: ``[bs, N]`` fp32 accept coins.
+        uniform_samples_for_final_sampling: ``[bs]`` fp32 residual coins.
+        target_probs: ``[bs, N, V]`` fp32 target distributions.
+        draft_q: ``[pool, S, K]`` fp32 sparse candidate probabilities.
+        draft_q_ids: ``[pool, S, K]`` int32 global candidate token IDs.
+        draft_q_slot: ``[pool, N]`` int32 per-node slot index into ``draft_q``,
+            or ``-1`` when no proposal was recorded (reject and sample full target).
+        draft_q_pos: ``[pool, N]`` int32 per-node candidate lane hint.
+        deterministic: Fixed-order block scan for the residual draw.
+        enable_pdl: Programmatic dependent launch; ``None`` takes the platform
+            default.
+        draft_pool_indices: Optional contiguous int32 ``[bs]`` slot indices into
+            ``draft_q``. ``None`` reads batch rows ``0..bs-1``.
+    """
+    bs = candidates.shape[0]
+    if bs == 0:
+        return
+    num_tiles = _sparse_verify_num_tiles(target_probs.shape[2])
+    scratch = target_probs.new_empty((bs, num_tiles))
+    enable_pdl = pdl_enabled() if enable_pdl is None else enable_pdl
+    _load_sampling_chain_module().chain_speculative_sampling_sparse_q(
+        predicts,
+        accept_index,
+        accept_token_num,
+        candidates,
+        uniform_samples,
+        uniform_samples_for_final_sampling,
+        target_probs,
+        draft_q,
+        draft_q_ids,
+        draft_q_slot,
+        draft_q_pos,
+        draft_pool_indices,
+        scratch,
+        bool(deterministic),
+        enable_pdl,
+    )
+
+
+def block_speculative_sampling_sparse_q(
+    predicts: torch.Tensor,
+    accept_index: torch.Tensor,
+    accept_token_num: torch.Tensor,
+    candidates: torch.Tensor,
+    uniform_samples: torch.Tensor,
+    uniform_samples_for_final_sampling: torch.Tensor,
+    target_probs: torch.Tensor,
+    draft_q: torch.Tensor,
+    draft_q_ids: torch.Tensor,
+    draft_q_slot: torch.Tensor,
+    draft_q_pos: torch.Tensor,
+    *,
+    strict_sums: bool,
+    deterministic: bool,
+    enable_pdl: bool | None = None,
+    draft_pool_indices: torch.Tensor | None = None,
+) -> None:
+    """Three-stage tiled sparse block verify reading ``DraftTreeQ`` rows.
+
+    Implements Sun et al. (2024) block verification over sparse ``K``-candidate
+    proposals with ``N <= 32`` draft tokens per request.
+
+    Args:
+        predicts: ``[bs * N]`` int32 output tokens.
+        accept_index: ``[bs, N]`` int32 output positions, ``-1`` where unused.
+        accept_token_num: ``[bs]`` int32 accepted draft counts (bonus excluded).
+        candidates: ``[bs, N]`` int32 candidate chains.
+        uniform_samples: ``[bs, N]`` fp32 block acceptance coins.
+        uniform_samples_for_final_sampling: ``[bs]`` fp32 residual/bonus draw coins.
+        target_probs: ``[bs, N, V]`` fp32 target distributions.
+        draft_q: ``[pool, S, K]`` fp32 sparse candidate probabilities.
+        draft_q_ids: ``[pool, S, K]`` int32 global candidate token IDs.
+        draft_q_slot: ``[pool, N]`` int32 per-node slot index into ``draft_q``,
+            or ``-1`` when no proposal was recorded (stops the block prefix).
+        draft_q_pos: ``[pool, N]`` int32 per-node candidate lane hint.
+        strict_sums: Recompute every non-trivial prefix's tiled FP32 residual
+            mass instead of skipping clear FP64 accept/reject margins.
+        deterministic: Fixed-order block scan for the residual/bonus draw.
+        enable_pdl: Programmatic dependent launch; ``None`` takes the platform
+            default.
+        draft_pool_indices: Optional contiguous int32 ``[bs]`` slot indices into
+            ``draft_q``. ``None`` reads batch rows ``0..bs-1``.
+    """
+    bs = candidates.shape[0]
+    if bs == 0:
+        return
+    num_draft_tokens = candidates.shape[1]
+    num_tiles = _sparse_verify_num_tiles(target_probs.shape[2])
+    header_size = ((num_draft_tokens + 3) + 3) & ~3
+    row_stride = header_size + num_draft_tokens * num_tiles
+    scratch = target_probs.new_empty((bs, row_stride))
+    enable_pdl = pdl_enabled() if enable_pdl is None else enable_pdl
+    _load_sampling_chain_module().block_speculative_sampling_sparse_q(
+        predicts,
+        accept_index,
+        accept_token_num,
+        candidates,
+        uniform_samples,
+        uniform_samples_for_final_sampling,
+        target_probs,
+        draft_q,
+        draft_q_ids,
+        draft_q_slot,
+        draft_q_pos,
+        draft_pool_indices,
+        scratch,
+        bool(deterministic),
+        bool(strict_sums),
         enable_pdl,
     )

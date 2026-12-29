@@ -1,6 +1,24 @@
 # Copyright (c) 2026 LightSeek Foundation
 #
 # SPDX-License-Identifier: MIT
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
 
 """Coverage for multimodal encoder weight-TP and item-DP execution."""
 
@@ -8,8 +26,8 @@ from __future__ import annotations
 
 import argparse
 import os
-import socket
 import sys
+from test.runtime.rank_workers_test_utils import file_rendezvous
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -35,7 +53,7 @@ sys.path.insert(
 )
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=60, suite="runtime-2gpu")
+register_cuda_ci(est_time=60, suite="runtime-2gpu", exclusive_group="process-groups")
 
 
 def _mapping_from_cli(
@@ -212,12 +230,12 @@ def _run_item_dp_case(rank: int, device: torch.device, mapping: Mapping) -> None
         torch.testing.assert_close(item.encoded, _encoded_rows(item, 2, device))
 
 
-def _item_dp_worker(rank: int, world_size: int, port: int) -> None:
+def _item_dp_worker(rank: int, world_size: int, rendezvous: str) -> None:
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://localhost:{port}",
+        init_method=rendezvous,
         rank=rank,
         world_size=world_size,
         device_id=device,
@@ -252,12 +270,10 @@ def test_multimodal_encoder_item_dp() -> None:
     world_size = 2
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"Need {world_size} GPUs, have {torch.cuda.device_count()}")
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
+    rendezvous = file_rendezvous()
     mp.spawn(
         _item_dp_worker,
-        args=(world_size, port),
+        args=(world_size, rendezvous),
         nprocs=world_size,
         join=True,
     )

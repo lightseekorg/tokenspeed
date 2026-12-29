@@ -418,12 +418,13 @@ class K3IrisState:
             self.two_shot_peer_addresses = tuple(
                 base + offset for base in peers.addresses[:8]
             )
-        # FP8 scale rendezvous: -1 row maxima, zero counter; every launch restores this.
+        # FP8 scale rendezvous: two banks of -1 row maxima, then the launch epoch;
+        # every launch empties the bank its successor reads.
         self._latent_fp8_sync = (
             torch.cat(
                 (
                     torch.full(
-                        (_K3_LATENT_SYNC_ROWS,),
+                        (2 * _K3_LATENT_SYNC_ROWS,),
                         -1,
                         dtype=torch.int32,
                         device=all_reduce.device,
@@ -1328,6 +1329,38 @@ class K3IrisState:
         return self.sharded.moe_row_sharded_inputs(
             hidden_states,
             packed_weight,
+            beta=beta,
+            linear_beta=linear_beta,
+            route=route,
+            attention_gather=attention_gather,
+        )
+
+    def moe_row_sharded_inputs_and_shared(
+        self,
+        hidden_states: torch.Tensor,
+        packed_weight: torch.Tensor,
+        down_weight: torch.Tensor,
+        outputs: tuple[torch.Tensor, torch.Tensor],
+        *,
+        beta: float,
+        linear_beta: float | None,
+        route,
+        attention_gather,
+    ):
+        """Route owned rows; defer the shared expert, which waits for ``attention_gather``.
+
+        See ``IrisAllReduceShardedState.moe_row_sharded_inputs_and_shared``;
+        ``outputs`` are the borrowed ``(routed, shared)`` producer inputs.
+        ``None``, launching nothing, when the sharded state is absent or
+        declines.
+        """
+        if self.sharded is None or not self.all_reduce.owns_outputs(outputs):
+            return None
+        return self.sharded.moe_row_sharded_inputs_and_shared(
+            hidden_states,
+            packed_weight,
+            down_weight,
+            *outputs,
             beta=beta,
             linear_beta=linear_beta,
             route=route,

@@ -1,4 +1,4 @@
-# Plugin server arguments
+# Plugin server argument design
 
 Runtime plugins register typed launch options independently of Hugging Face (HF)
 model configuration. `ServerArgs.extra_server_args` is a flat dictionary of JSON

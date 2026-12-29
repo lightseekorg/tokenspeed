@@ -961,25 +961,23 @@ def test_mla_kv_b_proj_in_fp8_is_refused(platform, monkeypatch, raw, q_lora_rank
 
 def test_mla_kv_b_proj_is_refused_for_every_scheme(platform):
     """The absorption reads kv_b_proj.weight before any scheme's post-load
-    fix-up, not only FP8's, so a pack-quantized kv_b_proj (weight_packed and
-    no weight) is refused by name as well."""
+    fix-up, not only FP8's, so a kv_b_proj under the INT8 W8A8 scheme (selected
+    on Ascend) is refused by name as well."""
+    Platform.override(dataclasses.replace(current_platform(), vendor="ascend"))
     raw = _config(
         QuantizationArgs(
-            num_bits=4,
-            type="int",
-            symmetric=True,
-            strategy="group",
-            group_size=128,
-            dynamic=False,
+            num_bits=8, type="int", symmetric=True, strategy="channel", dynamic=False
         ),
-        None,
-        fmt="pack-quantized",
+        QuantizationArgs(
+            num_bits=8, type="int", symmetric=True, strategy="token", dynamic=True
+        ),
+        fmt="int-quantized",
     )
     with pytest.raises(
         ValueError,
         match="model.layers.0.self_attn.kv_b_proj: compressed-tensors quantized "
         r"weights on an MLA kv_b_proj are not supported yet "
-        r"\(CompressedTensorsWNA16\)",
+        r"\(CompressedTensorsW8A8Int8\)",
     ):
         ReplicatedLinear(
             64,
@@ -988,6 +986,51 @@ def test_mla_kv_b_proj_is_refused_for_every_scheme(platform):
             params_dtype=torch.bfloat16,
             quant_config=_parse(raw),
             prefix="model.layers.0.self_attn.kv_b_proj",
+        )
+
+
+@pytest.mark.parametrize(
+    ("weights", "fmt"),
+    [
+        (
+            QuantizationArgs(
+                num_bits=4,
+                type="int",
+                symmetric=True,
+                strategy="group",
+                group_size=128,
+                dynamic=False,
+            ),
+            "pack-quantized",
+        ),
+        (
+            QuantizationArgs(
+                num_bits=4,
+                type="int",
+                symmetric=True,
+                strategy="channel",
+                dynamic=False,
+            ),
+            "marlin-24",
+        ),
+    ],
+)
+def test_weight_only_group_channel_linear_is_refused(weights, fmt):
+    """A weight-only group/channel (WNA16) linear, pack-quantized or in the
+    legacy 2:4-sparse Marlin format, is refused by name when the layer is
+    built."""
+    with pytest.raises(
+        NotImplementedError,
+        match=r"compressed-tensors weight-only group/channel \(WNA16\) linears "
+        "are not supported",
+    ):
+        ReplicatedLinear(
+            64,
+            32,
+            bias=False,
+            params_dtype=torch.bfloat16,
+            quant_config=_parse(_config(weights, None, fmt=fmt)),
+            prefix="model.layers.0.mlp.down_proj",
         )
 
 

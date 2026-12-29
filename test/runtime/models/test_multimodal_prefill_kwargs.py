@@ -20,7 +20,7 @@
 
 """Multimodal prefill inputs reach the shared causal-LM forward.
 
-Qwen3.5, Qwen3-Omni and MiniMax-M3 merge media into the prefill embeddings in
+Qwen3.5 and MiniMax-M3 merge media into the prefill embeddings in
 ``prepare_model_kwargs``; ``BaseCausalLM.forward`` then runs the text model and
 the model exit as for any prompt.
 """
@@ -47,7 +47,6 @@ from tokenspeed.runtime.models.minimax_m3 import (
     MiniMaxM3SparseForConditionalGeneration,
 )
 from tokenspeed.runtime.models.qwen3_5 import Qwen3_5ForConditionalGeneration
-from tokenspeed.runtime.models.qwen3_omni import Qwen3OmniMoeForConditionalGeneration
 
 
 class _TextModel(nn.Module):
@@ -95,19 +94,13 @@ def _qwen3_5(embedder: _Embedder | None) -> Qwen3_5ForConditionalGeneration:
     return model
 
 
-def _qwen3_omni(embedder: _Embedder | None) -> Qwen3OmniMoeForConditionalGeneration:
-    model = _bare_model(Qwen3OmniMoeForConditionalGeneration, embedder)
-    model.multimodal_embedder = embedder
-    return model
-
-
 def _minimax_m3(embedder: _Embedder | None) -> MiniMaxM3SparseForConditionalGeneration:
     model = _bare_model(MiniMaxM3SparseForConditionalGeneration, embedder)
     model.multimodal_embedder = embedder
     return model
 
 
-MODELS = [_qwen3_5, _qwen3_omni, _minimax_m3]
+MODELS = [_qwen3_5, _minimax_m3]
 
 
 @pytest.mark.parametrize("build_model", MODELS)
@@ -145,7 +138,7 @@ def test_decode_keeps_supplied_embeddings(build_model):
 
 @pytest.mark.parametrize(
     ("build_model", "message"),
-    [(_qwen3_5, "disabled"), (_qwen3_omni, "disabled"), (_minimax_m3, "only")],
+    [(_qwen3_5, "disabled"), (_minimax_m3, "only")],
 )
 def test_language_only_model_rejects_media(build_model, message):
     model = build_model(None)

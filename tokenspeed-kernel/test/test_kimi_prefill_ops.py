@@ -1,4 +1,22 @@
 # Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
 
 """Portable contract tests for the Kimi prefill kernel entry points."""
 
@@ -29,7 +47,7 @@ def test_sigmoid_bias_topk_torch_is_byte_exact() -> None:
     expected_weights = expected_weights / expected_weights.sum(dim=-1, keepdim=True)
 
     actual_weights, actual_ids = moe_sigmoid_bias_topk(
-        logits, bias, 8, solution="torch"
+        logits, bias, 8, bias_space="score", solution="torch"
     )
     assert torch.equal(actual_ids, expected_ids.to(torch.int32))
     assert torch.equal(actual_weights, expected_weights)
@@ -95,6 +113,37 @@ def test_kimi3_router_projection_auto_splits_on_token_count() -> None:
 
     assert solution_for(kimi3_module._ROUTER_CUDA_MAX_TOKENS) == "cuda-or-torch"
     assert solution_for(kimi3_module._ROUTER_CUDA_MAX_TOKENS + 1) == "cublas"
+
+
+@pytest.mark.parametrize("width", [112, 56, 100])
+def test_kimi3_router_projection_sends_expert_blocks_to_cublas(width: int) -> None:
+    """A column-split rank's block of the router takes the tensor-core GEMM past M=4."""
+    hidden_states = torch.randn(1, kimi3_module.KIMI3_HIDDEN_SIZE).to(torch.bfloat16)
+    weight = torch.randn(width, kimi3_module.KIMI3_HIDDEN_SIZE).to(torch.bfloat16)
+    platform = SimpleNamespace(is_cdna4=False, is_cdna5=False, is_hopper_plus=True)
+
+    def takes_cublas(m: int) -> bool:
+        x = hidden_states.expand(m, -1).contiguous()
+        with (
+            mock.patch.object(kimi3_module.Platform, "get", return_value=platform),
+            mock.patch.object(
+                kimi3_module, "_mm_out_dtype_supported", return_value=True
+            ),
+            mock.patch.object(
+                type(x), "is_cuda", new_callable=mock.PropertyMock
+            ) as is_cuda,
+            mock.patch.object(torch, "mm", return_value=torch.empty(0)) as mm,
+        ):
+            is_cuda.return_value = True
+            try:
+                kimi3_router_projection(x, weight)
+            except Exception:
+                pass  # the mocked/CPU terminal paths need not succeed
+            return mm.called
+
+    divides = kimi3_module.KIMI3_ROUTER_SIZE % width == 0
+    assert not takes_cublas(kimi3_module._ROUTER_CUDA_MAX_TOKENS)
+    assert takes_cublas(kimi3_module._ROUTER_CUDA_MAX_TOKENS + 1) is divides
 
 
 def test_kimi3_router_projection_cublas_requires_out_dtype_support() -> None:

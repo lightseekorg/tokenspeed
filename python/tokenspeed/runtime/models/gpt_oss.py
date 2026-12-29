@@ -31,8 +31,8 @@ from typing import Any
 
 import torch
 from torch import nn
-from transformers import PretrainedConfig
 
+from tokenspeed.runtime.configs.gpt_oss_config import GptOssConfig
 from tokenspeed.runtime.configs.utils import get_rope_theta
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import ForwardContext
@@ -56,9 +56,11 @@ from tokenspeed.runtime.layers.quantization import QuantizationConfig
 from tokenspeed.runtime.layers.rotary_embedding import get_rope
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
 from tokenspeed.runtime.models.base import (
+    AuxCaptureCausalLMMixin,
     BaseCausalLM,
     BaseMoEDecoderLayer,
     BaseTransformerModel,
+    RoutedExpertShape,
 )
 from tokenspeed.runtime.models.utils import validate_attention_partition
 from tokenspeed.runtime.utils import add_prefix, get_colorful_logger
@@ -324,6 +326,7 @@ class GptOssSparseMoeBlock(nn.Module):
             topk_indices_dtype=(
                 torch.int64 if get_all2all_backend().is_deepep() else torch.int32
             ),
+            router_bias_space="score",
         )
 
     def forward(
@@ -354,6 +357,7 @@ class GptOssSparseMoeBlock(nn.Module):
             topk_output=topk_output,
             num_global_tokens=num_global_tokens,
             max_num_tokens_per_gpu=max_num_tokens_per_gpu,
+            routing_staged=False,
         )
 
     def get_moe_routed_weights(self) -> list[torch.Tensor]:
@@ -363,13 +367,6 @@ class GptOssSparseMoeBlock(nn.Module):
             for name, x in self.experts.named_parameters()
             if name not in ["correction_bias"]
         ]
-
-
-class GptOssConfig(PretrainedConfig):
-    model_type = "gpt_oss"
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
 
 
 def get_attention_sliding_window_size(config):
@@ -462,9 +459,8 @@ class GptOssModel(BaseTransformerModel):
     layer_cls = GptOssDecoderLayer
 
 
-class GptOssForCausalLM(BaseCausalLM):
+class GptOssForCausalLM(AuxCaptureCausalLMMixin, BaseCausalLM):
     model_cls = GptOssModel
-    supports_aux_capture = True
 
     @property
     def routed_experts_weights_of_layer(self) -> dict[int, list[torch.Tensor]]:
@@ -484,6 +480,16 @@ class GptOssForCausalLM(BaseCausalLM):
             num_layers=config.num_hidden_layers,
             num_logical_experts=config.num_local_experts,
             num_groups=None,
+        )
+
+    @classmethod
+    def get_routed_expert_shape(cls, config) -> RoutedExpertShape:
+        """GPT-OSS's routed-expert shape, read from ``config``."""
+        return RoutedExpertShape(
+            num_experts=config.num_local_experts,
+            top_k=config.num_experts_per_tok,
+            hidden_size=config.hidden_size,
+            intermediate_size=config.intermediate_size,
         )
 
     def _get_default_weight_mapping(self):
@@ -663,7 +669,9 @@ class GptOssForCausalLM(BaseCausalLM):
                 if ".experts" in name:
                     yield name, weight
                 else:
-                    normal_weights.append((name, weight))
+                    # Kept past the expert stream, which owns the tensor only
+                    # until the next one is requested.
+                    normal_weights.append((name, weight.clone()))
 
         # Draining the generator is what fills ``normal_weights``.
         mxfp4_loaded_params = self._load_mxfp4_experts_weights(expert_weights())

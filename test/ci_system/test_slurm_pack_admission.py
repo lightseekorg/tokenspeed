@@ -25,6 +25,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 from slurm_pack_admission import pack_started
 from slurm_submit import Task, capacity_available, main, parse_args
 from test_slurm_submit import write_task
@@ -65,7 +66,8 @@ def test_borrow_uses_idle_nodes_despite_pessimistic_start_estimate(
     assert not capacity_available(tasks, args, estimate_start=False)
 
 
-def test_gb200_idle_pack_uses_actual_admission(tmp_path, monkeypatch):
+@pytest.fixture
+def pack(tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     repo.mkdir()
     config = write_task(repo, runner="b200-1gpu", task_type="ut")
@@ -90,6 +92,12 @@ def test_gb200_idle_pack_uses_actual_admission(tmp_path, monkeypatch):
     manifest.write_text(json.dumps([{"config": config, "runner": "b200-1gpu"}]))
     commands = tmp_path / "bin"
     commands.mkdir()
+    monkeypatch.setenv("PATH", f"{commands}:{os.environ['PATH']}")
+    return repo, manifest, commands
+
+
+def test_gb200_idle_pack_uses_actual_admission(pack, tmp_path):
+    repo, manifest, commands = pack
     submitted = tmp_path / "submitted"
     admitted = tmp_path / "admitted"
     command(commands, "sinfo", "print('node-a|idle|gpu:4')\n")
@@ -113,7 +121,6 @@ Path({str(admitted)!r}).touch()
 print('JobId=123 JobState=RUNNING')
 """,
     )
-    monkeypatch.setenv("PATH", f"{commands}:{os.environ['PATH']}")
     report = tmp_path / "report"
     args = [
         f"--repo-root={repo}",
@@ -230,3 +237,103 @@ def test_started_borrow_never_runs_again_on_gb200(tmp_path, monkeypatch):
     (tmp_path / "123").mkdir()
     (tmp_path / "123" / "started").touch()
     assert pack_started("123", tmp_path, timeout=0)
+
+
+def run_pack_action(tmp_path, repo, manifest, mode):
+    """Run each action shell with its own step PID and output file."""
+    project = Path(__file__).resolve().parents[2]
+    (repo / "test/ci/run_slurm.sh").symlink_to(project / "test/ci/run_slurm.sh")
+    (repo / "test/ci_system").symlink_to(project / "test/ci_system")
+    action = yaml.safe_load(
+        (project / ".github/actions/run-slurm-pack/action.yml").read_text()
+    )
+    env = dict(
+        os.environ,
+        TASKS=manifest.read_text(),
+        MODE=mode,
+        PR_NUMBER="",
+        RUNNER_TEMP=str(tmp_path),
+        TS_CI_ARTIFACT_ROOT=str(tmp_path / "artifacts"),
+        TS_CI_CACHE_DIR=str(tmp_path / "cache"),
+        GITHUB_STEP_SUMMARY=str(tmp_path / "summary"),
+        ARTIFACT_URL="",
+    )
+    outputs = {}
+    for index, step in enumerate(action["runs"]["steps"]):
+        if "run" not in step:
+            continue
+        output = tmp_path / f"output-{index}"
+        result = subprocess.run(
+            ["bash", "-eo", "pipefail", "-c", "export STEP_PID=$$\n" + step["run"]],
+            cwd=repo,
+            env=dict(env, GITHUB_OUTPUT=str(output)),
+            text=True,
+            capture_output=True,
+            timeout=15,
+        )
+        if output.exists():
+            for line in output.read_text().splitlines():
+                key, value = line.split("=", 1)
+                outputs[f"steps.{step['id']}.outputs.{key}"] = value
+        if result.returncode:
+            break
+    reference = action["outputs"]["availability"]["value"]
+    return result, outputs.get(reference.removeprefix("${{").removesuffix("}}").strip())
+
+
+@pytest.mark.parametrize(
+    "mode,outcome,exit_code,availability",
+    [
+        ("gb200-queue", "INT", 130, None),
+        ("gb200-queue", "TERM", 143, None),
+        ("gb300-spare", "INT", 130, None),
+        ("gb300-spare", "TERM", 143, None),
+        ("gb200-queue", "COMPLETED", 0, "executed"),
+        ("gb300-spare", "COMPLETED", 0, "executed"),
+        ("gb200-idle", "BUSY", 0, "unavailable"),
+        ("gb200-queue", "FAILED", 1, None),
+    ],
+)
+def test_pack_action_cancellation_and_availability(
+    pack, tmp_path, mode, outcome, exit_code, availability
+):
+    """Run the real action shells and dispatcher against local Slurm commands."""
+    repo, manifest, commands = pack
+    command(commands, "sinfo", "print('node|idle|gpu:4')" if outcome != "BUSY" else "")
+    command(
+        commands,
+        "sbatch",
+        """import os
+from pathlib import Path
+slot = Path(os.environ["TS_CI_ARTIFACT_ROOT"]) / "runs/123/0"
+slot.mkdir(parents=True)
+slot.joinpath("result.json").write_text('{"ok": true}')
+slot.joinpath("exit-code").write_text("0")
+print("123")
+""",
+    )
+    cancelled = tmp_path / "cancelled"
+    command(
+        commands,
+        "scancel",
+        f"import sys\nwith open({str(cancelled)!r}, 'a') as log: print(*sys.argv[1:], file=log)",
+    )
+    # Signal only the step PID once the dispatcher is in admission or polling.
+    interrupt = ""
+    if outcome in {"INT", "TERM"}:
+        interrupt = f'import os, signal\nos.kill(int(os.environ["STEP_PID"]), signal.SIG{outcome})\n'
+    borrow = mode == "gb300-spare"
+    command(commands, "squeue", "" if borrow else interrupt)
+    command(
+        commands,
+        "scontrol",
+        (interrupt if borrow else "") + "print('JobId=123 JobState=RUNNING')",
+    )
+    status = "FAILED|00:00:01|1:0" if outcome == "FAILED" else "COMPLETED|00:00:01|0:0"
+    command(commands, "sacct", f"print('123|{status}')")
+
+    result, reported = run_pack_action(tmp_path, repo, manifest, mode)
+    jobs = cancelled.read_text().splitlines() if cancelled.exists() else []
+    assert jobs == (["123"] if outcome in {"INT", "TERM"} else [])
+    assert result.returncode == exit_code, result
+    assert reported == availability

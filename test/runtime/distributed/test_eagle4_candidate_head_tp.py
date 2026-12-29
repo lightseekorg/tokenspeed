@@ -53,10 +53,7 @@ sys.path.insert(
 )
 from ci_system.ci_register import register_cuda_ci
 
-register_cuda_ci(
-    est_time=60,
-    suite="runtime-2gpu",
-)
+register_cuda_ci(est_time=60, suite="runtime-2gpu", exclusive_group="process-groups")
 
 # Shards of 8192 tokens: wide enough that startup prepares the fused distributed argmax.
 VOCAB, HIDDEN, RANK, NUM_CANDIDATES, ROWS = 16384, 32, 8, 128, 5
@@ -121,7 +118,7 @@ def _check_greedy_candidate(rank, world_size, device):
     model.efficient_lm_head.weight.data.copy_(scores_head[shard])
     model.efficient_lm_head_down_proj.weight.data.copy_(down_proj)
     # The executor's startup step, before any forward.
-    prepare_logits_communication(model)
+    prepare_logits_communication(model, max_tokens=ROWS)
 
     heads = CandidateHeads(
         lm_head=model.lm_head,

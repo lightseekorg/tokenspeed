@@ -18,6 +18,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import hashlib
+import json
+import secrets
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,12 +30,14 @@ from tokenspeed.runtime.configs.device_config import DeviceConfig
 from tokenspeed.runtime.configs.load_config import LoadConfig, LoadFormat
 from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.execution.weight_memory import backup_weights
+from tokenspeed.runtime.layers.dense.fp8 import warmup_mxfp8_linear_decode
 from tokenspeed.runtime.model_loader import get_model_loader
 from tokenspeed.runtime.model_loader.loader import (
     CheckpointFileSelection,
     CheckpointShapeProvider,
     DefaultModelLoader,
     DummyModelLoader,
+    LoadedCheckpointSource,
 )
 from tokenspeed.runtime.model_loader.weight_utils import (
     require_unit_kv_scale_file,
@@ -43,8 +48,10 @@ from tokenspeed.runtime.utils import (
     get_colorful_logger,
     set_cuda_arch,
 )
-from tokenspeed.runtime.utils.hf_transformers_utils import get_tokenizer
+from tokenspeed.runtime.utils.hf_transformers_utils import get_tokenizer_dir
 from tokenspeed.runtime.utils.server_args import ServerArgs
+from tokenspeed.runtime.utils.smg_tokenizer import SmgTokenizer
+from tokenspeed.runtime.utils.startup_timing import startup_phase
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 logger = get_colorful_logger(__name__)
@@ -56,13 +63,41 @@ class LoadedModel:
 
     model: torch.nn.Module
     checkpoint_shapes: dict[str, tuple[int, ...]]
+    peer_checkpoint_id: str | None
+
+
+def loaded_peer_checkpoint_id(
+    sources: list[LoadedCheckpointSource], server_args: ServerArgs, load_format: str
+) -> str:
+    """Identify the files this load consumed; a dummy load has no shared identity."""
+    from tokenspeed.runtime.cache.l3.identity import checkpoint_id
+
+    if not sources:
+        return secrets.token_hex(32)
+    ids = [
+        checkpoint_id(
+            source.path,
+            hf_config=None,
+            revision="",
+            load_format=load_format,
+            model_loader_extra_config=server_args.model_loader_extra_config,
+            ext_yaml=str(server_args.ext_yaml or ""),
+            fresh_fingerprint=True,
+            weight_names=source.weight_names,
+        )
+        for source in sources
+    ]
+    return (
+        ids[0]
+        if len(ids) == 1
+        else hashlib.sha256(json.dumps(ids).encode()).hexdigest()
+    )
 
 
 def weights_region(
     memory_saver_adapter: TorchMemorySaverAdapter,
     server_args: ServerArgs,
     *,
-    device: str,
     is_draft_worker: bool,
 ):
     """The memory-saver region a model's weights are allocated in.
@@ -74,23 +109,17 @@ def weights_region(
     Args:
         memory_saver_adapter: The model runner's memory saver adapter.
         server_args: Server arguments.
-        device: Device type ("cuda", "npu", "cpu").
         is_draft_worker: Whether these are draft allocations; frozen drafts
             keep CPU backup even when target weights use discard.
     """
     # Shared target/draft tensors keep their original allocation policy.
     # Frozen draft allocations are backed up even when the target is discarded.
-    draft_policy = server_args.model_update_draft_weights
-    if device == "npu" and not is_draft_worker and draft_policy is None:
-        # An Ascend disk update can replace the target without an SDK.
-        # A real draft worker still needs an explicit backup policy.
-        draft_policy = "retain"
     return memory_saver_adapter.region(
         tag="weights",
         enable_cpu_backup=backup_weights(
             policy=server_args.weight_memory_policy,
             is_draft=is_draft_worker,
-            draft_policy=draft_policy,
+            draft_policy=server_args.model_update_draft_weights,
         ),
     )
 
@@ -211,7 +240,6 @@ class WeightLoader:
         with weights_region(
             memory_saver_adapter,
             server_args,
-            device=device,
             is_draft_worker=is_draft_worker,
         ):
             loader = get_model_loader(load_config)
@@ -223,16 +251,18 @@ class WeightLoader:
             if callable(initialize_engram):
                 # Immutable tokenizer/hash tensors belong to the weight lifetime,
                 # before cache budgeting or the first warmup/captured forward.
-                tokenizer = get_tokenizer(
-                    server_args.tokenizer,
-                    tokenizer_mode=server_args.tokenizer_mode,
-                    trust_remote_code=server_args.trust_remote_code,
-                    revision=server_args.revision,
-                    architectures=model_config.hf_config.architectures,
-                    download_dir=server_args.download_dir,
-                    **model_config.tokenizer_kwargs,
+                initialize_engram(
+                    SmgTokenizer(
+                        get_tokenizer_dir(
+                            server_args.tokenizer,
+                            revision=server_args.revision,
+                            download_dir=server_args.download_dir,
+                        )
+                    )
                 )
-                initialize_engram(tokenizer)
+
+        with startup_phase("weights.mxfp8_decode_warmup"):
+            warmup_mxfp8_linear_decode(model)
 
         dtype = model_config.dtype
 
@@ -248,4 +278,17 @@ class WeightLoader:
         else:
             # Rank-local state and custom formats need not use checkpoint shapes.
             shapes = {}
-        return LoadedModel(model=model, checkpoint_shapes=dict(shapes))
+        peer_checkpoint_id = None
+        if (
+            server_args.enable_memory_saver
+            and server_args.peer_prefix_port is not None
+            and not is_draft_worker
+        ):
+            peer_checkpoint_id = loaded_peer_checkpoint_id(
+                loader.checkpoint_sources, server_args, server_args.load_format
+            )
+        return LoadedModel(
+            model=model,
+            checkpoint_shapes=dict(shapes),
+            peer_checkpoint_id=peer_checkpoint_id,
+        )

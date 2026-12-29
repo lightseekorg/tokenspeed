@@ -63,10 +63,60 @@ if current_platform().is_amd:
             "head_dim": frozenset({128, 256}),
             "value_head_dim": frozenset({128, 256}),
         },
+        # Declared for the query width it brings: ``max_seqlen_q`` then arrives
+        # as given, None for prefill, which tells a prefill's rows from as many
+        # one-row decode requests (the gathers' cache hint differs).
+        features=frozenset({"qsa_sparse_metadata"}),
         priority=Priority.SPECIALIZED,
     )
-    def gluon_qsa_sparse_attention_gfx950(*args, **kwargs):
-        return launch_gluon_qsa_sparse_attention_gfx950(*args, **kwargs)
+    def gluon_qsa_sparse_attention_gfx950(
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        selected_slots: torch.Tensor,
+        *,
+        scale: float,
+        max_seqlen_q: int | None,
+        metadata_capacity_rows: int | None,
+        k_scale: float | torch.Tensor | None,
+        v_scale: float | torch.Tensor | None,
+        sparse_metadata,
+    ) -> torch.Tensor:
+        """Sparse attention of each query row over its selected cache slots.
+
+        Args:
+            q: BF16 queries shaped ``[rows, q_heads, head_dim]``.
+            k_cache: BF16 or FP8 E4M3 keys shaped ``[slots, kv_heads, head_dim]``.
+            v_cache: Values shaped ``[slots, kv_heads, value_head_dim]``, in
+                the key dtype.
+            selected_slots: Int32 slots shaped ``[rows, width]``. Slots of 0
+                or below are ignored.
+            scale: Softmax scale applied to the scores.
+            max_seqlen_q: Rows of each decode request, or None for prefill.
+                It picks row pairs and the gather cache hint only.
+            metadata_capacity_rows: Unused. The kernels keep no metadata
+                workspace.
+            k_scale: Scalar key descale for FP8 caches. None means 1.
+            v_scale: Scalar value descale for FP8 caches. None means 1.
+            sparse_metadata: Unused. The kernel reads the slots only.
+
+        Returns:
+            Output in the query dtype, shaped
+            ``[rows, q_heads, value_head_dim]``. Rows without a valid slot
+            are zero.
+        """
+        del sparse_metadata
+        return launch_gluon_qsa_sparse_attention_gfx950(
+            q,
+            k_cache,
+            v_cache,
+            selected_slots,
+            scale=scale,
+            max_seqlen_q=max_seqlen_q,
+            metadata_capacity_rows=metadata_capacity_rows,
+            k_scale=k_scale,
+            v_scale=v_scale,
+        )
 
     @register_kernel(
         "attention",

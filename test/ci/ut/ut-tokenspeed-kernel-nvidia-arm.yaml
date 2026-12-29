@@ -18,16 +18,18 @@ env:
   LD_PRELOAD: /usr/local/cuda-13.4/lib64/libcupti.so.13:/usr/local/cuda-13.4/lib64/libnvrtc.so.13
   TRITON_PTXAS_PATH: /usr/local/cuda-13.4/bin/ptxas
 install:
-  - python3 -m pip install --break-system-packages pytest==9.1.1 pytest-asyncio pytest-xdist -r tokenspeed-kernel/python/requirements/cuda.txt -r tokenspeed-kernel/python/requirements/cuda-thirdparty.txt compressed-tensors pyzmq pillow fastapi
+  - python3 -m pip install --break-system-packages pytest==9.1.1 pytest-asyncio pytest-xdist -r tokenspeed-kernel/python/requirements/cuda.txt -r tokenspeed-kernel/python/requirements/cuda-thirdparty.txt compressed-tensors pyzmq pillow fastapi httpx
   - |
     bash -ec '
       flashinfer_version=$(python3 -c "from importlib.metadata import version; print(version(\"flashinfer-python\"))")
-      python3 -m pip install --break-system-packages --no-deps \
+      # These wheels are GitHub release assets behind per-request signed
+      # redirects, so pip caches a new copy on every run and never reuses it.
+      python3 -m pip install --break-system-packages --no-deps --no-cache-dir \
         --index-url https://flashinfer.ai/whl/ "flashinfer-cubin==${flashinfer_version}"
       jit_cache_url=$(python3 test/ci_system/flashinfer_jit_cache_installer.py \
         --requirements tokenspeed-kernel/python/requirements/cuda.txt --cuda-index 134)
       if [ -n "$jit_cache_url" ]; then
-        python3 -m pip install --break-system-packages \
+        python3 -m pip install --break-system-packages --no-cache-dir \
           --index-url https://flashinfer.ai/whl/cu134 "$jit_cache_url"
       fi
     '

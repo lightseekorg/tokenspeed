@@ -48,7 +48,9 @@ import cutlass.cute as cute
 import torch
 import torch.distributed as dist
 from cutlass.cute.runtime import make_fake_stream
+from tokenspeed_kernel._optional import has_optional_package
 from tokenspeed_kernel.ops.moe._cute_dsl.k3_decode_prefetch import (
+    ATTENTION_MOE_GRID,
     ahead_table,
     attention_moe_batches,
     experts_ahead_caps,
@@ -57,10 +59,10 @@ from tokenspeed_kernel.ops.moe._cute_dsl.k3_decode_prefetch import (
     weight_ranges,
 )
 from tokenspeed_kernel.ops.moe._cute_dsl.k3_decode_support import (
-    BATCHES,
     EXPERTS,
     HIDDEN,
     LATENT,
+    MAX_ROWS,
 )
 from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.attn_res.prepared import (
     PreparedAttnRes,
@@ -106,6 +108,7 @@ from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.moe.tail_runtime import (
 from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.oproj.prepared import (
     PreparedOproj,
 )
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.oproj.producer import producer_ctas
 
 
 class RingResidual:
@@ -311,7 +314,7 @@ class KimiK3DecodeMoE:
 
         Args:
             group: The MoE TP8 process group the mailboxes span.
-            batches: The token row counts the chain serves (from ``BATCHES``).
+            batches: The token row counts the chain serves, at most ``MAX_ROWS``.
             verify_width: Rows per request of every decode forward (1 without
                 speculative decoding); picks the shared expert's splits.
             moe_layers: The model's MoE layer count; the tail rotates its
@@ -322,7 +325,7 @@ class KimiK3DecodeMoE:
         tp = dist.get_world_size(group)
         if tp != 8:
             raise ValueError(f"the K3 decode MoE chain serves TP8, got TP{tp}")
-        unsupported = set(batches) - set(BATCHES)
+        unsupported = {b for b in batches if not 0 < b <= MAX_ROWS}
         if unsupported:
             raise ValueError(
                 f"no K3 decode MoE chain for batches {sorted(unsupported)}"
@@ -446,6 +449,14 @@ class KimiK3DecodeMoELayer:
             gate=SimpleNamespace(e_score_correction_bias=w["correction_bias"]),
         )
         state, batches = owner.state, owner.batches
+        experts = PersistentExperts(
+            w["w13"].view(torch.uint8),
+            w["w13_scale"].view(torch.uint8),
+            w["w2"].view(torch.uint8),
+            w["w2_scale"].view(torch.uint8),
+            beta=owner.beta,
+            linear_beta=owner.linear_beta,
+        )
         front = SharedFront(
             moe,
             self.packed,
@@ -454,17 +465,10 @@ class KimiK3DecodeMoELayer:
             batches,
             owner.beta,
             owner.linear_beta,
+            experts,
             plan=state.plan,
             counters=state.shared,
             q=owner.verify_width,
-        )
-        experts = PersistentExperts(
-            w["w13"].view(torch.uint8),
-            w["w13_scale"].view(torch.uint8),
-            w["w2"].view(torch.uint8),
-            w["w2_scale"].view(torch.uint8),
-            beta=owner.beta,
-            linear_beta=owner.linear_beta,
         )
         placement = (owner.tail_box, ordinal, owner.moe_layers)
         tail = PreparedTail(
@@ -500,12 +504,17 @@ class KimiK3DecodeMoELayer:
         )
         self.owner = owner
 
-    def run(self, x: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
+    def run(
+        self, x: torch.Tensor, residual: torch.Tensor, live_rows: torch.Tensor
+    ) -> torch.Tensor:
         """Return ``residual`` plus this layer's MoE output for decode rows ``x``.
 
         Args:
             x: [B, 7168] BF16 MoE input, replicated on every rank.
             residual: [B, 7168] BF16 residual the output accumulates onto.
+            live_rows: [1] INT32 device count of ``x``'s leading rows that take
+                experts; the rest (a padded graph's filler) route to none and
+                their output rows are undefined.
         """
         batch = x.shape[0]
         out = torch.empty_like(residual)
@@ -515,13 +524,15 @@ class KimiK3DecodeMoELayer:
             ring(to_cute(row), to_cute(residual), to_cute(out), stream(x.device))
             return row
 
-        self.chain.run(x, self.owner.tail_box.out.buffer, consume=consume)
+        self.chain.run(x, self.owner.tail_box.out.buffer, live_rows, consume=consume)
         return out
 
-    def publish(self, x: torch.Tensor) -> None:
+    def publish(self, x: torch.Tensor, live_rows: torch.Tensor) -> None:
         """Run the chain for ``x``, leaving its output row in the tail's ring for
-        the next :class:`KimiK3DecodeAttentionLayer` or final AttnRes to consume."""
-        self.chain.run(x, self.owner.tail_box.out.buffer, consume=lambda row: row)
+        the next :class:`KimiK3DecodeAttentionLayer` or final AttnRes to consume.
+        ``live_rows`` is :meth:`run`'s."""
+        box = self.owner.tail_box.out.buffer
+        self.chain.run(x, box, live_rows, consume=lambda row: row)
 
 
 def _projection_tactics(
@@ -536,6 +547,33 @@ def _projection_tactics(
     rows, k = weight.shape
     sms = torch.cuda.get_device_properties(weight.device).multi_processor_count
     return {batch: split_tactic(batch, rows, k, sms) for batch in batches}
+
+
+def _free_sms(decoder, mla: bool, owner: KimiK3DecodeAttention) -> dict[int, int]:
+    """Per row count, the SMs the KDA window and o-projection producer leave.
+
+    The window launches the producer as its PDL dependent, and the single-pass
+    producer runs one CTA per SM. MLA layers launch theirs after the value tail,
+    verify width 1 runs a one-token step, and without ``quack`` no window is
+    registered: none of these has an entry.
+    """
+    width = owner.moe.verify_width
+    if mla or width == 1 or not has_optional_package("quack"):
+        return {}
+    # The window's module needs quack, which the chain itself does not.
+    from tokenspeed_kernel.ops.attention.kda._cute_dsl.fused_verify_window import (
+        fused_verify_window_ctas,
+    )
+
+    heads = decoder.self_attn.local_num_heads
+    sms = torch.cuda.get_device_properties(owner.device).multi_processor_count
+    producer_cta_count = producer_ctas(HIDDEN)
+    return {
+        b: sms
+        - producer_cta_count
+        - fused_verify_window_ctas(-(-b // width), heads, width)
+        for b in owner.batches
+    }
 
 
 class KimiK3DecodeAttention:
@@ -647,10 +685,12 @@ class KimiK3DecodeAttentionLayer:
             rows = oproj_down_batches(owner.batches)
             down = (moe.packed,)
             self.prefetch.add("oproj_down", layer_idx, rows, down, grid=8, **urgent)
-            rows = attention_moe_batches(mla, owner.batches)
+            free = _free_sms(decoder, mla, owner)
+            rows = attention_moe_batches(mla, owner.batches, free)
             weights = (decoder.self_attn.o_proj.weight, *moe.non_expert_weights)
+            grid = ATTENTION_MOE_GRID
             self.prefetch.add(
-                "attention_moe", layer_idx, rows, weights, grid=32, **urgent
+                "attention_moe", layer_idx, rows, weights, grid=grid, **urgent
             )
 
     def project(self, x: torch.Tensor) -> torch.Tensor:

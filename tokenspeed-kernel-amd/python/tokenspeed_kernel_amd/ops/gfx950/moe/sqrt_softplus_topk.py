@@ -62,23 +62,26 @@ def gluon_sqrt_softplus_topk_gfx950(
     SCALE: gl.constexpr,
     SPLIT: gl.constexpr,
 ):
-    token = gl.program_id(0)
+    # Rows grow with the token count: step each base pointer to this program's
+    # row in int64, then keep the in-row offsets int32 for the buffer ops.
+    token = gl.program_id(0).to(gl.int64)
     expert_layout: gl.constexpr = gl.BlockedLayout([1], [64], [1], [0])
     topk_layout: gl.constexpr = gl.BlockedLayout([1], [64], [1], [0])
     expert = gl.arange(0, EP, layout=expert_layout)
     expert_mask = expert < E
 
+    logits_row = router_logits + token * stride_lm
     logits = cdna4.buffer_load(
-        router_logits,
-        (token * stride_lm + expert * stride_le).to(gl.int32),
+        logits_row,
+        (expert * stride_le).to(gl.int32),
         mask=expert_mask,
         other=0.0,
     ).to(gl.float32)
     # Split-K router partials: add them in order, so the sum is batch invariant.
     for split in gl.static_range(1, SPLIT):
         logits += cdna4.buffer_load(
-            router_logits,
-            (split * stride_ls + token * stride_lm + expert * stride_le).to(gl.int32),
+            logits_row + split * stride_ls.to(gl.int64),
+            (expert * stride_le).to(gl.int32),
             mask=expert_mask,
             other=0.0,
         )
@@ -101,8 +104,8 @@ def gluon_sqrt_softplus_topk_gfx950(
     if NEED_SCORES:
         cdna4.buffer_store(
             scores,
-            output_scores,
-            (token * stride_sm + expert * stride_se).to(gl.int32),
+            output_scores + token * stride_sm,
+            (expert * stride_se).to(gl.int32),
             mask=expert_mask,
         )
 
@@ -151,14 +154,14 @@ def gluon_sqrt_softplus_topk_gfx950(
     topk_mask = topk_lane < TOPK
     cdna4.buffer_store(
         selected_weights,
-        topk_weights,
-        (token * stride_wm + topk_lane * stride_wk).to(gl.int32),
+        topk_weights + token * stride_wm,
+        (topk_lane * stride_wk).to(gl.int32),
         mask=topk_mask,
     )
     cdna4.buffer_store(
         selected_ids,
-        topk_ids,
-        (token * stride_im + topk_lane * stride_ik).to(gl.int32),
+        topk_ids + token * stride_im,
+        (topk_lane * stride_ik).to(gl.int32),
         mask=topk_mask,
     )
 

@@ -30,6 +30,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod admission;
+use admission::Inputs;
+pub use admission::{EncodeSubmission, InputError, InputReservation, PreparedInputs};
+
 use bytes::Bytes;
 use tokio::{
     runtime::Handle,
@@ -51,6 +55,52 @@ use crate::{
     error::{Error, Result, StreamError},
     handshake::{self, EngineInfo},
 };
+
+/// Outcome of handing an Add message to the engine socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddOutcome {
+    /// The socket accepted the whole message.
+    Sent,
+    /// The socket returned an error or timed out.
+    Failed,
+    /// The caller dropped the pending send. Delivery is unknown.
+    Cancelled,
+}
+
+/// Actual Add frame preparation and transport costs. No engine reply is awaited.
+#[derive(Debug, Clone, Copy)]
+pub struct AddStats {
+    /// Time spent encoding the request into frames.
+    pub serialization: Duration,
+    /// Time in the socket send, including backpressure.
+    pub send: Duration,
+    /// Sum of the Add frames, excluding routing identity and ZMTP headers.
+    /// On failure or cancellation this is the attempted payload.
+    pub bytes: usize,
+    /// Whether the send completed.
+    pub outcome: AddOutcome,
+}
+
+struct AddObservation<F: FnOnce(AddStats)> {
+    observe: Option<F>,
+    serialization: Duration,
+    bytes: usize,
+    started: Instant,
+    outcome: AddOutcome,
+}
+
+impl<F: FnOnce(AddStats)> Drop for AddObservation<F> {
+    fn drop(&mut self) {
+        if let Some(observe) = self.observe.take() {
+            observe(AddStats {
+                serialization: self.serialization,
+                send: self.started.elapsed(),
+                bytes: self.bytes,
+                outcome: self.outcome,
+            });
+        }
+    }
+}
 
 /// One step of a request's output.
 #[derive(Debug, Clone, PartialEq)]
@@ -244,6 +294,9 @@ impl Engine {
 struct Pending {
     engine: usize,
     tx: mpsc::UnboundedSender<StreamItem>,
+    // Explicit sends and stream drop share this admission's send ownership,
+    // even after its request-map entry has been removed.
+    abort_sent: Arc<tokio::sync::Mutex<bool>>,
     // Counts from the latest output, used when the client ends the stream.
     prompt_tokens: i64,
     completion_tokens: i64,
@@ -282,6 +335,7 @@ struct ControlWaiter {
 }
 
 struct Shared {
+    inputs: Option<Inputs>,
     engines: Vec<Engine>,
     first_engine_index: u16,
     routing: Routing,
@@ -407,18 +461,48 @@ impl Shared {
     }
 
     async fn send(&self, engine: usize, frames: Vec<Bytes>) -> Result<()> {
+        self.send_observed(engine, frames, None::<(Duration, fn(AddStats))>)
+            .await
+    }
+
+    async fn send_observed(
+        &self,
+        engine: usize,
+        frames: Vec<Bytes>,
+        stats: Option<(Duration, impl FnOnce(AddStats))>,
+    ) -> Result<()> {
+        let bytes = if stats.is_some() {
+            frames.iter().map(Bytes::len).sum()
+        } else {
+            0
+        };
         let mut message = ZmqMessage::from(self.engines[engine].identity.clone());
         for frame in frames {
             message.push_back(frame);
         }
         let mut input = self.input.clone();
-        match timeout(self.send_timeout, input.send(message)).await {
-            Ok(sent) => Ok(sent?),
+        let mut observation = stats.map(|(serialization, observe)| AddObservation {
+            observe: Some(observe),
+            serialization,
+            bytes,
+            started: Instant::now(),
+            outcome: AddOutcome::Cancelled,
+        });
+        let result = match timeout(self.send_timeout, input.send(message)).await {
+            Ok(sent) => sent.map_err(Error::from),
             Err(_) => Err(Error::SendTimeout {
                 engine_index: self.engines[engine].info.index,
                 timeout: self.send_timeout,
             }),
+        };
+        if let Some(observation) = &mut observation {
+            observation.outcome = if result.is_ok() {
+                AddOutcome::Sent
+            } else {
+                AddOutcome::Failed
+            };
         }
+        result
     }
 
     /// Remove only this admission. A finished stream can outlive its map
@@ -437,16 +521,37 @@ impl Shared {
 
     /// Send the abort and return the original sender for matching the request.
     async fn send_abort(&self, rid: &str) -> Result<Option<mpsc::UnboundedSender<StreamItem>>> {
-        let (engine, tx) = match lock(&self.requests).get(rid) {
-            Some(pending) => (pending.engine, pending.tx.clone()),
+        let (engine, tx, abort_sent) = match lock(&self.requests).get(rid) {
+            Some(pending) => (
+                pending.engine,
+                pending.tx.clone(),
+                pending.abort_sent.clone(),
+            ),
             None => return Ok(None),
         };
-        let frames = EngineRequest::Abort(vec![rid.to_owned()]).to_frames();
-        self.send(engine, frames).await?;
+        self.send_abort_once(engine, rid, &abort_sent).await?;
         Ok(Some(tx))
     }
 
-    fn dispatch(&self, batch: BatchTokenIDOutSlim) {
+    async fn send_abort_once(
+        &self,
+        engine: usize,
+        rid: &str,
+        abort_sent: &tokio::sync::Mutex<bool>,
+    ) -> Result<()> {
+        // The guard owns the send across socket backpressure. Failure or
+        // cancellation releases it without marking success, allowing stream
+        // drop to retry; success lets the waiting cleanup skip its send.
+        let mut sent = abort_sent.lock().await;
+        if !*sent {
+            let frames = EngineRequest::Abort(vec![rid.to_owned()]).to_frames();
+            self.send(engine, frames).await?;
+            *sent = true;
+        }
+        Ok(())
+    }
+
+    fn dispatch(&self, batch: BatchTokenIDOutSlim) -> std::result::Result<(), ts_wire::Error> {
         let slot = batch
             .engine_index
             .checked_sub(i64::from(self.first_engine_index))
@@ -471,13 +576,7 @@ impl Shared {
             ),
         }
 
-        let mut rows = match OutputChunk::from_batch(batch) {
-            Ok(rows) => rows,
-            Err(error) => {
-                warn!(%error, "dropping a malformed output batch");
-                return;
-            }
-        };
+        let mut rows = OutputChunk::from_batch(batch)?;
         // Keep discarded and unconsumed rows outside the map guard's
         // lifetime, including on unwind. Cancelled rows can own large arrays.
         let mut discarded = Vec::new();
@@ -508,6 +607,7 @@ impl Shared {
             }
         }
         drop(requests);
+        Ok(())
     }
 
     fn dispatch_control(&self, output: ControlOutput) {
@@ -578,8 +678,36 @@ impl ClientListener {
     /// Must be called within a Tokio runtime; the client's background tasks
     /// run on it.
     pub async fn accept(self) -> Result<EngineClient> {
+        self.accept_with_window(None).await
+    }
+
+    /// Connect one encoder. Withdraw an overdue input after `release_timeout`
+    /// and close the connection if no receipt arrives within the same
+    /// interval after sending the withdrawal.
+    pub async fn accept_encoder(self, release_timeout: Duration) -> Result<EngineClient> {
+        if self.config.num_engines != 1 || release_timeout.is_zero() {
+            return Err(Error::InvalidRequest(
+                "expected one encoder and a positive release timeout".into(),
+            ));
+        }
+        self.accept_with_window(Some(release_timeout)).await
+    }
+
+    async fn accept_with_window(self, release_timeout: Option<Duration>) -> Result<EngineClient> {
         let config = self.config;
-        let connected = handshake::accept(self.bound, &config).await?;
+        let connected = handshake::accept(self.bound, &config, release_timeout.is_some()).await?;
+        let inputs = if release_timeout.is_some() {
+            let ready = &connected.engines[0].ready;
+            let limit = connected
+                .encoder_capacity
+                .filter(|limit| ready.takes(REQUEST_ENCODE) && limit.items > 0 && limit.bytes > 0)
+                .ok_or_else(|| {
+                    Error::Handshake("encoder does not advertise encode_input_window_v1".into())
+                })?;
+            Some(Inputs::new(limit))
+        } else {
+            None
+        };
         let (input, input_recv) = connected.input.split();
         // One instant for the whole group: the no-report baseline is the
         // handshake's completion, not each map entry's own sampling.
@@ -597,6 +725,7 @@ impl ClientListener {
             .collect();
         let (closed_tx, _) = watch::channel(None);
         let shared = Arc::new(Shared {
+            inputs,
             engines,
             first_engine_index: config.first_engine_index,
             routing: config.routing,
@@ -609,10 +738,13 @@ impl ClientListener {
             round_robin: AtomicUsize::new(0),
             runtime: Handle::current(),
         });
-        let tasks = vec![
+        let mut tasks = vec![
             tokio::spawn(receive_outputs(shared.clone(), connected.output)),
             tokio::spawn(drain_input(input_recv)),
         ];
+        if let Some(limit) = release_timeout {
+            tasks.push(tokio::spawn(admission::watch_inputs(shared.clone(), limit)));
+        }
         Ok(EngineClient { shared, tasks })
     }
 }
@@ -759,6 +891,25 @@ impl EngineClient {
     /// a reused id. Dropping the stream before its last chunk sends a
     /// best-effort abort to the engine.
     pub async fn generate(&self, request: TokenizedGenerateReqInput) -> Result<RequestStream> {
+        self.generate_inner(request, None::<fn(AddStats)>).await
+    }
+
+    /// Submit as in [`Self::generate`], observing one sample per attempted socket
+    /// send, including a dropped future. Validation failures produce no sample.
+    /// The callback must be nonblocking and must not panic.
+    pub async fn generate_observed(
+        &self,
+        request: TokenizedGenerateReqInput,
+        observe: impl FnOnce(AddStats),
+    ) -> Result<RequestStream> {
+        self.generate_inner(request, Some(observe)).await
+    }
+
+    async fn generate_inner(
+        &self,
+        request: TokenizedGenerateReqInput,
+        observe: Option<impl FnOnce(AddStats)>,
+    ) -> Result<RequestStream> {
         let rid = match &request.rid {
             Some(StrOrList::One(rid)) => rid.clone(),
             _ => {
@@ -784,6 +935,7 @@ impl EngineClient {
         let pending = Pending {
             engine,
             tx,
+            abort_sent: Arc::new(tokio::sync::Mutex::new(false)),
             prompt_tokens: request.input_ids.as_ref().map_or(0, Vec::len) as i64,
             completion_tokens: 0,
             cached_tokens: 0,
@@ -805,10 +957,16 @@ impl EngineClient {
                 .in_flight
                 .fetch_add(1, Ordering::Relaxed);
         }
-        let frames = EngineRequest::Add(Box::new(request)).to_frames();
+        let add = EngineRequest::Add(Box::new(request));
+        let started = observe.as_ref().map(|_| Instant::now());
+        let frames = add.to_frames();
+        let serialization = started.map(|start| start.elapsed());
+        drop(add);
         // The stream owns the registration across this await, including a
         // failed send or a caller dropping the submission future.
-        self.shared.send(engine, frames).await?;
+        self.shared
+            .send_observed(engine, frames, serialization.zip(observe))
+            .await?;
         Ok(stream)
     }
 
@@ -822,13 +980,54 @@ impl EngineClient {
     /// connection closes. A send failure closes the connection because a partial
     /// broadcast cannot be safely correlated with subsequent operations.
     pub async fn control(&self, request: ControlRequest) -> Result<Vec<ControlOutput>> {
+        self.control_owned(request, None).await
+    }
+
+    /// Bound queueing, sends and replies by one total budget. Before dispatch,
+    /// expiry leaves the connection usable. Once dispatched, expiry closes it
+    /// before releasing the operation turn: late replies have no request id.
+    /// The deadline belongs to the operation and survives caller cancellation.
+    pub async fn control_with_timeout(
+        &self,
+        request: ControlRequest,
+        timeout: Duration,
+    ) -> Result<Vec<ControlOutput>> {
+        if timeout.is_zero() {
+            return Err(Error::InvalidRequest(
+                "control timeout must be positive".into(),
+            ));
+        }
+        self.control_owned(request, Some(timeout)).await
+    }
+
+    async fn control_owned(
+        &self,
+        request: ControlRequest,
+        operation_timeout: Option<Duration>,
+    ) -> Result<Vec<ControlOutput>> {
+        let deadline = operation_timeout
+            .map(|budget| {
+                tokio::time::Instant::now()
+                    .checked_add(budget)
+                    .map(|deadline| (deadline, budget))
+                    .ok_or_else(|| Error::InvalidRequest("control timeout is too large".into()))
+            })
+            .transpose()?;
         self.shared.require(REQUEST_CONTROL)?;
         let tag = request.reply_tag();
         let turn = lock(&self.shared.control_turns)
             .entry(tag)
             .or_default()
             .clone();
-        let turn = turn.lock_owned().await;
+        let turn = match deadline {
+            Some((deadline, budget)) => tokio::time::timeout_at(deadline, turn.lock_owned())
+                .await
+                .map_err(|_| Error::ControlQueueTimeout {
+                    operation: tag,
+                    timeout: budget,
+                })?,
+            None => turn.lock_owned().await,
+        };
         if let Some(reason) = self.shared.closed() {
             return Err(Error::Unavailable(reason));
         }
@@ -838,35 +1037,50 @@ impl EngineClient {
         // Keep it on the client's runtime even if a caller uses another one.
         let operation = self.shared.runtime.spawn(async move {
             let _turn = turn;
-            let (done, replies) = oneshot::channel();
-            {
-                let mut controls = lock(&shared.controls);
-                // The client can close after the caller yields to this task.
-                // Serialize registration with close() clearing the waiters.
-                if let Some(reason) = shared.closed() {
-                    return Err(Error::Unavailable(reason));
+            let run = async {
+                let (done, replies) = oneshot::channel();
+                {
+                    let mut controls = lock(&shared.controls);
+                    // The client can close after the caller yields to this task.
+                    // Serialize registration with close() clearing the waiters.
+                    if let Some(reason) = shared.closed() {
+                        return Err(Error::Unavailable(reason));
+                    }
+                    controls.insert(
+                        tag,
+                        ControlWaiter {
+                            replies: Vec::new(),
+                            done,
+                        },
+                    );
                 }
-                controls.insert(
-                    tag,
-                    ControlWaiter {
-                        replies: Vec::new(),
-                        done,
-                    },
-                );
-            }
-            let frames = EngineRequest::Control(Box::new(request)).to_frames();
-            for engine in 0..shared.engines.len() {
-                if let Err(error) = shared.send(engine, frames.clone()).await {
-                    // Close on every send failure, including the first engine:
-                    // a timed-out send may still deliver frames, so we cannot
-                    // safely attribute late replies to another operation.
-                    shared.close(StreamError::Transport(error.to_string()));
-                    return Err(error);
+                let frames = EngineRequest::Control(Box::new(request)).to_frames();
+                for engine in 0..shared.engines.len() {
+                    if let Err(error) = shared.send(engine, frames.clone()).await {
+                        // Close on every send failure, including the first engine:
+                        // a timed-out send may still deliver frames, so we cannot
+                        // safely attribute late replies to another operation.
+                        shared.close(StreamError::Transport(error.to_string()));
+                        return Err(error);
+                    }
                 }
+                replies.await.map_err(|_| {
+                    Error::Unavailable(shared.closed().unwrap_or(StreamError::ClientClosed))
+                })
+            };
+            match deadline {
+                Some((deadline, budget)) => match tokio::time::timeout_at(deadline, run).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        shared.close(StreamError::ControlTimeout {
+                            operation: tag,
+                            timeout: budget,
+                        });
+                        Err(Error::Unavailable(shared.closed().expect("just closed")))
+                    }
+                },
+                None => run.await,
             }
-            replies.await.map_err(|_| {
-                Error::Unavailable(shared.closed().unwrap_or(StreamError::ClientClosed))
-            })
         });
         operation.await.unwrap_or_else(|error| {
             let reason = StreamError::Transport(format!("control operation failed: {error}"));
@@ -881,6 +1095,11 @@ impl EngineClient {
     pub async fn encode(&self, request: EncodeRequest) -> Result<()> {
         if let Some(reason) = self.shared.closed() {
             return Err(Error::Unavailable(reason));
+        }
+        if self.shared.inputs.is_some() {
+            return Err(Error::InvalidRequest(
+                "reserve inputs before bounded encode".into(),
+            ));
         }
         self.shared.require(REQUEST_ENCODE)?;
         let engine =
@@ -906,6 +1125,26 @@ impl EngineClient {
             let _ = pending.tx.send(Ok(pending.abort_chunk()));
         }
         Ok(true)
+    }
+
+    /// Send the wire abort and keep this client's stream attached to drain
+    /// output already in transit.
+    ///
+    /// Unlike [`abort`](Self::abort), this does not synthesize a local
+    /// `"abort"` chunk or forget the request. The native engine normally retires
+    /// a client abort silently: a terminal frame and final usage may never
+    /// arrive. The caller must enforce a drain deadline and drop the stream
+    /// at that deadline to release this client's in-flight count. A terminal
+    /// frame already in transit or a connection failure can end it earlier.
+    /// Stream drop releases admission immediately; its asynchronous cleanup
+    /// waits for any pending abort send and retries only if that send fails
+    /// or is interrupted.
+    ///
+    /// Returns `true` if the abort was sent and `false` if no request was in
+    /// flight. A failed or interrupted send leaves the stream attached for
+    /// retry. Use a fresh id for each submission.
+    pub async fn abort_engine(&self, rid: &str) -> Result<bool> {
+        Ok(self.shared.send_abort(rid).await?.is_some())
     }
 
     /// Send an ordinary abort and end this client's stream with
@@ -988,10 +1227,12 @@ impl Drop for RequestStream {
             return;
         };
         let shared = self.shared.clone();
-        let frames = EngineRequest::Abort(vec![self.rid.clone()]).to_frames();
         let rid = self.rid.clone();
         self.shared.runtime.spawn(async move {
-            if let Err(error) = shared.send(pending.engine, frames).await {
+            if let Err(error) = shared
+                .send_abort_once(pending.engine, &rid, &pending.abort_sent)
+                .await
+            {
                 warn!(rid, %error, "failed to abort a dropped request");
             }
         });
@@ -1013,8 +1254,23 @@ async fn receive_outputs(shared: Arc<Shared>, mut output: PullSocket) {
                 return;
             }
         };
-        match EngineOutput::from_frames(&message.into_vec()) {
-            Ok(EngineOutput::Batch(batch)) => shared.dispatch(*batch),
+        let frames = message.into_vec();
+        if let Some(inputs) = &shared.inputs {
+            if let Ok(ack) =
+                ts_wire::decode_frames::<ts_wire::frames::EncodeInputsReleased>(&frames)
+            {
+                inputs.release(ack, shared.first_engine_index);
+                continue;
+            }
+        }
+        match EngineOutput::from_frames(&frames) {
+            Ok(EngineOutput::Batch(batch)) => {
+                if let Err(error) = shared.dispatch(*batch) {
+                    warn!(%error, "invalid output batch closes the client");
+                    shared.close(StreamError::Protocol(error.to_string()));
+                    return;
+                }
+            }
             Ok(EngineOutput::Control(output)) => shared.dispatch_control(*output),
             // This client sends no control calls.
             Ok(EngineOutput::ControlReply(reply)) => {
@@ -1028,7 +1284,11 @@ async fn receive_outputs(shared: Arc<Shared>, mut output: PullSocket) {
                 shared.close(StreamError::EngineDead);
                 return;
             }
-            Err(error) => warn!(%error, "dropping a malformed output message"),
+            Err(error) => {
+                warn!(%error, "invalid engine output; closing the client");
+                shared.close(StreamError::Protocol(error.to_string()));
+                return;
+            }
         }
     }
 }
@@ -1069,18 +1329,15 @@ mod tests {
         assert_eq!(*closed.borrow(), Some(StreamError::EngineDead));
     }
 
-    /// A close that drains a stream after another close already published
-    /// ends it with the first close's reason, not its own: a submission that
-    /// raced the earlier drain still learns the reason the client closed for.
-    #[tokio::test]
-    async fn a_later_close_ends_drained_streams_with_the_first_reason() {
+    pub(super) fn shared(inputs: Option<Inputs>) -> Shared {
         use ts_wire::EngineCoreReadyResponse;
         use zeromq::{RouterSocket, Socket};
 
         let socket = RouterSocket::new();
         let (input, _input_recv) = socket.split();
         let (closed_tx, _) = watch::channel(None);
-        let shared = Shared {
+        Shared {
+            inputs,
             engines: vec![Engine {
                 info: EngineInfo {
                     index: 7,
@@ -1101,7 +1358,15 @@ mod tests {
             closed_tx,
             round_robin: AtomicUsize::new(0),
             runtime: Handle::current(),
-        };
+        }
+    }
+
+    /// A close that drains a stream after another close already published
+    /// ends it with the first close's reason, not its own: a submission that
+    /// raced the earlier drain still learns the reason the client closed for.
+    #[tokio::test]
+    async fn a_later_close_ends_drained_streams_with_the_first_reason() {
+        let shared = shared(None);
         shared.close(StreamError::EngineDead);
 
         // A submission that passed its closed check before the first close
@@ -1113,6 +1378,7 @@ mod tests {
             Pending {
                 engine: 0,
                 tx,
+                abort_sent: Arc::new(tokio::sync::Mutex::new(false)),
                 prompt_tokens: 3,
                 completion_tokens: 0,
                 cached_tokens: 0,

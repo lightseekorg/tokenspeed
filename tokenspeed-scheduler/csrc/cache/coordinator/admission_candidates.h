@@ -54,7 +54,7 @@ inline AdmissionCandidateConstraints BuildAdmissionCandidateConstraints(
     const PrefixProbe& prefix, std::span<const std::pair<std::uint32_t, CacheBlockLocation>> planned_claim_locations,
     std::pmr::memory_resource* resource, const CheckpointPublication* publication) {
     const auto& groups = store.Groups();
-    const auto geometry = store.Geometry();
+    const auto& geometry = store.Geometry();
     const BlockPool& pool = store.DevicePool();
     _assert(demands.size() == groups.size(), "demands/groups size mismatch");
     AdmissionCandidateConstraints constraints{resource};

@@ -40,8 +40,8 @@ verify every drafted node.
 
 A round, on one stream (every launch graph-capturable, sizes on the device):
 
-0. On the host, eagerly: ``next_round`` (the round count, and exec mode 1's
-   benchmark batch size).
+0. On the host, eagerly: ``next_round`` (the round count, its verify cap,
+   and exec mode 1's benchmark batch size).
 1. ``begin_round``: depth 0's decision, depth 1's slots (a width table
    round: every depth's slots and go flags and the round's counts, which its
    decisions leave as they are; its slots queue no work deltas).
@@ -51,7 +51,9 @@ A round, on one stream (every launch graph-capturable, sizes on the device):
    ``d`` drafts and leaves ``go[d + 1]`` one depth ahead), then draft depth
    ``d`` (``widths[d]`` lanes, children from ``cumu_starts[d]``) and queue
    its work deltas when ``work_sizes[d]`` (that node count). The work deltas
-   of every depth take ``past_verify_num`` as their verify width. The
+   of every depth take ``past_verify_num`` as their verify width (the batch
+   size's widest recent verify, at least its tier's floor bounded by the
+   round's verify cap). The
    decision that stops the round also writes ``verify_count`` and ``flat``
    and, in a sampled round, the next sampled round's planned stop depth.
 4. Rank the pool's best ``verify_count`` of ``cumu_count`` nodes;
@@ -60,13 +62,17 @@ A round, on one stream (every launch graph-capturable, sizes on the device):
 
 ``go_host`` mirrors ``go`` in mapped pinned memory, tagged with the round's
 ``begin_round`` count (``next_round``'s on the host), for polling without a
-CUDA synchronization (``go_ready``). Cost data EAGLE-4's decisions would
-reject in some round is refused when the tables are built instead.
+CUDA synchronization (``go_ready``); ``verify_host`` mirrors a tree round's
+``verify_num`` the same way (``verify_ready``), so the host can pick the
+narrowest verify graph that holds the round's tree. Cost data EAGLE-4's decisions would
+reject in some round is refused when the tables are built instead, except a
+model cost ratio above 100 (``_tree_interval_rows``).
 MeasurePolicy (exec mode 2) decides on the host.
 """
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -74,12 +80,26 @@ from dataclasses import dataclass
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel.ops.sampling.eagle_harness import (
+    eagle_harness_device_chain_available,
     eagle_harness_policy_begin_round,
     eagle_harness_policy_decide_chain,
     eagle_harness_policy_decide_tree,
     eagle_harness_policy_load,
     eagle_harness_policy_select_verify,
 )
+
+try:
+    from tokenspeed_kernel.ops.sampling.eagle_harness import (
+        eagle_harness_policy_verify_cap_supported,
+    )
+except ImportError:
+    # A runtime upgraded before its kernel package: policy ops from before the
+    # verify cap word read the state's leading words alone, so rounds run
+    # uncapped (no online caps).
+
+    def eagle_harness_policy_verify_cap_supported() -> bool:
+        return False
+
 
 from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
     ChainWidthTable,
@@ -97,6 +117,10 @@ __all__ = ["DevicePolicy", "write_round_slots"]
 
 
 # Scalars of the int32 state tensor (``State`` in eagle_harness_policy.cu).
+# ``_VERIFY_CAP`` (next_round's verify cap, 0: none) comes last, so the other
+# indices are unchanged and a 21-word state without it runs uncapped. Only the
+# Triton kernels read it; the .cu enum ends before it (a scalar added there
+# needs a placeholder for it first).
 (
     _TINY,
     _TIER,
@@ -119,8 +143,9 @@ __all__ = ["DevicePolicy", "write_round_slots"]
     _FLAT,
     _VERIFY_NUM,
     _TABLE_WIDTH,
+    _VERIFY_CAP,
     _NUM_STATE,
-) = range(22)
+) = range(23)
 # Rows of the slot tensor (``SlotRow``).
 _WIDTH_ROW, _CUMU_START_ROW, _WORK_SIZE_ROW, _GO_ROW, _NUM_SLOT_ROWS = range(5)
 # Columns of the batch table (``BatchCol``).
@@ -186,6 +211,11 @@ _CHAIN_CLIFF_RATIO = 1.5
 _CHAIN_WIDTH_INDEX = [0, *range(1, 16, 2)]
 # The kernels' limit of measured target widths per interval.
 _MAX_WIDTHS = 32
+# verify_host packs (round << _VERIFY_TAG_SHIFT) | verify_num, as
+# eagle_harness_policy_select_verify stores it; verify_num <= 64.
+_VERIFY_TAG_SHIFT = 8
+
+
 _INT32_MAX = 2**31 - 1
 
 
@@ -276,13 +306,18 @@ def _tree_interval_rows(
 ) -> tuple[list[int], list[float]]:
     """One (cost data, interval)'s int32 row (measured widths) and float64 row
     (draft_cost[-1], model cost ratio, stop thresholds per cost variant and
-    depth, cost deltas); refuses a model cost ratio or draft cost
-    EAGLE-4's decisions reject."""
+    depth, cost deltas); refuses a model cost ratio below 5 or not finite, or
+    a draft cost EAGLE-4's decisions reject."""
     target, draft = cost.intervals[interval]
     model_cost_ratio = cost.model_ratio[interval]
-    if model_cost_ratio < 5 or model_cost_ratio > 100:
+    # No upper bound: EAGLE-4's 100 is a sanity bound without a derivation,
+    # and a fast draft exceeds it at large batch sizes (gfx950 cost tables
+    # reach about 120). The decisions are continuous in the ratio:
+    # _adjust_cost_ratio is constant from 64, and the stop thresholds and the
+    # gain scale with it.
+    if not (math.isfinite(model_cost_ratio) and model_cost_ratio >= 5):
         raise ValueError(
-            f"{where}: model cost ratio {model_cost_ratio:.2f} outside [5, 100] "
+            f"{where}: model cost ratio {model_cost_ratio} below 5 or not finite "
             "(a draft too costly for speculation, or a broken measurement)"
         )
     if not draft.ratio or draft.ratio[-1] == 0:
@@ -343,16 +378,22 @@ def _chain_terms(
     """A chain's stop test at an even depth without the work deltas: gain
     denominator, step cost, threshold, and when a verify cost cliff makes it
     look two depths ahead, that gain denominator and cost (0.0 else); refuses
-    terms EAGLE-4's stop test divides by zero on or turns into a complex
-    threshold."""
+    a model cost ratio not finite and positive, as EAGLE-4 does for chains
+    (its tree bounds do not apply), and terms EAGLE-4's stop test divides by
+    zero on or turns into a complex threshold."""
     verify_ratio = cost.intervals[interval][0].ratio
     model_cost_ratio = cost.model_ratio[interval]
+    if not (math.isfinite(model_cost_ratio) and model_cost_ratio > 0):
+        raise ValueError(
+            f"{where}: model cost ratio {model_cost_ratio} not finite and "
+            "positive (no draft cost, or a broken measurement)"
+        )
     cost_llm = verify_ratio[1:]
     terms = [0.0] * _CHAIN_F64
     zero_division = ValueError(
         f"{where}: the chain stop test at depth {depth} divides by zero"
     )
-    if verify_ratio[0] == 0 or model_cost_ratio == 0:
+    if verify_ratio[0] == 0:
         raise zero_division
     threshold, depth_loss, cost_power = _CHAIN_COEFS[
         _chain_tier(small_batch, verify_ratio)
@@ -713,6 +754,22 @@ class DevicePolicy:
             (self.tree_depth + 1,), dtype=torch.int64, pin_memory=True
         )
         self._go_host_view = self.go_host.numpy()
+        # A tree round's verify_num, tagged as go_host (select_verify stores
+        # it). Only where the host launches each depth: device-chained rounds
+        # (CUDA) never read it, so their select_verify stores nothing.
+        self.publishes_verify_num = (
+            not self.chain and not eagle_harness_device_chain_available()
+        )
+        # Whether next_round takes a verify cap: host-launched tree rounds on
+        # policy kernels that read the cap word (the CUDA build's do not).
+        self.takes_verify_cap = (
+            self.publishes_verify_num and eagle_harness_policy_verify_cap_supported()
+        )
+        # The last round's verify cap (verify_num_limit: none), on the host:
+        # next_round compares a new cap with it without reading the device.
+        self._verify_cap = self.verify_num_limit
+        self.verify_host = torch.zeros((1,), dtype=torch.int64, pin_memory=True)
+        self._verify_host_view = self.verify_host.numpy()
 
         self.past_verify_num = self._state[_PAST_VERIFY_NUM : _PAST_VERIFY_NUM + 1]
         self.widths = self._slots[_WIDTH_ROW]
@@ -723,16 +780,44 @@ class DevicePolicy:
         self.verify_count = self._state[_VERIFY_COUNT : _VERIFY_COUNT + 1]
         self.verify_num = self._state[_VERIFY_NUM : _VERIFY_NUM + 1]
 
-    def next_round(self, batch_size: int) -> None:
+    def next_round(self, batch_size: int, verify_cap: int | None = None) -> None:
         """On the host before each round (its ``begin_round``) of
         ``batch_size`` requests (0: none): counts it, and in exec mode 1 reads
         the benchmark's batch size at its first round past one request, which
-        a batch cut may read. A load is enqueued on the current stream, the
-        rounds' stream.
+        a batch cut may read. ``verify_cap`` (None: none) bounds the round's
+        verify floor and verify_num. A cap at or above the window
+        (``verify_num_limit``) is no cap: the round runs as an uncapped one,
+        whose verify floor may exceed the window (verify_num fits it). A cap
+        change also moves the verify history, which sizes the draft budgets:
+        a narrower cap clamps it, a wider one (or none) restarts it at the
+        cap. A load or cap write is enqueued on the current stream, which
+        each later ``begin_round`` follows.
 
         Raises:
             FileNotFoundError: Exec mode 1's benchmark config is missing then.
+            ValueError: ``verify_cap`` where not ``takes_verify_cap``, or
+                below 1.
         """
+        cap = self.verify_num_limit
+        if verify_cap is not None:
+            if not self.takes_verify_cap:
+                raise ValueError(
+                    "EAGLE-Harness online verify caps need host-launched tree "
+                    "rounds on policy kernels that read the cap"
+                )
+            if verify_cap < 1:
+                raise ValueError(
+                    f"an EAGLE-Harness verify cap is at least 1 (None: no cap), "
+                    f"got {verify_cap}"
+                )
+            cap = min(verify_cap, self.verify_num_limit)
+        if cap != self._verify_cap:
+            if cap < self._verify_cap:
+                self._hist.clamp_(max=cap)
+            else:
+                self._hist.fill_(cap)
+            self._state[_VERIFY_CAP].fill_(0 if cap == self.verify_num_limit else cap)
+            self._verify_cap = cap
         if self._benchmark_pending and batch_size > 1:
             benchmark_batch_size = first_rank_value(
                 self._benchmark_batch_size, self.file_group
@@ -838,7 +923,9 @@ class DevicePolicy:
         ``[rows >= live rows, cols >= verify_count]``, each row's best pool
         scores in rank order), bit for bit as
         ``torch.cumsum(top_scores.mean(dim=0), dim=0)`` (of the flattened
-        scores when ``flat``) with torch's default (non-deterministic-mode)
+        scores when ``flat``, the first ``min(rows * cols, 2048)`` of them:
+        a flat round keeps the last compared round's ``tiny`` flag, so its
+        batch can exceed one) with torch's default (non-deterministic-mode)
         cumsum computes them, published for the next round; then its
         ``verify_num`` from the previous round's (its own in the first round,
         none in a sampled first round), booked into the verify history.
@@ -856,9 +943,13 @@ class DevicePolicy:
                 "the device ranked scores replicate torch's default cumsum, not its "
                 "deterministic one"
             )
+        self._select_verify(self._state, top_scores)
+
+    def _select_verify(self, state: torch.Tensor, top_scores: torch.Tensor) -> None:
         t = self._tables
+        publish = self.publishes_verify_num
         eagle_harness_policy_select_verify(
-            self._state,
+            state,
             self._recent,
             self._hist,
             self._ranked,
@@ -869,7 +960,29 @@ class DevicePolicy:
             t.verify_f64,
             self.tree_depth,
             self.exec_mode,
+            seq=self._device_rounds if publish else None,
+            verify_host=self.verify_host if publish else None,
         )
+
+    def warm_up_verify_publish(self) -> None:
+        """Compile and load ``select_verify``'s kernel that mirrors
+        ``verify_num`` to the host (a Triton JIT kernel) outside graph
+        capture, whose first launch it cannot hold: launched on a zeroed
+        state, of no live request, it writes nothing."""
+        if not self.publishes_verify_num:
+            return
+        self._select_verify(
+            torch.zeros_like(self._state),
+            torch.zeros((1, 1), dtype=torch.float32, device=self._state.device),
+        )
+
+    def verify_ready(self) -> int | None:
+        """The current tree round's ``verify_num``, from the pinned mirror
+        without a synchronization: None until its ``select_verify`` ran."""
+        value = int(self._verify_host_view[0])
+        if value >> _VERIFY_TAG_SHIFT != self._rounds:
+            return None
+        return value & ((1 << _VERIFY_TAG_SHIFT) - 1)
 
     def go_ready(self, depth: int) -> bool | None:
         """Whether depth ``depth`` drafts in the current round, from the

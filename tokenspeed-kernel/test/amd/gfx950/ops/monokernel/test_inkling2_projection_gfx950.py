@@ -24,14 +24,13 @@ and the attention output exchange across four ranks."""
 
 from __future__ import annotations
 
-import socket
 from datetime import timedelta
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from utils import is_cdna4
+from utils import file_rendezvous, is_cdna4
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
@@ -76,6 +75,14 @@ SMALL_ROWS = [(1, 1), (8, 8), (16, 8), (32, 8), (64, 8)]
 HALF_ROWS = [(1, 1), (4, 4), (8, 4), (16, 4), (32, 4), (64, 4)]
 CASES = [(SMALL, r, c) for r, c in SMALL_ROWS] + [(HALF, r, c) for r, c in HALF_ROWS]
 IDS = [f"h{dims.hidden}-r{rows}-c{chain}" for dims, rows, chain in CASES]
+# Up to 16 rows every projection takes one block a task and one K split
+# group (``plan.PROJECTION_SHAPES``) at both geometries, and the rows only
+# pad the GEMV's: the one-GPU projection tests leave out the half width's 8
+# and 16 rows, which Small runs.
+STAGE_CASES = [
+    case for case in CASES if (case[0], case[1]) not in ((HALF, 8), (HALF, 16))
+]
+STAGE_IDS = [f"h{dims.hidden}-r{rows}-c{chain}" for dims, rows, chain in STAGE_CASES]
 WO_SLOTS = gl.constexpr(ip.WO_SLOTS)
 WO_BLOCKS = gl.constexpr(ip.WO_BLOCKS)
 FOLD_COLUMNS = gl.constexpr(ip.FOLD_COLUMNS)
@@ -153,7 +160,7 @@ def _assert_bf16_close(got, want):
     torch.testing.assert_close(got.float(), want, rtol=2**-7, atol=1e-6)
 
 
-@pytest.mark.parametrize("dims,rows,chain", CASES, ids=IDS)
+@pytest.mark.parametrize("dims,rows,chain", STAGE_CASES, ids=STAGE_IDS)
 def test_qkvr_projection_matches_torch(dims, rows, chain):
     g = torch.Generator().manual_seed(rows)
     plan = _projection_plan(dims, rows, chain, "qkvr")
@@ -177,7 +184,7 @@ def test_qkvr_projection_matches_torch(dims, rows, chain):
     assert torch.equal(got, _regular_projection(x, w).bfloat16())
 
 
-@pytest.mark.parametrize("dims,rows,chain", CASES, ids=IDS)
+@pytest.mark.parametrize("dims,rows,chain", STAGE_CASES, ids=STAGE_IDS)
 def test_router_logits_match_torch(dims, rows, chain):
     g = torch.Generator().manual_seed(10 + rows)
     plan = _projection_plan(dims, rows, chain, "router")
@@ -356,11 +363,11 @@ def _regular_reduce_conv(dims, parts, taps, ring, slots, positions, chain):
     return folded, conv
 
 
-def _exchange_worker(rank, port, dims, rows, chain):
+def _exchange_worker(rank, init_method, dims, rows, chain):
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=WORLD,
         timeout=timedelta(seconds=300),
@@ -523,7 +530,10 @@ def _exchange_worker(rank, port, dims, rows, chain):
 def test_attention_output_exchange_folds_ranks_in_order(dims, rows, chain):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_exchange_worker, args=(port, dims, rows, chain), nprocs=WORLD, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _exchange_worker,
+            args=(init_method, dims, rows, chain),
+            nprocs=WORLD,
+            join=True,
+        )

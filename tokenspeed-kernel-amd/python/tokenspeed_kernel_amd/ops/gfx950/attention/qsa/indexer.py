@@ -24,8 +24,10 @@
 query rows with one MFMA: the rows' index heads form the M dimension, so a
 gathered key tile is shared by every row of the tile that belongs to its
 request. ``gluon_qsa_block_topk_select_gfx950`` selects each row's top
-blocks from the FP32 scores. ``launch_gluon_qsa_block_topk_stream_gfx950``
-runs both over row chunks whose scores fit a scratch budget. See the "gfx950
+blocks from the FP32 scores; small batches of long rows first list each
+row's candidates over column chunks with the histogram and compaction
+passes. Streamed selection uses bounded score scratch and refines
+ambiguous score prefixes when storing compact scores. See the "gfx950
 QSA indexer" section of ``ops/README.md``.
 """
 
@@ -73,6 +75,9 @@ _SELECT_LARGE_WARPS = 4
 _SELECT_LARGE_ROWS = 1024
 # Minimum LDS list entries for the selection candidates.
 _SELECT_LIST = 4096
+# Most scores per group. Wider groups (topk below 32) failed to compile at
+# topk 1 and 2 and took minutes at topk 4. Any group size gives the same ids.
+_SELECT_MAX_GROUP = 64
 # Group-maximum histogram chunks per lane and iteration for batches below
 # _SELECT_UNROLL_ROWS rows. One program per row then streams its scores
 # alone, and four 16-byte loads a lane per iteration (a quarter of the
@@ -80,8 +85,26 @@ _SELECT_LIST = 4096
 # batches keep one: the extra registers cost them more programs in flight.
 _SELECT_GROUP_UNROLL = 4
 _SELECT_UNROLL_ROWS = 256
+# Chunked selection of long rows (more than _SELECT_CHUNK_MIN_COLS scores):
+# programs targeted per pass (about four per CU), the fewest columns of a
+# chunk, the largest batch chunked, the most chunks per row, the waves and
+# columns per lane and load of the histogram and compaction programs, and the
+# group-maximum histogram's bins (positive floats by their top 11 bits).
+# Shorter rows are faster in one program: at 8192 columns (32k tokens) the
+# passes' fixed costs dominate.
+_SELECT_CHUNK_TARGET_PROGRAMS = 1024
+_SELECT_CHUNK_COLS = 4096
+_SELECT_CHUNK_MIN_COLS = 32768
+_SELECT_CHUNKED_ROWS = 16
+_SELECT_MAX_CHUNKS = 256
+_SELECT_CHUNK_WARPS = 4
+_SELECT_CHUNK_VEC = 16
+_SELECT_BINS = 2048
 # The lowest finite FP32 value: ``x >= _FP32_LOWEST`` excludes -inf and NaN.
 _FP32_LOWEST = gl.constexpr(-3.4028234663852886e38)
+# The largest high 16 bits of a nonnegative FP32 magnitude (infinity).
+_INF_PREFIX = gl.constexpr(0x7F800000 >> 15)
+_INVALID_PREFIX = gl.constexpr(0xFFFF)
 
 
 def _score_metadata(grid, kernel, args):
@@ -94,7 +117,7 @@ def _score_metadata(grid, kernel, args):
         "flops16": 2 * rows * heads * head_dim * num_blocks,
         # Every row tile gathers the keys once.
         "bytes": triton.cdiv(rows, args["BLOCK_Q"]) * num_blocks * head_dim * 2
-        + rows * (heads * head_dim * 2 + num_blocks * 4),
+        + rows * (heads * head_dim * 2 + num_blocks * args["logits"].element_size()),
     }
 
 
@@ -103,7 +126,8 @@ def _select_metadata(grid, kernel, args):
     # The group and compaction passes each read the row's scores.
     return {
         "name": kernel.name,
-        "bytes": rows * (2 * args["n_cols"] * 4 + args["TOPK"] * 4),
+        "bytes": rows
+        * (2 * args["n_cols"] * args["logits"].element_size() + args["TOPK"] * 4),
     }
 
 
@@ -208,6 +232,15 @@ def _copy_key_tile(
 def _store_scores(scores, out_base, out_offsets, block_ids, limits):
     # Store a tile's scores below each row's limit. Buffer stores need no
     # branches for the mask, unlike masked global stores.
+    if gl.constexpr(out_base.dtype.element_ty == gl.uint16):
+        # Smaller prefixes win. Keep zeros separate from tiny positives so
+        # all-zero ReLU rows need no second dot product. Preserve signed ties.
+        bits = scores.to(gl.uint32, bitcast=True)
+        prefix = _INF_PREFIX - (bits >> 15).to(gl.int32)
+        prefix = gl.where(bits > 0x7F800000, _INVALID_PREFIX, prefix)
+        prefix = gl.where(bits == 0, _INF_PREFIX + 1, prefix)
+        prefix = gl.where(bits == 0x80000000, _INF_PREFIX + 2, prefix)
+        scores = prefix.to(gl.uint16)
     cdna4.buffer_store(
         scores,
         out_base,
@@ -235,9 +268,18 @@ def _head_sum(
         )
 
 
+@gluon.jit
+def _block_scores(q_tile, keys, mma: gl.constexpr, HEADS_PAD: gl.constexpr):
+    M: gl.constexpr = q_tile.shape[0]
+    N: gl.constexpr = keys.shape[1]
+    acc = cdna4.mfma(q_tile, keys, gl.zeros([M, N], gl.float32, mma))
+    return _head_sum(gl.maximum(acc, 0.0), M // HEADS_PAD, HEADS_PAD, N)
+
+
 @gluon.jit(
     launch_metadata=_score_metadata,
     do_not_specialize=["rows", "num_blocks", "col_splits"],
+    do_not_specialize_on_alignment=["request_indices", "complete_blocks"],
 )
 def gluon_qsa_block_scores_gfx950(
     query,
@@ -424,9 +466,7 @@ def gluon_qsa_block_scores_gfx950(
                     CHUNK_TILES,
                     num_warps,
                 )
-                acc = gl.zeros([BLOCK_M, BLOCK_N], gl.float32, mma)
-                acc = cdna4.mfma(q_tile, keys, acc)
-                pending = _head_sum(gl.maximum(acc, 0.0), BLOCK_Q, HEADS_PAD, BLOCK_N)
+                pending = _block_scores(q_tile, keys, mma, HEADS_PAD)
                 pending_ids = (first_tile + t * col_splits) * BLOCK_N + gl.arange(
                     0, BLOCK_N, layout=score_cols
                 )
@@ -454,11 +494,13 @@ def _key_score(keys):
 
 @gluon.jit
 def _chunk_scores(row_desc, start, cols, n_cols):
-    # Scores [start, start + CHUNK) of a row; columns past the live prefix
-    # read -inf. Unmasked loads vectorize, and the descriptor bounds them to
-    # the live prefix.
+    # Unmasked reads vectorize. The descriptor bounds physical loads,
+    # and the logical tail is excluded from selection in either encoding.
     values = cdna4.buffer.load(row_desc, cols, soffset=start)
-    return gl.where(start + cols < n_cols, values, float("-inf"))
+    if gl.constexpr(values.dtype == gl.uint16):
+        return gl.where(start + cols < n_cols, values.to(gl.int32), _INVALID_PREFIX)
+    else:
+        return gl.where(start + cols < n_cols, values, float("-inf"))
 
 
 @gluon.jit
@@ -574,13 +616,14 @@ def _count_digits(hist, keys, mask, shift):
 def _radix_digits(hist_smem, keys, live, topk, num_warps: gl.constexpr):
     # Resolve the threshold key of the topk smallest live keys, 8 bits at a
     # time, stopping once the bucket holding the topk-th key is taken whole.
-    # Returns the threshold's resolved high bits, their shift, and how many
-    # keys equal to them are taken.
+    # Returns the threshold's resolved high bits, their shift, the number
+    # of ties to keep and the total number of winners.
     hist = hist_smem.slice(0, 256)
     _count_digits(hist, keys, live, 24)
     digit, before, bucket, total = _pick_digit(hist, topk, 256, num_warps)
     prefix = digit.to(gl.uint32)
-    remaining = gl.minimum(total, topk) - before
+    selected = gl.minimum(total, topk)
+    remaining = selected - before
     shift = gl.to_tensor(24).to(gl.uint32)
     for p in gl.static_range(1, 4):
         if bucket > remaining:
@@ -596,7 +639,7 @@ def _radix_digits(hist_smem, keys, live, topk, num_warps: gl.constexpr):
             prefix = (prefix << 8) | digit.to(gl.uint32)
             remaining -= before
             shift = gl.to_tensor(24 - 8 * p).to(gl.uint32)
-    return prefix, shift, remaining
+    return prefix, shift, remaining, selected
 
 
 @gluon.jit
@@ -655,23 +698,192 @@ def _select_full_rows(
     return selected
 
 
+@gluon.jit
+def _list_row_candidates(
+    row_desc,
+    n_cols,
+    group_hist,
+    list_scores,
+    list_cols,
+    TOPK: gl.constexpr,
+    GROUP: gl.constexpr,
+    GROUP_UNROLL: gl.constexpr,
+    BINS: gl.constexpr,
+    LIST_CAP: gl.constexpr,
+    COMPACT_VEC: gl.constexpr,
+    num_warps: gl.constexpr,
+):
+    # Steps 1 and 2 of gluon_qsa_block_topk_select_gfx950 over the whole row.
+    # Returns the candidate count (past LIST_CAP, the list is unused).
+    THREADS: gl.constexpr = 64 * num_warps
+    # Key bits below the group-histogram digit of a positive score.
+    DIGIT_SHIFT: gl.constexpr = 20
+    # Lanes own consecutive columns (16-byte vector loads), so lane order is
+    # column order. A group is GROUP columns of a lane; compaction takes
+    # COMPACT_VEC columns a lane.
+    group_layout: gl.constexpr = gl.BlockedLayout(
+        [GROUP_UNROLL, GROUP], [64, 1], [num_warps, 1], [1, 0]
+    )
+    compact_layout: gl.constexpr = gl.BlockedLayout(
+        [1, COMPACT_VEC], [64, 1], [num_warps, 1], [1, 0]
+    )
+    # 1. Histogram the live group maxima; the next chunk loads ahead. A lane
+    # takes GROUP_UNROLL consecutive groups per chunk.
+    GROUP_CHUNK: gl.constexpr = THREADS * GROUP_UNROLL * GROUP
+    lane = gl.arange(0, THREADS * GROUP_UNROLL, layout=gl.SliceLayout(1, group_layout))
+    cols = (
+        lane[:, None] * GROUP
+        + gl.arange(0, GROUP, layout=gl.SliceLayout(0, group_layout))[None, :]
+    )
+    ahead = _chunk_scores(row_desc, 0, cols, n_cols)
+    PREFIXES: gl.constexpr = ahead.dtype == gl.int32
+    for start in range(0, n_cols, GROUP_CHUNK):
+        values = ahead
+        ahead = _chunk_scores(row_desc, start + GROUP_CHUNK, cols, n_cols)
+        if PREFIXES:
+            best = gl.min(values, axis=1)
+            live = best < _INVALID_PREFIX
+            digit = best >> 5
+        else:
+            group_max = gl.max(values, axis=1)
+            live = group_max > float("-inf")
+            digit = gl.minimum(_select_key(group_max) >> DIGIT_SHIFT, BINS - 1).to(
+                gl.int32
+            )
+        digits = gl.where(live, digit, lane % 64)
+        group_hist.atomic_scatter_add(live.to(gl.int32), digits, 0)
+    if PREFIXES:
+        digit, _, _, count = _pick_digit(group_hist, TOPK, BINS, num_warps)
+        bound = gl.where(count > TOPK, (digit << 5) + 31, _INVALID_PREFIX - 1)
+    else:
+        bound = _candidate_bound(group_hist, TOPK, BINS, num_warps)
+
+    # 2. Compact the candidates into the list.
+    COMPACT_CHUNK: gl.constexpr = THREADS * COMPACT_VEC
+    lane = gl.arange(0, THREADS, layout=gl.SliceLayout(1, compact_layout))
+    cols = (
+        lane[:, None] * COMPACT_VEC
+        + gl.arange(0, COMPACT_VEC, layout=gl.SliceLayout(0, compact_layout))[None, :]
+    )
+    listed = gl.to_tensor(0)
+    ahead = _chunk_scores(row_desc, 0, cols, n_cols)
+    for start in range(0, n_cols, COMPACT_CHUNK):
+        values = ahead
+        ahead = _chunk_scores(row_desc, start + COMPACT_CHUNK, cols, n_cols)
+        keep = values <= bound if PREFIXES else values >= bound
+        slot, kept = _exclusive_scan(keep.to(gl.int32), num_warps)
+        # Overflowing candidates only need to stay in bounds: the list is
+        # then unused.
+        slot = gl.where(
+            keep, gl.minimum(slot + listed, LIST_CAP), _spare_slots(values, LIST_CAP)
+        )
+        slot = gl.reshape(slot, [COMPACT_CHUNK])
+        list_scores.scatter(
+            gl.reshape(values.to(gl.int32, bitcast=True), [COMPACT_CHUNK]), slot, 0
+        )
+        list_cols.scatter(gl.reshape(start + cols, [COMPACT_CHUNK]), slot, 0)
+        listed += kept
+    return listed
+
+
+@gluon.jit
+def _candidate_bound(
+    group_hist, TOPK: gl.constexpr, BINS: gl.constexpr, num_warps: gl.constexpr
+):
+    # With more than TOPK live groups, the TOPK-th group maximum's bucket
+    # bounds the selection; otherwise, or in the last bucket (which holds
+    # the negative maxima), every finite score is a candidate. Group maxima
+    # are never NaN, so the bucket's low edge is not either.
+    DIGIT_SHIFT: gl.constexpr = 20
+    digit, _, _, live_groups = _pick_digit(group_hist, TOPK, BINS, num_warps)
+    return gl.where(
+        (live_groups > TOPK) & (digit < BINS - 1),
+        _key_score(((digit.to(gl.uint32) + 1) << DIGIT_SHIFT) - 1),
+        _FP32_LOWEST,
+    )
+
+
+@gluon.jit
+def _list_chunk_candidates(
+    cand_scores,
+    cand_cols,
+    counts,
+    row,
+    chunks,
+    slab,
+    starts_smem,
+    list_scores,
+    list_cols,
+    MAX_CHUNKS: gl.constexpr,
+    LIST_CAP: gl.constexpr,
+    LIST_VEC: gl.constexpr,
+    num_warps: gl.constexpr,
+):
+    # The candidates gluon_qsa_block_topk_select_compact_gfx950 listed for
+    # the row's chunks, concatenated in chunk (so column) order into the
+    # list. Returns their count, or LIST_CAP + 1 if they do not fit.
+    THREADS: gl.constexpr = 64 * num_warps
+    CAP: gl.constexpr = THREADS * LIST_VEC
+    chunk_layout: gl.constexpr = gl.BlockedLayout(
+        [max(MAX_CHUNKS // THREADS, 1)], [64], [num_warps], [0]
+    )
+    flat_list: gl.constexpr = gl.BlockedLayout([LIST_VEC], [64], [num_warps], [0])
+    c = gl.arange(0, MAX_CHUNKS, layout=chunk_layout)
+    count = gl.load(counts + row * chunks + c, mask=c < chunks, other=0)
+    first = gl.cumsum(count, axis=0) - count
+    listed = gl.sum(count, axis=0)
+    fits = (listed <= LIST_CAP) & (gl.max(count, axis=0) <= slab)
+    # Chunks past the row start past every entry.
+    starts_smem.store(gl.where(c < chunks, first, LIST_CAP + 1))
+    index = gl.arange(0, CAP, layout=flat_list)
+    # The chunk of each list entry: the last chunk starting at or before it.
+    chunk = gl.zeros([CAP], gl.int32, flat_list)
+    for b in gl.static_range(MAX_CHUNKS.bit_length() - 1):
+        probe = starts_smem.gather(chunk + (MAX_CHUNKS >> (b + 1)), 0)
+        chunk = gl.where(probe <= index, chunk + (MAX_CHUNKS >> (b + 1)), chunk)
+    live = fits & (index < listed)
+    source = (row.to(gl.int64) * chunks + chunk) * slab + (
+        index - starts_smem.gather(chunk, 0)
+    )
+    list_scores.store(gl.load(cand_scores + source, mask=live, other=0))
+    list_cols.store(gl.load(cand_cols + source, mask=live, other=0))
+    return gl.where(fits, listed, LIST_CAP + 1)
+
+
 @gluon.jit(
     launch_metadata=_select_metadata,
-    do_not_specialize=["n_cols", "stride_l_n", "stride_o_n", "stride_len"],
+    do_not_specialize=[
+        "n_cols",
+        "stride_l_n",
+        "stride_o_n",
+        "stride_len",
+        "chunks",
+        "slab",
+        "chunk_min_cols",
+    ],
+    do_not_specialize_on_alignment=["lengths"],
 )
 def gluon_qsa_block_topk_select_gfx950(
     logits,
     lengths,
     out,
+    cand_scores,
+    cand_cols,
+    counts,
     n_cols,
     stride_l_n,
     stride_o_n,
     stride_len,
+    chunks,
+    slab,
+    chunk_min_cols,
     HAS_LENGTHS: gl.constexpr,
     TOPK: gl.constexpr,
     GROUP: gl.constexpr,
     LIST_VEC: gl.constexpr,
     GROUP_UNROLL: gl.constexpr,
+    CHUNKED: gl.constexpr,
+    MAX_CHUNKS: gl.constexpr,
     num_warps: gl.constexpr,
 ):
     # Top-TOPK selection of a row's finite scores, one program per row:
@@ -689,25 +901,15 @@ def gluon_qsa_block_topk_select_gfx950(
     #     written in increasing column order: ties keep the smallest block
     #     ids, like the portable bitonic selection.
     # Candidates overflowing the list take _select_full_rows instead.
+    # CHUNKED rows longer than chunk_min_cols take steps 1 and 2 from the
+    # histogram and compaction passes over chunks (the same list).
     THREADS: gl.constexpr = 64 * num_warps
     CAP: gl.constexpr = THREADS * LIST_VEC
     BINS: gl.constexpr = 2048
-    # Key bits below the group-histogram digit of a positive score.
-    DIGIT_SHIFT: gl.constexpr = 20
-    # Lanes own consecutive columns (16-byte vector loads), so lane order is
-    # column order. A group is GROUP columns of a lane; compaction takes
-    # COMPACT_VEC columns a lane.
-    group_layout: gl.constexpr = gl.BlockedLayout(
-        [GROUP_UNROLL, GROUP], [64, 1], [num_warps, 1], [1, 0]
-    )
     COMPACT_VEC: gl.constexpr = 32
-    compact_layout: gl.constexpr = gl.BlockedLayout(
-        [1, COMPACT_VEC], [64, 1], [num_warps, 1], [1, 0]
-    )
     list_layout: gl.constexpr = gl.BlockedLayout(
         [1, LIST_VEC], [64, 1], [num_warps, 1], [1, 0]
     )
-    flat_layout: gl.constexpr = gl.BlockedLayout([LIST_VEC], [64], [num_warps], [0])
     out_layout: gl.constexpr = gl.BlockedLayout([1], [64], [num_warps], [0])
     row = gl.program_id(0)
     # The launcher checks 16-byte aligned rows.
@@ -720,6 +922,16 @@ def gluon_qsa_block_topk_select_gfx950(
         ).to(gl.int32)
     # Columns are 32-bit; the row fits the descriptor's 32-bit byte range.
     row_desc = cdna4.buffer.make_buffer_descriptor(row_ptr, n_cols * 4)
+
+    if n_cols <= TOPK:
+        # Every eligible score fits. Write its ID from the front and each
+        # skipped column's padding from the back, covering the output once.
+        cols = gl.arange(0, TOPK, layout=out_layout)
+        keep = _chunk_scores(row_desc, 0, cols, n_cols) >= _FP32_LOWEST
+        kept = gl.cumsum(keep.to(gl.int32), axis=0)
+        pos = gl.where(keep, kept - 1, TOPK - 1 - cols + kept)
+        gl.store(out_row + pos, gl.where(keep, cols, -1))
+        return
 
     smem_layout: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
     # The group histogram's BINS bins, then eight 256-bin histograms for the
@@ -740,82 +952,87 @@ def gluon_qsa_block_topk_select_gfx950(
     )
     group_hist = hist_smem.slice(0, BINS)
 
-    # 1. Histogram the live group maxima; the next chunk loads ahead. A lane
-    # takes GROUP_UNROLL consecutive groups per chunk.
-    GROUP_CHUNK: gl.constexpr = THREADS * GROUP_UNROLL * GROUP
-    lane = gl.arange(0, THREADS * GROUP_UNROLL, layout=gl.SliceLayout(1, group_layout))
-    cols = (
-        lane[:, None] * GROUP
-        + gl.arange(0, GROUP, layout=gl.SliceLayout(0, group_layout))[None, :]
-    )
-    ahead = _chunk_scores(row_desc, 0, cols, n_cols)
-    for start in range(0, n_cols, GROUP_CHUNK):
-        values = ahead
-        ahead = _chunk_scores(row_desc, start + GROUP_CHUNK, cols, n_cols)
-        group_max = gl.max(values, axis=1)
-        keys = _select_key(group_max)
-        # Dead groups (past the row or all -inf) add zero to per-lane bins.
-        live = group_max > float("-inf")
-        digits = gl.where(
-            live, gl.minimum(keys >> DIGIT_SHIFT, BINS - 1).to(gl.int32), lane % 64
+    direct = n_cols <= CAP
+    if direct:
+        # The whole row fits in the tile used to rank candidates.
+        listed = gl.to_tensor(0)
+    elif CHUNKED:
+        if n_cols > chunk_min_cols:
+            # The chunk starts reuse the group histogram's storage.
+            listed = _list_chunk_candidates(
+                cand_scores,
+                cand_cols,
+                counts,
+                row,
+                chunks,
+                slab,
+                group_hist.slice(0, MAX_CHUNKS),
+                list_scores,
+                list_cols,
+                MAX_CHUNKS,
+                LIST_CAP,
+                LIST_VEC,
+                num_warps,
+            )
+        else:
+            listed = _list_row_candidates(
+                row_desc,
+                n_cols,
+                group_hist,
+                list_scores,
+                list_cols,
+                TOPK,
+                GROUP,
+                GROUP_UNROLL,
+                BINS,
+                LIST_CAP,
+                COMPACT_VEC,
+                num_warps,
+            )
+    else:
+        listed = _list_row_candidates(
+            row_desc,
+            n_cols,
+            group_hist,
+            list_scores,
+            list_cols,
+            TOPK,
+            GROUP,
+            GROUP_UNROLL,
+            BINS,
+            LIST_CAP,
+            COMPACT_VEC,
+            num_warps,
         )
-        group_hist.atomic_scatter_add(live.to(gl.int32), digits, 0)
-    digit, _, _, live_groups = _pick_digit(group_hist, TOPK, BINS, num_warps)
-    # With more than TOPK live groups, the TOPK-th group maximum's bucket
-    # bounds the selection; otherwise, or in the last bucket (which holds
-    # the negative maxima), every finite score is a candidate. Group maxima
-    # are never NaN, so the bucket's low edge is not either.
-    bound = gl.where(
-        (live_groups > TOPK) & (digit < BINS - 1),
-        _key_score(((digit.to(gl.uint32) + 1) << DIGIT_SHIFT) - 1),
-        _FP32_LOWEST,
-    )
-
-    # 2. Compact the candidates into the list.
-    COMPACT_CHUNK: gl.constexpr = THREADS * COMPACT_VEC
-    lane = gl.arange(0, THREADS, layout=gl.SliceLayout(1, compact_layout))
-    cols = (
-        lane[:, None] * COMPACT_VEC
-        + gl.arange(0, COMPACT_VEC, layout=gl.SliceLayout(0, compact_layout))[None, :]
-    )
-    listed = gl.to_tensor(0)
-    ahead = _chunk_scores(row_desc, 0, cols, n_cols)
-    for start in range(0, n_cols, COMPACT_CHUNK):
-        values = ahead
-        ahead = _chunk_scores(row_desc, start + COMPACT_CHUNK, cols, n_cols)
-        keep = values >= bound
-        slot, kept = _exclusive_scan(keep.to(gl.int32), num_warps)
-        # Overflowing candidates only need to stay in bounds: the list is
-        # then unused.
-        slot = gl.where(
-            keep, gl.minimum(slot + listed, LIST_CAP), _spare_slots(values, LIST_CAP)
-        )
-        slot = gl.reshape(slot, [COMPACT_CHUNK])
-        list_scores.scatter(
-            gl.reshape(values.to(gl.int32, bitcast=True), [COMPACT_CHUNK]), slot, 0
-        )
-        list_cols.scatter(gl.reshape(start + cols, [COMPACT_CHUNK]), slot, 0)
-        listed += kept
 
     if listed <= LIST_CAP:
-        # 3. Resolve the threshold on the list.
+        # 3. Rank the row directly or use the compacted candidate list.
         shape: gl.constexpr = [THREADS, LIST_VEC]
-        keys = _select_key(
-            list_scores.reshape(shape).load(list_layout).to(gl.float32, bitcast=True)
-        )
         list_lane = gl.arange(0, THREADS, layout=gl.SliceLayout(1, list_layout))
         index = (
             list_lane[:, None] * LIST_VEC
             + gl.arange(0, LIST_VEC, layout=gl.SliceLayout(0, list_layout))[None, :]
         )
-        live = index < listed
-        prefix, shift, remaining = _radix_digits(
+        if direct:
+            ids = index
+            values = _chunk_scores(row_desc, 0, index, n_cols)
+            live = values >= _FP32_LOWEST
+        else:
+            ids = list_cols.reshape(shape).load(list_layout)
+            values = (
+                list_scores.reshape(shape)
+                .load(list_layout)
+                .to(gl.float32, bitcast=True)
+            )
+            live = index < listed
+        keys = _select_key(values)
+        prefix, shift, remaining, selected = _radix_digits(
             hist_smem.slice(GROUP_REGION, 8 * 256), keys, live, TOPK, num_warps
         )
         # 4. Write the selection in column order.
         _write_selected(
             out_row,
-            list_cols.reshape(shape).load(list_layout),
+            ids,
             keys >> shift,
             live,
             prefix,
@@ -824,7 +1041,6 @@ def gluon_qsa_block_topk_select_gfx950(
             0,
             num_warps,
         )
-        selected = gl.minimum(listed, TOPK)
     else:
         selected = _select_full_rows(
             out_row,
@@ -842,6 +1058,294 @@ def gluon_qsa_block_topk_select_gfx950(
         gl.full([TOPK], -1, gl.int32, out_layout),
         mask=pad >= selected,
     )
+
+
+def _chunked_select_metadata(grid, kernel, args):
+    # The histogram and compaction passes each read the rows' scores once.
+    rows = args["logits"].shape[0]
+    return {
+        "name": kernel.name,
+        "bytes": rows * args["n_cols"] * 4 + rows * args["BINS"] * 4,
+    }
+
+
+@gluon.jit
+def _row_chunk(
+    lengths,
+    row,
+    chunk,
+    n_cols,
+    chunks,
+    stride_len,
+    HAS_LENGTHS: gl.constexpr,
+    GRAN: gl.constexpr,
+):
+    # Columns [start, end) of a row's chunk: the row's live prefix split into
+    # ``chunks`` spans of whole load waves (GRAN columns), on device, so the
+    # grid depends only on the row count and the score width.
+    if HAS_LENGTHS:
+        n_cols = gl.minimum(
+            gl.maximum(gl.load(lengths + row * stride_len), 0), n_cols
+        ).to(gl.int32)
+    span = gl.cdiv(gl.cdiv(n_cols, chunks), GRAN) * GRAN
+    start = chunk * span
+    return n_cols, start, gl.minimum(start + span, n_cols)
+
+
+@gluon.jit(
+    launch_metadata=_chunked_select_metadata,
+    do_not_specialize=[
+        "n_cols",
+        "stride_l_n",
+        "stride_len",
+        "chunks",
+        "chunk_min_cols",
+    ],
+    do_not_specialize_on_alignment=["lengths"],
+)
+def gluon_qsa_block_topk_select_histogram_gfx950(
+    logits,
+    lengths,
+    hist,
+    summary,
+    n_cols,
+    stride_l_n,
+    stride_len,
+    chunks,
+    chunk_min_cols,
+    HAS_LENGTHS: gl.constexpr,
+    BINS: gl.constexpr,
+    GROUP: gl.constexpr,
+    VEC: gl.constexpr,
+    TOPK: gl.constexpr,
+    num_warps: gl.constexpr,
+):
+    # Pass 1 of the chunked selection: a (row, chunk) program histograms its
+    # group maxima (GROUP consecutive live scores), with the digits of
+    # gluon_qsa_block_topk_select_gfx950's step 1. The row's TOPK-th group
+    # maximum is at least each chunk's own TOPK-th, so its digit is at most
+    # the smallest chunk's: a chunk stores only its bins from its first
+    # nonzero one to its own TOPK-th digit (all of them with fewer live
+    # groups), plus that band and its live group count.
+    THREADS: gl.constexpr = 64 * num_warps
+    CHUNK: gl.constexpr = THREADS * VEC
+    DIGIT_SHIFT: gl.constexpr = 20
+    layout: gl.constexpr = gl.BlockedLayout(
+        [1, VEC // GROUP, GROUP], [64, 1, 1], [num_warps, 1, 1], [2, 1, 0]
+    )
+    flat: gl.constexpr = gl.BlockedLayout([BINS // THREADS], [64], [num_warps], [0])
+    pid = gl.program_id(0)
+    row = pid // chunks
+    chunk = pid % chunks
+    n_cols, start, end = _row_chunk(
+        lengths, row, chunk, n_cols, chunks, stride_len, HAS_LENGTHS, CHUNK
+    )
+    hist_smem = gl.allocate_shared_memory(
+        gl.int32, [BINS], gl.SwizzledSharedLayout(1, 1, 1, [0])
+    )
+    # Rows up to chunk_min_cols are selected whole by the last pass.
+    if (n_cols > chunk_min_cols) & (start < end):
+        # The launcher checks 16-byte aligned rows.
+        row_ptr = gl.multiple_of(logits + row.to(gl.int64) * stride_l_n, 16)
+        row_desc = cdna4.buffer.make_buffer_descriptor(row_ptr, n_cols * 4)
+        hist_smem.store(gl.zeros([BINS], gl.int32, flat))
+        lane = gl.arange(
+            0, THREADS, layout=gl.SliceLayout(1, gl.SliceLayout(2, layout))
+        )
+        group = gl.arange(
+            0, VEC // GROUP, layout=gl.SliceLayout(0, gl.SliceLayout(2, layout))
+        )
+        member = gl.arange(
+            0, GROUP, layout=gl.SliceLayout(0, gl.SliceLayout(1, layout))
+        )
+        cols = (lane[:, None] * VEC + group[None, :] * GROUP)[:, :, None] + member[
+            None, None, :
+        ]
+        ahead = _chunk_scores(row_desc, start, cols, end)
+        for offset in range(start, end, CHUNK):
+            values = ahead
+            ahead = _chunk_scores(row_desc, offset + CHUNK, cols, end)
+            group_max = gl.max(values, axis=2)
+            # Dead groups (past the chunk or all -inf) add zero to per-lane
+            # bins.
+            live = group_max > float("-inf")
+            digits = gl.where(
+                live,
+                gl.minimum(_select_key(group_max) >> DIGIT_SHIFT, BINS - 1).to(
+                    gl.int32
+                ),
+                _spare_slots(group_max, 0),
+            )
+            hist_smem.atomic_scatter_add(
+                gl.reshape(live.to(gl.int32), [CHUNK // GROUP]),
+                gl.reshape(digits, [CHUNK // GROUP]),
+                0,
+            )
+        first, _, _, live_groups = _pick_digit(hist_smem, 1, BINS, num_warps)
+        last, _, _, _ = _pick_digit(hist_smem, TOPK, BINS, num_warps)
+        last = gl.where(live_groups >= TOPK, last, BINS - 1)
+        counts = hist_smem.load(flat)
+        bins = gl.arange(0, BINS, layout=flat)
+        gl.store(
+            hist + pid.to(gl.int64) * BINS + bins,
+            counts,
+            mask=(bins >= first) & (bins <= last),
+        )
+        gl.store(summary + pid * 4, first)
+        gl.store(summary + pid * 4 + 1, last)
+        gl.store(summary + pid * 4 + 2, live_groups)
+
+
+@gluon.jit(
+    launch_metadata=_chunked_select_metadata,
+    do_not_specialize=[
+        "n_cols",
+        "stride_l_n",
+        "stride_len",
+        "chunks",
+        "slab",
+        "chunk_min_cols",
+    ],
+    do_not_specialize_on_alignment=["lengths"],
+)
+def gluon_qsa_block_topk_select_compact_gfx950(
+    logits,
+    lengths,
+    hist,
+    summary,
+    cand_scores,
+    cand_cols,
+    counts,
+    n_cols,
+    stride_l_n,
+    stride_len,
+    chunks,
+    slab,
+    chunk_min_cols,
+    HAS_LENGTHS: gl.constexpr,
+    TOPK: gl.constexpr,
+    BINS: gl.constexpr,
+    VEC: gl.constexpr,
+    MAX_CHUNKS: gl.constexpr,
+    num_warps: gl.constexpr,
+):
+    # Pass 2: every program finds its row's candidate bound from the row's
+    # group-maximum histogram, as gluon_qsa_block_topk_select_gfx950 does,
+    # and lists its chunk's scores at or above it, in column order, in the
+    # chunk's slab of ``slab`` entries; a count past the slab sends the row
+    # to the merge's recovery.
+    THREADS: gl.constexpr = 64 * num_warps
+    CHUNK: gl.constexpr = THREADS * VEC
+    DIGIT_SHIFT: gl.constexpr = 20
+    layout: gl.constexpr = gl.BlockedLayout([1, VEC], [64, 1], [num_warps, 1], [1, 0])
+    flat: gl.constexpr = gl.BlockedLayout([BINS // THREADS], [64], [num_warps], [0])
+    pid = gl.program_id(0)
+    row = pid // chunks
+    chunk = pid % chunks
+    n_cols, start, end = _row_chunk(
+        lengths, row, chunk, n_cols, chunks, stride_len, HAS_LENGTHS, CHUNK
+    )
+    listed = gl.to_tensor(0)
+    hist_smem = gl.allocate_shared_memory(
+        gl.int32, [BINS], gl.SwizzledSharedLayout(1, 1, 1, [0])
+    )
+    # A [BAND_CHUNKS, BAND_BINS] tile of histogram bands per load.
+    BAND_CHUNKS: gl.constexpr = 64
+    BAND_BINS: gl.constexpr = 64
+    band_layout: gl.constexpr = gl.BlockedLayout(
+        [1, 1], [1, 64], [num_warps, 1], [1, 0]
+    )
+    chunk_layout: gl.constexpr = gl.BlockedLayout(
+        [max(MAX_CHUNKS // THREADS, 1)], [64], [num_warps], [0]
+    )
+    # Rows up to chunk_min_cols are selected whole by the last pass.
+    if (n_cols > chunk_min_cols) & (start < end):
+        row_ptr = gl.multiple_of(logits + row.to(gl.int64) * stride_l_n, 16)
+        row_desc = cdna4.buffer.make_buffer_descriptor(row_ptr, n_cols * 4)
+        # The row histogram over the chunks' common band: the TOPK-th group
+        # maximum's digit is in it.
+        span = gl.cdiv(gl.cdiv(n_cols, chunks), CHUNK) * CHUNK
+        active = gl.cdiv(n_cols, span)
+        c = gl.arange(0, MAX_CHUNKS, layout=chunk_layout)
+        on = c < active
+        row_chunk = row * chunks + c
+        c_first = gl.load(summary + row_chunk * 4, mask=on, other=BINS)
+        c_last = gl.load(summary + row_chunk * 4 + 1, mask=on, other=BINS)
+        live_groups = gl.sum(
+            gl.load(summary + row_chunk * 4 + 2, mask=on, other=0), axis=0
+        )
+        low = gl.min(c_first, axis=0)
+        high = gl.min(c_last, axis=0)
+        hist_smem.store(gl.zeros([BINS], gl.int32, flat))
+        # Band bins, BAND_BINS at a time, of BAND_CHUNKS chunks per load.
+        band = gl.arange(0, BAND_BINS, layout=gl.SliceLayout(0, band_layout))
+        band_chunk = gl.arange(0, BAND_CHUNKS, layout=gl.SliceLayout(1, band_layout))
+        for b0 in range(low, high + 1, BAND_BINS):
+            b = b0 + band
+            sums = gl.zeros([BAND_BINS], gl.int32, gl.SliceLayout(0, band_layout))
+            for c0 in range(0, active, BAND_CHUNKS):
+                band_rows = row * chunks + c0 + band_chunk
+                on_c = c0 + band_chunk < active
+                lo_c = gl.load(summary + band_rows * 4, mask=on_c, other=BINS)
+                take = (
+                    on_c[:, None] & (b[None, :] >= lo_c[:, None]) & (b[None, :] <= high)
+                )
+                sums += gl.sum(
+                    gl.load(
+                        hist + band_rows.to(gl.int64)[:, None] * BINS + b[None, :],
+                        mask=take,
+                        other=0,
+                    ),
+                    axis=0,
+                )
+            hist_smem.atomic_scatter_add(
+                sums, gl.minimum(b, BINS - 1), 0, mask=b <= high
+            )
+        # The candidate bound of gluon_qsa_block_topk_select_gfx950's step 1:
+        # bins outside the band are zero here, but the TOPK-th group maximum
+        # and every larger one are in it, and the live count is the row's.
+        digit, _, _, _ = _pick_digit(hist_smem, TOPK, BINS, num_warps)
+        bound = gl.where(
+            (live_groups > TOPK) & (digit < BINS - 1),
+            _key_score(((digit.to(gl.uint32) + 1) << DIGIT_SHIFT) - 1),
+            _FP32_LOWEST,
+        )
+        lane = gl.arange(0, THREADS, layout=gl.SliceLayout(1, layout))
+        cols = (
+            lane[:, None] * VEC
+            + gl.arange(0, VEC, layout=gl.SliceLayout(0, layout))[None, :]
+        )
+        slab_base = pid.to(gl.int64) * slab
+        ahead = _chunk_scores(row_desc, start, cols, end)
+        for offset in range(start, end, CHUNK):
+            values = ahead
+            ahead = _chunk_scores(row_desc, offset + CHUNK, cols, end)
+            keep = values >= bound
+            position, kept = _exclusive_scan(keep.to(gl.int32), num_warps)
+            position += listed
+            store = keep & (position < slab)
+            gl.store(
+                cand_scores + slab_base + position,
+                values.to(gl.int32, bitcast=True),
+                mask=store,
+            )
+            gl.store(cand_cols + slab_base + position, offset + cols, mask=store)
+            listed += kept
+    gl.store(counts + pid, listed)
+
+
+def _span_bytes(tensor: torch.Tensor) -> int:
+    span = sum(
+        (size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride())
+    )
+    return (span + 1) * tensor.element_size()
+
+
+def _head_dim_pad(head_dim: int) -> int:
+    # The MFMA reduces 32 elements per step; padded dims load zeros. The
+    # scorer and the streamed prefix rescoring share it, so rescored
+    # suffixes extend the stored prefixes of the same FP32 scores.
+    return max(32, triton.next_power_of_2(head_dim))
 
 
 def _launch_block_scores(
@@ -877,10 +1381,7 @@ def _launch_block_scores(
     # Query and page-table buffer loads take 32-bit byte offsets; the key
     # cache is gathered with 64-bit pointers from 32-bit slot ids.
     for tensor in (query, page_table):
-        span = sum(
-            (size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride())
-        )
-        if (span + 1) * tensor.element_size() > 1 << 31:
+        if _span_bytes(tensor) > 1 << 31:
             raise ValueError("Gluon QSA indexer query/page table exceed 2 GiB")
     if key_cache.shape[0] >= 1 << 31:
         raise ValueError("Gluon QSA indexer key cache exceeds 2**31 slots")
@@ -915,8 +1416,7 @@ def _launch_block_scores(
         NUM_HEADS=num_heads,
         HEADS_PAD=heads_pad,
         HEAD_DIM=head_dim,
-        # The MFMA reduces 32 elements per step; padded dims load zeros.
-        HEAD_DIM_PAD=max(32, triton.next_power_of_2(head_dim)),
+        HEAD_DIM_PAD=_head_dim_pad(head_dim),
         BLOCK_Q=block_q,
         BLOCK_N=_SCORE_BLOCK_N,
         NUM_STAGES=_SCORE_STAGES,
@@ -999,6 +1499,27 @@ def launch_gluon_qsa_block_scores_gfx950(
     )
 
 
+def _select_chunks(rows: int, cols: int) -> int:
+    """Column chunks per long row; 1 selects every row in one program.
+
+    Batches of up to _SELECT_CHUNKED_ROWS rows spread each row longer than
+    _SELECT_CHUNK_MIN_COLS over the GPU. The passes run on every call of such
+    a batch, nearly empty when its rows are short (7-8 us): at 32 rows (8
+    verify requests) they cost more at short contexts than they gained at
+    512k tokens. Larger batches' rows are also bounded by the KV pool, and
+    one program per row fills more of the GPU (512 rows: two chunks per row
+    measured 8% slower). The grid follows the row count and the score width
+    only.
+    """
+    if rows > _SELECT_CHUNKED_ROWS or cols <= _SELECT_CHUNK_MIN_COLS:
+        return 1
+    return min(
+        _SELECT_MAX_CHUNKS,
+        _SELECT_CHUNK_TARGET_PROGRAMS // rows,
+        triton.cdiv(cols, _SELECT_CHUNK_COLS),
+    )
+
+
 def launch_gluon_qsa_block_topk_select_gfx950(
     logits: torch.Tensor,
     topk: int,
@@ -1043,24 +1564,317 @@ def launch_gluon_qsa_block_topk_select_gfx950(
     # Rows of up to GROUP * topk scores list every finite score, so the
     # list must hold them: its 4096 entries keep 64 spare slots.
     cap = max(_SELECT_LIST, 2 * topk)
+    group = min(cap // (2 * topk), _SELECT_MAX_GROUP)
+    has_lengths = lengths is not None
+    stride_len = lengths.stride(0) if has_lengths else 0
+    chunks = _select_chunks(rows, cols)
+    if chunks > 1:
+        # Long rows: histogram and compaction passes over (row, chunk)
+        # programs list each row's candidates for the last pass.
+        gran = 64 * _SELECT_CHUNK_WARPS * _SELECT_CHUNK_VEC
+        slab = min(triton.cdiv(triton.cdiv(cols, chunks), gran) * gran, cap)
+        # Per-chunk histogram bands and (first bin, last bin, live groups).
+        hist = torch.empty(
+            (rows * chunks, _SELECT_BINS), dtype=torch.int32, device=logits.device
+        )
+        summary = torch.empty(
+            (rows * chunks, 4), dtype=torch.int32, device=logits.device
+        )
+        cand_scores = torch.empty(
+            (rows * chunks * slab,), dtype=torch.int32, device=logits.device
+        )
+        cand_cols = torch.empty_like(cand_scores)
+        counts = torch.empty((rows * chunks,), dtype=torch.int32, device=logits.device)
+        gluon_qsa_block_topk_select_histogram_gfx950[(rows * chunks,)](
+            logits,
+            lengths,
+            hist,
+            summary,
+            cols,
+            logits.stride(0),
+            stride_len,
+            chunks,
+            _SELECT_CHUNK_MIN_COLS,
+            HAS_LENGTHS=has_lengths,
+            BINS=_SELECT_BINS,
+            # A lane's load holds whole groups. Smaller groups still bound
+            # the topk-th score from below, and only raise the bound.
+            GROUP=min(group, _SELECT_CHUNK_VEC),
+            VEC=_SELECT_CHUNK_VEC,
+            TOPK=topk,
+            num_warps=_SELECT_CHUNK_WARPS,
+            **extern_compile_options(),
+        )
+        gluon_qsa_block_topk_select_compact_gfx950[(rows * chunks,)](
+            logits,
+            lengths,
+            hist,
+            summary,
+            cand_scores,
+            cand_cols,
+            counts,
+            cols,
+            logits.stride(0),
+            stride_len,
+            chunks,
+            slab,
+            _SELECT_CHUNK_MIN_COLS,
+            HAS_LENGTHS=has_lengths,
+            TOPK=topk,
+            BINS=_SELECT_BINS,
+            VEC=_SELECT_CHUNK_VEC,
+            MAX_CHUNKS=_SELECT_MAX_CHUNKS,
+            num_warps=_SELECT_CHUNK_WARPS,
+            **extern_compile_options(),
+        )
+    else:
+        slab = 0
+        cand_scores = cand_cols = counts = selected
     warps = _SELECT_LARGE_WARPS if rows >= _SELECT_LARGE_ROWS else _SELECT_WARPS
     gluon_qsa_block_topk_select_gfx950[(rows,)](
         logits,
         lengths,
         selected,
+        cand_scores,
+        cand_cols,
+        counts,
         cols,
         logits.stride(0),
         selected.stride(0),
-        lengths.stride(0) if lengths is not None else 0,
-        HAS_LENGTHS=lengths is not None,
+        stride_len,
+        chunks,
+        slab,
+        _SELECT_CHUNK_MIN_COLS,
+        HAS_LENGTHS=has_lengths,
         TOPK=topk,
-        GROUP=cap // (2 * topk),
+        GROUP=group,
         LIST_VEC=cap // (64 * warps),
-        num_warps=warps,
         GROUP_UNROLL=_SELECT_GROUP_UNROLL if rows < _SELECT_UNROLL_ROWS else 1,
+        CHUNKED=chunks > 1,
+        MAX_CHUNKS=_SELECT_MAX_CHUNKS,
+        num_warps=warps,
         **extern_compile_options(),
     )
     return selected
+
+
+@gluon.jit
+def _prefix_columns(VEC: gl.constexpr, W: gl.constexpr):
+    layout: gl.constexpr = gl.BlockedLayout([1, VEC], [64, 1], [W, 1], [1, 0])
+    lane = gl.arange(0, 64 * W, layout=gl.SliceLayout(1, layout))
+    return (
+        lane[:, None] * VEC
+        + gl.arange(0, VEC, layout=gl.SliceLayout(0, layout))[None, :]
+    )
+
+
+@gluon.jit
+def _prefix_threshold(hist, keys, desc, size, TOPK: gl.constexpr, W: gl.constexpr):
+    # Two radix digits choose the boundary and count how many of its
+    # entries we need. An overflowing candidate list scans the whole row.
+    prefix = gl.to_tensor(0)
+    remaining = gl.to_tensor(TOPK)
+    selected = gl.to_tensor(0)
+    for p in gl.static_range(2):
+        h = hist.slice(256 * p, 256)
+        if gl.constexpr(keys is None):
+            cols = _prefix_columns(8, W)
+            for start in range(0, size, 64 * W * 8):
+                chunk = _chunk_scores(desc, start, cols, size)
+                live = (chunk < _INVALID_PREFIX) & ((chunk >> (16 - 8 * p)) == prefix)
+                _count_digits(h, chunk, live, 8 - 8 * p)
+        else:
+            live = (keys < _INVALID_PREFIX) & ((keys >> (16 - 8 * p)) == prefix)
+            _count_digits(h, keys, live, 8 - 8 * p)
+        digit, above, bucket, total = _pick_digit(h, remaining, 256, W)
+        if p == 0:
+            selected = gl.minimum(total, TOPK)
+            remaining = selected
+        remaining -= above
+        prefix = (prefix << 8) | digit
+    partial = (bucket > remaining) & (prefix > 0) & (prefix <= _INF_PREFIX)
+    return prefix, remaining, selected, partial
+
+
+@gluon.jit
+def _score_suffix(ids, score_args, SHAPE: gl.constexpr, W: gl.constexpr):
+    # Replicate the query to fill the MFMA rows. Use the same zero
+    # padding, cache slots and FP32 head reduction as the scorer.
+    query, cache, pages, page_size, stride_q_h, stride_k_n = score_args
+    HEADS: gl.constexpr = SHAPE[0]
+    HEADS_PAD: gl.constexpr = SHAPE[1]
+    DIM: gl.constexpr = SHAPE[2]
+    DIM_PAD: gl.constexpr = SHAPE[3]
+    M: gl.constexpr = 16 if HEADS_PAD < 16 else HEADS_PAD
+    mma: gl.constexpr = gl.amd.AMDMFMALayout(
+        version=4, instr_shape=[16, 16, 32], transposed=False, warps_per_cta=[1, W]
+    )
+    q_layout: gl.constexpr = gl.DotOperandLayout(0, mma, 8)
+    k_layout: gl.constexpr = gl.DotOperandLayout(1, mma, 8)
+    head = gl.arange(0, M, layout=gl.SliceLayout(1, q_layout)) % HEADS_PAD
+    d = gl.arange(0, DIM_PAD, layout=gl.SliceLayout(0, q_layout))
+    q = gl.load(
+        query + head[:, None] * stride_q_h + d[None, :],
+        (head[:, None] < HEADS) & (d[None, :] < DIM),
+        other=0.0,
+    )
+    slots = (gl.load(pages + ids // page_size) * page_size + ids % page_size).to(
+        gl.int32
+    )
+    slots = gl.convert_layout(slots, gl.SliceLayout(0, k_layout))
+    d = gl.arange(0, DIM_PAD, layout=gl.SliceLayout(1, k_layout))
+    ptrs = cache + gl.maximum(slots, 0).to(gl.int64)[None, :] * stride_k_n + d[:, None]
+    if DIM == DIM_PAD:
+        k = gl.load(ptrs)
+    else:
+        k = gl.load(ptrs, (slots[None, :] >= 0) & (d[:, None] < DIM), other=0.0)
+    scores = _block_scores(q, k, mma, HEADS_PAD)
+    bits = gl.max(scores.to(gl.int32, bitcast=True), axis=0)
+    return gl.convert_layout(32768 - (bits & 32767), ids.type.layout)
+
+
+@gluon.jit
+def _refine_prefix(
+    ids,
+    keys,
+    prefix,
+    work,
+    score_args,
+    SHAPE: gl.constexpr,
+    CAP: gl.constexpr,
+    W: gl.constexpr,
+):
+    # Classify entries outside the boundary as winners (0), losers or
+    # invalid. Within it, the remaining 15 bits map to 1 through 32768.
+    tie = keys == prefix
+    pos, count = _exclusive_scan(tie.to(gl.int32), W)
+    slots = gl.reshape(gl.where(tie, pos, _spare_slots(keys, CAP - 64)), [keys.numel])
+    work.scatter(gl.reshape(ids, [ids.numel]), slots, 0)
+    lane = gl.arange(0, 64, layout=gl.BlockedLayout([1], [64], [W], [0]))
+    for start in range(0, count, 64):
+        j = start + lane
+        logical = gl.where(j < count, work.gather(j, 0), 0)
+        suffix = _score_suffix(logical, score_args, SHAPE, W)
+        work.scatter(suffix, j, 0)
+    refined = gl.reshape(work.gather(slots, 0), keys.shape)
+    other = gl.where(
+        keys < prefix, 0, gl.where(keys < _INVALID_PREFIX, 65534, _INVALID_PREFIX)
+    )
+    return gl.where(tie, refined, other)
+
+
+@gluon.jit(
+    launch_metadata=_select_metadata,
+    do_not_specialize=[
+        "n_cols",
+        "stride_l_n",
+        "stride_pt_b",
+        "stride_q_n",
+        "stride_q_h",
+        "stride_k_n",
+    ],
+    do_not_specialize_on_alignment=["request_indices", "complete_blocks"],
+)
+def gluon_qsa_block_topk_stream_gfx950(
+    logits,
+    query,
+    key_cache,
+    page_table,
+    request_indices,
+    complete_blocks,
+    out,
+    n_cols,
+    stride_l_n,
+    stride_pt_b,
+    stride_q_n,
+    stride_q_h,
+    stride_k_n,
+    page_size,
+    HEADS: gl.constexpr,
+    HEADS_PAD: gl.constexpr,
+    DIM: gl.constexpr,
+    DIM_PAD: gl.constexpr,
+    TOPK: gl.constexpr,
+    GROUP: gl.constexpr,
+    CAP: gl.constexpr,
+    num_warps: gl.constexpr,
+):
+    W: gl.constexpr = num_warps
+    row = gl.program_id(0).to(gl.int64)
+    ptr = gl.multiple_of(logits + row * stride_l_n, 16)
+    # The descriptor covers the whole aligned row, including the final
+    # halfword of an odd live prefix. _chunk_scores masks the logical tail.
+    desc = cdna4.buffer.make_buffer_descriptor(ptr, stride_l_n * 2)
+    request = gl.load(request_indices + row).to(gl.int32)
+    size = gl.minimum(gl.maximum(gl.load(complete_blocks + row), 0), n_cols).to(
+        gl.int32
+    )
+    size = gl.where(request >= 0, size, 0)
+    dst = out + row * TOPK
+    SHAPE: gl.constexpr = (HEADS, HEADS_PAD, DIM, DIM_PAD)
+    score_args = (
+        query + row * stride_q_n,
+        key_cache,
+        page_table + request.to(gl.int64) * stride_pt_b,
+        page_size,
+        stride_q_h,
+        stride_k_n,
+    )
+    linear: gl.constexpr = gl.BlockedLayout([1], [64], [W], [0])
+    smem: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
+    hist = gl.allocate_shared_memory(gl.int32, [4096], smem)
+    values = gl.allocate_shared_memory(gl.int32, [CAP], smem)
+    columns = gl.allocate_shared_memory(gl.int32, [CAP], smem)
+    hist.store(gl.zeros([4096], gl.int32, linear))
+    maxima = hist.slice(0, 2048)
+    prefix_hist = hist.slice(2048, 512)
+    suffix_hist = hist.slice(2560, 512)
+    n = _list_row_candidates(
+        desc, size, maxima, values, columns, TOPK, GROUP, 1, 2048, CAP - 64, 16, W
+    )
+    if n <= CAP - 64:
+        i = _prefix_columns(CAP // (64 * W), W)
+        ids = columns.reshape(i.shape).load(i.type.layout)
+        keys = gl.where(
+            i < n, values.reshape(i.shape).load(i.type.layout), _INVALID_PREFIX
+        )
+        cut, left, selected, partial = _prefix_threshold(
+            prefix_hist, keys, desc, size, TOPK, W
+        )
+        if partial:
+            keys = _refine_prefix(ids, keys, cut, columns, score_args, SHAPE, CAP, W)
+            cut, left, _, _ = _prefix_threshold(suffix_hist, keys, desc, size, TOPK, W)
+        _write_selected(dst, ids, keys, i < n, cut, left, 0, 0, W)
+    else:
+        # Too many candidates. Reuse the score row for suffixes so even
+        # a row entirely in one bucket rescores each column at most once.
+        cut, left, selected, partial = _prefix_threshold(
+            prefix_hist, None, desc, size, TOPK, W
+        )
+        cols = _prefix_columns(8, W)
+        if partial:
+            for start in range(0, size, 64 * W * 8):
+                keys = _chunk_scores(desc, start, cols, size)
+                refined = _refine_prefix(
+                    start + cols, keys, cut, columns, score_args, SHAPE, CAP, W
+                )
+                cdna4.buffer_store(
+                    refined.to(gl.uint16), ptr, start + cols, mask=start + cols < size
+                )
+            # No barrier: each lane reloads through desc only the prefixes
+            # it stored through ptr, and one wave's vector memory accesses
+            # to an address take effect in issue order.
+            cut, left, _, _ = _prefix_threshold(suffix_hist, None, desc, size, TOPK, W)
+        written = gl.to_tensor(0)
+        equal = gl.to_tensor(0)
+        for start in range(0, size, 64 * W * 8):
+            keys = _chunk_scores(desc, start, cols, size)
+            live = keys < _INVALID_PREFIX
+            written, equal = _write_selected(
+                dst, start + cols, keys, live, cut, left, written, equal, W
+            )
+    pad = gl.arange(0, TOPK, layout=linear)
+    gl.store(dst + pad, -1, mask=pad >= selected)
 
 
 def launch_gluon_qsa_block_topk_stream_gfx950(
@@ -1076,8 +1890,10 @@ def launch_gluon_qsa_block_topk_stream_gfx950(
 ) -> torch.Tensor:
     """Select each query row's ``block_topk`` best blocks within a score budget.
 
-    Scores rows in chunks whose FP32 scores fit ``max_partial_bytes`` and
-    selects each chunk's blocks before scoring the next, so the selection
+    Scores rows in chunks that fit ``max_partial_bytes`` and
+    selects each chunk's blocks before scoring the next. For large inputs
+    only score prefixes are stored, refining the boundary with the same
+    FP32 reduction as the materialized scorer. The selection
     equals that of :func:`launch_gluon_qsa_block_scores_gfx950` followed by
     :func:`launch_gluon_qsa_block_topk_select_gfx950` over all rows.
 
@@ -1104,26 +1920,73 @@ def launch_gluon_qsa_block_topk_stream_gfx950(
             f"QSA streaming budget of {max_partial_bytes} bytes cannot hold one "
             f"row of {num_blocks} FP32 block scores"
         )
+    tile = _large_score_tile(query.shape[1])
+    # Keep short rows and batches on the ordinary selector. Long rows
+    # benefit from halving score traffic and sharing keys across more rows
+    # per launch. Above the list capacity refinement would always rescan.
+    prefixes = (
+        rows >= _SCORE_LARGE_ROWS
+        and num_blocks > _SELECT_LIST
+        and 0 < block_topk <= _SELECT_LIST // 2
+        and block_topk & (block_topk - 1) == 0
+    )
+    # Align two-byte rows to 16 bytes while keeping the allocation no
+    # larger than the original chunk of FP32 scores.
+    stride = triton.cdiv(num_blocks, 8) * 8 if prefixes else num_blocks
+    if prefixes:
+        expanded = min(rows, 2 * chunk_rows * num_blocks // stride)
+        # A wide query stride can exceed the scorer's 32-bit buffer
+        # offset range even when the larger chunk fits the scratch budget.
+        if _span_bytes(query[:expanded]) <= 1 << 31:
+            chunk_rows = expanded
     scores = torch.empty(
-        (chunk_rows, num_blocks), dtype=torch.float32, device=query.device
+        (chunk_rows, stride),
+        dtype=torch.uint16 if prefixes else torch.float32,
+        device=query.device,
     )
     for start in range(0, rows, chunk_rows):
         end = min(rows, start + chunk_rows)
-        # Streamed chunks are prefill-sized: wide M tiles share each key tile.
-        chunk = _launch_block_scores(
+        lengths = complete_blocks[start:end]
+        inputs = (
             query[start:end],
             key_cache,
             page_table,
             request_indices[start:end],
-            complete_blocks[start:end],
+            lengths,
+        )
+        chunk = _launch_block_scores(
+            *inputs,
             page_size=page_size,
-            out=scores[: end - start],
-            **_large_score_tile(query.shape[1]),
+            out=scores[: end - start, :num_blocks],
+            **tile,
         )
-        launch_gluon_qsa_block_topk_select_gfx950(
-            chunk,
-            block_topk,
-            lengths=complete_blocks[start:end],
-            out=selected[start:end],
-        )
+        if prefixes:
+            gluon_qsa_block_topk_stream_gfx950[(end - start,)](
+                chunk,
+                *inputs,
+                selected[start:end],
+                num_blocks,
+                chunk.stride(0),
+                page_table.stride(0),
+                query.stride(0),
+                query.stride(1),
+                key_cache.stride(0),
+                page_size,
+                HEADS=query.shape[1],
+                HEADS_PAD=tile["heads_pad"],
+                DIM=query.shape[2],
+                DIM_PAD=_head_dim_pad(query.shape[2]),
+                TOPK=block_topk,
+                GROUP=min(_SELECT_LIST // block_topk, _SELECT_MAX_GROUP),
+                CAP=_SELECT_LIST,
+                num_warps=_SELECT_LARGE_WARPS,
+                **extern_compile_options(),
+            )
+        else:
+            launch_gluon_qsa_block_topk_select_gfx950(
+                chunk,
+                block_topk,
+                lengths=lengths,
+                out=selected[start:end],
+            )
     return selected

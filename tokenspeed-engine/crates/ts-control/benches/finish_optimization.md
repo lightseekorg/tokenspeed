@@ -1,20 +1,51 @@
 # Completion burst optimization
 
-At batch 512 × 512K, event drain fell from 16.79 s to 6.74 s. With events disabled and the prefix already published, finish fell from 343 ms to 133 ms. The real EventLoop's 512K control-round P95 fell from 6.55 s to 3.10 s, with lower total CPU and peak RSS.
+At batch 512 × 512K, event drain time fell from 16.79 s to 6.74 s. With events
+disabled and the prefix already published, finish time fell from 343 ms to
+133 ms. The real `EventLoop`'s 512K control-round P95 fell from 6.55 s to
+3.10 s, with lower total CPU and peak RSS.
 
-Long synchronized completions need to publish the final cache frontier, release request resources, and, when enabled, publish KV events. This experiment isolates three changes: advance final `CacheProgress` in place; share immutable event descriptors and drain a contiguous batch with one ordering point; move encoding and snapshot destruction to the publisher. The bridge event array remains local to each advance call; the routing view reuses its traversal/change arrays.
+Long synchronized completions must publish the final cache frontier, release
+request resources, and, when enabled, publish KV events. This experiment
+isolates three changes:
+
+- Advance final `CacheProgress` in place.
+- Share immutable event descriptors and drain a contiguous batch with one
+  ordering point.
+- Move encoding and snapshot destruction to the publisher.
+
+The bridge event array remains local to each advance call; the routing view
+reuses its traversal and change arrays.
 
 ![Completion burst measurements](finish_comparison.png)
 
 ## Method
 
-- Base: `6d7d29b918d1b050602cd945151dc99c076bd67f`. All four stages use this same base and the same benchmark instrumentation.
-- Intel Xeon Platinum 8480+, GCC 10.3.1, Rust 1.96.1, optimized C++ and Rust builds; normal mimalloc defaults. Stage measurements use CPU 20. The real EventLoop uses CPUs 20–23, with control pinned to CPU 20.
-- Stage matrix: batch 128/512 × prompt 128K/256K/512K × 1/2 generated tokens × events off/on. One full-history cache group, page size 64, distinct prefixes, prefix cache enabled, L2/L3 disabled, zero pre-existing hits, one warmup and three recorded trials. A K is 1024 tokens.
-- One generated token finishes directly after prefill. Two tokens first publish the prompt through an ordinary decode admission, so final publication mostly has a tail left.
-- EventLoop matrix: batch 128, the same three lengths, one/two tokens and events off/on; two successive waves, L2/L3 disabled, overlap depth 1, publisher queue capacity 1, one warmup and seven trials. GPU results are immediate CPU fixtures; ingress, scheduling, output processing, publisher and codecs are real.
-- Each loop trial waits for plan/output workers and all accepted KV batches before recording total CPU and active wall time. The local publisher has no subscriber; separate real socket tests cover delivery and replay. Cache/interpreter teardown is excluded from active time but process peak RSS includes setup, warmups and allocator retention.
-- Reported stage values are medians. Round P50/P95 pools rounds from seven trials; rounds in a wave are correlated, and idle/drain rounds are included. These are workload distributions, not production latency SLO estimates.
+- Base: `6d7d29b918d1b050602cd945151dc99c076bd67f`. All four stages use this
+  base and the same benchmark instrumentation.
+- Intel Xeon Platinum 8480+, GCC 10.3.1, Rust 1.96.1, optimized C++ and Rust
+  builds, and normal mimalloc defaults. Stage measurements use CPU 20. The real
+  `EventLoop` uses CPUs 20–23, with control pinned to CPU 20.
+- Stage matrix: batch 128/512 × prompt 128K/256K/512K × 1/2 generated tokens ×
+  events off/on. One full-history cache group, page size 64, distinct prefixes,
+  prefix cache enabled, L2/L3 disabled, zero pre-existing hits, one warmup, and
+  three recorded trials. K means 1024 tokens.
+- One generated token finishes directly after prefill. Two tokens first publish
+  the prompt through an ordinary decode admission, so final publication mostly
+  has a tail left.
+- `EventLoop` matrix: batch 128, the same three lengths, one or two tokens, and
+  events off/on; two successive waves, L2/L3 disabled, overlap depth 1,
+  publisher queue capacity 1, one warmup, and seven trials. GPU results are
+  immediate CPU fixtures; ingress, scheduling, output processing, publisher,
+  and codecs are real.
+- Each loop trial waits for plan/output workers and all accepted KV batches
+  before recording total CPU and active wall time. The local publisher has no
+  subscriber; separate real socket tests cover delivery and replay. Cache and
+  interpreter teardown is excluded from active time, but process peak RSS
+  includes setup, warmups, and allocator retention.
+- Reported stage values are medians. Round P50/P95 pools rounds from seven
+  trials; rounds in a wave are correlated, and idle/drain rounds are included.
+  These are workload distributions, not production latency SLO estimates.
 
 ## Finish without the history copy
 
@@ -60,7 +91,12 @@ Values compare baseline → final. CPU includes all worker threads through drain
 
 ## Publisher backlog
 
-Every recorded trial ended with zero pending batches/bytes after waiting for the publisher. Byte counts charge native snapshot sizes through send completion and exclude replay buffers and allocator slack. Baseline bytes charge encoded payloads, so the two formats' byte counters are not directly comparable. Queue capacity bounds batch count; a blocked producer and the active worker are counted as well.
+Every recorded trial ended with zero pending batches and bytes after waiting
+for the publisher. Byte counts charge native snapshot sizes through send
+completion and exclude replay buffers and allocator slack. Baseline bytes
+charge encoded payloads, so the two formats' byte counters are not directly
+comparable. Queue capacity bounds batch count; a blocked producer and the
+active worker are counted as well.
 
 | Prompt | Tokens | Peak outstanding batches | Peak charged MiB | Median enqueue ms | Median final drain wait ms |
 | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -73,7 +109,12 @@ Every recorded trial ended with zero pending batches/bytes after waiting for the
 
 ## Repeated control for bridge allocation
 
-A persistent forward-event array was also evaluated. It regressed a control with a fresh scheduler, so the final bridge keeps the event array local to each advance call. The routing view still reuses traversal/change buffers. Each comparison below alternates three processes per version, each with one warmup and seven samples: batch 128, 256K prompt, one generated token, events disabled. Times are finish milliseconds.
+A persistent forward-event array was also evaluated. It regressed a control
+with a fresh scheduler, so the final bridge keeps the event array local to each
+advance call. The routing view still reuses traversal and change buffers. Each
+comparison alternates three processes per version, each with one warmup and
+seven samples: batch 128, 256K prompt, one generated token, and events disabled.
+Times are finish milliseconds.
 
 | Comparison | Synchronous batched control | Publisher variant | Difference |
 | --- | ---: | ---: | ---: |
@@ -97,7 +138,9 @@ Conversion includes its string/token allocations. These measurements locate the 
 
 ## Allocator diagnostic
 
-Final version, batch 128 × 512K with two generated tokens: one warmup and five profiled samples per setting. These are separate processes, not a long-running RSS experiment. Main comparisons above use defaults. Times are milliseconds.
+Final version, batch 128 × 512K with two generated tokens: one warmup and five
+profiled samples per setting. These are separate processes, not a long-running
+RSS experiment. Main comparisons above use defaults. Times are milliseconds.
 
 | Events | Purge delay | Finish median | Finish range | Conversion median | Peak RSS MiB |
 | :---: | --- | ---: | ---: | ---: | ---: |
@@ -108,10 +151,27 @@ Final version, batch 128 × 512K with two generated tokens: one warmup and five 
 
 ## Limits and validation
 
-The bounded queue still blocks when full. Encoding and event token/hash batch destruction moved to the publisher; request page references, slots, IDs and session registrations keep their original control-thread lifetimes. Request history destruction also remains there. Host writeback preserves its existing full-history hash enqueue and ordering; its lifetime is tested, but its performance is outside this matrix. This change does not add a generic background request reclaimer or replace every history string with `ContentHash`.
+The bounded queue still blocks when full. Encoding and event token/hash batch
+destruction moved to the publisher; request page references, slots, IDs, and
+session registrations keep their original control-thread lifetimes. Request
+history destruction also remains there. Host writeback preserves its existing
+full-history hash enqueue and ordering; its lifetime is tested, but its
+performance is outside this matrix. This change does not add a generic
+background request reclaimer or replace every history string with
+`ContentHash`.
 
-The bridge profiles split value conversion and event destruction. Conversion includes its backing-array, string and token allocations; these timers do not isolate allocator cleanup from ordinary allocation. `MIMALLOC_PURGE_DELAY=-1` remains a diagnostic, not a runtime default. No production GPU workload, slow remote subscriber, sustained queue saturation or long-running RSS soak is claimed.
+The bridge profiles split value conversion and event destruction. Conversion
+includes backing-array, string, and token allocations; these timers do not
+isolate allocator cleanup from ordinary allocation. `MIMALLOC_PURGE_DELAY=-1`
+remains a diagnostic, not a runtime default. No production GPU workload, slow
+remote subscriber, sustained queue saturation, or long-running RSS soak is
+claimed.
 
-Validation: 1521 C++ tests passed (one skipped); 289 Rust tests passed (14 opt-in workloads ignored); Python event-list lifetime/order, MessagePack golden bytes, actual PUB/replay, bounded-channel backpressure, Host-store/checkpoint lifetime and request-ID reuse are covered. `cargo clippy --all-targets -- -D warnings`, `cargo fmt`, and `pre-commit run --all-files` passed.
+Validation completed with 1521 C++ tests passed and one skipped, plus 289 Rust
+tests passed and 14 opt-in workloads ignored. Coverage includes Python
+event-list lifetime and ordering, MessagePack golden bytes, actual PUB/replay,
+bounded-channel backpressure, Host-store/checkpoint lifetime, and request-ID
+reuse. `cargo clippy --all-targets -- -D warnings`, `cargo fmt`, and
+`pre-commit run --all-files` passed.
 
 Run the matrices using the commands and JSON schema in [README.md](README.md). The complete stage and loop medians are in [finish_stages.csv](finish_stages.csv) and [finish_loop.csv](finish_loop.csv).

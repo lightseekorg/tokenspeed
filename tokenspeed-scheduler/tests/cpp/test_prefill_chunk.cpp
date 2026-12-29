@@ -116,16 +116,16 @@ TEST(PrefillChunkTokensTest, DebitsTheHitReplayAndKeepsTheFinalWindow) {
     EXPECT_EQ(PrefillChunkTokens(coord, /*first_pos=*/0, /*resumes_hit=*/true, 70, 64, 0), 62);
     EXPECT_EQ(PrefillChunkTokens(coord, /*first_pos=*/62, /*resumes_hit=*/false, 8, 64, 0), 8);
     // A junction cuts the chunk at any token, under the debited budget.
-    EXPECT_EQ(PrefillChunkTokens(coord, /*first_pos=*/16, /*resumes_hit=*/true, 100, 40, /*junction=*/27), 11);
+    EXPECT_EQ(PrefillChunkTokens(coord, /*first_pos=*/16, /*resumes_hit=*/true, 100, 40, /*junction_tokens=*/27), 11);
     // A junction inside the final window cannot be honored without leaving a
     // short final chunk: the chunk passes it and completes the prompt instead
     // of waiting forever; when the whole remainder does not fit the budget
     // yet, it waits like any other final window.
     EXPECT_EQ(PrefillChunkTokens(coord, /*first_pos=*/48, /*resumes_hit=*/false, /*unscheduled=*/8, 64,
-                                 /*junction=*/52),
+                                 /*junction_tokens=*/52),
               8);
     EXPECT_EQ(PrefillChunkTokens(coord, /*first_pos=*/48, /*resumes_hit=*/false, /*unscheduled=*/8, 6,
-                                 /*junction=*/52),
+                                 /*junction_tokens=*/52),
               0);
 
     // Without replayable groups the helper is min(budget, unscheduled), cut
@@ -137,8 +137,8 @@ TEST(PrefillChunkTokensTest, DebitsTheHitReplayAndKeepsTheFinalWindow) {
                         /*checkpoint_retention_requests=*/0);
     EXPECT_EQ(PrefillChunkTokens(plain, 16, true, 100, 40, 0), 40);
     EXPECT_EQ(PrefillChunkTokens(plain, 16, true, 30, 40, 0), 30);
-    EXPECT_EQ(PrefillChunkTokens(plain, 16, false, 100, 40, /*junction=*/21), 5);
-    EXPECT_EQ(PrefillChunkTokens(plain, 21, false, 95, 40, /*junction=*/21), 40) << "a junction already passed";
+    EXPECT_EQ(PrefillChunkTokens(plain, 16, false, 100, 40, /*junction_tokens=*/21), 5);
+    EXPECT_EQ(PrefillChunkTokens(plain, 21, false, 95, 40, /*junction_tokens=*/21), 40) << "a junction already passed";
     // A State group adds no alignment: chunks are cut by budget alone.
     BlockPool state_pool(16, {1, 1});
     const std::vector<CacheGroupSpec> with_state = {

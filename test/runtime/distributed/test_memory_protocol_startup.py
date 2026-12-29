@@ -32,7 +32,7 @@ from tokenspeed.runtime.engine.memory_protocol import (
 )
 
 # CPU regressions use the runtime job's complete dependency environment.
-register_cuda_ci(est_time=60, suite="runtime-1gpu")
+register_cuda_ci(est_time=60, suite="runtime-1gpu", exclusive_group="process-groups")
 
 
 def _rendezvous(rank, rendezvous, protocols):
@@ -52,6 +52,7 @@ def _rendezvous(rank, rendezvous, protocols):
                 check_memory_protocol(
                     dist.group.WORLD,
                     replica_memory_transitions=protocols[rank] == 3,
+                    host_l2_allocator=None,
                 )
             message = str(refused.value)
             # The traceback keeps check_memory_protocol's frame, and with it
@@ -64,6 +65,26 @@ def _rendezvous(rank, rendezvous, protocols):
             check_memory_protocol(
                 dist.group.WORLD,
                 replica_memory_transitions=protocols[rank] == 3,
+                host_l2_allocator=None,
+            )
+
+            class Pool:
+                pass
+
+            class OtherPool:
+                pass
+
+            for remote in (None, OtherPool()):
+                with pytest.raises(RuntimeError, match="Host L2 allocator mismatch"):
+                    check_memory_protocol(
+                        dist.group.WORLD,
+                        replica_memory_transitions=protocols[rank] == 3,
+                        host_l2_allocator=Pool() if rank == 0 else remote,
+                    )
+            check_memory_protocol(
+                dist.group.WORLD,
+                replica_memory_transitions=protocols[rank] == 3,
+                host_l2_allocator=Pool(),
             )
     finally:
         dist.destroy_process_group()

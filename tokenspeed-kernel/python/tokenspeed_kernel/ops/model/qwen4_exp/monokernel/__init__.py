@@ -89,9 +89,11 @@ def _prepare(kind: str, max_rows: int, tensors, dense_tiled: bool, override):
         if override is not None:
             raise
         return None
-    weights, scratch_pairs, late_weights = prepare(
-        tensors=tensors, dense_tiled=dense_tiled, max_rows=max_rows
-    )
+    packed = prepare(tensors=tensors, dense_tiled=dense_tiled, max_rows=max_rows)
+    if packed is None:
+        # The kernel does not serve the layer's dimensions (it logs why).
+        return None
+    weights, scratch_pairs, late_weights = packed
     return FusedDecodeLayer(
         decode=decode,
         weights=weights,
@@ -107,7 +109,9 @@ def prepare_qwen4_exp_delta_layer(
     dense_tiled: bool,
     override: str | None = None,
 ) -> FusedDecodeLayer | None:
-    """Pack a Qwen3.8-Flash-Next Gated DeltaNet layer for its monokernel.
+    """Pack a Qwen4-Exp (Qwen3.8-Flash-Next, Qwen4-35B-A3B, ...) Gated
+    DeltaNet layer for its monokernel. The kernel takes the layer's
+    dimensions from the tensors' shapes and ``tensors["top_k"]``.
 
     Args:
         max_rows: The most request rows (one token each) a decode step will
@@ -115,13 +119,15 @@ def prepare_qwen4_exp_delta_layer(
         tensors: The layer's weights by role (see
             ``tokenspeed_kernel_amd...qwen4_exp.weights.pack_delta_layer``).
             ``tensors["experts"]`` names the MoE block's format: ``"mxfp4"``
-            (``pack_moe``'s tensors) or ``"bf16"`` (``pack_moe_bf16``'s).
+            (``pack_moe``'s tensors) or ``"bf16"`` (``pack_moe_bf16``'s), and
+            ``tensors["top_k"]`` the routed experts a token takes.
         dense_tiled: Whether the dense MXFP4 weights are already in N16 tile
             order (the MFMA linear layout) rather than checkpoint order.
         override: Optional registered kernel name to force.
 
     Returns:
-        The packed layer, or None when no monokernel serves ``max_rows`` here.
+        The packed layer, or None when no monokernel serves ``max_rows`` or
+        the layer's dimensions here.
     """
     return _prepare("qwen4_exp_delta_layer", max_rows, tensors, dense_tiled, override)
 
@@ -224,7 +230,7 @@ def prepare_qwen4_exp_qsa_layer(
     dense_tiled: bool,
     override: str | None = None,
 ) -> FusedDecodeLayer | None:
-    """Pack a Qwen3.8-Flash-Next QSA attention layer for its monokernel.
+    """Pack a Qwen4-Exp QSA attention layer for its monokernel.
 
     Args and returns as in :func:`prepare_qwen4_exp_delta_layer`. ``tensors``
     follows ``...qwen4_exp.weights.pack_qsa_layer``.

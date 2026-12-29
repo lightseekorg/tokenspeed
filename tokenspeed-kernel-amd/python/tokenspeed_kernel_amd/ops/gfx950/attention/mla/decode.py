@@ -1994,11 +1994,22 @@ def _decode_query_block(
     acc3 = gl.zeros([M, _QUERY_VALUE_TILE], gl.float32, mfma)
     token = gl.arange(0, N, layout=gl.SliceLayout(0, mfma))
 
+    # A KV tile is [latent, token]: each token's 512 latent bytes (64 for RoPE)
+    # are contiguous, XOR-swizzled in 16-byte chunks by the token's phase. A key
+    # read (ds_read_b128) serves one chunk of tokens 0-3, 12-15, 20-23 and 24-27
+    # of 32 together. Sixteen phases put those tokens in 16 distinct chunks, one
+    # pass over the 64 LDS banks (eight phases left them two-way conflicted).
+    # RoPE rows are 64 bytes, four to a pass, so their phase steps every four
+    # tokens (one phase per token was four-way conflicted). The transposed V
+    # reads stay two-way conflicted: no chunk swizzle separates the 32 bytes of
+    # eight consecutive tokens that they serve together. The query-row kernel
+    # keeps eight phases and one RoPE phase per token, which measured 2-3%
+    # faster there with 4 requests of 50k tokens.
     shared: gl.constexpr = gl.SwizzledSharedLayout(
-        vec=16, per_phase=1, max_phase=8, order=[0, 1]
+        vec=16, per_phase=1, max_phase=16, order=[0, 1]
     )
     shared_pe: gl.constexpr = gl.SwizzledSharedLayout(
-        vec=16, per_phase=1, max_phase=4, order=[0, 1]
+        vec=16, per_phase=4, max_phase=4, order=[0, 1]
     )
     kv_load: gl.constexpr = gl.BlockedLayout([16, 1], [32, 2], [1, 4], [0, 1])
     pe_load: gl.constexpr = gl.BlockedLayout([16, 1], [4, 16], [1, 4], [0, 1])

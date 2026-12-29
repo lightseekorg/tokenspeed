@@ -20,9 +20,7 @@
 
 import pytest
 import torch
-from tokenspeed_kernel.ops.attention import dsv41
 
-from tokenspeed.runtime.execution.drafter.deepseek_v41_dspark import DeepseekV41DSpark
 from tokenspeed.runtime.execution.drafter.verify_feedback import VerifyFeedback
 
 
@@ -78,11 +76,15 @@ def test_invalid_batch_does_not_change_state():
 
 
 def make_drafter(device):
+    from tokenspeed.runtime.execution.drafter.deepseek_v41_dspark import (
+        DeepseekV41DSpark,
+    )
+
     # Model initialization requires weights and GPUs. Exercise the real
     # request-state and allocation methods with their existing tensor state.
     drafter = object.__new__(DeepseekV41DSpark)
     drafter.dp_local_graph = False
-    drafter.verify_feedback = None
+    drafter.adaptive_verify = None
     drafter._verify_budget_buffers = {}
     drafter.confidence_scores = torch.tensor(
         [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]], dtype=torch.float32, device=device
@@ -92,6 +94,8 @@ def make_drafter(device):
 
 
 def check_allocation(drafter, slots, history, expected):
+    from tokenspeed_kernel.ops.attention import dsv41
+
     device = drafter.confidence_scores.device
     history = torch.tensor(history, dtype=torch.float32, device=device)
     expected = torch.tensor(expected, dtype=torch.float32, device=device)

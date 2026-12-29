@@ -24,6 +24,7 @@
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel._triton import triton
+from tokenspeed_kernel.ops.attention.mha import OwnerHeads
 from tokenspeed_kernel.ops.communication._iris import (
     HEAP_HEADROOM_BYTES,
     MIN_HEAP_BYTES,
@@ -53,6 +54,7 @@ from tokenspeed_kernel.ops.communication._iris.muse_spark.all_to_all import (
     iris_a2a_heads_to_owners,
     iris_a2a_transpose_qkvg,
     iris_fused_a2a_transpose_qkvg_norm_rope,
+    iris_join_owner_heads,
 )
 from tokenspeed_kernel.ops.communication._iris.muse_spark.attntail import (
     iris_fused_lamport_allreduce_muse_attntail,
@@ -83,8 +85,9 @@ from tokenspeed_kernel.ops.communication._iris.reduce_scatter import (
     iris_pull_reduce_scatter,
 )
 from tokenspeed_kernel.ops.communication.iris import IrisAllReduce
+from tokenspeed_kernel.ops.layernorm import weightless_rmsnorm_gated_sigmoid
 from tokenspeed_kernel.ops.moe import gather_moe_routes
-from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.platform import current_platform, pdl_enabled
 
 if current_platform().is_cdna4:
     from tokenspeed_kernel_amd._extern import extern_compile_options
@@ -103,6 +106,12 @@ if current_platform().is_cdna4:
     )
 
 _MUSE_BOUNDARY_MAX_ROWS = 26
+# The extra three-stage mailbox costs 96 KiB per row on every rank.
+# Keep TP8 at 7.5 MiB for up to ten 8-row verification requests. Extending
+# to all 168 whole-shard rows would reserve 15.75 MiB even on smaller runs.
+# Projection through normalization was faster at 32–80 rows on MI355X.
+# Larger batches use the plain two-shot and a separate boundary.
+_MUSE_TP8_TWOSHOT_BOUNDARY_MAX_ROWS = 80
 _MUSE_WEIGHTED_BOUNDARY_MAX_ROWS = 25
 _MUSE_BOUNDARY_WIDTH = 8192
 # Workgroups that push each small-boundary row; one more waits and normalizes.
@@ -127,6 +136,9 @@ MUSE_PAYLOADS = ("bf16", "int8-block16")
 _MUSE_ROW_GATHER_PROGRAMS = 128
 _MUSE_TOPK = 8
 _MUSE_ROUTE_WIDTH = 4096
+# TP8 column-owned completion beat token-owner scatter and gather through
+# 64 rows in MI355X graph replay. Each extra row costs 366 KiB per rank.
+_MUSE_COLUMN_ROUTES_MAX_ROWS = 64
 _MUSE_EXPERTS = 256
 _MUSE_INTERMEDIATE = 4096
 # In an 8-rank gather of an 8192-token prefill's intermediate, 48-64
@@ -171,6 +183,52 @@ class MuseIrisState:
     The generic all-reduce retains its independent-output contract.
     Expert TP and EP use the same owned-row token cutoffs; each owner
     holds ceil(global rows / world size) rows, with padding masked.
+
+    Owned-row exit waits. Each owned-row reduce-scatter and row or MoE-input
+    gather waits at entry until every peer has launched it, so every peer has
+    finished its earlier launches, and with them its reads of this rank's
+    buffers. The exit wait only covers the source the launch itself reads:
+    with ``exit_wait=False`` a peer may still read that source after this
+    rank's launch returns, until the group's next collective passes its entry
+    wait. A decode layer writes nothing into the open source in that window
+    (P = producer buffer, H = its midpoint, S = pull scratch):
+
+        launch (source peers read)     local writes before the next launch
+        attention RS  P[:rows * 8192]  MoE packet P[H:]  (rows * 8192 <= H)
+        MoE-input AG  P[H:]            routed sum P[:rows * 4096], or route
+                                       staging, or the intermediate slice
+        route RS      route staging    owner norms; route staging is next
+                                       written by the next layer's experts
+        routed-sum RS P[:rows * 4096]  post-expert P[H:], next input S
+        row AG        S                o_proj P[:rows * 8192], tap P[H:]
+
+    The column-split expert exchange (``gather_expert_intermediate``, then
+    ``column_routed_rmsnorm_sum``) follows the MoE-input AG in place of the
+    route or routed-sum RS. Both wait at entry for every peer, so they close
+    the packet, and both keep their exit waits.
+
+    The residual boundary writes the next layer's input rows straight into S
+    (``acquire_owned_gather_source``) with write-through stores, so the row
+    gather neither stages them nor releases them before publishing.
+
+    So these five launches may skip their exit waits where
+    ``can_skip_owned_exit_waits`` holds; only the waits go, so the sums, their
+    order and the bits do not change. Rows may differ between launches: each
+    launch's entry orders it after every peer's previous one whatever the
+    rows. Flag counters: each launch adds one to its per-program counter at
+    entry, and a reduce-scatter that waits at exit adds one more (the gathers
+    wait at exit on a second flag block with the entry's epoch). Every rank
+    makes the same ``exit_wait`` choice for a launch, so the counters stay
+    equal across ranks; waits compare epochs modulo 2**32 and pass on any
+    epoch at or past their own. A forward's last owned-row collective keeps
+    its wait: ordinary reductions, gathers and later forwards write both
+    buffers before their own entry. The state records the source a launch
+    leaves open and raises if one of its own calls writes into it
+    (``_check_local_write``), so such a sequence fails on its first run or
+    capture instead of racing. Generic collectives the comm backend runs on
+    this group share the producer buffer and pull scratch without that
+    check: none may run between an exit-free launch and the group's next
+    owned-row collective.
     """
 
     @staticmethod
@@ -245,17 +303,17 @@ class MuseIrisState:
     def _twoshot_boundary_max_rows(
         max_numel: int, *, world_size: int, enable_lamport: bool
     ) -> int:
-        """Most rows the fused two-shot boundary serves (TP4 gfx950), or 0.
-
-        That is the Lamport two-shot's last whole-rows-a-rank count, if it is
-        past the one-shot boundary's rows.
-        """
-        if not (current_platform().is_cdna4 and world_size == 4 and enable_lamport):
+        """Last whole-row batch per rank in the fused two-shot window, or 0."""
+        if not (
+            current_platform().is_cdna4 and world_size in (4, 8) and enable_lamport
+        ):
             return 0
         two_shot = ProducerAllReduce.lamport_two_shot_capacity(
             max_numel, world_size=world_size, enable_lamport=enable_lamport
         )
         rows = two_shot // _MUSE_BOUNDARY_WIDTH // world_size * world_size
+        if world_size == 8:
+            rows = min(rows, _MUSE_TP8_TWOSHOT_BOUNDARY_MAX_ROWS)
         return rows if rows > _MUSE_BOUNDARY_MAX_ROWS else 0
 
     @staticmethod
@@ -314,15 +372,20 @@ class MuseIrisState:
     ) -> int:
         """Most tokens the column-owned expert TP8 route completion serves, or 0.
 
-        It replaces the Lamport two-shot all-reduce of the routes, so it
-        covers the same tokens.
+        Keep smaller heaps within their two-shot window. A full two-shot
+        heap also serves larger batches directly from route staging.
         """
         two_shot = ProducerAllReduce.lamport_two_shot_capacity(
             max_numel, world_size=world_size, enable_lamport=enable_lamport
         )
         if world_size != 8 or not owned_route_max_rows or not two_shot:
             return 0
-        return min(two_shot // (_MUSE_TOPK * _MUSE_ROUTE_WIDTH), owned_route_max_rows)
+        rows = two_shot // (_MUSE_TOPK * _MUSE_ROUTE_WIDTH)
+        # The column finisher uses the full two-shot limit to decide when
+        # to clear negative zero. Only a full heap may cross that limit.
+        if two_shot == ProducerAllReduce.LAMPORT_TWO_SHOT_MAX_ELEMENTS:
+            rows = max(rows, _MUSE_COLUMN_ROUTES_MAX_ROWS)
+        return min(rows, owned_route_max_rows)
 
     @staticmethod
     def _column_routes_words(max_rows: int, world_size: int) -> int:
@@ -444,12 +507,9 @@ class MuseIrisState:
         self.owned_gate: torch.Tensor | None = None
         # Expert TP stages raw routes separately from the producer buffer.
         self.owned_route_max_rows = owned_route_max_rows
-        # Expert TP8 completes routes on token owners, normalizes there and
-        # gathers the 8x smaller sums once the route all-reduce outgrows the
-        # Lamport two-shot (44 rows). Below that the all-reduce plus replicated
-        # norm stays faster (measured in 8-rank graph replay on MI350X). The
-        # start is tied to the two-shot capacity on purpose:
-        # retuning LAMPORT_TWO_SHOT_MAX_ELEMENTS means re-measuring it.
+        # Expert TP8 stages routes once they outgrow the Lamport two-shot.
+        # Both column and token owners can complete routes from this buffer.
+        # For the overlapping rows the model selects column owners first.
         self.route_scatter_min_rows: int | None = (
             self.reduction.lamport_two_shot_max_numel
             // (_MUSE_TOPK * _MUSE_ROUTE_WIDTH)
@@ -509,8 +569,8 @@ class MuseIrisState:
             self.intermediate_gather_flags,
             self.column_norm_flags,
         ) = buffers
-        # Expert TP8 decode batches below the reduce-scatter window complete
-        # each route's 512-column slice on its owner rank (see
+        # Small expert TP8 decode batches complete each route's 512-column
+        # slice on its owner rank (see
         # reduce_column_routed_rmsnorm_sum).
         self.column_routes_max_rows = self._column_routes_max_rows(
             all_reduce.producer_direct_max_numel,
@@ -591,6 +651,11 @@ class MuseIrisState:
         self.twoshot_boundary_max_rows = self._twoshot_boundary_max_rows(
             capacity, world_size=self.world_size, enable_lamport=enable_lamport
         )
+        # Byte range [begin, end) of this rank's symmetric storage that peers
+        # may still read: the source of the last owned-row collective launched
+        # without its exit wait, until the next one launches (see "Owned-row
+        # exit waits" above).
+        self._unfinished_peer_reads: tuple[int, int] | None = None
         self.twoshot_boundary_region: torch.Tensor | None = None
         self.twoshot_boundary_peers: tuple[int, ...] | None = None
         self.twoshot_boundary_sender_epochs: torch.Tensor | None = None
@@ -611,7 +676,9 @@ class MuseIrisState:
                 for address in peers.addresses[: self.world_size]
             )
             self.twoshot_boundary_sender_epochs = torch.zeros(
-                self.twoshot_boundary_max_rows, dtype=torch.int32, device=peers.device
+                4 * (self.twoshot_boundary_max_rows // self.world_size),
+                dtype=torch.int32,
+                device=peers.device,
             )
             # [owner][row slot], row slot < max rows / world size.
             self.twoshot_boundary_finisher_epochs = torch.zeros(
@@ -631,6 +698,9 @@ class MuseIrisState:
         """
         numel = tensor.numel()
         assert tensor.dtype == self.all_reduce.dtype and tensor.is_contiguous()
+        # Ordinary reductions write the producer buffer and pull scratch.
+        self._check_local_write(self.all_reduce.producer.data)
+        self._check_local_write(self.all_reduce.producer_pull.scratch)
         capacity = self.all_reduce.producer_direct_max_numel
         capacity -= capacity % (self.world_size * 8)
         assert capacity > 0 and numel % (self.world_size * 8) == 0
@@ -651,6 +721,10 @@ class MuseIrisState:
     ) -> tuple[torch.Tensor, ...]:
         """Consume consecutive producer views and return borrowed reduced views."""
         assert self.all_reduce.owns_outputs(tensors)
+        # The producer wrote these views; the pull also writes pull scratch.
+        for tensor in tensors:
+            self._check_local_write(tensor)
+        self._check_local_write(self.all_reduce.producer_pull.scratch)
         shapes = tuple(tuple(t.shape) for t in tensors)
         numel = sum(t.numel() for t in tensors)
         if numel % (self.world_size * 8):
@@ -672,6 +746,53 @@ class MuseIrisState:
             <= self.all_reduce.producer_direct_max_numel
         )
 
+    def can_skip_owned_exit_waits(self, rows: int) -> bool:
+        """Whether owned-row collectives of ``rows`` tokens may skip their exit waits.
+
+        True when the attention reduce-scatter's source, the producer prefix
+        of ``rows`` full rows, stays below the MoE packet and post-expert
+        region at the producer midpoint (see "Owned-row exit waits"). The
+        caller must also follow a decode layer's launch order and end the
+        forward with a waiting collective.
+        """
+        return (
+            self.can_use_owned_rows(rows)
+            and rows * _MUSE_BOUNDARY_WIDTH
+            <= self.all_reduce.producer_direct_max_numel // 2
+        )
+
+    @staticmethod
+    def _byte_span(tensor: torch.Tensor) -> tuple[int, int]:
+        """The bytes [begin, end) a strided view can touch."""
+        begin = tensor.data_ptr()
+        if tensor.numel() == 0:
+            return begin, begin
+        last = sum(
+            (size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride())
+        )
+        return begin, begin + (last + 1) * tensor.element_size()
+
+    def _check_local_write(self, tensor: torch.Tensor) -> None:
+        """Refuse a local write into the source peers may still read."""
+        reads = self._unfinished_peer_reads
+        if reads is None:
+            return
+        begin, end = self._byte_span(tensor)
+        if begin < reads[1] and reads[0] < end:
+            raise RuntimeError(
+                "an owned-row collective skipped its exit wait, and this rank "
+                "writes its source before the group's next collective; launch "
+                "that collective with exit_wait=True"
+            )
+
+    def _record_peer_reads(self, source: torch.Tensor, exit_wait: bool) -> None:
+        """Record what peers may still read once an owned-row launch returns.
+
+        Its entry wait orders it after every peer's previous launch, which
+        closes the source that launch left open.
+        """
+        self._unfinished_peer_reads = None if exit_wait else self._byte_span(source)
+
     def _int8_block16(self, payload: str) -> bool:
         """Whether an owned-row collective's payload travels as int8-block16.
 
@@ -688,6 +809,7 @@ class MuseIrisState:
         """Encode a contiguous BF16 payload into the int8-block16 buffers."""
         elements = tensor.numel()
         assert elements % PAYLOAD_BLOCK == 0 and elements <= self.payload_codes.numel()
+        self._check_local_write(self.payload_codes[:elements])
         encode_int8_block16[(triton.cdiv(elements, _MUSE_ENCODE_BLOCK),)](
             tensor,
             self.payload_codes,
@@ -703,7 +825,9 @@ class MuseIrisState:
         local_rows = triton.cdiv(rows, self.world_size)
         elements = local_rows * 18432
         assert elements <= self.all_reduce.producer_direct_max_numel
-        return self.all_reduce.producer.data[:elements].view(local_rows, 18432)
+        output = self.all_reduce.producer.data[:elements].view(local_rows, 18432)
+        self._check_local_write(output)
+        return output
 
     def all_to_all_transpose_qkvg(
         self, tensor: torch.Tensor, rows: int, *, payload: str, gate: bool
@@ -726,6 +850,8 @@ class MuseIrisState:
         int8_block16 = self._int8_block16(payload)
         if int8_block16:
             self._encode_payload(tensor)
+        # The exchange waits at exit.
+        self._record_peer_reads(tensor, True)
         width = (18432 if gate else 10240) // self.world_size
         output = torch.empty(
             (rows, width), dtype=tensor.dtype, device=self.all_reduce.device
@@ -748,6 +874,65 @@ class MuseIrisState:
         )
         return output
 
+    def can_return_owner_heads(self, rows: int) -> bool:
+        """Whether equal shards of QKVG and all heads fit in the producer."""
+        return (
+            self.world_size == 4
+            and rows % self.world_size == 0
+            and self.can_use_owned_rows(rows)
+            and rows // self.world_size * (18432 + _MUSE_BOUNDARY_WIDTH)
+            <= self.all_reduce.producer_direct_max_numel
+        )
+
+    def acquire_owner_heads(self, rows: int) -> OwnerHeads:
+        """Borrow a return destination after the QKVG transpose's exit wait.
+
+        On TP4 the QKVG projection and returned heads fit side by side in
+        the producer. Keep the projection's gate columns live until gating,
+        and consume the result before reusing the producer. The next
+        transpose must wait for every owner before the next peer store.
+        """
+        assert self.can_return_owner_heads(rows)
+        local_rows = rows // self.world_size
+        data = self.all_reduce.producer.data
+        start = local_rows * 18432
+        end = start + local_rows * _MUSE_BOUNDARY_WIDTH
+        assert end <= self.all_reduce.producer_direct_max_numel <= data.numel()
+        assert data.is_contiguous() and data.dtype == torch.bfloat16
+        heads = data[start:end].view(local_rows, _MUSE_BOUNDARY_WIDTH)
+        self._check_local_write(heads)
+        # Resolve from this invocation's live heap. Only the addresses,
+        # never the peer directory or a captured graph, travel to attention.
+        rank = self.all_reduce.rank_in_group
+        heaps = self.all_reduce.peers.addresses[: self.world_size]
+        column = rank * (_MUSE_BOUNDARY_WIDTH // self.world_size)
+        offset = heads.data_ptr() - heaps[rank] + column * heads.element_size()
+        addresses = tuple(base + offset for base in heaps)
+        assert len(set(addresses)) == self.world_size
+        assert all(p > 2**32 and p % 32 == 0 for p in addresses)
+        return OwnerHeads(addresses, heads, self._wait_owner_heads)
+
+    def _wait_owner_heads(self) -> None:
+        """Join the peer writes with the same two epochs as the return exchange."""
+        self._join_owner_heads(compile_only=False)
+        self._record_peer_reads(self.all_reduce.producer.data, True)
+
+    def _join_owner_heads(self, *, compile_only: bool) -> None:
+        args = (
+            self.row_gather_flags,
+            self.all_reduce.peers.addresses[: self.world_size],
+        )
+        options = dict(
+            RANK=self.all_reduce.rank_in_group,
+            NUM_WARPS=4,
+            WAIT_VMEM=self._arch.wait_vmem,
+            num_warps=4,
+        )
+        if compile_only:
+            iris_join_owner_heads.warmup(*args, grid=(1,), **options)
+        else:
+            iris_join_owner_heads[(_MUSE_ROW_GATHER_PROGRAMS,)](*args, **options)
+
     def prepare_owned_gate(self) -> None:
         """Allocate the token owners' gate buffer once, for every row count
         the owned-row layout serves.
@@ -758,11 +943,36 @@ class MuseIrisState:
         """
         if self.owned_gate is not None:
             return
+        # Startup's largest forward can exceed the owned-row capacity.
+        if self.world_size == 4:
+            self._join_owner_heads(compile_only=True)
         max_rows = self.all_reduce.producer_direct_max_numel // _MUSE_BOUNDARY_WIDTH
         self.owned_gate = torch.empty(
             (triton.cdiv(max_rows, self.world_size), _MUSE_BOUNDARY_WIDTH),
             dtype=torch.bfloat16,
             device=self.all_reduce.device,
+        )
+
+    def warmup_owner_head_gate(self, eps: float) -> None:
+        """Warm the gate on one local row of the initialized producer.
+
+        Triton specializes both inputs on whether their storage fits in
+        2 GiB. Other reservations can take the shared heap past that limit
+        even when the ordinary exchange and copied gate fit.
+        The TP4 gate uses 32 local heads of width 64.
+
+        Args:
+            eps: The attention layers' RMSNorm epsilon. It must match the
+                serving value because Triton specializes the kernel on it.
+        """
+        rows = _MUSE_OWNED_MIN_ROWS
+        if not self.can_return_owner_heads(rows):
+            return
+        projection = self.acquire_owned_qkvg_output(rows).view(-1, 4608)
+        heads = self.acquire_owner_heads(rows).output.view(-1, 2048)
+        out = self.acquire_owned_gate(rows).view(-1, 2048)
+        weightless_rmsnorm_gated_sigmoid(
+            heads[:1], projection[:1, 2560:], 32, 64, eps, pdl_enabled(), out=out[:1]
         )
 
     def acquire_owned_gate(self, rows: int) -> torch.Tensor:
@@ -822,7 +1032,10 @@ class MuseIrisState:
             )
         assert heads.device == self.all_reduce.device
         source = self.all_reduce.producer.data[: rows * width].view(rows, width)
+        self._check_local_write(source)
         source.copy_(heads)
+        # The exchange waits at exit.
+        self._record_peer_reads(source, True)
         local_rows = triton.cdiv(rows, self.world_size)
         output = torch.empty(
             (local_rows, _MUSE_BOUNDARY_WIDTH),
@@ -889,6 +1102,8 @@ class MuseIrisState:
         int8_block16 = self._int8_block16(payload)
         if int8_block16:
             self._encode_payload(tensor)
+        # The exchange waits at exit.
+        self._record_peer_reads(tensor, True)
         outputs = tuple(
             torch.empty(
                 (rows, width // self.world_size),
@@ -925,64 +1140,117 @@ class MuseIrisState:
         assert self.can_use_owned_rows(rows) and width == _MUSE_BOUNDARY_WIDTH
         local_rows = triton.cdiv(rows, self.world_size)
         start = self.all_reduce.producer_direct_max_numel // 2
-        return self.all_reduce.producer.data[start : start + local_rows * width].view(
+        output = self.all_reduce.producer.data[start : start + local_rows * width].view(
             local_rows, width
         )
+        self._check_local_write(output)
+        return output
 
     def reduce_scatter_owned_rows(
-        self, tensor: torch.Tensor, *, payload: str
+        self, tensor: torch.Tensor, *, payload: str, exit_wait: bool
     ) -> torch.Tensor:
-        """Reduce full BF16 rows and finish all peer reads before returning.
+        """Reduce full BF16 rows onto their token owners.
 
-        ``payload`` (MUSE_PAYLOADS) is the encoding peers pull.
+        ``payload`` (MUSE_PAYLOADS) is the encoding peers pull. ``exit_wait``
+        finishes every peer's reads of the producer rows before returning;
+        without it see "Owned-row exit waits" (BF16 payloads only).
         """
         rows, width = tensor.shape
         assert self.can_use_owned_rows(rows) and width in (4096, 8192)
         assert tensor.is_contiguous() and tensor.dtype == torch.bfloat16
         assert tensor.device == self.all_reduce.device
         int8_block16 = self._int8_block16(payload)
+        source = self.all_reduce.producer.data[: tensor.numel()]
         if int8_block16:
             self._encode_payload(tensor)
-        elif tensor.data_ptr() != self.all_reduce.producer.data.data_ptr():
-            self.all_reduce.producer.data[: tensor.numel()].copy_(tensor.view(-1))
+        else:
+            # Also when a producer wrote the rows in place: its write must not
+            # have overwritten a source peers may still read.
+            self._check_local_write(source)
+            if tensor.data_ptr() != source.data_ptr():
+                source.copy_(tensor.view(-1))
         return self._pull_reduce_scatter(
-            rows, width, int8_block16=int8_block16, writes_through=False
+            rows,
+            width,
+            int8_block16=int8_block16,
+            writes_through=False,
+            exit_wait=exit_wait,
         )
 
     def _pull_reduce_scatter(
-        self, rows: int, width: int, *, int8_block16: bool, writes_through: bool
+        self,
+        rows: int,
+        width: int,
+        *,
+        int8_block16: bool,
+        writes_through: bool,
+        exit_wait: bool,
     ) -> torch.Tensor:
         """Reduce producer BF16 rows, or their int8-block16 payload, to owners.
 
-        Each token owner receives its rows' sums in pull scratch.
+        Each token owner receives its rows' sums in pull scratch. The sums are
+        stored after the entry wait, when no peer reads this rank's scratch.
         """
+        if int8_block16 and not exit_wait:
+            raise ValueError("int8-block16 reduce-scatters wait at exit")
+        self._record_peer_reads(
+            self.all_reduce.producer.data[: rows * width], exit_wait
+        )
         local_rows = triton.cdiv(rows, self.world_size)
         output = self.all_reduce.producer_pull.scratch[: local_rows * width].view(
             local_rows, width
         )
+        self._launch_pull_reduce_scatter(
+            output,
+            rows,
+            width,
+            int8_block16=int8_block16,
+            writes_through=writes_through,
+            exit_wait=exit_wait,
+            compile_only=False,
+        )
+        return output
+
+    def _launch_pull_reduce_scatter(
+        self,
+        output: torch.Tensor,
+        rows: int,
+        width: int,
+        *,
+        int8_block16: bool,
+        writes_through: bool,
+        exit_wait: bool,
+        compile_only: bool,
+    ) -> None:
+        kernel = iris_pull_reduce_scatter
         programs = (
             _MUSE_INT8_SCATTER_PROGRAMS if int8_block16 else _MUSE_ROW_SCATTER_PROGRAMS
         )
-        iris_pull_reduce_scatter[(programs,)](
+        args = (
             self.payload_codes if int8_block16 else self.all_reduce.producer.data,
             self.payload_scales if int8_block16 else None,
             output,
             self.payload_scatter_flags if int8_block16 else self.row_scatter_flags,
             self.all_reduce.peers.addresses[: self.world_size],
-            ROWS=rows,
+            rows,
+        )
+        options = dict(
             RANK=self.all_reduce.rank_in_group,
             WIDTH=width,
             # One int8-block16 tile moves the bytes of a 2048-element BF16 one.
             BLOCK=4096 if int8_block16 else 2048,
             PROGRAMS=programs,
             NUM_WARPS=4,
-            EXIT_BARRIER=True,
+            EXIT_BARRIER=exit_wait,
             PRODUCER_WRITES_THROUGH=writes_through,
             INT8_BLOCK16=int8_block16,
             num_warps=4,
             WAIT_VMEM=self._arch.wait_vmem,
         )
-        return output
+        if compile_only:
+            kernel.warmup(*args, grid=(1,), **options)
+        else:
+            kernel[(programs,)](*args, **options)
 
     def acquire_owned_route_input(self, rows: int) -> torch.Tensor:
         """Borrow BF16 ``[rows * 8, 4096]`` route staging for an expert producer.
@@ -991,10 +1259,17 @@ class MuseIrisState:
         then skips staging.
         """
         assert 0 < rows <= self.owned_route_max_rows
-        return self.owned_route_input[:rows].view(rows * _MUSE_TOPK, _MUSE_ROUTE_WIDTH)
+        staged = self.owned_route_input[:rows]
+        self._check_local_write(staged)
+        return staged.view(rows * _MUSE_TOPK, _MUSE_ROUTE_WIDTH)
 
     def reduce_scatter_owned_routes(
-        self, routes: torch.Tensor, route_map: torch.Tensor | None, rows: int
+        self,
+        routes: torch.Tensor,
+        route_map: torch.Tensor | None,
+        rows: int,
+        *,
+        exit_wait: bool,
     ) -> torch.Tensor:
         """Sum expert TP route partials onto token owners before route norms.
 
@@ -1003,12 +1278,15 @@ class MuseIrisState:
         and contiguous; an ``acquire_owned_route_input`` view skips staging, other
         overlapping sources are rejected. Returns borrowed BF16 ``[ceil(rows/P), 8, 4096]``
         routes with zero padding rows; consume them before the next call.
+        ``exit_wait`` finishes peers' reads of the route staging before
+        returning; without it see "Owned-row exit waits".
         """
         assert 0 < rows <= self.owned_route_max_rows
         assert (
             routes.dtype == torch.bfloat16 and routes.device == self.all_reduce.device
         )
         staged = self.owned_route_input[:rows]
+        self._check_local_write(staged)
         if route_map is None:
             assert routes.is_contiguous() and routes.numel() == staged.numel()
             if routes.data_ptr() != staged.data_ptr():
@@ -1024,26 +1302,47 @@ class MuseIrisState:
                 routes, route_map, rows, _MUSE_TOPK, _MUSE_ROUTE_WIDTH, output=staged
             )
         output = self.owned_route_output[: triton.cdiv(rows, self.world_size)]
-        # Partition whole tokens: all eight routes must reach the same owner.
-        iris_pull_reduce_scatter[(_MUSE_ROW_SCATTER_PROGRAMS,)](
+        self._record_peer_reads(staged, exit_wait)
+        self._launch_route_scatter(
+            staged, output, rows, exit_wait=exit_wait, compile_only=False
+        )
+        return output
+
+    def _launch_route_scatter(
+        self,
+        staged: torch.Tensor,
+        output: torch.Tensor,
+        rows: int,
+        *,
+        exit_wait: bool,
+        compile_only: bool,
+    ) -> None:
+        kernel = iris_pull_reduce_scatter
+        args = (
             staged,
             None,
             output,
             self.owned_route_scatter_flags,
             self.all_reduce.peers.addresses[: self.world_size],
-            ROWS=rows,
+            rows,
+        )
+        # Partition whole tokens: all eight routes must reach the same owner.
+        options = dict(
             RANK=self.all_reduce.rank_in_group,
             WIDTH=_MUSE_TOPK * _MUSE_ROUTE_WIDTH,
             BLOCK=2048,
             PROGRAMS=_MUSE_ROW_SCATTER_PROGRAMS,
             NUM_WARPS=4,
-            EXIT_BARRIER=True,
+            EXIT_BARRIER=exit_wait,
             PRODUCER_WRITES_THROUGH=False,
             INT8_BLOCK16=False,
             num_warps=4,
             WAIT_VMEM=self._arch.wait_vmem,
         )
-        return output
+        if compile_only:
+            kernel.warmup(*args, grid=(1,), **options)
+        else:
+            kernel[(_MUSE_ROW_SCATTER_PROGRAMS,)](*args, **options)
 
     def reduce_scatter_owned_routed_rmsnorm_sum(
         self,
@@ -1057,12 +1356,15 @@ class MuseIrisState:
         weight_offset: float,
         *,
         payload: str,
+        exit_wait: bool,
     ) -> torch.Tensor | None:
         """Normalize and weight expert routes, then reduce to this rank's rows.
 
         Expert inputs must not overlap the shared producer buffer. The result
         borrows pull scratch until the next producer or collective call.
-        ``payload`` (MUSE_PAYLOADS) is the encoding peers pull.
+        ``payload`` (MUSE_PAYLOADS) is the encoding peers pull. ``exit_wait``
+        finishes peers' reads of the weighted sums before returning; without
+        it see "Owned-row exit waits".
         """
         if not (
             num_tokens >= 192
@@ -1095,6 +1397,8 @@ class MuseIrisState:
             for value in (routes, route_map, route_weights, norm_weight)
         ), "expert inputs must not alias the owned routed-sum prefix"
         int8_block16 = self._int8_block16(payload)
+        if not int8_block16:
+            self._check_local_write(self.all_reduce.producer.data[: num_tokens * 4096])
         # With int8-block16 the sum writes the payload codes and scales itself
         # (the pulls read only those), saving the BF16 rows' store and the
         # separate encode; its ordinary stores publish with release ordering.
@@ -1120,6 +1424,7 @@ class MuseIrisState:
             4096,
             int8_block16=int8_block16,
             writes_through=not int8_block16,
+            exit_wait=exit_wait,
         )
 
     def can_gather_expert_intermediate(self, rows: int) -> bool:
@@ -1148,6 +1453,8 @@ class MuseIrisState:
         Write them on the stream of the next ``gather_expert_intermediate``.
         """
         assert self.can_gather_expert_intermediate(rows)
+        self._check_local_write(self.intermediate_slice)
+        self._check_local_write(self.intermediate_slice_scales)
         return self.intermediate_slice, self.intermediate_slice_scales
 
     def gather_expert_intermediate(
@@ -1174,6 +1481,9 @@ class MuseIrisState:
             dtype=torch.uint8,
             device=device,
         )
+        # Its entry waits for every peer, which closes a source the previous
+        # owned-row launch left open (the MoE-input packet); it waits at exit.
+        self._record_peer_reads(self.intermediate_slice, True)
         self._launch_intermediate_gather(
             routes.sorted_ids,
             routes.num_valid_ids,
@@ -1220,6 +1530,8 @@ class MuseIrisState:
             dtype=torch.bfloat16,
             device=self.all_reduce.device,
         )
+        # Waits for every peer before and after its exchange, as above.
+        self._record_peer_reads(self.route_partial_squares, True)
         self._launch_column_norm(
             routes,
             route_weights,
@@ -1349,13 +1661,40 @@ class MuseIrisState:
         else:
             kernel[(_MUSE_COLUMN_NORM_PROGRAMS,)](*args, **options)
 
+    def acquire_owned_gather_source(self, rows: int) -> torch.Tensor:
+        """Borrow the pull-scratch rows ``all_gather_owned_rows`` gathers from.
+
+        BF16 ``[ceil(rows / world_size), 8192]``: a producer that writes this
+        rank's rows here, with write-through stores, saves the gather its
+        staging copy and lets it skip the release
+        (``producer_writes_through=True``). Write it on the stream of the
+        next gather, after the previous collective's result in pull scratch
+        has been consumed.
+        """
+        assert self.can_use_owned_rows(rows)
+        local_rows = triton.cdiv(rows, self.world_size)
+        source = self.all_reduce.producer_pull.scratch[
+            : local_rows * _MUSE_BOUNDARY_WIDTH
+        ].view(local_rows, _MUSE_BOUNDARY_WIDTH)
+        self._check_local_write(source)
+        return source
+
     def all_gather_owned_rows(
         self,
         tensor: torch.Tensor,
         rows: int,
         producer_writes_through: bool,
+        *,
+        exit_wait: bool,
     ) -> torch.Tensor:
-        """Gather each rank's BF16 token rows into complete projection inputs."""
+        """Gather each rank's BF16 token rows into complete projection inputs.
+
+        A symmetric source is gathered in place; anything else is staged in
+        pull scratch first. ``exit_wait`` finishes every peer's reads of this
+        rank's rows before returning. Without it the rows must lie in pull
+        scratch, which the output projection that follows does not write
+        (see "Owned-row exit waits").
+        """
         assert self.can_use_owned_rows(rows)
         local_rows = triton.cdiv(rows, self.world_size)
         assert tensor.shape == (local_rows, _MUSE_BOUNDARY_WIDTH)
@@ -1363,66 +1702,102 @@ class MuseIrisState:
         assert tensor.device == self.all_reduce.device
         pointer = tensor.data_ptr()
         size = tensor.numel() * tensor.element_size()
-        symmetric = any(
-            buffer.data_ptr() <= pointer
-            and pointer + size <= buffer.data_ptr() + buffer.numel() * 2
-            for buffer in (
-                self.all_reduce.producer.data,
-                self.all_reduce.producer_pull.scratch,
+
+        def within(buffer: torch.Tensor) -> bool:
+            return (
+                buffer.data_ptr() <= pointer
+                and pointer + size <= buffer.data_ptr() + buffer.numel() * 2
             )
-        )
-        if not symmetric:
-            staging = self.all_reduce.producer_pull.scratch[: tensor.numel()].view_as(
-                tensor
-            )
+
+        scratch = self.all_reduce.producer_pull.scratch
+        if within(self.all_reduce.producer.data):
+            if not exit_wait:
+                raise ValueError(
+                    "an owned-row gather without its exit wait must read pull "
+                    "scratch, not the producer buffer"
+                )
+        elif not within(scratch):
+            staging = scratch[: tensor.numel()].view_as(tensor)
+            self._check_local_write(staging)
             staging.copy_(tensor)
             tensor = staging
             producer_writes_through = False
+        self._record_peer_reads(tensor, exit_wait)
         output = torch.empty(
             (rows, _MUSE_BOUNDARY_WIDTH),
             dtype=tensor.dtype,
             device=self.all_reduce.device,
         )
-        iris_pull_allgather_rows[(_MUSE_ROW_GATHER_PROGRAMS,)](
+        self._launch_row_gather(
             tensor,
+            output,
+            rows,
+            producer_writes_through=producer_writes_through,
+            exit_wait=exit_wait,
+            compile_only=False,
+        )
+        return output
+
+    def _launch_row_gather(
+        self,
+        source: torch.Tensor,
+        output: torch.Tensor,
+        rows: int,
+        *,
+        producer_writes_through: bool,
+        exit_wait: bool,
+        compile_only: bool,
+    ) -> None:
+        kernel = iris_pull_allgather_rows
+        args = (
+            source,
             output,
             self.row_gather_flags,
             self.all_reduce.peers.addresses[: self.world_size],
             rows,
+        )
+        options = dict(
             RANK=self.all_reduce.rank_in_group,
-            WIDTH=tensor.shape[1],
+            WIDTH=source.shape[1],
             PRODUCER_WRITES_THROUGH=producer_writes_through,
+            EXIT_BARRIER=exit_wait,
             FLAG_ROWS=_MUSE_ROW_GATHER_PROGRAMS,
             BLOCK=2048,
             NUM_WARPS=4,
             num_warps=4,
             WAIT_VMEM=self._arch.wait_vmem,
         )
-        return output
+        if compile_only:
+            kernel.warmup(*args, grid=(1,), **options)
+        else:
+            kernel[(_MUSE_ROW_GATHER_PROGRAMS,)](*args, **options)
 
     def all_gather_owned_stream_bf16(
         self, stream: torch.Tensor, rows: int
     ) -> torch.Tensor:
         """Round each rank's FP32 residual rows to BF16 and gather full rows.
 
-        The rounded rows are written straight into pull scratch, so the
-        gather skips the staging copy it makes for a separate BF16 tensor.
-        ``stream`` must not alias pull scratch. Returns independent
-        ``[rows, 8192]`` BF16 storage.
+        The rounded rows are written straight into the post-expert region of
+        the producer buffer, so the gather skips the staging copy it makes for
+        a separate BF16 tensor, and a row gather that skipped its exit wait
+        may still be read from pull scratch meanwhile. This gather waits at
+        exit: a draft's capture sink may run another collective on the group
+        next. ``stream`` must not alias the post-expert region. Returns
+        independent ``[rows, 8192]`` BF16 storage.
         """
         assert self.can_use_owned_rows(rows)
         local_rows = triton.cdiv(rows, self.world_size)
         assert stream.shape == (local_rows, _MUSE_BOUNDARY_WIDTH)
         assert stream.dtype == torch.float32 and stream.is_contiguous()
         assert stream.device == self.all_reduce.device
-        staging = self.all_reduce.producer_pull.scratch[: stream.numel()]
+        staging = self.acquire_owned_post_expert_output(rows, _MUSE_BOUNDARY_WIDTH)
         begin, size = staging.data_ptr(), staging.numel() * staging.element_size()
         assert (
             stream.data_ptr() + stream.numel() * stream.element_size() <= begin
             or begin + size <= stream.data_ptr()
         ), "the FP32 stream must not alias its BF16 staging"
-        staging = staging.view(local_rows, _MUSE_BOUNDARY_WIDTH).copy_(stream)
-        return self.all_gather_owned_rows(staging, rows, False)
+        staging.copy_(stream)
+        return self.all_gather_owned_rows(staging, rows, False, exit_wait=True)
 
     def gather_owned_moe_inputs(
         self,
@@ -1431,10 +1806,17 @@ class MuseIrisState:
         weights: torch.Tensor,
         rows: int,
         valid_rows: int,
+        *,
+        exit_wait: bool,
     ) -> tuple[
         torch.Tensor | tuple[torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor
     ]:
-        """Gather pre-expert activations, expert IDs, and weights in one packed buffer."""
+        """Gather pre-expert activations, expert IDs, and weights in one packed buffer.
+
+        The packet is staged in the producer buffer's post-expert region.
+        ``exit_wait`` finishes peers' reads of it before returning; without
+        it see "Owned-row exit waits".
+        """
         assert self.can_use_owned_rows(rows)
         local_rows = triton.cdiv(rows, self.world_size)
         assert valid_rows == min(
@@ -1473,8 +1855,8 @@ class MuseIrisState:
         assert all(value.is_contiguous() for value in (data, ids, weights))
         packet_bytes = 2240 if quantized else 8256
         byte_count = local_rows * packet_bytes
-        # A completed pull proves all old producer-input reads have finished;
-        # peers may still read its scratch until the next synchronization.
+        # The previous collective either waited at exit or read another region
+        # (the acquire checks), so no peer still reads the packet region.
         packet = self.acquire_owned_post_expert_output(rows, 8192).view(torch.uint8)
         packet = packet.reshape(-1)[:byte_count]
         packet_begin, packet_end = packet.data_ptr(), packet.data_ptr() + byte_count
@@ -1503,24 +1885,141 @@ class MuseIrisState:
             NUM_WARPS=4,
             num_warps=4,
         )
-        iris_pull_allgather_moe_inputs[(_MUSE_ROW_GATHER_PROGRAMS,)](
+        self._record_peer_reads(packet, exit_wait)
+        self._launch_moe_input_gather(
             packet,
             output.view(torch.uint8),
             output_scales,
             output_ids.view(torch.uint8),
             output_weights.view(torch.uint8),
+            rows,
+            quantized=quantized,
+            exit_wait=exit_wait,
+            compile_only=False,
+        )
+        return result, output_ids, output_weights
+
+    @staticmethod
+    def _moe_input_gather_num_warps(world_size: int, *, quantized: bool) -> int:
+        # At 16 bytes per lane, two subgroups cover the 2048-byte tile.
+        # Four repeat the peer loads but still help some TP8 BF16 batches.
+        return 2 if world_size == 4 or (world_size == 8 and quantized) else 4
+
+    def _launch_moe_input_gather(
+        self,
+        packet: torch.Tensor,
+        output: torch.Tensor,
+        output_scales: torch.Tensor,
+        output_ids: torch.Tensor,
+        output_weights: torch.Tensor,
+        rows: int,
+        *,
+        quantized: bool,
+        exit_wait: bool,
+        compile_only: bool,
+    ) -> None:
+        kernel = iris_pull_allgather_moe_inputs
+        args = (
+            packet,
+            output,
+            output_scales,
+            output_ids,
+            output_weights,
             self.row_gather_flags,
             self.all_reduce.peers.addresses[: self.world_size],
             rows,
+        )
+        num_warps = self._moe_input_gather_num_warps(
+            self.world_size, quantized=quantized
+        )
+        options = dict(
             RANK=self.all_reduce.rank_in_group,
             QUANTIZED=quantized,
+            EXIT_BARRIER=exit_wait,
             FLAG_ROWS=_MUSE_ROW_GATHER_PROGRAMS,
             BLOCK=2048,
-            NUM_WARPS=4,
-            num_warps=4,
+            NUM_WARPS=num_warps,
+            num_warps=num_warps,
             WAIT_VMEM=self._arch.wait_vmem,
         )
-        return result, output_ids, output_weights
+        if compile_only:
+            kernel.warmup(*args, grid=(1,), **options)
+        else:
+            kernel[(_MUSE_ROW_GATHER_PROGRAMS,)](*args, **options)
+
+    def warmup_owned_exit_free(self) -> None:
+        """Compile the owned-row collectives' exit-free variants without running them.
+
+        Only decode (and verify) layers skip the exit waits, and startup's
+        warm prefill takes the waiting variants; decode capture may not reach
+        the owned-row window, so the first such batch would compile them while
+        peers wait at entry. Covers each launch ``exit_wait=False`` reaches:
+        the attention (8192) and expert (4096) reduce-scatters, the routed-sum
+        one with its write-through producer, the expert TP route
+        reduce-scatter, the BF16 and MXFP4 MoE-input gathers, and the row
+        gather with and without a write-through source.
+        """
+        rows = _MUSE_OWNED_MIN_ROWS
+        if not self.can_skip_owned_exit_waits(rows):
+            return
+        device = self.all_reduce.device
+        local_rows = triton.cdiv(rows, self.world_size)
+        scratch = self.all_reduce.producer_pull.scratch
+        for width, writes_through in ((8192, False), (4096, False), (4096, True)):
+            self._launch_pull_reduce_scatter(
+                scratch[: local_rows * width].view(local_rows, width),
+                rows,
+                width,
+                int8_block16=False,
+                writes_through=writes_through,
+                exit_wait=False,
+                compile_only=True,
+            )
+        if self.owned_route_max_rows >= rows:
+            self._launch_route_scatter(
+                self.owned_route_input[:rows],
+                self.owned_route_output[:local_rows],
+                rows,
+                exit_wait=False,
+                compile_only=True,
+            )
+        packet = self.acquire_owned_post_expert_output(rows, 8192).view(torch.uint8)
+        routes = torch.empty((2, rows, 8), dtype=torch.int32, device=device)
+        for quantized in (False, True):
+            output = torch.empty(
+                (rows, 2048 if quantized else 8192), dtype=torch.uint8, device=device
+            )
+            output_scales = (
+                torch.empty(
+                    (triton.cdiv(rows, 32), 4096), dtype=torch.uint8, device=device
+                ).T
+                if quantized
+                else output
+            )
+            self._launch_moe_input_gather(
+                packet.reshape(-1),
+                output,
+                output_scales,
+                routes[0].view(torch.uint8),
+                routes[1].view(torch.uint8),
+                rows,
+                quantized=quantized,
+                exit_wait=False,
+                compile_only=True,
+            )
+        source = self.acquire_owned_gather_source(rows)
+        output = torch.empty(
+            (rows, _MUSE_BOUNDARY_WIDTH), dtype=torch.bfloat16, device=device
+        )
+        for writes_through in (False, True):
+            self._launch_row_gather(
+                source,
+                output,
+                rows,
+                producer_writes_through=writes_through,
+                exit_wait=False,
+                compile_only=True,
+            )
 
     def _twoshot_boundary_serves(self, rows: int) -> bool:
         """Whether the fused two-shot boundary takes rows.
@@ -1922,7 +2421,9 @@ class MuseIrisState:
         if compile_only:
             kernel.warmup(*args, grid=(1,), **options)
         else:
-            kernel[(2 * rows,)](*args, **options)
+            # Four 2048-element senders cover each shard row on every rank.
+            senders = 4 * (rows // self.world_size)
+            kernel[(senders + rows,)](*args, **options)
 
     def _sliding_attention_config(
         self,
@@ -2450,7 +2951,6 @@ class MuseIrisState:
             weight_offset=weight_offset,
             block=block,
             num_warps=num_warps,
-            WAIT_STORES=self._arch.wait_stores,
         )
         return self.gather.output[: num_tokens * width].view(num_tokens, width)
 
@@ -2479,7 +2979,9 @@ class MuseIrisState:
         applies the routed RMSNorm (gain first; inverse RMS bitwise equal to
         the portable kernel's) and the weighted route sum (within one BF16 ULP
         of the portable kernel's). Returns independent BF16 ``[rows, 4096]``,
-        equal on every rank.
+        equal on every rank. The final BF16 sum retains the sign of zero
+        through the two-shot window. Above it, negative zero becomes
+        positive zero to match the token-owner gather.
         """
         rows = route_weights.shape[0]
         assert self.can_reduce_column_routed_rmsnorm_sum(rows)
@@ -2518,7 +3020,7 @@ class MuseIrisState:
         return output
 
     def can_reduce_scatter_routed_rmsnorm_sum_all_gather(self, rows: int) -> bool:
-        """Whether expert TP8 completes ``rows`` tokens' routes on their owners.
+        """Whether expert TP8 can complete ``rows`` tokens' routes on their owners.
 
         Depends only on the row count and prepared capacity, so every rank
         decides alike; a producer may then write into
@@ -2562,7 +3064,9 @@ class MuseIrisState:
             value.device == self.all_reduce.device
             for value in (route_weights, norm_weight)
         )
-        owned = self.reduce_scatter_owned_routes(routes, None, rows)
+        # The Lamport mailbox gather that follows has no entry wait, so this
+        # reduce-scatter waits at exit for peers' reads of the route input.
+        owned = self.reduce_scatter_owned_routes(routes, None, rows, exit_wait=True)
         output = torch.empty(
             (rows, _MUSE_ROUTE_WIDTH),
             dtype=torch.bfloat16,
@@ -2951,7 +3455,6 @@ class MuseIrisState:
                 + self.all_reduce.rank_in_group * local_width * local.element_size()
             ),
             num_warps=8,
-            WAIT_STORES=self._arch.wait_stores,
         )
         return packed, scales
 
@@ -2998,6 +3501,14 @@ def prepare_muse_communication(
     if capacity * torch.bfloat16.itemsize > 2**31 - 1:
         raise ValueError(
             f"Muse producer capacity of {capacity} BF16 elements exceeds the "
+            f"{2**31 - 1} bytes 32-bit buffer offsets address"
+        )
+    # Route reduce-scatter uses the same 32-bit byte offsets into a
+    # separate BF16 buffer, with all routes for one token in each row.
+    route_elements = owned_route_max_rows * _MUSE_TOPK * _MUSE_ROUTE_WIDTH
+    if route_elements * torch.bfloat16.itemsize > 2**31 - 1:
+        raise ValueError(
+            f"Muse route capacity of {owned_route_max_rows} rows exceeds the "
             f"{2**31 - 1} bytes 32-bit buffer offsets address"
         )
     size = MuseIrisState.heap_bytes(

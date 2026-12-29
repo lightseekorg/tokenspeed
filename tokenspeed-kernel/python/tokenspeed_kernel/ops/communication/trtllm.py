@@ -25,7 +25,12 @@ from ctypes import c_void_p
 
 import torch
 import torch.distributed as dist
-from tokenspeed_kernel.ops.quantization import quantize_fp8
+from tokenspeed_kernel.ops.communication.allreduce_fusion import DeferredExpertRows
+from tokenspeed_kernel.ops.quantization import (
+    MXFP8Rows,
+    mxfp8_swizzled_scale_count,
+    quantize_fp8,
+)
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.registry import ErrorClass, error_fn, register_kernel
 from tokenspeed_kernel.signature import format_signatures
@@ -91,6 +96,8 @@ __all__ = [
     "group_spans_nodes",
     "armed_workspace_hidden_dim",
     "ensure_workspace_initialized",
+    "mnnvl_graph_workspace",
+    "pin_mnnvl_graph_workspace",
     "MNNVL_TWOSHOT_MAX_TOKEN",
 ]
 
@@ -113,6 +120,8 @@ trtllm_workspace_all_gather_serves = error_fn
 trtllm_workspace_allreduce = error_fn
 armed_workspace_hidden_dim = error_fn
 ensure_workspace_initialized = error_fn
+mnnvl_graph_workspace = error_fn
+pin_mnnvl_graph_workspace = error_fn
 group_spans_nodes = error_fn
 allreduce_residual_attnres_combine = error_fn
 allreduce_lane_latent_norm = error_fn
@@ -477,6 +486,25 @@ if current_platform().is_nvidia:
 
     _workspace_managers: dict[tuple[int, ...], TrtllmFusionWorkspaceManager] = {}
 
+    def mnnvl_graph_workspace() -> list[int] | None:
+        """Return the current world group MnnvlCommArgs, if a workspace exists."""
+        manager = _workspace_managers.get(tuple(range(dist.get_world_size())))
+        if manager is None or manager.mnnvl_workspace is None:
+            return None
+        ws = manager.mnnvl_workspace
+        return [
+            ws.multicast_ptr,
+            ws.local_ptr,
+            ws.buffer_flags.data_ptr(),
+            ws.peer_ptrs.data_ptr(),
+        ]
+
+    def pin_mnnvl_graph_workspace(pointers: list[int]) -> None:
+        """Prevent growth after verifying the addresses referenced by restored graphs."""
+        if mnnvl_graph_workspace() != pointers:
+            raise ValueError("MNNVL workspace changed before prefill graph restore")
+        _workspace_managers[tuple(range(dist.get_world_size()))].graph_consumed = True
+
     def _manager_for_group(group: dist.ProcessGroup) -> TrtllmFusionWorkspaceManager:
         """One fusion-workspace manager per distinct rank set.
 
@@ -739,7 +767,11 @@ if current_platform().is_nvidia:
         return int(manager.hidden_dim) if manager.initialized else 0
 
     def supports_allreduce_mhc_post_norm(
-        x: torch.Tensor, norm_weight: torch.Tensor, group: dist.ProcessGroup
+        x: torch.Tensor,
+        norm_weight: torch.Tensor,
+        group: dist.ProcessGroup,
+        *,
+        routed_top_k: int | None = None,
     ) -> bool:
         """Admit an anticipated producer output and target norm storage for fusion.
 
@@ -748,7 +780,8 @@ if current_platform().is_nvidia:
         with the same layout. Neither tensor's values are read or retained.
         HC residual/coefficient formats are a fixed producer contract,
         validated at execution. The group's configuration and workspace must
-        remain fixed between admission and execution.
+        remain fixed between admission and execution. With routed_top_k,
+        check that the collective can also finalize that many expert rows.
         """
         if (
             not x.is_cuda
@@ -763,27 +796,26 @@ if current_platform().is_nvidia:
             or not 0 < x.shape[0] <= MNNVL_TWOSHOT_MAX_TOKEN
         ):
             return False
-        manager = _manager_for_group(group)
+        return _supports_mhc(_manager_for_group(group), x.shape[0], routed_top_k)
+
+    def _supports_mhc(manager, rows: int, routed_top_k: int | None) -> bool:
         ws = manager.mnnvl_workspace
-        if (
-            not manager.initialized
-            or manager.world_size not in _MNNVL_SUPPORTED_WORLD_SIZES
-            or manager.use_fp32_lamport
-            or ws is None
-            or not ws.supports(
-                x.shape[0],
-                x.shape[1],
-                x.dtype,
-                manager.world_size,
-                AllReduceFusionPattern.kAllReduce,
-                use_oneshot=ws.resolve_use_oneshot(x.shape[0], None, x.shape[1]),
-            )
-        ):
+        if not manager.initialized or manager.use_fp32_lamport or ws is None:
             return False
-        return True
+        if routed_top_k is not None:
+            return routed_top_k == 6 and ws.supports_routed_mhc(
+                rows, manager.world_size
+            )
+        return ws.supports(
+            rows,
+            5120,
+            torch.bfloat16,
+            manager.world_size,
+            AllReduceFusionPattern.kAllReduce,
+        )
 
     def allreduce_mhc_post_norm(
-        x: torch.Tensor,
+        x: torch.Tensor | DeferredExpertRows,
         residual: torch.Tensor,
         post: torch.Tensor,
         comb: torch.Tensor,
@@ -791,47 +823,75 @@ if current_platform().is_nvidia:
         weight: torch.Tensor,
         eps: float,
         group: dist.ProcessGroup,
+        *,
+        fp8_out: MXFP8Rows | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Reduce x, update four residual streams, then collapse and RMS-normalize.
 
-        x is [T, H], residual is [T, 4, H], post/pre are FP32 [T, 4],
+        x is [T,H] or admitted routed rows. Only the latter accept fp8_out
+        for a second copy of the normalized rows in the next GEMM's F8_128x4
+        layout. Residual is [T, 4, H], post/pre are FP32 [T, 4],
         comb is FP32 [T, 4, 4], and weight is BF16 [H]. All tensors must be
         contiguous and on the same CUDA device, with positive eps. Returns the
         updated residual and normalized [T, H] input. The caller must select
         this operation through supports_allreduce_mhc_post_norm before deferring
         communication. Invalid inputs raise; this operation never declines.
-        Reuses the group's armed MNNVL workspace without allocating communication
-        storage and uses its ordinary one-shot/two-shot selection. Supports
+        Reuses the group's armed MNNVL workspace. Dense inputs use ordinary
+        one-shot/two-shot selection. Routed inputs require a one-shot exchange
+        and fit in one 128-row F8_128x4 scale tile. Supports
         groups of 2, 4, 8 or 16 ranks with H=5120 and up to the MNNVL token
         limit, subject to workspace capacity; the four HC streams are
         independent of the collective's rank count.
         """
-        if (
-            x.ndim != 2
-            or not x.is_cuda
-            or not 0 < x.shape[0] <= MNNVL_TWOSHOT_MAX_TOKEN
-        ):
-            raise ValueError(
-                f"mHC fusion requires CUDA x [T,5120] with 0<T<={MNNVL_TWOSHOT_MAX_TOKEN}"
-            )
-        expected = (
-            ("x", x, (x.shape[0], 5120), torch.bfloat16),
-            ("residual", residual, (x.shape[0], 4, 5120), torch.bfloat16),
-            ("post", post, (x.shape[0], 4), torch.float32),
-            ("comb", comb, (x.shape[0], 4, 4), torch.float32),
-            ("pre", pre, (x.shape[0], 4), torch.float32),
+        if residual.ndim != 3 or not residual.is_cuda:
+            raise ValueError("mHC fusion requires CUDA residual [T,4,5120]")
+        rows = residual.shape[0]
+        if not 0 < rows <= MNNVL_TWOSHOT_MAX_TOKEN:
+            raise ValueError(f"mHC fusion requires 0<T<={MNNVL_TWOSHOT_MAX_TOKEN}")
+        expected = [
+            ("residual", residual, (rows, 4, 5120), torch.bfloat16),
+            ("post", post, (rows, 4), torch.float32),
+            ("comb", comb, (rows, 4, 4), torch.float32),
+            ("pre", pre, (rows, 4), torch.float32),
             ("weight", weight, (5120,), torch.bfloat16),
-        )
+        ]
+        if isinstance(x, DeferredExpertRows):
+            if x.weights.ndim != 2 or x.weights.shape[0] != rows:
+                raise ValueError("mHC fusion requires route weights [T, top_k]")
+            if x.index.shape != (x.weights.numel(),) or (
+                x.shared is not None and x.shared.shape != (rows, 5120)
+            ):
+                raise ValueError(
+                    "mHC fusion requires a flat route map and optional [T,H] shared output"
+                )
+            if fp8_out is not None:
+                if fp8_out.layout != "swizzled":
+                    raise ValueError("mHC fusion requires swizzled MXFP8 scales")
+                expected.extend(
+                    (
+                        ("codes", fp8_out.codes, (rows, 5120), torch.float8_e4m3fn),
+                        (
+                            "scales",
+                            fp8_out.scales,
+                            (mxfp8_swizzled_scale_count(rows, 5120),),
+                            torch.uint8,
+                        ),
+                    )
+                )
+        else:
+            if fp8_out is not None:
+                raise ValueError("mHC FP8 output requires deferred expert rows")
+            expected.append(("x", x, (rows, 5120), torch.bfloat16))
         for name, tensor, shape, dtype in expected:
             if (
                 tensor.shape != shape
                 or tensor.dtype != dtype
-                or tensor.device != x.device
+                or tensor.device != residual.device
                 or not tensor.is_contiguous()
             ):
                 raise ValueError(
                     f"mHC fusion requires {name} to be contiguous {dtype} "
-                    f"{shape} on {x.device}"
+                    f"{shape} on {residual.device}"
                 )
         if not eps > 0:
             raise ValueError("mHC fusion requires positive eps")
@@ -842,27 +902,58 @@ if current_platform().is_nvidia:
         from tokenspeed_kernel.platform import pdl_enabled
         from tokenspeed_kernel.thirdparty.cuda.trtllm import _load_trtllm_mhc_module
 
-        residual_out, norm_out = torch.empty_like(residual), torch.empty_like(x)
+        if isinstance(x, DeferredExpertRows) and not _supports_mhc(
+            manager, rows, x.weights.shape[1]
+        ):
+            raise ValueError("Routed mHC requires an admitted six-route MNNVL one-shot")
+        residual_out = torch.empty_like(residual)
+        norm_out = residual.new_empty((rows, 5120))
         _mark_captured(manager, ws)
-        _load_trtllm_mhc_module().trtllm_mnnvl_mhc(
-            x,
-            residual,
-            post,
-            comb,
-            pre,
-            weight,
-            residual_out,
-            norm_out,
-            eps,
-            manager.rank,
-            ws.multicast_ptr,
-            ws.local_ptr,
-            ws.peer_ptrs,
-            ws.buffer_flags,
-            ws.buffer_size_bytes,
-            ws.resolve_use_oneshot(x.shape[0], None, x.shape[1]),
-            pdl_enabled(),
-        )
+        module = _load_trtllm_mhc_module()
+        if isinstance(x, DeferredExpertRows):
+            module.trtllm_moe_join(
+                x.routed,
+                x.index,
+                x.weights,
+                x.shared,
+                residual,
+                post,
+                comb,
+                pre,
+                weight,
+                residual_out,
+                norm_out,
+                fp8_out.codes if fp8_out is not None else None,
+                fp8_out.scales if fp8_out is not None else None,
+                eps,
+                manager.rank,
+                ws.tp_size,
+                ws.multicast_ptr,
+                ws.local_ptr,
+                ws.buffer_flags,
+                ws.buffer_size_bytes,
+                pdl_enabled(),
+            )
+        else:
+            module.trtllm_mnnvl_mhc(
+                x,
+                residual,
+                post,
+                comb,
+                pre,
+                weight,
+                residual_out,
+                norm_out,
+                eps,
+                manager.rank,
+                ws.multicast_ptr,
+                ws.local_ptr,
+                ws.peer_ptrs,
+                ws.buffer_flags,
+                ws.buffer_size_bytes,
+                ws.resolve_use_oneshot(rows, None, 5120),
+                pdl_enabled(),
+            )
         return residual_out, norm_out
 
     def supports_allreduce_sconv(
@@ -2030,8 +2121,8 @@ if current_platform().is_nvidia:
                 (self.tp_size * max_rows, hidden), dtype=torch.bfloat16, device=device
             )
 
-        def gather(self, inputs):
-            """Return borrowed [TP*M,H] BF16 rows, valid until the next gather."""
+        def gather(self, inputs, out=None):
+            """Return [TP*M,H] BF16 rows: ``out``, or borrowed until the next gather."""
             if (
                 inputs.dtype != torch.bfloat16
                 or not inputs.is_contiguous()
@@ -2039,10 +2130,18 @@ if current_platform().is_nvidia:
                 or not 0 < inputs.shape[0] <= self.max_rows
             ):
                 raise ValueError("Invalid TRT-LLM AllGather input")
+            rows = self.tp_size * inputs.shape[0]
+            if out is None:
+                out = self.out[:rows]
+            elif (
+                out.shape != (rows, self.hidden)
+                or out.dtype != torch.bfloat16
+                or not out.is_contiguous()
+            ):
+                raise ValueError("Invalid TRT-LLM AllGather destination")
             from tokenspeed_kernel.thirdparty.cuda.trtllm import trtllm_allgather_fusion
 
             local = inputs.view(-1, self.kernel_hidden)
-            out = self.out[: self.tp_size * inputs.shape[0]]
             trtllm_allgather_fusion(
                 allgather_in=local,
                 world_size=self.tp_size,
@@ -2173,13 +2272,14 @@ if current_platform().is_nvidia:
         solution="trtllm",
         signatures=format_signatures(("inputs",), "dense", {torch.bfloat16}),
     )
-    def trtllm_allgather(state, inputs):
-        """Gather BF16 [M,H] rows into borrowed [TP*M,H] subgroup-rank order.
+    def trtllm_allgather(state, inputs, out=None):
+        """Gather BF16 [M,H] rows into [TP*M,H] subgroup-rank order.
 
         state is a preallocated TrtllmAllGatherState. All peers call on one
-        serialized stream; finish reading the returned view before the next call.
+        serialized stream. The rows land in ``out``, contiguous [TP*M,H] BF16,
+        or else in a borrowed view; finish reading it before the next call.
         """
-        return state.gather(inputs)
+        return state.gather(inputs, out)
 
     class TrtllmReduceScatterState:
         """Own peer scratch shared by sequential layers, not by concurrent streams.
@@ -2205,9 +2305,7 @@ if current_platform().is_nvidia:
                 raise ValueError(
                     "Lamport BF16 TRT-LLM reduction width must be divisible by 8"
                 )
-            # Bound allocation and prevent the native wrapper silently selecting
-            # two-shot on inputs larger than its signed-int32 Lamport address space.
-            if self.tp_size * self.tp_size * max_rows * hidden * 2 >= 2**31 - 2**21:
+            if max_rows > self.max_rows_for(self.tp_size, hidden):
                 raise ValueError("TRT-LLM reduction exceeds one-shot Lamport capacity")
             self.group = group
             self.max_rows = max_rows
@@ -2229,6 +2327,15 @@ if current_platform().is_nvidia:
             # The native helper's destroy routine frees shared IPC allocations,
             # but not the separately allocated local ring-control flags.
             self.control_ptr = self.workspace[-1].item()
+
+        @staticmethod
+        def max_rows_for(tp_size: int, hidden: int) -> int:
+            """Most rows per rank of a state the kernel addresses in int32.
+
+            A Lamport slot holds ``tp_size**2 * rows * hidden`` BF16 values, and the
+            kernel offsets its third slot by twice that in signed 32-bit bytes.
+            """
+            return (2**30 - 1) // (tp_size * tp_size * hidden * 2)
 
         def input_buffer(self, rows: int) -> torch.Tensor:
             """Borrow a local GEMM destination; peers never read this buffer."""

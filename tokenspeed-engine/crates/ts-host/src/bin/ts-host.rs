@@ -53,8 +53,10 @@ fn main() {
         Ok(mut command) => command.exec().to_string(),
         Err(error) => error,
     };
-    // SAFETY: notify only the original positive parent, never a process group.
+    // Notify only the original positive parent, never a process group.
+    // SAFETY: getppid has no preconditions.
     if parent > 0 && unsafe { libc::getppid() == parent } {
+        // SAFETY: `parent` is positive, so this signals one process.
         unsafe { libc::kill(parent, libc::SIGUSR1) };
     }
     eprintln!("ts-host: {error}");

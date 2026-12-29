@@ -575,6 +575,9 @@ def test_grouped_gemma_rmsnorm_production_shape(rows: int, dtype: torch.dtype) -
         (torch.float16, True, True, 4097, 4, 2560),
         (torch.bfloat16, False, False, 4097, 4, 2560),
         (torch.bfloat16, False, True, 65536, 4, 2560),
+        (torch.bfloat16, False, False, 4096, 4, 2048),
+        (torch.bfloat16, True, True, 4097, 4, 2048),
+        (torch.float16, False, True, 4096, 4, 2048),
     ],
 )
 def test_combine_norm_matches_separate_kernels(
@@ -677,6 +680,37 @@ def test_combine_norm_validates_inputs(field: str, invalid: str) -> None:
             preload_residual=False,
             **args,
         )
+
+
+def test_combine_norm_row_offsets_past_int32() -> None:
+    # The last rows' stream offsets (row * WIDE elements) exceed 2**31. Only
+    # those rows get data; the others' outputs are not checked.
+    rows = (1 << 31) // WIDE + 8
+    generator = torch.Generator(device="cuda").manual_seed(0)
+
+    def randn(*shape: int, scale: float = 1.0) -> torch.Tensor:
+        values = torch.randn(*shape, device="cuda", generator=generator)
+        return (values * scale).to(torch.bfloat16)
+
+    small = (randn(8, HIDDEN_SIZE), randn(8, WIDE), randn(8, HC_COUNT))
+    weight = randn(WIDE, scale=0.1)
+    big = []
+    for value in small:
+        full = torch.zeros(
+            (rows, value.shape[1]), dtype=value.dtype, device=value.device
+        )
+        full[rows - 8 :] = value
+        big.append(full)
+
+    def launch(operands) -> tuple[torch.Tensor, torch.Tensor]:
+        return gated_residual_combine_norm(
+            *operands, weight, HC_COUNT, HIDDEN_SIZE, 1e-6, preload_residual=False
+        )
+
+    combined, normalized = launch(big)
+    reference_combined, reference_normalized = launch(small)
+    assert torch.equal(combined[rows - 8 :], reference_combined)
+    assert torch.equal(normalized[rows - 8 :], reference_normalized)
 
 
 @pytest.mark.parametrize(

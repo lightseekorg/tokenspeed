@@ -728,7 +728,6 @@ def gluon_bf16_moe_routes_prefill_stage2_gfx950(
     num_tokens,
     HIDDEN: gl.constexpr,
     INTERMEDIATE: gl.constexpr,
-    TOPK: gl.constexpr,
     BLOCK_M: gl.constexpr,
 ):
     """Down GEMM of one ``BLOCK_M`` route tile x 256 output columns."""
@@ -901,7 +900,6 @@ def launch_gluon_bf16_moe_routes_prefill_gfx950(
             num_tokens,
             HIDDEN=hidden,
             INTERMEDIATE=intermediate_size,
-            TOPK=top_k,
             BLOCK_M=block_m,
             num_warps=_NUM_WARPS,
             llvm_fn_attrs=attrs,

@@ -98,6 +98,103 @@ def test_execution_event_accepts_cache_events():
     assert execution_event.add_event(Cache.RestoreDoneEvent()) is execution_event
 
 
+def test_disk_done_accepts_uint32_failed_rows():
+    assert Cache.DiskDone(7, True).failed_rows == []
+    done = Cache.DiskDone(7, False, failed_rows=(0, 2, (1 << 32) - 1))
+    assert done.failed_rows == [0, 2, (1 << 32) - 1]
+    with pytest.raises(AttributeError):
+        done.failed_rows = []
+    for row in (-1, 1 << 32):
+        with pytest.raises(TypeError):
+            Cache.DiskDone(7, False, [row])
+
+
+def test_disk_done_invalidates_only_failed_read_rows():
+    cfg = ts.SchedulerConfig()
+    cfg.prefix_granularity = 4
+    cfg.max_scheduled_tokens = 64
+    cfg.max_batch_size = 8
+    cfg.max_resident_requests = 8
+    cfg.num_device_pages = 9
+    cfg.num_host_pages = 5
+    cfg.num_snapshot_pages = 9
+    cfg.max_retracted_requests = 8
+    cfg.num_disk_pages = 65
+    cfg.disk_config = ts.DiskConfig(
+        max_operations=4,
+        max_blocks_per_operation=8,
+        max_host_blocks=4,
+        max_write_host_blocks=4,
+        max_queued_cleanings=64,
+        min_prefetch_tokens=1,
+        wait_timeout_us=1000,
+        ready_timeout_us=1000,
+        min_clean_tokens=0,
+        require_reuse_for_cleaning=False,
+    )
+    cfg.host_group_packing = [1]
+    cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack
+    cfg.cache_groups = [
+        ts.CacheGroupConfig(
+            group_id="full",
+            block_granularity=4,
+            total_pages=9,
+            attn_kind=ts.AttnKind.Full,
+        )
+    ]
+    scheduler = ts.Scheduler(cfg)
+    scheduler.advance(
+        ExecutionEvent().add_event(
+            Cache.StorageTick(1, True, True, ts.StoragePressure(0, 0, 0))
+        )
+    )
+
+    def acknowledge_writes(plan):
+        acknowledgments = ExecutionEvent()
+        for op in plan.cache:
+            if isinstance(op, Cache.WriteBackOp):
+                for op_id in op.op_ids:
+                    ack = Cache.WriteBackDoneEvent()
+                    ack.op_id = op_id
+                    acknowledgments.add_event(ack)
+            elif isinstance(op, Cache.DiskOp):
+                assert op.kind == Cache.DiskOpKind.Write
+                acknowledgments.add_event(Cache.DiskDone(op.op_id, True))
+        scheduler.advance(acknowledgments)
+
+    def run(request_id, tokens):
+        spec = _spec(request_id, tokens)
+        spec.max_new_tokens = 1
+        scheduler.submit_requests([spec])
+        plan = scheduler.next_execution_plan()
+        assert list(_find_forward_op(plan).request_ids) == [request_id]
+        _advance(scheduler, request_id, [900])
+        _finish(scheduler, request_id)
+        acknowledge_writes(plan)
+
+    seed = list(range(1, 13))
+    run("seed", seed)
+    run("write_back", list(range(101, 124)))
+    acknowledge_writes(scheduler.next_execution_plan())
+    assert scheduler.disk_stats().disk_blocks == 2
+
+    # Keep the shared first page warm while replacing the two Host suffix rows.
+    run("branch_a", seed[:4] + list(range(201, 209)))
+    run("branch_b", seed[:4] + list(range(301, 309)))
+    scheduler.submit_requests([_spec("read", seed + [13])])
+    (read,) = [
+        op
+        for op in scheduler.next_execution_plan().cache
+        if isinstance(op, Cache.DiskOp) and op.kind == Cache.DiskOpKind.Read
+    ]
+    assert len(read.disk_blocks) == 2
+    before = scheduler.disk_stats().disk_blocks
+    scheduler.advance(
+        ExecutionEvent().add_event(Cache.DiskDone(read.op_id, False, [0]))
+    )
+    assert scheduler.disk_stats().disk_blocks == before - 1
+
+
 def test_snapshot_ops_carry_the_blob_slot_and_source_tier():
     # Both image legs name the request slot whose state blob travels with the
     # pages; the restore additionally says which Host tier each row comes from.
@@ -207,6 +304,20 @@ def test_host_write_policy_round_trips():
     cfg.role = ts.SchedulerConfig.Role.Fused
     cfg.host_write_policy = policy.WriteThrough
     assert cfg.host_write_policy == policy.WriteThrough
+    # Write-through streaming states its Host store hold too.
+    with pytest.raises(ValueError, match="host_store_hold_max_plans"):
+        ts.Scheduler(cfg)
+    cfg.host_store_hold_max_plans = 32
+    cfg.host_store_hold_max_blocks = 2048
+    assert cfg.host_store_hold_max_plans == 32
+    assert cfg.host_store_hold_max_blocks == 2048
+    assert ts.Scheduler(cfg).host_pool_total_blocks() == 8
+    cfg.host_write_policy = policy.WriteBack
+    with pytest.raises(ValueError, match="apply only to write-through"):
+        ts.Scheduler(cfg)
+    # Both 0 (no hold) is valid on every tier.
+    cfg.host_store_hold_max_plans = 0
+    cfg.host_store_hold_max_blocks = 0
     assert ts.Scheduler(cfg).host_pool_total_blocks() == 8
 
 
@@ -365,6 +476,8 @@ def test_host_cache_stats_count_publication_and_finish_stores():
     cfg = _make_k3_config()
     cfg.num_host_pages = 33  # page 0 = null sentinel, 32 usable parents
     cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough
+    cfg.host_store_hold_max_plans = 0
+    cfg.host_store_hold_max_blocks = 0
     cfg.disable_l2_cache = False
     # Two History blocks per parent; a State block still takes a whole
     # parent.

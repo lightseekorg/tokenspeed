@@ -7,7 +7,7 @@
     "test/ci/npu/**",
     "test/ci_system/npu/**",
     ".github/workflows/ascend-npu-tests.yml",
-    ".github/workflows/run-ci-task-matrix.yml",
+    ".github/actions/run-npu/**",
     "test/ci_system/*ascend*",
     "test/ci/ut/npu-operators.yaml",
     "test/ci_system/pipeline.py"

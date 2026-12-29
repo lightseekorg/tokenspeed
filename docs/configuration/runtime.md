@@ -149,7 +149,7 @@ Their acknowledgments (ACKs) use the same cache poll, and the pool arms the
 completion hooks like the L2 tier does. Both Host tiers are
 allowed under `--kv-parallel-size > 1`: the scheduler allocates
 every Host block in its Device block's residue class, and each rank copies the
-blocks it owns; L3 storage stays refused there. The weight-update cache flush
+blocks it owns; L3 storage uses the same owner translation. The weight-update cache flush
 is refused while a request is suspended with an image, so an image of
 old-weight KV is never restored under new weights.
 `--debug-force-retraction-interval` exercises the path without pressure in

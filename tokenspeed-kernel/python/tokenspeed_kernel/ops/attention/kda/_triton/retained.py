@@ -277,6 +277,87 @@ def retained_batched_accept(
 
 
 @triton.jit
+def retained_fold_state_tile(
+    source_page,
+    live_page,
+    u,
+    k,
+    d,
+    head,
+    v_start,
+    count,
+    head_stride,
+    value_stride,
+    key_stride,
+    u_s2,
+    u_s3,
+    u_s4,
+    k_s2,
+    k_s3,
+    k_s4,
+    d_s2,
+    d_s3,
+    d_s4,
+    STATE: tl.constexpr,
+    DIM: tl.constexpr,
+    KEYS: tl.constexpr,
+    ROWS: tl.constexpr,
+    EXPLICIT_FMA: tl.constexpr,
+):
+    """Fold ``count`` retained records into one ``[ROWS, KEYS]`` state tile in FP32."""
+    head64 = head.to(tl.int64)
+    keys = tl.arange(0, KEYS)
+    key_mask = keys < DIM
+    keys64 = keys.to(tl.int64)
+    values = v_start + tl.arange(0, ROWS)
+    value_mask = values < DIM
+    values64 = values.to(tl.int64)
+    mask = value_mask[:, None] & key_mask[None, :]
+    tile = (
+        head64 * head_stride
+        + values64[:, None] * value_stride
+        + keys64[None, :] * key_stride
+    )
+    running = tl.load(
+        source_page + tile, mask=mask, other=0, eviction_policy="evict_first"
+    ).to(tl.float32)
+    u_base = u + head64 * u_s2 + values64 * u_s4
+    k_base = k + head64 * k_s2 + keys64 * k_s4
+    d_base = d + head64 * d_s2 + keys64 * d_s4
+    # Positions past the count are identity records (decay 1, u 0, k -0),
+    # which leave every value unchanged, a zero's sign included.
+    for first in range(0, count, _FOLD_RECORDS):
+        for offset in tl.static_range(_FOLD_RECORDS):
+            position = first + offset
+            present = position < count
+            pos64 = position.to(tl.int64)
+            uv = tl.load(
+                u_base + pos64 * u_s3,
+                mask=value_mask & present,
+                other=0.0,
+            )
+            kv = tl.load(
+                k_base + pos64 * k_s3,
+                mask=key_mask & present,
+                other=-0.0,
+                eviction_policy="evict_last",
+            )
+            dv = tl.load(
+                d_base + pos64 * d_s3,
+                mask=key_mask & present,
+                other=1.0,
+                eviction_policy="evict_last",
+            )
+            if EXPLICIT_FMA:
+                running = tl.fma(uv[:, None], kv[None, :], running * dv[None, :])
+            else:
+                running = running * dv[None, :] + uv[:, None] * kv[None, :]
+    tl.store(
+        live_page + tile, running.to(STATE), mask=mask, eviction_policy="evict_first"
+    )
+
+
+@triton.jit
 def retained_fold_ended_request(
     descriptors,
     correction,
@@ -286,62 +367,74 @@ def retained_fold_ended_request(
     target,
     record_slot,
     count,
-    first_head,
-    correction_strides,
-    key_strides,
-    decay_strides,
+    split,
+    u_s0,
+    u_s1,
+    u_s2,
+    u_s3,
+    u_s4,
+    k_s0,
+    k_s1,
+    k_s2,
+    k_s3,
+    k_s4,
+    d_s0,
+    d_s1,
+    d_s2,
+    d_s3,
+    d_s4,
+    CAPACITY: tl.constexpr,
     STATE: tl.constexpr,
     HEADS: tl.constexpr,
     DIM: tl.constexpr,
+    KEYS: tl.constexpr,
+    ROWS: tl.constexpr,
     SPLITS: tl.constexpr,
-    BLOCK: tl.constexpr,
 ):
     """Fold a slot's first ``count`` records into its live page's dense state."""
+    if count <= 0 or count > CAPACITY:
+        return
+    # Bounds the fold loop's trip count by CAPACITY for the compiler.
+    count = tl.minimum(count, CAPACITY)
     base = descriptors + layer * _DESCRIPTOR_COLUMNS
     state = tl.load(base + _STATE).to(tl.pointer_type(STATE))
     page_stride = tl.load(base + _STATE_PAGE_STRIDE).to(tl.int64)
     head_stride = tl.load(base + _STATE_HEAD_STRIDE).to(tl.int64)
     value_stride = tl.load(base + _STATE_VALUE_STRIDE).to(tl.int64)
     key_stride = tl.load(base + _STATE_KEY_STRIDE).to(tl.int64)
-    u = correction + record_slot * correction_strides[0] + layer * correction_strides[1]
-    k = retained_key + record_slot * key_strides[0] + layer * key_strides[1]
-    d = retained_decay + record_slot * decay_strides[0] + layer * decay_strides[1]
+    u = correction + record_slot * u_s0 + layer * u_s1
+    k = retained_key + record_slot * k_s0 + layer * k_s1
+    d = retained_decay + record_slot * d_s0 + layer * d_s1
     page = state + target * page_stride
-    lanes = tl.arange(0, BLOCK)
-    for head in range(first_head, HEADS, SPLITS):
-        for start in range(0, DIM * DIM, BLOCK):
-            offsets = start + lanes
-            v, c = (offsets // DIM).to(tl.int64), (offsets % DIM).to(tl.int64)
-            mask = v < DIM
-            ptr = page + head * head_stride + v * value_stride + c * key_stride
-            value = tl.load(ptr, mask=mask, other=0).to(tl.float32)
-            for token in range(count):
-                uv = tl.load(
-                    u
-                    + head * correction_strides[2]
-                    + token * correction_strides[3]
-                    + v * correction_strides[4],
-                    mask=mask,
-                    other=0,
-                )
-                kv = tl.load(
-                    k
-                    + head * key_strides[2]
-                    + token * key_strides[3]
-                    + c * key_strides[4],
-                    mask=mask,
-                    other=0,
-                )
-                dv = tl.load(
-                    d
-                    + head * decay_strides[2]
-                    + token * decay_strides[3]
-                    + c * decay_strides[4],
-                    mask=mask,
-                    other=0,
-                )
-                value = value * dv + uv * kv
-            tl.store(ptr, value, mask=mask)
+    for head in range(split, HEADS, SPLITS):
+        for v_start in range(0, DIM, ROWS):
+            retained_fold_state_tile(
+                page,
+                page,
+                u,
+                k,
+                d,
+                head,
+                v_start,
+                count,
+                head_stride,
+                value_stride,
+                key_stride,
+                u_s2,
+                u_s3,
+                u_s4,
+                k_s2,
+                k_s3,
+                k_s4,
+                d_s2,
+                d_s3,
+                d_s4,
+                STATE,
+                DIM,
+                KEYS,
+                ROWS,
+                EXPLICIT_FMA=True,
+            )
 
 
 @triton.jit
@@ -513,15 +606,30 @@ def retained_end_rows(
     correction,
     retained_key,
     retained_decay,
-    correction_strides,
-    key_strides,
-    decay_strides,
+    u_s0,
+    u_s1,
+    u_s2,
+    u_s3,
+    u_s4,
+    k_s0,
+    k_s1,
+    k_s2,
+    k_s3,
+    k_s4,
+    d_s0,
+    d_s1,
+    d_s2,
+    d_s3,
+    d_s4,
+    CAPACITY: tl.constexpr,
     WINDOW: tl.constexpr,
     CHANNELS: tl.constexpr,
     CONV: tl.constexpr,
     STATE: tl.constexpr,
     HEADS: tl.constexpr,
     DIM: tl.constexpr,
+    KEYS: tl.constexpr,
+    ROWS: tl.constexpr,
     SPLITS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -605,14 +713,28 @@ def retained_end_rows(
                     record_slot,
                     (old + take).to(tl.int32),
                     split,
-                    correction_strides,
-                    key_strides,
-                    decay_strides,
+                    u_s0,
+                    u_s1,
+                    u_s2,
+                    u_s3,
+                    u_s4,
+                    k_s0,
+                    k_s1,
+                    k_s2,
+                    k_s3,
+                    k_s4,
+                    d_s0,
+                    d_s1,
+                    d_s2,
+                    d_s3,
+                    d_s4,
+                    CAPACITY,
                     STATE,
                     HEADS,
                     DIM,
+                    KEYS,
+                    ROWS,
                     SPLITS,
-                    BLOCK,
                 )
             row = tl.min(tl.where(ended & (rows > row), rows, batch), 0)
 
@@ -637,6 +759,21 @@ _COMMIT_RUNTIME_ARGUMENTS = [
     "state_stride",
     "stopped_count",
     "stopped_stride",
+    "u_s0",
+    "u_s1",
+    "u_s2",
+    "u_s3",
+    "u_s4",
+    "k_s0",
+    "k_s1",
+    "k_s2",
+    "k_s3",
+    "k_s4",
+    "d_s0",
+    "d_s1",
+    "d_s2",
+    "d_s3",
+    "d_s4",
 ]
 
 
@@ -676,9 +813,21 @@ def retained_batched_commit_kernel(
     correction,
     retained_key,
     retained_decay,
-    correction_strides,
-    key_strides,
-    decay_strides,
+    u_s0,
+    u_s1,
+    u_s2,
+    u_s3,
+    u_s4,
+    k_s0,
+    k_s1,
+    k_s2,
+    k_s3,
+    k_s4,
+    d_s0,
+    d_s1,
+    d_s2,
+    d_s3,
+    d_s4,
     WINDOW: tl.constexpr,
     CHANNELS: tl.constexpr,
     CONV: tl.constexpr,
@@ -689,6 +838,9 @@ def retained_batched_commit_kernel(
     GROUPS: tl.constexpr,
     LAYERS: tl.constexpr,
     BLOCK: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    KEYS: tl.constexpr,
+    ROWS: tl.constexpr,
 ):
     """Single-launch retained commit: publish programs update replay state; end programs materialize stopped rows."""
     program = tl.program_id(0)
@@ -758,15 +910,30 @@ def retained_batched_commit_kernel(
             correction,
             retained_key,
             retained_decay,
-            correction_strides,
-            key_strides,
-            decay_strides,
+            u_s0,
+            u_s1,
+            u_s2,
+            u_s3,
+            u_s4,
+            k_s0,
+            k_s1,
+            k_s2,
+            k_s3,
+            k_s4,
+            d_s0,
+            d_s1,
+            d_s2,
+            d_s3,
+            d_s4,
+            CAPACITY,
             WINDOW,
             CHANNELS,
             CONV,
             STATE,
             HEADS,
             DIM,
+            KEYS,
+            ROWS,
             SPLITS,
             BLOCK,
         )
@@ -907,55 +1074,35 @@ def retained_batched_prepare_kernel(
     u = correction + slot * correction_strides[0] + layer * correction_strides[1]
     k = retained_key + slot * key_strides[0] + layer * key_strides[1]
     d = retained_decay + slot * decay_strides[0] + layer * decay_strides[1]
-    keys = tl.arange(0, KEYS)
-    key_mask = keys < DIM
-    keys64 = keys.to(tl.int64)
     for head in range(tl.program_id(2), HEADS, tl.num_programs(2)):
-        head64 = head.to(tl.int64)
         for start in range(0, DIM, ROWS):
-            values = start + tl.arange(0, ROWS)
-            value_mask = values < DIM
-            values64 = values.to(tl.int64)
-            mask = value_mask[:, None] & key_mask[None, :]
-            tile = (
-                head64 * head_stride
-                + values64[:, None] * value_stride
-                + keys64[None, :] * key_stride
+            retained_fold_state_tile(
+                source_page,
+                live_page,
+                u,
+                k,
+                d,
+                head,
+                start,
+                count,
+                head_stride,
+                value_stride,
+                key_stride,
+                correction_strides[2],
+                correction_strides[3],
+                correction_strides[4],
+                key_strides[2],
+                key_strides[3],
+                key_strides[4],
+                decay_strides[2],
+                decay_strides[3],
+                decay_strides[4],
+                STATE,
+                DIM,
+                KEYS,
+                ROWS,
+                EXPLICIT_FMA=False,
             )
-            running = tl.load(source_page + tile, mask=mask, other=0).to(tl.float32)
-            # Positions past the count are identity records (decay 1, u 0,
-            # k -0), which leave every value unchanged, a zero's sign included.
-            for first in range(0, count, _FOLD_RECORDS):
-                for offset in tl.static_range(_FOLD_RECORDS):
-                    position = first + offset
-                    present = position < count
-                    pos64 = position.to(tl.int64)
-                    uv = tl.load(
-                        u
-                        + head64 * correction_strides[2]
-                        + pos64 * correction_strides[3]
-                        + values64 * correction_strides[4],
-                        mask=value_mask & present,
-                        other=0.0,
-                    )
-                    kv = tl.load(
-                        k
-                        + head64 * key_strides[2]
-                        + pos64 * key_strides[3]
-                        + keys64 * key_strides[4],
-                        mask=key_mask & present,
-                        other=-0.0,
-                    )
-                    dv = tl.load(
-                        d
-                        + head64 * decay_strides[2]
-                        + pos64 * decay_strides[3]
-                        + keys64 * decay_strides[4],
-                        mask=key_mask & present,
-                        other=1.0,
-                    )
-                    running = running * dv[None, :] + uv[:, None] * kv[None, :]
-            tl.store(live_page + tile, running.to(STATE), mask=mask)
 
 
 _MATERIALIZE_RUNTIME_ARGUMENTS = [
@@ -1061,50 +1208,32 @@ def retained_batched_materialize_kernel(
     u = correction + slot * correction_strides[0] + layer * correction_strides[1]
     k = retained_key + slot * key_strides[0] + layer * key_strides[1]
     d = retained_decay + slot * decay_strides[0] + layer * decay_strides[1]
-    keys = tl.arange(0, KEYS)
-    key_mask = keys < DIM
-    keys64 = keys.to(tl.int64)
     for head in range(tl.program_id(2), HEADS, tl.num_programs(2)):
-        head64 = head.to(tl.int64)
         for start in range(0, DIM, ROWS):
-            values = start + tl.arange(0, ROWS)
-            value_mask = values < DIM
-            values64 = values.to(tl.int64)
-            mask = value_mask[:, None] & key_mask[None, :]
-            tile = (
-                head64 * head_stride
-                + values64[:, None] * value_stride
-                + keys64[None, :] * key_stride
+            retained_fold_state_tile(
+                live_page,
+                live_page,
+                u,
+                k,
+                d,
+                head,
+                start,
+                count,
+                head_stride,
+                value_stride,
+                key_stride,
+                correction_strides[2],
+                correction_strides[3],
+                correction_strides[4],
+                key_strides[2],
+                key_strides[3],
+                key_strides[4],
+                decay_strides[2],
+                decay_strides[3],
+                decay_strides[4],
+                STATE,
+                DIM,
+                KEYS,
+                ROWS,
+                EXPLICIT_FMA=False,
             )
-            running = tl.load(live_page + tile, mask=mask, other=0).to(tl.float32)
-            for first in range(0, count, _FOLD_RECORDS):
-                for offset in tl.static_range(_FOLD_RECORDS):
-                    position = first + offset
-                    present = position < count
-                    pos64 = position.to(tl.int64)
-                    uv = tl.load(
-                        u
-                        + head64 * correction_strides[2]
-                        + pos64 * correction_strides[3]
-                        + values64 * correction_strides[4],
-                        mask=value_mask & present,
-                        other=0.0,
-                    )
-                    kv = tl.load(
-                        k
-                        + head64 * key_strides[2]
-                        + pos64 * key_strides[3]
-                        + keys64 * key_strides[4],
-                        mask=key_mask & present,
-                        other=-0.0,
-                    )
-                    dv = tl.load(
-                        d
-                        + head64 * decay_strides[2]
-                        + pos64 * decay_strides[3]
-                        + keys64 * decay_strides[4],
-                        mask=key_mask & present,
-                        other=1.0,
-                    )
-                    running = running * dv[None, :] + uv[:, None] * kv[None, :]
-            tl.store(live_page + tile, running.to(STATE), mask=mask)

@@ -58,7 +58,6 @@ def _executor(*, enabled, drafter):
     executor.sampling_backend = GreedySamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=False,
             sampling_stream="per-request",
             logprob_order="torch",
             enable_output_logprobs=True,

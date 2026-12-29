@@ -1,39 +1,48 @@
-# GLM 5.3
+# GLM-5.3
 
-Serve GLM-5.3 with multi-token prediction (MTP) on NVIDIA or AMD GPUs.
-GLM-5.3 follows the GLM-5.2 DeepSeek Sparse Attention serving path. Its base
-checkpoint includes the NextN draft layer, so MTP does not require a separate
-draft checkpoint.
+This recipe serves GLM-5.3 with multi-token prediction (MTP) on NVIDIA or AMD
+GPUs. GLM-5.3 follows the GLM-5.2 DeepSeek Sparse Attention (DSA) serving
+path. Its base checkpoint includes the NextN draft layer, so MTP doesn't need
+a separate draft checkpoint.
 
-## Prerequisites
+## Before you begin
 
-- Complete the [TokenSpeed environment setup](../guides/getting-started.md) and
-  make the `ts` command available.
-- Make the `curl` command available to verify server readiness.
-- Provide eight GPUs of one supported platform.
-- Make sure that you can access the checkpoint for your platform:
-  `zai-org/GLM-5.3` on NVIDIA, or the
-  [AMD Quark MXFP4 checkpoint](https://huggingface.co/amd/GLM-5.3-Quark-MXFP4-AttnFP8)
-  on AMD.
+- Install TokenSpeed. For instructions, see
+  [Get started with TokenSpeed](../guides/getting-started.md).
+- Use one of the following hardware and checkpoint configurations:
+  - NVIDIA: eight GPUs of one supported platform and access to
+    `zai-org/GLM-5.3`.
+  - AMD: four or eight MI355X GPUs and access to the
+    [AMD Quark MXFP4 checkpoint](https://huggingface.co/amd/GLM-5.3-Quark-MXFP4-AttnFP8).
 
 ## Launch the server
 
-Select your hardware. The builder prints the launch command and the request
-that verifies the server. Hardware without a command for this model is
-unavailable.
+Select your hardware. On MI355X, also select the GPU count and the concurrency
+of your agentic workload.
 
 <RecipeBuilder :models="['glm-5-3']" />
 
-Both commands serve the model as `glm-5.3` and use the base checkpoint's NextN
-draft layer for MTP. The readiness request returns HTTP `200 OK` after the
-engine registers with the gateway. If you changed the server's port, replace
-`8000` with that port.
+## Serve on AMD GPUs
 
-## AMD checkpoint and sampling
+The AMD Quark MXFP4 checkpoint stores the MLPs and experts in MXFP4 and the
+attention projections in block FP8. TokenSpeed serves it as it ships, with
+expert parallelism disabled (the default), the full 1,048,576-token
+context, and no host KV cache.
 
-On MI355X, the AMD Quark MXFP4 checkpoint stores the MLPs and experts in MXFP4
-and the attention projections in block FP8. The command therefore passes
-`--quantization mxfp4` and disables expert parallelism with `--ep-size 1`.
+The commands are [agentic configurations](models.md#agentic-configurations)
+from the
+[InferenceX GLM-5.3 recipe](https://github.com/SemiAnalysisAI/InferenceX/tree/main/inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/glm5.3/tokenspeed/mi355x-fp4/agentx).
+`--max-num-seqs` is twice the selected concurrency, because sub-agent
+branches put more requests in flight than the session count. The GPU count
+sets the rest:
 
-Keep `--sampling-backend triton`. Without it, AMD defaults to greedy sampling,
-which ignores per-request `temperature`, `top_p`, and `top_k`.
+- **Four GPUs**, for a concurrency of 4 to 16: three MTP drafts per step.
+  `--prefill-graph-max-tokens 2048` replays captured graphs for prefill chunks
+  of up to 2,048 tokens. With `--allreduce-quantization int8` and
+  `--comm-fusion-max-num-tokens 256`, fused all-reduces of more than 256 rows,
+  which are prefill chunks, send INT8 codes with an FP32 scale per 32
+  elements. Forwards of up to 256 rows, including every decode step, keep the
+  exact fused all-reduce.
+- **Eight GPUs**, for a concurrency of 1 to 4: five MTP drafts per step, with
+  the default prefill graphs up to the 8,192-token chunk and exact
+  all-reduces.

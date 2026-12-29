@@ -1,6 +1,6 @@
-# RFC 0003: Reloading the forward pass in a running engine
+# RFC 0003: Forward pass reload in a running engine
 
-Status: Proposed; development only.
+Status: Implemented; development only.
 
 ## Summary
 
@@ -50,7 +50,7 @@ CuTe DSL kernels) on every rank in lockstep; graphs recaptured as a fresh boot
 would capture them; a failed edit leaves the server serving the old code; no
 cost or risk when the flag is off.
 
-Non-goals: production use; reloading C++/CUDA extensions; changing parameter
+Non-goals: production use; general C++/CUDA extension reload; changing parameter
 or KV layouts, attention or MoE backends, or the parallel layout.
 
 ## Decisions taken
@@ -108,7 +108,8 @@ or KV layouts, attention or MoE backends, or the parallel layout.
    is a definition-level transaction, not process isolation: effects a failed
    module's top-level code had on other objects stay, and a failure on only
    some ranks inside a model collective hangs until the NCCL watchdog fires.
-7. **Graphs captured as startup captures them.** The compile switch
+7. **Graphs captured as startup captures them.** Warmup uses the serving
+   inference mode so it can refresh buffers retained from prior requests. The compile switch
    (`compile_monitor.is_serving`) reopens for the warmup and capture, so the
    kernels that differ between startup and serving are captured as at startup,
    and the compile monitor forgets the reloaded kernels' history. The heap
@@ -257,12 +258,13 @@ following issues; the fixes are in this change:
 
 - Recapture dominates a reload. Capturing fewer graphs for a development
   server helps today; faster capture helps startup as well.
-- CUDA C++ kernels, `__init__`, and layout changes, attention or MoE backend
-  changes, and the vision encoder's graphs need a restart. CUDA C++ could
-  follow cheaply: every `thirdparty/cuda` kernel is a prebuilt library loaded
-  by `tvm_ffi.load_module` in a cached loader, so loading a content-addressed
-  copy of a rebuilt library (the loader returns the loaded library for a path
-  it has seen) and watching the library files would reload them the same way.
+- [Compatible prebuilt CUDA groups](../guides/forward-reload.md#reload-native-cuda-groups)
+  participate in the same broadcast and undo log. Each build loads from
+  a unique path. The graph owner retires inactive builds after replacing
+  their graphs and draining launches. Undo keeps the previous modules
+  alive until every rank accepts capture and retirement.
+- Other native extensions, `__init__`, layout and backend changes, and the
+  vision encoder's graphs need a restart.
 - A kernel compiled once and stored on a long-lived object, rather than in a
   module cache, keeps its old binary.
 - `ts reload-forward` spends seconds importing `tokenspeed`, whose

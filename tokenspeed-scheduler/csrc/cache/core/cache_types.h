@@ -52,6 +52,10 @@ enum class CacheBoundaryKind { kChunk, kEndpoint };
 enum class CacheTier { kDevice, kHost, kDisk };
 inline constexpr std::size_t kNumCacheTiers = 3;
 
+// Peer prefix sharing pairs holder pages and reader destinations by
+// (group_id, slot). A State group's checkpoint fills the reader's live slot, 1.
+inline constexpr std::int32_t kPeerStateSlot = 1;
+
 // Physical releases since pool construction, independent of cache identity.
 // Dropping one reference does not release a slot until its last owner leaves.
 struct CacheReleaseStats {
@@ -84,6 +88,8 @@ struct CacheKey {
 };
 
 struct CacheKeyHash {
+    // Mixes the full 64-bit string hash of the SHA-256 content_hash into every bit.
+    struct is_avalanching {};
     // Hashing the content digest is not a cheap integer operation. Without
     // noexcept, libstdc++ retains each node's hash instead of recomputing it
     // while traversing a bucket or erasing an entry.
@@ -131,6 +137,9 @@ struct CacheGroupSpec {
     // token count and must be produced by prefill. 1 preserves arbitrary
     // natural checkpoints, including decode endpoints. No row span.
     std::int32_t checkpoint_granularity{1};
+    // Usable blocks of the L1 mapped host pool excluding null block 0, or 0
+    // for shared LCM placement.
+    std::int32_t l1_mapped_host_blocks{0};
 };
 
 // How a group's table grows in one admission. The two shapes use different

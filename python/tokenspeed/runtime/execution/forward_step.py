@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import bisect
 import dataclasses
-import gc
 import os
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -33,11 +32,15 @@ import torch.distributed as dist
 import tqdm
 from tokenspeed_kernel.workspace import capture_session
 
+from tokenspeed.runtime.engine.gc_hooks import freeze_gc as freeze_gc
 from tokenspeed.runtime.execution._draft_overlap import (
     DRAFT_GRAPH_OVERLAP_ENV,
     DecodeGraphOverlap,
     draft_overlap_ineligibility,
     resolve_draft_overlap,
+)
+from tokenspeed.runtime.execution.adaptive_verify_layout import (
+    layout_owns_recurrent_state_commit,
 )
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.cudagraph_memory import (
@@ -58,6 +61,9 @@ from tokenspeed.runtime.execution.memory_delta import (
 )
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.execution.types import ForwardLogprobs
+from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
+    BatchBlockTables,
+)
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     compute_max_logical_pages_for_capture,
 )
@@ -79,7 +85,10 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.execution.input_buffer import InputBuffers
     from tokenspeed.runtime.execution.model_executor import ModelExecutorConfig
     from tokenspeed.runtime.execution.runtime_states import RuntimeStates
-    from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
+    from tokenspeed.runtime.layers.attention.backends.base import (
+        AttentionBackend,
+        GraphStateCommit,
+    )
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
     from tokenspeed.runtime.moe.source_rows import MoESourceRows
     from tokenspeed.runtime.sampling.backends.base import SamplingBackend
@@ -99,25 +108,6 @@ def get_is_cuda_graph_phase() -> bool:
     return _is_cuda_graph_phase
 
 
-@contextmanager
-def freeze_gc(enable_cudagraph_gc: bool):
-    """
-    Optimize garbage collection during CUDA graph capture.
-    Clean up, then freeze all remaining objects from being included
-    in future collections if GC is disabled during capture.
-    """
-    gc.collect()
-    should_freeze = not enable_cudagraph_gc
-    if should_freeze:
-        gc.freeze()
-    try:
-        yield
-    finally:
-        if should_freeze:
-            gc.unfreeze()
-            gc.collect()
-
-
 @dataclasses.dataclass(frozen=True)
 class DecodeLadderArgs:
     """The executor config fields the decode graph ladder is built from
@@ -129,6 +119,20 @@ class DecodeLadderArgs:
     data_parallel_size: int
     disable_cuda_graph_padding: bool
     max_cudagraph_capture_size: int
+
+
+@dataclasses.dataclass(frozen=True)
+class DecodeGraphCapturePlan:
+    """One physical target graph and the existing sampler route it reuses."""
+
+    bs: int
+    graph_variant: str
+    sampler_variant: str
+    query_tokens: int
+
+    @property
+    def graph_key(self) -> tuple[str, int]:
+        return self.graph_variant, self.bs
 
 
 def get_batch_sizes_to_capture(
@@ -185,6 +189,8 @@ def prepare_capture_metadata(
     seq_lens: torch.Tensor,
     block_tables: dict[str, torch.Tensor],
     num_tokens: int,
+    cuda_graph_variant: str,
+    verify_layout=None,
 ) -> None:
     """Initialize target and draft capture state in the restorable metadata pool."""
     backends = [attn_backend]
@@ -198,7 +204,24 @@ def prepare_capture_metadata(
                 seq_lens,
                 ForwardMode.DECODE,
                 block_tables=block_tables,
-                num_tokens=num_tokens,
+                num_tokens=(
+                    num_tokens
+                    if backend is attn_backend
+                    else (
+                        batch_size * verify_layout.candidate_width
+                        if verify_layout is not None
+                        else num_tokens
+                    )
+                ),
+                cuda_graph_variant=cuda_graph_variant,
+                **(
+                    {
+                        "verify_layout": verify_layout,
+                        "decode_query_indptr": verify_layout.query_start_loc,
+                    }
+                    if backend is attn_backend and verify_layout is not None
+                    else {}
+                ),
             )
 
 
@@ -402,6 +425,15 @@ def _update_npu_graph_lengths(graph: object, seq_lens: torch.Tensor) -> None:
         graph.update(cpu_update_input=[{"actual_seq_lengths_kv": lengths}])
 
 
+@dataclasses.dataclass(frozen=True)
+class CapturedDecodeGraph:
+    """The executable, its output views and its state writer share a lifetime."""
+
+    graph: object
+    outputs: tuple
+    state_commit: GraphStateCommit | None
+
+
 class ForwardStepRunner:
     """Owns one forward step end to end: metadata prep, then execution.
 
@@ -436,6 +468,8 @@ class ForwardStepRunner:
         runtime_states: RuntimeStates | None = None,
         decode_graph_supported: bool = True,
         moe_source_rows: tuple[MoESourceRows, ...] = (),
+        *,
+        capture_stream: torch.Stream | None = None,
     ):
         self.config = config
         self.moe_source_rows: tuple[MoESourceRows, ...] = moe_source_rows
@@ -514,6 +548,12 @@ class ForwardStepRunner:
                 max_tokens_per_req=self.max_tokens_per_req,
                 overlap_schedule_depth=self.overlap_schedule_depth,
                 max_extend_tokens=config.prefill_graph_max_tokens,
+                incremental_slot_count=(
+                    config.max_req_pool_size + 1
+                    if not config.prefill_only
+                    and draft_attn_backend in (None, attn_backend)
+                    else 0
+                ),
             )
             if draft_attn_backend is not None:
                 draft_attn_backend.init_cuda_graph_state(
@@ -555,10 +595,8 @@ class ForwardStepRunner:
                 for spec in token_to_kv_pool.arena.cache_group_specs
             }
 
-        self.graphs: dict[tuple[str, int], object] = {}
-        self.output_buffers: dict[tuple[str, int], tuple] = {}
-        # The padded batch the last call replayed a decode graph at (None: eager).
-        self.last_graph_bs: int | None = None
+        self.graphs: dict[tuple[str, int], CapturedDecodeGraph] = {}
+        self.last_graph_key: tuple[str, int] | None = None
         self._reported_query_graphs: set[tuple[str, int, int | None]] = set()
         self._decode_query_tokens: int | None = None
         # TOKENSPEED_GRAPH_DEBUG=1: capture-time tensor-identity snapshots,
@@ -576,34 +614,36 @@ class ForwardStepRunner:
         self._expert_load_rows: ExpertLoadRowMask | None = (
             placement.load_rows if placement is not None else None
         )
-        # MegaMoE stages a padded replay's filler rows with no experts: the
-        # replay writes its (live, padded) request counts here and (1, 1)
-        # after, so eager and prefill-graph forwards route every row. It stays
-        # None, and MegaMoE routes every row, unless every rank stages its
-        # attention-DP group's whole batch.
+        if config.enable_adaptive_verify and self._expert_load_rows is not None:
+            self._expert_load_rows.validate_packed()
+        # MegaMoE stages a padded replay's filler rows with no experts, and
+        # Gluon Petit dispatches and combines only the live rows: the replay
+        # writes its (live, padded) request counts here and (1, 1) after, so
+        # eager and prefill-graph forwards route every row. It stays None, and
+        # the MoE routes every row, unless every rank stages its attention-DP
+        # group's whole batch.
         self._mega_moe_live_requests: torch.Tensor | None = None
         whole_batches = mega_moe_stages_whole_batches(
             attention_tp_size=config.attention_tp_size,
             moe_tp_ep_size=config.moe_tp_ep_size,
         )
         if torch.device(self.device).type == "cuda" and whole_batches:
-            # Imported here: layers.moe imports this module (latent.py). The
-            # pair is shared MegaMoE staging state, not a kernel op.
-            # Hooks on a registered kernel (plan["warmup"]) are reached through
-            # a MoE layer's plan, and the runner holds no MoE layer; the pair
-            # is one buffer for every MegaMoE layer, target and drafter alike.
-            from tokenspeed_kernel.ops.moe.deep_gemm import mega_moe_live_requests
+            # Imported here: layers.moe imports this module (latent.py).
+            from tokenspeed.runtime.layers.moe.utils import (
+                get_moe_backend,
+                moe_live_requests,
+            )
 
-            from tokenspeed.runtime.layers.moe.utils import get_moe_backend
-
-            if get_moe_backend().is_mega_moe():
-                self._mega_moe_live_requests = mega_moe_live_requests(self.device)
-        # The capture side stream. Created here, not in capture(): the
-        # prefill graph shares it (PrefillGraph._capture_bucket reads
-        # decode_wrapper.stream), and a backend may declare
-        # decode_graph=False while leaving the prefill graph on — decode
-        # capture never runs then, but the attribute must still exist.
-        self.stream = self.device_module.Stream()
+            live = moe_live_requests(get_moe_backend(), self.device)
+            if live is not None:
+                self._mega_moe_live_requests = live.pair
+        # Prefill borrows this stream even when decode capture is disabled.
+        # Standalone runners without an executor own their capture stream.
+        self.stream = (
+            capture_stream
+            if capture_stream is not None
+            else self.device_module.Stream()
+        )
         self.draft_overlap: DecodeGraphOverlap | None = None
         if resolve_draft_overlap(
             os.environ.get(DRAFT_GRAPH_OVERLAP_ENV),
@@ -613,6 +653,11 @@ class ForwardStepRunner:
             self.draft_overlap = DecodeGraphOverlap()
         if self.drafter is not None:
             self.drafter.decode_overlap = self.draft_overlap
+
+    @property
+    def last_graph_bs(self) -> int | None:
+        """Padded batch size of the last decode replay, or None after eager."""
+        return self.last_graph_key[1] if self.last_graph_key is not None else None
 
     def _draft_overlap_ineligibility(self) -> str | None:
         """This runner's first unmet draft-overlap condition (stream and state ownership)."""
@@ -659,18 +704,21 @@ class ForwardStepRunner:
             observer: Measured around each capture, for the same caller.
         """
         rank = self.global_rank
-        # Capture backend-declared sampler variants explicitly.
-        ladders = self.capture_ladders(entries)
+        # Capture backend-declared variants with their original sampler routes.
+        capture_plans = self._capture_plans_by_variant()
+        ladders = self._capture_ladders(capture_plans, entries)
         capture_items = [
-            (variant, ladders[f"decode:{variant}"].widths[i])
-            for variant in self.capture_plan
+            plans[i]
+            for variant, plans in capture_plans.items()
             for i in ladders[f"decode:{variant}"].sampled
         ]
         capture_range = tqdm.tqdm(capture_items) if rank == 0 else capture_items
         if rank == 0:
-            batch_sizes = list(dict.fromkeys(bs for _variant, bs in capture_items))
+            batch_sizes = list(dict.fromkeys(plan.bs for plan in capture_items))
             logger.info(f"Capturing batches: {batch_sizes!s}")
-        for variant, bs in capture_range:
+        for plan in capture_range:
+            bs = plan.bs
+            variant = plan.graph_variant
             if rank == 0:
                 avail_mem = get_available_gpu_memory(
                     self.device, self.gpu_id, empty_cache=False
@@ -683,28 +731,24 @@ class ForwardStepRunner:
                 capture_range.set_description(
                     f"Capturing batches ({bs=}{variant_desc} {avail_mem=:.2f} GB)"
                 )
-            graph, output_buffers = self._capture_one(
-                bs, variant=variant, observer=observer.measure(f"decode:{variant}")
+            self.graphs[plan.graph_key] = self._capture_one(
+                plan, observer=observer.measure(f"decode:{variant}")
             )
-            self.graphs[(variant, bs)] = graph
-            self.output_buffers[(variant, bs)] = output_buffers
 
-    @property
-    def capture_plan(self) -> dict[str, list[int]]:
-        """Batch sizes a full capture records, per sampler variant, in order.
-
-        The one channel: the capture loop iterates it and the projection counts
-        it. Keyed by variant rather than by series name -- the series name is
-        how the projection labels a ladder, not something the capture knows.
-        """
+    def _capture_plans_by_variant(self) -> dict[str, list[DecodeGraphCapturePlan]]:
         if self.disable:
             return {}
-        ladder = sorted(self.capture_bs, reverse=True)
-        plan: dict[str, list[int]] = {}
-        for bs in ladder:
-            for variant in self._cuda_graph_capture_variants(bs):
-                plan.setdefault(variant, []).append(bs)
-        return plan
+        plans: dict[str, list[DecodeGraphCapturePlan]] = {}
+        for bs in sorted(self.capture_bs, reverse=True):
+            for plan in self._cuda_graph_capture_plans(bs):
+                plans.setdefault(plan.graph_variant, []).append(plan)
+        return plans
+
+    def capture_query_sizes(self) -> Iterator[int]:
+        """Yield physical target row counts, including packed verify variants."""
+        for plans in self._capture_plans_by_variant().values():
+            for plan in plans:
+                yield plan.query_tokens
 
     def capture_ladders(self, entries: int | None) -> dict[str, CapturedLadder]:
         """Each variant's batch sizes off the plan, and the positions ``entries`` samples.
@@ -713,11 +757,17 @@ class ForwardStepRunner:
         first capture is a one-off that must not be extrapolated across the
         ladder entries the probe did not sample.
         """
+        return self._capture_ladders(self._capture_plans_by_variant(), entries)
+
+    @staticmethod
+    def _capture_ladders(
+        plans: dict[str, list[DecodeGraphCapturePlan]], entries: int | None
+    ) -> dict[str, CapturedLadder]:
         return {
             f"decode:{variant}": CapturedLadder(
-                ladder, probe_positions(len(ladder), entries)
+                [plan.bs for plan in items], probe_positions(len(items), entries)
             )
-            for variant, ladder in self.capture_plan.items()
+            for variant, items in plans.items()
         }
 
     def release_graphs(self) -> None:
@@ -733,16 +783,15 @@ class ForwardStepRunner:
         if self.draft_overlap is not None:
             self.draft_overlap.release()
         self.graphs.clear()
-        self.output_buffers.clear()
         self._metadata_snapshots.clear()
         self._reported_query_graphs.clear()
         # The tables name no arena; only the graphs and their pool go.
         global_graph_memory_pool = None
 
-    def _cuda_graph_capture_variants(self, bs: int) -> tuple[str, ...]:
-        variants = (CUDA_GRAPH_VARIANT_DEFAULT,)
+    def _cuda_graph_capture_plans(self, bs: int) -> tuple[DecodeGraphCapturePlan, ...]:
+        sampler_variants = (CUDA_GRAPH_VARIANT_DEFAULT,)
         if self.sampling_backend is not None:
-            variants = tuple(
+            sampler_variants = tuple(
                 dict.fromkeys(
                     (
                         CUDA_GRAPH_VARIANT_DEFAULT,
@@ -753,16 +802,38 @@ class ForwardStepRunner:
                 )
             )
         drafter = self.drafter
-        capacities = (
-            (bs * self.max_tokens_per_req,)
+        full_query_tokens = bs * self.max_tokens_per_req
+        query_capacities = (
+            (full_query_tokens,)
             if drafter is None
             else drafter.decode_graph_query_capacities(bs)
         )
-        return tuple(
-            self._query_variant(v, capacity, bs)
-            for capacity in reversed(capacities)
-            for v in variants
-        )
+        plans: list[DecodeGraphCapturePlan] = []
+        for query_tokens in reversed(query_capacities):
+            for sampler_variant in sampler_variants:
+                if sampler_variant == "packed_full" and (
+                    query_tokens != full_query_tokens or bs == 1
+                ):
+                    continue
+                if query_tokens != full_query_tokens and not (
+                    drafter.decode_graph_query_variant_supported(sampler_variant)
+                ):
+                    continue
+                attention_variants = self.attn_backend.decode_graph_capture_variants(
+                    sampler_variant, bs, query_tokens
+                )
+                for attention_variant in attention_variants:
+                    plans.append(
+                        DecodeGraphCapturePlan(
+                            bs=bs,
+                            graph_variant=self._query_variant(
+                                attention_variant, query_tokens, bs
+                            ),
+                            sampler_variant=sampler_variant,
+                            query_tokens=query_tokens,
+                        )
+                    )
+        return tuple(plans)
 
     def _query_variant(self, variant: str, query_tokens: int, bs: int) -> str:
         return (
@@ -771,30 +842,31 @@ class ForwardStepRunner:
             else f"{variant}:query{query_tokens}"
         )
 
-    def _split_query_variant(self, variant: str, bs: int) -> tuple[str, int]:
-        base, sep, tokens = variant.rpartition(":query")
-        return (base, int(tokens)) if sep else (variant, bs * self.max_tokens_per_req)
-
     def _prepare_sampling_capture(self, bs: int, variant: str) -> None:
         if self.sampling_backend is None:
             return
         self.sampling_backend.prepare_capture_variant(
             bs=bs,
             num_tokens_per_req=self.max_tokens_per_req,
-            variant=self._split_query_variant(variant, bs)[0],
+            variant=variant,
         )
 
-    def _cuda_graph_replay_variant(self) -> str:
-        if self.sampling_backend is None:
-            return CUDA_GRAPH_VARIANT_DEFAULT
-        return self.sampling_backend.cuda_graph_replay_variant(self.max_tokens_per_req)
-
-    def _cuda_graph_key(self, bs: int) -> tuple[str, int]:
-        variant = self._query_variant(
-            self._cuda_graph_replay_variant(),
-            self._decode_query_tokens or bs * self.max_tokens_per_req,
-            bs,
+    def _cuda_graph_replay_variant(self, bs: int, *, verify_layout) -> str:
+        variant = CUDA_GRAPH_VARIANT_DEFAULT
+        if verify_layout is not None:
+            variant = verify_layout.replay_variant
+        elif self.sampling_backend is not None:
+            variant = self.sampling_backend.cuda_graph_replay_variant(
+                self.max_tokens_per_req
+            )
+        query_tokens = self._decode_query_tokens or bs * self.max_tokens_per_req
+        variant = self.attn_backend.decode_graph_replay_variant(
+            variant, bs, query_tokens
         )
+        return self._query_variant(variant, query_tokens, bs)
+
+    def _cuda_graph_key(self, bs: int, *, verify_layout=None) -> tuple[str, int]:
+        variant = self._cuda_graph_replay_variant(bs, verify_layout=verify_layout)
         key = (variant, bs)
         if key in self.graphs:
             return key
@@ -805,7 +877,7 @@ class ForwardStepRunner:
                 if graph_bs == bs
             )
             raise RuntimeError(
-                "Sampling backend requested CUDA graph variant "
+                "Backend requested CUDA graph variant "
                 f"{variant!r} for batch size {bs}, but it was not captured. "
                 f"Captured variants for this batch size: {captured_variants}."
             )
@@ -825,6 +897,13 @@ class ForwardStepRunner:
         if self.draft_attn_backend is not None:
             snapshots["draft"] = snapshot_graph_metadata(self.draft_attn_backend)
         self._metadata_snapshots[graph_key] = snapshots
+
+    def mark_packed_expert_rows(self, layout):
+        """Refresh load counters after the graph's device CSR allocator."""
+        if self._expert_load_rows is not None:
+            self._expert_load_rows.mark_packed(
+                layout.live_rows[: layout.query_capacity]
+            )
 
     def _verify_graph_metadata(self, graph_key: tuple[str, int]) -> None:
         """Assert the refresh rebound the tensors the captured graph reads."""
@@ -851,12 +930,30 @@ class ForwardStepRunner:
         if self.runtime_states is None or not (
             self.runtime_states.has_request_token_history
         ):
+            # Ascend verification consumes the same mask even without a
+            # request-token history. Refresh it outside the captured graph.
+            if self.device == "npu" and self.config.enable_adaptive_verify:
+                self.input_buffers.prepare_active_request_mask(
+                    active_bs=active_bs, padded_bs=padded_bs
+                )
             return
         self.input_buffers.prepare_request_token_history_graph_inputs(
             active_bs=active_bs,
             padded_bs=padded_bs,
             decode_width=self.max_tokens_per_req,
         )
+
+    @contextmanager
+    def graph_capture_scope(self, graph, capture):
+        """Enter capture mode and bind TP kernel workspace lifetimes for a custom graph."""
+        global _is_capture_mode, _is_cuda_graph_phase
+        previous = _is_capture_mode, _is_cuda_graph_phase
+        _is_capture_mode = _is_cuda_graph_phase = True
+        try:
+            with capture_session(graph), capture:
+                yield
+        finally:
+            _is_capture_mode, _is_cuda_graph_phase = previous
 
     def _capture_forward(
         self, bs: int, ctx: ForwardContext, sampling_info: SamplingBatchInfo
@@ -865,7 +962,7 @@ class ForwardStepRunner:
 
         Restores the query extent a round starts from first. Packed
         verification narrows ``ctx.input_num_tokens`` for the rest of the
-        forward that selected it, while the warmups and the capture share one
+        forward that selected it, while the warmup and the capture share one
         context. The grammar fill slices this round's verify candidates by
         that extent, so a narrowed context would record an empty copy and
         every replay would fill its masks from stale draft tokens.
@@ -892,11 +989,27 @@ class ForwardStepRunner:
 
     def _capture_one(
         self,
-        bs: int,
+        plan: DecodeGraphCapturePlan,
         *,
         observer: AbstractContextManager[None],
-        variant: str = CUDA_GRAPH_VARIANT_DEFAULT,
-    ):
+    ) -> CapturedDecodeGraph:
+        global _is_capture_mode, _is_cuda_graph_phase
+        try:
+            return self._record_decode_graph(plan, observer)
+        finally:
+            _is_capture_mode = False
+            _is_cuda_graph_phase = False
+            if self.drafter is not None:
+                self.drafter.set_decode_graph_query_extent(None)
+            if self.capturable_grammar is not None:
+                # Drop any unconsumed capture batch, including on failure.
+                self.capturable_grammar.reset_state()
+
+    def _record_decode_graph(
+        self, plan: DecodeGraphCapturePlan, observer: AbstractContextManager[None]
+    ) -> CapturedDecodeGraph:
+        bs = plan.bs
+        variant = plan.graph_variant
         graph_cls = (
             self.device_module.NPUGraph
             if self.device == "npu"
@@ -973,29 +1086,46 @@ class ForwardStepRunner:
             bind_grammar_mask_buf,
         )
 
+        query_tokens = plan.query_tokens
+        sampler_variant = plan.sampler_variant
+        adaptive_layout = (
+            self.drafter is not None and query_tokens < bs * self.max_tokens_per_req
+        )
+        packed_full = (
+            self.drafter is not None
+            and self.drafter.select_layout_before_metadata
+            and sampler_variant == "packed_full"
+        )
+
         # Bind whichever grammar buffer is active so the captured sampler
         # records the apply_vocab_mask call. At replay, runtime fills the
         # bound buffer in place (host node for capturable, sync H2D for
         # eager) — the captured graph reads from the same memory.
-        bind_grammar_mask_buf(
-            sampling_info,
-            self.eager_grammar_buffers,
-            bs,
-            spec=self.drafter is not None,
-            capturable=self.capturable_grammar,
-            grammar_backend=self.grammar_backend,
-        )
+        if not (
+            packed_full
+            or (adaptive_layout and self.drafter.select_layout_before_metadata)
+        ):
+            bind_grammar_mask_buf(
+                sampling_info,
+                self.eager_grammar_buffers,
+                bs,
+                spec=self.drafter is not None,
+                capturable=self.capturable_grammar,
+                grammar_backend=self.grammar_backend,
+            )
 
-        _, query_tokens = self._split_query_variant(variant, bs)
-        adaptive_layout = (
-            self.drafter is not None and query_tokens < bs * self.max_tokens_per_req
-        )
-        if adaptive_layout:
+        if packed_full:
+            with self.memory_saver_adapter.named_region("runtime_states"):
+                self.drafter.prepare_decode_graph_token_capture_layout(
+                    bs=bs, query_tokens=query_tokens, replay_variant=sampler_variant
+                )
+        elif adaptive_layout:
             # Select the layout outside the graph. Runtime replay updates the
             # same storage, while every graph records a fixed physical extent.
-            self.drafter.prepare_decode_graph_token_capture_layout(
-                bs=bs, query_tokens=query_tokens
-            )
+            with self.memory_saver_adapter.named_region("runtime_states"):
+                self.drafter.prepare_decode_graph_token_capture_layout(
+                    bs=bs, query_tokens=query_tokens
+                )
         if self.drafter is not None:
             # Full capacity explicitly captures the native layout. None means
             # eager policy selection and must not be used during graph capture.
@@ -1007,19 +1137,18 @@ class ForwardStepRunner:
         global _is_cuda_graph_phase
         _is_cuda_graph_phase = True
 
-        # Warm the same primary stream used by capture. Capture-only auxiliary
-        # branches use this graph phase to warm their own streams serially.
+        # Warm this exact shape and variant once on the capture stream.
+        # Auxiliary branches use the graph phase to warm their own streams.
         with self.device_module.stream(self.stream):
-            for _ in range(4):
-                self.device_module.synchronize()
-                self._capture_barrier()
-                self._prepare_sampling_capture(bs=bs, variant=variant)
-                # Keep warmup seq_lens >= q_len_per_req so no query row gets an
-                # empty causal span; a stale seq_len of 1 overflows to non-finite KV.
-                self.input_buffers.seq_lens_buf[:bs].fill_(self.max_tokens_per_req)
-                self._init_capture_metadata(bs, query_tokens=query_tokens)
-                run_once()
-            # Order the reset below after the last warmup's stateful kernels.
+            self.device_module.synchronize()
+            self._capture_barrier()
+            self._prepare_sampling_capture(bs=bs, variant=sampler_variant)
+            # Keep warmup seq_lens >= q_len_per_req so no query row gets an
+            # empty causal span; a stale seq_len of 1 overflows to non-finite KV.
+            self.input_buffers.seq_lens_buf[:bs].fill_(self.max_tokens_per_req)
+            self._init_capture_metadata(bs, query_tokens=query_tokens, variant=variant)
+            run_once()
+            # Finish stateful kernels before resetting the sampler.
             self.device_module.synchronize()
 
         # Clear any per-pool state that warm-up dirtied at pool row 0,
@@ -1030,19 +1159,30 @@ class ForwardStepRunner:
         self.device_module.synchronize()
         self._capture_barrier()
 
-        # Warmups can switch a backend back to eager metadata objects. Restore
+        # Warmup can switch a backend back to eager metadata objects. Restore
         # the graph-backed metadata immediately before capture so replay-time
         # metadata refreshes update the same tensors recorded by the graph.
-        self._init_capture_metadata(bs, query_tokens=query_tokens)
+        self._init_capture_metadata(bs, query_tokens=query_tokens, variant=variant)
 
         # Fill sampler buffers OUTSIDE the capture so RNG ops aren't recorded.
-        self._prepare_sampling_capture(bs=bs, variant=variant)
-        # Warmup forwards can mutate aliased metadata buffers, so refresh
+        self._prepare_sampling_capture(bs=bs, variant=sampler_variant)
+        # The warmup can mutate aliased metadata buffers, so refresh
         # them again immediately before graph capture records the final views.
-        self._init_capture_metadata(bs, query_tokens=query_tokens)
+        self._init_capture_metadata(bs, query_tokens=query_tokens, variant=variant)
 
         if self._graph_debug and self.device == "npu":
-            self._snapshot_graph_metadata((variant, bs))
+            self._snapshot_graph_metadata(plan.graph_key)
+
+        # Only the recorded forward owns publication. The eager warmup
+        # uses dummy rows and never establishes a replay contract.
+        if (
+            self.drafter is not None
+            and self.drafter.supports_concurrent_state_commit
+            and not adaptive_layout
+            and not self.config.spec_draft_tree
+            and self.draft_overlap is None
+        ):
+            ctx.graph_state_commit = self.attn_backend.prepare_graph_state_commit(bs)
 
         self.deepep_adapter.capture()
 
@@ -1087,29 +1227,23 @@ class ForwardStepRunner:
             )
             with overlap_capture, capture_session(graph), graph_capture:
                 out = run_once()
-            # The drafter's own graphs at this batch share the pool and the measure.
-            if self.drafter is not None and variant == CUDA_GRAPH_VARIANT_DEFAULT:
+            # Attention-only variants reuse the sampler and drafter's default graphs.
+            if (
+                self.drafter is not None
+                and variant == sampler_variant == CUDA_GRAPH_VARIANT_DEFAULT
+            ):
                 self.drafter.capture_round_graphs(
                     bs, stream=self.stream, pool=graph.pool()
                 )
 
         self.device_module.synchronize()
         self._capture_barrier()
-        _is_capture_mode = False
-        _is_cuda_graph_phase = False
-
-        # Drop the capture's unconsumed batch; the first replay would pop it.
-        if self.capturable_grammar is not None:
-            self.capturable_grammar.reset_state()
-
         global_graph_memory_pool = graph.pool()
 
         if self._graph_debug and self.device != "npu":
-            self._snapshot_graph_metadata((variant, bs))
+            self._snapshot_graph_metadata(plan.graph_key)
 
-        if self.drafter is not None:
-            self.drafter.set_decode_graph_query_extent(None)
-        return graph, out
+        return CapturedDecodeGraph(graph, out, state_commit=ctx.graph_state_commit)
 
     def warmup_decode_path(
         self,
@@ -1196,7 +1330,7 @@ class ForwardStepRunner:
                     variant=CUDA_GRAPH_VARIANT_DEFAULT,
                 )
                 self.input_buffers.seq_lens_buf[:bs].fill_(self.max_tokens_per_req)
-                self._init_capture_metadata(bs)
+                self._init_capture_metadata(bs, variant=CUDA_GRAPH_VARIANT_DEFAULT)
                 self._capture_forward(bs, ctx, sampling_info)
                 self.device_module.synchronize()
                 self._capture_barrier()
@@ -1218,15 +1352,23 @@ class ForwardStepRunner:
         """
         return {gid: table[:bs] for gid, table in self._placeholder_tables.items()}
 
+    def update_npu_graph_lengths(self, graph: object, seq_lens: torch.Tensor) -> None:
+        """Publish this bucket's KV lengths for serving and timed profile replays."""
+        if self.attn_backend.requires_npu_graph_update:
+            _update_npu_graph_lengths(graph, seq_lens)
+
     def decode_graph_for_profile(
         self, *, bs: int, query_tokens: int, variant: str
     ) -> torch.cuda.CUDAGraph | None:
         """Look up a captured startup tier by its logical request/query extents.
 
-        None means the tier was not captured and must not be measured. Graph
-        keys and their native full-width encoding stay owned by the runner.
+        Startup measurement replays the raw graph without preparing a state
+        writer. Only lend it tiers that can run without that preparation.
         """
-        return self.graphs.get((self._query_variant(variant, query_tokens, bs), bs))
+        captured = self.graphs.get((self._query_variant(variant, query_tokens, bs), bs))
+        if captured is None or captured.state_commit is not None:
+            return None
+        return captured.graph
 
     @contextmanager
     def decode_profile_metadata(
@@ -1241,6 +1383,13 @@ class ForwardStepRunner:
 
         def prepare(query_tokens: int) -> None:
             self._prepare_sampling_capture(bs=bs, variant=variant)
+            layout = (
+                None
+                if self.drafter is None
+                else self.drafter.decode_verify_layout(
+                    batch_size=bs, query_capacity=query_tokens
+                )
+            )
             self._prepare_decode_metadata(
                 bs,
                 bs,
@@ -1250,6 +1399,7 @@ class ForwardStepRunner:
                 use_graph=True,
                 settle=lambda: None,
                 block_tables=block_tables,
+                verify_layout=layout,
             )
             for rows in self.moe_source_rows:
                 rows.upload_scattered(query_tokens, [query_tokens] * self.world_size)
@@ -1258,14 +1408,22 @@ class ForwardStepRunner:
         try:
             yield prepare
         finally:
-            torch.cuda.synchronize(self.device)
-            self._init_capture_metadata(bs)
+            self.device_module.synchronize(self.device)
+            self._init_capture_metadata(bs, variant=CUDA_GRAPH_VARIANT_DEFAULT)
 
-    def _init_capture_metadata(self, bs: int, *, query_tokens: int | None = None):
+    def _init_capture_metadata(
+        self, bs: int, *, variant: str, query_tokens: int | None = None
+    ):
         """Prepare address-stable decode metadata before entering graph capture."""
         tokens = bs * self.max_tokens_per_req
+        capacity = tokens if query_tokens is None else query_tokens
+        drafter = self.drafter
+        layout = (
+            None
+            if drafter is None
+            else drafter.decode_verify_layout(batch_size=bs, query_capacity=capacity)
+        )
         for rows in self.moe_source_rows:
-            capacity = query_tokens if query_tokens is not None else tokens
             rows.upload_scattered(capacity, [capacity] * self.world_size)
         tables = self.placeholder_block_tables(bs)
         prepare_capture_metadata(
@@ -1276,7 +1434,9 @@ class ForwardStepRunner:
             req_pool_indices=self.input_buffers.req_pool_indices_buf[:bs],
             seq_lens=self.input_buffers.seq_lens_buf[:bs],
             block_tables=tables,
-            num_tokens=bs * self.max_tokens_per_req,
+            num_tokens=capacity if layout is not None else tokens,
+            cuda_graph_variant=variant,
+            verify_layout=layout,
         )
         if self.draft_attn_backend is not None:
             # Draft metadata aliases the same arena tables and input buffers.
@@ -1294,7 +1454,8 @@ class ForwardStepRunner:
         use_graph: bool,
         settle: Callable[[], None],
         block_tables: dict | None = None,
-        **cache_kwargs,
+        verify_layout=None,
+        resolve_verify_layout: Callable[[], object] | None = None,
     ):
         """The single decode metadata path — graph replay AND eager decode.
 
@@ -1305,9 +1466,38 @@ class ForwardStepRunner:
         """
         if actual_bs == 0 and use_graph and not block_tables:
             block_tables = self.placeholder_block_tables(padded_bs)
-        # Pure decode: ctx.input_num_tokens == bs * max_tokens_per_req
-        # (backends that key off their own buffers ignore it).
-        cache_kwargs["num_tokens"] = padded_bs * self.max_tokens_per_req
+
+        def _refresh_draft() -> None:
+            settle()
+            if self.draft_attn_backend is not None:
+                # Seed the drafter-owned buffer for the round: the DFLASH drafter
+                # reads it directly, and the refresh below snapshots it into the
+                # backend's own seq_lens buffer. Drafters republish their in-loop
+                # edits each step through the same refresh (block drafters) or
+                # advance_draft_forward_metadata.
+                draft_seq_lens = self.drafter.draft_seq_lens_buf[:padded_bs]
+                draft_seq_lens.copy_(seq_lens[:padded_bs])
+                self.draft_attn_backend.refresh_decode_metadata(
+                    padded_bs,
+                    actual_bs,
+                    req_pool_indices,
+                    draft_seq_lens,
+                    forward_mode=ForwardMode.DECODE,
+                    block_tables=block_tables,
+                    for_graph_replay=use_graph,
+                    num_tokens=padded_bs * self.max_tokens_per_req,
+                )
+                # Block drafters re-run the same refresh inside their step loop;
+                # hand them this round's tables (dies with the drafter-side
+                # refresh once the router owns the draft write locations).
+                self.drafter.round_block_tables = block_tables
+
+        if resolve_verify_layout is not None:
+            # Overlap draft metadata + page-table prep with background verify
+            # budget agreement before joining verify_layout for target refresh.
+            _refresh_draft()
+            verify_layout = resolve_verify_layout()
+
         self.attn_backend.refresh_decode_metadata(
             padded_bs,
             actual_bs,
@@ -1316,32 +1506,23 @@ class ForwardStepRunner:
             forward_mode=forward_mode,
             block_tables=block_tables,
             for_graph_replay=use_graph,
-            **cache_kwargs,
+            num_tokens=(
+                padded_bs * self.max_tokens_per_req
+                if verify_layout is None
+                else verify_layout.query_capacity
+            ),
+            **(
+                {
+                    "verify_layout": verify_layout,
+                    "decode_query_indptr": verify_layout.query_start_loc,
+                }
+                if verify_layout is not None
+                else {}
+            ),
         )
-        # A pending draft round drafts over the draft backend's metadata.
-        settle()
-        if self.draft_attn_backend is not None:
-            # Seed the drafter-owned buffer for the round: the DFLASH drafter
-            # reads it directly, and the refresh below snapshots it into the
-            # backend's own seq_lens buffer. Drafters republish their in-loop
-            # edits each step through the same refresh (block drafters) or
-            # advance_draft_forward_metadata.
-            draft_seq_lens = self.drafter.draft_seq_lens_buf[:padded_bs]
-            draft_seq_lens.copy_(seq_lens[:padded_bs])
-            self.draft_attn_backend.refresh_decode_metadata(
-                padded_bs,
-                actual_bs,
-                req_pool_indices,
-                draft_seq_lens,
-                forward_mode=ForwardMode.DECODE,
-                block_tables=block_tables,
-                for_graph_replay=use_graph,
-                num_tokens=padded_bs * self.max_tokens_per_req,
-            )
-            # Block drafters re-run the same refresh inside their step loop;
-            # hand them this round's tables (dies with the drafter-side
-            # refresh once the router owns the draft write locations).
-            self.drafter.round_block_tables = block_tables
+        if resolve_verify_layout is None:
+            # A pending draft round drafts over the draft backend's metadata.
+            _refresh_draft()
 
     @nvtx_range("attn_meta_prep", color="orange")
     def _init_forward_metadata(
@@ -1428,12 +1609,10 @@ class ForwardStepRunner:
         index = bisect.bisect_left(self.capture_bs, target_bs)
         return self.capture_bs[index]
 
-    def _pad_graph_req_pool_indices(
-        self, active_req_pool_indices: torch.Tensor, padded_bs: int
-    ) -> torch.Tensor:
-        pad = padded_bs - active_req_pool_indices.shape[0]
-        if pad <= 0:
-            return active_req_pool_indices
+    def _pad_graph_inputs(self, bs: int, padded_bs: int) -> None:
+        """Refresh only the padding rows of the graph's input buffers."""
+        self.input_buffers.seq_lens_buf[bs:padded_bs].fill_(1)
+        padding_slot = 0
         if self.config.spec_algo in ("DFLASH", "DSPARK"):
             # Route padding rows to the sentinel req-pool slot
             # (max_req_pool_size), not slot 0. The DFLASH draft derives each
@@ -1441,16 +1620,8 @@ class ForwardStepRunner:
             # padding rows pointing at slot 0 would grow unbounded with
             # request 0's context and hang the draft block-decode kernel.
             # The sentinel row stays zero-init (length 0, dummy page 0).
-            sentinel = int(self.config.max_req_pool_size)
-            return torch.cat(
-                [
-                    active_req_pool_indices,
-                    active_req_pool_indices.new_full((pad,), sentinel),
-                ]
-            )
-        return torch.cat(
-            [active_req_pool_indices, active_req_pool_indices.new_zeros(pad)]
-        )
+            padding_slot = int(self.config.max_req_pool_size)
+        self.input_buffers.req_pool_indices_buf[bs:padded_bs].fill_(padding_slot)
 
     def __call__(
         self,
@@ -1489,9 +1660,9 @@ class ForwardStepRunner:
         decode, which plans nothing from them, gets none.
 
         ``settle`` finishes what the inputs still wait on (a pending draft
-        round): a decode calls it once the target's decode metadata, which
-        that round does not read, is prepared; any other forward calls it
-        first.
+        round). Adaptive DFlash calls it before selecting the target layout;
+        other decodes call it after preparing target metadata, which the
+        pending draft does not read. Other forwards call it first.
 
         Returns ``(output_tokens, output_lengths, output_logprobs,
         output_cumulative_probs, forward_logprobs)``; the last is an
@@ -1502,98 +1673,170 @@ class ForwardStepRunner:
         share the tokens' rows on both paths.
         """
         use_graph = self._can_use_graph(bs, ctx)
+        captured = None
         padded_bs = self._padded_bs(bs, ctx) if use_graph else bs
-        active_req_pool_indices = self.input_buffers.req_pool_indices_buf[:bs]
 
-        live_output_layout = ctx.output_layout
-        if use_graph and padded_bs != bs:
-            ctx.bs = padded_bs
-            ctx.output_layout = ForwardOutputLayout(
-                0, 0, padded_bs, self.max_tokens_per_req
+        # DFlash selection reads completed feedback and drafter-owned layouts,
+        # not target metadata. Settle its pending draft before selecting, as
+        # on the legacy path; leave DSpark and fixed-width ordering unchanged.
+        preselect_layout = (
+            use_graph
+            and self.drafter is not None
+            and self.drafter.select_layout_before_metadata
+        )
+        selection = (
+            self.drafter.overlap_decode_graph_token_layout(
+                ctx, actual_bs=bs, padded_bs=padded_bs
             )
-            pad = padded_bs - bs
-            seq_lens = torch.nn.functional.pad(
-                self.input_buffers.seq_lens_buf[:bs], (0, pad), value=1
-            )
-            req_pool_indices = self._pad_graph_req_pool_indices(
-                active_req_pool_indices, padded_bs
-            )
-            self.input_buffers.seq_lens_buf[:padded_bs].copy_(seq_lens)
-            self.input_buffers.req_pool_indices_buf[:padded_bs].copy_(req_pool_indices)
-            # Execution slots take no padding pass: the fill uploads every row
-            # past the batch as execution_slot_padding (max_bs + 1, never a
-            # request-pool padding row) with the rows themselves, so the eager
-            # and graph paths read one buffer and padding costs no launch.
-        else:
+            if preselect_layout
+            else nullcontext(None)
+        )
+        with selection as finish_selection:
+            live_output_layout = ctx.output_layout
+            if use_graph and padded_bs != bs:
+                ctx.bs = padded_bs
+                ctx.output_layout = ForwardOutputLayout(
+                    0, 0, padded_bs, self.max_tokens_per_req
+                )
+                self._pad_graph_inputs(bs, padded_bs)
+                # Execution slots take no padding pass: the fill uploads every row
+                # past the batch as execution_slot_padding (max_bs + 1, never a
+                # request-pool padding row) with the rows themselves, so the eager
+                # and graph paths read one buffer and padding costs no launch.
             seq_lens = self.input_buffers.seq_lens_buf[:padded_bs]
             req_pool_indices = self.input_buffers.req_pool_indices_buf[:padded_bs]
 
-        if use_graph:
-            self._prepare_request_token_history_graph_inputs(
-                active_bs=bs, padded_bs=padded_bs
-            )
-
-        # Live delivery guard: a live batch must carry every published
-        # group's table — the persistent decode buffers (and the extend
-        # metadata) would otherwise serve stale pages. The bs==0 idle replay
-        # synthesizes placeholders downstream.
-        if bs > 0 and not ctx.forward_mode.is_idle():
-            published = tuple(
-                str(spec.group_id)
-                for spec in self.token_to_kv_pool.arena.cache_group_specs
-            )
-            missing = set(published) - set(block_tables or {})
-            if missing:
-                raise RuntimeError(
-                    f"ForwardStepRunner: block_tables at bs={bs} "
-                    f"({ctx.forward_mode.name}) is missing published cache "
-                    f"groups {sorted(missing)} (delivered: "
-                    f"{sorted(block_tables or {})})."
+            if use_graph:
+                self._prepare_request_token_history_graph_inputs(
+                    active_bs=bs, padded_bs=padded_bs
+                )
+            elif (
+                self.device == "npu"
+                and ctx.forward_mode.is_decode()
+                and self.config.enable_adaptive_verify
+                and (
+                    self.runtime_states is None
+                    or not self.runtime_states.has_request_token_history
+                )
+            ):
+                # Eager decode can reuse rows left inactive by a padded replay.
+                self.input_buffers.prepare_active_request_mask(
+                    active_bs=bs, padded_bs=padded_bs
                 )
 
-        # _can_use_graph already requires a decode mode, so this branches on
-        # the mode alone: decode → unified refresh; extend/mixed → construct.
-        if ctx.forward_mode.is_decode():
-            self._prepare_decode_metadata(
-                padded_bs,
-                bs,
-                req_pool_indices,
-                seq_lens,
-                forward_mode=ctx.forward_mode,
-                use_graph=use_graph,
-                settle=settle,
-                block_tables=block_tables,
-            )
-        else:
-            settle()
-            # Extend/mixed (and the never-in-practice eager idle): dynamic
-            # shapes, fresh construction.
-            self._init_forward_metadata(
-                padded_bs,
-                ctx.num_extends,
-                req_pool_indices,
-                seq_lens,
-                forward_mode=ctx.forward_mode,
-                extend_with_prefix=extend_with_prefix,
-                extend_prefix_lens=extend_prefix_lens,
-                extend_prefix_lens_cpu=extend_prefix_lens_cpu,
-                extend_seq_lens=extend_seq_lens,
-                extend_seq_lens_cpu=extend_seq_lens_cpu,
-                extend_replay_lens_cpu=extend_replay_lens_cpu,
-                extend_prompt_lens_cpu=extend_prompt_lens_cpu,
-                extend_state_checkpoint_lens_cpu=extend_state_checkpoint_lens_cpu,
-                query_shard=ctx.query_shard,
-                positions=positions,
-                global_num_tokens=ctx.global_num_tokens,
-                all_decode_or_idle=ctx.all_decode_or_idle,
-                capture_hidden_mode=ctx.capture_hidden_mode,
-                num_tokens=ctx.input_num_tokens,
-                block_tables=block_tables,
-                block_tables_cpu=block_tables_cpu,
-            )
+            # Live delivery guard: a live batch must carry every published
+            # group's table — the persistent decode buffers (and the extend
+            # metadata) would otherwise serve stale pages. The bs==0 idle replay
+            # synthesizes placeholders downstream.
+            if bs > 0 and not ctx.forward_mode.is_idle():
+                published = tuple(
+                    str(spec.group_id)
+                    for spec in self.token_to_kv_pool.arena.cache_group_specs
+                )
+                delivered = set(block_tables or {})
+                if isinstance(block_tables, BatchBlockTables):
+                    delivered |= set(block_tables.compact_windows) | set(
+                        block_tables.slot_tables
+                    )
+                missing = set(published) - delivered
+                if missing:
+                    raise RuntimeError(
+                        f"ForwardStepRunner: block_tables at bs={bs} "
+                        f"({ctx.forward_mode.name}) is missing published cache "
+                        f"groups {sorted(missing)} (delivered: "
+                        f"{sorted(delivered)})."
+                    )
 
-        self._decode_query_tokens = None
-        if use_graph and self.drafter is not None:
+            verify_layout = None
+            metadata_settle = settle
+            resolve_verify_layout = None
+            if preselect_layout:
+                if finish_selection is not None and ctx.forward_mode.is_decode():
+
+                    def _resolve_overlapped_layout():
+                        nonlocal verify_layout
+                        self._decode_query_tokens = finish_selection()
+                        verify_layout = self.drafter.decode_verify_layout(
+                            batch_size=padded_bs,
+                            query_capacity=self._decode_query_tokens,
+                        )
+                        ctx.adaptive_verify_layout = verify_layout
+                        ctx.decode_query_indptr = (
+                            None
+                            if verify_layout is None
+                            else verify_layout.query_start_loc
+                        )
+                        return verify_layout
+
+                    self._decode_query_tokens = None
+                    resolve_verify_layout = _resolve_overlapped_layout
+                else:
+                    settle()
+                    self._decode_query_tokens = None
+                    self._decode_query_tokens = (
+                        finish_selection()
+                        if finish_selection is not None
+                        else self.drafter.prepare_decode_graph_token_layout(
+                            ctx, actual_bs=bs, padded_bs=padded_bs
+                        )
+                    )
+                    verify_layout = self.drafter.decode_verify_layout(
+                        batch_size=padded_bs, query_capacity=self._decode_query_tokens
+                    )
+                    ctx.adaptive_verify_layout = verify_layout
+                    ctx.decode_query_indptr = (
+                        None if verify_layout is None else verify_layout.query_start_loc
+                    )
+                    metadata_settle = lambda: None
+
+            # _can_use_graph already requires a decode mode, so this branches on
+            # the mode alone: decode → unified refresh; extend/mixed → construct.
+            # Both stay inside the selection scope so an overlapped agreement is
+            # joined after the draft refresh, before the scope drains it.
+            if ctx.forward_mode.is_decode():
+                self._prepare_decode_metadata(
+                    padded_bs,
+                    bs,
+                    req_pool_indices,
+                    seq_lens,
+                    forward_mode=ctx.forward_mode,
+                    use_graph=use_graph,
+                    settle=metadata_settle,
+                    block_tables=block_tables,
+                    verify_layout=verify_layout,
+                    resolve_verify_layout=resolve_verify_layout,
+                )
+            else:
+                settle()
+                # Extend/mixed (and the never-in-practice eager idle): dynamic
+                # shapes, fresh construction.
+                self._init_forward_metadata(
+                    padded_bs,
+                    ctx.num_extends,
+                    req_pool_indices,
+                    seq_lens,
+                    forward_mode=ctx.forward_mode,
+                    extend_with_prefix=extend_with_prefix,
+                    extend_prefix_lens=extend_prefix_lens,
+                    extend_prefix_lens_cpu=extend_prefix_lens_cpu,
+                    extend_seq_lens=extend_seq_lens,
+                    extend_seq_lens_cpu=extend_seq_lens_cpu,
+                    extend_replay_lens_cpu=extend_replay_lens_cpu,
+                    extend_prompt_lens_cpu=extend_prompt_lens_cpu,
+                    extend_state_checkpoint_lens_cpu=extend_state_checkpoint_lens_cpu,
+                    query_shard=ctx.query_shard,
+                    positions=positions,
+                    global_num_tokens=ctx.global_num_tokens,
+                    all_decode_or_idle=ctx.all_decode_or_idle,
+                    capture_hidden_mode=ctx.capture_hidden_mode,
+                    num_tokens=ctx.input_num_tokens,
+                    block_tables=block_tables,
+                    block_tables_cpu=block_tables_cpu,
+                )
+
+        if not preselect_layout:
+            self._decode_query_tokens = None
+        if use_graph and self.drafter is not None and not preselect_layout:
             self._decode_query_tokens = self.drafter.prepare_decode_graph_token_layout(
                 ctx, actual_bs=bs, padded_bs=padded_bs
             )
@@ -1604,8 +1847,9 @@ class ForwardStepRunner:
             # the per-request generators with the capture-stub generator.
             self.deepep_adapter.replay()
 
-            graph_key = self._cuda_graph_key(padded_bs)
-            graph = self.graphs[graph_key]
+            graph_key = self._cuda_graph_key(padded_bs, verify_layout=verify_layout)
+            captured = self.graphs[graph_key]
+            graph = captured.graph
             report_key = (*graph_key, self._decode_query_tokens)
             if (
                 self.drafter is not None
@@ -1632,16 +1876,18 @@ class ForwardStepRunner:
             if self._graph_debug:
                 self._verify_graph_metadata(graph_key)
             if self.device == "npu":
-                _update_npu_graph_lengths(graph, seq_lens)
+                self.update_npu_graph_lengths(graph, seq_lens)
             query_tokens = (
                 self._decode_query_tokens or padded_bs * self.max_tokens_per_req
             )
             packed = query_tokens != padded_bs * self.max_tokens_per_req
             if self._expert_load_rows is not None:
                 if packed:
-                    self.drafter.mark_packed_verify_rows(
-                        self._expert_load_rows.rows(query_tokens), bs=bs
-                    )
+                    self._expert_load_rows.validate_packed()
+                    if not self.drafter.publishes_verify_rows_in_graph:
+                        self.drafter.mark_packed_verify_rows(
+                            self._expert_load_rows.rows(query_tokens), bs=bs
+                        )
                 elif self.dp_local_graph:
                     self._expert_load_rows.mark_local(
                         query_tokens, bs * self.max_tokens_per_req
@@ -1676,6 +1922,8 @@ class ForwardStepRunner:
                 live_requests[0].fill_(bs)
                 live_requests[1].fill_(padded_bs)
             try:
+                if captured.state_commit is not None:
+                    captured.state_commit.prepare_replay()
                 with (
                     torch.inference_mode() if self.device == "npu" else nullcontext(),
                     nvtx_range("graph_replay", color="red"),
@@ -1686,6 +1934,14 @@ class ForwardStepRunner:
                         )
                     else:
                         graph.replay()
+                # Match the process-wide guard on the enclosing forward range.
+                if bs and getattr(
+                    torch.autograd.profiler, "_is_profiler_enabled", False
+                ):
+                    with torch.profiler.record_function(
+                        f"tokenspeed.decode_graph.v1:padded_bs={padded_bs},variant={graph_key[0]}"
+                    ):
+                        pass
             finally:
                 # Even after a failed replay: later eager forwards must not
                 # skip live rows, in MegaMoE or in the expert load counters.
@@ -1693,18 +1949,24 @@ class ForwardStepRunner:
                     live_requests.fill_(1)
                 if self._expert_load_rows is not None:
                     self._expert_load_rows.clear()
+                if padded_bs != bs:
+                    ctx.bs = bs
+                    ctx.output_layout = live_output_layout
 
-            result = live_graph_outputs(
-                self.output_buffers[graph_key], bs, self.max_tokens_per_req
-            )
+            result = live_graph_outputs(captured.outputs, bs, self.max_tokens_per_req)
         else:
             result = self._forward_func(bs=bs, ctx=ctx, sampling_info=sampling_info)
 
-        if use_graph and padded_bs != bs:
-            ctx.bs = bs
-            ctx.output_layout = live_output_layout
-
-        if ctx.forward_mode.is_decode() or ctx.forward_mode.is_mixed():
+        # Adaptive graphs can commit through their layout even without a
+        # graph state writer. Ordinary forwards still publish acceptance here.
+        if (
+            (captured is None or captured.state_commit is None)
+            and (
+                verify_layout is None
+                or not layout_owns_recurrent_state_commit(verify_layout)
+            )
+            and (ctx.forward_mode.is_decode() or ctx.forward_mode.is_mixed())
+        ):
             if self.runtime_states is not None:
                 self.attn_backend.prepare_recurrent_state_acceptance(
                     self.runtime_states.stopped,
@@ -1712,7 +1974,8 @@ class ForwardStepRunner:
                     allow_defer=(
                         ctx.forward_mode.is_decode()
                         and ctx.num_extends == 0
-                        and ctx.output_layout.decode_width == 4
+                        and ctx.output_layout.decode_width
+                        == self.config.spec_num_tokens
                     ),
                 )
             self.attn_backend.commit_state_after_acceptance(
@@ -1725,5 +1988,5 @@ class ForwardStepRunner:
                 ),
             )
 
-        self.last_graph_bs = padded_bs if use_graph else None
+        self.last_graph_key = graph_key if use_graph else None
         return result

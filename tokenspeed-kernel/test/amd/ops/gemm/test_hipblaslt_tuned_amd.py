@@ -40,7 +40,7 @@ if not is_amd() or torch.version.hip is None:
 from tokenspeed_kernel.ops.gemm._hipblaslt.tuning import (  # noqa: E402
     TUNED_CONFIG_DIR,
     find_hipblaslt_tuned_file,
-    hipblaslt_file_validators,
+    hipblaslt_file_sections,
     tune_hipblaslt_solutions,
 )
 from tokenspeed_kernel.ops.gemm.hipblaslt import (  # noqa: E402
@@ -119,7 +119,8 @@ def test_rejects_file_from_another_stack(tuned_file, tmp_path):
         )
         + "\n"
     )
-    assert hipblaslt_file_validators(str(stale))["HIPBLASLT_VERSION"] == "0-0"
+    [(stamp, _)] = hipblaslt_file_sections(str(stale))
+    assert stamp["HIPBLASLT_VERSION"] == "0-0"
     x, w = _operands(TUNED_M)
     default = torch.mm(x, w.t())
     assert not load_hipblaslt_tuned_solutions(str(stale))
@@ -159,20 +160,28 @@ def test_tuning_extends_existing_file(tuned_file, tmp_path):
     assert any(f"tn_{N}_{UNTUNED_M}_{K}_" in line for line in after)
 
 
-def test_tuning_refuses_file_from_another_stack(tuned_file, tmp_path):
-    stale = tmp_path / "stale.csv"
-    _restamp(tuned_file, stale, "HIPBLASLT_VERSION", "0-0")
-    before = stale.read_bytes()
-    with pytest.raises(ValueError, match="another stack"):
-        tune_hipblaslt_solutions(
-            shapes=[(N, K)],
-            rows=[UNTUNED_M],
-            dtype=torch.bfloat16,
-            path=str(stale),
-            cold_bytes=64 * 2**20,
-        )
-    assert not torch.cuda.tunable.is_enabled()
-    assert stale.read_bytes() == before
+def test_tuning_adds_a_section_for_another_stack(tuned_file, tmp_path):
+    path = tmp_path / "stale.csv"
+    _restamp(tuned_file, path, "HIPBLASLT_VERSION", "0-0")
+    [stale] = hipblaslt_file_sections(str(path))
+    # A fresh process: TunableOp results already in this one would be written too.
+    _run_fresh_process(
+        "import torch\n"
+        "from tokenspeed_kernel.ops.gemm._hipblaslt import tuning\n"
+        "written = tuning.tune_hipblaslt_solutions(\n"
+        f"    shapes=[({N}, {K})], rows=[{UNTUNED_M}], path={str(path)!r},\n"
+        "    dtype=torch.bfloat16, cold_bytes=64 * 2**20)\n"
+        "assert written == 1, written\n"
+        # The running stack's section loads; the other one is skipped.
+        f"assert tuning.load_hipblaslt_tuned_solutions({str(path)!r})\n",
+        tmp_path,
+    )
+    # The other stack's section is kept as it was; the new one is appended.
+    sections = hipblaslt_file_sections(str(path))
+    assert len(sections) == 2 and sections[0] == stale
+    assert [row.split(",")[1] for row in sections[1][1]] == [
+        f"tn_{N}_{UNTUNED_M}_{K}_ld_{K}_{K}_{N}"
+    ]
 
 
 def test_this_gpu_finds_its_architectures_committed_file():
@@ -182,7 +191,10 @@ def test_this_gpu_finds_its_architectures_committed_file():
     committed = [
         path
         for path in glob.glob(os.path.join(TUNED_CONFIG_DIR, "gcn_arch=*.csv"))
-        if hipblaslt_file_validators(path)["GCN_ARCH_NAME"] == arch_name
+        if any(
+            stamp["GCN_ARCH_NAME"] == arch_name
+            for stamp, _ in hipblaslt_file_sections(path)
+        )
     ]
     if not committed:
         pytest.skip(f"no committed gcn_arch= file for {arch_name}")
@@ -259,19 +271,6 @@ def _run_fresh_process(code: str, cwd) -> None:
     subprocess.run([sys.executable, "-c", code], env=env, cwd=cwd, check=True)
 
 
-def test_off_unless_loaded(tmp_path):
-    # A process that imports the module and runs GEMMs but loads no file keeps
-    # TunableOp off and writes no results file.
-    _run_fresh_process(
-        "import torch, tokenspeed_kernel.ops.gemm.hipblaslt\n"
-        f"a = torch.randn({TUNED_M}, {K}, device='cuda', dtype=torch.bfloat16)\n"
-        "torch.mm(a, a.t())\n"
-        "assert not torch.cuda.tunable.is_enabled()\n",
-        cwd=tmp_path,
-    )
-    assert list(tmp_path.iterdir()) == []
-
-
 def test_online_tuning_adds_unlisted_gemms_in_memory(tuned_file, tmp_path):
     before = open(tuned_file, "rb").read()
     listed = next(
@@ -301,10 +300,16 @@ def test_online_tuning_adds_unlisted_gemms_in_memory(tuned_file, tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
-def test_online_tuning_without_file(tmp_path):
+def test_off_unless_loaded_then_online_tuning_without_file(tmp_path):
+    # One fresh process for both checks, as starting one costs more than
+    # either. A process that imports the module and runs GEMMs but loads no
+    # file keeps TunableOp off; online tuning then tunes in memory only.
     _run_fresh_process(
         "import torch\n"
         "from tokenspeed_kernel.ops.gemm.hipblaslt import hipblaslt_online_tuning\n"
+        f"a = torch.randn({TUNED_M}, {K}, device='cuda', dtype=torch.bfloat16)\n"
+        "torch.mm(a, a.t())\n"
+        "assert not torch.cuda.tunable.is_enabled()\n"
         "with hipblaslt_online_tuning():\n"
         f"    x = torch.randn({UNTUNED_M}, {K}, device='cuda', dtype=torch.bfloat16)\n"
         f"    w = torch.randn({N}, {K}, device='cuda', dtype=torch.bfloat16)\n"

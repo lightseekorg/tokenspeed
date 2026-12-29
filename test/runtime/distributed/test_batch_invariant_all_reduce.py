@@ -21,8 +21,8 @@
 """The batch-invariant all-reduce on real groups: the route and the ordered
 fold, end to end on several GPUs."""
 
-import socket
 import traceback
+from test.runtime.rank_workers_test_utils import file_rendezvous
 
 import pytest
 import torch
@@ -30,12 +30,6 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 HIDDEN = 2048
-
-
-def get_open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("", 0))
-        return sock.getsockname()[1]
 
 
 def ill_conditioned_payload(
@@ -59,17 +53,18 @@ def ill_conditioned_payload(
     return mine.to(torch.bfloat16)
 
 
-def worker_fn(rank, world_size, port, attn_tp, error_dict):
+def worker_fn(rank, world_size, rendezvous, attn_tp, error_dict):
     try:
-        worker_main(rank, world_size, port, attn_tp)
+        worker_main(rank, world_size, rendezvous, attn_tp)
     except Exception:
         error_dict[rank] = traceback.format_exc()
 
 
-def worker_main(rank: int, world_size: int, port: int, attn_tp: int) -> None:
+def worker_main(rank: int, world_size: int, rendezvous: str, attn_tp: int) -> None:
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
 
+    from tokenspeed_kernel.ops.communication.iris import iris_all_reduce_max_bytes
     from tokenspeed_kernel.platform import current_platform
 
     from tokenspeed.runtime.distributed.comm_backend import get_global_backend
@@ -93,7 +88,7 @@ def worker_main(rank: int, world_size: int, port: int, attn_tp: int) -> None:
     )
     pg_manager.init_distributed(
         mapping=mapping,
-        distributed_init_method=f"tcp://localhost:{port}",
+        distributed_init_method=rendezvous,
         backend="nccl",
     )
     for group in (
@@ -154,8 +149,13 @@ def worker_main(rank: int, world_size: int, port: int, attn_tp: int) -> None:
             all_reduce(moved, group)
             assert torch.equal(moved[shift:], full[: rows - shift]), shift
 
-        # Rows past one Iris gather launch gather on NCCL: the same fold's bits.
-        many = 1024
+        # Rows past one Iris gather launch, the producer buffer an unprepared
+        # group gets, gather on NCCL: the same fold's bits.
+        capacity = max(
+            iris_all_reduce_max_bytes(len(group)),
+            backend.iris.producer_direct_max_bytes,
+        )
+        many = rows + capacity // (2 * HIDDEN * len(group))
         large = ill_conditioned_payload(group.index(rank), len(group), many, device)
         if current_platform().is_amd:
             assert backend.iris.gathers_in_one_launch(large[:rows], group)
@@ -210,11 +210,11 @@ def run_test(world_size: int, attn_tp: int) -> None:
         pytest.skip("CUDA is required for the multi-GPU all-reduce")
     if world_size > torch.cuda.device_count():
         pytest.skip(f"Need {world_size} GPUs, have {torch.cuda.device_count()}")
-    port = get_open_port()
+    rendezvous = file_rendezvous()
     error_dict = mp.Manager().dict()
     mp.spawn(
         worker_fn,
-        args=(world_size, port, attn_tp, error_dict),
+        args=(world_size, rendezvous, attn_tp, error_dict),
         nprocs=world_size,
         join=True,
     )

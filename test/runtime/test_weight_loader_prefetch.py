@@ -1,13 +1,38 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 import argparse
+import errno
+import mmap
 import os
 import sys
 import tempfile
 import threading
 import time
 from collections import Counter
+from contextlib import closing
 from unittest import mock
 
 import pytest
+import safetensors.torch
+import torch
 
 # CI Registration (parsed via AST, runtime no-op)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -69,6 +94,20 @@ class TestWeightLoaderPrefetch:
 
         assert load_config.weight_loader_prefetch_checkpoints
         assert (load_config.weight_loader_prefetch_num_threads) == (8)
+
+    def test_prefetch_run_dir_is_captured_by_each_load_config(self, monkeypatch):
+        name = "TOKENSPEED_PREFETCH_RUN_DIR"
+        monkeypatch.delenv(name, raising=False)
+        assert LoadConfig().weight_loader_prefetch_run_dir is None
+
+        monkeypatch.setenv(name, "/first")
+        first = LoadConfig()
+        monkeypatch.setenv(name, "/second")
+        assert first.weight_loader_prefetch_run_dir == "/first"
+        assert LoadConfig().weight_loader_prefetch_run_dir == "/second"
+        for override in (None, "/override"):
+            config = LoadConfig(weight_loader_prefetch_run_dir=override)
+            assert config.weight_loader_prefetch_run_dir == override
 
     def _make_files(self, tmpdir, count, size):
         files = []
@@ -133,6 +172,82 @@ class TestWeightLoaderPrefetch:
                 assert _wait_until(lambda: read_order == files)
                 prefetcher.wait_file(3)
 
+    @pytest.mark.skipif(sys.platform != "linux", reason="Linux page tables")
+    def test_prefetch_populates_mapping_before_first_tensor_access(self, tmp_path):
+        path = tmp_path / "model.safetensors"
+        size = 8 * 1024**2
+        safetensors.torch.save_file(
+            {"weight": torch.zeros(size, dtype=torch.uint8)}, path
+        )
+        # Probe the kernel independently of the loader under test.
+        with (
+            path.open("rb") as file,
+            mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as mapping,
+        ):
+            try:
+                mapping.madvise(22)  # Linux MADV_POPULATE_READ
+            except OSError as exc:
+                if exc.errno in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+                    pytest.skip("MADV_POPULATE_READ is unavailable")
+                raise
+
+        def middle_page_present(*, prefetch):
+            weights = weight_utils.safetensors_weights_iterator(
+                [str(path)], prefetch=prefetch, local_rank=0, local_world_size=1
+            )
+            with closing(weights):
+                _, tensor = next(weights)
+                # Inspect the PTE without touching data or faulting the page in.
+                page = (tensor.data_ptr() + size // 2) // mmap.PAGESIZE
+                with open("/proc/self/pagemap", "rb", buffering=0) as pagemap:
+                    entry = os.pread(pagemap.fileno(), 8, page * 8)
+                return bool(int.from_bytes(entry, sys.byteorder) & (1 << 63))
+
+        try:
+            if middle_page_present(prefetch=False):
+                pytest.skip("Storage is already populated without prefetch")
+        except (FileNotFoundError, PermissionError):
+            pytest.skip("Cannot inspect this process's page tables")
+        assert middle_page_present(prefetch=True)
+
+    def test_populate_only_complete_local_reads(self, tmp_path):
+        paths = [tmp_path / name for name in ("local", "peer", "failed")]
+        for path in paths:
+            path.write_bytes(b"weights")
+        reader = CheckpointPrefetcher(
+            [str(path) for path in paths], local_rank=0, local_world_size=2
+        )
+        # Lose a file between discovery and reading. Its consumer still proceeds.
+        paths[2].unlink()
+        reader.start()
+        try:
+            for idx, expected in enumerate((True, False, False)):
+                reader.wait_file(idx)
+                assert reader.can_populate_mapping(idx) is expected
+                reader.advance(idx)
+        finally:
+            reader.close()
+
+    def test_replica_claim_does_not_prefault_peer_mapping(self, tmp_path):
+        path = tmp_path / "model.safetensors"
+        path.write_bytes(b"weights")
+        claims = tmp_path / "claims"
+        claims.mkdir()
+        for owns_read in (True, False):
+            reader = CheckpointPrefetcher(
+                [str(path)],
+                local_rank=0,
+                local_world_size=1,
+                prefetch_run_dir=str(claims),
+            )
+            reader.start()
+            try:
+                reader.wait_file(0)
+                assert reader.can_populate_mapping(0) is owns_read
+                reader.advance(0)
+            finally:
+                reader.close()
+
     def test_oversized_shard_still_prefetched_alone(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             files = self._make_files(tmpdir, count=2, size=100)
@@ -154,6 +269,7 @@ class TestWeightLoaderPrefetch:
                 prefetcher.wait_file(0)
                 prefetcher.advance(0)
                 prefetcher.wait_file(1)
+                assert not prefetcher.can_populate_mapping(1)
                 assert (read_order) == (files)
 
     def test_parallel_ranges_cover_shard_and_wait_for_every_range(self):
@@ -191,6 +307,7 @@ class TestWeightLoaderPrefetch:
                     release.set()
                     prefetcher.close()
                 assert prefetcher._ready[0].is_set()
+                assert prefetcher.can_populate_mapping(0)
             ranges.sort()
             assert (ranges[0][0]) == (0)
             assert (ranges[-1][1]) == (261)
@@ -350,6 +467,171 @@ class TestWeightLoaderPrefetch:
                 prefetcher.start()
                 # Must not hang; the consumer falls back to demand paging.
                 prefetcher.wait_file(0)
+
+
+class TestReplicaPrefetch:
+    @staticmethod
+    def _consume(files, run_dir=None):
+        reads = []
+
+        class Reader(CheckpointPrefetcher):
+            @classmethod
+            def _read_range(cls, file_path, start, end):
+                reads.append(os.path.realpath(file_path))
+                return super()._read_range(file_path, start, end)
+
+        reader = Reader(
+            files, local_rank=0, local_world_size=1, prefetch_run_dir=run_dir
+        )
+        reader.start()
+        try:
+            for i, path in enumerate(files):
+                reader.wait_file(i)
+                assert path.read_bytes() == b"weights"
+                reader.advance(i)
+        finally:
+            reader.close()
+        return reads
+
+    def test_overlap_by_file_across_local_engines(self, tmp_path):
+        from concurrent.futures import ThreadPoolExecutor
+
+        a, b, c = (tmp_path / name for name in ("a", "b", "c"))
+        for path in (a, b, c):
+            path.write_bytes(b"weights")
+        alias = tmp_path / "alias"
+        alias.symlink_to(b)
+        for run in ("one", "two"):
+            folder = tmp_path / run
+            folder.mkdir()
+            with ThreadPoolExecutor(3) as pool:
+                reads = list(
+                    pool.map(
+                        self._consume, [[a, b], [alias, c], [a, b]], [str(folder)] * 3
+                    )
+                )
+            assert sorted(path for batch in reads for path in batch) == [
+                str(a.resolve()),
+                str(b.resolve()),
+                str(c.resolve()),
+            ]
+
+    def test_opposite_orders_claim_only_admitted_shards(self, tmp_path):
+        a, b = tmp_path / "a", tmp_path / "b"
+        for path in (a, b):
+            path.write_bytes(b"weights")
+        folder = tmp_path / "run"
+        folder.mkdir()
+        with _fake_available_memory(4 * a.stat().st_size):
+            readers = [
+                CheckpointPrefetcher(
+                    files,
+                    local_rank=0,
+                    local_world_size=1,
+                    prefetch_run_dir=str(folder),
+                )
+                for files in ([a, b], [b, a])
+            ]
+        assert not list(folder.iterdir())
+        try:
+            for i, reader in enumerate(readers, 1):
+                reader.start()
+                assert reader._ready[0].wait(_POLL_TIMEOUT_S)
+                assert reader._files_read == 1
+                assert not reader._ready[1].is_set()
+                assert len(list(folder.iterdir())) == i
+            for reader in readers:
+                reader.advance(0)
+                assert reader._ready[1].wait(_POLL_TIMEOUT_S)
+                assert reader._inflight_bytes == a.stat().st_size
+                assert reader._files_read == 1
+                reader.advance(1)
+        finally:
+            for reader in readers:
+                reader.close()
+
+    def test_abandoned_claim_does_not_block_consumption(self, tmp_path):
+        path = tmp_path / "shard"
+        path.write_bytes(b"weights")
+        folder = tmp_path / "run"
+        folder.mkdir()
+        # A reader exits after claiming but before its read succeeds.
+        with mock.patch.object(
+            CheckpointPrefetcher, "_read_range", side_effect=OSError
+        ):
+            owner = CheckpointPrefetcher(
+                [path], local_rank=0, local_world_size=1, prefetch_run_dir=str(folder)
+            )
+            owner.start()
+            try:
+                assert owner._ready[0].wait(_POLL_TIMEOUT_S)
+            finally:
+                owner.close()
+        assert self._consume([path], str(folder)) == []
+        assert self._consume([path]) == [str(path.resolve())]
+
+    def test_claim_directory_removed_during_loading(self, tmp_path):
+        a, b = tmp_path / "a", tmp_path / "b"
+        for path in (a, b):
+            path.write_bytes(b"weights")
+        folder = tmp_path / "run"
+        folder.mkdir()
+        with _fake_available_memory(4 * a.stat().st_size):
+            reader = CheckpointPrefetcher(
+                [a, b], local_rank=0, local_world_size=1, prefetch_run_dir=str(folder)
+            )
+        reader.start()
+        try:
+            assert reader._ready[0].wait(_POLL_TIMEOUT_S)
+            folder.rename(tmp_path / "old")
+            reader.advance(0)
+            assert reader._ready[1].wait(_POLL_TIMEOUT_S)
+            assert reader._files_read == 2
+            reader.advance(1)
+        finally:
+            reader.close()
+
+    @pytest.mark.parametrize("filtered", [False, True])
+    def test_reload_ignores_existing_and_removed_startup_claims(
+        self, tmp_path, filtered
+    ):
+        class FilteredModel(weight_utils.torch.nn.Module):
+            def checkpoint_weight_name_filter(self, name):
+                return name == "weight"
+
+        folder = tmp_path / "claims"
+        folder.mkdir()
+        path = tmp_path / "model.safetensors"
+        model = FilteredModel() if filtered else weight_utils.torch.nn.Module()
+        mapping = Mapping(rank=0, world_size=1, nprocs_per_node=1)
+        loader = DefaultModelLoader(
+            LoadConfig(weight_loader_prefetch_run_dir=str(folder))
+        )
+        save = weight_utils.safetensors.torch.save_file
+        save({"weight": weight_utils.torch.ones(1)}, str(path))
+        with mock.patch.object(
+            CheckpointPrefetcher, "_read_range", wraps=CheckpointPrefetcher._read_range
+        ) as read:
+            for _ in range(2):
+                [source] = loader._get_checkpoint_sources(
+                    str(tmp_path),
+                    None,
+                    model,
+                    mapping,
+                    prefetch_run_dir=loader.load_config.weight_loader_prefetch_run_dir,
+                )
+                assert dict(source.weights)["weight"].item() == 1
+            assert read.call_count == 1
+            assert len(list(folder.iterdir())) == 1
+            for value in (2, 3):
+                if value == 3:
+                    folder.rename(tmp_path / "removed")
+                save({"weight": weight_utils.torch.tensor([value])}, str(path))
+                reloaded = dict(
+                    loader.get_checkpoint_weights(str(tmp_path), None, model, mapping)
+                )
+                assert reloaded["weight"].item() == value
+                assert read.call_count == value
 
 
 if __name__ == "__main__":

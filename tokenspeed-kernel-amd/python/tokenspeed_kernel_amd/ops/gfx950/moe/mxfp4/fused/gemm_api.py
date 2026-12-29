@@ -341,7 +341,6 @@ def gluon_mxfp_combine(
         M,
         N,
         K,
-        ragged=a_ragged_metadata is not None,
         x_format=x_format,
         scale_load_mode=scale_load_mode,
         slice_size=slice_size,

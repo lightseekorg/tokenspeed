@@ -27,6 +27,9 @@ pub struct Peer {
     control: Arc<Mutex<super::coordinated::Control>>,
     window: Option<super::progress::Progress>,
     scheduler: Arc<Mutex<Scheduler>>,
+    // Only an independent Host reader may publish outside a replica round.
+    async_host: bool,
+    gate_backlog: Option<PeerRound>,
     epoch: u64,
     device_pin_gate: Arc<servicer::DevicePinGate>,
     port: Option<u16>,
@@ -37,8 +40,12 @@ pub struct Peer {
     origin: Instant,
     member: usize,
     metrics: Option<Arc<ts_metrics::PeerMetrics>>,
+    physical_metrics: Option<Arc<ts_metrics::PeerMetrics>>,
+    pusher: Arc<dyn super::push::PagePusher>,
+    push_disk_read_bytes: u64,
+    next_push_sample_us: i64,
     next_sample_us: i64,
-    previous_totals: [u64; 4],
+    previous_totals: [u64; 2],
 }
 
 impl Peer {
@@ -82,7 +89,8 @@ impl Peer {
             settings.timeouts.quarantine_us.max(0),
             Duration::from_micros(settings.timeouts.push_us.max(0) as u64),
         );
-        if control.reader() && control.layout.members.len() == 1 {
+        let async_host = control.reader() && control.layout.members.len() == 1;
+        if async_host {
             let mut sched = scheduler.lock();
             if !sched.enable_async_host_peer() {
                 return Err(PeerError::Configuration(
@@ -91,12 +99,19 @@ impl Peer {
             }
             control.async_host = true;
         }
-        let reads = read::Reads::start(transfers.reader, transfers.pusher, READ_CONCURRENCY)?;
+        let reads = read::Reads::start(
+            transfers.reader,
+            transfers.pusher.clone(),
+            READ_CONCURRENCY,
+            Duration::from_millis(retirement_bound_ms.into()),
+        )?;
         Ok(Self {
             reads: Arc::new(Mutex::new(reads)),
             control: Arc::new(Mutex::new(control)),
             window: None,
             scheduler,
+            async_host,
+            gate_backlog: None,
             epoch: 0,
             device_pin_gate,
             port,
@@ -107,8 +122,12 @@ impl Peer {
             origin,
             member,
             metrics: None,
+            physical_metrics: None,
+            pusher: transfers.pusher,
+            push_disk_read_bytes: 0,
+            next_push_sample_us: 0,
             next_sample_us: 0,
-            previous_totals: [0; 4],
+            previous_totals: [0; 2],
         })
     }
 
@@ -138,6 +157,14 @@ impl Peer {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(super) fn set_test_results(
+        &mut self,
+        results: mpsc::Receiver<Result<PeerRound, PeerError>>,
+    ) {
+        self.window = Some(super::progress::Progress::from_results(results));
+    }
+
     pub(crate) fn cache_window(
         &self,
         phase: super::progress::CacheWait,
@@ -159,10 +186,10 @@ impl Peer {
             .checked_add(1)
             .expect("peer round counter exhausted");
         let reports = coordinated::Control::unpack(reports)?;
-        let mut round = PeerRound {
-            now_us: reports.first().ok_or(PeerError::Report)?.now_us,
-            ..PeerRound::default()
-        };
+        let mut round = self.gate_backlog.take().unwrap_or_default();
+        round.now_us = round
+            .now_us
+            .max(reports.first().ok_or(PeerError::Report)?.now_us);
         if let Some(w) = &self.window {
             w.drain(&mut round)?;
         }
@@ -171,6 +198,37 @@ impl Peer {
             .advance(reports, scheduler, Some(&self.reads.lock()), &mut round)?;
         Ok(round)
     }
+    /// Called with the scheduler guard reacquired after the control window.
+    /// Only publish a complete batch of already agreed successful reader
+    /// completions. Do not split a batch, run expiry or vote again.
+    pub(crate) fn gate_landings(&mut self, now_us: i64) -> Result<Option<PeerRound>, PeerError> {
+        let Some(w) = &self.window else {
+            return Ok(None);
+        };
+        // Never pass feedback deferred by a previous window.
+        if !self.async_host || self.gate_backlog.is_some() {
+            return Ok(None);
+        }
+        let mut batch = PeerRound {
+            now_us,
+            ..PeerRound::default()
+        };
+        w.drain(&mut batch)?;
+        if !batch.has_feedback() {
+            return Ok(None);
+        }
+        if batch.only_landings() {
+            // The single-member reader and its worker share this time origin.
+            // A success can have sat in the channel throughout the collective.
+            batch.now_us = batch
+                .now_us
+                .max(i64::try_from(self.origin.elapsed().as_micros()).unwrap_or(i64::MAX));
+            return Ok(Some(batch));
+        }
+        self.gate_backlog = Some(batch);
+        Ok(None)
+    }
+
     /// Hand off outgoing lookup attempts once.
     pub fn dispatch(
         &mut self,
@@ -199,6 +257,7 @@ impl Peer {
     /// Supply native registration ownership for coordinated KV memory transitions.
     pub fn enable_memory_transitions(&mut self, registration: Box<dyn Registration>) {
         self.control.lock().require_retirement = true;
+        self.reads.lock().require_retirement();
         self.registration = Some(registration);
     }
 
@@ -245,6 +304,13 @@ impl Peer {
             .prepare(geometry)
     }
 
+    pub(crate) fn preconnect(&mut self, mesh: &mut Mesh, domain: &Group) -> Result<(), String> {
+        self.registration
+            .as_mut()
+            .expect("memory peer")
+            .preconnect(mesh, domain)
+    }
+
     pub(crate) fn install_registration(&mut self, layout: Arc<registered::Replica>) {
         self.reads.lock().reset_sessions();
         self.control.lock().install_layout(layout);
@@ -263,6 +329,7 @@ impl Peer {
         physical: Option<Arc<ts_metrics::PeerMetrics>>,
     ) {
         self.metrics = logical.clone();
+        self.physical_metrics = physical.clone();
         let mut control = self.control.lock();
         control.logical_meter = logical;
         control.meter = physical;
@@ -276,13 +343,23 @@ impl Peer {
         self.control.lock().invalidate();
     }
     /// The native counters survive gaps between scrapes; gauges are sampled once per second.
-    pub fn sample_scheduler(&mut self, scheduler: &mut Scheduler, now_us: i64) {
+    pub fn sample_scheduler(&mut self, scheduler: &Scheduler, now_us: i64) {
+        if let Some(metrics) = &self.physical_metrics {
+            if now_us >= self.next_push_sample_us {
+                self.next_push_sample_us = now_us.saturating_add(1_000_000);
+                let stats = self.pusher.push_stats();
+                metrics.increment(
+                    "push_disk_read_bytes",
+                    stats
+                        .physical_disk_read_bytes
+                        .saturating_sub(self.push_disk_read_bytes),
+                );
+                self.push_disk_read_bytes = stats.physical_disk_read_bytes;
+            }
+        }
         let Some(metrics) = self.metrics.as_ref().filter(|_| self.member == 0) else {
             return;
         };
-        for sample in scheduler.take_peer_pin_samples() {
-            metrics.pin(sample.held_us, sample.remaining_us, sample.expired);
-        }
         if now_us < self.next_sample_us {
             return;
         }
@@ -293,26 +370,12 @@ impl Peer {
             ("pinned_blocks", stats.pinned_blocks),
             ("looking_requests", stats.looking_requests),
             ("landing_requests", stats.landing_requests),
-            ("frozen_targets", stats.frozen_targets),
             ("frozen_blocks", stats.frozen_blocks),
         ] {
             metrics.snapshot(name, n);
         }
-        let totals = [
-            stats.landed_tokens,
-            stats.failed_landings,
-            stats.unused_host_landings,
-            stats.frozen_landings,
-        ];
-        for (i, name) in [
-            "landed_tokens",
-            "failed_landings",
-            "unused_host_landings",
-            "frozen_landings",
-        ]
-        .iter()
-        .enumerate()
-        {
+        let totals = [stats.landed_tokens, stats.failed_landings];
+        for (i, name) in ["landed_tokens", "failed_landings"].iter().enumerate() {
             metrics.increment(name, totals[i].saturating_sub(self.previous_totals[i]));
         }
         self.previous_totals = totals;

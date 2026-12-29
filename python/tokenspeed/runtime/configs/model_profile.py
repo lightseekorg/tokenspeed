@@ -33,6 +33,9 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.configs.load_config import LoadConfig
     from tokenspeed.runtime.configs.model_config import ModelConfig
     from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
+    from tokenspeed.runtime.layers.quantization.w8a16_fp8_block import (
+        W8A16Fp8BlockConfig,
+    )
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
 
@@ -76,7 +79,10 @@ class ModelProfile:
             Omitting it (None) preserves the complete history. Zero means the
             model reads no committed tokens behind the frontier.
         is_multimodal: Whether this checkpoint has an active-capable media encoder.
-        tokenizer_kwargs: Extra keyword arguments for the model's tokenizer.
+        tokenizer_kwargs: Overrides for the tokenizer the engine reads at
+            startup. ``eos_token`` names the end-of-sequence token, which must
+            be in the vocabulary. Other keys are ignored with a warning: the
+            gateway tokenizes prompts and takes none of them.
         attention_instances_per_layer: Attention modules per decoder layer:
             1 for the ordinary stack, 2 for paired layouts (two attention
             branches sharing one layer's MLP block, e.g. LongCat's ScMoE) so
@@ -98,6 +104,9 @@ class ModelProfile:
         create_runtime_config: Optional access to a model's launch configuration.
             The result is separate from HF metadata and passed as runtime_config
             to the model entry. Plugins can return shared immutable server args.
+        create_online_w8a16_config: Factory for models that encode floating-point
+            checkpoint weights during loading. Only used for an explicit
+            w8a16_fp8_block request without checkpoint quantization metadata.
         create_model_kwargs: Optional constructor inputs from the actual model
             and loading configurations. Use this for per-model owners such as
             checkpoint loaders; these inputs never enter shared server args.
@@ -118,8 +127,15 @@ class ModelProfile:
     request_token_history_lookback: int | None = None
     create_runtime_config: Callable[[ModelConfig, ServerArgs], object] | None = None
     create_model_kwargs: Callable[[ModelConfig, LoadConfig], dict] | None = None
+    create_online_w8a16_config: Callable[[], W8A16Fp8BlockConfig] | None = None
 
     def __post_init__(self) -> None:
+        if self.create_online_w8a16_config is not None and not callable(
+            self.create_online_w8a16_config
+        ):
+            raise TypeError(
+                "ModelProfile.create_online_w8a16_config must be callable or None"
+            )
         if self.create_model_kwargs is not None and not callable(
             self.create_model_kwargs
         ):

@@ -134,8 +134,22 @@ impl Spans {
     }
 
     /// Bytes the spans copy.
-    pub fn total_bytes(&self) -> u64 {
-        self.lengths.iter().sum()
+    pub fn total_bytes(&self) -> Result<u64, GeometryError> {
+        if self.sources.len() != self.lengths.len() || self.destinations.len() != self.lengths.len()
+        {
+            return Err(GeometryError::Overflow);
+        }
+        self.sources
+            .iter()
+            .zip(&self.destinations)
+            .zip(&self.lengths)
+            .try_fold(0u64, |total, ((source, destination), &length)| {
+                source.checked_add(length).ok_or(GeometryError::Overflow)?;
+                destination
+                    .checked_add(length)
+                    .ok_or(GeometryError::Overflow)?;
+                total.checked_add(length).ok_or(GeometryError::Overflow)
+            })
     }
 }
 
@@ -263,6 +277,7 @@ pub fn push_items(
             });
         }
         items.push(PushItem {
+            slot_gen: source.slot_gen,
             group,
             block: source.block_id,
             spans,
@@ -301,7 +316,10 @@ pub fn read_spans(
                 .destinations
                 .push(reader.field_address(destination, field)?);
             if source.tier == PeerTier::Host {
-                spans.host_bytes += field.bytes;
+                spans.host_bytes = spans
+                    .host_bytes
+                    .checked_add(field.bytes)
+                    .ok_or(GeometryError::Overflow)?;
             }
             spans.lengths.push(field.bytes);
         }
@@ -322,6 +340,7 @@ mod tests {
             slot,
             tier,
             block_id: block,
+            slot_gen: u64::from(tier == PeerTier::Disk),
         }
     }
 
@@ -390,7 +409,7 @@ mod tests {
         .unwrap();
         assert_eq!(spans.sources, vec![5_000_400, 5_000_440]);
         assert_eq!(spans.destinations, vec![2_000_400, 2_010_400]);
-        assert_eq!(spans.total_bytes(), 100);
+        assert_eq!(spans.total_bytes(), Ok(100));
         assert_eq!(spans.host_bytes, 100);
         let mixed = read_spans(
             &holder,
@@ -401,7 +420,7 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!((mixed.total_bytes(), mixed.host_bytes), (200, 100));
+        assert_eq!((mixed.total_bytes(), mixed.host_bytes), (Ok(200), 100));
     }
 
     #[test]

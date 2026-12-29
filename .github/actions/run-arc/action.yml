@@ -1,0 +1,241 @@
+name: Run CI task on an ARC runner
+description: Install and execute one CI task on an ARC runner pod and upload its result.
+
+inputs:
+  name:
+    description: "Task name (matrix.name)"
+    required: true
+  config:
+    description: "Task YAML path (matrix.config)"
+    required: true
+  runner:
+    description: "Runner label (matrix.runner)"
+    required: true
+  type:
+    description: "Task type: ut, eval or perf (matrix.type)"
+    required: true
+  workflow-stage:
+    description: "Workflow stage of the task (matrix.workflow_stage)"
+    required: true
+  changed-paths:
+    description: "Changed paths for tasks that select their tests from a pull request (matrix.changed_paths)"
+    required: false
+    default: ""
+  install-tokenspeed-mla-from-source:
+    description: "1 to install the in-tree tokenspeed-mla package"
+    required: true
+  b200-runner-label:
+    description: "Runner family used to resolve b200 task labels"
+    required: false
+    default: ""
+  checkout-ref:
+    description: "Commit to check out; empty checks out the event commit"
+    required: false
+    default: ""
+  comparison-base-ref:
+    description: "Baseline revision for paired tasks"
+    required: false
+    default: ""
+  comparison-candidate-ref:
+    description: "Candidate revision for paired tasks"
+    required: false
+    default: ""
+  hf-token:
+    description: "Hugging Face token for model downloads"
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Checkout code
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        ref: ${{ inputs.checkout-ref || github.sha }}
+        fetch-depth: ${{ inputs.workflow-stage == 'kernel-benchmark' && '0' || '1' }}
+        persist-credentials: ${{ inputs.workflow-stage != 'kernel-benchmark' }}
+        path: run-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.name }}-${{ inputs.runner }}
+
+    - name: Set work directory
+      shell: bash
+      env:
+        TASK_NAME: ${{ inputs.name }}
+        TASK_RUNNER: ${{ inputs.runner }}
+        TASK_TYPE: ${{ inputs.type }}
+        WORKFLOW_STAGE: ${{ inputs.workflow-stage }}
+        INSTALL_TOKENSPEED_MLA_FROM_SOURCE: ${{ inputs.install-tokenspeed-mla-from-source }}
+        B200_RUNNER_LABEL: ${{ inputs.b200-runner-label }}
+        BASE_REF: ${{ inputs.comparison-base-ref }}
+        CANDIDATE_REF: ${{ inputs.comparison-candidate-ref }}
+        PR_NUMBER: ${{ github.event_name == 'pull_request' && github.event.pull_request.number || '' }}
+        MERGE_SHA: ${{ github.event_name == 'pull_request' && github.sha || '' }}
+        # Cross-repository PRs cannot receive repository secrets.
+        FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+      run: | # zizmor: ignore[github-env] every value is checked for CR/LF before writing
+        python3 - <<'PY'
+        import os
+        from pathlib import Path
+
+        work_dir = (
+            f"{os.environ['GITHUB_WORKSPACE']}/run-{os.environ['GITHUB_RUN_ID']}-"
+            f"{os.environ['GITHUB_RUN_ATTEMPT']}-{os.environ['TASK_NAME']}-{os.environ['TASK_RUNNER']}"
+        )
+        values = {
+            "WORK_DIR": work_dir,
+            "PIP_BREAK_SYSTEM_PACKAGES": "1",
+            "CUDA_VERSION": "13.0.1",
+            "TOKENSPEED_B200_RUNNER_LABEL": os.environ["B200_RUNNER_LABEL"],
+            "INSTALL_TOKENSPEED_MLA_FROM_SOURCE": os.environ["INSTALL_TOKENSPEED_MLA_FROM_SOURCE"],
+            "BASE_REF": os.environ["BASE_REF"],
+            "CANDIDATE_REF": os.environ["CANDIDATE_REF"],
+            "PR_NUMBER": os.environ["PR_NUMBER"],
+            "MERGE_SHA": os.environ["MERGE_SHA"],
+            "TOKENSPEED_CI_FORK_PR": os.environ["FORK_PR"],
+        }
+        # Correctness jobs must be able to compile on full shared volumes.
+        # Performance jobs and AMD kernel unit tests retain their warm cache.
+        use_job_triton_cache = os.environ["TASK_TYPE"] == "eval" or (
+            os.environ["TASK_TYPE"] == "ut"
+            and not (
+                os.environ["TASK_RUNNER"].startswith("amd-")
+                and "tokenspeed-kernel" in os.environ["TASK_NAME"]
+            )
+        )
+        if use_job_triton_cache:
+            values["TRITON_CACHE_DIR"] = f"{work_dir}/.triton-cache"
+        # Keep project dependencies job-local, but reuse EvalScope downloads
+        # from the model cache when the runner provides one.
+        if os.environ["WORKFLOW_STAGE"] == "model-test":
+            evalscope_uv_cache_dir = os.environ.get("EVALSCOPE_UV_CACHE_DIR", "")
+            if not evalscope_uv_cache_dir and os.environ.get("HF_HOME"):
+                evalscope_uv_cache_dir = f"{os.environ['HF_HOME'].rstrip('/')}/.uv-cache/evalscope"
+            if evalscope_uv_cache_dir:
+                values["EVALSCOPE_UV_CACHE_DIR"] = evalscope_uv_cache_dir
+            values.update(
+                {
+                    "UV_CACHE_DIR": f"{work_dir}/.uv-cache",
+                    "MIOPEN_USER_DB_PATH": f"{work_dir}/.miopen-db",
+                    "MIOPEN_CUSTOM_CACHE_DIR": f"{work_dir}/.miopen-kernels",
+                }
+            )
+            Path(values["MIOPEN_USER_DB_PATH"]).mkdir(parents=True, exist_ok=True)
+            Path(values["MIOPEN_CUSTOM_CACHE_DIR"]).mkdir(parents=True, exist_ok=True)
+        for name, value in values.items():
+            if "\n" in value or "\r" in value:
+                raise ValueError(f"{name} must be a single-line environment value")
+        with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as output:
+            for name, value in values.items():
+                output.write(f"{name}={value}\n")
+        PY
+
+    - name: Install pipeline dependency
+      shell: bash
+      # pypi.org occasionally returns "Content-Type: Unknown" for the simple
+      # index, which strict pip>=22 refuses to parse. Retry a few times.
+      run: |
+        for i in 1 2 3 4 5; do
+          python3 -m pip install pyyaml && exit 0
+          echo "pyyaml install attempt $i failed, retrying in 10s..."
+          sleep 10
+        done
+        exit 1
+
+    - name: Install CI task
+      shell: bash
+      env:
+        # Authenticate model downloads so cold runners do not hit anonymous
+        # Hugging Face rate limits while starting `ts serve`.
+        HF_TOKEN: ${{ inputs.hf-token }}
+        # Set only for tasks that select their tests from a pull request's
+        # changes; one path per line.
+        TOKENSPEED_CI_CHANGED_PATHS: ${{ inputs.changed-paths }}
+        CONFIG: ${{ inputs.config }}
+        RUNNER: ${{ inputs.runner }}
+      run: |
+        cd "$WORK_DIR"
+        mkdir -p .ci-artifacts
+        python3 test/ci_system/pipeline.py execute \
+          --config "$CONFIG" \
+          --runner "$RUNNER" \
+          --work-dir "$WORK_DIR" \
+          --print-plan \
+          --only-stage install \
+          --keep-runner-state \
+          --result-json .ci-artifacts/result.json
+
+    - name: Execute CI task
+      shell: bash
+      env:
+        HF_TOKEN: ${{ inputs.hf-token }}
+        # Set only for tasks that select their tests from a pull request's
+        # changes; one path per line.
+        TOKENSPEED_CI_CHANGED_PATHS: ${{ inputs.changed-paths }}
+        CONFIG: ${{ inputs.config }}
+        RUNNER: ${{ inputs.runner }}
+      run: |
+        cd "$WORK_DIR"
+        mkdir -p .ci-artifacts
+        python3 test/ci_system/pipeline.py execute \
+          --config "$CONFIG" \
+          --runner "$RUNNER" \
+          --work-dir "$WORK_DIR" \
+          --print-plan \
+          --skip-stage install \
+          --reuse-runner-state \
+          --result-json .ci-artifacts/result.json
+
+    - name: Checkout source reporter
+      if: always()
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        ref: ${{ github.workflow_sha }}
+        path: ${{ env.WORK_DIR }}-source
+        sparse-checkout: .github/scripts/ci_result_source.py
+        sparse-checkout-cone-mode: false
+        persist-credentials: false
+
+    - name: Record checked-out source
+      if: always()
+      shell: bash
+      env:
+        EXPECTED_SOURCE: ${{ inputs.checkout-ref || github.sha }}
+        CONFIG: ${{ inputs.config }}
+        RUNNER: ${{ inputs.runner }}
+      run: >-
+        python3 "$WORK_DIR-source/.github/scripts/ci_result_source.py"
+        --work-dir "$WORK_DIR" --expected "$EXPECTED_SOURCE"
+        --config "$CONFIG" --runner "$RUNNER"
+
+    - name: Upload task result
+      if: always()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: pr-test-${{ inputs.name }}-${{ inputs.runner }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: |
+          ${{ env.WORK_DIR }}/.ci-artifacts/result.json
+          ${{ env.WORK_DIR }}/.ci-artifacts/source.json
+          ${{ env.WORK_DIR }}/.ci-artifacts/published/
+        include-hidden-files: true
+
+    - name: Upload task logs on failure
+      if: failure()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: pr-test-${{ inputs.name }}-${{ inputs.runner }}-${{ github.run_id }}-${{ github.run_attempt }}-logs
+        path: ${{ env.WORK_DIR }}/.ci-artifacts/
+        # .ci-artifacts is a dot-directory; without this the default
+        # hidden-file filter drops everything under it.
+        include-hidden-files: true
+        if-no-files-found: ignore
+
+    - name: Cleanup work directory
+      if: always()
+      shell: bash
+      env:
+        TASK_RUNNER: ${{ inputs.runner }}
+      run: |
+        case "$TASK_RUNNER" in
+          gb200*) python3 "$WORK_DIR/test/ci_system/process_group_manager.py" cleanup-stale || true ;;
+        esac
+        rm -rf "$WORK_DIR"
+        rm -rf "$WORK_DIR-source"

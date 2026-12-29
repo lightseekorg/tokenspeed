@@ -270,6 +270,7 @@ def test_expert_plan_keeps_the_callable_after_registration_changes(registry):
             None,
             topk_ids=torch.zeros(len(inputs), 1, dtype=torch.int32),
             topk_weights=torch.full((len(inputs), 1), 0.5),
+            routing_staged=False,
         )
         assert torch.equal(actual, inputs * 1.5)
 

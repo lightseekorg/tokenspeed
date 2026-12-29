@@ -298,7 +298,8 @@ class TestDeepseekYarnDeviceDefault:
         assert rope.cos_sin_cache.device.type == expected
 
 
-def test_deepseek_yarn_cache_position_limit(fresh_rope_cache, monkeypatch):
+@pytest.mark.parametrize("rope_type", ["yarn", "deepseek_yarn"])
+def test_yarn_cache_position_limit(fresh_rope_cache, monkeypatch, rope_type):
     if not torch.cuda.is_available():
         monkeypatch.setattr(
             rotary_module,
@@ -308,7 +309,7 @@ def test_deepseek_yarn_cache_position_limit(fresh_rope_cache, monkeypatch):
     monkeypatch.setitem(global_server_args_dict, "yarn_ramp_mask_device", "cpu")
     monkeypatch.setitem(global_server_args_dict, "yarn_frequency_device", "cpu")
     scaling = {
-        "type": "deepseek_yarn",
+        "type": rope_type,
         "original_max_position_embeddings": 17,
         "factor": 1.5,
     }
@@ -337,5 +338,5 @@ def test_deepseek_yarn_cache_position_limit(fresh_rope_cache, monkeypatch):
 
 @pytest.mark.parametrize("scaling", [None, {"rope_type": "linear", "factor": 2.0}])
 def test_cache_position_limit_rejects_unsupported_scaling(scaling):
-    with pytest.raises(ValueError, match="only supported for deepseek_yarn"):
+    with pytest.raises(ValueError, match="only supported for yarn and deepseek_yarn"):
         _get_rope(scaling, cache_position_limit=8)

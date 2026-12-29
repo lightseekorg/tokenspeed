@@ -99,9 +99,11 @@ import tokenspeed_kernel.ops.quantization.triton as _quantization_triton
 import tokenspeed_kernel.ops.quantization.trtllm as _quantization_trtllm
 import tokenspeed_kernel.ops.residual as _residual_pkg
 import tokenspeed_kernel.ops.residual._cute_dsl.gated_prefill as _residual_gated_prefill
+import tokenspeed_kernel.ops.residual._triton.wide_residual as _residual_triton_wide_residual
 import tokenspeed_kernel.ops.residual.cuda as _residual_cuda
 import tokenspeed_kernel.ops.residual.cute_fused as _residual_cute_fused
 import tokenspeed_kernel.ops.residual.deep_gemm as _residual_deep_gemm
+import tokenspeed_kernel.ops.residual.gated_blend as _residual_gated_blend
 import tokenspeed_kernel.ops.residual.gluon as _residual_gluon
 import tokenspeed_kernel.ops.residual.torch as _residual_torch
 import tokenspeed_kernel.ops.residual.triton as _residual_triton
@@ -113,6 +115,7 @@ import tokenspeed_kernel.ops.transform as _transform_pkg
 import tokenspeed_kernel.ops.transform.gluon as _transform_gluon
 import tokenspeed_kernel.ops.transform.triton as _transform_triton
 import torch
+from dsa_helpers import make_dsa_decode_plan
 from tokenspeed_kernel.ops.attention.dsa import triton as _attention_triton_dsa
 from tokenspeed_kernel.ops.attention.dsv41._triton import (
     dense_prefill as _attention_triton_dsv41_dense,
@@ -207,7 +210,9 @@ _RELOAD_MODULES = [
     _gemm_trtllm,
     _gemm_pkg,
     # Residual registration modules.
+    _residual_gated_blend,
     _residual_gated_prefill,
+    _residual_triton_wide_residual,
     _residual_cuda,
     _residual_cute_fused,
     _residual_deep_gemm,
@@ -317,7 +322,9 @@ def test_residual_family_exports_and_modes():
         "attn_res_fwd",
         "attn_res_fwd_available",
         "boundary_gathers_mailbox",
+        "gated_blend_rmsnorm",
         "gated_residual_combine",
+        "gated_residual_finalize_combine_norm",
         "gated_residual_mix",
         "gated_residual_prefill_packed_rows",
         "mhc_apply_pre",
@@ -327,17 +334,25 @@ def test_residual_family_exports_and_modes():
         "mhc_mixes",
         "mhc_post",
         "mhc_pre",
+        "mhc_stream_mean",
         "pad_gated_residual_projection_weight",
         "post_norm_residual_pre_norm",
         "post_norm_residual_pre_norm_bf16",
         "post_norm_residual_pre_norm_bf16_fp8",
         "prepare_mhc_decode_weight",
+        "prepare_mhc_shifted_weight",
         "residual_gate_coefficients",
         "set_gated_residual_workspace_region",
         "try_gated_residual_prefill",
         "try_mhc_decode_boundary",
+        "try_mhc_pre_quantize_fp8",
         "try_mhc_shifted_post_pre_norm",
         "try_mhc_shifted_post_pre_norm_quantize_fp8",
+        "wide_residual_init",
+        "wide_residual_read",
+        "wide_residual_readout",
+        "wide_residual_write",
+        "wide_residual_write_read",
     }
     assert set(_residual_pkg.__all__) == expected_exports
     residual_modes = {
@@ -347,8 +362,10 @@ def test_residual_family_exports_and_modes():
     }
     assert residual_modes == {
         "attn_res_fwd",
+        "gated_blend_rmsnorm",
         "gated_residual_prefill",
         "hyperconnection_combine",
+        "hyperconnection_finalize_combine_norm",
         "hyperconnection_mix",
         "mhc_apply_pre",
         *({"mhc_apply_pre_fp8_group32"} if Platform.get().is_amd else set()),
@@ -356,9 +373,17 @@ def test_residual_family_exports_and_modes():
         "mhc_mixes",
         "mhc_post",
         "mhc_pre",
+        *({"mhc_pre_fp8_group128"} if Platform.get().is_amd else set()),
         "mhc_shifted_post_pre_norm",
         "mhc_shifted_post_pre_norm_quantize_fp8",
+        *({"mhc_shifted_weight"} if Platform.get().is_amd else set()),
+        "mhc_stream_mean",
         "normalized_dot_gate",
+        "wide_residual_init",
+        "wide_residual_read",
+        "wide_residual_readout",
+        "wide_residual_write",
+        "wide_residual_write_read",
     }
 
 
@@ -2508,18 +2533,25 @@ def _attention_dsa_decode_topk(*, weights_dtype: torch.dtype = torch.float32) ->
     index_k = torch.zeros((128, 132), dtype=torch.uint8)
     seq_lens = torch.tensor([64, 64], dtype=torch.int32)
     block_table = torch.zeros((2, 1), dtype=torch.int32)
+    plan = make_dsa_decode_plan(
+        q,
+        weights,
+        seq_lens,
+        index_k,
+        page_size=64,
+        topk=512,
+        batch_invariant=False,
+        slot_order="selection",
+        logits_dtype=torch.float32,
+    )
     return _attention_dsa_pkg.dsa_decode_topk(
         q,
         weights,
         seq_lens,
         block_table,
-        page_size=64,
-        topk=512,
-        softmax_scale=1.0,
-        batch_invariant=False,
+        plan=plan,
         index_k_cache=index_k,
-        slot_order="selection",
-        logits_dtype=torch.float32,
+        softmax_scale=1.0,
     )
 
 
@@ -2529,20 +2561,30 @@ def _attention_dsa_decode_topk_bf16_weights() -> object:
 
 def _attention_dsa_decode_topk_logical() -> object:
     q = torch.empty((2, 2, 128), dtype=torch.bfloat16)
-    return _attention_dsa_pkg.dsa_decode_topk(
+    weights = torch.empty((2, 2), dtype=torch.float32)
+    seq_lens = torch.tensor([64, 64], dtype=torch.int32)
+    index_k_cache = torch.zeros((128, 132), dtype=torch.uint8)
+    plan = make_dsa_decode_plan(
         q,
-        torch.empty((2, 2), dtype=torch.float32),
-        torch.tensor([64, 64], dtype=torch.int32),
-        torch.zeros((2, 1), dtype=torch.int32),
+        weights,
+        seq_lens,
+        index_k_cache,
         page_size=64,
         topk=512,
-        softmax_scale=1.0,
         batch_invariant=False,
-        index_k_cache=torch.zeros((128, 132), dtype=torch.uint8),
         topk_layout="logical_offsets",
-        block_table_base_offsets=torch.tensor([3, 5], dtype=torch.int32),
         slot_order="selection",
         logits_dtype=torch.float32,
+    )
+    return _attention_dsa_pkg.dsa_decode_topk(
+        q,
+        weights,
+        seq_lens,
+        torch.zeros((2, 1), dtype=torch.int32),
+        plan=plan,
+        index_k_cache=index_k_cache,
+        softmax_scale=1.0,
+        block_table_base_offsets=torch.tensor([3, 5], dtype=torch.int32),
     )
 
 
@@ -2579,6 +2621,77 @@ def _attention_dsa_prefill_topk(
 
 def _attention_dsa_prefill_topk_bf16_weights() -> object:
     return _attention_dsa_prefill_topk(weights_dtype=torch.bfloat16)
+
+
+def _attention_kpool_prefill_select_pools() -> object:
+    tokens = 2
+    return _attention_kpool_pkg.kpool_prefill_select_pools(
+        torch.empty((tokens, 32, 128), dtype=torch.bfloat16),
+        torch.zeros((2, 16 * 132), dtype=torch.uint8),
+        torch.empty((tokens, 32), dtype=torch.bfloat16),
+        torch.zeros((tokens, 32), dtype=torch.int32),
+        req_ids=torch.arange(tokens, dtype=torch.int32),
+        causal_lens=torch.full((tokens,), 2048, dtype=torch.int32),
+        pool_workspace_slots=torch.arange(1024, dtype=torch.int64),
+        row_starts=torch.tensor((0, 512), dtype=torch.int32),
+        row_ends=torch.tensor((512, 1024), dtype=torch.int32),
+        max_num_pools=512,
+        pool_size=4,
+        page_size=16,
+        topk_pools=512,
+        softmax_scale=128**-0.5,
+        apply_relu=True,
+        max_logits_bytes=None,
+    )
+
+
+def _attention_kpool_decode_select_candidates() -> object:
+    tokens = 4
+    return _attention_kpool_pkg.kpool_decode_select_candidates(
+        torch.empty((tokens, 32, 128), dtype=torch.bfloat16),
+        torch.zeros((2, 16 * 132), dtype=torch.uint8),
+        torch.empty((tokens, 32), dtype=torch.bfloat16),
+        torch.full((1,), 4096, dtype=torch.int32),
+        torch.zeros((1, 64), dtype=torch.int32),
+        part=1,
+        num_parts=4,
+        pool_size=4,
+        page_size=16,
+        topk_pools=512,
+        softmax_scale=128**-0.5,
+        q_len_per_req=4,
+        apply_relu=True,
+        max_seq_len=4096,
+    )
+
+
+def _attention_kpool_expand_pools() -> object:
+    tokens = 2
+    return _attention_kpool_pkg.kpool_expand_pools(
+        torch.zeros((tokens, 512), dtype=torch.int32),
+        torch.full((tokens,), 2051, dtype=torch.int32),
+        torch.zeros((tokens,), dtype=torch.int32),
+        torch.zeros((1, 64), dtype=torch.int32),
+        pool_size=4,
+        kv_page_size=64,
+        append_tail=True,
+        out=None,
+        lens_out=None,
+    )
+
+
+def _attention_kpool_decode_expand_pools() -> object:
+    return _attention_kpool_pkg.kpool_decode_expand_pools(
+        torch.zeros((4, 512), dtype=torch.int32),
+        torch.full((1,), 4096, dtype=torch.int32),
+        torch.zeros((1, 64), dtype=torch.int32),
+        q_len_per_req=4,
+        pool_size=4,
+        kv_page_size=64,
+        append_tail=True,
+        out=None,
+        lens_out=None,
+    )
 
 
 def _attention_kpool_prefill_topk(prefill_plan: bool) -> object:
@@ -2648,19 +2761,28 @@ def _attention_dsa_decode_topk_standard(
         if index_k_layout == "packed"
         else torch.zeros((2, 64 * 132), dtype=torch.uint8)
     )
-    return _attention_dsa_pkg.dsa_decode_topk(
+    weights = torch.empty((2, index_heads), dtype=torch.bfloat16)
+    seq_lens = torch.tensor([64, 64], dtype=torch.int32)
+    plan = make_dsa_decode_plan(
         q,
-        torch.empty((2, index_heads), dtype=torch.bfloat16),
-        torch.tensor([64, 64], dtype=torch.int32),
-        torch.zeros((2, 1), dtype=torch.int32),
+        weights,
+        seq_lens,
+        index_k_cache,
         page_size=64,
         topk=512,
-        softmax_scale=1.0,
         batch_invariant=False,
-        index_k_cache=index_k_cache,
-        q_scales=q_scales,
         slot_order="selection",
         logits_dtype=torch.float32,
+    )
+    return _attention_dsa_pkg.dsa_decode_topk(
+        q,
+        weights,
+        seq_lens,
+        torch.zeros((2, 1), dtype=torch.int32),
+        plan=plan,
+        index_k_cache=index_k_cache,
+        softmax_scale=1.0,
+        q_scales=q_scales,
     )
 
 
@@ -2700,18 +2822,29 @@ def _attention_dsa_prefill_topk_standard(
 def _attention_dsa_decode_topk_bf16_plane(
     index_heads: int, weights_dtype: torch.dtype
 ) -> object:
-    return _attention_dsa_pkg.dsa_decode_topk(
-        torch.empty((2, index_heads, 128), dtype=torch.bfloat16),
-        torch.empty((2, index_heads), dtype=weights_dtype),
-        torch.tensor([64, 64], dtype=torch.int32),
-        torch.zeros((2, 1), dtype=torch.int32),
+    q = torch.empty((2, index_heads, 128), dtype=torch.bfloat16)
+    weights = torch.empty((2, index_heads), dtype=weights_dtype)
+    seq_lens = torch.tensor([64, 64], dtype=torch.int32)
+    index_k_cache = torch.zeros((128, 128), dtype=torch.bfloat16)
+    plan = make_dsa_decode_plan(
+        q,
+        weights,
+        seq_lens,
+        index_k_cache,
         page_size=64,
         topk=512,
-        softmax_scale=1.0,
         batch_invariant=False,
-        index_k_cache=torch.zeros((128, 128), dtype=torch.bfloat16),
         slot_order="selection",
         logits_dtype=torch.float32,
+    )
+    return _attention_dsa_pkg.dsa_decode_topk(
+        q,
+        weights,
+        seq_lens,
+        torch.zeros((2, 1), dtype=torch.int32),
+        plan=plan,
+        index_k_cache=index_k_cache,
+        softmax_scale=1.0,
     )
 
 
@@ -2777,16 +2910,15 @@ def test_dsa_topk_selection_receives_index_heads(
     index_k_cache = torch.empty((64, 132), dtype=torch.uint8)
 
     if mode == "decode":
-        _attention_dsa_pkg.dsa_decode_topk(
+        seq_lens = torch.tensor([1], dtype=torch.int32)
+        make_dsa_decode_plan(
             q,
             weights,
-            torch.tensor([1], dtype=torch.int32),
-            torch.zeros((1, 1), dtype=torch.int32),
+            seq_lens,
+            index_k_cache,
             page_size=64,
             topk=1,
-            softmax_scale=1.0,
             batch_invariant=False,
-            index_k_cache=index_k_cache,
             slot_order="selection",
             logits_dtype=torch.float32,
         )
@@ -3056,16 +3188,15 @@ def test_dsa_topk_selection_receives_cache_layout(
     weights = torch.empty((1, 32), dtype=torch.float32)
 
     if mode == "decode":
-        _attention_dsa_pkg.dsa_decode_topk(
+        seq_lens = torch.tensor([1], dtype=torch.int32)
+        make_dsa_decode_plan(
             q,
             weights,
-            torch.tensor([1], dtype=torch.int32),
-            torch.zeros((1, 1), dtype=torch.int32),
+            seq_lens,
+            cache,
             page_size=64,
             topk=1,
-            softmax_scale=1.0,
             batch_invariant=False,
-            index_k_cache=cache,
             slot_order="selection",
             logits_dtype=torch.float32,
         )
@@ -3113,9 +3244,36 @@ def test_dsa_prefill_topk_rejects_incomplete_workspace_rows(missing: str) -> Non
         )
 
 
-def _attention_dsa_plan() -> object:
-    seq_lens_2d = torch.tensor([[64], [64]], dtype=torch.int32)
-    return _attention_dsa_pkg.dsa_plan(seq_lens_2d=seq_lens_2d, page_size=64)
+@pytest.mark.parametrize("platform_fixture", ["h100_platform", "mi350_platform"])
+def test_triton_dsa_decode_needs_no_schedule(platform_fixture, request):
+    host = Platform.get()
+    platform = request.getfixturevalue(platform_fixture)
+    try:
+        Platform.override(platform)
+        decode_config = _attention_dsa_pkg.DSADecodeTopKConfig(
+            page_size=64,
+            index_k_format="fp8_scaled",
+            index_k_layout="packed",
+            index_heads=32,
+            head_dim=128,
+            topk=512,
+            logits_dtype=torch.float32,
+            q_dtype=torch.bfloat16,
+            weights_dtype=torch.bfloat16,
+            slot_order="selection",
+            batch_invariant=False,
+            forced_initial_local=False,
+            topk_layout="global_slots",
+        )
+        plan = _attention_dsa_pkg.dsa_plan(
+            config=decode_config,
+            seq_lens_2d=torch.tensor([[64], [64]], dtype=torch.int32),
+            solution="triton",
+        )
+        assert plan.solution == "triton"
+        assert plan.schedule is None
+    finally:
+        Platform.override(host)
 
 
 def _attention_merge_state() -> object:
@@ -3185,9 +3343,10 @@ def test_mhc_pre_preserves_positional_kernel_selection(monkeypatch) -> None:
 @pytest.mark.parametrize(
     ("num_tokens", "expected"),
     [
-        (64, "gluon_mhc_pre_gfx950"),
-        (65, "triton_mhc_pre"),
-        (256, "triton_mhc_pre"),
+        (1, "gluon_mhc_pre_decode_gfx950"),
+        (64, "gluon_mhc_pre_decode_gfx950"),
+        (65, "gluon_mhc_pre_decode_gfx950"),
+        (256, "gluon_mhc_pre_decode_gfx950"),
         (257, "gluon_mhc_prefill_gfx950"),
         (1025, "gluon_mhc_prefill_gfx950"),
         (8193, "gluon_mhc_prefill_gfx950"),
@@ -3325,6 +3484,8 @@ def _attention_gdn_chunk_prefill() -> object:
         cu_seqlens=cu_seqlens,
         qk_l2norm=True,
         solution="triton",
+        num_householder=1,
+        decay_lower_bound=None,
     )
 
 
@@ -3542,6 +3703,63 @@ def test_deepep_apply_kernels_only_register_bf16(kernel_name: str) -> None:
     assert spec.storage_dtypes_for_role("x") == frozenset({torch.bfloat16})
 
 
+@pytest.mark.parametrize("platform_fixture", ["b200_platform", "b300_platform"])
+@pytest.mark.parametrize("capacity", [None, 8192])
+def test_omitted_scale_block_never_selects_mxfp8_experts(
+    platform_fixture, capacity, request
+) -> None:
+    """Legacy FP8 plans can omit the scale block; [1, 32] kernels misread them."""
+    if not Platform.get().is_nvidia:
+        pytest.skip("Blackwell MoE kernels are registered only on NVIDIA")
+    if capacity is None:
+        pytest.importorskip("flashinfer")
+        module = "tokenspeed_kernel.ops.moe._flashinfer.block_scaled"
+        kernel_name = "flashinfer_trtllm_mxfp8_moe_apply"
+    else:
+        module = "tokenspeed_kernel.ops.moe.deep_gemm"
+        kernel_name = "deep_gemm_mxfp8_mega_moe_apply"
+    # The fresh registry does not reload these modules.
+    importlib.reload(importlib.import_module(module))
+    registry = KernelRegistry.get()
+    if registry.get_by_name(kernel_name) is None:
+        pytest.skip(f"{kernel_name!r} is unavailable (optional backend missing)")
+
+    real_platform = Platform.get()
+    try:
+        Platform.override(request.getfixturevalue(platform_fixture))
+        registry.clear_cache()
+        selected = kernel_moe_plan(
+            "fp8",
+            input_dtype=torch.bfloat16,
+            activation="swiglu",
+            routing_mode="precomputed_topk",
+            a2a_backend="none",
+            ep_size=4,
+            ispp=2048,
+            hidden=6144,
+            num_experts=256,
+            top_k=8,
+            swiglu_form="standard",
+            activation_clamped=False,
+            expert_id_repeats=False,
+            fp8_scale_block_shape=None,
+            internal_activation_dtype="input",
+            persistent_max_num_tokens_per_gpu=capacity,
+            process_group=object(),
+            fast_math=True,
+            combine_order="rank",
+            features=frozenset(),
+        )["apply_kernel_name"]
+    except (kernel_NoKernelFoundError, ValueError):
+        selected = None  # No legacy kernel keeps a persistent workspace.
+    finally:
+        Platform.override(real_platform)
+        registry.clear_cache()
+    assert selected == (
+        "flashinfer_trtllm_fp8_routed_moe_apply" if capacity is None else None
+    )
+
+
 def test_deepep_plan_carries_mode_and_low_latency_capacity(b200_platform) -> None:
     """Mode and capacity live on the plan, not on the first forward's shapes.
 
@@ -3653,15 +3871,40 @@ def test_gluon_mxfp4_swiglu_args_default_missing_values_to_standard_swiglu() -> 
     assert _moe_gluon._swiglu_args(w) == (1.702, 7.0, 1.0)
 
 
-def test_gluon_dsa_prefill_topk_rejects_unsupported_page_size() -> None:
+def test_gluon_dsa_prefill_topk_rejects_unsupported_page_size(
+    mi350_platform: PlatformInfo, monkeypatch: pytest.MonkeyPatch
+) -> None:
     registry = KernelRegistry.get()
-    if registry.get_by_name("gluon_dsa_prefill_topk_fp8_gfx950") is None:
+    kernel = registry.get_by_name("gluon_dsa_prefill_topk_fp8_gfx950")
+    if kernel is None:
         pytest.skip("Gluon DSA top-k is AMD-only")
 
+    # Reach page-size filtering even on hosts without a matching CDNA kernel.
+    monkeypatch.setattr(Platform, "_instance", mi350_platform)
     with pytest.raises(kernel_NoKernelFoundError, match="traits"):
         _attention_dsa_prefill_topk(page_size=32, solution="gluon")
     with pytest.raises(kernel_NoKernelFoundError, match="traits"):
         _attention_dsa_prefill_topk(page_size=32, solution="gluon")
+
+
+def test_gluon_dsa_prefill_topk_rejects_strix_halo(
+    mi350_platform: PlatformInfo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kernel = KernelRegistry.get().get_by_name("gluon_dsa_prefill_topk_fp8_gfx950")
+    if kernel is None:
+        pytest.skip("Gluon DSA top-k is AMD-only")
+
+    halo = replace(
+        mi350_platform,
+        arch_version=ArchVersion(11, 5),
+        device_name="Strix Halo",
+        sm_features=frozenset(),
+    )
+    assert kernel.capability.satisfied_by(mi350_platform)
+    assert not kernel.capability.satisfied_by(halo)
+    monkeypatch.setattr(Platform, "_instance", halo)
+    with pytest.raises(kernel_NoKernelFoundError):
+        _attention_dsa_prefill_topk(page_size=64, solution="gluon")
 
 
 def test_gluon_dsa_prefill_topk_exact_override_checks_page_size() -> None:
@@ -4703,7 +4946,8 @@ _KIMI_K3_MOE_TAIL = KimiK3MoeTailShape(
     "platform_fixture,change,layout",
     [
         ("mi350_platform", {}, "n16"),
-        ("mi350_platform", {"rows": 9}, None),
+        ("mi350_platform", {"rows": 16}, "n16"),
+        ("mi350_platform", {"rows": 17}, None),
         ("mi350_platform", {"tp_size": 4}, None),
         ("mi350_platform", {"weight_dtype": "unquant"}, None),
         ("h100_platform", {}, None),
@@ -5259,6 +5503,7 @@ def _moe_apply_unquant_trtllm() -> object:
         torch.nn.Module(),
         router_logits,
         do_finalize=False,
+        routing_staged=False,
     )
 
 
@@ -5316,7 +5561,9 @@ def _moe_apply_unquant_cutlass() -> object:
     )
     x = torch.empty((4, 16), dtype=torch.bfloat16)
     router_logits = torch.empty((4, 8), dtype=torch.float32)
-    return kernel_moe_apply(plan, x, torch.nn.Module(), router_logits)
+    return kernel_moe_apply(
+        plan, x, torch.nn.Module(), router_logits, routing_staged=False
+    )
 
 
 def _moe_apply_fp8_cutlass() -> object:
@@ -5343,7 +5590,9 @@ def _moe_apply_fp8_cutlass() -> object:
     )
     x = torch.empty((4, 16), dtype=torch.bfloat16)
     router_logits = torch.empty((4, 8), dtype=torch.float32)
-    return kernel_moe_apply(plan, x, torch.nn.Module(), router_logits)
+    return kernel_moe_apply(
+        plan, x, torch.nn.Module(), router_logits, routing_staged=False
+    )
 
 
 def _moe_apply_mxfp4_plan(
@@ -5384,7 +5633,9 @@ def _moe_apply_mxfp4_plan(
 def _moe_apply_mxfp4_invoke(plan: dict) -> object:
     x = torch.empty((4, 16), dtype=torch.bfloat16)
     router_logits = torch.empty((4, 8), dtype=torch.float32)
-    return kernel_moe_apply(plan, x, torch.nn.Module(), router_logits)
+    return kernel_moe_apply(
+        plan, x, torch.nn.Module(), router_logits, routing_staged=False
+    )
 
 
 def _moe_apply_mxfp4_cutlass_w4a16() -> object:
@@ -5611,7 +5862,9 @@ def _moe_apply_fp8_trtllm() -> object:
     )
     x = torch.empty((4, 16), dtype=torch.bfloat16)
     router_logits = torch.empty((4, 8), dtype=torch.float32)
-    return kernel_moe_apply(plan, x, torch.nn.Module(), router_logits)
+    return kernel_moe_apply(
+        plan, x, torch.nn.Module(), router_logits, routing_staged=False
+    )
 
 
 def _moe_apply_nvfp4_trtllm() -> object:
@@ -5644,6 +5897,7 @@ def _moe_apply_nvfp4_trtllm() -> object:
         torch.nn.Module(),
         router_logits,
         do_finalize=False,
+        routing_staged=False,
     )
 
 
@@ -5671,7 +5925,9 @@ def _moe_apply_nvfp4_cutlass() -> object:
     )
     x = torch.empty((4, 16), dtype=torch.bfloat16)
     router_logits = torch.empty((4, 8), dtype=torch.float32)
-    return kernel_moe_apply(plan, x, torch.nn.Module(), router_logits)
+    return kernel_moe_apply(
+        plan, x, torch.nn.Module(), router_logits, routing_staged=False
+    )
 
 
 def _moe_apply_nvfp4_trtllm_routed() -> object:
@@ -5709,6 +5965,7 @@ def _moe_apply_nvfp4_trtllm_routed() -> object:
         router_logits,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
 
 
@@ -5740,7 +5997,9 @@ def _moe_apply_nvfp4_trtllm_unconstrained_routing() -> object:
     assert plan["support_routing"] is True
     x = torch.empty((4, 16), dtype=torch.bfloat16)
     router_logits = torch.empty((4, 8), dtype=torch.float32)
-    return kernel_moe_apply(plan, x, torch.nn.Module(), router_logits)
+    return kernel_moe_apply(
+        plan, x, torch.nn.Module(), router_logits, routing_staged=False
+    )
 
 
 def _moe_apply_unquant_trtllm_routed() -> object:
@@ -5778,6 +6037,7 @@ def _moe_apply_unquant_trtllm_routed() -> object:
         router_logits,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
 
 
@@ -5808,7 +6068,9 @@ def _moe_apply_nvfp4_deepep_cutedsl() -> object:
     )
     x = torch.empty((4, 16), dtype=torch.bfloat16)
     router_logits = torch.empty((4, 8), dtype=torch.float32)
-    return kernel_moe_apply(plan, x, torch.nn.Module(), router_logits)
+    return kernel_moe_apply(
+        plan, x, torch.nn.Module(), router_logits, routing_staged=False
+    )
 
 
 def _moe_apply_fp8_deepep_deep_gemm() -> object:
@@ -5849,6 +6111,7 @@ def _moe_apply_fp8_deepep_deep_gemm() -> object:
         router_logits,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
 
 
@@ -5876,7 +6139,9 @@ def _moe_apply_mxfp4_trtllm() -> object:
     )
     x = torch.empty((4, 16), dtype=torch.bfloat16)
     router_logits = torch.empty((4, 8), dtype=torch.float32)
-    return kernel_moe_apply(plan, x, torch.nn.Module(), router_logits)
+    return kernel_moe_apply(
+        plan, x, torch.nn.Module(), router_logits, routing_staged=False
+    )
 
 
 def _moe_apply_mxfp4_triton() -> object:
@@ -5913,6 +6178,7 @@ def _moe_apply_mxfp4_triton() -> object:
         router_logits,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
 
 
@@ -5945,6 +6211,7 @@ def _moe_apply_fp8_block(ispp: int, apply: str, preprocessor: str | None) -> obj
         router_logits,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
 
 
@@ -5982,6 +6249,7 @@ def _moe_apply_unquant_triton() -> object:
         router_logits,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
 
 
@@ -6008,7 +6276,9 @@ def _moe_apply_mxfp4_gluon() -> object:
     )
     x = torch.empty((4, 16), dtype=torch.bfloat16)
     router_logits = torch.empty((4, 8), dtype=torch.float32)
-    return kernel_moe_apply(plan, x, torch.nn.Module(), router_logits)
+    return kernel_moe_apply(
+        plan, x, torch.nn.Module(), router_logits, routing_staged=False
+    )
 
 
 def _moe_apply_mxint4_trtllm() -> object:
@@ -6034,7 +6304,9 @@ def _moe_apply_mxint4_trtllm() -> object:
     )
     x = torch.empty((4, 16), dtype=torch.bfloat16)
     router_logits = torch.empty((4, 8), dtype=torch.float32)
-    return kernel_moe_apply(plan, x, torch.nn.Module(), router_logits)
+    return kernel_moe_apply(
+        plan, x, torch.nn.Module(), router_logits, routing_staged=False
+    )
 
 
 def _moe_apply_mxfp4_dynamic_tp() -> object:
@@ -6065,6 +6337,7 @@ def _moe_apply_mxfp4_dynamic_tp() -> object:
         x,
         torch.nn.Module(),
         router_logits,
+        routing_staged=False,
     )
 
 
@@ -6948,14 +7221,6 @@ _CASES = [
         for weights_dtype in (torch.bfloat16, torch.float32)
     ),
     _case(
-        _is_cdna4,
-        "cdna4",
-        "attention",
-        "dsa_plan",
-        "triton_dsa_plan",
-        _attention_dsa_plan,
-    ),
-    _case(
         _is_cdna5,
         "cdna5",
         "attention",
@@ -7154,6 +7419,70 @@ _CASES = [
         id_suffix="bf16-weights",
     ),
     _case(
+        _is_cdna4,
+        "cdna4",
+        "attention",
+        "kpool_prefill_select_pools",
+        "gluon_kpool_prefill_select_pools_fp8_gfx950",
+        _attention_kpool_prefill_select_pools,
+    ),
+    _case(
+        _is_cdna5,
+        "cdna5",
+        "attention",
+        "kpool_prefill_select_pools",
+        "gluon_kpool_prefill_select_pools_fp8_gfx1250",
+        _attention_kpool_prefill_select_pools,
+    ),
+    _case(
+        _is_hopper,
+        "hopper",
+        "attention",
+        "kpool_prefill_select_pools",
+        "deep_gemm_kpool_prefill_select_pools",
+        _attention_kpool_prefill_select_pools,
+    ),
+    _case(
+        _is_cdna4,
+        "cdna4",
+        "attention",
+        "kpool_decode_select_candidates",
+        "gluon_kpool_decode_select_candidates_gfx950",
+        _attention_kpool_decode_select_candidates,
+    ),
+    _case(
+        _is_cdna5,
+        "cdna5",
+        "attention",
+        "kpool_decode_select_candidates",
+        "gluon_kpool_decode_select_candidates_gfx1250",
+        _attention_kpool_decode_select_candidates,
+    ),
+    _case(
+        _is_hopper,
+        "hopper",
+        "attention",
+        "kpool_decode_select_candidates",
+        "triton_dense_kpool_decode_select_candidates",
+        _attention_kpool_decode_select_candidates,
+    ),
+    _case(
+        _is_supported_gpu,
+        "supported-gpu",
+        "attention",
+        "kpool_expand_pools",
+        "triton_kpool_expand_pools",
+        _attention_kpool_expand_pools,
+    ),
+    _case(
+        _is_supported_gpu,
+        "supported-gpu",
+        "attention",
+        "kpool_decode_expand_pools",
+        "triton_kpool_decode_expand_pools",
+        _attention_kpool_decode_expand_pools,
+    ),
+    _case(
         _is_cdna5,
         "cdna5",
         "attention",
@@ -7300,9 +7629,10 @@ _CASES = [
         )
     ],
     # DeepSeek V4.1 MXFP8 projections on gfx950: the weight-streaming decode
-    # kernel through 256 rows (ahead of the skinny kernel's 64-row range),
-    # the large-tile kernel beyond, and from 64 rows on for 2**26-element
-    # weights.
+    # kernel through 256 rows (ahead of the skinny kernel's 64-row range), or
+    # 512 for shapes with a 512-row config, the large-tile kernel beyond, and
+    # from 64 rows on for 2**26-element weights.
+    # K 256 stays on the gfx950 decode kernel even above 256 rows.
     *[
         _case(
             _is_cdna4,
@@ -7319,9 +7649,20 @@ _CASES = [
             (65, 5120, 2048, "gluon_mm_mxfp8_decode_gfx950"),
             (192, 5120, 2048, "gluon_mm_mxfp8_decode_gfx950"),
             (256, 5120, 2048, "gluon_mm_mxfp8_decode_gfx950"),
-            (257, 5120, 2048, "gluon_mm_mxfp8_gfx950"),
+            (512, 5120, 2048, "gluon_mm_mxfp8_decode_gfx950"),
+            (513, 5120, 2048, "gluon_mm_mxfp8_gfx950"),
+            (256, 2048, 2048, "gluon_mm_mxfp8_decode_gfx950"),
+            (257, 2048, 2048, "gluon_mm_mxfp8_gfx950"),
             (65, 25600, 6144, "gluon_mm_mxfp8_gfx950"),
             (256, 25600, 6144, "gluon_mm_mxfp8_gfx950"),
+            (257, 6144, 256, "gluon_mm_mxfp8_decode_gfx950"),
+            (2048, 6144, 256, "gluon_mm_mxfp8_decode_gfx950"),
+            (174763, 6144, 256, "gluon_mm_mxfp8_decode_gfx950"),
+            (2048, 1024, 32, "triton_mm_fp8_blockscale"),
+            (2048, 1024, 64, "triton_mm_fp8_blockscale"),
+            (2048, 1024, 96, "triton_mm_fp8_blockscale"),
+            (2048, 8, 128, "triton_mm_fp8_blockscale"),
+            (2048, 6144, 2048, "gluon_mm_mxfp8_gfx950"),
         )
     ],
     _case(
@@ -7451,7 +7792,8 @@ _CASES = [
         for tokens, expected in (
             (1, "gluon_sqrt_softplus_topk_gfx950"),
             (2, "gluon_sqrt_softplus_topk_gfx950"),
-            (17, "triton_sqrt_softplus_topk"),
+            (17, "gluon_sqrt_softplus_topk_gfx950"),
+            (8192, "gluon_sqrt_softplus_topk_gfx950"),
         )
     ],
     _case(
@@ -7773,8 +8115,16 @@ def selected_kernel_spy(monkeypatch):
                 return torch.empty_like(kwargs["out_a"]), torch.empty_like(
                     kwargs["lse_a"]
                 )
-            if case.mode == "dsa_plan":
-                return torch.empty((1, 4), dtype=torch.int32)
+            if case.mode in {
+                "kpool_decode_select_candidates",
+                "kpool_expand_pools",
+                "kpool_decode_expand_pools",
+            }:
+                rows = (args[0] if args else kwargs["pool_indices"]).shape[0]
+                return (
+                    torch.empty((rows, 512), dtype=torch.int32),
+                    torch.empty((rows,), dtype=torch.int32),
+                )
             if case.mode == "dsv41_select_verify_budget":
                 return None
             if case.mode == "dsv41_index_topk":
@@ -8883,3 +9233,181 @@ def test_fa3_declares_sinks_from_the_installed_signature(
         Platform.override(real_platform)
         KernelRegistry._instance = real_registry
         importlib.reload(_attention_flash_attn)
+
+
+def test_dense_format_signature_and_fast_selection_override(
+    h100_platform: PlatformInfo,
+) -> None:
+    """Verifies cached dense signatures, fast selection overrides, and plans."""
+    from tokenspeed_kernel.ops.gemm import (
+        fp8_projection,
+        plan_fp8_projection,
+        prepare_fp8_projection,
+    )
+    from tokenspeed_kernel.ops.quantization import (
+        plan_rmsnorm_quantize_fp8_group32,
+        rmsnorm_quantize_fp8_group32,
+        silu_and_mul_quantize_fp8_group128,
+    )
+    from tokenspeed_kernel.registry import KernelSpec
+    from tokenspeed_kernel.selection import kernel_override
+    from tokenspeed_kernel.signature import dense_format_signature
+
+    sig = dense_format_signature(("a", "b"), (torch.bfloat16, torch.float8_e4m3fn))
+    assert sig == format_signature(
+        a=dense_tensor_format(torch.bfloat16),
+        b=dense_tensor_format(torch.float8_e4m3fn),
+    )
+
+    real_platform = Platform.get()
+    real_registry = KernelRegistry.get()
+    try:
+        Platform.override(h100_platform)
+        KernelRegistry.reset()
+        registry = KernelRegistry.get()
+        leaf_hi = lambda *_a, **_kw: "hi"  # noqa: E731
+        leaf_lo = lambda *_a, **_kw: "lo"  # noqa: E731
+        spec_hi = KernelSpec(
+            name="hi",
+            family="unit_fast",
+            mode="fast_mode",
+            solution="hi",
+            priority=Priority.PERFORMANT,
+            format_signatures=frozenset({sig}),
+            traits={"mode": frozenset({"a", "b"})},
+        )
+        spec_lo = KernelSpec(
+            name="lo",
+            family="unit_fast",
+            mode="fast_mode",
+            solution="lo",
+            priority=Priority.PORTABLE,
+            format_signatures=frozenset({sig}),
+            traits={"mode": frozenset({"a", "b"})},
+        )
+        registry.register(spec_hi, leaf_hi)
+        registry.register(spec_lo, leaf_lo)
+        registry.clear_cache()
+
+        assert (
+            select_kernel("unit_fast", "fast_mode", sig, traits={"mode": "a"}).name
+            == "hi"
+        )
+        # Hot cache hit still returns the priority choice.
+        assert (
+            select_kernel("unit_fast", "fast_mode", sig, traits={"mode": "a"}).name
+            == "hi"
+        )
+        with kernel_override("unit_fast", "fast_mode", "lo"):
+            assert (
+                select_kernel("unit_fast", "fast_mode", sig, traits={"mode": "a"}).name
+                == "lo"
+            )
+        assert (
+            select_kernel("unit_fast", "fast_mode", sig, traits={"mode": "a"}).name
+            == "hi"
+        )
+        # Multi-trait fallback matches non-1-trait fast key too.
+        spec_multi = KernelSpec(
+            name="m_hi",
+            family="unit_fast_multi",
+            mode="fast_mode",
+            solution="m_hi",
+            priority=Priority.PERFORMANT,
+            format_signatures=frozenset({sig}),
+            traits={"mode": frozenset({"a"}), "flag": frozenset({False, True})},
+        )
+        registry.register(spec_multi, leaf_hi)
+        registry.clear_cache()
+        assert (
+            select_kernel(
+                "unit_fast_multi",
+                "fast_mode",
+                sig,
+                traits={"mode": "a", "flag": True},
+            ).name
+            == "m_hi"
+        )
+        assert (
+            select_kernel(
+                "unit_fast_multi",
+                "fast_mode",
+                sig,
+                traits={"mode": "a", "flag": True},
+            ).name
+            == "m_hi"
+        )
+        # Quantization dispatcher uses the cached dense signature for group-128.
+        sig_x = dense_format_signature(("x",), (torch.bfloat16,))
+
+        def _stub_g128(
+            x: torch.Tensor, limit: float | None
+        ) -> tuple[torch.Tensor, float | None]:
+            return x, limit
+
+        registry.register(
+            KernelSpec(
+                name="stub_silu_g128",
+                family="quantization",
+                mode="silu_and_mul_fp8_group128",
+                solution="stub",
+                priority=Priority.PERFORMANT,
+                format_signatures=frozenset({sig_x}),
+            ),
+            _stub_g128,
+        )
+        registry.clear_cache()
+        dummy_x = torch.empty((2, 256), dtype=torch.bfloat16)
+        got_x, got_limit = silu_and_mul_quantize_fp8_group128(dummy_x, 10.0)
+        assert got_x is dummy_x and got_limit == 10.0
+    finally:
+        Platform.override(real_platform)
+        KernelRegistry._instance = real_registry
+
+    if not torch.cuda.is_available():
+        return
+    try:
+        x = torch.randn(16, 128, device="cuda", dtype=torch.bfloat16)
+        norm_w = torch.ones(128, device="cuda", dtype=torch.bfloat16)
+        q_plan = plan_rmsnorm_quantize_fp8_group32(x.dtype, solution=None)
+        expected_norm, expected_q, expected_s = rmsnorm_quantize_fp8_group32(
+            x,
+            norm_w,
+            1e-6,
+            scale_layout="packed",
+            return_normalized=True,
+            override=None,
+            solution=None,
+        )
+        got_norm, got_q, got_s = rmsnorm_quantize_fp8_group32(
+            x,
+            norm_w,
+            1e-6,
+            scale_layout="packed",
+            return_normalized=True,
+            override=None,
+            solution=None,
+            plan=q_plan,
+        )
+        torch.testing.assert_close(got_norm, expected_norm, rtol=0, atol=0)
+        assert torch.equal(got_q.view(torch.uint8), expected_q.view(torch.uint8))
+        assert torch.equal(got_s, expected_s)
+
+        w_q = torch.ones(64, 128, device="cuda", dtype=torch.float8_e4m3fn)
+        w_s = torch.full((64, 4), 127, device="cuda", dtype=torch.uint8)
+        prepared_w_s = prepare_fp8_projection(w_q, w_s)
+        if prepared_w_s is None:
+            pytest.skip("Current GPU lacks fp8_projection kernel")
+        proj_plan = plan_fp8_projection(
+            mode="fp8_projection",
+            output_dim=w_q.shape[0],
+            input_dim=w_q.shape[1],
+            device=x.device,
+        )
+        expected_out = fp8_projection(expected_q, expected_s, w_q, prepared_w_s, None)
+        got_out = fp8_projection(
+            expected_q, expected_s, w_q, prepared_w_s, None, plan=proj_plan
+        )
+        torch.testing.assert_close(got_out, expected_out, rtol=0, atol=0)
+    except kernel_NoKernelFoundError:
+        pytest.skip("Current GPU lacks MXFP8 projection/rmsnorm kernel")

@@ -251,10 +251,10 @@ def _ring_rows(chain):
     return 3 + chain
 
 
-# The cases at every geometry (8-token verify blocks), and the half-width
+# The cases of Inkling 2 Small's 8-token verify blocks, and the half-width
 # geometry's checkpoint's 4-token verify blocks: (pending terms, request
 # starts). The mix takes a task a row, so one or three terms need not meet
-# every row count.
+# every row count. The half-width geometry runs one batch of 8-token blocks.
 _CASES = [
     (1, (9000,)),
     (1, (40, 70000)),
@@ -273,8 +273,8 @@ _HALF_CASES = [
     "dims,chain,terms,firsts",
     [
         pytest.param(d, 8, *case, id=f"{d.hidden}-c8-{case}")
-        for d in ip.GEOMETRIES
-        for case in _CASES
+        for d, cases in ((ip.GEOMETRIES[0], _CASES), (ip.GEOMETRIES[1], _CASES[2:3]))
+        for case in cases
     ]
     + [
         pytest.param(

@@ -156,6 +156,7 @@ TEST_P(ExplicitPrefillPolicyTest, RejectsTheLegacySelectorAlongsideAnExplicitPol
 TEST_P(ExplicitPrefillPolicyTest, RejectsAnUnknownExplicitPolicy) {
     auto cfg = config_;
     ASSERT_NO_THROW(cfg.Validate());
+    // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
     cfg.prefill_scheduling_policy = static_cast<PrefillSchedulingPolicyKind>(99);
     EXPECT_THROW(cfg.Validate(), std::invalid_argument);
 }
@@ -163,6 +164,7 @@ TEST_P(ExplicitPrefillPolicyTest, RejectsAnUnknownExplicitPolicy) {
 TEST_P(ExplicitPrefillPolicyTest, CapacityValidationKeepsPriorityOverAnInvalidPolicy) {
     auto cfg = config_;
     cfg.max_scheduled_tokens = 0;
+    // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
     cfg.prefill_scheduling_policy = static_cast<PrefillSchedulingPolicyKind>(99);
     std::string validation_error;
     try {

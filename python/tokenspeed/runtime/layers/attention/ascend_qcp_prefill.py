@@ -28,6 +28,7 @@ from tokenspeed_kernel.ops.attention.ascend_qcp_prefill_workspace import (
 )
 
 from tokenspeed.runtime.execution.query_shard import scatter_count
+from tokenspeed.runtime.utils.host_sync import host_to_device
 
 
 def _is_direct_current_page(
@@ -136,9 +137,10 @@ def prepare_qcp_prefill_gather_metadata(
     # read later by runtime.gather_history using these owner-local slots.
     source_pages = torch.tensor(tuple(owners[rank].values()), dtype=torch.int64)
     slots = (source_pages[:, None] * page_size + torch.arange(page_size)).reshape(-1)
+    target_device = torch.device(device)
     return (
-        packed.to(device=device),
-        slots.to(device=device),
+        host_to_device(packed, dtype=packed.dtype, device=target_device),
+        host_to_device(slots, dtype=slots.dtype, device=target_device),
         tuple(len(owner) * page_size for owner in owners),
     )
 
@@ -449,19 +451,38 @@ class AscendQCPPrefill:
             history_counts=self.history_counts,
         )
 
-    def prepare_layer_kv(self, kv_cache, index_cache, current_kv, current_index, slots):
-        """Fill shared QCP attention planes and persist this layer's current KV.
+    def stage_layer_history_send(self, kv_cache, index_cache):
+        """Stage owner-local history rows into send buffers without collectives.
 
-        The caller selects kv_cache/index_cache by layer_id. All layers reuse
-        batch metadata and workspace addresses, but supply different cache data.
+        With ``degree > 1``, the returned ``StagedHistory`` views the transport's
+        shared ``_gather_send`` buffer; finish ``exchange_layer_kv`` before any
+        indexed ``gather_current`` (or pass ``current_index=None``).
         """
-        # 1. Receive owner-local history directly into the attention planes.
-        kv, index = self.gather_layer_history(kv_cache, index_cache)
-        # 2. Reuse the send buffer for current projections; only this exchange
-        # uses the packed current receive buffer.
+        return self.runtime.stage_history_send(
+            kv_cache,
+            index_cache,
+            total_rows=sum(self.row_counts),
+            has_history=self.has_prefix_history,
+            history_slots=self.history_slots,
+            history_counts=self.history_counts,
+        )
+
+    def exchange_layer_kv(self, staged_history, current_kv, current_index):
+        """Run history + current KV collectives, deferring store_current.
+
+        When ``current_index is None``, ``gather_current`` reads ``current_kv``
+        directly without packing, so callers must keep ``current_kv`` alive and
+        unmodified until the exchange (and ``store_layer_kv`` for degree == 1)
+        completes.
+        """
+        kv, index = self.runtime.exchange_history(staged_history)
         packet = self.runtime.gather_current(
             current_kv, current_index, row_counts=self.row_counts
         )
+        return kv, index, packet
+
+    def store_layer_kv(self, packet, kv, index, kv_cache, index_cache, slots):
+        """Unpack gathered current rows into attention planes and owner caches."""
         placement = self.placement
         block_rows = (
             self.page_size if placement is None else placement.block_granularity
@@ -471,8 +492,6 @@ class AscendQCPPrefill:
             if placement is None
             else placement.virtual_block_count
         )
-        # 3. Unpack into current regions, patch partial history pages, and write
-        # each new token to its KVP owner's persistent cache before attention.
         self.runtime.store_current(
             packet,
             kv,
@@ -487,4 +506,20 @@ class AscendQCPPrefill:
             block_rows=block_rows,
             virtual_blocks=virtual_blocks,
         )
+
+    def prepare_layer_kv(self, kv_cache, index_cache, current_kv, current_index, slots):
+        """Fill shared QCP attention planes and persist this layer's current KV.
+
+        The caller selects kv_cache/index_cache by layer_id. All layers reuse
+        batch metadata and workspace addresses, but supply different cache data.
+        """
+        # 1. Receive owner-local history directly into the attention planes.
+        kv, index = self.gather_layer_history(kv_cache, index_cache)
+        # 2. Gather current projections (single-plane KV sends directly without packing).
+        packet = self.runtime.gather_current(
+            current_kv, current_index, row_counts=self.row_counts
+        )
+        # 3. Unpack into current regions, patch partial history pages, and write
+        # each new token to its KVP owner's persistent cache before attention.
+        self.store_layer_kv(packet, kv, index, kv_cache, index_cache, slots)
         return kv, index

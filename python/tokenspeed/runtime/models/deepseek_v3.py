@@ -28,7 +28,7 @@ import re
 from collections.abc import Iterable
 from dataclasses import replace
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn.functional as F
@@ -47,11 +47,11 @@ from tokenspeed_kernel.ops.gemm.cuda import dsv3_router_gemm
 from tokenspeed_kernel.ops.gemm.trtllm import dsv3_fused_a_gemm
 from tokenspeed_kernel.platform import current_platform
 from torch import nn
-from transformers import PretrainedConfig
+from typing_extensions import override
 
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.configs.utils import get_rope_theta
-from tokenspeed.runtime.layers.dense.fp8 import GroupFp8Rows
+from tokenspeed.runtime.layers.dense.fp8 import GroupFp8Rows, takes_group32_fp8_rows
 from tokenspeed.runtime.layers.moe import (
     ExpertCheckpointSchema,
     build_moe_checkpoint_loader,
@@ -126,20 +126,28 @@ from tokenspeed.runtime.model_loader.weight_utils import (
     bind_or_copy,
     default_weight_loader,
 )
-from tokenspeed.runtime.models.base import BaseCausalLM
+from tokenspeed.runtime.models.base import (
+    AuxCaptureCausalLMMixin,
+    BaseCausalLM,
+    BaseTransformerModel,
+)
 from tokenspeed.runtime.models.base.decoder_layer import (
     BaseDecoderLayer,
     capture_layer_input,
 )
-from tokenspeed.runtime.models.base.transformer_model import notify_target_capture
 from tokenspeed.runtime.moe.expert_location import ModelConfigForExpertLocation
 from tokenspeed.runtime.utils import (
     LazyValue,
     add_prefix,
     get_colorful_logger,
+    make_layers,
 )
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import initialize_communication
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
+
 
 logger = get_colorful_logger(__name__)
 
@@ -194,20 +202,25 @@ def absorb_mla_kv_b_proj(self_attn) -> None:
     w = kv_b_proj.weight
     if w.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
         method = kv_b_proj.quant_method
-        # The absorbed pair carries no scale, so only float block scales are taken.
         if not (
             isinstance(method, Fp8LinearMethod)
             and method.block_quant
-            and kv_b_proj.weight_scale_inv.is_floating_point()
+            and (
+                kv_b_proj.weight_scale_inv.is_floating_point()
+                or method.quant_config.weight_block_size == [1, 32]
+            )
         ):
             raise NotImplementedError(
                 f"MLA weight absorption needs a block-FP8 kv_b_proj with float "
-                f"scales, got {type(method).__name__}"
+                f"or MXFP8 scales, got {type(method).__name__}"
             )
         w = block_dequant(
             w, kv_b_proj.weight_scale_inv, method.quant_config.weight_block_size
         ).to(kv_b_proj.orig_dtype)
     self_attn.w_kc, self_attn.w_vc = _prepare_mla_kv_b_proj_weights(w, self_attn)
+    # A GLM DSA attention's KVP W_UV replica follows a re-derived w_vc.
+    if self_attn.group_value_weight is not None:
+        self_attn.refresh_group_value_weight()
 
 
 def _reject_query_shard(ctx: ForwardContext, where: str) -> None:
@@ -316,8 +329,10 @@ class DeepseekV3MLP(GatedMLP):
         self.batch_invariant = batch_invariant
         self.tp_group = tp_group
 
-    def forward(self, x):
+    def forward(self, x, x_fp8: GroupFp8Rows | None = None):
         if self.batch_invariant:
+            if x_fp8 is not None:
+                raise ValueError("the batch-invariant dense layout takes BF16 rows")
             if x.size(0) == 0:
                 # Keep the [T_full, H / W] shape the transposing tail expects.
                 return x.new_empty(0, self.down_proj.output_size_per_partition)
@@ -328,13 +343,13 @@ class DeepseekV3MLP(GatedMLP):
             x = all_gather(x, self.tp_group, dim=-1)
             x, _ = self.down_proj(x)
             return x
-        return super().forward(x)
+        return super().forward(x, x_fp8=x_fp8)
 
 
 class MoEGate(nn.Module):
     _DSV3_ROUTER_GEMM_HIDDEN = (3072, 6144, 7168)
 
-    def __init__(self, config, prefix: str = ""):
+    def __init__(self, config, prefix: str = "", *, float32_logits: bool):
         super().__init__()
         self.weight = nn.Parameter(
             torch.empty((config.n_routed_experts, config.hidden_size))
@@ -351,6 +366,7 @@ class MoEGate(nn.Module):
             and self.weight.dtype in (torch.bfloat16, torch.float32)
             and config.hidden_size in self._DSV3_ROUTER_GEMM_HIDDEN
         )
+        self.float32_logits = float32_logits
 
     def forward(self, hidden_states):
         if self.use_dsv3_router_gemm and hidden_states.size(0) > 0:
@@ -359,6 +375,10 @@ class MoEGate(nn.Module):
                 self.weight,
                 out_dtype=torch.float32,
             )
+        elif self.float32_logits and _platform.is_amd:
+            logits = mm(hidden_states, self.weight, out_dtype=torch.float32)
+        elif self.float32_logits:
+            logits = F.linear(hidden_states.float(), self.weight.float(), None)
         elif _platform.is_amd:
             logits = mm(hidden_states, self.weight)
         else:
@@ -375,6 +395,9 @@ class DeepseekV3MoE(MoEBlock):
         layer_index: int = -1,
         prefix: str = "",
         alt_stream: torch.cuda.Stream | None = None,
+        *,
+        float32_router_logits: bool,
+        mega_moe_capacity: int | None = None,
     ):
         if mapping.moe.ep_size > config.n_routed_experts:
             raise ValueError(
@@ -385,7 +408,12 @@ class DeepseekV3MoE(MoEBlock):
                 f"Unsupported activation: {config.hidden_act}. Only silu is supported for now."
             )
 
-        gate = MoEGate(config=config, prefix=add_prefix("gate", prefix))
+        use_mega_moe = mega_moe_capacity is not None
+        gate = MoEGate(
+            config=config,
+            prefix=add_prefix("gate", prefix),
+            float32_logits=float32_router_logits,
+        )
 
         shared_experts = None
         if config.n_shared_experts is not None:
@@ -397,7 +425,9 @@ class DeepseekV3MoE(MoEBlock):
                 mapping=mapping,
                 quant_config=quant_config,
                 prefix=add_prefix("shared_experts", prefix),
-                is_shared_expert=True,
+                # MegaMoE feeds rank-local rows; the shared weights are replicated
+                # under dense TP1 instead of sharded over the expert group.
+                is_shared_expert=not use_mega_moe,
                 batch_invariant=False,
             )
 
@@ -413,7 +443,12 @@ class DeepseekV3MoE(MoEBlock):
             tp_size=mapping.moe.tp_size,
             ep_rank=mapping.moe.ep_rank,
             ep_size=mapping.moe.ep_size,
-            routing_mode=getattr(config, "moe_routing_mode", None),
+            routing_mode=(
+                "precomputed_topk"
+                if use_mega_moe
+                else getattr(config, "moe_routing_mode", None)
+            ),
+            persistent_max_num_tokens_per_gpu=mega_moe_capacity,
             routing_config={
                 "n_group": getattr(config, "n_group", 0),
                 "topk_group": getattr(config, "topk_group", 0),
@@ -436,6 +471,7 @@ class DeepseekV3MoE(MoEBlock):
             correction_bias=gate.e_score_correction_bias,
             routed_scaling_factor=config.routed_scaling_factor,
             output_format=experts.topk_output_format,
+            router_bias_space="score",
         )
         super().__init__(
             gate,
@@ -450,6 +486,14 @@ class DeepseekV3MoE(MoEBlock):
                 MoEBlockFusion.COMBINE_IN_ALLREDUCE,
             ),
         )
+        self.use_mega_moe = use_mega_moe
+
+    def warmup(self) -> None:
+        """Reserve and warm the persistent MegaMoE backend before serving."""
+        plan = self.experts.plan
+        warmup = plan.get("warmup")
+        if warmup is not None and plan["persistent_max_num_tokens_per_gpu"] is not None:
+            warmup(plan, self.experts)
 
 
 class DeepseekV3FusedQkvAProjWithMqa(ReplicatedLinear):
@@ -560,6 +604,7 @@ class DeepseekV3AttentionMLA(nn.Module):
         skip_rope: bool = False,
         q_lora_scale: float | None = None,
         kv_lora_scale: float | None = None,
+        rope_cache_position_count: int | None = None,
     ) -> None:
         """
         Args:
@@ -569,6 +614,10 @@ class DeepseekV3AttentionMLA(nn.Module):
                 such scale or it is folded into ``q_a_layernorm``'s weight.
             kv_lora_scale: Runtime multiplier applied to the latent after
                 ``kv_a_layernorm``; None as above.
+            rope_cache_position_count: Exact row count for a YaRN RoPE table
+                when the caller needs a size other than the native table (for
+                example, a DFlash2 MLA draft covering speculative positions
+                past the target context); None keeps ``get_rope``'s default.
         """
         super().__init__()
         self.mapping = mapping
@@ -726,13 +775,15 @@ class DeepseekV3AttentionMLA(nn.Module):
             )
 
         if not skip_rope:
-            self.rotary_emb = get_rope(
-                qk_rope_head_dim,
+            self.rotary_emb = self.resolve_rotary_emb(
+                config,
+                head_size=qk_rope_head_dim,
                 rotary_dim=qk_rope_head_dim,
                 max_position=max_position_embeddings,
                 base=rope_theta,
                 rope_scaling=rope_scaling,
                 is_neox_style=False,
+                cache_position_count=rope_cache_position_count,
             )
 
             if rope_scaling:
@@ -775,6 +826,7 @@ class DeepseekV3AttentionMLA(nn.Module):
 
         self.w_kc = None
         self.w_vc = None
+        self.group_value_weight: torch.Tensor | None = None
         self.absorption_kernel_plan = (
             plan_dense_gemm(
                 mode="bmm",
@@ -787,6 +839,9 @@ class DeepseekV3AttentionMLA(nn.Module):
             if global_server_args_dict["numerics"] in BITWISE_ENVELOPES
             else None
         )
+
+    def resolve_rotary_emb(self, config: PretrainedConfig, **kwargs) -> nn.Module:
+        return get_rope(**kwargs)
 
     def _make_qkv_a_projection(
         self, *, quant_config: QuantizationConfig | None, prefix: str
@@ -1648,6 +1703,11 @@ class DeepseekV3AttentionMLA(nn.Module):
     ) -> torch.Tensor:
         attn_backend = ctx.attn_backend
         chunk_meta = attn_backend.chunked_prefill_metadata
+        if chunk_meta.chunk_kv_indices_list is None:
+            raise RuntimeError(
+                f"{type(attn_backend).__name__} planned no prefix-chunk loops (a "
+                "sparse leaf's delegate); the dense chunked-prefix path needs them"
+            )
 
         scaling = self.attn_mha.scaling
 
@@ -1807,7 +1867,7 @@ class DeepseekV3DraftAttentionMLA(DeepseekV3AttentionMLA):
         return ctx.bs
 
 
-class DeepseekV3DecoderLayer(BaseDecoderLayer[PretrainedConfig]):
+class DeepseekV3DecoderLayer(BaseDecoderLayer["PretrainedConfig"]):
     @property
     def attention_cls(self) -> type[nn.Module]:
         return DeepseekV3AttentionMLA
@@ -1885,6 +1945,7 @@ class DeepseekV3DecoderLayer(BaseDecoderLayer[PretrainedConfig]):
                 layer_index=self.layer_id,
                 prefix=add_prefix("mlp", prefix),
                 alt_stream=self.alt_stream,
+                float32_router_logits=False,
             )
         return DeepseekV3MLP(
             hidden_size=config.hidden_size,
@@ -1917,7 +1978,7 @@ class DeepseekV3DecoderLayer(BaseDecoderLayer[PretrainedConfig]):
             return True
         return False
 
-    def forward_attn(
+    def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
@@ -1925,6 +1986,25 @@ class DeepseekV3DecoderLayer(BaseDecoderLayer[PretrainedConfig]):
         residual: torch.Tensor | None,
         aux_hidden_states: list[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if ctx.forward_mode.is_idle():
+            return super().forward(
+                positions, hidden_states, ctx, residual, aux_hidden_states
+            )
+        hidden_states, residual = self.attend(
+            positions, hidden_states, ctx, residual, aux_hidden_states
+        )
+        return self.norm_and_mlp(hidden_states, residual, ctx)
+
+    def attend(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        ctx: ForwardContext,
+        residual: torch.Tensor | None,
+        aux_hidden_states: list[torch.Tensor] | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The input norm and the attention: this rank's attention output, not
+        yet reduced, and the residual."""
         attn_inputs = {}
         rows = (
             hidden_states.num_tokens
@@ -1934,7 +2014,9 @@ class DeepseekV3DecoderLayer(BaseDecoderLayer[PretrainedConfig]):
         if self.attention_takes_group_fp8_rows(rows):
             # The input norm also hands the first projection its rows quantized.
             hidden_states, residual, hidden_fp8 = (
-                self.comm_manager.input_reduce_norm_group_fp8(hidden_states, residual)
+                self.comm_manager.input_reduce_norm_group_fp8(
+                    hidden_states, residual, ctx=ctx
+                )
             )
             # A frozen dataclass: the breakable graph rebinds its tensors.
             attn_inputs["hidden_fp8"] = (
@@ -1942,7 +2024,7 @@ class DeepseekV3DecoderLayer(BaseDecoderLayer[PretrainedConfig]):
             )
         else:
             hidden_states, residual = self.comm_manager.input_reduce_norm(
-                hidden_states, residual
+                hidden_states, residual, ctx=ctx
             )
         capture_layer_input(self.comm_manager, residual, ctx, aux_hidden_states)
         # The attention runs its own communication.
@@ -1953,9 +2035,28 @@ class DeepseekV3DecoderLayer(BaseDecoderLayer[PretrainedConfig]):
             comm_manager=self.comm_manager,
             **attn_inputs,
         )
-        residual = self.narrow_residual(residual, ctx)
-        hidden_states, residual = self.comm_manager.post_attn_reduce_norm(
-            hidden_states, residual, ctx
+        return hidden_states, self.narrow_residual(residual, ctx)
+
+    def norm_and_mlp(
+        self, hidden_states: torch.Tensor, residual: torch.Tensor, ctx: ForwardContext
+    ) -> tuple[torch.Tensor | DeferredMoECombine, torch.Tensor]:
+        """The rest of the layer after ``attend``: the reduction and norm,
+        which also quantize the rows for an MLP that takes them so, and the
+        MLP."""
+        comm = self.comm_manager
+        mlp_inputs = {}
+        if self.mlp_takes_group32_fp8_rows(hidden_states.shape[0], ctx):
+            hidden_states, residual, fp8 = comm.post_attn_reduce_norm_group32_fp8(
+                hidden_states, residual, ctx
+            )
+            if fp8 is not None:
+                mlp_inputs["input_fp8"] = GroupFp8Rows(*fp8)
+        else:
+            hidden_states, residual = comm.post_attn_reduce_norm(
+                hidden_states, residual, ctx
+            )
+        hidden_states = self.forward_mlp(
+            hidden_states, residual, ctx, *comm.get_num_tokens(ctx), **mlp_inputs
         )
         return hidden_states, residual
 
@@ -1965,6 +2066,22 @@ class DeepseekV3DecoderLayer(BaseDecoderLayer[PretrainedConfig]):
         argument, ``GroupFp8Rows``). The attention's GEMM quantizes them
         otherwise; GLM DSA layers override this."""
         return False
+
+    def mlp_takes_group32_fp8_rows(self, rows: int, ctx: ForwardContext) -> bool:
+        """Whether the gate/up projection of the MLP or shared expert takes the
+        norm's ``rows`` rows quantized per 32 columns, the ``input_fp8`` of
+        ``forward_mlp``. Its GEMM quantizes them otherwise."""
+        mlp = self.mlp
+        if isinstance(mlp, MoEBlock):
+            mlp = mlp.shared_experts
+        return (
+            rows > 0
+            and isinstance(mlp, DeepseekV3MLP)
+            and not mlp.batch_invariant
+            and mlp.fusion == GatedMLPFusion.NONE
+            and self.comm_manager.pre_mlp_comm_keeps_rows(ctx)
+            and takes_group32_fp8_rows(mlp.gate_up_proj)
+        )
 
     def forward_idle_attn(
         self,
@@ -1997,32 +2114,41 @@ class DeepseekV3DecoderLayer(BaseDecoderLayer[PretrainedConfig]):
         ctx: ForwardContext,
         num_global_tokens: int,
         max_num_tokens_per_gpu: int,
+        input_fp8: GroupFp8Rows | None = None,
     ) -> torch.Tensor | DeferredMoECombine:
-        if self.defers_moe_combine(hidden_states.shape[0]):
+        if self.defers_moe_combine(hidden_states.shape[0], ctx):
             hidden_states = self.comm_manager.pre_mlp_comm(hidden_states, ctx)
             return self.mlp.forward_deferred_combine(
-                hidden_states, num_global_tokens, max_num_tokens_per_gpu
+                hidden_states,
+                num_global_tokens,
+                max_num_tokens_per_gpu,
+                shared_input_fp8=input_fp8,
             )
         return super().forward_mlp(
-            hidden_states, residual, ctx, num_global_tokens, max_num_tokens_per_gpu
+            hidden_states,
+            residual,
+            ctx,
+            num_global_tokens,
+            max_num_tokens_per_gpu,
+            input_fp8,
         )
 
-    def defers_moe_combine(self, num_tokens: int) -> bool:
+    def defers_moe_combine(self, num_tokens: int, ctx: ForwardContext) -> bool:
         """Whether this layer returns its MoE output uncombined.
 
-        Where the output's all-reduce is fused into the next layer's input
-        norm (or the final norm), that kernel combines the routes as it reads
-        them (``CommManager.input_reduce_norm`` / ``final_norm``), which saves
-        the combine launch.
+        The boundary that consumes the MLP output finalizes the routes.
+        The row-owned reduction can do this as it reads them.
         """
         return (
             self.is_moe_layer
             and self.mlp.defers_combine(num_tokens)
-            and self.comm_manager.should_fuse(num_tokens)
+            and self.comm_manager.should_fuse(num_tokens, ctx=ctx)
         )
 
 
-class DeepseekV3Model(nn.Module):
+class DeepseekV3Model(BaseTransformerModel):
+    layer_cls = DeepseekV3DecoderLayer
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -2030,75 +2156,38 @@ class DeepseekV3Model(nn.Module):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ) -> None:
-        super().__init__()
-        self.mapping = mapping
-        self.vocab_size = config.vocab_size
-
-        self.embed_tokens = VocabParallelEmbedding(
-            config.vocab_size,
-            config.hidden_size,
-        )
+        # Set before the base constructor, whose resolve_layers() reads it.
         self.alt_stream = torch.cuda.Stream()
-        self.layers = nn.ModuleList(
-            [
-                DeepseekV3DecoderLayer(
-                    config,
-                    layer_id,
-                    mapping=self.mapping,
-                    quant_config=quant_config,
-                    prefix=add_prefix(f"layers.{layer_id}", prefix),
-                    alt_stream=self.alt_stream,
-                )
-                for layer_id in range(config.num_hidden_layers)
-            ]
-        )
-        self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        # For EAGLE3 support: set of layer indices whose *input* hidden states
-        # are captured. Populated by set_eagle3_layers_to_capture().
-        self.layers_to_capture: set = set()
-        # DFLASH: each capture layer's positional tap index.
-        self._dflash_capture_idx_map: dict[int, int] = {}
+        super().__init__(config, mapping, quant_config, prefix)
 
-    def forward(
+    @override
+    def resolve_embed(self, config: PretrainedConfig, prefix: str) -> nn.Module:
+        """Return a token embedding replicated on every rank."""
+        return VocabParallelEmbedding(config.vocab_size, config.hidden_size)
+
+    @override
+    def resolve_layers(
         self,
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
-        ctx: ForwardContext,
-        input_embeds: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, list[torch.Tensor] | None]:
-        if input_embeds is not None:
-            hidden_states = input_embeds
-        else:
-            hidden_states = self.embed_tokens(input_ids)
-        residual = None
-        aux_hidden_states = [] if self.layers_to_capture else None
-        for i in range(len(self.layers)):
-            layer = self.layers[i]
-            capture = i in self.layers_to_capture
-            hidden_states, residual = layer(
-                positions,
-                hidden_states,
-                ctx,
-                residual,
-                aux_hidden_states=aux_hidden_states if capture else None,
-            )
-            if capture and ctx.target_capture_sink is not None:
-                notify_target_capture(
-                    ctx.target_capture_sink,
-                    self._dflash_capture_idx_map,
-                    i,
-                    aux_hidden_states,
-                )
-        if not ctx.forward_mode.is_idle():
-            hidden_states, _ = layer.comm_manager.final_norm(
-                hidden_states, residual, ctx, self.norm
-            )
-        return hidden_states, aux_hidden_states
+        config: PretrainedConfig,
+        quant_config: QuantizationConfig | None,
+        prefix: str,
+    ) -> nn.ModuleList:
+        return make_layers(
+            config.num_hidden_layers,
+            lambda idx, prefix: self.layer_cls(
+                config=config,
+                layer_id=idx,
+                mapping=self.mapping,
+                quant_config=quant_config,
+                prefix=prefix,
+                alt_stream=self.alt_stream,
+            ),
+            prefix=add_prefix("layers", prefix),
+        )
 
 
-class DeepseekV3ForCausalLM(BaseCausalLM):
+class DeepseekV3ForCausalLM(AuxCaptureCausalLMMixin, BaseCausalLM):
     model_cls = DeepseekV3Model
-    supports_aux_capture = True
     # Whether the checkpoint carries routed experts for this model's MoE layers.
     has_routed_experts = True
 
@@ -2114,37 +2203,6 @@ class DeepseekV3ForCausalLM(BaseCausalLM):
     @property
     def routed_experts_weights_of_layer(self):
         return self._routed_experts_weights_of_layer.value
-
-    def set_eagle3_layers_to_capture(self, layer_ids: list[int] | None = None):
-        self.require_aux_capture()
-        # layer_ids are 0-indexed from the external API; +1 because a layer
-        # captures the residual entering it, so index i captures layer i-1's output.
-        if layer_ids is None:
-            num_layers = self.config.num_hidden_layers
-            self.model.layers_to_capture = {2, num_layers // 2, num_layers - 3}
-        else:
-            self.model.layers_to_capture = {val + 1 for val in layer_ids}
-
-    def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
-        self.require_aux_capture()
-        # DFlash checkpoints name 0-indexed target layer outputs. A layer
-        # captures the residual entering it, so capture at i + 1 for layer i's output.
-        num_layers = len(self.model.layers)
-        if len(set(layer_ids)) != len(layer_ids):
-            raise ValueError("DFLASH target_layer_ids must be unique.")
-
-        invalid = [val for val in layer_ids if val < 0 or val + 1 >= num_layers]
-        if invalid:
-            raise ValueError(
-                "DFLASH target_layer_ids must map to capturable target layer "
-                f"outputs. Got invalid ids {invalid}; valid range is "
-                f"[0, {num_layers - 2}] for {num_layers} target layers."
-            )
-        self.model.layers_to_capture = {val + 1 for val in layer_ids}
-        self.model._dflash_capture_idx_map = {
-            layer_idx: i
-            for i, layer_idx in enumerate(sorted(self.model.layers_to_capture))
-        }
 
     def get_param(self, params_dict, name):
         if name in params_dict:
@@ -2622,7 +2680,7 @@ class Eagle3MlaModel(nn.Module):
         )
 
         comm_manager = self.midlayer.comm_manager
-        if comm_manager.should_fuse(hidden_states.size(0)):
+        if comm_manager.should_fuse(hidden_states.size(0), ctx=None):
             hidden_states_to_logits, hidden_states_to_aux, *_ = (
                 self.norm.forward_with_allreduce_fusion(
                     self.mapping.dense.tp_rank,
@@ -2754,27 +2812,29 @@ class Eagle3DeepseekV2ForCausalLM(DeepseekV3ForCausalLM):
         return model_kwargs
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
-        remapped = []
-        for name, loaded_weight in weights:
-            if "d2t" in name:
-                self.hot_token_id = loaded_weight + torch.arange(
-                    loaded_weight.size(0), device=loaded_weight.device
-                )
-                continue
-            if "t2d" in name:
-                continue
-            if "embed_tokens" in name:
-                self._embed_loaded_from_checkpoint = True
+        # Renamed as the stream is consumed: it owns each tensor only until
+        # the next one is requested.
+        def remapped():
+            for name, loaded_weight in weights:
+                if "d2t" in name:
+                    self.hot_token_id = loaded_weight + torch.arange(
+                        loaded_weight.size(0), device=loaded_weight.device
+                    )
+                    continue
+                if "t2d" in name:
+                    continue
+                if "embed_tokens" in name:
+                    self._embed_loaded_from_checkpoint = True
 
-            new_name = re.sub(r"^layers\.0\.", "midlayer.", name)
+                new_name = re.sub(r"^layers\.0\.", "midlayer.", name)
 
-            if "lm_head" not in new_name:
-                new_name = f"model.{new_name}"
-            else:
-                self.load_lm_head_from_target = False
-            remapped.append((new_name, loaded_weight))
+                if "lm_head" not in new_name:
+                    new_name = f"model.{new_name}"
+                else:
+                    self.load_lm_head_from_target = False
+                yield new_name, loaded_weight
 
-        return super().load_weights(remapped)
+        return super().load_weights(remapped())
 
     def post_load_weights(self):
         absorb_mla_kv_b_proj(self.model.midlayer.self_attn)

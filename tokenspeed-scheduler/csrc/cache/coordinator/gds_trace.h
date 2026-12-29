@@ -45,14 +45,14 @@ struct GdsScoreObservation {
         kCapacityFallback
     };
     ContentHash hash;
-    CacheTier tier;
-    Cause cause;
-    std::int32_t tokens;
-    std::int32_t fallback_tokens;
-    double stamp;
-    double relief;
-    double score;
-    double watermark;
+    CacheTier tier{CacheTier::kDevice};
+    Cause cause{Cause::kInitial};
+    std::int32_t tokens{0};
+    std::int32_t fallback_tokens{0};
+    double stamp{0.0};
+    double relief{0.0};
+    double score{0.0};
+    double watermark{0.0};
 };
 using GdsTrace = std::vector<GdsScoreObservation>;
 

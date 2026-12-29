@@ -315,8 +315,8 @@ def check_extra_engine_args(args: tuple[str, ...], path: str) -> None:
             _fail(
                 path,
                 f"{argument!r} repeats the harness-managed {flag}; the gate sets "
-                "it from the case/config fields so writer, reader and oracle "
-                "cannot drift apart",
+                + "it from the case/config fields so writer, reader and oracle "
+                + "cannot drift apart",
             )
 
 
@@ -384,8 +384,8 @@ def _parse_async_overrides(raw: object, path: str) -> tuple[tuple[str, int], ...
         _fail(
             path,
             f"must set {missing} explicitly: wait_timeout_ms is the soft wait "
-            "budget of the reader's first request, and the persisted prefix "
-            "must fit max_prefetch_tokens to be restored whole",
+            + "budget of the reader's first request, and the persisted prefix "
+            + "must fit max_prefetch_tokens to be restored whole",
         )
     items = []
     for key in sorted(mapping):
@@ -438,8 +438,8 @@ def _parse_case(raw: object, path: str) -> ModelCase:
         _fail(
             path,
             f"chunked_prefill_tokens ({chunk}) must be a multiple of "
-            f"page_granularity_tokens ({page}) so a chunk-aligned prefix is "
-            "also page-aligned and fully publishable",
+            + f"page_granularity_tokens ({page}) so a chunk-aligned prefix is "
+            + "also page-aligned and fully publishable",
         )
     min_prefix = _integer(
         mapping["min_prefix_tokens"], f"{path}.min_prefix_tokens", minimum=chunk
@@ -468,8 +468,8 @@ def _parse_case(raw: object, path: str) -> ModelCase:
         _fail(
             path,
             f"min_output_tokens ({min_output}) cannot exceed "
-            f"suffix_max_new_tokens ({suffix_max_new}): the oracle can never "
-            "produce enough tokens for a non-vacuous comparison",
+            + f"suffix_max_new_tokens ({suffix_max_new}): the oracle can never "
+            + "produce enough tokens for a non-vacuous comparison",
         )
     return ModelCase(
         name=_string(mapping["name"], f"{path}.name", allow_empty=False),
@@ -1150,7 +1150,7 @@ def evaluate_completion_finish(finish_reason: str | None, label: str) -> list[st
         return []
     return [
         f"{label}: finish_reason is {finish_reason!r}, expected one of "
-        f"{_FINISH_OK}; the engine aborted or refused the request"
+        + f"{_FINISH_OK}; the engine aborted or refused the request"
     ]
 
 
@@ -1228,15 +1228,17 @@ def compare_outputs(
             )
     reference_bad = set(_nonfinite_positions(reference_logprobs))
     candidate_bad = set(_nonfinite_positions(candidate_logprobs))
-    for index in range(min(len(reference_logprobs), len(candidate_logprobs))):
+    for index, (reference, candidate) in enumerate(
+        zip(reference_logprobs, candidate_logprobs)
+    ):
         if index in reference_bad or index in candidate_bad:
             continue
-        difference = abs(reference_logprobs[index] - candidate_logprobs[index])
+        difference = abs(reference - candidate)
         if difference > logprob_atol:
             violations.append(
                 f"logprob at output position {index} differs by {difference} "
                 f"(> atol {logprob_atol}): oracle "
-                f"{reference_logprobs[index]} vs reader {candidate_logprobs[index]}"
+                f"{reference} vs reader {candidate}"
             )
             break
     return violations

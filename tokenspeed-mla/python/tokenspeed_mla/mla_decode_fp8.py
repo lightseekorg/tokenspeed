@@ -59,13 +59,13 @@ try:
         MLAStaticTileScheduler,
         MLAStaticTileSchedulerParams,
         ceil_div,
+        compact_split_block_coord,
         compact_split_grid,
         compute_q_tile_layout,
-        create_mla_static_tile_scheduler,
         create_mla_static_tile_scheduler_params,
         get_mla_decode_arch,
         get_mla_decode_fold_sq_factor,
-        make_compact_split_workspace,
+        make_split_workspace,
         offset_split_workspace,
     )
 except ImportError:
@@ -75,13 +75,13 @@ except ImportError:
         MLAStaticTileScheduler,
         MLAStaticTileSchedulerParams,
         ceil_div,
+        compact_split_block_coord,
         compact_split_grid,
         compute_q_tile_layout,
-        create_mla_static_tile_scheduler,
         create_mla_static_tile_scheduler_params,
         get_mla_decode_arch,
         get_mla_decode_fold_sq_factor,
-        make_compact_split_workspace,
+        make_split_workspace,
         offset_split_workspace,
     )
 
@@ -99,6 +99,7 @@ _IDESC_F8E4M3_F32_M64_N256_AK_BMN_1CTA = _IDESC_F8E4M3_F32_M64_N256_KMAJ_1CTA | 
 
 _TMEM_ROW_STRIDE = 1 << 16
 _P_COR_METADATA_FIELDS = 4
+_TMA_EVICT_FIRST = 0x12F0000000000000
 
 
 @cute.jit
@@ -277,14 +278,11 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             raise ValueError(f"reducer_max_splits must be in [1, {MAX_SPLITS}]")
         self.reducer_d_tiles = reducer_d_tiles
         self.reducer_d_tile = self.latent_dim // reducer_d_tiles
-        # the reducer keeps a row's splits in registers: capacity is a multiple of 4,
-        # loaded in sets of up to 64
         self.reducer_accumulate_group = 4
         self.reducer_max_splits = (
             ceil_div(reducer_max_splits, self.reducer_accumulate_group)
             * self.reducer_accumulate_group
         )
-        self.reducer_batch_splits = min(self.reducer_max_splits, 64)
         self.rope_dim = 64
         self.acc_dtype = acc_dtype
         self.lse_dtype = lse_dtype
@@ -383,10 +381,6 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             )
         )
 
-        # register settings
-        self.softmax_reg_num = 208
-        self.correction_reg_num = 240 if self.use_m64_ws else 256
-        self.other_reg_num = 56 if self.use_m64_ws else 40
         # Named barriers
         self.tmem_ptr_sync_bar = pipeline.NamedBarrier(
             barrier_id=1,
@@ -410,8 +404,38 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             barrier_id=5, num_threads=(self.threads_per_warp * 2)
         )
 
+        # With these tilers a K channel slab and a V token half have the
+        # same 64 x 128 byte swizzle. Keep the diagonal slabs through PV.
+        self.reuse_kv = (
+            not self.is_sm107
+            and mma_qk_tiler_mn == (128, 128)
+            and mma_pv_tiler_mn == (128, 256)
+        )
+        # Keep each variable-length CTA's writes together. Loading eight
+        # splits per pass limits the reducer's register use for D512.
+        self.split_major = self.reuse_kv and self.is_var_seq
+        batch_splits = (
+            8
+            if (self.is_var_split_kv or self.split_major)
+            and not self.is_sm107
+            and self.reducer_max_splits <= 32
+            else 64
+        )
+        self.reducer_batch_splits = min(self.reducer_max_splits, batch_splits)
+
+        # Shift 24 registers per thread from softmax to load/MMA for
+        # the deeper ring. Both warp groups have the same thread count.
+        if self.reuse_kv:
+            self.softmax_reg_num, self.other_reg_num = 184, 64
+        else:
+            self.softmax_reg_num = 208
+            self.other_reg_num = 56 if self.use_m64_ws else 40
+        self.correction_reg_num = 240 if self.use_m64_ws else 256
+
         self.load_q_stage = 1
-        if self.use_2cta_instrs:
+        if self.reuse_kv:
+            self.load_k_stage = self.load_v_stage = 5
+        elif self.use_2cta_instrs:
             self.load_k_stage = 4 if self.is_sm107 else 3
             self.load_v_stage = 4 if self.is_sm107 else 2
         else:
@@ -419,7 +443,11 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             self.load_k_stage = 1
             self.load_v_stage = 1
         self.mma_s_stage = 2
-        self.p_mma_stage = 2
+        # Five K stages fit alongside one P stage. Variable lengths
+        # benefit from a second P stage on short splits. Recycle RoPE at
+        # QK completion there, freeing two 4 KiB slots for that 8 KiB stage.
+        separate_rope = self.reuse_kv and self.is_var_seq
+        self.p_mma_stage = 1 if self.reuse_kv and not separate_rope else 2
         self.p_cor_stage = 2
         self.mma_o_stage = 2
         self.load_k_pipeline_stage = (
@@ -427,7 +455,9 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             if self.use_m64_ws
             else self.load_k_stage
         )
-        self.load_k_rope_pipeline_stage = self.load_k_stage if self.use_m64_ws else 0
+        self.load_k_rope_pipeline_stage = (
+            3 if separate_rope else (self.load_k_stage if self.use_m64_ws else 0)
+        )
         self.load_v_pipeline_stage = (
             self.iterations_pv_n * self.iterations_pv_k * self.load_v_stage
             if self.use_m64_ws
@@ -801,11 +831,12 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             kc_latent_smem_layout_for_tma, (None, None, None, self.iterations_qk_latent)
         )
 
+        rope_stages = self.load_k_rope_pipeline_stage or self.load_k_stage
         kc_rope_smem_layout_staged = sm100_utils.make_smem_layout_b(
             qk_tiled_mma,
             self.mma_qk_rope_tiler,
             self.k_dtype,
-            self.load_k_stage,
+            rope_stages,
         )
         kc_rope_smem_layout_for_tma = sm100_utils.make_smem_layout(
             OperandMajorMode.K,
@@ -814,7 +845,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
                 self.mma_qk_rope_tiler[2],
             ),
             self.k_dtype,
-            (self.iterations_qk_rope * self.load_k_stage),
+            (self.iterations_qk_rope * rope_stages),
         )
         kc_rope_smem_layout_for_tma = cute.tiled_divide(
             kc_rope_smem_layout_for_tma, (kc_page_tile_size, self.mma_qk_rope_tiler[2])
@@ -963,17 +994,19 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
 
         self.tma_copy_q_bytes = q_latent_copy_size + q_rope_copy_size
         self.tma_copy_kc_bytes = kc_latent_copy_size + kc_rope_copy_size
-        self.tma_copy_kc_latent_bytes = (
-            kc_latent_subtile_copy_size
-            if cutlass.const_expr(self.use_m64_ws)
-            else self.tma_copy_kc_bytes
-        )
+        if cutlass.const_expr(self.use_m64_ws):
+            self.tma_copy_kc_latent_bytes = kc_latent_subtile_copy_size
+        elif cutlass.const_expr(self.load_k_rope_pipeline_stage > 0):
+            self.tma_copy_kc_latent_bytes = kc_latent_copy_size
+        else:
+            self.tma_copy_kc_latent_bytes = self.tma_copy_kc_bytes
         self.tma_copy_kc_rope_bytes = kc_rope_copy_size
-        self.tma_copy_vc_bytes = (
-            vc_subtile_copy_size
-            if cutlass.const_expr(self.use_m64_ws)
-            else vc_copy_size
-        )
+        if cutlass.const_expr(self.reuse_kv):
+            self.tma_copy_vc_bytes = vc_copy_size // 2
+        elif cutlass.const_expr(self.use_m64_ws):
+            self.tma_copy_vc_bytes = vc_subtile_copy_size
+        else:
+            self.tma_copy_vc_bytes = vc_copy_size
 
         tile_sched_params, grid = self._compute_grid(
             o,
@@ -1032,7 +1065,10 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
                 1024,
             ]
             smem_vc: cute.struct.Align[
-                cute.struct.MemRange[self.v_dtype, cute.cosize(vc_smem_layout_staged)],
+                cute.struct.MemRange[
+                    self.v_dtype,
+                    0 if self.reuse_kv else cute.cosize(vc_smem_layout_staged),
+                ],
                 1024,
             ]
             softmax_smem_exchange: cute.struct.MemRange[
@@ -1342,7 +1378,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             self.load_k_pipeline_stage,
             self.tma_copy_kc_latent_bytes,
         )
-        if cutlass.const_expr(self.use_m64_ws):
+        if cutlass.const_expr(self.load_k_rope_pipeline_stage > 0):
             load_k_rope_pipeline = self.make_and_init_load_qkv_pipeline(
                 storage.load_k_rope_mbar_ptr.data_ptr(),
                 cta_layout_vmnk,
@@ -1366,6 +1402,20 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         mma_o_pipeline = self.make_and_init_mma_o_pipeline(
             storage.mma_o_mbar_ptr.data_ptr(), cta_layout_vmnk
         )
+
+        # Each compact CTA handles one split. Resolve its KV range early
+        # to overlap task and length reads with cluster initialization.
+        work_coord = cute.arch.block_idx()
+        compact_range = None
+        if cutlass.const_expr(self.is_var_split_kv):
+            cute.arch.griddepcontrol_wait()
+            work_coord = compact_split_block_coord(
+                block_split_offsets, block_split_tasks, tile_sched_params
+            )
+            _, request = divmod(work_coord[1], tile_sched_params.problem_shape_b_fdd)
+            compact_range = self._split_k_range(
+                cache_seqs[request], block_split_kvs[request], work_coord[2]
+            )
 
         # Cluster arrive after cross-CTA barrier init.
         # p_cor_pipeline is intra-CTA only, so it can be initialized after
@@ -1400,10 +1450,15 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             kc_rope_smem_layout_for_tma.outer, swizzle=kc_rope_smem_layout_for_tma.inner
         )
         # (MMA, MMA_D, MMA_K, PIPE)
-        sVC = storage.smem_vc.get_tensor(
+        vc_storage = (
+            storage.smem_kc_latent
+            if cutlass.const_expr(self.reuse_kv)
+            else storage.smem_vc
+        )
+        sVC = vc_storage.get_tensor(
             vc_smem_layout_staged.outer, swizzle=vc_smem_layout_staged.inner
         )
-        sVC_for_tma = storage.smem_vc.get_tensor(
+        sVC_for_tma = vc_storage.get_tensor(
             vc_smem_layout_for_tma.outer, swizzle=vc_smem_layout_for_tma.inner
         )
         # (MMA, MMA_H, MMA_K)
@@ -1423,28 +1478,35 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         #
         pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mnk)
 
+        # Stream KV through L2 at low priority to keep split partials hot
+        # until the reduction kernel reads them.
+        kv_policy = (
+            cutlass.Int64(_TMA_EVICT_FIRST)
+            if self.reuse_kv and mAccO is not None
+            else None
+        )
+
         # ///////////////////////////////////////////////////////////////////////////////
         #  Load warps, including page table and data tensors
-        #  Resolve compact coordinates within each role after setmaxregister to
-        #  keep them out of pipeline initialization and shorten register lifetimes.
         # ///////////////////////////////////////////////////////////////////////////////
         if warp_idx >= self.empty_warp_ids[0] and warp_idx <= self.empty_warp_ids[-1]:
             cute.arch.setmaxregister_decrease(self.other_reg_num)
 
         if warp_idx == self.load_tma_k_warp_id:
             cute.arch.setmaxregister_decrease(self.other_reg_num)
-            cute.arch.griddepcontrol_wait()
+            if cutlass.const_expr(not self.is_var_split_kv):
+                cute.arch.griddepcontrol_wait()
             load_k_producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer, self.load_k_pipeline_stage
             )
-            if cutlass.const_expr(self.use_m64_ws):
+            if cutlass.const_expr(self.load_k_rope_pipeline_stage > 0):
                 load_k_rope_producer_state = pipeline.make_pipeline_state(
                     pipeline.PipelineUserType.Producer, self.load_k_rope_pipeline_stage
                 )
             else:
                 load_k_rope_producer_state = load_k_producer_state
-            tile_sched = create_mla_static_tile_scheduler(
-                tile_sched_params, block_split_offsets, block_split_tasks
+            tile_sched = MLAStaticTileScheduler(
+                tile_sched_params, work_coord[0], work_coord, cute.arch.grid_dim()
             )
             work_tile = tile_sched.initial_work_tile_info()
             while work_tile.is_valid_tile:
@@ -1452,7 +1514,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
                 k_index, k_tile_count, local_split_kv = self.get_k_tile_count(
                     split_kv,
                     cache_seqs,
-                    block_split_kvs,
+                    compact_range,
                     blk_coord,
                 )
                 if k_tile_count > 0:
@@ -1462,6 +1524,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
                         load_k_pipeline=load_k_pipeline,
                         load_k_rope_pipeline=load_k_rope_pipeline,
                         mPT=mPT,
+                        kv_policy=kv_policy,
                     )
                     tma_k_params = SimpleNamespace(
                         tiled_mma_qk=tiled_mma_qk,
@@ -1489,20 +1552,28 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
                 work_tile = tile_sched.get_current_work()
 
             load_k_pipeline.producer_tail(load_k_producer_state)
-            if cutlass.const_expr(self.use_m64_ws):
+            if cutlass.const_expr(self.load_k_rope_pipeline_stage > 0):
                 load_k_rope_pipeline.producer_tail(load_k_rope_producer_state)
 
         if warp_idx == self.load_tma_v_warp_id:
             cute.arch.setmaxregister_decrease(self.other_reg_num)
-            cute.arch.griddepcontrol_wait()
+            if cutlass.const_expr(not self.is_var_split_kv):
+                cute.arch.griddepcontrol_wait()
             load_q_producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer, self.load_q_stage
             )
+            # In the shared ring V waits for QK even on the first pass.
+            # A normal producer would start one phase ahead of that release.
             load_v_producer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Producer, self.load_v_pipeline_stage
+                (
+                    pipeline.PipelineUserType.Consumer
+                    if self.reuse_kv
+                    else pipeline.PipelineUserType.Producer
+                ),
+                self.load_v_pipeline_stage,
             )
-            tile_sched = create_mla_static_tile_scheduler(
-                tile_sched_params, block_split_offsets, block_split_tasks
+            tile_sched = MLAStaticTileScheduler(
+                tile_sched_params, work_coord[0], work_coord, cute.arch.grid_dim()
             )
             work_tile = tile_sched.initial_work_tile_info()
             while work_tile.is_valid_tile:
@@ -1510,7 +1581,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
                 k_index, k_tile_count, local_split_kv = self.get_k_tile_count(
                     split_kv,
                     cache_seqs,
-                    block_split_kvs,
+                    compact_range,
                     blk_coord,
                 )
                 if k_tile_count > 0:
@@ -1539,6 +1610,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
                         local_split_kv=local_split_kv,
                         load_v_pipeline=load_v_pipeline,
                         mPT=mPT,
+                        kv_policy=kv_policy,
                     )
                     tma_pv_params = SimpleNamespace(
                         tiled_mma_pv=tiled_mma_pv,
@@ -1556,7 +1628,9 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
                 tile_sched.advance_to_next_work()
                 work_tile = tile_sched.get_current_work()
             load_q_pipeline.producer_tail(load_q_producer_state)
-            load_v_pipeline.producer_tail(load_v_producer_state)
+            # PV releases the shared ring to K, whose tail drains both loads.
+            if cutlass.const_expr(not self.reuse_kv):
+                load_v_pipeline.producer_tail(load_v_producer_state)
 
         # ///////////////////////////////////////////////////////////////////////////////
         #  MMA warp
@@ -1574,7 +1648,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             load_k_consumer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Consumer, self.load_k_pipeline_stage
             )
-            if cutlass.const_expr(self.use_m64_ws):
+            if cutlass.const_expr(self.load_k_rope_pipeline_stage > 0):
                 load_k_rope_consumer_state = pipeline.make_pipeline_state(
                     pipeline.PipelineUserType.Consumer, self.load_k_rope_pipeline_stage
                 )
@@ -1592,8 +1666,8 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             mma_o_producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer, self.mma_o_stage
             )
-            tile_sched = create_mla_static_tile_scheduler(
-                tile_sched_params, block_split_offsets, block_split_tasks
+            tile_sched = MLAStaticTileScheduler(
+                tile_sched_params, work_coord[0], work_coord, cute.arch.grid_dim()
             )
             work_tile = tile_sched.initial_work_tile_info()
 
@@ -1603,7 +1677,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             while work_tile.is_valid_tile:
                 blk_coord = work_tile.tile_idx
                 k_index, k_tile_count, local_split_kv = self.get_k_tile_count(
-                    split_kv, cache_seqs, block_split_kvs, blk_coord
+                    split_kv, cache_seqs, compact_range, blk_coord
                 )
                 if k_tile_count > 0:
                     mma_common_params = SimpleNamespace(
@@ -1692,14 +1766,14 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             tmem.wait_for_alloc()
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
 
-            tile_sched = create_mla_static_tile_scheduler(
-                tile_sched_params, block_split_offsets, block_split_tasks
+            tile_sched = MLAStaticTileScheduler(
+                tile_sched_params, work_coord[0], work_coord, cute.arch.grid_dim()
             )
             work_tile = tile_sched.initial_work_tile_info()
             while work_tile.is_valid_tile:
                 blk_coord = work_tile.tile_idx
                 k_index, k_tile_count, local_split_kv = self.get_k_tile_count(
-                    split_kv, cache_seqs, block_split_kvs, blk_coord
+                    split_kv, cache_seqs, compact_range, blk_coord
                 )
                 if k_tile_count > 0:
                     compute_common_params = SimpleNamespace(
@@ -1768,14 +1842,14 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
 
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
 
-            tile_sched = create_mla_static_tile_scheduler(
-                tile_sched_params, block_split_offsets, block_split_tasks
+            tile_sched = MLAStaticTileScheduler(
+                tile_sched_params, work_coord[0], work_coord, cute.arch.grid_dim()
             )
             work_tile = tile_sched.initial_work_tile_info()
             while work_tile.is_valid_tile:
                 blk_coord = work_tile.tile_idx
                 k_index, k_tile_count, local_split_kv = self.get_k_tile_count(
-                    split_kv, cache_seqs, block_split_kvs, blk_coord
+                    split_kv, cache_seqs, compact_range, blk_coord
                 )
                 if k_tile_count > 0:
                     compute_common_params = SimpleNamespace(
@@ -2185,26 +2259,19 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         self,
         split_kv: cutlass.Int32,
         cache_seqs: cute.Tensor,
-        block_split_kvs: cute.Tensor,
+        compact_range: Optional[tuple[Int32, Int32, Int32]],
         blk_coord: cute.Coord,
-    ) -> tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32]:
-        """Get the current k_index, k_tile_count, and local split_kv value for the MLA kernel.
+    ) -> tuple[Int32, Int32, Int32]:
+        """Reuse the compact split or partition the current uniform work tile."""
+        if cutlass.const_expr(compact_range is not None):
+            return compact_range
+        return self._split_k_range(cache_seqs[blk_coord[2]], split_kv, blk_coord[3])
 
-        :param split_kv: Split_kv value
-        :type split_kv: cutlass.Int32
-        :param cache_seqs: Cache sequence lengths tensor
-        :type cache_seqs: cute.Tensor
-        :param block_split_kvs: Per-block split_kv values tensor
-        :type block_split_kvs: cute.Tensor
-        :param blk_coord: Block coordinate
-        :type blk_coord: cute.Coord
-        :return: k_index, k_tile_count, split_kv
-        :rtype: tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32]
-        """
-        K = cache_seqs[blk_coord[2]]
-        if cutlass.const_expr(self.is_var_split_kv):
-            split_kv = block_split_kvs[blk_coord[2]]
-
+    @cute.jit
+    def _split_k_range(
+        self, K: Int32, split_kv: Int32, split_idx: Int32
+    ) -> tuple[Int32, Int32, Int32]:
+        """Return the start tile, tile count and split count for one request."""
         k_tile_total = cute.ceil_div(K, self.mma_qk_tiler[1])
         # A sliding window makes every tile below the earliest visible key dead
         # work, so the split starts there instead of at 0. window_left < 0 is a
@@ -2216,7 +2283,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         else:
             k_tile_lo = 0
         k_tile_per_cta = cute.ceil_div(k_tile_total - k_tile_lo, split_kv)
-        k_index = k_tile_lo + blk_coord[3] * k_tile_per_cta
+        k_index = k_tile_lo + split_idx * k_tile_per_cta
         k_tile_count = max(0, min(k_tile_total, k_index + k_tile_per_cta) - k_index)
         return k_index, k_tile_count, split_kv
 
@@ -2320,7 +2387,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         :rtype: pipeline.PipelineState
         """
         # page table
-        mPT = common_params.mPT[None, common_params.blk_coord[2]]
+        mPT = common_params.mPT[None, cutlass.Int64(common_params.blk_coord[2])]
 
         cta_m = min(
             k_params.tiled_mma_qk.op.shape_mnk[0] // k_params.tiled_mma_qk.thr_id.shape,
@@ -2418,7 +2485,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         :rtype: pipeline.PipelineState
         """
         # page table
-        mPT = common_params.mPT[None, common_params.blk_coord[2]]
+        mPT = common_params.mPT[None, cutlass.Int64(common_params.blk_coord[2])]
 
         # Flatten divide and partition global tensors for V TMA load
         page_tile_size = min(self.page_size, self.mma_pv_tiler[2])
@@ -2457,6 +2524,23 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         return load_v_producer_state
 
     @cute.jit
+    def _tile_pages(
+        self,
+        table: cute.Tensor,
+        k_index: cutlass.Int32,
+        first_page: cutlass.Int32,
+        count: cutlass.Constexpr,
+    ) -> cute.Tensor:
+        """Read the pages for the CTA's part of a KV tile."""
+        pages = cute.make_rmem_tensor(cute.make_layout(count), cutlass.Int32)
+        start = cutlass.Int64(k_index) * (self.mma_qk_tiler[1] // self.page_size)
+        for i in cutlass.range_constexpr(count):
+            index = start + first_page + i
+            # The masked part of the final tile may be past the page table.
+            pages[i] = table[index] if index < cute.size(table) else Int32(0)
+        return pages
+
+    @cute.jit
     def load_tma_k_one_k_tile(
         self,
         common_params: SimpleNamespace,
@@ -2482,20 +2566,12 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         page_per_tile = ceil_div(
             self.mma_qk_tiler[1] // self.page_size, k_params.tiled_mma_qk.thr_id.shape
         )
-        k_idx = cute.make_rmem_tensor(cute.make_layout(page_per_tile), cutlass.Int32)
-        for i in cutlass.range_constexpr(page_per_tile):
-            k_idx[i] = (
-                common_params.mPT[k_index]
-                if self.mma_qk_tiler[1] // self.page_size == 1
-                else common_params.mPT[
-                    (
-                        k_index * k_params.tiled_mma_qk.thr_id.shape
-                        + common_params.blk_coord[0]
-                    )
-                    * page_per_tile
-                    + i
-                ]
-            )
+        first_page = (
+            common_params.blk_coord[0] * page_per_tile
+            if self.mma_qk_tiler[1] > self.page_size
+            else 0
+        )
+        k_idx = self._tile_pages(common_params.mPT, k_index, first_page, page_per_tile)
         if cutlass.const_expr(self.use_m64_ws):
             for i in cutlass.range_constexpr(self.iterations_qk_latent):
                 tma_bar_ptr = common_params.load_k_pipeline.producer_get_barrier(
@@ -2579,16 +2655,28 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
                         k_params.tCLgCL[None, i, k_idx[k]],
                         k_params.tKCsKC[None, k, 0, (i, load_k_producer_state.index)],
                         tma_bar_ptr=tma_bar_ptr,
+                        cache_policy=common_params.kv_policy,
                     )
 
+            rope_stage = load_k_producer_state.index
+            if cutlass.const_expr(self.load_k_rope_pipeline_stage > 0):
+                rope_pipeline = common_params.load_k_rope_pipeline
+                rope_pipeline.producer_acquire(load_k_rope_producer_state)
+                tma_bar_ptr = rope_pipeline.producer_get_barrier(
+                    load_k_rope_producer_state
+                )
+                rope_stage = load_k_rope_producer_state.index
             for i in cutlass.range_constexpr(self.iterations_qk_rope):
                 for k in cutlass.range_constexpr(page_per_tile):
                     cute.copy(
                         k_params.tma_atom_c_rope,
                         k_params.tKRgKR[None, i, k_idx[k]],
-                        k_params.tKCsKC_rope[None, k, 0, load_k_producer_state.index],
+                        k_params.tKCsKC_rope[None, k, 0, rope_stage],
                         tma_bar_ptr=tma_bar_ptr,
+                        cache_policy=common_params.kv_policy,
                     )
+            if cutlass.const_expr(self.load_k_rope_pipeline_stage > 0):
+                load_k_rope_producer_state.advance()
             load_k_producer_state.advance()
 
         return load_k_producer_state, load_k_rope_producer_state
@@ -2617,13 +2705,14 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         """
         page_per_tile = self.mma_pv_tiler[2] * self.iterations_pv_k // self.page_size
         page_per_subtile = ceil_div(page_per_tile, self.iterations_pv_k)
-        k_idx = cute.make_rmem_tensor(cute.make_layout(page_per_tile), cutlass.Int32)
-        for i in cutlass.range_constexpr(page_per_tile):
-            k_idx[i] = (
-                common_params.mPT[k_index]
-                if page_per_tile == 1
-                else common_params.mPT[k_index * page_per_tile + i]
-            )
+        # CTA r loaded K for token half r, across all channel slabs.
+        # PV needs channel half r across both token halves. For each pair
+        # of slabs, keep slab r and refill only slab 1-r from the other half.
+        first_half = 1 - common_params.blk_coord[0] if self.reuse_kv else 0
+        num_halves = 1 if self.reuse_kv else self.iterations_pv_k
+        num_pages = page_per_subtile if self.reuse_kv else page_per_tile
+        first_page = first_half * page_per_subtile if page_per_tile > 1 else 0
+        k_idx = self._tile_pages(common_params.mPT, k_index, first_page, num_pages)
         if cutlass.const_expr(self.use_m64_ws):
             for j in cutlass.range_constexpr(self.iterations_pv_n):
                 for i in cutlass.range_constexpr(self.iterations_pv_k):
@@ -2656,29 +2745,24 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             )
             common_params.load_v_pipeline.producer_acquire(load_v_producer_state)
             for j in cutlass.range_constexpr(self.iterations_pv_n):
-                for i in cutlass.range_constexpr(self.iterations_pv_k):
-                    if cutlass.const_expr(page_per_tile > 1):
-                        for k in cutlass.range_constexpr(page_per_subtile):
-                            k_idx_i = k_idx[k + i * page_per_subtile]
-                            cute.copy(
-                                v_params.tma_atom_c_latent_transpose,
-                                v_params.tCLTgCLT[None, j, 0, k_idx_i],
-                                v_params.tVCsVC[
-                                    None,
-                                    0,
-                                    k,
-                                    ((j, i), load_v_producer_state.index),
-                                ],
-                                tma_bar_ptr=tma_bar_ptr,
-                            )
-                    else:
+                for i in cutlass.range_constexpr(num_halves):
+                    half = first_half + i
+                    vc_coord = (half, j) if self.reuse_kv else (j, half)
+                    for k in cutlass.range_constexpr(page_per_subtile):
+                        page = (
+                            k_idx[k + i * page_per_subtile]
+                            if page_per_tile > 1
+                            else k_idx[0]
+                        )
+                        page_part = 0 if page_per_tile > 1 else half
                         cute.copy(
                             v_params.tma_atom_c_latent_transpose,
-                            v_params.tCLTgCLT[None, j, i, k_idx[0]],
+                            v_params.tCLTgCLT[None, j, page_part, page],
                             v_params.tVCsVC[
-                                None, 0, 0, ((j, i), load_v_producer_state.index)
+                                None, 0, k, (vc_coord, load_v_producer_state.index)
                             ],
                             tma_bar_ptr=tma_bar_ptr,
+                            cache_policy=common_params.kv_policy,
                         )
             load_v_producer_state.advance()
         return load_v_producer_state
@@ -2824,7 +2908,8 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             )
             qk_tile_count = k_tile_count - 1
             pv_tile_count = k_tile_count
-            # Warm up the same schedule with a shape-dependent QK lead.
+            # With a two-tile lead the shared ring still has two free slots
+            # for incoming K when the next QK issues before PV.
             qk_lead = 2 if self.use_2cta_instrs else 1
             for _ in cutlass.range_constexpr(qk_lead - 1):
                 if qk_tile_count > 0:
@@ -2992,8 +3077,8 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             load_k_pipeline.consumer_wait(load_k_consumer_state)
             # The latent/rope dimensions are static; expose their descriptor
             # offsets to the compiler in this hot loop.
+            kc_stage = load_k_consumer_state.index
             for q_stage in cutlass.range_constexpr(self.iterations_qk_latent):
-                kc_stage = load_k_consumer_state.index
                 for k_block in cutlass.range_constexpr(
                     cute.size(qk_params.tSrQ.shape[2])
                 ):
@@ -3006,8 +3091,12 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
                     )
                     tiled_mma_qk.set(tcgen05.Field.ACCUMULATE, True)
 
+            if cutlass.const_expr(self.load_k_rope_pipeline_stage > 0):
+                common_params.load_k_rope_pipeline.consumer_wait(
+                    load_k_rope_consumer_state
+                )
+                kc_stage = load_k_rope_consumer_state.index
             for q_stage in cutlass.range_constexpr(self.iterations_qk_rope):
-                kc_stage = load_k_consumer_state.index
                 for k_block in cutlass.range_constexpr(
                     self.rope_dim // tiled_mma_qk.shape_mnk[2]
                 ):
@@ -3019,7 +3108,16 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
                         tStS,
                     )
                     tiled_mma_qk.set(tcgen05.Field.ACCUMULATE, True)
-            load_k_pipeline.consumer_release(load_k_consumer_state)
+            # After QK, V can overwrite the off-diagonal slabs.
+            if cutlass.const_expr(self.reuse_kv):
+                common_params.load_v_pipeline.consumer_release(load_k_consumer_state)
+            else:
+                load_k_pipeline.consumer_release(load_k_consumer_state)
+            if cutlass.const_expr(self.load_k_rope_pipeline_stage > 0):
+                common_params.load_k_rope_pipeline.consumer_release(
+                    load_k_rope_consumer_state
+                )
+                load_k_rope_consumer_state.advance()
             load_k_consumer_state.advance()
         if cutlass.const_expr(wait_q):
             load_q_consumer_state.advance()
@@ -3119,6 +3217,10 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
                 tiled_mma_pv.set(tcgen05.Field.ACCUMULATE, accumulate_flag)
                 for p_stage in cutlass.range_constexpr(self.iterations_pv_k):
                     tOtO = pv_params.tOtO_staged[None, None, None, acc_stage]
+                    # K's channel order puts the token half in the fast mode.
+                    vc_coord = (
+                        (p_stage, acc_stage) if self.reuse_kv else (acc_stage, p_stage)
+                    )
                     for k_block in cutlass.range_constexpr(pv_params.tOrP.shape[2]):
                         cute.gemm(
                             tiled_mma_pv,
@@ -3129,16 +3231,17 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
                                 k_block,
                                 (p_stage, p_mma_consumer_state.index),
                             ],
-                            pv_params.tOrVC[
-                                None, None, k_block, ((acc_stage, p_stage), vc_stage)
-                            ],
+                            pv_params.tOrVC[None, None, k_block, (vc_coord, vc_stage)],
                             tOtO,
                         )
                         tiled_mma_pv.set(tcgen05.Field.ACCUMULATE, True)
 
                 mma_o_pipeline.producer_commit(mma_o_producer_state)
                 mma_o_producer_state.advance()
-            load_v_pipeline.consumer_release(load_v_consumer_state)
+            if cutlass.const_expr(self.reuse_kv):
+                common_params.load_k_pipeline.consumer_release(load_v_consumer_state)
+            else:
+                load_v_pipeline.consumer_release(load_v_consumer_state)
             load_v_consumer_state.advance()
         pv_params.p_mma_pipeline.consumer_release(p_mma_consumer_state)
         p_mma_consumer_state.advance()
@@ -3579,8 +3682,18 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         cS = cute.make_identity_tensor(cute.select(cta_qk_tiler, mode=[0, 1]))
 
         if cutlass.const_expr(self.use_2cta_instrs or self.use_m64_ws):
+            # Each SM100 M128 softmax lane consumes 64 scores. Fetch the
+            # entire row fragment with one TMEM load before releasing S.
+            wide_load = (
+                self.arch == "sm_100"
+                and self.mma_qk_tiler[:2] == (128, 128)
+                and common_params.mAccO is not None
+            )
             tmem_load_atom = cute.make_copy_atom(
-                tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(32)), self.acc_dtype
+                tcgen05.copy.Ld32x32bOp(
+                    tcgen05.copy.Repetition(64 if wide_load else 32)
+                ),
+                self.acc_dtype,
             )
         else:
             tmem_load_atom = cute.make_copy_atom(
@@ -4828,41 +4941,19 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         :return: The output tensor C and the workspace tensor
         :rtype: tuple[cute.Tensor, cute.Tensor]
         """
-        acc_o, acc_lse = None, None
-        if cutlass.const_expr(workspace is not None):
-            if cutlass.const_expr(self.is_var_split_kv):
-                return make_compact_split_workspace(
-                    H, D, S, B, workspace, self.partial_dtype, acc_dtype
-                )
-            align = 256 // self.q_dtype.width
-            acc_o_layout = cute.make_layout(
-                (H, split_kv, D, S, B),
-                stride=(
-                    cute.assume(split_kv * D, align),
-                    cute.assume(D, align),
-                    1,
-                    cute.assume(split_kv * H * D, align),
-                    cute.assume(H * split_kv * S * D, align),
-                ),
-            )
-            # partials use partial_dtype, LSE partials stay in acc_dtype
-            acc_o_iter = cute.recast_ptr(workspace.iterator, dtype=self.partial_dtype)
-            acc_o = cute.make_tensor(acc_o_iter, acc_o_layout)
-            acc_lse_layout = cute.make_layout(
-                (H, split_kv, S, B),
-                stride=(split_kv, 1, H * split_kv, H * split_kv * S),
-            )
-            # the partial block is a multiple of 1 KB; say so or LSE loads drop to 16-bit halves
-            # Convert bits to bytes before multiplying the Int32 element count.
-            acc_lse_iter = cute.recast_ptr(
-                workspace.iterator
-                + cute.assume(
-                    cute.cosize(acc_o_layout) * (self.partial_dtype.width // 8), 32
-                ),
-                dtype=acc_dtype,
-            )
-            acc_lse = cute.make_tensor(acc_lse_iter, acc_lse_layout)
-        return acc_o, acc_lse
+        if cutlass.const_expr(workspace is None):
+            return None, None
+        return make_split_workspace(
+            H,
+            self.latent_dim if self.split_major else D,
+            S,
+            B,
+            workspace,
+            self.partial_dtype,
+            acc_dtype,
+            uniform_splits=None if self.is_var_split_kv else split_kv,
+            split_major=self.split_major,
+        )
 
     @staticmethod
     def can_implement(

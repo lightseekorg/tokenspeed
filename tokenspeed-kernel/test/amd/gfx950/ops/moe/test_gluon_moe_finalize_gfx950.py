@@ -47,10 +47,10 @@ def _routes(tokens: int, top_k: int, width: int, seed: int):
 
 
 # GLM-5.3 (6144, top-8), a width with a partial last column chunk (7168 =
-# 3.5 chunks of 2048) and a narrow one; token counts across one program a
-# token.
+# 3.5 chunks of 2048) and a narrow one; one token and many: a program serves
+# one token, so the count only sizes the grid.
 @pytest.mark.parametrize("hidden", [6144, 7168, 1024])
-@pytest.mark.parametrize("tokens", [1, 3, 64, 1000])
+@pytest.mark.parametrize("tokens", [1, 1000])
 @pytest.mark.parametrize("top_k", [8, 6])
 @pytest.mark.parametrize("with_shared", [False, True])
 def test_matches_portable_finalize(

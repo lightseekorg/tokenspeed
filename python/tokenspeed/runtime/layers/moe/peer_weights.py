@@ -56,6 +56,7 @@ def peer_weights_controller_for(model: object) -> MoEPeerWeights | None:
 class _LayerWeights:
     module: torch.nn.Module
     names: tuple[str, ...]
+    layout: str
     next_layer: int | None
 
 
@@ -67,8 +68,17 @@ class MoEPeerWeights:
     plane. The caller joins any side-stream weight readers before release.
     """
 
-    def __init__(self, *, partition: ExpertPartition, store: PeerWeightStore) -> None:
+    def __init__(
+        self,
+        *,
+        partition: ExpertPartition,
+        store: PeerWeightStore,
+        num_logical_experts: int,
+    ) -> None:
+        if not 0 < num_logical_experts <= partition.num_experts:
+            raise ValueError("The storage partition must cover all logical experts")
         self.partition = partition
+        self.num_logical_experts = num_logical_experts
         self.store = store
         self._layers: dict[int, _LayerWeights] = {}
         self._first_layer: int | None = None
@@ -88,7 +98,11 @@ class MoEPeerWeights:
             )
         owned = self.store.publish_layer(layer, prepared.shards, layout=prepared.layout)
         prepared.bind(module, owned)
-        self._layers[layer] = _LayerWeights(module, tuple(owned), None)
+        self._layers[layer] = _LayerWeights(module, tuple(owned), prepared.layout, None)
+
+    def weight_layout(self, layer: int) -> str:
+        """Expose the common full and owned view layout to external model adapters."""
+        return self._layers[layer].layout
 
     def finalize(self) -> None:
         if self._finalized:
@@ -100,12 +114,16 @@ class MoEPeerWeights:
             binding = self._layers[layer]
             views = self.store.weights(layer)
             for name in binding.names:
-                binding.module.get_parameter(name).data = views[name]
+                # A leading slice keeps the store's stable address and row strides.
+                binding.module.get_parameter(name).data = views[name][
+                    : self.num_logical_experts
+                ]
             binding.next_layer = order[index + 1] if index + 1 < len(order) else None
         self._finalized = True
         logger.info(
             f"DWDP weights ready: owners={self.partition.size}, "
             f"owned_experts={self.partition.count}/{self.partition.num_experts}, "
+            f"logical_experts={self.num_logical_experts}, "
             f"layers={len(order)}, physical_bytes={self.store.physical_bytes}, "
             f"staging_bytes={self.store.staging_bytes}"
         )

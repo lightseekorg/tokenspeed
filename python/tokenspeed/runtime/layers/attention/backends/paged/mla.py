@@ -20,7 +20,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import torch
@@ -68,6 +68,8 @@ from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
 if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.attention.dsa import DSADecodePlan
+
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
     from tokenspeed.runtime.layers.paged_attention import PagedAttention
 
@@ -99,11 +101,12 @@ class MLAPrefillMetadata:
     max_extend_prefix_len: int
     use_absorbed_cached_extend: bool
     # Per-prefix-chunk arrays consumed by DeepSeek's chunked prefix replay.
-    chunked_loop_num: int
-    chunk_kv_indices_list: list[torch.Tensor]
-    chunked_seq_len: torch.Tensor
-    cu_chunked_seq_len: torch.Tensor
-    max_chunk_len_per_loop: list[int]
+    # None when not planned (init_forward_metadata_without_prefix_loops).
+    chunked_loop_num: int | None
+    chunk_kv_indices_list: list[torch.Tensor] | None
+    chunked_seq_len: torch.Tensor | None
+    cu_chunked_seq_len: torch.Tensor | None
+    max_chunk_len_per_loop: list[int] | None
 
 
 @dataclass(kw_only=True)
@@ -120,10 +123,9 @@ class MLADecodeMetadata:
     block_page_table: torch.Tensor | None = None
     block_seq_lens: torch.Tensor | None = None
     # DSA wrapper's per-token indexer rows (``[bs * spec_num_tokens, 1]``
-    # context lengths) and their opaque ``dsa_plan`` (None when the selected
-    # kernel needs none); the dense leaf itself never reads them.
+    # context lengths) and replicated decode plan. The dense leaf reads neither.
     _dsa_seq_lens_2d: torch.Tensor | None = None
-    _dsa_plan: object | None = None
+    _dsa_plan: DSADecodePlan | None = None
     # Per-token causal KV lengths ([bs * spec_num_tokens] int32) for sparse decode.
     _dsa_kv_seq_lens: torch.Tensor | None = None
 
@@ -475,6 +477,58 @@ class MLAMetadataBackend(PagedMLABackend):
         *,
         extend_with_prefix: bool,
     ):
+        self._init_prefill_lengths(
+            seq_lens=seq_lens,
+            extend_prefix_lens=extend_prefix_lens,
+            extend_prefix_lens_cpu=extend_prefix_lens_cpu,
+            extend_seq_lens=extend_seq_lens,
+            extend_seq_lens_cpu=extend_seq_lens_cpu,
+            page_table=page_table,
+            page_table_cpu=page_table_cpu,
+            extend_with_prefix=extend_with_prefix,
+        )
+        (
+            chunked_loop_num,
+            chunk_kv_indices_list,
+            chunked_seq_len,
+            cu_chunked_seq_len,
+            max_chunk_len_per_loop,
+            chunk_bounds_cpu,
+        ) = build_chunked_prefill_metadata_arrays(
+            extend_prefix_lens,
+            extend_prefix_lens_cpu,
+            page_table,
+            self.kernel_page_size,
+        )
+        self._prepare_prefix_history(
+            chunk_kv_indices_list,
+            page_table_cpu=page_table_cpu,
+            chunk_bounds_cpu=chunk_bounds_cpu,
+        )
+        metadata = replace(
+            self.chunked_prefill_metadata,
+            chunked_loop_num=chunked_loop_num,
+            chunk_kv_indices_list=chunk_kv_indices_list,
+            chunked_seq_len=chunked_seq_len,
+            cu_chunked_seq_len=cu_chunked_seq_len,
+            max_chunk_len_per_loop=max_chunk_len_per_loop,
+        )
+        self.forward_prefill_metadata = metadata
+        self.chunked_prefill_metadata = metadata
+
+    def _init_prefill_lengths(
+        self,
+        *,
+        seq_lens: torch.Tensor,
+        extend_prefix_lens: torch.Tensor,
+        extend_prefix_lens_cpu: torch.Tensor,
+        extend_seq_lens: torch.Tensor,
+        extend_seq_lens_cpu: torch.Tensor,
+        page_table: torch.Tensor,
+        page_table_cpu: torch.Tensor | None,
+        extend_with_prefix: bool,
+    ) -> None:
+        del page_table_cpu  # Only the prefix loops' history gather reads it.
         del extend_with_prefix  # Unused: the prefix lengths pick the prefill path.
         extend_seq_lens_cpu_list = [int(x) for x in extend_seq_lens_cpu.tolist()]
         cum_extend_seq_lens = torch.zeros(
@@ -496,25 +550,6 @@ class MLAMetadataBackend(PagedMLABackend):
             cum_seq_lens_kv = torch.zeros_like(cum_extend_seq_lens)
             torch.cumsum(seq_lens, dim=0, out=cum_seq_lens_kv[1:])
 
-        (
-            chunked_loop_num,
-            chunk_kv_indices_list,
-            chunked_seq_len,
-            cu_chunked_seq_len,
-            max_chunk_len_per_loop,
-            chunk_bounds_cpu,
-        ) = build_chunked_prefill_metadata_arrays(
-            extend_prefix_lens,
-            extend_prefix_lens_cpu,
-            page_table,
-            self.kernel_page_size,
-        )
-        self._prepare_prefix_history(
-            chunk_kv_indices_list,
-            page_table_cpu=page_table_cpu,
-            chunk_bounds_cpu=chunk_bounds_cpu,
-        )
-
         metadata = MLAPrefillMetadata(
             seq_lens=seq_lens,
             extend_prefix_lens=extend_prefix_lens,
@@ -527,11 +562,11 @@ class MLAMetadataBackend(PagedMLABackend):
             max_extend_seq_len=max_extend_seq_len,
             max_extend_prefix_len=max_extend_prefix_len,
             use_absorbed_cached_extend=use_absorbed_cached_extend,
-            chunked_loop_num=chunked_loop_num,
-            chunk_kv_indices_list=chunk_kv_indices_list,
-            chunked_seq_len=chunked_seq_len,
-            cu_chunked_seq_len=cu_chunked_seq_len,
-            max_chunk_len_per_loop=max_chunk_len_per_loop,
+            chunked_loop_num=None,
+            chunk_kv_indices_list=None,
+            chunked_seq_len=None,
+            cu_chunked_seq_len=None,
+            max_chunk_len_per_loop=None,
         )
         self.forward_prefill_metadata = metadata
         self.chunked_prefill_metadata = metadata

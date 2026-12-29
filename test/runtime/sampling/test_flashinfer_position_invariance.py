@@ -75,7 +75,6 @@ def make_backend(request):
         return cls(
             SamplingBackendConfig(
                 synthetic_acceptance_length=None,
-                enable_speculative_sampling=recorded_proposals,
                 sampling_stream="per-request",
                 logprob_order="torch",
                 enable_output_logprobs=True,
@@ -439,7 +438,7 @@ def _emitted_chain_row(result, row):
 
 
 @requires_flashinfer_chain
-@pytest.mark.parametrize("recorded_proposals", [False, True], ids=["target_only", "q"])
+@pytest.mark.parametrize("recorded_proposals", [True], ids=["q"])
 def test_chain_verify_ignores_extra_prefill_prepare(make_backend, recorded_proposals):
     backend = make_backend(width=CHAIN_WIDTH, recorded_proposals=recorded_proposals)
     logits, candidates, recorded = _chain_inputs(recorded_proposals)
@@ -499,7 +498,7 @@ def test_chain_verify_resumes_from_sampler_snapshot(make_backend):
 
 
 @requires_flashinfer_chain
-@pytest.mark.parametrize("recorded_proposals", [False, True], ids=["target_only", "q"])
+@pytest.mark.parametrize("recorded_proposals", [True], ids=["q"])
 def test_chain_verify_replay_reads_current_seed_and_position(
     make_backend, recorded_proposals
 ):

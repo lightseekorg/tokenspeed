@@ -153,24 +153,26 @@ def _attention_reference(dims, q, keys, values, rel, gate, sink, L):
     return gated.float().bfloat16().float().view(-1)
 
 
-# The half-width geometry, whose checkpoint verifies blocks of 4 tokens.
-_HALF = ip.GEOMETRIES[1]
+# Inkling 2 Small's geometry, whose checkpoint verifies blocks of 8 tokens,
+# and the half-width geometry, whose checkpoint verifies blocks of 4.
+_SMALL, _HALF = ip.GEOMETRIES
 
 
 def _geometry_cases(cases, half_cases):
-    """``cases`` at every geometry, then ``half_cases`` (4-token verify
-    blocks) at the half-width one, each as ``(dims, *case)``."""
+    """``cases`` at Inkling 2 Small's geometry, then ``half_cases`` at the
+    half-width one, each as ``(dims, *case)``. The half-width geometry
+    differs in its head block; its cases are mostly the blocks its
+    checkpoint verifies (4 tokens)."""
     return [
-        pytest.param(d, *case, id=f"{d.hidden}-{case}")
-        for d in ip.GEOMETRIES
-        for case in cases
+        pytest.param(_SMALL, *case, id=f"{_SMALL.hidden}-{case}") for case in cases
     ] + [pytest.param(_HALF, *case, id=f"{_HALF.hidden}-{case}") for case in half_cases]
 
 
 @pytest.mark.parametrize(
     "dims,rows,chain,first",
     _geometry_cases(
-        [(1, 1, 40), (8, 8, 300), (8, 8, 1500)], [(4, 4, 300), (4, 4, 1500)]
+        [(1, 1, 40), (8, 8, 300), (8, 8, 1500)],
+        [(1, 1, 40), (4, 4, 300), (4, 4, 1500)],
     ),
 )
 def test_attention_and_merge_match_tokenspeed_math(dims, rows, chain, first):
@@ -260,6 +262,9 @@ MAX_SEQLEN_K = 262144
             (8, (40, 300, 1013, 1500, 4096, 77, 1024, 2048)),
         ],
         [
+            (1, (40,)),
+            # A batch of 8-token blocks at the half-width head block.
+            (8, (40, 1013, 1500, 4096)),
             (4, (1013,)),
             (4, (300, 1500)),
             (4, (40, 1013, 1500, 4096)),
@@ -400,11 +405,20 @@ def _topk_kernel(scratch, step, bias, PLAN: gl.constexpr):
 # The routing and quantization stages at every geometry the plans lay out
 # (384 or 128 experts; 288 or 144 quantization groups a row). They take a
 # task a row: one row, rows that fit the CTAs past the stage's first, and
-# rows that wrap around the grid.
-_ROUTE_DIMS = pytest.mark.parametrize(
-    "dims", ip.GEOMETRIES, ids=[f"h{d.hidden}" for d in ip.GEOMETRIES]
+# rows that wrap around the grid. Their placement does not depend on the
+# geometry, so the half-width one runs only the rows that wrap.
+_ROUTE_CASES = pytest.mark.parametrize(
+    "dims,rows,chain",
+    [
+        pytest.param(d, rows, chain, id=f"{rows}-{chain}-h{d.hidden}")
+        for d, rows, chain in (
+            (_SMALL, 1, 1),
+            (_SMALL, 8, 8),
+            (_SMALL, 64, 8),
+            (_HALF, 64, 8),
+        )
+    ],
 )
-_ROUTE_ROWS = [(1, 1), (8, 8), (64, 8)]
 
 
 def _monokernel_topk(plan, logits, bias):
@@ -432,8 +446,7 @@ def _monokernel_topk(plan, logits, bias):
     )
 
 
-@_ROUTE_DIMS
-@pytest.mark.parametrize("rows,chain", _ROUTE_ROWS)
+@_ROUTE_CASES
 def test_topk_matches_tokenspeed_routing(dims, rows, chain):
     g = torch.Generator().manual_seed(rows)
     E = dims.routed
@@ -457,8 +470,7 @@ def test_topk_matches_tokenspeed_routing(dims, rows, chain):
         )
 
 
-@_ROUTE_DIMS
-@pytest.mark.parametrize("rows,chain", _ROUTE_ROWS)
+@_ROUTE_CASES
 def test_topk_equals_regular_topk(dims, rows, chain):
     """The ids and weight bits of the regular decode top-k
     (``triton_block_scaled_topk``, which ``Inkling2MoE`` runs without a
@@ -492,8 +504,7 @@ def _quant_kernel(scratch, step, PLAN: gl.constexpr, N: gl.constexpr):
         quant.quant_stage(mb.row(task), "x_mlp", "xq", "xa", "xq_flag", N, "quant")
 
 
-@_ROUTE_DIMS
-@pytest.mark.parametrize("rows,chain", _ROUTE_ROWS)
+@_ROUTE_CASES
 def test_nvfp4_quant_matches_tokenspeed(dims, rows, chain):
     g = torch.Generator().manual_seed(rows)
     plan = ip.local_layer_plan(dims, rows, chain, "nvfp4", False, False).only(
@@ -716,53 +727,62 @@ def _full_launch(case, chain, plan, scratch, tag, shared):
     )
 
 
-def _full_attention_cases(cases, half_cases):
-    """``_geometry_cases`` with the rows a task takes (``shared``): a row
-    (0) in every case, and in blocks of 8 also the verify block's 8 or 4."""
-    geometry = [(d, *case) for d in ip.GEOMETRIES for case in cases]
-    geometry += [(_HALF, *case) for case in half_cases]
+def _full_attention_cases(cases):
+    """``(dims, chain, firsts, shared)`` params of ``(dims, chain, firsts,
+    shareds)`` cases, one for each ``shared`` in ``shareds``."""
     return [
         pytest.param(
             d, chain, firsts, shared, id=f"{shared}-{d.hidden}-{(chain, firsts)}"
         )
-        for d, chain, firsts in geometry
-        for shared in ((0, 4, 8) if chain == 8 else (0,))
+        for d, chain, firsts, shareds in cases
+        for shared in shareds
     ]
 
 
+# The rows a task takes (``shared``): a row (0), or a verify block's 4 or 8
+# (``shared_attention_stage``; blocks of 8 are served at
+# ``ip.SHARED_ATTENTION``'s: 4 up to 16 rows, else 8). Each length set runs
+# a row a task at Small's geometry or, for the longest context and the
+# batches of 4 and 8 requests, at the half-width one's blocks of 4; Small's
+# blocks of 8 also run at their served rows a task. The sets of a block's
+# edges (a split length step, padded rows, the relative logits' edge) run
+# both 4 and 8, whose tasks split a block in halves differently. The
+# half-width geometry runs every ``shared`` at its head block on two of
+# those sets.
 @pytest.mark.parametrize(
     "dims,chain,firsts,shared",
     _full_attention_cases(
         [
-            (1, (40,)),
+            (_SMALL, 1, (40,), (0,)),
             # One verify block across 1024 keys (32 keys a split, then 64),
             # one ending at 32 whole splits of 1024 keys.
-            (8, (1020,)),
-            (8, (32760,)),
+            (_SMALL, 8, (1020,), (0, 4, 8)),
+            (_SMALL, 8, (32760,), (0, 4)),
             # The served context length's last verify block.
-            (8, (FULL_MAX_SEQLEN_K - 8,)),
+            (_SMALL, 8, (FULL_MAX_SEQLEN_K - 8,), (4,)),
             # Verify batches of 2, 4 and 8 requests, each of its own length.
-            (8, (300, 9000)),
-            (8, (40, 1013, 4096, 20000)),
-            (8, (40, 300, 1013, 1500, 4096, 77, 9000, 2048)),
+            (_SMALL, 8, (300, 9000), (0, 4)),
+            (_SMALL, 8, (40, 1013, 4096, 20000), (8,)),
+            (_SMALL, 8, (40, 300, 1013, 1500, 4096, 77, 9000, 2048), (8,)),
             # Rows of a verify block whose split lengths differ (1024 keys and
             # past: 32 keys a split, then 64); a block of 8 padded rows at 0.
-            (8, (1018, 2045, 50000, 3069)),
-            (8, (0, 40)),
+            (_SMALL, 8, (1018, 2045, 50000, 3069), (4, 8)),
+            (_SMALL, 8, (0, 40), (0, 4, 8)),
             # Lengths of several thousand keys whose block 1024 keys back holds
-            # the relative logits' edge for some rows of a block but not others.
-            (8, (8743, 8345)),
-            (8, (9175, 8477)),
-        ],
-        [
-            (4, (1020,)),
-            (4, (FULL_MAX_SEQLEN_K - 4,)),
-            (4, (300, 9000)),
-            (4, (40, 1013, 4096, 20000)),
-            (4, (1018, 2045, 50000, 3069)),
-            (4, (0, 40)),
-            (4, (40, 300, 1013, 1500, 4096, 77, 9000, 2048)),
-        ],
+            # the relative logits' edge for some rows of a block but not others
+            # (the second request's last 4 rows, then its first 4).
+            (_SMALL, 8, (8743, 8345), (0, 4, 8)),
+            (_SMALL, 8, (9175, 8477), (0, 4, 8)),
+            (_HALF, 1, (40,), (0,)),
+            (_HALF, 8, (1020,), (0, 4, 8)),
+            (_HALF, 8, (9175, 8477), (4, 8)),
+            (_HALF, 4, (1020,), (0,)),
+            (_HALF, 4, (FULL_MAX_SEQLEN_K - 4,), (0,)),
+            (_HALF, 4, (40, 1013, 4096, 20000), (0,)),
+            (_HALF, 4, (1018, 2045, 50000, 3069), (0,)),
+            (_HALF, 4, (0, 40), (0,)),
+            (_HALF, 4, (40, 300, 1013, 1500, 4096, 77, 9000, 2048), (0,)),
+        ]
     ),
 )
 def test_full_attention_and_merge_equal_regular_decode(dims, chain, firsts, shared):

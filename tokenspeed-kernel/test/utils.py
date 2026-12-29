@@ -20,8 +20,10 @@
 
 from __future__ import annotations
 
+import ctypes
 import math
 import re
+import tempfile
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from typing import Any
@@ -29,6 +31,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from tokenspeed_kernel._triton import triton
 from tokenspeed_kernel.ops.quantization import quantize_fp8
 from tokenspeed_kernel.platform import (
     ArchVersion,
@@ -91,6 +94,48 @@ def kernel_supported(name: str) -> bool:
     )
 
 
+def cuda_graph_edges(
+    graph: torch.cuda.CUDAGraph,
+) -> tuple[list[int], list[int], list[int]]:
+    """Return each CUDA graph edge's source, target and dependency type.
+
+    Source and target are raw node handles, convertible to ``CUgraphNode``.
+    """
+
+    class EdgeData(ctypes.Structure):
+        _fields_ = [
+            ("from_port", ctypes.c_ubyte),
+            ("to_port", ctypes.c_ubyte),
+            ("type", ctypes.c_ubyte),
+            ("reserved", ctypes.c_ubyte * 5),
+        ]
+
+    # cuda-python's returned edge structs can reference released array storage.
+    # Keep the CUDA driver's output arrays alive until their values are copied.
+    driver = ctypes.CDLL("libcuda.so.1")
+    get_edges = driver.cuGraphGetEdges_v2
+    get_edges.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(EdgeData),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    get_edges.restype = ctypes.c_int
+    raw = ctypes.c_void_p(graph.raw_cuda_graph())
+    count = ctypes.c_size_t()
+    assert get_edges(raw, None, None, None, ctypes.byref(count)) == 0
+    sources = (ctypes.c_void_p * count.value)()
+    targets = (ctypes.c_void_p * count.value)()
+    edges = (EdgeData * count.value)()
+    assert get_edges(raw, sources, targets, edges, ctypes.byref(count)) == 0
+    return (
+        sources[: count.value],
+        targets[: count.value],
+        [int(edge.type) for edge in edges[: count.value]],
+    )
+
+
 @contextmanager
 def assert_no_triton_compile(*kernels: Any) -> Iterator[None]:
     """Fail if any Triton kernel compiles a new specialization in the block.
@@ -116,6 +161,70 @@ def assert_no_triton_compile(*kernels: Any) -> Iterator[None]:
             f"{kernel.fn.__name__} compiled {compile_calls.call_count} new "
             "specialization(s); a per-batch value is likely passed as tl.constexpr"
         )
+
+
+@contextmanager
+def recorded_triton_launches() -> Iterator[list[str]]:
+    """Collect the name of every Triton or Gluon kernel launched in the block,
+    in launch order.
+
+    Triton calls its launch hook on the host as it enqueues each kernel, in
+    the launching process, so the record is complete even while other test
+    processes share the GPU. A profiler's device records are not: ROCm's can
+    miss a window's kernels. Kernels replayed from a captured graph do not
+    pass through the hook.
+    """
+    names: list[str] = []
+
+    def record(metadata: Any) -> None:
+        # The compiled kernel's name, as a profiler reports it. Evaluating the
+        # metadata (``get()``) would also run the kernel's own launch_metadata,
+        # which may rename the launch (e.g. append its shape).
+        names.append(metadata.data["name"])
+
+    hooks = triton.knobs.runtime.launch_enter_hook
+    hooks.add(record)
+    try:
+        yield names
+    finally:
+        hooks.remove(record)
+
+
+@contextmanager
+def recorded_kernel_launches(*kernels: Any) -> Iterator[list[list[Any]]]:
+    """Collect, per kernel, the compiled kernels it launches in the block, in
+    launch order.
+
+    Every launch passes Triton's launch hook, whether ``kernel[grid](...)``
+    goes through ``JITFunction.run`` or a ``cached_launch`` hit that skips it,
+    so this observes both alike; the hook names the loaded binary by its
+    function handle. A compiled kernel records what the launch selected: its
+    constexpr values (``launched_constexpr``) and launch options
+    (``compiled.metadata``, such as ``num_stages`` or ``waves_per_eu``).
+    """
+    launches: list[list[Any]] = [[] for _ in kernels]
+
+    def record(metadata: Any) -> None:
+        function = metadata.data["function"]
+        for kernel, launched in zip(kernels, launches, strict=True):
+            for cache in kernel.device_caches.values():
+                for compiled in cache[0].values():
+                    if compiled.function == function:
+                        launched.append(compiled)
+                        return
+
+    hooks = triton.knobs.runtime.launch_enter_hook
+    hooks.add(record)
+    try:
+        yield launches
+    finally:
+        hooks.remove(record)
+
+
+def launched_constexpr(kernel: Any, compiled: Any, name: str) -> Any:
+    """The value of ``kernel``'s constexpr parameter ``name`` that the
+    compiled kernel ``compiled`` was specialized for."""
+    return compiled.src.constants[(kernel.arg_names.index(name),)]
 
 
 def assert_warmup_covers(
@@ -161,6 +270,113 @@ def assert_no_cute_compile() -> Iterator[None]:
         f"traced CuTe DSL kernel(s) {', '.join(kernels)} {traces.call_count} "
         "time(s); a per-batch value likely keys the compile cache"
     )
+
+
+@contextmanager
+def file_rendezvous() -> Iterator[str]:
+    """Yield an ``init_method`` for the process group of the ranks a test
+    spawns: a file store in a new directory, removed when the block ends.
+
+    Use it in place of a probed TCP port. A probed port is free only while
+    the probe holds it: rank 0's store binds it later, and another process
+    can take it in between. On a shared host, another test's probe can also
+    return the same port. The ranks then fail in the rendezvous, before any
+    kernel launch. A file in a new directory has no such race.
+    """
+    with tempfile.TemporaryDirectory(prefix="rendezvous-") as directory:
+        yield f"file://{directory}/store"
+
+
+def assert_kpool_selections_match(
+    got: tuple[torch.Tensor, torch.Tensor],
+    want: tuple[torch.Tensor, torch.Tensor],
+    *,
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    keys: torch.Tensor,
+    index_table: torch.Tensor,
+    kv_table: torch.Tensor,
+    req_ids: list[int],
+    causal_lens: list[int],
+    softmax_scale: float,
+    pool_size: int,
+    index_page_size: int,
+    kv_page_size: int,
+    topk_pools: int,
+) -> None:
+    """Assert two KPool selections of the same rows agree, but for pools tied
+    at a row's threshold.
+
+    Both are ``(FlatKV slots, counts)``; a row's slots are compared as a set,
+    as the radix selectors emit them in no fixed order. The scorers round a
+    row's FP32 scores with its place in a tile, so pools whose scores tie the
+    row's ``topk_pools``-th within rounding may swap: every pool in one
+    selection but not the other must score within 1e-5 of that threshold in
+    the reference (``kpool_scores``). ``keys`` are the dequantized index rows
+    (``page * index_page_size + row``); ``req_ids`` and ``causal_lens`` give
+    each row's request and visible tokens.
+    """
+    from tokenspeed_kernel.numerics.torch.attention.kpool import kpool_scores
+
+    got_slots, got_lens = got
+    want_slots, want_lens = want
+    assert torch.equal(got_lens, want_lens)
+    for row, count in enumerate(got_lens.tolist()):
+        got_set = set(got_slots[row, :count].tolist())
+        want_set = set(want_slots[row, :count].tolist())
+        if got_set == want_set:
+            continue
+        request = req_ids[row]
+        columns = {page: col for col, page in enumerate(kv_table[request].tolist())}
+
+        def pool_of(slot: int) -> int:
+            column = columns[slot // kv_page_size]
+            return (column * kv_page_size + slot % kv_page_size) // pool_size
+
+        swapped = {pool_of(slot) for slot in got_set ^ want_set}
+        num_pools = causal_lens[row] // pool_size
+        pools = torch.arange(num_pools, device=keys.device)
+        pages = index_table[request, pools // index_page_size].to(torch.int64)
+        scores = kpool_scores(
+            q[row],
+            keys[pages * index_page_size + pools % index_page_size],
+            weights[row],
+            softmax_scale,
+            apply_relu=True,
+        )
+        threshold = float(scores.sort(descending=True).values[topk_pools - 1])
+        for pool in swapped:
+            assert abs(float(scores[pool]) - threshold) <= 1e-5 * abs(threshold), (
+                f"row {row} swaps pool {pool} scoring {float(scores[pool])} "
+                f"away from its threshold {threshold}"
+            )
+
+
+def dsa_tie_rule_topk(
+    scores: torch.Tensor, lens: torch.Tensor, topk: int
+) -> torch.Tensor:
+    """The gfx950 DSA top-``topk`` of each row of FP32 ``scores``, ties included.
+
+    Row ``r`` selects among ``scores[r, :lens[r]]`` by the 32-bit order keys
+    of the scores, so ``-0.0`` ranks below ``+0.0``. When more keys equal the
+    ``topk``-th key than places remain, the tied keys of offset ``p`` fill
+    them in ascending ``(p % 1024, p)``. Returns int64 ``[rows, topk]`` offsets
+    in ascending order, ``-1`` past ``min(lens[r], topk)``.
+    """
+    rows, cols = scores.shape
+    assert cols < 1 << 30, "the tie ranks take 30 bits"
+    offsets = torch.arange(cols, device=scores.device).expand(rows, cols)
+    rank = (offsets % 1024) * math.ceil(cols / 1024) + offsets // 1024
+    bits = scores.contiguous().view(torch.int32).long() & 0xFFFFFFFF
+    keys = torch.where(bits >= 1 << 31, bits ^ 0xFFFFFFFF, bits | 1 << 31)
+    order = torch.where(
+        offsets < lens[:, None], (keys << 30) + ((1 << 30) - 1 - rank), -1
+    )
+    picked = torch.sort(order, dim=1, descending=True).indices[:, :topk]
+    picked = torch.cat((picked, picked.new_full((rows, topk - picked.shape[1]), 0)), 1)
+    kept = torch.arange(topk, device=scores.device) < lens.clamp(max=topk)[:, None]
+    ascending = torch.sort(torch.where(kept, picked, cols), dim=1).values
+    return torch.where(kept, ascending, -1)
 
 
 def move_pages_past_int32(
@@ -246,7 +462,7 @@ def votes_with_subgroup_mask(cycle: list[str]) -> bool:
     """
     text = "\n".join(cycle)
     return (
-        len(re.findall(r"v_cmp_ne_u32_e64 s\[\d+:\d+\], 0, v\d+", text)) == 1
+        len(re.findall(r"v_cmp_ne_u32_e64 (?:s\[\d+:\d+\]|vcc), 0, v\d+", text)) == 1
         and re.search(r"_dpp|v_readlane|v_readfirstlane|s_barrier|\bds_", text) is None
     )
 

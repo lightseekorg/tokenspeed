@@ -20,7 +20,6 @@
 
 #include "scheduler/scheduler.h"
 
-#include <algorithm>
 #include <array>
 #include <optional>
 #include <span>
@@ -29,13 +28,10 @@
 #include <utility>
 #include <vector>
 
-#include <spdlog/spdlog.h>
-
 #include "core/profile_span.h"
 #include "fsm/forward_events.h"
 #include "fsm/forward_states.h"
 #include "fsm/pd_events.h"
-#include "scheduler/outside_events/inc.h"
 #include "scheduler/operations/prefill_chunk.h"
 #include "scheduler/operations/progress.h"
 #include "utils.h"
@@ -152,24 +148,21 @@ void Scheduler::settleFinishedRequests() {
             continue;
         }
         if (request->GetIf<fsm::Finishing>()->publish_completed_pages) {
-            if (auto store = publishCompletedPages(*request)) {
-                pending_write_back_operations_.push_back(std::move(*store));
-            }
+            publishCompletedPages(*request);
         }
         request->Apply(fsm::ReleaseEvent{&coordinator_});
     }
 }
 
-std::optional<WriteBackOperation> Scheduler::publishCompletedPages(Request& request) {
+void Scheduler::publishCompletedPages(Request& request) {
     ProfileSpan profile_span{"Scheduler::publishCompletedPages"};
-    // Every forward has landed. Advance the finishing owner's progress in
+    // All of this request's forwards have landed. Advance its progress in
     // place; its references and hash storage live through publication and
     // Host-store pinning, until settleFinishedRequests applies ReleaseEvent.
     fsm::CacheProgress& progress = request.CacheProgressRef();
-    // The frontier is final: every forward has landed, so the State slot the
-    // last kept token's forward wrote holds the state after it (slot 1, or
-    // slot 0 behind a first decode that ran as a padding row:
-    // CompletedPages::state_slot) and the KV rows below it are complete.
+    // The State slot for the last kept token and all preceding KV rows
+    // are complete. CompletedPages::state_slot is 1, or 0 if the first
+    // decode ran as a padding row behind a finish at the prompt end.
     const std::int32_t num_computed_tokens = request.NumComputedTokens();
     RequestProgress completed = AdvanceRequestProgress(
         request, progress, num_computed_tokens, coordinator_.PrefixGranularity(),
@@ -178,8 +171,9 @@ std::optional<WriteBackOperation> Scheduler::publishCompletedPages(Request& requ
         /*allow_state_checkpoint=*/coordinator_.CheckpointGranularity() == 1 ||
             (config_.role != Role::kD && num_computed_tokens <= request.PrefillSize()),
         /*preserve_source_blocks=*/false, /*publish_to_cache=*/config_.PublishesCompletedPages());
+    auto [first_store_page, pinned_sources] = prepareSharedL2Writes(request, progress, completed);
     if (completed.completed_pages) {
-        registerKvEventPublication(request, progress.prefix_hashes, *completed.completed_pages);
+        kv_events_.RegisterPublication(request, progress.prefix_hashes, *completed.completed_pages);
         coordinator_.CacheCompletedBlocks(request.BlockTablesRef(), completed, progress.access_epoch);
     }
     // The end state this finish publishes supersedes the checkpoint the turn
@@ -206,26 +200,11 @@ std::optional<WriteBackOperation> Scheduler::publishCompletedPages(Request& requ
     }
     coordinator_.RefreshRetainedCheckpoint(progress.retained_input_checkpoint, progress.access_epoch);
     if (!config_.StreamsDeviceCacheToHost()) {
-        return std::nullopt;
+        return;
     }
-    std::size_t first_store_page = 0;
-    if (shared_l2_proxy_) {
-        // The Host tier is only a short-lived proxy of active lookups: skip
-        // prefix pages already confirmed in the pool (from the lookup hit at
-        // admission) or freshly queued for it by earlier streaming
-        // publications, so finish does not pin their Device pages for
-        // duplicate writes.
-        _assert(progress.shared_l2_covered_prefix_pages >= 0 &&
-                    static_cast<std::size_t>(progress.shared_l2_covered_prefix_pages) <= progress.prefix_hashes.size(),
-                "shared L2 covered prefix pages out of range for published prefix hashes");
-        first_store_page = static_cast<std::size_t>(progress.shared_l2_covered_prefix_pages);
-    }
-    // Every published entry of the request streams (from first_store_page on
-    // under a shared L2 pool): its pages, its tail and the state checkpoint
-    // published with the frontier; a demoted entry under its pages is not
-    // stored.
-    std::vector<std::string> store_hashes(
-        progress.prefix_hashes.begin() + static_cast<std::ptrdiff_t>(first_store_page), progress.prefix_hashes.end());
+    // Queue the remaining pages, tail and State checkpoint. The Host tier skips demoted entries.
+    std::vector<std::string> store_hashes(progress.prefix_hashes.begin() + first_store_page,
+                                          progress.prefix_hashes.end());
     if (completed.completed_pages && completed.completed_pages->tail) {
         store_hashes.push_back(completed.completed_pages->tail->hash.ToString());
     }
@@ -239,22 +218,34 @@ std::optional<WriteBackOperation> Scheduler::publishCompletedPages(Request& requ
         !completed.completed_pages->tail && !progress.prefix_hashes.empty() &&
         !(progress.prompt_end_rotated && num_computed_tokens == request.PrefillSize())) {
         const std::size_t page = progress.prefix_hashes.size() - 1;
-        if (page < first_store_page) {
+        if (page < static_cast<std::size_t>(first_store_page)) {
             coordinator_.Host().QueueCachedStateBlocksForStore(
                 std::span<const std::string>{&progress.prefix_hashes[page], 1});
         }
     }
-    if (shared_l2_proxy_) {
-        // The request's pages are released right after this: the pool writes
-        // start here to pin them, and the next plan carries them.
-        for (SharedL2WriteOperation& write : tier_transfers_.StartSharedL2Writes(*config_.shared_l2_config)) {
-            finish_shared_l2_writes_.push_back(std::move(write));
+    startL2WritesAtFinish(std::move(pinned_sources));
+}
+
+void Scheduler::startL2WritesAtFinish(CacheCoordinator::PinnedStoreSources pinned_sources) {
+    if (!shared_l2_proxy_) {
+        // The request releases its pages next. The Host write-back holds them
+        // until the copy ACK, so it may wait for a later plan (HeldWriteBacks).
+        if (auto store =
+                tier_transfers_.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kFinish)) {
+            held_write_backs_.Hold(std::move(*store), plan_calls_);
         }
-        return std::nullopt;
+        return;
     }
-    // The request's pages are released right after this (ReleaseEvent); the
-    // pinned ticket keeps them cached and unevictable until the copy ACKs.
-    return tier_transfers_.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kFinish);
+
+    const auto& limits = *config_.shared_l2_config;
+    // Only writes using this request's own blocks can leave immediately.
+    for (auto& write : tier_transfers_.StartEarlySharedL2Writes(limits, std::move(pinned_sources))) {
+        early_shared_l2_writes_.push_back(std::move(write));
+    }
+    // Ordinary writes keep their sources pinned and wait for the next plan.
+    for (auto& write : tier_transfers_.StartSharedL2Writes(limits)) {
+        finish_shared_l2_writes_.push_back(std::move(write));
+    }
 }
 
 // With the in-forward checkpoint (SchedulerConfig::state_checkpoint_in_forward)
@@ -416,7 +407,7 @@ void Scheduler::demoteSupersededCheckpoint(const fsm::CacheProgress& progress) {
     const std::array<std::int32_t, 2> kept_boundaries{resumed, checkpoint};
     const std::vector<CacheKey> keys =
         coordinator_.BoundaryCheckpointKeys(chain.first(static_cast<std::size_t>(superseded / page)), kept_boundaries);
-    std::int32_t demoted = coordinator_.DemoteEntries(keys, CacheCoordinator::DemotionCause::kSupersededCheckpoint);
+    std::int32_t demoted = coordinator_.DemoteEntries(keys);
     // Under the write-back policy an eviction may still be carrying one of
     // them to the Host: it lands demoted as well.
     demoted += tier_transfers_.DemoteInFlightEvictions(keys);
@@ -529,7 +520,8 @@ void Scheduler::handleEvent(const cache::RestoreDone& event) {
         // again first -- the prefix chain and any tail a State checkpoint of
         // the image sits at -- as a first chunk does for the load-backs it
         // issues.
-        registerKvEventRestore(*request, restoring->resources.cache_progress.prefix_hashes, restoring->kv_event_tails);
+        kv_events_.RegisterRestore(*request, restoring->resources.cache_progress.prefix_hashes,
+                                   restoring->kv_event_tails);
     }
     TierTransferManager::RestoredSlots slots =
         tier_transfers_.CompleteSnapshotRestore(event.op_id, /*publish=*/resumes);

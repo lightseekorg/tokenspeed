@@ -2,6 +2,11 @@
 
 Use this reference to choose model and tokenizer sources, control checkpoint loading, and configure remote code. It also describes checkpoint prefetch and rank-sharded loading behavior.
 
+The Python package `tokenspeed.runtime.configs` loads each model configuration
+on first access. Importing shared checkpoint or numerics settings leaves unrelated
+model families unloaded. Import a configuration class directly from the package
+when you need it. A wildcard import requests every exported class.
+
 ## Command-line parameters
 
 The following table lists the parameters for selecting model and tokenizer sources and controlling checkpoint loading:
@@ -11,13 +16,21 @@ The following table lists the parameters for selecting model and tokenizer sourc
 | positional `model` | Model path or Hugging Face repo ID. |
 | `--model` | Equivalent to positional `model`. |
 | `--tokenizer` | Tokenizer path when it differs from the model path. |
-| `--tokenizer-mode` | Select tokenizer behavior. `auto` uses fast tokenizers and model-specific hooks when available. |
+| `--tokenizer-mode` | Accepted for compatibility and ignored: the engine always reads the gateway's tokenizer. |
 | `--load-format` | Weight loading format: `auto`, `pt`, `safetensors`, `runai_streamer`, `npcache`, `dummy`, or `extensible`. `runai_streamer` requires `runai-model-streamer>=0.16.1` and streams safetensors from local paths or object-store URIs (`gs://`, `s3://`). |
 | `--model-loader-extra-config` | Optional JSON object of loader-specific options. For `runai_streamer` options, see [Run:ai model streamer options](#run-ai-model-streamer-options) on this page. |
 | `--trust-remote-code` | Allow custom model code from the model repository. `ts serve` forwards this flag to SMG when enabled, allowing its Python chat renderer fallback. Disabled by default on the CLI. |
 | `--revision` | Model branch, tag, or commit. |
 | `--download-dir` | Hugging Face download/cache directory. |
 | `--hf-overrides` | JSON overrides for model configuration values. |
+
+`quantization_config` in `--hf-overrides` applies to the target and a draft
+that shares the target checkpoint. A draft in a separate checkpoint keeps its
+own quantization metadata; the target's override, including an explicit
+`null`, does not replace it. Select an independent draft's quantization with
+`--speculative-draft-model-quantization`. Other HF overrides still apply to
+both models. For a BF16 draft with a quantized target, use a BF16 draft
+checkpoint and `--dtype bfloat16` without selecting draft quantization.
 
 <a id="run-ai-model-streamer-options"></a>
 ### Run:ai model streamer options
@@ -58,6 +71,36 @@ wait for another rank and can demand-page an unfinished peer shard. Models
 with rank-dependent weight-name filters prefetch independently. Use
 `--disable-weight-loader-prefetch-checkpoints` to disable prefetch or
 `--weight-loader-prefetch-num-threads` to set reader concurrency per rank.
+
+On Linux 5.14 and newer, the unfiltered safetensors loader also asks the
+kernel to populate the mapping's page tables before copying weights to the
+device. This avoids handling page faults during large transfers even when
+the file is already in the page cache. Only shards fully prefetched by this
+process and within the prefetch window qualify. Peer-owned and oversized
+shards, incomplete reads, and systems that reject `MADV_POPULATE_READ`
+continue to use demand paging. Unexpected population failures produce a
+warning. The pages stay reclaimable. Populating the mapping has an up-front
+cost and may slow loading if only a small part of a shard is used.
+
+When several engines on the same host load the same immutable checkpoint,
+set `TOKENSPEED_PREFETCH_RUN_DIR` to a fresh, private local directory shared
+by those engines. Create it before launching the processes. Leave it unset
+to keep independent prefetch across engines. Both the server and direct
+`get_model` callers read the directory when constructing `LoadConfig`.
+Pass `weight_loader_prefetch_run_dir` explicitly to override the directory
+or set it to `None` to opt out.
+
+Each eligible local rank tries to claim a canonical shard path by exclusive
+file creation when its own window admits the shard. For example, with a
+one-shard window, engines reading `[x, y]` and `[y, x]` can prefetch their
+first shards concurrently. Each engine charges even a peer's shard to its
+window, opens its own weights and can demand-page them if a reader exits.
+
+Use a separate directory per host and launch. Remove it after all engines
+finish startup. If it becomes unavailable earlier, the affected reader
+warns and continues with ordinary local rank assignment. In-process disk
+reloads always use ordinary prefetch, even for identical paths and even
+if the startup directory still exists.
 
 ## Rank-sharded state loading
 

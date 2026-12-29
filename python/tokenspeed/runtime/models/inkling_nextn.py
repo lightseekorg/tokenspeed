@@ -253,7 +253,8 @@ class InklingForConditionalGenerationNextN(nn.Module):
             tp_size=mapping.attn.tp_size,
             tp_group=mapping.attn.tp_group,
             attn_tp_size=mapping.attn.tp_size,
-            dp_lm_head_tp=False,
+            # The layout of the target's head, which this draft shares.
+            dp_lm_head_tp=mapping.attn.has_dp and mapping.attn.has_tp,
         )
 
     def get_hot_token_id(self):

@@ -91,9 +91,19 @@ def _reconstruct(base, correction, key, decay, length):
     return result
 
 
-@pytest.mark.parametrize("implementation", ["vllm_triton", "cute_dsl"])
-@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("strided", [False, True])
+@pytest.mark.parametrize(
+    "implementation,state_dtype,strided,heads,dim",
+    [
+        (impl, dtype, strided, 2, 64)
+        for impl in ("vllm_triton", "cute_dsl")
+        for dtype in (torch.float32, torch.bfloat16)
+        for strided in (False, True)
+    ]
+    + [
+        ("cute_dsl", torch.bfloat16, False, 193, 128),
+        ("cute_dsl", torch.float32, False, 193, 128),
+    ],
+)
 @pytest.mark.parametrize("lower_bound", [-5.0, None])
 @pytest.mark.parametrize(
     "capacity,width,initial_length,accepted_rounds",
@@ -102,12 +112,15 @@ def _reconstruct(base, correction, key, decay, length):
 def test_retained_history_keeps_accepted_prefix_and_publishes_only_length(
     implementation,
     state_dtype,
+    heads,
+    dim,
     capacity,
     width,
     initial_length,
     accepted_rounds,
     lower_bound,
     strided,
+    monkeypatch,
 ):
     """Catch ignored accepted history, premature publication, and copied records."""
     history_type = kda_ops.KdaRetainedHistory
@@ -117,13 +130,25 @@ def test_retained_history_keeps_accepted_prefix_and_publishes_only_length(
             pytest.skip("requires the CuTe DSL KDA recoverssm verify")
         pytest.importorskip("cutlass")
         pytest.importorskip("quack")
+        from tokenspeed_kernel.ops.attention.kda import cute_dsl as cute_dsl_module
+        from tokenspeed_kernel.ops.attention.kda._cute_dsl.recoverssm_verify import (
+            _value_tile_rows,
+        )
         from tokenspeed_kernel.ops.attention.kda.cute_dsl import (
             cute_dsl_kda_recoverssm_verify,
         )
 
         verify_kernel = cute_dsl_kda_recoverssm_verify
+        if heads == 193:
+            assert _value_tile_rows(1, heads, width, dim) == dim
+
+            def _no_fallback(*_args, **_kwargs):
+                raise AssertionError("unexpected fallback to Triton recoverssm_verify")
+
+            monkeypatch.setattr(
+                cute_dsl_module, "vllm_triton_kda_recoverssm_verify", _no_fallback
+            )
     torch.manual_seed(871)
-    heads, dim = 2, 64
     state = (torch.randn(3, heads, dim, dim, device="cuda") * 0.02).to(state_dtype)
     if strided:
         state_view = torch.empty(

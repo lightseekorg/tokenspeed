@@ -159,6 +159,7 @@ class _Batch:
             q_len_per_req=self.q_len_per_req,
             out=out,
             lens_out=lens_out,
+            emit_positions=False,
         )
         positions = []
         for row, row_len in enumerate(self.row_lens):

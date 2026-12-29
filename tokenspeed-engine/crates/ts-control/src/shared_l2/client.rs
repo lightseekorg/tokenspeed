@@ -21,8 +21,9 @@
 //! A prefill rank's client of the shared L2 pool's owner, once the rank has
 //! joined the pool.
 //!
-//! * A lookup asks the owner, in one request on the control thread, for the
-//!   pool's hit of every waiting prompt, and waits for the answer. The owner
+//! * Admission asks the owner on the control thread. During a forward, a
+//!   dedicated thread can look up waiting prompts on its own connection,
+//!   so a late reply cannot hold up completion or admission. The owner
 //!   pins each hit's pages, which the scheduler mirrors into proxy Host
 //!   blocks; the client keeps the pool page behind each for the rank's loads
 //!   ([`Loads`]).
@@ -65,7 +66,7 @@ use crate::{
         load::{Loads, ProxyPages, SignalWords},
         panic_as_failure,
         wire::OwnerConnection,
-        FailureLatch, PoolClient, PoolError,
+        FailureLatch, LookupReplySender, PoolClient, PoolError,
     },
 };
 
@@ -128,9 +129,38 @@ enum Notice {
     Ping,
 }
 
+struct LookupJob {
+    batch: Vec<SharedL2LookupView>,
+    reply: LookupReplySender,
+}
+
+/// The worker and each unconsumed reply keep the notice thread alive.
+/// The last one to leave queues its stop after all ticket releases.
+struct NoticeThreadGuard {
+    notices: mpsc::Sender<Option<Notice>>,
+    failure: Arc<FailureLatch>,
+}
+
+impl NoticeThreadGuard {
+    fn queue_release(&self, ticket: u64) {
+        if self.notices.send(Some(Notice::Release(ticket))).is_err() {
+            self.failure.record(PoolError(
+                "the shared L2 notice thread stopped before ticket release".into(),
+            ));
+        }
+    }
+}
+
+impl Drop for NoticeThreadGuard {
+    fn drop(&mut self) {
+        let _ = self.notices.send(None);
+    }
+}
+
 /// The client as the loop drives it, on the control thread.
 pub struct RankClient {
     owner: OwnerConnection,
+    lookups: mpsc::Sender<Option<LookupJob>>,
     proxy_pages: Arc<ProxyPages>,
     failure: Arc<FailureLatch>,
     /// The plan's write ops; `None` tells a write thread to stop.
@@ -146,9 +176,9 @@ pub struct RankClient {
 pub struct RankThreads {
     loads: Loads,
     writes: mpsc::Sender<Option<SharedL2OpView>>,
-    notices: mpsc::Sender<Option<Notice>>,
+    lookups: mpsc::Sender<Option<LookupJob>>,
     write_workers: usize,
-    /// The write and notice threads; empty once closed.
+    /// The write, lookup and notice threads; empty once closed.
     threads: Mutex<Vec<thread::JoinHandle<()>>>,
     /// What the threads read and write through, kept past them: released
     /// last, by the close that saw every thread end.
@@ -162,8 +192,8 @@ struct Transfer {
     _writer: Arc<dyn PageWriter>,
 }
 
-/// Start a joined rank's client: its connections to the owner, its write
-/// and notice threads and its loads, which read through `reader`, write
+/// Start a joined rank's client: its connections to the owner, its write,
+/// lookup and notice threads and its loads, which read through `reader`, write
 /// through `writer` and signal layers through `signal_words`.
 pub fn start(
     settings: ClientSettings,
@@ -225,7 +255,7 @@ pub fn start(
     let incoming_writes = Arc::new(Mutex::new(incoming_writes));
     // A thread that started ends when a later step fails: its queue's
     // sender is dropped with this function's locals.
-    let mut threads = Vec::with_capacity(settings.write_workers.get() + 1);
+    let mut threads = Vec::with_capacity(settings.write_workers.get() + 2);
     for index in 0..settings.write_workers.get() {
         let mut worker = WriteWorker {
             owner: connect()?,
@@ -286,19 +316,40 @@ pub fn start(
             .map_err(spawn_failed)?,
     );
 
+    let (lookups, incoming_lookups) = mpsc::channel::<Option<LookupJob>>();
+    let mut lookup_owner = connect()?;
+    let notice_guard = Arc::new(NoticeThreadGuard {
+        notices: notices.clone(),
+        failure: failure.clone(),
+    });
+    threads.push(
+        thread::Builder::new()
+            .name("ts-shared-l2-lookup".to_owned())
+            .spawn(move || {
+                while let Ok(Some(job)) = incoming_lookups.recv() {
+                    let result = panic_as_failure(|| lookup_owner.lookup(&job.batch));
+                    let guard = Arc::clone(&notice_guard);
+                    job.reply
+                        .send(result, move |ticket| guard.queue_release(ticket));
+                }
+            })
+            .map_err(spawn_failed)?,
+    );
+
     Ok((
         RankClient {
             owner,
+            lookups: lookups.clone(),
             proxy_pages,
             failure,
             writes: writes.clone(),
-            notices: notices.clone(),
+            notices,
             finished_writes,
         },
         RankThreads {
             loads,
             writes,
-            notices,
+            lookups,
             write_workers: settings.write_workers.get(),
             threads: Mutex::new(threads),
             transfer: Mutex::new(Some(Transfer {
@@ -364,6 +415,16 @@ impl PoolClient for RankClient {
         self.owner.lookup(lookups)
     }
 
+    fn submit_provisional_lookup(
+        &mut self,
+        batch: Vec<SharedL2LookupView>,
+        reply: LookupReplySender,
+    ) -> Result<(), PoolError> {
+        self.lookups
+            .send(Some(LookupJob { batch, reply }))
+            .map_err(|_| PoolError("the shared L2 lookup thread has stopped".into()))
+    }
+
     fn poll_writes(&mut self) -> Result<Vec<u32>, PoolError> {
         self.failure.check()?;
         Ok(self.finished_writes.try_iter().collect())
@@ -422,7 +483,8 @@ impl RankThreads {
         for _ in 0..self.write_workers {
             let _ = self.writes.send(None);
         }
-        let _ = self.notices.send(None);
+        // The last NoticeThreadGuard queues the stop after all ticket releases.
+        let _ = self.lookups.send(None);
         let mut threads = self.threads.lock();
         threads.extend(self.loads.stop());
         let deadline = Instant::now() + wait;

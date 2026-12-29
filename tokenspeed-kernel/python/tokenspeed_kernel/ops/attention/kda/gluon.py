@@ -22,10 +22,13 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 from tokenspeed_kernel.ops.attention.kda import (
     KdaOutputNorm,
     KdaPrefillConv,
+    KdaPrefillGateProjection,
     KdaPrefillResult,
     KdaQkvRing,
     KdaRetainedHistory,
@@ -42,6 +45,10 @@ from tokenspeed_kernel.platform import (
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
+if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.attention.gdn import GdnStateCheckpoints
+    from tokenspeed_kernel.ops.attention.kda import KdaPrefillCapacity
+
 if current_platform().is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.attention.kda.decode import (
         kda_retained_verify_fuses_output_norm_gfx950 as _verify_fuses_norm_gfx950,
@@ -50,7 +57,16 @@ if current_platform().is_amd:
         launch_gluon_kda_retained_verify_gfx950 as _retained_verify_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.kda.prefill import (
+        PrefillCapacity as _PrefillCapacity,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.kda.prefill import (
+        PrefillCheckpoints as _PrefillCheckpoints,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.kda.prefill import (
         PrefillConv as _PrefillConv,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.attention.kda.prefill import (
+        PrefillGateProjection as _PrefillGateProjection,
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.kda.prefill import (
         launch_gluon_kda_paged_prefill_gfx950 as _kda_prefill_impl,
@@ -77,17 +93,50 @@ if current_platform().is_amd:
             "dense",
             {torch.float16, torch.bfloat16},
         ),
-        traits={"prefill_conv": frozenset({True})},
+        traits={
+            "prefill_conv": frozenset({True}),
+            # Every kernel reads the live bounds on device.
+            "prefill_capacity": frozenset({True}),
+            "state_checkpoints": frozenset({True}),
+            "prefill_gate_projection": frozenset({True}),
+        },
         priority=Priority.SPECIALIZED,
     )
     def gluon_kda_paged_prefill_gfx950(
-        *, conv: KdaPrefillConv | None = None, **kwargs
+        *,
+        capacity: KdaPrefillCapacity | None,
+        state_checkpoints: GdnStateCheckpoints | None,
+        conv: KdaPrefillConv | None = None,
+        gate_projection: KdaPrefillGateProjection | None = None,
+        **kwargs,
     ) -> KdaPrefillResult:
         """Run specialized gfx950 KDA prefill with V-major state."""
         if conv is not None:
             conv = _PrefillConv(conv.weight, conv.states, conv.blocks, conv.has_history)
+        if gate_projection is not None:
+            gate_projection = _PrefillGateProjection(
+                gate_projection.f_a, gate_projection.f_b
+            )
+        if capacity is not None:
+            capacity = _PrefillCapacity(capacity.token_capacity, capacity.num_sequences)
+            # The launch is sized by the capacity alone.
+            kwargs["cu_seqlens_cpu"] = None
+        checkpoints = (
+            None
+            if state_checkpoints is None
+            else _PrefillCheckpoints(
+                state_checkpoints.every_n_tokens,
+                state_checkpoints.states,
+                state_checkpoints.cu_starts,
+            )
+        )
         output, final_state = _kda_prefill_impl(
-            **kwargs, conv=conv, warm_variants=is_warming_up()
+            **kwargs,
+            capacity=capacity,
+            checkpoints=checkpoints,
+            conv=conv,
+            gate_projection=gate_projection,
+            warm_variants=is_warming_up(),
         )
         return KdaPrefillResult(out=output, final_state=final_state)
 
@@ -247,6 +296,11 @@ def gluon_kda_retained_verify_gfx950(
     fuse_norm = output_norm is not None and _verify_fuses_norm_gfx950(
         read_indices.numel(), mixed_qkv.shape[0], draft_token_num, raw_g is not None
     )
+    norm_operands = (
+        None
+        if output_norm is None
+        else (output_norm.gate, output_norm.weight, output_norm.eps)
+    )
     result = _retained_verify_gfx950(
         mixed_qkv=mixed_qkv,
         qkv_ring=qkv_ring.rows,
@@ -271,11 +325,9 @@ def gluon_kda_retained_verify_gfx950(
         head_dim=head_dim,
         draft_token_num=draft_token_num,
         lower_bound=lower_bound,
-        output_norm=(
-            (output_norm.gate, output_norm.weight, output_norm.eps)
-            if fuse_norm
-            else None
-        ),
+        output_norm=norm_operands if fuse_norm else None,
+        warm_variants=is_warming_up(),
+        warm_output_norm=norm_operands,
     )
     if fuse_norm:
         return result.view(result.shape[1], -1)
@@ -442,6 +494,29 @@ if current_platform().is_amd:
         from tokenspeed_kernel.ops.attention.kda._retained import batched_commit
 
         batched_commit(**kwargs)
+
+    @register_kernel(
+        "attention",
+        "kda_retained_prepare",
+        name="gluon_kda_batched_retained_prepare",
+        solution="gluon",
+        capability=CapabilityRequirement(
+            vendors=frozenset({"amd"}), min_arch_version=ArchVersion(9, 5)
+        ),
+        signatures=format_signatures(("q", "k", "v"), "dense", {torch.bfloat16}),
+        priority=Priority.SPECIALIZED,
+        traits={
+            "batched_layers": frozenset({True}),
+            "retained_history": frozenset({True}),
+            "head_dim": frozenset({128}),
+            "recurrent_layout": frozenset({"v_major"}),
+        },
+    )
+    def gluon_kda_batched_retained_prepare(**kwargs) -> None:
+        """Ready every AMD layer's live pages for verify; the counts stay as they are."""
+        from tokenspeed_kernel.ops.attention.kda._retained import batched_prepare
+
+        batched_prepare(**kwargs)
 
     @register_kernel(
         "attention",

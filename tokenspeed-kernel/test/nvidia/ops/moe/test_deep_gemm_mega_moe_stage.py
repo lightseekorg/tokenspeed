@@ -30,6 +30,7 @@ if not is_nvidia():
 from tokenspeed_kernel.ops.moe import EplbDispatch  # noqa: E402
 from tokenspeed_kernel.ops.moe._deep_gemm.mega_moe_stage import (  # noqa: E402
     _stage_mxfp4_mega_moe_inputs_kernel,
+    stage_mega_moe_routing_inputs,
     stage_mxfp4_mega_moe_inputs,
 )
 from utils import assert_no_triton_compile  # noqa: E402
@@ -124,7 +125,9 @@ def _reference(hidden, weights, ids):
     )
 
 
-@pytest.mark.parametrize("tokens", [1, 37, 63, 64, 65, 255, 1023, 1024, 1500])
+@pytest.mark.parametrize(
+    "tokens", [1, 37, 63, 64, 65, 255, 511, 512, 744, 1023, 1024, 1500]
+)
 @pytest.mark.parametrize("size", [512, 5120])
 def test_stage_matches_reference(tokens, size):
     torch.manual_seed(tokens * size)
@@ -140,9 +143,8 @@ def test_stage_matches_reference(tokens, size):
         assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
 
 
-@pytest.mark.parametrize("windowed", [False, True])
-def test_staging_replays_with_current_replicas_and_recording_mask(windowed):
-    tokens = 72
+@pytest.mark.parametrize("tokens,windowed", [(63, False), (64, True), (513, True)])
+def test_staging_replays_with_current_replicas_and_recording_mask(tokens, windowed):
     hidden = torch.randn(tokens, 512, device="cuda", dtype=torch.bfloat16)
     weights = torch.rand(tokens, 3, device="cuda")
     rows = torch.arange(tokens, device="cuda")
@@ -211,10 +213,10 @@ def test_stage_token_count_does_not_recompile(eplb):
             hidden[:tokens], weights[:tokens], logical_ids, routing_prepared=routing
         )
 
-    for tokens in (1, 64, 1024):
+    for tokens in (1, 64, 512):
         stage(tokens)
     with assert_no_triton_compile(_stage_mxfp4_mega_moe_inputs_kernel):
-        for tokens in (2, 17, 63, 65, 200, 1023, 1025, 2048):
+        for tokens in (2, 17, 63, 65, 200, 511, 513, 744, 1023, 1025, 2048):
             stage(tokens)
 
 
@@ -253,7 +255,9 @@ def _shared_scales(size):
     return torch.full((size // 128, 1024), -1, device="cuda", dtype=torch.int32).t()
 
 
-@pytest.mark.parametrize("tokens,block_m", [(1, 16), (37, 16), (200, 64), (300, 192)])
+@pytest.mark.parametrize(
+    "tokens,block_m", [(1, 16), (37, 16), (200, 64), (300, 192), (513, 192)]
+)
 def test_shared_scales_land_in_block_m_rows(tokens, block_m):
     torch.manual_seed(tokens + block_m)
     hidden = torch.randn(tokens, 512, device="cuda", dtype=torch.bfloat16)
@@ -279,9 +283,9 @@ def test_shared_scales_land_in_block_m_rows(tokens, block_m):
 
 
 def test_shared_block_m_does_not_recompile():
-    hidden = torch.randn(512, 512, device="cuda", dtype=torch.bfloat16)
-    weights = torch.rand(512, 6, device="cuda", dtype=torch.float32)
-    ids = torch.randint(0, 384, (512, 6), device="cuda", dtype=torch.int32)
+    hidden = torch.randn(744, 512, device="cuda", dtype=torch.bfloat16)
+    weights = torch.rand(744, 6, device="cuda", dtype=torch.float32)
+    ids = torch.randint(0, 384, (744, 6), device="cuda", dtype=torch.int32)
 
     def stage(tokens, block_m):
         out = (
@@ -300,11 +304,17 @@ def test_shared_block_m_does_not_recompile():
             None,
         )
 
-    # At block_m 16, more than 128 tokens would write past the buffer's 1024 rows.
-    for tokens in (1, 64, 128):
-        stage(tokens, 16)
+    # Warm one launch per staging tile size within the 1024-row scale buffer.
+    for tokens, block_m in ((1, 16), (64, 16), (512, 64)):
+        stage(tokens, block_m)
     with assert_no_triton_compile(_stage_mxfp4_mega_moe_inputs_kernel):
-        for tokens, block_m in ((2, 32), (65, 48), (300, 192), (512, 128)):
+        for tokens, block_m in (
+            (2, 32),
+            (65, 48),
+            (300, 192),
+            (512, 128),
+            (744, 192),
+        ):
             stage(tokens, block_m)
 
 
@@ -351,3 +361,81 @@ def test_live_counts_do_not_recompile():
         for live, padded in ((3, 16), (0, 16), (16, 16)):
             counts.copy_(torch.tensor([live, padded]))
             stage_mxfp4_mega_moe_inputs(hidden, weights, ids, *out, None, None, counts)
+
+
+def _stage_routing(weights, ids, *, live_requests, routing_prepared):
+    topk_idx = torch.full(ids.shape, -1, device="cuda", dtype=torch.int64)
+    topk_weights = torch.empty(ids.shape, device="cuda", dtype=torch.float32)
+    stage_mega_moe_routing_inputs(
+        weights, ids, topk_idx, topk_weights, live_requests, routing_prepared
+    )
+    return topk_idx, topk_weights
+
+
+@pytest.mark.parametrize("tokens", [1, 37, 64, 512, 1500])
+@pytest.mark.parametrize("eplb", [False, True])
+def test_routing_only_staging_matches_full_staging(tokens, eplb):
+    """Verify routing-only staging matches full staging with EPLB and masking.
+
+    With its activations staged by a producer, a launch stages only its routes:
+    the same ids and weights full staging writes, EPLB mapped and counted, and
+    filler rows masked.
+    """
+    torch.manual_seed(tokens)
+    hidden = torch.randn(tokens, 512, device="cuda", dtype=torch.bfloat16)
+    weights = torch.rand(tokens, 6, device="cuda", dtype=torch.float32)
+    ids = torch.randint(0, 8, (tokens, 6), device="cuda", dtype=torch.int32)
+    # The last quarter of the rows are filler.
+    counts = torch.tensor([3, 4], device="cuda", dtype=torch.int32)
+
+    def eplb_layer():
+        if not eplb:
+            return None, None
+        # Two replicas of each of the 8 logical experts, 16 physical slots.
+        replicas = torch.stack(
+            (torch.arange(8, device="cuda"), torch.arange(8, 16, device="cuda")), 1
+        ).int()
+        load = torch.zeros(16, device="cuda", dtype=torch.int64)
+        record = torch.ones(tokens, device="cuda", dtype=torch.bool)
+        record[::5] = False
+        dispatch = EplbDispatch(
+            replicas, torch.full_like(replicas[:, 0], 2), load, None, 1
+        )
+        return (dispatch, record), load
+
+    full_prepared, full_load = eplb_layer()
+    full = _stage(
+        hidden, weights, ids, live_requests=counts, routing_prepared=full_prepared
+    )
+    routing_prepared, routing_load = eplb_layer()
+    topk_idx, topk_weights = _stage_routing(
+        weights, ids, live_requests=counts, routing_prepared=routing_prepared
+    )
+    assert torch.equal(topk_idx, full[2])
+    assert torch.equal(topk_weights, full[3])
+    if eplb:
+        assert torch.equal(routing_load, full_load)
+        # Row 0 is not recorded; every later row's routes are.
+        assert int(routing_load.sum()) == 6 * (tokens - (tokens + 4) // 5)
+
+
+def test_routing_only_staging_does_not_recompile():
+    """Verify routing-only staging does not recompile across token counts."""
+    weights = torch.rand(1500, 6, device="cuda", dtype=torch.float32)
+    ids = torch.randint(0, 384, (1500, 6), device="cuda", dtype=torch.int32)
+    counts = torch.ones(2, device="cuda", dtype=torch.int32)
+
+    def stage(tokens):
+        _stage_routing(
+            weights[:tokens],
+            ids[:tokens],
+            live_requests=counts,
+            routing_prepared=None,
+        )
+
+    # One launch per staging tile size compiles every variant.
+    for tokens in (1, 64, 512):
+        stage(tokens)
+    with assert_no_triton_compile(_stage_mxfp4_mega_moe_inputs_kernel):
+        for tokens in (2, 63, 65, 511, 513, 1023, 1025, 1500):
+            stage(tokens)

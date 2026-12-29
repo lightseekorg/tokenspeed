@@ -39,16 +39,10 @@ std::vector<CacheGroupSpec> MakeSpecsFromConfig(const SchedulerConfig& config) {
             .block_granularity = group.block_granularity,
             .shard_count = group.shard_count,
             .checkpoint_granularity = group.checkpoint_granularity,
+            .l1_mapped_host_blocks = group.l1_mapped_host_pool && group.total_pages > 0 ? group.total_pages - 1 : 0,
         });
     }
     return specs;
-}
-
-void FreeRequest(CacheCoordinator& coordinator, std::vector<BlockTable>& tables) {
-    if (tables.empty()) {
-        return;  // request never got tables, or a failure path already released them
-    }
-    coordinator.Free(tables);
 }
 
 }  // namespace tokenspeed

@@ -88,7 +88,8 @@ pub struct StoreLibrary {
     batch_put_from: BatchPutFrom,
     remove_by_regex: RemoveByRegex,
     /// Keeps the functions above mapped.
-    _library: libloading::Library,
+    // Provider threads and process-wide native state can outlive an engine.
+    _library: std::mem::ManuallyDrop<libloading::Library>,
 }
 
 impl StoreLibrary {
@@ -100,7 +101,9 @@ impl StoreLibrary {
         };
         // SAFETY: loading runs the library's initializers, which only set up
         // the client's statics.
-        let library = unsafe { libloading::Library::new(path) }.map_err(load_error)?;
+        let library = std::mem::ManuallyDrop::new(
+            unsafe { libloading::Library::new(path) }.map_err(load_error)?,
+        );
         // SAFETY: each symbol has the C signature store_c.h declares.
         unsafe {
             Ok(Arc::new(Self {

@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """Kimi-K3 KDA recurrent state on the cache contract path.
 
 Coverage:
@@ -84,6 +104,7 @@ def test_prefill_hands_the_stored_state_to_the_op_untouched(
     backend = object.__new__(KdaAttnBackend)
     backend.kda_recurrent_layout = "v_major"
     backend.kda_backend = "auto"
+    backend._scan_stores_checkpoints = False
     backend._kda_gate = lambda g_raw, *_args: g_raw
     backend._prefill_plan_rows = {7: 0, 9: 1}
     # KDA keeps its own q/k handling; the convolution never normalizes for it.
@@ -185,7 +206,11 @@ def _backend(device: str, *, contract_pool, spec_tokens: int = 1) -> KdaAttnBack
     kda_backend = "auto" if current_platform().is_amd else "triton"
     config, spec = _backend_config(device, spec_tokens=spec_tokens)
     backend = KdaAttnBackend(
-        config, spec, enable_prefill_graph=False, kda_backend=kda_backend
+        config,
+        spec,
+        enable_prefill_graph=False,
+        kda_backend=kda_backend,
+        writes_state_checkpoints_in_forward=False,
     )
     backend.set_kv_pool(contract_pool)
     # InputBuffers.execution_slots_buf, as the executor binds it: every row
@@ -269,8 +294,17 @@ class _StubContractPool:
         *,
         recurrent_dtype: torch.dtype = torch.float32,
     ):
+        from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+            TorchMemorySaverAdapter,
+        )
+
         # The arena publishes the contract; a view only names its arena.
-        self.arena = SimpleNamespace(runtime_contract=contract)
+        self.arena = SimpleNamespace(
+            runtime_contract=contract,
+            memory_saver_adapter=TorchMemorySaverAdapter.create(
+                enable=False, device=device
+            ),
+        )
         num_pages = contract.group_page_counts[_STATE_GROUPS[0]]
         self._groups = {i: _STATE_GROUPS[i] for i in range(3)}
         self._components = {
@@ -384,6 +418,7 @@ def test_execution_slots_bind_once_and_survive_a_pool_rebind() -> None:
         spec,
         enable_prefill_graph=False,
         kda_backend="auto" if current_platform().is_amd else "triton",
+        writes_state_checkpoints_in_forward=False,
     )
     backend.set_kv_pool(_make_kimi_pool("cpu"))
     with pytest.raises(ValueError, match="INT64"):

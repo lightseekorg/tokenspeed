@@ -63,6 +63,7 @@ import cutlass.cute as cute
 import torch
 from cutlass._mlir.dialects import llvm
 from cutlass.utils.smem_allocator import SmemAllocator
+from tokenspeed_kernel.platform import pdl_enabled
 
 # Geometry shared with DeepSelect's FP32 configuration.
 NUM_THREADS = 512
@@ -474,7 +475,7 @@ class DeepSelectTopK:
             non-leader CTAs must fit the candidate buffer.
     """
 
-    def __init__(self, max_topk: int, cluster_size: int):
+    def __init__(self, max_topk: int, cluster_size: int, enable_pdl: bool):
         if max_topk not in SUPPORTED_MAX_TOPK:
             raise ValueError(f"max_topk must be one of {SUPPORTED_MAX_TOPK}")
         if cluster_size not in SUPPORTED_CLUSTER_SIZES:
@@ -490,6 +491,7 @@ class DeepSelectTopK:
             raise ValueError(f"max_topk must not exceed {TAIL_ELEMS}")
         self.max_topk = max_topk
         self.cluster_size = cluster_size
+        self.enable_pdl = enable_pdl
         assert max_topk % NUM_THREADS == 0
 
     # ------------------------------------------------------------------
@@ -745,8 +747,6 @@ class DeepSelectTopK:
 
         width = cutlass.Int32(scores.shape[1])
         topk = cutlass.Int32(out.shape[1])
-        end = cutlass.Int32(ends[row])
-        end = cutlass.max(cutlass.min(end, width), cutlass.Int32(0))
 
         smem = SmemAllocator()
         survivors = smem.allocate_tensor(
@@ -775,6 +775,12 @@ class DeepSelectTopK:
             byte_alignment=16,
         )
         full_bars = smem.allocate_array(cutlass.Int64, NUM_STAGES, byte_alignment=8)
+
+        if cutlass.const_expr(self.enable_pdl):
+            cute.arch.griddepcontrol_wait()
+
+        end = cutlass.Int32(ends[row])
+        end = cutlass.max(cutlass.min(end, width), cutlass.Int32(0))
 
         if end <= topk:
             # Shortcut: the whole row is selected, in order; slots past the
@@ -1101,6 +1107,7 @@ class DeepSelectTopK:
                 (cluster_size, 1, 1) if cutlass.const_expr(cluster_size > 1) else None
             ),
             stream=stream,
+            use_pdl=self.enable_pdl,
         )
 
 
@@ -1128,7 +1135,9 @@ def cluster_sizes_for(capacity: int) -> tuple[int, ...]:
 
 
 @functools.cache
-def compiled_selector(capacity: int, cluster_size: int, device_index: int):
+def compiled_selector(
+    capacity: int, cluster_size: int, device_index: int, enable_pdl: bool
+):
     """Compile (once per configuration and device) the selector.
 
     The compiled callable takes ``(scores, ends, indices, values)`` as torch
@@ -1155,7 +1164,7 @@ def compiled_selector(capacity: int, cluster_size: int, device_index: int):
     # cute.compile targets the current device, not the operands'.
     with torch.cuda.device(device_index):
         return cute.compile(
-            DeepSelectTopK(capacity, cluster_size),
+            DeepSelectTopK(capacity, cluster_size, enable_pdl=enable_pdl),
             scores,
             ends,
             indices,
@@ -1165,12 +1174,19 @@ def compiled_selector(capacity: int, cluster_size: int, device_index: int):
         )
 
 
-def warmup(capacities: tuple[int, ...], device: torch.device) -> None:
+def warmup(
+    capacities: tuple[int, ...],
+    device: torch.device,
+    *,
+    enable_pdl: bool,
+) -> None:
     """Compile every cluster variant of the given survivor capacities.
 
     Call before CUDA-graph capture; compiling inside a capture is not
     possible. ``device`` may be concrete or the index-less
-    ``torch.device("cuda")``, which warms the current device.
+    ``torch.device("cuda")``, which warms the current device. ``enable_pdl``
+    selects whether to compile the PDL-enabled variant and must match the
+    ``pdl_enabled()`` state used at launch.
     """
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("Compile the DeepSelect selector before graph capture")
@@ -1187,7 +1203,7 @@ def warmup(capacities: tuple[int, ...], device: torch.device) -> None:
                 f"capacity must be one of {SUPPORTED_MAX_TOPK}, got {capacity}"
             )
         for cluster_size in cluster_sizes_for(capacity):
-            compiled_selector(capacity, cluster_size, device_index)
+            compiled_selector(capacity, cluster_size, device_index, enable_pdl)
 
 
 # Rows below this width finish in a couple of rounds; the cluster gather and
@@ -1303,7 +1319,7 @@ def deepselect_topk(
             )
     if rows == 0:
         return indices, values
-    compiled_selector(capacity, cluster_size, scores.device.index)(
+    compiled_selector(capacity, cluster_size, scores.device.index, pdl_enabled())(
         scores, ends, indices, values
     )
     return indices, values

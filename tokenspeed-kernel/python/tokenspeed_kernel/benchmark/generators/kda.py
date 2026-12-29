@@ -586,8 +586,7 @@ _DEFAULT_HISTORY_CAPACITY = 16
 
 
 def _history_capacity(parameters: Mapping[str, Any], window: int) -> int:
-    # Match the runtime default (--kda-history-capacity = 16); a window wider
-    # than 16 must pass history_capacity explicitly.
+    # Match KDA's runtime default for --linear-attn-history-capacity.
     raw = parameters.get("history_capacity")
     capacity = _DEFAULT_HISTORY_CAPACITY if raw is None else raw
     if type(capacity) is not int or capacity < window:

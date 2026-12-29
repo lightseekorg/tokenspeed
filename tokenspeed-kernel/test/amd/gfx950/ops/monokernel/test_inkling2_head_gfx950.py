@@ -71,11 +71,14 @@ CACHE_SLOTS = 128  # KV cache rows of the head tests (at least the rows)
 # blocks of the half-width geometry's checkpoint: a decode row, and verify
 # batches of several requests (each its own ring slot and length) at each
 # head task shape (a head a task up to 16 rows, grouped heads past them;
-# ``plan.HEAD_SHAPES``).
+# ``plan.HEAD_SHAPES``). The half width's 16 rows run in its blocks of 4.
 HEAD_ROWS = [
     pytest.param(d, rows, chain, id=f"{d.hidden}-r{rows}-c{chain}")
-    for d in ip.GEOMETRIES
-    for rows, chain in [(1, 1), (16, 8), (64, 8)]
+    for d, cases in (
+        (ip.GEOMETRIES[0], [(1, 1), (16, 8), (64, 8)]),
+        (ip.GEOMETRIES[1], [(1, 1), (64, 8)]),
+    )
+    for rows, chain in cases
 ] + [
     pytest.param(ip.GEOMETRIES[1], rows, 4, id=f"{ip.GEOMETRIES[1].hidden}-r{rows}-c4")
     for rows in (4, 16, 32)
@@ -361,10 +364,24 @@ def test_head_prologue_matches_tokenspeed_math(dims, rows, chain):
 # 2304 as 2048 + 256 of a masked tile), and so do the stages'. They take a
 # task a row (a full layer's mix three), the same code at every row count:
 # one row, a verify block and the largest launch cover their placements.
-_MIX_DIMS = pytest.mark.parametrize(
-    "dims", ip.GEOMETRIES, ids=[f"h{d.hidden}" for d in ip.GEOMETRIES]
+# The placement does not depend on the geometry, so the half width runs the
+# largest launch (whose tasks reach the grid's last CTA, and the full
+# layer's mix's wrap around it) and, for the full layer's mix, its own
+# 4-token block.
+def _mix_cases(small, half):
+    """``(dims, *case)`` params of ``small`` at Small and ``half`` at the half
+    width, ids ``{case}-h{hidden}``."""
+    return [
+        pytest.param(d, *case, id="-".join([*map(str, case), f"h{d.hidden}"]))
+        for d, cases in ((ip.GEOMETRIES[0], small), (ip.GEOMETRIES[1], half))
+        for case in cases
+    ]
+
+
+_ATTENTION_MIX_CASES = _mix_cases(
+    [(1, 1, 3), (8, 8, 3), (8, 8, 2), (64, 8, 3)], [(64, 8, 3)]
 )
-_MIX_ROWS = [(1, 1), (8, 8), (64, 8)]
+_MLP_MIX_CASES = _mix_cases([(1, 1), (8, 8), (64, 8)], [(64, 8)])
 
 
 def _assert_writes_only(before, after, plan, regions):
@@ -492,10 +509,7 @@ def _run_attention_mix(dims, rows, chain, terms, g):
     return inputs, (region("x_attn"), cand_out.cpu(), region("cand"))
 
 
-@_MIX_DIMS
-@pytest.mark.parametrize(
-    "rows,chain,terms", [(1, 1, 3), (8, 8, 3), (8, 8, 2), (64, 8, 3)]
-)
+@pytest.mark.parametrize("dims,rows,chain,terms", _ATTENTION_MIX_CASES)
 def test_attention_mix_is_the_regular_kernel(dims, rows, chain, terms):
     """Bit for bit the regular decode path's attention mix (it stores the
     rounded candidate), over enough launches that a different summation
@@ -511,10 +525,7 @@ def test_attention_mix_is_the_regular_kernel(dims, rows, chain, terms):
         assert torch.equal(x, reg_x)
 
 
-@_MIX_DIMS
-@pytest.mark.parametrize(
-    "rows,chain,terms", [(1, 1, 3), (8, 8, 3), (8, 8, 2), (64, 8, 3)]
-)
+@pytest.mark.parametrize("dims,rows,chain,terms", _ATTENTION_MIX_CASES)
 def test_attention_mix_matches_tokenspeed_math(dims, rows, chain, terms):
     g = torch.Generator().manual_seed(100 + rows + terms)
     (pending, w, gain, acc, m, s), (x, cand_out, cand) = _run_attention_mix(
@@ -582,8 +593,7 @@ def _run_mlp_mix(dims, rows, chain, g):
     return (p_term, a_term, w, gain, acc, m, s), x
 
 
-@_MIX_DIMS
-@pytest.mark.parametrize("rows,chain", _MIX_ROWS)
+@pytest.mark.parametrize("dims,rows,chain", _MLP_MIX_CASES)
 def test_mlp_mix_is_the_regular_kernel(dims, rows, chain):
     """Bit for bit the regular decode path's MLP mix of the terms ``(P,
     A)``, over enough launches that a different summation order or
@@ -595,8 +605,7 @@ def test_mlp_mix_is_the_regular_kernel(dims, rows, chain):
         assert torch.equal(x, reg_x)
 
 
-@_MIX_DIMS
-@pytest.mark.parametrize("rows,chain", _MIX_ROWS)
+@pytest.mark.parametrize("dims,rows,chain", _MLP_MIX_CASES)
 def test_mlp_mix_matches_tokenspeed_math(dims, rows, chain):
     g = torch.Generator().manual_seed(200 + rows)
     (p_term, a_term, w, gain, acc, m, s), x = _run_mlp_mix(dims, rows, chain, g)
@@ -826,9 +835,12 @@ def _full_mix_kernel(scratch, step, terms, cand_out, queries, PLAN: gl.constexpr
         )
 
 
-@_MIX_DIMS
 @pytest.mark.parametrize(
-    "rows,chain,terms", [(4, 4, 1), (8, 8, 1), (8, 8, 3), (64, 8, 1), (64, 8, 3)]
+    "dims,rows,chain,terms",
+    _mix_cases(
+        [(4, 4, 1), (8, 8, 1), (8, 8, 3), (64, 8, 1), (64, 8, 3)],
+        [(4, 4, 1), (64, 8, 3)],
+    ),
 )
 def test_full_attention_mix_is_the_regular_kernel(dims, rows, chain, terms):
     """A full layer's three-query mix (Q, K and V sources, each its own

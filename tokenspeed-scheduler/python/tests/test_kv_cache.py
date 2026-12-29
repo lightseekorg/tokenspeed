@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """Binding-smoke tests for the cache-group scheduler (no GPU).
 
 The scheduler scenarios themselves are covered by the C++ suites
@@ -516,6 +536,8 @@ def test_host_pools_require_explicit_packing_for_every_group(host_pool: str) -> 
         cfg.num_host_pages = 33
         cfg.disable_l2_cache = False
         cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough
+        cfg.host_store_hold_max_plans = 0
+        cfg.host_store_hold_max_blocks = 0
     else:
         cfg.num_snapshot_pages = 33
         cfg.max_retracted_requests = 4

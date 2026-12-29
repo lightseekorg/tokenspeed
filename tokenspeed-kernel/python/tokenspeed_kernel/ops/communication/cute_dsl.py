@@ -53,6 +53,7 @@ if TYPE_CHECKING:
         GemmReduceScatterState,
     )
     from tokenspeed_kernel.ops.communication._cute_dsl.ll_exchange import (
+        LLBroadcastState,
         LLExchangeState,
     )
     from tokenspeed_kernel.ops.communication._cute_dsl.paged_row_all_gather import (
@@ -69,7 +70,9 @@ cute_dsl_gemm_reduce_scatter = error_fn
 cute_dsl_paged_row_all_gather = error_fn
 cute_dsl_ll_all_gather = error_fn
 cute_dsl_ll_all_gather_floats = error_fn
+cute_dsl_ll_all_gather_with_query = error_fn
 cute_dsl_ll_all_to_all = error_fn
+cute_dsl_ll_broadcast = error_fn
 
 # The paged-row all-gather's modes, in the order a mode code numbers them.
 _PAGED_ROW_ALL_GATHER_MODES = ("multicast", "peer")
@@ -507,12 +510,35 @@ def _check_ll_tensors(
         raise ValueError("the LL exchange does not serve these tensors")
 
 
+def _check_rank_blocks(state, input: torch.Tensor, out: torch.Tensor) -> None:
+    """Raise ValueError unless ``out`` takes ``input``'s gather rank by rank.
+
+    ``input`` must be contiguous and 16-byte aligned; ``out`` is
+    ``[ranks, *input.shape]`` of its dtype, each rank's block contiguous, the
+    blocks 16-byte aligned and apart by at least one block.
+    """
+    if (
+        input.device != state.device
+        or out.device != state.device
+        or not input.is_contiguous()
+        or input.data_ptr() % 16
+        or out.dtype != input.dtype
+        or out.shape != (state.ranks, *input.shape)
+        or not out[0].is_contiguous()
+        or out.data_ptr() % 16
+        or out.stride(0) < input.numel()
+        or out.stride(0) * out.element_size() % 16
+    ):
+        raise ValueError("the LL exchange does not serve these tensors")
+
+
 def create_ll_exchange_state(
     group: dist.ProcessGroup,
     device: torch.device,
     *,
     cap_bytes: int,
     float_cap_bytes: int,
+    score_cap_bytes: int,
     timeout_ns: int,
     eligible: bool,
 ) -> "LLExchangeState | None":
@@ -535,6 +561,9 @@ def create_ll_exchange_state(
             (``cute_dsl_ll_all_gather_floats``), a multiple of 16, or 0 for
             none; equal on every rank. Its workspace holds ``2 * ranks *
             float_cap_bytes``.
+        score_cap_bytes: Bytes of the owned-score region every rank's peers
+            read in place (``LLExchangeState.scores``), a multiple of 16, or 0
+            for none; equal on every rank. A region needs a float cap.
         timeout_ns: Bound of every in-kernel wait; a peer that does not reach
             the same call within it fails the kernel with a trap.
         eligible: The caller's own verdict for this rank, voted on with the
@@ -558,6 +587,10 @@ def create_ll_exchange_state(
         and float_cap_bytes >= 0
         and float_cap_bytes % 16 == 0
         and 2 * degree * float_cap_bytes < 2**31
+        and score_cap_bytes >= 0
+        and score_cap_bytes % 16 == 0
+        # The region trails the float workspace.
+        and (score_cap_bytes == 0 or float_cap_bytes > 0)
         and timeout_ns > 0
     )
     if local_ok:
@@ -578,14 +611,17 @@ def create_ll_exchange_state(
     # MIN over the group; a negated value gives its MAX.
     votes = torch.tensor(
         [int(local_ok), int(multicast), cap_bytes, -cap_bytes]
-        + [float_cap_bytes, -float_cap_bytes],
+        + [float_cap_bytes, -float_cap_bytes, score_cap_bytes, -score_cap_bytes],
         dtype=torch.int64,
     )
     dist.all_reduce(votes, op=dist.ReduceOp.MIN, group=group)
-    ok, all_multicast, low, high, float_low, float_high = votes.tolist()
+    ok, all_multicast, low, high, float_low, float_high, score_low, score_high = (
+        votes.tolist()
+    )
     for name, least, most in (
         ("cap_bytes", low, -high),
         ("float_cap_bytes", float_low, -float_high),
+        ("score_cap_bytes", score_low, -score_high),
     ):
         if ok and least != most:
             raise ValueError(
@@ -599,6 +635,94 @@ def create_ll_exchange_state(
         device,
         cap_bytes=cap_bytes,
         float_cap_bytes=float_cap_bytes,
+        score_cap_bytes=score_cap_bytes,
+        multicast=bool(all_multicast),
+        timeout_ns=timeout_ns,
+    )
+
+
+def create_ll_broadcast_state(
+    group: dist.ProcessGroup,
+    device: torch.device,
+    *,
+    root: int,
+    cap_bytes: int,
+    timeout_ns: int,
+    eligible: bool,
+) -> "LLBroadcastState | None":
+    """Collectively build the one-hop broadcast of small payloads from ``root``.
+
+    Every rank of the group calls this at the same program point, before graph
+    capture and before the KV cache is sized. Every refusal is voted on before
+    any rank returns, so all ranks take the same branch.
+
+    Args:
+        group: CPU (gloo) process group over two or more ranks; the CUDA
+            symmetric-memory backend exchanges handles through its store.
+        device: This rank's CUDA device, with its index.
+        root: Group rank whose payload every call sends; equal on every rank.
+        cap_bytes: Largest payload, a positive multiple of 16; equal on every
+            rank. The workspace holds ``4 * cap_bytes`` plus a small head.
+        timeout_ns: Bound of every in-kernel wait; a peer that does not reach
+            the same call within it fails the kernel with a trap.
+        eligible: The caller's own verdict for this rank, voted on with the
+            rest.
+
+    Returns:
+        A state serving ``cute_dsl_ll_broadcast``, or None on every rank.
+    """
+    degree = group.size()
+    local_ok = (
+        eligible
+        and current_platform().is_nvidia
+        and device.type == "cuda"
+        and device.index is not None
+        and torch.cuda.get_device_capability(device) in ((10, 0), (10, 3), (10, 7))
+        and degree >= 2
+        and 0 <= root < degree
+        and cap_bytes > 0
+        and cap_bytes % 16 == 0
+        and 4 * cap_bytes < 2**31
+        and timeout_ns > 0
+    )
+    if local_ok:
+        # A rendezvous over hosts the fabric cannot map would hang.
+        local_ok = symm_mem_reachable(group)
+    multicast = False
+    if local_ok:
+        with torch.cuda.device(device):
+            multicast = multimem_available()
+        # Imported before the vote: a rank failing after it would strand its peers.
+        try:
+            from tokenspeed_kernel.ops.communication._cute_dsl.ll_exchange import (
+                LLBroadcastState,
+            )
+        except Exception as exc:  # noqa: BLE001 - local failure is voted on
+            logger.warning(f"ll_broadcast: kernel module import failed: {exc!r}")
+            local_ok = False
+    # MIN over the group; a negated value gives its MAX.
+    votes = torch.tensor(
+        [int(local_ok), int(multicast), cap_bytes, -cap_bytes, root, -root],
+        dtype=torch.int64,
+    )
+    dist.all_reduce(votes, op=dist.ReduceOp.MIN, group=group)
+    ok, all_multicast, low, high, root_low, root_high = votes.tolist()
+    for name, least, most in (
+        ("cap_bytes", low, -high),
+        ("root", root_low, -root_high),
+    ):
+        if ok and least != most:
+            raise ValueError(
+                f"ll_broadcast: {name} differs across ranks "
+                f"{dist.get_process_group_ranks(group)}: {least} to {most}"
+            )
+    if not ok:
+        return None
+    return LLBroadcastState(
+        group,
+        device,
+        root=root,
+        cap_bytes=cap_bytes,
         multicast=bool(all_multicast),
         timeout_ns=timeout_ns,
     )
@@ -1001,6 +1125,64 @@ if current_platform().is_nvidia:
 
     @register_kernel(
         "communication",
+        "ll_all_gather_with_query",
+        name="cute_dsl_ll_all_gather_with_query",
+        solution="cute_dsl",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(10, 0),
+            max_arch_version=ArchVersion(10, 7),
+            vendors=frozenset({"nvidia"}),
+        ),
+        signatures=frozenset(
+            format_signature(
+                scores=dense_tensor_format(dtype),
+                query=dense_tensor_format(torch.uint8),
+            )
+            for dtype in (torch.float32, torch.bfloat16)
+        ),
+        priority=Priority.SPECIALIZED,
+    )
+    def cute_dsl_ll_all_gather_with_query(
+        state: "LLExchangeState",
+        scores: torch.Tensor,
+        query: torch.Tensor,
+        gathered_scores: torch.Tensor,
+        gathered_query: torch.Tensor,
+    ) -> None:
+        """Gather scores in rank order and query heads in token order in one launch.
+
+        Args:
+            state: Prepared float-word exchange for the combined payload.
+            scores: Local FP32 or BF16 scores, [tokens, candidates].
+            query: E4M3 or BF16 heads viewed as uint8 [tokens, bytes_per_token].
+                As in the float-word gather, NaN payload bits may change.
+            gathered_scores: [ranks, tokens, candidates] output, each rank's
+                rows contiguous and 16-byte aligned; the ranks may lie apart,
+                as a row range of a larger gather does.
+            gathered_query: Contiguous uint8 [tokens, ranks, bytes_per_token] output.
+        """
+        _check_rank_blocks(state, scores, gathered_scores)
+        _check_ll_tensors(state, query, gathered_query, gather=True, floats=True)
+        if (
+            query.dtype != torch.uint8
+            or query.ndim != 2
+            or query.shape[0] != scores.shape[0]
+            or query.shape[1] % 16
+            or not state.serves(scores.nbytes + query.nbytes, floats=True)
+        ):
+            raise ValueError(
+                "LL exchange needs aligned query rows and enough float capacity"
+            )
+        state.launch(
+            scores,
+            gathered_scores,
+            gather=True,
+            floats=True,
+            query=(query, gathered_query),
+        )
+
+    @register_kernel(
+        "communication",
         "ll_all_to_all",
         name="cute_dsl_ll_all_to_all",
         solution="cute_dsl",
@@ -1030,3 +1212,45 @@ if current_platform().is_nvidia:
         _check_ll_tensors(state, input, out, gather=False, floats=False)
         state.launch(input, out, gather=False, floats=False)
         return out
+
+    @register_kernel(
+        "communication",
+        "ll_broadcast",
+        name="cute_dsl_ll_broadcast",
+        solution="cute_dsl",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(10, 0),
+            max_arch_version=ArchVersion(10, 7),
+            vendors=frozenset({"nvidia"}),
+        ),
+        signatures=format_signatures(("tensor",), "dense", {torch.uint8}),
+        priority=Priority.SPECIALIZED,
+    )
+    def cute_dsl_ll_broadcast(
+        state: "LLBroadcastState", tensor: torch.Tensor
+    ) -> torch.Tensor:
+        """Overwrite ``tensor`` on every rank with the root's bytes, in place.
+
+        Graph-capturable: the call count lives in device memory, so any graph
+        may replay a captured call in any order with the others, as long as
+        every rank of the group runs the same calls in the same order and
+        never two at once.
+
+        Args:
+            state: From ``create_ll_broadcast_state``.
+            tensor: Contiguous 16-byte aligned payload of any dtype on the
+                state's device, whole 32-bit words that ``state.serves``,
+                equal in size on every rank.
+
+        Returns:
+            ``tensor``, bit for bit the root's on every rank.
+        """
+        if (
+            tensor.device != state.device
+            or not tensor.is_contiguous()
+            or tensor.data_ptr() % 16
+            or not state.serves(tensor.numel() * tensor.element_size())
+        ):
+            raise ValueError("the LL broadcast does not serve this tensor")
+        state.launch(tensor)
+        return tensor

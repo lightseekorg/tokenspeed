@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """GLM-5.3-Flash cache-pool tests."""
 
 from __future__ import annotations
@@ -12,6 +32,7 @@ import torch
 from tokenspeed_kernel.ops.kvcache.index_k_scale import index_k_scale_dtype
 
 from tokenspeed.runtime.configs.glm53_flash_config import Glm53FlashTextConfig
+from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
     CacheBatchMetadata,
 )
@@ -36,6 +57,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     LINEAR_ATTENTION,
     split_recurrent_state_groups,
 )
+from tokenspeed.runtime.models.glm53_flash import Glm53FlashAttention
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -86,6 +108,8 @@ def test_glm53_flash_pool_binds_paged_cache_and_request_local_tail() -> None:
         conv_kernel_size=text_config.linear_conv_kernel_dim,
         layer_ids=tuple(text_config.linear_layer_ids),
         tp_size=4,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     attn_config = AttnConfig(
         device="cuda",
@@ -254,3 +278,21 @@ def test_glm53_flash_pool_binds_paged_cache_and_request_local_tail() -> None:
     expected_nope = cache_k_nope.to(torch.float8_e4m3fn).to(torch.bfloat16)
     assert torch.equal(actual_nope, expected_nope)
     assert actual_rope.numel() == 0
+
+    # Prefill rows select through the index KPool, so the DSA index top-k
+    # warmup the executor runs on the first indexer layer leaves this pool alone.
+    with torch.device("meta"):
+        attention = Glm53FlashAttention(
+            text_config,
+            Mapping(rank=0, world_size=1),
+            layer_id=dsa_layer,
+            quant_config=None,
+            prefix=f"model.layers.{dsa_layer}.self_attn",
+        )
+    assert attention.indexer is not None
+    before = pool.get_index_k_buffer(dsa_layer).clone()
+    attention.warmup_prefill_index_topk(
+        pool, activation_dtype=torch.bfloat16, placement=None
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(pool.get_index_k_buffer(dsa_layer), before)

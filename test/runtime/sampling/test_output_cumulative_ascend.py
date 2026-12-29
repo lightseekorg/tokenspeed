@@ -57,7 +57,6 @@ def test_verify_scores_the_final_tp_token_once(monkeypatch):
     backend = AscendFullSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=False,
             sampling_stream="batch",
             logprob_order="torch",
             enable_output_logprobs=True,
@@ -130,7 +129,6 @@ def test_chain_scores_after_early_rejection():
     backend = AscendFullSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            enable_speculative_sampling=False,
             sampling_stream="batch",
             logprob_order="torch",
             enable_output_logprobs=True,

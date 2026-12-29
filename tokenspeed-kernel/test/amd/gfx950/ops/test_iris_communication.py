@@ -21,6 +21,7 @@
 
 import math
 import os
+import socket
 import time
 import traceback
 from typing import List, Tuple
@@ -139,58 +140,98 @@ def test_context_refuses_a_world_it_cannot_map(monkeypatch):
         _iris.get_or_create_context(heap_size=1 << 20)
 
 
-def _discover_world_worker_fn(rank, world_size, port, hosts, error_dict):
+# Two-rank worlds by name: the (boot id, hostname) each rank claims, whether
+# the world spans hosts, and why one heap cannot map it (None: it can).
+_DISCOVER_WORLDS = {
+    "one-host": (((7, "a"), (7, "a")), False, None),
+    "shared-hostname": (((1, "a"), (2, "a")), True, "hostnames and boot ids disagree"),
+    "split-hostname": (((7, "a"), (7, "b")), False, "hostnames and boot ids disagree"),
+    "two-hosts": (((1, "a"), (2, "b")), True, "only gfx1250"),
+}
+
+
+def _discovers_here(reason) -> bool:
+    # gfx1250 across hosts runs Iris's fabric topology discovery.
+    return reason != "only gfx1250" or not current_platform().is_cdna5
+
+
+def _distinct_open_ports(count: int) -> list[int]:
+    """``count`` ports that were free at once, so no two are the same."""
+    sockets = [socket.socket(socket.AF_INET, socket.SOCK_STREAM) for _ in range(count)]
     try:
-        dist.init_process_group(
-            backend="gloo",
-            init_method=f"tcp://localhost:{port}",
-            rank=rank,
-            world_size=world_size,
-        )
-        from tokenspeed_kernel.ops.communication import _iris
-        from tokenspeed_kernel.ops.communication.iris import (
-            discover_iris_world,
-            iris_maps_world,
-        )
-
-        # Both ranks run on this machine; each claims the host given to it.
-        identity, hostname = hosts[rank]
-        _iris.host_identity = lambda: identity
-        _iris.socket.gethostname = lambda: hostname
-        assert iris_maps_world() is None
-        maps = discover_iris_world()
-        assert iris_maps_world() is maps
-        error_dict[rank] = (maps, _iris._spans_hosts, _iris._unmapped_reason)
-    except Exception:
-        error_dict[rank] = traceback.format_exc()
+        for sock in sockets:
+            sock.bind(("", 0))
+        return [sock.getsockname()[1] for sock in sockets]
     finally:
-        if dist.is_initialized():
-            dist.destroy_process_group()
+        for sock in sockets:
+            sock.close()
 
 
-@pytest.mark.parametrize(
-    ("hosts", "spans_hosts", "reason"),
-    [
-        (((7, "a"), (7, "a")), False, None),
-        (((1, "a"), (2, "a")), True, "hostnames and boot ids disagree"),
-        (((7, "a"), (7, "b")), False, "hostnames and boot ids disagree"),
-        (((1, "a"), (2, "b")), True, "only gfx1250"),
-    ],
-    ids=["one-host", "shared-hostname", "split-hostname", "two-hosts"],
-)
-def test_discover_world_tells_hosts_apart_as_iris_does(hosts, spans_hosts, reason):
-    if reason == "only gfx1250" and current_platform().is_cdna5:
-        pytest.skip("gfx1250 across hosts runs Iris's fabric topology discovery")
-    results = mp.Manager().dict()
-    mp.spawn(
-        _discover_world_worker_fn,
-        args=(2, get_open_port(), hosts, results),
-        nprocs=2,
-        join=True,
+def _discover_world_worker_fn(rank, world_size, worlds, results):
+    """Discover each of ``worlds`` (name, port, hosts) in turn, each in its own
+    process group. Both ranks run on this machine; each claims the host given
+    to it."""
+    from tokenspeed_kernel.ops.communication import _iris
+    from tokenspeed_kernel.ops.communication.iris import (
+        discover_iris_world,
+        iris_maps_world,
     )
+
+    host_identity, gethostname = _iris.host_identity, _iris.socket.gethostname
+    for name, port, hosts in worlds:
+        try:
+            dist.init_process_group(
+                backend="gloo",
+                init_method=f"tcp://localhost:{port}",
+                rank=rank,
+                world_size=world_size,
+            )
+            # A new world: drop the previous world's cached answer, which a
+            # fresh process would not have.
+            _iris._spans_hosts = None
+            _iris._unmapped_reason = None
+            identity, hostname = hosts[rank]
+            _iris.host_identity = lambda: identity
+            _iris.socket.gethostname = lambda: hostname
+            assert iris_maps_world() is None
+            maps = discover_iris_world()
+            assert iris_maps_world() is maps
+            results[name, rank] = (maps, _iris._spans_hosts, _iris._unmapped_reason)
+        except Exception:
+            results[name, rank] = traceback.format_exc()
+        finally:
+            _iris.host_identity, _iris.socket.gethostname = host_identity, gethostname
+            if dist.is_initialized():
+                dist.destroy_process_group()
+
+
+@pytest.fixture(scope="module")
+def discovered_worlds():
+    """Every world's answer by (name, rank), from one pair of ranks that
+    discovers the worlds in turn: starting the ranks costs more than a
+    discovery."""
+    require_iris()
+    names = [
+        name for name, world in _DISCOVER_WORLDS.items() if _discovers_here(world[2])
+    ]
+    worlds = [
+        (name, port, _DISCOVER_WORLDS[name][0])
+        for name, port in zip(names, _distinct_open_ports(len(names)), strict=True)
+    ]
+    results = mp.Manager().dict()
+    mp.spawn(_discover_world_worker_fn, args=(2, worlds, results), nprocs=2, join=True)
+    return dict(results)
+
+
+@pytest.mark.parametrize("name", list(_DISCOVER_WORLDS))
+def test_discover_world_tells_hosts_apart_as_iris_does(name, discovered_worlds):
+    _, spans_hosts, reason = _DISCOVER_WORLDS[name]
+    if not _discovers_here(reason):
+        pytest.skip("gfx1250 across hosts runs Iris's fabric topology discovery")
     for rank in range(2):
-        assert not isinstance(results[rank], str), results[rank]
-        maps, spans, unmapped = results[rank]
+        result = discovered_worlds[name, rank]
+        assert not isinstance(result, str), result
+        maps, spans, unmapped = result
         assert maps is (reason is None)
         assert spans is spans_hosts
         assert (unmapped is None) if reason is None else (reason in unmapped)

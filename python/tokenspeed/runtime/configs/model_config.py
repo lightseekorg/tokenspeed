@@ -20,19 +20,22 @@
 
 """Model configuration helpers and derived runtime metadata."""
 
+from __future__ import annotations
+
 import copy
 import json
 import math
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 import torch
 import yaml
 from tokenspeed_kernel.platform import ArchVersion, current_platform
-from transformers import PretrainedConfig
 
 from tokenspeed.runtime.configs.attention import AttentionArch
+from tokenspeed.runtime.configs.glm53_flash_config import Glm53FlashTextConfig
 from tokenspeed.runtime.configs.inkling2 import Inkling2ModelConfig
 from tokenspeed.runtime.configs.model_profile import ModelProfile
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
@@ -64,6 +67,9 @@ from tokenspeed.runtime.utils.spec_block_geometry import (
     validate_block_widths,
 )
 
+if TYPE_CHECKING:
+    from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
+
 logger = get_colorful_logger(__name__)
 
 _MLA_ARCHITECTURES = frozenset(
@@ -82,26 +88,20 @@ _MLA_ARCHITECTURES = frozenset(
 )
 _DSA_ARCHITECTURES = frozenset(
     {
+        "GlmLoopForConditionalGeneration",
+        "GlmLoopForConditionalGenerationNextN",
         "GlmMoeDsaForCausalLM",
         "GlmMoeDsaForCausalLMNextN",
-        # DeepSeek-V3.2: V3 MLA/MoE backbone + DSA sparse indexer. Same
-        # attention family and indexer geometry as GLM-DSA.
-        "DeepseekV32ForCausalLM",
-        "DeepseekV32ForCausalLMNextN",
         "Glm53FlashForConditionalGeneration",
         "Glm53FlashForConditionalGenerationNextN",
     }
 )
-# GLM-MoE-DSA and DeepSeek-V3.2 (one implementation, glm5.py): every DSA
-# operation runs in GlmMoeDsaAttention's eager break, which narrows a padded
-# prefill replay to its live rows (ModelConfig.dsa_padded_prefill_replay).
-_GLM_DSA_TARGET_ARCHITECTURES = frozenset(
-    {"GlmMoeDsaForCausalLM", "DeepseekV32ForCausalLM"}
-)
-# Their MTP drafts (glm_moe_dsa_nextn.py).
-_GLM_DSA_DRAFT_ARCHITECTURES = frozenset(
-    {"GlmMoeDsaForCausalLMNextN", "DeepseekV32ForCausalLMNextN"}
-)
+# GLM-MoE-DSA (glm5.py): every DSA operation runs in GlmMoeDsaAttention's
+# eager break, which narrows a padded prefill replay to its live rows
+# (ModelConfig.dsa_padded_prefill_replay).
+_GLM_DSA_TARGET_ARCHITECTURES = frozenset({"GlmMoeDsaForCausalLM"})
+# Its MTP draft (glm_moe_dsa_nextn.py).
+_GLM_DSA_DRAFT_ARCHITECTURES = frozenset({"GlmMoeDsaForCausalLMNextN"})
 _MSA_ARCHITECTURES = frozenset(
     {
         "MiniMaxM3SparseForConditionalGeneration",
@@ -118,11 +118,10 @@ _DOUBLE_ATTENTION_LAYER_ARCHITECTURES = frozenset(
 # per visit.
 _CACHE_LAYER_VIEW_ARCHITECTURES = frozenset(
     {
+        "GlmLoopForConditionalGeneration",
         "Inkling2ForConditionalGeneration",
         "Inkling2LoopForConditionalGeneration",
         "NemotronHForCausalLM",
-        "NemotronH_Nano_Omni_Reasoning_V3",
-        "NemotronH_Omni_Reasoning_V3",
     }
 )
 
@@ -155,6 +154,19 @@ def override_model_config(model_config, ext_yaml):
             logger.info(f"Override model config: {k!s}={new_v!r}")
 
 
+def decode_tokens_per_request(server_args: ServerArgs) -> int:
+    """A decode step's token rows a request, as the executor runs them: a
+    speculative verify's ``--speculative-num-draft-tokens``, else 1.
+    ``ServerArgs`` keeps a draft-token count without speculation too, so the
+    algorithm, not the count, says whether a step verifies."""
+    if server_args.speculative_algorithm is None:
+        return 1
+    tokens = server_args.speculative_num_draft_tokens
+    if tokens is None:
+        raise ValueError("speculative decoding needs a resolved draft-token count")
+    return tokens
+
+
 def is_qwen4_exp(config: PretrainedConfig) -> bool:
     """Return whether the model uses the Qwen4-Exp hybrid runtime."""
     return (
@@ -176,6 +188,37 @@ def configure_deepseek_v41_attention(model_config, server_args: ServerArgs) -> N
     model_config.v_head_dim = hf.head_dim
     model_config.index_head_dim = hf.index_head_dim
     model_config.scaling = hf.head_dim**-0.5
+
+
+def _validate_prefill_throwaway(
+    config: PretrainedConfig, text: PretrainedConfig, args: ServerArgs
+) -> None:
+    from tokenspeed_kernel.ops.attention.dsa import supports_prefill_throwaway
+
+    flag = "--enable-prefill-throwaway"
+    if (
+        resolve_architecture(config) != "KimiK31ForConditionalGeneration"
+        or config.model_type != "kimi_k31"
+        or (text.num_hidden_layers, text.hidden_size, text.num_attention_heads)
+        != (93, 7168, 96)
+        or not text.dsa_layer_ids
+        or (text.index_n_heads, text.index_head_dim, text.index_topk) != (32, 128, 2048)
+    ):
+        raise ValueError(f"{flag} requires a Kimi-K3.1-Pro checkpoint")
+    if not supports_prefill_throwaway(current_platform()):
+        raise ValueError(f"{flag} requires NVIDIA SM100 or SM103")
+    if args.disaggregation_mode == "decode":
+        raise ValueError(f"{flag} cannot be set on a decode-only worker")
+    if args.dsa_slot_order != "selection":
+        raise ValueError(f"{flag} requires --dsa-slot-order selection")
+    if args.numerics in BITWISE_ENVELOPES:
+        raise ValueError(f"{flag} does not support bitwise numerics")
+    if args.dsa_index_k_format not in (None, "fp8_scaled", "mxfp4"):
+        raise ValueError(f"{flag} requires --dsa-index-k-format fp8_scaled or mxfp4")
+    fmt = args.dsa_index_k_format or "fp8_scaled"
+    logits = "bfloat16" if fmt == "mxfp4" else "float32"
+    if args.indexer_logits_dtype != logits:
+        raise ValueError(f"{flag} with {fmt} requires --indexer-logits-dtype {logits}")
 
 
 def configure_kimi_k31_attention(model_config, server_args: ServerArgs) -> None:
@@ -203,17 +246,17 @@ def configure_kimi_k31_attention(model_config, server_args: ServerArgs) -> None:
 
 
 def configure_dsa_attention(model_config, server_args: ServerArgs) -> None:
-    """Derive MLA latent plus DSA indexer geometry (GLM-DSA, DeepSeek-V3.2).
+    """Derive MLA latent plus DSA indexer geometry (GLM-DSA).
 
     Every attention hook takes the resolved launch so a hook can key a choice
     on it (``ModelProfile.configure_attention``); the in-tree ones plan the
     same geometry under every launch.
 
-    A GLM-MoE-DSA or DeepSeek-V3.2 target declares the padded prefill replay
-    contract: ``GlmMoeDsaAttention`` keeps every DSA operation in one eager
-    break that narrows a padded replay to its live rows. Its MTP draft
-    declares that the drafter runs its DSA layers eagerly in extend rounds
-    when the checkpoint carries the draft's top-k across MTP steps
+    A GLM-MoE-DSA target declares the padded prefill replay contract:
+    ``GlmMoeDsaAttention`` keeps every DSA operation in one eager break that
+    narrows a padded replay to its live rows. Its MTP draft declares that the
+    drafter runs its DSA layers eagerly in extend rounds when the checkpoint
+    carries the draft's top-k across MTP steps
     (``index_share_for_mtp_iteration``), which keeps Eagle from recording
     them.
     """
@@ -307,19 +350,6 @@ def configure_mla_attention(model_config, server_args: ServerArgs) -> None:
         scaling_factor = rope_scaling["factor"]
         mscale = yarn_get_mscale(scaling_factor, float(mscale_all_dim))
         model_config.scaling = model_config.scaling * mscale * mscale
-
-
-def configure_dots3_note_attention(model_config, server_args: ServerArgs) -> None:
-    """Configure the mixed DSA/SWA target or its SWA-only MTP draft."""
-    is_mtp = resolve_architecture(model_config.hf_config) == "Dots3NoteForCausalLMNextN"
-    _apply_attention_defaults(
-        server_args,
-        name="dots3-note",
-        default_backend="mla" if is_mtp else "dsa",
-        is_draft_worker=is_mtp,
-    )
-    configure = configure_mla_attention if is_mtp else configure_dsa_attention
-    configure(model_config, server_args)
 
 
 def configure_minimax_m3_attention(model_config, server_args: ServerArgs) -> None:
@@ -428,6 +458,7 @@ def beam_default_moe_backend(
     none applies, the FP8 per-channel kernels' preprocessor pads any partition
     (Beam's 320 at TP8, 640 at TP4 and 2,560 under EP8 need no padding).
     """
+    assert server_args.mapping is not None
     moe = server_args.mapping.moe
     reason = beam_default_platform()
     if not reason and dtype != torch.bfloat16:
@@ -520,11 +551,6 @@ def _beam_checkpoint_format(model_config) -> str | None:
 
 
 _ATTENTION_FAMILY_SPECS = (
-    _AttentionFamilySpec(
-        name="dots3-note",
-        architectures=frozenset({"Dots3NoteForCausalLM", "Dots3NoteForCausalLMNextN"}),
-        configure=configure_dots3_note_attention,
-    ),
     _AttentionFamilySpec(
         name="DeepSeek V4.1",
         architectures=frozenset(
@@ -629,8 +655,7 @@ def _apply_block_spec_widths(
     Args:
         server_args: Server args whose speculative widths are checked, or set
             when they were left at their defaults. Explicit widths may draft
-            fewer tokens than the checkpoint's block, except for DeepSeek V4.1
-            DSpark, whose drafter always drafts the whole block; DFlash ones
+            fewer tokens than the checkpoint's block. DFlash ones
             may also draft more.
         hf_config: The draft checkpoint's config.
         hf_text_config: Its text config, searched first.
@@ -645,13 +670,17 @@ def _apply_block_spec_widths(
     if block_size is None:
         return None
     if getattr(server_args, "_speculative_widths_explicit", True):
+        num_draft_tokens = server_args.speculative_num_draft_tokens
+        if num_draft_tokens is None:
+            raise ValueError(
+                "speculative_num_draft_tokens is required for block speculation"
+            )
         validate_block_widths(
             algorithm,
             block_size,
             server_args.speculative_num_steps,
-            server_args.speculative_num_draft_tokens,
-            allow_shorter=resolve_architecture(hf_config)
-            != "DeepseekV41ForCausalLMDSpark",
+            num_draft_tokens,
+            allow_shorter=True,
         )
         num_steps = int(server_args.speculative_num_steps)
         trained_steps, _ = resolve_block_widths(algorithm, block_size)
@@ -757,6 +786,21 @@ def _configure_inkling2_loop(
     text_config.configure_loop(num_passes=num_passes, share_cache=share_cache)
 
 
+def model_kv_producer_options(
+    model_config: "ModelConfig", server_args: ServerArgs
+) -> dict[str, int | str]:
+    """Resolve model-specific numerical choices that affect cached KV.
+
+    Read the policy from the config class so checkpoint fields cannot supply
+    or shadow it. Models without a policy keep their existing cache identity.
+    """
+    config = model_config.hf_config
+    policy = getattr(type(config), "kv_producer_options", None)
+    if policy is None:
+        return {}
+    return policy(config, server_args, quantization=model_config.quantization)
+
+
 def _apply_constrained_decoding_policy(
     hf_config: PretrainedConfig,
     server_args: ServerArgs | None,
@@ -784,17 +828,19 @@ class ModelConfig:
         trust_remote_code: bool = False,
         revision: str | None = None,
         context_length: int | None = None,
-        model_override_args: dict | None = None,
+        model_override_args: str | None = None,
         dtype: str = "auto",
         quantization: str | None = None,
         override_config_file: str | None = None,
         is_draft_worker: bool | None = False,
-        server_args: ServerArgs = None,
+        server_args: ServerArgs | None = None,
     ) -> None:
+        if server_args is None:
+            raise ValueError("server_args is required")
         # Plugins may register the architecture, its config class and its
         # profile; every resolution below must see them.
         ensure_loaded()
-        if server_args is not None and server_args.speculative_algorithm is not None:
+        if server_args.speculative_algorithm is not None:
             # Post-discovery replacement for the CLI choices= this flag no
             # longer carries: plugins may have added algorithms.
             from tokenspeed.runtime.execution.drafter import (
@@ -811,12 +857,14 @@ class ModelConfig:
         self.mapping = server_args.mapping
 
         # Parse args
-        self.model_override_args = json.loads(model_override_args)
+        self.model_override_args: dict[str, Any] = (
+            json.loads(model_override_args) if model_override_args is not None else {}
+        )
         kwargs = {}
         if override_config_file and override_config_file.strip():
             kwargs["_configuration_file"] = override_config_file.strip()
 
-        download_dir = server_args.download_dir if server_args is not None else None
+        download_dir = server_args.download_dir
         self.download_dir = download_dir
         self.hf_config = get_config(
             model_path,
@@ -1004,6 +1052,11 @@ class ModelConfig:
             # draft's config has no such class: load_model_config declares
             # the field on it from its target.
             self.hf_text_config.decode_monokernel = True
+            if isinstance(self.hf_text_config, Glm53FlashTextConfig):
+                # Its launches serve decode steps of whole requests.
+                self.hf_text_config.decode_tokens_per_request = (
+                    decode_tokens_per_request(server_args)
+                )
         is_qwen4_exp_model = is_qwen4_exp(self.hf_config)
         enable_ple_hot_cache = server_args.enable_ple_hot_cache and not is_draft_worker
         if enable_ple_hot_cache and (
@@ -1066,6 +1119,14 @@ class ModelConfig:
             self.hf_config,
             self.hf_text_config,
         )
+        if (
+            not is_draft_worker
+            and server_args is not None
+            and server_args.enable_prefill_throwaway
+        ):
+            _validate_prefill_throwaway(
+                self.hf_config, self.hf_text_config, server_args
+            )
         # A profile's own hook answers for the flags it reads, and the target
         # answers for the launch its drafts share.
         if (
@@ -1230,7 +1291,7 @@ class ModelConfig:
             )
             if model_dir is None:
                 try:
-                    from huggingface_hub import snapshot_download
+                    from tokenspeed.runtime.model_hub import snapshot_download
 
                     model_dir = snapshot_download(
                         self.model_path,
@@ -1361,11 +1422,6 @@ def get_hf_text_config(config: PretrainedConfig):
         config.dtype = torch.float16
         return config
 
-    if hasattr(config, "thinker_config"):
-        thinker_config = config.thinker_config
-        if hasattr(thinker_config, "text_config"):
-            return thinker_config.text_config
-        return thinker_config
     if hasattr(config, "text_config"):
         if not hasattr(config.text_config, "num_attention_heads"):
             raise ValueError("text_config must define num_attention_heads")
@@ -1438,24 +1494,20 @@ def is_generation_model(model_architectures: list[str]):
 
 def is_multimodal_model(model_architectures: list[str] | None):
     multimodal_architectures = {
-        "Dots3NoteForCausalLM",
         "DeepseekV41ForCausalLM",
         "Qwen3_5ForConditionalGeneration",
         "Qwen3_5MoeForConditionalGeneration",
         *QWEN4_MULTIMODAL_ARCHITECTURES,
-        "Qwen3OmniMoeForConditionalGeneration",
-        "Qwen3ASRForConditionalGeneration",
         "KimiK25ForConditionalGeneration",
         "KimiK3ForConditionalGeneration",
         "KimiK31ForConditionalGeneration",
+        "GlmLoopForConditionalGeneration",
         "Glm53FlashForConditionalGeneration",
         "InklingForConditionalGeneration",
         "Inkling2ForConditionalGeneration",
         "Inkling2LoopForConditionalGeneration",
         "MiniMaxM3SparseForConditionalGeneration",
-        "NemotronH_Nano_Omni_Reasoning_V3",
         "MuseSparkForConditionalGeneration",
-        "NemotronH_Omni_Reasoning_V3",
     }
     return any(arch in multimodal_architectures for arch in model_architectures or [])
 
@@ -1470,11 +1522,7 @@ def is_image_gen_model(model_architectures: list[str]):
 
 def is_audio_model(model_architectures: list[str] | None):
     audio_architectures = {
-        "Dots3NoteForCausalLM",
         "InklingForConditionalGeneration",
-        "Qwen3OmniMoeForConditionalGeneration",
-        "Qwen3ASRForConditionalGeneration",
-        "NemotronH_Nano_Omni_Reasoning_V3",
         "MuseSparkForConditionalGeneration",
     }
     return any(arch in audio_architectures for arch in model_architectures or [])

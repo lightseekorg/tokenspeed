@@ -22,7 +22,6 @@
 
 from __future__ import annotations
 
-import socket
 from datetime import timedelta
 
 import dflash2_draft_reference as ref
@@ -31,17 +30,18 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from tokenspeed_kernel.benchmark import muse_spark_monokernel as inputs
-from utils import is_cdna4
+from utils import file_rendezvous, is_cdna4
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
 import muse_spark_standins as standins  # noqa: E402
-from monokernel_testing import payloads  # noqa: E402
+from monokernel_testing import fill, payloads  # noqa: E402
 from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
     IrisGroup,
     get_or_create_context,
 )
+from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
 from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import (  # noqa: E402
     mailbox,
@@ -60,6 +60,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.weights import (  # noqa: E402
 )
 
 WORLD, HIDDEN, OWNED = 8, ref.HIDDEN, 1024
+OWNED_COEFS = int(draft_mlp.OWNED_COEFS)
 LAUNCHES = 2
 ALL = tuple(range(WORLD))
 
@@ -75,7 +76,19 @@ def _shared_inputs(launch: int, rows: int, present):
     for p in parts:
         p[:, absent] = 0
     residual[:, absent] = 0
+    # The coefficients those ranks compute are zero too.
+    coef_w[standins.absent_columns(ref.COEFFICIENTS, OWNED_COEFS, present)] = 0
     return parts, residual, gain, coef_w, base
+
+
+@gluon.jit
+def _gu_task(mb, task, w):
+    """A whole gate/up task."""
+    K: gl.constexpr = draft_mlp.HIDDEN
+    KS: gl.constexpr = draft_mlp.GU_KS
+    tiles = draft_mlp.proj_issue(task, w, K, draft_mlp.GU_ROWS, KS)
+    x = draft_mlp.proj_poll(mb, task, "hc", K, KS, "gu")
+    draft_mlp.gu_compute(mb, task, tiles, x, "gu")
 
 
 @gluon.jit
@@ -121,18 +134,8 @@ def draft_mlp_kernel(
         )
     task, active = schedule.stage_task(PLAN, "coef")
     if active:
-        draft_mlp.proj_task(
-            mb,
-            task,
-            coef_w,
-            "hin",
-            "cpart",
-            draft_mlp.COEFS,
-            draft_mlp.HIDDEN,
-            draft_mlp.COEF_ROWS,
-            draft_mlp.COEF_KS,
-            "coef",
-        )
+        tiles = draft_mlp.coef_issue(task, coef_w)
+        draft_mlp.coef_task(mb, task, tiles, "hin", "cpart", RANK, "coef")
     # The CTAs that host no conv0 task start their first gate/up task (its
     # weight loads) right after coef. vmcnt counts loads in order, so on the
     # CTAs that do host one, conv0's polls run first, with no weight loads in
@@ -141,34 +144,12 @@ def draft_mlp_kernel(
     _, has_conv0 = schedule.stage_task(PLAN, "conv0")
     free = not has_conv0
     if free:
-        draft_mlp.proj_task(
-            mb,
-            gu_task,
-            gu_w,
-            "hc",
-            "gpart",
-            draft_mlp.GU,
-            draft_mlp.HIDDEN,
-            draft_mlp.GU_ROWS,
-            draft_mlp.GU_KS,
-            "gu",
-        )
+        _gu_task(mb, gu_task, gu_w)
     task, active = schedule.stage_task(PLAN, "conv0")
     if active:
         draft_mlp.conv0_stage(mb, task, base, "hin", "cpart", "hc", "conv0")
     for i in range(gl.where(free, 1, 0), rounds):
-        draft_mlp.proj_task(
-            mb,
-            gu_task + i * G,
-            gu_w,
-            "hc",
-            "gpart",
-            draft_mlp.GU,
-            draft_mlp.HIDDEN,
-            draft_mlp.GU_ROWS,
-            draft_mlp.GU_KS,
-            "gu",
-        )
+        _gu_task(mb, gu_task + i * G, gu_w)
     # An act host issues its first down task's weight loads before act: act
     # waits for the last gate/up tasks anyway, and the down weights stream
     # meanwhile. (vmcnt counts in order: act's poll returns after them.)
@@ -178,7 +159,7 @@ def draft_mlp_kernel(
     I: gl.constexpr = draft_mlp.INTER
     if has_act:
         tiles = draft_mlp.proj_issue(
-            d_task, down_w, H, I, draft_mlp.DOWN_ROWS, draft_mlp.DOWN_KS
+            d_task, down_w, I, draft_mlp.DOWN_ROWS, draft_mlp.DOWN_KS
         )
         draft_mlp.act_stage(mb, a_task, "act")
         x = draft_mlp.proj_poll(mb, d_task, "act", I, draft_mlp.DOWN_KS, "down")
@@ -226,7 +207,7 @@ def draft_mlp_kernel(
 BASES = {
     "scat": 0,
     "sum": 128,
-    "coef": 0,
+    "coef": 208,
     "conv0": 128,
     "gu": 0,
     "act": 144,
@@ -244,10 +225,52 @@ def _plan(rows: int) -> Plan:
         chain=rows,
         world=WORLD,
         peers=draft_mlp.PEERS,
+        words=("gpart",),
     )
 
 
-def _worker(me: int, port: int, rows: int, present) -> None:
+@gluon.jit
+def _input_conv_kernel(scratch, step, base, PLAN: gl.constexpr):
+    mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, 0), PLAN, None)
+    task, active = schedule.stage_task(PLAN, "conv0")
+    if active:
+        draft_mlp.conv0_stage(mb, task, base, "hin", "cpart", "hc", "conv0")
+
+
+@pytest.mark.parametrize("rows", [8, 16])
+def test_input_conv_reuses_the_previous_row_only_within_a_block(rows: int):
+    """The last row of one request must never contribute to the next."""
+    plan = Plan(
+        grid=256,
+        stages=draft_mlp.stages(BASES, rows),
+        regions=draft_mlp.regions(),
+        rows=rows,
+        chain=8,
+        world=1,
+        words=("gpart",),
+    ).only(("conv0",))
+    device = torch.device("cuda")
+    scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64, device=device)
+    base = torch.ones(2, 2, HIDDEN, dtype=torch.bfloat16, device=device)
+    x = torch.arange(rows * HIDDEN, device=device).view(rows, HIDDEN)
+    x = (x % 47 + 1).to(torch.bfloat16)
+    x[7].fill_(float("nan"))
+    coeff = torch.zeros(2 * ref.COEFFICIENTS, dtype=torch.int32, device=device)
+    tag = launch_tag(1, 0)
+    for row in range(rows):
+        fill(scratch, plan, "hin", x[row].view(torch.int32), tag, row=row)
+        fill(scratch, plan, "cpart", coeff, tag, row=row)
+    step = torch.ones(1, dtype=torch.int32, device=device)
+    _input_conv_kernel[(plan.grid,)](scratch, step, base, plan.key, num_warps=8)
+    for row in range(rows):
+        got = payloads(scratch, plan, "hc", HIDDEN // 2, tag, row=row)
+        want = x[row] if row % 8 == 0 else x[row] + x[row - 1]
+        torch.testing.assert_close(
+            got.view(torch.bfloat16), want, rtol=0, atol=0, equal_nan=True
+        )
+
+
+def _worker(me: int, init_method: str, rows: int, present) -> None:
     """``present``: None for the whole TP8 group, one process a rank; or the
     two rank programs that run (process ``me`` runs ``present[me]``) in a
     zero-shard model (:func:`_shared_inputs`) whose other ranks' puts
@@ -255,7 +278,7 @@ def _worker(me: int, port: int, rows: int, present) -> None:
     torch.cuda.set_device(me)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=me,
         world_size=WORLD if present is None else len(present),
         timeout=timedelta(seconds=300),
@@ -273,6 +296,7 @@ def _worker(me: int, port: int, rows: int, present) -> None:
             ghost = torch.zeros_like(scratch)
             bases = standins.peer_bases(group.bases, present, me, scratch, ghost)
         own = slice(rank * OWNED, (rank + 1) * OWNED)
+        own_coefs = slice(rank * OWNED_COEFS, (rank + 1) * OWNED_COEFS)
         group.finish_prepare()
         # Each launch has new inputs and a new step (the peer regions'
         # copies alternate).
@@ -303,7 +327,7 @@ def _worker(me: int, port: int, rows: int, present) -> None:
                 residual.to(device),
                 residual_out,
                 gain[own].float().to(device),
-                bf16_tiles(coef_w).to(device),
+                bf16_tiles(coef_w[own_coefs]).to(device),
                 base.to(device),
                 bf16_tiles(gu_w).to(device),
                 bf16_tiles(down_w).to(device),
@@ -312,6 +336,7 @@ def _worker(me: int, port: int, rows: int, present) -> None:
                 plan.key,
                 rank,
                 num_warps=8,
+                **extern_compile_options(),
             )
             torch.cuda.synchronize()
             tag = launch_tag(step, 0)
@@ -345,7 +370,9 @@ def _worker(me: int, port: int, rows: int, present) -> None:
                 assert not h[:, absent].float().any()
             # The convolutions read a coefficient as its two K parts' sum,
             # rounded to BF16.
-            cpart = words("cpart", 2 * ref.COEFFICIENTS).view(torch.float32)
+            cpart = words("cpart", 2 * ref.COEFFICIENTS, copy=step & 1).view(
+                torch.float32
+            )
             dl = (cpart[:, : ref.COEFFICIENTS] + cpart[:, ref.COEFFICIENTS :]).to(
                 torch.bfloat16
             )
@@ -376,10 +403,8 @@ def _worker(me: int, port: int, rows: int, present) -> None:
 def test_draft_mlp_half_matches_the_reference_stage_by_stage(rows: int):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_worker, args=(port, rows, None), nprocs=WORLD, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(_worker, args=(init_method, rows, None), nprocs=WORLD, join=True)
 
 
 @pytest.mark.parametrize("present", standins.PAIRS, ids=standins.PAIR_IDS)
@@ -396,7 +421,5 @@ def test_draft_mlp_half_matches_the_reference_stage_by_stage_on_two_gpus(
     of the eight-rank all-reduce (see muse_spark_standins)."""
     if torch.cuda.device_count() < 2:
         pytest.skip("requires 2 GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_worker, args=(port, rows, present), nprocs=2, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(_worker, args=(init_method, rows, present), nprocs=2, join=True)

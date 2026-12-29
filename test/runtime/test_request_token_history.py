@@ -309,6 +309,7 @@ def test_idle_rank_hands_history_drafts_an_empty_view() -> None:
     )
     executor.execute_idle_forward(
         DpForwardMetadata(
+            prompt_logprob_ranks=frozenset(),
             global_num_tokens=[0, 4],
             global_batch_size=[0, 4],
             global_num_decodes=[0, 4],

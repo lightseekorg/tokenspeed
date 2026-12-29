@@ -107,13 +107,41 @@ if not torch.cuda.is_available():
     pytest.skip("CUDA required", allow_module_level=True)
 
 
-@pytest.mark.parametrize("tokens", [1, 7, 64])
+_NATIVE, _FP8 = KVCacheFormat.NATIVE, KVCacheFormat.FP8
+
+
+# Each rotary geometry with each norm offset and cache format. The KV-head and
+# token counts, which only size the step kernels' launches, rotate so that each
+# meets every geometry, offset, format and the other count at least once.
 @pytest.mark.parametrize(
-    "head_dim,rotary_dim", [(128, 128), (128, 64), (96, 64), (64, 64)]
+    "hkv,fmt,weight_offset,head_dim,rotary_dim,tokens",
+    [
+        (2, _NATIVE, None, 128, 128, 1),
+        (2, _FP8, None, 128, 128, 7),
+        (3, _NATIVE, 0.0, 128, 128, 7),
+        (3, _FP8, 0.0, 128, 128, 64),
+        (2, _NATIVE, 1.0, 128, 128, 64),
+        (2, _FP8, 1.0, 128, 128, 1),
+        (3, _NATIVE, None, 128, 64, 7),
+        (3, _FP8, None, 128, 64, 64),
+        (2, _NATIVE, 0.0, 128, 64, 64),
+        (2, _FP8, 0.0, 128, 64, 1),
+        (3, _NATIVE, 1.0, 128, 64, 1),
+        (3, _FP8, 1.0, 128, 64, 7),
+        (2, _NATIVE, None, 96, 64, 64),
+        (2, _FP8, None, 96, 64, 1),
+        (3, _NATIVE, 0.0, 96, 64, 1),
+        (3, _FP8, 0.0, 96, 64, 7),
+        (2, _NATIVE, 1.0, 96, 64, 7),
+        (2, _FP8, 1.0, 96, 64, 64),
+        (3, _NATIVE, None, 64, 64, 1),
+        (3, _FP8, None, 64, 64, 7),
+        (2, _NATIVE, 0.0, 64, 64, 7),
+        (2, _FP8, 0.0, 64, 64, 64),
+        (3, _NATIVE, 1.0, 64, 64, 64),
+        (3, _FP8, 1.0, 64, 64, 1),
+    ],
 )
-@pytest.mark.parametrize("weight_offset", [None, 0.0, 1.0])
-@pytest.mark.parametrize("fmt", [KVCacheFormat.NATIVE, KVCacheFormat.FP8])
-@pytest.mark.parametrize("hkv", [2, 3])
 def test_gqa_composite_runs_the_step_kernels(
     tokens, head_dim, rotary_dim, weight_offset, fmt, hkv
 ):
@@ -188,21 +216,32 @@ def test_the_gemma_offset_is_formed_in_fp32(solution):
 
 def _triton_round_once_cases():
     styles = [RopeStyle.NEOX, RopeStyle.GPTJ]
-    formats = [KVCacheFormat.NATIVE, KVCacheFormat.FP8]
-    for (dim, rotary_dim), style, offset, fmt in itertools.product(
-        [(128, 128), (128, 64), (256, 64), (64, 64)], styles, [None, 0.0, 1.0], formats
+    formats = [_NATIVE, _FP8]
+    # Each rotary geometry with each RoPE style and cache format. The norm
+    # weight offsets rotate through them: every geometry, style and format
+    # meets each offset, and every geometry and style meets a norm, whose
+    # weights the kernel reads at the rotated pair indices.
+    offsets = itertools.cycle([None, 0.0, 1.0])
+    for (dim, rotary_dim), style, fmt in itertools.product(
+        [(128, 128), (128, 64), (256, 64), (64, 64)], styles, formats
     ):
-        yield dim, rotary_dim, style, offset, None, fmt
+        yield dim, rotary_dim, style, next(offsets), None, fmt
     for offset, fmt in itertools.product([None, 0.0], formats):
         yield 128, 128, None, offset, None, fmt
     for fmt in formats:
         yield 96, 96, RopeStyle.NEOX, 1.0, None, fmt
-    for (dim, rotary_dim, section), interleaved, offset, fmt in itertools.product(
-        [(128, 128, (24, 20, 20)), (256, 64, (11, 11, 10))],
-        [True, False],
-        [None, 0.0],
-        formats,
-    ):
+    # Both M-RoPE layouts of each sectioned geometry with each format; the
+    # norm alternates so that each geometry, layout and format meets both.
+    for dim, rotary_dim, section, interleaved, offset, fmt in [
+        (128, 128, (24, 20, 20), True, None, _NATIVE),
+        (128, 128, (24, 20, 20), True, 0.0, _FP8),
+        (128, 128, (24, 20, 20), False, 0.0, _NATIVE),
+        (128, 128, (24, 20, 20), False, None, _FP8),
+        (256, 64, (11, 11, 10), True, 0.0, _NATIVE),
+        (256, 64, (11, 11, 10), True, None, _FP8),
+        (256, 64, (11, 11, 10), False, None, _NATIVE),
+        (256, 64, (11, 11, 10), False, 0.0, _FP8),
+    ]:
         yield dim, rotary_dim, RopeStyle.NEOX, offset, MRope(section, interleaved), fmt
 
 
@@ -217,6 +256,58 @@ def test_triton_rounds_once(
     assert_gqa_rounds_once(
         "triton", head_dim, rotary_dim, style, weight_offset, mrope, fmt, dtype
     )
+
+
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+@pytest.mark.parametrize("dtype", [BF16, torch.float16])
+@pytest.mark.parametrize("return_kv", [False, True])
+def test_fused_norm_rope_is_batch_invariant(head_dim, dtype, return_kv):
+    """Q/K and cache bytes stay identical across both launch-tile boundaries."""
+    hq, hkv = 32, 8
+    inv_freq = 1.0 / (
+        1000000 ** (torch.arange(0, head_dim, 2, device="cuda").float() / head_dim)
+    )
+    angles = torch.arange(512, device="cuda").float()[:, None] * inv_freq[None, :]
+    table = torch.cat((angles.cos(), angles.sin()), dim=-1).contiguous()
+    positions = torch.arange(512, device="cuda") % 8 + 256
+    for seed in range(8):
+        generator = torch.Generator(device="cuda").manual_seed(seed)
+        inputs = torch.randn(
+            512,
+            (hq + 2 * hkv) * head_dim,
+            device="cuda",
+            dtype=dtype,
+            generator=generator,
+        )
+        weights = [
+            torch.randn(head_dim, device="cuda", dtype=dtype, generator=generator) * 0.1
+            + 1
+            for _ in range(2)
+        ]
+        norm = HeadNorm(
+            *weights, 0.0, 1e-6, round_before_rope=False, batch_invariant=True
+        )
+        reference = None
+        for tokens in (8, 64, 72, 256, 512):
+            actual = run_gqa(
+                "triton",
+                inputs[:tokens],
+                hq,
+                hkv,
+                head_dim,
+                norm=norm,
+                rotary=Rotary(table, positions[:tokens], RopeStyle.NEOX, None),
+                fmt=KVCacheFormat.NATIVE,
+                return_kv=return_kv,
+                slots=torch.arange(tokens, device="cuda"),
+                total=tokens,
+            )
+            leading = [value[:8].clone() for value in actual]
+            if reference is None:
+                reference = leading
+            else:
+                for produced, expected in zip(leading, reference):
+                    assert bytes_equal(produced, expected), (seed, tokens)
 
 
 @pytest.mark.parametrize("solution", [None, "composite", "triton"])
@@ -374,7 +465,9 @@ def test_a_zero_offset_keeps_negative_zero_weights(solution):
         q.clone(),
         k.clone(),
         v,
-        norm=HeadNorm(weight, weight, 0.0, 1e-6, round_before_rope=False),
+        norm=HeadNorm(
+            weight, weight, 0.0, 1e-6, round_before_rope=False, batch_invariant=False
+        ),
         rotary=None,
         cache=HeadKVCache(k_cache, v_cache, None, slots(tokens, 8, seed=61)),
         query_dtype=q.dtype,
@@ -3134,9 +3227,16 @@ def _kv_conv(tokens, requests, hkv, dim, *, dynamic, publish, extend, seed):
 
 
 @pytest.mark.parametrize("tokens", [1, 8, 33, 200])  # 200: the heads, then one GEMM
-@pytest.mark.parametrize("value_norm", [True, False])
-@pytest.mark.parametrize("tau", [True, False])
-@pytest.mark.parametrize("return_kv", [True, False])
+# Every pair of values of the three switches, at each token count.
+@pytest.mark.parametrize(
+    "return_kv,tau,value_norm",
+    [
+        (True, True, True),
+        (True, False, False),
+        (False, True, False),
+        (False, False, True),
+    ],
+)
 def test_relative_head_steps_fuse_with_the_kv_write(tokens, value_norm, tau, return_kv):
     """The fused prologue under relative head steps writes the composite's
     bytes (``rel_mha_head_norms``, then the cache store): query, K/V rows,
@@ -3457,3 +3557,36 @@ def test_gqa_prologue_serves_a_large_arena_with_the_small_arenas_binary():
         large = write(ARENA_LARGE_SLOTS, ARENA_LARGE_SLOTS - ARENA_SMALL_SLOTS)
     torch.cuda.synchronize()
     assert bytes_equal(small[0], large[0]) and bytes_equal(small[1], large[1])
+
+
+@pytest.mark.parametrize("tokens", [1, 7])
+def test_native_fp16_context_rope_preserves_rounding_ties(tokens):
+    head_dim = 128
+    q = torch.empty(tokens, 0, dtype=torch.float16, device="cuda")
+    k = torch.ones(tokens, head_dim, dtype=torch.float16, device="cuda")
+    v = torch.zeros_like(k)
+    positions = torch.zeros(tokens, dtype=torch.int64, device="cuda")
+    # The exact positive rotation sits just above an FP16 midpoint; an
+    # intervening FP32 rounding drops the small sine term onto that midpoint.
+    table = torch.empty(1, head_dim, dtype=torch.float32, device="cuda")
+    table[:, : head_dim // 2] = 1 + 2**-11
+    table[:, head_dim // 2 :] = -(2**-26)
+    _, expected = apply_rope(
+        positions, q, k.clone(), head_dim, table, is_neox=True, override="triton"
+    )
+    key = torch.empty(tokens, 1, head_dim, dtype=k.dtype, device="cuda")
+    value = torch.empty_like(key)
+    gqa_prologue(
+        q,
+        k,
+        v,
+        norm=None,
+        rotary=Rotary(table, positions, RopeStyle.NEOX, None),
+        cache=HeadKVCache(key, value, None, torch.arange(tokens, device="cuda")),
+        query_dtype=torch.float16,
+        return_kv=False,
+        solution="triton",
+        override=None,
+    )
+    assert bytes_equal(key.flatten(1), expected)
+    assert bytes_equal(value.flatten(1), v)

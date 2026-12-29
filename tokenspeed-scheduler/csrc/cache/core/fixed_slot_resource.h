@@ -114,7 +114,7 @@ public:
         const auto size = std::max(slot.bytes, sizeof(FreeSlot));
         constexpr auto kMaxBytes = std::numeric_limits<std::size_t>::max();
         FatalCheck(size <= kMaxBytes - (storage_alignment_ - 1), "a slot's size overflows");
-        stride_ = (size + storage_alignment_ - 1) / storage_alignment_ * storage_alignment_;
+        stride_ = CeilDiv(size, storage_alignment_) * storage_alignment_;
         FatalCheck(stride_ <= kMaxBytes / slots_per_chunk, "a slot chunk's size overflows");
     }
     // Containers keep a pointer to their resource, and their nodes live in

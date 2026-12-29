@@ -24,7 +24,6 @@ TokenSpeed's block-scaled MoE routes, at each geometry."""
 
 from __future__ import annotations
 
-import socket
 from datetime import timedelta
 
 import pytest
@@ -35,7 +34,7 @@ from tokenspeed_kernel.numerics.torch.quantization import (
     dequantize_nvfp4_blocks,
     fake_quantize_block_scaled_nvfp4,
 )
-from utils import is_cdna4
+from utils import file_rendezvous, is_cdna4
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
@@ -58,6 +57,7 @@ from tokenspeed_kernel.ops.moe._triton.common import _routing  # noqa: E402
 from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
 from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.moe.block_scaled import (  # noqa: E402
+    GLUON_BLOCK_SCALED_ROUTES_MM_OPTIONS,
     gluon_block_scaled_moe_routes_mm_gfx950,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule  # noqa: E402
@@ -84,6 +84,16 @@ SMALL_ROWS = [(1, 1), (8, 8), (16, 8), (32, 8), (64, 8)]
 HALF_ROWS = [(1, 1), (4, 4), (8, 4), (16, 4), (32, 4), (64, 4)]
 CASES = [(SMALL, r, c) for r, c in SMALL_ROWS] + [(HALF, r, c) for r, c in HALF_ROWS]
 IDS = [f"h{dims.hidden}-r{rows}-c{chain}" for dims, rows, chain in CASES]
+# The one-GPU stage tests leave out the row counts whose tiles and swiglu
+# placement (8 tasks a row from CTA 128: within the grid up to 16 rows, a
+# wrap at 32, two rounds at 64) a kept count already takes: Small's 32
+# rows, the half width's 8 and 16.
+STAGE_CASES = [
+    case
+    for case in CASES
+    if (case[0], case[1]) not in ((SMALL, 32), (HALF, 8), (HALF, 16))
+]
+STAGE_IDS = [f"h{dims.hidden}-r{rows}-c{chain}" for dims, rows, chain in STAGE_CASES]
 RANK = 1
 
 
@@ -221,6 +231,7 @@ def _regular_expert_mm(local, x, xa, bank, ids, per_token):
         num_warps=4,
         num_stages=2,
         enable_fp_fusion=False,
+        **GLUON_BLOCK_SCALED_ROUTES_MM_OPTIONS,
     )
     return y.float().cpu()
 
@@ -273,7 +284,7 @@ def _swiglu(gu, gamma):
     )
 
 
-@pytest.mark.parametrize("dims,rows,chain", CASES, ids=IDS)
+@pytest.mark.parametrize("dims,rows,chain", STAGE_CASES, ids=STAGE_IDS)
 def test_expert_stages_match_tokenspeed_routes(dims, rows, chain):
     g = torch.Generator().manual_seed(rows)
     plan = ip.local_layer_plan(dims, rows, chain, "nvfp4", False, False).only(
@@ -415,7 +426,7 @@ def _swiglu_kernel(scratch, step, PLAN: gl.constexpr, RANK: gl.constexpr):
         )
 
 
-@pytest.mark.parametrize("dims,rows,chain", CASES, ids=IDS)
+@pytest.mark.parametrize("dims,rows,chain", STAGE_CASES, ids=STAGE_IDS)
 def test_swiglu_equals_regular_swiglu(dims, rows, chain):
     """``swiglu`` on gate / up values of a trained layer's range (both caps'
     polynomial and exponential tanh branches, saturated sigmoids, zeros of
@@ -551,11 +562,11 @@ def _fold_inputs(dims, rows):
     return ids.int(), outs
 
 
-def _fold_worker(rank, port, dims, rows, chain):
+def _fold_worker(rank, init_method, dims, rows, chain):
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=WORLD,
         timeout=timedelta(seconds=300),
@@ -698,7 +709,7 @@ def _fold_worker(rank, port, dims, rows, chain):
 def test_expert_fold_exchange_folds_slots_then_ranks(dims, rows, chain):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_fold_worker, args=(port, dims, rows, chain), nprocs=WORLD, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _fold_worker, args=(init_method, dims, rows, chain), nprocs=WORLD, join=True
+        )

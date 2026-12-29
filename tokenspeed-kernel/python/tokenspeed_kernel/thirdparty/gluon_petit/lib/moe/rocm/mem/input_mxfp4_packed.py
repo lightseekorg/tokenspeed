@@ -16,8 +16,8 @@ from tokenspeed_kernel._triton import gl as l
 
 
 class PackedInputState(NamedTuple):
-    workspace_: object
-    activation_offset_: object
+    # A buffer resource over the tile's kGroupM token rows.
+    rows_: object
     m_: object
     values_offset_vec_: object
     scale_tile_: object
@@ -85,10 +85,11 @@ class MxFp4InputPacked(DeviceTemplate):
         assert self.kPaddedScaleBytes == self.kScaleTiles * 8
 
     @device_method
-    def Initialize(self, workspace, rank, pool_row, m, Workspace: l.constexpr):
+    def Initialize(self, rows, m):
+        """Read the ``m`` valid rows of a tile from ``rows``, a buffer resource
+        over its kGroupM token rows of kRowStride bytes."""
         return PackedInputState(
-            workspace,
-            Workspace.L1TokenBufferOffset(rank, pool_row),
+            rows,
             m,
             l.full((), 0, l.uint32),
             l.full((), 0, l.uint32),
@@ -107,9 +108,7 @@ class MxFp4InputPacked(DeviceTemplate):
                 state.values_offset_vec_ + source_row_vec
             ) * self.kScaleBlockSize
             actual = (
-                state.activation_offset_
-                + row * self.kRowStride
-                + (state.values_offset_vec_ + source_row_vec) * 16
+                row * self.kRowStride + (state.values_offset_vec_ + source_row_vec) * 16
             )
             offset = l.where(
                 (row < state.m_) & (first_element < self.kHiddenSize),
@@ -117,7 +116,7 @@ class MxFp4InputPacked(DeviceTemplate):
                 0xFFFFFFFF,
             )
             BufferResource.LoadLds(
-                state.workspace_,
+                state.rows_,
                 shm_x + dst_idx * 4,
                 offset,
                 0,
@@ -127,8 +126,7 @@ class MxFp4InputPacked(DeviceTemplate):
                 predicate=linear < self.kAsyncVecsPerWarp,
             )
         return PackedInputState(
-            state.workspace_,
-            state.activation_offset_,
+            state.rows_,
             state.m_,
             state.values_offset_vec_ + self.kGroupDim // self.kScaleBlockSize,
             state.scale_tile_,
@@ -185,8 +183,7 @@ class MxFp4InputPacked(DeviceTemplate):
     @device_method
     def AdvanceScaleStep(self, state):
         return PackedInputState(
-            state.workspace_,
-            state.activation_offset_,
+            state.rows_,
             state.m_,
             state.values_offset_vec_,
             state.scale_tile_ + 1,
@@ -202,9 +199,6 @@ class MxFp4InputPacked(DeviceTemplate):
         kLoadIterations: l.constexpr = (
             self.kScaleVectorsPerStage + kVectorsPerIteration - 1
         ) // kVectorsPerIteration
-        scales = BufferResource.WithRange(
-            state.workspace_, state.activation_offset_ + self.kGroupM * self.kRowStride
-        )
         for load in l.static_range(kLoadIterations):
             local_vector = wave_in_stage * 64 + wtid + load * kVectorsPerIteration
             stage_word = local_vector * 4
@@ -212,12 +206,7 @@ class MxFp4InputPacked(DeviceTemplate):
             vector = stage * self.kScaleVectorsPerStage + local_vector
             row = vector // self.kScaleVectorsPerRow
             row_vector = vector - row * self.kScaleVectorsPerRow
-            src = (
-                state.activation_offset_
-                + self.kValueBytes
-                + row * self.kRowStride
-                + row_vector * 16
-            )
+            src = self.kValueBytes + row * self.kRowStride + row_vector * 16
             if (load + 1) * kVectorsPerIteration <= self.kScaleVectorsPerStage:
                 active = True
             else:
@@ -225,7 +214,7 @@ class MxFp4InputPacked(DeviceTemplate):
             # An out-of-range buffer load still writes zeros to LDS. Inactive
             # lanes must not issue an LDS write beyond this stage's scales.
             BufferResource.LoadLds(
-                scales,
+                state.rows_,
                 lds,
                 src,
                 0,

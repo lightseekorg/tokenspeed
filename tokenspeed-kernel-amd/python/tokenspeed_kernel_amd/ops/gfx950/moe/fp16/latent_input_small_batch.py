@@ -37,7 +37,6 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import (
-    cdna4_async_copy,
     compile_ahead,
     gl,
     gluon,
@@ -223,28 +222,32 @@ def gluon_latent_input_small_batch_gfx950(
     gl.static_assert(num_k >= NBUF - 1)
 
     for s in gl.static_range(NBUF - 1):
-        cdna4_async_copy.buffer_load_to_shared(
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
             smem_a.index(s), a_base, a_offsets, mask=token_mask[:, None]
         )
-        cdna4_async_copy.buffer_load_to_shared(smem_b.index(s), b_base, b_offsets)
-        cdna4_async_copy.commit_group()
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
+            smem_b.index(s), b_base, b_offsets
+        )
+        gl.amd.cdna4.async_copy.commit_group()
         a_base += BLOCK_K
         b_base += BLOCK_K
     for k in range(0, num_k - (NBUF - 1)):
         g_idx = (k + NBUF - 1) % NBUF
-        cdna4_async_copy.buffer_load_to_shared(
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
             smem_a.index(g_idx), a_base, a_offsets, mask=token_mask[:, None]
         )
-        cdna4_async_copy.buffer_load_to_shared(smem_b.index(g_idx), b_base, b_offsets)
-        cdna4_async_copy.commit_group()
-        cdna4_async_copy.wait_group(NBUF - 1)
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
+            smem_b.index(g_idx), b_base, b_offsets
+        )
+        gl.amd.cdna4.async_copy.commit_group()
+        gl.amd.cdna4.async_copy.wait_group(NBUF - 1)
         a = smem_a.index(k % NBUF).load(dot_a_layout)
         b = smem_b.index(k % NBUF).load(dot_b_layout)
         acc = gl.amd.cdna4.mfma(a, b, acc)
         a_base += BLOCK_K
         b_base += BLOCK_K
     for t in gl.static_range(NBUF - 1):
-        cdna4_async_copy.wait_group(NBUF - 2 - t)
+        gl.amd.cdna4.async_copy.wait_group(NBUF - 2 - t)
         l_idx = (num_k - (NBUF - 1) + t) % NBUF
         a = smem_a.index(l_idx).load(dot_a_layout)
         b = smem_b.index(l_idx).load(dot_b_layout)

@@ -35,6 +35,7 @@ pub mod landing;
 pub mod layout;
 pub mod net;
 pub mod push;
+mod push_stream;
 pub mod read;
 pub mod registered;
 pub mod servicer;
@@ -58,6 +59,20 @@ use self::{
     landing::Timeouts, net::PeerNet, push::PagePusher, read::PageReader, servicer::empty_event,
 };
 const READ_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(4).unwrap();
+// Fallback teardown budget used by `Reads::drop`; `ts-host` seals and drains
+// peer reads before drop so cancel-freeze grace does not spuriously quarantine.
+const SHUTDOWN_BUDGET: Duration = Duration::from_secs(2);
+
+fn join_before(worker: thread::JoinHandle<()>, deadline: Instant) -> bool {
+    while !worker.is_finished() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        thread::sleep(remaining.min(Duration::from_millis(1)));
+    }
+    worker.join().is_ok()
+}
 
 /// Data-transfer endpoints owned by this member's peer read workers.
 pub struct PeerTransfers {
@@ -85,6 +100,12 @@ pub struct RegistrationGeometry {
 
 /// Owns the native transport of a peer that follows KV memory transitions.
 pub trait Registration: Send {
+    /// Complete transport setup after every member has registered and before
+    /// publishing any layout. Called collectively across the memory domain.
+    fn preconnect(&mut self, _mesh: &mut Mesh, _domain: &Group) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Retire the old registrations while their memory is still mapped.
     fn release(&mut self) -> Result<(), String>;
     /// Register the restored arena under a fresh native session.
@@ -110,7 +131,7 @@ pub struct PeerSettings {
     pub weight_version: String,
     /// The waits a landing allows itself.
     pub timeouts: Timeouts,
-    /// How long a holder keeps a lease's record past its last request.
+    /// Kept for settings compatibility. Registered offers use their own deadlines.
     pub record_lifetime: Duration,
 }
 
@@ -165,7 +186,7 @@ pub enum PeerError {
 pub struct PeerRound {
     /// The agreed peer clock.
     pub now_us: i64,
-    /// The holder's changes first, then the reader's answers and landings.
+    /// Reader feedback in agreed order. The offer protocol applies holder votes separately.
     pub events: Vec<PeerEventView>,
     /// Confirmed remote intervals for per-request usage attribution.
     pub landed: Vec<(String, i32, i32)>,
@@ -174,6 +195,25 @@ pub struct PeerRound {
 }
 
 impl PeerRound {
+    fn only_landings(&self) -> bool {
+        !self.events.is_empty()
+            // A sibling reservation start only updates admission timing. The
+            // gate records it together with these completions after publish.
+            && self.decisions.iter().all(|(_, reason)| *reason == "landing")
+            && self.events.len() == self.landed.len()
+            && self
+                .events
+                .iter()
+                .zip(&self.landed)
+                .all(|(e, (rid, start, end))| {
+                    e.kind == PeerEventKind::FetchDone
+                        && &e.request_id == rid
+                        && *start >= 0
+                        && start < end
+                        && e.num_tokens == *end
+                })
+    }
+
     fn has_feedback(&self) -> bool {
         !self.events.is_empty() || !self.decisions.is_empty() || !self.landed.is_empty()
     }
@@ -399,6 +439,12 @@ fn start_endpoint(
                             if let Err(error) = net.versioned(&to, &reply) {
                                 tracing::warn!(to, %error, "peer layout reply not sent");
                             }
+                        } else {
+                            tracing::debug!(
+                                bytes = payload.len(),
+                                version = payload.get(1),
+                                "dropped unrecognized or cross-version peer layout request"
+                            );
                         }
                         continue;
                     }
@@ -415,6 +461,13 @@ fn start_endpoint(
                                     queue.push_back((Instant::now(), message));
                                     versioned_wake.notify();
                                 }
+                            } else {
+                                tracing::debug!(
+                                    kind = ?kind,
+                                    bytes = payload.len(),
+                                    version = payload.get(1),
+                                    "dropped unrecognized or cross-version peer v1 frame"
+                                );
                             }
                         }
                         continue;
@@ -457,5 +510,52 @@ mod tests {
             worker.thread().unpark();
             assert_eq!(received.unwrap(), 17);
         });
+    }
+}
+
+#[cfg(test)]
+mod gate_batch_checks {
+    use super::*;
+
+    pub(super) fn done(rid: &str) -> PeerRound {
+        let mut b = PeerRound::default();
+        let mut e = servicer::empty_event();
+        e.kind = PeerEventKind::FetchDone;
+        e.request_id = rid.to_string();
+        e.num_tokens = 8;
+        b.events.push(e);
+        b.landed.push((rid.to_string(), 0, 8));
+        b
+    }
+
+    #[test]
+    fn complete_acks_may_publish_together() {
+        let mut starts = PeerRound::default();
+        assert!(!starts.only_landings());
+        starts.decisions.push(("sibling".to_owned(), "landing"));
+        assert!(!starts.only_landings());
+        let mut b = done("one");
+        assert!(b.only_landings());
+        let mut c = done("two");
+        b.events.append(&mut c.events);
+        b.landed.append(&mut c.landed);
+        assert!(b.only_landings());
+        b.landed.swap(0, 1);
+        assert!(!b.only_landings());
+    }
+
+    #[test]
+    fn mixed_or_failed_batches_stay_at_the_head() {
+        let mut b = done("one");
+        b.decisions.push(("two".to_owned(), "lookup_miss"));
+        assert!(!b.only_landings());
+        b.decisions.clear();
+        b.events[0].num_tokens = 0;
+        assert!(!b.only_landings());
+        b.events[0].num_tokens = 8;
+        b.events[0].kind = PeerEventKind::FetchFrozen;
+        assert!(!b.only_landings());
+        b.events.push(servicer::empty_event());
+        assert!(!b.only_landings());
     }
 }

@@ -27,18 +27,18 @@ precomputed top-k."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from contextlib import AbstractContextManager, nullcontext
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import NamedTuple, Optional
 
 import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options
+from tokenspeed_kernel_amd._scratch import device_constant
 from tokenspeed_kernel_amd._triton import triton
 from tokenspeed_kernel_amd.ops.gfx950.moe._common import (
     FnSpecs,
     FusedActivation,
     RaggedTensorMetadata,
-    swiglu_fn,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused._common import (
     _extract_gluon_raw_s,
@@ -56,6 +56,7 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.quantize import (
     _dynamic_fp8_quantize,
     _quantize_mxfp4_activation,
     fp8_quantize,
+    quantize_mxfp4_sorted_scale,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.routing import (
     _ROUTING_METHOD_RENORMALIZE,
@@ -83,6 +84,7 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.routing import (
     gluon_route_supported,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.tuning import (
+    _LOCAL_ROUTE_MAP_ROWS,
     _ROUTE_TILE_MAX_M,
     _RouteTileConfig,
     _select_direct_stage1_prefetch_tiles,
@@ -104,6 +106,9 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.warp_decode import (
     _warp_decode_sorted_stage1_splitk_kernel,
     _warp_decode_sorted_stage2_fp8_mxfp4_kernel,
     _warp_decode_stage2_fp8_mxfp4_kernel,
+)
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.moe_sorting import (
+    single_chunk_histogram_tile,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.n16_weights import n16_mxfp4_shape
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage1 import (
@@ -129,9 +134,35 @@ _DEFAULT_SWIGLU_BETA = 1.0
 
 
 _DEFAULT_SWIGLU_ACT = FusedActivation(
-    FnSpecs("swiglu", swiglu_fn, ("alpha", "limit", "beta"), reduction_n=2),
+    FnSpecs("swiglu"),
     (_DEFAULT_SWIGLU_ALPHA, _DEFAULT_SWIGLU_LIMIT, _DEFAULT_SWIGLU_BETA),
 )
+
+
+# Module state because the launch has to cross the runtime's MoE layer and the
+# kernel interface, which take no per-call callbacks. Each
+# between_package_prefill_stages block adds and removes only its own launch.
+_BETWEEN_PACKAGE_PREFILL_STAGES: list[Callable[[], None]] = []
+
+
+@contextmanager
+def between_package_prefill_stages(launch: Callable[[], None]) -> Iterator[None]:
+    """Launch ``launch`` once, between the next package prefill's GEMMs.
+
+    The calling stream runs it after the gate/up GEMM and before the down
+    GEMM of the first package prefill inside the block, or on leaving the
+    block if none ran there.
+    """
+    _BETWEEN_PACKAGE_PREFILL_STAGES.append(launch)
+    try:
+        yield
+    except BaseException:
+        if launch in _BETWEEN_PACKAGE_PREFILL_STAGES:
+            _BETWEEN_PACKAGE_PREFILL_STAGES.remove(launch)
+        raise
+    if launch in _BETWEEN_PACKAGE_PREFILL_STAGES:
+        _BETWEEN_PACKAGE_PREFILL_STAGES.remove(launch)
+        launch()
 
 
 def _swiglu_activation(alpha: float, limit: float, beta: float) -> FusedActivation:
@@ -142,7 +173,7 @@ def _swiglu_activation(alpha: float, limit: float, beta: float) -> FusedActivati
     ):
         return _DEFAULT_SWIGLU_ACT
     return FusedActivation(
-        FnSpecs("swiglu", swiglu_fn, ("alpha", "limit", "beta"), reduction_n=2),
+        FnSpecs("swiglu"),
         (float(alpha), float(limit), float(beta)),
     )
 
@@ -282,8 +313,10 @@ _DIRECT_STAGE2_BLOCK_K = 128
 
 # Key: hidden width, intermediate width, global experts, top-k. Finalized
 # decode up to this many rows takes the direct path with the slot-parallel
-# stage 2, whose short K keeps the per-token top-k chain latency bound.
-_SLOT_PARALLEL_DIRECT_DECODE_MAX_M = {(5120, 576, 384, 6): 32}
+# stage 2, whose short K keeps the per-token top-k chain latency bound. The
+# direct path reloads an expert's weights for every route to it, so the
+# sorted path wins from two DeepSeek V4.1 verify blocks (12 rows) on.
+_SLOT_PARALLEL_DIRECT_DECODE_MAX_M = {(5120, 576, 384, 6): 6}
 
 
 def _select_direct_stage2_tiles(
@@ -315,7 +348,6 @@ def _select_direct_stage2_tiles(
     return block_n, block_k
 
 
-_SITU_INTERMEDIATE_SCALES: dict[tuple[torch.device, float], torch.Tensor] = {}
 _A8W4_STAGE1_NUM_BUFFERS = 2
 _A8W4_STAGE2_NUM_WARPS = 1
 # 2..16-row route-direct batches run repeated experts once (verify routes overlap ~28%).
@@ -363,12 +395,12 @@ def _use_a8w4_combined_topk(num_tokens: int, fuse_shared_down: bool) -> bool:
 
 
 def _situ_intermediate_scale(device: torch.device, max_abs: float) -> torch.Tensor:
-    key = (device, max_abs)
-    scale = _SITU_INTERMEDIATE_SCALES.get(key)
-    if scale is None:
-        scale = torch.tensor([max_abs / 448.0], dtype=torch.float32, device=device)
-        _SITU_INTERMEDIATE_SCALES[key] = scale
-    return scale
+    """The FP8 scale ``[1]`` that maps ``max_abs`` to E4M3's largest value."""
+    return device_constant(
+        ("situ_intermediate_scale", max_abs),
+        device,
+        lambda: torch.full((1,), max_abs / 448.0, dtype=torch.float32, device=device),
+    )
 
 
 def _situ_package_prefill(
@@ -794,6 +826,7 @@ def gluon_mxfp4_fp8_precomputed_situ(
             out=out,
             runtime_rows=False,
             deterministic_order=False,
+            single_chunk=False,
         )
     if use_sorted_route_tiles:
         inter = torch.empty(
@@ -2106,6 +2139,44 @@ def _package_prefill_reduces(
     return rows > (2048 if activation_format == "e2m1" else 64)
 
 
+def _package_fused_scale_routes(activation_format: str, routes: int) -> bool:
+    """Whether BF16 input of ``routes`` routes takes the sorted-scale quantize.
+
+    Decode-sized E2M1 calls, up to 8192 routes.
+    """
+    return activation_format == "e2m1" and 0 < routes <= 8192
+
+
+def _package_single_chunk_sort(routes: int) -> bool:
+    """Whether the staged sort runs as one chunk.
+
+    The one-program histogram stays faster than the chunked sort through
+    3072 routes.
+    """
+    return routes <= 3072
+
+
+def _package_fuses_activation_scale(
+    hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+    x_quantized: tuple[torch.Tensor, torch.Tensor] | None,
+    activation_format: str,
+    routes: int,
+) -> bool:
+    """Whether one launch quantizes the tokens into sorted-route scales.
+
+    Decode-sized E2M1 calls with BF16 input (_package_fused_scale_routes):
+    the launch quantizes the tokens and writes their scales at every route's
+    sorted slot, which the sort records.
+    """
+    return (
+        x_quantized is None
+        and not isinstance(hidden_states, tuple)
+        and hidden_states.dtype == torch.bfloat16
+        and hidden_states.stride(1) == 1
+        and _package_fused_scale_routes(activation_format, routes)
+    )
+
+
 def _package_prefill_row_representatives(
     min_rows: int,
     max_rows: int,
@@ -2116,12 +2187,16 @@ def _package_prefill_row_representatives(
 ) -> tuple[int, ...]:
     """One row count per distinct package prefill compile variant.
 
-    Tiles, sorting mode and the stage-2 reduction follow the row count, and
-    Triton keys runtime integers on divisibility by 16; any row count in
+    Tiles, weight cache policy, sorting mode, BF16 quantization with its one-chunk
+    sort and histogram tile, and the stage-2 reduction follow the row count,
+    and Triton keys runtime integers on divisibility by 16; any row count in
     ``[min_rows, max_rows]`` reuses one of the returned rows' binaries.
     """
     representatives = {}
     for rows in range(max(min_rows, _PACKAGE_PREFILL_MIN_M), max_rows + 1):
+        routes = rows * config_args["top_k"]
+        fused_scale = _package_fused_scale_routes(activation_format, routes)
+        single_chunk = fused_scale and _package_single_chunk_sort(routes)
         variant = (
             _select_grouped_moe_config(
                 rows, activation_format=activation_format, **config_args
@@ -2130,6 +2205,8 @@ def _package_prefill_row_representatives(
                 rows, activation_format=activation_format, is_ep_shard=is_ep_shard
             ),
             rows % 16 == 0,
+            fused_scale,
+            single_chunk_histogram_tile(routes) if single_chunk else None,
         )
         representatives.setdefault(variant, rows)
     return tuple(sorted(representatives.values()))
@@ -2257,6 +2334,7 @@ def _maybe_gluon_package_mxfp4_prefill(
     deferred_out: torch.Tensor | None = None,
     force_reduce: bool | None = None,
     activation_format: str = "e2m1",
+    out_addend: Callable[[torch.Tensor | None], torch.Tensor] | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, None, torch.Tensor] | None:
     """Dispatch into the dedicated gfx950 block-ragged prefill package.
 
@@ -2270,6 +2348,11 @@ def _maybe_gluon_package_mxfp4_prefill(
     (``M >= _PACKAGE_PREFILL_MIN_M``) and the weights are a gdot128 bank (the
     preprocessor attaches zero-copy aliases of its storage) or an N16 bank
     (viewed here, also without copying). N16 banks take E2M1 activations only.
+
+    ``out_addend`` is ``gluon_mxfp_precomputed_mxfp4_fused_moe``'s: the
+    atomic down GEMM adds onto the rows ``out_addend(out)`` leaves in the
+    caller's ``out``; a reducing down GEMM, or an ``out`` the sort does not
+    take, gets ``out_addend(None)`` added afterwards.
     """
     n_tokens, hidden_dim, device, _ = _mxfp4_input_metadata(hidden_states)
     if n_tokens < _PACKAGE_PREFILL_MIN_M:
@@ -2281,9 +2364,8 @@ def _maybe_gluon_package_mxfp4_prefill(
             "package prefill activation_format must be e2m1 or e4m3, "
             f"got {activation_format}"
         )
-    if (
-        x_quantized is not None or isinstance(hidden_states, tuple)
-    ) and activation_format != "e2m1":
+    prequantized = x_quantized is not None or isinstance(hidden_states, tuple)
+    if prequantized and activation_format != "e2m1":
         raise ValueError("prequantized package input must use the E2M1 format")
     operands = _package_prefill_operands(
         w13_weight, w2_weight, w13_mx_scale, w2_mx_scale
@@ -2408,6 +2490,29 @@ def _maybe_gluon_package_mxfp4_prefill(
         swiglu_args=(swiglu_alpha, swiglu_limit, swiglu_beta),
         situ_linear_beta=situ_linear_beta,
     )
+    fuse_scale = _package_fuses_activation_scale(
+        hidden_states, x_quantized, activation_format, n_tokens * top_k
+    )
+    # The atomic stage 2 accumulates into out; the fused quantize zeroes it,
+    # unless the addend is to fill it.
+    accumulate = (
+        out_addend is not None and out is not None and do_finalize and not force_reduce
+    )
+    zero_out = fuse_scale and do_finalize and not force_reduce and not accumulate
+    # Scatter already knows which input slots this rank owns.
+    local_route_map = None
+    shape = (hidden_dim, inter_dim, n_experts, global_num_experts, top_k)
+    if (
+        not do_finalize
+        and config.wide_tiles
+        and b_layout == B_LAYOUT_GDOT128.value
+        and prequantized
+        and n_tokens in _LOCAL_ROUTE_MAP_ROWS.get(shape, ())
+    ):
+        local_route_map = torch.empty(
+            n_tokens * top_k, device=device, dtype=torch.int32
+        )
+    destination = out
     routes, q_inter, stage2_scale, out = _package_prefill_gate_up(
         hidden_states,
         x_quantized,
@@ -2427,8 +2532,16 @@ def _maybe_gluon_package_mxfp4_prefill(
         intermediate_scale=None,
         output_k=_package_stage2_k(package_w2_scale),
         deterministic_order=False,
+        local_route_map=local_route_map,
         out=out,
+        fuse_scale=fuse_scale,
+        zero_out=zero_out,
     )
+    if _BETWEEN_PACKAGE_PREFILL_STAGES:
+        _BETWEEN_PACKAGE_PREFILL_STAGES.pop()()
+    accumulate = accumulate and out is destination
+    if accumulate:
+        out_addend(out)
     stage2_out = _package_prefill_down(
         q_inter,
         stage2_scale,
@@ -2444,14 +2557,19 @@ def _maybe_gluon_package_mxfp4_prefill(
         initialize_unowned_routes=do_finalize or activation_format != "e2m1",
         activation_format=activation_format,
         logical_k=inter_dim,
+        out_initialized=zero_out or accumulate,
+        weight_nt=config.weight_nt,
     )
+    if out_addend is not None and not accumulate:
+        out.add_(out_addend(None))
     if not do_finalize:
-        from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.routing import (
-            gluon_local_route_map,
-        )
+        if local_route_map is None:
+            from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.routing import (
+                gluon_local_route_map,
+            )
 
-        expanded_idx = gluon_local_route_map(topk_ids, expert_start, n_experts)
-        return stage2_out, None, expanded_idx
+            local_route_map = gluon_local_route_map(topk_ids, expert_start, n_experts)
+        return stage2_out, None, local_route_map
     return out
 
 
@@ -2505,11 +2623,19 @@ def _package_prefill_gate_up(
     intermediate_scale: torch.Tensor | None,
     output_k: int,
     deterministic_order: bool,
+    local_route_map: torch.Tensor | None,
     out: torch.Tensor | None,
+    fuse_scale: bool,
+    zero_out: bool,
 ) -> tuple[MXFP4SortedRoutes, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Sort routes and run the gate/up GEMM into sorted block-scaled rows.
 
-    ``b_layout`` names the W13 bank layout (``B_LAYOUT_*``).
+    ``b_layout`` names the W13 bank layout (``B_LAYOUT_*``). With
+    ``fuse_scale`` (``_package_fuses_activation_scale``) one launch quantizes
+    the tokens into sorted-route scales, and the sort runs as one chunk where
+    ``_package_single_chunk_sort`` selects it; with ``zero_out`` that launch
+    also zeroes ``out``. For prequantized inputs, ``local_route_map``
+    asks the scatter to record each owned route's original input slot.
     """
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.moe_sorting import (
         gluon_moe_sorting,
@@ -2528,6 +2654,11 @@ def _package_prefill_gate_up(
     top_k = int(topk_ids.shape[1])
     n_experts = int(package_w13.shape[0])
     sort_block_m = config.block_m
+    route_rank = (
+        torch.empty((n_tokens * top_k,), dtype=torch.int32, device=device)
+        if fuse_scale
+        else None
+    )
     # A single route chunk fuses the short-prefill histogram and prefix scan.
     # Larger prefills retain chunk ordering for the stage-1 activation gather.
     sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, out = (
@@ -2543,6 +2674,10 @@ def _package_prefill_gate_up(
             deterministic_order=deterministic_order,
             expert_start=expert_start,
             out=out,
+            single_chunk=(fuse_scale or local_route_map is not None)
+            and _package_single_chunk_sort(n_tokens * top_k),
+            route_rank=route_rank,
+            local_route_map=local_route_map,
         )
     )
 
@@ -2555,6 +2690,15 @@ def _package_prefill_gate_up(
             hidden_states,
             sorted_ids,
             num_valid_ids,
+        )
+    elif fuse_scale:
+        q_hidden, stage1_scale = quantize_mxfp4_sorted_scale(
+            hidden_states,
+            route_rank,
+            sorted_ids,
+            num_valid_ids,
+            top_k,
+            out if zero_out else None,
         )
     else:
         q_hidden, q_hidden_scale = _resolve_mxfp4_activation(
@@ -2603,7 +2747,6 @@ def _package_prefill_gate_up(
     invoke_gluon_mxfp4_moe_stage1(
         q_hidden,
         package_w13.view(torch.uint8),
-        None,
         sorted_ids,
         sorted_expert_ids,
         num_valid_ids,
@@ -2613,6 +2756,7 @@ def _package_prefill_gate_up(
         a1_scale=stage1_scale,
         block_m=sort_block_m,
         num_warps=config.stage1_num_warps,
+        weight_nt=config.weight_nt,
         wide_tile=_stage1_wide_tile(
             config.wide_tiles,
             sort_block_m,
@@ -2665,10 +2809,14 @@ def _package_prefill_down(
     initialize_unowned_routes: bool,
     activation_format: str,
     logical_k: int,
+    out_initialized: bool,
+    weight_nt: bool | None = None,
 ) -> torch.Tensor:
     """Run the down GEMM over sorted block-scaled rows.
 
-    ``b_layout`` names the W2 bank layout (``B_LAYOUT_*``).
+    ``b_layout`` names the W2 bank layout (``B_LAYOUT_*``). ``out_initialized``
+    says an atomic stage 2's ``out`` already holds its base rows, zeros or an
+    ``out_addend``'s rows, which the atomic adds accumulate onto.
     """
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage2 import (
         invoke_gluon_mxfp4_moe_stage2_1x2,
@@ -2682,7 +2830,6 @@ def _package_prefill_down(
     # does not require a second sort or any metadata conversion.
     return invoke_gluon_mxfp4_moe_stage2_1x2(
         intermediate[:, : stage2_logical_k // inter_div],
-        None,
         package_w2.view(torch.uint8),
         routes.sorted_ids,
         routes.sorted_expert_ids,
@@ -2702,6 +2849,8 @@ def _package_prefill_down(
         force_reduce=force_reduce,
         input_sorted=True,
         a_format=activation_format,
+        out_initialized=out_initialized,
+        weight_nt=weight_nt,
         wide_tile=_stage2_wide_tile(
             routes.wide_tiles,
             routes.block_m,
@@ -2866,7 +3015,10 @@ def gluon_mxfp4_sorted_gate_up_gfx950(
         intermediate_scale=intermediate_scale,
         output_k=inter_dim,
         deterministic_order=True,
+        local_route_map=None,
         out=None,
+        fuse_scale=False,
+        zero_out=False,
     )
     return routes
 
@@ -2932,6 +3084,7 @@ def gluon_mxfp4_sorted_down_gfx950(
         initialize_unowned_routes=False,
         activation_format="e2m1",
         logical_k=k,
+        out_initialized=False,
     )
 
 
@@ -3145,6 +3298,7 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
     swiglu_beta: float = 1.0,
     out: torch.Tensor | None = None,
     deferred_out: torch.Tensor | None = None,
+    out_addend: Callable[[torch.Tensor | None], torch.Tensor] | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, None, torch.Tensor]:
     """Dispatch precomputed routes through dynamic A4W4 gfx950 experts.
 
@@ -3156,9 +3310,15 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
     ``out`` is the finalized ``[tokens, hidden]`` destination; with
     ``do_finalize=False``, ``deferred_out`` may be a contiguous BF16
     ``[tokens * top_k, hidden]`` route destination that overlaps no input.
+    ``out_addend`` produces rows added to the finalized output: the package
+    path's atomic down GEMM calls ``out_addend(out)`` after the gate/up GEMM
+    and adds onto the rows it leaves there; other paths add the tensor
+    ``out_addend(None)`` returns to their output.
     """
     if do_finalize and deferred_out is not None:
         raise ValueError("deferred_out requires do_finalize=False")
+    if out_addend is not None and not do_finalize:
+        raise ValueError("out_addend requires do_finalize=True")
     if not do_finalize and out is not None:
         raise ValueError("deferred routes take deferred_out, not out")
     rows, hidden_dim, device, _ = _mxfp4_input_metadata(hidden_states)
@@ -3253,6 +3413,8 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
         out=out if do_finalize else deferred_out,
     )
     if direct_out is not None:
+        if out_addend is not None:
+            direct_out.add_(out_addend(None))
         return direct_out
 
     package_out = _maybe_gluon_package_mxfp4_prefill(
@@ -3281,6 +3443,7 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
         global_num_experts=global_num_experts,
         out=out,
         deferred_out=deferred_out,
+        out_addend=out_addend,
     )
     if package_out is not None:
         return package_out
@@ -3300,7 +3463,7 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
         dtype=topk_weights.dtype,
     )
 
-    return _gluon_mxfp_dynamic_mxfp4_fused_moe_from_route(
+    routed = _gluon_mxfp_dynamic_mxfp4_fused_moe_from_route(
         hidden_states,
         w13_weight,
         w2_weight,
@@ -3319,6 +3482,9 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
         swiglu_beta=swiglu_beta,
         out=out,
     )
+    if out_addend is not None:
+        routed.add_(out_addend(None))
+    return routed
 
 
 def _gluon_mxfp_dynamic_mxfp4_fused_moe_from_route(
@@ -3344,7 +3510,7 @@ def _gluon_mxfp_dynamic_mxfp4_fused_moe_from_route(
     n_tokens = hidden_states.shape[0]
 
     act = FusedActivation(
-        FnSpecs("swiglu", swiglu_fn, ("alpha", "limit", "beta"), reduction_n=2),
+        FnSpecs("swiglu"),
         (swiglu_alpha, swiglu_limit, swiglu_beta),
     )
 

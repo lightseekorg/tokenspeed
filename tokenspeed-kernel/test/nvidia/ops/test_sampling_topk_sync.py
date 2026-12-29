@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Check radix publication with a delayed CTA, including graph replay."""
+"""Check candidate publication with a delayed CTA, including graph replay."""
 
 import shutil
 import subprocess
@@ -31,7 +31,7 @@ import pytest
 def topk_sync_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
     nvcc = shutil.which("nvcc")
     if nvcc is None:
-        pytest.skip("CUDA compiler is required for the native radix regression")
+        pytest.skip("CUDA compiler is required for the native Top-K regression")
     source = Path(__file__).with_name("sampling_topk_sync.cu")
     kernel = Path(__file__).resolve().parents[3]
     include = kernel / "python/tokenspeed_kernel/thirdparty/cuda/csrc/fused_topk_topp"
@@ -49,6 +49,7 @@ def topk_sync_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
             "-o",
             str(binary),
         ],
+        check=False,
         capture_output=True,
         text=True,
         timeout=180,
@@ -59,11 +60,12 @@ def topk_sync_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 @pytest.mark.parametrize("distribution", ["uniform", "boundary"])
 @pytest.mark.parametrize("mode", ["eager", "graph"])
-def test_topk_waits_for_histogram_writers(
+def test_topk_waits_for_candidate_writers(
     topk_sync_binary: Path, distribution: str, mode: str
 ) -> None:
     completed = subprocess.run(
         [str(topk_sync_binary), distribution, mode],
+        check=False,
         capture_output=True,
         text=True,
         timeout=60,

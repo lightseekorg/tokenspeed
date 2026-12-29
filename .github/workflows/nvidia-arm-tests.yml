@@ -18,7 +18,7 @@ on:
       - ".github/workflows/amd-mi450-tests.yml"
       - ".github/workflows/nvidia-b200-tests.yml"
       - ".github/workflows/nvidia-arm-tests.yml"
-      - ".github/workflows/run-ci-task-matrix.yml"
+      - ".github/actions/run-arc/**"
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     branches: [main]
@@ -35,7 +35,7 @@ on:
       - ".github/workflows/amd-mi450-tests.yml"
       - ".github/workflows/nvidia-b200-tests.yml"
       - ".github/workflows/nvidia-arm-tests.yml"
-      - ".github/workflows/run-ci-task-matrix.yml"
+      - ".github/actions/run-arc/**"
   workflow_dispatch:
     inputs:
       trigger:
@@ -80,7 +80,7 @@ jobs:
       install_tokenspeed_mla_from_source: ${{ steps.changes.outputs.install_tokenspeed_mla_from_source }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install scan dependency
         # pypi.org occasionally returns "Content-Type: Unknown" for the simple
@@ -140,7 +140,11 @@ jobs:
         if: steps.changes.outputs.should_run == 'true'
         env:
           TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS: ${{ vars.TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS }}
+          FULL_TESTS: ${{ steps.changes.outputs.full_tests }}
+          CI_TRIGGER: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.trigger || github.event_name == 'push' && 'post-submit' || 'per-commit' }}
         run: |
+          scan_args=()
+          if [ "$FULL_TESTS" = true ]; then scan_args+=(--full-tests); fi
           for stage in \
             unit:unit-test \
             model:model-test; do
@@ -149,8 +153,8 @@ jobs:
             matrix=$(python3 test/ci_system/pipeline.py scan \
               --root test/ci \
               --changed-files "$RUNNER_TEMP/tokenspeed-changed-files.txt" \
-              ${{ steps.changes.outputs.full_tests == 'true' && '--full-tests' || '' }} \
-              --trigger "${{ github.event_name == 'workflow_dispatch' && github.event.inputs.trigger || github.event_name == 'push' && 'post-submit' || 'per-commit' }}" \
+              "${scan_args[@]}" \
+              --trigger "$CI_TRIGGER" \
               --runner-group "nvidia-arm" \
               --workflow-stage "$workflow_stage" \
               --multi-node exclude)
@@ -161,6 +165,7 @@ jobs:
           done
 
   unit-test:
+    name: unit-test / ${{ matrix.name }} (${{ matrix.runner }})
     needs: scan
     if: |
       needs.scan.outputs.should_run == 'true' &&
@@ -175,14 +180,34 @@ jobs:
         github.event_name != 'pull_request' ||
         github.event.pull_request.draft == false
       )
-    uses: ./.github/workflows/run-ci-task-matrix.yml
-    with:
-      matrix: ${{ needs.scan.outputs.unit_matrix }}
-      install_tokenspeed_mla_from_source: ${{ needs.scan.outputs.install_tokenspeed_mla_from_source }}
-      b200_runner_label: ${{ vars.TOKENSPEED_B200_RUNNER_LABEL }}
-    secrets: inherit
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.scan.outputs.unit_matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ (matrix.name == 'ut-tokenspeed-kernel' || startsWith(matrix.name, 'ut-tokenspeed-kernel-part-')) && 90 || 60 }}
+    continue-on-error: ${{ matrix.optional }}
+    steps:
+      - name: Checkout CI actions
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - name: Run task
+        uses: ./.github/actions/run-arc
+        with:
+          name: ${{ matrix.name }}
+          config: ${{ matrix.config }}
+          runner: ${{ matrix.runner }}
+          type: ${{ matrix.type }}
+          workflow-stage: ${{ matrix.workflow_stage }}
+          changed-paths: ${{ matrix.changed_paths }}
+          install-tokenspeed-mla-from-source: ${{ needs.scan.outputs.install_tokenspeed_mla_from_source }}
+          hf-token: ${{ secrets.HF_TOKEN }}
+          b200-runner-label: ${{ vars.TOKENSPEED_B200_RUNNER_LABEL }}
 
   model-test:
+    name: model-test / ${{ matrix.name }} (${{ matrix.runner }})
     needs: [scan, unit-test]
     if: |
       !cancelled() &&
@@ -194,14 +219,32 @@ jobs:
         needs.scan.outputs.unit_has_tasks != 'true'
       ) &&
       needs.scan.outputs.model_has_tasks == 'true'
-    uses: ./.github/workflows/run-ci-task-matrix.yml
-    with:
-      matrix: ${{ needs.scan.outputs.model_matrix }}
-      install_tokenspeed_mla_from_source: ${{ needs.scan.outputs.install_tokenspeed_mla_from_source }}
-      b200_runner_label: ${{ vars.TOKENSPEED_B200_RUNNER_LABEL }}
-      # Self-hosted GB200 runners may wait for GPU locks before execution.
-      timeout_minutes: 120
-    secrets: inherit
+    # Self-hosted GB200 runners may wait for GPU locks before execution.
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.scan.outputs.model_matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    continue-on-error: ${{ matrix.optional }}
+    steps:
+      - name: Checkout CI actions
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - name: Run task
+        uses: ./.github/actions/run-arc
+        with:
+          name: ${{ matrix.name }}
+          config: ${{ matrix.config }}
+          runner: ${{ matrix.runner }}
+          type: ${{ matrix.type }}
+          workflow-stage: ${{ matrix.workflow_stage }}
+          changed-paths: ${{ matrix.changed_paths }}
+          install-tokenspeed-mla-from-source: ${{ needs.scan.outputs.install_tokenspeed_mla_from_source }}
+          hf-token: ${{ secrets.HF_TOKEN }}
+          b200-runner-label: ${{ vars.TOKENSPEED_B200_RUNNER_LABEL }}
 
   finish:
     if: |

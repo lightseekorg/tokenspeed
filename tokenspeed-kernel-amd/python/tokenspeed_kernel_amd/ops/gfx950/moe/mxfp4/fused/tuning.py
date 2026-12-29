@@ -34,7 +34,10 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused._common import (
     _SWIZZLE_K_S_INNER,
     _TCP_INFLIGHT_CAP_BYTES,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage1 import B_LAYOUT_GDOT128
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage1 import (
+    B_LAYOUT_GDOT128,
+    weights_read_once,
+)
 
 
 class _GroupedMoEConfig(NamedTuple):
@@ -53,6 +56,35 @@ class _GroupedMoEConfig(NamedTuple):
     use_minimum_route_chunks: bool
     runtime_rows: bool
     wide_tiles: bool
+    # Both warmup enumerators key on this configuration, including the
+    # cache policy even when the tile stays the same across its boundary.
+    weight_nt: bool = False
+
+
+# Finalized package prefill (precomputed routes, E2M1 activations), same key
+# and entries; rows outside every range keep the density-based fallback.
+_GROUPED_FINALIZE_MOE_CONFIGS = {
+    # DeepSeek-V4.1 at TP4: the target MoE (384 experts, top-6) and the
+    # DSpark draft MoE (128 experts, top-3). Four stage-1 warps on 32-row
+    # tiles beat the fallback's one-warp 16- and 32-row tiles at 10-896 rows
+    # on recorded decode routes.
+    **{
+        (5120, 576, 768, experts, experts, top_k): (
+            (
+                9,
+                max_rows,
+                _GroupedMoEConfig(
+                    32,
+                    4,
+                    use_minimum_route_chunks=False,
+                    runtime_rows=False,
+                    wide_tiles=False,
+                ),
+            ),
+        )
+        for experts, top_k, max_rows in ((384, 6, 2048), (128, 3, 1024))
+    },
+}
 
 
 def _stage1_wide_tile(
@@ -149,6 +181,14 @@ _GROUPED_MOE_CONFIGS = {
     )
     for local_experts in (32, 64)
 }
+
+# On the deferred EP4 wide GDOT128 path, one histogram with nine 256-route
+# scatter programs saved 4.04 us per layer (2.19%) through the owner reduction
+# on MI355X. This covers up to 36 eight-token verify blocks. At 289 rows a
+# tenth scatter program competes for the same atomic counters. Keep that
+# unmeasured schedule and other GEMM layouts on their existing sort.
+# Key: hidden, intermediate, local/global experts, top-k.
+_LOCAL_ROUTE_MAP_ROWS = {(4096, 4096, 64, 256, 8): range(257, 289)}
 
 # SiTU package prefill, same key and entries; rows outside every range keep the
 # density-based fallback.
@@ -534,24 +574,29 @@ def _select_grouped_moe_config(
             table = _GROUPED_MOE_CONFIGS
         elif situ_linear_beta is not None:
             table = _GROUPED_SITU_MOE_CONFIGS
+        elif do_finalize:
+            table = _GROUPED_FINALIZE_MOE_CONFIGS
     for min_rows, max_rows, config in table.get(shape, ()):
         if min_rows <= num_tokens <= max_rows:
-            return config
-    if activation_format == "e4m3":
-        return _GroupedMoEConfig(
-            32 if num_tokens <= 2048 else 64,
-            8,
+            break
+    else:
+        if activation_format == "e4m3":
+            block_m = 32 if num_tokens <= 2048 else 64
+            warps = 8
+        else:
+            block_m = _select_grouped_moe_block_m(num_tokens, top_k, num_experts)
+            warps = max(1, block_m // 32)
+        config = _GroupedMoEConfig(
+            block_m,
+            warps,
             use_minimum_route_chunks=False,
             runtime_rows=False,
             wide_tiles=False,
         )
-    block_m = _select_grouped_moe_block_m(num_tokens, top_k, num_experts)
-    return _GroupedMoEConfig(
-        block_m,
-        max(1, block_m // 32),
-        use_minimum_route_chunks=False,
-        runtime_rows=False,
-        wide_tiles=False,
+    # The sort drops nonlocal routes on EP ranks. Estimate density before
+    # filtering, using global routes and global experts for both stages.
+    return config._replace(
+        weight_nt=weights_read_once(num_tokens, top_k, num_experts, config.block_m)
     )
 
 
@@ -570,8 +615,8 @@ def package_prefill_row_families(
     Covers all-local experts with precomputed routes and E2M1 activations, as
     the sorted gate/up and down halves run them. Compile-time values follow
     the grouped configuration, the sort's route tile width, and the divisibility
-    by 16 that Triton keys on for the runtime route count. The token count
-    is not specialized on, so it does not split the families.
+    by 16 that Triton keys on for the runtime route count. The configuration
+    includes the row-dependent weight cache policy for both GEMMs.
     """
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.moe_sorting import route_chunks
 
@@ -610,11 +655,7 @@ def _effective_scale_load_mode(
     scale_block: int,
     has_x_scale: bool,
     has_w_scale: bool,
-    k: int | None = None,
-    x_format: str | None = None,
-    num_buffers: int | None = None,
 ) -> str:
-    del k, x_format, num_buffers
     if mode != "swizzle":
         return mode
     # CDNA4MXScaleLayout requires BLOCK_K_S >= 8 and BLOCK_{M,N} %
@@ -680,7 +721,6 @@ def _autotune_block(
     K: int,
     *,
     do_swiglu: bool = False,
-    ragged: bool = False,
     x_format: str = "e2m1",
     scale_load_mode: str = "transpose",
     slice_size: int | None = None,
@@ -697,7 +737,6 @@ def _autotune_block(
     Tiers off logical ``M`` and the per-expert ``slice_size`` hint;
     ``BLOCK_K`` must be a multiple of 128 (MFMA 16x16x128).
     """
-    del ragged
     is_fp8 = x_format == "e4m3"
     if slice_size is not None and slice_size <= 16:
         # tinny ragged decode

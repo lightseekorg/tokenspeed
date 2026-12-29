@@ -55,15 +55,16 @@ the chain the initial parents describe (`test_fresh_spec_is_the_chain`).
 ### One tree attention: the leaf's decode for the prefix, a small kernel for the tree
 
 Every row sees the committed prefix, and the 64-bit ancestor mask applies only
-to the last `W` keys (`W = N` for verify). The prefix is where the time goes at
-long context, so it runs on trtllm-gen's own decode kernel: a causal
+to the last `W` keys (`W = N` for verify). The prefix is where the time goes
+at long context, so it runs on trtllm-gen's own decode kernel: a causal
 `q_len = R` decode over the `P` committed keys with its base-2 log-sum-exp,
 which covers row `r`'s keys `[0, P - R + 1 + r)` (no head folding, so no limit
 on `R x group`). `tree_window_attention` attends the rest of each row (the
 prefix tail it missed and its masked window) and merges both in one Triton
-kernel. Verify runs it with `R = W = N`. Draft lanes run it with `R = K`
-over the `(S - 1) * K`-key lane window. There is no size-dependent second
-path.
+kernel. Verify runs it with `R = W = N`; a narrow verify (below) runs
+`R < N` rows over the same `W = N` window, whose keys `[R, N)` it masks out.
+Draft lanes run it with `R = K` over the `(S - 1) * K`-key lane window.
+There is no size-dependent second path.
 
 The `mha` leaf (the AMD path) runs the same cascade with a portable prefix
 half: the Triton decode, causal over `q_len = R` rows with its log-sum-exp
@@ -133,7 +134,8 @@ Draft trees use ReplaySSM like chains (on by default; staging a recurrent
 state per node and per layer grows with the tree, Qwen3.8: 3 MiB x 48 layers
 per node). Under ReplaySSM the verify
 never writes the state pool. The verify runs a GDN tree of 8 to 16 nodes
-(`GDN_TREE_VERIFY_CHUNKED_MIN_NODES`, `GDN_TREE_VERIFY_CHUNKED_MAX_NODES`) in
+(`GDN_TREE_VERIFY_CHUNKED_MIN_NODES`, `GDN_TREE_VERIFY_CHUNKED_MAX_NODES`; on
+gfx950 from 6 nodes, or 3 with bf16 q/k and state, up to 32) in
 the chunked form of the delta rule, every node at once with the ancestor mask
 in place of the causal one, and keeps no node states; it also writes each
 node's replay payload row (`[k | v | a | b]`) as it reads them, so that verify
@@ -182,7 +184,8 @@ writes draft-cache slot `frontier + (s - 1) * K + r` through the attention
 prologue (`publish_draft_step_locations` with `K` tokens per request), like the
 chain's draft steps (`(S - 1) * K <= N`, checked in `server_args`). Their K/V
 are valid only while the round drafts its tree. The target's verify overwrites
-the window.
+the window (a narrow verify, its first `R` keys; the next verify window starts
+at the new frontier and writes its keys before it reads them).
 
 Draft writes reach past the verify window: lanes up to
 `frontier + (S - 1) * K - 1`, chain steps up to `frontier + S - 2`. Both stay
@@ -220,6 +223,15 @@ forward's draft refresh, so its lanes
 read the tables they started on. EAGLE-Harness does, and lists where it departs
 from this document in `drafter/eagle_harness/__init__.py`.
 
+A drafter that sizes its tree in that settle may also narrow the verify
+(`BaseDrafter.decode_graph_query_capacities`): the decode graph then forwards
+the window's first `R < N` rows, the narrowest captured width holding the
+tree's nodes, which come first, so the rows past them are never accepted.
+`prepare_decode_graph_token_layout` picks the width on the host after the
+settle, and the drafter pads the target's outputs back to `N` rows. Only
+EAGLE-Harness does, for one request where its rounds do not chain on the GPU
+(ROCm); it describes this in `drafter/eagle_harness/__init__.py`.
+
 ### The drafter scores, the tree selects
 
 `Eagle._score_candidates` is the one place a drafter decides how to score
@@ -245,49 +257,15 @@ lanes and nodes are always fully written.
 
 ### Sampled verify keys noise by position
 
-The `triton` sampling backend draws a verify row's target token by Gumbel-max
-keyed by `(seed, position)`. For a tree the key is the position predicted by the node
-(`vc + depth + 1`, with `vc` the pre-forward input frontier), never its row: each node row samples with its request's
-parameters and its offset advanced by its depth, so the token accepted at every
-position is the one plain decoding samples there. Acceptance is the greedy tree
-walk over those draws, accepting a child when it equals its parent's draw.
+FlashInfer and Triton compute the filtered target distribution at each
+node and use `TreeRejectionSampler` to walk the tree. Sampled siblings
+share the parent's recorded conditional distribution. A deterministic child
+is a point proposal. Greedy requests follow the canonical argmax path.
+Triton uses the same recursive rule for top-p-only and mixed batches.
 
-The flashinfer backend instead accepts every tree by recursive rejection
-sampling (`TreeRejectionSampler`), against the draft q that drew a sampled
-node's children (`RuntimeStates.future_draft_q`), exact in distribution rather
-than the plain-decoding draw.
-
-The Triton backend does the same for a sampled tree (`tree.draft_q` set) on the
-routes with an exact filtered distribution
-(no filter, finite top-k with any top-p): each backend computes its own target
-p' (the distribution it samples plain rows from) and hands it to the shared
-sampler.
-
-Its uniforms are keyed by position too, salted apart from the plain stream: a
-node at depth `d` takes lane `i` (its node index) of row
-`max(d - 1, 0)`, the bonus lane `N` of row 0, and the next round's offsets
-start past every row consulted. The same backend's dense chain rule (the step
-drafters' recorded `draft_probs`) keys its accept coin on lane 0 and its
-residual draw on lane 1 of the verified row.
-The Triton backend's chain verify (DFLASH with a DFlash2 draft under
-`--enable-speculative-sampling`) gives up the plain-decoding draw the same way
-for rows that carry a recorded q (`future_draft_q`, chain layout: node `i`
-reads slot `i - 1`): it accepts by rejection sampling against the filtered
-target and resamples from the residual, so the accepted token is an exact
-sample from the same distribution but not the token plain decoding draws there.
-Its random streams stay disjoint: the residual and bonus draws reuse the plain
-stream's position keys, while the walk's draft noise and the accept coins
-use their own salted offsets. Greedy rows, rows without a q (slot `-1`) and
-routes without an exact filtered distribution (top-p only, mixed batches)
-keep the plain-decoding draw.
-
-The `sonic` backend draws every node row the way its `sample` draws
-(`sonic.tree_targets`): Philox noise keyed by the request's offset and the
-node's depth, and penalties counting the tokens of the node's path on top of
-the request's decode counts. The same walk accepts the child holding its
-parent's draw, and the emitted tokens then join the decode counts. Like
-`triton` it reads no draft q, so the tokens it emits are exact samples of the
-target for any tree, and a sampled node is accepted at its target probability.
+The tree's topology and per-parent proposal tables are local to a request
+slot. A linear PD frame cannot represent them. Sonic exposes sampled node
+IDs without the target distributions needed for recursive rejection.
 
 Backends that can do none of these keep `supports_tree_verify = False` and the
 executor refuses tree drafting with them at startup.
@@ -295,7 +273,7 @@ executor refuses tree drafting with them at startup.
 ## Scope
 
 EAGLE3 and EAGLE-style MTP drafters (the `Eagle` drafter; the multi-depth `Mtp`
-drafter refuses trees at startup) and EAGLE4; `greedy`, `triton`, `flashinfer` and `sonic` sampling backends; the `trtllm`
+drafter refuses trees at startup) and EAGLE4; `greedy`, `triton` and `flashinfer` sampling backends; the `trtllm`
 attention backend, the `mha` backend with bf16 KV (or unit-scale FP8 E4M3 KV
 on gfx950, through the Gluon `tree_decode`), or `trtllm_mla` / `tokenspeed_mla` for MLA targets and drafts (no
 KV parallelism), with bf16 or FP8 E4M3 KV in full-history KV cache groups, alone or inside the

@@ -111,6 +111,7 @@ def _apply(
         ),
         topk_weights=route_weights,
         topk_ids=route_ids,
+        routing_staged=False,
     )
 
 

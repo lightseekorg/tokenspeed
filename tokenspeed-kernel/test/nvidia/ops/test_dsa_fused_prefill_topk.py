@@ -147,7 +147,7 @@ def test_prefill_topk_multi_request_logits_budget() -> None:
     assert counts.eq(_TOPK).all()
     q_fp8, scaled_weights = quantize_index_query_weights(q, weights, 1.0)
     for row in [0, per_request - 1, per_request, 2 * per_request, rows - 1]:
-        local = selected[row].long() - starts[row]
+        local = selected[row].long()
         assert local.min() >= 0 and local.max() < lengths[row]
         assert local.unique().numel() == _TOPK
         scores = _exact_scores(
@@ -231,7 +231,7 @@ def test_prefill_topk_takes_the_fused_kernel_and_matches_the_dense_path() -> Non
     shared = 0
     for row in range(2, rows, 61):
         got, want = set(fused[row].tolist()), set(dense[row].tolist())
-        assert min(got) >= int(starts[row]) and max(got) < int(ends[row])
+        assert min(got) >= 0 and max(got) < int(lengths[row])
         shared += len(got & want)
         # Ties at the k-th score are the only keys the two paths may swap.
         assert len(got & want) >= _TOPK - 8

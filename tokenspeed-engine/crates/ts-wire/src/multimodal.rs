@@ -30,6 +30,11 @@ use crate::{
     value::Value,
 };
 
+/// A producer-owned Linux POSIX shared memory name has this prefix and 32
+/// random alphanumeric characters. A supporting engine takes a second link
+/// before relaying an Add, so sender cancellation can only remove its own name.
+pub const IMAGE_SHM_PREFIX: &str = "tsimg_v1_";
+
 /// The media kind of an item. Encoded as the Python enum's value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Modality {
@@ -67,6 +72,30 @@ wire_struct! {
         pub shape: Vec<i64>,
         /// torch dtype name.
         pub dtype: String,
+    }
+}
+
+impl ShmTensorHandle {
+    /// Count bytes using the torch dtype names carried by ShmTensorHandle.
+    /// Reject empty dimensions and products outside the signed tensor size range.
+    pub fn nbytes(&self) -> Option<u64> {
+        let width: i64 = match self.dtype.as_str() {
+            "bool" | "uint8" | "int8" | "float8_e4m3fn" | "float8_e4m3fnuz" | "float8_e5m2"
+            | "float8_e5m2fnuz" | "float8_e8m0fnu" => 1,
+            "int16" | "uint16" | "float16" | "bfloat16" | "short" | "half" => 2,
+            "int32" | "uint32" | "float32" | "complex32" | "int" | "float" | "chalf" => 4,
+            "int64" | "uint64" | "float64" | "complex64" | "long" | "double" | "cfloat" => 8,
+            "complex128" | "cdouble" => 16,
+            _ => return None,
+        };
+        let size = self.shape.iter().try_fold(width, |bytes, &dim| {
+            if dim <= 0 {
+                None
+            } else {
+                bytes.checked_mul(dim)
+            }
+        })?;
+        u64::try_from(size).ok()
     }
 }
 

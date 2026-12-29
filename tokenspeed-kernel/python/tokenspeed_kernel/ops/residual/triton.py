@@ -22,11 +22,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from functools import cache
+from typing import Any
 
 import torch
 import torch.nn.functional as F
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.activation.deferred_moe import DeferredMoEOutput
+from tokenspeed_kernel.ops.activation.triton import (
+    moe_finalize_gate_add_columns,
+    moe_finalize_num_warps,
+)
+from tokenspeed_kernel.ops.layernorm.triton import gated_residual_combine_norm_store
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -241,7 +249,8 @@ def _launch_mix_epilogue(
         and hidden_size == 2560
         and normalized.dtype in (torch.bfloat16, torch.float16)
         and current_platform().is_nvidia
-        and current_platform().arch_version == ArchVersion(10, 7)
+        and current_platform().arch_version
+        in (ArchVersion(10, 0), ArchVersion(10, 3), ArchVersion(10, 7))
     ):
         # Amortize CTA overhead without slowing the short-row path.
         block_rows, block = 4, 512
@@ -300,6 +309,62 @@ def triton_hyperconnection_mix(
     )
     gate = F.linear(activated, up_weight)
     return _launch_mix_epilogue(gate, normalized, hc_count, hidden_size), inject
+
+
+if current_platform().is_amd:
+    from tokenspeed_kernel_amd.ops.gfx120x.hyperconnection import (
+        launch_triton_hyperconnection_mix_gfx120x,
+    )
+
+    @register_kernel(
+        "residual",
+        "hyperconnection_mix",
+        name="triton_hyperconnection_mix_gfx120x",
+        solution="triton_gfx120x",
+        capability=CapabilityRequirement(
+            vendors=frozenset({"amd"}),
+            min_arch_version=ArchVersion(12, 0),
+            max_arch_version=ArchVersion(12, 0),
+        ),
+        signatures=format_signatures(
+            ("normalized", "projection_weight", "up_weight"), "dense", {torch.bfloat16}
+        ),
+        traits={
+            # The only shape measured on gfx1201.
+            "hc_count": frozenset({4}),
+            "hidden_size": frozenset({2048}),
+            "lowrank": frozenset({256}),
+            "contiguous": frozenset({True}),
+            "deterministic": frozenset({False, True}),
+            "weights_independent": frozenset({False, True}),
+        },
+        priority=Priority.SPECIALIZED,
+    )
+    def triton_hyperconnection_mix_gfx120x(
+        normalized: torch.Tensor,
+        projection_weight: torch.Tensor,
+        up_weight: torch.Tensor,
+        hc_count: int,
+        hidden_size: int,
+        lowrank: int,
+        projection_rows: int,
+        projection_scale: float,
+        weights_independent: bool,
+        packed_up_weight: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Mix with the RDNA4 split-K down and gated up projections."""
+        # Only PDL producers use weights_independent.
+        del weights_independent, packed_up_weight
+        return launch_triton_hyperconnection_mix_gfx120x(
+            normalized,
+            projection_weight,
+            up_weight,
+            hc_count,
+            hidden_size,
+            lowrank,
+            projection_rows,
+            projection_scale,
+        )
 
 
 @register_kernel(
@@ -747,7 +812,7 @@ def _mhc_post_hc4_triton_kernel(
     # No early trigger: releasing the next kernel at exit measured faster.
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
-    token_id = tl.program_id(0)
+    token_id = tl.program_id(0).to(tl.int64)
     hidden_block_id = tl.program_id(1)
     hidden_offsets = hidden_block_id * block_h + tl.arange(0, block_h)
     hidden_mask = hidden_offsets < hidden_size
@@ -1193,7 +1258,10 @@ def triton_mhc_post(
     comb_flat = comb.view(-1, hc_mult, hc_mult)
     num_tokens = residual_flat.shape[0]
     if hc_mult == 4:
-        block_h = 256
+        # Derive the tile width solely from static hidden_size so token count
+        # never enters the JIT cache key, widening large widths to cut CTA
+        # scheduling and redundant post/comb loads.
+        block_h = min(2048, max(256, triton.next_power_of_2(hidden_size)))
         enable_pdl = pdl_enabled()
         _mhc_post_hc4_triton_kernel[(num_tokens, triton.cdiv(hidden_size, block_h))](
             comb_flat,
@@ -1711,7 +1779,7 @@ def _mhc_pre_layer_norm_hc4_kernel(
 ):
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
-    token_id = tl.program_id(0)
+    token_id = tl.program_id(0).to(tl.int64)
     hidden_offsets = tl.arange(0, block_h)
     hidden_mask = hidden_offsets < hidden_size
     residual_base = token_id * 4 * hidden_size
@@ -1928,6 +1996,78 @@ def triton_mhc_init(hidden, hc_mult):
     return residual, pre
 
 
+@triton.jit(do_not_specialize=["rows"])
+def _mhc_stream_mean4_kernel(
+    x_ptr,
+    out_ptr,
+    rows,
+    stride_m,
+    stride_s,
+    out_stride_m,
+    hidden_size: tl.constexpr,
+    block_d: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    if row >= rows:
+        return
+    col = tl.program_id(1) * block_d + tl.arange(0, block_d)
+    mask = col < hidden_size
+    row_ptr = x_ptr + row * stride_m
+    out_row_ptr = out_ptr + row * out_stride_m
+    s = tl.zeros((), dtype=tl.int64) + stride_s
+    v0 = tl.load(row_ptr + col, mask=mask, other=0.0).to(tl.float32)
+    v1 = tl.load((row_ptr + s) + col, mask=mask, other=0.0).to(tl.float32)
+    v2 = tl.load((row_ptr + 2 * s) + col, mask=mask, other=0.0).to(tl.float32)
+    v3 = tl.load((row_ptr + 3 * s) + col, mask=mask, other=0.0).to(tl.float32)
+    mean = ((v0 + v1 + v2 + v3) * 0.25).to(tl.bfloat16)
+    tl.store(out_row_ptr + col, mean, mask=mask)
+
+
+@register_kernel(
+    "residual",
+    "mhc_stream_mean",
+    name="triton_mhc_stream_mean",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    signatures=format_signatures(("residual",), "dense", {torch.bfloat16}),
+    traits={
+        "hc_mult": frozenset({4}),
+        "hidden_dimension_contiguous": frozenset({True}),
+        "inputs_on_same_gpu": frozenset({True}),
+    },
+    priority=Priority.PERFORMANT,
+)
+def triton_mhc_stream_mean(residual: torch.Tensor) -> torch.Tensor:
+    """Compute the 4-stream BF16 mHC residual mean in FP32 via Triton."""
+    if (
+        residual.ndim != 3
+        or residual.shape[1] != 4
+        or residual.dtype != torch.bfloat16
+        or residual.stride(2) != 1
+        or residual.device.type != "cuda"
+    ):
+        raise ValueError(
+            "triton_mhc_stream_mean requires a 3D BF16 CUDA/ROCm tensor "
+            "with 4 streams and contiguous hidden dimension"
+        )
+    rows, _, hidden_size = residual.shape
+    out = residual.new_empty((rows, hidden_size))
+    if rows:
+        block_d = 1024
+        _mhc_stream_mean4_kernel[(rows, triton.cdiv(hidden_size, block_d))](
+            residual,
+            out,
+            rows,
+            residual.stride(0),
+            residual.stride(1),
+            out.stride(0),
+            hidden_size=hidden_size,
+            block_d=block_d,
+            num_warps=8,
+        )
+    return out
+
+
 def mhc_apply_pre(residual: torch.Tensor, pre: torch.Tensor) -> torch.Tensor:
     """Collapse BF16 [...,HC,H] with FP32 [...,HC] weights, returning BF16 [...,H]."""
     hidden = residual.shape[-1]
@@ -1980,37 +2120,185 @@ def triton_mhc_apply_pre(
 
 
 @triton.jit
-def _normalized_dot_gate_kernel(
-    H,
-    KV,
-    QW,
-    KW,
-    Mask,
-    O,
-    D: tl.constexpr,
-    HC: tl.constexpr,
-    EPS: tl.constexpr,
-    B: tl.constexpr,
+def _engram_stream_gate(
+    h_row,
+    k_row,
+    qw_row,
+    kw_row,
+    eps,
+    dim: tl.constexpr,
+    block_d: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    hc = tl.program_id(1)
-    d = tl.arange(0, B)
-    h = tl.load(H + (row * HC + hc) * D + d, d < D, 0).to(tl.float32)
-    key = tl.load(KV + row * (HC + 1) * D + hc * D + d, d < D, 0).to(tl.float32)
-    qw = tl.load(QW + hc * D + d, d < D, 0).to(tl.float32)
-    kw = tl.load(KW + hc * D + d, d < D, 0).to(tl.float32)
-    weight = qw * kw
-    rstd = tl.rsqrt(tl.sum(h * h, 0) / D + EPS) * tl.rsqrt(
-        tl.sum(key * key, 0) / D + EPS
+    d = tl.arange(0, block_d)
+    acc_hh = tl.zeros((block_d,), dtype=tl.float32)
+    acc_kk = tl.zeros((block_d,), dtype=tl.float32)
+    acc_hwk = tl.zeros((block_d,), dtype=tl.float32)
+    for tile_start in range(0, dim, block_d):
+        offs = tile_start + d
+        in_bounds = offs < dim
+        h = tl.load(h_row + offs, mask=in_bounds, other=0.0).to(tl.float32)
+        key = tl.load(
+            k_row + offs,
+            mask=in_bounds,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+        qw = tl.load(qw_row + offs, mask=in_bounds, other=0.0).to(tl.float32)
+        kw = tl.load(kw_row + offs, mask=in_bounds, other=0.0).to(tl.float32)
+        weight = qw * kw
+        acc_hh += h * h
+        acc_kk += key * key
+        acc_hwk += h * weight * key
+    rstd = tl.rsqrt(tl.sum(acc_hh, axis=0) / dim + eps) * tl.rsqrt(
+        tl.sum(acc_kk, axis=0) / dim + eps
     )
-    dot = tl.sum(h * weight * key, 0) * rstd * (D**-0.5)
+    dot = tl.sum(acc_hwk, axis=0) * rstd * (dim**-0.5)
     magnitude = tl.sqrt(tl.maximum(tl.abs(dot), 1e-6))
     signed = tl.where(dot.to(tl.int32, bitcast=True) < 0, -magnitude, magnitude)
-    gate = tl.sigmoid(signed)
-    gate = tl.where(tl.load(Mask + row), gate, 0.0)
-    value = tl.load(KV + row * (HC + 1) * D + HC * D + d, d < D, 0).to(tl.float32)
-    out = h + gate * value
-    tl.store(O + (row * HC + hc) * D + d, out, d < D)
+    return tl.sigmoid(signed)
+
+
+@triton.jit(
+    do_not_specialize=["eps"],
+    do_not_specialize_on_alignment=["mask_ptr"],
+)
+def _normalized_dot_gate_kernel(
+    h_ptr,
+    kv_ptr,
+    qw_ptr,
+    kw_ptr,
+    mask_ptr,
+    o_ptr,
+    eps,
+    dim: tl.constexpr,
+    hc: tl.constexpr,
+    block_d: tl.constexpr,
+    in_place: tl.constexpr,
+    enable_pdl: tl.constexpr,
+):
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
+    row = tl.program_id(0).to(tl.int64)
+    h_base = h_ptr + (row * hc) * dim
+    o_base = o_ptr + (row * hc) * dim
+    d = tl.arange(0, block_d)
+    if tl.load(mask_ptr + row) == 0:
+        if not in_place:
+            for tile_start in range(0, dim, block_d):
+                offs = tile_start + d
+                in_bounds = offs < dim
+                for c in tl.static_range(hc):
+                    h_bf16 = tl.load(h_base + c * dim + offs, mask=in_bounds)
+                    tl.store(
+                        o_base + c * dim + offs,
+                        h_bf16,
+                        mask=in_bounds,
+                        eviction_policy="evict_first",
+                    )
+        if enable_pdl:
+            tl.extra.cuda.gdc_launch_dependents()
+        return
+
+    kv_base = kv_ptr + (row * (hc + 1)) * dim
+    if hc == 4:
+        g0 = _engram_stream_gate(h_base, kv_base, qw_ptr, kw_ptr, eps, dim, block_d)
+        g1 = _engram_stream_gate(
+            h_base + dim,
+            kv_base + dim,
+            qw_ptr + dim,
+            kw_ptr + dim,
+            eps,
+            dim,
+            block_d,
+        )
+        g2 = _engram_stream_gate(
+            h_base + 2 * dim,
+            kv_base + 2 * dim,
+            qw_ptr + 2 * dim,
+            kw_ptr + 2 * dim,
+            eps,
+            dim,
+            block_d,
+        )
+        g3 = _engram_stream_gate(
+            h_base + 3 * dim,
+            kv_base + 3 * dim,
+            qw_ptr + 3 * dim,
+            kw_ptr + 3 * dim,
+            eps,
+            dim,
+            block_d,
+        )
+        v_base = kv_base + 4 * dim
+        # Load the shared value vector once per token across all four streams.
+        for tile_start in range(0, dim, block_d):
+            offs = tile_start + d
+            in_bounds = offs < dim
+            val = tl.load(
+                v_base + offs,
+                mask=in_bounds,
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
+            h0 = tl.load(h_base + offs, mask=in_bounds, other=0.0).to(tl.float32)
+            tl.store(
+                o_base + offs,
+                (h0 + g0 * val).to(o_ptr.dtype.element_ty),
+                mask=in_bounds,
+                eviction_policy="evict_first",
+            )
+            h1 = tl.load(h_base + dim + offs, mask=in_bounds, other=0.0).to(tl.float32)
+            tl.store(
+                o_base + dim + offs,
+                (h1 + g1 * val).to(o_ptr.dtype.element_ty),
+                mask=in_bounds,
+                eviction_policy="evict_first",
+            )
+            h2 = tl.load(h_base + 2 * dim + offs, mask=in_bounds, other=0.0).to(
+                tl.float32
+            )
+            tl.store(
+                o_base + 2 * dim + offs,
+                (h2 + g2 * val).to(o_ptr.dtype.element_ty),
+                mask=in_bounds,
+                eviction_policy="evict_first",
+            )
+            h3 = tl.load(h_base + 3 * dim + offs, mask=in_bounds, other=0.0).to(
+                tl.float32
+            )
+            tl.store(
+                o_base + 3 * dim + offs,
+                (h3 + g3 * val).to(o_ptr.dtype.element_ty),
+                mask=in_bounds,
+                eviction_policy="evict_first",
+            )
+    else:
+        v_base = kv_base + hc * dim
+        for c in tl.static_range(hc):
+            gate = _engram_stream_gate(
+                h_base + c * dim,
+                kv_base + c * dim,
+                qw_ptr + c * dim,
+                kw_ptr + c * dim,
+                eps,
+                dim,
+                block_d,
+            )
+            for tile_start in range(0, dim, block_d):
+                offs = tile_start + d
+                in_bounds = offs < dim
+                h_val = tl.load(h_base + c * dim + offs, mask=in_bounds, other=0.0).to(
+                    tl.float32
+                )
+                val = tl.load(v_base + offs, mask=in_bounds, other=0.0).to(tl.float32)
+                tl.store(
+                    o_base + c * dim + offs,
+                    (h_val + gate * val).to(o_ptr.dtype.element_ty),
+                    mask=in_bounds,
+                    eviction_policy="evict_first",
+                )
+    if enable_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @register_kernel(
@@ -2019,31 +2307,274 @@ def _normalized_dot_gate_kernel(
     name="triton_normalized_dot_gate",
     solution="triton",
     signatures=[format_signature(residual=dense_tensor_format(torch.bfloat16))],
-    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd", "ascend"})),
     priority=Priority.PORTABLE,
 )
-def normalized_dot_gate(residual, key_value, query_weight, key_weight, mask, eps):
-    """Apply a normalized, signed-square-root dot-product gate in one pass."""
+def normalized_dot_gate(
+    residual, key_value, query_weight, key_weight, mask, eps, *, out=None
+):
+    """Apply a normalized, signed-square-root dot-product gate in two passes.
+
+    Args:
+        residual: Contiguous BF16 residual streams ``[..., C, H]``.
+        key_value: Contiguous BF16 ``[..., (C + 1) * H]`` keys and value.
+        query_weight: Contiguous BF16 query weights ``[C, H]``.
+        key_weight: Contiguous BF16 key weights ``[C, H]``.
+        mask: Contiguous boolean ``[...]`` participation mask.
+        eps: Positive RMSNorm epsilon.
+        out: Optional contiguous BF16 destination matching ``residual``; may
+            alias ``residual`` to update in place.
+
+    Returns:
+        Contiguous BF16 tensor ``[..., C, H]`` (``out`` when provided).
+    """
     hc, dim = residual.shape[-2:]
     tokens = residual.numel() // (hc * dim)
-    out = torch.empty_like(residual)
+    if out is None:
+        out = torch.empty_like(residual)
     if tokens:
-        _normalized_dot_gate_kernel[(tokens, hc)](
+        block_d = min(1024, max(32, triton.next_power_of_2(dim)))
+        num_warps = 8 if block_d >= 512 else 4
+        in_place = out.data_ptr() == residual.data_ptr()
+        enable_pdl = pdl_enabled()
+        kernel_launcher(_normalized_dot_gate_kernel, (tokens,))(
             residual,
             key_value,
             query_weight,
             key_weight,
             mask,
             out,
-            dim,
-            hc,
-            eps,
-            triton.next_power_of_2(dim),
-            num_warps=4,
+            float(eps),
+            dim=dim,
+            hc=hc,
+            block_d=block_d,
+            in_place=in_place,
+            enable_pdl=enable_pdl,
+            num_warps=num_warps,
             enable_fp_fusion=False,
+            **({"launch_pdl": True} if enable_pdl else {}),
         )
     return out
 
 
 # Preserve the fast single-split specialization; all other counts share a key.
 register_triton_warmup(_mhc_pre_mix_hc4_kernel, variants=({"n_splits": (1, 2)},))
+register_triton_warmup(
+    _normalized_dot_gate_kernel, variants=({"in_place": (False, True)},)
+)
+
+
+# ===-----------------------------------------------------------------------===#
+# Hyper-connection finalize combine-norm (Triton, registered for AMD gfx950)
+# ===-----------------------------------------------------------------------===#
+
+
+def _finalize_combine_norm_launch_metadata(grid, kernel, args):
+    """Report the routes, shared output and streams read and the streams written.
+
+    Each program re-reads its token's MoE operands.
+    """
+    rows, hidden, hc = grid[0], args["HIDDEN"], args["HC_COUNT"]
+    moe_bytes = rows * grid[1] * hidden * 2 * (args["TOPK"] + 2)
+    return {
+        "name": kernel.name,
+        "bytes": moe_bytes + rows * hc * hidden * 2 * 3,
+    }
+
+
+@triton.jit(launch_metadata=_finalize_combine_norm_launch_metadata)
+def _hyperconnection_finalize_combine_norm_kernel(
+    route_outputs_ptr,
+    route_rows_ptr,
+    route_weights_ptr,
+    moe_input_ptr,
+    shared_gate_weight_ptr,
+    shared_output_ptr,
+    residual_ptr,
+    inject_ptr,
+    norm_weight_ptr,
+    residual_out_ptr,
+    norm_out_ptr,
+    norm_weight_group_stride,
+    eps: tl.constexpr,
+    route_row_stride: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    HC_COUNT: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+    TOKEN_ORDER: tl.constexpr,
+    GROUPS: tl.constexpr,
+):
+    # One program per (token, GROUPS branches). Each program finalizes the
+    # token's whole MoE output row (the branches share it), then injects it
+    # into its branches and normalizes them, with the separate kernels' code.
+    row = tl.program_id(0).to(tl.int64)
+    offsets = tl.arange(0, BLOCK)
+    mask = offsets < HIDDEN
+    block_output = moe_finalize_gate_add_columns(
+        route_outputs_ptr,
+        route_rows_ptr,
+        route_weights_ptr,
+        moe_input_ptr,
+        shared_gate_weight_ptr,
+        shared_output_ptr,
+        row,
+        offsets,
+        HIDDEN,
+        route_row_stride,
+        TOPK,
+        BLOCK,
+        TOKEN_ORDER,
+        True,
+        True,
+    ).to(tl.float32)
+    for i in tl.static_range(GROUPS):
+        group = tl.program_id(1) * GROUPS + i
+        positions = row * (HC_COUNT * HIDDEN) + group * HIDDEN + offsets
+        residual = tl.load(residual_ptr + positions, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        weight = tl.load(
+            norm_weight_ptr + group * norm_weight_group_stride + offsets,
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        logit = tl.load(inject_ptr + row * HC_COUNT + group).to(tl.float32)
+        gated_residual_combine_norm_store(
+            residual,
+            weight,
+            block_output,
+            logit,
+            positions,
+            mask,
+            residual_out_ptr,
+            norm_out_ptr,
+            eps,
+            HIDDEN,
+        )
+
+
+def _finalize_combine_norm_groups(rows: int, hc_count: int) -> int:
+    """Branches per program. Every program finalizes its token's row, so few
+    programs per token cut that repeated work once the rows fill the GPU.
+    One branch per program up to 255 rows, two from 256 to 2,047 rows, four
+    from 2,048 rows (MI350X, H2048 / HC4, cold-cache graph replay: measured
+    at 192, 256, 1,024 and 4,096 rows)."""
+    if rows < 256:
+        groups = 1
+    elif rows < 2048:
+        groups = 2
+    else:
+        groups = 4
+    while hc_count % groups:
+        groups //= 2
+    return groups
+
+
+def _finalize_combine_norm_variants(
+    args: Mapping[str, Any],
+) -> tuple[dict[str, tuple[int, ...]], ...]:
+    hc_count = args["HC_COUNT"]
+    supported_groups = {groups for groups in (1, 2, 4) if hc_count % groups == 0}
+    return ({"GROUPS": tuple(sorted(supported_groups))},)
+
+
+register_triton_warmup(
+    _hyperconnection_finalize_combine_norm_kernel,
+    variants=_finalize_combine_norm_variants,
+)
+
+
+@register_kernel(
+    "residual",
+    "hyperconnection_finalize_combine_norm",
+    name="triton_hyperconnection_finalize_combine_norm",
+    solution="triton",
+    signatures=[
+        format_signature(
+            route_outputs=dense_tensor_format(torch.bfloat16),
+            residual=dense_tensor_format(torch.bfloat16),
+        )
+    ],
+    # Measured on gfx950 only (faster than the two launches at every row
+    # count from 8 to 8192); other platforms keep the two launches.
+    capability=CapabilityRequirement(
+        vendors=frozenset({"amd"}),
+        min_arch_version=ArchVersion(9, 5),
+        max_arch_version=ArchVersion(9, 5),
+    ),
+    traits={
+        # Both separate kernels reduce a row with four warps up to 2048
+        # columns; one launch reproduces both reductions only there.
+        "hidden_size": frozenset(range(1, 2049)),
+    },
+    priority=Priority.PERFORMANT,
+)
+def triton_hyperconnection_finalize_combine_norm(
+    moe_output: DeferredMoEOutput,
+    residual: torch.Tensor,
+    inject_logits: torch.Tensor,
+    norm_weight: torch.Tensor,
+    hc_count: int,
+    hidden_size: int,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Finalize the MoE output, then combine and normalize residual streams.
+
+    MoE finalize with the shared-expert gate add, then the gated residual
+    combine and per-branch Gemma RMSNorm, in one launch; bitwise equal to
+    ``moe_finalize_gate_add`` followed by ``gated_residual_combine_norm``.
+
+    Args:
+        moe_output: The deferred MoE block output, ``hidden_size`` wide.
+            ``DeferredMoEOutput`` gives the shape and dtype of each operand.
+        residual: BF16 ``[tokens, hc_count * hidden_size]`` residual streams.
+        inject_logits: BF16 ``[tokens, hc_count]`` injection logits. The
+            multiplier is ``2 * sigmoid(logit)``.
+        norm_weight: BF16 Gemma weight offsets. ``[hc_count * hidden_size]``
+            gives each branch its own weight. ``[hidden_size]`` is one weight
+            that every branch shares.
+        hc_count: Number of residual branches.
+        hidden_size: Width of one branch and of the MoE output.
+        eps: Epsilon added to each branch's mean square.
+
+    Returns:
+        ``(combined, normalized)``: the updated residual streams, and their
+        per-branch normalization. Both are BF16 and shaped like ``residual``.
+    """
+    route_outputs = moe_output.route_outputs
+    route_rows = moe_output.route_rows
+    route_weights = moe_output.route_weights
+    rows = moe_output.moe_input.shape[0]
+    combined = torch.empty_like(residual)
+    normalized = torch.empty_like(residual)
+    block = triton.next_power_of_2(hidden_size)
+    groups = _finalize_combine_norm_groups(rows, hc_count)
+    kernel_launcher(
+        _hyperconnection_finalize_combine_norm_kernel, (rows, hc_count // groups)
+    )(
+        route_outputs,
+        # The token-order kernel reads no row map; any tensor fills it.
+        route_rows if route_rows is not None else route_weights,
+        route_weights,
+        moe_output.moe_input,
+        moe_output.shared_gate_weight,
+        moe_output.shared_output,
+        residual,
+        inject_logits,
+        norm_weight,
+        combined,
+        normalized,
+        hidden_size if norm_weight.numel() == hc_count * hidden_size else 0,
+        eps=eps,
+        route_row_stride=route_outputs.stride(0),
+        HIDDEN=hidden_size,
+        HC_COUNT=hc_count,
+        TOPK=route_weights.shape[1],
+        BLOCK=block,
+        TOKEN_ORDER=route_rows is None,
+        GROUPS=groups,
+        # The separate kernels' warps, which fix both reductions' order.
+        num_warps=moe_finalize_num_warps(hidden_size),
+    )
+    return combined, normalized

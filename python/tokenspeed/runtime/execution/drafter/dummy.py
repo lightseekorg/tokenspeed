@@ -31,6 +31,14 @@ from tokenspeed.runtime.execution.drafter.base import BaseDrafter
 class DummyDrafter(BaseDrafter):
     """Generate a repeatable candidate window without draft weights or cache."""
 
+    supports_speculative_sampling = True
+
+    @override
+    def bind_sampling_backend(self, sampling_backend) -> None:
+        # The model-free proposal is deterministic and has no logits head.
+        if self.runtime_states.draft_probs is None:
+            raise RuntimeError("DUMMY requires a dense proposal table")
+
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         if self.spec_num_tokens <= 1:
@@ -120,10 +128,16 @@ class DummyDrafter(BaseDrafter):
     ) -> torch.Tensor:
         del logits_output
         selected = self._selected_tokens(base_ctx, output_tokens, accept_lengths)
-        return self._candidate_window(
+        window = self._candidate_window(
             selected,
             self.input_buffers.req_pool_indices_buf[: base_ctx.bs],
         )
+
+        self.runtime_states.record_point_proposals(
+            self.input_buffers.state_write_req_pool_indices_buf[: base_ctx.bs],
+            window[:, 1:],
+        )
+        return window
 
     @override
     def draft(self, *args, **kwargs) -> torch.Tensor | None:

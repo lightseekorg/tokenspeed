@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """DSpark's semi-autoregressive proposal and the verify-side state commit.
 
 The draft's backbone pass is non-autoregressive: all block positions are
@@ -15,13 +35,12 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from tokenspeed_kernel.ops.sampling.cute_dsl import MarkovArgmaxWorkspace
 
-from tokenspeed.runtime.execution.drafter import dspark as dspark_module
+from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.execution.drafter.dspark import DSpark
-from tokenspeed.runtime.execution.input_buffer import InputBuffers
 from tokenspeed.runtime.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from tokenspeed.runtime.models.dspark import VanillaMarkov
+from tokenspeed.runtime.utils.env import global_server_args_dict
 
 VOCAB = 32
 RANK = 4
@@ -32,14 +51,12 @@ def _drafter(spec_num_tokens: int = 8, vocab: int = VOCAB) -> DSpark:
     """A DSpark drafter shell carrying only the proposal state."""
     drafter = DSpark.__new__(DSpark)
     drafter._shares_dp_head = False
-    drafter._head_max_bs = 16
     drafter.spec_num_tokens = spec_num_tokens
     drafter.lm_head = None
-    drafter.draft_sampler = None  # the greedy walk
+    drafter.draft_sampler = None
     drafter._samples_vocab_shard = False
-    # Resolved without the fused step: the default walk is the unfused one.
-    drafter._markov_argmax_resolved = True
-    drafter._markov_argmax_workspace = None
+    drafter._greedy_workspace = None
+    drafter._greedy_keys = drafter._greedy_gathered_keys = None
     torch.manual_seed(0)
     head = VanillaMarkov(vocab_size=vocab, markov_rank=RANK)
     drafter.markov_head = head
@@ -116,10 +133,7 @@ def test_bias_slices_match_the_full_bias() -> None:
 
 
 def test_out_of_range_previous_tokens_do_not_index_past_the_embedding() -> None:
-    """The anchor is the target's last output and each step's input is a
-    vocab-parallel argmax; both can be out of range before the loop's own
-    clamp runs, and the Markov head embeds them.
-    """
+    """An invalid warmup anchor must be bounded before the embedding lookup."""
     drafter = _drafter()
     for prev in (
         torch.tensor([-1, 0]),
@@ -168,24 +182,31 @@ def test_bias_straddling_the_vocab_edge_is_partly_real_partly_zero() -> None:
 # --------------------------------------------------------------------------
 
 
-def _install_recording_argmax(drafter: DSpark, lm_head_weight: torch.Tensor) -> list:
-    """Replace the vocab-parallel argmax with a recording torch reference."""
-    seen: list[tuple[int, torch.Tensor]] = []
-    drafter.lm_head = _ShardedHead(lm_head_weight)
+def _install_recording_sampler(drafter: DSpark, weight: torch.Tensor) -> None:
+    """Project with a real head and use a CPU reference for the GPU sampler."""
+    from tokenspeed.runtime.layers.linear import ReplicatedLinear
+    from tokenspeed.runtime.layers.logits_processor import LogitsProcessor
 
-    def fake_argmax(hidden, out=None, bias_fn=None, *, base_logits):
-        logits = base_logits.float()
-        if bias_fn is not None:
-            logits = logits + bias_fn(0, logits.shape[-1]).float()
-        argmax = torch.argmax(logits, dim=-1)
-        seen.append((len(seen), argmax.clone()))
-        if out is not None:
-            out.copy_(argmax.view_as(out))
-            return out
-        return argmax
+    drafter.lm_head = ReplicatedLinear(
+        HIDDEN, VOCAB, bias=False, quant_config=None, prefix="lm_head"
+    )
+    drafter.lm_head.weight.data.copy_(weight)
+    drafter.logits_processor = LogitsProcessor(
+        SimpleNamespace(model_type="test", vocab_size=VOCAB),
+        dp_lm_head_tp=False,
+        attn_tp_size=1,
+    )
+    drafter.draft_sampler = _RecordingSampler()
 
-    drafter._greedy_argmax_vocab_parallel = fake_argmax
-    return seen
+
+def test_dspark_refuses_unrecorded_proposals() -> None:
+    drafter = _replicated_head_drafter(4)
+    drafter.draft_sampler = None
+    block = torch.zeros(2, 3, dtype=torch.int32)
+    out = torch.full((2, 4), -1, dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="bound proposal sampler"):
+        drafter._sample_block(torch.zeros(2, 3, HIDDEN), block, out)
+    assert (out == -1).all()
 
 
 def test_anchor_is_copied_and_drafts_fill_the_rest_of_the_block() -> None:
@@ -193,7 +214,7 @@ def test_anchor_is_copied_and_drafts_fill_the_rest_of_the_block() -> None:
     drafter = _drafter(spec_num_tokens=spec)
     torch.manual_seed(1)
     lm_head = torch.randn(VOCAB, HIDDEN)
-    _install_recording_argmax(drafter, lm_head)
+    _install_recording_sampler(drafter, lm_head)
 
     bs = 2
     draft_hidden = torch.randn(bs, spec - 1, HIDDEN)
@@ -226,7 +247,7 @@ def test_each_step_reads_the_hidden_one_position_back() -> None:
     for p in range(spec - 1):
         draft_hidden[0, p, p % HIDDEN] = 10.0
 
-    _install_recording_argmax(drafter, lm_head)
+    _install_recording_sampler(drafter, lm_head)
     next_tokens = torch.zeros((1, spec), dtype=torch.int32)
     block_ids = torch.zeros((1, spec - 1), dtype=torch.int32)
 
@@ -252,7 +273,7 @@ def test_the_chain_conditions_on_the_previous_proposal() -> None:
         # A strong, token-dependent bias so the chain is visible.
         drafter.markov_head.markov_w1.weight.data.normal_(0.0, 3.0)
         drafter.markov_head.markov_w2.weight.data.normal_(0.0, 3.0)
-        _install_recording_argmax(drafter, lm_head)
+        _install_recording_sampler(drafter, lm_head)
         block_ids = torch.zeros((1, spec - 1), dtype=torch.int32)
         block_ids[0, 0] = anchor
         next_tokens = torch.zeros((1, spec), dtype=torch.int32)
@@ -264,16 +285,16 @@ def test_the_chain_conditions_on_the_previous_proposal() -> None:
 
 
 def test_proposals_are_valid_token_ids() -> None:
-    """clamp_(min=0) guards the vocab-parallel all-shards-lost case."""
+    """Every proposed token must fit the target vocabulary."""
     spec = 6
     drafter = _drafter(spec_num_tokens=spec)
-    _install_recording_argmax(drafter, torch.randn(VOCAB, HIDDEN))
+    _install_recording_sampler(drafter, torch.randn(VOCAB, HIDDEN))
     out = drafter._sample_block(
         torch.randn(1, spec - 1, HIDDEN),
         torch.zeros((1, spec - 1), dtype=torch.int32),
         torch.zeros((1, spec), dtype=torch.int32),
     )
-    assert int(out.min()) >= 0
+    assert 0 <= int(out.min()) and int(out.max()) < VOCAB
 
 
 class _ShardIndices:
@@ -302,31 +323,17 @@ def test_the_walk_feeds_each_round_its_own_positions_hoisted_slice() -> None:
     torch.manual_seed(11)
     drafter = _drafter()
     weight = torch.randn(VOCAB, HIDDEN)
-    drafter.lm_head = _ShardedHead(weight)
-    received: list[torch.Tensor] = []
-
-    def fake_argmax(hidden, out=None, bias_fn=None, base_logits=None):
-        assert base_logits is not None, "the walk must use the hoisted slice"
-        assert base_logits.is_contiguous()
-        received.append(base_logits.clone())
-        logits = base_logits.float()
-        if bias_fn is not None:
-            logits = logits + bias_fn(0, logits.shape[-1]).float()
-        argmax = torch.argmax(logits, dim=-1)
-        if out is not None:
-            out.copy_(argmax.view_as(out))
-            return out
-        return argmax
-
-    drafter._greedy_argmax_vocab_parallel = fake_argmax
+    _install_recording_sampler(drafter, weight)
+    drafter.markov_head.markov_w2.weight.data.zero_()
     hidden = torch.randn(3, drafter.spec_num_tokens, HIDDEN)
     ids = torch.zeros(3, drafter.spec_num_tokens, dtype=torch.long)
     block = torch.randint(0, VOCAB, (3, drafter.spec_num_tokens))
     drafter._sample_block(hidden, block, ids)
 
-    assert len(received) == drafter.spec_num_tokens - 1
-    for k, got in enumerate(received, start=1):
-        want = hidden[:, k - 1, :].to(weight.dtype) @ weight.T
+    received = drafter.draft_sampler.steps
+    assert [step for step, _ in received] == list(range(drafter.spec_num_tokens - 1))
+    for step, got in received:
+        want = hidden[:, step, :].to(weight.dtype) @ weight.T
         torch.testing.assert_close(got, want)
 
 
@@ -360,22 +367,9 @@ def test_the_block_projection_keeps_an_empty_vocab_shard() -> None:
 
 def _replicated_head_drafter(positions: int) -> DSpark:
     """Attention DP without LM-head TP: the target's head is replicated."""
-    from tokenspeed.runtime.layers.linear import ReplicatedLinear
-    from tokenspeed.runtime.layers.logits_processor import LogitsProcessor
-
     drafter = _drafter(spec_num_tokens=positions)
-    head = ReplicatedLinear(
-        HIDDEN, VOCAB, bias=False, quant_config=None, prefix="lm_head"
-    )
     torch.manual_seed(5)
-    head.weight.data.copy_(torch.randn(VOCAB, HIDDEN))
-    drafter.lm_head = head
-    drafter.logits_processor = LogitsProcessor(
-        SimpleNamespace(model_type="test", vocab_size=VOCAB),
-        dp_lm_head_tp=False,
-        attn_tp_size=1,
-    )
-    drafter._dist_argmax_state = None
+    _install_recording_sampler(drafter, torch.randn(VOCAB, HIDDEN))
     return drafter
 
 
@@ -386,26 +380,15 @@ def test_a_replicated_head_step_takes_the_hoisted_projection() -> None:
     rows, positions = 3, 4
     drafter = _replicated_head_drafter(positions)
     torch.manual_seed(11)
-    hidden = torch.randn(rows, HIDDEN)
-    projected = drafter._greedy_argmax_vocab_parallel(hidden).long()
-    # A supplied projection whose winner differs from the hidden state's own.
-    target = (projected + 1) % VOCAB
-    block = torch.full((rows, positions, VOCAB), -1.0).transpose(0, 1)
-    block[1, torch.arange(rows), target] = 1.0
+    hidden = torch.randn(rows, positions - 1, HIDDEN)
+    drafter.markov_head.markov_w2.weight.data.zero_()
+    projected = drafter._block_base_logits(hidden, full_vocab=True)
+    target = (projected.argmax(-1) + 1) % VOCAB
+    block = torch.nn.functional.one_hot(target.T, VOCAB).float().transpose(0, 1)
     assert not block[1].is_contiguous()
-
-    got = drafter._greedy_argmax_vocab_parallel(hidden, base_logits=block[1])
-
-    assert torch.equal(got.long(), target)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="the fused walk is CUDA-only")
-def test_a_replicated_head_does_not_take_distributed_greedy_kernels() -> None:
-    drafter = _replicated_head_drafter(positions=6)
-    drafter._markov_argmax_resolved = False
-    block_logits = torch.zeros(5, 4, VOCAB, dtype=torch.bfloat16, device="cuda")
-    assert not drafter._fused_walk_fits(block_logits)
-    assert drafter._resolve_markov_argmax(block_logits) is None
+    ids = torch.zeros(rows, positions, dtype=torch.int32)
+    out = drafter._sample_block(hidden, ids, torch.empty_like(ids), block_logits=block)
+    assert torch.equal(out[:, 1:].long(), target.T)
 
 
 # --------------------------------------------------------------------------
@@ -525,10 +508,23 @@ class _RecordingSampler:
     def __init__(self) -> None:
         self.steps: list[tuple[int, torch.Tensor]] = []
 
-    def propose(self, logits: torch.Tensor, *, step: int) -> torch.Tensor:
-        assert logits.is_contiguous()
+    def propose(
+        self,
+        logits: torch.Tensor,
+        *,
+        step: int,
+        bias: torch.Tensor | None = None,
+        out: torch.Tensor | None = None,
+        next_embedding: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        if bias is not None:
+            logits = logits + bias.to(logits.dtype)
         self.steps.append((step, logits.clone()))
-        return torch.argmax(logits, dim=-1).to(torch.int32)
+        result = torch.argmax(logits, dim=-1).to(torch.int32)
+        if next_embedding is not None:
+            table, dest = next_embedding
+            dest.copy_(table[result.clamp(0, table.shape[0] - 1)])
+        return result if out is None else out.copy_(result)
 
 
 def test_the_sampled_step_reads_the_hoisted_projection() -> None:
@@ -536,14 +532,17 @@ def test_the_sampled_step_reads_the_hoisted_projection() -> None:
     projecting the hidden state again, from the positions-strided block."""
     rows, positions = 3, 5
     drafter = _replicated_head_drafter(positions)
-    drafter.draft_sampler = _RecordingSampler()
     torch.manual_seed(11)
     hidden = torch.randn(rows, positions - 1, HIDDEN)
     # A projection unrelated to the hidden states, laid out like the real one.
     supplied = torch.randn(rows, positions - 1, VOCAB).transpose(0, 1)
-    drafter._block_base_logits = lambda draft_hidden, *, full_vocab: supplied
     tokens = torch.zeros(rows, positions, dtype=torch.long)
-    drafter._sample_block(hidden, torch.randint(0, VOCAB, (rows, positions)), tokens)
+    drafter._sample_block(
+        hidden,
+        torch.randint(0, VOCAB, (rows, positions)),
+        tokens,
+        block_logits=supplied,
+    )
 
     assert len(drafter.draft_sampler.steps) == positions - 1
     for step, got in drafter.draft_sampler.steps:
@@ -552,7 +551,7 @@ def test_the_sampled_step_reads_the_hoisted_projection() -> None:
 
 
 # --------------------------------------------------------------------------
-# The fused step
+# Greedy Markov proposals
 # --------------------------------------------------------------------------
 
 
@@ -567,156 +566,239 @@ def _eighths(*shape: int, seed: int) -> torch.Tensor:
     return (torch.randint(-1, 2, shape, generator=gen) / 8).to(torch.bfloat16)
 
 
-def _kernel_contract(workspace, base, prev, embedding, projection, start, out):
-    """markov_argmax_step on one rank, written in torch: the kernel needs a GPU.
-
-    Clamp the previous token, round the FP32 bias to the logits dtype, add in
-    that dtype and write the global id of the argmax.
-    """
-    assert workspace.vocab_per_rank == base.shape[-1] == projection.shape[0]
-    latent = embedding[prev.long().clamp(0, embedding.shape[0] - 1)]
-    bias = (latent.float() @ projection.float().T).to(base.dtype)
-    out.copy_(torch.argmax((base + bias).float(), dim=-1) + start)
-
-
-def _shard_walk(fused: bool, monkeypatch) -> torch.Tensor:
-    """Walk a rank whose head shard is tokens [8, 24) of the 32-token vocab."""
+def test_greedy_proposals_match_the_markov_step_on_a_vocab_slice() -> None:
+    """Compare the chain on tokens [8, 24) with a shard-local Markov argmax."""
     spec, rows, start, width = 6, 3, 8, 16
-    drafter = _drafter(spec_num_tokens=spec)
+    drafter = _replicated_head_drafter(spec)
     markov = drafter.markov_head.to(torch.bfloat16)
     markov.markov_w1.weight.data = _eighths(VOCAB, RANK, seed=1)
     markov.markov_w2.weight.data = _eighths(VOCAB, RANK, seed=2)
-    drafter.lm_head = _ShardedHead(_eighths(width, HIDDEN, seed=3), start=start)
-    hidden = _eighths(rows, spec, HIDDEN, seed=4)
-    block_ids = torch.tensor([[5], [31], [-3]], dtype=torch.int32).expand(
-        rows, spec - 1
+    weight = _eighths(width, HIDDEN, seed=3)
+    hidden = _eighths(rows, spec - 1, HIDDEN, seed=4)
+    block = torch.tensor([[5], [31], [-3]], dtype=torch.int32).expand(rows, spec - 1)
+    base = (hidden @ weight.T).transpose(0, 1)
+    logits = base.new_full((spec - 1, rows, VOCAB), -torch.inf)
+    logits[:, :, start : start + width] = base
+    actual = torch.full((rows, spec), -1, dtype=torch.int32)
+    drafter._sample_block(hidden, block, actual, block_logits=logits)
+
+    expected = torch.empty_like(actual)
+    expected[:, 0] = block[:, 0].clamp_min(0)
+    projection = markov.markov_w2.weight[start : start + width]
+    for step in range(spec - 1):
+        latent = markov.markov_w1.weight[expected[:, step].long()]
+        bias = (latent.float() @ projection.float().T).to(base.dtype)
+        expected[:, step + 1] = (base[step] + bias).argmax(-1) + start
+    assert actual[:, 0].tolist() == [5, 31, 0]
+    assert ((actual[:, 1:] >= start) & (actual[:, 1:] < start + width)).all()
+    assert torch.equal(actual, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU draft sampling")
+@pytest.mark.parametrize("rows", [3, 33, 80, 160])
+@torch.inference_mode()
+def test_greedy_markov_chain_records_the_full_vocab_winners(rows):
+    from test.runtime.block_draft_test_utils import make_greedy_block
+
+    width, vocab = 8, 4096
+    torch.manual_seed(42)
+    drafter, states, slots = make_greedy_block(
+        "dspark", rows, width, vocab, "cuda", point_proposals=False, vocab_shards=1
     )
-    next_tokens = torch.full((rows, spec), -1, dtype=torch.int32)
+    assert drafter._greedy_workspace is None
+    head = drafter.markov_head
+    logits = torch.zeros(width - 1, rows, vocab, device="cuda", dtype=torch.bfloat16)
+    # Flat rows depend entirely on the preceding draw. Include padding and
+    # an anchor beyond the Markov vocabulary to exercise both lookup bounds.
+    anchors = torch.arange(rows, dtype=torch.int32, device="cuda")
+    anchors[0], anchors[1] = -1, vocab + 40
+    hidden = logits.new_empty(rows, width - 1, HIDDEN)
+    actual = anchors.new_empty(rows, width)
+    expected = torch.empty_like(actual)
+    expected[:, 0] = anchors.clamp_min(0)
+    for step in range(width - 1):
+        prev = expected[:, step].long().clamp_max(vocab - 1)
+        bias = head.markov_w1.weight[prev] @ head.markov_w2.weight.T
+        expected[:, step + 1] = (logits[step] + bias).argmax(-1)
+    drafter._sample_block(hidden, anchors[:, None], actual, block_logits=logits)
+    assert torch.equal(actual, expected)
+    assert torch.equal(states.draft_sample_ids[slots], expected[:, 1:])
+    q = torch.nn.functional.one_hot(expected[:, 1:].long(), vocab).float()
+    assert torch.equal(states.draft_probs[slots, :-1], q)
 
-    def unfused_argmax(hidden, out=None, bias_fn=None, base_logits=None):
-        assert not fused, "the fused walk must not run the unfused step"
-        assert hidden.shape[0] == base_logits.shape[0] == rows
-        bias = bias_fn(start, base_logits.shape[-1]).to(base_logits.dtype)
-        out.copy_(torch.argmax((base_logits + bias).float(), dim=-1) + start)
-        return out
-
-    drafter._greedy_argmax_vocab_parallel = unfused_argmax
-    if fused:
-        drafter._markov_argmax_workspace = MarkovArgmaxWorkspace(
-            state=None,
-            device=torch.device("cpu"),
-            max_rows=rows,
-            vocab_per_rank=width,
-            rank_dim=RANK,
-            dtype=torch.bfloat16,
-            keys=torch.empty(0, dtype=torch.int64),
-            ctas_done=torch.empty(0, dtype=torch.int32),
-            kernels={},
-        )
-        monkeypatch.setattr(dspark_module, "markov_argmax_step", _kernel_contract)
-    return drafter._sample_block(hidden, block_ids, next_tokens).clone()
-
-
-def test_the_fused_walk_proposes_what_the_unfused_walk_does(monkeypatch) -> None:
-    """The fused walk proposes exactly what the unfused walk does.
-
-    Each fused position must read its own base logits, the token just written
-    for the previous position (clamped), this rank's projection rows, and its
-    vocabulary offset.
-    """
-    unfused = _shard_walk(False, monkeypatch)
-    fused = _shard_walk(True, monkeypatch)
-    assert unfused[:, 0].tolist() == [5, 31, 0]
-    assert ((unfused[:, 1:] >= 8) & (unfused[:, 1:] < 24)).all()
-    assert torch.equal(fused, unfused)
+    # Keep every score negative and put equal winners in distinct tiles.
+    head.markov_w2.weight.zero_()
+    logits.fill_(-2.0)
+    logits[:, :, 300] = logits[:, :, 3900] = -0.5
+    drafter._sample_block(hidden, anchors[:, None], actual, block_logits=logits)
+    assert (actual[:, 1:] == 300).all()
+    assert not states.invalid_draft_rows(slots, actual[:, 1:]).any()
 
 
-def _gate_drafter(markov_dtype, markov_vocab: int, state) -> DSpark:
+def test_point_proposals_need_the_tiled_draw_over_a_gathered_head(monkeypatch) -> None:
+    """The greedy walk replaces the tiled sampler's greedy draw only."""
     drafter = _drafter()
-    drafter._markov_argmax_resolved = False
-    drafter.markov_head = VanillaMarkov(vocab_size=markov_vocab, markov_rank=128).to(
-        markov_dtype
+    monkeypatch.setitem(global_server_args_dict, "numerics", "fast")
+    assert drafter.supports_point_proposals()
+    drafter._shares_dp_head = True
+    assert not drafter.supports_point_proposals()
+    drafter._shares_dp_head = False
+    monkeypatch.setitem(
+        global_server_args_dict, "numerics", next(iter(BITWISE_ENVELOPES))
     )
-    drafter.lm_head = _ShardedHead(
-        torch.zeros(16, HIDDEN, dtype=torch.bfloat16), start=16, org_vocab_size=32
+    assert not drafter.supports_point_proposals()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU draft sampling")
+@pytest.mark.parametrize("rows", [3, 33, 80])
+@torch.inference_mode()
+def test_point_proposals_draw_the_dense_samplers_tokens(rows):
+    """Point proposals keep no q and draw the dense sampler's greedy tokens at every width."""
+    from test.runtime.block_draft_test_utils import make_greedy_block
+
+    width, vocab = 8, 4096
+    torch.manual_seed(7)
+    dense, _, _ = make_greedy_block(
+        "dspark", rows, width, vocab, "cuda", point_proposals=False, vocab_shards=1
     )
-    drafter._dist_argmax_state = state
-    drafter.input_buffers = InputBuffers(
-        max_bs=12, max_num_tokens=96, state_write_padding_pool_index=0, device="cpu"
+    point, states, _ = make_greedy_block(
+        "dspark", rows, width, vocab, "cuda", point_proposals=True, vocab_shards=1
     )
+    point.markov_head.load_state_dict(dense.markov_head.state_dict())
+    assert states.draft_probs is None and point._greedy_workspace is not None
+    # A softcapped vocab-parallel head fails the shard gate: the same walk runs.
+    gathered = _sharded_point_drafter(
+        device="cuda",
+        rows=rows,
+        width=width,
+        vocab=vocab,
+        markov_rows=vocab,
+        softcap=30.0,
+    )
+    assert gathered._greedy_keys is None
+    gathered.markov_head = point.markov_head
+    logits = torch.randn(width - 1, rows, vocab, device="cuda", dtype=torch.bfloat16)
+    # Equal winners in two tiles, and rows without a finite logit.
+    logits[:, 0] = -2.0
+    logits[:, 0, 300] = logits[:, 0, 3900] = 6.0
+    logits[2, 1] = torch.nan
+    logits[3, 2] = -torch.inf
+    anchors = torch.arange(rows, dtype=torch.int32, device="cuda")
+    anchors[0], anchors[1] = -1, vocab + 40
+    hidden = logits.new_empty(rows, width - 1, HIDDEN)
+    expected = anchors.new_empty(rows, width)
+    actual = anchors.new_empty(rows, width)
+    for count in (rows, 1, 2, rows):
+        expected.fill_(-1)
+        actual.fill_(-1)
+        dense._sample_block(
+            hidden[:count],
+            anchors[:count, None],
+            expected[:count],
+            block_logits=logits[:, :count],
+        )
+        for drafter in (point, gathered):
+            actual.fill_(-1)
+            drafter._sample_block(
+                hidden[:count],
+                anchors[:count, None],
+                actual[:count],
+                block_logits=logits[:, :count],
+            )
+            assert torch.equal(actual, expected)
+    assert not point._greedy_workspace.keys.view(torch.int64).any()
+    assert not point._greedy_workspace.arrivals.any()
+
+
+def _sharded_point_drafter(
+    *,
+    device: str = "cpu",
+    rows: int = 3,
+    width: int = 8,
+    tp_size: int = 2,
+    vocab: int = 64,
+    added: int = 0,
+    padding: int = 1,
+    markov_rows: int = 64,
+    head_dtype: torch.dtype = torch.bfloat16,
+    logit_scale: float | None = None,
+    softcap: float | None = None,
+    processor: str = "base",
+) -> DSpark:
+    """Rank 0 of a vocab-parallel head, bound for greedy point proposals.
+
+    ``processor`` builds the base processor or a model's own: ``ergo`` projects
+    FP32 logits, ``beam`` and ``inkling2`` cap the gathered logits by ``softcap``.
+    """
+    from test.runtime.block_draft_test_utils import bind_greedy_block
+
+    from transformers import PretrainedConfig
+
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.layers.logits_processor import LogitsProcessor
+    from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
+    from tokenspeed.runtime.models.beam import BeamLogitsProcessor
+    from tokenspeed.runtime.models.ergo import ErgoLogitsProcessor
+    from tokenspeed.runtime.models.inkling2 import Inkling2LogitsProcessor
+
+    tp = {"tp_rank": 0, "tp_size": tp_size, "tp_group": tuple(range(tp_size))}
+    drafter = _drafter(vocab=markov_rows)
+    drafter.markov_head = drafter.markov_head.to(torch.bfloat16)
+    drafter.lm_head = ParallelLMHead(
+        vocab + added,
+        HIDDEN,
+        params_dtype=head_dtype,
+        org_num_embeddings=vocab,
+        padding_size=padding,
+        **tp,
+    )
+    config = PretrainedConfig(vocab_size=vocab, final_logit_softcapping=softcap)
+    mapping = Mapping(rank=0, world_size=tp_size, attn_tp_size=tp_size)
+    drafter.logits_processor = {
+        "base": lambda: LogitsProcessor(
+            config,
+            logit_scale=logit_scale,
+            dp_lm_head_tp=False,
+            attn_tp_size=tp_size,
+            **tp,
+        ),
+        "ergo": lambda: ErgoLogitsProcessor(
+            config, dp_lm_head_tp=False, attn_tp_size=tp_size, **tp
+        ),
+        "beam": lambda: BeamLogitsProcessor(config, mapping),
+        "inkling2": lambda: Inkling2LogitsProcessor(config, mapping),
+    }[processor]()
+    bind_greedy_block(drafter, rows, width, vocab, device, point_proposals=True)
     return drafter
 
 
 @pytest.mark.parametrize(
-    "markov_dtype, markov_vocab, has_state, fused",
+    "variant",
     [
-        (torch.bfloat16, 32, True, True),
-        (torch.bfloat16, 32, False, False),  # no distributed-argmax slots
-        (torch.float32, 32, True, False),  # Markov head in another dtype
-        (torch.bfloat16, 24, True, False),  # a shard without Markov rows
+        {"tp_size": 1},
+        {"logit_scale": 2.0},
+        {"softcap": 30.0},
+        {"padding": 48},
+        {"added": 4},
+        {"markov_rows": 60},
+        {"head_dtype": torch.float16},
+        {"processor": "beam", "softcap": 30.0},
+        {"processor": "inkling2", "softcap": 30.0},
     ],
 )
-def test_the_fused_step_resolves_once_where_the_distributed_argmax_runs(
-    monkeypatch, markov_dtype, markov_vocab, has_state, fused
-) -> None:
-    created = []
-
-    def create(state, **kwargs):
-        created.append((state, kwargs))
-        return "workspace"
-
-    monkeypatch.setattr(dspark_module, "create_markov_argmax_workspace", create)
-    state = object() if has_state else None
-    drafter = _gate_drafter(markov_dtype, markov_vocab, state)
-    block_logits = torch.zeros(3, 16, dtype=torch.bfloat16)
-
-    for _ in range(2):
-        got = drafter._resolve_markov_argmax(block_logits)
-        assert got == ("workspace" if fused else None)
-    assert drafter._markov_argmax_resolved
-    if fused:
-        assert created == [
-            (
-                state,
-                dict(
-                    device=block_logits.device,
-                    max_rows=12,
-                    vocab_per_rank=16,
-                    rank_dim=128,
-                    dtype=torch.bfloat16,
-                ),
-            )
-        ]
-    else:
-        assert created == []
-
-
-def test_the_fused_step_is_never_resolved_inside_a_capture(monkeypatch) -> None:
-    """A first walk inside a capture keeps the unfused step for now.
-
-    Allocation and compilation belong to warmup, so the verdict waits for an
-    eager walk.
-    """
-    monkeypatch.setattr(
-        dspark_module, "is_current_stream_capturing", lambda device: True
-    )
-    monkeypatch.setattr(
-        dspark_module,
-        "create_markov_argmax_workspace",
-        lambda *a, **k: pytest.fail("created inside a capture"),
-    )
-    drafter = _gate_drafter(torch.bfloat16, 32, object())
-    assert drafter._resolve_markov_argmax(torch.zeros(3, 16)) is None
-    assert not drafter._markov_argmax_resolved
-
-
-def test_cpu_markov_fallback_does_not_query_cuda_capture(monkeypatch) -> None:
-    """The non-CUDA fallback must work without CUDA runtime bindings."""
-
-    def unavailable_cuda():
-        pytest.fail("CPU Markov fallback queried the CUDA capture state")
-
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", unavailable_cuda)
-    drafter = _gate_drafter(torch.bfloat16, 32, None)
-    assert drafter._resolve_markov_argmax(torch.zeros(3, 16)) is None
-    assert drafter._markov_argmax_resolved
+def test_point_walk_keeps_gathered_rows_unless_the_shards_tile_the_vocab(variant):
+    """Shards that tile the vocabulary keep the walk on this rank's shard, an
+    FP32 projection and uncapped model processors included. A single rank, a
+    scaled or capped head (the cap after the gather too), padded or added
+    rows, a Markov head short of the vocabulary and other weights keep the
+    gathered walk."""
+    for processor in ("ergo", "beam", "inkling2"):
+        assert _sharded_point_drafter(processor=processor)._greedy_keys is not None
+    sharded = _sharded_point_drafter()
+    assert sharded._greedy_workspace is not None
+    # Odd rows send a spare key: the one-hop exchange moves 16-byte units.
+    assert tuple(sharded._greedy_keys.shape) == (4,)
+    assert tuple(sharded._greedy_gathered_keys.shape) == (8,)
+    gathered = _sharded_point_drafter(**variant)
+    assert gathered._greedy_workspace is not None
+    assert gathered._greedy_keys is None and gathered._greedy_gathered_keys is None

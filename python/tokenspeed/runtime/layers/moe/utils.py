@@ -21,14 +21,48 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from enum import Enum, IntEnum
 from typing import TYPE_CHECKING
 
+from tokenspeed_kernel.platform import current_platform
+
 if TYPE_CHECKING:
+    import torch
+    from tokenspeed_kernel.ops.moe.gluon import GluonPetitCapacity
+
+    from tokenspeed.runtime.configs.model_config import ModelConfig
     from tokenspeed.runtime.execution.context import ForwardContext
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
 logger = logging.getLogger(__name__)
+
+
+def mega_moe_capacity(attn_dp_size: int) -> int:
+    """Bound prefill and speculative verify rows before allocating workspace."""
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    args = global_server_args_dict
+    prefill = int(args.get("chunked_prefill_size") or 0)
+    if prefill <= 0:
+        max_model_len = args["max_model_len"]
+        if max_model_len is None or max_model_len <= 0:
+            raise ValueError(
+                "MegaMoE requires a positive --max-model-len "
+                "when chunked prefill is disabled"
+            )
+        prefill = args["max_prefill_tokens"] + max_model_len
+    verify_tokens = max(int(args.get("speculative_num_draft_tokens") or 1), 1)
+    per_dp_requests = int(args.get("max_num_seqs") or 0) // attn_dp_size
+    decode_batch = max(
+        per_dp_requests, int(args.get("max_cudagraph_capture_size") or 0)
+    )
+    return max(
+        prefill,
+        int(args.get("prefill_graph_max_tokens") or 0),
+        decode_batch * verify_tokens,
+        1,
+    )
 
 
 class RoutingMethodType(IntEnum):
@@ -243,3 +277,143 @@ def get_deepep_mode() -> DeepEPMode:
         logger.warning("DEEPEP_MODE is not initialized, using auto mode")
         DEEPEP_MODE = DeepEPMode.AUTO
     return DEEPEP_MODE
+
+
+@dataclass(frozen=True)
+class MoeLiveRequests:
+    """A MoE apply kernel that routes only a padded replay's live rows.
+
+    Attributes:
+        apply_kernel_name: The registered MoE apply kernel that reads ``pair``.
+        pair: The device's int32 ``(live, padded)`` counts, shape ``[2]``:
+            requests in a padded decode replay, token rows in a prefill
+            stage; ``(1, 1)`` routes every row.
+    """
+
+    apply_kernel_name: str
+    pair: torch.Tensor
+
+
+def moe_live_requests(
+    backend: MoeBackend, device: torch.device | str
+) -> MoeLiveRequests | None:
+    """The live-request pair ``backend``'s MegaMoE kernel reads, or None.
+
+    Every launch of that kernel, target and drafter alike, dispatches and
+    combines only the first ``num_tokens * live // padded`` of its rows. A
+    padded graph replay writes its counts into the pair before it runs and
+    (1, 1) after, so its filler rows reach no expert. Both writers take the
+    pair from here, so a backend serves both or neither: ForwardStepRunner
+    around a padded decode replay, and PrefillGraph around each stage of a
+    narrowed attention-DP prefill replay (``dp_prefill_graph_live_counts``).
+
+    A prefill stage writes token-row counts, one row per token with its live
+    rows first. A padded decode replay writes request counts, so its share is
+    exactly the live rows only when every model calling the kernel passes it
+    its attention-DP group's whole padded batch, request-major, with the same
+    number of rows for every request and the filler requests last.
+    ForwardStepRunner arms the pair only under such layouts
+    (``mega_moe_stages_whole_batches``) and unpacked queries; a model that
+    reorders or slices those rows before the MoE would lose live rows.
+
+    Args:
+        backend: The configured MoE backend.
+        device: The device whose pair to return.
+
+    Returns:
+        The kernel and its pair, or None when the backend's kernels route
+        every row.
+    """
+    # The pair is staging state shared by every MegaMoE layer, target and
+    # drafter alike, not a kernel op: hooks on a registered kernel are reached
+    # through a MoE layer's plan, and the decode runner holds no MoE layer.
+    if backend.is_mega_moe():
+        from tokenspeed_kernel.ops.moe.deep_gemm import mega_moe_live_requests
+
+        return MoeLiveRequests(
+            "deep_gemm_mxfp4_mega_moe_apply", mega_moe_live_requests(device)
+        )
+    if backend.is_gluon_petit():
+        from tokenspeed_kernel.ops.moe.gluon import gluon_petit_live_requests
+
+        return MoeLiveRequests(
+            "gluon_petit_mxfp4_megamoe_apply", gluon_petit_live_requests(device)
+        )
+    return None
+
+
+def decode_tokens_per_rank(
+    max_num_seqs: int,
+    attn_dp_size: int,
+    speculative_algorithm: str | None,
+    speculative_num_draft_tokens: int | None,
+) -> int:
+    """Tokens one attention-DP rank feeds a full decode step: its share of
+    --max-num-seqs, each request at the speculative verify width.
+
+    Args:
+        max_num_seqs: The server's ``--max-num-seqs``.
+        attn_dp_size: The number of attention data-parallel ranks.
+        speculative_algorithm: The speculative algorithm, or None without
+            speculation.
+        speculative_num_draft_tokens: The tokens each request verifies per
+            step. Resolved whenever ``speculative_algorithm`` is set; None, and
+            unused, without speculation.
+    """
+    verify_tokens = (
+        speculative_num_draft_tokens if speculative_algorithm is not None else 1
+    )
+    return max_num_seqs // attn_dp_size * verify_tokens
+
+
+def gluon_petit_model_capacity(
+    server_args: ServerArgs,
+    model_config: ModelConfig,
+    draft_model_config: ModelConfig | None,
+) -> GluonPetitCapacity | None:
+    """Gluon Petit's per-rank token capacity for the served models, or None
+    without Petit on CDNA4.
+
+    The smallest capacity among the routed-expert shapes the target's model
+    class and the draft's report (``get_routed_expert_shape``) at this EP size;
+    a draft class that reports none has no routed experts. Raises ValueError
+    when the target reports no shape, or a shape Petit does not serve.
+    """
+    if server_args.all2all_backend != "gluon_petit" or not current_platform().is_cdna4:
+        return None
+    # A capacity query for the selected backend, not a kernel call: no plan to
+    # select through the registry exists before the model is built.
+    from tokenspeed_kernel.ops.moe.gluon import gluon_petit_capacity
+
+    from tokenspeed.runtime.model_loader import get_model_architecture
+
+    model_class, architecture = get_model_architecture(model_config)
+    if not hasattr(model_class, "get_routed_expert_shape"):
+        raise ValueError(
+            f"--all2all-backend gluon_petit sizes its workspace from the model's "
+            f"routed experts, but {architecture} does not report them; implement "
+            f"{model_class.__name__}.get_routed_expert_shape"
+        )
+    shapes = [model_class.get_routed_expert_shape(model_config.hf_config)]
+    if draft_model_config is not None:
+        draft_class, _ = get_model_architecture(draft_model_config)
+        if hasattr(draft_class, "get_routed_expert_shape"):
+            shapes.append(
+                draft_class.get_routed_expert_shape(draft_model_config.hf_config)
+            )
+    ep_size = server_args.mapping.moe.ep_size
+    capacities = []
+    for shape in shapes:
+        capacity = gluon_petit_capacity(
+            shape.num_experts,
+            shape.top_k,
+            shape.hidden_size,
+            shape.intermediate_size,
+            ep_size,
+        )
+        if capacity is None:
+            raise ValueError(
+                f"Gluon Petit MegaMoE has no profile for {shape} at EP{ep_size}"
+            )
+        capacities.append(capacity)
+    return min(capacities, key=lambda capacity: capacity.max_tokens_per_rank)

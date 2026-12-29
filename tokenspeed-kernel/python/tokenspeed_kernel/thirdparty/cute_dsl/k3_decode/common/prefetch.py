@@ -11,9 +11,12 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import make_fake_stream
-
-from .host import fake
-from .primitives import launch, prefetch_bulk, thread
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.host import fake
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.primitives import (
+    launch,
+    prefetch_bulk,
+    thread,
+)
 
 
 class L2Prefetch:

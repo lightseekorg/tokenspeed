@@ -211,8 +211,9 @@ def _compile_fwd(
     in-kernel to ``dtype`` for the P@V MMA)."""
     import cutlass.cute as cute
     from flash_attn.cute.cute_dsl_utils import to_cute_tensor
-
-    from .flash_fwd_sm100_bias import FlashAttentionForwardSm100
+    from tokenspeed_kernel.ops.attention.rmha._cute_dsl.flash_fwd_sm100_bias import (
+        FlashAttentionForwardSm100,
+    )
 
     kernel = FlashAttentionForwardSm100(
         head_dim=head_dim,
@@ -345,8 +346,9 @@ def _compile_combine(head_dim, dtype, num_splits, use_pdl=False):
     import cutlass.cute as cute
     from cutlass import Float32
     from quack.compile_utils import make_fake_tensor as fake_tensor
-
-    from .flash_fwd_combine import FlashAttentionForwardCombine
+    from tokenspeed_kernel.ops.attention.rmha._cute_dsl.flash_fwd_combine import (
+        FlashAttentionForwardCombine,
+    )
 
     k_block_size = 64 if head_dim <= 64 else 128
     tile_m = 8 if k_block_size % 128 == 0 else (16 if k_block_size % 64 == 0 else 32)

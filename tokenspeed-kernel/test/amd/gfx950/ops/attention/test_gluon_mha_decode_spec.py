@@ -34,7 +34,7 @@ import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.attention.mha import torch_paged_attention
 from tokenspeed_kernel.ops.attention.mha import mha_decode_with_kvcache
-from utils import is_cdna4
+from utils import is_cdna4, recorded_triton_launches
 
 MAX_CONTEXT = 50176
 
@@ -294,7 +294,6 @@ def test_uniform_row_groups_with_an_output_gate_keep_every_bit(kv_dtype, window)
     if not is_cdna4():
         pytest.skip("requires gfx950")
     from tokenspeed_kernel.ops.layernorm import weightless_rmsnorm_gated_sigmoid
-    from torch.profiler import ProfilerActivity, profile
 
     torch.manual_seed(11)
     running, positions, page, heads, dim = 9, 8, 64, 16, 64
@@ -324,9 +323,9 @@ def test_uniform_row_groups_with_an_output_gate_keep_every_bit(kv_dtype, window)
     expected = weightless_rmsnorm_gated_sigmoid(
         plain.view(rows, heads * dim), gate, heads, dim, 1e-6, False
     )
-    # A fallback to the separate op would give the same bits; the profile
-    # shows the kernel's own store applied the gate.
-    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+    # A fallback to the separate op would give the same bits; the launches
+    # show the kernel's own store applied the gate.
+    with recorded_triton_launches() as launched:
         grouped = mha_decode_with_kvcache(
             **inputs,
             solution="gluon",
@@ -336,8 +335,7 @@ def test_uniform_row_groups_with_an_output_gate_keep_every_bit(kv_dtype, window)
             output_gate=gate,
             output_gate_eps=1e-6,
         )
-        torch.cuda.synchronize()
-    assert not any("gated_sigmoid" in event.name for event in prof.events())
+    assert not any("gated_sigmoid" in name for name in launched)
     assert torch.equal(
         grouped.view(rows, -1).view(torch.int16), expected.view(torch.int16)
     )

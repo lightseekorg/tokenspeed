@@ -387,6 +387,7 @@ TEST(ForwardBatch, OwnsResolvedSnapshotAfterSourceTableIsFreed) {
     prefill.block_tables.emplace("full", ForwardBlockTable{full.allocator, row, 0});
     ops.emplace_back(std::move(prefill));
     const ForwardBatch batch{std::move(ops)};
+    // NOLINTNEXTLINE(performance-unnecessary-copy-initialization): verifies copy shares backing storage
     const ForwardBatch copied{batch};
 
     full.allocator.Free(row);

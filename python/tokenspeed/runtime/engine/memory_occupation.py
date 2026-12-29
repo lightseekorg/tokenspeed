@@ -87,12 +87,24 @@ def memory_regions(
         adapter.pause(tag="kv_cache")
 
     def resume_kv_cache() -> None:
-        device.before_kv_resume()
-        adapter.resume(tag="kv_cache")
+        restored_host = device.before_kv_resume()
+        try:
+            adapter.resume(tag="kv_cache")
+        except BaseException:
+            rollback = getattr(device, "rollback_kv_resume_host", None)
+            if rollback is not None:
+                rollback()
+            raise
         # Finish restoring or clearing the arena before exposing it to PD.
-        device.finish_kv_resume(
-            synchronize_before_registration=synchronize_kv_before_registration
-        )
+        if restored_host:
+            device.finish_kv_resume(
+                synchronize_before_registration=synchronize_kv_before_registration,
+                freshly_restored_host_regions=restored_host,
+            )
+        else:
+            device.finish_kv_resume(
+                synchronize_before_registration=synchronize_kv_before_registration
+            )
 
     def allocator_region(tag: str) -> MemoryRegion:
         def release() -> None:

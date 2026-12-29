@@ -384,7 +384,17 @@ def _triton_kpool_prefill_tail_write_impl(
     )
 
 
-@triton.jit
+# One binary serves the verify's K + 1 steps, the draft's one step (key
+# strides stay multiples of 16) and a mixed batch's per-request metadata,
+# which are slices at its first decode row.
+@triton.jit(
+    do_not_specialize=["num_steps"],
+    do_not_specialize_on_alignment=[
+        "seq_lens_ptr",
+        "request_slots_ptr",
+        "index_table_ptr",
+    ],
+)
 def _kpool_decode_append_kernel(
     k_ptr,
     gate_ptr,
@@ -396,8 +406,9 @@ def _kpool_decode_append_kernel(
     index_values_ptr,
     index_scales_ptr,
     ape_ptr,
-    k_stride_req: tl.constexpr,
-    k_stride_step: tl.constexpr,
+    k_stride_req,
+    k_stride_step,
+    num_steps,
     tail_stride_req: tl.constexpr,
     tail_stride_pool: tl.constexpr,
     index_table_stride_req: tl.constexpr,
@@ -407,7 +418,6 @@ def _kpool_decode_append_kernel(
     index_scales_stride_page: tl.constexpr,
     index_scales_stride_row: tl.constexpr,
     ape_stride_pool: tl.constexpr,
-    NUM_STEPS: tl.constexpr,
     INDEX_ROWS_PER_PAGE: tl.constexpr,
     POOL_SIZE: tl.constexpr,
     TAIL_SIZE: tl.constexpr,
@@ -423,14 +433,14 @@ def _kpool_decode_append_kernel(
     mask = offs < HEAD_DIM
 
     final_seq_len = tl.load(seq_lens_ptr + req).to(tl.int32)
-    first_before = final_seq_len - NUM_STEPS
+    first_before = final_seq_len - num_steps
     request_slot = tl.load(request_slots_ptr + req).to(tl.int64)
     valid_request = (request_slot > 0) & (request_slot < TAIL_NUM_REQUESTS)
     request_slot = tl.where(valid_request, request_slot, 0)
     active = (first_before >= 0) & valid_request
     tail_base = request_slot * tail_stride_req
 
-    for step in tl.static_range(0, NUM_STEPS):
+    for step in range(0, num_steps):
         before = first_before + step
         safe_before = tl.maximum(before, 0)
         logical_slot = safe_before % POOL_SIZE
@@ -621,6 +631,7 @@ def _triton_kpool_decode_append_impl(
         ape,
         k.stride(0),
         k.stride(1),
+        steps,
         tail_k.stride(0),
         tail_k.stride(1),
         index_block_table.stride(0),
@@ -630,7 +641,6 @@ def _triton_kpool_decode_append_impl(
         index_scales.stride(0),
         index_scales.stride(1),
         ape.stride(0),
-        NUM_STEPS=steps,
         INDEX_ROWS_PER_PAGE=index_rows_per_page,
         POOL_SIZE=pool_size,
         TAIL_SIZE=tail_size,

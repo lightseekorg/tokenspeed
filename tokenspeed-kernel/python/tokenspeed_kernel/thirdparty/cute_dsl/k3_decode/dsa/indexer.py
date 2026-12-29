@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-# Vendored from vLLM's Kimi-K3.1 specialized decode (cutedsl/dsa/indexer.py): the
-# FP8 tensor-parallel IndexerScore and IndexerSelect, without the MXFP4, DCP pitch,
-# local top-N and exchange variants. Modified to reproduce DeepGEMM's FP32 paged
-# MQA logits and an exact FP32 top-k:
+# Vendored from vLLM's Kimi-K3.1 specialized decode (cutedsl/dsa/indexer.py):
+# the FP8 scorer and radix selector adapted for KVP candidate exchange.
 # - The scorer's epilogue sums the heads in FP32 in DeepGEMM's SM100 order
 #   (sm100_mqa_logits.cuh, FP32 reduce: x + |x|, two FMA chains over heads
 #   (4i, 4i + 1) and (4i + 2, 4i + 3), the chains added, the two lanes added and
@@ -15,40 +13,15 @@
 # - The select ranks 32-bit order-preserving keys (-0 as +0) in three radix
 #   digits of 11, 11 and 10 bits and keeps 32-bit vector maxima; its bound uses
 #   the maxima's top 22 bits.
-# - Row ends come from per-request lengths (row j of q sees length - q + 1 + j
-#   keys), clamped to the block table; row, request, page and table sizes are
-#   runtime values, and the block table and the slot rows are runtime-strided.
-# - The select never releases its dependents early: the sparse core reads the
-#   counts before its PDL wait.
-# - A KVP mode (compile_candidates): the scorer scores every request over a
-#   rank's compact local pages, each row to its own end (row_ends), and
-#   IndexerCandidates writes each row's local top-k as logical positions and
-#   FP32 logits (from the order keys) instead of slots.
+# - Each rank scores its compact pages up to each query's local end and emits
+#   logical positions and FP32 logits for the cross-rank merge.
 
-"""Fused decode indexer of a DSA layer: FP32 logits and an exact top-k.
+"""KVP decode index candidates, produced by two PDL-chained kernels.
 
-Two PDL-chained kernels replace the paged MQA logits, the non-finite scrub, the
-top-k and the slot mapping of a decode step:
-
-  IndexerScore   persistent tcgen05 scorer over the 128-key tiles of every
-                 request (key-balanced across the SMs): one [128 keys x q * 32]
-                 FP8 MMA per tile scores all ``q`` rows of a request, so each key
-                 page is read once per step. The epilogue forms DeepGEMM's FP32
-                 logit of each (row, key) bit for bit, stores it into a
-                 request-compact FP32 scratch and each 8 keys' largest 32-bit
-                 order key into a scratch 1/8 its size. Requests whose rows all
-                 fit the top-k are not scored.
-  IndexerSelect  one CTA per row: the K-th largest of the row's 8-key maxima
-                 bounds its K-th largest key from below, so only the keys at or
-                 above that bound are candidates; an exact radix select over them
-                 and one ordered pass write the selected keys' slots in key order
-                 (ties at the threshold go to the lowest keys), -1 past the count.
-                 A row of at most ``topk`` keys takes all of them without reading
-                 logits.
-
-Scratch: request r's rows are consecutive ``tiles(r) * 128``-key rows starting at
-element ``q * 128 * (tiles of the requests before r)``, ``tiles(r) =
-ceil(length(r) / 128)`` for a request longer than the top-k and 0 otherwise.
+IndexerScore scores 128 keys against all q rows of a request per tile. It writes
+FP32 logits and the largest order key per eight keys to request-compact scratch.
+IndexerCandidates selects each row's local top-k in logical position order.
+Requests that fit the global top-k skip scoring on every rank.
 """
 
 import functools
@@ -90,7 +63,7 @@ LOW_BINS = 1024  # the last digit: bits 9..0
 # Vector maxima of a row kept in shared memory (rows of up to 128K keys; longer
 # rows read the rest from the scorer's scratch).
 TOPS = 16384
-CANDIDATES = 6144  # keys at or above the bound (more: the exact select over the row)
+CANDIDATES = 12288  # keys at or above the bound (more: the exact select over the row)
 HOT = 4096  # vectors holding a candidate (more: the exact select over the row)
 NEG_INF_BITS = 0xFF800000
 NEG_INF_KEY = 0x007FFFFF  # order_key(NEG_INF_BITS)
@@ -184,24 +157,16 @@ def clamp_end(value: Int32, cap: Int32) -> Int32:
 
 
 @cute.jit
-def request_tiles(seq_lens: cute.Tensor, r: Int32, cap: Int32, topk) -> Int32:
-    """128-key tiles of request ``r``; 0 when all its rows fit the top-k (its
-    last row sees the most keys)."""
-    end = clamp_end(seq_lens[r], cap)
-    tiles = Int32(0)
-    if end > topk:
-        tiles = (end + Int32(TILE - 1)) // Int32(TILE)
-    return tiles
-
-
-@cute.jit
 def kvp_request_tiles(
     seq_lens: cute.Tensor, global_ends: cute.Tensor, r: Int32, cap: Int32, q, topk
 ) -> Int32:
     """128-key tiles of request ``r`` on a KVP rank; 0 when its last row's keys
     over every rank (``global_ends``) fit the top-k: every row keeps all its keys
     and reads no logits."""
-    tiles = request_tiles(seq_lens, r, cap, 0)
+    end = clamp_end(seq_lens[r], cap)
+    tiles = Int32(0)
+    if end > 0:
+        tiles = (end + Int32(TILE - 1)) // Int32(TILE)
     if global_ends[r * Int32(q) + Int32(q - 1)] <= Int32(topk):
         tiles = Int32(0)
     return tiles
@@ -224,11 +189,11 @@ def warp_sum(value: Uint32) -> Uint32:
 
 
 @cute.jit
-def warp_totals(scan, warp, lane):
+def warp_totals(scan, warp, lane, warps: cutlass.Constexpr[int] = SELECT_WARPS):
     """(sum of ``scan`` over the warps before ``warp``, sum over all): every
-    warp scans the per-warp words itself."""
+    warp scans the per-warp words of the CTA's ``warps`` itself."""
     x = Uint32(0)
-    if lane < SELECT_WARPS:
+    if lane < warps:
         x = scan[lane]
     inclusive = warp_inclusive(x, lane)
     return (
@@ -238,14 +203,16 @@ def warp_totals(scan, warp, lane):
 
 
 @cute.jit
-def block_exclusive(value: Uint32, scan, warp, lane):
+def block_exclusive(
+    value: Uint32, scan, warp, lane, warps: cutlass.Constexpr[int] = SELECT_WARPS
+):
     """(exclusive prefix over the CTA's threads in order, total); ``scan``:
-    one word per warp."""
+    one word per warp of the CTA's ``warps``."""
     inclusive = warp_inclusive(value, lane)
     if lane == 31:
         scan[warp] = inclusive
     cute.arch.sync_threads()
-    prior, total = warp_totals(scan, warp, lane)
+    prior, total = warp_totals(scan, warp, lane, warps)
     cute.arch.sync_threads()
     return prior + inclusive - value, total
 
@@ -260,10 +227,12 @@ def topdown(
     tid,
     warp,
     lane,
+    threads: cutlass.Constexpr[int] = SELECT_THREADS,
 ):
     """info[2] = the bin where the counts summed from the top bin down reach
-    ``need``, info[3] = the count above it (the caller presets both)."""
-    per = max(1, bins // SELECT_THREADS)
+    ``need``, info[3] = the count above it (the caller presets both), over a
+    CTA of ``threads``."""
+    per = max(1, bins // threads)
     top = bins - 1 - per * tid
     mine = Uint32(0)
     if top >= 0:
@@ -273,7 +242,7 @@ def topdown(
     if lane == 31:
         scan[warp] = inclusive
     cute.arch.sync_threads()
-    prior, _ = warp_totals(scan, warp, lane)
+    prior, _ = warp_totals(scan, warp, lane, threads // 32)
     above = prior + inclusive - mine
     if above < need and above + mine >= need:
         running = above
@@ -361,15 +330,13 @@ class IndexerScore:
     in); ``cache`` the packed index-K plane bytes [slots, 132] (per 64-slot page
     the FP8 keys, then one FP32 scale per key); ``table`` the int32 block table
     [requests, pages]; ``seq_lens`` the int32 request lengths [requests];
-    ``global_ends`` (KVP only) every row's keys over every rank [rows], no tiles
+    ``global_ends`` every row's keys over every rank [rows], no tiles
     for a request whose last row's fit the top-k; ``logits`` / ``tops`` the
     FP32 / int32 scratch."""
 
-    def __init__(self, q: int, topk: int, ctas: int, pdl: bool, dcp: bool):
+    def __init__(self, q: int, topk: int, ctas: int, pdl: bool):
         assert 1 <= q <= 8
-        self.q, self.topk, self.ctas, self.pdl, self.dcp = q, topk, ctas, pdl, dcp
-        # A KVP rank scores every request: its share of the top-k is unknown.
-        self.tile_topk = 0 if dcp else topk
+        self.q, self.topk, self.ctas, self.pdl = q, topk, ctas, pdl
         self.stages = STAGES
         self.n = q * HEADS
         self.tiler = (TILE, self.n, DIM)
@@ -518,18 +485,10 @@ class IndexerScore:
                 cute.arch.fence_view_async_tmem_load()
 
     @cute.jit
-    def row_end(self, seq_lens, row_ends, request, lane, cap):
-        """Row ``min(lane, q - 1)`` of ``request``'s visible keys: a decode
-        window's from the request length, or under KVP each row's own count
-        of this rank's keys (``row_ends``)."""
-        Q = self.q
-        j = cutlass.min(lane, Int32(Q - 1))
-        end = Int32(0)
-        if cutlass.const_expr(self.dcp):
-            end = clamp_end(row_ends[request * Int32(Q) + j], cap)
-        else:
-            end = clamp_end(seq_lens[request] - (Q - 1) + j, cap)
-        return end
+    def row_end(self, row_ends, request, lane, cap):
+        """Number of local keys visible to this query row."""
+        j = cutlass.min(lane, Int32(self.q - 1))
+        return clamp_end(row_ends[request * Int32(self.q) + j], cap)
 
     @cute.kernel
     def kernel(
@@ -605,12 +564,9 @@ class IndexerScore:
         requests = seq_lens.shape[0]
         cap = table.shape[1] * Int32(PAGE)
         for r in cutlass.range(tidx, requests, SCORE_THREADS, unroll=1):
-            if cutlass.const_expr(self.dcp):
-                sStart[r + 1] = kvp_request_tiles(
-                    seq_lens, global_ends, r, cap, Q, self.topk
-                )
-            else:
-                sStart[r + 1] = request_tiles(seq_lens, r, cap, self.tile_topk)
+            sStart[r + 1] = kvp_request_tiles(
+                seq_lens, global_ends, r, cap, Q, self.topk
+            )
         cute.arch.sync_threads()
         if warp == 0:
             carry = Int32(0)
@@ -678,7 +634,7 @@ class IndexerScore:
                 n_page = table_entry(
                     table, n_req, cutlass.min(n_k0 // PAGE + lane, max_page)
                 )
-                n_end = self.row_end(seq_lens, row_ends, n_req, lane, cap)
+                n_end = self.row_end(row_ends, n_req, lane, cap)
             has_item = n_nt > 0
             while has_item:
                 req = n_req
@@ -691,7 +647,7 @@ class IndexerScore:
                     n_page = table_entry(
                         table, n_req, cutlass.min(n_k0 // PAGE + lane, max_page)
                     )
-                    n_end = self.row_end(seq_lens, row_ends, n_req, lane, cap)
+                    n_end = self.row_end(row_ends, n_req, lane, cap)
                 qs = j % 2
                 cute.arch.mbarrier_wait(q_empty + qs, ((j // 2) & 1) ^ 1)
                 if lane < Q:
@@ -847,50 +803,21 @@ class IndexerScore:
 # --------------------------------------------------------------------------
 # Select
 # --------------------------------------------------------------------------
-class IndexerSelect:
-    """The exact top-``topk`` of every row (one CTA per row) -> ``out`` [rows,
-    topk]: the global slots (``page * 64 + offset`` through the block table) of
-    the selected keys in key order, -1 past the row's count, and ``lens``
-    [rows]: the counts.
-
-    The K-th largest of the scorer's per-8 vector maxima bounds the K-th largest
-    key from below (each of those vectors holds a key at least as large), so only
-    the keys at or above it, about K of them, are candidates. Rows of fewer than
-    2K vectors bound from their keys instead. A three-digit radix select over the
-    candidates finds the threshold; rows whose candidates overflow the shared
-    lists take the same select over every key."""
+class IndexerCandidates:
+    """A KVP rank's local top-``topk`` candidates of every row (one CTA per row)
+    -> ``positions`` [rows, topk]: each selected key's logical position through
+    its request's logical page columns (``table``), and ``scores`` [rows, topk]:
+    its FP32 logit; ``-1`` / ``-inf`` past the row's count and for a ``-inf``
+    logit. When the global window exceeds the top-k, a
+    row of at most ``topk`` keys reads its logits for all of them; longer rows
+    take the exact select (ties to the lowest keys). Row ``r`` sees
+    ``row_ends[r]`` keys of this rank and ``global_ends[r]`` over every rank;
+    a row whose ``global_ends`` fit the top-k keeps all its keys, every one
+    scored 0, without reading logits."""
 
     def __init__(self, q: int, topk: int, pdl: bool):
         assert 1 <= q <= 8 and topk % SELECT_THREADS == 0 and 0 < topk <= 4096
         self.q, self.topk, self.pdl = q, topk, pdl
-        # The scorer's tile accounting: requests no longer than this are unscored.
-        self.tile_topk = topk
-
-    @cute.jit
-    def __call__(
-        self,
-        logits: cute.Tensor,
-        tops: cute.Tensor,
-        seq_lens: cute.Tensor,
-        table: cute.Tensor,
-        out: cute.Tensor,
-        lens: cute.Tensor,
-        stream,
-    ):
-        self.kernel(logits, tops, seq_lens, table, out, lens).launch(
-            grid=(out.shape[0], 1, 1),
-            block=(SELECT_THREADS, 1, 1),
-            stream=stream,
-            use_pdl=self.pdl,
-        )
-
-    @cute.jit
-    def emit(self, emit_args, pos, index, key):
-        """Key ``index``'s global slot at position ``pos`` of the row (its
-        order key ``key`` unused)."""
-        out, table, request, row = emit_args
-        page = table_entry(table, request, index >> 6)
-        out[row, pos] = page * Int32(PAGE) + (index & Int32(PAGE - 1))
 
     @cute.jit
     def shared(self):
@@ -1050,6 +977,57 @@ class IndexerSelect:
             )
 
     @cute.jit
+    def emit_staged(self, sm, listed, threshold, take, emit_args, warp, lane):
+        """``emit_list`` for long lists: the ordered rounds stage each selected
+        (index, key) by output position in the vector maxima's shared copy, then
+        every thread emits its positions."""
+        counts, cand_index, cand_key, staged = sm[2], sm[4], sm[5], sm[7]
+        K = self.topk
+        share = (listed + SELECT_WARPS - 1) // SELECT_WARPS
+        first = cutlass.min(warp * share, listed)
+        last = cutlass.min(first + share, listed)
+        n_a = Uint32(0)
+        n_t = Uint32(0)
+        for i in cutlass.range(first + lane, last, 32, unroll=1):
+            key = cand_key[i]
+            if key > threshold:
+                n_a += Uint32(1)
+            elif key == threshold:
+                n_t += Uint32(1)
+        carry_a, carry_t = self.warp_carries(counts, n_a, n_t, warp, lane)
+        for start in cutlass.range(first, last, 32, unroll=1):
+            i = start + lane
+            n_a = Uint32(0)
+            n_t = Uint32(0)
+            key = Uint32(0)
+            if i < last:
+                key = cand_key[i]
+                if key > threshold:
+                    n_a = Uint32(1)
+                elif key == threshold:
+                    n_t = Uint32(1)
+            packed = (n_a << Uint32(16)) | n_t
+            inclusive = warp_inclusive(packed, lane)
+            exclusive = inclusive - packed
+            total = cute.arch.shuffle_sync(inclusive, 31)
+            pos_a = carry_a + (exclusive >> Uint32(16))
+            pos_t = carry_t + (exclusive & Uint32(0xFFFF))
+            pos = Int32(-1)
+            if n_a != Uint32(0):
+                pos = Int32(pos_a + cutlass.min(pos_t, take))
+            if n_t != Uint32(0) and pos_t < take:
+                pos = Int32(pos_a + pos_t)
+            if pos >= 0:
+                staged[pos] = Uint32(cand_index[i])
+                staged[K + pos] = key
+            carry_a += total >> Uint32(16)
+            carry_t += total & Uint32(0xFFFF)
+        cute.arch.sync_threads()
+        tid, _, _ = cute.arch.thread_idx()
+        for p in cutlass.range(tid, K, SELECT_THREADS, unroll=1):
+            self.emit(emit_args, p, Int32(staged[p]), staged[K + p])
+
+    @cute.jit
     def emit_row(
         self, sm, address, length, vectors, threshold, take, emit_args, warp, lane
     ):
@@ -1109,36 +1087,74 @@ class IndexerSelect:
 
     @cute.jit
     def bound(self, sm, address, tops_address, length, vectors, dense, tid, warp, lane):
-        """A lower bound of the row's K-th largest key: the top 22 bits of the K-th
-        largest vector maximum (``dense``: of the K-th largest key). Fills the
-        vector maxima's shared copy."""
+        """(a lower bound of the row's K-th largest key: the top 22 bits of the K-th
+        largest vector maximum (``dense``: of the K-th largest key), the count of
+        maxima (keys) above those 22 bits). Fills the vector maxima's shared copy."""
         hist, scan, _, info = sm[0], sm[1], sm[2], sm[3]
         tops_s = sm[7]
         K = self.topk
+        # A dense row has under 2K vectors: at most ``held`` per thread, kept in
+        # registers for the second pass while that is at most 4.
+        held: cutlass.Constexpr = (2 * K + SELECT_THREADS - 1) // SELECT_THREADS
+        hold: cutlass.Constexpr = held <= 4
+        keys = cute.make_rmem_tensor((held, 8), Uint32)
         self.clear(hist, info, tid)
-        if dense:
+        if dense and not hold:
             for v in cutlass.range(tid, vectors, SELECT_THREADS, unroll=1):
-                keys = vector_keys(address, v, length)
-                tops_s[v] = vector_max(keys)
+                loaded = vector_keys(address, v, length)
+                tops_s[v] = vector_max(loaded)
                 for e in cutlass.range_constexpr(8):
                     if v * 8 + e < length:
-                        shared_add(hist.iterator + (keys[e] >> Uint32(21)), 1)
+                        shared_add(hist.iterator + (loaded[e] >> Uint32(21)), 1)
+        elif dense:
+            # Every load first, then the adds.
+            for i in cutlass.range_constexpr(held):
+                v = tid + i * SELECT_THREADS
+                for e in cutlass.range_constexpr(8):
+                    keys[i, e] = Uint32(0)
+                if v < vectors:
+                    loaded = vector_keys(address, v, length)
+                    for e in cutlass.range_constexpr(8):
+                        keys[i, e] = loaded[e]
+            for i in cutlass.range_constexpr(held):
+                v = tid + i * SELECT_THREADS
+                if v < vectors:
+                    tops_s[v] = vector_max([keys[i, e] for e in range(8)])
+                    for e in cutlass.range_constexpr(8):
+                        if v * 8 + e < length:
+                            shared_add(hist.iterator + (keys[i, e] >> Uint32(21)), 1)
         else:
-            for v in cutlass.range(tid, vectors, SELECT_THREADS, unroll=1):
-                top = load_u32(tops_address + Int64(v) * 4)
-                if v < TOPS:
-                    tops_s[v] = top
-                shared_add(hist.iterator + (top >> Uint32(21)), 1)
+            tops = cute.make_rmem_tensor(8, Uint32)
+            for v0 in cutlass.range(tid, vectors, 8 * SELECT_THREADS, unroll=1):
+                for i in cutlass.range_constexpr(8):
+                    v = v0 + i * SELECT_THREADS
+                    tops[i] = Uint32(0)
+                    if v < vectors:
+                        tops[i] = load_u32(tops_address + Int64(v) * 4)
+                for i in cutlass.range_constexpr(8):
+                    v = v0 + i * SELECT_THREADS
+                    if v < vectors:
+                        if v < TOPS:
+                            tops_s[v] = tops[i]
+                        shared_add(hist.iterator + (tops[i] >> Uint32(21)), 1)
         cute.arch.sync_threads()
         topdown(hist, BINS, Uint32(K), info, scan, tid, warp, lane)
         b0 = Uint32(info[2])
         above = Uint32(info[3])
         self.clear(hist, info, tid)
-        if dense:
+        if dense and not hold:
             for v in cutlass.range(tid, vectors, SELECT_THREADS, unroll=1):
-                keys = vector_keys(address, v, length)
+                loaded = vector_keys(address, v, length)
                 for e in cutlass.range_constexpr(8):
-                    key = keys[e]
+                    key = loaded[e]
+                    if v * 8 + e < length and (key >> Uint32(21)) == b0:
+                        bin_ = (key >> Uint32(10)) & Uint32(BINS - 1)
+                        shared_add(hist.iterator + bin_, 1)
+        elif dense:
+            for i in cutlass.range_constexpr(held):
+                v = tid + i * SELECT_THREADS
+                for e in cutlass.range_constexpr(8):
+                    key = keys[i, e]
                     if v * 8 + e < length and (key >> Uint32(21)) == b0:
                         bin_ = (key >> Uint32(10)) & Uint32(BINS - 1)
                         shared_add(hist.iterator + bin_, 1)
@@ -1151,13 +1167,17 @@ class IndexerSelect:
         cute.arch.sync_threads()
         topdown(hist, BINS, Uint32(K) - above, info, scan, tid, warp, lane)
         b1 = Uint32(info[2])
-        return (b0 << Uint32(21)) | (b1 << Uint32(10))
+        return (b0 << Uint32(21)) | (b1 << Uint32(10)), above + Uint32(info[3])
 
     @cute.jit
-    def gather(self, sm, address, tops_address, length, vectors, low, tid, warp, lane):
+    def gather(
+        self, sm, address, tops_address, length, vectors, low, dense, tid, warp, lane
+    ):
         """The candidates (keys >= ``low``) into the shared lists in key order;
-        returns their count (more than CANDIDATES: they did not fit)."""
-        scan, cand_index, cand_key = sm[1], sm[4], sm[5]
+        returns their count (more than CANDIDATES: they did not fit). For a
+        ``dense`` bound it also histograms the low 10 bits of the keys whose top
+        22 bits are the bound's (the caller cleared the histogram)."""
+        hist, scan, cand_index, cand_key = sm[0], sm[1], sm[4], sm[5]
         hot_list, tops_s = sm[6], sm[7]
         # Lane runs (in key order); an odd run spreads the lanes' shared reads
         # over the banks.
@@ -1177,45 +1197,51 @@ class IndexerSelect:
                     hot_list[slot] = v
                     slot += Uint32(1)
             cute.arch.sync_threads()
-            # Count each run's keys >= low, then reload it to write them (no spill).
+            # Count each run's keys >= low, keeping them to write them.
+            runs: cutlass.Constexpr = HOT // SELECT_THREADS
             hot_count = Int32(hot)
             per = (hot_count + SELECT_THREADS - 1) // SELECT_THREADS
             h0 = cutlass.min(tid * per, hot_count)
             h1 = cutlass.min(h0 + per, hot_count)
-            count = Uint32(0)
-            for u in cutlass.range_constexpr(HOT // SELECT_THREADS):
+            keys = cute.make_rmem_tensor((runs, 8), Uint32)
+            hot_v = cute.make_rmem_tensor(runs, Int32)
+            for u in cutlass.range_constexpr(runs):
+                hot_v[u] = Int32(0)
+                for e in cutlass.range_constexpr(8):
+                    keys[u, e] = Uint32(0)
                 if h0 + u < h1:
-                    v = hot_list[h0 + u]
-                    keys = vector_keys(address, v, length)
+                    hot_v[u] = hot_list[h0 + u]
+                    loaded = vector_keys(address, hot_v[u], length)
                     for e in cutlass.range_constexpr(8):
-                        if keys[e] >= low and v * 8 + e < length:
+                        keys[u, e] = loaded[e]
+            count = Uint32(0)
+            for u in cutlass.range_constexpr(runs):
+                if h0 + u < h1:
+                    for e in cutlass.range_constexpr(8):
+                        if keys[u, e] >= low and hot_v[u] * 8 + e < length:
                             count += Uint32(1)
             slot, total = block_exclusive(count, scan, warp, lane)
             listed = Int32(total)
+            prefix = low >> Uint32(10)
             if total <= Uint32(CANDIDATES):
-                for u in cutlass.range_constexpr(HOT // SELECT_THREADS):
+                for u in cutlass.range_constexpr(runs):
                     if h0 + u < h1:
-                        v = hot_list[h0 + u]
-                        keys = vector_keys(address, v, length)
+                        v = hot_v[u]
                         for e in cutlass.range_constexpr(8):
-                            key = keys[e]
+                            key = keys[u, e]
                             if key >= low and v * 8 + e < length:
                                 cand_index[slot] = v * 8 + e
                                 cand_key[slot] = key
                                 slot += Uint32(1)
+                                if dense and (key >> Uint32(10)) == prefix:
+                                    bin_ = key & Uint32(LOW_BINS - 1)
+                                    shared_add(hist.iterator + bin_, 1)
         cute.arch.sync_threads()
         return listed
 
     @cute.jit
     def tiles(self, seq_lens, global_ends, r, cap):
-        """The scorer's tiles of request ``r``; ``global_ends`` (a KVP rank's
-        rows over every rank, else None) as ``IndexerScore(dcp=True)`` gates them."""
-        tiles = Int32(0)
-        if cutlass.const_expr(global_ends is None):
-            tiles = request_tiles(seq_lens, r, cap, self.tile_topk)
-        else:
-            tiles = kvp_request_tiles(seq_lens, global_ends, r, cap, self.q, self.topk)
-        return tiles
+        return kvp_request_tiles(seq_lens, global_ends, r, cap, self.q, self.topk)
 
     @cute.jit
     def row_logits(self, sm, logits, tops, seq_lens, global_ends, request, j, cap):
@@ -1247,6 +1273,34 @@ class IndexerSelect:
         return address, tops_address
 
     @cute.jit
+    def radix_threshold(
+        self, sm, use_list, listed, address, length, vectors, tid, warp, lane
+    ):
+        """(the K-th largest key, the ties at it to take): three radix digits over
+        the candidates (or every key)."""
+        hist, scan, info = sm[0], sm[1], sm[3]
+        need = Uint32(self.topk)
+        self.digit(
+            sm, use_list, listed, address, length, vectors, 21, 0x7FF, 32, 0, tid
+        )
+        topdown(hist, BINS, need, info, scan, tid, warp, lane)
+        c0 = Uint32(info[2])
+        need -= Uint32(info[3])
+        self.digit(
+            sm, use_list, listed, address, length, vectors, 10, 0x7FF, 21, c0, tid
+        )
+        topdown(hist, BINS, need, info, scan, tid, warp, lane)
+        c1 = Uint32(info[2])
+        need -= Uint32(info[3])
+        prefix = (c0 << Uint32(11)) | c1
+        self.digit(
+            sm, use_list, listed, address, length, vectors, 0, 0x3FF, 10, prefix, tid
+        )
+        topdown(hist, LOW_BINS, need, info, scan, tid, warp, lane)
+        need -= Uint32(info[3])
+        return (prefix << Uint32(10)) | Uint32(info[2]), need
+
+    @cute.jit
     def select_row(
         self, sm, logits, tops, seq_lens, global_ends, emit_args, j, length, cap
     ):
@@ -1265,89 +1319,35 @@ class IndexerSelect:
         # Under 2K vectors the K-th largest maximum bounds loosely: bound from the
         # keys themselves.
         dense = vectors < 2 * K
-        low = self.bound(
+        low, above = self.bound(
             sm, address, tops_address, length, vectors, dense, tid, warp, lane
         )
+        self.clear(hist, info, tid)
         listed = self.gather(
-            sm, address, tops_address, length, vectors, low, tid, warp, lane
+            sm, address, tops_address, length, vectors, low, dense, tid, warp, lane
         )
         use_list = listed <= Int32(CANDIDATES)
-        # The threshold: three radix digits over the candidates (or every key).
-        need = Uint32(K)
-        self.digit(
-            sm, use_list, listed, address, length, vectors, 21, 0x7FF, 32, 0, tid
-        )
-        topdown(hist, BINS, need, info, scan, tid, warp, lane)
-        c0 = Uint32(info[2])
-        need -= Uint32(info[3])
-        self.digit(
-            sm, use_list, listed, address, length, vectors, 10, 0x7FF, 21, c0, tid
-        )
-        topdown(hist, BINS, need, info, scan, tid, warp, lane)
-        c1 = Uint32(info[2])
-        need -= Uint32(info[3])
-        prefix = (c0 << Uint32(11)) | c1
-        self.digit(
-            sm, use_list, listed, address, length, vectors, 0, 0x3FF, 10, prefix, tid
-        )
-        topdown(hist, LOW_BINS, need, info, scan, tid, warp, lane)
-        c2 = Uint32(info[2])
-        need -= Uint32(info[3])
-        threshold = (prefix << Uint32(10)) | c2
+        need = Uint32(K) - above
+        threshold = Uint32(0)
+        if dense and use_list:
+            # A dense bound is the K-th key's top 22 bits; the gather binned the low 10.
+            topdown(hist, LOW_BINS, need, info, scan, tid, warp, lane)
+            threshold = low | Uint32(info[2])
+            need -= Uint32(info[3])
+        else:
+            threshold, need = self.radix_threshold(
+                sm, use_list, listed, address, length, vectors, tid, warp, lane
+            )
         # The ties at the threshold to take (the lowest keys).
         take = need
-        if use_list:
+        if use_list and listed > Int32(2 * K):
+            self.emit_staged(sm, listed, threshold, take, emit_args, warp, lane)
+        elif use_list:
             self.emit_list(sm, listed, threshold, take, emit_args, warp, lane)
         else:
             self.emit_row(
                 sm, address, length, vectors, threshold, take, emit_args, warp, lane
             )
-
-    @cute.kernel
-    def kernel(self, logits, tops, seq_lens, table, out, lens):
-        Q, K = self.q, self.topk
-        tid, _, _ = cute.arch.thread_idx()
-        row, _, _ = cute.arch.block_idx()
-        request = row // Q
-        j = row - request * Q
-        sm = self.shared()
-
-        # No early release: the sparse core reads the counts before its PDL wait.
-        if cutlass.const_expr(self.pdl):
-            cute.arch.griddepcontrol_wait()
-        cap = table.shape[1] * Int32(PAGE)
-        length = clamp_end(seq_lens[request] - (Q - 1) + j, cap)
-        emit_args = out, table, request, row
-        if length <= K:
-            # Short-context bypass: every key, no logits.
-            for e in cutlass.range(tid, K, SELECT_THREADS, unroll=1):
-                if e < length:
-                    self.emit(emit_args, e, e, Uint32(0))
-                else:
-                    out[row, e] = Int32(-1)
-            if tid == 0:
-                lens[row] = length
-        else:
-            self.select_row(sm, logits, tops, seq_lens, None, emit_args, j, length, cap)
-            if tid == 0:
-                lens[row] = Int32(K)
-
-
-class IndexerCandidates(IndexerSelect):
-    """A KVP rank's local top-``topk`` candidates of every row (one CTA per row)
-    -> ``positions`` [rows, topk]: each selected key's logical position through
-    its request's logical page columns (``table``), and ``scores`` [rows, topk]:
-    its FP32 logit; ``-1`` / ``-inf`` past the row's count and for a ``-inf``
-    logit. The scorer scored every request (``IndexerScore(dcp=True)``), so a
-    row of at most ``topk`` keys reads its logits for all of them; longer rows
-    take the exact select (ties to the lowest keys). Row ``r`` sees
-    ``row_ends[r]`` keys of this rank and ``global_ends[r]`` over every rank;
-    a row whose ``global_ends`` fit the top-k keeps all its keys, every one
-    scored 0, without reading logits."""
-
-    def __init__(self, q: int, topk: int, pdl: bool):
-        super().__init__(q, topk, pdl)
-        self.tile_topk = 0
 
     @cute.jit
     def __call__(
@@ -1433,55 +1433,9 @@ def _fake(dtype, shape, stride, align):
 
 
 @functools.cache
-def compile_indexer(q: int, topk: int, ctas: int, pdl: bool):
-    """The (score, select) kernels for ``q`` rows per request, ``topk`` selected
-    keys and a ``ctas``-CTA persistent scorer. Rows, requests, slots, block-table
-    width and strides, and the scratch sizes are runtime values: one compile
-    serves every batch."""
-    sym = cute.sym_int
-    query = _fake(Uint8, (sym(), DIM), (DIM, 1), 16)
-    weights = _fake(Float32, (sym(),), (1,), 16)
-    cache = _fake(Uint8, (sym(), ROW_BYTES), (ROW_BYTES, 1), 16)
-    table = _fake(Int32, (sym(), sym()), (cute.sym_int64(), 1), 4)
-    seq_lens = _fake(Int32, (sym(),), (1,), 4)
-    logits = _fake(Float32, (sym(),), (1,), 16)
-    tops = _fake(Int32, (sym(),), (1,), 16)
-    out = _fake(Int32, (sym(), topk), (cute.sym_int64(), 1), 4)
-    lens = _fake(Int32, (sym(),), (1,), 4)
-    stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
-    options = "--enable-tvm-ffi"
-    score = cute.compile(
-        IndexerScore(q, topk, ctas, pdl, False),
-        query,
-        weights,
-        cache,
-        table,
-        seq_lens,
-        seq_lens,  # row ends: the decode window's, from the request length
-        seq_lens,  # global ends: read under KVP only
-        logits,
-        tops,
-        stream,
-        options=options,
-    )
-    select = cute.compile(
-        IndexerSelect(q, topk, pdl),
-        logits,
-        tops,
-        seq_lens,
-        table,
-        out,
-        lens,
-        stream,
-        options=options,
-    )
-    return score, select
-
-
-@functools.cache
 def compile_candidates(q: int, topk: int, ctas: int, pdl: bool):
     """The KVP (score, candidates) kernels for ``q`` rows per request and
-    ``topk`` candidates per row: ``IndexerScore(dcp=True)`` and
+    ``topk`` candidates per row: ``IndexerScore`` and
     ``IndexerCandidates``. The tables are row-strided views and the request
     lengths a strided view of the row ends; rows, requests, columns, strides and
     the scratch sizes are runtime values: one compile serves every batch."""
@@ -1500,7 +1454,7 @@ def compile_candidates(q: int, topk: int, ctas: int, pdl: bool):
     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
     options = "--enable-tvm-ffi"
     score = cute.compile(
-        IndexerScore(q, topk, ctas, pdl, True),
+        IndexerScore(q, topk, ctas, pdl),
         query,
         weights,
         cache,

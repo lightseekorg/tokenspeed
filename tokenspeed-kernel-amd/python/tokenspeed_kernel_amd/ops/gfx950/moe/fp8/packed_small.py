@@ -599,8 +599,8 @@ def gluon_fp8_packed_small_stage1_gfx950(
         out_tokens = out_ids & 0xFFFFFF
         out_rows = out_tokens * TOPK + (out_ids >> 24)
         out_cols = pid_n * 128 + gl.arange(0, 128, gl.SliceLayout(0, out_layout))
-        gl.amd.cdna4.buffer_atomic_add(
-            inter_ptr,
+        gl.amd.cdna4.buffer.atomic_add(
+            gl.amd.cdna4.buffer.make_buffer_descriptor(inter_ptr, 0x7FFFFFFE),
             out_rows[:, None] * (2 * I) + out_cols[None, :],
             out_acc,
             mask=out_tokens[:, None] < num_tokens,
@@ -813,11 +813,11 @@ def gluon_fp8_packed_small_stage2_gfx950(
     out_ids = gl.load(sorted_ids_ptr + out_rows, out_rows < em, other=num_tokens)
     out_tokens = out_ids & 0xFFFFFF
     out_cols = pid_n * BLOCK_N + gl.arange(0, BLOCK_N, gl.SliceLayout(0, out_layout))
-    gl.amd.cdna4.buffer_atomic_add(
-        out_ptr,
+    gl.amd.cdna4.buffer.atomic_add(
+        gl.amd.cdna4.buffer.make_buffer_descriptor(out_ptr, 0x7FFFFFFE),
         out_tokens[:, None] * N + out_cols[None, :],
         value,
-        out_tokens[:, None] < num_tokens,
+        mask=out_tokens[:, None] < num_tokens,
         sem="relaxed",
     )
 

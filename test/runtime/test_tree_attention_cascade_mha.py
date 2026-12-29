@@ -434,6 +434,53 @@ def test_tree_cascade_graph_replay_matches_eager(lane_rows, kv_dtype):
         )
 
 
+@pytest.mark.parametrize("rows", [8, 16])
+def test_a_narrower_tree_verify_matches_the_padded_window(rows):
+    """One request verifying the first ``rows`` nodes of a 32-node window
+    (the EAGLE-Harness verify width buckets) attends as those rows of the
+    full-window verify do: each node sees only itself and earlier nodes, so
+    the window keys past ``rows``, unwritten in a narrower round (here NaN),
+    are masked out."""
+    gen = torch.Generator().manual_seed(rows)
+    nodes, dim = 32, 128
+    seq_lens = [300 + nodes]
+    backend = _backend(nodes, max_bs=8, is_draft=False, dim=dim)
+    table, q, bits, pool, _ = _problem(
+        seq_lens, nodes, nodes, backend.max_num_pages, gen, dim
+    )
+    # A tree's mask: node i sees itself and some of the nodes before it.
+    causal = torch.tensor(
+        [(1 << (i + 1)) - 1 for i in range(nodes)], dtype=torch.int64, device="cuda"
+    )
+    self_bits = torch.tensor(
+        [1 << i for i in range(nodes)], dtype=torch.int64, device="cuda"
+    )
+    mask = torch.zeros(8 * nodes, dtype=torch.int64, device="cuda")
+    mask[:nodes] = (bits & causal) | self_bits
+    backend.bind_tree_verify(
+        TreeVerifyInputs(mask, nodes, torch.zeros(8, nodes, dtype=torch.int32))
+    )
+    lens = torch.tensor(seq_lens, dtype=torch.int32, device="cuda")
+    backend.refresh_decode_metadata(1, 1, lens, table)
+    padded = backend.forward_decode(q, None, None, _layer(dim), None, pool, 1)
+    padded = padded.view(-1, HQ, dim)[:rows].float().cpu()
+
+    values = pool.get_value_buffer(0)
+    prefix = seq_lens[0] - nodes
+    for pos in range(prefix + rows, seq_lens[0]):
+        values[int(table[0, pos // PAGE]) * PAGE + pos % PAGE] = float("nan")
+    backend.refresh_decode_metadata(1, 1, lens, table)
+    narrow = backend.forward_decode(q[:rows], None, None, _layer(dim), None, pool, 1)
+    torch.testing.assert_close(
+        narrow.view(-1, HQ, dim).float().cpu(), padded, atol=2e-3, rtol=2e-3
+    )
+
+    # Batches verify the full window.
+    backend.refresh_decode_metadata(2, 2, lens.repeat(2), table.repeat(2, 1))
+    with pytest.raises(ValueError, match="takes one request"):
+        backend.forward_decode(q[: 2 * rows], None, None, _layer(dim), None, pool, 2)
+
+
 def test_tree_verify_refuses_a_sliding_window_layer():
     """Sliding windows are per layer, so the forward refuses them, not tree_support."""
     gen = torch.Generator().manual_seed(7)

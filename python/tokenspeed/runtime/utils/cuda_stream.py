@@ -33,9 +33,19 @@ def _hip_graph_capture() -> bool:
     launch, and the runtime folds a graph back onto one queue only when its
     dependency depth is small, which a fork per layer exceeds. The
     synchronization costs far more than the branch overlap recovers, so a
-    stream fork keeps its branches on the capturing stream.
+    stream fork keeps its branches on the capturing stream unless its scope
+    asks to fork in HIP graphs too.
     """
     return torch.version.hip is not None and torch.cuda.is_current_stream_capturing()
+
+
+def graph_branches_overlap() -> bool:
+    """Whether stream-fork branches captured in a graph overlap the main stream.
+
+    False on HIP, whose captures keep branches on the capturing stream (see
+    ``_hip_graph_capture``).
+    """
+    return torch.version.hip is None
 
 
 class StreamFork:
@@ -51,25 +61,33 @@ class StreamFork:
         self._joined = True
 
     @contextmanager
-    def scope(self, *, enable: bool, overlap: bool = True):
+    def scope(
+        self, *, enable: bool, overlap: bool = True, fork_in_hip_graph: bool = False
+    ):
         """Configure auxiliary-stream execution for work in this scope.
-
-        Under a HIP graph capture, branches stay on the current stream (see
-        ``_hip_graph_capture``).
 
         Args:
             enable: Whether calls to ``branch()`` use the auxiliary stream.
             overlap: Whether the main stream may overlap with auxiliary-stream
                 work. If false, the main stream waits after each branch.
+            fork_in_hip_graph: Whether branches keep the auxiliary stream under
+                a HIP graph capture too. If false, they stay on the capturing
+                stream there (see ``_hip_graph_capture``); set it only for a
+                branch whose overlap repays the cross-queue synchronization
+                it adds to every replay.
 
         Yields:
             This stream fork, ready to create branches with ``branch()``.
         """
         self._active = (
-            enable and self.aux_stream is not None and not _hip_graph_capture()
+            enable
+            and self.aux_stream is not None
+            and (fork_in_hip_graph or not _hip_graph_capture())
         )
         self._overlap = overlap
         if self._active:
+            assert self.aux_stream is not None
+            assert self.fork_event is not None
             self._current = torch.cuda.current_stream()
             self.fork_event.record(self._current)
             self._joined = True
@@ -90,6 +108,7 @@ class StreamFork:
         two dependencies loses its programmatic (PDL) launch.
         """
         if self._active and not self._joined:
+            assert self.join_event is not None
             self.join_event.wait(self._current)
             self._joined = True
 
@@ -100,11 +119,14 @@ class StreamFork:
         join_checkpoint in each scope; later branch work is not part of it.
         """
         if self._active:
+            assert self.aux_stream is not None
+            assert self.checkpoint_event is not None
             self.checkpoint_event.record(self.aux_stream)
 
     def join_checkpoint(self):
         """Order main after the recorded checkpoint, not the whole branch."""
         if self._active:
+            assert self.checkpoint_event is not None
             self.checkpoint_event.wait(self._current)
 
     @contextmanager
@@ -116,6 +138,7 @@ class StreamFork:
         A subsequent join waits for this branch's new completion generation.
         """
         if self._active:
+            assert self.fork_event is not None
             self.fork_event.record(self._current)
         with self.branch():
             yield
@@ -125,6 +148,9 @@ class StreamFork:
         if not self._active:
             yield
             return
+        assert self.aux_stream is not None
+        assert self.fork_event is not None
+        assert self.join_event is not None
         with torch.cuda.stream(self.aux_stream):
             self.fork_event.wait(self.aux_stream)
             yield

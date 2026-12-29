@@ -63,9 +63,15 @@ from tokenspeed.runtime.execution.drafter.eagle import Eagle, EagleDraftInput
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.forward_step import prepare_draft_extend_metadata
 from tokenspeed.runtime.execution.input_buffer import InputBuffers
+from tokenspeed.runtime.execution.model_executor import (
+    ModelExecutor,
+    ModelExecutorConfig,
+)
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates
 from tokenspeed.runtime.layers.attention.backends.base import SparseTopKShare
 from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 VOCAB = 64
@@ -422,6 +428,29 @@ def make_eagle(
         vocab_size=VOCAB,
     )
     return drafter, backend
+
+
+def bind_greedy_backend(drafter: Eagle, config: ModelExecutorConfig) -> None:
+    """Use the serving path to select proposal storage before graph capture."""
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.drafter = drafter
+    executor.runtime_states = drafter.runtime_states
+    executor.memory_saver_adapter = TorchMemorySaverAdapter.create(False, device="cuda")
+    executor._samples_from_vocab_shard = False
+    executor.sampling_backend = GreedySamplingBackend(
+        SamplingBackendConfig(
+            synthetic_acceptance_length=None,
+            sampling_stream="batch",
+            logprob_order="torch",
+            max_bs=drafter.input_buffers.max_bs,
+            max_draft_tokens_per_req=drafter.spec_num_tokens,
+            max_req_pool_size=drafter.runtime_states.valid_cache_lengths.numel() - 1,
+            vocab_size=VOCAB,
+            device="cuda",
+            enable_packed_verify=False,
+        )
+    )
+    executor._init_sampled_drafting(config, drafter.spec_num_tokens)
 
 
 def prepare_extend(

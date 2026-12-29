@@ -20,22 +20,26 @@
 
 """Startup checkpoint metadata remains usable after the source is removed."""
 
+import hashlib
 import json
 import os
 import shutil
 import sys
+from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=5, suite="runtime-1gpu")
+register_cuda_ci(est_time=5, suite="runtime-1gpu", exclusive_group="process-groups")
 
 from tokenspeed.runtime.distributed.mapping import Mapping
+from tokenspeed.runtime.distributed.process_group_manager import process_group_manager
 from tokenspeed.runtime.engine.io_struct import UpdateWeightFromDiskReqInput
 from tokenspeed.runtime.execution import weight_loader
 from tokenspeed.runtime.execution.model_runner import ModelRunner
@@ -104,6 +108,55 @@ def _startup_runner(source, startup_format, model_type, monkeypatch):
     runner.memory_saver_adapter = TorchMemorySaverAdapter.create(False, device="cpu")
     runner._disk_reload_shapes = {}
     return runner
+
+
+def test_remappable_bootstrap_identifies_loaded_snapshot_with_updater(
+    tmp_path, monkeypatch
+):
+    cache = tmp_path / "models--org--model"
+    (cache / "refs").mkdir(parents=True)
+    a, b = [cache / "snapshots" / (c * 40) for c in ("a", "b")]
+    _write_checkpoint(a, scale=1)
+    expected = _write_checkpoint(b, scale=2)
+    resolved = iter((b, a))
+    monkeypatch.delenv("TOKENSPEED_USE_MODELSCOPE", raising=False)
+    monkeypatch.setattr(
+        loader_module,
+        "download_weights_from_hf",
+        lambda *args, **kwargs: str(next(resolved)),
+    )
+    monkeypatch.setattr(
+        loader_module,
+        "download_safetensors_index_file_from_hf",
+        lambda *args, **kwargs: None,
+    )
+
+    class WithSideTable(_CheckpointLinear):
+        def bind_checkpoint_dir(self, folder):
+            self.side_table_dir = folder
+
+    def load(path, fmt="safetensors"):
+        runner = _startup_runner(path, fmt, WithSideTable, monkeypatch)
+        runner.device = "npu"
+        runner.server_args.enable_memory_saver = True
+        runner.server_args.peer_prefix_port = 7100
+        runner.server_args.model_update_config = '{"backend":"weight_store"}'
+        runner.server_args.weight_memory_policy = "cpu_backup"
+        runner.model_config.hf_config = SimpleNamespace(_commit_hash=a.name)
+        monkeypatch.setattr(
+            weight_loader, "DeviceConfig", lambda _: SimpleNamespace(device="cpu")
+        )
+        runner.load_model()
+        return runner
+
+    hub = load("org/model")
+    assert hub.model.side_table_dir == str(b)
+    assert torch.equal(hub.model.weight, expected["weight"].T)
+    assert hub.peer_checkpoint_id is not None
+    assert hub.peer_checkpoint_id == load(b).peer_checkpoint_id
+    assert hub.peer_checkpoint_id != load(a).peer_checkpoint_id
+    dummy_id = load(a, "dummy").peer_checkpoint_id
+    assert dummy_id is not None and dummy_id != load(a, "dummy").peer_checkpoint_id
 
 
 @pytest.mark.parametrize(
@@ -221,6 +274,104 @@ def test_empty_snapshot_does_not_reprobe_the_source(
         assert loaded.checkpoint_shapes == {}
 
 
+def test_sharded_state_peer_identifies_only_the_loaded_rank(tmp_path, monkeypatch):
+    shards = tmp_path / "shards"
+    shards.mkdir()
+    paths = [shards / f"{rank}-0.safetensors" for rank in range(2)]
+    model = _CheckpointLinear()
+    save_file(model.state_dict(), str(paths[0]))
+    shutil.copyfile(paths[0], paths[1])
+
+    def load(root, rank):
+        runner = _startup_runner(root, "sharded_state", _CheckpointLinear, monkeypatch)
+        runner.mapping = runner.model_config.mapping = Mapping(
+            rank=rank,
+            world_size=2,
+            attn_dp_size=2,
+            attn_tp_size=1,
+            dense_tp_size=1,
+            moe_tp_size=1,
+            moe_ep_size=1,
+            moe_weight_sharing_size=2,
+        )
+        runner.server_args.enable_memory_saver = True
+        runner.server_args.peer_prefix_port = 7100
+        runner.server_args.model_loader_extra_config = {
+            "pattern": "shards/{rank}-{part}.safetensors"
+        }
+        runner.load_model()
+        return runner
+
+    first = load(tmp_path, 0)
+    assert first.peer_checkpoint_id is not None
+    copied = tmp_path / "copy"
+    shutil.copytree(shards, copied / "shards")
+    assert load(copied, 1).peer_checkpoint_id == first.peer_checkpoint_id
+    model.weight.data.add_(1)
+    save_file(model.state_dict(), str(paths[1]))
+    second = load(tmp_path, 1)
+    torch.testing.assert_close(second.model.weight, first.model.weight + 1)
+    reloaded = load(tmp_path, 0)
+    assert second.peer_checkpoint_id != reloaded.peer_checkpoint_id
+    assert reloaded.peer_checkpoint_id == first.peer_checkpoint_id
+
+
+def _check_coupled_shards(rank, root):
+    root = Path(root)
+    dist = torch.distributed
+    dist.init_process_group(
+        "gloo",
+        init_method=(root / "rendezvous").as_uri(),
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        mapping = Mapping(
+            rank=rank,
+            world_size=2,
+            attn_dp_size=2,
+            attn_tp_size=1,
+            dense_tp_size=1,
+            moe_tp_size=1,
+            moe_ep_size=2,
+        )
+        assert mapping.requires_forward_coordination
+        process_group_manager.register_process_group(
+            "gloo", mapping.world_group, dist.group.WORLD
+        )
+        with pytest.MonkeyPatch.context() as mp:
+            ids = []
+            for directory in ("original", "changed", "copy"):
+                runner = _startup_runner(
+                    root / directory, "sharded_state", _CheckpointLinear, mp
+                )
+                runner.mapping = runner.model_config.mapping = mapping
+                runner.server_args.enable_memory_saver = True
+                runner.server_args.peer_prefix_port = 7100
+                runner.load_model()
+                ids.append(runner.peer_checkpoint_id)
+            assert ids[0] != ids[1] and ids[1] == ids[2]
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="Gloo required")
+def test_coupled_sharded_state_identifies_other_expert_ranks(tmp_path):
+    model = _CheckpointLinear()
+    for directory in ("original", "changed"):
+        folder = tmp_path / directory
+        folder.mkdir()
+        for rank in (0, 1):
+            model.weight.data.fill_(rank + int(rank == 1 and directory == "changed"))
+            save_file(
+                model.state_dict(),
+                str(folder / f"model-rank-{rank}-part-0.safetensors"),
+            )
+    shutil.copytree(tmp_path / "changed", tmp_path / "copy")
+    torch.multiprocessing.spawn(_check_coupled_shards, args=(str(tmp_path),), nprocs=2)
+
+
 @pytest.mark.parametrize(
     "startup_format",
     ["sharded_state", loader_module.ShardedStateLoader],
@@ -305,3 +456,79 @@ def test_pt_reload_discards_the_previous_checkpoint_shapes(tmp_path, monkeypatch
         assert ok, message
         assert torch.equal(runner.model.weight, expected["weight"].reshape(3, 4).T)
         assert torch.equal(runner.model.bias, expected["bias"])
+
+
+@pytest.mark.parametrize("secondary", [False, True])
+def test_remappable_runai_peer_identifies_streamed_objects(
+    tmp_path, monkeypatch, secondary
+):
+    from tokenspeed.runtime.cache.l3 import identity
+    from tokenspeed.runtime.model_loader import object_store
+
+    bucket = "gs://test/"
+    source = bucket + "target"
+    bias_source = bucket + "other" if secondary else source
+    weight = "model.safetensors"
+    bias = "layers/bias.safetensors"
+    index = "model.safetensors.index.json"
+
+    def local(uri):
+        return tmp_path / uri.removeprefix(bucket)
+
+    local(bias_source + "/layers").mkdir(parents=True)
+    local(source).mkdir(exist_ok=True)
+    weight_map = {"weight": weight}
+    if secondary:
+        (local(bias_source) / index).write_text(
+            json.dumps({"weight_map": {"bias": bias}})
+        )
+    else:
+        weight_map["bias"] = bias
+    (local(source) / index).write_text(json.dumps({"weight_map": weight_map}))
+    save_file({"weight": torch.ones(3, 4)}, local(source) / weight)
+    bias_path = local(bias_source) / bias
+    save_file({"bias": torch.ones(4)}, bias_path)
+
+    # Only the object store and transport are substituted. Run:ai resolves the
+    # actual index files and the model consumes the safetensors that it selects.
+    def versions(uri):
+        root = local(uri)
+        return sorted(
+            (p.relative_to(root).as_posix(), hashlib.sha256(p.read_bytes()).hexdigest())
+            for p in root.rglob("*")
+            if p.is_file()
+        )
+
+    def stream(uris, **kwargs):
+        for uri in uris:
+            yield from load_file(local(uri)).items()
+
+    monkeypatch.setattr(
+        object_store, "sync_object_store_metadata", lambda uri, **kw: str(local(uri))
+    )
+    monkeypatch.setattr(identity, "_list_object_store_versions", versions)
+    monkeypatch.setattr(loader_module, "runai_streamer_weights_iterator", stream)
+
+    class Model(_CheckpointLinear):
+        secondary_weights = (
+            [loader_module.DefaultModelLoader.Source(bias_source, None, None)]
+            if secondary
+            else []
+        )
+
+    def load():
+        runner = _startup_runner(source, "runai_streamer", Model, monkeypatch)
+        runner.server_args.enable_memory_saver = True
+        runner.server_args.peer_prefix_port = 7100
+        runner.server_args.weight_memory_policy = "cpu_backup"
+        runner.load_model()
+        return runner
+
+    first = load()
+    save_file({"bias": torch.full((4,), 2.0)}, bias_path)
+    second = load()
+    torch.testing.assert_close(second.model.bias, first.model.bias * 2)
+    assert first.peer_checkpoint_id != second.peer_checkpoint_id
+    # A top-level shard outside the index does not supply these weights.
+    save_file({"bias": torch.zeros(4)}, local(source) / "unused.safetensors")
+    assert load().peer_checkpoint_id == second.peer_checkpoint_id

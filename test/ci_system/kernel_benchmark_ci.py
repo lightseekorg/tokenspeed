@@ -295,6 +295,19 @@ def _measurement_comparison(
                 f"the first round's {first_classification} did not reproduce; "
                 f"median of {len(rounds)} measurement rounds: {detail}"
             )
+        elif classification != "within_budget" and len(round_classifications) > 1:
+            # Noise on a shared GPU comes in windows of minutes, so it can
+            # move most rounds the same way. A real change moves every round.
+            low = min(item["delta_percent"] for item in rounds)
+            high = max(item["delta_percent"] for item in rounds)
+            reproduced = sum(
+                _classify(policy, item) == classification for item in rounds
+            )
+            detail = (
+                f"{classification} in only {reproduced} of {len(rounds)} "
+                f"measurement rounds (changes from {low:+.2f}% to {high:+.2f}%)"
+            )
+            classification = "inconclusive"
         else:
             detail = f"median of {len(rounds)} measurement rounds: {detail}"
 
@@ -343,8 +356,8 @@ def compare_runs(
     """Compare one merge-base run with one candidate run.
 
     ``confirmation_rounds`` holds later (baseline, candidate) run pairs that
-    re-measured a subset of cases. Each case present in them is judged on the
-    median of all its rounds instead of on the first pair alone.
+    re-measured a subset of cases. Each case present in them is judged on all
+    its rounds instead of on the first pair alone.
     """
 
     candidate = validate_run_document(candidate_run, expected_revision=candidate_sha)
@@ -622,7 +635,7 @@ def render_summary(report: Mapping[str, Any]) -> str:
                 "definitions, timing settings, and hardware. The merge-base "
                 "policy supplies the regression budgets. Benchmarks outside "
                 "their budgets in the first round are re-measured in fresh "
-                "processes and judged on the median round."
+                "processes and must stay outside them in every round."
             ),
         ]
     )

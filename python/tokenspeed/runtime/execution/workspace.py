@@ -25,7 +25,9 @@ The contract, which every caller must hold to:
 * **Re-fetch every use; never hold a view across ``allocate`` calls.** Growth
   drops the block and allocates a larger one, so the address changes; a held
   view keeps the dead block alive and reads stale bytes forever. Addresses are
-  only stable once the pool is frozen.
+  only stable once the pool is frozen. Plans bound to the frozen base
+  address must call ``reacquire_frozen`` before each reuse. The bytes are
+  scratch even while frozen; no contents survive a different operation.
 
 * **Request everything an operation needs in one call.** Views from a single
   ``allocate`` never overlap; views from separate calls deliberately share the
@@ -150,6 +152,17 @@ class WorkspacePool:
             views.append(block[offset:end].view(dtype).view(shape))
             offset += size
         return views
+
+    def reacquire_frozen(self, address: int) -> None:
+        """Reacquire the base for a prebound plan without creating fresh views.
+
+        The plan must have bound its entire scratch in one allocate call on
+        this frozen pool. As with allocate, the caller owns stream ordering.
+        """
+        if not self._frozen or self._block.data_ptr() != address:
+            raise RuntimeError(
+                "The bound workspace is no longer frozen at this address"
+            )
 
     def freeze(self) -> None:
         """Pin the block's address; growth now raises. Call before graph capture."""

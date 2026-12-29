@@ -20,12 +20,12 @@
 
 """CTA-parallel draws and p/q verification over CSR target rows."""
 
-import math
-
 import cuda.bindings.driver as cuda
 import cutlass
 import torch
 from cutlass import Boolean, Float32, Int32, Int64, Uint32, Uint64, cute, utils
+from tokenspeed_kernel._cute_trace_cache import TraceCompiler
+from tokenspeed_kernel.ops.sampling import packed_verify
 from tokenspeed_kernel.ops.sampling.packed_verify import (
     DRAFT_POS_HASH_MUL,
     RNG_TAG_ACCEPT,
@@ -39,7 +39,6 @@ from tokenspeed_kernel.signature import format_signatures
 _THREADS = 256
 _ITEMS = 4
 _TILE = _THREADS * _ITEMS
-_RESIDUAL_SCALE = math.exp(-5e-5)
 
 
 @cute.jit
@@ -166,7 +165,7 @@ def row_argmax(
 def probability(p: cute.Tensor, q: cute.Tensor, token: Int32, residual: Boolean):
     value = Float32(p[token])
     if residual:
-        value = max(value - Float32(_RESIDUAL_SCALE) * Float32(q[token]), Float32(0))
+        value = max(value - Float32(q[token]), Float32(0))
     return value
 
 
@@ -178,9 +177,10 @@ def draw(
     coin: Float32,
     sums: cute.Tensor,
     ids: cute.Tensor,
+    tile_masses: cute.Tensor,
     vocab: cutlass.Constexpr,
 ):
-    """Two coalesced vocabulary passes; no lane scans the whole vocabulary."""
+    """Keep the exact tile mass order; reread only tiles crossing the CDF."""
     tid = cute.arch.thread_idx()[0]
     mass = Float32(0)
     for tile in range(cute.ceil_div(vocab, _TILE)):
@@ -192,24 +192,30 @@ def draw(
         _, tile_mass = block_prefix(partial, sums)
         # Use the same tile reductions and addition order as the CDF pass.
         mass += tile_mass
+        if tid == 0:
+            tile_masses[tile] = tile_mass
+    cute.arch.sync_threads()
     threshold = coin * mass
     sampled = Int32(vocab)
     cumulative = Float32(0)
     tile = Int32(0)
     found = Boolean(False)
     while tile < cute.ceil_div(vocab, _TILE) and not found and mass > 0:
-        values = cute.make_rmem_tensor(cute.make_layout(_ITEMS), Float32)
-        local_sum = Float32(0)
-        for item in cutlass.range_constexpr(_ITEMS):
-            token = tile * _TILE + tid * _ITEMS + item
-            value = Float32(0)
-            if token < vocab:
-                value = probability(p, q, token, residual)
-            values[item] = value
-            local_sum += value
-        before, tile_sum = block_prefix(local_sum, sums)
-        # All lanes take the same branch, keeping CTA barriers converged.
+        tile_sum = tile_masses[tile]
+        # All lanes take the same branch. The first pass uses exactly the
+        # same tile reduction as the CDF pass, so skipped tiles add identical
+        # FP32 masses in the original order.
         if cumulative + tile_sum > threshold:
+            values = cute.make_rmem_tensor(cute.make_layout(_ITEMS), Float32)
+            local_sum = Float32(0)
+            for item in cutlass.range_constexpr(_ITEMS):
+                token = tile * _TILE + tid * _ITEMS + item
+                value = Float32(0)
+                if token < vocab:
+                    value = probability(p, q, token, residual)
+                values[item] = value
+                local_sum += value
+            before, _ = block_prefix(local_sum, sums)
             prefix = cumulative + before
             candidate = Int32(vocab)
             for item in cutlass.range_constexpr(_ITEMS):
@@ -263,12 +269,17 @@ class SampleProbs:
         smem = utils.SmemAllocator()
         sums = smem.allocate_tensor(Float32, cute.make_layout(8), byte_alignment=16)
         ids = smem.allocate_tensor(Int32, cute.make_layout(8), byte_alignment=16)
+        tile_masses = smem.allocate_tensor(
+            Float32,
+            cute.make_layout(cute.ceil_div(self.vocab, _TILE)),
+            byte_alignment=16,
+        )
         p = cute.make_tensor(
             probs.iterator + row * Int64(probs.stride[0]),
             cute.make_layout(self.vocab),
         )
         coin = uniform(seeds[row], positions[row], tag)
-        token = draw(p, p, Boolean(False), coin, sums, ids, self.vocab)
+        token = draw(p, p, Boolean(False), coin, sums, ids, tile_masses, self.vocab)
         if tid == 0:
             output[row] = token
 
@@ -333,6 +344,11 @@ class PackedVerify:
         smem = utils.SmemAllocator()
         sums = smem.allocate_tensor(Float32, cute.make_layout(8), byte_alignment=16)
         ids = smem.allocate_tensor(Int32, cute.make_layout(8), byte_alignment=16)
+        tile_masses = smem.allocate_tensor(
+            Float32,
+            cute.make_layout(cute.ceil_div(self.vocab, _TILE)),
+            byte_alignment=16,
+        )
         output_base = b * Int64(self.width)
         for col in range(tid, self.width, _THREADS):
             predicts[output_base + col] = 0
@@ -401,7 +417,9 @@ class PackedVerify:
             if rejected:
                 tag = Uint32(RNG_TAG_REJECT)
             coin = uniform(seed, encoded, tag)
-            token = draw(p_row, q_row, residual, coin, sums, ids, self.vocab)
+            token = draw(
+                p_row, q_row, residual, coin, sums, ids, tile_masses, self.vocab
+            )
             if tid == 0:
                 predicts[output_base + step] = token
                 accept_length[b] = step + 1
@@ -409,6 +427,7 @@ class PackedVerify:
                 accept_index[b, col] = Int32(output_base + col)
 
 
+_compile_kernel = TraceCompiler(__name__, packed_verify.__name__)
 _COMPILED = {}
 
 
@@ -444,7 +463,7 @@ def _launch(mode, vocab, width, tensors, device, scalar):
             factory = (
                 SampleProbs(vocab) if mode == "sample" else PackedVerify(vocab, width)
             )
-            compiled = cute.compile(factory, *args, stream)
+            compiled = _compile_kernel(factory, *args, stream, options="")
             _COMPILED[key] = compiled
         compiled(*args, stream)
 

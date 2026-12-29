@@ -545,8 +545,11 @@ class _TailFusionLayer(torch.nn.Module, _Qwen4ExpDecoderMixin):
             get_num_tokens=lambda ctx: (ctx.input_num_tokens, ctx.input_num_tokens),
         )
 
-    def forward(self, positions, hidden_states, residual, ctx, input_ids):
+    def forward(
+        self, positions, hidden_states, residual, ctx, input_ids, aux_hidden_states
+    ):
         del positions
+        assert aux_hidden_states is None
         mixed, residuals = self._prepare_attention(
             hidden_states, residual, input_ids, ctx
         )
@@ -572,6 +575,7 @@ def _tail_fusion_model(
     )
     model = Qwen4ExpModel.__new__(Qwen4ExpModel)
     torch.nn.Module.__init__(model)
+    model.init_aux_capture()
     model.config = config
     model.hidden_size = config.hidden_size
     model.embed_tokens = torch.nn.Embedding(32, config.hidden_size)
@@ -813,8 +817,8 @@ def test_prefill_weight_reload_preserves_graph(dtype):
 @pytest.mark.skipif(
     not torch.cuda.is_available()
     or torch.version.hip is not None
-    or torch.cuda.get_device_capability() != (10, 7),
-    reason="requires SM107",
+    or torch.cuda.get_device_capability() not in {(10, 0), (10, 3), (10, 7)},
+    reason="requires SM100/SM103/SM107",
 )
 @pytest.mark.parametrize(("world_size", "dense_tp"), [(1, 1), (2, 2), (2, 1)])
 @torch.inference_mode()
@@ -901,8 +905,9 @@ def test_target_prefill_weight_admission(
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
-    reason="requires SM107",
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in {(10, 0), (10, 3), (10, 7)},
+    reason="requires SM100/SM103/SM107",
 )
 @torch.inference_mode()
 def test_fused_prefill_graph_replay() -> None:

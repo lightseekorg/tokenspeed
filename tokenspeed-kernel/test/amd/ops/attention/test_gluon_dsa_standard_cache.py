@@ -32,7 +32,12 @@ from tokenspeed_kernel.numerics.torch.attention.dsa import (
     torch_dsa_paged_index_topk,
     torch_dsa_workspace_index_topk,
 )
-from utils import assert_no_triton_compile, is_cdna4, is_cdna5
+from utils import (
+    assert_no_triton_compile,
+    assert_warmup_covers,
+    is_cdna4,
+    is_cdna5,
+)
 
 if not (is_cdna4() or is_cdna5()):
     pytest.skip(
@@ -399,7 +404,7 @@ def _assert_same_selection_ascending(
 @pytest.mark.skipif(not is_cdna4(), reason="slot_order='sorted' is gfx950's")
 def test_standard_cache_sorted_slot_order_reorders_the_same_selection() -> None:
     # Decode emits global slots by ascending token position, prefill its
-    # workspace rows ascending, over the same selection as "selection".
+    # request-relative positions ascending, over the same selection as "selection".
     generator = _generator(377)
     q_len = 4
     seq_lens = torch.tensor((515, 641), device=_DEVICE, dtype=torch.int32)
@@ -923,6 +928,40 @@ def test_standard_prefill_graph_replay_on_buffer_and_global_paths(
         )
         assert observed[row, :start].isnan().all()
         assert observed[row, end:].isnan().all()
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="GFX950 row tiles")
+def test_standard_prefill_row_tiles_never_recompile() -> None:
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.standard_cache_logits import (
+        gluon_dsa_prefill_topk_standard_gfx950,
+    )
+
+    generator = _generator(1302)
+    rows, keys = 16, 1024
+    cache, _, _, _ = _pack_standard_cache(
+        torch.randn((keys, _HEAD_DIM), device=_DEVICE, generator=generator)
+    )
+    query, _, _ = _prepared_query(rows, 32, torch.bfloat16, generator)
+    weights = _noncompact_weights(rows, 32, torch.float32, generator)
+
+    def run(rows_per_tile: int) -> None:
+        # Tiles of three rows slice the row bounds at unaligned rows.
+        _prefill_topk(
+            query,
+            weights,
+            torch.arange(keys, device=_DEVICE),
+            torch.zeros(rows, device=_DEVICE, dtype=torch.int32),
+            torch.full((rows,), keys, device=_DEVICE, dtype=torch.int32),
+            topk=_TOPK,
+            softmax_scale=_SOFTMAX_SCALE,
+            index_k_cache=cache,
+            page_size=_PAGE_SIZE,
+            max_logits_bytes=rows_per_tile * keys * 4,
+        )
+
+    assert_warmup_covers(
+        (gluon_dsa_prefill_topk_standard_gfx950,), lambda: run(rows), run, (3,)
+    )
 
 
 @pytest.mark.skipif(not is_cdna5(), reason="GFX1250 column splits")

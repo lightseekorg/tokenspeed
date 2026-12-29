@@ -47,6 +47,7 @@ TEST(ReqPoolAllocatorTest, MoveAssignmentReleasesPreviouslyOwnedSlot) {
         dst = std::move(src);
 
         EXPECT_TRUE(dst.valid());
+        // NOLINTNEXTLINE(bugprone-use-after-move): checks the moved-from state
         EXPECT_EQ(src.slot_, -1);
         EXPECT_EQ(allocator.AvailableSlots(), 1);
     }
@@ -62,6 +63,7 @@ TEST(ReqPoolAllocatorTest, OwnershipMovesWithoutASecondAssignmentAndReleasesExac
         original.BindOwner("same-rid", 11);
         const auto generation = original.generation();
         auto moved = std::move(original);
+        // NOLINTNEXTLINE(clang-analyzer-cplusplus.Move,bugprone-use-after-move)
         EXPECT_FALSE(original.valid());
         EXPECT_EQ(moved.generation(), generation);
         EXPECT_EQ(sink.slots.size(), 1u);
@@ -195,6 +197,7 @@ TEST(ReqPoolAllocatorTest, UnobservedOwnershipStillKeepsGenerationAndBindingSema
         auto moved = std::move(slot);
         EXPECT_EQ(moved.generation(), 1u);
         EXPECT_THROW(moved.BindOwner("second", 22), std::logic_error);
+        // NOLINTNEXTLINE(clang-analyzer-cplusplus.Move,bugprone-use-after-move)
         EXPECT_FALSE(slot.valid());
         EXPECT_EQ(slot.generation(), 0u);
     }

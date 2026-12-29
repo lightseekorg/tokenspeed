@@ -119,6 +119,7 @@ fn chunk(source: &[u8], room: u64) -> EmbeddingChunk {
         deepstack_source: 0,
         deepstack_width: 0,
         deepstack_nbytes: 0,
+        rvq_bytes: None,
     }
 }
 
@@ -593,7 +594,7 @@ fn delayed_destinations_and_cancellations_cannot_revive_a_retired_lease() {
     sender
         .shared
         .reply(&wrong_receiver, Some(TransferPoll::Success));
-    let _ = sender.shared.transport.sockets.send(
+    let _ = sender.shared.transport.sockets().send(
         &new.endpoint,
         new.port,
         Reply::new(&new, 99, Some(TransferPoll::Success)).to_frames(),
@@ -668,6 +669,7 @@ fn cancel_before_destination_and_duplicate_cancel_are_idempotent() {
         room: 15,
         receiver_id: "receiver".to_owned(),
         generation: 1,
+        http_port: None,
         endpoint: "127.0.0.1".to_owned(),
         port: sender.port(),
         session_id: "unused".to_owned(),
@@ -796,7 +798,7 @@ fn parallel_cancellation(encode_tp: usize, prefill_tp: usize, shard: bool, rows:
         senders[0]
             .shared
             .transport
-            .sockets
+            .sockets()
             .send(
                 &info.endpoint,
                 info.port,
@@ -886,6 +888,74 @@ fn empty_prefill_shards_join_parallel_retirement() {
 }
 
 #[test]
+fn pending_drop_fences_a_late_input_but_cannot_revoke_a_destination() {
+    let library = NativeLibrary::new();
+    let source = vec![0x41; BYTES];
+    let (server, mut encoder) = sender(&library, &source);
+    let id = Bytes::from(encoder.shared.sender_id.clone());
+    let drop = crate::epd::drop_pending_frames(&id, u64::MAX);
+    encoder.shared.handle(&drop, &encoder.queues);
+    assert!(!encoder.begin(u64::MAX));
+
+    // Neither a retry directed to a previous process at this endpoint nor
+    // a notification after publication may cancel this transfer.
+    let pool = vec![0; BYTES];
+    let mut prefill = receiver(&library, &pool, Duration::from_secs(5), 1);
+    assert!(encoder.begin(1));
+    let stale = crate::epd::drop_pending_frames(&Bytes::from_static(b"old"), 1);
+    encoder.shared.handle(&stale, &encoder.queues);
+    assert_eq!(encoder.readiness(1), Readiness::Waiting);
+    prefill.stage("published", &[item(&server, 1)]);
+    publish(&mut prefill, &encoder, 1);
+    let late = crate::epd::drop_pending_frames(&id, 1);
+    encoder.shared.handle(&late, &encoder.queues);
+    assert_eq!(encoder.readiness(1), Readiness::Ready);
+    encoder.send(chunk(&source, 1));
+    land(&mut prefill);
+    assert_eq!(pool, source);
+    prefill.release(&[0]);
+}
+
+#[test]
+fn an_unpublished_input_is_cancelled_even_if_the_first_notice_is_lost() {
+    let library = NativeLibrary::new();
+    let source = vec![0x41; BYTES];
+    let (server, mut encoder) = sender(&library, &source);
+    let (incoming, messages) = mpsc::channel();
+    let remote = crate::Sockets::start("127.0.0.1", incoming).unwrap();
+    http::put_json(
+        &format!("http://127.0.0.1:{}/route", server.port()),
+        &json!({"role": "Prefill", "world_size": 1, "dp_size": 1,
+            "rank_ip": "127.0.0.1", "rank_port": remote.port(), "engine_rank": 0,
+            "epd_sender_id": encoder.shared.sender_id}),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let pool = vec![0; BYTES];
+    let mut prefill = receiver(&library, &pool, Duration::from_secs(60), 1);
+    assert!(encoder.begin(42));
+    prefill.stage("unpublished", &[item(&server, 42)]);
+    // Fail without polling or waiting for the connect thread.
+    prefill.settle(&[0]);
+    assert!(!prefill.awaiting_release());
+    let notice = || loop {
+        let frames = messages.recv_timeout(Duration::from_secs(5)).unwrap();
+        if !is_registration(&frames) {
+            break frames;
+        }
+    };
+    let lost = notice();
+    let retry = notice();
+    assert_eq!(retry, lost);
+    encoder.shared.handle(&retry, &encoder.queues);
+    encoder.shared.handle(&retry, &encoder.queues);
+    assert_eq!(encoder.readiness(42), Readiness::Cancelled);
+    encoder.timed_out(42);
+    assert_eq!(encoder.concluded(), [42]);
+    assert!(!encoder.begin(42));
+}
+
+#[test]
 fn lost_retirement_replies_keep_the_slot_until_a_retry_is_answered() {
     let library = NativeLibrary::new();
     let server = BootstrapServer::start(0, Registry::Addresses).unwrap();
@@ -902,7 +972,11 @@ fn lost_retirement_replies_keep_the_slot_until_a_retry_is_answered() {
     .unwrap();
     let pool = vec![0x5a; BYTES];
     let mut prefill = receiver(&library, &pool, Duration::from_secs(60), 1);
-    prefill.stage("unacknowledged", &[item(&server, 30)]);
+    // This sender advertised no pending-drop support. Only the published
+    // lease should get cancellation frames, even with an unpublished sibling.
+    let mut sibling = item(&server, 32);
+    sibling.index = 1;
+    prefill.stage("unacknowledged", &[item(&server, 30), sibling]);
     let mut published = None;
     wait(|| {
         prefill.poll();
@@ -1197,4 +1271,128 @@ fn empty_shard_retirement_does_not_fence_other_rooms_or_physical_slots() {
     assert_eq!(pool[0], source[1]);
     prefill.release_awaiting();
     assert!(!prefill.awaiting_release());
+}
+
+#[test]
+fn sender_shutdown_finishes_the_current_write_and_drops_the_queue() {
+    let library = NativeLibrary::new();
+    let source = vec![0x41; BYTES];
+    let (server, mut sender) = sender(&library, &source);
+    let completion = sender.shutdown_completion().unwrap();
+    let first_pool = vec![0; BYTES];
+    let queued_pool = vec![0; BYTES];
+    let mut first = receiver(&library, &first_pool, Duration::from_secs(60), 1);
+    let mut queued = receiver(&library, &queued_pool, Duration::from_secs(60), 1);
+    library.block_writes();
+    first.stage("first", &[item(&server, 1)]);
+    assert!(sender.begin(1));
+    publish(&mut first, &sender, 1);
+    sender.send(chunk(&source, 1));
+    assert!(library.wait_write_entered(Duration::from_secs(5)));
+    queued.stage("queued", &[item(&server, 2)]);
+    assert!(sender.begin(2));
+    publish(&mut queued, &sender, 2);
+    sender.send(chunk(&source, 2));
+    assert!(sender.shared.state().rooms[&2].sending);
+    drop(sender);
+    library.release_writes();
+    assert_eq!(
+        completion.recv_timeout(Duration::from_secs(5)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    );
+    assert_eq!(first_pool, source);
+    assert_eq!(queued_pool, vec![0; BYTES]);
+}
+
+#[test]
+fn sender_shutdown_waits_for_native_destruction() {
+    let library = NativeLibrary::new();
+    let source = vec![1u8; BYTES];
+    let (_server, sender) = sender(&library, &source);
+    let completion = sender.shutdown_completion().unwrap();
+    library.block_destroy();
+    drop(sender);
+    let entered = library.wait_destroy_entered(Duration::from_secs(3));
+    let waiting = completion.recv_timeout(Duration::from_millis(50));
+    library.release_destroy();
+    let finished = completion.recv_timeout(Duration::from_secs(3));
+    assert!(entered);
+    assert_eq!(waiting, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+    assert_eq!(
+        finished,
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    );
+}
+
+#[test]
+fn receiver_shutdown_skips_queued_bootstrap_lookups() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    let library = NativeLibrary::new();
+    let pool = vec![0u8; BYTES];
+    let mut receiver = receiver(&library, &pool, Duration::from_secs(60), 1);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (release, released) = std::sync::mpsc::channel();
+    let (entered, started) = std::sync::mpsc::channel();
+    let server = {
+        let requests = requests.clone();
+        let stop = stop.clone();
+        thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(error) => panic!("test HTTP accept failed: {error}"),
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut bytes = [0u8; 4096];
+                let _ = stream.read(&mut bytes);
+                if requests.fetch_add(1, Ordering::AcqRel) == 0 {
+                    entered.send(()).unwrap();
+                    released.recv_timeout(Duration::from_secs(3)).unwrap();
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        })
+    };
+    let items: Vec<_> = (0..32)
+        .map(|room| EmbeddingItem {
+            index: room as usize,
+            host: "127.0.0.1".into(),
+            port,
+            room,
+            rows: 1,
+        })
+        .collect();
+    receiver.stage("queued", &items);
+    started.recv_timeout(Duration::from_secs(3)).unwrap();
+    let completion = receiver.shutdown_completion().unwrap();
+    drop(receiver);
+    release.send(()).unwrap();
+    let finished = completion.recv_timeout(Duration::from_secs(3));
+    stop.store(true, Ordering::Release);
+    server.join().unwrap();
+    assert_eq!(
+        finished,
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    );
+    assert_eq!(
+        requests.load(Ordering::Acquire),
+        1,
+        "shutdown drained the lookup backlog"
+    );
 }

@@ -31,7 +31,21 @@
 #include "cache/prefix/prefix_hasher.h"
 #include "cache_test_access.h"
 
-using namespace tokenspeed;
+using namespace tokenspeed;  // NOLINT(google-build-using-namespace): a standalone benchmark binary
+
+namespace tokenspeed::benchmark {
+[[gnu::noinline]] std::uint64_t RunHybridPolicyStep(CacheStore& store, GdsRankWorker* ranker,
+                                                    const PrefixProber& prober, std::span<const GroupDemand> demand,
+                                                    bool write_back) {
+    auto outcome = planAdmission(store, ranker, CheckpointAging{}, prober.ProbePrefix({}), demand, std::nullopt,
+                                 std::nullopt, {}, {}, write_back);
+    const auto* plan = std::get_if<AdmissionPlan>(&outcome);
+    FatalCheck(plan != nullptr, "benchmark pressure plan fits");
+    std::uint64_t count = 0;
+    for (const auto& set : plan->eviction.victims) count += set.members.size();
+    return count;
+}
+}  // namespace tokenspeed::benchmark
 
 // Compare read-only admission plans on an unchanged populated checkpoint chain.
 // "blocked" has no reclaimable Host capacity; it measures migration/loss trials,
@@ -93,7 +107,7 @@ int main(int argc, char** argv) {
     while (device.NumEmptyLcmBlocks()) device_pins.push_back(device.AcquireBlock(0));
     if (host_mode == "blocked")
         while (host.NumEmptyLcmBlocks()) host_pins.push_back(host.AcquireBlock(0));
-    const auto& store = CacheCoordinatorTestAccess::Store(cache);
+    auto& store = cache.Store();
     std::array<BlockTable, 2> tables;
     const std::array<GroupDemand, 2> demand{
         GroupDemand{.table = &tables[0], .extent = DenseGrowth{page * kv_blocks}},
@@ -102,12 +116,8 @@ int main(int argc, char** argv) {
     std::uint64_t victims = 0;
     for (int repeat = 0; repeat < iterations + 2; ++repeat) {
         const auto begin = std::chrono::steady_clock::now();
-        {
-            auto plan = planAdmission(store, CheckpointAging{}, cache.Prober().ProbePrefix({}), demand, std::nullopt,
-                                      std::nullopt, {}, {}, write_back);
-            FatalCheck(plan.has_value(), "benchmark pressure plan fits");
-            for (const auto& set : plan->eviction.victims) victims += set.members.size();
-        }
+        victims +=
+            benchmark::RunHybridPolicyStep(store, cache.Evictor().GdsRanker(), cache.Prober(), demand, write_back);
         if (repeat >= 2)
             timings.push_back(
                 std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - begin).count());
@@ -118,5 +128,5 @@ int main(int argc, char** argv) {
         << "policy,host,points,iterations,kv_blocks,p50_us,p95_us,p99_us,max_us,dependency_ranges,victim_checksum\n"
         << policy << ',' << host_mode << ',' << points << ',' << iterations << ',' << kv_blocks << ',' << quantile(50)
         << ',' << quantile(95) << ',' << quantile(99) << ',' << timings.back() << ','
-        << store.RecoveryDependencies().GetStats().ranges << ',' << victims << '\n';
+        << cache.GdsStats().dependency_ranges << ',' << victims << '\n';
 }

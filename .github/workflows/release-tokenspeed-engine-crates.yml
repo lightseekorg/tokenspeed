@@ -29,13 +29,13 @@ jobs:
         working-directory: tokenspeed-engine
     steps:
       - name: Checkout release commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -109,7 +109,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build libssl-dev
-          python -m pip install "nanobind>=2.13.0" tokenspeed-spdlog==1.15.1
+          python -m pip install "nanobind>=3.1.0" tokenspeed-spdlog==1.17.0
           echo "PYO3_PYTHON=$(which python)" >> "$GITHUB_ENV"
 
       - name: Build and verify package archives
@@ -134,7 +134,7 @@ jobs:
         working-directory: tokenspeed-engine
     steps:
       - name: Checkout verified commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -145,7 +145,7 @@ jobs:
           rustup default stable
 
       - name: Authenticate with crates.io
-        uses: rust-lang/crates-io-auth-action@v1
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
         id: auth
 
       - name: Publish pending versions in dependency order

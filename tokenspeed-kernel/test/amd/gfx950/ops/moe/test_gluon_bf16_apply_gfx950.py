@@ -103,7 +103,13 @@ def test_gluon_bf16_moe_apply_matches_reference(num_tokens):
     kernel_moe_process_weights(plan, w)  # no-op for this plan
 
     out = kernel_moe_apply(
-        plan, x, w, logits, topk_weights=topk_weights, topk_ids=topk_ids
+        plan,
+        x,
+        w,
+        logits,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        routing_staged=False,
     )
     torch.cuda.synchronize()
 

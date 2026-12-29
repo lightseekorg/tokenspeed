@@ -19,10 +19,10 @@
 // SOFTWARE.
 
 // CPU timing, not an end-to-end serving benchmark. Build/run from the repo root:
-//   cmake -S tokenspeed-scheduler -B /tmp/tokenspeed-scheduler-bench \
-//     -DCMAKE_BUILD_TYPE=Release -DTOKENSPEED_SCHEDULER_BUILD_TESTS=ON \
+//   cmake -S tokenspeed-scheduler -B /tmp/tokenspeed-scheduler-bench
+//     -DCMAKE_BUILD_TYPE=Release -DTOKENSPEED_SCHEDULER_BUILD_TESTS=ON
 //     -DTOKENSPEED_SCHEDULER_BUILD_PYTHON=OFF
-//   cmake --build /tmp/tokenspeed-scheduler-bench \
+//   cmake --build /tmp/tokenspeed-scheduler-bench
 //     --target tokenspeed_scheduler_group_allocator_benchmark -j4
 //   /tmp/tokenspeed-scheduler-bench/tokenspeed_scheduler_group_allocator_benchmark
 // Run the same source/build settings on each checkout to compare actual Acquire.
@@ -37,12 +37,16 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <numeric>
+#include <string_view>
+#include <system_error>
 #include <time.h>
 #include <vector>
 
@@ -61,11 +65,37 @@ void Require(bool condition, const char* message) {
     }
 }
 
+int ParsePositive(std::string_view value) {
+    int result = 0;
+    const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), result);
+    Require(error == std::errc{} && end == value.data() + value.size() && result > 0, "expected a positive integer");
+    return result;
+}
+
 std::int64_t ThreadCpuNs() {
     timespec time{};
     Require(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time) == 0, "thread CPU clock unavailable");
     return static_cast<std::int64_t>(time.tv_sec) * 1000000000 + time.tv_nsec;
 }
+
+}  // namespace
+
+namespace benchmark {
+
+[[gnu::noinline]] bool RunGroupAllocatorStep(GroupAllocator& allocator, BlockPool& pool,
+                                             std::vector<BlockTable>& tables, int append) {
+    bool success = true;
+    for (auto& table : tables) {
+        success &= allocator.Acquire(pool, table, AcquirePlan{.num_blocks = append},
+                                     /*first_placed_slot=*/table.NumBlocks(), /*placed=*/{});
+        allocator.ReclaimExpired(pool, table, table.NumBlocks() - kRetained);
+    }
+    return success;
+}
+
+}  // namespace benchmark
+
+namespace {
 
 struct Sample {
     std::int64_t wall_ns = 0, thread_cpu_ns = 0;
@@ -73,9 +103,9 @@ struct Sample {
 };
 
 struct Result {
-    int batch, initial_slots, append, shards;
-    Sample first_append;
-    std::array<Sample, kWindows * kSteps> steady{};
+    int batch = 0, initial_slots = 0, append = 0, shards = 0, windows = 0, steps_per_window = 0;
+    Sample first_append{};
+    std::vector<Sample> steady{};
 };
 
 Sample Advance(GroupAllocator& allocator, BlockPool& pool, std::vector<BlockTable>& tables, int append) {
@@ -84,14 +114,9 @@ Sample Advance(GroupAllocator& allocator, BlockPool& pool, std::vector<BlockTabl
         addresses[i] = reinterpret_cast<std::uintptr_t>(tables[i].Blocks().data());
     }
     const int old_slots = tables.front().NumBlocks();
-    bool success = true;
     const auto cpu_start = ThreadCpuNs();
     const auto start = Clock::now();
-    for (auto& table : tables) {
-        success &= allocator.Acquire(pool, table, AcquirePlan{.num_blocks = append},
-                                     /*first_placed_slot=*/table.NumBlocks(), /*placed=*/{});
-        allocator.ReclaimExpired(pool, table, table.NumBlocks() - kRetained);
-    }
+    const bool success = benchmark::RunGroupAllocatorStep(allocator, pool, tables, append);
     const auto end = Clock::now();
     const auto cpu_end = ThreadCpuNs();
     Require(success, "append exceeds pool capacity");
@@ -128,12 +153,18 @@ void Verify(const GroupAllocator& allocator, const BlockPool& pool, const std::v
     }
 }
 
-Result Measure(int batch, int initial_slots, int append, int shards) {
+Result Measure(int batch, int initial_slots, int append, int shards, int windows, int steps_per_window) {
+    Require(batch >= 1 && batch <= 64, "batch must be in [1, 64]");
+    Require(initial_slots >= kRetained, "initial_slots must be at least retained tail");
+    Require(append > 0 && shards > 0 && windows > 0 && steps_per_window > 0, "counts must be positive");
+    const std::int64_t total_steps = std::int64_t{kWarmups} + std::int64_t{windows} * std::int64_t{steps_per_window};
+    Require(total_steps <= (std::numeric_limits<int>::max() - initial_slots) / append,
+            "final logical slots must fit int32");
     const int parents = batch * 4 + 16;
     BlockPool pool(parents, {kPacking});
     pool.RegisterGroup(0, kPacking, shards);
     GroupAllocator allocator(kPacking, 0, shards, 0);
-    std::vector<BlockTable> tables(batch);
+    std::vector<BlockTable> tables(static_cast<std::size_t>(batch));
     for (auto& table : tables) {
         Require(allocator.Acquire(pool, table,
                                   AcquirePlan{.num_blocks = kRetained,
@@ -143,17 +174,26 @@ Result Measure(int batch, int initial_slots, int append, int shards) {
                 "sparse setup failed");
     }
     Verify(allocator, pool, tables, initial_slots);
-    Result result{batch, initial_slots, append, shards, Advance(allocator, pool, tables, append)};
+    Result result{
+        .batch = batch,
+        .initial_slots = initial_slots,
+        .append = append,
+        .shards = shards,
+        .windows = windows,
+        .steps_per_window = steps_per_window,
+        .first_append = Advance(allocator, pool, tables, append),
+        .steady = std::vector<Sample>(static_cast<std::size_t>(windows) * static_cast<std::size_t>(steps_per_window))};
     Verify(allocator, pool, tables, initial_slots + append);
     for (int i = 1; i < kWarmups; ++i) {
         Advance(allocator, pool, tables, append);
     }
     Verify(allocator, pool, tables, initial_slots + kWarmups * append);
-    for (int window = 0; window < kWindows; ++window) {
-        for (int step = 0; step < kSteps; ++step) {
-            result.steady[window * kSteps + step] = Advance(allocator, pool, tables, append);
+    for (int window = 0; window < windows; ++window) {
+        for (int step = 0; step < steps_per_window; ++step) {
+            result.steady[static_cast<std::size_t>(window) * static_cast<std::size_t>(steps_per_window) +
+                          static_cast<std::size_t>(step)] = Advance(allocator, pool, tables, append);
         }
-        Verify(allocator, pool, tables, initial_slots + (kWarmups + (window + 1) * kSteps) * append);
+        Verify(allocator, pool, tables, initial_slots + (kWarmups + (window + 1) * steps_per_window) * append);
     }
     for (auto& table : tables) {
         allocator.Free(table);
@@ -171,16 +211,16 @@ void PrintSample(const Sample& sample) {
 }
 
 void PrintSummary(const Result& result, std::int64_t Sample::*member) {
-    std::array<std::int64_t, kWindows * kSteps> ordered{};
+    std::vector<std::int64_t> ordered(result.steady.size());
     for (std::size_t i = 0; i < ordered.size(); ++i) {
         ordered[i] = result.steady[i].*member;
     }
-    const double mean = std::accumulate(ordered.begin(), ordered.end(), 0.0) / ordered.size();
+    const double mean = std::accumulate(ordered.begin(), ordered.end(), 0.0) / static_cast<double>(ordered.size());
     std::ranges::sort(ordered);
-    const double median = (ordered[ordered.size() / 2 - 1] + ordered[ordered.size() / 2]) / 2.0;
-    // Nearest-rank p95 of the 128 timed batch samples.
-    std::cout << "{\"mean\":" << mean << ",\"median\":" << median
-              << ",\"p95\":" << ordered[(ordered.size() * 95 + 99) / 100 - 1] << '}';
+    const std::size_t n = ordered.size();
+    const double median = static_cast<double>(ordered[(n - 1) / 2] + ordered[n / 2]) / 2.0;
+    std::cout << "{\"mean\":" << mean << ",\"median\":" << median << ",\"p95\":" << ordered[(n * 95 + 99) / 100 - 1]
+              << '}';
 }
 
 void Report(const Result& result) {
@@ -195,7 +235,8 @@ void Report(const Result& result) {
               << ",\"packing\":" << kPacking << ",\"retained_live_tail\":" << kRetained
               << ",\"pool_parents\":" << result.batch * 4 + 16
               << ",\"sizeof_cache_block_ref\":" << sizeof(CacheBlockRef) << ",\"warmup_steps\":" << kWarmups
-              << ",\"windows\":" << kWindows << ",\"steps_per_window\":" << kSteps << ",\"first_append\":";
+              << ",\"windows\":" << result.windows << ",\"steps_per_window\":" << result.steps_per_window
+              << ",\"first_append\":";
     PrintSample(result.first_append);
     std::cout << ",\"steady_wall_ns\":";
     PrintSummary(result, &Sample::wall_ns);
@@ -203,7 +244,7 @@ void Report(const Result& result) {
     PrintSummary(result, &Sample::thread_cpu_ns);
     std::cout << ",\"steady_data_address_changes\":" << changes
               << ",\"steady_old_slot_ref_bytes_moved_estimate\":" << bytes << ",\"final_logical_slots_per_request\":"
-              << result.initial_slots + (kWarmups + kWindows * kSteps) * result.append
+              << result.initial_slots + (kWarmups + result.windows * result.steps_per_window) * result.append
               << ",\"final_occupied_slots\":0,\"final_empty_parents\":" << result.batch * 4 + 16
               << ",\"steady_samples\":[";
     for (std::size_t i = 0; i < result.steady.size(); ++i) {
@@ -216,17 +257,28 @@ void Report(const Result& result) {
 }  // namespace
 }  // namespace tokenspeed
 
-int main() {
-    std::vector<tokenspeed::Result> results;
-    for (int batch : {32, 64}) {
-        for (int append : {1, 2}) {
-            for (int shards : {1, 4}) {
-                results.push_back(tokenspeed::Measure(batch, batch * 1024, append, shards));
+int main(int argc, char** argv) {
+    if (argc == 1) {
+        std::vector<tokenspeed::Result> results;
+        for (int batch : {32, 64}) {
+            for (int append : {1, 2}) {
+                for (int shards : {1, 4}) {
+                    results.push_back(tokenspeed::Measure(batch, batch * 1024, append, shards, tokenspeed::kWindows,
+                                                          tokenspeed::kSteps));
+                }
             }
         }
+        for (const auto& result : results) {
+            tokenspeed::Report(result);
+        }
+        return 0;
     }
-    for (const auto& result : results) {
-        tokenspeed::Report(result);
+    if (argc != 6) {
+        std::cerr << "usage: group_allocator_benchmark [BATCH INITIAL_SLOTS APPEND SHARDS STEPS]\n";
+        return 2;
     }
+    tokenspeed::Report(tokenspeed::Measure(tokenspeed::ParsePositive(argv[1]), tokenspeed::ParsePositive(argv[2]),
+                                           tokenspeed::ParsePositive(argv[3]), tokenspeed::ParsePositive(argv[4]),
+                                           /*windows=*/1, tokenspeed::ParsePositive(argv[5])));
     return 0;
 }

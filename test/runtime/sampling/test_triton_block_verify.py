@@ -127,10 +127,171 @@ def test_greedy_rows_are_one_hot_at_the_lowest_index_argmax(route):
     assert torch.equal(got, expected)
 
 
+@requires_gpu
+def test_whole_row_routes_capture_past_the_segmented_sort_threshold():
+    # rocPRIM's segmented sort synchronizes with the host from 3000 segments on,
+    # so one sort over 3072 rows (192 requests at verify window 16) would not
+    # capture; the row passes keep each sort below it. The vocabulary must
+    # exceed 4096, or torch sorts the rows in place and never reaches that sort.
+    rows, vocab = 3072, 8192
+    assert tb._TARGET_PROBS_CHUNK_ROWS < 3000 < rows
+    logits = torch.randn(rows, vocab, device="cuda")
+    temperature = torch.ones(rows, device="cuda")
+    top_k = torch.full((rows,), TOP_K_DISABLED, dtype=torch.int32, device="cuda")
+    top_p = torch.full((rows,), 0.9, device="cuda")
+
+    def law():
+        return tb.block_target_probs(
+            logits,
+            temperature,
+            top_k,
+            top_p,
+            sample_route=ROUTES["generic"],
+            top_k_pad=32,
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        want = law()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        got = law()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(got, want)
+
+
+def _law_inputs(route: str, rows: int, vocab: int, device: str = "cpu"):
+    """Logits and per-row temperature / top-k / top-p that ``route`` admits,
+    greedy rows (top_k 1) included on the routes that filter by top-k."""
+    gen = torch.Generator().manual_seed(rows)
+    logits = torch.randn(rows, vocab, generator=gen) * 3
+    temperature = torch.rand(rows, generator=gen) + 0.5
+    top_k = torch.full((rows,), TOP_K_DISABLED, dtype=torch.int32)
+    top_p = torch.ones(rows)
+    if route in ("top_k", "top_k_top_p", "generic"):
+        top_k = torch.randint(1, 33, (rows,), generator=gen, dtype=torch.int32)
+        top_k[::5] = 1
+    if route == "generic":
+        top_k[1::3] = TOP_K_DISABLED
+    if route in ("top_k_top_p", "top_p", "generic"):
+        top_p = torch.rand(rows, generator=gen) * 0.7 + 0.3
+        top_p[::4] = 1.0
+    return tuple(t.to(device) for t in (logits, temperature, top_k, top_p))
+
+
+def _assert_passes_build_the_law(route, rows, vocab, device, ref_rows):
+    """block_target_probs, into a new tensor and into a caller's buffer, equals
+    ``_target_probs_pass`` run over consecutive ``ref_rows``-row slices."""
+    logits, temperature, top_k, top_p = _law_inputs(route, rows, vocab, device)
+    kwargs = dict(sample_route=ROUTES[route], top_k_pad=32)
+    want = torch.cat(
+        [
+            tb._target_probs_pass(
+                logits[start : start + ref_rows],
+                temperature[start : start + ref_rows],
+                top_k[start : start + ref_rows],
+                top_p[start : start + ref_rows],
+                **kwargs,
+            )
+            for start in range(0, rows, ref_rows)
+        ]
+    )
+    got = tb.block_target_probs(logits, temperature, top_k, top_p, **kwargs)
+    assert torch.equal(got, want)
+    # Into a caller's buffer: written in place, the rows past it untouched.
+    buf = torch.full((rows + 3, vocab), SENTINEL, device=device)
+    got = tb.block_target_probs(
+        logits, temperature, top_k, top_p, out=buf[:rows], **kwargs
+    )
+    assert got.data_ptr() == buf.data_ptr()
+    assert torch.equal(buf[:rows], want)
+    assert bool((buf[rows:] == SENTINEL).all())
+
+
+@pytest.mark.parametrize("route", list(ROUTES))
+@pytest.mark.parametrize("rows", [3, 5, 12])
+def test_row_passes_build_the_single_pass_law(monkeypatch, route, rows):
+    # Rows are independent: under one pass, exactly one, and three passes
+    # whose last one is short build the law one pass over all rows builds.
+    monkeypatch.setattr(tb, "_TARGET_PROBS_CHUNK_ROWS", 5)
+    _assert_passes_build_the_law(route, rows, VOCAB, "cpu", ref_rows=rows)
+
+
+@pytest.mark.parametrize(
+    "out",
+    [
+        torch.empty(7, VOCAB),
+        torch.empty(6, VOCAB + 1),
+        torch.empty(6, VOCAB, dtype=torch.float64),
+        torch.empty(VOCAB, 6).t(),
+    ],
+    ids=["rows", "vocab", "dtype", "strided"],
+)
+def test_out_must_be_a_contiguous_fp32_buffer_of_the_logits_shape(out):
+    logits, temperature, top_k, top_p = _law_inputs("generic", 6, VOCAB)
+    with pytest.raises(ValueError, match="out must be contiguous fp32"):
+        tb.block_target_probs(
+            logits,
+            temperature,
+            top_k,
+            top_p,
+            sample_route=ROUTES["generic"],
+            top_k_pad=32,
+            out=out,
+        )
+
+
+@requires_gpu
+@pytest.mark.parametrize("route", ["no_filter", "top_k_top_p"])
+def test_device_row_passes_build_the_single_pass_law(route):
+    _assert_passes_build_the_law(route, 600, 32768, "cuda", ref_rows=600)
+
+
+@requires_gpu
+def test_device_whole_row_passes_build_each_pass_law():
+    # On the GPU, torch.cumsum picks its thread layout from the row count, so
+    # the generic route's whole-row top-p cut can move at fp32 rounding between
+    # one 600-row pass and 256-row passes, as it does between batch sizes. Each
+    # pass's rows, written in place, are still that pass's law bit for bit.
+    rows = 600
+    assert rows > 2 * tb._TARGET_PROBS_CHUNK_ROWS
+    _assert_passes_build_the_law(
+        "generic", rows, 32768, "cuda", ref_rows=tb._TARGET_PROBS_CHUNK_ROWS
+    )
+
+
+@requires_gpu
+@pytest.mark.parametrize("route", ["no_filter", "generic"])
+def test_row_passes_bound_the_temporaries(route):
+    # The temporaries are one pass's: four passes take about a quarter of the
+    # memory one pass over the same rows takes.
+    rows, vocab = 4 * tb._TARGET_PROBS_CHUNK_ROWS, 16384
+    logits, temperature, top_k, top_p = _law_inputs(route, rows, vocab, "cuda")
+    out = torch.empty(rows, vocab, device="cuda")
+    kwargs = dict(sample_route=ROUTES[route], top_k_pad=32, out=out)
+
+    def peak(law) -> int:
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        base = torch.cuda.memory_allocated()
+        law(logits, temperature, top_k, top_p, **kwargs)
+        torch.cuda.synchronize()
+        return torch.cuda.max_memory_allocated() - base
+
+    one_pass = peak(tb._target_probs_pass)
+    chunked = peak(tb.block_target_probs)
+    assert chunked < one_pass / 2
+    if route == "no_filter":
+        # Only a pass's scaled logits: the softmax goes straight into out.
+        assert chunked < 2 * tb._TARGET_PROBS_CHUNK_ROWS * vocab * 4
+
+
 def _config(device: str) -> SamplingBackendConfig:
     return SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        enable_speculative_sampling=True,
         sampling_stream="batch",
         logprob_order="torch",
         max_bs=MAX_BS,
@@ -138,7 +299,6 @@ def _config(device: str) -> SamplingBackendConfig:
         max_req_pool_size=POOL,
         vocab_size=VOCAB,
         device=device,
-        spec_reject_draft_prob_threshold=THRESHOLD,
         enable_packed_verify=False,
     )
 
@@ -252,6 +412,7 @@ def _expected(backend, logits, draft_probs, candidates, coins, final_coins):
         uniform_samples_for_final_sampling=final_coins.cpu(),
         target_probs=target.cpu().view(bs, N, VOCAB).contiguous(),
         draft_probs=draft_probs.cpu()[SLOTS].contiguous(),
+        draft_pool_indices=torch.arange(bs, dtype=torch.int32),
         reject_draft_prob_threshold=THRESHOLD,
     )
     return predicts, accept_index, accept_length + 1
@@ -272,8 +433,6 @@ def test_verify_runs_the_block_verifier_over_the_recorded_q(monkeypatch):
     )
 
     bs = len(SLOTS)
-    # The gather lands in the persistent buffer the captured graph records.
-    assert torch.equal(backend._draft_probs_gather_buf[:bs], draft_probs[SLOTS])
     # Coins keyed by each request's seed and first verify position.
     offsets = torch.zeros(POOL + 1, dtype=torch.int64)
     offsets[SLOTS] = valid_cache_lengths[SLOTS].long() + 1
@@ -297,10 +456,6 @@ def test_verify_runs_the_block_verifier_over_the_recorded_q(monkeypatch):
     assert int(accept_length[1]) == matched + 1
 
 
-class _TargetOnly(Exception):
-    pass
-
-
 def test_without_recorded_q_verify_refuses_block_verification(monkeypatch):
     backend = _backend(monkeypatch)
     req_pool_indices = _prepare(backend, "cpu")
@@ -315,29 +470,44 @@ def test_without_recorded_q_verify_refuses_block_verification(monkeypatch):
         )
 
 
-def test_the_shard_warmup_runs_the_target_only_rule(monkeypatch):
-    backend = _backend(monkeypatch)
-    req_pool_indices = _prepare(backend, "cpu")
-    logits, _, candidates, valid_cache_lengths = _inputs("cpu")
+@requires_gpu
+@pytest.mark.parametrize("method", ["block", "standard"])
+def test_shard_warmup_reads_the_recorded_distribution(monkeypatch, method):
+    from test.runtime.sampling.test_vocab_shard_sampling import POOL as pool
+    from test.runtime.sampling.test_vocab_shard_sampling import VOCAB as vocab
+    from test.runtime.sampling.test_vocab_shard_sampling import N as width
+    from test.runtime.sampling.test_vocab_shard_sampling import _config as shard_config
+    from test.runtime.sampling.test_vocab_shard_sampling import (
+        _Group,
+        shard_module,
+    )
 
-    def target_only(*args, **kwargs):
-        raise _TargetOnly
-
-    monkeypatch.setattr(backend, "_sample_verify_targets", target_only)
-    monkeypatch.setattr(backend, "_vocab_shard_warmup", True)
-    with pytest.raises(_TargetOnly):
-        backend.verify(
-            LogitsProcessorOutput(next_token_logits=logits),
-            _info(req_pool_indices, valid_cache_lengths, None),
+    monkeypatch.setitem(
+        global_server_args_dict, "speculative_rejection_sample_method", method
+    )
+    group = _Group(width, 17, False)
+    monkeypatch.setattr(shard_module, "all_gather_single", group.all_gather_single)
+    backend = tb.TritonSamplingBackend(shard_config())
+    candidates = torch.zeros(1, width, dtype=torch.int32, device="cuda")
+    candidates[0, 1:] = group.whole[:-1].argmax(-1)
+    q = torch.zeros(pool + 1, width, vocab, device="cuda")
+    q[0, :-1].scatter_(1, candidates[0, 1:, None].long(), 1.0)
+    for expected in (width, 1):
+        backend.warmup_vocab_shard_sampling(
+            group.shard(1),
             candidates,
-            tree=None,
+            draft_q=None,
+            with_vocab_mask=True,
+            draft_probs=q,
         )
+        assert backend._accept_length_buf[0].item() == expected
+        q[0, :-1].fill_(3.0)
 
 
 def test_standard_rejection_allocates_no_block_buffers(monkeypatch):
     backend = _backend(monkeypatch, method="standard")
     assert not backend._block_verify
-    assert backend._draft_probs_gather_buf is None and backend._block_coins is None
+    assert backend._block_coins is None and backend._block_final_coins is None
     # Standard rejection reads the chain's p' from its own buffer instead.
     assert backend._target_probs is not None
 
@@ -345,6 +515,29 @@ def test_standard_rejection_allocates_no_block_buffers(monkeypatch):
 def test_block_verification_allocates_no_standard_target_buffer(monkeypatch):
     backend = _backend(monkeypatch)
     assert backend._block_verify and backend._target_probs is None
+
+
+def test_standard_rejection_builds_the_whole_row_law_in_its_buffer(monkeypatch):
+    # The whole-row route writes p' into the buffer the pool routes write,
+    # a pass at a time (12 rows in passes of 5 here).
+    monkeypatch.setattr(tb, "_TARGET_PROBS_CHUNK_ROWS", 5)
+    backend = _backend(monkeypatch, method="standard")
+    req_pool_indices = _prepare(backend, "cpu")
+    assert backend._sample_route == tb._SAMPLE_ROUTE_GUMBEL_GENERIC
+    logits = _inputs("cpu")[0]
+
+    got = backend._verify_target_probs(logits, req_pool_indices, N)
+
+    assert got.data_ptr() == backend._target_probs.data_ptr()
+    rows = torch.tensor(SLOTS).repeat_interleave(N)
+    pools = (backend._temperature_pool, backend._top_k_pool, backend._top_p_pool)
+    want = tb._target_probs_pass(
+        logits,
+        *(pool[rows] for pool in pools),
+        sample_route=backend._sample_route,
+        top_k_pad=backend._top_k_top_p_pad,
+    )
+    assert torch.equal(got, want)
 
 
 @requires_gpu

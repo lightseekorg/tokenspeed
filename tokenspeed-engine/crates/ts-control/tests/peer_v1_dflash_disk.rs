@@ -1,3 +1,23 @@
+// Copyright (c) 2026 LightSeek Foundation
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
 //! End-to-end multi-rank PyO3 integration tests for combining Disk-tier peer
 //! prefix sharing with DFLASH head-sharded sliding-window draft caches:
 //! 3-group layout (`draft` SWA with sink + window, `full` FullSuffix
@@ -322,8 +342,6 @@ cfg.peer_config = ts.PeerConfig(
     name="{name}",
     incarnation={incarnation},
     max_leases=16,
-    soft_pin_us=2_000_000,
-    hard_pin_us=10_000_000,
     lookup_timeout_us=2_000_000,
     min_fetch_tokens={PAGE},
     landing_tier=ts.PeerLandingTier.Host,
@@ -424,7 +442,12 @@ struct RankState {
     host_base: u64,
     scheduler: Arc<Mutex<Scheduler>>,
     peer: Peer,
-    disk: Option<(DiskTier, Memory, ScratchFile, HostLayout)>,
+    disk: Option<(
+        DiskTier,
+        Arc<parking_lot::Mutex<Memory>>,
+        ScratchFile,
+        HostLayout,
+    )>,
     acks: Vec<CacheEvent>,
     in_flight: HashMap<u64, DiskOpView>,
 }
@@ -516,7 +539,9 @@ impl DflashReplica {
                     rank
                 )));
                 let lcm_bytes = 2 * BLOCK_BYTES;
-                let host = Memory::map(HOST_LCM_BLOCKS * lcm_bytes).unwrap();
+                let host = Arc::new(parking_lot::Mutex::new(
+                    Memory::map(HOST_LCM_BLOCKS * lcm_bytes).unwrap(),
+                ));
                 let h_layout = host_layout(HOST_LCM_BLOCKS, width, rank);
                 let d_layout = host_layout(DISK_LCM_BLOCKS, width, rank);
                 let tier = DiskTier::start(
@@ -530,10 +555,14 @@ impl DflashReplica {
                             max_io_bytes: 1 << 20,
                             write_bytes_per_second: 1 << 30,
                         },
-                        host: HostBuffer {
-                            base: host.address(),
-                            len: host.size(),
+                        host: {
+                            let host = host.lock();
+                            HostBuffer {
+                                base: host.address(),
+                                len: host.size(),
+                            }
                         },
+                        host_owner: host.clone(),
                         host_layout: h_layout.clone(),
                         disk_layout: d_layout.clone(),
                         max_operations: 4,
@@ -542,13 +571,17 @@ impl DflashReplica {
                     None,
                 )
                 .unwrap();
-                let (executor, disk_layout, ring, slot_bytes) = tier.push_source().unwrap();
+                let (executor, disk_layout, ring, slot_bytes, pack_slots) =
+                    tier.push_source().unwrap();
                 let bounds: Vec<i64> = disk_layout
                     .groups
                     .iter()
                     .map(|g| (1 + disk_layout.num_lcm_blocks * g.packing * g.shard_count) as i64)
                     .collect();
                 push.serve(PushSource {
+                    pack_slots,
+                    read_ahead: 24,
+                    verifier: None,
                     executor,
                     disk_layout,
                     writer: Arc::new(ArenaWriter {
@@ -749,7 +782,7 @@ impl DflashReplica {
                                 .owned_range(op.group_ids[row], op.host_blocks[row])
                                 .unwrap()
                             {
-                                host.write_at(range.offset, &vec![0u8; range.size]);
+                                host.lock().write_at(range.offset, &vec![0u8; range.size]);
                             }
                         }
                     }
@@ -843,7 +876,7 @@ impl DflashReplica {
                                         *b = tag.wrapping_add(((k * 3) & 0x7f) as u8);
                                     }
                                 }
-                                host.write_at(range.offset, &page);
+                                host.lock().write_at(range.offset, &page);
                                 self.on_disk.insert((r.rank, group, dblk), page);
                             }
                         }
@@ -1358,7 +1391,6 @@ cfg.cache_groups = [
 ]
 cfg.peer_config = ts.PeerConfig(
     name="reader-host-landing", incarnation=500, max_leases=16,
-    soft_pin_us=2_000_000, hard_pin_us=10_000_000,
     lookup_timeout_us=2_000_000, min_fetch_tokens={PAGE},
     landing_tier=ts.PeerLandingTier.Host,
     max_host_landing_bytes=32 * {BLOCK_BYTES}, host_block_bytes=[{BLOCK_BYTES}] * 3, host_rank_count=1, host_ready_timeout_us=2_000_000,
@@ -1398,7 +1430,6 @@ result = ts.Scheduler(cfg)
                 tokens: Vec::new(),
                 max_tokens: 0,
                 pages: Vec::new(),
-                demote: false,
                 num_tokens: 24,
                 checkpoint: Vec::new(),
                 request_id: String::new(),

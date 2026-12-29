@@ -32,12 +32,12 @@ from tokenspeed_kernel.ops.attention.prologue import qk_norm_rope
 from tokenspeed_kernel.ops.gemm.cuda import dsv3_router_gemm
 from tokenspeed_kernel.platform import current_platform
 from torch import nn
-from transformers import MiniMaxM3VLTextConfig
 from typing_extensions import override
 
 from tokenspeed.runtime.configs.minimax_m3_config import (
     MiniMaxM3Config,
     MiniMaxM3VisionConfig,
+    MiniMaxM3VLTextConfig,
 )
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.distributed.utils import divide
@@ -75,6 +75,7 @@ from tokenspeed.runtime.layers.rotary_embedding import get_rope
 from tokenspeed.runtime.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
 from tokenspeed.runtime.models.base import (
+    AuxCaptureCausalLMMixin,
     BaseCausalLM,
     BaseDecoderLayer,
     BaseTransformerModel,
@@ -161,6 +162,7 @@ class MiniMaxM3SparseMoeBlock(MoEBlock):
             correction_bias=routing_bias,
             routed_scaling_factor=config.routed_scaling_factor,
             output_format=experts.topk_output_format,
+            router_bias_space="score",
         )
         # The routed+shared sum is reduced once over the MoE tp_ep group.
         shared_experts = GatedMLP.tensor_parallel(
@@ -361,9 +363,7 @@ class MinimaxM3QKVParallelLinearWithIndexer(QKVParallelLinear):
         loaded_weight: torch.Tensor,
         loaded_shard_id: str | None = None,
     ):
-        # Unquantized (bf16) path; MXFP8 checkpoints use weight_loader_v2. Handles
-        # the plain output_dim layout only (no bitsandbytes/marlin packing, which
-        # MiniMax-M3 does not use).
+        # Unquantized (bf16) path; MXFP8 checkpoints use weight_loader_v2.
         assert loaded_shard_id in ("q", "k", "v", "index_q", "index_k")
         output_dim = getattr(param, "output_dim", None)
         assert output_dim is not None
@@ -407,12 +407,13 @@ class MiniMaxM3Indexer(nn.Module):
                 "MiniMax-M3 requires one index-query head per GQA group: "
                 f"index_heads={total_index_heads}, kv_heads={config.num_key_value_heads}."
             )
-        if mapping.attn.tp_size > total_index_heads:
-            raise ValueError(
-                f"TP={mapping.attn.tp_size} exceeds {total_index_heads} index "
-                "heads; index-head replication is not supported."
-            )
-        self.num_index_heads = total_index_heads // mapping.attn.tp_size
+        validate_attention_partition(
+            config.num_attention_heads, total_index_heads, mapping.attn.tp_size
+        )
+        # The fused projection replicates index-query heads with their KV heads
+        # when TP exceeds the GQA group count. Norm/RoPE use that same local
+        # layout, including one head per rank in the replicated case.
+        self.num_index_heads = max(1, total_index_heads // mapping.attn.tp_size)
         self.head_dim = config.index_head_dim
         # index_q/index_k projections are fused into the attention's
         # MinimaxM3QKVParallelLinearWithIndexer; the indexer receives them
@@ -471,7 +472,9 @@ class MiniMaxM3Attention(nn.Module):
         self.head_dim = config.head_dim
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
-        self.is_sparse = config.layer_types[layer_id] == "minimax_m3_sparse"
+        self.is_sparse = (
+            config.layer_types[layer_id] in config.runtime_attention_layer_types
+        )
         if self.is_sparse:
             # Sparse layers fuse the indexer's index_q/index_k into the QKV GEMM:
             # a single projection emits [q | k | v | index_q | index_k].
@@ -572,7 +575,7 @@ class MiniMaxM3Attention(nn.Module):
         return output
 
 
-class MiniMaxM3DecoderLayer(BaseDecoderLayer[MiniMaxM3VLTextConfig]):
+class MiniMaxM3DecoderLayer(BaseDecoderLayer["MiniMaxM3VLTextConfig"]):
     """Decoder layer selected as dense or MoE by ``mlp_layer_types``."""
 
     def __init__(
@@ -673,22 +676,14 @@ class MiniMaxM3Model(BaseTransformerModel):
             prefix=add_prefix("layers", prefix),
         )
 
-    def __init__(
-        self,
-        config: MiniMaxM3VLTextConfig,
-        mapping: Mapping,
-        quant_config: QuantizationConfig | None = None,
-        prefix: str = "",
-    ) -> None:
-        super().__init__(config, mapping, quant_config, prefix)
-        self.norm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+    def resolve_norm(self, config: MiniMaxM3VLTextConfig) -> nn.Module:
+        return GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
 
-class MiniMaxM3SparseForCausalLM(BaseCausalLM):
+class MiniMaxM3SparseForCausalLM(AuxCaptureCausalLMMixin, BaseCausalLM):
     """MiniMax-M3 text model with checkpoint-compatible weight loading."""
 
     model_cls = MiniMaxM3Model
-    supports_aux_capture = True
 
     # Ordered checkpoint->parameter-dict renames applied by load_weights.
     checkpoint_name_replacements = (

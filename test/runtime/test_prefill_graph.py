@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """Paged KV-cache and prefill CUDA-graph seams.
 
 Prefill-graph replay pads q/k/v rows to the bucket while flat per-group
@@ -170,9 +190,8 @@ class TestPrefillCaptureArgsTest:
             autotune_cache_key=None,
             prefill_only=False,
             full_vocab_top_k=0,
-            full_vocab_top_k_solution=None,
             input_logprob_chunk_tokens=1024,
-            enable_speculative_sampling=False,
+            enable_adaptive_verify=False,
             decode_only_attention=False,
             query_shard_size=1,
             query_shard_rank=0,
@@ -253,7 +272,11 @@ class TestPrefillCaptureStreamTest:
             with subtests.test(explicit_stream=wrapper is not None):
                 owner = StreamProbe()
                 capture, output = owner._capture_bucket(
-                    8, wrapper, NULL_MEMORY_DELTA_OBSERVER.measure("prefill")
+                    8,
+                    wrapper,
+                    NULL_MEMORY_DELTA_OBSERVER.measure("prefill"),
+                    num_warmup=owner.num_warmup,
+                    archive=None,
                 )
                 assert (owner.warmed_streams) == ({int(capture.stream.cuda_stream)})
                 torch.testing.assert_close(output.hidden_states, owner.values * 2)
@@ -1069,6 +1092,7 @@ class TestDummyGroupTablesTest:
         config = SimpleNamespace(
             enforce_eager=False,
             disable_prefill_graph=False,
+            enable_eager_prefill_padding=False,
             data_parallel_size=1,
         )
         pool = _fake_pool(runtime_contract=object())
@@ -1161,7 +1185,9 @@ class TestCaptureFailureIsLoudTest:
             )
         )
 
-        def _capture_all_buckets(_decode_wrapper, _entries, _observer):
+        def _capture_all_buckets(
+            _decode_wrapper, _entries, _observer, _prefill_archive
+        ):
             if raises is not None:
                 raise raises
 
@@ -1300,6 +1326,7 @@ class TestNarrowingPrefillGraphTest:
             config = SimpleNamespace(
                 enforce_eager=False,
                 disable_prefill_graph=False,
+                enable_eager_prefill_padding=False,
                 data_parallel_size=1,
                 max_num_seqs=3,
                 context_len=512,
@@ -1347,6 +1374,7 @@ class TestNarrowingPrefillGraphTest:
             config = SimpleNamespace(
                 enforce_eager=False,
                 disable_prefill_graph=False,
+                enable_eager_prefill_padding=False,
                 data_parallel_size=2,
                 max_num_seqs=8,
             )
@@ -1734,11 +1762,10 @@ class TestPrefillRoleGraphsTest:
             autotune_cache_key=None,
             prefill_only=prefill_only,
             full_vocab_top_k=0,
-            full_vocab_top_k_solution=None,
             input_logprob_chunk_tokens=1024,
             decode_only_attention=False,
             prefill_graph_capture_batch_sizes=None,
-            enable_speculative_sampling=False,
+            enable_adaptive_verify=False,
             enable_dp_local_cuda_graph=False,
             query_shard_size=1,
             query_shard_rank=0,
@@ -1866,6 +1893,10 @@ class TestPrefillRoleGraphsTest:
         *,
         world_size: int,
         peer=None,
+        role: str = "prefill",
+        padded_replay: bool = False,
+        prefill_archive=None,
+        allow_reload_forward: bool = False,
         max_logits_mb: int = 512,
     ):
         """Run the boot check with emulated peers holding ``peer(local)``
@@ -1877,6 +1908,7 @@ class TestPrefillRoleGraphsTest:
         from tokenspeed.runtime.distributed.process_group_manager import (
             process_group_manager as pg_manager,
         )
+        from tokenspeed.runtime.execution import device
 
         groups = []
 
@@ -1896,17 +1928,23 @@ class TestPrefillRoleGraphsTest:
         monkeypatch.setattr(pg_manager, "get_process_group", get_process_group)
         monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
         server_args = SimpleNamespace(
+            disaggregation_mode=role,
+            allow_reload_forward=allow_reload_forward,
             mapping=SimpleNamespace(
                 world_size=world_size, world_group=tuple(range(world_size))
             ),
             deepseek_v4_indexer_prefill_max_logits_mb=max_logits_mb,
         )
-        self.prefill_graph.check_rank_uniform_prefill_plan(owner, server_args)
+        device._check_prefill_graph_startup(
+            owner,
+            server_args,
+            SimpleNamespace(dsa_padded_prefill_replay=padded_replay),
+            prefill_archive,
+        )
         return groups
 
-    def _agreed_tuple(self, monkeypatch, owner, *, max_logits_mb: int):
-        """The tuple a rank launched with this indexer prefill logits budget
-        brings to the boot check, as its peers see it."""
+    def _agreed_tuple(self, monkeypatch, owner, **launch):
+        """The values a rank brings to the boot check, as its peers see them."""
         seen = []
 
         def record(local):
@@ -1918,7 +1956,7 @@ class TestPrefillRoleGraphsTest:
             owner,
             world_size=2,
             peer=record,
-            max_logits_mb=max_logits_mb,
+            **launch,
         )
         return seen[0]
 
@@ -1973,6 +2011,110 @@ class TestPrefillRoleGraphsTest:
                     world_size=2,
                     peer=lambda local, other=other: other.clone(),
                 )
+
+    @pytest.mark.parametrize(
+        "role,padded_replay", [("prefill", False), ("null", True), ("null", False)]
+    )
+    def test_prefill_plan_rejects_different_warmup_counts(
+        self, monkeypatch, role, padded_replay
+    ):
+        from tokenspeed.runtime.utils.env import envs
+
+        monkeypatch.delenv("NCCL_GRAPH_MIXING_SUPPORT", raising=False)
+        owner = self._planning_owner(enforce_eager=False)
+        launch = dict(role=role, padded_replay=padded_replay)
+        with envs.TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP.override(False):
+            peer = self._agreed_tuple(monkeypatch, owner, **launch)
+        with envs.TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP.override(True):
+            with pytest.raises(RuntimeError, match="differs across ranks.*warmups"):
+                self._check_plan(
+                    monkeypatch, owner, world_size=2, peer=lambda _: peer, **launch
+                )
+
+    def test_fused_rank_with_disabled_graphs_still_checks_warmups(self, monkeypatch):
+        peer = self._agreed_tuple(
+            monkeypatch, self._planning_owner(enforce_eager=False), role="null"
+        )
+        with pytest.raises(RuntimeError, match="differs across ranks.*warmups"):
+            self._check_plan(
+                monkeypatch,
+                self._planning_owner(enforce_eager=True),
+                world_size=2,
+                role="null",
+                peer=lambda _: peer,
+            )
+
+    @pytest.mark.parametrize("loading", [False, True])
+    def test_archive_preserves_existing_warmup_count(
+        self, monkeypatch, tmp_path, loading
+    ):
+        from tokenspeed_kernel.graph_archive import GraphArchive
+
+        owner = self._planning_owner(enforce_eager=False)
+        archive = GraphArchive(tmp_path, loading=loading)
+        key = "TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP"
+        monkeypatch.delenv(key, raising=False)
+        assert owner.capture_warmups(entries=None, prefill_archive=archive) == 3
+        monkeypatch.setenv(key, "")
+        with pytest.warns(UserWarning, match=f"Invalid value for {key}"):
+            assert owner.capture_warmups(entries=None, prefill_archive=archive) == 3
+        monkeypatch.setenv(key, "1")
+        assert owner.capture_warmups(entries=None, prefill_archive=archive) == 1
+
+    def test_archive_ranks_must_agree_on_reload_warmups(self, monkeypatch, tmp_path):
+        from tokenspeed_kernel.graph_archive import GraphArchive
+
+        owner = self._planning_owner(enforce_eager=False)
+        launch = dict(
+            role="null",
+            prefill_archive=GraphArchive(tmp_path, loading=True),
+            allow_reload_forward=True,
+        )
+        # Both ranks load with three warmups, but only one would reload with one.
+        key = "TOKENSPEED_PREFILL_GRAPH_SINGLE_WARMUP"
+        monkeypatch.delenv(key, raising=False)
+        peer = self._agreed_tuple(monkeypatch, owner, **launch)
+        monkeypatch.setenv(key, "0")
+        with pytest.raises(RuntimeError, match="differs across ranks.*warmups"):
+            self._check_plan(
+                monkeypatch, owner, world_size=2, peer=lambda _: peer, **launch
+            )
+
+    @pytest.mark.parametrize("role", ["null", "prefill"])
+    def test_ranks_compare_the_archive_selected_at_boot(
+        self, monkeypatch, tmp_path, role
+    ):
+        from tokenspeed_kernel.graph_archive import GraphArchive
+
+        owner = self._planning_owner(enforce_eager=False)
+        save = GraphArchive(tmp_path, rank=0, loading=False)
+        load = GraphArchive(tmp_path, rank=1, loading=True)
+        peer = self._agreed_tuple(monkeypatch, owner, role=role, prefill_archive=save)
+        for archive in (None, load):
+            with pytest.raises(RuntimeError, match="TOKENSPEED_PREFILL_GRAPH_SAVE"):
+                self._check_plan(
+                    monkeypatch,
+                    owner,
+                    world_size=2,
+                    role=role,
+                    prefill_archive=archive,
+                    peer=lambda _: peer,
+                )
+
+    def test_warmup_agreement_preserves_the_role_specific_plan_checks(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("NCCL_GRAPH_MIXING_SUPPORT", "0")
+        owner = self._planning_owner(enforce_eager=False)
+        # Ordinary fused boots only compare warmups. DSA breaks also mix NCCL.
+        self._check_plan(monkeypatch, owner, world_size=2, role="null")
+        with pytest.raises(RuntimeError, match="NCCL_GRAPH_MIXING_SUPPORT"):
+            self._check_plan(
+                monkeypatch, owner, world_size=2, role="null", padded_replay=True
+            )
+        assert not self._check_plan(
+            monkeypatch, owner, world_size=2, role="decode", padded_replay=True
+        )
 
     def test_prefill_graphs_refuse_nccl_graph_mixing_off(self, monkeypatch):
         monkeypatch.setenv("NCCL_GRAPH_MIXING_SUPPORT", "0")
@@ -2043,7 +2185,9 @@ def test_all_capture_stages_warm_the_execution_stream():
 
             if stage == "bucket":
                 owner._run_inner = lambda bucket: (forward(), None)
-                cap, result = owner._capture_bucket(17, wrapper, observer())
+                cap, result = owner._capture_bucket(
+                    17, wrapper, observer(), num_warmup=owner.num_warmup, archive=None
+                )
                 output = result.hidden_states
             elif stage == "encoder":
                 owner._run_encoder = lambda bucket: forward()

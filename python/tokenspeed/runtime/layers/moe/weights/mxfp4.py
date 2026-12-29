@@ -49,15 +49,20 @@ def create_mxfp4_weight_pair(
         # trtllm-gen tiles are 128-granular (flashinfer TRTLLM-Gen SiTU MoE).
         ispp_padded = round_up(ispp, 128)
         hidden_size_padded = round_up(spec.hidden_size, 256)
+    elif platform.is_blackwell and solution == "flashinfer_cutedsl":
+        # CuTe-DSL MMA 128x4 scale tiles require 128-aligned rows and columns.
+        ispp_padded = round_up(ispp, 128)
+        hidden_size_padded = round_up(spec.hidden_size, 128)
     else:
         ispp_padded = (
             round_up(ispp, 64) if platform.is_blackwell else round_up(ispp, MXFP4_BLOCK)
         )
+    w13_rows = 2 * ispp_padded if spec.gated else ispp_padded
 
     w13_weight = torch.nn.Parameter(
         torch.zeros(
             spec.num_local_experts,
-            2 * ispp_padded,
+            w13_rows,
             hidden_size_padded // 2,
             dtype=torch.uint8,
         ),
@@ -66,7 +71,7 @@ def create_mxfp4_weight_pair(
     w13_weight_scale = torch.nn.Parameter(
         torch.zeros(
             spec.num_local_experts,
-            2 * ispp_padded,
+            w13_rows,
             hidden_size_padded // MXFP4_BLOCK,
             dtype=torch.uint8,
         ),
@@ -103,7 +108,7 @@ def create_mxfp4_weight_pair(
 
     if with_bias:
         w13_weight_bias = torch.nn.Parameter(
-            torch.zeros(spec.num_local_experts, 2 * ispp_padded, dtype=torch.bfloat16),
+            torch.zeros(spec.num_local_experts, w13_rows, dtype=torch.bfloat16),
             requires_grad=False,
         )
         w2_weight_bias = torch.nn.Parameter(

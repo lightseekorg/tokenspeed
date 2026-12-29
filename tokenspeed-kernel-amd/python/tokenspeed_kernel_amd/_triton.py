@@ -27,9 +27,6 @@ import tokenspeed_triton.experimental.gluon.language as gl
 from tokenspeed_triton import language as tl
 from tokenspeed_triton.experimental import gluon
 from tokenspeed_triton.experimental.gluon.language._core import builtin as gluon_builtin
-from tokenspeed_triton.experimental.gluon.language.amd.cdna4 import (
-    async_copy as cdna4_async_copy,
-)
 from tokenspeed_triton.language.core import _aggregate as aggregate
 
 
@@ -42,7 +39,6 @@ def compile_ahead(kernel, *args, **kwargs) -> None:
 
 __all__ = [
     "aggregate",
-    "cdna4_async_copy",
     "compile_ahead",
     "gl",
     "gluon",

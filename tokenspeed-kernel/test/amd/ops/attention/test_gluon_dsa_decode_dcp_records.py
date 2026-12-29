@@ -20,13 +20,15 @@
 
 """GFX950 KVP decode records: the dense matrix core on a rank-major query
 gather, it or its split reduction writing the DCP partials exchange's
-records, and from ``_ROW_RECORDS_MIN_TOKENS`` rows the row kernel."""
+records; from ``_RECORDS_DECODE_CORE_MIN_ROWS`` rows the 128-key-tile
+decode core, and from ``_ROW_RECORDS_MIN_TOKENS`` rows of head counts it
+tiles the row kernel."""
 
 from __future__ import annotations
 
 import pytest
 import torch
-from utils import assert_no_triton_compile, is_cdna4
+from utils import assert_no_triton_compile, assert_warmup_covers, is_cdna4
 
 if not is_cdna4():
     pytest.skip(
@@ -43,6 +45,7 @@ from tokenspeed_kernel.ops.attention.dsa import (  # isort: skip
 from tokenspeed_kernel.ops.attention.mla._triton.dcp import (  # isort: skip
     dispatch_dcp_attention_partials,
 )
+from tokenspeed_kernel.ops.tuning import kernel_warmup  # isort: skip
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa import (  # isort: skip
     attention as gfx950_attention,
 )
@@ -54,7 +57,7 @@ TOPK = 2048
 SCALE = 192**-0.5
 
 
-def _inputs(tokens, degree, local_heads, *, seed):
+def _inputs(tokens, degree, local_heads, *, seed, topk=TOPK):
     """Every rank's FP8 query heads ``[degree, tokens, local_heads, 576]``, a
     paged FP8 cache and one rank's compacted selection: an empty row, an
     all-invalid live row, a full-width row, a NaN query head, ``-1`` holes
@@ -72,7 +75,7 @@ def _inputs(tokens, degree, local_heads, *, seed):
     slots = torch.randint(
         0,
         PAGES * 64,
-        (tokens, TOPK),
+        (tokens, topk),
         device="cuda",
         dtype=torch.int32,
         generator=generator,
@@ -80,7 +83,7 @@ def _inputs(tokens, degree, local_heads, *, seed):
     lengths = torch.randint(
         0, 320, (tokens,), device="cuda", dtype=torch.int32, generator=generator
     )
-    special = torch.tensor([0, 5, TOPK, 64], device="cuda", dtype=torch.int32)
+    special = torch.tensor([0, 5, topk, 64], device="cuda", dtype=torch.int32)
     lengths[: min(tokens, 4)] = special[: min(tokens, 4)]
     if tokens > 1:
         slots[1, :5] = -1
@@ -133,6 +136,7 @@ def _supported(tokens, heads):
 
 def _dense_core_only(monkeypatch):
     monkeypatch.setattr(gfx950_attention, "_ROW_RECORDS_MIN_TOKENS", 1 << 30)
+    monkeypatch.setattr(gfx950_attention, "_RECORDS_DECODE_CORE_MIN_ROWS", 1 << 30)
 
 
 def _dispatched(q, kwargs):
@@ -166,8 +170,12 @@ def _assert_records_attend(records, q, cache, slots, lengths):
             out[:, row] = torch.softmax(scores, dim=-1) @ row_keys[:, :512]
     kept = ~lse.isnan()
     error = (records[..., :256].contiguous().view(torch.bfloat16).float() - out)[kept]
-    assert error.abs().max() < 0.15
-    assert error.square().mean().sqrt() <= 0.02 * out[kept].square().mean().sqrt()
+    if q.dtype == torch.bfloat16:
+        assert error.abs().max() <= 2**-7 * out[kept].abs().max()
+        assert error.norm() <= 2**-8 * out[kept].norm()
+    else:
+        assert error.abs().max() < 0.15
+        assert error.square().mean().sqrt() <= 0.02 * out[kept].square().mean().sqrt()
     torch.testing.assert_close(
         records[..., 256].contiguous().view(torch.float32)[kept],
         lse[kept],
@@ -213,6 +221,41 @@ def test_decode_records_match_the_dispatched_decode(
     # The empty and all-invalid rows are zero output with a -inf LSE, as the
     # combine expects of an empty partial.
     empty = records[:, : min(tokens, 2)]
+    assert not empty[..., :256].any()
+    neg_inf_bits = torch.tensor(-torch.inf).view(torch.int32).item()
+    assert (empty[..., 256] == neg_inf_bits).all()
+
+
+@pytest.mark.parametrize(
+    "tokens,degree,local_heads",
+    [
+        # GLM-5.3 at TP4 / KVP4 (64 heads): C8's, C24's and C32's verify rows.
+        (32, 4, 16),
+        (96, 4, 16),
+        (128, 4, 16),
+        # K3.1 at TP8 / KVP8 below the row kernel, and a two-rank group.
+        (48, 8, 12),
+        (40, 2, 16),
+    ],
+)
+def test_decode_records_decode_core_attends(tokens, degree, local_heads):
+    q, cache, slots, lengths = _inputs(
+        tokens, degree, local_heads, seed=3 * tokens + degree
+    )
+    sizes = dict(
+        tokens=tokens,
+        q_dtype=q.dtype,
+        kv_dtype=cache.dtype,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+    )
+    assert gfx950_attention._use_decode_core_records(**sizes)
+    assert not gfx950_attention._use_row_records(heads=degree * local_heads, **sizes)
+    records = dsa_decode_dcp_records(q=q, **_kwargs(cache, slots, lengths))
+    assert records.dtype == torch.int32 and records.is_contiguous()
+    assert records.shape == (degree, tokens, local_heads, 257)
+    _assert_records_attend(records, q, cache, slots, lengths)
+    empty = records[:, :2]
     assert not empty[..., :256].any()
     neg_inf_bits = torch.tensor(-torch.inf).view(torch.int32).item()
     assert (empty[..., 256] == neg_inf_bits).all()
@@ -294,7 +337,7 @@ def test_decode_records_read_a_query_riding_in_a_gathered_chunk():
     assert torch.equal(dsa_decode_dcp_records(q=far, **kwargs), expected)
 
 
-@pytest.mark.parametrize("tokens", [1, 64])
+@pytest.mark.parametrize("tokens", [1, 48, 64])
 def test_decode_records_lead_a_given_workspace(tokens):
     # An exchange that reads the records in place lends their storage: they
     # lead it, bit for bit what the core writes into its own.
@@ -324,11 +367,10 @@ def test_decode_records_lead_a_given_workspace(tokens):
 
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.bfloat16])
 def test_decode_records_serve_unsplit_launches(dtype, monkeypatch):
-    # Past 512 programs (two waves of 256 CUs), and for a BF16 query and
-    # cache at any size, the core runs one split and writes the records
-    # itself, as the token-major decode writes its output.
+    # Past 512 programs (two waves of 256 CUs), the core writes the records
+    # in one split, as the token-major decode writes its output.
     _dense_core_only(monkeypatch)
-    tokens = 86 if dtype == torch.float8_e4m3fn else 16
+    tokens = 86
     q, cache, slots, lengths = _inputs(tokens, 8, 12, seed=5)
     q, cache = q.to(dtype), cache.to(dtype)
     assert dsa_decode_dcp_records_supported(
@@ -342,6 +384,41 @@ def test_decode_records_serve_unsplit_launches(dtype, monkeypatch):
     )
     kwargs = _kwargs(cache, slots, lengths)
     assert torch.equal(dsa_decode_dcp_records(q=q, **kwargs), _dispatched(q, kwargs))
+
+
+@pytest.mark.parametrize("topk", (2048, 2051))
+def test_bf16_decode_records_warmup_covers_unsplit_rows(topk) -> None:
+    max_rows = 512
+    q, cache, slots, lengths = _inputs(max_rows, 2, 4, seed=53, topk=topk)
+    q, cache = q.bfloat16(), cache.bfloat16()
+
+    def run(rows: int, *, warm: bool) -> torch.Tensor:
+        kwargs = _kwargs(cache, slots[:rows], lengths[:rows])
+        with kernel_warmup(enabled=warm):
+            return dsa_decode_dcp_records(q=q[:, :rows].contiguous(), **kwargs)
+
+    assert_warmup_covers(
+        (
+            gfx950_attention._dsa_dense_mfma_kv_kernel,
+            gfx950_attention._dsa_dense_mfma_records_reduce_kernel,
+        ),
+        warm=lambda: run(max_rows, warm=True),
+        run=lambda rows: run(rows, warm=False),
+        sweep=range(1, max_rows + 1),
+    )
+    records = run(16, warm=False)
+    assert torch.equal(records, run(16, warm=False))
+    _assert_records_attend(records, q[:, :16], cache, slots[:16], lengths[:16])
+
+
+@pytest.mark.parametrize("kv_dtype", (torch.float8_e4m3fn, torch.float8_e5m2))
+def test_bf16_query_fp8_cache_records_match_unsplit_decode(kv_dtype) -> None:
+    q, cache, slots, lengths = _inputs(4, 2, 4, seed=51, topk=2051)
+    q, cache = q.bfloat16(), cache.to(kv_dtype)
+    kwargs = _kwargs(cache, slots, lengths)
+    records = dsa_decode_dcp_records(q=q, **kwargs)
+    assert records.untyped_storage().nbytes() == records.nbytes
+    assert torch.equal(records, _dispatched(q, kwargs))
 
 
 def test_decode_records_refuse_sizes_past_their_32bit_offsets():
@@ -367,8 +444,9 @@ def test_decode_records_refuse_sizes_past_their_32bit_offsets():
     assert not _supported(0, 96)
 
 
-def test_decode_records_replay_in_a_graph_across_lengths():
-    degree, local_heads, tokens = 8, 12, 64
+@pytest.mark.parametrize("tokens", [32, 64])
+def test_decode_records_replay_in_a_graph_across_lengths(tokens):
+    degree, local_heads = 8, 12
     q, cache, slots, lengths = _inputs(tokens, degree, local_heads, seed=11)
     kwargs = _kwargs(cache, slots, lengths)
     dsa_decode_dcp_records(q=q, **kwargs)
@@ -389,9 +467,12 @@ def test_decode_records_compile_once_across_tokens():
     degree, local_heads, most = 8, 12, 240
     q, cache, slots, lengths = _inputs(most, degree, local_heads, seed=7)
 
-    def run(tokens):
+    def run(tokens, first=0):
         rows = q.view(torch.uint8)[:, :tokens].contiguous().view(q.dtype)
-        kwargs = _kwargs(cache, slots[:tokens], lengths[:tokens])
+        # A mixed batch's decode rows follow its `first` prefill rows.
+        kwargs = _kwargs(
+            cache, slots[first : first + tokens], lengths[first : first + tokens]
+        )
         dsa_decode_dcp_records(q=rows, **kwargs)
         if tokens > 96:
             return
@@ -407,15 +488,19 @@ def test_decode_records_compile_once_across_tokens():
     # layout (the heads per rank, a model constant) is compiled, so each
     # layout has one binary for every decode size. The token-major decode's
     # reduce compiles once per split bucket, which serving warms at startup.
-    # Rows below the row kernel's threshold take one binary, and from it each
-    # of its row-count configurations takes one.
-    for tokens in (4, 64, 96, 144, 192):
+    # Rows below the decode core's threshold take one binary, the decode
+    # core one, and from the row kernel's threshold each of its row-count
+    # configurations one.
+    for tokens in (4, 48, 64, 96, 144, 192):
         run(tokens)
     with assert_no_triton_compile(
         gfx950_attention._dsa_dense_mfma_kv_kernel,
         gfx950_attention._dsa_dense_mfma_records_reduce_kernel,
+        gfx950_attention._dsa_sparse_decode_fp8_kernel,
         gfx950_attention.gluon_dsa_decode_dcp_records_row_gfx950,
     ):
         for tokens in (16, 20, 48, 72, 120, 168, 240):
             run(tokens)
+        for tokens, first in ((20, 1), (48, 3), (72, 5), (120, 2), (168, 7)):
+            run(tokens, first)
     torch.cuda.synchronize()

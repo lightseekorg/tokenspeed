@@ -41,6 +41,12 @@ class LoadFormat(str, enum.Enum):
     EXTENSIBLE = "extensible"
 
 
+def _prefetch_run_dir() -> str | None:
+    from tokenspeed.runtime.utils.env import envs
+
+    return envs.TOKENSPEED_PREFETCH_RUN_DIR.get()
+
+
 @dataclass
 class LoadConfig:
     """
@@ -64,6 +70,9 @@ class LoadConfig:
         checkpoints.
     decryption_key_file: If set, decrypts the output files with a password read
         from this file (after PBKDF2).
+    weight_loader_prefetch_run_dir: Node-local directory for sharing advisory
+        reads between engines during startup only. Defaults to TOKENSPEED_PREFETCH_RUN_DIR
+        at config creation. Explicit None disables sharing. Reloads ignore startup claims.
     checkpoint_load_group: Global ranks loading the same checkpoint when the
         model declares no ``checkpoint_load_group`` of its own; None means
         every rank. Safetensors prefetch shares reads among participating
@@ -82,6 +91,9 @@ class LoadConfig:
     checkpoint_load_group: tuple[int, ...] | None = None
 
     ext_yaml: str | None = None
+    weight_loader_prefetch_run_dir: str | None = field(
+        default_factory=_prefetch_run_dir
+    )
 
     def __post_init__(self) -> None:
         model_loader_extra_config = self.model_loader_extra_config

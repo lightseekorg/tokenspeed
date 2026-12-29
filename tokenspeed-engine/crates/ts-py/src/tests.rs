@@ -233,3 +233,87 @@ fn engine_metadata_preserves_optional_output_vocabulary_size() {
         }
     });
 }
+
+#[test]
+fn control_timeout_errors_preserve_python_recovery_semantics() {
+    use std::time::Duration;
+    use ts_client::{Error, StreamError};
+    Python::initialize();
+    Python::attach(|py| {
+        let queue = crate::control_error(Error::ControlQueueTimeout {
+            operation: "flush_cache",
+            timeout: Duration::from_secs(1),
+        });
+        let fatal = crate::control_error(Error::Unavailable(StreamError::ControlTimeout {
+            operation: "flush_cache",
+            timeout: Duration::from_secs(2),
+        }));
+        let other = crate::control_error(Error::Unavailable(StreamError::EngineDead));
+        let native = PyModule::new(py, "tokenspeed_engine._native").unwrap();
+        super::_native(&native).unwrap();
+        let locals = PyDict::new(py);
+        locals.set_item("native", native).unwrap();
+        locals.set_item("queue", queue.value(py)).unwrap();
+        locals.set_item("fatal", fatal.value(py)).unwrap();
+        locals.set_item("other", other.value(py)).unwrap();
+        py.run(
+            &CString::new(
+                r#"
+def classify(error):
+    try:
+        raise error
+    except native.ControlQueueTimeout:
+        return "retry"
+    except native.ControlTimeout:
+        return "recover"
+    except native.EngineError:
+        return "other"
+assert classify(queue) == "retry"
+assert classify(fatal) == "recover"
+assert classify(other) == "other"
+assert "flush_cache" in str(queue) and "flush_cache" in str(fatal)
+"#,
+            )
+            .unwrap(),
+            Some(&locals),
+            None,
+        )
+        .unwrap();
+    });
+}
+
+#[test]
+fn abandoned_handshake_releases_the_listener_before_timeout() {
+    Python::initialize();
+    Python::attach(|py| {
+        let bind = |address: String| {
+            FrontendListener::bind(
+                py,
+                address,
+                "tcp://127.0.0.1:0".into(),
+                "tcp://127.0.0.1:0".into(),
+                0,
+                1,
+                "round_robin",
+                30.0,
+                5.0,
+            )
+        };
+        let listener = bind("tcp://127.0.0.1:0".into()).unwrap();
+        let pending = listener.accept().unwrap();
+        let start = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| pending.cancel());
+            assert!(pending.wait(py).is_err());
+        });
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        // The ZMQ accept loop shuts down asynchronously.
+        loop {
+            match bind(listener.handshake_address().to_owned()) {
+                Ok(_) => break,
+                Err(e) if start.elapsed() > std::time::Duration::from_secs(5) => panic!("{e}"),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+    });
+}

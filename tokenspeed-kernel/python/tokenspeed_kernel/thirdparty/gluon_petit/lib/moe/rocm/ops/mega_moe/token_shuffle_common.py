@@ -36,19 +36,18 @@ class TokenShuffleCommon(DeviceTemplate):
             expert = tid + i * self.kThreads
             if expert < self.kNumExperts:
                 BufferResource.StoreU64(
-                    workspace.br_,
+                    workspace.local_,
                     self.Workspace.SendCounterOffset(expert),
                     0,
                     (0, 0),
                     BufferResource.kNone,
                 )
+        recv_counters = self.Workspace.RecvCounters(workspace, workspace.rank_id_)
         for i in range(tid, self.kNumRanks * self.kExpertsPerRank, self.kThreads):
             BufferResource.StoreU64(
-                workspace.br_,
+                recv_counters,
                 self.Workspace.RecvCounterOffset(
-                    workspace.rank_id_,
-                    i // self.kExpertsPerRank,
-                    i % self.kExpertsPerRank,
+                    i // self.kExpertsPerRank, i % self.kExpertsPerRank
                 ),
                 0,
                 (0, 0),
@@ -56,7 +55,7 @@ class TokenShuffleCommon(DeviceTemplate):
             )
         for local_expert in range(tid, self.kExpertsPerRank, self.kThreads):
             BufferResource.StoreU64(
-                workspace.br_,
+                workspace.local_,
                 self.Workspace.RecvSumCounterOffset(local_expert),
                 0,
                 (0, 0),

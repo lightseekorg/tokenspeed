@@ -30,9 +30,11 @@ processor's own kernel; fp32 rows (Beam's capped head) gathered as they are.
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import os
 import sys
+from test.runtime.sampling.proposal_fixtures import point_proposals
 
 import pytest
 import torch
@@ -53,6 +55,9 @@ from tokenspeed_kernel.ops.sampling import sonic  # noqa: E402
 from tokenspeed_kernel.ops.sampling.sonic import MAX_K, pick  # noqa: E402
 from tokenspeed_kernel.platform import current_platform  # noqa: E402
 
+from tokenspeed.runtime.grammar.base_grammar_backend import (  # noqa: E402
+    get_apply_vocab_mask_func,
+)
 from tokenspeed.runtime.layers import sampled_vocab_shard as shard_module  # noqa: E402
 from tokenspeed.runtime.layers.logits_processor import (  # noqa: E402
     LogitsProcessorOutput,
@@ -106,7 +111,6 @@ GRAMMAR_REQUEST = 7
 def _config(**overrides) -> SamplingBackendConfig:
     fields = dict(
         synthetic_acceptance_length=None,
-        enable_speculative_sampling=False,
         sampling_stream="batch",
         logprob_order="torch",
         enable_packed_verify=False,
@@ -150,13 +154,14 @@ def _mask(rows: int, n: int) -> torch.Tensor:
     return torch.where(bits >= 2**31, bits - 2**32, bits).to("cuda", torch.int32)
 
 
-def _info(slots: torch.Tensor, mask: torch.Tensor) -> SamplingBatchInfo:
+def _info(slots: torch.Tensor, mask: torch.Tensor | None) -> SamplingBatchInfo:
     return SamplingBatchInfo(
         req_pool_indices=slots,
         valid_cache_lengths=torch.arange(
             500, 500 + POOL + 1, dtype=torch.int32, device="cuda"
         ),
         vocab_mask=mask,
+        apply_vocab_mask=get_apply_vocab_mask_func("xgrammar"),
         vocab_size=VOCAB,
         device="cuda",
     )
@@ -196,7 +201,7 @@ class _Group:
             softcap_form="sigmoid" if self.capped else None,
             tp_size=RANKS,
             tp_group=tuple(range(RANKS)),
-            gather_full=lambda logits: self.whole.clone(),
+            gather_full=lambda logits: self.whole[: logits.shape[0]].clone(),
         )
 
     def all_gather_single(self, landing, staged, group):
@@ -204,6 +209,17 @@ class _Group:
         rows = staged.shape[0]
         backend = self.backend
         state = backend.state if self.capped else backend._exact_state
+        slots = self.slots
+        if self.drafted is not None:
+            # The fused verifier sends unfiltered requests to padding. Every
+            # simulated rank must select its candidates with the same slots.
+            slots = slots.clone()
+            for i, setting in enumerate(SETTINGS):
+                if (
+                    not any(key in setting for key in ("top_k", "top_p", "min_p"))
+                    and setting.get("temperature", 1.0) > 0
+                ):
+                    slots[i] = 0
         for peer in range(RANKS):
             out = landing[peer * rows : (peer + 1) * rows]
             if peer == RANK:
@@ -213,7 +229,7 @@ class _Group:
             sonic.shard_candidates(
                 peer_shard.logits[:rows].contiguous(),
                 state,
-                self.slots,
+                slots,
                 backend._sampling_offsets_pool,
                 self.drafted,
                 torch.empty_like(backend.scratchpad[:rows]),
@@ -277,9 +293,9 @@ def test_verify_on_shards_matches_whole_rows(monkeypatch, dtype) -> None:
         ):
             group.backend, group.slots = backend, _prepare(backend, N)
             group.drafted = backend.v_drafted[:BS]
-            predict, accept = backend.verify(
-                output, _info(group.slots, _mask(rows, N)), candidates, tree=None
-            )
+            info = _info(group.slots, _mask(rows, N))
+            info.draft_probs = point_proposals(group.slots, candidates, POOL, VOCAB)
+            predict, accept = backend.verify(output, info, candidates, tree=None)
             results.append((predict.clone(), accept.clone()))
         assert torch.equal(results[1][0], results[0][0]), step
         assert torch.equal(results[1][1], results[0][1]), step
@@ -288,6 +304,55 @@ def test_verify_on_shards_matches_whole_rows(monkeypatch, dtype) -> None:
     assert torch.equal(sharded.state.decode_counts, whole.state.decode_counts)
     # The windows were neither all accepted nor all rejected.
     assert min(lengths) < N and max(lengths) > 1
+
+
+def test_only_decode_rows_require_whole_vocabulary(monkeypatch):
+    # The first request finishes prefill while the others verify greedily.
+    # On the next round the same admissions all decode, including the first.
+    backend = SonicSamplingBackend(_config())
+    params = [SamplingParams(seed=73)] + [
+        SamplingParams(temperature=0.0) for _ in range(BS - 1)
+    ]
+    indices = list(range(1, BS + 1))
+    slots = torch.tensor(indices, device="cuda")
+    candidates = torch.full((BS, N), VOCAB - 1, dtype=torch.int32, device="cuda")
+    info = _info(slots, None)
+    info.draft_probs = point_proposals(slots, candidates, POOL, VOCAB)
+    info.draft_probs[1, :-1] = 1 / VOCAB
+    backend.set_prefill_chunks([0], [1], [1])
+    backend.prepare_step(indices, indices, params, N)
+
+    # A shard-only greedy verify must work without a whole-logit gather.
+    def gather_peers(landing, staged, group):
+        landing.view(RANKS, *staged.shape).copy_(staged.expand(RANKS, -1, -1))
+
+    def unexpected_gather(logits):
+        pytest.fail("the unfiltered prefill must not trigger a decode gather")
+
+    monkeypatch.setattr(shard_module, "all_gather_single", gather_peers)
+    shard = SampledVocabShard(
+        logits=torch.zeros((BS - 1) * N, SHARD, device="cuda", dtype=torch.bfloat16),
+        columns=SHARD,
+        vocab_start=0,
+        logit_scale=None,
+        softcap=None,
+        softcap_form=None,
+        tp_size=RANKS,
+        tp_group=tuple(range(RANKS)),
+        gather_full=unexpected_gather,
+    )
+    backend.verify(
+        LogitsProcessorOutput(None, vocab_shard=shard),
+        info[1:],
+        candidates[1:],
+        tree=None,
+    )
+    backend.prepare_step(indices, indices, params, N)
+    logits = torch.zeros(BS * N, VOCAB, device="cuda", dtype=torch.bfloat16)
+    _, lengths = backend.verify(
+        LogitsProcessorOutput(logits), info, candidates, tree=None
+    )
+    assert lengths[0].item() == N
 
 
 def _kernel_test_utils():
@@ -303,6 +368,7 @@ def _kernel_test_utils():
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_sharded_launches_compile_nothing_after_warm_up(monkeypatch, dtype) -> None:
     """``warmup_vocab_shard_sampling`` compiles what every batch size, offset slot pointer and draft width the shard path launches needs."""
+    from tokenspeed_kernel.ops.sampling.triton import draft_prob_verify, penalties
     from tokenspeed_kernel.thirdparty.sonic_sampler.ops import (
         multistep,
         prologue,
@@ -321,10 +387,19 @@ def test_sharded_launches_compile_nothing_after_warm_up(monkeypatch, dtype) -> N
 
     monkeypatch.setattr(shard_module, "all_gather_single", all_gather_single)
     utils = _kernel_test_utils()
+    # Prior whole-row tests may have already compiled the FP32 specialization.
+    whole_kernels = (
+        penalties._apply_penalties_logit_bias_inplace_kernel,
+        draft_prob_verify._chain_verify_draft_probs_kernel,
+        sonic._count_emitted_kernel,
+    )
+    for kernel in whole_kernels:
+        kernel.device_caches.clear()
     backend = SonicSamplingBackend(_config())
     shard = _Group(BS * N, N, 7, dtype).shard(RANK)
     # The processor hands over its projection's contiguous rows.
     logits = shard.logits.contiguous()
+    shard = dataclasses.replace(shard, logits=logits)
     backend.warmup_vocab_shard_sampling(
         shard,
         torch.zeros((1, N), dtype=torch.int32, device="cuda"),
@@ -337,12 +412,14 @@ def test_sharded_launches_compile_nothing_after_warm_up(monkeypatch, dtype) -> N
     shifted = torch.cat([slots[:1], slots])[1:]
     offsets = torch.zeros(POOL + 1, dtype=torch.int64, device="cuda")
     drafts = torch.zeros((BS, N), dtype=torch.int32, device="cuda")
+    table = point_proposals(slots, drafts, POOL, VOCAB)
     kernels = (
         prologue.bitpacked_reduction_kernel,
         prologue.whole_reduction_kernel,
         shard_ops.shard_candidates_kernel,
         singular.cumulative_selection_kernel,
         multistep.cumulative_unpack_kernel,
+        *whole_kernels,
         verify.chain_speculative_verification_kernel,
     )
     with utils.assert_no_triton_compile(*kernels):
@@ -351,12 +428,15 @@ def test_sharded_launches_compile_nothing_after_warm_up(monkeypatch, dtype) -> N
                 backend._fused_singular(
                     logits[:bs], request_slots[:bs], offsets, shard=shard
                 )
-                backend._fused_multistep(
-                    logits[: bs * N],
-                    request_slots[:bs],
-                    offsets,
+                info = _info(request_slots[:bs], None)
+                info.draft_probs = table
+                backend.verify(
+                    LogitsProcessorOutput(
+                        None, vocab_shard=shard.rows(slice(0, bs * N))
+                    ),
+                    info,
                     drafts[:bs],
-                    shard=shard,
+                    tree=None,
                 )
 
 

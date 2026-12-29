@@ -57,7 +57,6 @@ MAX_BS = 4
 def _make_config() -> SamplingBackendConfig:
     return SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        enable_speculative_sampling=False,
         sampling_stream="batch",
         logprob_order="torch",
         max_bs=MAX_BS,
@@ -262,7 +261,13 @@ def test_chain_penalties_match_sequential_decode(backend_name, monkeypatch):
         candidates[:, 0] = 1  # Anchor, already accounted for in committed history.
         candidates[:, 1:emitted] = expected[:, :-1]
         output = _logits_output(logits.repeat_interleave(width, dim=0))
-        actual, lengths = chain.verify(output, info, candidates, tree=None)
+        q = torch.zeros(POOL + 1, width, VOCAB, device=device)
+        q[info.req_pool_indices, :-1] = torch.nn.functional.one_hot(
+            candidates[:, 1:].long(), VOCAB
+        ).float()
+        actual, lengths = chain.verify(
+            output, replace(info, draft_probs=q), candidates, tree=None
+        )
         assert lengths.tolist() == [emitted] * len(slots)
         torch.testing.assert_close(actual.view(-1, width)[:, :emitted], expected)
         torch.testing.assert_close(

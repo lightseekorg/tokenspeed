@@ -800,6 +800,20 @@ class RemoteSafetensorsFile:
         rel_start, rel_end = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
         return dtype_str, shape, self._data_base + rel_start, self._data_base + rel_end
 
+    def tensor_shapes(self) -> dict[str, tuple[int, ...]]:
+        """Read shapes and verify the declared data fits before a reload writes weights."""
+        shapes = {}
+        end = self._data_base
+        for name in self.keys():
+            _, shape, _, tensor_end = self._entry(name)
+            shapes[name] = shape
+            end = max(end, tensor_end)
+        if end > self._data_base and len(self._range_reader(end - 1, end)) != 1:
+            raise ValueError(
+                f"{self.uri}: checkpoint is shorter than its header declares"
+            )
+        return shapes
+
     def get_tensor(self, name: str) -> torch.Tensor:
         dtype_str, shape, start, end = self._entry(name)
         raw = self._range_reader(start, end)

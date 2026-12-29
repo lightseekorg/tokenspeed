@@ -93,7 +93,9 @@ def upload_packed(
         total_bytes = (total_bytes + alignment - 1) // alignment * alignment
         offsets.append(total_bytes)
         total_bytes += part.numel() * alignment
-    host = torch.empty(total_bytes, dtype=torch.uint8, pin_memory=device.type == "cuda")
+    host = torch.empty(
+        total_bytes, dtype=torch.uint8, pin_memory=device.type in ("cuda", "npu")
+    )
     for part, offset in zip(parts, offsets):
         data = part.reshape(-1).view(torch.uint8)
         host[offset : offset + data.numel()].copy_(data)

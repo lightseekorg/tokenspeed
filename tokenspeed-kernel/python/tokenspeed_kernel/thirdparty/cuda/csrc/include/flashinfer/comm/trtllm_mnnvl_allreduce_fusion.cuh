@@ -271,6 +271,48 @@ struct MnnvlLamportFlags {
   uint32_t dirty_stages;
 };
 
+// The local contribution can come from memory or a register-resident
+// expert reduction. Both producers share the same multicast and rotation.
+template <typename T, int NRanks, bool Fp32Acc>
+__device__ __forceinline__ auto mnnvl_oneshot_exchange(
+    vec_t<T, details::kBytesPerAccess / sizeof(T)> val, MnnvlLamportFlags& flags,
+    MnnvlCommArgs const& comm, int token_id, int token_dim, int packed_idx, int rank) {
+  constexpr int VEC_SIZE = details::kBytesPerAccess / sizeof(T);
+  T* stage_mcast = reinterpret_cast<T*>(flags.current_buf(comm.multicast_ptr));
+  T* stage_local = reinterpret_cast<T*>(flags.current_buf(comm.buffer_ptr_local));
+
+  // ==================== Broadcast the local shard =========================
+  // One multicast STG.128 per thread replaces the NRanks unicast stores of
+  // the lamport kernel. Slot layout: [token][rank][hidden].
+  remove_neg_zero<T, VEC_SIZE>(val);
+  size_t const slot_base = (static_cast<size_t>(token_id) * NRanks + rank) *
+                               static_cast<size_t>(token_dim) +
+                           static_cast<size_t>(packed_idx) * VEC_SIZE;
+  val.store(stage_mcast + slot_base);
+
+  flags.cta_arrive();
+  // ============== Clear the buffer dirtied two calls ago ==================
+  flags.clear_dirty(comm.buffer_ptr_local);
+
+  // ======================= Poll + reduce ==================================
+  // Poll the LOCAL replica (the multicast store above also landed locally)
+  // and reduce in fixed rank order: fully deterministic across ranks.
+  vec_t<T, VEC_SIZE> vals[NRanks];
+  bool done = false;
+  while (!done) {
+    done = true;
+#pragma unroll
+    for (int r = 0; r < NRanks; ++r) {
+      vals[r].load_global_volatile(stage_local +
+                                   (static_cast<size_t>(token_id) * NRanks + r) *
+                                       static_cast<size_t>(token_dim) +
+                                   static_cast<size_t>(packed_idx) * VEC_SIZE);
+      done &= !has_neg_zero<T, VEC_SIZE>(vals[r]);
+    }
+  }
+  return allreduce_sum<T, VEC_SIZE, NRanks, Fp32Acc>(vals);
+}
+
 // One-shot MNNVL-structured allreduce with the vendored FusedOp epilogue.
 //
 // Geometry (mirrors flashinfer's oneshotAllreduceFusionKernel): one cluster
@@ -306,41 +348,10 @@ __global__ void __launch_bounds__(1024)
 #endif
 
   MnnvlLamportFlags flags(comm.buffer_flags);
-  T* stage_mcast = reinterpret_cast<T*>(flags.current_buf(comm.multicast_ptr));
-  T* stage_local = reinterpret_cast<T*>(flags.current_buf(comm.buffer_ptr_local));
-
-  // ==================== Broadcast the local shard =========================
-  // One multicast STG.128 per thread replaces the NRanks unicast stores of
-  // the lamport kernel. Slot layout: [token][rank][hidden].
   vec_t<T, VEC_SIZE> val;
   val.load(reinterpret_cast<T*>(params.allreduce_in) + static_cast<size_t>(access_id) * VEC_SIZE);
-  remove_neg_zero<T, VEC_SIZE>(val);
-  size_t const slot_base = (static_cast<size_t>(token_id) * NRanks + params.rank) *
-                               static_cast<size_t>(token_dim) +
-                           static_cast<size_t>(packed_idx) * VEC_SIZE;
-  val.store(stage_mcast + slot_base);
-
-  flags.cta_arrive();
-  // ============== Clear the buffer dirtied two calls ago ==================
-  flags.clear_dirty(comm.buffer_ptr_local);
-
-  // ======================= Poll + reduce ==================================
-  // Poll the LOCAL replica (the multicast store above also landed locally)
-  // and reduce in fixed rank order: fully deterministic across ranks.
-  vec_t<T, VEC_SIZE> vals[NRanks];
-  bool done = false;
-  while (!done) {
-    done = true;
-#pragma unroll
-    for (int r = 0; r < NRanks; ++r) {
-      vals[r].load_global_volatile(stage_local +
-                                   (static_cast<size_t>(token_id) * NRanks + r) *
-                                       static_cast<size_t>(token_dim) +
-                                   static_cast<size_t>(packed_idx) * VEC_SIZE);
-      done &= !has_neg_zero<T, VEC_SIZE>(vals[r]);
-    }
-  }
-  vec_t<T, VEC_SIZE> sum_val = allreduce_sum<T, VEC_SIZE, NRanks, Fp32Acc>(vals);
+  auto sum_val = mnnvl_oneshot_exchange<T, NRanks, Fp32Acc>(
+      val, flags, comm, token_id, token_dim, packed_idx, params.rank);
 
   // ======================= Fusion epilogue ================================
   // Same FusedOp instantiation as the lamport kernel: all tokenspeed

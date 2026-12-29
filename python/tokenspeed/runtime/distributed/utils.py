@@ -39,6 +39,30 @@ from tokenspeed.runtime.utils import get_colorful_logger
 logger = get_colorful_logger(__name__)
 
 
+def in_kernel_wait_timeout_ns(distributed_timeout_seconds: int | None) -> int:
+    """The bound, in nanoseconds, of a communication kernel's in-kernel waits.
+
+    Args:
+        distributed_timeout_seconds: The process groups' timeout
+            (``--distributed-timeout-seconds``), or None for the default.
+
+    Returns:
+        A bound that ends before the process groups' timeout.
+    """
+    # Imported here: the initializer imports this package.
+    from tokenspeed.runtime.execution.distributed_initializer import (
+        DistributedConfig,
+    )
+
+    timeout_s = (
+        distributed_timeout_seconds
+        if distributed_timeout_seconds is not None
+        else DistributedConfig.distributed_timeout_seconds
+    )
+    # In-kernel waits end before the process groups' timeout.
+    return int((timeout_s - 30 if timeout_s >= 90 else timeout_s / 2) * 1e9)
+
+
 def ensure_divisibility(numerator, denominator) -> None:
     """Ensure that numerator is divisible by the denominator."""
     if numerator % denominator != 0:

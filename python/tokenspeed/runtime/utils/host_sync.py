@@ -41,6 +41,8 @@ from contextlib import contextmanager
 
 import torch
 
+from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
+
 
 def host_to_device(
     values: Sequence | torch.Tensor,
@@ -55,10 +57,11 @@ def host_to_device(
     queued on the stream: on the forward thread, the step in flight. This
     builds the values contiguously in pinned memory and copies them without
     blocking; torch's caching host allocator keeps the pinned buffer until the
-    copy has landed. The first buffer of a size is allocated with
-    ``cudaHostAlloc``, which synchronizes once; later ones reuse it. Off CUDA,
-    the copy is a plain one. It refuses to run under CUDA graph capture: the
-    captured copy would read a pinned buffer the allocator recycles.
+    copy has landed. The first buffer of a size is allocated through the
+    device runtime's pinned host allocator, which synchronizes once; later
+    ones reuse it. Outside CUDA and NPU, the copy is a plain one. It refuses
+    to run under CUDA or ACL graph capture: the captured copy would read a
+    pinned buffer the allocator recycles.
 
     Args:
         values: A (nested) list of numbers, or a tensor on the host.
@@ -69,9 +72,11 @@ def host_to_device(
         A contiguous tensor on ``device``.
     """
     device = torch.device(device)
-    pin = device.type == "cuda"
-    if pin and torch.cuda.is_current_stream_capturing():
-        raise RuntimeError("host_to_device cannot run under CUDA graph capture")
+    pin = device.type in ("cuda", "npu")
+    if pin and is_current_stream_capturing(device):
+        raise RuntimeError(
+            f"host_to_device cannot run under {device.type.upper()} graph capture"
+        )
     if isinstance(values, torch.Tensor):
         if values.device.type != "cpu":
             # Copying a device tensor through here would be the blocking

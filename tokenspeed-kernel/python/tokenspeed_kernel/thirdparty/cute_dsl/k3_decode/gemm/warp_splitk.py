@@ -32,8 +32,11 @@ from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.experimental import primitives as prims
 from tokenspeed_kernel.platform import pdl_enabled
-
-from ..common.host import architecture, stream, to_cute
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.host import (
+    architecture,
+    stream,
+    to_cute,
+)
 
 _MMA_SHAPE = (16, 8, 16)
 _COMPUTE_WARPS = 4

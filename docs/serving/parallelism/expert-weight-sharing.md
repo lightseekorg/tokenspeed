@@ -3,7 +3,7 @@
 `--moe-weight-sharing-size N` enables distributed weight data parallelism
 (DWDP): each prefill worker stores one of `N` immutable expert shards and
 fetches remote weights while executing its own batch. Execution remains
-TP1/EP1; attention DP still identifies the serving workers. Omitting the option
+TP1/EP1 for dedicated prefill. Attention DP identifies the serving workers. Omitting the option
 keeps resident expert weights.
 
 ## Check configuration requirements
@@ -26,6 +26,36 @@ sizing. Live checkpoint replacement requires restarting these workers.
 
 For more information about storage ownership and stream-ordering invariants,
 see [distributed immutable weights](../../design/distributed-weights.md).
+
+## Share the expert store with decode
+
+Aggregated DWDP prefill with expert-parallel decode is currently supported on
+Ascend with the Lite adapter. Model adapters declare
+`supports_owner_aligned_ep_decode = True` when all-decode rounds read resident
+expert shards. The host requires coordinated forward metadata and rejects the
+combined mode on CUDA.
+
+Set the expert sharing size equal to the decode EP size, with MoE TP1.
+Multiple EP groups can tile the DP workers. For example, DP8 with EP4 gives
+ranks 0–3 and 4–7 separate stores, each containing one copy of the routed
+experts.
+
+The host coordinates every forward, including idle ranks. Any prefill work
+selects the full expert views and local row counts. An all-decode/idle round
+uses the resident shards and the row counts of each EP group. The adapter
+selects graph or eager implementations for its device and shapes. The fused
+layout requires a batch-invariant numerics envelope. In RL deployments use
+`--numerics rl-bitwise` and qualify against the trainer's logits for the same
+checkpoint, precision and teacher-forced token sequence.
+
+The exercised Ascend adapter uses DFlash and eager prefill. Its eight-rank
+configuration uses `--disaggregation-mode null --data-parallel-size 8
+--attn-tp-size 1 --dense-tp-size 1 --ep-size 8 --moe-tp-size 1
+--moe-weight-sharing-size 8 --disable-prefill-graph --numerics rl-bitwise
+--speculative-algorithm DFLASH`. Configure the draft model and graph sizes
+for the deployment. Each layer publishes its prepared weight layout at load
+time. Both views share that layout, which the adapter uses to bind its kernels
+before graph capture.
 
 ## Start the K3 DWDP16 prefill role
 

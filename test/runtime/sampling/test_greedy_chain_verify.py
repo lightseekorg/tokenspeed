@@ -26,7 +26,10 @@ import sys
 
 import pytest
 import torch
-from tokenspeed_kernel.ops.sampling.triton import verify_chain_target_sampled
+from tokenspeed_kernel.ops.sampling.triton import (
+    verify_chain_greedy_triton,
+    verify_chain_target_sampled,
+)
 from tokenspeed_kernel.ops.sampling.triton.verify import (
     _verify_chain_target_sampled_kernel,
 )
@@ -194,3 +197,27 @@ def test_greedy_chain_no_row_or_stride_specialization(device):
             )
             for got, want in zip(out, _reference(strided_candidates, target[:8])):
                 torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("width", [1, 2, 7, 1024])
+@pytest.mark.parametrize("pattern", ["none", "all", "partial", "invalid_tail"])
+@pytest.mark.parametrize("use_mask", [False, True])
+def test_verify_chain_greedy_triton_matches_torch(device, width, pattern, use_mask):
+    bs = 12
+    candidates, target = _inputs(bs, width, pattern, device)
+    active_mask = (torch.arange(bs, device=device) % 3 != 1) if use_mask else None
+    expected = _outputs(bs, width, device)
+    _verify_chain_greedy_torch(
+        *expected, candidates, target, bs, width, active_mask=active_mask
+    )
+    actual = _outputs(bs, width, device)
+    verify_chain_greedy_triton(
+        *actual, candidates, target, bs, width, active_mask=active_mask
+    )
+    for got, want in zip(actual, expected):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+    if active_mask is not None:
+        inactive = ~active_mask
+        assert (actual[0].view(bs, width)[inactive] == 777).all()
+        assert (actual[1][inactive] == 17).all()
+        assert (actual[2][inactive] == 99).all()

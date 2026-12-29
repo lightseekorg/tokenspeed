@@ -194,6 +194,7 @@ class Inkling2MTPAttention(nn.Module):
                 0.0,
                 config.rms_norm_eps,
                 round_before_rope=True,
+                batch_invariant=False,
             ),
         )
 

@@ -110,6 +110,35 @@ def test_the_dummy_loader_derives_copies_from_the_final_weights(monkeypatch):
     assert torch.equal(model.prepared, model.weight.t())
 
 
+class _TakesOverChild(nn.Module):
+    """A model whose post-processing takes its child's weight and drops the
+    child, as ``MoEBlock`` does with a shared expert the routed launch runs."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.child: _DerivedCopy | None = _DerivedCopy()
+        self.taken: torch.Tensor | None = None
+
+    def process_weights_after_loading(self, module: nn.Module) -> None:
+        self.taken = self.child.weight.data
+        self.child = None
+
+
+def test_the_loader_skips_a_child_its_parent_took_over(monkeypatch):
+    # A parent's hooks run before the loader reads its children, so a child
+    # it dropped derives no copy of the weight the parent now owns.
+    model = _TakesOverChild()
+    child = model.child
+    monkeypatch.setattr(loader, "_initialize_model", lambda *args: model)
+    loader.DummyModelLoader(LoadConfig()).load_model(
+        model_config=SimpleNamespace(dtype=torch.float32),
+        device_config=SimpleNamespace(device="cpu"),
+    )
+    assert model.child is None
+    assert model.taken.data_ptr() == child.weight.data_ptr()
+    assert child.prepared is None
+
+
 def test_a_dummy_initializer_sets_its_parameter_before_post_processing(
     monkeypatch,
 ):

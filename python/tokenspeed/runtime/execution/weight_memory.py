@@ -85,9 +85,11 @@ def backup_weights(
         raise ValueError(f"Invalid weight memory policy: {policy}")
     if policy != "discard":
         return True
+    if not is_draft:
+        return False
     if draft_policy not in ("retain", "refresh"):
         raise ValueError("Discard requires an explicit draft update policy")
-    return is_draft and draft_policy == "retain"
+    return draft_policy == "retain"
 
 
 class WeightMemoryState:

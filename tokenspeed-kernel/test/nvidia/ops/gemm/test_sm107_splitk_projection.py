@@ -192,7 +192,9 @@ def test_graph_replay_reads_the_activations_written_after_capture() -> None:
     assert _outside_is_nan(mailbox, m)
 
 
-@pytest.mark.parametrize("m, split_k", [(72, True), (128, True), (136, False)])
+@pytest.mark.parametrize(
+    "m, split_k", [(72, True), (128, True), (136, True), (512, True), (513, False)]
+)
 def test_shared_situ_takes_the_split_k_inside_its_window(m: int, split_k: bool) -> None:
     x = _integers(m, HIDDEN, seed=30 + m)
     w = _integers(SHARED_GATE_UP, HIDDEN, seed=31)

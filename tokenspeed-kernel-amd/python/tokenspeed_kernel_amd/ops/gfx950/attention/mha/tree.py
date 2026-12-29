@@ -252,7 +252,7 @@ def gluon_mha_tree_decode_gfx950(
         m_i, l_i, acc = stream_split_pipelined(
             program, q, m_i, l_i, acc, k_cache_ptr, v_cache_ptr, NUM_STAGES
         )
-    program.store_split(acc, l_i, m_i)
+    program.store_split(acc, l_i, m_i, CACHE="")
 
 
 def _check_inputs(

@@ -36,7 +36,7 @@ sys.path.insert(0, str(_TEST_DIR))
 sys.path.insert(0, str(_TEST_DIR.parent))
 from ci_system.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=180, suite="runtime-2gpu")
+register_cuda_ci(est_time=180, suite="runtime-2gpu", exclusive_group="process-groups")
 
 
 def _forward(attention, comm, router, pool, hidden, prefix, counts, rank, decode):
@@ -184,6 +184,7 @@ def _worker(rank, size, rendezvous):
             index_topk=2048,
             kvp_size=1,
             kvp_rank=0,
+            dsa_kernel_solution=None,
         )
         qkv_parallel, output_parallel = validate_projection_settings(
             mapping, qkv_size, output_size
@@ -216,10 +217,13 @@ def _worker(rank, size, rendezvous):
                 target[name].weight_loader(target[name], source)
             else:
                 target[name].copy_(source)
+        attention.prepare_indexer_projections()
         attention.w_kc, attention.w_vc = _prepare_mla_kv_b_proj_weights(
             attention.kv_b_proj.weight, attention
         )
         bind_cache_groups(attention, pool)
+        # As startup reserves it, for every decode row a round can carry.
+        attention.reserve_decode_topk_workspace(16, torch.device("cuda"))
         prepare_dp_linear_communication(attention, 16, torch.bfloat16, AutoBackend())
         hidden = torch.randn(
             sum(counts[rank] for counts in steps),

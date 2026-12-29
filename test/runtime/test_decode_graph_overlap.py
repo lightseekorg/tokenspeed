@@ -26,12 +26,14 @@ import pytest
 import torch
 
 from tokenspeed.runtime.execution._draft_overlap import DecodeGraphOverlap
+from tokenspeed.runtime.execution.runtime_states import RuntimeStates
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
 
+@torch.inference_mode()
 def test_tail_uses_snapshot_and_completion_covers_both_streams():
     device = torch.device("cuda", torch.cuda.current_device())
     overlap = DecodeGraphOverlap()
@@ -41,6 +43,8 @@ def test_tail_uses_snapshot_and_completion_covers_both_streams():
     active = torch.ones(128, dtype=torch.bool, device=device)
     prefix = torch.zeros_like(generation)
     published = torch.full((256,), -1, dtype=torch.int64, device=device)
+    states = RuntimeStates(256, 512, 512, 3, device)
+    states.init_point_proposals(3)
     graphs = {}
     execution.wait_stream(torch.cuda.current_stream())
 
@@ -54,6 +58,10 @@ def test_tail_uses_snapshot_and_completion_covers_both_streams():
         published.index_copy_(
             0, saved_indices, torch.where(saved_active, saved_generation, -1)
         )
+        window = torch.stack(
+            (saved_generation, saved_generation + 1, saved_generation + 2), dim=1
+        )
+        states.publish_draft_window(saved_indices, window, proposed=True)
 
     with torch.cuda.stream(execution):
         for rows in (1, 4, 128):
@@ -88,18 +96,33 @@ def test_tail_uses_snapshot_and_completion_covers_both_streams():
             overlap.settle()
             host_published = torch.empty(rows, dtype=torch.int64, pin_memory=True)
             host_published.copy_(published.index_select(0, slots), non_blocking=True)
-            observations.append((step, rows, host_prefix, host_published, fence))
+            observations.append(
+                (
+                    step,
+                    rows,
+                    host_prefix,
+                    host_published,
+                    fence,
+                    states.future_input_map[slots],
+                    states.draft_sample_ids[slots],
+                    states.spec_candidates_ready[slots],
+                )
+            )
         execution.synchronize()
-    for step, rows, first, final, fence in observations:
+    for step, rows, first, final, fence, window, recorded, ready in observations:
         fence.synchronize()
         expected = torch.arange(rows, dtype=torch.int64) + step + 100
         assert torch.equal(first, expected)
+        assert torch.equal(window.cpu(), expected[:, None] + torch.arange(3))
+        assert torch.equal(recorded, window[:, 1:])
+        assert ready.all()
         if rows == 4:
             expected[-1] = -1
         assert torch.equal(final, expected)
     overlap.release()
 
 
+@torch.inference_mode()
 def test_default_stream_reuse_and_release_wait_for_pending_tail():
     """Cache copy/zero work follows the executor stream after DeviceHandle.settle."""
     overlap = DecodeGraphOverlap()
@@ -153,6 +176,7 @@ def test_default_stream_reuse_and_release_wait_for_pending_tail():
     assert published.item() == 99
 
 
+@torch.inference_mode()
 def test_admission_reset_and_idle_replay_preserve_tail_state():
     overlap = DecodeGraphOverlap()
     stream = torch.cuda.Stream()

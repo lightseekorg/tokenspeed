@@ -23,12 +23,12 @@
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.attention.prologue import latent_store
 from torch import nn
 from torch.nn import functional as F
-from transformers import PretrainedConfig
 
 from tokenspeed.runtime.distributed import Mapping
 from tokenspeed.runtime.distributed.comm_ops import all_gather
@@ -49,6 +49,9 @@ from tokenspeed.runtime.models.deepseek_v3 import (
 )
 from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.env import global_server_args_dict
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
 
 
 class AscendDSAIndexer(nn.Module):
@@ -107,6 +110,9 @@ class AscendDSAAttention(nn.Module):
     """DSA projections and attention with one independent indexer per layer."""
 
     supports_head_tp = False
+    # Local KV owners need a Decode backend that consumes a shard of the MLA
+    # query heads before they can partition the Q-B, KV-B and O weights.
+    supports_local_decode_head_shards = False
 
     def __init__(
         self,
@@ -158,27 +164,32 @@ class AscendDSAAttention(nn.Module):
         self.v_head_dim = v_head_dim
         self.q_lora_rank, self.kv_lora_rank = q_lora_rank, kv_lora_rank
         self.num_heads = num_heads
-        # Earlier callers select only Prefill capability. Their full projections
-        # also serve local (KVP1) Decode. Sharded Decode must be requested on
-        # replicas that serve both phases.
         if decode_enabled is None:
-            if (
-                prefill_enabled
-                and mapping.attn.kvp_size > 1
-                and global_server_args_dict.get("disaggregation_mode") in (None, "null")
-            ):
+            # Full-head KVP1 projections also serve Decode for legacy callers.
+            # A model that shards local Decode heads needs full weights on a Prefill worker.
+            role = global_server_args_dict.get("disaggregation_mode")
+            if prefill_enabled and mapping.attn.kvp_size > 1 and role in (None, "null"):
                 raise ValueError(
                     "Unified DSA with KVP>1 needs explicit decode_enabled=True. "
                     "Upgrade the model plugin or configure a Prefill-only worker."
                 )
-            decode_enabled = not prefill_enabled or mapping.attn.kvp_size == 1
+            decode_enabled = not prefill_enabled or (
+                mapping.attn.kvp_size == 1
+                and (not self.supports_local_decode_head_shards or role != "prefill")
+            )
         use_decode_shards = not prefill_enabled or (
-            decode_enabled and mapping.attn.kvp_size > 1
+            decode_enabled
+            and (mapping.attn.kvp_size > 1 or self.supports_local_decode_head_shards)
         )
         self.head_tp_size = mapping.attn.head_tp_size if use_decode_shards else 1
         self.head_tp_rank = mapping.attn.head_tp_rank if use_decode_shards else 0
         self.head_tp_group = mapping.attn.head_tp_group if use_decode_shards else None
-        if decode_enabled and mapping.attn.kvp_size == 1 and self.head_tp_size != 1:
+        if (
+            decode_enabled
+            and mapping.attn.kvp_size == 1
+            and self.head_tp_size != 1
+            and not self.supports_local_decode_head_shards
+        ):
             raise ValueError("Local DSA Decode requires TP1/KVP1 projections")
         if num_heads % self.head_tp_size:
             raise ValueError(

@@ -49,33 +49,34 @@ def solve_tril_16x16_kernel(
         tl.extra.cuda.gdc_wait()
         # Release successor setup; its wait still guards all dependent reads.
         tl.extra.cuda.gdc_launch_dependents()
-    i_t, i_bh = tl.program_id(0), tl.program_id(1)
-    i_b, i_h = i_bh // H, i_bh % H
+    i_t = tl.program_id(0).to(tl.int64)
+    i_bh = tl.program_id(1)
+    i_b = (i_bh // H).to(tl.int64)
+    i_h = i_bh % H
     if IS_VARLEN:
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(
-            chunk_indices + i_t * 2 + 1
-        ).to(tl.int32)
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int32), tl.load(
-            cu_seqlens + i_n + 1
-        ).to(tl.int32)
-        T = eos - bos
+        i_n = tl.load(chunk_indices + i_t * 2).to(tl.int64)
+        i_t = tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
+        bos = tl.load(cu_seqlens + i_n).to(tl.int64)
+        eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+        T_seq = eos - bos
     else:
-        bos, eos = i_b * T, i_b * T + T
+        T_seq = T.to(tl.int64)
+        bos = i_b * T_seq
 
-    A = A + (bos * H + i_h) * BT
-    Ad = Ad + (bos * H + i_h) * 16
+    chunk_start = bos + i_t * 16
+    T_rem = (T_seq - i_t * 16).to(tl.int32)
+    A = A + (chunk_start * H + i_h) * BT
+    Ad = Ad + (chunk_start * H + i_h) * 16
 
-    offset = (i_t * 16) % BT
-    p_A = tl.make_block_ptr(
-        A, (T, BT), (H * BT, 1), (i_t * 16, offset), (16, 16), (1, 0)
-    )
-    p_Ai = tl.make_block_ptr(Ad, (T, 16), (H * 16, 1), (i_t * 16, 0), (16, 16), (1, 0))
+    offset = ((i_t * 16) % BT).to(tl.int32)
+    p_A = tl.make_block_ptr(A, (T_rem, BT), (H * BT, 1), (0, offset), (16, 16), (1, 0))
+    p_Ai = tl.make_block_ptr(Ad, (T_rem, 16), (H * 16, 1), (0, 0), (16, 16), (1, 0))
     b_A = tl.load(p_A, boundary_check=(0, 1)).to(tl.float32)
     b_A = -tl.where(tl.arange(0, 16)[:, None] > tl.arange(0, 16)[None, :], b_A, 0)
 
     o_i = tl.arange(0, 16)
-    for i in range(1, min(16, T - i_t * 16)):
-        b_a = -tl.load(A + (i_t * 16 + i) * H * BT + o_i + offset)
+    for i in range(1, min(16, T_rem)):
+        b_a = -tl.load(A + i * H * BT + o_i + offset)
         b_a = b_a + tl.sum(b_a[:, None] * b_A, 0)
         mask = o_i == i
         b_A = tl.where(mask[:, None], b_a, b_A)
@@ -105,41 +106,34 @@ def merge_16x16_to_32x32_inverse_kernel(
         tl.extra.cuda.gdc_wait()
         # Release successor setup; its wait still guards all dependent reads.
         tl.extra.cuda.gdc_launch_dependents()
-    i_t, i_bh = tl.program_id(0), tl.program_id(1)
-    i_b, i_h = i_bh // H, i_bh % H
+    i_t = tl.program_id(0).to(tl.int64)
+    i_bh = tl.program_id(1)
+    i_b = (i_bh // H).to(tl.int64)
+    i_h = i_bh % H
     if IS_VARLEN:
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(
-            chunk_indices + i_t * 2 + 1
-        ).to(tl.int32)
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int32), tl.load(
-            cu_seqlens + i_n + 1
-        ).to(tl.int32)
-        T = eos - bos
+        i_n = tl.load(chunk_indices + i_t * 2).to(tl.int64)
+        i_t = tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
+        bos = tl.load(cu_seqlens + i_n).to(tl.int64)
+        eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+        T_seq = eos - bos
     else:
-        bos, eos = i_b * T, i_b * T + T
+        T_seq = T.to(tl.int64)
+        bos = i_b * T_seq
 
-    A += (bos * H + i_h) * 32
-    Ad += (bos * H + i_h) * 16
-    Ai += (bos * H + i_h) * 32
+    chunk_start = bos + i_t * 32
+    T_rem = (T_seq - i_t * 32).to(tl.int32)
+    A += (chunk_start * H + i_h) * 32
+    Ad += (chunk_start * H + i_h) * 16
+    Ai += (chunk_start * H + i_h) * 32
 
-    p_A_21 = tl.make_block_ptr(
-        A, (T, 32), (H * 32, 1), (i_t * 32 + 16, 0), (16, 16), (1, 0)
-    )
-    p_Ad_11 = tl.make_block_ptr(
-        Ad, (T, 16), (H * 16, 1), (i_t * 32, 0), (16, 16), (1, 0)
-    )
-    p_Ad_22 = tl.make_block_ptr(
-        Ad, (T, 16), (H * 16, 1), (i_t * 32 + 16, 0), (16, 16), (1, 0)
-    )
-    p_Ai_11 = tl.make_block_ptr(
-        Ai, (T, 32), (H * 32, 1), (i_t * 32, 0), (16, 16), (1, 0)
-    )
+    p_A_21 = tl.make_block_ptr(A, (T_rem, 32), (H * 32, 1), (16, 0), (16, 16), (1, 0))
+    p_Ad_11 = tl.make_block_ptr(Ad, (T_rem, 16), (H * 16, 1), (0, 0), (16, 16), (1, 0))
+    p_Ad_22 = tl.make_block_ptr(Ad, (T_rem, 16), (H * 16, 1), (16, 0), (16, 16), (1, 0))
+    p_Ai_11 = tl.make_block_ptr(Ai, (T_rem, 32), (H * 32, 1), (0, 0), (16, 16), (1, 0))
     p_Ai_22 = tl.make_block_ptr(
-        Ai, (T, 32), (H * 32, 1), (i_t * 32 + 16, 16), (16, 16), (1, 0)
+        Ai, (T_rem, 32), (H * 32, 1), (16, 16), (16, 16), (1, 0)
     )
-    p_Ai_21 = tl.make_block_ptr(
-        Ai, (T, 32), (H * 32, 1), (i_t * 32 + 16, 0), (16, 16), (1, 0)
-    )
+    p_Ai_21 = tl.make_block_ptr(Ai, (T_rem, 32), (H * 32, 1), (16, 0), (16, 16), (1, 0))
 
     A_21 = tl.load(p_A_21, boundary_check=(0, 1)).to(tl.float32)
     Ai_11 = tl.load(p_Ad_11, boundary_check=(0, 1)).to(tl.float32)
@@ -182,53 +176,36 @@ def merge_16x16_to_64x64_inverse_kernel(
         tl.extra.cuda.gdc_wait()
         # Release successor setup; its wait still guards all dependent reads.
         tl.extra.cuda.gdc_launch_dependents()
-    i_t, i_bh = tl.program_id(0), tl.program_id(1)
-    i_b, i_h = i_bh // H, i_bh % H
+    i_t = tl.program_id(0).to(tl.int64)
+    i_bh = tl.program_id(1)
+    i_b = (i_bh // H).to(tl.int64)
+    i_h = i_bh % H
     if IS_VARLEN:
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(
-            chunk_indices + i_t * 2 + 1
-        ).to(tl.int32)
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int32), tl.load(
-            cu_seqlens + i_n + 1
-        ).to(tl.int32)
-        T = eos - bos
+        i_n = tl.load(chunk_indices + i_t * 2).to(tl.int64)
+        i_t = tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
+        bos = tl.load(cu_seqlens + i_n).to(tl.int64)
+        eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+        T_seq = eos - bos
     else:
-        bos, eos = i_b * T, i_b * T + T
+        T_seq = T.to(tl.int64)
+        bos = i_b * T_seq
 
-    A += (bos * H + i_h) * 64
-    Ad += (bos * H + i_h) * 16
-    Ai += (bos * H + i_h) * 64
+    chunk_start = bos + i_t * 64
+    T_rem = (T_seq - i_t * 64).to(tl.int32)
+    A += (chunk_start * H + i_h) * 64
+    Ad += (chunk_start * H + i_h) * 16
+    Ai += (chunk_start * H + i_h) * 64
 
-    p_A_21 = tl.make_block_ptr(
-        A, (T, 64), (H * 64, 1), (i_t * 64 + 16, 0), (16, 16), (1, 0)
-    )
-    p_A_32 = tl.make_block_ptr(
-        A, (T, 64), (H * 64, 1), (i_t * 64 + 32, 16), (16, 16), (1, 0)
-    )
-    p_A_31 = tl.make_block_ptr(
-        A, (T, 64), (H * 64, 1), (i_t * 64 + 32, 0), (16, 16), (1, 0)
-    )
-    p_A_43 = tl.make_block_ptr(
-        A, (T, 64), (H * 64, 1), (i_t * 64 + 48, 32), (16, 16), (1, 0)
-    )
-    p_A_42 = tl.make_block_ptr(
-        A, (T, 64), (H * 64, 1), (i_t * 64 + 48, 16), (16, 16), (1, 0)
-    )
-    p_A_41 = tl.make_block_ptr(
-        A, (T, 64), (H * 64, 1), (i_t * 64 + 48, 0), (16, 16), (1, 0)
-    )
-    p_Ad_11 = tl.make_block_ptr(
-        Ad, (T, 16), (H * 16, 1), (i_t * 64, 0), (16, 16), (1, 0)
-    )
-    p_Ad_22 = tl.make_block_ptr(
-        Ad, (T, 16), (H * 16, 1), (i_t * 64 + 16, 0), (16, 16), (1, 0)
-    )
-    p_Ad_33 = tl.make_block_ptr(
-        Ad, (T, 16), (H * 16, 1), (i_t * 64 + 32, 0), (16, 16), (1, 0)
-    )
-    p_Ad_44 = tl.make_block_ptr(
-        Ad, (T, 16), (H * 16, 1), (i_t * 64 + 48, 0), (16, 16), (1, 0)
-    )
+    p_A_21 = tl.make_block_ptr(A, (T_rem, 64), (H * 64, 1), (16, 0), (16, 16), (1, 0))
+    p_A_32 = tl.make_block_ptr(A, (T_rem, 64), (H * 64, 1), (32, 16), (16, 16), (1, 0))
+    p_A_31 = tl.make_block_ptr(A, (T_rem, 64), (H * 64, 1), (32, 0), (16, 16), (1, 0))
+    p_A_43 = tl.make_block_ptr(A, (T_rem, 64), (H * 64, 1), (48, 32), (16, 16), (1, 0))
+    p_A_42 = tl.make_block_ptr(A, (T_rem, 64), (H * 64, 1), (48, 16), (16, 16), (1, 0))
+    p_A_41 = tl.make_block_ptr(A, (T_rem, 64), (H * 64, 1), (48, 0), (16, 16), (1, 0))
+    p_Ad_11 = tl.make_block_ptr(Ad, (T_rem, 16), (H * 16, 1), (0, 0), (16, 16), (1, 0))
+    p_Ad_22 = tl.make_block_ptr(Ad, (T_rem, 16), (H * 16, 1), (16, 0), (16, 16), (1, 0))
+    p_Ad_33 = tl.make_block_ptr(Ad, (T_rem, 16), (H * 16, 1), (32, 0), (16, 16), (1, 0))
+    p_Ad_44 = tl.make_block_ptr(Ad, (T_rem, 16), (H * 16, 1), (48, 0), (16, 16), (1, 0))
 
     A_21 = tl.load(p_A_21, boundary_check=(0, 1)).to(tl.float32)
     A_32 = tl.load(p_A_32, boundary_check=(0, 1)).to(tl.float32)
@@ -272,35 +249,27 @@ def merge_16x16_to_64x64_inverse_kernel(
         input_precision="ieee",
     )
 
-    p_Ai_11 = tl.make_block_ptr(
-        Ai, (T, 64), (H * 64, 1), (i_t * 64, 0), (16, 16), (1, 0)
-    )
+    p_Ai_11 = tl.make_block_ptr(Ai, (T_rem, 64), (H * 64, 1), (0, 0), (16, 16), (1, 0))
     p_Ai_22 = tl.make_block_ptr(
-        Ai, (T, 64), (H * 64, 1), (i_t * 64 + 16, 16), (16, 16), (1, 0)
+        Ai, (T_rem, 64), (H * 64, 1), (16, 16), (16, 16), (1, 0)
     )
     p_Ai_33 = tl.make_block_ptr(
-        Ai, (T, 64), (H * 64, 1), (i_t * 64 + 32, 32), (16, 16), (1, 0)
+        Ai, (T_rem, 64), (H * 64, 1), (32, 32), (16, 16), (1, 0)
     )
     p_Ai_44 = tl.make_block_ptr(
-        Ai, (T, 64), (H * 64, 1), (i_t * 64 + 48, 48), (16, 16), (1, 0)
+        Ai, (T_rem, 64), (H * 64, 1), (48, 48), (16, 16), (1, 0)
     )
-    p_Ai_21 = tl.make_block_ptr(
-        Ai, (T, 64), (H * 64, 1), (i_t * 64 + 16, 0), (16, 16), (1, 0)
-    )
-    p_Ai_31 = tl.make_block_ptr(
-        Ai, (T, 64), (H * 64, 1), (i_t * 64 + 32, 0), (16, 16), (1, 0)
-    )
+    p_Ai_21 = tl.make_block_ptr(Ai, (T_rem, 64), (H * 64, 1), (16, 0), (16, 16), (1, 0))
+    p_Ai_31 = tl.make_block_ptr(Ai, (T_rem, 64), (H * 64, 1), (32, 0), (16, 16), (1, 0))
     p_Ai_32 = tl.make_block_ptr(
-        Ai, (T, 64), (H * 64, 1), (i_t * 64 + 32, 16), (16, 16), (1, 0)
+        Ai, (T_rem, 64), (H * 64, 1), (32, 16), (16, 16), (1, 0)
     )
-    p_Ai_41 = tl.make_block_ptr(
-        Ai, (T, 64), (H * 64, 1), (i_t * 64 + 48, 0), (16, 16), (1, 0)
-    )
+    p_Ai_41 = tl.make_block_ptr(Ai, (T_rem, 64), (H * 64, 1), (48, 0), (16, 16), (1, 0))
     p_Ai_42 = tl.make_block_ptr(
-        Ai, (T, 64), (H * 64, 1), (i_t * 64 + 48, 16), (16, 16), (1, 0)
+        Ai, (T_rem, 64), (H * 64, 1), (48, 16), (16, 16), (1, 0)
     )
     p_Ai_43 = tl.make_block_ptr(
-        Ai, (T, 64), (H * 64, 1), (i_t * 64 + 48, 32), (16, 16), (1, 0)
+        Ai, (T_rem, 64), (H * 64, 1), (48, 32), (16, 16), (1, 0)
     )
     tl.store(
         p_Ai_11,
@@ -354,23 +323,17 @@ def merge_16x16_to_64x64_inverse_kernel(
     )
 
     fill_zeros = tl.zeros((16, 16), dtype=tl.float32)
-    p_Ai_12 = tl.make_block_ptr(
-        Ai, (T, 64), (H * 64, 1), (i_t * 64, 16), (16, 16), (1, 0)
-    )
-    p_Ai_13 = tl.make_block_ptr(
-        Ai, (T, 64), (H * 64, 1), (i_t * 64, 32), (16, 16), (1, 0)
-    )
-    p_Ai_14 = tl.make_block_ptr(
-        Ai, (T, 64), (H * 64, 1), (i_t * 64, 48), (16, 16), (1, 0)
-    )
+    p_Ai_12 = tl.make_block_ptr(Ai, (T_rem, 64), (H * 64, 1), (0, 16), (16, 16), (1, 0))
+    p_Ai_13 = tl.make_block_ptr(Ai, (T_rem, 64), (H * 64, 1), (0, 32), (16, 16), (1, 0))
+    p_Ai_14 = tl.make_block_ptr(Ai, (T_rem, 64), (H * 64, 1), (0, 48), (16, 16), (1, 0))
     p_Ai_23 = tl.make_block_ptr(
-        Ai, (T, 64), (H * 64, 1), (i_t * 64 + 16, 32), (16, 16), (1, 0)
+        Ai, (T_rem, 64), (H * 64, 1), (16, 32), (16, 16), (1, 0)
     )
     p_Ai_24 = tl.make_block_ptr(
-        Ai, (T, 64), (H * 64, 1), (i_t * 64 + 16, 48), (16, 16), (1, 0)
+        Ai, (T_rem, 64), (H * 64, 1), (16, 48), (16, 16), (1, 0)
     )
     p_Ai_34 = tl.make_block_ptr(
-        Ai, (T, 64), (H * 64, 1), (i_t * 64 + 32, 48), (16, 16), (1, 0)
+        Ai, (T_rem, 64), (H * 64, 1), (32, 48), (16, 16), (1, 0)
     )
     tl.store(
         p_Ai_12,

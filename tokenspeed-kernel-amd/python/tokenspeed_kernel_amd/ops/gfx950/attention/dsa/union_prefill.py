@@ -52,6 +52,7 @@ from tokenspeed_kernel_amd._extern import (
     shared_or_i32_masked,
 )
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
+from tokenspeed_kernel_amd.launch_cache import cached_launch
 from tokenspeed_kernel_amd.ops.gfx950._xcd import _remap_xcd
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.attention import (
     _check_inputs,
@@ -179,6 +180,7 @@ def _rehash(slot, probe, TABLE_BITS: gl.constexpr):
     return (mixed >> (32 - TABLE_BITS)).to(tl.int32)
 
 
+@cached_launch
 @gluon.jit(
     launch_metadata=_union_build_launch_metadata,
     do_not_specialize=("num_rows",),
@@ -375,6 +377,7 @@ def _union_prefill_launch_metadata(grid, kernel, args):
     }
 
 
+@cached_launch
 @gluon.jit(
     launch_metadata=_union_prefill_launch_metadata,
     do_not_specialize=("num_rows", "stride_lse_t", "stride_lse_h"),
@@ -430,7 +433,7 @@ def gluon_dsa_prefill_union_gfx950(
     dot_q: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=mfma, k_width=16)
     blk_klora: gl.constexpr = _klora_gather_layout(D_V, TILE_K)
     blk_krope: gl.constexpr = _krope_gather_layout(D_ROPE, TILE_K)
-    sh_klora: gl.constexpr = _klora_shared_layout(D_V, TILE_K)
+    sh_klora: gl.constexpr = _klora_shared_layout(D_V, TILE_K, 16)
     sh_krope: gl.constexpr = _krope_shared_layout(D_ROPE, TILE_K)
     # 8 bytes after each 128-byte row: the value product reads 8 bytes of
     # 16 rows at a time, which then fall in distinct banks.

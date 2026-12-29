@@ -7,6 +7,7 @@ cmake_install.cmake
 Makefile
 .cache/
 *.json
+!tests/cpp_architecture_baseline.json
 
 # Python artifacts
 __pycache__/

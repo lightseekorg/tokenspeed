@@ -55,6 +55,7 @@ import importlib.util
 import math
 import os
 import sys
+from test.runtime.sampling.proposal_fixtures import point_proposals
 
 import pytest
 import torch
@@ -109,7 +110,6 @@ def _backend_cls():
 def _make_config(vocab: int = VOCAB, max_n: int = MAX_N) -> SamplingBackendConfig:
     return SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        enable_speculative_sampling=False,
         sampling_stream="batch",
         logprob_order="torch",
         max_bs=MAX_BS,
@@ -151,11 +151,18 @@ def _prepare(backend, sps: list[SamplingParams], n: int = 1, slots=None):
     return torch.tensor(slots, dtype=torch.int64, device="cuda")
 
 
-def _info(req_pool_indices, vocab: int = VOCAB, vocab_mask=None) -> SamplingBatchInfo:
+def _info(
+    req_pool_indices, vocab: int = VOCAB, vocab_mask=None, *, drafts=None
+) -> SamplingBatchInfo:
     # Pool-indexed cache lengths: the per-slot Philox offset production always supplies.
     offsets = torch.arange(100, 100 + POOL + 1, dtype=torch.int32, device="cuda")
     return SamplingBatchInfo(
         req_pool_indices=req_pool_indices,
+        draft_probs=(
+            point_proposals(req_pool_indices, drafts, POOL, vocab)
+            if drafts is not None
+            else None
+        ),
         valid_cache_lengths=offsets,
         vocab_size=vocab,
         vocab_mask=vocab_mask,
@@ -250,12 +257,11 @@ def test_flip_detection_writes_slot_state_once():
     torch.cuda.synchronize()
     assert buffers.temperature[1].item() == pytest.approx(9.0)
 
-    # Under enable_speculative_sampling, proposal pools preserve disabled top_k (-1 -> 1<<30)
+    # Proposal pools preserve disabled top_k (-1 -> 1<<30)
     # for full-vocab top-p / skip checks while keeping state.top_k capped at MAX_K.
     from tokenspeed.runtime.sampling.sampling_params import _TOP_K_DISABLED
 
     spec_cfg = _make_config()
-    spec_cfg = dataclasses.replace(spec_cfg, enable_speculative_sampling=True)
     spec_backend = _backend_cls()(spec_cfg)
     _prepare(spec_backend, [sp_a, sp_b, sp_c], slots=[1, 3, 5])
     torch.cuda.synchronize()
@@ -291,7 +297,12 @@ def test_every_picked_config_draws_the_same_tokens(vocab, dtype):
         tokens = backend._fused_singular(logits[:MAX_BS], req, offsets, config)
         samples.append(tokens.view(-1).clone())
         tokens, accepted = backend._fused_multistep(
-            logits, req, offsets, drafts, config
+            logits,
+            req,
+            offsets,
+            drafts,
+            config,
+            draft_probs=point_proposals(req, drafts, POOL, vocab),
         )
         verifies.append((tokens.view(-1).clone(), accepted.view(-1).clone()))
     for tokens in samples[1:]:
@@ -308,11 +319,17 @@ def test_one_token_lengths_survive_the_stop_conditions_rewriting_them():
     logits = _tie_free_logits(MAX_BS, VOCAB)
     candidates = torch.zeros(MAX_BS, 1, dtype=torch.int32, device="cuda")
     _, lengths = backend.verify(
-        _logits_output(logits.clone()), _info(req), candidates, tree=None
+        _logits_output(logits.clone()),
+        _info(req, drafts=candidates),
+        candidates,
+        tree=None,
     )
     lengths.zero_()
     _, lengths = backend.verify(
-        _logits_output(logits.clone()), _info(req), candidates, tree=None
+        _logits_output(logits.clone()),
+        _info(req, drafts=candidates),
+        candidates,
+        tree=None,
     )
     assert lengths.tolist() == [1] * MAX_BS
     _, lengths = backend.sample(_logits_output(logits.clone()), _info(req))
@@ -349,7 +366,7 @@ def test_greedy_verify_chain_accepts_argmax_prefix():
 
     predict, accept = backend.verify(
         _logits_output(logits.clone()),
-        _info(req),
+        _info(req, drafts=candidates),
         candidates,
         tree=None,
     )
@@ -471,7 +488,7 @@ def test_grammar_mask_forces_token_sample_and_verify():
     candidates = torch.zeros(MAX_BS, n, dtype=torch.int32, device="cuda")
     predict, accept = backend.verify(
         _logits_output(logits.clone()),
-        _info(req, vocab_mask=_allow_only(allowed_pos)),
+        _info(req, vocab_mask=_allow_only(allowed_pos), drafts=candidates),
         candidates,
         tree=None,
     )
@@ -579,7 +596,7 @@ def test_cuda_graph_replay_matches_eager(vocab):
     logits_buf = torch.zeros(MAX_BS * n, vocab, device="cuda", dtype=torch.bfloat16)
     cand_buf = torch.zeros(MAX_BS, n, dtype=torch.int32, device="cuda")
     req_buf = torch.zeros(MAX_BS, dtype=torch.int64, device="cuda")
-    info = _info(req_buf, vocab)
+    info = _info(req_buf, vocab, drafts=cand_buf)
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
         for _ in range(2):
@@ -604,7 +621,7 @@ def test_cuda_graph_replay_matches_eager(vocab):
     )
     e_predict, e_accept = backend.verify(
         _logits_output(logits.clone()),
-        _info(req, vocab),
+        _info(req, vocab, drafts=candidates),
         candidates,
         tree=None,
     )
@@ -618,6 +635,7 @@ def test_cuda_graph_replay_matches_eager(vocab):
     logits_buf.copy_(logits)
     cand_buf.copy_(candidates)
     req_buf.copy_(req)
+    info.draft_probs.copy_(point_proposals(req_buf, cand_buf, POOL, info.vocab_size))
     graph.replay()
     torch.cuda.synchronize()
     torch.testing.assert_close(g_sampled.cpu(), e_sampled.cpu())
@@ -651,7 +669,7 @@ def test_verify_outputs_are_persistent_buffers():
     for _ in range(3):
         predict, accept = backend.verify(
             _logits_output(logits.clone()),
-            _info(req),
+            _info(req, drafts=candidates),
             candidates,
             tree=None,
         )
@@ -681,7 +699,7 @@ def test_cuda_graph_padded_replay_matches_eager():
     logits_buf = torch.zeros(MAX_BS * n, VOCAB, device="cuda", dtype=torch.bfloat16)
     cand_buf = torch.zeros(MAX_BS, n, dtype=torch.int32, device="cuda")
     req_buf = torch.zeros(MAX_BS, dtype=torch.int64, device="cuda")
-    info = _info(req_buf)
+    info = _info(req_buf, drafts=cand_buf)
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
         for _ in range(2):
@@ -703,7 +721,7 @@ def test_cuda_graph_padded_replay_matches_eager():
     e_sampled, _ = backend.sample(_logits_output(logits[:live].clone()), _info(req))
     e_predict, e_accept = backend.verify(
         _logits_output(logits.clone()),
-        _info(req),
+        _info(req, drafts=candidates),
         candidates,
         tree=None,
     )
@@ -720,6 +738,7 @@ def test_cuda_graph_padded_replay_matches_eager():
     cand_buf[:live].copy_(candidates)
     req_buf.zero_()
     req_buf[:live].copy_(req)
+    info.draft_probs.copy_(point_proposals(req_buf, cand_buf, POOL, info.vocab_size))
     graph.replay()
     torch.cuda.synchronize()
     torch.testing.assert_close(g_sampled[:live].cpu(), e_sampled.cpu())
@@ -818,6 +837,7 @@ def test_top_p_keeps_the_token_crossing_it(top_k, top_p, dtype, verify):
     candidates[:, n - 1] = draft
     offsets = torch.zeros(POOL + 1, dtype=torch.int32, device="cuda")
     info = SamplingBatchInfo(
+        draft_probs=point_proposals(req, candidates, POOL, VOCAB) if n > 1 else None,
         req_pool_indices=req,
         valid_cache_lengths=offsets,
         vocab_size=VOCAB,
@@ -891,10 +911,7 @@ def test_logprobs_match_log_softmax_and_leave_logits_untouched():
 
 @pytest.mark.parametrize("draft_rank", [0, 3, 40, 150])
 def test_verify_first_token_marginal_matches_the_target(draft_rank):
-    """Masked rejection with a point-draw draft d emits d with probability
-    p(d) and otherwise draws from p without d, so the first emitted token's
-    marginal is the target law over the whole vocabulary regardless of d
-    (past the top 128 too), and the acceptance rate is p(d)."""
+    """A point proposal can be accepted even outside the top 128."""
     torch.manual_seed(200)
     iters = 6000
     n = 2
@@ -909,6 +926,7 @@ def test_verify_first_token_marginal_matches_the_target(draft_rank):
     candidates[:, 1] = draft
     offsets = torch.zeros(POOL + 1, dtype=torch.int32, device="cuda")
     info = SamplingBatchInfo(
+        draft_probs=point_proposals(req, candidates, POOL, VOCAB) if n > 1 else None,
         req_pool_indices=req,
         valid_cache_lengths=offsets,
         vocab_size=VOCAB,
@@ -928,6 +946,7 @@ def test_verify_first_token_marginal_matches_the_target(draft_rank):
     total = iters * MAX_BS
     dev = _chi2_deviate(counts, probs, total)
     assert abs(dev) < 5.0, dev
+    assert counts[probs.argsort(descending=True)[128:]].sum() > 0
     p_draft = probs[draft].item()
     assert (
         abs(accepted / total - p_draft)
@@ -1008,7 +1027,10 @@ def test_fp32_greedy_chain_verify_corrects_with_the_exact_argmax():
                 argmax[i, j - 1] if j <= i else (argmax[i, j - 1] + 1) % VOCAB
             )
     predict, accept = backend.verify(
-        _logits_output(logits.clone()), _info(req), candidates, tree=None
+        _logits_output(logits.clone()),
+        _info(req, drafts=candidates),
+        candidates,
+        tree=None,
     )
     predict, accept = predict.view(MAX_BS, n).cpu(), accept.cpu()
     for i in range(MAX_BS):
@@ -1075,6 +1097,7 @@ def test_fp32_verify_first_token_marginal_matches_the_exact_target():
     candidates[:, 1] = draft
     offsets = torch.zeros(POOL + 1, dtype=torch.int32, device="cuda")
     info = SamplingBatchInfo(
+        draft_probs=point_proposals(req, candidates, POOL, VOCAB) if n > 1 else None,
         req_pool_indices=req,
         valid_cache_lengths=offsets,
         vocab_size=VOCAB,
@@ -1137,6 +1160,7 @@ def test_serving_launches_compile_nothing_after_warm_up(dtype):
     drafts = torch.randint(
         0, REAL_VOCAB, (MAX_BS, MAX_N), dtype=torch.int32, device="cuda"
     )
+    table = point_proposals(req, drafts, POOL, REAL_VOCAB)
     # fp32 kernels warm on the first fp32 launch.
     backend._fused_singular(logits[:1], req[:1], offsets)
     # The same slots 8 bytes past 16-byte alignment, as a mixed round passes its decode rows.
@@ -1153,7 +1177,11 @@ def test_serving_launches_compile_nothing_after_warm_up(dtype):
             for bs in range(1, MAX_BS + 1):
                 backend._fused_singular(logits[:bs], slots[:bs], offsets)
                 backend._fused_multistep(
-                    logits[: bs * MAX_N], slots[:bs], offsets, drafts[:bs]
+                    logits[: bs * MAX_N],
+                    slots[:bs],
+                    offsets,
+                    drafts[:bs],
+                    draft_probs=table,
                 )
 
 
@@ -1187,7 +1215,10 @@ def test_synthetic_length_keeps_the_drafts_then_the_greedy_target(length):
     candidates = torch.randint(0, VOCAB, (MAX_BS, n), dtype=torch.int32, device="cuda")
 
     predict, accept = backend.verify(
-        _logits_output(logits.clone()), _info(req), candidates, tree=None
+        _logits_output(logits.clone()),
+        _info(req, drafts=candidates),
+        candidates,
+        tree=None,
     )
     predict = predict.view(MAX_BS, n).cpu()
     assert accept.tolist() == [length] * MAX_BS
@@ -1219,7 +1250,10 @@ def test_synthetic_full_length_draws_the_verify_bonus_token():
     for backend in (_make_backend(), _make_synthetic_backend(float(n))):
         req = _prepare(backend, [make(f"b{i}") for i in range(MAX_BS)], n=n)
         predict, accept = backend.verify(
-            _logits_output(logits.clone()), _info(req), candidates, tree=None
+            _logits_output(logits.clone()),
+            _info(req, drafts=candidates),
+            candidates,
+            tree=None,
         )
         assert accept.tolist() == [n] * MAX_BS
         outputs.append(predict.view(MAX_BS, n).cpu().clone())
@@ -1250,7 +1284,7 @@ def test_synthetic_stochastic_cutoff_draws_from_its_own_position(length, top_k):
     candidates = torch.randint(0, VOCAB, (MAX_BS, n), dtype=torch.int32, device="cuda")
 
     predict, accept = backend.verify(
-        _logits_output(logits), _info(req), candidates, tree=None
+        _logits_output(logits), _info(req, drafts=candidates), candidates, tree=None
     )
     predict = predict.view(MAX_BS, n).cpu()
     assert accept.tolist() == [length] * MAX_BS
@@ -1273,7 +1307,7 @@ def test_fractional_synthetic_lengths_take_the_floor_or_the_ceiling():
         )
         _, accept = backend.verify(
             _logits_output(_tie_free_logits(MAX_BS * n)),
-            _info(req),
+            _info(req, drafts=candidates),
             candidates,
             tree=None,
         )
@@ -1295,7 +1329,7 @@ def test_synthetic_cuda_graph_replay_matches_eager():
     logits_buf = torch.zeros(MAX_BS * n, VOCAB, device="cuda", dtype=torch.bfloat16)
     cand_buf = torch.zeros(MAX_BS, n, dtype=torch.int32, device="cuda")
     req_buf = torch.zeros(MAX_BS, dtype=torch.int64, device="cuda")
-    info = _info(req_buf)
+    info = _info(req_buf, drafts=cand_buf)
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
         for _ in range(2):
@@ -1312,7 +1346,10 @@ def test_synthetic_cuda_graph_replay_matches_eager():
     logits = _tie_free_logits(MAX_BS * n)
     candidates = torch.randint(0, VOCAB, (MAX_BS, n), dtype=torch.int32, device="cuda")
     e_predict, e_accept = backend.verify(
-        _logits_output(logits.clone()), _info(req), candidates, tree=None
+        _logits_output(logits.clone()),
+        _info(req, drafts=candidates),
+        candidates,
+        tree=None,
     )
     e_predict, e_accept = e_predict.clone(), e_accept.clone()
     assert e_accept.tolist() == [3] * MAX_BS
@@ -1320,6 +1357,7 @@ def test_synthetic_cuda_graph_replay_matches_eager():
     logits_buf.copy_(logits)
     cand_buf.copy_(candidates)
     req_buf.copy_(req)
+    info.draft_probs.copy_(point_proposals(req_buf, cand_buf, POOL, info.vocab_size))
     graph.replay()
     torch.cuda.synchronize()
     torch.testing.assert_close(g_predict.cpu(), e_predict.cpu())
@@ -1338,10 +1376,11 @@ def test_synthetic_launches_compile_nothing_after_warm_up():
     drafts = torch.randint(
         0, REAL_VOCAB, (MAX_BS, MAX_N), dtype=torch.int32, device="cuda"
     )
+    table = point_proposals(req, drafts, POOL, REAL_VOCAB)
     with utils.assert_no_triton_compile(sonic_ops._synthetic_target_kernel):
         for bs in range(1, MAX_BS + 1):
             verified = backend._fused_multistep(
-                logits[: bs * MAX_N], req[:bs], offsets, drafts[:bs]
+                logits[: bs * MAX_N], req[:bs], offsets, drafts[:bs], draft_probs=table
             )
             backend._synthetic_outputs(
                 drafts[:bs], req[:bs], offsets, *verified, row_offset=0

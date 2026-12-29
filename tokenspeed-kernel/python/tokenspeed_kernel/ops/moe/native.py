@@ -22,9 +22,16 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 import torch
 import torch.nn.functional as F
-from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
+from packaging import version
+from tokenspeed_kernel.platform import (
+    ArchVersion,
+    CapabilityRequirement,
+    current_platform,
+)
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import (
     dense_tensor_format,
@@ -82,6 +89,7 @@ def torch_softmax_topk(
     signatures=format_signatures(
         "router_logits", "dense", {torch.float16, torch.bfloat16, torch.float32}
     ),
+    features=frozenset({"logit_bias_space"}),
     priority=Priority.PORTABLE,
 )
 def torch_sigmoid_bias_topk(
@@ -91,16 +99,27 @@ def torch_sigmoid_bias_topk(
     topk: int,
     routed_scaling_factor: float,
     normalize_topk_weights: bool,
+    bias_space: Literal["logit", "score"],
     weights_dtype: torch.dtype = torch.float32,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """PyTorch implementation matching Kimi's existing routing path."""
+    """PyTorch reference for biased-sigmoid routing in score or logit space."""
+    if bias_space not in ("logit", "score"):
+        raise ValueError(f"bias_space must be 'logit' or 'score', got {bias_space!r}")
     scores = router_logits.sigmoid()
-    topk_ids = torch.topk(
-        scores + correction_bias.unsqueeze(0), topk, dim=-1, sorted=False
-    ).indices
+    choice_scores = (
+        router_logits + correction_bias.unsqueeze(0)
+        if bias_space == "logit"
+        else scores + correction_bias.unsqueeze(0)
+    )
+    topk_ids = torch.topk(choice_scores, topk, dim=-1, sorted=False).indices
     topk_weights = scores.gather(1, topk_ids)
     if normalize_topk_weights:
-        topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
+        # As the fused kernels do: an all-underflowed row keeps zero weights
+        # instead of dividing by a zero sum.
+        weights_sum = topk_weights.sum(dim=-1, keepdim=True)
+        topk_weights = topk_weights / torch.where(
+            weights_sum != 0, weights_sum, torch.ones_like(weights_sum)
+        )
     topk_weights = topk_weights * routed_scaling_factor
     return topk_weights.to(weights_dtype), topk_ids.to(torch.int32)
 
@@ -217,3 +236,62 @@ def torch_softmax_bias_topk(
     weights = probs.gather(1, ids) * routed_scaling_factor
     ids = ids.masked_fill(ids >= num_real_experts, -1).to(indices_dtype)
     return weights, ids
+
+
+# One cuBLAS GEMM stores both projections in FP32 (torch >= 2.8: BF16 in, FP32 out).
+_MM_OUT_DTYPE = version.parse(torch.__version__.split("+")[0]) >= version.parse("2.8")
+if _MM_OUT_DTYPE and current_platform().is_nvidia:
+    from tokenspeed_kernel.ops.gemm.flashinfer import BF16_GEMM_MAX_M
+
+    # Past the rows the router and the latent serve with their own small-M kernels.
+    LATENT_ROUTE_INPUT_MIN_TOKENS = BF16_GEMM_MAX_M + 1
+
+    @register_kernel(
+        "moe",
+        "latent_route_input",
+        name="torch_mm_latent_route_input",
+        solution="torch",
+        capability=CapabilityRequirement(
+            min_arch_version=ArchVersion(9, 0),
+            vendors=frozenset({"nvidia"}),
+        ),
+        signatures=frozenset(
+            {
+                format_signature(
+                    hidden_states=dense_tensor_format(torch.bfloat16),
+                    router_weight=dense_tensor_format(torch.bfloat16),
+                    routed_weight=dense_tensor_format(torch.bfloat16),
+                )
+            }
+        ),
+        traits={
+            "tokens_min": frozenset({LATENT_ROUTE_INPUT_MIN_TOKENS}),
+            "inputs_contiguous": frozenset({True}),
+            "weights_packed": frozenset({True}),
+        },
+        priority=Priority.SPECIALIZED,
+    )
+    def torch_mm_latent_route_input(
+        *,
+        hidden_states: torch.Tensor,
+        router_weight: torch.Tensor,
+        routed_weight: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """FP32 router logits and the routed latent from one GEMM over the packed weights.
+
+        The latent rounds once from the FP32 sum, as a BF16-out GEMM does; only
+        the reduction order differs from the separate projections.
+        """
+        from tokenspeed_kernel.ops.moe import packed_projection_weight_view
+        from tokenspeed_kernel.ops.moe._triton.route_split import (
+            split_route_projections,
+        )
+
+        experts = router_weight.shape[0]
+        weight = packed_projection_weight_view(router_weight, routed_weight)
+        if weight is None:
+            raise ValueError(
+                "the router and routed weights must be consecutive rows of one tensor"
+            )
+        out = torch.mm(hidden_states, weight.t(), out_dtype=torch.float32)
+        return split_route_projections(out, experts, hidden_states.dtype)

@@ -29,7 +29,7 @@ import site
 import sys
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
-from functools import cache, lru_cache, wraps
+from functools import cache, cached_property, lru_cache, wraps
 from inspect import signature
 from pathlib import Path
 
@@ -46,6 +46,8 @@ __all__ = [
     "current_platform",
     "max_active_ctas",
     "prepare_cuda_toolkit_env",
+    "prepare_worker_cpu_affinity",
+    "stage_host_tensor_for_copy",
 ]
 
 
@@ -197,6 +199,10 @@ class PlatformInfo:
         return self.vendor == "ascend"
 
     @property
+    def is_ascend_950(self) -> bool:
+        return self.is_npu and self.device_name.startswith("Ascend950")
+
+    @property
     def is_cdna4(self) -> bool:
         return self.is_amd and self.arch_version == ArchVersion(9, 5)
 
@@ -229,13 +235,29 @@ class PlatformInfo:
         return self.is_amd and self.arch_version >= ArchVersion(12, 5)
 
     @property
+    def registered_host_pages_movable(self) -> bool:
+        """Whether host memory registered with the GPU stays movable by the kernel.
+
+        ROCm's KFD tracks registered host memory through HMM without pinning
+        it, so the kernel still migrates its pages (compaction, NUMA
+        balancing); each migration suspends the process's GPU queues while
+        the driver revalidates the whole registration. CUDA pins them.
+        """
+        return self.is_amd
+
+    @cached_property
     def arch(self) -> str:
-        """Short architecture string for cache keys."""
+        """Short architecture string for cache keys (each selection reads it)."""
         return str(self.arch_version)
 
     def register_host_tensor_for_gpu_access(self, tensor: torch.Tensor) -> None:
         """Register host memory that GPU kernels will directly dereference."""
         if tensor.device.type != "cpu" or tensor.numel() == 0:
+            return
+        if self.is_ascend_950:
+            from tokenspeed_kernel_npu import host_memory
+
+            host_memory.register(tensor)
             return
         status = torch.cuda.cudart().cudaHostRegister(
             tensor.data_ptr(), tensor.numel() * tensor.element_size(), 0
@@ -247,6 +269,11 @@ class PlatformInfo:
         """Release a host registration while its backing tensor is still alive."""
         if tensor.device.type != "cpu" or tensor.numel() == 0:
             return
+        if self.is_ascend_950:
+            from tokenspeed_kernel_npu import host_memory
+
+            host_memory.unregister(tensor)
+            return
         status = torch.cuda.cudart().cudaHostUnregister(tensor.data_ptr())
         if int(status) != 0:
             raise RuntimeError(f"cudaHostUnregister failed with {status!s}")
@@ -254,6 +281,10 @@ class PlatformInfo:
     def device_visible_data_ptr(self, tensor: torch.Tensor) -> int:
         """Return a pointer value that is valid to dereference from GPU kernels."""
         ptr = tensor.data_ptr()
+        if self.is_ascend_950 and tensor.device.type == "cpu" and tensor.numel():
+            from tokenspeed_kernel_npu import host_memory
+
+            return host_memory.device_pointer(tensor)
         if self.is_amd and tensor.device.type == "cpu" and tensor.numel() > 0:
             return _hip_host_get_device_pointer(ptr)
         return ptr
@@ -296,6 +327,8 @@ class PlatformInfo:
         if self.is_amd:
             names = {
                 (9, 5): "CDNA4",  # MI350
+                (11, 0): "RDNA3",
+                (11, 5): "RDNA 3.5",
                 (12, 0): "RDNA4",
                 (12, 5): "CDNA5",
             }
@@ -397,6 +430,37 @@ def current_platform() -> PlatformInfo:
     return Platform.get()
 
 
+def stage_host_tensor_for_copy(
+    tensor: torch.Tensor, device: torch.device
+) -> torch.Tensor:
+    """Stage a pageable host tensor in pinned memory before a copy to a GPU.
+
+    HIP pins a pageable source for each copy above 64 KiB (1 MiB in ROCm 7.2),
+    about 2 ms per copy. On AMD this copies the tensor into a pinned buffer
+    that PyTorch's caching host allocator reuses.
+
+    Args:
+        tensor: Source of the upcoming copy.
+        device: Destination device of the upcoming copy.
+
+    Returns:
+        A pinned CPU copy of `tensor` on AMD when `tensor` is a pageable CPU
+        tensor and `device` is not the CPU; otherwise `tensor` unchanged.
+    """
+    if (
+        tensor.device.type != "cpu"
+        or device.type == "cpu"
+        or tensor.is_pinned()
+        or not current_platform().is_amd
+    ):
+        return tensor
+    staged = torch.empty(
+        tensor.shape, dtype=tensor.dtype, device="cpu", pin_memory=True
+    )
+    staged.copy_(tensor)
+    return staged
+
+
 @cache
 def max_active_ctas(kernel) -> int:
     """Return the resident CTAs per SM/CU for a compiled non-cluster kernel.
@@ -446,15 +510,36 @@ def max_active_ctas(kernel) -> int:
     return resident.value
 
 
-_pdl_enabled: bool | None = None
+# Whether PDL is requested: by default, or as last set through
+# ``pdl_enabled(overwrite)``.
+_pdl_requested = True
+# The request resolved on ``_pdl_platform``. It is resolved again whenever the
+# request changes or the current platform is another object, however the
+# platform was swapped (``Platform.override``/``reset`` or a test assigning
+# ``Platform._instance``), so a value never outlives its platform.
+_pdl_enabled = False
+_pdl_platform: PlatformInfo | None = None
 
 
 def pdl_enabled(overwrite: bool | None = None) -> bool:
-    global _pdl_enabled
+    """Whether kernels launch with PDL by default.
+
+    Args:
+        overwrite: When not None, requests (True) or declines (False) PDL from
+            now on, replacing the default request to use it.
+
+    Returns:
+        Whether PDL is requested and the current platform supports it (NVIDIA
+        Hopper or newer).
+    """
+    global _pdl_requested, _pdl_enabled, _pdl_platform
+    platform = current_platform()
     if overwrite is not None:
-        _pdl_enabled = bool(overwrite) and current_platform().is_hopper_plus
-    elif _pdl_enabled is None:
-        _pdl_enabled = current_platform().is_hopper_plus
+        _pdl_requested = bool(overwrite)
+        _pdl_platform = None
+    if platform is not _pdl_platform:
+        _pdl_enabled = _pdl_requested and platform.is_hopper_plus
+        _pdl_platform = platform
     return _pdl_enabled
 
 
@@ -602,6 +687,8 @@ def _detect_rocm_platform() -> PlatformInfo:
     # Map supported AMD architectures.
     arch_map = {
         "gfx950": ArchVersion(9, 5),  # MI350
+        "gfx1100": ArchVersion(11, 0),  # RDNA3
+        "gfx1151": ArchVersion(11, 5),  # Strix Halo
         "gfx1201": ArchVersion(12, 0),  # RDNA4
         "gfx1250": ArchVersion(12, 5),
     }
@@ -636,8 +723,8 @@ def _detect_rocm_platform() -> PlatformInfo:
 
 def _get_rocm_sm_features(arch: str) -> frozenset[str]:
     """Determine ROCm SM features from architecture."""
-    # gfx1201 uses portable kernels. Do not advertise CDNA matrix/async-copy
-    # capabilities until the corresponding implementations support RDNA4.
+    # RDNA uses portable kernels. Keep CDNA matrix and async-copy features
+    # restricted to architectures supported by those implementations.
     features: set[str] = set()
 
     if arch in ("gfx950", "gfx1250"):
@@ -745,8 +832,10 @@ def _detect_rocm_interconnect() -> InterconnectInfo | None:
         return None
 
 
-def _detect_cuda_numa_cpu_affinity() -> tuple[tuple[int, ...], ...]:
-    """Return NUMA-local CPU IDs per visible CUDA device using NVML."""
+def _detect_cuda_numa_cpu_affinity(
+    device_ids: tuple[int, ...] | None = None,
+) -> tuple[tuple[int, ...], ...]:
+    """Return NVML CPU masks in requested visible-ordinal order (all by default)."""
     nvml_initialized = False
     try:
         import pynvml
@@ -764,23 +853,33 @@ def _detect_cuda_numa_cpu_affinity() -> tuple[tuple[int, ...], ...]:
             return ()
 
         affinities: list[tuple[int, ...]] = []
-        for device_id in range(device_count):
-            props = torch.cuda.get_device_properties(device_id)
-            pci_bus_id = (
-                f"{props.pci_domain_id:08X}:{props.pci_bus_id:02X}:"
-                f"{props.pci_device_id:02X}.0"
-            )
-            handle = pynvml.nvmlDeviceGetHandleByPciBusId(pci_bus_id)
-            masks = pynvml.nvmlDeviceGetCpuAffinity(
-                handle, math.ceil(cpu_count / c_ulong_bits)
-            )
-            affinities.append(
-                tuple(
-                    cpu
-                    for cpu in range(cpu_count)
-                    if masks[cpu // c_ulong_bits] & (1 << (cpu % c_ulong_bits))
+        visible_ids = range(device_count) if device_ids is None else device_ids
+        for device_id in visible_ids:
+            if not 0 <= device_id < device_count:
+                affinities.append(())
+                continue
+            try:
+                props = torch.cuda.get_device_properties(device_id)
+                pci_bus_id = (
+                    f"{props.pci_domain_id:08X}:{props.pci_bus_id:02X}:"
+                    f"{props.pci_device_id:02X}.0"
                 )
-            )
+                handle = pynvml.nvmlDeviceGetHandleByPciBusId(pci_bus_id)
+                masks = pynvml.nvmlDeviceGetCpuAffinity(
+                    handle, math.ceil(cpu_count / c_ulong_bits)
+                )
+                affinities.append(
+                    tuple(
+                        cpu
+                        for cpu in range(cpu_count)
+                        if masks[cpu // c_ulong_bits] & (1 << (cpu % c_ulong_bits))
+                    )
+                )
+            except Exception as exc:
+                logger.warning(
+                    f"Cannot read CPU affinity for visible GPU {device_id}: {exc}"
+                )
+                affinities.append(())
     except Exception as e:
         logger.warning(f"NVML failed to query NUMA affinity: {e!s}")
         return ()
@@ -863,6 +962,13 @@ def _check_nvlink_available() -> bool:
 def _get_hip_runtime():
     lib_name = "libamdhip64.so"
     candidates = []
+    # Prefer the copy the process already mapped (torch's), so the ctypes
+    # handle shares torch's HIP state instead of loading a second runtime.
+    with open("/proc/self/maps") as maps:
+        for line in maps:
+            if lib_name in line:
+                candidates.append(line.split()[-1])
+                break
     torch_hip_path = Path(torch.__file__).resolve().parent / "lib" / lib_name
     if torch_hip_path.exists():
         candidates.append(str(torch_hip_path))
@@ -912,10 +1018,15 @@ def _hip_host_get_device_pointer(host_ptr: int) -> int:
 
 
 def prepare_npu_worker_cpu_affinity(
-    device_ids: tuple[int, ...], reserve_percent: int
+    device_ids: tuple[int, ...],
+    reserve_percent: int,
+    *,
+    topology_path: str | None,
 ) -> Callable[[int], contextlib.AbstractContextManager[None]]:
     """Plan CPU masks for the given visible NPU IDs and reserve percentage.
 
+    Pass None for automatic placement or a path to exact CPU lists keyed by
+    visible NPU ID. A blank path also selects automatic placement.
     The returned callable takes a device ID and binds CPUs for one spawn.
 
     Import the NPU backend only for the NPU launcher; CUDA/ROCm keep their
@@ -923,4 +1034,43 @@ def prepare_npu_worker_cpu_affinity(
     """
     from tokenspeed_kernel_npu.cpu_affinity import prepare_worker_cpu_affinity
 
-    return prepare_worker_cpu_affinity(device_ids, reserve_percent)
+    return prepare_worker_cpu_affinity(
+        device_ids, reserve_percent, topology_path=topology_path
+    )
+
+
+def worker_cpus_unrestricted() -> bool:
+    """Whether this thread may run on every online CPU, the condition under
+    which an NVIDIA launcher places its workers (no taskset or cpuset)."""
+    from tokenspeed_kernel._nvidia_worker_affinity import launcher_cpus_unrestricted
+
+    return launcher_cpus_unrestricted()
+
+
+def prepare_worker_cpu_affinity(
+    device: str,
+    device_ids: tuple[int, ...],
+    *,
+    stop_requested: Callable[[], bool] | None = None,
+) -> Callable[[int], contextlib.AbstractContextManager[int | None]] | None:
+    """Return a spawn context factory for the local visible device IDs, or None to inherit.
+
+    A shutdown request interrupts the GPU topology probe before rank creation.
+    The context yields the device's host NUMA node as the worker's device order
+    sees it, or None where the platform reports none.
+    """
+    if device == "npu":
+        from tokenspeed_kernel_npu.cpu_affinity import prepare_worker_affinity_from_env
+
+        return prepare_worker_affinity_from_env(device_ids)
+    if device == "cuda" and torch.version.cuda and not torch.version.hip:
+        from tokenspeed_kernel._nvidia_worker_affinity import (
+            prepare_nvidia_worker_affinity,
+        )
+
+        return prepare_nvidia_worker_affinity(device_ids, stop_requested=stop_requested)
+    if device == "cuda" and torch.version.hip:
+        from tokenspeed_kernel._amd_worker_affinity import prepare_amd_worker_affinity
+
+        return prepare_amd_worker_affinity(device_ids, stop_requested=stop_requested)
+    return None

@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """CPU-only coverage for MXFP4 quantization metadata."""
 
 from __future__ import annotations
@@ -395,6 +415,37 @@ def test_preprocess_mxfp4_checkpoint_weights_without_overrides(monkeypatch) -> N
     torch.testing.assert_close(shared, torch.ones(2, 32, dtype=torch.bfloat16))
     # An MLP the checkpoint keeps in BF16 loads as-is.
     assert out["model.layers.0.mlp.down_proj.weight"] is bf16
+
+
+def test_preprocess_mxfp4_checkpoint_weights_copies_the_tensor_that_waits(
+    monkeypatch,
+) -> None:
+    """A stream owns each tensor only until the next one is requested."""
+    _mock_platform(monkeypatch, is_amd=True)
+    quant_config = Mxfp4Config.from_config(
+        _amd_quark_mxfp4_config({"dtype": "fp8_e4m3"})
+    )
+    module = "model.layers.1.block_sparse_moe.shared_experts.up_proj"
+
+    def stream():
+        for name, tensor in (
+            (f"{module}.weight_scale", torch.full((2, 1), 127, dtype=torch.uint8)),
+            (f"{module}.weight", torch.full((2, 16), 0x22, dtype=torch.uint8)),
+        ):
+            yield name, tensor
+            tensor.zero_()  # The stream reuses the memory.
+
+    out = dict(
+        preprocess_mxfp4_checkpoint_weights(
+            stream(),
+            quant_config,
+            dequantize_mxfp4_module=lambda module: ".shared_experts." in module,
+        )
+    )
+
+    torch.testing.assert_close(
+        out[f"{module}.weight"], torch.ones(2, 32, dtype=torch.bfloat16)
+    )
 
 
 def test_preprocess_mxfp4_checkpoint_weights_reports_unpaired_dequant_modules(

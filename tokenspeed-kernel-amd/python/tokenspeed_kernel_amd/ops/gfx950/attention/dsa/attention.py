@@ -32,7 +32,6 @@ from tokenspeed_kernel_amd.ops.gfx950._xcd import _remap_xcd
 from tokenspeed_kernel_amd.ops.gfx950.attention._common import select_kv_splits
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.tile128 import (
     _attend_tile,
-    _gather_kv_tile,
     _klora_gather_layout,
     _klora_shared_layout,
     _krope_gather_layout,
@@ -83,8 +82,6 @@ _PROJECTED_TILE32_SPLIT_CTAS = 256
 
 @gluon.constexpr_function
 def _value_layout(
-    BLOCK_TOPK: gl.constexpr,
-    BLOCK_V: gl.constexpr,
     NUM_WARPS: gl.constexpr,
 ):
     return gl.BlockedLayout([1, 1], [1, 64], [NUM_WARPS, 1], [1, 0])
@@ -98,6 +95,49 @@ def _value_output_layout(BLOCK_H: gl.constexpr):
         reg_bases=[[0, 1], [0, 2], [0, 16]],
         lane_bases=[[1, 0], [2, 0], [4, 0], [8, 0], [0, 4], [0, 8]],
         warp_bases=[[0, 32], [0, 64]],
+        block_bases=[],
+        shape=[BLOCK_H, 128],
+    )
+
+
+@gluon.constexpr_function
+def _fp8_qlora_shared_layout(BLOCK_H, D_V):
+    """The FP8 query's 512-byte head rows, heads h and h + 8 adjacent and a
+    32-byte pad after each pair (one copy instruction's 1 KB). The score
+    product reads 16 bytes of all 16 heads at a time; these fall in distinct
+    banks, where consecutive heads two to a pad share them."""
+    assert BLOCK_H == 16 and D_V == 512
+    dim_bases = [[0, 1 << b] for b in range(D_V.bit_length() - 1)]
+    head_bases = [[8, 0], [1, 0], [2, 0], [4, 0]]
+    return gl.PaddedSharedLayout(
+        [[2 * D_V, 32]], dim_bases + head_bases, [], [BLOCK_H, D_V]
+    )
+
+
+@gluon.constexpr_function
+def _fp8_qlora_copy_layout(BLOCK_H, D_V):
+    """Registers of the query copy matching ``_fp8_qlora_shared_layout``: 16
+    bytes a lane, 32 lanes a head, lanes 32-63 head h + 8, the four waves
+    heads h + 1..3, head h + 4 in registers."""
+    assert BLOCK_H == 16 and D_V == 512
+    return gl.DistributedLinearLayout(
+        reg_bases=[[0, 1], [0, 2], [0, 4], [0, 8], [4, 0]],
+        lane_bases=[[0, 16], [0, 32], [0, 64], [0, 128], [0, 256], [8, 0]],
+        warp_bases=[[1, 0], [2, 0]],
+        block_bases=[],
+        shape=[BLOCK_H, D_V],
+    )
+
+
+@gluon.constexpr_function
+def _wave_heads_output_layout(BLOCK_H: gl.constexpr):
+    """Each wave owns 16 heads and all 128 columns of a phase: the
+    ordinary-register twin of the [4, 1] value-product MFMA layout."""
+
+    return gl.DistributedLinearLayout(
+        reg_bases=[[0, 1], [0, 2], [0, 16], [0, 32], [0, 64]],
+        lane_bases=[[1, 0], [2, 0], [4, 0], [8, 0], [0, 4], [0, 8]],
+        warp_bases=[[16, 0], [32, 0]],
         block_bases=[],
         shape=[BLOCK_H, 128],
     )
@@ -305,15 +345,26 @@ def _dsa_value_4x128(
 
 
 @gluon.jit
-def _dsa_online_softmax(scores, valid, mask_h, m_i, l_i, scale):
-    """Update the shared online softmax, including empty selected rows."""
+def _dsa_online_softmax(
+    scores, valid, mask_h, m_i, l_i, scale, HALF_SUMS: gl.constexpr
+):
+    """Update the shared online softmax, including empty selected rows.
+    With ``HALF_SUMS`` a row sums each 16-key half first and then adds the two
+    halves: the order of a layout whose waves split 32 keys."""
 
     scores = gl.where(valid[None, :] & mask_h[:, None], scores * scale, -float("inf"))
     m_new = gl.maximum(m_i, gl.max(scores, axis=1))
     safe_m_new = gl.where(m_new > -float("inf"), m_new, 0.0)
     alpha = gl.exp(m_i - safe_m_new)
     probs = gl.exp(scores - safe_m_new[:, None])
-    l_new = alpha * l_i + gl.sum(probs, axis=1)
+    if HALF_SUMS:
+        rows: gl.constexpr = probs.shape[0]
+        cols: gl.constexpr = probs.shape[1]
+        halves = gl.sum(gl.reshape(probs, [rows, 2, cols // 2]), axis=2)
+        row_sum = gl.convert_layout(gl.sum(halves, axis=1), l_i.type.layout)
+        l_new = alpha * l_i + row_sum
+    else:
+        l_new = alpha * l_i + gl.sum(probs, axis=1)
     return probs, alpha, m_new, l_new
 
 
@@ -352,10 +403,17 @@ def _dsa_store_output(
     else:
         o_row = o_base + offs_h[:, None].to(tl.int64) * stride_o_h
     mask = (offs_h < num_heads)[:, None]
-    acc0 = gl.where(valid, acc0 / safe_l_i[:, None], 0.0)
-    acc1 = gl.where(valid, acc1 / safe_l_i[:, None], 0.0)
-    acc2 = gl.where(valid, acc2 / safe_l_i[:, None], 0.0)
-    acc3 = gl.where(valid, acc3 / safe_l_i[:, None], 0.0)
+    if out.dtype.element_ty == gl.float32:
+        inverse_l_i = gl.div_rn(1.0, safe_l_i)[:, None]
+        acc0 = gl.where(valid, acc0 * inverse_l_i, 0.0)
+        acc1 = gl.where(valid, acc1 * inverse_l_i, 0.0)
+        acc2 = gl.where(valid, acc2 * inverse_l_i, 0.0)
+        acc3 = gl.where(valid, acc3 * inverse_l_i, 0.0)
+    else:
+        acc0 = gl.where(valid, acc0 / safe_l_i[:, None], 0.0)
+        acc1 = gl.where(valid, acc1 / safe_l_i[:, None], 0.0)
+        acc2 = gl.where(valid, acc2 / safe_l_i[:, None], 0.0)
+        acc3 = gl.where(valid, acc3 / safe_l_i[:, None], 0.0)
     gl.amd.cdna4.buffer_store(
         stored_value=acc0.to(out.dtype.element_ty),
         ptr=out,
@@ -408,8 +466,29 @@ def _kv_needs_wide_offsets(kv: torch.Tensor) -> bool:
     return (last + 1) * kv.element_size() >= 2**32
 
 
-# The split count and LSE strides follow the batch; output strides stay 16-aligned.
+def _dense_launch_metadata(grid, kernel, args):
+    """Count a full selection per head group and one query per split."""
+    rows, groups, splits = grid
+    heads, topk = args["num_heads"], args["TOPK"]
+    width = args["D_V"] + (args["D_ROPE"] if args["HAS_ROPE"] else 0)
+    kv_bytes = rows * groups * topk * (width * args["kv"].element_size() + 4)
+    head_bytes = (
+        width * args["q"].element_size() + args["D_V"] * args["out"].element_size()
+    )
+    if args["SPLIT_KV"] or args["STORE_LSE"]:
+        head_bytes += 4
+    return {
+        "name": kernel.name,
+        "flops": 2 * rows * heads * topk * (width + args["D_V"]),
+        "bytes": kv_bytes + rows * heads * splits * head_bytes,
+    }
+
+
+# The split count and LSE strides follow the batch; output strides stay
+# 16-aligned. A mixed batch's decode rows read their top-k rows from its
+# first decode row on, at any offset of the forward's workspace.
 @gluon.jit(
+    launch_metadata=_dense_launch_metadata,
     do_not_specialize=(
         "stride_lse_t",
         "stride_lse_h",
@@ -418,7 +497,8 @@ def _kv_needs_wide_offsets(kv: torch.Tensor) -> bool:
         "stride_o_r",
         "stride_lse_r",
         "split_tiles",
-    )
+    ),
+    do_not_specialize_on_alignment=("topk_indices", "topk_lens"),
 )
 def _dsa_dense_mfma_kv_kernel(
     q,
@@ -484,13 +564,18 @@ def _dsa_dense_mfma_kv_kernel(
     SHARED_INTERVAL: gl.constexpr = 1024 if NATIVE_FP8 else 512
     SHARED_PADDING: gl.constexpr = 32 if NATIVE_FP8 else 16
     KV_STAGES: gl.constexpr = 1 if CONVERT_INPUTS else 2
-    # Split selected keys across the four waves and retain that ownership
-    # through softmax and the probability store.
+    # 16 heads: split selected keys across the four waves and retain that
+    # ownership through softmax and the probability store. Four waves cover
+    # 64 key columns, so two of them repeat the score products of a 32-key
+    # tile. 64 heads: each wave owns 16 heads and all keys instead, so no
+    # score product repeats and the softmax stays inside the wave.
+    gl.static_assert(BLOCK_H == 16 or BLOCK_H == 64)
+    WAVE_HEADS: gl.constexpr = BLOCK_H == 64
     mfma_qk: gl.constexpr = gl.amd.cdna4.AMDMFMALayout(
         version=4,
         instr_shape=[16, 16, instr_k],
         transposed=True,
-        warps_per_cta=[1, 4],
+        warps_per_cta=[4, 1] if WAVE_HEADS else [1, 4],
     )
     mfma_s: gl.constexpr = gl.amd.cdna4.AMDMFMALayout(
         version=4,
@@ -504,25 +589,23 @@ def _dsa_dense_mfma_kv_kernel(
         version=4,
         instr_shape=[16, 16, instr_k],
         transposed=True,
-        warps_per_cta=[1, 4],
-        # Each wave owns two adjacent 16-column value-product tiles.
-        tiles_per_warp=[1, 2],
+        warps_per_cta=[4, 1] if WAVE_HEADS else [1, 4],
+        # Each wave owns two adjacent 16-column value-product tiles, or all
+        # eight of its own heads.
+        tiles_per_warp=[1, 8] if WAVE_HEADS else [1, 2],
     )
 
-    _qlora_tpw_k: gl.constexpr = min(64, D_V // INPUT_VEC)
-    _qlora_tpw_m: gl.constexpr = 64 // _qlora_tpw_k
-    blk_qlora: gl.constexpr = gl.BlockedLayout(
-        size_per_thread=[1, INPUT_VEC],
-        threads_per_warp=[_qlora_tpw_m, _qlora_tpw_k],
-        warps_per_cta=[4, 1],
-        order=[1, 0],
-    )
     # This ordinary-register layout is linearly identical to the [1, 4]
     # value-product MFMA layout above. Lane[0:4] select the 16 heads,
     # lane[4:6] select four-column fragments, and each wave owns one disjoint
     # 32-column partition. Keeping this as a non-MFMA encoding makes the four
     # persistent output fragments ordinary VGPR values across the key loop.
-    blk_out_phase: gl.constexpr = _value_output_layout(BLOCK_H)
+    # With 64 heads, the twin layout gives each wave its own 16 heads.
+    blk_out_phase: gl.constexpr = (
+        _wave_heads_output_layout(BLOCK_H)
+        if WAVE_HEADS
+        else _value_output_layout(BLOCK_H)
+    )
     _qrope_tpw_k: gl.constexpr = min(64, D_ROPE // INPUT_VEC)
     _qrope_tpw_m: gl.constexpr = 64 // _qrope_tpw_k
     blk_qrope: gl.constexpr = gl.BlockedLayout(
@@ -530,14 +613,6 @@ def _dsa_dense_mfma_kv_kernel(
         threads_per_warp=[_qrope_tpw_m, _qrope_tpw_k],
         warps_per_cta=[4, 1],
         order=[1, 0],
-    )
-    _klora_tpw_m: gl.constexpr = min(64, D_V // INPUT_VEC)
-    _klora_tpw_n: gl.constexpr = 64 // _klora_tpw_m
-    blk_klora: gl.constexpr = gl.BlockedLayout(
-        size_per_thread=[INPUT_VEC, 1],
-        threads_per_warp=[_klora_tpw_m, _klora_tpw_n],
-        warps_per_cta=[1, 4],
-        order=[0, 1],
     )
     _krope_tpw_m: gl.constexpr = min(64, D_ROPE // ROPE_LOAD_VEC)
     _krope_tpw_n: gl.constexpr = 64 // _krope_tpw_m
@@ -547,24 +622,52 @@ def _dsa_dense_mfma_kv_kernel(
         warps_per_cta=[1, 4],
         order=[0, 1],
     )
-    sh_qlora: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[SHARED_INTERVAL, SHARED_PADDING]],
-        [BLOCK_H, D_V],
-        [1, 0],
-    )
+    if NATIVE_FP8:
+        # One copy instruction fills a pair of 512-byte rows: query heads h
+        # and h + 8, or keys c and c + 16 (tile128's order), with a 32-byte
+        # pad after each pair. The 16x16 score product's operand reads (16
+        # bytes of 16 heads or keys) then fall in distinct banks, where
+        # consecutive rows two to a pad share them.
+        blk_qlora: gl.constexpr = _fp8_qlora_copy_layout(BLOCK_H, D_V)
+        sh_qlora: gl.constexpr = _fp8_qlora_shared_layout(BLOCK_H, D_V)
+        blk_klora: gl.constexpr = _klora_gather_layout(D_V, TILE_K)
+        sh_klora: gl.constexpr = _klora_shared_layout(D_V, TILE_K, 32)
+    else:
+        _qlora_tpw_k: gl.constexpr = min(64, D_V // INPUT_VEC)
+        blk_qlora: gl.constexpr = gl.BlockedLayout(
+            size_per_thread=[1, INPUT_VEC],
+            threads_per_warp=[64 // _qlora_tpw_k, _qlora_tpw_k],
+            warps_per_cta=[4, 1],
+            order=[1, 0],
+        )
+        sh_qlora: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+            [[SHARED_INTERVAL, SHARED_PADDING]],
+            [BLOCK_H, D_V],
+            [1, 0],
+        )
+        _klora_tpw_m: gl.constexpr = min(64, D_V // INPUT_VEC)
+        blk_klora: gl.constexpr = gl.BlockedLayout(
+            size_per_thread=[INPUT_VEC, 1],
+            threads_per_warp=[_klora_tpw_m, 64 // _klora_tpw_m],
+            warps_per_cta=[1, 4],
+            order=[0, 1],
+        )
+        sh_klora: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+            [[SHARED_INTERVAL, SHARED_PADDING]],
+            [D_V, TILE_K],
+            [0, 1],
+        )
     sh_qrope: gl.constexpr = gl.SwizzledSharedLayout(
         vec=INPUT_VEC,
         per_phase=2,
         max_phase=8,
         order=[1, 0],
     )
-    sh_klora: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[SHARED_INTERVAL, SHARED_PADDING]],
-        [D_V, TILE_K],
-        [0, 1],
-    )
+    # A 16-byte pad after each probability row: the rows that one store or
+    # PV operand read covers (16 heads at the same keys) then fall in
+    # distinct banks, where unpadded rows 64 or 128 bytes apart share them.
     sh_probs: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[SHARED_INTERVAL, SHARED_PADDING]],
+        [[TILE_K, 16 if NATIVE_FP8 else 8]],
         [BLOCK_H, TILE_K],
         [1, 0],
     )
@@ -932,7 +1035,7 @@ def _dsa_dense_mfma_kv_kernel(
         )
         mask_h_mma = offs_h_mma < num_heads
         probs, alpha, m_new, l_new = _dsa_online_softmax(
-            scores, valid_mma, mask_h_mma, m_i, l_i, scale
+            scores, valid_mma, mask_h_mma, m_i, l_i, scale, WAVE_HEADS
         )
 
         acc0, acc1, acc2, acc3 = _dsa_value_4x128(
@@ -1034,7 +1137,7 @@ def _dsa_dense_mfma_kv_kernel(
     )
     mask_h_mma = offs_h_mma < num_heads
     probs, alpha, m_new, l_new = _dsa_online_softmax(
-        scores, valid_mma, mask_h_mma, m_i, l_i, scale
+        scores, valid_mma, mask_h_mma, m_i, l_i, scale, WAVE_HEADS
     )
 
     acc0, acc1, acc2, acc3 = _dsa_value_4x128(
@@ -1373,7 +1476,7 @@ def _dsa_sparse_prefill_fp8_kernel(
         )
         scores = gl.amd.cdna4.mfma(q_rope_dot, smem_krope.load(dot_krope_b), scores)
         probs, alpha, m_i, l_i = _dsa_online_softmax(
-            scores, valid_mma, mask_h_mma, m_i, l_i, scale
+            scores, valid_mma, mask_h_mma, m_i, l_i, scale, False
         )
         acc0, acc1, acc2, acc3 = _dsa_value_4x128(
             smem_probs,
@@ -1540,6 +1643,8 @@ def _gather_selected(
     )
 
 
+# A mixed batch's decode rows read their top-k rows from its first decode
+# row on, at any offset of the forward's workspace.
 @gluon.jit(
     launch_metadata=_sparse_decode_launch_metadata,
     do_not_specialize=(
@@ -1547,7 +1652,10 @@ def _gather_selected(
         "stride_lse_h",
         "stride_lse_s",
         "num_kv_splits",
+        "stride_lse_r",
+        "split_tiles",
     ),
+    do_not_specialize_on_alignment=("topk_indices", "topk_lens"),
 )
 def _dsa_sparse_decode_fp8_kernel(
     q,
@@ -1572,6 +1680,14 @@ def _dsa_sparse_decode_fp8_kernel(
     # Bytes of the KV pool the gather's buffer descriptor admits, as the bits
     # of an unsigned 32-bit value (0 with KV_INT64).
     kv_bytes: tl.int32,
+    # With Q_LOCAL_HEADS a rank-major query writes DCP records: head
+    # r * Q_LOCAL_HEADS + h sits at rank r's stride (query, output and LSE),
+    # and a row splits only into as many parts as its live tiles fill
+    # split_tiles each (at most num_kv_splits); split 0 is the record.
+    stride_q_r: tl.int64,
+    stride_o_r: tl.int64,
+    stride_lse_r: tl.int64,
+    split_tiles: tl.int32,
     TOPK: gl.constexpr,
     BLOCK_H: gl.constexpr,
     TILE_K: gl.constexpr,
@@ -1582,6 +1698,7 @@ def _dsa_sparse_decode_fp8_kernel(
     KV_STAGES: gl.constexpr,
     KV_INT64: gl.constexpr,
     NUM_XCDS: gl.constexpr,
+    Q_LOCAL_HEADS: gl.constexpr,
 ):
     """Native-FP8 sparse MLA decode with 64 RoPE dims in 128-key tiles: the
     union-tile prefill core's products (``tile128._attend_tile``) over each
@@ -1598,9 +1715,15 @@ def _dsa_sparse_decode_fp8_kernel(
     ``KV_STAGES = 2`` gathers tile ``t + 1`` while tile ``t``'s products run
     (one program a CU: its LDS holds both stages); one stage leaves room for
     two programs a CU.
+
+    With ``Q_LOCAL_HEADS`` (a KVP rank's decode over a rank-major query
+    gather) every split stores its normalized partial and natural-log LSE as
+    a DCP record (``SPLIT_KV``); a row splits only as its live tiles fill
+    ``split_tiles`` each, so a one-split row's record is final.
     """
     PHASE: gl.constexpr = 128
     gl.static_assert(BLOCK_H == 32)
+    gl.static_assert((Q_LOCAL_HEADS == 0) | SPLIT_KV)
     gl.static_assert(D_V == 4 * PHASE)
     gl.static_assert((KV_STAGES == 1) | (KV_STAGES == 2))
     mfma: gl.constexpr = gl.amd.cdna4.AMDMFMALayout(
@@ -1611,7 +1734,7 @@ def _dsa_sparse_decode_fp8_kernel(
     dot_q: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=mfma, k_width=16)
     blk_klora: gl.constexpr = _klora_gather_layout(D_V, TILE_K)
     blk_krope: gl.constexpr = _krope_gather_layout(D_ROPE, TILE_K)
-    sh_klora: gl.constexpr = _klora_shared_layout(D_V, TILE_K)
+    sh_klora: gl.constexpr = _klora_shared_layout(D_V, TILE_K, 16)
     sh_krope: gl.constexpr = _krope_shared_layout(D_ROPE, TILE_K)
     sh_probs: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
         [[TILE_K, 8]], [BLOCK_H, TILE_K], [1, 0]
@@ -1637,8 +1760,17 @@ def _dsa_sparse_decode_fp8_kernel(
     valid_len = gl.minimum(gl.maximum(gl.load(topk_lens + token_idx), 0), TOPK)
     total_tiles = gl.cdiv(valid_len, TILE_K)
     if SPLIT_KV:
-        tile_start = (split_idx * total_tiles) // num_kv_splits
-        tile_end = ((split_idx + 1) * total_tiles) // num_kv_splits
+        if Q_LOCAL_HEADS:
+            row_splits = gl.minimum(
+                num_kv_splits, gl.maximum(gl.cdiv(total_tiles, split_tiles), 1)
+            )
+            # Before any load or copy: nothing may be in flight.
+            if split_idx >= row_splits:
+                return
+        else:
+            row_splits = num_kv_splits
+        tile_start = (split_idx * total_tiles) // row_splits
+        tile_end = ((split_idx + 1) * total_tiles) // row_splits
     else:
         tile_start = 0
         tile_end = total_tiles
@@ -1657,7 +1789,16 @@ def _dsa_sparse_decode_fp8_kernel(
     offs_m_q = gl.arange(0, BLOCK_H, layout=gl.SliceLayout(1, dot_q))
     head_q = hg_offset + offs_m_q
     mask_m_q = head_q < num_heads
-    q_row_offs = token_idx.to(tl.int64) * stride_q_t + head_q.to(tl.int64) * stride_q_h
+    if Q_LOCAL_HEADS:
+        q_row_offs = (
+            (head_q // Q_LOCAL_HEADS).to(tl.int64) * stride_q_r
+            + token_idx.to(tl.int64) * stride_q_t
+            + (head_q % Q_LOCAL_HEADS).to(tl.int64) * stride_q_h
+        )
+    else:
+        q_row_offs = (
+            token_idx.to(tl.int64) * stride_q_t + head_q.to(tl.int64) * stride_q_h
+        )
     # The row's first head: what an empty slot's 64-bit gather reads.
     q_fallback = token_idx.to(tl.int64) * stride_q_t
     q0 = _q_operand(q, q_row_offs, mask_m_q, 0, dot_q, PHASE)
@@ -1797,10 +1938,24 @@ def _dsa_sparse_decode_fp8_kernel(
     # Rows (or splits) without a live key store zeros and LSE -inf.
     head_m = hg_offset + gl.arange(0, BLOCK_H, layout=row_layout)
     mask_m = head_m < num_heads
-    o_row = token_idx.to(tl.int64) * stride_o_t + head_m.to(tl.int64) * stride_o_h
-    lse_offs = (
-        token_idx.to(tl.int64) * stride_lse_t + head_m.to(tl.int64) * stride_lse_h
-    )
+    if Q_LOCAL_HEADS:
+        rank_m = (head_m // Q_LOCAL_HEADS).to(tl.int64)
+        local_m = (head_m % Q_LOCAL_HEADS).to(tl.int64)
+        o_row = (
+            rank_m * stride_o_r
+            + token_idx.to(tl.int64) * stride_o_t
+            + local_m * stride_o_h
+        )
+        lse_offs = (
+            rank_m * stride_lse_r
+            + token_idx.to(tl.int64) * stride_lse_t
+            + local_m * stride_lse_h
+        )
+    else:
+        o_row = token_idx.to(tl.int64) * stride_o_t + head_m.to(tl.int64) * stride_o_h
+        lse_offs = (
+            token_idx.to(tl.int64) * stride_lse_t + head_m.to(tl.int64) * stride_lse_h
+        )
     if SPLIT_KV:
         o_row += split_idx.to(tl.int64) * stride_o_s
         lse_offs += split_idx.to(tl.int64) * stride_lse_s
@@ -1830,7 +1985,6 @@ def _dsa_dense_mfma_reduce_kernel(
     lse_out,
     stride_po_t,
     stride_po_h,
-    stride_po_s,
     stride_lse_t,
     stride_lse_h,
     stride_lse_s,
@@ -1903,7 +2057,9 @@ def _dsa_dense_mfma_reduce_kernel(
         "topk_width",
         "tile_k",
         "split_tiles",
-    )
+    ),
+    # A mixed batch hands the decode rows' lengths at any row offset.
+    do_not_specialize_on_alignment=("topk_lens",),
 )
 def _dsa_dense_mfma_records_reduce_kernel(
     records,
@@ -2194,7 +2350,8 @@ def _dsa_dense_mfma_reduce_project_kernel(
     )
 
     # Row s * BLOCK_T + t holds split s of token t0 + t.
-    p_copy: gl.constexpr = gl.BlockedLayout([1, 8], [1, 64], [NUM_WARPS, 1], [1, 0])
+    p_vec: gl.constexpr = 128 // partial_out.dtype.element_ty.primitive_bitwidth
+    p_copy: gl.constexpr = gl.BlockedLayout([1, p_vec], [1, 64], [NUM_WARPS, 1], [1, 0])
     smem_p = gl.allocate_shared_memory(
         partial_out.dtype.element_ty, [MAX_SPLITS * BLOCK_T, D_V], flat
     )
@@ -2381,7 +2538,7 @@ def _dsa_dense_kv_kernel(
     token = gl.program_id(0)
     head = gl.program_id(1)
     v_block = gl.program_id(2)
-    layout: gl.constexpr = _value_layout(BLOCK_TOPK, BLOCK_V, gl.num_warps())
+    layout: gl.constexpr = _value_layout(gl.num_warps())
     topk_offsets = gl.arange(0, BLOCK_TOPK, layout=gl.SliceLayout(1, layout))
     v_offsets = v_block * BLOCK_V + gl.arange(
         0, BLOCK_V, layout=gl.SliceLayout(0, layout)
@@ -2484,7 +2641,7 @@ def _dsa_packed_kv_kernel(
     token = gl.program_id(0)
     head = gl.program_id(1)
     v_block = gl.program_id(2)
-    layout: gl.constexpr = _value_layout(BLOCK_TOPK, BLOCK_V, gl.num_warps())
+    layout: gl.constexpr = _value_layout(gl.num_warps())
     topk_offsets = gl.arange(0, BLOCK_TOPK, layout=gl.SliceLayout(1, layout))
     v_offsets = v_block * BLOCK_V + gl.arange(
         0, BLOCK_V, layout=gl.SliceLayout(0, layout)
@@ -2657,7 +2814,8 @@ class _CorePlan(NamedTuple):
     """The selected-slot core a launch runs and its schedule.
 
     ``core`` names the kernel: ``"dense"`` (``_dsa_dense_mfma_kv_kernel``,
-    double-buffered 32-key tiles, 64 without RoPE), ``"prefill_fp8"``
+    double-buffered 32-key tiles, 64 without RoPE), ``"prefill_bf16"``
+    (the same kernel with 64-head tiles, 16 heads per wave), ``"prefill_fp8"``
     (``_dsa_sparse_prefill_fp8_kernel``, 64-key tiles) or ``"decode_fp8"``
     (``_dsa_sparse_decode_fp8_kernel``, 128-key tiles). ``splits`` is its
     key splits and ``kv_stages`` the decode core's KV stages (1 for the
@@ -2722,10 +2880,9 @@ def _decode_core_plan(
 
 
 def _decode_plan(*, num_tokens: int, returns_lse: bool, **schedule) -> _CorePlan:
-    """The core plan of a launch of ``num_tokens`` rows under
-    ``_select_num_kv_splits``'s ``schedule``: prefill takes the 64-key-tile
-    core for native FP8 with 64 RoPE dims, decode the 128-key-tile core where
-    ``_uses_decode_core`` admits it, the dense core otherwise."""
+    """Select the core and key splits for ``num_tokens`` rows.
+    With 64 RoPE dims, native FP8 prefill uses 64-key tiles and unsplit
+    BF16 prefill with 64 heads shares each gather across all heads."""
     if not schedule["is_prefill"] and _uses_decode_core(
         tokens=num_tokens,
         native_fp8=schedule["native_fp8"],
@@ -2739,16 +2896,17 @@ def _decode_plan(*, num_tokens: int, returns_lse: bool, **schedule) -> _CorePlan
             topk=schedule["topk_width"],
             min_splits=1,
         )
-    wide = (
-        schedule["is_prefill"]
-        and schedule["native_fp8"]
-        and int(schedule["qk_rope_head_dim"]) == 64
-    )
-    return _CorePlan(
-        "prefill_fp8" if wide else "dense",
-        _select_num_kv_splits(num_tokens=num_tokens, **schedule),
-        1,
-    )
+    splits = _select_num_kv_splits(num_tokens=num_tokens, **schedule)
+    if schedule["is_prefill"] and int(schedule["qk_rope_head_dim"]) == 64:
+        if schedule["native_fp8"]:
+            return _CorePlan("prefill_fp8", splits, 1)
+        if schedule["split_bf16"] and schedule["num_heads"] == 64 and splits == 1:
+            return _CorePlan("prefill_bf16", splits, 1)
+    return _CorePlan("dense", splits, 1)
+
+
+def _tuned_bf16_schedule(num_heads: int, qk_rope_head_dim: int) -> bool:
+    return num_heads == 16 and qk_rope_head_dim == 0
 
 
 def _select_num_kv_splits(
@@ -2758,39 +2916,39 @@ def _select_num_kv_splits(
     topk_width: int,
     max_seqlen_k: int,
     is_fp8: bool,
-    native_fp8: bool = False,
-    qk_rope_head_dim: int = 64,
-    is_prefill: bool = False,
+    native_fp8: bool,
+    split_bf16: bool,
+    qk_rope_head_dim: int,
+    is_prefill: bool,
 ) -> int:
-    work_tiles = max(1, (min(int(topk_width), int(max_seqlen_k)) + 31) // 32)
-    if work_tiles <= 8:
-        return 1
-    if not is_fp8:
-        # This tuning comes from GLM-5.3-Flash. Split sufficiently large selected-KV
-        # rows across CTAs so the launch provides enough parallel work to fill the
-        # GPU.
-        # Pooled selection can append up to three tail slots to the configured
-        # 2,048-token budget, so graph captures use widths from 2,048 through 2,051.
+    tuned_bf16 = not is_fp8 and _tuned_bf16_schedule(num_heads, qk_rope_head_dim)
+    selected_keys = min(topk_width, max_seqlen_k)
+    if not is_fp8 and (tuned_bf16 or is_prefill or not split_bf16):
+        # The tuned schedule uses the original 32-key work estimate.
         if (
-            int(qk_rope_head_dim) == 0
-            and int(num_heads) == 16
-            and 2048 <= int(topk_width) <= 2051
-            and work_tiles >= 64
+            tuned_bf16
+            and 2048 <= topk_width <= 2051
+            and triton.cdiv(selected_keys, 32) >= 64
         ):
-            if int(num_tokens) == 16:
+            if num_tokens == 16:
                 return 16
-            if int(num_tokens) == 64:
+            if num_tokens == 64:
                 return 4
         return 1
+    tile_k = 64 if not is_fp8 and qk_rope_head_dim == 0 else 32
+    work_tiles = triton.cdiv(selected_keys, tile_k)
+    if work_tiles <= 8:
+        return 1
     if (
-        int(num_tokens) == 1
+        is_fp8
+        and int(num_tokens) == 1
         and int(num_heads) == 16
         and int(topk_width) == 2048
         and work_tiles == 64
     ):
         return _GLM52_SINGLE_ROW_DECODE_SPLITS
     base_ctas = max(1, int(num_tokens) * triton.cdiv(int(num_heads), 16))
-    if native_fp8 and int(num_heads) == 16:
+    if is_fp8 and native_fp8 and int(num_heads) == 16:
         # Large prefill grids already fill the two-wave occupancy target. Splitting
         # them would only multiply the full-rank reduction workspace.
         if is_prefill and base_ctas >= _GFX950_COMPUTE_UNITS * 2:
@@ -2834,6 +2992,8 @@ def _row_records_metadata(grid, kernel, args):
 @gluon.jit(
     launch_metadata=_row_records_metadata,
     do_not_specialize=("stride_o_r", "stride_lse_r"),
+    # A mixed batch hands the decode rows' lengths at any row offset.
+    do_not_specialize_on_alignment=("topk_lens",),
 )
 def gluon_dsa_decode_dcp_records_row_gfx950(
     q,
@@ -3340,6 +3500,57 @@ def _launch_row_records(
     return records
 
 
+# From this many rows a KVP decode's records take the 128-key-tile decode
+# core, as the plain decode does: its 32-head programs gather a key tile once
+# for twice the dense core's heads. Measured on MI355X with a rank's share of
+# a 2048-key selection live (GLM-5.3 KVP4's 4 x 16 heads, K3.1 KVP8's
+# 8 x 12): 30 us against the dense core's 36 at 32 rows of 64 heads, 30
+# against 48 at 96; below 32 rows its few programs lose (27 against 18 at 8).
+_RECORDS_DECODE_CORE_MIN_ROWS = _DECODE_CORE_MIN_ROWS
+
+
+def _use_decode_core_records(
+    *,
+    tokens: int,
+    q_dtype: torch.dtype,
+    kv_dtype: torch.dtype,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+) -> bool:
+    """Whether a records decode of ``tokens`` rows runs the decode core:
+    native FP8 with 64 RoPE dims, from ``_RECORDS_DECODE_CORE_MIN_ROWS``
+    rows (the row kernel's sizes keep it)."""
+    return (
+        tokens >= _RECORDS_DECODE_CORE_MIN_ROWS
+        and q_dtype == kv_dtype
+        and q_dtype in _FP8_DTYPES
+        and kv_lora_rank == 512
+        and qk_rope_head_dim == 64
+    )
+
+
+def _records_decode_core_plan(*, tokens: int, heads: int, topk: int) -> _CorePlan:
+    """The decode core's schedule for a records decode: as many key splits
+    (record planes) as its rows' 32-head programs leave CUs for, at most a
+    128-key tile each over the whole selection; two KV stages while every
+    program fits a CU. A row then splits only as far as its own live tiles
+    fill (``_records_decode_core_split_tiles``)."""
+    base = int(tokens) * triton.cdiv(int(heads), 32)
+    splits = min(triton.cdiv(int(topk), 128), max(1, _DECODE_CORE_PROGRAMS // base))
+    kv_stages = 2 if base * splits <= _DECODE_CORE_PROGRAMS else 1
+    return _CorePlan("decode_fp8", splits, kv_stages)
+
+
+def _records_decode_core_split_tiles(
+    *, ranks: int, topk: int, num_kv_splits: int
+) -> int:
+    """Live 128-key tiles per split of a decode-core records row: a rank's
+    typical share of the selection (``topk / ranks`` keys) fills every split,
+    a longer row splits no further and takes more tiles a split."""
+    typical = triton.cdiv(triton.cdiv(int(topk), int(ranks)), 128)
+    return triton.cdiv(typical, max(1, min(int(num_kv_splits), typical)))
+
+
 def _records_split_tiles(
     *, tokens: int, heads: int, ranks: int, topk: int, tile_k: int, num_kv_splits: int
 ) -> int:
@@ -3426,6 +3637,7 @@ def _run_dense_kv(
         max_seqlen_k=int(topk_slots.shape[1]),
         is_fp8=q.dtype in _FP8_DTYPES,
         native_fp8=native_fp8,
+        split_bf16=q.dtype == kv_cache.dtype == torch.bfloat16,
         qk_rope_head_dim=qk_rope_head_dim,
         is_prefill=is_prefill,
     )
@@ -3438,9 +3650,16 @@ def _run_dense_kv(
     )
     returns_lse = lse is not None
     if warm_split_variants and tokens > 0:
+        warmup_rows = tokens
+        if returns_lse and schedule["split_bf16"] and not is_prefill:
+            # Speculative startup may warm fewer rows than eager decode serves.
+            # At two rows per CU, the occupancy rule always selects one split.
+            warmup_rows = max(tokens, 2 * _GFX950_COMPUTE_UNITS)
         # One row per core and reduce bucket compiles every variant serving
         # can reach.
-        for plan in _warmup_split_counts(tokens, returns_lse=returns_lse, **schedule):
+        for plan in _warmup_split_counts(
+            warmup_rows, returns_lse=returns_lse, **schedule
+        ):
             launch(
                 q[:1],
                 kv_cache,
@@ -3521,7 +3740,7 @@ def _launch_dense_kv(
         num_kv_splits == 1 or records or lse is not None
     ):
         raise ValueError("a projected DSA decode merges split keys without an LSE")
-    if core not in ("dense", "prefill_fp8", "decode_fp8") or (
+    if core not in ("dense", "prefill_bf16", "prefill_fp8", "decode_fp8") or (
         kv_stages not in ((1, 2) if core == "decode_fp8" else (1,))
     ):
         raise ValueError(f"unknown DSA core plan {core!r} with {kv_stages} KV stages")
@@ -3540,14 +3759,19 @@ def _launch_dense_kv(
     split_tiles = 1
     stride_o_r = stride_lse_r = 0
     if records:
-        split_tiles = _records_split_tiles(
-            tokens=tokens,
-            heads=heads,
-            ranks=ranks,
-            topk=topk_slots.shape[1],
-            tile_k=tile_k,
-            num_kv_splits=num_kv_splits,
-        )
+        if core == "decode_fp8":
+            split_tiles = _records_decode_core_split_tiles(
+                ranks=ranks, topk=topk_slots.shape[1], num_kv_splits=num_kv_splits
+            )
+        else:
+            split_tiles = _records_split_tiles(
+                tokens=tokens,
+                heads=heads,
+                ranks=ranks,
+                topk=topk_slots.shape[1],
+                tile_k=tile_k,
+                num_kv_splits=num_kv_splits,
+            )
         # One record-shaped plane per split; split 0 is the records, which a
         # one-split row writes directly and the reduction overwrites.
         planes = (num_kv_splits, ranks, tokens, q_local_heads, kv_lora_rank // 2 + 1)
@@ -3559,6 +3783,10 @@ def _launch_dense_kv(
         stage_out = workspace.view(_output_dtype(q))
         partial_lse = workspace.view(torch.float32)[..., -1]
         stride_o_s, stride_o_r, stride_o_t, stride_o_h = stage_out.stride()[:4]
+        if num_kv_splits == 1:
+            # The one plane has no split stride. The batch would set its
+            # alignment, which the kernels specialize on.
+            stride_o_s = 0
         stride_lse_s, stride_lse_r, stride_lse_t, stride_lse_h = partial_lse.stride()
     elif num_kv_splits == 1:
         stage_out = out
@@ -3574,7 +3802,9 @@ def _launch_dense_kv(
     else:
         stage_out = torch.empty(
             (tokens, heads, num_kv_splits, kv_lora_rank),
-            dtype=_output_dtype(q),
+            dtype=_split_output_dtype(
+                q, kv_cache.dtype, heads, qk_rope_head_dim, is_prefill
+            ),
             device=q.device,
         )
         partial_lse = torch.empty(
@@ -3584,6 +3814,8 @@ def _launch_dense_kv(
         )
         stride_o_t, stride_o_h, stride_o_s = stage_out.stride()[:3]
         stride_lse_t, stride_lse_h, stride_lse_s = partial_lse.stride()
+
+    block_h = 64 if core == "prefill_bf16" else 16
 
     def grid(meta):
         return (
@@ -3625,12 +3857,25 @@ def _launch_dense_kv(
     )
     store_lse = (lse is not None or records) and num_kv_splits == 1
     kv_wide = _kv_needs_wide_offsets(kv_cache)
-    if core != "dense" and not (native_fp8 and qk_rope_head_dim == 64 and not records):
+    if core == "prefill_bf16" and not (
+        is_prefill
+        and not records
+        and heads == 64
+        and q.dtype == kv_cache.dtype == torch.bfloat16
+        and qk_rope_head_dim == 64
+        and num_kv_splits == 1
+    ):
         raise ValueError(
-            f"the DSA {core} core takes native FP8 with 64 RoPE dims and no DCP "
-            "records"
+            "the DSA prefill_bf16 core needs 64 heads, 64 RoPE dims and one split"
         )
-    if core == "decode_fp8" and store_lse:
+    if core in ("prefill_fp8", "decode_fp8") and not (
+        native_fp8 and qk_rope_head_dim == 64 and (core == "decode_fp8" or not records)
+    ):
+        raise ValueError(
+            f"the DSA {core} core takes native FP8 with 64 RoPE dims, and only the "
+            "decode core writes DCP records"
+        )
+    if core == "decode_fp8" and store_lse and not records:
         raise ValueError("the DSA decode_fp8 core returns no unsplit LSE")
     if core == "decode_fp8":
         # Its buffer descriptor admits the pool's bytes, read as unsigned 32
@@ -3653,16 +3898,22 @@ def _launch_dense_kv(
             heads,
             num_kv_splits,
             kv_bytes,
+            stride_q_r,
+            stride_o_r,
+            stride_lse_r,
+            split_tiles,
             TOPK=topk_slots.shape[1],
             BLOCK_H=32,
             TILE_K=128,
             D_V=kv_lora_rank,
             D_ROPE=qk_rope_head_dim,
             NATIVE_E5M2=q.dtype == torch.float8_e5m2,
-            SPLIT_KV=num_kv_splits > 1,
+            # Records always carry their LSE, a one-split row's too.
+            SPLIT_KV=num_kv_splits > 1 or records,
             KV_STAGES=kv_stages,
             KV_INT64=kv_wide,
             NUM_XCDS=_GFX950_XCDS,
+            Q_LOCAL_HEADS=q_local_heads if records else 0,
             num_warps=4,
             # Two stages fill a CU's LDS with one program; one stage fits two.
             waves_per_eu=3 - kv_stages,
@@ -3719,7 +3970,7 @@ def _launch_dense_kv(
             Q_LOCAL_HEADS=q_local_heads if records else 0,
             O_UNIT=o_unit,
             KV_WIDE=kv_wide,
-            BLOCK_H=16,
+            BLOCK_H=block_h,
             TILE_K=tile_k,
             num_warps=4,
             # Unbounded SLP splits the in-loop KV prefetch around an LDS wait.
@@ -3744,7 +3995,7 @@ def _launch_dense_kv(
             heads,
             num_kv_splits,
             topk_slots.shape[1],
-            tile_k,
+            128 if core == "decode_fp8" else tile_k,
             split_tiles,
             LOCAL_HEADS=q_local_heads,
             BLOCK_H=_RECORDS_REDUCE_HEADS,
@@ -3767,7 +4018,6 @@ def _launch_dense_kv(
             out if lse is None else lse,
             stage_out.stride(0),
             stage_out.stride(1),
-            stage_out.stride(2),
             partial_lse.stride(0),
             partial_lse.stride(1),
             partial_lse.stride(2),
@@ -3784,8 +4034,30 @@ def _launch_dense_kv(
     return workspace[0] if records else out
 
 
+def _split_output_dtype(
+    q: torch.Tensor,
+    kv_dtype: torch.dtype,
+    heads: int,
+    qk_rope_head_dim: int,
+    is_prefill: bool,
+) -> torch.dtype:
+    if (
+        q.dtype == kv_dtype == torch.bfloat16
+        and not is_prefill
+        and not _tuned_bf16_schedule(heads, qk_rope_head_dim)
+    ):
+        return torch.float32
+    return _output_dtype(q)
+
+
 def _projected_value_block(
-    tokens: int, *, heads: int, value: int, max_splits: int, fp8_groups: bool
+    tokens: int,
+    *,
+    heads: int,
+    value: int,
+    max_splits: int,
+    partial_element_size: int,
+    fp8_groups: bool,
 ) -> tuple[int, int]:
     """``(BLOCK_T, BLOCK_N)`` of the projected reduction for ``tokens`` rows:
     a token a program with the narrowest value block whose programs fit one a
@@ -3799,11 +4071,12 @@ def _projected_value_block(
     (their LDS takes one), so of the token blocks whose partials fit, take
     the least staged bytes per CU: waves of programs times each program's
     bytes."""
+    partial_row_bytes = 512 * partial_element_size
     if fp8_groups:
         blocks = [
             block_t
             for block_t in (1, 2, 4, 8, 16)
-            if block_t == 1 or max_splits * block_t <= _FP8_GROUP_COLUMNS // 2
+            if max_splits * block_t * partial_row_bytes <= _FP8_GROUP_COLUMNS * 512
         ]
 
         def staged_bytes_per_cu(block_t: int) -> int:
@@ -3811,7 +4084,9 @@ def _projected_value_block(
                 heads * triton.cdiv(tokens, block_t) * (value // _FP8_GROUP_COLUMNS)
             )
             waves = triton.cdiv(programs, _GFX950_COMPUTE_UNITS)
-            return waves * (max_splits * block_t + _FP8_GROUP_COLUMNS) * 512 * 2
+            return waves * (
+                max_splits * block_t * partial_row_bytes + _FP8_GROUP_COLUMNS * 512 * 2
+            )
 
         # Ties keep the larger block, whose programs re-read fewer columns.
         block_t = min(reversed(blocks), key=staged_bytes_per_cu)
@@ -3821,7 +4096,8 @@ def _projected_value_block(
             return 1, block_n
     block_t = 16
     while block_t > 1 and (
-        (max_splits * block_t + 64) * 512 * 2 > _PROJECTED_VALUE_STAGE_BYTES
+        max_splits * block_t * partial_row_bytes + 64 * 512 * 2
+        > _PROJECTED_VALUE_STAGE_BYTES
     ):
         block_t //= 2
     return block_t, 64
@@ -3873,6 +4149,7 @@ def _launch_dense_mfma_reduce_project(
         heads=heads,
         value=value,
         max_splits=max_splits,
+        partial_element_size=stage_out.element_size(),
         fp8_groups=fp8_groups,
     )
     # An FP8 program's partials share LDS with its second pass's value
@@ -4196,7 +4473,8 @@ def _projected_value_plan(
 ) -> _CorePlan:
     """The core plan of a projected decode. The grouped decode GEMM's shape
     keeps the dense core and ``launch_gluon_dsa_decode_gfx950``'s splits,
-    whose reduction it repeats. Native FP8 with 64 RoPE dims takes the
+    whose reduction it repeats. The new BF16 schedule also uses the plain
+    decode split count. Native FP8 with 64 RoPE dims takes the
     decode core from ``_PROJECTED_DECODE_CORE_MIN_ROWS`` rows, over two
     splits at least (the projected reduction merges them). Other shapes split the
     dense core more than the plain decode, since merging into the projection
@@ -4210,7 +4488,10 @@ def _projected_value_plan(
     inputs split for occupancy alone (two waves of programs over the
     CUs)."""
     native_fp8 = q_dtype == kv_dtype and q_dtype in _FP8_DTYPES
-    if (heads, value_head_dim, kv_lora_rank) == _PROJECTED_VALUE_SHAPE:
+    split_bf16 = q_dtype == kv_dtype == torch.bfloat16 and not _tuned_bf16_schedule(
+        heads, qk_rope_head_dim
+    )
+    if split_bf16 or (heads, value_head_dim, kv_lora_rank) == _PROJECTED_VALUE_SHAPE:
         return _CorePlan(
             "dense",
             _select_num_kv_splits(
@@ -4220,6 +4501,7 @@ def _projected_value_plan(
                 max_seqlen_k=topk,
                 is_fp8=q_dtype in _FP8_DTYPES,
                 native_fp8=native_fp8,
+                split_bf16=split_bf16,
                 qk_rope_head_dim=qk_rope_head_dim,
                 is_prefill=False,
             ),
@@ -4435,6 +4717,9 @@ def launch_gluon_dsa_decode_projected_value_gfx950(
     if warm_split_variants:
         # One row per core plan, split bucket and block shape compiles every
         # projected decode serving can reach.
+        partial_element_size = _split_output_dtype(
+            q, dense_kv.dtype, heads, qk_rope_head_dim, is_prefill=False
+        ).itemsize
         variants = {}
         for rows in range(1, tokens + 1):
             plan = plan_of(tokens=rows)
@@ -4445,6 +4730,7 @@ def launch_gluon_dsa_decode_projected_value_gfx950(
                     heads=heads,
                     value=value,
                     max_splits=max_splits,
+                    partial_element_size=partial_element_size,
                     fp8_groups=fp8_out is not None,
                 )
                 variants.setdefault(
@@ -4555,8 +4841,23 @@ def _records_num_kv_splits(
     kv_dtype: torch.dtype,
     qk_rope_head_dim: int,
 ) -> int:
-    """The key splits of a records decode, as ``_run_dense_kv`` schedules
-    the same decode."""
+    """Use the decode core plan where it applies. Keep the original BF16
+    split count to preserve the bits and LSE layout of each DCP record."""
+    if _use_decode_core_records(
+        tokens=tokens,
+        q_dtype=q_dtype,
+        kv_dtype=kv_dtype,
+        kv_lora_rank=512,
+        qk_rope_head_dim=qk_rope_head_dim,
+    ) and not _use_row_records(
+        tokens=tokens,
+        heads=heads,
+        q_dtype=q_dtype,
+        kv_dtype=kv_dtype,
+        kv_lora_rank=512,
+        qk_rope_head_dim=qk_rope_head_dim,
+    ):
+        return _records_decode_core_plan(tokens=tokens, heads=heads, topk=topk).splits
     return _select_num_kv_splits(
         num_tokens=tokens,
         num_heads=heads,
@@ -4564,6 +4865,7 @@ def _records_num_kv_splits(
         max_seqlen_k=topk,
         is_fp8=q_dtype in _FP8_DTYPES,
         native_fp8=q_dtype == kv_dtype and q_dtype in _FP8_DTYPES,
+        split_bf16=False,
         qk_rope_head_dim=qk_rope_head_dim,
         is_prefill=False,
     )
@@ -4582,6 +4884,8 @@ def launch_gluon_dsa_decode_dcp_records_gfx950(
     logit_cap: float = 0.0,
     k_scale: float = 1.0,
     workspace: torch.Tensor | None = None,
+    *,
+    warm_split_variants: bool,
 ) -> torch.Tensor:
     """:func:`launch_gluon_dsa_decode_gfx950` with ``return_lse`` over a
     KVP gather's rank-major query ``[ranks, tokens, local_heads, dim]``,
@@ -4589,9 +4893,13 @@ def launch_gluon_dsa_decode_dcp_records_gfx950(
     kv_lora_rank / 2 + 1]``) ``dispatch_dcp_attention_partials`` packs from
     its output and LSE.
 
-    A row runs at most as many key splits as its live tiles fill with
-    :func:`_records_split_tiles` each, so a short one may split less than
-    that decode and round differently; a row filling every split matches it.
+    The rows take the row kernel where ``_use_row_records`` admits them,
+    else the 128-key-tile decode core from ``_RECORDS_DECODE_CORE_MIN_ROWS``
+    rows of native FP8 with 64 RoPE dims, else the dense core. A row runs
+    at most as many key splits as its live tiles fill (the decode core's
+    :func:`_records_decode_core_split_tiles`, the dense core's
+    :func:`_records_split_tiles`). BF16 records keep the original split schedule.
+    Different split counts can change the output rounding.
     Ranks may lie further apart than their contiguous rows; other layouts
     are copied first. The records lead ``workspace`` when given (flat
     contiguous int32 of at least
@@ -4674,30 +4982,87 @@ def launch_gluon_dsa_decode_dcp_records_gfx950(
             qk_rope_head_dim=qk_rope_head_dim,
             workspace=workspace,
         )
-    return _launch_dense_kv(
-        q,
-        dense_kv,
-        topk_slots.contiguous(),
-        topk_lens.contiguous(),
-        None,
-        num_kv_splits=_records_num_kv_splits(
-            tokens=tokens,
-            heads=ranks * local_heads,
-            topk=topk_slots.shape[1],
-            q_dtype=q.dtype,
-            kv_dtype=dense_kv.dtype,
+    if _use_decode_core_records(
+        tokens=tokens,
+        q_dtype=q.dtype,
+        kv_dtype=dense_kv.dtype,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+    ):
+        plan = _records_decode_core_plan(
+            tokens=tokens, heads=ranks * local_heads, topk=topk_slots.shape[1]
+        )
+        return _launch_dense_kv(
+            q,
+            dense_kv,
+            topk_slots.contiguous(),
+            topk_lens.contiguous(),
+            None,
+            num_kv_splits=plan.splits,
+            softmax_scale=float(softmax_scale) * float(k_scale),
+            kv_lora_rank=kv_lora_rank,
             qk_rope_head_dim=qk_rope_head_dim,
-        ),
+            is_prefill=False,
+            lse=None,
+            records=True,
+            workspace=workspace,
+            core=plan.core,
+            kv_stages=plan.kv_stages,
+        )
+    topk_slots = topk_slots.contiguous()
+    topk_lens = topk_lens.contiguous()
+    heads = ranks * local_heads
+    topk = topk_slots.shape[1]
+    launch = functools.partial(
+        _launch_dense_kv,
         softmax_scale=float(softmax_scale) * float(k_scale),
         kv_lora_rank=kv_lora_rank,
         qk_rope_head_dim=qk_rope_head_dim,
         is_prefill=False,
         lse=None,
         records=True,
-        workspace=workspace,
-        # Only the dense core writes DCP records.
         core="dense",
         kv_stages=1,
+    )
+    if warm_split_variants and q.dtype == torch.bfloat16:
+        variants = _warmup_split_counts(
+            tokens,
+            returns_lse=True,
+            num_heads=heads,
+            topk_width=topk,
+            max_seqlen_k=topk,
+            is_fp8=False,
+            native_fp8=False,
+            split_bf16=False,
+            qk_rope_head_dim=qk_rope_head_dim,
+            is_prefill=False,
+        )
+        # The records reduction takes a runtime split count and has no buckets.
+        for splits in {plan.splits > 1: plan.splits for plan in variants}.values():
+            launch(
+                q[:, :1],
+                dense_kv,
+                topk_slots[:1],
+                topk_lens[:1],
+                None,
+                num_kv_splits=splits,
+                workspace=None,
+            )
+    return launch(
+        q,
+        dense_kv,
+        topk_slots,
+        topk_lens,
+        None,
+        num_kv_splits=_records_num_kv_splits(
+            tokens=tokens,
+            heads=heads,
+            topk=topk,
+            q_dtype=q.dtype,
+            kv_dtype=dense_kv.dtype,
+            qk_rope_head_dim=qk_rope_head_dim,
+        ),
+        workspace=workspace,
     )
 
 

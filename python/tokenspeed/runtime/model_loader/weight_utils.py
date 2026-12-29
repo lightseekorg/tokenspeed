@@ -22,11 +22,11 @@
 """Utilities for downloading and initializing model weights."""
 
 import ctypes
+import errno
 import fnmatch
 import glob
 import hashlib
 import importlib.metadata
-import importlib.util
 import json
 import mmap
 import os
@@ -36,20 +36,19 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Generator, Iterable
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from typing import Any
 
 import filelock
-import huggingface_hub.constants
 import numpy as np
 import psutil
 import safetensors.torch
 import torch
-from huggingface_hub import HfFileSystem, hf_hub_download, snapshot_download
 from packaging.version import InvalidVersion, Version
 from safetensors import safe_open
 from tqdm.auto import tqdm
 
+from tokenspeed.runtime import model_hub
 from tokenspeed.runtime.configs.load_config import LoadConfig
 from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.hf_hub_retry import call_with_hf_rate_limit_retry
@@ -62,6 +61,13 @@ from tokenspeed.runtime.layers.quantization.inkling2 import (
     read_inkling2_manifest,
 )
 from tokenspeed.runtime.layers.quantization.modelopt_mixed import normalize_quant_algo
+from tokenspeed.runtime.layers.quantization.w8a16_fp8_block import W8A16Fp8BlockConfig
+from tokenspeed.runtime.model_hub import (
+    EntryNotFoundError,
+    LocalEntryNotFoundError,
+    hf_hub_download,
+    snapshot_download,
+)
 from tokenspeed.runtime.utils import get_colorful_logger
 
 logger = get_colorful_logger(__name__)
@@ -76,6 +82,7 @@ KV_CACHE_SCALE_SUFFIXES = (
 )
 
 _AUXILIARY_SAFETENSORS_FILES = {"input_scales.safetensors"}
+SAFE_WEIGHTS_INDEX_NAME = "model.safetensors.index.json"
 
 # use system-level temp directory for file locks, so that multiple users
 # can share the same lock without error.
@@ -86,9 +93,7 @@ temp_dir = tempfile.gettempdir()
 
 def enable_hf_transfer():
     """automatically activates hf_transfer"""
-    if "HF_HUB_ENABLE_HF_TRANSFER" not in os.environ:
-        if importlib.util.find_spec("hf_transfer") is not None:
-            huggingface_hub.constants.HF_HUB_ENABLE_HF_TRANSFER = True
+    model_hub.enable_hf_transfer()
 
 
 enable_hf_transfer()
@@ -134,7 +139,7 @@ def _json_folder(model_config: ModelConfig, load_config: LoadConfig) -> str:
             revision=model_config.revision,
             allow_patterns="*.json",
             cache_dir=load_config.download_dir,
-            local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+            local_files_only=model_hub.is_offline(),
             tqdm_class=DisabledTqdm,
         )
 
@@ -209,6 +214,19 @@ def get_quant_config(
                     hf_quant = json.load(f).get("quantization", {})
                 hf_quant_config = with_hf_quant_layers(hf_quant_config, hf_quant)
         return quant_cls.from_config(hf_quant_config)
+    if quant_cls is W8A16Fp8BlockConfig:
+        profile = model_config.model_profile
+        if profile is None or profile.create_online_w8a16_config is None:
+            raise ValueError(
+                "W8A16 requires serialized weights or a model that supports online W8A16"
+            )
+        config = profile.create_online_w8a16_config()
+        if (
+            not isinstance(config, W8A16Fp8BlockConfig)
+            or config.is_checkpoint_fp8_serialized
+        ):
+            raise ValueError("Expected an online W8A16 configuration from the model")
+        return config
     hf_folder = _json_folder(model_config, load_config)
 
     possible_config_filenames = quant_cls.get_config_filenames()
@@ -272,12 +290,13 @@ def download_weights_from_hf(
     Returns:
         str: The path to the downloaded model weights.
     """
-    if not huggingface_hub.constants.HF_HUB_OFFLINE:
+    if not model_hub.is_offline():
         # Before we download we look at that is available:
-        fs = HfFileSystem()
         file_list = call_with_hf_rate_limit_retry(
             f"listing weight files of {model_name_or_path}",
-            lambda: fs.ls(model_name_or_path, detail=False, revision=revision),
+            lambda: model_hub.list_repo_root_entries(
+                model_name_or_path, revision=revision
+            ),
         )
 
         # depending on what is available we download different things
@@ -297,7 +316,7 @@ def download_weights_from_hf(
             cache_dir=cache_dir,
             tqdm_class=DisabledTqdm,
             revision=revision,
-            local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+            local_files_only=model_hub.is_offline(),
         )
 
     # Use file lock to prevent multiple processes from
@@ -331,7 +350,7 @@ def download_safetensors_index_file_from_hf(
             filename=index_file,
             cache_dir=cache_dir,
             revision=revision,
-            local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+            local_files_only=model_hub.is_offline(),
         )
 
     # Use file lock to prevent multiple processes from
@@ -345,9 +364,9 @@ def download_safetensors_index_file_from_hf(
             )
         # If file not found on remote or locally, we should not fail since
         # only some models will have index_file.
-        except huggingface_hub.utils.EntryNotFoundError:
+        except EntryNotFoundError:
             logger.info(f"No {index_file!s} found in remote.")
-        except huggingface_hub.utils.LocalEntryNotFoundError:
+        except LocalEntryNotFoundError:
             logger.info(f"No {index_file!s} found in local cache.")
 
 
@@ -544,20 +563,44 @@ class CheckpointPrefetcher:
     The window is min(40 GiB, 25% of available host memory). It bounds ahead
     bytes, not total page-cache occupancy. Local ranks share cached file pages
     and divide background reads by shard index. Every shard still occupies
-    the window, including shards another local rank reads. Consumers do not
-    synchronize: a peer's unfinished read falls back to demand paging.
+    the window, including shards another local rank reads. With a shared run
+    directory, an eligible rank claims a shard only when its window admits
+    it. Another engine can win an overlapping shard in a different order.
+    Consumers never wait for a peer's read and can use demand paging.
 
     Args:
         files: Shard paths in the exact order the consumer will load them.
         num_threads: Maximum concurrent range readers per rank.
         local_rank: Reader index among local ranks loading the same files.
         local_world_size: Number of those local readers, never global TP size.
+        prefetch_run_dir: Optional node-local claim directory for this startup.
     """
 
     _BLOCK_SIZE = 4 * 1024**2
     _MIN_RANGE_SIZE = 64 * 1024**2
     _WINDOW_MAX_BYTES = 40 * 1024**3
     _WINDOW_MEM_FRACTION = 0.25
+
+    def _claim_shard(self, idx: int) -> bool:
+        if idx not in self._local_indices:
+            return False
+        if not self._prefetch_run_dir:
+            return True
+        try:
+            path = os.path.realpath(self._files[idx])
+            key = hashlib.sha256(os.fsencode(path)).hexdigest()
+            with open(os.path.join(self._prefetch_run_dir, key), "xb"):
+                return True
+        except FileExistsError:
+            return False
+        except OSError as exc:
+            # A lost claim directory must not strand a consumer in wait_file.
+            logger.warning(
+                f"Cannot share checkpoint prefetch in {self._prefetch_run_dir}: "
+                f"{exc}. Continuing with local rank assignment."
+            )
+            self._prefetch_run_dir = None
+            return True
 
     @classmethod
     def _read_range(cls, file_path: str, start: int, end: int) -> int:
@@ -581,17 +624,20 @@ class CheckpointPrefetcher:
         *,
         local_rank: int,
         local_world_size: int,
+        prefetch_run_dir: str | None = None,
     ) -> None:
         if not 0 <= local_rank < local_world_size:
             raise ValueError("local_rank must be in [0, local_world_size)")
         self._files = list(files)
         self._local_rank = local_rank
         self._local_world_size = local_world_size
-        self._owned_files = len(self._files[local_rank::local_world_size])
         self._sizes = [os.path.getsize(path) for path in self._files]
+        self._local_indices = range(local_rank, len(self._files), local_world_size)
+        self._prefetch_run_dir = prefetch_run_dir
         self._num_threads = max(1, num_threads)
         self._range_sizes = []
         self._ranges_remaining = []
+        self._prefetched_bytes = [0] * len(self._files)
         for size in self._sizes:
             readers = min(
                 self._num_threads,
@@ -615,13 +661,14 @@ class CheckpointPrefetcher:
         self._stopped = False
         self._threads: list[threading.Thread] = []
         self._files_read = 0
+        self._files_pending = len(self._files)
         self._inflight_bytes = 0  # claimed by a reader, not yet consumed
         self._ready = [threading.Event() for _ in self._files]
         self._start_time = 0.0
 
     def start(self) -> None:
         logger.info(
-            f"Prefetching {self._owned_files}/{len(self._files)} checkpoint shards "
+            f"Prefetching up to {len(self._local_indices)}/{len(self._files)} checkpoint shards "
             f"as local reader {self._local_rank}/{self._local_world_size} into the OS page "
             f"cache (window {self._window_bytes / 1024**3:.1f} GiB, "
             f"up to {self._num_threads} range-reader threads)."
@@ -631,6 +678,15 @@ class CheckpointPrefetcher:
             thread = threading.Thread(target=self._reader, daemon=True)
             self._threads.append(thread)
             thread.start()
+
+    def _mark_ready(self, idx: int) -> None:
+        self._ready[idx].set()
+        self._files_pending -= 1
+        if not self._files_pending:
+            logger.info(
+                f"Checkpoint prefetch finished after {time.perf_counter() - self._start_time:.2f}s "
+                f"({self._files_read}/{len(self._files)} shards assigned to this reader)."
+            )
 
     def _reader(self) -> None:
         while True:
@@ -649,11 +705,11 @@ class CheckpointPrefetcher:
                             self._cond.wait()
                             continue
                         self._inflight_bytes += size
-                        if idx % self._local_world_size != self._local_rank:
+                        if not self._claim_shard(idx):
                             # Keep the full consumer-order window even when a
                             # peer owns the read; shortening it multiplies read-ahead.
                             self._next_to_read += 1
-                            self._ready[idx].set()
+                            self._mark_ready(idx)
                             continue
                     start = self._next_offset
                     end = min(size, start + self._range_sizes[idx])
@@ -663,26 +719,22 @@ class CheckpointPrefetcher:
                         self._next_offset = 0
                     break
             try:
-                self._read_range(self._files[idx], start, end)
+                read_bytes = self._read_range(self._files[idx], start, end)
             except Exception:
+                read_bytes = 0
                 logger.warning(
                     f"Failed to prefetch checkpoint shard {self._files[idx]}; "
                     f"the consumer will fall back to demand paging for it.",
                     exc_info=True,
                 )
             with self._cond:
+                self._prefetched_bytes[idx] += read_bytes
                 self._ranges_remaining[idx] -= 1
                 if self._ranges_remaining[idx]:
                     continue
                 # Failed ranges also release the consumer to use demand paging.
-                self._ready[idx].set()
                 self._files_read += 1
-                all_read = self._files_read == self._owned_files
-            if all_read:
-                logger.info(
-                    "Checkpoint prefetch finished after "
-                    f"{time.perf_counter() - self._start_time:.2f}s."
-                )
+                self._mark_ready(idx)
 
     def close(self) -> None:
         """Stop admitting work and wait for active range reads to finish."""
@@ -696,6 +748,11 @@ class CheckpointPrefetcher:
         """Wait for window admission and this rank's read, if it owns the shard."""
         self._ready[idx].wait()
 
+    def can_populate_mapping(self, idx: int) -> bool:
+        """After wait_file, only prefault a complete local read within the window."""
+        size = self._sizes[idx]
+        return 0 < size <= self._window_bytes and self._prefetched_bytes[idx] == size
+
     def advance(self, idx: int) -> None:
         """Tell the prefetcher shard ``idx`` has been consumed, freeing window budget."""
         with self._cond:
@@ -703,8 +760,14 @@ class CheckpointPrefetcher:
             self._cond.notify_all()
 
 
-def _madvise_sequential(tensors: Iterable[torch.Tensor]) -> None:
-    """Keep consumed file-backed storages from acquiring mmap reuse protection."""
+# Linux 5.14+. Python's mmap does not always expose this advice.
+_MADV_POPULATE_READ = 22
+
+
+def _advise_checkpoint_mapping(
+    tensors: Iterable[torch.Tensor], *, populate: bool
+) -> None:
+    """Mark mappings for sequential use and optionally populate their page tables."""
     if sys.platform != "linux":
         return
     ranges = []
@@ -727,11 +790,31 @@ def _madvise_sequential(tensors: Iterable[torch.Tensor]) -> None:
     madvise = libc.madvise
     madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
     madvise.restype = ctypes.c_int
+    # Range reads warm the file cache, but the consumer has a new mapping.
+    # Faulting its pages during a large host-to-device copy can stall the transfer.
+    advice = (
+        (mmap.MADV_SEQUENTIAL, _MADV_POPULATE_READ)
+        if populate
+        else (mmap.MADV_SEQUENTIAL,)
+    )
     for start, end in merged:
-        if madvise(start, end - start, mmap.MADV_SEQUENTIAL):
-            logger.debug(
-                f"Could not advise checkpoint mapping: {os.strerror(ctypes.get_errno())}"
-            )
+        for hint in advice:
+            if madvise(start, end - start, hint) == 0:
+                continue
+            error = ctypes.get_errno()
+            # Older kernels reject POPULATE_READ with EINVAL. Keep demand paging
+            # available, but surface unexpected failures such as memory pressure.
+            if hint == _MADV_POPULATE_READ and error not in (
+                errno.EINVAL,
+                errno.ENOSYS,
+                errno.EOPNOTSUPP,
+            ):
+                logger.warning(
+                    f"MADV_POPULATE_READ failed for {end - start} checkpoint bytes "
+                    f"({os.strerror(error)}). Continuing with demand paging."
+                )
+            else:
+                logger.debug(f"Checkpoint madvise({hint}) failed: {os.strerror(error)}")
 
 
 def safetensors_weights_iterator(
@@ -743,6 +826,7 @@ def safetensors_weights_iterator(
     *,
     local_rank: int,
     local_world_size: int,
+    prefetch_run_dir: str | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files.
 
@@ -771,6 +855,7 @@ def safetensors_weights_iterator(
             num_threads=prefetch_num_threads,
             local_rank=local_rank,
             local_world_size=local_world_size,
+            prefetch_run_dir=prefetch_run_dir,
         )
         prefetcher.start()
 
@@ -787,7 +872,9 @@ def safetensors_weights_iterator(
                 prefetcher.wait_file(file_idx)
             result = safetensors.torch.load_file(st_file, device="cpu")
             if prefetcher is not None:
-                _madvise_sequential(result.values())
+                _advise_checkpoint_mapping(
+                    result.values(), populate=prefetcher.can_populate_mapping(file_idx)
+                )
             yield from result.items()
             if prefetcher is not None:
                 prefetcher.advance(file_idx)
@@ -798,18 +885,24 @@ def safetensors_weights_iterator(
 
 def safetensors_filtered_weights_iterator(
     hf_weights_files: list[str],
-    accept: Callable[[str], bool],
+    accept: Callable[[str], bool] | None,
     prefetch: bool = False,
     prefetch_num_threads: int = 8,
     *,
     local_rank: int,
     local_world_size: int,
+    prefetch_run_dir: str | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Yield accepted tensors one at a time via ``get_tensor``, never load_file.
 
     Used when a model must skip huge tables (Engram embed) that share a shard
     with ordinary weights. Rejected keys are not materialized.
     """
+    from tokenspeed.runtime.model_loader.object_store import (
+        RemoteSafetensorsFile,
+        is_object_store_uri,
+    )
+
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     )
@@ -820,6 +913,7 @@ def safetensors_filtered_weights_iterator(
             num_threads=prefetch_num_threads,
             local_rank=local_rank,
             local_world_size=local_world_size,
+            prefetch_run_dir=prefetch_run_dir,
         )
         prefetcher.start()
     try:
@@ -833,9 +927,13 @@ def safetensors_filtered_weights_iterator(
         ):
             if prefetcher is not None:
                 prefetcher.wait_file(file_idx)
-            with safe_open(st_file, framework="pt", device="cpu") as handle:
+            with (
+                nullcontext(RemoteSafetensorsFile(st_file))
+                if is_object_store_uri(st_file)
+                else safe_open(st_file, framework="pt", device="cpu")
+            ) as handle:
                 for key in handle.keys():
-                    if not accept(key):
+                    if accept is not None and not accept(key):
                         continue
                     yield key, handle.get_tensor(key)
             if prefetcher is not None:
@@ -854,14 +952,22 @@ def safetensors_tensor_shapes(
 ) -> dict[str, tuple[int, ...]]:
     """Return each tensor's shape as the shards' headers declare it.
 
-    Reads only each shard's length-prefixed JSON header, never tensor data,
+    Reads each shard's JSON header and checks the declared data extent,
     so a caller can refuse a checkpoint before loading any of it. A shard
     whose header will not parse, or whose file is shorter than the data its
     header declares (truncated, or still being written), raises ``ValueError``.
     """
+    from tokenspeed.runtime.model_loader.object_store import (
+        RemoteSafetensorsFile,
+        is_object_store_uri,
+    )
+
     shapes: dict[str, tuple[int, ...]] = {}
     for path in hf_weights_files:
         try:
+            if is_object_store_uri(os.fspath(path)):
+                shapes.update(RemoteSafetensorsFile(path).tensor_shapes())
+                continue
             with open(path, "rb") as f:
                 (header_len,) = struct.unpack("<Q", f.read(8))
                 if header_len > _MAX_SAFETENSORS_HEADER_BYTES:
@@ -1359,7 +1465,9 @@ def split_kv_cache_scales(
     for name, tensor in weights:
         if name.endswith(KV_CACHE_SCALE_SUFFIXES):
             if not bool(torch.all(tensor == 1)):
-                scales[name] = tensor
+                # Read after the stream ends, which owns ``tensor`` only until
+                # the next one is requested.
+                scales[name] = tensor.clone()
             continue
         yield name, tensor
 

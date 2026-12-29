@@ -29,15 +29,26 @@ from dataclasses import dataclass
 
 import torch
 from tokenspeed_kernel.ops.gemm import (
+    has_swiglu_mm_fp8_blockscale,
     mm,
     mm_activation_scale_layout,
+    mxfp8_decode_warmup,
+    mxfp8_decode_warmup_rows,
+    prepare_mxfp8_decode_weight,
     prepare_mxfp8_weight_scales,
+    prepare_shuffled_mxfp8_weight_scales,
+    swiglu_mm_fp8_blockscale,
 )
 from tokenspeed_kernel.ops.gemm.deepgemm import prepare_deepgemm_fp8_weight
-from tokenspeed_kernel.ops.quantization import quantize_fp8
+from tokenspeed_kernel.ops.quantization import (
+    quantize_fp8,
+    silu_and_mul_quantize_fp8_group32,
+    silu_and_mul_quantize_fp8_group128,
+)
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from torch.nn.parameter import Parameter
 
+from tokenspeed.runtime.layers.activation import SiluAndMul
 from tokenspeed.runtime.layers.parameter import (
     BlockQuantScaleParameter,
     ModelWeightParameter,
@@ -59,6 +70,10 @@ class Fp8LinearMethod(LinearMethodBase):
         # 1x32 weight scales in the native GEMM's layout, or None for the
         # original path. see prepare_weight_scales.
         self.prepared_weight_scales: torch.Tensor | None = None
+        # The canonical 1x32 weight scales shuffled for the native gfx950
+        # GEMM, passed next to them; see prepare_weight_scales.
+        self.shuffled_weight_scales: torch.Tensor | None = None
+        self.decode_weight: torch.Tensor | None = None
         # DeepGEMM's E4M3 projection scales, when it serves this layer. They
         # and the prepacked scales above are exclusive: a subclass that prepares
         # both lets the activation's scale layout pick the GEMM.
@@ -273,14 +288,18 @@ class Fp8LinearMethod(LinearMethodBase):
 
     @torch.no_grad()
     def prepare_weight_scales(self, layer: torch.nn.Module) -> None:
-        """Derive this layer's prepacked 1x32 weight scales from the loaded ones.
+        """Derive prepacked and shuffled 1x32 scales from the loaded weights.
 
         The original path swizzles the weight scales inside every forward,
-        preparing them once removes that. A model opts in by calling this once
-        its loaded weights are final (``post_load_weights`` and
-        ``post_quant_warmup``), which also covers live weight updates: the first
-        call keeps the result, and later calls copy into that buffer, so
-        captured CUDA graphs keep reading the same address.
+        preparing them once removes that. The shuffled copy lets the native
+        gfx950 GEMM read the weight scales one dword per row. A model opts in
+        by calling this once its loaded weights are final
+        (``post_load_weights`` and ``post_quant_warmup``), which also covers
+        live weight updates: the first call keeps each result, and later calls
+        copy into that buffer, so captured CUDA graphs keep reading the same
+        address. The loader makes the first call inside the weights memory
+        region (weights_region around load_model), so both buffers follow the
+        weights' release and resume policy.
         """
         if (
             not self.block_quant
@@ -289,14 +308,18 @@ class Fp8LinearMethod(LinearMethodBase):
             or layer.weight_scale_inv.dtype != torch.uint8
         ):
             return
-        prepared = prepare_mxfp8_weight_scales(layer.weight, layer.weight_scale_inv)
-        cached = self.prepared_weight_scales
-        if cached is None:
-            self.prepared_weight_scales = prepared
-            return
-        if prepared is None or prepared.shape != cached.shape:
-            raise ValueError("prepacked MXFP8 weight scales changed layout")
-        cached.copy_(prepared)
+        self.prepared_weight_scales = _refresh_weight_scales(
+            self.prepared_weight_scales,
+            prepare_mxfp8_weight_scales(layer.weight, layer.weight_scale_inv),
+        )
+        self.shuffled_weight_scales = _refresh_weight_scales(
+            self.shuffled_weight_scales,
+            prepare_shuffled_mxfp8_weight_scales(layer.weight, layer.weight_scale_inv),
+        )
+        self.decode_weight = _refresh_weight_scales(
+            self.decode_weight,
+            prepare_mxfp8_decode_weight(layer.weight, layer.weight_scale_inv),
+        )
 
     def apply_into(self, layer, x, bias, block_scale, output_dtype, out):
         if not self.block_quant:
@@ -380,12 +403,55 @@ class Fp8LinearMethod(LinearMethodBase):
             block_size=self.quant_config.weight_block_size,
             solution=self._get_block_solution(),
             out=out_2d,
+            shuffled_B_scales=self.shuffled_weight_scales,
+            decode_B=self.decode_weight,
         )
         return (
             out
             if out is not None
             else output.to(dtype=output_dtype).view(*output_shape)
         )
+
+    def apply_with_activation(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        activation: torch.nn.Module,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """SwiGLU before this linear, with the bits of the separate kernels.
+
+        Where a [128, 128] FP32 block-scale GEMM quantizes the BF16 rows
+        itself (``has_swiglu_mm_fp8_blockscale``), it applies the SwiGLU to
+        them too, one kernel in all. Otherwise, where the layer takes
+        producer-quantized rows (``takes_group_fp8_rows`` or
+        ``takes_group32_fp8_rows``), one kernel computes the activation and
+        its codes."""
+        if (
+            isinstance(activation, SiluAndMul)
+            and bias is None
+            and x.dtype == torch.bfloat16
+            and _has_fp32_block_scales(layer)
+            and has_swiglu_mm_fp8_blockscale(x, layer.weight)
+        ):
+            return swiglu_mm_fp8_blockscale(
+                x, layer.weight, layer.weight_scale_inv, activation.swiglu_limit
+            )
+        if (
+            isinstance(activation, SiluAndMul)
+            and x.ndim == 2
+            and x.dtype == torch.bfloat16
+            and x.stride(-1) == 1
+        ):
+            quantize = None
+            if takes_group_fp8_rows(layer, x.shape[0]):
+                quantize = silu_and_mul_quantize_fp8_group128
+            elif takes_group32_fp8_rows(layer):
+                quantize = silu_and_mul_quantize_fp8_group32
+            if quantize is not None:
+                codes, scales = quantize(x, activation.swiglu_limit)
+                return self._apply_block(layer, codes, bias, scales, x.dtype, None)
+        return self.apply(layer, activation(x), bias)
 
     def apply(
         self,
@@ -442,6 +508,30 @@ class Fp8LinearMethod(LinearMethodBase):
         # Block and dynamic activation scales are found per call, so no producer can apply them.
         return None if self.block_quant else layer.input_scale
 
+    def activation_scale_layouts(self) -> frozenset[str]:
+        """Return group-32 activation scale layouts this method reads as given.
+
+        Canonical is always among them: every path takes it, and it is the
+        only one a caller can select rows of. Prepared weight scales add the
+        prepacked GEMM's swizzled layout. A subclass whose GEMM reads another
+        layout adds it.
+        """
+        if self.prepared_weight_scales is None:
+            return frozenset({"canonical"})
+        return frozenset({"canonical", "swizzled"})
+
+
+def fp8_activation_scale_layouts(layer: torch.nn.Module) -> frozenset[str]:
+    """The group-32 activation scale layouts ``layer``'s GEMMs read as given.
+
+    A producer that quantizes ``layer``'s input picks one of them, so the
+    GEMM needs no scale repack. Layers without an FP8 method read canonical.
+    """
+    method = layer.quant_method
+    if not isinstance(method, Fp8LinearMethod):
+        return frozenset({"canonical"})
+    return method.activation_scale_layouts()
+
 
 def prepare_fp8_linear_weight_scales(model: torch.nn.Module) -> None:
     """Prepare or refresh the prepacked weight scales of a model's FP8 linears.
@@ -457,15 +547,79 @@ def prepare_fp8_linear_weight_scales(model: torch.nn.Module) -> None:
             quant_method.prepare_weight_scales(module)
 
 
+@torch.inference_mode()
+def warmup_mxfp8_linear_decode(model: torch.nn.Module) -> None:
+    """Warm the decode variants for the model's loaded MXFP8 linears."""
+    seen = set()
+    with mxfp8_decode_warmup():
+        for layer in model.modules():
+            method = getattr(layer, "quant_method", None)
+            if (
+                not isinstance(method, Fp8LinearMethod)
+                or not method.block_quant
+                or tuple(method.quant_config.weight_block_size) != (1, 32)
+                or method.prepared_weight_scales is not None
+            ):
+                continue
+            weight, scales = layer.weight, layer.weight_scale_inv
+            if (
+                weight.dtype != torch.float8_e4m3fn
+                or scales.dtype != torch.uint8
+                or scales.stride(1) != 1
+            ):
+                continue
+            key = (
+                weight.device,
+                weight.shape,
+                weight.stride(),
+                weight.data_ptr() % 16,
+                scales.stride(),
+                scales.data_ptr() % 16,
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            rows = mxfp8_decode_warmup_rows(weight)
+            if not rows:
+                continue
+            k = weight.shape[1]
+            # A producer can pass a contiguous row slice with an unaligned
+            # scale pointer if the scale row is not a multiple of 16 bytes.
+            warm_offset_scales = (k // 32) % 16 != 0
+            input_rows = rows[-1] + int(warm_offset_scales)
+            for dtype in (torch.bfloat16, torch.float16):
+                inputs = torch.ones((input_rows, k), device=weight.device, dtype=dtype)
+                for m in rows:
+                    method._apply_block(layer, inputs[:m], None, None, dtype, None)
+                if warm_offset_scales:
+                    codes, block_scales = quantize_fp8(
+                        inputs,
+                        granularity="token_group",
+                        group_size=32,
+                        scale_encoding="ue8m0",
+                        enable_pdl=pdl_enabled(),
+                    )
+                    for m in rows:
+                        method._apply_block(
+                            layer,
+                            codes[1 : m + 1],
+                            None,
+                            block_scales[1 : m + 1],
+                            dtype,
+                            None,
+                        )
+
+
 @dataclass(frozen=True)
 class GroupFp8Rows:
     """Activation rows a producer quantized for a block-FP8 linear.
 
-    E4M3 ``codes [rows, K]`` and FP32 ``scales [rows, K / 128]`` (K-major),
-    bit for bit what ``quantize_fp8(granularity="token_group", group_size=128,
-    scale_encoding="float32")``'s reciprocal form writes for the producer's
-    BF16 rows. A producer that writes them saves the GEMM's separate
-    quantization launch.
+    E4M3 ``codes [rows, K]`` and K-major scales, bit for bit what
+    ``quantize_fp8(granularity="token_group")`` writes for the producer's BF16
+    rows: FP32 ``[rows, K / 128]`` (``group_size=128``, the reciprocal form)
+    for a [128, 128] weight, or UE8M0 bytes ``[rows, K / 32]``
+    (``group_size=32``) for a [1, 32] weight. A producer that writes them
+    saves the GEMM's separate quantization launch.
     """
 
     codes: torch.Tensor
@@ -477,6 +631,27 @@ class GroupFp8Rows:
             torch.empty((rows, cols), dtype=torch.float8_e4m3fn, device=device),
             torch.empty((rows, cols // 128), dtype=torch.float32, device=device),
         )
+
+    @classmethod
+    def for_layer(cls, layer: torch.nn.Module, rows: int) -> GroupFp8Rows | None:
+        """Buffers for ``layer``'s ``rows``-row input in the groups its GEMM
+        reads, or None where its producer should not quantize them."""
+        group32 = takes_group32_fp8_rows(layer)
+        if not group32 and not takes_group_fp8_rows(layer, rows):
+            return None
+        cols, device = layer.weight.shape[1], layer.weight.device
+        if group32:
+            return cls(
+                torch.empty((rows, cols), dtype=torch.float8_e4m3fn, device=device),
+                torch.empty((rows, cols // 32), dtype=torch.uint8, device=device),
+            )
+        return cls.empty(rows, cols, device)
+
+    def feeds(self, layer: torch.nn.Module) -> bool:
+        """Whether ``layer``'s GEMM reads these rows' groups."""
+        if self.scales.dtype == torch.uint8:
+            return takes_group32_fp8_rows(layer)
+        return takes_group_fp8_rows(layer, self.codes.shape[0])
 
     def head(self, rows: int) -> GroupFp8Rows:
         """The leading ``rows`` rows."""
@@ -490,6 +665,31 @@ class GroupFp8Rows:
 _PRODUCER_FP8_MIN_ROWS = 8
 
 
+def _refresh_weight_scales(
+    cached: torch.Tensor | None, prepared: torch.Tensor | None
+) -> torch.Tensor | None:
+    # The first result is kept; later ones copy into it, so captured graphs
+    # keep reading one address.
+    if cached is None:
+        return prepared
+    if prepared is None or prepared.shape != cached.shape:
+        raise ValueError("prepared MXFP8 weight scales changed layout")
+    cached.copy_(prepared)
+    return cached
+
+
+def _has_fp32_block_scales(layer: torch.nn.Module) -> bool:
+    """Whether ``layer`` is a [128, 128] block-FP8 linear with FP32 weight
+    scales, as the group-128 activation paths require."""
+    method = layer.quant_method
+    return (
+        isinstance(method, Fp8LinearMethod)
+        and method.block_quant
+        and list(method.quant_config.weight_block_size) == [128, 128]
+        and layer.weight_scale_inv.dtype == torch.float32
+    )
+
+
 def takes_group_fp8_rows(layer: torch.nn.Module, rows: int) -> bool:
     """Whether ``layer``'s producer should quantize its ``rows``-row input
     (``GroupFp8Rows``).
@@ -499,13 +699,23 @@ def takes_group_fp8_rows(layer: torch.nn.Module, rows: int) -> bool:
     GEMMs read E4M3 rows with K-major FP32 group scales, from 8 rows on
     (``_PRODUCER_FP8_MIN_ROWS``).
     """
-    method = layer.quant_method
     return (
         rows >= _PRODUCER_FP8_MIN_ROWS
-        and isinstance(method, Fp8LinearMethod)
+        and _has_fp32_block_scales(layer)
+        and current_platform().is_cdna4
+    )
+
+
+def takes_group32_fp8_rows(layer: torch.nn.Module) -> bool:
+    """Whether ``layer`` reads E4M3 rows with canonical group-32 UE8M0 scales:
+    a [1, 32] block-FP8 linear on gfx950 without prepacked weight scales."""
+    method = layer.quant_method
+    return (
+        isinstance(method, Fp8LinearMethod)
         and method.block_quant
-        and list(method.quant_config.weight_block_size) == [128, 128]
-        and layer.weight_scale_inv.dtype == torch.float32
+        and method.prepared_weight_scales is None
+        and list(method.quant_config.weight_block_size) == [1, 32]
+        and layer.weight_scale_inv.dtype == torch.uint8
         and current_platform().is_cdna4
     )
 

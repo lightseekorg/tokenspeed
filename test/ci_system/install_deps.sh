@@ -1,10 +1,30 @@
 #!/bin/bash
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 set -e
 
 # ============================================================
 # Platform dispatcher
 #
-# AMD/ROCm runners (e.g. amd-mi35x-* and amd-mi355-*) share the same
+# AMD/ROCm runners (e.g. amd-mi350-* and amd-mi355-*) share the same
 # install entry point in CI yaml configs, but need a different toolchain.
 # Hand off to the ROCm-specific script when running on an AMD runner.
 # ============================================================
@@ -22,6 +42,8 @@ for pat in "${AMD_RUNNER_LABEL_PATTERNS[@]}"; do
     fi
 done
 
+source "${SCRIPT_DIR}/install_cuda_deps.sh"
+
 # ============================================================
 # Configuration
 # ============================================================
@@ -38,30 +60,6 @@ CUDA_REQ="${WORKSPACE}/tokenspeed-kernel/python/requirements/cuda.txt"
 configure_package_cache
 configure_nvcc_cache
 show_nvcc_cache_stats before
-
-# Wrap pip install in a retry loop. PyPI's CDN occasionally returns a
-# bad Content-Type for /simple/<pkg>/ pages (most recently observed for
-# starlette on 2026-04-30); pip silently skips those pages, fails to
-# find any version, and the resolver gives up. pip's own --retries flag
-# does not retry past that warning, so we wrap the whole invocation.
-pip_install_with_retry() {
-    local max_attempts=5
-    local attempt=1
-    local delay=10
-    while [ "${attempt}" -le "${max_attempts}" ]; do
-        if "$@"; then
-            return 0
-        fi
-        if [ "${attempt}" -eq "${max_attempts}" ]; then
-            echo "pip install failed after ${max_attempts} attempts: $*" >&2
-            return 1
-        fi
-        echo "pip install attempt ${attempt}/${max_attempts} failed; retrying in ${delay}s..." >&2
-        sleep "${delay}"
-        attempt=$((attempt + 1))
-        delay=$((delay * 2))
-    done
-}
 
 run_as_root() {
     if [ "$(id -u)" -eq 0 ]; then
@@ -98,21 +96,7 @@ ensure_flashinfer_jit_cache() {
         return 0
     fi
 
-    local wheel_url
-    wheel_url="$(python3 "${SCRIPT_DIR}/flashinfer_jit_cache_installer.py" \
-        --requirements "${CUDA_REQ}" \
-        --cuda-index "${CUINDEX}")"
-    if [ -z "${wheel_url}" ]; then
-        return 0
-    fi
-
-    # Since 0.7.0 the pinned wheel depends on separate architecture providers.
-    local index_url="https://flashinfer.ai/whl/cu${CUINDEX}"
-    if [[ "${wheel_url}" == */nightly-v* ]]; then
-        index_url="https://flashinfer.ai/whl/nightly/cu${CUINDEX}"
-    fi
-    pip_install_with_retry pip3 install --break-system-packages \
-        --force-reinstall --index-url "${index_url}" "${wheel_url}"
+    install_flashinfer_jit_cache "${CUDA_REQ}" "${CUINDEX}"
 }
 
 echo "=========================================="
@@ -126,17 +110,7 @@ echo "=========================================="
 echo "=== Step 1: Determine CUDA index and architecture ==="
 TORCH_CUDA_VERSION="$(python3 -c \
     'import torch; print(torch.version.cuda or "")' 2>/dev/null || true)"
-case "${TORCH_CUDA_VERSION}" in
-    12.9*) CUINDEX=129 ;;
-    13.0*) CUINDEX=130 ;;
-    *)
-        case "${CUDA_VERSION}" in
-            12.9*) CUINDEX=129 ;;
-            13.0*) CUINDEX=130 ;;
-            *)     CUINDEX=130 ;;
-        esac
-        ;;
-esac
+CUINDEX="$(cuda_wheel_index "${TORCH_CUDA_VERSION}" "${CUDA_VERSION}" "${TOKENSPEED_CI_TORCH_CUDA:-}")"
 echo "PyTorch CUDA version: ${TORCH_CUDA_VERSION:-unknown}"
 echo "PyTorch wheel index: cu${CUINDEX}"
 
@@ -157,8 +131,7 @@ else
     echo "apt packages already installed, skipping apt"
 fi
 echo "=== Step 2: Upgrade pip/setuptools/wheel ==="
-python3 -m pip install --upgrade --ignore-installed --break-system-packages \
-    pip setuptools wheel
+upgrade_cuda_build_tools
 
 # ============================================================
 # Step 3: Sync FlashInfer JIT cache on Blackwell runners
@@ -186,7 +159,7 @@ if [[ "${FLASHINFER_PIN_VERSION}" =~ ^([0-9]+\.[0-9]+\.[0-9]+)\.dev([0-9]{8})$ ]
         "${NIGHTLY_WHEEL}" "${NIGHTLY_CUBIN_WHEEL}"
 fi
 cd ${WORKSPACE}
-export PIP_EXTRA_INDEX_URL="https://download.pytorch.org/whl/cu${CUINDEX}"
+install_cuda_requirements "${CUDA_REQ}" "${CUINDEX}"
 TOKENSPEED_KERNEL_BACKEND=cuda FLASHINFER_CUDA_ARCH_LIST="${FI_ARCH}" \
 pip_install_with_retry pip3 install tokenspeed-kernel/python/ --no-build-isolation -v
 show_nvcc_cache_stats after
@@ -260,6 +233,8 @@ if [ -n "${FLASHINFER_PYTHON_SPEC}" ]; then
         0.7.4) FLASHINFER_CUBIN_SHA256="8af62986f52e8cd29d1eaef7ecc63c441c1c214bd33175019a8f548a128bc2e2" ;;
         0.7.5) FLASHINFER_CUBIN_SHA256="d9e45f4b025d1fd81ad99dc73a2d865e1037b1313fe7bc04de8bfb4d2612a71c" ;;
         0.7.6) FLASHINFER_CUBIN_SHA256="e96f034a667dd726f7dcd693f2cbce96ccca488e6fe6b1e4c3e249f56d0a3219" ;;
+        0.7.7) FLASHINFER_CUBIN_SHA256="713a28645f6ca3a46fd7b78311a1a432aef63e80b59caf71a4c7166443be4a33" ;;
+        0.7.8) FLASHINFER_CUBIN_SHA256="fafb513bf4f891ebfcafd66fda374cdd4c5ea329a9c61f5cffd392ea12ef50c9" ;;
         *) echo "No SHA256 pinned for flashinfer-cubin ${FLASHINFER_VERSION}" >&2; exit 1 ;;
     esac
     # Nightlies version as X.Y.Z.devYYYYMMDD but tag as nightly-vX.Y.Z-YYYYMMDD,

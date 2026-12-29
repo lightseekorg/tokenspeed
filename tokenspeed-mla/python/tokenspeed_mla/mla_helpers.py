@@ -60,29 +60,60 @@ def compact_split_block_coord(offsets, tasks, params):
 
 
 @cute.jit
-def make_compact_split_workspace(H, D, S, B, workspace, partial_dtype, acc_dtype):
-    """Share a packed split axis across requests; the batch stride is zero."""
-    slots = cutlass.Int64(cute.size(workspace)) // (cutlass.Int64(H) * S * (D + 1) * 4)
+def make_split_workspace(
+    H,
+    D,
+    S,
+    B,
+    workspace,
+    partial_dtype,
+    acc_dtype,
+    *,
+    uniform_splits,
+    split_major: cutlass.Constexpr,
+):
+    """Lay out partials for uniform splits or a compact per-request plan."""
+    if cutlass.const_expr(uniform_splits is None):
+        # Requests share the split axis. The caller rebases each request to
+        # its first slot, so the batch stride is zero for both tensors.
+        slots = cutlass.Int64(cute.size(workspace)) // (
+            cutlass.Int64(H) * S * (D + 1) * 4
+        )
+        batch_stride = 0
+        total_rows = slots * H * S
+    else:
+        slots = cutlass.Int64(uniform_splits)
+        batch_stride = slots * H * S
+        total_rows = batch_stride * B
+    # A split-major workspace keeps the rows written by each CTA together.
+    # Both layouts use the same slots, also when rebasing a sliced batch.
+    if cutlass.const_expr(split_major):
+        head_stride, split_stride = 1, H
+    else:
+        head_stride, split_stride = slots, 1
     output = cute.make_tensor(
         cute.recast_ptr(workspace.iterator, dtype=partial_dtype),
         cute.make_layout(
             (H, slots, D, S, B),
             stride=(
-                cute.assume(slots * D, 32),
-                D,
+                cute.assume(head_stride * D, 32),
+                cute.assume(split_stride * D, 32),
                 1,
                 cute.assume(slots * H * D, 32),
-                0,
+                cute.assume(batch_stride * D, 32),
             ),
         ),
     )
     lse = cute.make_tensor(
         cute.recast_ptr(
             workspace.iterator
-            + cute.assume(slots * H * S * D * (partial_dtype.width // 8), 32),
+            + cute.assume(total_rows * D * (partial_dtype.width // 8), 32),
             dtype=acc_dtype,
         ),
-        cute.make_layout((H, slots, S, B), stride=(slots, 1, slots * H, 0)),
+        cute.make_layout(
+            (H, slots, S, B),
+            stride=(head_stride, split_stride, slots * H, batch_stride),
+        ),
     )
     return output, lse
 

@@ -20,10 +20,12 @@
 
 from __future__ import annotations
 
+import tokenspeed_kernel.ops.moe._triton.relu2  # noqa: F401
 import tokenspeed_kernel.ops.moe._triton.routed_norm  # noqa: F401
 import torch
 from tokenspeed_kernel.import_ref import ImportRef
 from tokenspeed_kernel.ops.activation.triton import moe_finalize_add_shared
+from tokenspeed_kernel.ops.gemm.types import RouterLogitPartials
 from tokenspeed_kernel.ops.moe import _bf16_routes_moe_apply, _bf16_routes_moe_warmup
 from tokenspeed_kernel.ops.moe._triton.bf16 import (
     _check_route_tensors as _check_bf16_route_tensors,
@@ -34,6 +36,7 @@ from tokenspeed_kernel.ops.moe._triton.bf16 import _validate as _validate_bf16_m
 from tokenspeed_kernel.ops.moe._triton.decode_sigmoid_topk import (
     decode_sigmoid_bias_topk,
 )
+from tokenspeed_kernel.ops.moe._triton.expert_load import triton_record_expert_load
 from tokenspeed_kernel.ops.moe._triton.fp8 import (
     _triton_fp8_moe_impl,
     _validate_fp8_moe,
@@ -51,9 +54,7 @@ from tokenspeed_kernel.ops.moe._triton.kimi3_sigmoid_topk import (
 from tokenspeed_kernel.ops.moe._triton.latent_input import (
     triton_latent_input_packed,
 )
-from tokenspeed_kernel.ops.moe._triton.minimax_topk import (
-    minimax_biased_grouped_topk,
-)
+from tokenspeed_kernel.ops.moe._triton.minimax_topk import minimax_biased_grouped_topk
 from tokenspeed_kernel.ops.moe._triton.mxfp4 import _moe as _triton_mxfp4_moe_impl
 from tokenspeed_kernel.ops.moe._triton.sigmoid_topk_routing import (
     triton_sigmoid_bias_topk_routing,
@@ -62,6 +63,7 @@ from tokenspeed_kernel.ops.moe._triton.softmax_topk import triton_softmax_topk
 from tokenspeed_kernel.ops.moe._triton.sqrt_softplus_topk import (
     triton_sqrt_softplus_topk,
 )
+from tokenspeed_kernel.ops.moe.types import RouterBiasSpace
 from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement, pdl_enabled
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import (
@@ -71,7 +73,7 @@ from tokenspeed_kernel.signature import (
 )
 
 # ===-----------------------------------------------------------------------===#
-# Routing: softmax top-k (NVIDIA, AMD gfx1250)
+# Routing: softmax top-k (NVIDIA, AMD gfx120x, gfx1250)
 # ===-----------------------------------------------------------------------===#
 
 
@@ -81,6 +83,22 @@ register_kernel(
     name="triton_softmax_topk",
     solution="triton",
     capability=CapabilityRequirement(vendors=frozenset({"nvidia"})),
+    signatures=format_signatures(
+        "router_logits", "dense", {torch.float16, torch.bfloat16, torch.float32}
+    ),
+    priority=Priority.PERFORMANT,
+)(triton_softmax_topk)
+
+register_kernel(
+    "moe",
+    "softmax_topk",
+    name="triton_softmax_topk_gfx120x",
+    solution="triton",
+    capability=CapabilityRequirement(
+        min_arch_version=ArchVersion(12, 0),
+        max_arch_version=ArchVersion(12, 0),
+        vendors=frozenset({"amd"}),
+    ),
     signatures=format_signatures(
         "router_logits", "dense", {torch.float16, torch.bfloat16, torch.float32}
     ),
@@ -140,17 +158,20 @@ register_kernel(
         "router_logits", "dense", {torch.float16, torch.bfloat16, torch.float32}
     ),
     priority=Priority.PERFORMANT,
+    features=frozenset({"num_token_non_padded", "logit_bias_space", "logit_partials"}),
     traits={"supports_output_buffers": frozenset({True})},
 )
 def triton_minimax_sigmoid_bias_topk(
     *,
-    router_logits: torch.Tensor,
+    router_logits: torch.Tensor | RouterLogitPartials,
     correction_bias: torch.Tensor,
     topk: int,
     routed_scaling_factor: float,
     normalize_topk_weights: bool,
+    bias_space: RouterBiasSpace,
     weights_dtype: torch.dtype = torch.float32,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    num_token_non_padded: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused single-kernel routing via the minimax biased-topk Triton kernel.
 
@@ -158,6 +179,13 @@ def triton_minimax_sigmoid_bias_topk(
     expert group; the multi-launch torch reference costs ~3x on NVIDIA
     (40us vs 13us at [1, 896] topk=16). ``hidden_states`` is only shape-
     validated by the kernel wrapper, so the logits stand in for it.
+
+    ``num_token_non_padded`` is an optional [1] INT32 device count of leading
+    rows to route; later rows get ids -1 and weights 0. None routes every row.
+    ``bias_space`` selects whether ``correction_bias`` is added in ``"score"``
+    space (``sigmoid(logits) + bias``) or ``"logit"`` space (``logits + bias``).
+    ``router_logits`` may be ``RouterLogitPartials``, which the kernel adds in
+    slice order as it loads each row.
     """
     if out is not None and not normalize_topk_weights and out[0].dtype != torch.float32:
         raise ValueError(
@@ -165,7 +193,11 @@ def triton_minimax_sigmoid_bias_topk(
         )
     # The kernel scales only when it renormalizes, so keep fp32 through mul_.
     topk_weights, topk_ids = minimax_biased_grouped_topk(
-        router_logits,
+        (
+            router_logits.partials[0]
+            if isinstance(router_logits, RouterLogitPartials)
+            else router_logits
+        ),
         router_logits,
         correction_bias,
         topk=topk,
@@ -174,8 +206,10 @@ def triton_minimax_sigmoid_bias_topk(
         topk_group=1,
         num_fused_shared_experts=0,
         routed_scaling_factor=routed_scaling_factor,
+        num_token_non_padded=num_token_non_padded,
         weights_dtype=weights_dtype if normalize_topk_weights else torch.float32,
         out=out,
+        bias_space=bias_space,
     )
     if not normalize_topk_weights:
         topk_weights.mul_(routed_scaling_factor)
@@ -207,7 +241,7 @@ _PACKED_CONTRACT = {
 
 def _invoke_packed(
     *,
-    router_logits: torch.Tensor,
+    router_logits: torch.Tensor | RouterLogitPartials,
     correction_bias: torch.Tensor,
     topk: int,
     routed_scaling_factor: float,
@@ -215,6 +249,7 @@ def _invoke_packed(
     weights_dtype: torch.dtype,
     logical_to_physical_map: torch.Tensor | None = None,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    num_token_non_padded: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Launch the packed K3 specialist after layout/dtype adapters.
 
@@ -226,7 +261,11 @@ def _invoke_packed(
     if topk != 16:
         raise ValueError(f"packed Kimi K3 top-k supports only topk=16, got {topk}")
     return kimi3_sigmoid_bias_topk(
-        router_logits.contiguous(),
+        (
+            router_logits
+            if isinstance(router_logits, RouterLogitPartials)
+            else router_logits.contiguous()
+        ),
         correction_bias.float().contiguous(),
         routed_scaling_factor=routed_scaling_factor,
         normalize_topk_weights=normalize_topk_weights,
@@ -238,6 +277,7 @@ def _invoke_packed(
         weights_dtype=weights_dtype,
         enable_pdl=pdl_enabled(),
         out=out,
+        num_token_non_padded=num_token_non_padded,
     )
 
 
@@ -252,6 +292,7 @@ _PACKED_SIGNATURES = format_signatures("router_logits", "dense", {torch.float32}
     capability=CapabilityRequirement(vendors=frozenset({"nvidia"})),
     signatures=_PACKED_SIGNATURES,
     priority=Priority.SPECIALIZED,
+    features=frozenset({"num_token_non_padded", "logit_partials"}),
     traits={
         **_PACKED_CONTRACT,
         "tokens": _PACKED_ROWS_NVIDIA,
@@ -260,18 +301,20 @@ _PACKED_SIGNATURES = format_signatures("router_logits", "dense", {torch.float32}
 )
 def triton_kimi3_packed_sigmoid_bias_topk_nvidia(
     *,
-    router_logits: torch.Tensor,
+    router_logits: torch.Tensor | RouterLogitPartials,
     correction_bias: torch.Tensor,
     topk: int,
     routed_scaling_factor: float,
     normalize_topk_weights: bool,
     weights_dtype: torch.dtype,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    num_token_non_padded: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return packed top-16 weights and ids for FP32 ``[tokens, 896]`` logits.
 
     Arguments follow ``kimi3_sigmoid_bias_topk`` with explicit ``topk=16``.
-    Layouts are made contiguous and correction bias is widened to FP32.
+    Layouts are made contiguous and correction bias is widened to FP32;
+    ``RouterLogitPartials`` are added in slice order.
     Returns ``[tokens, 16]`` weights in ``weights_dtype`` and INT32 ids;
     mapped variants translate ids through ``logical_to_physical_map``.
     """
@@ -283,6 +326,7 @@ def triton_kimi3_packed_sigmoid_bias_topk_nvidia(
         normalize_topk_weights=normalize_topk_weights,
         weights_dtype=weights_dtype,
         out=out,
+        num_token_non_padded=num_token_non_padded,
     )
 
 
@@ -294,6 +338,7 @@ def triton_kimi3_packed_sigmoid_bias_topk_nvidia(
     capability=CapabilityRequirement(vendors=frozenset({"nvidia"})),
     signatures=_PACKED_SIGNATURES,
     priority=Priority.SPECIALIZED,
+    features=frozenset({"num_token_non_padded"}),
     traits={
         **_PACKED_CONTRACT,
         "tokens": _PACKED_ROWS_NVIDIA,
@@ -310,6 +355,7 @@ def triton_kimi3_packed_sigmoid_bias_topk_nvidia_mapped(
     logical_to_physical_map: torch.Tensor,
     weights_dtype: torch.dtype,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    num_token_non_padded: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return packed top-16 weights and ids for FP32 ``[tokens, 896]`` logits.
 
@@ -327,6 +373,7 @@ def triton_kimi3_packed_sigmoid_bias_topk_nvidia_mapped(
         logical_to_physical_map=logical_to_physical_map,
         weights_dtype=weights_dtype,
         out=out,
+        num_token_non_padded=num_token_non_padded,
     )
 
 
@@ -466,6 +513,7 @@ def triton_kimi3_packed_sigmoid_bias_topk_gfx1250_mapped(
     # The broader gfx950 Gluon kernel declares no shape traits, so the caller's
     # single-token traits cannot filter it out. Prefer this decode specialization.
     priority=Priority.SPECIALIZED + 1,
+    features=frozenset({"logit_bias_space"}),
     traits={
         "tokens": frozenset({1}),
         "experts": frozenset(range(1, 1025)),
@@ -479,6 +527,7 @@ def triton_decode_sigmoid_bias_topk(
     topk: int,
     routed_scaling_factor: float,
     normalize_topk_weights: bool,
+    bias_space: RouterBiasSpace,
     weights_dtype: torch.dtype = torch.float32,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return decode_sigmoid_bias_topk(
@@ -488,6 +537,7 @@ def triton_decode_sigmoid_bias_topk(
         routed_scaling_factor=routed_scaling_factor,
         normalize_topk_weights=normalize_topk_weights,
         weights_dtype=weights_dtype,
+        bias_space=bias_space,
     )
 
 
@@ -499,6 +549,7 @@ def triton_decode_sigmoid_bias_topk(
     capability=CapabilityRequirement(vendors=frozenset({"amd"})),
     signatures=format_signatures("router_logits", "dense", {torch.float32}),
     priority=Priority.SPECIALIZED,
+    features=frozenset({"logit_bias_space"}),
     traits={
         "tokens": frozenset({1}),
         "experts": frozenset(range(1, 1025)),
@@ -513,6 +564,7 @@ def triton_decode_sigmoid_bias_topk_mapped(
     routed_scaling_factor: float,
     normalize_topk_weights: bool,
     logical_to_physical_map: torch.Tensor,
+    bias_space: RouterBiasSpace,
     weights_dtype: torch.dtype = torch.float32,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return decode_sigmoid_bias_topk(
@@ -523,6 +575,7 @@ def triton_decode_sigmoid_bias_topk_mapped(
         normalize_topk_weights=normalize_topk_weights,
         logical_to_physical_map=logical_to_physical_map,
         weights_dtype=weights_dtype,
+        bias_space=bias_space,
     )
 
 
@@ -1098,7 +1151,10 @@ register_kernel(
     name="triton_mxfp8_quantize_routing",
     solution="triton",
     capability=CapabilityRequirement(vendors=frozenset({"nvidia"})),
-    signatures=format_signatures("x", "dense", {torch.float16, torch.bfloat16}),
+    # E4M3: an already-quantized pair, whose routes alone are planned.
+    signatures=format_signatures(
+        "x", "dense", {torch.float16, torch.bfloat16, torch.float8_e4m3fn}
+    ),
     priority=Priority.PERFORMANT,
 )(
     ImportRef(
@@ -1106,3 +1162,14 @@ register_kernel(
         "triton_mxfp8_quantize_routing",
     )
 )
+
+
+register_kernel(
+    "moe",
+    "record_expert_load",
+    name="triton_record_expert_load",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"amd", "nvidia"})),
+    signatures=format_signatures("topk_ids", "dense", {torch.int32, torch.int64}),
+    priority=Priority.PORTABLE,
+)(triton_record_expert_load)

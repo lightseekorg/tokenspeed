@@ -88,6 +88,7 @@ def _inputs(
     second_gate=None,
     zero_token=None,
     separate_rows=False,
+    state_dtype=torch.float32,
     empty=False,
 ):
     """Serving-shaped verify inputs: conv-chunk q/k/v, packed beta, scattered pages.
@@ -152,7 +153,7 @@ def _inputs(
         raw_beta=packed_beta[:, 8 : 8 + heads].to(beta_dtype).view(1, tokens, heads),
         A_log=torch.randn(heads, device=device).mul_(0.1),
         dt_bias=torch.randn(heads, key_dim, device=device).mul_(0.1),
-        checkpoint_state=state.mul_(state_scale),
+        checkpoint_state=state.mul_(state_scale).to(state_dtype),
         query_start_loc=query_start_loc.to(device, index_dtype),
         state_indices=state_indices.to(device, index_dtype),
         spec_query_len=width,
@@ -439,6 +440,24 @@ FACTORED_BOUNDARY_CASES = [
     _case("w12_softplus", batch=16, width=12, lower_bound=None),
     _case("w5_bound5", batch=16, width=5, lower_bound=-5.0),
 ]
+# A BF16 checkpoint state is its own compiled kernel, and on a 128-row tile it
+# stages the base through TMEM, so it rides the widths that pick each tile.
+STATE_DTYPE_CASES = [
+    _case(
+        f"bf16_state_w{width}_b{batch}_{gate}",
+        batch=batch,
+        width=width,
+        lower_bound=bound,
+        state_dtype=torch.bfloat16,
+    )
+    for width, batch, gate, bound in (
+        (2, 32, *_GATES[0]),
+        (5, 32, *_GATES[1]),
+        (8, 32, *_GATES[0]),
+        (8, 16, *_GATES[1]),
+        (16, 32, *_GATES[0]),
+    )
+]
 LAYOUT_CASES = [
     _case(
         f"serving_records_b{batch}_start{start}",
@@ -527,21 +546,41 @@ VALUE_CASES = [
 
 @pytest.mark.parametrize(
     "case",
-    SHAPE_CASES + DIM_CASES + FACTORED_BOUNDARY_CASES + LAYOUT_CASES + VALUE_CASES,
+    SHAPE_CASES
+    + DIM_CASES
+    + FACTORED_BOUNDARY_CASES
+    + STATE_DTYPE_CASES
+    + LAYOUT_CASES
+    + VALUE_CASES,
 )
 def test_cute_dsl_recoverssm_verify_matches_reference(case: dict) -> None:
     _compare(_inputs(seed=case["batch"] * 7 + case["width"], **case))
 
 
-def test_cute_dsl_recoverssm_verify_does_not_recompile_across_batches() -> None:
-    # At twelve heads, batches 4 to 16 share the 64-row tile: warm once, then vary
-    # the batch, contents, boundaries, pages and record starts without a trace.
-    _compare(_inputs(batch=8, width=8, lower_bound=-5.0, seed=31))
+# At twelve heads and width 8, batches 1 to 8 share the 32-row tile and
+# batches past 8 share the whole-head 128-row tile.
+@pytest.mark.parametrize(
+    ("warm", "batches", "state_dtype"),
+    [(4, (2, 6, 8), torch.float32), (16, (9, 20, 32), torch.bfloat16)],
+)
+def test_cute_dsl_recoverssm_verify_does_not_recompile_across_batches(
+    warm: int, batches: tuple[int, ...], state_dtype: torch.dtype
+) -> None:
+    # Warm one compile, then vary the batch, contents, boundaries, pages and
+    # record starts within the tile without leaving a trace.
+    _compare(
+        _inputs(batch=warm, width=8, lower_bound=-5.0, seed=31, state_dtype=state_dtype)
+    )
     with assert_no_cute_compile():
-        for batch, seed in ((4, 32), (13, 33), (16, 34)):
+        for batch in batches:
             _compare(
                 _inputs(
-                    batch=batch, width=8, lower_bound=-5.0, seed=seed, start=seed * 997
+                    batch=batch,
+                    width=8,
+                    lower_bound=-5.0,
+                    seed=31 + batch,
+                    start=batch * 997,
+                    state_dtype=state_dtype,
                 )
             )
 
@@ -556,13 +595,21 @@ def test_all_empty_windows_write_nothing() -> None:
         assert bool((result["kg_cache"] == KEY_GATE_FILL).all())
 
 
+# Eight requests take the 32-row tile; thirty-two take the whole-head 128-row
+# tile, where a BF16 state uses TMA/MMA and compiles its own kernel, so capture
+# must not fall back or recompile on either.
+@pytest.mark.parametrize(
+    ("batch", "state_dtype"), [(8, torch.float32), (32, torch.bfloat16)]
+)
 def test_cute_dsl_recoverssm_verify_replays_in_cuda_graph(
-    monkeypatch: pytest.MonkeyPatch,
+    batch: int, state_dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(
         cute_dsl_module, "vllm_triton_kda_recoverssm_verify", _no_fallback
     )
-    inputs = _inputs(batch=16, width=8, lower_bound=-5.0, seed=3)
+    inputs = _inputs(
+        batch=batch, width=8, lower_bound=-5.0, seed=3 + batch, state_dtype=state_dtype
+    )
     snapshot = inputs["checkpoint_state"].clone()
     triton = _run(vllm_triton_kda_recoverssm_verify, inputs)
     # Compile eagerly, then capture into fresh sentinel destinations.
@@ -762,14 +809,26 @@ def test_recoverssm_verify_selection(
 
 
 @pytest.mark.parametrize(
-    "verify",
-    [cute_dsl_kda_recoverssm_verify, vllm_triton_kda_recoverssm_verify],
-    ids=["cute_dsl", "triton"],
+    ("verify", "batch", "state_dtype"),
+    [
+        (cute_dsl_kda_recoverssm_verify, 6, torch.float32),
+        (cute_dsl_kda_recoverssm_verify, 20, torch.bfloat16),
+        (vllm_triton_kda_recoverssm_verify, 6, torch.float32),
+    ],
+    ids=["cute_dsl", "cute_dsl_whole_head_bf16", "triton"],
 )
-def test_a_page_past_the_pool_verifies_as_padding(verify) -> None:
+def test_a_page_past_the_pool_verifies_as_padding(
+    verify, batch: int, state_dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A page past the checkpoint pool is padding, exactly like page -1: zero
     outputs, no records, and every other request's results bit for bit."""
-    inputs = _inputs(batch=6, width=4, lower_bound=-5.0, seed=29)
+    if verify is cute_dsl_kda_recoverssm_verify:
+        monkeypatch.setattr(
+            cute_dsl_module, "vllm_triton_kda_recoverssm_verify", _no_fallback
+        )
+    inputs = _inputs(
+        batch=batch, width=4, lower_bound=-5.0, seed=29, state_dtype=state_dtype
+    )
     pages = inputs["checkpoint_state"].shape[0]
     padded = _run(verify, inputs)
     past = _run(

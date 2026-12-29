@@ -20,9 +20,9 @@
 
 """Gather uint8 rows from a host-resident table onto the device.
 
-The table stays in pinned, cudaHostRegistered or ``host_memory`` (host-NUMA
-cuMem) host memory. The kernel reads it through a device-visible pointer (UVA
-on NVIDIA, hipHostGetDevicePointer on AMD). Invalid indices write zeros.
+The kernel reads host rows through a device-visible pointer (UVA on NVIDIA,
+hipHostGetDevicePointer on AMD, or a CANN mapped host address on Ascend 950).
+Invalid indices write zeros.
 Callers own dequantization so FP8/E8M0 rounding stays with the same torch
 casts as the GPU-resident path.
 """
@@ -36,6 +36,7 @@ from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 __all__ = [
     "canonical_mxfp8_row_gather",
     "canonicalize_mxfp8_table",
+    "group_mxfp8_row_gather",
     "mxfp8_row_gather",
     "uint8_row_gather",
 ]
@@ -52,7 +53,8 @@ def uint8_row_gather(
 
     Args:
         table: Host or device uint8 ``[rows, width]``. Host tables must be
-            GPU-visible (pinned or ``register_host_tensor_for_gpu_access``).
+            device-visible. On Ascend 950 register the host allocation with
+            ``register_host_tensor_for_gpu_access`` before the gather.
         indices: Int32/int64 ids with arbitrary shape. Negative or out-of-range
             ids produce a zero row.
         out: Optional contiguous uint8 ``[*indices.shape, width]`` on
@@ -108,6 +110,7 @@ def _prepare_mxfp8_row_gather(
     indices: torch.Tensor,
     codes: torch.Tensor | None,
     scales: torch.Tensor | None,
+    scale_layout: str,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Validate MXFP8 gather inputs and return the output tensors.
 
@@ -117,36 +120,74 @@ def _prepare_mxfp8_row_gather(
         indices: CUDA int32/int64 ``[tokens, columns]`` row ids.
         codes: Contiguous E4M3 ``[tokens, columns * D]`` output, or None to
             allocate one on ``indices.device``.
-        scales: Contiguous uint8 ``[tokens, columns * D / 32]`` output, or
-            None to allocate one. Pass both outputs or neither.
+        scales: Output scales in ``scale_layout``, or None to allocate them.
+            Pass both outputs or neither.
+        scale_layout: ``"canonical"`` for contiguous uint8
+            ``[tokens, columns * D / 32]`` scales, or ``"packed"`` for MN-major
+            int32 ``[tokens, columns * D / 128]`` words (see
+            :func:`mxfp8_row_gather`).
 
     Returns:
         The validated or newly allocated ``(codes, scales)`` pair.
     """
+    if scale_layout not in ("canonical", "packed"):
+        raise ValueError(
+            f"MXFP8 row gather scale_layout must be 'canonical' or 'packed', "
+            f"got {scale_layout!r}"
+        )
     dim = _validate_mxfp8_table(table)
     if indices.ndim != 2 or indices.dtype not in (torch.int32, torch.int64):
         raise TypeError("MXFP8 row gather takes int32/int64 [tokens, columns] ids")
-    if not indices.is_cuda:
-        raise ValueError("MXFP8 row gather runs on CUDA ids")
     tokens, columns = indices.shape
+    width = columns * dim
+    packed = scale_layout == "packed"
+    if packed and width % 128:
+        raise ValueError(
+            f"Packed MXFP8 scales need columns * D divisible by 128, got {width}"
+        )
     if (codes is None) != (scales is None):
         raise ValueError("Pass both MXFP8 row gather outputs or neither")
-    if codes is None:
-        codes = torch.empty(
-            tokens, columns * dim, dtype=torch.float8_e4m3fn, device=indices.device
-        )
+    # Each word column of packed scales starts at a multiple of four tokens
+    # (16-byte aligned), the layout fp8_projection reads.
+    scale_stride = (tokens + 3) // 4 * 4
+    if codes is not None:
+        if (
+            codes.shape != (tokens, width)
+            or codes.dtype != torch.float8_e4m3fn
+            or not codes.is_contiguous()
+        ):
+            raise ValueError("MXFP8 row gather codes have the wrong shape or dtype")
+        if packed:
+            if (
+                scales.shape != (tokens, width // 128)
+                or scales.dtype != torch.int32
+                or scales.stride(0) != 1
+                or scales.stride(1) < scale_stride
+                or scales.stride(1) % 4
+            ):
+                raise ValueError(
+                    "Packed MXFP8 row gather scales must be MN-major int32 "
+                    "[tokens, columns * D / 128] words with a 4-aligned word stride"
+                )
+        elif (
+            scales.shape != (tokens, width // 32)
+            or scales.dtype != torch.uint8
+            or not scales.is_contiguous()
+        ):
+            raise ValueError("MXFP8 row gather scales have the wrong shape or dtype")
+    if not indices.is_cuda:
+        raise ValueError("MXFP8 row gather runs on CUDA ids")
+    if codes is not None:
+        return codes, scales
+    codes = torch.empty(tokens, width, dtype=torch.float8_e4m3fn, device=indices.device)
+    if packed:
         scales = torch.empty(
-            tokens, columns * dim // 32, dtype=torch.uint8, device=indices.device
+            width // 128 * scale_stride, dtype=torch.int32, device=indices.device
+        ).as_strided((tokens, width // 128), (1, scale_stride))
+    else:
+        scales = torch.empty(
+            tokens, width // 32, dtype=torch.uint8, device=indices.device
         )
-    elif (
-        codes.shape != (tokens, columns * dim)
-        or codes.dtype != torch.float8_e4m3fn
-        or not codes.is_contiguous()
-        or scales.shape != (tokens, columns * dim // 32)
-        or scales.dtype != torch.uint8
-        or not scales.is_contiguous()
-    ):
-        raise ValueError("MXFP8 row gather outputs have the wrong shape or dtype")
     return codes, scales
 
 
@@ -224,6 +265,8 @@ def mxfp8_row_gather(
     indices: torch.Tensor,
     codes: torch.Tensor | None,
     scales: torch.Tensor | None,
+    *,
+    scale_layout: str,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Gather packed MXFP8 rows as group-32 E4M3 activations for a GEMM.
 
@@ -239,13 +282,21 @@ def mxfp8_row_gather(
         indices: CUDA int32/int64 ``[tokens, columns]`` row ids, any strides.
             Negative or out-of-range ids produce zero rows.
         codes: Optional contiguous E4M3 ``[tokens, columns * D]`` output.
-        scales: Optional contiguous uint8 ``[tokens, columns * D / 32]`` output
-            of canonical UE8M0 scales. Pass both outputs or neither.
+        scales: Optional output of the UE8M0 scales in ``scale_layout``. Pass
+            both outputs or neither.
+        scale_layout: ``"canonical"`` writes contiguous uint8
+            ``[tokens, columns * D / 32]`` scales. ``"packed"`` writes int32
+            ``[tokens, columns * D / 128]`` words, four group exponents per
+            little-endian word, MN-major with strides ``(1, pad4(tokens))``:
+            the layout ``fp8_projection`` reads without a repack. Packed
+            scales need ``columns * D`` divisible by 128.
 
     Returns:
         ``(codes, scales)``, allocated on ``indices.device`` when omitted.
     """
-    codes, scales = _prepare_mxfp8_row_gather(table, indices, codes, scales)
+    codes, scales = _prepare_mxfp8_row_gather(
+        table, indices, codes, scales, scale_layout
+    )
     kernel = select_kernel(
         "embedding",
         "host_mxfp8_row_gather",
@@ -256,7 +307,40 @@ def mxfp8_row_gather(
         solution=None,
         override=None,
     )
-    kernel(table, indices, codes, scales)
+    kernel(table, indices, codes, scales, scale_layout=scale_layout)
+    return codes, scales
+
+
+def group_mxfp8_row_gather(
+    table: torch.Tensor,
+    indices: torch.Tensor,
+    *,
+    host: bool,
+    scale_layout: str,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather canonical MXFP8 rows from peer-mapped Engram shards.
+
+    Args:
+        table: Global GPU mapping of the canonicalized packed shards.
+        indices: CUDA int32/int64 row IDs with shape ``[tokens, columns]``.
+        host: True for host NUMA shards, False for HBM. Both map as CUDA tensors.
+        scale_layout: ``"canonical"`` or ``"packed"``, as for :func:`mxfp8_row_gather`.
+
+    Returns:
+        E4M3 codes and UE8M0 scales as in :func:`canonical_mxfp8_row_gather`.
+    """
+    codes, scales = _prepare_mxfp8_row_gather(table, indices, None, None, scale_layout)
+    kernel = select_kernel(
+        "embedding",
+        "group_mxfp8_row_gather",
+        format_signature(x=dense_tensor_format(torch.uint8)),
+        features=None,
+        platform=None,
+        traits=None,
+        solution=None,
+        override=None,
+    )
+    kernel(table, indices, codes, scales, host=host, scale_layout=scale_layout)
     return codes, scales
 
 
@@ -265,6 +349,8 @@ def canonical_mxfp8_row_gather(
     indices: torch.Tensor,
     codes: torch.Tensor | None,
     scales: torch.Tensor | None,
+    *,
+    scale_layout: str,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Gather pre-canonicalized packed MXFP8 rows without requantization.
 
@@ -280,13 +366,17 @@ def canonical_mxfp8_row_gather(
             :func:`canonicalize_mxfp8_table`.
         indices: CUDA int32/int64 ``[tokens, columns]`` row ids, any strides.
         codes: Optional contiguous E4M3 ``[tokens, columns * D]`` output.
-        scales: Optional contiguous uint8 ``[tokens, columns * D / 32]`` output.
-            Pass both outputs or neither.
+        scales: Optional output of the UE8M0 scales in ``scale_layout``. Pass
+            both outputs or neither.
+        scale_layout: ``"canonical"`` or ``"packed"``, as for
+            :func:`mxfp8_row_gather`.
 
     Returns:
         ``(codes, scales)``, allocated on ``indices.device`` when omitted.
     """
-    codes, scales = _prepare_mxfp8_row_gather(table, indices, codes, scales)
+    codes, scales = _prepare_mxfp8_row_gather(
+        table, indices, codes, scales, scale_layout
+    )
     kernel = select_kernel(
         "embedding",
         "host_canonical_mxfp8_row_gather",
@@ -297,5 +387,5 @@ def canonical_mxfp8_row_gather(
         solution=None,
         override=None,
     )
-    kernel(table, indices, codes, scales)
+    kernel(table, indices, codes, scales, scale_layout=scale_layout)
     return codes, scales

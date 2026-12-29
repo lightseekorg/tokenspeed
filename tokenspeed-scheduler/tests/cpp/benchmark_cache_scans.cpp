@@ -197,7 +197,7 @@ void FillAdmissionCache(CacheCoordinator& coordinator, BlockPool& pool, std::int
             pool, block,
             CacheKey{
                 .group_id = 0, .content_hash = ContentHash{"admission-cache-" + std::to_string(i)}, .page_offset = 0},
-            /*access_epoch=*/static_cast<std::uint64_t>(i + 1), /*logical_block_index=*/-1, CacheBoundaryKind::kChunk,
+            /*access_epoch=*/static_cast<std::uint64_t>(i) + 1, /*logical_block_index=*/-1, CacheBoundaryKind::kChunk,
             /*newly_cached=*/nullptr, /*session=*/nullptr);
     }
 }
@@ -209,11 +209,12 @@ void MeasureAdmission(std::int32_t pool_size, std::int32_t iterations) {
     BlockTable table;
     std::array<GroupDemand, 1> no_demand{GroupDemand{.table = &table}};
     Measure("admit_no_demand_cached_pool", pool_size, 0, iterations, [&] {
-        const std::optional<AdmissionResult> result =
+        const AdmissionOutcome outcome =
             coordinator.Admit(coordinator.Prober().ProbePrefix({}), no_demand, RequestProgress{}, /*copy_in_blocks=*/{},
                               /*copy_in_point=*/std::nullopt,
                               /*request_access_epoch=*/std::nullopt, /*session_id=*/{}, /*cache_group_id=*/{});
-        if (!result) {
+        const auto* result = std::get_if<AdmissionResult>(&outcome);
+        if (result == nullptr) {
             std::abort();
         }
         return result->access_epoch;
@@ -222,11 +223,12 @@ void MeasureAdmission(std::int32_t pool_size, std::int32_t iterations) {
     std::array<GroupDemand, 1> demand{GroupDemand{.table = &table, .extent = DenseGrowth{4}}};
     std::uint64_t next_key = static_cast<std::uint64_t>(pool_size);
     Measure("admit_small_demand_evict_and_restore", pool_size, 1, iterations, [&] {
-        const std::optional<AdmissionResult> result =
+        const AdmissionOutcome outcome =
             coordinator.Admit(coordinator.Prober().ProbePrefix({}), demand, RequestProgress{}, /*copy_in_blocks=*/{},
                               /*copy_in_point=*/std::nullopt,
                               /*request_access_epoch=*/std::nullopt, /*session_id=*/{}, /*cache_group_id=*/{});
-        if (!result) {
+        const auto* result = std::get_if<AdmissionResult>(&outcome);
+        if (result == nullptr) {
             std::abort();
         }
         std::uint64_t checksum = result->access_epoch;
@@ -262,16 +264,16 @@ void MeasurePinnedAdmission(std::int32_t pool_size, std::int32_t iterations) {
         coordinator.GroupPrefixIndex(0).Register(
             pool, pins[static_cast<std::size_t>(i)],
             CacheKey{.group_id = 0, .content_hash = ContentHash{"pinned-" + std::to_string(i)}, .page_offset = 0},
-            /*access_epoch=*/static_cast<std::uint64_t>(i + 1), /*logical_block_index=*/-1, CacheBoundaryKind::kChunk,
+            /*access_epoch=*/static_cast<std::uint64_t>(i) + 1, /*logical_block_index=*/-1, CacheBoundaryKind::kChunk,
             /*newly_cached=*/nullptr, /*session=*/nullptr);
     }
     BlockTable table;
     const std::array demand{GroupDemand{.table = &table, .extent = DenseGrowth{4}}};
     Measure("admit_small_demand_all_pinned", pool_size, 1, iterations, [&] {
-        const auto result = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demand, RequestProgress{},
-                                              /*copy_in_blocks=*/{}, /*copy_in_point=*/std::nullopt, std::nullopt,
-                                              /*session_id=*/{}, /*cache_group_id=*/{});
-        if (result) {
+        const AdmissionOutcome result =
+            coordinator.Admit(coordinator.Prober().ProbePrefix({}), demand, RequestProgress{}, /*copy_in_blocks=*/{},
+                              /*copy_in_point=*/std::nullopt, std::nullopt, /*session_id=*/{}, /*cache_group_id=*/{});
+        if (std::holds_alternative<AdmissionResult>(result)) {
             std::abort();
         }
         return std::uint64_t{1};
@@ -307,7 +309,7 @@ void MeasureHostBlockAcquisition(std::int32_t pool_size, std::int32_t iterations
         coordinator.GroupPrefixIndex(0).Register(
             host_pool, block,
             CacheKey{.group_id = 0, .content_hash = ContentHash{"host-cache-" + std::to_string(i)}, .page_offset = 0},
-            /*access_epoch=*/static_cast<std::uint64_t>(i + 1), /*logical_block_index=*/-1, CacheBoundaryKind::kChunk,
+            /*access_epoch=*/static_cast<std::uint64_t>(i) + 1, /*logical_block_index=*/-1, CacheBoundaryKind::kChunk,
             /*newly_cached=*/nullptr, /*session=*/nullptr);
     }
 

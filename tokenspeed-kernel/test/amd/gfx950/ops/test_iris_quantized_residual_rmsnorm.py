@@ -126,7 +126,7 @@ def _assert_fp8_matches_quantizer(norm_out, codes, scales):
     want_scales = torch.empty_like(scales)
     fp8_group_quantize_into(norm_out, want_codes, want_scales)
     assert torch.equal(codes.view(torch.uint8), want_codes.view(torch.uint8))
-    assert torch.equal(scales.view(torch.int32), want_scales.view(torch.int32))
+    assert torch.equal(scales.view(torch.uint8), want_scales.view(torch.uint8))
 
 
 # Formats and groups on real ranks; widths whose chunk is 2048 (GLM-5) and
@@ -235,12 +235,15 @@ def _check_across_gpus(rank, world_size, device, fmt, group, width):
     partials = _partials(world_size, rows, width, 7, device)
     residual = residuals[0][:rows].contiguous()
     codes = torch.empty(rows, width, device=device, dtype=torch.float8_e4m3fn)
-    scales = torch.empty(rows, width // 128, device=device)
-    out = state.run(
-        partials[rank], residual, weight, EPS, fp8_out=codes, fp8_scales_out=scales
-    )
-    _assert_matches(out, partials, residual, weight, fmt, group)
-    _assert_fp8_matches_quantizer(out[0], codes, scales)
+    for scales in (
+        torch.empty(rows, width // 128, device=device),
+        torch.empty(rows, width // 32, device=device, dtype=torch.uint8),
+    ):
+        out = state.run(
+            partials[rank], residual, weight, EPS, fp8_out=codes, fp8_scales_out=scales
+        )
+        _assert_matches(out, partials, residual, weight, fmt, group)
+        _assert_fp8_matches_quantizer(out[0], codes, scales)
 
     # The MoE finalize folded into the read of the partial: bitwise the
     # separate finalize followed by run, with and without a shared expert and
@@ -490,23 +493,29 @@ def _check_on_one_gpu(world_size):
             _assert_matches(out, partials, residual, weight, fmt, group)
 
 
-def _one_gpu_worker(world_size, error_dict):
-    try:
-        _check_on_one_gpu(world_size)
-    except Exception:
-        error_dict[0] = traceback.format_exc()
+# The mock world sizes, run in turn in one fresh process: starting the process
+# costs more than a world size's check.
+MOCK_WORLD_SIZES = (4, 8)
 
 
-@pytest.mark.parametrize("world_size", [4, 8])
-def test_quantized_residual_rmsnorm_on_mock_ranks(world_size, monkeypatch):
+def _one_gpu_worker(error_dict):
+    for world_size in MOCK_WORLD_SIZES:
+        try:
+            _check_on_one_gpu(world_size)
+        except Exception:
+            error_dict[0] = f"world_size={world_size}\n{traceback.format_exc()}"
+            return
+
+
+def test_quantized_residual_rmsnorm_on_mock_ranks(monkeypatch):
     if not torch.cuda.is_available():
         pytest.skip("needs a GPU")
     # A fresh process whose runtime gives every mock rank's stream its own
-    # hardware queue.
-    monkeypatch.setenv("GPU_MAX_HW_QUEUES", str(2 * world_size))
+    # hardware queue, for the largest mock world.
+    monkeypatch.setenv("GPU_MAX_HW_QUEUES", str(2 * max(MOCK_WORLD_SIZES)))
     context = mp.get_context("spawn")
     error_dict = context.Manager().dict()
-    process = context.Process(target=_one_gpu_worker, args=(world_size, error_dict))
+    process = context.Process(target=_one_gpu_worker, args=(error_dict,))
     process.start()
     process.join()
     if error_dict:

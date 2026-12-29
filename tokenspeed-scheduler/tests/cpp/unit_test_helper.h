@@ -22,6 +22,7 @@
 
 #include <cstdint>
 #include <numeric>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -30,8 +31,21 @@
 
 namespace tokenspeed::test {
 
+// The Host store hold caps of a scenario that does not test the hold: both
+// 0 (every pinned Host store goes out in the plan that started it) unless it
+// set either cap itself. Validate accepts 0 and 0 on every role and tier.
+inline SchedulerConfig WithNoStoreHold(SchedulerConfig config) {
+    if (!config.host_store_hold_max_plans && !config.host_store_hold_max_blocks) {
+        config.host_store_hold_max_plans = 0;
+        config.host_store_hold_max_blocks = 0;
+    }
+    return config;
+}
+
 // Existing scheduling scenarios explicitly choose the same physical packing
-// on every tier. Tests for compact Host geometry construct their config directly.
+// on every tier, and no Host store hold (WithNoStoreHold). Tests for compact
+// Host geometry construct their config directly; tests of the hold set its
+// caps first.
 inline SchedulerConfig WithHostPackingFromDevice(SchedulerConfig config) {
     config.host_group_packing.clear();
     if (config.HasHostCache() || config.HasSnapshotPool()) {
@@ -39,7 +53,7 @@ inline SchedulerConfig WithHostPackingFromDevice(SchedulerConfig config) {
             config.host_group_packing.push_back(group.cache_blocks_per_lcm_block);
         }
     }
-    return config;
+    return WithNoStoreHold(std::move(config));
 }
 
 // Generate a consecutive token sequence for test inputs.

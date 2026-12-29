@@ -71,6 +71,11 @@ public:
     // queue -- StartRetractionStores builds it from the victim's tables.
     // `cause` (kPublication or kFinish) only picks the counters.
     std::optional<WriteBackOperation> StartPendingStores(StoreSourceGuard guard, HostStoreCause cause);
+    // A completed request only needs to pin sources if a write can start now.
+    bool HasSharedL2WriteCapacity(const SharedL2Config& limits) const {
+        return shared_l2_writes_.size() < static_cast<std::size_t>(limits.max_writes_in_flight);
+    }
+
     // The same drain on a rank whose Host tier is the proxy of a shared L2
     // pool: the candidates go to the pool instead. At most limits.max_writes_in_flight
     // writes are in flight, each of up to limits.max_keys_per_write blocks, and
@@ -83,6 +88,10 @@ public:
     // (CheckpointTree::CheckpointOf); the owner chooses the pool pages. Counted
     // as publication stores.
     std::vector<SharedL2WriteOperation> StartSharedL2Writes(const SharedL2Config& limits);
+    // Only take queued keys whose Device blocks the finished request pinned
+    // before deduplication. These writes need no further forward fence.
+    std::vector<SharedL2WriteOperation> StartEarlySharedL2Writes(const SharedL2Config& limits,
+                                                                 CacheCoordinator::PinnedStoreSources pinned_sources);
     // The runtime committed the write: its Device sources are let go. Throws
     // std::invalid_argument for a write that is not in flight.
     void CompleteSharedL2Write(const cache::SharedL2WriteDone& event);
@@ -331,19 +340,22 @@ private:
         std::vector<CacheKey> keys;
         std::vector<CacheBlockRef> device_block_refs;
     };
-    // The Device sources of the oldest pending store candidates, up to
-    // max_sources of them, each with its bucket; the rest stay queued. A
-    // candidate the Host tier holds, one storing_keys names (which every
-    // source taken joins) or one that left the Device index is counted in
-    // `stats` and dropped.
+    // One batch. Each key has a Device block, group and bucket at the same index.
     struct StoreSources {
         std::vector<CacheKey> keys;
         std::vector<CacheBlockRef> device_block_refs;
         std::vector<std::uint32_t> group_ids;
         std::vector<std::int32_t> buckets;
     };
-    StoreSources acquireStoreSources(WriteBackStats& stats, std::unordered_set<CacheKey, CacheKeyHash>& storing_keys,
-                                     std::size_t max_sources);
+    // Skip cached, duplicate and evicted keys. For an early write, take the
+    // request's pin only after the key passes the duplicate check.
+    CacheBlockRef acquireStoreSource(const CacheKey& key, WriteBackStats& stats,
+                                     std::unordered_set<CacheKey, CacheKeyHash>& storing_keys,
+                                     CacheCoordinator::PinnedStoreSources* pinned_sources) const;
+    void appendStoreSource(StoreSources& batch, const CacheKey& key, CacheBlockRef source) const;
+    SharedL2WriteOperation startSharedL2Write(StoreSources sources);
+    std::vector<SharedL2WriteOperation> startSharedL2WriteBatches(const SharedL2Config& limits,
+                                                                  CacheCoordinator::PinnedStoreSources* pinned_sources);
     // Wraps by design: an id only tells in-flight ops apart, and none stays in
     // flight across 2^32 later ops. The width is the wire format's.
     std::uint32_t nextOpId() {

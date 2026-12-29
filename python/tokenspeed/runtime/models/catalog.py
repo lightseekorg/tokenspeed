@@ -36,12 +36,6 @@ BUILTIN_MODELS = {
     "Eagle3DeepseekV2ForCausalLM": ImportRef(
         "tokenspeed.runtime.models.deepseek_v3", "Eagle3DeepseekV2ForCausalLM"
     ),
-    "DeepseekV32ForCausalLM": ImportRef(
-        "tokenspeed.runtime.models.deepseek_v32", "DeepseekV32ForCausalLM"
-    ),
-    "DeepseekV32ForCausalLMNextN": ImportRef(
-        "tokenspeed.runtime.models.deepseek_v32_nextn", "DeepseekV32ForCausalLMNextN"
-    ),
     "DeepseekV41ForCausalLM": ImportRef(
         "tokenspeed.runtime.models.deepseek_v41", "DeepseekV41ForCausalLM"
     ),
@@ -57,17 +51,18 @@ BUILTIN_MODELS = {
     "DFlash2DominoDraftModel": ImportRef(
         "tokenspeed.runtime.models.dflash2_domino", "DFlash2DominoDraftModel"
     ),
-    "Dots3NoteForCausalLM": ImportRef(
-        "tokenspeed.runtime.models.dots3_note", "Dots3NoteForCausalLM"
-    ),
-    "Dots3NoteForCausalLMNextN": ImportRef(
-        "tokenspeed.runtime.models.dots3_note_nextn", "Dots3NoteForCausalLMNextN"
-    ),
     "DSparkDraftModel": ImportRef(
         "tokenspeed.runtime.models.dspark", "DSparkDraftModel"
     ),
+    "ErgoForCausalLM": ImportRef("tokenspeed.runtime.models.ergo", "ErgoForCausalLM"),
     "GlmMoeDsaForCausalLM": ImportRef(
         "tokenspeed.runtime.models.glm5", "GlmMoeDsaForCausalLM"
+    ),
+    "GlmLoopForConditionalGeneration": ImportRef(
+        "tokenspeed.runtime.models.glm_loop", "GlmLoopForConditionalGeneration"
+    ),
+    "GlmLoopForConditionalGenerationNextN": ImportRef(
+        "tokenspeed.runtime.models.glm_loop", "GlmLoopForConditionalGenerationNextN"
     ),
     "Glm53FlashForConditionalGeneration": ImportRef(
         "tokenspeed.runtime.models.glm53_flash", "Glm53FlashForConditionalGeneration"
@@ -141,15 +136,6 @@ BUILTIN_MODELS = {
     "NemotronHForCausalLMNextN": ImportRef(
         "tokenspeed.runtime.models.nemotron_h_nextn", "NemotronHForCausalLMNextN"
     ),
-    "NemotronH_Nano_Omni_Reasoning_V3": ImportRef(
-        "tokenspeed.runtime.models.nemotron_omni", "NemotronH_Nano_Omni_Reasoning_V3"
-    ),
-    "NemotronH_Omni_Reasoning_V3": ImportRef(
-        "tokenspeed.runtime.models.nemotron_omni", "NemotronH_Omni_Reasoning_V3"
-    ),
-    "NemotronH_Omni_Reasoning_V3NextN": ImportRef(
-        "tokenspeed.runtime.models.nemotron_omni", "NemotronH_Omni_Reasoning_V3NextN"
-    ),
     "Qwen3ForCausalLM": ImportRef(
         "tokenspeed.runtime.models.qwen3", "Qwen3ForCausalLM"
     ),
@@ -172,15 +158,6 @@ BUILTIN_MODELS = {
     ),
     "Qwen3_5MoeForCausalLMNextN": ImportRef(
         "tokenspeed.runtime.models.qwen3_5_nextn", "Qwen3_5MoeForCausalLMNextN"
-    ),
-    "Qwen3ASRForConditionalGeneration": ImportRef(
-        "tokenspeed.runtime.models.qwen3_asr", "Qwen3ASRForConditionalGeneration"
-    ),
-    "Qwen3MoeForCausalLM": ImportRef(
-        "tokenspeed.runtime.models.qwen3_moe", "Qwen3MoeForCausalLM"
-    ),
-    "Qwen3OmniMoeForConditionalGeneration": ImportRef(
-        "tokenspeed.runtime.models.qwen3_omni", "Qwen3OmniMoeForConditionalGeneration"
     ),
     "Qwen4ExpForConditionalGeneration": ImportRef(
         "tokenspeed.runtime.models.qwen4_exp", "Qwen4ExpForConditionalGeneration"

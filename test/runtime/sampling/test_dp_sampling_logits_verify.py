@@ -22,9 +22,10 @@
 
 from __future__ import annotations
 
-import socket
 import traceback
 from dataclasses import dataclass
+from test.runtime.rank_workers_test_utils import file_rendezvous
+from test.runtime.sampling.proposal_fixtures import point_proposals
 
 import pytest
 import torch
@@ -46,27 +47,21 @@ from tokenspeed.runtime.layers.logits_processor import (
 from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
 from tokenspeed.runtime.sampling.backends.flashinfer import FlashInferSamplingBackend
 from tokenspeed.runtime.sampling.dp_sampling_config import (
-    DpSamplingRuntimeConfig,
-    DpSamplingTopology,
+    DpSamplingRuntimeLimits,
+    setup_dp_sampling,
 )
-from tokenspeed.runtime.sampling.logits_layout import LogitsLayoutPlan
 from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
+from tokenspeed.runtime.sampling.sampling_params import _TOP_K_DISABLED
 
 
-def _get_open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("", 0))
-        return s.getsockname()[1]
-
-
-def _worker_main(rank, world_size, port, test_fn, error_dict, args):
+def _worker_main(rank, world_size, rendezvous, test_fn, error_dict, args):
     try:
         device = torch.device(f"cuda:{rank}")
         torch.cuda.set_device(device)
 
         dist.init_process_group(
             backend="nccl",
-            init_method=f"tcp://localhost:{port}",
+            init_method=rendezvous,
             rank=rank,
             world_size=world_size,
         )
@@ -84,11 +79,11 @@ def _worker_main(rank, world_size, port, test_fn, error_dict, args):
 def _run(world_size, test_fn, **args):
     if world_size > torch.cuda.device_count():
         pytest.skip(f"Need {world_size} GPUs, have {torch.cuda.device_count()}")
-    port = _get_open_port()
+    rendezvous = file_rendezvous()
     error_dict = mp.Manager().dict()
     mp.spawn(
         _worker_main,
-        args=(world_size, port, test_fn, error_dict, args),
+        args=(world_size, rendezvous, test_fn, error_dict, args),
         nprocs=world_size,
         join=True,
     )
@@ -133,9 +128,10 @@ def _make_candidates(bs: int, n: int, vocab: int, *, device, seed: int):
 def _seed_pool_scalars(
     backend, *, bs: int, temperature: float, top_k: int, top_p: float
 ):
-    backend._temperature_pool[: bs + 1].fill_(temperature)
-    backend._top_k_pool[: bs + 1].fill_(top_k)
-    backend._top_p_pool[: bs + 1].fill_(top_p)
+    # Slot zero belongs to padding.
+    backend._temperature_pool[1 : bs + 1].fill_(temperature)
+    backend._top_k_pool[1 : bs + 1].fill_(top_k)
+    backend._top_p_pool[1 : bs + 1].fill_(top_p)
 
 
 def _seed_coins(backend, *, bs: int, n: int, seed: int):
@@ -150,7 +146,6 @@ def _build_backend(
 ):
     cfg = SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        enable_speculative_sampling=False,
         sampling_stream="batch",
         logprob_order="torch",
         enable_output_logprobs=output_logprobs,
@@ -173,15 +168,16 @@ def _build_processor(
     tp_rank: int,
     tp_size: int,
     tp_group: tuple[int, ...],
+    aligned_dp_head: bool,
 ):
     return LogitsProcessor(
         config=config,
-        skip_all_gather=False,
+        skip_all_gather=aligned_dp_head,
         tp_rank=tp_rank,
         tp_size=tp_size,
         tp_group=tp_group,
-        attn_tp_size=1,
-        dp_lm_head_tp=False,
+        attn_tp_size=tp_size,
+        dp_lm_head_tp=aligned_dp_head,
     )
 
 
@@ -205,6 +201,7 @@ def _test_dp_chain_matches_legacy(
     hidden: int,
     greedy: bool,
     dtype,
+    aligned_dp_head: bool,
 ):
     tp_size = world_size
     pad_bs = ((bs + tp_size - 1) // tp_size) * tp_size
@@ -219,25 +216,12 @@ def _test_dp_chain_matches_legacy(
 
     config = _StubConfig(vocab_size=vocab)
     processor = _build_processor(
-        config=config, tp_rank=rank, tp_size=tp_size, tp_group=group
+        config=config,
+        tp_rank=rank,
+        tp_size=tp_size,
+        tp_group=group,
+        aligned_dp_head=aligned_dp_head,
     )
-    processor.configure_dp_logits_layout(
-        DpSamplingRuntimeConfig(
-            enabled=True,
-            vocab_size=vocab,
-            max_bucket_bs=pad_bs,
-            min_bs=1,
-            num_tokens_per_req=n,
-            topology=DpSamplingTopology(
-                tp_rank=rank,
-                tp_size=tp_size,
-                tp_group=group,
-                skip_all_gather=False,
-            ),
-            device=device,
-        )
-    )
-
     backend = _build_backend(
         max_bs=max(bs, pad_bs),
         max_n=max(n, 1),
@@ -246,34 +230,39 @@ def _test_dp_chain_matches_legacy(
         device=device,
         group=group,
     )
-    backend.configure_dp_sampling(
-        DpSamplingRuntimeConfig(
-            enabled=True,
-            vocab_size=vocab,
-            max_bucket_bs=pad_bs,
-            min_bs=1,
+    dp_size = 2 if aligned_dp_head else 1
+    setup_dp_sampling(
+        model=torch.nn.ModuleDict({"lm_head": lm_head, "logits_processor": processor}),
+        sampling_backend=backend,
+        requested=True,
+        drafter_available=True,
+        limits=DpSamplingRuntimeLimits(
+            runtime_vocab_size=vocab,
+            max_num_seqs=pad_bs * dp_size,
+            data_parallel_size=dp_size,
             num_tokens_per_req=n,
-            topology=DpSamplingTopology(
-                tp_rank=rank,
-                tp_size=tp_size,
-                tp_group=group,
-                skip_all_gather=False,
-            ),
+            configured_min_bs=1,
             device=device,
-        )
+        ),
     )
     # Greedy is expressed through the pool scalars (top_k=1), matching the
     # unified sampling route — there is no separate argmax branch.
     if greedy:
         _seed_pool_scalars(backend, bs=bs, temperature=1.0, top_k=1, top_p=1.0)
     else:
-        _seed_pool_scalars(backend, bs=bs, temperature=1.0, top_k=32, top_p=0.9)
+        _seed_pool_scalars(
+            backend,
+            bs=bs,
+            temperature=1.0,
+            top_k=_TOP_K_DISABLED if aligned_dp_head else 32,
+            top_p=0.9,
+        )
 
     hidden_states = _make_hidden_states(
         bs, n, hidden, dtype=dtype, device=device, seed=2024
     )
     candidates = _make_candidates(bs, n, vocab, device=device, seed=2024)
-    req_pool_indices = torch.arange(bs, dtype=torch.int64, device=device)
+    req_pool_indices = torch.arange(1, bs + 1, dtype=torch.int64, device=device)
 
     legacy_meta = _build_metadata()
     legacy_logits = processor._get_logits(
@@ -284,7 +273,11 @@ def _test_dp_chain_matches_legacy(
         vocab,
     ), f"legacy logits {legacy_logits.shape}, expected {(bs * n, vocab)}"
 
+    q = point_proposals(
+        req_pool_indices, candidates, backend.config.max_req_pool_size, vocab
+    )
     legacy_info = SamplingBatchInfo(
+        draft_probs=q,
         vocab_size=vocab,
         req_pool_indices=req_pool_indices,
         device=str(device),
@@ -297,30 +290,15 @@ def _test_dp_chain_matches_legacy(
     legacy_predict = legacy_predict.clone()
     legacy_accept_length = legacy_accept_length.clone()
 
-    dp_meta = _build_metadata()
-    dp_plan = LogitsLayoutPlan(
-        effective_bs=bs,
-        bucket_bs=pad_bs,
-        tp_size=tp_size,
-        num_tokens_per_req=n,
-    )
-    dp_logits = processor._get_logits(
-        hidden_states.clone(), lm_head, dp_meta, plan=dp_plan, require_full_vocab=False
-    )
+    dp_out = processor(None, hidden_states.clone(), lm_head, _build_metadata())
     reqs_per_rank = pad_bs // tp_size
-    assert dp_logits.shape == (
-        reqs_per_rank * n,
-        vocab,
-    ), f"dp logits {dp_logits.shape}, expected {(reqs_per_rank * n, vocab)}"
+    assert dp_out.next_token_logits.shape == (reqs_per_rank * n, vocab)
 
     dp_info = SamplingBatchInfo(
+        draft_probs=q,
         vocab_size=vocab,
         req_pool_indices=req_pool_indices,
         device=str(device),
-    )
-    dp_out = LogitsProcessorOutput(
-        next_token_logits=dp_logits,
-        logits_layout_plan=dp_plan,
     )
     _seed_coins(backend, bs=bs, n=n, seed=2024)
     dp_predict, dp_accept_length = backend.verify(
@@ -372,6 +350,20 @@ class TestDPSamplingLogitsVerify:
             hidden=64,
             greedy=False,
             dtype=torch.bfloat16,
+            aligned_dp_head=False,
+        )
+
+    def test_aligned_dp_head(self):
+        _run(
+            2,
+            _test_dp_chain_matches_legacy,
+            bs=9,
+            n=6,
+            vocab=1024,
+            hidden=64,
+            greedy=False,
+            dtype=torch.bfloat16,
+            aligned_dp_head=True,
         )
 
     @pytest.mark.parametrize("world_size", WORLD_SIZES)
@@ -386,4 +378,5 @@ class TestDPSamplingLogitsVerify:
             hidden=64,
             greedy=True,
             dtype=torch.bfloat16,
+            aligned_dp_head=False,
         )

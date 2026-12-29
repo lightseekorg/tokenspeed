@@ -18,29 +18,15 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-import functools
-from pathlib import Path
 from typing import List
 
 import torch
 from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
 
-def _objs_dir() -> Path:
-    return Path(__file__).resolve().parent / "objs"
-
-
-@functools.cache
 def _load_kvcacheio_module():
-    import tvm_ffi
-
-    so_path = _objs_dir() / "kvcacheio" / "kvcacheio.so"
-    if not so_path.exists():
-        raise RuntimeError(
-            f"tokenspeed_kernel kvcacheio library not found at {so_path}. "
-            "Run `pip install -e tokenspeed_kernel/python/` to build."
-        )
-    return tvm_ffi.load_module(str(so_path))
+    return load_prebuilt_library("kvcacheio")
 
 
 _is_amd = current_platform().is_amd

@@ -39,7 +39,9 @@ pub struct KvEventStats {
     pub peak_pending_bytes: usize,
     /// Batches the worker finished encoding/sending, including send errors.
     pub completed_batches: u64,
-    /// Cumulative blocking-send call time, including successful fast enqueues.
+    /// Cumulative backpressure blocking-send wait time when `try_send` finds
+    /// the queue full (fast non-blocking `try_send` enqueues do not add to this
+    /// counter).
     pub enqueue_ns: u64,
 }
 

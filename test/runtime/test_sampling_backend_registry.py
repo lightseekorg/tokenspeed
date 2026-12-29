@@ -39,34 +39,26 @@ from tokenspeed.runtime.sampling import registry  # noqa: E402
 class TestSamplingBackendRegistryDefaults:
     def test_unresolved_default_uses_flashinfer_on_nvidia(self):
         platform = SimpleNamespace(is_nvidia=True, is_npu=False)
-        server_args = SimpleNamespace(sampling_backend=None)
-
         with mock.patch.object(registry, "current_platform", return_value=platform):
-            assert (registry._resolve_backend_name(server_args)) == ("flashinfer")
+            assert registry._resolve_backend_name(None) == "flashinfer"
 
     def test_unresolved_default_uses_greedy_on_non_nvidia_non_npu(self):
         platform = SimpleNamespace(is_nvidia=False, is_npu=False)
-        server_args = SimpleNamespace(sampling_backend=None)
-
         with mock.patch.object(registry, "current_platform", return_value=platform):
-            assert (registry._resolve_backend_name(server_args)) == ("greedy")
+            assert registry._resolve_backend_name(None) == "greedy"
 
     def test_unresolved_default_uses_ascend_full_on_npu(self):
         platform = SimpleNamespace(is_nvidia=False, is_npu=True)
-        server_args = SimpleNamespace(sampling_backend=None)
-
         with mock.patch.object(registry, "current_platform", return_value=platform):
-            assert (registry._resolve_backend_name(server_args)) == ("ascend_full")
+            assert registry._resolve_backend_name(None) == "ascend_full"
 
     def test_explicit_backend_is_preserved(self):
-        server_args = SimpleNamespace(sampling_backend="flashinfer")
-
         with mock.patch.object(
             registry,
             "current_platform",
             side_effect=AssertionError("unexpected lookup"),
         ):
-            assert (registry._resolve_backend_name(server_args)) == ("flashinfer")
+            assert registry._resolve_backend_name("flashinfer") == "flashinfer"
 
 
 if __name__ == "__main__":

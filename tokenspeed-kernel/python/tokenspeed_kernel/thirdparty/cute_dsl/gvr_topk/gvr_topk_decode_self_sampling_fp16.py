@@ -42,8 +42,9 @@ from cutlass import Uint32
 from cutlass import Uint32 as U32
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
-
-from . import gvr_topk_decode_self_sampling as gvr
+from tokenspeed_kernel.thirdparty.cute_dsl.gvr_topk import (
+    gvr_topk_decode_self_sampling as gvr,
+)
 
 # ---- near-K complement repair ----
 

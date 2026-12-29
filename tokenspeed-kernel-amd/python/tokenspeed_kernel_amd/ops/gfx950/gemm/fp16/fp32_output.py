@@ -466,6 +466,7 @@ def launch_gluon_mm_bf16_fp32_split_gfx950(
             ADD3=False,
             SPLIT_K=split_k,
             NUM_XCDS=1,
+            WEIGHT_NT=False,
             PID_OFFSET=0,
             num_warps=4,
             **extern_compile_options(),

@@ -21,8 +21,8 @@
 """Under --batch-invariant-collectives, MAX/MIN all-reduces take NCCL instead
 of the SUM-only ordered fold: they are exact in any reduction order."""
 
-import socket
 import traceback
+from test.runtime.rank_workers_test_utils import file_rendezvous
 
 import pytest
 import torch
@@ -32,20 +32,14 @@ import torch.multiprocessing as mp
 WORLD_SIZE = 2
 
 
-def _open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("", 0))
-        return sock.getsockname()[1]
-
-
-def _worker(rank: int, port: int, error_dict) -> None:
+def _worker(rank: int, rendezvous: str, error_dict) -> None:
     try:
-        _worker_main(rank, port)
+        _worker_main(rank, rendezvous)
     except Exception:
         error_dict[rank] = traceback.format_exc()
 
 
-def _worker_main(rank: int, port: int) -> None:
+def _worker_main(rank: int, rendezvous: str) -> None:
     torch.cuda.set_device(rank)
 
     from tokenspeed.runtime.distributed.comm_ops import all_reduce
@@ -63,7 +57,7 @@ def _worker_main(rank: int, port: int) -> None:
     )
     pg_manager.init_distributed(
         mapping=mapping,
-        distributed_init_method=f"tcp://localhost:{port}",
+        distributed_init_method=rendezvous,
         backend="nccl",
     )
     group = mapping.attn.tp_group
@@ -89,6 +83,8 @@ def test_max_and_min_all_reduce_under_batch_invariant_collectives():
     if torch.cuda.device_count() < WORLD_SIZE:
         pytest.skip(f"Need {WORLD_SIZE} GPUs")
     error_dict = mp.Manager().dict()
-    mp.spawn(_worker, args=(_open_port(), error_dict), nprocs=WORLD_SIZE, join=True)
+    mp.spawn(
+        _worker, args=(file_rendezvous(), error_dict), nprocs=WORLD_SIZE, join=True
+    )
     if error_dict:
         raise RuntimeError("\n".join(f"Rank {r}: {e}" for r, e in error_dict.items()))

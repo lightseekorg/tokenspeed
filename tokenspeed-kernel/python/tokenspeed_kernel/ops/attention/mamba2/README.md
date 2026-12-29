@@ -105,13 +105,14 @@ Nemotron's geometry with an fp32 state pool: the tree build contracts
 multiply-adds differently, so outputs can differ in their last fp32 bits
 (several bf16 ulps near zero) at the chain's accuracy against an fp64 reference.
 
-## Tests
+## Test coverage
 
 `test/nvidia/ops/attention/test_mamba2.py` compares the ops with a sequential
-fp64 recurrence. It covers single-token and multi-chunk sequences, nonzero
-initial states, resuming a split scan, padded update rows, and decode steps
-that continue a prefill, checks verify and replay bit for bit against
-consecutive decode updates, checks tree windows against chain verifies of each
-token's root path, checks verify outputs against the recurrence for fp32,
-misaligned, and bf16 pools, and guards every kernel against recompiling when
-the batch shape changes.
+FP64 recurrence. The tests cover the following behavior:
+
+- Single-token and multi-chunk sequences, nonzero initial states, split-scan
+  resumption, padded update rows, and decode steps that continue a prefill
+- Bit-identical verify and replay results across consecutive decode updates
+- Tree windows compared with chain verifies of each token's root path
+- Verify outputs for FP32, misaligned, and BF16 state pools
+- No kernel recompilation when the batch shape changes

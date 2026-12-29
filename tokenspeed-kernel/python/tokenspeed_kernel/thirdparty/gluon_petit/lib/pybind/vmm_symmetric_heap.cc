@@ -18,10 +18,10 @@
 namespace causalflow::petit::pybind {
 namespace {
 
-constexpr std::uint32_t kPageBytes = 4096;
+constexpr std::uint64_t kPageBytes = 4096;
 
-std::uint32_t AlignUp(std::uint32_t value, std::uint32_t alignment) {
-    return ((value + alignment - 1) / alignment) * alignment;
+std::uint64_t AlignUp(std::uint64_t value, std::uint64_t alignment) {
+    return value / alignment * alignment + (value % alignment != 0 ? alignment : 0);
 }
 
 void HipCheck(hipError_t status, const char *what) {
@@ -94,7 +94,7 @@ std::pair<int, int> ReceiveFd(int socket) {
 
 struct VmmSymmetricHeap::Impl {
     struct Allocation {
-        std::uint32_t bytes = 0;
+        std::uint64_t bytes = 0;
         hipMemGenericAllocationHandle_t local = nullptr;
         int export_fd = -1;
         std::vector<hipMemGenericAllocationHandle_t> peers;
@@ -105,7 +105,7 @@ struct VmmSymmetricHeap::Impl {
     int device = 0;
     Layout layout{};
     void *base = nullptr;
-    std::uint32_t reservation_bytes = 0;
+    std::uint64_t reservation_bytes = 0;
     Allocation barriers;
     Allocation slots;
     Allocation padding;
@@ -184,7 +184,7 @@ struct VmmSymmetricHeap::Impl {
         }
     }
 
-    void MapSymmetric(Allocation &allocation, std::uint32_t start,
+    void MapSymmetric(Allocation &allocation, std::uint64_t start,
                       unsigned region) {
         hipMemAllocationProp prop{};
         prop.type = hipMemAllocationTypePinned;
@@ -218,7 +218,7 @@ struct VmmSymmetricHeap::Impl {
         }
     }
 
-    void MapPrivate(Allocation &allocation, std::uint32_t start) {
+    void MapPrivate(Allocation &allocation, std::uint64_t start) {
         hipMemAllocationProp prop{};
         prop.type = hipMemAllocationTypePinned;
         prop.location.type = hipMemLocationTypeDevice;
@@ -230,7 +230,7 @@ struct VmmSymmetricHeap::Impl {
                  "hipMemMap(VMM symmetric heap private)");
     }
 
-    void Release(Allocation &allocation, std::uint32_t start, bool symmetric) {
+    void Release(Allocation &allocation, std::uint64_t start, bool symmetric) {
         if (allocation.bytes == 0) return;
         if (base) {
             const int count = symmetric ? world_size : 1;
@@ -270,23 +270,23 @@ bool VmmSymmetricHeap::Allocate(const Layout &layout) {
     const auto barrier_bytes = AlignUp(layout.barrier_record_bytes, kPageBytes);
     const auto slot_bytes = AlignUp(layout.rank_slot_bytes, kPageBytes);
     const auto local_bytes = AlignUp(layout.local_bytes, kPageBytes);
-    TORCH_CHECK(layout.rank_sym_buffer_base ==
-                    static_cast<std::uint32_t>(heap.world_size) * barrier_bytes &&
-                    layout.local_offset >= layout.rank_sym_buffer_base +
-                        static_cast<std::uint32_t>(heap.world_size) * slot_bytes &&
+    // The heap has no 32-bit limit of its own: kernels address it through
+    // buffer resources with 64-bit bases, and the workspace layout bounds each
+    // area that one resource covers.
+    const auto world_size = static_cast<std::uint64_t>(heap.world_size);
+    TORCH_CHECK(layout.rank_sym_buffer_base == world_size * barrier_bytes &&
+                    layout.local_offset >=
+                        layout.rank_sym_buffer_base + world_size * slot_bytes &&
                     layout.local_offset % kPageBytes == 0,
                 "invalid VMM symmetric heap layout");
-    const std::uint64_t reservation =
-        static_cast<std::uint64_t>(layout.local_offset) + local_bytes;
-    TORCH_CHECK(reservation < (1ull << 32),
-                "VMM symmetric heap exceeds 32-bit offsets");
+    const std::uint64_t reservation = layout.local_offset + local_bytes;
     if (heap.mapped) {
         TORCH_CHECK(std::memcmp(&heap.layout, &layout, sizeof(Layout)) == 0,
                     "VMM symmetric heap was allocated for a different layout");
         return false;
     }
     heap.layout = layout;
-    heap.reservation_bytes = static_cast<std::uint32_t>(reservation);
+    heap.reservation_bytes = reservation;
     heap.barriers.bytes = barrier_bytes;
     heap.slots.bytes = slot_bytes;
     heap.local.bytes = local_bytes;
@@ -298,8 +298,7 @@ bool VmmSymmetricHeap::Allocate(const Layout &layout) {
              "hipMemAddressReserve(VMM symmetric heap)");
     heap.MapSymmetric(heap.barriers, 0, 0);
     heap.MapSymmetric(heap.slots, layout.rank_sym_buffer_base, 1);
-    const auto shared_end = layout.rank_sym_buffer_base +
-                            static_cast<std::uint32_t>(heap.world_size) * slot_bytes;
+    const auto shared_end = layout.rank_sym_buffer_base + world_size * slot_bytes;
     if (layout.local_offset > shared_end) {
         heap.padding.bytes = layout.local_offset - shared_end;
         heap.MapPrivate(heap.padding, shared_end);
@@ -367,7 +366,7 @@ void VmmSymmetricHeap::Cleanup() {
         static_cast<c10::DeviceIndex>(heap.device)));
     const auto slot_bytes = heap.slots.bytes;
     const auto shared_end = heap.layout.rank_sym_buffer_base +
-                            static_cast<std::uint32_t>(heap.world_size) * slot_bytes;
+                            static_cast<std::uint64_t>(heap.world_size) * slot_bytes;
     heap.Release(heap.barriers, 0, true);
     heap.Release(heap.slots, heap.layout.rank_sym_buffer_base, true);
     heap.Release(heap.padding, shared_end, false);

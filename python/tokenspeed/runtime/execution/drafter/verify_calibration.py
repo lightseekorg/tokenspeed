@@ -37,6 +37,50 @@ STARTUP_WARMUP_REPLAYS = 2
 STARTUP_MEASURED_REPLAYS = 8
 
 
+def dspark_calibration_model_identity(
+    *,
+    model,
+    revision,
+    draft_model,
+    draft_revision,
+    draft_uses_base,
+    enable_output_logprobs,
+    draft_quantization,
+):
+    def checkpoint_identity(model, revision):
+        checkpoint = Path(model)
+        weights = []
+        if checkpoint.is_dir():
+            for path in sorted(checkpoint.rglob("*")):
+                if (
+                    path.suffix not in (".safetensors", ".bin", ".pt")
+                    or not path.is_file()
+                ):
+                    continue
+                stat = path.stat()
+                weights.append(
+                    (
+                        str(path.relative_to(checkpoint)),
+                        stat.st_size,
+                        stat.st_mtime_ns,
+                        stat.st_ctime_ns,
+                        stat.st_ino,
+                    )
+                )
+        return {"model": model, "revision": revision, "weights": weights}
+
+    return {
+        "target": checkpoint_identity(model, revision),
+        "draft": (
+            checkpoint_identity(draft_model, draft_revision)
+            if draft_model and not draft_uses_base
+            else None
+        ),
+        "enable_output_logprobs": enable_output_logprobs,
+        "draft_quantization": draft_quantization,
+    }
+
+
 def calibration_source_fingerprint(roots: Sequence[Path]) -> str:
     """Fingerprint installed Python code and native build artifacts once at boot.
 
@@ -235,3 +279,57 @@ class VerifyCalibrationCache:
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
+
+
+class VerifyCostTable:
+    """Per-controller measurements partitioned by actual replay variant.
+
+    Runtime/cache identity is checked by VerifyCalibrationCache, not this table.
+    """
+
+    def __init__(self):
+        self._profiles: dict[str, tuple[tuple[VerifyCalibration, ...], float]] = {}
+
+    def install(
+        self,
+        key: str,
+        profiles: tuple[VerifyCalibration, ...],
+        *,
+        policy_ms: float | None,
+    ) -> None:
+        if policy_ms is None and not profiles:
+            self._profiles.pop(key, None)
+            return
+        if policy_ms is None or not math.isfinite(policy_ms) or policy_ms < 0:
+            raise ValueError("policy overhead must be finite and nonnegative")
+        VerifyCalibrationCache._validate(profiles)
+        self._profiles[key] = (profiles, policy_ms)
+
+    def lookup(
+        self, key: str, *, batch_size: int, min_context: int, max_context: int
+    ) -> tuple[VerifyCalibration, float] | None:
+        profiles, overhead = self._profiles.get(key, ((), 0.0))
+        for profile in profiles:
+            if profile.covers(
+                batch_size=batch_size, min_context=min_context, max_context=max_context
+            ):
+                return profile, overhead
+        return None
+
+    def profiles(self, key: str) -> tuple[VerifyCalibration, ...]:
+        return self._profiles.get(key, ((), None))[0]
+
+    def policy_ms(self, key: str) -> float | None:
+        return self._profiles.get(key, ((), None))[1]
+
+    def clear(self) -> None:
+        self._profiles.clear()
+
+    @staticmethod
+    def cache(
+        directory: Path, *, identity: Mapping[str, object], replay_variant: str
+    ) -> VerifyCalibrationCache:
+        # The legacy default identity must remain byte-for-byte identical.
+        if replay_variant != "default":
+            identity = {**identity, "adaptive_verify_replay_variant": replay_variant}
+        return VerifyCalibrationCache(directory, identity=identity)

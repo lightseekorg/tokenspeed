@@ -332,10 +332,9 @@ def test_serving_argv_writer_and_reader_differ_only_in_metrics_port():
     )
     assert writer[writer.index("--metrics-port") + 1] == "9101"
     assert reader[reader.index("--metrics-port") + 1] == "9102"
-    without_ports = [
-        [arg for arg in argv if arg not in ("9101", "9102")]
-        for argv in (writer, reader)
-    ]
+    without_ports = []
+    for argv in (writer, reader):
+        without_ports.append([arg for arg in argv if arg not in ("9101", "9102")])
     assert without_ports[0] == without_ports[1]
     assert writer[writer.index("--kvstore-storage-backend") + 1] == "mooncake"
     extra = json.loads(

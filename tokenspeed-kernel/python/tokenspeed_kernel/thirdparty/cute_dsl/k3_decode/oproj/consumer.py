@@ -9,10 +9,12 @@ receive slots into it (args 11-13: receive view, gather multicast address, rank)
 import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Uint32
-
-from ..attn_res.kernel import arm_exchanges, rstd
-from ..common.mailbox import rearm
-from ..common.primitives import (
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.attn_res.kernel import (
+    arm_exchanges,
+    rstd,
+)
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.mailbox import rearm
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.primitives import (
     add_rn,
     alloc,
     asm,
@@ -34,12 +36,18 @@ from ..common.primitives import (
     store_words,
     unpack_bf16,
 )
-from ..common.primitives import wait_phase_zero_cluster as wait_phase_zero
-from ..common.primitives import (
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.primitives import (
+    wait_phase_zero_cluster as wait_phase_zero,
+)
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.primitives import (
     zeros,
 )
-from ..common.twoshot import reduce
-from .producer import OprojProducer, pack8, tree_reduce
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.twoshot import reduce
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.oproj.producer import (
+    OprojProducer,
+    pack8,
+    tree_reduce,
+)
 
 
 @asm((Float32,) * 2, pure=True)

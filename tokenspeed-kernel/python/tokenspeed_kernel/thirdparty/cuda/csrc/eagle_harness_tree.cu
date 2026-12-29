@@ -388,6 +388,9 @@ __global__ void write_verify_tree_kernel(const int64_t* __restrict__ ranked, int
 // Sampled trees: K children by Gumbel-top-K from q (cut by top-k / top-p); greedy rows take top-K.
 constexpr int SAMPLE_CHILDREN_THREADS = 128;
 constexpr int SAMPLE_CHILDREN_PER_THREAD = 8;
+// Rows per launch: the noise key packs the row into 10 bits (stream << 20 | row << 10 | column).
+// eagle_harness_sample_children_max_rows exports it to Python.
+constexpr int64_t SAMPLE_CHILDREN_MAX_ROWS = 1024;
 
 __device__ __forceinline__ void block_argmax_128(float& v, int& i, float* red_v, int* red_i) {
   for (int offset = 16; offset > 0; offset >>= 1) {
@@ -1040,8 +1043,8 @@ void eagle_harness_sample_children(TensorView logits, TensorView cand, TensorVie
   // The caller keeps cumu_start + width * K within the node tables.
   TVM_FFI_ICHECK(rows_per_req > 0 && slot_base + rows_per_req <= q_store.size(1))
       << "eagle_harness_sample_children: slot range";
-  TVM_FFI_ICHECK(nc <= SAMPLE_CHILDREN_THREADS * SAMPLE_CHILDREN_PER_THREAD && rows <= 1024 &&
-                 launch >= 0 && launch < 64)
+  TVM_FFI_ICHECK(nc <= SAMPLE_CHILDREN_THREADS * SAMPLE_CHILDREN_PER_THREAD &&
+                 rows <= SAMPLE_CHILDREN_MAX_ROWS && launch >= 0 && launch < 64)
       << "eagle_harness_sample_children: counter layout";
   if (rows == 0) return;
   sample_children_kernel<<<rows, SAMPLE_CHILDREN_THREADS, 0, get_stream(logits.device())>>>(
@@ -1059,6 +1062,8 @@ void eagle_harness_sample_children(TensorView logits, TensorView cand, TensorVie
       static_cast<uint64_t>(seed), static_cast<const int64_t*>(round_counter.data_ptr()),
       static_cast<int>(launch));
 }
+
+int64_t eagle_harness_sample_children_max_rows() { return SAMPLE_CHILDREN_MAX_ROWS; }
 
 void eagle_harness_tree_reject_sample(TensorView probas, TensorView tokens, TensorView parents,
                                       Optional<TensorView> q_rows, TensorView q_slot,
@@ -1169,6 +1174,8 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC(eagle_harness_work_deltas, eagle_harness_work_delt
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(eagle_harness_draft_depth_update, eagle_harness_draft_depth_update);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(eagle_harness_stable_topk_desc, eagle_harness_stable_topk_desc);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(eagle_harness_sample_children, eagle_harness_sample_children);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(eagle_harness_sample_children_max_rows,
+                              eagle_harness_sample_children_max_rows);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(eagle_harness_tree_reject_sample, eagle_harness_tree_reject_sample);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(eagle_harness_residual_sample, eagle_harness_residual_sample);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(eagle_harness_publish_draft_q, eagle_harness_publish_draft_q);

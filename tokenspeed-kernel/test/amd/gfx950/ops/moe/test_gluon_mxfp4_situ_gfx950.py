@@ -273,6 +273,7 @@ def test_ep_decode_matches_kimi_k3_shape_gfx950(
         topk_weights=topk_weights,
         topk_ids=topk_ids,
         out=routed_out,
+        routing_staged=False,
     )
 
     expert_start = ep_rank * num_local_experts
@@ -353,6 +354,7 @@ def test_ep_decode_unsupported_a16_shape_uses_a8_fallback_gfx950(
         router_logits,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
     expected = mxfp4_situ_moe_experts(
         hidden_states,
@@ -442,6 +444,7 @@ def test_ep_idle_forward_returns_empty_output_gfx950() -> None:
         topk_weights=topk_weights,
         topk_ids=topk_ids,
         out=output,
+        routing_staged=False,
     )
 
     assert actual is output
@@ -502,6 +505,7 @@ def test_ep_unclipped_situ_uses_a16_fallback_gfx950() -> None:
         torch.empty((num_tokens, 0), dtype=torch.float32, device="cuda"),
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
     expected = mxfp4_situ_moe_experts(
         hidden_states,
@@ -570,6 +574,7 @@ def test_ep_decode_all_remote_routes_return_zero_gfx950(
         torch.zeros((num_tokens, 32), dtype=torch.float32, device="cuda"),
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
     torch.testing.assert_close(actual, torch.zeros_like(actual), atol=0.0, rtol=0.0)
 
@@ -626,6 +631,7 @@ def test_gluon_grouped_a16w4_situ_matches_kimi_k3_shape_gfx950() -> None:
         router_logits,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
     expected = mxfp4_situ_moe_experts(
         hidden_states,
@@ -814,6 +820,7 @@ def test_gluon_grouped_device_align_localizes_global_ep_routes_gfx950(
         ),
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
 
     expert_start = ep_rank * module.num_local_experts
@@ -905,6 +912,7 @@ def test_mxfp4_situ_virtual_ep_sum_matches_global_reference_gfx950(
                 router_logits,
                 topk_weights=topk_weights,
                 topk_ids=topk_ids,
+                routing_staged=False,
             )
         )
     actual = torch.stack([partial.float() for partial in partials]).sum(0)
@@ -995,6 +1003,7 @@ def test_mxfp4_situ_ep_paths_are_cuda_graph_capturable_gfx950(
         router_logits,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     ).clone()
     assert bool(grouped_calls) == (num_tokens >= 16)
     output = torch.empty_like(hidden_states)
@@ -1008,6 +1017,7 @@ def test_mxfp4_situ_ep_paths_are_cuda_graph_capturable_gfx950(
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             out=output,
+            routing_staged=False,
         )
         assert result.data_ptr() == output.data_ptr()
         return result
@@ -1094,6 +1104,7 @@ def test_tp_situ_selects_a8w4_and_matches_reference_gfx950(
         router_logits,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
     expected = mxfp4_situ_moe_experts(
         hidden_states,
@@ -1120,6 +1131,7 @@ def test_tp_situ_selects_a8w4_and_matches_reference_gfx950(
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             out=output,
+            routing_staged=False,
         )
         assert buffered.data_ptr() == output.data_ptr()
         torch.testing.assert_close(buffered, expected, atol=2e-3, rtol=8e-2)
@@ -1134,6 +1146,7 @@ def test_tp_situ_selects_a8w4_and_matches_reference_gfx950(
                 topk_weights=topk_weights,
                 topk_ids=topk_ids,
                 out=output,
+                routing_staged=False,
             )
         graph.replay()
         torch.cuda.synchronize()
@@ -1241,6 +1254,7 @@ def test_tp_situ_n16_plan_matches_gdot128_gfx950(
             router_logits,
             topk_weights=topk_weights,
             topk_ids=topk_ids,
+            routing_staged=False,
         )
 
     expected = apply(gdot128_plan, gdot128)
@@ -1304,6 +1318,7 @@ def test_tp_situ_n16_sorted_decode_matches_reference_gfx950(num_tokens: int) -> 
             router_logits,
             topk_weights=topk_weights,
             topk_ids=topk_ids,
+            routing_staged=False,
         )
 
     expected = mxfp4_situ_moe_experts(
@@ -1412,6 +1427,7 @@ def test_route_sort_contract_gfx950(
         use_minimum_route_chunks=use_minimum_route_chunks,
         runtime_rows=False,
         deterministic_order=False,
+        single_chunk=False,
     )
     valid_extent, reported_tokens = num_valid.cpu().tolist()
     assert reported_tokens == num_tokens
@@ -1485,6 +1501,7 @@ def test_package_prefill_sort_localizes_ep_routes_gfx950() -> None:
             out=output,
             runtime_rows=False,
             deterministic_order=False,
+            single_chunk=False,
         )
     )
 
@@ -1528,6 +1545,7 @@ def test_package_prefill_low_density_route_capacity_gfx950() -> None:
         use_minimum_route_chunks=False,
         runtime_rows=False,
         deterministic_order=False,
+        single_chunk=False,
     )
 
     expected_capacity = _max_padded_route_capacity(
@@ -1573,7 +1591,6 @@ def test_stage1_quantized_output_scale_panels_gfx950(
         prefill_stage1.invoke_gluon_mxfp4_moe_stage1(
             hidden_states,
             w1,
-            None,
             sorted_ids,
             sorted_experts,
             num_valid,
@@ -1667,7 +1684,7 @@ def test_package_prefill_intermediate_padding_gfx950(
     stage2 = prefill_stage2.invoke_gluon_mxfp4_moe_stage2_1x2
     stage2_widths = []
 
-    def check_stage2_view(inter_states, w1, w2, *args, **kwargs):
+    def check_stage2_view(inter_states, w2, *args, **kwargs):
         physical_k = (intermediate_size + 255) // 256 * 256
         logical_k = max(256, (intermediate_size + 127) // 128 * 128)
         stage2_widths.append(inter_states.shape[1] * 2)
@@ -1675,7 +1692,7 @@ def test_package_prefill_intermediate_padding_gfx950(
         assert inter_states.stride() == (physical_k // 2, 1)
         assert w2.shape[2] * 2 == physical_k
         assert kwargs["a2_scale"].shape[1] == physical_k // 32
-        return stage2(inter_states, w1, w2, *args, **kwargs)
+        return stage2(inter_states, w2, *args, **kwargs)
 
     monkeypatch.setattr(
         prefill_stage2, "invoke_gluon_mxfp4_moe_stage2_1x2", check_stage2_view
@@ -1787,6 +1804,7 @@ def test_stage2_logical_k_ignores_padding_gfx950(
         use_minimum_route_chunks=False,
         runtime_rows=False,
         deterministic_order=False,
+        single_chunk=False,
     )
     output_storage = torch.full(
         (tokens, n + 16), 42, dtype=torch.bfloat16, device="cuda"
@@ -1877,7 +1895,6 @@ def test_stage2_logical_k_ignores_padding_gfx950(
     def run():
         return invoke_gluon_mxfp4_moe_stage2_1x2(
             a_view,
-            None,
             w,
             sorted_ids,
             sorted_experts,
@@ -1897,6 +1914,7 @@ def test_stage2_logical_k_ignores_padding_gfx950(
             input_sorted=input_sorted,
             a_format=a_format,
             wide_tile=False,
+            out_initialized=False,
         )
 
     result = run()
@@ -1974,6 +1992,7 @@ def test_deferred_stage2_masks_uninitialized_remote_routes_gfx950() -> None:
                 use_minimum_route_chunks=False,
                 runtime_rows=False,
                 deterministic_order=False,
+                single_chunk=False,
             )
             a_scale = _make_gdot128_scale_alias(
                 swizzle_cdna4_mxfp4_scale(
@@ -1991,7 +2010,6 @@ def test_deferred_stage2_masks_uninitialized_remote_routes_gfx950() -> None:
                 outputs.append(
                     invoke_gluon_mxfp4_moe_stage2_1x2(
                         x,
-                        None,
                         w,
                         sorted_ids,
                         sorted_experts,
@@ -2011,6 +2029,7 @@ def test_deferred_stage2_masks_uninitialized_remote_routes_gfx950() -> None:
                         input_sorted=False,
                         a_format="e2m1",
                         wide_tile=False,
+                        out_initialized=False,
                     )
                 )
             initialized, uninitialized = outputs
@@ -2135,6 +2154,7 @@ def test_tp_situ_package_prefill_tiles_match_block128_gfx950(
         router_logits,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
     monkeypatch.setattr(
         tuning,
@@ -2148,6 +2168,7 @@ def test_tp_situ_package_prefill_tiles_match_block128_gfx950(
         router_logits,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
 
     torch.testing.assert_close(actual, block128, atol=0.0, rtol=0.0)
@@ -2254,6 +2275,7 @@ def test_tp_situ_package_prefill_wide_n_tile_matches_two_waves_gfx950(
             router_logits,
             topk_weights=topk_weights,
             topk_ids=topk_ids,
+            routing_staged=False,
         )
 
     wide_n = apply(4)
@@ -2317,6 +2339,7 @@ def test_tp_situ_package_prefill_accepts_prequantized_row_shards_gfx950(
         None,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
 
     # Quantize consecutive row shards in place, as each rank does before a gather.
@@ -2345,6 +2368,7 @@ def test_tp_situ_package_prefill_accepts_prequantized_row_shards_gfx950(
         None,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
     torch.testing.assert_close(actual, expected, atol=0.0, rtol=0.0)
 
@@ -2433,6 +2457,7 @@ def test_tp_situ_package_prefill_xcd_tile_order_is_exact_gfx950(
             router_logits,
             topk_weights=topk_weights,
             topk_ids=topk_ids,
+            routing_staged=False,
         ).clone()
 
     assert prefill_stage1._NUM_XCDS == prefill_stage2._NUM_XCDS == 8
@@ -2524,6 +2549,7 @@ def test_ep_situ_package_prefill_matches_reference_gfx950(
         topk_weights=topk_weights,
         topk_ids=topk_ids,
         out=output,
+        routing_staged=False,
     )
     expert_start = ep_rank * num_local_experts
     local_ids = topk_ids - expert_start
@@ -2561,6 +2587,7 @@ def test_ep_situ_package_prefill_matches_reference_gfx950(
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             out=output,
+            routing_staged=False,
         )
     graph.replay()
     torch.cuda.synchronize()
@@ -2620,6 +2647,7 @@ def test_tp_situ_deferred_topk_reduce_returns_slot_rows_gfx950(num_tokens: int) 
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             defer_topk_reduce=defer_topk_reduce,
+            routing_staged=False,
         )
 
     finalized = apply(defer_topk_reduce=False)
@@ -2684,7 +2712,13 @@ def test_tp_situ_decode_reads_upstream_fp8_input_gfx950(num_tokens: int) -> None
     def apply(x, quantized=None):
         module._situ_input_fp8 = quantized
         out = kernel_moe_apply(
-            plan, x, module, router_logits, topk_weights=topk_weights, topk_ids=topk_ids
+            plan,
+            x,
+            module,
+            router_logits,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            routing_staged=False,
         ).clone()
         assert module._situ_input_fp8 is None
         return out
@@ -2748,6 +2782,7 @@ def test_tp_situ_joint_shared_projection_gfx950(num_tokens: int) -> None:
         router_logits,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
+        routing_staged=False,
     )
     shared_input = torch.randn(
         num_tokens, 768, dtype=torch.bfloat16, device="cuda", generator=generator
@@ -2768,6 +2803,7 @@ def test_tp_situ_joint_shared_projection_gfx950(num_tokens: int) -> None:
         shared_input=shared_input,
         shared_weight=shared_weight,
         shared_out=shared_out,
+        routing_staged=False,
     )
 
     if num_tokens == 64:
@@ -2791,6 +2827,7 @@ def test_tp_situ_joint_shared_projection_gfx950(num_tokens: int) -> None:
             shared_input=shared_input,
             shared_weight=shared_weight,
             shared_out=shared_out,
+            routing_staged=False,
         )
     graph.replay()
     torch.cuda.synchronize()
@@ -2890,6 +2927,7 @@ def test_situ_warp_decode_matches_reference_above_old_bound_gfx950(
         topk_weights=topk_weights,
         topk_ids=topk_ids,
         out=routed_out,
+        routing_staged=False,
     )
 
     assert package_prefill_calls == []
@@ -3047,6 +3085,7 @@ def test_route_sort_reuses_compilation_gfx950(use_minimum_route_chunks: bool) ->
             use_minimum_route_chunks=use_minimum_route_chunks,
             runtime_rows=False,
             deterministic_order=False,
+            single_chunk=False,
         )
         assert valid[1].item() == tokens
         counts = torch.bincount(ids.flatten().to(torch.int64), minlength=16)
@@ -3344,7 +3383,13 @@ def test_tp_situ_prefill_warmup_covers_serving_rows_gfx950() -> None:
     def apply(x, rows):
         weights, ids = make_round_robin_topk(rows, num_experts, top_k)
         return kernel_moe_apply(
-            plan, x, module, None, topk_weights=weights, topk_ids=ids
+            plan,
+            x,
+            module,
+            None,
+            topk_weights=weights,
+            topk_ids=ids,
+            routing_staged=False,
         )
 
     # The startup prefill runs inside kernel_warmup at the chunk size.

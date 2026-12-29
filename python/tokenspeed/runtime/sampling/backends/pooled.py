@@ -30,6 +30,7 @@ from tokenspeed.runtime.distributed.dp_sampling_comm import DpSamplingComm
 from tokenspeed.runtime.sampling.backends.base import (
     SamplingBackend,
     SamplingBackendConfig,
+    padded_sampling_rows,
 )
 from tokenspeed.runtime.sampling.dp_sampling_config import DpSamplingRuntimeConfig
 from tokenspeed.runtime.sampling.prefill import PrefillSamplingState
@@ -70,9 +71,7 @@ class PooledSamplingBackend(SamplingBackend):
             self._dp_max_reqs_per_rank = config.max_bs
             return
 
-        self._dp_max_pad_bs = (
-            (config.max_bs + self._dp_tp_size - 1) // self._dp_tp_size
-        ) * self._dp_tp_size
+        self._dp_max_pad_bs = padded_sampling_rows(config.max_bs, self._dp_tp_size)
         self._dp_max_reqs_per_rank = self._dp_max_pad_bs // self._dp_tp_size
 
     def configure_dp_sampling(self, runtime: DpSamplingRuntimeConfig) -> None:

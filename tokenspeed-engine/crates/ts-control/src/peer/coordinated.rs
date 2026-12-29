@@ -275,9 +275,12 @@ impl Control {
     pub fn has_work(&self) -> bool {
         self.len() != 0
             || !self.pending_releases.holders.is_empty()
-            || !self.votes.is_empty()
+            || self.has_pending_votes()
             || !self.proposals.is_empty()
             || self.ch.as_ref().is_some_and(|c| !c.inbox.lock().is_empty())
+    }
+    pub fn has_pending_votes(&self) -> bool {
+        !self.votes.is_empty()
     }
     pub fn len(&self) -> usize {
         self.attempts.len() + self.offers.active_count()
@@ -303,6 +306,11 @@ impl Control {
         self.admission = false;
         self.known.clear();
         self.rediscover.clear();
+        // Drop unpinned soft offers and queued proposals so a late Release
+        // during KV sleep cannot reopen a soft record into Phase::Closing
+        // after memory_drained() already observed active_count() == 0.
+        self.offers.clear_soft();
+        self.proposals.clear();
         for a in self.attempts.values_mut() {
             a.invalidate();
         }
@@ -409,7 +417,8 @@ impl Control {
             if let Some((g, source)) = self
                 .known
                 .get(&target)
-                .filter(|_| !self.rediscover.contains(&target))
+                // A remappable holder may have cycled while this reader stayed online.
+                .filter(|_| !self.require_retirement && !self.rediscover.contains(&target))
             {
                 if let Some(m) = a.query(&self.gen, &self.layout, g, source.clone()) {
                     self.send(m);
@@ -428,6 +437,17 @@ impl Control {
             .as_ref()
             .map(|c| std::mem::take(&mut *c.inbox.lock()))
             .unwrap_or_default();
+        let votes = std::mem::take(&mut self.votes);
+        let proposals = std::mem::take(&mut self.proposals);
+        self.encode_report(inbox, votes, proposals)
+    }
+
+    fn encode_report(
+        &mut self,
+        inbox: VecDeque<(Instant, Message)>,
+        votes: Vec<Vote>,
+        proposals: Vec<(i64, Message, Message)>,
+    ) -> Vec<u8> {
         let messages = inbox
             .into_iter()
             .map(|(at, m)| {
@@ -441,9 +461,9 @@ impl Control {
             quarantine_us: self.quarantine_us,
             can_serve_disk: self.pusher.can_serve_disk(),
             messages,
-            votes: std::mem::take(&mut self.votes),
+            votes,
             deadlines: std::mem::take(&mut self.deadlines),
-            proposals: std::mem::take(&mut self.proposals),
+            proposals,
         }
         .encode()
     }
@@ -453,6 +473,19 @@ impl Control {
             .map(|b| Report::decode(b).ok_or(PeerError::Report))
             .collect()
     }
+    fn record_decisions(&self, before: usize, round: &PeerRound) {
+        if self.rank != 0 || round.decisions.len() == before {
+            return;
+        }
+        if let Some(meter) = self.logical_meter.as_ref().or(self.meter.as_ref()) {
+            for (_, reason) in &round.decisions[before..] {
+                // A dispatch closes a stage, not a second lookup decision.
+                if *reason != "landing" {
+                    meter.decision(reason);
+                }
+            }
+        }
+    }
     fn receive(&mut self, received: i64, m: Message, s: &mut Scheduler, round: &mut PeerRound) {
         let now = round.now_us;
         match &m {
@@ -461,14 +494,16 @@ impl Control {
                     || self
                         .attempts
                         .get(id)
-                        .is_none_or(|a| a.lookup.holder != g.name)
+                        .is_none_or(|a| !a.accepts_layout(&g.name, now))
                 {
                     return;
                 }
                 if *sid != self.layout.semantic {
+                    let decisions = round.decisions.len();
                     if let Some(attempt) = self.attempts.get_mut(id) {
                         attempt.reject_discovery(round);
                     }
+                    self.record_decisions(decisions, round);
                     return;
                 }
                 let Some(source) = Replica::decode(*sid, wire.clone()) else {
@@ -505,8 +540,23 @@ impl Control {
                 } else {
                     Message::Offered(k.clone(), None)
                 };
-                if matches!(&reply, Message::Offered(_, Some((o, _, _))) if Some(o.id) != previous)
-                {
+                let reply = match reply {
+                    Message::Offered(k, Some((_, _, pages)))
+                        if pages.len() > super::v1::MAX_MANIFEST_ROWS =>
+                    {
+                        tracing::warn!(
+                            rows = pages.len(),
+                            limit = super::v1::MAX_MANIFEST_ROWS,
+                            "peer offer exceeded manifest row limit; answering as miss"
+                        );
+                        Message::Offered(k, None)
+                    }
+                    other => other,
+                };
+                if matches!(
+                    &reply,
+                    Message::Offered(_, Some((o, _, _))) if Some(o.id) != previous
+                ) {
                     self.proposals.push((now, m.clone(), reply.clone()));
                 }
                 self.send(reply);
@@ -534,17 +584,7 @@ impl Control {
                     let count = round.events.len();
                     let decisions = round.decisions.len();
                     a.answer(&m, received, round);
-                    if self.rank == 0 && round.decisions.len() != decisions {
-                        if let Some(meter) = &self.meter {
-                            meter.decision(
-                                round
-                                    .decisions
-                                    .last()
-                                    .expect("an answer recorded a decision")
-                                    .1,
-                            );
-                        }
-                    }
+                    self.record_decisions(decisions, round);
                     tracing::debug!(
                         rank = self.rank,
                         lease = k.lease,
@@ -560,7 +600,14 @@ impl Control {
                     self.send(Message::Grant(k.clone(), o.clone(), false));
                     return;
                 }
-                let (reply, v) = self.offers.pin(k, o, s, self.pusher.as_ref(), now);
+                let (reply, v) = self.offers.pin(
+                    k,
+                    o,
+                    s,
+                    self.pusher.as_ref(),
+                    self.replica_can_serve_disk,
+                    now,
+                );
                 if let Some(v) = v {
                     self.votes.push(v);
                 }
@@ -623,16 +670,10 @@ impl Control {
             _ => (),
         }
     }
-    pub fn advance(
-        &mut self,
-        mut reports: Vec<Report>,
-        s: &mut Scheduler,
-        reads: Option<&Reads>,
-        round: &mut PeerRound,
-    ) -> Result<(), PeerError> {
-        if reports.len() != self.layout.members.len() {
-            return Err(PeerError::Report);
-        }
+    // Every full report must agree on Disk availability before new offers.
+    // Otherwise a follower can lose a Disk tail and the next pin loses the
+    // entire prefix.
+    fn update_disk_availability(&mut self, reports: &[Report]) {
         let all_can_serve_disk = reports.iter().all(|r| r.can_serve_disk);
         if self.layout.can_push_disk()
             && self.replica_can_serve_disk
@@ -641,7 +682,7 @@ impl Control {
         {
             tracing::error!(
                 holder = %self.gen.name,
-                "holder member quarantined Disk push serving; truncating future peer offers to Device/Host"
+                "holder member disabled Disk push serving; truncating future peer offers to Device/Host"
             );
         }
         self.replica_can_serve_disk = all_can_serve_disk;
@@ -653,6 +694,30 @@ impl Control {
                 );
             }
         }
+    }
+
+    fn receive_messages(&mut self, first: &mut Report, s: &mut Scheduler, round: &mut PeerRound) {
+        for (lease, deadline) in first.deadlines.drain(..) {
+            if let Some(a) = self.attempts.get_mut(&lease) {
+                a.set_lookup_deadline(deadline);
+            }
+        }
+        for (received, m) in first.messages.drain(..) {
+            self.receive(received, m, s, round);
+        }
+    }
+
+    pub fn advance(
+        &mut self,
+        mut reports: Vec<Report>,
+        s: &mut Scheduler,
+        reads: Option<&Reads>,
+        round: &mut PeerRound,
+    ) -> Result<(), PeerError> {
+        if reports.len() != self.layout.members.len() {
+            return Err(PeerError::Report);
+        }
+        self.update_disk_availability(&reports);
         let first = &mut reports[0];
         let retirement_bound_ms = first.retirement_bound_ms;
         let quarantine_us = first.quarantine_us.max(0);
@@ -671,18 +736,11 @@ impl Control {
                 issued_at,
             );
         }
-        for (lease, deadline) in first.deadlines.drain(..) {
-            if let Some(a) = self.attempts.get_mut(&lease) {
-                a.set_lookup_deadline(deadline);
-            }
-        }
-        for (received, m) in first.messages.drain(..) {
-            self.receive(received, m, s, round);
-        }
+        self.receive_messages(first, s, round);
         for (i, r) in reports.iter().enumerate() {
             for v in &r.votes {
                 let reply = match v.stage {
-                    PINNED | CLOSED => self.offers.vote(i, v, s, now),
+                    PINNED | CLOSED => self.offers.vote(i, v, s, self.replica_can_serve_disk, now),
                     READY | DONE | FREEZE => self
                         .attempts
                         .get_mut(&v.key.lease)
@@ -715,6 +773,7 @@ impl Control {
             }
         }
         let mut outgoing = Vec::new();
+        let decisions_before_tick = round.decisions.len();
         for a in self.attempts.values_mut() {
             if self.async_host {
                 if let Some(v) = a.reserve_host(s, &self.layout, now, round)? {
@@ -736,6 +795,7 @@ impl Control {
                 outgoing.push(m);
             }
         }
+        self.record_decisions(decisions_before_tick, round);
         self.attempts.retain(|_, attempt| {
             if let Some(release) = attempt.take_pending_release(now) {
                 self.pending_releases.insert(release, now);

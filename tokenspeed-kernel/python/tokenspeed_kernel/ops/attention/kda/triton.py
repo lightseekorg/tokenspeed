@@ -6,6 +6,24 @@
 #
 # The adapters in this file preserve the NVIDIA KDA implementations behind one
 # public kernel contract.
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
 
 """Registered adapters for KDA implementations."""
 
@@ -14,6 +32,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 import torch
+from tokenspeed_kernel.ops.attention._signature import attention_format_signature
 from tokenspeed_kernel.ops.attention.kda import (
     KdaOutputNorm,
     KdaPrefillResult,
@@ -119,7 +138,6 @@ def triton_nvidia_kda_fused_paged_verify_split(
 ) -> torch.Tensor:
     """Triton split verify entry: validates operands, runs conv/gate producers if needed, then verifies."""
     records = retained_records
-    from tokenspeed_kernel.ops.attention.kda import _attention_format_signature
     from tokenspeed_kernel.selection import select_kernel
 
     if (conv_qkv is None) == (records.qkv_ring is None):
@@ -151,7 +169,7 @@ def triton_nvidia_kda_fused_paged_verify_split(
     verify = select_kernel(
         "attention",
         "kda_recoverssm_verify",
-        _attention_format_signature(q=q, k=k, v=v),
+        attention_format_signature(q=q, k=k, v=v),
         traits={
             "paged_state": True,
             "recurrent_layout": "v_major",
@@ -266,9 +284,9 @@ def triton_nvidia_kda_batched_retained_commit(**kwargs) -> None:
 @register_kernel(
     "attention",
     "kda_retained_prepare",
-    name="triton_kda_batched_retained_prepare",
+    name="triton_nvidia_kda_batched_retained_prepare",
     solution="triton",
-    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia"})),
     signatures=_DENSE_HALF_SIGNATURES,
     priority=Priority.SPECIALIZED,
     traits={
@@ -277,7 +295,7 @@ def triton_nvidia_kda_batched_retained_commit(**kwargs) -> None:
         "recurrent_layout": frozenset({"v_major"}),
     },
 )
-def triton_kda_batched_retained_prepare(**kwargs) -> None:
+def triton_nvidia_kda_batched_retained_prepare(**kwargs) -> None:
     """Ready every layer's live pages for verify; the counts stay as they are."""
     from tokenspeed_kernel.ops.attention.kda._retained import batched_prepare
 

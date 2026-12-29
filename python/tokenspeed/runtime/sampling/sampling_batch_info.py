@@ -42,6 +42,10 @@ def request_vocab_mask(
     return mask[::mask_width] if prefill else mask
 
 
+# The existing verifier ABI reserves masses above this value for empty rows.
+DRAFT_REJECT_THRESHOLD = 2.0
+
+
 @dataclasses.dataclass
 class SamplingBatchInfo:
     # Basic batched sampling params. The standard hot path leaves them None;
@@ -77,19 +81,12 @@ class SamplingBatchInfo:
     valid_cache_lengths: torch.Tensor | None = None
     extend_lengths: torch.Tensor | None = None
 
-    # fp32[pool_rows, N, vocab] — RuntimeStates.draft_probs, read-only
-    # reference, present only under --enable-speculative-sampling. Verify
-    # gathers its rows by `req_pool_indices` inside the captured graph and
-    # runs the draft-prob accept rule; None selects the target-only rule.
+    # Chain verify reads the actual proposal by pool slot. Trees use the
+    # parent and lane metadata in TreeVerifyBatch.
     draft_probs: torch.Tensor | None = None
-
-    # RuntimeStates.future_draft_q, read-only reference: the sparse draft q
-    # the DFlash2 walk records per pool slot under --enable-speculative-sampling
-    # (and EAGLE-Harness sampled trees, whose verify reads it through
-    # TreeVerifyBatch instead). The triton backend's chain verify reads it by
-    # `req_pool_indices` inside the captured graph and runs the rejection rule
-    # on the rows that have a proposal; None selects the target-only rule.
     draft_q: DraftTreeQ | None = None
+    # Explicit point-mass chain, validated and consumed before target forward.
+    point_proposal_ids: torch.Tensor | None = None
 
     # First batch row this info covers, relative to the step's full batch.
     # Per-step row-indexed backend buffers (the coin buffers a mixed round's

@@ -33,7 +33,7 @@ The vendored sources differ from `src/sonic_sampler` at that commit only by:
 - single-token draws: `ops/singular.py` accepts an optional per-row mask for
   count updates, so discarded prefill samples leave penalty history intact;
 - the top-p nucleus: `ops/base.py`'s `nucleus_masking` keeps a candidate
-  while the mass of the candidates ranked above it is below `top_p` of their
+  while the mass of the preceding higher-ranked candidates is below `top_p` of their
   total, so the one crossing `top_p` too; upstream kept one only if the mass
   up to and including it was at most `top_p` (and always the first), which
   drops the crossing one;
@@ -58,9 +58,9 @@ The vendored sources differ from `src/sonic_sampler` at that commit only by:
   `exact_candidates` apply to a shard's raw head logits;
 - draft-probability verify under tokenspeed's runtime contract:
   `ops/verify.py`'s `chain_speculative_verification_kernel` takes a trailing
-  `reject_threshold`. With draft probabilities, a recorded probability above
-  it marks a slot with no proposal yet (fresh admission, PD landing): its
-  draft is rejected and the rejected position is drawn from the target, as
+  `reject_threshold`. With draft probabilities, a recorded probability greater
+  than the threshold marks a slot with no proposal yet (fresh admission, PD
+  landing): its draft is rejected and the rejected position is drawn from the target, as
   the q of that row counts as zero. A draft the target gives no mass is never
   accepted;
 - draft probabilities recorded over each rank's vocabulary shard:
@@ -112,7 +112,7 @@ The vendored sources differ from `src/sonic_sampler` at that commit only by:
   variable-length candidate windows without expanding logits to `[B, N, V]`;
 - repository formatting (black, isort).
 
-The upstream docs, assets and packaging are not vendored. To update, copy
-`src/sonic_sampler/ops` and `core/flags.py` from the new commit, apply the
-changes above, and check the launch arguments in
+The upstream docs, assets, and packaging aren't vendored. To update the
+vendored sources, copy `src/sonic_sampler/ops` and `core/flags.py` from the new
+commit, apply the changes described earlier, and check the launch arguments in
 `tokenspeed_kernel.ops.sampling.sonic` against the new wrappers.

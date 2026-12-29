@@ -76,8 +76,8 @@ pub(crate) struct Draining {
 /// The transfers draining for [`DRAIN_STALL`] or longer, as log entries; at
 /// most once per [`DRAIN_STALL`] (`logged_at`). One that never stops (a
 /// write whose DMA may still land, a peer lost mid-drain) keeps its pages
-/// pinned and holds off a cache release until a Decode revocation fences its
-/// writers, where the transport allows one.
+/// pinned while its actual local work still owns them. Decode separately
+/// bounds its wait for cancellation acknowledgments.
 pub(crate) fn stalled_drains<'a>(
     draining: impl IntoIterator<Item = &'a Draining>,
     logged_at: &mut Option<Instant>,
@@ -133,6 +133,8 @@ pub struct RemotePrefill {
     pub bootstrap_topk_row: Option<Vec<u8>>,
     /// The prefill node's drafter candidates, if any.
     pub spec_candidate_ids: Option<Vec<i32>>,
+    /// The candidates' dense proposal distributions, when recorded.
+    pub draft_bootstrap: Option<bytes::Bytes>,
     /// The request's slot here.
     pub request_pool_index: i32,
     /// Local observation after KV and bootstrap arrived, before emitting the event.
@@ -165,11 +167,18 @@ pub enum PdEvent {
     /// P role, deferred decode allocation: every decode rank allocated
     /// the request's destination.
     DestinationReady(String),
+    /// Decode rejected a reused room before admitting any pages. Stopped follows.
+    BootstrapFailed {
+        /// The new request rejected by the replica.
+        rid: String,
+        /// The room still awaiting cancellation acknowledgments.
+        room: u64,
+    },
     /// The request's transfer failed. Its readers or writers may still be
     /// stopping: [`PdEvent::Stopped`] follows.
     Failed(String),
-    /// A failed or cancelled transfer stopped on every member: no reader or
-    /// writer touches the request's pages any more.
+    /// The replica permits a failed transfer's pages to be recycled after
+    /// local forwards finish. Decode also permits this after its CancelAck wait.
     Stopped(String),
     /// P role: the request's KV reached the decode node.
     Succeeded(String),
@@ -232,9 +241,12 @@ pub trait TransferPeer {
         bootstrap_topk_row: Option<&[u8]>,
     );
 
+    /// P role: keep the final prefill's proposal distributions until transfer completion.
+    fn record_draft_bootstrap(&mut self, _rid: &str, _state: bytes::Bytes) {}
+
     /// The scheduling loop ended `rid` while its transfer may still run:
     /// stop it. Unless it succeeds first, [`PdEvent::Stopped`] reports it
-    /// once every reader and writer stopped. Every member calls this for the
+    /// once the replica permits reuse. Every member calls this for the
     /// same requests in the same rounds.
     fn cancel(&mut self, rid: &str);
 
@@ -284,6 +296,8 @@ pub struct LandedItem {
     pub row_count: i64,
     /// The image's rows.
     pub rows: i64,
+    /// Owns the HTTP shard's RVQ bytes until the data plane copies them out.
+    pub rvq_bytes: Option<bytes::Bytes>,
 }
 
 /// EPD: the items of one request whose rows landed since the previous poll.
@@ -375,6 +389,8 @@ pub struct EmbeddingChunk {
     pub deepstack_width: i64,
     /// The deepstack rows' bytes.
     pub deepstack_nbytes: u64,
+    /// Host-owned RVQ rows, present only for the HTTP data plane.
+    pub rvq_bytes: Option<bytes::Bytes>,
 }
 
 /// What the encode loop does with a begun room now.
@@ -402,6 +418,11 @@ pub enum Readiness {
 /// EPD, an encode rank: sending each item's embedding to the prefill ranks
 /// that wait for it, as the scheduling loop drives it.
 pub trait EmbeddingSender {
+    /// Whether the encode data plane must hand over owned host RVQ bytes.
+    fn wants_rvq_bytes(&self) -> bool {
+        false
+    }
+
     /// `room`'s request arrived; false when another request holds the room or
     /// the prefill ranks cancelled it.
     fn begin(&mut self, room: u64) -> bool;

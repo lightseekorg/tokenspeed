@@ -24,8 +24,8 @@ import os
 import sys
 from types import SimpleNamespace
 
-import pytest
 import torch
+from torch import nn
 
 # CPU-only test scheduled in runtime-1gpu because it imports the full runtime.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -34,7 +34,6 @@ from ci_system.ci_register import register_cuda_ci  # noqa: E402
 register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
 from tokenspeed.runtime.models.qwen3_5 import Qwen3_5ForCausalLM  # noqa: E402
-from tokenspeed.runtime.models.qwen3_omni import Qwen3OmniMoeTextModel  # noqa: E402
 
 TP = 2
 HIDDEN = 8
@@ -53,12 +52,7 @@ class _DeferredReduceLayer:
         self.partial: torch.Tensor | None = None
         self.residual: torch.Tensor | None = None
 
-    def __call__(self, *args, **kwargs):
-        # Qwen3.5 passes keywords; Qwen3-Omni passes (positions, hidden, ctx, residual).
-        if args:
-            _, hidden_states, _, residual = args
-        else:
-            hidden_states, residual = kwargs["hidden_states"], kwargs["residual"]
+    def __call__(self, positions, hidden_states, ctx, residual, aux_hidden_states):
         stream = hidden_states * TP + (0 if residual is None else residual)
         self.input_stream = stream.clone()
         self.partial = stream * 0.5
@@ -66,17 +60,17 @@ class _DeferredReduceLayer:
         return self.partial.clone(), stream
 
 
-@pytest.mark.parametrize("model_cls", [Qwen3_5ForCausalLM, Qwen3OmniMoeTextModel])
-def test_deepstack_enters_the_reduced_stream_once(model_cls):
+def test_deepstack_enters_the_reduced_stream_once():
+    model_cls = Qwen3_5ForCausalLM
     layers = [_DeferredReduceLayer() for _ in range(NUM_DEEPSTACK + 1)]
-    model = SimpleNamespace(
-        layers=layers,
-        layers_to_capture=set(),
-        _dflash_capture_idx_map={},
-        norm=None,
-        hidden_size=HIDDEN,
-        config=SimpleNamespace(hidden_size=HIDDEN),
-    )
+    # The backbone without its modules: the forward reads only these.
+    model = object.__new__(model_cls)
+    nn.Module.__init__(model)
+    model.layers = layers
+    model.layers_to_capture = []
+    model._dflash_capture_idx_map = {}
+    model.norm = None
+    model.config = SimpleNamespace(hidden_size=HIDDEN)
     x = torch.randn(3, HIDDEN)
     deepstack = torch.randn(3, HIDDEN * NUM_DEEPSTACK)
     ctx = SimpleNamespace(
@@ -84,8 +78,7 @@ def test_deepstack_enters_the_reduced_stream_once(model_cls):
         forward_mode=SimpleNamespace(is_idle=lambda: False),
     )
 
-    model_cls.forward(
-        model,
+    model.forward(
         torch.zeros(3, dtype=torch.long),
         None,
         ctx,

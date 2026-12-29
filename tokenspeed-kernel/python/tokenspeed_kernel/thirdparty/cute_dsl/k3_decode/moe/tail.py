@@ -13,8 +13,7 @@ from operator import or_
 import cutlass
 import cutlass.cute as cute
 from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32, Uint64
-
-from ..common.primitives import (
+from tokenspeed_kernel.thirdparty.cute_dsl.k3_decode.common.primitives import (
     acquire_tensormap,
     alloc,
     bf16,

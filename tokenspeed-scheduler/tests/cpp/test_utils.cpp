@@ -21,6 +21,7 @@
 #include <gtest/gtest.h>
 #include <spdlog/sinks/stdout_sinks.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -69,6 +70,26 @@ TEST(CeilDivTest, StaysExactUpToInt32Max) {
     EXPECT_EQ(CeilDiv(kInt32Max - 1023, 1024), 2097151);
     EXPECT_EQ(CeilDiv(kInt32Max, kInt32Max), 1);
     EXPECT_EQ(CeilDiv(kInt32Max, 1), kInt32Max);
+}
+
+TEST(CeilDivTest, StaysExactUpToInt64MaxAndSizeMax) {
+    constexpr std::int64_t kInt64Max = std::numeric_limits<std::int64_t>::max();
+    EXPECT_EQ(CeilDiv(std::int64_t{0}, std::int64_t{64}), 0);
+    EXPECT_EQ(CeilDiv(std::int64_t{1}, std::int64_t{64}), 1);
+    EXPECT_EQ(CeilDiv(std::int64_t{64}, std::int64_t{64}), 1);
+    EXPECT_EQ(CeilDiv(std::int64_t{65}, std::int64_t{64}), 2);
+    EXPECT_EQ(CeilDiv(kInt64Max, kInt64Max), 1);
+    EXPECT_EQ(CeilDiv(kInt64Max, std::int64_t{1}), kInt64Max);
+    EXPECT_EQ(CeilDiv(kInt64Max, std::int64_t{2}), (kInt64Max / 2) + 1);
+
+    constexpr std::size_t kSizeMax = std::numeric_limits<std::size_t>::max();
+    EXPECT_EQ(CeilDiv(std::size_t{0}, std::size_t{16}), std::size_t{0});
+    EXPECT_EQ(CeilDiv(std::size_t{1}, std::size_t{16}), std::size_t{1});
+    EXPECT_EQ(CeilDiv(std::size_t{16}, std::size_t{16}), std::size_t{1});
+    EXPECT_EQ(CeilDiv(std::size_t{17}, std::size_t{16}), std::size_t{2});
+    EXPECT_EQ(CeilDiv(kSizeMax, kSizeMax), std::size_t{1});
+    EXPECT_EQ(CeilDiv(kSizeMax, std::size_t{1}), kSizeMax);
+    EXPECT_EQ(CeilDiv(kSizeMax, std::size_t{16}), (kSizeMax / 16) + 1);
 }
 
 TEST(CheckedInt32Test, NarrowsInRangeAndThrowsPastIt) {

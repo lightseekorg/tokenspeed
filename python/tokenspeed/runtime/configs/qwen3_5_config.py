@@ -25,6 +25,17 @@ from transformers import PretrainedConfig
 from tokenspeed.runtime.configs.qwen3_5_text_base_config import Qwen3_5BaseTextConfig
 from tokenspeed.runtime.configs.qwen3_vision_config import Qwen3VLVisionConfig
 
+QWEN3_5_ARCHITECTURES = frozenset(
+    {
+        "Qwen3_5MoeForConditionalGeneration",
+        "Qwen3_5MoeForConditionalGenerationNextN",
+        "Qwen3_5ForConditionalGeneration",
+        "Qwen3_5ForConditionalGenerationNextN",
+        "Qwen3_5MoeForCausalLM",
+        "Qwen3_5MoeForCausalLMNextN",
+    }
+)
+
 
 class Qwen3_5VisionConfig(Qwen3VLVisionConfig):
     model_type = "qwen3_5"

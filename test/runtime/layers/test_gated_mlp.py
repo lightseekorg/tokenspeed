@@ -31,6 +31,7 @@ from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.layers.activation import SiluAndMul, SwigluOAI
+from tokenspeed.runtime.layers.dense.fp8 import GroupFp8Rows
 from tokenspeed.runtime.layers.mlp import GatedMLP, GatedMLPFusion
 from tokenspeed.runtime.layers.quantization.nvfp4 import Nvfp4Config
 
@@ -144,3 +145,13 @@ def test_nvfp4_fusion_runs_only_when_listed(monkeypatch) -> None:
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))
+
+
+def test_fp8_rows_feed_only_the_unfused_projection() -> None:
+    """Block-FP8 input rows cannot bypass a fused gate/up kernel's own input."""
+    mlp, *_ = _bf16_mlp((), SiluAndMul())
+    x = torch.randn(8, _HIDDEN, device="cuda", dtype=torch.bfloat16)
+    rows = GroupFp8Rows.empty(8, _HIDDEN, x.device)
+
+    with pytest.raises(ValueError, match="block-FP8 input rows"):
+        mlp(x, x_nvfp4=(x, x), x_fp8=rows)

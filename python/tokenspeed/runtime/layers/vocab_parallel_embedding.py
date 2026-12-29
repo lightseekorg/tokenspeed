@@ -34,13 +34,14 @@ from torch.nn.parameter import Parameter, UninitializedParameter
 
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.distributed.comm_ops import (
+    acquire_all_reduce_outputs,
     all_reduce,
+    can_acquire_all_reduce_outputs,
     token_all_gather_rows,
     token_reduce_scatter,
 )
 from tokenspeed.runtime.distributed.utils import divide
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
-from tokenspeed.runtime.layers.parameter import BaseWeightParameter
 from tokenspeed.runtime.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
@@ -419,7 +420,6 @@ class VocabParallelEmbedding(torch.nn.Module):
 
     def weight_loader(self, param: Parameter, loaded_weight: torch.Tensor):
         output_dim = getattr(param, "output_dim", None)
-        packed_dim = getattr(param, "packed_dim", None)
 
         if isinstance(param, UninitializedParameter):
             shape = list(loaded_weight.shape)
@@ -444,24 +444,9 @@ class VocabParallelEmbedding(torch.nn.Module):
         start_idx = self.shard_indices.org_vocab_start_index
         shard_size = self.shard_indices.org_vocab_end_index - start_idx
 
-        # If param packed on the same dim we are sharding on, then
-        # need to adjust offsets of loaded weight by pack_factor.
-        if packed_dim is not None and packed_dim == output_dim:
-            packed_factor = (
-                param.packed_factor
-                if isinstance(param, BaseWeightParameter)
-                else param.pack_factor
-            )
-            assert loaded_weight.shape[output_dim] == (
-                self.org_vocab_size // param.packed_factor
-            )
-            start_idx = start_idx // packed_factor
-            shard_size = shard_size // packed_factor
-        else:
-            assert loaded_weight.shape[output_dim] == (
-                self.org_vocab_size
-                // (self.tp_size if self.use_presharded_weights else 1)
-            ), f"{self.org_vocab_size=} {self.use_presharded_weights=} {loaded_weight.shape[output_dim]=}"
+        assert loaded_weight.shape[output_dim] == (
+            self.org_vocab_size // (self.tp_size if self.use_presharded_weights else 1)
+        ), f"{self.org_vocab_size=} {self.use_presharded_weights=} {loaded_weight.shape[output_dim]=}"
 
         # Copy the data.
         if not self.use_presharded_weights:
@@ -493,6 +478,16 @@ class VocabParallelEmbedding(torch.nn.Module):
             )
         del self.weight
         self.weight = weight
+
+    def replicated_dense_table(self) -> torch.Tensor | None:
+        """Return the plain lookup table when embedding needs no dequantization or collective."""
+        if (
+            self.tp_size == 1
+            and type(self.quant_method) is UnquantizedEmbeddingMethod
+            and self.weight.dtype in _FUSED_GATHER_DTYPES
+        ):
+            return self.weight
+        return None
 
     def _fused_shard_gather(self, input_: torch.Tensor) -> bool:
         """Whether the plain table lookup can run as one masked gather kernel.
@@ -559,16 +554,31 @@ class VocabParallelEmbedding(torch.nn.Module):
             return token_reduce_scatter(
                 self._partial_lookup(ids), self.tp_group, counts
             )
-        output_parallel = self._partial_lookup(input_)
         if self.tp_size > 1 and reduce_results:
-            return all_reduce(output_parallel, self.tp_group)
-        return output_parallel
+            shape = (*input_.shape, self.embedding_dim)
+            if self._fused_shard_gather(input_) and can_acquire_all_reduce_outputs(
+                (shape,), self.weight, self.tp_group
+            ):
+                # The gather writes the partial into the reduction's producer
+                # memory, which the reduction reads in place: no staging copy.
+                (partial,) = acquire_all_reduce_outputs(
+                    (shape,), self.weight, self.tp_group
+                )
+                self._partial_lookup(input_, out=partial)
+                return all_reduce((partial,), self.tp_group)[0]
+            return all_reduce(self._partial_lookup(input_), self.tp_group)
+        return self._partial_lookup(input_)
 
-    def _partial_lookup(self, input_: torch.Tensor) -> torch.Tensor:
+    def _partial_lookup(
+        self, input_: torch.Tensor, out: torch.Tensor | None = None
+    ) -> torch.Tensor:
         """This rank's vocab shard's contribution to every row of ``input_``:
         the embedding of ids inside the shard, zero rows for the others. The
         sum over the TP group is the full embedding; a single rank's shard is
-        the whole table."""
+        the whole table. ``out`` (the fused gather's destination) is for the
+        fused gather only."""
+        if out is not None and not self._fused_shard_gather(input_):
+            raise ValueError("only the fused shard gather writes into out")
         if self._fused_shard_gather(input_):
             # One gather resolves the shard mask, the local index and the
             # zeroing of other ranks' rows.
@@ -586,6 +596,7 @@ class VocabParallelEmbedding(torch.nn.Module):
                     self.shard_indices.added_vocab_start_index,
                     self.shard_indices.added_vocab_end_index,
                 ),
+                out=out,
             )
         if self.tp_size == 1:
             # No shard mask here: clamp the out-of-range ids CUDA-graph capture warmup can feed.

@@ -183,7 +183,7 @@ def _put(mb, region: gl.constexpr, piece: gl.constexpr, hidden: gl.constexpr, x)
     """Publish tile ``piece``'s FP32 values ``x`` as BF16 pairs in
     ``region`` (its pairs in the row)."""
     p = _pairs_of(piece, hidden)
-    words = _words(x, piece)
+    words = _words(x)
     if _masked(hidden, piece):
         mb.put(region, p, words, mask=p < hidden // 2)
     else:
@@ -222,9 +222,9 @@ def load_pairs(x, p):
 
 
 @gluon.jit
-def _values(words, piece: gl.constexpr):
-    """FP32 values ``[1, n]`` of a tile from its ``n / 2`` BF16 pair words
-    (``piece`` names the tile; the layout follows its width)."""
+def _values(words):
+    """FP32 values ``[1, n]`` of a tile from its ``n / 2`` BF16 pair words (the
+    layout follows the tile's width)."""
     lo, hi = unpack(words)
     n: gl.constexpr = 2 * words.shape[1]
     x = gl.reshape(gl.join(lo, hi), [1, n])
@@ -233,9 +233,9 @@ def _values(words, piece: gl.constexpr):
 
 
 @gluon.jit
-def _words(x, piece: gl.constexpr):
-    """BF16 pair words ``[1, n / 2]`` of a tile's ``n`` FP32 values
-    (``piece`` names the tile; the layout follows its width)."""
+def _words(x):
+    """BF16 pair words ``[1, n / 2]`` of a tile's ``n`` FP32 values (the
+    layout follows the tile's width)."""
     n: gl.constexpr = x.shape[1]
     lo, hi = gl.split(gl.reshape(x, [1, n // 2, 2]))
     layout: gl.constexpr = _tile_layout(n // 2, 4, gl.num_warps())
@@ -331,12 +331,10 @@ def _publish(mb, region: gl.constexpr, tiles):
 
 
 @gluon.jit
-def _attention_mix(
-    mb, terms, cand_out, q, x: gl.constexpr, cand: gl.constexpr, PUBLISH: gl.constexpr
-):
+def _attention_mix(mb, terms, cand_out, q, cand: gl.constexpr, PUBLISH: gl.constexpr):
     """The attention mix of one query of a row: ``cand`` from ``terms``,
     published (``cand_out`` and region ``cand``) when ``PUBLISH``, then the
-    mixed row into region ``x``."""
+    mixed row, returned as tiles."""
     H: gl.constexpr = schedule.dims(mb.plan).hidden
     ops = operands(q, H)
     tiles = ()
@@ -383,7 +381,7 @@ def attention_mix_stage(
         cand: Region of the BF16 ``cand`` pairs, for the MLP mix.
     """
     mb.stamp(STAGE, trace.START)
-    out = _attention_mix(mb, terms, cand_out, q, x, cand, True)
+    out = _attention_mix(mb, terms, cand_out, q, cand, True)
     mb.stamp(STAGE, trace.READY)
     _publish(mb, x, out)
     mb.stamp(STAGE, trace.END)
@@ -406,15 +404,15 @@ def full_attention_mix_stage(
     the three queries of one layer). Query 0 publishes ``cand``."""
     mb.stamp(STAGE, trace.START)
     if j == 0:
-        out = _attention_mix(mb, terms, cand_out, q, "x_attn", cand, True)
+        out = _attention_mix(mb, terms, cand_out, q, cand, True)
         mb.stamp(STAGE, trace.READY)
         _publish(mb, "x_attn", out)
     elif j == 1:
-        out = _attention_mix(mb, terms, cand_out, q, "x_k", cand, False)
+        out = _attention_mix(mb, terms, cand_out, q, cand, False)
         mb.stamp(STAGE, trace.READY)
         _publish(mb, "x_k", out)
     else:
-        out = _attention_mix(mb, terms, cand_out, q, "x_v", cand, False)
+        out = _attention_mix(mb, terms, cand_out, q, cand, False)
         mb.stamp(STAGE, trace.READY)
         _publish(mb, "x_v", out)
     mb.stamp(STAGE, trace.END)
@@ -540,14 +538,14 @@ def mlp_mix_stage(
     if BOUNDARY:
         ops = boundary_operands(q, mb, set_acc, set_ms)
         words = mb.poll_many((attn, attn), (p0, p1))
-        tiles = (_values(words[0], 0), _live(_values(words[1], 1), 1, H))
+        tiles = (_values(words[0]), _live(_values(words[1]), 1, H))
     else:
         ops = operands(q, H)
         # One round trip for both tiles of both regions.
         words = mb.poll_many((cand, attn, cand, attn), (p0, p0, p1, p1))
         tiles = (
-            _values(words[0], 0) + _values(words[1], 0),
-            _live(_values(words[2], 1) + _values(words[3], 1), 1, H),
+            _values(words[0]) + _values(words[1]),
+            _live(_values(words[2]) + _values(words[3]), 1, H),
         )
     mb.stamp(STAGE, trace.READY)
     _publish(mb, x, mix(tiles, ops, H))

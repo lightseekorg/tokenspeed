@@ -30,16 +30,21 @@ from tokenspeed.runtime.execution.drafter.dummy import DummyDrafter
 
 
 def _drafter() -> DummyDrafter:
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+
+    states = RuntimeStates(4, 128, 128, 4, "cpu")
+    states.init_draft_probs(spec_num_tokens=4, reject_threshold=2.0)
+    states.valid_cache_lengths[:4].copy_(torch.arange(9, 13))
+    buffers = InputBuffers(3, 12, 4, device="cpu")
+    buffers.req_pool_indices_buf.copy_(torch.tensor([2, 1, 3]))
+    buffers.state_write_req_pool_indices_buf.copy_(buffers.req_pool_indices_buf)
     return DummyDrafter(
         spec_num_tokens=4,
         spec_num_steps=3,
         draft_model_runner=None,
-        runtime_states=SimpleNamespace(
-            valid_cache_lengths=torch.tensor([9, 10, 11, 12], dtype=torch.int32)
-        ),
-        input_buffers=SimpleNamespace(
-            req_pool_indices_buf=torch.tensor([2, 0, 3], dtype=torch.int32)
-        ),
+        runtime_states=states,
+        input_buffers=buffers,
         attn_backend=None,
         token_to_kv_pool=None,
         vocab_size=128,
@@ -53,6 +58,12 @@ def test_dummy_drafter_mixed_window_and_determinism() -> None:
     accepts = torch.tensor([1, 3, 1], dtype=torch.int32)
     result = drafter.run(ctx, None, output, accepts)
     assert result.shape == (3, 4)
+    slots = drafter.input_buffers.req_pool_indices_buf
+    assert not drafter.runtime_states.invalid_draft_rows(slots, result[:, 1:]).any()
+    assert torch.equal(
+        drafter.runtime_states.draft_probs[slots, :-1],
+        torch.nn.functional.one_hot(result[:, 1:].long(), 128).float(),
+    )
     assert result[:, 0].tolist() == [7, 22, 30]
     torch.testing.assert_close(result, drafter.run(ctx, None, output, accepts))
     assert result[:, 1:].min() >= 0
@@ -76,3 +87,17 @@ def test_dummy_is_registered_without_a_draft_model() -> None:
             input_buffers=SimpleNamespace(),
             vocab_size=128,
         )
+
+
+@pytest.mark.parametrize("bad_id", [-1, 128])
+def test_invalid_point_proposal_does_not_write_a_vocab_column(bad_id):
+    states = _drafter().runtime_states
+    slots = torch.tensor([2, 1])
+    candidates = torch.tensor([[3, bad_id, 7], [0, 127, 6]], dtype=torch.int32)
+    states.record_point_proposals(slots, candidates)
+    assert states.invalid_draft_rows(slots, candidates).tolist() == [True, False]
+    assert states.draft_probs[2, 1].count_nonzero() == 0
+    assert torch.equal(
+        states.draft_probs[1, :-1],
+        torch.nn.functional.one_hot(candidates[1].long(), 128).float(),
+    )

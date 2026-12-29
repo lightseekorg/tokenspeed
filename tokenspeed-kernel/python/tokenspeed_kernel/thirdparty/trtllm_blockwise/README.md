@@ -21,9 +21,9 @@ of `quantize_fp8(override="trtllm_quantize_fp8_mn_major")` needs no copy.
 Other activation-scale layouts raise `ValueError` instead of being copied.
 No E8M0 conversion or weight requantization is performed.
 
-CuTe-DSL and TVM-FFI load when this backend is first used.
+CuTe DSL and TVM-FFI load when this backend is first used.
 During startup autotuning, the adapter searches the configurations enumerated by
-TRT-LLM's `CuteDSLFp8BlackwellRunner` at the source commit above: MMA tiles
+TRT-LLM's `CuteDSLFp8BlackwellRunner` at the pinned source commit: MMA tiles
 64x128, 128x128 and 256x128, 1-CTA/2-CTA instructions, and clusters whose
 M/N dimensions are 1, 2 or 4. The upstream `can_implement` check filters invalid
 combinations. The kernel source itself is unchanged.
@@ -56,8 +56,8 @@ kernel for every query.
 Outside the tuning context, calls use FlashInfer's cached choice. If the M bucket
 is missing, the default serving path searches cached buckets for the closest M
 with the same N/K, scale contract and device; ties use the smaller M. If no
-compatible entry exists, the previous fixed-tile rule applies. `--disable-autotune`
-skips new searches; an existing loaded cache can still be used. The fallback
+compatible entry exists, the fixed-tile rule applies. `--disable-autotune`
+skips new searches; a loaded cache can still be used. The fallback
 uses the same compile-on-first-use path as tuned tactics. Run each selected
 tactic eagerly before using it in a CUDA graph.
 The adapter passes the current PyTorch stream on every launch, so the same
@@ -73,6 +73,6 @@ output descriptor while preserving its storage offset and compiled layout.
 
 Automatic selection prefers this backend for compatible GEMMs with M > 16.
 The low-priority registration also permits explicit selection at smaller M
-with `--dense-gemm-backend trtllm_cutedsl`. See the
-[GEMM selection policy](../../ops/gemm/README.md#blackwell-block-fp8-automatic-selection)
-for eligibility and fallback behavior.
+with `--dense-gemm-backend trtllm_cutedsl`. For more information about
+eligibility and fallback behavior, see the
+[GEMM selection policy](../../ops/gemm/README.md#blackwell-block-fp8-automatic-selection).

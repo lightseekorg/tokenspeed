@@ -51,11 +51,13 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.nvgpu.common import CacheEvictionPriority
 from cutlass.cute.runtime import from_dlpack
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
-
-from .fused_add_multicast_skinny_gemm import (
+from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.fused_add_multicast_skinny_gemm import (
     FusedAddMulticastSkinnyGemmKernel,
 )
-from .primitives import CUDAGraphCompatibleWrapper, pdl_enabled
+from tokenspeed_kernel.thirdparty.cute_dsl.latent_moe_tail.primitives import (
+    CUDAGraphCompatibleWrapper,
+    pdl_enabled,
+)
 
 
 def _as_cute(tensor: torch.Tensor, *, dynamic_m: bool = False):

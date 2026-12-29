@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from dsa_helpers import make_dsa_decode_plan
 from tokenspeed_kernel.ops.attention import dsa as dsa_pkg
 from tokenspeed_kernel.platform import Platform
 from tokenspeed_kernel.registry import KernelRegistry, KernelSpec, Priority
@@ -54,6 +55,45 @@ def _topk_signature():
             )
         }
     )
+
+
+def test_decode_uses_the_schedule_of_the_selected_scorer(fresh_registry):
+    """The preferred scorer and the preferred standalone schedule disagree."""
+    registry = KernelRegistry.get()
+    for provider, priority in (("first", 1), ("second", 2)):
+
+        def schedule(*, seq_lens_2d, config, out, offset=priority):
+            return seq_lens_2d - offset - torch.arange(config.topk, dtype=torch.int32)
+
+        registry.register(
+            KernelSpec(
+                name=f"{provider}_plan",
+                family="attention",
+                mode="dsa_plan",
+                solution=provider,
+                priority=3 - priority,
+                format_signatures=frozenset({format_signature()}),
+            ),
+            schedule,
+        )
+        registry.register(
+            KernelSpec(
+                name=f"{provider}_score",
+                family="attention",
+                mode="dsa_decode_topk",
+                solution=provider,
+                priority=priority,
+                features=frozenset({"requires_dsa_schedule", "batch_invariant"}),
+                format_signatures=_topk_signature(),
+                traits={"logits_dtype": frozenset({torch.float32})},
+            ),
+            lambda *, plan, seq_lens, topk, **kwargs: (plan, seq_lens.clamp_max(topk)),
+        )
+
+    cache = torch.zeros(64, FP8_ROW_BYTES, dtype=torch.uint8)
+    slots, lengths = _decode_topk(cache)
+    assert slots.tolist() == [[62, 61, 60, 59]] * 2
+    assert lengths.tolist() == [4, 4]
 
 
 def _register_topk_leaf(
@@ -128,20 +168,42 @@ def topk_leaves(fresh_registry, h100_platform):
     Platform.override(real_platform)
 
 
-def _decode_topk(index_k_cache: torch.Tensor, slot_order: str = "selection", **extra):
-    return dsa_pkg.dsa_decode_topk(
-        torch.zeros((2, 16, HEAD_DIM), dtype=torch.bfloat16),
-        torch.zeros((2, 16), dtype=torch.float32),
-        torch.tensor([64, 64], dtype=torch.int32),
-        torch.zeros((2, 1), dtype=torch.int32),
+def _decode_topk(
+    index_k_cache: torch.Tensor,
+    slot_order: str = "selection",
+    *,
+    solution=None,
+    initial_tokens=0,
+    local_tokens=0,
+    **outputs,
+):
+    q = torch.zeros((2, 16, HEAD_DIM), dtype=torch.bfloat16)
+    weights = torch.zeros((2, 16), dtype=torch.float32)
+    lengths = torch.tensor([64, 64], dtype=torch.int32)
+    plan = make_dsa_decode_plan(
+        q,
+        weights,
+        lengths,
+        index_k_cache,
         page_size=64,
         topk=4,
-        softmax_scale=1.0,
         batch_invariant=True,
-        index_k_cache=index_k_cache,
         slot_order=slot_order,
-        **extra,
         logits_dtype=torch.float32,
+        forced_initial_local=bool(initial_tokens or local_tokens),
+        solution=solution,
+    )
+    return dsa_pkg.dsa_decode_topk(
+        q,
+        weights,
+        lengths,
+        torch.zeros((2, 1), dtype=torch.int32),
+        plan=plan,
+        softmax_scale=1.0,
+        index_k_cache=index_k_cache,
+        initial_tokens=initial_tokens,
+        local_tokens=local_tokens,
+        **outputs,
     )
 
 
@@ -737,6 +799,18 @@ def test_topk_passes_preallocated_buffers_and_forced_window_policy(topk_leaves, 
 # --- index candidates: pages planned once per forward -------------------------
 
 
+def test_shared_candidate_pages_reuse_scoring_lengths_and_keep_empty_rows():
+    lengths = torch.tensor([[0], [7]], dtype=torch.int32)
+    pages = dsa_pkg.DSAIndexCandidatePages(
+        None, torch.ones_like(lengths), torch.zeros_like(lengths), lengths, 1
+    )
+    scoring_lengths = pages.scoring_lengths
+    assert pages.rows(0, 2).scoring_lengths is scoring_lengths
+    assert scoring_lengths.tolist() == [[1], [7]]
+    assert pages.lengths.tolist() == [[0], [7]]
+    assert pages.rows(0, 1).scoring_lengths.tolist() == [[1]]
+
+
 def test_planned_index_candidate_pages_reach_only_declaring_leaves(
     fresh_registry, h100_platform, monkeypatch
 ):
@@ -747,7 +821,9 @@ def test_planned_index_candidate_pages_reach_only_declaring_leaves(
     _ = fresh_registry
     compactions = []
 
-    def compact(table, requests, causal, page_size):
+    def compact(
+        table, requests, causal, page_size, *, query_group_size, columns, overflow
+    ):
         compactions.append(table)
         shape = (requests.numel(), table.shape[1])
         return (
@@ -800,14 +876,28 @@ def test_planned_index_candidate_pages_reach_only_declaring_leaves(
         kwargs = dict(
             page_size=64, topk=4, softmax_scale=1.0, initial_tokens=0, local_tokens=0
         )
+        for solution in ("silent", "declaring"):
+            assert dsa_pkg.dsa_index_candidates_accepts_pages(
+                *inputs[:3], page_size=64, solution=solution, logits_dtype=torch.float32
+            ) == (solution == "declaring")
         plan = dsa_pkg.plan_dsa_index_candidates
         assert (
-            plan(*inputs, page_size=64, solution="silent", logits_dtype=torch.float32)
+            plan(
+                *inputs,
+                page_size=64,
+                solution="silent",
+                logits_dtype=torch.float32,
+                query_group_size=None,
+            )
             is None
         )
         assert not compactions
         pages = plan(
-            *inputs, page_size=64, solution="declaring", logits_dtype=torch.float32
+            *inputs,
+            page_size=64,
+            solution="declaring",
+            logits_dtype=torch.float32,
+            query_group_size=None,
         )
         assert pages.kernel == "declaring" and compactions == [inputs[3]]
 
@@ -872,7 +962,7 @@ def row_mirror_leaves(fresh_registry, h100_platform):
             logits = (logits * kwargs["weights"][token, :, None]).sum(0)
             logits = logits * kwargs["softmax_scale"]
             count = min(kwargs["topk"], end - start)
-            rows[token, :count] = logits.topk(count).indices + start
+            rows[token, :count] = logits.topk(count).indices
             lens[token] = count
         return rows, lens
 
@@ -967,7 +1057,7 @@ def test_row_mirror_preserves_scoring(row_mirror_leaves, dispatch, empty, dtype)
     for result, reference in zip(actual, expected):
         torch.testing.assert_close(result, reference)
     if not empty:
-        assert actual[0].tolist() == [[2, 1], [6, 5]]
+        assert actual[0].tolist() == [[2, 1], [3, 2]]
         assert actual[1].tolist() == [2, 2]
 
 
@@ -984,7 +1074,7 @@ def test_row_mirror_rejects_unsupported_provider(row_mirror_leaves, dispatch):
         _run_row_mirror(row_starts_cpu=torch.tensor([0, 3], dtype=torch.int32), **extra)
     # Explicit None has the same meaning as omission, including on saved plans.
     rows, lens = _run_row_mirror(row_starts_cpu=None, **extra)
-    assert rows.tolist() == [[2, 1], [6, 5]]
+    assert rows.tolist() == [[2, 1], [3, 2]]
     assert lens.tolist() == [2, 2]
 
 
@@ -1035,5 +1125,5 @@ def test_row_mirror_with_gathered_keys_and_candidate_lengths(
     )
     assert row_mirror_leaves[-1][0] is starts
     assert row_mirror_leaves[-1][1] is lengths
-    assert rows.tolist() == [[2, -1], [4, 3], [7, 6], [-1, -1]]
+    assert rows.tolist() == [[0, -1], [2, 1], [1, 0], [-1, -1]]
     assert lens.tolist() == [1, 2, 2, 0]

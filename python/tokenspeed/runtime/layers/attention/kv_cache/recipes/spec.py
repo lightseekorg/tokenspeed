@@ -199,16 +199,24 @@ def _ceil_div(dividend: int, divisor: int) -> int:
 # Qwen3.5 checkpoints spell full attention "attention").
 FULL_ATTENTION = "full_attention"
 LINEAR_ATTENTION = "linear_attention"
+SLIDING_ATTENTION = "sliding_attention"
+# The group id of a block draft whose every layer slides
+# (``CacheRecipe.draft_window_tokens``). Its layers keep the label
+# "sliding_attention"; the distinct id keeps them out of a target sliding
+# group with another window.
+DRAFT_SLIDING_ATTENTION = "draft_sliding_attention"
 
 # layer_type label -> cache-group kind. GPT-OSS uses the first two, Qwen3.5
 # GDN layers use "linear_attention"; unknown labels raise.
 _LAYER_TYPE_ATTN_KIND: dict[str, AttnKind] = {
     FULL_ATTENTION: "full_history",
-    "sliding_attention": "sliding_window",
+    SLIDING_ATTENTION: "sliding_window",
     LINEAR_ATTENTION: "state",
     # DSA attends sparsely but retains the full KV history (the indexer
     # selects from it), so its layers publish as full-history groups.
+    # Newer transformers releases call the same layers "indexed_attention".
     "deepseek_sparse_attention": "full_history",
+    "indexed_attention": "full_history",
 }
 
 # Labels whose group holds recurrent-state checkpoints, not rows of KV history.

@@ -1,15 +1,14 @@
 # TokenSpeed-kernel
 
-TokenSpeed-kernel aims to provide a collection of the best portable and
-performant kernels for multi-silicon AI inference. It features:
+TokenSpeed-kernel provides portable, performant kernels for AI inference
+across hardware platforms. It includes:
 
-- A clean layered API for maximal structured flexibility
-- Kernel registration and selection logic to decouple complexity and increase reuse
-- A plugin mechanism for multi-silicon extensibility
-- A minimal list of curated dependencies for fast iteration
+- A layered API for structured flexibility
+- Kernel registration and selection logic that simplifies reuse
+- A plugin mechanism for hardware extensibility
+- A curated set of dependencies for fast iteration
 
-TokenSpeed-kernel is pip-installable on its own. Others can use it
-directly.
+You can install and use TokenSpeed-kernel independently of TokenSpeed.
 
 ## Public API
 
@@ -43,8 +42,11 @@ from tokenspeed_kernel.selection import select_kernel, kernel_override
 For platform checks:
 
 ```python
-from tokenspeed_kernel.platform  import current_platform
+from tokenspeed_kernel.platform import current_platform
 ```
+
+On ROCm, `current_platform()` recognizes AMD Strix Halo (`gfx1151`) as RDNA 3.5.
+It uses portable kernels and keeps CDNA-specific capabilities disabled.
 
 Ascend platform detection enables timing by default for `torch.npu.Event()`.
 Explicit `enable_timing` arguments and the other event options retain their
@@ -52,18 +54,18 @@ original behavior.
 
 ## Design goals
 
-TokenSpeed-kernel is designed with these functionality goals in mind:
+TokenSpeed-kernel has the following functional goals:
 
-- Support various kernels in AI models (such as attention and MoE)
-- Support multiple silicon vendors and generations
-- Marry default portability and performance solutions
+- Support AI model kernels, such as attention and MoE
+- Support multiple hardware vendors and generations
+- Provide portable defaults and performance-optimized implementations
 
-Additional goals target a better devflow for fast iteration:
+The development workflow has the following additional goals:
 
-- Provide unified infra to verify and debug kernel numerics standalone
-- Provide unified infra to run and benchmark kernels standalone
-- Support tracing shapes and profiling workloads at runtime
-- Stay forward-looking, with guardrails for agentic devflow
+- Verify and debug kernel numerics independently
+- Run and benchmark kernels independently
+- Trace shapes and profile workloads at runtime
+- Support AI-assisted development with appropriate guardrails
 
 ## Overall design
 
@@ -101,12 +103,14 @@ preceding goals (still evolving; subject to change):
 - **Auto-selection** — `select_kernel` filters by capability and traits,
   ranks the survivors with an optional per-family `SelectionOracle` and
   priority, and returns a callable. Selection supports per-call `solution=`
-  and `override=` plus config-file overrides for development.
+  and `override=` plus config-file overrides for development. Results are
+  cached per query, misses included, so a call site that falls back when no
+  kernel serves it avoids re-ranking on every call.
 
 For call sites requiring batch invariance, `KernelPlan.select()` selects from declared
 capabilities at initialization using static geometry. Execution reuses that
 plan and validates its input contract without re-ranking by batch size. This
-is opt-in; ordinary auto-selection keeps its existing policy. A planned leaf
+is opt-in; ordinary auto-selection keeps its policy. A planned leaf
 that can be recorded into a CUDA graph also declares the `cuda_graph` feature;
 callers that plan their leaves capture only through leaves declaring it.
 
@@ -139,7 +143,7 @@ tokenspeed_kernel/
 Each `ops/<family>/` directory groups implementations by operator variant and
 then solution. For example, attention uses `attention/<variant>/<solution>.py`
 such as `attention/mha/triton.py`. A solution is either an in-tree JIT kernel
-(Triton/Gluon/CuteDSL) or a thin wrapper around an external library.
+(Triton, Gluon, or CuTe DSL) or a thin wrapper around an external library.
 All of them register through the same decorator, and the same selection
 logic scores them, so adding a backend is one new file in the right family
 folder.
@@ -170,7 +174,7 @@ FlashMLA and DeepGEMM. Providers expose native implementations when their
 corresponding packages are available. Direct calls to unavailable native
 entry points raise an error.
 
-### Numerics, benchmarking, profiling
+### Numerics, benchmarking, and profiling
 
 - `python -m tokenspeed_kernel.numerics` — dtype-aware tolerances, standard
   input generators, and a comparison/bisect flow that pits any registered
@@ -200,17 +204,18 @@ Registration-level benchmarks combine operation-owned input and correctness
 logic with graph-replay device timing. Each operation family and mode
 contributes one benchmark generator. Suites reference them by family, mode,
 and parameters. Pull request CI compares compatible cases between the merge
-base and candidate revision. See the
-[benchmark documentation](benchmarks/README.md) for the harness and suite
-contract, and the [CI documentation](../test/ci/README.md#registration-level-kernel-benchmarks)
-for workflow behavior and runner requirements.
+base and candidate revision. For more information about the harness and suite
+contract, see [Kernel benchmarks](benchmarks/README.md). For workflow behavior
+and runner requirements, see the
+[CI documentation](../test/ci/README.md#registration-level-kernel-benchmarks).
 
 ### Plugins
 
 `python -m tokenspeed_kernel.plugins list` lists discovered out-of-tree backends.
 Plugins register through the same `@register_kernel` decorator from their
 own package, set their own priority, and participate in selection like
-in-tree backends. See `tokenspeed_kernel/plugins/README.md`.
+in-tree backends. For more information, see the
+[plugin documentation](python/tokenspeed_kernel/plugins/README.md).
 
 Registered implementations may be `ImportRef` declarations. Stateful callables
 use `ImportRef(...).construct(...)`; selection resolves and retains one callable
@@ -239,8 +244,15 @@ stream. A graph captured inside `capture_session` gets buffers of its own,
 zeroed once after capture outside the graph and kept alive as long as the
 graph, so replays carry no zeroing node. The runtime opens a session around
 every graph it captures.
-Prepared plans can use `retain_for_capture` in that session to keep their
-allocations alive until the graph owner is released.
+Inside a session, `current_capture_owner()` returns the innermost graph owner
+on the calling thread. Prepared plans can use `retain_for_capture` to keep
+allocations alive until that owner is released, including on devices without
+a CUDA/HIP workspace arena.
+
+Use `persistent_workspace_region()` when a kernel caches buffers across
+calls. The runtime registers the allocation context before warmup, so
+buffers created lazily also keep their contents and addresses over a
+memory release. Standalone callers use the ordinary allocator by default.
 
 Operators can prepare compilation variants during ordinary execution with
 `ops.tuning.kernel_warmup(enabled=True)` and `is_warming_up()`. FlashInfer
@@ -287,8 +299,8 @@ has cached its binary, so the monitor reports such a call while serving.
 Across processes, `tokenspeed_kernel.cute_compile_cache` keeps `cute.compile`
 binaries in CuTe DSL's on-disk cache (`CUTE_DSL_CACHE_DIR`), which cutlass-dsl
 itself uses only for direct `@cute.jit` calls. It wraps
-`BaseDSL.compile_and_cache`, so tracing still runs and a hit skips lowering and
-ptxas (about half of the startup CuTe compile time). The key adds the source
+`BaseDSL.compile_and_cache`, so a hit skips lowering and ptxas.
+The key adds the source
 of the kernel's defining module, the cutlass-dsl version, the target and device
 architecture, the compile options and, with `--enable-tvm-ffi`, the TVM-FFI
 argument spec (attached after compiling, so an explicit stream and the
@@ -306,6 +318,20 @@ installs only on the cutlass-dsl releases it was verified against, and only
 when the parameters it reads are still there; otherwise it stays off with one
 warning. Verify a new release with `test/nvidia/test_cute_compile_cache.py`
 before widening that range.
+
+On cutlass-dsl 4.8.0 and 4.8.1, QSA streaming top-k and packed sampling also
+save the original MLIR before lowering. A hit restores the verified module
+and launch symbol, then goes through the same binary lookup, including the
+module hash and TVM-FFI checks.
+`cute_compile_cache_stats().trace_hits` counts these restores separately.
+Set `TOKENSPEED_DISABLE_CUTE_TRACE_CACHE=1` to keep only the binary cache.
+Only opt in pure, single-launch kernels whose complete local source dependencies
+are known. Register modules or packages after loading all helpers. A package
+covers its loaded submodules. A change to that set, the file contents or
+the source paths requires retracing. The key includes kernel fields, constexpr values,
+MLIR argument types, stream convention and compiler environment. Code that
+reads external state or relies on trace side effects must keep tracing.
+Direct JIT calls, PyIR and custom trace hooks keep the normal path.
 
 A runtime argument still keys the cache: Triton specializes an integer on
 whether it is 1 or divisible by 16, and a pointer on 16-byte alignment.
@@ -328,6 +354,23 @@ GEMM, checks `compile_monitor.is_serving()` where it is dispatched: startup
 tuning and graph capture use it, and eager calls while serving take a GEMM
 that never compiles.
 
+### Launch overhead of eager Triton kernels
+
+`kernel[grid](...)` re-binds every argument and re-derives its
+specialization on each launch. On ROCm each tensor argument also takes a
+Python callback for the buffer-op 2 GB range check, so binding, not HIP's
+own launch, takes most of a launch's host time. An eager prefill forward
+issues thousands of launches. A kernel launched eagerly on a
+hot path takes `@cached_launch` above its jit decorator
+(`tokenspeed_kernel._triton` and `tokenspeed_kernel_amd.launch_cache`). It
+remembers the compiled kernel that Triton's `run` returned under a key that
+determines Triton's specialization: each tensor's dtype, alignment and
+storage range, Triton's native specialization of every other argument, the
+constexprs, launch options, compile knobs and a stages inspection hook's
+hash, kept per device. A repeat launch then
+skips the binder. On other platforms the decorator returns
+the kernel unchanged.
+
 ## Nightly installation
 
 CUDA 13 nightly wheels are published daily from `main` for Linux x86_64 and
@@ -340,14 +383,15 @@ pip install --upgrade tokenspeed-kernel \
 ```
 
 PyPI supplies dependencies that are absent from the nightly index. To select a
-specific nightly, use `tokenspeed-kernel==0.1.3.post20260929`. Post releases sort
-above the corresponding base release and do not require `--pre`.
+specific nightly, use `tokenspeed-kernel==0.1.3.post20260929`. Post releases
+have later version numbers than the corresponding base release and don't
+require `--pre`.
 
 The `Build and Release tokenspeed-kernel` workflow also supports manual nightly
 builds from pull request branches. To publish manually, run it from `main` with
 both `nightly` and `publish_github` enabled. Same-day reruns preserve already
-published wheels.
-Historical nightlies are retained. Automatic cleanup is deferred.
+published wheels. The nightly index retains historical wheels and doesn't
+automatically remove them.
 
 ### Ascend source installation
 

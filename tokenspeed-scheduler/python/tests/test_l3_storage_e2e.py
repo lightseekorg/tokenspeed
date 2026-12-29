@@ -33,6 +33,8 @@ def config(*, host=32, grain=2, groups=None):
     c.num_device_pages = 64
     c.num_host_pages = host
     c.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough
+    c.host_store_hold_max_plans = 0
+    c.host_store_hold_max_blocks = 0
     c.max_scheduled_tokens = 64
     c.max_batch_size = 8
     c.max_resident_requests = c.max_batch_size

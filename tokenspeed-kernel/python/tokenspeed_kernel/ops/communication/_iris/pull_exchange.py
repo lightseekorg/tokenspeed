@@ -172,9 +172,16 @@ def _iris_pull_exchange(
 
 
 @gluon.jit
-def _sum_of_eight(x):
-    """``x[0] + ... + x[7]`` paired as Triton's sum over eight lanes pairs them."""
-    return ((x[0] + x[4]) + (x[2] + x[6])) + ((x[1] + x[5]) + (x[3] + x[7]))
+def _sum_of_ranks(x, WORLD: gl.constexpr):
+    """``x[0] + ... + x[WORLD - 1]`` paired as Triton's sum over ``WORLD``
+    lanes pairs them: each round adds the upper half onto the lower."""
+    if WORLD == 2:
+        total = x[0] + x[1]
+    elif WORLD == 4:
+        total = (x[0] + x[2]) + (x[1] + x[3])
+    else:
+        total = ((x[0] + x[4]) + (x[2] + x[6])) + ((x[1] + x[5]) + (x[3] + x[7]))
+    return total
 
 
 @gluon.jit(do_not_specialize=["records"])
@@ -201,7 +208,7 @@ def _iris_pull_combine_records(
     Pulls as :func:`_iris_pull_exchange` does, with its handshake; a
     subgroup merges one record at a time, the ranks in order.
     """
-    gl.static_assert(WORLD == 8)
+    gl.static_assert((WORLD == 2) | (WORLD == 4) | (WORLD == 8))
     flag_layout: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
     layout: gl.constexpr = gl.BlockedLayout(
         [1, BLOCK // 64], [1, 64], [NUM_WARPS, 1], [1, 0]
@@ -251,7 +258,7 @@ def _iris_pull_combine_records(
     scaled = ()
     for source in gl.static_range(WORLD):
         scaled += (gl.exp(lses[source] - safe_max),)
-    denominator = gl.maximum(_sum_of_eight(scaled), MIN_NORMAL)
+    denominator = gl.maximum(_sum_of_ranks(scaled, WORLD), MIN_NORMAL)
     low = gl.zeros([NUM_WARPS, BLOCK], gl.float32, layout)
     high = gl.zeros([NUM_WARPS, BLOCK], gl.float32, layout)
     for source in gl.static_range(WORLD):
@@ -393,15 +400,17 @@ class IrisPullExchange:
         output_dtype: torch.dtype,
     ) -> bool:
         """Whether :meth:`combine_records` serves ``records``, a nonempty view
-        from :meth:`input`: eight ranks' BF16 records combined into BF16."""
+        from :meth:`input`: two, four or eight ranks' BF16 records combined
+        into BF16."""
+        world = self.peers.world_size
         return (
-            self.peers.world_size == 8
+            world in (2, 4, 8)
             and records.numel() > 0
             and records.data_ptr() == self.buffer.data_ptr()
             and records.dtype == torch.int32
             and records.dim() == 4
             and records.is_contiguous()
-            and records.shape[0] == 8
+            and records.shape[0] == world
             and records.nbytes <= self.max_bytes
             and partial_dtype == output_dtype == torch.bfloat16
             and head_dim % 2 == 0

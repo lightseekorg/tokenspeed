@@ -36,6 +36,7 @@ from tokenspeed_kernel.ops.attention.kda import (
     KdaOutputNorm,
     KdaPrefillCapacity,
     KdaPrefillConv,
+    KdaPrefillGateProjection,
     KdaPrefillPlan,
     KdaQkvRing,
     KdaRetainedHistory,
@@ -46,6 +47,9 @@ from tokenspeed_kernel.ops.attention.kda import (
     kda_materialize_retained_state,
     kda_paged_prefill,
     kda_paged_prefill_fuses_conv,
+    kda_paged_prefill_projects_gate,
+    kda_paged_prefill_stores_state_checkpoints,
+    kda_paged_prefill_supports_capacity,
     kda_prefill_takes_plan,
 )
 from tokenspeed_kernel.ops.attention.kda import (
@@ -187,10 +191,17 @@ class KdaAttnBackend(CapacityPrefillBackend):
     )
     _verify_reads_committed_recurrent_state = True
     _verify_packed_qkv_views = True
-    # A second scan stores each requested interior checkpoint.
+    # The prefill scan stores each requested interior checkpoint: from inside
+    # the scan where the selected kernel can (``_scan_stores_checkpoints``),
+    # else by a second scan over each checkpointed row's tokens before it.
     _stores_in_forward_state_checkpoints = True
     # Eager forwards keep the same metadata contract as replay.
     _capacity_layout_when_uncaptured = True
+
+    def _layer_decay_lower_bound(self, kwargs: dict) -> float | None:
+        # KDA clamps decay per model with the layer's own floor; its config
+        # carries none.
+        return kwargs.get("lower_bound")
 
     def __init__(
         self,
@@ -199,13 +210,32 @@ class KdaAttnBackend(CapacityPrefillBackend):
         *,
         enable_prefill_graph: bool,
         kda_backend: str,
+        writes_state_checkpoints_in_forward: bool,
     ) -> None:
+        """
+        Args:
+            config: The model's attention configuration.
+            spec: The softmax component of ``config``.
+            enable_prefill_graph: Whether prefill graphs may capture KDA layers.
+            kda_backend: Resolved prefill backend (``resolve_kda_backend``).
+            writes_state_checkpoints_in_forward: Whether the scheduler may give
+                extend rows in-forward State checkpoints
+                (``--enable-state-checkpoint-in-forward``). Where the prefill
+                scan stores them itself, captured forwards store them through
+                fixed checkpoint slots, so such forwards run inline too.
+        """
         if config.is_draft:
             raise ValueError(
                 "KDA draft execution is unsupported; use a full-attention draft"
             )
         super().__init__(config, spec)
         self._prefill_graph_enabled = enable_prefill_graph
+        self._writes_state_checkpoints_in_forward = writes_state_checkpoints_in_forward
+        # Resolved when a pool binds: whether the prefill scan stores in-forward
+        # checkpoints at the pool's prefix granularity, and the interval a
+        # captured scan stores them at (None: such forwards keep their breaks).
+        self._scan_stores_checkpoints = False
+        self._state_checkpoint_interval: int | None = None
         self.max_bs = config.max_bs
         # Capability validation uses the platform layout when binding the pool.
         self.kda_recurrent_layout = kda_recurrent_layout_default()
@@ -240,6 +270,15 @@ class KdaAttnBackend(CapacityPrefillBackend):
                 f"--kda-backend must be one of {', '.join(KDA_PREFILL_BACKENDS)}; "
                 f"got {self.kda_backend!r}"
             )
+        # A kernel planning from capacity alone can be captured inline.
+        self._prefill_supports_capacity = kda_paged_prefill_supports_capacity(
+            self.dtype, solution=self._prefill_solution()
+        )
+        # A kernel projecting the gate itself reads the low-rank activations
+        # instead of a materialized [T, heads * key_dim] gate.
+        self._prefill_projects_gate = kda_paged_prefill_projects_gate(
+            self.dtype, solution=self._prefill_solution()
+        )
         logger.info(
             f"KDA prefill routes through {self.kda_backend!s}; decode remains on the "
             "platform-selected kernels",
@@ -276,8 +315,11 @@ class KdaAttnBackend(CapacityPrefillBackend):
         if (
             bias is not None
             or activation != "silu"
-            or isinstance(metadata, CapacityPrefillMetadata)
-            or metadata.scan_state_checkpoints is not None
+            # A second checkpoint scan reads the convolved q, k and v.
+            or (
+                metadata.scan_state_checkpoints is not None
+                and not self._scan_stores_checkpoints
+            )
             or mixed_qkv.stride(-1) != 1
             or conv_weights.dtype != mixed_qkv.dtype
             or conv_states.dtype != mixed_qkv.dtype
@@ -287,10 +329,10 @@ class KdaAttnBackend(CapacityPrefillBackend):
         return KdaPrefillConv(conv_weights, conv_states, blocks, has_history)
 
     def _admits_capacity_prefill(self) -> bool:
-        return self._prefill_graph_enabled and self.kda_backend in (
-            "cutedsl_kda",
-            "cudnn",
-        )
+        return self._prefill_graph_enabled and self._prefill_supports_capacity
+
+    def _capacity_checkpoint_interval(self) -> int | None:
+        return self._state_checkpoint_interval
 
     def _reset_replay_state(self) -> None:
         self._verify_producer_stream: torch.cuda.Stream | None = None
@@ -412,6 +454,22 @@ class KdaAttnBackend(CapacityPrefillBackend):
         self._prefill_takes_plan = kda_prefill_takes_plan(
             self.dtype,
             solution=None if self.kda_backend == "auto" else self.kda_backend,
+        )
+        # In-forward checkpoints sit at prefix-page multiples of a row's
+        # start, so a scan storing them must store at that granularity.
+        self._scan_stores_checkpoints = kda_paged_prefill_stores_state_checkpoints(
+            self.dtype,
+            solution=self._prefill_solution(),
+            interval_granularity=cache_pool.arena.runtime_contract.prefix_granularity,
+        )
+        # Every checkpoint offset is a multiple of that granularity, so a
+        # captured scan storing a state at each prefix page covers whichever
+        # checkpoints a forward carries.
+        self._state_checkpoint_interval = (
+            cache_pool.arena.runtime_contract.prefix_granularity
+            if self._writes_state_checkpoints_in_forward
+            and self._scan_stores_checkpoints
+            else None
         )
         self._batched_replay_kernel = resolve_kda_batched_retained_commit(
             self.dtype, recurrent_layout=self.kda_recurrent_layout, **shape
@@ -1047,6 +1105,32 @@ class KdaAttnBackend(CapacityPrefillBackend):
         return fused_out
 
     @override
+    def warmup_decode_kernels(self) -> None:
+        """Compile the post-verify commit (``commit_verified_state``) over one
+        padding row: an empty window over padding pages, the null record row
+        and no request slot, which publishes and materializes nothing. Every
+        decode round commits, a plain decode's one token included, so a
+        decode role holds the retained workspace from the pool's bind
+        (``preallocate_verify_workspace``) before any forward."""
+        super().warmup_decode_kernels()
+        if not self.deferred_state_commit:
+            return
+        pages = torch.full(
+            (len(self._replay_group_ids), 1),
+            self.pad_slot_id,
+            dtype=torch.int32,
+            device=self.device,
+        )
+        self._launch_commit(
+            source_pages=pages,
+            live_pages=pages,
+            accepted_length=torch.zeros(1, dtype=torch.int32, device=self.device),
+            query_start_loc=torch.zeros(2, dtype=torch.int32, device=self.device),
+            request_slots=torch.full((1,), -1, dtype=torch.int64, device=self.device),
+            draft_token_num=int(self.speculative_num_draft_tokens),
+        )
+
+    @override
     def commit_verified_state(
         self, accepted_length: torch.Tensor, *, accepted_path: torch.Tensor | None
     ) -> None:
@@ -1066,6 +1150,33 @@ class KdaAttnBackend(CapacityPrefillBackend):
             if self._mixed_forward_metadata is not None
             else self.forward_metadata
         )
+        self._launch_commit(
+            source_pages=source_pages[:, :bs],
+            live_pages=live_pages[:, :bs],
+            accepted_length=accepted_length,
+            query_start_loc=metadata.query_start_loc[: bs + 1],
+            request_slots=self._decode_request_slots[:bs],
+            draft_token_num=draft_token_num,
+        )
+        self._verify_commit_ctx = None
+        self._decode_request_slots = None
+        self._verify_page_bank = None
+        return
+
+    def _launch_commit(
+        self,
+        *,
+        source_pages: torch.Tensor,
+        live_pages: torch.Tensor,
+        accepted_length: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        request_slots: torch.Tensor,
+        draft_token_num: int,
+    ) -> None:
+        """One launch that publishes each continuing request's accepted count
+        and next ring head without writing a block, and materializes both
+        states for requests that ended in this forward."""
+        bs = accepted_length.shape[0]
         first_layer = self._state_layer_ids()[0]
         conv, state = self._state_components(first_layer)
         if self._request_stopped is None:
@@ -1073,18 +1184,19 @@ class KdaAttnBackend(CapacityPrefillBackend):
                 "the KDA decode commit needs the request stop flags "
                 "(bind_request_stop_flags)"
             )
+        if self._retained_records is None:
+            raise RuntimeError(
+                "the KDA decode commit needs the retained workspace "
+                "(preallocate_verify_workspace)"
+            )
         correction, key, decay = self._retained_records.unbind(2)
-        # Reuse the refreshed [groups, padded_bs] page bank; one launch
-        # publishes each continuing request's accepted count and next ring
-        # head without writing a block, and materializes both states for
-        # requests that ended in this forward.
         self._batched_replay_kernel(
             descriptors=self._replay_descriptors,
             group_indices=self._replay_group_indices,
-            read_indices=source_pages[:, :bs],
-            write_indices=live_pages[:, :bs],
+            read_indices=source_pages,
+            write_indices=live_pages,
             accepted_length=accepted_length,
-            query_start_loc=metadata.query_start_loc[: bs + 1],
+            query_start_loc=query_start_loc,
             record_slots=self._decode_execution_slots[:bs],
             record_slot_count=self._record_slot_count,
             retained_correction=correction,
@@ -1092,7 +1204,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
             retained_decay=decay,
             retained_slot_state=self._retained_slot_state,
             prepared_round_state=self._prepared_round_state[:bs],
-            request_slots=self._decode_request_slots[:bs],
+            request_slots=request_slots,
             request_stopped=self._request_stopped,
             draft_token_num=draft_token_num,
             history_capacity=self._retained_capacity,
@@ -1102,10 +1214,6 @@ class KdaAttnBackend(CapacityPrefillBackend):
             conv_state_dtype=conv.dtype,
             recurrent_state_dtype=state.dtype,
         )
-        self._verify_commit_ctx = None
-        self._decode_request_slots = None
-        self._verify_page_bank = None
-        return
 
     @override
     def _prefill_scan(
@@ -1149,10 +1257,10 @@ class KdaAttnBackend(CapacityPrefillBackend):
         capacity admission without a per-layer synchronizing D2H. The prepared
         capacity path builds its chunk plan on device instead of on the host.
 
-        ``state_checkpoints`` is the forward's checkpoint plan. The KDA scan
-        kernels store no interior state, so ``_checkpoint_prefix_states``
-        computes the plan rows the forward publishes; its other rows stay
-        unwritten.
+        ``state_checkpoints`` is the forward's checkpoint plan. A scan that
+        stores interior states (``_scan_stores_checkpoints``) fills it
+        itself; otherwise ``_checkpoint_prefix_states`` computes the plan
+        rows the forward publishes, and its other rows stay unwritten.
 
         ``conv`` is the convolution ``_fused_prefill_conv`` left to the
         kernel, which then reads q, k and v as the raw projection rows.
@@ -1163,15 +1271,24 @@ class KdaAttnBackend(CapacityPrefillBackend):
         head_k_dim = query.shape[3]
         num_value_heads = value.shape[2]
 
-        g_kda = self._kda_gate(g_raw, f_a_out, f_b_weight).view(
-            1, seq_len, num_value_heads, head_k_dim
-        )
-
         beta_kda = beta_raw.view(1, seq_len, num_value_heads)
-
-        query, key, value, g_kda, beta_kda = _slice_kda_prefill_inputs(
-            num_real_tokens, query, key, value, g_kda, beta_kda
-        )
+        gate_projection = None
+        if g_raw is None and f_a_out is not None and self._prefill_projects_gate:
+            # The scan projects the gate from the low-rank rows itself.
+            gate_projection = KdaPrefillGateProjection(
+                f_a_out[:num_real_tokens], f_b_weight
+            )
+            g_kda = None
+            query, key, value, beta_kda = (
+                tensor[:, :num_real_tokens] for tensor in (query, key, value, beta_kda)
+            )
+        else:
+            g_kda = self._kda_gate(g_raw, f_a_out, f_b_weight).view(
+                1, seq_len, num_value_heads, head_k_dim
+            )
+            query, key, value, g_kda, beta_kda = _slice_kda_prefill_inputs(
+                num_real_tokens, query, key, value, g_kda, beta_kda
+            )
 
         if cu_seqlens_cpu is None:
             raise RuntimeError(
@@ -1182,7 +1299,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
 
         if query_start_loc.dtype != torch.int64:
             raise RuntimeError("KDA prefill requires metadata-built int64 boundaries")
-        if state_checkpoints is not None:
+        if state_checkpoints is not None and not self._scan_stores_checkpoints:
             state_checkpoints.states.index_copy_(
                 0,
                 self.forward_metadata.scan_checkpoint_rows,
@@ -1190,6 +1307,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
                     (query, key, value, g_kda, beta_kda),
                     recurrent_state,
                     cu_seqlens_cpu,
+                    gate_projection=gate_projection,
                     A_log=A_log,
                     dt_bias=dt_bias,
                     lower_bound=lower_bound,
@@ -1214,9 +1332,13 @@ class KdaAttnBackend(CapacityPrefillBackend):
             lower_bound=lower_bound,
             solution=self._prefill_solution(),
             recurrent_layout=self.kda_recurrent_layout,
-            plan=self.forward_metadata.prefill_scan_plan,
+            plan=self._eager_prefill_metadata().prefill_scan_plan,
             plan_layer=self._prefill_plan_rows[layer_id],
             conv=conv,
+            state_checkpoints=(
+                state_checkpoints if self._scan_stores_checkpoints else None
+            ),
+            gate_projection=gate_projection,
         )
 
         out = kda_result.out.squeeze(0)
@@ -1231,6 +1353,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
         recurrent_state: torch.Tensor,
         cu_seqlens_cpu: torch.Tensor,
         *,
+        gate_projection: KdaPrefillGateProjection | None,
         A_log: torch.Tensor,
         dt_bias: torch.Tensor,
         lower_bound: float | None,
@@ -1242,9 +1365,13 @@ class KdaAttnBackend(CapacityPrefillBackend):
         ending at the checkpoint would leave in the live slot.
 
         Args:
-            inputs: Packed ``(query, key, value, gate, beta)`` of the forward.
+            inputs: Packed ``(query, key, value, gate, beta)`` of the forward;
+                ``gate`` is None when the forward's scan projects it.
             recurrent_state: The forward's per-row input states.
             cu_seqlens_cpu: Host int64 boundaries of the forward's rows.
+            gate_projection: The forward's gate projection, or None. This
+                scan projects the gate from the same low-rank rows, as a
+                forward ending at the checkpoint would.
             A_log: FP32 gate parameter.
             dt_bias: FP32 gate bias.
             lower_bound: KDA decay clamp.
@@ -1263,8 +1390,19 @@ class KdaAttnBackend(CapacityPrefillBackend):
             tensor.pin_memory().to(recurrent_state.device, non_blocking=True)
             for tensor in (checkpoints.rows, prefix_cu_seqlens_cpu)
         )
+        query, key, value, gate, beta = inputs
+        span_gate_projection = (
+            None
+            if gate_projection is None
+            else KdaPrefillGateProjection(
+                _pack_token_spans(gate_projection.f_a[None], spans)[0],
+                gate_projection.f_b,
+            )
+        )
         result = kda_paged_prefill(
-            *(_pack_token_spans(tensor, spans) for tensor in inputs),
+            *(_pack_token_spans(tensor, spans) for tensor in (query, key, value)),
+            None if gate is None else _pack_token_spans(gate, spans),
+            _pack_token_spans(beta, spans),
             A_log,
             dt_bias,
             initial_state=recurrent_state[rows],
@@ -1276,6 +1414,7 @@ class KdaAttnBackend(CapacityPrefillBackend):
             lower_bound=lower_bound,
             solution=None if self.kda_backend == "auto" else self.kda_backend,
             recurrent_layout=self.kda_recurrent_layout,
+            gate_projection=span_gate_projection,
         )
         return result.final_state
 

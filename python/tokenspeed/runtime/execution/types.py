@@ -50,6 +50,7 @@ class DpForwardMetadata:
     all_decode_or_idle: bool
     all_extend: bool
     need_idle_forward: bool
+    prompt_logprob_ranks: frozenset[int]
 
     @classmethod
     def from_ranks(
@@ -59,6 +60,7 @@ class DpForwardMetadata:
         global_batch_size: list[int],
         global_num_extends: list[int],
         need_idle_forward: bool,
+        prompt_logprob_ranks: frozenset[int],
     ) -> DpForwardMetadata:
         """The metadata from every rank's batch, in rank order.
 
@@ -68,6 +70,7 @@ class DpForwardMetadata:
                 without model work.
             global_num_extends: Prefill rows in each rank's batch.
             need_idle_forward: This rank has no batch while another has one.
+            prompt_logprob_ranks: World ranks scoring prompt rows this round.
         """
         from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 
@@ -94,6 +97,7 @@ class DpForwardMetadata:
                 mode == int(ForwardMode.EXTEND) for mode in global_forward_mode
             ),
             need_idle_forward=need_idle_forward,
+            prompt_logprob_ranks=prompt_logprob_ranks,
         )
 
 
@@ -372,6 +376,8 @@ class ModelExecutionResult:
     # P role, final chunk only: the sampled rows the commit path folds into
     # the ExtendResult as the bootstrap payload the peer's decode needs.
     next_input_ids: torch.Tensor | None = None
+    # Final prefill row indices and their FP32 q, without the bonus column.
+    bootstrap_draft_probs: tuple[list[int], torch.Tensor] | None = None
     # Per-request NaN-guard flags (int32, [bs]); None when the guard is disabled.
     output_nan_flags: torch.Tensor | None = None
     # Per-request device verdicts (int32, [bs]): 0 while the request runs,

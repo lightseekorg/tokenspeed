@@ -64,6 +64,177 @@ def test_gumbel_scratch_shape_covers_the_kernel_blocks() -> None:
         gumbel_scratch_shape(4, 0)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("probability_order", ["canonical", "tiled"])
+def test_draft_sample_records_biased_rows_without_recompiling(
+    device, dtype, probability_order
+):
+    from tokenspeed_kernel.ops.sampling import (
+        draft_sample_and_record,
+        draft_sample_workspace,
+    )
+    from tokenspeed_kernel.ops.sampling.draft import prepare_draft_anchor
+    from tokenspeed_kernel.ops.sampling.triton import DRAFT_SAMPLE_OFFSET_SALT
+    from tokenspeed_kernel.ops.sampling.triton.draft import (
+        _draft_sample_partials,
+        _draft_sample_record,
+        _draft_sample_reduce,
+    )
+    from utils import assert_no_triton_compile
+
+    rows, vocab, width, pool = 5, 2051, 5, 7
+    torch.manual_seed(37)
+    logits = torch.randn(rows, vocab * 2, dtype=dtype, device=device)[:, ::2]
+    bias = torch.randn_like(logits) * 0.1
+    logits[1, 31] = logits[1, 99] = 50
+    bias[1].zero_()
+    logits[2].fill_(-torch.inf)
+    logits[3, 5] = torch.nan
+    slots = torch.tensor([1, 4, 2, 3, 5], device=device)
+    write_slots = torch.tensor([1, 4, 2, 3, 6], device=device)
+    temperatures = torch.linspace(0.7, 1.3, pool, device=device)
+    top_k = torch.full((pool,), -1, dtype=torch.int32, device=device)
+    top_k[4] = 1
+    seeds = torch.arange(pool, device=device, dtype=torch.int64) * 37
+    positions = torch.arange(pool, device=device, dtype=torch.int32) * 13
+    q = torch.full((pool, width, vocab), -7.0, device=device)
+    tokens = torch.full((rows, width), -1, dtype=torch.int32, device=device)
+    embedding = torch.randn(17, 14, dtype=dtype, device=device)[:, ::2]
+    anchors = torch.tensor([-1, 0, 1, 16, 31], dtype=torch.int32, device=device)
+    latent = prepare_draft_anchor(embedding, anchors, tokens[:, 0])
+    assert torch.equal(tokens[:, 0], anchors.clamp_min(0))
+    assert torch.equal(latent, embedding[anchors.clamp(0, 16)])
+    workspace = draft_sample_workspace(
+        rows, vocab, device, probability_order=probability_order, pool_rows=pool
+    )
+
+    def run(count, step):
+        return draft_sample_and_record(
+            logits[:count],
+            slots[:count],
+            write_slots[:count],
+            temperatures,
+            top_k,
+            seeds,
+            positions,
+            None,
+            q,
+            workspace,
+            step=step,
+            offset_scale=width,
+            sentinel=3.0,
+            inverse_vocab_map=None,
+            bias=bias[:count],
+            out=tokens[:count, step + 1],
+            next_embedding=(embedding, latent[:count]),
+        )
+
+    run(rows, 0)
+    from tokenspeed_kernel.ops.sampling.triton.canonical_draft import (
+        _finish_tokens,
+        _finite_partials,
+        _prepare,
+        _record_q,
+    )
+
+    kernels = (
+        (_prepare, _finite_partials, _record_q, _finish_tokens)
+        if probability_order == "canonical"
+        else (_draft_sample_partials, _draft_sample_reduce, _draft_sample_record)
+    )
+    with assert_no_triton_compile(*kernels):
+        for count in (1, 3, rows):
+            run(count, 1)
+    combined = logits + bias.to(dtype)
+    from tokenspeed_kernel.platform import current_platform
+
+    if probability_order == "canonical" and current_platform().is_nvidia:
+        from tokenspeed_kernel.ops.sampling.flashinfer import softmax
+
+        expected = softmax(combined.contiguous(), temperature=temperatures[slots, None])
+    else:
+        expected = torch.softmax(combined.float() / temperatures[slots, None], -1)
+    invalid = ~torch.isfinite(expected).all(1)
+    expected[1].zero_()
+    expected[1, 31] = 1
+    expected.masked_fill_(invalid[:, None], 3.0)
+    torch.testing.assert_close(q[write_slots, 1], expected, rtol=2e-6, atol=2e-7)
+    offsets = positions.long() * width + DRAFT_SAMPLE_OFFSET_SALT + 1
+    ids, scores, reference = _gumbel_scratch(rows, vocab, device)
+    combined_c = combined.contiguous()
+    row_max = None
+    if probability_order == "canonical":
+        from tokenspeed_kernel.ops.sampling import argmax
+
+        row_max = (
+            combined_c.gather(1, argmax(combined_c).long().clamp_min(0)[:, None])
+            .squeeze(1)
+            .to(torch.float32)
+            .contiguous()
+        )
+    gumbel_sample_from_pools(
+        combined_c,
+        slots.int(),
+        temperatures,
+        seeds,
+        offsets,
+        ids,
+        scores,
+        reference,
+        row_max=row_max,
+    )
+    assert torch.equal(tokens[[0, 4], 2], reference[[0, 4]])
+    assert tokens[1, 2] == 31
+    assert torch.equal(latent, embedding[tokens[:, 2].clamp(0, 16)])
+    assert ((tokens[:, 2] >= 0) & (tokens[:, 2] < vocab)).all()
+    assert (q[:, 2:] == -7).all()
+    assert (q[0] == -7).all()
+
+
+@pytest.mark.parametrize("probability_order", ["canonical", "tiled"])
+def test_draft_sample_records_a_pool_slot_beyond_int32_offsets(
+    device, probability_order
+):
+    from tokenspeed_kernel.ops.sampling import (
+        draft_sample_and_record,
+        draft_sample_workspace,
+    )
+
+    vocab = 33
+    logits = torch.zeros((1, vocab), device=device)
+    logits[0, -1] = 20
+    slots = torch.ones(1, dtype=torch.int64, device=device)
+    temperatures = torch.ones(2, device=device)
+    top_k = torch.ones(2, dtype=torch.int32, device=device)
+    seeds = torch.zeros(2, dtype=torch.int64, device=device)
+    positions = torch.zeros(2, dtype=torch.int32, device=device)
+    q = torch.empty_strided((2, 2, vocab), (2**31 + 256, vocab, 1), device=device)
+    out = torch.empty(1, dtype=torch.int32, device=device)
+    draft_sample_and_record(
+        logits,
+        slots,
+        slots,
+        temperatures,
+        top_k,
+        seeds,
+        positions,
+        None,
+        q,
+        draft_sample_workspace(
+            1, vocab, device, probability_order=probability_order, pool_rows=2
+        ),
+        step=0,
+        offset_scale=2,
+        sentinel=3.0,
+        inverse_vocab_map=None,
+        bias=None,
+        out=out,
+    )
+    assert out.item() == vocab - 1
+    assert q[1, 0, -1].item() == 1
+    assert q[1, 0, :-1].count_nonzero().item() == 0
+
+
 def _top_k_top_p_gumbel_scratch(
     rows: int, vocab_size: int, device: str, block_size: int = 2048
 ):
@@ -860,23 +1031,69 @@ def _dspark_block_on_shards(base, anchors, embedding, projection, tp):
     return out
 
 
+@pytest.mark.parametrize("base_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize(
     ("rows", "block", "vocab", "tp", "rank"),
     ((10, 5, 8 * 2048, 8, 256), (3, 4, 1000, 1, 32), (17, 3, 4096, 4, 64)),
 )
 def test_dspark_block_greedy_matches_the_full_vocabulary_argmax(
-    rows: int, block: int, vocab: int, tp: int, rank: int, device: str
+    rows: int,
+    block: int,
+    vocab: int,
+    tp: int,
+    rank: int,
+    device: str,
+    base_dtype: torch.dtype,
 ) -> None:
     torch.manual_seed(rows)
     embedding = torch.randn(vocab, rank, device=device).to(torch.bfloat16)
     projection = torch.randn(vocab, rank, device=device).to(torch.bfloat16)
-    base = torch.randn(rows, block, vocab, device=device) * 4
+    base = (torch.randn(rows, block, vocab, device=device) * 4).to(base_dtype)
     anchors = torch.randint(0, vocab, (rows,), device=device, dtype=torch.int32)
 
     out = _dspark_block_on_shards(base, anchors, embedding, projection, tp)
 
     expected = torch_dspark_block_greedy(base, anchors, embedding, projection)
     assert torch.equal(out.long(), expected)
+
+
+def test_dspark_greedy_bf16_preserves_small_markov_bias_at_large_row_stride(
+    device: str,
+):
+    if (
+        torch.device(device).type != "cuda"
+        or torch.cuda.mem_get_info()[0] < 6 * 1024**3
+    ):
+        pytest.skip("needs space for a 4 GiB allocation")
+    vocab, rank = 512, 16
+    base = torch.empty_strided(
+        (2, 1, vocab), (1 << 31, vocab, 1), dtype=torch.bfloat16, device=device
+    )
+    base[0].zero_()
+    base[0, 0, 4] = 2.0
+    base[1].fill_(1.0)
+    embedding = torch.ones(vocab, rank, device=device, dtype=torch.bfloat16)
+    projection = torch.zeros_like(embedding)
+    # Rounding the corrected logits back to BF16 would tie this row at 1.
+    projection[7, 0] = 1.0 / 1024
+    anchors = torch.zeros(2, dtype=torch.int32, device=device)
+    tiles = dspark_block_candidate_tiles(vocab)
+    candidates = torch.empty(1, 2, tiles, dtype=torch.int64, device=device)
+    output = torch.empty(2, 1, dtype=torch.int32, device=device)
+    dspark_block_greedy_step(
+        base,
+        0,
+        anchors,
+        candidates,
+        embedding,
+        projection,
+        0,
+        vocab,
+        candidates[0],
+        output,
+    )
+    dspark_block_greedy_resolve(candidates, output, 0)
+    assert output[:, 0].tolist() == [4, 7]
 
 
 def test_dspark_block_greedy_reads_strided_anchors(device: str) -> None:

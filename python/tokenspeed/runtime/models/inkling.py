@@ -808,6 +808,7 @@ class InklingGate(nn.Module):
             routed_scaling_factor=self.route_scale,
             num_sink_experts=self.n_shared,
             sink_global_scale=self.global_scale,
+            router_bias_space="score",
         )
 
     def forward(
@@ -1027,6 +1028,7 @@ class InklingSparseMoeBlock(nn.Module):
                     num_global_tokens=num_global_tokens,
                     max_num_tokens_per_gpu=max_tokens_per_gpu,
                     do_finalize=False,
+                    routing_staged=False,
                 )
             # One fused epilogue applies routed weights + shared sink gammas (full [T, k+S]) and sums.
             out = moe_finalize_fuse_shared(
@@ -1061,6 +1063,7 @@ class InklingSparseMoeBlock(nn.Module):
                         topk_output=topk_output,
                         num_global_tokens=num_global_tokens,
                         max_num_tokens_per_gpu=max_tokens_per_gpu,
+                        routing_staged=False,
                     )
                     with fork.branch():
                         shared_out = self.shared_experts(x, shared_gammas)
@@ -1672,7 +1675,9 @@ class InklingForConditionalGeneration(nn.Module):
             tp_size=mapping.attn.tp_size,
             tp_group=mapping.attn.tp_group,
             attn_tp_size=mapping.attn.tp_size,
-            dp_lm_head_tp=False,
+            # The head stays sharded over the attention TP group under
+            # attention DP, so that group gathers the vocabulary.
+            dp_lm_head_tp=mapping.attn.has_dp and mapping.attn.has_tp,
         )
 
     def get_input_embeddings(self):
@@ -2114,10 +2119,14 @@ class InklingForConditionalGeneration(nn.Module):
             name = "model." + name.removeprefix("llm.")
 
             if name == "model.embed.weight":
-                embed_tokens_weight = w
+                if "lm_head.weight" not in loaded and "lm_head.weight" in params_dict:
+                    # A tied head reads it after the stream ends, which owns
+                    # ``w`` only until the next tensor is requested.
+                    embed_tokens_weight = w.clone()
                 load_param("model.embed_tokens.weight", w)
                 continue
             if name == "model.unembed.weight":
+                embed_tokens_weight = None
                 load_param("lm_head.weight", w)
                 continue
 

@@ -117,6 +117,31 @@ def test_sigmoid_mul_waits_for_published_inputs(head_bias: bool):
     assert torch.equal(pdl, serial)
 
 
+@triton.jit
+def _copy_after_wait(source, target, size, BLOCK: tl.constexpr):
+    tl.extra.cuda.gdc_wait()
+    for base in range(tl.program_id(0) * BLOCK, size, tl.num_programs(0) * BLOCK):
+        offsets = base + tl.arange(0, BLOCK)
+        tl.store(
+            target + offsets, tl.load(source + offsets, offsets < size), offsets < size
+        )
+
+
+def test_sigmoid_mul_dependents_read_its_finished_output():
+    x = torch.randn(17, 4096, device="cuda", dtype=torch.bfloat16)
+    gate = torch.randn_like(x)
+    serial = sigmoid_mul(x.clone(), gate)
+    target_x, target_gate = _unpublished(x, gate)
+    copied = torch.empty_like(x)
+
+    # sigmoid_mul releases its dependent while it still waits for the late inputs.
+    _publish((x, gate), (target_x, target_gate))
+    pdl_enabled(overwrite=True)
+    sigmoid_mul(target_x, target_gate)
+    _copy_after_wait[(8,)](target_x, copied, x.numel(), BLOCK=1024, launch_pdl=True)
+    assert torch.equal(copied, serial)
+
+
 @pytest.mark.parametrize("operation", ["silu", "swiglu", "situ"])
 def test_gated_activation_waits_for_published_input(operation: str):
     widths = {"silu": 1024, "swiglu": 256, "situ": 2 * 3072}

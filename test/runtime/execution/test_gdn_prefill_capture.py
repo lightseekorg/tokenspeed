@@ -72,6 +72,8 @@ def _capturable():
         num_v_heads=V_HEADS,
         qk_l2norm=True,
         state_checkpoints=False,
+        num_householder=1,
+        decay_lower_bound=None,
     )
 
 
@@ -91,6 +93,8 @@ def _config(layer_ids=(0,)):
         conv_kernel_size=4,
         layer_ids=layer_ids,
         tp_size=1,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     config = AttnConfig(
         device="cuda",
@@ -168,6 +172,7 @@ def _capture(backend, bucket, batch_sizes, forward, dummy):
         max_num_seqs=4,
         data_parallel_size=1,
         prefill_graph_capture_batch_sizes=batch_sizes,
+        prefill_graph_ordinary_only=False,
     )
     owner.disable = False
     owner.dp_size, owner.num_warmup, owner._pool = 1, 1, None
@@ -482,6 +487,8 @@ def test_outer_graph_stores_in_forward_checkpoints_like_eager(batch_size, state_
         num_v_heads=V_HEADS,
         qk_l2norm=True,
         state_checkpoints=True,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     backend.init_prefill_graph_state(bucket, batch_size)
     raw = torch.randn(bucket, channels, device="cuda", dtype=torch.bfloat16)

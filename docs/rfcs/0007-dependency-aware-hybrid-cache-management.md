@@ -1,6 +1,6 @@
-# RFC: Dependency-aware publication and GDS eviction for hybrid cache management
+# RFC 0007: Dependency-aware publication and GDS eviction for hybrid cache management
 
-Status: Draft
+Status: Draft; `--prefix-cache-evict-policy gds` is implemented.
 
 ## Summary
 
@@ -91,9 +91,8 @@ TokenSpeed already provides important parts of this design:
   BoundaryTree judges gaps across Device, Host, and Disk. Disk prefetch fills
   missing Host components through the ordinary Host-suffix matcher.
   Cleaning queues follow write-back acknowledgment (ACK) order in the
-  implementation; Host victim selection does not yet implement RFC 0006's
-  clean-before-dirty invariant. GDS must close that gap rather than assume the
-  invariant is already enforced.
+  implementation, and Host victim selection takes Disk-clean copies before
+  dirty candidates, as RFC 0006's clean-before-dirty invariant requires.
 
 That last mechanism is already more than independent block LRU. However,
 its candidate value is still recency/retention, and Device segment selection
@@ -294,10 +293,35 @@ an orphan merely because its only route needs a Disk read.
 
 The index owns metadata, not cache blocks. `CacheBlockRef`, request/FSM
 state, and transfer handles retain physical ownership; registrations and
-residency updates have RAII lifetimes. The current implementation maintains
-shared ranges and route summaries persistently. Candidate coverage and
-selection are still built per pressure plan; a resident range index does
-not imply a persistent priority queue.
+residency updates have RAII lifetimes. Route availability and dependency
+summaries are tracked directly on `BoundaryTree`, while an asynchronous
+background `GdsRankWorker` maintains a compact mirrored tree (with
+boundary-erase recycling, compaction, and 64-bit capacity units) and publishes
+immutable `GdsRankSnapshot` tables tagged with monotonic `commit_epoch` values.
+To guarantee bit-exact determinism across mirrored TP ranks regardless of
+background thread scheduling jitter, `GdsRankWorker` enforces a **Pure-Function
++ Logical Epoch Contract**:
+
+- **Deterministic event stream only**: `MirrorState` evolves solely from the
+  main thread's lockstep `PrefixMutationEvent` sequence (`applyBatch()`), including
+  incremental `disk_only_ok` and `disk_route_losses` maintenance at any tree
+  size; wall-clock time, worker latency, and hash iteration order never affect
+  mirror state or rankings.
+- **Pure-function snapshot construction**: `buildSnapshot(epoch) const` is a
+  strictly `const` pure function of `MirrorState` (writing only generation-
+  stamped scratch buffers, with zero mirror mutations) executing one unified
+  `O(N_mem)` production path with bounded Disk-frontier expansion (no
+  tree-size-dependent or erase-flag dual-path branching; full-tree evaluation is
+  retained strictly as a test-only differential oracle).
+- **One snapshot per logical epoch**: `workerLoop()` drains and materializes
+  exactly one submitted `PendingBatch` per iteration without timing-dependent
+  coalescing.
+- **Exact epoch pinning and lookup**: mirrored TP ranks pin the round-boundary
+  epoch (`BeginRound`/`EndRound`), `snapshot_ring_` retains all snapshots
+  `>= min(pinned_epoch_, waiting_epoch_)`, and `SnapshotAt(target_epoch)`
+  returns the exact matching epoch (asserting on an unexpected non-shutdown miss
+  rather than silently returning a newer snapshot). `LatestSnapshot()` is
+  restricted to non-blocking telemetry export and never feeds planning.
 
 <a id="3-use-one-gds-comparison-for-retention-admission-and-eviction"></a>
 <a id="_3-use-one-gds-comparison-for-retention-admission-and-eviction"></a>
@@ -590,17 +614,24 @@ it does not reserve capacity for its next read. Future Disk space and pending
 cleaning cannot fund this transaction. No live owner or promised destination
 may be revoked. Shared KV stays when another survivor needs it.
 
-Device pressure considers eligible copy-only releases before migration or
-logical loss, stopping when demand fits or the eligible census is exhausted.
-A release is safe only if every previously usable recovery point still has a
-legal route through existing residency or destination-backed pending copies;
-it creates no new Host demand. A same-key Host copy alone is insufficient:
-the remaining history, windows, whole tail and State groups must still satisfy
-the shared resolver. If these releases fund the real demand, commit them
-without migration, logical loss, fresh rejection or watermark advancement.
-Within this pass, use explicit demotion and then depth as deterministic
-placement priorities; the logical point's GDS score does not price removal of
-a redundant copy. Host reads remain unpriced in this revision.
+Device pressure ranks eligible Host-backed copy releases, Disk-backed copy
+releases, and unbacked candidates together in one unified replica-aware score
+queue (after dead Device orphans), stopping when demand fits or the eligible
+census is exhausted. Backed copy releases discount recomputation benefit by
+configurable tier divisors (`host_cost_divisor` `K_host`, default
+1024; `disk_cost_divisor` `K_disk`, default 64):
+`H_D^host(u) = stamp_D(u) + (g(u) / K_host) / s_D(u)` and
+`H_D^disk(u) = stamp_D(u) + (g(u) / K_disk) / s_D(u)`, whereas unbacked units
+use the full `g(u)`. Equal-value backed copies naturally release ahead of
+unbacked ones without migration, logical loss, fresh rejection, or watermark
+advancement, while allowing a very hot or high-value backed checkpoint to
+outrank a cheap cold unbacked checkpoint. A backed release is safe only if
+every previously usable recovery point still has a legal route through existing
+residency or destination-backed pending copies; it creates no new Host demand.
+A same-key Host copy alone is insufficient: the remaining history, windows,
+whole tail and State groups must still satisfy the shared resolver. Host reads
+remain unpriced in `g(u)` (only discounted via `K_host` for Device copy
+ordering).
 
 Only when that pass cannot fund demand may the planner consider migration or
 logical loss. Remaining explicit demotions retain priority, then deeper
@@ -629,11 +660,15 @@ only when the later logical comparison selects an unused point under design
 3's strict-score rule. A failed individual trial cannot bypass the initial
 copy-only pass, including by causing a Host logical loss during migration.
 
-Use the resident range index to check only routes affected by a trial release.
-Stop at the first broken route and change the shadow only after all affected
-routes pass; a required key with no backup can fail before resolving routes.
-Update the physical capacity shadow incrementally. Do not clone the growing
-plan or scan unrelated checkpoints for each candidate in this pass. The
+On the admission critical path, the GDS consumer streams candidates in `O(K)`
+time from the round-pinned immutable `GdsRankSnapshot` merged with a small
+per-plan min-heap of dynamically promoted parents (when dropping or releasing a
+leaf exposes its parent's exclusive segment). Because the snapshot can lag live
+mutations by up to one round, the consumer verifies live physical safety
+(pins, protected locations, live replica existence, multi-group whole-page
+contiguity, and strict subtree exclusivity) against the live store before
+committing each victim, and updates the physical capacity shadow incrementally.
+Do not clone the growing plan or scan unrelated checkpoints per candidate. The
 ordinary no-pressure admission and LRU planner remain unchanged.
 
 For example, A exists only on Device while B has a complete Host route.

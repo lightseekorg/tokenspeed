@@ -9,8 +9,9 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 from cutlass import Int32
-
-from .fmha_bias_helper import get_batch_from_cu_tensor
+from tokenspeed_kernel.ops.attention.rmha._cute_dsl.fmha_bias_helper import (
+    get_batch_from_cu_tensor,
+)
 
 
 class CuSeqlensToBlocksKernel:

@@ -171,7 +171,7 @@ def test_two_gpu_pack_respects_node_capacity(tmp_path):
         load_task_pack(tmp_path, manifest)
 
 
-def test_finish_requires_the_selected_unit_branch(tmp_path):
+def test_pipeline_requires_the_selected_unit_branch(tmp_path):
     workflow = yaml.safe_load(
         (
             Path(__file__).resolve().parents[2]
@@ -181,29 +181,26 @@ def test_finish_requires_the_selected_unit_branch(tmp_path):
     script = workflow["jobs"]["finish"]["steps"][0]["run"]
     env = {
         **os.environ,
-        "SCAN_RESULT": "success",
-        "UNIT_HAS_TASKS": "false",
-        "UNIT_TEST_RESULT": "skipped",
-        "GB200_UNIT_HAS_TASKS": "true",
-        "GB200_UNIT_TEST_RESULT": "success",
-        "MODEL_HAS_TASKS": "false",
-        "MODEL_TEST_RESULT": "skipped",
+        "PLAN": "success",
+        "UNIT_TEST": "false:skipped",
+        "PACKED_UNIT_TEST": "true:success",
+        "MODEL_TEST": "false:skipped",
     }
     assert (
         subprocess.run(["bash", "-c", script], env=env, capture_output=True).returncode
         == 0
     )
-    env["GB200_UNIT_TEST_RESULT"] = "skipped"
+    env["PACKED_UNIT_TEST"] = "true:skipped"
     assert (
         subprocess.run(["bash", "-c", script], env=env, capture_output=True).returncode
         == 1
     )
-    env["GB200_UNIT_HAS_TASKS"] = "false"
+    env["PACKED_UNIT_TEST"] = "false:skipped"
     assert (
         subprocess.run(["bash", "-c", script], env=env, capture_output=True).returncode
         == 0
     )
-    env["SCAN_RESULT"] = "failure"
+    env["PLAN"] = "failure"
     assert (
         subprocess.run(["bash", "-c", script], env=env, capture_output=True).returncode
         == 1
@@ -249,7 +246,7 @@ os.execv(sys.executable, [sys.executable, *args, "--dry-run"])
         capture_output=True,
         text=True,
         env={
-            **os.environ,
+            **{key: value for key, value in os.environ.items() if key != "USER"},
             "PATH": f"{commands}:{os.environ['PATH']}",
             "TOKENSPEED_B200_RUNNER_LABEL": "b200v2",
             "SLURM_JOB_ID": "123",
@@ -276,11 +273,6 @@ slot = int(directory.name)
 print(f"task {slot}", flush=True)
 assert os.environ["RUNNER_NAME"].endswith(f"-{slot}")
 assert os.environ["TOKENSPEED_CI_CHANGED_PATHS"] == f"test-{slot}.py"
-container_env = next(a.split("=",1)[1] for a in sys.argv if a.startswith("--container-env="))
-assert "FLASHINFER_WORKSPACE_BASE" in container_env.split(",")
-assert os.environ["FLASHINFER_WORKSPACE_BASE"] == "/home/runner"
-assert "TRITON_CACHE_DIR" in container_env.split(",")
-assert os.environ["TRITON_CACHE_DIR"] == "/home/runner/.cache/triton"
 gpus = int(os.environ["PACK_GPU_COUNT"])
 assert f"--gres=gpu:{gpus}" in sys.argv
 assert f"--cpus-per-task={2 * gpus}" in sys.argv

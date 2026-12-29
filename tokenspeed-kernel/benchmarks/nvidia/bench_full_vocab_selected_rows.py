@@ -81,7 +81,7 @@ def main():
     parser.add_argument("--normalizer-solution", required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    assert full_vocab_scoring.available(), "build the optional exact CUDA library first"
+    assert full_vocab_scoring.available(), "requires CUDA Torch 2.9.0"
     assert 0 <= args.accepted <= args.width
     assert all(rows > 0 and rows % args.width == 0 for rows in args.rows)
     scorer = FullVocabTopK(

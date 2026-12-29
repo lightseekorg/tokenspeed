@@ -32,10 +32,10 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     CacheGroupDeclaration,
 )
-
-# Accepted records a request slot keeps per KDA layer, counting the verify
-# window, when --kda-history-capacity is not set.
-KDA_DEFAULT_HISTORY_CAPACITY = 16
+from tokenspeed.runtime.utils.server_args import (
+    DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY,
+    validate_linear_attn_history_capacity,
+)
 
 
 def kda_recurrent_state_dtype(server_args) -> torch.dtype:
@@ -80,8 +80,8 @@ def kda_state_fields(
 def kda_history_capacity(config: AttnConfig, draft_token_num: int) -> int:
     """Retained updates an execution slot keeps per layer, counting the verify window.
 
-    ``--kda-history-capacity`` (``LinearAttnConfig.kda_history_capacity``)
-    sets it; the default is ``KDA_DEFAULT_HISTORY_CAPACITY`` (16). It must be
+    ``--linear-attn-history-capacity`` (``LinearAttnConfig.history_capacity``)
+    sets it; the default is ``DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY`` (16). It must be
     at least ``draft_token_num``, so a verify window wider than 16 needs the
     option. A smaller capacity shrinks the execution-slot workspace but folds
     the accepted records into the dense state more often: at the window
@@ -94,17 +94,12 @@ def kda_history_capacity(config: AttnConfig, draft_token_num: int) -> int:
     # Like the state backends' other linear flags, a config without the
     # linear component (a backend built for tests) keeps the default.
     linear = config.component(LinearAttnConfig)
-    configured = (
-        KDA_DEFAULT_HISTORY_CAPACITY
-        if linear is None or linear.kda_history_capacity is None
-        else linear.kda_history_capacity
+    capacity = (
+        DEFAULT_LINEAR_ATTN_HISTORY_CAPACITY
+        if linear is None or linear.history_capacity is None
+        else linear.history_capacity
     )
-    if configured < draft_token_num:
-        raise ValueError(
-            f"kda_history_capacity={configured} must be at least the verify "
-            f"window of {draft_token_num} draft tokens"
-        )
-    return configured
+    return validate_linear_attn_history_capacity(capacity, verify_width=draft_token_num)
 
 
 def kda_retained_supported(config: AttnConfig) -> bool:

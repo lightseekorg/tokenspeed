@@ -50,7 +50,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, TypedDict
 
 import torch
 from tokenspeed_kernel.ops.attention.rmha import (
@@ -301,7 +301,8 @@ class InklingAttnBackend(AttentionBackend):
     All attention forwards and CUDA-graph hooks delegate to the wrapped
     backend; this class only derives ``InklingConvMetadata`` from the same
     arguments the dense path already receives, so the scheduler and executor
-    are unaware anything beyond dense attention exists.
+    are unaware anything beyond dense attention exists. Nothing else is
+    forwarded: members not defined here keep the ``AttentionBackend`` defaults.
     """
 
     @classmethod
@@ -374,7 +375,7 @@ class InklingAttnBackend(AttentionBackend):
         enable_layerwise_cache_ready: bool = False,
         kv_dequant_scratch: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> None:
-        # Deliberately skip AttentionBackend.__init__: the wrapper mirrors inner via __getattr__.
+        # Skip AttentionBackend.__init__: its config fields belong to inner (see is_draft).
         self.inner = inner
         self.conv_pool = conv_pool
         # [rows, width] BF16 key and value buffers a prefix extend over an
@@ -411,19 +412,9 @@ class InklingAttnBackend(AttentionBackend):
         self._commit_tables: list[InklingCommitTable] | None = None
 
     @property
-    def _inner_max_context_len(self) -> int:
-        # Router and bare leaf both expose it (a property raising
-        # AttributeError here would fall through to __getattr__ and surface
-        # as a confusing "inner has no _inner_max_context_len").
-        return self.inner.max_context_len
-
-    def __getattr__(self, name: str) -> Any:
-        # Guard `inner` so a half-constructed wrapper raises AttributeError instead of recursing.
-        if name == "inner":
-            raise AttributeError(name)
-        if name == "conv_columns":
-            raise AttributeError("conv_columns is learnt by set_cache_pool")
-        return getattr(self.inner, name)
+    def is_draft(self) -> bool:
+        """Whether the wrapped backend serves the draft model's layers."""
+        return self.inner.is_draft
 
     def model_binding(self, layer_id, binding_type):
         return self.inner.model_binding(layer_id, binding_type)

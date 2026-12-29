@@ -47,7 +47,7 @@ split-K is auto-selected only for small M (see ``auto_split_k``).
 from __future__ import annotations
 
 import torch
-from tokenspeed_kernel_amd._triton import cdna4_async_copy, gl, gluon, triton
+from tokenspeed_kernel_amd._triton import gl, gluon, triton
 
 
 # Valid SPLIT_K values must divide the K-tile count (K // BLOCK_K = 112 for
@@ -196,13 +196,17 @@ def gluon_bf16_moe_stage1_splitk_gemm_kernel(
         # load(k) -> wait -> MFMA(k); no ping-pong. Relies on many WGPs/CU to
         # hide latency rather than deep pipelining.
         for k in range(0, tps):
-            cdna4_async_copy.buffer_load_to_shared(
+            gl.amd.cdna4.async_copy.buffer_load_to_shared(
                 smem_a.index(0), a_base, a_offsets, mask=token_mask[:, None]
             )
-            cdna4_async_copy.buffer_load_to_shared(smem_bg.index(0), b_base, b_off_gate)
-            cdna4_async_copy.buffer_load_to_shared(smem_bu.index(0), b_base, b_off_up)
-            cdna4_async_copy.commit_group()
-            cdna4_async_copy.wait_group(0)
+            gl.amd.cdna4.async_copy.buffer_load_to_shared(
+                smem_bg.index(0), b_base, b_off_gate
+            )
+            gl.amd.cdna4.async_copy.buffer_load_to_shared(
+                smem_bu.index(0), b_base, b_off_up
+            )
+            gl.amd.cdna4.async_copy.commit_group()
+            gl.amd.cdna4.async_copy.wait_group(0)
             a = smem_a.index(0).load(dot_a_layout)
             bg = smem_bg.index(0).load(dot_b_layout)
             bu = smem_bu.index(0).load(dot_b_layout)
@@ -212,28 +216,32 @@ def gluon_bf16_moe_stage1_splitk_gemm_kernel(
             b_base += BLOCK_K * stride_bk
     else:
         # ---- Double-buffered ping-pong (1 global-prefetch stage) ----------
-        cdna4_async_copy.buffer_load_to_shared(
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
             smem_a.index(0), a_base, a_offsets, mask=token_mask[:, None]
         )
-        cdna4_async_copy.buffer_load_to_shared(smem_bg.index(0), b_base, b_off_gate)
-        cdna4_async_copy.buffer_load_to_shared(smem_bu.index(0), b_base, b_off_up)
-        cdna4_async_copy.commit_group()
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
+            smem_bg.index(0), b_base, b_off_gate
+        )
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
+            smem_bu.index(0), b_base, b_off_up
+        )
+        gl.amd.cdna4.async_copy.commit_group()
         a_base += BLOCK_K * stride_ak
         b_base += BLOCK_K * stride_bk
         for k in range(0, tps - 1):
             l_idx = k % 2
             g_idx = 1 - l_idx
-            cdna4_async_copy.buffer_load_to_shared(
+            gl.amd.cdna4.async_copy.buffer_load_to_shared(
                 smem_a.index(g_idx), a_base, a_offsets, mask=token_mask[:, None]
             )
-            cdna4_async_copy.buffer_load_to_shared(
+            gl.amd.cdna4.async_copy.buffer_load_to_shared(
                 smem_bg.index(g_idx), b_base, b_off_gate
             )
-            cdna4_async_copy.buffer_load_to_shared(
+            gl.amd.cdna4.async_copy.buffer_load_to_shared(
                 smem_bu.index(g_idx), b_base, b_off_up
             )
-            cdna4_async_copy.commit_group()
-            cdna4_async_copy.wait_group(1)
+            gl.amd.cdna4.async_copy.commit_group()
+            gl.amd.cdna4.async_copy.wait_group(1)
             a = smem_a.index(l_idx).load(dot_a_layout)
             bg = smem_bg.index(l_idx).load(dot_b_layout)
             bu = smem_bu.index(l_idx).load(dot_b_layout)
@@ -241,7 +249,7 @@ def gluon_bf16_moe_stage1_splitk_gemm_kernel(
             up_acc = gl.amd.cdna3.mfma(a, bu, up_acc)
             a_base += BLOCK_K * stride_ak
             b_base += BLOCK_K * stride_bk
-        cdna4_async_copy.wait_group(0)
+        gl.amd.cdna4.async_copy.wait_group(0)
         l_idx = (tps - 1) % 2
         a = smem_a.index(l_idx).load(dot_a_layout)
         bg = smem_bg.index(l_idx).load(dot_b_layout)

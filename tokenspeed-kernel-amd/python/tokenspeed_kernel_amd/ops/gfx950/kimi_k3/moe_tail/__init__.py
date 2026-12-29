@@ -26,6 +26,7 @@ attention output projection to the layer output, reducing across the eight
 ranks of the TP group through each other's memory.
 """
 
+from tokenspeed_kernel_amd.ops.gfx950._peer_memory import PeerBuffer
 from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail.contract import (
     EXPERT_LAYOUT,
     HIDDEN,
@@ -43,10 +44,6 @@ from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail.kernel import (
     gluon_kimi_k3_moe_tail_gfx950,
     launch_gluon_kimi_k3_moe_tail_gfx950,
 )
-from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail.peer_memory import (
-    PeerBuffer,
-    PeerMemoryError,
-)
 
 __all__ = [
     "EXPERT_LAYOUT",
@@ -56,7 +53,6 @@ __all__ = [
     "TP",
     "KimiK3MoeTailBuild",
     "PeerBuffer",
-    "PeerMemoryError",
     "gated_norm_rows",
     "gluon_kimi_k3_moe_tail_gfx950",
     "init_peer_bytes",

@@ -109,6 +109,24 @@ def test_frozen_pool_keeps_addresses_stable():
     assert again.data_ptr() == address
 
 
+def test_reacquire_prebound_scratch_checks_frozen_address():
+    pool = _pool()
+    pool.freeze()
+    (arena,) = pool.allocate(((16,), torch.int64))
+    address = arena.data_ptr()
+    (other,) = pool.allocate(((128,), torch.uint8))
+    other.zero_()
+    pool.reacquire_frozen(address)
+    assert arena.count_nonzero().item() == 0
+    pool.unfreeze()
+    with pytest.raises(RuntimeError, match="no longer frozen"):
+        pool.reacquire_frozen(address)
+    pool.allocate(((2048,), torch.uint8))
+    pool.freeze()
+    with pytest.raises(RuntimeError, match="no longer frozen"):
+        pool.reacquire_frozen(address)
+
+
 def test_frozen_pool_refuses_growth_and_names_the_caller():
     pool = _pool()
     pool.allocate(((1024,), torch.uint8))

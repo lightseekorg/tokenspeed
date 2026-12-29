@@ -22,6 +22,7 @@
 
 import math
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 
 import torch
@@ -44,7 +45,7 @@ MOE_INPUT_TOPK = 16
 # Each rank's rows fill whole 32-row CDNA4 scale blocks.
 MOE_INPUT_ROW_ALIGN = 8 * 32
 MOE_INPUT_GATHER_PROGRAMS = 64
-# A push gather that runs beside a GEMM leaves it most of the CUs.
+# A gather that runs beside a GEMM leaves it most of the CUs.
 SIDE_GATHER_PROGRAMS = 32
 # Leaves the 256-CU GEMM 224 CUs: one 256-row tile per owner per round (8 x 28 tiles).
 PUBLISHED_SCATTER_PROGRAMS = 32
@@ -503,7 +504,7 @@ def iris_k3attn_pull_scatter(
 
 @gluon.jit(
     launch_metadata=_reduce_metadata,
-    do_not_specialize=["LOCAL_ROWS", "TARGET_0", "TARGET_1", "TARGET_2", "TARGET_3"],
+    do_not_specialize=["LOCAL_ROWS"] + [f"TARGET_{i}" for i in range(8)],
 )
 def iris_k3attn_pull_scatter_published(
     input_ptr,
@@ -524,6 +525,10 @@ def iris_k3attn_pull_scatter_published(
     TARGET_1,
     TARGET_2,
     TARGET_3,
+    TARGET_4,
+    TARGET_5,
+    TARGET_6,
+    TARGET_7,
     TILE_ROWS: gl.constexpr,
     BLOCK_ELEMENTS: gl.constexpr,
     NUM_PROGRAMS: gl.constexpr,
@@ -534,7 +539,7 @@ def iris_k3attn_pull_scatter_published(
     """``iris_k3attn_pull_scatter`` on each owned row tile once peers publish it.
 
     The producers ran ``gluon_mm_a16w16_prefill_publish_rows_gfx950``: owned
-    ``TILE_ROWS``-row tile ``c`` (at most 4, the last possibly partial) is
+    ``TILE_ROWS``-row tile ``c`` (at most 8, the last possibly partial) is
     complete on every peer once ``counters[c]`` reaches ``TARGET_c`` (int32s
     that wrap). No entry barrier: the publication counts replace it.
     """
@@ -562,6 +567,14 @@ def iris_k3attn_pull_scatter_published(
             target = TARGET_2
         elif owned_tile == 3:
             target = TARGET_3
+        elif owned_tile == 4:
+            target = TARGET_4
+        elif owned_tile == 5:
+            target = TARGET_5
+        elif owned_tile == 6:
+            target = TARGET_6
+        elif owned_tile == 7:
+            target = TARGET_7
         # Peers increment this rank's own counters, so the spin stays local.
         seen = gl.load(counters + owned_tile, cache_modifier=".cv", volatile=True)
         while seen - target < 0:
@@ -683,6 +696,175 @@ def iris_k3attn_push_gather(
     _row_partition_store_completion(
         flags, peers, pid, epoch, RANK, NUM_WARPS, WAIT_STORES=WAIT_STORES
     )
+
+
+def _pull_gather_metadata(grid, kernel, args):
+    # Seven peer slices in and out, plus this rank's own copy when staged.
+    slices = 7 + int(args["COPY_OWN"])
+    return {
+        "name": kernel.name,
+        "bytes": args["LOCAL_ROWS"] * args["WIDTH"] * 2 * 2 * slices,
+    }
+
+
+@gluon.jit
+def _pull_gather_exchange(
+    flags, peer_flags, block_id, epoch, RANK: gl.constexpr, NUM_WARPS: gl.constexpr
+):
+    """Publish ``epoch`` in every peer's copy of this program's flag; await theirs."""
+    layout: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
+    peers = gl.arange(0, 8, layout=layout)
+    remote = peers != RANK
+    gl.atomic_xchg(
+        peer_flags + block_id * 8 + RANK,
+        epoch,
+        mask=remote,
+        sem="release",
+        scope="sys",
+    )
+    local = flags + block_id * 8 + peers
+    seen = gl.load(local, mask=remote, other=epoch, cache_modifier=".cv", volatile=True)
+    # Accept newer epochs across uint32 wraparound; peers stay within one call.
+    while gl.sum((remote & ((seen - epoch).to(gl.int32) < 0)).to(gl.int32), 0) != 0:
+        seen = gl.load(
+            local, mask=remote, other=epoch, cache_modifier=".cv", volatile=True
+        )
+    gl.atomic_add(local, 0, mask=remote, sem="acquire", scope="sys")
+
+
+@gluon.jit(launch_metadata=_pull_gather_metadata, do_not_specialize=["LOCAL_ROWS"])
+def iris_k3_pull_gather_rows(
+    own_ptr,
+    output_ptr,
+    counters,
+    ready_flags,
+    heap_base_0,
+    heap_base_1,
+    heap_base_2,
+    heap_base_3,
+    heap_base_4,
+    heap_base_5,
+    heap_base_6,
+    heap_base_7,
+    RANK: gl.constexpr,
+    LOCAL_ROWS,
+    WIDTH: gl.constexpr,
+    TILE_ROWS: gl.constexpr,
+    MAX_TILES: gl.constexpr,
+    COPY_OWN: gl.constexpr,
+    BLOCK_ELEMENTS: gl.constexpr,
+    NUM_PROGRAMS: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    WAIT_STORES: gl.constexpr,
+):
+    """Pull every owner's rows of the symmetric ``output``, row tile by row tile.
+
+    Owner q holds rows ``[q * LOCAL_ROWS, (q + 1) * LOCAL_ROWS)`` in its own
+    ``output``; afterwards every rank's ``output`` holds all of them:
+        output_p[q * LOCAL_ROWS + u] = output_q[q * LOCAL_ROWS + u]
+    With ``COPY_OWN`` this rank's rows are first copied there from ``own_ptr``.
+    Peers' rows are read, not written: remote stores into a GPU's memory slow
+    the GEMMs running on it, remote loads do not.
+
+    Rows land in ``TILE_ROWS``-row tiles counted from each owner's first row,
+    tile ``c`` of every owner before tile ``c + 1``. With ``T`` tiles an owner,
+    tile ``c`` of owner ``q`` has the local counter ``counters[q * T + c]``
+    (``gluon_mm_a16w16_prefill_wait_rows_gfx950``'s ready counters): each
+    program adds 1 to it once its write-through stores of the tile complete,
+    and at the start to this rank's own tiles and to the counters past
+    ``8 * T``, so every one of the ``8 * MAX_TILES`` counters grows by
+    ``NUM_PROGRAMS`` a call (int32s that wrap), and a tile is in ``output``
+    once its counter reaches the call's count.
+
+    Program b copies and pulls the same element blocks of each owner's rows,
+    so its entry exchange with the peers' program b orders each block's copy
+    before their pulls, and its exit exchange ends every peer's reads of this
+    rank's rows before the launch completes: they may be rewritten after it.
+    """
+    heaps = (
+        heap_base_0,
+        heap_base_1,
+        heap_base_2,
+        heap_base_3,
+        heap_base_4,
+        heap_base_5,
+        heap_base_6,
+        heap_base_7,
+    )
+    outputs = _peer_buffers(output_ptr, heaps, RANK)
+    flags = ready_flags.to(gl.pointer_type(gl.uint32))
+    peer_flags = _peer_flags(flags, heaps, RANK, NUM_WARPS)
+    pid = gl.program_id(0)
+    # Two exchanges a call: the entry at base + 1, the exit at base + 2.
+    base = gl.atomic_add(flags + pid * 8 + RANK, 2, sem="relaxed", scope="gpu")
+    # Whole rows keep 16-byte vectors without specializing the row count.
+    PARTITION_ELEMENTS = LOCAL_ROWS * WIDTH
+    TILE_ELEMENTS: gl.constexpr = TILE_ROWS * WIDTH
+    gl.static_assert(TILE_ELEMENTS % BLOCK_ELEMENTS == 0)
+    TILE_BLOCKS: gl.constexpr = TILE_ELEMENTS // BLOCK_ELEMENTS
+    BLOCKS = gl.cdiv(PARTITION_ELEMENTS, BLOCK_ELEMENTS)
+    TILES = gl.cdiv(LOCAL_ROWS, TILE_ROWS)
+    layout: gl.constexpr = gl.BlockedLayout([8], [64], [NUM_WARPS], [0])
+    lanes = gl.arange(0, BLOCK_ELEMENTS, layout=layout)
+    own_first = RANK * PARTITION_ELEMENTS
+    count_layout: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
+    gl.static_assert(8 * MAX_TILES <= 64 * NUM_WARPS)
+    count_ids = gl.arange(0, 64 * NUM_WARPS, layout=count_layout)
+    ones = gl.full((64 * NUM_WARPS,), 1, gl.int32, count_layout)
+    if COPY_OWN:
+        for tile in range(0, TILES):
+            last = gl.minimum((tile + 1) * TILE_BLOCKS, BLOCKS)
+            for block in range(tile * TILE_BLOCKS + pid, last, NUM_PROGRAMS):
+                offsets = block * BLOCK_ELEMENTS + lanes
+                mask = offsets < PARTITION_ELEMENTS
+                value = gl.amd.cdna4.buffer_load(own_ptr, offsets, mask, 0, cache=".cg")
+                gl.amd.cdna4.buffer_store(
+                    value, output_ptr, own_first + offsets, mask, cache=".wt"
+                )
+        WAIT_STORES()
+        gl.barrier()
+    # This rank's tiles are in place, and the counters past 8 * T go unused.
+    filled = (count_ids < 8 * MAX_TILES) & (
+        (count_ids >= 8 * TILES) | (count_ids // TILES == RANK)
+    )
+    gl.atomic_add(counters + count_ids, ones, mask=filled, sem="relaxed", scope="sys")
+    _pull_gather_exchange(flags, peer_flags, pid, base + 1, RANK, NUM_WARPS)
+    for tile in range(0, TILES):
+        last = gl.minimum((tile + 1) * TILE_BLOCKS, BLOCKS)
+        for block in range(tile * TILE_BLOCKS + pid, last, NUM_PROGRAMS):
+            offsets = block * BLOCK_ELEMENTS + lanes
+            mask = offsets < PARTITION_ELEMENTS
+            values = ()
+            for step in gl.static_range(1, 8):
+                values += (
+                    gl.amd.cdna4.buffer_load(
+                        outputs[(RANK + step) % 8],
+                        (RANK + step) % 8 * PARTITION_ELEMENTS + offsets,
+                        mask,
+                        0,
+                        cache=".cg",
+                    ),
+                )
+            for step in gl.static_range(1, 8):
+                gl.amd.cdna4.buffer_store(
+                    values[step - 1],
+                    output_ptr,
+                    (RANK + step) % 8 * PARTITION_ELEMENTS + offsets,
+                    mask,
+                    cache=".wt",
+                )
+        # Every subgroup's write-through stores land before the tile counts.
+        WAIT_STORES()
+        gl.barrier()
+        landed = (count_ids < 8) & (count_ids != RANK)
+        gl.atomic_add(
+            counters + count_ids * TILES + tile,
+            ones,
+            mask=landed,
+            sem="relaxed",
+            scope="sys",
+        )
+    _pull_gather_exchange(flags, peer_flags, pid, base + 2, RANK, NUM_WARPS)
 
 
 @gluon.jit(launch_metadata=_mix_gather_metadata, do_not_specialize=["LOCAL_ROWS"])
@@ -1231,8 +1413,8 @@ def _side_stream(device: torch.device) -> torch.cuda.Stream:
 
 
 def _published_tiles(max_rows: int) -> int:
-    # The scatter takes one target per owned tile; 8192 rows own 4 tiles each.
-    return max(1, min(4, -(-(max_rows // 8) // _LARGEM_ROW_TILE)))
+    # The scatter takes one target per owned tile; 16384 rows own 8 tiles each.
+    return max(1, min(8, -(-(max_rows // 8) // _LARGEM_ROW_TILE)))
 
 
 @dataclass(frozen=True)
@@ -1243,18 +1425,22 @@ class _PublishedProjection:
     # Recorded on the calling stream just before the GEMM launch.
     start: torch.cuda.Event
     # Per owned row tile: every peer's published column tiles so far (int32 wrap).
-    targets: tuple[int, int, int, int]
+    targets: tuple[int, ...]
 
 
 @dataclass(frozen=True)
 class _PendingGather:
-    """An attention activation whose rows a side stream is still gathering."""
+    """An activation whose rows a side stream is still gathering."""
 
     # This rank's rows of ``output``, final on the calling stream.
     own_rows: torch.Tensor
     output: torch.Tensor
     # Recorded on the side stream after the gather.
     done: torch.cuda.Event
+    # The value ``gather_counters[q * T + c]`` reaches once tile ``c`` of
+    # owner ``q``'s rows is in ``output``, with ``T`` row tiles an owner, or
+    # None where the gather counts no tiles.
+    target: int | None
 
 
 @dataclass(frozen=True)
@@ -1273,6 +1459,28 @@ class IrisAllReduceShardedState:
     gathers finish all peer reads before the next producer can reuse the input.
     """
 
+    # moe_tail_mix projects by an ungathered next_weight beside the gather
+    # that lands its rows (projects_next_rows). The large-M GEMM takes whole
+    # row tiles on each of the 8 ranks at any row count. From the rows where
+    # the row-sharded MoE inputs start, it also takes the rows those take:
+    # whole 32-row scale blocks a rank, the last GEMM tile partial. With fewer
+    # rows, or while a graph is captured (the gather then runs on the calling
+    # stream, _gather_side_stream), a partial tile costs the projection more
+    # than the overlap saves.
+    NEXT_PROJECTION_ROW_TILE = MOE_INPUT_ROW_ALIGN
+    NEXT_PROJECTION_WHOLE_TILE = 8 * _LARGEM_ROW_TILE
+    NEXT_PROJECTION_PARTIAL_MIN_ROWS = 4096
+
+    @classmethod
+    def projects_next_rows(cls, rows: int) -> bool:
+        """Whether ``moe_tail_mix`` projects ``rows`` gathered rows by a
+        column-sharded ``next_weight`` beside the gather."""
+        return rows % cls.NEXT_PROJECTION_WHOLE_TILE == 0 or (
+            rows % cls.NEXT_PROJECTION_ROW_TILE == 0
+            and rows >= cls.NEXT_PROJECTION_PARTIAL_MIN_ROWS
+            and not torch.cuda.is_current_stream_capturing()
+        )
+
     @staticmethod
     def validate_capacity(
         max_rows: int, world_size: int, dtype: torch.dtype, producer_max_numel: int
@@ -1281,7 +1489,7 @@ class IrisAllReduceShardedState:
             current_platform().is_cdna4
             and world_size == 8
             and dtype == torch.bfloat16
-            and 0 < max_rows <= 8192
+            and 0 < max_rows <= 16384
             and max_rows % 8 == 0
             and max_rows * (7168 + 3584) <= producer_max_numel
         ):
@@ -1299,9 +1507,12 @@ class IrisAllReduceShardedState:
             + allocation_bytes((max_rows * MOE_INPUT_SCALE_BYTES,), torch.uint8)
             + 2 * allocation_bytes((max_rows, MOE_INPUT_TOPK), torch.int32)
             + allocation_bytes((_published_tiles(max_rows),), torch.int32)
+            + allocation_bytes((SIDE_GATHER_PROGRAMS, world_size), torch.int32)
+            + allocation_bytes((8 * _published_tiles(max_rows),), torch.int32)
             + allocation_bytes((2, max_rows // world_size, PREFILL_TOPK), torch.int16)
             + allocation_bytes((2, max_rows // world_size), torch.int32)
             + allocation_bytes((PREFILL_TOPK_GATHER_PROGRAMS, world_size), torch.int32)
+            + allocation_bytes((MOE_INPUT_GATHER_PROGRAMS, world_size), torch.int32)
         )
 
     def __init__(self, pull: ProducerPull, *, max_rows: int) -> None:
@@ -1341,15 +1552,28 @@ class IrisAllReduceShardedState:
         self.topk_gather_flags = peers.ctx.zeros(
             (PREFILL_TOPK_GATHER_PROGRAMS, 8), dtype=torch.int32
         )
+        # The MoE input gather's own flags let it run while the attention
+        # activation still gathers on the side stream.
+        self.moe_input_gather_flags = peers.ctx.zeros(
+            (MOE_INPUT_GATHER_PROGRAMS, 8), dtype=torch.int32
+        )
         self.gather_stream: torch.cuda.Stream | None = None
         # Peers add their published column tiles of each owned row tile here.
         self.published_counters = peers.ctx.zeros(
             (_published_tiles(max_rows),), dtype=torch.int32
         )
         # Column tiles every owned row tile has been published, as int32s.
-        self._published_counts = [0] * 4
+        self._published_counts = [0] * 8
         self._published: _PublishedProjection | None = None
         self.scatter_stream: torch.cuda.Stream | None = None
+        # The side-stream row gather's entry/exit flags and, per owner's row
+        # tile, the gather's programs that have stored it into ``output``.
+        self.pull_gather_flags = peers.ctx.zeros(
+            (SIDE_GATHER_PROGRAMS, 8), dtype=torch.int32
+        )
+        self.gather_counters = peers.ctx.zeros(
+            (8 * _published_tiles(max_rows),), dtype=torch.int32
+        )
 
     def project_attention(
         self, activation: torch.Tensor, weight: torch.Tensor, out: torch.Tensor
@@ -1600,10 +1824,10 @@ class IrisAllReduceShardedState:
         local[3].copy_(weights)
         local[2].copy_(ids)
         _quantize_mxfp4_activation(latent, out=(local[0], local[1]))
-        if attention_gather is not None:
-            # Both gathers use the same flags; the shared rows need every row.
-            self.join_gather(attention_gather)
         self.gather_moe_inputs(rows)
+        if attention_gather is not None:
+            # The shared rows need every row.
+            self.join_gather(attention_gather)
         shared = launch_gluon_latent_input_largem_shared_gfx950(
             hidden_states,
             packed_weight,
@@ -1612,6 +1836,139 @@ class IrisAllReduceShardedState:
             warm_variants=is_warming_up(),
         )
         return (full[0], full[1]), full[3], full[2], shared
+
+    def moe_row_sharded_inputs_and_shared(
+        self,
+        hidden_states: torch.Tensor,
+        packed_weight: torch.Tensor,
+        down_weight: torch.Tensor,
+        routed_out: torch.Tensor,
+        shared_out: torch.Tensor,
+        *,
+        beta: float,
+        linear_beta: float | None,
+        route: Callable[
+            [torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]
+        ],
+        attention_gather: _PendingGather,
+    ) -> (
+        tuple[
+            tuple[torch.Tensor, torch.Tensor],
+            torch.Tensor,
+            torch.Tensor,
+            _ReducingMoeShared,
+            AbstractContextManager[None],
+        ]
+        | None
+    ):
+        """``moe_row_sharded_inputs`` and ``project_moe_shared``, with the shared expert between the routed GEMMs.
+
+        The calling stream projects, routes and gathers the owned routed rows
+        without waiting for ``attention_gather``. Run the routed experts inside
+        the returned context: between their gate/up and down GEMMs, the
+        calling stream joins that gather, projects the shared gate/up of every
+        row and the published down projection into ``shared_out``, whose owned
+        rows the scatter stream reduces during the down GEMM. Returns
+        ``((packed, scales), topk_weights, topk_ids, record, context)`` for
+        all rows; after the context, pass the record to ``moe_tail``,
+        ``moe_tail_mix`` or ``join_moe_shared``. ``None``, launching nothing,
+        where either half declines the shapes.
+        """
+        rows = hidden_states.shape[0]
+        producer = self.pull.producer.data
+        if (
+            torch.cuda.is_current_stream_capturing()
+            or attention_gather.output.data_ptr() != hidden_states.data_ptr()
+            or attention_gather.output.shape != hidden_states.shape
+            or not self.can_gather_moe_inputs(rows)
+            or hidden_states.shape[1] != 7168
+            or hidden_states.dtype != torch.bfloat16
+            or not hidden_states.is_contiguous()
+            or packed_weight.shape != (896 + MOE_INPUT_LATENT + 2 * 768, 7168)
+            or packed_weight.dtype != torch.bfloat16
+            or not packed_weight.is_contiguous()
+            or routed_out.shape != (rows, 3584)
+            or routed_out.data_ptr() != producer.data_ptr()
+            or shared_out.shape != (rows, 7168)
+            or shared_out.data_ptr()
+            != producer.data_ptr() + rows * 3584 * producer.element_size()
+            or self.pull.scratch.numel() < rows // 8 * (3584 + 7168)
+            or not self._can_publish(shared_out, down_weight, 768)
+        ):
+            return None
+        from tokenspeed_kernel_amd.ops.gfx950.moe.fp16.latent_input_largem import (
+            launch_gluon_latent_input_largem_routed_gfx950,
+            launch_gluon_latent_input_largem_shared_gfx950,
+        )
+        from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.moe import (
+            between_package_prefill_stages,
+        )
+        from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.quantize import (
+            _quantize_mxfp4_activation,
+        )
+
+        local, full = self.moe_input_views(rows)
+        owned = attention_gather.own_rows
+        logits, latent = launch_gluon_latent_input_largem_routed_gfx950(
+            owned, packed_weight, warm_variants=is_warming_up()
+        )
+        weights, ids = route(owned, logits)
+        local[3].copy_(weights)
+        local[2].copy_(ids)
+        _quantize_mxfp4_activation(latent, out=(local[0], local[1]))
+        self.gather_moe_inputs(rows)
+        local_rows = rows // 8
+        reduced = self.pull.scratch[local_rows * 3584 : local_rows * (3584 + 7168)]
+        done = torch.cuda.Event()
+
+        def project_shared() -> None:
+            # Side-stream GEMMs starve beside the routed ones; run these in order.
+            self.join_gather(attention_gather)
+            shared = launch_gluon_latent_input_largem_shared_gfx950(
+                hidden_states,
+                packed_weight,
+                beta=beta,
+                linear_beta=linear_beta,
+                warm_variants=is_warming_up(),
+            )
+            published = self._publish_projection(shared, down_weight, shared_out)
+            if published is None:
+                raise RuntimeError("the large-M GEMM declined a validated projection")
+            self._launch_published_scatter(
+                published, shared_out, None, reduced.view(local_rows, 7168), False
+            )
+            done.record(self.scatter_stream)
+
+        return (
+            (full[0], full[1]),
+            full[3],
+            full[2],
+            _ReducingMoeShared(shared_out, done),
+            between_package_prefill_stages(project_shared),
+        )
+
+    def _can_publish(self, out: torch.Tensor, weight: torch.Tensor, width: int) -> bool:
+        """Whether ``_publish_projection`` takes a ``width``-wide activation into ``out``."""
+        rows = out.shape[0] if out.ndim == 2 else 0
+        if (
+            not current_platform().is_cdna4
+            or torch.cuda.is_current_stream_capturing()
+            or rows < PUBLISHED_MIN_ROWS
+            or rows % 8
+            or rows > self.output.shape[0]
+            or out.shape[1] != 7168
+            or out.dtype != torch.bfloat16
+            or not out.is_contiguous()
+            or weight.shape != (7168, width)
+            or weight.dtype != out.dtype
+            or weight.device != out.device
+        ):
+            return False
+        from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.largem import (
+            supports_gluon_mm_a16w16_prefill_gfx950,
+        )
+
+        return bool(supports_gluon_mm_a16w16_prefill_gfx950(rows, 7168, width))
 
     def gather_moe_inputs(self, rows: int) -> None:
         """Push every rank's filled ``moe_input_views`` shard to all peers.
@@ -1628,7 +1985,7 @@ class IrisAllReduceShardedState:
             self.moe_input_scale,
             self.moe_input_ids,
             self.moe_input_weights.view(torch.int32),
-            self.gather_flags,
+            self.moe_input_gather_flags,
             *self.heap_bases,
             RANK=self.rank,
             DATA_WORDS=local_rows * MOE_INPUT_DATA_BYTES // 4,
@@ -1743,9 +2100,9 @@ class IrisAllReduceShardedState:
         projects its own mixed rows while the activation gathers. A replicated
         weight (``gather_next_projection``, the MLA q_a/kv_a rows) is applied
         to the own rows only and the projection gathers into borrowed storage.
-        A column-sharded weight (the KDA input projection) then projects the
-        other rows once they arrive, with the large-M GEMM, into new storage;
-        that needs the rows to tile by ``8 * 256``. ``shared_reduced`` (from
+        A column-sharded weight (the KDA input projection) projects every row
+        tile with the large-M GEMM as the gather lands it, into new storage,
+        for the row counts ``projects_next_rows`` takes. ``shared_reduced`` (from
         ``project_moe_shared``) already reduces the shared rows.
         """
         self.join_moe_shared(shared_reduced, shared_partial)
@@ -1802,7 +2159,7 @@ class IrisAllReduceShardedState:
                     or rows > self.qkv_output.shape[0]
                 )
             )
-            or (not gather_next_projection and rows % (8 * _LARGEM_ROW_TILE))
+            or (not gather_next_projection and not self.projects_next_rows(rows))
         ):
             return None
         protected = (
@@ -1923,7 +2280,13 @@ class IrisAllReduceShardedState:
         """
         local_rows = projected.shape[0]
         res_weight, rms_weight, out_norm_weight = weights
-        mixed = torch.empty_like(projected)
+        if gather_next_projection:
+            mixed = torch.empty_like(projected)
+        else:
+            # The mix lands in this rank's rows of the output, where peers
+            # pull it.
+            first_row = self.rank * local_rows
+            mixed = output[first_row : first_row + local_rows]
         k3moe_residual_mix_rows[(_MIX_ROWS_PROGRAMS,)](
             projected,
             shared,
@@ -1948,6 +2311,38 @@ class IrisAllReduceShardedState:
         )
         main = torch.cuda.current_stream(mixed.device)
         side = self._gather_side_stream(mixed.device)
+        rows = local_rows * 8
+        if not gather_next_projection:
+            from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.largem import (
+                LARGEM_NUM_XCDS,
+                launch_gluon_mm_a16w16_prefill_wait_rows_gfx950,
+            )
+
+            # Launched first, so the projection's waiting programs never hold
+            # the CUs the gather needs.
+            pending = self._pull_gather(mixed, output, side)
+            out = torch.empty(
+                (rows, next_weight.shape[0]), device=mixed.device, dtype=mixed.dtype
+            )
+            # Each persistent program holds a whole CU; leave the gather its own.
+            cus = torch.cuda.get_device_properties(mixed.device).multi_processor_count
+            programs = (cus - SIDE_GATHER_PROGRAMS) // LARGEM_NUM_XCDS * LARGEM_NUM_XCDS
+            # Projects each row tile of every owner as the gather lands it,
+            # this rank's own tiles first.
+            launch_gluon_mm_a16w16_prefill_wait_rows_gfx950(
+                output,
+                next_weight,
+                out,
+                self.gather_counters,
+                num_sources=8,
+                first_source=self.rank,
+                ready_target=pending.target,
+                num_programs=programs,
+            )
+            main.wait_stream(side)
+            return out
+        # The MLA q_a/kv_a rows project only this rank's rows, so no GEMM
+        # takes gathered tiles as they land: the push gather serves them.
         side.wait_stream(main)
         with torch.cuda.stream(side):
             iris_k3attn_push_gather[(SIDE_GATHER_PROGRAMS,)](
@@ -1964,34 +2359,6 @@ class IrisAllReduceShardedState:
                 WAIT_STORES=self._arch.wait_stores,
             )
         mixed.record_stream(side)
-        rows = local_rows * 8
-        if not gather_next_projection:
-            from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.largem import (
-                launch_gluon_mm_a16w16_prefill_gfx950,
-                launch_gluon_mm_a16w16_prefill_skip_rows_gfx950,
-            )
-
-            first_row = self.rank * local_rows
-            out = torch.empty(
-                (rows, next_weight.shape[0]), device=mixed.device, dtype=mixed.dtype
-            )
-            own = launch_gluon_mm_a16w16_prefill_gfx950(
-                mixed,
-                next_weight,
-                mixed.dtype,
-                out=out[first_row : first_row + local_rows],
-            )
-            main.wait_stream(side)
-            others = launch_gluon_mm_a16w16_prefill_skip_rows_gfx950(
-                output,
-                next_weight,
-                out,
-                skip_start=first_row,
-                skip_rows=local_rows,
-            )
-            if own is None or others is None:
-                raise RuntimeError("the large-M GEMM declined a validated projection")
-            return out
         qkv_rows = torch.nn.functional.linear(mixed, next_weight)
         main.wait_stream(side)
         qkv = self.qkv_output[:rows]
@@ -2024,7 +2391,11 @@ class IrisAllReduceShardedState:
         num_valid_blocks: int,
         fuse_mix: bool,
     ) -> _PendingGather:
-        """Mix the owned rows locally, then push them to every peer on a side stream."""
+        """Mix the owned rows locally, then push them to every peer on a side stream.
+
+        The push, not ``_pull_gather``: it finishes before the MoE's sort and
+        gate/up kernels, which the pull's longer local stores slowed (measured).
+        """
         from tokenspeed_kernel.ops.residual import attn_res_fwd
 
         res_weight, rms_weight, out_norm_weight = weights
@@ -2083,7 +2454,54 @@ class IrisAllReduceShardedState:
         mixed.record_stream(side)
         done = torch.cuda.Event()
         done.record(side)
-        return _PendingGather(mixed, output, done)
+        return _PendingGather(mixed, output, done, None)
+
+    def _pull_gather(
+        self,
+        own_rows: torch.Tensor,
+        output: torch.Tensor,
+        side: torch.cuda.Stream,
+    ) -> _PendingGather:
+        """Gather every rank's ``own_rows`` into ``output`` on ``side``.
+
+        ``output`` is a leading view of the symmetric ``self.output``;
+        ``own_rows`` may already be this rank's rows of it. ``side`` starts
+        after the calling stream's work so far; join the returned gather
+        (``join_gather``) before reading rows of other ranks, or read each row
+        tile once its ``gather_counters`` entry reaches the returned target.
+        """
+        local_rows = own_rows.shape[0]
+        first_row = self.rank * local_rows
+        copy_own = own_rows.data_ptr() != output[first_row].data_ptr()
+        main = torch.cuda.current_stream(own_rows.device)
+        # On the calling stream, which ran every reader of the last gather's
+        # counts and which a reader of this gather's must follow.
+        self.gather_counters.zero_()
+        side.wait_stream(main)
+        with torch.cuda.stream(side):
+            iris_k3_pull_gather_rows[(SIDE_GATHER_PROGRAMS,)](
+                own_rows,
+                output,
+                self.gather_counters,
+                self.pull_gather_flags,
+                *self.heap_bases,
+                RANK=self.rank,
+                LOCAL_ROWS=local_rows,
+                WIDTH=output.shape[1],
+                TILE_ROWS=_LARGEM_ROW_TILE,
+                MAX_TILES=self.gather_counters.numel() // 8,
+                COPY_OWN=copy_own,
+                BLOCK_ELEMENTS=2048,
+                NUM_PROGRAMS=SIDE_GATHER_PROGRAMS,
+                NUM_WARPS=4,
+                num_warps=4,
+                WAIT_STORES=self._arch.wait_stores,
+            )
+        if copy_own and side is not main:
+            own_rows.record_stream(side)
+        done = torch.cuda.Event()
+        done.record(side)
+        return _PendingGather(own_rows, output, done, SIDE_GATHER_PROGRAMS)
 
     def gather_prefill_topk(
         self, selection: torch.Tensor, lens: torch.Tensor
@@ -2192,6 +2610,10 @@ class IrisAllReduceShardedState:
                 TARGET_1=published.targets[1],
                 TARGET_2=published.targets[2],
                 TARGET_3=published.targets[3],
+                TARGET_4=published.targets[4],
+                TARGET_5=published.targets[5],
+                TARGET_6=published.targets[6],
+                TARGET_7=published.targets[7],
                 TILE_ROWS=_LARGEM_ROW_TILE,
                 BLOCK_ELEMENTS=2048,
                 NUM_PROGRAMS=PUBLISHED_SCATTER_PROGRAMS,

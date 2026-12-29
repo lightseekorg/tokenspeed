@@ -51,7 +51,7 @@ Layout contract:
 from __future__ import annotations
 
 import torch
-from tokenspeed_kernel_amd._triton import cdna4_async_copy, gl, gluon, triton
+from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.moe.fp16._grid import get_pids
 
 
@@ -202,15 +202,19 @@ def gluon_bf16_moe_stage1_kernel(
         smem_bg.index(0).store(gl.load(b_base + b_off_gate).to(gl.bfloat16))
         smem_bu.index(0).store(gl.load(b_base + b_off_up).to(gl.bfloat16))
     else:
-        cdna4_async_copy.buffer_load_to_shared(
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
             smem_a.index(0), a_base, a_offsets, mask=token_mask[:, None]
         )
     if CHANNEL_FP8:
         pass
     elif WEIGHT_FP8:
         if FP8_ASYNC:
-            cdna4_async_copy.buffer_load_to_shared(smem_bg.index(0), b_base, b_off_gate)
-            cdna4_async_copy.buffer_load_to_shared(smem_bu.index(0), b_base, b_off_up)
+            gl.amd.cdna4.async_copy.buffer_load_to_shared(
+                smem_bg.index(0), b_base, b_off_gate
+            )
+            gl.amd.cdna4.async_copy.buffer_load_to_shared(
+                smem_bu.index(0), b_base, b_off_up
+            )
         else:
             scale_n = (pid_n * BLOCK_N) // 128
             scale_bg = gl.load(
@@ -226,9 +230,13 @@ def gluon_bf16_moe_stage1_kernel(
             smem_bg.index(0).store((bg_fp8.to(gl.float32) * scale_bg).to(gl.bfloat16))
             smem_bu.index(0).store((bu_fp8.to(gl.float32) * scale_bu).to(gl.bfloat16))
     else:
-        cdna4_async_copy.buffer_load_to_shared(smem_bg.index(0), b_base, b_off_gate)
-        cdna4_async_copy.buffer_load_to_shared(smem_bu.index(0), b_base, b_off_up)
-    cdna4_async_copy.commit_group()
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
+            smem_bg.index(0), b_base, b_off_gate
+        )
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(
+            smem_bu.index(0), b_base, b_off_up
+        )
+    gl.amd.cdna4.async_copy.commit_group()
     a_base += BLOCK_K * stride_ak
     b_base += BLOCK_K * stride_bk
 
@@ -242,17 +250,17 @@ def gluon_bf16_moe_stage1_kernel(
             smem_bg.index(g_idx).store(gl.load(b_base + b_off_gate).to(gl.bfloat16))
             smem_bu.index(g_idx).store(gl.load(b_base + b_off_up).to(gl.bfloat16))
         else:
-            cdna4_async_copy.buffer_load_to_shared(
+            gl.amd.cdna4.async_copy.buffer_load_to_shared(
                 smem_a.index(g_idx), a_base, a_offsets, mask=token_mask[:, None]
             )
         if CHANNEL_FP8:
             pass
         elif WEIGHT_FP8:
             if FP8_ASYNC:
-                cdna4_async_copy.buffer_load_to_shared(
+                gl.amd.cdna4.async_copy.buffer_load_to_shared(
                     smem_bg.index(g_idx), b_base, b_off_gate
                 )
-                cdna4_async_copy.buffer_load_to_shared(
+                gl.amd.cdna4.async_copy.buffer_load_to_shared(
                     smem_bu.index(g_idx), b_base, b_off_up
                 )
             else:
@@ -279,14 +287,14 @@ def gluon_bf16_moe_stage1_kernel(
                     (bu_fp8.to(gl.float32) * scale_bu).to(gl.bfloat16)
                 )
         else:
-            cdna4_async_copy.buffer_load_to_shared(
+            gl.amd.cdna4.async_copy.buffer_load_to_shared(
                 smem_bg.index(g_idx), b_base, b_off_gate
             )
-            cdna4_async_copy.buffer_load_to_shared(
+            gl.amd.cdna4.async_copy.buffer_load_to_shared(
                 smem_bu.index(g_idx), b_base, b_off_up
             )
-        cdna4_async_copy.commit_group()
-        cdna4_async_copy.wait_group(1)
+        gl.amd.cdna4.async_copy.commit_group()
+        gl.amd.cdna4.async_copy.wait_group(1)
 
         a = smem_a.index(l_idx).load(dot_a_layout)
         if WEIGHT_FP8 and FP8_ASYNC:
@@ -322,7 +330,7 @@ def gluon_bf16_moe_stage1_kernel(
         b_base += BLOCK_K * stride_bk
 
     # ---- Epilogue: drain the last buffer -------------------------------
-    cdna4_async_copy.wait_group(0)
+    gl.amd.cdna4.async_copy.wait_group(0)
     l_idx = (num_k - 1) % 2
     a = smem_a.index(l_idx).load(dot_a_layout)
     if WEIGHT_FP8 and FP8_ASYNC:

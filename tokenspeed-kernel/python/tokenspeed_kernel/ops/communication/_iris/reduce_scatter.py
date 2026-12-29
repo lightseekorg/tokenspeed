@@ -52,15 +52,21 @@ def iris_pull_reduce_scatter(
     Sum input_ptr's [ROWS, WIDTH] partials in FP32 and write a BF16 shard of
     ceil(ROWS / WORLD_SIZE) rows to output_ptr on each rank, zeroing the padding.
     ready_flags publish the inputs; EXIT_BARRIER waits for peer reads to finish.
-    PRODUCER_WRITES_THROUGH requires WIDTH=4096 and EXIT_BARRIER; ordinary
-    producers publish with release ordering and support the caller's width.
+    Without it a peer may still read input_ptr after this launch returns, so
+    the caller must not write it before the group's next collective has
+    passed its entry wait.
+    PRODUCER_WRITES_THROUGH requires WIDTH=4096; ordinary producers publish
+    with release ordering and support the caller's width.
     INT8_BLOCK16: input_ptr holds the contributions' INT8 codes and
     scales_ptr their block-16 scales (payload.py); each element is decoded to
     BF16 before the same FP32 sum. Otherwise scales_ptr is unused.
     """
     WORLD_SIZE: gl.constexpr = len(heaps)
     if PRODUCER_WRITES_THROUGH:
-        gl.static_assert(EXIT_BARRIER and WIDTH == 4096)
+        # The publication does not depend on the exit: a write-through producer
+        # drained its stores before this launch, so the entry flag store needs
+        # no release. Reuse of input_ptr is the exit's (or the caller's) concern.
+        gl.static_assert(WIDTH == 4096)
     inputs = _iris_peer_pointers(input_ptr, heaps, RANK)
     if INT8_BLOCK16:
         scales = _iris_peer_pointers(scales_ptr, heaps, RANK)

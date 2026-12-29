@@ -44,26 +44,23 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from tokenspeed.runtime.cache.l3.identity import L3_RUNTIME_COMPAT
+
 if TYPE_CHECKING:
     from tokenspeed_engine.scheduler import PeerConfig
 
     from tokenspeed.runtime.cache.host_storage import HostCacheStorage
     from tokenspeed.runtime.cache.transfer.layout import CacheGroupLayout
+    from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
     from tokenspeed.runtime.plugins.registry import PeerHostRegionPlanner
 
-# A holder holds at most this many leases (soft and hard pins) at once.
+# Maximum number of offers pinned at once on each holder member.
 MAX_LEASES = 4096
-# How long a lookup's soft pin keeps the holder's blocks warm: long enough
-# for the reader to admit the request and ask for the hard pin.
-SOFT_PIN_S = 2.0
-# How long a hard pin holds the blocks: the reader's reads end, or fail at
-# their deadline, long before.
-HARD_PIN_S = 30.0
 # A reader whose read failed holds the landing's blocks this long before
 # reusing them, so an in-flight READ cannot land in another request's block.
 QUARANTINE_S = 5.0
-# A holder forgets a lease's record this long after its last request.
-RECORD_LIFETIME_S = HARD_PIN_S + 30.0
+# Kept for the engine host's settings API. Registered offers use their own deadlines.
+RECORD_LIFETIME_S = 60.0
 # How long a holder may take to push its Disk pages into a reader's landing
 # (docs/rfcs/0006-disk-tier.md); it posts no write past it, and a reader
 # that stops waiting cancels the push first.
@@ -145,17 +142,11 @@ def peer_scheduler_config(
             f"peer answer_timeout_ms must be positive, got {answer_timeout_ms}"
         )
     answer_timeout_s = answer_timeout_ms / 1000.0
-    soft_pin_s = min(
-        HARD_PIN_S,
-        max(SOFT_PIN_S, (2.0 if is_reader else 4.0) * answer_timeout_s + 2.0),
-    )
     host_ready_s = max(HOST_READY_S, answer_timeout_s + 5.0)
     return PeerConfig(
         name=name,
         incarnation=incarnation,
         max_leases=MAX_LEASES,
-        soft_pin_us=int(soft_pin_s * 1e6),
-        hard_pin_us=int(HARD_PIN_S * 1e6),
         lookup_timeout_us=answer_timeout_ms * 1000,
         min_fetch_tokens=min_fetch_tokens,
         landing_tier=PeerLandingTier.Host if is_reader else PeerLandingTier.Device,
@@ -351,10 +342,11 @@ class PeerSharingSettings:
             weight version is read.
         weight_version: The weight version the namespace starts at; a
             flushed weight update moves it.
+        preconnect: Warm links on KV resume before publishing the new layout.
         answer_timeout_s: How long a landing waits for each answer.
         quarantine_s: How long a failed landing's blocks stay unused.
         push_timeout_s: How long a holder may take to push its Disk pages.
-        record_lifetime_s: How long a holder keeps a lease's record.
+        record_lifetime_s: Legacy value passed to the host for compatibility.
         library: The transfer engine library.
         local_ip: The address the transfer engine starts on.
         push_host: The host other replicas reach this rank's push endpoint
@@ -371,6 +363,7 @@ class PeerSharingSettings:
     incarnation: int
     deployment_id: str
     weight_version: str
+    preconnect: bool
     answer_timeout_s: float
     quarantine_s: float
     push_timeout_s: float
@@ -383,6 +376,52 @@ class PeerSharingSettings:
     geometry: PeerGeometry
     semantic_id: bytes = b""
     source_role: str = ""
+
+
+def _resident_model_config(config: PretrainedConfig) -> dict:
+    """Snapshot the effective model settings separately from checkpoint provenance."""
+    values = config.to_dict()
+    configs = [values]
+    while configs:
+        fields = configs.pop()
+        fields.pop("_name_or_path", None)
+        fields.pop("transformers_version", None)
+        configs.extend(
+            value
+            for value in fields.values()
+            if isinstance(value, dict) and "model_type" in value
+        )
+    return values
+
+
+def remappable_peer_state_abi(
+    recipe_abi: dict | None,
+    *,
+    ordinary_layout: str | None,
+    target_config: PretrainedConfig,
+    draft_config: PretrainedConfig | None,
+) -> dict:
+    """Bind the recipe layout to the configurations used to construct the resident models."""
+    abi = dict(recipe_abi or {})
+    draft = abi.pop("draft", None)
+    if not abi and ordinary_layout:
+        abi["same_layout"] = ordinary_layout
+    if not abi:
+        raise ValueError("Peer memory saver requires a versioned cache state ABI")
+    # A weight reload replaces tensors, but keeps startup state such as RoPE.
+    abi["target_config"] = _resident_model_config(target_config)
+    if draft_config is not None:
+        checkpoint = draft.get("checkpoint") if isinstance(draft, dict) else None
+        # The recipe identifies the weights it actually loaded and owns the
+        # encoding of that immutable identity and its layout fields.
+        if not isinstance(checkpoint, str) or not checkpoint.strip() or len(draft) < 2:
+            raise ValueError(
+                "Peer memory saver requires the loaded draft checkpoint and layout"
+            )
+        abi["draft"] = draft
+        abi["draft_config"] = _resident_model_config(draft_config)
+    abi["requires_explicit_peer_read_retirement"] = True
+    return abi
 
 
 def peer_semantic_id(
@@ -403,6 +442,7 @@ def peer_semantic_id(
         return b""
     identity = {
         "format": 2,
+        "runtime_compat": L3_RUNTIME_COMPAT,
         "model": model_namespace,
         "revision": revision if pinned else "",
         "weight_version": version,

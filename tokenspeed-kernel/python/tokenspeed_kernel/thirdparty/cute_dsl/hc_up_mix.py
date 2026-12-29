@@ -117,17 +117,25 @@ def mix_epilogue(
 
 
 class HcUpMixKernel:
-    """SM107 HC4/H2560/R320: 2-CTA M256/N256/K64 Up GEMM and Mix.
+    """2-CTA M256/N256/K64 Up GEMM and Mix for SM100/SM103/SM107.
 
+    Supports HC4 with H2048/R256 and H2560/R320.
     Adapted from CUTLASS dense_gemm_persistent.py (CuTe DSL 4.8).
-    Five A/B stages and two independent X slots use about 288 KiB per CTA;
-    this configuration exceeds Blackwell's shared-memory capacity. Four
+    Two independent X slots (~128 KiB) plus ``num_ab_stage`` A/B stages
+    (32 KiB each) use ~288 KiB per CTA at 5 stages (SM107) and ~224 KiB at
+    3 stages (SM100/SM103, fitting their 227 KiB dynamic SMEM limit). Four
     epilogue warps consume two accumulator slots, alongside one MMA warp and
     independent A/B and X TMA warps. Packing groups 64 columns from each branch
     so every GEMM tile produces complete four-branch Mix outputs.
     """
 
-    def __init__(self, *, use_pdl: bool):
+    def __init__(
+        self,
+        *,
+        use_pdl: bool,
+        hidden_size: int,
+        num_ab_stage: int,
+    ):
         self.use_pdl = use_pdl
         self.acc_dtype = cutlass.Float32
         self.use_2cta_instrs = True
@@ -136,7 +144,7 @@ class HcUpMixKernel:
         self.raster_along = "m"
         self.mma_tiler = (256, 256, 64)
         self.hc_count = 4
-        self.hidden_size = 2560
+        self.hidden_size = int(hidden_size)
         # Each CTA loads one X plane per branch for its share of the GEMM tile.
         self.x_tile = (
             self.mma_tiler[0] // self.cluster_shape_mn[0],
@@ -151,7 +159,7 @@ class HcUpMixKernel:
         self.x_tma_warp_id = 6
         self.num_x_stage = 2
         self.num_acc_stage = 2
-        self.num_ab_stage = 5
+        self.num_ab_stage = int(num_ab_stage)
         self.threads_per_cta = 224
         self.epilog_sync_bar_id = 1
         self.tmem_alloc_sync_bar_id = 2

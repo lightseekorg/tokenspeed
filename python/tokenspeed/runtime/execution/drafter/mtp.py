@@ -70,6 +70,7 @@ A draft model served by this drafter implements:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import torch
@@ -88,6 +89,7 @@ from tokenspeed.runtime.execution.forward_batch_info import (
 )
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
+from tokenspeed.runtime.execution.slot_state import pack_slot_rows
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 if TYPE_CHECKING:
@@ -380,8 +382,10 @@ class Mtp(HiddenStateDrafter):
         # page_table is batch-ordered and may have fewer rows than the
         # request-pool indices used to address these persistent stashes.
         request_pool_rows = self.runtime_states.valid_cache_lengths.shape[0]
-        self._stash_tokens_buf = torch.zeros(
+        self._stash_admissions: list[int | None] = [None] * request_pool_rows
+        self._stash_tokens_buf = torch.full(
             (request_pool_rows, self._stash_width),
+            -1,
             dtype=torch.int32,
             device=self.device,
         )
@@ -405,6 +409,47 @@ class Mtp(HiddenStateDrafter):
         return [global_num_tokens] * self.spec_num_steps
 
     @override
+    def prepare_request_state(
+        self,
+        admission_ids: Sequence[int],
+        request_pool_indices: Sequence[int],
+        num_extends: int,
+    ) -> None:
+        """A new owner starts with no local history, including after a prefix hit."""
+        del num_extends
+        for admission, slot in zip(admission_ids, request_pool_indices, strict=True):
+            if self._stash_admissions[slot] != admission:
+                self._stash_tokens_buf[slot].fill_(-1)
+                self._stash_hidden_buf[slot].zero_()
+                self._stash_admissions[slot] = admission
+
+    @override
+    def export_slot_state(
+        self, slot: int, out: torch.Tensor, stream, *, admission_id: int
+    ) -> None:
+        if self._stash_admissions[slot] != admission_id:
+            # A remote admission can be retracted before its first forward.
+            # Fill the host image directly, without touching the old GPU row.
+            ids, hidden = self.slot_state_rows(slot)
+            pack_slot_rows(
+                [
+                    torch.full_like(ids, -1, device="cpu"),
+                    torch.zeros_like(hidden, device="cpu"),
+                ],
+                out,
+                None,
+            )
+            return
+        super().export_slot_state(slot, out, stream, admission_id=admission_id)
+
+    @override
+    def import_slot_state(
+        self, slot: int, src: torch.Tensor, stream, *, admission_id: int
+    ) -> None:
+        super().import_slot_state(slot, src, stream, admission_id=admission_id)
+        self._stash_admissions[slot] = admission_id
+
+    @override
     def slot_state_rows(self, slot: int) -> list[torch.Tensor]:
         # The stash is a forward by-product (the target hiddens one position
         # behind the last k-1 committed ids); recomputing it needs an extend.
@@ -425,15 +470,10 @@ class Mtp(HiddenStateDrafter):
         the SAME k rows per request, ending at the committed frontier
         (= vc + accept); nothing advances between depths.
 
-        Every row's input is a committed token or a fresh draft, so each
-        depth rewrites its provisional tail slots (KV / sconv rows written
-        last round from since-rejected drafts) with exact values in place;
-        depth 0 re-runs purely to regenerate chain hiddens for depth 1.
-        Row count and sample gather are static — only the anchor moves
-        (positions, cache locs and backend metadata shift by accept - k),
-        all in-graph tensor math, no host syncs. Sub-k prompts clamp at
-        position 0: wrong-shift rewrites bounded to prompts shorter than
-        k-1 tokens, draft-quality-only.
+        Rows with local target hiddens repair provisional draft KV. An
+        unavailable prefix (remote prefill, cache hit or short prompt) stays
+        in the fixed-width graph as padding and cannot overwrite cached KV.
+        Depth 0 regenerates the hidden inputs to depth 1.
         """
         if draft_input.query_shard is not None and draft_input.query_shard.size > 1:
             raise RuntimeError(
@@ -455,7 +495,7 @@ class Mtp(HiddenStateDrafter):
         # Every depth rewrites the same re-anchored k-window ending at the
         # committed frontier; publish it once, the model fetches per step.
         self.attn_backend.publish_draft_step_locations(
-            cache_start=(frontier - k).clamp_min(0),
+            cache_start=frontier - k,
             num_tokens=k,
         )
         self.attn_backend.update_draft_forward_metadata(frontier)
@@ -468,6 +508,9 @@ class Mtp(HiddenStateDrafter):
             accept_lengths,
             self._stash_tokens_buf[slot],
         ).view(bs, k)
+        # Keep -1 in the rolling stash until a fresh pair replaces it. Only
+        # the embedding lookup needs a valid token for these padding rows.
+        self.attn_backend.mask_draft_write_locations(window_ids.reshape(-1) < 0)
         spliced_hidden = _frontier_hidden_splice(
             self._stash_hidden_buf[slot],
             draft_input.base_out_hidden_states.view(bs, k, -1),
@@ -476,7 +519,7 @@ class Mtp(HiddenStateDrafter):
         prev_hidden = spliced_hidden
         for d in range(self.spec_num_steps):
             if d == 0:
-                input_ids = window_ids
+                input_ids = window_ids.clamp_min(0)
             else:
                 input_ids = torch.cat(
                     [input_ids[:, 1:], next_tokens[:, d : d + 1]], dim=1

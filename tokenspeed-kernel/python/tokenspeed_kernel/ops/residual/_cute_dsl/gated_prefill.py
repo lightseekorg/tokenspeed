@@ -29,7 +29,7 @@ from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 _MODE = "gated_residual_prefill"
 _NAME = "cute_dsl_gated_residual_prefill"
 _SIGNATURE = format_signature(residual=dense_tensor_format(torch.bfloat16))
-_ARCH = ArchVersion(10, 7)
+_SUPPORTED_CAPABILITIES = frozenset({(10, 0), (10, 3), (10, 7)})
 _BRANCHES = 4
 _SUPPORTED_RANKS = (256, 320)
 
@@ -43,7 +43,7 @@ def _enabled_on(device: torch.device) -> bool:
     return (
         resolve_kernel_override("residual", _MODE, None) == _NAME
         and device.type == "cuda"
-        and torch.cuda.get_device_capability(device) == (10, 7)
+        and torch.cuda.get_device_capability(device) in _SUPPORTED_CAPABILITIES
     )
 
 
@@ -99,7 +99,7 @@ def try_gated_residual_prefill(
     rank = up_weight.shape[1]
     # At small row counts the first projection needs enough work and four-way
     # split-K: each part gets an even number of 64-column tiles.
-    min_rows = 1536 if hidden >= 2560 and hidden % 512 == 0 else 3072
+    min_rows = 1536 if hidden >= 2048 and hidden % 512 == 0 else 3072
     if (
         rows < min_rows
         or rank not in _SUPPORTED_RANKS
@@ -156,7 +156,9 @@ def try_gated_residual_prefill(
     name=_NAME,
     solution="cute_dsl",
     capability=CapabilityRequirement(
-        vendors=frozenset({"nvidia"}), min_arch_version=_ARCH, max_arch_version=_ARCH
+        vendors=frozenset({"nvidia"}),
+        min_arch_version=ArchVersion(10, 0),
+        max_arch_version=ArchVersion(10, 7),
     ),
     signatures=frozenset({_SIGNATURE}),
     priority=Priority.SPECIALIZED,

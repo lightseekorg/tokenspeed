@@ -39,6 +39,7 @@ device-side graph launch.
 
 from __future__ import annotations
 
+import functools
 import struct
 
 import torch
@@ -493,6 +494,19 @@ def _check_decision(depth: int, tree_depth: int, work_deltas: torch.Tensor, n: i
         raise ValueError(f"eagle_harness: work deltas must be contiguous [{n}]")
 
 
+def _has_verify_cap(state: torch.Tensor) -> bool:
+    """Whether the int32 policy ``state`` holds the verify cap word: a
+    ``NUM_STATE``-word state does; a ``NUM_STATE - 1``-word one (laid out
+    before the cap) runs uncapped, its word past the end never read."""
+    if state.numel() not in (_policy.NUM_STATE - 1, _policy.NUM_STATE):
+        raise ValueError(
+            f"eagle_harness: policy state must hold {_policy.NUM_STATE} int32 "
+            f"scalars ({_policy.NUM_STATE - 1} without the verify cap), not "
+            f"{state.numel()}"
+        )
+    return state.numel() == _policy.NUM_STATE
+
+
 def _f64_bits(value: float) -> int:
     """A double as the int64 of its bits (Triton would pass a float as fp32)."""
     return struct.unpack("<q", struct.pack("<d", value))[0]
@@ -532,10 +546,12 @@ def triton_eagle_harness_policy_begin_round(
     ``sampled`` (bool ``[1]``).
 
     Increments ``seq`` (int64 ``[1]``), clears the round's scalars of
-    ``state`` (int32) and the ``[4, depth + 1]`` int32 ``slots`` (width,
-    cumu_start, work_size, go per depth), writes depth 0's slots, takes
-    depth 0's decision and writes depth 1's, publishing ``go_host[1]``
-    (pinned int64 ``[depth + 1]``, ``(seq << 1) | go``). A chain round whose
+    ``state`` (int32 ``[22]``; a ``[21]`` state, laid out before the verify
+    cap word, runs uncapped as do the other policy ops on it) and the ``[4,
+    depth + 1]`` int32 ``slots`` (width, cumu_start, work_size, go per
+    depth), writes depth 0's slots, takes depth 0's decision and writes
+    depth 1's, publishing ``go_host[1]`` (pinned int64 ``[depth + 1]``,
+    ``(seq << 1) | go``). A chain round whose
     ``batch_table`` row holds a width table width ``W`` instead writes
     every depth's slots (depths 1..W-2 draft) and go flags up to
     ``go_host[max(W - 1, 2)]``, and verifies ``min(W, verify_num)`` nodes.
@@ -588,8 +604,14 @@ def triton_eagle_harness_policy_begin_round(
         CHAIN=chain,
         DEPTH_PAD=triton.next_power_of_2(tree_depth + 1),
         COPY_PAD=triton.next_power_of_2(copy),
+        HAS_VERIFY_CAP=_has_verify_cap(state),
         **_EXACT,
     )
+
+
+# The tree-round ops bound a round's verify width by the state's verify cap
+# (eagle_harness_policy_verify_cap_supported).
+triton_eagle_harness_policy_begin_round.verify_cap = True
 
 
 @register_kernel(
@@ -649,8 +671,12 @@ def triton_eagle_harness_policy_decide_tree(
         NODE_TOP_K=node_top_k,
         TREE_DEPTH=tree_depth,
         CHAIN=False,
+        HAS_VERIFY_CAP=_has_verify_cap(state),
         **_EXACT,
     )
+
+
+triton_eagle_harness_policy_decide_tree.verify_cap = True
 
 
 @register_kernel(
@@ -703,6 +729,7 @@ def triton_eagle_harness_policy_decide_chain(
         NODE_TOP_K=1,
         TREE_DEPTH=tree_depth,
         CHAIN=True,
+        HAS_VERIFY_CAP=_has_verify_cap(state),
         **_EXACT,
     )
 
@@ -728,22 +755,41 @@ def triton_eagle_harness_policy_select_verify(
     verify_f64: torch.Tensor,
     tree_depth: int,
     exec_mode: int,
+    seq: torch.Tensor | None = None,
+    verify_host: torch.Tensor | None = None,
 ) -> None:
     """A tree round's cumulative ranked scores and verify width.
 
     The scores of ``t = top_scores[:live rows, :verify count]`` (fp32, unit
-    column stride, at most 32 rows and 64 columns) are the inclusive prefix
-    sums of its column means, or of ``t`` flattened row-major for a flat
-    round, in fp32 with one rounding per operation in this order:
+    column stride, at most 256 rows (32 on 32-wide wavefronts) and 64
+    columns) are the inclusive prefix sums of its column means, or of ``t``
+    flattened row-major for a flat round, in fp32 with one rounding per
+    operation in this order (the column means are ROCm torch's
+    ``t.mean(dim=0)``, bit for bit). A flat round ranks the first
+    ``min(rows * cols, 2048)`` scores (the scan tile) and records that
+    ranked count; its batch is not always one request (it keeps the
+    ``tiny`` flag of the round that last compared), and only the first 64
+    scores size a verify:
 
-    * column means, ``cols > 1``: four accumulators per column, row ``k``
-      added in increasing ``k`` into accumulator ``k % 4``, combined as
-      ``((a0 + a1) + a2) + a3`` and multiplied by the fp32 quotient
-      ``cols / (rows * cols)``. One column: with ``w`` the largest power of
-      two ``<= rows``, lane ``i < w`` holds ``t[i] + t[i + w]`` (``+ 0`` when
-      ``i + w >= rows``), the 32 zero-padded lanes are summed as adjacent
-      pairs ``(2j, 2j + 1)`` five times, and the total is multiplied by the
-      same quotient (``1 / rows``);
+    * column means, ``cols > 1``: torch's reduction block for ``cols``
+      outputs (vectorized by ``v = 4`` when ``cols % 4 == 0``, else ``v =
+      1``; ``m = 512 / v`` threads) is ``bw = min(last_pow2(cols / v),
+      64)`` wide and ``bh = min(last_pow2(rows) (m when rows >= m), m /
+      bw)`` high; it splits the rows over ``s = bh`` threads when ``rows >=
+      16 bh`` or ``rows >= 256``, else ``s = 1``. Thread ``y < s`` adds rows
+      ``y, y + s, ...`` (its ``j``-th into accumulator ``j % 4``), combines
+      ``((a0 + a1) + a2) + a3``, then the threads sum by a halving tree
+      (``p[y] += p[y + h]`` for ``h = s / 2, ..., 1``); the total is
+      multiplied by the fp32 quotient ``cols / (rows * cols)``.
+    * one column: below 128 rows, with ``w = min(last_pow2(rows), 64)``,
+      lane ``i < w`` holds ``t[i] + t[i + w]`` (``+ 0`` past the rows);
+      from 128 rows, with ``g = rows // 4`` groups of four and ``w =
+      min(last_pow2(g), 64)``, lane ``i < w`` adds element ``k`` of groups
+      ``i`` and ``i + w`` (when ``< g``) into accumulator ``k``, the tail
+      element ``4 g + i`` (when ``< rows``) into accumulator 0, and combines
+      ``((a0 + a1) + a2) + a3``. The 64 zero-padded lanes are summed as
+      adjacent pairs ``(2j, 2j + 1)`` six times, and the total is
+      multiplied by the same quotient (``1 / rows``);
     * prefix sum: the values ``v`` (zero past the count) form one tile of
       128 lanes x 16 consecutive items (lane ``l`` holds ``v[16 l]`` to
       ``v[16 l + 15]``). Each lane sums its items left to right; an
@@ -764,19 +810,27 @@ def triton_eagle_harness_policy_select_verify(
     ``verify_f64`` hold per batch size and interval the tier and the
     stable / unstable thresholds; ``interval_i32`` the measured widths and
     ``interval_f64`` the cost deltas after the ``2 + 5 * tree_depth`` stop
-    columns. Grid: ``(1,)``.
+    columns. With ``verify_host`` (int64 ``[1]`` in mapped pinned host
+    memory) the width is also stored there write-through, as
+    ``(seq[0] << 8) | width`` with ``seq`` the int64 ``[1]`` round count of
+    the decisions' go flags. Grid: ``(1,)``.
     """
+    publish = verify_host is not None
+    if publish != (seq is not None):
+        raise ValueError("eagle_harness: verify_host and seq go together")
     if not (
         hist.size(1) <= _policy.MAX_HISTORY and recent.size(0) <= _policy.MAX_HISTORY
     ):
         raise ValueError("eagle_harness: verify history")
+    max_rows = _select_verify_max_rows()
     if not (
-        hist.size(0) <= _policy.RANK_MAX_ROWS
+        hist.size(0) <= max_rows
         and top_scores.size(1) <= _policy.RANK_MAX_COLS
         and top_scores.stride(1) == 1
     ):
         raise ValueError(
-            "eagle_harness: ranked scores: at most 32 rows and 64 unit-stride columns"
+            f"eagle_harness: ranked scores: at most {max_rows} rows and "
+            f"{_policy.RANK_MAX_COLS} unit-stride columns"
         )
     max_widths = interval_i32.size(2) - 1
     if max_widths > _policy.MAX_WIDTHS:
@@ -801,8 +855,34 @@ def triton_eagle_harness_policy_select_verify(
         2 + 5 * tree_depth,
         max_widths,
         exec_mode,
+        seq if publish else state,
+        verify_host if publish else state,
+        PUBLISH=publish,
+        HAS_VERIFY_CAP=_has_verify_cap(state),
         **_EXACT,
     )
+
+
+triton_eagle_harness_policy_select_verify.verify_cap = True
+
+
+@functools.cache
+def _select_verify_rows(device: int) -> int:
+    # torch sums one column over at most a wavefront's lanes: the kernel's 64
+    # lanes replicate it on 64-wide wavefronts (CDNA); on 32-wide ones every
+    # structure agrees only up to 32 rows.
+    if torch.cuda.get_device_properties(device).warp_size == 64:
+        return _policy.RANK_MAX_ROWS
+    return 32
+
+
+def _select_verify_max_rows() -> int:
+    """The most live rows (requests) the ranking replicates torch's order for
+    on the current device: the tree request cap (eagle_harness_policy_max_rows)."""
+    return _select_verify_rows(torch.cuda.current_device())
+
+
+triton_eagle_harness_policy_select_verify.max_rows = _select_verify_max_rows
 
 
 @register_kernel(
@@ -931,6 +1011,15 @@ def triton_eagle_harness_sample_children(
         HAS_WIDTH=width is not None,
         BLOCK_NC=triton.next_power_of_2(nc),
     )
+
+
+def _sample_children_max_rows() -> int:
+    """The most expanded rows ``eagle_harness_sample_children`` draws for in
+    one launch: its noise key packs the row into 10 bits."""
+    return _sampled.MAX_KEYED
+
+
+triton_eagle_harness_sample_children.max_rows = _sample_children_max_rows
 
 
 @register_kernel(

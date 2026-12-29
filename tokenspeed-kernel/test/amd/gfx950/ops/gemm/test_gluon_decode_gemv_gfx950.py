@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import pytest
 import torch
-from utils import assert_no_triton_compile, is_cdna4
+from utils import assert_no_triton_compile, assert_warmup_covers, is_cdna4
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
@@ -41,7 +41,9 @@ from tokenspeed_kernel.ops.layernorm import (  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.decode_gemv import (  # noqa: E402
     _PREFERRED_SHAPES,
     _ROWS_CONFIGS,
+    _rowcta_bf16_gemv_kernel,
     gluon_rowcta_bf16_gemv_gfx950,
+    gluon_rowcta_bf16_gemv_rows_gfx950,
 )
 from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.mm import (  # noqa: E402
     gluon_mm_a16w16_medium_gfx950,
@@ -204,6 +206,38 @@ def test_mm_routes_a_listed_single_row_through_the_rowcta_gemv() -> None:
     assert torch.equal(mm(x, weight), expected)
 
 
+# Qwen4-35B-A3B TP1 single-row projections (draft steps of one request):
+# GDN in_proj, attention QKV, GDN out_proj / o_proj (the K = 4096 rule),
+# PLE key/value, MTP fc, QSA indexer, MoE router and the LM head.
+@pytest.mark.parametrize(
+    ("n", "k"),
+    [
+        (12352, 2048),
+        (9216, 2048),
+        (2048, 4096),
+        (10240, 2048),
+        (2048, 2048),
+        (640, 2048),
+        (256, 2048),
+        (248320, 2048),
+    ],
+)
+def test_mm_routes_qwen4_single_rows_through_the_rowcta_gemv(n: int, k: int) -> None:
+    generator = torch.Generator(device="cuda").manual_seed(20261201 + n + k)
+    x = torch.randn((1, k), dtype=torch.bfloat16, device="cuda", generator=generator)
+    weight = (
+        torch.randn((n, k), dtype=torch.bfloat16, device="cuda", generator=generator)
+        / k**0.5
+    )
+    expected = torch.empty((1, n), dtype=torch.bfloat16, device="cuda")
+    gluon_rowcta_bf16_gemv_gfx950(x, weight, expected)
+    # One BF16 rounding of the FP32 sum.
+    torch.testing.assert_close(
+        expected.double(), x.double() @ weight.double().T, atol=1e-3, rtol=2**-8
+    )
+    assert torch.equal(mm(x, weight), expected)
+
+
 def test_qkvg_single_row_dispatch_and_graph_replay() -> None:
     torch.manual_seed(20261007)
     x = torch.randn((1, 8192), dtype=torch.bfloat16, device="cuda")
@@ -242,3 +276,38 @@ def test_muse_decode_projection_replay_and_tail_cache(k: int) -> None:
             torch.testing.assert_close(
                 out[:rows].float(), expected, atol=2e-5, rtol=2**-7
             )
+
+
+# GLM-5.3-Flash's MoE router gate at TP4, whose single rows (a one-request
+# MTP draft step) take the row-CTA GEMV, and Muse Spark's pre-expert
+# projection, which also takes its 2-4 row buckets. (The GEMV's warmup test
+# covers GLM's 160x4096 indexer projection, whose GEMV warm is once a
+# process.)
+@pytest.mark.parametrize(("n", "k"), [(288, 4096), (512, 8192)])
+def test_warmup_prepares_every_rowcta_gemv_binary_mm_routes_to(n: int, k: int) -> None:
+    """A startup forward at another row count compiles every row-CTA GEMV
+    binary ``mm`` can send this weight's rows to, so a row count startup
+    never ran (an eager draft step that accepted nothing projects one row)
+    compiles nothing while serving."""
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+
+    generator = torch.Generator(device="cuda").manual_seed(20261225 + n + k)
+    x = torch.randn((16, k), dtype=torch.bfloat16, device="cuda", generator=generator)
+    weight = (
+        torch.randn((n, k), dtype=torch.bfloat16, device="cuda", generator=generator)
+        / k**0.5
+    )
+
+    def warm() -> None:
+        with kernel_warmup(enabled=True):
+            mm(x, weight)
+
+    def run(m: int) -> None:
+        mm(x[:m], weight)
+
+    assert_warmup_covers(
+        (_rowcta_bf16_gemv_kernel, gluon_rowcta_bf16_gemv_rows_gfx950),
+        warm,
+        run,
+        range(1, 17),
+    )
