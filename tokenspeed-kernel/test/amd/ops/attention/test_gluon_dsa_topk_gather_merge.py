@@ -51,8 +51,10 @@ from tokenspeed_kernel.ops.kvcache.triton_cache_placement import (  # isort: ski
 )
 from tokenspeed_kernel_amd._triton import gl, gluon  # isort: skip
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.topk_gather_merge import (  # isort: skip
+    PACKET_KEYS,
     gluon_dsa_topk_gather_merge_gfx950,
     mailbox_words,
+    packet_cut,
     rider_capacity,
     topk_gather_merge_row,
 )
@@ -63,7 +65,17 @@ DEGREE, TOPK = 8, 2048
 PAGE, BLOCK = 64, 128
 # Every emulated rank's programs stay resident together on one GPU.
 MAX_ROWS = 32
-BANDS = ("uniform", "tied", "narrow", "single", "skewed", "special")
+BANDS = (
+    "uniform",
+    "tied",
+    "narrow",
+    "single",
+    "skewed",
+    "special",
+    "crowded",
+    "graded",
+    "outlier",
+)
 # A rank's FP8 decode query row at KVP8: 12 heads of 576 bytes; mailboxes
 # hold BF16 ones.
 RIDER, RIDER_CAPACITY = 12 * 576, 12 * 576 * 2
@@ -212,6 +224,20 @@ def _candidates(rows: int, q_len: int, band: str, seed: int):
     elif band == "skewed":
         # One rank holds most of the global top-k: the whole-row round.
         scores[1] += 100.0
+    elif band == "crowded":
+        # Most scores below zero, the best ones above: near zero a bucket of
+        # distances past a rank's best key spans whole float octaves.
+        scores = torch.randn(scores.shape, device="cuda", generator=generator) - 2
+    elif band == "graded":
+        # Scores on a 1/64 grid: a few keys tie at the k-th score, which the
+        # k-th search ranks in its short list.
+        scores = (
+            torch.randn(scores.shape, device="cuda", generator=generator) * 256
+        ).round() / 64
+    elif band == "outlier":
+        # One far score in each rank's row crowds the rest into a few of the
+        # cut's linear buckets, which its second pass splits.
+        scores[..., 0] = 1000.0
     elif band == "special":
         scores = torch.randn(scores.shape, device="cuda", generator=generator) * 4
         special = torch.tensor(
@@ -302,7 +328,10 @@ def _assert_riders(gathered, riders):
         ("single", 24, RIDER),
         ("skewed", 32, 0),
         ("special", 24, 0),
+        ("crowded", 18, RIDER),
         ("uniform", 32, RIDER),
+        ("graded", 12, 0),
+        ("outlier", 6, RIDER),
     ],
 )
 def test_gather_merge_selects_each_ranks_owned_share(band, rows, rider):
@@ -326,6 +355,79 @@ def test_gather_merge_selects_each_ranks_owned_share(band, rows, rider):
     # Every key word is restored; riders need no empty value.
     rows_words = ranks.mailboxes.view(DEGREE, 2, MAX_ROWS, DEGREE, -1)
     assert not rows_words[..., : -rider_capacity(RIDER_CAPACITY)].any()
+
+
+@gluon.jit
+def _packet_cut_kernel(keys, pushed, BLOCK: gl.constexpr):
+    NUM_WARPS: gl.constexpr = gl.num_warps()
+    plane_layout: gl.constexpr = gl.BlockedLayout(
+        [2048 // (64 * NUM_WARPS)], [64], [NUM_WARPS], [0]
+    )
+    word_layout: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
+    histogram = gl.allocate_shared_memory(
+        gl.int32,
+        [2048],
+        gl.PaddedSharedLayout.with_identity_for([[2048, 1]], [2048], [0]),
+        gl.zeros([2048], gl.int32, layout=plane_layout),
+    )
+    pick = gl.allocate_shared_memory(
+        gl.int32,
+        [1],
+        gl.SwizzledSharedLayout(1, 1, 1, [0]),
+        gl.zeros([1], gl.int32, layout=word_layout),
+    )
+    local = gl.arange(0, 2048, layout=plane_layout)
+    row = gl.program_id(0) * 2048
+    own = gl.load(keys + row + local).to(gl.uint32, bitcast=True)
+    live = own != 0xFFFFFFFF
+    taken = packet_cut(
+        own,
+        live,
+        gl.sum(live.to(gl.int32), axis=0),
+        # +inf's key, 0x007FFFFF, is the largest that is not finite.
+        gl.min(gl.where(own > 0x007FFFFF, own, 0xFFFFFFFF), axis=0),
+        gl.max(gl.where(live, own, 0), axis=0),
+        histogram,
+        pick,
+        BLOCK,
+    )
+    gl.store(pushed + row + local, taken.to(gl.int8))
+
+
+def _keys(scores: torch.Tensor) -> torch.Tensor:
+    """The merge's int32 keys: unsigned, smaller for larger scores, both
+    zeros alike, NaN and ``-inf`` 0xFFFFFFFF."""
+    bits = scores.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    bits = torch.where(bits == 0x80000000, 0, bits)
+    keys = bits ^ torch.where(bits >= 0x80000000, 0, 0x7FFFFFFF)
+    live = (scores == scores) & (scores != -torch.inf)
+    keys = torch.where(live, keys, 0xFFFFFFFF)
+    return torch.where(keys >= 1 << 31, keys - (1 << 32), keys).int()
+
+
+@pytest.mark.parametrize(
+    "band", ["uniform", "tied", "special", "skewed", "crowded", "graded", "outlier"]
+)
+def test_packets_hold_every_key_ahead_of_the_cut(band):
+    rows = 24
+    _, _, scores, _ = _candidates(rows, 6, band, seed=BANDS.index(band))
+    pushed = torch.empty(scores.shape, device="cuda", dtype=torch.int8)
+    _packet_cut_kernel[(DEGREE * rows,)](
+        _keys(scores), pushed, BLOCK=PACKET_KEYS, num_warps=8
+    )
+    pushed = pushed.bool()
+    live = (scores == scores) & (scores != -torch.inf)
+    # A rank's cut is the best score it does not push.
+    cut = torch.where(live & ~pushed, scores, -torch.inf).amax(-1, keepdim=True)
+    assert torch.equal(pushed, live & (scores > cut))
+    assert (pushed.sum(-1) <= PACKET_KEYS).all()
+    if band in ("uniform", "crowded", "graded", "outlier"):
+        # Rows 4 on hold full planes on every rank, each with about an
+        # eighth of the top-k: the keys above the highest cut, which every
+        # rank pushed, hold the k-th score, so no row takes the whole-row
+        # round.
+        covered = (live & (scores > cut.amax(0, keepdim=True))).sum((0, 2))
+        assert (covered[4:] >= TOPK).all(), covered
 
 
 # K3.1's decode rows: 1-8 requests of one row, then 6-row verify windows up
