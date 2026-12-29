@@ -309,10 +309,8 @@ def _load_b_data_vgpr(
     other=None,
     WEIGHT_NT: gl.constexpr = False,
 ):
-    # WEIGHT_NT: the launch reads each weight byte about once (every expert
-    # fits one row tile), so the stream loads non-temporal and does not evict
-    # data the next kernels reread. With several row tiles per expert, the
-    # weights stay cached for the rereads.
+    # Stream weights when most experts fit in one row tile. Keep them
+    # cached when other row tiles are likely to reuse them.
     CACHE: gl.constexpr = ".cg" if WEIGHT_NT else ""
     return gl.amd.cdna4.buffer_load(
         ptr=b_base_ptr,
@@ -3367,8 +3365,11 @@ def gluon_mxfp4_moe_stage1_e2m1_wide_gfx950(
 def weights_read_once(
     num_tokens: int, topk: int, num_experts: int, block_m: int
 ) -> bool:
-    """Whether the routes average at most one ``block_m``-row tile an expert."""
-    return num_tokens * topk <= num_experts * block_m
+    """Estimate whether most experts need only one row tile."""
+    # A wide tile can hide reuse when routes are uneven. Kimi K3 TP8 at
+    # 3072 tokens averages 55 routes per expert, yet caching wins with
+    # 64-row tiles. Cap the threshold at 32 even for wider tiles.
+    return num_tokens * topk <= num_experts * min(block_m, 32)
 
 
 def invoke_gluon_mxfp4_moe_stage1(
