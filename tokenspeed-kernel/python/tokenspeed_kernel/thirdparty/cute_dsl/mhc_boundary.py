@@ -857,7 +857,6 @@ class MhcBoundaryKernel:
             t0,
         )
         # No CTA leaves while its peers may still read its barriers.
-        cute.arch.cluster_arrive_relaxed()
         cute.arch.cluster_wait()
 
     @cute.jit
@@ -875,9 +874,8 @@ class MhcBoundaryKernel:
         rank,
         t0: Int64,
         valid,
-        phase: Int32,
     ):
-        """Arm wave barriers, stage trailing tokens, and update residual/li."""
+        """Arm tile barriers, stage trailing tokens, and update residual/li."""
         H = self.hidden
         S = self.slice
         PARTS = self.parts
@@ -900,9 +898,9 @@ class MhcBoundaryKernel:
                 bar_x, owned_here * CLUSTER * RECV * 4 + CLUSTER * self.li_words * 4
             )
         cute.arch.sync_threads()
-        # Peers push into bar_x: release prior wave's DSMEM reads and this
-        # wave's mbarrier expectations before peers pass cluster_wait().
-        cute.arch.cluster_arrive()
+        # Peers push into bar_x: every CTA's barriers must be initialized
+        # before any peer passes cluster_wait() and starts pushing.
+        cute.arch.cluster_arrive_relaxed()
 
         # ---- stage the tokens after the first elementwise pass: their pre /
         # post / comb rows and this CTA's slices of their residual and x rows
@@ -985,7 +983,7 @@ class MhcBoundaryKernel:
                     xws.append(ldg_v4_u32(g_xrow + Int64(c * 16)))
             else:
                 if cutlass.const_expr(pi == 1):
-                    mbar_wait(bar_in, phase)
+                    mbar_wait(bar_in, Int32(0))
                 ci = cutlass.max(tc - p0, 0)
                 pre = lds_v4_f32(s_coef + ci * 16)
                 pw = lds_v4_f32(s_coef + staged * 16 + ci * 16)
@@ -1173,6 +1171,7 @@ class MhcBoundaryKernel:
             dst = sbase + self.o_rli + (rank * self.li_words + j * 4) * 4
             st_async_v4(dst, lds_v4_u32(s_cli + j * 16), bar_x, i // li_quads)
         mbar_wait(bar_x, Int32(0), scope="cluster")
+        cute.arch.cluster_arrive_relaxed()
         if cutlass.const_expr(self.enable_pdl):
             cute.arch.griddepcontrol_launch_dependents()
 
@@ -1272,7 +1271,6 @@ class MhcBoundaryKernel:
             rank,
             t0,
             valid,
-            Int32(0),
         )
         self.mixer_gemm_and_partial(g_frag, sbase, tid)
         self.exchange_and_reduce_totals(

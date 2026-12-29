@@ -131,6 +131,7 @@ from tokenspeed_kernel.ops.residual import (
     prepare_mhc_decode_weight,
     prepare_mhc_shifted_weight,
     try_mhc_decode_boundary,
+    try_mhc_decode_boundary_quantize_fp8,
     try_mhc_shifted_post_pre_norm,
     try_mhc_shifted_post_pre_norm_quantize_fp8,
 )
@@ -801,6 +802,34 @@ class DeepseekV41RotaryEmbedding(nn.Module):
         self.prefill_cos_sin_cache = table
         return table
 
+    def reads_bf16_hidden_states(
+        self,
+        rows: V41RowPlan,
+        ctx: ForwardContext,
+        *,
+        has_hidden_fp8: bool,
+        decoder_view: V41DecoderView | None,
+    ) -> bool:
+        """Return whether forward reads BF16 hidden_states values.
+
+        When False, forward only inspects ``hidden_states`` for shape, dtype,
+        and device metadata while ``wq_a_wkv`` consumes ``hidden_fp8``.
+        """
+        backend = ctx.attn_backend
+        return (
+            not has_hidden_fp8
+            or ctx.forward_mode is None
+            or not ctx.forward_mode.is_decode()
+            or decoder_view is not None
+            or rows.keep_rows is not None
+            or self.indexer is not None
+            or self.compressor is not None
+            or (
+                isinstance(backend, DeepseekV41AttentionBackend)
+                and backend.prefill_stage is not None
+            )
+        )
+
     def forward(
         self, x: torch.Tensor, positions: torch.Tensor, inverse: bool
     ) -> torch.Tensor:
@@ -1430,6 +1459,34 @@ class DeepseekV41Compressor(nn.Module):
         """Normalize ratio-1 compressor projections once rows are local."""
         return _attention_norm(projected, self.norm)
 
+    def reads_bf16_hidden_states(
+        self,
+        rows: V41RowPlan,
+        ctx: ForwardContext,
+        *,
+        has_hidden_fp8: bool,
+        decoder_view: V41DecoderView | None,
+    ) -> bool:
+        """Return whether forward reads BF16 hidden_states values.
+
+        When False, forward only inspects ``hidden_states`` for shape, dtype,
+        and device metadata while ``wq_a_wkv`` consumes ``hidden_fp8``.
+        """
+        backend = ctx.attn_backend
+        return (
+            not has_hidden_fp8
+            or ctx.forward_mode is None
+            or not ctx.forward_mode.is_decode()
+            or decoder_view is not None
+            or rows.keep_rows is not None
+            or self.indexer is not None
+            or self.compressor is not None
+            or (
+                isinstance(backend, DeepseekV41AttentionBackend)
+                and backend.prefill_stage is not None
+            )
+        )
+
     def forward(
         self,
         x,
@@ -1541,6 +1598,34 @@ class DeepseekV41Indexer(nn.Module):
             RMSNorm(self.head_dim, eps=config.rms_norm_eps).to(dtype=torch.bfloat16)
             if owns_k
             else None
+        )
+
+    def reads_bf16_hidden_states(
+        self,
+        rows: V41RowPlan,
+        ctx: ForwardContext,
+        *,
+        has_hidden_fp8: bool,
+        decoder_view: V41DecoderView | None,
+    ) -> bool:
+        """Return whether forward reads BF16 hidden_states values.
+
+        When False, forward only inspects ``hidden_states`` for shape, dtype,
+        and device metadata while ``wq_a_wkv`` consumes ``hidden_fp8``.
+        """
+        backend = ctx.attn_backend
+        return (
+            not has_hidden_fp8
+            or ctx.forward_mode is None
+            or not ctx.forward_mode.is_decode()
+            or decoder_view is not None
+            or rows.keep_rows is not None
+            or self.indexer is not None
+            or self.compressor is not None
+            or (
+                isinstance(backend, DeepseekV41AttentionBackend)
+                and backend.prefill_stage is not None
+            )
         )
 
     def forward(
@@ -2547,6 +2632,34 @@ class DeepseekV41Attention(nn.Module):
                     mode.is_extend_or_mixed()
                     and ctx.attn_backend.supports_fused_prefill
                 )
+            )
+        )
+
+    def reads_bf16_hidden_states(
+        self,
+        rows: V41RowPlan,
+        ctx: ForwardContext,
+        *,
+        has_hidden_fp8: bool,
+        decoder_view: V41DecoderView | None,
+    ) -> bool:
+        """Return whether forward reads BF16 hidden_states values.
+
+        When False, forward only inspects ``hidden_states`` for shape, dtype,
+        and device metadata while ``wq_a_wkv`` consumes ``hidden_fp8``.
+        """
+        backend = ctx.attn_backend
+        return (
+            not has_hidden_fp8
+            or ctx.forward_mode is None
+            or not ctx.forward_mode.is_decode()
+            or decoder_view is not None
+            or rows.keep_rows is not None
+            or self.indexer is not None
+            or self.compressor is not None
+            or (
+                isinstance(backend, DeepseekV41AttentionBackend)
+                and backend.prefill_stage is not None
             )
         )
 
@@ -4250,7 +4363,7 @@ _MHC_ATTN_MEGA_MIN_ROWS = 385
 # Single-wave packed CuTe cutoff, equal to mhc_boundary.SINGLE_WAVE_ROWS.
 # Above 336 rows on SM100-family GPUs, MegaMHC's full-SM UMMA pipeline beats
 # multi-wave packed CuTe.
-_MHC_FFN_MAX_ROWS = 336
+_MHC_SINGLE_WAVE_MAX_ROWS = 336
 
 
 def _share_hc_residual(residual: torch.Tensor, fork: StreamFork, enabled: bool) -> None:
@@ -4391,42 +4504,49 @@ def _v41_hc_post_pre(
     if packed_weight is not None and routed_out is None:
         _, scale, base = hc_weights
         if fp8_staging is not None:
-            quantize_mode = "mega_moe"
-            staging_kwargs = {
-                "y_fp8_out": fp8_staging.x,
-                "y_routed_sf_out": fp8_staging.x_sf,
-                "y_shared_sf_out": fp8_staging.shared_x_sf,
-                "shared_sf_block_m": fp8_staging.shared_block_m,
-            }
-        elif quantize_fp8:
-            quantize_mode = "packed"
-            staging_kwargs = {}
-        else:
-            quantize_mode = "none"
-            staging_kwargs = {}
-        shifted = try_mhc_decode_boundary(
-            pending.x,
-            residual,
-            pre_mix,
-            pending.post,
-            pending.comb,
-            packed_weight,
-            scale,
-            base,
-            hc_norm_eps,
-            hc_eps,
-            sinkhorn_iters,
-            norm.weight,
-            norm.variance_epsilon,
-            quantize_mode=quantize_mode,
-            store_y_bf16=store_y_bf16,
-            **staging_kwargs,
-        )
-        if shifted is not None:
-            if quantize_mode == "mega_moe":
+            shifted = try_mhc_decode_boundary_quantize_fp8(
+                pending.x,
+                residual,
+                pre_mix,
+                pending.post,
+                pending.comb,
+                packed_weight,
+                scale,
+                base,
+                hc_norm_eps,
+                hc_eps,
+                sinkhorn_iters,
+                norm.weight,
+                norm.variance_epsilon,
+                quantize_mode="mega_moe",
+                store_y_bf16=store_y_bf16,
+                y_fp8_out=fp8_staging.x,
+                y_routed_sf_out=fp8_staging.x_sf,
+                y_shared_sf_out=fp8_staging.shared_x_sf,
+                shared_sf_block_m=fp8_staging.shared_block_m,
+            )
+            if shifted is not None:
                 residual, x, pre, post, comb, *_ = shifted
                 return residual, x, (pre, post, comb), fp8_staging.x_quantized
-            if quantize_mode == "packed":
+        elif quantize_fp8:
+            shifted = try_mhc_decode_boundary_quantize_fp8(
+                pending.x,
+                residual,
+                pre_mix,
+                pending.post,
+                pending.comb,
+                packed_weight,
+                scale,
+                base,
+                hc_norm_eps,
+                hc_eps,
+                sinkhorn_iters,
+                norm.weight,
+                norm.variance_epsilon,
+                quantize_mode="packed",
+                store_y_bf16=store_y_bf16,
+            )
+            if shifted is not None:
                 residual, x, pre, post, comb, codes, scales = shifted
                 return (
                     residual,
@@ -4434,8 +4554,27 @@ def _v41_hc_post_pre(
                     (pre, post, comb),
                     MXFP8Rows(codes, scales, "rowwise"),
                 )
-            residual, x, pre, post, comb = shifted
-            return residual, x, (pre, post, comb), None
+        else:
+            if not store_y_bf16:
+                raise ValueError("store_y_bf16=False requires FP8 quantization")
+            shifted = try_mhc_decode_boundary(
+                pending.x,
+                residual,
+                pre_mix,
+                pending.post,
+                pending.comb,
+                packed_weight,
+                scale,
+                base,
+                hc_norm_eps,
+                hc_eps,
+                sinkhorn_iters,
+                norm.weight,
+                norm.variance_epsilon,
+            )
+            if shifted is not None:
+                residual, x, pre, post, comb = shifted
+                return residual, x, (pre, post, comb), None
     if not prefer_overlap:
         if fp8_staging is not None:
             # MegaMoE then skips staging the activations it would quantize.
@@ -4625,11 +4764,65 @@ class DeepseekV41DecoderLayer(nn.Module):
             return
         # Layer 0 and Engram layers consume a materialized residual.
         if self.engram is None and self.layer_id != 0:
-            self.hc_attn_packed_weight = prepare_mhc_decode_weight(
-                self.hc_attn_fn, self.hc_sinkhorn_iters, out=self.hc_attn_packed_weight
+            attn_method = self.attn.wq_a_wkv.quant_method
+            attn_fp8 = (
+                isinstance(attn_method, _ReferenceFp8LinearMethod)
+                and self.attn.wq_a_wkv.weight.dtype == torch.float8_e4m3fn
+                and attn_method.projection_weight_scales is not None
+                and attn_method.projection_weight_scales.dtype == torch.int32
             )
+            if attn_fp8:
+                attn_variants: list[tuple[str, bool]] = [("packed", True)]
+                if self.attn.indexer is None and self.attn.compressor is None:
+                    attn_variants.append(("packed", False))
+            else:
+                attn_variants = [("none", True)]
+            self.hc_attn_packed_weight = prepare_mhc_decode_weight(
+                self.hc_attn_fn,
+                self.hc_sinkhorn_iters,
+                out=self.hc_attn_packed_weight,
+                variants=tuple(attn_variants),
+            )
+        ffn_variants: tuple[tuple[str, bool], ...] = (
+            (("mega_moe", True),)
+            if isinstance(self.ffn, DeepseekV4MoE)
+            and self.ffn.use_mega_moe
+            and self.ffn.shared_expert_fused
+            else (("none", True),)
+        )
         self.hc_ffn_packed_weight = prepare_mhc_decode_weight(
-            self.hc_ffn_fn, self.hc_sinkhorn_iters, out=self.hc_ffn_packed_weight
+            self.hc_ffn_fn,
+            self.hc_sinkhorn_iters,
+            out=self.hc_ffn_packed_weight,
+            variants=ffn_variants,
+        )
+
+    def reads_bf16_hidden_states(
+        self,
+        rows: V41RowPlan,
+        ctx: ForwardContext,
+        *,
+        has_hidden_fp8: bool,
+        decoder_view: V41DecoderView | None,
+    ) -> bool:
+        """Return whether forward reads BF16 hidden_states values.
+
+        When False, forward only inspects ``hidden_states`` for shape, dtype,
+        and device metadata while ``wq_a_wkv`` consumes ``hidden_fp8``.
+        """
+        backend = ctx.attn_backend
+        return (
+            not has_hidden_fp8
+            or ctx.forward_mode is None
+            or not ctx.forward_mode.is_decode()
+            or decoder_view is not None
+            or rows.keep_rows is not None
+            or self.indexer is not None
+            or self.compressor is not None
+            or (
+                isinstance(backend, DeepseekV41AttentionBackend)
+                and backend.prefill_stage is not None
+            )
         )
 
     def forward(
@@ -4770,19 +4963,19 @@ class DeepseekV41DecoderLayer(nn.Module):
             routed_out = codes, scales
         ffn_packed_weight = (
             self.hc_ffn_packed_weight
-            if decode_hc and x.shape[0] <= _MHC_FFN_MAX_ROWS
+            if decode_hc and x.shape[0] <= _MHC_SINGLE_WAVE_MAX_ROWS
             else None
         )
         # Decode graphs on HIP run the coefficient branch in line, so the
         # fused join is faster there; eager decode takes it too, which keeps
-        # the warmups on the captured kernels. Above _MHC_FFN_MAX_ROWS on CUDA,
-        # MegaMHC with direct FP8 staging beats both multi-wave packed CuTe and
-        # the overlapped local path.
+        # the warmups on the captured kernels. Above _MHC_SINGLE_WAVE_MAX_ROWS
+        # on CUDA, MegaMHC with direct FP8 staging beats both multi-wave packed
+        # CuTe and the overlapped local path.
         prefer_ffn_overlap = (
             decode_hc
             and can_overlap
             and graph_branches_overlap()
-            and x.shape[0] <= _MHC_FFN_MAX_ROWS
+            and x.shape[0] <= _MHC_SINGLE_WAVE_MAX_ROWS
         )
         # Packed CuTe decode or MegaMHC writes MegaMoE's FP8 activations and
         # scales directly; under CUDA-graph capture, forward_mega_moe keeps
@@ -5183,29 +5376,32 @@ class DeepseekV41DecoderLayer(nn.Module):
             )
         )
         # Single-wave packed CuTe decode replaces MegaMHC/overlap on FP8 decode
-        # attention up to _MHC_FFN_MAX_ROWS; larger batches take MegaMHC, while
-        # BF16 wq_a_wkv retains the _MHC_ATTN_MAX_ROWS cutoff.
+        # attention up to _MHC_SINGLE_WAVE_MAX_ROWS; larger batches take
+        # MegaMHC, while BF16 wq_a_wkv retains the _MHC_ATTN_MAX_ROWS cutoff.
         attn_packed_weight = (
             self.hc_attn_packed_weight
             if decode_hc
             and (
-                (attn_quantize_fp8 and hidden_states.shape[0] <= _MHC_FFN_MAX_ROWS)
+                (
+                    attn_quantize_fp8
+                    and hidden_states.shape[0] <= _MHC_SINGLE_WAVE_MAX_ROWS
+                )
                 or hidden_states.shape[0] <= _MHC_ATTN_MAX_ROWS
             )
             else None
         )
-        # Skip y_bf16 stores on FP8-only decode attention layers where wq_a_wkv
-        # consumes (y_fp8, y_sf) directly and no indexer, compressor, Engram,
-        # or row narrowing reads BF16 hidden states.
+        # Skip y_bf16 stores when the packed FP8 boundary serves attention that
+        # does not read BF16 hidden states.
         attn_store_y_bf16 = not (
             decode_hc
             and attn_packed_weight is not None
-            and attn_quantize_fp8
             and self.engram is None
-            and self.attn.indexer is None
-            and self.attn.compressor is None
-            and decoder_view is None
-            and rows.keep_rows is None
+            and not self.attn.reads_bf16_hidden_states(
+                rows,
+                ctx,
+                has_hidden_fp8=attn_quantize_fp8,
+                decoder_view=decoder_view,
+            )
         )
         residual, x, attn_mixes, attn_quantized = _v41_hc_post_pre(
             hidden_states,
@@ -5815,6 +6011,34 @@ class DeepseekV41Model(nn.Module):
             )
         elif self.engram_group is not None:
             self.engram_group.publish_loaded()
+
+    def reads_bf16_hidden_states(
+        self,
+        rows: V41RowPlan,
+        ctx: ForwardContext,
+        *,
+        has_hidden_fp8: bool,
+        decoder_view: V41DecoderView | None,
+    ) -> bool:
+        """Return whether forward reads BF16 hidden_states values.
+
+        When False, forward only inspects ``hidden_states`` for shape, dtype,
+        and device metadata while ``wq_a_wkv`` consumes ``hidden_fp8``.
+        """
+        backend = ctx.attn_backend
+        return (
+            not has_hidden_fp8
+            or ctx.forward_mode is None
+            or not ctx.forward_mode.is_decode()
+            or decoder_view is not None
+            or rows.keep_rows is not None
+            or self.indexer is not None
+            or self.compressor is not None
+            or (
+                isinstance(backend, DeepseekV41AttentionBackend)
+                and backend.prefill_stage is not None
+            )
+        )
 
     def forward(
         self,
@@ -7491,16 +7715,17 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
             elif isinstance(module, DeepseekV41Attention):
                 module.prepare_output_projections()
                 module.prepare_fused_decode()
-            elif isinstance(module, DeepseekV41DecoderLayer):
-                module.prepare_decode_mhc_weights()
-                module.prepare_shifted_mhc_weights()
             elif isinstance(module, DeepseekV41Engram):
                 module.prepare_mxfp8_rows(sync=False)
-        # Linear postprocessing above chooses the native projection layout.
+        # Linear and MoE postprocessing above choose the native projection and
+        # MegaMoE fused-shared layouts before warming packed mHC boundaries.
         for module in self.modules():
             if isinstance(module, DeepseekV41Attention):
                 module.prepare_joint_query()
                 module.prepare_joint_compressor()
+            elif isinstance(module, DeepseekV41DecoderLayer):
+                module.prepare_decode_mhc_weights()
+                module.prepare_shifted_mhc_weights()
         if (
             self.model is not None
             and self.model.config.engram_layer_ids

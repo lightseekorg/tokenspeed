@@ -201,13 +201,28 @@ without going through kernel selection.
 
 ## Blackwell CuTe DSL mHC boundary
 
-On SM100/SM103/SM107, `try_mhc_shifted_post_pre_norm_quantize_fp8` dispatches
-four-stream (`hc=4`) decode boundaries up to 336 token rows to the CuTe DSL
-`MhcBoundaryKernel` (`cute_dsl/mhc_boundary.py`), keeping larger batches on
-DeepGEMM's `MegaMHC`. The kernel extends the shifted post-combine and pre-norm
-pass with coalesced group-32 FP8 quantization, optional MegaMoE routed/shared
-UTCCP scale staging (`y_fp8_out`, `y_routed_sf_out`, `y_shared_sf_out`),
-optional `store_y_bf16=False` when downstream consumers read only FP8, and a
-multi-wave cluster grid so batches up to 336 rows avoid persistent-loop
-register spills. Global row offsets are widened to `int64` and the CuTe compile
-cache keys only on static shape, output-mode, and layout invariants.
+On SM100/SM103/SM107, `prepare_mhc_decode_weight` packs a four-stream (`hc=4`)
+mHC mixer and warms the CuTe DSL `MhcBoundaryKernel`
+(`thirdparty/cute_dsl/mhc_boundary.py`) for `try_mhc_decode_boundary` (BF16
+output) and `try_mhc_decode_boundary_quantize_fp8` (group-32 FP8 output).
+Unlike the canonical-weight `try_mhc_shifted_post_pre_norm` and
+`try_mhc_shifted_post_pre_norm_quantize_fp8` entry points, these wrappers
+require the packed `int32` mixer and select only kernels declaring the
+`packed_decode_boundary` feature.
+
+The wrappers accept any positive row count: batches up to 336 rows run in a
+single wave of 16-CTA clusters, while larger batches launch a multi-wave grid
+with one cluster per tile to avoid persistent-loop register spills.
+`try_mhc_decode_boundary_quantize_fp8` supports coalesced group-32 FP8
+quantization (`quantize_mode="packed"`), direct MegaMoE routed/shared UTCCP
+scale staging (`quantize_mode="mega_moe"` with `y_fp8_out`, `y_routed_sf_out`,
+`y_shared_sf_out`, and `shared_sf_block_m`), and `store_y_bf16=False` when
+downstream FP8 consumers do not read the BF16 normalized input.
+
+The DeepSeek V4.1 model applies its own decode cutoffs on top of the kernel's
+multi-wave support: it uses single-wave packed CuTe up to 336 rows for FP8
+attention and FFN and up to 16 rows for BF16 attention. Above 336 rows, FFN
+boundaries switch to DeepGEMM's `MegaMHC`; FP8 attention with stream overlap
+uses local HC for 337–384 rows and switches to `MegaMHC` from 385 rows. Global
+row offsets are widened to `int64`, and the CuTe compile cache keys only on
+static shape, output-mode, and layout invariants.

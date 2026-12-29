@@ -22,7 +22,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from functools import cache
 from threading import Lock
 
@@ -50,6 +50,8 @@ _WARMED_VARIANTS: tuple[tuple[str, bool], ...] = (
     ("packed", False),
     ("mega_moe", True),
 )
+_WARMED_VARIANT_SET = frozenset(_WARMED_VARIANTS)
+_FP8_QUANTIZE_MODES = frozenset({"packed", "mega_moe"})
 _QUANTIZE_MODES = frozenset({"none", "packed", "mega_moe"})
 # Process-wide cache of compiled CuTe DSL callables keyed only by static traits
 # (device, hidden, sinkhorn_iters, enable_pdl, quantize_mode, store_y_bf16).
@@ -74,16 +76,42 @@ def _supports_device(device: torch.device) -> bool:
         return HardwareInfo(device.index).get_max_active_clusters(CLUSTER) > 0
 
 
+def _resolve_warmed_variants(
+    variants: Collection[tuple[str, bool]] | None,
+) -> tuple[tuple[str, bool], ...]:
+    """Validate and deduplicate requested decode boundary warmup variants."""
+    if variants is None:
+        return _WARMED_VARIANTS
+    resolved: list[tuple[str, bool]] = []
+    seen: set[tuple[str, bool]] = set()
+    for item in variants:
+        if (
+            not isinstance(item, tuple)
+            or len(item) != 2
+            or not isinstance(item[0], str)
+            or not isinstance(item[1], bool)
+            or item not in _WARMED_VARIANT_SET
+        ):
+            raise ValueError(f"Unsupported mHC decode warmup variant: {item!r}")
+        if item not in seen:
+            seen.add(item)
+            resolved.append(item)
+    if not resolved:
+        raise ValueError("variants must contain at least one warmup variant")
+    return tuple(resolved)
+
+
 def _ensure_plans_compiled(
     device: torch.device,
     hidden: int,
     sinkhorn_iters: int,
     enable_pdl: bool,
+    variants: tuple[tuple[str, bool], ...],
 ) -> None:
-    """Compile all warmed mHC decode boundary variants if absent from cache."""
+    """Compile requested mHC decode boundary variants if absent from cache."""
     missing = [
         variant
-        for variant in _WARMED_VARIANTS
+        for variant in variants
         if (device, hidden, sinkhorn_iters, enable_pdl, *variant) not in _plans
     ]
     if not missing:
@@ -119,22 +147,30 @@ def prepare_mhc_decode_weight(
     sinkhorn_iters: int,
     *,
     out: torch.Tensor | None,
+    variants: Collection[tuple[str, bool]] | None = None,
 ) -> torch.Tensor | None:
     """Pack a mixer and warm the CuTe DSL decode boundary kernels.
 
-    Compiles all static serving variants (BF16, packed FP8 with and without
-    BF16 layer-input stores, and MegaMoE direct staging) for tiles ``1..TILE``
-    so serving and CUDA-graph capture incur zero JIT compilations.
+    Compiles the requested static serving variants for tiles ``1..TILE`` so
+    serving and CUDA-graph capture incur zero JIT compilations.
 
     Args:
         weight: FP32 mixer of shape [24, 4 * 5120] on a supported CUDA device.
         sinkhorn_iters: Positive number of Sinkhorn iterations.
         out: Packed buffer to refresh in place for CUDA Graph replay, or None
             for first-time preparation.
+        variants: Optional collection of ``(quantize_mode, store_y_bf16)``
+            pairs to warm. Omit (None) to warm all static serving variants.
 
     Returns:
         The packed buffer, or None for unsupported inputs when out is None.
+
+    Raises:
+        ValueError: If ``variants`` is empty or names an unsupported variant,
+            or if ``out`` is provided for unsupported inputs or has a shape,
+            dtype, or device that differs from the packed layout.
     """
+    resolved_variants = _resolve_warmed_variants(variants)
     if (
         weight.shape != (24, 4 * 5120)
         or weight.dtype != torch.float32
@@ -147,7 +183,9 @@ def prepare_mhc_decode_weight(
     from tokenspeed_kernel.thirdparty.cute_dsl import mhc_boundary
 
     hidden = weight.shape[1] // mhc_boundary.MULT
-    _ensure_plans_compiled(weight.device, hidden, sinkhorn_iters, pdl_enabled())
+    _ensure_plans_compiled(
+        weight.device, hidden, sinkhorn_iters, pdl_enabled(), resolved_variants
+    )
     packed = mhc_boundary.prepare_boundary_weight(weight)
     if out is None:
         return packed
@@ -197,7 +235,8 @@ def _validate_mega_moe_destinations(
     y_shared_sf_out: torch.Tensor,
     shared_sf_block_m: int,
 ) -> None:
-    """Validate shapes, dtypes, strides, alignment, and devices for MegaMoE."""
+    """Validate shapes, dtypes, strides, alignment, and storage for MegaMoE."""
+    num_sf_cols = hidden // 128
     shared_rows = ((rows + shared_sf_block_m - 1) // shared_sf_block_m) * (
         (shared_sf_block_m + 127) // 128 * 128
     )
@@ -207,22 +246,27 @@ def _validate_mega_moe_destinations(
         or not y_fp8_out.is_contiguous()
         or y_fp8_out.device != device
         or y_fp8_out.data_ptr() % 16
-        or y_routed_sf_out.shape != (rows, hidden // 128)
+        or y_routed_sf_out.shape != (rows, num_sf_cols)
         or y_routed_sf_out.dtype != torch.int32
         or not y_routed_sf_out.is_contiguous()
         or y_routed_sf_out.device != device
         or y_routed_sf_out.data_ptr() % 4
-        or y_shared_sf_out.shape != (rows, hidden // 128)
+        or y_shared_sf_out.shape != (rows, num_sf_cols)
         or y_shared_sf_out.dtype != torch.int32
         or y_shared_sf_out.stride(0) != 1
         or y_shared_sf_out.stride(1) < shared_rows
+        or (
+            y_shared_sf_out.untyped_storage().nbytes() // y_shared_sf_out.element_size()
+            - y_shared_sf_out.storage_offset()
+            < (num_sf_cols - 1) * y_shared_sf_out.stride(1) + shared_rows
+        )
         or y_shared_sf_out.device != device
         or y_shared_sf_out.data_ptr() % 4
     ):
         raise ValueError("Invalid MegaMoE FP8 destinations for the decode mHC boundary")
 
 
-def try_mhc_decode_boundary(
+def _try_mhc_decode_boundary(
     x: torch.Tensor,
     residual: torch.Tensor,
     pre: torch.Tensor,
@@ -244,48 +288,7 @@ def try_mhc_decode_boundary(
     y_shared_sf_out: torch.Tensor | None = None,
     shared_sf_block_m: int | None = None,
 ) -> tuple[torch.Tensor | None, ...] | None:
-    """Run the fused CuTe DSL decode mHC boundary across arbitrary row counts.
-
-    Updates the residual stream, applies the lagged pre-mix and RMSNorm,
-    computes the next Sinkhorn coefficients, and optionally quantizes the
-    BF16-rounded normalized input into group-32 E4M3 codes and UE8M0 scales.
-
-    Args:
-        x: Contiguous 16-byte-aligned BF16 sublayer output ``[rows, hidden]``.
-        residual: Contiguous 16-byte-aligned BF16 residual ``[rows, 4, hidden]``.
-        pre: Contiguous 16-byte-aligned FP32 carried pre-mix ``[rows, 4]``.
-        post: Contiguous 16-byte-aligned FP32 post-mix ``[rows, 4]``.
-        comb: Contiguous 16-byte-aligned FP32 combine mix ``[rows, 4, 4]``.
-        packed_weight: Packed int32 mixer from ``prepare_mhc_decode_weight``.
-        scale: Contiguous 16-byte-aligned FP32 HC scales ``[3]``.
-        base: Contiguous 16-byte-aligned FP32 HC biases ``[24]``.
-        rms_eps: Epsilon for coefficient RMS normalization.
-        hc_eps: Epsilon for pre-mix and Sinkhorn normalization.
-        sinkhorn_iters: Positive number of Sinkhorn iterations.
-        norm_weight: Contiguous 16-byte-aligned BF16 RMSNorm weight ``[hidden]``.
-        norm_eps: Input RMSNorm epsilon.
-        quantize_mode: Epilogue quantization mode: ``"none"`` (BF16 only),
-            ``"packed"`` (allocate E4M3 codes and MN-major packed int32
-            scales), or ``"mega_moe"`` (write into caller MegaMoE buffers).
-        store_y_bf16: Whether to allocate and write the BF16 normalized input.
-            When False (FP8 modes only), the second returned element is None.
-        y_fp8_out: Caller E4M3 codes buffer ``[rows, hidden]`` for
-            ``quantize_mode="mega_moe"``.
-        y_routed_sf_out: Caller row-major int32 routed scales
-            ``[rows, hidden // 128]`` for ``quantize_mode="mega_moe"``.
-        y_shared_sf_out: Caller MN-major int32 shared-expert scales
-            ``[rows, hidden // 128]`` for ``quantize_mode="mega_moe"``.
-        shared_sf_block_m: MegaMoE ``BLOCK_M`` tile height for UTCCP swizzling
-            of ``y_shared_sf_out``.
-
-    Returns:
-        For ``quantize_mode="none"``, a 5-tuple ``(new_residual, normalized,
-        new_pre, new_post, new_comb)``. For ``"packed"`` or ``"mega_moe"``, a
-        7-tuple adding ``(y_fp8, y_sf)`` (where ``y_sf`` is packed MN-major
-        scales for ``"packed"`` or ``y_routed_sf_out`` for ``"mega_moe"``, and
-        ``normalized`` is None when ``store_y_bf16=False``). Returns None when
-        inputs are outside the warmed kernel contract.
-    """
+    """Validate inputs and dispatch the packed CuTe DSL decode mHC boundary."""
     _validate_decode_boundary_mode(
         quantize_mode,
         store_y_bf16,
@@ -357,6 +360,7 @@ def try_mhc_decode_boundary(
             "residual",
             mode,
             _FORMAT,
+            features=frozenset({"packed_decode_boundary"}),
             traits=None,
             override=None,
             solution=None,
@@ -402,12 +406,159 @@ def try_mhc_decode_boundary(
     )
 
 
+def try_mhc_decode_boundary(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    pre: torch.Tensor,
+    post: torch.Tensor,
+    comb: torch.Tensor,
+    packed_weight: torch.Tensor,
+    scale: torch.Tensor,
+    base: torch.Tensor,
+    rms_eps: float,
+    hc_eps: float,
+    sinkhorn_iters: int,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+) -> tuple[torch.Tensor, ...] | None:
+    """Run the BF16 CuTe DSL decode mHC boundary across arbitrary row counts.
+
+    Updates the residual stream, applies the lagged pre-mix and RMSNorm, and
+    computes the next Sinkhorn coefficients using a mixer packed by
+    ``prepare_mhc_decode_weight``.
+
+    Args:
+        x: Contiguous 16-byte-aligned BF16 sublayer output ``[rows, hidden]``.
+        residual: Contiguous 16-byte-aligned BF16 residual ``[rows, 4, hidden]``.
+        pre: Contiguous 16-byte-aligned FP32 carried pre-mix ``[rows, 4]``.
+        post: Contiguous 16-byte-aligned FP32 post-mix ``[rows, 4]``.
+        comb: Contiguous 16-byte-aligned FP32 combine mix ``[rows, 4, 4]``.
+        packed_weight: Packed int32 mixer from ``prepare_mhc_decode_weight``.
+        scale: Contiguous 16-byte-aligned FP32 HC scales ``[3]``.
+        base: Contiguous 16-byte-aligned FP32 HC biases ``[24]``.
+        rms_eps: Epsilon for coefficient RMS normalization.
+        hc_eps: Epsilon for pre-mix and Sinkhorn normalization.
+        sinkhorn_iters: Positive number of Sinkhorn iterations.
+        norm_weight: Contiguous 16-byte-aligned BF16 RMSNorm weight ``[hidden]``.
+        norm_eps: Input RMSNorm epsilon.
+
+    Returns:
+        5-tuple ``(new_residual, normalized, new_pre, new_post, new_comb)``,
+        or None when inputs are outside the warmed kernel contract.
+    """
+    return _try_mhc_decode_boundary(
+        x,
+        residual,
+        pre,
+        post,
+        comb,
+        packed_weight,
+        scale,
+        base,
+        rms_eps,
+        hc_eps,
+        sinkhorn_iters,
+        norm_weight,
+        norm_eps,
+        quantize_mode="none",
+        store_y_bf16=True,
+    )
+
+
+def try_mhc_decode_boundary_quantize_fp8(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    pre: torch.Tensor,
+    post: torch.Tensor,
+    comb: torch.Tensor,
+    packed_weight: torch.Tensor,
+    scale: torch.Tensor,
+    base: torch.Tensor,
+    rms_eps: float,
+    hc_eps: float,
+    sinkhorn_iters: int,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    *,
+    quantize_mode: str,
+    store_y_bf16: bool,
+    y_fp8_out: torch.Tensor | None = None,
+    y_routed_sf_out: torch.Tensor | None = None,
+    y_shared_sf_out: torch.Tensor | None = None,
+    shared_sf_block_m: int | None = None,
+) -> tuple[torch.Tensor | None, ...] | None:
+    """Run the FP8 CuTe DSL decode mHC boundary across arbitrary row counts.
+
+    Updates the residual stream, applies the lagged pre-mix and RMSNorm,
+    computes the next Sinkhorn coefficients, and quantizes the BF16-rounded
+    normalized input into group-32 E4M3 codes and UE8M0 scales.
+
+    Args:
+        x: Contiguous 16-byte-aligned BF16 sublayer output ``[rows, hidden]``.
+        residual: Contiguous 16-byte-aligned BF16 residual ``[rows, 4, hidden]``.
+        pre: Contiguous 16-byte-aligned FP32 carried pre-mix ``[rows, 4]``.
+        post: Contiguous 16-byte-aligned FP32 post-mix ``[rows, 4]``.
+        comb: Contiguous 16-byte-aligned FP32 combine mix ``[rows, 4, 4]``.
+        packed_weight: Packed int32 mixer from ``prepare_mhc_decode_weight``.
+        scale: Contiguous 16-byte-aligned FP32 HC scales ``[3]``.
+        base: Contiguous 16-byte-aligned FP32 HC biases ``[24]``.
+        rms_eps: Epsilon for coefficient RMS normalization.
+        hc_eps: Epsilon for pre-mix and Sinkhorn normalization.
+        sinkhorn_iters: Positive number of Sinkhorn iterations.
+        norm_weight: Contiguous 16-byte-aligned BF16 RMSNorm weight ``[hidden]``.
+        norm_eps: Input RMSNorm epsilon.
+        quantize_mode: FP8 quantization mode: ``"packed"`` (allocate E4M3 codes
+            and MN-major packed int32 scales) or ``"mega_moe"`` (write into
+            caller MegaMoE staging buffers).
+        store_y_bf16: Whether to allocate and write the BF16 normalized input.
+            When False, the second returned element is None.
+        y_fp8_out: Caller E4M3 codes buffer ``[rows, hidden]`` for
+            ``quantize_mode="mega_moe"``.
+        y_routed_sf_out: Caller row-major int32 routed scales
+            ``[rows, hidden // 128]`` for ``quantize_mode="mega_moe"``.
+        y_shared_sf_out: Caller MN-major int32 shared-expert scales
+            ``[rows, hidden // 128]`` for ``quantize_mode="mega_moe"``.
+        shared_sf_block_m: MegaMoE ``BLOCK_M`` tile height for UTCCP swizzling
+            of ``y_shared_sf_out``.
+
+    Returns:
+        7-tuple ``(new_residual, normalized, new_pre, new_post, new_comb,
+        y_fp8, y_sf)``, where ``y_sf`` is packed MN-major scales for
+        ``"packed"`` or ``y_routed_sf_out`` for ``"mega_moe"`` and
+        ``normalized`` is None when ``store_y_bf16=False``. Returns None when
+        inputs are outside the warmed kernel contract.
+    """
+    if quantize_mode not in _FP8_QUANTIZE_MODES:
+        raise ValueError(f"Unsupported FP8 mHC decode quantize_mode: {quantize_mode!r}")
+    return _try_mhc_decode_boundary(
+        x,
+        residual,
+        pre,
+        post,
+        comb,
+        packed_weight,
+        scale,
+        base,
+        rms_eps,
+        hc_eps,
+        sinkhorn_iters,
+        norm_weight,
+        norm_eps,
+        quantize_mode=quantize_mode,
+        store_y_bf16=store_y_bf16,
+        y_fp8_out=y_fp8_out,
+        y_routed_sf_out=y_routed_sf_out,
+        y_shared_sf_out=y_shared_sf_out,
+        shared_sf_block_m=shared_sf_block_m,
+    )
+
+
 @register_kernel(
     "residual",
     "mhc_shifted_post_pre_norm",
     name="cute_dsl_mhc_shifted_post_pre_norm",
     solution="cute_dsl",
-    features={"cuda_graph"},
+    features={"cuda_graph", "packed_decode_boundary"},
     capability=CapabilityRequirement(
         min_arch_version=ArchVersion(10, 0),
         max_arch_version=ArchVersion(10, 7),
@@ -473,7 +624,7 @@ def cute_dsl_mhc_shifted_post_pre_norm(
     "mhc_shifted_post_pre_norm_quantize_fp8",
     name="cute_dsl_mhc_shifted_post_pre_norm_quantize_fp8",
     solution="cute_dsl",
-    features={"cuda_graph"},
+    features={"cuda_graph", "packed_decode_boundary"},
     capability=CapabilityRequirement(
         min_arch_version=ArchVersion(10, 0),
         max_arch_version=ArchVersion(10, 7),

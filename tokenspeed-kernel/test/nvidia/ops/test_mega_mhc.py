@@ -29,6 +29,7 @@ from tokenspeed_kernel.numerics.torch.quantization import quantize_fp8_ue8m0_gro
 from tokenspeed_kernel.ops.residual import (
     prepare_mhc_decode_weight,
     try_mhc_decode_boundary,
+    try_mhc_decode_boundary_quantize_fp8,
     try_mhc_shifted_post_pre_norm,
     try_mhc_shifted_post_pre_norm_quantize_fp8,
 )
@@ -128,37 +129,16 @@ def test_packed_decode_mhc_replays_new_inputs_and_weights(enable_pdl, request):
 
     with assert_no_cute_compile():
         args["pre"] = args["pre"].t().contiguous().t()
-        assert (
-            try_mhc_decode_boundary(
-                **args,
-                packed_weight=packed,
-                quantize_mode="none",
-                store_y_bf16=True,
-            )
-            is None
-        )
+        assert try_mhc_decode_boundary(**args, packed_weight=packed) is None
         for rows in (0, 1, 15, 126, 224, 230, 336, 337, 864, 1440):
             args = _inputs(rows, 5120, 20)
             weight = args.pop("weight")
             if rows == 0:
-                assert (
-                    try_mhc_decode_boundary(
-                        **args,
-                        packed_weight=packed,
-                        quantize_mode="none",
-                        store_y_bf16=True,
-                    )
-                    is None
-                )
+                assert try_mhc_decode_boundary(**args, packed_weight=packed) is None
                 continue
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
-                outputs = try_mhc_decode_boundary(
-                    **args,
-                    packed_weight=packed,
-                    quantize_mode="none",
-                    store_y_bf16=True,
-                )
+                outputs = try_mhc_decode_boundary(**args, packed_weight=packed)
             assert outputs is not None
             for _ in range(2):
                 args["residual"].normal_()
@@ -209,13 +189,13 @@ def test_packed_decode_mhc_fp8_matches_reference_and_skips_y_bf16():
             case["residual"][-1, :, 32:64] = 1.0e-7
             assert prepare_mhc_decode_weight(weight, 20, out=packed) is packed
 
-            with_bf16 = try_mhc_decode_boundary(
+            with_bf16 = try_mhc_decode_boundary_quantize_fp8(
                 **case,
                 packed_weight=packed,
                 quantize_mode="packed",
                 store_y_bf16=True,
             )
-            without_bf16 = try_mhc_decode_boundary(
+            without_bf16 = try_mhc_decode_boundary_quantize_fp8(
                 **case,
                 packed_weight=packed,
                 quantize_mode="packed",
@@ -270,7 +250,7 @@ def test_packed_decode_mhc_fp8_matches_reference_and_skips_y_bf16():
         assert prepare_mhc_decode_weight(graph_weight, 20, out=packed) is packed
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            graph_out = try_mhc_decode_boundary(
+            graph_out = try_mhc_decode_boundary_quantize_fp8(
                 **graph_case,
                 packed_weight=packed,
                 quantize_mode="packed",
@@ -282,7 +262,7 @@ def test_packed_decode_mhc_fp8_matches_reference_and_skips_y_bf16():
             graph_weight.neg_()
             assert prepare_mhc_decode_weight(graph_weight, 20, out=packed) is packed
             graph.replay()
-            eager_out = try_mhc_decode_boundary(
+            eager_out = try_mhc_decode_boundary_quantize_fp8(
                 **graph_case,
                 packed_weight=packed,
                 quantize_mode="packed",
@@ -340,7 +320,7 @@ def test_packed_decode_mhc_mega_moe_staging_matches_reference():
             )
             y_shared_sf_out = shared_storage[:rows]
 
-            outputs = try_mhc_decode_boundary(
+            outputs = try_mhc_decode_boundary_quantize_fp8(
                 **case,
                 packed_weight=packed,
                 quantize_mode="mega_moe",
@@ -391,7 +371,7 @@ def test_packed_decode_mhc_mega_moe_staging_matches_reference():
         g_shared_sf = shared_storage[:g_rows]
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            g_out = try_mhc_decode_boundary(
+            g_out = try_mhc_decode_boundary_quantize_fp8(
                 **g_case,
                 packed_weight=packed,
                 quantize_mode="mega_moe",
@@ -453,7 +433,7 @@ def test_packed_decode_mhc_handles_int64_offsets_past_2gb():
     comb[-tail:].copy_(tail_case["comb"])
 
     with assert_no_cute_compile():
-        outputs = try_mhc_decode_boundary(
+        outputs = try_mhc_decode_boundary_quantize_fp8(
             x,
             residual,
             pre,
@@ -485,6 +465,75 @@ def test_packed_decode_mhc_handles_int64_offsets_past_2gb():
     )
     torch.testing.assert_close(
         _unpack_ue8m0_exponents(outputs[6][-tail:]), expected_exp, atol=0, rtol=0
+    )
+
+
+def test_packed_decode_mhc_fp8_exact_ue8m0_boundaries():
+    """Verify CuTe FP8 epilogue at exact 448 * 2**k and 1e-4 floor edges."""
+    hidden = 5120
+    args = _inputs(1, hidden, 20)
+    weight = args.pop("weight")
+    packed = prepare_mhc_decode_weight(weight, 20, out=None)
+    if packed is None:
+        pytest.skip("requires the 16-CTA CuTe DSL mHC boundary")
+
+    # Unit lagged stream (li == 1, rstd == 1) passes norm_weight into y_bf16
+    # bit-for-bit, letting us pin exact group maxima at UE8M0 boundaries.
+    args["x"].zero_()
+    args["residual"].zero_()
+    args["residual"][:, 0, :] = 1.0
+    args["pre"].zero_()
+    args["pre"][:, 0] = 1.0
+    args["post"].zero_()
+    args["comb"].zero_()
+    args["comb"][:, 0, 0] = 1.0
+    args["norm_eps"] = 1e-20
+
+    zero = torch.tensor(0.0, dtype=torch.bfloat16)
+    pos_inf = torch.tensor(float("inf"), dtype=torch.bfloat16)
+    floor_val = torch.tensor(1.0e-4, dtype=torch.bfloat16)
+    maxima: list[torch.Tensor] = [
+        zero,
+        torch.nextafter(floor_val, zero),
+        floor_val,
+        torch.nextafter(floor_val, pos_inf),
+    ]
+    for exp in range(-16, 7):
+        edge = torch.tensor(448.0 * (2.0**exp), dtype=torch.bfloat16)
+        maxima.extend(
+            (
+                torch.nextafter(edge, zero),
+                edge,
+                torch.nextafter(edge, pos_inf),
+                -torch.nextafter(edge, zero),
+                -edge,
+                -torch.nextafter(edge, pos_inf),
+            )
+        )
+    assert len(maxima) <= hidden // 32
+    norm_weight = torch.zeros((hidden // 32, 32), dtype=torch.bfloat16)
+    ramp = torch.linspace(-0.75, 0.75, 32, dtype=torch.float32)
+    for idx, val in enumerate(maxima):
+        norm_weight[idx] = (ramp * val.float()).to(torch.bfloat16)
+        norm_weight[idx, idx % 32] = val
+    args["norm_weight"] = norm_weight.reshape(hidden).to(device="cuda").contiguous()
+
+    with assert_no_cute_compile():
+        out = try_mhc_decode_boundary_quantize_fp8(
+            **args,
+            packed_weight=packed,
+            quantize_mode="packed",
+            store_y_bf16=True,
+        )
+    assert out is not None and out[1] is not None
+    y_bf16, codes, scales = out[1], out[5], out[6]
+    torch.testing.assert_close(y_bf16[0], args["norm_weight"], atol=0, rtol=0)
+    expected_codes, expected_exp = quantize_fp8_ue8m0_groups(y_bf16, 32, min_amax=1e-4)
+    torch.testing.assert_close(
+        _unpack_ue8m0_exponents(scales), expected_exp, atol=0, rtol=0
+    )
+    torch.testing.assert_close(
+        codes.view(torch.uint8), expected_codes.view(torch.uint8), atol=0, rtol=0
     )
 
 
