@@ -2317,18 +2317,7 @@ def dspark_block(
             slots % rows_per_page,
             indices,
         )
-    if reads is None:
-        return _kernel("dspark_block", history_slots)(
-            bonus,
-            start_pos,
-            history_slots,
-            noise_token,
-            rows_per_page,
-            hc_mult,
-            block_size,
-        )
-    n, window = history_slots.shape
-    if (
+    if reads is not None and (
         reads.shape != (n * block_size, window + block_size)
         or reads.dtype != torch.int32
         or not reads.is_contiguous()
