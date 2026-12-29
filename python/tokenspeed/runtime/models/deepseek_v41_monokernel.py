@@ -712,7 +712,7 @@ class DeepseekV41Monokernel:
         create_iris_heap()
         group = pg_manager.get_process_group("nccl", self.mapping.attn.tp_group)
         context, iris_group = iris_symmetric_heap(group, self.rank, device)
-        self.state = MonokernelState(context.zeros((pairs,), dtype=torch.int64))
+        scratch = context.zeros((pairs,), dtype=torch.int64)
         if self.embedding is not None:
             # A copy of the shard at one heap offset on every rank: a row's
             # owner shard is a heap-base delta away. The model keeps its own
@@ -725,12 +725,12 @@ class DeepseekV41Monokernel:
         if self._split_selections():
             buf = context.zeros(self._selection_shape(), dtype=torch.int32)
             self.selections = self._selection_views(buf, max(self.rows))
-        self.walk_scratch = self.state.scratch[layer_pairs:]
+        self.walk_scratch = scratch[layer_pairs:]
         if self.context is not None:
             # On the heap past the walk's: the ranks put main_proj's columns
             # to each other.
             walk = -(-(self.walk.scratch_pairs if self.walk else 0) // 32) * 32
-            self.context_scratch = self.state.scratch[layer_pairs + walk :]
+            self.context_scratch = scratch[layer_pairs + walk :]
         if any(self._small(rows) for rows in self.rows):
             # In uncached memory: a peer's stores and a poll skip the L2,
             # which shortens every hand-off of these latency-bound launches.
@@ -777,6 +777,7 @@ class DeepseekV41Monokernel:
 
         heads = self.model.layers[0].attn.n_local_heads
         with saver.named_region("runtime_states"):
+            self.state = MonokernelState(scratch)
             self.walk_counter = torch.zeros(1, dtype=torch.int32, device=device)
             if self.context is not None:
                 self.context_counter = torch.zeros(2, dtype=torch.int32, device=device)
