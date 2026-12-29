@@ -932,6 +932,32 @@ def _merged_span(intervals: list[tuple[int, int]]) -> tuple[int, int, int] | Non
     return ordered[0][0], max(e for _, e in ordered), total + (hi - lo)
 
 
+def _serialize_scope_kernels(
+    evs: tuple[dict[str, Any], ...] | list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for ev in sorted(evs, key=lambda e: (e["start_ns"], e["end_ns"])):
+        item: dict[str, Any] = {
+            "name": ev["name"],
+            "cat": ev["cat"],
+            "stream": ev["stream"],
+            "dur_ns": max(0, ev["end_ns"] - ev["start_ns"]),
+        }
+        args = ev["args"]
+        for dst, src in (
+            ("grid", "grid"),
+            ("block", "block"),
+            ("regs", "registers per thread"),
+            ("smem", "shared memory"),
+            ("bytes", "bytes"),
+        ):
+            val = args.get(src)
+            if val is not None:
+                item[dst] = val
+        out.append(item)
+    return out
+
+
 def _decode_snapshot_values(
     host_buf: torch.Tensor, snapshots: list[dict[str, Any]]
 ) -> dict[tuple[str, str], tuple[int, ...]]:
@@ -2105,18 +2131,27 @@ class CuptiTimelineSession:
 
         def _emit_scope_rows(
             rows: list[dict[str, Any]],
+            timings: list[ScopeTiming],
             scope_spans: dict[str, tuple[int, int, int]],
             *,
             mode: str,
             step_id: str | None = None,
         ) -> None:
+            timing_by_label = {t.trace_label: t for t in timings}
             for row in rows:
                 if step_id is not None:
                     row["step_id"] = step_id
                 row["execution_mode"] = mode
                 lbl = row["trace_label"]
                 if lbl in scope_spans:
-                    row["gpu_active_ns"] = scope_spans[lbl][2]
+                    s_ns, e_ns, active_ns = scope_spans[lbl]
+                    row["gpu_active_ns"] = active_ns
+                    row["gpu_start_ns"] = s_ns - t0_ns
+                    row["gpu_end_ns"] = e_ns - t0_ns
+                if row["kind"] == "op":
+                    timing = timing_by_label.get(lbl)
+                    if timing is not None and timing.gpu_events:
+                        row["kernels"] = _serialize_scope_kernels(timing.gpu_events)
                 all_rows.append(row)
                 if lbl not in scope_spans:
                     continue
@@ -2318,7 +2353,11 @@ class CuptiTimelineSession:
                 step_report, timings, self.hardware, descendant_ops=graph_descendants
             )
             _emit_scope_rows(
-                rows, scope_spans, mode="cuda_graph_replay", step_id=replay["step_id"]
+                rows,
+                timings,
+                scope_spans,
+                mode="cuda_graph_replay",
+                step_id=replay["step_id"],
             )
 
         # 2. Attribute any eager sessions recorded under the same CUPTI window.
@@ -2386,7 +2425,7 @@ class CuptiTimelineSession:
                 rows = analyze_utilization(
                     erep, timings, self.hardware, descendant_ops=eager_descendants
                 )
-                _emit_scope_rows(rows, scope_spans, mode="eager")
+                _emit_scope_rows(rows, timings, scope_spans, mode="eager")
 
         # 3. Build Perfetto Chrome trace JSON and coverage/observer accounting.
         trace_events: list[dict[str, Any]] = []

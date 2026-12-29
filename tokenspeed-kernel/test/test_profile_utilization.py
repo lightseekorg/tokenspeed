@@ -2907,13 +2907,17 @@ class _FakeCuptiExt:
         self,
         *,
         kernels=(),
+        memsets=(),
         external_corrs=None,
+        clone_map=None,
         dropped_records=0,
         parse_errors=0,
         strict_active=False,
     ):
         self._ts = 1_000_000
-        self._kernels, self._external_corrs = list(kernels), dict(external_corrs or {})
+        self._kernels, self._memsets = list(kernels), list(memsets)
+        self._external_corrs = dict(external_corrs or {})
+        self._clone_map = dict(clone_map or {})
         self._dropped, self._parse_errors, self._strict = (
             dropped_records,
             parse_errors,
@@ -2945,9 +2949,9 @@ class _FakeCuptiExt:
         return {
             "kernels": self._kernels,
             "memcpys": [],
-            "memsets": [],
+            "memsets": self._memsets,
             "external_corrs": self._external_corrs,
-            "clone_map": {},
+            "clone_map": self._clone_map,
             "dropped_records": self._dropped,
             "parse_errors": self._parse_errors,
         }
@@ -3066,6 +3070,7 @@ def test_cupti_eager_dropped_records_and_parse_errors_invalidate_metrics(
     assert len(summary["scopes"]) == 1
     row = summary["scopes"][0]
     assert row["mfu_total"] is None and row["estimated_mbu"] is None
+    assert "kernels" not in row
     assert "CUPTI activity incomplete" in (row["mfu_missing_reason"] or "")
     assert "CUPTI activity incomplete" in (row["mbu_missing_reason"] or "")
 
@@ -3831,6 +3836,136 @@ def test_cupti_uncovered_kernels_excludes_skipped_steps_and_keeps_selected_step_
     summary = sess.stop_and_export(trace_path=tmp_path / "trace.json.gz")
     assert summary["uncovered_kernel_count"] == 1
     assert summary["uncovered_kernels"][0]["name"] == "selected_unattributed_kernel"
+
+
+def test_cupti_export_emits_exact_op_kernels_and_relative_spans(tmp_path, monkeypatch):
+    op_rec = record(
+        {"A": description((16, 16)), "B": description((16, 16))},
+        description((16, 16)),
+        {"compute_type": "bf16_tensor"},
+        {},
+        "torch_mm",
+        layer_id=0,
+    )
+    layer_lbl = "layer=0 | model.layers.0 | rank=0 iter=0 call=0 | ts.profile/l0"
+    ext = _FakeCuptiExt(
+        kernels=[
+            (
+                "cutlass_gemm_k",
+                0,
+                7,
+                10_000,
+                35_000,
+                101,
+                1,
+                501,
+                4,
+                2,
+                1,
+                128,
+                1,
+                1,
+                48,
+                1024,
+                512,
+            ),
+            (
+                "observer_copy_k",
+                0,
+                7,
+                35_000,
+                40_000,
+                101,
+                1,
+                599,
+                1,
+                1,
+                1,
+                32,
+                1,
+                1,
+                16,
+                0,
+                0,
+            ),
+        ],
+        memsets=[(4096, 0, 7, 42_000, 46_000, 101, 1, 502)],
+        external_corrs={101: 1},
+        clone_map={501: 11, 502: 12, 599: 99},
+    )
+    costs = default_cost_registry(hbm_policy="logical_io_once")
+    sess, _ = _cupti_session(monkeypatch, "kern-export", ext=ext, costs=costs)
+    sess.start()
+    cap = SimpleNamespace(
+        used=0,
+        storage=None,
+        report={
+            "run_id": "kern-export",
+            "model_id": "fixture",
+            "rank": 0,
+            "ops": [asdict(op_rec)],
+            "layers": [
+                {
+                    "trace_label": layer_lbl,
+                    "layer_id": 0,
+                    "occurrence": 0,
+                    "iter_id": 0,
+                    "cpu_start_ns": 0,
+                    "cpu_duration_ns": 0,
+                    "error": None,
+                }
+            ],
+            "graph_scopes": [
+                {
+                    "scope_id": 0,
+                    "parent_scope_id": None,
+                    "trace_label": layer_lbl,
+                    "graph_node_ids": [11, 12],
+                },
+                {
+                    "scope_id": 1,
+                    "parent_scope_id": 0,
+                    "trace_label": op_rec.trace_label,
+                    "graph_node_ids": [11, 12],
+                },
+            ],
+            "graph_node_types": [],
+            "observer_graph_node_ids": [99],
+            "integer_snapshots": [],
+        },
+    )
+    with sess.replay_scope(
+        step_id="kern-export:r0:s0", iter_id=0, capture=cap, geometry={"batch_size": 16}
+    ):
+        pass
+    summary = sess.stop_and_export(
+        trace_path=tmp_path / "trace.json.gz",
+        summary_path=tmp_path / "rank-0.cupti-utilization.json",
+    )
+    op_row = next(r for r in summary["scopes"] if r["kind"] == "op")
+    layer_row = next(r for r in summary["scopes"] if r["kind"] == "layer")
+    assert "kernels" not in layer_row
+    assert op_row["gpu_start_ns"] == 0
+    assert op_row["gpu_end_ns"] == 36_000
+    assert op_row["kernels"] == [
+        {
+            "name": "cutlass_gemm_k",
+            "cat": "kernel",
+            "stream": 7,
+            "dur_ns": 25_000,
+            "grid": [4, 2, 1],
+            "block": [128, 1, 1],
+            "regs": 48,
+            "smem": 1536,
+        },
+        {
+            "name": "Memset (Device)",
+            "cat": "gpu_memset",
+            "stream": 7,
+            "dur_ns": 4_000,
+            "bytes": 4096,
+        },
+    ]
 
 
 def test_profiling_start_shape_capture_registers_exit_handlers_once(monkeypatch):
