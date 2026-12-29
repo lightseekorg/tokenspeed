@@ -1041,6 +1041,7 @@ def test_cublaslt_gemm_nt_add_inplace_cuda_graph_and_workspace_region() -> None:
                 graph.replay()
             stream.synchronize()
             eager = base.clone()
+            stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(stream):
                 cublaslt_gemm_nt_add_inplace(a, b, eager)
             stream.synchronize()

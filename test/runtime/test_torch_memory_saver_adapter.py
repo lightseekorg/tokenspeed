@@ -4615,8 +4615,7 @@ def _check_flashinfer_deferred_verify_on_cuda() -> None:
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
-    if not fused_topk_topp_available:
-        return
+    assert fused_topk_topp_available
     global_server_args_dict.update(
         numerics="auto",
         enable_memory_saver=True,
@@ -4678,6 +4677,7 @@ def _check_flashinfer_deferred_verify_on_cuda() -> None:
                 tree=None,
             )
 
+        assert backend._uses_fused_filter(logits)
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
@@ -4729,4 +4729,8 @@ def _check_flashinfer_deferred_verify_on_cuda() -> None:
 )
 def test_flashinfer_deferred_verify_survives_sleep_with_zero_ordinary_bytes() -> None:
     """Captured deferred verify leaves zero ordinary CUDA bytes on sleep."""
+    from tokenspeed_kernel.ops.sampling.cuda import fused_topk_topp_available
+
+    if not fused_topk_topp_available:
+        pytest.skip("requires fused Top-K/Top-P CUDA extension")
     _run_with_cuda_memory_saver(_check_flashinfer_deferred_verify_on_cuda, timeout=90)
