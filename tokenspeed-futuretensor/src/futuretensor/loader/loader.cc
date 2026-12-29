@@ -43,6 +43,7 @@ Result<> Loader::Open() {
   io_context_.read_requests.resize(config_.io_depth);
   std::ranges::transform(config_.filenames, std::back_inserter(io_context_.files),
                          [](const std::string& name) { return SourceFile{.filename = name}; });
+  io_context_.mooncake_reader = std::move(config_.mooncake_reader);
   io_backend_ = MakeIoBackend(config_.backend, io_context_);
   const std::int64_t files_opening = MonotonicNanoseconds();
   co_await OpenFiles();
