@@ -1211,9 +1211,28 @@ def _rmsnorm(op: OpRecord, *, parallel: bool):
             _tensors(op, "RMSNorm tensor", f"input{i} weight{i} output{i}", outputs=())
             for i in (1, 2)
         ]
+        residual = None
+        residual_out = None
     else:
-        tensors = [_tensors(op, "RMSNorm tensor", "input weight")]
+        x_name = "input" if "input" in op.inputs or "x" not in op.inputs else "x"
+        residual = op.inputs.get("residual")
+        if "return" in op.outputs:
+            tensors = [_tensors(op, "RMSNorm tensor", f"{x_name} weight")]
+            residual_out = None
+        elif "return[0]" in op.outputs:
+            x, weight, out = _tensors(
+                op, "RMSNorm tensor", f"{x_name} weight", outputs=("return[0]",)
+            )
+            tensors = [(x, weight, out)]
+            residual_out = op.outputs.get("return[1]")
+        else:
+            tensors = [_tensors(op, "RMSNorm tensor", f"{x_name} weight")]
+            residual_out = None
     first, valid_ranks = tensors[0][0], (2,) if parallel else (2, 3)
+    npu_fp32_ok = first.device.startswith("npu:")
+    allowed_dtypes = (
+        _HALF_DTYPES | {"torch.float32"} if npu_fp32_ok else _HALF_DTYPES
+    )
     elements = reads = writes = 0
     for x, weight, out in tensors:
         if (
@@ -1221,11 +1240,28 @@ def _rmsnorm(op: OpRecord, *, parallel: bool):
             or x.shape[:-1] != first.shape[:-1]
         ):
             _fail("RMSNorm requires matching rows, output and last-dimension weight")
-        if not _native_group(first, x, weight, out):
+        if not (
+            first.dtype in allowed_dtypes
+            and all(
+                t.device == first.device
+                and (t.dtype == first.dtype or (npu_fp32_ok and t.dtype in allowed_dtypes))
+                for t in (x, weight, out)
+            )
+        ):
             _fail("RMSNorm requires colocated matching FP16/BF16 tensors")
         elements += prod(x.shape)
         reads += _bytes(x, weight)
         writes += out.logical_bytes
+    if residual is not None:
+        if residual.shape != first.shape or residual.device != first.device:
+            _fail("RMSNorm residual shape/device mismatch")
+        reads += residual.logical_bytes
+        writes += (
+            residual_out.logical_bytes
+            if residual_out is not None
+            else residual.logical_bytes
+        )
+        return 5 * elements, reads, writes, _fp32_simt(op, first)
     return 4 * elements, reads, writes, _fp32_simt(op, first)
 
 
@@ -1462,29 +1498,35 @@ def _small_op_cost(op: OpRecord, hbm: str) -> OpCost:
     flops, comps, extra = 0, None, _SMALL_EXTRA.get(rule, ())
     if rule == "silu_mul.v1":
         x, y = op.inputs["x"], op.outputs["return"]
+        is_npu = x.device.startswith("npu:")
         if (
             len(x.shape) != 2
             or x.shape[-1] % 2
-            or x.dtype != "torch.bfloat16"
+            or x.dtype not in ({"torch.bfloat16", "torch.float16"} if is_npu else {"torch.bfloat16"})
             or y.shape != (x.shape[0], x.shape[1] // 2)
             or not _same_dtype_device(x, y)
             or a.get("limit") is not None
             or op.autocast_enabled
-            or not x.device.startswith("cuda:")
+            or not x.device.startswith(("cuda:", "npu:"))
             or any(al != "return=out" for al in a.get("output_aliases", ()))
         ):
-            _fail("Only unclamped CUDA BF16 SwiGLU with a separate output is modeled")
+            _fail("Only unclamped CUDA/NPU BF16 SwiGLU with a separate output is modeled")
         flops, r, w = 2 * prod(y.shape), x.logical_bytes, y.logical_bytes
-        contract = a.get("activation_engine_contract")
-        proven = contract == "flashinfer.silu.float.b2.v1"
-        miss = (
-            None
-            if proven
-            else "SwiGLU exact installed source and loaded activation artifact proof unavailable"
-        )
-        comps = (
-            ComputeComponent(flops, "fp32_simt" if proven else None, contract, miss),
-        )
+        if is_npu:
+            comps = (
+                ComputeComponent(flops, "fp32_vector", "ascend.silu_and_mul.v1", None),
+            )
+        else:
+            contract = a.get("activation_engine_contract")
+            proven = contract == "flashinfer.silu.float.b2.v1"
+            miss = (
+                None
+                if proven
+                else "SwiGLU exact installed source and loaded activation artifact proof unavailable"
+            )
+            comps = (
+                ComputeComponent(flops, "fp32_simt" if proven else None, contract, miss),
+            )
     elif rule == "vocab_shard_embedding.v1":
         weight, ids, y = _tensors(op, "embedding tensor", "weight indices")
         values, summary = (

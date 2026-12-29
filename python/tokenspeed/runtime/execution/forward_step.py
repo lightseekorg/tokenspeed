@@ -1257,25 +1257,47 @@ class ForwardStepRunner:
         self._capture_barrier()
         global_graph_memory_pool = graph.pool()
 
-        if (
+        needs_local_cal = (
             self.utilization_profile is not None
             and self.utilization_profile.needs_post_capture_calibration()
-        ):
+        )
+        needs_lockstep_cal = False
+        if not needs_local_cal and os.environ.get("TOKENSPEED_TIMELINE_CONFIG"):
+            from tokenspeed.runtime.execution.utilization_profile import (
+                RuntimeUtilizationProfile,
+            )
+
+            needs_lockstep_cal = (
+                RuntimeUtilizationProfile.env_needs_post_capture_calibration(
+                    self.device, enforce_eager=False
+                )
+            )
+        if needs_local_cal or needs_lockstep_cal:
             # One-shot startup calibration builds static (Model ID, Stream ID,
             # Task ID) -> (Op, Layer) maps without inserting any node into the
             # captured graph; aclprof is finalized before serving begins.
+            # Non-profiled ranks mirror the eager + replay calls in lockstep so
+            # multi-rank collectives inside the graph never deadlock.
+            _is_capture_mode = False
             with self.device_module.stream(self.stream):
                 self._prepare_sampling_capture(bs=bs, variant=sampler_variant)
                 self.input_buffers.seq_lens_buf[:bs].fill_(self.max_tokens_per_req)
                 self._init_capture_metadata(
                     bs, query_tokens=query_tokens, variant=variant
                 )
-                self.utilization_profile.calibrate_capture(
-                    graph_key=(variant, bs),
-                    run_eager=run_once,
-                    replay_graph=graph.replay,
-                    synchronize=self.device_module.synchronize,
-                )
+                if needs_local_cal:
+                    self.utilization_profile.calibrate_capture(
+                        graph_key=(variant, bs),
+                        run_eager=run_once,
+                        replay_graph=graph.replay,
+                        synchronize=self.device_module.synchronize,
+                    )
+                else:
+                    self.device_module.synchronize()
+                    run_once()
+                    self.device_module.synchronize()
+                    graph.replay()
+                    self.device_module.synchronize()
             if self.sampling_backend is not None:
                 self.sampling_backend.reset_capture_state()
             self.device_module.synchronize()

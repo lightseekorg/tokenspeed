@@ -21,8 +21,16 @@
 """Ascend layernorm kernels."""
 
 import torch
+from tokenspeed_kernel.op_profile import OpProfile, profile_function
 from tokenspeed_kernel_npu.ops.layernorm import qk_rmsnorm as _npu_qk_rmsnorm
-from tokenspeed_kernel_npu.ops.layernorm import rmsnorm
+from tokenspeed_kernel_npu.ops.layernorm import rmsnorm as _npu_rmsnorm
+
+rmsnorm = profile_function(
+    "layernorm",
+    "rmsnorm",
+    implementation="ascend_rmsnorm",
+    profile=OpProfile("rmsnorm.v1"),
+)(_npu_rmsnorm)
 
 __all__ = ["qk_rmsnorm", "rmsnorm"]
 

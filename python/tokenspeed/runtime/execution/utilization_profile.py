@@ -328,6 +328,28 @@ class RuntimeUtilizationProfile:
             and hasattr(self._cupti, "calibrate_graph")
         )
 
+    @staticmethod
+    def env_needs_post_capture_calibration(
+        device: Any, *, enforce_eager: bool = False
+    ) -> bool:
+        """Return True when any rank in the run calibrates graphs after capture.
+
+        Non-profiled ranks (excluded by ``config.ranks``) must still mirror the
+        lockstep eager + replay calls so multi-rank collectives never deadlock.
+        """
+        if enforce_eager:
+            return False
+        path = os.environ.get("TOKENSPEED_TIMELINE_CONFIG")
+        if not path or not Path(path).is_file():
+            return False
+        dev_type, _ = _parse_device(device)
+        try:
+            data = json.loads(Path(path).read_text())
+        except (OSError, ValueError):
+            return False
+        backend = data.get("backend")
+        return backend == "npu_aclprof" and dev_type == "npu"
+
     def calibrate_capture(
         self,
         *,

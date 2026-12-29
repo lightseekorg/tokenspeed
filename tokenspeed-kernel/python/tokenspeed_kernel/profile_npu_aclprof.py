@@ -511,7 +511,17 @@ def parse_ascend_profiler_output(ascend_output_dir: str | Path) -> AscendParsedT
 def segment_graph_replays(
     parsed: AscendParsedTrace, *, model_id: int | None = None
 ) -> list[tuple[ModelExecuteEvent | None, list[NpuKernelEvent]]]:
-    """Split graph-mode ``NpuKernelEvent`` rows into individual replay chunks."""
+    """Split graph-mode ``NpuKernelEvent`` rows into individual replay chunks.
+
+    On Ascend CANN ``NPUGraph`` (``aclmdlRI``), standard ``aclnn``/``atb`` tasks
+    carry the graph's ``Model ID`` (``!= EAGER_MODEL_ID``), whereas direct custom
+    Ascend C kernels (``rtKernelLaunch`` / ``flash_ops``) replayed inside the
+    same graph carry ``Model ID == EAGER_MODEL_ID`` (``0xFFFFFFFF``) and
+    ``connection_id is None`` on the graph's stream(s) with deterministic
+    per-graph ``Task ID``s. Real eager launches always carry a non-None
+    ``connection_id``. Both task classes are grouped into their enclosing replay
+    chunk here.
+    """
     graph_kernels = [
         k
         for k in parsed.kernels
@@ -521,43 +531,84 @@ def segment_graph_replays(
     if not graph_kernels:
         return []
 
-    execs = [
-        m
-        for m in parsed.model_executes
-        if model_id is None or m.model_id == model_id
+    unlinked_custom = [
+        k
+        for k in parsed.kernels
+        if k.model_id == EAGER_MODEL_ID and k.connection_id is None
     ]
-    if execs:
-        by_model_execs: dict[int, list[ModelExecuteEvent]] = defaultdict(list)
-        for m in execs:
-            by_model_execs[m.model_id].append(m)
+    model_graph_streams: dict[int, set[int]] = defaultdict(set)
+    for k in parsed.kernels:
+        if k.model_id != EAGER_MODEL_ID:
+            model_graph_streams[k.model_id].add(k.stream_id)
+
+    all_execs = sorted(parsed.model_executes, key=lambda x: x.start_ns)
+    if all_execs:
         by_model_kernels: dict[int, list[NpuKernelEvent]] = defaultdict(list)
         for k in graph_kernels:
             by_model_kernels[k.model_id].append(k)
+        for m_ks in by_model_kernels.values():
+            m_ks.sort(key=lambda k: k.start_ns)
+
         chunks: list[tuple[ModelExecuteEvent | None, list[NpuKernelEvent]]] = []
-        for mid, m_execs in sorted(by_model_execs.items()):
-            m_execs.sort(key=lambda x: x.start_ns)
-            m_kernels = sorted(by_model_kernels.get(mid, ()), key=lambda k: k.start_ns)
-            for idx, m_exec in enumerate(m_execs):
-                lo = m_exec.start_ns
-                hi = m_execs[idx + 1].start_ns if idx + 1 < len(m_execs) else None
-                bucket = [
-                    k
-                    for k in m_kernels
-                    if k.start_ns >= lo and (hi is None or k.start_ns < hi)
-                ]
-                chunks.append((m_exec, bucket))
-        chunks.sort(
-            key=lambda item: (
-                item[0].start_ns
-                if item[0] is not None
-                else (item[1][0].start_ns if item[1] else 0)
+        used_custom_ids: set[int] = set()
+        prev_replay_end_ns = 0
+        for idx, m_exec in enumerate(all_execs):
+            lo = m_exec.start_ns
+            hi = all_execs[idx + 1].start_ns if idx + 1 < len(all_execs) else None
+            if model_id is not None and m_exec.model_id != model_id:
+                prev_replay_end_ns = max(prev_replay_end_ns, m_exec.end_ns)
+                continue
+            explicit = [
+                k
+                for k in by_model_kernels.get(m_exec.model_id, ())
+                if k.start_ns >= lo and (hi is None or k.start_ns < hi)
+            ]
+            streams = {k.stream_id for k in explicit} or model_graph_streams.get(
+                m_exec.model_id, set()
             )
-        )
+            min_explicit_tid_by_stream: dict[int, int] = {}
+            for k in explicit:
+                cur_min = min_explicit_tid_by_stream.get(k.stream_id)
+                if cur_min is None or k.task_id < cur_min:
+                    min_explicit_tid_by_stream[k.stream_id] = k.task_id
+
+            custom: list[NpuKernelEvent] = []
+            if unlinked_custom and streams:
+                for k in unlinked_custom:
+                    if id(k) in used_custom_ids or k.stream_id not in streams:
+                        continue
+                    in_window = k.start_ns >= lo and (hi is None or k.start_ns < hi)
+                    # Guard for leading custom task_id=1 emitted just before
+                    # MODEL_EXECUTE's recorded start_ns on the same stream.
+                    min_tid = min_explicit_tid_by_stream.get(k.stream_id)
+                    leading_custom = (
+                        not in_window
+                        and min_tid is not None
+                        and k.task_id < min_tid
+                        and prev_replay_end_ns <= k.start_ns < lo
+                        and (lo - k.start_ns) <= 1_000_000
+                    )
+                    if in_window or leading_custom:
+                        custom.append(k)
+                        used_custom_ids.add(id(k))
+
+            bucket = sorted(
+                (*explicit, *custom),
+                key=lambda k: (k.start_ns, k.stream_id, k.task_id),
+            )
+            if bucket:
+                prev_replay_end_ns = max(
+                    prev_replay_end_ns, max(k.end_ns for k in bucket)
+                )
+            else:
+                prev_replay_end_ns = max(prev_replay_end_ns, m_exec.end_ns)
+            chunks.append((m_exec, bucket))
         return chunks
 
     # Fallback when MODEL_EXECUTE events are absent (e.g., CSV-only traces):
     # detect replay boundaries per model_id whenever an already-seen
-    # (stream_id, task_id) repeats.
+    # (stream_id, task_id) repeats, then absorb unlinked custom graph tasks
+    # falling within each replay chunk's timestamp span on the graph's streams.
     by_model: dict[int, list[NpuKernelEvent]] = defaultdict(list)
     for k in graph_kernels:
         by_model[k.model_id].append(k)
@@ -576,6 +627,26 @@ def segment_graph_replays(
         if cur:
             chunks.append((None, cur))
     chunks.sort(key=lambda item: item[1][0].start_ns if item[1] else 0)
+    if unlinked_custom and chunks:
+        used_custom_ids = set()
+        for idx, (_, bucket) in enumerate(chunks):
+            if not bucket:
+                continue
+            streams = {k.stream_id for k in bucket}
+            lo = bucket[0].start_ns
+            hi = bucket[-1].end_ns
+            added = [
+                k
+                for k in unlinked_custom
+                if id(k) not in used_custom_ids
+                and k.stream_id in streams
+                and lo <= k.start_ns <= hi
+            ]
+            if added:
+                for k in added:
+                    used_custom_ids.add(id(k))
+                bucket.extend(added)
+                bucket.sort(key=lambda k: (k.start_ns, k.stream_id, k.task_id))
     return chunks
 
 
@@ -843,7 +914,10 @@ def build_npu_task_map(
         selected_chunk = non_empty[-1]
 
     graph_seq = sorted(selected_chunk, key=lambda k: (k.start_ns, k.stream_id, k.task_id))
-    model_id = graph_seq[0].model_id
+    model_id = next(
+        (k.model_id for k in graph_seq if k.model_id != EAGER_MODEL_ID),
+        graph_seq[0].model_id,
+    )
 
     task_to_op: dict[tuple[int, int, int], str] = {}
     matched_e: set[int] = set()
@@ -1320,6 +1394,7 @@ class NpuAclprofTimelineSession:
                 )
                 with torch.profiler.record_function(CAL_EAGER_MARKER):
                     run_eager()
+            synchronize()
             with torch.profiler.record_function(CAL_REPLAY_MARKER):
                 replay_graph()
             synchronize()
@@ -1755,7 +1830,15 @@ class NpuAclprofTimelineSession:
             if marker is not None and marker not in chunk_by_marker:
                 chunk_by_marker[marker] = bucket
             else:
-                chunks_by_model[bucket[0].model_id].append(bucket)
+                chunk_mid = (
+                    m_exec.model_id
+                    if m_exec is not None
+                    else next(
+                        (k.model_id for k in bucket if k.model_id != EAGER_MODEL_ID),
+                        bucket[0].model_id,
+                    )
+                )
+                chunks_by_model[chunk_mid].append(bucket)
                 unmatched_chunks.append(bucket)
 
         for replay in replays:

@@ -28,6 +28,8 @@ the vendor-neutral tokenspeed-kernel boundary.
 from __future__ import annotations
 
 import torch
+
+from tokenspeed_kernel.op_profile import OpProfile
 from tokenspeed_kernel.platform import CapabilityRequirement, current_platform
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
@@ -227,6 +229,7 @@ if platform.is_npu:
         capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
         signatures=[format_signature(input=dense_tensor_format(torch.bfloat16))],
         priority=Priority.PERFORMANT,
+        profile=OpProfile("ascend_dsa_attention.v1"),
     )(ascend_dsa_paged_attention)
 
     register_kernel(
@@ -237,6 +240,7 @@ if platform.is_npu:
         capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
         signatures=[format_signature(input=dense_tensor_format(torch.bfloat16))],
         priority=Priority.PERFORMANT,
+        profile=OpProfile("ascend_dsa_attention.v1"),
     )(ascend_dsa_paged_attention_partial)
 
     register_kernel(
@@ -247,6 +251,7 @@ if platform.is_npu:
         capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
         signatures=[format_signature(input=dense_tensor_format(torch.float32))],
         priority=Priority.PERFORMANT,
+        profile=OpProfile("ascend_dsa_merge.v1"),
     )(ascend_dsa_merge_partials)
 
     register_kernel(
@@ -257,6 +262,7 @@ if platform.is_npu:
         capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
         signatures=[format_signature(input=dense_tensor_format(torch.float32))],
         priority=Priority.PERFORMANT,
+        profile=OpProfile("ascend_dsa_merge.v1"),
     )(ascend_dsa_merge_lse_direct)
 
     register_kernel(
@@ -313,6 +319,7 @@ if platform.is_npu:
         ),
         traits={"rope_dim": frozenset({64})},
         priority=Priority.PERFORMANT,
+        profile=OpProfile("ascend_rope.v1", scalar_args=("rope_dim",)),
     )
     def ascend_dsa_interleave_rope(
         tensor: torch.Tensor,

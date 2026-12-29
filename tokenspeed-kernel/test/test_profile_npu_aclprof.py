@@ -1072,3 +1072,387 @@ def test_published_ascend_910b2c_hardware_profile_validates(monkeypatch):
     validated = hw.validate_runtime_device("npu:0")
     assert validated.selection["status"] == "explicit_selection_checked"
     assert validated.selection["observed"]["name"] == "Ascend910B2C"
+
+
+def test_custom_ascendc_graph_tasks_with_eager_model_id_are_attributed(tmp_path):
+    """Custom Ascend C kernels in NPUGraph carry Model ID=0xFFFFFFFF & cid=None.
+
+    Verify segment_graph_replays + build_npu_task_map group them with the graph's
+    MODEL_EXECUTE replay window on the graph stream while leaving real eager
+    kernels (connection_id != None) untouched.
+    """
+    t0 = 1_000_000
+    capture_report = {
+        "ops": [
+            {"trace_label": "op:rmsnorm"},
+            {"trace_label": "op:gmoe_decode"},
+            {"trace_label": "op:dsa_decode"},
+        ],
+        "layers": [{"trace_label": "layer:0", "layer_id": 0}],
+    }
+    krows = [
+        # Eager calibration run (all carry connection_id != None on stream 42)
+        {
+            "Device_id": "0",
+            "Model ID": str(EAGER_MODEL_ID),
+            "Task ID": "10",
+            "Stream ID": "42",
+            "Name": "aclnnAddRmsNorm_AddRmsNorm_AddRmsNorm",
+            "Type": "AddRmsNorm",
+            "OP State": "dynamic",
+            "Accelerator Core": "AI_VECTOR_CORE",
+            "Start Time(us)": f"{t0 + 10}.000",
+            "Duration(us)": "5.0",
+            "aiv_vec_ratio": "0.30",
+        },
+        {
+            "Device_id": "0",
+            "Model ID": str(EAGER_MODEL_ID),
+            "Task ID": "11",
+            "Stream ID": "42",
+            "Name": "_Z21gmoe_mm13_dense_modelILi8EEvPh",
+            "Type": "gmoe_mm13",
+            "OP State": "dynamic",
+            "Accelerator Core": "MIX_AIC",
+            "Start Time(us)": f"{t0 + 20}.000",
+            "Duration(us)": "90.0",
+            "aic_mac_ratio": "0.42",
+        },
+        {
+            "Device_id": "0",
+            "Model ID": str(EAGER_MODEL_ID),
+            "Task ID": "12",
+            "Stream ID": "42",
+            "Name": "SparseFlashAttentionDecode",
+            "Type": "SparseFlashAttentionDecode",
+            "OP State": "dynamic",
+            "Accelerator Core": "MIX_AIC",
+            "Start Time(us)": f"{t0 + 120}.000",
+            "Duration(us)": "20.0",
+            "aic_mac_ratio": "0.25",
+        },
+        # NPUGraph replay (stream 8): aclnn tasks have Model ID=49 & cid=900,
+        # custom Ascend C gmoe_mm13 has Model ID=0xFFFFFFFF & cid=None!
+        {
+            "Device_id": "0",
+            "Model ID": "49",
+            "Task ID": "2",
+            "Stream ID": "8",
+            "Name": "aclnnAddRmsNorm_AddRmsNorm_AddRmsNorm",
+            "Type": "AddRmsNorm",
+            "OP State": "static",
+            "Accelerator Core": "AI_VECTOR_CORE",
+            "Start Time(us)": f"{t0 + 510}.000",
+            "Duration(us)": "4.0",
+            "aiv_vec_ratio": "0.31",
+        },
+        {
+            "Device_id": "0",
+            "Model ID": str(EAGER_MODEL_ID),
+            "Task ID": "3",
+            "Stream ID": "8",
+            "Name": "_Z21gmoe_mm13_dense_modelILi8EEvPh",
+            "Type": "gmoe_mm13",
+            "OP State": "static",
+            "Accelerator Core": "MIX_AIC",
+            "Start Time(us)": f"{t0 + 520}.000",
+            "Duration(us)": "85.0",
+            "aic_mac_ratio": "0.44",
+        },
+        {
+            "Device_id": "0",
+            "Model ID": "49",
+            "Task ID": "4",
+            "Stream ID": "8",
+            "Name": "SparseFlashAttentionDecode",
+            "Type": "SparseFlashAttentionDecode",
+            "OP State": "static",
+            "Accelerator Core": "MIX_AIC",
+            "Start Time(us)": f"{t0 + 610}.000",
+            "Duration(us)": "19.0",
+            "aic_mac_ratio": "0.26",
+        },
+    ]
+    tevs = [
+        {
+            "ph": "X",
+            "cat": "user_annotation",
+            "name": CAL_EAGER_MARKER,
+            "pid": 100,
+            "tid": 1,
+            "ts": f"{t0}.000",
+            "dur": 200.0,
+            "args": {},
+        },
+        {
+            "ph": "X",
+            "cat": "user_annotation",
+            "name": "op:rmsnorm",
+            "pid": 100,
+            "tid": 1,
+            "ts": f"{t0 + 5}.000",
+            "dur": 10.0,
+            "args": {},
+        },
+        {
+            "ph": "X",
+            "cat": "cpu_op",
+            "name": "AscendCL@launch_rms",
+            "pid": 100,
+            "tid": 1,
+            "ts": f"{t0 + 8}.000",
+            "dur": 2.0,
+            "args": {"connection_id": 101},
+        },
+        {
+            "ph": "X",
+            "name": "aclnnAddRmsNorm_AddRmsNorm_AddRmsNorm",
+            "pid": 200,
+            "tid": 42,
+            "ts": f"{t0 + 10}.000",
+            "dur": 5.0,
+            "args": {
+                "Model Id": EAGER_MODEL_ID,
+                "Task Type": "AI_VECTOR_CORE",
+                "Physic Stream Id": 42,
+                "Task Id": 10,
+                "connection_id": 101,
+            },
+        },
+        {
+            "ph": "X",
+            "cat": "user_annotation",
+            "name": "op:gmoe_decode",
+            "pid": 100,
+            "tid": 1,
+            "ts": f"{t0 + 16}.000",
+            "dur": 100.0,
+            "args": {},
+        },
+        {
+            "ph": "X",
+            "cat": "cpu_op",
+            "name": "AscendCL@launch_gmoe",
+            "pid": 100,
+            "tid": 1,
+            "ts": f"{t0 + 18}.000",
+            "dur": 2.0,
+            "args": {"connection_id": 102},
+        },
+        {
+            "ph": "X",
+            "name": "_Z21gmoe_mm13_dense_modelILi8EEvPh",
+            "pid": 200,
+            "tid": 42,
+            "ts": f"{t0 + 20}.000",
+            "dur": 90.0,
+            "args": {
+                "Model Id": EAGER_MODEL_ID,
+                "Task Type": "MIX_AIC",
+                "Physic Stream Id": 42,
+                "Task Id": 11,
+                "connection_id": 102,
+            },
+        },
+        {
+            "ph": "X",
+            "cat": "user_annotation",
+            "name": "op:dsa_decode",
+            "pid": 100,
+            "tid": 1,
+            "ts": f"{t0 + 117}.000",
+            "dur": 30.0,
+            "args": {},
+        },
+        {
+            "ph": "X",
+            "cat": "cpu_op",
+            "name": "AscendCL@launch_dsa",
+            "pid": 100,
+            "tid": 1,
+            "ts": f"{t0 + 118}.000",
+            "dur": 2.0,
+            "args": {"connection_id": 103},
+        },
+        {
+            "ph": "X",
+            "name": "SparseFlashAttentionDecode",
+            "pid": 200,
+            "tid": 42,
+            "ts": f"{t0 + 120}.000",
+            "dur": 20.0,
+            "args": {
+                "Model Id": EAGER_MODEL_ID,
+                "Task Type": "MIX_AIC",
+                "Physic Stream Id": 42,
+                "Task Id": 12,
+                "connection_id": 103,
+            },
+        },
+        {
+            "ph": "X",
+            "cat": "user_annotation",
+            "name": CAL_REPLAY_MARKER,
+            "pid": 100,
+            "tid": 1,
+            "ts": f"{t0 + 500}.000",
+            "dur": 150.0,
+            "args": {},
+        },
+        {
+            "ph": "X",
+            "cat": "cpu_op",
+            "name": "AscendCL@aclmdlRIExecuteAsync",
+            "pid": 100,
+            "tid": 1,
+            "ts": f"{t0 + 502}.000",
+            "dur": 10.0,
+            "args": {"connection_id": 900},
+        },
+        {
+            "ph": "X",
+            "name": "MODEL_EXECUTE",
+            "pid": 200,
+            "tid": 8,
+            "ts": f"{t0 + 505}.000",
+            "dur": 130.0,
+            "args": {
+                "Model Id": 49,
+                "Task Type": "MODEL_EXECUTE",
+                "Physic Stream Id": 8,
+                "Task Id": 0,
+                "connection_id": 900,
+            },
+        },
+        {
+            "ph": "X",
+            "name": "aclnnAddRmsNorm_AddRmsNorm_AddRmsNorm",
+            "pid": 200,
+            "tid": 8,
+            "ts": f"{t0 + 510}.000",
+            "dur": 4.0,
+            "args": {
+                "Model Id": 49,
+                "Task Type": "AI_VECTOR_CORE",
+                "Physic Stream Id": 8,
+                "Task Id": 2,
+                "connection_id": 900,
+            },
+        },
+        {
+            "ph": "X",
+            "name": "SparseFlashAttentionDecode",
+            "pid": 200,
+            "tid": 8,
+            "ts": f"{t0 + 610}.000",
+            "dur": 19.0,
+            "args": {
+                "Model Id": 49,
+                "Task Type": "MIX_AIC",
+                "Physic Stream Id": 8,
+                "Task Id": 4,
+                "connection_id": 900,
+            },
+        },
+    ]
+    out_dir = _write_ascend_output(tmp_path, kernel_rows=krows, trace_events=tevs)
+    parsed = parse_ascend_profiler_output(out_dir)
+    chunks = segment_graph_replays(parsed)
+    assert len(chunks) == 1
+    assert len(chunks[0][1]) == 3
+
+    tmap = build_npu_task_map(capture_report, parsed)
+    assert tmap.model_id == 49
+    assert tmap.total_graph_tasks == 3
+    assert tmap.matched_graph_tasks == 3
+    assert tmap.coverage == pytest.approx(1.0)
+    assert tmap.task_to_op[(49, 8, 2)] == "op:rmsnorm"
+    assert tmap.task_to_op[(EAGER_MODEL_ID, 8, 3)] == "op:gmoe_decode"
+    assert tmap.task_to_op[(49, 8, 4)] == "op:dsa_decode"
+
+
+def test_ascend_rmsnorm_x_arg_and_silu_mul_costs():
+    from tokenspeed_kernel.op_profile import OpRecord, TensorDescription
+    from tokenspeed_kernel.profile_costs import default_cost_registry
+
+    costs = default_cost_registry(hbm_policy="logical_io_once")
+    rms_op = OpRecord(
+        op_name="layernorm.rmsnorm",
+        implementation="ascend_rmsnorm",
+        cost_rule="rmsnorm.v1",
+        iter_id=0,
+        layer_id=0,
+        occurrence=0,
+        inner_id=0,
+        trace_label="op:rms",
+        cpu_start_ns=0,
+        cpu_duration_ns=0,
+        error=None,
+        inputs={
+            "x": TensorDescription(shape=(16, 4096), dtype="torch.bfloat16", stride=(4096, 1), device="npu:0", logical_bytes=16 * 4096 * 2),
+            "weight": TensorDescription(shape=(4096,), dtype="torch.bfloat16", stride=(1,), device="npu:0", logical_bytes=4096 * 2),
+        },
+        outputs={
+            "return": TensorDescription(shape=(16, 4096), dtype="torch.bfloat16", stride=(4096, 1), device="npu:0", logical_bytes=16 * 4096 * 2),
+        },
+        scalar_args={},
+    )
+    rms_cost = costs.get("rmsnorm.v1")(rms_op)
+    assert rms_cost.useful_flops == 4 * 16 * 4096
+    assert rms_cost.compute_type == "fp32_vector"
+    assert rms_cost.estimated_hbm_bytes > 0
+
+    silu_op = OpRecord(
+        op_name="activation.silu_and_mul",
+        implementation="ascend_silu_and_mul",
+        cost_rule="silu_mul.v1",
+        iter_id=0,
+        layer_id=0,
+        occurrence=0,
+        inner_id=1,
+        trace_label="op:silu",
+        cpu_start_ns=0,
+        cpu_duration_ns=0,
+        error=None,
+        inputs={
+            "x": TensorDescription(shape=(16, 8192), dtype="torch.bfloat16", stride=(8192, 1), device="npu:0", logical_bytes=16 * 8192 * 2),
+        },
+        outputs={
+            "return": TensorDescription(shape=(16, 4096), dtype="torch.bfloat16", stride=(4096, 1), device="npu:0", logical_bytes=16 * 4096 * 2),
+        },
+        scalar_args={},
+    )
+    silu_cost = costs.get("silu_mul.v1")(silu_op)
+    assert silu_cost.useful_flops == 2 * 16 * 4096
+    assert silu_cost.compute_components[0].compute_type == "fp32_vector"
+    assert silu_cost.estimated_hbm_bytes == 16 * (8192 + 4096) * 2
+
+    # Residual tuple-returning Ascend RMSNorm: (out, updated_residual)
+    res_rms_op = OpRecord(
+        op_name="layernorm.rmsnorm",
+        implementation="ascend_rmsnorm",
+        cost_rule="rmsnorm.v1",
+        iter_id=0,
+        layer_id=0,
+        occurrence=0,
+        inner_id=2,
+        trace_label="op:res_rms",
+        cpu_start_ns=0,
+        cpu_duration_ns=0,
+        error=None,
+        inputs={
+            "x": TensorDescription(shape=(8, 4096), dtype="torch.bfloat16", stride=(4096, 1), device="npu:0", logical_bytes=8 * 4096 * 2),
+            "weight": TensorDescription(shape=(4096,), dtype="torch.float32", stride=(1,), device="npu:0", logical_bytes=4096 * 4),
+            "residual": TensorDescription(shape=(8, 4096), dtype="torch.bfloat16", stride=(4096, 1), device="npu:0", logical_bytes=8 * 4096 * 2),
+        },
+        outputs={
+            "return[0]": TensorDescription(shape=(8, 4096), dtype="torch.bfloat16", stride=(4096, 1), device="npu:0", logical_bytes=8 * 4096 * 2),
+            "return[1]": TensorDescription(shape=(8, 4096), dtype="torch.bfloat16", stride=(4096, 1), device="npu:0", logical_bytes=8 * 4096 * 2),
+        },
+        scalar_args={},
+    )
+    res_rms_cost = costs.get("rmsnorm.v1")(res_rms_op)
+    assert res_rms_cost.useful_flops == 5 * 8 * 4096
+    assert res_rms_cost.compute_type == "fp32_vector"
+    assert res_rms_cost.estimated_hbm_bytes == 4 * 8 * 4096 * 2 + 4096 * 4
+

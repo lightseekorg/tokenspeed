@@ -12,6 +12,8 @@ compute_flops_per_second:
   bf16_cube: 363724800000000
   fp16_cube: 363724800000000
   fp32_cube: 90931200000000
+  int8_cube: 727449600000000
+  int4_cube: 1454899200000000
   fp32_vector: 11059200000000
 compute_metadata:
   bf16_cube: &cube {
@@ -20,6 +22,14 @@ compute_metadata:
     published_sparsity: dense, dense_conversion_factor: 1}
   fp16_cube: {<<: *cube, precision: fp16}
   fp32_cube: {<<: *cube, precision: fp32, published_value: 90.9312}
+  int8_cube: {
+    precision: int8, engine: cube, sparsity: dense, source_id: ascend-910b2c-spec,
+    published_value: 727.4496, published_unit: TOP/s,
+    published_sparsity: dense, dense_conversion_factor: 1}
+  int4_cube: {
+    precision: int4, engine: cube, sparsity: dense, source_id: ascend-910b2c-spec,
+    published_value: 1454.8992, published_unit: TOP/s,
+    published_sparsity: dense, dense_conversion_factor: 1}
   fp32_vector: {
     precision: fp32, engine: vector, sparsity: dense, source_id: ascend-910b2c-spec,
     published_value: 11.0592, published_unit: TFLOP/s,
@@ -30,4 +40,4 @@ sources:
   - {id: ascend-910b2c-spec, accessed: "2026-12-28",
      title: "Huawei Ascend 910B2C (DAV-2201) Atlas 800T A2 Hardware Specification",
      url: "https://www.hiascend.com/hardware/product",
-     document_version: "24 AIC @ 1.85 GHz (BF16/FP16 Cube 363.7248 TFLOP/s, FP32 Cube 90.9312 TFLOP/s), 48 AIV (FP32 Vector 11.0592 TFLOP/s), 64 GB HBM2e 1.6 TB/s"}
+     document_version: "24 AIC @ 1.85 GHz (BF16/FP16 Cube 363.7248 TFLOP/s, FP32 Cube 90.9312 TFLOP/s, INT8 Cube 727.4496 TOP/s, INT4 Cube 1454.8992 TOP/s), 48 AIV (FP32 Vector 11.0592 TFLOP/s), 64 GB HBM2e 1.6 TB/s"}

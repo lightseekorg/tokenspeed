@@ -25,9 +25,6 @@ from __future__ import annotations
 import dataclasses
 
 import torch
-from tokenspeed_kernel.ops.attention.dsa.ascend import (
-    ascend_dsa_kernels,
-)
 
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.attention.ascend_qcp_prefill import (
@@ -48,9 +45,65 @@ from tokenspeed.runtime.layers.attention.dcp.placement import (
     CachePlacement,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
+from tokenspeed_kernel.op_profile import OpProfile, profile_function
+from tokenspeed_kernel.ops.attention.dsa.ascend import (
+    ascend_dsa_kernels,
+)
 
 # Fixed page geometry of Ascend SparseFlashAttentionDecode.
 ASCEND_SFAD_PAGE_SIZE = 128
+
+
+@profile_function(
+    "attention",
+    "ascend_dsa_prefill_attention",
+    implementation="ascend_dsa_prefill_attention",
+    profile=OpProfile("ascend_dsa_attention.v1"),
+)
+def _run_ascend_dsa_prefill_attention(
+    q: torch.Tensor,
+    kv_pages: torch.Tensor,
+    indices: torch.Tensor,
+    scan_count: torch.Tensor,
+    page_table: torch.Tensor,
+    query_seq: torch.Tensor,
+    scaling: float,
+    *,
+    fn,
+) -> torch.Tensor:
+    return fn(q, kv_pages, indices, scan_count, page_table, query_seq, scaling)
+
+
+@profile_function(
+    "attention",
+    "ascend_dsa_prefill_index",
+    implementation="ascend_dsa_prefill_index",
+    profile=OpProfile("ascend_tls_indexer.v1", scalar_args=("topk",)),
+)
+def _run_ascend_dsa_prefill_index(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    weights: torch.Tensor,
+    query_cu: torch.Tensor,
+    key_cu: torch.Tensor,
+    page_table: torch.Tensor,
+    topk: int,
+    init_tokens: int,
+    local_tokens: int,
+    *,
+    fn,
+) -> torch.Tensor:
+    return fn(
+        query,
+        key,
+        weights,
+        query_cu,
+        key_cu,
+        page_table,
+        topk,
+        init_tokens,
+        local_tokens,
+    )
 
 
 class AscendDSABackend(AscendQCPPrefillBackend, DSABackend):
@@ -296,7 +349,7 @@ class AscendDSABackend(AscendQCPPrefillBackend, DSABackend):
             index_pages = prefill_index.view(
                 -1, prefill.page_size, 1, spec.index_head_dim
             )
-            indices = self._indexer_kernels.prefill_index(
+            indices = _run_ascend_dsa_prefill_index(
                 kwargs["index_query"],
                 index_pages,
                 kwargs["index_weights"],
@@ -306,9 +359,10 @@ class AscendDSABackend(AscendQCPPrefillBackend, DSABackend):
                 spec.index_topk,
                 kwargs["index_init_tokens"],
                 kwargs["index_local_tokens"],
+                fn=self._indexer_kernels.prefill_index,
             )
             kv_pages = prefill_kv.view(-1, prefill.page_size, spec.kv_cache_dim)
-            output = self._indexer_kernels.prefill_attention(
+            output = _run_ascend_dsa_prefill_attention(
                 q,
                 kv_pages,
                 indices,
@@ -316,6 +370,7 @@ class AscendDSABackend(AscendQCPPrefillBackend, DSABackend):
                 prefill.page_table,
                 prefill.query_seq,
                 layer.scaling,
+                fn=self._indexer_kernels.prefill_attention,
             )
         else:
             output = q.new_empty((q.shape[1], 0, spec.kv_lora_rank))

@@ -1006,7 +1006,7 @@ class ComputeComponent:
             raise ValueError("Component FLOPs must be nonnegative integers")
         if self.compute_type is not None and (
             not isinstance(self.compute_type, str)
-            or not self.compute_type.endswith(("_simt", "_tensor"))
+            or not self.compute_type.endswith(_ENGINE_CONTRACT_SUFFIXES)
         ):
             raise ValueError("Component type must identify precision and engine")
 
@@ -1052,22 +1052,25 @@ def prepare_torch_dense_gemm_metadata(
     rhs_name: str = "B",
     allow_bf16_fp32: bool = False,
 ) -> None:
-    """Record explicit CUDA BLAS compute_type for dense PyTorch GEMMs."""
+    """Record explicit CUDA BLAS or Ascend Cube compute_type for dense PyTorch GEMMs."""
     metadata = current_op_metadata()
-    if (
-        metadata is None
-        or torch.version.hip is not None
-        or torch.is_autocast_enabled("cuda")
-    ):
+    if metadata is None or torch.version.hip is not None:
         return
     lhs, rhs = arguments.get(lhs_name), arguments.get(rhs_name)
-    if not (
-        isinstance(lhs, torch.Tensor)
-        and isinstance(rhs, torch.Tensor)
-        and lhs.is_cuda
-        and rhs.is_cuda
-    ):
+    if not (isinstance(lhs, torch.Tensor) and isinstance(rhs, torch.Tensor)):
         return
+    on_npu = lhs.device.type == "npu" and rhs.device.type == "npu"
+    on_cuda = lhs.is_cuda and rhs.is_cuda
+    if not (on_cuda or on_npu):
+        return
+    if on_cuda and torch.is_autocast_enabled("cuda"):
+        return
+    if on_npu:
+        try:
+            if torch.is_autocast_enabled("npu"):
+                return
+        except (AttributeError, RuntimeError):
+            pass
     if lhs.dtype == rhs.dtype:
         dtype = lhs.dtype
     elif allow_bf16_fp32 and lhs.dtype == torch.bfloat16 and rhs.dtype == torch.float32:
@@ -1076,6 +1079,16 @@ def prepare_torch_dense_gemm_metadata(
         return
     out_dtype = arguments.get("out_dtype")
     if isinstance(out_dtype, torch.dtype) and out_dtype not in (dtype, torch.float32):
+        return
+    if on_npu:
+        compute_type = {
+            torch.bfloat16: "bf16_cube",
+            torch.float16: "fp16_cube",
+            torch.float32: "fp32_cube",
+        }.get(dtype)
+        if compute_type is not None:
+            metadata["compute_type"] = compute_type
+            metadata["compute_type_source"] = "torch_npu_cube_contract.v1"
         return
     compute_type = {torch.bfloat16: "bf16_tensor", torch.float16: "fp16_tensor"}.get(
         dtype
@@ -1517,6 +1530,34 @@ _BUILTIN_ENGINE_CONTRACTS: dict[tuple[str, str, str], tuple[str, str]] = {
     ("moe", "apply", "flashinfer_cutlass_fp8_moe_apply"): (
         "fp8_e4m3_tensor",
         "moe.flashinfer_cutlass_fp8.fp8_e4m3_tensor.v1",
+    ),
+    ("moe", "apply", "ascend_bf16_precomputed_moe_apply"): (
+        "bf16_cube",
+        "moe.ascend_bf16_precomputed.bf16_cube.v1",
+    ),
+    ("moe", "apply", "ascend_int8_precomputed_moe_apply"): (
+        "int8_cube",
+        "moe.ascend_int8_precomputed.int8_cube.v1",
+    ),
+    ("moe", "apply", "ascend_longcat_mora_moe_apply"): (
+        "bf16_cube",
+        "moe.ascend_longcat_mora.bf16_cube.v1",
+    ),
+    ("moe", "apply", "ascend_aligned_mora_moe_apply"): (
+        "bf16_cube",
+        "moe.ascend_aligned_mora.bf16_cube.v1",
+    ),
+    ("moe", "apply", "ascend_longcat_bf16_moe_apply"): (
+        "bf16_cube",
+        "moe.ascend_longcat_bf16.bf16_cube.v1",
+    ),
+    ("moe", "apply", "ascend_chain_bf16_moe_apply"): (
+        "bf16_cube",
+        "moe.ascend_chain_bf16.bf16_cube.v1",
+    ),
+    ("moe", "apply", "ascend_routed_chain_int8_precomputed_moe_apply"): (
+        "int8_cube",
+        "moe.ascend_routed_chain_int8.int8_cube.v1",
     ),
     **{
         ("gemm", mode, name): ("fp8_e4m3_tensor", f"gemm.{name}.fp8_e4m3_tensor.v1")
