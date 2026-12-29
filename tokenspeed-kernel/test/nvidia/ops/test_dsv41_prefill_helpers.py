@@ -41,9 +41,9 @@ def test_pack_index_keys_matches_per_run_reference(monkeypatch, device, history_
 
     def gather(cache, pages, page_size):
         gathered.append(pages.clone())
-        return "keys", "scales"
+        return "keys", "scales", torch.zeros((), dtype=torch.int32, device=device)
 
-    monkeypatch.setattr(deep_gemm, "gather_index_pages", gather)
+    monkeypatch.setattr(deep_gemm, "gather_index_pages_with_invalid_flag", gather)
     width = 3
     page_table = torch.empty(
         (sum(history_rows), width), dtype=torch.int32, device=device
@@ -57,10 +57,11 @@ def test_pack_index_keys_matches_per_run_reference(monkeypatch, device, history_
         expected_starts += [run * width * 64] * count
         first += count
 
-    keys, pages, starts = deep_gemm._pack_index_keys(
+    keys, pages, starts, has_invalid = deep_gemm._pack_index_keys(
         torch.empty(1, dtype=torch.uint8, device=device), page_table, history_rows
     )
     assert keys == ("keys", "scales")
+    assert has_invalid.ndim == 0 and has_invalid.dtype == torch.int32
     assert torch.equal(pages.cpu(), torch.cat(expected_pages))
     assert torch.equal(gathered[-1].cpu(), torch.cat(expected_pages))
     assert starts.dtype == torch.int32
@@ -71,7 +72,13 @@ def test_pack_index_keys_matches_per_run_reference(monkeypatch, device, history_
 def test_pack_index_keys_graph_replay_rebuilds_run_offsets(monkeypatch):
     """A captured key pack rebuilds pages and offsets on every replay."""
     monkeypatch.setattr(
-        deep_gemm, "gather_index_pages", lambda cache, pages, size: ("keys", None)
+        deep_gemm,
+        "gather_index_pages_with_invalid_flag",
+        lambda cache, pages, size: (
+            "keys",
+            None,
+            torch.zeros((), dtype=torch.int32, device=cache.device),
+        ),
     )
     history_rows = (2, 5, 1)
     page_table = torch.arange(1, 25, dtype=torch.int32, device="cuda").view(8, 3)
@@ -80,7 +87,9 @@ def test_pack_index_keys_graph_replay_rebuilds_run_offsets(monkeypatch):
     stream.wait_stream(torch.cuda.current_stream())
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
-        _, pages, starts = deep_gemm._pack_index_keys(cache, page_table, history_rows)
+        _, pages, starts, _ = deep_gemm._pack_index_keys(
+            cache, page_table, history_rows
+        )
     torch.cuda.current_stream().wait_stream(stream)
     pages.fill_(-1)
     starts.fill_(-1)

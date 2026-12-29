@@ -474,16 +474,18 @@ struct GdsRankWorker::MirrorState {
         }
     }
 
+    bool isDiskStateBrokenSelf(std::uint32_t id) const noexcept {
+        const std::uint32_t cid = bnodes[id].ckpt_id;
+        return cid != kInvalidId && ckpts[cid].alive && ckpts[cid].disk_state_broken;
+    }
+
     // Index-based OR reachability trait for `children_with_disk_state_broken`.
     struct DiskStateBrokenTrait {
         MirrorState* self;
 
         std::uint32_t Parent(std::uint32_t id) const noexcept { return self->bnodes[id].parent_id; }
         bool Valid(std::uint32_t id) const noexcept { return id != kInvalidId && id < self->bnodes.size(); }
-        bool Self(std::uint32_t id) const noexcept {
-            const std::uint32_t cid = self->bnodes[id].ckpt_id;
-            return cid != kInvalidId && self->ckpts[cid].alive && self->ckpts[cid].disk_state_broken;
-        }
+        bool Self(std::uint32_t id) const noexcept { return self->isDiskStateBrokenSelf(id); }
         std::int32_t ChildCount(std::uint32_t id) const noexcept {
             return self->bnode_cold[id].children_with_disk_state_broken;
         }
@@ -497,8 +499,7 @@ struct GdsRankWorker::MirrorState {
 
     bool hasDiskStateBrokenInSubtree(std::uint32_t id) const noexcept {
         if (id == kInvalidId || id >= bnodes.size()) return false;
-        const DiskStateBrokenTrait trait{const_cast<MirrorState*>(this)};
-        return subtree_or::HasInSubtree(trait, id);
+        return isDiskStateBrokenSelf(id) || bnode_cold[id].children_with_disk_state_broken > 0;
     }
 
     void syncCkptDiskStateBroken(std::uint32_t cid) noexcept {

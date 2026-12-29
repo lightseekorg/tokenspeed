@@ -227,9 +227,11 @@ the call and counts the mapped ids into its load counters afterwards.
 With online EPLB, V4.1 MegaMoE stages logical top-k IDs directly into its
 symmetric buffer. The input staging kernel hashes the local token row to a
 replica and increments its physical slot counter for live recording rows.
-Only the first hidden-dimension tile handles routes. Short sampling windows
-use a device flag, and CUDA graph replay reads the current replica tables
-and row mask at stable addresses.
+When staging activations for fewer than 64 rows, the first hidden-dimension
+tile also handles routing. For 64 or more rows, a dedicated column of CTAs
+handles routing so replica lookups can overlap FP8 quantization. Short
+sampling windows use a device flag, and CUDA graph replay reads the current
+replica tables and row mask at stable addresses.
 
 `block_scaled_topk` takes the layer's `ExpertDispatch` and makes the same
 choice inside its own launch: the tables are constant within a forward, so it
@@ -1115,6 +1117,20 @@ without shared-expert TP; EP routing/quantization and the shared down projection
 keep their owners. Smaller shapes and shared-expert TP retain their
 paths.
 
+`try_latent_moe_route_projections` serves callers whose shared experts read
+other rows than the router, as under attention DP with TP: the shared experts
+project the replica's rows, the router and the routed latent this rank's slice.
+The router and routed weights are consecutive rows of one tensor (packed at
+construction), and `torch_mm_latent_route_input` (NVIDIA) projects them with one FP32-out
+cuBLAS GEMM, then one Triton pass (`_triton/route_split.py`) writes the
+contiguous FP32 logits and rounds the latent once. It serves past
+`BF16_GEMM_MAX_M` rows, where the router and the latent leave their own small-M
+kernels. With weights cold in L2 the packed path took 12.8-17.4 us at 48-224 rows
+and 13.8 us at 256, against 14.3-21.4 and 23.8 us for the separate projections,
+and tied them from 1536 rows up (a 212-SM GPU, CUDA graphs). Kimi-K3 takes it in
+decode forwards only: at prefill widths it only ties, and its FP32 rows of every
+token would stay in the startup allocator cache.
+
 The programs are JIT-built through FlashInfer's toolchain like the Kimi-K3
 router and do not depend on the FlashInfer package shipping its experimental
 kernel sources (release wheels omit them). Prepare/warm up before graph capture;
@@ -1655,3 +1671,18 @@ bias space for Nano).
 `logits + bias`). Weights are always the unbiased `sigmoid(logits)` at the
 selected ids. Kernels supporting `"logit"` declare the `logit_bias_space`
 feature so kernels that implement only `"score"` are excluded automatically.
+
+## Router logit partials
+
+`moe_topk(..., score_function="sigmoid")`, `select_experts` and `TopK` also
+take `RouterLogitPartials` (from `tokenspeed_kernel.ops.gemm`): contiguous FP32
+`[slices, tokens, experts]` partial sums of the router logits over K slices.
+Kernels declaring the `logit_partials` feature, the Triton minimax and packed
+K3 top-k, add a row's partials in slice order as they load it: the same FP32
+additions as `partials[0] + partials[1] + ...`, so ids and weights equal those
+of the summed logits bit for bit. The slice count is a runtime argument, so
+no row count compiles a new variant. Routes that read whole logits (softmax,
+grouped or sink routing, expert-id maps, in-kernel routing) refuse partials,
+and `select_experts` returns no `router_logits` for them. Callers check
+`sigmoid_bias_topk_takes_logit_partials()` before projecting partials: an
+override that pins a kernel without the feature keeps the whole logits.

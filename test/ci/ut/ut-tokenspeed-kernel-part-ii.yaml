@@ -23,12 +23,15 @@ install:
   - python3 -m pip install --break-system-packages pytest-xdist==3.8.0
 ut:
   commands:
-    # The expert offset test reads device-wide free memory and allocates over
-    # 4 GiB. Run it before the four workers that share this job's single GPU.
+    # The expert and DSpark offset tests read device-wide free memory and
+    # allocate 4-32 GiB. Run them serially before the four workers that share
+    # this job's single GPU.
     - python3 -m pytest tokenspeed-kernel/test/ops/test_relu2_moe_routes.py -v
+    - python3 -m pytest tokenspeed-kernel/test/ops/test_dspark_workspace.py -v
     - >-
       python3 -m pytest tokenspeed-kernel/test/ops/ -v -n 4 --dist loadfile
       --ignore=tokenspeed-kernel/test/ops/test_attention_dsv41.py
       --ignore=tokenspeed-kernel/test/ops/test_relu2_moe_routes.py
+      --ignore=tokenspeed-kernel/test/ops/test_dspark_workspace.py
 report:
   github_step_summary: true

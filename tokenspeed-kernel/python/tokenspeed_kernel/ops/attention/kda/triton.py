@@ -284,9 +284,9 @@ def triton_nvidia_kda_batched_retained_commit(**kwargs) -> None:
 @register_kernel(
     "attention",
     "kda_retained_prepare",
-    name="triton_kda_batched_retained_prepare",
+    name="triton_nvidia_kda_batched_retained_prepare",
     solution="triton",
-    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia"})),
     signatures=_DENSE_HALF_SIGNATURES,
     priority=Priority.SPECIALIZED,
     traits={
@@ -295,7 +295,7 @@ def triton_nvidia_kda_batched_retained_commit(**kwargs) -> None:
         "recurrent_layout": frozenset({"v_major"}),
     },
 )
-def triton_kda_batched_retained_prepare(**kwargs) -> None:
+def triton_nvidia_kda_batched_retained_prepare(**kwargs) -> None:
     """Ready every layer's live pages for verify; the counts stay as they are."""
     from tokenspeed_kernel.ops.attention.kda._retained import batched_prepare
 

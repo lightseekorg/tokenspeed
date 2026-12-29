@@ -2064,37 +2064,185 @@ def triton_mhc_apply_pre(
 
 
 @triton.jit
-def _normalized_dot_gate_kernel(
-    H,
-    KV,
-    QW,
-    KW,
-    Mask,
-    O,
-    D: tl.constexpr,
-    HC: tl.constexpr,
-    EPS: tl.constexpr,
-    B: tl.constexpr,
+def _engram_stream_gate(
+    h_row,
+    k_row,
+    qw_row,
+    kw_row,
+    eps,
+    dim: tl.constexpr,
+    block_d: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
-    hc = tl.program_id(1)
-    d = tl.arange(0, B)
-    h = tl.load(H + (row * HC + hc) * D + d, d < D, 0).to(tl.float32)
-    key = tl.load(KV + row * (HC + 1) * D + hc * D + d, d < D, 0).to(tl.float32)
-    qw = tl.load(QW + hc * D + d, d < D, 0).to(tl.float32)
-    kw = tl.load(KW + hc * D + d, d < D, 0).to(tl.float32)
-    weight = qw * kw
-    rstd = tl.rsqrt(tl.sum(h * h, 0) / D + EPS) * tl.rsqrt(
-        tl.sum(key * key, 0) / D + EPS
+    d = tl.arange(0, block_d)
+    acc_hh = tl.zeros((block_d,), dtype=tl.float32)
+    acc_kk = tl.zeros((block_d,), dtype=tl.float32)
+    acc_hwk = tl.zeros((block_d,), dtype=tl.float32)
+    for tile_start in range(0, dim, block_d):
+        offs = tile_start + d
+        in_bounds = offs < dim
+        h = tl.load(h_row + offs, mask=in_bounds, other=0.0).to(tl.float32)
+        key = tl.load(
+            k_row + offs,
+            mask=in_bounds,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+        qw = tl.load(qw_row + offs, mask=in_bounds, other=0.0).to(tl.float32)
+        kw = tl.load(kw_row + offs, mask=in_bounds, other=0.0).to(tl.float32)
+        weight = qw * kw
+        acc_hh += h * h
+        acc_kk += key * key
+        acc_hwk += h * weight * key
+    rstd = tl.rsqrt(tl.sum(acc_hh, axis=0) / dim + eps) * tl.rsqrt(
+        tl.sum(acc_kk, axis=0) / dim + eps
     )
-    dot = tl.sum(h * weight * key, 0) * rstd * (D**-0.5)
+    dot = tl.sum(acc_hwk, axis=0) * rstd * (dim**-0.5)
     magnitude = tl.sqrt(tl.maximum(tl.abs(dot), 1e-6))
     signed = tl.where(dot.to(tl.int32, bitcast=True) < 0, -magnitude, magnitude)
-    gate = tl.sigmoid(signed)
-    gate = tl.where(tl.load(Mask + row) != 0, gate, 0.0)
-    value = tl.load(KV + row * (HC + 1) * D + HC * D + d, d < D, 0).to(tl.float32)
-    out = h + gate * value
-    tl.store(O + (row * HC + hc) * D + d, out, d < D)
+    return tl.sigmoid(signed)
+
+
+@triton.jit(
+    do_not_specialize=["eps"],
+    do_not_specialize_on_alignment=["mask_ptr"],
+)
+def _normalized_dot_gate_kernel(
+    h_ptr,
+    kv_ptr,
+    qw_ptr,
+    kw_ptr,
+    mask_ptr,
+    o_ptr,
+    eps,
+    dim: tl.constexpr,
+    hc: tl.constexpr,
+    block_d: tl.constexpr,
+    in_place: tl.constexpr,
+    enable_pdl: tl.constexpr,
+):
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
+    row = tl.program_id(0).to(tl.int64)
+    h_base = h_ptr + (row * hc) * dim
+    o_base = o_ptr + (row * hc) * dim
+    d = tl.arange(0, block_d)
+    if tl.load(mask_ptr + row) == 0:
+        if not in_place:
+            for tile_start in range(0, dim, block_d):
+                offs = tile_start + d
+                in_bounds = offs < dim
+                for c in tl.static_range(hc):
+                    h_bf16 = tl.load(h_base + c * dim + offs, mask=in_bounds)
+                    tl.store(
+                        o_base + c * dim + offs,
+                        h_bf16,
+                        mask=in_bounds,
+                        eviction_policy="evict_first",
+                    )
+        if enable_pdl:
+            tl.extra.cuda.gdc_launch_dependents()
+        return
+
+    kv_base = kv_ptr + (row * (hc + 1)) * dim
+    if hc == 4:
+        g0 = _engram_stream_gate(h_base, kv_base, qw_ptr, kw_ptr, eps, dim, block_d)
+        g1 = _engram_stream_gate(
+            h_base + dim,
+            kv_base + dim,
+            qw_ptr + dim,
+            kw_ptr + dim,
+            eps,
+            dim,
+            block_d,
+        )
+        g2 = _engram_stream_gate(
+            h_base + 2 * dim,
+            kv_base + 2 * dim,
+            qw_ptr + 2 * dim,
+            kw_ptr + 2 * dim,
+            eps,
+            dim,
+            block_d,
+        )
+        g3 = _engram_stream_gate(
+            h_base + 3 * dim,
+            kv_base + 3 * dim,
+            qw_ptr + 3 * dim,
+            kw_ptr + 3 * dim,
+            eps,
+            dim,
+            block_d,
+        )
+        v_base = kv_base + 4 * dim
+        # Load the shared value vector once per token across all four streams.
+        for tile_start in range(0, dim, block_d):
+            offs = tile_start + d
+            in_bounds = offs < dim
+            val = tl.load(
+                v_base + offs,
+                mask=in_bounds,
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
+            h0 = tl.load(h_base + offs, mask=in_bounds, other=0.0).to(tl.float32)
+            tl.store(
+                o_base + offs,
+                (h0 + g0 * val).to(o_ptr.dtype.element_ty),
+                mask=in_bounds,
+                eviction_policy="evict_first",
+            )
+            h1 = tl.load(h_base + dim + offs, mask=in_bounds, other=0.0).to(tl.float32)
+            tl.store(
+                o_base + dim + offs,
+                (h1 + g1 * val).to(o_ptr.dtype.element_ty),
+                mask=in_bounds,
+                eviction_policy="evict_first",
+            )
+            h2 = tl.load(h_base + 2 * dim + offs, mask=in_bounds, other=0.0).to(
+                tl.float32
+            )
+            tl.store(
+                o_base + 2 * dim + offs,
+                (h2 + g2 * val).to(o_ptr.dtype.element_ty),
+                mask=in_bounds,
+                eviction_policy="evict_first",
+            )
+            h3 = tl.load(h_base + 3 * dim + offs, mask=in_bounds, other=0.0).to(
+                tl.float32
+            )
+            tl.store(
+                o_base + 3 * dim + offs,
+                (h3 + g3 * val).to(o_ptr.dtype.element_ty),
+                mask=in_bounds,
+                eviction_policy="evict_first",
+            )
+    else:
+        v_base = kv_base + hc * dim
+        for c in tl.static_range(hc):
+            gate = _engram_stream_gate(
+                h_base + c * dim,
+                kv_base + c * dim,
+                qw_ptr + c * dim,
+                kw_ptr + c * dim,
+                eps,
+                dim,
+                block_d,
+            )
+            for tile_start in range(0, dim, block_d):
+                offs = tile_start + d
+                in_bounds = offs < dim
+                h_val = tl.load(h_base + c * dim + offs, mask=in_bounds, other=0.0).to(
+                    tl.float32
+                )
+                val = tl.load(v_base + offs, mask=in_bounds, other=0.0).to(tl.float32)
+                tl.store(
+                    o_base + c * dim + offs,
+                    (h_val + gate * val).to(o_ptr.dtype.element_ty),
+                    mask=in_bounds,
+                    eviction_policy="evict_first",
+                )
+    if enable_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @register_kernel(
@@ -2106,31 +2254,58 @@ def _normalized_dot_gate_kernel(
     capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd", "ascend"})),
     priority=Priority.PORTABLE,
 )
-def normalized_dot_gate(residual, key_value, query_weight, key_weight, mask, eps):
-    """Apply a normalized, signed-square-root dot-product gate in one pass."""
+def normalized_dot_gate(
+    residual, key_value, query_weight, key_weight, mask, eps, *, out=None
+):
+    """Apply a normalized, signed-square-root dot-product gate in two passes.
+
+    Args:
+        residual: Contiguous BF16 residual streams ``[..., C, H]``.
+        key_value: Contiguous BF16 ``[..., (C + 1) * H]`` keys and value.
+        query_weight: Contiguous BF16 query weights ``[C, H]``.
+        key_weight: Contiguous BF16 key weights ``[C, H]``.
+        mask: Contiguous boolean ``[...]`` participation mask.
+        eps: Positive RMSNorm epsilon.
+        out: Optional contiguous BF16 destination matching ``residual``; may
+            alias ``residual`` to update in place.
+
+    Returns:
+        Contiguous BF16 tensor ``[..., C, H]`` (``out`` when provided).
+    """
     hc, dim = residual.shape[-2:]
     tokens = residual.numel() // (hc * dim)
-    out = torch.empty_like(residual)
+    if out is None:
+        out = torch.empty_like(residual)
     if tokens:
-        _normalized_dot_gate_kernel[(tokens, hc)](
+        block_d = min(1024, max(32, triton.next_power_of_2(dim)))
+        num_warps = 8 if block_d >= 512 else 4
+        in_place = out.data_ptr() == residual.data_ptr()
+        enable_pdl = pdl_enabled()
+        kernel_launcher(_normalized_dot_gate_kernel, (tokens,))(
             residual,
             key_value,
             query_weight,
             key_weight,
             mask,
             out,
-            dim,
-            hc,
-            eps,
-            triton.next_power_of_2(dim),
-            num_warps=4,
+            float(eps),
+            dim=dim,
+            hc=hc,
+            block_d=block_d,
+            in_place=in_place,
+            enable_pdl=enable_pdl,
+            num_warps=num_warps,
             enable_fp_fusion=False,
+            **({"launch_pdl": True} if enable_pdl else {}),
         )
     return out
 
 
 # Preserve the fast single-split specialization; all other counts share a key.
 register_triton_warmup(_mhc_pre_mix_hc4_kernel, variants=({"n_splits": (1, 2)},))
+register_triton_warmup(
+    _normalized_dot_gate_kernel, variants=({"in_place": (False, True)},)
+)
 
 
 # ===-----------------------------------------------------------------------===#

@@ -443,6 +443,7 @@ def _draft_greedy_step(
     V: tl.constexpr,
     TILES: tl.constexpr,
     BLOCK: tl.constexpr,
+    SIGNED_KEYS: tl.constexpr,
 ):
     """The greedy draw of ``_draft_sample_partials`` and ``_draft_sample_reduce`` in one launch.
 
@@ -450,7 +451,8 @@ def _draft_greedy_step(
     the column) into one key and raises the row's key; the row's last tile to
     arrive reads it and re-arms the row for the next step. It then writes the
     token and the next Markov embedding, or with ``key_out`` the key itself,
-    for the pick over every vocabulary shard.
+    for the pick over every vocabulary shard: with ``SIGNED_KEYS`` its top bit
+    flipped, so that int64 MAX orders the keys as uint64 MAX does.
     """
     row = tl.program_id(0).to(tl.int64)
     tile = tl.program_id(1)
@@ -484,6 +486,8 @@ def _draft_greedy_step(
         best = tl.atomic_xchg(keys + row, 0, sem="relaxed", scope="gpu")
         tl.atomic_xchg(arrivals + row, 0, sem="relaxed", scope="gpu")
         if key_out is not None:
+            if SIGNED_KEYS:
+                best = best ^ 0x8000000000000000
             tl.store(key_out + row, best.to(tl.int64, bitcast=True))
         else:
             token = 2147483647 - (best & 0xFFFFFFFF).to(tl.int32)
@@ -493,7 +497,9 @@ def _draft_greedy_step(
                 _gather_embedding(token, row, embedding, RANK)
 
 
-def _launch_greedy_step(logits, workspace, bias, out, key_out, vocab_start, embedding):
+def _launch_greedy_step(
+    logits, workspace, bias, out, key_out, vocab_start, embedding, signed_keys
+):
     rows, vocab = logits.shape
     _draft_greedy_step[(rows, triton.cdiv(vocab, DRAFT_SAMPLE_BLOCK))](
         logits,
@@ -513,6 +519,7 @@ def _launch_greedy_step(logits, workspace, bias, out, key_out, vocab_start, embe
         V=vocab,
         TILES=triton.cdiv(vocab, DRAFT_SAMPLE_BLOCK),
         BLOCK=DRAFT_SAMPLE_BLOCK,
+        SIGNED_KEYS=signed_keys,
     )
 
 
@@ -530,7 +537,7 @@ def _launch_greedy_step(logits, workspace, bias, out, key_out, vocab_start, embe
 def triton_draft_greedy_step(
     logits, workspace: DraftGreedyWorkspace, *, bias, out, next_embedding
 ):
-    _launch_greedy_step(logits, workspace, bias, out, None, 0, next_embedding)
+    _launch_greedy_step(logits, workspace, bias, out, None, 0, next_embedding, False)
     return out
 
 
@@ -548,7 +555,7 @@ def triton_draft_greedy_step(
 def triton_draft_greedy_shard_keys(
     logits, workspace: DraftGreedyWorkspace, *, bias, vocab_start, out
 ):
-    _launch_greedy_step(logits, workspace, bias, None, out, vocab_start, None)
+    _launch_greedy_step(logits, workspace, bias, None, out, vocab_start, None, False)
     return out
 
 
@@ -561,12 +568,22 @@ def _draft_greedy_pick(
     embedding,
     RANK: tl.constexpr,
     SHARDS: tl.constexpr,
+    SIGNED_KEYS: tl.constexpr,
 ):
-    """A row's largest key over every shard, decoded to its token (0 for none)."""
+    """A row's largest key over every shard, decoded to its token (0 for none).
+
+    ``SIGNED_KEYS``: the keys carry a flipped top bit and order as int64.
+    """
     row = tl.program_id(0).to(tl.int64)
     shards = tl.arange(0, triton.next_power_of_2(SHARDS)).to(tl.int64)
-    shard_keys = tl.load(keys + shards * shard_stride + row, shards < SHARDS, 0)
-    best = tl.max(shard_keys.to(tl.uint64, bitcast=True), 0)
+    if SIGNED_KEYS:
+        shard_keys = tl.load(
+            keys + shards * shard_stride + row, shards < SHARDS, -(2**63)
+        )
+        best = tl.max(shard_keys, 0)
+    else:
+        shard_keys = tl.load(keys + shards * shard_stride + row, shards < SHARDS, 0)
+        best = tl.max(shard_keys.to(tl.uint64, bitcast=True), 0)
     token = 2147483647 - (best & 0xFFFFFFFF).to(tl.int32)
     token = tl.where(token == 2147483647, 0, token)
     tl.store(out + row * out_stride, token)
@@ -583,6 +600,11 @@ def _draft_greedy_pick(
     signatures=frozenset({format_signature(keys=dense_tensor_format(torch.int64))}),
 )
 def triton_draft_greedy_pick(keys, *, out, next_embedding):
+    _launch_greedy_pick(keys, out, next_embedding, False)
+    return out
+
+
+def _launch_greedy_pick(keys, out, next_embedding, signed_keys):
     shards, rows = keys.shape
     _draft_greedy_pick[(rows,)](
         keys,
@@ -592,5 +614,58 @@ def triton_draft_greedy_pick(keys, *, out, next_embedding):
         _embedding_args(*next_embedding) if next_embedding is not None else None,
         RANK=next_embedding[0].shape[1] if next_embedding is not None else 0,
         SHARDS=shards,
+        SIGNED_KEYS=signed_keys,
     )
+
+
+@register_kernel(
+    "sampling",
+    "draft_markov_pick",
+    name="triton_draft_markov_pick",
+    solution="triton",
+    priority=Priority.PORTABLE,
+    signatures=frozenset({format_signature(keys=dense_tensor_format(torch.int64))}),
+)
+def triton_draft_markov_pick(keys, *, out):
+    _launch_greedy_pick(keys, out, None, True)
+    return out
+
+
+@register_kernel(
+    "sampling",
+    "draft_markov_shard_keys",
+    name="triton_draft_markov_shard_keys",
+    solution="triton",
+    priority=Priority.PORTABLE,
+    signatures=frozenset(
+        format_signature(logits=dense_tensor_format(dtype))
+        for dtype in (torch.float16, torch.bfloat16, torch.float32)
+    ),
+)
+def triton_draft_markov_shard_keys(
+    logits,
+    previous,
+    embedding,
+    projection,
+    workspace: DraftGreedyWorkspace,
+    *,
+    vocab_start,
+    tokens_out,
+    out,
+):
+    """The unfused step: the previous tokens and their Markov rows (the anchor
+    gather or the pick), the bias GEMM, then the shard keys."""
+    rows, columns = logits.shape
+    latent = embedding.new_empty((rows, embedding.shape[1]))
+    if previous.ndim == 1:
+        gather_draft_embedding(embedding, previous, latent, anchor_out=tokens_out)
+    else:
+        _launch_greedy_pick(previous, tokens_out, (embedding, latent), True)
+    bias = torch.matmul(latent, projection.T)
+    if projection.shape[0] < columns:
+        # Columns past the projection have no Markov correction.
+        padded = bias.new_zeros((rows, columns))
+        padded[:, : projection.shape[0]] = bias
+        bias = padded
+    _launch_greedy_step(logits, workspace, bias, None, out, vocab_start, None, True)
     return out
