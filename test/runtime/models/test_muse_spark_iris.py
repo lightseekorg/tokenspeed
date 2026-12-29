@@ -25,6 +25,7 @@ import importlib.util
 import os
 import sys
 import traceback
+from contextlib import nullcontext
 from functools import partial
 from test.runtime.rank_workers_test_utils import file_rendezvous
 from types import SimpleNamespace
@@ -824,6 +825,7 @@ def _muse_tp_owned_forward_worker(
     quantized: bool,
     down_columns: bool,
     expert_ep_size: int,
+    sizes: tuple[int, ...],
 ):
     """Exercise the real router/pool/gather/expert/unpool caller on uneven rows.
 
@@ -955,7 +957,6 @@ def _muse_tp_owned_forward_worker(
         )
 
         packet = gluon_rmsnorm_mxfp4_packet_gfx950
-    sizes = (192, 193, 1029)
     if down_columns:
         # Exercise the wider sort and a partial last shard beyond 8192 rows.
         sizes += (capacity - 1,)
@@ -1041,7 +1042,18 @@ def _muse_tp_owned_forward_worker(
                 exit_free = run_owned(exit_wait=False).clone()
             # The waiting run's first collective also closes whatever source
             # the exit-free run left open.
-            actual = run_owned(exit_wait=True).clone()
+            record = expert_ep_size == 4 and rows == 192 and step == 0
+            with (
+                _utils.recorded_triton_launches() if record else nullcontext()
+            ) as launches:
+                actual = run_owned(exit_wait=True)
+            if launches is not None:
+                for stage in (1, 2):
+                    wide = f"gluon_mxfp4_moe_stage{stage}_e2m1_wide_gfx950"
+                    direct = f"gluon_mxfp4_moe_stage{stage}_route_tiles_gfx950"
+                    assert launches.count(wide) == 1, launches
+                    assert direct not in launches, launches
+            actual = actual.clone()
             repeat = run_owned(exit_wait=True)
             if expert_ep_size > 1 or torch.equal(
                 repeat.view(torch.int16), actual.view(torch.int16)
@@ -2056,6 +2068,7 @@ def test_muse_tp8_column_routes_release():
                 quantized=False,
                 down_columns=False,
                 expert_ep_size=1,
+                sizes=(192, 193, 1029),
             ),
             "nccl",
             id="tp_owned_forward",
@@ -2085,10 +2098,31 @@ def test_muse_tp8_owned_a4w4_forward(down_columns):
                 quantized=True,
                 down_columns=down_columns,
                 expert_ep_size=1,
+                sizes=(192, 193, 1029),
             ),
             "nccl",
         ),
         8,
+    )
+
+
+def test_muse_ep4_owned_a4w4_forward():
+    _skip_if_unsupported(4, "Muse EP4 A4W4 owned forward")
+    _spawn_and_collect(
+        _communication_worker,
+        (
+            4,
+            file_rendezvous(),
+            partial(
+                _muse_tp_owned_forward_worker,
+                quantized=True,
+                down_columns=False,
+                expert_ep_size=4,
+                sizes=(192, 193, 1029),
+            ),
+            "nccl",
+        ),
+        4,
     )
 
 
@@ -2105,6 +2139,8 @@ def test_muse_owned_packet_forward(world_size):
                 quantized=True,
                 down_columns=False,
                 expert_ep_size=world_size,
+                # Above the EP4 wide range, the last owner has three pad rows.
+                sizes=(257,) if world_size == 4 else (192, 193, 1029),
             ),
             "nccl",
         ),
