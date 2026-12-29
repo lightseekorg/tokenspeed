@@ -167,7 +167,7 @@ def _operands(
     sh["bias"] = torch.full((256,), -1e4)
     sh["bias"][:experts] = torch.randn(experts, generator=g) * bias_std
     w13, w13s, w2, w2s = gluon_inputs.preprocessed_experts(rank, experts, dev)
-    s13, s2 = w13s.stride(), w2s.stride()
+    s13 = w13s.stride()
     own = slice(rank * OWNED, (rank + 1) * OWNED)
     own_pool = slice(rank * POOL_OWNED, (rank + 1) * POOL_OWNED)
     h_next = torch.empty(R, OWNED, device=dev)
@@ -198,7 +198,8 @@ def _operands(
         w2,
         w2s,
         w2.stride(0),
-        *s2,
+        w2s.stride(0),
+        w2s.stride(2),
         sh["pre_exp_gain"].to(dev),
         sh["pen_gain"][own_pool].to(dev),
         bf16_tiles(w["w_post"]).to(dev),
